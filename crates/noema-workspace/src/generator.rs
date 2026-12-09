@@ -184,6 +184,58 @@ pub fn generate_conceptual_response(
         }
     }
 
+    if let Some(CognitiveAction::UnifyConcepts {
+        absorbed,
+        keep_label,
+        modalities_merged,
+        ..
+    }) = epoch_actions
+        .iter()
+        .find(|a| matches!(a, CognitiveAction::UnifyConcepts { .. }))
+    {
+        let mods = modalities_merged
+            .iter()
+            .map(|m| m.as_str())
+            .collect::<Vec<_>>()
+            .join("+");
+        if is_pt {
+            return format!(
+                "sono unificou {} no conceito '{}' ({}).",
+                absorbed,
+                clean_label(keep_label),
+                mods
+            );
+        } else {
+            return format!(
+                "sleep unified {} into concept '{}' ({}).",
+                absorbed,
+                clean_label(keep_label),
+                mods
+            );
+        }
+    }
+
+    if let Some(CognitiveAction::InducePerceptualConcept {
+        modality,
+        assigned_id,
+    }) = epoch_actions
+        .iter()
+        .find(|a| matches!(a, CognitiveAction::InducePerceptualConcept { .. }))
+    {
+        let tail = build_recall_tail(memory, lang, recalled, &[*assigned_id]);
+        if is_pt {
+            return format!(
+                "percebendo estímulo inédito de {} (conceito sem nome {}){}.",
+                modality, assigned_id, tail
+            );
+        } else {
+            return format!(
+                "noticing unfamiliar {} stimulus (nameless {}){}.",
+                modality, assigned_id, tail
+            );
+        }
+    }
+
     // 0b. Verbalize natural-language definitional relations (`"X is a Y"` / `"X é um Y"`).
     if let Some(CognitiveAction::LearnRelation {
         subject,

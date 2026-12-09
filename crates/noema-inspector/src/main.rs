@@ -15,15 +15,15 @@ use burn::tensor::DeviceKind;
 use eframe::egui;
 use noema_core::{
     CategoryId, CognitiveAction, ConceptId, DEFAULT_CONCEPT_DIM, EpochTelemetry, LanguageTag,
-    PolicyActionKind, SemanticCategory, SemanticRelationKind, SensoryInput,
+    ModalityId, PolicyActionKind, SemanticCategory, SemanticRelationKind, SensoryInput,
 };
 use noema_grounding::{ConceptualGroundingModel, SelectedLexicon, hydrate_grounded_memory};
 use noema_ingest::{Cifar100Dataset, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
 use noema_memory::seed_english_lexicon;
 use noema_workspace::{
-    ActiveInferencePolicy, CognitiveEngine, PolicyConfig, RimConfig, RimSpecialistBank,
-    SyntacticFrameLearner, WorkspaceConfig, WorkspaceModel, load_live_session,
-    load_session_neural_state_into_engine, save_live_session,
+    ActiveInferencePolicy, AudioInputPipeline, CognitiveEngine, InputPipeline, PolicyConfig,
+    RimConfig, RimSpecialistBank, SensorInputPipeline, SyntacticFrameLearner, WorkspaceConfig,
+    WorkspaceModel, load_live_session, load_session_neural_state_into_engine, save_live_session,
 };
 
 const HISTORY_CAPACITY: usize = 80;
@@ -50,6 +50,10 @@ struct InspectorApp {
     teach_lang: String,
     teach_target_word: String,
     teach_en_word: String,
+    sense_modality: String,
+    sense_bands: String,
+    unify_a: String,
+    unify_b: String,
     auto_stream_idle: bool,
     last_auto_tick: Instant,
     last_step_ms: f64,
@@ -74,6 +78,10 @@ impl InspectorApp {
             teach_lang: "pt".to_string(),
             teach_target_word: String::new(),
             teach_en_word: String::new(),
+            sense_modality: "audio".to_string(),
+            sense_bands: "0.2, 0.9, 0.4, 0.1".to_string(),
+            unify_a: String::new(),
+            unify_b: String::new(),
             auto_stream_idle: false,
             last_auto_tick: Instant::now(),
             last_step_ms: 0.0,
@@ -117,6 +125,16 @@ impl InspectorApp {
                 CognitiveAction::InduceConcept {
                     surface, category, ..
                 } => notes.push(format!("+Induce('{surface}': {category:?})")),
+                CognitiveAction::InducePerceptualConcept {
+                    modality,
+                    assigned_id,
+                } => notes.push(format!("+Perceptual({modality}->{assigned_id})")),
+                CognitiveAction::UnifyConcepts {
+                    keep,
+                    absorbed,
+                    keep_label,
+                    ..
+                } => notes.push(format!("+Unify({absorbed}->{keep}:'{keep_label}')")),
                 CognitiveAction::BindLexeme { surface, lang, .. } => {
                     notes.push(format!("+Bind({lang}:'{surface}')"))
                 }
@@ -238,6 +256,94 @@ impl InspectorApp {
         }
     }
 
+    fn send_perceptual_frame(&mut self) {
+        let mod_name = self.sense_modality.trim().to_ascii_lowercase();
+        if mod_name.is_empty() {
+            self.status_banner = "Enter a modality (audio, sensor, motor, or custom).".to_string();
+            return;
+        }
+        let mut vals = Vec::new();
+        for tok in self
+            .sense_bands
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+        {
+            match tok.parse::<f32>() {
+                Ok(v) if v.is_finite() => vals.push(v),
+                _ => {
+                    self.status_banner = format!("Invalid numeric band value '{tok}'.");
+                    return;
+                }
+            }
+        }
+        if vals.is_empty() {
+            self.status_banner = "Provide comma-separated numeric values for perceptual frame.".to_string();
+            return;
+        }
+        let dim = self.engine.workspace_config().dim;
+        let frame_res = match mod_name.as_str() {
+            "audio" => AudioInputPipeline::new().encode_frame(vals, dim),
+            "sensor" => SensorInputPipeline::sensor().encode_frame(vals, dim),
+            "motor" => SensorInputPipeline::motor().encode_frame(vals, dim),
+            other => SensorInputPipeline::new(ModalityId::new(other)).encode_frame(vals, dim),
+        };
+        match frame_res {
+            Ok(frame) => {
+                self.step_input(SensoryInput::PerceptualFrame(frame));
+                self.refresh_visual_labels();
+            }
+            Err(err) => {
+                self.status_banner = format!("Perceptual frame encode error: {err}");
+            }
+        }
+    }
+
+    fn teach_identity_online(&mut self) {
+        let a_raw = self.unify_a.trim().to_string();
+        let b_raw = self.unify_b.trim().to_string();
+        if a_raw.is_empty() || b_raw.is_empty() {
+            self.status_banner = "Enter two concepts (C<id> or word) to unify on sleep.".to_string();
+            return;
+        }
+        let cur_lang = self.engine.preferred_lang().clone();
+        let resolve_ref = |raw: &str| -> Option<ConceptId> {
+            let clean = raw.trim().trim_start_matches('C').trim_start_matches('c');
+            if let Ok(num) = clean.parse::<u32>() {
+                let cid = ConceptId(num);
+                if self.engine.memory().concept(cid).is_some() {
+                    return Some(cid);
+                }
+            }
+            self.engine
+                .memory()
+                .resolve_lexeme(&cur_lang, raw)
+                .first()
+                .copied()
+                .or_else(|| {
+                    self.engine
+                        .memory()
+                        .resolve_lexeme(&LanguageTag::en(), raw)
+                        .first()
+                        .copied()
+                })
+                .map(|(cid, _)| cid)
+        };
+        let Some(ca) = resolve_ref(&a_raw) else {
+            self.status_banner = format!("Concept '{a_raw}' not found.");
+            return;
+        };
+        let Some(cb) = resolve_ref(&b_raw) else {
+            self.status_banner = format!("Concept '{b_raw}' not found.");
+            return;
+        };
+        if self.engine.teach_identity(ca, cb) {
+            self.dirty = true;
+            self.status_banner = format!("Linked {ca} <-> {cb} for sleep unification (click Sleep).");
+        } else {
+            self.status_banner = format!("Could not link {ca} and {cb} for unification.");
+        }
+    }
+
     fn save_session_now(&mut self) {
         match save_live_session(&self.engine, &self.session_dir) {
             Ok(paths) => {
@@ -282,6 +388,9 @@ fn node_visual_style(engine: &CognitiveEngine, cid: ConceptId) -> (egui::Color32
     };
     if let Some(ec_id) = node.emergent_category {
         return (emergent_color(ec_id), false, true);
+    }
+    if node.nameless {
+        return (egui::Color32::from_rgb(72, 224, 232), true, false);
     }
     if node.provisional {
         return (category_color(SemanticCategory::Unknown), true, false);
@@ -518,6 +627,25 @@ fn draw_hebbian_graph(
                 format!("Category: {cat_name} | POS: {pos_str}"),
                 format!("Def: {def_str}"),
             ];
+            if let Some(node) = mem.concept(cid) {
+                if node.nameless {
+                    let origin = node
+                        .origin_modality
+                        .as_ref()
+                        .map(|m| m.as_str())
+                        .unwrap_or("perceptual");
+                    lines.push(format!("Nameless Perceptual Concept (origin: {origin})"));
+                }
+            }
+            let modalities = mem.concept_modalities(cid);
+            if !modalities.is_empty() {
+                let mod_list = modalities
+                    .iter()
+                    .map(|m| m.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(format!("Modalities: {mod_list}"));
+            }
             let rels = mem.relations_for(cid);
             if !rels.is_empty() {
                 let rel_names: Vec<String> = rels
@@ -611,9 +739,11 @@ impl eframe::App for InspectorApp {
                 ui.separator();
                 let mem = self.engine.memory();
                 ui.label(format!(
-                    "epoch={} | concepts={} | synapses={} (max_deg={}) | sleep={} | emergent_cats={} | dyn_rims={} | step={:.2}ms{}",
+                    "epoch={} | concepts={} (nameless={}, merged={}) | synapses={} (max_deg={}) | sleep={} | emergent_cats={} | dyn_rims={} | step={:.2}ms{}",
                     self.engine.epoch(),
                     mem.concept_count(),
+                    mem.nameless_concept_count(),
+                    mem.merged_alias_count(),
                     mem.total_synapse_count(),
                     mem.max_synapse_degree(),
                     self.engine.sleep_cycles(),
@@ -872,6 +1002,35 @@ impl eframe::App for InspectorApp {
                 }
 
                 ui.separator();
+                ui.strong("Perceptual Frame (Audio / Sensor / Motor)");
+                ui.horizontal(|ui| {
+                    ui.label("Mod:");
+                    ui.add(egui::TextEdit::singleline(&mut self.sense_modality).desired_width(60.0));
+                    ui.label("Bands:");
+                    ui.add(egui::TextEdit::singleline(&mut self.sense_bands).desired_width(145.0));
+                    if ui.button("Sense").clicked() {
+                        self.send_perceptual_frame();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Unify:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.unify_a)
+                            .desired_width(70.0)
+                            .hint_text("C123"),
+                    );
+                    ui.label("<->");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.unify_b)
+                            .desired_width(90.0)
+                            .hint_text("word/C#"),
+                    );
+                    if ui.button("Link").clicked() {
+                        self.teach_identity_online();
+                    }
+                });
+
+                ui.separator();
                 ui.strong("Bind Translation Online (0 duplicates)");
                 ui.horizontal(|ui| {
                     ui.label("Lang:");
@@ -926,6 +1085,7 @@ impl eframe::App for InspectorApp {
                 ui.colored_label(category_color(SemanticCategory::SpatialRelation), "SpatialRel");
                 ui.colored_label(category_color(SemanticCategory::Abstract), "Abstract");
                 ui.colored_label(category_color(SemanticCategory::Unknown), "Provisional");
+                ui.colored_label(egui::Color32::from_rgb(72, 224, 232), "Nameless");
                 for ec in self.engine.memory().emergent_categories() {
                     ui.colored_label(
                         emergent_color(ec.id),

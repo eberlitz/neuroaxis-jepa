@@ -3,7 +3,7 @@
 Este roadmap organiza o desenvolvimento do `noema` em **duas fases** de marcos verificáveis:
 
 - **Fase 1 — Núcleo Cognitivo & Plasticidade (Milestones 0–9)** *(Concluída)*: provou a arquitetura em Rust puro + Vulkan na Strix Halo, dicionário WordNet + grounding visual 256d, VRAM para 100k+ conceitos, JEPA com VICReg/BPTT, especialistas competitivos RIM com neurogênese dinâmica no sono, aquisição bilíngue auto-supervisionada (`en` + `pt`), política *Active Inference*, Inspector EEG, ontologia aberta e plasticidade neural contínua durante o sono.
-- **Fase 2 — Mente Multimodal Aberta, Loop Contínuo Real & Pipelines de Saída (Milestones 10–14)** *(Planejada)*: alinha o sistema integralmente à sua visão arquitetural — gramática/léxico como acelerador de treino (não muleta permanente), **um pipeline de entrada dedicado por modalidade** seguindo o mesmo desenho em 4 estágios (text, image, video, audio, motor, sensores) com **indução automática de conceitos sem nome** unificados apenas durante o sono, e um **loop interno sem fim** alimentando **pipelines de saída desacoplados**.
+- **Fase 2 — Mente Multimodal Aberta, Loop Contínuo Real & Pipelines de Saída (Milestones 10–14)** *(Milestone 10 Concluído · M11–M14 Planejados)*: alinha o sistema integralmente à sua visão arquitetural — gramática/léxico como acelerador de treino (não muleta permanente), **um pipeline de entrada dedicado por modalidade** seguindo o mesmo desenho em 4 estágios (text, image, video, audio, motor, sensores) com **indução automática de conceitos sem nome** unificados apenas durante o sono, e um **loop interno sem fim** alimentando **pipelines de saída desacoplados**.
 
 ---
 
@@ -112,15 +112,15 @@ Este roadmap organiza o desenvolvimento do `noema` em **duas fases** de marcos v
 
 ---
 
-## Milestone 10 — Pipelines de Entrada por Modalidade, Conceitos Sem Nome & Unificação no Sono *(MVP End-to-End · Zero Retrain · Planejado)*
+## Milestone 10 — Pipelines de Entrada por Modalidade, Conceitos Sem Nome & Unificação no Sono *(MVP End-to-End · Zero Retrain · Concluído)*
 - **Objetivo:** Substituir o enum rígido de entradas por *pipelines* modais extensíveis (`Text`, `Vision`, `Audio`, `Video`, `Motor`, `Sensor`), permitir que qualquer percepção inédita crie um conceito puramente sensorial sem nome verbal (mesmo se uma palavra para o mesmo referente já existir) e unificar conceitos equivalentes apenas após evidência consolidada durante o sono.
-- **Tarefas:**
-  1. Definir [`ModalityId`](crates/noema-core/src/lib.rs) extensível (`text`, `vision`, `audio`, `video`, `motor`, `sensor`, custom tags), `SensoryFrame { modality, embedding, raw_salience, optional_text_hint }` e o trait `InputPipeline` (mesma estrutura de alto nível: `preprocess -> encode -> resolve_or_induce_concept -> emit_frame`).
-  2. Evoluir [`AssociativeMemory`](crates/noema-memory/src/lib.rs) de um único `visual_prototype` para múltiplos protótipos modais (`HashMap<ModalityId, Vec<f32>>`), tabela de aliases `merged_into: HashMap<ConceptId, ConceptId>` e indução automática de **`ConceptId` sem nome** quando uma modalidade encontra estímulo inédito (`cos < threshold`), além de rastrear evidências de co-ocorrência/identidade cross-modal.
-  3. Implementar **`CognitiveAction::UnifyConcepts { keep, absorbed, evidence }` no `ConsolidateSleep`:** quando dois conceitos distintos (ex.: palavra `C_word("cachorro")` e som/imagem sem nome `C_vis` / `C_audio`) acumularem co-ocorrência cruzada ou relação explícita de identidade, o sono os funde em um único `ConceptId` multimodal preservando lexemas, protótipos, sinapses, relações e traços episódicos (com persistência CBOR + sincronização na VRAM).
-- **Critério de sucesso:** Mostrar uma imagem ou sinal inédito cria `C_percept` sem nome (mantendo `C_word` separado); co-expor ou ensinar que são a mesma coisa faz o sono unificá-los (`UnifyConcepts`), permitindo que entradas futuras naquela modalidade ativem instantaneamente os recalls e palavras do conceito unificado.
+- **Entregas realizadas:**
+  1. Definido [`ModalityId`](crates/noema-core/src/lib.rs) extensível (`text`, `vision`, `audio`, `video`, `motor`, `sensor`, custom tags), `SensoryFrame`, `SensoryInput::{PerceptualFrame, MultiFrame}`, `CognitiveAction::{InducePerceptualConcept, UnifyConcepts}` e o trait [`InputPipeline`](crates/noema-workspace/src/input_pipeline.rs) com implementações simétricas em 4 estágios (`TextInputPipeline`, `VisionInputPipeline`, `AudioInputPipeline`, `SensorInputPipeline`).
+  2. Evoluída [`AssociativeMemory`](crates/noema-memory/src/lib.rs) com `modality_prototypes` (`HashMap<(ConceptId, ModalityId), Vec<f32>>`), `merged_into`, `IdentityEvidence`, indução automática de conceitos sem nome (`nameless = true`) via `match_or_induce_perceptual_concept`, acumulação segura de co-ativação/identidade explícita (`teach_identity`), e persistência CBOR v3 retrocompatível com v1/v2 + sincronização in-place de linhas zeradas na VRAM (`embedding_row_count`).
+  3. Implementado `UnifyConcepts` no `ConsolidateSleep`, comando GPU `noema modality-demo`, comandos `/sense` e `/unify` no `noema chat` e controles de frames perceptuais/identidade + badges para conceitos sem nome no `noema-inspector`.
+- **Resultados verificados (Radeon 8060S Vulkan):** `modality-demo` cria `C4073` (vision) e `C4074` (audio) sem nome, os mantém separados na vigília (`nameless_count=2`), unifica ambos em `C101 ('beach')` no sono com `modalities=[audio, text, vision]` e reativa `'beach'` em sondas pós-sono somente de visão ou áudio com recarga CBOR v3 (`52/52` testes, `0` avisos do `clippy`, `bench-vram` `100.069` conceitos em `3,624 ms`/época).
 
-- **Política de Retreino & Escopo MVP:** **Zero retreino do zero** — reutiliza integralmente os 5 checkpoints `256d` existentes e sessões CBOR v3 compatíveis com v1/v2, entregando primeiro um MVP ponta-a-ponta funcional em CLI/Inspector sobre o cérebro já treinado.
+- **Política de Retreino & Escopo MVP:** **Zero retreino do zero** — reutilizou integralmente os 5 checkpoints `256d` existentes e sessões CBOR v3 compatíveis com v1/v2.
 
 ---
 

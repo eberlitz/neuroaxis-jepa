@@ -5,13 +5,15 @@ use std::collections::HashMap;
 use burn::prelude::*;
 use burn::tensor::TensorData;
 use noema_core::{
-    CognitiveAction, ConceptId, EpochTelemetry, LanguageTag, PartOfSpeech, PolicyActionKind,
-    SensoryInput, SpecialistKind, blend_unit_vecs, l2_distance, l2_norm, l2_normalize,
+    CognitiveAction, ConceptId, EpochTelemetry, LanguageTag, ModalityId, PartOfSpeech,
+    PolicyActionKind, SensoryFrame, SensoryInput, SpecialistKind, blend_unit_vecs, l2_distance,
+    l2_norm, l2_normalize,
 };
 use noema_memory::{AssociativeMemory, SleepConfig};
 
 use crate::frame_learner::SyntacticFrameLearner;
 use crate::generator::generate_conceptual_response;
+use crate::input_pipeline::process_perceptual_frame;
 use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel, l2_normalize_rows};
 use crate::neurogenesis::{DynamicRimPool, DynamicSpecialistSummary, NeurogenesisConfig};
 use crate::plasticity::{NeuralPlasticityStats, SleepPlasticityConfig, SleepPlasticityEngine};
@@ -294,6 +296,11 @@ impl CognitiveEngine {
         &self.device
     }
 
+    /// Explicitly marks `a` and `b` as the same real-world referent so the next sleep unifies them.
+    pub fn teach_identity(&mut self, a: ConceptId, b: ConceptId) -> bool {
+        self.memory.record_explicit_identity(a, b, self.epoch)
+    }
+
     /// Persistent slow-slot conceptual context readout from the most recent epoch (`[dim]`).
     pub fn context_state(&self) -> &[f32] {
         &self.cached_context_state
@@ -410,6 +417,123 @@ impl CognitiveEngine {
                 syntactic_vec = syn.syntactic_vec;
                 unknown_ratio = syn.unknown_ratio;
                 visual_part = Some(vis_norm);
+            }
+            SensoryInput::PerceptualFrame(_) | SensoryInput::MultiFrame(_) => {
+                let frames: Vec<SensoryFrame> = match &input {
+                    SensoryInput::PerceptualFrame(f) => vec![f.clone()],
+                    SensoryInput::MultiFrame(fs) => fs.clone(),
+                    _ => Vec::new(),
+                };
+                if frames.is_empty() {
+                    is_idle = true;
+                    self.idle_streak = self.idle_streak.saturating_add(1);
+                    input_summary = "MultiFrame(empty -> Idle)".to_string();
+                } else {
+                    self.idle_streak = 0;
+                    let mut prior_nbrs: Vec<(ConceptId, f32)> = self
+                        .working_activations
+                        .iter()
+                        .filter(|(_, w)| **w >= 0.45)
+                        .map(|(&cid, &w)| (cid, w))
+                        .collect();
+                    prior_nbrs.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    prior_nbrs.truncate(4);
+
+                    let mut mod_labels: Vec<String> = Vec::with_capacity(frames.len());
+                    let mut perc_vecs: Vec<Vec<f32>> = Vec::new();
+                    let mut syn_vecs: Vec<Vec<f32>> = Vec::new();
+                    let mut unk_sum = 0.0f32;
+                    let mut text_cnt = 0usize;
+
+                    for f in &frames {
+                        mod_labels.push(
+                            f.source_summary
+                                .clone()
+                                .unwrap_or_else(|| format!("{}Frame", f.modality)),
+                        );
+                        if f.modality != ModalityId::text() {
+                            has_visual = true;
+                            let out = process_perceptual_frame(
+                                &mut self.memory,
+                                f,
+                                &prior_nbrs,
+                                self.epoch,
+                            )?;
+                            let act_w = if out.was_induced {
+                                1.0
+                            } else {
+                                out.similarity.clamp(0.75, 1.0)
+                            };
+                            direct_active.push((out.concept_id, act_w));
+                            actions.extend(out.actions);
+                            if l2_norm(&out.modality_vec) > 1e-4 {
+                                perc_vecs.push(out.modality_vec);
+                            } else if f.embedding.len() == dim && l2_norm(&f.embedding) > 1e-4 {
+                                perc_vecs.push(l2_normalize(&f.embedding));
+                            }
+                        }
+                        if let Some((lang, txt)) = &f.text {
+                            has_text = true;
+                            self.preferred_lang = lang.clone();
+                            let syn = SyntacticRelationalSpecialist::analyze_with_learner(
+                                &mut self.memory,
+                                lang,
+                                txt,
+                                &workspace_summary,
+                                None,
+                                Some(&mut self.frame_learner),
+                                self.epoch,
+                            )?;
+                            direct_active.extend(syn.active_concepts);
+                            actions.extend(syn.actions);
+                            syn_vecs.push(syn.syntactic_vec);
+                            unk_sum += syn.unknown_ratio;
+                            text_cnt += 1;
+                        }
+                    }
+
+                    is_multimodal = has_text && has_visual;
+                    if !perc_vecs.is_empty() {
+                        let parts: Vec<(&[f32], f32)> =
+                            perc_vecs.iter().map(|v| (v.as_slice(), 1.0)).collect();
+                        let blended = blend_unit_vecs(&parts, dim);
+                        visual_vec = blended.clone();
+                        visual_part = Some(blended);
+                    }
+                    if !syn_vecs.is_empty() {
+                        let parts: Vec<(&[f32], f32)> =
+                            syn_vecs.iter().map(|v| (v.as_slice(), 1.0)).collect();
+                        syntactic_vec = blend_unit_vecs(&parts, dim);
+                        unknown_ratio = unk_sum / (text_cnt.max(1) as f32);
+                    }
+                    input_summary = mod_labels.join(" + ");
+                }
+            }
+        }
+
+        // Cross-modal identity accumulation during wakefulness (complementary modalities only).
+        if !is_idle && !direct_active.is_empty() {
+            for (i, &(ci, ai)) in direct_active.iter().enumerate() {
+                for &(cj, aj) in direct_active.iter().skip(i + 1) {
+                    if ai > 0.25 && aj > 0.25 {
+                        self.memory.record_cross_modal_coactivation(
+                            ci,
+                            cj,
+                            (ai * aj).clamp(0.1, 1.0),
+                            self.epoch,
+                        );
+                    }
+                }
+                for (&cw, &aw) in &self.working_activations {
+                    if ai > 0.30 && aw >= 0.50 {
+                        self.memory.record_cross_modal_coactivation(
+                            ci,
+                            cw,
+                            (ai * aw * 0.85).clamp(0.1, 1.0),
+                            self.epoch,
+                        );
+                    }
+                }
             }
         }
 
@@ -555,6 +679,25 @@ impl CognitiveEngine {
                 synapses_pruned: report.homeostasis.synapses_pruned,
                 mean_degree: report.homeostasis.mean_degree,
             });
+            if !report.unified_concepts.is_empty() {
+                let old_working = std::mem::take(&mut self.working_activations);
+                for (cid, w) in old_working {
+                    let canon = self.memory.canonical_id(cid);
+                    let entry = self.working_activations.entry(canon).or_insert(0.0);
+                    *entry = entry.max(w);
+                }
+                for (keep, absorbed, keep_label, modalities_merged, evidence) in
+                    report.unified_concepts
+                {
+                    actions.push(CognitiveAction::UnifyConcepts {
+                        keep,
+                        absorbed,
+                        keep_label,
+                        modalities_merged,
+                        evidence,
+                    });
+                }
+            }
             for (cat_id, name, anchor_concept, member_count) in report.materialized_categories {
                 if let Some(members) = self
                     .memory
@@ -942,6 +1085,8 @@ impl CognitiveEngine {
                     | CognitiveAction::SpawnSpecialist { .. }
                     | CognitiveAction::PruneSpecialist { .. }
                     | CognitiveAction::ConsolidateNeuralWeights { .. }
+                    | CognitiveAction::InducePerceptualConcept { .. }
+                    | CognitiveAction::UnifyConcepts { .. }
             )
         });
         if (!active_concepts.is_empty()
@@ -984,6 +1129,7 @@ impl CognitiveEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input_pipeline::InputPipeline;
     use noema_core::{SemanticCategory, cosine_similarity, deterministic_unit_vec};
     use noema_memory::seed_english_lexicon;
 
@@ -2178,6 +2324,108 @@ mod tests {
         assert!(
             (actual_focus - post_reload_expected_store).abs() < 0.05,
             "reloaded policy prediction diverged: saved={post_reload_expected_store}, reloaded={actual_focus}"
+        );
+    }
+
+    #[test]
+    fn multimodal_co_occurrence_unifies_nameless_vision_and_word_in_sleep() {
+        let device = Device::flex();
+        device.seed(717);
+        let config = WorkspaceConfig {
+            num_slots: 4,
+            dim: 32,
+            memory_decay: 0.05,
+        };
+        let mut mem = seed_english_lexicon(config.dim);
+        let en = LanguageTag::en();
+
+        // Register a word-only noun with NO visual prototype yet.
+        let falcon_emb = deterministic_unit_vec(888, config.dim);
+        let c_falcon = mem
+            .insert_concept(
+                SemanticCategory::LivingBeing,
+                PartOfSpeech::Noun,
+                Some("diurnal bird of prey".to_string()),
+                falcon_emb,
+                None,
+                1,
+            )
+            .expect("insert text noun");
+        mem.bind_lexeme_hebbian("falcon", en.clone(), c_falcon, 0.95);
+
+        let model = WorkspaceModel::new(&config, &device);
+        let sleep_cfg = SleepConfig {
+            idle_trigger_streak: 4,
+            sleep_interval_ticks: 8,
+            ..Default::default()
+        };
+        let mut engine = CognitiveEngine::new(model, mem, config.clone(), device)
+            .with_sleep_config(sleep_cfg);
+
+        // 1. Vision-only pipeline sees an unfamiliar bird -> mints NAMELESS C_vis separate from C_falcon.
+        let vis_pipe = crate::input_pipeline::VisionInputPipeline::new();
+        let falcon_photo = deterministic_unit_vec(999, config.dim);
+        let vis_frame = vis_pipe
+            .encode_frame(falcon_photo.clone(), config.dim)
+            .expect("vision frame");
+        let t1 = engine
+            .step(SensoryInput::PerceptualFrame(vis_frame.clone()))
+            .expect("perceptual vision step");
+        let c_vis = t1
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                CognitiveAction::InducePerceptualConcept { assigned_id, .. } => Some(*assigned_id),
+                _ => None,
+            })
+            .expect("expected nameless perceptual induction");
+        assert_ne!(c_vis, c_falcon);
+        assert!(engine.memory().is_nameless(c_vis));
+
+        // 2. Co-present vision frame alongside text utterance `"falcon"` twice across wake epochs.
+        let txt_pipe = crate::input_pipeline::TextInputPipeline::new(en.clone());
+        let txt_frame = txt_pipe
+            .encode_frame("falcon".to_string(), config.dim)
+            .expect("text frame");
+        for _ in 0..2 {
+            engine
+                .step(SensoryInput::MultiFrame(vec![
+                    vis_frame.clone(),
+                    txt_frame.clone(),
+                ]))
+                .expect("multiframe co-occurrence");
+        }
+        // Still separate during wakefulness before sleep unification!
+        assert_eq!(engine.memory().canonical_id(c_vis), c_vis);
+
+        // 3. Sleep unifies `c_vis` into `c_falcon`.
+        let mut unified_action = false;
+        for _ in 0..8 {
+            let t = engine.step(SensoryInput::Idle).expect("idle sleep");
+            if t.actions.iter().any(|a| {
+                matches!(
+                    a,
+                    CognitiveAction::UnifyConcepts { keep, absorbed, .. }
+                        if *keep == c_falcon && *absorbed == c_vis
+                )
+            }) {
+                unified_action = true;
+                break;
+            }
+        }
+        assert!(unified_action, "expected sleep to emit UnifyConcepts({c_falcon} <- {c_vis})");
+        assert_eq!(engine.memory().canonical_id(c_vis), c_falcon);
+
+        // 4. Future vision-only probe now activates the unified concept `c_falcon` directly!
+        let post = engine
+            .step(SensoryInput::PerceptualFrame(vis_frame))
+            .expect("post-unification vision probe");
+        assert!(
+            post.active_concepts
+                .iter()
+                .any(|(cid, lbl, _)| *cid == c_falcon && lbl == "falcon"),
+            "expected vision-only frame to resolve to 'falcon' ({c_falcon}), got {:?}",
+            post.active_concepts
         );
     }
 }

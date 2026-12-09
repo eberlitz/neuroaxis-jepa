@@ -10,9 +10,9 @@ use std::time::Instant;
 use burn::prelude::*;
 use burn::tensor::DeviceKind;
 use noema_core::{
-    CognitiveAction, ConceptId, DEFAULT_CONCEPT_DIM, EpochTelemetry, LanguageTag, PartOfSpeech,
-    PolicyActionKind, SensoryInput, SpecialistKind, blend_unit_vecs, deterministic_unit_vec,
-    l2_norm, stable_hash,
+    CognitiveAction, ConceptId, DEFAULT_CONCEPT_DIM, EpochTelemetry, LanguageTag, ModalityId,
+    PartOfSpeech, PolicyActionKind, SensoryInput, SpecialistKind, blend_unit_vecs,
+    deterministic_unit_vec, l2_norm, stable_hash,
 };
 use noema_grounding::eval::{encode_concepts_matrix, query_free_text_top_k};
 use noema_grounding::{
@@ -22,15 +22,16 @@ use noema_grounding::{
 use noema_ingest::{Cifar100Dataset, Cifar100Split, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
 use noema_memory::seed_english_lexicon;
 use noema_workspace::{
-    ActiveInferencePolicy, CognitiveEngine, NUM_SPECIALISTS, NeurogenesisConfig, PolicyConfig,
-    PolicyTrainConfig, RimConfig, RimSpecialistBank, RimTrainConfig, SleepPlasticityConfig,
-    SyntacticFrameLearner, VicRegJepaConfig, WorkspaceConfig, WorkspaceModel, WorldEpisode,
-    build_narrative_episodes, build_policy_training_dataset, build_rim_training_episodes,
-    capture_english_baseline, evaluate_active_inference_policy, evaluate_bilingual_transfer,
-    evaluate_persistence_probe, evaluate_world_model, evaluate_zero_shot_generalization,
-    load_live_session, load_session_neural_state_into_engine, run_portuguese_curriculum,
-    save_live_session, train_active_inference_policy, train_jepa_bptt, train_jepa_steps,
-    train_rim_specialists, zero_shot_unseen_test_frames,
+    ActiveInferencePolicy, AudioInputPipeline, CognitiveEngine, InputPipeline, NUM_SPECIALISTS,
+    NeurogenesisConfig, PolicyConfig, PolicyTrainConfig, RimConfig, RimSpecialistBank,
+    RimTrainConfig, SensorInputPipeline, SleepPlasticityConfig, SyntacticFrameLearner,
+    TextInputPipeline, VicRegJepaConfig, VisionInputPipeline, WorkspaceConfig, WorkspaceModel,
+    WorldEpisode, build_narrative_episodes, build_policy_training_dataset,
+    build_rim_training_episodes, capture_english_baseline, evaluate_active_inference_policy,
+    evaluate_bilingual_transfer, evaluate_persistence_probe, evaluate_world_model,
+    evaluate_zero_shot_generalization, load_live_session, load_session_neural_state_into_engine,
+    run_portuguese_curriculum, save_live_session, train_active_inference_policy, train_jepa_bptt,
+    train_jepa_steps, train_rim_specialists, zero_shot_unseen_test_frames,
 };
 
 fn main() -> ExitCode {
@@ -49,6 +50,7 @@ fn main() -> ExitCode {
         "grounded-demo" => run_grounded_demo(&args[2..]),
         "neurogenesis-demo" => run_neurogenesis_demo(),
         "plasticity-demo" => run_plasticity_demo(),
+        "modality-demo" => run_modality_demo(),
         "bench-vram" => run_bench_vram(&args[2..]),
         "help" | "--help" | "-h" => {
             print_usage();
@@ -81,6 +83,7 @@ fn print_usage() {
     println!("  noema grounded-demo                            Run 5-act 256d demo with real WordNet + sleep");
     println!("  noema neurogenesis-demo                        Run sleep RIM specialist neurogenesis & pruning showcase");
     println!("  noema plasticity-demo                          Run lifelong sleep JEPA+policy mixed-replay consolidation demo");
+    println!("  noema modality-demo                            Run per-modality pipelines, nameless concepts & sleep unification demo");
     println!("  noema bench-vram [--concepts N] [--epochs E]   Benchmark 100k+ VRAM concepts & sleep loop");
 }
 
@@ -899,6 +902,30 @@ fn print_telemetry(t: &EpochTelemetry) {
             } => {
                 println!(
                     "           action=InduceConcept(surface=\"{surface}\", lang={lang}, pos={pos:?}, category={category:?}, id={assigned_id})"
+                );
+            }
+            CognitiveAction::InducePerceptualConcept {
+                modality,
+                assigned_id,
+            } => {
+                println!(
+                    "           action=InducePerceptualConcept(modality={modality}, id={assigned_id} [nameless])"
+                );
+            }
+            CognitiveAction::UnifyConcepts {
+                keep,
+                absorbed,
+                keep_label,
+                modalities_merged,
+                evidence,
+            } => {
+                let mods = modalities_merged
+                    .iter()
+                    .map(|m| m.as_str())
+                    .collect::<Vec<_>>()
+                    .join("+");
+                println!(
+                    "           action=UnifyConcepts(keep={keep} '{keep_label}' <- absorbed={absorbed}, modalities=[{mods}], ev={evidence:.2})"
                 );
             }
             CognitiveAction::BindLexeme {
@@ -2567,6 +2594,289 @@ fn run_plasticity_demo() -> Result<(), String> {
     Ok(())
 }
 
+fn run_modality_demo() -> Result<(), String> {
+    let data_root = default_data_root();
+    let cache_dir = data_root.join("cache");
+    let ckpt_dir = data_root.join("checkpoints");
+    let ground_ckpt = ckpt_dir.join("grounding_256d.bpk");
+    if !ground_ckpt.is_file() {
+        return Err(format!(
+            "missing checkpoint '{}'. Run `noema train-grounding` first.",
+            ground_ckpt.display()
+        ));
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+
+    let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset error: {e}"))?;
+    let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
+        .map_err(|e| format!("WordNet parse failed: {e}"))?;
+    let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
+        .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
+    let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
+        .map_err(|e| format!("alignment failed: {e}"))?;
+    let lexicon = SelectedLexicon::build(&wn, &cifar_keys, 4_000);
+
+    let infer_device = gpu_device.clone().without_autodiff();
+    let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&ground_ckpt)
+        .map_err(|e| format!("failed loading grounding checkpoint: {e}"))?;
+    let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
+        .map_err(|e| format!("hydration failed: {e}"))?;
+
+    let ws_cfg = WorkspaceConfig {
+        num_slots: 8,
+        dim: DEFAULT_CONCEPT_DIM,
+        memory_decay: 0.05,
+    };
+    let ws_model = if ckpt_dir.join("workspace_jepa_256d.bpk").is_file() {
+        WorkspaceModel::new(&ws_cfg, &infer_device)
+            .load_checkpoint(&ckpt_dir.join("workspace_jepa_256d.bpk"))
+            .map_err(|e| format!("failed loading workspace checkpoint: {e}"))?
+    } else {
+        WorkspaceModel::new(&ws_cfg, &infer_device)
+    };
+    let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg.clone(), gpu_device.clone())
+        .with_sleep_config(noema_memory::SleepConfig {
+            idle_trigger_streak: 8,
+            sleep_interval_ticks: 12,
+            ..Default::default()
+        });
+
+    if ckpt_dir.join("rim_specialists_256d.bpk").is_file() {
+        let rim = RimSpecialistBank::new(&RimConfig::for_dim(DEFAULT_CONCEPT_DIM), &infer_device)
+            .load_checkpoint(&ckpt_dir.join("rim_specialists_256d.bpk"))
+            .map_err(|e| format!("failed loading RIM checkpoint: {e}"))?;
+        engine = engine.with_rim_bank(rim);
+    }
+    if ckpt_dir.join("policy_256d.bpk").is_file() {
+        let pol = ActiveInferencePolicy::new(&PolicyConfig::for_dim(DEFAULT_CONCEPT_DIM), &infer_device)
+            .load_checkpoint(&ckpt_dir.join("policy_256d.bpk"))
+            .map_err(|e| format!("failed loading policy checkpoint: {e}"))?;
+        engine = engine.with_policy(pol);
+    }
+    if ckpt_dir.join("frame_learner_bilingual.json").is_file() {
+        let fl = SyntacticFrameLearner::load_json(&ckpt_dir.join("frame_learner_bilingual.json"))
+            .map_err(|e| format!("failed loading frame learner: {e}"))?;
+        engine = engine.with_frame_learner(fl);
+    }
+
+    let en = LanguageTag::en();
+    let (c_word, word_label) = engine
+        .memory()
+        .concept_order()
+        .iter()
+        .copied()
+        .find_map(|cid| {
+            let node = engine.memory().concept(cid)?;
+            if node.canonical_pos == PartOfSpeech::Noun
+                && !engine.memory().is_nameless(cid)
+                && engine.memory().concept_modalities(cid) == vec![ModalityId::text()]
+            {
+                let lbl = engine.memory().label_for(cid, &en);
+                if lbl.len() >= 4
+                    && lbl.chars().all(|c| c.is_ascii_lowercase())
+                    && engine
+                        .memory()
+                        .resolve_lexeme(&en, &lbl)
+                        .first()
+                        .map(|&(resolved, _)| resolved == cid)
+                        .unwrap_or(false)
+                {
+                    return Some((cid, lbl));
+                }
+            }
+            None
+        })
+        .ok_or_else(|| "could not locate a clean text-only WordNet noun".to_string())?;
+
+    let vis_pipe = VisionInputPipeline::new();
+    let aud_pipe = AudioInputPipeline::new();
+    let txt_pipe = TextInputPipeline::new(en.clone());
+
+    let mut novel_vis_raw = None;
+    for seed_idx in 0..32u32 {
+        let cand = deterministic_unit_vec(
+            stable_hash(format!("noema:m10:novel_vis:{seed_idx}").as_bytes()),
+            DEFAULT_CONCEPT_DIM,
+        );
+        if engine
+            .memory()
+            .match_modality_prototype(&ModalityId::vision(), &cand, 0.45)
+            .is_empty()
+        {
+            novel_vis_raw = Some(cand);
+            break;
+        }
+    }
+    let novel_vis_vec = novel_vis_raw
+        .ok_or_else(|| "failed finding orthogonal visual probe outside CIFAR".to_string())?;
+    let mut noisy_vis_vec = novel_vis_vec.clone();
+    for x in noisy_vis_vec.iter_mut().take(16) {
+        *x += 0.05;
+    }
+
+    let vis_frame = vis_pipe
+        .encode_frame(novel_vis_vec, DEFAULT_CONCEPT_DIM)
+        .map_err(|e| format!("vision encode failed: {e}"))?;
+    let noisy_vis_frame = vis_pipe
+        .encode_frame(noisy_vis_vec, DEFAULT_CONCEPT_DIM)
+        .map_err(|e| format!("noisy vision encode failed: {e}"))?;
+    let aud_frame = aud_pipe
+        .encode_frame(
+            vec![0.15, 0.88, 0.76, 0.22, 0.12, 0.45, 0.18, 0.08],
+            DEFAULT_CONCEPT_DIM,
+        )
+        .map_err(|e| format!("audio encode failed: {e}"))?;
+    let txt_frame = txt_pipe
+        .encode_frame(word_label.clone(), DEFAULT_CONCEPT_DIM)
+        .map_err(|e| format!("text encode failed: {e}"))?;
+
+    println!("\n=== Act 1: Per-Modality Pipelines & Nameless Concept Minting (Zero Retrain) ===");
+    println!("Target WordNet text-only noun: {c_word} ('{word_label}')");
+
+    let t1 = engine
+        .step(SensoryInput::PerceptualFrame(vis_frame.clone()))
+        .map_err(|e| format!("vis step failed: {e}"))?;
+    print_telemetry(&t1);
+    let c_vis = t1
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            CognitiveAction::InducePerceptualConcept { assigned_id, .. } => Some(*assigned_id),
+            _ => None,
+        })
+        .ok_or_else(|| "expected nameless vision concept C_vis to be induced".to_string())?;
+
+    let t2 = engine
+        .step(SensoryInput::PerceptualFrame(noisy_vis_frame))
+        .map_err(|e| format!("noisy vis step failed: {e}"))?;
+    let re_induced = t2
+        .actions
+        .iter()
+        .any(|a| matches!(a, CognitiveAction::InducePerceptualConcept { .. }));
+    let repeated_same = t2.active_concepts.iter().any(|(c, _, _)| *c == c_vis);
+
+    let t3 = engine
+        .step(SensoryInput::PerceptualFrame(aud_frame.clone()))
+        .map_err(|e| format!("audio step failed: {e}"))?;
+    print_telemetry(&t3);
+    let c_aud = t3
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            CognitiveAction::InducePerceptualConcept { assigned_id, .. } => Some(*assigned_id),
+            _ => None,
+        })
+        .ok_or_else(|| "expected nameless audio concept C_aud to be induced".to_string())?;
+    println!(
+        "Nameless check: c_vis={c_vis} (nameless={}, repeat_hit={repeated_same}, re_induced={re_induced}), c_aud={c_aud} (nameless={})",
+        engine.memory().is_nameless(c_vis),
+        engine.memory().is_nameless(c_aud)
+    );
+    if !repeated_same || re_induced || c_vis == c_word || c_aud == c_word || c_vis == c_aud {
+        return Err("perceptual induction or repeat re-identification check failed".to_string());
+    }
+
+    println!("\n=== Act 2: Cross-Modal Co-Occurrence in Wakefulness (Still Separate) ===");
+    for _ in 0..2 {
+        engine
+            .step(SensoryInput::MultiFrame(vec![
+                vis_frame.clone(),
+                txt_frame.clone(),
+            ]))
+            .map_err(|e| format!("vis+text multiframe failed: {e}"))?;
+        engine
+            .step(SensoryInput::MultiFrame(vec![
+                aud_frame.clone(),
+                vis_frame.clone(),
+            ]))
+            .map_err(|e| format!("aud+vis multiframe failed: {e}"))?;
+    }
+    println!(
+        "Pre-sleep canonical IDs: canon(c_vis)={}, canon(c_aud)={}, nameless_count={}",
+        engine.memory().canonical_id(c_vis),
+        engine.memory().canonical_id(c_aud),
+        engine.memory().nameless_concept_count()
+    );
+
+    println!("\n=== Act 3: Sleep Concept Unification (`UnifyConcepts`) ===");
+    let mut unifications = 0usize;
+    for _ in 0..12 {
+        let t = engine
+            .step(SensoryInput::Idle)
+            .map_err(|e| format!("sleep step failed: {e}"))?;
+        let u_cnt = t
+            .actions
+            .iter()
+            .filter(|a| matches!(a, CognitiveAction::UnifyConcepts { .. }))
+            .count();
+        if u_cnt > 0 {
+            unifications += u_cnt;
+            print_telemetry(&t);
+            break;
+        }
+    }
+    let post_mods: Vec<String> = engine
+        .memory()
+        .concept_modalities(c_word)
+        .into_iter()
+        .map(|m| m.0)
+        .collect();
+    println!(
+        "Post-sleep unified({unifications} merges): canon(c_vis)={}, canon(c_aud)={}, '{word_label}' modalities=[{}], merged_aliases={}",
+        engine.memory().canonical_id(c_vis),
+        engine.memory().canonical_id(c_aud),
+        post_mods.join(", "),
+        engine.memory().merged_alias_count()
+    );
+    if engine.memory().canonical_id(c_vis) != c_word || engine.memory().canonical_id(c_aud) != c_word {
+        return Err("expected c_vis and c_aud to unify into c_word during sleep".to_string());
+    }
+
+    println!("\n=== Act 4: Post-Unification Modality Probes + CBOR v3 Persistence ===");
+    let v_probe = engine
+        .step(SensoryInput::PerceptualFrame(vis_frame.clone()))
+        .map_err(|e| format!("post-unify vision probe failed: {e}"))?;
+    print_telemetry(&v_probe);
+    let a_probe = engine
+        .step(SensoryInput::PerceptualFrame(aud_frame.clone()))
+        .map_err(|e| format!("post-unify audio probe failed: {e}"))?;
+    print_telemetry(&a_probe);
+    let vis_ok = v_probe.active_concepts.iter().any(|(c, _, _)| *c == c_word);
+    let aud_ok = a_probe.active_concepts.iter().any(|(c, _, _)| *c == c_word);
+    println!("Vision-only hits '{word_label}': {vis_ok} | Audio-only hits '{word_label}': {aud_ok}");
+
+    let tmp_dir = std::env::temp_dir().join(format!("noema_modality_demo_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    save_live_session(&engine, &tmp_dir).map_err(|e| format!("save cbor v3 failed: {e}"))?;
+    let (rel_mem, rel_fl) = load_live_session(&tmp_dir)
+        .map_err(|e| format!("load cbor v3 failed: {e}"))?
+        .ok_or_else(|| "missing saved modality session".to_string())?;
+    let mut reloaded = CognitiveEngine::new(
+        WorkspaceModel::new(&ws_cfg, &infer_device),
+        rel_mem,
+        ws_cfg,
+        gpu_device,
+    )
+    .with_frame_learner(rel_fl);
+    let _ = load_session_neural_state_into_engine(&mut reloaded, &tmp_dir)
+        .map_err(|e| format!("neural reload failed: {e}"))?;
+    let rel_probe = reloaded
+        .step(SensoryInput::PerceptualFrame(aud_frame))
+        .map_err(|e| format!("reloaded audio probe failed: {e}"))?;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let rel_ok = rel_probe.active_concepts.iter().any(|(c, _, _)| *c == c_word)
+        && reloaded.memory().canonical_id(c_vis) == c_word;
+    println!("CBOR v3 persistence check: reloaded_canon_match={rel_ok}");
+    if !vis_ok || !aud_ok || !rel_ok {
+        return Err("post-unification lookup or CBOR v3 reload failed".to_string());
+    }
+    Ok(())
+}
+
 fn print_chat_help() {
     println!("Interactive `noema chat` commands:");
     println!("  <text>                         Send utterance in active language");
@@ -2576,6 +2886,8 @@ fn print_chat_help() {
     println!("  /teach <lang> <word> = <en>    Bind foreign word online onto existing English concept");
     println!("  /sleep                         Run 12 Idle ticks to trigger sleep consolidation");
     println!("  /inspect <word>                Inspect concept category, POS, relations & edges");
+    println!("  /sense <audio|sensor|vision> <f1 f2 ...>  Send perceptual frame via modality pipeline");
+    println!("  /unify <C_id> = <word>         Link nameless/concept ID with word for next sleep unification");
     println!("  /good | /bad                   Reinforce (+) or penalize (-) last policy choice for next sleep");
     println!("  /prefer <ruminate|focus|store|respond>  Teach preferred action on the previous context");
     println!("  /stats                         Show memory graph, plasticity & engine stats");
@@ -2647,10 +2959,12 @@ fn run_chat(args: &[String]) -> Result<(), String> {
             };
             let ps = engine.plasticity_stats();
             println!(
-                "epoch={} | lang={} | concepts={} | synapses={} (mean_deg={:.2}, max_deg={}) | episodes={} | sleep_cycles={} | emergent_cats={} ({}) | dyn_rims={} | plasticity(jepa_upd={}, pol_upd={}, pend_fb={})",
+                "epoch={} | lang={} | concepts={} (nameless={}, merged={}) | synapses={} (mean_deg={:.2}, max_deg={}) | episodes={} | sleep_cycles={} | emergent_cats={} ({}) | dyn_rims={} | plasticity(jepa_upd={}, pol_upd={}, pend_fb={})",
                 engine.epoch(),
                 engine.preferred_lang(),
                 m.concept_count(),
+                m.nameless_concept_count(),
+                m.merged_alias_count(),
                 m.total_synapse_count(),
                 m.mean_synapse_degree(),
                 m.max_synapse_degree(),
@@ -2663,6 +2977,78 @@ fn run_chat(args: &[String]) -> Result<(), String> {
                 ps.policy_updates,
                 ps.pending_explicit_feedback
             );
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/sense ") {
+            let mut toks = rest.split_whitespace();
+            let Some(kind) = toks.next() else {
+                println!("Usage: /sense <audio|sensor|vision> <f1 f2 ...>");
+                continue;
+            };
+            let vals: Vec<f32> = toks.filter_map(|s| s.parse::<f32>().ok()).collect();
+            if vals.is_empty() {
+                println!("Provide numeric feature values after modality name.");
+                continue;
+            }
+            let dim = engine.workspace_config().dim;
+            let frame_res = match kind.to_ascii_lowercase().as_str() {
+                "audio" => AudioInputPipeline::new().encode_frame(vals, dim),
+                "sensor" => SensorInputPipeline::sensor().encode_frame(vals, dim),
+                "motor" => SensorInputPipeline::motor().encode_frame(vals, dim),
+                "vision" => {
+                    let seed = vals.iter().fold(0u64, |acc, v| acc ^ v.to_bits() as u64);
+                    let mut dense = vec![0.0f32; dim];
+                    for (i, dst) in dense.iter_mut().enumerate() {
+                        *dst = vals[i % vals.len()];
+                    }
+                    let basis = deterministic_unit_vec(seed.wrapping_add(13), dim);
+                    let emb = blend_unit_vecs(&[(&dense, 0.65), (&basis, 0.35)], dim);
+                    VisionInputPipeline::new().encode_frame(emb, dim)
+                }
+                other => {
+                    println!("Unsupported modality '{other}'. Use audio, sensor, motor, or vision.");
+                    continue;
+                }
+            };
+            match frame_res {
+                Ok(frame) => {
+                    let t = engine
+                        .step(SensoryInput::PerceptualFrame(frame))
+                        .map_err(|e| format!("sense step failed: {e}"))?;
+                    dirty = true;
+                    print_telemetry(&t);
+                }
+                Err(e) => println!("Encode error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/unify ") {
+            let Some((left, right)) = rest.split_once('=') else {
+                println!("Usage: /unify <C_id> = <word>");
+                continue;
+            };
+            let id_num = left.trim().trim_start_matches('C').trim_start_matches('c').parse::<u32>();
+            let Ok(num) = id_num else {
+                println!("Invalid ConceptId '{}'. Example: /unify C4073 = falcon", left.trim());
+                continue;
+            };
+            let target_word = right.trim();
+            let cur_lang = engine.preferred_lang().clone();
+            let word_cid = engine
+                .memory()
+                .resolve_lexeme(&cur_lang, target_word)
+                .first()
+                .copied()
+                .or_else(|| engine.memory().resolve_lexeme(&LanguageTag::en(), target_word).first().copied())
+                .map(|(cid, _)| cid);
+            match word_cid {
+                Some(wc) if engine.teach_identity(ConceptId(num), wc) => {
+                    dirty = true;
+                    println!("Linked C{num} <-> '{target_word}' ({wc}) for sleep unification (/sleep).");
+                }
+                Some(_) => println!("Could not link C{num} to '{target_word}'."),
+                None => println!("Unknown word '{target_word}'."),
+            }
             continue;
         }
         if trimmed == "/good" {

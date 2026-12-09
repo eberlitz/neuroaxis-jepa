@@ -16,7 +16,7 @@ use std::io::{BufReader, BufWriter};
 use std::path::Path;
 
 use noema_core::{
-    CategoryId, ConceptId, ConceptNode, EmergentCategory, LanguageTag, PartOfSpeech,
+    CategoryId, ConceptId, ConceptNode, EmergentCategory, LanguageTag, ModalityId, PartOfSpeech,
     SemanticCategory, SemanticRelationKind, blend_unit_vecs, cosine_similarity,
     deterministic_unit_vec, english_lemma_candidates_with_pos, l2_norm, l2_normalize,
     normalize_token, portuguese_lemma_candidates_with_pos, stable_hash,
@@ -109,6 +109,23 @@ fn default_next_category_id() -> u32 {
     1
 }
 
+fn default_min_unify_cooccurrences() -> u32 {
+    2
+}
+
+fn default_min_unify_strength() -> f32 {
+    0.90
+}
+
+/// Accumulated cross-modal co-activation / teaching evidence linking two concepts as the same referent.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct IdentityEvidence {
+    pub co_occurrences: u32,
+    pub strength: f32,
+    pub explicit_links: u32,
+    pub last_epoch: u64,
+}
+
 /// Configuration for offline sleep replay and consolidation during `Idle` streaks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SleepConfig {
@@ -122,6 +139,10 @@ pub struct SleepConfig {
     pub min_emergent_cluster_members: usize,
     #[serde(default = "default_min_emergent_cohesion")]
     pub min_emergent_cohesion: f32,
+    #[serde(default = "default_min_unify_cooccurrences")]
+    pub min_unify_cooccurrences: u32,
+    #[serde(default = "default_min_unify_strength")]
+    pub min_unify_strength: f32,
 }
 
 impl Default for SleepConfig {
@@ -135,6 +156,8 @@ impl Default for SleepConfig {
             homeostasis: HomeostasisConfig::default(),
             min_emergent_cluster_members: default_min_emergent_cluster_members(),
             min_emergent_cohesion: default_min_emergent_cohesion(),
+            min_unify_cooccurrences: default_min_unify_cooccurrences(),
+            min_unify_strength: default_min_unify_strength(),
         }
     }
 }
@@ -146,9 +169,10 @@ pub struct SleepConsolidationReport {
     pub synapses_strengthened: usize,
     pub homeostasis: HomeostasisReport,
     pub materialized_categories: Vec<(CategoryId, String, ConceptId, usize)>,
+    pub unified_concepts: Vec<(ConceptId, ConceptId, String, Vec<ModalityId>, f32)>,
 }
 
-const MEMORY_SNAPSHOT_VERSION: u32 = 2;
+const MEMORY_SNAPSHOT_VERSION: u32 = 3;
 const MAX_SAVED_FRAMES: usize = 2048;
 
 type SerializedLexiconEntry = (LanguageTag, String, Vec<(ConceptId, f32)>);
@@ -180,6 +204,12 @@ struct AssociativeMemorySnapshot {
     next_category_id: u32,
     #[serde(default)]
     saved_frames: Vec<SavedFrameContext>,
+    #[serde(default)]
+    modality_prototypes: Vec<(ConceptId, ModalityId, Vec<f32>)>,
+    #[serde(default)]
+    merged_into: Vec<(ConceptId, ConceptId)>,
+    #[serde(default)]
+    identity_evidence: Vec<(ConceptId, ConceptId, IdentityEvidence)>,
 }
 
 /// Dual-tier associative memory combining compact flat embeddings, Hebbian concept
@@ -193,6 +223,9 @@ pub struct AssociativeMemory {
     concept_order: Vec<ConceptId>,
     concept_to_row: HashMap<ConceptId, usize>,
     visual_prototypes: HashMap<ConceptId, Vec<f32>>,
+    modality_prototypes: HashMap<(ConceptId, ModalityId), Vec<f32>>,
+    merged_into: HashMap<ConceptId, ConceptId>,
+    identity_evidence: HashMap<(ConceptId, ConceptId), IdentityEvidence>,
     lexicon: HashMap<(LanguageTag, String), Vec<(ConceptId, f32)>>,
     reverse_lexicon: HashMap<(ConceptId, LanguageTag), Vec<(String, f32)>>,
     exceptions: HashMap<(LanguageTag, String), String>,
@@ -219,6 +252,9 @@ impl AssociativeMemory {
             concept_order: Vec::new(),
             concept_to_row: HashMap::new(),
             visual_prototypes: HashMap::new(),
+            modality_prototypes: HashMap::new(),
+            merged_into: HashMap::new(),
+            identity_evidence: HashMap::new(),
             lexicon: HashMap::new(),
             reverse_lexicon: HashMap::new(),
             exceptions: HashMap::new(),
@@ -239,9 +275,67 @@ impl AssociativeMemory {
         self.dim
     }
 
+    /// Number of dense matrix rows allocated in `embedding_data` (including absorbed alias rows).
+    pub fn embedding_row_count(&self) -> usize {
+        self.concept_order.len()
+    }
+
     /// Number of registered concepts.
     pub fn concept_count(&self) -> usize {
         self.concepts.len()
+    }
+
+    /// Resolves `id` through any sleep-time concept unifications (`merged_into`) to its canonical `ConceptId`.
+    pub fn canonical_id(&self, mut id: ConceptId) -> ConceptId {
+        if self.merged_into.is_empty() {
+            return id;
+        }
+        for _ in 0..16 {
+            let Some(&next) = self.merged_into.get(&id) else {
+                break;
+            };
+            if next == id {
+                break;
+            }
+            id = next;
+        }
+        id
+    }
+
+    /// Number of currently live nameless perceptual concepts (without any surface words yet).
+    pub fn nameless_concept_count(&self) -> usize {
+        self.concepts.values().filter(|n| n.nameless).count()
+    }
+
+    /// Number of concept aliases merged into canonical concepts via sleep unification.
+    pub fn merged_alias_count(&self) -> usize {
+        self.merged_into.len()
+    }
+
+    /// Returns `true` if `id` (or its canonical target) currently has no attached surface words.
+    pub fn is_nameless(&self, id: ConceptId) -> bool {
+        let cid = self.canonical_id(id);
+        self.concepts.get(&cid).map(|n| n.nameless).unwrap_or(false)
+    }
+
+    /// Returns all sorted [`ModalityId`] channels currently grounded for `id` (including `"text"` if named).
+    pub fn concept_modalities(&self, id: ConceptId) -> Vec<ModalityId> {
+        let cid = self.canonical_id(id);
+        let mut mods: Vec<ModalityId> = self
+            .modality_prototypes
+            .keys()
+            .filter(|(c, _)| *c == cid)
+            .map(|(_, m)| m.clone())
+            .collect();
+        if self.visual_prototypes.contains_key(&cid) && !mods.contains(&ModalityId::vision()) {
+            mods.push(ModalityId::vision());
+        }
+        if self.concepts.get(&cid).map(|n| !n.nameless).unwrap_or(false) {
+            mods.push(ModalityId::text());
+        }
+        mods.sort();
+        mods.dedup();
+        mods
     }
 
     /// Number of stored episodic snapshots.
@@ -422,6 +516,8 @@ impl AssociativeMemory {
             origin_epoch,
             provisional: false,
             emergent_category: None,
+            origin_modality: None,
+            nameless: false,
         };
 
         let row = self.concept_order.len();
@@ -431,7 +527,10 @@ impl AssociativeMemory {
         self.embedding_data.extend_from_slice(&l2_normalize(&embedding));
         self.synapses.push(Vec::new());
         if let Some(vis) = visual_prototype {
-            self.visual_prototypes.insert(id, l2_normalize(&vis));
+            let norm_vis = l2_normalize(&vis);
+            self.visual_prototypes.insert(id, norm_vis.clone());
+            self.modality_prototypes
+                .insert((id, ModalityId::vision()), norm_vis);
         }
 
         Ok(id)
@@ -564,14 +663,16 @@ impl AssociativeMemory {
         out
     }
 
-    /// Returns metadata for a concept if present.
+    /// Returns metadata for a concept if present (resolving canonical aliases).
     pub fn concept(&self, id: ConceptId) -> Option<&ConceptNode> {
-        self.concepts.get(&id)
+        let cid = self.canonical_id(id);
+        self.concepts.get(&cid)
     }
 
-    /// Returns the concept embedding slice if present.
+    /// Returns the concept embedding slice if present (resolving canonical aliases).
     pub fn concept_embedding(&self, id: ConceptId) -> Option<&[f32]> {
-        let &row = self.concept_to_row.get(&id)?;
+        let cid = self.canonical_id(id);
+        let &row = self.concept_to_row.get(&cid)?;
         let start = row.checked_mul(self.dim)?;
         let end = start.checked_add(self.dim)?;
         self.embedding_data.get(start..end)
@@ -579,7 +680,155 @@ impl AssociativeMemory {
 
     /// Returns the visual prototype embedding for a concept if grounded visually.
     pub fn visual_prototype(&self, id: ConceptId) -> Option<&[f32]> {
-        self.visual_prototypes.get(&id).map(Vec::as_slice)
+        let cid = self.canonical_id(id);
+        self.visual_prototypes.get(&cid).map(Vec::as_slice)
+    }
+
+    /// Sets or updates a normalized perceptual prototype for `(id, modality)`.
+    pub fn set_modality_prototype(
+        &mut self,
+        id: ConceptId,
+        modality: ModalityId,
+        proto: Vec<f32>,
+    ) -> Result<(), MemoryError> {
+        if proto.len() != self.dim {
+            return Err(MemoryError::DimensionMismatch {
+                expected: self.dim,
+                actual: proto.len(),
+            });
+        }
+        let cid = self.canonical_id(id);
+        if !self.concepts.contains_key(&cid) {
+            return Ok(());
+        }
+        let norm = l2_normalize(&proto);
+        if modality == ModalityId::vision() {
+            self.visual_prototypes.insert(cid, norm.clone());
+            if let Some(node) = self.concepts.get_mut(&cid) {
+                node.has_visual_prototype = true;
+            }
+        }
+        self.modality_prototypes.insert((cid, modality), norm);
+        Ok(())
+    }
+
+    /// Returns the perceptual prototype embedding stored for `(id, modality)` if present.
+    pub fn modality_prototype(&self, id: ConceptId, modality: &ModalityId) -> Option<&[f32]> {
+        let cid = self.canonical_id(id);
+        if let Some(p) = self.modality_prototypes.get(&(cid, modality.clone())) {
+            return Some(p.as_slice());
+        }
+        if *modality == ModalityId::vision() {
+            return self.visual_prototypes.get(&cid).map(Vec::as_slice);
+        }
+        None
+    }
+
+    /// Matches `embedding` against all live concepts holding a prototype in `modality`.
+    pub fn match_modality_prototype(
+        &self,
+        modality: &ModalityId,
+        embedding: &[f32],
+        min_similarity: f32,
+    ) -> Vec<(ConceptId, f32)> {
+        if embedding.len() != self.dim || l2_norm(embedding) <= 1e-4 {
+            return Vec::new();
+        }
+        let mut matches: Vec<(ConceptId, f32)> = self
+            .modality_prototypes
+            .iter()
+            .filter_map(|((cid, mod_id), proto)| {
+                if mod_id != modality || !self.concepts.contains_key(cid) {
+                    return None;
+                }
+                let sim = cosine_similarity(embedding, proto);
+                (sim >= min_similarity).then_some((*cid, sim))
+            })
+            .collect();
+        if *modality == ModalityId::vision() && matches.is_empty() {
+            for (&cid, proto) in &self.visual_prototypes {
+                if !self.concepts.contains_key(&cid) {
+                    continue;
+                }
+                let sim = cosine_similarity(embedding, proto);
+                if sim >= min_similarity {
+                    matches.push((cid, sim));
+                }
+            }
+        }
+        matches.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        matches
+    }
+
+    /// Matches an incoming perceptual vector against existing prototypes in `modality`, or
+    /// induces a brand-new **nameless** perceptual concept when unfamiliar (`best_sim < match_threshold`).
+    /// Returns `(concept_id, similarity, was_induced)`.
+    pub fn match_or_induce_perceptual_concept(
+        &mut self,
+        modality: ModalityId,
+        embedding: &[f32],
+        match_threshold: f32,
+        active_neighbors: &[(ConceptId, f32)],
+        epoch: u64,
+    ) -> Result<(ConceptId, f32, bool), MemoryError> {
+        if embedding.len() != self.dim {
+            return Err(MemoryError::DimensionMismatch {
+                expected: self.dim,
+                actual: embedding.len(),
+            });
+        }
+        let norm = l2_normalize(embedding);
+        if l2_norm(&norm) <= 1e-4 {
+            return Err(MemoryError::DimensionMismatch {
+                expected: self.dim,
+                actual: 0,
+            });
+        }
+
+        let hits = self.match_modality_prototype(&modality, &norm, match_threshold);
+        if let Some(&(best_cid, best_sim)) = hits.first() {
+            if self
+                .concepts
+                .get(&best_cid)
+                .map(|n| n.nameless)
+                .unwrap_or(false)
+            {
+                if let Some(old_proto) = self.modality_prototype(best_cid, &modality).map(ToOwned::to_owned) {
+                    let blended = blend_unit_vecs(&[(&old_proto, 0.90), (&norm, 0.10)], self.dim);
+                    self.set_modality_prototype(best_cid, modality, blended)?;
+                }
+                if let Some(old_emb) = self.concept_embedding(best_cid).map(ToOwned::to_owned) {
+                    let updated_emb = blend_unit_vecs(&[(&old_emb, 0.90), (&norm, 0.10)], self.dim);
+                    self.set_concept_embedding(best_cid, updated_emb);
+                }
+            }
+            return Ok((best_cid, best_sim, false));
+        }
+
+        let vis_opt = if modality == ModalityId::vision() {
+            Some(norm.clone())
+        } else {
+            None
+        };
+        let new_id = self.insert_concept(
+            SemanticCategory::Unknown,
+            PartOfSpeech::Unknown,
+            None,
+            norm.clone(),
+            vis_opt,
+            epoch,
+        )?;
+        if let Some(node) = self.concepts.get_mut(&new_id) {
+            node.origin_modality = Some(modality.clone());
+            node.nameless = true;
+        }
+        self.set_modality_prototype(new_id, modality, norm)?;
+        for &(nbr, act) in active_neighbors {
+            if act > 0.15 {
+                self.add_synapse(new_id, nbr, (0.35 * act).clamp(0.15, 0.70));
+            }
+        }
+        Ok((new_id, 1.0, true))
     }
 
     /// Looks up all `(ConceptId, confidence)` bindings for `(lang, surface)`.
@@ -596,26 +845,36 @@ impl AssociativeMemory {
     }
 
     /// Returns a human-readable label for `id` in `preferred_lang`, falling back to `"en"`,
-    /// any other bound language, or `#<id>`.
+    /// any other bound language, `[modality:id]` for nameless concepts, or `id`.
     pub fn label_for(&self, id: ConceptId, preferred_lang: &LanguageTag) -> String {
-        if let Some(entries) = self.reverse_lexicon.get(&(id, preferred_lang.clone())) {
+        let cid = self.canonical_id(id);
+        if let Some(entries) = self.reverse_lexicon.get(&(cid, preferred_lang.clone())) {
             if let Some((word, _)) = entries.first() {
                 return word.clone();
             }
         }
-        if let Some(entries) = self.reverse_lexicon.get(&(id, LanguageTag::en())) {
+        if let Some(entries) = self.reverse_lexicon.get(&(cid, LanguageTag::en())) {
             if let Some((word, _)) = entries.first() {
                 return word.clone();
             }
         }
-        for ((cid, _lang), entries) in &self.reverse_lexicon {
-            if *cid == id {
+        if self.concepts.get(&cid).is_some_and(|n| n.nameless) {
+            if let Some(Some(mod_id)) = self.concepts.get(&cid).map(|n| &n.origin_modality) {
+                return format!("[{mod_id}:{cid}]");
+            }
+            return format!("{cid}");
+        }
+        for ((entry_cid, _lang), entries) in &self.reverse_lexicon {
+            if *entry_cid == cid {
                 if let Some((word, _)) = entries.first() {
                     return word.clone();
                 }
             }
         }
-        format!("{id}")
+        if let Some(Some(mod_id)) = self.concepts.get(&cid).map(|n| &n.origin_modality) {
+            return format!("[{mod_id}:{cid}]");
+        }
+        format!("{cid}")
     }
 
     /// Binds or strengthens `(lang, surface) -> concept` online without retraining neural weights.
@@ -627,8 +886,12 @@ impl AssociativeMemory {
         confidence_delta: f32,
     ) -> f32 {
         let normalized = normalize_token(surface);
+        let concept = self.canonical_id(concept);
         if normalized.is_empty() || !self.concepts.contains_key(&concept) {
             return 0.0;
+        }
+        if let Some(node) = self.concepts.get_mut(&concept) {
+            node.nameless = false;
         }
 
         let entries = self.lexicon.entry((lang.clone(), normalized.clone())).or_default();
@@ -665,6 +928,8 @@ impl AssociativeMemory {
 
     /// Adds or reinforces a symmetric associative synapse between two concepts.
     pub fn add_synapse(&mut self, a: ConceptId, b: ConceptId, weight: f32) {
+        let a = self.canonical_id(a);
+        let b = self.canonical_id(b);
         if a == b {
             return;
         }
@@ -679,6 +944,8 @@ impl AssociativeMemory {
 
     /// Returns the synaptic weight between `a` and `b`.
     pub fn synapse_weight(&self, a: ConceptId, b: ConceptId) -> f32 {
+        let a = self.canonical_id(a);
+        let b = self.canonical_id(b);
         let Some(&row_a) = self.concept_to_row.get(&a) else {
             return 0.0;
         };
@@ -850,7 +1117,8 @@ impl AssociativeMemory {
 
         // 2. Semantic embedding cosine candidates from workspace query.
         for &(cid, sim) in semantic_hits {
-            if sim > 0.15 && sim.is_finite() {
+            let cid = self.canonical_id(cid);
+            if sim > 0.15 && sim.is_finite() && self.concepts.contains_key(&cid) {
                 *scores.entry(cid).or_insert(0.0) += sim * 0.65;
             }
         }
@@ -1078,12 +1346,365 @@ impl AssociativeMemory {
 
         let homeostasis = self.apply_homeostasis(&cfg.homeostasis, false);
         let materialized_categories = self.discover_emergent_categories(cfg, sleep_cycle);
+        let unified_concepts = self.unify_concepts_in_sleep(cfg);
         SleepConsolidationReport {
             replayed_episodes,
             synapses_strengthened,
             homeostasis,
             materialized_categories,
+            unified_concepts,
         }
+    }
+
+    fn has_disjoint_perceptual_modalities(&self, a: ConceptId, b: ConceptId) -> bool {
+        let mut mods_a: Vec<ModalityId> = self
+            .modality_prototypes
+            .keys()
+            .filter(|(c, _)| *c == a)
+            .map(|(_, m)| m.clone())
+            .collect();
+        if self.visual_prototypes.contains_key(&a) && !mods_a.contains(&ModalityId::vision()) {
+            mods_a.push(ModalityId::vision());
+        }
+        let mut mods_b: Vec<ModalityId> = self
+            .modality_prototypes
+            .keys()
+            .filter(|(c, _)| *c == b)
+            .map(|(_, m)| m.clone())
+            .collect();
+        if self.visual_prototypes.contains_key(&b) && !mods_b.contains(&ModalityId::vision()) {
+            mods_b.push(ModalityId::vision());
+        }
+        !mods_a.iter().any(|ma| mods_b.contains(ma))
+    }
+
+    /// Records cross-modal co-activation evidence between `a` and `b` during wakefulness,
+    /// guarded so only complementary modalities with at least one nameless concept accumulate merge evidence.
+    pub fn record_cross_modal_coactivation(
+        &mut self,
+        a: ConceptId,
+        b: ConceptId,
+        strength: f32,
+        epoch: u64,
+    ) -> bool {
+        let ca = self.canonical_id(a);
+        let cb = self.canonical_id(b);
+        if ca == cb {
+            return false;
+        }
+        let (Some(na), Some(nb)) = (self.concepts.get(&ca), self.concepts.get(&cb)) else {
+            return false;
+        };
+        let is_closed = |pos: PartOfSpeech| {
+            matches!(
+                pos,
+                PartOfSpeech::Determiner
+                    | PartOfSpeech::Pronoun
+                    | PartOfSpeech::Conjunction
+                    | PartOfSpeech::SpatialPreposition
+                    | PartOfSpeech::Adverb
+            )
+        };
+        if is_closed(na.canonical_pos) || is_closed(nb.canonical_pos) {
+            return false;
+        }
+        if !self.is_nameless(ca) && !self.is_nameless(cb) {
+            return false;
+        }
+        if !self.has_disjoint_perceptual_modalities(ca, cb) {
+            return false;
+        }
+        let key = if ca <= cb { (ca, cb) } else { (cb, ca) };
+        let entry = self.identity_evidence.entry(key).or_default();
+        entry.co_occurrences = entry.co_occurrences.saturating_add(1);
+        entry.strength += strength.clamp(0.05, 1.0);
+        entry.last_epoch = epoch;
+        true
+    }
+
+    /// Explicitly marks `a` and `b` as the same real-world referent so the next sleep unifies them.
+    pub fn record_explicit_identity(&mut self, a: ConceptId, b: ConceptId, epoch: u64) -> bool {
+        let ca = self.canonical_id(a);
+        let cb = self.canonical_id(b);
+        if ca == cb || !self.concepts.contains_key(&ca) || !self.concepts.contains_key(&cb) {
+            return false;
+        }
+        let key = if ca <= cb { (ca, cb) } else { (cb, ca) };
+        let entry = self.identity_evidence.entry(key).or_default();
+        entry.explicit_links = entry.explicit_links.saturating_add(1);
+        entry.strength += 1.25;
+        entry.last_epoch = epoch;
+        true
+    }
+
+    fn zero_embedding_row(&mut self, cid: ConceptId) {
+        if self.dim == 0 {
+            return;
+        }
+        let Some(&row) = self.concept_to_row.get(&cid) else {
+            return;
+        };
+        let Some(start) = row.checked_mul(self.dim) else {
+            return;
+        };
+        let Some(end) = start.checked_add(self.dim) else {
+            return;
+        };
+        if let Some(dst) = self.embedding_data.get_mut(start..end) {
+            dst.fill(0.0);
+            if !self.dirty_embedding_rows.contains(&row) {
+                self.dirty_embedding_rows.push(row);
+            }
+        }
+    }
+
+    /// Unifies duplicate modality-specific concepts (`C_word` + `C_vis` / `C_audio`) into one
+    /// canonical multimodal concept once cross-modal evidence or explicit teaching exceeds threshold.
+    pub fn unify_concepts_in_sleep(
+        &mut self,
+        cfg: &SleepConfig,
+    ) -> Vec<(ConceptId, ConceptId, String, Vec<ModalityId>, f32)> {
+        let mut candidates: Vec<((ConceptId, ConceptId), IdentityEvidence)> = self
+            .identity_evidence
+            .iter()
+            .filter(|(_, ev)| {
+                ev.explicit_links >= 1
+                    || (ev.co_occurrences >= cfg.min_unify_cooccurrences
+                        && ev.strength >= cfg.min_unify_strength)
+            })
+            .map(|(&pair, ev)| (pair, ev.clone()))
+            .collect();
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        candidates.sort_by(|a, b| {
+            b.1.explicit_links
+                .cmp(&a.1.explicit_links)
+                .then_with(|| b.1.strength.total_cmp(&a.1.strength))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let mut unified = Vec::new();
+
+        for ((raw_a, raw_b), ev) in candidates {
+            let ca = self.canonical_id(raw_a);
+            let cb = self.canonical_id(raw_b);
+            if ca == cb || !self.concepts.contains_key(&ca) || !self.concepts.contains_key(&cb) {
+                continue;
+            }
+            if ev.explicit_links == 0
+                && ((!self.is_nameless(ca) && !self.is_nameless(cb))
+                    || !self.has_disjoint_perceptual_modalities(ca, cb))
+            {
+                continue;
+            }
+
+            let a_named = !self.is_nameless(ca);
+            let b_named = !self.is_nameless(cb);
+            let (keep, absorbed) = if a_named && !b_named {
+                (ca, cb)
+            } else if b_named && !a_named {
+                (cb, ca)
+            } else if ca <= cb {
+                (ca, cb)
+            } else {
+                (cb, ca)
+            };
+
+            // 1. Migrate perceptual prototypes & clear absorbed prototype slots.
+            let abs_mods: Vec<(ModalityId, Vec<f32>)> = self
+                .modality_prototypes
+                .keys()
+                .filter(|(c, _)| *c == absorbed)
+                .filter_map(|(c, m)| {
+                    self.modality_prototypes
+                        .get(&(*c, m.clone()))
+                        .map(|v| (m.clone(), v.clone()))
+                })
+                .collect();
+            for (m, _) in &abs_mods {
+                self.modality_prototypes.remove(&(absorbed, m.clone()));
+            }
+            if let Some(vis) = self.visual_prototypes.remove(&absorbed) {
+                if !abs_mods.iter().any(|(m, _)| *m == ModalityId::vision()) {
+                    let existing = self.visual_prototypes.get(&keep).cloned();
+                    let next_vis = match existing {
+                        Some(kv) => blend_unit_vecs(&[(&kv, 0.70), (&vis, 0.30)], self.dim),
+                        None => vis,
+                    };
+                    self.visual_prototypes.insert(keep, next_vis.clone());
+                    self.modality_prototypes
+                        .insert((keep, ModalityId::vision()), next_vis);
+                }
+            }
+            for (m, proto) in abs_mods {
+                let existing = self.modality_prototypes.get(&(keep, m.clone())).cloned();
+                let next_p = match existing {
+                    Some(kp) => blend_unit_vecs(&[(&kp, 0.70), (&proto, 0.30)], self.dim),
+                    None => proto,
+                };
+                if m == ModalityId::vision() {
+                    self.visual_prototypes.insert(keep, next_p.clone());
+                }
+                self.modality_prototypes.insert((keep, m), next_p);
+            }
+
+            // 2. Migrate lexemes & reverse_lexicon entries cleanly (skipping scan when absorbed is nameless).
+            let abs_langs: Vec<(LanguageTag, Vec<(String, f32)>)> = if self.is_nameless(absorbed) {
+                Vec::new()
+            } else {
+                self.reverse_lexicon
+                    .keys()
+                    .filter(|(c, _)| *c == absorbed)
+                    .filter_map(|(c, l)| {
+                        self.reverse_lexicon
+                            .get(&(*c, l.clone()))
+                            .map(|entries| (l.clone(), entries.clone()))
+                    })
+                    .collect()
+            };
+            let migrated_lex = !abs_langs.is_empty();
+            for (lang, entries) in abs_langs {
+                self.reverse_lexicon.remove(&(absorbed, lang.clone()));
+                for (surf, conf) in entries {
+                    if let Some(lex_hits) = self.lexicon.get_mut(&(lang.clone(), surf.clone())) {
+                        for item in lex_hits.iter_mut() {
+                            if item.0 == absorbed {
+                                item.0 = keep;
+                            }
+                        }
+                        let mut dedup: Vec<(ConceptId, f32)> = Vec::new();
+                        for &(cid, c_w) in lex_hits.iter() {
+                            if let Some(ex) = dedup.iter_mut().find(|(id, _)| *id == cid) {
+                                ex.1 = ex.1.max(c_w);
+                            } else {
+                                dedup.push((cid, c_w));
+                            }
+                        }
+                        dedup.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                        *lex_hits = dedup;
+                    }
+                    let rev = self.reverse_lexicon.entry((keep, lang.clone())).or_default();
+                    if let Some(ex) = rev.iter_mut().find(|(w, _)| *w == surf) {
+                        ex.1 = ex.1.max(conf);
+                    } else {
+                        rev.push((surf, conf));
+                    }
+                    rev.sort_by(|a, b| b.1.total_cmp(&a.1));
+                }
+            }
+
+            // 3. Blend keep embedding & zero absorbed embedding row in place for VRAM consistency.
+            if let (Some(k_emb), Some(a_emb)) = (
+                self.concept_embedding(keep).map(ToOwned::to_owned),
+                self.concept_embedding(absorbed).map(ToOwned::to_owned),
+            ) {
+                let blended = blend_unit_vecs(&[(&k_emb, 0.70), (&a_emb, 0.30)], self.dim);
+                self.set_concept_embedding(keep, blended);
+            }
+            self.zero_embedding_row(absorbed);
+
+            // 4. Update ConceptNode metadata.
+            let abs_node = self.concepts.remove(&absorbed);
+            let now_has_vis = self.visual_prototypes.contains_key(&keep);
+            if let Some(keep_node) = self.concepts.get_mut(&keep) {
+                keep_node.has_visual_prototype = now_has_vis;
+                if keep_node.definition.is_none() {
+                    if let Some(ref an) = abs_node {
+                        keep_node.definition = an.definition.clone();
+                    }
+                }
+                if migrated_lex {
+                    keep_node.nameless = false;
+                }
+            }
+
+            // 5. Remap symmetric Hebbian synapses cleanly in O(deg(absorbed)).
+            if let Some(&abs_row) = self.concept_to_row.get(&absorbed) {
+                let abs_edges = self.synapses.get(abs_row).cloned().unwrap_or_default();
+                for &(nbr, w) in &abs_edges {
+                    let target = if nbr == absorbed || nbr == keep {
+                        keep
+                    } else {
+                        nbr
+                    };
+                    if target != keep {
+                        let prev = self.synapse_weight(keep, target);
+                        self.add_synapse(keep, target, prev.max(w));
+                    }
+                    if let Some(&nbr_row) = self.concept_to_row.get(&nbr) {
+                        if let Some(nbr_adj) = self.synapses.get_mut(nbr_row) {
+                            nbr_adj.retain(|(c, _)| *c != absorbed);
+                        }
+                    }
+                }
+                if let Some(&keep_row) = self.concept_to_row.get(&keep) {
+                    if let Some(keep_adj) = self.synapses.get_mut(keep_row) {
+                        keep_adj.retain(|(c, _)| *c != absorbed);
+                    }
+                }
+                if let Some(adj) = self.synapses.get_mut(abs_row) {
+                    adj.clear();
+                }
+            }
+
+            // 6. Remap relations, emergent categories, episodes, and saved frames.
+            for rel in &mut self.relations {
+                if rel.subject == absorbed {
+                    rel.subject = keep;
+                }
+                if rel.target == absorbed {
+                    rel.target = keep;
+                }
+            }
+            for ec in &mut self.emergent_categories {
+                if ec.anchor_concept == absorbed {
+                    ec.anchor_concept = keep;
+                }
+                for m in &mut ec.members {
+                    if *m == absorbed {
+                        *m = keep;
+                    }
+                }
+                ec.members.sort_unstable();
+                ec.members.dedup();
+            }
+            for ep in &mut self.episodes {
+                for (c, _) in &mut ep.active_concepts {
+                    if *c == absorbed {
+                        *c = keep;
+                    }
+                }
+            }
+            for sf in &mut self.saved_frames {
+                if sf.concept_id == absorbed {
+                    sf.concept_id = keep;
+                }
+            }
+
+            // 7. Record canonical merge alias & remap remaining identity_evidence entries.
+            self.merged_into.insert(absorbed, keep);
+            let old_ev = std::mem::take(&mut self.identity_evidence);
+            for ((x, y), e) in old_ev {
+                let cx = self.canonical_id(x);
+                let cy = self.canonical_id(y);
+                if cx == cy || cx == keep && cy == absorbed || cy == keep && cx == absorbed {
+                    continue;
+                }
+                let k = if cx <= cy { (cx, cy) } else { (cy, cx) };
+                let slot = self.identity_evidence.entry(k).or_default();
+                slot.co_occurrences = slot.co_occurrences.saturating_add(e.co_occurrences);
+                slot.strength += e.strength;
+                slot.explicit_links = slot.explicit_links.saturating_add(e.explicit_links);
+                slot.last_epoch = slot.last_epoch.max(e.last_epoch);
+            }
+
+            let keep_label = self.label_for(keep, &LanguageTag::en());
+            let modalities_merged = self.concept_modalities(keep);
+            unified.push((keep, absorbed, keep_label, modalities_merged, ev.strength));
+        }
+
+        unified
     }
 
     /// Absorbs newly linked hyponyms into existing emergent categories and materializes
@@ -1850,6 +2471,24 @@ impl AssociativeMemory {
             .collect();
         exceptions.sort();
 
+        let mut modality_prototypes: Vec<(ConceptId, ModalityId, Vec<f32>)> = self
+            .modality_prototypes
+            .iter()
+            .map(|((cid, mod_id), v)| (*cid, mod_id.clone(), v.clone()))
+            .collect();
+        modality_prototypes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut merged_into: Vec<(ConceptId, ConceptId)> =
+            self.merged_into.iter().map(|(&k, &v)| (k, v)).collect();
+        merged_into.sort();
+
+        let mut identity_evidence: Vec<(ConceptId, ConceptId, IdentityEvidence)> = self
+            .identity_evidence
+            .iter()
+            .map(|(&(a, b), ev)| (a, b, ev.clone()))
+            .collect();
+        identity_evidence.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
         let snap = AssociativeMemorySnapshot {
             format_version: MEMORY_SNAPSHOT_VERSION,
             dim: self.dim,
@@ -1868,6 +2507,9 @@ impl AssociativeMemory {
             emergent_categories: self.emergent_categories.clone(),
             next_category_id: self.next_category_id,
             saved_frames: self.saved_frames.iter().cloned().collect(),
+            modality_prototypes,
+            merged_into,
+            identity_evidence,
         };
 
         let tmp_path = path.with_extension("cbor.part");
@@ -1939,6 +2581,22 @@ impl AssociativeMemory {
         }
         let visual_prototypes: HashMap<ConceptId, Vec<f32>> =
             snap.visual_prototypes.into_iter().collect();
+        let mut modality_prototypes: HashMap<(ConceptId, ModalityId), Vec<f32>> = snap
+            .modality_prototypes
+            .into_iter()
+            .map(|(cid, mod_id, v)| ((cid, mod_id), v))
+            .collect();
+        for (&cid, vis) in &visual_prototypes {
+            modality_prototypes
+                .entry((cid, ModalityId::vision()))
+                .or_insert_with(|| vis.clone());
+        }
+        let merged_into: HashMap<ConceptId, ConceptId> = snap.merged_into.into_iter().collect();
+        let identity_evidence: HashMap<(ConceptId, ConceptId), IdentityEvidence> = snap
+            .identity_evidence
+            .into_iter()
+            .map(|(a, b, ev)| ((a, b), ev))
+            .collect();
 
         let mut lexicon: HashMap<(LanguageTag, String), Vec<(ConceptId, f32)>> = HashMap::new();
         let mut reverse_lexicon: HashMap<(ConceptId, LanguageTag), Vec<(String, f32)>> =
@@ -1983,6 +2641,9 @@ impl AssociativeMemory {
             concept_order: snap.concept_order,
             concept_to_row,
             visual_prototypes,
+            modality_prototypes,
+            merged_into,
+            identity_evidence,
             lexicon,
             reverse_lexicon,
             exceptions,
@@ -2597,5 +3258,83 @@ mod tests {
         );
         assert_eq!(loaded.resolve_lexeme(&pt, "valdris")[0].0, induced_id);
         assert!(loaded.visual_prototype(beach_cid).is_some());
+    }
+
+    #[test]
+    fn nameless_perceptual_concept_unifies_with_word_during_sleep_and_roundtrips_cbor() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+
+        // Bind a pure text-only concept `C_word` with zero visual prototype.
+        let dog_emb = deterministic_unit_vec(stable_hash(b"word:wolfhound"), 32);
+        let c_word = mem
+            .insert_concept(
+                SemanticCategory::LivingBeing,
+                PartOfSpeech::Noun,
+                Some("large sighthound".to_string()),
+                dog_emb,
+                None,
+                1,
+            )
+            .expect("insert text concept");
+        mem.bind_lexeme_hebbian("wolfhound", en.clone(), c_word, 0.95);
+        assert!(!mem.is_nameless(c_word));
+        assert!(mem.visual_prototype(c_word).is_none());
+
+        // Seeing an unfamiliar object creates a brand-new NAMELESS visual concept `C_vis` separate from `C_word`.
+        let vis_obs = deterministic_unit_vec(stable_hash(b"vis:wolfhound_photo"), 32);
+        let (c_vis, _, induced_vis) = mem
+            .match_or_induce_perceptual_concept(ModalityId::vision(), &vis_obs, 0.60, &[], 2)
+            .expect("perceptual vision induction");
+        assert!(induced_vis);
+        assert_ne!(c_vis, c_word);
+        assert!(mem.is_nameless(c_vis));
+
+        // Slightly perturbed repeat observation hits the SAME nameless concept without duplicating.
+        let mut vis_noisy = vis_obs.clone();
+        vis_noisy[0] += 0.08;
+        let (c_vis_again, sim_again, induced_again) = mem
+            .match_or_induce_perceptual_concept(ModalityId::vision(), &vis_noisy, 0.60, &[], 3)
+            .expect("repeat view re-identifies nameless concept");
+        assert!(!induced_again);
+        assert_eq!(c_vis_again, c_vis);
+        assert!(sim_again > 0.95);
+
+        // Co-occurring `C_vis` and `C_word` twice builds identity evidence; sleep unifies them.
+        assert!(mem.record_cross_modal_coactivation(c_vis, c_word, 0.90, 4));
+        assert!(mem.record_cross_modal_coactivation(c_vis, c_word, 0.90, 5));
+
+        let sleep_cfg = SleepConfig::default();
+        let report = mem.consolidate_sleep_at_cycle(&sleep_cfg, &[], 1);
+        assert_eq!(report.unified_concepts.len(), 1);
+        assert_eq!(report.unified_concepts[0].0, c_word);
+        assert_eq!(report.unified_concepts[0].1, c_vis);
+        assert_eq!(mem.canonical_id(c_vis), c_word);
+        assert!(mem.concept(c_word).expect("keep alive").has_visual_prototype);
+
+        // Visual-only lookup now resolves straight onto named `C_word`.
+        let vis_hits = mem.match_modality_prototype(&ModalityId::vision(), &vis_obs, 0.60);
+        assert_eq!(vis_hits[0].0, c_word);
+        assert!(!mem.is_nameless(c_word));
+
+        // Absorbed row is zeroed in dirty_embedding_rows so VRAM sync zeroes its vector in place.
+        let dirty = mem.take_dirty_embedding_rows();
+        assert!(!dirty.is_empty());
+
+        // CBOR v3 snapshot preserves merged aliases and modality prototypes across reload.
+        let cbor_path = std::env::temp_dir().join(format!(
+            "noema_m10_unify_roundtrip_{}.cbor",
+            std::process::id()
+        ));
+        mem.save_cbor(&cbor_path).expect("save cbor v3");
+        let reloaded = AssociativeMemory::load_cbor(&cbor_path).expect("load cbor v3");
+        let _ = fs::remove_file(&cbor_path);
+
+        assert_eq!(reloaded.canonical_id(c_vis), c_word);
+        assert_eq!(reloaded.merged_alias_count(), 1);
+        assert_eq!(
+            reloaded.match_modality_prototype(&ModalityId::vision(), &vis_obs, 0.60)[0].0,
+            c_word
+        );
     }
 }

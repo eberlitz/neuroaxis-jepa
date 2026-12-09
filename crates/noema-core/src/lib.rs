@@ -88,6 +88,66 @@ impl fmt::Display for LanguageTag {
     }
 }
 
+/// Extensible modality tag identifying a sensory/motor channel (`"text"`, `"vision"`,
+/// `"audio"`, `"video"`, `"motor"`, `"sensor"`, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ModalityId(pub String);
+
+impl ModalityId {
+    /// Creates a normalized lowercase modality identifier.
+    pub fn new(tag: impl Into<String>) -> Self {
+        Self(tag.into().trim().to_ascii_lowercase())
+    }
+
+    pub fn text() -> Self {
+        Self("text".to_string())
+    }
+
+    pub fn vision() -> Self {
+        Self("vision".to_string())
+    }
+
+    pub fn audio() -> Self {
+        Self("audio".to_string())
+    }
+
+    pub fn video() -> Self {
+        Self("video".to_string())
+    }
+
+    pub fn motor() -> Self {
+        Self("motor".to_string())
+    }
+
+    pub fn sensor() -> Self {
+        Self("sensor".to_string())
+    }
+
+    /// Returns the modality tag string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ModalityId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Standardized sensory packet emitted by every per-modality [`InputPipeline`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SensoryFrame {
+    pub modality: ModalityId,
+    pub embedding: Vec<f32>,
+    #[serde(default)]
+    pub text: Option<(LanguageTag, String)>,
+    #[serde(default)]
+    pub salience: f32,
+    #[serde(default)]
+    pub source_summary: Option<String>,
+}
+
 /// Coarse grammatical role used by syntactic composition and zero-shot induction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PartOfSpeech {
@@ -259,6 +319,10 @@ pub struct ConceptNode {
     pub provisional: bool,
     #[serde(default)]
     pub emergent_category: Option<CategoryId>,
+    #[serde(default)]
+    pub origin_modality: Option<ModalityId>,
+    #[serde(default)]
+    pub nameless: bool,
 }
 
 /// External or empty sensory input received at the start of an epoch.
@@ -279,6 +343,10 @@ pub enum SensoryInput {
         text: String,
         visual_embedding: Vec<f32>,
     },
+    /// Generic single-modality frame emitted by an `InputPipeline`.
+    PerceptualFrame(SensoryFrame),
+    /// Simultaneous multi-modality frames emitted by independent `InputPipeline`s.
+    MultiFrame(Vec<SensoryFrame>),
 }
 
 /// Internal or external action selected during an epoch.
@@ -295,6 +363,19 @@ pub enum CognitiveAction {
         pos: PartOfSpeech,
         category: SemanticCategory,
         assigned_id: ConceptId,
+    },
+    /// Induce a brand-new nameless perceptual concept from an unfamiliar non-verbal modality stimulus.
+    InducePerceptualConcept {
+        modality: ModalityId,
+        assigned_id: ConceptId,
+    },
+    /// Unify two cross-modally linked concepts into one multimodal concept during sleep.
+    UnifyConcepts {
+        keep: ConceptId,
+        absorbed: ConceptId,
+        keep_label: String,
+        modalities_merged: Vec<ModalityId>,
+        evidence: f32,
     },
     /// Bind a surface word (including from a newly observed language) to an existing grounded concept.
     BindLexeme {

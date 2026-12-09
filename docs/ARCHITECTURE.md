@@ -1,6 +1,6 @@
 # `noema` — Living Architecture & Technical Decisions
 
-> **Status:** Post-Milestone 9 Baseline (2026-12-09)  
+> **Status:** Post-Milestone 10 Baseline (2026-12-09)  
 > **Target Hardware:** Minisforum MS-S1 AI Pro — AMD Strix Halo (`AMD Radeon 8060S Graphics`, `RADV STRIX_HALO` / Mesa 26.2.7 Vulkan 1.4, **32 GiB dedicated VRAM** + **15.48 GiB GTT** / **30 GiB CPU System RAM** with zram)  
 > **Origin:** Evolved directly from the January 2016 conceptual notes preserved in [`ORIGIN_2016.md`](ORIGIN_2016.md).
 
@@ -62,7 +62,7 @@ Following Phase 1 completion (Milestones 0–9), Phase 2 aligns `noema`'s I/O an
 
 ---
 
-## 2. Current System Design (Post-Milestone 9)
+## 2. Current System Design (Post-Milestone 10)
 
 ### 2.1 Workspace Crate Graph
 
@@ -77,7 +77,7 @@ Following Phase 1 completion (Milestones 0–9), Phase 2 aligns `noema`'s I/O an
              │noema-workspace│   noema-grounding│  burn 0.22.1 (wgpu Vulkan / flex CPU)
              │Multi-Scale JEPA   VisionBackbone │
              │RIM+Policy+Gen │   DefProjector   │
-             │VramMemoryIndex│   InfoNCE+Hydrate│
+             │InputPipeline+VRAM InfoNCE+Hydrate│
              └───────┬───────┘─────────┬────────┘
                      └────────┬────────┘
                               ▼
@@ -90,8 +90,8 @@ Following Phase 1 completion (Milestones 0–9), Phase 2 aligns `noema`'s I/O an
                       └──────────┬───────────┘
                                  ▼
                        ┌──────────────────┐
-                       │    noema-core    │  ConceptId, SpecialistKind, PolicyActionKind,
-                       │                  │  SensoryInput, CognitiveAction, EEG Telemetry
+                       │    noema-core    │  ConceptId, ModalityId, SensoryFrame, SpecialistKind,
+                       │                  │  PolicyActionKind, SensoryInput, CognitiveAction, EEG
                        └──────────────────┘
 ```
 
@@ -284,6 +284,16 @@ Adds genuine lifelong neural weight adaptation ([`SleepPlasticityEngine`](../cra
 
 ---
 
+### 2.11 Per-Modality Input Pipelines, Nameless Perceptual Concepts & Sleep Concept Unification ([`input_pipeline.rs`](../crates/noema-workspace/src/input_pipeline.rs))
+
+Implements the Milestone 10 zero-retrain MVP across `noema-core`, `noema-memory`, `noema-workspace`, `noema-cli`, and `noema-inspector`:
+
+1. **Uniform `InputPipeline` Contract (`TextInputPipeline`, `VisionInputPipeline`, `AudioInputPipeline`, `SensorInputPipeline`):** Each modality channel produces a unit-normalized [`SensoryFrame`](../crates/noema-core/src/lib.rs) carrying [`ModalityId`](../crates/noema-core/src/lib.rs), a `256d` embedding (via zero-retrain Johnson-Lindenstrauss band projection `project_numeric_bands` for `audio`/`sensor`/`motor` or dense unit features for `vision`), optional text captions, and provenance summary, routed through [`SensoryInput::PerceptualFrame`](../crates/noema-core/src/lib.rs) and [`SensoryInput::MultiFrame`](../crates/noema-core/src/lib.rs).
+2. **Nameless Perceptual Concept Induction (`match_or_induce_perceptual_concept`, `modality_prototypes`):** Replaces the single `visual_prototype` ceiling with per-concept multi-modality prototypes `HashMap<(ConceptId, ModalityId), Vec<f32>>` (preserving `visual_prototypes` + CBOR v1/v2/v3 compatibility). When a non-verbal `SensoryFrame` fails to match an existing prototype in its modality (`vision < 0.58`, `audio`/`sensor` `< 0.68`), `process_perceptual_frame` mints a brand-new **`nameless = true` `ConceptId`** (`ConceptNode.origin_modality = Some(modality)`) and emits `CognitiveAction::InducePerceptualConcept`, keeping perceptual concepts distinct from pre-existing lexical entries during wakefulness while reusing the same `ConceptId` on repeated observations.
+3. **Sleep Concept Unification (`record_cross_modal_coactivation`, `teach_identity`, `unify_concepts_in_sleep`):** Wakefulness cross-modal co-activation (strictly guarded on complementary modalities with `>= 1` nameless non-closed-class concept) or explicit `CognitiveEngine::teach_identity(a, b)` (`/unify` / Inspector `Link`) accumulates `IdentityEvidence`. During `ConsolidateSleep`, qualifying pairs emit `CognitiveAction::UnifyConcepts { keep, absorbed, ... }`, merging prototypes, lexemes, relations, episodes, saved frames, `O(deg)` Hebbian synapses, `working_activations`, and alias redirects (`merged_into`) in place while zeroing absorbed VRAM rows cleanly (`dirty_embedding_rows` + `embedding_row_count`).
+
+---
+
 ## 3. Architecture Decision Records (ADR Log)
 
 ### ADR-001 — Pure Rust + `burn 0.22.1` (`wgpu` Vulkan + `flex`) Instead of Python/PyTorch/ROCm
@@ -445,11 +455,38 @@ Adds genuine lifelong neural weight adaptation ([`SleepPlasticityEngine`](../cra
 - **Architectural Constraints Acknowledged:** Each modality pipeline requires a locally invariant front-end encoder (or perceptual clustering) so repeated observations of an unnamed stimulus map to the *same* nameless `ConceptId` rather than fragmenting into one concept per frame; learned neural thought-to-text decoding remains bounded to grounded conceptual/episodic states rather than encyclopedic prose generation.
 - **Checkpoint & Retrain Discipline:** All Phase 2 extensions target the stable `256d` latent space via wrapper layers, backwards-compatible CBOR/JSON schemas, and adapter-only training (`modality -> 256d` or downstream speech heads) so existing `.bpk` weights and saved user sessions survive intact without full retrains from scratch (full retraining occurs only if `DEFAULT_CONCEPT_DIM` or core `WorkspaceModel` tensor shapes intentionally change).
 
+### ADR-018 — CBOR v3 Canonical Alias Unification, Zeroed-Row In-Place VRAM Sync & O(1) Concept Lookup
+- **Status:** Accepted (Milestone 10)
+- **Context:** Implementing sleep concept unification (`UnifyConcepts`) over a `100,069`-concept VRAM index surfaced two structural constraints:
+  1. Compacting/shifting `concept_order` and `embedding_data` during sleep unification would invalidate every downstream row index in `concept_to_row`, `synapses`, and GPU `VramMemoryIndex` unless the entire `100 MiB` table were re-uploaded to Vulkan.
+  2. Initial profiling of `bench-vram --concepts 100000 --epochs 100` jumped from `3.605 ms` to `5.754–6.693 ms/epoch` (`p95 = 11.7–15.7 ms`) despite unchanged `1.74 ms` GPU GEMM recall, traced directly to calling `reverse_lexicon.keys().any(...)` inside `is_nameless` on every wakeful `(ci, cw)` co-activation pair plus scanning all synapse rows during unification.
+- **Decision:**
+  1. Keep `concept_order` dense by keeping absorbed rows in place, zeroing absorbed embedding vectors via `zero_embedding_row` (`dirty_embedding_rows` triggers O(1) `VramMemoryIndex::sync_modified_rows` so absorbed concepts score `0.0 < 0.15` in GPU cosine search), and routing `VramMemoryIndex` sizing/sync through `embedding_row_count()`.
+  2. Persist `modality_prototypes`, `merged_into`, and `identity_evidence` inside `MEMORY_SNAPSHOT_VERSION = 3` while keeping `#[serde(default)]` backwards compatibility for v1/v2 CBOR sessions.
+  3. Keep `is_nameless` and `canonical_id` strictly `O(1)` (`ConceptNode::nameless` flag + `merged_into.is_empty()` fast path), early-return nameless concepts before fallback scans in `label_for`, and remap symmetric synapses in `O(deg(absorbed))` via `concept_to_row` instead of scanning all rows.
+- **Consequences:** Preserves all 5 existing `.bpk`/`.json` checkpoints and CBOR v1/v2 snapshots, restores `100,069`-concept VRAM execution to **`3.624 ms/epoch`** (`p95 = 4.949 ms`), and completes end-to-end nameless vision/audio minting -> sleep unification -> CBOR v3 reload cleanly (`52/52` tests passing, `0` clippy warnings).
+
 ---
 
 ## 4. Verified Baselines & Benchmark History
 
 All measurements below were directly observed after their respective final commits on `AMD Radeon 8060S Graphics (RADV STRIX_HALO | backend=Vulkan | driver=radv Mesa 26.2.7)`.
+
+### Test & Lint Baseline (Milestone 10, `2026-12-09`)
+- **Tests (`cargo test -- --test-threads=1`):** **52/52 tests passed, 0 failed, 0 ignored** (`noema-core`: 4, `noema-grounding`: 3 in `5.63s`, `noema-ingest`: 2, `noema-inspector`: 0, `noema-memory`: 8 in `0.01s`, `noema-workspace`: 35 in `7.91s` — incl. `nameless_perceptual_concept_unifies_with_word_during_sleep_and_roundtrips_cbor`, `audio_and_sensor_pipelines_mint_and_reidentify_nameless_concepts`, and `multimodal_co_occurrence_unifies_nameless_vision_and_word_in_sleep`).
+- **Clippy (`cargo clippy -p noema-core -p noema-memory -p noema-grounding -p noema-workspace -p noema-cli -p noema-inspector --no-deps --all-targets -- -D warnings`):** **exits 0 with 0 warnings**. *(Pre-existing Milestone 1 lints remain only in untouched `noema-ingest/src/cifar100.rs`.)*
+
+### Milestone 10 Per-Modality Pipelines, Nameless Concepts & Regression Checks
+- **`noema modality-demo` (on `AMD Radeon 8060S` Vulkan, zero retrain over `4,072` hydrated WordNet concepts):**
+  - **Act 1 (Nameless Perceptual Minting):** `VisionFrame(dim=256)` mints nameless `C4073` (`repeat_hit=true, re_induced=false`), `AudioFrame(bands=8)` mints nameless `C4074` (`nameless=true`) separate from WordNet noun `C101 ('beach')`.
+  - **Act 2 (Wakefulness Cross-Modal Co-Occurrence):** Concepts remain unmerged (`canon(c_vis)=C4073, canon(c_aud)=C4074, nameless_count=2`).
+  - **Act 3 (Sleep Consolidation `[Epoch 15]`):** Emits `UnifyConcepts(keep=C4073 <- absorbed=C4074, ev=5.94)` + `UnifyConcepts(keep=C101 'beach' <- absorbed=C4073, ev=3.91)`, converging to `canon(c_vis)=C101, canon(c_aud)=C101`, `modalities=[audio, text, vision]`, `merged_aliases=2`.
+  - **Act 4 (Post-Unification Modality Probes & CBOR v3):** Vision-only (`Epoch 16`) and Audio-only (`Epoch 17`) probes both activate `beach(C101:1.00)` and recall `geological_formation`, `shore`, `plage`, `sand` (`0.99`); CBOR v3 snapshot reload confirms `reloaded_canon_match=true`.
+- **`noema plasticity-demo`:** Pre-sleep surprise `1.452`, `focus_prob = 0.270`, held-out `val_acc = 96.7%`; GPU sleep plasticity **`1572.8 ms`** (`jepa_updates=1 (rollbacks=0)`, `policy_updates=1 (rollbacks=0)`); post-sleep surprise **`1.452 -> 1.262`**, `focus_prob` **`0.270 -> 0.498`**, held-out **`val_acc = 88.3%`**, session reload **`jepa=true, policy=true, post_reload_energy=15.785`**.
+- **`noema neurogenesis-demo`:** Spawns `Rim1('sonar_echo')` in **`591.4 ms`**, **`4/4` Top-2 hit rate**, `Baseline dynamic hijack: false`, **`Active dyn step steady mean: 2.44 ms`** (`cold probe #1: 15.11 ms`), prunes cleanly (`Remaining dynamic specialists: 0`).
+- **`noema-inspector --smoke-test`:** `last_F = -2.405`, `slots = 8`, `emergent_cats = 1`, `step_ms = 2.37 ms`, reloads **`4,077` concepts and `1` emergent category**.
+- **`grounded-demo`:** Exits `0` across all 5 acts (`4,072` concepts, `BindLexeme floresta`, `ConsolidateSleep` synapses `3457 -> 3465`, zero unintended unifications).
+- **`bench-vram --concepts 100000 --epochs 100`:** `100,069` concepts (`100.72 MiB` VRAM buffers) hydrated in `1.95s`; Q=8 GEMM recall **`1.789 ms` / batch (`4,470.6 queries/s`)**; 100-epoch live loop **`mean = 3.624 ms` | `p95 = 4.949 ms` | `max = 18.940 ms`** (`< 5.0 ms` target); `4` sleep cycles (`110,229` synapses, `mean_deg = 2.203`, `max_deg = 48`).
 
 ### Test & Lint Baseline (Milestone 9, `2026-12-09`)
 - **Tests (`cargo test -- --test-threads=1`):** **49/49 tests passed, 0 failed, 0 compiler warnings** (`noema-core`: 4, `noema-grounding`: 3 in `5.60s`, `noema-ingest`: 2, `noema-inspector`: 0, `noema-memory`: 7, `noema-workspace`: 33 in `7.79s` — incl. `sleep_jepa_consolidation_reduces_novel_sequence_surprise_without_forgetting_anchors`, `sleep_policy_consolidation_learns_explicit_live_feedback_without_forgetting_baseline`, and `session_persistence_roundtrips_adapted_jepa_and_policy_weights`).
@@ -579,7 +616,7 @@ Command: `systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWe
 | Area | Observed Issue / Limitation | Planned Milestone |
 |---|---|---|
 | **Canonical Display Lemma Ordering** | WordNet synsets can share multiple synonyms where secondary collision reduces the primary lemma's binding confidence (e.g., synset `v:walk` displays via synonym `"take_the_air"` at `0.90` while `"walk"` is stored at `0.76`). | **Milestone 13** |
-| **Hardcoded `SensoryInput` & No Nameless Concept Induction** | Currently limited to 4 fixed `SensoryInput` variants (`Idle`, `Utterance`, `VisualPrototype`, `MultimodalEpisode`) and a single visual prototype slot; unfamiliar non-verbal perceptions cannot yet mint nameless `ConceptId`s for delayed sleep unification (`UnifyConcepts`). | **Milestone 10** |
+| **Symmetric `InputPipeline` & Nameless Perceptual Unification (Retired)** | Addressed in Milestone 10: added `ModalityId`, `SensoryFrame`, `PerceptualFrame`/`MultiFrame`, `InputPipeline` implementations (`Text`, `Vision`, `Audio`, `Sensor`/`Motor`), nameless perceptual `ConceptId` induction, and sleep `UnifyConcepts` merging with CBOR v3 & `3.624 ms/epoch` @ 100k VRAM concepts. | **Milestone 10 (Done)** |
 | **Synchronous Turn-Based Loop & Coupled Output** | `CognitiveEngine::step` ticks only when invoked synchronously and only emits text via template generation inside `engine.rs` rather than running an asynchronous endless clock driving decoupled per-modality `OutputPipeline`s. | **Milestone 11** |
 | **Frozen `32×32` CIFAR-Only Visual Front-End** | `VisionBackbone` only ingests `32×32` CIFAR-100 thumbnails without arbitrary-resolution image/video patches, audio spectrograms, numeric sensor/motor encoders, or perceptual encoder sleep plasticity. | **Milestone 12** |
 | **Template Speech Generator & No Relational/Episodic Q&A** | `generator.rs` uses fixed EN/PT phrasing templates, cannot ask `AskQuestion` on provisional/nameless nodes, and cannot answer multi-hop queries over `ConceptRelation` or `EpisodicTrace` memory; default live session hydrates `4,072` concepts rather than `30k–100k` cached concepts. | **Milestone 13** |
@@ -605,4 +642,5 @@ Command: `systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWe
 | 2026-12-09 | `3703f26` | Milestone 7 — Open Ontology, Relational Learning & Emergent Sleep Categories | Added `CategoryId`, `EmergentCategory`, `ConceptNode::{provisional, emergent_category}` & `LearnRelation`/`MaterializeCategory` (`noema-core`), typed `ConceptRelation` + `SavedFrameContext` + dirty-row tracking + `induce_provisional_concept`/`learn_definitional_relation`/`discover_emergent_categories` & CBOR v2/v1 (`noema-memory`), `sync_modified_rows` (`vram_memory.rs`), dynamic `4+K` `SyntacticFrameLearner` (`frame_learner.rs`), EN/PT copular `try_learn_definitional_relation` & provisional fallback (`specialists.rs`), visual Inspector styling/hover tooltip/`is-a` edges (`noema-inspector`), and `/inspect` in `noema chat` (`43/43` tests passing, `0` clippy warnings, `--smoke-test` `2.59 ms`/step w/ `Emergent(direction)`, `3.918 ms`/epoch @ `100,069` VRAM concepts). |
 | 2026-12-09 | `6d762d8` | Milestone 8 — Dynamic RIM Neurogenesis & Sleep Homeostasis | Added `SpecialistId`, `SpawnSpecialist`/`PruneSpecialist` & `active_dynamic_specialists` (`noema-core`), exposed base helper methods without breaking `.bpk` layout (`rim.rs`), built [`DynamicRimPool`](../crates/noema-workspace/src/neurogenesis.rs) (`4+K` cells, VRAM-cached `[d_k,k_dyn]`/`[d,k_dyn]` matrices, vectorized zero-readback Top-2 routing w/ strict freeze, wakefulness gap detector, isolated GPU AdamW sleep neurogenesis w/ anti-collision contrast & key repulsion, `redundant_merge` & `underutilized` pruning, JSON+`.bpk` persistence), integrated into [`CognitiveEngine`](../crates/noema-workspace/src/engine.rs), [`session.rs`](../crates/noema-workspace/src/session.rs), [`generator.rs`](../crates/noema-workspace/src/generator.rs), [`noema-inspector`](../crates/noema-inspector/src/main.rs) (`[DYN]` pool UI), and `noema neurogenesis-demo` (`46/46` tests passing, `0` clippy warnings, `Rim1` spawned in `607.5 ms`, `4/4` Top-2 capture, `0` baseline hijack, `2.34 ms`/step steady mean, `3.613 ms`/epoch @ `100,069` VRAM concepts). |
 | 2026-12-09 | `2e024aa` | Milestone 9 — Lifelong Sleep Neural Plasticity (Mixed-Replay JEPA & Policy Consolidation) | Added `CognitiveAction::ConsolidateNeuralWeights` (`noema-core`), built [`SleepPlasticityEngine`](../crates/noema-workspace/src/plasticity.rs) (novelty-gated wakefulness trajectory windows, `/good`/`/bad`/`/prefer` & Inspector feedback capture, VICReg BPTT + batched teacher distillation for `WorkspaceModel`, KL-anchored mixed-replay consolidation for `ActiveInferencePolicy`, drift/KL rollback guards), persisted adapted `workspace_jepa.bpk` & `policy.bpk` in [`session.rs`](../crates/noema-workspace/src/session.rs), wired EN/PT speech ([`generator.rs`](../crates/noema-workspace/src/generator.rs)), `noema plasticity-demo`, `noema chat`, and Inspector controls (`49/49` tests passing, `0` clippy warnings, novel surprise `1.452 -> 1.262`, taught `focus_prob` `0.270 -> 0.498`, `88.3%` held-out policy retention, `neurogenesis-demo` `2.42 ms`/step, `bench-vram` `3.605 ms`/epoch @ `100,069` VRAM concepts). |
-| 2026-12-09 | *(phase 2 plan)* | Phase 2 Roadmap & Architecture Alignment (`ADR-017`, Milestones 10–14) | Codified Phase 2 architectural principles & MVP-first zero-retrain discipline in [`ARCHITECTURE.md`](ARCHITECTURE.md), [`ROADMAP.md`](../ROADMAP.md), [`README.md`](../README.md), and [`AGENTS.md`](../AGENTS.md): grammar as training accelerator, symmetric per-modality `InputPipeline`/`OutputPipeline` blueprints, nameless perceptual `ConceptId` induction + sleep concept unification (`M10`, zero-retrain MVP), endless async cognitive clock (`M11`, zero-retrain), HD vision/audio/sensor adapters + perceptual plasticity (`M12`, adapter-only), learned speech decoder + `AskQuestion` + Q&A + cached `30k–100k` lexicon (`M13`, additive downstream), and closed-loop sensorimotor embodiment (`M14`, online adaptation). |
+| 2026-12-09 | `b481d78` | Phase 2 Roadmap & Architecture Alignment (`ADR-017`, Milestones 10–14) | Codified Phase 2 architectural principles & MVP-first zero-retrain discipline in [`ARCHITECTURE.md`](ARCHITECTURE.md), [`ROADMAP.md`](../ROADMAP.md), [`README.md`](../README.md), and [`AGENTS.md`](../AGENTS.md): grammar as training accelerator, symmetric per-modality `InputPipeline`/`OutputPipeline` blueprints, nameless perceptual `ConceptId` induction + sleep concept unification (`M10`, zero-retrain MVP), endless async cognitive clock (`M11`, zero-retrain), HD vision/audio/sensor adapters + perceptual plasticity (`M12`, adapter-only), learned speech decoder + `AskQuestion` + Q&A + cached `30k–100k` lexicon (`M13`, additive downstream), and closed-loop sensorimotor embodiment (`M14`, online adaptation). |
+| 2026-12-09 | *(milestone 10)* | Milestone 10 — Per-Modality Input Pipelines, Nameless Perceptual Concepts & Sleep Unification | Added `ModalityId`, `SensoryFrame`, `ConceptNode::{origin_modality, nameless}`, `PerceptualFrame`/`MultiFrame`, and `InducePerceptualConcept`/`UnifyConcepts` (`noema-core`); added `modality_prototypes`, `merged_into`, `IdentityEvidence`, `match_or_induce_perceptual_concept`, `record_cross_modal_coactivation`, `record_explicit_identity`, `unify_concepts_in_sleep` w/ `O(deg)` synapse + zeroed-row in-place VRAM updates, `O(1)` `is_nameless`/`canonical_id` hot paths, and backwards-compatible CBOR v3 snapshots (`noema-memory`); added `input_pipeline.rs` (`InputPipeline`, `TextInputPipeline`, `VisionInputPipeline`, `AudioInputPipeline`, `SensorInputPipeline`) and wired `PerceptualFrame`/`MultiFrame`, `teach_identity`, `UnifyConcepts` canonicalization, and EN/PT verbalization (`noema-workspace`); added `noema modality-demo`, `/sense`, `/unify`, and Inspector perceptual/identity UI + nameless node badges (`noema-cli`, `noema-inspector`) (`52/52` tests passing, `0` clippy warnings, `modality-demo` converging `C4074 -> C4073 -> C101 'beach'`, `plasticity-demo` `88.3%` val accuracy, `neurogenesis-demo` `2.44 ms`/step, `bench-vram` `3.624 ms`/epoch @ `100,069` VRAM concepts). |

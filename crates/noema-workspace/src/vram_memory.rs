@@ -35,7 +35,7 @@ impl VramMemoryIndex {
         device: Device,
     ) -> Self {
         let dim = memory.dim();
-        let n = memory.concept_count();
+        let n = memory.embedding_row_count();
         let capacity = (n + 1024).max(64);
         let max_eps = max_episodes.max(16);
 
@@ -114,7 +114,7 @@ impl VramMemoryIndex {
     /// Incrementally uploads newly induced concepts from `memory` without copying the full table
     /// unless allocated capacity must grow.
     pub fn sync_new_concepts(&mut self, memory: &AssociativeMemory) {
-        let total = memory.concept_count();
+        let total = memory.embedding_row_count();
         if total <= self.synced_concepts || self.dim == 0 {
             return;
         }

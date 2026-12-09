@@ -5,6 +5,7 @@ pub mod curriculum_pt;
 pub mod engine;
 pub mod frame_learner;
 pub mod generator;
+pub mod input_pipeline;
 pub mod model;
 pub mod neurogenesis;
 pub mod plasticity;
@@ -26,6 +27,11 @@ pub use frame_learner::{
     extract_frame_features,
 };
 pub use generator::generate_conceptual_response;
+pub use input_pipeline::{
+    AudioInputPipeline, InputPipeline, PerceptualFrameOutcome, SensorInputPipeline,
+    TextInputPipeline, VisionInputPipeline, default_match_threshold, process_perceptual_frame,
+    project_numeric_bands,
+};
 pub use model::{WorkspaceConfig, WorkspaceError, WorkspaceModel, train_jepa_steps};
 pub use neurogenesis::{
     DynamicRimCellModule, DynamicRimPool, DynamicRimSpecialist, DynamicSpecialistSummary,
