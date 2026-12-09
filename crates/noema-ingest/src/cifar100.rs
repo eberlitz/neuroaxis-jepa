@@ -36,7 +36,7 @@ impl Cifar100Split {
         let mut fine_labels = Vec::with_capacity(num_images);
         let mut pixels_chw = Vec::with_capacity(num_images * CIFAR_IMAGE_BYTES);
 
-        for rec in bytes.chunks_exact(CIFAR_RECORD_BYTES) {
+        for rec in bytes.as_chunks::<CIFAR_RECORD_BYTES>().0 {
             coarse_labels.push(rec[0]);
             fine_labels.push(rec[1]);
             pixels_chw.extend_from_slice(&rec[2..]);
@@ -166,10 +166,10 @@ fn has_hypernym_keyword(wn: &WordNetCorpus, key: SynsetKey, keywords: &[&str], d
         }
     }
     for ptr in &syn.pointers {
-        if ptr.symbol == "@" || ptr.symbol == "@i" {
-            if has_hypernym_keyword(wn, ptr.target, keywords, depth - 1) {
-                return true;
-            }
+        if (ptr.symbol == "@" || ptr.symbol == "@i")
+            && has_hypernym_keyword(wn, ptr.target, keywords, depth - 1)
+        {
+            return true;
         }
     }
     false

@@ -3,6 +3,7 @@
 
 pub mod curriculum_pt;
 pub mod daemon;
+pub mod discourse;
 pub mod embodied;
 pub mod engine;
 pub mod frame_learner;
@@ -39,7 +40,7 @@ pub use embodied::{
     MotorPrimitive, ObjectPattern, SensorimotorForwardModel, SimWorld2D, WorldConfig, WorldObject,
     WorldStepOutcome, extract_hemifield_embeddings,
 };
-pub use engine::CognitiveEngine;
+pub use engine::{CognitiveEngine, LatentReasoningTrace};
 pub use frame_learner::{
     FrameTrainReport, LanguageFrameModel, SyntacticFrameLearner, TARGET_CATEGORIES,
     extract_frame_features,
@@ -91,6 +92,11 @@ pub use daemon::{
     DaemonConfig, DaemonMetricSample, DaemonStatus, DaemonStopSummary, NoemaDaemon, StudyJobKind,
     StudyJobSpec, StudyQueueState,
 };
+pub use discourse::{
+    DiscourseMemory, DiscourseNormalized, TechnicalCue, TypedRelationInduction,
+    normalize_discourse_text, normalize_utterance_for_engine, segment_clauses,
+    try_induce_typed_relations,
+};
 pub use ipc::{IpcClient, IpcEvent, IpcRequest, IpcResponse, IpcServer, IpcSubscription};
 pub use retention_gate::{
     RetentionDomain, SleepRetentionConfig, SleepRetentionGate, SleepRetentionReport,
@@ -100,7 +106,8 @@ pub use speech_decoder::{
     NUM_DISCOURSE_INTENTS, NUM_STYLE_VARIANTS, SPEECH_CUE_DIM, SpeechCueFeatures,
     SpeechDecoderConfig, SpeechDecoderModule, SpeechEpochReport, SpeechEvalReport, SpeechSample,
     SpeechTrainConfig, build_speech_training_dataset, compose_curiosity_question,
-    decode_thought_to_speech, evaluate_speech_decoder, extract_speech_cues, train_speech_decoder,
+    decode_thought_to_speech, decode_thought_to_speech_with_relations, evaluate_speech_decoder,
+    extract_speech_cues, train_speech_decoder,
 };
 pub use runtime::{
     CognitiveRuntime, ConceptInspection, RuntimeCommand, RuntimeConfig, RuntimeEngineSnapshot,

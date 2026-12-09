@@ -483,7 +483,7 @@ pub fn build_eeg_packet(thought: &ThoughtState, engine: &CognitiveEngine) -> Eeg
             .relations_for(cid)
             .into_iter()
             .take(3)
-            .map(|(_, tgt, _)| format!("is-a {}", mem.label_for(tgt, lang)))
+            .map(|(rel, tgt, _)| format!("{} {}", rel.label_en(), mem.label_for(tgt, lang)))
             .collect();
         let neighbors = mem
             .top_neighbors(cid, lang, 3)

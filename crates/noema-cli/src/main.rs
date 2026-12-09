@@ -13,8 +13,8 @@ use burn::prelude::*;
 use burn::tensor::DeviceKind;
 use noema_core::{
     CognitiveAction, ConceptId, DEFAULT_CONCEPT_DIM, EpochTelemetry, LanguageTag, ModalityId,
-    MotorActionKind, MotorCommand, PartOfSpeech, PolicyActionKind, SensoryInput, SpecialistKind,
-    blend_unit_vecs, deterministic_unit_vec, l2_norm, stable_hash,
+    MotorActionKind, MotorCommand, PartOfSpeech, PolicyActionKind, SemanticRelationKind,
+    SensoryInput, SpecialistKind, blend_unit_vecs, deterministic_unit_vec, l2_norm, stable_hash,
 };
 use noema_grounding::eval::{encode_concepts_matrix, query_free_text_top_k};
 use noema_grounding::{
@@ -34,19 +34,20 @@ use noema_workspace::{
     PolicyTrainConfig, RgbImageFrame, RimConfig, RimSpecialistBank, RimTrainConfig, RuntimeConfig,
     RuntimeHandle, SensorInputPipeline, SensorRawInput, SensorTelemetryPipeline, SimWorld2D,
     SleepPlasticityConfig, SoakConfig, SpeechDecoderConfig, SpeechDecoderModule,
-    SpeechTrainConfig, StudyJobKind, StudyJobSpec, SyntacticFrameLearner, TextInputPipeline,
-    UdpSensorMotorBridge, VicRegJepaConfig, VisionFileOrFramePipeline, VisionInputPipeline,
-    VisionTextPair, WorkspaceConfig, WorkspaceModel, WorldEpisode, build_narrative_episodes,
-    build_policy_training_dataset, build_rim_training_episodes, build_speech_training_dataset,
-    capture_english_baseline, encode_sensor_packet, evaluate_active_inference_policy,
-    evaluate_audio_encoder, evaluate_bilingual_transfer, evaluate_persistence_probe,
-    evaluate_speech_decoder, evaluate_vision_encoder, evaluate_world_model,
-    evaluate_zero_shot_generalization, load_live_session, load_session_neural_state_into_engine,
-    motor_packet_from_decision, rgb_frame_from_packet, run_portuguese_curriculum,
-    run_soak_campaign, save_live_session, sensor_packet_from_observation,
-    train_active_inference_policy, train_audio_encoder, train_jepa_bptt, train_jepa_steps,
-    train_rim_specialists, train_speech_decoder, train_vision_encoder, write_wav_pcm16,
-    zero_shot_unseen_test_frames,
+    SpeechTrainConfig, StudyJobKind, StudyJobSpec, SyntacticFrameLearner, TechnicalCue,
+    TextInputPipeline, UdpSensorMotorBridge, VicRegJepaConfig, VisionFileOrFramePipeline,
+    VisionInputPipeline, VisionTextPair, WorkspaceConfig, WorkspaceModel, WorldEpisode,
+    build_narrative_episodes, build_policy_training_dataset, build_rim_training_episodes,
+    build_speech_training_dataset, capture_english_baseline, decode_thought_to_speech_with_relations,
+    encode_sensor_packet, evaluate_active_inference_policy, evaluate_audio_encoder,
+    evaluate_bilingual_transfer, evaluate_persistence_probe, evaluate_speech_decoder,
+    evaluate_vision_encoder, evaluate_world_model, evaluate_zero_shot_generalization,
+    load_live_session, load_session_neural_state_into_engine, motor_packet_from_decision,
+    normalize_discourse_text, normalize_utterance_for_engine, rgb_frame_from_packet,
+    run_portuguese_curriculum, run_soak_campaign, save_live_session, segment_clauses,
+    sensor_packet_from_observation, train_active_inference_policy, train_audio_encoder,
+    train_jepa_bptt, train_jepa_steps, train_rim_specialists, train_speech_decoder,
+    train_vision_encoder, write_wav_pcm16, zero_shot_unseen_test_frames,
 };
 
 fn main() -> ExitCode {
@@ -72,6 +73,7 @@ fn main() -> ExitCode {
         "perceptual-demo" => run_perceptual_demo(),
         "stream-demo" => run_stream_demo(&args[2..]),
         "speech-demo" => run_speech_demo(&args[2..]),
+        "discourse-demo" => run_discourse_demo(&args[2..]),
         "body-demo" => run_body_demo(&args[2..]),
         "body-bridge" => run_body_bridge(&args[2..]),
         "daemon" => run_daemon(&args[2..]),
@@ -118,6 +120,7 @@ fn print_usage() {
     println!("  noema perceptual-demo                          Run HD image/WAV/telemetry pipelines & GPU sleep adapter plasticity");
     println!("  noema stream-demo [--hz F]                     Run endless background loop w/ decoupled Language, Motor & EEG outputs");
     println!("  noema speech-demo [--concepts M]               Run Broca speech decoder, AskQuestion, Q&A & cached 30k lexicon showcase");
+    println!("  noema discourse-demo [--concepts M]            Run M18 continuous discourse, coreference, multi-hop reasoning & Broca v2");
     println!("  noema body-demo [--steps N] [--concepts M]     Run closed 2D sensorimotor body, sleep surprise drop, G(pi) nav & UDP round-trip");
     println!("  noema body-bridge [--bind A] [--remote B] ...  Run live UDP/JSON sensor-motor bridge for external hardware or simulators");
     println!("  noema soak-test [--epochs N] [--concepts M] [--sleep-every K] Run unattended multi-sleep stability, WAL & quarantine soak test");
@@ -4300,6 +4303,291 @@ fn run_speech_demo(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn load_pretrained_discourse_engine(
+    max_concepts: usize,
+) -> Result<(CognitiveEngine, HostSpeechDecoderCache, String, bool, f64), String> {
+    let data_root = default_data_root();
+    let cache_dir = data_root.join("cache");
+    let ckpt_dir = data_root.join("checkpoints");
+    let ground_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let speech_ckpt = ckpt_dir.join(ckpt_name("speech_decoder", DEFAULT_CONCEPT_DIM));
+    if !ground_ckpt.is_file() {
+        return Err(format!(
+            "missing checkpoint '{}'. Run `noema train-grounding` first.",
+            ground_ckpt.display()
+        ));
+    }
+    if !speech_ckpt.is_file() {
+        return Err(format!(
+            "missing checkpoint '{}'. Run `noema train-speech` first.",
+            speech_ckpt.display()
+        ));
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let infer_device = gpu_device.clone().without_autodiff();
+    let t_boot = Instant::now();
+    let (mem, cache_hit) =
+        load_or_hydrate_cached_memory(&cache_dir, &ground_ckpt, max_concepts, &infer_device)
+            .map_err(|e| format!("cached lexicon hydration failed: {e}"))?;
+    let dim = mem.dim();
+    let ws_cfg = WorkspaceConfig {
+        num_slots: 8,
+        dim,
+        memory_decay: 0.05,
+    };
+    let ws_p = ckpt_dir.join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM));
+    let ws_model = if ws_p.is_file() {
+        WorkspaceModel::new(&ws_cfg, &infer_device)
+            .load_checkpoint(&ws_p)
+            .map_err(|e| format!("workspace ckpt error: {e}"))?
+    } else {
+        WorkspaceModel::new(&ws_cfg, &infer_device)
+    };
+    let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg, gpu_device).with_sleep_config(
+        noema_memory::SleepConfig {
+            idle_trigger_streak: 4,
+            sleep_interval_ticks: 12,
+            min_unify_cooccurrences: 2,
+            min_unify_strength: 0.90,
+            ..Default::default()
+        },
+    );
+    let rim_p = ckpt_dir.join(ckpt_name("rim_specialists", DEFAULT_CONCEPT_DIM));
+    if rim_p.is_file() {
+        let rim = RimSpecialistBank::new(&RimConfig::for_dim(dim), &infer_device)
+            .load_checkpoint(&rim_p)
+            .map_err(|e| format!("RIM ckpt error: {e}"))?;
+        engine = engine.with_rim_bank(rim);
+    }
+    let pol_p = ckpt_dir.join(ckpt_name("policy", DEFAULT_CONCEPT_DIM));
+    if pol_p.is_file() {
+        let pol = ActiveInferencePolicy::new(&PolicyConfig::for_dim(dim), &infer_device)
+            .load_checkpoint(&pol_p)
+            .map_err(|e| format!("policy ckpt error: {e}"))?;
+        engine = engine.with_policy(pol);
+    }
+    let frame_p = ckpt_dir.join("frame_learner_bilingual.json");
+    if frame_p.is_file() {
+        let fl = SyntacticFrameLearner::load_json(&frame_p)
+            .map_err(|e| format!("frame learner error: {e}"))?;
+        engine = engine.with_frame_learner(fl);
+    }
+    let speech_cache = HostSpeechDecoderCache::load_checkpoint(&speech_ckpt, dim, &infer_device)
+        .map_err(|e| format!("speech decoder load failed: {e}"))?;
+    engine = engine.with_speech_decoder(speech_cache.clone());
+    Ok((
+        engine,
+        speech_cache,
+        adapter_desc,
+        cache_hit,
+        t_boot.elapsed().as_secs_f64(),
+    ))
+}
+
+fn run_discourse_demo(args: &[String]) -> Result<(), String> {
+    let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
+    let (mut engine, speech_cache, _adapter_desc, cache_hit, startup_secs) =
+        load_pretrained_discourse_engine(max_concepts)?;
+    println!(
+        "Booted {}d engine in {startup_secs:.3}s (cache_hit={cache_hit}) | concepts={} ({:.2} MiB VRAM)",
+        DEFAULT_CONCEPT_DIM,
+        engine.memory().concept_count(),
+        engine.vram_index().vram_bytes_estimate() as f64 / (1024.0 * 1024.0)
+    );
+
+    let en = LanguageTag::en();
+    let pt = LanguageTag::pt();
+
+    println!("\n=== Act 1: Contractions & Technical Log/Diff Hygiene ===");
+    let raw_diff_log = "+ added worker_pool retryBackoff\n[ERROR] cacheMiss caused timeout; What's failing?";
+    let norm = normalize_discourse_text(raw_diff_log, &en);
+    println!(
+        "Normalized ({} contractions, {} split identifiers, {} cues): {}",
+        norm.contractions_expanded,
+        norm.split_identifiers.len(),
+        norm.technical_cues.len(),
+        norm.normalized
+    );
+    if norm.contractions_expanded < 1
+        || !norm.split_identifiers.iter().any(|s| s == "worker_pool")
+        || !norm.split_identifiers.iter().any(|s| s == "retryBackoff")
+        || !norm.technical_cues.contains(&TechnicalCue::Added)
+        || !norm.technical_cues.contains(&TechnicalCue::Error)
+        || !norm.technical_cues.contains(&TechnicalCue::Timeout)
+    {
+        return Err(format!("contraction/tech normalization check failed: {norm:?}"));
+    }
+
+    println!("\n=== Act 2: EN & PT Paragraphs, Anaphora (It/Ele) & Typed Relations ===");
+    engine.clear_discourse_memory();
+    let p1 = "The thermal_probe walked toward core_bay. It has a backup_fan; it is located in core_bay.";
+    let t_p1 = engine
+        .step_paragraph(&en, p1)
+        .map_err(|e| format!("p1 failed: {e}"))?;
+    println!("EN paragraph 1 -> {} clauses processed", t_p1.len());
+
+    engine.clear_discourse_memory();
+    let p2 = "backup_fan is used for airflow_guard. airflow_guard depends on power_rail. power_rail is part of server_rack.";
+    let t_p2 = engine
+        .step_paragraph(&en, p2)
+        .map_err(|e| format!("p2 failed: {e}"))?;
+    println!("EN paragraph 2 (UsedFor/DependsOn/PartOf) -> {} clauses processed", t_p2.len());
+
+    engine.clear_discourse_memory();
+    let p3 = "heat_spike causes clock_throttle. clock_throttle causes frame_drop.";
+    let t_p3 = engine
+        .step_paragraph(&en, p3)
+        .map_err(|e| format!("p3 failed: {e}"))?;
+    println!("EN paragraph 3 (Causes chain) -> {} clauses processed", t_p3.len());
+
+    engine.clear_discourse_memory();
+    let p_pt = "O sensor_optico caminhou ate estufa. Ele fica em laboratorio; ele causa alerta_verde.";
+    let t_pt = engine
+        .step_paragraph(&pt, p_pt)
+        .map_err(|e| format!("p_pt failed: {e}"))?;
+    println!("PT paragraph (Ele anaphora) -> {} clauses processed", t_pt.len());
+
+    let probe_id = engine
+        .memory()
+        .resolve_lexeme(&en, "thermal_probe")
+        .first()
+        .map(|&(c, _)| c)
+        .ok_or_else(|| "missing thermal_probe".to_string())?;
+    let fan_id = engine
+        .memory()
+        .resolve_lexeme(&en, "backup_fan")
+        .first()
+        .map(|&(c, _)| c)
+        .ok_or_else(|| "missing backup_fan".to_string())?;
+    let guard_id = engine
+        .memory()
+        .resolve_lexeme(&en, "airflow_guard")
+        .first()
+        .map(|&(c, _)| c)
+        .ok_or_else(|| "missing airflow_guard".to_string())?;
+    let rail_id = engine
+        .memory()
+        .resolve_lexeme(&en, "power_rail")
+        .first()
+        .map(|&(c, _)| c)
+        .ok_or_else(|| "missing power_rail".to_string())?;
+    let heat_id = engine
+        .memory()
+        .resolve_lexeme(&en, "heat_spike")
+        .first()
+        .map(|&(c, _)| c)
+        .ok_or_else(|| "missing heat_spike".to_string())?;
+
+    let probe_rels = engine.memory().typed_relations_for(probe_id);
+    let fan_rels = engine.memory().typed_relations_for(fan_id);
+    let guard_rels = engine.memory().typed_relations_for(guard_id);
+    let rail_rels = engine.memory().typed_relations_for(rail_id);
+    let heat_rels = engine.memory().typed_relations_for(heat_id);
+    for (name, rels, expected) in [
+        ("HasProperty", &probe_rels, SemanticRelationKind::HasProperty),
+        ("LocatedIn", &probe_rels, SemanticRelationKind::LocatedIn),
+        ("UsedFor", &fan_rels, SemanticRelationKind::UsedFor),
+        ("DependsOn", &guard_rels, SemanticRelationKind::DependsOn),
+        ("PartOf", &rail_rels, SemanticRelationKind::PartOf),
+        ("Causes", &heat_rels, SemanticRelationKind::Causes),
+    ] {
+        if !rels.iter().any(|(rk, _, _)| *rk == expected) {
+            return Err(format!("expected {name} relation to be induced, got {rels:?}"));
+        }
+    }
+    println!("Verified all 6 M18 typed relation kinds induced from live discourse.");
+
+    println!("\n=== Act 3: Multi-Hop Latent JEPA Reasoning (StepJEPA) & Broca v2 ===");
+    let trace = engine.reason_multi_hop(heat_id, 4);
+    println!(
+        "reason_multi_hop(heat_spike, 4): hops={} | hop_cosines={:?} | halted_early={}",
+        trace.reasoning_chain.len(),
+        trace.hop_cosines,
+        trace.halted_early
+    );
+    if trace.reasoning_chain.len() < 2 || trace.hop_cosines.is_empty() {
+        return Err(format!("expected >= 2 causal hops + hop_cosines, got {trace:?}"));
+    }
+    let (broca_prose, _) = decode_thought_to_speech_with_relations(
+        &speech_cache,
+        engine.memory(),
+        &en,
+        engine.context_state(),
+        engine.context_state(),
+        &[(heat_id, "heat_spike".to_string(), 1.0)],
+        &[],
+        &[],
+        None,
+        0.2,
+        -0.5,
+        false,
+        &trace.reasoning_chain,
+    );
+    println!("Broca v2 multi-clause output (EN): {broca_prose}");
+    if !broca_prose.contains("causes") || !broca_prose.contains("which") {
+        return Err(format!("expected Broca v2 multi-clause composition, got: {broca_prose}"));
+    }
+
+    println!("\n=== Act 4: Multi-Hop Grounded Q&A (EN + PT) & Strict Unknown Refusal ===");
+    for (q_lang, q_text, expected_sub) in [
+        (&en, "Where's the thermal probe?", "core bay"),
+        (&en, "What does thermal probe have?", "backup fan"),
+        (&en, "What is backup fan used for?", "airflow guard"),
+        (&en, "Why did frame drop happen?", "clock throttle"),
+        (&pt, "Onde fica o sensor optico?", "laboratorio"),
+        (&pt, "Por que alerta verde?", "sensor optico"),
+        (&en, "Why did xylophonexyz fail?", "do not have grounded relations"),
+    ] {
+        let res = engine
+            .step(SensoryInput::Utterance {
+                lang: q_lang.clone(),
+                text: q_text.to_string(),
+            })
+            .map_err(|e| format!("Q&A '{q_text}' failed: {e}"))?;
+        let ans = extract_response(&res);
+        println!("  [{q_lang}] \"{q_text}\" -> {ans}");
+        if !ans.to_lowercase().contains(&expected_sub.to_lowercase()) {
+            return Err(format!(
+                "Q&A '{q_text}' expected '{expected_sub}' in '{ans}'"
+            ));
+        }
+    }
+
+    println!("\n=== Act 5: Sleep Consolidation & CBOR Persistence Verification ===");
+    for _ in 0..8 {
+        engine
+            .step(SensoryInput::Idle)
+            .map_err(|e| format!("idle sleep step failed: {e}"))?;
+    }
+    if let Some(rep) = engine.last_retention_report() {
+        println!(
+            "Sleep retention report: worst_domain={:.3} passed={} rolled_back={}",
+            rep.worst_domain_retention, rep.passed, rep.rolled_back
+        );
+    }
+
+    let demo_dir = std::env::temp_dir().join(format!("noema_discourse_demo_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&demo_dir);
+    let paths = save_live_session(&engine, &demo_dir)
+        .map_err(|e| format!("save session failed: {e}"))?;
+    let (re_mem, _) = load_live_session(&demo_dir)
+        .map_err(|e| format!("reload session failed: {e}"))?
+        .ok_or_else(|| "missing saved discourse session".to_string())?;
+    let re_chain = re_mem.relation_chain(heat_id, &[SemanticRelationKind::Causes], 4);
+    println!(
+        "CBOR saved -> {} | reloaded causal chain length={}",
+        paths.memory_path.display(),
+        re_chain.len()
+    );
+    let _ = fs::remove_dir_all(&demo_dir);
+    if re_chain.len() < 2 {
+        return Err(format!("expected 2-hop causal chain after reload, got {re_chain:?}"));
+    }
+    Ok(())
+}
+
 fn build_embodied_engine(
     max_concepts: usize,
 ) -> Result<(CognitiveEngine, String, bool, f64), String> {
@@ -5955,13 +6243,24 @@ fn run_chat(args: &[String]) -> Result<(), String> {
         }
 
         let cur_lang = engine.preferred_lang().clone();
-        let t = engine
-            .step(SensoryInput::Utterance {
-                lang: cur_lang,
-                text: trimmed.to_string(),
-            })
-            .map_err(|e| format!("step failed: {e}"))?;
-        print_telemetry(&t);
+        let norm = normalize_utterance_for_engine(trimmed, &cur_lang);
+        let clauses = segment_clauses(&norm.normalized);
+        if clauses.len() > 1 {
+            let traces = engine
+                .step_paragraph(&cur_lang, trimmed)
+                .map_err(|e| format!("paragraph step failed: {e}"))?;
+            for t in &traces {
+                print_telemetry(t);
+            }
+        } else {
+            let t = engine
+                .step(SensoryInput::Utterance {
+                    lang: cur_lang,
+                    text: trimmed.to_string(),
+                })
+                .map_err(|e| format!("step failed: {e}"))?;
+            print_telemetry(&t);
+        }
         dirty = true;
     }
 

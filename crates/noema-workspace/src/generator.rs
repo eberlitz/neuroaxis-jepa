@@ -266,10 +266,11 @@ pub fn generate_conceptual_response(
         }
     }
 
-    // 0b. Verbalize natural-language definitional relations (`"X is a Y"` / `"X é um Y"`).
+    // 0b. Verbalize natural-language definitional & typed relations (`"X is a Y"`, `"X causes Y"`, etc.).
     if let Some(CognitiveAction::LearnRelation {
         subject,
         subject_surface,
+        relation,
         target,
         target_surface,
         ..
@@ -294,10 +295,15 @@ pub fn generate_conceptual_response(
             }
         });
         let tail = build_recall_tail(memory, lang, recalled, &[*subject, *target]);
-        if is_pt {
-            return format!("aprendi que '{}' é um(a) '{}'{}.", subj_lbl, tgt_lbl, tail);
+        let rel_pred = if is_pt {
+            relation.label_pt()
         } else {
-            return format!("learned that '{}' is a '{}'{}.", subj_lbl, tgt_lbl, tail);
+            relation.label_en()
+        };
+        if is_pt {
+            return format!("aprendi que '{}' {} '{}'{}.", subj_lbl, rel_pred, tgt_lbl, tail);
+        } else {
+            return format!("learned that '{}' {} '{}'{}.", subj_lbl, rel_pred, tgt_lbl, tail);
         }
     }
 

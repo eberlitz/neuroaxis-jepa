@@ -860,6 +860,99 @@ pub fn decode_thought_to_speech(
     free_energy: f32,
     is_idle: bool,
 ) -> (String, DecodedSpeechPlan) {
+    decode_thought_to_speech_with_relations(
+        decoder,
+        memory,
+        lang,
+        ws_summary,
+        ctx_state,
+        active,
+        recalled,
+        epoch_actions,
+        qa_answer,
+        surprise,
+        free_energy,
+        is_idle,
+        &[],
+    )
+}
+
+fn format_reasoning_chain_clauses(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    chain: &[(ConceptId, noema_core::SemanticRelationKind, ConceptId)],
+) -> Option<String> {
+    if chain.is_empty() {
+        return None;
+    }
+    let is_pt = lang.as_str() == "pt";
+    let mut clauses: Vec<(ConceptId, ConceptId, String, &'static str, String)> = Vec::new();
+    for &(src, rel, tgt) in chain {
+        if clauses
+            .last()
+            .is_some_and(|(ps, pt, _, prel, _)| *ps == src && *pt == tgt && *prel == rel.label_en())
+        {
+            continue;
+        }
+        let subj = clean_label(&memory.label_for(src, lang));
+        let obj = clean_label(&memory.label_for(tgt, lang));
+        if subj.is_empty() || obj.is_empty() {
+            continue;
+        }
+        let rel_lbl = if is_pt { rel.label_pt() } else { rel.label_en() };
+        clauses.push((src, tgt, subj, rel_lbl, obj));
+        if clauses.len() >= 4 {
+            break;
+        }
+    }
+    if clauses.is_empty() {
+        return None;
+    }
+
+    let mut out = String::new();
+    for (idx, (src, _tgt, subj, rel_lbl, obj)) in clauses.iter().enumerate() {
+        if idx == 0 {
+            out.push_str(&format!("{subj} {rel_lbl} {obj}"));
+        } else {
+            let prev_tgt = clauses[idx - 1].1;
+            if *src == prev_tgt && idx == 1 {
+                if is_pt {
+                    out.push_str(&format!(", que {rel_lbl} {obj}"));
+                } else {
+                    out.push_str(&format!(", which {rel_lbl} {obj}"));
+                }
+            } else if *src == prev_tgt {
+                if is_pt {
+                    out.push_str(&format!(", e {subj} {rel_lbl} {obj}"));
+                } else {
+                    out.push_str(&format!(", and {subj} {rel_lbl} {obj}"));
+                }
+            } else if is_pt {
+                out.push_str(&format!("; além disso, {subj} {rel_lbl} {obj}"));
+            } else {
+                out.push_str(&format!("; moreover, {subj} {rel_lbl} {obj}"));
+            }
+        }
+    }
+    Some(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn decode_thought_to_speech_with_relations(
+    decoder: &HostSpeechDecoderCache,
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    ws_summary: &[f32],
+    ctx_state: &[f32],
+    active: &[(ConceptId, String, f32)],
+    recalled: &[(ConceptId, String, f32)],
+    epoch_actions: &[CognitiveAction],
+    qa_answer: Option<&MemoryQaResult>,
+    surprise: f32,
+    free_energy: f32,
+    is_idle: bool,
+    reasoning_chain: &[(ConceptId, noema_core::SemanticRelationKind, ConceptId)],
+) -> (String, DecodedSpeechPlan) {
     let cues = extract_speech_cues(
         memory,
         lang,
@@ -884,8 +977,30 @@ pub fn decode_thought_to_speech(
     let active_ids: Vec<ConceptId> = active.iter().map(|(id, _, _)| *id).collect();
     let recall_gate = plan.slot_gates[4];
 
-    // 1. Grounded factual Q&A always returns memory-verified truth directly.
+    // 1. Grounded factual Q&A always returns memory-verified truth directly,
+    //    appending only novel multi-hop reasoning steps not already stated.
     if let Some(qa) = qa_answer {
+        if qa.grounded && !reasoning_chain.is_empty() {
+            let answer_lc = qa.answer.to_lowercase();
+            let novel_edges: Vec<(ConceptId, noema_core::SemanticRelationKind, ConceptId)> =
+                reasoning_chain
+                    .iter()
+                    .copied()
+                    .filter(|(_, _, tgt)| {
+                        let lbl = clean_label(&memory.label_for(*tgt, lang)).to_lowercase();
+                        !lbl.is_empty() && !answer_lc.contains(&lbl)
+                    })
+                    .collect();
+            if let Some(chain_prose) = format_reasoning_chain_clauses(memory, lang, &novel_edges) {
+                let base = qa.answer.trim_end_matches('.');
+                let composed = if is_pt {
+                    format!("{base}; cadeia inferida: {chain_prose}.")
+                } else {
+                    format!("{base}; inferred chain: {chain_prose}.")
+                };
+                return (composed, plan);
+            }
+        }
         return (qa.answer.clone(), plan);
     }
 
@@ -1054,9 +1169,36 @@ pub fn decode_thought_to_speech(
         return (text, plan);
     }
 
+    let has_learn_relation = epoch_actions
+        .iter()
+        .any(|a| matches!(a, CognitiveAction::LearnRelation { .. }));
+    if !reasoning_chain.is_empty() && (reasoning_chain.len() >= 2 || !has_learn_relation) {
+        if let Some(chain_prose) = format_reasoning_chain_clauses(memory, lang, reasoning_chain) {
+            let mut chain_ids: Vec<ConceptId> = Vec::with_capacity(reasoning_chain.len() * 2);
+            for &(s, _, t) in reasoning_chain {
+                chain_ids.push(s);
+                chain_ids.push(t);
+            }
+            let tail = if reasoning_chain.len() == 1 || recall_gate > 0.55 {
+                build_neural_recall_tail(
+                    memory,
+                    lang,
+                    recalled,
+                    &chain_ids,
+                    &plan.concept_query,
+                    recall_gate,
+                )
+            } else {
+                String::new()
+            };
+            return (format!("{chain_prose}{tail}."), plan);
+        }
+    }
+
     if let Some(CognitiveAction::LearnRelation {
         subject,
         subject_surface,
+        relation,
         target,
         target_surface,
         ..
@@ -1088,10 +1230,15 @@ pub fn decode_thought_to_speech(
             &plan.concept_query,
             recall_gate,
         );
-        let text = if is_pt {
-            format!("aprendi que '{}' é um(a) '{}'{}.", subj_lbl, tgt_lbl, tail)
+        let rel_lbl = if is_pt {
+            relation.label_pt()
         } else {
-            format!("learned that '{}' is a '{}'{}.", subj_lbl, tgt_lbl, tail)
+            relation.label_en()
+        };
+        let text = if is_pt {
+            format!("aprendi que '{}' {} '{}'{}.", subj_lbl, rel_lbl, tgt_lbl, tail)
+        } else {
+            format!("learned that '{}' {} '{}'{}.", subj_lbl, rel_lbl, tgt_lbl, tail)
         };
         return (text, plan);
     }
@@ -2221,6 +2368,104 @@ mod tests {
         assert!(
             after_pt.contains("praia"),
             "expected PT post-unification observation 'praia', got: {after_pt}"
+        );
+    }
+
+    #[test]
+    fn broca_v2_composes_multi_clause_typed_relations_en_and_pt() {
+        let mut mem = AssociativeMemory::new(64);
+        let en = LanguageTag::en();
+        let pt = LanguageTag::pt();
+        let dev = Device::flex();
+        dev.seed(17);
+        let cfg = SpeechDecoderConfig::for_dim(64);
+        let module = SpeechDecoderModule::new(&cfg, &dev);
+        let cache = HostSpeechDecoderCache::from_module(&module).expect("extract host cache");
+
+        let heat = mem
+            .induce_anchor_noun("overheating", en.clone(), &vec![0.1; 64], 1)
+            .expect("induce overheating");
+        let throttle = mem
+            .induce_anchor_noun("throttling", en.clone(), &vec![0.2; 64], 2)
+            .expect("induce throttling");
+        let slow = mem
+            .induce_anchor_noun("slowdown", en.clone(), &vec![0.3; 64], 3)
+            .expect("induce slowdown");
+        let _ = mem.bind_lexeme_hebbian("superaquecimento", pt.clone(), heat, 1.0);
+        let _ = mem.bind_lexeme_hebbian("estrangulamento", pt.clone(), throttle, 1.0);
+        let _ = mem.bind_lexeme_hebbian("lentidão", pt.clone(), slow, 1.0);
+
+        let chain = vec![
+            (heat, noema_core::SemanticRelationKind::Causes, throttle),
+            (throttle, noema_core::SemanticRelationKind::Causes, slow),
+        ];
+        let ws = deterministic_unit_vec(71, 64);
+
+        let (out_en, _) = decode_thought_to_speech_with_relations(
+            &cache,
+            &mem,
+            &en,
+            &ws,
+            &ws,
+            &[(heat, "overheating".to_string(), 1.0)],
+            &[],
+            &[],
+            None,
+            0.2,
+            -0.5,
+            false,
+            &chain,
+        );
+        assert!(
+            out_en.contains("overheating causes throttling, which causes slowdown."),
+            "expected multi-clause EN causal chain, got: {out_en}"
+        );
+
+        let (out_pt, _) = decode_thought_to_speech_with_relations(
+            &cache,
+            &mem,
+            &pt,
+            &ws,
+            &ws,
+            &[(heat, "superaquecimento".to_string(), 1.0)],
+            &[],
+            &[],
+            None,
+            0.2,
+            -0.5,
+            false,
+            &chain,
+        );
+        assert!(
+            out_pt.contains("superaquecimento causa estrangulamento, que causa lentidão."),
+            "expected multi-clause PT causal chain, got: {out_pt}"
+        );
+
+        let learn_action = CognitiveAction::LearnRelation {
+            subject: heat,
+            subject_surface: "overheating".to_string(),
+            relation: noema_core::SemanticRelationKind::Causes,
+            target: throttle,
+            target_surface: "throttling".to_string(),
+            revised_provisional: false,
+        };
+        let (learned_en, _) = decode_thought_to_speech(
+            &cache,
+            &mem,
+            &en,
+            &ws,
+            &ws,
+            &[(heat, "overheating".to_string(), 1.0)],
+            &[],
+            &[learn_action],
+            None,
+            0.2,
+            -0.5,
+            false,
+        );
+        assert!(
+            learned_en.contains("learned that 'overheating' causes 'throttling'"),
+            "expected typed LearnRelation in EN, got: {learned_en}"
         );
     }
 }

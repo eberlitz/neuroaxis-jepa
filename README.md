@@ -94,6 +94,9 @@ scargo run --release -p noema-inspector
 # Demonstrate Broca speech decoding, AskQuestion curiosity, EN/PT relational & episodic Q&A, & cached 30k lexicon
 scargo run --release -p noema-cli -- speech-demo
 
+# Demonstrate M18 continuous EN/PT discourse, anaphora, 6 typed relations, StepJEPA multi-hop reasoning & Broca v2
+scargo run --release -p noema-cli -- discourse-demo
+
 # Run the live 512d cognitive stream demo hydrated with WordNet 3.0, unseen CIFAR-100 test photos, & Act 5 sleep consolidation
 scargo run --release -p noema-cli -- grounded-demo
 

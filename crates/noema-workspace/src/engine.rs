@@ -6,11 +6,14 @@ use burn::prelude::*;
 use burn::tensor::TensorData;
 use noema_core::{
     CognitiveAction, ConceptId, EpochTelemetry, LanguageTag, ModalityId, PartOfSpeech,
-    PolicyActionKind, SensoryFrame, SensoryInput, SpecialistKind, blend_unit_vecs, l2_distance,
-    l2_norm, l2_normalize,
+    PolicyActionKind, SemanticRelationKind, SensoryFrame, SensoryInput, SpecialistKind,
+    blend_unit_vecs, cosine_similarity, l2_distance, l2_norm, l2_normalize,
 };
 use noema_memory::{AssociativeMemory, SleepConfig};
 
+use crate::discourse::{
+    DiscourseMemory, normalize_utterance_for_engine, segment_clauses, try_induce_typed_relations,
+};
 use crate::frame_learner::SyntacticFrameLearner;
 use crate::generator::generate_conceptual_response;
 use crate::input_pipeline::process_perceptual_frame;
@@ -30,9 +33,19 @@ use crate::specialists::{
     SyntacticRelationalSpecialist,
 };
 use crate::speech_decoder::{
-    HostSpeechDecoderCache, compose_curiosity_question, decode_thought_to_speech,
+    HostSpeechDecoderCache, compose_curiosity_question, decode_thought_to_speech_with_relations,
 };
 use crate::vram_memory::VramMemoryIndex;
+
+/// Output of an adaptive multi-hop internal JEPA reasoning rollout (`StepJEPA` / `Metro-WM`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LatentReasoningTrace {
+    pub seed: ConceptId,
+    pub visited_concepts: Vec<ConceptId>,
+    pub reasoning_chain: Vec<(ConceptId, SemanticRelationKind, ConceptId)>,
+    pub hop_cosines: Vec<f32>,
+    pub halted_early: bool,
+}
 
 /// Continuous epoch-driven cognitive engine pairing a `burn` Global Workspace
 /// with competitive RIM specialists (base + sleep-spawned dynamic pool) and a live Hebbian
@@ -65,6 +78,7 @@ pub struct CognitiveEngine {
     working_activations: HashMap<ConceptId, f32>,
     uncertain_encounters: HashMap<ConceptId, u32>,
     last_question_epoch: HashMap<ConceptId, u64>,
+    discourse_memory: DiscourseMemory,
     preferred_lang: LanguageTag,
     epoch: u64,
     device: Device,
@@ -121,6 +135,7 @@ impl CognitiveEngine {
             working_activations: HashMap::new(),
             uncertain_encounters: HashMap::new(),
             last_question_epoch: HashMap::new(),
+            discourse_memory: DiscourseMemory::default(),
             preferred_lang: LanguageTag::en(),
             epoch: 0,
             device: infer_device,
@@ -293,6 +308,12 @@ impl CognitiveEngine {
         self.working_activations.clear();
         self.uncertain_encounters.clear();
         self.last_question_epoch.clear();
+        self.discourse_memory.clear();
+    }
+
+    /// Clears rolling coreference state when starting a new unrelated document or thread.
+    pub fn clear_discourse_memory(&mut self) {
+        self.discourse_memory.clear();
     }
 
     /// Immutable access to the self-supervised multilingual frame learner.
@@ -413,6 +434,7 @@ impl CognitiveEngine {
         let input_summary: String;
         let mut visual_part: Option<Vec<f32>> = None;
         let mut qa_answer: Option<MemoryQaResult> = None;
+        let mut reasoning_chain: Vec<(ConceptId, SemanticRelationKind, ConceptId)> = Vec::new();
         let mut epoch_modalities: Vec<ModalityId> = Vec::new();
 
         match &input {
@@ -427,7 +449,11 @@ impl CognitiveEngine {
                 self.idle_streak = 0;
                 self.preferred_lang = lang.clone();
                 input_summary = format!("Utterance({}): \"{}\"", lang, text);
-                if let Some(qa) = try_answer_memory_query(&self.memory, lang, text) {
+                let norm = normalize_utterance_for_engine(text, lang);
+                let (resolved_text, coref_binds) = self
+                    .discourse_memory
+                    .resolve_pronouns_in_clause(&norm.normalized, lang);
+                if let Some(qa) = try_answer_memory_query(&self.memory, lang, &resolved_text) {
                     direct_active.extend(qa.active_concepts.clone());
                     let mut vec_parts: Vec<(&[f32], f32)> = Vec::new();
                     for &(cid, w) in &qa.active_concepts {
@@ -437,21 +463,73 @@ impl CognitiveEngine {
                     }
                     syntactic_vec = blend_unit_vecs(&vec_parts, dim);
                     unknown_ratio = if qa.grounded { 0.0 } else { 0.5 };
+                    if qa.grounded {
+                        if let Some(target_cid) = qa.target_concept {
+                            let trace = self.reason_multi_hop(target_cid, 4);
+                            reasoning_chain = trace.reasoning_chain;
+                        }
+                    }
                     qa_answer = Some(qa);
                 } else {
                     let analysis = SyntacticRelationalSpecialist::analyze_with_learner(
                         &mut self.memory,
                         lang,
-                        text,
+                        &resolved_text,
                         &workspace_summary,
                         None,
                         Some(&mut self.frame_learner),
                         self.epoch,
                     )?;
+                    let has_learn_rel = analysis
+                        .actions
+                        .iter()
+                        .any(|a| matches!(a, CognitiveAction::LearnRelation { .. }));
                     direct_active.extend(analysis.active_concepts);
                     actions.extend(analysis.actions);
                     syntactic_vec = analysis.syntactic_vec;
                     unknown_ratio = analysis.unknown_ratio;
+
+                    for (cid, _, _) in coref_binds {
+                        if let Some((_, cur_w)) = direct_active.iter_mut().find(|(id, _)| *id == cid) {
+                            *cur_w = (*cur_w).max(1.10);
+                        } else {
+                            direct_active.push((cid, 1.10));
+                        }
+                    }
+
+                    if !has_learn_rel {
+                        if let Some(rel_ind) = try_induce_typed_relations(
+                            &mut self.memory,
+                            lang,
+                            &resolved_text,
+                            &workspace_summary,
+                            self.epoch,
+                        )? {
+                            for (idx_rel, &(cid, w)) in rel_ind.active_concepts.iter().enumerate() {
+                                let boosted = if idx_rel == 0 { w.max(1.15) } else { w };
+                                if let Some((_, cur_w)) =
+                                    direct_active.iter_mut().find(|(id, _)| *id == cid)
+                                {
+                                    *cur_w = cur_w.max(boosted);
+                                } else {
+                                    direct_active.push((cid, boosted));
+                                }
+                            }
+                            actions.extend(rel_ind.actions);
+                            let mut vec_parts: Vec<(&[f32], f32)> = Vec::new();
+                            if l2_norm(&syntactic_vec) > 1e-6 {
+                                vec_parts.push((&syntactic_vec, 0.5));
+                            }
+                            for &(cid, w) in &rel_ind.active_concepts {
+                                if let Some(emb) = self.memory.concept_embedding(cid) {
+                                    vec_parts.push((emb, w));
+                                }
+                            }
+                            if !vec_parts.is_empty() {
+                                syntactic_vec = blend_unit_vecs(&vec_parts, dim);
+                            }
+                        }
+                    }
                 }
             }
             SensoryInput::VisualPrototype {
@@ -1438,6 +1516,14 @@ impl CognitiveEngine {
             }
         }
 
+        if has_text
+            && !direct_active.is_empty()
+            && qa_answer.as_ref().is_none_or(|q| q.grounded)
+        {
+            self.discourse_memory
+                .observe_active(&self.memory, &direct_active, &self.preferred_lang);
+        }
+
         let materialized_now = actions.iter().any(|a| {
             matches!(
                 a,
@@ -1456,7 +1542,7 @@ impl CognitiveEngine {
             || qa_answer.is_some()
         {
             let summary = if let Some(ref dec) = self.speech_decoder {
-                decode_thought_to_speech(
+                decode_thought_to_speech_with_relations(
                     dec,
                     &self.memory,
                     &self.preferred_lang,
@@ -1469,6 +1555,7 @@ impl CognitiveEngine {
                     prediction_surprise,
                     free_energy,
                     is_idle,
+                    &reasoning_chain,
                 )
                 .0
             } else if let Some(ref qa) = qa_answer {
@@ -1505,6 +1592,184 @@ impl CognitiveEngine {
             epistemic_dispersion,
             actions,
         })
+    }
+
+    /// Processes a multi-sentence or compound paragraph as ordered clause utterances while
+    /// maintaining rolling `DiscourseMemory` coreference and slow-slot workspace context.
+    pub fn step_paragraph(
+        &mut self,
+        lang: &LanguageTag,
+        paragraph: &str,
+    ) -> Result<Vec<EpochTelemetry>, WorkspaceError> {
+        let norm = normalize_utterance_for_engine(paragraph, lang);
+        let mut clauses = segment_clauses(&norm.normalized);
+        if clauses.is_empty() {
+            let trimmed = norm.normalized.trim();
+            if !trimmed.is_empty() {
+                clauses.push(trimmed.to_string());
+            }
+        }
+        let mut traces = Vec::with_capacity(clauses.len());
+        for clause in clauses {
+            traces.push(self.step(SensoryInput::Utterance {
+                lang: lang.clone(),
+                text: clause,
+            })?);
+        }
+        Ok(traces)
+    }
+
+    /// Runs `1..=4` (typically `2..=4`) internal latent JEPA reasoning steps starting from `seed`
+    /// over typed semantic relations without mutating live workspace state, halting early if
+    /// consecutive latent predictions stabilize (`cos >= 0.96`).
+    pub fn reason_multi_hop(&self, seed: ConceptId, max_hops: usize) -> LatentReasoningTrace {
+        let dim = self.config.dim;
+        let canon_seed = self.memory.canonical_id(seed);
+        if max_hops == 0 {
+            return LatentReasoningTrace {
+                seed: canon_seed,
+                visited_concepts: vec![canon_seed],
+                reasoning_chain: Vec::new(),
+                hop_cosines: Vec::new(),
+                halted_early: false,
+            };
+        }
+
+        let budget = max_hops.clamp(1, 4);
+        let seed_vec = self
+            .memory
+            .concept_embedding(canon_seed)
+            .map(l2_normalize)
+            .filter(|v| l2_norm(v) > 1e-6)
+            .unwrap_or_else(|| {
+                let ws = l2_normalize(&self.cached_workspace_summary);
+                if ws.len() == dim && l2_norm(&ws) > 1e-6 {
+                    ws
+                } else {
+                    vec![0.0f32; dim]
+                }
+            });
+
+        let outgoing_from_seed = self.memory.typed_relations_for(canon_seed);
+        let explanatory_kinds = [
+            SemanticRelationKind::Causes,
+            SemanticRelationKind::DependsOn,
+            SemanticRelationKind::PartOf,
+        ];
+        let use_backward = outgoing_from_seed.is_empty()
+            && !self
+                .memory
+                .incoming_typed_relations_for(canon_seed, &explanatory_kinds)
+                .is_empty();
+
+        let mut cur_slots = self.slots.clone();
+        let mut cur_cid = canon_seed;
+        let mut cur_vec = seed_vec;
+        let mut visited_concepts = vec![canon_seed];
+        let mut reasoning_chain: Vec<(ConceptId, SemanticRelationKind, ConceptId)> = Vec::new();
+        let mut hop_cosines: Vec<f32> = Vec::new();
+        let mut halted_early = false;
+        let mut prev_pred: Option<Vec<f32>> = None;
+
+        for hop in 0..budget {
+            let candidates: Vec<(SemanticRelationKind, ConceptId, f32)> = if use_backward {
+                self.memory
+                    .incoming_typed_relations_for(cur_cid, &explanatory_kinds)
+                    .into_iter()
+                    .map(|(src, rel, w)| (rel, src, w))
+                    .filter(|(_, nid, _)| !visited_concepts.contains(nid))
+                    .collect()
+            } else {
+                self.memory
+                    .typed_relations_for(cur_cid)
+                    .into_iter()
+                    .filter(|(_, nid, _)| !visited_concepts.contains(nid))
+                    .collect()
+            };
+
+            let mut mem_parts: Vec<(&[f32], f32)> = Vec::new();
+            for &(_, nid, w) in candidates.iter().take(4) {
+                if let Some(emb) = self.memory.concept_embedding(nid) {
+                    mem_parts.push((emb, w.max(0.1)));
+                }
+            }
+            let mem_vec = if !mem_parts.is_empty() {
+                blend_unit_vecs(&mem_parts, dim)
+            } else if self.cached_workspace_summary.len() == dim {
+                l2_normalize(&self.cached_workspace_summary)
+            } else {
+                vec![0.0f32; dim]
+            };
+
+            let sensory_t = Tensor::<2>::from_data(TensorData::new(cur_vec.clone(), [1, dim]), &self.device);
+            let mem_t = Tensor::<2>::from_data(TensorData::new(mem_vec, [1, dim]), &self.device);
+            let (next_slots, next_pred_t, next_ctx_t, _) =
+                self.model
+                    .forward_step_full_with_dispersion(cur_slots, sensory_t, mem_t, None);
+            cur_slots = next_slots;
+
+            let pair_vals = Tensor::cat(vec![next_pred_t.reshape([dim]), next_ctx_t.reshape([dim])], 0)
+                .try_into_data()
+                .ok()
+                .and_then(|d| d.try_to_vec::<f32>().ok());
+            let Some(vals) = pair_vals else {
+                break;
+            };
+            let (Some(pred_slice), Some(ctx_slice)) = (vals.get(..dim), vals.get(dim..dim * 2)) else {
+                break;
+            };
+            let pred_vec = l2_normalize(pred_slice);
+            let ctx_vec = l2_normalize(ctx_slice);
+
+            if let Some(ref prev) = prev_pred {
+                let step_cos = cosine_similarity(prev, &pred_vec).clamp(-1.0, 1.0);
+                hop_cosines.push(step_cos);
+                if step_cos >= 0.96 && (hop >= 2 || candidates.is_empty()) {
+                    halted_early = true;
+                    break;
+                }
+            }
+            prev_pred = Some(pred_vec.clone());
+
+            let best = candidates
+                .iter()
+                .filter_map(|&(rel, nid, w)| {
+                    let emb = self.memory.concept_embedding(nid)?;
+                    let score = 0.4 * w
+                        + 0.4 * cosine_similarity(&pred_vec, emb)
+                        + 0.2 * cosine_similarity(&ctx_vec, emb);
+                    Some((score, rel, nid, emb))
+                })
+                .max_by(|a, b| a.0.total_cmp(&b.0));
+
+            if let Some((_, rel, next_cid, next_emb)) = best {
+                if use_backward {
+                    reasoning_chain.push((next_cid, rel, cur_cid));
+                } else {
+                    reasoning_chain.push((cur_cid, rel, next_cid));
+                }
+                visited_concepts.push(next_cid);
+                cur_cid = next_cid;
+                cur_vec = blend_unit_vecs(&[(next_emb, 0.7), (&pred_vec, 0.3)], dim);
+            } else if hop >= 1 {
+                break;
+            } else {
+                cur_vec = blend_unit_vecs(&[(&cur_vec, 0.7), (&pred_vec, 0.3)], dim);
+            }
+        }
+
+        if use_backward {
+            reasoning_chain.reverse();
+            visited_concepts.reverse();
+        }
+
+        LatentReasoningTrace {
+            seed: canon_seed,
+            visited_concepts,
+            reasoning_chain,
+            hop_cosines,
+            halted_early,
+        }
     }
 }
 
@@ -3230,5 +3495,113 @@ mod tests {
             })
             .expect("episodic answer after sleep");
         assert!(ans_after.contains("praia"), "expected unified 'praia', got: {ans_after}");
+    }
+
+    #[test]
+    fn paragraph_discourse_coreference_and_typed_relations_en_and_pt() {
+        let device = Device::flex();
+        device.seed(41);
+        let config = WorkspaceConfig::default();
+        let model = WorkspaceModel::new(&config, &device);
+        let mem = seed_english_lexicon(config.dim);
+        let mut engine = CognitiveEngine::new(model, mem, config, device);
+        let en = LanguageTag::en();
+        let pt = LanguageTag::pt();
+
+        let traces_en = engine
+            .step_paragraph(
+                &en,
+                "The rover_node reached mars_base. It has a lithium_cell; it is located in mars_base.",
+            )
+            .expect("paragraph EN");
+        assert_eq!(traces_en.len(), 3);
+
+        let why_loc = engine
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "Where's the rover node?".to_string(),
+            })
+            .expect("where query");
+        let loc_ans = why_loc
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                CognitiveAction::EmitConceptualResponse { summary, .. } => Some(summary.as_str()),
+                _ => None,
+            })
+            .expect("loc answer");
+        assert!(
+            loc_ans.contains("mars base"),
+            "expected anaphora-resolved location 'mars base', got: {loc_ans}"
+        );
+
+        engine.clear_discourse_memory();
+        let traces_pt = engine
+            .step_paragraph(&pt, "O sensor_termico detecta calor. Ele causa alerta_critico.")
+            .expect("paragraph PT");
+        assert_eq!(traces_pt.len(), 2);
+
+        let q_pt = engine
+            .step(SensoryInput::Utterance {
+                lang: pt,
+                text: "Por que alerta critico?".to_string(),
+            })
+            .expect("why PT query");
+        let ans_pt = q_pt
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                CognitiveAction::EmitConceptualResponse { summary, .. } => Some(summary.as_str()),
+                _ => None,
+            })
+            .expect("PT why answer");
+        assert!(
+            ans_pt.contains("sensor termico"),
+            "expected PT anaphora-resolved causal source 'sensor termico', got: {ans_pt}"
+        );
+    }
+
+    #[test]
+    fn reason_multi_hop_walks_causal_chain_and_halts_cleanly() {
+        let device = Device::flex();
+        device.seed(43);
+        let config = WorkspaceConfig::default();
+        let dim = config.dim;
+        let model = WorkspaceModel::new(&config, &device);
+        let mut mem = seed_english_lexicon(dim);
+        let en = LanguageTag::en();
+
+        let heat = mem
+            .induce_anchor_noun("overheating", en.clone(), &deterministic_unit_vec(1, dim), 1)
+            .expect("heat");
+        let throttle = mem
+            .induce_anchor_noun("throttling", en.clone(), &deterministic_unit_vec(2, dim), 1)
+            .expect("throttle");
+        let slow = mem
+            .induce_anchor_noun("slowdown", en.clone(), &deterministic_unit_vec(3, dim), 1)
+            .expect("slow");
+        let island = mem
+            .induce_anchor_noun("isolated_node", en, &deterministic_unit_vec(4, dim), 1)
+            .expect("island");
+
+        mem.learn_definitional_relation(heat, SemanticRelationKind::Causes, throttle, 0.5, 2);
+        mem.learn_definitional_relation(throttle, SemanticRelationKind::Causes, slow, 0.5, 3);
+
+        let engine = CognitiveEngine::new(model, mem, config, device);
+
+        let fwd = engine.reason_multi_hop(heat, 4);
+        assert_eq!(fwd.reasoning_chain.len(), 2);
+        assert_eq!(fwd.reasoning_chain[0], (heat, SemanticRelationKind::Causes, throttle));
+        assert_eq!(fwd.reasoning_chain[1], (throttle, SemanticRelationKind::Causes, slow));
+        assert!(!fwd.hop_cosines.is_empty());
+
+        let bwd = engine.reason_multi_hop(slow, 4);
+        assert_eq!(bwd.reasoning_chain.len(), 2);
+        assert_eq!(bwd.reasoning_chain[0], (heat, SemanticRelationKind::Causes, throttle));
+        assert_eq!(bwd.reasoning_chain[1], (throttle, SemanticRelationKind::Causes, slow));
+
+        let iso = engine.reason_multi_hop(island, 4);
+        assert!(iso.reasoning_chain.is_empty());
+        assert!(!iso.hop_cosines.is_empty());
     }
 }

@@ -195,6 +195,51 @@ pub enum SemanticRelationKind {
     Holonym,
     Similar,
     Associated,
+    HasProperty,
+    PartOf,
+    LocatedIn,
+    Causes,
+    UsedFor,
+    ActionTarget,
+    DependsOn,
+}
+
+impl SemanticRelationKind {
+    /// Human-readable English predicate phrase for this typed semantic relation.
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::Hypernym => "is a",
+            Self::Hyponym => "includes",
+            Self::Meronym | Self::PartOf => "is part of",
+            Self::Holonym => "contains",
+            Self::Similar => "is similar to",
+            Self::Associated => "is associated with",
+            Self::HasProperty => "has",
+            Self::LocatedIn => "is located in",
+            Self::Causes => "causes",
+            Self::UsedFor => "is used for",
+            Self::ActionTarget => "acts on",
+            Self::DependsOn => "depends on",
+        }
+    }
+
+    /// Human-readable Portuguese predicate phrase for this typed semantic relation.
+    pub const fn label_pt(self) -> &'static str {
+        match self {
+            Self::Hypernym => "é um(a)",
+            Self::Hyponym => "inclui",
+            Self::Meronym | Self::PartOf => "faz parte de",
+            Self::Holonym => "contém",
+            Self::Similar => "é semelhante a",
+            Self::Associated => "é associado a",
+            Self::HasProperty => "tem",
+            Self::LocatedIn => "fica em",
+            Self::Causes => "causa",
+            Self::UsedFor => "serve para",
+            Self::ActionTarget => "age sobre",
+            Self::DependsOn => "depende de",
+        }
+    }
 }
 
 /// Competitive Recurrent Independent Mechanism (RIM) specialist identity.

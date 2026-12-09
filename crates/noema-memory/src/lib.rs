@@ -2890,14 +2890,22 @@ impl AssociativeMemory {
                             || d.starts_with("English ")
                     })
                     .unwrap_or(true);
-            let rel_clause = format!("is a {target_label}");
-            if is_placeholder {
+            let rel_clause = format!("{} {}", relation.label_en(), target_label);
+            if is_placeholder
+                && (relation == SemanticRelationKind::Hypernym
+                    || node
+                        .definition
+                        .as_deref()
+                        .is_none_or(|d| d.starts_with("Induced ")))
+            {
                 node.definition = Some(rel_clause);
             } else if let Some(ref mut def) = node.definition {
                 if !def.contains(&rel_clause) {
                     def.push_str("; ");
                     def.push_str(&rel_clause);
                 }
+            } else {
+                node.definition = Some(rel_clause);
             }
 
             if let Some(ec_pos) = owning_ec {
@@ -2948,6 +2956,65 @@ impl AssociativeMemory {
                 .max_by(|a, b| a.2.total_cmp(&b.2))
                 .copied()
                 .or_else(|| outgoing.iter().max_by(|a, b| a.2.total_cmp(&b.2)).copied());
+            let Some((tgt, rel, _)) = next else {
+                break;
+            };
+            visited.push(tgt);
+            chain.push((tgt, rel));
+            cursor = tgt;
+        }
+        chain
+    }
+
+    /// Returns all outgoing typed relations from `id` sorted by weight descending.
+    pub fn typed_relations_for(&self, id: ConceptId) -> Vec<(SemanticRelationKind, ConceptId, f32)> {
+        let mut out = self.relations_for(id);
+        out.sort_by(|a, b| b.2.total_cmp(&a.2));
+        out
+    }
+
+    /// Returns incoming typed relations pointing to `id` filtered by `kinds`, sorted by weight descending.
+    pub fn incoming_typed_relations_for(
+        &self,
+        id: ConceptId,
+        kinds: &[SemanticRelationKind],
+    ) -> Vec<(ConceptId, SemanticRelationKind, f32)> {
+        let canon = self.canonical_id(id);
+        let mut out: Vec<(ConceptId, SemanticRelationKind, f32)> = self
+            .relations
+            .iter()
+            .filter(|r| self.canonical_id(r.target) == canon && kinds.contains(&r.relation))
+            .map(|r| (self.canonical_id(r.subject), r.relation, r.weight))
+            .filter(|(s, _, _)| *s != canon)
+            .collect();
+        out.sort_by(|a, b| b.2.total_cmp(&a.2));
+        out
+    }
+
+    /// Walks up to `max_hops` outgoing relations matching any of `kinds` starting from `id`,
+    /// avoiding cycles and returning canonical `(target_id, relation_kind)` pairs in hop order.
+    pub fn relation_chain(
+        &self,
+        id: ConceptId,
+        kinds: &[SemanticRelationKind],
+        max_hops: usize,
+    ) -> Vec<(ConceptId, SemanticRelationKind)> {
+        if max_hops == 0 || kinds.is_empty() {
+            return Vec::new();
+        }
+        let mut chain = Vec::new();
+        let mut visited = vec![self.canonical_id(id)];
+        let mut cursor = visited[0];
+        for _ in 0..max_hops {
+            let next = self
+                .relations
+                .iter()
+                .filter(|r| self.canonical_id(r.subject) == cursor && kinds.contains(&r.relation))
+                .filter_map(|r| {
+                    let tgt = self.canonical_id(r.target);
+                    (!visited.contains(&tgt)).then_some((tgt, r.relation, r.weight))
+                })
+                .max_by(|a, b| a.2.total_cmp(&b.2));
             let Some((tgt, rel, _)) = next else {
                 break;
             };
@@ -4700,6 +4767,55 @@ mod tests {
         let reloaded = IngestionCursorStore::load_json(&path).expect("load cursors");
         assert_eq!(reloaded, store);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typed_semantic_relations_traverse_multi_hop_and_roundtrip_cbor() {
+        let mut mem = seed_english_lexicon(16);
+        let en = LanguageTag::en();
+        let dir = std::env::temp_dir().join(format!("noema_rel_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cbor_path = dir.join("memory.cbor");
+
+        let battery = mem
+            .induce_anchor_noun("battery", en.clone(), &deterministic_unit_vec(11, 16), 1)
+            .unwrap();
+        let lithium = mem
+            .induce_anchor_noun("lithium", en.clone(), &deterministic_unit_vec(12, 16), 1)
+            .unwrap();
+        let brine = mem
+            .induce_anchor_noun("brine", en.clone(), &deterministic_unit_vec(13, 16), 1)
+            .unwrap();
+
+        mem.learn_definitional_relation(battery, SemanticRelationKind::DependsOn, lithium, 0.4, 2);
+        mem.learn_definitional_relation(lithium, SemanticRelationKind::LocatedIn, brine, 0.4, 3);
+        mem.learn_definitional_relation(battery, SemanticRelationKind::UsedFor, lithium, 0.3, 4);
+
+        let chain = mem.relation_chain(
+            battery,
+            &[SemanticRelationKind::DependsOn, SemanticRelationKind::LocatedIn],
+            4,
+        );
+        assert_eq!(
+            chain,
+            vec![
+                (lithium, SemanticRelationKind::DependsOn),
+                (brine, SemanticRelationKind::LocatedIn),
+            ]
+        );
+        let inc = mem.incoming_typed_relations_for(lithium, &[SemanticRelationKind::DependsOn]);
+        assert_eq!(inc.first().map(|&(s, _, _)| s), Some(battery));
+
+        mem.save_cbor(&cbor_path).expect("save cbor");
+        let reloaded = AssociativeMemory::load_cbor(&cbor_path).expect("load cbor");
+        let chain2 = reloaded.relation_chain(
+            battery,
+            &[SemanticRelationKind::DependsOn, SemanticRelationKind::LocatedIn],
+            4,
+        );
+        assert_eq!(chain2, chain);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -4,9 +4,12 @@
 use std::collections::HashSet;
 
 use noema_core::{
-    ConceptId, LanguageTag, ModalityId, PartOfSpeech, SemanticCategory, normalize_token,
+    ConceptId, LanguageTag, ModalityId, PartOfSpeech, SemanticCategory, SemanticRelationKind,
+    normalize_token,
 };
 use noema_memory::AssociativeMemory;
+
+use crate::discourse::normalize_discourse_text;
 
 fn clean_label(raw: &str) -> String {
     raw.replace('_', " ")
@@ -24,6 +27,22 @@ pub enum MemoryQueryKind {
         target: Option<ConceptId>,
     },
     ExamplesOfCategory {
+        surface: String,
+        target: Option<ConceptId>,
+    },
+    WhyCauses {
+        surface: String,
+        target: Option<ConceptId>,
+    },
+    WhereLocated {
+        surface: String,
+        target: Option<ConceptId>,
+    },
+    WhatHas {
+        surface: String,
+        target: Option<ConceptId>,
+    },
+    WhatUsedFor {
         surface: String,
         target: Option<ConceptId>,
     },
@@ -111,7 +130,9 @@ pub fn parse_memory_query(
     lang: &LanguageTag,
     text: &str,
 ) -> Option<(MemoryQueryKind, LanguageTag)> {
-    let cleaned = text
+    let norm = normalize_discourse_text(text, lang);
+    let cleaned = norm
+        .normalized
         .trim()
         .trim_end_matches(['?', '!', '.', ' ', '\t'])
         .trim()
@@ -126,6 +147,11 @@ pub fn parse_memory_query(
         || cleaned.starts_with("defina ")
         || cleaned.starts_with("fale sobre ")
         || cleaned.starts_with("exemplos de ")
+        || cleaned.starts_with("por que ")
+        || cleaned.starts_with("onde ")
+        || cleaned.starts_with("para que serve ")
+        || cleaned.starts_with("do que ")
+        || cleaned.starts_with("o que ")
         || cleaned.starts_with("do que você")
         || cleaned.starts_with("do que voce");
     let query_lang = if detect_pt {
@@ -222,7 +248,151 @@ pub fn parse_memory_query(
         }
     }
 
-    // 3. Definitional / relational concept inspection queries.
+    // 3. Multi-hop typed relation queries (`why?`, `where?`, `what has/depends?`, `used for?`).
+    for prefix in [
+        "what causes ",
+        "why does ",
+        "why did ",
+        "why is ",
+        "why ",
+        "o que causa ",
+        "por que ",
+    ] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            let trimmed = rest
+                .trim()
+                .trim_end_matches(" happen")
+                .trim_end_matches(" occur")
+                .trim_end_matches(" fail")
+                .trim();
+            let surf = strip_leading_article(trimmed, detect_pt).to_string();
+            if !surf.is_empty() {
+                let target = resolve_query_target(memory, &query_lang, &surf);
+                return Some((
+                    MemoryQueryKind::WhyCauses {
+                        surface: surf,
+                        target,
+                    },
+                    query_lang,
+                ));
+            }
+        }
+    }
+
+    for prefix in [
+        "where is ",
+        "where are ",
+        "where does ",
+        "onde fica ",
+        "onde está ",
+        "onde esta ",
+    ] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            let trimmed = rest.trim().trim_end_matches(" located").trim();
+            let surf = strip_leading_article(trimmed, detect_pt).to_string();
+            if !surf.is_empty() {
+                let target = resolve_query_target(memory, &query_lang, &surf);
+                return Some((
+                    MemoryQueryKind::WhereLocated {
+                        surface: surf,
+                        target,
+                    },
+                    query_lang,
+                ));
+            }
+        }
+    }
+
+    for prefix in [
+        "what is ",
+        "o que é ",
+        "o que e ",
+        "para que serve ",
+        "para que e usado ",
+        "para que é usado ",
+    ] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            if prefix.starts_with("para que") {
+                let surf = strip_leading_article(rest, detect_pt).to_string();
+                if !surf.is_empty() {
+                    let target = resolve_query_target(memory, &query_lang, &surf);
+                    return Some((
+                        MemoryQueryKind::WhatUsedFor {
+                            surface: surf,
+                            target,
+                        },
+                        query_lang,
+                    ));
+                }
+            } else if let Some(subj_part) = rest.strip_suffix(" used for") {
+                let surf = strip_leading_article(subj_part, detect_pt).to_string();
+                if !surf.is_empty() {
+                    let target = resolve_query_target(memory, &query_lang, &surf);
+                    return Some((
+                        MemoryQueryKind::WhatUsedFor {
+                            surface: surf,
+                            target,
+                        },
+                        query_lang,
+                    ));
+                }
+            } else if let Some(subj_part) = rest.strip_suffix(" part of") {
+                let surf = strip_leading_article(subj_part, detect_pt).to_string();
+                if !surf.is_empty() {
+                    let target = resolve_query_target(memory, &query_lang, &surf);
+                    return Some((
+                        MemoryQueryKind::WhatHas {
+                            surface: surf,
+                            target,
+                        },
+                        query_lang,
+                    ));
+                }
+            }
+        }
+    }
+
+    for prefix in [
+        "what does ",
+        "what has ",
+        "o que ",
+        "do que ",
+    ] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            let body = if let Some(s) = rest.strip_suffix(" have") {
+                Some(s)
+            } else if let Some(s) = rest.strip_suffix(" depend on") {
+                Some(s)
+            } else if let Some(s) = rest.strip_suffix(" require") {
+                Some(s)
+            } else if let Some(s) = rest.strip_suffix(" tem") {
+                Some(s)
+            } else if let Some(s) = rest.strip_suffix(" depende") {
+                Some(s)
+            } else if let Some(s) = rest.strip_suffix(" faz parte") {
+                Some(s)
+            } else if prefix == "what has " {
+                Some(rest)
+            } else {
+                None
+            };
+            if let Some(raw_subj) = body {
+                let surf = strip_leading_article(raw_subj, detect_pt).to_string();
+                if !surf.is_empty() {
+                    let target = resolve_query_target(memory, &query_lang, &surf);
+                    return Some((
+                        MemoryQueryKind::WhatHas {
+                            surface: surf,
+                            target,
+                        },
+                        query_lang,
+                    ));
+                }
+            }
+        }
+    }
+
+    // 4. Definitional / relational concept inspection queries.
     for prefix in [
         "what do you know about ",
         "tell me about ",
@@ -399,6 +569,24 @@ fn answer_define_concept(
         } else {
             clauses.push(format!("linked to {}", neighbors.join(", ")));
         }
+    }
+
+    let typed_facts: Vec<String> = memory
+        .typed_relations_for(cid)
+        .into_iter()
+        .filter(|(rel, _, _)| !matches!(rel, SemanticRelationKind::Hypernym))
+        .take(3)
+        .map(|(rel, tgt, _)| {
+            let tl = clean_label(&memory.label_for(tgt, lang));
+            if is_pt {
+                format!("{} {tl}", rel.label_pt())
+            } else {
+                format!("{} {tl}", rel.label_en())
+            }
+        })
+        .collect();
+    if !typed_facts.is_empty() {
+        clauses.extend(typed_facts);
     }
 
     MemoryQaResult {
@@ -636,6 +824,103 @@ fn answer_recall_episodic(
     }
 }
 
+fn answer_typed_chain_query(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    kind: &MemoryQueryKind,
+    surface: &str,
+    target: Option<ConceptId>,
+    rel_kinds: &[SemanticRelationKind],
+    allow_incoming_causes: bool,
+) -> MemoryQaResult {
+    let is_pt = lang.as_str() == "pt";
+    let Some(raw_cid) = target else {
+        let answer = if is_pt {
+            format!("ainda não tenho fatos relacionais sobre '{surface}' na memória.")
+        } else {
+            format!("I do not have grounded relations about '{surface}' yet.")
+        };
+        return MemoryQaResult {
+            kind: kind.clone(),
+            answer,
+            active_concepts: Vec::new(),
+            target_concept: None,
+            grounded: false,
+        };
+    };
+
+    let cid = memory.canonical_id(raw_cid);
+    let subj_lbl = clean_label(&memory.label_for(cid, lang));
+    let mut active_concepts = vec![(cid, 1.0f32)];
+    let forward = memory.relation_chain(cid, rel_kinds, 4);
+    let mut fragments = Vec::new();
+
+    if !forward.is_empty() {
+        let mut cursor_lbl = subj_lbl.clone();
+        for (hop_idx, &(tgt, rel)) in forward.iter().enumerate() {
+            let tgt_lbl = clean_label(&memory.label_for(tgt, lang));
+            let w = (0.88 - 0.10 * (hop_idx as f32)).clamp(0.50, 0.95);
+            if !active_concepts.iter().any(|(c, _)| *c == tgt) {
+                active_concepts.push((tgt, w));
+            }
+            let pred = if is_pt { rel.label_pt() } else { rel.label_en() };
+            if hop_idx == 0 {
+                fragments.push(format!("{cursor_lbl} {pred} {tgt_lbl}"));
+            } else {
+                let rel_pron = if is_pt { "que" } else { "which" };
+                fragments.push(format!("{rel_pron} {pred} {tgt_lbl}"));
+            }
+            cursor_lbl = tgt_lbl;
+        }
+    }
+
+    if fragments.is_empty() && allow_incoming_causes {
+        let incoming = memory.incoming_typed_relations_for(
+            cid,
+            &[SemanticRelationKind::Causes, SemanticRelationKind::DependsOn],
+        );
+        if let Some(&(cause_cid, rel, _)) = incoming.first() {
+            let cause_lbl = clean_label(&memory.label_for(cause_cid, lang));
+            active_concepts.push((cause_cid, 0.90));
+            let pred = if is_pt { rel.label_pt() } else { rel.label_en() };
+            fragments.push(format!("{cause_lbl} {pred} {subj_lbl}"));
+            let upstream = memory.incoming_typed_relations_for(
+                cause_cid,
+                &[SemanticRelationKind::Causes, SemanticRelationKind::DependsOn],
+            );
+            if let Some(&(root_cid, root_rel, _)) = upstream.first() {
+                let root_lbl = clean_label(&memory.label_for(root_cid, lang));
+                active_concepts.push((root_cid, 0.78));
+                let rpred = if is_pt { root_rel.label_pt() } else { root_rel.label_en() };
+                fragments.push(format!("{root_lbl} {rpred} {cause_lbl}"));
+            }
+        }
+    }
+
+    if fragments.is_empty() {
+        let answer = if is_pt {
+            format!("conheço '{subj_lbl}', mas não tenho relações registradas para essa pergunta.")
+        } else {
+            format!("I know '{subj_lbl}', but I have no stored typed relation answering that yet.")
+        };
+        return MemoryQaResult {
+            kind: kind.clone(),
+            answer,
+            active_concepts,
+            target_concept: Some(cid),
+            grounded: false,
+        };
+    }
+
+    MemoryQaResult {
+        kind: kind.clone(),
+        answer: format!("{}.", fragments.join(", ")),
+        active_concepts,
+        target_concept: Some(cid),
+        grounded: true,
+    }
+}
+
 /// Attempts to answer `text` (in `lang`) directly against [`AssociativeMemory`]'s
 /// relational graph (`ConceptRelation`) and episodic Modern Hopfield buffer (`EpisodicTrace`).
 pub fn try_answer_memory_query(
@@ -651,6 +936,50 @@ pub fn try_answer_memory_query(
         MemoryQueryKind::ExamplesOfCategory { surface, target } => {
             answer_examples_of_category(memory, &query_lang, surface, *target)
         }
+        MemoryQueryKind::WhyCauses { surface, target } => answer_typed_chain_query(
+            memory,
+            &query_lang,
+            &kind,
+            surface,
+            *target,
+            &[SemanticRelationKind::Causes, SemanticRelationKind::DependsOn],
+            true,
+        ),
+        MemoryQueryKind::WhereLocated { surface, target } => answer_typed_chain_query(
+            memory,
+            &query_lang,
+            &kind,
+            surface,
+            *target,
+            &[
+                SemanticRelationKind::LocatedIn,
+                SemanticRelationKind::PartOf,
+                SemanticRelationKind::Meronym,
+            ],
+            false,
+        ),
+        MemoryQueryKind::WhatHas { surface, target } => answer_typed_chain_query(
+            memory,
+            &query_lang,
+            &kind,
+            surface,
+            *target,
+            &[
+                SemanticRelationKind::HasProperty,
+                SemanticRelationKind::PartOf,
+                SemanticRelationKind::DependsOn,
+            ],
+            false,
+        ),
+        MemoryQueryKind::WhatUsedFor { surface, target } => answer_typed_chain_query(
+            memory,
+            &query_lang,
+            &kind,
+            surface,
+            *target,
+            &[SemanticRelationKind::UsedFor, SemanticRelationKind::Causes],
+            false,
+        ),
         MemoryQueryKind::RecallEpisodic { modality_filter } => {
             answer_recall_episodic(memory, &query_lang, modality_filter.clone())
         }
@@ -763,5 +1092,44 @@ mod tests {
             "expected unified 'praia' in PT answer: {}",
             after_pt.answer
         );
+    }
+
+    #[test]
+    fn multi_hop_typed_qa_handles_why_where_has_used_for_contractions_and_refusal() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let pt = LanguageTag::pt();
+
+        let storm = mem.induce_anchor_noun("storm", en.clone(), &deterministic_unit_vec(1, 32), 1).unwrap();
+        let outage = mem.induce_anchor_noun("outage", en.clone(), &deterministic_unit_vec(2, 32), 1).unwrap();
+        let server = mem.induce_anchor_noun("server", en.clone(), &deterministic_unit_vec(3, 32), 1).unwrap();
+        let rack = mem.induce_anchor_noun("rack", en.clone(), &deterministic_unit_vec(4, 32), 1).unwrap();
+        let battery = mem.induce_anchor_noun("battery", en.clone(), &deterministic_unit_vec(5, 32), 1).unwrap();
+
+        mem.learn_definitional_relation(storm, SemanticRelationKind::Causes, outage, 0.4, 2);
+        let t_id = timeout_id(&mut mem, &en);
+        mem.learn_definitional_relation(outage, SemanticRelationKind::Causes, t_id, 0.4, 2);
+        mem.learn_definitional_relation(server, SemanticRelationKind::LocatedIn, rack, 0.4, 3);
+        mem.learn_definitional_relation(rack, SemanticRelationKind::HasProperty, battery, 0.4, 3);
+        mem.learn_definitional_relation(battery, SemanticRelationKind::UsedFor, storm, 0.4, 4);
+
+        let why_res = try_answer_memory_query(&mem, &en, "Why did timeout happen?").expect("why");
+        assert!(why_res.grounded && why_res.answer.contains("outage") && why_res.answer.contains("storm"), "got: {}", why_res.answer);
+
+        let where_res = try_answer_memory_query(&mem, &en, "Where's the server?").expect("where");
+        assert!(where_res.grounded && where_res.answer.contains("rack"), "got: {}", where_res.answer);
+
+        let has_res = try_answer_memory_query(&mem, &en, "What does rack have?").expect("what has");
+        assert!(has_res.grounded && has_res.answer.contains("battery"), "got: {}", has_res.answer);
+
+        let used_res = try_answer_memory_query(&mem, &pt, "Para que serve battery?").expect("used for");
+        assert!(used_res.grounded && used_res.answer.contains("storm"), "got: {}", used_res.answer);
+
+        let unk = try_answer_memory_query(&mem, &en, "Where is blargle?").expect("refusal");
+        assert!(!unk.grounded);
+    }
+
+    fn timeout_id(mem: &mut AssociativeMemory, en: &LanguageTag) -> ConceptId {
+        mem.induce_anchor_noun("timeout", en.clone(), &deterministic_unit_vec(6, 32), 1).unwrap()
     }
 }
