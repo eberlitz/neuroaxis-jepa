@@ -1,10 +1,11 @@
 # `noema` Roadmap — Building in Conceivable Milestones
 
-This roadmap organizes the development of `noema` into **three phases** of verifiable milestones:
+This roadmap organizes the development of `noema` into **four phases** of verifiable milestones:
 
 - **Phase 1 — Cognitive Core & Plasticity (Milestones 0–9)** *(Completed)*: proved the architecture in pure Rust + Vulkan on Strix Halo, WordNet dictionary + 256d visual grounding, VRAM for 100k+ concepts, JEPA with VICReg/BPTT, competitive RIM specialists with dynamic neurogenesis during sleep, self-supervised bilingual acquisition (`en` + `pt`), *Active Inference* policy, EEG Inspector, open ontology, and continuous neural plasticity during sleep.
 - **Phase 2 — Open Multimodal Mind, True Continuous Loop & Output Pipelines (Milestones 10–14)** *(Completed)*: aligns the system completely with your architectural vision — grammar/lexicon as a training accelerator (not a permanent crutch), **one dedicated input pipeline per modality** following the same 4-stage design (text, image, video, audio, motor, sensors) with **automatic induction of nameless concepts** unified only during sleep, an **endless internal loop** feeding **decoupled output pipelines**, Broca speech + Q&A, and a closed 2.5D sensorimotor environment (`SimWorld2D` + `UdpSensorMotorBridge`).
-- **Phase 3 — Robust Foundation for Continuous Multimodal Teaching & "Big Brain + Hands" (`512d`, Milestones 15–20)** *(Milestone 15 Completed · Milestones 16–20 Planned)*: hardens long-running incremental storage, noise quarantine, multi-sleep rollback safety, and a local 24/7 background daemon (`noema daemon` + live IPC attach for `noema-inspector` / `noema chat`) first on `256d`, then promotes the permanent latent space once cleanly to **`512d`** (keeping total `noema` VRAM at **`~1.5–3 GiB`** so a local coding LLM fits alongside on Strix Halo's `32 GiB` VRAM) paired with real pure-Rust neural Vision/Audio encoders, paragraph/coreference/technical-text/diff comprehension, multi-clause Broca speech, resumable multimodal internet curricula (text + photos + audio + optional AST accelerator), and hierarchical multi-step goal planning (`H > 1`) with an external LLM coding agent bridge.
+- **Phase 3 — Robust Foundation for Continuous Multimodal Teaching & "Big Brain + Hands" (`512d`, Milestones 15–20)** *(Milestones 15–19 Completed · Milestone 20 Planned)*: hardens long-running incremental storage, noise quarantine, multi-sleep rollback safety, and a local 24/7 background daemon (`noema daemon` + live IPC attach for `noema-inspector` / `noema chat`) first on `256d`, then promotes the permanent latent space once cleanly to **`512d`** (keeping total `noema` VRAM at **`~1.5–3 GiB`** so a local coding LLM fits alongside on Strix Halo's `32 GiB` VRAM) paired with real pure-Rust neural Vision/Audio encoders, paragraph/coreference/technical-text/diff comprehension, multi-clause Broca speech, resumable multimodal internet curricula (text + photos + audio + optional AST accelerator), and hierarchical multi-step goal planning (`H > 1`) with an external LLM coding agent bridge.
+- **Phase 4 — Multi-Decoder Output Routing, Hardware/LLM Decoders & Guarded Inner Voice (`512d`, Milestones 21–23)** *(Planned)*: adds a dedicated sparse `OutputRouter` head (preserving the full `512d` SIGReg JEPA vector as payload rather than carving selector bits out of it) feeding swappable downstream decoders — bounded electrical/hardware signal decoders, an external fine-tuned LLM "Talker" bridge, and a source-tagged `ModalityId("inner_voice")` phonological feedback loop with strict anti-hallucination and sleep-inhibition guards.
 
 ---
 
@@ -232,3 +233,45 @@ This roadmap organizes the development of `noema` into **three phases** of verif
   3. *(Optional training accelerator)* Allow an optional pluggable AST `InputPipeline` emitting `PartOf` / `DependsOn` `SensoryFrame`s to accelerate codebase structure learning when desired, without ever making `noema` depend on AST parsing to understand technical text or diffs.
 - **Success criteria:** On a sandboxed multi-step engineering task, `noema` proposes graph-grounded sub-goals to an external coding agent, detects a simulated or real test failure in the returned text log, avoids stall loops via residual error detection, diagnoses the conceptual blocker, requests a targeted follow-up fix until tests pass, and persists the root-cause lesson across a sleep cycle while coexisting within Strix Halo's `32 GiB` VRAM and keeping `noema`'s core 100% free of embedded LLMs.
 - **Retraining Policy:** **Continuous online adaptation on `512d`** — adds hierarchical planning + bridge pipelines on top of Milestones 17–19 without retraining from scratch.
+
+---
+
+# Phase 4 — Multi-Decoder Output Routing, Hardware/LLM Decoders & Guarded Inner Voice (Milestones 21–23)
+
+> **Phase 4 Architectural Principles:**
+> 1. **Dedicated Router Head, Intact `512d` Payload:** Never slice selector bits directly out of `WorkspaceModel`'s `512d` SIGReg-regularized JEPA latent vector; instead, broadcast the full `512d` `ThoughtState` payload alongside a learned sparse `OutputRouter` gate over active decoders (`Silent`, `BrocaSpeech`, `LlmTalker`, `InnerVoice`, `ElectricalSignal`, `MotorActuator`, `AgentBridge`, `Custom`).
+> 2. **Swappable External Decoders Without Contaminating `noema`'s Core:** Electrical/hardware signal decoders and external fine-tuned LLM "Talker" decoders attach cleanly as decoupled `OutputPipeline` / Unix IPC subscribers (`M16`), preserving `noema`'s non-LLM cognitive core and operating seamlessly even when external LLMs are offline.
+> 3. **Source-Tagged, Epistemically Guarded Inner Voice:** Re-injecting verbalized thoughts from an LLM back into `noema` uses a dedicated `ModalityId::inner_voice()` channel with lower salience, blocked direct commits of permanent ground-truth facts/relations, refractory cooldown, self-echo suppression, and strict `Idle`/sleep inhibition.
+
+---
+
+## Milestone 21 — Sparse Multi-Decoder Output Router & Swappable Decoder Registry *(Additive 512d Extension · Planned)*
+- **Goal:** Let `noema`'s `512d` JEPA thought stream selectively address a dynamic bank of heterogeneous output decoders without carving discrete selector bits out of the `512d` conceptual hypersphere or retraining core checkpoints.
+- **Tasks:**
+  1. Define domain routing contracts in [`noema-core`](crates/noema-core/src/lib.rs) (`DecoderId`, `DecoderChannelKind::{Silent, BrocaSpeech, LlmTalker, InnerVoice, ElectricalSignal, MotorActuator, AgentBridge, Custom}`, and `RoutedOutputPacket` carrying the full `512d` `ThoughtState` payload, active `ConceptId`s, and per-decoder gate probability).
+  2. Implement an additive neural `OutputRouterModule` + zero-stall CPU inference cache (`output_router_512d.bpk`) reading `[workspace_summary, context_state, PolicyCueFeatures]` and emitting sparse Top-$k$/thresholded channel gates coordinated with [`ActiveInferencePolicy`](crates/noema-workspace/src/policy.rs).
+  3. Build a pluggable `DecoderRegistry` supporting selective Unix IPC subscription filtering (`IpcServer` / `OutputPipeline`) and live router-gate gauges in [`noema-inspector`](crates/noema-inspector/src/main.rs).
+- **Success criteria:** Trained `OutputRouterModule` selects matching target decoders cleanly under unit and integration probes without altering `workspace_jepa_512d.bpk` or `AssociativeMemory` recall; unselected channels remain dormant at zero downstream execution cost, and `noema-inspector` displays live per-decoder router gates in real time.
+- **Retraining Policy:** **Additive downstream extension on `512d`** — zero scratch retraining of Milestone 17–19 checkpoints.
+
+---
+
+## Milestone 22 — Electrical Signal Decoders & External Fine-Tuned LLM "Talker" Bridge *(Swappable Decoders · Planned)*
+- **Goal:** Connect `noema`'s routed `512d` output payload to both low-level electrical/hardware actuator decoders and an external fine-tuned LLM "Talker" over decoupled pipelines.
+- **Tasks:**
+  1. Implement a pure-Rust `ElectricalSignalDecoder` (`512d -> N` bounded continuous/PWM/GPIO signal channels with explicit safety clamping, slew-rate limiting, and safe-idle `0.0` cutoff during sleep/rumination) routable over [`UdpSensorMotorBridge`](crates/noema-workspace/src/hardware_bridge.rs) and Unix IPC.
+  2. Build an external `LlmTalkerBridge` (`OutputPipeline` / Unix IPC client adapter) supporting both structured concept-brief verbalization and an optional lightweight latent soft-prompt projector (`512d -> LLM_embed_dim`) for a local fine-tuned LLM running alongside `noema` on Strix Halo, falling back automatically to native Broca v2 (`SpeechDecoderModule`) whenever no external LLM is attached.
+  3. Add an end-to-end `noema decoders-demo` showcasing simultaneous isolated routing across Broca v2, electrical signal channels, and the external LLM Talker bridge.
+- **Success criteria:** `noema decoders-demo` routes distinct `ThoughtState` contexts cleanly to `ElectricalSignalDecoder` (bounded outputs, `0` out-of-range spikes, `0.0` safe-idle during sleep) and `LlmTalkerBridge`, while cleanly failing over to Broca v2 when the external LLM endpoint is disconnected (`0` panics, `noema` core remains 100% LLM-free).
+- **Retraining Policy:** **Additive downstream decoders on `512d`** — preserves all core checkpoints and existing memory intact.
+
+---
+
+## Milestone 23 — Source-Tagged "Inner Voice" Feedback Loop (`ModalityId("inner_voice")`) *(Guarded Re-Entry · Planned)*
+- **Goal:** Give `noema` an optional phonological "inner voice" loop — letting an external LLM verbalize routed latent thoughts and feed those words back into `noema` to prime associative recall and multi-hop reasoning without causing hallucination spirals or sleep disruption.
+- **Tasks:**
+  1. Add dedicated `ModalityId::inner_voice()` (`"inner_voice"`) provenance tagging so re-injected inner-voice utterances enter at reduced salience (`~0.4–0.5`) to prime [`AssociativeMemory`](crates/noema-memory/src/lib.rs) and Hopfield episodic retrieval while strictly blocking direct writes of permanent `ConceptRelation`s, unverified `IsA` definitions, or quarantine promotions without external sensor/human/verifier corroboration.
+  2. Implement `InnerVoiceLoop` (`InnerVoiceOutputPipeline` -> external LLM verbalizer over IPC -> `InnerVoiceInputPipeline`) gated by `OutputRouter` alongside `epistemic_dispersion`/surprise, enforcing a multi-epoch refractory cooldown, token/length cap, self-echo cosine suppressor, and hard inhibition during `Idle` and `ConsolidateSleep`.
+  3. Add `noema inner-voice-demo` plus distinct styling for `inner_voice` ticks in [`noema-inspector`](crates/noema-inspector/src/main.rs), verifying associative recall gains alongside containment of synthetic uncorroborated LLM outputs.
+- **Success criteria:** `noema inner-voice-demo` demonstrates measurable associative recall priming from `inner_voice` re-entry, **`100%` containment** of uncorroborated synthetic inner-voice claims (zero ungrounded permanent relations or memory pollution), clean cooldown & echo suppression, zero chatter during `Idle`/`ConsolidateSleep`, and **`0` sleep retention rollbacks**.
+- **Retraining Policy:** **Continuous online adaptation on `512d`** — additive feedback loop preserving all `512d` core checkpoints.

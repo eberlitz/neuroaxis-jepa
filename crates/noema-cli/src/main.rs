@@ -32,7 +32,7 @@ use noema_workspace::{
     HostSpeechDecoderCache, InputPipeline, IpcClient, LanguageOutputPipeline,
     MotorActuatorOutputPipeline, MotorDecision, MotorPrimitive, NUM_SPECIALISTS,
     NeuralAudioEncoder, NeuralPerceptualEncoders, NeuralVisionEncoder, NeurogenesisConfig,
-    NoemaDaemon, PolicyConfig,
+    NoemaDaemon, NoemaMcpProxy, PolicyConfig,
     PolicyTrainConfig, RgbImageFrame, RimConfig, RimSpecialistBank, RimTrainConfig, RuntimeConfig,
     RuntimeHandle, SensorInputPipeline, SensorRawInput, SensorTelemetryPipeline, SimWorld2D,
     SleepPlasticityConfig, SoakConfig, SpeechDecoderConfig, SpeechDecoderModule,
@@ -81,6 +81,7 @@ fn main() -> ExitCode {
         "body-bridge" => run_body_bridge(&args[2..]),
         "daemon" => run_daemon(&args[2..]),
         "daemon-demo" => run_daemon_demo(&args[2..]),
+        "mcp" => run_mcp(&args[2..]),
         "curriculum-demo" => run_curriculum_demo(&args[2..]),
         "soak-test" => run_soak_test(&args[2..]),
         "bench-vram" => run_bench_vram(&args[2..]),
@@ -116,6 +117,7 @@ fn print_usage() {
     println!("  noema encoders-demo                                Evaluate & probe {DEFAULT_CONCEPT_DIM}d neural Vision+Audio vs handcrafted baselines");
     println!("  noema chat [--lang en|pt] [--concepts M] [--session DIR] [--starter] [--attach SOCK] Interactive REPL / daemon attach");
     println!("  noema daemon [--session DIR] [--socket PATH] [--hz F] [--curriculum] ... Always-on multimodal service");
+    println!("  noema mcp [--socket PATH] [--session DIR]      Run zero-GPU JSON-RPC 2.0 MCP proxy over stdio");
     println!("  noema daemon-demo [--concepts M]               Verify GPU daemon, IPC attach/detach, cursor resume & domain gate");
     println!("  noema curriculum-demo [--items-per-source N] [--concepts M] Run M19 interleaved EN+PT+Stories+Docs+COCO+ESC50 curriculum");
     println!("  noema grounded-demo                            Run 5-act 256d demo with real WordNet + sleep");
@@ -5862,6 +5864,31 @@ fn run_curriculum_demo(args: &[String]) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn run_mcp(args: &[String]) -> Result<(), String> {
+    let data_root = default_data_root();
+    let session_dir = parse_string_flag(args, "--session")?
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("NOEMA_SESSION_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| data_root.join("sessions").join("live"));
+    let socket_path = parse_string_flag(args, "--socket")?
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("NOEMA_SOCKET")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| session_dir.join("noema.sock"));
+
+    let mut proxy = NoemaMcpProxy::new(socket_path, session_dir);
+    proxy.serve_stdio()
 }
 
 fn run_daemon_demo(args: &[String]) -> Result<(), String> {

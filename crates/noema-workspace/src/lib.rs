@@ -11,6 +11,7 @@ pub mod generator;
 pub mod hardware_bridge;
 pub mod input_pipeline;
 pub mod ipc;
+pub mod mcp;
 pub mod model;
 pub mod neural_encoders;
 pub mod neurogenesis;
@@ -98,6 +99,7 @@ pub use discourse::{
     try_induce_typed_relations,
 };
 pub use ipc::{IpcClient, IpcEvent, IpcRequest, IpcResponse, IpcServer, IpcSubscription};
+pub use mcp::NoemaMcpProxy;
 pub use retention_gate::{
     RetentionDomain, SleepRetentionConfig, SleepRetentionGate, SleepRetentionReport,
 };

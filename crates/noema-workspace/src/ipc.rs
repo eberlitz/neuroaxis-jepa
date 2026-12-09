@@ -41,6 +41,10 @@ pub enum IpcRequest {
     StepInput {
         input: SensoryInput,
     },
+    StepParagraph {
+        lang: LanguageTag,
+        text: String,
+    },
     SendInput {
         input: SensoryInput,
     },
@@ -468,6 +472,14 @@ fn handle_rpc_request(
                 message: e.to_string(),
             },
         },
+        IpcRequest::StepParagraph { lang, text } => {
+            match handle.step_paragraph_and_wait(lang, text) {
+                Ok(t) => IpcResponse::Thought(Box::new(t)),
+                Err(e) => IpcResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
         IpcRequest::SendInput { input } => match handle.send_input(input) {
             Ok(()) => IpcResponse::Ok,
             Err(e) => IpcResponse::Error {
@@ -825,6 +837,19 @@ impl IpcClient {
             IpcResponse::Thought(t) => Ok(*t),
             other => Err(WorkspaceError::Store(format!(
                 "unexpected step reply: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn step_paragraph_and_wait(
+        &self,
+        lang: LanguageTag,
+        text: String,
+    ) -> Result<ThoughtState, WorkspaceError> {
+        match self.request(&IpcRequest::StepParagraph { lang, text })? {
+            IpcResponse::Thought(t) => Ok(*t),
+            other => Err(WorkspaceError::Store(format!(
+                "unexpected step_paragraph reply: {other:?}"
             ))),
         }
     }
