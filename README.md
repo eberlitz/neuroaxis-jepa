@@ -116,4 +116,4 @@ scargo run --release -p noema-cli -- body-demo
 scargo run --release -p noema-cli -- body-bridge --bind 127.0.0.1:9458 --remote 127.0.0.1:9459 --hz 10
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the living technical design and Architecture Decision Records (ADRs), and [ROADMAP.md](ROADMAP.md) for the complete roadmap — **Phase 1 (Milestones 0–9, completed)**, **Phase 2 (Milestones 10–14, completed)**, and **Phase 3 (Milestones 15–19, planned: robust 24/7 daemon, `512d` neural multimodal encoders, rich discourse, and continuous internet curricula)**.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the living technical design and Architecture Decision Records (ADRs), and [ROADMAP.md](ROADMAP.md) for the complete roadmap — **Phase 1 (Milestones 0–9, completed)**, **Phase 2 (Milestones 10–14, completed)**, and **Phase 3 (Milestones 15–20, planned: robust 24/7 daemon, `512d` neural multimodal encoders, rich discourse & technical text reading, continuous internet curricula, and multi-step goal planning + external coding agent bridge)**.
