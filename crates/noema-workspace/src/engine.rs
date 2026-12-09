@@ -646,6 +646,21 @@ impl CognitiveEngine {
                                 } else {
                                     f
                                 }
+                            } else if f.embedding.len() == dim
+                                && l2_norm(&f.embedding) > 1e-6
+                                && self.perceptual_adapters.get(&f.modality).is_some_and(|m| {
+                                    m.updates > 0 && m.in_dim == dim && m.out_dim == dim
+                                })
+                            {
+                                let proj = self.perceptual_adapters.project_embedding(
+                                    &f.modality,
+                                    &f.embedding,
+                                    dim,
+                                    &self.device,
+                                )?;
+                                adapted_frame = f.clone();
+                                adapted_frame.embedding = proj;
+                                &adapted_frame
                             } else {
                                 f
                             };
@@ -655,10 +670,21 @@ impl CognitiveEngine {
                                 &prior_nbrs,
                                 self.epoch,
                             )?;
+                            // Always record unadapted raw descriptors or frozen neural embeddings
+                            // so sleep plasticity never double-applies the residual modal adapter.
                             if let Some(raw) = &f.raw_features {
                                 self.plasticity.observe_perceptual_sample(
                                     f.modality.clone(),
                                     raw.clone(),
+                                    out.concept_id,
+                                    out.similarity,
+                                    out.was_induced,
+                                    self.epoch,
+                                );
+                            } else if f.embedding.len() == dim && l2_norm(&f.embedding) > 1e-6 {
+                                self.plasticity.observe_perceptual_sample(
+                                    f.modality.clone(),
+                                    f.embedding.clone(),
                                     out.concept_id,
                                     out.similarity,
                                     out.was_induced,
@@ -1016,6 +1042,24 @@ impl CognitiveEngine {
             let prev_adapters = self.perceptual_adapters.clone();
             let prev_rim_pool = self.rim_pool.clone();
             let prev_rim_states = self.rim_states.clone();
+            let mut tracked_modalities = vec![
+                ModalityId::vision(),
+                ModalityId::audio(),
+                ModalityId::video(),
+                ModalityId::sensor(),
+            ];
+            for (m, _) in self.perceptual_adapters.entries() {
+                if !tracked_modalities.contains(m) {
+                    tracked_modalities.push(m.clone());
+                }
+            }
+            let prev_modality_protos: Vec<_> = tracked_modalities
+                .into_iter()
+                .map(|m| {
+                    let protos = self.memory.modality_prototypes_for(&m);
+                    (m, protos)
+                })
+                .collect();
 
             let mut sleep_neural_actions = self.rim_pool.sleep_neurogenesis_and_pruning(
                 &self.memory,
@@ -1063,6 +1107,17 @@ impl CognitiveEngine {
                 self.perceptual_adapters = prev_adapters;
                 self.rim_pool = prev_rim_pool;
                 self.rim_states = prev_rim_states;
+                for (mod_id, protos) in prev_modality_protos {
+                    for (cid, proto) in protos {
+                        let _ = self.memory.update_perceptual_embedding(
+                            cid,
+                            mod_id.clone(),
+                            proto,
+                            true,
+                        );
+                    }
+                }
+                self.vram_index.sync_modified_rows(&mut self.memory);
                 self.retention_gate.record_rollback();
                 ret_report.rolled_back = true;
             } else {

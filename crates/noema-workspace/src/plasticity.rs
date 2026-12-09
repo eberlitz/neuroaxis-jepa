@@ -404,7 +404,13 @@ impl SleepPlasticityEngine {
                 let m_proto = memory.modality_prototype(cid, &modality).map(l2_normalize);
                 let target = if !memory.is_nameless(cid) {
                     match (c_emb, m_proto) {
-                        (Some(ce), Some(mp)) => blend_unit_vecs(&[(&ce, 0.70), (&mp, 0.30)], d),
+                        (Some(ce), Some(mp)) => {
+                            if in_dim == d {
+                                blend_unit_vecs(&[(&ce, 0.25), (&mp, 0.75)], d)
+                            } else {
+                                blend_unit_vecs(&[(&ce, 0.70), (&mp, 0.30)], d)
+                            }
+                        }
                         (Some(ce), None) => ce,
                         (None, Some(mp)) => mp,
                         (None, None) => deterministic_unit_vec(cid.0 as u64 + 1, d),
@@ -594,7 +600,7 @@ impl SleepPlasticityEngine {
             let live_x_inf =
                 Tensor::<2>::from_data(TensorData::new(live_x_flat, [b_live, in_dim]), &infer_device);
             let cand_live_flat = cand_valid
-                .forward_with_base(live_x_inf, base_infer.clone())
+                .forward_with_base(live_x_inf.clone(), base_infer.clone())
                 .try_into_data()
                 .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
                 .try_to_vec::<f32>()
@@ -652,9 +658,27 @@ impl SleepPlasticityEngine {
                 }
                 (drift_sum / (b_anc as f32), (retained as f32) / (b_anc as f32))
             } else {
+                let teacher_live_out = if is_first_update {
+                    crate::model::l2_normalize_rows(live_x_inf.matmul(base_infer), d)
+                } else {
+                    teacher_mod.forward_with_base(live_x_inf, base_infer)
+                };
+                let teacher_live_flat = teacher_live_out
+                    .try_into_data()
+                    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+                    .try_to_vec::<f32>()
+                    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+                let mut drift_sum = 0.0f32;
+                let mut max_sample_drift = 0.0f32;
                 let mut retained = 0usize;
                 for (i, s) in samples.iter().enumerate() {
                     let c_vec = &cand_live_flat[i * d..(i + 1) * d];
+                    let t_vec = &teacher_live_flat[i * d..(i + 1) * d];
+                    let sample_drift = 1.0 - cosine_similarity(c_vec, t_vec);
+                    drift_sum += sample_drift;
+                    if sample_drift > max_sample_drift {
+                        max_sample_drift = sample_drift;
+                    }
                     let best_cid = proto_list
                         .iter()
                         .max_by(|(_, pa), (_, pb)| {
@@ -665,7 +689,13 @@ impl SleepPlasticityEngine {
                         retained += 1;
                     }
                 }
-                (0.0, (retained as f32) / (b_live.max(1) as f32))
+                let mean_live_drift = drift_sum / (b_live.max(1) as f32);
+                let effective_drift = if in_dim == d {
+                    mean_live_drift.max(max_sample_drift)
+                } else {
+                    mean_live_drift
+                };
+                (effective_drift, (retained as f32) / (b_live.max(1) as f32))
             };
 
             self.last_perceptual_retention = Some(anchor_retention);
@@ -1768,5 +1798,55 @@ mod tests {
         assert!(*loss_after < *loss_before, "expected loss drop: {loss_before} -> {loss_after}");
         assert!(*anchor_retention >= 0.85, "expected anchor retention >= 0.85, got {anchor_retention}");
         assert_eq!(adapters.total_updates(), 1);
+    }
+
+    #[test]
+    fn neural_same_dim_adapter_preserves_grounded_anchor_envelope_on_first_sleep() {
+        let device = Device::flex();
+        device.seed(123);
+        let dim = 32usize;
+        let mod_aud = ModalityId::audio();
+        let en = noema_core::LanguageTag::en();
+        let mut mem = noema_memory::seed_english_lexicon(dim);
+
+        let forest_cid = mem.lookup_lexeme(&en, "forest").expect("forest")[0].0;
+        let ocean_cid = mem.lookup_lexeme(&en, "ocean").expect("ocean")[0].0;
+        let beach_cid = mem.lookup_lexeme(&en, "beach").expect("beach")[0].0;
+
+        // Grounded neural audio embeddings nearly orthogonal to their text embeddings.
+        let emb_forest = deterministic_unit_vec(9101, dim);
+        let emb_ocean = deterministic_unit_vec(9202, dim);
+        let emb_beach = deterministic_unit_vec(9303, dim);
+        mem.set_modality_prototype(forest_cid, mod_aud.clone(), emb_forest.clone())
+            .expect("set forest aud");
+        mem.set_modality_prototype(ocean_cid, mod_aud.clone(), emb_ocean.clone())
+            .expect("set ocean aud");
+        mem.set_modality_prototype(beach_cid, mod_aud.clone(), emb_beach.clone())
+            .expect("set beach aud");
+
+        let mut plast = SleepPlasticityEngine::new(dim, SleepPlasticityConfig::default());
+        plast.observe_perceptual_sample(mod_aud.clone(), emb_forest.clone(), forest_cid, 0.50, false, 1);
+        plast.observe_perceptual_sample(mod_aud.clone(), emb_ocean.clone(), ocean_cid, 0.50, false, 2);
+        plast.observe_perceptual_sample(mod_aud.clone(), emb_beach.clone(), beach_cid, 0.50, false, 3);
+
+        let mut adapters = PerceptualAdapterBank::new();
+        let _actions = plast
+            .consolidate_perceptual_adapters(&mut adapters, &mut mem, &device)
+            .expect("consolidate same-dim audio");
+
+        for (label, cid, orig) in [
+            ("forest", forest_cid, &emb_forest),
+            ("ocean", ocean_cid, &emb_ocean),
+            ("beach", beach_cid, &emb_beach),
+        ] {
+            let cur = mem
+                .modality_prototype(cid, &mod_aud)
+                .expect("proto still present");
+            let cos = cosine_similarity(cur, orig);
+            assert!(
+                cos >= 0.65,
+                "first-sleep same-dim adapter moved grounded anchor '{label}' outside 0.65 envelope (cos={cos:.3})"
+            );
+        }
     }
 }

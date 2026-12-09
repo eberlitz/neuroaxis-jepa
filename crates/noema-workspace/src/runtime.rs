@@ -2,7 +2,7 @@
 //! decoupling the endless internal stream of consciousness from synchronous callers and
 //! downstream [`OutputPipeline`](crate::output_pipeline::OutputPipeline) consumers.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -100,6 +100,10 @@ pub struct RuntimeEngineSnapshot {
     pub has_speech_decoder: bool,
     pub worst_domain_retention: Option<f32>,
     pub worst_domain: Option<String>,
+    #[serde(default)]
+    pub domain_retentions: BTreeMap<String, f32>,
+    #[serde(default)]
+    pub perceptual_adapter_updates: u64,
 }
 
 type ThoughtReplyTx = mpsc::Sender<Result<ThoughtState, WorkspaceError>>;
@@ -111,6 +115,11 @@ pub enum RuntimeCommand {
     Frame(SensoryFrame),
     StepAndWait {
         input: SensoryInput,
+        reply: mpsc::Sender<Result<ThoughtState, WorkspaceError>>,
+    },
+    StepParagraphAndWait {
+        lang: LanguageTag,
+        text: String,
         reply: mpsc::Sender<Result<ThoughtState, WorkspaceError>>,
     },
     TriggerSleep {
@@ -264,6 +273,18 @@ impl RuntimeHandle {
     pub fn step_and_wait(&self, input: SensoryInput) -> Result<ThoughtState, WorkspaceError> {
         let (reply, rx) = mpsc::channel();
         self.send_cmd(RuntimeCommand::StepAndWait { input, reply })?;
+        rx.recv().map_err(|_| stopped_err())?
+    }
+
+    /// Processes a multi-clause paragraph across consecutive clauses, broadcasting telemetry for
+    /// each clause and returning the final [`ThoughtState`].
+    pub fn step_paragraph_and_wait(
+        &self,
+        lang: LanguageTag,
+        text: String,
+    ) -> Result<ThoughtState, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::StepParagraphAndWait { lang, text, reply })?;
         rx.recv().map_err(|_| stopped_err())?
     }
 
@@ -635,6 +656,46 @@ impl RuntimeWorkerState {
                 self.flush_coalesced_frames();
                 self.queued_inputs.push_back((input, Some(reply)));
             }
+            RuntimeCommand::StepParagraphAndWait { lang, text, reply } => {
+                self.flush_coalesced_frames();
+                while let Some((pending_in, pending_reply)) = self.queued_inputs.pop_front() {
+                    self.execute_one_step(engine, pending_in, pending_reply);
+                }
+                let t0 = Instant::now();
+                match engine.step_paragraph(&lang, &text) {
+                    Ok(telemetries) => {
+                        if telemetries.is_empty() {
+                            self.execute_one_step(
+                                engine,
+                                SensoryInput::Utterance { lang, text },
+                                Some(reply),
+                            );
+                        } else {
+                            let per_clause_ms = t0.elapsed().as_secs_f64() * 1000.0
+                                / (telemetries.len() as f64);
+                            let mut last_thought = None;
+                            for telemetry in telemetries {
+                                last_thought = Some(self.record_and_broadcast(
+                                    engine,
+                                    telemetry,
+                                    false,
+                                    per_clause_ms,
+                                ));
+                            }
+                            if let Some(t) = last_thought {
+                                let _ = reply.send(Ok(t));
+                            } else {
+                                let _ = reply.send(Err(WorkspaceError::InvalidConfig(
+                                    "paragraph step produced no thought".to_string(),
+                                )));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                    }
+                }
+            }
             RuntimeCommand::TriggerSleep { ticks, reply } => {
                 self.flush_coalesced_frames();
                 while let Some((pending_in, pending_reply)) = self.queued_inputs.pop_front() {
@@ -842,13 +903,15 @@ impl RuntimeWorkerState {
             RuntimeCommand::GetEngineSnapshot { reply } => {
                 let m = engine.memory();
                 let ps = engine.plasticity_stats();
-                let (worst_domain_retention, worst_domain) = match engine.last_retention_report() {
-                    Some(rep) => (
-                        rep.worst_domain.as_ref().map(|_| rep.worst_domain_retention),
-                        rep.worst_domain.clone(),
-                    ),
-                    None => (None, None),
-                };
+                let (worst_domain_retention, worst_domain, domain_retentions) =
+                    match engine.last_retention_report() {
+                        Some(rep) => (
+                            rep.worst_domain.as_ref().map(|_| rep.worst_domain_retention),
+                            rep.worst_domain.clone(),
+                            rep.domain_retentions.clone(),
+                        ),
+                        None => (None, None, BTreeMap::new()),
+                    };
                 let emergent_categories = m
                     .emergent_categories()
                     .iter()
@@ -878,6 +941,8 @@ impl RuntimeWorkerState {
                     has_speech_decoder: engine.has_speech_decoder(),
                     worst_domain_retention,
                     worst_domain,
+                    domain_retentions,
+                    perceptual_adapter_updates: engine.perceptual_adapters().total_updates(),
                 };
                 let _ = reply.send(snap);
             }

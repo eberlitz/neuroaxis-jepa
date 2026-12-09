@@ -83,6 +83,37 @@ impl ModalAdapterModule {
     }
 }
 
+/// Returns the base projection matrix for `ModalAdapterModule`:
+/// exact identity when `in_dim == out_dim` (inward-only residual refinement over frozen neural
+/// encoders), or the modality's frozen Johnson-Lindenstrauss projection when `in_dim != out_dim`.
+pub fn adapter_base_matrix(modality: &ModalityId, in_dim: usize, out_dim: usize) -> Vec<f32> {
+    if in_dim == out_dim && in_dim > 0 {
+        let mut eye = vec![0.0f32; in_dim * out_dim];
+        for i in 0..in_dim {
+            eye[i * out_dim + i] = 1.0;
+        }
+        eye
+    } else {
+        base_projection_matrix(modality, in_dim, out_dim)
+    }
+}
+
+fn is_identity_matrix(mat: &[f32], in_dim: usize, out_dim: usize) -> bool {
+    if in_dim == 0 || in_dim != out_dim || mat.len() != in_dim.saturating_mul(out_dim) {
+        return false;
+    }
+    for r in 0..in_dim {
+        let row = &mat[r * out_dim..(r + 1) * out_dim];
+        for (c, &v) in row.iter().enumerate() {
+            let expected = if r == c { 1.0 } else { 0.0 };
+            if (v - expected).abs() > 1e-6 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Host CPU mirror of an adapted [`ModalAdapterModule`] guaranteeing `< 0.05 ms` awake inference
 /// with zero Vulkan synchronization stalls.
 #[derive(Debug, Clone)]
@@ -91,6 +122,7 @@ pub struct HostAdapterCache {
     hidden_dim: usize,
     out_dim: usize,
     residual_scale: f32,
+    is_identity_base: bool,
     base_matrix: Vec<f32>,
     fc1_w: Vec<f32>,
     fc1_b: Vec<f32>,
@@ -164,11 +196,14 @@ impl HostAdapterCache {
             Ok(s)
         };
 
+        let is_identity_base = is_identity_matrix(&base_matrix, in_dim, out_dim);
+
         Ok(Self {
             in_dim,
             hidden_dim,
             out_dim,
             residual_scale: module.residual_scale,
+            is_identity_base,
             base_matrix,
             fc1_w: take(&mut off, l1)?,
             fc1_b: take(&mut off, l2)?,
@@ -195,17 +230,22 @@ impl HostAdapterCache {
             ));
         }
 
-        let mut base = vec![0.0f32; self.out_dim];
-        for i in 0..self.in_dim {
-            let xi = x[i];
-            if xi.abs() <= 1e-7 {
-                continue;
+        let mut base = if self.is_identity_base {
+            x.clone()
+        } else {
+            let mut acc = vec![0.0f32; self.out_dim];
+            for i in 0..self.in_dim {
+                let xi = x[i];
+                if xi.abs() <= 1e-7 {
+                    continue;
+                }
+                let row = &self.base_matrix[i * self.out_dim..(i + 1) * self.out_dim];
+                for (dst, &b) in acc.iter_mut().zip(row.iter()) {
+                    *dst += xi * b;
+                }
             }
-            let row = &self.base_matrix[i * self.out_dim..(i + 1) * self.out_dim];
-            for (dst, &b) in base.iter_mut().zip(row.iter()) {
-                *dst += xi * b;
-            }
-        }
+            acc
+        };
 
         let mut h = self.fc1_b.clone();
         for i in 0..self.in_dim {
@@ -336,7 +376,7 @@ impl PerceptualAdapterBank {
         };
         if needs_create {
             let infer_dev = device.clone().without_autodiff();
-            let base_matrix_cpu = base_projection_matrix(modality, in_dim, out_dim);
+            let base_matrix_cpu = adapter_base_matrix(modality, in_dim, out_dim);
             let module = ModalAdapterModule::new(in_dim, out_dim, &infer_dev).valid();
             let cache = HostAdapterCache::from_module(&module, base_matrix_cpu.clone())?;
             self.adapters.insert(
@@ -358,13 +398,14 @@ impl PerceptualAdapterBank {
     }
 
     /// Projects `raw_features` into `dim`-dimensional conceptual space on CPU without GPU syncs.
-    /// Uses the frozen base before any sleep adaptation, or [`HostAdapterCache`] once adapted.
+    /// Uses the frozen base before any sleep adaptation (`identity` when `in_dim == dim`), or
+    /// [`HostAdapterCache`] once adapted for matching `(in_dim, dim)`.
     pub fn project_embedding(
         &mut self,
         modality: &ModalityId,
         raw_features: &[f32],
         dim: usize,
-        device: &Device,
+        _device: &Device,
     ) -> Result<Vec<f32>, WorkspaceError> {
         let in_dim = raw_features.len();
         if in_dim == 0 || dim == 0 {
@@ -372,11 +413,23 @@ impl PerceptualAdapterBank {
                 "cannot project empty raw_features or zero dim".to_string(),
             ));
         }
-        let managed = self.ensure_adapter(modality, in_dim, dim, device)?;
-        if managed.updates == 0 {
-            project_perceptual_base(modality, raw_features, dim)
+        if let Some(managed) = self
+            .adapters
+            .get(modality)
+            .filter(|a| a.updates > 0 && a.in_dim == in_dim && a.out_dim == dim)
+        {
+            return managed.cache.project_single_fast(raw_features);
+        }
+        if in_dim == dim {
+            let norm = l2_normalize(raw_features);
+            if l2_norm(&norm) <= 1e-6 {
+                return Err(WorkspaceError::InvalidConfig(format!(
+                    "zero-energy neural embedding for modality '{modality}'"
+                )));
+            }
+            Ok(norm)
         } else {
-            managed.cache.project_single_fast(raw_features)
+            project_perceptual_base(modality, raw_features, dim)
         }
     }
 
@@ -414,7 +467,7 @@ impl PerceptualAdapterBank {
             .get(modality)
             .filter(|a| a.in_dim == in_dim && a.out_dim == out_dim)
             .map(|a| a.base_matrix_cpu.clone())
-            .unwrap_or_else(|| base_projection_matrix(modality, in_dim, out_dim));
+            .unwrap_or_else(|| adapter_base_matrix(modality, in_dim, out_dim));
         let cache = HostAdapterCache::from_module(&valid_mod, base_matrix_cpu.clone())?;
         let updates = self
             .adapters
@@ -497,7 +550,7 @@ impl PerceptualAdapterBank {
             if !ckpt_path.is_file() {
                 continue;
             }
-            let base_matrix_cpu = base_projection_matrix(&rec.modality, rec.in_dim, rec.out_dim);
+            let base_matrix_cpu = adapter_base_matrix(&rec.modality, rec.in_dim, rec.out_dim);
             let module = ModalAdapterModule::new(rec.in_dim, rec.out_dim, &infer_dev)
                 .load_checkpoint(&ckpt_path)?
                 .valid()
@@ -599,5 +652,54 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(reload_diff < 1e-5, "reload parity failed: {reload_diff}");
+    }
+
+    #[test]
+    fn identity_base_neural_adapter_starts_exact_and_matches_forward_after_install() {
+        let device = Device::flex();
+        device.seed(41);
+        let dim = 64usize;
+        let modality = ModalityId::vision();
+        let probe = deterministic_unit_vec(stable_hash(b"neural_vision_512"), dim);
+
+        let mut bank = PerceptualAdapterBank::new();
+        let before = bank
+            .project_embedding(&modality, &probe, dim, &device)
+            .expect("before sleep");
+        let diff_ident = before
+            .iter()
+            .zip(probe.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff_ident < 1e-5,
+            "unadapted same-dim adapter must be exact identity (diff={diff_ident})"
+        );
+
+        let base_cpu = adapter_base_matrix(&modality, dim, dim);
+        let module = ModalAdapterModule::new(dim, dim, &device);
+        let x_t = Tensor::<2>::from_data(TensorData::new(probe.clone(), [1, dim]), &device);
+        let b_t = Tensor::<2>::from_data(TensorData::new(base_cpu, [dim, dim]), &device);
+        let gpu_out = module
+            .forward_with_base(x_t, b_t)
+            .try_into_data()
+            .expect("data")
+            .try_to_vec::<f32>()
+            .expect("vec");
+
+        bank.install_adapted(&modality, module, &device)
+            .expect("install same-dim adapter");
+        let cpu_out = bank
+            .project_embedding(&modality, &probe, dim, &device)
+            .expect("cpu adapted");
+        let max_diff = gpu_out
+            .iter()
+            .zip(cpu_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "same-dim HostAdapterCache mismatch: {max_diff}"
+        );
     }
 }

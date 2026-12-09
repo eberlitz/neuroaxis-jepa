@@ -90,7 +90,7 @@ pub use policy::{
 pub use qa::{MemoryQaResult, MemoryQueryKind, parse_memory_query, try_answer_memory_query};
 pub use daemon::{
     DaemonConfig, DaemonMetricSample, DaemonStatus, DaemonStopSummary, NoemaDaemon, StudyJobKind,
-    StudyJobSpec, StudyQueueState,
+    StudyJobSpec, StudyQueueState, read_metrics_history, study_jobs_from_curriculum,
 };
 pub use discourse::{
     DiscourseMemory, DiscourseNormalized, TechnicalCue, TypedRelationInduction,

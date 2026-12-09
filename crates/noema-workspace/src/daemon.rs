@@ -3,7 +3,7 @@
 //! `study -> sleep -> per-domain retention check -> incremental checkpoint` cycles,
 //! structured JSONL telemetry (`metrics.jsonl`), and local Unix socket IPC (`M16`).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -12,7 +12,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use noema_core::{LanguageTag, ModalityId, SensoryFrame, SensoryInput, ThoughtState};
+use noema_core::{LanguageTag, ModalityId, SensoryFrame, SensoryInput, ThoughtState, stable_hash};
+use noema_ingest::curriculum::{
+    CocoCurriculumIndex, CurriculumItem, CurriculumSourceKind, CurriculumSourceSpec,
+    Esc50CurriculumIndex, read_tech_docs_chunk, read_tinystories_chunk, read_wiki_jsonl_chunk,
+};
 use noema_memory::{IngestionCursorStore, StudyCursor, WalConfig};
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +53,8 @@ pub enum StudyJobKind {
     },
     /// Telemetry CSV snapshot ingested through `SensorTelemetryPipeline`.
     TelemetryCsv { path: PathBuf },
+    /// Resumable Milestone 19 multimodal curriculum stream (Wiki JSONL, TinyStories, TechDocs, COCO, ESC-50).
+    CurriculumStream { source: CurriculumSourceKind },
 }
 
 /// Persistent queued study unit tracked in `study_queue.json` and `cursors.json`.
@@ -65,6 +71,10 @@ pub struct StudyQueueState {
     pub pending: VecDeque<StudyJobSpec>,
     pub completed_ids: Vec<String>,
     pub items_studied_total: u64,
+    #[serde(default)]
+    pub modality_counts: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub modality_dropout_applied: u64,
 }
 
 impl StudyQueueState {
@@ -122,10 +132,16 @@ pub struct DaemonMetricSample {
     pub sleep_cycles: u64,
     pub concepts: usize,
     pub nameless: usize,
+    #[serde(default)]
+    pub merged: usize,
     pub quarantined: usize,
     pub retention_rollbacks: u64,
     pub worst_domain_retention: Option<f32>,
     pub worst_domain: Option<String>,
+    #[serde(default)]
+    pub domain_retentions: BTreeMap<String, f32>,
+    #[serde(default)]
+    pub perceptual_adapter_updates: u64,
     pub mean_step_ms: f64,
     pub steady_step_ms: f64,
     pub rss_mib: f64,
@@ -134,6 +150,10 @@ pub struct DaemonMetricSample {
     pub pending_jobs: usize,
     pub completed_jobs: usize,
     pub items_studied_total: u64,
+    #[serde(default)]
+    pub modality_counts: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub modality_dropout_applied: u64,
 }
 
 /// Full live status returned to `noema chat --attach`, `noema-inspector --attach`, or IPC tools.
@@ -146,9 +166,21 @@ pub struct DaemonStatus {
     pub pending_jobs: usize,
     pub completed_jobs: usize,
     pub items_studied_total: u64,
+    #[serde(default)]
+    pub modality_counts: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub modality_dropout_applied: u64,
     pub connected_subscribers: usize,
     pub session_dir: String,
     pub socket_path: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_modality_dropout_prob() -> f32 {
+    0.25
 }
 
 /// Configuration for [`NoemaDaemon`].
@@ -168,6 +200,10 @@ pub struct DaemonConfig {
     pub wal_config: WalConfig,
     #[serde(default)]
     pub checkpoint_dir: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub interleave_jobs: bool,
+    #[serde(default = "default_modality_dropout_prob")]
+    pub modality_dropout_prob: f32,
 }
 
 impl DaemonConfig {
@@ -186,6 +222,8 @@ impl DaemonConfig {
             inter_item_yield_ms: 2,
             wal_config: WalConfig::default(),
             checkpoint_dir: None,
+            interleave_jobs: true,
+            modality_dropout_prob: default_modality_dropout_prob(),
         }
     }
 }
@@ -196,6 +234,10 @@ pub struct DaemonStopSummary {
     pub final_epoch: u64,
     pub sleep_cycles: u64,
     pub items_studied_total: u64,
+    #[serde(default)]
+    pub modality_counts: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub modality_dropout_applied: u64,
     pub pending_jobs: usize,
     pub completed_jobs: usize,
     pub retention_rollbacks: u64,
@@ -231,6 +273,51 @@ fn metrics_path(session_dir: &Path) -> PathBuf {
     session_dir.join("metrics.jsonl")
 }
 
+/// Converts discovered multimodal [`CurriculumSourceSpec`] entries into daemon study jobs.
+pub fn study_jobs_from_curriculum(sources: Vec<CurriculumSourceSpec>) -> Vec<StudyJobSpec> {
+    sources
+        .into_iter()
+        .map(|s| StudyJobSpec {
+            job_id: s.source_id,
+            kind: StudyJobKind::CurriculumStream { source: s.kind },
+            max_items: s.max_items,
+        })
+        .collect()
+}
+
+/// Reads up to `max_samples` most recent longitudinal [`DaemonMetricSample`] entries from
+/// `<session_dir>/metrics.jsonl`.
+pub fn read_metrics_history(
+    session_dir: &Path,
+    max_samples: usize,
+) -> Result<Vec<DaemonMetricSample>, WorkspaceError> {
+    let path = metrics_path(session_dir);
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let file = File::open(&path)
+        .map_err(|e| WorkspaceError::Store(format!("failed reading '{}': {e}", path.display())))?;
+    let reader = BufReader::new(file);
+    let mut ring: VecDeque<DaemonMetricSample> = VecDeque::with_capacity(max_samples.max(1));
+    let limit = max_samples.max(1);
+    for line in reader.lines() {
+        let Ok(raw) = line else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(sample) = serde_json::from_str::<DaemonMetricSample>(trimmed) {
+            if ring.len() >= limit {
+                ring.pop_front();
+            }
+            ring.push_back(sample);
+        }
+    }
+    Ok(ring.into_iter().collect())
+}
+
 /// Collects a full [`DaemonStatus`] snapshot from the running runtime and shared daemon state.
 pub fn build_daemon_status(
     handle: &RuntimeHandle,
@@ -251,6 +338,8 @@ pub fn build_daemon_status(
         pending_jobs: guard.queue.pending.len(),
         completed_jobs: guard.queue.completed_ids.len(),
         items_studied_total: guard.queue.items_studied_total,
+        modality_counts: guard.queue.modality_counts.clone(),
+        modality_dropout_applied: guard.queue.modality_dropout_applied,
         connected_subscribers: subscriber_count.load(Ordering::Relaxed),
         session_dir: guard.cfg.session_dir.display().to_string(),
         socket_path: guard.cfg.socket_path.display().to_string(),
@@ -271,10 +360,13 @@ fn append_metric_sample(
         sleep_cycles: status.engine.sleep_cycles,
         concepts: status.engine.concepts,
         nameless: status.engine.nameless,
+        merged: status.engine.merged,
         quarantined: status.engine.quarantined,
         retention_rollbacks: status.engine.retention_rollbacks,
         worst_domain_retention: status.engine.worst_domain_retention,
         worst_domain: status.engine.worst_domain.clone(),
+        domain_retentions: status.engine.domain_retentions.clone(),
+        perceptual_adapter_updates: status.engine.perceptual_adapter_updates,
         mean_step_ms: status.loop_stats.mean_step_ms,
         steady_step_ms: status.loop_stats.steady_step_ms,
         rss_mib: status.rss_mib,
@@ -283,6 +375,8 @@ fn append_metric_sample(
         pending_jobs: status.pending_jobs,
         completed_jobs: status.completed_jobs,
         items_studied_total: status.items_studied_total,
+        modality_counts: status.modality_counts,
+        modality_dropout_applied: status.modality_dropout_applied,
     };
     let session_dir = PathBuf::from(&status.session_dir);
     let path = metrics_path(&session_dir);
@@ -326,6 +420,13 @@ fn initial_cursor_for_job(job: &StudyJobSpec) -> StudyCursor {
         StudyJobKind::ImageFile { .. } => ModalityId::vision(),
         StudyJobKind::AudioFile { .. } => ModalityId::audio(),
         StudyJobKind::TelemetryCsv { .. } => ModalityId::sensor(),
+        StudyJobKind::CurriculumStream { source } => match source {
+            CurriculumSourceKind::SimpleWikiJsonl { .. }
+            | CurriculumSourceKind::TinyStoriesText { .. }
+            | CurriculumSourceKind::TechMarkdownDocs { .. } => ModalityId::text(),
+            CurriculumSourceKind::CocoCaptions { .. } => ModalityId::vision(),
+            CurriculumSourceKind::Esc50Audio { .. } => ModalityId::audio(),
+        },
     };
     StudyCursor {
         source_id: job.job_id.clone(),
@@ -528,17 +629,19 @@ impl NoemaDaemon {
 
         append_metric_sample(&self.handle, &self.shared, &self.subscriber_count);
         let snap = self.handle.engine_snapshot().ok();
-        let (items_studied_total, pending_jobs, completed_jobs) = self
-            .shared
-            .lock()
-            .map(|g| {
-                (
-                    g.queue.items_studied_total,
-                    g.queue.pending.len(),
-                    g.queue.completed_ids.len(),
-                )
-            })
-            .unwrap_or((0, 0, 0));
+        let (items_studied_total, modality_counts, modality_dropout_applied, pending_jobs, completed_jobs) =
+            self.shared
+                .lock()
+                .map(|g| {
+                    (
+                        g.queue.items_studied_total,
+                        g.queue.modality_counts.clone(),
+                        g.queue.modality_dropout_applied,
+                        g.queue.pending.len(),
+                        g.queue.completed_ids.len(),
+                    )
+                })
+                .unwrap_or_default();
 
         if let Some(ipc) = self.ipc_server.take() {
             ipc.stop();
@@ -577,6 +680,8 @@ impl NoemaDaemon {
             final_epoch,
             sleep_cycles,
             items_studied_total,
+            modality_counts,
+            modality_dropout_applied,
             pending_jobs,
             completed_jobs,
             retention_rollbacks,
@@ -649,6 +754,31 @@ fn sleep_checkpoint_and_verify(
     }
 }
 
+fn should_drop_paired_text(job_id: &str, record_idx: u64, dropout_prob: f32) -> bool {
+    let p = dropout_prob.clamp(0.0, 1.0);
+    if p <= 0.0 {
+        return false;
+    }
+    if p >= 1.0 {
+        return true;
+    }
+    let mut key = Vec::with_capacity(job_id.len() + 32);
+    key.extend_from_slice(b"noema:modality_dropout:v1:");
+    key.extend_from_slice(job_id.as_bytes());
+    key.push(b':');
+    key.extend_from_slice(&record_idx.to_le_bytes());
+    let h = stable_hash(&key);
+    let unit = ((h & 0x00FF_FFFF) as f32) / (0x0100_0000 as f32);
+    unit < p
+}
+
+#[derive(Default)]
+struct CurriculumCaches {
+    coco: HashMap<PathBuf, CocoCurriculumIndex>,
+    esc50: HashMap<PathBuf, Esc50CurriculumIndex>,
+    tech_docs: HashMap<(PathBuf, String), Vec<CurriculumItem>>,
+}
+
 fn run_scheduler_loop(
     cfg: DaemonConfig,
     concept_dim: usize,
@@ -662,6 +792,7 @@ fn run_scheduler_loop(
     let mut items_since_metrics = 0u64;
     let mut sleeps_since_ckpt = 0u64;
     let mut last_idle_metric = Instant::now();
+    let mut caches = CurriculumCaches::default();
 
     while !should_stop(&handle, &shutdown_flag, cfg.max_epochs) {
         let maybe_job = shared
@@ -707,113 +838,90 @@ fn run_scheduler_loop(
 
         if !job_done {
             match &job.kind {
-                StudyJobKind::TextFile { path, lang } => {
-                    match File::open(path) {
-                        Ok(file) => {
-                            let mut reader = BufReader::new(file);
-                            if cursor.byte_offset > 0
-                                && reader.seek(SeekFrom::Start(cursor.byte_offset)).is_err()
+                StudyJobKind::TextFile { path, lang } => match File::open(path) {
+                    Ok(file) => {
+                        let mut reader = BufReader::new(file);
+                        if cursor.byte_offset > 0
+                            && reader.seek(SeekFrom::Start(cursor.byte_offset)).is_err()
+                        {
+                            eprintln!(
+                                "[daemon] failed seeking '{}' to offset {}, completing job",
+                                path.display(),
+                                cursor.byte_offset
+                            );
+                            job_done = true;
+                        } else {
+                            let mut processed_in_block = 0usize;
+                            let mut line_buf = String::new();
+                            while processed_in_block < block_limit
+                                && !should_stop(&handle, &shutdown_flag, cfg.max_epochs)
                             {
-                                eprintln!(
-                                    "[daemon] failed seeking '{}' to offset {}, completing job",
-                                    path.display(),
-                                    cursor.byte_offset
-                                );
-                                job_done = true;
-                            } else {
-                                let mut processed_in_block = 0usize;
-                                let mut line_buf = String::new();
-                                while processed_in_block < block_limit
-                                    && !should_stop(&handle, &shutdown_flag, cfg.max_epochs)
-                                {
-                                    if let Some(cap) = job.max_items {
-                                        if cursor.items_ingested >= cap as u64 {
-                                            job_done = true;
-                                            break;
+                                if let Some(cap) = job.max_items {
+                                    if cursor.items_ingested >= cap as u64 {
+                                        job_done = true;
+                                        break;
+                                    }
+                                }
+                                line_buf.clear();
+                                match reader.read_line(&mut line_buf) {
+                                    Ok(0) => {
+                                        job_done = true;
+                                        break;
+                                    }
+                                    Ok(bytes_read) => {
+                                        cursor.byte_offset =
+                                            cursor.byte_offset.saturating_add(bytes_read as u64);
+                                        cursor.record_index =
+                                            cursor.record_index.saturating_add(1);
+                                        if let Some(text) = parse_text_record_line(&line_buf) {
+                                            let res = handle.step_and_wait(
+                                                SensoryInput::Utterance {
+                                                    lang: lang.clone(),
+                                                    text,
+                                                },
+                                            );
+                                            if let Ok(thought) = res {
+                                                after_item_studied(
+                                                    &thought,
+                                                    "text",
+                                                    false,
+                                                    &mut cursor,
+                                                    &cfg,
+                                                    &handle,
+                                                    &shared,
+                                                    &subs,
+                                                    &mut items_since_sleep,
+                                                    &mut items_since_metrics,
+                                                    &mut sleeps_since_ckpt,
+                                                );
+                                                processed_in_block += 1;
+                                            } else {
+                                                break;
+                                            }
+                                        } else if let Ok(mut guard) = shared.lock() {
+                                            guard.cursors.update(cursor.clone());
                                         }
                                     }
-                                    line_buf.clear();
-                                    match reader.read_line(&mut line_buf) {
-                                        Ok(0) => {
-                                            job_done = true;
-                                            break;
-                                        }
-                                        Ok(bytes_read) => {
-                                            cursor.byte_offset =
-                                                cursor.byte_offset.saturating_add(bytes_read as u64);
-                                            cursor.record_index =
-                                                cursor.record_index.saturating_add(1);
-                                            if let Some(text) = parse_text_record_line(&line_buf) {
-                                                let res = handle.step_and_wait(
-                                                    SensoryInput::Utterance {
-                                                        lang: lang.clone(),
-                                                        text,
-                                                    },
-                                                );
-                                                if let Ok(thought) = res {
-                                                    record_ingested_item(
-                                                        &thought,
-                                                        &mut cursor,
-                                                        &shared,
-                                                        &mut items_since_sleep,
-                                                        &mut items_since_metrics,
-                                                    );
-                                                    processed_in_block += 1;
-                                                    if cfg.metrics_every_study_items > 0
-                                                        && items_since_metrics
-                                                            >= cfg.metrics_every_study_items
-                                                    {
-                                                        items_since_metrics = 0;
-                                                        append_metric_sample(
-                                                            &handle, &shared, &subs,
-                                                        );
-                                                    }
-                                                    if cfg.sleep_every_study_items > 0
-                                                        && items_since_sleep
-                                                            >= cfg.sleep_every_study_items
-                                                    {
-                                                        sleep_checkpoint_and_verify(
-                                                            &cfg,
-                                                            &handle,
-                                                            &shared,
-                                                            &subs,
-                                                            &mut sleeps_since_ckpt,
-                                                            &mut items_since_sleep,
-                                                        );
-                                                    }
-                                                    if cfg.inter_item_yield_ms > 0 {
-                                                        std::thread::sleep(Duration::from_millis(
-                                                            cfg.inter_item_yield_ms,
-                                                        ));
-                                                    }
-                                                } else {
-                                                    break;
-                                                }
-                                            } else if let Ok(mut guard) = shared.lock() {
-                                                guard.cursors.update(cursor.clone());
-                                            }
-                                        }
-                                        Err(e) => {
-                                            eprintln!(
-                                                "[daemon] error reading '{}': {e}",
-                                                path.display()
-                                            );
-                                            job_done = true;
-                                            break;
-                                        }
+                                    Err(e) => {
+                                        eprintln!(
+                                            "[daemon] error reading '{}': {e}",
+                                            path.display()
+                                        );
+                                        job_done = true;
+                                        break;
                                     }
                                 }
                             }
                         }
-                        Err(e) => {
-                            eprintln!(
-                                "[daemon] unable to open study text '{}': {e}",
-                                path.display()
-                            );
-                            job_done = true;
-                        }
                     }
-                }
+                    Err(e) => {
+                        eprintln!(
+                            "[daemon] unable to open study text '{}': {e}",
+                            path.display()
+                        );
+                        job_done = true;
+                    }
+                },
                 StudyJobKind::TextCorpusInline { lines, lang } => {
                     let mut processed_in_block = 0usize;
                     while processed_in_block < block_limit
@@ -836,37 +944,20 @@ fn run_scheduler_loop(
                                 lang: lang.clone(),
                                 text,
                             }) {
-                                record_ingested_item(
+                                after_item_studied(
                                     &thought,
+                                    "text",
+                                    false,
                                     &mut cursor,
+                                    &cfg,
+                                    &handle,
                                     &shared,
+                                    &subs,
                                     &mut items_since_sleep,
                                     &mut items_since_metrics,
+                                    &mut sleeps_since_ckpt,
                                 );
                                 processed_in_block += 1;
-                                if cfg.metrics_every_study_items > 0
-                                    && items_since_metrics >= cfg.metrics_every_study_items
-                                {
-                                    items_since_metrics = 0;
-                                    append_metric_sample(&handle, &shared, &subs);
-                                }
-                                if cfg.sleep_every_study_items > 0
-                                    && items_since_sleep >= cfg.sleep_every_study_items
-                                {
-                                    sleep_checkpoint_and_verify(
-                                        &cfg,
-                                        &handle,
-                                        &shared,
-                                        &subs,
-                                        &mut sleeps_since_ckpt,
-                                        &mut items_since_sleep,
-                                    );
-                                }
-                                if cfg.inter_item_yield_ms > 0 {
-                                    std::thread::sleep(Duration::from_millis(
-                                        cfg.inter_item_yield_ms,
-                                    ));
-                                }
                             } else {
                                 break;
                             }
@@ -890,12 +981,18 @@ fn run_scheduler_loop(
                                 handle.step_and_wait(SensoryInput::PerceptualFrame(frame))
                             {
                                 cursor.record_index = cursor.record_index.saturating_add(1);
-                                record_ingested_item(
+                                after_item_studied(
                                     &thought,
+                                    "vision",
+                                    false,
                                     &mut cursor,
+                                    &cfg,
+                                    &handle,
                                     &shared,
+                                    &subs,
                                     &mut items_since_sleep,
                                     &mut items_since_metrics,
+                                    &mut sleeps_since_ckpt,
                                 );
                             }
                         }
@@ -918,12 +1015,18 @@ fn run_scheduler_loop(
                                 handle.step_and_wait(SensoryInput::PerceptualFrame(frame))
                             {
                                 cursor.record_index = cursor.record_index.saturating_add(1);
-                                record_ingested_item(
+                                after_item_studied(
                                     &thought,
+                                    "audio",
+                                    false,
                                     &mut cursor,
+                                    &cfg,
+                                    &handle,
                                     &shared,
+                                    &subs,
                                     &mut items_since_sleep,
                                     &mut items_since_metrics,
+                                    &mut sleeps_since_ckpt,
                                 );
                             }
                         }
@@ -944,12 +1047,18 @@ fn run_scheduler_loop(
                                 handle.step_and_wait(SensoryInput::PerceptualFrame(frame))
                             {
                                 cursor.record_index = cursor.record_index.saturating_add(1);
-                                record_ingested_item(
+                                after_item_studied(
                                     &thought,
+                                    "sensor",
+                                    false,
                                     &mut cursor,
+                                    &cfg,
+                                    &handle,
                                     &shared,
+                                    &subs,
                                     &mut items_since_sleep,
                                     &mut items_since_metrics,
+                                    &mut sleeps_since_ckpt,
                                 );
                             }
                         }
@@ -958,6 +1067,325 @@ fn run_scheduler_loop(
                         }
                     }
                     job_done = true;
+                }
+                StudyJobKind::CurriculumStream { source } => {
+                    let mut processed_in_block = 0usize;
+                    while processed_in_block < block_limit
+                        && !should_stop(&handle, &shutdown_flag, cfg.max_epochs)
+                    {
+                        if let Some(cap) = job.max_items {
+                            if cursor.items_ingested >= cap as u64 {
+                                job_done = true;
+                                break;
+                            }
+                        }
+
+                        let mut next_byte_offset = cursor.byte_offset;
+                        let mut next_record_index = cursor.record_index;
+                        let mut stream_exhausted = false;
+                        let next_item: Option<CurriculumItem> = match source {
+                            CurriculumSourceKind::SimpleWikiJsonl { path, lang } => {
+                                match read_wiki_jsonl_chunk(
+                                    path,
+                                    lang,
+                                    cursor.byte_offset,
+                                    cursor.record_index,
+                                    1,
+                                ) {
+                                    Ok(ch) => {
+                                        next_byte_offset = ch.next_byte_offset;
+                                        next_record_index = ch.next_record_index;
+                                        stream_exhausted = ch.exhausted;
+                                        ch.items.into_iter().next()
+                                    }
+                                    Err(e) => {
+                                        eprintln!(
+                                            "[daemon] wiki curriculum error '{}': {e}",
+                                            path.display()
+                                        );
+                                        job_done = true;
+                                        None
+                                    }
+                                }
+                            }
+                            CurriculumSourceKind::TinyStoriesText { path, lang } => {
+                                match read_tinystories_chunk(
+                                    path,
+                                    lang,
+                                    cursor.byte_offset,
+                                    cursor.record_index,
+                                    1,
+                                ) {
+                                    Ok(ch) => {
+                                        next_byte_offset = ch.next_byte_offset;
+                                        next_record_index = ch.next_record_index;
+                                        stream_exhausted = ch.exhausted;
+                                        ch.items.into_iter().next()
+                                    }
+                                    Err(e) => {
+                                        eprintln!(
+                                            "[daemon] tinystories curriculum error '{}': {e}",
+                                            path.display()
+                                        );
+                                        job_done = true;
+                                        None
+                                    }
+                                }
+                            }
+                            CurriculumSourceKind::TechMarkdownDocs { path, lang } => {
+                                let key = (path.clone(), lang.as_str().to_string());
+                                if !caches.tech_docs.contains_key(&key) {
+                                    match read_tech_docs_chunk(path, lang, 0, usize::MAX) {
+                                        Ok(all) => {
+                                            caches.tech_docs.insert(key.clone(), all.items);
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "[daemon] tech-docs curriculum error '{}': {e}",
+                                                path.display()
+                                            );
+                                            job_done = true;
+                                        }
+                                    }
+                                }
+                                if let Some(all_items) = caches.tech_docs.get(&key) {
+                                    let idx = cursor.record_index as usize;
+                                    if idx >= all_items.len() {
+                                        stream_exhausted = true;
+                                        None
+                                    } else {
+                                        next_record_index = cursor.record_index.saturating_add(1);
+                                        stream_exhausted =
+                                            (next_record_index as usize) >= all_items.len();
+                                        all_items.get(idx).cloned()
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            CurriculumSourceKind::CocoCaptions {
+                                images_dir,
+                                captions_json,
+                                lang,
+                            } => {
+                                if !caches.coco.contains_key(captions_json) {
+                                    match CocoCurriculumIndex::load(images_dir, captions_json) {
+                                        Ok(idx) => {
+                                            caches.coco.insert(captions_json.clone(), idx);
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "[daemon] COCO index error '{}': {e}",
+                                                captions_json.display()
+                                            );
+                                            job_done = true;
+                                        }
+                                    }
+                                }
+                                if let Some(idx_ref) = caches.coco.get(captions_json) {
+                                    let ch = idx_ref.slice(cursor.record_index, 1, lang);
+                                    next_record_index = ch.next_record_index;
+                                    stream_exhausted = ch.exhausted;
+                                    ch.items.into_iter().next()
+                                } else {
+                                    None
+                                }
+                            }
+                            CurriculumSourceKind::Esc50Audio {
+                                wav_dir,
+                                meta_csv,
+                                lang,
+                            } => {
+                                if !caches.esc50.contains_key(meta_csv) {
+                                    match Esc50CurriculumIndex::load(wav_dir, meta_csv) {
+                                        Ok(idx) => {
+                                            caches.esc50.insert(meta_csv.clone(), idx);
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "[daemon] ESC-50 index error '{}': {e}",
+                                                meta_csv.display()
+                                            );
+                                            job_done = true;
+                                        }
+                                    }
+                                }
+                                if let Some(idx_ref) = caches.esc50.get(meta_csv) {
+                                    let ch = idx_ref.slice(cursor.record_index, 1, lang);
+                                    next_record_index = ch.next_record_index;
+                                    stream_exhausted = ch.exhausted;
+                                    ch.items.into_iter().next()
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+
+                        if job_done {
+                            break;
+                        }
+                        let Some(item) = next_item else {
+                            let made_progress = next_byte_offset != cursor.byte_offset
+                                || next_record_index != cursor.record_index;
+                            cursor.byte_offset = next_byte_offset;
+                            cursor.record_index = next_record_index;
+                            if let Ok(mut guard) = shared.lock() {
+                                guard.cursors.update(cursor.clone());
+                            }
+                            if stream_exhausted || !made_progress {
+                                job_done = true;
+                                break;
+                            }
+                            continue;
+                        };
+
+                        enum CurriculumOutcome {
+                            Stepped {
+                                thought: Box<ThoughtState>,
+                                modality: &'static str,
+                                dropout_used: bool,
+                            },
+                            SkipMedia,
+                            RuntimeStopped,
+                        }
+
+                        let outcome = match item {
+                            CurriculumItem::TextParagraph { lang, text, .. } => {
+                                match handle.step_paragraph_and_wait(lang, text) {
+                                    Ok(thought) => CurriculumOutcome::Stepped {
+                                        thought: Box::new(thought),
+                                        modality: "text",
+                                        dropout_used: false,
+                                    },
+                                    Err(_) => CurriculumOutcome::RuntimeStopped,
+                                }
+                            }
+                            CurriculumItem::CaptionedImage {
+                                image_path,
+                                caption,
+                                lang,
+                            } => {
+                                let dropout_used = should_drop_paired_text(
+                                    &job.job_id,
+                                    cursor.items_ingested,
+                                    cfg.modality_dropout_prob,
+                                );
+                                let cap_opt = (!dropout_used).then_some(caption.as_str());
+                                match encode_image_frame(
+                                    &image_path,
+                                    cap_opt,
+                                    &lang,
+                                    concept_dim,
+                                    &neural_encoders,
+                                ) {
+                                    Ok(frame) => {
+                                        match handle.step_and_wait(SensoryInput::PerceptualFrame(
+                                            frame,
+                                        )) {
+                                            Ok(thought) => CurriculumOutcome::Stepped {
+                                                thought: Box::new(thought),
+                                                modality: "vision",
+                                                dropout_used,
+                                            },
+                                            Err(_) => CurriculumOutcome::RuntimeStopped,
+                                        }
+                                    }
+                                    Err(e) => {
+                                        eprintln!(
+                                            "[daemon] curriculum image error '{}': {e}",
+                                            image_path.display()
+                                        );
+                                        CurriculumOutcome::SkipMedia
+                                    }
+                                }
+                            }
+                            CurriculumItem::LabeledAudio {
+                                wav_path,
+                                label,
+                                lang,
+                                ..
+                            } => {
+                                let dropout_used = should_drop_paired_text(
+                                    &job.job_id,
+                                    cursor.items_ingested,
+                                    cfg.modality_dropout_prob,
+                                );
+                                let lbl_opt = (!dropout_used).then_some(label.as_str());
+                                match encode_audio_frame(
+                                    &wav_path,
+                                    lbl_opt,
+                                    &lang,
+                                    concept_dim,
+                                    &neural_encoders,
+                                ) {
+                                    Ok(frame) => {
+                                        match handle.step_and_wait(SensoryInput::PerceptualFrame(
+                                            frame,
+                                        )) {
+                                            Ok(thought) => CurriculumOutcome::Stepped {
+                                                thought: Box::new(thought),
+                                                modality: "audio",
+                                                dropout_used,
+                                            },
+                                            Err(_) => CurriculumOutcome::RuntimeStopped,
+                                        }
+                                    }
+                                    Err(e) => {
+                                        eprintln!(
+                                            "[daemon] curriculum audio error '{}': {e}",
+                                            wav_path.display()
+                                        );
+                                        CurriculumOutcome::SkipMedia
+                                    }
+                                }
+                            }
+                        };
+
+                        match outcome {
+                            CurriculumOutcome::RuntimeStopped => break,
+                            CurriculumOutcome::SkipMedia => {
+                                cursor.byte_offset = next_byte_offset;
+                                cursor.record_index = next_record_index;
+                                if let Ok(mut guard) = shared.lock() {
+                                    guard.cursors.update(cursor.clone());
+                                }
+                                if stream_exhausted {
+                                    job_done = true;
+                                    break;
+                                }
+                            }
+                            CurriculumOutcome::Stepped {
+                                thought,
+                                modality,
+                                dropout_used,
+                            } => {
+                                cursor.byte_offset = next_byte_offset;
+                                cursor.record_index = next_record_index;
+                                after_item_studied(
+                                    &thought,
+                                    modality,
+                                    dropout_used,
+                                    &mut cursor,
+                                    &cfg,
+                                    &handle,
+                                    &shared,
+                                    &subs,
+                                    &mut items_since_sleep,
+                                    &mut items_since_metrics,
+                                    &mut sleeps_since_ckpt,
+                                );
+                                processed_in_block += 1;
+                                if stream_exhausted
+                                    || job
+                                        .max_items
+                                        .is_some_and(|cap| cursor.items_ingested >= cap as u64)
+                                {
+                                    job_done = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -980,16 +1408,39 @@ fn run_scheduler_loop(
                 guard.active_job = None;
             }
             persist_queue_and_cursors(&shared);
+        } else if cfg.interleave_jobs {
+            if let Ok(mut guard) = shared.lock() {
+                if guard.queue.pending.len() > 1
+                    && guard
+                        .queue
+                        .pending
+                        .front()
+                        .is_some_and(|j| j.job_id == job.job_id)
+                {
+                    if let Some(front_job) = guard.queue.pending.pop_front() {
+                        guard.queue.pending.push_back(front_job);
+                    }
+                }
+                guard.active_job = None;
+            }
+            persist_queue_and_cursors(&shared);
         }
     }
 }
 
-fn record_ingested_item(
+#[allow(clippy::too_many_arguments)]
+fn after_item_studied(
     thought: &ThoughtState,
+    modality_tag: &str,
+    dropout_used: bool,
     cursor: &mut StudyCursor,
+    cfg: &DaemonConfig,
+    handle: &RuntimeHandle,
     shared: &Arc<Mutex<DaemonSharedState>>,
+    subs: &Arc<AtomicUsize>,
     items_since_sleep: &mut u64,
     items_since_metrics: &mut u64,
+    sleeps_since_ckpt: &mut u64,
 ) {
     cursor.items_ingested = cursor.items_ingested.saturating_add(1);
     cursor.last_epoch = thought.epoch;
@@ -997,7 +1448,33 @@ fn record_ingested_item(
     *items_since_metrics = items_since_metrics.saturating_add(1);
     if let Ok(mut guard) = shared.lock() {
         guard.queue.items_studied_total = guard.queue.items_studied_total.saturating_add(1);
+        *guard
+            .queue
+            .modality_counts
+            .entry(modality_tag.to_string())
+            .or_insert(0) += 1;
+        if dropout_used {
+            guard.queue.modality_dropout_applied =
+                guard.queue.modality_dropout_applied.saturating_add(1);
+        }
         guard.cursors.update(cursor.clone());
+    }
+    if cfg.metrics_every_study_items > 0 && *items_since_metrics >= cfg.metrics_every_study_items {
+        *items_since_metrics = 0;
+        append_metric_sample(handle, shared, subs);
+    }
+    if cfg.sleep_every_study_items > 0 && *items_since_sleep >= cfg.sleep_every_study_items {
+        sleep_checkpoint_and_verify(
+            cfg,
+            handle,
+            shared,
+            subs,
+            sleeps_since_ckpt,
+            items_since_sleep,
+        );
+    }
+    if cfg.inter_item_yield_ms > 0 {
+        std::thread::sleep(Duration::from_millis(cfg.inter_item_yield_ms));
     }
 }
 
@@ -1100,7 +1577,7 @@ mod tests {
         };
         let model = WorkspaceModel::new(&cfg_ws, &device);
         let mem = seed_english_lexicon(dim);
-        let engine = CognitiveEngine::new(model, mem, cfg_ws, device).with_sleep_config(SleepConfig {
+        let engine = CognitiveEngine::new(model, mem, cfg_ws, device.clone()).with_sleep_config(SleepConfig {
             idle_trigger_streak: 6,
             sleep_interval_ticks: 6,
             ..Default::default()
@@ -1144,6 +1621,201 @@ mod tests {
         assert!(summary.wrote_final_checkpoint);
         assert!(!sock_path.exists());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn curriculum_stream_interleaves_modalities_applies_dropout_and_resumes_without_duplicates() {
+        use noema_ingest::curriculum::discover_curriculum_sources;
+
+        let root = std::env::temp_dir().join(format!(
+            "noema_daemon_curriculum_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let ds_dir = root.join("datasets");
+        let text_dir = ds_dir.join("text");
+        let docs_dir = root.join("docs");
+        let coco_imgs = ds_dir.join("coco2017/val2017");
+        let coco_ann = ds_dir.join("coco2017/annotations");
+        let esc_wavs = ds_dir.join("esc50/audio");
+        let esc_meta = ds_dir.join("esc50/meta");
+        let ckpt_dir = root.join("ckpts");
+        let session_dir = root.join("session");
+        let sock_path = root.join("noema.sock");
+        for d in [
+            &text_dir, &docs_dir, &coco_imgs, &coco_ann, &esc_wavs, &esc_meta, &ckpt_dir,
+            &session_dir,
+        ] {
+            fs::create_dir_all(d).expect("mkdir");
+        }
+
+        // 1. Text sources (EN wiki, PT wiki, TinyStories, TechDocs)
+        let mut en_lines = String::new();
+        let mut pt_lines = String::new();
+        let mut ts_lines = String::new();
+        for i in 0..4 {
+            en_lines.push_str(&format!(
+                "{{\"title\": \"Topic{i}\", \"text\": \"Topic{i} travels toward the forest harbor in clean air.\"}}\n"
+            ));
+            pt_lines.push_str(&format!(
+                "{{\"title\": \"Tema{i}\", \"text\": \"Tema{i} descreve uma arvore verde perto do rio calmo.\"}}\n"
+            ));
+            ts_lines.push_str(&format!(
+                "Story {i} began when Maya walked into the quiet garden and smiled.\n<|endoftext|>\n"
+            ));
+        }
+        fs::write(text_dir.join("simplewiki_en.jsonl"), en_lines).expect("write en wiki");
+        fs::write(text_dir.join("ptwiki_pt.jsonl"), pt_lines).expect("write pt wiki");
+        fs::write(text_dir.join("tinystories_valid.txt"), ts_lines).expect("write tinystories");
+        fs::write(
+            docs_dir.join("architecture.md"),
+            "The workspace loop integrates memory anchors cleanly. Sleep plasticity preserves retention.\n\nEach sensory pipeline emits normalized unit vectors.\n\nThe retention gate monitors every modality bucket.\n",
+        )
+        .expect("write doc");
+
+        // 2. Paired Vision (COCO) & Audio (ESC-50) with neural 32d encoders
+        let device = Device::flex();
+        device.seed(99);
+        let dim = 32usize;
+        NeuralVisionEncoder::new(dim, &device)
+            .save_checkpoint(&ckpt_dir.join(format!("vision_encoder_{dim}d.bpk")))
+            .expect("save vision");
+        NeuralAudioEncoder::new(dim, &device)
+            .save_checkpoint(&ckpt_dir.join(format!("audio_encoder_{dim}d.bpk")))
+            .expect("save audio");
+
+        let mut coco_images_json = Vec::new();
+        let mut coco_anns_json = Vec::new();
+        let mut esc_csv = String::from("filename,fold,target,category,esc10,src_file,take\n");
+        let sr = 16_000u32;
+        for i in 0..4 {
+            let mut rgb = vec![0u8; 64 * 64 * 3];
+            for y in 0..64 {
+                for x in 0..64 {
+                    let off = (y * 64 + x) * 3;
+                    rgb[off] = ((x * 3 + i * 30) % 255) as u8;
+                    rgb[off + 1] = ((y * 3 + i * 20) % 255) as u8;
+                    rgb[off + 2] = (80 + i * 40) as u8;
+                }
+            }
+            let fname = format!("img_{i}.png");
+            RgbImageFrame::new(64, 64, rgb)
+                .expect("rgb")
+                .save_png(&coco_imgs.join(&fname))
+                .expect("save png");
+            coco_images_json.push(format!("{{\"id\": {}, \"file_name\": \"{fname}\"}}", i + 1));
+            coco_anns_json.push(format!(
+                "{{\"image_id\": {}, \"caption\": \"A wooden boat beside coastal pine trees in scene {i}.\"}}",
+                i + 1
+            ));
+
+            let freq = 350.0 + (i as f32) * 180.0;
+            let wave: Vec<f32> = (0..4000)
+                .map(|s| 0.4 * (TAU * freq * (s as f32) / (sr as f32)).sin())
+                .collect();
+            let wname = format!("clip_{i}.wav");
+            write_wav_pcm16(&esc_wavs.join(&wname), &wave, sr).expect("write wav");
+            let cat = if i % 2 == 0 { "chirping_birds" } else { "water_drops" };
+            esc_csv.push_str(&format!("{wname},1,{i},{cat},True,1,A\n"));
+        }
+        fs::write(
+            coco_ann.join("captions_val2017.json"),
+            format!(
+                "{{\"images\": [{}], \"annotations\": [{}]}}",
+                coco_images_json.join(","),
+                coco_anns_json.join(",")
+            ),
+        )
+        .expect("write captions");
+        fs::write(esc_meta.join("esc50.csv"), esc_csv).expect("write esc50");
+
+        let cfg_ws = WorkspaceConfig {
+            num_slots: 4,
+            dim,
+            memory_decay: 0.05,
+        };
+        let model = WorkspaceModel::new(&cfg_ws, &device);
+        let mem = seed_english_lexicon(dim);
+        let engine = CognitiveEngine::new(model, mem, cfg_ws, device.clone()).with_sleep_config(SleepConfig {
+            idle_trigger_streak: 6,
+            sleep_interval_ticks: 6,
+            ..Default::default()
+        });
+        save_live_session(&engine, &session_dir).expect("seed session");
+
+        let specs = discover_curriculum_sources(&ds_dir, Some(&docs_dir), Some(3));
+        assert_eq!(specs.len(), 6);
+        let jobs = study_jobs_from_curriculum(specs);
+
+        // Run Phase 1 bounded by max_epochs to force mid-curriculum checkpoint & cursor save.
+        let mut cfg1 = DaemonConfig::for_paths(session_dir.clone(), sock_path.clone());
+        cfg1.checkpoint_dir = Some(ckpt_dir.clone());
+        cfg1.tick_hz = 40.0;
+        cfg1.study_block_items = 2;
+        cfg1.sleep_every_study_items = 6;
+        cfg1.sleep_ticks = 6;
+        cfg1.metrics_every_study_items = 2;
+        cfg1.inter_item_yield_ms = 0;
+        cfg1.max_epochs = Some(6);
+        cfg1.modality_dropout_prob = 0.35;
+        cfg1.interleave_jobs = true;
+
+        let daemon1 = NoemaDaemon::start(engine, cfg1, jobs).expect("start phase 1");
+        let s1 = daemon1.wait_until_stopped().expect("phase 1 stop");
+        assert!(s1.items_studied_total >= 4 && s1.items_studied_total < 18);
+        assert!(s1.wrote_final_checkpoint);
+
+        // Phase 2: reload session without passing any jobs and finish via persisted queue & cursors.
+        let (mem2, fl2) = crate::session::load_live_session(&session_dir)
+            .expect("reload")
+            .expect("session exists");
+        let cfg_ws2 = WorkspaceConfig {
+            num_slots: 4,
+            dim,
+            memory_decay: 0.05,
+        };
+        let model2 = WorkspaceModel::new(&cfg_ws2, &device);
+        let mut eng2 = CognitiveEngine::new(model2, mem2, cfg_ws2, device)
+            .with_frame_learner(fl2)
+            .with_sleep_config(SleepConfig {
+                idle_trigger_streak: 6,
+                sleep_interval_ticks: 6,
+                ..Default::default()
+            });
+        crate::session::load_session_neural_state_into_engine(&mut eng2, &session_dir)
+            .expect("restore neural state");
+
+        let mut cfg2 = DaemonConfig::for_paths(session_dir.clone(), sock_path.clone());
+        cfg2.checkpoint_dir = Some(ckpt_dir);
+        cfg2.tick_hz = 40.0;
+        cfg2.study_block_items = 2;
+        cfg2.sleep_every_study_items = 6;
+        cfg2.sleep_ticks = 6;
+        cfg2.metrics_every_study_items = 2;
+        cfg2.inter_item_yield_ms = 0;
+        cfg2.exit_when_queue_empty = true;
+        cfg2.modality_dropout_prob = 0.35;
+        cfg2.interleave_jobs = true;
+
+        let daemon2 = NoemaDaemon::start(eng2, cfg2, Vec::new()).expect("start phase 2");
+        let s2 = daemon2.wait_until_stopped().expect("phase 2 stop");
+        assert_eq!(s2.completed_jobs, 6);
+        assert_eq!(s2.pending_jobs, 0);
+        // 5 * 3 + 3 (from 3-paragraph tech_docs) = 18 exact total items with zero duplicates.
+        assert_eq!(s2.items_studied_total, 18);
+        assert!(s2.modality_counts.get("text").copied().unwrap_or(0) >= 12);
+        assert_eq!(s2.modality_counts.get("vision").copied(), Some(3));
+        assert_eq!(s2.modality_counts.get("audio").copied(), Some(3));
+        assert!(s2.modality_dropout_applied >= 1);
+        assert_eq!(s2.retention_rollbacks, 0);
+
+        let metrics = read_metrics_history(&session_dir, 64).expect("metrics history");
+        assert!(!metrics.is_empty());
+        assert_eq!(
+            metrics.last().map(|m| m.items_studied_total),
+            Some(18)
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

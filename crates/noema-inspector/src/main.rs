@@ -23,14 +23,14 @@ use noema_grounding::{DEFAULT_INTERACTIVE_CONCEPTS, load_or_hydrate_cached_memor
 use noema_memory::seed_english_lexicon;
 use noema_workspace::{
     ActiveInferenceMotorController, ActiveInferencePolicy, AudioInputPipeline,
-    AudioSpectrogramPipeline, CognitiveEngine, CognitiveRuntime, HostAdapterCache,
-    HostSpeechDecoderCache, InputPipeline, IpcClient, IpcSubscription, LanguageOutputPipeline,
-    MotorActuatorOutputPipeline, MotorDecision, NeuralPerceptualEncoders, PolicyConfig,
-    RgbImageFrame, RimConfig,
-    RimSpecialistBank, RuntimeConfig, RuntimeHandle, RuntimeLoopStats, SensorInputPipeline,
-    SensorTelemetryPipeline, SimWorld2D, SyntacticFrameLearner, VisionFileOrFramePipeline,
-    WorkspaceConfig, WorkspaceError, WorkspaceModel, extract_vision_descriptor_96,
-    load_live_session, load_session_neural_state_into_engine, project_perceptual_base,
+    AudioSpectrogramPipeline, CognitiveEngine, CognitiveRuntime, ConceptInspection,
+    DaemonMetricSample, DaemonStatus, HostAdapterCache, HostSpeechDecoderCache, InputPipeline,
+    IpcClient, IpcSubscription, LanguageOutputPipeline, MotorActuatorOutputPipeline, MotorDecision,
+    NeuralPerceptualEncoders, PolicyConfig, RgbImageFrame, RimConfig, RimSpecialistBank,
+    RuntimeConfig, RuntimeHandle, RuntimeLoopStats, SensorInputPipeline, SensorTelemetryPipeline,
+    SimWorld2D, SyntacticFrameLearner, VisionFileOrFramePipeline, WorkspaceConfig, WorkspaceError,
+    WorkspaceModel, extract_vision_descriptor_96, load_live_session,
+    load_session_neural_state_into_engine, project_perceptual_base, read_metrics_history,
 };
 
 const HISTORY_CAPACITY: usize = 80;
@@ -48,6 +48,7 @@ struct EpochLogEntry {
 enum CenterView {
     EegGraph,
     EmbodiedBody,
+    CurriculumDashboard,
 }
 
 enum InspectorBackend {
@@ -179,6 +180,31 @@ impl InspectorBackend {
             Self::Remote(client) => client.stats(),
         }
     }
+
+    fn inspect_word(&self, word: &str) -> Result<Option<ConceptInspection>, WorkspaceError> {
+        match self {
+            Self::Local { handle, .. } => handle.inspect_word(word),
+            Self::Remote(client) => client.inspect_word(word),
+        }
+    }
+
+    fn daemon_status(&self) -> Result<Option<DaemonStatus>, WorkspaceError> {
+        match self {
+            Self::Local { .. } => Ok(None),
+            Self::Remote(client) => client.status().map(Some),
+        }
+    }
+
+    fn read_metrics_history(
+        &self,
+        session_dir: &Path,
+        max_samples: usize,
+    ) -> Result<Vec<DaemonMetricSample>, WorkspaceError> {
+        match self {
+            Self::Local { .. } => read_metrics_history(session_dir, max_samples),
+            Self::Remote(client) => client.read_metrics_history(max_samples),
+        }
+    }
 }
 
 enum InspectorStreams {
@@ -256,6 +282,12 @@ struct InspectorApp {
     last_step_ms: f64,
     status_banner: String,
     dirty: bool,
+    metrics_history: Vec<DaemonMetricSample>,
+    latest_daemon_status: Option<DaemonStatus>,
+    last_metrics_refresh: Instant,
+    topic_probe_input: String,
+    topic_probe_result: Option<ConceptInspection>,
+    topic_probe_status: String,
 }
 
 impl InspectorApp {
@@ -346,6 +378,12 @@ impl InspectorApp {
             body_goal_name: "Explore (curious)".to_string(),
             body_tick_count: 0,
             dirty: false,
+            metrics_history: Vec::new(),
+            latest_daemon_status: None,
+            last_metrics_refresh: Instant::now() - Duration::from_secs(5),
+            topic_probe_input: "forest".to_string(),
+            topic_probe_result: None,
+            topic_probe_status: String::new(),
         })
     }
 
@@ -420,6 +458,12 @@ impl InspectorApp {
             body_goal_name: "Explore (curious)".to_string(),
             body_tick_count: 0,
             dirty: false,
+            metrics_history: Vec::new(),
+            latest_daemon_status: Some(status),
+            last_metrics_refresh: Instant::now() - Duration::from_secs(5),
+            topic_probe_input: "forest".to_string(),
+            topic_probe_result: None,
+            topic_probe_status: String::new(),
         })
     }
 
@@ -1487,6 +1531,246 @@ impl InspectorApp {
             }
         }
     }
+
+    fn refresh_curriculum_metrics(&mut self) {
+        if let Ok(samples) = self.handle.read_metrics_history(&self.session_dir, 96) {
+            self.metrics_history = samples;
+        }
+        if let Ok(st) = self.handle.daemon_status() {
+            if st.is_some() {
+                self.latest_daemon_status = st;
+            }
+        }
+        self.last_metrics_refresh = Instant::now();
+    }
+
+    fn draw_curriculum_dashboard_tab(&mut self, ui: &mut egui::Ui) {
+        if self.last_metrics_refresh.elapsed() >= Duration::from_secs(2) {
+            self.refresh_curriculum_metrics();
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Longitudinal Multimodal Curriculum & Retention");
+            if ui.button("Refresh Metrics").clicked() {
+                self.refresh_curriculum_metrics();
+            }
+            ui.small(format!(
+                "metrics_samples={} | session={}",
+                self.metrics_history.len(),
+                self.session_dir.display()
+            ));
+        });
+
+        let latest_m = self.metrics_history.last().cloned();
+        if let Some(ref ds) = self.latest_daemon_status {
+            ui.label(format!(
+                "Daemon: epoch={} | sleeps={} | active_job={} | pending={} completed={} | studied={} (text={}, vision={}, audio={}, dropout={}) | adapter_updates={} | RSS={:.1}MiB VRAM={:.2}MiB",
+                ds.engine.epoch,
+                ds.engine.sleep_cycles,
+                ds.active_job.as_deref().unwrap_or("idle"),
+                ds.pending_jobs,
+                ds.completed_jobs,
+                ds.items_studied_total,
+                ds.modality_counts.get("text").copied().unwrap_or(0),
+                ds.modality_counts.get("vision").copied().unwrap_or(0),
+                ds.modality_counts.get("audio").copied().unwrap_or(0),
+                ds.modality_dropout_applied,
+                ds.engine.perceptual_adapter_updates,
+                ds.rss_mib,
+                ds.engine.vram_mib
+            ));
+        } else if let Some(ref m) = latest_m {
+            ui.label(format!(
+                "Session Metrics: epoch={} | sleeps={} | active_job={} | studied={} (text={}, vision={}, audio={}, dropout={}) | adapters={} | RSS={:.1}MiB VRAM={:.2}MiB",
+                m.epoch,
+                m.sleep_cycles,
+                m.active_job.as_deref().unwrap_or("none"),
+                m.items_studied_total,
+                m.modality_counts.get("text").copied().unwrap_or(0),
+                m.modality_counts.get("vision").copied().unwrap_or(0),
+                m.modality_counts.get("audio").copied().unwrap_or(0),
+                m.modality_dropout_applied,
+                m.perceptual_adapter_updates,
+                m.rss_mib,
+                m.vram_mib
+            ));
+        } else {
+            ui.weak("No `metrics.jsonl` samples recorded in this session yet (run `noema daemon --curriculum` or attach to a running daemon).");
+        }
+
+        let ret_map = self
+            .latest_daemon_status
+            .as_ref()
+            .map(|s| s.engine.domain_retentions.clone())
+            .or_else(|| latest_m.as_ref().map(|m| m.domain_retentions.clone()))
+            .unwrap_or_default();
+        let rollbacks = self
+            .latest_daemon_status
+            .as_ref()
+            .map(|s| s.engine.retention_rollbacks)
+            .or_else(|| latest_m.as_ref().map(|m| m.retention_rollbacks))
+            .or_else(|| self.latest_eeg.as_ref().map(|p| p.thought.memory_stats.retention_rollbacks))
+            .unwrap_or(0);
+
+        ui.separator();
+        ui.columns(2, |cols| {
+            let left = &mut cols[0];
+            left.strong("Longitudinal Curves (metrics.jsonl)");
+            if self.metrics_history.len() >= 2 {
+                let concepts: Vec<f32> = self
+                    .metrics_history
+                    .iter()
+                    .map(|m| m.concepts as f32)
+                    .collect();
+                let merged: Vec<f32> = self
+                    .metrics_history
+                    .iter()
+                    .map(|m| m.merged as f32)
+                    .collect();
+                let quarantined: Vec<f32> = self
+                    .metrics_history
+                    .iter()
+                    .map(|m| m.quarantined as f32)
+                    .collect();
+                let worst_ret: Vec<f32> = self
+                    .metrics_history
+                    .iter()
+                    .map(|m| m.worst_domain_retention.unwrap_or(1.0))
+                    .collect();
+                draw_sparkline(
+                    left,
+                    "Concept Growth",
+                    &concepts,
+                    egui::Color32::from_rgb(95, 195, 255),
+                );
+                draw_sparkline(
+                    left,
+                    "Cross-Modal Unifications (merged)",
+                    &merged,
+                    egui::Color32::from_rgb(130, 230, 155),
+                );
+                draw_sparkline(
+                    left,
+                    "Quarantine Pool (swept noise)",
+                    &quarantined,
+                    egui::Color32::from_rgb(245, 175, 85),
+                );
+                draw_sparkline(
+                    left,
+                    "Worst Per-Domain Retention (floor 0.75)",
+                    &worst_ret,
+                    egui::Color32::from_rgb(220, 145, 255),
+                );
+            } else {
+                left.weak("Waiting for >= 2 longitudinal metric samples...");
+            }
+
+            let right = &mut cols[1];
+            right.strong("Per-Domain Retention Floors (min 0.75)");
+            right.small(format!("Automated Sleep Rollbacks: {rollbacks}"));
+
+            for dom in ["text", "vision", "audio", "emergent"] {
+                if let Some(&val) = ret_map.get(dom) {
+                    let ok = val >= 0.75;
+                    let fill = if ok {
+                        egui::Color32::from_rgb(90, 200, 130)
+                    } else {
+                        egui::Color32::from_rgb(235, 95, 90)
+                    };
+                    right.horizontal(|ui| {
+                        ui.label(format!("{dom:<9}"));
+                        ui.add(
+                            egui::ProgressBar::new(val.clamp(0.0, 1.0))
+                                .fill(fill)
+                                .text(format!("{:.1}%", val * 100.0)),
+                        );
+                    });
+                } else {
+                    right.small(format!("{dom:<9}: awaiting domain anchors"));
+                }
+            }
+
+            right.add_space(10.0);
+            right.separator();
+            right.strong("Live Topic Probe & Conceptual Query");
+            right.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.topic_probe_input)
+                        .desired_width(170.0)
+                        .hint_text("word or C-id (e.g. 'forest', 'dog')"),
+                );
+                if ui.button("Probe Concept").clicked() {
+                    let q = self.topic_probe_input.trim().to_string();
+                    if !q.is_empty() {
+                        match self.handle.inspect_word(&q) {
+                            Ok(Some(info)) => {
+                                self.topic_probe_status =
+                                    format!("Resolved '{}' -> {}", q, info.concept_id);
+                                self.topic_probe_result = Some(info);
+                            }
+                            Ok(None) => {
+                                self.topic_probe_status = format!("No concept matching '{q}'.");
+                                self.topic_probe_result = None;
+                            }
+                            Err(e) => {
+                                self.topic_probe_status = format!("Probe error: {e}");
+                            }
+                        }
+                    }
+                }
+                if ui.button("Ask Live Question").clicked() {
+                    let q = self.topic_probe_input.trim().to_string();
+                    if !q.is_empty() {
+                        let utt = if q.contains(' ') || q.ends_with('?') {
+                            q
+                        } else {
+                            format!("what is {q}?")
+                        };
+                        let lang = self.preferred_lang.clone();
+                        self.step_input(SensoryInput::Utterance { lang, text: utt });
+                        self.topic_probe_status = "Sent live question to stream.".to_string();
+                    }
+                }
+            });
+            if !self.topic_probe_status.is_empty() {
+                right.small(&self.topic_probe_status);
+            }
+            if let Some(ref info) = self.topic_probe_result {
+                right.group(|ui| {
+                    ui.strong(format!(
+                        "{} '{}' [{} | {}] prov={} nameless={}",
+                        info.concept_id,
+                        info.label,
+                        info.category,
+                        info.pos,
+                        info.provisional,
+                        info.nameless
+                    ));
+                    if let Some(ref def) = info.definition {
+                        ui.small(format!("Def: {def}"));
+                    }
+                    if !info.relations.is_empty() {
+                        let rels: Vec<String> = info
+                            .relations
+                            .iter()
+                            .take(5)
+                            .map(|(rk, cid, lbl, w)| format!("{rk}->{lbl}({cid}:{w:.2})"))
+                            .collect();
+                        ui.small(format!("Relations: {}", rels.join(", ")));
+                    }
+                    if !info.neighbors.is_empty() {
+                        let nbrs: Vec<String> = info
+                            .neighbors
+                            .iter()
+                            .take(5)
+                            .map(|(cid, lbl, w)| format!("{lbl}({cid}:{w:.2})"))
+                            .collect();
+                        ui.small(format!("Neighbors: {}", nbrs.join(", ")));
+                    }
+                });
+            }
+        });
+    }
 }
 
 impl eframe::App for InspectorApp {
@@ -1961,11 +2245,19 @@ impl eframe::App for InspectorApp {
                     CenterView::EmbodiedBody,
                     "2D Embodied Body",
                 );
+                ui.selectable_value(
+                    &mut self.center_view,
+                    CenterView::CurriculumDashboard,
+                    "Curriculum & Retention",
+                );
             });
             ui.separator();
             match self.center_view {
                 CenterView::EmbodiedBody => {
                     self.draw_embodied_body_tab(ui);
+                }
+                CenterView::CurriculumDashboard => {
+                    self.draw_curriculum_dashboard_tab(ui);
                 }
                 CenterView::EegGraph => {
             ui.horizontal_wrapped(|ui| {
@@ -2388,6 +2680,18 @@ fn run_smoke_test(
         app.body_tick_count, body_pose.x, body_pose.y
     );
 
+    let probe = app
+        .handle
+        .inspect_word("forest")
+        .map_err(|e| format!("local inspect_word error: {e}"))?;
+    if probe.as_ref().is_none_or(|p| p.label.is_empty()) {
+        return Err("local smoke-test expected valid inspect_word('forest')".to_string());
+    }
+    let _local_metrics = app
+        .handle
+        .read_metrics_history(&app.session_dir, 32)
+        .map_err(|e| format!("local read_metrics_history error: {e}"))?;
+
     println!(
         "Inspector session persistence verified ({} concepts, {} emergent categories reloaded in {reload_ms:.1} ms, runtime ticks={} mean={:.2}ms).",
         reloaded.0.concept_count(),
@@ -2432,14 +2736,32 @@ fn run_smoke_test_attached(socket_path: &Path) -> Result<(), String> {
     if forest_cid.is_none() {
         return Err("attached smoke-test failed resolving 'forest'".to_string());
     }
+    let probe = app
+        .handle
+        .inspect_word("forest")
+        .map_err(|e| format!("attached inspect_word error: {e}"))?;
+    if probe.as_ref().is_none_or(|p| p.label.is_empty()) {
+        return Err("attached smoke-test expected valid inspect_word('forest')".to_string());
+    }
+    let metrics = app
+        .handle
+        .read_metrics_history(&app.session_dir, 32)
+        .map_err(|e| format!("attached read_metrics_history error: {e}"))?;
+    let ds = app
+        .handle
+        .daemon_status()
+        .map_err(|e| format!("attached daemon_status error: {e}"))?
+        .ok_or_else(|| "attached smoke-test expected Some(DaemonStatus)".to_string())?;
     let stats = app
         .handle
         .stats()
         .map_err(|e| format!("attached stats error: {e}"))?;
     println!(
-        "Attached Inspector smoke-test passed: daemon epoch={} | concepts_history={} | mean_step={:.2}ms | forest={:?}",
+        "Attached Inspector smoke-test passed: daemon epoch={} | concepts_history={} | metrics_samples={} | studied={} | mean_step={:.2}ms | forest={:?}",
         stats.epoch,
         app.history.len(),
+        metrics.len(),
+        ds.items_studied_total,
         stats.mean_step_ms,
         forest_cid
     );

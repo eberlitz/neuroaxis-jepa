@@ -17,7 +17,10 @@ use noema_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::daemon::{DaemonSharedState, DaemonStatus, StudyJobSpec, build_daemon_status};
+use crate::daemon::{
+    DaemonMetricSample, DaemonSharedState, DaemonStatus, StudyJobSpec, build_daemon_status,
+    read_metrics_history,
+};
 use crate::engine::CognitiveEngine;
 use crate::model::WorkspaceError;
 use crate::output_pipeline::{
@@ -85,6 +88,9 @@ pub enum IpcRequest {
     SaveCheckpoint,
     GetStats,
     GetStatus,
+    ReadMetricsHistory {
+        max_samples: usize,
+    },
     EnqueueStudyJob {
         job: StudyJobSpec,
     },
@@ -107,6 +113,7 @@ pub enum IpcResponse {
     CheckpointSaved { message: String },
     LoopStats(RuntimeLoopStats),
     Status(Box<DaemonStatus>),
+    MetricsHistory(Vec<DaemonMetricSample>),
     JobEnqueued { job_id: String, queue_len: usize },
     Error { message: String },
 }
@@ -596,6 +603,23 @@ fn handle_rpc_request(
                 message: e.to_string(),
             },
         },
+        IpcRequest::ReadMetricsHistory { max_samples } => {
+            let session_dir = shared
+                .lock()
+                .map(|g| g.cfg.session_dir.clone())
+                .ok();
+            match session_dir {
+                Some(dir) => match read_metrics_history(&dir, max_samples) {
+                    Ok(samples) => IpcResponse::MetricsHistory(samples),
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
+                None => IpcResponse::Error {
+                    message: "daemon shared state lock poisoned".to_string(),
+                },
+            }
+        }
         IpcRequest::EnqueueStudyJob { job } => match shared.lock() {
             Ok(mut g) => {
                 let job_id = job.job_id.clone();
@@ -970,6 +994,18 @@ impl IpcClient {
             IpcResponse::Status(st) => Ok(*st),
             other => Err(WorkspaceError::Store(format!(
                 "unexpected status reply: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn read_metrics_history(
+        &self,
+        max_samples: usize,
+    ) -> Result<Vec<DaemonMetricSample>, WorkspaceError> {
+        match self.request(&IpcRequest::ReadMetricsHistory { max_samples })? {
+            IpcResponse::MetricsHistory(samples) => Ok(samples),
+            other => Err(WorkspaceError::Store(format!(
+                "unexpected read_metrics_history reply: {other:?}"
             ))),
         }
     }

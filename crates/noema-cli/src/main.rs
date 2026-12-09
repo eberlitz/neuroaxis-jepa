@@ -22,6 +22,7 @@ use noema_grounding::{
     build_image_batch, encode_raw_glosses_matrix, evaluate_grounding, hydrate_grounded_memory,
     load_or_hydrate_cached_memory, top_k_cosine, train_grounding,
 };
+use noema_ingest::curriculum::{discover_curriculum_sources, read_tech_docs_chunk};
 use noema_ingest::{Cifar100Dataset, Cifar100Split, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
 use noema_memory::{WalConfig, seed_english_lexicon};
 use noema_workspace::{
@@ -44,11 +45,12 @@ use noema_workspace::{
     evaluate_bilingual_transfer, evaluate_persistence_probe, evaluate_speech_decoder,
     evaluate_vision_encoder, evaluate_world_model, evaluate_zero_shot_generalization,
     load_live_session, load_session_neural_state_into_engine, motor_packet_from_decision,
-    normalize_discourse_text, normalize_utterance_for_engine, rgb_frame_from_packet,
-    run_portuguese_curriculum, run_soak_campaign, save_live_session, segment_clauses,
-    sensor_packet_from_observation, train_active_inference_policy, train_audio_encoder,
-    train_jepa_bptt, train_jepa_steps, train_rim_specialists, train_speech_decoder,
-    train_vision_encoder, write_wav_pcm16, zero_shot_unseen_test_frames,
+    normalize_discourse_text, normalize_utterance_for_engine, read_metrics_history,
+    rgb_frame_from_packet, run_portuguese_curriculum, run_soak_campaign, save_live_session,
+    segment_clauses, sensor_packet_from_observation, study_jobs_from_curriculum,
+    train_active_inference_policy, train_audio_encoder, train_jepa_bptt, train_jepa_steps,
+    train_rim_specialists, train_speech_decoder, train_vision_encoder, write_wav_pcm16,
+    zero_shot_unseen_test_frames,
 };
 
 fn main() -> ExitCode {
@@ -79,6 +81,7 @@ fn main() -> ExitCode {
         "body-bridge" => run_body_bridge(&args[2..]),
         "daemon" => run_daemon(&args[2..]),
         "daemon-demo" => run_daemon_demo(&args[2..]),
+        "curriculum-demo" => run_curriculum_demo(&args[2..]),
         "soak-test" => run_soak_test(&args[2..]),
         "bench-vram" => run_bench_vram(&args[2..]),
         "help" | "--help" | "-h" => {
@@ -112,8 +115,9 @@ fn print_usage() {
     println!("  noema train-encoders [--vision-epochs N] [--audio-epochs M] [--max-coco K] Train {DEFAULT_CONCEPT_DIM}d neural Vision+Audio encoders");
     println!("  noema encoders-demo                                Evaluate & probe {DEFAULT_CONCEPT_DIM}d neural Vision+Audio vs handcrafted baselines");
     println!("  noema chat [--lang en|pt] [--concepts M] [--session DIR] [--starter] [--attach SOCK] Interactive REPL / daemon attach");
-    println!("  noema daemon [--session DIR] [--socket PATH] [--hz F] [--study-file PATH[:lang]] ... Always-on study+sleep service");
+    println!("  noema daemon [--session DIR] [--socket PATH] [--hz F] [--curriculum] ... Always-on multimodal service");
     println!("  noema daemon-demo [--concepts M]               Verify GPU daemon, IPC attach/detach, cursor resume & domain gate");
+    println!("  noema curriculum-demo [--items-per-source N] [--concepts M] Run M19 interleaved EN+PT+Stories+Docs+COCO+ESC50 curriculum");
     println!("  noema grounded-demo                            Run 5-act 256d demo with real WordNet + sleep");
     println!("  noema neurogenesis-demo                        Run sleep RIM specialist neurogenesis & pruning showcase");
     println!("  noema plasticity-demo                          Run lifelong sleep JEPA+policy mixed-replay consolidation demo");
@@ -5499,6 +5503,15 @@ fn split_media_spec(raw: &str) -> (PathBuf, Option<String>) {
     (PathBuf::from(raw), None)
 }
 
+fn default_repo_docs_dir() -> Option<PathBuf> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|root| root.join("docs"))
+        .filter(|d| d.is_dir())
+}
+
 fn run_daemon(args: &[String]) -> Result<(), String> {
     let data_root = default_data_root();
     let session_dir = parse_string_flag(args, "--session")?
@@ -5511,6 +5524,18 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
     let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
     let starter = args.iter().any(|a| a == "--starter");
     let sleep_every = parse_usize_flag(args, "--sleep-every", 24)? as u64;
+    let block_items = parse_usize_flag(args, "--block-items", 6)?;
+    let modality_dropout = parse_f32_flag(args, "--modality-dropout", 0.25)?;
+    let no_interleave = args.iter().any(|a| a == "--no-interleave");
+    let curriculum_dir_arg = parse_string_flag(args, "--curriculum-dir")?.map(PathBuf::from);
+    let enable_curriculum = args.iter().any(|a| a == "--curriculum") || curriculum_dir_arg.is_some();
+    let tech_docs_arg = parse_string_flag(args, "--tech-docs-dir")?.map(PathBuf::from);
+    let max_per_source = parse_string_flag(args, "--max-per-source")?
+        .map(|s| {
+            s.parse::<usize>()
+                .map_err(|e| format!("invalid integer for --max-per-source: {e}"))
+        })
+        .transpose()?;
     let max_epochs = parse_string_flag(args, "--max-epochs")?
         .map(|s| {
             s.parse::<u64>()
@@ -5520,6 +5545,21 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
     let exit_when_queue_empty = args.iter().any(|a| a == "--exit-when-idle");
 
     let mut initial_jobs = Vec::new();
+    let mut curriculum_sources = Vec::new();
+    if enable_curriculum {
+        let datasets_dir = curriculum_dir_arg
+            .unwrap_or_else(|| data_root.join("cache").join("datasets"));
+        let docs_dir = tech_docs_arg.or_else(default_repo_docs_dir);
+        curriculum_sources =
+            discover_curriculum_sources(&datasets_dir, docs_dir.as_deref(), max_per_source);
+        if curriculum_sources.is_empty() {
+            return Err(format!(
+                "no curriculum datasets found under '{}'",
+                datasets_dir.display()
+            ));
+        }
+        initial_jobs.extend(study_jobs_from_curriculum(curriculum_sources.clone()));
+    }
     for spec in parse_multi_string_flag(args, "--study-file")? {
         let (path, lang) = split_study_file_spec(&spec);
         let id = format!("text:{}:{:08x}", lang.as_str(), stable_hash(path.to_string_lossy().as_bytes()) as u32);
@@ -5566,16 +5606,28 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
     let has_aud_enc = ckpt_dir.join(ckpt_name("audio_encoder", dim)).is_file();
     let mut cfg = DaemonConfig::for_paths(session_dir.clone(), socket_path.clone());
     cfg.tick_hz = tick_hz;
+    cfg.study_block_items = block_items;
     cfg.sleep_every_study_items = sleep_every;
     cfg.max_epochs = max_epochs;
     cfg.exit_when_queue_empty = exit_when_queue_empty;
     cfg.checkpoint_dir = Some(ckpt_dir);
+    cfg.interleave_jobs = !no_interleave;
+    cfg.modality_dropout_prob = modality_dropout;
 
     println!(
-        "Starting `noema daemon` (resumed={resumed}, concepts={}, dim={dim}, tick_hz={:.1}, neural_encoders=[vision:{has_vis_enc}, audio:{has_aud_enc}])",
+        "Starting `noema daemon` (resumed={resumed}, concepts={}, dim={dim}, tick_hz={:.1}, neural_encoders=[vision:{has_vis_enc}, audio:{has_aud_enc}], interleave={}, dropout={:.2})",
         engine.memory().concept_count(),
-        cfg.tick_hz
+        cfg.tick_hz,
+        cfg.interleave_jobs,
+        cfg.modality_dropout_prob
     );
+    if !curriculum_sources.is_empty() {
+        let names: Vec<String> = curriculum_sources
+            .iter()
+            .map(|s| format!("{}({})", s.source_id, s.modality))
+            .collect();
+        println!("  curriculum streams ({}): {}", names.len(), names.join(", "));
+    }
     println!("  session dir: {}", session_dir.display());
     println!("  IPC socket:  {}", socket_path.display());
     println!("  metrics log: {}", session_dir.join("metrics.jsonl").display());
@@ -5605,6 +5657,210 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
         summary.worst_domain_retention,
         summary.wrote_final_checkpoint
     );
+    Ok(())
+}
+
+fn run_curriculum_demo(args: &[String]) -> Result<(), String> {
+    let items_per_source = parse_usize_flag(args, "--items-per-source", 10)?.max(4);
+    let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
+    let starter = args.iter().any(|a| a == "--starter");
+    let data_root = default_data_root();
+    let datasets_dir = data_root.join("cache").join("datasets");
+    let ckpt_dir = data_root.join("checkpoints");
+    let arch_doc = default_repo_docs_dir()
+        .map(|d| d.join("ARCHITECTURE.md"))
+        .ok_or_else(|| "unable to locate docs/ARCHITECTURE.md".to_string())?;
+
+    let specs = discover_curriculum_sources(&datasets_dir, Some(&arch_doc), Some(items_per_source));
+    if specs.len() < 6 {
+        return Err(format!(
+            "curriculum-demo requires all 6 datasets under '{}' (found {})",
+            datasets_dir.display(),
+            specs.len()
+        ));
+    }
+    let tech_items = read_tech_docs_chunk(&arch_doc, &LanguageTag::en(), 0, items_per_source)
+        .map_err(|e| format!("failed counting tech docs items: {e}"))?
+        .items
+        .len();
+    let expected_total = (5 * items_per_source + tech_items) as u64;
+
+    let root = std::env::temp_dir().join(format!("noema_curriculum_demo_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let session_dir = root.join("session");
+    let sock_path = root.join("noema.sock");
+    fs::create_dir_all(&session_dir).map_err(|e| format!("mkdir error: {e}"))?;
+
+    let (device1, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let t_boot = Instant::now();
+    let (engine1, _) = load_engine_for_session(&session_dir, starter, max_concepts, device1)?;
+    let concepts_before = engine1.memory().concept_count();
+    let merged_before = engine1.memory().merged_alias_count();
+    save_live_session(&engine1, &session_dir).map_err(|e| format!("seed save error: {e}"))?;
+
+    let jobs = study_jobs_from_curriculum(specs.clone());
+    let mut cfg1 = DaemonConfig::for_paths(session_dir.clone(), sock_path.clone());
+    cfg1.checkpoint_dir = Some(ckpt_dir.clone());
+    cfg1.tick_hz = 20.0;
+    cfg1.study_block_items = 4;
+    cfg1.sleep_every_study_items = 16;
+    cfg1.sleep_ticks = 12;
+    cfg1.metrics_every_study_items = 4;
+    cfg1.inter_item_yield_ms = 2;
+    cfg1.interleave_jobs = true;
+    cfg1.modality_dropout_prob = 0.25;
+
+    let daemon1 = NoemaDaemon::start(engine1, cfg1, jobs)
+        .map_err(|e| format!("curriculum phase 1 start failed: {e}"))?;
+
+    // Live IPC client attaches mid-curriculum, interacts, inspects a concept, then shuts down cleanly.
+    let (live_qa_answer, live_probe_label, phase1_live_metrics) = {
+        let client = IpcClient::connect(&sock_path).map_err(|e| format!("IPC connect failed: {e}"))?;
+        let dl = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < dl {
+            let st = client.status().map_err(|e| format!("IPC status error: {e}"))?;
+            if st.items_studied_total >= (items_per_source.min(6) as u64) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let qa_thought = client
+            .step_and_wait(SensoryInput::Utterance {
+                lang: LanguageTag::en(),
+                text: "what is forest?".to_string(),
+            })
+            .map_err(|e| format!("IPC live Q&A failed: {e}"))?;
+        let qa_ans = extract_response(&qa_thought.telemetry);
+        let probe = client
+            .inspect_word("forest")
+            .map_err(|e| format!("IPC inspect_word failed: {e}"))?
+            .ok_or_else(|| "expected inspect_word('forest') to resolve".to_string())?;
+        let hist = client
+            .read_metrics_history(64)
+            .map_err(|e| format!("IPC read_metrics_history failed: {e}"))?;
+        client
+            .shutdown_daemon()
+            .map_err(|e| format!("IPC shutdown_daemon failed: {e}"))?;
+        (qa_ans, format!("{} '{}'", probe.concept_id, probe.label), hist.len())
+    };
+
+    let s1 = daemon1
+        .wait_until_stopped()
+        .map_err(|e| format!("curriculum phase 1 stop failed: {e}"))?;
+    if s1.items_studied_total == 0 || s1.items_studied_total >= expected_total {
+        let _ = fs::remove_dir_all(&root);
+        return Err(format!(
+            "expected phase 1 mid-curriculum pause before {expected_total}, got items={}",
+            s1.items_studied_total
+        ));
+    }
+
+    // Phase B: reload WAL session without re-passing jobs -> must resume from persisted cursors & complete.
+    let (device2, _) = init_strix_halo_gpu()?;
+    let (engine2, resumed2) = load_engine_for_session(&session_dir, starter, max_concepts, device2)?;
+    if !resumed2 {
+        let _ = fs::remove_dir_all(&root);
+        return Err("expected Phase B to resume saved WAL session".to_string());
+    }
+
+    let mut cfg2 = DaemonConfig::for_paths(session_dir.clone(), sock_path);
+    cfg2.checkpoint_dir = Some(ckpt_dir);
+    cfg2.tick_hz = 20.0;
+    cfg2.study_block_items = 4;
+    cfg2.sleep_every_study_items = 16;
+    cfg2.sleep_ticks = 12;
+    cfg2.metrics_every_study_items = 4;
+    cfg2.inter_item_yield_ms = 2;
+    cfg2.exit_when_queue_empty = true;
+    cfg2.interleave_jobs = true;
+    cfg2.modality_dropout_prob = 0.25;
+
+    let daemon2 = NoemaDaemon::start(engine2, cfg2, Vec::new())
+        .map_err(|e| format!("curriculum phase 2 start failed: {e}"))?;
+    let s2 = daemon2
+        .wait_until_stopped()
+        .map_err(|e| format!("curriculum phase 2 stop failed: {e}"))?;
+
+    let metrics = read_metrics_history(&session_dir, 512)
+        .map_err(|e| format!("read_metrics_history failed: {e}"))?;
+    let last_m = metrics.last().cloned();
+    let _ = fs::remove_dir_all(&root);
+
+    let text_n = s2.modality_counts.get("text").copied().unwrap_or(0);
+    let vis_n = s2.modality_counts.get("vision").copied().unwrap_or(0);
+    let aud_n = s2.modality_counts.get("audio").copied().unwrap_or(0);
+    let worst_ret = s2.worst_domain_retention.unwrap_or(1.0);
+
+    if s2.completed_jobs != specs.len() || s2.pending_jobs != 0 || s2.items_studied_total != expected_total {
+        return Err(format!(
+            "curriculum resume count mismatch: completed={}/{} pending={} items={}/{}",
+            s2.completed_jobs,
+            specs.len(),
+            s2.pending_jobs,
+            s2.items_studied_total,
+            expected_total
+        ));
+    }
+    if text_n == 0 || vis_n != items_per_source as u64 || aud_n != items_per_source as u64 {
+        return Err(format!(
+            "incomplete modality mix: text={text_n} vision={vis_n} audio={aud_n}"
+        ));
+    }
+    if s2.retention_rollbacks != 0 || worst_ret < 0.75 {
+        return Err(format!(
+            "retention safety gate degraded: rollbacks={} worst={:?}:{worst_ret:.3}",
+            s2.retention_rollbacks, s2.worst_domain
+        ));
+    }
+
+    println!("\n=== Milestone 19 Continuous Multimodal Curriculum Summary ===");
+    println!(
+        "2-phase interleaved study finished in {:.2}s | streams={} (SimpleWiki EN, COCO val2017, PtWiki PT, ESC-50 Audio, TinyStories, ARCHITECTURE.md)",
+        t_boot.elapsed().as_secs_f64(),
+        specs.len()
+    );
+    println!(
+        "  Phase A checkpoint: items={}/{} (sleeps={}) | Live IPC: probe=[{}] qa=\"{}\" hist_samples={}",
+        s1.items_studied_total,
+        expected_total,
+        s1.sleep_cycles,
+        live_probe_label,
+        live_qa_answer,
+        phase1_live_metrics
+    );
+    println!(
+        "  Phase B resume:     items={}/{} (completed={}, pending=0, sleeps={}, epochs={})",
+        s2.items_studied_total, expected_total, s2.completed_jobs, s2.sleep_cycles, s2.final_epoch
+    );
+    println!(
+        "  Modalities:         text={} vision={} audio={} | paired_dropout_applied={}",
+        text_n, vis_n, aud_n, s2.modality_dropout_applied
+    );
+    if let Some(m) = last_m {
+        println!(
+            "  Mind growth:        concepts {} -> {} (+{}) | merged {} -> {} | quarantined={} | adapter_updates={}",
+            concepts_before,
+            m.concepts,
+            m.concepts.saturating_sub(concepts_before),
+            merged_before,
+            m.merged,
+            m.quarantined,
+            m.perceptual_adapter_updates
+        );
+        println!(
+            "  Safety & perf:      rollbacks={} | domains={:?} (worst={:?}:{:.3}) | steady_step={:.2}ms | rss={:.1}MiB | vram={:.2}MiB | metrics_rows={}",
+            s2.retention_rollbacks,
+            m.domain_retentions,
+            s2.worst_domain,
+            worst_ret,
+            m.steady_step_ms,
+            m.rss_mib,
+            m.vram_mib,
+            metrics.len()
+        );
+    }
+
     Ok(())
 }
 
