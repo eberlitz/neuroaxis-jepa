@@ -86,7 +86,66 @@ pub fn generate_conceptual_response(
     let active_ids: Vec<ConceptId> = active.iter().map(|(id, _, _)| *id).collect();
     let is_pt = lang.as_str() == "pt";
 
-    // 1. Verbalize newly induced zero-shot concepts.
+    // 0. Verbalize emergent categories materialized during offline sleep.
+    if let Some(CognitiveAction::MaterializeCategory {
+        name,
+        member_count,
+        ..
+    }) = epoch_actions
+        .iter()
+        .find(|a| matches!(a, CognitiveAction::MaterializeCategory { .. }))
+    {
+        if is_pt {
+            return format!(
+                "sono materializou nova categoria '{}' ({} conceitos).",
+                clean_label(name),
+                member_count
+            );
+        } else {
+            return format!(
+                "sleep materialized new category '{}' ({} concepts).",
+                clean_label(name),
+                member_count
+            );
+        }
+    }
+
+    // 0b. Verbalize natural-language definitional relations (`"X is a Y"` / `"X é um Y"`).
+    if let Some(CognitiveAction::LearnRelation {
+        subject,
+        subject_surface,
+        target,
+        target_surface,
+        ..
+    }) = epoch_actions
+        .iter()
+        .find(|a| matches!(a, CognitiveAction::LearnRelation { .. }))
+    {
+        let subj_lbl = clean_label(&{
+            let l = memory.label_for(*subject, lang);
+            if l.starts_with('#') || l == format!("{subject}") {
+                subject_surface.clone()
+            } else {
+                l
+            }
+        });
+        let tgt_lbl = clean_label(&{
+            let l = memory.label_for(*target, lang);
+            if l.starts_with('#') || l == format!("{target}") {
+                target_surface.clone()
+            } else {
+                l
+            }
+        });
+        let tail = build_recall_tail(memory, lang, recalled, &[*subject, *target]);
+        if is_pt {
+            return format!("aprendi que '{}' é um(a) '{}'{}.", subj_lbl, tgt_lbl, tail);
+        } else {
+            return format!("learned that '{}' is a '{}'{}.", subj_lbl, tgt_lbl, tail);
+        }
+    }
+
+    // 1. Verbalize newly induced zero-shot / provisional / emergent concepts.
     if let Some(CognitiveAction::InduceConcept {
         surface,
         category,
@@ -126,6 +185,49 @@ pub fn generate_conceptual_response(
                 }
             });
         let tail = build_recall_tail(memory, lang, recalled, &excl);
+        let node = memory.concept(*assigned_id);
+        let is_provisional = node.map(|c| c.provisional).unwrap_or(false);
+        let emergent_name = node
+            .and_then(|c| c.emergent_category)
+            .and_then(|ec_id| memory.emergent_category(ec_id))
+            .map(|ec| clean_label(&ec.name));
+
+        if let Some(ec_name) = emergent_name {
+            if is_pt {
+                return format!(
+                    "aprendi novo '{}' '{}' ligado a {}{}.",
+                    ec_name,
+                    clean_label(surface),
+                    anchor_label,
+                    tail
+                );
+            } else {
+                return format!(
+                    "learned new '{}' concept '{}' linked to {}{}.",
+                    ec_name,
+                    clean_label(surface),
+                    anchor_label,
+                    tail
+                );
+            }
+        }
+        if is_provisional {
+            if is_pt {
+                return format!(
+                    "anotei conceito provisório '{}' ligado a {}{}.",
+                    clean_label(surface),
+                    anchor_label,
+                    tail
+                );
+            } else {
+                return format!(
+                    "noted provisional concept '{}' linked to {}{}.",
+                    clean_label(surface),
+                    anchor_label,
+                    tail
+                );
+            }
+        }
         if is_pt {
             return format!(
                 "aprendi novo {} '{}' ligado a {}{}.",

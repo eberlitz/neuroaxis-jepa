@@ -1,6 +1,6 @@
 # `noema` Roadmap — Construção em Marcos Concebíveis
 
-Este roadmap quebra a arquitetura do `noema` em **8 marcos independentes** (Milestones 0 a 7). Cada marco foi projetado para que você possa abrir `/home/eberlitz/projects/noema` em uma sessão com agentes de IA e delegar um marco completo com critérios objetivos de verificação.
+Este roadmap quebra a arquitetura do `noema` em **9 marcos independentes** (Milestones 0 a 8). Cada marco foi projetado para que você possa abrir `/home/eberlitz/projects/noema` em uma sessão com agentes de IA e delegar um marco completo com critérios objetivos de verificação.
 
 ---
 
@@ -71,7 +71,16 @@ Este roadmap quebra a arquitetura do `noema` em **8 marcos independentes** (Mile
 
 ---
 
-## Milestone 7 — Neurogênese & Poda Dinâmica de Especialistas no Sono
+## Milestone 7 — Conceitos Provisórios, Aprendizado Relacional Natural (`"X is a Y"`) & Categorias Emergentes no Sono *(Concluído)*
+- **Objetivo:** Superar a ontologia fechada de 4 categorias permitindo que o `noema` admita incerteza em vigília, aprenda definições relacionais em linguagem natural, atualize vetores na VRAM incrementalmente e materializa novas categorias durante o sono com generalização zero-shot.
+- **Entregas:**
+  1. Ontologia aberta em [`noema-core`](crates/noema-core/src/lib.rs) (`CategoryId`, `EmergentCategory`, `ConceptNode::{provisional, emergent_category}`, `CognitiveAction::{LearnRelation, MaterializeCategory}`) e memória relacional em [`noema-memory`](crates/noema-memory/src/lib.rs) (`ConceptRelation`, `SavedFrameContext`, `induce_provisional_concept`, `induce_emergent_concept`, `induce_anchor_noun`, `learn_definitional_relation`, `discover_emergent_categories`, persistência CBOR v2 compatível com v1).
+  2. Sincronização GPU in-place de linhas modificadas ([`VramMemoryIndex::sync_modified_rows`](crates/noema-workspace/src/vram_memory.rs)), extrator copular EN/PT `"X is a Y"` / `"X é um(a) Y"` (protegido contra pronomes como `"it is a quendel"` e contra poluição de frames de uso) e guarda epistêmica em `[MotionVerb] + <UNK> + [Determiner]` ([`specialists.rs`](crates/noema-workspace/src/specialists.rs)), além de expansão dinâmica para `4 + K` classes com replay contrastivo congelando as 4 classes base no [`SyntacticFrameLearner`](crates/noema-workspace/src/frame_learner.rs).
+  3. Inspector visual ([`noema-inspector`](crates/noema-inspector/src/main.rs)) e `noema chat` atualizados com cor distinta para `SpatialRelation`, anéis de destaque para nós Provisórios/`Emergent`, legenda viva, arestas contextuais fracas (`> 0.015`), relações `is-a` destacadas, *tooltip* interativo no hover e `/inspect <palavra>`: `43/43` testes passando, `0` avisos no `clippy`, `--smoke-test` materializando `Emergent("direction")` (`2,59 ms`/passo, `4.077` conceitos recarregados) e `bench-vram` mantendo **`3,918 ms`/época** @ **`100.069`** conceitos em VRAM.
+
+---
+
+## Milestone 8 — Neurogênese & Poda Dinâmica de Especialistas no Sono
 - **Objetivo:** Evoluir o `RimSpecialistBank` de um conjunto fixo de 4 células para um sistema capaz de criar novos especialistas automaticamente durante o sono quando acumular experiências surpreendentes não explicadas pelos módulos atuais, além de podar/fundir módulos redundantes.
 - **Tarefas:**
   1. Migrar `RimSpecialistBank` de array fixo (`[RimCell; 4]`) para um pool dinâmico (`Vec<RimCell>`) mantendo roteamento Top-$k$ em GPU e congelamento estrito dos especialistas inativos.

@@ -163,6 +163,34 @@ impl VramMemoryIndex {
         self.synced_concepts = total;
     }
 
+    /// Synchronizes only modified existing concept embeddings in place (`O(|dirty|)`),
+    /// avoiding full matrix rebuilds when definitional learning or sleep realigns vectors.
+    pub fn sync_modified_rows(&mut self, memory: &mut AssociativeMemory) {
+        let dirty = memory.take_dirty_embedding_rows();
+        if dirty.is_empty() || self.dim == 0 || self.synced_concepts == 0 {
+            return;
+        }
+        let mut mat = self
+            .concept_matrix
+            .take()
+            .unwrap_or_else(|| Tensor::<2>::zeros([self.capacity, self.dim], &self.device));
+        for row in dirty {
+            if row >= self.synced_concepts {
+                continue;
+            }
+            if let Some(emb) = memory.embedding_row(row) {
+                if emb.len() == self.dim {
+                    let row_t = Tensor::<2>::from_data(
+                        TensorData::new(emb.to_vec(), [1, self.dim]),
+                        &self.device,
+                    );
+                    mat = mat.slice_assign([row..row + 1, 0..self.dim], row_t);
+                }
+            }
+        }
+        self.concept_matrix = Some(mat);
+    }
+
     /// Writes a new L2-normalized episodic trace into the circular VRAM Hopfield buffer in place.
     pub fn push_episode(&mut self, vec: &[f32]) {
         if self.dim == 0

@@ -14,8 +14,8 @@ use burn::prelude::*;
 use burn::tensor::DeviceKind;
 use eframe::egui;
 use noema_core::{
-    CognitiveAction, ConceptId, DEFAULT_CONCEPT_DIM, EpochTelemetry, LanguageTag, PolicyActionKind,
-    SemanticCategory, SensoryInput,
+    CategoryId, CognitiveAction, ConceptId, DEFAULT_CONCEPT_DIM, EpochTelemetry, LanguageTag,
+    PolicyActionKind, SemanticCategory, SemanticRelationKind, SensoryInput,
 };
 use noema_grounding::{ConceptualGroundingModel, SelectedLexicon, hydrate_grounded_memory};
 use noema_ingest::{Cifar100Dataset, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
@@ -123,6 +123,20 @@ impl InspectorApp {
                 } => notes.push(format!(
                     "+Sleep(rep={replayed_episodes}, syn=+{synapses_strengthened})"
                 )),
+                CognitiveAction::LearnRelation {
+                    subject_surface,
+                    target_surface,
+                    revised_provisional,
+                    ..
+                } => notes.push(format!(
+                    "+Rel('{subject_surface}' IsA '{target_surface}'{})",
+                    if *revised_provisional { "*" } else { "" }
+                )),
+                CognitiveAction::MaterializeCategory {
+                    name,
+                    member_count,
+                    ..
+                } => notes.push(format!("+NewCat('{name}', n={member_count})")),
                 CognitiveAction::StoreEpisode { .. } => notes.push("+StoreEp".to_string()),
                 _ => {}
             }
@@ -216,8 +230,45 @@ fn category_color(cat: SemanticCategory) -> egui::Color32 {
         SemanticCategory::Action => egui::Color32::from_rgb(98, 212, 134),
         SemanticCategory::Property => egui::Color32::from_rgb(214, 122, 232),
         SemanticCategory::LivingBeing => egui::Color32::from_rgb(242, 108, 128),
-        SemanticCategory::SpatialRelation => egui::Color32::from_rgb(138, 214, 214),
-        SemanticCategory::Abstract | SemanticCategory::Unknown => egui::Color32::from_rgb(160, 168, 182),
+        SemanticCategory::SpatialRelation => egui::Color32::from_rgb(238, 214, 86),
+        SemanticCategory::Abstract => egui::Color32::from_rgb(150, 162, 180),
+        SemanticCategory::Unknown => egui::Color32::from_rgb(224, 132, 106),
+    }
+}
+
+fn emergent_color(id: CategoryId) -> egui::Color32 {
+    const PALETTE: [(u8, u8, u8); 4] = [
+        (64, 230, 200),
+        (255, 128, 210),
+        (170, 235, 92),
+        (120, 185, 255),
+    ];
+    let idx = (id.0.saturating_sub(1) as usize) % PALETTE.len();
+    let (r, g, b) = PALETTE[idx];
+    egui::Color32::from_rgb(r, g, b)
+}
+
+fn node_visual_style(engine: &CognitiveEngine, cid: ConceptId) -> (egui::Color32, bool, bool) {
+    let Some(node) = engine.memory().concept(cid) else {
+        return (category_color(SemanticCategory::Unknown), false, false);
+    };
+    if let Some(ec_id) = node.emergent_category {
+        return (emergent_color(ec_id), false, true);
+    }
+    if node.provisional {
+        return (category_color(SemanticCategory::Unknown), true, false);
+    }
+    (category_color(node.category), false, false)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        text.to_string()
+    } else {
+        let mut s: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+        s.push_str("...");
+        s
     }
 }
 
@@ -284,7 +335,7 @@ fn draw_hebbian_graph(
     let radius_inner = radius_outer * 0.45;
 
     let mut positions: HashMap<ConceptId, egui::Pos2> = HashMap::new();
-    let mut nodes: Vec<(ConceptId, String, f32, SemanticCategory, bool)> = Vec::new();
+    let mut nodes: Vec<(ConceptId, String, f32, bool, bool, bool, egui::Color32)> = Vec::new();
 
     let n_active = tel.active_concepts.len().max(1);
     for (idx, &(cid, ref label, w)) in tel.active_concepts.iter().enumerate() {
@@ -292,18 +343,25 @@ fn draw_hebbian_graph(
         let r = if n_active == 1 { 0.0 } else { radius_inner };
         let pos = center + egui::vec2(r * angle.cos(), r * angle.sin());
         positions.insert(cid, pos);
-        let cat = engine
-            .memory()
-            .concept(cid)
-            .map(|c| c.category)
-            .unwrap_or(SemanticCategory::Unknown);
-        nodes.push((cid, label.clone(), w, cat, true));
+        let (color, is_prov, is_emerg) = node_visual_style(engine, cid);
+        nodes.push((cid, label.clone(), w, true, is_prov, is_emerg, color));
     }
 
     let mut outer_candidates: Vec<(ConceptId, String, f32)> = Vec::new();
     for &(cid, ref label, w) in &tel.recalled_associations {
         if !positions.contains_key(&cid) {
             outer_candidates.push((cid, label.clone(), w));
+        }
+    }
+    for &(active_cid, _, _) in tel.active_concepts.iter().take(4) {
+        for (rel, tgt_cid, rw) in engine.memory().relations_for(active_cid) {
+            if rel == SemanticRelationKind::Hypernym
+                && !positions.contains_key(&tgt_cid)
+                && !outer_candidates.iter().any(|(c, _, _)| *c == tgt_cid)
+            {
+                let lbl = engine.memory().label_for(tgt_cid, lang);
+                outer_candidates.push((tgt_cid, lbl, rw));
+            }
         }
     }
     if let Some(&(primary_cid, _, _)) = tel.active_concepts.first() {
@@ -313,36 +371,48 @@ fn draw_hebbian_graph(
             }
         }
     }
-    outer_candidates.truncate(10);
+    outer_candidates.truncate(12);
 
     let n_outer = outer_candidates.len().max(1);
     for (idx, (cid, label, w)) in outer_candidates.into_iter().enumerate() {
         let angle = (idx as f32 / n_outer as f32) * std::f32::consts::TAU + 0.35;
         let pos = center + egui::vec2(radius_outer * angle.cos(), radius_outer * angle.sin());
         positions.insert(cid, pos);
-        let cat = engine
-            .memory()
-            .concept(cid)
-            .map(|c| c.category)
-            .unwrap_or(SemanticCategory::Unknown);
-        nodes.push((cid, label, w, cat, false));
+        let (color, is_prov, is_emerg) = node_visual_style(engine, cid);
+        nodes.push((cid, label, w, false, is_prov, is_emerg, color));
     }
 
-    // Draw edges between displayed nodes (direct synapse weights or active->recall association).
+    // Draw edges between displayed nodes (synapses, hypernym IsA relations, and recall links).
     for i in 0..nodes.len() {
         for j in (i + 1)..nodes.len() {
             let ci = nodes[i].0;
             let cj = nodes[j].0;
+            let is_hypernym = engine.memory().relations().iter().any(|r| {
+                r.relation == SemanticRelationKind::Hypernym
+                    && ((r.subject == ci && r.target == cj) || (r.subject == cj && r.target == ci))
+            });
             let syn_w = engine.memory().synapse_weight(ci, cj);
-            let fallback_assoc = if nodes[i].4 && !nodes[j].4 && i == 0 {
+            let fallback_assoc = if nodes[i].3 && !nodes[j].3 && i == 0 {
                 0.28
             } else {
                 0.0
             };
             let w = syn_w.max(fallback_assoc);
-            if w > 0.05 {
-                if let (Some(&pi), Some(&pj)) = (positions.get(&ci), positions.get(&cj)) {
-                    let alpha = (40.0 + w * 190.0).clamp(40.0, 235.0) as u8;
+            let min_vis = if nodes[i].3 || nodes[j].3 { 0.015 } else { 0.05 };
+            if let (Some(&pi), Some(&pj)) = (positions.get(&ci), positions.get(&cj)) {
+                if is_hypernym {
+                    let stroke = egui::Stroke::new(2.6, egui::Color32::from_rgb(108, 235, 185));
+                    painter.line_segment([pi, pj], stroke);
+                    let mid = egui::pos2((pi.x + pj.x) * 0.5, (pi.y + pj.y) * 0.5 - 7.0);
+                    painter.text(
+                        mid,
+                        egui::Align2::CENTER_CENTER,
+                        "is-a",
+                        egui::FontId::proportional(10.0),
+                        egui::Color32::from_rgb(150, 245, 205),
+                    );
+                } else if w > min_vis {
+                    let alpha = (55.0 + w * 180.0).clamp(55.0, 235.0) as u8;
                     let stroke = egui::Stroke::new(
                         (1.0 + w * 3.0).clamp(1.0, 4.2),
                         egui::Color32::from_rgba_unmultiplied(150, 195, 255, alpha),
@@ -353,33 +423,123 @@ fn draw_hebbian_graph(
         }
     }
 
-    // Draw nodes and labels.
-    for (cid, label, weight, cat, is_active) in nodes {
-        let Some(&pos) = positions.get(&cid) else {
+    // Draw nodes and labels, tracking radii for interactive hover tooltips.
+    let mut node_radii: HashMap<ConceptId, f32> = HashMap::new();
+    for (cid, label, weight, is_active, is_prov, is_emerg, fill) in &nodes {
+        let Some(&pos) = positions.get(cid) else {
             continue;
         };
-        let fill = category_color(cat);
-        let r = if is_active {
-            (11.0 + weight * 8.0).clamp(11.0, 19.0)
+        let r = if *is_active {
+            (11.0 + *weight * 8.0).clamp(11.0, 19.0)
         } else {
-            (8.0 + weight * 5.0).clamp(8.0, 14.0)
+            (8.0 + *weight * 5.0).clamp(8.0, 14.0)
         };
-        if is_active {
+        node_radii.insert(*cid, r);
+        if *is_active {
             painter.circle_filled(
                 pos,
                 r + 3.0,
                 egui::Color32::from_rgba_unmultiplied(255, 255, 255, 45),
             );
         }
-        painter.circle_filled(pos, r, fill);
+        if *is_emerg {
+            painter.circle_stroke(pos, r + 4.5, egui::Stroke::new(1.8, *fill));
+        } else if *is_prov {
+            painter.circle_stroke(
+                pos,
+                r + 4.0,
+                egui::Stroke::new(1.6, egui::Color32::from_rgb(245, 160, 120)),
+            );
+        }
+        painter.circle_filled(pos, r, *fill);
         let short_label = label.replace('_', " ");
+        let tag = if *is_prov { "?" } else { "" };
         painter.text(
             pos + egui::vec2(0.0, -(r + 9.0)),
             egui::Align2::CENTER_CENTER,
-            format!("{short_label} ({weight:.2})"),
+            format!("{short_label}{tag} ({weight:.2})"),
             egui::FontId::proportional(11.5),
             egui::Color32::from_gray(235),
         );
+    }
+
+    // Render interactive hover tooltip with category, POS, definition, relations, and neighbors.
+    if let Some(hover_pos) = response.hover_pos() {
+        let hovered = nodes.iter().find_map(|(cid, label, _, _, _, _, color)| {
+            let pos = positions.get(cid)?;
+            let r = node_radii.get(cid).copied().unwrap_or(12.0);
+            if pos.distance(hover_pos) <= r + 8.0 {
+                Some((*cid, label.clone(), *color))
+            } else {
+                None
+            }
+        });
+        if let Some((cid, label, border_color)) = hovered {
+            let mem = engine.memory();
+            let cat_name = mem.category_display_name(cid);
+            let node = mem.concept(cid);
+            let pos_str = node
+                .map(|c| format!("{:?}", c.canonical_pos))
+                .unwrap_or_else(|| "Unknown".to_string());
+            let def_str = node
+                .and_then(|c| c.definition.as_deref())
+                .map(|d| truncate_chars(d, 52))
+                .unwrap_or_else(|| "(none)".to_string());
+            let mut lines = vec![
+                format!("{} ({cid})", label.replace('_', " ")),
+                format!("Category: {cat_name} | POS: {pos_str}"),
+                format!("Def: {def_str}"),
+            ];
+            let rels = mem.relations_for(cid);
+            if !rels.is_empty() {
+                let rel_names: Vec<String> = rels
+                    .iter()
+                    .take(3)
+                    .map(|(_, tgt, _)| format!("is-a {}", mem.label_for(*tgt, lang)))
+                    .collect();
+                lines.push(format!("Relations: {}", rel_names.join(", ")));
+            }
+            let nbrs = mem.top_neighbors(cid, lang, 3);
+            if !nbrs.is_empty() {
+                let nbr_strs: Vec<String> = nbrs
+                    .iter()
+                    .map(|(_, lbl, w)| format!("{} ({:.2})", lbl.replace('_', " "), w))
+                    .collect();
+                lines.push(format!("Edges: {}", nbr_strs.join(", ")));
+            }
+
+            let box_w = 310.0f32.min((rect.width() - 16.0).max(160.0));
+            let line_h = 16.0f32;
+            let box_h = 12.0 + (lines.len() as f32) * line_h;
+            let box_x = (hover_pos.x + 14.0).clamp(rect.left() + 8.0, (rect.right() - box_w - 8.0).max(rect.left() + 8.0));
+            let box_y = (hover_pos.y + 12.0).clamp(rect.top() + 8.0, (rect.bottom() - box_h - 8.0).max(rect.top() + 8.0));
+            let tip_rect = egui::Rect::from_min_size(egui::pos2(box_x, box_y), egui::vec2(box_w, box_h));
+            painter.rect_filled(
+                tip_rect,
+                5.0,
+                egui::Color32::from_rgba_unmultiplied(14, 18, 26, 240),
+            );
+            painter.rect_stroke(
+                tip_rect,
+                5.0,
+                egui::Stroke::new(1.2, border_color),
+                egui::StrokeKind::Inside,
+            );
+            for (li, line) in lines.iter().enumerate() {
+                let color = if li == 0 {
+                    border_color
+                } else {
+                    egui::Color32::from_gray(225)
+                };
+                painter.text(
+                    egui::pos2(tip_rect.left() + 8.0, tip_rect.top() + 7.0 + (li as f32) * line_h),
+                    egui::Align2::LEFT_TOP,
+                    line,
+                    egui::FontId::proportional(11.5),
+                    color,
+                );
+            }
+        }
     }
 }
 
@@ -423,12 +583,13 @@ impl eframe::App for InspectorApp {
                 ui.separator();
                 let mem = self.engine.memory();
                 ui.label(format!(
-                    "epoch={} | concepts={} | synapses={} (max_deg={}) | sleep={} | step={:.2}ms{}",
+                    "epoch={} | concepts={} | synapses={} (max_deg={}) | sleep={} | emergent_cats={} | step={:.2}ms{}",
                     self.engine.epoch(),
                     mem.concept_count(),
                     mem.total_synapse_count(),
                     mem.max_synapse_degree(),
                     self.engine.sleep_cycles(),
+                    mem.emergent_categories().len(),
                     self.last_step_ms,
                     if self.dirty { " *" } else { "" }
                 ));
@@ -664,7 +825,7 @@ impl eframe::App for InspectorApp {
 
         // Center Hebbian graph canvas.
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.heading("Live Hebbian & Associative Graph");
                 ui.separator();
                 ui.colored_label(category_color(SemanticCategory::Location), "Location");
@@ -672,6 +833,15 @@ impl eframe::App for InspectorApp {
                 ui.colored_label(category_color(SemanticCategory::Action), "Action");
                 ui.colored_label(category_color(SemanticCategory::Property), "Property");
                 ui.colored_label(category_color(SemanticCategory::LivingBeing), "Living");
+                ui.colored_label(category_color(SemanticCategory::SpatialRelation), "SpatialRel");
+                ui.colored_label(category_color(SemanticCategory::Abstract), "Abstract");
+                ui.colored_label(category_color(SemanticCategory::Unknown), "Provisional");
+                for ec in self.engine.memory().emergent_categories() {
+                    ui.colored_label(
+                        emergent_color(ec.id),
+                        format!("Emergent({}: {})", ec.name, ec.members.len()),
+                    );
+                }
             });
             let latest = self.history.back();
             draw_hebbian_graph(ui, &self.engine, latest);
@@ -898,15 +1068,42 @@ fn run_smoke_test(explicit_session: Option<PathBuf>, use_starter: bool) -> Resul
         lang: LanguageTag::pt(),
         text: "floresta".to_string(),
     });
-    // Epoch 6: Idle rumination
-    app.step_input(SensoryInput::Idle);
+    app.engine.set_preferred_lang(en.clone());
+    // Epoch 6–12: Milestone 7 provisional + natural-language relational grounding + sleep emergent category
+    for utt in [
+        "she walks towards the sun",
+        "towards is a direction",
+        "she walks northward the sun",
+        "northward is a direction",
+        "she walks ahead the sun",
+        "ahead is a direction",
+    ] {
+        app.step_input(SensoryInput::Utterance {
+            lang: en.clone(),
+            text: utt.to_string(),
+        });
+    }
+    app.step_sleep();
+    assert!(
+        app.engine
+            .memory()
+            .emergent_categories()
+            .iter()
+            .any(|ec| ec.name == "direction" && ec.members.len() >= 3),
+        "expected sleep to materialize Emergent(direction) with >= 3 members"
+    );
+    app.step_input(SensoryInput::Utterance {
+        lang: en,
+        text: "she walks zentrix the sun".to_string(),
+    });
 
-    assert_eq!(app.history.len(), 5, "expected 5 recorded telemetry epochs");
+    assert!(app.history.len() >= 5, "expected recorded telemetry epochs");
     let last_tel = app.history.back().ok_or("missing final telemetry")?;
     println!(
-        "Smoke-test 5 epochs complete: last_F={:.3}, slots={}, step_ms={:.2}ms",
+        "Smoke-test complete: last_F={:.3}, slots={}, emergent_cats={}, step_ms={:.2}ms",
         last_tel.free_energy,
         last_tel.slot_energies.len(),
+        app.engine.memory().emergent_categories().len(),
         app.last_step_ms
     );
     for entry in &app.log_entries {
@@ -919,12 +1116,21 @@ fn run_smoke_test(explicit_session: Option<PathBuf>, use_starter: bool) -> Resul
     let reloaded = load_live_session(&session_dir)
         .map_err(|e| format!("session reload failed: {e}"))?
         .ok_or_else(|| "expected saved session files to exist".to_string())?;
+    assert!(
+        reloaded
+            .0
+            .emergent_categories()
+            .iter()
+            .any(|ec| ec.name == "direction" && ec.members.len() >= 3),
+        "expected CBOR reload to preserve Emergent(direction)"
+    );
     if cleanup_temp {
         let _ = std::fs::remove_dir_all(&session_dir);
     }
     println!(
-        "Inspector session persistence verified ({} concepts reloaded).",
-        reloaded.0.concept_count()
+        "Inspector session persistence verified ({} concepts, {} emergent categories reloaded).",
+        reloaded.0.concept_count(),
+        reloaded.0.emergent_categories().len()
     );
     let _ = device;
     Ok(())

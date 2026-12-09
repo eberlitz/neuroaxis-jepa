@@ -2,10 +2,11 @@
 //! `CausalTemporal`, `SurpriseDetector`) and broad 4-category zero-shot concept induction.
 
 use noema_core::{
-    CognitiveAction, ConceptId, LanguageTag, PartOfSpeech, SemanticCategory, SensoryInput,
-    blend_unit_vecs, cosine_similarity, l2_norm, l2_normalize, tokenize_words,
+    CategoryId, CognitiveAction, ConceptId, LanguageTag, PartOfSpeech, SemanticCategory,
+    SemanticRelationKind, SensoryInput, blend_unit_vecs, cosine_similarity, l2_norm, l2_normalize,
+    tokenize_words,
 };
-use crate::frame_learner::SyntacticFrameLearner;
+use crate::frame_learner::{SyntacticFrameLearner, extract_frame_features};
 
 use noema_memory::{AssociativeMemory, MemoryError};
 
@@ -24,6 +25,7 @@ pub struct ResolvedUtterance {
 pub struct InductionPrediction {
     pub surface: String,
     pub category: SemanticCategory,
+    pub emergent_category: Option<CategoryId>,
     pub pos: PartOfSpeech,
     pub confidence: f32,
     pub scores: [(SemanticCategory, f32); 4],
@@ -530,6 +532,14 @@ pub fn classify_unknown_in_frame(
         return None;
     }
 
+    // Epistemic humility: `[MotionVerb] + <UNK> + [Determiner]` is a relational/prepositional slot
+    // (e.g. "she walks glorb the sun"), not a Location noun; leave provisional unless emergent.
+    let prev1_is_motion = matches!(prev1.map(|(_, p, _)| p), Some(PartOfSpeech::MotionVerb));
+    let next1_is_det = matches!(next1.map(|(_, p, _)| p), Some(PartOfSpeech::Determiner));
+    if prev1_is_motion && next1_is_det {
+        return None;
+    }
+
     let pos = match best_cat {
         SemanticCategory::Location => {
             if matches!(prev1.map(|(_, p, _)| p), Some(PartOfSpeech::Determiner)) || skipped_adj {
@@ -547,6 +557,7 @@ pub fn classify_unknown_in_frame(
     Some(InductionPrediction {
         surface: surface.to_string(),
         category: best_cat,
+        emergent_category: None,
         pos,
         confidence: (best_score / (best_score + second_score.max(0.0) + 1.0)).clamp(0.5, 0.99),
         scores,
@@ -556,6 +567,185 @@ pub fn classify_unknown_in_frame(
 /// Specialist 1 (`SyntacticRelational`): bidirectional POS-hinted lexical resolution paired
 /// with 4-category zero-shot concept induction (`Location`, `PhysicalObject`, `Action`, `Property`).
 pub struct SyntacticRelationalSpecialist;
+
+fn is_definitional_copula(word: &str) -> bool {
+    matches!(word, "is" | "was" | "are" | "é" | "era" | "são")
+}
+
+fn is_indefinite_article(word: &str) -> bool {
+    matches!(word, "a" | "an" | "um" | "uma")
+}
+
+fn is_pronoun_like(word: &str, pos: PartOfSpeech) -> bool {
+    matches!(
+        pos,
+        PartOfSpeech::Pronoun | PartOfSpeech::Determiner | PartOfSpeech::Conjunction
+    ) || matches!(
+        word,
+        "it" | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "she"
+            | "he"
+            | "they"
+            | "we"
+            | "i"
+            | "you"
+            | "isso"
+            | "isto"
+            | "aquilo"
+            | "ela"
+            | "ele"
+            | "eles"
+            | "elas"
+            | "the"
+            | "a"
+            | "an"
+            | "o"
+            | "os"
+            | "as"
+            | "um"
+            | "uma"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_learn_definitional_relation(
+    memory: &mut AssociativeMemory,
+    lang: &LanguageTag,
+    resolved: &ResolvedUtterance,
+    context_hint: &[f32],
+    active_concepts: &mut Vec<(ConceptId, f32)>,
+    actions: &mut Vec<CognitiveAction>,
+    epoch: u64,
+) -> Result<Option<(usize, usize)>, MemoryError> {
+    let tokens = &resolved.tokens;
+    let n = tokens.len();
+    if !(4..=7).contains(&n) {
+        return Ok(None);
+    }
+
+    let leading_det = (!resolved.is_unknown[0] && resolved.resolved_pos[0] == PartOfSpeech::Determiner)
+        || matches!(tokens[0].as_str(), "the" | "a" | "an" | "o" | "um" | "uma");
+    let x_idx = if leading_det { 1 } else { 0 };
+
+    let cop_idx = x_idx + 1;
+    let art_idx = x_idx + 2;
+    if art_idx + 1 >= n {
+        return Ok(None);
+    }
+    if !is_definitional_copula(tokens[cop_idx].as_str())
+        || !is_indefinite_article(tokens[art_idx].as_str())
+    {
+        return Ok(None);
+    }
+
+    let y_idx = if art_idx + 3 < n
+        && matches!(tokens[art_idx + 1].as_str(), "kind" | "type" | "tipo")
+        && matches!(tokens[art_idx + 2].as_str(), "of" | "de")
+    {
+        art_idx + 3
+    } else {
+        art_idx + 1
+    };
+    if y_idx + 1 != n {
+        return Ok(None);
+    }
+
+    let x_word = tokens[x_idx].as_str();
+    let y_word = tokens[y_idx].as_str();
+    if x_word.chars().count() < 2 || y_word.chars().count() < 2 || x_word == y_word {
+        return Ok(None);
+    }
+    if is_pronoun_like(x_word, resolved.resolved_pos[x_idx])
+        || is_pronoun_like(y_word, resolved.resolved_pos[y_idx])
+    {
+        return Ok(None);
+    }
+
+    let y_resolved = memory
+        .resolve_lexeme_with_hint(lang, y_word, Some(PartOfSpeech::Noun))
+        .first()
+        .copied();
+    let y_id = if let Some((cid, _)) = y_resolved {
+        let y_pos = memory
+            .concept(cid)
+            .map(|c| c.canonical_pos)
+            .unwrap_or(PartOfSpeech::Unknown);
+        if matches!(
+            y_pos,
+            PartOfSpeech::Pronoun
+                | PartOfSpeech::Determiner
+                | PartOfSpeech::Conjunction
+                | PartOfSpeech::Adjective
+        ) {
+            return Ok(None);
+        }
+        cid
+    } else {
+        memory.induce_anchor_noun(y_word, lang.clone(), context_hint, epoch)?
+    };
+
+    let x_id = if let Some((cid, _)) = resolved.resolved_ids[x_idx] {
+        cid
+    } else if let Some(&(cid, _)) = memory.resolve_lexeme(lang, x_word).first() {
+        cid
+    } else {
+        memory.induce_provisional_concept(
+            x_word,
+            lang.clone(),
+            context_hint,
+            &[(y_id, 1.0)],
+            epoch,
+        )?
+    };
+
+    let is_generic_or_prov = memory
+        .concept(x_id)
+        .map(|c| {
+            c.provisional
+                || c.definition
+                    .as_deref()
+                    .map(|d| {
+                        d.starts_with("Provisional ")
+                            || d.starts_with("Induced ")
+                            || d.starts_with("English ")
+                    })
+                    .unwrap_or(true)
+        })
+        .unwrap_or(true);
+    let pull_alpha = if is_generic_or_prov { 0.55 } else { 0.40 };
+
+    let revised_provisional = memory.learn_definitional_relation(
+        x_id,
+        SemanticRelationKind::Hypernym,
+        y_id,
+        pull_alpha,
+        epoch,
+    );
+
+    let upsert_active = |list: &mut Vec<(ConceptId, f32)>, cid: ConceptId, w: f32| {
+        if let Some(entry) = list.iter_mut().find(|(id, _)| *id == cid) {
+            entry.1 = entry.1.max(w);
+        } else {
+            list.push((cid, w));
+        }
+    };
+    upsert_active(active_concepts, x_id, 1.0);
+    upsert_active(active_concepts, y_id, 0.95);
+
+    actions.push(CognitiveAction::LearnRelation {
+        subject: x_id,
+        subject_surface: x_word.to_string(),
+        relation: SemanticRelationKind::Hypernym,
+        target: y_id,
+        target_surface: y_word.to_string(),
+        revised_provisional,
+    });
+
+    Ok(Some((x_idx, y_idx)))
+}
 
 impl SyntacticRelationalSpecialist {
     /// Performs bidirectional two-pass POS-hinted lexical resolution over `text` in `lang`
@@ -763,11 +953,6 @@ impl SyntacticRelationalSpecialist {
         let resolved = Self::resolve_tokens_bidirectional(memory, lang, text);
         let n = resolved.tokens.len();
 
-        // Online self-supervised learning over already-known content tokens in multi-word utterances.
-        if let Some(ref mut l) = learner {
-            l.observe_resolved_online(lang, &resolved);
-        }
-
         let mut active_concepts: Vec<(ConceptId, f32)> = Vec::new();
         for i in 0..n {
             if let Some((cid, conf)) = resolved.resolved_ids[i] {
@@ -777,6 +962,66 @@ impl SyntacticRelationalSpecialist {
                     _ => conf.clamp(0.5, 1.0),
                 };
                 active_concepts.push((cid, weight));
+            }
+        }
+
+        let mut actions: Vec<CognitiveAction> = Vec::new();
+        let def_handled_pair = try_learn_definitional_relation(
+            memory,
+            lang,
+            &resolved,
+            context_hint,
+            &mut active_concepts,
+            &mut actions,
+            epoch,
+        )?;
+
+        // Online self-supervised learning & frame context capture run on natural usage utterances,
+        // skipping copular definitional templates (`"X is a Y"`) so definitions never masquerade
+        // as distributional usage frames for an emergent category.
+        if def_handled_pair.is_none() {
+            if let Some(ref mut l) = learner {
+                l.observe_resolved_online(lang, &resolved);
+            }
+            if n >= 3 {
+                for i in 0..n {
+                    if resolved.is_unknown[i] {
+                        continue;
+                    }
+                    let Some((cid, _)) = resolved.resolved_ids[i] else {
+                        continue;
+                    };
+                    if matches!(
+                        resolved.resolved_pos[i],
+                        PartOfSpeech::Determiner
+                            | PartOfSpeech::Pronoun
+                            | PartOfSpeech::Conjunction
+                    ) {
+                        continue;
+                    }
+                    let should_capture = matches!(
+                        resolved.resolved_cat[i],
+                        SemanticCategory::SpatialRelation
+                            | SemanticCategory::Unknown
+                            | SemanticCategory::Location
+                            | SemanticCategory::PhysicalObject
+                            | SemanticCategory::Action
+                            | SemanticCategory::Property
+                    ) || memory
+                        .concept(cid)
+                        .map(|c| c.provisional || c.emergent_category.is_some())
+                        .unwrap_or(false);
+                    if should_capture {
+                        let feats = extract_frame_features(
+                            &resolved.tokens,
+                            &resolved.resolved_pos,
+                            &resolved.resolved_cat,
+                            &resolved.is_unknown,
+                            i,
+                        );
+                        memory.record_frame_context(cid, lang.clone(), feats, epoch);
+                    }
+                }
             }
         }
 
@@ -792,12 +1037,16 @@ impl SyntacticRelationalSpecialist {
             .map(|l| l.is_ready(lang))
             .unwrap_or(false);
 
-        // Pass 2: multi-category zero-shot concept induction over unknown tokens.
-        let mut actions: Vec<CognitiveAction> = Vec::new();
+        // Pass 2: multi-category zero-shot concept induction (with provisional fallback on uncertainty).
         let mut predictions: Vec<InductionPrediction> = Vec::new();
         for i in 0..n {
             if !resolved.is_unknown[i] {
                 continue;
+            }
+            if let Some((dx, dy)) = def_handled_pair {
+                if i == dx || i == dy {
+                    continue;
+                }
             }
             let pred_opt = if learner_ready {
                 learner.as_deref().and_then(|l| {
@@ -824,16 +1073,42 @@ impl SyntacticRelationalSpecialist {
                 None
             };
 
+            let feats = if n >= 2 {
+                extract_frame_features(
+                    &resolved.tokens,
+                    &resolved.resolved_pos,
+                    &resolved.resolved_cat,
+                    &resolved.is_unknown,
+                    i,
+                )
+            } else {
+                Vec::new()
+            };
+
             if let Some(pred) = pred_opt {
-                let assigned_id = memory.induce_concept(
-                    &pred.surface,
-                    lang.clone(),
-                    pred.pos,
-                    pred.category,
-                    context_hint,
-                    &active_concepts,
-                    epoch,
-                )?;
+                let assigned_id = if let Some(ec_id) = pred.emergent_category {
+                    memory.induce_emergent_concept(
+                        &pred.surface,
+                        lang.clone(),
+                        ec_id,
+                        context_hint,
+                        &active_concepts,
+                        epoch,
+                    )?
+                } else {
+                    memory.induce_concept(
+                        &pred.surface,
+                        lang.clone(),
+                        pred.pos,
+                        pred.category,
+                        context_hint,
+                        &active_concepts,
+                        epoch,
+                    )?
+                };
+                if !feats.is_empty() {
+                    memory.record_frame_context(assigned_id, lang.clone(), feats, epoch);
+                }
                 active_concepts.push((assigned_id, 1.0));
                 actions.push(CognitiveAction::InduceConcept {
                     surface: pred.surface.clone(),
@@ -843,6 +1118,26 @@ impl SyntacticRelationalSpecialist {
                     assigned_id,
                 });
                 predictions.push(pred);
+            } else if n >= 2 && resolved.tokens[i].chars().count() >= 2 {
+                let surface = &resolved.tokens[i];
+                let assigned_id = memory.induce_provisional_concept(
+                    surface,
+                    lang.clone(),
+                    context_hint,
+                    &active_concepts,
+                    epoch,
+                )?;
+                if !feats.is_empty() {
+                    memory.record_frame_context(assigned_id, lang.clone(), feats, epoch);
+                }
+                active_concepts.push((assigned_id, 0.85));
+                actions.push(CognitiveAction::InduceConcept {
+                    surface: surface.clone(),
+                    lang: lang.clone(),
+                    pos: PartOfSpeech::Unknown,
+                    category: SemanticCategory::Unknown,
+                    assigned_id,
+                });
             }
         }
 

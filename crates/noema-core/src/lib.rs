@@ -25,6 +25,27 @@ impl fmt::Display for ConceptId {
     }
 }
 
+/// Identifier for an emergent conceptual category discovered during offline sleep consolidation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CategoryId(pub u32);
+
+impl fmt::Display for CategoryId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Cat{}", self.0)
+    }
+}
+
+/// Emergent semantic category materialized dynamically during sleep around an anchor concept.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EmergentCategory {
+    pub id: CategoryId,
+    pub name: String,
+    pub anchor_concept: ConceptId,
+    pub prototype: Vec<f32>,
+    pub members: Vec<ConceptId>,
+    pub origin_sleep_cycle: u64,
+}
+
 /// BCP-47 style language tag for external lexical bindings (e.g. `"en"`, `"pt"`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct LanguageTag(pub String);
@@ -224,6 +245,10 @@ pub struct ConceptNode {
     pub synset_key: Option<String>,
     pub has_visual_prototype: bool,
     pub origin_epoch: u64,
+    #[serde(default)]
+    pub provisional: bool,
+    #[serde(default)]
+    pub emergent_category: Option<CategoryId>,
 }
 
 /// External or empty sensory input received at the start of an epoch.
@@ -274,6 +299,22 @@ pub enum CognitiveAction {
         synapses_strengthened: usize,
         synapses_pruned: usize,
         mean_degree: f32,
+    },
+    /// Learn a typed semantic relation (e.g. `towards --Hypernym--> direction`) from natural language.
+    LearnRelation {
+        subject: ConceptId,
+        subject_surface: String,
+        relation: SemanticRelationKind,
+        target: ConceptId,
+        target_surface: String,
+        revised_provisional: bool,
+    },
+    /// Materialize a brand-new emergent conceptual category during offline sleep consolidation.
+    MaterializeCategory {
+        category_id: CategoryId,
+        name: String,
+        anchor_concept: ConceptId,
+        member_count: usize,
     },
     /// Intentionally consolidate a salient episodic snapshot in Modern Hopfield memory.
     StoreEpisode { surprise: f32, active_count: usize },

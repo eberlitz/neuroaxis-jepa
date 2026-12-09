@@ -16,8 +16,9 @@ use std::io::{BufReader, BufWriter};
 use std::path::Path;
 
 use noema_core::{
-    ConceptId, ConceptNode, LanguageTag, PartOfSpeech, SemanticCategory, blend_unit_vecs,
-    cosine_similarity, deterministic_unit_vec, english_lemma_candidates_with_pos, l2_normalize,
+    CategoryId, ConceptId, ConceptNode, EmergentCategory, LanguageTag, PartOfSpeech,
+    SemanticCategory, SemanticRelationKind, blend_unit_vecs, cosine_similarity,
+    deterministic_unit_vec, english_lemma_candidates_with_pos, l2_norm, l2_normalize,
     normalize_token, portuguese_lemma_candidates_with_pos, stable_hash,
 };
 use serde::{Deserialize, Serialize};
@@ -76,6 +77,38 @@ pub struct HomeostasisReport {
     pub max_degree: usize,
 }
 
+/// Typed semantic relationship stored between two grounded concepts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConceptRelation {
+    pub subject: ConceptId,
+    pub relation: SemanticRelationKind,
+    pub target: ConceptId,
+    pub weight: f32,
+    pub origin_epoch: u64,
+}
+
+/// Captured syntactic frame context around a concept occurrence, retained for
+/// offline replay when sleep materializes a new emergent category.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedFrameContext {
+    pub concept_id: ConceptId,
+    pub lang: LanguageTag,
+    pub features: Vec<(String, f32)>,
+    pub origin_epoch: u64,
+}
+
+fn default_min_emergent_cluster_members() -> usize {
+    3
+}
+
+fn default_min_emergent_cohesion() -> f32 {
+    0.38
+}
+
+fn default_next_category_id() -> u32 {
+    1
+}
+
 /// Configuration for offline sleep replay and consolidation during `Idle` streaks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SleepConfig {
@@ -85,6 +118,10 @@ pub struct SleepConfig {
     pub replay_hebbian_lr: f32,
     pub bridge_weight: f32,
     pub homeostasis: HomeostasisConfig,
+    #[serde(default = "default_min_emergent_cluster_members")]
+    pub min_emergent_cluster_members: usize,
+    #[serde(default = "default_min_emergent_cohesion")]
+    pub min_emergent_cohesion: f32,
 }
 
 impl Default for SleepConfig {
@@ -96,6 +133,8 @@ impl Default for SleepConfig {
             replay_hebbian_lr: 0.12,
             bridge_weight: 0.35,
             homeostasis: HomeostasisConfig::default(),
+            min_emergent_cluster_members: default_min_emergent_cluster_members(),
+            min_emergent_cohesion: default_min_emergent_cohesion(),
         }
     }
 }
@@ -106,11 +145,17 @@ pub struct SleepConsolidationReport {
     pub replayed_episodes: usize,
     pub synapses_strengthened: usize,
     pub homeostasis: HomeostasisReport,
+    pub materialized_categories: Vec<(CategoryId, String, ConceptId, usize)>,
 }
 
-const MEMORY_SNAPSHOT_VERSION: u32 = 1;
+const MEMORY_SNAPSHOT_VERSION: u32 = 2;
+const MAX_SAVED_FRAMES: usize = 2048;
 
 type SerializedLexiconEntry = (LanguageTag, String, Vec<(ConceptId, f32)>);
+/// Language tag and weighted structural frame feature vector captured from an utterance.
+pub type FrameSample = (LanguageTag, Vec<(String, f32)>);
+/// Labeled structural frame sample paired with its known core semantic category for contrastive replay.
+pub type ContrastFrameSample = (LanguageTag, SemanticCategory, Vec<(String, f32)>);
 
 #[derive(Debug, Serialize, Deserialize)]
 struct AssociativeMemorySnapshot {
@@ -127,6 +172,14 @@ struct AssociativeMemorySnapshot {
     episodes: Vec<EpisodicTrace>,
     max_episodes: usize,
     location_anchor: Vec<f32>,
+    #[serde(default)]
+    relations: Vec<ConceptRelation>,
+    #[serde(default)]
+    emergent_categories: Vec<EmergentCategory>,
+    #[serde(default = "default_next_category_id")]
+    next_category_id: u32,
+    #[serde(default)]
+    saved_frames: Vec<SavedFrameContext>,
 }
 
 /// Dual-tier associative memory combining compact flat embeddings, Hebbian concept
@@ -147,6 +200,11 @@ pub struct AssociativeMemory {
     episodes: VecDeque<EpisodicTrace>,
     max_episodes: usize,
     location_anchor: Vec<f32>,
+    relations: Vec<ConceptRelation>,
+    emergent_categories: Vec<EmergentCategory>,
+    next_category_id: u32,
+    saved_frames: VecDeque<SavedFrameContext>,
+    dirty_embedding_rows: Vec<usize>,
 }
 
 impl AssociativeMemory {
@@ -168,6 +226,11 @@ impl AssociativeMemory {
             episodes: VecDeque::new(),
             max_episodes: 1024,
             location_anchor,
+            relations: Vec::new(),
+            emergent_categories: Vec::new(),
+            next_category_id: 1,
+            saved_frames: VecDeque::new(),
+            dirty_embedding_rows: Vec::new(),
         }
     }
 
@@ -357,6 +420,8 @@ impl AssociativeMemory {
             synset_key,
             has_visual_prototype: visual_prototype.is_some(),
             origin_epoch,
+            provisional: false,
+            emergent_category: None,
         };
 
         let row = self.concept_order.len();
@@ -944,11 +1009,21 @@ impl AssociativeMemory {
 
     /// Performs one offline sleep consolidation cycle: applies global downscaling first, replays
     /// high-surprise episodes to strengthen Hebbian clusters and semantic bridges, and finishes
-    /// with structural homeostasis + pruning.
+    /// with structural homeostasis + pruning and emergent category discovery.
     pub fn consolidate_sleep(
         &mut self,
         cfg: &SleepConfig,
         episode_semantic_bridges: &[(usize, Vec<(ConceptId, f32)>)],
+    ) -> SleepConsolidationReport {
+        self.consolidate_sleep_at_cycle(cfg, episode_semantic_bridges, 0)
+    }
+
+    /// Performs one offline sleep consolidation cycle tagged with `sleep_cycle`.
+    pub fn consolidate_sleep_at_cycle(
+        &mut self,
+        cfg: &SleepConfig,
+        episode_semantic_bridges: &[(usize, Vec<(ConceptId, f32)>)],
+        sleep_cycle: u64,
     ) -> SleepConsolidationReport {
         if cfg.homeostasis.global_decay > 0.0 {
             let decay_factor = (1.0 - cfg.homeostasis.global_decay).clamp(0.0, 1.0);
@@ -1002,11 +1077,175 @@ impl AssociativeMemory {
         }
 
         let homeostasis = self.apply_homeostasis(&cfg.homeostasis, false);
+        let materialized_categories = self.discover_emergent_categories(cfg, sleep_cycle);
         SleepConsolidationReport {
             replayed_episodes,
             synapses_strengthened,
             homeostasis,
+            materialized_categories,
         }
+    }
+
+    /// Absorbs newly linked hyponyms into existing emergent categories and materializes
+    /// any new emergent category whose `Hypernym` anchor reaches critical mass and cohesion.
+    pub fn discover_emergent_categories(
+        &mut self,
+        cfg: &SleepConfig,
+        sleep_cycle: u64,
+    ) -> Vec<(CategoryId, String, ConceptId, usize)> {
+        if self.dim == 0 {
+            return Vec::new();
+        }
+
+        // 1. Absorb newly defined Hypernym subjects targeting existing emergent category anchors.
+        for ec_idx in 0..self.emergent_categories.len() {
+            let ec_id = self.emergent_categories[ec_idx].id;
+            let anchor_cid = self.emergent_categories[ec_idx].anchor_concept;
+            let mut newly_added: Vec<ConceptId> = Vec::new();
+            for rel in &self.relations {
+                if rel.relation == SemanticRelationKind::Hypernym
+                    && rel.target == anchor_cid
+                    && !self.emergent_categories[ec_idx]
+                        .members
+                        .contains(&rel.subject)
+                    && !newly_added.contains(&rel.subject)
+                {
+                    newly_added.push(rel.subject);
+                }
+            }
+            if newly_added.is_empty() {
+                continue;
+            }
+            for &mid in &newly_added {
+                if let Some(node) = self.concepts.get_mut(&mid) {
+                    node.emergent_category = Some(ec_id);
+                    node.provisional = false;
+                }
+                self.emergent_categories[ec_idx].members.push(mid);
+            }
+            let members_snapshot = self.emergent_categories[ec_idx].members.clone();
+            let mut vecs: Vec<Vec<f32>> = Vec::with_capacity(members_snapshot.len() + 1);
+            if let Some(a_emb) = self.concept_embedding(anchor_cid) {
+                vecs.push(a_emb.to_vec());
+            }
+            for &mid in &members_snapshot {
+                if let Some(m_emb) = self.concept_embedding(mid) {
+                    vecs.push(m_emb.to_vec());
+                }
+            }
+            let parts: Vec<(&[f32], f32)> = vecs.iter().map(|v| (v.as_slice(), 1.0)).collect();
+            let proto = blend_unit_vecs(&parts, self.dim);
+            if l2_norm(&proto) > 1e-4 {
+                for mid in newly_added {
+                    if let Some(m_emb) = self.concept_embedding(mid).map(ToOwned::to_owned) {
+                        let aligned = blend_unit_vecs(&[(&m_emb, 0.80), (&proto, 0.20)], self.dim);
+                        self.set_concept_embedding(mid, aligned);
+                    }
+                }
+                self.emergent_categories[ec_idx].prototype = proto;
+            }
+        }
+
+        // 2. Group Hypernym relations by target anchor deterministically.
+        let mut by_anchor: std::collections::BTreeMap<ConceptId, Vec<ConceptId>> =
+            std::collections::BTreeMap::new();
+        for rel in &self.relations {
+            if rel.relation != SemanticRelationKind::Hypernym {
+                continue;
+            }
+            let entry = by_anchor.entry(rel.target).or_default();
+            if !entry.contains(&rel.subject) {
+                entry.push(rel.subject);
+            }
+        }
+
+        let min_members = cfg.min_emergent_cluster_members.max(2);
+        let mut materialized = Vec::new();
+
+        for (anchor_cid, members) in by_anchor {
+            if members.len() < min_members {
+                continue;
+            }
+            if self
+                .emergent_categories
+                .iter()
+                .any(|ec| ec.anchor_concept == anchor_cid)
+            {
+                continue;
+            }
+            let anchor_en = self.label_for(anchor_cid, &LanguageTag::en());
+            if matches!(
+                anchor_en.as_str(),
+                "place" | "object" | "thing" | "action" | "property"
+            ) {
+                continue;
+            }
+            let Some(anchor_emb) = self.concept_embedding(anchor_cid).map(ToOwned::to_owned) else {
+                continue;
+            };
+            let mut member_vecs: Vec<(ConceptId, Vec<f32>)> = Vec::with_capacity(members.len());
+            for &mid in &members {
+                if let Some(m_emb) = self.concept_embedding(mid) {
+                    member_vecs.push((mid, m_emb.to_vec()));
+                }
+            }
+            if member_vecs.len() < min_members {
+                continue;
+            }
+
+            let mut parts: Vec<(&[f32], f32)> = Vec::with_capacity(member_vecs.len() + 1);
+            parts.push((&anchor_emb, 1.0));
+            for (_, v) in &member_vecs {
+                parts.push((v.as_slice(), 1.0));
+            }
+            let proto = blend_unit_vecs(&parts, self.dim);
+            if l2_norm(&proto) <= 1e-4 {
+                continue;
+            }
+
+            let cohesion = member_vecs
+                .iter()
+                .map(|(_, v)| cosine_similarity(v, &proto))
+                .sum::<f32>()
+                / (member_vecs.len() as f32);
+            if !cohesion.is_finite() || cohesion < cfg.min_emergent_cohesion {
+                continue;
+            }
+
+            let too_close_to_existing = self
+                .emergent_categories
+                .iter()
+                .any(|ec| cosine_similarity(&ec.prototype, &proto) >= 0.92);
+            if too_close_to_existing {
+                continue;
+            }
+
+            let cat_id = CategoryId(self.next_category_id);
+            self.next_category_id = self.next_category_id.saturating_add(1);
+
+            for (mid, m_emb) in &member_vecs {
+                let aligned = blend_unit_vecs(&[(m_emb.as_slice(), 0.80), (&proto, 0.20)], self.dim);
+                self.set_concept_embedding(*mid, aligned);
+                if let Some(node) = self.concepts.get_mut(mid) {
+                    node.emergent_category = Some(cat_id);
+                    node.provisional = false;
+                }
+            }
+
+            let member_ids: Vec<ConceptId> = member_vecs.iter().map(|(mid, _)| *mid).collect();
+            let member_count = member_ids.len();
+            self.emergent_categories.push(EmergentCategory {
+                id: cat_id,
+                name: anchor_en.clone(),
+                anchor_concept: anchor_cid,
+                prototype: proto,
+                members: member_ids,
+                origin_sleep_cycle: sleep_cycle,
+            });
+            materialized.push((cat_id, anchor_en, anchor_cid, member_count));
+        }
+
+        materialized
     }
 
     /// Finds visually grounded concepts matching `visual_embedding` above `min_similarity`.
@@ -1092,6 +1331,433 @@ impl AssociativeMemory {
         }
 
         Ok(id)
+    }
+
+    /// All emergent semantic categories materialized during sleep consolidation.
+    pub fn emergent_categories(&self) -> &[EmergentCategory] {
+        &self.emergent_categories
+    }
+
+    /// Looks up an emergent semantic category by its [`CategoryId`].
+    pub fn emergent_category(&self, id: CategoryId) -> Option<&EmergentCategory> {
+        self.emergent_categories.iter().find(|ec| ec.id == id)
+    }
+
+    /// Returns a human-readable category label for `cid` (`Emergent(<name>)`, `Provisional(Unknown)`,
+    /// or the canonical [`SemanticCategory`] debug name).
+    pub fn category_display_name(&self, cid: ConceptId) -> String {
+        let Some(node) = self.concepts.get(&cid) else {
+            return "Unknown".to_string();
+        };
+        if let Some(ec_id) = node.emergent_category {
+            if let Some(ec) = self.emergent_category(ec_id) {
+                return format!("Emergent({})", ec.name);
+            }
+            return format!("Emergent({ec_id})");
+        }
+        if node.provisional {
+            return "Provisional(Unknown)".to_string();
+        }
+        format!("{:?}", node.category)
+    }
+
+    /// All typed semantic relationships recorded in memory.
+    pub fn relations(&self) -> &[ConceptRelation] {
+        &self.relations
+    }
+
+    /// Outgoing typed semantic relationships originating at `cid`.
+    pub fn relations_for(&self, cid: ConceptId) -> Vec<(SemanticRelationKind, ConceptId, f32)> {
+        self.relations
+            .iter()
+            .filter(|r| r.subject == cid)
+            .map(|r| (r.relation, r.target, r.weight))
+            .collect()
+    }
+
+    /// Stores a syntactic frame observation around `concept_id` for offline category replay.
+    pub fn record_frame_context(
+        &mut self,
+        concept_id: ConceptId,
+        lang: LanguageTag,
+        features: Vec<(String, f32)>,
+        epoch: u64,
+    ) {
+        if features.is_empty() || !self.concepts.contains_key(&concept_id) {
+            return;
+        }
+        while self.saved_frames.len() >= MAX_SAVED_FRAMES {
+            self.saved_frames.pop_front();
+        }
+        self.saved_frames.push_back(SavedFrameContext {
+            concept_id,
+            lang,
+            features,
+            origin_epoch: epoch,
+        });
+    }
+
+    /// Retrieves captured frame contexts matching any concept in `members`.
+    pub fn saved_frames_for_concepts(&self, members: &[ConceptId]) -> Vec<FrameSample> {
+        self.saved_frames
+            .iter()
+            .filter(|f| members.contains(&f.concept_id))
+            .map(|f| (f.lang.clone(), f.features.clone()))
+            .collect()
+    }
+
+    /// Retrieves up to `limit` recent non-provisional frame contexts belonging to core categories
+    /// outside `excluded_members` so new emergent classes can contrastively isolate their slots.
+    pub fn saved_frames_excluding(
+        &self,
+        excluded_members: &[ConceptId],
+        limit: usize,
+    ) -> Vec<ContrastFrameSample> {
+        let mut out = Vec::with_capacity(limit.min(self.saved_frames.len()));
+        for f in self.saved_frames.iter().rev() {
+            if excluded_members.contains(&f.concept_id) {
+                continue;
+            }
+            let Some(node) = self.concepts.get(&f.concept_id) else {
+                continue;
+            };
+            if node.provisional || node.emergent_category.is_some() {
+                continue;
+            }
+            if matches!(
+                node.category,
+                SemanticCategory::Location
+                    | SemanticCategory::PhysicalObject
+                    | SemanticCategory::Action
+                    | SemanticCategory::Property
+            ) {
+                out.push((f.lang.clone(), node.category, f.features.clone()));
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Drains matrix row indices whose embeddings changed since the last VRAM sync.
+    pub fn take_dirty_embedding_rows(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.dirty_embedding_rows)
+    }
+
+    /// Returns the normalized embedding vector at dense matrix `row`.
+    pub fn embedding_row(&self, row: usize) -> Option<&[f32]> {
+        let start = row.checked_mul(self.dim)?;
+        let end = start.checked_add(self.dim)?;
+        self.embedding_data.get(start..end)
+    }
+
+    /// Updates a concept's normalized embedding in place and marks its row dirty for VRAM sync.
+    pub fn set_concept_embedding(&mut self, cid: ConceptId, new_emb: Vec<f32>) -> bool {
+        if self.dim == 0 || new_emb.len() != self.dim || l2_norm(&new_emb) <= 1e-4 {
+            return false;
+        }
+        let Some(&row) = self.concept_to_row.get(&cid) else {
+            return false;
+        };
+        let Some(start) = row.checked_mul(self.dim) else {
+            return false;
+        };
+        let Some(end) = start.checked_add(self.dim) else {
+            return false;
+        };
+        let norm = l2_normalize(&new_emb);
+        if let Some(dst) = self.embedding_data.get_mut(start..end) {
+            dst.copy_from_slice(&norm);
+            if !self.dirty_embedding_rows.contains(&row) {
+                self.dirty_embedding_rows.push(row);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Induces a provisional, uncertain concept when syntax alone is ambiguous, linking it
+    /// to its active utterance neighbors so it never appears as an isolated node.
+    pub fn induce_provisional_concept(
+        &mut self,
+        surface: &str,
+        lang: LanguageTag,
+        context_hint: &[f32],
+        active_neighbors: &[(ConceptId, f32)],
+        epoch: u64,
+    ) -> Result<ConceptId, MemoryError> {
+        let normalized = normalize_token(surface);
+        if let Some(existing) = self.lexicon.get(&(lang.clone(), normalized.clone())) {
+            if let Some(&(cid, _)) = existing.first() {
+                return Ok(cid);
+            }
+        }
+
+        let surface_basis =
+            deterministic_unit_vec(stable_hash(normalized.as_bytes()), self.dim);
+        let norm_ctx = (context_hint.len() == self.dim && l2_norm(context_hint) > 1e-4)
+            .then(|| l2_normalize(context_hint));
+        let neighbor_vec = if !active_neighbors.is_empty() && self.dim > 0 {
+            let mut n_parts: Vec<(&[f32], f32)> = Vec::new();
+            for &(nid, act) in active_neighbors {
+                if act > 0.0 {
+                    if let Some(emb) = self.concept_embedding(nid) {
+                        n_parts.push((emb, act));
+                    }
+                }
+            }
+            if n_parts.is_empty() {
+                None
+            } else {
+                let v = blend_unit_vecs(&n_parts, self.dim);
+                (l2_norm(&v) > 1e-4).then_some(v)
+            }
+        } else {
+            None
+        };
+
+        let mut parts: Vec<(&[f32], f32)> = vec![(&surface_basis, 0.40)];
+        if let Some(ref nc) = norm_ctx {
+            parts.push((nc.as_slice(), 0.30));
+        }
+        if let Some(ref nv) = neighbor_vec {
+            parts.push((nv.as_slice(), 0.30));
+        }
+        let emb = blend_unit_vecs(&parts, self.dim);
+
+        let id = self.insert_concept(
+            SemanticCategory::Unknown,
+            PartOfSpeech::Unknown,
+            Some(format!("Provisional concept for '{normalized}'")),
+            emb,
+            None,
+            epoch,
+        )?;
+        if let Some(node) = self.concepts.get_mut(&id) {
+            node.provisional = true;
+        }
+        self.bind_lexeme_hebbian(&normalized, lang, id, 0.78);
+
+        for &(neighbor, act) in active_neighbors {
+            self.add_synapse(id, neighbor, (0.50 * act).clamp(0.28, 0.75));
+        }
+
+        Ok(id)
+    }
+
+    /// Induces a new concept already assigned to an emergent category materialized during sleep.
+    #[allow(clippy::too_many_arguments)]
+    pub fn induce_emergent_concept(
+        &mut self,
+        surface: &str,
+        lang: LanguageTag,
+        category_id: CategoryId,
+        context_hint: &[f32],
+        active_neighbors: &[(ConceptId, f32)],
+        epoch: u64,
+    ) -> Result<ConceptId, MemoryError> {
+        let normalized = normalize_token(surface);
+        if let Some(existing) = self.lexicon.get(&(lang.clone(), normalized.clone())) {
+            if let Some(&(cid, _)) = existing.first() {
+                return Ok(cid);
+            }
+        }
+        let Some((ec_name, ec_anchor, ec_proto)) = self
+            .emergent_category(category_id)
+            .map(|ec| (ec.name.clone(), ec.anchor_concept, ec.prototype.clone()))
+        else {
+            return self.induce_provisional_concept(
+                surface,
+                lang,
+                context_hint,
+                active_neighbors,
+                epoch,
+            );
+        };
+
+        let surface_basis =
+            deterministic_unit_vec(stable_hash(normalized.as_bytes()), self.dim);
+        let norm_ctx = (context_hint.len() == self.dim && l2_norm(context_hint) > 1e-4)
+            .then(|| l2_normalize(context_hint));
+        let mut parts: Vec<(&[f32], f32)> = vec![(&ec_proto, 0.55), (&surface_basis, 0.30)];
+        if let Some(ref nc) = norm_ctx {
+            parts.push((nc.as_slice(), 0.20));
+        }
+        let emb = blend_unit_vecs(&parts, self.dim);
+
+        let id = self.insert_concept(
+            SemanticCategory::Unknown,
+            PartOfSpeech::Unknown,
+            Some(format!("Induced Emergent({ec_name}) concept for '{normalized}'")),
+            emb,
+            None,
+            epoch,
+        )?;
+        if let Some(node) = self.concepts.get_mut(&id) {
+            node.provisional = false;
+            node.emergent_category = Some(category_id);
+        }
+        self.bind_lexeme_hebbian(&normalized, lang, id, 0.85);
+
+        for &(neighbor, act) in active_neighbors {
+            self.add_synapse(id, neighbor, (0.45 * act).clamp(0.25, 0.80));
+        }
+        self.add_synapse(id, ec_anchor, self.synapse_weight(id, ec_anchor).max(0.72));
+        self.relations.push(ConceptRelation {
+            subject: id,
+            relation: SemanticRelationKind::Hypernym,
+            target: ec_anchor,
+            weight: 0.85,
+            origin_epoch: epoch,
+        });
+        if let Some(ec) = self.emergent_categories.iter_mut().find(|c| c.id == category_id) {
+            if !ec.members.contains(&id) {
+                ec.members.push(id);
+            }
+        }
+
+        Ok(id)
+    }
+
+    /// Creates a nominal anchor concept (e.g. `"direction"`) when introduced as the target of a
+    /// natural-language definition before any lexical entry existed for it.
+    pub fn induce_anchor_noun(
+        &mut self,
+        surface: &str,
+        lang: LanguageTag,
+        context_hint: &[f32],
+        epoch: u64,
+    ) -> Result<ConceptId, MemoryError> {
+        let normalized = normalize_token(surface);
+        if let Some(existing) = self.lexicon.get(&(lang.clone(), normalized.clone())) {
+            if let Some(&(cid, _)) = existing.first() {
+                return Ok(cid);
+            }
+        }
+        let surface_basis =
+            deterministic_unit_vec(stable_hash(normalized.as_bytes()), self.dim);
+        let norm_ctx = (context_hint.len() == self.dim && l2_norm(context_hint) > 1e-4)
+            .then(|| l2_normalize(context_hint));
+        let mut parts: Vec<(&[f32], f32)> = vec![(&surface_basis, 0.65)];
+        if let Some(ref nc) = norm_ctx {
+            parts.push((nc.as_slice(), 0.35));
+        }
+        let emb = blend_unit_vecs(&parts, self.dim);
+
+        let id = self.insert_concept(
+            SemanticCategory::Abstract,
+            PartOfSpeech::Noun,
+            Some(format!("Nominal anchor concept for '{normalized}'")),
+            emb,
+            None,
+            epoch,
+        )?;
+        self.bind_lexeme_hebbian(&normalized, lang, id, 0.90);
+        Ok(id)
+    }
+
+    /// Learns a typed definitional relation (`subject --relation--> target`), strengthens
+    /// their Hebbian synapse, pulls `subject`'s conceptual vector toward `target`, and
+    /// clears provisional status immediately if `target` already anchors an emergent category.
+    /// Returns `true` when a provisional or generically induced concept was revised.
+    pub fn learn_definitional_relation(
+        &mut self,
+        subject: ConceptId,
+        relation: SemanticRelationKind,
+        target: ConceptId,
+        pull_alpha: f32,
+        epoch: u64,
+    ) -> bool {
+        if subject == target
+            || !self.concepts.contains_key(&subject)
+            || !self.concepts.contains_key(&target)
+        {
+            return false;
+        }
+
+        if let Some(existing) = self
+            .relations
+            .iter_mut()
+            .find(|r| r.subject == subject && r.relation == relation && r.target == target)
+        {
+            existing.weight = existing.weight.max(0.85);
+            existing.origin_epoch = epoch;
+        } else {
+            self.relations.push(ConceptRelation {
+                subject,
+                relation,
+                target,
+                weight: 0.85,
+                origin_epoch: epoch,
+            });
+        }
+
+        let syn_w = self.synapse_weight(subject, target).max(0.72);
+        self.add_synapse(subject, target, syn_w);
+
+        if let (Some(subj_emb), Some(tgt_emb)) = (
+            self.concept_embedding(subject).map(ToOwned::to_owned),
+            self.concept_embedding(target).map(ToOwned::to_owned),
+        ) {
+            if l2_norm(&tgt_emb) > 1e-4 {
+                let alpha = pull_alpha.clamp(0.15, 0.75);
+                let blended =
+                    blend_unit_vecs(&[(&subj_emb, 1.0 - alpha), (&tgt_emb, alpha)], self.dim);
+                self.set_concept_embedding(subject, blended);
+            }
+        }
+
+        let owning_ec = if relation == SemanticRelationKind::Hypernym {
+            self.emergent_categories
+                .iter()
+                .position(|ec| ec.anchor_concept == target)
+        } else {
+            None
+        };
+        let target_label = self.label_for(target, &LanguageTag::en());
+
+        let mut revised_provisional = false;
+        if let Some(node) = self.concepts.get_mut(&subject) {
+            let is_induced_def = node
+                .definition
+                .as_deref()
+                .map(|d| d.starts_with("Induced "))
+                .unwrap_or(false);
+            revised_provisional = node.provisional || is_induced_def;
+
+            let is_placeholder = node.provisional
+                || node
+                    .definition
+                    .as_deref()
+                    .map(|d| {
+                        d.starts_with("Provisional ")
+                            || d.starts_with("Induced ")
+                            || d.starts_with("English ")
+                    })
+                    .unwrap_or(true);
+            let rel_clause = format!("is a {target_label}");
+            if is_placeholder {
+                node.definition = Some(rel_clause);
+            } else if let Some(ref mut def) = node.definition {
+                if !def.contains(&rel_clause) {
+                    def.push_str("; ");
+                    def.push_str(&rel_clause);
+                }
+            }
+
+            if let Some(ec_pos) = owning_ec {
+                let ec_id = self.emergent_categories[ec_pos].id;
+                node.emergent_category = Some(ec_id);
+                node.provisional = false;
+                if !self.emergent_categories[ec_pos].members.contains(&subject) {
+                    self.emergent_categories[ec_pos].members.push(subject);
+                }
+            }
+        }
+
+        revised_provisional
     }
 
     /// Returns up to `limit` strongest Hebbian neighbors of `id`, labeled in `lang`.
@@ -1198,6 +1864,10 @@ impl AssociativeMemory {
             episodes: self.episodes.iter().cloned().collect(),
             max_episodes: self.max_episodes,
             location_anchor: self.location_anchor.clone(),
+            relations: self.relations.clone(),
+            emergent_categories: self.emergent_categories.clone(),
+            next_category_id: self.next_category_id,
+            saved_frames: self.saved_frames.iter().cloned().collect(),
         };
 
         let tmp_path = path.with_extension("cbor.part");
@@ -1227,9 +1897,9 @@ impl AssociativeMemory {
         let snap: AssociativeMemorySnapshot = ciborium::from_reader(reader)
             .map_err(|e| MemoryError::Serialization(e.to_string()))?;
 
-        if snap.format_version != MEMORY_SNAPSHOT_VERSION {
+        if snap.format_version == 0 || snap.format_version > MEMORY_SNAPSHOT_VERSION {
             return Err(MemoryError::Serialization(format!(
-                "unsupported snapshot format_version {} (expected {MEMORY_SNAPSHOT_VERSION})",
+                "unsupported snapshot format_version {} (supported 1..={MEMORY_SNAPSHOT_VERSION})",
                 snap.format_version
             )));
         }
@@ -1297,6 +1967,14 @@ impl AssociativeMemory {
             .map(|(lang, inf, base)| ((lang, inf), base))
             .collect();
 
+        let max_cat_id = snap
+            .emergent_categories
+            .iter()
+            .map(|c| c.id.0)
+            .max()
+            .unwrap_or(0);
+        let next_category_id = snap.next_category_id.max(max_cat_id.saturating_add(1)).max(1);
+
         Ok(Self {
             dim: snap.dim,
             next_id: snap.next_id.max(1),
@@ -1312,6 +1990,11 @@ impl AssociativeMemory {
             episodes: snap.episodes.into_iter().collect(),
             max_episodes: snap.max_episodes.max(1),
             location_anchor: snap.location_anchor,
+            relations: snap.relations,
+            emergent_categories: snap.emergent_categories,
+            next_category_id,
+            saved_frames: snap.saved_frames.into_iter().collect(),
+            dirty_embedding_rows: Vec::new(),
         })
     }
 }

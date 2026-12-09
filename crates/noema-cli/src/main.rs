@@ -912,6 +912,28 @@ fn print_telemetry(t: &EpochTelemetry) {
                     "           action=ConsolidateSleep(replayed={replayed_episodes}, strengthened={synapses_strengthened}, pruned={synapses_pruned}, mean_deg={mean_degree:.3})"
                 );
             }
+            CognitiveAction::LearnRelation {
+                subject,
+                subject_surface,
+                relation,
+                target,
+                target_surface,
+                revised_provisional,
+            } => {
+                println!(
+                    "           action=LearnRelation({subject_surface}({subject}) --{relation:?}--> {target_surface}({target}), revised_provisional={revised_provisional})"
+                );
+            }
+            CognitiveAction::MaterializeCategory {
+                category_id,
+                name,
+                anchor_concept,
+                member_count,
+            } => {
+                println!(
+                    "           action=MaterializeCategory(id={category_id}, name=\"{name}\", anchor={anchor_concept}, members={member_count})"
+                );
+            }
             CognitiveAction::StoreEpisode {
                 surprise,
                 active_count,
@@ -2009,6 +2031,7 @@ fn print_chat_help() {
     println!("  /see <concept> [caption...]    Feed visual prototype (and optional text binding in active lang)");
     println!("  /teach <lang> <word> = <en>    Bind foreign word online onto existing English concept");
     println!("  /sleep                         Run 12 Idle ticks to trigger sleep consolidation");
+    println!("  /inspect <word>                Inspect concept category, POS, relations & edges");
     println!("  /stats                         Show memory graph & engine stats");
     println!("  /save                          Persist live session (memory.cbor + frame_learner.json)");
     println!("  /help                          Show this help");
@@ -2067,8 +2090,17 @@ fn run_chat(args: &[String]) -> Result<(), String> {
         }
         if trimmed == "/stats" {
             let m = engine.memory();
+            let ec_summary = if m.emergent_categories().is_empty() {
+                "none".to_string()
+            } else {
+                m.emergent_categories()
+                    .iter()
+                    .map(|ec| format!("{}:{}", ec.name, ec.members.len()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
             println!(
-                "epoch={} | lang={} | concepts={} | synapses={} (mean_deg={:.2}, max_deg={}) | episodes={} | sleep_cycles={}",
+                "epoch={} | lang={} | concepts={} | synapses={} (mean_deg={:.2}, max_deg={}) | episodes={} | sleep_cycles={} | emergent_cats={} ({})",
                 engine.epoch(),
                 engine.preferred_lang(),
                 m.concept_count(),
@@ -2077,7 +2109,61 @@ fn run_chat(args: &[String]) -> Result<(), String> {
                 m.max_synapse_degree(),
                 m.episode_count(),
                 engine.sleep_cycles(),
+                m.emergent_categories().len(),
+                ec_summary
             );
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/inspect ") {
+            let word = rest.trim();
+            if word.is_empty() {
+                println!("Usage: /inspect <word>");
+                continue;
+            }
+            let cur_lang = engine.preferred_lang().clone();
+            let m = engine.memory();
+            let cid_opt = m
+                .resolve_lexeme(&cur_lang, word)
+                .first()
+                .copied()
+                .or_else(|| m.resolve_lexeme(&LanguageTag::en(), word).first().copied())
+                .map(|(cid, _)| cid);
+            let Some(cid) = cid_opt else {
+                println!("No concept found for '{word}'.");
+                continue;
+            };
+            let cat_disp = m.category_display_name(cid);
+            let node = m.concept(cid);
+            let pos = node
+                .map(|c| format!("{:?}", c.canonical_pos))
+                .unwrap_or_else(|| "Unknown".to_string());
+            let prov = node.map(|c| c.provisional).unwrap_or(false);
+            let def = node
+                .and_then(|c| c.definition.as_deref())
+                .unwrap_or("(none)");
+            println!(
+                "{} ({cid}) | category={cat_disp} | pos={pos} | provisional={prov}",
+                m.label_for(cid, &cur_lang)
+            );
+            println!("  definition: {def}");
+            let rels = m.relations_for(cid);
+            if !rels.is_empty() {
+                let rel_str: Vec<String> = rels
+                    .iter()
+                    .map(|(rk, tgt, w)| {
+                        format!("{rk:?} -> {} ({tgt}, w={w:.2})", m.label_for(*tgt, &cur_lang))
+                    })
+                    .collect();
+                println!("  relations:  {}", rel_str.join("; "));
+            }
+            let nbrs = m.top_neighbors(cid, &cur_lang, 5);
+            if !nbrs.is_empty() {
+                let nbr_str: Vec<String> = nbrs
+                    .iter()
+                    .map(|(nid, lbl, w)| format!("{lbl} ({nid}, w={w:.2})"))
+                    .collect();
+                println!("  neighbors:  {}", nbr_str.join(", "));
+            }
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("/lang ") {

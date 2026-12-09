@@ -5,11 +5,11 @@
 //! directly by masking known tokens inside natural utterances and predicting their ontological
 //! [`SemanticCategory`] from universal POS/category context features.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use noema_core::{LanguageTag, PartOfSpeech, SemanticCategory};
-use noema_memory::AssociativeMemory;
+use noema_core::{CategoryId, LanguageTag, PartOfSpeech, SemanticCategory};
+use noema_memory::{AssociativeMemory, ContrastFrameSample, FrameSample};
 use serde::{Deserialize, Serialize};
 
 use crate::model::WorkspaceError;
@@ -229,19 +229,22 @@ pub fn extract_frame_features(
     feats
 }
 
-fn softmax_4(logits: [f32; 4]) -> [f32; 4] {
-    let max_l = logits.into_iter().fold(f32::NEG_INFINITY, f32::max);
-    let mut exps = [0.0f32; 4];
+fn softmax_n(logits: &[f32]) -> Vec<f32> {
+    if logits.is_empty() {
+        return Vec::new();
+    }
+    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut exps = Vec::with_capacity(logits.len());
     let mut sum = 0.0f32;
-    for (dst, &l) in exps.iter_mut().zip(logits.iter()) {
+    for &l in logits {
         let e = (l - max_l).exp();
-        *dst = e;
+        exps.push(e);
         sum += e;
     }
     let inv = if sum > 1e-8 && sum.is_finite() {
         1.0 / sum
     } else {
-        0.25
+        1.0 / (logits.len() as f32)
     };
     for p in &mut exps {
         *p *= inv;
@@ -260,35 +263,79 @@ pub struct FrameTrainReport {
 }
 
 /// Per-language online multinomial logistic classifier over structural frame features.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Dynamically expands beyond the initial 4 base categories as sleep materializes
+/// emergent conceptual categories.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LanguageFrameModel {
-    pub weights: HashMap<String, [f32; 4]>,
-    pub bias: [f32; 4],
+    pub weights: HashMap<String, Vec<f32>>,
+    pub bias: Vec<f32>,
     pub observations: usize,
-    pub class_counts: [usize; 4],
+    pub class_counts: Vec<usize>,
+    #[serde(default)]
+    pub replay_samples: Vec<(usize, Vec<(String, f32)>)>,
+}
+
+impl Default for LanguageFrameModel {
+    fn default() -> Self {
+        Self {
+            weights: HashMap::new(),
+            bias: vec![0.0; 4],
+            observations: 0,
+            class_counts: vec![0; 4],
+            replay_samples: Vec::new(),
+        }
+    }
 }
 
 impl LanguageFrameModel {
-    fn score_logits(&self, features: &[(String, f32)]) -> [f32; 4] {
-        let mut logits = self.bias;
+    /// Ensures weight vectors, biases, and class counters can hold at least `num_classes` classes.
+    pub fn ensure_classes(&mut self, num_classes: usize) {
+        let target = num_classes.max(4);
+        if self.bias.len() < target {
+            self.bias.resize(target, 0.0);
+        }
+        if self.class_counts.len() < target {
+            self.class_counts.resize(target, 0);
+        }
+        for vec in self.weights.values_mut() {
+            if vec.len() < target {
+                vec.resize(target, 0.0);
+            }
+        }
+    }
+
+    fn score_logits(&self, features: &[(String, f32)], num_classes: usize) -> Vec<f32> {
+        let k = num_classes.max(4).max(self.bias.len());
+        let mut logits = vec![0.0f32; k];
+        for (dst, &b) in logits.iter_mut().zip(self.bias.iter()) {
+            *dst = b;
+        }
         for (name, val) in features {
             if let Some(w) = self.weights.get(name) {
-                for c in 0..4 {
-                    logits[c] += w[c] * (*val);
+                for (dst, &wc) in logits.iter_mut().zip(w.iter()) {
+                    *dst += wc * (*val);
                 }
             }
         }
         logits
     }
 
-    fn observe_weighted(&mut self, features: &[(String, f32)], target_idx: usize, step_lr: f32, l2: f32) {
-        if target_idx >= 4 {
-            return;
-        }
-        let logits = self.score_logits(features);
-        let probs = softmax_4(logits);
+    fn observe_weighted(
+        &mut self,
+        features: &[(String, f32)],
+        target_idx: usize,
+        num_classes: usize,
+        step_lr: f32,
+        l2: f32,
+        freeze_base_classes: bool,
+    ) {
+        let k = num_classes.max(target_idx + 1).max(4);
+        self.ensure_classes(k);
+        let logits = self.score_logits(features, k);
+        let probs = softmax_n(&logits);
+        let start_col = if freeze_base_classes && k > 4 { 4 } else { 0 };
 
-        for c in 0..4 {
+        for c in start_col..k {
             let target = if c == target_idx { 1.0f32 } else { 0.0f32 };
             let grad = probs[c] - target;
             self.bias[c] = (self.bias[c] - step_lr * grad).clamp(-8.0, 8.0);
@@ -296,8 +343,14 @@ impl LanguageFrameModel {
 
         let decay = (1.0 - step_lr * l2).clamp(0.0, 1.0);
         for (name, val) in features {
-            let entry = self.weights.entry(name.clone()).or_insert([0.0f32; 4]);
-            for c in 0..4 {
+            let entry = self
+                .weights
+                .entry(name.clone())
+                .or_insert_with(|| vec![0.0f32; k]);
+            if entry.len() < k {
+                entry.resize(k, 0.0);
+            }
+            for c in start_col..k {
                 let target = if c == target_idx { 1.0f32 } else { 0.0f32 };
                 let grad = (probs[c] - target) * (*val);
                 entry[c] = (entry[c] * decay - step_lr * grad).clamp(-8.0, 8.0);
@@ -305,8 +358,24 @@ impl LanguageFrameModel {
         }
     }
 
+    fn record_replay_sample(&mut self, class_idx: usize, features: Vec<(String, f32)>) {
+        if class_idx >= 4 || features.is_empty() {
+            return;
+        }
+        let per_class_count = self
+            .replay_samples
+            .iter()
+            .filter(|(c, _)| *c == class_idx)
+            .count();
+        if per_class_count < 16 {
+            self.replay_samples.push((class_idx, features));
+        }
+    }
+
     fn is_ready(&self) -> bool {
-        self.observations >= 12 && self.class_counts.iter().all(|&cnt| cnt > 0)
+        self.observations >= 12
+            && self.class_counts.len() >= 4
+            && self.class_counts[..4].iter().all(|&cnt| cnt > 0)
     }
 }
 
@@ -314,6 +383,8 @@ impl LanguageFrameModel {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SyntacticFrameLearner {
     pub models: HashMap<String, LanguageFrameModel>,
+    #[serde(default)]
+    pub emergent_classes: Vec<CategoryId>,
 }
 
 impl SyntacticFrameLearner {
@@ -322,7 +393,28 @@ impl SyntacticFrameLearner {
         Self::default()
     }
 
-    /// Returns `true` when `lang` has observed enough balanced frames across all 4 categories
+    /// Total number of output classes (`4` core ontological categories + materialized emergent categories).
+    pub fn num_classes(&self) -> usize {
+        4 + self.emergent_classes.len()
+    }
+
+    /// Registers an emergent category ID (if not already present) and expands all language
+    /// models to accommodate `4 + K` classes. Returns its target class index.
+    pub fn register_emergent_class(&mut self, cat_id: CategoryId) -> usize {
+        let idx = if let Some(pos) = self.emergent_classes.iter().position(|&c| c == cat_id) {
+            4 + pos
+        } else {
+            self.emergent_classes.push(cat_id);
+            4 + self.emergent_classes.len() - 1
+        };
+        let total_classes = self.num_classes();
+        for model in self.models.values_mut() {
+            model.ensure_classes(total_classes);
+        }
+        idx
+    }
+
+    /// Returns `true` when `lang` has observed enough balanced frames across all 4 base categories
     /// to generalize without falling back to cold-start heuristics.
     pub fn is_ready(&self, lang: &LanguageTag) -> bool {
         self.models
@@ -342,7 +434,9 @@ impl SyntacticFrameLearner {
         if resolved.tokens.len() < 3 {
             return;
         }
+        let num_classes = self.num_classes();
         let model = self.models.entry(lang.as_str().to_string()).or_default();
+        model.ensure_classes(num_classes);
         for idx in 0..resolved.tokens.len() {
             if resolved.is_unknown[idx] {
                 continue;
@@ -357,9 +451,111 @@ impl SyntacticFrameLearner {
                 &resolved.is_unknown,
                 idx,
             );
-            model.observe_weighted(&feats, target_idx, 0.04, 1.5e-3);
+            model.observe_weighted(&feats, target_idx, num_classes, 0.04, 1.5e-3, false);
+            model.record_replay_sample(target_idx, feats);
             model.observations += 1;
-            model.class_counts[target_idx] += 1;
+            if let Some(cnt) = model.class_counts.get_mut(target_idx) {
+                *cnt += 1;
+            }
+        }
+    }
+
+    /// Trains a newly materialized emergent category from saved syntactic frames of its members,
+    /// freezing the 4 core base columns so previously acquired knowledge cannot erode.
+    pub fn train_emergent_class_from_frames(
+        &mut self,
+        cat_id: CategoryId,
+        frames: &[(LanguageTag, Vec<(String, f32)>)],
+        epochs: usize,
+    ) {
+        self.train_emergent_class_with_contrast(cat_id, frames, &[], epochs);
+    }
+
+    /// Trains an emergent category class from positive member frames and optional negative contrast
+    /// frames while preserving the 4 core category decision boundaries.
+    pub fn train_emergent_class_with_contrast(
+        &mut self,
+        cat_id: CategoryId,
+        positive_frames: &[FrameSample],
+        negative_frames: &[ContrastFrameSample],
+        epochs: usize,
+    ) {
+        type ClassFeatureList = Vec<(usize, Vec<(String, f32)>)>;
+        if positive_frames.is_empty() || epochs == 0 {
+            return;
+        }
+        let target_idx = self.register_emergent_class(cat_id);
+        let num_classes = self.num_classes();
+
+        let mut pos_by_lang: BTreeMap<String, Vec<Vec<(String, f32)>>> = BTreeMap::new();
+        for (lang, feats) in positive_frames {
+            if !feats.is_empty() {
+                pos_by_lang
+                    .entry(lang.as_str().to_string())
+                    .or_default()
+                    .push(feats.clone());
+            }
+        }
+
+        let mut neg_by_lang: BTreeMap<String, ClassFeatureList> = BTreeMap::new();
+        for (lang, cat, feats) in negative_frames {
+            if feats.is_empty() {
+                continue;
+            }
+            if let Some(c_idx) = category_to_target_idx(*cat) {
+                neg_by_lang
+                    .entry(lang.as_str().to_string())
+                    .or_default()
+                    .push((c_idx, feats.clone()));
+            }
+        }
+
+        for (lang_key, pos_list) in pos_by_lang {
+            let model = self.models.entry(lang_key.clone()).or_default();
+            model.ensure_classes(num_classes);
+            if model.class_counts.get(target_idx).copied().unwrap_or(0) == 0 {
+                // Start emergent bias slightly negative so unrelated frames remain unaffected.
+                model.bias[target_idx] = -0.55;
+            }
+
+            let mut neg_pool: ClassFeatureList =
+                neg_by_lang.get(&lang_key).cloned().unwrap_or_default();
+            for (c_idx, feats) in &model.replay_samples {
+                if *c_idx < 4 {
+                    neg_pool.push((*c_idx, feats.clone()));
+                }
+            }
+            let sparse_negatives = neg_pool.len() < 4;
+
+            for ep in 0..epochs {
+                let frac = if epochs > 1 {
+                    ep as f32 / (epochs - 1) as f32
+                } else {
+                    1.0
+                };
+                let step_lr = 0.24 - 0.16 * frac;
+                for feats in &pos_list {
+                    model.observe_weighted(feats, target_idx, num_classes, step_lr, 1.5e-3, true);
+                }
+                for (neg_cls, neg_feats) in &neg_pool {
+                    model.observe_weighted(
+                        neg_feats,
+                        *neg_cls,
+                        num_classes,
+                        step_lr * 0.65,
+                        1.5e-3,
+                        true,
+                    );
+                }
+                if sparse_negatives {
+                    model.bias[target_idx] = model.bias[target_idx].min(-0.45);
+                }
+            }
+
+            model.observations = model.observations.saturating_add(pos_list.len());
+            if let Some(cnt) = model.class_counts.get_mut(target_idx) {
+                *cnt = cnt.saturating_add(pos_list.len());
+            }
         }
     }
 
@@ -402,7 +598,9 @@ impl SyntacticFrameLearner {
             }
         }
 
+        let num_classes = self.num_classes();
         let model = self.models.entry(lang.as_str().to_string()).or_default();
+        model.ensure_classes(num_classes);
         if examples.is_empty() || epochs == 0 {
             return FrameTrainReport {
                 lang: lang.clone(),
@@ -442,18 +640,31 @@ impl SyntacticFrameLearner {
             let base_lr = 0.18 - 0.14 * frac;
             for &ex_idx in &perm {
                 let (ref feats, tgt) = examples[ex_idx];
-                model.observe_weighted(feats, tgt, base_lr * class_weights[tgt], 1.5e-3);
+                model.observe_weighted(
+                    feats,
+                    tgt,
+                    num_classes,
+                    base_lr * class_weights[tgt],
+                    1.5e-3,
+                    false,
+                );
             }
         }
 
+        for (feats, tgt) in &examples {
+            model.record_replay_sample(*tgt, feats.clone());
+        }
+
         model.observations = model.observations.saturating_add(examples.len());
-        for c in 0..4 {
-            model.class_counts[c] = model.class_counts[c].saturating_add(counts[c]);
+        for (c, &add_cnt) in counts.iter().enumerate() {
+            if let Some(cnt) = model.class_counts.get_mut(c) {
+                *cnt = cnt.saturating_add(add_cnt);
+            }
         }
 
         let mut correct = 0usize;
         for (feats, tgt) in &examples {
-            let logits = model.score_logits(feats);
+            let logits = model.score_logits(feats, num_classes);
             let pred = (0..4)
                 .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
                 .unwrap_or(0);
@@ -497,8 +708,9 @@ impl SyntacticFrameLearner {
             return None;
         }
 
+        let num_classes = self.num_classes();
         let feats = extract_frame_features(tokens, resolved_pos, resolved_cat, is_unknown, idx);
-        let mut logits = model.score_logits(&feats);
+        let mut logits = model.score_logits(&feats, num_classes);
 
         if let Some(vis_scores) = visual_cat_scores {
             let loc_vis = vis_scores
@@ -519,23 +731,54 @@ impl SyntacticFrameLearner {
             }
         }
 
-        let probs = softmax_4(logits);
+        let probs = softmax_n(&logits);
         let scores = [
-            (SemanticCategory::Location, probs[0]),
-            (SemanticCategory::PhysicalObject, probs[1]),
-            (SemanticCategory::Action, probs[2]),
-            (SemanticCategory::Property, probs[3]),
+            (SemanticCategory::Location, probs.first().copied().unwrap_or(0.0)),
+            (SemanticCategory::PhysicalObject, probs.get(1).copied().unwrap_or(0.0)),
+            (SemanticCategory::Action, probs.get(2).copied().unwrap_or(0.0)),
+            (SemanticCategory::Property, probs.get(3).copied().unwrap_or(0.0)),
         ];
 
-        let mut ranked = scores;
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let (best_cat, best_prob) = ranked[0];
-        let second_prob = ranked[1].1;
+        let mut indexed_probs: Vec<(usize, f32)> = probs.iter().copied().enumerate().collect();
+        indexed_probs.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let (best_idx, best_prob) = indexed_probs.first().copied().unwrap_or((0, 0.0));
+        let second_prob = indexed_probs.get(1).map(|&(_, p)| p).unwrap_or(0.0);
         let margin = best_prob - second_prob;
+
+        // Emergent category learned in sleep takes precedence when confident.
+        if best_idx >= 4 {
+            let ec_id = *self.emergent_classes.get(best_idx - 4)?;
+            if best_prob < 0.40 || margin < 0.08 {
+                return None;
+            }
+            return Some(InductionPrediction {
+                surface: surface.to_string(),
+                category: SemanticCategory::Unknown,
+                emergent_category: Some(ec_id),
+                pos: PartOfSpeech::Unknown,
+                confidence: best_prob.clamp(0.45, 0.99),
+                scores,
+            });
+        }
+
+        // Epistemic humility guard: do not force `[MotionVerb] + <UNK> + [Determiner]` into Location
+        // (e.g. "she walks glorb the sun"); leave provisional unless an emergent class claims it.
+        let prev1_is_motion = idx
+            .checked_sub(1)
+            .map(|j| !is_unknown[j] && resolved_pos[j] == PartOfSpeech::MotionVerb)
+            .unwrap_or(false);
+        let next1_is_det = (idx + 1 < tokens.len())
+            && !is_unknown[idx + 1]
+            && resolved_pos[idx + 1] == PartOfSpeech::Determiner;
+        if prev1_is_motion && next1_is_det {
+            return None;
+        }
 
         if best_prob < 0.42 || margin < 0.10 {
             return None;
         }
+
+        let best_cat = TARGET_CATEGORIES.get(best_idx).copied()?;
 
         let prev_det = idx
             .checked_sub(1)
@@ -559,6 +802,7 @@ impl SyntacticFrameLearner {
         Some(InductionPrediction {
             surface: surface.to_string(),
             category: best_cat,
+            emergent_category: None,
             pos,
             confidence: best_prob.clamp(0.45, 0.99),
             scores,
@@ -723,5 +967,34 @@ mod tests {
             )
             .expect("reloaded prediction succeeds");
         assert_eq!(pred_pt2.category, SemanticCategory::Property);
+    }
+
+    #[test]
+    fn frame_learner_loads_legacy_4_class_json() {
+        let legacy_json = r#"{
+            "models": {
+                "en": {
+                    "weights": {
+                        "l1_pos:Determiner": [-0.5, 2.5, -1.0, -0.5],
+                        "l1_pos:SpatialPreposition": [2.8, -0.4, -0.6, -0.8],
+                        "r1_pos:Noun": [-1.2, -1.1, -0.9, 3.1]
+                    },
+                    "bias": [0.1, 0.1, -0.1, 0.0],
+                    "observations": 120,
+                    "class_counts": [30, 30, 30, 30]
+                }
+            }
+        }"#;
+        let mut learner: SyntacticFrameLearner =
+            serde_json::from_str(legacy_json).expect("legacy 4-class JSON must deserialize");
+        let en = LanguageTag::en();
+        assert!(learner.is_ready(&en));
+        assert_eq!(learner.num_classes(), 4);
+
+        let cid = CategoryId(1);
+        let new_idx = learner.register_emergent_class(cid);
+        assert_eq!(new_idx, 4);
+        assert_eq!(learner.num_classes(), 5);
+        assert_eq!(learner.model_for(&en).unwrap().bias.len(), 5);
     }
 }

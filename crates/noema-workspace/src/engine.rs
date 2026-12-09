@@ -318,8 +318,30 @@ impl CognitiveEngine {
             }
         }
 
-        // Sync any zero-shot induced or freshly added concepts incrementally into GPU VRAM.
+        // Sync any zero-shot induced, newly anchored, or definitionally adjusted concepts into VRAM.
         self.vram_index.sync_new_concepts(&self.memory);
+        self.vram_index.sync_modified_rows(&mut self.memory);
+
+        // If a learned relation attached directly to an existing emergent category anchor, refresh its frames.
+        let mut attached_ec = Vec::new();
+        for action in &actions {
+            if let CognitiveAction::LearnRelation { target, .. } = action {
+                if let Some(ec) = self
+                    .memory
+                    .emergent_categories()
+                    .iter()
+                    .find(|c| c.anchor_concept == *target)
+                {
+                    attached_ec.push((ec.id, ec.members.clone()));
+                }
+            }
+        }
+        for (ec_id, members) in attached_ec {
+            let pos_frames = self.memory.saved_frames_for_concepts(&members);
+            let neg_frames = self.memory.saved_frames_excluding(&members, 64);
+            self.frame_learner
+                .train_emergent_class_with_contrast(ec_id, &pos_frames, &neg_frames, 8);
+        }
 
         // Boost short-term working activations with directly observed concepts.
         for &(cid, w) in &direct_active {
@@ -410,30 +432,55 @@ impl CognitiveEngine {
             let replay_indices = self
                 .memory
                 .select_sleep_replay_indices(self.sleep_config.max_replay_episodes);
-            if !replay_indices.is_empty() {
-                let mut replay_queries = Vec::with_capacity(replay_indices.len());
-                let mut valid_indices = Vec::with_capacity(replay_indices.len());
-                for idx in replay_indices {
-                    if let Some(ep) = self.memory.episodes().get(idx) {
-                        replay_queries.push(ep.context_vec.clone());
-                        valid_indices.push(idx);
-                    }
+            let mut replay_queries = Vec::with_capacity(replay_indices.len());
+            let mut valid_indices = Vec::with_capacity(replay_indices.len());
+            for idx in replay_indices {
+                if let Some(ep) = self.memory.episodes().get(idx) {
+                    replay_queries.push(ep.context_vec.clone());
+                    valid_indices.push(idx);
                 }
-                if !replay_queries.is_empty() {
-                    let batch_hits =
-                        self.vram_index
-                            .search_semantic_batch_topk(&replay_queries, 4, 0.35)?;
-                    let pairs: Vec<(usize, Vec<(ConceptId, f32)>)> =
-                        valid_indices.into_iter().zip(batch_hits).collect();
-                    let report = self.memory.consolidate_sleep(&self.sleep_config, &pairs);
-                    self.sleep_cycles = self.sleep_cycles.saturating_add(1);
-                    actions.push(CognitiveAction::ConsolidateSleep {
-                        replayed_episodes: report.replayed_episodes,
-                        synapses_strengthened: report.synapses_strengthened,
-                        synapses_pruned: report.homeostasis.synapses_pruned,
-                        mean_degree: report.homeostasis.mean_degree,
-                    });
+            }
+            let pairs: Vec<(usize, Vec<(ConceptId, f32)>)> = if !replay_queries.is_empty() {
+                let batch_hits =
+                    self.vram_index
+                        .search_semantic_batch_topk(&replay_queries, 4, 0.35)?;
+                valid_indices.into_iter().zip(batch_hits).collect()
+            } else {
+                Vec::new()
+            };
+            let next_cycle = self.sleep_cycles.saturating_add(1);
+            let report =
+                self.memory
+                    .consolidate_sleep_at_cycle(&self.sleep_config, &pairs, next_cycle);
+            self.vram_index.sync_modified_rows(&mut self.memory);
+            self.sleep_cycles = next_cycle;
+            actions.push(CognitiveAction::ConsolidateSleep {
+                replayed_episodes: report.replayed_episodes,
+                synapses_strengthened: report.synapses_strengthened,
+                synapses_pruned: report.homeostasis.synapses_pruned,
+                mean_degree: report.homeostasis.mean_degree,
+            });
+            for (cat_id, name, anchor_concept, member_count) in report.materialized_categories {
+                if let Some(members) = self
+                    .memory
+                    .emergent_category(cat_id)
+                    .map(|ec| ec.members.clone())
+                {
+                    let pos_frames = self.memory.saved_frames_for_concepts(&members);
+                    let neg_frames = self.memory.saved_frames_excluding(&members, 64);
+                    self.frame_learner.train_emergent_class_with_contrast(
+                        cat_id,
+                        &pos_frames,
+                        &neg_frames,
+                        18,
+                    );
                 }
+                actions.push(CognitiveAction::MaterializeCategory {
+                    category_id: cat_id,
+                    name,
+                    anchor_concept,
+                    member_count,
+                });
             }
         }
 
@@ -680,9 +727,13 @@ impl CognitiveEngine {
             });
         }
 
-        if !active_concepts.is_empty()
+        let materialized_now = actions
+            .iter()
+            .any(|a| matches!(a, CognitiveAction::MaterializeCategory { .. }));
+        if (!active_concepts.is_empty()
             && (top_policy == PolicyActionKind::EmitConceptualResponse
-                || (!is_idle && prob_of(PolicyActionKind::EmitConceptualResponse) >= 0.22))
+                || (!is_idle && prob_of(PolicyActionKind::EmitConceptualResponse) >= 0.22)))
+            || materialized_now
         {
             let summary = generate_conceptual_response(
                 &self.memory,
@@ -1125,5 +1176,319 @@ mod tests {
             "expected CausalTemporal among active specialists on Idle, got {:?}",
             t_idle.active_specialists
         );
+    }
+
+    #[test]
+    fn provisional_induction_on_pre_det_relational_slot() {
+        let device = Device::flex();
+        let config = WorkspaceConfig::default();
+        let model = WorkspaceModel::new(&config, &device);
+        let mem = seed_english_lexicon(config.dim);
+        let mut engine = CognitiveEngine::new(model, mem, config, device);
+        let en = LanguageTag::en();
+
+        let tel = engine
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "she walks glorb the sun".to_string(),
+            })
+            .expect("utterance succeeds");
+
+        let glorb_id = engine
+            .memory()
+            .resolve_lexeme(&en, "glorb")
+            .first()
+            .map(|&(id, _)| id)
+            .expect("expected 'glorb' to be induced as provisional concept");
+        let glorb_node = engine.memory().concept(glorb_id).unwrap();
+        assert!(
+            glorb_node.provisional,
+            "expected 'glorb' in [MotionVerb]+<UNK>+[Determiner] to remain provisional"
+        );
+        assert_eq!(glorb_node.category, SemanticCategory::Unknown);
+        assert_ne!(glorb_node.category, SemanticCategory::Location);
+
+        let walk_id = engine
+            .memory()
+            .resolve_lexeme_with_hint(&en, "walks", Some(noema_core::PartOfSpeech::MotionVerb))[0]
+            .0;
+        let sun_id = engine
+            .memory()
+            .resolve_lexeme_with_hint(&en, "sun", Some(noema_core::PartOfSpeech::Noun))[0]
+            .0;
+        assert!(
+            engine.memory().synapse_weight(glorb_id, walk_id) > 0.1
+                && engine.memory().synapse_weight(glorb_id, sun_id) > 0.1,
+            "provisional concept must link to sentence neighbors instead of hanging; actions={:?}",
+            tel.actions
+        );
+        assert!(
+            !engine
+                .memory()
+                .saved_frames_for_concepts(&[glorb_id])
+                .is_empty(),
+            "expected syntactic frame context to be captured for 'glorb'"
+        );
+    }
+
+    #[test]
+    fn definitional_learning_links_and_pulls_embedding() {
+        let device = Device::flex();
+        let config = WorkspaceConfig::default();
+        let model = WorkspaceModel::new(&config, &device);
+        let mut mem = seed_english_lexicon(config.dim);
+        let en = LanguageTag::en();
+
+        let dir_id = mem
+            .induce_anchor_noun("direction", en.clone(), &vec![0.0; config.dim], 0)
+            .unwrap();
+        let towards_id = mem.resolve_lexeme(&en, "towards")[0].0;
+        let before_cos = cosine_similarity(
+            mem.concept_embedding(towards_id).unwrap(),
+            mem.concept_embedding(dir_id).unwrap(),
+        );
+
+        let mut engine = CognitiveEngine::new(model, mem, config, device);
+        let tel = engine
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "towards is a direction".to_string(),
+            })
+            .expect("definitional utterance succeeds");
+
+        assert!(
+            tel.actions.iter().any(|a| matches!(
+                a,
+                CognitiveAction::LearnRelation {
+                    subject,
+                    target,
+                    relation: noema_core::SemanticRelationKind::Hypernym,
+                    ..
+                } if *subject == towards_id && *target == dir_id
+            )),
+            "expected LearnRelation(towards -> direction), actions={:?}",
+            tel.actions
+        );
+        assert!(engine.memory().synapse_weight(towards_id, dir_id) >= 0.70);
+
+        let after_cos = cosine_similarity(
+            engine.memory().concept_embedding(towards_id).unwrap(),
+            engine.memory().concept_embedding(dir_id).unwrap(),
+        );
+        assert!(
+            after_cos > before_cos + 0.10,
+            "expected towards embedding to move toward direction ({before_cos:.3} -> {after_cos:.3})"
+        );
+
+        // Ensure VRAM index row was updated in place via sync_modified_rows.
+        let vram_hits = engine
+            .vram_index()
+            .search_semantic_topk(engine.memory().concept_embedding(dir_id).unwrap(), 5, 0.1)
+            .unwrap();
+        assert!(
+            vram_hits.iter().any(|&(cid, _)| cid == towards_id),
+            "expected updated 'towards' vector to surface near 'direction' in VRAM, got {:?}",
+            vram_hits
+        );
+
+        // Guard: Pronoun subject `"it is a quendel"` must still induce PhysicalObject, never Hypernym.
+        let t_quendel = engine
+            .step(SensoryInput::Utterance {
+                lang: en,
+                text: "it is a quendel".to_string(),
+            })
+            .expect("quendel step succeeds");
+        assert!(
+            !t_quendel
+                .actions
+                .iter()
+                .any(|a| matches!(a, CognitiveAction::LearnRelation { .. })),
+            "pronoun frame 'it is a quendel' must NOT trigger LearnRelation"
+        );
+        assert!(
+            t_quendel.actions.iter().any(|a| matches!(
+                a,
+                CognitiveAction::InduceConcept {
+                    surface,
+                    category: SemanticCategory::PhysicalObject,
+                    ..
+                } if surface == "quendel"
+            )),
+            "expected 'it is a quendel' to remain PhysicalObject, actions={:?}",
+            t_quendel.actions
+        );
+    }
+
+    #[test]
+    fn sleep_materializes_emergent_category_and_generalizes_zero_shot() {
+        let device = Device::flex();
+        device.seed(42);
+        let config = WorkspaceConfig::default();
+        let model = WorkspaceModel::new(&config, &device);
+        let mem = seed_english_lexicon(config.dim);
+        let en = LanguageTag::en();
+
+        // Train the frame learner on representative EN corpus across all 4 core categories.
+        let mut learner = crate::frame_learner::SyntacticFrameLearner::new();
+        let baseline_sents: Vec<String> = [
+            "the traveler walked toward beach",
+            "she arrived at the kitchen",
+            "they entered forest quickly",
+            "he traveled into a city",
+            "the person ran across plain",
+            "she went from the city to hospital",
+            "the sun was over the sea",
+            "a warm river ran through forest",
+            "he entered the castle near the sea",
+            "they walked beyond that mountain",
+            "she opened the fridge",
+            "the traveler saw a warm cup",
+            "he opened the house with a lamp",
+            "they traveled without her cup",
+            "she entered the forest using this cup",
+            "it is a table",
+            "the person saw my lamp on the table",
+            "that cup was near the bridge",
+            "he saw his fridge inside the house",
+            "she opened a cup by the river",
+            "she can walk across the plain",
+            "the traveler quickly walked toward the river",
+            "the person was opening the cup",
+            "they would enter into the kitchen",
+            "he could quietly travel inside the house",
+            "the traveler opened the fridge carefully",
+            "she was suddenly running near the beach",
+            "he walked and traveled to the mountain",
+            "a traveler might see this lamp",
+            "they should open the bridge",
+            "the ocean was warm",
+            "she walked into the warm forest",
+            "he saw a warm wave",
+            "the water is very warm",
+            "this mountain was extremely warm",
+            "they entered a warm and ancient house",
+            "the city is warm and ancient",
+            "she traveled across the warm plain",
+            "a remarkably warm cup was on the table",
+            "the sea was quite warm",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        learner.train_from_corpus(&en, &mem, &baseline_sents, 16);
+
+        let baseline_cases = crate::specialists::zero_shot_unseen_test_frames();
+        let before_report = crate::specialists::evaluate_zero_shot_with_learner(
+            &mem,
+            &en,
+            &learner,
+            &baseline_cases,
+        )
+        .expect("baseline pre-sleep eval succeeds");
+
+        let mut engine = CognitiveEngine::new(model, mem, config, device).with_frame_learner(learner);
+
+        for utt in [
+            "she walks towards the sun",
+            "towards is a direction",
+            "she walks northward the sun",
+            "northward is a direction",
+            "she walks ahead the sun",
+            "ahead is a direction",
+        ] {
+            engine
+                .step(SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: utt.to_string(),
+                })
+                .expect("teaching step succeeds");
+        }
+
+        let northward_id = engine.memory().resolve_lexeme(&en, "northward")[0].0;
+        let ahead_id = engine.memory().resolve_lexeme(&en, "ahead")[0].0;
+        let towards_id = engine.memory().resolve_lexeme(&en, "towards")[0].0;
+
+        // Run sleep (12x Idle).
+        let mut mat_cat_id = None;
+        for _ in 0..12 {
+            let t = engine.step(SensoryInput::Idle).expect("idle sleep succeeds");
+            for act in &t.actions {
+                if let CognitiveAction::MaterializeCategory {
+                    category_id,
+                    name,
+                    member_count,
+                    ..
+                } = act
+                {
+                    assert_eq!(name, "direction");
+                    assert!(*member_count >= 3);
+                    mat_cat_id = Some(*category_id);
+                }
+            }
+        }
+        let cat_id = mat_cat_id.expect("expected sleep to materialize Emergent(direction)");
+        assert_eq!(engine.frame_learner().num_classes(), 5);
+
+        for cid in [towards_id, northward_id, ahead_id] {
+            let node = engine.memory().concept(cid).unwrap();
+            assert_eq!(node.emergent_category, Some(cat_id));
+            assert!(!node.provisional);
+        }
+
+        // Zero-shot unseen generalization onto brand-new word `"zentrix"`.
+        let t_zentrix = engine
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "she walks zentrix the sun".to_string(),
+            })
+            .expect("zero-shot emergent utterance succeeds");
+        let zentrix_id = engine
+            .memory()
+            .resolve_lexeme(&en, "zentrix")
+            .first()
+            .map(|&(id, _)| id)
+            .expect("zentrix induced");
+        let zentrix_node = engine.memory().concept(zentrix_id).unwrap();
+        assert_eq!(
+            zentrix_node.emergent_category,
+            Some(cat_id),
+            "expected unseen 'zentrix' to be predicted zero-shot as Emergent(direction), actions={:?}",
+            t_zentrix.actions
+        );
+        assert!(!zentrix_node.provisional);
+
+        // Existing baseline 4-category frames remain intact (no forgetting).
+        let after_report = crate::specialists::evaluate_zero_shot_with_learner(
+            engine.memory(),
+            &en,
+            engine.frame_learner(),
+            &baseline_cases,
+        )
+        .expect("baseline post-sleep eval succeeds");
+        assert!(
+            after_report.overall_accuracy >= 0.85
+                && after_report.overall_accuracy >= before_report.overall_accuracy - 0.025,
+            "emergent learning degraded 4-class zero-shot accuracy ({:.1}% -> {:.1}%): misses={:?}",
+            before_report.overall_accuracy * 100.0,
+            after_report.overall_accuracy * 100.0,
+            after_report.misses
+        );
+
+        // Save & reload live session preserving emergent categories, relations, frames, and 5-class learner.
+        let sess_dir = std::env::temp_dir().join(format!(
+            "noema_m7_sess_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&sess_dir);
+        crate::session::save_live_session(&engine, &sess_dir).expect("save session succeeds");
+        let (reloaded_mem, reloaded_fl) = crate::session::load_live_session(&sess_dir)
+            .expect("load session succeeds")
+            .expect("session files exist");
+        let _ = std::fs::remove_dir_all(&sess_dir);
+
+        assert_eq!(reloaded_mem.emergent_categories().len(), 1);
+        assert_eq!(reloaded_mem.emergent_categories()[0].name, "direction");
+        assert!(!reloaded_mem.relations().is_empty());
+        assert_eq!(reloaded_fl.num_classes(), 5);
     }
 }
