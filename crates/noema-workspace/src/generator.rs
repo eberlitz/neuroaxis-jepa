@@ -163,6 +163,27 @@ pub fn generate_conceptual_response(
         }
     }
 
+    if let Some(CognitiveAction::ConsolidateNeuralWeights {
+        jepa_windows,
+        policy_samples,
+        ..
+    }) = epoch_actions
+        .iter()
+        .find(|a| matches!(a, CognitiveAction::ConsolidateNeuralWeights { .. }))
+    {
+        if is_pt {
+            return format!(
+                "sono consolidou pesos neurais (JEPA {} janelas, política {} traços).",
+                jepa_windows, policy_samples
+            );
+        } else {
+            return format!(
+                "sleep consolidated neural weights (JEPA {} windows, policy {} traces).",
+                jepa_windows, policy_samples
+            );
+        }
+    }
+
     // 0b. Verbalize natural-language definitional relations (`"X is a Y"` / `"X é um Y"`).
     if let Some(CognitiveAction::LearnRelation {
         subject,

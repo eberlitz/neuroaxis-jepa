@@ -11,7 +11,8 @@ use burn::prelude::*;
 use burn::tensor::DeviceKind;
 use noema_core::{
     CognitiveAction, ConceptId, DEFAULT_CONCEPT_DIM, EpochTelemetry, LanguageTag, PartOfSpeech,
-    SensoryInput, SpecialistKind, blend_unit_vecs, deterministic_unit_vec, l2_norm, stable_hash,
+    PolicyActionKind, SensoryInput, SpecialistKind, blend_unit_vecs, deterministic_unit_vec,
+    l2_norm, stable_hash,
 };
 use noema_grounding::eval::{encode_concepts_matrix, query_free_text_top_k};
 use noema_grounding::{
@@ -22,14 +23,14 @@ use noema_ingest::{Cifar100Dataset, Cifar100Split, WordNetCorpus, align_cifar100
 use noema_memory::seed_english_lexicon;
 use noema_workspace::{
     ActiveInferencePolicy, CognitiveEngine, NUM_SPECIALISTS, NeurogenesisConfig, PolicyConfig,
-    PolicyTrainConfig, RimConfig, RimSpecialistBank, RimTrainConfig, SyntacticFrameLearner,
-    VicRegJepaConfig, WorkspaceConfig, WorkspaceModel, WorldEpisode, build_narrative_episodes,
-    build_policy_training_dataset, build_rim_training_episodes, capture_english_baseline,
-    evaluate_active_inference_policy, evaluate_bilingual_transfer, evaluate_persistence_probe,
-    evaluate_world_model, evaluate_zero_shot_generalization, load_dynamic_rims_into_engine,
-    load_live_session, run_portuguese_curriculum, save_live_session,
-    train_active_inference_policy, train_jepa_bptt, train_jepa_steps, train_rim_specialists,
-    zero_shot_unseen_test_frames,
+    PolicyTrainConfig, RimConfig, RimSpecialistBank, RimTrainConfig, SleepPlasticityConfig,
+    SyntacticFrameLearner, VicRegJepaConfig, WorkspaceConfig, WorkspaceModel, WorldEpisode,
+    build_narrative_episodes, build_policy_training_dataset, build_rim_training_episodes,
+    capture_english_baseline, evaluate_active_inference_policy, evaluate_bilingual_transfer,
+    evaluate_persistence_probe, evaluate_world_model, evaluate_zero_shot_generalization,
+    load_live_session, load_session_neural_state_into_engine, run_portuguese_curriculum,
+    save_live_session, train_active_inference_policy, train_jepa_bptt, train_jepa_steps,
+    train_rim_specialists, zero_shot_unseen_test_frames,
 };
 
 fn main() -> ExitCode {
@@ -47,6 +48,7 @@ fn main() -> ExitCode {
         "chat" => run_chat(&args[2..]),
         "grounded-demo" => run_grounded_demo(&args[2..]),
         "neurogenesis-demo" => run_neurogenesis_demo(),
+        "plasticity-demo" => run_plasticity_demo(),
         "bench-vram" => run_bench_vram(&args[2..]),
         "help" | "--help" | "-h" => {
             print_usage();
@@ -78,6 +80,7 @@ fn print_usage() {
     println!("  noema chat [--lang en|pt] [--session DIR] [--starter] Interactive REPL + live online teaching & persistence");
     println!("  noema grounded-demo                            Run 5-act 256d demo with real WordNet + sleep");
     println!("  noema neurogenesis-demo                        Run sleep RIM specialist neurogenesis & pruning showcase");
+    println!("  noema plasticity-demo                          Run lifelong sleep JEPA+policy mixed-replay consolidation demo");
     println!("  noema bench-vram [--concepts N] [--epochs E]   Benchmark 100k+ VRAM concepts & sleep loop");
 }
 
@@ -958,6 +961,19 @@ fn print_telemetry(t: &EpochTelemetry) {
             } => {
                 println!(
                     "           action=PruneSpecialist(id={specialist_id}, name=\"{name}\", reason=\"{reason}\", merged_into={merged_into:?})"
+                );
+            }
+            CognitiveAction::ConsolidateNeuralWeights {
+                jepa_windows,
+                jepa_loss_before,
+                jepa_loss_after,
+                policy_samples,
+                explicit_feedback_count,
+                policy_loss_before,
+                policy_loss_after,
+            } => {
+                println!(
+                    "           action=ConsolidateNeuralWeights(jepa_win={jepa_windows}: {jepa_loss_before:.3}->{jepa_loss_after:.3}, policy_n={policy_samples} [fb={explicit_feedback_count}]: {policy_loss_before:.3}->{policy_loss_after:.3})"
                 );
             }
             CognitiveAction::StoreEpisode {
@@ -2047,8 +2063,16 @@ fn load_engine_for_session(
     }
 
     if resumed {
-        let _ = load_dynamic_rims_into_engine(&mut engine, session_dir)
-            .map_err(|e| format!("failed loading dynamic RIMs: {e}"))?;
+        let neural_report = load_session_neural_state_into_engine(&mut engine, session_dir)
+            .map_err(|e| format!("failed loading neural session weights: {e}"))?;
+        if neural_report.loaded_jepa || neural_report.loaded_policy || neural_report.loaded_dynamic_rims > 0 {
+            println!(
+                "Resumed adapted session neural state: jepa={}, policy={}, dynamic_rims={}",
+                neural_report.loaded_jepa,
+                neural_report.loaded_policy,
+                neural_report.loaded_dynamic_rims
+            );
+        }
     }
 
     Ok((engine, resumed))
@@ -2263,6 +2287,286 @@ fn run_neurogenesis_demo() -> Result<(), String> {
     Ok(())
 }
 
+fn run_plasticity_demo() -> Result<(), String> {
+    let data_root = default_data_root();
+    let cache_dir = data_root.join("cache");
+    let ckpt_dir = data_root.join("checkpoints");
+    let ground_ckpt = ckpt_dir.join("grounding_256d.bpk");
+    if !ground_ckpt.is_file() {
+        return Err(format!(
+            "missing checkpoint '{}'. Run `noema train-grounding` first.",
+            ground_ckpt.display()
+        ));
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+
+    let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset error: {e}"))?;
+    let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
+        .map_err(|e| format!("WordNet parse failed: {e}"))?;
+    let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
+        .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
+    let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
+        .map_err(|e| format!("alignment failed: {e}"))?;
+    let lexicon = SelectedLexicon::build(&wn, &cifar_keys, 4_000);
+
+    let infer_device = gpu_device.clone().without_autodiff();
+    let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&ground_ckpt)
+        .map_err(|e| format!("failed loading grounding checkpoint: {e}"))?;
+    let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
+        .map_err(|e| format!("hydration failed: {e}"))?;
+
+    let ws_cfg = WorkspaceConfig {
+        num_slots: 8,
+        dim: DEFAULT_CONCEPT_DIM,
+        memory_decay: 0.05,
+    };
+    let ws_model = if ckpt_dir.join("workspace_jepa_256d.bpk").is_file() {
+        WorkspaceModel::new(&ws_cfg, &infer_device)
+            .load_checkpoint(&ckpt_dir.join("workspace_jepa_256d.bpk"))
+            .map_err(|e| format!("failed loading workspace checkpoint: {e}"))?
+    } else {
+        WorkspaceModel::new(&ws_cfg, &infer_device)
+    };
+    let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg.clone(), gpu_device.clone())
+        .with_sleep_config(noema_memory::SleepConfig {
+            idle_trigger_streak: 6,
+            sleep_interval_ticks: 12,
+            ..Default::default()
+        })
+        .with_sleep_plasticity_config(SleepPlasticityConfig {
+            window_len: 8,
+            window_stride: 4,
+            min_live_jepa_windows: 2,
+            min_jepa_surprise: 0.25,
+            jepa_steps: 8,
+            jepa_lr: 3.0e-3,
+            policy_steps: 18,
+            policy_lr: 4.0e-3,
+            lambda_policy_distill: 1.45,
+            explicit_feedback_weight: 4.5,
+            anchor_policy_count: 96,
+            max_policy_kl: 0.20,
+            ..Default::default()
+        });
+
+    if ckpt_dir.join("rim_specialists_256d.bpk").is_file() {
+        let rim = RimSpecialistBank::new(&RimConfig::for_dim(DEFAULT_CONCEPT_DIM), &infer_device)
+            .load_checkpoint(&ckpt_dir.join("rim_specialists_256d.bpk"))
+            .map_err(|e| format!("failed loading RIM checkpoint: {e}"))?;
+        engine = engine.with_rim_bank(rim);
+    }
+    if ckpt_dir.join("policy_256d.bpk").is_file() {
+        let pol = ActiveInferencePolicy::new(&PolicyConfig::for_dim(DEFAULT_CONCEPT_DIM), &infer_device)
+            .load_checkpoint(&ckpt_dir.join("policy_256d.bpk"))
+            .map_err(|e| format!("failed loading policy checkpoint: {e}"))?;
+        engine = engine.with_policy(pol);
+    }
+    if ckpt_dir.join("frame_learner_bilingual.json").is_file() {
+        let fl = SyntacticFrameLearner::load_json(&ckpt_dir.join("frame_learner_bilingual.json"))
+            .map_err(|e| format!("failed loading frame learner: {e}"))?;
+        engine = engine.with_frame_learner(fl);
+    }
+
+    let en = LanguageTag::en();
+    let cycle_vecs: Vec<Vec<f32>> = (0..4)
+        .map(|i| {
+            deterministic_unit_vec(
+                stable_hash(format!("noema_m9_novel_cycle_{i}").as_bytes()),
+                DEFAULT_CONCEPT_DIM,
+            )
+        })
+        .collect();
+    let val_policy_set = build_policy_training_dataset(engine.memory(), 120, 0x9999);
+    let (_, _, base_acc_before) =
+        evaluate_active_inference_policy(engine.policy(), &val_policy_set, 32, engine.device())
+            .map_err(|e| format!("pre-sleep policy eval failed: {e}"))?;
+
+    println!("\n=== Act 1: Pre-Sleep Baseline & Novel Cyclic Sequence Surprise ===");
+    let base_utt = engine
+        .step(SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "the traveler walked toward the forest".to_string(),
+        })
+        .map_err(|e| format!("baseline utterance failed: {e}"))?;
+    let p_focus_before = base_utt
+        .policy_probs
+        .iter()
+        .find(|(k, _)| *k == PolicyActionKind::FocusAssociation)
+        .map(|(_, p)| *p)
+        .unwrap_or(0.0);
+    print_telemetry(&base_utt);
+
+    // Prime S0 and measure 4 transitions (S1, S2, S3, S0).
+    engine
+        .step(SensoryInput::VisualPrototype {
+            embedding: cycle_vecs[0].clone(),
+            label_hint: None,
+        })
+        .map_err(|e| format!("prime S0 failed: {e}"))?;
+    let mut pre_surp = Vec::with_capacity(4);
+    for idx in [1usize, 2, 3, 0] {
+        let t = engine
+            .step(SensoryInput::VisualPrototype {
+                embedding: cycle_vecs[idx].clone(),
+                label_hint: None,
+            })
+            .map_err(|e| format!("pre probe failed: {e}"))?;
+        pre_surp.push(t.prediction_surprise);
+    }
+    let surprise_pre = pre_surp.iter().sum::<f32>() / (pre_surp.len() as f32);
+    println!(
+        "Pre-sleep: novel cycle mean surprise = {surprise_pre:.3} | focus_prob = {p_focus_before:.3} | held-out policy val_acc = {:.1}%",
+        base_acc_before * 100.0
+    );
+
+    println!("\n=== Act 2: Online Exposure + Live Explicit Feedback ===");
+    for cycle in 0..4 {
+        for emb in &cycle_vecs {
+            engine
+                .step(SensoryInput::VisualPrototype {
+                    embedding: emb.clone(),
+                    label_hint: None,
+                })
+                .map_err(|e| format!("exposure step failed: {e}"))?;
+        }
+        if cycle < 3 {
+            engine
+                .step(SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "the traveler walked toward the forest".to_string(),
+                })
+                .map_err(|e| format!("feedback utterance failed: {e}"))?;
+            engine.record_policy_feedback(Some(PolicyActionKind::FocusAssociation), 1.0);
+        }
+    }
+    let p_stats_before_sleep = engine.plasticity_stats();
+    println!(
+        "Buffered during wakefulness: pending_jepa_windows={}, pending_explicit_feedback={}, pending_policy_samples={}",
+        p_stats_before_sleep.pending_jepa_windows,
+        p_stats_before_sleep.pending_explicit_feedback,
+        p_stats_before_sleep.pending_policy_samples
+    );
+
+    println!("\n=== Act 3: Sleep Mixed-Replay Consolidation + Anchor Distillation (GPU) ===");
+    let t_sleep = Instant::now();
+    let mut consolidated = false;
+    for _ in 0..10 {
+        let t = engine
+            .step(SensoryInput::Idle)
+            .map_err(|e| format!("sleep step failed: {e}"))?;
+        if t.actions
+            .iter()
+            .any(|a| matches!(a, CognitiveAction::ConsolidateNeuralWeights { .. }))
+        {
+            consolidated = true;
+            print_telemetry(&t);
+            break;
+        }
+    }
+    let sleep_ms = t_sleep.elapsed().as_secs_f64() * 1000.0;
+    if !consolidated {
+        return Err("expected ConsolidateNeuralWeights during sleep".to_string());
+    }
+    let stats_after = engine.plasticity_stats();
+    println!(
+        "GPU sleep plasticity finished in {sleep_ms:.1} ms | jepa_updates={} (rollbacks={}) | policy_updates={} (rollbacks={})",
+        stats_after.jepa_updates,
+        stats_after.jepa_rollbacks,
+        stats_after.policy_updates,
+        stats_after.policy_rollbacks
+    );
+
+    println!("\n=== Act 4: Post-Sleep Surprise Drop, Policy Teaching, Anchor Retention & Session Reload ===");
+    engine
+        .step(SensoryInput::VisualPrototype {
+            embedding: cycle_vecs[0].clone(),
+            label_hint: None,
+        })
+        .map_err(|e| format!("post prime S0 failed: {e}"))?;
+    let mut post_surp = Vec::with_capacity(4);
+    for idx in [1usize, 2, 3, 0] {
+        let t = engine
+            .step(SensoryInput::VisualPrototype {
+                embedding: cycle_vecs[idx].clone(),
+                label_hint: None,
+            })
+            .map_err(|e| format!("post probe failed: {e}"))?;
+        post_surp.push(t.prediction_surprise);
+    }
+    let surprise_post = post_surp.iter().sum::<f32>() / (post_surp.len() as f32);
+
+    let post_utt = engine
+        .step(SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "the traveler walked toward the forest".to_string(),
+        })
+        .map_err(|e| format!("post utterance failed: {e}"))?;
+    let p_focus_after = post_utt
+        .policy_probs
+        .iter()
+        .find(|(k, _)| *k == PolicyActionKind::FocusAssociation)
+        .map(|(_, p)| *p)
+        .unwrap_or(0.0);
+    print_telemetry(&post_utt);
+
+    let (_, _, base_acc_after) =
+        evaluate_active_inference_policy(engine.policy(), &val_policy_set, 32, engine.device())
+            .map_err(|e| format!("post-sleep policy eval failed: {e}"))?;
+    println!(
+        "Post-sleep: novel cycle mean surprise {surprise_pre:.3} -> {surprise_post:.3} | focus_prob {p_focus_before:.3} -> {p_focus_after:.3} | held-out policy val_acc = {:.1}%",
+        base_acc_after * 100.0
+    );
+
+    // Save & reload adapted session neural checkpoints (evaluating before cleaning temp dir!).
+    let tmp_sess = std::env::temp_dir().join(format!("noema_plasticity_demo_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_sess);
+    save_live_session(&engine, &tmp_sess).map_err(|e| format!("session save failed: {e}"))?;
+    let (rel_mem, rel_fl) = load_live_session(&tmp_sess)
+        .map_err(|e| format!("session load failed: {e}"))?
+        .ok_or_else(|| "missing saved session".to_string())?;
+    let mut reloaded = CognitiveEngine::new(
+        WorkspaceModel::new(&ws_cfg, &infer_device),
+        rel_mem,
+        ws_cfg,
+        gpu_device,
+    )
+    .with_frame_learner(rel_fl);
+    let neural_load = load_session_neural_state_into_engine(&mut reloaded, &tmp_sess)
+        .map_err(|e| format!("neural reload failed: {e}"))?;
+    let rel_t = reloaded
+        .step(SensoryInput::Utterance {
+            lang: en,
+            text: "the traveler walked toward the forest".to_string(),
+        })
+        .map_err(|e| format!("reloaded step failed: {e}"))?;
+    let _ = std::fs::remove_dir_all(&tmp_sess);
+    println!(
+        "Session persistence reloaded: jepa={}, policy={}, post_reload_energy={:.3}",
+        neural_load.loaded_jepa, neural_load.loaded_policy, rel_t.workspace_energy
+    );
+
+    if !surprise_post.is_finite() || surprise_post >= surprise_pre {
+        return Err(format!(
+            "expected novel cycle surprise to decrease after sleep: {surprise_pre:.3} -> {surprise_post:.3}"
+        ));
+    }
+    if !p_focus_after.is_finite() || p_focus_after <= p_focus_before {
+        return Err(format!(
+            "expected taught FocusAssociation probability to increase: {p_focus_before:.3} -> {p_focus_after:.3}"
+        ));
+    }
+    if base_acc_after < 0.85 {
+        return Err(format!(
+            "expected held-out policy accuracy >= 85% after sleep, got {:.1}%",
+            base_acc_after * 100.0
+        ));
+    }
+    Ok(())
+}
+
 fn print_chat_help() {
     println!("Interactive `noema chat` commands:");
     println!("  <text>                         Send utterance in active language");
@@ -2272,7 +2576,9 @@ fn print_chat_help() {
     println!("  /teach <lang> <word> = <en>    Bind foreign word online onto existing English concept");
     println!("  /sleep                         Run 12 Idle ticks to trigger sleep consolidation");
     println!("  /inspect <word>                Inspect concept category, POS, relations & edges");
-    println!("  /stats                         Show memory graph & engine stats");
+    println!("  /good | /bad                   Reinforce (+) or penalize (-) last policy choice for next sleep");
+    println!("  /prefer <ruminate|focus|store|respond>  Teach preferred action on the previous context");
+    println!("  /stats                         Show memory graph, plasticity & engine stats");
     println!("  /save                          Persist live session (memory.cbor + frame_learner.json)");
     println!("  /help                          Show this help");
     println!("  /quit                          Save (if modified) and exit");
@@ -2339,8 +2645,9 @@ fn run_chat(args: &[String]) -> Result<(), String> {
                     .collect::<Vec<_>>()
                     .join(", ")
             };
+            let ps = engine.plasticity_stats();
             println!(
-                "epoch={} | lang={} | concepts={} | synapses={} (mean_deg={:.2}, max_deg={}) | episodes={} | sleep_cycles={} | emergent_cats={} ({}) | dyn_rims={}",
+                "epoch={} | lang={} | concepts={} | synapses={} (mean_deg={:.2}, max_deg={}) | episodes={} | sleep_cycles={} | emergent_cats={} ({}) | dyn_rims={} | plasticity(jepa_upd={}, pol_upd={}, pend_fb={})",
                 engine.epoch(),
                 engine.preferred_lang(),
                 m.concept_count(),
@@ -2351,8 +2658,50 @@ fn run_chat(args: &[String]) -> Result<(), String> {
                 engine.sleep_cycles(),
                 m.emergent_categories().len(),
                 ec_summary,
-                engine.dynamic_specialist_count()
+                engine.dynamic_specialist_count(),
+                ps.jepa_updates,
+                ps.policy_updates,
+                ps.pending_explicit_feedback
             );
+            continue;
+        }
+        if trimmed == "/good" {
+            if engine.record_policy_feedback(None, 1.0) {
+                dirty = true;
+                println!("Recorded positive policy feedback (+1.0) for next sleep consolidation.");
+            } else {
+                println!("Send at least one utterance or visual step before giving feedback.");
+            }
+            continue;
+        }
+        if trimmed == "/bad" {
+            if engine.record_policy_feedback(None, -1.0) {
+                dirty = true;
+                println!("Recorded negative policy feedback (-1.0) for next sleep consolidation.");
+            } else {
+                println!("Send at least one utterance or visual step before giving feedback.");
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/prefer ") {
+            let target = match rest.trim().to_ascii_lowercase().as_str() {
+                "ruminate" | "internal_ruminate" => Some(PolicyActionKind::InternalRuminate),
+                "focus" | "focus_association" => Some(PolicyActionKind::FocusAssociation),
+                "store" | "store_episode" => Some(PolicyActionKind::StoreEpisode),
+                "respond" | "emit" | "emit_response" => Some(PolicyActionKind::EmitConceptualResponse),
+                _ => None,
+            };
+            match target {
+                Some(kind) => {
+                    if engine.record_policy_feedback(Some(kind), 1.0) {
+                        dirty = true;
+                        println!("Recorded preference for '{}' on latest context (consolidates on /sleep).", kind);
+                    } else {
+                        println!("Send at least one input before teaching an action preference.");
+                    }
+                }
+                None => println!("Usage: /prefer <ruminate|focus|store|respond>"),
+            }
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("/inspect ") {

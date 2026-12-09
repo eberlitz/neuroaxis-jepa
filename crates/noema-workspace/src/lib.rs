@@ -7,6 +7,7 @@ pub mod frame_learner;
 pub mod generator;
 pub mod model;
 pub mod neurogenesis;
+pub mod plasticity;
 pub mod policy;
 pub mod rim;
 pub mod session;
@@ -30,6 +31,7 @@ pub use neurogenesis::{
     DynamicRimCellModule, DynamicRimPool, DynamicRimSpecialist, DynamicSpecialistSummary,
     NeurogenesisConfig,
 };
+pub use plasticity::{NeuralPlasticityStats, SleepPlasticityConfig, SleepPlasticityEngine};
 pub use policy::{
     ActiveInferencePolicy, NUM_POLICY_ACTIONS, POLICY_CUE_DIM, PolicyConfig, PolicyCueFeatures,
     PolicyEpochReport, PolicyEpisodeSample, PolicyTrainConfig, build_policy_training_dataset,
@@ -41,7 +43,8 @@ pub use rim::{
     evaluate_rim_specialists, train_rim_specialists,
 };
 pub use session::{
-    SessionPaths, load_dynamic_rims_into_engine, load_live_session, save_live_session,
+    SessionNeuralLoadReport, SessionPaths, load_dynamic_rims_into_engine, load_live_session,
+    load_session_neural_state_into_engine, save_live_session,
 };
 pub use specialists::{
     CausalTemporalSpecialist, InductionPrediction, MultimodalLanguageSpecialist, ResolvedUtterance,

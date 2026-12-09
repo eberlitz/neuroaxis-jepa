@@ -199,7 +199,7 @@ fn validate_episodes(episodes: &[WorldEpisode], dim: usize) -> Result<usize, Wor
     Ok(min_len)
 }
 
-fn build_batch_matrix(
+pub(crate) fn build_batch_matrix(
     episodes: &[&WorldEpisode],
     selector: impl Fn(&WorldEpisode) -> &[f32],
     dim: usize,
@@ -213,7 +213,7 @@ fn build_batch_matrix(
     Tensor::<2>::from_data(TensorData::new(flat, [b, dim]), device)
 }
 
-fn build_mask_tensor(
+pub(crate) fn build_mask_tensor(
     episodes: &[&WorldEpisode],
     t: usize,
     device: &Device,
@@ -242,7 +242,7 @@ fn build_mask_tensor(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn unroll_bptt_chunk(
+pub(crate) fn unroll_bptt_chunk(
     model: &WorkspaceModel,
     episodes: &[&WorldEpisode],
     mut slots: Tensor<3>,

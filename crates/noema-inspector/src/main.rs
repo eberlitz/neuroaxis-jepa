@@ -22,8 +22,8 @@ use noema_ingest::{Cifar100Dataset, WordNetCorpus, align_cifar100_to_wordnet, en
 use noema_memory::seed_english_lexicon;
 use noema_workspace::{
     ActiveInferencePolicy, CognitiveEngine, PolicyConfig, RimConfig, RimSpecialistBank,
-    SyntacticFrameLearner, WorkspaceConfig, WorkspaceModel, load_dynamic_rims_into_engine,
-    load_live_session, save_live_session,
+    SyntacticFrameLearner, WorkspaceConfig, WorkspaceModel, load_live_session,
+    load_session_neural_state_into_engine, save_live_session,
 };
 
 const HISTORY_CAPACITY: usize = 80;
@@ -156,6 +156,14 @@ impl InspectorApp {
                     ..
                 } => notes.push(format!(
                     "-PruneRim({specialist_id}:'{name}', {reason})"
+                )),
+                CognitiveAction::ConsolidateNeuralWeights {
+                    jepa_windows,
+                    policy_samples,
+                    explicit_feedback_count,
+                    ..
+                } => notes.push(format!(
+                    "+NeuralSleep(jepa={jepa_windows}, pol={policy_samples}, fb={explicit_feedback_count})"
                 )),
                 CognitiveAction::StoreEpisode { .. } => notes.push("+StoreEp".to_string()),
                 _ => {}
@@ -726,6 +734,49 @@ impl eframe::App for InspectorApp {
                     } else {
                         ui.weak("Waiting for epoch 1.");
                     }
+                    ui.horizontal_wrapped(|ui| {
+                        let mut record_fb = |pref: Option<PolicyActionKind>, rew: f32, msg: &str| {
+                            if self.engine.record_policy_feedback(pref, rew) {
+                                self.dirty = true;
+                                self.status_banner = msg.to_string();
+                            }
+                        };
+                        if ui.small_button("Good").clicked() {
+                            record_fb(None, 1.0, "Queued +1.0 policy feedback for sleep.");
+                        }
+                        if ui.small_button("Bad").clicked() {
+                            record_fb(None, -1.0, "Queued -1.0 policy penalty for sleep.");
+                        }
+                        if ui.small_button("Focus").clicked() {
+                            record_fb(
+                                Some(PolicyActionKind::FocusAssociation),
+                                1.0,
+                                "Queued FocusAssociation preference for sleep.",
+                            );
+                        }
+                        if ui.small_button("Store").clicked() {
+                            record_fb(
+                                Some(PolicyActionKind::StoreEpisode),
+                                1.0,
+                                "Queued StoreEpisode preference for sleep.",
+                            );
+                        }
+                        if ui.small_button("Respond").clicked() {
+                            record_fb(
+                                Some(PolicyActionKind::EmitConceptualResponse),
+                                1.0,
+                                "Queued EmitConceptualResponse preference for sleep.",
+                            );
+                        }
+                    });
+                    let ps = self.engine.plasticity_stats();
+                    ui.small(format!(
+                        "Sleep Plasticity: JEPA={}, Policy={} (win={}, fb={})",
+                        ps.jepa_updates,
+                        ps.policy_updates,
+                        ps.pending_jepa_windows,
+                        ps.pending_explicit_feedback
+                    ));
 
                     ui.add_space(8.0);
                     let energies: Vec<f32> =
@@ -1054,8 +1105,8 @@ fn build_engine(
     }
 
     if resumed {
-        let _ = load_dynamic_rims_into_engine(&mut engine, session_dir)
-            .map_err(|e| format!("failed loading dynamic RIMs: {e}"))?;
+        let _ = load_session_neural_state_into_engine(&mut engine, session_dir)
+            .map_err(|e| format!("failed loading neural session state: {e}"))?;
     }
 
     Ok((engine, banner))

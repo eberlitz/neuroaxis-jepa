@@ -340,6 +340,16 @@ pub enum CognitiveAction {
         reason: String,
         merged_into: Option<SpecialistId>,
     },
+    /// Lifelong neural plasticity pass consolidating WorkspaceModel (JEPA) and/or ActiveInferencePolicy during sleep.
+    ConsolidateNeuralWeights {
+        jepa_windows: usize,
+        jepa_loss_before: f32,
+        jepa_loss_after: f32,
+        policy_samples: usize,
+        explicit_feedback_count: usize,
+        policy_loss_before: f32,
+        policy_loss_after: f32,
+    },
     /// Intentionally consolidate a salient episodic snapshot in Modern Hopfield memory.
     StoreEpisode { surprise: f32, active_count: usize },
     /// Emit a conceptual response grounded in active workspace concepts.

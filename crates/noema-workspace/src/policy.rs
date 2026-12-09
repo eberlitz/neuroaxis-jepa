@@ -161,7 +161,7 @@ impl ActiveInferencePolicy {
         (probs, value, free_energy)
     }
 
-    fn forward_full(
+    pub(crate) fn forward_full(
         &self,
         workspace_summary: Tensor<2>,
         context_state: Tensor<2>,
@@ -412,7 +412,7 @@ fn validate_policy_samples(samples: &[PolicyEpisodeSample], dim: usize) -> Resul
     Ok(())
 }
 
-fn pack_policy_batch(
+pub(crate) fn pack_policy_batch(
     batch: &[&PolicyEpisodeSample],
     dim: usize,
     device: &Device,

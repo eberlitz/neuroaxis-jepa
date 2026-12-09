@@ -14,6 +14,7 @@ use crate::frame_learner::SyntacticFrameLearner;
 use crate::generator::generate_conceptual_response;
 use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel, l2_normalize_rows};
 use crate::neurogenesis::{DynamicRimPool, DynamicSpecialistSummary, NeurogenesisConfig};
+use crate::plasticity::{NeuralPlasticityStats, SleepPlasticityConfig, SleepPlasticityEngine};
 use crate::policy::{
     ActiveInferencePolicy, NUM_POLICY_ACTIONS, POLICY_CUE_DIM, PolicyConfig, PolicyCueFeatures,
     ranked_policy_probs,
@@ -34,6 +35,7 @@ pub struct CognitiveEngine {
     rim_states: Tensor<2>,
     rim_activation_counts: [u64; NUM_SPECIALISTS],
     policy: ActiveInferencePolicy,
+    plasticity: SleepPlasticityEngine,
     frame_learner: SyntacticFrameLearner,
     memory: AssociativeMemory,
     vram_index: VramMemoryIndex,
@@ -72,6 +74,7 @@ impl CognitiveEngine {
         let max_eps = 2048usize.max(memory.episode_count());
         let vram_index = VramMemoryIndex::new_from_memory(&memory, max_eps, infer_device.clone());
         let num_slots = config.num_slots;
+        let plasticity = SleepPlasticityEngine::new(config.dim, SleepPlasticityConfig::default());
 
         Self {
             model: valid_model,
@@ -79,6 +82,7 @@ impl CognitiveEngine {
             rim_states,
             rim_activation_counts: [0; NUM_SPECIALISTS],
             policy,
+            plasticity,
             frame_learner: SyntacticFrameLearner::new(),
             memory,
             vram_index,
@@ -155,6 +159,53 @@ impl CognitiveEngine {
     /// Immutable access to the Active Inference policy head.
     pub fn policy(&self) -> &ActiveInferencePolicy {
         &self.policy
+    }
+
+    /// Replaces the live Active Inference policy head cleanly (converted to inference mode).
+    pub fn replace_policy(&mut self, policy: ActiveInferencePolicy) {
+        self.policy = policy.valid().to_device(&self.device);
+    }
+
+    /// Immutable access to the recurrent Global Workspace + JEPA world model.
+    pub fn model(&self) -> &WorkspaceModel {
+        &self.model
+    }
+
+    /// Replaces the live Global Workspace + JEPA world model cleanly (converted to inference mode).
+    pub fn replace_workspace_model(&mut self, model: WorkspaceModel) {
+        self.model = model.valid().to_device(&self.device);
+    }
+
+    /// Active Global Workspace dimension & slot configuration.
+    pub fn workspace_config(&self) -> &WorkspaceConfig {
+        &self.config
+    }
+
+    /// Overrides offline sleep neural plasticity hyperparameters.
+    pub fn with_sleep_plasticity_config(mut self, cfg: SleepPlasticityConfig) -> Self {
+        self.plasticity.set_config(cfg);
+        self
+    }
+
+    /// Attaches explicit user feedback (`preferred` action and/or scalar `reward` in `[-1, 1]`)
+    /// to the most recent policy decision for offline mixed-replay consolidation during sleep.
+    pub fn record_policy_feedback(
+        &mut self,
+        preferred: Option<PolicyActionKind>,
+        reward: f32,
+    ) -> bool {
+        self.plasticity.record_policy_feedback(preferred, reward)
+    }
+
+    /// Returns sleep plasticity statistics and buffered sample counts.
+    pub fn plasticity_stats(&self) -> NeuralPlasticityStats {
+        self.plasticity.stats()
+    }
+
+    /// Total completed sleep neural consolidation updates across JEPA + Policy.
+    pub fn neural_plasticity_updates(&self) -> u64 {
+        let s = self.plasticity.stats();
+        s.jepa_updates.saturating_add(s.policy_updates)
     }
 
     /// Attaches a pre-trained [`SyntacticFrameLearner`] for multilingual zero-shot induction.
@@ -535,6 +586,16 @@ impl CognitiveEngine {
                 &self.device,
             )?;
             actions.extend(neuro_actions);
+
+            if let Some(neural_action) = self.plasticity.consolidate_sleep(
+                &mut self.model,
+                &mut self.policy,
+                &self.config,
+                &self.memory,
+                &self.device,
+            )? {
+                actions.push(neural_action);
+            }
         }
 
         // 6. Competitive RIM bank + burn Global Workspace on device with ONE packed upload and ONE readback.
@@ -748,18 +809,19 @@ impl CognitiveEngine {
             .filter(|v| v.is_finite())
             .unwrap_or(0.0);
 
+        let direct_top_strength = direct_active
+            .iter()
+            .map(|(_, s)| *s)
+            .fold(0.0f32, f32::max)
+            .clamp(0.0, 1.0);
+        let has_provisional_or_emergent = direct_active.iter().any(|&(cid, _)| {
+            self.memory
+                .concept(cid)
+                .map(|c| c.provisional || c.emergent_category.is_some())
+                .unwrap_or(false)
+        });
+
         if !is_idle && l2_norm(&sensory_vec) > 1e-4 {
-            let direct_top_strength = direct_active
-                .iter()
-                .map(|(_, s)| *s)
-                .fold(0.0f32, f32::max)
-                .clamp(0.0, 1.0);
-            let has_provisional_or_emergent = direct_active.iter().any(|&(cid, _)| {
-                self.memory
-                    .concept(cid)
-                    .map(|c| c.provisional || c.emergent_category.is_some())
-                    .unwrap_or(false)
-            });
             let mut label_hint = direct_active.iter().find_map(|&(cid, _)| {
                 let is_closed = self
                     .memory
@@ -803,8 +865,22 @@ impl CognitiveEngine {
             );
         }
 
+        let is_novel_step =
+            !is_idle && (direct_top_strength < 0.60 || unknown_ratio > 0.0 || has_provisional_or_emergent);
         self.slots = next_slots;
         self.rim_states = next_rim_states;
+        self.plasticity.observe_step(
+            &sensory_vec,
+            &memory_vec,
+            &next_summary,
+            &next_context_vec,
+            policy_cues,
+            policy_probs[0].0,
+            is_idle,
+            is_novel_step,
+            prediction_surprise,
+            self.epoch,
+        );
         self.cached_workspace_summary = next_summary;
         self.cached_prev_pred = next_pred_vec;
         self.cached_context_state = next_context_vec;
@@ -865,6 +941,7 @@ impl CognitiveEngine {
                 CognitiveAction::MaterializeCategory { .. }
                     | CognitiveAction::SpawnSpecialist { .. }
                     | CognitiveAction::PruneSpecialist { .. }
+                    | CognitiveAction::ConsolidateNeuralWeights { .. }
             )
         });
         if (!active_concepts.is_empty()
@@ -907,7 +984,7 @@ impl CognitiveEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use noema_core::{SemanticCategory, cosine_similarity};
+    use noema_core::{SemanticCategory, cosine_similarity, deterministic_unit_vec};
     use noema_memory::seed_english_lexicon;
 
     #[test]
@@ -1899,5 +1976,208 @@ mod tests {
             .step(SensoryInput::Idle)
             .expect("post-prune step succeeds cleanly");
         assert_eq!(final_step.active_specialists.len(), 2);
+    }
+
+    #[test]
+    fn sleep_policy_consolidation_learns_explicit_live_feedback_without_forgetting_baseline() {
+        let device = Device::flex();
+        device.seed(515);
+        let config = WorkspaceConfig {
+            num_slots: 6,
+            dim: 32,
+            memory_decay: 0.05,
+        };
+        let mem = seed_english_lexicon(config.dim);
+        let model = WorkspaceModel::new(&config, &device);
+        let sleep_cfg = SleepConfig {
+            idle_trigger_streak: 4,
+            sleep_interval_ticks: 8,
+            ..Default::default()
+        };
+        let mut engine = CognitiveEngine::new(model, mem, config, device)
+            .with_sleep_config(sleep_cfg)
+            .with_sleep_plasticity_config(SleepPlasticityConfig {
+                policy_steps: 24,
+                policy_lr: 8e-3,
+                lambda_policy_distill: 0.5,
+                explicit_feedback_weight: 5.0,
+                ..Default::default()
+            });
+
+        let prob_for = |t: &EpochTelemetry, kind: PolicyActionKind| -> f32 {
+            t.policy_probs
+                .iter()
+                .find(|(k, _)| *k == kind)
+                .map(|(_, p)| *p)
+                .unwrap_or(0.0)
+        };
+
+        let en = LanguageTag::en();
+        let probe_before = engine
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "the traveler walked to the beach".to_string(),
+            })
+            .expect("baseline probe utterance succeeds");
+        let p_store_before = prob_for(&probe_before, PolicyActionKind::StoreEpisode);
+
+        // Teach explicit feedback preferring StoreEpisode on that context.
+        for _ in 0..3 {
+            engine
+                .step(SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "the traveler walked to the beach".to_string(),
+                })
+                .expect("training utterance");
+            assert!(engine.record_policy_feedback(Some(PolicyActionKind::StoreEpisode), 1.0));
+        }
+
+        // Trigger sleep consolidation via Idle streak.
+        let mut consolidated = false;
+        for _ in 0..10 {
+            let t = engine.step(SensoryInput::Idle).expect("idle sleep step");
+            if t.actions
+                .iter()
+                .any(|a| matches!(a, CognitiveAction::ConsolidateNeuralWeights { policy_samples, .. } if *policy_samples > 0))
+            {
+                consolidated = true;
+            }
+        }
+        assert!(consolidated, "expected sleep to consolidate explicit policy feedback");
+        assert_eq!(engine.plasticity_stats().policy_updates, 1);
+
+        let probe_after = engine
+            .step(SensoryInput::Utterance {
+                lang: en,
+                text: "the traveler walked to the beach".to_string(),
+            })
+            .expect("post-sleep probe utterance succeeds");
+        let p_store_after = prob_for(&probe_after, PolicyActionKind::StoreEpisode);
+        assert!(
+            p_store_after > p_store_before + 0.10 && p_store_after > p_store_before * 2.0,
+            "expected taught StoreEpisode prob to climb significantly: {p_store_before} -> {p_store_after}"
+        );
+
+        // Baseline calm Idle should still prefer InternalRuminate cleanly.
+        let mut last_idle = None;
+        for _ in 0..3 {
+            last_idle = Some(engine.step(SensoryInput::Idle).expect("calm idle check"));
+        }
+        let calm_idle = last_idle.expect("idle telemetry");
+        assert_eq!(calm_idle.policy_probs[0].0, PolicyActionKind::InternalRuminate);
+    }
+
+    #[test]
+    fn session_persistence_roundtrips_adapted_jepa_and_policy_weights() {
+        let device = Device::flex();
+        device.seed(616);
+        let config = WorkspaceConfig {
+            num_slots: 4,
+            dim: 32,
+            memory_decay: 0.05,
+        };
+        let en = LanguageTag::en();
+        let sess_dir = std::env::temp_dir().join(format!(
+            "noema_m9_session_roundtrip_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&sess_dir);
+
+        let post_reload_expected_store;
+        {
+            let mem = seed_english_lexicon(config.dim);
+            let model = WorkspaceModel::new(&config, &device);
+            let mut engine = CognitiveEngine::new(model, mem, config.clone(), device.clone())
+                .with_sleep_config(SleepConfig {
+                    idle_trigger_streak: 4,
+                    sleep_interval_ticks: 8,
+                    ..Default::default()
+                })
+                .with_sleep_plasticity_config(SleepPlasticityConfig {
+                    window_len: 6,
+                    window_stride: 3,
+                    min_live_jepa_windows: 2,
+                    min_jepa_surprise: 0.15,
+                    jepa_steps: 4,
+                    policy_steps: 12,
+                    ..Default::default()
+                });
+
+            let c0 = deterministic_unit_vec(101, config.dim);
+            let c1 = deterministic_unit_vec(202, config.dim);
+            let c2 = deterministic_unit_vec(303, config.dim);
+            for i in 0..10 {
+                let emb = match i % 3 {
+                    0 => c0.clone(),
+                    1 => c1.clone(),
+                    _ => c2.clone(),
+                };
+                engine
+                    .step(SensoryInput::VisualPrototype {
+                        embedding: emb,
+                        label_hint: None,
+                    })
+                    .expect("visual cycle step");
+            }
+            engine
+                .step(SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "she walked to the ocean".to_string(),
+                })
+                .expect("utterance");
+            assert!(engine.record_policy_feedback(Some(PolicyActionKind::FocusAssociation), 1.0));
+
+            for _ in 0..8 {
+                engine.step(SensoryInput::Idle).expect("sleep step");
+            }
+            let stats = engine.plasticity_stats();
+            assert!(stats.jepa_updates >= 1 && stats.policy_updates >= 1);
+
+            let check_t = engine
+                .step(SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "she walked to the ocean".to_string(),
+                })
+                .expect("pre-save check");
+            post_reload_expected_store = check_t
+                .policy_probs
+                .iter()
+                .find(|(k, _)| *k == PolicyActionKind::FocusAssociation)
+                .map(|(_, p)| *p)
+                .unwrap_or(0.0);
+
+            crate::session::save_live_session(&engine, &sess_dir).expect("save live session");
+        }
+
+        let (rel_mem, rel_fl) = crate::session::load_live_session(&sess_dir)
+            .expect("load session")
+            .expect("session exists");
+        let fresh_ws = WorkspaceModel::new(&config, &device);
+        let mut reloaded = CognitiveEngine::new(fresh_ws, rel_mem, config, device)
+            .with_frame_learner(rel_fl);
+        let report = crate::session::load_session_neural_state_into_engine(&mut reloaded, &sess_dir)
+            .expect("load adapted neural weights");
+        assert!(report.loaded_jepa);
+        assert!(report.loaded_policy);
+
+        // Evaluate reloaded weights before cleaning temp dir (ADR-013 lazy .bpk references).
+        let after_t = reloaded
+            .step(SensoryInput::Utterance {
+                lang: en,
+                text: "she walked to the ocean".to_string(),
+            })
+            .expect("post-reload utterance");
+        let _ = std::fs::remove_dir_all(&sess_dir);
+
+        let actual_focus = after_t
+            .policy_probs
+            .iter()
+            .find(|(k, _)| *k == PolicyActionKind::FocusAssociation)
+            .map(|(_, p)| *p)
+            .unwrap_or(0.0);
+        assert!(
+            (actual_focus - post_reload_expected_store).abs() < 0.05,
+            "reloaded policy prediction diverged: saved={post_reload_expected_store}, reloaded={actual_focus}"
+        );
     }
 }

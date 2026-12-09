@@ -7,21 +7,26 @@ use noema_memory::AssociativeMemory;
 
 use crate::engine::CognitiveEngine;
 use crate::frame_learner::SyntacticFrameLearner;
-use crate::model::WorkspaceError;
+use crate::model::{WorkspaceError, WorkspaceModel};
+use crate::policy::{ActiveInferencePolicy, PolicyConfig};
 
 /// Canonical filenames inside a saved live `noema` session directory.
 #[derive(Debug, Clone)]
 pub struct SessionPaths {
     pub memory_path: PathBuf,
     pub frame_learner_path: PathBuf,
+    pub workspace_jepa_path: PathBuf,
+    pub policy_path: PathBuf,
 }
 
 impl SessionPaths {
-    /// Resolves `memory.cbor` and `frame_learner.json` under `dir`.
+    /// Resolves `memory.cbor`, `frame_learner.json`, and adapted `.bpk` weights under `dir`.
     pub fn in_dir(dir: &Path) -> Self {
         Self {
             memory_path: dir.join("memory.cbor"),
             frame_learner_path: dir.join("frame_learner.json"),
+            workspace_jepa_path: dir.join("workspace_jepa.bpk"),
+            policy_path: dir.join("policy.bpk"),
         }
     }
 
@@ -31,8 +36,16 @@ impl SessionPaths {
     }
 }
 
-/// Saves the live `engine`'s [`AssociativeMemory`], [`SyntacticFrameLearner`], and any
-/// dynamically spawned RIM specialists to `dir`.
+/// Summary of neural weights restored from a saved live session directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionNeuralLoadReport {
+    pub loaded_jepa: bool,
+    pub loaded_policy: bool,
+    pub loaded_dynamic_rims: usize,
+}
+
+/// Saves the live `engine`'s [`AssociativeMemory`], [`SyntacticFrameLearner`], dynamic RIM
+/// specialists, and adapted JEPA/policy checkpoints (whenever sleep plasticity ran) to `dir`.
 pub fn save_live_session(
     engine: &CognitiveEngine,
     dir: &Path,
@@ -41,7 +54,37 @@ pub fn save_live_session(
     engine.memory().save_cbor(&paths.memory_path)?;
     engine.frame_learner().save_json(&paths.frame_learner_path)?;
     engine.rim_pool().save_to_dir(dir)?;
+    if engine.neural_plasticity_updates() > 0 {
+        engine.model().save_checkpoint(&paths.workspace_jepa_path)?;
+        engine.policy().save_checkpoint(&paths.policy_path)?;
+    }
     Ok(paths)
+}
+
+/// Restores adapted `workspace_jepa.bpk`, `policy.bpk`, and dynamic RIM specialists from `dir`
+/// into an initialized `engine`.
+pub fn load_session_neural_state_into_engine(
+    engine: &mut CognitiveEngine,
+    dir: &Path,
+) -> Result<SessionNeuralLoadReport, WorkspaceError> {
+    let paths = SessionPaths::in_dir(dir);
+    let device = engine.device().clone();
+    let cfg = engine.workspace_config().clone();
+    let mut report = SessionNeuralLoadReport::default();
+
+    if paths.workspace_jepa_path.is_file() {
+        let model = WorkspaceModel::new(&cfg, &device).load_checkpoint(&paths.workspace_jepa_path)?;
+        engine.replace_workspace_model(model);
+        report.loaded_jepa = true;
+    }
+    if paths.policy_path.is_file() {
+        let policy = ActiveInferencePolicy::new(&PolicyConfig::for_dim(cfg.dim), &device)
+            .load_checkpoint(&paths.policy_path)?;
+        engine.replace_policy(policy);
+        report.loaded_policy = true;
+    }
+    report.loaded_dynamic_rims = load_dynamic_rims_into_engine(engine, dir)?;
+    Ok(report)
 }
 
 /// Loads previously persisted dynamic RIM specialists from `dir` into `engine` and resizes
