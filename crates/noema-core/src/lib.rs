@@ -152,6 +152,13 @@ pub enum CognitiveAction {
         concept: ConceptId,
         confidence: f32,
     },
+    /// Offline memory consolidation triggered during extended `Idle` streaks.
+    ConsolidateSleep {
+        replayed_episodes: usize,
+        synapses_strengthened: usize,
+        synapses_pruned: usize,
+        mean_degree: f32,
+    },
     /// Emit a conceptual summary grounded in active workspace concepts.
     EmitConceptualResponse {
         active_concepts: Vec<ConceptId>,
@@ -185,94 +192,121 @@ pub fn tokenize_words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Generates candidate base English lemmas alongside optional morphological POS hints
+/// for an inflected surface token.
+///
+/// Used as a lightweight morphological fallback after explicit lexicon and WordNet `*.exc`
+/// exception lookups so inflected utterances (e.g. `"walked"`) resolve onto WordNet base
+/// synsets (`"walk"`) while disambiguating verb vs noun senses.
+pub fn english_lemma_candidates_with_pos(token: &str) -> Vec<(String, Option<PartOfSpeech>)> {
+    let norm = normalize_token(token);
+    if norm.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<(String, Option<PartOfSpeech>)> = vec![(norm.clone(), None)];
+    let irregular: Option<(&'static str, PartOfSpeech)> = match norm.as_str() {
+        "went" | "gone" | "going" => Some(("go", PartOfSpeech::MotionVerb)),
+        "walked" | "walking" | "walks" => Some(("walk", PartOfSpeech::MotionVerb)),
+        "traveled" | "travelled" | "traveling" | "travelling" => {
+            Some(("travel", PartOfSpeech::MotionVerb))
+        }
+        "ran" | "running" => Some(("run", PartOfSpeech::MotionVerb)),
+        "entered" | "entering" | "enters" => Some(("enter", PartOfSpeech::MotionVerb)),
+        "arrived" | "arriving" | "arrives" => Some(("arrive", PartOfSpeech::MotionVerb)),
+        "saw" | "seen" => Some(("see", PartOfSpeech::Verb)),
+        "opened" | "opening" | "opens" => Some(("open", PartOfSpeech::Verb)),
+        "was" | "were" | "been" | "am" | "are" | "is" => Some(("be", PartOfSpeech::Verb)),
+        "mice" => Some(("mouse", PartOfSpeech::Noun)),
+        "leaves" => Some(("leaf", PartOfSpeech::Noun)),
+        "wolves" => Some(("wolf", PartOfSpeech::Noun)),
+        "children" => Some(("child", PartOfSpeech::Noun)),
+        "men" => Some(("man", PartOfSpeech::Noun)),
+        "women" => Some(("woman", PartOfSpeech::Noun)),
+        "trees" => Some(("tree", PartOfSpeech::Noun)),
+        "beaches" => Some(("beach", PartOfSpeech::Noun)),
+        "oceans" => Some(("ocean", PartOfSpeech::Noun)),
+        "forests" => Some(("forest", PartOfSpeech::Noun)),
+        "cities" => Some(("city", PartOfSpeech::Noun)),
+        _ => None,
+    };
+    if let Some((base, pos)) = irregular {
+        out.push((base.to_string(), Some(pos)));
+    }
+
+    if let Some(stem) = norm.strip_suffix("ies") {
+        if stem.len() >= 2 {
+            out.push((format!("{stem}y"), None));
+        }
+    }
+    if let Some(stem) = norm.strip_suffix("ied") {
+        if stem.len() >= 2 {
+            out.push((format!("{stem}y"), Some(PartOfSpeech::Verb)));
+        }
+    }
+    if let Some(stem) = norm.strip_suffix("ed") {
+        if stem.len() >= 2 {
+            out.push((stem.to_string(), Some(PartOfSpeech::Verb)));
+            out.push((format!("{stem}e"), Some(PartOfSpeech::Verb)));
+            let bytes = stem.as_bytes();
+            if bytes.len() >= 2
+                && bytes[bytes.len() - 1].is_ascii_alphabetic()
+                && bytes[bytes.len() - 1] == bytes[bytes.len() - 2]
+            {
+                if let Some(trimmed) = stem.get(..stem.len() - 1) {
+                    out.push((trimmed.to_string(), Some(PartOfSpeech::Verb)));
+                }
+            }
+        }
+    }
+    if let Some(stem) = norm.strip_suffix("ing") {
+        if stem.len() >= 2 {
+            out.push((stem.to_string(), Some(PartOfSpeech::Verb)));
+            out.push((format!("{stem}e"), Some(PartOfSpeech::Verb)));
+            let bytes = stem.as_bytes();
+            if bytes.len() >= 2
+                && bytes[bytes.len() - 1].is_ascii_alphabetic()
+                && bytes[bytes.len() - 1] == bytes[bytes.len() - 2]
+            {
+                if let Some(trimmed) = stem.get(..stem.len() - 1) {
+                    out.push((trimmed.to_string(), Some(PartOfSpeech::Verb)));
+                }
+            }
+        }
+    }
+    if let Some(stem) = norm.strip_suffix("es") {
+        if stem.len() >= 2 {
+            out.push((stem.to_string(), None));
+        }
+    }
+    if let Some(stem) = norm.strip_suffix('s') {
+        if stem.len() >= 2 && !norm.ends_with("ss") {
+            out.push((stem.to_string(), None));
+        }
+    }
+
+    let mut deduped: Vec<(String, Option<PartOfSpeech>)> = Vec::with_capacity(out.len());
+    for (lemma, pos) in out {
+        if let Some(existing) = deduped.iter_mut().find(|(l, _)| *l == lemma) {
+            if existing.1.is_none() {
+                existing.1 = pos;
+            }
+        } else {
+            deduped.push((lemma, pos));
+        }
+    }
+    deduped
+}
+
 /// Generates candidate base English lemmas for an inflected surface token.
 ///
 /// Used as a lightweight morphological fallback after explicit lexicon and
 /// WordNet `*.exc` exception lookups so inflected utterances (e.g. `"walked"`)
 /// resolve onto WordNet base synsets (`"walk"`).
 pub fn english_lemma_candidates(token: &str) -> Vec<String> {
-    let norm = normalize_token(token);
-    if norm.is_empty() {
-        return Vec::new();
-    }
-    let mut out = vec![norm.clone()];
-    let irregular = match norm.as_str() {
-        "went" | "gone" | "going" => Some("go"),
-        "walked" | "walking" | "walks" => Some("walk"),
-        "traveled" | "travelled" | "traveling" | "travelling" => Some("travel"),
-        "saw" | "seen" => Some("see"),
-        "ran" | "running" => Some("run"),
-        "entered" | "entering" | "enters" => Some("enter"),
-        "arrived" | "arriving" | "arrives" => Some("arrive"),
-        "opened" | "opening" | "opens" => Some("open"),
-        "was" | "were" | "been" | "am" | "are" | "is" => Some("be"),
-        "mice" => Some("mouse"),
-        "leaves" => Some("leaf"),
-        "wolves" => Some("wolf"),
-        "children" => Some("child"),
-        "men" => Some("man"),
-        "women" => Some("woman"),
-        "trees" => Some("tree"),
-        "beaches" => Some("beach"),
-        "oceans" => Some("ocean"),
-        "forests" => Some("forest"),
-        "cities" => Some("city"),
-        _ => None,
-    };
-    if let Some(base) = irregular {
-        if !out.iter().any(|c| c == base) {
-            out.push(base.to_string());
-        }
-    }
-
-    if let Some(stem) = norm.strip_suffix("ies") {
-        if stem.len() >= 2 {
-            out.push(format!("{stem}y"));
-        }
-    }
-    if let Some(stem) = norm.strip_suffix("ied") {
-        if stem.len() >= 2 {
-            out.push(format!("{stem}y"));
-        }
-    }
-    if let Some(stem) = norm.strip_suffix("ed") {
-        if stem.len() >= 2 {
-            out.push(stem.to_string());
-            out.push(format!("{stem}e"));
-            let bytes = stem.as_bytes();
-            if bytes.len() >= 2 && bytes[bytes.len() - 1] == bytes[bytes.len() - 2] {
-                out.push(stem[..stem.len() - 1].to_string());
-            }
-        }
-    }
-    if let Some(stem) = norm.strip_suffix("ing") {
-        if stem.len() >= 2 {
-            out.push(stem.to_string());
-            out.push(format!("{stem}e"));
-            let bytes = stem.as_bytes();
-            if bytes.len() >= 2 && bytes[bytes.len() - 1] == bytes[bytes.len() - 2] {
-                out.push(stem[..stem.len() - 1].to_string());
-            }
-        }
-    }
-    if let Some(stem) = norm.strip_suffix("es") {
-        if stem.len() >= 2 {
-            out.push(stem.to_string());
-        }
-    }
-    if let Some(stem) = norm.strip_suffix('s') {
-        if stem.len() >= 2 && !norm.ends_with("ss") {
-            out.push(stem.to_string());
-        }
-    }
-
-    let mut deduped = Vec::with_capacity(out.len());
-    for item in out {
-        if !deduped.contains(&item) {
-            deduped.push(item);
-        }
-    }
-    deduped
+    english_lemma_candidates_with_pos(token)
+        .into_iter()
+        .map(|(lemma, _)| lemma)
+        .collect()
 }
 
 /// Computes the Euclidean (L2) norm of a slice.
@@ -385,5 +419,24 @@ mod tests {
     fn tokenize_normalizes_punctuation_and_case() {
         let tokens = tokenize_words("The traveler walked toward Valdris!");
         assert_eq!(tokens, vec!["the", "traveler", "walked", "toward", "valdris"]);
+    }
+
+    #[test]
+    fn english_lemma_candidates_with_pos_tags_verbal_inflections() {
+        let walked = english_lemma_candidates_with_pos("walked");
+        assert!(
+            walked
+                .iter()
+                .any(|(lemma, pos)| lemma == "walk" && *pos == Some(PartOfSpeech::MotionVerb)),
+            "expected 'walked' to produce ('walk', Some(MotionVerb)), got {walked:?}"
+        );
+
+        let jumped = english_lemma_candidates_with_pos("jumped");
+        assert!(
+            jumped
+                .iter()
+                .any(|(lemma, pos)| lemma == "jump" && *pos == Some(PartOfSpeech::Verb)),
+            "expected 'jumped' to produce ('jump', Some(Verb)), got {jumped:?}"
+        );
     }
 }

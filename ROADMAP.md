@@ -26,13 +26,12 @@ Este roadmap quebra a arquitetura do `noema` em **7 marcos independentes**. Cada
 
 ---
 
-## Milestone 2 — Memória Associativa em VRAM (32 GiB) & Consolidação "Sono"
-- **Objetivo:** Escalar de dezenas para **100.000–1.000.000 de conceitos** e episódios aproveitando os **32 GiB de VRAM** do Strix Halo.
-- **Tarefas:**
-  1. Manter a matriz de embeddings conceituais (`[N, 256]`) e índices esparsos de sinapses Hebbianas residentes em buffers `wgpu` na GPU para consulta em lote em sub-milissegundos.
-  2. Implementar **escalonamento homeostático** e poda sináptica periódica (equivalente ao *synaptic pruning*) para evitar saturação.
-  3. Implementar **consolidação offline ("sono")** durante sequências longas de `SensoryInput::Idle`: replay dos episódios de maior *prediction surprise* do buffer Hopfield para fortalecer sinapses semânticas.
-- **Critério de sucesso:** Benchmark com `100.000` conceitos em VRAM mantendo latência de época < 5 ms e taxa estável de sinapses ativas após ciclos de consolidação.
+## Milestone 2 — Memória Associativa em VRAM (32 GiB) & Consolidação "Sono" *(Concluído)*
+- **Objetivo:** Escalar de dezenas para **100.000+ de conceitos** e episódios aproveitando os **32 GiB de VRAM** do Strix Halo.
+- **Entregas:**
+  1. `AssociativeMemory` refatorada com embeddings flat `[N * dim]`, sinapses indexadas por linha, traços episódicos (`EpisodicTrace`) com *prediction surprise* e desambiguação morfossintática (`resolve_lexeme_with_hint`, resolvendo `"walked"` diretamente para o verbo de movimento `walk`).
+  2. `VramMemoryIndex` em `noema-workspace` mantendo **`100.010` conceitos (`100,67 MiB`)** e o buffer Modern Hopfield na VRAM da Radeon 8060S (`1,987 ms`/batch `Q=8`, **`4.026 queries/s`**) com leitura GPU→CPU fundida em passo único no `CognitiveEngine`.
+  3. **Escalonamento homeostático** (`apply_homeostasis`), poda simétrica (`max_deg` reduzido de `671` para `48`) e **consolidação offline ("sono")** em sequências `SensoryInput::Idle` (`ConsolidateSleep`), validados em `bench-vram --concepts 100000 --epochs 100` com latência média de **`2,014 ms`** por época (`p95 = 1,671 ms`) e **4 ciclos de sono**, além do Ato 5 em `grounded-demo`.
 
 ---
 

@@ -27,6 +27,7 @@ fn main() -> ExitCode {
         "demo" => run_demo(),
         "train-grounding" => run_train_grounding(&args[2..]),
         "grounded-demo" => run_grounded_demo(&args[2..]),
+        "bench-vram" => run_bench_vram(&args[2..]),
         "help" | "--help" | "-h" => {
             print_usage();
             Ok(())
@@ -50,7 +51,8 @@ fn print_usage() {
     println!("  noema doctor                                   Verify Strix Halo Vulkan GPU & autodiff");
     println!("  noema demo                                     Run the Milestone 0 64d cognitive demo");
     println!("  noema train-grounding [--epochs N] [--concepts M]  Download WordNet+CIFAR100 & train 256d model");
-    println!("  noema grounded-demo                            Run 4-act 256d demo with real WordNet + CIFAR-100");
+    println!("  noema grounded-demo                            Run 5-act 256d demo with real WordNet + sleep");
+    println!("  noema bench-vram [--concepts N] [--epochs E]   Benchmark 100k+ VRAM concepts & sleep loop");
 }
 
 fn default_data_root() -> PathBuf {
@@ -398,6 +400,7 @@ fn run_grounded_demo(args: &[String]) -> Result<(), String> {
     };
     let sequences = build_warmup_sequences(&mem);
     let train_device = gpu_device.clone().autodiff();
+    train_device.seed(42);
     let raw_ws = WorkspaceModel::new(&ws_config, &train_device);
     let (trained_ws, init_loss, final_loss) =
         train_jepa_steps(raw_ws, &ws_config, &sequences, 30, 0.02, &train_device)
@@ -505,6 +508,238 @@ fn run_grounded_demo(args: &[String]) -> Result<(), String> {
         })
         .map_err(|e| format!("Portuguese utterance failed: {e}"))?;
     print_telemetry(&t_pt);
+    println!();
+
+    println!("=== Act 5: Offline Sleep Consolidation & Homeostatic Pruning (15 Idle Ticks) ===");
+    let syn_before = engine.memory().total_synapse_count();
+    let deg_before = engine.memory().mean_synapse_degree();
+    let sleep_before = engine.sleep_cycles();
+    for _ in 0..15 {
+        let t_idle = engine
+            .step(SensoryInput::Idle)
+            .map_err(|e| format!("sleep idle failed: {e}"))?;
+        if t_idle
+            .actions
+            .iter()
+            .any(|a| matches!(a, CognitiveAction::ConsolidateSleep { .. }))
+        {
+            print_telemetry(&t_idle);
+        }
+    }
+    println!(
+        "Post-sleep graph stats: synapses {} -> {} | mean_degree {:.3} -> {:.3} | max_degree={} | sleep_cycles {} -> {}",
+        syn_before,
+        engine.memory().total_synapse_count(),
+        deg_before,
+        engine.memory().mean_synapse_degree(),
+        engine.memory().max_synapse_degree(),
+        sleep_before,
+        engine.sleep_cycles()
+    );
+
+    Ok(())
+}
+
+fn run_bench_vram(args: &[String]) -> Result<(), String> {
+    let max_concepts = parse_usize_flag(args, "--concepts", 100_000)?;
+    let epochs = parse_usize_flag(args, "--epochs", 100)?;
+    let data_root = default_data_root();
+    let cache_dir = data_root.join("cache");
+    let ckpt_path = data_root.join("checkpoints").join("grounding_256d.bpk");
+
+    if !ckpt_path.is_file() {
+        return Err(format!(
+            "missing checkpoint '{}'. Run `noema train-grounding` first.",
+            ckpt_path.display()
+        ));
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+
+    let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset error: {e}"))?;
+    let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
+        .map_err(|e| format!("WordNet parse failed: {e}"))?;
+    let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
+        .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
+    let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
+        .map_err(|e| format!("alignment failed: {e}"))?;
+    let lexicon = SelectedLexicon::build(&wn, &cifar_keys, max_concepts);
+
+    let infer_device = gpu_device.clone().without_autodiff();
+    let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&ckpt_path)
+        .map_err(|e| format!("failed to load checkpoint: {e}"))?;
+
+    println!("=== Hydrating High-Capacity AssociativeMemory(256d) into VRAM ===");
+    let t_hydrate = Instant::now();
+    let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
+        .map_err(|e| format!("hydration failed: {e}"))?;
+    let hydrate_secs = t_hydrate.elapsed().as_secs_f64();
+
+    let syn_initial = mem.total_synapse_count();
+    let deg_initial = mem.mean_synapse_degree();
+    let max_deg_initial = mem.max_synapse_degree();
+
+    let ws_config = WorkspaceConfig {
+        num_slots: 8,
+        dim: DEFAULT_CONCEPT_DIM,
+        memory_decay: 0.05,
+    };
+    let train_device = gpu_device.clone().autodiff();
+    train_device.seed(42);
+    let raw_ws = WorkspaceModel::new(&ws_config, &train_device);
+    let warmup_seqs = build_warmup_sequences(&mem);
+    let (trained_ws, _, _) =
+        train_jepa_steps(raw_ws, &ws_config, &warmup_seqs, 15, 0.02, &train_device)
+            .map_err(|e| format!("workspace warmup failed: {e}"))?;
+
+    let mut engine = CognitiveEngine::new(trained_ws, mem, ws_config, gpu_device);
+    let vram_mib = engine.vram_index().vram_bytes_estimate() as f64 / (1024.0 * 1024.0);
+    println!(
+        "Hydrated concepts:   {} ({} synced to VRAM, {:.2} MiB tensor buffers) in {:.2}s",
+        engine.memory().concept_count(),
+        engine.vram_index().synced_concepts(),
+        vram_mib,
+        hydrate_secs
+    );
+    println!(
+        "Initial synapses:    {} edges (mean_deg={:.3}, max_deg={})\n",
+        syn_initial, deg_initial, max_deg_initial
+    );
+
+    // Prepare 5 unseen CIFAR-100 visual embeddings ahead of timed ticks.
+    let mut sample_photos: Vec<Vec<f32>> = Vec::new();
+    for fine_name in ["sea", "forest", "tiger", "bicycle", "castle"] {
+        if let Some(fine_idx) = cifar.fine_names.iter().position(|n| n == fine_name) {
+            if let Some(&test_idx) = cifar.test.indices_for_fine_class(fine_idx).first() {
+                if let Some(slice) = cifar.test.image_slice(test_idx) {
+                    let img_t = build_image_batch(&[slice], None, &infer_device);
+                    let emb = grounding_model
+                        .vision
+                        .forward(img_t)
+                        .try_into_data()
+                        .map_err(|e| e.to_string())?
+                        .try_to_vec::<f32>()
+                        .map_err(|e| e.to_string())?;
+                    sample_photos.push(emb);
+                }
+            }
+        }
+    }
+
+    // Prepare 8 concept query vectors for batched GPU recall benchmark.
+    let mut batch_queries: Vec<Vec<f32>> = Vec::new();
+    for &cid in engine.memory().concept_order().iter().take(8) {
+        if let Some(emb) = engine.memory().concept_embedding(cid) {
+            batch_queries.push(emb.to_vec());
+        }
+    }
+
+    let en = LanguageTag::en();
+    // Warm up Vulkan shaders & pipelines cleanly before recording timings.
+    for _ in 0..10 {
+        engine
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "the traveler walked toward the forest".to_string(),
+            })
+            .map_err(|e| format!("warmup step failed: {e}"))?;
+    }
+    let _ = engine
+        .vram_index()
+        .search_semantic_batch_topk(&batch_queries, 5, 0.15)
+        .map_err(|e| format!("warmup batch failed: {e}"))?;
+    engine
+        .device()
+        .sync()
+        .map_err(|e| format!("GPU sync error: {e}"))?;
+
+    // 1. Batched GPU recall throughput against N concepts in VRAM.
+    let batch_iters = 20usize;
+    let t_batch = Instant::now();
+    for _ in 0..batch_iters {
+        let _ = engine
+            .vram_index()
+            .search_semantic_batch_topk(&batch_queries, 5, 0.15)
+            .map_err(|e| format!("batch recall failed: {e}"))?;
+    }
+    engine
+        .device()
+        .sync()
+        .map_err(|e| format!("GPU sync error: {e}"))?;
+    let batch_elapsed = t_batch.elapsed().as_secs_f64();
+    let per_batch_ms = (batch_elapsed * 1000.0) / (batch_iters as f64);
+    let queries_per_sec = ((batch_iters * batch_queries.len()) as f64) / batch_elapsed.max(1e-6);
+
+    println!("=== Batched GPU Recall Benchmark (Q={}) ===", batch_queries.len());
+    println!(
+        "Latency per 8-query GEMM: {:.3} ms | Throughput: {:.1} queries/s across {} concepts\n",
+        per_batch_ms,
+        queries_per_sec,
+        engine.vram_index().synced_concepts()
+    );
+
+    // 2. Timed continuous CognitiveEngine loop with interleaved Idle sleep bursts.
+    let mut epoch_ms = Vec::with_capacity(epochs);
+    for tick in 0..epochs {
+        let input = if tick % 25 >= 10 {
+            SensoryInput::Idle
+        } else if tick % 3 == 0 && !sample_photos.is_empty() {
+            SensoryInput::VisualPrototype {
+                embedding: sample_photos[tick % sample_photos.len()].clone(),
+                label_hint: None,
+            }
+        } else if tick % 2 == 0 {
+            SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "the traveler walked toward the forest".to_string(),
+            }
+        } else {
+            SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "she saw wave near ocean and beach".to_string(),
+            }
+        };
+
+        let t0 = Instant::now();
+        let telemetry = engine
+            .step(input)
+            .map_err(|e| format!("bench epoch {tick} failed: {e}"))?;
+        engine
+            .device()
+            .sync()
+            .map_err(|e| format!("GPU sync error: {e}"))?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        epoch_ms.push(elapsed_ms);
+
+        if !telemetry.workspace_energy.is_finite() {
+            return Err(format!("non-finite workspace energy at bench tick {tick}"));
+        }
+    }
+
+    let mean_ms = epoch_ms.iter().sum::<f64>() / (epoch_ms.len().max(1) as f64);
+    epoch_ms.sort_by(|a, b| a.total_cmp(b));
+    let p95_idx = ((epoch_ms.len().saturating_sub(1)) as f64 * 0.95).round() as usize;
+    let p95_ms = epoch_ms.get(p95_idx).copied().unwrap_or(0.0);
+    let max_ms = epoch_ms.last().copied().unwrap_or(0.0);
+
+    println!("=== Continuous CognitiveEngine Benchmark ({epochs} epochs) ===");
+    println!(
+        "Epoch latency:       mean = {:.3} ms | p95 = {:.3} ms | max = {:.3} ms",
+        mean_ms, p95_ms, max_ms
+    );
+    println!(
+        "Sleep consolidation: {} cycles triggered | {} synced concepts in VRAM",
+        engine.sleep_cycles(),
+        engine.vram_index().synced_concepts()
+    );
+    println!(
+        "Final graph stats:   {} synapses (mean_deg={:.3}, max_deg={})",
+        engine.memory().total_synapse_count(),
+        engine.memory().mean_synapse_degree(),
+        engine.memory().max_synapse_degree()
+    );
 
     Ok(())
 }
@@ -570,6 +805,16 @@ fn print_telemetry(t: &EpochTelemetry) {
             } => {
                 println!(
                     "           action=BindLexeme(surface=\"{surface}\", lang={lang}, concept={concept}, conf={confidence:.2})"
+                );
+            }
+            CognitiveAction::ConsolidateSleep {
+                replayed_episodes,
+                synapses_strengthened,
+                synapses_pruned,
+                mean_degree,
+            } => {
+                println!(
+                    "           action=ConsolidateSleep(replayed={replayed_episodes}, strengthened={synapses_strengthened}, pruned={synapses_pruned}, mean_deg={mean_degree:.3})"
                 );
             }
             CognitiveAction::EmitConceptualResponse { summary, .. } => {

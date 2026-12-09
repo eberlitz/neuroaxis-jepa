@@ -76,14 +76,23 @@ impl SelectedLexicon {
             }
         }
 
-        // 2. Ensure core narrative and spatial anchors are included early.
+        // 2. Ensure core narrative and spatial anchors cover distinct grammatical roles (Noun, Verb, MotionVerb, etc.).
         for &lemma in CORE_ANCHOR_LEMMAS {
             if let Some(keys) = wn.lemma_index.get(lemma) {
-                for &k in keys.iter().take(2) {
+                let mut seen_roles = Vec::new();
+                for &k in keys {
                     if concepts.len() >= max_concepts {
                         break;
                     }
-                    push_key(k, &mut concepts, &mut key_to_idx, &mut queue);
+                    let role = wn
+                        .synsets
+                        .get(&k)
+                        .map(|s| s.pos)
+                        .unwrap_or(noema_core::PartOfSpeech::Unknown);
+                    if !seen_roles.contains(&role) {
+                        seen_roles.push(role);
+                        push_key(k, &mut concepts, &mut key_to_idx, &mut queue);
+                    }
                 }
             }
         }
@@ -103,6 +112,24 @@ impl SelectedLexicon {
                 if pointer_to_relation(&ptr.symbol).is_some() {
                     push_key(ptr.target, &mut concepts, &mut key_to_idx, &mut queue);
                 }
+            }
+        }
+
+        // 4. Deterministically top up to max_concepts (e.g. 100,000+ synsets) if BFS components
+        //    finished before reaching max_concepts.
+        if concepts.len() < max_concepts {
+            let mut remaining: Vec<SynsetKey> = wn
+                .synsets
+                .keys()
+                .copied()
+                .filter(|k| !key_to_idx.contains_key(k))
+                .collect();
+            remaining.sort();
+            for k in remaining {
+                if concepts.len() >= max_concepts {
+                    break;
+                }
+                push_key(k, &mut concepts, &mut key_to_idx, &mut queue);
             }
         }
 

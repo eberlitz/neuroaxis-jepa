@@ -36,7 +36,16 @@ impl SyntacticLocationSpecialist {
         let mut is_unknown: Vec<bool> = Vec::with_capacity(tokens.len());
 
         for tok in &tokens {
-            let hits = memory.resolve_lexeme(lang, tok);
+            let pos_hint = match resolved_pos.last().copied() {
+                Some(PartOfSpeech::Determiner | PartOfSpeech::SpatialPreposition) => {
+                    Some(PartOfSpeech::Noun)
+                }
+                Some(PartOfSpeech::Noun | PartOfSpeech::ProperNoun | PartOfSpeech::Pronoun) => {
+                    Some(PartOfSpeech::Verb)
+                }
+                _ => None,
+            };
+            let hits = memory.resolve_lexeme_with_hint(lang, tok, pos_hint);
             if let Some(&(cid, conf)) = hits.first() {
                 let pos = memory
                     .concept(cid)

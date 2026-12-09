@@ -34,7 +34,7 @@
 - **`crates/noema-ingest`**: Streaming acquisition & parsing of Princeton WordNet 3.0 (`117,659` synsets + irregular exceptions) and CIFAR-100 (`60,000` RGB images) with deterministic 100-class WordNet sense alignment.
 - **`crates/noema-grounding`**: Shared `256d` `VisionBackbone` + `DefinitionProjector` trained via dual InfoNCE contrastive learning in `burn`, checkpointing (`.bpk`), held-out evaluation, and `AssociativeMemory(256)` hydration.
 - **`crates/noema-workspace`**: `burn` recurrent multi-slot Global Workspace + JEPA latent predictor (`WorkspaceModel`), GPU/CPU training (`train_jepa_steps`), specialists, and continuous `CognitiveEngine`.
-- **`crates/noema-cli`**: `noema doctor`, `noema demo`, `noema train-grounding`, and `noema grounded-demo`.
+- **`crates/noema-cli`**: `noema doctor`, `noema demo`, `noema train-grounding`, `noema grounded-demo`, and `noema bench-vram`.
 
 ---
 
@@ -63,8 +63,11 @@ scargo run -p noema-cli -- demo
 # Download WordNet 3.0 + CIFAR-100 and train the 256d shared visual + definition grounding model
 scargo run --release -p noema-cli -- train-grounding --epochs 12 --concepts 4000
 
-# Run the live 256d cognitive stream demo hydrated with WordNet 3.0 & unseen CIFAR-100 test photos
+# Run the live 256d cognitive stream demo hydrated with WordNet 3.0, unseen CIFAR-100 test photos, & Act 5 sleep consolidation
 scargo run --release -p noema-cli -- grounded-demo
+
+# Benchmark 100,000+ concepts in Radeon 8060S VRAM + sleep consolidation epochs
+scargo run --release -p noema-cli -- bench-vram --concepts 100000 --epochs 100
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the living technical design and Architecture Decision Records (ADRs), and [ROADMAP.md](ROADMAP.md) for the full 7-milestone plan designed for iterative development with AI agents.

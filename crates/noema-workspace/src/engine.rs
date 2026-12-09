@@ -8,19 +8,25 @@ use noema_core::{
     CognitiveAction, ConceptId, EpochTelemetry, LanguageTag, SensoryInput, blend_unit_vecs,
     l2_distance, l2_norm, l2_normalize,
 };
-use noema_memory::AssociativeMemory;
+use noema_memory::{AssociativeMemory, SleepConfig};
 
 use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel};
 use crate::specialists::{MultimodalLanguageSpecialist, SyntacticLocationSpecialist};
+use crate::vram_memory::VramMemoryIndex;
 
 /// Continuous epoch-driven cognitive engine pairing a `burn` Global Workspace
-/// with a live Hebbian + Modern Hopfield associative memory.
+/// with a live Hebbian + Modern Hopfield associative memory accelerated in GPU VRAM.
 pub struct CognitiveEngine {
     model: WorkspaceModel,
     memory: AssociativeMemory,
+    vram_index: VramMemoryIndex,
+    sleep_config: SleepConfig,
+    idle_streak: u64,
+    sleep_cycles: u64,
+    cached_workspace_summary: Vec<f32>,
+    cached_prev_pred: Vec<f32>,
     config: WorkspaceConfig,
     slots: Tensor<2>,
-    last_predicted_latent: Tensor<2>,
     working_activations: HashMap<ConceptId, f32>,
     preferred_lang: LanguageTag,
     epoch: u64,
@@ -39,19 +45,31 @@ impl CognitiveEngine {
         let infer_device = device.without_autodiff();
         let valid_model = model.valid().to_device(&infer_device);
         let slots = Tensor::<2>::zeros([config.num_slots, config.dim], &infer_device);
-        let last_predicted_latent = Tensor::<2>::zeros([1, config.dim], &infer_device);
+        let max_eps = 2048usize.max(memory.episode_count());
+        let vram_index = VramMemoryIndex::new_from_memory(&memory, max_eps, infer_device.clone());
 
         Self {
             model: valid_model,
             memory,
+            vram_index,
+            sleep_config: SleepConfig::default(),
+            idle_streak: 0,
+            sleep_cycles: 0,
+            cached_workspace_summary: vec![0.0; config.dim],
+            cached_prev_pred: vec![0.0; config.dim],
             config,
             slots,
-            last_predicted_latent,
             working_activations: HashMap::new(),
             preferred_lang: LanguageTag::en(),
             epoch: 0,
             device: infer_device,
         }
+    }
+
+    /// Overrides the offline sleep consolidation parameters.
+    pub fn with_sleep_config(mut self, sleep_config: SleepConfig) -> Self {
+        self.sleep_config = sleep_config;
+        self
     }
 
     /// Current epoch counter.
@@ -69,6 +87,21 @@ impl CognitiveEngine {
         &mut self.memory
     }
 
+    /// Immutable access to the GPU-resident concept & episodic vector index.
+    pub fn vram_index(&self) -> &VramMemoryIndex {
+        &self.vram_index
+    }
+
+    /// Total offline sleep consolidation cycles completed.
+    pub fn sleep_cycles(&self) -> u64 {
+        self.sleep_cycles
+    }
+
+    /// Number of consecutive `SensoryInput::Idle` ticks observed so far.
+    pub fn idle_streak(&self) -> u64 {
+        self.idle_streak
+    }
+
     /// Active inference device.
     pub fn device(&self) -> &Device {
         &self.device
@@ -79,23 +112,9 @@ impl CognitiveEngine {
         self.epoch = self.epoch.saturating_add(1);
         let dim = self.config.dim;
 
-        // 1. Read workspace summary and previous JEPA prediction from device.
-        let workspace_summary = self
-            .slots
-            .clone()
-            .mean_dim(0)
-            .try_into_data()
-            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
-            .try_to_vec::<f32>()
-            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-
-        let prev_pred_vec = self
-            .last_predicted_latent
-            .clone()
-            .try_into_data()
-            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
-            .try_to_vec::<f32>()
-            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        // 1. Reuse cached device summary & previous prediction (avoids start-of-step GPU stalls).
+        let workspace_summary = self.cached_workspace_summary.clone();
+        let prev_pred_vec = &self.cached_prev_pred;
 
         // Decay short-term working activations over time.
         self.working_activations.retain(|_, v| {
@@ -112,9 +131,11 @@ impl CognitiveEngine {
         match &input {
             SensoryInput::Idle => {
                 is_idle = true;
+                self.idle_streak = self.idle_streak.saturating_add(1);
                 input_summary = "Idle (stream tick)".to_string();
             }
             SensoryInput::Utterance { lang, text } => {
+                self.idle_streak = 0;
                 self.preferred_lang = lang.clone();
                 input_summary = format!("Utterance({}): \"{}\"", lang, text);
                 let analysis = SyntacticLocationSpecialist::analyze(
@@ -131,6 +152,7 @@ impl CognitiveEngine {
                 embedding,
                 label_hint,
             } => {
+                self.idle_streak = 0;
                 input_summary = format!("VisualPrototype(dim={})", embedding.len());
                 let vis_norm = l2_normalize(embedding);
                 let matches = self.memory.match_visual_prototype(&vis_norm, 0.25);
@@ -155,6 +177,7 @@ impl CognitiveEngine {
                 text,
                 visual_embedding,
             } => {
+                self.idle_streak = 0;
                 self.preferred_lang = lang.clone();
                 input_summary = format!(
                     "MultimodalEpisode({}, \"{}\", vis_dim={})",
@@ -184,6 +207,9 @@ impl CognitiveEngine {
                 visual_part = Some(vis_norm);
             }
         }
+
+        // Sync any zero-shot induced or freshly added concepts incrementally into GPU VRAM.
+        self.vram_index.sync_new_concepts(&self.memory);
 
         // Boost short-term working activations with directly observed concepts.
         for &(cid, w) in &direct_active {
@@ -218,28 +244,78 @@ impl CognitiveEngine {
 
         // 2. JEPA latent prediction surprise.
         let prediction_surprise = if self.epoch > 1 && !is_idle && l2_norm(&sensory_vec) > 1e-4 {
-            l2_distance(&prev_pred_vec, &sensory_vec)
+            l2_distance(prev_pred_vec, &sensory_vec)
         } else {
             0.0
         };
 
-        // 3. Associative recall (Hebbian spreading + semantic cosine + Hopfield episodic).
-        let (memory_vec, recalled_associations) = self.memory.recall(
+        // 3. GPU-accelerated associative recall (VRAM semantic + Hopfield + CPU Hebbian graph).
+        let semantic_hits = self
+            .vram_index
+            .search_semantic_topk(&workspace_summary, 24, 0.15)?;
+        let hopfield_vec = self.vram_index.hopfield_retrieve(&workspace_summary, 4.0)?;
+        let (memory_vec, recalled_associations) = self.memory.recall_with_candidates(
             &workspace_summary,
             &working_list,
             &self.preferred_lang,
             5,
+            &semantic_hits,
+            Some(&hopfield_vec),
         );
 
-        // 4. Online Hebbian consolidation & episodic trace storage.
+        // 4. Online Hebbian consolidation & rich episodic trace storage (CPU + VRAM).
         if direct_active.len() >= 2 {
             self.memory.strengthen_hebbian(&direct_active, 0.08, 0.01);
         }
         if !is_idle && l2_norm(&sensory_vec) > 1e-4 {
-            self.memory.store_episode(sensory_vec.clone());
+            self.memory.store_episodic_trace(
+                sensory_vec.clone(),
+                direct_active.clone(),
+                prediction_surprise,
+                self.epoch,
+            );
+            self.vram_index.push_episode(&sensory_vec);
         }
 
-        // 5. Advance burn Global Workspace on device.
+        // 5. Offline sleep consolidation during extended Idle streaks.
+        let trigger = self.sleep_config.idle_trigger_streak;
+        let interval = self.sleep_config.sleep_interval_ticks.max(1);
+        let should_sleep = is_idle
+            && trigger > 0
+            && (self.idle_streak == trigger
+                || (self.idle_streak > trigger && (self.idle_streak - trigger).is_multiple_of(interval)));
+        if should_sleep {
+            let replay_indices = self
+                .memory
+                .select_sleep_replay_indices(self.sleep_config.max_replay_episodes);
+            if !replay_indices.is_empty() {
+                let mut replay_queries = Vec::with_capacity(replay_indices.len());
+                let mut valid_indices = Vec::with_capacity(replay_indices.len());
+                for idx in replay_indices {
+                    if let Some(ep) = self.memory.episodes().get(idx) {
+                        replay_queries.push(ep.context_vec.clone());
+                        valid_indices.push(idx);
+                    }
+                }
+                if !replay_queries.is_empty() {
+                    let batch_hits =
+                        self.vram_index
+                            .search_semantic_batch_topk(&replay_queries, 4, 0.35)?;
+                    let pairs: Vec<(usize, Vec<(ConceptId, f32)>)> =
+                        valid_indices.into_iter().zip(batch_hits).collect();
+                    let report = self.memory.consolidate_sleep(&self.sleep_config, &pairs);
+                    self.sleep_cycles = self.sleep_cycles.saturating_add(1);
+                    actions.push(CognitiveAction::ConsolidateSleep {
+                        replayed_episodes: report.replayed_episodes,
+                        synapses_strengthened: report.synapses_strengthened,
+                        synapses_pruned: report.homeostasis.synapses_pruned,
+                        mean_degree: report.homeostasis.mean_degree,
+                    });
+                }
+            }
+        }
+
+        // 6. Advance burn Global Workspace on device with ONE fused GPU-to-CPU readback.
         let sensory_t =
             Tensor::<2>::from_data(TensorData::new(sensory_vec, [1, dim]), &self.device);
         let memory_t =
@@ -249,21 +325,38 @@ impl CognitiveEngine {
             self.model
                 .forward_step(self.slots.clone(), sensory_t, memory_t);
 
-        let slot_vals = next_slots
-            .clone()
+        let combined = Tensor::cat(vec![next_slots.clone(), next_pred], 0);
+        let combined_vals = combined
             .try_into_data()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
             .try_to_vec::<f32>()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
 
+        let slots_count = self.config.num_slots.max(1);
+        let slots_len = slots_count * dim;
         let mut slot_norm_sum = 0.0f32;
-        for chunk in slot_vals.chunks_exact(dim) {
-            slot_norm_sum += l2_norm(chunk);
+        let mut next_summary = vec![0.0f32; dim];
+        if let Some(slot_slice) = combined_vals.get(..slots_len) {
+            for chunk in slot_slice.chunks_exact(dim) {
+                slot_norm_sum += l2_norm(chunk);
+                for (dst, &src) in next_summary.iter_mut().zip(chunk.iter()) {
+                    *dst += src;
+                }
+            }
         }
-        let workspace_energy = slot_norm_sum / (self.config.num_slots.max(1) as f32);
+        let inv_slots = 1.0 / (slots_count as f32);
+        for v in &mut next_summary {
+            *v *= inv_slots;
+        }
+        let workspace_energy = slot_norm_sum * inv_slots;
+        let next_pred_vec = combined_vals
+            .get(slots_len..slots_len + dim)
+            .map(|s| s.to_vec())
+            .unwrap_or_else(|| vec![0.0; dim]);
 
         self.slots = next_slots;
-        self.last_predicted_latent = next_pred;
+        self.cached_workspace_summary = next_summary;
+        self.cached_prev_pred = next_pred_vec;
 
         // 6. Select cognitive actions for telemetry.
         let active_concepts: Vec<(ConceptId, String, f32)> = working_list
@@ -457,5 +550,90 @@ mod tests {
             ocean_id,
             ep_pt.recalled_associations
         );
+    }
+
+    #[test]
+    fn vram_memory_index_matches_cpu_recall_and_syncs_induced_concepts() {
+        let device = Device::flex();
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let beach_id = mem.lookup_lexeme(&en, "beach").unwrap()[0].0;
+        let beach_emb = mem.concept_embedding(beach_id).unwrap().to_vec();
+
+        mem.store_episodic_trace(beach_emb.clone(), vec![(beach_id, 1.0)], 0.5, 1);
+
+        let mut vram = VramMemoryIndex::new_from_memory(&mem, 32, device);
+        assert_eq!(vram.synced_concepts(), mem.concept_count());
+        assert_eq!(vram.episode_count(), 1);
+
+        let gpu_hits = vram.search_semantic_topk(&beach_emb, 5, 0.15).unwrap();
+        assert_eq!(gpu_hits.first().map(|&(id, _)| id), Some(beach_id));
+
+        let cpu_hopfield = mem.hopfield_retrieve(&beach_emb, 4.0);
+        let gpu_hopfield = vram.hopfield_retrieve(&beach_emb, 4.0).unwrap();
+        assert!(noema_core::l2_distance(&cpu_hopfield, &gpu_hopfield) < 1e-4);
+
+        // Induce a brand-new concept and verify incremental sync without reallocating.
+        let induced_id = mem
+            .induce_concept(
+                "valdris",
+                en,
+                noema_core::PartOfSpeech::ProperNoun,
+                SemanticCategory::Location,
+                &beach_emb,
+                &[(beach_id, 0.8)],
+                2,
+            )
+            .unwrap();
+        vram.sync_new_concepts(&mem);
+        assert_eq!(vram.synced_concepts(), mem.concept_count());
+
+        let induced_emb = mem.concept_embedding(induced_id).unwrap();
+        let induced_hits = vram.search_semantic_topk(induced_emb, 3, 0.15).unwrap();
+        assert_eq!(induced_hits.first().map(|&(id, _)| id), Some(induced_id));
+    }
+
+    #[test]
+    fn sleep_consolidation_fires_during_idle_streak_and_stays_bounded() {
+        let device = Device::flex();
+        device.seed(21);
+        let config = WorkspaceConfig::default();
+        let model = WorkspaceModel::new(&config, &device);
+        let mem = seed_english_lexicon(config.dim);
+        let sleep_cfg = SleepConfig {
+            idle_trigger_streak: 5,
+            sleep_interval_ticks: 10,
+            ..SleepConfig::default()
+        };
+        let mut engine = CognitiveEngine::new(model, mem, config, device).with_sleep_config(sleep_cfg);
+        let en = LanguageTag::en();
+
+        engine
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "she walked to the beach".to_string(),
+            })
+            .unwrap();
+        engine
+            .step(SensoryInput::Utterance {
+                lang: en,
+                text: "she saw ocean and wave".to_string(),
+            })
+            .unwrap();
+
+        let mut slept = false;
+        for _ in 0..6 {
+            let t = engine.step(SensoryInput::Idle).unwrap();
+            assert!(t.workspace_energy.is_finite() && t.workspace_energy < 100.0);
+            if t.actions
+                .iter()
+                .any(|a| matches!(a, CognitiveAction::ConsolidateSleep { replayed_episodes, .. } if *replayed_episodes > 0))
+            {
+                slept = true;
+            }
+        }
+        assert!(slept, "expected ConsolidateSleep action during Idle streak");
+        assert!(engine.sleep_cycles() >= 1);
+        assert!(engine.memory().mean_synapse_degree() <= 48.0);
     }
 }

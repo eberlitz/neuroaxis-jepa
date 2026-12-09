@@ -33,7 +33,7 @@ pub fn encode_concepts_matrix(
     let infer_device = device.clone().without_autodiff();
     let valid_model = model.clone().valid().to_device(&infer_device);
 
-    for chunk in synsets.chunks(256) {
+    for chunk in synsets.chunks(1024) {
         let items: Vec<(&WordNetSynset, bool)> =
             chunk.iter().map(|&s| (s, mask_headword)).collect();
         let batch = build_concept_text_batch(&items, &infer_device);

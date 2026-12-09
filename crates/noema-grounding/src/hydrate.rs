@@ -63,6 +63,7 @@ pub fn hydrate_grounded_memory(
 ) -> Result<AssociativeMemory, GroundingError> {
     let dim = model.dim();
     let mut mem = AssociativeMemory::new(dim);
+    mem.set_max_episodes(2048);
     let en = LanguageTag::en();
 
     let syn_refs: Vec<&WordNetSynset> = lexicon.concepts.iter().collect();

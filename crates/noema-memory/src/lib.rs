@@ -14,7 +14,7 @@ use std::collections::{HashMap, VecDeque};
 
 use noema_core::{
     ConceptId, ConceptNode, LanguageTag, PartOfSpeech, SemanticCategory, blend_unit_vecs,
-    cosine_similarity, deterministic_unit_vec, english_lemma_candidates, l2_normalize,
+    cosine_similarity, deterministic_unit_vec, english_lemma_candidates_with_pos, l2_normalize,
     normalize_token, stable_hash,
 };
 use thiserror::Error;
@@ -26,20 +26,96 @@ pub enum MemoryError {
     DimensionMismatch { expected: usize, actual: usize },
 }
 
-/// Dual-tier associative memory combining Hebbian concept graphs and a
-/// Modern Hopfield episodic buffer.
+/// Episodic snapshot retained in the Modern Hopfield ring buffer for recall and sleep replay.
+#[derive(Debug, Clone)]
+pub struct EpisodicTrace {
+    pub context_vec: Vec<f32>,
+    pub active_concepts: Vec<(ConceptId, f32)>,
+    pub prediction_surprise: f32,
+    pub origin_epoch: u64,
+    pub replay_count: u32,
+    pub consolidated: bool,
+}
+
+/// Configuration for homeostatic synaptic scaling and structural pruning.
+#[derive(Debug, Clone)]
+pub struct HomeostasisConfig {
+    pub max_degree_per_concept: usize,
+    pub target_weight_budget: f32,
+    pub prune_threshold: f32,
+    pub global_decay: f32,
+}
+
+impl Default for HomeostasisConfig {
+    fn default() -> Self {
+        Self {
+            max_degree_per_concept: 48,
+            target_weight_budget: 12.0,
+            prune_threshold: 0.08,
+            global_decay: 0.02,
+        }
+    }
+}
+
+/// Summary telemetry emitted after homeostatic scaling and pruning.
+#[derive(Debug, Clone, Default)]
+pub struct HomeostasisReport {
+    pub concepts_scaled: usize,
+    pub synapses_pruned: usize,
+    pub total_synapses_before: usize,
+    pub total_synapses_after: usize,
+    pub mean_degree: f32,
+    pub max_degree: usize,
+}
+
+/// Configuration for offline sleep replay and consolidation during `Idle` streaks.
+#[derive(Debug, Clone)]
+pub struct SleepConfig {
+    pub idle_trigger_streak: u64,
+    pub sleep_interval_ticks: u64,
+    pub max_replay_episodes: usize,
+    pub replay_hebbian_lr: f32,
+    pub bridge_weight: f32,
+    pub homeostasis: HomeostasisConfig,
+}
+
+impl Default for SleepConfig {
+    fn default() -> Self {
+        Self {
+            idle_trigger_streak: 12,
+            sleep_interval_ticks: 25,
+            max_replay_episodes: 8,
+            replay_hebbian_lr: 0.12,
+            bridge_weight: 0.35,
+            homeostasis: HomeostasisConfig::default(),
+        }
+    }
+}
+
+/// Summary telemetry emitted after one offline sleep consolidation cycle.
+#[derive(Debug, Clone, Default)]
+pub struct SleepConsolidationReport {
+    pub replayed_episodes: usize,
+    pub synapses_strengthened: usize,
+    pub homeostasis: HomeostasisReport,
+}
+
+/// Dual-tier associative memory combining compact flat embeddings, Hebbian concept
+/// graphs, and a Modern Hopfield episodic buffer.
 #[derive(Debug, Clone)]
 pub struct AssociativeMemory {
     dim: usize,
     next_id: u32,
     concepts: HashMap<ConceptId, ConceptNode>,
-    concept_embeddings: HashMap<ConceptId, Vec<f32>>,
+    embedding_data: Vec<f32>,
+    concept_order: Vec<ConceptId>,
+    concept_to_row: HashMap<ConceptId, usize>,
     visual_prototypes: HashMap<ConceptId, Vec<f32>>,
     lexicon: HashMap<(LanguageTag, String), Vec<(ConceptId, f32)>>,
     reverse_lexicon: HashMap<(ConceptId, LanguageTag), Vec<(String, f32)>>,
     exceptions: HashMap<(LanguageTag, String), String>,
-    synapses: HashMap<ConceptId, HashMap<ConceptId, f32>>,
-    episodes: VecDeque<Vec<f32>>,
+    synapses: Vec<Vec<(ConceptId, f32)>>,
+    episodes: VecDeque<EpisodicTrace>,
     max_episodes: usize,
     location_anchor: Vec<f32>,
 }
@@ -52,14 +128,16 @@ impl AssociativeMemory {
             dim,
             next_id: 1,
             concepts: HashMap::new(),
-            concept_embeddings: HashMap::new(),
+            embedding_data: Vec::new(),
+            concept_order: Vec::new(),
+            concept_to_row: HashMap::new(),
             visual_prototypes: HashMap::new(),
             lexicon: HashMap::new(),
             reverse_lexicon: HashMap::new(),
             exceptions: HashMap::new(),
-            synapses: HashMap::new(),
+            synapses: Vec::new(),
             episodes: VecDeque::new(),
-            max_episodes: 256,
+            max_episodes: 1024,
             location_anchor,
         }
     }
@@ -77,6 +155,62 @@ impl AssociativeMemory {
     /// Number of stored episodic snapshots.
     pub fn episode_count(&self) -> usize {
         self.episodes.len()
+    }
+
+    /// Read-only access to the Modern Hopfield episodic ring buffer.
+    pub fn episodes(&self) -> &VecDeque<EpisodicTrace> {
+        &self.episodes
+    }
+
+    /// Adjusts the bounded episodic ring-buffer capacity.
+    pub fn set_max_episodes(&mut self, max_episodes: usize) {
+        self.max_episodes = max_episodes.max(1);
+        while self.episodes.len() > self.max_episodes {
+            self.episodes.pop_front();
+        }
+    }
+
+    /// Returns the dense slice of L2-normalized embeddings for rows `[start_row..end_row]`.
+    pub fn embedding_slice_range(&self, start_row: usize, end_row: usize) -> &[f32] {
+        let n = self.concept_order.len();
+        let s_row = start_row.min(n);
+        let e_row = end_row.min(n).max(s_row);
+        let Some(s) = s_row.checked_mul(self.dim) else {
+            return &[];
+        };
+        let Some(e) = e_row.checked_mul(self.dim) else {
+            return &[];
+        };
+        self.embedding_data.get(s..e).unwrap_or(&[])
+    }
+
+    /// Maps a dense matrix row `0..N` back to its [`ConceptId`].
+    pub fn concept_id_at_row(&self, row: usize) -> Option<ConceptId> {
+        self.concept_order.get(row).copied()
+    }
+
+    /// Dense ordered slice of registered concept IDs matching `embedding_data` rows.
+    pub fn concept_order(&self) -> &[ConceptId] {
+        &self.concept_order
+    }
+
+    /// Total number of undirected associative synapses across memory.
+    pub fn total_synapse_count(&self) -> usize {
+        self.synapses.iter().map(Vec::len).sum::<usize>() / 2
+    }
+
+    /// Average outgoing synaptic degree across all stored concepts.
+    pub fn mean_synapse_degree(&self) -> f32 {
+        if self.concept_order.is_empty() {
+            return 0.0;
+        }
+        let sum: usize = self.synapses.iter().map(Vec::len).sum();
+        sum as f32 / (self.concept_order.len() as f32)
+    }
+
+    /// Maximum outgoing synaptic degree of any concept in memory.
+    pub fn max_synapse_degree(&self) -> usize {
+        self.synapses.iter().map(Vec::len).max().unwrap_or(0)
     }
 
     /// Prototype vector representing the `Location` semantic category.
@@ -146,9 +280,12 @@ impl AssociativeMemory {
             origin_epoch,
         };
 
+        let row = self.concept_order.len();
         self.concepts.insert(id, node);
-        self.concept_embeddings
-            .insert(id, l2_normalize(&embedding));
+        self.concept_to_row.insert(id, row);
+        self.concept_order.push(id);
+        self.embedding_data.extend_from_slice(&l2_normalize(&embedding));
+        self.synapses.push(Vec::new());
         if let Some(vis) = visual_prototype {
             self.visual_prototypes.insert(id, l2_normalize(&vis));
         }
@@ -165,25 +302,84 @@ impl AssociativeMemory {
         }
     }
 
+    fn pos_match_bonus(&self, cid: ConceptId, hint: PartOfSpeech) -> f32 {
+        let actual = self
+            .concepts
+            .get(&cid)
+            .map(|c| c.canonical_pos)
+            .unwrap_or(PartOfSpeech::Unknown);
+        match hint {
+            PartOfSpeech::MotionVerb => match actual {
+                PartOfSpeech::MotionVerb => 0.35,
+                PartOfSpeech::Verb => 0.20,
+                _ => 0.0,
+            },
+            PartOfSpeech::Verb => match actual {
+                PartOfSpeech::MotionVerb => 0.30,
+                PartOfSpeech::Verb => 0.25,
+                _ => 0.0,
+            },
+            PartOfSpeech::Noun => match actual {
+                PartOfSpeech::Noun | PartOfSpeech::ProperNoun => 0.20,
+                _ => 0.0,
+            },
+            other if other != PartOfSpeech::Unknown && actual == other => 0.25,
+            _ => 0.0,
+        }
+    }
+
+    fn rank_hits_by_pos(
+        &self,
+        hits: &[(ConceptId, f32)],
+        pos_hint: Option<PartOfSpeech>,
+    ) -> Vec<(ConceptId, f32)> {
+        let Some(hint) = pos_hint else {
+            return hits.to_vec();
+        };
+        let mut ranked = hits.to_vec();
+        ranked.sort_by(|&(cid_a, conf_a), &(cid_b, conf_b)| {
+            let score_a = conf_a + self.pos_match_bonus(cid_a, hint);
+            let score_b = conf_b + self.pos_match_bonus(cid_b, hint);
+            score_b
+                .total_cmp(&score_a)
+                .then_with(|| conf_b.total_cmp(&conf_a))
+                .then_with(|| cid_a.cmp(&cid_b))
+        });
+        ranked
+    }
+
     /// Resolves a surface token to candidate `(ConceptId, confidence)` pairs, checking exact
     /// lexical entries first, then registered irregular exceptions, then English lemma candidates.
     pub fn resolve_lexeme(&self, lang: &LanguageTag, surface: &str) -> Vec<(ConceptId, f32)> {
+        self.resolve_lexeme_with_hint(lang, surface, None)
+    }
+
+    /// Resolves a surface token with an optional syntactic POS preference so ambiguous inflected
+    /// forms (e.g., `"walked"` -> motion verb `"walk"` rather than noun `"base_on_balls"`) pick
+    /// the matching grammatical sense.
+    pub fn resolve_lexeme_with_hint(
+        &self,
+        lang: &LanguageTag,
+        surface: &str,
+        pos_hint: Option<PartOfSpeech>,
+    ) -> Vec<(ConceptId, f32)> {
         let norm = normalize_token(surface);
         if norm.is_empty() {
             return Vec::new();
         }
         if let Some(hits) = self.lexicon.get(&(lang.clone(), norm.clone())) {
-            return hits.clone();
+            return self.rank_hits_by_pos(hits, pos_hint);
         }
         if let Some(base) = self.exceptions.get(&(lang.clone(), norm.clone())) {
             if let Some(hits) = self.lexicon.get(&(lang.clone(), base.clone())) {
-                return hits.clone();
+                return self.rank_hits_by_pos(hits, pos_hint);
             }
         }
         if lang.as_str() == "en" {
-            for candidate in english_lemma_candidates(&norm) {
+            for (candidate, morph_hint) in english_lemma_candidates_with_pos(&norm) {
                 if let Some(hits) = self.lexicon.get(&(lang.clone(), candidate)) {
-                    return hits.clone();
+                    let effective_hint = morph_hint.or(pos_hint);
+                    return self.rank_hits_by_pos(hits, effective_hint);
                 }
             }
         }
@@ -197,7 +393,10 @@ impl AssociativeMemory {
 
     /// Returns the concept embedding slice if present.
     pub fn concept_embedding(&self, id: ConceptId) -> Option<&[f32]> {
-        self.concept_embeddings.get(&id).map(Vec::as_slice)
+        let &row = self.concept_to_row.get(&id)?;
+        let start = row.checked_mul(self.dim)?;
+        let end = start.checked_add(self.dim)?;
+        self.embedding_data.get(start..end)
     }
 
     /// Returns the visual prototype embedding for a concept if grounded visually.
@@ -276,54 +475,109 @@ impl AssociativeMemory {
         new_conf
     }
 
+    fn upsert_directed_synapse(&mut self, row: usize, target: ConceptId, weight: f32) {
+        if let Some(adj) = self.synapses.get_mut(row) {
+            if let Some(existing) = adj.iter_mut().find(|(cid, _)| *cid == target) {
+                existing.1 = weight;
+            } else {
+                adj.push((target, weight));
+            }
+        }
+    }
+
     /// Adds or reinforces a symmetric associative synapse between two concepts.
     pub fn add_synapse(&mut self, a: ConceptId, b: ConceptId, weight: f32) {
-        if a == b || !self.concepts.contains_key(&a) || !self.concepts.contains_key(&b) {
+        if a == b {
             return;
         }
+        let (Some(&row_a), Some(&row_b)) = (self.concept_to_row.get(&a), self.concept_to_row.get(&b))
+        else {
+            return;
+        };
         let clamped = weight.clamp(0.0, 1.0);
-        self.synapses.entry(a).or_default().insert(b, clamped);
-        self.synapses.entry(b).or_default().insert(a, clamped);
+        self.upsert_directed_synapse(row_a, b, clamped);
+        self.upsert_directed_synapse(row_b, a, clamped);
     }
 
     /// Returns the synaptic weight between `a` and `b`.
     pub fn synapse_weight(&self, a: ConceptId, b: ConceptId) -> f32 {
+        let Some(&row_a) = self.concept_to_row.get(&a) else {
+            return 0.0;
+        };
         self.synapses
-            .get(&a)
-            .and_then(|neighbors| neighbors.get(&b))
-            .copied()
+            .get(row_a)
+            .and_then(|adj| adj.iter().find(|(cid, _)| *cid == b).map(|(_, w)| *w))
             .unwrap_or(0.0)
     }
 
-    /// Bounded online Hebbian update over co-active concepts in the current epoch.
-    pub fn strengthen_hebbian(&mut self, activations: &[(ConceptId, f32)], lr: f32, decay: f32) {
-        for i in 0..activations.len() {
-            let (ci, ai) = activations[i];
+    fn strengthen_hebbian_counting(
+        &mut self,
+        activations: &[(ConceptId, f32)],
+        lr: f32,
+        decay: f32,
+    ) -> usize {
+        let mut strengthened = 0usize;
+        for (i, &(ci, ai)) in activations.iter().enumerate() {
             if ai <= 0.0 {
                 continue;
             }
-            for j in (i + 1)..activations.len() {
-                let (cj, aj) = activations[j];
+            for &(cj, aj) in activations.iter().skip(i + 1) {
                 if ci == cj || aj <= 0.0 {
+                    continue;
+                }
+                if !self.concepts.contains_key(&ci) || !self.concepts.contains_key(&cj) {
                     continue;
                 }
                 let prev = self.synapse_weight(ci, cj);
                 let updated = ((1.0 - decay) * prev + lr * ai * aj).clamp(0.0, 1.0);
                 self.add_synapse(ci, cj, updated);
+                if updated > prev + 1e-6 {
+                    strengthened += 1;
+                }
             }
         }
+        strengthened
+    }
+
+    /// Bounded online Hebbian update over co-active concepts in the current epoch.
+    pub fn strengthen_hebbian(&mut self, activations: &[(ConceptId, f32)], lr: f32, decay: f32) {
+        let _ = self.strengthen_hebbian_counting(activations, lr, decay);
     }
 
     /// Stores a context vector snapshot in the bounded episodic Modern Hopfield ring buffer.
     pub fn store_episode(&mut self, context_vec: Vec<f32>) {
-        if context_vec.len() != self.dim {
+        self.store_episodic_trace(context_vec, Vec::new(), 0.0, 0);
+    }
+
+    /// Stores a full episodic trace (context vector, co-active concepts, surprise, and epoch)
+    /// for both Modern Hopfield retrieval and offline sleep replay.
+    pub fn store_episodic_trace(
+        &mut self,
+        context_vec: Vec<f32>,
+        active_concepts: Vec<(ConceptId, f32)>,
+        prediction_surprise: f32,
+        epoch: u64,
+    ) {
+        if context_vec.len() != self.dim || self.max_episodes == 0 {
             return;
         }
         let normalized = l2_normalize(&context_vec);
-        if self.episodes.len() >= self.max_episodes {
+        while self.episodes.len() >= self.max_episodes {
             self.episodes.pop_front();
         }
-        self.episodes.push_back(normalized);
+        let clean_surprise = if prediction_surprise.is_finite() {
+            prediction_surprise.max(0.0)
+        } else {
+            0.0
+        };
+        self.episodes.push_back(EpisodicTrace {
+            context_vec: normalized,
+            active_concepts,
+            prediction_surprise: clean_surprise,
+            origin_epoch: epoch,
+            replay_count: 0,
+            consolidated: false,
+        });
     }
 
     /// Modern Hopfield retrieval over stored episodic context vectors:
@@ -336,7 +590,11 @@ impl AssociativeMemory {
         let mut logits = Vec::with_capacity(self.episodes.len());
         let mut max_logit = f32::NEG_INFINITY;
         for ep in &self.episodes {
-            let dot: f32 = q.iter().zip(ep.iter()).map(|(&a, &b)| a * b).sum();
+            let dot: f32 = q
+                .iter()
+                .zip(ep.context_vec.iter())
+                .map(|(&a, &b)| a * b)
+                .sum();
             let logit = beta * dot;
             if logit > max_logit {
                 max_logit = logit;
@@ -358,7 +616,7 @@ impl AssociativeMemory {
         let mut out = vec![0.0f32; self.dim];
         for (ep, w) in self.episodes.iter().zip(weights.iter()) {
             let p = *w / sum_w;
-            for (dst, &src) in out.iter_mut().zip(ep.iter()) {
+            for (dst, &src) in out.iter_mut().zip(ep.context_vec.iter()) {
                 *dst += p * src;
             }
         }
@@ -374,24 +632,48 @@ impl AssociativeMemory {
         preferred_lang: &LanguageTag,
         top_k: usize,
     ) -> (Vec<f32>, Vec<(ConceptId, String, f32)>) {
+        let mut semantic_hits = Vec::new();
+        if query.len() == self.dim && noema_core::l2_norm(query) > 1e-4 && self.dim > 0 {
+            for (row, emb) in self.embedding_data.chunks_exact(self.dim).enumerate() {
+                let sim = cosine_similarity(query, emb).max(0.0);
+                if sim > 0.15 {
+                    if let Some(&cid) = self.concept_order.get(row) {
+                        semantic_hits.push((cid, sim));
+                    }
+                }
+            }
+        }
+        self.recall_with_candidates(query, active, preferred_lang, top_k, &semantic_hits, None)
+    }
+
+    /// Same recall combination as [`Self::recall`], accepting GPU-accelerated semantic cosine
+    /// candidates and an optional GPU-computed Modern Hopfield trace.
+    pub fn recall_with_candidates(
+        &self,
+        query: &[f32],
+        active: &[(ConceptId, f32)],
+        preferred_lang: &LanguageTag,
+        top_k: usize,
+        semantic_hits: &[(ConceptId, f32)],
+        precomputed_hopfield: Option<&[f32]>,
+    ) -> (Vec<f32>, Vec<(ConceptId, String, f32)>) {
         let mut scores: HashMap<ConceptId, f32> = HashMap::new();
 
         // 1. Hebbian spreading activation from currently active concepts.
         for &(cid, act) in active {
-            if let Some(neighbors) = self.synapses.get(&cid) {
-                for (&neighbor_id, &w) in neighbors {
-                    *scores.entry(neighbor_id).or_insert(0.0) += act * w * 1.4;
+            if let Some(&row) = self.concept_to_row.get(&cid) {
+                if let Some(neighbors) = self.synapses.get(row) {
+                    for &(neighbor_id, w) in neighbors {
+                        *scores.entry(neighbor_id).or_insert(0.0) += act * w * 1.4;
+                    }
                 }
             }
         }
 
-        // 2. Semantic embedding cosine similarity against workspace query.
-        if query.len() == self.dim && noema_core::l2_norm(query) > 1e-4 {
-            for (&cid, emb) in &self.concept_embeddings {
-                let sim = cosine_similarity(query, emb).max(0.0);
-                if sim > 0.15 {
-                    *scores.entry(cid).or_insert(0.0) += sim * 0.65;
-                }
+        // 2. Semantic embedding cosine candidates from workspace query.
+        for &(cid, sim) in semantic_hits {
+            if sim > 0.15 && sim.is_finite() {
+                *scores.entry(cid).or_insert(0.0) += sim * 0.65;
             }
         }
 
@@ -416,15 +698,202 @@ impl AssociativeMemory {
         // 3. Blend recalled concept embeddings with Hopfield episodic trace.
         let mut weighted_vecs: Vec<(&[f32], f32)> = Vec::new();
         for &(cid, score) in &ranked {
-            if let Some(emb) = self.concept_embeddings.get(&cid) {
-                weighted_vecs.push((emb.as_slice(), score));
+            if let Some(emb) = self.concept_embedding(cid) {
+                weighted_vecs.push((emb, score));
             }
         }
-        let hopfield = self.hopfield_retrieve(query, 4.0);
-        weighted_vecs.push((hopfield.as_slice(), 0.45));
+        let fallback_hopfield;
+        let hopfield_slice = match precomputed_hopfield {
+            Some(vec) if vec.len() == self.dim => vec,
+            _ => {
+                fallback_hopfield = self.hopfield_retrieve(query, 4.0);
+                fallback_hopfield.as_slice()
+            }
+        };
+        weighted_vecs.push((hopfield_slice, 0.45));
 
         let blended = blend_unit_vecs(&weighted_vecs, self.dim);
         (blended, recalled_labels)
+    }
+
+    /// Applies multiplicative homeostatic synaptic scaling, weak-link pruning, degree capping,
+    /// and strict symmetry enforcement across the associative graph.
+    pub fn apply_homeostasis(
+        &mut self,
+        cfg: &HomeostasisConfig,
+        apply_global_decay: bool,
+    ) -> HomeostasisReport {
+        let total_synapses_before = self.total_synapse_count();
+        let mut concepts_scaled = 0usize;
+        let decay_factor = if apply_global_decay && cfg.global_decay > 0.0 {
+            (1.0 - cfg.global_decay).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
+        for adj in &mut self.synapses {
+            if (decay_factor - 1.0).abs() > f32::EPSILON {
+                for (_, w) in adj.iter_mut() {
+                    *w *= decay_factor;
+                }
+            }
+
+            let weight_sum: f32 = adj.iter().map(|(_, w)| (*w).max(0.0)).sum();
+            if cfg.target_weight_budget > 0.0 && weight_sum > cfg.target_weight_budget {
+                let scale = cfg.target_weight_budget / weight_sum;
+                for (_, w) in adj.iter_mut() {
+                    *w *= scale;
+                }
+                concepts_scaled += 1;
+            }
+
+            adj.retain(|(_, w)| w.is_finite() && *w >= cfg.prune_threshold);
+            for (_, w) in adj.iter_mut() {
+                *w = w.clamp(0.0, 1.0);
+            }
+            adj.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            adj.truncate(cfg.max_degree_per_concept);
+        }
+
+        // Enforce strict symmetry: keep (u, v) only when both u and v retained the link,
+        // averaging directional weights so degree bounds remain intact on both endpoints.
+        let n = self.concept_order.len();
+        let mut symmetric: Vec<Vec<(ConceptId, f32)>> = vec![Vec::new(); n];
+        for (row_u, &cid_u) in self.concept_order.iter().enumerate() {
+            let Some(adj_u) = self.synapses.get(row_u) else {
+                continue;
+            };
+            for &(cid_v, w_uv) in adj_u {
+                let Some(&row_v) = self.concept_to_row.get(&cid_v) else {
+                    continue;
+                };
+                if row_v <= row_u {
+                    continue;
+                }
+                let Some(adj_v) = self.synapses.get(row_v) else {
+                    continue;
+                };
+                if let Some(&(_, w_vu)) = adj_v.iter().find(|&&(c, _)| c == cid_u) {
+                    let avg = (0.5 * (w_uv + w_vu)).clamp(0.0, 1.0);
+                    if avg >= cfg.prune_threshold {
+                        if let Some(su) = symmetric.get_mut(row_u) {
+                            su.push((cid_v, avg));
+                        }
+                        if let Some(sv) = symmetric.get_mut(row_v) {
+                            sv.push((cid_u, avg));
+                        }
+                    }
+                }
+            }
+        }
+        self.synapses = symmetric;
+
+        let total_synapses_after = self.total_synapse_count();
+        HomeostasisReport {
+            concepts_scaled,
+            synapses_pruned: total_synapses_before.saturating_sub(total_synapses_after),
+            total_synapses_before,
+            total_synapses_after,
+            mean_degree: self.mean_synapse_degree(),
+            max_degree: self.max_synapse_degree(),
+        }
+    }
+
+    /// Selects the highest-priority episodic traces for offline sleep consolidation, weighting
+    /// high prediction surprise while down-ranking repeatedly replayed traces.
+    pub fn select_sleep_replay_indices(&self, max_episodes: usize) -> Vec<usize> {
+        if max_episodes == 0 {
+            return Vec::new();
+        }
+        let mut candidates: Vec<(usize, f32, u64)> = self
+            .episodes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, ep)| {
+                if ep.active_concepts.is_empty()
+                    || (ep.replay_count >= 3 && ep.prediction_surprise < 0.15)
+                {
+                    return None;
+                }
+                let priority = (ep.prediction_surprise + 0.10) / (1.0 + ep.replay_count as f32);
+                Some((idx, priority, ep.origin_epoch))
+            })
+            .collect();
+
+        candidates.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| b.0.cmp(&a.0))
+        });
+        candidates.truncate(max_episodes);
+        candidates.into_iter().map(|(idx, _, _)| idx).collect()
+    }
+
+    /// Performs one offline sleep consolidation cycle: applies global downscaling first, replays
+    /// high-surprise episodes to strengthen Hebbian clusters and semantic bridges, and finishes
+    /// with structural homeostasis + pruning.
+    pub fn consolidate_sleep(
+        &mut self,
+        cfg: &SleepConfig,
+        episode_semantic_bridges: &[(usize, Vec<(ConceptId, f32)>)],
+    ) -> SleepConsolidationReport {
+        if cfg.homeostasis.global_decay > 0.0 {
+            let decay_factor = (1.0 - cfg.homeostasis.global_decay).clamp(0.0, 1.0);
+            for adj in &mut self.synapses {
+                for (_, w) in adj.iter_mut() {
+                    *w *= decay_factor;
+                }
+            }
+        }
+
+        let mut replayed_episodes = 0usize;
+        let mut synapses_strengthened = 0usize;
+
+        for (ep_idx, bridges) in episode_semantic_bridges {
+            let Some((active, surprise)) = self
+                .episodes
+                .get(*ep_idx)
+                .map(|ep| (ep.active_concepts.clone(), ep.prediction_surprise))
+            else {
+                continue;
+            };
+            replayed_episodes += 1;
+
+            if active.len() >= 2 {
+                let lr = cfg.replay_hebbian_lr * (1.0 + surprise.min(1.5));
+                synapses_strengthened += self.strengthen_hebbian_counting(&active, lr, 0.0);
+            }
+
+            if let Some(&(top_cid, _)) = active.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
+                for &(bridge_cid, sim) in bridges {
+                    if bridge_cid == top_cid
+                        || sim <= 0.35
+                        || !sim.is_finite()
+                        || active.iter().any(|&(c, _)| c == bridge_cid)
+                    {
+                        continue;
+                    }
+                    let prev = self.synapse_weight(top_cid, bridge_cid);
+                    let updated = prev.max((cfg.bridge_weight * sim).clamp(0.0, 1.0));
+                    if updated > prev + 1e-6 {
+                        self.add_synapse(top_cid, bridge_cid, updated);
+                        synapses_strengthened += 1;
+                    }
+                }
+            }
+
+            if let Some(ep) = self.episodes.get_mut(*ep_idx) {
+                ep.replay_count = ep.replay_count.saturating_add(1);
+                ep.consolidated = true;
+            }
+        }
+
+        let homeostasis = self.apply_homeostasis(&cfg.homeostasis, false);
+        SleepConsolidationReport {
+            replayed_episodes,
+            synapses_strengthened,
+            homeostasis,
+        }
     }
 
     /// Finds visually grounded concepts matching `visual_embedding` above `min_similarity`.
@@ -449,6 +918,7 @@ impl AssociativeMemory {
     }
 
     /// Induces a new concept dynamically (e.g. a novel location inferred from syntax without labeled samples).
+    #[allow(clippy::too_many_arguments)]
     pub fn induce_concept(
         &mut self,
         surface: &str,
@@ -696,5 +1166,160 @@ mod tests {
         assert_eq!(mem.resolve_lexeme(&en, "geese")[0].0, goose_id);
         assert_eq!(mem.resolve_lexeme(&en, "walked")[0].0, walk_id);
         assert_eq!(mem.resolve_lexeme(&en, "walking")[0].0, walk_id);
+    }
+
+    #[test]
+    fn resolve_lexeme_with_hint_prefers_verb_sense_for_walked() {
+        let mut mem = AssociativeMemory::new(16);
+        let en = LanguageTag::en();
+
+        // Register a higher-confidence noun sense ("base_on_balls" / "walk") first, then motion verb.
+        let noun_walk = mem
+            .insert_concept_with_synset(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Noun,
+                Some("baseball base on balls".to_string()),
+                Some("n:00000001".to_string()),
+                deterministic_unit_vec(10, 16),
+                None,
+                0,
+            )
+            .unwrap();
+        let verb_walk = mem
+            .insert_concept_with_synset(
+                SemanticCategory::Action,
+                PartOfSpeech::MotionVerb,
+                Some("use one's feet to advance".to_string()),
+                Some("v:01904930".to_string()),
+                deterministic_unit_vec(20, 16),
+                None,
+                0,
+            )
+            .unwrap();
+
+        mem.bind_lexeme_hebbian("walk", en.clone(), noun_walk, 0.90);
+        mem.bind_lexeme_hebbian("walk", en.clone(), verb_walk, 0.76);
+
+        assert_eq!(mem.resolve_lexeme(&en, "walk")[0].0, noun_walk);
+        assert_eq!(mem.resolve_lexeme(&en, "walked")[0].0, verb_walk);
+        assert_eq!(
+            mem.resolve_lexeme_with_hint(&en, "walk", Some(PartOfSpeech::Verb))[0].0,
+            verb_walk
+        );
+    }
+
+    #[test]
+    fn homeostasis_scales_and_prunes_without_losing_symmetry() {
+        let mut mem = AssociativeMemory::new(16);
+        let center = mem
+            .insert_concept(
+                SemanticCategory::Location,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(1, 16),
+                None,
+                0,
+            )
+            .unwrap();
+
+        let mut neighbors = Vec::new();
+        for i in 0..8u64 {
+            let cid = mem
+                .insert_concept(
+                    SemanticCategory::PhysicalObject,
+                    PartOfSpeech::Noun,
+                    None,
+                    deterministic_unit_vec(100 + i, 16),
+                    None,
+                    0,
+                )
+                .unwrap();
+            let weight = if i < 2 { 0.05 } else { 0.90 };
+            mem.add_synapse(center, cid, weight);
+            neighbors.push(cid);
+        }
+
+        let cfg = HomeostasisConfig {
+            max_degree_per_concept: 4,
+            target_weight_budget: 2.0,
+            prune_threshold: 0.08,
+            global_decay: 0.05,
+        };
+        let report = mem.apply_homeostasis(&cfg, true);
+
+        assert!(report.concepts_scaled >= 1);
+        assert!(report.synapses_pruned >= 4);
+        assert!(report.max_degree <= 4);
+        for &n_id in &neighbors {
+            assert!(
+                (mem.synapse_weight(center, n_id) - mem.synapse_weight(n_id, center)).abs() < 1e-6
+            );
+        }
+    }
+
+    #[test]
+    fn sleep_consolidation_strengthens_high_surprise_and_prunes_noise() {
+        let mut mem = AssociativeMemory::new(16);
+        let a = mem
+            .insert_concept(
+                SemanticCategory::Location,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(1, 16),
+                None,
+                0,
+            )
+            .unwrap();
+        let b = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(2, 16),
+                None,
+                0,
+            )
+            .unwrap();
+        let bridge = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(3, 16),
+                None,
+                0,
+            )
+            .unwrap();
+        let noise = mem
+            .insert_concept(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Unknown,
+                None,
+                deterministic_unit_vec(4, 16),
+                None,
+                0,
+            )
+            .unwrap();
+
+        mem.add_synapse(a, noise, 0.081);
+        mem.store_episodic_trace(
+            deterministic_unit_vec(1, 16),
+            vec![(a, 0.95), (b, 0.90)],
+            0.85,
+            10,
+        );
+
+        let replay_indices = mem.select_sleep_replay_indices(4);
+        assert_eq!(replay_indices, vec![0]);
+
+        let cfg = SleepConfig::default();
+        let report = mem.consolidate_sleep(&cfg, &[(0, vec![(bridge, 0.65)])]);
+        assert_eq!(report.replayed_episodes, 1);
+        assert!(report.synapses_strengthened >= 2);
+        assert!(mem.synapse_weight(a, b) > 0.15);
+        assert!(mem.synapse_weight(a, bridge) > 0.15);
+        assert_eq!(mem.synapse_weight(a, noise), 0.0);
+        assert!(mem.episodes()[0].consolidated);
+        assert_eq!(mem.episodes()[0].replay_count, 1);
     }
 }

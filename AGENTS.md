@@ -24,8 +24,8 @@
    - `noema-memory`: Dual-tier associative memory (Hebbian semantic graph, Modern Hopfield episodic bank, multilingual lexicon, concept induction). No `burn` dependency.
    - `noema-ingest`: Streaming WordNet 3.0 & CIFAR-100 acquisition, parsing, and sense alignment. No `burn` dependency.
    - `noema-grounding`: Shared `256d` `VisionBackbone`, `DefinitionProjector`, InfoNCE training, evaluation, and `AssociativeMemory` hydration (`burn`).
-   - `noema-workspace`: `burn` neural modules (`WorkspaceModel`, JEPA training, `CognitiveEngine`, specialists).
-   - `noema-cli` (and future `noema-inspector`): Binaries, GPU probes, training drivers, and UI.
+   - `noema-workspace`: `burn` neural modules (`WorkspaceModel`, GPU `VramMemoryIndex`, JEPA training, `CognitiveEngine` with `Idle` sleep consolidation, specialists).
+   - `noema-cli` (and future `noema-inspector`): Binaries, GPU probes, training drivers, VRAM benchmarks, and UI.
 4. **Never Panic in Non-Test Code:** Avoid `.unwrap()`, `.expect()`, and `panic!()` outside `#[cfg(test)]`. Propagate structured errors via `thiserror`.
 5. **Preserve Continuous Loop Invariants:** Any change to `WorkspaceModel` or `CognitiveEngine` MUST pass:
    - `idle_stream_stability_1000_epochs` (1,000 consecutive `SensoryInput::Idle` ticks remain finite, non-NaN, and bounded in workspace energy),
@@ -42,4 +42,5 @@ systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 ni
 systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo run -p noema-cli -- demo
 systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo run --release -p noema-cli -- train-grounding --epochs 12 --concepts 4000
 systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo run --release -p noema-cli -- grounded-demo
+systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo run --release -p noema-cli -- bench-vram --concepts 100000 --epochs 100
 ```
