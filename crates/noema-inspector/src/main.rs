@@ -8,22 +8,25 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use burn::prelude::*;
 use burn::tensor::DeviceKind;
 use eframe::egui;
 use noema_core::{
-    CategoryId, CognitiveAction, ConceptId, DEFAULT_CONCEPT_DIM, EpochTelemetry, LanguageTag,
-    ModalityId, PolicyActionKind, SemanticCategory, SemanticRelationKind, SensoryInput,
+    CategoryId, CognitiveAction, ConceptId, DEFAULT_CONCEPT_DIM, EegNodeSnapshot, EegPacket,
+    EpochTelemetry, LanguageTag, ModalityId, MotorCommand, PolicyActionKind, SemanticCategory,
+    SensoryInput, SpeechOutput,
 };
 use noema_grounding::{ConceptualGroundingModel, SelectedLexicon, hydrate_grounded_memory};
 use noema_ingest::{Cifar100Dataset, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
 use noema_memory::seed_english_lexicon;
 use noema_workspace::{
-    ActiveInferencePolicy, AudioInputPipeline, CognitiveEngine, InputPipeline, PolicyConfig,
-    RimConfig, RimSpecialistBank, SensorInputPipeline, SyntacticFrameLearner, WorkspaceConfig,
-    WorkspaceModel, load_live_session, load_session_neural_state_into_engine, save_live_session,
+    ActiveInferencePolicy, AudioInputPipeline, CognitiveEngine, CognitiveRuntime, InputPipeline,
+    LanguageOutputPipeline, MotorActuatorOutputPipeline, PolicyConfig, RimConfig,
+    RimSpecialistBank, RuntimeConfig, RuntimeHandle, SensorInputPipeline, SyntacticFrameLearner,
+    WorkspaceConfig, WorkspaceModel, load_live_session, load_session_neural_state_into_engine,
 };
 
 const HISTORY_CAPACITY: usize = 80;
@@ -38,7 +41,14 @@ struct EpochLogEntry {
 }
 
 struct InspectorApp {
-    engine: CognitiveEngine,
+    _runtime: CognitiveRuntime,
+    handle: RuntimeHandle,
+    eeg_rx: mpsc::Receiver<EegPacket>,
+    speech_rx: mpsc::Receiver<SpeechOutput>,
+    motor_rx: mpsc::Receiver<MotorCommand>,
+    latest_eeg: Option<EegPacket>,
+    speech_log: VecDeque<SpeechOutput>,
+    motor_log: VecDeque<MotorCommand>,
     session_dir: PathBuf,
     history: VecDeque<EpochTelemetry>,
     log_entries: VecDeque<EpochLogEntry>,
@@ -54,19 +64,56 @@ struct InspectorApp {
     sense_bands: String,
     unify_a: String,
     unify_b: String,
-    auto_stream_idle: bool,
-    last_auto_tick: Instant,
+    concept_dim: usize,
+    preferred_lang: LanguageTag,
+    stream_running: bool,
+    tick_hz: f32,
     last_step_ms: f64,
     status_banner: String,
     dirty: bool,
 }
 
 impl InspectorApp {
-    fn new(engine: CognitiveEngine, session_dir: PathBuf, initial_banner: String) -> Self {
+    fn new(
+        engine: CognitiveEngine,
+        session_dir: PathBuf,
+        initial_banner: String,
+        start_paused: bool,
+    ) -> Result<Self, String> {
         let lang = engine.preferred_lang().clone();
+        let concept_dim = engine.workspace_config().dim;
         let visual_labels = engine.memory().visual_concept_labels(&lang);
-        Self {
+        let tick_hz = 10.0;
+        let runtime = CognitiveRuntime::spawn(
             engine,
+            RuntimeConfig {
+                tick_hz,
+                start_paused,
+                max_batch_frames: 8,
+            },
+            Vec::new(),
+        )
+        .map_err(|e| format!("failed spawning CognitiveRuntime: {e}"))?;
+        let handle = runtime.handle();
+        let eeg_rx = handle
+            .attach_eeg_pipeline()
+            .map_err(|e| format!("attach eeg subscriber failed: {e}"))?;
+        let speech_rx = handle
+            .attach_pipeline(LanguageOutputPipeline::new())
+            .map_err(|e| format!("attach language pipeline failed: {e}"))?;
+        let motor_rx = handle
+            .attach_pipeline(MotorActuatorOutputPipeline::new())
+            .map_err(|e| format!("attach motor pipeline failed: {e}"))?;
+
+        Ok(Self {
+            _runtime: runtime,
+            handle,
+            eeg_rx,
+            speech_rx,
+            motor_rx,
+            latest_eeg: None,
+            speech_log: VecDeque::with_capacity(HISTORY_CAPACITY),
+            motor_log: VecDeque::with_capacity(HISTORY_CAPACITY),
             session_dir,
             history: VecDeque::with_capacity(HISTORY_CAPACITY),
             log_entries: VecDeque::with_capacity(HISTORY_CAPACITY),
@@ -82,19 +129,64 @@ impl InspectorApp {
             sense_bands: "0.2, 0.9, 0.4, 0.1".to_string(),
             unify_a: String::new(),
             unify_b: String::new(),
-            auto_stream_idle: false,
-            last_auto_tick: Instant::now(),
+            concept_dim,
+            preferred_lang: lang,
+            stream_running: !start_paused,
+            tick_hz,
             last_step_ms: 0.0,
             status_banner: initial_banner,
             dirty: false,
+        })
+    }
+
+    fn drain_outputs(&mut self) {
+        let mut should_refresh_labels = false;
+        while let Ok(pkt) = self.eeg_rx.try_recv() {
+            self.last_step_ms = pkt.thought.step_latency_ms;
+            self.preferred_lang = pkt.thought.preferred_lang.clone();
+            if pkt.thought.telemetry.actions.iter().any(|a| {
+                matches!(
+                    a,
+                    CognitiveAction::BindLexeme { .. }
+                        | CognitiveAction::InducePerceptualConcept { .. }
+                        | CognitiveAction::UnifyConcepts { .. }
+                        | CognitiveAction::MaterializeCategory { .. }
+                )
+            }) {
+                should_refresh_labels = true;
+            }
+            if !pkt.thought.is_idle {
+                self.dirty = true;
+            }
+            let tel = pkt.thought.telemetry.clone();
+            if self.history.back().map(|t| t.epoch) != Some(tel.epoch) {
+                self.record_telemetry(tel);
+            }
+            self.latest_eeg = Some(pkt);
+        }
+        while let Ok(sp) = self.speech_rx.try_recv() {
+            if self.speech_log.len() >= HISTORY_CAPACITY {
+                self.speech_log.pop_front();
+            }
+            self.speech_log.push_back(sp);
+        }
+        while let Ok(mc) = self.motor_rx.try_recv() {
+            if self.motor_log.len() >= HISTORY_CAPACITY {
+                self.motor_log.pop_front();
+            }
+            self.motor_log.push_back(mc);
+        }
+        if should_refresh_labels {
+            self.refresh_visual_labels();
         }
     }
 
     fn refresh_visual_labels(&mut self) {
-        let lang = self.engine.preferred_lang().clone();
-        self.visual_labels = self.engine.memory().visual_concept_labels(&lang);
-        if self.selected_visual_idx >= self.visual_labels.len() {
-            self.selected_visual_idx = 0;
+        if let Ok(labels) = self.handle.query_visual_labels() {
+            self.visual_labels = labels;
+            if self.selected_visual_idx >= self.visual_labels.len() {
+                self.selected_visual_idx = 0;
+            }
         }
     }
 
@@ -205,27 +297,33 @@ impl InspectorApp {
     }
 
     fn step_input(&mut self, input: SensoryInput) {
-        let t0 = Instant::now();
-        match self.engine.step(input) {
-            Ok(tel) => {
-                self.last_step_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        match self.handle.step_and_wait(input) {
+            Ok(thought) => {
+                self.last_step_ms = thought.step_latency_ms;
+                self.preferred_lang = thought.preferred_lang;
                 self.dirty = true;
-                self.record_telemetry(tel);
+                self.drain_outputs();
             }
             Err(err) => {
-                self.status_banner = format!("Engine step error: {err}");
+                self.status_banner = format!("Runtime step error: {err}");
             }
         }
     }
 
     fn step_sleep(&mut self) {
-        for _ in 0..12 {
-            self.step_input(SensoryInput::Idle);
+        match self.handle.trigger_sleep(12) {
+            Ok(thought) => {
+                self.dirty = true;
+                self.drain_outputs();
+                self.status_banner = format!(
+                    "Sleep cycle complete (total sleep_cycles={}).",
+                    thought.sleep_cycles
+                );
+            }
+            Err(err) => {
+                self.status_banner = format!("Sleep step error: {err}");
+            }
         }
-        self.status_banner = format!(
-            "Sleep cycle complete (total sleep_cycles={}).",
-            self.engine.sleep_cycles()
-        );
     }
 
     fn bind_translation(&mut self) {
@@ -236,22 +334,25 @@ impl InspectorApp {
             self.status_banner = "Fill target language, new word, and English concept.".to_string();
             return;
         }
-        match self.engine.memory_mut().bind_translation_online(
-            &LanguageTag::en(),
-            &src_word,
-            &LanguageTag::new(&tgt_lang),
-            &tgt_word,
+        match self.handle.bind_translation(
+            LanguageTag::en(),
+            src_word.clone(),
+            LanguageTag::new(&tgt_lang),
+            tgt_word.clone(),
             None,
         ) {
-            Some(cid) => {
+            Ok(Some(cid)) => {
                 self.dirty = true;
                 self.refresh_visual_labels();
                 self.status_banner =
                     format!("Bound ({tgt_lang}) '{tgt_word}' -> {cid} ('{src_word}').");
                 self.teach_target_word.clear();
             }
-            None => {
+            Ok(None) => {
                 self.status_banner = format!("English concept '{src_word}' not found.");
+            }
+            Err(err) => {
+                self.status_banner = format!("Bind error: {err}");
             }
         }
     }
@@ -277,10 +378,11 @@ impl InspectorApp {
             }
         }
         if vals.is_empty() {
-            self.status_banner = "Provide comma-separated numeric values for perceptual frame.".to_string();
+            self.status_banner =
+                "Provide comma-separated numeric values for perceptual frame.".to_string();
             return;
         }
-        let dim = self.engine.workspace_config().dim;
+        let dim = self.concept_dim;
         let frame_res = match mod_name.as_str() {
             "audio" => AudioInputPipeline::new().encode_frame(vals, dim),
             "sensor" => SensorInputPipeline::sensor().encode_frame(vals, dim),
@@ -302,50 +404,49 @@ impl InspectorApp {
         let a_raw = self.unify_a.trim().to_string();
         let b_raw = self.unify_b.trim().to_string();
         if a_raw.is_empty() || b_raw.is_empty() {
-            self.status_banner = "Enter two concepts (C<id> or word) to unify on sleep.".to_string();
+            self.status_banner =
+                "Enter two concepts (C<id> or word) to unify on sleep.".to_string();
             return;
         }
-        let cur_lang = self.engine.preferred_lang().clone();
-        let resolve_ref = |raw: &str| -> Option<ConceptId> {
-            let clean = raw.trim().trim_start_matches('C').trim_start_matches('c');
-            if let Ok(num) = clean.parse::<u32>() {
-                let cid = ConceptId(num);
-                if self.engine.memory().concept(cid).is_some() {
-                    return Some(cid);
-                }
+        let ca = match self.handle.resolve_concept_ref(&a_raw) {
+            Ok(Some(cid)) => cid,
+            Ok(None) => {
+                self.status_banner = format!("Concept '{a_raw}' not found.");
+                return;
             }
-            self.engine
-                .memory()
-                .resolve_lexeme(&cur_lang, raw)
-                .first()
-                .copied()
-                .or_else(|| {
-                    self.engine
-                        .memory()
-                        .resolve_lexeme(&LanguageTag::en(), raw)
-                        .first()
-                        .copied()
-                })
-                .map(|(cid, _)| cid)
+            Err(err) => {
+                self.status_banner = format!("Lookup error: {err}");
+                return;
+            }
         };
-        let Some(ca) = resolve_ref(&a_raw) else {
-            self.status_banner = format!("Concept '{a_raw}' not found.");
-            return;
+        let cb = match self.handle.resolve_concept_ref(&b_raw) {
+            Ok(Some(cid)) => cid,
+            Ok(None) => {
+                self.status_banner = format!("Concept '{b_raw}' not found.");
+                return;
+            }
+            Err(err) => {
+                self.status_banner = format!("Lookup error: {err}");
+                return;
+            }
         };
-        let Some(cb) = resolve_ref(&b_raw) else {
-            self.status_banner = format!("Concept '{b_raw}' not found.");
-            return;
-        };
-        if self.engine.teach_identity(ca, cb) {
-            self.dirty = true;
-            self.status_banner = format!("Linked {ca} <-> {cb} for sleep unification (click Sleep).");
-        } else {
-            self.status_banner = format!("Could not link {ca} and {cb} for unification.");
+        match self.handle.teach_identity(ca, cb) {
+            Ok(true) => {
+                self.dirty = true;
+                self.status_banner =
+                    format!("Linked {ca} <-> {cb} for sleep unification (click Sleep).");
+            }
+            Ok(false) => {
+                self.status_banner = format!("Could not link {ca} and {cb} for unification.");
+            }
+            Err(err) => {
+                self.status_banner = format!("Identity link error: {err}");
+            }
         }
     }
 
     fn save_session_now(&mut self) {
-        match save_live_session(&self.engine, &self.session_dir) {
+        match self.handle.save_session(self.session_dir.clone()) {
             Ok(paths) => {
                 self.dirty = false;
                 self.status_banner = format!("Saved session to {}", paths.memory_path.display());
@@ -382,10 +483,7 @@ fn emergent_color(id: CategoryId) -> egui::Color32 {
     egui::Color32::from_rgb(r, g, b)
 }
 
-fn node_visual_style(engine: &CognitiveEngine, cid: ConceptId) -> (egui::Color32, bool, bool) {
-    let Some(node) = engine.memory().concept(cid) else {
-        return (category_color(SemanticCategory::Unknown), false, false);
-    };
+fn node_visual_style_snapshot(node: &EegNodeSnapshot) -> (egui::Color32, bool, bool) {
     if let Some(ec_id) = node.emergent_category {
         return (emergent_color(ec_id), false, true);
     }
@@ -444,222 +542,165 @@ fn draw_sparkline(
     painter.line(pts, egui::Stroke::new(1.8, color));
 }
 
-fn draw_hebbian_graph(
-    ui: &mut egui::Ui,
-    engine: &CognitiveEngine,
-    latest: Option<&EpochTelemetry>,
-) {
+fn draw_hebbian_graph(ui: &mut egui::Ui, packet: Option<&EegPacket>) {
     let avail = ui.available_size();
     let desired = egui::vec2(avail.x.max(240.0), avail.y.max(240.0));
     let (response, painter) = ui.allocate_painter(desired, egui::Sense::hover());
     let rect = response.rect;
     painter.rect_filled(rect, 6.0, egui::Color32::from_rgb(18, 21, 28));
 
-    let Some(tel) = latest else {
+    let Some(pkt) = packet else {
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            "Send an utterance, visual prototype, or Idle step to observe live activations.",
+            "Press Play or send an utterance/visual/perceptual frame to observe live activations.",
             egui::FontId::proportional(14.0),
             egui::Color32::from_gray(170),
         );
         return;
     };
 
-    let lang = engine.preferred_lang();
     let center = rect.center();
     let radius_outer = (rect.width().min(rect.height()) * 0.37).max(70.0);
     let radius_inner = radius_outer * 0.45;
 
     let mut positions: HashMap<ConceptId, egui::Pos2> = HashMap::new();
-    let mut nodes: Vec<(ConceptId, String, f32, bool, bool, bool, egui::Color32)> = Vec::new();
+    let active_nodes: Vec<&EegNodeSnapshot> =
+        pkt.graph.nodes.iter().filter(|n| n.is_active).collect();
+    let outer_nodes: Vec<&EegNodeSnapshot> =
+        pkt.graph.nodes.iter().filter(|n| !n.is_active).collect();
 
-    let n_active = tel.active_concepts.len().max(1);
-    for (idx, &(cid, ref label, w)) in tel.active_concepts.iter().enumerate() {
-        let angle = (idx as f32 / n_active as f32) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+    let n_active = active_nodes.len().max(1);
+    for (idx, &node) in active_nodes.iter().enumerate() {
+        let angle =
+            (idx as f32 / n_active as f32) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
         let r = if n_active == 1 { 0.0 } else { radius_inner };
         let pos = center + egui::vec2(r * angle.cos(), r * angle.sin());
-        positions.insert(cid, pos);
-        let (color, is_prov, is_emerg) = node_visual_style(engine, cid);
-        nodes.push((cid, label.clone(), w, true, is_prov, is_emerg, color));
+        positions.insert(node.id, pos);
     }
 
-    let mut outer_candidates: Vec<(ConceptId, String, f32)> = Vec::new();
-    for &(cid, ref label, w) in &tel.recalled_associations {
-        if !positions.contains_key(&cid) {
-            outer_candidates.push((cid, label.clone(), w));
-        }
-    }
-    for &(active_cid, _, _) in tel.active_concepts.iter().take(4) {
-        for (rel, tgt_cid, rw) in engine.memory().relations_for(active_cid) {
-            if rel == SemanticRelationKind::Hypernym
-                && !positions.contains_key(&tgt_cid)
-                && !outer_candidates.iter().any(|(c, _, _)| *c == tgt_cid)
-            {
-                let lbl = engine.memory().label_for(tgt_cid, lang);
-                outer_candidates.push((tgt_cid, lbl, rw));
-            }
-        }
-    }
-    if let Some(&(primary_cid, _, _)) = tel.active_concepts.first() {
-        for (nid, nlabel, nw) in engine.memory().top_neighbors(primary_cid, lang, 5) {
-            if !positions.contains_key(&nid) && !outer_candidates.iter().any(|(c, _, _)| *c == nid) {
-                outer_candidates.push((nid, nlabel, nw));
-            }
-        }
-    }
-    outer_candidates.truncate(12);
-
-    let n_outer = outer_candidates.len().max(1);
-    for (idx, (cid, label, w)) in outer_candidates.into_iter().enumerate() {
+    let n_outer = outer_nodes.len().max(1);
+    for (idx, &node) in outer_nodes.iter().enumerate() {
         let angle = (idx as f32 / n_outer as f32) * std::f32::consts::TAU + 0.35;
         let pos = center + egui::vec2(radius_outer * angle.cos(), radius_outer * angle.sin());
-        positions.insert(cid, pos);
-        let (color, is_prov, is_emerg) = node_visual_style(engine, cid);
-        nodes.push((cid, label, w, false, is_prov, is_emerg, color));
+        positions.insert(node.id, pos);
     }
 
-    // Draw edges between displayed nodes (synapses, hypernym IsA relations, and recall links).
-    for i in 0..nodes.len() {
-        for j in (i + 1)..nodes.len() {
-            let ci = nodes[i].0;
-            let cj = nodes[j].0;
-            let is_hypernym = engine.memory().relations().iter().any(|r| {
-                r.relation == SemanticRelationKind::Hypernym
-                    && ((r.subject == ci && r.target == cj) || (r.subject == cj && r.target == ci))
-            });
-            let syn_w = engine.memory().synapse_weight(ci, cj);
-            let fallback_assoc = if nodes[i].3 && !nodes[j].3 && i == 0 {
-                0.28
+    // Draw edges from decoupled EegGraphSnapshot cleanly.
+    for edge in &pkt.graph.edges {
+        if let (Some(&pi), Some(&pj)) = (positions.get(&edge.from), positions.get(&edge.to)) {
+            if edge.is_hypernym {
+                let stroke = egui::Stroke::new(2.6, egui::Color32::from_rgb(108, 235, 185));
+                painter.line_segment([pi, pj], stroke);
+                let mid = egui::pos2((pi.x + pj.x) * 0.5, (pi.y + pj.y) * 0.5 - 7.0);
+                painter.text(
+                    mid,
+                    egui::Align2::CENTER_CENTER,
+                    "is-a",
+                    egui::FontId::proportional(10.0),
+                    egui::Color32::from_rgb(150, 245, 205),
+                );
             } else {
-                0.0
-            };
-            let w = syn_w.max(fallback_assoc);
-            let min_vis = if nodes[i].3 || nodes[j].3 { 0.015 } else { 0.05 };
-            if let (Some(&pi), Some(&pj)) = (positions.get(&ci), positions.get(&cj)) {
-                if is_hypernym {
-                    let stroke = egui::Stroke::new(2.6, egui::Color32::from_rgb(108, 235, 185));
-                    painter.line_segment([pi, pj], stroke);
-                    let mid = egui::pos2((pi.x + pj.x) * 0.5, (pi.y + pj.y) * 0.5 - 7.0);
-                    painter.text(
-                        mid,
-                        egui::Align2::CENTER_CENTER,
-                        "is-a",
-                        egui::FontId::proportional(10.0),
-                        egui::Color32::from_rgb(150, 245, 205),
-                    );
-                } else if w > min_vis {
-                    let alpha = (55.0 + w * 180.0).clamp(55.0, 235.0) as u8;
-                    let stroke = egui::Stroke::new(
-                        (1.0 + w * 3.0).clamp(1.0, 4.2),
-                        egui::Color32::from_rgba_unmultiplied(150, 195, 255, alpha),
-                    );
-                    painter.line_segment([pi, pj], stroke);
-                }
+                let alpha = (55.0 + edge.weight * 180.0).clamp(55.0, 235.0) as u8;
+                let stroke = egui::Stroke::new(
+                    (1.0 + edge.weight * 3.0).clamp(1.0, 4.2),
+                    egui::Color32::from_rgba_unmultiplied(150, 195, 255, alpha),
+                );
+                painter.line_segment([pi, pj], stroke);
             }
         }
     }
 
     // Draw nodes and labels, tracking radii for interactive hover tooltips.
     let mut node_radii: HashMap<ConceptId, f32> = HashMap::new();
-    for (cid, label, weight, is_active, is_prov, is_emerg, fill) in &nodes {
-        let Some(&pos) = positions.get(cid) else {
+    let mut rendered: Vec<(&EegNodeSnapshot, egui::Color32)> = Vec::new();
+    for node in &pkt.graph.nodes {
+        let Some(&pos) = positions.get(&node.id) else {
             continue;
         };
-        let r = if *is_active {
-            (11.0 + *weight * 8.0).clamp(11.0, 19.0)
+        let (fill, is_prov, is_emerg) = node_visual_style_snapshot(node);
+        let r = if node.is_active {
+            (11.0 + node.weight * 8.0).clamp(11.0, 19.0)
         } else {
-            (8.0 + *weight * 5.0).clamp(8.0, 14.0)
+            (8.0 + node.weight * 5.0).clamp(8.0, 14.0)
         };
-        node_radii.insert(*cid, r);
-        if *is_active {
+        node_radii.insert(node.id, r);
+        if node.is_active {
             painter.circle_filled(
                 pos,
                 r + 3.0,
                 egui::Color32::from_rgba_unmultiplied(255, 255, 255, 45),
             );
         }
-        if *is_emerg {
-            painter.circle_stroke(pos, r + 4.5, egui::Stroke::new(1.8, *fill));
-        } else if *is_prov {
+        if is_emerg {
+            painter.circle_stroke(pos, r + 4.5, egui::Stroke::new(1.8, fill));
+        } else if is_prov {
             painter.circle_stroke(
                 pos,
                 r + 4.0,
                 egui::Stroke::new(1.6, egui::Color32::from_rgb(245, 160, 120)),
             );
         }
-        painter.circle_filled(pos, r, *fill);
-        let short_label = label.replace('_', " ");
-        let tag = if *is_prov { "?" } else { "" };
+        painter.circle_filled(pos, r, fill);
+        let short_label = node.label.replace('_', " ");
+        let tag = if is_prov { "?" } else { "" };
         painter.text(
             pos + egui::vec2(0.0, -(r + 9.0)),
             egui::Align2::CENTER_CENTER,
-            format!("{short_label}{tag} ({weight:.2})"),
+            format!("{short_label}{tag} ({:.2})", node.weight),
             egui::FontId::proportional(11.5),
             egui::Color32::from_gray(235),
         );
+        rendered.push((node, fill));
     }
 
-    // Render interactive hover tooltip with category, POS, definition, relations, and neighbors.
+    // Render interactive hover tooltip strictly from EegNodeSnapshot fields.
     if let Some(hover_pos) = response.hover_pos() {
-        let hovered = nodes.iter().find_map(|(cid, label, _, _, _, _, color)| {
-            let pos = positions.get(cid)?;
-            let r = node_radii.get(cid).copied().unwrap_or(12.0);
+        let hovered = rendered.iter().find_map(|&(node, border_color)| {
+            let pos = positions.get(&node.id)?;
+            let r = node_radii.get(&node.id).copied().unwrap_or(12.0);
             if pos.distance(hover_pos) <= r + 8.0 {
-                Some((*cid, label.clone(), *color))
+                Some((node, border_color))
             } else {
                 None
             }
         });
-        if let Some((cid, label, border_color)) = hovered {
-            let mem = engine.memory();
-            let cat_name = mem.category_display_name(cid);
-            let node = mem.concept(cid);
-            let pos_str = node
-                .map(|c| format!("{:?}", c.canonical_pos))
-                .unwrap_or_else(|| "Unknown".to_string());
+        if let Some((node, border_color)) = hovered {
             let def_str = node
-                .and_then(|c| c.definition.as_deref())
+                .definition
+                .as_deref()
                 .map(|d| truncate_chars(d, 52))
                 .unwrap_or_else(|| "(none)".to_string());
             let mut lines = vec![
-                format!("{} ({cid})", label.replace('_', " ")),
-                format!("Category: {cat_name} | POS: {pos_str}"),
+                format!("{} ({})", node.label.replace('_', " "), node.id),
+                format!("Category: {} | POS: {:?}", node.category_display, node.pos),
                 format!("Def: {def_str}"),
             ];
-            if let Some(node) = mem.concept(cid) {
-                if node.nameless {
-                    let origin = node
-                        .origin_modality
-                        .as_ref()
-                        .map(|m| m.as_str())
-                        .unwrap_or("perceptual");
-                    lines.push(format!("Nameless Perceptual Concept (origin: {origin})"));
-                }
+            if node.nameless {
+                let origin = node
+                    .origin_modality
+                    .as_ref()
+                    .map(|m| m.as_str())
+                    .unwrap_or("perceptual");
+                lines.push(format!("Nameless Perceptual Concept (origin: {origin})"));
             }
-            let modalities = mem.concept_modalities(cid);
-            if !modalities.is_empty() {
-                let mod_list = modalities
+            if !node.modalities.is_empty() {
+                let mod_list = node
+                    .modalities
                     .iter()
                     .map(|m| m.to_string())
                     .collect::<Vec<_>>()
                     .join(", ");
                 lines.push(format!("Modalities: {mod_list}"));
             }
-            let rels = mem.relations_for(cid);
-            if !rels.is_empty() {
-                let rel_names: Vec<String> = rels
-                    .iter()
-                    .take(3)
-                    .map(|(_, tgt, _)| format!("is-a {}", mem.label_for(*tgt, lang)))
-                    .collect();
-                lines.push(format!("Relations: {}", rel_names.join(", ")));
+            if !node.relations.is_empty() {
+                lines.push(format!("Relations: {}", node.relations.join(", ")));
             }
-            let nbrs = mem.top_neighbors(cid, lang, 3);
-            if !nbrs.is_empty() {
-                let nbr_strs: Vec<String> = nbrs
+            if !node.neighbors.is_empty() {
+                let nbr_strs: Vec<String> = node
+                    .neighbors
                     .iter()
-                    .map(|(_, lbl, w)| format!("{} ({:.2})", lbl.replace('_', " "), w))
+                    .map(|(lbl, w)| format!("{} ({w:.2})", lbl.replace('_', " ")))
                     .collect();
                 lines.push(format!("Edges: {}", nbr_strs.join(", ")));
             }
@@ -667,9 +708,12 @@ fn draw_hebbian_graph(
             let box_w = 310.0f32.min((rect.width() - 16.0).max(160.0));
             let line_h = 16.0f32;
             let box_h = 12.0 + (lines.len() as f32) * line_h;
-            let box_x = (hover_pos.x + 14.0).clamp(rect.left() + 8.0, (rect.right() - box_w - 8.0).max(rect.left() + 8.0));
-            let box_y = (hover_pos.y + 12.0).clamp(rect.top() + 8.0, (rect.bottom() - box_h - 8.0).max(rect.top() + 8.0));
-            let tip_rect = egui::Rect::from_min_size(egui::pos2(box_x, box_y), egui::vec2(box_w, box_h));
+            let box_x = (hover_pos.x + 14.0)
+                .clamp(rect.left() + 8.0, (rect.right() - box_w - 8.0).max(rect.left() + 8.0));
+            let box_y = (hover_pos.y + 12.0)
+                .clamp(rect.top() + 8.0, (rect.bottom() - box_h - 8.0).max(rect.top() + 8.0));
+            let tip_rect =
+                egui::Rect::from_min_size(egui::pos2(box_x, box_y), egui::vec2(box_w, box_h));
             painter.rect_filled(
                 tip_rect,
                 5.0,
@@ -701,21 +745,34 @@ fn draw_hebbian_graph(
 
 impl eframe::App for InspectorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if self.auto_stream_idle {
-            let now = Instant::now();
-            if now.duration_since(self.last_auto_tick) >= Duration::from_millis(500) {
-                self.last_auto_tick = now;
-                self.step_input(SensoryInput::Idle);
-            }
-            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        self.drain_outputs();
+        if self.stream_running {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
 
-        // Top bar: stream control, language toggle, persistence, and live graph counters.
+        // Top bar: autonomous stream Play/Pause & Hz selector, language toggle, persistence, and live graph counters.
         egui::Panel::top("top_controls").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading("noema EEG Inspector");
                 ui.separator();
-                ui.checkbox(&mut self.auto_stream_idle, "Auto-stream Idle (2 Hz)");
+                let toggle_label = if self.stream_running {
+                    "Pause Stream"
+                } else {
+                    "Play Stream"
+                };
+                if ui.button(toggle_label).clicked() {
+                    self.stream_running = !self.stream_running;
+                    if let Err(err) = self.handle.set_paused(!self.stream_running) {
+                        self.status_banner = format!("Runtime control error: {err}");
+                    }
+                }
+                for hz in [2.0f32, 5.0, 10.0, 20.0] {
+                    let selected = (self.tick_hz - hz).abs() < 0.2;
+                    if ui.selectable_label(selected, format!("{hz:.0} Hz")).clicked() {
+                        self.tick_hz = hz;
+                        let _ = self.handle.set_tick_hz(hz);
+                    }
+                }
                 if ui.button("Step Idle").clicked() {
                     self.step_input(SensoryInput::Idle);
                 }
@@ -723,13 +780,15 @@ impl eframe::App for InspectorApp {
                     self.step_sleep();
                 }
                 ui.separator();
-                let cur_pt = self.engine.preferred_lang().as_str() == "pt";
+                let cur_pt = self.preferred_lang.as_str() == "pt";
                 if ui.selectable_label(!cur_pt, "EN").clicked() {
-                    self.engine.set_preferred_lang(LanguageTag::en());
+                    self.preferred_lang = LanguageTag::en();
+                    let _ = self.handle.set_preferred_lang(LanguageTag::en());
                     self.refresh_visual_labels();
                 }
                 if ui.selectable_label(cur_pt, "PT").clicked() {
-                    self.engine.set_preferred_lang(LanguageTag::pt());
+                    self.preferred_lang = LanguageTag::pt();
+                    let _ = self.handle.set_preferred_lang(LanguageTag::pt());
                     self.refresh_visual_labels();
                 }
                 ui.separator();
@@ -737,21 +796,26 @@ impl eframe::App for InspectorApp {
                     self.save_session_now();
                 }
                 ui.separator();
-                let mem = self.engine.memory();
-                ui.label(format!(
-                    "epoch={} | concepts={} (nameless={}, merged={}) | synapses={} (max_deg={}) | sleep={} | emergent_cats={} | dyn_rims={} | step={:.2}ms{}",
-                    self.engine.epoch(),
-                    mem.concept_count(),
-                    mem.nameless_concept_count(),
-                    mem.merged_alias_count(),
-                    mem.total_synapse_count(),
-                    mem.max_synapse_degree(),
-                    self.engine.sleep_cycles(),
-                    mem.emergent_categories().len(),
-                    self.engine.dynamic_specialist_count(),
-                    self.last_step_ms,
-                    if self.dirty { " *" } else { "" }
-                ));
+                if let Some(ref pkt) = self.latest_eeg {
+                    let t = &pkt.thought;
+                    let m = &t.memory_stats;
+                    ui.label(format!(
+                        "epoch={} | concepts={} (nameless={}, merged={}) | synapses={} (max_deg={}) | sleep={} | emergent_cats={} | dyn_rims={} | step={:.2}ms{}",
+                        t.epoch,
+                        m.concept_count,
+                        m.nameless_count,
+                        m.merged_aliases,
+                        m.synapse_count,
+                        m.max_synapse_degree,
+                        t.sleep_cycles,
+                        m.emergent_categories,
+                        m.dynamic_specialists,
+                        self.last_step_ms,
+                        if self.dirty { " *" } else { "" }
+                    ));
+                } else {
+                    ui.label("waiting for epoch 1...");
+                }
             });
             if !self.status_banner.is_empty() {
                 ui.small(&self.status_banner);
@@ -761,7 +825,7 @@ impl eframe::App for InspectorApp {
         // Bottom bar: utterance prompt + quick test buttons.
         egui::Panel::bottom("utterance_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(format!("Input [{}]:", self.engine.preferred_lang()));
+                ui.label(format!("Input [{}]:", self.preferred_lang));
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.utterance_input)
                         .desired_width((ui.available_width() - 340.0).max(200.0))
@@ -773,7 +837,7 @@ impl eframe::App for InspectorApp {
                     && !self.utterance_input.trim().is_empty()
                 {
                     let txt = self.utterance_input.trim().to_string();
-                    let lang = self.engine.preferred_lang().clone();
+                    let lang = self.preferred_lang.clone();
                     self.utterance_input.clear();
                     self.step_input(SensoryInput::Utterance { lang, text: txt });
                 }
@@ -801,17 +865,24 @@ impl eframe::App for InspectorApp {
                     ui.heading("Workspace & Neural Telemetry");
                     ui.separator();
 
-                    let latest = self.history.back();
-                    let slot_energies: Vec<f32> = latest
-                        .map(|t| t.slot_energies.clone())
-                        .unwrap_or_else(|| self.engine.last_slot_energies().to_vec());
+                    let latest_pkt = self.latest_eeg.as_ref();
+                    let latest = latest_pkt.map(|p| &p.thought.telemetry).or_else(|| self.history.back());
                     ui.strong("Global Workspace Slots (8)");
-                    for (idx, e) in slot_energies.iter().enumerate() {
-                        let frac = (*e / 20.0).clamp(0.0, 1.0);
-                        ui.add(
-                            egui::ProgressBar::new(frac)
-                                .text(format!("slot {idx}: {e:.2}")),
-                        );
+                    if let Some(tel) = latest {
+                        for (idx, e) in tel.slot_energies.iter().enumerate() {
+                            let frac = (*e / 20.0).clamp(0.0, 1.0);
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .text(format!("slot {idx}: {e:.2}")),
+                            );
+                        }
+                    } else {
+                        for idx in 0..8 {
+                            ui.add(
+                                egui::ProgressBar::new(0.0)
+                                    .text(format!("slot {idx}: 0.00")),
+                            );
+                        }
                     }
 
                     ui.add_space(6.0);
@@ -833,15 +904,19 @@ impl eframe::App for InspectorApp {
                     } else {
                         ui.weak("No step executed yet.");
                     }
-                    let dyn_pool = self.engine.dynamic_specialist_summaries();
-                    if !dyn_pool.is_empty() {
-                        ui.add_space(4.0);
-                        ui.small(format!("Dynamic RIM Pool ({})", dyn_pool.len()));
-                        for ds in &dyn_pool {
+                    if let Some(pkt) = latest_pkt {
+                        if !pkt.dynamic_specialists.is_empty() {
+                            ui.add_space(4.0);
                             ui.small(format!(
-                                "  {} '{}': acts={}, idle_sleeps={}",
-                                ds.id, ds.name, ds.total_activations, ds.idle_sleep_cycles
+                                "Dynamic RIM Pool ({})",
+                                pkt.dynamic_specialists.len()
                             ));
+                            for (id, name, origin_cycle, total_acts) in &pkt.dynamic_specialists {
+                                ui.small(format!(
+                                    "  {} '{}': acts={}, origin_sleep={}",
+                                    id, name, total_acts, origin_cycle
+                                ));
+                            }
                         }
                     }
 
@@ -866,7 +941,7 @@ impl eframe::App for InspectorApp {
                     }
                     ui.horizontal_wrapped(|ui| {
                         let mut record_fb = |pref: Option<PolicyActionKind>, rew: f32, msg: &str| {
-                            if self.engine.record_policy_feedback(pref, rew) {
+                            if let Ok(true) = self.handle.record_feedback(pref, rew) {
                                 self.dirty = true;
                                 self.status_banner = msg.to_string();
                             }
@@ -899,14 +974,16 @@ impl eframe::App for InspectorApp {
                             );
                         }
                     });
-                    let ps = self.engine.plasticity_stats();
-                    ui.small(format!(
-                        "Sleep Plasticity: JEPA={}, Policy={} (win={}, fb={})",
-                        ps.jepa_updates,
-                        ps.policy_updates,
-                        ps.pending_jepa_windows,
-                        ps.pending_explicit_feedback
-                    ));
+                    if let Some(pkt) = latest_pkt {
+                        let ps = &pkt.thought.memory_stats;
+                        ui.small(format!(
+                            "Sleep Plasticity: JEPA={}, Policy={} (win={}, fb={})",
+                            ps.jepa_updates,
+                            ps.policy_updates,
+                            ps.pending_jepa_windows,
+                            ps.pending_explicit_feedback
+                        ));
+                    }
 
                     ui.add_space(8.0);
                     let energies: Vec<f32> =
@@ -935,7 +1012,7 @@ impl eframe::App for InspectorApp {
                 });
             });
 
-        // Right panel: Compositional responses, Multimodal visual grounding, and online translation teaching.
+        // Right panel: Multimodal stimulation, online teaching, decoupled Output Pipelines, and stream log.
         egui::Panel::right("teaching_panel")
             .resizable(true)
             .default_size(360.0)
@@ -980,7 +1057,7 @@ impl eframe::App for InspectorApp {
                 });
                 if ui.button("Send Visual / Multimodal Episode").clicked() {
                     if let Some(&(cid, _)) = self.visual_labels.get(self.selected_visual_idx) {
-                        if let Some(vis) = self.engine.memory().visual_prototype(cid).map(ToOwned::to_owned) {
+                        if let Ok(Some(vis)) = self.handle.query_visual_prototype(cid) {
                             let cap = self.visual_caption.trim().to_string();
                             let input = if cap.is_empty() {
                                 SensoryInput::VisualPrototype {
@@ -989,7 +1066,7 @@ impl eframe::App for InspectorApp {
                                 }
                             } else {
                                 SensoryInput::MultimodalEpisode {
-                                    lang: self.engine.preferred_lang().clone(),
+                                    lang: self.preferred_lang.clone(),
                                     text: cap,
                                     visual_embedding: vis,
                                 }
@@ -1047,6 +1124,31 @@ impl eframe::App for InspectorApp {
                 });
 
                 ui.separator();
+                ui.strong("Output Pipelines (Live)");
+                if let Some(sp) = self.speech_log.back() {
+                    ui.small(format!(
+                        "Language [E{} · {}]: \"{}\"",
+                        sp.epoch, sp.lang, sp.text
+                    ));
+                } else {
+                    ui.small("Language: Silent (inhibited during rumination)");
+                }
+                if let Some(mc) = self.motor_log.back() {
+                    ui.small(format!(
+                        "Motor [E{} · {}]: axes=[{:.2}, {:.2}, {:.2}] int={:.2} ({})",
+                        mc.epoch,
+                        mc.kind,
+                        mc.axes[0],
+                        mc.axes[1],
+                        mc.axes[2],
+                        mc.intensity,
+                        mc.reason
+                    ));
+                } else {
+                    ui.small("Motor: Hold (awaiting focus/explore/rest)");
+                }
+
+                ui.separator();
                 ui.strong("Stream & Compositional Responses");
                 egui::ScrollArea::vertical()
                     .stick_to_bottom(true)
@@ -1086,15 +1188,13 @@ impl eframe::App for InspectorApp {
                 ui.colored_label(category_color(SemanticCategory::Abstract), "Abstract");
                 ui.colored_label(category_color(SemanticCategory::Unknown), "Provisional");
                 ui.colored_label(egui::Color32::from_rgb(72, 224, 232), "Nameless");
-                for ec in self.engine.memory().emergent_categories() {
-                    ui.colored_label(
-                        emergent_color(ec.id),
-                        format!("Emergent({}: {})", ec.name, ec.members.len()),
-                    );
+                if let Some(ref pkt) = self.latest_eeg {
+                    for (id, name, members) in &pkt.emergent_categories {
+                        ui.colored_label(emergent_color(*id), format!("Emergent({name}: {members})"));
+                    }
                 }
             });
-            let latest = self.history.back();
-            draw_hebbian_graph(ui, &self.engine, latest);
+            draw_hebbian_graph(ui, self.latest_eeg.as_ref());
         });
     }
 }
@@ -1285,7 +1385,7 @@ fn run_smoke_test(explicit_session: Option<PathBuf>, use_starter: bool) -> Resul
 
     let (device, adapter) = init_device(true)?;
     let (engine, banner) = build_engine(&session_dir, use_starter, device.clone())?;
-    let mut app = InspectorApp::new(engine, session_dir.clone(), banner.clone());
+    let mut app = InspectorApp::new(engine, session_dir.clone(), banner.clone(), true)?;
     println!("Inspector smoke-test initialized on {adapter}: {banner}");
 
     // Epoch 1: EN narrative
@@ -1299,15 +1399,18 @@ fn run_smoke_test(explicit_session: Option<PathBuf>, use_starter: bool) -> Resul
         text: "she arrived at the valdris".to_string(),
     });
     // Epoch 3: Multimodal PT grounding from first available visual prototype
-    let en = LanguageTag::en();
-    let pt = LanguageTag::pt();
+    let forest_cid = app
+        .handle
+        .resolve_concept_ref("forest")
+        .map_err(|e| format!("forest lookup error: {e}"))?
+        .ok_or_else(|| "missing concept for 'forest'".to_string())?;
     let forest_vis = app
-        .engine
-        .memory()
-        .resolve_lexeme_with_hint(&en, "forest", Some(noema_core::PartOfSpeech::Noun))
-        .first()
-        .and_then(|&(cid, _)| app.engine.memory().visual_prototype(cid).map(ToOwned::to_owned))
+        .handle
+        .query_visual_prototype(forest_cid)
+        .map_err(|e| format!("visual prototype error: {e}"))?
         .ok_or_else(|| "missing visual prototype for 'forest'".to_string())?;
+    let pt = LanguageTag::pt();
+    let en = LanguageTag::en();
     app.step_input(SensoryInput::MultimodalEpisode {
         lang: pt.clone(),
         text: "floresta".to_string(),
@@ -1319,12 +1422,14 @@ fn run_smoke_test(explicit_session: Option<PathBuf>, use_starter: bool) -> Resul
     app.teach_en_word = "ocean".to_string();
     app.bind_translation();
     // Epoch 5: PT utterance query
-    app.engine.set_preferred_lang(pt);
+    app.preferred_lang = pt.clone();
+    let _ = app.handle.set_preferred_lang(pt.clone());
     app.step_input(SensoryInput::Utterance {
-        lang: LanguageTag::pt(),
+        lang: pt,
         text: "floresta".to_string(),
     });
-    app.engine.set_preferred_lang(en.clone());
+    app.preferred_lang = en.clone();
+    let _ = app.handle.set_preferred_lang(en.clone());
     // Epoch 6–12: Milestone 7 provisional + natural-language relational grounding + sleep emergent category
     for utt in [
         "she walks towards the sun",
@@ -1340,12 +1445,18 @@ fn run_smoke_test(explicit_session: Option<PathBuf>, use_starter: bool) -> Resul
         });
     }
     app.step_sleep();
+    app.drain_outputs();
+    let has_dir = app
+        .latest_eeg
+        .as_ref()
+        .map(|pkt| {
+            pkt.emergent_categories
+                .iter()
+                .any(|(_, name, members)| name == "direction" && *members >= 3)
+        })
+        .unwrap_or(false);
     assert!(
-        app.engine
-            .memory()
-            .emergent_categories()
-            .iter()
-            .any(|ec| ec.name == "direction" && ec.members.len() >= 3),
+        has_dir,
         "expected sleep to materialize Emergent(direction) with >= 3 members"
     );
     app.step_input(SensoryInput::Utterance {
@@ -1353,13 +1464,31 @@ fn run_smoke_test(explicit_session: Option<PathBuf>, use_starter: bool) -> Resul
         text: "she walks zentrix the sun".to_string(),
     });
 
+    // Brief live unpaused autonomous burst verifying background runtime streaming & silence inhibition.
+    let pre_burst_epoch = app.latest_eeg.as_ref().map(|p| p.thought.epoch).unwrap_or(0);
+    let _ = app.handle.set_tick_hz(20.0);
+    let _ = app.handle.set_paused(false);
+    std::thread::sleep(Duration::from_millis(260));
+    let _ = app.handle.set_paused(true);
+    app.drain_outputs();
+    let post_burst_epoch = app.latest_eeg.as_ref().map(|p| p.thought.epoch).unwrap_or(0);
+    assert!(
+        post_burst_epoch >= pre_burst_epoch + 2,
+        "expected autonomous background runtime burst to advance >= 2 ticks (before={pre_burst_epoch}, after={post_burst_epoch})"
+    );
+
     assert!(app.history.len() >= 5, "expected recorded telemetry epochs");
     let last_tel = app.history.back().ok_or("missing final telemetry")?;
+    let ec_len = app
+        .latest_eeg
+        .as_ref()
+        .map(|p| p.emergent_categories.len())
+        .unwrap_or(0);
     println!(
         "Smoke-test complete: last_F={:.3}, slots={}, emergent_cats={}, step_ms={:.2}ms",
         last_tel.free_energy,
         last_tel.slot_energies.len(),
-        app.engine.memory().emergent_categories().len(),
+        ec_len,
         app.last_step_ms
     );
     for entry in &app.log_entries {
@@ -1369,6 +1498,10 @@ fn run_smoke_test(explicit_session: Option<PathBuf>, use_starter: bool) -> Resul
     }
 
     app.save_session_now();
+    let stats = app
+        .handle
+        .stats()
+        .map_err(|e| format!("runtime stats failed: {e}"))?;
     let reloaded = load_live_session(&session_dir)
         .map_err(|e| format!("session reload failed: {e}"))?
         .ok_or_else(|| "expected saved session files to exist".to_string())?;
@@ -1384,10 +1517,13 @@ fn run_smoke_test(explicit_session: Option<PathBuf>, use_starter: bool) -> Resul
         let _ = std::fs::remove_dir_all(&session_dir);
     }
     println!(
-        "Inspector session persistence verified ({} concepts, {} emergent categories reloaded).",
+        "Inspector session persistence verified ({} concepts, {} emergent categories reloaded, runtime ticks={} mean={:.2}ms).",
         reloaded.0.concept_count(),
-        reloaded.0.emergent_categories().len()
+        reloaded.0.emergent_categories().len(),
+        stats.total_ticks,
+        stats.mean_step_ms
     );
+    drop(app);
     let _ = device;
     Ok(())
 }
@@ -1430,7 +1566,13 @@ fn main() -> ExitCode {
         }
     };
 
-    let app = InspectorApp::new(engine, session_dir, format!("{adapter} | {banner}"));
+    let app = match InspectorApp::new(engine, session_dir, format!("{adapter} | {banner}"), false) {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("Runtime init error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 840.0])

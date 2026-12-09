@@ -458,6 +458,136 @@ pub struct EpochTelemetry {
     pub actions: Vec<CognitiveAction>,
 }
 
+/// Summary memory and plasticity counters captured alongside each [`ThoughtState`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeMemoryStats {
+    pub concept_count: usize,
+    pub nameless_count: usize,
+    pub merged_aliases: usize,
+    pub synapse_count: usize,
+    pub max_synapse_degree: usize,
+    pub episode_count: usize,
+    pub emergent_categories: usize,
+    pub dynamic_specialists: usize,
+    pub jepa_updates: u64,
+    pub policy_updates: u64,
+    pub pending_jepa_windows: usize,
+    pub pending_explicit_feedback: usize,
+}
+
+/// Complete internal state snapshot emitted at the end of each epoch in the continuous loop,
+/// consumed downstream by decoupled `OutputPipeline`s.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThoughtState {
+    pub epoch: u64,
+    pub elapsed_ms: u64,
+    pub step_latency_ms: f64,
+    pub preferred_lang: LanguageTag,
+    pub is_idle: bool,
+    pub idle_streak: u64,
+    pub sleep_cycles: u64,
+    pub telemetry: EpochTelemetry,
+    pub context_state: Vec<f32>,
+    pub memory_stats: RuntimeMemoryStats,
+}
+
+/// Speech/language utterance emitted by `LanguageOutputPipeline` when un-inhibited.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeechOutput {
+    pub epoch: u64,
+    pub lang: LanguageTag,
+    pub text: String,
+    pub emit_prob: f32,
+    pub triggered_by_milestone: bool,
+}
+
+/// Discrete high-level action kind emitted by `MotorActuatorOutputPipeline`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MotorActionKind {
+    Hold,
+    OrientFocus,
+    Approach,
+    Explore,
+    Rest,
+}
+
+impl MotorActionKind {
+    /// Stable lowercase identifier for telemetry, logs, and serialized motor frames.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Hold => "hold",
+            Self::OrientFocus => "orient_focus",
+            Self::Approach => "approach",
+            Self::Explore => "explore",
+            Self::Rest => "rest",
+        }
+    }
+}
+
+impl fmt::Display for MotorActionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Continuous motor/actuator control command emitted from thought dynamics into robotics,
+/// simulated environments, or external electronics buses (`axes = [linear_vel, angular_yaw, gaze_pitch]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MotorCommand {
+    pub epoch: u64,
+    pub kind: MotorActionKind,
+    pub target_concept: Option<ConceptId>,
+    pub target_label: Option<String>,
+    pub axes: [f32; 3],
+    pub intensity: f32,
+    pub reason: String,
+}
+
+/// Compact node snapshot rendered cleanly by UI/EEG subscribers without locking memory.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EegNodeSnapshot {
+    pub id: ConceptId,
+    pub label: String,
+    pub weight: f32,
+    pub is_active: bool,
+    pub category: SemanticCategory,
+    pub category_display: String,
+    pub pos: PartOfSpeech,
+    pub definition: Option<String>,
+    pub provisional: bool,
+    pub nameless: bool,
+    pub origin_modality: Option<ModalityId>,
+    pub emergent_category: Option<CategoryId>,
+    pub modalities: Vec<ModalityId>,
+    pub relations: Vec<String>,
+    pub neighbors: Vec<(String, f32)>,
+}
+
+/// Compact directed/undirected edge snapshot for decoupled EEG graph rendering.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EegEdgeSnapshot {
+    pub from: ConceptId,
+    pub to: ConceptId,
+    pub weight: f32,
+    pub is_hypernym: bool,
+}
+
+/// Active sub-graph snapshot transmitted inside an [`EegPacket`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EegGraphSnapshot {
+    pub nodes: Vec<EegNodeSnapshot>,
+    pub edges: Vec<EegEdgeSnapshot>,
+}
+
+/// Full decoupled EEG packet emitted each epoch by `EegInspectorOutputPipeline` / `EegOutputSubscriber`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EegPacket {
+    pub thought: ThoughtState,
+    pub graph: EegGraphSnapshot,
+    pub emergent_categories: Vec<(CategoryId, String, usize)>,
+    pub dynamic_specialists: Vec<(SpecialistId, String, u64, u64)>,
+}
+
 /// Normalizes a surface token by trimming edge punctuation and lowercasing (UTF-8 aware).
 pub fn normalize_token(raw: &str) -> String {
     raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-')

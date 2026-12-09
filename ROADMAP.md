@@ -3,7 +3,7 @@
 Este roadmap organiza o desenvolvimento do `noema` em **duas fases** de marcos verificáveis:
 
 - **Fase 1 — Núcleo Cognitivo & Plasticidade (Milestones 0–9)** *(Concluída)*: provou a arquitetura em Rust puro + Vulkan na Strix Halo, dicionário WordNet + grounding visual 256d, VRAM para 100k+ conceitos, JEPA com VICReg/BPTT, especialistas competitivos RIM com neurogênese dinâmica no sono, aquisição bilíngue auto-supervisionada (`en` + `pt`), política *Active Inference*, Inspector EEG, ontologia aberta e plasticidade neural contínua durante o sono.
-- **Fase 2 — Mente Multimodal Aberta, Loop Contínuo Real & Pipelines de Saída (Milestones 10–14)** *(Milestone 10 Concluído · M11–M14 Planejados)*: alinha o sistema integralmente à sua visão arquitetural — gramática/léxico como acelerador de treino (não muleta permanente), **um pipeline de entrada dedicado por modalidade** seguindo o mesmo desenho em 4 estágios (text, image, video, audio, motor, sensores) com **indução automática de conceitos sem nome** unificados apenas durante o sono, e um **loop interno sem fim** alimentando **pipelines de saída desacoplados**.
+- **Fase 2 — Mente Multimodal Aberta, Loop Contínuo Real & Pipelines de Saída (Milestones 10–14)** *(Milestones 10–11 Concluídos · M12–M14 Planejados)*: alinha o sistema integralmente à sua visão arquitetural — gramática/léxico como acelerador de treino (não muleta permanente), **um pipeline de entrada dedicado por modalidade** seguindo o mesmo desenho em 4 estágios (text, image, video, audio, motor, sensores) com **indução automática de conceitos sem nome** unificados apenas durante o sono, e um **loop interno sem fim** alimentando **pipelines de saída desacoplados**.
 
 ---
 
@@ -124,17 +124,14 @@ Este roadmap organiza o desenvolvimento do `noema` em **duas fases** de marcos v
 
 ---
 
-## Milestone 11 — Loop Contínuo em Tempo Real ("Stream Endless") & Pipelines de Saída Modais *(Runtime MVP · Zero Retrain · Planejado)*
+## Milestone 11 — Loop Contínuo em Tempo Real ("Stream Endless") & Pipelines de Saída Modais *(Runtime MVP · Zero Retrain · Concluído)*
 - **Objetivo:** Evoluir o `noema` de chamadas síncronas por turno para um runtime contínuo em tempo real rodando em ciclo próprio, alimentando *pipelines* de saída independentes a partir do fluxo interno de consciência.
-- **Tarefas:**
-  1. Desacoplar [`CognitiveEngine`](crates/noema-workspace/src/engine.rs) em um `CognitiveRuntime` assíncrono em *tick* contínuo (ex.: `5–20 Hz`), recebendo `SensoryFrame`s de qualquer `InputPipeline` sem bloquear, ruminando em períodos ociosos e entrando/saindo organicamente de sono (`ConsolidateSleep`, neurogênese, unificação e plasticidade).
-  2. Criar o trait **`OutputPipeline`** inscrito no fluxo de pensamento (`ThoughtState`: slots, `context_state`, conceitos ativos, `ActiveInferencePolicy`, ações):
-     - **`LanguageOutputPipeline`**: extrai e gera fala a partir do pensamento contínuo com inibição de silêncio durante ruminação pura;
-     - **`MotorActuatorOutputPipeline`**: traduz intenções latentes em comandos contínuos para motores/eletrônica (protocolo serializado reutilizável);
-     - **`EegInspectorOutputPipeline`**: transmite telemetria em tempo real para o `noema-inspector` sem travar a UI ou o loop neural.
-- **Critério de sucesso:** O `noema` mantém um fluxo ininterrupto em background respondendo a múltiplos *pipelines* assíncronos de entrada/saída em `< 5 ms`/época no loop neural, permanecendo silencioso durante ruminação interna e emitindo fala ou comandos motores apenas quando o estado interno ultrapassa o limiar da política decisória.
+- **Entregas realizadas:**
+  1. Contratos puros [`ThoughtState`](crates/noema-core/src/lib.rs), `SpeechOutput`, `MotorActionKind`/`MotorCommand`, e `EegPacket`/`EegGraphSnapshot` em `noema-core`; runtime contínuo [`CognitiveRuntime`](crates/noema-workspace/src/runtime.rs) + `RuntimeHandle` em *thread* neural dedicada (`"noema-cognitive-loop"`) com coalescência de frames (`MultiFrame`), ritmo fixo (`next_tick_at` / `0.0 Hz` contínuo), sono orgânico durante `Idle` e consulta/persistência sem travamentos.
+  2. Trait [`OutputPipeline`](crates/noema-workspace/src/output_pipeline.rs) + `OutputSubscriber` com **`LanguageOutputPipeline`** (inibição de silêncio na ruminação pura e cooldown anti-repetição), **`MotorActuatorOutputPipeline`** (projeção determinística contínua em `[-1, 1]^3`, `Explore`, `Approach`, `OrientFocus`, e `Rest` no sono) e **`EegOutputSubscriber`**, além do comando `noema stream-demo` e migração completa do [`noema-inspector`](crates/noema-inspector/src/main.rs) (controles `Play/Pause`, `2/5/10/20 Hz` e leitores de saída ao vivo sem acesso direto à engine).
+- **Resultados verificados (Radeon 8060S Vulkan):** `noema stream-demo` recebe entradas concorrentes (`Utterance` + `VisionFrame` + `AudioFrame`) a `15 Hz`, mantém `rumination_speech_leaks = 0` durante ruminação autônoma até `ConsolidateSleep` (`MotorActionKind::Rest`), responde à interrupção de vigília e sustenta `31` épocas contínuas com os 3 *pipelines* ativos em **`steady_step_ms = 2,785 ms`** (`mean = 2,799 ms`), com `--smoke-test` validando recarga via `CognitiveRuntime` (`3,66 ms`/passo), `55/55` testes, `0` avisos do `clippy` e `bench-vram` em `3,871 ms`/época (`100.069` conceitos).
 
-- **Política de Retreino & Escopo MVP:** **Zero retreino do zero** — envolve o `CognitiveEngine` atual em um `CognitiveRuntime` assíncrono com `OutputPipeline`s plugáveis, preservando todos os `.bpk` e sessões existentes.
+- **Política de Retreino & Escopo MVP:** **Zero retreino do zero** — envolveu o `CognitiveEngine` atual no `CognitiveRuntime` com `OutputPipeline`s plugáveis, preservando integralmente os 5 `.bpk`/`.json` e sessões existentes.
 
 ---
 

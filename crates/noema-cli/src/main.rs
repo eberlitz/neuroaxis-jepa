@@ -11,8 +11,8 @@ use burn::prelude::*;
 use burn::tensor::DeviceKind;
 use noema_core::{
     CognitiveAction, ConceptId, DEFAULT_CONCEPT_DIM, EpochTelemetry, LanguageTag, ModalityId,
-    PartOfSpeech, PolicyActionKind, SensoryInput, SpecialistKind, blend_unit_vecs,
-    deterministic_unit_vec, l2_norm, stable_hash,
+    MotorActionKind, PartOfSpeech, PolicyActionKind, SensoryInput, SpecialistKind,
+    blend_unit_vecs, deterministic_unit_vec, l2_norm, stable_hash,
 };
 use noema_grounding::eval::{encode_concepts_matrix, query_free_text_top_k};
 use noema_grounding::{
@@ -22,16 +22,17 @@ use noema_grounding::{
 use noema_ingest::{Cifar100Dataset, Cifar100Split, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
 use noema_memory::seed_english_lexicon;
 use noema_workspace::{
-    ActiveInferencePolicy, AudioInputPipeline, CognitiveEngine, InputPipeline, NUM_SPECIALISTS,
-    NeurogenesisConfig, PolicyConfig, PolicyTrainConfig, RimConfig, RimSpecialistBank,
-    RimTrainConfig, SensorInputPipeline, SleepPlasticityConfig, SyntacticFrameLearner,
-    TextInputPipeline, VicRegJepaConfig, VisionInputPipeline, WorkspaceConfig, WorkspaceModel,
-    WorldEpisode, build_narrative_episodes, build_policy_training_dataset,
-    build_rim_training_episodes, capture_english_baseline, evaluate_active_inference_policy,
-    evaluate_bilingual_transfer, evaluate_persistence_probe, evaluate_world_model,
-    evaluate_zero_shot_generalization, load_live_session, load_session_neural_state_into_engine,
-    run_portuguese_curriculum, save_live_session, train_active_inference_policy, train_jepa_bptt,
-    train_jepa_steps, train_rim_specialists, zero_shot_unseen_test_frames,
+    ActiveInferencePolicy, AudioInputPipeline, CognitiveEngine, CognitiveRuntime, InputPipeline,
+    LanguageOutputPipeline, MotorActuatorOutputPipeline, NUM_SPECIALISTS, NeurogenesisConfig,
+    PolicyConfig, PolicyTrainConfig, RimConfig, RimSpecialistBank, RimTrainConfig, RuntimeConfig,
+    SensorInputPipeline, SleepPlasticityConfig, SyntacticFrameLearner, TextInputPipeline,
+    VicRegJepaConfig, VisionInputPipeline, WorkspaceConfig, WorkspaceModel, WorldEpisode,
+    build_narrative_episodes, build_policy_training_dataset, build_rim_training_episodes,
+    capture_english_baseline, evaluate_active_inference_policy, evaluate_bilingual_transfer,
+    evaluate_persistence_probe, evaluate_world_model, evaluate_zero_shot_generalization,
+    load_live_session, load_session_neural_state_into_engine, run_portuguese_curriculum,
+    save_live_session, train_active_inference_policy, train_jepa_bptt, train_jepa_steps,
+    train_rim_specialists, zero_shot_unseen_test_frames,
 };
 
 fn main() -> ExitCode {
@@ -51,6 +52,7 @@ fn main() -> ExitCode {
         "neurogenesis-demo" => run_neurogenesis_demo(),
         "plasticity-demo" => run_plasticity_demo(),
         "modality-demo" => run_modality_demo(),
+        "stream-demo" => run_stream_demo(&args[2..]),
         "bench-vram" => run_bench_vram(&args[2..]),
         "help" | "--help" | "-h" => {
             print_usage();
@@ -84,6 +86,7 @@ fn print_usage() {
     println!("  noema neurogenesis-demo                        Run sleep RIM specialist neurogenesis & pruning showcase");
     println!("  noema plasticity-demo                          Run lifelong sleep JEPA+policy mixed-replay consolidation demo");
     println!("  noema modality-demo                            Run per-modality pipelines, nameless concepts & sleep unification demo");
+    println!("  noema stream-demo [--hz F]                     Run endless background loop w/ decoupled Language, Motor & EEG outputs");
     println!("  noema bench-vram [--concepts N] [--epochs E]   Benchmark 100k+ VRAM concepts & sleep loop");
 }
 
@@ -109,6 +112,26 @@ fn parse_usize_flag(args: &[String], flag: &str, default: usize) -> Result<usize
             return val
                 .parse::<usize>()
                 .map_err(|e| format!("invalid integer for {flag}: {e}"));
+        }
+        i += 1;
+    }
+    Ok(default)
+}
+
+fn parse_f32_flag(args: &[String], flag: &str, default: f32) -> Result<f32, String> {
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == flag {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| format!("missing value after {flag}"))?;
+            let parsed = val
+                .parse::<f32>()
+                .map_err(|e| format!("invalid float for {flag}: {e}"))?;
+            if !parsed.is_finite() || parsed <= 0.0 {
+                return Err(format!("{flag} must be a positive finite number"));
+            }
+            return Ok(parsed);
         }
         i += 1;
     }
@@ -2594,7 +2617,9 @@ fn run_plasticity_demo() -> Result<(), String> {
     Ok(())
 }
 
-fn run_modality_demo() -> Result<(), String> {
+fn build_grounded_256d_engine(
+    sleep_cfg: noema_memory::SleepConfig,
+) -> Result<(CognitiveEngine, Device), String> {
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
     let ckpt_dir = data_root.join("checkpoints");
@@ -2637,12 +2662,8 @@ fn run_modality_demo() -> Result<(), String> {
     } else {
         WorkspaceModel::new(&ws_cfg, &infer_device)
     };
-    let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg.clone(), gpu_device.clone())
-        .with_sleep_config(noema_memory::SleepConfig {
-            idle_trigger_streak: 8,
-            sleep_interval_ticks: 12,
-            ..Default::default()
-        });
+    let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg, gpu_device.clone())
+        .with_sleep_config(sleep_cfg);
 
     if ckpt_dir.join("rim_specialists_256d.bpk").is_file() {
         let rim = RimSpecialistBank::new(&RimConfig::for_dim(DEFAULT_CONCEPT_DIM), &infer_device)
@@ -2661,6 +2682,18 @@ fn run_modality_demo() -> Result<(), String> {
             .map_err(|e| format!("failed loading frame learner: {e}"))?;
         engine = engine.with_frame_learner(fl);
     }
+
+    Ok((engine, gpu_device))
+}
+
+fn run_modality_demo() -> Result<(), String> {
+    let (mut engine, gpu_device) = build_grounded_256d_engine(noema_memory::SleepConfig {
+        idle_trigger_streak: 8,
+        sleep_interval_ticks: 12,
+        ..Default::default()
+    })?;
+    let ws_cfg = engine.workspace_config().clone();
+    let infer_device = gpu_device.clone().without_autodiff();
 
     let en = LanguageTag::en();
     let (c_word, word_label) = engine
@@ -2873,6 +2906,282 @@ fn run_modality_demo() -> Result<(), String> {
     println!("CBOR v3 persistence check: reloaded_canon_match={rel_ok}");
     if !vis_ok || !aud_ok || !rel_ok {
         return Err("post-unification lookup or CBOR v3 reload failed".to_string());
+    }
+    Ok(())
+}
+
+fn is_stream_milestone(actions: &[CognitiveAction]) -> bool {
+    actions.iter().any(|a| {
+        matches!(
+            a,
+            CognitiveAction::MaterializeCategory { .. }
+                | CognitiveAction::SpawnSpecialist { .. }
+                | CognitiveAction::PruneSpecialist { .. }
+                | CognitiveAction::UnifyConcepts { .. }
+                | CognitiveAction::ConsolidateNeuralWeights { .. }
+                | CognitiveAction::InducePerceptualConcept { .. }
+                | CognitiveAction::InduceConcept { .. }
+                | CognitiveAction::LearnRelation { .. }
+        )
+    })
+}
+
+fn run_stream_demo(args: &[String]) -> Result<(), String> {
+    let tick_hz = parse_f32_flag(args, "--hz", 15.0)?;
+    let (mut engine, _gpu_device) = build_grounded_256d_engine(noema_memory::SleepConfig {
+        idle_trigger_streak: 12,
+        sleep_interval_ticks: 16,
+        ..Default::default()
+    })?;
+
+    // Warm up Vulkan compute pipelines cleanly before timing the continuous background runtime.
+    engine
+        .step(SensoryInput::Utterance {
+            lang: LanguageTag::en(),
+            text: "the ocean was calm".to_string(),
+        })
+        .map_err(|e| format!("warmup utterance failed: {e}"))?;
+    engine
+        .step(SensoryInput::Idle)
+        .map_err(|e| format!("warmup idle failed: {e}"))?;
+    engine
+        .device()
+        .sync()
+        .map_err(|e| format!("warmup GPU sync error: {e}"))?;
+
+    let vis_pipe = VisionInputPipeline::new();
+    let aud_pipe = AudioInputPipeline::new();
+    let vis_emb = deterministic_unit_vec(
+        stable_hash(b"noema:m11:stream_novel_vis"),
+        DEFAULT_CONCEPT_DIM,
+    );
+    let vis_frame = vis_pipe
+        .encode_frame(vis_emb, DEFAULT_CONCEPT_DIM)
+        .map_err(|e| format!("vision frame encode failed: {e}"))?;
+    let aud_frame = aud_pipe
+        .encode_frame(vec![0.18, 0.86, 0.55, 0.24, 0.10, 0.42], DEFAULT_CONCEPT_DIM)
+        .map_err(|e| format!("audio frame encode failed: {e}"))?;
+
+    let runtime = CognitiveRuntime::spawn(
+        engine,
+        RuntimeConfig {
+            tick_hz,
+            start_paused: false,
+            max_batch_frames: 8,
+        },
+        Vec::new(),
+    )
+    .map_err(|e| format!("failed spawning CognitiveRuntime: {e}"))?;
+    let handle = runtime.handle();
+
+    let eeg_rx = handle
+        .attach_eeg_pipeline()
+        .map_err(|e| format!("attach eeg failed: {e}"))?;
+    let speech_rx = handle
+        .attach_pipeline(LanguageOutputPipeline::new())
+        .map_err(|e| format!("attach language pipeline failed: {e}"))?;
+    let motor_rx = handle
+        .attach_pipeline(MotorActuatorOutputPipeline::new())
+        .map_err(|e| format!("attach motor pipeline failed: {e}"))?;
+
+    println!("\n=== Act 1: Concurrent Asynchronous Inputs at {tick_hz:.1} Hz (Zero Retrain) ===");
+    let h_txt = handle.clone();
+    let t_txt = std::thread::spawn(move || {
+        let _ = h_txt.send_input(SensoryInput::Utterance {
+            lang: LanguageTag::en(),
+            text: "the traveler walked toward the forest".to_string(),
+        });
+    });
+    let h_sens = handle.clone();
+    let vis_clone = vis_frame.clone();
+    let aud_clone = aud_frame.clone();
+    let t_sens = std::thread::spawn(move || {
+        let _ = h_sens.send_frame(vis_clone);
+        let _ = h_sens.send_frame(aud_clone);
+    });
+    let _ = t_txt.join();
+    let _ = t_sens.join();
+
+    let act1_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut act1_eeg = Vec::new();
+    let mut seen_stimuli = 0usize;
+    while std::time::Instant::now() < act1_deadline && seen_stimuli < 2 {
+        if let Ok(pkt) = eeg_rx.recv_timeout(std::time::Duration::from_millis(80)) {
+            if !pkt.thought.is_idle {
+                seen_stimuli += 1;
+            }
+            act1_eeg.push(pkt);
+        }
+    }
+    let act1_speeches: Vec<_> = speech_rx.try_iter().collect();
+    let act1_motors: Vec<_> = motor_rx.try_iter().collect();
+    println!(
+        "Act 1 observed: eeg_packets={}, speech_outputs={}, motor_commands={}",
+        act1_eeg.len(),
+        act1_speeches.len(),
+        act1_motors.len()
+    );
+    for sp in &act1_speeches {
+        println!("  [Speech E{:02}] ({}) \"{}\"", sp.epoch, sp.lang, sp.text);
+    }
+    for mc in &act1_motors {
+        if let Ok(js) = serde_json::to_string(mc) {
+            println!("  [Motor JSON] {js}");
+        }
+    }
+    if act1_eeg.is_empty() || act1_speeches.is_empty() || act1_motors.is_empty() {
+        return Err("expected Act 1 to produce EEG, SpeechOutput, and MotorCommand outputs".to_string());
+    }
+
+    println!("\n=== Act 2: Autonomous Idle Rumination & Organic Sleep ===");
+    let act2_deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    let mut act2_eeg = Vec::new();
+    let mut saw_sleep = false;
+    while std::time::Instant::now() < act2_deadline {
+        if let Ok(pkt) = eeg_rx.recv_timeout(std::time::Duration::from_millis(120)) {
+            if pkt.thought.sleep_cycles >= 1 {
+                saw_sleep = true;
+                act2_eeg.push(pkt);
+                break;
+            }
+            act2_eeg.push(pkt);
+        }
+    }
+    let act2_speeches: Vec<_> = speech_rx.try_iter().collect();
+    let act2_motors: Vec<_> = motor_rx.try_iter().collect();
+    let rumination_leaks = act2_eeg
+        .iter()
+        .filter(|pkt| {
+            pkt.thought.is_idle
+                && pkt.thought.telemetry.policy_probs[0].0 == PolicyActionKind::InternalRuminate
+                && !is_stream_milestone(&pkt.thought.telemetry.actions)
+                && act2_speeches.iter().any(|s| s.epoch == pkt.thought.epoch)
+        })
+        .count();
+    let saw_rest = act2_motors.iter().any(|m| m.kind == MotorActionKind::Rest);
+    println!(
+        "Act 2 autonomous idle: eeg_packets={}, sleep_reached={saw_sleep}, speech_emissions={}, rumination_speech_leaks={rumination_leaks}, motor_rest={saw_rest}",
+        act2_eeg.len(),
+        act2_speeches.len()
+    );
+    for mc in act2_motors.iter().filter(|m| m.kind == MotorActionKind::Rest).take(2) {
+        if let Ok(js) = serde_json::to_string(mc) {
+            println!("  [Sleep Motor JSON] {js}");
+        }
+    }
+    if !saw_sleep || rumination_leaks > 0 || !saw_rest {
+        return Err(format!(
+            "Act 2 invariant failed (saw_sleep={saw_sleep}, rumination_speech_leaks={rumination_leaks}, saw_rest={saw_rest})"
+        ));
+    }
+
+    println!("\n=== Act 3: Live Wake-Up Interruption & Loop Latency Stats ===");
+    let wake_thought = handle
+        .step_and_wait(SensoryInput::Utterance {
+            lang: LanguageTag::en(),
+            text: "she walked toward the ocean".to_string(),
+        })
+        .map_err(|e| format!("wake-up step_and_wait failed: {e}"))?;
+    let wake_speeches: Vec<_> = speech_rx.try_iter().collect();
+    let wake_motors: Vec<_> = motor_rx.try_iter().collect();
+    println!(
+        "Wake-up [Epoch {:02}] active={:?} | wake_speeches={} | wake_motors={}",
+        wake_thought.epoch,
+        wake_thought
+            .telemetry
+            .active_concepts
+            .iter()
+            .take(4)
+            .map(|(_, l, _)| l.as_str())
+            .collect::<Vec<_>>(),
+        wake_speeches.len(),
+        wake_motors.len()
+    );
+    for sp in &wake_speeches {
+        println!("  [Wake Speech E{:02}] \"{}\"", sp.epoch, sp.text);
+    }
+    for mc in &wake_motors {
+        if let Ok(js) = serde_json::to_string(mc) {
+            println!("  [Wake Motor JSON] {js}");
+        }
+    }
+
+    let paced_stats = handle.stats().map_err(|e| format!("paced stats query failed: {e}"))?;
+    println!(
+        "Paced RuntimeLoopStats ({tick_hz:.1} Hz): total_ticks={}, idle_ticks={}, stimulus_ticks={}, mean_step_ms={:.3} ms, steady_step_ms={:.3} ms, max_step_ms={:.3} ms, sleep_cycles={}",
+        paced_stats.total_ticks,
+        paced_stats.idle_ticks,
+        paced_stats.stimulus_ticks,
+        paced_stats.mean_step_ms,
+        paced_stats.steady_step_ms,
+        paced_stats.max_step_ms,
+        paced_stats.sleep_cycles
+    );
+    if wake_speeches.is_empty() || wake_motors.is_empty() {
+        return Err(format!(
+            "Act 3a verification failed (wake_speeches={}, wake_motors={})",
+            wake_speeches.len(),
+            wake_motors.len()
+        ));
+    }
+
+    println!("\n=== Act 3b: Sustained Continuous-Loop Throughput Probe (All 3 Output Pipelines) ===");
+    handle
+        .reset_stats()
+        .map_err(|e| format!("reset_stats failed: {e}"))?;
+    let _ = eeg_rx.try_iter().count();
+    let _ = speech_rx.try_iter().count();
+    let _ = motor_rx.try_iter().count();
+    handle
+        .set_tick_hz(0.0)
+        .map_err(|e| format!("set_tick_hz(0.0) failed: {e}"))?;
+
+    let probe_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut sustained_eeg = Vec::new();
+    while std::time::Instant::now() < probe_deadline && sustained_eeg.len() < 30 {
+        if let Ok(pkt) = eeg_rx.recv_timeout(std::time::Duration::from_millis(80)) {
+            sustained_eeg.push(pkt);
+        }
+    }
+    let _ = handle.set_paused(true);
+    let sustained = handle
+        .stats()
+        .map_err(|e| format!("sustained stats query failed: {e}"))?;
+    let sustained_speeches: Vec<_> = speech_rx.try_iter().collect();
+    let rumination_leaks_3b = sustained_eeg
+        .iter()
+        .filter(|pkt| {
+            pkt.thought.is_idle
+                && pkt.thought.telemetry.policy_probs[0].0 == PolicyActionKind::InternalRuminate
+                && !is_stream_milestone(&pkt.thought.telemetry.actions)
+                && sustained_speeches.iter().any(|s| s.epoch == pkt.thought.epoch)
+        })
+        .count();
+
+    let returned = runtime.shutdown();
+    println!(
+        "Sustained RuntimeLoopStats (unthrottled continuous): total_ticks={}, idle_ticks={}, eeg_received={}, mean_step_ms={:.3} ms, steady_step_ms={:.3} ms, max_step_ms={:.3} ms, rumination_speech_leaks={}, shutdown_clean={}",
+        sustained.total_ticks,
+        sustained.idle_ticks,
+        sustained_eeg.len(),
+        sustained.mean_step_ms,
+        sustained.steady_step_ms,
+        sustained.max_step_ms,
+        rumination_leaks_3b,
+        returned.is_some()
+    );
+    if returned.is_none()
+        || sustained.steady_step_ms >= 5.0
+        || sustained.total_ticks < 30
+        || rumination_leaks_3b > 0
+    {
+        return Err(format!(
+            "Act 3b verification failed (steady_step_ms={:.3}, total_ticks={}, rumination_leaks={}, clean={})",
+            sustained.steady_step_ms,
+            sustained.total_ticks,
+            rumination_leaks_3b,
+            returned.is_some()
+        ));
     }
     Ok(())
 }

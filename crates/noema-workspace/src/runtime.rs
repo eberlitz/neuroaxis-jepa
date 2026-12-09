@@ -1,0 +1,1025 @@
+//! Continuous real-time background cognitive runtime (`CognitiveRuntime` + `RuntimeHandle`),
+//! decoupling the endless internal stream of consciousness from synchronous callers and
+//! downstream [`OutputPipeline`](crate::output_pipeline::OutputPipeline) consumers.
+
+use std::collections::VecDeque;
+use std::ops::ControlFlow;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use noema_core::{
+    CognitiveAction, ConceptId, EegPacket, LanguageTag, PartOfSpeech, PolicyActionKind,
+    RuntimeMemoryStats, SensoryFrame, SensoryInput, ThoughtState,
+};
+
+use crate::engine::CognitiveEngine;
+use crate::model::WorkspaceError;
+use crate::output_pipeline::{
+    ChannelOutputSubscriber, EegOutputSubscriber, OutputPipeline, OutputSubscriber,
+};
+use crate::session::{SessionPaths, save_live_session};
+
+/// Execution configuration for the autonomous background cognitive stream.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RuntimeConfig {
+    pub tick_hz: f32,
+    pub start_paused: bool,
+    pub max_batch_frames: usize,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            tick_hz: 10.0,
+            start_paused: false,
+            max_batch_frames: 8,
+        }
+    }
+}
+
+/// Live timing and tick counters reported by [`RuntimeHandle::stats`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RuntimeLoopStats {
+    pub total_ticks: u64,
+    pub idle_ticks: u64,
+    pub stimulus_ticks: u64,
+    pub mean_step_ms: f64,
+    pub steady_step_ms: f64,
+    pub max_step_ms: f64,
+    pub paused: bool,
+    pub tick_hz: f32,
+    pub epoch: u64,
+    pub sleep_cycles: u64,
+}
+
+type ThoughtReplyTx = mpsc::Sender<Result<ThoughtState, WorkspaceError>>;
+type QueuedInput = (SensoryInput, Option<ThoughtReplyTx>);
+
+/// Asynchronous commands accepted by the background cognitive loop.
+pub enum RuntimeCommand {
+    Input(SensoryInput),
+    Frame(SensoryFrame),
+    StepAndWait {
+        input: SensoryInput,
+        reply: mpsc::Sender<Result<ThoughtState, WorkspaceError>>,
+    },
+    TriggerSleep {
+        ticks: usize,
+        reply: mpsc::Sender<Result<ThoughtState, WorkspaceError>>,
+    },
+    SetPreferredLang(LanguageTag),
+    BindTranslation {
+        source_lang: LanguageTag,
+        source_word: String,
+        target_lang: LanguageTag,
+        target_word: String,
+        pos_hint: Option<PartOfSpeech>,
+        reply: mpsc::Sender<Option<ConceptId>>,
+    },
+    TeachIdentity {
+        a: ConceptId,
+        b: ConceptId,
+        reply: mpsc::Sender<bool>,
+    },
+    ResolveConceptRef {
+        query: String,
+        reply: mpsc::Sender<Option<ConceptId>>,
+    },
+    RecordFeedback {
+        preferred: Option<PolicyActionKind>,
+        reward: f32,
+        reply: mpsc::Sender<bool>,
+    },
+    QueryVisualLabels {
+        reply: mpsc::Sender<Vec<(ConceptId, String)>>,
+    },
+    QueryVisualPrototype {
+        cid: ConceptId,
+        reply: mpsc::Sender<Option<Vec<f32>>>,
+    },
+    SaveSession {
+        session_dir: PathBuf,
+        reply: mpsc::Sender<Result<SessionPaths, WorkspaceError>>,
+    },
+    AttachSubscriber(Box<dyn OutputSubscriber>),
+    SetPaused(bool),
+    SetTickHz(f32),
+    ResetStats {
+        reply: mpsc::Sender<()>,
+    },
+    GetStats {
+        reply: mpsc::Sender<RuntimeLoopStats>,
+    },
+    Shutdown,
+}
+
+/// Thread-safe, clonable handle used by CLI, sensors, UI, and actuators to feed inputs into
+/// and attach [`OutputPipeline`] subscribers onto a running [`CognitiveRuntime`].
+#[derive(Clone)]
+pub struct RuntimeHandle {
+    tx: mpsc::Sender<RuntimeCommand>,
+    running: Arc<AtomicBool>,
+}
+
+fn stopped_err() -> WorkspaceError {
+    WorkspaceError::InvalidConfig("cognitive runtime worker is stopped".to_string())
+}
+
+impl RuntimeHandle {
+    /// Returns `true` while the background neural worker thread is alive.
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    fn send_cmd(&self, cmd: RuntimeCommand) -> Result<(), WorkspaceError> {
+        self.tx.send(cmd).map_err(|_| stopped_err())
+    }
+
+    /// Non-blocking enqueue of any [`SensoryInput`].
+    pub fn send_input(&self, input: SensoryInput) -> Result<(), WorkspaceError> {
+        self.send_cmd(RuntimeCommand::Input(input))
+    }
+
+    /// Non-blocking enqueue of a single [`SensoryFrame`] (automatically coalesced into [`SensoryInput::MultiFrame`] if concurrent frames arrive together).
+    pub fn send_frame(&self, frame: SensoryFrame) -> Result<(), WorkspaceError> {
+        self.send_cmd(RuntimeCommand::Frame(frame))
+    }
+
+    /// Updates preferred verbal output/recall language on the running engine.
+    pub fn set_preferred_lang(&self, lang: LanguageTag) -> Result<(), WorkspaceError> {
+        self.send_cmd(RuntimeCommand::SetPreferredLang(lang))
+    }
+
+    /// Pauses (`true`) or resumes (`false`) autonomous background `Idle` ticking.
+    pub fn set_paused(&self, paused: bool) -> Result<(), WorkspaceError> {
+        self.send_cmd(RuntimeCommand::SetPaused(paused))
+    }
+
+    /// Adjusts background ticking cadence (`tick_hz`) live.
+    pub fn set_tick_hz(&self, tick_hz: f32) -> Result<(), WorkspaceError> {
+        self.send_cmd(RuntimeCommand::SetTickHz(tick_hz))
+    }
+
+    /// Attaches an already-constructed [`OutputSubscriber`] to the live runtime broadcast.
+    pub fn attach_subscriber(&self, sub: Box<dyn OutputSubscriber>) -> Result<(), WorkspaceError> {
+        self.send_cmd(RuntimeCommand::AttachSubscriber(sub))
+    }
+
+    /// Attaches a decoupled [`OutputPipeline`] and returns its non-blocking `mpsc::Receiver`.
+    pub fn attach_pipeline<P: OutputPipeline + 'static>(
+        &self,
+        pipeline: P,
+    ) -> Result<mpsc::Receiver<P::Output>, WorkspaceError> {
+        let (tx, rx) = mpsc::channel();
+        let sub = Box::new(ChannelOutputSubscriber::new(pipeline, tx));
+        self.attach_subscriber(sub)?;
+        Ok(rx)
+    }
+
+    /// Attaches an [`EegOutputSubscriber`] carrying live graph & telemetry snapshots for UI/tools.
+    pub fn attach_eeg_pipeline(&self) -> Result<mpsc::Receiver<EegPacket>, WorkspaceError> {
+        let (sub, rx) = EegOutputSubscriber::channel();
+        self.attach_subscriber(Box::new(sub))?;
+        Ok(rx)
+    }
+
+    /// Enqueues an input and blocks until that specific epoch completes and emits [`ThoughtState`].
+    pub fn step_and_wait(&self, input: SensoryInput) -> Result<ThoughtState, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::StepAndWait { input, reply })?;
+        rx.recv().map_err(|_| stopped_err())?
+    }
+
+    /// Runs `ticks` consecutive `Idle` sleep consolidation steps and returns the final [`ThoughtState`].
+    pub fn trigger_sleep(&self, ticks: usize) -> Result<ThoughtState, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::TriggerSleep { ticks, reply })?;
+        rx.recv().map_err(|_| stopped_err())?
+    }
+
+    /// Online bilingual lexical binding without duplicates (`bind_translation_online`).
+    pub fn bind_translation(
+        &self,
+        source_lang: LanguageTag,
+        source_word: String,
+        target_lang: LanguageTag,
+        target_word: String,
+        pos_hint: Option<PartOfSpeech>,
+    ) -> Result<Option<ConceptId>, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::BindTranslation {
+            source_lang,
+            source_word,
+            target_lang,
+            target_word,
+            pos_hint,
+            reply,
+        })?;
+        rx.recv().map_err(|_| stopped_err())
+    }
+
+    /// Explicitly marks `a` and `b` as identical referents to be unified during sleep.
+    pub fn teach_identity(&self, a: ConceptId, b: ConceptId) -> Result<bool, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::TeachIdentity { a, b, reply })?;
+        rx.recv().map_err(|_| stopped_err())
+    }
+
+    /// Resolves a string like `"C4073"` or a word lemma into a canonical [`ConceptId`].
+    pub fn resolve_concept_ref(&self, query: &str) -> Result<Option<ConceptId>, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::ResolveConceptRef {
+            query: query.to_string(),
+            reply,
+        })?;
+        rx.recv().map_err(|_| stopped_err())
+    }
+
+    /// Records explicit policy reinforcement feedback for the latest epoch context.
+    pub fn record_feedback(
+        &self,
+        preferred: Option<PolicyActionKind>,
+        reward: f32,
+    ) -> Result<bool, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::RecordFeedback {
+            preferred,
+            reward,
+            reply,
+        })?;
+        rx.recv().map_err(|_| stopped_err())
+    }
+
+    /// Returns all `(ConceptId, label)` pairs currently having visual prototypes.
+    pub fn query_visual_labels(&self) -> Result<Vec<(ConceptId, String)>, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::QueryVisualLabels { reply })?;
+        rx.recv().map_err(|_| stopped_err())
+    }
+
+    /// Retrieves a stored normalized visual prototype vector for `cid` if present.
+    pub fn query_visual_prototype(&self, cid: ConceptId) -> Result<Option<Vec<f32>>, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::QueryVisualPrototype { cid, reply })?;
+        rx.recv().map_err(|_| stopped_err())
+    }
+
+    /// Atomically saves the live session from the runtime thread.
+    pub fn save_session(&self, session_dir: PathBuf) -> Result<SessionPaths, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::SaveSession { session_dir, reply })?;
+        rx.recv().map_err(|_| stopped_err())?
+    }
+
+    /// Resets cumulative tick and latency counters cleanly on the worker thread.
+    pub fn reset_stats(&self) -> Result<(), WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::ResetStats { reply })?;
+        rx.recv().map_err(|_| stopped_err())
+    }
+
+    /// Queries live loop timing and tick statistics.
+    pub fn stats(&self) -> Result<RuntimeLoopStats, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::GetStats { reply })?;
+        rx.recv().map_err(|_| stopped_err())
+    }
+
+    /// Signals the background loop to exit gracefully.
+    pub fn shutdown_signal(&self) {
+        let _ = self.tx.send(RuntimeCommand::Shutdown);
+    }
+}
+
+/// Endless real-time cognitive runtime running [`CognitiveEngine`] on a dedicated background
+/// thread while broadcasting [`ThoughtState`] downstream to pluggable [`OutputPipeline`]s.
+pub struct CognitiveRuntime {
+    handle: RuntimeHandle,
+    join_handle: Option<JoinHandle<CognitiveEngine>>,
+}
+
+struct RuntimeWorkerState {
+    config: RuntimeConfig,
+    paused: bool,
+    tick_hz: f32,
+    next_tick_at: Instant,
+    start_time: Instant,
+    total_ticks: u64,
+    idle_ticks: u64,
+    stimulus_ticks: u64,
+    total_step_ms: f64,
+    steady_ticks: u64,
+    steady_step_ms_sum: f64,
+    max_step_ms: f64,
+    cached_nameless: usize,
+    cached_synapses: usize,
+    cached_max_deg: usize,
+    subscribers: Vec<Box<dyn OutputSubscriber>>,
+    queued_inputs: VecDeque<QueuedInput>,
+    queued_frames: VecDeque<SensoryFrame>,
+}
+
+impl RuntimeWorkerState {
+    fn tick_period(&self) -> Duration {
+        if self.tick_hz <= 0.0 || !self.tick_hz.is_finite() {
+            Duration::ZERO
+        } else {
+            let hz = f64::from(self.tick_hz.clamp(0.5, 200.0));
+            Duration::from_secs_f64(1.0 / hz)
+        }
+    }
+
+    fn build_thought_state(
+        &mut self,
+        engine: &CognitiveEngine,
+        telemetry: noema_core::EpochTelemetry,
+        is_idle: bool,
+        step_latency_ms: f64,
+    ) -> ThoughtState {
+        let mem = engine.memory();
+        let structural_change = telemetry.actions.iter().any(|a| {
+            matches!(
+                a,
+                CognitiveAction::ConsolidateSleep { .. }
+                    | CognitiveAction::UnifyConcepts { .. }
+                    | CognitiveAction::InducePerceptualConcept { .. }
+                    | CognitiveAction::InduceConcept { .. }
+                    | CognitiveAction::LearnRelation { .. }
+            )
+        });
+        if mem.concept_count() <= 16_384 || self.total_ticks <= 1 || structural_change {
+            self.cached_nameless = mem.nameless_concept_count();
+            self.cached_synapses = mem.total_synapse_count();
+            self.cached_max_deg = mem.max_synapse_degree();
+        }
+        let ps = engine.plasticity_stats();
+        ThoughtState {
+            epoch: engine.epoch(),
+            elapsed_ms: self.start_time.elapsed().as_millis() as u64,
+            step_latency_ms,
+            preferred_lang: engine.preferred_lang().clone(),
+            is_idle,
+            idle_streak: engine.idle_streak(),
+            sleep_cycles: engine.sleep_cycles(),
+            telemetry,
+            context_state: engine.context_state().to_vec(),
+            memory_stats: RuntimeMemoryStats {
+                concept_count: mem.concept_count(),
+                nameless_count: self.cached_nameless,
+                merged_aliases: mem.merged_alias_count(),
+                synapse_count: self.cached_synapses,
+                max_synapse_degree: self.cached_max_deg,
+                episode_count: mem.episode_count(),
+                emergent_categories: mem.emergent_categories().len(),
+                dynamic_specialists: engine.dynamic_specialist_count(),
+                jepa_updates: ps.jepa_updates,
+                policy_updates: ps.policy_updates,
+                pending_jepa_windows: ps.pending_jepa_windows,
+                pending_explicit_feedback: ps.pending_explicit_feedback,
+            },
+        }
+    }
+
+    fn record_and_broadcast(
+        &mut self,
+        engine: &CognitiveEngine,
+        telemetry: noema_core::EpochTelemetry,
+        is_idle: bool,
+        step_ms: f64,
+    ) -> ThoughtState {
+        let is_sleep_consolidation = telemetry
+            .actions
+            .iter()
+            .any(|a| matches!(a, CognitiveAction::ConsolidateSleep { .. }));
+        self.total_ticks = self.total_ticks.saturating_add(1);
+        if is_idle {
+            self.idle_ticks = self.idle_ticks.saturating_add(1);
+        } else {
+            self.stimulus_ticks = self.stimulus_ticks.saturating_add(1);
+        }
+        self.total_step_ms += step_ms;
+        if !is_sleep_consolidation {
+            self.steady_ticks = self.steady_ticks.saturating_add(1);
+            self.steady_step_ms_sum += step_ms;
+        }
+        if step_ms > self.max_step_ms {
+            self.max_step_ms = step_ms;
+        }
+        let thought = self.build_thought_state(engine, telemetry, is_idle, step_ms);
+        for sub in &mut self.subscribers {
+            sub.on_epoch(&thought, engine);
+        }
+        thought
+    }
+
+    fn execute_one_step(
+        &mut self,
+        engine: &mut CognitiveEngine,
+        input: SensoryInput,
+        reply: Option<mpsc::Sender<Result<ThoughtState, WorkspaceError>>>,
+    ) {
+        let is_idle = matches!(&input, SensoryInput::Idle)
+            || matches!(&input, SensoryInput::MultiFrame(fs) if fs.is_empty());
+        let t0 = Instant::now();
+        let res = engine.step(input);
+        let step_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        match res {
+            Ok(telemetry) => {
+                let thought = self.record_and_broadcast(engine, telemetry, is_idle, step_ms);
+                if let Some(tx) = reply {
+                    let _ = tx.send(Ok(thought));
+                }
+            }
+            Err(err) => {
+                if let Some(tx) = reply {
+                    let _ = tx.send(Err(err));
+                }
+            }
+        }
+    }
+
+    fn flush_coalesced_frames(&mut self) {
+        let max_batch = self.config.max_batch_frames.max(1);
+        while !self.queued_frames.is_empty() {
+            let take_n = self.queued_frames.len().min(max_batch);
+            let mut batch = Vec::with_capacity(take_n);
+            for _ in 0..take_n {
+                if let Some(f) = self.queued_frames.pop_front() {
+                    batch.push(f);
+                }
+            }
+            if batch.len() == 1 {
+                if let Some(f) = batch.into_iter().next() {
+                    self.queued_inputs
+                        .push_back((SensoryInput::PerceptualFrame(f), None));
+                }
+            } else if !batch.is_empty() {
+                self.queued_inputs
+                    .push_back((SensoryInput::MultiFrame(batch), None));
+            }
+        }
+    }
+
+    fn handle_command(
+        &mut self,
+        engine: &mut CognitiveEngine,
+        cmd: RuntimeCommand,
+    ) -> ControlFlow<()> {
+        match cmd {
+            RuntimeCommand::Input(input) => {
+                self.queued_inputs.push_back((input, None));
+            }
+            RuntimeCommand::Frame(frame) => {
+                self.queued_frames.push_back(frame);
+            }
+            RuntimeCommand::StepAndWait { input, reply } => {
+                self.flush_coalesced_frames();
+                self.queued_inputs.push_back((input, Some(reply)));
+            }
+            RuntimeCommand::TriggerSleep { ticks, reply } => {
+                self.flush_coalesced_frames();
+                while let Some((pending_in, pending_reply)) = self.queued_inputs.pop_front() {
+                    self.execute_one_step(engine, pending_in, pending_reply);
+                }
+                let n = ticks.max(1);
+                let mut last_thought: Option<ThoughtState> = None;
+                let mut first_err: Option<WorkspaceError> = None;
+                for _ in 0..n {
+                    let t0 = Instant::now();
+                    match engine.step(SensoryInput::Idle) {
+                        Ok(telemetry) => {
+                            let step_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            let thought =
+                                self.record_and_broadcast(engine, telemetry, true, step_ms);
+                            last_thought = Some(thought);
+                        }
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                }
+                if let Some(err) = first_err {
+                    let _ = reply.send(Err(err));
+                } else if let Some(t) = last_thought {
+                    let _ = reply.send(Ok(t));
+                } else {
+                    let _ = reply.send(Err(WorkspaceError::InvalidConfig(
+                        "sleep trigger produced no epoch".to_string(),
+                    )));
+                }
+            }
+            RuntimeCommand::SetPreferredLang(lang) => {
+                engine.set_preferred_lang(lang);
+            }
+            RuntimeCommand::BindTranslation {
+                source_lang,
+                source_word,
+                target_lang,
+                target_word,
+                pos_hint,
+                reply,
+            } => {
+                let res = engine.memory_mut().bind_translation_online(
+                    &source_lang,
+                    &source_word,
+                    &target_lang,
+                    &target_word,
+                    pos_hint,
+                );
+                let _ = reply.send(res);
+            }
+            RuntimeCommand::TeachIdentity { a, b, reply } => {
+                let ok = engine.teach_identity(a, b);
+                let _ = reply.send(ok);
+            }
+            RuntimeCommand::ResolveConceptRef { query, reply } => {
+                let raw = query.trim();
+                let cur_lang = engine.preferred_lang().clone();
+                let mut found = None;
+                let clean = raw.trim_start_matches('C').trim_start_matches('c');
+                if let Ok(num) = clean.parse::<u32>() {
+                    let cid = ConceptId(num);
+                    if engine.memory().concept(cid).is_some() {
+                        found = Some(cid);
+                    }
+                }
+                if found.is_none() && !raw.is_empty() {
+                    found = engine
+                        .memory()
+                        .resolve_lexeme(&cur_lang, raw)
+                        .first()
+                        .copied()
+                        .or_else(|| {
+                            engine
+                                .memory()
+                                .resolve_lexeme(&LanguageTag::en(), raw)
+                                .first()
+                                .copied()
+                        })
+                        .map(|(cid, _)| cid);
+                }
+                let _ = reply.send(found);
+            }
+            RuntimeCommand::RecordFeedback {
+                preferred,
+                reward,
+                reply,
+            } => {
+                let ok = engine.record_policy_feedback(preferred, reward);
+                let _ = reply.send(ok);
+            }
+            RuntimeCommand::QueryVisualLabels { reply } => {
+                let lang = engine.preferred_lang().clone();
+                let labels = engine.memory().visual_concept_labels(&lang);
+                let _ = reply.send(labels);
+            }
+            RuntimeCommand::QueryVisualPrototype { cid, reply } => {
+                let proto = engine.memory().visual_prototype(cid).map(ToOwned::to_owned);
+                let _ = reply.send(proto);
+            }
+            RuntimeCommand::SaveSession { session_dir, reply } => {
+                let res = save_live_session(engine, &session_dir);
+                let _ = reply.send(res);
+            }
+            RuntimeCommand::AttachSubscriber(sub) => {
+                self.subscribers.push(sub);
+            }
+            RuntimeCommand::SetPaused(p) => {
+                if self.paused && !p {
+                    self.next_tick_at = Instant::now() + self.tick_period();
+                }
+                self.paused = p;
+            }
+            RuntimeCommand::SetTickHz(hz) => {
+                self.tick_hz = hz;
+                self.next_tick_at = Instant::now() + self.tick_period();
+            }
+            RuntimeCommand::ResetStats { reply } => {
+                self.total_ticks = 0;
+                self.idle_ticks = 0;
+                self.stimulus_ticks = 0;
+                self.total_step_ms = 0.0;
+                self.steady_ticks = 0;
+                self.steady_step_ms_sum = 0.0;
+                self.max_step_ms = 0.0;
+                let _ = reply.send(());
+            }
+            RuntimeCommand::GetStats { reply } => {
+                let mean = if self.total_ticks == 0 {
+                    0.0
+                } else {
+                    self.total_step_ms / (self.total_ticks as f64)
+                };
+                let steady = if self.steady_ticks == 0 {
+                    mean
+                } else {
+                    self.steady_step_ms_sum / (self.steady_ticks as f64)
+                };
+                let _ = reply.send(RuntimeLoopStats {
+                    total_ticks: self.total_ticks,
+                    idle_ticks: self.idle_ticks,
+                    stimulus_ticks: self.stimulus_ticks,
+                    mean_step_ms: mean,
+                    steady_step_ms: steady,
+                    max_step_ms: self.max_step_ms,
+                    paused: self.paused,
+                    tick_hz: self.tick_hz,
+                    epoch: engine.epoch(),
+                    sleep_cycles: engine.sleep_cycles(),
+                });
+            }
+            RuntimeCommand::Shutdown => return ControlFlow::Break(()),
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+impl CognitiveRuntime {
+    /// Spawns a dedicated `"noema-cognitive-loop"` worker thread running `engine` continuously.
+    pub fn spawn(
+        mut engine: CognitiveEngine,
+        config: RuntimeConfig,
+        subscribers: Vec<Box<dyn OutputSubscriber>>,
+    ) -> Result<Self, WorkspaceError> {
+        let (tx, rx) = mpsc::channel::<RuntimeCommand>();
+        let running = Arc::new(AtomicBool::new(true));
+        let worker_running = Arc::clone(&running);
+
+        let paused = config.start_paused;
+        let tick_hz = config.tick_hz;
+        let builder = std::thread::Builder::new().name("noema-cognitive-loop".to_string());
+        let join_handle = builder
+            .spawn(move || {
+                let init_period = if tick_hz <= 0.0 || !tick_hz.is_finite() {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs_f64(1.0 / f64::from(tick_hz.clamp(0.5, 200.0)))
+                };
+                let mut state = RuntimeWorkerState {
+                    config,
+                    paused,
+                    tick_hz,
+                    next_tick_at: Instant::now() + init_period,
+                    start_time: Instant::now(),
+                    total_ticks: 0,
+                    idle_ticks: 0,
+                    stimulus_ticks: 0,
+                    total_step_ms: 0.0,
+                    steady_ticks: 0,
+                    steady_step_ms_sum: 0.0,
+                    max_step_ms: 0.0,
+                    cached_nameless: engine.memory().nameless_concept_count(),
+                    cached_synapses: engine.memory().total_synapse_count(),
+                    cached_max_deg: engine.memory().max_synapse_degree(),
+                    subscribers,
+                    queued_inputs: VecDeque::new(),
+                    queued_frames: VecDeque::new(),
+                };
+
+                loop {
+                    while let Ok(cmd) = rx.try_recv() {
+                        if state.handle_command(&mut engine, cmd).is_break() {
+                            worker_running.store(false, Ordering::SeqCst);
+                            return engine;
+                        }
+                    }
+
+                    state.flush_coalesced_frames();
+                    if !state.queued_inputs.is_empty() {
+                        while let Some((input, reply)) = state.queued_inputs.pop_front() {
+                            state.execute_one_step(&mut engine, input, reply);
+                        }
+                        continue;
+                    }
+
+                    if state.paused {
+                        match rx.recv() {
+                            Ok(cmd) => {
+                                if state.handle_command(&mut engine, cmd).is_break() {
+                                    worker_running.store(false, Ordering::SeqCst);
+                                    return engine;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                        continue;
+                    }
+
+                    let period = state.tick_period();
+                    if !period.is_zero() {
+                        let now = Instant::now();
+                        if state.next_tick_at < now {
+                            // Resync gracefully without catch-up bursts if an earlier step exceeded period.
+                            state.next_tick_at = now + period;
+                        }
+                        loop {
+                            let now = Instant::now();
+                            if now >= state.next_tick_at {
+                                break;
+                            }
+                            let rem = state.next_tick_at.saturating_duration_since(now);
+                            match rx.recv_timeout(rem) {
+                                Ok(cmd) => {
+                                    if state.handle_command(&mut engine, cmd).is_break() {
+                                        worker_running.store(false, Ordering::SeqCst);
+                                        return engine;
+                                    }
+                                    while let Ok(extra) = rx.try_recv() {
+                                        if state.handle_command(&mut engine, extra).is_break() {
+                                            worker_running.store(false, Ordering::SeqCst);
+                                            return engine;
+                                        }
+                                    }
+                                    if !state.queued_frames.is_empty()
+                                        || !state.queued_inputs.is_empty()
+                                        || state.paused
+                                        || state.tick_period().is_zero()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                    worker_running.store(false, Ordering::SeqCst);
+                                    return engine;
+                                }
+                            }
+                        }
+                    }
+
+                    state.flush_coalesced_frames();
+                    if !state.queued_inputs.is_empty() {
+                        while let Some((input, reply)) = state.queued_inputs.pop_front() {
+                            state.execute_one_step(&mut engine, input, reply);
+                        }
+                        state.next_tick_at = Instant::now() + state.tick_period();
+                    } else if !state.paused {
+                        state.execute_one_step(&mut engine, SensoryInput::Idle, None);
+                        let step_period = state.tick_period();
+                        if !step_period.is_zero() {
+                            state.next_tick_at += step_period;
+                            let after = Instant::now();
+                            if state.next_tick_at <= after {
+                                state.next_tick_at = after + step_period;
+                            }
+                        }
+                    }
+                }
+
+                worker_running.store(false, Ordering::SeqCst);
+                engine
+            })
+            .map_err(|e| {
+                WorkspaceError::InvalidConfig(format!("failed spawning cognitive runtime thread: {e}"))
+            })?;
+
+        Ok(Self {
+            handle: RuntimeHandle { tx, running },
+            join_handle: Some(join_handle),
+        })
+    }
+
+    /// Returns a clonable handle to send inputs, attach output pipelines, or query stats.
+    pub fn handle(&self) -> RuntimeHandle {
+        self.handle.clone()
+    }
+
+    /// Gracefully stops the background thread and returns ownership of the inner [`CognitiveEngine`].
+    pub fn shutdown(mut self) -> Option<CognitiveEngine> {
+        self.handle.shutdown_signal();
+        self.join_handle.take().and_then(|jh| jh.join().ok())
+    }
+}
+
+impl Drop for CognitiveRuntime {
+    fn drop(&mut self) {
+        self.handle.shutdown_signal();
+        if let Some(jh) = self.join_handle.take() {
+            let _ = jh.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input_pipeline::{AudioInputPipeline, InputPipeline, SensorInputPipeline};
+    use crate::model::{WorkspaceConfig, WorkspaceModel};
+    use crate::output_pipeline::{LanguageOutputPipeline, MotorActuatorOutputPipeline};
+    use burn::prelude::Device;
+    use noema_core::MotorActionKind;
+    use noema_memory::{SleepConfig, seed_english_lexicon};
+
+    fn make_test_engine(sleep_trigger: u64) -> CognitiveEngine {
+        let device = Device::flex();
+        device.seed(4242);
+        let config = WorkspaceConfig {
+            num_slots: 4,
+            dim: 32,
+            memory_decay: 0.05,
+        };
+        let model = WorkspaceModel::new(&config, &device);
+        let mem = seed_english_lexicon(config.dim);
+        CognitiveEngine::new(model, mem, config, device).with_sleep_config(SleepConfig {
+            idle_trigger_streak: sleep_trigger,
+            sleep_interval_ticks: sleep_trigger + 4,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn endless_runtime_ticks_autonomously_coalesces_multiframe_and_inhibits_rumination_speech() {
+        let engine = make_test_engine(6);
+        let runtime = CognitiveRuntime::spawn(
+            engine,
+            RuntimeConfig {
+                tick_hz: 60.0,
+                start_paused: false,
+                max_batch_frames: 8,
+            },
+            Vec::new(),
+        )
+        .expect("spawn cognitive runtime");
+        let handle = runtime.handle();
+
+        let eeg_rx = handle.attach_eeg_pipeline().expect("attach eeg");
+        let speech_rx = handle
+            .attach_pipeline(LanguageOutputPipeline::new())
+            .expect("attach language pipeline");
+        let motor_rx = handle
+            .attach_pipeline(MotorActuatorOutputPipeline::new())
+            .expect("attach motor pipeline");
+
+        // Pause briefly while queuing simultaneous audio + sensor frames so they coalesce cleanly.
+        handle.set_paused(true).expect("pause");
+        let aud = AudioInputPipeline::new()
+            .encode_frame(vec![0.1, 0.9, 0.4, 0.2], 32)
+            .expect("audio frame");
+        let sens = SensorInputPipeline::sensor()
+            .encode_frame(vec![0.8, 0.2, 0.1], 32)
+            .expect("sensor frame");
+        handle.send_frame(aud).expect("send audio frame");
+        handle.send_frame(sens).expect("send sensor frame");
+        handle.set_paused(false).expect("resume");
+
+        // Let the endless clock tick autonomously across active coalescence + Idle rumination + sleep.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen_multiframe = false;
+        let mut seen_sleep = false;
+        let mut eeg_packets = Vec::new();
+        while Instant::now() < deadline && (!seen_multiframe || !seen_sleep) {
+            if let Ok(pkt) = eeg_rx.recv_timeout(Duration::from_millis(50)) {
+                if pkt.thought.telemetry.input_summary.contains(" + ")
+                    || pkt.thought.telemetry.input_summary.contains("AudioFrame")
+                {
+                    seen_multiframe = true;
+                }
+                if pkt.thought.sleep_cycles >= 1 {
+                    seen_sleep = true;
+                }
+                eeg_packets.push(pkt);
+            }
+        }
+        assert!(
+            seen_multiframe,
+            "expected runtime to process coalesced perceptual frames autonomously"
+        );
+        assert!(
+            seen_sleep,
+            "expected autonomous Idle ticks to trigger organic sleep consolidation"
+        );
+
+        let speeches: Vec<_> = speech_rx.try_iter().collect();
+        // Verify pure InternalRuminate ticks without milestone actions did not leak speech.
+        let rumination_leaks = eeg_packets
+            .iter()
+            .filter(|pkt| {
+                pkt.thought.is_idle
+                    && pkt.thought.telemetry.policy_probs[0].0 == PolicyActionKind::InternalRuminate
+                    && !pkt.thought.telemetry.actions.iter().any(|a| {
+                        matches!(
+                            a,
+                            CognitiveAction::MaterializeCategory { .. }
+                                | CognitiveAction::SpawnSpecialist { .. }
+                                | CognitiveAction::PruneSpecialist { .. }
+                                | CognitiveAction::UnifyConcepts { .. }
+                                | CognitiveAction::ConsolidateNeuralWeights { .. }
+                                | CognitiveAction::InducePerceptualConcept { .. }
+                                | CognitiveAction::InduceConcept { .. }
+                                | CognitiveAction::LearnRelation { .. }
+                        )
+                    })
+                    && speeches.iter().any(|s| s.epoch == pkt.thought.epoch)
+            })
+            .count();
+        assert_eq!(
+            rumination_leaks, 0,
+            "pure internal rumination ticks must inhibit external speech output"
+        );
+
+        let motors: Vec<_> = motor_rx.try_iter().collect();
+        assert!(
+            motors.iter().any(|m| m.kind == MotorActionKind::Explore),
+            "expected novel perceptual frames to trigger Explore motor command"
+        );
+        assert!(
+            motors.iter().any(|m| m.kind == MotorActionKind::Rest),
+            "expected organic sleep to emit Rest motor command"
+        );
+
+        let stats = handle.stats().expect("stats query");
+        assert!(stats.total_ticks >= 6 && stats.idle_ticks >= 4);
+        assert!(stats.mean_step_ms.is_finite());
+
+        let returned_engine = runtime.shutdown().expect("clean shutdown returns engine");
+        assert!(returned_engine.sleep_cycles() >= 1);
+    }
+
+    #[test]
+    fn runtime_handle_supports_concurrent_producers_and_live_commands() {
+        let engine = make_test_engine(10);
+        let runtime = CognitiveRuntime::spawn(
+            engine,
+            RuntimeConfig {
+                tick_hz: 20.0,
+                start_paused: true,
+                max_batch_frames: 4,
+            },
+            Vec::new(),
+        )
+        .expect("spawn paused runtime");
+        let handle = runtime.handle();
+        let speech_rx = handle
+            .attach_pipeline(LanguageOutputPipeline::new())
+            .expect("attach language");
+
+        // Concurrent threads feed utterances and perceptual frames simultaneously.
+        let h1 = handle.clone();
+        let t1 = std::thread::spawn(move || {
+            h1.send_input(SensoryInput::Utterance {
+                lang: LanguageTag::en(),
+                text: "the traveler walked toward the forest".to_string(),
+            })
+            .expect("thread 1 send");
+        });
+        let h2 = handle.clone();
+        let t2 = std::thread::spawn(move || {
+            let f = SensorInputPipeline::motor()
+                .encode_frame(vec![0.4, 0.7, 0.2], 32)
+                .expect("motor frame");
+            h2.send_frame(f).expect("thread 2 frame");
+        });
+        t1.join().expect("join 1");
+        t2.join().expect("join 2");
+
+        // Deterministic synchronous step_and_wait & live queries work even while paused.
+        let thought = handle
+            .step_and_wait(SensoryInput::Utterance {
+                lang: LanguageTag::en(),
+                text: "she walked to the ocean".to_string(),
+            })
+            .expect("step_and_wait succeeds");
+        assert!(thought.epoch >= 2);
+        let resolved = handle
+            .resolve_concept_ref("forest")
+            .expect("resolve concept ref");
+        assert!(resolved.is_some());
+
+        let bound = handle
+            .bind_translation(
+                LanguageTag::en(),
+                "forest".to_string(),
+                LanguageTag::pt(),
+                "floresta".to_string(),
+                None,
+            )
+            .expect("bind translation");
+        assert_eq!(bound, resolved);
+
+        let fb_ok = handle
+            .record_feedback(Some(PolicyActionKind::EmitConceptualResponse), 1.0)
+            .expect("record feedback");
+        assert!(fb_ok);
+
+        let _ = speech_rx.try_iter().count();
+        assert!(handle.is_running());
+        let engine_back = runtime.shutdown().expect("shutdown returns engine");
+        assert!(!handle.is_running());
+        assert_eq!(
+            engine_back
+                .memory()
+                .resolve_lexeme(&LanguageTag::pt(), "floresta")
+                .first()
+                .map(|(cid, _)| *cid),
+            resolved
+        );
+    }
+}

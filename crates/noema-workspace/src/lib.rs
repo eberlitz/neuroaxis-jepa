@@ -8,9 +8,11 @@ pub mod generator;
 pub mod input_pipeline;
 pub mod model;
 pub mod neurogenesis;
+pub mod output_pipeline;
 pub mod plasticity;
 pub mod policy;
 pub mod rim;
+pub mod runtime;
 pub mod session;
 pub mod specialists;
 pub mod vram_memory;
@@ -37,12 +39,18 @@ pub use neurogenesis::{
     DynamicRimCellModule, DynamicRimPool, DynamicRimSpecialist, DynamicSpecialistSummary,
     NeurogenesisConfig,
 };
+pub use output_pipeline::{
+    ChannelOutputSubscriber, EegInspectorOutputPipeline, EegOutputSubscriber, LanguageOutputConfig,
+    LanguageOutputPipeline, MotorActuatorOutputPipeline, MotorOutputConfig, OutputPipeline,
+    OutputSubscriber, build_eeg_packet,
+};
 pub use plasticity::{NeuralPlasticityStats, SleepPlasticityConfig, SleepPlasticityEngine};
 pub use policy::{
     ActiveInferencePolicy, NUM_POLICY_ACTIONS, POLICY_CUE_DIM, PolicyConfig, PolicyCueFeatures,
     PolicyEpochReport, PolicyEpisodeSample, PolicyTrainConfig, build_policy_training_dataset,
     evaluate_active_inference_policy, ranked_policy_probs, train_active_inference_policy,
 };
+pub use runtime::{CognitiveRuntime, RuntimeCommand, RuntimeConfig, RuntimeHandle, RuntimeLoopStats};
 pub use rim::{
     NUM_SPECIALISTS, RIM_CUE_DIM, RimConfig, RimCueFeatures, RimEpochReport, RimSpecialistBank,
     RimStepOutput, RimTrainConfig, RimTrainingEpisode, build_rim_training_episodes,
