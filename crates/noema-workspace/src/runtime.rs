@@ -22,7 +22,10 @@ use crate::output_pipeline::{
     ChannelOutputSubscriber, EegOutputSubscriber, OutputPipeline, OutputSubscriber,
 };
 use crate::perceptual_adapter::HostAdapterCache;
-use crate::session::{SessionPaths, save_live_session};
+use crate::session::{
+    IncrementalSaveReport, SessionPaths, save_incremental_session, save_live_session,
+};
+use noema_memory::WalConfig;
 
 /// Execution configuration for the autonomous background cognitive stream.
 #[derive(Debug, Clone, PartialEq)]
@@ -114,6 +117,11 @@ pub enum RuntimeCommand {
     SaveSession {
         session_dir: PathBuf,
         reply: mpsc::Sender<Result<SessionPaths, WorkspaceError>>,
+    },
+    SaveIncrementalCheckpoint {
+        session_dir: PathBuf,
+        wal_cfg: WalConfig,
+        reply: mpsc::Sender<Result<IncrementalSaveReport, WorkspaceError>>,
     },
     AttachSubscriber(Box<dyn OutputSubscriber>),
     SetPaused(bool),
@@ -311,6 +319,21 @@ impl RuntimeHandle {
         rx.recv().map_err(|_| stopped_err())?
     }
 
+    /// Appends an incremental WAL delta checkpoint from the runtime thread without blocking ticks.
+    pub fn save_incremental_checkpoint(
+        &self,
+        session_dir: PathBuf,
+        wal_cfg: WalConfig,
+    ) -> Result<IncrementalSaveReport, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::SaveIncrementalCheckpoint {
+            session_dir,
+            wal_cfg,
+            reply,
+        })?;
+        rx.recv().map_err(|_| stopped_err())?
+    }
+
     /// Resets cumulative tick and latency counters cleanly on the worker thread.
     pub fn reset_stats(&self) -> Result<(), WorkspaceError> {
         let (reply, rx) = mpsc::channel();
@@ -387,6 +410,8 @@ impl RuntimeWorkerState {
                     | CognitiveAction::InduceConcept { .. }
                     | CognitiveAction::LearnRelation { .. }
                     | CognitiveAction::AskQuestion { .. }
+                    | CognitiveAction::PruneQuarantine { .. }
+                    | CognitiveAction::SleepRetentionCheck { .. }
             )
         });
         if mem.concept_count() <= 16_384 || self.total_ticks <= 1 || structural_change {
@@ -418,6 +443,8 @@ impl RuntimeWorkerState {
                 policy_updates: ps.policy_updates,
                 pending_jepa_windows: ps.pending_jepa_windows,
                 pending_explicit_feedback: ps.pending_explicit_feedback,
+                quarantined_count: mem.quarantined_count(),
+                retention_rollbacks: engine.retention_rollbacks(),
             },
         }
     }
@@ -649,6 +676,14 @@ impl RuntimeWorkerState {
             }
             RuntimeCommand::SaveSession { session_dir, reply } => {
                 let res = save_live_session(engine, &session_dir);
+                let _ = reply.send(res);
+            }
+            RuntimeCommand::SaveIncrementalCheckpoint {
+                session_dir,
+                wal_cfg,
+                reply,
+            } => {
+                let res = save_incremental_session(engine, &session_dir, None, &wal_cfg);
                 let _ = reply.send(res);
             }
             RuntimeCommand::AttachSubscriber(sub) => {

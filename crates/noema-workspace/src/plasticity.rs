@@ -255,6 +255,20 @@ impl SleepPlasticityEngine {
         self.config = cfg;
     }
 
+    /// Removes expired quarantine `ConceptId`s from pending perceptual buffers and anchors.
+    pub fn purge_expired_concepts(&mut self, expired: &[ConceptId]) {
+        if expired.is_empty() {
+            return;
+        }
+        let exp: std::collections::HashSet<ConceptId> = expired.iter().copied().collect();
+        for q in self.pending_perceptual_samples.values_mut() {
+            q.retain(|s| !exp.contains(&s.concept_id));
+        }
+        for q in self.perceptual_anchors.values_mut() {
+            q.retain(|a| !exp.contains(&a.concept_id));
+        }
+    }
+
     pub fn stats(&self) -> NeuralPlasticityStats {
         let pending_perceptual_samples: usize = self
             .pending_perceptual_samples

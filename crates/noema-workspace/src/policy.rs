@@ -147,6 +147,11 @@ impl ActiveInferencePolicy {
         self.precision_gamma
     }
 
+    /// Flips Active Inference precision sign for one-shot synthetic drift / rollback verification.
+    pub fn invert_precision_for_drift_test(&mut self) {
+        self.precision_gamma = -25.0;
+    }
+
     /// Runs batched Actor-Critic + Active Inference posterior computation:
     /// returns `(posterior_probs [B, 4], value [B, 1], free_energy [B, 1])`.
     pub fn forward_step(

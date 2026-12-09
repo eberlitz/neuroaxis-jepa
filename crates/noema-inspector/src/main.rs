@@ -325,6 +325,22 @@ impl InspectorApp {
                 CognitiveAction::AskQuestion { target, .. } => {
                     notes.push(format!("+Ask({target})"))
                 }
+                CognitiveAction::PruneQuarantine {
+                    expired_count,
+                    promoted_count,
+                    remaining_quarantined,
+                } => notes.push(format!(
+                    "+Quarantine(-{expired_count}/+{promoted_count}, rem={remaining_quarantined})"
+                )),
+                CognitiveAction::SleepRetentionCheck {
+                    passed,
+                    rolled_back,
+                    recall_retention,
+                    ..
+                } => notes.push(format!(
+                    "+RetGate(ok={passed}, rb={rolled_back}, rec={:.0}%)",
+                    recall_retention * 100.0
+                )),
                 _ => {}
             }
         }
@@ -1286,14 +1302,16 @@ impl eframe::App for InspectorApp {
                     let t = &pkt.thought;
                     let m = &t.memory_stats;
                     ui.label(format!(
-                        "epoch={} | concepts={} (nameless={}, merged={}) | synapses={} (max_deg={}) | sleep={} | emergent_cats={} | dyn_rims={} | step={:.2}ms{}",
+                        "epoch={} | concepts={} (nameless={}, merged={}, quar={}) | synapses={} (max_deg={}) | sleep={} (rb={}) | emergent_cats={} | dyn_rims={} | step={:.2}ms{}",
                         t.epoch,
                         m.concept_count,
                         m.nameless_count,
                         m.merged_aliases,
+                        m.quarantined_count,
                         m.synapse_count,
                         m.max_synapse_degree,
                         t.sleep_cycles,
+                        m.retention_rollbacks,
                         m.emergent_categories,
                         m.dynamic_specialists,
                         self.last_step_ms,

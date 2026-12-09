@@ -1,9 +1,13 @@
 //! Persistent live session management saving/reloading both [`AssociativeMemory`]
 //! (CBOR) and [`SyntacticFrameLearner`] (JSON) so online multilingual teaching survives restarts.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 
-use noema_memory::AssociativeMemory;
+use noema_memory::{
+    AssociativeMemory, DeltaWriteStats, IncrementalMemoryStore, IngestionCursorStore, WalConfig,
+};
+use serde::{Deserialize, Serialize};
 
 use crate::engine::CognitiveEngine;
 use crate::frame_learner::SyntacticFrameLearner;
@@ -45,6 +49,21 @@ pub struct SessionNeuralLoadReport {
     pub loaded_perceptual_adapters: usize,
 }
 
+/// Telemetry returned after one non-blocking incremental session checkpoint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IncrementalSaveReport {
+    pub delta_stats: DeltaWriteStats,
+    pub wrote_neural_weights: bool,
+    pub wrote_cursors: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SessionMeta {
+    last_neural_updates: u64,
+    last_adapter_updates: u64,
+    last_rim_count: usize,
+}
+
 /// Saves the live `engine`'s [`AssociativeMemory`], [`SyntacticFrameLearner`], dynamic RIM
 /// specialists, adapted perceptual adapters, and adapted JEPA/policy checkpoints to `dir`.
 pub fn save_live_session(
@@ -53,6 +72,10 @@ pub fn save_live_session(
 ) -> Result<SessionPaths, WorkspaceError> {
     let paths = SessionPaths::in_dir(dir);
     engine.memory().save_cbor(&paths.memory_path)?;
+    let wal = IncrementalMemoryStore::wal_path(dir);
+    if wal.is_file() {
+        let _ = fs::remove_file(&wal);
+    }
     engine.frame_learner().save_json(&paths.frame_learner_path)?;
     engine.rim_pool().save_to_dir(dir)?;
     if engine.perceptual_adapter_updates() > 0 {
@@ -63,6 +86,78 @@ pub fn save_live_session(
         engine.policy().save_checkpoint(&paths.policy_path)?;
     }
     Ok(paths)
+}
+
+/// Appends an incremental WAL delta (or compacts back into `memory.cbor`), skips unchanged
+/// neural `.bpk` rewrites, and optionally persists resumable dataset [`IngestionCursorStore`]s.
+pub fn save_incremental_session(
+    engine: &mut CognitiveEngine,
+    dir: &Path,
+    cursors: Option<&IngestionCursorStore>,
+    wal_cfg: &WalConfig,
+) -> Result<IncrementalSaveReport, WorkspaceError> {
+    fs::create_dir_all(dir)
+        .map_err(|e| WorkspaceError::Store(format!("failed creating session dir: {e}")))?;
+
+    let epoch = engine.epoch();
+    let delta_stats =
+        IncrementalMemoryStore::append_delta(dir, engine.memory_mut(), epoch, wal_cfg)?;
+
+    let paths = SessionPaths::in_dir(dir);
+    if delta_stats.compacted || !paths.frame_learner_path.is_file() {
+        engine.frame_learner().save_json(&paths.frame_learner_path)?;
+    }
+
+    let meta_path = dir.join("session_meta.json");
+    let mut meta: SessionMeta = fs::read(&meta_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+
+    let neural_updates = engine.neural_plasticity_updates();
+    let adapter_updates = engine.perceptual_adapter_updates();
+    let rim_count = engine.dynamic_specialist_count();
+    let mut wrote_neural_weights = false;
+
+    if neural_updates > meta.last_neural_updates {
+        engine.model().save_checkpoint(&paths.workspace_jepa_path)?;
+        engine.policy().save_checkpoint(&paths.policy_path)?;
+        meta.last_neural_updates = neural_updates;
+        wrote_neural_weights = true;
+    }
+    if adapter_updates > meta.last_adapter_updates {
+        engine.perceptual_adapters().save_to_dir(dir)?;
+        meta.last_adapter_updates = adapter_updates;
+        wrote_neural_weights = true;
+    }
+    if rim_count != meta.last_rim_count {
+        engine.rim_pool().save_to_dir(dir)?;
+        meta.last_rim_count = rim_count;
+        wrote_neural_weights = true;
+    }
+
+    if wrote_neural_weights || delta_stats.compacted || !meta_path.is_file() {
+        let tmp = meta_path.with_extension("json.part");
+        let bytes = serde_json::to_vec_pretty(&meta)
+            .map_err(|e| WorkspaceError::Store(format!("failed serializing session meta: {e}")))?;
+        fs::write(&tmp, bytes)
+            .map_err(|e| WorkspaceError::Store(format!("failed writing session meta: {e}")))?;
+        fs::rename(&tmp, &meta_path)
+            .map_err(|e| WorkspaceError::Store(format!("failed renaming session meta: {e}")))?;
+    }
+
+    let wrote_cursors = if let Some(c) = cursors {
+        c.save_json(&dir.join("cursors.json"))?;
+        true
+    } else {
+        false
+    };
+
+    Ok(IncrementalSaveReport {
+        delta_stats,
+        wrote_neural_weights,
+        wrote_cursors,
+    })
 }
 
 /// Restores adapted `workspace_jepa.bpk`, `policy.bpk`, and dynamic RIM specialists from `dir`
@@ -113,7 +208,7 @@ pub fn load_live_session(
     if !paths.memory_path.is_file() {
         return Ok(None);
     }
-    let memory = AssociativeMemory::load_cbor(&paths.memory_path)?;
+    let (memory, _wal_report) = IncrementalMemoryStore::load_with_wal(dir)?;
     let learner = if paths.frame_learner_path.is_file() {
         SyntacticFrameLearner::load_json(&paths.frame_learner_path)?
     } else {

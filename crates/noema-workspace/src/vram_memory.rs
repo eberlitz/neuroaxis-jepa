@@ -178,6 +178,11 @@ impl VramMemoryIndex {
             if row >= self.synced_concepts {
                 continue;
             }
+            if let Some(&cid) = memory.concept_order().get(row) {
+                if let Some(slot) = self.row_to_concept.get_mut(row) {
+                    *slot = cid;
+                }
+            }
             if let Some(emb) = memory.embedding_row(row) {
                 if emb.len() == self.dim {
                     let row_t = Tensor::<2>::from_data(

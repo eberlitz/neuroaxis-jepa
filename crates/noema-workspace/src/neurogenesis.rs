@@ -195,7 +195,7 @@ struct DynamicRimPoolMetadata {
 
 /// Dynamic competitive RIM specialist pool wrapping the 4 trained core mechanisms (`base`)
 /// alongside dynamically spawned and homeostatically pruned [`DynamicRimSpecialist`] cells.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DynamicRimPool {
     base: RimSpecialistBank,
     dynamic: Vec<DynamicRimSpecialist>,

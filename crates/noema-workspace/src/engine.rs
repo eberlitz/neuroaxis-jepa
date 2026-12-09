@@ -23,6 +23,7 @@ use crate::policy::{
     ranked_policy_probs,
 };
 use crate::qa::{MemoryQaResult, try_answer_memory_query};
+use crate::retention_gate::{SleepRetentionConfig, SleepRetentionGate, SleepRetentionReport};
 use crate::rim::{NUM_SPECIALISTS, RimConfig, RimCueFeatures, RimSpecialistBank};
 use crate::specialists::{
     CausalTemporalSpecialist, SpatialVisualSpecialist, SurpriseDetectorSpecialist,
@@ -45,6 +46,8 @@ pub struct CognitiveEngine {
     speech_decoder: Option<HostSpeechDecoderCache>,
     perceptual_adapters: PerceptualAdapterBank,
     plasticity: SleepPlasticityEngine,
+    retention_gate: SleepRetentionGate,
+    last_retention_report: Option<SleepRetentionReport>,
     frame_learner: SyntacticFrameLearner,
     memory: AssociativeMemory,
     vram_index: VramMemoryIndex,
@@ -88,6 +91,7 @@ impl CognitiveEngine {
         let num_slots = config.num_slots;
         let perceptual_adapters = PerceptualAdapterBank::new();
         let plasticity = SleepPlasticityEngine::new(config.dim, SleepPlasticityConfig::default());
+        let retention_gate = SleepRetentionGate::new(SleepRetentionConfig::default());
 
         Self {
             model: valid_model,
@@ -98,6 +102,8 @@ impl CognitiveEngine {
             speech_decoder: None,
             perceptual_adapters,
             plasticity,
+            retention_gate,
+            last_retention_report: None,
             frame_learner: SyntacticFrameLearner::new(),
             memory,
             vram_index,
@@ -310,6 +316,11 @@ impl CognitiveEngine {
         self
     }
 
+    /// Immutable access to the offline sleep consolidation parameters.
+    pub fn sleep_config(&self) -> &SleepConfig {
+        &self.sleep_config
+    }
+
     /// Current epoch counter.
     pub fn epoch(&self) -> u64 {
         self.epoch
@@ -353,6 +364,26 @@ impl CognitiveEngine {
     /// Persistent slow-slot conceptual context readout from the most recent epoch (`[dim]`).
     pub fn context_state(&self) -> &[f32] {
         &self.cached_context_state
+    }
+
+    /// Number of sleep cycles rolled back by the retention safety gate.
+    pub fn retention_rollbacks(&self) -> u64 {
+        self.retention_gate.rollback_count()
+    }
+
+    /// Most recent post-sleep retention evaluation report, if any sleep cycle ran.
+    pub fn last_retention_report(&self) -> Option<&SleepRetentionReport> {
+        self.last_retention_report.as_ref()
+    }
+
+    /// Arms a one-shot synthetic drift injection right before the next post-sleep retention check.
+    pub fn inject_synthetic_sleep_drift_once(&mut self) {
+        self.retention_gate.inject_synthetic_drift_once();
+    }
+
+    /// Overrides the post-sleep retention gate thresholds.
+    pub fn set_retention_config(&mut self, cfg: SleepRetentionConfig) {
+        self.retention_gate.set_config(cfg);
     }
 
     /// Advances the stream of consciousness by one epoch.
@@ -643,9 +674,12 @@ impl CognitiveEngine {
             }
         }
 
-        // Cross-modal identity accumulation during wakefulness (complementary modalities only).
+        // Cross-modal identity accumulation & quarantine sighting updates during wakefulness.
         if !is_idle && !direct_active.is_empty() {
             for (i, &(ci, ai)) in direct_active.iter().enumerate() {
+                if ai > 0.20 {
+                    self.memory.touch_concept_sighting(ci, self.epoch);
+                }
                 for &(cj, aj) in direct_active.iter().skip(i + 1) {
                     if ai > 0.25 && aj > 0.25 {
                         self.memory.record_cross_modal_coactivation(
@@ -801,9 +835,12 @@ impl CognitiveEngine {
                 Vec::new()
             };
             let next_cycle = self.sleep_cycles.saturating_add(1);
-            let report =
-                self.memory
-                    .consolidate_sleep_at_cycle(&self.sleep_config, &pairs, next_cycle);
+            let report = self.memory.consolidate_sleep_at_cycle_and_epoch(
+                &self.sleep_config,
+                &pairs,
+                next_cycle,
+                self.epoch,
+            );
             self.vram_index.sync_modified_rows(&mut self.memory);
             self.sleep_cycles = next_cycle;
             actions.push(CognitiveAction::ConsolidateSleep {
@@ -812,6 +849,24 @@ impl CognitiveEngine {
                 synapses_pruned: report.homeostasis.synapses_pruned,
                 mean_degree: report.homeostasis.mean_degree,
             });
+            if !report.quarantine.expired_ids.is_empty() {
+                for &exp_id in &report.quarantine.expired_ids {
+                    self.working_activations.remove(&exp_id);
+                    self.uncertain_encounters.remove(&exp_id);
+                    self.last_question_epoch.remove(&exp_id);
+                }
+                self.plasticity
+                    .purge_expired_concepts(&report.quarantine.expired_ids);
+            }
+            if !report.quarantine.expired_ids.is_empty()
+                || !report.quarantine.promoted_ids.is_empty()
+            {
+                actions.push(CognitiveAction::PruneQuarantine {
+                    expired_count: report.quarantine.expired_ids.len(),
+                    promoted_count: report.quarantine.promoted_ids.len(),
+                    remaining_quarantined: report.quarantine.remaining_quarantined,
+                });
+            }
             if !report.unified_concepts.is_empty() {
                 let old_working = std::mem::take(&mut self.working_activations);
                 for (cid, w) in old_working {
@@ -867,14 +922,28 @@ impl CognitiveEngine {
                 });
             }
 
-            let neuro_actions = self.rim_pool.sleep_neurogenesis_and_pruning(
+            self.retention_gate.ensure_initialized(
+                &self.model,
+                &self.policy,
+                &self.rim_pool,
+                &self.memory,
+                &self.config,
+                &self.device,
+            )?;
+
+            let prev_model = self.model.clone();
+            let prev_policy = self.policy.clone();
+            let prev_adapters = self.perceptual_adapters.clone();
+            let prev_rim_pool = self.rim_pool.clone();
+            let prev_rim_states = self.rim_states.clone();
+
+            let mut sleep_neural_actions = self.rim_pool.sleep_neurogenesis_and_pruning(
                 &self.memory,
                 &mut self.rim_states,
                 next_cycle,
                 self.epoch,
                 &self.device,
             )?;
-            actions.extend(neuro_actions);
 
             if let Some(neural_action) = self.plasticity.consolidate_sleep(
                 &mut self.model,
@@ -883,7 +952,7 @@ impl CognitiveEngine {
                 &self.memory,
                 &self.device,
             )? {
-                actions.push(neural_action);
+                sleep_neural_actions.push(neural_action);
             }
             let perc_actions = self.plasticity.consolidate_perceptual_adapters(
                 &mut self.perceptual_adapters,
@@ -892,8 +961,43 @@ impl CognitiveEngine {
             )?;
             if !perc_actions.is_empty() {
                 self.vram_index.sync_modified_rows(&mut self.memory);
-                actions.extend(perc_actions);
+                sleep_neural_actions.extend(perc_actions);
             }
+
+            if self.retention_gate.take_synthetic_drift_armed() {
+                self.policy.invert_precision_for_drift_test();
+            }
+
+            let mut ret_report = self.retention_gate.evaluate(
+                &self.model,
+                &self.policy,
+                &self.rim_pool,
+                &self.perceptual_adapters,
+                &self.memory,
+                &self.config,
+                &self.device,
+            )?;
+            if !ret_report.passed {
+                self.model = prev_model;
+                self.policy = prev_policy;
+                self.perceptual_adapters = prev_adapters;
+                self.rim_pool = prev_rim_pool;
+                self.rim_states = prev_rim_states;
+                self.retention_gate.record_rollback();
+                ret_report.rolled_back = true;
+            } else {
+                actions.extend(sleep_neural_actions);
+            }
+            actions.push(CognitiveAction::SleepRetentionCheck {
+                passed: ret_report.passed,
+                rolled_back: ret_report.rolled_back,
+                recall_retention: ret_report.recall_retention,
+                policy_agreement: ret_report.policy_agreement,
+                rim_agreement: ret_report.rim_agreement,
+                jepa_finite: ret_report.jepa_finite,
+                reason: ret_report.failure_reason.clone(),
+            });
+            self.last_retention_report = Some(ret_report);
         }
 
         // 6. Competitive RIM bank + burn Global Workspace on device with ONE packed upload and ONE readback.

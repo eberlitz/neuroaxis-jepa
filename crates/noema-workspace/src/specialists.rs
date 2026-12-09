@@ -1085,7 +1085,7 @@ impl SyntacticRelationalSpecialist {
                 Vec::new()
             };
 
-            if let Some(pred) = pred_opt {
+            if let Some(pred) = pred_opt.filter(|p| !noema_memory::is_noise_like_surface(&p.surface)) {
                 let assigned_id = if let Some(ec_id) = pred.emergent_category {
                     memory.induce_emergent_concept(
                         &pred.surface,

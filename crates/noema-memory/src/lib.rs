@@ -10,10 +10,13 @@
 //! 4. **Episodic Modern Hopfield Bank:** recent workspace snapshots queried via
 //!    temperature-scaled softmax attention.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{BufReader, BufWriter};
 use std::path::Path;
+
+pub mod journal;
+pub use journal::*;
 
 use noema_core::{
     CategoryId, ConceptId, ConceptNode, EmergentCategory, LanguageTag, ModalityId, PartOfSpeech,
@@ -119,6 +122,93 @@ fn default_min_unify_strength() -> f32 {
     0.90
 }
 
+/// Quarantine lifecycle metadata for transient `provisional` or `nameless` concepts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuarantineEntry {
+    pub created_epoch: u64,
+    pub last_seen_epoch: u64,
+    pub sightings: u32,
+    pub sleep_cycles_survived: u32,
+    pub stability_score: f32,
+    pub is_noise_like: bool,
+}
+
+/// Configuration controlling wakefulness noise filtering and offline sleep quarantine sweeps.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuarantineConfig {
+    pub enabled: bool,
+    pub promote_min_sightings: u32,
+    pub max_unpromoted_sleep_cycles: u32,
+    pub max_noise_sleep_cycles: u32,
+    pub max_quarantined_concepts: usize,
+}
+
+impl Default for QuarantineConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            promote_min_sightings: 3,
+            max_unpromoted_sleep_cycles: 4,
+            max_noise_sleep_cycles: 1,
+            max_quarantined_concepts: 2048,
+        }
+    }
+}
+
+/// Report emitted by [`AssociativeMemory::sweep_quarantine_in_sleep`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuarantineSweepReport {
+    pub expired_ids: Vec<ConceptId>,
+    pub promoted_ids: Vec<ConceptId>,
+    pub remaining_quarantined: usize,
+}
+
+/// Heuristic filter catching hex hashes, ID tokens, overlong/gibberish strings, and unexpanded
+/// contractions (e.g. `"whats"`, `"dont"`) so transient stream noise expires quickly in sleep.
+pub fn is_noise_like_surface(surface: &str) -> bool {
+    let clean = normalize_token(surface);
+    if clean.is_empty() {
+        return true;
+    }
+    const UNEXPANDED_CONTRACTIONS: &[&str] = &[
+        "whats", "dont", "cant", "wont", "didnt", "isnt", "arent", "wasnt", "werent", "hasnt",
+        "havent", "shouldnt", "wouldnt", "couldnt", "im", "ive", "youre", "theyre", "hes",
+        "shes", "thats", "theres",
+    ];
+    if UNEXPANDED_CONTRACTIONS.contains(&clean.as_str()) {
+        return true;
+    }
+    if clean.len() >= 28 {
+        return true;
+    }
+    let hex_digits = clean.bytes().filter(|b| b.is_ascii_hexdigit()).count();
+    let ascii_digits = clean.bytes().filter(|b| b.is_ascii_digit()).count();
+    let hex_letters = clean
+        .bytes()
+        .filter(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F'))
+        .count();
+    if clean.len() >= 6 && hex_digits == clean.len() && ascii_digits > 0 && hex_letters > 0 {
+        return true;
+    }
+    if ascii_digits > 0 && (ascii_digits * 100 / clean.len().max(1) >= 40 || clean.contains('_')) {
+        return true;
+    }
+    let mut run = 0usize;
+    let mut prev: Option<char> = None;
+    for ch in clean.chars() {
+        if prev == Some(ch) {
+            run += 1;
+            if run >= 5 {
+                return true;
+            }
+        } else {
+            prev = Some(ch);
+            run = 1;
+        }
+    }
+    false
+}
+
 /// Accumulated cross-modal co-activation / teaching evidence linking two concepts as the same referent.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct IdentityEvidence {
@@ -145,6 +235,8 @@ pub struct SleepConfig {
     pub min_unify_cooccurrences: u32,
     #[serde(default = "default_min_unify_strength")]
     pub min_unify_strength: f32,
+    #[serde(default)]
+    pub quarantine: QuarantineConfig,
 }
 
 impl Default for SleepConfig {
@@ -160,6 +252,7 @@ impl Default for SleepConfig {
             min_emergent_cohesion: default_min_emergent_cohesion(),
             min_unify_cooccurrences: default_min_unify_cooccurrences(),
             min_unify_strength: default_min_unify_strength(),
+            quarantine: QuarantineConfig::default(),
         }
     }
 }
@@ -172,6 +265,7 @@ pub struct SleepConsolidationReport {
     pub homeostasis: HomeostasisReport,
     pub materialized_categories: Vec<(CategoryId, String, ConceptId, usize)>,
     pub unified_concepts: Vec<(ConceptId, ConceptId, String, Vec<ModalityId>, f32)>,
+    pub quarantine: QuarantineSweepReport,
 }
 
 const MEMORY_SNAPSHOT_VERSION: u32 = 4;
@@ -265,6 +359,53 @@ struct AssociativeMemorySnapshot {
     identity_evidence: Vec<(ConceptId, ConceptId, IdentityEvidence)>,
     #[serde(default)]
     canonical_labels: Vec<(ConceptId, LanguageTag, String)>,
+    #[serde(default)]
+    quarantine: Vec<(ConceptId, QuarantineEntry)>,
+}
+
+#[derive(Debug, Clone)]
+struct MemoryChangeTracker {
+    dirty_concepts: HashSet<ConceptId>,
+    expired_concepts: Vec<ConceptId>,
+    dirty_lexemes: HashSet<(LanguageTag, String)>,
+    dirty_canonical_labels: HashSet<(ConceptId, LanguageTag)>,
+    dirty_modality_prototypes: HashSet<(ConceptId, ModalityId)>,
+    dirty_synapse_rows: HashSet<usize>,
+    dirty_merged: HashSet<ConceptId>,
+    relations_cursor: usize,
+    relations_override_needed: bool,
+    episodes_written: Vec<EpisodicTrace>,
+    episode_updates: HashMap<u64, (u32, bool)>,
+    saved_frames_written: Vec<SavedFrameContext>,
+    global_synapse_decay_factor: f32,
+    emergent_dirty: bool,
+    exceptions_dirty: bool,
+    dirty_quarantine: HashSet<ConceptId>,
+    needs_compaction: bool,
+}
+
+impl Default for MemoryChangeTracker {
+    fn default() -> Self {
+        Self {
+            dirty_concepts: HashSet::new(),
+            expired_concepts: Vec::new(),
+            dirty_lexemes: HashSet::new(),
+            dirty_canonical_labels: HashSet::new(),
+            dirty_modality_prototypes: HashSet::new(),
+            dirty_synapse_rows: HashSet::new(),
+            dirty_merged: HashSet::new(),
+            relations_cursor: 0,
+            relations_override_needed: false,
+            episodes_written: Vec::new(),
+            episode_updates: HashMap::new(),
+            saved_frames_written: Vec::new(),
+            global_synapse_decay_factor: 1.0,
+            emergent_dirty: false,
+            exceptions_dirty: false,
+            dirty_quarantine: HashSet::new(),
+            needs_compaction: false,
+        }
+    }
 }
 
 /// Dual-tier associative memory combining compact flat embeddings, Hebbian concept
@@ -294,6 +435,10 @@ pub struct AssociativeMemory {
     next_category_id: u32,
     saved_frames: VecDeque<SavedFrameContext>,
     dirty_embedding_rows: Vec<usize>,
+    quarantine: HashMap<ConceptId, QuarantineEntry>,
+    free_rows: Vec<usize>,
+    last_observed_epoch: u64,
+    change_tracker: MemoryChangeTracker,
 }
 
 impl AssociativeMemory {
@@ -324,7 +469,56 @@ impl AssociativeMemory {
             next_category_id: 1,
             saved_frames: VecDeque::new(),
             dirty_embedding_rows: Vec::new(),
+            quarantine: HashMap::new(),
+            free_rows: Vec::new(),
+            last_observed_epoch: 0,
+            change_tracker: MemoryChangeTracker::default(),
         }
+    }
+
+    /// Number of transient `provisional` / `nameless` concepts currently held in quarantine.
+    pub fn quarantined_count(&self) -> usize {
+        self.quarantine.len()
+    }
+
+    /// Returns `true` if `id` is currently tracked in quarantine.
+    pub fn is_quarantined(&self, id: ConceptId) -> bool {
+        self.quarantine.contains_key(&id)
+    }
+
+    /// Number of freed tombstone embedding rows available for immediate in-place reuse.
+    pub fn free_row_count(&self) -> usize {
+        self.free_rows.len()
+    }
+
+    /// Returns `true` when structural changes exceed delta budget and require base CBOR compaction.
+    pub fn needs_compaction(&self) -> bool {
+        self.change_tracker.needs_compaction
+    }
+
+    /// Updates sighting metadata for a quarantined concept so recurring valid concepts earn promotion.
+    pub fn touch_concept_sighting(&mut self, id: ConceptId, epoch: u64) {
+        self.last_observed_epoch = self.last_observed_epoch.max(epoch);
+        let cid = self.canonical_id(id);
+        if let Some(entry) = self.quarantine.get_mut(&cid) {
+            if epoch <= entry.last_seen_epoch {
+                return;
+            }
+            entry.last_seen_epoch = epoch;
+            entry.sightings = entry.sightings.saturating_add(1);
+            entry.stability_score = if entry.is_noise_like {
+                (entry.sightings as f32) * 0.25
+            } else {
+                entry.sightings as f32
+            };
+            self.change_tracker.dirty_quarantine.insert(cid);
+        }
+    }
+
+    /// Removes `id` from quarantine (marking it grounded).
+    pub fn promote_from_quarantine(&mut self, id: ConceptId) {
+        let cid = self.canonical_id(id);
+        self.quarantine.remove(&cid);
     }
 
     /// Embedding vector dimension.
@@ -562,6 +756,7 @@ impl AssociativeMemory {
 
         let id = ConceptId(self.next_id);
         self.next_id = self.next_id.saturating_add(1);
+        self.last_observed_epoch = self.last_observed_epoch.max(origin_epoch);
 
         let node = ConceptNode {
             id,
@@ -577,20 +772,53 @@ impl AssociativeMemory {
             nameless: false,
         };
 
-        let row = self.concept_order.len();
+        let norm_emb = l2_normalize(&embedding);
         self.concepts.insert(id, node);
-        self.concept_to_row.insert(id, row);
-        self.concept_order.push(id);
-        self.embedding_data.extend_from_slice(&l2_normalize(&embedding));
-        self.synapses.push(Vec::new());
+        if let Some(reused_row) = self.free_rows.pop() {
+            if let Some(slot) = self.concept_order.get_mut(reused_row) {
+                *slot = id;
+            }
+            self.concept_to_row.insert(id, reused_row);
+            if let (Some(start), Some(dim)) = (reused_row.checked_mul(self.dim), Some(self.dim)) {
+                if let Some(end) = start.checked_add(dim) {
+                    if let Some(dst) = self.embedding_data.get_mut(start..end) {
+                        dst.copy_from_slice(&norm_emb);
+                    }
+                }
+            }
+            if let Some(adj) = self.synapses.get_mut(reused_row) {
+                adj.clear();
+            }
+            if !self.dirty_embedding_rows.contains(&reused_row) {
+                self.dirty_embedding_rows.push(reused_row);
+            }
+            self.mark_synapse_row_dirty(reused_row);
+        } else {
+            let row = self.concept_order.len();
+            self.concept_to_row.insert(id, row);
+            self.concept_order.push(id);
+            self.embedding_data.extend_from_slice(&norm_emb);
+            self.synapses.push(Vec::new());
+        }
+        self.change_tracker.dirty_concepts.insert(id);
         if let Some(vis) = visual_prototype {
             let norm_vis = l2_normalize(&vis);
             self.visual_prototypes.insert(id, norm_vis.clone());
             self.modality_prototypes
                 .insert((id, ModalityId::vision()), norm_vis);
+            self.change_tracker
+                .dirty_modality_prototypes
+                .insert((id, ModalityId::vision()));
         }
 
         Ok(id)
+    }
+
+    fn mark_synapse_row_dirty(&mut self, row: usize) {
+        self.change_tracker.dirty_synapse_rows.insert(row);
+        if self.change_tracker.dirty_synapse_rows.len() > 4096 {
+            self.change_tracker.needs_compaction = true;
+        }
     }
 
     /// Registers an irregular morphological exception (`inflected -> base_lemma`) for `lang`.
@@ -599,6 +827,7 @@ impl AssociativeMemory {
         let base = normalize_token(base_lemma);
         if !inf.is_empty() && !base.is_empty() && inf != base {
             self.exceptions.insert((lang, inf), base);
+            self.change_tracker.exceptions_dirty = true;
         }
     }
 
@@ -764,8 +993,12 @@ impl AssociativeMemory {
             if let Some(node) = self.concepts.get_mut(&cid) {
                 node.has_visual_prototype = true;
             }
+            self.change_tracker.dirty_concepts.insert(cid);
         }
-        self.modality_prototypes.insert((cid, modality), norm);
+        self.modality_prototypes.insert((cid, modality.clone()), norm);
+        self.change_tracker
+            .dirty_modality_prototypes
+            .insert((cid, modality));
         Ok(())
     }
 
@@ -893,6 +1126,7 @@ impl AssociativeMemory {
                     self.set_concept_embedding(best_cid, updated_emb);
                 }
             }
+            self.touch_concept_sighting(best_cid, epoch);
             return Ok((best_cid, best_sim, false));
         }
 
@@ -914,6 +1148,19 @@ impl AssociativeMemory {
             node.nameless = true;
         }
         self.set_modality_prototype(new_id, modality, norm)?;
+        self.quarantine.insert(
+            new_id,
+            QuarantineEntry {
+                created_epoch: epoch,
+                last_seen_epoch: epoch,
+                sightings: 1,
+                sleep_cycles_survived: 0,
+                stability_score: 1.0,
+                is_noise_like: false,
+            },
+        );
+        self.change_tracker.dirty_concepts.insert(new_id);
+        self.change_tracker.dirty_quarantine.insert(new_id);
         for &(nbr, act) in active_neighbors {
             if act > 0.15 {
                 self.add_synapse(new_id, nbr, (0.35 * act).clamp(0.15, 0.70));
@@ -941,7 +1188,8 @@ impl AssociativeMemory {
         let cid = self.canonical_id(id);
         let normalized = normalize_token(label);
         if !normalized.is_empty() && self.concepts.contains_key(&cid) {
-            self.canonical_labels.insert((cid, lang), normalized);
+            self.canonical_labels.insert((cid, lang.clone()), normalized);
+            self.change_tracker.dirty_canonical_labels.insert((cid, lang));
         }
     }
 
@@ -1013,6 +1261,10 @@ impl AssociativeMemory {
         if let Some(node) = self.concepts.get_mut(&concept) {
             node.nameless = false;
         }
+        self.change_tracker.dirty_concepts.insert(concept);
+        self.change_tracker
+            .dirty_lexemes
+            .insert((lang.clone(), normalized.clone()));
 
         let entries = self.lexicon.entry((lang.clone(), normalized.clone())).or_default();
         let new_conf = if let Some(existing) = entries.iter_mut().find(|(cid, _)| *cid == concept) {
@@ -1060,6 +1312,8 @@ impl AssociativeMemory {
         let clamped = weight.clamp(0.0, 1.0);
         self.upsert_directed_synapse(row_a, b, clamped);
         self.upsert_directed_synapse(row_b, a, clamped);
+        self.mark_synapse_row_dirty(row_a);
+        self.mark_synapse_row_dirty(row_b);
     }
 
     /// Returns the synaptic weight between `a` and `b`.
@@ -1156,7 +1410,8 @@ impl AssociativeMemory {
         let mut clean_mods = modalities;
         clean_mods.sort();
         clean_mods.dedup();
-        self.episodes.push_back(EpisodicTrace {
+        self.last_observed_epoch = self.last_observed_epoch.max(epoch);
+        let ep = EpisodicTrace {
             context_vec: normalized,
             active_concepts,
             prediction_surprise: clean_surprise,
@@ -1164,7 +1419,12 @@ impl AssociativeMemory {
             replay_count: 0,
             consolidated: false,
             modalities: clean_mods,
-        });
+        };
+        if self.change_tracker.episodes_written.len() >= self.max_episodes {
+            self.change_tracker.episodes_written.remove(0);
+        }
+        self.change_tracker.episodes_written.push(ep.clone());
+        self.episodes.push_back(ep);
     }
 
     /// Modern Hopfield retrieval over stored episodic context vectors:
@@ -1318,8 +1578,13 @@ impl AssociativeMemory {
         } else {
             1.0
         };
+        if (decay_factor - 1.0).abs() > f32::EPSILON {
+            self.change_tracker.global_synapse_decay_factor *= decay_factor;
+        }
 
-        for adj in &mut self.synapses {
+        let mut modified_rows = Vec::new();
+        for (row_idx, adj) in self.synapses.iter_mut().enumerate() {
+            let mut row_changed = false;
             if (decay_factor - 1.0).abs() > f32::EPSILON {
                 for (_, w) in adj.iter_mut() {
                     *w *= decay_factor;
@@ -1333,14 +1598,25 @@ impl AssociativeMemory {
                     *w *= scale;
                 }
                 concepts_scaled += 1;
+                row_changed = true;
             }
 
+            let before_len = adj.len();
             adj.retain(|(_, w)| w.is_finite() && *w >= cfg.prune_threshold);
+            if adj.len() != before_len {
+                row_changed = true;
+            }
             for (_, w) in adj.iter_mut() {
                 *w = w.clamp(0.0, 1.0);
             }
             adj.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            adj.truncate(cfg.max_degree_per_concept);
+            if adj.len() > cfg.max_degree_per_concept {
+                adj.truncate(cfg.max_degree_per_concept);
+                row_changed = true;
+            }
+            if row_changed {
+                modified_rows.push(row_idx);
+            }
         }
 
         // Enforce strict symmetry: keep (u, v) only when both u and v retained the link,
@@ -1370,11 +1646,24 @@ impl AssociativeMemory {
                         if let Some(sv) = symmetric.get_mut(row_v) {
                             sv.push((cid_u, avg));
                         }
+                        if (w_uv - w_vu).abs() > 1e-4 {
+                            modified_rows.push(row_u);
+                            modified_rows.push(row_v);
+                        }
+                    } else {
+                        modified_rows.push(row_u);
+                        modified_rows.push(row_v);
                     }
+                } else {
+                    modified_rows.push(row_u);
+                    modified_rows.push(row_v);
                 }
             }
         }
         self.synapses = symmetric;
+        for row_idx in modified_rows {
+            self.mark_synapse_row_dirty(row_idx);
+        }
 
         let total_synapses_after = self.total_synapse_count();
         HomeostasisReport {
@@ -1435,6 +1724,20 @@ impl AssociativeMemory {
         episode_semantic_bridges: &[(usize, Vec<(ConceptId, f32)>)],
         sleep_cycle: u64,
     ) -> SleepConsolidationReport {
+        let ep = self.last_observed_epoch;
+        self.consolidate_sleep_at_cycle_and_epoch(cfg, episode_semantic_bridges, sleep_cycle, ep)
+    }
+
+    /// Performs one offline sleep consolidation cycle tagged with both `sleep_cycle` and `current_epoch`.
+    pub fn consolidate_sleep_at_cycle_and_epoch(
+        &mut self,
+        cfg: &SleepConfig,
+        episode_semantic_bridges: &[(usize, Vec<(ConceptId, f32)>)],
+        sleep_cycle: u64,
+        current_epoch: u64,
+    ) -> SleepConsolidationReport {
+        let effective_epoch = current_epoch.max(self.last_observed_epoch);
+        self.last_observed_epoch = effective_epoch;
         if cfg.homeostasis.global_decay > 0.0 {
             let decay_factor = (1.0 - cfg.homeostasis.global_decay).clamp(0.0, 1.0);
             for adj in &mut self.synapses {
@@ -1442,6 +1745,7 @@ impl AssociativeMemory {
                     *w *= decay_factor;
                 }
             }
+            self.change_tracker.global_synapse_decay_factor *= decay_factor;
         }
 
         let mut replayed_episodes = 0usize;
@@ -1483,18 +1787,23 @@ impl AssociativeMemory {
             if let Some(ep) = self.episodes.get_mut(*ep_idx) {
                 ep.replay_count = ep.replay_count.saturating_add(1);
                 ep.consolidated = true;
+                self.change_tracker
+                    .episode_updates
+                    .insert(ep.origin_epoch, (ep.replay_count, ep.consolidated));
             }
         }
 
         let homeostasis = self.apply_homeostasis(&cfg.homeostasis, false);
         let materialized_categories = self.discover_emergent_categories(cfg, sleep_cycle);
         let unified_concepts = self.unify_concepts_in_sleep(cfg);
+        let quarantine = self.sweep_quarantine_in_sleep(&cfg.quarantine, effective_epoch);
         SleepConsolidationReport {
             replayed_episodes,
             synapses_strengthened,
             homeostasis,
             materialized_categories,
             unified_concepts,
+            quarantine,
         }
     }
 
@@ -1666,8 +1975,14 @@ impl AssociativeMemory {
                 .collect();
             for (m, _) in &abs_mods {
                 self.modality_prototypes.remove(&(absorbed, m.clone()));
+                self.change_tracker
+                    .dirty_modality_prototypes
+                    .insert((absorbed, m.clone()));
             }
             if let Some(vis) = self.visual_prototypes.remove(&absorbed) {
+                self.change_tracker
+                    .dirty_modality_prototypes
+                    .insert((absorbed, ModalityId::vision()));
                 if !abs_mods.iter().any(|(m, _)| *m == ModalityId::vision()) {
                     let existing = self.visual_prototypes.get(&keep).cloned();
                     let next_vis = match existing {
@@ -1677,6 +1992,9 @@ impl AssociativeMemory {
                     self.visual_prototypes.insert(keep, next_vis.clone());
                     self.modality_prototypes
                         .insert((keep, ModalityId::vision()), next_vis);
+                    self.change_tracker
+                        .dirty_modality_prototypes
+                        .insert((keep, ModalityId::vision()));
                 }
             }
             for (m, proto) in abs_mods {
@@ -1688,7 +2006,10 @@ impl AssociativeMemory {
                 if m == ModalityId::vision() {
                     self.visual_prototypes.insert(keep, next_p.clone());
                 }
-                self.modality_prototypes.insert((keep, m), next_p);
+                self.modality_prototypes.insert((keep, m.clone()), next_p);
+                self.change_tracker
+                    .dirty_modality_prototypes
+                    .insert((keep, m));
             }
 
             // 2. Migrate lexemes & reverse_lexicon entries cleanly (skipping scan when absorbed is nameless).
@@ -1709,6 +2030,9 @@ impl AssociativeMemory {
             for (lang, entries) in abs_langs {
                 self.reverse_lexicon.remove(&(absorbed, lang.clone()));
                 for (surf, conf) in entries {
+                    self.change_tracker
+                        .dirty_lexemes
+                        .insert((lang.clone(), surf.clone()));
                     if let Some(lex_hits) = self.lexicon.get_mut(&(lang.clone(), surf.clone())) {
                         for item in lex_hits.iter_mut() {
                             if item.0 == absorbed {
@@ -1748,7 +2072,11 @@ impl AssociativeMemory {
                 .collect();
             for (lang, lbl) in abs_canon {
                 self.canonical_labels.remove(&(absorbed, lang.clone()));
-                self.canonical_labels.entry((keep, lang)).or_insert(lbl);
+                self.canonical_labels.entry((keep, lang.clone())).or_insert(lbl);
+                self.change_tracker
+                    .dirty_canonical_labels
+                    .insert((absorbed, lang.clone()));
+                self.change_tracker.dirty_canonical_labels.insert((keep, lang));
             }
 
             // 3. Blend keep embedding & zero absorbed embedding row in place for VRAM consistency.
@@ -1793,16 +2121,19 @@ impl AssociativeMemory {
                         if let Some(nbr_adj) = self.synapses.get_mut(nbr_row) {
                             nbr_adj.retain(|(c, _)| *c != absorbed);
                         }
+                        self.mark_synapse_row_dirty(nbr_row);
                     }
                 }
                 if let Some(&keep_row) = self.concept_to_row.get(&keep) {
                     if let Some(keep_adj) = self.synapses.get_mut(keep_row) {
                         keep_adj.retain(|(c, _)| *c != absorbed);
                     }
+                    self.mark_synapse_row_dirty(keep_row);
                 }
                 if let Some(adj) = self.synapses.get_mut(abs_row) {
                     adj.clear();
                 }
+                self.mark_synapse_row_dirty(abs_row);
             }
 
             // 6. Remap relations, emergent categories, episodes, and saved frames.
@@ -1839,8 +2170,14 @@ impl AssociativeMemory {
                 }
             }
 
-            // 7. Record canonical merge alias & remap remaining identity_evidence entries.
+            // 7. Record canonical merge alias, graduate from quarantine & remap identity_evidence.
             self.merged_into.insert(absorbed, keep);
+            self.quarantine.remove(&absorbed);
+            self.quarantine.remove(&keep);
+            self.change_tracker.dirty_merged.insert(absorbed);
+            self.change_tracker.dirty_concepts.insert(keep);
+            self.change_tracker.relations_override_needed = true;
+            self.change_tracker.emergent_dirty = true;
             let old_ev = std::mem::take(&mut self.identity_evidence);
             for ((x, y), e) in old_ev {
                 let cx = self.canonical_id(x);
@@ -1899,6 +2236,9 @@ impl AssociativeMemory {
                     node.emergent_category = Some(ec_id);
                     node.provisional = false;
                 }
+                self.quarantine.remove(&mid);
+                self.change_tracker.dirty_concepts.insert(mid);
+                self.change_tracker.emergent_dirty = true;
                 self.emergent_categories[ec_idx].members.push(mid);
             }
             let members_snapshot = self.emergent_categories[ec_idx].members.clone();
@@ -2008,7 +2348,10 @@ impl AssociativeMemory {
                     node.emergent_category = Some(cat_id);
                     node.provisional = false;
                 }
+                self.quarantine.remove(mid);
+                self.change_tracker.dirty_concepts.insert(*mid);
             }
+            self.change_tracker.emergent_dirty = true;
 
             let member_ids: Vec<ConceptId> = member_vecs.iter().map(|(mid, _)| *mid).collect();
             let member_count = member_ids.len();
@@ -2170,10 +2513,21 @@ impl AssociativeMemory {
         }
         self.saved_frames.push_back(SavedFrameContext {
             concept_id,
-            lang,
-            features,
+            lang: lang.clone(),
+            features: features.clone(),
             origin_epoch: epoch,
         });
+        if self.change_tracker.saved_frames_written.len() >= MAX_SAVED_FRAMES {
+            self.change_tracker.saved_frames_written.remove(0);
+        }
+        self.change_tracker
+            .saved_frames_written
+            .push(SavedFrameContext {
+                concept_id,
+                lang,
+                features,
+                origin_epoch: epoch,
+            });
     }
 
     /// Retrieves captured frame contexts matching any concept in `members`.
@@ -2251,6 +2605,7 @@ impl AssociativeMemory {
             if !self.dirty_embedding_rows.contains(&row) {
                 self.dirty_embedding_rows.push(row);
             }
+            self.change_tracker.dirty_concepts.insert(cid);
             true
         } else {
             false
@@ -2267,9 +2622,11 @@ impl AssociativeMemory {
         active_neighbors: &[(ConceptId, f32)],
         epoch: u64,
     ) -> Result<ConceptId, MemoryError> {
+        self.last_observed_epoch = self.last_observed_epoch.max(epoch);
         let normalized = normalize_token(surface);
         if let Some(existing) = self.lexicon.get(&(lang.clone(), normalized.clone())) {
             if let Some(&(cid, _)) = existing.first() {
+                self.touch_concept_sighting(cid, epoch);
                 return Ok(cid);
             }
         }
@@ -2317,6 +2674,20 @@ impl AssociativeMemory {
         if let Some(node) = self.concepts.get_mut(&id) {
             node.provisional = true;
         }
+        let noise_like = is_noise_like_surface(&normalized);
+        self.quarantine.insert(
+            id,
+            QuarantineEntry {
+                created_epoch: epoch,
+                last_seen_epoch: epoch,
+                sightings: 1,
+                sleep_cycles_survived: 0,
+                stability_score: if noise_like { 0.25 } else { 1.0 },
+                is_noise_like: noise_like,
+            },
+        );
+        self.change_tracker.dirty_concepts.insert(id);
+        self.change_tracker.dirty_quarantine.insert(id);
         self.bind_lexeme_hebbian(&normalized, lang, id, 0.78);
 
         for &(neighbor, act) in active_neighbors {
@@ -2463,6 +2834,7 @@ impl AssociativeMemory {
         {
             existing.weight = existing.weight.max(0.85);
             existing.origin_epoch = epoch;
+            self.change_tracker.relations_override_needed = true;
         } else {
             self.relations.push(ConceptRelation {
                 subject,
@@ -2472,6 +2844,8 @@ impl AssociativeMemory {
                 origin_epoch: epoch,
             });
         }
+        self.quarantine.remove(&subject);
+        self.change_tracker.dirty_concepts.insert(subject);
 
         let syn_w = self.synapse_weight(subject, target).max(0.72);
         self.add_synapse(subject, target, syn_w);
@@ -2532,6 +2906,7 @@ impl AssociativeMemory {
                 node.provisional = false;
                 if !self.emergent_categories[ec_pos].members.contains(&subject) {
                     self.emergent_categories[ec_pos].members.push(subject);
+                    self.change_tracker.emergent_dirty = true;
                 }
             }
         }
@@ -2621,6 +2996,9 @@ impl AssociativeMemory {
         let hits = self.resolve_lexeme_with_hint(source_lang, source_word, pos_hint);
         let &(cid, _) = hits.first()?;
         let conf = self.bind_lexeme_hebbian(target_word, target_lang.clone(), cid, 0.95);
+        if conf > 0.0 {
+            self.promote_from_quarantine(cid);
+        }
         (conf > 0.0).then_some(cid)
     }
 
@@ -2698,6 +3076,13 @@ impl AssociativeMemory {
             .collect();
         canonical_labels.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
+        let mut quarantine: Vec<(ConceptId, QuarantineEntry)> = self
+            .quarantine
+            .iter()
+            .map(|(&cid, e)| (cid, e.clone()))
+            .collect();
+        quarantine.sort_by_key(|a| a.0);
+
         let snap = AssociativeMemorySnapshot {
             format_version: MEMORY_SNAPSHOT_VERSION,
             dim: self.dim,
@@ -2721,6 +3106,7 @@ impl AssociativeMemory {
             merged_into,
             identity_evidence,
             canonical_labels,
+            quarantine,
         };
 
         let tmp_path = path.with_extension("cbor.part");
@@ -2791,9 +3177,17 @@ impl AssociativeMemory {
         for node in snap.concepts {
             concepts.insert(node.id, node);
         }
-        let mut concept_to_row = HashMap::with_capacity(snap.concept_order.len());
-        for (row, &cid) in snap.concept_order.iter().enumerate() {
-            concept_to_row.insert(cid, row);
+        let merged_into: HashMap<ConceptId, ConceptId> = snap.merged_into.into_iter().collect();
+        let mut concept_order = snap.concept_order;
+        let mut concept_to_row = HashMap::with_capacity(concept_order.len());
+        let mut free_rows = Vec::new();
+        for (row, cid) in concept_order.iter_mut().enumerate() {
+            if concepts.contains_key(cid) || merged_into.contains_key(cid) {
+                concept_to_row.insert(*cid, row);
+            } else {
+                *cid = ConceptId(0);
+                free_rows.push(row);
+            }
         }
         let visual_prototypes: HashMap<ConceptId, Vec<f32>> =
             snap.visual_prototypes.into_iter().collect();
@@ -2807,7 +3201,6 @@ impl AssociativeMemory {
                 .entry((cid, ModalityId::vision()))
                 .or_insert_with(|| vis.clone());
         }
-        let merged_into: HashMap<ConceptId, ConceptId> = snap.merged_into.into_iter().collect();
         let identity_evidence: HashMap<(ConceptId, ConceptId), IdentityEvidence> = snap
             .identity_evidence
             .into_iter()
@@ -2854,13 +3247,19 @@ impl AssociativeMemory {
                 canonical_labels.insert((cid, lang), lbl);
             }
         }
+        let quarantine: HashMap<ConceptId, QuarantineEntry> = snap
+            .quarantine
+            .into_iter()
+            .filter(|(cid, _)| concepts.contains_key(cid))
+            .collect();
+        let relations_len = snap.relations.len();
 
-        Ok(Self {
+        let mut mem = Self {
             dim: snap.dim,
             next_id: snap.next_id.max(1),
             concepts,
             embedding_data,
-            concept_order: snap.concept_order,
+            concept_order,
             concept_to_row,
             visual_prototypes,
             modality_prototypes,
@@ -2879,7 +3278,537 @@ impl AssociativeMemory {
             next_category_id,
             saved_frames: snap.saved_frames.into_iter().collect(),
             dirty_embedding_rows: Vec::new(),
-        })
+            quarantine,
+            free_rows,
+            last_observed_epoch: 0,
+            change_tracker: MemoryChangeTracker::default(),
+        };
+        mem.change_tracker.relations_cursor = relations_len;
+        Ok(mem)
+    }
+
+    fn expire_quarantined_concept(&mut self, cid: ConceptId) {
+        self.quarantine.remove(&cid);
+        self.concepts.remove(&cid);
+
+        let rev_keys: Vec<LanguageTag> = self
+            .reverse_lexicon
+            .keys()
+            .filter(|(c, _)| *c == cid)
+            .map(|(_, l)| l.clone())
+            .collect();
+        for lang in rev_keys {
+            if let Some(entries) = self.reverse_lexicon.remove(&(cid, lang.clone())) {
+                for (surf, _) in entries {
+                    self.change_tracker
+                        .dirty_lexemes
+                        .insert((lang.clone(), surf.clone()));
+                    if let Some(hits) = self.lexicon.get_mut(&(lang.clone(), surf.clone())) {
+                        hits.retain(|(c, _)| *c != cid);
+                        if hits.is_empty() {
+                            self.lexicon.remove(&(lang.clone(), surf));
+                        }
+                    }
+                }
+            }
+        }
+
+        let canon_keys: Vec<LanguageTag> = self
+            .canonical_labels
+            .keys()
+            .filter(|(c, _)| *c == cid)
+            .map(|(_, l)| l.clone())
+            .collect();
+        for lang in canon_keys {
+            self.canonical_labels.remove(&(cid, lang.clone()));
+            self.change_tracker
+                .dirty_canonical_labels
+                .insert((cid, lang));
+        }
+
+        if self.visual_prototypes.remove(&cid).is_some() {
+            self.change_tracker
+                .dirty_modality_prototypes
+                .insert((cid, ModalityId::vision()));
+        }
+        let mod_keys: Vec<ModalityId> = self
+            .modality_prototypes
+            .keys()
+            .filter(|(c, _)| *c == cid)
+            .map(|(_, m)| m.clone())
+            .collect();
+        for m in mod_keys {
+            self.modality_prototypes.remove(&(cid, m.clone()));
+            self.change_tracker.dirty_modality_prototypes.insert((cid, m));
+        }
+
+        self.identity_evidence.retain(|&(a, b), _| a != cid && b != cid);
+        let rel_before = self.relations.len();
+        self.relations.retain(|r| r.subject != cid && r.target != cid);
+        if self.relations.len() != rel_before {
+            self.change_tracker.relations_override_needed = true;
+        }
+        self.saved_frames.retain(|sf| sf.concept_id != cid);
+
+        self.zero_embedding_row(cid);
+        if let Some(row) = self.concept_to_row.remove(&cid) {
+            if let Some(edges) = self.synapses.get(row).cloned() {
+                for (nbr, _) in edges {
+                    if let Some(&nbr_row) = self.concept_to_row.get(&nbr) {
+                        if let Some(nbr_adj) = self.synapses.get_mut(nbr_row) {
+                            nbr_adj.retain(|(c, _)| *c != cid);
+                        }
+                        self.mark_synapse_row_dirty(nbr_row);
+                    }
+                }
+            }
+            if let Some(adj) = self.synapses.get_mut(row) {
+                adj.clear();
+            }
+            if let Some(slot) = self.concept_order.get_mut(row) {
+                *slot = ConceptId(0);
+            }
+            if !self.free_rows.contains(&row) {
+                self.free_rows.push(row);
+            }
+        }
+        self.change_tracker.dirty_concepts.remove(&cid);
+        self.change_tracker.dirty_quarantine.remove(&cid);
+        self.change_tracker.expired_concepts.push(cid);
+    }
+
+    /// Sweeps transient `provisional` and `nameless` concepts during sleep: graduates
+    /// well-grounded/recurring concepts and expires one-off noise tokens, returning their
+    /// physical VRAM rows to `free_rows` for reuse.
+    pub fn sweep_quarantine_in_sleep(
+        &mut self,
+        cfg: &QuarantineConfig,
+        current_epoch: u64,
+    ) -> QuarantineSweepReport {
+        if !cfg.enabled {
+            return QuarantineSweepReport {
+                expired_ids: Vec::new(),
+                promoted_ids: Vec::new(),
+                remaining_quarantined: self.quarantine.len(),
+            };
+        }
+
+        // Prune very stale non-explicit identity evidence buffers cleanly.
+        self.identity_evidence.retain(|_, ev| {
+            ev.explicit_links > 0 || current_epoch.saturating_sub(ev.last_epoch) <= 10_000
+        });
+
+        let mut promoted_ids = Vec::new();
+        let mut expired_ids = Vec::new();
+        let mut candidates: Vec<(ConceptId, QuarantineEntry)> =
+            self.quarantine.iter().map(|(&c, e)| (c, e.clone())).collect();
+        candidates.sort_by_key(|(c, _)| *c);
+
+        for (cid, mut entry) in candidates {
+            let canon = self.canonical_id(cid);
+            if canon != cid || !self.concepts.contains_key(&cid) {
+                self.quarantine.remove(&cid);
+                continue;
+            }
+            let (is_provisional, is_nameless) = self
+                .concepts
+                .get(&cid)
+                .map(|n| (n.provisional, n.nameless))
+                .unwrap_or((false, false));
+
+            if !is_provisional && !is_nameless {
+                self.quarantine.remove(&cid);
+                promoted_ids.push(cid);
+                continue;
+            }
+
+            let has_identity_backing = self.identity_evidence.iter().any(|(&(a, b), ev)| {
+                (a == cid || b == cid) && (ev.explicit_links >= 1 || ev.co_occurrences >= 2)
+            });
+            let max_synapse_w = self
+                .concept_to_row
+                .get(&cid)
+                .and_then(|&row| self.synapses.get(row))
+                .map(|adj| adj.iter().map(|&(_, w)| w).fold(0.0f32, f32::max))
+                .unwrap_or(0.0);
+
+            if has_identity_backing
+                || (!entry.is_noise_like
+                    && entry.sightings >= cfg.promote_min_sightings.max(1)
+                    && max_synapse_w >= 0.35)
+            {
+                if let Some(node) = self.concepts.get_mut(&cid) {
+                    node.provisional = false;
+                }
+                self.change_tracker.dirty_concepts.insert(cid);
+                self.quarantine.remove(&cid);
+                promoted_ids.push(cid);
+                continue;
+            }
+
+            entry.sleep_cycles_survived = entry.sleep_cycles_survived.saturating_add(1);
+            let should_expire = if entry.is_noise_like {
+                entry.sleep_cycles_survived >= cfg.max_noise_sleep_cycles.max(1)
+            } else {
+                entry.sightings < cfg.promote_min_sightings.max(1)
+                    && entry.sleep_cycles_survived >= cfg.max_unpromoted_sleep_cycles.max(1)
+            };
+            if should_expire {
+                expired_ids.push(cid);
+            } else {
+                self.quarantine.insert(cid, entry);
+                self.change_tracker.dirty_quarantine.insert(cid);
+            }
+        }
+
+        for &cid in &expired_ids {
+            self.expire_quarantined_concept(cid);
+        }
+
+        if cfg.max_quarantined_concepts > 0 && self.quarantine.len() > cfg.max_quarantined_concepts {
+            let overflow = self.quarantine.len() - cfg.max_quarantined_concepts;
+            let mut ranked: Vec<(ConceptId, f32, u64)> = self
+                .quarantine
+                .iter()
+                .map(|(&cid, e)| (cid, e.stability_score, e.last_seen_epoch))
+                .collect();
+            ranked.sort_by(|a, b| {
+                a.1.total_cmp(&b.1)
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            for (cid, _, _) in ranked.into_iter().take(overflow) {
+                self.expire_quarantined_concept(cid);
+                expired_ids.push(cid);
+            }
+        }
+
+        QuarantineSweepReport {
+            expired_ids,
+            promoted_ids,
+            remaining_quarantined: self.quarantine.len(),
+        }
+    }
+
+    /// Resets incremental WAL change tracking markers right after a full checkpoint or delta flush.
+    pub fn reset_change_tracker(&mut self) {
+        self.change_tracker = MemoryChangeTracker {
+            relations_cursor: self.relations.len(),
+            ..Default::default()
+        };
+    }
+
+    /// Extracts all state mutations accrued since the previous checkpoint into a portable WAL frame.
+    pub fn extract_delta_since_checkpoint(&mut self, seq: u64, epoch: u64) -> MemoryDeltaFrame {
+        let mut dirty_concepts: Vec<ConceptId> =
+            self.change_tracker.dirty_concepts.iter().copied().collect();
+        dirty_concepts.sort();
+        let mut upserted_concepts = Vec::new();
+        for cid in dirty_concepts {
+            if let (Some(node), Some(emb)) =
+                (self.concepts.get(&cid), self.concept_embedding(cid))
+            {
+                upserted_concepts.push((node.clone(), emb.to_vec()));
+            }
+        }
+
+        let mut new_merged_into: Vec<(ConceptId, ConceptId)> = self
+            .change_tracker
+            .dirty_merged
+            .iter()
+            .filter_map(|abs| self.merged_into.get(abs).map(|&keep| (*abs, keep)))
+            .collect();
+        new_merged_into.sort();
+
+        let mut upserted_lexemes = Vec::new();
+        for (lang, surf) in &self.change_tracker.dirty_lexemes {
+            let hits = self
+                .lexicon
+                .get(&(lang.clone(), surf.clone()))
+                .cloned()
+                .unwrap_or_default();
+            upserted_lexemes.push((lang.clone(), surf.clone(), hits));
+        }
+        upserted_lexemes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut upserted_canonical_labels = Vec::new();
+        for (cid, lang) in &self.change_tracker.dirty_canonical_labels {
+            let lbl = self.canonical_labels.get(&(*cid, lang.clone())).cloned();
+            upserted_canonical_labels.push((*cid, lang.clone(), lbl));
+        }
+        upserted_canonical_labels.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut upserted_modality_prototypes = Vec::new();
+        for (cid, m) in &self.change_tracker.dirty_modality_prototypes {
+            let proto = self.modality_prototypes.get(&(*cid, m.clone())).cloned();
+            upserted_modality_prototypes.push((*cid, m.clone(), proto));
+        }
+        upserted_modality_prototypes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut updated_synapse_rows = Vec::new();
+        let mut rows: Vec<usize> = self
+            .change_tracker
+            .dirty_synapse_rows
+            .iter()
+            .copied()
+            .collect();
+        rows.sort_unstable();
+        for row in rows {
+            if let (Some(&cid), Some(adj)) =
+                (self.concept_order.get(row), self.synapses.get(row))
+            {
+                if cid.0 != 0 && self.concepts.contains_key(&cid) {
+                    updated_synapse_rows.push((cid, adj.clone()));
+                }
+            }
+        }
+
+        let (relations_override, appended_relations) = if self.change_tracker.relations_override_needed {
+            (Some(self.relations.clone()), Vec::new())
+        } else {
+            let start = self.change_tracker.relations_cursor.min(self.relations.len());
+            (None, self.relations[start..].to_vec())
+        };
+
+        let mut episode_updates: Vec<(u64, u32, bool)> = self
+            .change_tracker
+            .episode_updates
+            .iter()
+            .map(|(&ep_epoch, &(rc, cons))| (ep_epoch, rc, cons))
+            .collect();
+        episode_updates.sort_by_key(|a| a.0);
+
+        let emergent_categories_override = self
+            .change_tracker
+            .emergent_dirty
+            .then(|| self.emergent_categories.clone());
+
+        let mut upserted_quarantine = Vec::new();
+        for &cid in &self.change_tracker.dirty_quarantine {
+            if let Some(entry) = self.quarantine.get(&cid) {
+                upserted_quarantine.push((cid, entry.clone()));
+            }
+        }
+        upserted_quarantine.sort_by_key(|a| a.0);
+
+        let exceptions_override = if self.change_tracker.exceptions_dirty {
+            let mut ex: Vec<(LanguageTag, String, String)> = self
+                .exceptions
+                .iter()
+                .map(|((l, inf), base)| (l.clone(), inf.clone(), base.clone()))
+                .collect();
+            ex.sort();
+            Some(ex)
+        } else {
+            None
+        };
+
+        MemoryDeltaFrame {
+            seq,
+            epoch,
+            next_id: self.next_id,
+            next_category_id: self.next_category_id,
+            global_synapse_decay_factor: self.change_tracker.global_synapse_decay_factor,
+            upserted_concepts,
+            expired_concept_ids: self.change_tracker.expired_concepts.clone(),
+            new_merged_into,
+            upserted_lexemes,
+            upserted_canonical_labels,
+            upserted_modality_prototypes,
+            updated_synapse_rows,
+            appended_relations,
+            relations_override,
+            appended_episodes: self.change_tracker.episodes_written.clone(),
+            episode_updates,
+            emergent_categories_override,
+            upserted_quarantine,
+            appended_saved_frames: self.change_tracker.saved_frames_written.clone(),
+            exceptions_override,
+        }
+    }
+
+    /// Replays a persisted [`MemoryDeltaFrame`] onto `self`, restoring exact concept, graph,
+    /// quarantine, and episodic state.
+    pub fn apply_delta_frame(&mut self, frame: &MemoryDeltaFrame) -> Result<(), MemoryError> {
+        self.next_id = self.next_id.max(frame.next_id);
+        self.next_category_id = self.next_category_id.max(frame.next_category_id);
+
+        if (frame.global_synapse_decay_factor - 1.0).abs() > 1e-6 {
+            let df = frame.global_synapse_decay_factor.clamp(0.0, 1.0);
+            for adj in &mut self.synapses {
+                for (_, w) in adj.iter_mut() {
+                    *w *= df;
+                }
+            }
+        }
+
+        for &(abs, keep) in &frame.new_merged_into {
+            self.merged_into.insert(abs, keep);
+            self.quarantine.remove(&abs);
+            self.quarantine.remove(&keep);
+            self.zero_embedding_row(abs);
+            self.concepts.remove(&abs);
+            let rev_langs: Vec<LanguageTag> = self
+                .reverse_lexicon
+                .keys()
+                .filter(|(c, _)| *c == abs)
+                .map(|(_, l)| l.clone())
+                .collect();
+            for lang in rev_langs {
+                self.reverse_lexicon.remove(&(abs, lang));
+            }
+            if let Some(&abs_row) = self.concept_to_row.get(&abs) {
+                if let Some(adj) = self.synapses.get_mut(abs_row) {
+                    adj.clear();
+                }
+            }
+        }
+
+        for &exp_id in &frame.expired_concept_ids {
+            self.expire_quarantined_concept(exp_id);
+        }
+
+        for (node, emb) in &frame.upserted_concepts {
+            if emb.len() != self.dim {
+                return Err(MemoryError::DimensionMismatch {
+                    expected: self.dim,
+                    actual: emb.len(),
+                });
+            }
+            let cid = node.id;
+            let norm = l2_normalize(emb);
+            self.concepts.insert(cid, node.clone());
+            if let Some(&_row) = self.concept_to_row.get(&cid) {
+                self.set_concept_embedding(cid, norm);
+            } else if let Some(reused_row) = self.free_rows.pop() {
+                if let Some(slot) = self.concept_order.get_mut(reused_row) {
+                    *slot = cid;
+                }
+                self.concept_to_row.insert(cid, reused_row);
+                if let Some(start) = reused_row.checked_mul(self.dim) {
+                    if let Some(end) = start.checked_add(self.dim) {
+                        if let Some(dst) = self.embedding_data.get_mut(start..end) {
+                            dst.copy_from_slice(&norm);
+                        }
+                    }
+                }
+                if let Some(adj) = self.synapses.get_mut(reused_row) {
+                    adj.clear();
+                }
+            } else {
+                let row = self.concept_order.len();
+                self.concept_to_row.insert(cid, row);
+                self.concept_order.push(cid);
+                self.embedding_data.extend_from_slice(&norm);
+                self.synapses.push(Vec::new());
+            }
+        }
+
+        for (lang, surf, hits) in &frame.upserted_lexemes {
+            if let Some(old_hits) = self.lexicon.remove(&(lang.clone(), surf.clone())) {
+                for (cid, _) in old_hits {
+                    if let Some(rev) = self.reverse_lexicon.get_mut(&(cid, lang.clone())) {
+                        rev.retain(|(s, _)| s != surf);
+                    }
+                }
+            }
+            if !hits.is_empty() {
+                for &(cid, conf) in hits {
+                    let rev = self.reverse_lexicon.entry((cid, lang.clone())).or_default();
+                    if let Some(ex) = rev.iter_mut().find(|(w, _)| w == surf) {
+                        ex.1 = conf;
+                    } else {
+                        rev.push((surf.clone(), conf));
+                    }
+                    rev.sort_by(|a, b| b.1.total_cmp(&a.1));
+                }
+                self.lexicon.insert((lang.clone(), surf.clone()), hits.clone());
+            }
+        }
+
+        for (cid, lang, lbl_opt) in &frame.upserted_canonical_labels {
+            match lbl_opt {
+                Some(lbl) => {
+                    self.canonical_labels.insert((*cid, lang.clone()), lbl.clone());
+                }
+                None => {
+                    self.canonical_labels.remove(&(*cid, lang.clone()));
+                }
+            }
+        }
+
+        for (cid, mod_id, proto_opt) in &frame.upserted_modality_prototypes {
+            match proto_opt {
+                Some(p) => {
+                    if *mod_id == ModalityId::vision() {
+                        self.visual_prototypes.insert(*cid, p.clone());
+                    }
+                    self.modality_prototypes.insert((*cid, mod_id.clone()), p.clone());
+                }
+                None => {
+                    if *mod_id == ModalityId::vision() {
+                        self.visual_prototypes.remove(cid);
+                    }
+                    self.modality_prototypes.remove(&(*cid, mod_id.clone()));
+                }
+            }
+        }
+
+        for (cid, edges) in &frame.updated_synapse_rows {
+            if let Some(&row) = self.concept_to_row.get(cid) {
+                if let Some(slot) = self.synapses.get_mut(row) {
+                    *slot = edges.clone();
+                }
+            }
+        }
+
+        if let Some(ref all_rels) = frame.relations_override {
+            self.relations = all_rels.clone();
+        } else {
+            self.relations.extend(frame.appended_relations.iter().cloned());
+        }
+
+        for ep in &frame.appended_episodes {
+            while self.episodes.len() >= self.max_episodes {
+                self.episodes.pop_front();
+            }
+            self.episodes.push_back(ep.clone());
+        }
+        for &(ep_epoch, rc, cons) in &frame.episode_updates {
+            for ep in &mut self.episodes {
+                if ep.origin_epoch == ep_epoch {
+                    ep.replay_count = ep.replay_count.max(rc);
+                    ep.consolidated |= cons;
+                }
+            }
+        }
+
+        if let Some(ref cats) = frame.emergent_categories_override {
+            self.emergent_categories = cats.clone();
+        }
+
+        for (cid, entry) in &frame.upserted_quarantine {
+            if self.concepts.contains_key(cid) {
+                self.quarantine.insert(*cid, entry.clone());
+            }
+        }
+
+        for sf in &frame.appended_saved_frames {
+            while self.saved_frames.len() >= MAX_SAVED_FRAMES {
+                self.saved_frames.pop_front();
+            }
+            self.saved_frames.push_back(sf.clone());
+        }
+
+        if let Some(ref all_ex) = frame.exceptions_override {
+            self.exceptions = all_ex
+                .iter()
+                .map(|(l, i, b)| ((l.clone(), i.clone()), b.clone()))
+                .collect();
+        }
+
+        self.last_observed_epoch = self.last_observed_epoch.max(frame.epoch);
+        Ok(())
     }
 }
 
@@ -3669,5 +4598,108 @@ mod tests {
         );
         assert!(!mem.incoming_relations_for(direction).is_empty());
         assert!(!mem.relations_for(towards).is_empty());
+    }
+
+    #[test]
+    fn noise_quarantine_expires_hashes_and_reuses_rows_while_promoting_grounded_concepts() {
+        let mut mem = seed_english_lexicon(16);
+        let en = LanguageTag::en();
+        let initial_rows = mem.embedding_row_count();
+
+        let noise_id = mem
+            .induce_provisional_concept("deadbeef99", en.clone(), &[], &[], 1)
+            .expect("induce noise hash");
+        let valid_id = mem
+            .induce_provisional_concept("valdris_word", en.clone(), &[], &[], 2)
+            .expect("induce clean provisional");
+        assert!(mem.is_quarantined(noise_id));
+        assert!(mem.is_quarantined(valid_id));
+        assert!(is_noise_like_surface("whats"));
+        assert!(is_noise_like_surface("a3f91b2c"));
+        assert!(!is_noise_like_surface("valdris"));
+
+        // Teach a real relation for `valid_id` -> promotes out of quarantine immediately.
+        let place = mem.lookup_lexeme(&en, "place").unwrap()[0].0;
+        mem.learn_definitional_relation(valid_id, SemanticRelationKind::Hypernym, place, 0.5, 3);
+        assert!(!mem.is_quarantined(valid_id));
+
+        // Sleep 1 should expire the hex noise token and free its physical matrix row.
+        let r1 = mem.consolidate_sleep_at_cycle_and_epoch(&SleepConfig::default(), &[], 1, 10);
+        assert!(r1.quarantine.expired_ids.contains(&noise_id));
+        assert_eq!(mem.free_row_count(), 1);
+        assert!(mem.concept(noise_id).is_none());
+        assert!(mem.concept(valid_id).is_some());
+
+        // Inserting another concept must reuse the freed physical row cleanly.
+        let _reused = mem
+            .induce_provisional_concept("abcdef1234", en, &[], &[], 11)
+            .expect("reuse freed row");
+        assert_eq!(mem.free_row_count(), 0);
+        assert_eq!(mem.embedding_row_count(), initial_rows + 2);
+    }
+
+    #[test]
+    fn incremental_wal_roundtrip_compaction_and_truncated_tail_recovery() {
+        let dir = std::env::temp_dir().join(format!("noema_wal_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut mem = seed_english_lexicon(16);
+        let en = LanguageTag::en();
+        IncrementalMemoryStore::save_base(&dir, &mut mem).expect("save base");
+
+        let cfg = WalConfig {
+            max_wal_frames: 4,
+            max_wal_bytes: 1024 * 1024,
+        };
+        let p1 = mem
+            .induce_provisional_concept("northward", en.clone(), &[], &[], 1)
+            .expect("p1");
+        let w1 = IncrementalMemoryStore::append_delta(&dir, &mut mem, 1, &cfg).expect("wal 1");
+        assert!(!w1.compacted);
+        assert_eq!(w1.wal_frames_after, 1);
+
+        let place = mem.lookup_lexeme(&en, "place").unwrap()[0].0;
+        mem.learn_definitional_relation(p1, SemanticRelationKind::Hypernym, place, 0.5, 2);
+        let w2 = IncrementalMemoryStore::append_delta(&dir, &mut mem, 2, &cfg).expect("wal 2");
+        assert!(!w2.compacted);
+        assert_eq!(w2.wal_frames_after, 2);
+
+        // Append torn bytes to simulate crash mid-write on WAL tail.
+        let wal_file = IncrementalMemoryStore::wal_path(&dir);
+        let mut f = fs::OpenOptions::new().append(true).open(&wal_file).unwrap();
+        std::io::Write::write_all(&mut f, b"NMW1\x20\x00\x00\x00corrupt").unwrap();
+        drop(f);
+
+        let (reloaded, report) =
+            IncrementalMemoryStore::load_with_wal(&dir).expect("recover WAL");
+        assert_eq!(report.replayed_frames, 2);
+        assert!(report.truncated_tail_recovered);
+        assert_eq!(reloaded.resolve_lexeme(&en, "northward")[0].0, p1);
+        assert_eq!(reloaded.hypernym_chain(p1, 2)[0].0, place);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ingestion_cursor_store_roundtrips_json() {
+        let dir = std::env::temp_dir().join(format!("noema_cursor_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("cursors.json");
+
+        let mut store = IngestionCursorStore::new();
+        store.update(StudyCursor {
+            source_id: "simple_wiki_001".to_string(),
+            modality: ModalityId::text(),
+            byte_offset: 4096,
+            record_index: 120,
+            items_ingested: 120,
+            last_epoch: 500,
+            completed: false,
+        });
+        store.save_json(&path).expect("save cursors");
+        let reloaded = IngestionCursorStore::load_json(&path).expect("load cursors");
+        assert_eq!(reloaded, store);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

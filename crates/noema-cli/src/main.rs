@@ -23,24 +23,24 @@ use noema_grounding::{
     top_k_cosine, train_grounding,
 };
 use noema_ingest::{Cifar100Dataset, Cifar100Split, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
-use noema_memory::seed_english_lexicon;
+use noema_memory::{WalConfig, seed_english_lexicon};
 use noema_workspace::{
     ActiveInferenceMotorController, ActiveInferencePolicy, AudioInputPipeline,
     AudioSpectrogramPipeline, CognitiveEngine, CognitiveRuntime, HardwareMotorPacket,
     HostAdapterCache, HostSpeechDecoderCache, InputPipeline, LanguageOutputPipeline,
-    MotorActuatorOutputPipeline,
-    MotorDecision, MotorPrimitive, NUM_SPECIALISTS, NeurogenesisConfig, PolicyConfig,
-    PolicyTrainConfig, RgbImageFrame, RimConfig, RimSpecialistBank, RimTrainConfig,
-    RuntimeConfig, RuntimeHandle, SensorInputPipeline, SensorRawInput, SensorTelemetryPipeline,
-    SimWorld2D, SleepPlasticityConfig, SpeechDecoderConfig, SpeechDecoderModule, SpeechTrainConfig,
-    SyntacticFrameLearner, TextInputPipeline, UdpSensorMotorBridge, VicRegJepaConfig,
-    VisionFileOrFramePipeline, VisionInputPipeline, WorkspaceConfig, WorkspaceModel, WorldEpisode,
-    build_narrative_episodes, build_policy_training_dataset, build_rim_training_episodes,
-    build_speech_training_dataset, capture_english_baseline, encode_sensor_packet,
-    evaluate_active_inference_policy, evaluate_bilingual_transfer, evaluate_persistence_probe,
-    evaluate_speech_decoder, evaluate_world_model, evaluate_zero_shot_generalization,
-    load_live_session, load_session_neural_state_into_engine, motor_packet_from_decision,
-    rgb_frame_from_packet, run_portuguese_curriculum, save_live_session,
+    MotorActuatorOutputPipeline, MotorDecision, MotorPrimitive, NUM_SPECIALISTS,
+    NeurogenesisConfig, PolicyConfig, PolicyTrainConfig, RgbImageFrame, RimConfig,
+    RimSpecialistBank, RimTrainConfig, RuntimeConfig, RuntimeHandle, SensorInputPipeline,
+    SensorRawInput, SensorTelemetryPipeline, SimWorld2D, SleepPlasticityConfig, SoakConfig,
+    SpeechDecoderConfig, SpeechDecoderModule, SpeechTrainConfig, SyntacticFrameLearner,
+    TextInputPipeline, UdpSensorMotorBridge, VicRegJepaConfig, VisionFileOrFramePipeline,
+    VisionInputPipeline, WorkspaceConfig, WorkspaceModel, WorldEpisode, build_narrative_episodes,
+    build_policy_training_dataset, build_rim_training_episodes, build_speech_training_dataset,
+    capture_english_baseline, encode_sensor_packet, evaluate_active_inference_policy,
+    evaluate_bilingual_transfer, evaluate_persistence_probe, evaluate_speech_decoder,
+    evaluate_world_model, evaluate_zero_shot_generalization, load_live_session,
+    load_session_neural_state_into_engine, motor_packet_from_decision, rgb_frame_from_packet,
+    run_portuguese_curriculum, run_soak_campaign, save_live_session,
     sensor_packet_from_observation, train_active_inference_policy, train_jepa_bptt,
     train_jepa_steps, train_rim_specialists, train_speech_decoder, write_wav_pcm16,
     zero_shot_unseen_test_frames,
@@ -69,6 +69,7 @@ fn main() -> ExitCode {
         "speech-demo" => run_speech_demo(&args[2..]),
         "body-demo" => run_body_demo(&args[2..]),
         "body-bridge" => run_body_bridge(&args[2..]),
+        "soak-test" => run_soak_test(&args[2..]),
         "bench-vram" => run_bench_vram(&args[2..]),
         "help" | "--help" | "-h" => {
             print_usage();
@@ -108,6 +109,7 @@ fn print_usage() {
     println!("  noema speech-demo [--concepts M]               Run Broca speech decoder, AskQuestion, Q&A & cached 30k lexicon showcase");
     println!("  noema body-demo [--steps N] [--concepts M]     Run closed 2D sensorimotor body, sleep surprise drop, G(pi) nav & UDP round-trip");
     println!("  noema body-bridge [--bind A] [--remote B] ...  Run live UDP/JSON sensor-motor bridge for external hardware or simulators");
+    println!("  noema soak-test [--epochs N] [--concepts M] [--sleep-every K] Run unattended multi-sleep stability, WAL & quarantine soak test");
     println!("  noema bench-vram [--concepts N] [--epochs E]   Benchmark 100k+ VRAM concepts & sleep loop");
 }
 
@@ -1074,6 +1076,32 @@ fn print_telemetry(t: &EpochTelemetry) {
             } => {
                 println!(
                     "           action=AskQuestion(target={target}, u={uncertainty:.2}, \"{question}\")"
+                );
+            }
+            CognitiveAction::PruneQuarantine {
+                expired_count,
+                promoted_count,
+                remaining_quarantined,
+            } => {
+                println!(
+                    "           action=PruneQuarantine(expired={expired_count}, promoted={promoted_count}, remaining={remaining_quarantined})"
+                );
+            }
+            CognitiveAction::SleepRetentionCheck {
+                passed,
+                rolled_back,
+                recall_retention,
+                policy_agreement,
+                rim_agreement,
+                jepa_finite,
+                reason,
+            } => {
+                println!(
+                    "           action=SleepRetentionCheck(passed={passed}, rolled_back={rolled_back}, recall={:.1}%, policy={:.1}%, rim={:.1}%, jepa_finite={jepa_finite}, reason={:?})",
+                    recall_retention * 100.0,
+                    policy_agreement * 100.0,
+                    rim_agreement * 100.0,
+                    reason
                 );
             }
             CognitiveAction::EmitConceptualResponse { summary, .. } => {
@@ -4992,6 +5020,112 @@ fn run_body_bridge(args: &[String]) -> Result<(), String> {
     }
 
     let _ = runtime.shutdown();
+    Ok(())
+}
+
+fn run_soak_test(args: &[String]) -> Result<(), String> {
+    let epochs = parse_usize_flag(args, "--epochs", 50_000)? as u64;
+    let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
+    let sleep_every = parse_usize_flag(args, "--sleep-every", 750)? as u64;
+
+    let (mut engine, adapter_desc, cache_hit, boot_secs) = build_embodied_engine(max_concepts)?;
+    print_hardware_report(&adapter_desc);
+    println!(
+        "Booted soak engine in {boot_secs:.3}s (cache_hit={cache_hit}, concepts={}, zero scratch retrain) | epochs={epochs}, sleep_every={sleep_every}",
+        engine.memory().concept_count()
+    );
+
+    let soak_dir = std::env::temp_dir().join(format!("noema_cli_soak_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&soak_dir);
+    let inject_sleep = if epochs >= sleep_every.saturating_mul(10) {
+        Some(10)
+    } else if epochs >= sleep_every.saturating_mul(2) {
+        Some(2)
+    } else {
+        None
+    };
+
+    let cfg = SoakConfig {
+        total_epochs: epochs,
+        sleep_every_epochs: sleep_every,
+        noise_every_epochs: 15,
+        perceptual_every_epochs: 40,
+        checkpoint_dir: soak_dir.clone(),
+        inject_drift_at_sleep: inject_sleep,
+        log_every_epochs: if epochs >= 10_000 { 5_000 } else { 1_000 },
+        wal_config: WalConfig::default(),
+    };
+
+    let rep = run_soak_campaign(&mut engine, &cfg).map_err(|e| format!("soak campaign failed: {e}"))?;
+    let _ = fs::remove_dir_all(&soak_dir);
+
+    println!("\n=== Milestone 15 Unattended Soak Stability Summary ===");
+    println!(
+        "Epochs: {} in {:.2}s ({:.1} epochs/s) | Sleep cycles: {} | Rollbacks: {} (synthetic_drift_verified={})",
+        rep.total_epochs_executed,
+        rep.elapsed_secs,
+        (rep.total_epochs_executed as f64) / rep.elapsed_secs.max(1e-6),
+        rep.sleep_cycles,
+        rep.rollbacks,
+        rep.synthetic_drift_rollback_verified
+    );
+    println!(
+        "Concepts: start={} peak={} end={} | Embedding rows: start={} peak={} end={} (free_reusable={})",
+        rep.concepts_start,
+        rep.concepts_peak,
+        rep.concepts_end,
+        rep.embedding_rows_start,
+        rep.embedding_rows_peak,
+        rep.embedding_rows_end,
+        rep.free_rows_end
+    );
+    println!(
+        "Quarantine: expired={} promoted={} remaining={} | Max synapse degree: {}",
+        rep.quarantine_expired_total,
+        rep.quarantine_promoted_total,
+        rep.quarantined_end,
+        rep.max_synapse_degree
+    );
+    println!(
+        "Memory & Energy: RSS start={:.1}MiB peak={:.1}MiB end={:.1}MiB | VRAM start={:.2}MiB end={:.2}MiB | Energy=[{:.3}, {:.3}] | zero_nan_or_inf={}",
+        rep.rss_start_mib,
+        rep.rss_peak_mib,
+        rep.rss_end_mib,
+        rep.vram_start_mib,
+        rep.vram_end_mib,
+        rep.energy_min,
+        rep.energy_max,
+        rep.zero_nan_or_inf
+    );
+    println!(
+        "Latency & Storage: step mean={:.3}ms p95={:.3}ms | WAL deltas={} (mean={:.2}ms max={:.2}ms) | compactions={} (mean={:.2}ms) | wal_replayed={} torn_tail_recovered={} reload_verified={}",
+        rep.mean_step_ms,
+        rep.p95_step_ms,
+        rep.delta_checkpoint_count,
+        rep.mean_delta_checkpoint_ms,
+        rep.max_delta_checkpoint_ms,
+        rep.compaction_count,
+        rep.mean_compaction_ms,
+        rep.wal_recovery_replayed_frames,
+        rep.wal_truncated_tail_recovered,
+        rep.reload_verified
+    );
+
+    if !rep.zero_nan_or_inf {
+        return Err("soak detected non-finite energy/surprise/JEPA values".to_string());
+    }
+    if inject_sleep.is_some() && !rep.synthetic_drift_rollback_verified {
+        return Err("expected synthetic drift rollback verification to trigger".to_string());
+    }
+    if !rep.wal_truncated_tail_recovered || !rep.reload_verified {
+        return Err("WAL torn-tail crash recovery or reload verification failed".to_string());
+    }
+    if rep.max_synapse_degree > 48 {
+        return Err(format!(
+            "max synapse degree exceeded homeostatic cap 48: {}",
+            rep.max_synapse_degree
+        ));
+    }
     Ok(())
 }
 

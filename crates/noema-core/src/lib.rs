@@ -451,6 +451,22 @@ pub enum CognitiveAction {
         question: String,
         uncertainty: f32,
     },
+    /// Periodic quarantine sweep pruning transient/noise concepts and promoting grounded ones.
+    PruneQuarantine {
+        expired_count: usize,
+        promoted_count: usize,
+        remaining_quarantined: usize,
+    },
+    /// Post-sleep safety retention verification and automatic rollback telemetry.
+    SleepRetentionCheck {
+        passed: bool,
+        rolled_back: bool,
+        recall_retention: f32,
+        policy_agreement: f32,
+        rim_agreement: f32,
+        jepa_finite: bool,
+        reason: Option<String>,
+    },
     /// Emit a conceptual response grounded in active workspace concepts.
     EmitConceptualResponse {
         active_concepts: Vec<ConceptId>,
@@ -491,6 +507,10 @@ pub struct RuntimeMemoryStats {
     pub policy_updates: u64,
     pub pending_jepa_windows: usize,
     pub pending_explicit_feedback: usize,
+    #[serde(default)]
+    pub quarantined_count: usize,
+    #[serde(default)]
+    pub retention_rollbacks: u64,
 }
 
 /// Complete internal state snapshot emitted at the end of each epoch in the continuous loop,
@@ -1073,5 +1093,31 @@ mod tests {
         let decoded: CognitiveAction =
             serde_json::from_str(&encoded).expect("deserialize AskQuestion");
         assert_eq!(decoded, action);
+    }
+
+    #[test]
+    fn quarantine_and_retention_actions_roundtrip_json() {
+        let q = CognitiveAction::PruneQuarantine {
+            expired_count: 5,
+            promoted_count: 2,
+            remaining_quarantined: 11,
+        };
+        let enc_q = serde_json::to_string(&q).expect("serialize PruneQuarantine");
+        let dec_q: CognitiveAction = serde_json::from_str(&enc_q).expect("deserialize PruneQuarantine");
+        assert_eq!(dec_q, q);
+
+        let r = CognitiveAction::SleepRetentionCheck {
+            passed: false,
+            rolled_back: true,
+            recall_retention: 0.72,
+            policy_agreement: 0.65,
+            rim_agreement: 0.90,
+            jepa_finite: true,
+            reason: Some("synthetic drift check".to_string()),
+        };
+        let enc_r = serde_json::to_string(&r).expect("serialize SleepRetentionCheck");
+        let dec_r: CognitiveAction =
+            serde_json::from_str(&enc_r).expect("deserialize SleepRetentionCheck");
+        assert_eq!(dec_r, r);
     }
 }

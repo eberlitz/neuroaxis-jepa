@@ -16,9 +16,11 @@ pub mod perceptual_adapter;
 pub mod plasticity;
 pub mod policy;
 pub mod qa;
+pub mod retention_gate;
 pub mod rim;
 pub mod runtime;
 pub mod session;
+pub mod soak;
 pub mod specialists;
 pub mod speech_decoder;
 pub mod vram_memory;
@@ -75,6 +77,7 @@ pub use policy::{
     evaluate_active_inference_policy, ranked_policy_probs, train_active_inference_policy,
 };
 pub use qa::{MemoryQaResult, MemoryQueryKind, parse_memory_query, try_answer_memory_query};
+pub use retention_gate::{SleepRetentionConfig, SleepRetentionGate, SleepRetentionReport};
 pub use speech_decoder::{
     DecodedSpeechPlan, DiscourseIntent, HostSpeechDecoderCache, NUM_CLAUSE_SLOTS,
     NUM_DISCOURSE_INTENTS, NUM_STYLE_VARIANTS, SPEECH_CUE_DIM, SpeechCueFeatures,
@@ -89,9 +92,11 @@ pub use rim::{
     evaluate_rim_specialists, train_rim_specialists,
 };
 pub use session::{
-    SessionNeuralLoadReport, SessionPaths, load_dynamic_rims_into_engine, load_live_session,
-    load_session_neural_state_into_engine, save_live_session,
+    IncrementalSaveReport, SessionNeuralLoadReport, SessionPaths, load_dynamic_rims_into_engine,
+    load_live_session, load_session_neural_state_into_engine, save_incremental_session,
+    save_live_session,
 };
+pub use soak::{SoakConfig, SoakReport, read_process_rss_mib, run_soak_campaign};
 pub use specialists::{
     CausalTemporalSpecialist, InductionPrediction, MultimodalLanguageSpecialist, ResolvedUtterance,
     SpatialVisualSpecialist, SurpriseDetectorSpecialist, SyntacticLocationSpecialist,

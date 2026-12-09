@@ -317,6 +317,11 @@ impl PerceptualAdapterBank {
         self.adapters.get(modality)
     }
 
+    /// Iterates over all initialized `(ModalityId, ManagedModalAdapter)` pairs.
+    pub fn entries(&self) -> impl Iterator<Item = (&ModalityId, &ManagedModalAdapter)> {
+        self.adapters.iter()
+    }
+
     /// Lazily ensures a [`ManagedModalAdapter`] exists for `(modality, in_dim -> out_dim)`.
     pub fn ensure_adapter(
         &mut self,
