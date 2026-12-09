@@ -1,9 +1,10 @@
 # `noema` Roadmap — Building in Conceivable Milestones
 
-This roadmap organizes the development of `noema` into **two phases** of verifiable milestones:
+This roadmap organizes the development of `noema` into **three phases** of verifiable milestones:
 
 - **Phase 1 — Cognitive Core & Plasticity (Milestones 0–9)** *(Completed)*: proved the architecture in pure Rust + Vulkan on Strix Halo, WordNet dictionary + 256d visual grounding, VRAM for 100k+ concepts, JEPA with VICReg/BPTT, competitive RIM specialists with dynamic neurogenesis during sleep, self-supervised bilingual acquisition (`en` + `pt`), *Active Inference* policy, EEG Inspector, open ontology, and continuous neural plasticity during sleep.
-- **Phase 2 — Open Multimodal Mind, True Continuous Loop & Output Pipelines (Milestones 10–14)** *(Milestones 10–12 Completed · M13–M14 Planned)*: aligns the system completely with your architectural vision — grammar/lexicon as a training accelerator (not a permanent crutch), **one dedicated input pipeline per modality** following the same 4-stage design (text, image, video, audio, motor, sensors) with **automatic induction of nameless concepts** unified only during sleep, and an **endless internal loop** feeding **decoupled output pipelines**.
+- **Phase 2 — Open Multimodal Mind, True Continuous Loop & Output Pipelines (Milestones 10–14)** *(Completed)*: aligns the system completely with your architectural vision — grammar/lexicon as a training accelerator (not a permanent crutch), **one dedicated input pipeline per modality** following the same 4-stage design (text, image, video, audio, motor, sensors) with **automatic induction of nameless concepts** unified only during sleep, an **endless internal loop** feeding **decoupled output pipelines**, Broca speech + Q&A, and a closed 2.5D sensorimotor environment (`SimWorld2D` + `UdpSensorMotorBridge`).
+- **Phase 3 — Robust Foundation for Continuous Multimodal Teaching (`512d`, Milestones 15–19)** *(Planned)*: hardens long-running incremental storage, noise quarantine, multi-sleep rollback safety, and a local 24/7 background daemon (`noema daemon` + live IPC attach for `noema-inspector` / `noema chat`) first on `256d`, then promotes the permanent latent space once cleanly to **`512d`** alongside real pure-Rust neural Vision/Audio encoders, paragraph/coreference/rich-relation comprehension, multi-clause Broca speech, and resumable multimodal internet curricula (text + natural photos + real audio together).
 
 ---
 
@@ -165,3 +166,58 @@ This roadmap organizes the development of `noema` into **two phases** of verifia
   2. [x] Continuously adapt JEPA (`WorkspaceModel` w/ true slow-slot replay in `plasticity.rs`), perceptual adapters (`consolidate_perceptual_adapters`), and the zero-prior visuomotor forward model (`SensorimotorForwardModel`) + Expected Free Energy $G(\pi)$ control to predict sensory consequences of motor actions, explore unknown objects, unify cross-modal concepts (`'beacon'`), and navigate toward goals learned online, visualized live in `noema-inspector`'s `"2D Embodied Body"` center tab.
 - **Success criteria:** *Verified (`body-demo`, `body-bridge`, `noema-inspector --smoke-test`, `76/76` tests, `bench-vram` `3.604 ms/epoch` @ `100,069` concepts):* induces `7` nameless concepts during unseen exploration, learns `TurnLeft`/`TurnRight`/`MoveForward` hemifield routing from zero priors (`L2 0.3540 -> 0.3097`), cuts identical-trajectory mean JEPA surprise `1.1781 -> 0.4653` (`-60.5%`) in sleep, unifies `'beacon'` across 4 modalities, reaches the learned goal in `23` steps (`5.46m -> 1.18m`, `avoided_hazard=true`), and completes 3-tick UDP loopback + CBOR v4 persistence without scratch retraining.
 - **Retraining Policy:** **Continuous online adaptation** — entered directly on top of the existing `256d` checkpoints with zero scratch retraining.
+
+---
+
+## Milestone 15 — Long-Running Storage, Noise Quarantine & 24h Soak Stability *(Operational Hardening · 256d · Planned)*
+- **Goal:** Guarantee that `noema` can run unattended across tens of thousands of epochs and dozens of consecutive sleep cycles without checkpoint stalls, unbounded memory growth, noisy concept pollution, or catastrophic forgetting.
+- **Tasks:**
+  1. Replace monolithic single-file session persistence with incremental checkpoint storage (append/delta or partitioned state + non-blocking snapshot writes and resumable dataset ingestion cursors).
+  2. Add a strict quarantine/decay tier for ungrounded `provisional` and `nameless` concepts so transient noise from real streams expires cleanly unless reinforced or cross-modally unified.
+  3. Wire an automated post-sleep retention benchmark suite with hard rollback across JEPA, RIM, Policy, Speech, and Perceptual Adapters, plus `noema soak-test` (`50,000+` mixed epochs, `50+` sleep cycles).
+- **Success criteria:** `noema soak-test` completes `50,000+` epochs and `50+` sleep cycles with bounded graph degree/RSS/VRAM, zero panics/NaNs, automatic rollback protection verified under synthetic drift stress, and incremental checkpoint saves without stalling the cognitive clock.
+- **Retraining Policy:** **Zero scratch retraining** — operates cleanly on top of the existing `256d` checkpoints.
+
+---
+
+## Milestone 16 — Background `noema daemon` & Live Local IPC *(Always-On Service · Planned)*
+- **Goal:** Separate continuous 24/7 cognitive life and background study from interactive tools so `noema` can run persistently on Strix Halo under strict resource caps while humans attach/detach live at will.
+- **Tasks:**
+  1. Implement `noema daemon` hosting [`CognitiveRuntime`](crates/noema-workspace/src/runtime.rs), persistent job queue / resumable study cursors, automated `study -> sleep -> verify -> checkpoint` scheduling, structured health telemetry (`metrics.jsonl`), and Strix Halo cgroup/VRAM throttling.
+  2. Expose a lightweight local IPC server (Unix domain socket) streaming live `ThoughtState` / `EegPacket` / `SpeechOutput` / control commands.
+  3. Add `--attach <socket>` support to `noema chat` and `noema-inspector` so you can talk to the daemon, teach concepts, trigger sleep, or inspect the live graph while it keeps studying.
+- **Success criteria:** Daemon runs an unattended study queue, interleaves sleep consolidation and retention verification, survives clean restart from saved cursors, and handles repeated live `noema chat --attach` / `noema-inspector --attach` sessions without interrupting background execution.
+- **Retraining Policy:** **Zero scratch retraining** — wraps `CognitiveRuntime` in a persistent local service.
+
+---
+
+## Milestone 17 — Permanent `512d` Latent Space & Real Neural Multimodal Encoders *(One-Time 512d Foundation Upgrade · Planned)*
+- **Goal:** Establish the permanent **`512d`** semantic space (`CLIP ViT-B` class, `~1 GiB` per `500k` concepts in Strix Halo's `32 GiB` VRAM) paired with genuine pure-Rust neural encoders for real photographs and real audio before large-scale internet teaching begins.
+- **Tasks:**
+  1. Promote `DEFAULT_CONCEPT_DIM = 512` across workspace crates and perform one deliberate clean bootstrap retrain of the `512d` core checkpoints (`grounding_512d`, `workspace_jepa_512d`, `rim_specialists_512d`, `policy_512d`, `speech_decoder_512d`).
+  2. Replace the hand-crafted `96d` visual descriptor with a pure-Rust neural `VisionEncoder512` (`burn` ConvNet / compact ViT) pretrained via contrastive image-text alignment (`512d` hypersphere) and adapted online in sleep (`ModalAdapterModule(512)`).
+  3. Replace the `64d` acoustic summary with a pure-Rust neural `AudioEncoder512` (2D log-Mel CNN + contrastive environmental/speech alignment) feeding [`AudioSpectrogramPipeline`](crates/noema-workspace/src/perceptual.rs).
+- **Success criteria:** Unseen natural photo classification/retrieval and environmental audio separation exceed `256d` hand-crafted baselines by a wide margin while sustaining `< 10–12 ms/epoch` awake `CognitiveRuntime` latency on Radeon 8060S Vulkan.
+- **Retraining Policy:** **One planned permanent upgrade to `512d`** — performed *once* before large-scale internet datasets enter long-term memory.
+
+---
+
+## Milestone 18 — Rich Discourse Comprehension (Paragraphs, Coreference & Typed Relations) + Multi-Clause Broca Speech *(Additive 512d Extension · Planned)*
+- **Goal:** Move beyond isolated single-clause templates so `noema` can absorb encyclopedia articles, stories, and descriptive captions accurately and express richer multi-clause answers grounded in its graph.
+- **Tasks:**
+  1. Build a continuous text reader (`TextDiscoursePipeline`) performing clause segmentation and rolling working-memory coreference/pronoun resolution (`"it"`, `"he"`, `"she"`, `"ele"`, `"ela"`, `"isso"`) over multi-sentence paragraphs.
+  2. Expand relation induction and [`qa.rs`](crates/noema-workspace/src/qa.rs) beyond `IsA` to rich typed semantic relations (`HasProperty`, `PartOf`, `LocatedIn`, `Causes`, `UsedFor`, `ActionTarget`) with bounded multi-hop causal/spatial traversal and provenance.
+  3. Upgrade Broca (`SpeechDecoderModule` v2 in `512d`) to compose coherent multi-clause EN/PT explanations directly from workspace plans and graph chains without any autoregressive token LM.
+- **Success criteria:** Reads multi-sentence EN/PT paragraphs resolving anaphora into the correct `ConceptId`s, stores typed relations without corrupting existing `IsA` chains, answers multi-hop `"why?"` / `"where?"` / `"what has?"` questions cleanly, and emits accurate multi-clause responses while refusing unknown facts.
+- **Retraining Policy:** **Additive downstream extension on `512d`** — preserves all Milestone 17 `512d` base checkpoints.
+
+---
+
+## Milestone 19 — Continuous Multimodal Internet Curriculum (Text + Vision + Audio Together) *(Lifelong Online & Sleep Adaptation · Planned)*
+- **Goal:** Launch sustained autonomous multimodal education on real public datasets running through `noema daemon` with full retention safety and live human oversight.
+- **Tasks:**
+  1. Add resumable streaming dataset ingestors in `noema-ingest` across all three modalities simultaneously: **Text** (Simple English Wikipedia + Portuguese Wikipedia/articles + TinyStories), **Vision + Captions** (natural captioned photos e.g. Flickr30k/COCO subsets), and **Audio + Labels** (environmental/spoken corpora e.g. ESC-50/FSD50K/LibriSpeech subsets).
+  2. Orchestrate interleaved curriculum blocks (`study -> sleep neurogenesis/unification/plasticity -> retention gate -> checkpoint`) in `noema daemon` over multi-hour and multi-day unattended schedules.
+  3. Add longitudinal learning & retention dashboards in `noema-inspector` (concept growth, quarantine sweep rate, sleep rollback history, cross-modal unification rate, and live topic probing).
+- **Success criteria:** Daemon runs unattended across multi-hour multimodal curricula (Text + Vision + Audio), demonstrably acquires thousands of grounded new concepts and cross-modal unifications (`vision + audio + text`), maintains baseline WordNet/CIFAR/relational retention above threshold via automated sleep rollback guards, and stays responsive to live human conversation via `noema-inspector` / `noema chat`.
+- **Retraining Policy:** **Continuous online & sleep adaptation on `512d`** — lifelong curriculum builds cumulatively without scratch restarts.
