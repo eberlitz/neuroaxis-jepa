@@ -61,23 +61,29 @@ scargo run -p noema-cli -- doctor
 # Run the Milestone 0 4-act stream-of-consciousness demo on GPU
 scargo run -p noema-cli -- demo
 
-# Download WordNet 3.0 + CIFAR-100 and train the 256d shared visual + definition grounding model
+# Download WordNet 3.0 + CIFAR-100 and train the 512d shared visual + definition grounding model
 scargo run --release -p noema-cli -- train-grounding --epochs 12 --concepts 4000
 
-# Train the self-supervised multi-timescale JEPA world model (VICReg + Truncated BPTT) & verify 30-epoch persistence
+# Train the schema-proofed multi-timescale JEPA world model (SIGReg + K-branch Energy Score + Open-Loop BPTT) & verify 30-epoch persistence
 scargo run --release -p noema-cli -- train-jepa --epochs 18 --concepts 4000
 
-# Train the 4 competitive RIM specialists (Top-2 gating) & run the 4-category 256d WordNet zero-shot benchmark
+# Train the 4 competitive RIM specialists (Top-2 gating) & run the 4-category 512d WordNet zero-shot benchmark
 scargo run --release -p noema-cli -- train-rim --epochs 20 --concepts 4000
 
 # Run the progressive Portuguese L2 curriculum, train self-supervised EN+PT SyntacticFrameLearner & verify EN<->PT transfer
 scargo run --release -p noema-cli -- train-pt --concepts 4000
 
-# Train the Active Inference Actor-Critic policy head over 4,072 256d concepts
+# Train the Active Inference Actor-Critic policy head over 4,072 512d concepts
 scargo run --release -p noema-cli -- train-policy --epochs 25 --concepts 4000
 
-# Train the additive Neural Speech Decoder ("Broca's Area") checkpoint (`speech_decoder_256d.bpk`)
+# Train the additive Neural Speech Decoder ("Broca's Area") checkpoint (`speech_decoder_512d.bpk`)
 scargo run --release -p noema-cli -- train-speech --epochs 35 --concepts 4000
+
+# Train pure-Rust Neural VisionEncoder512 (COCO val2017) & AudioEncoder512 (ESC-50) and evaluate vs 96d/64d baselines
+scargo run --release -p noema-cli -- train-encoders --vision-epochs 28 --audio-epochs 45
+
+# Inspect unseen COCO photo & ESC-50 Fold-5 audio retrieval using the 512d neural encoders
+scargo run --release -p noema-cli -- encoders-demo
 
 # Chat live (default 30,000 cached WordNet concepts) and teach Portuguese online w/ session persistence (`memory.cbor` + `frame_learner.json`)
 scargo run --release -p noema-cli -- chat --lang pt
@@ -88,7 +94,7 @@ scargo run --release -p noema-inspector
 # Demonstrate Broca speech decoding, AskQuestion curiosity, EN/PT relational & episodic Q&A, & cached 30k lexicon
 scargo run --release -p noema-cli -- speech-demo
 
-# Run the live 256d cognitive stream demo hydrated with WordNet 3.0, unseen CIFAR-100 test photos, & Act 5 sleep consolidation
+# Run the live 512d cognitive stream demo hydrated with WordNet 3.0, unseen CIFAR-100 test photos, & Act 5 sleep consolidation
 scargo run --release -p noema-cli -- grounded-demo
 
 # Benchmark 100,000+ concepts in Radeon 8060S VRAM + sleep consolidation epochs
@@ -129,4 +135,4 @@ scargo run --release -p noema-inspector -- --attach data/sessions/live/noema.soc
 scargo run --release -p noema-cli -- daemon-demo
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the living technical design and Architecture Decision Records (ADRs), and [ROADMAP.md](ROADMAP.md) for the complete roadmap — **Phase 1 (Milestones 0–9, completed)**, **Phase 2 (Milestones 10–14, completed)**, and **Phase 3 (`Milestones 15–16` completed: incremental WAL checkpoints, noise quarantine, 50k-epoch rollback-guarded soak stability, `noema daemon`, Unix IPC `--attach` & per-domain retention floors; `Milestones 17–20` planned: `512d` neural multimodal encoders, rich discourse & technical text reading, continuous internet curricula, and multi-step goal planning + external coding agent bridge)**.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the living technical design and Architecture Decision Records (ADRs), and [ROADMAP.md](ROADMAP.md) for the complete roadmap — **Phase 1 (Milestones 0–9, completed)**, **Phase 2 (Milestones 10–14, completed)**, and **Phase 3 (`Milestones 15–17` completed: incremental WAL checkpoints, noise quarantine, 50k-epoch rollback-guarded soak stability, `noema daemon`, Unix IPC `--attach`, per-domain retention floors, permanent `512d` schema-proofed JEPA & pure-Rust neural `VisionEncoder512` / `AudioEncoder512`; `Milestones 18–20` planned: rich discourse & technical text reading, continuous internet curricula, and multi-step goal planning + external coding agent bridge)**.

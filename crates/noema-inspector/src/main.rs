@@ -1974,6 +1974,10 @@ impl eframe::App for InspectorApp {
     }
 }
 
+fn ckpt_name(base: &str, dim: usize) -> String {
+    format!("{base}_{dim}d.bpk")
+}
+
 fn default_data_root() -> PathBuf {
     if let Ok(custom) = std::env::var("NOEMA_DATA_DIR") {
         return PathBuf::from(custom);
@@ -2058,7 +2062,9 @@ fn build_engine(
         let msg = format!("Loaded 64d starter lexicon ({} concepts).", mem.concept_count());
         (mem, None, msg)
     } else {
-        let grounding_ckpt = data_root.join("checkpoints").join("grounding_256d.bpk");
+        let grounding_ckpt = data_root
+            .join("checkpoints")
+            .join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
         if grounding_ckpt.is_file() {
             let (mem, cache_hit) = load_or_hydrate_cached_memory(
                 &data_root.join("cache"),
@@ -2068,8 +2074,9 @@ fn build_engine(
             )
             .map_err(|e| format!("cached hydration failed: {e}"))?;
             let msg = format!(
-                "Hydrated {} WordNet 256d concepts in {:.2}s ({}).",
+                "Hydrated {} WordNet {}d concepts in {:.2}s ({}).",
                 mem.concept_count(),
+                DEFAULT_CONCEPT_DIM,
                 t_boot.elapsed().as_secs_f64(),
                 if cache_hit { "cache hit" } else { "built cache" }
             );
@@ -2077,7 +2084,8 @@ fn build_engine(
         } else {
             let mem = seed_english_lexicon(64);
             let msg = format!(
-                "No 256d grounding checkpoint; using 64d starter ({} concepts).",
+                "No {}d grounding checkpoint; using 64d starter ({} concepts).",
+                DEFAULT_CONCEPT_DIM,
                 mem.concept_count()
             );
             (mem, None, msg)
@@ -2091,7 +2099,9 @@ fn build_engine(
         memory_decay: 0.05,
     };
     let ws_model = if dim == DEFAULT_CONCEPT_DIM {
-        let p = data_root.join("checkpoints").join("workspace_jepa_256d.bpk");
+        let p = data_root
+            .join("checkpoints")
+            .join(ckpt_name("workspace_jepa", dim));
         if p.is_file() {
             WorkspaceModel::new(&ws_cfg, &infer_device)
                 .load_checkpoint(&p)
@@ -2105,21 +2115,27 @@ fn build_engine(
 
     let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg, device);
     if dim == DEFAULT_CONCEPT_DIM {
-        let rim_p = data_root.join("checkpoints").join("rim_specialists_256d.bpk");
+        let rim_p = data_root
+            .join("checkpoints")
+            .join(ckpt_name("rim_specialists", dim));
         if rim_p.is_file() {
             let rim = RimSpecialistBank::new(&RimConfig::for_dim(dim), &infer_device)
                 .load_checkpoint(&rim_p)
                 .map_err(|e| format!("failed loading RIM checkpoint: {e}"))?;
             engine = engine.with_rim_bank(rim);
         }
-        let pol_p = data_root.join("checkpoints").join("policy_256d.bpk");
+        let pol_p = data_root
+            .join("checkpoints")
+            .join(ckpt_name("policy", dim));
         if pol_p.is_file() {
             let pol = ActiveInferencePolicy::new(&PolicyConfig::for_dim(dim), &infer_device)
                 .load_checkpoint(&pol_p)
                 .map_err(|e| format!("failed loading policy checkpoint: {e}"))?;
             engine = engine.with_policy(pol);
         }
-        let speech_p = data_root.join("checkpoints").join("speech_decoder_256d.bpk");
+        let speech_p = data_root
+            .join("checkpoints")
+            .join(ckpt_name("speech_decoder", dim));
         if speech_p.is_file() {
             let dec = HostSpeechDecoderCache::load_checkpoint(&speech_p, dim, &infer_device)
                 .map_err(|e| format!("failed loading speech decoder checkpoint: {e}"))?;

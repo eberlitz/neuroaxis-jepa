@@ -19,30 +19,33 @@ use noema_core::{
 use noema_grounding::eval::{encode_concepts_matrix, query_free_text_top_k};
 use noema_grounding::{
     ConceptualGroundingModel, DEFAULT_INTERACTIVE_CONCEPTS, GroundingTrainConfig, SelectedLexicon,
-    build_image_batch, evaluate_grounding, hydrate_grounded_memory, load_or_hydrate_cached_memory,
-    top_k_cosine, train_grounding,
+    build_image_batch, encode_raw_glosses_matrix, evaluate_grounding, hydrate_grounded_memory,
+    load_or_hydrate_cached_memory, top_k_cosine, train_grounding,
 };
 use noema_ingest::{Cifar100Dataset, Cifar100Split, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
 use noema_memory::{WalConfig, seed_english_lexicon};
 use noema_workspace::{
-    ActiveInferenceMotorController, ActiveInferencePolicy, AudioInputPipeline,
-    AudioSpectrogramPipeline, CognitiveEngine, CognitiveRuntime, DaemonConfig, HardwareMotorPacket,
-    HostAdapterCache, HostSpeechDecoderCache, InputPipeline, IpcClient, LanguageOutputPipeline,
+    ActiveInferenceMotorController, ActiveInferencePolicy, AudioClassSample, AudioInputPipeline,
+    AudioSpectrogramPipeline, CocoValDataset, CognitiveEngine, CognitiveRuntime, DaemonConfig,
+    EncoderTrainConfig, Esc50Dataset, HardwareMotorPacket, HostAdapterCache,
+    HostSpeechDecoderCache, InputPipeline, IpcClient, LanguageOutputPipeline,
     MotorActuatorOutputPipeline, MotorDecision, MotorPrimitive, NUM_SPECIALISTS,
-    NeurogenesisConfig, NoemaDaemon, PolicyConfig, PolicyTrainConfig, RgbImageFrame, RimConfig,
-    RimSpecialistBank, RimTrainConfig, RuntimeConfig, RuntimeHandle, SensorInputPipeline,
-    SensorRawInput, SensorTelemetryPipeline, SimWorld2D, SleepPlasticityConfig, SoakConfig,
-    SpeechDecoderConfig, SpeechDecoderModule, SpeechTrainConfig, StudyJobKind, StudyJobSpec,
-    SyntacticFrameLearner, TextInputPipeline, UdpSensorMotorBridge, VicRegJepaConfig,
-    VisionFileOrFramePipeline, VisionInputPipeline, WorkspaceConfig, WorkspaceModel, WorldEpisode,
-    build_narrative_episodes, build_policy_training_dataset, build_speech_training_dataset,
-    build_rim_training_episodes, capture_english_baseline, encode_sensor_packet,
-    evaluate_active_inference_policy, evaluate_bilingual_transfer, evaluate_persistence_probe,
-    evaluate_speech_decoder, evaluate_world_model, evaluate_zero_shot_generalization,
-    load_live_session, load_session_neural_state_into_engine, motor_packet_from_decision,
-    rgb_frame_from_packet, run_portuguese_curriculum, run_soak_campaign, save_live_session,
-    sensor_packet_from_observation, train_active_inference_policy, train_jepa_bptt,
-    train_jepa_steps, train_rim_specialists, train_speech_decoder, write_wav_pcm16,
+    NeuralAudioEncoder, NeuralVisionEncoder, NeurogenesisConfig, NoemaDaemon, PolicyConfig,
+    PolicyTrainConfig, RgbImageFrame, RimConfig, RimSpecialistBank, RimTrainConfig, RuntimeConfig,
+    RuntimeHandle, SensorInputPipeline, SensorRawInput, SensorTelemetryPipeline, SimWorld2D,
+    SleepPlasticityConfig, SoakConfig, SpeechDecoderConfig, SpeechDecoderModule,
+    SpeechTrainConfig, StudyJobKind, StudyJobSpec, SyntacticFrameLearner, TextInputPipeline,
+    UdpSensorMotorBridge, VicRegJepaConfig, VisionFileOrFramePipeline, VisionInputPipeline,
+    VisionTextPair, WorkspaceConfig, WorkspaceModel, WorldEpisode, build_narrative_episodes,
+    build_policy_training_dataset, build_rim_training_episodes, build_speech_training_dataset,
+    capture_english_baseline, encode_sensor_packet, evaluate_active_inference_policy,
+    evaluate_audio_encoder, evaluate_bilingual_transfer, evaluate_persistence_probe,
+    evaluate_speech_decoder, evaluate_vision_encoder, evaluate_world_model,
+    evaluate_zero_shot_generalization, load_live_session, load_session_neural_state_into_engine,
+    motor_packet_from_decision, rgb_frame_from_packet, run_portuguese_curriculum,
+    run_soak_campaign, save_live_session, sensor_packet_from_observation,
+    train_active_inference_policy, train_audio_encoder, train_jepa_bptt, train_jepa_steps,
+    train_rim_specialists, train_speech_decoder, train_vision_encoder, write_wav_pcm16,
     zero_shot_unseen_test_frames,
 };
 
@@ -59,6 +62,8 @@ fn main() -> ExitCode {
         "train-pt" => run_train_pt(&args[2..]),
         "train-policy" => run_train_policy(&args[2..]),
         "train-speech" => run_train_speech(&args[2..]),
+        "train-encoders" => run_train_encoders(&args[2..]),
+        "encoders-demo" => run_encoders_demo(&args[2..]),
         "chat" => run_chat(&args[2..]),
         "grounded-demo" => run_grounded_demo(&args[2..]),
         "neurogenesis-demo" => run_neurogenesis_demo(),
@@ -95,12 +100,14 @@ fn print_usage() {
     println!("USAGE:");
     println!("  noema doctor                                   Verify Strix Halo Vulkan GPU & autodiff");
     println!("  noema demo                                     Run the Milestone 0 64d cognitive demo");
-    println!("  noema train-grounding [--epochs N] [--concepts M]  Download WordNet+CIFAR100 & train 256d model");
-    println!("  noema train-jepa [--epochs N] [--concepts M]       Self-supervised VICReg+BPTT JEPA world model");
+    println!("  noema train-grounding [--epochs N] [--concepts M]  Download WordNet+CIFAR100 & train {DEFAULT_CONCEPT_DIM}d model");
+    println!("  noema train-jepa [--epochs N] [--concepts M]       Self-supervised SIGReg+BPTT JEPA world model");
     println!("  noema train-rim [--epochs N] [--concepts M]        Train 4 competitive RIM specialists + zero-shot benchmark");
     println!("  noema train-pt [--concepts M]                      Portuguese 2nd-language curriculum & bilingual frame learner");
     println!("  noema train-policy [--epochs N] [--concepts M]     Train Active Inference Actor-Critic policy head");
     println!("  noema train-speech [--epochs N] [--concepts M]     Train Neural Speech Decoder (Broca's Area)");
+    println!("  noema train-encoders [--vision-epochs N] [--audio-epochs M] [--max-coco K] Train {DEFAULT_CONCEPT_DIM}d neural Vision+Audio encoders");
+    println!("  noema encoders-demo                                Evaluate & probe {DEFAULT_CONCEPT_DIM}d neural Vision+Audio vs handcrafted baselines");
     println!("  noema chat [--lang en|pt] [--concepts M] [--session DIR] [--starter] [--attach SOCK] Interactive REPL / daemon attach");
     println!("  noema daemon [--session DIR] [--socket PATH] [--hz F] [--study-file PATH[:lang]] ... Always-on study+sleep service");
     println!("  noema daemon-demo [--concepts M]               Verify GPU daemon, IPC attach/detach, cursor resume & domain gate");
@@ -115,6 +122,10 @@ fn print_usage() {
     println!("  noema body-bridge [--bind A] [--remote B] ...  Run live UDP/JSON sensor-motor bridge for external hardware or simulators");
     println!("  noema soak-test [--epochs N] [--concepts M] [--sleep-every K] Run unattended multi-sleep stability, WAL & quarantine soak test");
     println!("  noema bench-vram [--concepts N] [--epochs E]   Benchmark 100k+ VRAM concepts & sleep loop");
+}
+
+fn ckpt_name(base: &str, dim: usize) -> String {
+    format!("{base}_{dim}d.bpk")
 }
 
 fn default_data_root() -> PathBuf {
@@ -284,7 +295,7 @@ fn run_train_grounding(args: &[String]) -> Result<(), String> {
     let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
-    let ckpt_path = data_root.join("checkpoints").join("grounding_256d.bpk");
+    let ckpt_path = data_root.join("checkpoints").join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
 
     let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
     print_hardware_report(&adapter_desc);
@@ -331,7 +342,7 @@ fn run_train_grounding(args: &[String]) -> Result<(), String> {
     let model = ConceptualGroundingModel::new(cfg.dim, &train_device);
 
     println!(
-        "=== Training 256d Shared Vision + Definition Projector on GPU ({epochs} epochs) ==="
+        "=== Training {DEFAULT_CONCEPT_DIM}d Shared Vision + Definition Projector on GPU ({epochs} epochs) ==="
     );
     let (trained_model, _reports) =
         train_grounding(model, &lexicon, &cifar.train, &cfg, &train_device, |rep| {
@@ -351,7 +362,10 @@ fn run_train_grounding(args: &[String]) -> Result<(), String> {
     trained_model
         .save_checkpoint(&ckpt_path)
         .map_err(|e| format!("checkpoint save failed: {e}"))?;
-    println!("\nSaved 256d grounding checkpoint: {}", ckpt_path.display());
+    println!(
+        "\nSaved {DEFAULT_CONCEPT_DIM}d grounding checkpoint: {}",
+        ckpt_path.display()
+    );
 
     println!("\n=== Held-Out Validation Evaluation ===");
     let metrics = evaluate_grounding(&trained_model, &lexicon, &cifar.test, &gpu_device)
@@ -441,7 +455,7 @@ fn run_grounded_demo(args: &[String]) -> Result<(), String> {
     let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
-    let ckpt_path = data_root.join("checkpoints").join("grounding_256d.bpk");
+    let ckpt_path = data_root.join("checkpoints").join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
 
     if !ckpt_path.is_file() {
         return Err(format!(
@@ -467,11 +481,11 @@ fn run_grounded_demo(args: &[String]) -> Result<(), String> {
         .load_checkpoint(&ckpt_path)
         .map_err(|e| format!("failed to load checkpoint: {e}"))?;
 
-    println!("Hydrating AssociativeMemory(256d) from WordNet 3.0 + CIFAR-100 prototypes...");
+    println!("Hydrating AssociativeMemory({DEFAULT_CONCEPT_DIM}d) from WordNet 3.0 + CIFAR-100 prototypes...");
     let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
         .map_err(|e| format!("hydration failed: {e}"))?;
     println!(
-        "Hydrated {} real WordNet concepts into 256d associative memory.\n",
+        "Hydrated {} real WordNet concepts into {DEFAULT_CONCEPT_DIM}d associative memory.\n",
         mem.concept_count()
     );
 
@@ -480,13 +494,13 @@ fn run_grounded_demo(args: &[String]) -> Result<(), String> {
         dim: DEFAULT_CONCEPT_DIM,
         memory_decay: 0.05,
     };
-    let ws_ckpt_path = data_root.join("checkpoints").join("workspace_jepa_256d.bpk");
+    let ws_ckpt_path = data_root.join("checkpoints").join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM));
     let trained_ws = if ws_ckpt_path.is_file() {
         let loaded = WorkspaceModel::new(&ws_config, &infer_device)
             .load_checkpoint(&ws_ckpt_path)
             .map_err(|e| format!("failed loading workspace JEPA checkpoint: {e}"))?;
         println!(
-            "Loaded trained 256d JEPA world-model checkpoint: {}\n",
+            "Loaded trained {DEFAULT_CONCEPT_DIM}d JEPA world-model checkpoint: {}\n",
             ws_ckpt_path.display()
         );
         loaded
@@ -497,20 +511,20 @@ fn run_grounded_demo(args: &[String]) -> Result<(), String> {
         let raw_ws = WorkspaceModel::new(&ws_config, &train_device);
         let (ws, init_loss, final_loss) =
             train_jepa_steps(raw_ws, &ws_config, &sequences, 30, 0.02, &train_device)
-                .map_err(|e| format!("256d workspace warmup failed: {e}"))?;
-        println!("256d JEPA Workspace warmup loss: {init_loss:.6} -> {final_loss:.6}\n");
+                .map_err(|e| format!("{DEFAULT_CONCEPT_DIM}d workspace warmup failed: {e}"))?;
+        println!("{DEFAULT_CONCEPT_DIM}d JEPA Workspace warmup loss: {init_loss:.6} -> {final_loss:.6}\n");
         ws
     };
 
     let mut engine = CognitiveEngine::new(trained_ws, mem, ws_config, gpu_device);
-    let rim_ckpt_path = data_root.join("checkpoints").join("rim_specialists_256d.bpk");
+    let rim_ckpt_path = data_root.join("checkpoints").join(ckpt_name("rim_specialists", DEFAULT_CONCEPT_DIM));
     if rim_ckpt_path.is_file() {
         let loaded_rim =
             RimSpecialistBank::new(&RimConfig::for_dim(DEFAULT_CONCEPT_DIM), &infer_device)
                 .load_checkpoint(&rim_ckpt_path)
                 .map_err(|e| format!("failed loading RIM checkpoint: {e}"))?;
         println!(
-            "Loaded trained 256d competitive RIM specialists checkpoint: {}\n",
+            "Loaded trained {DEFAULT_CONCEPT_DIM}d competitive RIM specialists checkpoint: {}\n",
             rim_ckpt_path.display()
         );
         engine = engine.with_rim_bank(loaded_rim);
@@ -527,14 +541,14 @@ fn run_grounded_demo(args: &[String]) -> Result<(), String> {
         );
         engine = engine.with_frame_learner(loaded_frames);
     }
-    let policy_ckpt_path = data_root.join("checkpoints").join("policy_256d.bpk");
+    let policy_ckpt_path = data_root.join("checkpoints").join(ckpt_name("policy", DEFAULT_CONCEPT_DIM));
     if policy_ckpt_path.is_file() {
         let loaded_policy =
             ActiveInferencePolicy::new(&PolicyConfig::for_dim(DEFAULT_CONCEPT_DIM), &infer_device)
                 .load_checkpoint(&policy_ckpt_path)
                 .map_err(|e| format!("failed loading policy checkpoint: {e}"))?;
         println!(
-            "Loaded trained 256d Active Inference policy checkpoint: {}\n",
+            "Loaded trained {DEFAULT_CONCEPT_DIM}d Active Inference policy checkpoint: {}\n",
             policy_ckpt_path.display()
         );
         engine = engine.with_policy(loaded_policy);
@@ -597,7 +611,7 @@ fn run_grounded_demo(args: &[String]) -> Result<(), String> {
     print_telemetry(&t_narr);
     println!();
 
-    println!("=== Act 3: Multi-Category Zero-Shot Concept Induction Inside 256d WordNet Memory ===");
+    println!("=== Act 3: Multi-Category Zero-Shot Concept Induction Inside {DEFAULT_CONCEPT_DIM}d WordNet Memory ===");
     for frame in [
         "the traveler walked toward valdris",
         "valdris",
@@ -684,7 +698,7 @@ fn run_bench_vram(args: &[String]) -> Result<(), String> {
     let epochs = parse_usize_flag(args, "--epochs", 100)?;
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
-    let ckpt_path = data_root.join("checkpoints").join("grounding_256d.bpk");
+    let ckpt_path = data_root.join("checkpoints").join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
 
     if !ckpt_path.is_file() {
         return Err(format!(
@@ -710,7 +724,7 @@ fn run_bench_vram(args: &[String]) -> Result<(), String> {
         .load_checkpoint(&ckpt_path)
         .map_err(|e| format!("failed to load checkpoint: {e}"))?;
 
-    println!("=== Hydrating High-Capacity AssociativeMemory(256d) into VRAM ===");
+    println!("=== Hydrating High-Capacity AssociativeMemory({DEFAULT_CONCEPT_DIM}d) into VRAM ===");
     let t_hydrate = Instant::now();
     let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
         .map_err(|e| format!("hydration failed: {e}"))?;
@@ -1347,6 +1361,7 @@ fn build_visual_episodes(
             memory_vecs,
             context_targets,
             next_active_mask,
+            action_conds: Vec::new(),
         });
     }
 
@@ -1366,8 +1381,8 @@ fn run_train_jepa(args: &[String]) -> Result<(), String> {
     let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
-    let grounding_ckpt = data_root.join("checkpoints").join("grounding_256d.bpk");
-    let ws_ckpt_path = data_root.join("checkpoints").join("workspace_jepa_256d.bpk");
+    let grounding_ckpt = data_root.join("checkpoints").join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let ws_ckpt_path = data_root.join("checkpoints").join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM));
 
     if !grounding_ckpt.is_file() {
         return Err(format!(
@@ -1393,7 +1408,7 @@ fn run_train_jepa(args: &[String]) -> Result<(), String> {
         .load_checkpoint(&grounding_ckpt)
         .map_err(|e| format!("failed to load grounding checkpoint: {e}"))?;
 
-    println!("=== Hydrating 256d WordNet + CIFAR-100 Semantic Space ===");
+    println!("=== Hydrating {DEFAULT_CONCEPT_DIM}d WordNet + CIFAR-100 Semantic Space ===");
     let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
         .map_err(|e| format!("hydration failed: {e}"))?;
     println!("Hydrated {} real WordNet concepts.\n", mem.concept_count());
@@ -1495,17 +1510,19 @@ fn run_train_jepa(args: &[String]) -> Result<(), String> {
         evaluate_world_model(&raw_ws, &ws_cfg, &val_episodes, &train_cfg, &gpu_device)
             .map_err(|e| format!("initial world-model eval failed: {e}"))?;
     println!(
-        "Epoch 00/{:02} | val=(pred={:.4}, ctx={:.4}) | min_std={:.3} mean_std={:.3} cov_rms={:.4} slot_cos={:.3}",
+        "Epoch 00/{:02} | val=(pred={:.4}, ctx={:.4}) | sigreg={:.4} disp={:.3} ol={:.4} min_std={:.3} mean_std={:.3} slot_cos={:.3}",
         epochs,
         init_vp,
         init_vc,
+        init_diag.sigreg_loss,
+        init_diag.branch_dispersion,
+        init_diag.open_loop_loss,
         init_diag.min_dim_std,
         init_diag.mean_dim_std,
-        init_diag.off_diag_cov_rms,
         init_diag.mean_inter_slot_cos
     );
 
-    println!("\n=== Training Multi-Timescale JEPA World Model (VICReg + Truncated BPTT on GPU) ===");
+    println!("\n=== Training Multi-Timescale JEPA World Model (SIGReg + K-Branch + Open-Loop BPTT on GPU) ===");
     let (trained_ws, _reports) = train_jepa_bptt(
         raw_ws,
         &ws_cfg,
@@ -1515,7 +1532,7 @@ fn run_train_jepa(args: &[String]) -> Result<(), String> {
         &gpu_device,
         |rep| {
             println!(
-                "Epoch {:02}/{:02} | train={:.4} (pred={:.4}, ctx={:.4}) | val=(pred={:.4}, ctx={:.4}) | min_std={:.3} mean_std={:.3} cov_rms={:.4} slot_cos={:.3} | lr={:.5} | {:.2}s",
+                "Epoch {:02}/{:02} | train={:.4} (pred={:.4}, ctx={:.4}) | val=(pred={:.4}, ctx={:.4}) | sig={:.4} disp={:.3} ol={:.4} min_std={:.3} slot_cos={:.3} | lr={:.5} | {:.2}s",
                 rep.epoch,
                 epochs,
                 rep.train_loss,
@@ -1523,9 +1540,10 @@ fn run_train_jepa(args: &[String]) -> Result<(), String> {
                 rep.train_ctx_loss,
                 rep.val_pred_loss,
                 rep.val_ctx_loss,
+                rep.vicreg.sigreg_loss,
+                rep.vicreg.branch_dispersion,
+                rep.vicreg.open_loop_loss,
                 rep.vicreg.min_dim_std,
-                rep.vicreg.mean_dim_std,
-                rep.vicreg.off_diag_cov_rms,
                 rep.vicreg.mean_inter_slot_cos,
                 rep.learning_rate,
                 rep.elapsed_secs
@@ -1538,7 +1556,7 @@ fn run_train_jepa(args: &[String]) -> Result<(), String> {
         .save_checkpoint(&ws_ckpt_path)
         .map_err(|e| format!("workspace checkpoint save failed: {e}"))?;
     println!(
-        "\nSaved 256d JEPA World Model checkpoint: {}\n",
+        "\nSaved {DEFAULT_CONCEPT_DIM}d JEPA World Model checkpoint: {}\n",
         ws_ckpt_path.display()
     );
 
@@ -1684,8 +1702,8 @@ fn run_train_rim(args: &[String]) -> Result<(), String> {
     let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
-    let grounding_ckpt = data_root.join("checkpoints").join("grounding_256d.bpk");
-    let rim_ckpt_path = data_root.join("checkpoints").join("rim_specialists_256d.bpk");
+    let grounding_ckpt = data_root.join("checkpoints").join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let rim_ckpt_path = data_root.join("checkpoints").join(ckpt_name("rim_specialists", DEFAULT_CONCEPT_DIM));
 
     if !grounding_ckpt.is_file() {
         return Err(format!(
@@ -1711,7 +1729,7 @@ fn run_train_rim(args: &[String]) -> Result<(), String> {
         .load_checkpoint(&grounding_ckpt)
         .map_err(|e| format!("failed to load grounding checkpoint: {e}"))?;
 
-    println!("=== Hydrating 256d WordNet + CIFAR-100 Semantic Space ===");
+    println!("=== Hydrating {DEFAULT_CONCEPT_DIM}d WordNet + CIFAR-100 Semantic Space ===");
     let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
         .map_err(|e| format!("hydration failed: {e}"))?;
     println!("Hydrated {} real WordNet concepts.\n", mem.concept_count());
@@ -1772,9 +1790,9 @@ fn run_train_rim(args: &[String]) -> Result<(), String> {
     trained_bank
         .save_checkpoint(&rim_ckpt_path)
         .map_err(|e| format!("RIM checkpoint save failed: {e}"))?;
-    println!("\nSaved 256d RIM Specialists checkpoint: {}\n", rim_ckpt_path.display());
+    println!("\nSaved {DEFAULT_CONCEPT_DIM}d RIM Specialists checkpoint: {}\n", rim_ckpt_path.display());
 
-    println!("=== Held-Out 4-Category Zero-Shot Concept Induction Benchmark (256d WordNet) ===");
+    println!("=== Held-Out 4-Category Zero-Shot Concept Induction Benchmark ({DEFAULT_CONCEPT_DIM}d WordNet) ===");
     let frames = zero_shot_unseen_test_frames();
     let zs = evaluate_zero_shot_generalization(&mem, &frames)
         .map_err(|e| format!("zero-shot eval failed: {e}"))?;
@@ -1809,9 +1827,9 @@ fn run_train_pt(args: &[String]) -> Result<(), String> {
     let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
-    let grounding_ckpt = data_root.join("checkpoints").join("grounding_256d.bpk");
-    let ws_ckpt = data_root.join("checkpoints").join("workspace_jepa_256d.bpk");
-    let rim_ckpt = data_root.join("checkpoints").join("rim_specialists_256d.bpk");
+    let grounding_ckpt = data_root.join("checkpoints").join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let ws_ckpt = data_root.join("checkpoints").join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM));
+    let rim_ckpt = data_root.join("checkpoints").join(ckpt_name("rim_specialists", DEFAULT_CONCEPT_DIM));
     let frame_ckpt = data_root
         .join("checkpoints")
         .join("frame_learner_bilingual.json");
@@ -1840,7 +1858,7 @@ fn run_train_pt(args: &[String]) -> Result<(), String> {
         .load_checkpoint(&grounding_ckpt)
         .map_err(|e| format!("failed to load grounding checkpoint: {e}"))?;
 
-    println!("=== Hydrating 256d WordNet + CIFAR-100 Semantic Space ===");
+    println!("=== Hydrating {DEFAULT_CONCEPT_DIM}d WordNet + CIFAR-100 Semantic Space ===");
     let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
         .map_err(|e| format!("hydration failed: {e}"))?;
     println!("Hydrated {} real WordNet concepts.", mem.concept_count());
@@ -1916,7 +1934,7 @@ fn run_train_pt(args: &[String]) -> Result<(), String> {
         frame_ckpt.display()
     );
 
-    println!("=== Bilingual Evaluation & Cross-Lingual Transfer (256d WordNet) ===");
+    println!("=== Bilingual Evaluation & Cross-Lingual Transfer ({DEFAULT_CONCEPT_DIM}d WordNet) ===");
     let eval = evaluate_bilingual_transfer(&mut engine, &baseline)
         .map_err(|e| format!("bilingual evaluation failed: {e}"))?;
     println!(
@@ -1997,8 +2015,8 @@ fn run_train_policy(args: &[String]) -> Result<(), String> {
     let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
-    let grounding_ckpt = data_root.join("checkpoints").join("grounding_256d.bpk");
-    let policy_ckpt_path = data_root.join("checkpoints").join("policy_256d.bpk");
+    let grounding_ckpt = data_root.join("checkpoints").join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let policy_ckpt_path = data_root.join("checkpoints").join(ckpt_name("policy", DEFAULT_CONCEPT_DIM));
 
     let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
     print_hardware_report(&adapter_desc);
@@ -2019,7 +2037,10 @@ fn run_train_policy(args: &[String]) -> Result<(), String> {
         hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
             .map_err(|e| format!("hydration failed: {e}"))?
     } else {
-        println!("grounding_256d.bpk not found; falling back to 256d starter memory.");
+        println!(
+            "grounding_{}d.bpk not found; falling back to {}d starter memory.",
+            DEFAULT_CONCEPT_DIM, DEFAULT_CONCEPT_DIM
+        );
         seed_english_lexicon(DEFAULT_CONCEPT_DIM)
     };
 
@@ -2118,7 +2139,7 @@ fn load_engine_for_session(
         println!("Initialized 64d starter memory ({} concepts).", mem.concept_count());
         (mem, None, false)
     } else {
-        let grounding_ckpt = data_root.join("checkpoints").join("grounding_256d.bpk");
+        let grounding_ckpt = data_root.join("checkpoints").join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
         if grounding_ckpt.is_file() {
             let (mem, cache_hit) = load_or_hydrate_cached_memory(
                 &data_root.join("cache"),
@@ -2128,7 +2149,7 @@ fn load_engine_for_session(
             )
             .map_err(|e| format!("cached hydration failed: {e}"))?;
             println!(
-                "Hydrated {} WordNet 256d concepts in {:.2}s ({}).",
+                "Hydrated {} WordNet {DEFAULT_CONCEPT_DIM}d concepts in {:.2}s ({}).",
                 mem.concept_count(),
                 t_start.elapsed().as_secs_f64(),
                 if cache_hit {
@@ -2140,7 +2161,10 @@ fn load_engine_for_session(
             (mem, None, false)
         } else {
             let mem = seed_english_lexicon(64);
-            println!("No 256d checkpoints found; initialized 64d starter memory.");
+            println!(
+            "No {}d checkpoints found; initialized 64d starter memory.",
+            DEFAULT_CONCEPT_DIM
+        );
             (mem, None, false)
         }
     };
@@ -2152,7 +2176,7 @@ fn load_engine_for_session(
         memory_decay: 0.05,
     };
     let ws_model = if dim == DEFAULT_CONCEPT_DIM {
-        let p = data_root.join("checkpoints").join("workspace_jepa_256d.bpk");
+        let p = data_root.join("checkpoints").join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM));
         if p.is_file() {
             WorkspaceModel::new(&ws_cfg, &infer_device)
                 .load_checkpoint(&p)
@@ -2166,21 +2190,21 @@ fn load_engine_for_session(
 
     let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg, device);
     if dim == DEFAULT_CONCEPT_DIM {
-        let rim_p = data_root.join("checkpoints").join("rim_specialists_256d.bpk");
+        let rim_p = data_root.join("checkpoints").join(ckpt_name("rim_specialists", DEFAULT_CONCEPT_DIM));
         if rim_p.is_file() {
             let rim = RimSpecialistBank::new(&RimConfig::for_dim(dim), &infer_device)
                 .load_checkpoint(&rim_p)
                 .map_err(|e| format!("failed loading RIM checkpoint: {e}"))?;
             engine = engine.with_rim_bank(rim);
         }
-        let pol_p = data_root.join("checkpoints").join("policy_256d.bpk");
+        let pol_p = data_root.join("checkpoints").join(ckpt_name("policy", DEFAULT_CONCEPT_DIM));
         if pol_p.is_file() {
             let pol = ActiveInferencePolicy::new(&PolicyConfig::for_dim(dim), &infer_device)
                 .load_checkpoint(&pol_p)
                 .map_err(|e| format!("failed loading policy checkpoint: {e}"))?;
             engine = engine.with_policy(pol);
         }
-        let speech_p = data_root.join("checkpoints").join("speech_decoder_256d.bpk");
+        let speech_p = data_root.join("checkpoints").join(ckpt_name("speech_decoder", DEFAULT_CONCEPT_DIM));
         if speech_p.is_file() {
             let dec = HostSpeechDecoderCache::load_checkpoint(&speech_p, dim, &infer_device)
                 .map_err(|e| format!("failed loading speech decoder checkpoint: {e}"))?;
@@ -2221,7 +2245,7 @@ fn run_neurogenesis_demo() -> Result<(), String> {
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
     let ckpt_dir = data_root.join("checkpoints");
-    let ground_ckpt = ckpt_dir.join("grounding_256d.bpk");
+    let ground_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
     if !ground_ckpt.is_file() {
         return Err(format!(
             "missing checkpoint '{}'. Run `noema train-grounding` first.",
@@ -2253,7 +2277,7 @@ fn run_neurogenesis_demo() -> Result<(), String> {
         memory_decay: 0.05,
     };
     let ws_model = {
-        let p = ckpt_dir.join("workspace_jepa_256d.bpk");
+        let p = ckpt_dir.join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM));
         if p.is_file() {
             WorkspaceModel::new(&ws_cfg, &infer_device)
                 .load_checkpoint(&p)
@@ -2265,14 +2289,14 @@ fn run_neurogenesis_demo() -> Result<(), String> {
     let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg, gpu_device)
         .with_neurogenesis_config(NeurogenesisConfig::default());
 
-    let rim_p = ckpt_dir.join("rim_specialists_256d.bpk");
+    let rim_p = ckpt_dir.join(ckpt_name("rim_specialists", DEFAULT_CONCEPT_DIM));
     if rim_p.is_file() {
         let rim = RimSpecialistBank::new(&RimConfig::for_dim(DEFAULT_CONCEPT_DIM), &infer_device)
             .load_checkpoint(&rim_p)
             .map_err(|e| format!("RIM checkpoint error: {e}"))?;
         engine = engine.with_rim_bank(rim);
     }
-    let pol_p = ckpt_dir.join("policy_256d.bpk");
+    let pol_p = ckpt_dir.join(ckpt_name("policy", DEFAULT_CONCEPT_DIM));
     if pol_p.is_file() {
         let pol = ActiveInferencePolicy::new(&PolicyConfig::for_dim(DEFAULT_CONCEPT_DIM), &infer_device)
             .load_checkpoint(&pol_p)
@@ -2430,7 +2454,7 @@ fn run_plasticity_demo() -> Result<(), String> {
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
     let ckpt_dir = data_root.join("checkpoints");
-    let ground_ckpt = ckpt_dir.join("grounding_256d.bpk");
+    let ground_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
     if !ground_ckpt.is_file() {
         return Err(format!(
             "missing checkpoint '{}'. Run `noema train-grounding` first.",
@@ -2462,9 +2486,9 @@ fn run_plasticity_demo() -> Result<(), String> {
         dim: DEFAULT_CONCEPT_DIM,
         memory_decay: 0.05,
     };
-    let ws_model = if ckpt_dir.join("workspace_jepa_256d.bpk").is_file() {
+    let ws_model = if ckpt_dir.join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM)).is_file() {
         WorkspaceModel::new(&ws_cfg, &infer_device)
-            .load_checkpoint(&ckpt_dir.join("workspace_jepa_256d.bpk"))
+            .load_checkpoint(&ckpt_dir.join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM)))
             .map_err(|e| format!("failed loading workspace checkpoint: {e}"))?
     } else {
         WorkspaceModel::new(&ws_cfg, &infer_device)
@@ -2481,9 +2505,9 @@ fn run_plasticity_demo() -> Result<(), String> {
             min_live_jepa_windows: 2,
             min_jepa_surprise: 0.25,
             jepa_steps: 8,
-            jepa_lr: 3.0e-3,
+            jepa_lr: 2.0e-3,
             policy_steps: 18,
-            policy_lr: 4.0e-3,
+            policy_lr: 2.0e-3,
             lambda_policy_distill: 1.45,
             explicit_feedback_weight: 4.5,
             anchor_policy_count: 96,
@@ -2491,15 +2515,15 @@ fn run_plasticity_demo() -> Result<(), String> {
             ..Default::default()
         });
 
-    if ckpt_dir.join("rim_specialists_256d.bpk").is_file() {
+    if ckpt_dir.join(ckpt_name("rim_specialists", DEFAULT_CONCEPT_DIM)).is_file() {
         let rim = RimSpecialistBank::new(&RimConfig::for_dim(DEFAULT_CONCEPT_DIM), &infer_device)
-            .load_checkpoint(&ckpt_dir.join("rim_specialists_256d.bpk"))
+            .load_checkpoint(&ckpt_dir.join(ckpt_name("rim_specialists", DEFAULT_CONCEPT_DIM)))
             .map_err(|e| format!("failed loading RIM checkpoint: {e}"))?;
         engine = engine.with_rim_bank(rim);
     }
-    if ckpt_dir.join("policy_256d.bpk").is_file() {
+    if ckpt_dir.join(ckpt_name("policy", DEFAULT_CONCEPT_DIM)).is_file() {
         let pol = ActiveInferencePolicy::new(&PolicyConfig::for_dim(DEFAULT_CONCEPT_DIM), &infer_device)
-            .load_checkpoint(&ckpt_dir.join("policy_256d.bpk"))
+            .load_checkpoint(&ckpt_dir.join(ckpt_name("policy", DEFAULT_CONCEPT_DIM)))
             .map_err(|e| format!("failed loading policy checkpoint: {e}"))?;
         engine = engine.with_policy(pol);
     }
@@ -2706,13 +2730,13 @@ fn run_plasticity_demo() -> Result<(), String> {
     Ok(())
 }
 
-fn build_grounded_256d_engine(
+fn build_grounded_default_engine(
     sleep_cfg: noema_memory::SleepConfig,
 ) -> Result<(CognitiveEngine, Device), String> {
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
     let ckpt_dir = data_root.join("checkpoints");
-    let ground_ckpt = ckpt_dir.join("grounding_256d.bpk");
+    let ground_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
     if !ground_ckpt.is_file() {
         return Err(format!(
             "missing checkpoint '{}'. Run `noema train-grounding` first.",
@@ -2744,9 +2768,9 @@ fn build_grounded_256d_engine(
         dim: DEFAULT_CONCEPT_DIM,
         memory_decay: 0.05,
     };
-    let ws_model = if ckpt_dir.join("workspace_jepa_256d.bpk").is_file() {
+    let ws_model = if ckpt_dir.join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM)).is_file() {
         WorkspaceModel::new(&ws_cfg, &infer_device)
-            .load_checkpoint(&ckpt_dir.join("workspace_jepa_256d.bpk"))
+            .load_checkpoint(&ckpt_dir.join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM)))
             .map_err(|e| format!("failed loading workspace checkpoint: {e}"))?
     } else {
         WorkspaceModel::new(&ws_cfg, &infer_device)
@@ -2754,15 +2778,15 @@ fn build_grounded_256d_engine(
     let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg, gpu_device.clone())
         .with_sleep_config(sleep_cfg);
 
-    if ckpt_dir.join("rim_specialists_256d.bpk").is_file() {
+    if ckpt_dir.join(ckpt_name("rim_specialists", DEFAULT_CONCEPT_DIM)).is_file() {
         let rim = RimSpecialistBank::new(&RimConfig::for_dim(DEFAULT_CONCEPT_DIM), &infer_device)
-            .load_checkpoint(&ckpt_dir.join("rim_specialists_256d.bpk"))
+            .load_checkpoint(&ckpt_dir.join(ckpt_name("rim_specialists", DEFAULT_CONCEPT_DIM)))
             .map_err(|e| format!("failed loading RIM checkpoint: {e}"))?;
         engine = engine.with_rim_bank(rim);
     }
-    if ckpt_dir.join("policy_256d.bpk").is_file() {
+    if ckpt_dir.join(ckpt_name("policy", DEFAULT_CONCEPT_DIM)).is_file() {
         let pol = ActiveInferencePolicy::new(&PolicyConfig::for_dim(DEFAULT_CONCEPT_DIM), &infer_device)
-            .load_checkpoint(&ckpt_dir.join("policy_256d.bpk"))
+            .load_checkpoint(&ckpt_dir.join(ckpt_name("policy", DEFAULT_CONCEPT_DIM)))
             .map_err(|e| format!("failed loading policy checkpoint: {e}"))?;
         engine = engine.with_policy(pol);
     }
@@ -2776,7 +2800,7 @@ fn build_grounded_256d_engine(
 }
 
 fn run_modality_demo() -> Result<(), String> {
-    let (mut engine, gpu_device) = build_grounded_256d_engine(noema_memory::SleepConfig {
+    let (mut engine, gpu_device) = build_grounded_default_engine(noema_memory::SleepConfig {
         idle_trigger_streak: 8,
         sleep_interval_ticks: 12,
         ..Default::default()
@@ -3108,7 +3132,7 @@ fn demo_cobalt_grid(w: u32, h: u32, shift_x: i32, brightness: f32) -> RgbImageFr
 }
 
 fn run_perceptual_demo() -> Result<(), String> {
-    let (mut engine, gpu_device) = build_grounded_256d_engine(noema_memory::SleepConfig {
+    let (mut engine, gpu_device) = build_grounded_default_engine(noema_memory::SleepConfig {
         idle_trigger_streak: 8,
         sleep_interval_ticks: 16,
         ..Default::default()
@@ -3548,7 +3572,7 @@ fn is_stream_milestone(actions: &[CognitiveAction]) -> bool {
 
 fn run_stream_demo(args: &[String]) -> Result<(), String> {
     let tick_hz = parse_f32_flag(args, "--hz", 15.0)?;
-    let (mut engine, _gpu_device) = build_grounded_256d_engine(noema_memory::SleepConfig {
+    let (mut engine, _gpu_device) = build_grounded_default_engine(noema_memory::SleepConfig {
         idle_trigger_streak: 12,
         sleep_interval_ticks: 16,
         ..Default::default()
@@ -3841,8 +3865,8 @@ fn run_train_speech(args: &[String]) -> Result<(), String> {
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
     let ckpt_dir = data_root.join("checkpoints");
-    let ground_ckpt = ckpt_dir.join("grounding_256d.bpk");
-    let speech_ckpt = ckpt_dir.join("speech_decoder_256d.bpk");
+    let ground_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let speech_ckpt = ckpt_dir.join(ckpt_name("speech_decoder", DEFAULT_CONCEPT_DIM));
 
     if !ground_ckpt.is_file() {
         return Err(format!(
@@ -3858,7 +3882,7 @@ fn run_train_speech(args: &[String]) -> Result<(), String> {
         load_or_hydrate_cached_memory(&cache_dir, &ground_ckpt, max_concepts, &gpu_device)
             .map_err(|e| format!("hydration failed: {e}"))?;
     println!(
-        "Loaded {} WordNet 256d concepts (cache_hit={cache_hit}).",
+        "Loaded {} WordNet {DEFAULT_CONCEPT_DIM}d concepts (cache_hit={cache_hit}).",
         mem.concept_count()
     );
 
@@ -3941,8 +3965,8 @@ fn run_speech_demo(args: &[String]) -> Result<(), String> {
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
     let ckpt_dir = data_root.join("checkpoints");
-    let ground_ckpt = ckpt_dir.join("grounding_256d.bpk");
-    let speech_ckpt = ckpt_dir.join("speech_decoder_256d.bpk");
+    let ground_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let speech_ckpt = ckpt_dir.join(ckpt_name("speech_decoder", DEFAULT_CONCEPT_DIM));
     if !ground_ckpt.is_file() {
         return Err(format!(
             "missing checkpoint '{}'. Run `noema train-grounding` first.",
@@ -3971,7 +3995,7 @@ fn run_speech_demo(args: &[String]) -> Result<(), String> {
         dim,
         memory_decay: 0.05,
     };
-    let ws_p = ckpt_dir.join("workspace_jepa_256d.bpk");
+    let ws_p = ckpt_dir.join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM));
     let ws_model = if ws_p.is_file() {
         WorkspaceModel::new(&ws_cfg, &infer_device)
             .load_checkpoint(&ws_p)
@@ -3987,14 +4011,14 @@ fn run_speech_demo(args: &[String]) -> Result<(), String> {
             min_unify_strength: 0.90,
             ..Default::default()
         });
-    let rim_p = ckpt_dir.join("rim_specialists_256d.bpk");
+    let rim_p = ckpt_dir.join(ckpt_name("rim_specialists", DEFAULT_CONCEPT_DIM));
     if rim_p.is_file() {
         let rim = RimSpecialistBank::new(&RimConfig::for_dim(dim), &infer_device)
             .load_checkpoint(&rim_p)
             .map_err(|e| format!("RIM ckpt error: {e}"))?;
         engine = engine.with_rim_bank(rim);
     }
-    let pol_p = ckpt_dir.join("policy_256d.bpk");
+    let pol_p = ckpt_dir.join(ckpt_name("policy", DEFAULT_CONCEPT_DIM));
     if pol_p.is_file() {
         let pol = ActiveInferencePolicy::new(&PolicyConfig::for_dim(dim), &infer_device)
             .load_checkpoint(&pol_p)
@@ -4282,7 +4306,7 @@ fn build_embodied_engine(
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
     let ckpt_dir = data_root.join("checkpoints");
-    let ground_ckpt = ckpt_dir.join("grounding_256d.bpk");
+    let ground_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
     if !ground_ckpt.is_file() {
         return Err(format!(
             "missing checkpoint '{}'. Run `noema train-grounding` first.",
@@ -4302,7 +4326,7 @@ fn build_embodied_engine(
         dim,
         memory_decay: 0.05,
     };
-    let ws_p = ckpt_dir.join("workspace_jepa_256d.bpk");
+    let ws_p = ckpt_dir.join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM));
     let ws_model = if ws_p.is_file() {
         WorkspaceModel::new(&ws_cfg, &infer_device)
             .load_checkpoint(&ws_p)
@@ -4327,14 +4351,14 @@ fn build_embodied_engine(
             jepa_lr: 3.0e-3,
             ..Default::default()
         });
-    let rim_p = ckpt_dir.join("rim_specialists_256d.bpk");
+    let rim_p = ckpt_dir.join(ckpt_name("rim_specialists", DEFAULT_CONCEPT_DIM));
     if rim_p.is_file() {
         let rim = RimSpecialistBank::new(&RimConfig::for_dim(dim), &infer_device)
             .load_checkpoint(&rim_p)
             .map_err(|e| format!("RIM ckpt error: {e}"))?;
         engine = engine.with_rim_bank(rim);
     }
-    let pol_p = ckpt_dir.join("policy_256d.bpk");
+    let pol_p = ckpt_dir.join(ckpt_name("policy", DEFAULT_CONCEPT_DIM));
     if pol_p.is_file() {
         let pol = ActiveInferencePolicy::new(&PolicyConfig::for_dim(dim), &infer_device)
             .load_checkpoint(&pol_p)
@@ -4347,7 +4371,7 @@ fn build_embodied_engine(
             .map_err(|e| format!("frame learner error: {e}"))?;
         engine = engine.with_frame_learner(fl);
     }
-    let speech_p = ckpt_dir.join("speech_decoder_256d.bpk");
+    let speech_p = ckpt_dir.join(ckpt_name("speech_decoder", DEFAULT_CONCEPT_DIM));
     if speech_p.is_file() {
         let dec = HostSpeechDecoderCache::load_checkpoint(&speech_p, dim, &infer_device)
             .map_err(|e| format!("speech decoder load failed: {e}"))?;
@@ -6390,5 +6414,351 @@ fn run_chat_attached(socket_path: &Path, lang_arg: &str) -> Result<(), String> {
     }
 
     println!("Detached from noema daemon (background service continues running).");
+    Ok(())
+}
+
+fn encode_coco_split_pairs(
+    grounding_model: &ConceptualGroundingModel,
+    records: &[noema_workspace::CocoImageRecord],
+    device: &Device,
+) -> Result<Vec<VisionTextPair>, String> {
+    let dim = grounding_model.dim();
+    let mut all_caps = Vec::new();
+    let mut counts = Vec::with_capacity(records.len());
+    for rec in records {
+        counts.push(rec.captions.len());
+        all_caps.extend(rec.captions.iter().cloned());
+    }
+    let flat_embs = encode_raw_glosses_matrix(grounding_model, &all_caps, device)
+        .map_err(|e| format!("COCO caption text encoding failed: {e}"))?;
+    let mut pairs = Vec::with_capacity(records.len());
+    let mut cursor = 0usize;
+    for (rec, cnt) in records.iter().zip(counts) {
+        let mut text_embs = Vec::with_capacity(cnt);
+        for _ in 0..cnt {
+            text_embs.push(flat_embs[cursor * dim..(cursor + 1) * dim].to_vec());
+            cursor += 1;
+        }
+        pairs.push(VisionTextPair {
+            chw_64: rec.chw_64.clone(),
+            raw_96: rec.raw_96.clone(),
+            text_embs,
+        });
+    }
+    Ok(pairs)
+}
+
+struct Esc50Encoded {
+    train: Vec<AudioClassSample>,
+    test: Vec<AudioClassSample>,
+    class_embs: Vec<Vec<f32>>,
+}
+
+fn encode_esc50_targets(
+    grounding_model: &ConceptualGroundingModel,
+    esc: &Esc50Dataset,
+    device: &Device,
+) -> Result<Esc50Encoded, String> {
+    let dim = grounding_model.dim();
+    let cat_glosses: Vec<String> = esc
+        .categories
+        .iter()
+        .map(|c| format!("{c} sound acoustic audio"))
+        .collect();
+    let flat_cat = encode_raw_glosses_matrix(grounding_model, &cat_glosses, device)
+        .map_err(|e| format!("ESC-50 category encoding failed: {e}"))?;
+    let class_embs: Vec<Vec<f32>> = flat_cat.chunks_exact(dim).map(<[f32]>::to_vec).collect();
+    let map_clips = |recs: &[noema_workspace::Esc50ClipRecord]| -> Vec<AudioClassSample> {
+        recs.iter()
+            .map(|r| AudioClassSample {
+                mel_40x64: r.mel_40x64.clone(),
+                raw_64: r.raw_64.clone(),
+                class_idx: r.target,
+            })
+            .collect()
+    };
+    Ok(Esc50Encoded {
+        train: map_clips(&esc.train),
+        test: map_clips(&esc.test),
+        class_embs,
+    })
+}
+
+fn run_train_encoders(args: &[String]) -> Result<(), String> {
+    let vision_epochs = parse_usize_flag(args, "--vision-epochs", 28)?;
+    let audio_epochs = parse_usize_flag(args, "--audio-epochs", 45)?;
+    let max_coco = parse_usize_flag(args, "--max-coco", 5000)?;
+
+    let data_root = default_data_root();
+    let datasets_dir = data_root.join("cache").join("datasets");
+    let ckpt_dir = data_root.join("checkpoints");
+    let ground_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let vision_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
+    let audio_ckpt = ckpt_dir.join(ckpt_name("audio_encoder", DEFAULT_CONCEPT_DIM));
+
+    if !ground_ckpt.is_file() {
+        return Err(format!(
+            "missing grounding checkpoint '{}'. Run `noema train-grounding` first.",
+            ground_ckpt.display()
+        ));
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let infer_device = gpu_device.clone().without_autodiff();
+    let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&ground_ckpt)
+        .map_err(|e| format!("failed to load grounding checkpoint: {e}"))?;
+
+    // 1. Train VisionEncoder512 on COCO val2017 natural images + captions
+    println!("=== Loading COCO val2017 Natural Images (max_images={max_coco}) ===");
+    let coco = CocoValDataset::load(&datasets_dir, max_coco)
+        .map_err(|e| format!("COCO load failed: {e}"))?;
+    let coco_train = encode_coco_split_pairs(&grounding_model, &coco.train, &infer_device)?;
+    let coco_test = encode_coco_split_pairs(&grounding_model, &coco.test, &infer_device)?;
+    println!(
+        "COCO val2017 ready: {} train photos / {} unseen test photos ({DEFAULT_CONCEPT_DIM}d targets).",
+        coco_train.len(),
+        coco_test.len()
+    );
+
+    let vis_cfg = EncoderTrainConfig {
+        epochs: vision_epochs,
+        batch_size: 64,
+        max_lr: 2.0e-3,
+        min_lr: 2.0e-4,
+        ..EncoderTrainConfig::default()
+    };
+    let train_device = gpu_device.clone().autodiff();
+    train_device.seed(42);
+    let vis_init = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &train_device);
+    println!("\n=== Training VisionEncoder{DEFAULT_CONCEPT_DIM} on GPU ({vision_epochs} epochs) ===");
+    let (vis_trained, _) =
+        train_vision_encoder(vis_init, &coco_train, &coco_test, &vis_cfg, &gpu_device, |r| {
+            if r.epoch == 1 || r.epoch % 5 == 0 || r.epoch == vision_epochs {
+                println!(
+                    "Vision Ep {:02}/{:02} | loss={:.4} (nce={:.4}, pred={:.4}, sig={:.4}) | val_R@1={:.1}% val_cos={:.3} | {:.2}s",
+                    r.epoch,
+                    vision_epochs,
+                    r.train_loss,
+                    r.train_contrastive,
+                    r.train_pred_align,
+                    r.train_sigreg,
+                    r.val_metric_top1 * 100.0,
+                    r.val_mean_pos_cos,
+                    r.elapsed_secs
+                );
+            }
+        })
+        .map_err(|e| format!("vision encoder training failed: {e}"))?;
+
+    vis_trained
+        .save_checkpoint(&vision_ckpt)
+        .map_err(|e| format!("save vision encoder failed: {e}"))?;
+    let vis_eval = evaluate_vision_encoder(&vis_trained, &coco_train, &coco_test, &gpu_device)
+        .map_err(|e| format!("vision eval failed: {e}"))?;
+    println!("\nSaved VisionEncoder{DEFAULT_CONCEPT_DIM}: {}", vision_ckpt.display());
+    println!(
+        "Unseen COCO val2017 ({} photos) Neural VisionEncoder{DEFAULT_CONCEPT_DIM}: R@1={:.2}% R@5={:.2}% R@10={:.2}% | cos={:.3}",
+        vis_eval.test_count,
+        vis_eval.neural_r1 * 100.0,
+        vis_eval.neural_r5 * 100.0,
+        vis_eval.neural_r10 * 100.0,
+        vis_eval.neural_mean_pos_cos
+    );
+    println!(
+        "Baseline handcrafted 96d+Linear:                               R@1={:.2}% R@5={:.2}% R@10={:.2}% | cos={:.3} (fixed96 R@1={:.2}%)",
+        vis_eval.baseline_linear96_r1 * 100.0,
+        vis_eval.baseline_linear96_r5 * 100.0,
+        vis_eval.baseline_linear96_r10 * 100.0,
+        vis_eval.baseline_linear96_cos,
+        vis_eval.baseline_fixed96_r1 * 100.0
+    );
+
+    // 2. Train AudioEncoder512 on ESC-50 Folds 1..=4 -> held-out Fold 5 (50 classes)
+    println!("\n=== Loading ESC-50 Environmental Audio (Folds 1..4 train / Fold 5 held-out) ===");
+    let esc = Esc50Dataset::load(&datasets_dir).map_err(|e| format!("ESC-50 load failed: {e}"))?;
+    let esc_enc = encode_esc50_targets(&grounding_model, &esc, &infer_device)?;
+    let (esc_train, esc_test, esc_cats) = (esc_enc.train, esc_enc.test, esc_enc.class_embs);
+    println!(
+        "ESC-50 ready: {} train clips / {} Fold-5 unseen test clips across {} categories.",
+        esc_train.len(),
+        esc_test.len(),
+        esc_cats.len()
+    );
+
+    let aud_cfg = EncoderTrainConfig {
+        epochs: audio_epochs,
+        batch_size: 64,
+        max_lr: 2.5e-3,
+        min_lr: 2.0e-4,
+        ..EncoderTrainConfig::default()
+    };
+    train_device.seed(108);
+    let aud_init = NeuralAudioEncoder::new(DEFAULT_CONCEPT_DIM, &train_device);
+    println!("\n=== Training AudioEncoder{DEFAULT_CONCEPT_DIM} on GPU ({audio_epochs} epochs) ===");
+    let (aud_trained, _) = train_audio_encoder(
+        aud_init,
+        &esc_train,
+        &esc_test,
+        &esc_cats,
+        &aud_cfg,
+        &gpu_device,
+        |r| {
+            if r.epoch == 1 || r.epoch % 5 == 0 || r.epoch == audio_epochs {
+                println!(
+                    "Audio Ep {:02}/{:02}  | loss={:.4} (ce={:.4}, pred={:.4}, sig={:.4}) | val_Top1={:.1}% val_cos={:.3} | {:.2}s",
+                    r.epoch,
+                    audio_epochs,
+                    r.train_loss,
+                    r.train_contrastive,
+                    r.train_pred_align,
+                    r.train_sigreg,
+                    r.val_metric_top1 * 100.0,
+                    r.val_mean_pos_cos,
+                    r.elapsed_secs
+                );
+            }
+        },
+    )
+    .map_err(|e| format!("audio encoder training failed: {e}"))?;
+
+    aud_trained
+        .save_checkpoint(&audio_ckpt)
+        .map_err(|e| format!("save audio encoder failed: {e}"))?;
+    let aud_eval =
+        evaluate_audio_encoder(&aud_trained, &esc_train, &esc_test, &esc_cats, &gpu_device)
+            .map_err(|e| format!("audio eval failed: {e}"))?;
+    println!("\nSaved AudioEncoder{DEFAULT_CONCEPT_DIM}: {}", audio_ckpt.display());
+    println!(
+        "Unseen ESC-50 Fold-5 ({} clips, {} classes) Neural AudioEncoder{DEFAULT_CONCEPT_DIM}: Top-1={:.2}% Top-5={:.2}% | cos={:.3}",
+        aud_eval.test_count,
+        aud_eval.num_classes,
+        aud_eval.neural_top1 * 100.0,
+        aud_eval.neural_top5 * 100.0,
+        aud_eval.neural_mean_pos_cos
+    );
+    println!(
+        "Baseline handcrafted 64d+Linear:                                            Top-1={:.2}% Top-5={:.2}% | cos={:.3}",
+        aud_eval.baseline_linear64_top1 * 100.0,
+        aud_eval.baseline_linear64_top5 * 100.0,
+        aud_eval.baseline_linear64_cos
+    );
+
+    Ok(())
+}
+
+fn run_encoders_demo(args: &[String]) -> Result<(), String> {
+    let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
+    let max_coco = parse_usize_flag(args, "--max-coco", 1000)?;
+    let data_root = default_data_root();
+    let cache_dir = data_root.join("cache");
+    let datasets_dir = cache_dir.join("datasets");
+    let ckpt_dir = data_root.join("checkpoints");
+    let ground_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let vision_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
+    let audio_ckpt = ckpt_dir.join(ckpt_name("audio_encoder", DEFAULT_CONCEPT_DIM));
+
+    for (name, p) in [
+        ("grounding", &ground_ckpt),
+        ("vision_encoder", &vision_ckpt),
+        ("audio_encoder", &audio_ckpt),
+    ] {
+        if !p.is_file() {
+            return Err(format!(
+                "missing {name} checkpoint '{}'. Run `noema train-grounding` and `noema train-encoders` first.",
+                p.display()
+            ));
+        }
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let infer_device = gpu_device.clone().without_autodiff();
+
+    let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&ground_ckpt)
+        .map_err(|e| format!("failed to load grounding checkpoint: {e}"))?;
+    let vision_enc = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&vision_ckpt)
+        .map_err(|e| format!("failed to load vision encoder: {e}"))?;
+    let audio_enc = NeuralAudioEncoder::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&audio_ckpt)
+        .map_err(|e| format!("failed to load audio encoder: {e}"))?;
+    let (mem, cache_hit) =
+        load_or_hydrate_cached_memory(&cache_dir, &ground_ckpt, max_concepts, &infer_device)
+            .map_err(|e| format!("memory hydration failed: {e}"))?;
+    println!(
+        "Loaded {DEFAULT_CONCEPT_DIM}d Neural Vision+Audio Encoders & {} WordNet concepts (cache_hit={cache_hit}).\n",
+        mem.concept_count()
+    );
+
+    let coco = CocoValDataset::load(&datasets_dir, max_coco)
+        .map_err(|e| format!("COCO load failed: {e}"))?;
+    let coco_train = encode_coco_split_pairs(&grounding_model, &coco.train, &infer_device)?;
+    let coco_test = encode_coco_split_pairs(&grounding_model, &coco.test, &infer_device)?;
+    let vis_eval = evaluate_vision_encoder(&vision_enc, &coco_train, &coco_test, &gpu_device)
+        .map_err(|e| format!("vision eval failed: {e}"))?;
+    println!(
+        "COCO Unseen Natural Photos ({} imgs): Neural Vision{DEFAULT_CONCEPT_DIM} R@1={:.2}% R@5={:.2}% R@10={:.2}% vs 96d+Linear R@1={:.2}% (fixed96 R@1={:.2}%)",
+        vis_eval.test_count,
+        vis_eval.neural_r1 * 100.0,
+        vis_eval.neural_r5 * 100.0,
+        vis_eval.neural_r10 * 100.0,
+        vis_eval.baseline_linear96_r1 * 100.0,
+        vis_eval.baseline_fixed96_r1 * 100.0
+    );
+    for (i, rec) in coco.test.iter().take(4).enumerate() {
+        let frame = RgbImageFrame::from_file(&rec.image_path)
+            .map_err(|e| format!("read COCO image failed: {e}"))?;
+        let emb = vision_enc
+            .encode_rgb_frame(&frame, &infer_device)
+            .map_err(|e| format!("encode frame failed: {e}"))?;
+        let (_, top3) = mem.recall(&emb, &[], &LanguageTag::en(), 3);
+        let labels: Vec<String> = top3
+            .into_iter()
+            .map(|(_cid, label, score)| format!("{label}({score:.2})"))
+            .collect();
+        let cap = rec.captions.first().map(String::as_str).unwrap_or("");
+        println!("  [COCO Sample {}] caption=\"{cap}\" -> WordNet top3=[{}]", i + 1, labels.join(", "));
+    }
+
+    let esc = Esc50Dataset::load(&datasets_dir).map_err(|e| format!("ESC-50 load failed: {e}"))?;
+    let esc_enc = encode_esc50_targets(&grounding_model, &esc, &infer_device)?;
+    let (esc_train, esc_test, esc_cats) = (esc_enc.train, esc_enc.test, esc_enc.class_embs);
+    let aud_eval =
+        evaluate_audio_encoder(&audio_enc, &esc_train, &esc_test, &esc_cats, &gpu_device)
+            .map_err(|e| format!("audio eval failed: {e}"))?;
+    println!(
+        "\nESC-50 Fold-5 Unseen Audio ({} clips / 50 classes): Neural Audio{DEFAULT_CONCEPT_DIM} Top-1={:.2}% Top-5={:.2}% vs 64d+Linear Top-1={:.2}% Top-5={:.2}%",
+        aud_eval.test_count,
+        aud_eval.neural_top1 * 100.0,
+        aud_eval.neural_top5 * 100.0,
+        aud_eval.baseline_linear64_top1 * 100.0,
+        aud_eval.baseline_linear64_top5 * 100.0
+    );
+    for clip in esc.test.iter().step_by(80).take(4) {
+        let emb = audio_enc
+            .encode_mel_batch(&clip.mel_40x64, 1, &infer_device)
+            .map_err(|e| format!("audio encode failed: {e}"))?;
+        let mut ranked: Vec<(usize, f32)> = esc_cats
+            .iter()
+            .enumerate()
+            .map(|(ci, tgt)| (ci, noema_core::cosine_similarity(&emb, tgt)))
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let top3: Vec<String> = ranked
+            .into_iter()
+            .take(3)
+            .map(|(ci, sc)| format!("{}({sc:.2})", esc.categories[ci]))
+            .collect();
+        println!(
+            "  [ESC-50 {} | true={}] -> top3=[{}]",
+            clip.filename,
+            clip.category,
+            top3.join(", ")
+        );
+    }
+
     Ok(())
 }

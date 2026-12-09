@@ -129,6 +129,7 @@ pub struct SimWorld2D {
     objects: Vec<WorldObject>,
     sensor_history: VecDeque<Vec<f32>>,
     trail: VecDeque<(f32, f32)>,
+    last_vision_z: Option<Vec<f32>>,
 }
 
 impl SimWorld2D {
@@ -154,6 +155,7 @@ impl SimWorld2D {
             objects: Vec::new(),
             sensor_history: VecDeque::with_capacity(6),
             trail,
+            last_vision_z: None,
         }
     }
 
@@ -243,6 +245,7 @@ impl SimWorld2D {
         self.sensor_history.clear();
         self.trail.clear();
         self.trail.push_back((self.agent.x, self.agent.y));
+        self.last_vision_z = None;
     }
 
     /// Euclidean center-to-center distance from the agent to object `id`.
@@ -489,7 +492,11 @@ impl SimWorld2D {
     /// Captures all active modalities and packs them into `SensoryInput::MultiFrame`.
     pub fn build_sensory_input(&mut self, dim: usize) -> Result<EmbodiedObservation, WorkspaceError> {
         let rgb_frame = self.render_egocentric_rgb()?;
-        let vision_frame = VisionFileOrFramePipeline::new().encode_rgb_frame(&rgb_frame, dim)?;
+        let mut vision_frame = VisionFileOrFramePipeline::new().encode_rgb_frame(&rgb_frame, dim)?;
+        let raw_vis_z = vision_frame.embedding.clone();
+        vision_frame.embedding =
+            crate::perceptual::fuse_pose_and_motion(&raw_vis_z, self.last_vision_z.as_deref(), 0.20);
+        self.last_vision_z = Some(raw_vis_z);
 
         let sensor_channels = self.sample_sensor_channels();
         if self.sensor_history.len() >= 4 {
@@ -1621,6 +1628,7 @@ mod tests {
                     ),
                 ],
                 free_energy: 0.3,
+                epistemic_dispersion: 0.0,
                 actions: if is_idle {
                     vec![CognitiveAction::InternalRuminate]
                 } else {

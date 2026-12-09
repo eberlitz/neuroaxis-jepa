@@ -13,13 +13,14 @@ pub mod train;
 
 use thiserror::Error;
 
-pub use eval::{GroundingMetrics, evaluate_grounding, top_k_cosine};
+pub use eval::{GroundingMetrics, encode_raw_glosses_matrix, evaluate_grounding, top_k_cosine};
 pub use features::{
     MAX_TEXT_FEATURES, VOCAB_BUCKETS, build_concept_text_batch, build_image_batch, cat_to_id,
     pos_to_id,
 };
 pub use hydrate::{
     DEFAULT_INTERACTIVE_CONCEPTS, hydrate_grounded_memory, load_or_hydrate_cached_memory,
+    load_or_hydrate_cached_memory_for_dim,
 };
 pub use lexicon::SelectedLexicon;
 pub use model::{ConceptualGroundingModel, DefinitionProjector, VisionBackbone};

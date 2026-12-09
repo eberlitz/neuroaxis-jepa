@@ -106,7 +106,7 @@ impl Default for SleepPlasticityConfig {
             lambda_jepa_vicreg: 0.30,
             min_live_policy_samples: 12,
             policy_steps: 18,
-            policy_lr: 4.0e-3,
+            policy_lr: 2.0e-3,
             lambda_policy_distill: 1.45,
             explicit_feedback_weight: 4.5,
             max_anchor_drift: 0.45,
@@ -858,6 +858,7 @@ impl SleepPlasticityEngine {
                         memory_vecs,
                         context_targets,
                         next_active_mask,
+                        action_conds: Vec::new(),
                     },
                     init_slots,
                     mean_surprise,
@@ -1159,6 +1160,10 @@ impl SleepPlasticityEngine {
             lambda_var: self.config.lambda_jepa_vicreg,
             lambda_cov: self.config.lambda_jepa_vicreg * 0.08,
             lambda_slot_div: self.config.lambda_jepa_vicreg * 0.35,
+            use_sigreg: true,
+            lambda_sigreg: self.config.lambda_jepa_vicreg,
+            open_loop_horizon: 2,
+            lambda_open_loop: 0.20,
             ..Default::default()
         };
 
@@ -1508,6 +1513,7 @@ fn build_hebbian_anchor_episodes(
             memory_vecs,
             context_targets,
             next_active_mask,
+            action_conds: Vec::new(),
         });
     }
     episodes

@@ -1076,9 +1076,13 @@ impl CognitiveEngine {
             workspace_write * 0.15
         };
 
-        let (next_slots, next_pred, next_context) =
-            self.model
-                .forward_step_full(self.slots.clone(), effective_sensory, effective_memory);
+        let (next_slots, next_pred, next_context, epistemic_disp_t) =
+            self.model.forward_step_full_with_dispersion(
+                self.slots.clone(),
+                effective_sensory,
+                effective_memory,
+                None,
+            );
 
         let top_active_strength = direct_active
             .iter()
@@ -1130,6 +1134,7 @@ impl CognitiveEngine {
                 sparse_weights.reshape([total_rims]),
                 policy_probs_t.reshape([NUM_POLICY_ACTIONS]),
                 free_energy_t.reshape([1]),
+                epistemic_disp_t.reshape([1]),
             ],
             0,
         );
@@ -1214,6 +1219,12 @@ impl CognitiveEngine {
             .copied()
             .filter(|v| v.is_finite())
             .unwrap_or(0.0);
+        let epistemic_dispersion = combined_vals
+            .get(p_start + NUM_POLICY_ACTIONS + 1)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+            .clamp(0.0, 2.0);
 
         let direct_top_strength = direct_active
             .iter()
@@ -1397,8 +1408,12 @@ impl CognitiveEngine {
                         0.0
                     };
                     let rec_term = 0.10 * ((count - 1) as f32).min(3.0) / 3.0;
-                    let uncertainty =
-                        (base + 0.22 * surprise_norm + no_rel + rec_term).clamp(0.35, 0.99);
+                    let uncertainty = (base
+                        + 0.22 * surprise_norm
+                        + 0.25 * epistemic_dispersion
+                        + no_rel
+                        + rec_term)
+                        .clamp(0.35, 0.99);
                     let curiosity_drive = uncertainty
                         * (0.45
                             + 0.35 * prob_of(PolicyActionKind::FocusAssociation)
@@ -1487,6 +1502,7 @@ impl CognitiveEngine {
             active_dynamic_specialists,
             policy_probs,
             free_energy,
+            epistemic_dispersion,
             actions,
         })
     }

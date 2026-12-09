@@ -6,14 +6,16 @@ use std::time::Instant;
 use burn::grad_clipping::GradientClippingConfig;
 use burn::optim::{AdamWConfig, GradientsParams};
 use burn::prelude::*;
-use burn::tensor::TensorData;
+use burn::tensor::{TensorData, activation};
 use noema_core::{
-    ConceptId, LanguageTag, SensoryInput, blend_unit_vecs, cosine_similarity, l2_norm, l2_normalize,
+    ACTION_COND_DIM, ConceptId, LanguageTag, SensoryInput, blend_unit_vecs, cosine_similarity,
+    deterministic_unit_vec, l2_norm, l2_normalize,
 };
 use noema_memory::AssociativeMemory;
 
 use crate::engine::CognitiveEngine;
 use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel, l2_normalize_rows};
+use burn::nn::{LayerNorm, LayerNormConfig, Linear, LinearConfig};
 
 /// One continuous multi-epoch narrative or visual stream used to train/evaluate [`WorkspaceModel`].
 #[derive(Debug, Clone)]
@@ -26,6 +28,8 @@ pub struct WorldEpisode {
     pub context_targets: Vec<Vec<f32>>,
     /// `true` when step `t -> t + 1` has a non-Idle active sensory target `sensory_vecs[t + 1]`.
     pub next_active_mask: Vec<bool>,
+    /// Optional per-step `[ACTION_COND_DIM]` action/skill conditioning vectors (`vec![]` when action-free).
+    pub action_conds: Vec<Vec<f32>>,
 }
 
 /// Hyperparameters for [`train_jepa_bptt`].
@@ -43,6 +47,13 @@ pub struct VicRegJepaConfig {
     pub lambda_cov: f32,
     pub lambda_slot_div: f32,
     pub var_gamma: f32,
+    pub use_sigreg: bool,
+    pub lambda_sigreg: f32,
+    pub sigreg_slices: usize,
+    pub energy_score_beta: f32,
+    pub open_loop_horizon: usize,
+    pub lambda_open_loop: f32,
+    pub lambda_inv_dyn: f32,
 }
 
 impl Default for VicRegJepaConfig {
@@ -56,16 +67,23 @@ impl Default for VicRegJepaConfig {
             weight_decay: 1e-4,
             lambda_pred: 1.0,
             lambda_ctx: 1.0,
-            lambda_var: 0.65,
+            lambda_var: 0.35,
             lambda_cov: 0.04,
             lambda_slot_div: 0.15,
             var_gamma: 1.0,
+            use_sigreg: true,
+            lambda_sigreg: 6.0,
+            sigreg_slices: 32,
+            energy_score_beta: 0.45,
+            open_loop_horizon: 2,
+            lambda_open_loop: 0.30,
+            lambda_inv_dyn: 0.25,
         }
     }
 }
 
-/// Anti-collapse health diagnostics computed on pre-normalization latent representations
-/// and workspace slots.
+/// Anti-collapse & multi-branch health diagnostics computed on pre-normalization latent
+/// representations, future branches, and workspace slots.
 #[derive(Debug, Clone, Default)]
 pub struct VicRegDiagnostics {
     pub var_loss: f32,
@@ -75,6 +93,10 @@ pub struct VicRegDiagnostics {
     pub mean_dim_std: f32,
     pub off_diag_cov_rms: f32,
     pub mean_inter_slot_cos: f32,
+    pub sigreg_loss: f32,
+    pub branch_dispersion: f32,
+    pub open_loop_loss: f32,
+    pub inv_dyn_loss: f32,
 }
 
 /// Per-epoch report emitted by [`train_jepa_bptt`].
@@ -160,6 +182,170 @@ pub fn compute_vicreg_losses(
     (var_loss, cov_loss, slot_div_loss)
 }
 
+/// Linear $O(B \cdot M \cdot D)$ Sketched Isotropic Gaussian Regularizer (`SIGReg`, LeJEPA `2511.08544`)
+/// measuring the weighted characteristic-function discrepancy between pre-normalization projections
+/// `h_raw @ A` and $\mathcal{N}(0, I_D)$ across `num_slices` deterministic unit projections.
+pub fn compute_sigreg_loss(h_raw: Tensor<2>, num_slices: usize, seed: u64) -> Tensor<1> {
+    let [m, d] = h_raw.dims();
+    let device = h_raw.device();
+    let slices = num_slices.max(4);
+    if m < 2 || d == 0 {
+        return Tensor::<1>::zeros([1], &device);
+    }
+
+    // Build deterministic `[D, slices]` unit projection matrix on device.
+    let mut flat = Vec::with_capacity(d * slices);
+    let cols: Vec<Vec<f32>> = (0..slices)
+        .map(|s| deterministic_unit_vec(seed.wrapping_add((s as u64).wrapping_mul(1_000_003)), d))
+        .collect();
+    flat.extend((0..d).flat_map(|r| cols.iter().map(move |col| col[r])));
+    let proj_mat = Tensor::<2>::from_data(TensorData::new(flat, [d, slices]), &device);
+    let u = h_raw.matmul(proj_mat); // [m, slices]
+
+    const KNOTS: [f32; 9] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5];
+    let mut acc: Option<Tensor<1>> = None;
+    for t in KNOTS {
+        let scaled = u.clone().mul_scalar(t);
+        let re = scaled.clone().cos().mean_dim(0);
+        let im = scaled.sin().mean_dim(0);
+        let target_phi = (-0.5f32 * t * t).exp();
+        let knot_loss = (re.sub_scalar(target_phi).square() + im.square())
+            .mean()
+            .mul_scalar(target_phi);
+        acc = Some(match acc {
+            Some(prev) => prev + knot_loss,
+            None => knot_loss,
+        });
+    }
+    acc.map(|v| v.div_scalar(KNOTS.len() as f32))
+        .unwrap_or_else(|| Tensor::<1>::zeros([1], &device))
+}
+
+/// MM-LeJEPA correlated SIGReg target (`2610.24681`) preserving intentional cross-modal correlation
+/// `target_rho` on matched multimodal pairs `(z_a_raw, z_b_raw)` via exact symmetric whitening.
+pub fn compute_correlated_sigreg_loss(
+    z_a_raw: Tensor<2>,
+    z_b_raw: Tensor<2>,
+    target_rho: f32,
+    num_slices: usize,
+    seed: u64,
+) -> Tensor<1> {
+    let rho = target_rho.clamp(-0.95, 0.95);
+    let s_plus = 1.0 / (2.0 * (1.0 + rho)).max(1e-4).sqrt();
+    let s_minus = 1.0 / (2.0 * (1.0 - rho)).max(1e-4).sqrt();
+    let u_plus = (z_a_raw.clone() + z_b_raw.clone()).mul_scalar(s_plus);
+    let u_minus = (z_a_raw - z_b_raw).mul_scalar(s_minus);
+    let l_p = compute_sigreg_loss(u_plus, num_slices, seed);
+    let l_m = compute_sigreg_loss(u_minus, num_slices, seed.wrapping_add(97));
+    (l_p + l_m) * 0.5
+}
+
+/// Computes the $K$-branch spherical Energy Score + soft-WTA branch alignment loss
+/// (`Branch-JEPA` `2607.05238`, preventing centroid collapse under multimodal language/scene futures).
+/// Returns `(loss, mean_branch_dispersion)`.
+pub fn compute_branch_energy_score_loss(
+    pred_branches: Tensor<3>,
+    target_next: Tensor<2>,
+    mask: Tensor<2>,
+    mask_count: f32,
+    beta: f32,
+) -> (Tensor<1>, Tensor<1>) {
+    let [b, nb, _d] = pred_branches.dims();
+    let device = pred_branches.device();
+    if mask_count <= 0.5 || b == 0 || nb == 0 {
+        let z = Tensor::<1>::zeros([1], &device);
+        return (z.clone(), z);
+    }
+
+    let target_exp = target_next.unsqueeze_dim::<3>(1).repeat_dim(1, nb);
+    let cos_to_target = (pred_branches.clone() * target_exp)
+        .sum_dim(2)
+        .reshape([b, nb]); // [b, nb]
+    let dist_to_target = cos_to_target
+        .clone()
+        .mul_scalar(-2.0)
+        .add_scalar(2.0)
+        .clamp_min(1e-5)
+        .sqrt()
+        .mean_dim(1)
+        .reshape([b, 1]);
+
+    // Soft-WTA branch attraction onto the best-matching mode + mild mean-mode anchor.
+    let wta_weights = activation::softmax(cos_to_target.clone().div_scalar(0.15), 1).detach();
+    let cos_losses = cos_to_target.mul_scalar(-1.0).add_scalar(1.0);
+    let best_branch_cos = (cos_losses.clone() * wta_weights)
+        .sum_dim(1)
+        .reshape([b, 1]);
+    let mean_branch_cos = cos_losses.mean_dim(1).reshape([b, 1]);
+
+    let (pair_dist_term, disp_mean) = if nb > 1 {
+        let gram = pred_branches
+            .clone()
+            .matmul(pred_branches.swap_dims(1, 2)); // [b, nb, nb]
+        let eye_b = Tensor::<2>::eye(nb, &device).unsqueeze_dim::<3>(0);
+        let off_mask = eye_b.mul_scalar(-1.0).add_scalar(1.0);
+        let pair_dist = gram
+            .clone()
+            .mul_scalar(-2.0)
+            .add_scalar(2.0)
+            .clamp_min(1e-5)
+            .sqrt()
+            * off_mask.clone();
+        let mean_pair_dist = pair_dist
+            .sum_dims(&[1, 2])
+            .reshape([b, 1])
+            .div_scalar((nb * (nb - 1)) as f32);
+        let off_cos = (gram * off_mask)
+            .sum_dims(&[1, 2])
+            .reshape([b, 1])
+            .div_scalar((nb * (nb - 1)) as f32);
+        let disp = ((off_cos.mul_scalar(-1.0).add_scalar(1.0)) * mask.clone())
+            .sum()
+            .div_scalar(mask_count)
+            .clamp(0.0, 2.0);
+        (mean_pair_dist, disp)
+    } else {
+        (
+            Tensor::<2>::zeros([b, 1], &device),
+            Tensor::<1>::zeros([1], &device),
+        )
+    };
+
+    let energy_score = dist_to_target - pair_dist_term * (beta * 0.5);
+    let combined = energy_score * 0.55 + best_branch_cos * 0.30 + mean_branch_cos * 0.15;
+    let masked_loss = (combined * mask).sum().div_scalar(mask_count);
+    (masked_loss, disp_mean)
+}
+
+#[derive(Module, Debug)]
+struct InverseDynamicsHead {
+    fc1: Linear,
+    norm: LayerNorm,
+    fc2: Linear,
+}
+
+impl InverseDynamicsHead {
+    fn new(dim: usize, action_dim: usize, device: &Device) -> Self {
+        Self {
+            fc1: LinearConfig::new(dim * 2, 128).init(device),
+            norm: LayerNormConfig::new(128).init(device),
+            fc2: LinearConfig::new(128, action_dim).init(device),
+        }
+    }
+
+    fn forward_logits(&self, prev_ctx: Tensor<2>, next_ctx: Tensor<2>) -> Tensor<2> {
+        let joined = Tensor::cat(vec![prev_ctx, next_ctx], 1);
+        let h = activation::gelu(self.norm.forward(self.fc1.forward(joined)));
+        self.fc2.forward(h)
+    }
+}
+
+#[derive(Module, Debug)]
+struct JepaTrainBundle {
+    workspace: WorkspaceModel,
+    inv_dyn: InverseDynamicsHead,
+}
+
 fn next_u64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut z = *state;
@@ -241,11 +427,50 @@ pub(crate) fn build_mask_tensor(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_action_tensor_if_present(
+    episodes: &[&WorldEpisode],
+    t: usize,
+    device: &Device,
+) -> Option<Tensor<2>> {
+    let any_present = episodes
+        .iter()
+        .any(|ep| ep.action_conds.get(t).is_some_and(|v| v.len() == ACTION_COND_DIM));
+    if !any_present {
+        return None;
+    }
+    let b = episodes.len();
+    let mut flat = Vec::with_capacity(b * ACTION_COND_DIM);
+    for ep in episodes {
+        if let Some(v) = ep.action_conds.get(t).filter(|v| v.len() == ACTION_COND_DIM) {
+            flat.extend_from_slice(v);
+        } else {
+            flat.extend(std::iter::repeat_n(0.0f32, ACTION_COND_DIM));
+        }
+    }
+    Some(Tensor::<2>::from_data(
+        TensorData::new(flat, [b, ACTION_COND_DIM]),
+        device,
+    ))
+}
+
+struct BpttChunkOutputs {
+    total_loss: Tensor<1>,
+    pred_loss: Tensor<1>,
+    ctx_loss: Tensor<1>,
+    all_pred_raw: Tensor<2>,
+    all_ctx_raw: Tensor<2>,
+    all_slots: Tensor<3>,
+    next_slots: Tensor<3>,
+    disp_mean: Tensor<1>,
+    open_loop_loss: Tensor<1>,
+    inv_dyn_loss: Tensor<1>,
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn unroll_bptt_chunk(
     model: &WorkspaceModel,
     episodes: &[&WorldEpisode],
-    mut slots: Tensor<3>,
+    slots: Tensor<3>,
     chunk_start: usize,
     chunk_end: usize,
     dim: usize,
@@ -260,14 +485,62 @@ pub(crate) fn unroll_bptt_chunk(
     Tensor<3>,
     Tensor<3>,
 ) {
+    let out = unroll_bptt_chunk_with_inv(
+        model,
+        None,
+        episodes,
+        slots,
+        chunk_start,
+        chunk_end,
+        dim,
+        cfg,
+        0,
+        device,
+    );
+    (
+        out.total_loss,
+        out.pred_loss,
+        out.ctx_loss,
+        out.all_pred_raw,
+        out.all_ctx_raw,
+        out.all_slots,
+        out.next_slots,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unroll_bptt_chunk_with_inv(
+    model: &WorkspaceModel,
+    inv_dyn: Option<&InverseDynamicsHead>,
+    episodes: &[&WorldEpisode],
+    mut slots: Tensor<3>,
+    chunk_start: usize,
+    chunk_end: usize,
+    dim: usize,
+    cfg: &VicRegJepaConfig,
+    step_seed: u64,
+    device: &Device,
+) -> BpttChunkOutputs {
     let steps = chunk_end.saturating_sub(chunk_start);
     let mut pred_loss_acc: Option<Tensor<1>> = None;
     let mut active_pred_steps = 0.0f32;
     let mut ctx_loss_acc: Option<Tensor<1>> = None;
+    let mut disp_acc: Option<Tensor<1>> = None;
+    let mut open_loop_acc: Option<Tensor<1>> = None;
+    let mut open_loop_steps = 0.0f32;
+    let mut inv_dyn_acc: Option<Tensor<1>> = None;
+    let mut inv_dyn_steps = 0.0f32;
 
     let mut pred_raw_list: Vec<Tensor<2>> = Vec::with_capacity(steps);
     let mut ctx_raw_list: Vec<Tensor<2>> = Vec::with_capacity(steps);
     let mut slot_list: Vec<Tensor<3>> = Vec::with_capacity(steps);
+    let mut prev_ctx: Option<Tensor<2>> = None;
+
+    let min_ep_len = episodes
+        .iter()
+        .map(|e| e.sensory_vecs.len())
+        .min()
+        .unwrap_or(0);
 
     for t in chunk_start..chunk_end {
         let sensory_t = build_batch_matrix(episodes, |ep| &ep.sensory_vecs[t], dim, device);
@@ -275,29 +548,89 @@ pub(crate) fn unroll_bptt_chunk(
         let target_next_t = build_batch_matrix(episodes, |ep| &ep.sensory_vecs[t + 1], dim, device);
         let ctx_target_t = build_batch_matrix(episodes, |ep| &ep.context_targets[t], dim, device);
         let (mask_t, mask_count) = build_mask_tensor(episodes, t, device);
+        let action_t = build_action_tensor_if_present(episodes, t, device);
 
-        let out = model.forward_step_batched(slots, sensory_t, memory_t);
+        let out = model.forward_step_batched_with_action(
+            slots,
+            sensory_t,
+            memory_t,
+            action_t.clone(),
+        );
         slots = out.next_slots.clone();
 
         if mask_count > 0.5 {
-            let cos_pred = (out.pred_next * target_next_t).sum_dim(1);
-            let step_pred = (cos_pred.mul_scalar(-1.0).add_scalar(1.0) * mask_t)
-                .sum()
-                .div_scalar(mask_count);
+            let (step_pred, step_disp) = compute_branch_energy_score_loss(
+                out.pred_branches.clone(),
+                target_next_t,
+                mask_t.clone(),
+                mask_count,
+                cfg.energy_score_beta,
+            );
             pred_loss_acc = Some(match pred_loss_acc {
                 Some(acc) => acc + step_pred,
                 None => step_pred,
             });
+            disp_acc = Some(match disp_acc {
+                Some(acc) => acc + step_disp,
+                None => step_disp,
+            });
             active_pred_steps += 1.0;
         }
 
-        let cos_ctx = (out.context_state * ctx_target_t).sum_dim(1);
+        // Open-loop multi-step rollout (`Semigroup-JEPA` 2609.10464): feed model's own
+        // predicted latent `ol_pred` without teacher forcing across `open_loop_horizon` steps.
+        if cfg.open_loop_horizon >= 2 && cfg.lambda_open_loop > 0.0 && t + 2 < min_ep_len {
+            let (mask_h2, mask_h2_count) = build_mask_tensor(episodes, t + 1, device);
+            if mask_h2_count > 0.5 {
+                let target_h2 =
+                    build_batch_matrix(episodes, |ep| &ep.sensory_vecs[t + 2], dim, device);
+                let mem_h1 =
+                    build_batch_matrix(episodes, |ep| &ep.memory_vecs[t + 1], dim, device);
+                let act_h1 = build_action_tensor_if_present(episodes, t + 1, device);
+                let ol_out = model.forward_step_batched_with_action(
+                    out.next_slots.clone(),
+                    out.pred_next.clone(),
+                    mem_h1,
+                    act_h1,
+                );
+                let cos_ol = (ol_out.pred_next * target_h2).sum_dim(1);
+                let step_ol = (cos_ol.mul_scalar(-1.0).add_scalar(1.0) * mask_h2)
+                    .sum()
+                    .div_scalar(mask_h2_count);
+                open_loop_acc = Some(match open_loop_acc {
+                    Some(acc) => acc + step_ol,
+                    None => step_ol,
+                });
+                open_loop_steps += 1.0;
+            }
+        }
+
+        // Training-only inverse dynamics (`AC-MTM` 2608.17542) predicting `action_t` from `(ctx_{t-1}, ctx_t)`.
+        if let (Some(head), Some(act), Some(p_ctx)) = (inv_dyn, action_t, prev_ctx.as_ref()) {
+            if mask_count > 0.5 {
+                let logits = head.forward_logits(p_ctx.clone(), out.context_state.clone());
+                let target_probs =
+                    activation::softmax(act.mul_scalar(6.0), 1);
+                let log_probs = activation::log_softmax(logits, 1);
+                let step_inv = ((target_probs * log_probs).sum_dim(1).mul_scalar(-1.0) * mask_t)
+                    .sum()
+                    .div_scalar(mask_count);
+                inv_dyn_acc = Some(match inv_dyn_acc {
+                    Some(acc) => acc + step_inv,
+                    None => step_inv,
+                });
+                inv_dyn_steps += 1.0;
+            }
+        }
+
+        let cos_ctx = (out.context_state.clone() * ctx_target_t).sum_dim(1);
         let step_ctx = cos_ctx.mul_scalar(-1.0).add_scalar(1.0).mean();
         ctx_loss_acc = Some(match ctx_loss_acc {
             Some(acc) => acc + step_ctx,
             None => step_ctx,
         });
 
+        prev_ctx = Some(out.context_state);
         pred_raw_list.push(out.pred_raw);
         ctx_raw_list.push(out.context_raw);
         slot_list.push(out.next_slots);
@@ -309,6 +642,18 @@ pub(crate) fn unroll_bptt_chunk(
     };
     let ctx_loss = match ctx_loss_acc {
         Some(acc) if steps > 0 => acc.div_scalar(steps as f32),
+        _ => Tensor::<1>::zeros([1], device),
+    };
+    let disp_mean = match disp_acc {
+        Some(acc) if active_pred_steps > 0.5 => acc.div_scalar(active_pred_steps),
+        _ => Tensor::<1>::zeros([1], device),
+    };
+    let open_loop_loss = match open_loop_acc {
+        Some(acc) if open_loop_steps > 0.5 => acc.div_scalar(open_loop_steps),
+        _ => Tensor::<1>::zeros([1], device),
+    };
+    let inv_dyn_loss = match inv_dyn_acc {
+        Some(acc) if inv_dyn_steps > 0.5 => acc.div_scalar(inv_dyn_steps),
         _ => Tensor::<1>::zeros([1], device),
     };
 
@@ -323,21 +668,43 @@ pub(crate) fn unroll_bptt_chunk(
     let var_loss = (vp + vc) * 0.5;
     let cov_loss = (cp + cc) * 0.5;
 
+    let anti_collapse = if cfg.use_sigreg {
+        let s_p = compute_sigreg_loss(
+            all_pred_raw.clone(),
+            cfg.sigreg_slices,
+            4001u64.wrapping_add(step_seed.wrapping_mul(131)),
+        );
+        let s_c = compute_sigreg_loss(
+            all_ctx_raw.clone(),
+            cfg.sigreg_slices,
+            7001u64.wrapping_add(step_seed.wrapping_mul(131)),
+        );
+        // Pair isotropic SIGReg with the lower-hinge var floor (`max(0, 1 - std_j)`, zero at N(0, I))
+        // so weak orthogonal axes never stall in low-rank minibatches.
+        ((s_p + s_c) * 0.5) * cfg.lambda_sigreg + var_loss * cfg.lambda_var
+    } else {
+        var_loss * cfg.lambda_var + cov_loss * cfg.lambda_cov
+    };
+
     let total_loss = pred_loss.clone() * cfg.lambda_pred
         + ctx_loss.clone() * cfg.lambda_ctx
-        + var_loss * cfg.lambda_var
-        + cov_loss * cfg.lambda_cov
-        + sp * cfg.lambda_slot_div;
+        + anti_collapse
+        + sp * cfg.lambda_slot_div
+        + open_loop_loss.clone() * cfg.lambda_open_loop
+        + inv_dyn_loss.clone() * cfg.lambda_inv_dyn;
 
-    (
+    BpttChunkOutputs {
         total_loss,
         pred_loss,
         ctx_loss,
         all_pred_raw,
         all_ctx_raw,
         all_slots,
-        slots,
-    )
+        next_slots: slots,
+        disp_mean,
+        open_loop_loss,
+        inv_dyn_loss,
+    }
 }
 
 /// Evaluates a trained [`WorkspaceModel`] on held-out episodes without autodiff, returning
@@ -360,21 +727,31 @@ pub fn evaluate_world_model(
     let mut batch_count = 0usize;
     let mut ctx_batches: Vec<Tensor<2>> = Vec::new();
     let mut slot_batches: Vec<Tensor<3>> = Vec::new();
+    let mut disp_sum = 0.0f32;
+    let mut ol_sum = 0.0f32;
 
     for chunk in val_episodes.chunks(cfg.batch_size.max(4)) {
         let ep_refs: Vec<&WorldEpisode> = chunk.iter().collect();
         let b = ep_refs.len();
         let slots = Tensor::<3>::zeros([b, k, d], &infer_device);
-        let (_, pred_loss, ctx_loss, _, ctx_raw, step_slots, _) = unroll_bptt_chunk(
+        let chunk_out = unroll_bptt_chunk_with_inv(
             &valid_model,
+            None,
             &ep_refs,
             slots,
             0,
             min_len - 1,
             d,
             cfg,
+            0,
             &infer_device,
         );
+        let pred_loss = chunk_out.pred_loss;
+        let ctx_loss = chunk_out.ctx_loss;
+        let ctx_raw = chunk_out.all_ctx_raw;
+        let step_slots = chunk_out.all_slots;
+        let disp_t = chunk_out.disp_mean;
+        let ol_t = chunk_out.open_loop_loss;
 
         let p_val = pred_loss
             .try_into_scalar::<f32>()
@@ -382,9 +759,17 @@ pub fn evaluate_world_model(
         let c_val = ctx_loss
             .try_into_scalar::<f32>()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        let d_val = disp_t
+            .try_into_scalar::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        let ol_val = ol_t
+            .try_into_scalar::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
 
         pred_sum += p_val;
         ctx_sum += c_val;
+        disp_sum += d_val;
+        ol_sum += ol_val;
         batch_count += 1;
         ctx_batches.push(ctx_raw);
         slot_batches.push(step_slots);
@@ -393,6 +778,8 @@ pub fn evaluate_world_model(
     let denom = batch_count.max(1) as f32;
     let val_pred = pred_sum / denom;
     let val_ctx = ctx_sum / denom;
+    let branch_dispersion = disp_sum / denom;
+    let open_loop_loss = ol_sum / denom;
 
     let all_ctx_raw = Tensor::cat(ctx_batches, 0);
     let all_slots = Tensor::cat(slot_batches, 0);
@@ -400,6 +787,7 @@ pub fn evaluate_world_model(
 
     let (var_t, cov_t, sdiv_t) =
         compute_vicreg_losses(all_ctx_raw.clone(), all_slots.clone(), cfg.var_gamma);
+    let sigreg_t = compute_sigreg_loss(all_ctx_raw.clone(), cfg.sigreg_slices, 7001);
 
     let centered = all_ctx_raw.clone() - all_ctx_raw.mean_dim(0);
     let std_t = centered.clone().square().mean_dim(0).add_scalar(1e-4).sqrt();
@@ -470,15 +858,22 @@ pub fn evaluate_world_model(
         mean_dim_std,
         off_diag_cov_rms,
         mean_inter_slot_cos,
+        sigreg_loss: sigreg_t
+            .try_into_scalar::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?,
+        branch_dispersion,
+        open_loop_loss,
+        inv_dyn_loss: 0.0,
     };
 
     Ok((val_pred, val_ctx, diag))
 }
 
 /// Trains [`WorkspaceModel`] self-supervised using Truncated BPTT across chunked continuous
-/// episodes paired with pre-normalization VICReg anti-collapse regularization.
+/// episodes paired with pre-normalization SIGReg/VICReg anti-collapse regularization,
+/// $K=4$ Branch Energy Score prediction, open-loop rollouts, and a training-only inverse-dynamics head.
 pub fn train_jepa_bptt(
-    mut model: WorkspaceModel,
+    model: WorkspaceModel,
     ws_cfg: &WorkspaceConfig,
     train_episodes: &[WorldEpisode],
     val_episodes: &[WorldEpisode],
@@ -495,7 +890,12 @@ pub fn train_jepa_bptt(
     let _ = validate_episodes(val_episodes, ws_cfg.dim)?;
 
     let train_device = device.clone().autodiff();
-    model = model.valid().to_device(&train_device).train();
+    let k = ws_cfg.num_slots.max(1);
+    let d = ws_cfg.dim;
+    let mut bundle = JepaTrainBundle {
+        workspace: model.valid().to_device(&train_device).train(),
+        inv_dyn: InverseDynamicsHead::new(d, ACTION_COND_DIM, &train_device),
+    };
 
     let mut optimizer = AdamWConfig::new()
         .with_weight_decay(cfg.weight_decay)
@@ -505,8 +905,6 @@ pub fn train_jepa_bptt(
     let mut order: Vec<usize> = (0..train_episodes.len()).collect();
     let mut rng = 0x9e37_79b9_feed_faceu64;
     let mut reports = Vec::with_capacity(cfg.epochs);
-    let k = ws_cfg.num_slots.max(1);
-    let d = ws_cfg.dim;
 
     for epoch in 0..cfg.epochs {
         let start = Instant::now();
@@ -528,6 +926,7 @@ pub fn train_jepa_bptt(
         let mut loss_sum = 0.0f32;
         let mut pred_sum = 0.0f32;
         let mut ctx_sum = 0.0f32;
+        let mut inv_sum = 0.0f32;
         let mut chunk_updates = 0usize;
 
         for batch_indices in order.chunks(cfg.batch_size) {
@@ -546,17 +945,26 @@ pub fn train_jepa_bptt(
                     slots = slots.detach();
                 }
 
-                let (total_loss, pred_loss, ctx_loss, _, _, _, next_slots) = unroll_bptt_chunk(
-                    &model,
+                let step_seed = (epoch as u64)
+                    .wrapping_mul(1009)
+                    .wrapping_add(chunk_updates as u64);
+                let chunk_out = unroll_bptt_chunk_with_inv(
+                    &bundle.workspace,
+                    Some(&bundle.inv_dyn),
                     &batch_eps,
                     slots,
                     chunk_start,
                     chunk_end,
                     d,
                     cfg,
+                    step_seed,
                     &train_device,
                 );
-                slots = next_slots;
+                let total_loss = chunk_out.total_loss;
+                let pred_loss = chunk_out.pred_loss;
+                let ctx_loss = chunk_out.ctx_loss;
+                let inv_loss = chunk_out.inv_dyn_loss;
+                slots = chunk_out.next_slots;
 
                 let tot_val = total_loss
                     .clone()
@@ -568,22 +976,27 @@ pub fn train_jepa_bptt(
                 let c_val = ctx_loss
                     .try_into_scalar::<f32>()
                     .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+                let inv_val = inv_loss
+                    .try_into_scalar::<f32>()
+                    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
 
                 loss_sum += tot_val;
                 pred_sum += p_val;
                 ctx_sum += c_val;
+                inv_sum += inv_val;
                 chunk_updates += 1;
 
                 let grads = total_loss.backward();
-                let grad_params = GradientsParams::from_grads(grads, &model);
-                model = optimizer.step(lr, model, grad_params);
+                let grad_params = GradientsParams::from_grads(grads, &bundle);
+                bundle = optimizer.step(lr, bundle, grad_params);
             }
         }
 
-        let (val_pred_loss, val_ctx_loss, vicreg) =
-            evaluate_world_model(&model, ws_cfg, val_episodes, cfg, device)?;
+        let (val_pred_loss, val_ctx_loss, mut vicreg) =
+            evaluate_world_model(&bundle.workspace, ws_cfg, val_episodes, cfg, device)?;
 
         let denom = chunk_updates.max(1) as f32;
+        vicreg.inv_dyn_loss = inv_sum / denom;
         let report = WorldModelEpochReport {
             epoch: epoch + 1,
             train_loss: loss_sum / denom,
@@ -599,7 +1012,8 @@ pub fn train_jepa_bptt(
         reports.push(report);
     }
 
-    Ok((model, reports))
+    // Discard training-only inverse dynamics head cleanly; zero inference overhead!
+    Ok((bundle.workspace, reports))
 }
 
 fn resolve_word_vec<'a>(
@@ -774,6 +1188,7 @@ pub fn build_narrative_episodes(
             memory_vecs,
             context_targets,
             next_active_mask,
+            action_conds: Vec::new(),
         });
     }
 
@@ -1083,6 +1498,203 @@ mod tests {
             probe.post_switch_cos.unwrap_or(0.0) > 0.45 && probe.post_switch_top5 == Some(true),
             "expected smooth switch to forest: {probe:?}"
         );
+    }
+
+    #[test]
+    fn sigreg_penalizes_collapsed_constant_batch_and_accepts_gaussian() {
+        let device = Device::flex();
+        device.seed(123);
+        let gauss = Tensor::<2>::random(
+            [128, 32],
+            burn::tensor::Distribution::Normal(0.0, 1.0),
+            &device,
+        );
+        let collapsed = Tensor::<2>::zeros([128, 32], &device);
+
+        let l_gauss = compute_sigreg_loss(gauss, 32, 777)
+            .try_into_scalar::<f32>()
+            .unwrap();
+        let l_col = compute_sigreg_loss(collapsed, 32, 777)
+            .try_into_scalar::<f32>()
+            .unwrap();
+
+        assert!(
+            l_gauss.is_finite() && l_col.is_finite(),
+            "SIGReg losses must be finite"
+        );
+        assert!(
+            l_gauss < 0.03 && l_col > l_gauss * 4.0,
+            "expected SIGReg to strongly separate Gaussian ({l_gauss}) from collapsed ({l_col})"
+        );
+    }
+
+    #[test]
+    fn correlated_sigreg_preserves_cross_modal_correlation_without_collapse() {
+        let device = Device::flex();
+        device.seed(456);
+        let rho = 0.65f32;
+        let z_a = Tensor::<2>::random(
+            [128, 32],
+            burn::tensor::Distribution::Normal(0.0, 1.0),
+            &device,
+        );
+        let eps = Tensor::<2>::random(
+            [128, 32],
+            burn::tensor::Distribution::Normal(0.0, 1.0),
+            &device,
+        );
+        let z_b = z_a.clone().mul_scalar(rho) + eps.mul_scalar((1.0 - rho * rho).sqrt());
+
+        let l_matched = compute_correlated_sigreg_loss(z_a.clone(), z_b, rho, 32, 888)
+            .try_into_scalar::<f32>()
+            .unwrap();
+        let zeros = Tensor::<2>::zeros([128, 32], &device);
+        let l_collapsed = compute_correlated_sigreg_loss(z_a, zeros, rho, 32, 888)
+            .try_into_scalar::<f32>()
+            .unwrap();
+
+        assert!(
+            l_matched < 0.04 && l_collapsed > l_matched * 3.0,
+            "correlated SIGReg must accept rho-correlated Gaussians ({l_matched}) vs collapsed ({l_collapsed})"
+        );
+    }
+
+    #[test]
+    fn branch_energy_score_separates_bimodal_futures_without_centroid_collapse() {
+        let device = Device::flex().autodiff();
+        device.seed(789);
+        let ws_cfg = WorkspaceConfig {
+            num_slots: 4,
+            dim: 32,
+            memory_decay: 0.05,
+        };
+        let mut model = WorkspaceModel::new(&ws_cfg, &device);
+        let mut opt = AdamWConfig::new().with_weight_decay(1e-4).init();
+
+        let cue = deterministic_unit_vec(1001, 32);
+        let mode_a = deterministic_unit_vec(2001, 32);
+        let mode_b = deterministic_unit_vec(3001, 32);
+        let cue_t = Tensor::<2>::from_data(TensorData::new(cue.clone(), [1, 32]), &device)
+            .repeat_dim(0, 8);
+        let mem_t = cue_t.clone();
+
+        let mut target_flat = Vec::with_capacity(8 * 32);
+        for i in 0..8 {
+            target_flat.extend_from_slice(if i % 2 == 0 { &mode_a } else { &mode_b });
+        }
+        let target_t = Tensor::<2>::from_data(TensorData::new(target_flat, [8, 32]), &device);
+        let mask_t = Tensor::<2>::ones([8, 1], &device);
+
+        for _ in 0..60 {
+            let slots = Tensor::<3>::zeros([8, 4, 32], &device);
+            let out = model.forward_step_batched_with_action(slots, cue_t.clone(), mem_t.clone(), None);
+            let (loss, _) =
+                compute_branch_energy_score_loss(out.pred_branches, target_t.clone(), mask_t.clone(), 8.0, 0.45);
+            let grads = loss.backward();
+            let gp = GradientsParams::from_grads(grads, &model);
+            model = opt.step(0.02, model, gp);
+        }
+
+        let valid = model.valid();
+        let out = valid.forward_step_batched_with_action(
+            Tensor::<3>::zeros([1, 4, 32], &device),
+            Tensor::<2>::from_data(TensorData::new(cue, [1, 32]), &device),
+            Tensor::<2>::zeros([1, 32], &device),
+            None,
+        );
+        let disp = out.epistemic_dispersion.try_into_scalar::<f32>().unwrap();
+        let branches_flat = out
+            .pred_branches
+            .reshape([noema_core::NUM_FUTURE_BRANCHES, 32])
+            .try_into_data()
+            .unwrap()
+            .try_to_vec::<f32>()
+            .unwrap();
+        let best_a = branches_flat
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .map(|b| cosine_similarity(b, &mode_a))
+            .fold(-1.0f32, f32::max);
+        let best_b = branches_flat
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .map(|b| cosine_similarity(b, &mode_b))
+            .fold(-1.0f32, f32::max);
+
+        assert!(
+            disp > 0.05 && best_a > 0.65 && best_b > 0.65,
+            "expected branches to separate bimodal futures without centroid averaging: disp={disp}, best_a={best_a}, best_b={best_b}"
+        );
+    }
+
+    #[test]
+    fn action_conditioned_inverse_dynamics_learns_transitions() {
+        let device = Device::flex();
+        device.seed(515);
+        let ws_cfg = WorkspaceConfig {
+            num_slots: 4,
+            dim: 32,
+            memory_decay: 0.05,
+        };
+        let state_vecs: Vec<Vec<f32>> = (0..4)
+            .map(|a| deterministic_unit_vec(6100 + (a as u64) * 131, ws_cfg.dim))
+            .collect();
+
+        let mut train_eps = Vec::with_capacity(12);
+        for ep_idx in 0..12usize {
+            let seq_len = 10usize;
+            let mut sensory_vecs = Vec::with_capacity(seq_len);
+            let mut memory_vecs = Vec::with_capacity(seq_len);
+            let mut context_targets = Vec::with_capacity(seq_len);
+            let mut action_conds = Vec::with_capacity(seq_len);
+            for t in 0..seq_len {
+                let act = (ep_idx + t) % 4;
+                let mut one_hot = vec![0.0f32; ACTION_COND_DIM];
+                one_hot[act] = 1.0;
+                let vec_t = state_vecs[act].clone();
+                sensory_vecs.push(vec_t.clone());
+                memory_vecs.push(vec_t.clone());
+                context_targets.push(vec_t);
+                action_conds.push(one_hot);
+            }
+            train_eps.push(WorldEpisode {
+                sensory_vecs,
+                memory_vecs,
+                context_targets,
+                next_active_mask: vec![true; seq_len - 1],
+                action_conds,
+            });
+        }
+        let val_eps = train_eps[..4].to_vec();
+
+        let train_cfg = VicRegJepaConfig {
+            epochs: 16,
+            batch_size: 6,
+            chunk_len: 10,
+            max_lr: 8e-3,
+            min_lr: 1e-3,
+            lambda_inv_dyn: 0.8,
+            lambda_open_loop: 0.0,
+            ..VicRegJepaConfig::default()
+        };
+        let raw = WorkspaceModel::new(&ws_cfg, &device);
+        let (trained, reports) =
+            train_jepa_bptt(raw, &ws_cfg, &train_eps, &val_eps, &train_cfg, &device, |_| {})
+                .expect("action-conditioned BPTT succeeds");
+
+        let first_inv = reports.first().unwrap().vicreg.inv_dyn_loss;
+        let last_inv = reports.last().unwrap().vicreg.inv_dyn_loss;
+        assert!(
+            last_inv < first_inv * 0.65,
+            "expected inverse dynamics loss to decrease substantially: first={first_inv}, last={last_inv}"
+        );
+
+        // Inference still supports action_cond=None with zero extra runtime cost.
+        let (_, _, disp_eval) = evaluate_world_model(&trained, &ws_cfg, &val_eps, &train_cfg, &device)
+            .expect("eval succeeds");
+        assert_eq!(disp_eval.inv_dyn_loss, 0.0);
     }
 }
 

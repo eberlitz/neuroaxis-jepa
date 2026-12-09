@@ -722,6 +722,7 @@ mod tests {
                 active_dynamic_specialists: Vec::new(),
                 policy_probs,
                 free_energy: -1.5,
+                epistemic_dispersion: 0.0,
                 actions,
             },
             context_state: deterministic_unit_vec(77, 32),

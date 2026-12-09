@@ -55,7 +55,7 @@ impl VisionBackbone {
         let c1 = base;
         let c2 = base * 2;
         let c3 = base * 4;
-        let c4 = (base * 6).min(256).max(c3);
+        let c4 = (base * 6).min(384).max(c3);
         let groups_for = |ch: usize| -> usize {
             for g in [8usize, 4, 2, 1] {
                 if ch >= g * 8 && ch.is_multiple_of(g) {
@@ -136,13 +136,14 @@ impl DefinitionProjector {
     pub fn new(dim: usize, device: &Device) -> Self {
         let tok_dim = 256;
         let tag_dim = 32;
+        let hidden = dim.max(384);
         Self {
             token_embed: EmbeddingConfig::new(VOCAB_BUCKETS, tok_dim).init(device),
             pos_embed: EmbeddingConfig::new(16, tag_dim).init(device),
             cat_embed: EmbeddingConfig::new(16, tag_dim).init(device),
-            fc1: LinearConfig::new(tok_dim + tag_dim * 2, 384).init(device),
-            norm: LayerNormConfig::new(384).init(device),
-            fc2: LinearConfig::new(384, dim).init(device),
+            fc1: LinearConfig::new(tok_dim + tag_dim * 2, hidden).init(device),
+            norm: LayerNormConfig::new(hidden).init(device),
+            fc2: LinearConfig::new(hidden, dim).init(device),
             dim,
         }
     }

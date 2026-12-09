@@ -297,6 +297,7 @@ impl SleepRetentionGate {
                 memory_vecs,
                 context_targets,
                 next_active_mask,
+                action_conds: Vec::new(),
             });
         }
 

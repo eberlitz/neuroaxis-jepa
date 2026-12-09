@@ -10,7 +10,13 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Standard conceptual latent dimensionality for grounded `noema` embeddings.
-pub const DEFAULT_CONCEPT_DIM: usize = 256;
+pub const DEFAULT_CONCEPT_DIM: usize = 512;
+
+/// Number of parallel future latent branches emitted by `WorkspaceModel`'s Branch-JEPA head.
+pub const NUM_FUTURE_BRANCHES: usize = 4;
+
+/// Compact optional action/skill conditioning width accepted by `WorkspaceModel`.
+pub const ACTION_COND_DIM: usize = 8;
 
 /// Language-agnostic identifier for an internal semantic concept.
 ///
@@ -493,6 +499,8 @@ pub struct EpochTelemetry {
     pub active_dynamic_specialists: Vec<(SpecialistId, String, f32)>,
     pub policy_probs: [(PolicyActionKind, f32); 4],
     pub free_energy: f32,
+    #[serde(default)]
+    pub epistemic_dispersion: f32,
     pub actions: Vec<CognitiveAction>,
 }
 

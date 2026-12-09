@@ -1,0 +1,1537 @@
+//! Pure-Rust neural Vision (`VisionEncoder512`) and Audio (`AudioEncoder512`) JEPA encoders
+//! trained with symmetric/prototype InfoNCE, cross-modal predictive alignment (`U-JEPA`/`LeAVJEPA`),
+//! and correlated hypersphere `SIGReg` (`MM-LeJEPA`), targeting frozen `512d` linguistic concepts.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use burn::grad_clipping::GradientClippingConfig;
+use burn::nn::{
+    GroupNorm, GroupNormConfig, Linear, LinearConfig, PaddingConfig2d,
+    conv::{Conv2d, Conv2dConfig},
+    loss::CrossEntropyLossConfig,
+};
+use burn::optim::{AdamWConfig, GradientsParams};
+use burn::prelude::*;
+use burn::store::ModuleRecord;
+use burn::tensor::{Int, TensorData, activation};
+use noema_core::{cosine_similarity, l2_normalize};
+use serde::Deserialize;
+
+use crate::model::{WorkspaceError, l2_normalize_rows};
+use crate::perceptual::{
+    PERCEPTUAL_AUDIO_FEAT_DIM, PERCEPTUAL_VISION_FEAT_DIM, RgbImageFrame,
+    extract_audio_descriptor_from_waveform, extract_vision_descriptor_96, fft_radix2_power_slice,
+    hz_to_mel, mel_to_hz, project_perceptual_base, read_wav_mono, resize_center_crop_rgb,
+};
+use crate::world_model::compute_correlated_sigreg_loss;
+
+pub const VISION_INPUT_SIZE: usize = 64;
+pub const AUDIO_MEL_BANDS: usize = 40;
+pub const AUDIO_TIME_FRAMES: usize = 64;
+pub const AUDIO_TARGET_SR: u32 = 16_000;
+const AUDIO_FFT_SIZE: usize = 512;
+
+const VISION_MEAN: [f32; 3] = [0.481, 0.458, 0.408];
+const VISION_STD: [f32; 3] = [0.268, 0.261, 0.276];
+
+fn next_u64(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+fn rand_f32(state: &mut u64) -> f32 {
+    ((next_u64(state) >> 40) as f32) / ((1u32 << 24) as f32)
+}
+
+fn groups_for(ch: usize) -> usize {
+    for g in [16usize, 8, 4, 2, 1] {
+        if ch >= g * 8 && ch.is_multiple_of(g) {
+            return g;
+        }
+    }
+    1
+}
+
+/// Converts an [`RgbImageFrame`] to normalized `[3, 64, 64]` CHW floats ready for [`NeuralVisionEncoder`].
+pub fn rgb_frame_to_chw_64(frame: &RgbImageFrame) -> Vec<f32> {
+    let hwc = resize_center_crop_rgb(frame, 1.0, VISION_INPUT_SIZE, VISION_INPUT_SIZE);
+    let area = VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+    let mut chw = vec![0.0f32; 3 * area];
+    for idx in 0..area {
+        let base = idx * 3;
+        chw[idx] = (hwc[base] - VISION_MEAN[0]) / VISION_STD[0];
+        chw[area + idx] = (hwc[base + 1] - VISION_MEAN[1]) / VISION_STD[1];
+        chw[2 * area + idx] = (hwc[base + 2] - VISION_MEAN[2]) / VISION_STD[2];
+    }
+    chw
+}
+
+fn resample_to_target_sr(samples: &[f32], src_sr: u32, target_sr: u32, max_secs: f32) -> Vec<f32> {
+    if samples.is_empty() {
+        return vec![0.0; AUDIO_FFT_SIZE];
+    }
+    let sr_in = src_sr.max(1000) as f64;
+    let sr_out = target_sr.max(1000) as f64;
+    let max_out = ((max_secs as f64) * sr_out).round() as usize;
+    let raw_out = ((samples.len() as f64) * sr_out / sr_in).round() as usize;
+    let out_len = raw_out.clamp(AUDIO_FFT_SIZE, max_out.max(AUDIO_FFT_SIZE));
+    if out_len <= 1 || samples.len() == 1 {
+        return vec![samples[0]; out_len];
+    }
+    let mut out = Vec::with_capacity(out_len);
+    let max_idx = (samples.len() - 1) as f64;
+    for i in 0..out_len {
+        let pos = (i as f64) * max_idx / ((out_len - 1) as f64);
+        let lo = (pos.floor() as usize).min(samples.len() - 1);
+        let hi = (lo + 1).min(samples.len() - 1);
+        let frac = (pos - (lo as f64)) as f32;
+        out.push(samples[lo] * (1.0 - frac) + samples[hi] * frac);
+    }
+    out
+}
+
+fn build_mel_filterbank_40() -> Vec<Vec<f32>> {
+    let n_bins = AUDIO_FFT_SIZE / 2 + 1; // 257
+    let mel_min = hz_to_mel(50.0);
+    let mel_max = hz_to_mel((AUDIO_TARGET_SR as f32) * 0.5 - 100.0);
+    let mut bin_points = [0.0f32; AUDIO_MEL_BANDS + 2];
+    let fft_den = (AUDIO_FFT_SIZE as f32) / (AUDIO_TARGET_SR as f32);
+    for (m, dst) in bin_points.iter_mut().enumerate() {
+        let mel = mel_min + (mel_max - mel_min) * (m as f32) / ((AUDIO_MEL_BANDS + 1) as f32);
+        let hz = mel_to_hz(mel);
+        *dst = (hz * fft_den).clamp(0.0, (n_bins - 1) as f32);
+    }
+
+    let mut bank = Vec::with_capacity(AUDIO_MEL_BANDS);
+    for m in 1..=AUDIO_MEL_BANDS {
+        let left = bin_points[m - 1];
+        let center = bin_points[m];
+        let right = bin_points[m + 1];
+        let mut weights = vec![0.0f32; n_bins];
+        for (k, dst) in weights.iter_mut().enumerate() {
+            let kf = k as f32;
+            *dst = if kf >= left && kf <= center && center > left {
+                (kf - left) / (center - left)
+            } else if kf > center && kf <= right && right > center {
+                (right - kf) / (right - center)
+            } else {
+                0.0
+            };
+        }
+        bank.push(weights);
+    }
+    bank
+}
+
+/// Converts a mono PCM waveform to a per-clip normalized `[1, 40, 64]` log-Mel spectrogram.
+pub fn waveform_to_log_mel_40x64(samples: &[f32], sample_rate: u32) -> Vec<f32> {
+    let mono = resample_to_target_sr(samples, sample_rate, AUDIO_TARGET_SR, 5.5);
+    let bank = build_mel_filterbank_40();
+    let max_start = mono.len().saturating_sub(AUDIO_FFT_SIZE);
+
+    let mut spec = vec![0.0f32; AUDIO_MEL_BANDS * AUDIO_TIME_FRAMES];
+    let mut win = vec![0.0f32; AUDIO_FFT_SIZE];
+    for t in 0..AUDIO_TIME_FRAMES {
+        let start = if AUDIO_TIME_FRAMES > 1 && max_start > 0 {
+            t * max_start / (AUDIO_TIME_FRAMES - 1)
+        } else {
+            0
+        };
+        for (i, dst) in win.iter_mut().enumerate() {
+            *dst = mono.get(start + i).copied().unwrap_or(0.0);
+        }
+        let power = fft_radix2_power_slice(&win);
+        for (b_idx, filter) in bank.iter().enumerate() {
+            let energy: f32 = filter.iter().zip(power.iter()).map(|(&w, &p)| w * p).sum();
+            spec[b_idx * AUDIO_TIME_FRAMES + t] = (energy + 1e-6).ln();
+        }
+    }
+
+    let n = spec.len() as f32;
+    let mean = spec.iter().sum::<f32>() / n.max(1.0);
+    let var = spec.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n.max(1.0);
+    let inv_std = 1.0 / (var.sqrt() + 1e-5);
+    for v in &mut spec {
+        *v = (*v - mean) * inv_std;
+    }
+    spec
+}
+
+#[derive(Module, Debug)]
+struct ConvTower2d {
+    conv1: Conv2d,
+    gn1: GroupNorm,
+    conv2: Conv2d,
+    gn2: GroupNorm,
+    conv2_res: Conv2d,
+    gn2_res: GroupNorm,
+    conv3: Conv2d,
+    gn3: GroupNorm,
+    conv4: Conv2d,
+    gn4: GroupNorm,
+    fc_hidden: Linear,
+    proj: Linear,
+    pred_text: Linear,
+    dim: usize,
+}
+
+impl ConvTower2d {
+    fn new(in_channels: usize, dim: usize, device: &Device) -> Self {
+        let c1 = 32usize;
+        let c2 = 64usize;
+        let c3 = 128usize;
+        let c4 = 256usize;
+        Self {
+            conv1: Conv2dConfig::new([in_channels, c1], [3, 3])
+                .with_stride([2, 2])
+                .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
+                .init(device),
+            gn1: GroupNormConfig::new(groups_for(c1), c1).init(device),
+            conv2: Conv2dConfig::new([c1, c2], [3, 3])
+                .with_stride([2, 2])
+                .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
+                .init(device),
+            gn2: GroupNormConfig::new(groups_for(c2), c2).init(device),
+            conv2_res: Conv2dConfig::new([c2, c2], [3, 3])
+                .with_padding(PaddingConfig2d::Same)
+                .init(device),
+            gn2_res: GroupNormConfig::new(groups_for(c2), c2).init(device),
+            conv3: Conv2dConfig::new([c2, c3], [3, 3])
+                .with_stride([2, 2])
+                .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
+                .init(device),
+            gn3: GroupNormConfig::new(groups_for(c3), c3).init(device),
+            conv4: Conv2dConfig::new([c3, c4], [3, 3])
+                .with_stride([2, 2])
+                .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
+                .init(device),
+            gn4: GroupNormConfig::new(groups_for(c4), c4).init(device),
+            fc_hidden: LinearConfig::new(c4 * 2, dim).init(device),
+            proj: LinearConfig::new(dim, dim).init(device),
+            pred_text: LinearConfig::new(dim, dim).init(device),
+            dim,
+        }
+    }
+
+    fn forward_all(&self, input: Tensor<4>) -> (Tensor<2>, Tensor<2>, Tensor<2>) {
+        let x = activation::gelu(self.gn1.forward(self.conv1.forward(input)));
+        let x = activation::gelu(self.gn2.forward(self.conv2.forward(x)));
+        let r = activation::gelu(self.gn2_res.forward(self.conv2_res.forward(x.clone())));
+        let x = x + r;
+        let x = activation::gelu(self.gn3.forward(self.conv3.forward(x)));
+        let x = activation::gelu(self.gn4.forward(self.conv4.forward(x)));
+
+        let [b, c, hh, ww] = x.dims();
+        let avg = x.clone().mean_dims(&[2, 3]).reshape([b, c]);
+        let max = x.reshape([b, c, hh * ww]).max_dim(2).reshape([b, c]);
+        let pooled = Tensor::cat(vec![avg, max], 1); // [B, 512]
+        let hidden = activation::gelu(self.fc_hidden.forward(pooled));
+        let raw_z = self.proj.forward(hidden);
+        let z = l2_normalize_rows(raw_z.clone(), self.dim);
+        let pred_txt = l2_normalize_rows(self.pred_text.forward(z.clone()), self.dim);
+        (z, raw_z, pred_txt)
+    }
+}
+
+/// Pure-Rust neural convolutional vision encoder projecting `[B, 3, 64, 64]` RGB frames
+/// into the `512d` linguistic semantic hypersphere (`VisionEncoder512`).
+#[derive(Module, Debug)]
+pub struct NeuralVisionEncoder {
+    tower: ConvTower2d,
+}
+
+impl NeuralVisionEncoder {
+    pub fn new(dim: usize, device: &Device) -> Self {
+        Self {
+            tower: ConvTower2d::new(3, dim, device),
+        }
+    }
+
+    pub fn dim(&self) -> usize {
+        self.tower.dim
+    }
+
+    /// Returns `(z_unit, raw_z, pred_text_unit)`.
+    pub fn forward_all(&self, images: Tensor<4>) -> (Tensor<2>, Tensor<2>, Tensor<2>) {
+        self.tower.forward_all(images)
+    }
+
+    pub fn forward(&self, images: Tensor<4>) -> Tensor<2> {
+        self.forward_all(images).0
+    }
+
+    pub fn encode_chw_batch(
+        &self,
+        flat_chw: &[f32],
+        batch_n: usize,
+        device: &Device,
+    ) -> Result<Vec<f32>, WorkspaceError> {
+        if batch_n == 0 {
+            return Ok(Vec::new());
+        }
+        let infer_device = device.clone().without_autodiff();
+        let valid = self.clone().valid().to_device(&infer_device);
+        let t = Tensor::<4>::from_data(
+            TensorData::new(
+                flat_chw.to_vec(),
+                [batch_n, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE],
+            ),
+            &infer_device,
+        );
+        valid
+            .forward(t)
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))
+    }
+
+    pub fn encode_rgb_frame(
+        &self,
+        frame: &RgbImageFrame,
+        device: &Device,
+    ) -> Result<Vec<f32>, WorkspaceError> {
+        let chw = rgb_frame_to_chw_64(frame);
+        self.encode_chw_batch(&chw, 1, device)
+    }
+
+    pub fn save_checkpoint(&self, path: &Path) -> Result<(), WorkspaceError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| WorkspaceError::Store(format!("failed creating dir: {e}")))?;
+            }
+        }
+        self.clone()
+            .into_record()
+            .save(path)
+            .map_err(|e| WorkspaceError::Store(e.to_string()))
+    }
+
+    pub fn load_checkpoint(self, path: &Path) -> Result<Self, WorkspaceError> {
+        let record = ModuleRecord::load(path).map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        self.try_load_record(record)
+            .map_err(|e| WorkspaceError::Store(e.to_string()))
+    }
+}
+
+/// Pure-Rust neural 2D log-Mel spectrogram encoder projecting `[B, 1, 40, 64]` audio clips
+/// into the `512d` linguistic semantic hypersphere (`AudioEncoder512`).
+#[derive(Module, Debug)]
+pub struct NeuralAudioEncoder {
+    tower: ConvTower2d,
+}
+
+impl NeuralAudioEncoder {
+    pub fn new(dim: usize, device: &Device) -> Self {
+        Self {
+            tower: ConvTower2d::new(1, dim, device),
+        }
+    }
+
+    pub fn dim(&self) -> usize {
+        self.tower.dim
+    }
+
+    /// Returns `(z_unit, raw_z, pred_text_unit)`.
+    pub fn forward_all(&self, spectrograms: Tensor<4>) -> (Tensor<2>, Tensor<2>, Tensor<2>) {
+        self.tower.forward_all(spectrograms)
+    }
+
+    pub fn forward(&self, spectrograms: Tensor<4>) -> Tensor<2> {
+        self.forward_all(spectrograms).0
+    }
+
+    pub fn encode_mel_batch(
+        &self,
+        flat_mel: &[f32],
+        batch_n: usize,
+        device: &Device,
+    ) -> Result<Vec<f32>, WorkspaceError> {
+        if batch_n == 0 {
+            return Ok(Vec::new());
+        }
+        let infer_device = device.clone().without_autodiff();
+        let valid = self.clone().valid().to_device(&infer_device);
+        let t = Tensor::<4>::from_data(
+            TensorData::new(
+                flat_mel.to_vec(),
+                [batch_n, 1, AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES],
+            ),
+            &infer_device,
+        );
+        valid
+            .forward(t)
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))
+    }
+
+    pub fn encode_waveform(
+        &self,
+        samples: &[f32],
+        sample_rate: u32,
+        device: &Device,
+    ) -> Result<Vec<f32>, WorkspaceError> {
+        let mel = waveform_to_log_mel_40x64(samples, sample_rate);
+        self.encode_mel_batch(&mel, 1, device)
+    }
+
+    pub fn save_checkpoint(&self, path: &Path) -> Result<(), WorkspaceError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| WorkspaceError::Store(format!("failed creating dir: {e}")))?;
+            }
+        }
+        self.clone()
+            .into_record()
+            .save(path)
+            .map_err(|e| WorkspaceError::Store(e.to_string()))
+    }
+
+    pub fn load_checkpoint(self, path: &Path) -> Result<Self, WorkspaceError> {
+        let record = ModuleRecord::load(path).map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        self.try_load_record(record)
+            .map_err(|e| WorkspaceError::Store(e.to_string()))
+    }
+}
+
+#[derive(Deserialize)]
+struct CocoCaptionsFile {
+    images: Vec<CocoImageMeta>,
+    annotations: Vec<CocoAnnMeta>,
+}
+
+#[derive(Deserialize)]
+struct CocoImageMeta {
+    id: u64,
+    file_name: String,
+}
+
+#[derive(Deserialize)]
+struct CocoAnnMeta {
+    image_id: u64,
+    caption: String,
+}
+
+/// One decoded natural COCO image with its captions and precomputed `96d` baseline descriptor.
+#[derive(Debug, Clone)]
+pub struct CocoImageRecord {
+    pub image_id: u64,
+    pub image_path: PathBuf,
+    pub chw_64: Vec<f32>,
+    pub raw_96: Vec<f32>,
+    pub captions: Vec<String>,
+}
+
+/// Parsed deterministic `80/20` train/unseen-test split over `coco2017/val2017`.
+#[derive(Debug, Clone)]
+pub struct CocoValDataset {
+    pub train: Vec<CocoImageRecord>,
+    pub test: Vec<CocoImageRecord>,
+}
+
+impl CocoValDataset {
+    /// Loads up to `max_images` decoded natural photos from `{dataset_root}/coco2017`.
+    pub fn load(dataset_root: &Path, max_images: usize) -> Result<Self, WorkspaceError> {
+        let coco_dir = dataset_root.join("coco2017");
+        let ann_path = coco_dir.join("annotations").join("captions_val2017.json");
+        let img_dir = coco_dir.join("val2017");
+        let json_str = fs::read_to_string(&ann_path).map_err(|e| {
+            WorkspaceError::Store(format!("failed reading COCO captions '{}': {e}", ann_path.display()))
+        })?;
+        let mut parsed: CocoCaptionsFile = serde_json::from_str(&json_str).map_err(|e| {
+            WorkspaceError::Store(format!("failed parsing COCO captions JSON: {e}"))
+        })?;
+        parsed.images.sort_by_key(|m| m.id);
+
+        let mut captions_by_id: HashMap<u64, Vec<String>> = HashMap::new();
+        for ann in parsed.annotations {
+            let trimmed = ann.caption.trim();
+            if !trimmed.is_empty() {
+                captions_by_id
+                    .entry(ann.image_id)
+                    .or_default()
+                    .push(trimmed.to_string());
+            }
+        }
+
+        let limit = max_images.max(1);
+        let mut train = Vec::new();
+        let mut test = Vec::new();
+        for meta in parsed.images {
+            if train.len() + test.len() >= limit {
+                break;
+            }
+            let Some(caps) = captions_by_id.remove(&meta.id) else {
+                continue;
+            };
+            if caps.is_empty() {
+                continue;
+            }
+            let image_path = img_dir.join(&meta.file_name);
+            let Ok(frame) = RgbImageFrame::from_file(&image_path) else {
+                continue;
+            };
+            let chw_64 = rgb_frame_to_chw_64(&frame);
+            let raw_96 = l2_normalize(&extract_vision_descriptor_96(&frame));
+            let rec = CocoImageRecord {
+                image_id: meta.id,
+                image_path,
+                chw_64,
+                raw_96,
+                captions: caps,
+            };
+            let count_so_far = train.len() + test.len();
+            if count_so_far.is_multiple_of(5) {
+                test.push(rec);
+            } else {
+                train.push(rec);
+            }
+        }
+
+        if train.is_empty() || test.is_empty() {
+            return Err(WorkspaceError::InvalidConfig(
+                "COCO val2017 split produced empty train or test set".to_string(),
+            ));
+        }
+        Ok(Self { train, test })
+    }
+}
+
+/// One decoded ESC-50 environmental audio clip with Fold split, Mel spectrogram, and `64d` baseline.
+#[derive(Debug, Clone)]
+pub struct Esc50ClipRecord {
+    pub filename: String,
+    pub fold: u8,
+    pub target: usize,
+    pub category: String,
+    pub audio_path: PathBuf,
+    pub mel_40x64: Vec<f32>,
+    pub raw_64: Vec<f32>,
+}
+
+/// Parsed ESC-50 dataset: Folds `1..=4` train (`1600`) vs Fold `5` unseen test (`400`) across 50 classes.
+#[derive(Debug, Clone)]
+pub struct Esc50Dataset {
+    pub train: Vec<Esc50ClipRecord>,
+    pub test: Vec<Esc50ClipRecord>,
+    pub categories: Vec<String>,
+}
+
+impl Esc50Dataset {
+    /// Loads ESC-50 clips from `{dataset_root}/esc50`.
+    pub fn load(dataset_root: &Path) -> Result<Self, WorkspaceError> {
+        let esc_dir = dataset_root.join("esc50");
+        let csv_path = esc_dir.join("meta").join("esc50.csv");
+        let audio_dir = esc_dir.join("audio");
+        let raw_csv = fs::read_to_string(&csv_path).map_err(|e| {
+            WorkspaceError::Store(format!("failed reading ESC-50 CSV '{}': {e}", csv_path.display()))
+        })?;
+
+        let mut train = Vec::new();
+        let mut test = Vec::new();
+        let mut cat_map: HashMap<usize, String> = HashMap::new();
+
+        for (line_idx, line) in raw_csv.lines().enumerate() {
+            if line_idx == 0 || line.trim().is_empty() {
+                continue;
+            }
+            let cols: Vec<&str> = line.split(',').collect();
+            if cols.len() < 4 {
+                continue;
+            }
+            let filename = cols[0].trim().to_string();
+            let fold = cols[1].trim().parse::<u8>().map_err(|e| {
+                WorkspaceError::Store(format!("invalid ESC-50 fold in line {}: {e}", line_idx + 1))
+            })?;
+            let target = cols[2].trim().parse::<usize>().map_err(|e| {
+                WorkspaceError::Store(format!("invalid ESC-50 target in line {}: {e}", line_idx + 1))
+            })?;
+            let category = cols[3].trim().replace('_', " ");
+            cat_map.entry(target).or_insert_with(|| category.clone());
+
+            let audio_path = audio_dir.join(&filename);
+            let (samples, sr) = read_wav_mono(&audio_path)?;
+            let mel_40x64 = waveform_to_log_mel_40x64(&samples, sr);
+            let raw_64 = l2_normalize(&extract_audio_descriptor_from_waveform(&samples, sr)?);
+
+            let rec = Esc50ClipRecord {
+                filename,
+                fold,
+                target,
+                category,
+                audio_path,
+                mel_40x64,
+                raw_64,
+            };
+            if fold == 5 {
+                test.push(rec);
+            } else {
+                train.push(rec);
+            }
+        }
+
+        let max_target = cat_map.keys().copied().max().unwrap_or(0);
+        let mut categories = vec![String::new(); max_target + 1];
+        for (idx, name) in cat_map {
+            if let Some(slot) = categories.get_mut(idx) {
+                *slot = name;
+            }
+        }
+        if train.is_empty() || test.is_empty() || categories.iter().any(|c| c.is_empty()) {
+            return Err(WorkspaceError::InvalidConfig(
+                "ESC-50 dataset produced incomplete splits or class labels".to_string(),
+            ));
+        }
+
+        Ok(Self {
+            train,
+            test,
+            categories,
+        })
+    }
+}
+
+/// Pre-encoded multimodal sample for [`train_vision_encoder`].
+#[derive(Debug, Clone)]
+pub struct VisionTextPair {
+    pub chw_64: Vec<f32>,
+    pub raw_96: Vec<f32>,
+    pub text_embs: Vec<Vec<f32>>,
+}
+
+/// Pre-encoded audio sample for [`train_audio_encoder`].
+#[derive(Debug, Clone)]
+pub struct AudioClassSample {
+    pub mel_40x64: Vec<f32>,
+    pub raw_64: Vec<f32>,
+    pub class_idx: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct EncoderTrainConfig {
+    pub epochs: usize,
+    pub batch_size: usize,
+    pub max_lr: f64,
+    pub min_lr: f64,
+    pub weight_decay: f32,
+    pub temperature_inv: f32,
+    pub lambda_pred_align: f32,
+    pub lambda_corr_sigreg: f32,
+    pub target_rho: f32,
+    pub sigreg_slices: usize,
+}
+
+impl Default for EncoderTrainConfig {
+    fn default() -> Self {
+        Self {
+            epochs: 28,
+            batch_size: 64,
+            max_lr: 2.0e-3,
+            min_lr: 2.0e-4,
+            weight_decay: 1e-4,
+            temperature_inv: 16.0,
+            lambda_pred_align: 0.40,
+            lambda_corr_sigreg: 0.15,
+            target_rho: 0.78,
+            sigreg_slices: 32,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EncoderEpochReport {
+    pub epoch: usize,
+    pub train_loss: f32,
+    pub train_contrastive: f32,
+    pub train_pred_align: f32,
+    pub train_sigreg: f32,
+    pub val_metric_top1: f32,
+    pub val_mean_pos_cos: f32,
+    pub learning_rate: f64,
+    pub elapsed_secs: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct VisionEvalReport {
+    pub test_count: usize,
+    pub neural_r1: f32,
+    pub neural_r5: f32,
+    pub neural_r10: f32,
+    pub neural_mean_pos_cos: f32,
+    pub baseline_linear96_r1: f32,
+    pub baseline_linear96_r5: f32,
+    pub baseline_linear96_r10: f32,
+    pub baseline_linear96_cos: f32,
+    pub baseline_fixed96_r1: f32,
+    pub baseline_fixed96_cos: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioEvalReport {
+    pub test_count: usize,
+    pub num_classes: usize,
+    pub neural_top1: f32,
+    pub neural_top5: f32,
+    pub neural_mean_pos_cos: f32,
+    pub baseline_linear64_top1: f32,
+    pub baseline_linear64_top5: f32,
+    pub baseline_linear64_cos: f32,
+}
+
+#[derive(Module, Debug)]
+struct LinearProbe {
+    proj: Linear,
+    dim: usize,
+}
+
+impl LinearProbe {
+    fn new(in_dim: usize, dim: usize, device: &Device) -> Self {
+        Self {
+            proj: LinearConfig::new(in_dim, dim).init(device),
+            dim,
+        }
+    }
+
+    fn forward_unit(&self, x: Tensor<2>) -> Tensor<2> {
+        l2_normalize_rows(self.proj.forward(x), self.dim)
+    }
+}
+
+fn augment_vision_batch(
+    flat_chw: &mut [f32],
+    batch_n: usize,
+    rng: &mut u64,
+) {
+    let plane = VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+    let img_stride = 3 * plane;
+    for b in 0..batch_n {
+        let base = b * img_stride;
+        if base + img_stride > flat_chw.len() {
+            break;
+        }
+        let img = &mut flat_chw[base..base + img_stride];
+        // Horizontal flip (p = 0.5)
+        if (next_u64(rng) & 1) == 1 {
+            for c in 0..3usize {
+                let c_off = c * plane;
+                for y in 0..VISION_INPUT_SIZE {
+                    let row = c_off + y * VISION_INPUT_SIZE;
+                    img[row..row + VISION_INPUT_SIZE].reverse();
+                }
+            }
+        }
+        // Mild multiplicative jitter [0.88, 1.12]
+        let gain = 0.88 + 0.24 * rand_f32(rng);
+        for v in img.iter_mut() {
+            *v *= gain;
+        }
+        // Spatial cutout box (patch dropout regularizer)
+        if rand_f32(rng) < 0.5 {
+            let cut_h = 8 + ((next_u64(rng) as usize) % 9);
+            let cut_w = 8 + ((next_u64(rng) as usize) % 9);
+            let y0 = (next_u64(rng) as usize) % (VISION_INPUT_SIZE - cut_h + 1);
+            let x0 = (next_u64(rng) as usize) % (VISION_INPUT_SIZE - cut_w + 1);
+            for c in 0..3usize {
+                let c_off = c * plane;
+                for y in y0..(y0 + cut_h) {
+                    let row = c_off + y * VISION_INPUT_SIZE;
+                    for x in x0..(x0 + cut_w) {
+                        img[row + x] = 0.0;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn augment_audio_batch(
+    flat_mel: &mut [f32],
+    batch_n: usize,
+    rng: &mut u64,
+) {
+    let stride = AUDIO_MEL_BANDS * AUDIO_TIME_FRAMES;
+    for b in 0..batch_n {
+        let base = b * stride;
+        if base + stride > flat_mel.len() {
+            break;
+        }
+        let clip = &mut flat_mel[base..base + stride];
+        let gain = 0.90 + 0.20 * rand_f32(rng);
+        for v in clip.iter_mut() {
+            *v *= gain;
+        }
+        // SpecAugment frequency mask
+        if rand_f32(rng) < 0.7 {
+            let f_w = 2 + ((next_u64(rng) as usize) % 6);
+            let f0 = (next_u64(rng) as usize) % (AUDIO_MEL_BANDS - f_w + 1);
+            for f in f0..(f0 + f_w) {
+                let row = f * AUDIO_TIME_FRAMES;
+                clip[row..row + AUDIO_TIME_FRAMES].fill(0.0);
+            }
+        }
+        // SpecAugment time mask
+        if rand_f32(rng) < 0.7 {
+            let t_w = 2 + ((next_u64(rng) as usize) % 9);
+            let t0 = (next_u64(rng) as usize) % (AUDIO_TIME_FRAMES - t_w + 1);
+            for f in 0..AUDIO_MEL_BANDS {
+                let row = f * AUDIO_TIME_FRAMES;
+                for t in t0..(t0 + t_w) {
+                    clip[row + t] = 0.0;
+                }
+            }
+        }
+    }
+}
+
+fn retrieval_recalls_and_cos(img_embs: &[f32], txt_embs: &[f32], dim: usize) -> (f32, f32, f32, f32) {
+    let n = img_embs.len().checked_div(dim).unwrap_or(0);
+    if n == 0 || txt_embs.len() != n * dim {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let mut r1 = 0usize;
+    let mut r5 = 0usize;
+    let mut r10 = 0usize;
+    let mut pos_cos_sum = 0.0f32;
+    let mut sims = vec![0.0f32; n];
+
+    for i in 0..n {
+        let q = &img_embs[i * dim..(i + 1) * dim];
+        let pos = cosine_similarity(q, &txt_embs[i * dim..(i + 1) * dim]);
+        pos_cos_sum += pos;
+        for (j, dst) in sims.iter_mut().enumerate() {
+            let t = &txt_embs[j * dim..(j + 1) * dim];
+            *dst = q.iter().zip(t.iter()).map(|(a, b)| a * b).sum();
+        }
+        let target_sim = sims[i];
+        let higher = sims.iter().filter(|&&s| s > target_sim + 1e-6).count();
+        let rank = higher + 1;
+        if rank == 1 {
+            r1 += 1;
+        }
+        if rank <= 5 {
+            r5 += 1;
+        }
+        if rank <= 10 {
+            r10 += 1;
+        }
+    }
+
+    let nf = n as f32;
+    (r1 as f32 / nf, r5 as f32 / nf, r10 as f32 / nf, pos_cos_sum / nf)
+}
+
+fn train_linear_baseline_vision(
+    train_pairs: &[VisionTextPair],
+    dim: usize,
+    device: &Device,
+) -> Result<LinearProbe, WorkspaceError> {
+    let train_device = device.clone().autodiff();
+    let mut probe = LinearProbe::new(PERCEPTUAL_VISION_FEAT_DIM, dim, &train_device);
+    let mut opt = AdamWConfig::new().with_weight_decay(1e-4).init();
+    let ce = CrossEntropyLossConfig::new().init(&train_device);
+    let n = train_pairs.len();
+    let mut rng = 0x5151_9696_u64;
+    let mut order: Vec<usize> = (0..n).collect();
+
+    for _epoch in 0..16 {
+        for i in (1..order.len()).rev() {
+            let j = (next_u64(&mut rng) as usize) % (i + 1);
+            order.swap(i, j);
+        }
+        for chunk in order.chunks(64) {
+            if chunk.len() < 2 {
+                continue;
+            }
+            let b = chunk.len();
+            let mut x_flat = Vec::with_capacity(b * PERCEPTUAL_VISION_FEAT_DIM);
+            let mut t_flat = Vec::with_capacity(b * dim);
+            for &idx in chunk {
+                x_flat.extend_from_slice(&train_pairs[idx].raw_96);
+                let cap_i = (next_u64(&mut rng) as usize) % train_pairs[idx].text_embs.len().max(1);
+                t_flat.extend_from_slice(&train_pairs[idx].text_embs[cap_i]);
+            }
+            let x_t = Tensor::<2>::from_data(TensorData::new(x_flat, [b, PERCEPTUAL_VISION_FEAT_DIM]), &train_device);
+            let txt_t = Tensor::<2>::from_data(TensorData::new(t_flat, [b, dim]), &train_device);
+            let z = probe.forward_unit(x_t);
+            let logits = z.matmul(txt_t.transpose()) * 12.5;
+            let labels = Tensor::<1, Int>::arange(0..(b as i64), &train_device);
+            let loss = (ce.forward(logits.clone(), labels.clone()) + ce.forward(logits.transpose(), labels)) * 0.5;
+            let grads = loss.backward();
+            let gp = GradientsParams::from_grads(grads, &probe);
+            probe = opt.step(4e-3, probe, gp);
+        }
+    }
+    Ok(probe)
+}
+
+fn train_linear_baseline_audio(
+    train_clips: &[AudioClassSample],
+    class_text_embs: &[Vec<f32>],
+    dim: usize,
+    device: &Device,
+) -> Result<LinearProbe, WorkspaceError> {
+    let train_device = device.clone().autodiff();
+    let mut probe = LinearProbe::new(PERCEPTUAL_AUDIO_FEAT_DIM, dim, &train_device);
+    let mut opt = AdamWConfig::new().with_weight_decay(1e-4).init();
+    let ce = CrossEntropyLossConfig::new().init(&train_device);
+    let num_c = class_text_embs.len();
+    let mut c_flat = Vec::with_capacity(num_c * dim);
+    for emb in class_text_embs {
+        c_flat.extend_from_slice(emb);
+    }
+    let class_t = Tensor::<2>::from_data(TensorData::new(c_flat, [num_c, dim]), &train_device).transpose();
+    let mut rng = 0x6464_5151_u64;
+    let mut order: Vec<usize> = (0..train_clips.len()).collect();
+
+    for _epoch in 0..24 {
+        for i in (1..order.len()).rev() {
+            let j = (next_u64(&mut rng) as usize) % (i + 1);
+            order.swap(i, j);
+        }
+        for chunk in order.chunks(64) {
+            if chunk.len() < 2 {
+                continue;
+            }
+            let b = chunk.len();
+            let mut x_flat = Vec::with_capacity(b * PERCEPTUAL_AUDIO_FEAT_DIM);
+            let mut labels = Vec::with_capacity(b);
+            for &idx in chunk {
+                x_flat.extend_from_slice(&train_clips[idx].raw_64);
+                labels.push(i32::try_from(train_clips[idx].class_idx).unwrap_or(0));
+            }
+            let x_t = Tensor::<2>::from_data(TensorData::new(x_flat, [b, PERCEPTUAL_AUDIO_FEAT_DIM]), &train_device);
+            let z = probe.forward_unit(x_t);
+            let logits = z.matmul(class_t.clone()) * 14.0;
+            let labels_t = Tensor::<1, Int>::from_ints(TensorData::new(labels, [b]), &train_device);
+            let loss = ce.forward(logits, labels_t);
+            let grads = loss.backward();
+            let gp = GradientsParams::from_grads(grads, &probe);
+            probe = opt.step(6e-3, probe, gp);
+        }
+    }
+    Ok(probe)
+}
+
+/// Trains [`NeuralVisionEncoder`] against frozen text embeddings using symmetric InfoNCE,
+/// `U-JEPA` cross-modal predictive alignment, and `MM-LeJEPA` correlated SIGReg.
+pub fn train_vision_encoder(
+    model: NeuralVisionEncoder,
+    train_samples: &[VisionTextPair],
+    val_samples: &[VisionTextPair],
+    cfg: &EncoderTrainConfig,
+    device: &Device,
+    mut on_epoch: impl FnMut(&EncoderEpochReport),
+) -> Result<(NeuralVisionEncoder, Vec<EncoderEpochReport>), WorkspaceError> {
+    if train_samples.len() < 2 || val_samples.is_empty() || cfg.epochs == 0 {
+        return Err(WorkspaceError::InvalidConfig(
+            "train_vision_encoder requires >=2 train samples, >=1 val sample, and epochs > 0".to_string(),
+        ));
+    }
+    let dim = model.dim();
+    let train_device = device.clone().autodiff();
+    let mut model = model.valid().to_device(&train_device).train();
+    let mut opt = AdamWConfig::new()
+        .with_weight_decay(cfg.weight_decay)
+        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
+        .init();
+    let ce = CrossEntropyLossConfig::new().init(&train_device);
+
+    let mut order: Vec<usize> = (0..train_samples.len()).collect();
+    let mut rng = 0x9e37_79b9_1234_5678u64;
+    let mut step_counter = 0u64;
+    let mut reports = Vec::with_capacity(cfg.epochs);
+    let scale_target = (dim as f32).sqrt();
+    let img_stride = 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+
+    for epoch in 0..cfg.epochs {
+        let start = Instant::now();
+        let prog = if cfg.epochs <= 1 {
+            1.0
+        } else {
+            epoch as f64 / ((cfg.epochs - 1) as f64)
+        };
+        let lr = cfg.min_lr + 0.5 * (cfg.max_lr - cfg.min_lr) * (1.0 + (std::f64::consts::PI * prog).cos());
+
+        for i in (1..order.len()).rev() {
+            let j = (next_u64(&mut rng) as usize) % (i + 1);
+            order.swap(i, j);
+        }
+
+        let mut loss_sum = 0.0f32;
+        let mut con_sum = 0.0f32;
+        let mut pred_sum = 0.0f32;
+        let mut sig_sum = 0.0f32;
+        let mut steps = 0usize;
+
+        for batch in order.chunks(cfg.batch_size.max(2)) {
+            if batch.len() < 2 {
+                continue;
+            }
+            let b = batch.len();
+            let mut img_flat = Vec::with_capacity(b * img_stride);
+            let mut txt_flat = Vec::with_capacity(b * dim);
+            for &idx in batch {
+                let sample = &train_samples[idx];
+                img_flat.extend_from_slice(&sample.chw_64);
+                let cap_idx = (next_u64(&mut rng) as usize) % sample.text_embs.len().max(1);
+                if let Some(emb) = sample.text_embs.get(cap_idx) {
+                    txt_flat.extend_from_slice(emb);
+                } else {
+                    txt_flat.extend(std::iter::repeat_n(0.0f32, dim));
+                }
+            }
+            augment_vision_batch(&mut img_flat, b, &mut rng);
+
+            let imgs_t = Tensor::<4>::from_data(
+                TensorData::new(img_flat, [b, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE]),
+                &train_device,
+            );
+            let txt_t = Tensor::<2>::from_data(TensorData::new(txt_flat, [b, dim]), &train_device);
+            let (z_vis, raw_z, pred_txt) = model.forward_all(imgs_t);
+
+            let logits = z_vis.clone().matmul(txt_t.clone().transpose()) * cfg.temperature_inv;
+            let labels = Tensor::<1, Int>::arange(0..(b as i64), &train_device);
+            let loss_con =
+                (ce.forward(logits.clone(), labels.clone()) + ce.forward(logits.transpose(), labels)) * 0.5;
+            let loss_direct = (z_vis * txt_t.clone()).sum_dim(1).mul_scalar(-1.0).add_scalar(1.0).mean();
+            let loss_pred = (pred_txt * txt_t.clone()).sum_dim(1).mul_scalar(-1.0).add_scalar(1.0).mean();
+            let loss_sig = compute_correlated_sigreg_loss(
+                raw_z,
+                txt_t.mul_scalar(scale_target),
+                cfg.target_rho,
+                cfg.sigreg_slices,
+                9100u64.wrapping_add(step_counter.wrapping_mul(131)),
+            );
+            let total = loss_con.clone()
+                + loss_direct * 0.35
+                + loss_pred.clone() * cfg.lambda_pred_align
+                + loss_sig.clone() * cfg.lambda_corr_sigreg;
+
+            loss_sum += total.clone().try_into_scalar::<f32>().map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+            con_sum += loss_con.try_into_scalar::<f32>().map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+            pred_sum += loss_pred.try_into_scalar::<f32>().map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+            sig_sum += loss_sig.try_into_scalar::<f32>().map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+            steps += 1;
+            step_counter += 1;
+
+            let grads = total.backward();
+            let gp = GradientsParams::from_grads(grads, &model);
+            model = opt.step(lr, model, gp);
+        }
+
+        let eval = evaluate_vision_only(&model, val_samples, device)?;
+        let denom = steps.max(1) as f32;
+        let rep = EncoderEpochReport {
+            epoch: epoch + 1,
+            train_loss: loss_sum / denom,
+            train_contrastive: con_sum / denom,
+            train_pred_align: pred_sum / denom,
+            train_sigreg: sig_sum / denom,
+            val_metric_top1: eval.0,
+            val_mean_pos_cos: eval.3,
+            learning_rate: lr,
+            elapsed_secs: start.elapsed().as_secs_f64(),
+        };
+        on_epoch(&rep);
+        reports.push(rep);
+    }
+
+    Ok((model.valid().to_device(&device.clone().without_autodiff()), reports))
+}
+
+fn evaluate_vision_only(
+    model: &NeuralVisionEncoder,
+    samples: &[VisionTextPair],
+    device: &Device,
+) -> Result<(f32, f32, f32, f32), WorkspaceError> {
+    let dim = model.dim();
+    let infer_device = device.clone().without_autodiff();
+    let valid = model.clone().valid().to_device(&infer_device);
+    let mut img_embs = Vec::with_capacity(samples.len() * dim);
+    let mut txt_embs = Vec::with_capacity(samples.len() * dim);
+    for chunk in samples.chunks(128) {
+        let mut img_flat = Vec::with_capacity(chunk.len() * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE);
+        for s in chunk {
+            img_flat.extend_from_slice(&s.chw_64);
+            if let Some(first_txt) = s.text_embs.first() {
+                txt_embs.extend_from_slice(first_txt);
+            } else {
+                txt_embs.extend(std::iter::repeat_n(0.0f32, dim));
+            }
+        }
+        let batch_emb = valid.encode_chw_batch(&img_flat, chunk.len(), &infer_device)?;
+        img_embs.extend_from_slice(&batch_emb);
+    }
+    Ok(retrieval_recalls_and_cos(&img_embs, &txt_embs, dim))
+}
+
+/// Evaluates trained [`NeuralVisionEncoder`] on unseen COCO photos against both trained-linear `96d`
+/// descriptors and fixed random `base_projection_matrix` descriptors.
+pub fn evaluate_vision_encoder(
+    model: &NeuralVisionEncoder,
+    train_samples: &[VisionTextPair],
+    test_samples: &[VisionTextPair],
+    device: &Device,
+) -> Result<VisionEvalReport, WorkspaceError> {
+    let dim = model.dim();
+    let infer_device = device.clone().without_autodiff();
+    let (n_r1, n_r5, n_r10, n_cos) = evaluate_vision_only(model, test_samples, &infer_device)?;
+
+    let linear_96 = train_linear_baseline_vision(train_samples, dim, device)?
+        .valid()
+        .to_device(&infer_device);
+
+    let mut lin_embs = Vec::with_capacity(test_samples.len() * dim);
+    let mut fix_embs = Vec::with_capacity(test_samples.len() * dim);
+    let mut txt_embs = Vec::with_capacity(test_samples.len() * dim);
+    let vis_mod = noema_core::ModalityId::vision();
+
+    for chunk in test_samples.chunks(128) {
+        let mut raw_flat = Vec::with_capacity(chunk.len() * PERCEPTUAL_VISION_FEAT_DIM);
+        for s in chunk {
+            raw_flat.extend_from_slice(&s.raw_96);
+            if let Some(first_txt) = s.text_embs.first() {
+                txt_embs.extend_from_slice(first_txt);
+            } else {
+                txt_embs.extend(std::iter::repeat_n(0.0f32, dim));
+            }
+            let fixed = project_perceptual_base(&vis_mod, &s.raw_96, dim)?;
+            fix_embs.extend_from_slice(&fixed);
+        }
+        let raw_t = Tensor::<2>::from_data(
+            TensorData::new(raw_flat, [chunk.len(), PERCEPTUAL_VISION_FEAT_DIM]),
+            &infer_device,
+        );
+        let z_lin = linear_96
+            .forward_unit(raw_t)
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        lin_embs.extend_from_slice(&z_lin);
+    }
+
+    let (l_r1, l_r5, l_r10, l_cos) = retrieval_recalls_and_cos(&lin_embs, &txt_embs, dim);
+    let (f_r1, _, _, f_cos) = retrieval_recalls_and_cos(&fix_embs, &txt_embs, dim);
+
+    Ok(VisionEvalReport {
+        test_count: test_samples.len(),
+        neural_r1: n_r1,
+        neural_r5: n_r5,
+        neural_r10: n_r10,
+        neural_mean_pos_cos: n_cos,
+        baseline_linear96_r1: l_r1,
+        baseline_linear96_r5: l_r5,
+        baseline_linear96_r10: l_r10,
+        baseline_linear96_cos: l_cos,
+        baseline_fixed96_r1: f_r1,
+        baseline_fixed96_cos: f_cos,
+    })
+}
+
+/// Trains [`NeuralAudioEncoder`] against frozen class-prototype text vectors with `50`-way
+/// InfoNCE, cross-modal predictive alignment, SpecAugment, and correlated SIGReg.
+pub fn train_audio_encoder(
+    model: NeuralAudioEncoder,
+    train_clips: &[AudioClassSample],
+    val_clips: &[AudioClassSample],
+    class_text_embs: &[Vec<f32>],
+    cfg: &EncoderTrainConfig,
+    device: &Device,
+    mut on_epoch: impl FnMut(&EncoderEpochReport),
+) -> Result<(NeuralAudioEncoder, Vec<EncoderEpochReport>), WorkspaceError> {
+    if train_clips.len() < 2 || val_clips.is_empty() || class_text_embs.is_empty() || cfg.epochs == 0 {
+        return Err(WorkspaceError::InvalidConfig(
+            "train_audio_encoder requires valid train/val clips, class targets, and epochs > 0".to_string(),
+        ));
+    }
+    let dim = model.dim();
+    let num_classes = class_text_embs.len();
+    let train_device = device.clone().autodiff();
+    let mut model = model.valid().to_device(&train_device).train();
+    let mut opt = AdamWConfig::new()
+        .with_weight_decay(cfg.weight_decay)
+        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
+        .init();
+    let ce = CrossEntropyLossConfig::new().init(&train_device);
+
+    let mut c_flat = Vec::with_capacity(num_classes * dim);
+    for emb in class_text_embs {
+        c_flat.extend_from_slice(emb);
+    }
+    let class_matrix_t =
+        Tensor::<2>::from_data(TensorData::new(c_flat, [num_classes, dim]), &train_device).transpose();
+
+    let mut order: Vec<usize> = (0..train_clips.len()).collect();
+    let mut rng = 0x55aa_33cc_7711_9900u64;
+    let mut step_counter = 0u64;
+    let mut reports = Vec::with_capacity(cfg.epochs);
+    let scale_target = (dim as f32).sqrt();
+    let mel_stride = AUDIO_MEL_BANDS * AUDIO_TIME_FRAMES;
+
+    for epoch in 0..cfg.epochs {
+        let start = Instant::now();
+        let prog = if cfg.epochs <= 1 {
+            1.0
+        } else {
+            epoch as f64 / ((cfg.epochs - 1) as f64)
+        };
+        let lr = cfg.min_lr + 0.5 * (cfg.max_lr - cfg.min_lr) * (1.0 + (std::f64::consts::PI * prog).cos());
+
+        for i in (1..order.len()).rev() {
+            let j = (next_u64(&mut rng) as usize) % (i + 1);
+            order.swap(i, j);
+        }
+
+        let mut loss_sum = 0.0f32;
+        let mut con_sum = 0.0f32;
+        let mut pred_sum = 0.0f32;
+        let mut sig_sum = 0.0f32;
+        let mut steps = 0usize;
+
+        for batch in order.chunks(cfg.batch_size.max(2)) {
+            if batch.len() < 2 {
+                continue;
+            }
+            let b = batch.len();
+            let mut mel_flat = Vec::with_capacity(b * mel_stride);
+            let mut tgt_flat = Vec::with_capacity(b * dim);
+            let mut labels = Vec::with_capacity(b);
+            for &idx in batch {
+                let clip = &train_clips[idx];
+                mel_flat.extend_from_slice(&clip.mel_40x64);
+                tgt_flat.extend_from_slice(&class_text_embs[clip.class_idx]);
+                labels.push(i32::try_from(clip.class_idx).unwrap_or(0));
+            }
+            augment_audio_batch(&mut mel_flat, b, &mut rng);
+
+            let mel_t = Tensor::<4>::from_data(
+                TensorData::new(mel_flat, [b, 1, AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES]),
+                &train_device,
+            );
+            let tgt_t = Tensor::<2>::from_data(TensorData::new(tgt_flat, [b, dim]), &train_device);
+            let labels_t = Tensor::<1, Int>::from_ints(TensorData::new(labels, [b]), &train_device);
+            let (z_aud, raw_z, pred_txt) = model.forward_all(mel_t);
+
+            let logits = z_aud.clone().matmul(class_matrix_t.clone()) * cfg.temperature_inv;
+            let loss_con = ce.forward(logits, labels_t);
+            let loss_direct = (z_aud * tgt_t.clone()).sum_dim(1).mul_scalar(-1.0).add_scalar(1.0).mean();
+            let loss_pred = (pred_txt * tgt_t.clone()).sum_dim(1).mul_scalar(-1.0).add_scalar(1.0).mean();
+            let loss_sig = compute_correlated_sigreg_loss(
+                raw_z,
+                tgt_t.mul_scalar(scale_target),
+                cfg.target_rho,
+                cfg.sigreg_slices,
+                5300u64.wrapping_add(step_counter.wrapping_mul(131)),
+            );
+            let total = loss_con.clone()
+                + loss_direct * 0.35
+                + loss_pred.clone() * cfg.lambda_pred_align
+                + loss_sig.clone() * cfg.lambda_corr_sigreg;
+
+            loss_sum += total.clone().try_into_scalar::<f32>().map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+            con_sum += loss_con.try_into_scalar::<f32>().map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+            pred_sum += loss_pred.try_into_scalar::<f32>().map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+            sig_sum += loss_sig.try_into_scalar::<f32>().map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+            steps += 1;
+            step_counter += 1;
+
+            let grads = total.backward();
+            let gp = GradientsParams::from_grads(grads, &model);
+            model = opt.step(lr, model, gp);
+        }
+
+        let (top1, _top5, mean_cos) = evaluate_audio_embs_only(&model, val_clips, class_text_embs, device)?;
+        let denom = steps.max(1) as f32;
+        let rep = EncoderEpochReport {
+            epoch: epoch + 1,
+            train_loss: loss_sum / denom,
+            train_contrastive: con_sum / denom,
+            train_pred_align: pred_sum / denom,
+            train_sigreg: sig_sum / denom,
+            val_metric_top1: top1,
+            val_mean_pos_cos: mean_cos,
+            learning_rate: lr,
+            elapsed_secs: start.elapsed().as_secs_f64(),
+        };
+        on_epoch(&rep);
+        reports.push(rep);
+    }
+
+    Ok((model.valid().to_device(&device.clone().without_autodiff()), reports))
+}
+
+fn eval_class_accuracy(embs: &[f32], clips: &[AudioClassSample], class_text_embs: &[Vec<f32>], dim: usize) -> (f32, f32, f32) {
+    let n = clips.len();
+    if n == 0 || class_text_embs.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let mut top1 = 0usize;
+    let mut top5 = 0usize;
+    let mut cos_sum = 0.0f32;
+    let mut scores = vec![0.0f32; class_text_embs.len()];
+
+    for (i, clip) in clips.iter().enumerate() {
+        let q = &embs[i * dim..(i + 1) * dim];
+        let pos = cosine_similarity(q, &class_text_embs[clip.class_idx]);
+        cos_sum += pos;
+        for (c_idx, dst) in scores.iter_mut().enumerate() {
+            *dst = q.iter().zip(class_text_embs[c_idx].iter()).map(|(a, b)| a * b).sum();
+        }
+        let target_sim = scores[clip.class_idx];
+        let higher = scores.iter().filter(|&&s| s > target_sim + 1e-6).count();
+        let rank = higher + 1;
+        if rank == 1 {
+            top1 += 1;
+        }
+        if rank <= 5 {
+            top5 += 1;
+        }
+    }
+    let nf = n as f32;
+    (top1 as f32 / nf, top5 as f32 / nf, cos_sum / nf)
+}
+
+fn evaluate_audio_embs_only(
+    model: &NeuralAudioEncoder,
+    clips: &[AudioClassSample],
+    class_text_embs: &[Vec<f32>],
+    device: &Device,
+) -> Result<(f32, f32, f32), WorkspaceError> {
+    let dim = model.dim();
+    let infer_device = device.clone().without_autodiff();
+    let valid = model.clone().valid().to_device(&infer_device);
+    let mut embs = Vec::with_capacity(clips.len() * dim);
+    for chunk in clips.chunks(128) {
+        let mut mel_flat = Vec::with_capacity(chunk.len() * AUDIO_MEL_BANDS * AUDIO_TIME_FRAMES);
+        for c in chunk {
+            mel_flat.extend_from_slice(&c.mel_40x64);
+        }
+        let out = valid.encode_mel_batch(&mel_flat, chunk.len(), &infer_device)?;
+        embs.extend_from_slice(&out);
+    }
+    Ok(eval_class_accuracy(&embs, clips, class_text_embs, dim))
+}
+
+/// Evaluates [`NeuralAudioEncoder`] on unseen ESC-50 Fold 5 clips vs a trained-linear `64d` baseline.
+pub fn evaluate_audio_encoder(
+    model: &NeuralAudioEncoder,
+    train_clips: &[AudioClassSample],
+    test_clips: &[AudioClassSample],
+    class_text_embs: &[Vec<f32>],
+    device: &Device,
+) -> Result<AudioEvalReport, WorkspaceError> {
+    let dim = model.dim();
+    let infer_device = device.clone().without_autodiff();
+    let (n_top1, n_top5, n_cos) =
+        evaluate_audio_embs_only(model, test_clips, class_text_embs, &infer_device)?;
+
+    let linear_64 = train_linear_baseline_audio(train_clips, class_text_embs, dim, device)?
+        .valid()
+        .to_device(&infer_device);
+
+    let mut lin_embs = Vec::with_capacity(test_clips.len() * dim);
+    for chunk in test_clips.chunks(128) {
+        let mut raw_flat = Vec::with_capacity(chunk.len() * PERCEPTUAL_AUDIO_FEAT_DIM);
+        for c in chunk {
+            raw_flat.extend_from_slice(&c.raw_64);
+        }
+        let raw_t = Tensor::<2>::from_data(
+            TensorData::new(raw_flat, [chunk.len(), PERCEPTUAL_AUDIO_FEAT_DIM]),
+            &infer_device,
+        );
+        let z_lin = linear_64
+            .forward_unit(raw_t)
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        lin_embs.extend_from_slice(&z_lin);
+    }
+    let (b_top1, b_top5, b_cos) = eval_class_accuracy(&lin_embs, test_clips, class_text_embs, dim);
+
+    Ok(AudioEvalReport {
+        test_count: test_clips.len(),
+        num_classes: class_text_embs.len(),
+        neural_top1: n_top1,
+        neural_top5: n_top5,
+        neural_mean_pos_cos: n_cos,
+        baseline_linear64_top1: b_top1,
+        baseline_linear64_top5: b_top5,
+        baseline_linear64_cos: b_cos,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noema_core::deterministic_unit_vec;
+    use std::f32::consts::TAU;
+
+    #[test]
+    fn neural_vision_and_audio_encoders_train_and_roundtrip_bpk() {
+        let device = Device::flex();
+        device.seed(42);
+        let dim = 32usize;
+
+        let make_color_img = |r: u8, g: u8, b: u8, stripe: bool| -> RgbImageFrame {
+            let mut rgb = Vec::with_capacity(64 * 64 * 3);
+            for y in 0..64 {
+                let s = if stripe && (y / 8) % 2 == 0 { 1.0 } else { 0.45 };
+                for _x in 0..64 {
+                    rgb.push(((r as f32) * s).clamp(0.0, 255.0) as u8);
+                    rgb.push(((g as f32) * s + ((y % 8) as f32)).clamp(0.0, 255.0) as u8);
+                    rgb.push((b as f32 * s).clamp(0.0, 255.0) as u8);
+                }
+            }
+            RgbImageFrame::new(64, 64, rgb).unwrap()
+        };
+
+        let class_colors = [
+            (230u8, 30u8, 30u8, false),
+            (30, 220, 40, false),
+            (30, 50, 235, false),
+            (230, 210, 30, true),
+            (210, 40, 220, true),
+            (30, 220, 220, true),
+            (245, 130, 20, false),
+            (130, 240, 120, true),
+            (140, 130, 245, false),
+            (245, 150, 190, true),
+            (80, 170, 200, true),
+            (200, 180, 140, false),
+        ];
+        let class_vecs: Vec<Vec<f32>> = (0..class_colors.len())
+            .map(|c| deterministic_unit_vec(9000 + (c as u64) * 71, dim))
+            .collect();
+
+        let mut train_vis = Vec::new();
+        let mut val_vis = Vec::new();
+        for (c_idx, &(r, g, b, stripe)) in class_colors.iter().enumerate() {
+            let train_frame = make_color_img(r, g, b, stripe);
+            let val_frame = make_color_img(r.saturating_sub(8), g.saturating_sub(6), b.saturating_sub(4), stripe);
+            train_vis.push(VisionTextPair {
+                chw_64: rgb_frame_to_chw_64(&train_frame),
+                raw_96: l2_normalize(&extract_vision_descriptor_96(&train_frame)),
+                text_embs: vec![class_vecs[c_idx].clone()],
+            });
+            val_vis.push(VisionTextPair {
+                chw_64: rgb_frame_to_chw_64(&val_frame),
+                raw_96: l2_normalize(&extract_vision_descriptor_96(&val_frame)),
+                text_embs: vec![class_vecs[c_idx].clone()],
+            });
+        }
+
+        let vis_cfg = EncoderTrainConfig {
+            epochs: 28,
+            batch_size: 6,
+            max_lr: 6e-3,
+            min_lr: 8e-4,
+            ..EncoderTrainConfig::default()
+        };
+        let vis_init = NeuralVisionEncoder::new(dim, &device);
+        let (vis_trained, vis_reps) =
+            train_vision_encoder(vis_init, &train_vis, &val_vis, &vis_cfg, &device, |_| {})
+                .expect("vision training succeeds");
+        let last_vis = vis_reps.last().unwrap();
+        assert!(
+            last_vis.train_loss < vis_reps.first().unwrap().train_loss * 0.75,
+            "expected vision training loss drop: first={}, last={}",
+            vis_reps.first().unwrap().train_loss,
+            last_vis.train_loss
+        );
+        assert!(
+            last_vis.val_metric_top1 >= 0.75 && last_vis.val_mean_pos_cos > 0.38,
+            "expected vision R@1 >= 0.75 and cos > 0.38, got r1={} cos={}",
+            last_vis.val_metric_top1,
+            last_vis.val_mean_pos_cos
+        );
+
+        // Audio test over 6 frequency/harmonic tones
+        let freqs = [160.0f32, 320.0, 620.0, 1100.0, 1850.0, 2900.0];
+        let sr = 16_000u32;
+        let len = 16_000usize;
+        let mut train_aud = Vec::new();
+        let mut val_aud = Vec::new();
+        let mut sample_wave = Vec::new();
+        for (c_idx, &hz) in freqs.iter().enumerate() {
+            for copy in 0..4 {
+                let amp = 0.45 + 0.1 * (copy as f32);
+                let wave: Vec<f32> = (0..len)
+                    .map(|i| amp * (TAU * (hz + (copy as f32) * 8.0) * (i as f32) / (sr as f32)).sin())
+                    .collect();
+                if c_idx == 0 && copy == 0 {
+                    sample_wave = wave.clone();
+                }
+                let rec = AudioClassSample {
+                    mel_40x64: waveform_to_log_mel_40x64(&wave, sr),
+                    raw_64: l2_normalize(&extract_audio_descriptor_from_waveform(&wave, sr).unwrap()),
+                    class_idx: c_idx,
+                };
+                if copy < 3 {
+                    train_aud.push(rec);
+                } else {
+                    val_aud.push(rec);
+                }
+            }
+        }
+
+        let aud_cfg = EncoderTrainConfig {
+            epochs: 26,
+            batch_size: 6,
+            max_lr: 6e-3,
+            min_lr: 8e-4,
+            ..EncoderTrainConfig::default()
+        };
+        let aud_init = NeuralAudioEncoder::new(dim, &device);
+        let (aud_trained, aud_reps) = train_audio_encoder(
+            aud_init,
+            &train_aud,
+            &val_aud,
+            &class_vecs[..freqs.len()],
+            &aud_cfg,
+            &device,
+            |_| {},
+        )
+        .expect("audio training succeeds");
+        let last_aud = aud_reps.last().unwrap();
+        assert!(
+            last_aud.val_metric_top1 >= 0.80 && last_aud.val_mean_pos_cos > 0.45,
+            "expected unseen synthetic tone accuracy >= 0.80 and cos > 0.45, got top1={} cos={}",
+            last_aud.val_metric_top1,
+            last_aud.val_mean_pos_cos
+        );
+
+        let tmp_dir = std::env::temp_dir().join(format!("noema_enc_rt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let v_ckpt = tmp_dir.join("vision.bpk");
+        let a_ckpt = tmp_dir.join("audio.bpk");
+        vis_trained.save_checkpoint(&v_ckpt).expect("save vision");
+        aud_trained.save_checkpoint(&a_ckpt).expect("save audio");
+        let vis_reloaded = NeuralVisionEncoder::new(dim, &device)
+            .load_checkpoint(&v_ckpt)
+            .expect("load vision");
+        let aud_reloaded = NeuralAudioEncoder::new(dim, &device)
+            .load_checkpoint(&a_ckpt)
+            .expect("load audio");
+
+        let probe_img = make_color_img(230, 30, 30, false);
+        let z_v1 = vis_trained.encode_rgb_frame(&probe_img, &device).unwrap();
+        let z_v2 = vis_reloaded.encode_rgb_frame(&probe_img, &device).unwrap();
+        assert!(cosine_similarity(&z_v1, &z_v2) > 0.9999);
+
+        let z_a1 = aud_trained.encode_waveform(&sample_wave, sr, &device).unwrap();
+        let z_a2 = aud_reloaded.encode_waveform(&sample_wave, sr, &device).unwrap();
+        assert!(cosine_similarity(&z_a1, &z_a2) > 0.9999);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}

@@ -399,9 +399,8 @@ fn checkpoint_fingerprint(ckpt_path: &Path) -> Result<(u64, u64), GroundingError
     Ok((meta.len(), mtime_secs))
 }
 
-/// Loads a cached hydrated [`AssociativeMemory`] for `(max_concepts, 256d)` from `cache_dir`
-/// when its checkpoint fingerprint matches, or hydrates from WordNet + CIFAR-100 + `ckpt_path`
-/// and writes the fast CBOR v4 cache atomically for `< 3s` subsequent startups.
+/// Loads a cached hydrated [`AssociativeMemory`] for `(max_concepts, DEFAULT_CONCEPT_DIM)`
+/// from `cache_dir`, or delegates to [`load_or_hydrate_cached_memory_for_dim`].
 ///
 /// Returns `(memory, cache_hit)`.
 pub fn load_or_hydrate_cached_memory(
@@ -410,7 +409,28 @@ pub fn load_or_hydrate_cached_memory(
     max_concepts: usize,
     device: &Device,
 ) -> Result<(AssociativeMemory, bool), GroundingError> {
-    let dim = DEFAULT_CONCEPT_DIM;
+    load_or_hydrate_cached_memory_for_dim(
+        cache_dir,
+        ckpt_path,
+        max_concepts,
+        DEFAULT_CONCEPT_DIM,
+        device,
+    )
+}
+
+/// Loads a cached hydrated [`AssociativeMemory`] for explicit `(max_concepts, dim)` from
+/// `cache_dir` when its checkpoint fingerprint matches, or hydrates from WordNet + CIFAR-100 +
+/// `ckpt_path` and writes the fast CBOR v4 cache atomically.
+///
+/// Returns `(memory, cache_hit)`.
+pub fn load_or_hydrate_cached_memory_for_dim(
+    cache_dir: &Path,
+    ckpt_path: &Path,
+    max_concepts: usize,
+    dim: usize,
+    device: &Device,
+) -> Result<(AssociativeMemory, bool), GroundingError> {
+    let dim = dim.max(1);
     let (ckpt_size, ckpt_mtime_secs) = checkpoint_fingerprint(ckpt_path)?;
     let expected_meta = LexiconCacheMeta {
         schema_version: LEXICON_CACHE_SCHEMA_VERSION,

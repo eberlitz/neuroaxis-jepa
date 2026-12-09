@@ -11,6 +11,7 @@ pub mod hardware_bridge;
 pub mod input_pipeline;
 pub mod ipc;
 pub mod model;
+pub mod neural_encoders;
 pub mod neurogenesis;
 pub mod output_pipeline;
 pub mod perceptual;
@@ -54,6 +55,13 @@ pub use input_pipeline::{
     project_numeric_bands,
 };
 pub use model::{WorkspaceConfig, WorkspaceError, WorkspaceModel, train_jepa_steps};
+pub use neural_encoders::{
+    AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES, AudioClassSample, AudioEvalReport, CocoImageRecord,
+    CocoValDataset, EncoderEpochReport, EncoderTrainConfig, Esc50ClipRecord, Esc50Dataset,
+    NeuralAudioEncoder, NeuralVisionEncoder, VISION_INPUT_SIZE, VisionEvalReport, VisionTextPair,
+    evaluate_audio_encoder, evaluate_vision_encoder, rgb_frame_to_chw_64, train_audio_encoder,
+    train_vision_encoder, waveform_to_log_mel_40x64,
+};
 pub use neurogenesis::{
     DynamicRimCellModule, DynamicRimPool, DynamicRimSpecialist, DynamicSpecialistSummary,
     NeurogenesisConfig,
@@ -66,10 +74,10 @@ pub use output_pipeline::{
 pub use perceptual::{
     AudioRawInput, AudioSpectrogramPipeline, PERCEPTUAL_AUDIO_FEAT_DIM, PERCEPTUAL_SENSOR_FEAT_DIM,
     PERCEPTUAL_VISION_FEAT_DIM, RgbImageFrame, SensorRawInput, SensorTelemetryPipeline,
-    VisionFileOrFramePipeline, VisionRawInput, base_projection_matrix,
+    VisionFileOrFramePipeline, VisionRawInput, base_projection_matrix, encode_motion_delta,
     extract_audio_descriptor_from_waveform, extract_sensor_descriptor_48,
-    extract_vision_descriptor_96, project_perceptual_base, read_telemetry_csv, read_wav_mono,
-    write_wav_pcm16,
+    extract_vision_descriptor_96, fuse_pose_and_motion, project_perceptual_base, read_telemetry_csv,
+    read_wav_mono, write_wav_pcm16,
 };
 pub use perceptual_adapter::{HostAdapterCache, ModalAdapterModule, PerceptualAdapterBank};
 pub use plasticity::{NeuralPlasticityStats, SleepPlasticityConfig, SleepPlasticityEngine};
@@ -119,5 +127,6 @@ pub use specialists::{
 pub use vram_memory::VramMemoryIndex;
 pub use world_model::{
     PersistenceProbe, VicRegDiagnostics, VicRegJepaConfig, WorldEpisode, WorldModelEpochReport,
-    build_narrative_episodes, evaluate_persistence_probe, evaluate_world_model, train_jepa_bptt,
+    build_narrative_episodes, compute_branch_energy_score_loss, compute_correlated_sigreg_loss,
+    compute_sigreg_loss, evaluate_persistence_probe, evaluate_world_model, train_jepa_bptt,
 };

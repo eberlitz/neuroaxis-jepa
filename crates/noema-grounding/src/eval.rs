@@ -49,6 +49,32 @@ pub fn encode_concepts_matrix(
     Ok(all)
 }
 
+/// Projects free-form English gloss/caption strings in mini-batches of 256 into normalized `[N, dim]` vectors.
+pub fn encode_raw_glosses_matrix(
+    model: &ConceptualGroundingModel,
+    glosses: &[String],
+    device: &Device,
+) -> Result<Vec<f32>, GroundingError> {
+    let dim = model.dim();
+    let mut all = Vec::with_capacity(glosses.len() * dim);
+    let infer_device = device.clone().without_autodiff();
+    let valid_model = model.clone().valid().to_device(&infer_device);
+
+    for chunk in glosses.chunks(256) {
+        let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+        let batch = build_raw_gloss_batch(&refs, &infer_device);
+        let emb = valid_model.definition.forward(&batch);
+        let data = emb
+            .try_into_data()
+            .map_err(|e| GroundingError::TensorRead(e.to_string()))?
+            .try_to_vec::<f32>()
+            .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
+        all.extend_from_slice(&data);
+    }
+
+    Ok(all)
+}
+
 /// Evaluates Top-1 and Top-5 retrieval across unseen `test_split` images and masked-headword glosses.
 pub fn evaluate_grounding(
     model: &ConceptualGroundingModel,

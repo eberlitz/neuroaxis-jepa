@@ -351,7 +351,38 @@ impl VisionFileOrFramePipeline {
         }
         let raw_features = l2_normalize(&acc);
         let modality = ModalityId::video();
-        let embedding = project_perceptual_base(&modality, &raw_features, dim)?;
+        let base_emb = project_perceptual_base(&modality, &raw_features, dim)?;
+        let embedding = if sampled_indices.len() >= 2 {
+            if let (Some(first_idx), Some(last_idx)) =
+                (sampled_indices.first().copied(), sampled_indices.last().copied())
+            {
+                if let (Some(first_f), Some(last_f)) = (frames.get(first_idx), frames.get(last_idx))
+                {
+                    let first_feat = l2_normalize(&extract_vision_descriptor_96(first_f));
+                    let last_feat = l2_normalize(&extract_vision_descriptor_96(last_f));
+                    let first_emb = project_perceptual_base(&modality, &first_feat, dim)?;
+                    let last_emb = project_perceptual_base(&modality, &last_feat, dim)?;
+                    let delta = encode_motion_delta(&first_emb, &last_emb);
+                    if l2_norm(&delta) < 1e-5 {
+                        base_emb
+                    } else {
+                        let w = 0.20f32;
+                        let mixed: Vec<f32> = base_emb
+                            .iter()
+                            .zip(delta.iter())
+                            .map(|(b, d)| (1.0 - w) * b + w * d)
+                            .collect();
+                        l2_normalize(&mixed)
+                    }
+                } else {
+                    base_emb
+                }
+            } else {
+                base_emb
+            }
+        } else {
+            base_emb
+        };
         Ok(SensoryFrame {
             modality,
             embedding,
@@ -408,7 +439,7 @@ impl InputPipeline for VisionFileOrFramePipeline {
     }
 }
 
-fn resize_center_crop_rgb(
+pub(crate) fn resize_center_crop_rgb(
     frame: &RgbImageFrame,
     crop_frac: f32,
     dst_w: usize,
@@ -1050,27 +1081,32 @@ impl InputPipeline for AudioSpectrogramPipeline {
     }
 }
 
-fn fft_radix2_power_spectrum(frame: &[f32; 256]) -> [f32; 129] {
-    let mut re = [0.0f32; 256];
-    let mut im = [0.0f32; 256];
+pub(crate) fn fft_radix2_power_slice(frame: &[f32]) -> Vec<f32> {
+    let n = frame.len();
+    if n == 0 || !n.is_power_of_two() {
+        return Vec::new();
+    }
+    let mut re = vec![0.0f32; n];
+    let mut im = vec![0.0f32; n];
+    let denom_win = (n.saturating_sub(1)).max(1) as f32;
     for (i, &x) in frame.iter().enumerate() {
-        let win = 0.5 * (1.0 - (TAU * (i as f32) / 255.0).cos());
+        let win = 0.5 * (1.0 - (TAU * (i as f32) / denom_win).cos());
         re[i] = x * win;
     }
 
-    // Bit-reversal permutation for N = 256 (8 bits).
-    for i in 0..256usize {
-        let rev = (i as u8).reverse_bits() as usize;
+    let bits = n.trailing_zeros();
+    for i in 0..n {
+        let rev = i.reverse_bits() >> (usize::BITS - bits);
         if i < rev {
             re.swap(i, rev);
         }
     }
 
     let mut len = 2usize;
-    while len <= 256 {
+    while len <= n {
         let half = len / 2;
         let angle_step = -TAU / (len as f32);
-        for start in (0..256).step_by(len) {
+        for start in (0..n).step_by(len) {
             for k in 0..half {
                 let angle = angle_step * (k as f32);
                 let wr = angle.cos();
@@ -1088,18 +1124,29 @@ fn fft_radix2_power_spectrum(frame: &[f32; 256]) -> [f32; 129] {
         len *= 2;
     }
 
-    let mut power = [0.0f32; 129];
-    for k in 0..129usize {
-        power[k] = (re[k] * re[k] + im[k] * im[k]) / 256.0;
+    let bins = n / 2 + 1;
+    let scale = 1.0 / (n as f32);
+    let mut power = Vec::with_capacity(bins);
+    for k in 0..bins {
+        power.push((re[k] * re[k] + im[k] * im[k]) * scale);
     }
     power
 }
 
-fn hz_to_mel(hz: f32) -> f32 {
+fn fft_radix2_power_spectrum(frame: &[f32; 256]) -> [f32; 129] {
+    let bins = fft_radix2_power_slice(frame);
+    let mut power = [0.0f32; 129];
+    for (dst, &src) in power.iter_mut().zip(bins.iter()) {
+        *dst = src;
+    }
+    power
+}
+
+pub(crate) fn hz_to_mel(hz: f32) -> f32 {
     2595.0 * (1.0 + hz / 700.0).log10()
 }
 
-fn mel_to_hz(mel: f32) -> f32 {
+pub(crate) fn mel_to_hz(mel: f32) -> f32 {
     700.0 * (10.0f32.powf(mel / 2595.0) - 1.0)
 }
 
@@ -1730,6 +1777,50 @@ pub fn extract_sensor_descriptor_48(
     }
 }
 
+/// Extracts an L2-normalized finite-difference motion vector
+/// `(curr_z - prev_z) / ||curr_z - prev_z||` (`TI-JEPA` / `Frozen in a Frame` 2610.04585),
+/// returning a zero vector if the frames are indistinguishable.
+pub fn encode_motion_delta(prev_z: &[f32], curr_z: &[f32]) -> Vec<f32> {
+    let dim = curr_z.len();
+    if prev_z.len() != dim || dim == 0 {
+        return vec![0.0; dim];
+    }
+    let diff: Vec<f32> = curr_z
+        .iter()
+        .zip(prev_z.iter())
+        .map(|(c, p)| c - p)
+        .collect();
+    if l2_norm(&diff) < 1e-5 {
+        vec![0.0; dim]
+    } else {
+        l2_normalize(&diff)
+    }
+}
+
+/// Blends static pose representation `pose_z` with an explicit directional velocity delta
+/// against `prev_z`, re-normalizing onto the hypersphere without mutating the caller's pose.
+pub fn fuse_pose_and_motion(
+    pose_z: &[f32],
+    prev_z: Option<&[f32]>,
+    motion_weight: f32,
+) -> Vec<f32> {
+    let Some(prev) = prev_z else {
+        return l2_normalize(pose_z);
+    };
+    let delta = encode_motion_delta(prev, pose_z);
+    if l2_norm(&delta) < 1e-5 {
+        return l2_normalize(pose_z);
+    }
+    let w = motion_weight.clamp(0.0, 0.5);
+    let pose_unit = l2_normalize(pose_z);
+    let blended: Vec<f32> = pose_unit
+        .iter()
+        .zip(delta.iter())
+        .map(|(p, d)| (1.0 - w) * p + w * d)
+        .collect();
+    l2_normalize(&blended)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1901,5 +1992,52 @@ mod tests {
         let diff_cos = cosine_similarity(&f1.embedding, &f_stall.embedding);
         assert!(same_cos > 0.85, "expected scaled cruise cos > 0.85, got {same_cos:.3}");
         assert!(diff_cos < 0.35, "expected stall cos < 0.35, got {diff_cos:.3}");
+    }
+
+    #[test]
+    fn finite_difference_motion_delta_separates_static_left_and_right_motion() {
+        let make_box_frame = |cx: usize| -> RgbImageFrame {
+            let w = 32usize;
+            let h = 32usize;
+            let mut rgb = vec![18u8; w * h * 3];
+            for y in 10..22 {
+                for x in cx.saturating_sub(4)..(cx + 5).min(w) {
+                    let off = (y * w + x) * 3;
+                    rgb[off] = 240;
+                    rgb[off + 1] = 190;
+                    rgb[off + 2] = 40;
+                }
+            }
+            RgbImageFrame::new(w as u32, h as u32, rgb).unwrap()
+        };
+
+        let left = make_box_frame(7);
+        let mid = make_box_frame(15);
+        let right = make_box_frame(24);
+
+        let pipe = VisionFileOrFramePipeline::new();
+        let z_left = pipe.encode_rgb_frame(&left, 64).unwrap().embedding;
+        let z_mid = pipe.encode_rgb_frame(&mid, 64).unwrap().embedding;
+        let z_right = pipe.encode_rgb_frame(&right, 64).unwrap().embedding;
+
+        let static_delta = encode_motion_delta(&z_mid, &z_mid);
+        assert!(l2_norm(&static_delta) < 1e-5, "static frames must have zero motion delta");
+        let static_fused = fuse_pose_and_motion(&z_mid, Some(&z_mid), 0.25);
+        assert!(cosine_similarity(&static_fused, &z_mid) > 0.999);
+
+        let lr_delta = encode_motion_delta(&z_left, &z_right);
+        let rl_delta = encode_motion_delta(&z_right, &z_left);
+        assert!(
+            cosine_similarity(&lr_delta, &rl_delta) < -0.95,
+            "opposite velocity deltas must point in opposite directions"
+        );
+
+        let clip_lr = pipe.encode_video_clip(&[left.clone(), mid.clone(), right.clone()], 64).unwrap();
+        let clip_rl = pipe.encode_video_clip(&[right, mid, left], 64).unwrap();
+        let clip_cos = cosine_similarity(&clip_lr.embedding, &clip_rl.embedding);
+        assert!(
+            clip_cos < 0.96,
+            "motion-fused video clips should distinguish L->R vs R->L traversal (cos={clip_cos:.3})"
+        );
     }
 }
