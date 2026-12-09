@@ -350,6 +350,7 @@ impl RuntimeWorkerState {
                     | CognitiveAction::InducePerceptualConcept { .. }
                     | CognitiveAction::InduceConcept { .. }
                     | CognitiveAction::LearnRelation { .. }
+                    | CognitiveAction::AskQuestion { .. }
             )
         });
         if mem.concept_count() <= 16_384 || self.total_ticks <= 1 || structural_change {
@@ -917,6 +918,7 @@ mod tests {
                                 | CognitiveAction::InducePerceptualConcept { .. }
                                 | CognitiveAction::InduceConcept { .. }
                                 | CognitiveAction::LearnRelation { .. }
+                                | CognitiveAction::AskQuestion { .. }
                         )
                     })
                     && speeches.iter().any(|s| s.epoch == pkt.thought.epoch)

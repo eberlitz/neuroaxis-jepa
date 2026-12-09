@@ -44,6 +44,8 @@ pub struct EpisodicTrace {
     pub origin_epoch: u64,
     pub replay_count: u32,
     pub consolidated: bool,
+    #[serde(default)]
+    pub modalities: Vec<ModalityId>,
 }
 
 /// Configuration for homeostatic synaptic scaling and structural pruning.
@@ -172,8 +174,56 @@ pub struct SleepConsolidationReport {
     pub unified_concepts: Vec<(ConceptId, ConceptId, String, Vec<ModalityId>, f32)>,
 }
 
-const MEMORY_SNAPSHOT_VERSION: u32 = 3;
+const MEMORY_SNAPSHOT_VERSION: u32 = 4;
 const MAX_SAVED_FRAMES: usize = 2048;
+
+mod f32_le_bytes {
+    use serde::{Deserializer, Serializer, de};
+
+    pub fn serialize<S: Serializer>(vals: &[f32], s: S) -> Result<S::Ok, S::Error> {
+        let mut bytes = Vec::with_capacity(vals.len().saturating_mul(4));
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        s.serialize_bytes(&bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<f32>, D::Error> {
+        struct BytesVisitor;
+        impl<'de> de::Visitor<'de> for BytesVisitor {
+            type Value = Vec<f32>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("little-endian f32 byte string or sequence")
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                let (chunks, rem) = v.as_chunks::<4>();
+                if !rem.is_empty() {
+                    return Err(E::invalid_length(v.len(), &self));
+                }
+                let mut out = Vec::with_capacity(chunks.len());
+                for &arr in chunks {
+                    out.push(f32::from_le_bytes(arr));
+                }
+                Ok(out)
+            }
+
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                self.visit_bytes(&v)
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut bytes = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    bytes.push(b);
+                }
+                self.visit_bytes(&bytes)
+            }
+        }
+        d.deserialize_byte_buf(BytesVisitor)
+    }
+}
 
 type SerializedLexiconEntry = (LanguageTag, String, Vec<(ConceptId, f32)>);
 /// Language tag and weighted structural frame feature vector captured from an utterance.
@@ -187,7 +237,10 @@ struct AssociativeMemorySnapshot {
     dim: usize,
     next_id: u32,
     concepts: Vec<ConceptNode>,
+    #[serde(default)]
     embedding_data: Vec<f32>,
+    #[serde(default, with = "f32_le_bytes")]
+    embedding_bytes: Vec<f32>,
     concept_order: Vec<ConceptId>,
     visual_prototypes: Vec<(ConceptId, Vec<f32>)>,
     lexicon: Vec<SerializedLexiconEntry>,
@@ -210,6 +263,8 @@ struct AssociativeMemorySnapshot {
     merged_into: Vec<(ConceptId, ConceptId)>,
     #[serde(default)]
     identity_evidence: Vec<(ConceptId, ConceptId, IdentityEvidence)>,
+    #[serde(default)]
+    canonical_labels: Vec<(ConceptId, LanguageTag, String)>,
 }
 
 /// Dual-tier associative memory combining compact flat embeddings, Hebbian concept
@@ -228,6 +283,7 @@ pub struct AssociativeMemory {
     identity_evidence: HashMap<(ConceptId, ConceptId), IdentityEvidence>,
     lexicon: HashMap<(LanguageTag, String), Vec<(ConceptId, f32)>>,
     reverse_lexicon: HashMap<(ConceptId, LanguageTag), Vec<(String, f32)>>,
+    canonical_labels: HashMap<(ConceptId, LanguageTag), String>,
     exceptions: HashMap<(LanguageTag, String), String>,
     synapses: Vec<Vec<(ConceptId, f32)>>,
     episodes: VecDeque<EpisodicTrace>,
@@ -257,6 +313,7 @@ impl AssociativeMemory {
             identity_evidence: HashMap::new(),
             lexicon: HashMap::new(),
             reverse_lexicon: HashMap::new(),
+            canonical_labels: HashMap::new(),
             exceptions: HashMap::new(),
             synapses: Vec::new(),
             episodes: VecDeque::new(),
@@ -878,14 +935,38 @@ impl AssociativeMemory {
         self.concepts.get(&top_id).map(|c| c.canonical_pos)
     }
 
-    /// Returns a human-readable label for `id` in `preferred_lang`, falling back to `"en"`,
-    /// any other bound language, `[modality:id]` for nameless concepts, or `id`.
+    /// Registers the preferred canonical display lemma for `(id, lang)` so `label_for`
+    /// surfaces the human-natural headword (e.g. `"walk"`, `"open"`) over rare synonyms.
+    pub fn set_canonical_label(&mut self, id: ConceptId, lang: LanguageTag, label: &str) {
+        let cid = self.canonical_id(id);
+        let normalized = normalize_token(label);
+        if !normalized.is_empty() && self.concepts.contains_key(&cid) {
+            self.canonical_labels.insert((cid, lang), normalized);
+        }
+    }
+
+    /// Returns the explicitly registered canonical display label for `(id, lang)`, if set.
+    pub fn canonical_label(&self, id: ConceptId, lang: &LanguageTag) -> Option<&str> {
+        let cid = self.canonical_id(id);
+        self.canonical_labels
+            .get(&(cid, lang.clone()))
+            .map(String::as_str)
+    }
+
+    /// Returns a human-readable label for `id` in `preferred_lang`, preferring canonical headwords,
+    /// falling back to `"en"`, `[modality:id]` for nameless concepts, other bound languages, or `id`.
     pub fn label_for(&self, id: ConceptId, preferred_lang: &LanguageTag) -> String {
         let cid = self.canonical_id(id);
+        if let Some(canon) = self.canonical_labels.get(&(cid, preferred_lang.clone())) {
+            return canon.clone();
+        }
         if let Some(entries) = self.reverse_lexicon.get(&(cid, preferred_lang.clone())) {
             if let Some((word, _)) = entries.first() {
                 return word.clone();
             }
+        }
+        if let Some(canon) = self.canonical_labels.get(&(cid, LanguageTag::en())) {
+            return canon.clone();
         }
         if let Some(entries) = self.reverse_lexicon.get(&(cid, LanguageTag::en())) {
             if let Some((word, _)) = entries.first() {
@@ -897,6 +978,11 @@ impl AssociativeMemory {
                 return format!("[{mod_id}:{cid}]");
             }
             return format!("{cid}");
+        }
+        for ((entry_cid, _lang), canon) in &self.canonical_labels {
+            if *entry_cid == cid {
+                return canon.clone();
+            }
         }
         for ((entry_cid, _lang), entries) in &self.reverse_lexicon {
             if *entry_cid == cid {
@@ -1037,6 +1123,24 @@ impl AssociativeMemory {
         prediction_surprise: f32,
         epoch: u64,
     ) {
+        self.store_episodic_trace_with_modalities(
+            context_vec,
+            active_concepts,
+            prediction_surprise,
+            epoch,
+            Vec::new(),
+        );
+    }
+
+    /// Stores a full episodic trace annotated with the active sensory [`ModalityId`]s present at `epoch`.
+    pub fn store_episodic_trace_with_modalities(
+        &mut self,
+        context_vec: Vec<f32>,
+        active_concepts: Vec<(ConceptId, f32)>,
+        prediction_surprise: f32,
+        epoch: u64,
+        modalities: Vec<ModalityId>,
+    ) {
         if context_vec.len() != self.dim || self.max_episodes == 0 {
             return;
         }
@@ -1049,6 +1153,9 @@ impl AssociativeMemory {
         } else {
             0.0
         };
+        let mut clean_mods = modalities;
+        clean_mods.sort();
+        clean_mods.dedup();
         self.episodes.push_back(EpisodicTrace {
             context_vec: normalized,
             active_concepts,
@@ -1056,6 +1163,7 @@ impl AssociativeMemory {
             origin_epoch: epoch,
             replay_count: 0,
             consolidated: false,
+            modalities: clean_mods,
         });
     }
 
@@ -1628,6 +1736,21 @@ impl AssociativeMemory {
                 }
             }
 
+            let abs_canon: Vec<(LanguageTag, String)> = self
+                .canonical_labels
+                .keys()
+                .filter(|(c, _)| *c == absorbed)
+                .filter_map(|(c, l)| {
+                    self.canonical_labels
+                        .get(&(*c, l.clone()))
+                        .map(|lbl| (l.clone(), lbl.clone()))
+                })
+                .collect();
+            for (lang, lbl) in abs_canon {
+                self.canonical_labels.remove(&(absorbed, lang.clone()));
+                self.canonical_labels.entry((keep, lang)).or_insert(lbl);
+            }
+
             // 3. Blend keep embedding & zero absorbed embedding row in place for VRAM consistency.
             if let (Some(k_emb), Some(a_emb)) = (
                 self.concept_embedding(keep).map(ToOwned::to_owned),
@@ -2021,12 +2144,13 @@ impl AssociativeMemory {
         &self.relations
     }
 
-    /// Outgoing typed semantic relationships originating at `cid`.
+    /// Outgoing typed semantic relationships originating at `cid` (canonicalized).
     pub fn relations_for(&self, cid: ConceptId) -> Vec<(SemanticRelationKind, ConceptId, f32)> {
+        let canon = self.canonical_id(cid);
         self.relations
             .iter()
-            .filter(|r| r.subject == cid)
-            .map(|r| (r.relation, r.target, r.weight))
+            .filter(|r| self.canonical_id(r.subject) == canon)
+            .map(|r| (r.relation, self.canonical_id(r.target), r.weight))
             .collect()
     }
 
@@ -2415,6 +2539,50 @@ impl AssociativeMemory {
         revised_provisional
     }
 
+    /// Returns all incoming semantic relations pointing to `id` (e.g. hyponyms targeting `id`).
+    pub fn incoming_relations_for(&self, id: ConceptId) -> Vec<&ConceptRelation> {
+        let canon = self.canonical_id(id);
+        self.relations
+            .iter()
+            .filter(|r| self.canonical_id(r.target) == canon)
+            .collect()
+    }
+
+    /// Walks up to `max_hops` outgoing `Hypernym` (and fallback relational) edges starting from `id`,
+    /// avoiding cycles and returning canonical `(target_id, relation_kind)` pairs in hop order.
+    pub fn hypernym_chain(&self, id: ConceptId, max_hops: usize) -> Vec<(ConceptId, SemanticRelationKind)> {
+        if max_hops == 0 {
+            return Vec::new();
+        }
+        let mut chain = Vec::new();
+        let mut visited = vec![self.canonical_id(id)];
+        let mut cursor = visited[0];
+        for _ in 0..max_hops {
+            let outgoing: Vec<(ConceptId, SemanticRelationKind, f32)> = self
+                .relations
+                .iter()
+                .filter(|r| self.canonical_id(r.subject) == cursor)
+                .filter_map(|r| {
+                    let tgt = self.canonical_id(r.target);
+                    (!visited.contains(&tgt)).then_some((tgt, r.relation, r.weight))
+                })
+                .collect();
+            let next = outgoing
+                .iter()
+                .filter(|(_, rel, _)| *rel == SemanticRelationKind::Hypernym)
+                .max_by(|a, b| a.2.total_cmp(&b.2))
+                .copied()
+                .or_else(|| outgoing.iter().max_by(|a, b| a.2.total_cmp(&b.2)).copied());
+            let Some((tgt, rel, _)) = next else {
+                break;
+            };
+            visited.push(tgt);
+            chain.push((tgt, rel));
+            cursor = tgt;
+        }
+        chain
+    }
+
     /// Returns up to `limit` strongest Hebbian neighbors of `id`, labeled in `lang`.
     pub fn top_neighbors(
         &self,
@@ -2523,12 +2691,20 @@ impl AssociativeMemory {
             .collect();
         identity_evidence.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
+        let mut canonical_labels: Vec<(ConceptId, LanguageTag, String)> = self
+            .canonical_labels
+            .iter()
+            .map(|((cid, lang), lbl)| (*cid, lang.clone(), lbl.clone()))
+            .collect();
+        canonical_labels.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
         let snap = AssociativeMemorySnapshot {
             format_version: MEMORY_SNAPSHOT_VERSION,
             dim: self.dim,
             next_id: self.next_id,
             concepts,
-            embedding_data: self.embedding_data.clone(),
+            embedding_data: Vec::new(),
+            embedding_bytes: self.embedding_data.clone(),
             concept_order: self.concept_order.clone(),
             visual_prototypes,
             lexicon,
@@ -2544,6 +2720,7 @@ impl AssociativeMemory {
             modality_prototypes,
             merged_into,
             identity_evidence,
+            canonical_labels,
         };
 
         let tmp_path = path.with_extension("cbor.part");
@@ -2579,15 +2756,20 @@ impl AssociativeMemory {
                 snap.format_version
             )));
         }
+        let embedding_data = if !snap.embedding_bytes.is_empty() {
+            snap.embedding_bytes
+        } else {
+            snap.embedding_data
+        };
         let expected_emb_len = snap
             .concept_order
             .len()
             .checked_mul(snap.dim)
             .ok_or_else(|| MemoryError::Serialization("embedding size overflow".to_string()))?;
-        if snap.embedding_data.len() != expected_emb_len {
+        if embedding_data.len() != expected_emb_len {
             return Err(MemoryError::Serialization(format!(
                 "corrupt embedding_data len {} (expected {expected_emb_len})",
-                snap.embedding_data.len()
+                embedding_data.len()
             )));
         }
         if snap.synapses.len() != snap.concept_order.len() {
@@ -2666,12 +2848,18 @@ impl AssociativeMemory {
             .max()
             .unwrap_or(0);
         let next_category_id = snap.next_category_id.max(max_cat_id.saturating_add(1)).max(1);
+        let mut canonical_labels: HashMap<(ConceptId, LanguageTag), String> = HashMap::new();
+        for (cid, lang, lbl) in snap.canonical_labels {
+            if concepts.contains_key(&cid) && !lbl.is_empty() {
+                canonical_labels.insert((cid, lang), lbl);
+            }
+        }
 
         Ok(Self {
             dim: snap.dim,
             next_id: snap.next_id.max(1),
             concepts,
-            embedding_data: snap.embedding_data,
+            embedding_data,
             concept_order: snap.concept_order,
             concept_to_row,
             visual_prototypes,
@@ -2680,6 +2868,7 @@ impl AssociativeMemory {
             identity_evidence,
             lexicon,
             reverse_lexicon,
+            canonical_labels,
             exceptions,
             synapses: snap.synapses,
             episodes: snap.episodes.into_iter().collect(),
@@ -3370,5 +3559,115 @@ mod tests {
             reloaded.match_modality_prototype(&ModalityId::vision(), &vis_obs, 0.60)[0].0,
             c_word
         );
+    }
+
+    #[test]
+    fn canonical_label_overrides_secondary_synonyms_and_roundtrips_cbor_v4() {
+        let mut mem = AssociativeMemory::new(16);
+        let en = LanguageTag::en();
+        let walk_emb = deterministic_unit_vec(101, 16);
+        let open_emb = deterministic_unit_vec(202, 16);
+
+        let c_walk = mem
+            .insert_concept(
+                SemanticCategory::Action,
+                PartOfSpeech::MotionVerb,
+                Some("use one's feet to advance".to_string()),
+                walk_emb.clone(),
+                None,
+                0,
+            )
+            .expect("insert walk");
+        // Even if a secondary synonym carries higher historical confidence in reverse_lexicon,
+        // canonical_labels wins cleanly for display.
+        mem.bind_lexeme_hebbian("walk", en.clone(), c_walk, 0.76);
+        mem.bind_lexeme_hebbian("take_the_air", en.clone(), c_walk, 0.90);
+        mem.set_canonical_label(c_walk, en.clone(), "walk");
+
+        let c_open = mem
+            .insert_concept(
+                SemanticCategory::Action,
+                PartOfSpeech::Verb,
+                Some("cause to open".to_string()),
+                open_emb.clone(),
+                None,
+                0,
+            )
+            .expect("insert open");
+        mem.bind_lexeme_hebbian("open", en.clone(), c_open, 0.76);
+        mem.bind_lexeme_hebbian("open_up", en.clone(), c_open, 0.90);
+        mem.set_canonical_label(c_open, en.clone(), "open");
+
+        mem.store_episodic_trace_with_modalities(
+            walk_emb.clone(),
+            vec![(c_walk, 0.9)],
+            0.4,
+            3,
+            vec![ModalityId::text(), ModalityId::vision()],
+        );
+
+        assert_eq!(mem.label_for(c_walk, &en), "walk");
+        assert_eq!(mem.label_for(c_open, &en), "open");
+
+        let path = std::env::temp_dir().join(format!(
+            "noema_cbor_v4_canon_{}.cbor",
+            std::process::id()
+        ));
+        mem.save_cbor(&path).expect("save cbor v4");
+        let reloaded = AssociativeMemory::load_cbor(&path).expect("load cbor v4");
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(reloaded.label_for(c_walk, &en), "walk");
+        assert_eq!(reloaded.label_for(c_open, &en), "open");
+        assert_eq!(reloaded.canonical_label(c_walk, &en), Some("walk"));
+        assert_eq!(
+            reloaded.concept_embedding(c_walk).unwrap(),
+            mem.concept_embedding(c_walk).unwrap()
+        );
+        assert_eq!(
+            reloaded.episodes()[0].modalities,
+            vec![ModalityId::text(), ModalityId::vision()]
+        );
+    }
+
+    #[test]
+    fn hypernym_chain_traverses_multi_hop_and_avoids_cycles() {
+        let mut mem = AssociativeMemory::new(16);
+        let en = LanguageTag::en();
+
+        let make = |m: &mut AssociativeMemory, w: &str, seed: u64| {
+            let id = m
+                .insert_concept(
+                    SemanticCategory::Abstract,
+                    PartOfSpeech::Noun,
+                    Some(w.to_string()),
+                    deterministic_unit_vec(seed, 16),
+                    None,
+                    1,
+                )
+                .expect("insert concept");
+            m.bind_lexeme_hebbian(w, en.clone(), id, 0.92);
+            id
+        };
+
+        let towards = make(&mut mem, "towards", 1);
+        let direction = make(&mut mem, "direction", 2);
+        let relation = make(&mut mem, "spatial_relation", 3);
+
+        mem.learn_definitional_relation(towards, SemanticRelationKind::Hypernym, direction, 0.5, 2);
+        mem.learn_definitional_relation(direction, SemanticRelationKind::Hypernym, relation, 0.5, 3);
+        // Cycle back edge: relation -> towards
+        mem.learn_definitional_relation(relation, SemanticRelationKind::Hypernym, towards, 0.2, 4);
+
+        let chain = mem.hypernym_chain(towards, 5);
+        assert_eq!(
+            chain,
+            vec![
+                (direction, SemanticRelationKind::Hypernym),
+                (relation, SemanticRelationKind::Hypernym),
+            ]
+        );
+        assert!(!mem.incoming_relations_for(direction).is_empty());
+        assert!(!mem.relations_for(towards).is_empty());
     }
 }

@@ -87,6 +87,13 @@ pub fn generate_conceptual_response(
     let is_pt = lang.as_str() == "pt";
 
     // -1. Verbalize dynamic RIM specialist neurogenesis & homeostatic pruning during sleep.
+    if let Some(CognitiveAction::AskQuestion { question, .. }) = epoch_actions
+        .iter()
+        .find(|a| matches!(a, CognitiveAction::AskQuestion { .. }))
+    {
+        return question.clone();
+    }
+
     if let Some(CognitiveAction::SpawnSpecialist {
         specialist_id,
         name,

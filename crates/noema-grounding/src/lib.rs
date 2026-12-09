@@ -18,7 +18,9 @@ pub use features::{
     MAX_TEXT_FEATURES, VOCAB_BUCKETS, build_concept_text_batch, build_image_batch, cat_to_id,
     pos_to_id,
 };
-pub use hydrate::hydrate_grounded_memory;
+pub use hydrate::{
+    DEFAULT_INTERACTIVE_CONCEPTS, hydrate_grounded_memory, load_or_hydrate_cached_memory,
+};
 pub use lexicon::SelectedLexicon;
 pub use model::{ConceptualGroundingModel, DefinitionProjector, VisionBackbone};
 pub use train::{GroundingEpochReport, GroundingTrainConfig, train_grounding};

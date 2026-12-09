@@ -81,6 +81,7 @@ fn has_milestone_action(actions: &[CognitiveAction]) -> bool {
                 | CognitiveAction::InducePerceptualConcept { .. }
                 | CognitiveAction::InduceConcept { .. }
                 | CognitiveAction::LearnRelation { .. }
+                | CognitiveAction::AskQuestion { .. }
         )
     })
 }
@@ -156,12 +157,21 @@ impl OutputPipeline for LanguageOutputPipeline {
     fn process_thought(&mut self, thought: &ThoughtState) -> Option<Self::Output> {
         let p_emit = policy_prob(thought, PolicyActionKind::EmitConceptualResponse);
         let p_ruminate = policy_prob(thought, PolicyActionKind::InternalRuminate);
-        let top_policy = thought.telemetry.policy_probs[0].0;
         let milestone = has_milestone_action(&thought.telemetry.actions);
-        let summary = thought.telemetry.actions.iter().find_map(|a| match a {
-            CognitiveAction::EmitConceptualResponse { summary, .. } => Some(summary.clone()),
-            _ => None,
-        });
+        let summary = thought
+            .telemetry
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                CognitiveAction::EmitConceptualResponse { summary, .. } => Some(summary.clone()),
+                _ => None,
+            })
+            .or_else(|| {
+                thought.telemetry.actions.iter().find_map(|a| match a {
+                    CognitiveAction::AskQuestion { question, .. } => Some(question.clone()),
+                    _ => None,
+                })
+            });
 
         let allow = if thought.is_idle {
             milestone
@@ -169,9 +179,7 @@ impl OutputPipeline for LanguageOutputPipeline {
                     && p_ruminate < self.config.ruminate_inhibit_threshold
                     && summary.is_some())
         } else {
-            milestone
-                || (summary.is_some()
-                    && (top_policy == PolicyActionKind::EmitConceptualResponse || p_emit >= 0.22))
+            milestone || summary.is_some()
         };
 
         let Some(text) = summary.filter(|s| allow && !s.trim().is_empty()) else {

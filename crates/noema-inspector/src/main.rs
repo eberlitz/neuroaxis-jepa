@@ -9,25 +9,25 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use burn::prelude::*;
 use burn::tensor::DeviceKind;
 use eframe::egui;
 use noema_core::{
     CategoryId, CognitiveAction, ConceptId, DEFAULT_CONCEPT_DIM, EegNodeSnapshot, EegPacket,
-    EpochTelemetry, LanguageTag, ModalityId, MotorCommand, PolicyActionKind, SemanticCategory,
-    SensoryInput, SpeechOutput,
+    EpochTelemetry, LanguageTag, ModalityId, MotorCommand, PartOfSpeech, PolicyActionKind,
+    SemanticCategory, SensoryInput, SpeechOutput,
 };
-use noema_grounding::{ConceptualGroundingModel, SelectedLexicon, hydrate_grounded_memory};
-use noema_ingest::{Cifar100Dataset, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
+use noema_grounding::{DEFAULT_INTERACTIVE_CONCEPTS, load_or_hydrate_cached_memory};
 use noema_memory::seed_english_lexicon;
 use noema_workspace::{
     ActiveInferencePolicy, AudioInputPipeline, AudioSpectrogramPipeline, CognitiveEngine,
-    CognitiveRuntime, InputPipeline, LanguageOutputPipeline, MotorActuatorOutputPipeline,
-    PolicyConfig, RimConfig, RimSpecialistBank, RuntimeConfig, RuntimeHandle, SensorInputPipeline,
-    SensorTelemetryPipeline, SyntacticFrameLearner, VisionFileOrFramePipeline, WorkspaceConfig,
-    WorkspaceModel, load_live_session, load_session_neural_state_into_engine,
+    CognitiveRuntime, HostSpeechDecoderCache, InputPipeline, LanguageOutputPipeline,
+    MotorActuatorOutputPipeline, PolicyConfig, RimConfig, RimSpecialistBank, RuntimeConfig,
+    RuntimeHandle, SensorInputPipeline, SensorTelemetryPipeline, SyntacticFrameLearner,
+    VisionFileOrFramePipeline, WorkspaceConfig, WorkspaceModel, load_live_session,
+    load_session_neural_state_into_engine,
 };
 
 const HISTORY_CAPACITY: usize = 80;
@@ -289,6 +289,9 @@ impl InspectorApp {
                     anchor_retention * 100.0
                 )),
                 CognitiveAction::StoreEpisode { .. } => notes.push("+StoreEp".to_string()),
+                CognitiveAction::AskQuestion { target, .. } => {
+                    notes.push(format!("+Ask({target})"))
+                }
                 _ => {}
             }
         }
@@ -1340,10 +1343,12 @@ fn init_device(smoke_test: bool) -> Result<(Device, String), String> {
 fn build_engine(
     session_dir: &Path,
     use_starter: bool,
+    max_concepts: usize,
     device: Device,
 ) -> Result<(CognitiveEngine, String), String> {
     let data_root = default_data_root();
     let infer_device = device.clone().without_autodiff();
+    let t_boot = Instant::now();
 
     let loaded_session = load_live_session(session_dir)
         .map_err(|e| format!("failed loading session '{}': {e}", session_dir.display()))?;
@@ -1351,10 +1356,11 @@ fn build_engine(
 
     let (mem, opt_learner, banner) = if let Some((mem, learner)) = loaded_session {
         let msg = format!(
-            "Resumed session from '{}' ({} concepts, {} synapses).",
+            "Resumed session from '{}' ({} concepts, {} synapses, {:.2}s).",
             session_dir.display(),
             mem.concept_count(),
-            mem.total_synapse_count()
+            mem.total_synapse_count(),
+            t_boot.elapsed().as_secs_f64()
         );
         (mem, Some(learner), msg)
     } else if use_starter {
@@ -1364,27 +1370,19 @@ fn build_engine(
     } else {
         let grounding_ckpt = data_root.join("checkpoints").join("grounding_256d.bpk");
         if grounding_ckpt.is_file() {
-            let paths =
-                ensure_datasets(&data_root.join("cache")).map_err(|e| format!("dataset error: {e}"))?;
-            let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
-                .map_err(|e| format!("WordNet parse failed: {e}"))?;
-            let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
-                .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
-            let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
-                .map_err(|e| format!("alignment failed: {e}"))?;
-            let lexicon = SelectedLexicon::build(&wn, &cifar_keys, 4000);
-            let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
-                .load_checkpoint(&grounding_ckpt)
-                .map_err(|e| format!("failed loading grounding checkpoint: {e}"))?;
-            let mem = hydrate_grounded_memory(
-                &grounding_model,
-                &wn,
-                &lexicon,
-                &cifar.train,
+            let (mem, cache_hit) = load_or_hydrate_cached_memory(
+                &data_root.join("cache"),
+                &grounding_ckpt,
+                max_concepts,
                 &infer_device,
             )
-            .map_err(|e| format!("hydration failed: {e}"))?;
-            let msg = format!("Hydrated {} WordNet 256d concepts.", mem.concept_count());
+            .map_err(|e| format!("cached hydration failed: {e}"))?;
+            let msg = format!(
+                "Hydrated {} WordNet 256d concepts in {:.2}s ({}).",
+                mem.concept_count(),
+                t_boot.elapsed().as_secs_f64(),
+                if cache_hit { "cache hit" } else { "built cache" }
+            );
             (mem, None, msg)
         } else {
             let mem = seed_english_lexicon(64);
@@ -1431,6 +1429,12 @@ fn build_engine(
                 .map_err(|e| format!("failed loading policy checkpoint: {e}"))?;
             engine = engine.with_policy(pol);
         }
+        let speech_p = data_root.join("checkpoints").join("speech_decoder_256d.bpk");
+        if speech_p.is_file() {
+            let dec = HostSpeechDecoderCache::load_checkpoint(&speech_p, dim, &infer_device)
+                .map_err(|e| format!("failed loading speech decoder checkpoint: {e}"))?;
+            engine = engine.with_speech_decoder(dec);
+        }
     }
 
     if let Some(learner) = opt_learner {
@@ -1454,7 +1458,11 @@ fn build_engine(
     Ok((engine, banner))
 }
 
-fn run_smoke_test(explicit_session: Option<PathBuf>, use_starter: bool) -> Result<(), String> {
+fn run_smoke_test(
+    explicit_session: Option<PathBuf>,
+    use_starter: bool,
+    max_concepts: usize,
+) -> Result<(), String> {
     let temp_dir = std::env::temp_dir().join(format!(
         "noema_inspector_smoke_{}",
         std::process::id()
@@ -1466,9 +1474,28 @@ fn run_smoke_test(explicit_session: Option<PathBuf>, use_starter: bool) -> Resul
     }
 
     let (device, adapter) = init_device(true)?;
-    let (engine, banner) = build_engine(&session_dir, use_starter, device.clone())?;
+    let t_boot = Instant::now();
+    let (engine, banner) = build_engine(&session_dir, use_starter, max_concepts, device.clone())?;
+    if !use_starter {
+        let en = LanguageTag::en();
+        let walk_id = engine
+            .memory()
+            .resolve_lexeme_with_hint(&en, "walk", Some(PartOfSpeech::MotionVerb))
+            .first()
+            .map(|&(id, _)| id)
+            .ok_or_else(|| "missing canonical 'walk' concept".to_string())?;
+        let open_id = engine
+            .memory()
+            .resolve_lexeme_with_hint(&en, "open", Some(PartOfSpeech::Verb))
+            .first()
+            .map(|&(id, _)| id)
+            .ok_or_else(|| "missing canonical 'open' concept".to_string())?;
+        assert_eq!(engine.memory().label_for(walk_id, &en), "walk");
+        assert_eq!(engine.memory().label_for(open_id, &en), "open");
+    }
     let mut app = InspectorApp::new(engine, session_dir.clone(), banner.clone(), true)?;
-    println!("Inspector smoke-test initialized on {adapter}: {banner}");
+    let startup_ms = t_boot.elapsed().as_secs_f64() * 1000.0;
+    println!("Inspector smoke-test initialized in {startup_ms:.1} ms on {adapter}: {banner}");
 
     // Epoch 1: EN narrative
     app.step_input(SensoryInput::Utterance {
@@ -1542,9 +1569,24 @@ fn run_smoke_test(explicit_session: Option<PathBuf>, use_starter: bool) -> Resul
         "expected sleep to materialize Emergent(direction) with >= 3 members"
     );
     app.step_input(SensoryInput::Utterance {
-        lang: en,
+        lang: LanguageTag::en(),
         text: "she walks zentrix the sun".to_string(),
     });
+    app.step_input(SensoryInput::Utterance {
+        lang: LanguageTag::en(),
+        text: "what is towards?".to_string(),
+    });
+    let qa_ok = app
+        .log_entries
+        .back()
+        .and_then(|e| e.response.as_deref())
+        .map(|s| s.contains("direction"))
+        .unwrap_or(false);
+    assert!(
+        qa_ok,
+        "expected grounded Q&A 'what is towards?' to mention 'direction', last_entry={:?}",
+        app.log_entries.back().and_then(|e| e.response.clone())
+    );
 
     // Brief live unpaused autonomous burst verifying background runtime streaming & silence inhibition.
     let pre_burst_epoch = app.latest_eeg.as_ref().map(|p| p.thought.epoch).unwrap_or(0);
@@ -1584,9 +1626,11 @@ fn run_smoke_test(explicit_session: Option<PathBuf>, use_starter: bool) -> Resul
         .handle
         .stats()
         .map_err(|e| format!("runtime stats failed: {e}"))?;
+    let t_reload = Instant::now();
     let reloaded = load_live_session(&session_dir)
         .map_err(|e| format!("session reload failed: {e}"))?
         .ok_or_else(|| "expected saved session files to exist".to_string())?;
+    let reload_ms = t_reload.elapsed().as_secs_f64() * 1000.0;
     assert!(
         reloaded
             .0
@@ -1599,7 +1643,7 @@ fn run_smoke_test(explicit_session: Option<PathBuf>, use_starter: bool) -> Resul
         let _ = std::fs::remove_dir_all(&session_dir);
     }
     println!(
-        "Inspector session persistence verified ({} concepts, {} emergent categories reloaded, runtime ticks={} mean={:.2}ms).",
+        "Inspector session persistence verified ({} concepts, {} emergent categories reloaded in {reload_ms:.1} ms, runtime ticks={} mean={:.2}ms).",
         reloaded.0.concept_count(),
         reloaded.0.emergent_categories().len(),
         stats.total_ticks,
@@ -1610,10 +1654,34 @@ fn run_smoke_test(explicit_session: Option<PathBuf>, use_starter: bool) -> Resul
     Ok(())
 }
 
+fn parse_usize_flag(args: &[String], flag: &str, default: usize) -> Result<usize, String> {
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == flag {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| format!("missing value after {flag}"))?;
+            return val
+                .parse::<usize>()
+                .map_err(|e| format!("invalid integer for {flag}: {e}"));
+        }
+        i += 1;
+    }
+    Ok(default)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let smoke = args.iter().any(|a| a == "--smoke-test");
     let starter = args.iter().any(|a| a == "--starter");
+    let max_concepts = match parse_usize_flag(&args[1..], "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)
+    {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let session_arg = match parse_string_flag(&args[1..], "--session") {
         Ok(s) => s.map(PathBuf::from),
         Err(err) => {
@@ -1623,7 +1691,7 @@ fn main() -> ExitCode {
     };
 
     if smoke {
-        return match run_smoke_test(session_arg, starter) {
+        return match run_smoke_test(session_arg, starter, max_concepts) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("smoke-test error: {err}");
@@ -1640,7 +1708,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (engine, banner) = match build_engine(&session_dir, starter, device) {
+    let (engine, banner) = match build_engine(&session_dir, starter, max_concepts, device) {
         Ok(res) => res,
         Err(err) => {
             eprintln!("Inspector init error: {err}");

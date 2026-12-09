@@ -16,25 +16,28 @@ use noema_core::{
 };
 use noema_grounding::eval::{encode_concepts_matrix, query_free_text_top_k};
 use noema_grounding::{
-    ConceptualGroundingModel, GroundingTrainConfig, SelectedLexicon, build_image_batch,
-    evaluate_grounding, hydrate_grounded_memory, top_k_cosine, train_grounding,
+    ConceptualGroundingModel, DEFAULT_INTERACTIVE_CONCEPTS, GroundingTrainConfig, SelectedLexicon,
+    build_image_batch, evaluate_grounding, hydrate_grounded_memory, load_or_hydrate_cached_memory,
+    top_k_cosine, train_grounding,
 };
 use noema_ingest::{Cifar100Dataset, Cifar100Split, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
 use noema_memory::seed_english_lexicon;
 use noema_workspace::{
     ActiveInferencePolicy, AudioInputPipeline, AudioSpectrogramPipeline, CognitiveEngine,
-    CognitiveRuntime, InputPipeline, LanguageOutputPipeline, MotorActuatorOutputPipeline,
-    NUM_SPECIALISTS, NeurogenesisConfig, PolicyConfig, PolicyTrainConfig, RgbImageFrame,
-    RimConfig, RimSpecialistBank, RimTrainConfig, RuntimeConfig, SensorInputPipeline,
-    SensorRawInput, SensorTelemetryPipeline, SleepPlasticityConfig, SyntacticFrameLearner,
+    CognitiveRuntime, HostSpeechDecoderCache, InputPipeline, LanguageOutputPipeline,
+    MotorActuatorOutputPipeline, NUM_SPECIALISTS, NeurogenesisConfig, PolicyConfig,
+    PolicyTrainConfig, RgbImageFrame, RimConfig, RimSpecialistBank, RimTrainConfig, RuntimeConfig,
+    SensorInputPipeline, SensorRawInput, SensorTelemetryPipeline, SleepPlasticityConfig,
+    SpeechDecoderConfig, SpeechDecoderModule, SpeechTrainConfig, SyntacticFrameLearner,
     TextInputPipeline, VicRegJepaConfig, VisionFileOrFramePipeline, VisionInputPipeline,
     WorkspaceConfig, WorkspaceModel, WorldEpisode, build_narrative_episodes,
-    build_policy_training_dataset, build_rim_training_episodes, capture_english_baseline,
-    evaluate_active_inference_policy, evaluate_bilingual_transfer, evaluate_persistence_probe,
-    evaluate_world_model, evaluate_zero_shot_generalization, load_live_session,
-    load_session_neural_state_into_engine, run_portuguese_curriculum, save_live_session,
-    train_active_inference_policy, train_jepa_bptt, train_jepa_steps, train_rim_specialists,
-    write_wav_pcm16, zero_shot_unseen_test_frames,
+    build_policy_training_dataset, build_rim_training_episodes, build_speech_training_dataset,
+    capture_english_baseline, evaluate_active_inference_policy, evaluate_bilingual_transfer,
+    evaluate_persistence_probe, evaluate_speech_decoder, evaluate_world_model,
+    evaluate_zero_shot_generalization, load_live_session, load_session_neural_state_into_engine,
+    run_portuguese_curriculum, save_live_session, train_active_inference_policy, train_jepa_bptt,
+    train_jepa_steps, train_rim_specialists, train_speech_decoder, write_wav_pcm16,
+    zero_shot_unseen_test_frames,
 };
 
 fn main() -> ExitCode {
@@ -49,6 +52,7 @@ fn main() -> ExitCode {
         "train-rim" => run_train_rim(&args[2..]),
         "train-pt" => run_train_pt(&args[2..]),
         "train-policy" => run_train_policy(&args[2..]),
+        "train-speech" => run_train_speech(&args[2..]),
         "chat" => run_chat(&args[2..]),
         "grounded-demo" => run_grounded_demo(&args[2..]),
         "neurogenesis-demo" => run_neurogenesis_demo(),
@@ -56,6 +60,7 @@ fn main() -> ExitCode {
         "modality-demo" => run_modality_demo(),
         "perceptual-demo" => run_perceptual_demo(),
         "stream-demo" => run_stream_demo(&args[2..]),
+        "speech-demo" => run_speech_demo(&args[2..]),
         "bench-vram" => run_bench_vram(&args[2..]),
         "help" | "--help" | "-h" => {
             print_usage();
@@ -84,13 +89,15 @@ fn print_usage() {
     println!("  noema train-rim [--epochs N] [--concepts M]        Train 4 competitive RIM specialists + zero-shot benchmark");
     println!("  noema train-pt [--concepts M]                      Portuguese 2nd-language curriculum & bilingual frame learner");
     println!("  noema train-policy [--epochs N] [--concepts M]     Train Active Inference Actor-Critic policy head");
-    println!("  noema chat [--lang en|pt] [--session DIR] [--starter] Interactive REPL + live online teaching & persistence");
+    println!("  noema train-speech [--epochs N] [--concepts M]     Train Neural Speech Decoder (Broca's Area)");
+    println!("  noema chat [--lang en|pt] [--concepts M] [--session DIR] [--starter] Interactive REPL + live online teaching");
     println!("  noema grounded-demo                            Run 5-act 256d demo with real WordNet + sleep");
     println!("  noema neurogenesis-demo                        Run sleep RIM specialist neurogenesis & pruning showcase");
     println!("  noema plasticity-demo                          Run lifelong sleep JEPA+policy mixed-replay consolidation demo");
     println!("  noema modality-demo                            Run per-modality pipelines, nameless concepts & sleep unification demo");
     println!("  noema perceptual-demo                          Run HD image/WAV/telemetry pipelines & GPU sleep adapter plasticity");
     println!("  noema stream-demo [--hz F]                     Run endless background loop w/ decoupled Language, Motor & EEG outputs");
+    println!("  noema speech-demo [--concepts M]               Run Broca speech decoder, AskQuestion, Q&A & cached 30k lexicon showcase");
     println!("  noema bench-vram [--concepts N] [--epochs E]   Benchmark 100k+ VRAM concepts & sleep loop");
 }
 
@@ -1048,6 +1055,15 @@ fn print_telemetry(t: &EpochTelemetry) {
             } => {
                 println!(
                     "           action=StoreEpisode(surprise={surprise:.2}, active={active_count})"
+                );
+            }
+            CognitiveAction::AskQuestion {
+                target,
+                question,
+                uncertainty,
+            } => {
+                println!(
+                    "           action=AskQuestion(target={target}, u={uncertainty:.2}, \"{question}\")"
                 );
             }
             CognitiveAction::EmitConceptualResponse { summary, .. } => {
@@ -2031,21 +2047,24 @@ fn run_train_policy(args: &[String]) -> Result<(), String> {
 fn load_engine_for_session(
     session_dir: &Path,
     use_starter: bool,
+    max_concepts: usize,
     device: Device,
 ) -> Result<(CognitiveEngine, bool), String> {
     let data_root = default_data_root();
     let infer_device = device.clone().without_autodiff();
+    let t_start = Instant::now();
 
     let loaded_session = load_live_session(session_dir)
         .map_err(|e| format!("failed loading session '{}': {e}", session_dir.display()))?;
 
     let (mem, opt_learner, resumed) = if let Some((mem, learner)) = loaded_session {
         println!(
-            "Resumed saved live session from '{}' ({} concepts, {} synapses, {} episodes).",
+            "Resumed saved live session from '{}' ({} concepts, {} synapses, {} episodes) in {:.2}s.",
             session_dir.display(),
             mem.concept_count(),
             mem.total_synapse_count(),
-            mem.episode_count()
+            mem.episode_count(),
+            t_start.elapsed().as_secs_f64()
         );
         (mem, Some(learner), true)
     } else if use_starter {
@@ -2055,21 +2074,23 @@ fn load_engine_for_session(
     } else {
         let grounding_ckpt = data_root.join("checkpoints").join("grounding_256d.bpk");
         if grounding_ckpt.is_file() {
-            let paths =
-                ensure_datasets(&data_root.join("cache")).map_err(|e| format!("dataset error: {e}"))?;
-            let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
-                .map_err(|e| format!("WordNet parse failed: {e}"))?;
-            let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
-                .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
-            let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
-                .map_err(|e| format!("alignment failed: {e}"))?;
-            let lexicon = SelectedLexicon::build(&wn, &cifar_keys, 4000);
-            let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
-                .load_checkpoint(&grounding_ckpt)
-                .map_err(|e| format!("failed loading grounding checkpoint: {e}"))?;
-            let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
-                .map_err(|e| format!("hydration failed: {e}"))?;
-            println!("Hydrated {} WordNet 256d concepts.", mem.concept_count());
+            let (mem, cache_hit) = load_or_hydrate_cached_memory(
+                &data_root.join("cache"),
+                &grounding_ckpt,
+                max_concepts,
+                &infer_device,
+            )
+            .map_err(|e| format!("cached hydration failed: {e}"))?;
+            println!(
+                "Hydrated {} WordNet 256d concepts in {:.2}s ({}).",
+                mem.concept_count(),
+                t_start.elapsed().as_secs_f64(),
+                if cache_hit {
+                    "disk cache hit"
+                } else {
+                    "built disk cache"
+                }
+            );
             (mem, None, false)
         } else {
             let mem = seed_english_lexicon(64);
@@ -2112,6 +2133,12 @@ fn load_engine_for_session(
                 .load_checkpoint(&pol_p)
                 .map_err(|e| format!("failed loading policy checkpoint: {e}"))?;
             engine = engine.with_policy(pol);
+        }
+        let speech_p = data_root.join("checkpoints").join("speech_decoder_256d.bpk");
+        if speech_p.is_file() {
+            let dec = HostSpeechDecoderCache::load_checkpoint(&speech_p, dim, &infer_device)
+                .map_err(|e| format!("failed loading speech decoder checkpoint: {e}"))?;
+            engine = engine.with_speech_decoder(dec);
         }
     }
 
@@ -3752,11 +3779,468 @@ fn print_chat_help() {
     println!("  /stats                         Show memory graph, plasticity & engine stats");
     println!("  /save                          Persist live session (memory.cbor + frame_learner.json)");
     println!("  /help                          Show this help");
+    println!("  noema chat [--lang en|pt] [--concepts M]       (default 30,000 cached WordNet concepts)");
+    println!("  What is <word>? / O que é <palavra>?           Ask relational graph Q&A");
+    println!("  What did you see/hear earlier?                 Ask episodic memory recall Q&A");
     println!("  /quit                          Save (if modified) and exit");
+}
+
+fn run_train_speech(args: &[String]) -> Result<(), String> {
+    let epochs = parse_usize_flag(args, "--epochs", 35)?;
+    let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
+    let train_count = parse_usize_flag(args, "--train", 2000)?;
+    let val_count = parse_usize_flag(args, "--val", 400)?;
+    let data_root = default_data_root();
+    let cache_dir = data_root.join("cache");
+    let ckpt_dir = data_root.join("checkpoints");
+    let ground_ckpt = ckpt_dir.join("grounding_256d.bpk");
+    let speech_ckpt = ckpt_dir.join("speech_decoder_256d.bpk");
+
+    if !ground_ckpt.is_file() {
+        return Err(format!(
+            "missing checkpoint '{}'. Run `noema train-grounding` first.",
+            ground_ckpt.display()
+        ));
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+
+    let (mem, cache_hit) =
+        load_or_hydrate_cached_memory(&cache_dir, &ground_ckpt, max_concepts, &gpu_device)
+            .map_err(|e| format!("hydration failed: {e}"))?;
+    println!(
+        "Loaded {} WordNet 256d concepts (cache_hit={cache_hit}).",
+        mem.concept_count()
+    );
+
+    let (train_samples, val_samples) =
+        build_speech_training_dataset(&mem, train_count, val_count, 2026);
+    println!(
+        "Built SpeechDecoder dataset: {} train + {} held-out val samples (10 discourse intents, EN+PT).",
+        train_samples.len(),
+        val_samples.len()
+    );
+
+    let train_device = gpu_device.clone().autodiff();
+    train_device.seed(42);
+    let dec_cfg = SpeechDecoderConfig::for_dim(DEFAULT_CONCEPT_DIM);
+    let module = SpeechDecoderModule::new(&dec_cfg, &train_device);
+    let baseline = evaluate_speech_decoder(&module, &val_samples, 32, &gpu_device)
+        .map_err(|e| format!("baseline eval failed: {e}"))?;
+    println!(
+        "Baseline Val: intent_acc={:.1}% | slot_acc={:.1}% | style_acc={:.1}% | concept_cos={:.3}",
+        baseline.intent_acc * 100.0,
+        baseline.slot_acc * 100.0,
+        baseline.style_acc * 100.0,
+        baseline.concept_align_cos
+    );
+
+    let train_cfg = SpeechTrainConfig {
+        epochs,
+        batch_size: 32,
+        ..SpeechTrainConfig::default()
+    };
+    let (trained, _reports) =
+        train_speech_decoder(module, &train_samples, &val_samples, &train_cfg, &train_device, |r| {
+            if r.epoch == 1 || r.epoch % 5 == 0 || r.epoch == epochs {
+                println!(
+                    "Epoch {:02}/{:02} | loss={:.4} | val_intent={:.1}% | val_slot={:.1}% | val_style={:.1}% | cos={:.3} | {:.3}s",
+                    r.epoch,
+                    epochs,
+                    r.train_loss,
+                    r.val_intent_acc * 100.0,
+                    r.val_slot_acc * 100.0,
+                    r.val_style_acc * 100.0,
+                    r.val_concept_cos,
+                    r.elapsed_secs
+                );
+            }
+        })
+        .map_err(|e| format!("train-speech failed: {e}"))?;
+
+    trained
+        .save_checkpoint(&speech_ckpt)
+        .map_err(|e| format!("failed saving speech checkpoint: {e}"))?;
+    let eval = evaluate_speech_decoder(&trained, &val_samples, 32, &gpu_device)
+        .map_err(|e| format!("final eval failed: {e}"))?;
+    let host_cache = HostSpeechDecoderCache::load_checkpoint(&speech_ckpt, DEFAULT_CONCEPT_DIM, &gpu_device)
+        .map_err(|e| format!("host cache reload failed: {e}"))?;
+
+    let sample = &val_samples[0];
+    let host_plan = host_cache
+        .infer(&sample.ws_summary, &sample.ctx_state, sample.cues)
+        .map_err(|e| format!("host infer failed: {e}"))?;
+    println!(
+        "\nSaved Neural Speech Decoder checkpoint: {}",
+        speech_ckpt.display()
+    );
+    println!(
+        "Final Held-Out Eval ({}): intent_acc={:.1}% | slot_acc={:.1}% | style_acc={:.1}% | concept_cos={:.3} | host_cache_probe={} ({:.2})",
+        eval.evaluated_samples,
+        eval.intent_acc * 100.0,
+        eval.slot_acc * 100.0,
+        eval.style_acc * 100.0,
+        eval.concept_align_cos,
+        host_plan.intent.label(),
+        host_plan.intent_confidence
+    );
+    Ok(())
+}
+
+fn run_speech_demo(args: &[String]) -> Result<(), String> {
+    let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
+    let data_root = default_data_root();
+    let cache_dir = data_root.join("cache");
+    let ckpt_dir = data_root.join("checkpoints");
+    let ground_ckpt = ckpt_dir.join("grounding_256d.bpk");
+    let speech_ckpt = ckpt_dir.join("speech_decoder_256d.bpk");
+    if !ground_ckpt.is_file() {
+        return Err(format!(
+            "missing checkpoint '{}'. Run `noema train-grounding` first.",
+            ground_ckpt.display()
+        ));
+    }
+    if !speech_ckpt.is_file() {
+        return Err(format!(
+            "missing checkpoint '{}'. Run `noema train-speech` first.",
+            speech_ckpt.display()
+        ));
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let infer_device = gpu_device.clone().without_autodiff();
+
+    println!("=== Act 1: Cached {max_concepts}-Concept Lexicon Startup & Canonical Lemma Hygiene ===");
+    let t_boot = Instant::now();
+    let (mem, cache_hit) =
+        load_or_hydrate_cached_memory(&cache_dir, &ground_ckpt, max_concepts, &infer_device)
+            .map_err(|e| format!("cached lexicon hydration failed: {e}"))?;
+    let dim = mem.dim();
+    let ws_cfg = WorkspaceConfig {
+        num_slots: 8,
+        dim,
+        memory_decay: 0.05,
+    };
+    let ws_p = ckpt_dir.join("workspace_jepa_256d.bpk");
+    let ws_model = if ws_p.is_file() {
+        WorkspaceModel::new(&ws_cfg, &infer_device)
+            .load_checkpoint(&ws_p)
+            .map_err(|e| format!("workspace ckpt error: {e}"))?
+    } else {
+        WorkspaceModel::new(&ws_cfg, &infer_device)
+    };
+    let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg, gpu_device.clone())
+        .with_sleep_config(noema_memory::SleepConfig {
+            idle_trigger_streak: 4,
+            sleep_interval_ticks: 12,
+            min_unify_cooccurrences: 2,
+            min_unify_strength: 0.90,
+            ..Default::default()
+        });
+    let rim_p = ckpt_dir.join("rim_specialists_256d.bpk");
+    if rim_p.is_file() {
+        let rim = RimSpecialistBank::new(&RimConfig::for_dim(dim), &infer_device)
+            .load_checkpoint(&rim_p)
+            .map_err(|e| format!("RIM ckpt error: {e}"))?;
+        engine = engine.with_rim_bank(rim);
+    }
+    let pol_p = ckpt_dir.join("policy_256d.bpk");
+    if pol_p.is_file() {
+        let pol = ActiveInferencePolicy::new(&PolicyConfig::for_dim(dim), &infer_device)
+            .load_checkpoint(&pol_p)
+            .map_err(|e| format!("policy ckpt error: {e}"))?;
+        engine = engine.with_policy(pol);
+    }
+    let frame_p = ckpt_dir.join("frame_learner_bilingual.json");
+    if frame_p.is_file() {
+        let fl = SyntacticFrameLearner::load_json(&frame_p)
+            .map_err(|e| format!("frame learner error: {e}"))?;
+        engine = engine.with_frame_learner(fl);
+    }
+    let speech_cache = HostSpeechDecoderCache::load_checkpoint(&speech_ckpt, dim, &infer_device)
+        .map_err(|e| format!("speech decoder load failed: {e}"))?;
+    engine = engine.with_speech_decoder(speech_cache);
+    let startup_secs = t_boot.elapsed().as_secs_f64();
+
+    let en = LanguageTag::en();
+    let pt = LanguageTag::pt();
+    let walk_id = engine
+        .memory()
+        .resolve_lexeme_with_hint(&en, "walk", Some(PartOfSpeech::MotionVerb))
+        .first()
+        .map(|&(c, _)| c)
+        .ok_or_else(|| "missing 'walk'".to_string())?;
+    let open_id = engine
+        .memory()
+        .resolve_lexeme_with_hint(&en, "open", Some(PartOfSpeech::Verb))
+        .first()
+        .map(|&(c, _)| c)
+        .ok_or_else(|| "missing 'open'".to_string())?;
+    let traveler_id = engine
+        .memory()
+        .resolve_lexeme_with_hint(&en, "traveler", Some(PartOfSpeech::Noun))
+        .first()
+        .map(|&(c, _)| c)
+        .ok_or_else(|| "missing 'traveler'".to_string())?;
+    let walk_lbl = engine.memory().label_for(walk_id, &en);
+    let open_lbl = engine.memory().label_for(open_id, &en);
+    let traveler_lbl = engine.memory().label_for(traveler_id, &en);
+    println!(
+        "Startup complete in {:.3}s (cache_hit={}) | concepts={} ({:.2} MiB VRAM) | speech_decoder=true",
+        startup_secs,
+        cache_hit,
+        engine.memory().concept_count(),
+        engine.vram_index().vram_bytes_estimate() as f64 / (1024.0 * 1024.0)
+    );
+    println!("Canonical labels: walk->{walk_lbl} ({walk_id}), open->{open_lbl} ({open_id}), traveler->{traveler_lbl} ({traveler_id})");
+    if walk_lbl != "walk" || open_lbl != "open" || !["traveler", "traveller"].contains(&traveler_lbl.as_str()) {
+        return Err(format!(
+            "canonical label check failed: walk={walk_lbl}, open={open_lbl}, traveler={traveler_lbl}"
+        ));
+    }
+
+    let beach_id = engine
+        .memory()
+        .resolve_lexeme(&en, "beach")
+        .first()
+        .map(|&(c, _)| c)
+        .ok_or_else(|| "missing 'beach'".to_string())?;
+    engine
+        .memory_mut()
+        .bind_translation_online(&en, "beach", &pt, "praia", Some(PartOfSpeech::Noun));
+    engine
+        .memory_mut()
+        .bind_translation_online(&en, "warm", &pt, "quente", Some(PartOfSpeech::Adjective));
+
+    println!("\n=== Act 2: Broca Neural Thought-to-Text Decoder (EN + PT) ===");
+    let runtime = CognitiveRuntime::spawn(
+        engine,
+        RuntimeConfig {
+            tick_hz: 20.0,
+            start_paused: true,
+            max_batch_frames: 8,
+        },
+        Vec::new(),
+    )
+    .map_err(|e| format!("runtime spawn failed: {e}"))?;
+    let handle = runtime.handle();
+    let speech_rx = handle
+        .attach_pipeline(LanguageOutputPipeline::new())
+        .map_err(|e| format!("attach language pipeline failed: {e}"))?;
+
+    let t_en = handle
+        .step_and_wait(SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "the traveler walked toward the warm beach".to_string(),
+        })
+        .map_err(|e| format!("EN step failed: {e}"))?;
+    let t_pt = handle
+        .step_and_wait(SensoryInput::Utterance {
+            lang: pt.clone(),
+            text: "praia quente".to_string(),
+        })
+        .map_err(|e| format!("PT step failed: {e}"))?;
+    let _ = handle.set_preferred_lang(en.clone());
+    println!("EN step response: {}", extract_response(&t_en.telemetry));
+    println!("PT step response: {}", extract_response(&t_pt.telemetry));
+
+    println!("\n=== Act 3: Active Curiosity (AskQuestion) & Sleep Unification ===");
+    let demo_dir = std::env::temp_dir().join(format!("noema_speech_demo_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&demo_dir);
+    fs::create_dir_all(&demo_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let png1 = demo_dir.join("coast_v1.png");
+    let png2 = demo_dir.join("coast_v2.png");
+    let png3 = demo_dir.join("coast_v3.png");
+    demo_coastal_scene(320, 240, 0, 1.0, 0.0)
+        .save_png(&png1)
+        .map_err(|e| format!("png1 save error: {e}"))?;
+    demo_coastal_scene(320, 240, 10, 0.90, 4.0)
+        .save_png(&png2)
+        .map_err(|e| format!("png2 save error: {e}"))?;
+    demo_coastal_scene(320, 240, 16, 0.95, 2.0)
+        .save_png(&png3)
+        .map_err(|e| format!("png3 save error: {e}"))?;
+
+    let vis_pipe = VisionFileOrFramePipeline::new();
+    let f1 = vis_pipe
+        .encode_file(&png1, DEFAULT_CONCEPT_DIM)
+        .map_err(|e| format!("encode png1: {e}"))?;
+    let f2 = vis_pipe
+        .encode_file(&png2, DEFAULT_CONCEPT_DIM)
+        .map_err(|e| format!("encode png2: {e}"))?;
+    let f3 = vis_pipe
+        .encode_file(&png3, DEFAULT_CONCEPT_DIM)
+        .map_err(|e| format!("encode png3: {e}"))?;
+
+    let v1 = handle
+        .step_and_wait(SensoryInput::PerceptualFrame(f1))
+        .map_err(|e| format!("v1 step: {e}"))?;
+    let c_vis = v1
+        .telemetry
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            CognitiveAction::InducePerceptualConcept { assigned_id, .. } => Some(*assigned_id),
+            _ => None,
+        })
+        .ok_or_else(|| "expected nameless coastal vision concept".to_string())?;
+    println!("Sighting #1 of HD coast.png -> {} | speech={}", c_vis, extract_response(&v1.telemetry));
+
+    let v2 = handle
+        .step_and_wait(SensoryInput::PerceptualFrame(f2))
+        .map_err(|e| format!("v2 step: {e}"))?;
+    let ask_vis = v2
+        .telemetry
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            CognitiveAction::AskQuestion {
+                target,
+                question,
+                uncertainty,
+            } => Some((*target, question.clone(), *uncertainty)),
+            _ => None,
+        })
+        .ok_or_else(|| "expected AskQuestion on recurring nameless vision stimulus".to_string())?;
+    println!(
+        "Sighting #2 of HD coast.png -> AskQuestion(target={}, u={:.2}): \"{}\"",
+        ask_vis.0, ask_vis.2, ask_vis.1
+    );
+
+    // Also test recurring provisional word `"glorb"` triggering AskQuestion, then teach relations.
+    handle
+        .step_and_wait(SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "she walks glorb the sun".to_string(),
+        })
+        .map_err(|e| format!("glorb 1 failed: {e}"))?;
+    let g2 = handle
+        .step_and_wait(SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "she walks glorb the sun".to_string(),
+        })
+        .map_err(|e| format!("glorb 2 failed: {e}"))?;
+    let ask_prov = g2
+        .telemetry
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            CognitiveAction::AskQuestion { question, .. } => Some(question.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| "expected AskQuestion on recurring provisional word 'glorb'".to_string())?;
+    println!("Recurring provisional 'glorb' -> AskQuestion: \"{ask_prov}\"");
+
+    handle
+        .step_and_wait(SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "towards is a direction".to_string(),
+        })
+        .map_err(|e| format!("teach towards failed: {e}"))?;
+    handle
+        .step_and_wait(SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "glorb is a direction".to_string(),
+        })
+        .map_err(|e| format!("teach glorb failed: {e}"))?;
+
+    // Unify visual coast pattern with `beach` and run sleep consolidation.
+    handle
+        .teach_identity(c_vis, beach_id)
+        .map_err(|e| format!("teach identity failed: {e}"))?;
+    let sleep_res = handle
+        .trigger_sleep(4)
+        .map_err(|e| format!("trigger sleep failed: {e}"))?;
+    println!(
+        "Post-sleep unification speech: {}",
+        extract_response(&sleep_res.telemetry)
+    );
+    // Let residual sleep-tick context decay slightly before post-sleep perception test.
+    let _ = handle.trigger_sleep(2);
+
+    let v3_en = handle
+        .step_and_wait(SensoryInput::PerceptualFrame(f3))
+        .map_err(|e| format!("v3 step: {e}"))?;
+    let v3_resp = extract_response(&v3_en.telemetry);
+    println!("Post-unification HD coast.png speech (EN): {v3_resp}");
+    if !v3_resp.contains("beach") {
+        let _ = fs::remove_dir_all(&demo_dir);
+        return Err(format!("expected post-unification speech to say 'beach', got: {v3_resp}"));
+    }
+
+    println!("\n=== Act 4: Grounded Relational & Episodic Q&A (EN + PT) ===");
+    for (q_lang, q_text, expected_sub) in [
+        (&en, "what is towards?", "direction"),
+        (&pt, "o que é towards?", "direction"),
+        (&en, "examples of direction", "towards"),
+        (&en, "what did you see earlier?", "beach"),
+        (&pt, "o que você viu antes?", "praia"),
+        (&en, "what is blargle?", "blargle"),
+    ] {
+        let q_res = handle
+            .step_and_wait(SensoryInput::Utterance {
+                lang: q_lang.clone(),
+                text: q_text.to_string(),
+            })
+            .map_err(|e| format!("Q&A '{q_text}' failed: {e}"))?;
+        let ans = extract_response(&q_res.telemetry);
+        println!("  [{q_lang}] \"{q_text}\" -> {ans}");
+        if !ans.to_lowercase().contains(&expected_sub.to_lowercase()) {
+            let _ = fs::remove_dir_all(&demo_dir);
+            return Err(format!(
+                "Q&A '{q_text}' missed expected substring '{expected_sub}' in '{ans}'"
+            ));
+        }
+    }
+
+    let emitted_speeches: Vec<_> = speech_rx.try_iter().collect();
+    let saw_ask_on_stream = emitted_speeches.iter().any(|s| s.text.contains('?'));
+    println!(
+        "LanguageOutputPipeline stream emissions: {} total (AskQuestion emitted={saw_ask_on_stream})",
+        emitted_speeches.len()
+    );
+    if !saw_ask_on_stream {
+        let _ = fs::remove_dir_all(&demo_dir);
+        return Err("expected AskQuestion to emit on LanguageOutputPipeline stream".to_string());
+    }
+
+    println!("\n=== Act 5: Fast CBOR v4 Session Save & Reload Check ===");
+    let sess_dir = demo_dir.join("session");
+    let t_save = Instant::now();
+    handle
+        .save_session(sess_dir.clone())
+        .map_err(|e| format!("save session failed: {e}"))?;
+    let save_ms = t_save.elapsed().as_secs_f64() * 1000.0;
+    let t_reload = Instant::now();
+    let (re_mem, _) = load_live_session(&sess_dir)
+        .map_err(|e| format!("reload session failed: {e}"))?
+        .ok_or_else(|| "missing saved session".to_string())?;
+    let reload_ms = t_reload.elapsed().as_secs_f64() * 1000.0;
+    let re_walk = re_mem.label_for(walk_id, &en);
+    println!(
+        "CBOR v4 saved {} concepts in {save_ms:.1} ms | reloaded in {reload_ms:.1} ms | canonical walk='{re_walk}'",
+        re_mem.concept_count()
+    );
+    let _ = runtime.shutdown();
+    let _ = fs::remove_dir_all(&demo_dir);
+    Ok(())
+}
+
+fn extract_response(t: &EpochTelemetry) -> String {
+    t.actions
+        .iter()
+        .find_map(|a| match a {
+            CognitiveAction::EmitConceptualResponse { summary, .. } => Some(summary.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "<silent>".to_string())
 }
 
 fn run_chat(args: &[String]) -> Result<(), String> {
     let lang_arg = parse_string_flag(args, "--lang")?.unwrap_or_else(|| "en".to_string());
+    let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
     let starter = args.iter().any(|a| a == "--starter");
     let data_root = default_data_root();
     let session_dir = parse_string_flag(args, "--session")?
@@ -3766,11 +4250,12 @@ fn run_chat(args: &[String]) -> Result<(), String> {
     let (device, adapter_desc) = init_strix_halo_gpu()?;
     print_hardware_report(&adapter_desc);
 
-    let (mut engine, _) = load_engine_for_session(&session_dir, starter, device)?;
+    let (mut engine, _) = load_engine_for_session(&session_dir, starter, max_concepts, device)?;
     engine.set_preferred_lang(LanguageTag::new(&lang_arg));
     println!(
-        "Active language: '{}' | Session dir: {}",
+        "Active language: '{}' | SpeechDecoder: {} | Session dir: {}",
         engine.preferred_lang(),
+        engine.has_speech_decoder(),
         session_dir.display()
     );
     print_chat_help();

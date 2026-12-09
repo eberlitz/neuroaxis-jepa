@@ -444,6 +444,13 @@ pub enum CognitiveAction {
     },
     /// Intentionally consolidate a salient episodic snapshot in Modern Hopfield memory.
     StoreEpisode { surprise: f32, active_count: usize },
+    /// Spontaneous epistemic curiosity question triggered by Active Inference when a
+    /// recurring provisional or nameless concept lacks grounding.
+    AskQuestion {
+        target: ConceptId,
+        question: String,
+        uncertainty: f32,
+    },
     /// Emit a conceptual response grounded in active workspace concepts.
     EmitConceptualResponse {
         active_concepts: Vec<ConceptId>,
@@ -1053,5 +1060,18 @@ mod tests {
         assert!(praias.iter().any(|(l, _)| l == "praia"));
         let florestas = portuguese_lemma_candidates_with_pos("florestas");
         assert!(florestas.iter().any(|(l, _)| l == "floresta"));
+    }
+
+    #[test]
+    fn ask_question_action_roundtrips_json() {
+        let action = CognitiveAction::AskQuestion {
+            target: ConceptId(42),
+            question: "What is this unfamiliar vision stimulus ([vision:C42])?".to_string(),
+            uncertainty: 0.87,
+        };
+        let encoded = serde_json::to_string(&action).expect("serialize AskQuestion");
+        let decoded: CognitiveAction =
+            serde_json::from_str(&encoded).expect("deserialize AskQuestion");
+        assert_eq!(decoded, action);
     }
 }

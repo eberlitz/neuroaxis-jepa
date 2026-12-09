@@ -22,10 +22,14 @@ use crate::policy::{
     ActiveInferencePolicy, NUM_POLICY_ACTIONS, POLICY_CUE_DIM, PolicyConfig, PolicyCueFeatures,
     ranked_policy_probs,
 };
+use crate::qa::{MemoryQaResult, try_answer_memory_query};
 use crate::rim::{NUM_SPECIALISTS, RimConfig, RimCueFeatures, RimSpecialistBank};
 use crate::specialists::{
     CausalTemporalSpecialist, SpatialVisualSpecialist, SurpriseDetectorSpecialist,
     SyntacticRelationalSpecialist,
+};
+use crate::speech_decoder::{
+    HostSpeechDecoderCache, compose_curiosity_question, decode_thought_to_speech,
 };
 use crate::vram_memory::VramMemoryIndex;
 
@@ -38,6 +42,7 @@ pub struct CognitiveEngine {
     rim_states: Tensor<2>,
     rim_activation_counts: [u64; NUM_SPECIALISTS],
     policy: ActiveInferencePolicy,
+    speech_decoder: Option<HostSpeechDecoderCache>,
     perceptual_adapters: PerceptualAdapterBank,
     plasticity: SleepPlasticityEngine,
     frame_learner: SyntacticFrameLearner,
@@ -54,6 +59,8 @@ pub struct CognitiveEngine {
     config: WorkspaceConfig,
     slots: Tensor<2>,
     working_activations: HashMap<ConceptId, f32>,
+    uncertain_encounters: HashMap<ConceptId, u32>,
+    last_question_epoch: HashMap<ConceptId, u64>,
     preferred_lang: LanguageTag,
     epoch: u64,
     device: Device,
@@ -87,6 +94,7 @@ impl CognitiveEngine {
             rim_states,
             rim_activation_counts: [0; NUM_SPECIALISTS],
             policy,
+            speech_decoder: None,
             perceptual_adapters,
             plasticity,
             frame_learner: SyntacticFrameLearner::new(),
@@ -103,6 +111,8 @@ impl CognitiveEngine {
             config,
             slots,
             working_activations: HashMap::new(),
+            uncertain_encounters: HashMap::new(),
+            last_question_epoch: HashMap::new(),
             preferred_lang: LanguageTag::en(),
             epoch: 0,
             device: infer_device,
@@ -170,6 +180,22 @@ impl CognitiveEngine {
     /// Replaces the live Active Inference policy head cleanly (converted to inference mode).
     pub fn replace_policy(&mut self, policy: ActiveInferencePolicy) {
         self.policy = policy.valid().to_device(&self.device);
+    }
+
+    /// Attaches a zero-stall neural Speech Decoder ("Broca's Area") cache for output synthesis.
+    pub fn with_speech_decoder(mut self, decoder: HostSpeechDecoderCache) -> Self {
+        self.speech_decoder = Some(decoder);
+        self
+    }
+
+    /// Installs or clears the optional neural Speech Decoder cache live.
+    pub fn set_speech_decoder(&mut self, decoder: Option<HostSpeechDecoderCache>) {
+        self.speech_decoder = decoder;
+    }
+
+    /// Returns `true` when a trained neural Speech Decoder is attached to this engine.
+    pub fn has_speech_decoder(&self) -> bool {
+        self.speech_decoder.is_some()
     }
 
     /// Immutable access to the recurrent Global Workspace + JEPA world model.
@@ -257,6 +283,8 @@ impl CognitiveEngine {
         self.vram_index =
             VramMemoryIndex::new_from_memory(&self.memory, max_eps, self.device.clone());
         self.working_activations.clear();
+        self.uncertain_encounters.clear();
+        self.last_question_epoch.clear();
     }
 
     /// Immutable access to the self-supervised multilingual frame learner.
@@ -351,6 +379,8 @@ impl CognitiveEngine {
         let mut visual_vec = vec![0.0f32; dim];
         let input_summary: String;
         let mut visual_part: Option<Vec<f32>> = None;
+        let mut qa_answer: Option<MemoryQaResult> = None;
+        let mut epoch_modalities: Vec<ModalityId> = Vec::new();
 
         match &input {
             SensoryInput::Idle => {
@@ -360,28 +390,43 @@ impl CognitiveEngine {
             }
             SensoryInput::Utterance { lang, text } => {
                 has_text = true;
+                epoch_modalities.push(ModalityId::text());
                 self.idle_streak = 0;
                 self.preferred_lang = lang.clone();
                 input_summary = format!("Utterance({}): \"{}\"", lang, text);
-                let analysis = SyntacticRelationalSpecialist::analyze_with_learner(
-                    &mut self.memory,
-                    lang,
-                    text,
-                    &workspace_summary,
-                    None,
-                    Some(&mut self.frame_learner),
-                    self.epoch,
-                )?;
-                direct_active.extend(analysis.active_concepts);
-                actions.extend(analysis.actions);
-                syntactic_vec = analysis.syntactic_vec;
-                unknown_ratio = analysis.unknown_ratio;
+                if let Some(qa) = try_answer_memory_query(&self.memory, lang, text) {
+                    direct_active.extend(qa.active_concepts.clone());
+                    let mut vec_parts: Vec<(&[f32], f32)> = Vec::new();
+                    for &(cid, w) in &qa.active_concepts {
+                        if let Some(emb) = self.memory.concept_embedding(cid) {
+                            vec_parts.push((emb, w));
+                        }
+                    }
+                    syntactic_vec = blend_unit_vecs(&vec_parts, dim);
+                    unknown_ratio = if qa.grounded { 0.0 } else { 0.5 };
+                    qa_answer = Some(qa);
+                } else {
+                    let analysis = SyntacticRelationalSpecialist::analyze_with_learner(
+                        &mut self.memory,
+                        lang,
+                        text,
+                        &workspace_summary,
+                        None,
+                        Some(&mut self.frame_learner),
+                        self.epoch,
+                    )?;
+                    direct_active.extend(analysis.active_concepts);
+                    actions.extend(analysis.actions);
+                    syntactic_vec = analysis.syntactic_vec;
+                    unknown_ratio = analysis.unknown_ratio;
+                }
             }
             SensoryInput::VisualPrototype {
                 embedding,
                 label_hint,
             } => {
                 has_visual = true;
+                epoch_modalities.push(ModalityId::vision());
                 self.idle_streak = 0;
                 input_summary = format!("VisualPrototype(dim={})", embedding.len());
                 let vis_norm = l2_normalize(embedding);
@@ -402,6 +447,8 @@ impl CognitiveEngine {
             } => {
                 has_text = true;
                 has_visual = true;
+                epoch_modalities.push(ModalityId::text());
+                epoch_modalities.push(ModalityId::vision());
                 is_multimodal = true;
                 self.idle_streak = 0;
                 self.preferred_lang = lang.clone();
@@ -472,6 +519,7 @@ impl CognitiveEngine {
                         );
                         if f.modality != ModalityId::text() {
                             has_visual = true;
+                            epoch_modalities.push(f.modality.clone());
                             let mut adapted_frame;
                             let frame_ref = if let Some(raw) = &f.raw_features {
                                 if !raw.is_empty() && l2_norm(raw) > 1e-6 {
@@ -523,7 +571,24 @@ impl CognitiveEngine {
                         }
                         if let Some((lang, txt)) = &f.text {
                             has_text = true;
+                            epoch_modalities.push(ModalityId::text());
                             self.preferred_lang = lang.clone();
+                            if frames.len() == 1 && f.modality == ModalityId::text() {
+                                if let Some(qa) = try_answer_memory_query(&self.memory, lang, txt) {
+                                    direct_active.extend(qa.active_concepts.clone());
+                                    let mut vec_parts: Vec<(&[f32], f32)> = Vec::new();
+                                    for &(cid, w) in &qa.active_concepts {
+                                        if let Some(emb) = self.memory.concept_embedding(cid) {
+                                            vec_parts.push((emb, w));
+                                        }
+                                    }
+                                    syn_vecs.push(blend_unit_vecs(&vec_parts, dim));
+                                    unk_sum += if qa.grounded { 0.0 } else { 0.5 };
+                                    text_cnt += 1;
+                                    qa_answer = Some(qa);
+                                    continue;
+                                }
+                            }
                             let syn = SyntacticRelationalSpecialist::analyze_with_learner(
                                 &mut self.memory,
                                 lang,
@@ -557,6 +622,22 @@ impl CognitiveEngine {
                     }
                     input_summary = mod_labels.join(" + ");
                 }
+            }
+        }
+
+        // If a learned relation or lexical binding grounded a previously uncertain concept,
+        // clear its curiosity counter immediately.
+        for action in &actions {
+            match action {
+                CognitiveAction::LearnRelation { subject, .. } => {
+                    let canon = self.memory.canonical_id(*subject);
+                    self.uncertain_encounters.remove(&canon);
+                }
+                CognitiveAction::BindLexeme { concept, .. } => {
+                    let canon = self.memory.canonical_id(*concept);
+                    self.uncertain_encounters.remove(&canon);
+                }
+                _ => {}
             }
         }
 
@@ -679,12 +760,13 @@ impl CognitiveEngine {
         if direct_active.len() >= 2 {
             self.memory.strengthen_hebbian(&direct_active, 0.08, 0.01);
         }
-        if !is_idle && l2_norm(&sensory_vec) > 1e-4 {
-            self.memory.store_episodic_trace(
+        if !is_idle && qa_answer.is_none() && l2_norm(&sensory_vec) > 1e-4 {
+            self.memory.store_episodic_trace_with_modalities(
                 sensory_vec.clone(),
                 direct_active.clone(),
                 prediction_surprise,
                 self.epoch,
+                epoch_modalities,
             );
             self.vram_index.push_episode(&sensory_vec);
         }
@@ -738,6 +820,18 @@ impl CognitiveEngine {
                 for (keep, absorbed, keep_label, modalities_merged, evidence) in
                     report.unified_concepts
                 {
+                    self.uncertain_encounters.remove(&absorbed);
+                    self.last_question_epoch.remove(&absorbed);
+                    if !self.memory.is_nameless(keep)
+                        && !self
+                            .memory
+                            .concept(keep)
+                            .map(|c| c.provisional)
+                            .unwrap_or(false)
+                    {
+                        self.uncertain_encounters.remove(&keep);
+                        self.last_question_epoch.remove(&keep);
+                    }
                     actions.push(CognitiveAction::UnifyConcepts {
                         keep,
                         absorbed,
@@ -1137,6 +1231,74 @@ impl CognitiveEngine {
             });
         }
 
+        if !is_idle && qa_answer.is_none() {
+            let newly_defined: Vec<ConceptId> = actions
+                .iter()
+                .filter_map(|a| match a {
+                    CognitiveAction::LearnRelation { subject, .. } => {
+                        Some(self.memory.canonical_id(*subject))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if let Some((uncertain_cid, is_nameless)) = direct_active
+                .iter()
+                .filter_map(|&(raw_cid, w)| {
+                    let canon = self.memory.canonical_id(raw_cid);
+                    if newly_defined.contains(&canon) {
+                        return None;
+                    }
+                    let node = self.memory.concept(canon)?;
+                    ((node.nameless || node.provisional) && w >= 0.45)
+                        .then_some((canon, w, node.nameless))
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+                .map(|(cid, _, nameless)| (cid, nameless))
+            {
+                let count = {
+                    let entry = self.uncertain_encounters.entry(uncertain_cid).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                    *entry
+                };
+                let cooldown_ok = self
+                    .last_question_epoch
+                    .get(&uncertain_cid)
+                    .map(|&prev| self.epoch.saturating_sub(prev) >= 12)
+                    .unwrap_or(true);
+                if count >= 2 && cooldown_ok {
+                    let base = if is_nameless { 0.62 } else { 0.55 };
+                    let no_rel = if self.memory.relations_for(uncertain_cid).is_empty() {
+                        0.16
+                    } else {
+                        0.0
+                    };
+                    let rec_term = 0.10 * ((count - 1) as f32).min(3.0) / 3.0;
+                    let uncertainty =
+                        (base + 0.22 * surprise_norm + no_rel + rec_term).clamp(0.35, 0.99);
+                    let curiosity_drive = uncertainty
+                        * (0.45
+                            + 0.35 * prob_of(PolicyActionKind::FocusAssociation)
+                            + 0.25 * prob_of(PolicyActionKind::StoreEpisode)
+                            + 0.20 * prob_of(PolicyActionKind::EmitConceptualResponse));
+                    if curiosity_drive >= 0.42 {
+                        let style = (self.epoch as usize) % 3;
+                        let question = compose_curiosity_question(
+                            &self.memory,
+                            &self.preferred_lang,
+                            uncertain_cid,
+                            style,
+                        );
+                        self.last_question_epoch.insert(uncertain_cid, self.epoch);
+                        actions.push(CognitiveAction::AskQuestion {
+                            target: uncertain_cid,
+                            question,
+                            uncertainty,
+                        });
+                    }
+                }
+            }
+        }
+
         let materialized_now = actions.iter().any(|a| {
             matches!(
                 a,
@@ -1147,21 +1309,41 @@ impl CognitiveEngine {
                     | CognitiveAction::ConsolidatePerceptualAdapter { .. }
                     | CognitiveAction::InducePerceptualConcept { .. }
                     | CognitiveAction::UnifyConcepts { .. }
+                    | CognitiveAction::AskQuestion { .. }
             )
         });
-        if (!active_concepts.is_empty()
-            && (top_policy == PolicyActionKind::EmitConceptualResponse
-                || (!is_idle && prob_of(PolicyActionKind::EmitConceptualResponse) >= 0.22)))
+        if (!active_concepts.is_empty() && (!is_idle || top_policy == PolicyActionKind::EmitConceptualResponse))
             || materialized_now
+            || qa_answer.is_some()
         {
-            let summary = generate_conceptual_response(
-                &self.memory,
-                &self.preferred_lang,
-                &active_concepts,
-                &recalled_associations,
-                &actions,
-                prediction_surprise,
-            );
+            let summary = if let Some(ref dec) = self.speech_decoder {
+                decode_thought_to_speech(
+                    dec,
+                    &self.memory,
+                    &self.preferred_lang,
+                    &self.cached_workspace_summary,
+                    &self.cached_context_state,
+                    &active_concepts,
+                    &recalled_associations,
+                    &actions,
+                    qa_answer.as_ref(),
+                    prediction_surprise,
+                    free_energy,
+                    is_idle,
+                )
+                .0
+            } else if let Some(ref qa) = qa_answer {
+                qa.answer.clone()
+            } else {
+                generate_conceptual_response(
+                    &self.memory,
+                    &self.preferred_lang,
+                    &active_concepts,
+                    &recalled_associations,
+                    &actions,
+                    prediction_surprise,
+                )
+            };
             let ids: Vec<ConceptId> = active_concepts.iter().map(|(id, _, _)| *id).collect();
             actions.push(CognitiveAction::EmitConceptualResponse {
                 active_concepts: ids,
@@ -2677,5 +2859,236 @@ mod tests {
             !post_box.active_concepts.iter().any(|(id, _, _)| *id == c_coral),
             "unrelated object should remain distinct from coral"
         );
+    }
+
+    #[test]
+    fn recurring_nameless_and_provisional_concepts_trigger_ask_question_and_resolve_after_teaching() {
+        let device = Device::flex();
+        device.seed(71);
+        let config = WorkspaceConfig::default();
+        let mem = seed_english_lexicon(config.dim);
+        let en = LanguageTag::en();
+
+        let decoder = HostSpeechDecoderCache::from_module(&crate::SpeechDecoderModule::new(
+            &crate::SpeechDecoderConfig::for_dim(config.dim),
+            &device,
+        ))
+        .expect("host speech decoder");
+
+        let mut engine = CognitiveEngine::new(
+            WorkspaceModel::new(&config, &device),
+            mem,
+            config.clone(),
+            device,
+        )
+        .with_sleep_config(SleepConfig {
+            idle_trigger_streak: 4,
+            min_unify_cooccurrences: 2,
+            min_unify_strength: 0.90,
+            ..Default::default()
+        })
+        .with_speech_decoder(decoder);
+
+        let vis_pipe = crate::VisionFileOrFramePipeline::new();
+        let beach_cid = engine.memory().lookup_lexeme(&en, "beach").unwrap()[0].0;
+
+        let make_img = |base_r: u8| {
+            let mut rgb = vec![0u8; 64 * 48 * 3];
+            for y in 0..48 {
+                for x in 0..64 {
+                    let i = (y * 64 + x) * 3;
+                    if x < 32 {
+                        rgb[i] = base_r;
+                        rgb[i + 1] = 190;
+                        rgb[i + 2] = 110;
+                    } else {
+                        rgb[i] = 40;
+                        rgb[i + 1] = 100;
+                        rgb[i + 2] = 220;
+                    }
+                }
+            }
+            crate::RgbImageFrame::new(64, 48, rgb).unwrap()
+        };
+        let f1 = vis_pipe.encode_rgb_frame(&make_img(220), config.dim).unwrap();
+        let f2 = vis_pipe.encode_rgb_frame(&make_img(224), config.dim).unwrap();
+        let f3 = vis_pipe.encode_rgb_frame(&make_img(222), config.dim).unwrap();
+
+        // 1st encounter: induces nameless concept without asking yet.
+        let t1 = engine.step(SensoryInput::PerceptualFrame(f1)).unwrap();
+        let c_vis = t1
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                CognitiveAction::InducePerceptualConcept { assigned_id, .. } => Some(*assigned_id),
+                _ => None,
+            })
+            .expect("1st encounter induces nameless concept");
+        assert!(!t1.actions.iter().any(|a| matches!(a, CognitiveAction::AskQuestion { .. })));
+
+        // 2nd encounter of the SAME nameless concept: triggers Active Inference AskQuestion.
+        let t2 = engine.step(SensoryInput::PerceptualFrame(f2)).unwrap();
+        assert!(
+            t2.actions
+                .iter()
+                .any(|a| matches!(a, CognitiveAction::AskQuestion { target, .. } if *target == c_vis)),
+            "expected 2nd recurring nameless stimulus to trigger AskQuestion, actions={:?}",
+            t2.actions
+        );
+
+        // 3rd immediate encounter respects cooldown (no repeat spam).
+        let t3 = engine.step(SensoryInput::PerceptualFrame(f3.clone())).unwrap();
+        assert!(
+            !t3.actions.iter().any(|a| matches!(a, CognitiveAction::AskQuestion { .. })),
+            "expected AskQuestion cooldown on immediate 3rd encounter"
+        );
+
+        // Teach identity & sleep -> clears curiosity and names concept as 'beach'.
+        assert!(engine.teach_identity(c_vis, beach_cid));
+        for _ in 0..5 {
+            engine.step(SensoryInput::Idle).unwrap();
+        }
+        assert!(!engine.memory().is_nameless(c_vis));
+
+        // Provisional lexical encounter -> recurring encounter asks -> relation teaching resolves it.
+        let p1 = engine
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "she walks glorb the sun".to_string(),
+            })
+            .unwrap();
+        assert!(!p1.actions.iter().any(|a| matches!(a, CognitiveAction::AskQuestion { .. })));
+        let p2 = engine
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "she walks glorb the sun".to_string(),
+            })
+            .unwrap();
+        assert!(
+            p2.actions
+                .iter()
+                .any(|a| matches!(a, CognitiveAction::AskQuestion { question, .. } if question.contains("glorb"))),
+            "expected recurring provisional word 'glorb' to trigger AskQuestion, actions={:?}",
+            p2.actions
+        );
+
+        engine
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "glorb is a direction".to_string(),
+            })
+            .unwrap();
+        let p3 = engine
+            .step(SensoryInput::PerceptualFrame(f3))
+            .unwrap();
+        assert!(
+            !p3.actions.iter().any(|a| matches!(a, CognitiveAction::AskQuestion { .. })),
+            "expected no AskQuestion once unified to 'beach'"
+        );
+    }
+
+    #[test]
+    fn grounded_relational_and_episodic_qa_updates_after_sleep_unification() {
+        let device = Device::flex();
+        device.seed(73);
+        let config = WorkspaceConfig::default();
+        let mut mem = seed_english_lexicon(config.dim);
+        let en = LanguageTag::en();
+        let pt = LanguageTag::pt();
+        let beach_cid = mem.lookup_lexeme(&en, "beach").unwrap()[0].0;
+        mem.bind_lexeme_hebbian("praia", pt.clone(), beach_cid, 0.95);
+
+        let decoder = HostSpeechDecoderCache::from_module(&crate::SpeechDecoderModule::new(
+            &crate::SpeechDecoderConfig::for_dim(config.dim),
+            &device,
+        ))
+        .expect("host speech decoder");
+
+        let mut engine = CognitiveEngine::new(
+            WorkspaceModel::new(&config, &device),
+            mem,
+            config.clone(),
+            device,
+        )
+        .with_sleep_config(SleepConfig {
+            idle_trigger_streak: 4,
+            min_unify_cooccurrences: 2,
+            min_unify_strength: 0.90,
+            ..Default::default()
+        })
+        .with_speech_decoder(decoder);
+
+        engine
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "towards is a direction".to_string(),
+            })
+            .unwrap();
+
+        let vis_obs = deterministic_unit_vec(noema_core::stable_hash(b"engine_qa:coast"), config.dim);
+        let vis_pipe = crate::VisionInputPipeline::new();
+        let f_vis = vis_pipe.encode_frame(vis_obs.clone(), config.dim).unwrap();
+        let tv = engine.step(SensoryInput::PerceptualFrame(f_vis.clone())).unwrap();
+        let c_vis = tv
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                CognitiveAction::InducePerceptualConcept { assigned_id, .. } => Some(*assigned_id),
+                _ => None,
+            })
+            .expect("induced nameless visual concept");
+
+        let q_rel = engine
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "what is towards?".to_string(),
+            })
+            .unwrap();
+        let ans_rel = q_rel
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                CognitiveAction::EmitConceptualResponse { summary, .. } => Some(summary.clone()),
+                _ => None,
+            })
+            .expect("grounded Q&A answer");
+        assert!(ans_rel.contains("direction"), "expected 'direction', got: {ans_rel}");
+
+        let q_seen_before = engine
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "what did you see earlier?".to_string(),
+            })
+            .unwrap();
+        let ans_before = q_seen_before
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                CognitiveAction::EmitConceptualResponse { summary, .. } => Some(summary.clone()),
+                _ => None,
+            })
+            .expect("episodic answer before sleep");
+        assert!(ans_before.contains("vision:"), "expected nameless before unification: {ans_before}");
+
+        assert!(engine.teach_identity(c_vis, beach_cid));
+        for _ in 0..5 {
+            engine.step(SensoryInput::Idle).unwrap();
+        }
+
+        let q_seen_after = engine
+            .step(SensoryInput::Utterance {
+                lang: pt.clone(),
+                text: "o que você viu?".to_string(),
+            })
+            .unwrap();
+        let ans_after = q_seen_after
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                CognitiveAction::EmitConceptualResponse { summary, .. } => Some(summary.clone()),
+                _ => None,
+            })
+            .expect("episodic answer after sleep");
+        assert!(ans_after.contains("praia"), "expected unified 'praia', got: {ans_after}");
     }
 }

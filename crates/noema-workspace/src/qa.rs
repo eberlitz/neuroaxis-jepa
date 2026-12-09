@@ -1,0 +1,767 @@
+//! Grounded relational, categorical, and episodic Question & Answering over
+//! [`AssociativeMemory`] without hallucinating outside stored relations and episodes.
+
+use std::collections::HashSet;
+
+use noema_core::{
+    ConceptId, LanguageTag, ModalityId, PartOfSpeech, SemanticCategory, normalize_token,
+};
+use noema_memory::AssociativeMemory;
+
+fn clean_label(raw: &str) -> String {
+    raw.replace('_', " ")
+}
+
+fn is_placeholder_definition(def: &str) -> bool {
+    def.starts_with("Provisional ") || def.starts_with("Induced ") || def.starts_with("English ")
+}
+
+/// Parsed intent of a natural-language memory query in English or Portuguese.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryQueryKind {
+    DefineConcept {
+        surface: String,
+        target: Option<ConceptId>,
+    },
+    ExamplesOfCategory {
+        surface: String,
+        target: Option<ConceptId>,
+    },
+    RecallEpisodic {
+        modality_filter: Option<ModalityId>,
+    },
+}
+
+/// Answer and activated concepts returned when a query hits relational or episodic memory.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryQaResult {
+    pub kind: MemoryQueryKind,
+    pub answer: String,
+    pub active_concepts: Vec<(ConceptId, f32)>,
+    pub target_concept: Option<ConceptId>,
+    pub grounded: bool,
+}
+
+fn strip_leading_article(s: &str, is_pt: bool) -> &str {
+    let trimmed = s.trim();
+    let prefixes: &[&str] = if is_pt {
+        &["um ", "uma ", "uns ", "umas ", "o ", "a ", "os ", "as "]
+    } else {
+        &["a ", "an ", "the "]
+    };
+    for &p in prefixes {
+        if let Some(rest) = trimmed.strip_prefix(p) {
+            return rest.trim();
+        }
+    }
+    trimmed
+}
+
+fn resolve_query_target(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    raw_target: &str,
+) -> Option<ConceptId> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(num_str) = trimmed.strip_prefix('c').or_else(|| trimmed.strip_prefix('C')) {
+        if !num_str.is_empty() && num_str.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(num) = num_str.parse::<u32>() {
+                let cid = memory.canonical_id(ConceptId(num));
+                if memory.concept(cid).is_some() {
+                    return Some(cid);
+                }
+            }
+        }
+    }
+
+    let variants = [
+        normalize_token(trimmed),
+        trimmed.to_lowercase(),
+        trimmed.to_lowercase().replace(' ', "_"),
+    ];
+    for candidate in &variants {
+        if candidate.is_empty() {
+            continue;
+        }
+        if let Some(&(cid, _)) = memory.resolve_lexeme(lang, candidate).first() {
+            return Some(memory.canonical_id(cid));
+        }
+    }
+    if lang.as_str() != "en" {
+        let en = LanguageTag::en();
+        for candidate in &variants {
+            if candidate.is_empty() {
+                continue;
+            }
+            if let Some(&(cid, _)) = memory.resolve_lexeme(&en, candidate).first() {
+                return Some(memory.canonical_id(cid));
+            }
+        }
+    }
+    None
+}
+
+/// Parses an EN or PT conversational query targeting relational knowledge, category examples,
+/// or stored episodic memories. Returns `None` for non-question statements.
+pub fn parse_memory_query(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    text: &str,
+) -> Option<(MemoryQueryKind, LanguageTag)> {
+    let cleaned = text
+        .trim()
+        .trim_end_matches(['?', '!', '.', ' ', '\t'])
+        .trim()
+        .to_lowercase();
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    let detect_pt = lang.as_str() == "pt"
+        || cleaned.starts_with("o que ")
+        || cleaned.starts_with("quais ")
+        || cleaned.starts_with("defina ")
+        || cleaned.starts_with("fale sobre ")
+        || cleaned.starts_with("exemplos de ")
+        || cleaned.starts_with("do que você")
+        || cleaned.starts_with("do que voce");
+    let query_lang = if detect_pt {
+        LanguageTag::pt()
+    } else {
+        lang.clone()
+    };
+
+    // 1. Episodic recall queries (vision / audio / general).
+    for prefix in [
+        "what did you see",
+        "what have you seen",
+        "what do you see earlier",
+        "o que você viu",
+        "o que voce viu",
+    ] {
+        if cleaned == prefix || cleaned.starts_with(&format!("{prefix} ")) {
+            return Some((
+                MemoryQueryKind::RecallEpisodic {
+                    modality_filter: Some(ModalityId::vision()),
+                },
+                query_lang,
+            ));
+        }
+    }
+    for prefix in [
+        "what did you hear",
+        "what have you heard",
+        "o que você ouviu",
+        "o que voce ouviu",
+        "o que você escutou",
+        "o que voce escutou",
+    ] {
+        if cleaned == prefix || cleaned.starts_with(&format!("{prefix} ")) {
+            return Some((
+                MemoryQueryKind::RecallEpisodic {
+                    modality_filter: Some(ModalityId::audio()),
+                },
+                query_lang,
+            ));
+        }
+    }
+    for prefix in [
+        "what did you perceive",
+        "what did you notice",
+        "what happened earlier",
+        "what do you remember",
+        "o que você percebeu",
+        "o que voce percebeu",
+        "o que você notou",
+        "o que voce notou",
+        "o que aconteceu antes",
+        "o que você lembra",
+        "o que voce lembra",
+        "do que você lembra",
+        "do que voce lembra",
+    ] {
+        if cleaned == prefix || cleaned.starts_with(&format!("{prefix} ")) {
+            return Some((
+                MemoryQueryKind::RecallEpisodic {
+                    modality_filter: None,
+                },
+                query_lang,
+            ));
+        }
+    }
+
+    // 2. Category membership / example queries (checked before generic `"what is ..."`).
+    for prefix in [
+        "what is a kind of ",
+        "what is a type of ",
+        "what belongs to ",
+        "what are examples of ",
+        "examples of ",
+        "o que é um tipo de ",
+        "o que e um tipo de ",
+        "o que pertence a ",
+        "quais são exemplos de ",
+        "quais sao exemplos de ",
+        "exemplos de ",
+    ] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            let surf = strip_leading_article(rest, detect_pt).to_string();
+            if !surf.is_empty() {
+                let target = resolve_query_target(memory, &query_lang, &surf);
+                return Some((
+                    MemoryQueryKind::ExamplesOfCategory {
+                        surface: surf,
+                        target,
+                    },
+                    query_lang,
+                ));
+            }
+        }
+    }
+
+    // 3. Definitional / relational concept inspection queries.
+    for prefix in [
+        "what do you know about ",
+        "tell me about ",
+        "what is ",
+        "what are ",
+        "define ",
+        "o que você sabe sobre ",
+        "o que voce sabe sobre ",
+        "fale sobre ",
+        "o que é ",
+        "o que e ",
+        "o que são ",
+        "o que sao ",
+        "defina ",
+    ] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            let surf = strip_leading_article(rest, detect_pt).to_string();
+            if !surf.is_empty() {
+                let target = resolve_query_target(memory, &query_lang, &surf);
+                return Some((
+                    MemoryQueryKind::DefineConcept {
+                        surface: surf,
+                        target,
+                    },
+                    query_lang,
+                ));
+            }
+        }
+    }
+
+    None
+}
+
+fn answer_define_concept(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    surface: &str,
+    target: Option<ConceptId>,
+) -> MemoryQaResult {
+    let is_pt = lang.as_str() == "pt";
+    let Some(raw_cid) = target else {
+        let answer = if is_pt {
+            format!(
+                "ainda não conheço '{surface}' na memória; você pode ensinar dizendo '{surface} é um(a) ...'."
+            )
+        } else {
+            format!(
+                "I do not know '{surface}' in memory yet; you can teach me by saying '{surface} is a ...'."
+            )
+        };
+        return MemoryQaResult {
+            kind: MemoryQueryKind::DefineConcept {
+                surface: surface.to_string(),
+                target: None,
+            },
+            answer,
+            active_concepts: Vec::new(),
+            target_concept: None,
+            grounded: false,
+        };
+    };
+
+    let cid = memory.canonical_id(raw_cid);
+    let lbl = clean_label(&memory.label_for(cid, lang));
+    let mut active_concepts = vec![(cid, 1.0f32)];
+    let chain = memory.hypernym_chain(cid, 3);
+    let mut chain_labels = Vec::new();
+    for (hop_idx, &(tgt, _)) in chain.iter().enumerate() {
+        let weight = if hop_idx == 0 { 0.85 } else { 0.65 };
+        if !active_concepts.iter().any(|(c, _)| *c == tgt) {
+            active_concepts.push((tgt, weight));
+        }
+        chain_labels.push(clean_label(&memory.label_for(tgt, lang)));
+    }
+
+    let node = memory.concept(cid);
+    let is_provisional = node.map(|n| n.provisional).unwrap_or(false);
+    let is_nameless = node.map(|n| n.nameless).unwrap_or(false);
+    let emergent_name = node
+        .and_then(|n| n.emergent_category)
+        .and_then(|ec_id| memory.emergent_category(ec_id))
+        .map(|ec| clean_label(&ec.name));
+    let real_def = node
+        .and_then(|n| n.definition.as_deref())
+        .filter(|d| !is_placeholder_definition(d) && !d.starts_with("is a "));
+    let modalities = memory.concept_modalities(cid);
+
+    let chain_ids: Vec<ConceptId> = chain.iter().map(|(t, _)| *t).collect();
+    let neighbors: Vec<String> = memory
+        .top_neighbors(cid, lang, 6)
+        .into_iter()
+        .filter(|(nid, _, _)| *nid != cid && !chain_ids.contains(nid))
+        .take(3)
+        .map(|(_, l, _)| clean_label(&l))
+        .collect();
+
+    let mut clauses: Vec<String> = Vec::new();
+    if is_nameless && chain_labels.is_empty() && real_def.is_none() {
+        let mod_str = node
+            .and_then(|n| n.origin_modality.as_ref())
+            .map(|m| m.as_str())
+            .unwrap_or("sensory");
+        if is_pt {
+            clauses.push(format!(
+                "{lbl} é um padrão sensorial de {mod_str} ainda sem nome definido"
+            ));
+        } else {
+            clauses.push(format!(
+                "{lbl} is a nameless {mod_str} pattern without a bound word yet"
+            ));
+        }
+    } else if !chain_labels.is_empty() {
+        let chain_text = chain_labels.join(" -> ");
+        if is_pt {
+            clauses.push(format!("{lbl} é um(a) {chain_text}"));
+        } else {
+            clauses.push(format!("{lbl} is a {chain_text}"));
+        }
+    } else if let Some(ref ec_name) = emergent_name {
+        if is_pt {
+            clauses.push(format!("{lbl} pertence à categoria emergente '{ec_name}'"));
+        } else {
+            clauses.push(format!("{lbl} belongs to emergent category '{ec_name}'"));
+        }
+    } else if is_provisional && real_def.is_none() {
+        if is_pt {
+            clauses.push(format!(
+                "'{lbl}' ainda é um conceito provisório sem definição confirmada"
+            ));
+        } else {
+            clauses.push(format!(
+                "'{lbl}' is still a provisional concept without a confirmed definition"
+            ));
+        }
+    } else if let Some(def) = real_def {
+        if is_pt {
+            clauses.push(format!("{lbl}: {def}"));
+        } else {
+            clauses.push(format!("{lbl} is {def}"));
+        }
+    } else if is_pt {
+        clauses.push(format!("{lbl} ({cid}) está na memória associativa"));
+    } else {
+        clauses.push(format!("{lbl} ({cid}) is grounded in associative memory"));
+    }
+
+    if let Some(ref ec_name) = emergent_name {
+        if !chain_labels.is_empty() && !chain_labels.iter().any(|l| l == ec_name) {
+            if is_pt {
+                clauses.push(format!("categoria '{ec_name}'"));
+            } else {
+                clauses.push(format!("category '{ec_name}'"));
+            }
+        }
+    }
+    if let Some(def) = real_def {
+        if !chain_labels.is_empty() || emergent_name.is_some() {
+            clauses.push(def.to_string());
+        }
+    }
+    if modalities.len() > 1
+        || (modalities.len() == 1 && modalities[0] != ModalityId::text())
+    {
+        let mod_list: Vec<&str> = modalities.iter().map(|m| m.as_str()).collect();
+        if is_pt {
+            clauses.push(format!("modalidades: {}", mod_list.join("+")));
+        } else {
+            clauses.push(format!("modalities: {}", mod_list.join("+")));
+        }
+    }
+    if !neighbors.is_empty() {
+        if is_pt {
+            clauses.push(format!("ligado a {}", neighbors.join(", ")));
+        } else {
+            clauses.push(format!("linked to {}", neighbors.join(", ")));
+        }
+    }
+
+    MemoryQaResult {
+        kind: MemoryQueryKind::DefineConcept {
+            surface: surface.to_string(),
+            target: Some(cid),
+        },
+        answer: format!("{}.", clauses.join("; ")),
+        active_concepts,
+        target_concept: Some(cid),
+        grounded: true,
+    }
+}
+
+fn answer_examples_of_category(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    surface: &str,
+    target: Option<ConceptId>,
+) -> MemoryQaResult {
+    let is_pt = lang.as_str() == "pt";
+    let Some(raw_cid) = target else {
+        let answer = if is_pt {
+            format!("ainda não conheço a categoria '{surface}'.")
+        } else {
+            format!("I do not recognize category '{surface}' yet.")
+        };
+        return MemoryQaResult {
+            kind: MemoryQueryKind::ExamplesOfCategory {
+                surface: surface.to_string(),
+                target: None,
+            },
+            answer,
+            active_concepts: Vec::new(),
+            target_concept: None,
+            grounded: false,
+        };
+    };
+
+    let cid = memory.canonical_id(raw_cid);
+    let cat_lbl = clean_label(&memory.label_for(cid, lang));
+    let mut member_ids: Vec<ConceptId> = Vec::new();
+    for rel in memory.incoming_relations_for(cid) {
+        let s = memory.canonical_id(rel.subject);
+        if s != cid && !member_ids.contains(&s) {
+            member_ids.push(s);
+        }
+    }
+    for ec in memory.emergent_categories() {
+        if memory.canonical_id(ec.anchor_concept) == cid {
+            for &m in &ec.members {
+                let cm = memory.canonical_id(m);
+                if cm != cid && !member_ids.contains(&cm) {
+                    member_ids.push(cm);
+                }
+            }
+        }
+    }
+
+    let mut active_concepts = vec![(cid, 1.0f32)];
+    for &mid in member_ids.iter().take(6) {
+        active_concepts.push((mid, 0.80));
+    }
+
+    if member_ids.is_empty() {
+        let answer = if is_pt {
+            format!("ainda não conheço exemplos ligados a '{cat_lbl}'.")
+        } else {
+            format!("I do not have learned examples linked to '{cat_lbl}' yet.")
+        };
+        return MemoryQaResult {
+            kind: MemoryQueryKind::ExamplesOfCategory {
+                surface: surface.to_string(),
+                target: Some(cid),
+            },
+            answer,
+            active_concepts,
+            target_concept: Some(cid),
+            grounded: false,
+        };
+    }
+
+    let names: Vec<String> = member_ids
+        .iter()
+        .take(6)
+        .map(|&m| clean_label(&memory.label_for(m, lang)))
+        .collect();
+    let answer = if is_pt {
+        format!("exemplos de '{cat_lbl}': {}.", names.join(", "))
+    } else {
+        format!("examples of '{cat_lbl}': {}.", names.join(", "))
+    };
+    MemoryQaResult {
+        kind: MemoryQueryKind::ExamplesOfCategory {
+            surface: surface.to_string(),
+            target: Some(cid),
+        },
+        answer,
+        active_concepts,
+        target_concept: Some(cid),
+        grounded: true,
+    }
+}
+
+fn answer_recall_episodic(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    modality_filter: Option<ModalityId>,
+) -> MemoryQaResult {
+    let is_pt = lang.as_str() == "pt";
+    let mut seen: HashSet<ConceptId> = HashSet::new();
+    let mut recalled_items: Vec<(ConceptId, String, u64)> = Vec::new();
+    let mut active_concepts: Vec<(ConceptId, f32)> = Vec::new();
+
+    for ep in memory.episodes().iter().rev() {
+        let matches_modality = match &modality_filter {
+            None => true,
+            Some(req_mod) => {
+                if !ep.modalities.is_empty() {
+                    ep.modalities.contains(req_mod)
+                } else {
+                    ep.active_concepts.iter().any(|&(cid, _)| {
+                        let canon = memory.canonical_id(cid);
+                        memory.concept_modalities(canon).contains(req_mod)
+                    })
+                }
+            }
+        };
+        if !matches_modality {
+            continue;
+        }
+
+        let mut ep_concepts = ep.active_concepts.clone();
+        ep_concepts.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (raw_cid, w) in ep_concepts {
+            let cid = memory.canonical_id(raw_cid);
+            let Some(node) = memory.concept(cid) else {
+                continue;
+            };
+            if matches!(
+                node.canonical_pos,
+                PartOfSpeech::Determiner | PartOfSpeech::Conjunction | PartOfSpeech::Pronoun
+            ) && node.category == SemanticCategory::Abstract
+            {
+                continue;
+            }
+            if seen.insert(cid) {
+                let lbl = clean_label(&memory.label_for(cid, lang));
+                recalled_items.push((cid, lbl, ep.origin_epoch));
+                active_concepts.push((cid, w.clamp(0.55, 1.0)));
+                if recalled_items.len() >= 5 {
+                    break;
+                }
+            }
+        }
+        if recalled_items.len() >= 5 {
+            break;
+        }
+    }
+
+    if recalled_items.is_empty() {
+        let answer = match modality_filter.as_ref().map(|m| m.as_str()) {
+            Some("vision") => {
+                if is_pt {
+                    "ainda não me lembro de ter visto estímulos visuais.".to_string()
+                } else {
+                    "I do not recall seeing any visual stimuli yet.".to_string()
+                }
+            }
+            Some("audio") => {
+                if is_pt {
+                    "ainda não me lembro de ter ouvido sons recentes.".to_string()
+                } else {
+                    "I do not recall hearing any sounds yet.".to_string()
+                }
+            }
+            _ => {
+                if is_pt {
+                    "ainda não há episódios armazenados na memória recente.".to_string()
+                } else {
+                    "I do not have stored episodes in recent memory yet.".to_string()
+                }
+            }
+        };
+        return MemoryQaResult {
+            kind: MemoryQueryKind::RecallEpisodic { modality_filter },
+            answer,
+            active_concepts: Vec::new(),
+            target_concept: None,
+            grounded: false,
+        };
+    }
+
+    let formatted: Vec<String> = recalled_items
+        .iter()
+        .map(|(_, lbl, ep)| {
+            if is_pt {
+                format!("{lbl} (época {ep})")
+            } else {
+                format!("{lbl} (epoch {ep})")
+            }
+        })
+        .collect();
+    let target_concept = recalled_items.first().map(|(cid, _, _)| *cid);
+    let answer = match modality_filter.as_ref().map(|m| m.as_str()) {
+        Some("vision") => {
+            if is_pt {
+                format!("vi recentemente: {}.", formatted.join(", "))
+            } else {
+                format!("earlier I saw: {}.", formatted.join(", "))
+            }
+        }
+        Some("audio") => {
+            if is_pt {
+                format!("ouvi recentemente: {}.", formatted.join(", "))
+            } else {
+                format!("earlier I heard: {}.", formatted.join(", "))
+            }
+        }
+        _ => {
+            if is_pt {
+                format!("lembro-me recentemente de: {}.", formatted.join(", "))
+            } else {
+                format!("I remember experiencing: {}.", formatted.join(", "))
+            }
+        }
+    };
+
+    MemoryQaResult {
+        kind: MemoryQueryKind::RecallEpisodic { modality_filter },
+        answer,
+        active_concepts,
+        target_concept,
+        grounded: true,
+    }
+}
+
+/// Attempts to answer `text` (in `lang`) directly against [`AssociativeMemory`]'s
+/// relational graph (`ConceptRelation`) and episodic Modern Hopfield buffer (`EpisodicTrace`).
+pub fn try_answer_memory_query(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    text: &str,
+) -> Option<MemoryQaResult> {
+    let (kind, query_lang) = parse_memory_query(memory, lang, text)?;
+    let res = match &kind {
+        MemoryQueryKind::DefineConcept { surface, target } => {
+            answer_define_concept(memory, &query_lang, surface, *target)
+        }
+        MemoryQueryKind::ExamplesOfCategory { surface, target } => {
+            answer_examples_of_category(memory, &query_lang, surface, *target)
+        }
+        MemoryQueryKind::RecallEpisodic { modality_filter } => {
+            answer_recall_episodic(memory, &query_lang, modality_filter.clone())
+        }
+    };
+    Some(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noema_core::{SemanticRelationKind, deterministic_unit_vec, stable_hash};
+    use noema_memory::{SleepConfig, seed_english_lexicon};
+
+    #[test]
+    fn relational_qa_walks_multi_hop_in_en_and_pt_without_hallucinating_unknown() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let pt = LanguageTag::pt();
+
+        let towards = mem.resolve_lexeme(&en, "towards")[0].0;
+        let dir = mem
+            .induce_anchor_noun("direction", en.clone(), &deterministic_unit_vec(7, 32), 1)
+            .expect("induce direction");
+        let orient = mem
+            .induce_anchor_noun("orientation", en.clone(), &deterministic_unit_vec(8, 32), 1)
+            .expect("induce orientation");
+        mem.learn_definitional_relation(towards, SemanticRelationKind::Hypernym, dir, 0.5, 2);
+        mem.learn_definitional_relation(dir, SemanticRelationKind::Hypernym, orient, 0.5, 3);
+
+        let en_res = try_answer_memory_query(&mem, &en, "what is towards?")
+            .expect("parsed EN relational query");
+        assert!(en_res.grounded);
+        assert!(
+            en_res.answer.contains("direction") && en_res.answer.contains("orientation"),
+            "expected multi-hop chain in EN answer, got: {}",
+            en_res.answer
+        );
+
+        let pt_res = try_answer_memory_query(&mem, &pt, "o que é towards?")
+            .expect("parsed PT relational query");
+        assert!(pt_res.grounded);
+        assert!(
+            pt_res.answer.contains("direction") && pt_res.answer.contains("orientation"),
+            "expected multi-hop chain in PT answer, got: {}",
+            pt_res.answer
+        );
+
+        let ex_res = try_answer_memory_query(&mem, &en, "examples of direction")
+            .expect("parsed ExamplesOfCategory query");
+        assert!(ex_res.grounded);
+        assert!(
+            ex_res.answer.contains("towards"),
+            "expected 'towards' listed as example of direction: {}",
+            ex_res.answer
+        );
+
+        let unk = try_answer_memory_query(&mem, &en, "what is blargle?")
+            .expect("parsed unknown query");
+        assert!(!unk.grounded);
+    }
+
+    #[test]
+    fn episodic_qa_reflects_nameless_percept_then_updates_automatically_after_unification() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let pt = LanguageTag::pt();
+        let beach_id = mem.lookup_lexeme(&en, "beach").unwrap()[0].0;
+        mem.bind_lexeme_hebbian("praia", pt.clone(), beach_id, 0.95);
+
+        let vis_obs = deterministic_unit_vec(stable_hash(b"qa:unseen_shore"), 32);
+        let (c_vis, _, induced) = mem
+            .match_or_induce_perceptual_concept(ModalityId::vision(), &vis_obs, 0.60, &[], 4)
+            .expect("induce nameless vision");
+        assert!(induced);
+
+        mem.store_episodic_trace_with_modalities(
+            vis_obs.clone(),
+            vec![(c_vis, 1.0)],
+            0.85,
+            4,
+            vec![ModalityId::vision()],
+        );
+
+        let before = try_answer_memory_query(&mem, &en, "what did you see earlier?")
+            .expect("parsed vision episodic query");
+        assert!(before.grounded);
+        assert!(
+            before.answer.contains("vision:"),
+            "expected nameless tag before sleep unification, got: {}",
+            before.answer
+        );
+
+        // Unify during sleep: historical episode lookup automatically resolves canonical `beach`/`praia`.
+        mem.record_explicit_identity(c_vis, beach_id, 5);
+        let sleep_report = mem.consolidate_sleep_at_cycle(&SleepConfig::default(), &[], 1);
+        assert_eq!(sleep_report.unified_concepts.len(), 1);
+
+        let after_en = try_answer_memory_query(&mem, &en, "what did you see earlier?")
+            .expect("parsed post-sleep EN query");
+        assert!(
+            after_en.answer.contains("beach"),
+            "expected unified 'beach' in EN answer: {}",
+            after_en.answer
+        );
+
+        let after_pt = try_answer_memory_query(&mem, &pt, "o que você viu?")
+            .expect("parsed post-sleep PT query");
+        assert!(
+            after_pt.answer.contains("praia"),
+            "expected unified 'praia' in PT answer: {}",
+            after_pt.answer
+        );
+    }
+}

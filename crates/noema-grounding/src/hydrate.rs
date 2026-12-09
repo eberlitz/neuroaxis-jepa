@@ -2,11 +2,20 @@
 //! WordNet relations, irregular morphology tables, and functional grammar words.
 
 use std::collections::{HashSet, VecDeque};
+use std::fs;
+use std::path::Path;
+use std::time::UNIX_EPOCH;
 
 use burn::prelude::*;
-use noema_core::{ConceptId, LanguageTag, PartOfSpeech, SemanticCategory, blend_unit_vecs};
-use noema_ingest::{Cifar100Split, WordNetCorpus, WordNetSynset};
+use noema_core::{
+    ConceptId, DEFAULT_CONCEPT_DIM, LanguageTag, PartOfSpeech, SemanticCategory, blend_unit_vecs,
+};
+use noema_ingest::{
+    Cifar100Dataset, Cifar100Split, WordNetCorpus, WordNetSynset, align_cifar100_to_wordnet,
+    ensure_datasets,
+};
 use noema_memory::AssociativeMemory;
+use serde::{Deserialize, Serialize};
 
 use crate::GroundingError;
 use crate::eval::encode_concepts_matrix;
@@ -112,6 +121,30 @@ pub fn compute_visual_prototypes(
     Ok(protos)
 }
 
+/// Default WordNet concept capacity hydrated for interactive `noema chat` / Inspector sessions.
+pub const DEFAULT_INTERACTIVE_CONCEPTS: usize = 30_000;
+
+const LEXICON_CACHE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct LexiconCacheMeta {
+    schema_version: u32,
+    max_concepts: usize,
+    dim: usize,
+    ckpt_size: u64,
+    ckpt_mtime_secs: u64,
+}
+
+fn preferred_display_lemma(lemmas: &[String]) -> Option<&str> {
+    let first = lemmas.first()?;
+    if first.contains('_') {
+        if let Some(single) = lemmas.iter().find(|l| !l.contains('_') && l.len() >= 2) {
+            return Some(single.as_str());
+        }
+    }
+    Some(first.as_str())
+}
+
 /// Hydrates a fresh [`AssociativeMemory`] (`dim = model.dim()`) from the trained
 /// [`ConceptualGroundingModel`], WordNet [`SelectedLexicon`], and CIFAR-100 prototypes.
 pub fn hydrate_grounded_memory(
@@ -158,28 +191,42 @@ pub fn hydrate_grounded_memory(
         )?;
         lex_to_cid.push(cid);
 
-        for lemma in &syn.lemmas {
-            let is_primary = mem.lookup_lexeme(&en, lemma).is_none();
-            let base_conf: f32 = if cifar_lookup[lex_idx].is_some() {
-                0.96
-            } else if is_primary {
-                0.90
+        if let Some(primary_display) = preferred_display_lemma(&syn.lemmas) {
+            mem.set_canonical_label(cid, en.clone(), primary_display);
+        }
+
+        for (lemma_idx, lemma) in syn.lemmas.iter().enumerate() {
+            let is_primary = mem
+                .lookup_lexeme(&en, lemma)
+                .map(|hits| hits.iter().all(|&(_, w)| w < 0.90))
+                .unwrap_or(true);
+            let base_conf: f32 = if lemma_idx == 0 {
+                let head_conf: f32 = if cifar_lookup[lex_idx].is_some() {
+                    0.96
+                } else if is_primary {
+                    0.92
+                } else {
+                    0.86
+                };
+                if syn.pos == PartOfSpeech::MotionVerb
+                    && matches!(
+                        lemma.as_str(),
+                        "enter" | "walk" | "go" | "run" | "arrive" | "travel"
+                    )
+                {
+                    head_conf.max(0.93)
+                } else {
+                    head_conf
+                }
+            } else if lemma.contains('_') {
+                0.72
             } else {
-                0.76
-            };
-            let base_conf = if syn.pos == PartOfSpeech::MotionVerb
-                && matches!(
-                    lemma.as_str(),
-                    "enter" | "walk" | "go" | "run" | "arrive" | "travel"
-                ) {
-                base_conf.max(0.93)
-            } else {
-                base_conf
+                0.78
             };
             mem.bind_lexeme_hebbian(lemma, en.clone(), cid, base_conf);
             if lemma.contains('_') {
                 let spaced = lemma.replace('_', " ");
-                mem.bind_lexeme_hebbian(&spaced, en.clone(), cid, (base_conf - 0.04).max(0.5));
+                mem.bind_lexeme_hebbian(&spaced, en.clone(), cid, (base_conf - 0.04).max(0.50));
             }
             if lemma == "refrigerator" || lemma == "electric_refrigerator" {
                 mem.bind_lexeme_hebbian("fridge", en.clone(), cid, 0.85);
@@ -336,6 +383,79 @@ pub fn hydrate_grounded_memory(
     Ok(mem)
 }
 
+fn checkpoint_fingerprint(ckpt_path: &Path) -> Result<(u64, u64), GroundingError> {
+    let meta = fs::metadata(ckpt_path).map_err(|e| {
+        GroundingError::Store(format!(
+            "failed reading metadata for '{}': {e}",
+            ckpt_path.display()
+        ))
+    })?;
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Ok((meta.len(), mtime_secs))
+}
+
+/// Loads a cached hydrated [`AssociativeMemory`] for `(max_concepts, 256d)` from `cache_dir`
+/// when its checkpoint fingerprint matches, or hydrates from WordNet + CIFAR-100 + `ckpt_path`
+/// and writes the fast CBOR v4 cache atomically for `< 3s` subsequent startups.
+///
+/// Returns `(memory, cache_hit)`.
+pub fn load_or_hydrate_cached_memory(
+    cache_dir: &Path,
+    ckpt_path: &Path,
+    max_concepts: usize,
+    device: &Device,
+) -> Result<(AssociativeMemory, bool), GroundingError> {
+    let dim = DEFAULT_CONCEPT_DIM;
+    let (ckpt_size, ckpt_mtime_secs) = checkpoint_fingerprint(ckpt_path)?;
+    let expected_meta = LexiconCacheMeta {
+        schema_version: LEXICON_CACHE_SCHEMA_VERSION,
+        max_concepts,
+        dim,
+        ckpt_size,
+        ckpt_mtime_secs,
+    };
+
+    let cbor_path = cache_dir.join(format!("hydrated_memory_{max_concepts}_{dim}d_v1.cbor"));
+    let meta_path = cache_dir.join(format!("hydrated_memory_{max_concepts}_{dim}d_v1.meta.json"));
+
+    if cbor_path.is_file() && meta_path.is_file() {
+        if let Ok(meta_bytes) = fs::read(&meta_path) {
+            if let Ok(disk_meta) = serde_json::from_slice::<LexiconCacheMeta>(&meta_bytes) {
+                if disk_meta == expected_meta {
+                    if let Ok(mem) = AssociativeMemory::load_cbor(&cbor_path) {
+                        return Ok((mem, true));
+                    }
+                }
+            }
+        }
+    }
+
+    let infer_device = device.clone().without_autodiff();
+    let paths = ensure_datasets(cache_dir)?;
+    let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)?;
+    let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)?;
+    let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)?;
+    let lexicon = SelectedLexicon::build(&wn, &cifar_keys, max_concepts);
+    let grounding_model = ConceptualGroundingModel::new(dim, &infer_device).load_checkpoint(ckpt_path)?;
+    let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)?;
+
+    if fs::create_dir_all(cache_dir).is_ok() && mem.save_cbor(&cbor_path).is_ok() {
+        if let Ok(meta_json) = serde_json::to_vec(&expected_meta) {
+            let tmp_meta = meta_path.with_extension("json.part");
+            if fs::write(&tmp_meta, meta_json).is_ok() {
+                let _ = fs::rename(&tmp_meta, &meta_path);
+            }
+        }
+    }
+
+    Ok((mem, false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,5 +481,54 @@ mod tests {
         assert_eq!(refine_hydrated_category(&wn, beach), SemanticCategory::Location);
         assert_eq!(refine_hydrated_category(&wn, kitchen), SemanticCategory::Location);
         assert_eq!(refine_hydrated_category(&wn, cup), SemanticCategory::PhysicalObject);
+    }
+
+    #[test]
+    fn canonical_display_prefers_headwords_over_secondary_synonyms() {
+        let noun_data = "\
+            01133281 04 n 02 management 0 direction 0 000 | the act of managing something\n\
+            13827426 24 n 01 direction 0 000 | spatial course along which something points\n";
+        let verb_data = "\
+            01346003 35 v 02 open 0 open_up 0 000 | cause to open or to become open\n\
+            01904930 38 v 02 walk 0 take_the_air 0 000 | use one's feet to advance\n\
+            01920000 38 v 02 take_the_air 0 walk 0 000 | take a brief stroll outside\n";
+
+        let wn = WordNetCorpus::from_data_chunks(&[(noun_data, 'n'), (verb_data, 'v')])
+            .expect("parse synthetic WN chunk");
+        let lexicon = SelectedLexicon::build(&wn, &[], 32);
+        let device = Device::flex();
+        let model = ConceptualGroundingModel::new(64, &device);
+        let empty_split = Cifar100Split {
+            num_images: 0,
+            coarse_labels: Vec::new(),
+            fine_labels: Vec::new(),
+            pixels_chw: Vec::new(),
+        };
+
+        let mem = hydrate_grounded_memory(&model, &wn, &lexicon, &empty_split, &device)
+            .expect("hydrate synthetic memory");
+        let en = LanguageTag::en();
+
+        let dir_hits = mem.resolve_lexeme_with_hint(&en, "direction", Some(PartOfSpeech::Noun));
+        let top_dir = dir_hits.first().expect("direction resolves").0;
+        assert_eq!(mem.label_for(top_dir, &en), "direction");
+        assert_eq!(
+            mem.concept(top_dir).and_then(|c| c.synset_key.as_deref()),
+            Some("n:13827426")
+        );
+
+        let open_id = mem
+            .resolve_lexeme_with_hint(&en, "open", Some(PartOfSpeech::Verb))
+            .first()
+            .expect("open resolves")
+            .0;
+        assert_eq!(mem.label_for(open_id, &en), "open");
+
+        let walk_id = mem
+            .resolve_lexeme_with_hint(&en, "walk", Some(PartOfSpeech::MotionVerb))
+            .first()
+            .expect("walk resolves")
+            .0;
+        assert_eq!(mem.label_for(walk_id, &en), "walk");
     }
 }

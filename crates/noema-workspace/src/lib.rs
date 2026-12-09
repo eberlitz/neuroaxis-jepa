@@ -13,10 +13,12 @@ pub mod perceptual;
 pub mod perceptual_adapter;
 pub mod plasticity;
 pub mod policy;
+pub mod qa;
 pub mod rim;
 pub mod runtime;
 pub mod session;
 pub mod specialists;
+pub mod speech_decoder;
 pub mod vram_memory;
 pub mod world_model;
 
@@ -60,6 +62,14 @@ pub use policy::{
     ActiveInferencePolicy, NUM_POLICY_ACTIONS, POLICY_CUE_DIM, PolicyConfig, PolicyCueFeatures,
     PolicyEpochReport, PolicyEpisodeSample, PolicyTrainConfig, build_policy_training_dataset,
     evaluate_active_inference_policy, ranked_policy_probs, train_active_inference_policy,
+};
+pub use qa::{MemoryQaResult, MemoryQueryKind, parse_memory_query, try_answer_memory_query};
+pub use speech_decoder::{
+    DecodedSpeechPlan, DiscourseIntent, HostSpeechDecoderCache, NUM_CLAUSE_SLOTS,
+    NUM_DISCOURSE_INTENTS, NUM_STYLE_VARIANTS, SPEECH_CUE_DIM, SpeechCueFeatures,
+    SpeechDecoderConfig, SpeechDecoderModule, SpeechEpochReport, SpeechEvalReport, SpeechSample,
+    SpeechTrainConfig, build_speech_training_dataset, compose_curiosity_question,
+    decode_thought_to_speech, evaluate_speech_decoder, extract_speech_cues, train_speech_decoder,
 };
 pub use runtime::{CognitiveRuntime, RuntimeCommand, RuntimeConfig, RuntimeHandle, RuntimeLoopStats};
 pub use rim::{
