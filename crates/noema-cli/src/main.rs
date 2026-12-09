@@ -22,17 +22,19 @@ use noema_grounding::{
 use noema_ingest::{Cifar100Dataset, Cifar100Split, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
 use noema_memory::seed_english_lexicon;
 use noema_workspace::{
-    ActiveInferencePolicy, AudioInputPipeline, CognitiveEngine, CognitiveRuntime, InputPipeline,
-    LanguageOutputPipeline, MotorActuatorOutputPipeline, NUM_SPECIALISTS, NeurogenesisConfig,
-    PolicyConfig, PolicyTrainConfig, RimConfig, RimSpecialistBank, RimTrainConfig, RuntimeConfig,
-    SensorInputPipeline, SleepPlasticityConfig, SyntacticFrameLearner, TextInputPipeline,
-    VicRegJepaConfig, VisionInputPipeline, WorkspaceConfig, WorkspaceModel, WorldEpisode,
-    build_narrative_episodes, build_policy_training_dataset, build_rim_training_episodes,
-    capture_english_baseline, evaluate_active_inference_policy, evaluate_bilingual_transfer,
-    evaluate_persistence_probe, evaluate_world_model, evaluate_zero_shot_generalization,
-    load_live_session, load_session_neural_state_into_engine, run_portuguese_curriculum,
-    save_live_session, train_active_inference_policy, train_jepa_bptt, train_jepa_steps,
-    train_rim_specialists, zero_shot_unseen_test_frames,
+    ActiveInferencePolicy, AudioInputPipeline, AudioSpectrogramPipeline, CognitiveEngine,
+    CognitiveRuntime, InputPipeline, LanguageOutputPipeline, MotorActuatorOutputPipeline,
+    NUM_SPECIALISTS, NeurogenesisConfig, PolicyConfig, PolicyTrainConfig, RgbImageFrame,
+    RimConfig, RimSpecialistBank, RimTrainConfig, RuntimeConfig, SensorInputPipeline,
+    SensorRawInput, SensorTelemetryPipeline, SleepPlasticityConfig, SyntacticFrameLearner,
+    TextInputPipeline, VicRegJepaConfig, VisionFileOrFramePipeline, VisionInputPipeline,
+    WorkspaceConfig, WorkspaceModel, WorldEpisode, build_narrative_episodes,
+    build_policy_training_dataset, build_rim_training_episodes, capture_english_baseline,
+    evaluate_active_inference_policy, evaluate_bilingual_transfer, evaluate_persistence_probe,
+    evaluate_world_model, evaluate_zero_shot_generalization, load_live_session,
+    load_session_neural_state_into_engine, run_portuguese_curriculum, save_live_session,
+    train_active_inference_policy, train_jepa_bptt, train_jepa_steps, train_rim_specialists,
+    write_wav_pcm16, zero_shot_unseen_test_frames,
 };
 
 fn main() -> ExitCode {
@@ -52,6 +54,7 @@ fn main() -> ExitCode {
         "neurogenesis-demo" => run_neurogenesis_demo(),
         "plasticity-demo" => run_plasticity_demo(),
         "modality-demo" => run_modality_demo(),
+        "perceptual-demo" => run_perceptual_demo(),
         "stream-demo" => run_stream_demo(&args[2..]),
         "bench-vram" => run_bench_vram(&args[2..]),
         "help" | "--help" | "-h" => {
@@ -86,6 +89,7 @@ fn print_usage() {
     println!("  noema neurogenesis-demo                        Run sleep RIM specialist neurogenesis & pruning showcase");
     println!("  noema plasticity-demo                          Run lifelong sleep JEPA+policy mixed-replay consolidation demo");
     println!("  noema modality-demo                            Run per-modality pipelines, nameless concepts & sleep unification demo");
+    println!("  noema perceptual-demo                          Run HD image/WAV/telemetry pipelines & GPU sleep adapter plasticity");
     println!("  noema stream-demo [--hz F]                     Run endless background loop w/ decoupled Language, Motor & EEG outputs");
     println!("  noema bench-vram [--concepts N] [--epochs E]   Benchmark 100k+ VRAM concepts & sleep loop");
 }
@@ -1024,6 +1028,18 @@ fn print_telemetry(t: &EpochTelemetry) {
             } => {
                 println!(
                     "           action=ConsolidateNeuralWeights(jepa_win={jepa_windows}: {jepa_loss_before:.3}->{jepa_loss_after:.3}, policy_n={policy_samples} [fb={explicit_feedback_count}]: {policy_loss_before:.3}->{policy_loss_after:.3})"
+                );
+            }
+            CognitiveAction::ConsolidatePerceptualAdapter {
+                modality,
+                samples,
+                loss_before,
+                loss_after,
+                anchor_retention,
+            } => {
+                println!(
+                    "           action=ConsolidatePerceptualAdapter(mod={modality}, n={samples}: loss {loss_before:.3}->{loss_after:.3}, retention={:.1}%)",
+                    anchor_retention * 100.0
                 );
             }
             CognitiveAction::StoreEpisode {
@@ -2910,6 +2926,536 @@ fn run_modality_demo() -> Result<(), String> {
     Ok(())
 }
 
+fn demo_coastal_scene(w: u32, h: u32, shift_x: i32, brightness: f32, noise_amp: f32) -> RgbImageFrame {
+    let mut rgb = vec![0u8; (w * h * 3) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let fy = (y as f32) / (h as f32);
+            let fx = (((x as i32 + shift_x).rem_euclid(w as i32)) as f32) / (w as f32);
+            let (mut r, mut g, mut b) = if fy < 0.42 {
+                (90.0, 175.0, 245.0)
+            } else if fy < 0.68 {
+                let wave = 18.0 * (fx * std::f32::consts::TAU * 4.0).sin();
+                (25.0 + wave, 115.0 + wave, 200.0)
+            } else {
+                (230.0, 202.0, 145.0)
+            };
+            if ((fx - 0.72).powi(2) + (fy - 0.22).powi(2)).sqrt() < 0.09 {
+                r = 250.0;
+                g = 225.0;
+                b = 90.0;
+            }
+            let jitter = ((((x * 73 + y * 139) % 19) as f32) - 9.0) * noise_amp;
+            let idx = ((y * w + x) * 3) as usize;
+            rgb[idx] = (r * brightness + jitter).clamp(0.0, 255.0) as u8;
+            rgb[idx + 1] = (g * brightness + jitter).clamp(0.0, 255.0) as u8;
+            rgb[idx + 2] = (b * brightness + jitter).clamp(0.0, 255.0) as u8;
+        }
+    }
+    RgbImageFrame::new(w, h, rgb).unwrap_or_else(|_| RgbImageFrame {
+        width: w,
+        height: h,
+        rgb: vec![0; (w * h * 3) as usize],
+    })
+}
+
+fn demo_terracotta_amphora(w: u32, h: u32, shift_x: i32, brightness: f32) -> RgbImageFrame {
+    let mut rgb = vec![0u8; (w * h * 3) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let fx = (((x as i32 + shift_x).rem_euclid(w as i32)) as f32) / (w as f32) - 0.5;
+            let fy = (y as f32) / (h as f32) - 0.5;
+            let rad = (fx * fx * 4.2 + fy * fy * 1.4).sqrt();
+            let (r, g, b) = if rad < 0.33 {
+                (215.0 - fy * 55.0, 92.0, 48.0)
+            } else {
+                (24.0, 24.0, 30.0)
+            };
+            let idx = ((y * w + x) * 3) as usize;
+            rgb[idx] = (r * brightness).clamp(0.0, 255.0) as u8;
+            rgb[idx + 1] = (g * brightness).clamp(0.0, 255.0) as u8;
+            rgb[idx + 2] = (b * brightness).clamp(0.0, 255.0) as u8;
+        }
+    }
+    RgbImageFrame::new(w, h, rgb).unwrap_or_else(|_| RgbImageFrame {
+        width: w,
+        height: h,
+        rgb: vec![0; (w * h * 3) as usize],
+    })
+}
+
+fn demo_emerald_fern(w: u32, h: u32, shift_x: i32, brightness: f32) -> RgbImageFrame {
+    let mut rgb = vec![0u8; (w * h * 3) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let fx = (((x as i32 + shift_x).rem_euclid(w as i32)) as f32) / (w as f32);
+            let fy = (y as f32) / (h as f32);
+            let frond = ((fy * std::f32::consts::TAU * 6.0).sin() * 0.14 + 0.5 - fx).abs() < 0.08
+                || ((fy * std::f32::consts::TAU * 10.0 + fx * 12.0).sin() > 0.55);
+            let (r, g, b) = if frond {
+                (45.0, 205.0, 80.0)
+            } else {
+                (18.0, 42.0, 22.0)
+            };
+            let idx = ((y * w + x) * 3) as usize;
+            rgb[idx] = (r * brightness).clamp(0.0, 255.0) as u8;
+            rgb[idx + 1] = (g * brightness).clamp(0.0, 255.0) as u8;
+            rgb[idx + 2] = (b * brightness).clamp(0.0, 255.0) as u8;
+        }
+    }
+    RgbImageFrame::new(w, h, rgb).unwrap_or_else(|_| RgbImageFrame {
+        width: w,
+        height: h,
+        rgb: vec![0; (w * h * 3) as usize],
+    })
+}
+
+fn demo_cobalt_grid(w: u32, h: u32, shift_x: i32, brightness: f32) -> RgbImageFrame {
+    let mut rgb = vec![0u8; (w * h * 3) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let sx = (x as i32 + shift_x).rem_euclid(w as i32) as u32;
+            let on_line = (sx % 24) < 5 || (y % 24) < 5;
+            let (r, g, b) = if on_line {
+                (215.0, 228.0, 255.0)
+            } else {
+                (22.0, 46.0, 130.0)
+            };
+            let idx = ((y * w + x) * 3) as usize;
+            rgb[idx] = (r * brightness).clamp(0.0, 255.0) as u8;
+            rgb[idx + 1] = (g * brightness).clamp(0.0, 255.0) as u8;
+            rgb[idx + 2] = (b * brightness).clamp(0.0, 255.0) as u8;
+        }
+    }
+    RgbImageFrame::new(w, h, rgb).unwrap_or_else(|_| RgbImageFrame {
+        width: w,
+        height: h,
+        rgb: vec![0; (w * h * 3) as usize],
+    })
+}
+
+fn run_perceptual_demo() -> Result<(), String> {
+    let (mut engine, gpu_device) = build_grounded_256d_engine(noema_memory::SleepConfig {
+        idle_trigger_streak: 8,
+        sleep_interval_ticks: 16,
+        ..Default::default()
+    })?;
+    let ws_cfg = engine.workspace_config().clone();
+    let infer_device = gpu_device.clone().without_autodiff();
+    let en = LanguageTag::en();
+
+    let c_beach = engine
+        .memory()
+        .resolve_lexeme(&en, "beach")
+        .first()
+        .map(|&(cid, _)| cid)
+        .ok_or_else(|| "could not locate WordNet concept for 'beach'".to_string())?;
+
+    let demo_dir =
+        std::env::temp_dir().join(format!("noema_perceptual_demo_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&demo_dir);
+    fs::create_dir_all(&demo_dir).map_err(|e| format!("failed creating temp demo dir: {e}"))?;
+
+    let res = run_perceptual_demo_inner(&mut engine, &gpu_device, &infer_device, &ws_cfg, c_beach, &demo_dir);
+    let _ = fs::remove_dir_all(&demo_dir);
+    res
+}
+
+fn run_perceptual_demo_inner(
+    engine: &mut CognitiveEngine,
+    gpu_device: &Device,
+    infer_device: &Device,
+    ws_cfg: &WorkspaceConfig,
+    c_beach: ConceptId,
+    demo_dir: &Path,
+) -> Result<(), String> {
+    let vis_pipe = VisionFileOrFramePipeline::new();
+    let aud_pipe = AudioSpectrogramPipeline::new();
+    let sen_pipe = SensorTelemetryPipeline::motor();
+
+    println!("\n=== Act 1: HD 320x240 .png Visual Induction & Multi-View Invariance (Zero Retrain) ===");
+    let view1_frames = [
+        ("beach", demo_coastal_scene(320, 240, 0, 1.0, 0.0)),
+        ("amphora", demo_terracotta_amphora(320, 240, 0, 1.0)),
+        ("fern", demo_emerald_fern(320, 240, 0, 1.0)),
+        ("grid", demo_cobalt_grid(320, 240, 0, 1.0)),
+    ];
+    let view2_frames = [
+        ("beach_v2", demo_coastal_scene(320, 240, 12, 0.87, 5.0)),
+        ("amphora_v2", demo_terracotta_amphora(320, 240, 10, 1.12)),
+        ("fern_v2", demo_emerald_fern(320, 240, 8, 0.86)),
+        ("grid_v2", demo_cobalt_grid(320, 240, 6, 1.10)),
+    ];
+
+    let mut vis_ids: Vec<ConceptId> = Vec::with_capacity(4);
+    let mut vis_v1_paths: Vec<PathBuf> = Vec::with_capacity(4);
+    let mut vis_match_hits = 0usize;
+
+    for (idx, (name, frame)) in view1_frames.iter().enumerate() {
+        let p1 = demo_dir.join(format!("vis_{name}.png"));
+        frame
+            .save_png(&p1)
+            .map_err(|e| format!("failed saving PNG '{}': {e}", p1.display()))?;
+        let sensory = vis_pipe
+            .encode_file(&p1, DEFAULT_CONCEPT_DIM)
+            .map_err(|e| format!("vision file encode failed: {e}"))?;
+        let t = engine
+            .step(SensoryInput::PerceptualFrame(sensory))
+            .map_err(|e| format!("vision view1 step failed: {e}"))?;
+        let cid = t
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                CognitiveAction::InducePerceptualConcept { assigned_id, .. } => Some(*assigned_id),
+                _ => None,
+            })
+            .ok_or_else(|| format!("expected nameless induction for HD scene '{name}'"))?;
+        if cid == c_beach || vis_ids.contains(&cid) {
+            return Err(format!("HD scene '{name}' collided with existing concept {cid}"));
+        }
+        println!(
+            "  Induced {cid} for 320x240 PNG '{}' (nameless={})",
+            p1.file_name().and_then(|s| s.to_str()).unwrap_or(name),
+            engine.memory().is_nameless(cid)
+        );
+        vis_ids.push(cid);
+        vis_v1_paths.push(p1);
+
+        let (v2_name, v2_frame) = &view2_frames[idx];
+        let p2 = demo_dir.join(format!("vis_{v2_name}.png"));
+        v2_frame
+            .save_png(&p2)
+            .map_err(|e| format!("failed saving PNG '{}': {e}", p2.display()))?;
+        let s2 = vis_pipe
+            .encode_file(&p2, DEFAULT_CONCEPT_DIM)
+            .map_err(|e| format!("vision file v2 encode failed: {e}"))?;
+        let t2 = engine
+            .step(SensoryInput::PerceptualFrame(s2))
+            .map_err(|e| format!("vision view2 step failed: {e}"))?;
+        let re_induced = t2
+            .actions
+            .iter()
+            .any(|a| matches!(a, CognitiveAction::InducePerceptualConcept { .. }));
+        let hit = t2.active_concepts.first().map(|(c, _, _)| *c) == Some(cid);
+        if !re_induced && hit {
+            vis_match_hits += 1;
+        }
+    }
+    println!("HD .png view-invariance matches: {vis_match_hits}/4");
+    if vis_match_hits != 4 {
+        return Err(format!("expected 4/4 HD vision invariance hits, got {vis_match_hits}/4"));
+    }
+
+    println!("\n=== Act 2: Real .wav Spectrograms & 4-Channel Motor/IMU Telemetry ===");
+    let sr = 8000u32;
+    let n_samp = 4800usize;
+    let make_surf = |gain: f32, phase: f32, hiss: f32| -> Vec<f32> {
+        (0..n_samp)
+            .map(|i| {
+                let t = (i as f32) / (sr as f32);
+                let env = 0.55 + 0.42 * (std::f32::consts::TAU * 1.4 * t + phase).sin();
+                let band = 0.45 * (std::f32::consts::TAU * 680.0 * t + phase).sin()
+                    + 0.35 * (std::f32::consts::TAU * 1240.0 * t).sin()
+                    + 0.28 * (std::f32::consts::TAU * 1860.0 * t).sin();
+                let n = ((((i * 97 + 13) % 29) as f32) - 14.0) / 14.0 * hiss;
+                gain * (env * band + n)
+            })
+            .collect()
+    };
+    let make_chirp = |gain: f32, phase: f32| -> Vec<f32> {
+        (0..n_samp)
+            .map(|i| {
+                let t = (i as f32) / (sr as f32);
+                let f = 720.0 + 1350.0 * t;
+                gain * (0.7 * (std::f32::consts::TAU * f * t + phase).sin()
+                    + 0.25 * (std::f32::consts::TAU * 2.0 * f * t).sin())
+            })
+            .collect()
+    };
+    let make_pulse = |gain: f32, phase: f32| -> Vec<f32> {
+        (0..n_samp)
+            .map(|i| {
+                let t = (i as f32) / (sr as f32);
+                gain * (0.65 * (std::f32::consts::TAU * 115.0 * t + phase).sin()
+                    + 0.38 * (std::f32::consts::TAU * 172.0 * t).sin()
+                    + 0.25 * (std::f32::consts::TAU * 230.0 * t).sin())
+            })
+            .collect()
+    };
+
+    let audio_clips = [
+        ("ocean_surf", make_surf(0.55, 0.0, 0.04), make_surf(0.35, 0.35, 0.06)),
+        ("harmonic_chirp", make_chirp(0.45, 0.0), make_chirp(0.75, 0.4)),
+        ("engine_pulse", make_pulse(0.50, 0.0), make_pulse(0.36, 0.45)),
+    ];
+    let mut aud_ids: Vec<ConceptId> = Vec::with_capacity(3);
+    let mut aud_match_hits = 0usize;
+    let mut surf_v1_path = PathBuf::new();
+
+    for (idx, (name, w1, w2)) in audio_clips.iter().enumerate() {
+        let p1 = demo_dir.join(format!("aud_{name}_v1.wav"));
+        let p2 = demo_dir.join(format!("aud_{name}_v2.wav"));
+        write_wav_pcm16(&p1, w1, sr).map_err(|e| format!("write wav1 failed: {e}"))?;
+        write_wav_pcm16(&p2, w2, sr).map_err(|e| format!("write wav2 failed: {e}"))?;
+        if idx == 0 {
+            surf_v1_path = p1.clone();
+        }
+        let s1 = aud_pipe
+            .encode_wav_file(&p1, DEFAULT_CONCEPT_DIM)
+            .map_err(|e| format!("wav1 encode failed: {e}"))?;
+        let t1 = engine
+            .step(SensoryInput::PerceptualFrame(s1))
+            .map_err(|e| format!("wav1 step failed: {e}"))?;
+        let cid = t1
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                CognitiveAction::InducePerceptualConcept { assigned_id, .. } => Some(*assigned_id),
+                _ => None,
+            })
+            .ok_or_else(|| format!("expected nameless audio induction for '{name}'"))?;
+        aud_ids.push(cid);
+
+        let s2 = aud_pipe
+            .encode_wav_file(&p2, DEFAULT_CONCEPT_DIM)
+            .map_err(|e| format!("wav2 encode failed: {e}"))?;
+        let t2 = engine
+            .step(SensoryInput::PerceptualFrame(s2))
+            .map_err(|e| format!("wav2 step failed: {e}"))?;
+        let re_ind = t2
+            .actions
+            .iter()
+            .any(|a| matches!(a, CognitiveAction::InducePerceptualConcept { .. }));
+        if !re_ind && t2.active_concepts.first().map(|(c, _, _)| *c) == Some(cid) {
+            aud_match_hits += 1;
+        }
+        println!("  Induced {cid} for WAV '{name}' (repeat matched={})", !re_ind);
+    }
+
+    let cruise = vec![
+        vec![0.82, 0.83, 0.81, 0.82, 0.83, 0.82, 0.81, 0.82],
+        vec![0.20, 0.21, 0.20, 0.19, 0.21, 0.20, 0.20, 0.21],
+        vec![0.35, 0.35, 0.36, 0.36, 0.36, 0.37, 0.37, 0.37],
+        vec![0.04, -0.03, 0.05, -0.04, 0.03, -0.03, 0.04, -0.02],
+    ];
+    let cruise_rep = vec![
+        vec![1.58, 1.61, 1.56, 1.59, 1.61, 1.58, 1.57, 1.60],
+        vec![0.39, 0.41, 0.39, 0.38, 0.41, 0.39, 0.39, 0.40],
+        vec![0.68, 0.69, 0.70, 0.70, 0.71, 0.72, 0.72, 0.73],
+        vec![0.07, -0.06, 0.09, -0.07, 0.06, -0.05, 0.08, -0.04],
+    ];
+    let stall = vec![
+        vec![0.05, 0.04, 0.06, 0.03, 0.05, 0.04, 0.05, 0.04],
+        vec![0.92, 0.96, 0.90, 0.95, 0.93, 0.97, 0.91, 0.96],
+        vec![0.80, 0.83, 0.85, 0.88, 0.90, 0.93, 0.95, 0.98],
+        vec![0.65, -0.62, 0.70, -0.68, 0.64, -0.66, 0.69, -0.63],
+    ];
+    let stall_rep = vec![
+        vec![0.03, 0.02, 0.04, 0.02, 0.03, 0.02, 0.03, 0.02],
+        vec![0.52, 0.54, 0.51, 0.54, 0.53, 0.55, 0.51, 0.54],
+        vec![0.46, 0.47, 0.48, 0.50, 0.51, 0.53, 0.54, 0.56],
+        vec![0.37, -0.35, 0.39, -0.38, 0.36, -0.37, 0.39, -0.36],
+    ];
+
+    let mut sen_match_hits = 0usize;
+    for (name, ts1, ts2) in [("motor_cruise", cruise, cruise_rep), ("motor_stall", stall, stall_rep)] {
+        let f1 = sen_pipe
+            .encode_time_series(&ts1, 50.0, DEFAULT_CONCEPT_DIM)
+            .map_err(|e| format!("sensor encode failed: {e}"))?;
+        let t1 = engine
+            .step(SensoryInput::PerceptualFrame(f1))
+            .map_err(|e| format!("sensor step failed: {e}"))?;
+        let cid = t1
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                CognitiveAction::InducePerceptualConcept { assigned_id, .. } => Some(*assigned_id),
+                _ => None,
+            })
+            .ok_or_else(|| format!("expected nameless motor telemetry concept for '{name}'"))?;
+        let f2 = sen_pipe
+            .encode_time_series(&ts2, 50.0, DEFAULT_CONCEPT_DIM)
+            .map_err(|e| format!("sensor2 encode failed: {e}"))?;
+        let t2 = engine
+            .step(SensoryInput::PerceptualFrame(f2))
+            .map_err(|e| format!("sensor2 step failed: {e}"))?;
+        let re_ind = t2
+            .actions
+            .iter()
+            .any(|a| matches!(a, CognitiveAction::InducePerceptualConcept { .. }));
+        if !re_ind && t2.active_concepts.first().map(|(c, _, _)| *c) == Some(cid) {
+            sen_match_hits += 1;
+        }
+        println!("  Induced {cid} for 4-ch '{name}' telemetry (repeat matched={})", !re_ind);
+    }
+    println!("WAV spectrogram matches: {aud_match_hits}/3 | Motor telemetry matches: {sen_match_hits}/2");
+    if aud_match_hits != 3 || sen_match_hits != 2 {
+        return Err(format!(
+            "audio/sensor match failure: audio={aud_match_hits}/3, sensor={sen_match_hits}/2"
+        ));
+    }
+
+    println!("\n=== Act 3: Sleep Unification + GPU Perceptual Adapter Plasticity (Zero Core Retrain) ===");
+    let c_beach_vis = vis_ids[0];
+    let c_amphora_vis = vis_ids[1];
+    let c_surf_aud = aud_ids[0];
+    if !engine.teach_identity(c_beach_vis, c_beach) || !engine.teach_identity(c_surf_aud, c_beach) {
+        return Err("failed recording explicit cross-modal identity links for beach".to_string());
+    }
+
+    let sleep_start = Instant::now();
+    let mut unified_into_beach = 0usize;
+    let mut adapted_mods: Vec<(String, f32, f32, f32)> = Vec::new();
+    for _ in 0..12 {
+        let t = engine
+            .step(SensoryInput::Idle)
+            .map_err(|e| format!("sleep step failed: {e}"))?;
+        for a in &t.actions {
+            if let CognitiveAction::UnifyConcepts { keep, .. } = a {
+                if *keep == c_beach {
+                    unified_into_beach += 1;
+                }
+            }
+            if let CognitiveAction::ConsolidatePerceptualAdapter {
+                modality,
+                loss_before,
+                loss_after,
+                anchor_retention,
+                ..
+            } = a
+            {
+                adapted_mods.push((modality.to_string(), *loss_before, *loss_after, *anchor_retention));
+            }
+        }
+        if t.actions
+            .iter()
+            .any(|a| matches!(a, CognitiveAction::ConsolidateSleep { .. }))
+        {
+            print_telemetry(&t);
+            break;
+        }
+    }
+    let ps = engine.plasticity_stats();
+    let beach_mods: Vec<String> = engine
+        .memory()
+        .concept_modalities(c_beach)
+        .into_iter()
+        .map(|m| m.0)
+        .collect();
+    println!(
+        "Sleep completed in {:.1} ms | beach({c_beach}) unified_merges={unified_into_beach}, modalities=[{}], adapter_updates={} (rollbacks={})",
+        sleep_start.elapsed().as_secs_f64() * 1000.0,
+        beach_mods.join(", "),
+        ps.perceptual_updates,
+        ps.perceptual_rollbacks
+    );
+    for (m, lb, la, ret) in &adapted_mods {
+        println!(
+            "  GPU Adapter[{m}]: loss {lb:.4} -> {la:.4} | anchor_retention={:.1}%",
+            ret * 100.0
+        );
+    }
+
+    if unified_into_beach < 2
+        || ps.perceptual_rollbacks != 0
+        || adapted_mods.len() < 3
+        || adapted_mods.iter().any(|(_, lb, la, ret)| la >= lb || *ret < 0.85)
+    {
+        return Err(format!(
+            "sleep perceptual consolidation check failed: unified={unified_into_beach}, adapters={adapted_mods:?}, rollbacks={}",
+            ps.perceptual_rollbacks
+        ));
+    }
+
+    // Post-sleep unseen harder probes with clean working-memory decay windows between independent checks.
+    let hard_beach_png = demo_dir.join("vis_beach_unseen_v3.png");
+    demo_coastal_scene(320, 240, 20, 0.84, 8.0)
+        .save_png(&hard_beach_png)
+        .map_err(|e| format!("save unseen beach png failed: {e}"))?;
+    let s_hard_beach = vis_pipe
+        .encode_file(&hard_beach_png, DEFAULT_CONCEPT_DIM)
+        .map_err(|e| format!("encode unseen beach failed: {e}"))?;
+    let post_v = engine
+        .step(SensoryInput::PerceptualFrame(s_hard_beach))
+        .map_err(|e| format!("post-sleep beach probe failed: {e}"))?;
+    let post_v_top = post_v.active_concepts.first().map(|(c, _, _)| *c);
+
+    for _ in 0..7 {
+        let _ = engine.step(SensoryInput::Idle);
+    }
+    let hard_surf_wav = demo_dir.join("aud_surf_unseen_v3.wav");
+    write_wav_pcm16(&hard_surf_wav, &make_surf(0.85, 0.8, 0.07), sr)
+        .map_err(|e| format!("write unseen surf wav failed: {e}"))?;
+    let s_hard_surf = aud_pipe
+        .encode_wav_file(&hard_surf_wav, DEFAULT_CONCEPT_DIM)
+        .map_err(|e| format!("encode unseen surf wav failed: {e}"))?;
+    let post_a = engine
+        .step(SensoryInput::PerceptualFrame(s_hard_surf))
+        .map_err(|e| format!("post-sleep surf probe failed: {e}"))?;
+    let post_a_top = post_a.active_concepts.first().map(|(c, _, _)| *c);
+
+    for _ in 0..7 {
+        let _ = engine.step(SensoryInput::Idle);
+    }
+    let s_amp_check = vis_pipe
+        .encode_file(&vis_v1_paths[1], DEFAULT_CONCEPT_DIM)
+        .map_err(|e| format!("encode amphora check failed: {e}"))?;
+    let post_amp = engine
+        .step(SensoryInput::PerceptualFrame(s_amp_check))
+        .map_err(|e| format!("post-sleep amphora probe failed: {e}"))?;
+    let post_amp_top = post_amp.active_concepts.first().map(|(c, _, _)| *c);
+
+    println!(
+        "Post-sleep top hits: beach_v3.png -> {post_v_top:?} | surf_v3.wav -> {post_a_top:?} | amphora.png -> {post_amp_top:?} (expected {c_amphora_vis})"
+    );
+    if post_v_top != Some(c_beach) || post_a_top != Some(c_beach) || post_amp_top != Some(c_amphora_vis) {
+        return Err("post-sleep perceptual disambiguation check failed".to_string());
+    }
+
+    println!("\n=== Act 4: Live Session Save & Reload Persistence of Adapted Modal Encoders ===");
+    let sess_dir = demo_dir.join("session_save");
+    save_live_session(engine, &sess_dir).map_err(|e| format!("save session failed: {e}"))?;
+    let (re_mem, re_fl) = load_live_session(&sess_dir)
+        .map_err(|e| format!("load session failed: {e}"))?
+        .ok_or_else(|| "saved session missing".to_string())?;
+    let mut reloaded = CognitiveEngine::new(
+        WorkspaceModel::new(ws_cfg, infer_device),
+        re_mem,
+        ws_cfg.clone(),
+        gpu_device.clone(),
+    )
+    .with_frame_learner(re_fl);
+    let neural_rep = load_session_neural_state_into_engine(&mut reloaded, &sess_dir)
+        .map_err(|e| format!("reload neural state failed: {e}"))?;
+
+    let rel_vis_f = vis_pipe
+        .encode_file(&vis_v1_paths[0], DEFAULT_CONCEPT_DIM)
+        .map_err(|e| format!("reload vis encode failed: {e}"))?;
+    let rel_v = reloaded
+        .step(SensoryInput::PerceptualFrame(rel_vis_f))
+        .map_err(|e| format!("reload vis step failed: {e}"))?;
+    for _ in 0..8 {
+        let _ = reloaded.step(SensoryInput::Idle);
+    }
+    let rel_aud_f = aud_pipe
+        .encode_wav_file(&surf_v1_path, DEFAULT_CONCEPT_DIM)
+        .map_err(|e| format!("reload aud encode failed: {e}"))?;
+    let rel_a = reloaded
+        .step(SensoryInput::PerceptualFrame(rel_aud_f))
+        .map_err(|e| format!("reload aud step failed: {e}"))?;
+
+    let rel_vis_ok = rel_v.active_concepts.first().map(|(c, _, _)| *c) == Some(c_beach);
+    let rel_aud_ok = rel_a.active_concepts.first().map(|(c, _, _)| *c) == Some(c_beach);
+    println!(
+        "Session reload: loaded_perceptual_adapters={}, beach.png -> 'beach' ({rel_vis_ok}) | surf.wav -> 'beach' ({rel_aud_ok})",
+        neural_rep.loaded_perceptual_adapters
+    );
+    if neural_rep.loaded_perceptual_adapters < 3 || !rel_vis_ok || !rel_aud_ok {
+        return Err("reloaded modal adapter verification failed".to_string());
+    }
+    Ok(())
+}
+
 fn is_stream_milestone(actions: &[CognitiveAction]) -> bool {
     actions.iter().any(|a| {
         matches!(
@@ -2919,6 +3465,7 @@ fn is_stream_milestone(actions: &[CognitiveAction]) -> bool {
                 | CognitiveAction::PruneSpecialist { .. }
                 | CognitiveAction::UnifyConcepts { .. }
                 | CognitiveAction::ConsolidateNeuralWeights { .. }
+                | CognitiveAction::ConsolidatePerceptualAdapter { .. }
                 | CognitiveAction::InducePerceptualConcept { .. }
                 | CognitiveAction::InduceConcept { .. }
                 | CognitiveAction::LearnRelation { .. }
@@ -3196,6 +3743,9 @@ fn print_chat_help() {
     println!("  /sleep                         Run 12 Idle ticks to trigger sleep consolidation");
     println!("  /inspect <word>                Inspect concept category, POS, relations & edges");
     println!("  /sense <audio|sensor|vision> <f1 f2 ...>  Send perceptual frame via modality pipeline");
+    println!("  /see-file <path> [caption]     Decode .png/.jpg image via VisionFileOrFramePipeline");
+    println!("  /hear-file <path>              Decode .wav audio via AudioSpectrogramPipeline");
+    println!("  /telemetry <v1,v2,...>         Send motor/sensor telemetry snapshot/CSV");
     println!("  /unify <C_id> = <word>         Link nameless/concept ID with word for next sleep unification");
     println!("  /good | /bad                   Reinforce (+) or penalize (-) last policy choice for next sleep");
     println!("  /prefer <ruminate|focus|store|respond>  Teach preferred action on the previous context");
@@ -3286,6 +3836,86 @@ fn run_chat(args: &[String]) -> Result<(), String> {
                 ps.policy_updates,
                 ps.pending_explicit_feedback
             );
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/see-file ") {
+            let mut toks = rest.splitn(2, char::is_whitespace);
+            let Some(path_str) = toks.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                println!("Usage: /see-file <path/to/image.png> [caption]");
+                continue;
+            };
+            let caption = toks
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|c| (engine.preferred_lang().clone(), c.to_string()));
+            let dim = engine.workspace_config().dim;
+            match VisionFileOrFramePipeline::new().encode_file(Path::new(path_str), dim) {
+                Ok(mut frame) => {
+                    frame.text = caption;
+                    let t = engine
+                        .step(SensoryInput::PerceptualFrame(frame))
+                        .map_err(|e| format!("see-file step failed: {e}"))?;
+                    dirty = true;
+                    print_telemetry(&t);
+                }
+                Err(e) => println!("Image decode error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/hear-file ") {
+            let path_str = rest.trim();
+            if path_str.is_empty() {
+                println!("Usage: /hear-file <path/to/clip.wav>");
+                continue;
+            }
+            let dim = engine.workspace_config().dim;
+            match AudioSpectrogramPipeline::new().encode_wav_file(Path::new(path_str), dim) {
+                Ok(frame) => {
+                    let t = engine
+                        .step(SensoryInput::PerceptualFrame(frame))
+                        .map_err(|e| format!("hear-file step failed: {e}"))?;
+                    dirty = true;
+                    print_telemetry(&t);
+                }
+                Err(e) => println!("Audio decode error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/telemetry ") {
+            let arg = rest.trim();
+            if arg.is_empty() {
+                println!("Usage: /telemetry <v1,v2,... | path/to/file.csv>");
+                continue;
+            }
+            let dim = engine.workspace_config().dim;
+            let pipe = SensorTelemetryPipeline::sensor();
+            let raw = if Path::new(arg).is_file() {
+                SensorRawInput::CsvFile(PathBuf::from(arg))
+            } else {
+                let vals: Result<Vec<f32>, _> = arg
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.parse::<f32>())
+                    .collect();
+                match vals {
+                    Ok(v) if !v.is_empty() => SensorRawInput::Snapshot(v),
+                    _ => {
+                        println!("Invalid numeric list or missing CSV file '{arg}'.");
+                        continue;
+                    }
+                }
+            };
+            match pipe.encode_frame(raw, dim) {
+                Ok(frame) => {
+                    let t = engine
+                        .step(SensoryInput::PerceptualFrame(frame))
+                        .map_err(|e| format!("telemetry step failed: {e}"))?;
+                    dirty = true;
+                    print_telemetry(&t);
+                }
+                Err(e) => println!("Telemetry encode error: {e}"),
+            }
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("/sense ") {

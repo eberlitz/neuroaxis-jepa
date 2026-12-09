@@ -346,6 +346,7 @@ impl RuntimeWorkerState {
                 a,
                 CognitiveAction::ConsolidateSleep { .. }
                     | CognitiveAction::UnifyConcepts { .. }
+                    | CognitiveAction::ConsolidatePerceptualAdapter { .. }
                     | CognitiveAction::InducePerceptualConcept { .. }
                     | CognitiveAction::InduceConcept { .. }
                     | CognitiveAction::LearnRelation { .. }
@@ -912,6 +913,7 @@ mod tests {
                                 | CognitiveAction::PruneSpecialist { .. }
                                 | CognitiveAction::UnifyConcepts { .. }
                                 | CognitiveAction::ConsolidateNeuralWeights { .. }
+                                | CognitiveAction::ConsolidatePerceptualAdapter { .. }
                                 | CognitiveAction::InducePerceptualConcept { .. }
                                 | CognitiveAction::InduceConcept { .. }
                                 | CognitiveAction::LearnRelation { .. }

@@ -77,6 +77,7 @@ fn has_milestone_action(actions: &[CognitiveAction]) -> bool {
                 | CognitiveAction::PruneSpecialist { .. }
                 | CognitiveAction::UnifyConcepts { .. }
                 | CognitiveAction::ConsolidateNeuralWeights { .. }
+                | CognitiveAction::ConsolidatePerceptualAdapter { .. }
                 | CognitiveAction::InducePerceptualConcept { .. }
                 | CognitiveAction::InduceConcept { .. }
                 | CognitiveAction::LearnRelation { .. }

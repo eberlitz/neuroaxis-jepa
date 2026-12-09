@@ -5115,6 +5115,7 @@ name = "noema-workspace"
 version = "0.1.0"
 dependencies = [
  "burn",
+ "image",
  "noema-core",
  "noema-memory",
  "serde",

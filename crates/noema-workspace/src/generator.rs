@@ -184,6 +184,29 @@ pub fn generate_conceptual_response(
         }
     }
 
+    if let Some(CognitiveAction::ConsolidatePerceptualAdapter {
+        modality,
+        samples,
+        anchor_retention,
+        ..
+    }) = epoch_actions
+        .iter()
+        .find(|a| matches!(a, CognitiveAction::ConsolidatePerceptualAdapter { .. }))
+    {
+        let pct = anchor_retention * 100.0;
+        if is_pt {
+            return format!(
+                "sono adaptou encoder {} ({} amostras, retenção {:.0}%).",
+                modality, samples, pct
+            );
+        } else {
+            return format!(
+                "sleep adapted {} encoder ({} samples, retention {:.0}%).",
+                modality, samples, pct
+            );
+        }
+    }
+
     if let Some(CognitiveAction::UnifyConcepts {
         absorbed,
         keep_label,

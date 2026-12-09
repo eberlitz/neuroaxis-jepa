@@ -42,10 +42,11 @@ pub struct SessionNeuralLoadReport {
     pub loaded_jepa: bool,
     pub loaded_policy: bool,
     pub loaded_dynamic_rims: usize,
+    pub loaded_perceptual_adapters: usize,
 }
 
 /// Saves the live `engine`'s [`AssociativeMemory`], [`SyntacticFrameLearner`], dynamic RIM
-/// specialists, and adapted JEPA/policy checkpoints (whenever sleep plasticity ran) to `dir`.
+/// specialists, adapted perceptual adapters, and adapted JEPA/policy checkpoints to `dir`.
 pub fn save_live_session(
     engine: &CognitiveEngine,
     dir: &Path,
@@ -54,6 +55,9 @@ pub fn save_live_session(
     engine.memory().save_cbor(&paths.memory_path)?;
     engine.frame_learner().save_json(&paths.frame_learner_path)?;
     engine.rim_pool().save_to_dir(dir)?;
+    if engine.perceptual_adapter_updates() > 0 {
+        engine.perceptual_adapters().save_to_dir(dir)?;
+    }
     if engine.neural_plasticity_updates() > 0 {
         engine.model().save_checkpoint(&paths.workspace_jepa_path)?;
         engine.policy().save_checkpoint(&paths.policy_path)?;
@@ -84,6 +88,7 @@ pub fn load_session_neural_state_into_engine(
         report.loaded_policy = true;
     }
     report.loaded_dynamic_rims = load_dynamic_rims_into_engine(engine, dir)?;
+    report.loaded_perceptual_adapters = engine.perceptual_adapters_mut().load_from_dir(dir, &device)?;
     Ok(report)
 }
 

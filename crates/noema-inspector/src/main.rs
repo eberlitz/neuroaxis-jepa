@@ -23,10 +23,11 @@ use noema_grounding::{ConceptualGroundingModel, SelectedLexicon, hydrate_grounde
 use noema_ingest::{Cifar100Dataset, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
 use noema_memory::seed_english_lexicon;
 use noema_workspace::{
-    ActiveInferencePolicy, AudioInputPipeline, CognitiveEngine, CognitiveRuntime, InputPipeline,
-    LanguageOutputPipeline, MotorActuatorOutputPipeline, PolicyConfig, RimConfig,
-    RimSpecialistBank, RuntimeConfig, RuntimeHandle, SensorInputPipeline, SyntacticFrameLearner,
-    WorkspaceConfig, WorkspaceModel, load_live_session, load_session_neural_state_into_engine,
+    ActiveInferencePolicy, AudioInputPipeline, AudioSpectrogramPipeline, CognitiveEngine,
+    CognitiveRuntime, InputPipeline, LanguageOutputPipeline, MotorActuatorOutputPipeline,
+    PolicyConfig, RimConfig, RimSpecialistBank, RuntimeConfig, RuntimeHandle, SensorInputPipeline,
+    SensorTelemetryPipeline, SyntacticFrameLearner, VisionFileOrFramePipeline, WorkspaceConfig,
+    WorkspaceModel, load_live_session, load_session_neural_state_into_engine,
 };
 
 const HISTORY_CAPACITY: usize = 80;
@@ -62,6 +63,7 @@ struct InspectorApp {
     teach_en_word: String,
     sense_modality: String,
     sense_bands: String,
+    perceptual_file_path: String,
     unify_a: String,
     unify_b: String,
     concept_dim: usize,
@@ -127,6 +129,7 @@ impl InspectorApp {
             teach_en_word: String::new(),
             sense_modality: "audio".to_string(),
             sense_bands: "0.2, 0.9, 0.4, 0.1".to_string(),
+            perceptual_file_path: String::new(),
             unify_a: String::new(),
             unify_b: String::new(),
             concept_dim,
@@ -150,6 +153,7 @@ impl InspectorApp {
                     CognitiveAction::BindLexeme { .. }
                         | CognitiveAction::InducePerceptualConcept { .. }
                         | CognitiveAction::UnifyConcepts { .. }
+                        | CognitiveAction::ConsolidatePerceptualAdapter { .. }
                         | CognitiveAction::MaterializeCategory { .. }
                 )
             }) {
@@ -275,6 +279,15 @@ impl InspectorApp {
                 } => notes.push(format!(
                     "+NeuralSleep(jepa={jepa_windows}, pol={policy_samples}, fb={explicit_feedback_count})"
                 )),
+                CognitiveAction::ConsolidatePerceptualAdapter {
+                    modality,
+                    samples,
+                    anchor_retention,
+                    ..
+                } => notes.push(format!(
+                    "+Adapt({modality}, n={samples}, ret={:.0}%)",
+                    anchor_retention * 100.0
+                )),
                 CognitiveAction::StoreEpisode { .. } => notes.push("+StoreEp".to_string()),
                 _ => {}
             }
@@ -396,6 +409,59 @@ impl InspectorApp {
             }
             Err(err) => {
                 self.status_banner = format!("Perceptual frame encode error: {err}");
+            }
+        }
+    }
+
+    fn send_perceptual_file(&mut self) {
+        let raw_path = self.perceptual_file_path.trim().to_string();
+        if raw_path.is_empty() {
+            self.status_banner = "Enter path to a .png/.jpg, .wav, or .csv file.".to_string();
+            return;
+        }
+        let path = std::path::Path::new(&raw_path);
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let dim = self.concept_dim;
+        let frame_res = match ext.as_str() {
+            "png" | "jpg" | "jpeg" | "ppm" => VisionFileOrFramePipeline::new().encode_file(path, dim),
+            "wav" => AudioSpectrogramPipeline::new().encode_wav_file(path, dim),
+            "csv" => SensorTelemetryPipeline::sensor()
+                .encode_frame(noema_workspace::SensorRawInput::CsvFile(path.to_path_buf()), dim),
+            _ => {
+                self.status_banner =
+                    format!("Unsupported file extension '.{ext}' (use .png/.jpg/.wav/.csv).");
+                return;
+            }
+        };
+        match frame_res {
+            Ok(frame) => {
+                self.step_input(SensoryInput::PerceptualFrame(frame));
+                self.refresh_visual_labels();
+            }
+            Err(err) => {
+                self.status_banner = format!("File decode error: {err}");
+            }
+        }
+    }
+
+    fn send_sample_telemetry(&mut self) {
+        let cruise = vec![
+            vec![0.82, 0.83, 0.81, 0.82, 0.83, 0.82, 0.81, 0.82],
+            vec![0.20, 0.21, 0.20, 0.19, 0.21, 0.20, 0.20, 0.21],
+            vec![0.35, 0.35, 0.36, 0.36, 0.36, 0.37, 0.37, 0.37],
+            vec![0.04, -0.03, 0.05, -0.04, 0.03, -0.03, 0.04, -0.02],
+        ];
+        match SensorTelemetryPipeline::motor().encode_time_series(&cruise, 50.0, self.concept_dim) {
+            Ok(frame) => {
+                self.step_input(SensoryInput::PerceptualFrame(frame));
+                self.refresh_visual_labels();
+            }
+            Err(err) => {
+                self.status_banner = format!("Telemetry encode error: {err}");
             }
         }
     }
@@ -1104,6 +1170,22 @@ impl eframe::App for InspectorApp {
                     );
                     if ui.button("Link").clicked() {
                         self.teach_identity_online();
+                    }
+                });
+
+                ui.separator();
+                ui.strong("Real Perceptual File / Telemetry");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.perceptual_file_path)
+                            .desired_width(185.0)
+                            .hint_text("path/to/image.png | .wav | .csv"),
+                    );
+                    if ui.button("Load File").clicked() {
+                        self.send_perceptual_file();
+                    }
+                    if ui.button("Telemetry").clicked() {
+                        self.send_sample_telemetry();
                     }
                 });
 

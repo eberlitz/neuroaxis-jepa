@@ -2,19 +2,21 @@
 //! [`ActiveInferencePolicy`] via wakefulness trajectory capture, mixed-replay anchor
 //! distillation, and KL/drift rollback safety.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use burn::grad_clipping::GradientClippingConfig;
 use burn::optim::{AdamWConfig, GradientsParams};
 use burn::prelude::*;
+use burn::tensor::{TensorData, activation};
 use noema_core::{
-    CognitiveAction, PolicyActionKind, blend_unit_vecs, deterministic_unit_vec, l2_norm,
-    l2_normalize,
+    CognitiveAction, ConceptId, ModalityId, PolicyActionKind, blend_unit_vecs, cosine_similarity,
+    deterministic_unit_vec, l2_norm, l2_normalize,
 };
 use noema_memory::AssociativeMemory;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel};
+use crate::perceptual_adapter::PerceptualAdapterBank;
 use crate::policy::{
     ActiveInferencePolicy, NUM_POLICY_ACTIONS, PolicyCueFeatures, PolicyEpisodeSample,
     build_policy_training_dataset, pack_policy_batch,
@@ -28,6 +30,30 @@ const MAX_PENDING_JEPA_WINDOWS: usize = 24;
 const MAX_PROMOTED_JEPA_ANCHORS: usize = 24;
 const MAX_PENDING_POLICY_SAMPLES: usize = 64;
 const MAX_EXPLICIT_POLICY_MEMORY: usize = 64;
+const MAX_PENDING_PERCEPTUAL_PER_MODALITY: usize = 64;
+const MAX_PERCEPTUAL_ANCHORS_PER_MODALITY: usize = 48;
+
+fn default_min_perceptual_samples() -> usize {
+    3
+}
+fn default_perceptual_steps() -> usize {
+    24
+}
+fn default_perceptual_lr() -> f64 {
+    4.0e-3
+}
+fn default_lambda_perceptual_distill() -> f32 {
+    1.25
+}
+fn default_lambda_perceptual_contrast() -> f32 {
+    0.30
+}
+fn default_min_perceptual_anchor_retention() -> f32 {
+    0.85
+}
+fn default_max_perceptual_drift() -> f32 {
+    0.35
+}
 
 /// Hyperparameters controlling mixed-replay neural consolidation during offline sleep.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +76,20 @@ pub struct SleepPlasticityConfig {
     pub max_policy_kl: f32,
     pub anchor_jepa_count: usize,
     pub anchor_policy_count: usize,
+    #[serde(default = "default_min_perceptual_samples")]
+    pub min_perceptual_samples: usize,
+    #[serde(default = "default_perceptual_steps")]
+    pub perceptual_steps: usize,
+    #[serde(default = "default_perceptual_lr")]
+    pub perceptual_lr: f64,
+    #[serde(default = "default_lambda_perceptual_distill")]
+    pub lambda_perceptual_distill: f32,
+    #[serde(default = "default_lambda_perceptual_contrast")]
+    pub lambda_perceptual_contrast: f32,
+    #[serde(default = "default_min_perceptual_anchor_retention")]
+    pub min_perceptual_anchor_retention: f32,
+    #[serde(default = "default_max_perceptual_drift")]
+    pub max_perceptual_drift: f32,
 }
 
 impl Default for SleepPlasticityConfig {
@@ -73,6 +113,13 @@ impl Default for SleepPlasticityConfig {
             max_policy_kl: 0.20,
             anchor_jepa_count: 8,
             anchor_policy_count: 96,
+            min_perceptual_samples: default_min_perceptual_samples(),
+            perceptual_steps: default_perceptual_steps(),
+            perceptual_lr: default_perceptual_lr(),
+            lambda_perceptual_distill: default_lambda_perceptual_distill(),
+            lambda_perceptual_contrast: default_lambda_perceptual_contrast(),
+            min_perceptual_anchor_retention: default_min_perceptual_anchor_retention(),
+            max_perceptual_drift: default_max_perceptual_drift(),
         }
     }
 }
@@ -90,6 +137,14 @@ pub struct NeuralPlasticityStats {
     pub explicit_memory_len: usize,
     pub last_jepa_loss_delta: Option<(f32, f32)>,
     pub last_policy_loss_delta: Option<(f32, f32)>,
+    #[serde(default)]
+    pub perceptual_updates: u64,
+    #[serde(default)]
+    pub perceptual_rollbacks: u64,
+    #[serde(default)]
+    pub pending_perceptual_samples: usize,
+    #[serde(default)]
+    pub last_perceptual_retention: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +163,22 @@ struct LivePolicyEntry {
     chosen_action: PolicyActionKind,
     is_explicit: bool,
     weight: f32,
+}
+
+#[derive(Debug, Clone)]
+struct PerceptualSampleEntry {
+    concept_id: ConceptId,
+    raw_features: Vec<f32>,
+    _similarity: f32,
+    _was_induced: bool,
+    epoch: u64,
+}
+
+#[derive(Debug, Clone)]
+struct PerceptualAnchorEntry {
+    concept_id: ConceptId,
+    raw_features: Vec<f32>,
+    epoch: u64,
 }
 
 /// Manages wakefulness trajectory buffering, explicit policy reward capture, and safe
@@ -135,6 +206,11 @@ pub struct SleepPlasticityEngine {
     pending_explicit_feedback: usize,
     last_jepa_loss_delta: Option<(f32, f32)>,
     last_policy_loss_delta: Option<(f32, f32)>,
+    pending_perceptual_samples: HashMap<ModalityId, VecDeque<PerceptualSampleEntry>>,
+    perceptual_anchors: HashMap<ModalityId, VecDeque<PerceptualAnchorEntry>>,
+    perceptual_updates: u64,
+    perceptual_rollbacks: u64,
+    last_perceptual_retention: Option<f32>,
 }
 
 impl SleepPlasticityEngine {
@@ -162,6 +238,11 @@ impl SleepPlasticityEngine {
             pending_explicit_feedback: 0,
             last_jepa_loss_delta: None,
             last_policy_loss_delta: None,
+            pending_perceptual_samples: HashMap::new(),
+            perceptual_anchors: HashMap::new(),
+            perceptual_updates: 0,
+            perceptual_rollbacks: 0,
+            last_perceptual_retention: None,
         }
     }
 
@@ -174,6 +255,11 @@ impl SleepPlasticityEngine {
     }
 
     pub fn stats(&self) -> NeuralPlasticityStats {
+        let pending_perceptual_samples: usize = self
+            .pending_perceptual_samples
+            .values()
+            .map(VecDeque::len)
+            .sum();
         NeuralPlasticityStats {
             jepa_updates: self.jepa_updates,
             policy_updates: self.policy_updates,
@@ -185,7 +271,415 @@ impl SleepPlasticityEngine {
             explicit_memory_len: self.explicit_policy_memory.len(),
             last_jepa_loss_delta: self.last_jepa_loss_delta,
             last_policy_loss_delta: self.last_policy_loss_delta,
+            perceptual_updates: self.perceptual_updates,
+            perceptual_rollbacks: self.perceptual_rollbacks,
+            pending_perceptual_samples,
+            last_perceptual_retention: self.last_perceptual_retention,
         }
+    }
+
+    /// Records a raw perceptual descriptor observed during wakefulness so offline sleep can adapt
+    /// that modality's [`ModalAdapterModule`](crate::perceptual_adapter::ModalAdapterModule).
+    pub fn observe_perceptual_sample(
+        &mut self,
+        modality: ModalityId,
+        raw_features: Vec<f32>,
+        concept_id: ConceptId,
+        similarity: f32,
+        was_induced: bool,
+        epoch: u64,
+    ) {
+        if !self.config.enabled || raw_features.is_empty() || l2_norm(&raw_features) <= 1e-6 {
+            return;
+        }
+        let norm_raw = l2_normalize(&raw_features);
+        let q = self.pending_perceptual_samples.entry(modality).or_default();
+        if q.len() >= MAX_PENDING_PERCEPTUAL_PER_MODALITY {
+            q.pop_front();
+        }
+        q.push_back(PerceptualSampleEntry {
+            concept_id,
+            raw_features: norm_raw,
+            _similarity: similarity,
+            _was_induced: was_induced,
+            epoch,
+        });
+    }
+
+    /// Rewrites buffered perceptual sample and anchor IDs after `UnifyConcepts` merges concepts.
+    pub fn remap_unified_concepts(&mut self, memory: &AssociativeMemory) {
+        for q in self.pending_perceptual_samples.values_mut() {
+            for entry in q.iter_mut() {
+                entry.concept_id = memory.canonical_id(entry.concept_id);
+            }
+        }
+        for q in self.perceptual_anchors.values_mut() {
+            for entry in q.iter_mut() {
+                entry.concept_id = memory.canonical_id(entry.concept_id);
+            }
+        }
+    }
+
+    /// Consolidates per-modality perceptual adapters (`modality -> dim`) during `ConsolidateSleep`
+    /// using mixed-replay, cross-concept contrast, and protected anchor distillation with rollback.
+    pub fn consolidate_perceptual_adapters(
+        &mut self,
+        adapters: &mut PerceptualAdapterBank,
+        memory: &mut AssociativeMemory,
+        device: &Device,
+    ) -> Result<Vec<CognitiveAction>, WorkspaceError> {
+        if !self.config.enabled {
+            return Ok(Vec::new());
+        }
+
+        let mut ready_modalities: Vec<ModalityId> = self
+            .pending_perceptual_samples
+            .iter()
+            .filter(|(_, q)| q.len() >= self.config.min_perceptual_samples.max(1))
+            .map(|(m, _)| m.clone())
+            .collect();
+        ready_modalities.sort();
+
+        let mut emitted = Vec::new();
+        let d = self.dim;
+        let infer_device = device.clone().without_autodiff();
+        let train_device = device.clone().autodiff();
+
+        for modality in ready_modalities {
+            let drained: Vec<PerceptualSampleEntry> = self
+                .pending_perceptual_samples
+                .remove(&modality)
+                .map(|q| q.into_iter().collect())
+                .unwrap_or_default();
+            let Some(in_dim) = drained.last().map(|s| s.raw_features.len()) else {
+                continue;
+            };
+            if in_dim == 0 {
+                continue;
+            }
+
+            let samples: Vec<PerceptualSampleEntry> = drained
+                .into_iter()
+                .filter(|s| s.raw_features.len() == in_dim)
+                .map(|mut s| {
+                    s.concept_id = memory.canonical_id(s.concept_id);
+                    s
+                })
+                .collect();
+            if samples.len() < self.config.min_perceptual_samples.max(1) {
+                continue;
+            }
+
+            adapters.ensure_adapter(&modality, in_dim, d, &infer_device)?;
+            let base_infer = adapters.base_tensor(&modality, &infer_device)?;
+            let base_train = adapters.base_tensor(&modality, &train_device)?;
+
+            // Group live samples by canonical ConceptId and construct alignment targets.
+            let mut by_cid: HashMap<ConceptId, Vec<&PerceptualSampleEntry>> = HashMap::new();
+            for s in &samples {
+                by_cid.entry(s.concept_id).or_default().push(s);
+            }
+            let mut target_by_cid: HashMap<ConceptId, Vec<f32>> = HashMap::new();
+            for &cid in by_cid.keys() {
+                let c_emb = memory.concept_embedding(cid).map(l2_normalize);
+                let m_proto = memory.modality_prototype(cid, &modality).map(l2_normalize);
+                let target = if !memory.is_nameless(cid) {
+                    match (c_emb, m_proto) {
+                        (Some(ce), Some(mp)) => blend_unit_vecs(&[(&ce, 0.70), (&mp, 0.30)], d),
+                        (Some(ce), None) => ce,
+                        (None, Some(mp)) => mp,
+                        (None, None) => deterministic_unit_vec(cid.0 as u64 + 1, d),
+                    }
+                } else {
+                    match (m_proto, c_emb) {
+                        (Some(mp), _) => mp,
+                        (None, Some(ce)) => ce,
+                        (None, None) => deterministic_unit_vec(cid.0 as u64 + 1, d),
+                    }
+                };
+                target_by_cid.insert(cid, target);
+            }
+
+            let b_live = samples.len();
+            let mut live_x_flat = Vec::with_capacity(b_live * in_dim);
+            let mut live_t_flat = Vec::with_capacity(b_live * d);
+            for s in &samples {
+                live_x_flat.extend_from_slice(&s.raw_features);
+                if let Some(tgt) = target_by_cid.get(&s.concept_id) {
+                    live_t_flat.extend_from_slice(tgt);
+                } else {
+                    live_t_flat.extend_from_slice(&deterministic_unit_vec(1, d));
+                }
+            }
+
+            let mut diff_mask_flat = vec![0.0f32; b_live * b_live];
+            let mut diff_pairs = 0.0f32;
+            for i in 0..b_live {
+                for j in 0..b_live {
+                    if samples[i].concept_id != samples[j].concept_id {
+                        diff_mask_flat[i * b_live + j] = 1.0;
+                        diff_pairs += 1.0;
+                    }
+                }
+            }
+
+            // Build protected anchors (previous anchors, or Cycle-1 nameless reference concepts).
+            let mut anchor_list: Vec<PerceptualAnchorEntry> = self
+                .perceptual_anchors
+                .get(&modality)
+                .map(|q| {
+                    q.iter()
+                        .filter(|a| a.raw_features.len() == in_dim)
+                        .map(|a| PerceptualAnchorEntry {
+                            concept_id: memory.canonical_id(a.concept_id),
+                            raw_features: a.raw_features.clone(),
+                            epoch: a.epoch,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if anchor_list.is_empty() {
+                let mut seen = HashSet::new();
+                for s in &samples {
+                    if memory.is_nameless(s.concept_id) && seen.insert(s.concept_id) {
+                        anchor_list.push(PerceptualAnchorEntry {
+                            concept_id: s.concept_id,
+                            raw_features: s.raw_features.clone(),
+                            epoch: s.epoch,
+                        });
+                        if anchor_list.len() >= 6 {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let managed_ref = adapters
+                .get(&modality)
+                .ok_or_else(|| WorkspaceError::InvalidConfig(format!("missing adapter '{modality}'")))?;
+            let is_first_update = managed_ref.updates == 0;
+            let teacher_mod = managed_ref
+                .module
+                .clone()
+                .valid()
+                .to_device(&infer_device);
+
+            let b_anc = anchor_list.len();
+            let (anc_x_flat, teacher_anc_cpu, teacher_anc_tr) = if b_anc > 0 {
+                let mut af = Vec::with_capacity(b_anc * in_dim);
+                for a in &anchor_list {
+                    af.extend_from_slice(&a.raw_features);
+                }
+                let anc_x_inf = Tensor::<2>::from_data(
+                    TensorData::new(af.clone(), [b_anc, in_dim]),
+                    &infer_device,
+                );
+                let t_out = if is_first_update {
+                    crate::model::l2_normalize_rows(anc_x_inf.matmul(base_infer.clone()), d)
+                } else {
+                    teacher_mod.forward_with_base(anc_x_inf, base_infer.clone())
+                };
+                let t_cpu = t_out
+                    .try_into_data()
+                    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+                    .try_to_vec::<f32>()
+                    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+                let t_tr = Tensor::<2>::from_data(
+                    TensorData::new(t_cpu.clone(), [b_anc, d]),
+                    &train_device,
+                );
+                (af, t_cpu, Some(t_tr))
+            } else {
+                (Vec::new(), Vec::new(), None)
+            };
+
+            let live_x_tr =
+                Tensor::<2>::from_data(TensorData::new(live_x_flat.clone(), [b_live, in_dim]), &train_device);
+            let live_t_tr =
+                Tensor::<2>::from_data(TensorData::new(live_t_flat, [b_live, d]), &train_device);
+            let diff_mask_tr = Tensor::<2>::from_data(
+                TensorData::new(diff_mask_flat, [b_live, b_live]),
+                &train_device,
+            );
+            let anc_x_tr = if b_anc > 0 {
+                Some(Tensor::<2>::from_data(
+                    TensorData::new(anc_x_flat.clone(), [b_anc, in_dim]),
+                    &train_device,
+                ))
+            } else {
+                None
+            };
+
+            let mut cand = teacher_mod.clone().valid().to_device(&train_device).train();
+            let mut optimizer = AdamWConfig::new()
+                .with_weight_decay(1e-4)
+                .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
+                .init();
+
+            let n_steps = self.config.perceptual_steps.max(1);
+            let mut loss_before = 0.0f32;
+            let mut loss_after = 0.0f32;
+
+            for step_idx in 0..n_steps {
+                let pred_live = cand.forward_with_base(live_x_tr.clone(), base_train.clone());
+                let align_loss = (pred_live.clone() * live_t_tr.clone())
+                    .sum_dim(1)
+                    .mul_scalar(-1.0)
+                    .add_scalar(1.0)
+                    .mean();
+
+                let supervised_loss = if diff_pairs > 0.0 {
+                    let sim_mat = pred_live.clone().matmul(pred_live.transpose());
+                    let margin = activation::relu(sim_mat.sub_scalar(0.25)) * diff_mask_tr.clone();
+                    let contrast = margin.sum().div_scalar(diff_pairs);
+                    align_loss + contrast * self.config.lambda_perceptual_contrast
+                } else {
+                    align_loss
+                };
+
+                let total_loss = if let (Some(ax), Some(t_anc)) = (&anc_x_tr, &teacher_anc_tr) {
+                    let pred_anc = cand.forward_with_base(ax.clone(), base_train.clone());
+                    let distill = (pred_anc * t_anc.clone())
+                        .sum_dim(1)
+                        .mul_scalar(-1.0)
+                        .add_scalar(1.0)
+                        .mean();
+                    supervised_loss.clone() + distill * self.config.lambda_perceptual_distill
+                } else {
+                    supervised_loss.clone()
+                };
+
+                if step_idx == 0 || step_idx + 1 == n_steps {
+                    let sup_val = supervised_loss
+                        .try_into_scalar::<f32>()
+                        .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+                    if step_idx == 0 {
+                        loss_before = sup_val;
+                    }
+                    loss_after = sup_val;
+                }
+
+                let grads = total_loss.backward();
+                let grad_params = GradientsParams::from_grads(grads, &cand);
+                cand = optimizer.step(self.config.perceptual_lr, cand, grad_params);
+            }
+
+            let cand_valid = cand.valid().to_device(&infer_device);
+            let live_x_inf =
+                Tensor::<2>::from_data(TensorData::new(live_x_flat, [b_live, in_dim]), &infer_device);
+            let cand_live_flat = cand_valid
+                .forward_with_base(live_x_inf, base_infer.clone())
+                .try_into_data()
+                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+                .try_to_vec::<f32>()
+                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+
+            // Compute updated prototype per concept in `samples`.
+            let mut sum_by_cid: HashMap<ConceptId, Vec<f32>> = HashMap::new();
+            for (i, s) in samples.iter().enumerate() {
+                if let Some(vec_i) = cand_live_flat.get(i * d..(i + 1) * d) {
+                    let acc = sum_by_cid.entry(s.concept_id).or_insert_with(|| vec![0.0; d]);
+                    for (dst, &src) in acc.iter_mut().zip(vec_i.iter()) {
+                        *dst += src;
+                    }
+                }
+            }
+            let updated_protos: HashMap<ConceptId, Vec<f32>> = sum_by_cid
+                .into_iter()
+                .map(|(cid, acc)| (cid, l2_normalize(&acc)))
+                .collect();
+
+            // Build candidate prototype lookup map matching post-commit memory state.
+            let mut proto_map: HashMap<ConceptId, Vec<f32>> =
+                memory.modality_prototypes_for(&modality).into_iter().collect();
+            for (cid, new_p) in &updated_protos {
+                proto_map.insert(*cid, new_p.clone());
+            }
+            let proto_list: Vec<(ConceptId, Vec<f32>)> = proto_map.into_iter().collect();
+
+            let (mean_drift, anchor_retention) = if b_anc > 0 {
+                let anc_x_inf = Tensor::<2>::from_data(
+                    TensorData::new(anc_x_flat, [b_anc, in_dim]),
+                    &infer_device,
+                );
+                let cand_anc_flat = cand_valid
+                    .forward_with_base(anc_x_inf, base_infer)
+                    .try_into_data()
+                    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+                    .try_to_vec::<f32>()
+                    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+                let mut drift_sum = 0.0f32;
+                let mut retained = 0usize;
+                for (i, a) in anchor_list.iter().enumerate() {
+                    let c_vec = &cand_anc_flat[i * d..(i + 1) * d];
+                    let t_vec = &teacher_anc_cpu[i * d..(i + 1) * d];
+                    drift_sum += 1.0 - cosine_similarity(c_vec, t_vec);
+                    let best_cid = proto_list
+                        .iter()
+                        .max_by(|(_, pa), (_, pb)| {
+                            cosine_similarity(c_vec, pa).total_cmp(&cosine_similarity(c_vec, pb))
+                        })
+                        .map(|(cid, _)| *cid);
+                    if best_cid == Some(a.concept_id) {
+                        retained += 1;
+                    }
+                }
+                (drift_sum / (b_anc as f32), (retained as f32) / (b_anc as f32))
+            } else {
+                let mut retained = 0usize;
+                for (i, s) in samples.iter().enumerate() {
+                    let c_vec = &cand_live_flat[i * d..(i + 1) * d];
+                    let best_cid = proto_list
+                        .iter()
+                        .max_by(|(_, pa), (_, pb)| {
+                            cosine_similarity(c_vec, pa).total_cmp(&cosine_similarity(c_vec, pb))
+                        })
+                        .map(|(cid, _)| *cid);
+                    if best_cid == Some(s.concept_id) {
+                        retained += 1;
+                    }
+                }
+                (0.0, (retained as f32) / (b_live.max(1) as f32))
+            };
+
+            self.last_perceptual_retention = Some(anchor_retention);
+
+            if loss_after.is_finite()
+                && mean_drift.is_finite()
+                && mean_drift <= self.config.max_perceptual_drift
+                && anchor_retention >= self.config.min_perceptual_anchor_retention
+            {
+                adapters.install_adapted(&modality, cand_valid, device)?;
+                for (cid, new_p) in updated_protos {
+                    memory.update_perceptual_embedding(cid, modality.clone(), new_p, true)?;
+                }
+                let anc_q = self.perceptual_anchors.entry(modality.clone()).or_default();
+                for s in samples {
+                    if !anc_q.iter().any(|a| a.concept_id == s.concept_id) {
+                        if anc_q.len() >= MAX_PERCEPTUAL_ANCHORS_PER_MODALITY {
+                            anc_q.pop_front();
+                        }
+                        anc_q.push_back(PerceptualAnchorEntry {
+                            concept_id: s.concept_id,
+                            raw_features: s.raw_features,
+                            epoch: s.epoch,
+                        });
+                    }
+                }
+                self.perceptual_updates = self.perceptual_updates.saturating_add(1);
+                emitted.push(CognitiveAction::ConsolidatePerceptualAdapter {
+                    modality,
+                    samples: b_live,
+                    loss_before,
+                    loss_after,
+                    anchor_retention,
+                });
+            } else {
+                self.perceptual_rollbacks = self.perceptual_rollbacks.saturating_add(1);
+            }
+        }
+
+        Ok(emitted)
     }
 
     /// Resets the running scene context EMA (e.g. upon finishing sleep consolidation).
@@ -1099,5 +1593,100 @@ mod tests {
             (anchor_l2_after - anchor_l2_before).abs() < 0.35,
             "anchor prediction drifted too much: {anchor_l2_before} -> {anchor_l2_after}"
         );
+    }
+
+    #[test]
+    fn perceptual_adapter_sleep_consolidation_reduces_loss_and_enforces_rollback_guard() {
+        let device = Device::flex();
+        device.seed(123);
+        let dim = 64usize;
+        let mod_vis = ModalityId::vision();
+        let mut mem = seed_english_lexicon(dim);
+        let en = noema_core::LanguageTag::en();
+        let beach_cid = mem.lookup_lexeme(&en, "beach").expect("beach")[0].0;
+
+        let make_raw = |seed_tag: &[u8]| -> Vec<f32> {
+            (0..96usize)
+                .map(|i| {
+                    let h = stable_hash(&[seed_tag, &i.to_le_bytes()].concat());
+                    ((h % 2001) as f32) / 1000.0 - 1.0
+                })
+                .collect()
+        };
+        let raw_anchor_a = l2_normalize(&make_raw(b"anchor_a"));
+        let raw_anchor_b = l2_normalize(&make_raw(b"anchor_b"));
+        let raw_beach = l2_normalize(&make_raw(b"hd_beach"));
+
+        let base_a = crate::perceptual::project_perceptual_base(&mod_vis, &raw_anchor_a, dim)
+            .expect("base a");
+        let base_b = crate::perceptual::project_perceptual_base(&mod_vis, &raw_anchor_b, dim)
+            .expect("base b");
+        let base_beach = crate::perceptual::project_perceptual_base(&mod_vis, &raw_beach, dim)
+            .expect("base beach");
+
+        let (cid_a, _, _) = mem
+            .match_or_induce_perceptual_concept(mod_vis.clone(), &base_a, 0.58, &[], 1)
+            .expect("induce a");
+        let (cid_b, _, _) = mem
+            .match_or_induce_perceptual_concept(mod_vis.clone(), &base_b, 0.58, &[], 2)
+            .expect("induce b");
+        mem.set_modality_prototype(beach_cid, mod_vis.clone(), base_beach)
+            .expect("set beach vis");
+
+        // 1. Strict tiny drift guard triggers rollback cleanly without mutating PerceptualAdapterBank.
+        let mut strict_plast = SleepPlasticityEngine::new(
+            dim,
+            SleepPlasticityConfig {
+                min_perceptual_samples: 3,
+                max_perceptual_drift: 1e-5,
+                perceptual_steps: 12,
+                ..Default::default()
+            },
+        );
+        strict_plast.observe_perceptual_sample(mod_vis.clone(), raw_anchor_a.clone(), cid_a, 1.0, true, 1);
+        strict_plast.observe_perceptual_sample(mod_vis.clone(), raw_anchor_b.clone(), cid_b, 1.0, true, 2);
+        strict_plast.observe_perceptual_sample(mod_vis.clone(), raw_beach.clone(), beach_cid, 0.9, false, 3);
+
+        let mut adapters = PerceptualAdapterBank::new();
+        let rb_actions = strict_plast
+            .consolidate_perceptual_adapters(&mut adapters, &mut mem, &device)
+            .expect("rollback pass succeeds");
+        assert!(rb_actions.is_empty(), "strict drift guard should rollback");
+        assert_eq!(strict_plast.stats().perceptual_rollbacks, 1);
+        assert_eq!(adapters.total_updates(), 0);
+
+        // 2. Healthy drift budget commits adapter update, cuts supervised loss, and retains anchors >= 85%.
+        let mut plast = SleepPlasticityEngine::new(
+            dim,
+            SleepPlasticityConfig {
+                min_perceptual_samples: 3,
+                perceptual_steps: 24,
+                max_perceptual_drift: 0.45,
+                min_perceptual_anchor_retention: 0.85,
+                ..Default::default()
+            },
+        );
+        plast.observe_perceptual_sample(mod_vis.clone(), raw_anchor_a, cid_a, 1.0, true, 1);
+        plast.observe_perceptual_sample(mod_vis.clone(), raw_anchor_b, cid_b, 1.0, true, 2);
+        plast.observe_perceptual_sample(mod_vis.clone(), raw_beach, beach_cid, 0.9, false, 3);
+
+        let committed = plast
+            .consolidate_perceptual_adapters(&mut adapters, &mut mem, &device)
+            .expect("commit pass succeeds");
+        assert_eq!(committed.len(), 1);
+        let CognitiveAction::ConsolidatePerceptualAdapter {
+            modality,
+            loss_before,
+            loss_after,
+            anchor_retention,
+            ..
+        } = &committed[0]
+        else {
+            panic!("expected ConsolidatePerceptualAdapter action");
+        };
+        assert_eq!(*modality, mod_vis);
+        assert!(*loss_after < *loss_before, "expected loss drop: {loss_before} -> {loss_after}");
+        assert!(*anchor_retention >= 0.85, "expected anchor retention >= 0.85, got {anchor_retention}");
+        assert_eq!(adapters.total_updates(), 1);
     }
 }

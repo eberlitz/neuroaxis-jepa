@@ -16,6 +16,7 @@ use crate::generator::generate_conceptual_response;
 use crate::input_pipeline::process_perceptual_frame;
 use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel, l2_normalize_rows};
 use crate::neurogenesis::{DynamicRimPool, DynamicSpecialistSummary, NeurogenesisConfig};
+use crate::perceptual_adapter::PerceptualAdapterBank;
 use crate::plasticity::{NeuralPlasticityStats, SleepPlasticityConfig, SleepPlasticityEngine};
 use crate::policy::{
     ActiveInferencePolicy, NUM_POLICY_ACTIONS, POLICY_CUE_DIM, PolicyConfig, PolicyCueFeatures,
@@ -37,6 +38,7 @@ pub struct CognitiveEngine {
     rim_states: Tensor<2>,
     rim_activation_counts: [u64; NUM_SPECIALISTS],
     policy: ActiveInferencePolicy,
+    perceptual_adapters: PerceptualAdapterBank,
     plasticity: SleepPlasticityEngine,
     frame_learner: SyntacticFrameLearner,
     memory: AssociativeMemory,
@@ -76,6 +78,7 @@ impl CognitiveEngine {
         let max_eps = 2048usize.max(memory.episode_count());
         let vram_index = VramMemoryIndex::new_from_memory(&memory, max_eps, infer_device.clone());
         let num_slots = config.num_slots;
+        let perceptual_adapters = PerceptualAdapterBank::new();
         let plasticity = SleepPlasticityEngine::new(config.dim, SleepPlasticityConfig::default());
 
         Self {
@@ -84,6 +87,7 @@ impl CognitiveEngine {
             rim_states,
             rim_activation_counts: [0; NUM_SPECIALISTS],
             policy,
+            perceptual_adapters,
             plasticity,
             frame_learner: SyntacticFrameLearner::new(),
             memory,
@@ -208,6 +212,21 @@ impl CognitiveEngine {
     pub fn neural_plasticity_updates(&self) -> u64 {
         let s = self.plasticity.stats();
         s.jepa_updates.saturating_add(s.policy_updates)
+    }
+
+    /// Immutable access to the per-modality perceptual adapter bank (`modality -> dim`).
+    pub fn perceptual_adapters(&self) -> &PerceptualAdapterBank {
+        &self.perceptual_adapters
+    }
+
+    /// Mutable access to the per-modality perceptual adapter bank.
+    pub fn perceptual_adapters_mut(&mut self) -> &mut PerceptualAdapterBank {
+        &mut self.perceptual_adapters
+    }
+
+    /// Total sleep consolidation updates completed across all perceptual adapters.
+    pub fn perceptual_adapter_updates(&self) -> u64 {
+        self.perceptual_adapters.total_updates()
     }
 
     /// Attaches a pre-trained [`SyntacticFrameLearner`] for multilingual zero-shot induction.
@@ -453,12 +472,40 @@ impl CognitiveEngine {
                         );
                         if f.modality != ModalityId::text() {
                             has_visual = true;
+                            let mut adapted_frame;
+                            let frame_ref = if let Some(raw) = &f.raw_features {
+                                if !raw.is_empty() && l2_norm(raw) > 1e-6 {
+                                    let proj = self.perceptual_adapters.project_embedding(
+                                        &f.modality,
+                                        raw,
+                                        dim,
+                                        &self.device,
+                                    )?;
+                                    adapted_frame = f.clone();
+                                    adapted_frame.embedding = proj;
+                                    &adapted_frame
+                                } else {
+                                    f
+                                }
+                            } else {
+                                f
+                            };
                             let out = process_perceptual_frame(
                                 &mut self.memory,
-                                f,
+                                frame_ref,
                                 &prior_nbrs,
                                 self.epoch,
                             )?;
+                            if let Some(raw) = &f.raw_features {
+                                self.plasticity.observe_perceptual_sample(
+                                    f.modality.clone(),
+                                    raw.clone(),
+                                    out.concept_id,
+                                    out.similarity,
+                                    out.was_induced,
+                                    self.epoch,
+                                );
+                            }
                             let act_w = if out.was_induced {
                                 1.0
                             } else {
@@ -468,8 +515,10 @@ impl CognitiveEngine {
                             actions.extend(out.actions);
                             if l2_norm(&out.modality_vec) > 1e-4 {
                                 perc_vecs.push(out.modality_vec);
-                            } else if f.embedding.len() == dim && l2_norm(&f.embedding) > 1e-4 {
-                                perc_vecs.push(l2_normalize(&f.embedding));
+                            } else if frame_ref.embedding.len() == dim
+                                && l2_norm(&frame_ref.embedding) > 1e-4
+                            {
+                                perc_vecs.push(l2_normalize(&frame_ref.embedding));
                             }
                         }
                         if let Some((lang, txt)) = &f.text {
@@ -697,6 +746,7 @@ impl CognitiveEngine {
                         evidence,
                     });
                 }
+                self.plasticity.remap_unified_concepts(&self.memory);
             }
             for (cat_id, name, anchor_concept, member_count) in report.materialized_categories {
                 if let Some(members) = self
@@ -738,6 +788,15 @@ impl CognitiveEngine {
                 &self.device,
             )? {
                 actions.push(neural_action);
+            }
+            let perc_actions = self.plasticity.consolidate_perceptual_adapters(
+                &mut self.perceptual_adapters,
+                &mut self.memory,
+                &self.device,
+            )?;
+            if !perc_actions.is_empty() {
+                self.vram_index.sync_modified_rows(&mut self.memory);
+                actions.extend(perc_actions);
             }
         }
 
@@ -1085,6 +1144,7 @@ impl CognitiveEngine {
                     | CognitiveAction::SpawnSpecialist { .. }
                     | CognitiveAction::PruneSpecialist { .. }
                     | CognitiveAction::ConsolidateNeuralWeights { .. }
+                    | CognitiveAction::ConsolidatePerceptualAdapter { .. }
                     | CognitiveAction::InducePerceptualConcept { .. }
                     | CognitiveAction::UnifyConcepts { .. }
             )
@@ -2426,6 +2486,196 @@ mod tests {
                 .any(|(cid, lbl, _)| *cid == c_falcon && lbl == "falcon"),
             "expected vision-only frame to resolve to 'falcon' ({c_falcon}), got {:?}",
             post.active_concepts
+        );
+    }
+
+    #[test]
+    fn end_to_end_real_perceptual_pipelines_unify_adapt_in_sleep_and_roundtrip_session() {
+        use crate::perceptual::{AudioSpectrogramPipeline, RgbImageFrame, VisionFileOrFramePipeline};
+        use crate::session::{
+            load_live_session, load_session_neural_state_into_engine, save_live_session,
+        };
+        use noema_core::SemanticCategory;
+
+        let device = Device::flex();
+        device.seed(303);
+        let config = WorkspaceConfig::default();
+        let en = LanguageTag::en();
+        let mut mem = seed_english_lexicon(config.dim);
+        let target_vec = mem.concept_embedding(
+            mem.lookup_lexeme(&en, "beach").expect("beach")[0].0,
+        ).expect("emb").to_vec();
+        // Ensure a distinct noun target exists cleanly.
+        let c_coral = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("bright underwater reef structure".to_string()),
+                blend_unit_vecs(&[(&target_vec, 0.5), (&deterministic_unit_vec(777, config.dim), 0.85)], config.dim),
+                None,
+                1,
+            )
+            .expect("insert coral");
+        mem.bind_lexeme_hebbian("coral", en.clone(), c_coral, 0.95);
+
+        let model = WorkspaceModel::new(&config, &device);
+        let sleep_cfg = SleepConfig {
+            idle_trigger_streak: 3,
+            sleep_interval_ticks: 6,
+            ..Default::default()
+        };
+        let mut engine = CognitiveEngine::new(model, mem, config.clone(), device.clone())
+            .with_sleep_config(sleep_cfg);
+
+        let make_reef = |brightness: f32| -> RgbImageFrame {
+            let mut rgb = vec![0u8; 64 * 64 * 3];
+            for y in 0..64u32 {
+                for x in 0..64u32 {
+                    let fx = (x as f32) / 64.0 - 0.5;
+                    let fy = (y as f32) / 64.0 - 0.5;
+                    let rad = (fx * fx + fy * fy).sqrt();
+                    let (r, g, b) = if rad < 0.28 {
+                        (245.0, 95.0, 75.0)
+                    } else {
+                        (18.0, 90.0, 170.0)
+                    };
+                    let idx = ((y * 64 + x) * 3) as usize;
+                    rgb[idx] = (r * brightness).clamp(0.0, 255.0) as u8;
+                    rgb[idx + 1] = (g * brightness).clamp(0.0, 255.0) as u8;
+                    rgb[idx + 2] = (b * brightness).clamp(0.0, 255.0) as u8;
+                }
+            }
+            RgbImageFrame::new(64, 64, rgb).expect("reef frame")
+        };
+        let make_dark_box = |offset: f32| -> RgbImageFrame {
+            let mut rgb = vec![0u8; 64 * 64 * 3];
+            for y in 0..64u32 {
+                for x in 0..64u32 {
+                    let (r, g, b) = if ((x + y) % 8) < 4 {
+                        (40.0 + offset, 190.0, 60.0)
+                    } else {
+                        (15.0, 35.0, 20.0)
+                    };
+                    let idx = ((y * 64 + x) * 3) as usize;
+                    rgb[idx] = r.clamp(0.0, 255.0) as u8;
+                    rgb[idx + 1] = g as u8;
+                    rgb[idx + 2] = b as u8;
+                }
+            }
+            RgbImageFrame::new(64, 64, rgb).expect("box frame")
+        };
+
+        let vis_pipe = VisionFileOrFramePipeline::new();
+        let reef1 = vis_pipe.encode_rgb_frame(&make_reef(1.0), config.dim).expect("reef1");
+        let reef2 = vis_pipe.encode_rgb_frame(&make_reef(0.88), config.dim).expect("reef2");
+        let box1 = vis_pipe.encode_rgb_frame(&make_dark_box(0.0), config.dim).expect("box1");
+        let box2 = vis_pipe.encode_rgb_frame(&make_dark_box(12.0), config.dim).expect("box2");
+
+        let t_r = engine.step(SensoryInput::PerceptualFrame(reef1.clone())).expect("step reef1");
+        let c_reef = t_r
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                CognitiveAction::InducePerceptualConcept { assigned_id, .. } => Some(*assigned_id),
+                _ => None,
+            })
+            .expect("reef induces nameless concept");
+        let t_r2 = engine.step(SensoryInput::PerceptualFrame(reef2.clone())).expect("step reef2");
+        assert!(t_r2.active_concepts.iter().any(|(id, _, _)| *id == c_reef));
+
+        let t_box = engine.step(SensoryInput::PerceptualFrame(box1.clone())).expect("step box1");
+        let c_box = t_box
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                CognitiveAction::InducePerceptualConcept { assigned_id, .. } => Some(*assigned_id),
+                _ => None,
+            })
+            .expect("box induces nameless concept");
+        engine.step(SensoryInput::PerceptualFrame(box2)).expect("step box2");
+
+        let aud_pipe = AudioSpectrogramPipeline::new();
+        let wav_tone: Vec<f32> = (0..1024)
+            .map(|i| (i as f32 * 0.28).sin() * 0.6)
+            .collect();
+        let f_aud = aud_pipe.encode_waveform(&wav_tone, 8000, config.dim).expect("audio wave");
+        let t_aud = engine.step(SensoryInput::PerceptualFrame(f_aud)).expect("step audio");
+        assert!(t_aud
+            .actions
+            .iter()
+            .any(|a| matches!(a, CognitiveAction::InducePerceptualConcept { modality, .. } if *modality == ModalityId::audio())));
+
+        // Teach identity between nameless reef image concept and `'coral'` word concept.
+        assert!(engine.teach_identity(c_reef, c_coral));
+
+        // Sleep consolidates both UnifyConcepts AND GPU vision adapter adaptation.
+        let mut saw_unify = false;
+        let mut saw_adapter_sleep = false;
+        for _ in 0..6 {
+            let t = engine.step(SensoryInput::Idle).expect("idle tick");
+            for a in &t.actions {
+                if matches!(a, CognitiveAction::UnifyConcepts { keep, absorbed, .. } if *keep == c_coral && *absorbed == c_reef) {
+                    saw_unify = true;
+                }
+                if matches!(a, CognitiveAction::ConsolidatePerceptualAdapter { modality, anchor_retention, .. } if *modality == ModalityId::vision() && *anchor_retention >= 0.85) {
+                    saw_adapter_sleep = true;
+                }
+            }
+            if saw_unify && saw_adapter_sleep {
+                break;
+            }
+        }
+        assert!(saw_unify, "expected sleep UnifyConcepts for coral");
+        assert!(saw_adapter_sleep, "expected sleep ConsolidatePerceptualAdapter for vision");
+        assert!(engine.perceptual_adapter_updates() >= 1);
+
+        // Save live session & reload into fresh engine: adapted vision adapter restores cleanly.
+        let tmp_dir = std::env::temp_dir().join(format!("noema_perc_sess_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        save_live_session(&engine, &tmp_dir).expect("save session");
+
+        let (re_mem, re_lrn) = load_live_session(&tmp_dir)
+            .expect("load ok")
+            .expect("session present");
+        let mut engine2 = CognitiveEngine::new(
+            WorkspaceModel::new(&config, &device),
+            re_mem,
+            config.clone(),
+            device,
+        )
+        .with_frame_learner(re_lrn)
+        .with_sleep_config(SleepConfig {
+            idle_trigger_streak: 32,
+            ..Default::default()
+        });
+        let neural_rep = load_session_neural_state_into_engine(&mut engine2, &tmp_dir)
+            .expect("neural load");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert_eq!(neural_rep.loaded_perceptual_adapters, 1);
+        let post_r = engine2
+            .step(SensoryInput::PerceptualFrame(reef2))
+            .expect("post reload reef2");
+        assert!(
+            post_r.active_concepts.iter().any(|(id, lbl, _)| *id == c_coral && lbl == "coral"),
+            "expected post-reload vision frame to activate 'coral', got {:?}",
+            post_r.active_concepts
+        );
+        for _ in 0..8 {
+            engine2.step(SensoryInput::Idle).expect("decay working activations");
+        }
+        let post_box = engine2
+            .step(SensoryInput::PerceptualFrame(box1))
+            .expect("post reload box1");
+        assert_eq!(
+            post_box.active_concepts.first().map(|(id, _, _)| *id),
+            Some(c_box),
+            "expected unrelated object to hit {c_box}, got {:?}",
+            post_box.active_concepts
+        );
+        assert!(
+            !post_box.active_concepts.iter().any(|(id, _, _)| *id == c_coral),
+            "unrelated object should remain distinct from coral"
         );
     }
 }

@@ -1,0 +1,1905 @@
+//! Real perceptual front-end pipelines (`VisionFileOrFramePipeline`, `AudioSpectrogramPipeline`,
+//! `SensorTelemetryPipeline`) extracting view-, loudness-, and scale-tolerant descriptors into
+//! fixed-size feature spaces (`96d` / `64d` / `48d`) and projecting into `noema`'s `256d` concept space.
+
+use std::f32::consts::{PI, TAU};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use image::{ImageFormat, ImageReader, RgbImage};
+use noema_core::{
+    LanguageTag, ModalityId, SensoryFrame, deterministic_unit_vec, l2_norm, l2_normalize,
+    stable_hash,
+};
+
+use crate::input_pipeline::InputPipeline;
+use crate::model::WorkspaceError;
+
+/// Descriptor dimensionality emitted by [`VisionFileOrFramePipeline`].
+pub const PERCEPTUAL_VISION_FEAT_DIM: usize = 96;
+/// Descriptor dimensionality emitted by [`AudioSpectrogramPipeline`].
+pub const PERCEPTUAL_AUDIO_FEAT_DIM: usize = 64;
+/// Descriptor dimensionality emitted by [`SensorTelemetryPipeline`].
+pub const PERCEPTUAL_SENSOR_FEAT_DIM: usize = 48;
+
+/// Builds the deterministic frozen Johnson-Lindenstrauss base projection matrix `[in_dim, out_dim]`
+/// (row-major) shared between [`project_perceptual_base`] and neural `ModalAdapterModule`s.
+pub fn base_projection_matrix(modality: &ModalityId, in_dim: usize, out_dim: usize) -> Vec<f32> {
+    let mut matrix = Vec::with_capacity(in_dim.saturating_mul(out_dim));
+    for idx in 0..in_dim {
+        let mut key = Vec::with_capacity(modality.as_str().len() + 32);
+        key.extend_from_slice(b"noema:perceptual_base:v1:");
+        key.extend_from_slice(modality.as_str().as_bytes());
+        key.push(b':');
+        key.extend_from_slice(&(idx as u64).to_le_bytes());
+        let basis = deterministic_unit_vec(stable_hash(&key), out_dim);
+        matrix.extend_from_slice(&basis);
+    }
+    matrix
+}
+
+/// Projects raw perceptual descriptor features into the unit-normalized `dim`-dimensional conceptual space
+/// using the modality's deterministic frozen base projection.
+pub fn project_perceptual_base(
+    modality: &ModalityId,
+    raw_features: &[f32],
+    dim: usize,
+) -> Result<Vec<f32>, WorkspaceError> {
+    if dim == 0 || raw_features.is_empty() {
+        return Err(WorkspaceError::InvalidConfig(format!(
+            "cannot project empty raw features or zero dim for modality '{}'",
+            modality
+        )));
+    }
+    let norm_in = l2_normalize(raw_features);
+    if l2_norm(&norm_in) <= 1e-6 {
+        return Err(WorkspaceError::InvalidConfig(format!(
+            "zero-energy perceptual feature vector for modality '{}'",
+            modality
+        )));
+    }
+
+    let matrix = base_projection_matrix(modality, norm_in.len(), dim);
+    let mut out = vec![0.0f32; dim];
+    for (idx, &v) in norm_in.iter().enumerate() {
+        if !v.is_finite() || v.abs() <= 1e-7 {
+            continue;
+        }
+        let start = idx * dim;
+        if let Some(row) = matrix.get(start..start + dim) {
+            for (dst, &b) in out.iter_mut().zip(row.iter()) {
+                *dst += v * b;
+            }
+        }
+    }
+
+    let unit = l2_normalize(&out);
+    if l2_norm(&unit) <= 1e-6 {
+        return Err(WorkspaceError::InvalidConfig(format!(
+            "degenerate perceptual projection for modality '{}'",
+            modality
+        )));
+    }
+    Ok(unit)
+}
+
+fn push_zero_mean_block(dst: &mut Vec<f32>, raw: &[f32], weight: f32) {
+    if raw.is_empty() {
+        return;
+    }
+    let mut sum = 0.0f32;
+    let mut cnt = 0usize;
+    for &v in raw {
+        if v.is_finite() {
+            sum += v;
+            cnt += 1;
+        }
+    }
+    let mean = if cnt > 0 { sum / (cnt as f32) } else { 0.0 };
+    let centered: Vec<f32> = raw
+        .iter()
+        .map(|&v| if v.is_finite() { v - mean } else { 0.0 })
+        .collect();
+    let norm = l2_norm(&centered);
+    if norm > 1e-6 {
+        for c in centered {
+            dst.push((c / norm) * weight);
+        }
+    } else {
+        dst.extend(std::iter::repeat_n(0.0, raw.len()));
+    }
+}
+
+fn push_signed_block(dst: &mut Vec<f32>, raw: &[f32], weight: f32) {
+    if raw.is_empty() {
+        return;
+    }
+    let clean: Vec<f32> = raw
+        .iter()
+        .map(|&v| if v.is_finite() { v } else { 0.0 })
+        .collect();
+    let norm = l2_norm(&clean);
+    if norm > 1e-6 {
+        for c in clean {
+            dst.push((c / norm) * weight);
+        }
+    } else {
+        dst.extend(std::iter::repeat_n(0.0, raw.len()));
+    }
+}
+
+// ============================================================================
+// Vision / Video Perceptual Pipeline (96d)
+// ============================================================================
+
+/// Interleaved 8-bit sRGB image buffer (`[height, width, 3]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RgbImageFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+}
+
+impl RgbImageFrame {
+    /// Constructs a validated RGB image buffer (`rgb.len() == width * height * 3`).
+    pub fn new(width: u32, height: u32, rgb: Vec<u8>) -> Result<Self, WorkspaceError> {
+        if width == 0 || height == 0 {
+            return Err(WorkspaceError::InvalidConfig(
+                "image width and height must be non-zero".to_string(),
+            ));
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(3))
+            .ok_or_else(|| WorkspaceError::InvalidConfig("image dimensions overflow".to_string()))?;
+        if rgb.len() != expected {
+            return Err(WorkspaceError::InvalidConfig(format!(
+                "image buffer length {} does not match {width}x{height}x3 ({expected})",
+                rgb.len()
+            )));
+        }
+        Ok(Self { width, height, rgb })
+    }
+
+    /// Decodes a `.png`, `.jpg`/`.jpeg`, or binary `.ppm` (P6) image from disk into RGB8.
+    pub fn from_file(path: &Path) -> Result<Self, WorkspaceError> {
+        if path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ppm"))
+        {
+            if let Ok(ppm) = parse_ppm_p6(path) {
+                return Ok(ppm);
+            }
+        }
+        let reader = ImageReader::open(path)
+            .map_err(|e| WorkspaceError::Store(format!("failed opening image '{}': {e}", path.display())))?
+            .with_guessed_format()
+            .map_err(|e| WorkspaceError::Store(format!("failed guessing format '{}': {e}", path.display())))?;
+        let dyn_img = reader
+            .decode()
+            .map_err(|e| WorkspaceError::Store(format!("failed decoding image '{}': {e}", path.display())))?;
+        let rgb8 = dyn_img.to_rgb8();
+        let (w, h) = rgb8.dimensions();
+        Self::new(w, h, rgb8.into_raw())
+    }
+
+    /// Encodes and writes the frame to `path` as a PNG image.
+    pub fn save_png(&self, path: &Path) -> Result<(), WorkspaceError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| WorkspaceError::Store(format!("failed creating image dir: {e}")))?;
+            }
+        }
+        let img = RgbImage::from_raw(self.width, self.height, self.rgb.clone()).ok_or_else(|| {
+            WorkspaceError::InvalidConfig("invalid RGB buffer for PNG encode".to_string())
+        })?;
+        img.save_with_format(path, ImageFormat::Png)
+            .map_err(|e| WorkspaceError::Store(format!("failed writing PNG '{}': {e}", path.display())))
+    }
+}
+
+fn parse_ppm_p6(path: &Path) -> Result<RgbImageFrame, WorkspaceError> {
+    let bytes = fs::read(path)
+        .map_err(|e| WorkspaceError::Store(format!("failed reading PPM '{}': {e}", path.display())))?;
+    let mut pos = 0usize;
+    let next_token = |data: &[u8], cursor: &mut usize| -> Result<String, WorkspaceError> {
+        while *cursor < data.len() {
+            let b = data[*cursor];
+            if b.is_ascii_whitespace() {
+                *cursor += 1;
+            } else if b == b'#' {
+                while *cursor < data.len() && data[*cursor] != b'\n' {
+                    *cursor += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        let start = *cursor;
+        while *cursor < data.len() && !data[*cursor].is_ascii_whitespace() {
+            *cursor += 1;
+        }
+        String::from_utf8(data[start..*cursor].to_vec())
+            .map_err(|e| WorkspaceError::Store(format!("invalid PPM header: {e}")))
+    };
+
+    let magic = next_token(&bytes, &mut pos)?;
+    if magic != "P6" {
+        return Err(WorkspaceError::Store("not a binary P6 PPM".to_string()));
+    }
+    let w: u32 = next_token(&bytes, &mut pos)?
+        .parse()
+        .map_err(|_| WorkspaceError::Store("invalid PPM width".to_string()))?;
+    let h: u32 = next_token(&bytes, &mut pos)?
+        .parse()
+        .map_err(|_| WorkspaceError::Store("invalid PPM height".to_string()))?;
+    let maxval: u32 = next_token(&bytes, &mut pos)?
+        .parse()
+        .map_err(|_| WorkspaceError::Store("invalid PPM maxval".to_string()))?;
+    if maxval != 255 {
+        return Err(WorkspaceError::Store("unsupported PPM maxval (expected 255)".to_string()));
+    }
+    if pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    let needed = (w as usize) * (h as usize) * 3;
+    let payload = bytes
+        .get(pos..pos + needed)
+        .ok_or_else(|| WorkspaceError::Store("truncated PPM pixel payload".to_string()))?;
+    RgbImageFrame::new(w, h, payload.to_vec())
+}
+
+/// Raw visual input supported by [`VisionFileOrFramePipeline`].
+#[derive(Debug, Clone)]
+pub enum VisionRawInput {
+    ImageFile(PathBuf),
+    RgbFrame(RgbImageFrame),
+    VideoClip(Vec<RgbImageFrame>),
+}
+
+/// Real multi-resolution, view-tolerant image & video front-end pipeline extracting a `96d`
+/// descriptor and projecting into `256d` (carrying `raw_features` for sleep adapter plasticity).
+#[derive(Debug, Clone, Default)]
+pub struct VisionFileOrFramePipeline;
+
+impl VisionFileOrFramePipeline {
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// Decodes an image file (`.png`/`.jpg`/`.jpeg`/`.ppm`) and encodes a perceptual [`SensoryFrame`].
+    pub fn encode_file(&self, path: &Path, dim: usize) -> Result<SensoryFrame, WorkspaceError> {
+        let frame = RgbImageFrame::from_file(path)?;
+        self.encode_captioned_frame(&frame, None, Some(path), dim)
+    }
+
+    /// Encodes an [`RgbImageFrame`] into a [`ModalityId::vision()`] [`SensoryFrame`].
+    pub fn encode_rgb_frame(
+        &self,
+        frame: &RgbImageFrame,
+        dim: usize,
+    ) -> Result<SensoryFrame, WorkspaceError> {
+        self.encode_captioned_frame(frame, None, None, dim)
+    }
+
+    /// Encodes an [`RgbImageFrame`] with an optional linguistic caption into a [`SensoryFrame`].
+    pub fn encode_captioned(
+        &self,
+        frame: &RgbImageFrame,
+        caption: Option<(LanguageTag, String)>,
+        dim: usize,
+    ) -> Result<SensoryFrame, WorkspaceError> {
+        self.encode_captioned_frame(frame, caption, None, dim)
+    }
+
+    /// Encodes a sequence of video frames into a [`ModalityId::video()`] [`SensoryFrame`].
+    pub fn encode_video_clip(
+        &self,
+        frames: &[RgbImageFrame],
+        dim: usize,
+    ) -> Result<SensoryFrame, WorkspaceError> {
+        if frames.is_empty() {
+            return Err(WorkspaceError::InvalidConfig(
+                "video clip cannot be empty".to_string(),
+            ));
+        }
+        let max_sampled = 12usize;
+        let step = (frames.len() / max_sampled).max(1);
+        let mut sampled_indices: Vec<usize> = (0..frames.len()).step_by(step).collect();
+        if sampled_indices.len() > max_sampled {
+            sampled_indices.truncate(max_sampled);
+        }
+
+        let mut acc = vec![0.0f32; PERCEPTUAL_VISION_FEAT_DIM];
+        let mut prev_lum: Option<Vec<f32>> = None;
+        let mut motion_energy = 0.0f32;
+        let mut motion_pairs = 0usize;
+
+        for &idx in &sampled_indices {
+            if let Some(frame) = frames.get(idx) {
+                let feat = extract_vision_descriptor_96(frame);
+                for (dst, &src) in acc.iter_mut().zip(feat.iter()) {
+                    *dst += src;
+                }
+                let rgb32 = resize_center_crop_rgb(frame, 1.0, 32, 32);
+                let lum = rgb_to_luminance(&rgb32);
+                if let Some(ref prev) = prev_lum {
+                    let diff: f32 = lum
+                        .iter()
+                        .zip(prev.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .sum::<f32>()
+                        / (lum.len().max(1) as f32);
+                    motion_energy += diff;
+                    motion_pairs += 1;
+                }
+                prev_lum = Some(lum);
+            }
+        }
+        let inv = 1.0 / (sampled_indices.len().max(1) as f32);
+        for v in &mut acc {
+            *v *= inv;
+        }
+        if motion_pairs > 0 {
+            let mean_motion = motion_energy / (motion_pairs as f32);
+            // Modulate the temporal motion summary into the last crop smoothness slot cleanly.
+            if let Some(last) = acc.last_mut() {
+                *last += ((mean_motion - 0.08) * 3.0).clamp(-0.6, 0.6);
+            }
+        }
+        let raw_features = l2_normalize(&acc);
+        let modality = ModalityId::video();
+        let embedding = project_perceptual_base(&modality, &raw_features, dim)?;
+        Ok(SensoryFrame {
+            modality,
+            embedding,
+            raw_features: Some(raw_features),
+            text: None,
+            salience: 1.0,
+            source_summary: Some(format!("VideoClip(frames={})", frames.len())),
+        })
+    }
+
+    fn encode_captioned_frame(
+        &self,
+        frame: &RgbImageFrame,
+        caption: Option<(LanguageTag, String)>,
+        path: Option<&Path>,
+        dim: usize,
+    ) -> Result<SensoryFrame, WorkspaceError> {
+        let raw_features = extract_vision_descriptor_96(frame);
+        let modality = ModalityId::vision();
+        let embedding = project_perceptual_base(&modality, &raw_features, dim)?;
+        let summary = match path {
+            Some(p) => format!(
+                "VisionFile({}x{}, {})",
+                frame.width,
+                frame.height,
+                p.file_name().and_then(|s| s.to_str()).unwrap_or("image")
+            ),
+            None => format!("VisionRgb({}x{})", frame.width, frame.height),
+        };
+        Ok(SensoryFrame {
+            modality,
+            embedding,
+            raw_features: Some(raw_features),
+            text: caption,
+            salience: 1.0,
+            source_summary: Some(summary),
+        })
+    }
+}
+
+impl InputPipeline for VisionFileOrFramePipeline {
+    type RawInput = VisionRawInput;
+
+    fn modality(&self) -> ModalityId {
+        ModalityId::vision()
+    }
+
+    fn encode_frame(&self, raw: Self::RawInput, dim: usize) -> Result<SensoryFrame, WorkspaceError> {
+        match raw {
+            VisionRawInput::ImageFile(path) => self.encode_file(&path, dim),
+            VisionRawInput::RgbFrame(frame) => self.encode_rgb_frame(&frame, dim),
+            VisionRawInput::VideoClip(frames) => self.encode_video_clip(&frames, dim),
+        }
+    }
+}
+
+fn resize_center_crop_rgb(
+    frame: &RgbImageFrame,
+    crop_frac: f32,
+    dst_w: usize,
+    dst_h: usize,
+) -> Vec<f32> {
+    let sw = frame.width as f32;
+    let sh = frame.height as f32;
+    let frac = crop_frac.clamp(0.2, 1.0);
+    let cw = sw * frac;
+    let ch = sh * frac;
+    let x0 = (sw - cw) * 0.5;
+    let y0 = (sh - ch) * 0.5;
+
+    let max_x = (frame.width.saturating_sub(1)) as usize;
+    let max_y = (frame.height.saturating_sub(1)) as usize;
+    let w_usize = frame.width as usize;
+
+    let mut out = Vec::with_capacity(dst_w * dst_h * 3);
+    for dy in 0..dst_h {
+        let fy = if dst_h > 1 {
+            (dy as f32) / ((dst_h - 1) as f32)
+        } else {
+            0.5
+        };
+        let sy = (y0 + fy * (ch - 1.0).max(0.0)).clamp(0.0, max_y as f32);
+        let y_lo = (sy.floor() as usize).min(max_y);
+        let y_hi = (y_lo + 1).min(max_y);
+        let wy = sy - (y_lo as f32);
+
+        for dx in 0..dst_w {
+            let fx = if dst_w > 1 {
+                (dx as f32) / ((dst_w - 1) as f32)
+            } else {
+                0.5
+            };
+            let sx = (x0 + fx * (cw - 1.0).max(0.0)).clamp(0.0, max_x as f32);
+            let x_lo = (sx.floor() as usize).min(max_x);
+            let x_hi = (x_lo + 1).min(max_x);
+            let wx = sx - (x_lo as f32);
+
+            let i00 = (y_lo * w_usize + x_lo) * 3;
+            let i10 = (y_lo * w_usize + x_hi) * 3;
+            let i01 = (y_hi * w_usize + x_lo) * 3;
+            let i11 = (y_hi * w_usize + x_hi) * 3;
+
+            for c in 0..3 {
+                let v00 = frame.rgb.get(i00 + c).copied().unwrap_or(0) as f32;
+                let v10 = frame.rgb.get(i10 + c).copied().unwrap_or(0) as f32;
+                let v01 = frame.rgb.get(i01 + c).copied().unwrap_or(0) as f32;
+                let v11 = frame.rgb.get(i11 + c).copied().unwrap_or(0) as f32;
+                let top = v00 * (1.0 - wx) + v10 * wx;
+                let bot = v01 * (1.0 - wx) + v11 * wx;
+                out.push((top * (1.0 - wy) + bot * wy) / 255.0);
+            }
+        }
+    }
+    out
+}
+
+fn rgb_to_luminance(rgb: &[f32]) -> Vec<f32> {
+    rgb.as_chunks::<3>()
+        .0
+        .iter()
+        .map(|px| 0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2])
+        .collect()
+}
+
+fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let delta = max_c - min_c;
+    let s = if max_c > 1e-6 { delta / max_c } else { 0.0 };
+    let h = if delta <= 1e-6 {
+        0.0
+    } else if (max_c - r).abs() <= 1e-6 {
+        ((g - b) / delta).rem_euclid(6.0) / 6.0
+    } else if (max_c - g).abs() <= 1e-6 {
+        (((b - r) / delta) + 2.0) / 6.0
+    } else {
+        (((r - g) / delta) + 4.0) / 6.0
+    };
+    (h.clamp(0.0, 0.9999), s.clamp(0.0, 1.0), max_c.clamp(0.0, 1.0))
+}
+
+fn z_score_luminance(lum: &[f32]) -> Vec<f32> {
+    if lum.is_empty() {
+        return Vec::new();
+    }
+    let n = lum.len() as f32;
+    let mean = lum.iter().sum::<f32>() / n;
+    let var = lum
+        .iter()
+        .map(|&v| {
+            let d = v - mean;
+            d * d
+        })
+        .sum::<f32>()
+        / n;
+    let std = var.sqrt().max(0.05);
+    lum.iter().map(|&v| (v - mean) / std).collect()
+}
+
+fn sobel_orientation_bins_and_grad(lum_z: &[f32], w: usize, h: usize) -> ([f32; 8], Vec<f32>) {
+    let mut bins = [0.0f32; 8];
+    let mut grads = vec![0.0f32; w * h];
+    if w < 3 || h < 3 {
+        return (bins, grads);
+    }
+    for y in 1..(h - 1) {
+        for x in 1..(w - 1) {
+            let p = |px: usize, py: usize| lum_z[py * w + px];
+            let gx = -p(x - 1, y - 1) + p(x + 1, y - 1) - 2.0 * p(x - 1, y) + 2.0 * p(x + 1, y)
+                - p(x - 1, y + 1)
+                + p(x + 1, y + 1);
+            let gy = -p(x - 1, y - 1) - 2.0 * p(x, y - 1) - p(x + 1, y - 1)
+                + p(x - 1, y + 1)
+                + 2.0 * p(x, y + 1)
+                + p(x + 1, y + 1);
+            let mag = (gx * gx + gy * gy).sqrt();
+            grads[y * w + x] = mag;
+            if mag > 0.08 {
+                let angle = gy.atan2(gx).rem_euclid(PI);
+                let bin = ((angle / PI) * 8.0).floor() as usize % 8;
+                bins[bin] += mag;
+            }
+        }
+    }
+    (bins, grads)
+}
+
+fn crop_structural_stats(frame: &RgbImageFrame, crop_frac: f32) -> [f32; 6] {
+    let rgb = resize_center_crop_rgb(frame, crop_frac, 32, 32);
+    let lum = rgb_to_luminance(&rgb);
+    let lum_z = z_score_luminance(&lum);
+    let (_, grads) = sobel_orientation_bins_and_grad(&lum_z, 32, 32);
+
+    let mut chrom_sum = 0.0f32;
+    let mut grad_sum = 0.0f32;
+    let mut inner_grad = 0.0f32;
+    let mut inner_cnt = 0.0f32;
+    let mut outer_grad = 0.0f32;
+    let mut outer_cnt = 0.0f32;
+    let mut in_rg = 0.0f32;
+    let mut in_by = 0.0f32;
+    let mut out_rg = 0.0f32;
+    let mut out_by = 0.0f32;
+    let mut lum_hist = [0.0f32; 8];
+
+    for y in 0..32usize {
+        for x in 0..32usize {
+            let idx = y * 32 + x;
+            let r = rgb[idx * 3];
+            let g = rgb[idx * 3 + 1];
+            let b = rgb[idx * 3 + 2];
+            let s = r + g + b + 0.15;
+            let rg = (r - g) / s;
+            let by = (0.5 * (r + g) - b) / s;
+            chrom_sum += rg.abs() + by.abs();
+            let gm = grads[idx];
+            grad_sum += gm;
+
+            let dx = ((x as f32) + 0.5) / 16.0 - 1.0;
+            let dy = ((y as f32) + 0.5) / 16.0 - 1.0;
+            let rad = (dx * dx + dy * dy).sqrt();
+            if rad < 0.55 {
+                inner_grad += gm;
+                in_rg += rg;
+                in_by += by;
+                inner_cnt += 1.0;
+            } else {
+                outer_grad += gm;
+                out_rg += rg;
+                out_by += by;
+                outer_cnt += 1.0;
+            }
+            let z01 = ((lum_z[idx] * 0.45).tanh() * 0.5 + 0.5).clamp(0.0, 0.9999);
+            lum_hist[(z01 * 8.0) as usize] += 1.0;
+        }
+    }
+
+    let n = 1024.0f32;
+    let mean_chrom = chrom_sum / n - 0.18;
+    let mean_grad = grad_sum / n - 0.55;
+    let salience_diff =
+        (inner_grad / inner_cnt.max(1.0)) - (outer_grad / outer_cnt.max(1.0));
+    let fg_bg_dist = (((in_rg / inner_cnt.max(1.0)) - (out_rg / outer_cnt.max(1.0))).powi(2)
+        + ((in_by / inner_cnt.max(1.0)) - (out_by / outer_cnt.max(1.0))).powi(2))
+    .sqrt()
+        - 0.08;
+
+    let mut entropy = 0.0f32;
+    for c in lum_hist {
+        let p = c / n;
+        if p > 1e-6 {
+            entropy -= p * p.ln();
+        }
+    }
+    let entropy_norm = entropy / (8.0f32.ln()) - 0.72;
+
+    let mut lap_energy = 0.0f32;
+    for y in 1..31usize {
+        for x in 1..31usize {
+            let center = lum_z[y * 32 + x];
+            let avg4 = 0.25
+                * (lum_z[y * 32 + x - 1]
+                    + lum_z[y * 32 + x + 1]
+                    + lum_z[(y - 1) * 32 + x]
+                    + lum_z[(y + 1) * 32 + x]);
+            lap_energy += (center - avg4).abs();
+        }
+    }
+    let lap_norm = (lap_energy / 900.0) - 0.18;
+
+    [
+        mean_chrom,
+        mean_grad * 0.35,
+        salience_diff * 0.45,
+        fg_bg_dist,
+        entropy_norm,
+        lap_norm,
+    ]
+}
+
+/// Extracts a `96d` multi-resolution, view-tolerant, zero-mean normalized visual descriptor.
+pub fn extract_vision_descriptor_96(frame: &RgbImageFrame) -> Vec<f32> {
+    let rgb64 = resize_center_crop_rgb(frame, 1.0, 64, 64);
+    let lum64 = rgb_to_luminance(&rgb64);
+    let lum64_z = z_score_luminance(&lum64);
+
+    // Block 1 (36d): Global & center-weighted foreground HSV histograms.
+    let mut hue_global = [0.0f32; 12];
+    let mut sat_global = [0.0f32; 6];
+    let mut val_global = [0.0f32; 6];
+    let mut hue_fg = [0.0f32; 12];
+
+    // Block 2 (18d): 3 concentric radial rings (illumination-normalized chromaticity).
+    let mut ring_sum = [[0.0f32; 3]; 3];
+    let mut ring_sq = [[0.0f32; 3]; 3];
+    let mut ring_cnt = [0.0f32; 3];
+
+    for y in 0..64usize {
+        for x in 0..64usize {
+            let idx = y * 64 + x;
+            let r = rgb64[idx * 3];
+            let g = rgb64[idx * 3 + 1];
+            let b = rgb64[idx * 3 + 2];
+            let (h, s, _) = rgb_to_hsv(r, g, b);
+            let h_bin = ((h * 12.0).floor() as usize).min(11);
+            let s_bin = ((s * 6.0).floor() as usize).min(5);
+            let v_rel = ((lum64_z[idx] * 0.5).tanh() * 0.5 + 0.5).clamp(0.0, 0.9999);
+            let v_bin = ((v_rel * 6.0).floor() as usize).min(5);
+
+            let dx = ((x as f32) + 0.5) / 32.0 - 1.0;
+            let dy = ((y as f32) + 0.5) / 32.0 - 1.0;
+            let rad2 = dx * dx + dy * dy;
+            let fg_w = (-rad2 / (2.0 * 0.38 * 0.38)).exp();
+
+            let color_w = s + 0.05;
+            hue_global[h_bin] += color_w;
+            sat_global[s_bin] += 1.0;
+            val_global[v_bin] += 1.0;
+            hue_fg[h_bin] += fg_w * (s + 0.08);
+
+            let chrom_s = r + g + b + 0.15;
+            let rg = (r - g) / chrom_s;
+            let by = (0.5 * (r + g) - b) / chrom_s;
+            let lc = lum64_z[idx] * 0.25;
+            let rad = rad2.sqrt();
+            let ring_idx = if rad < 0.35 {
+                0
+            } else if rad < 0.68 {
+                1
+            } else {
+                2
+            };
+            ring_sum[ring_idx][0] += rg;
+            ring_sum[ring_idx][1] += by;
+            ring_sum[ring_idx][2] += lc;
+            ring_sq[ring_idx][0] += rg * rg;
+            ring_sq[ring_idx][1] += by * by;
+            ring_sq[ring_idx][2] += lc * lc;
+            ring_cnt[ring_idx] += 1.0;
+        }
+    }
+
+    let mut ring_feats = Vec::with_capacity(18);
+    for r_i in 0..3 {
+        let cnt = ring_cnt[r_i].max(1.0);
+        let m0 = ring_sum[r_i][0] / cnt;
+        let m1 = ring_sum[r_i][1] / cnt;
+        let m2 = ring_sum[r_i][2] / cnt;
+        let s0 = (ring_sq[r_i][0] / cnt - m0 * m0).max(0.0).sqrt() - 0.10;
+        let s1 = (ring_sq[r_i][1] / cnt - m1 * m1).max(0.0).sqrt() - 0.10;
+        let s2 = (ring_sq[r_i][2] / cnt - m2 * m2).max(0.0).sqrt() - 0.20;
+        ring_feats.extend_from_slice(&[m0, m1, m2, s0, s1, s2]);
+    }
+
+    // Block 3 (24d): Multi-scale Sobel edge orientations + patch texture variance.
+    let (sobel64, grads64) = sobel_orientation_bins_and_grad(&lum64_z, 64, 64);
+    let rgb32 = resize_center_crop_rgb(frame, 1.0, 32, 32);
+    let lum32 = rgb_to_luminance(&rgb32);
+    let lum32_z = z_score_luminance(&lum32);
+    let (sobel32, grads32) = sobel_orientation_bins_and_grad(&lum32_z, 32, 32);
+
+    // 4x4 grid (16x16 patches on 64x64) luminance variance + gradient density stats -> 8 dims.
+    let mut patch_vars = Vec::with_capacity(16);
+    let mut patch_grads = Vec::with_capacity(16);
+    for py in 0..4usize {
+        for px in 0..4usize {
+            let mut sum = 0.0f32;
+            let mut sq = 0.0f32;
+            let mut g_sum = 0.0f32;
+            for yy in (py * 16)..((py + 1) * 16) {
+                for xx in (px * 16)..((px + 1) * 16) {
+                    let v = lum64_z[yy * 64 + xx];
+                    sum += v;
+                    sq += v * v;
+                    g_sum += grads64[yy * 64 + xx];
+                }
+            }
+            let n = 256.0f32;
+            let m = sum / n;
+            patch_vars.push((sq / n - m * m).max(0.0));
+            patch_grads.push(g_sum / n);
+        }
+    }
+    let mean_pv = patch_vars.iter().sum::<f32>() / 16.0;
+    let std_pv = (patch_vars.iter().map(|v| (v - mean_pv).powi(2)).sum::<f32>() / 16.0)
+        .sqrt();
+    let max_pv = patch_vars.iter().copied().fold(0.0f32, f32::max);
+    let mean_pg = patch_grads.iter().sum::<f32>() / 16.0;
+    let std_pg = (patch_grads.iter().map(|v| (v - mean_pg).powi(2)).sum::<f32>() / 16.0)
+        .sqrt();
+
+    let center_pg = (patch_grads[5] + patch_grads[6] + patch_grads[9] + patch_grads[10]) * 0.25;
+    let border_pg = (patch_grads[0] + patch_grads[3] + patch_grads[12] + patch_grads[15]) * 0.25;
+    let top_pg: f32 = patch_grads[0..8].iter().sum::<f32>() / 8.0;
+    let bot_pg: f32 = patch_grads[8..16].iter().sum::<f32>() / 8.0;
+    let fine_coarse_ratio =
+        ((mean_pg / (grads32.iter().sum::<f32>() / 1024.0).max(0.1)) - 1.0).clamp(-1.0, 1.0);
+
+    let texture_stats = [
+        mean_pv - 0.55,
+        std_pv - 0.22,
+        max_pv - 1.0,
+        mean_pg * 0.35 - 0.25,
+        std_pg * 0.45 - 0.12,
+        (center_pg - border_pg) * 0.40,
+        (top_pg - bot_pg) * 0.40,
+        fine_coarse_ratio,
+    ];
+
+    // Block 4 (18d): Multi-crop (full, 75%, 55%) structural descriptors.
+    let mut multicrop = Vec::with_capacity(18);
+    for &frac in &[1.0f32, 0.75, 0.55] {
+        multicrop.extend_from_slice(&crop_structural_stats(frame, frac));
+    }
+
+    let mut feat = Vec::with_capacity(PERCEPTUAL_VISION_FEAT_DIM);
+    push_zero_mean_block(&mut feat, &hue_global, 1.35);
+    push_zero_mean_block(&mut feat, &sat_global, 0.85);
+    push_zero_mean_block(&mut feat, &val_global, 0.65);
+    push_zero_mean_block(&mut feat, &hue_fg, 1.25);
+    push_signed_block(&mut feat, &ring_feats, 1.25);
+    push_zero_mean_block(&mut feat, &sobel64, 1.00);
+    push_zero_mean_block(&mut feat, &sobel32, 0.90);
+    push_signed_block(&mut feat, &texture_stats, 0.85);
+    push_signed_block(&mut feat, &multicrop, 0.80);
+
+    debug_assert_eq!(feat.len(), PERCEPTUAL_VISION_FEAT_DIM);
+    let norm = l2_normalize(&feat);
+    if l2_norm(&norm) <= 1e-6 {
+        let mut fallback = vec![0.0f32; PERCEPTUAL_VISION_FEAT_DIM];
+        fallback[0] = 1.0;
+        fallback
+    } else {
+        norm
+    }
+}
+
+// ============================================================================
+// Audio Spectrogram Perceptual Pipeline (64d)
+// ============================================================================
+
+/// Reads an uncompressed PCM (8/16/24/32-bit) or IEEE 32-bit float RIFF/WAVE file, downmixing
+/// multi-channel recordings cleanly to mono `f32` samples in `[-1.0, 1.0]`.
+pub fn read_wav_mono(path: &Path) -> Result<(Vec<f32>, u32), WorkspaceError> {
+    let bytes = fs::read(path)
+        .map_err(|e| WorkspaceError::Store(format!("failed reading WAV '{}': {e}", path.display())))?;
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(WorkspaceError::Store(format!(
+            "invalid RIFF/WAVE header in '{}'",
+            path.display()
+        )));
+    }
+
+    let mut pos = 12usize;
+    let mut audio_format: Option<u16> = None;
+    let mut channels: u16 = 0;
+    let mut sample_rate: u32 = 0;
+    let mut bits_per_sample: u16 = 0;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while pos + 8 <= bytes.len() {
+        let chunk_id = &bytes[pos..pos + 4];
+        let chunk_size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        pos += 8;
+        let end = pos.saturating_add(chunk_size).min(bytes.len());
+        let chunk = &bytes[pos..end];
+        if chunk_id == b"fmt " {
+            if chunk.len() < 16 {
+                return Err(WorkspaceError::Store("truncated WAV fmt chunk".to_string()));
+            }
+            let raw_fmt = u16::from_le_bytes([chunk[0], chunk[1]]);
+            channels = u16::from_le_bytes([chunk[2], chunk[3]]);
+            sample_rate = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            bits_per_sample = u16::from_le_bytes([chunk[14], chunk[15]]);
+            audio_format = Some(if raw_fmt == 0xFFFE && chunk.len() >= 26 {
+                u16::from_le_bytes([chunk[24], chunk[25]])
+            } else {
+                raw_fmt
+            });
+        } else if chunk_id == b"data" {
+            data_slice = Some(chunk);
+        }
+        pos = end + (chunk_size % 2);
+    }
+
+    let fmt = audio_format.ok_or_else(|| WorkspaceError::Store("missing WAV fmt chunk".to_string()))?;
+    let payload = data_slice.ok_or_else(|| WorkspaceError::Store("missing WAV data chunk".to_string()))?;
+    if channels == 0 || sample_rate == 0 {
+        return Err(WorkspaceError::InvalidConfig(
+            "WAV channels and sample_rate must be positive".to_string(),
+        ));
+    }
+
+    let bytes_per_sample = (bits_per_sample / 8).max(1) as usize;
+    let frame_bytes = bytes_per_sample * (channels as usize);
+    if frame_bytes == 0 || payload.len() < frame_bytes {
+        return Err(WorkspaceError::Store("empty or truncated WAV sample data".to_string()));
+    }
+    let num_frames = payload.len() / frame_bytes;
+    let mut mono = Vec::with_capacity(num_frames);
+
+    for f in 0..num_frames {
+        let mut sum = 0.0f32;
+        for ch in 0..(channels as usize) {
+            let off = f * frame_bytes + ch * bytes_per_sample;
+            let sample = match (fmt, bits_per_sample) {
+                (1, 8) => (payload[off] as f32 - 128.0) / 128.0,
+                (1, 16) => {
+                    let v = i16::from_le_bytes([payload[off], payload[off + 1]]);
+                    (v as f32) / 32768.0
+                }
+                (1, 24) => {
+                    let sign = if (payload[off + 2] & 0x80) != 0 {
+                        0xFFu8
+                    } else {
+                        0x00u8
+                    };
+                    let v = i32::from_le_bytes([payload[off], payload[off + 1], payload[off + 2], sign]);
+                    (v as f32) / 8_388_608.0
+                }
+                (1, 32) => {
+                    let v = i32::from_le_bytes([
+                        payload[off],
+                        payload[off + 1],
+                        payload[off + 2],
+                        payload[off + 3],
+                    ]);
+                    (v as f32) / 2_147_483_648.0
+                }
+                (3, 32) => f32::from_le_bytes([
+                    payload[off],
+                    payload[off + 1],
+                    payload[off + 2],
+                    payload[off + 3],
+                ]),
+                _ => {
+                    return Err(WorkspaceError::Store(format!(
+                        "unsupported WAV format={fmt} bits={bits_per_sample}"
+                    )));
+                }
+            };
+            sum += if sample.is_finite() { sample } else { 0.0 };
+        }
+        mono.push(sum / (channels as f32));
+    }
+
+    Ok((mono, sample_rate))
+}
+
+/// Writes mono `f32` samples (`[-1.0, 1.0]`) to a canonical 16-bit PCM RIFF/WAVE file.
+pub fn write_wav_pcm16(
+    path: &Path,
+    samples: &[f32],
+    sample_rate: u32,
+) -> Result<(), WorkspaceError> {
+    if sample_rate == 0 || samples.is_empty() {
+        return Err(WorkspaceError::InvalidConfig(
+            "cannot write empty WAV or zero sample rate".to_string(),
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| WorkspaceError::Store(format!("failed creating WAV dir: {e}")))?;
+        }
+    }
+    let data_len = (samples.len() * 2) as u32;
+    let riff_len = 36u32.saturating_add(data_len);
+    let mut out = Vec::with_capacity(44 + samples.len() * 2);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_len.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for &s in samples {
+        let clamped = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+        let q = (clamped * 32767.0).round() as i16;
+        out.extend_from_slice(&q.to_le_bytes());
+    }
+    fs::write(path, out)
+        .map_err(|e| WorkspaceError::Store(format!("failed writing WAV '{}': {e}", path.display())))
+}
+
+/// Raw audio inputs supported by [`AudioSpectrogramPipeline`].
+#[derive(Debug, Clone)]
+pub enum AudioRawInput {
+    WavFile(PathBuf),
+    Waveform { samples: Vec<f32>, sample_rate: u32 },
+    Spectrogram(Vec<Vec<f32>>),
+    Bands(Vec<f32>),
+}
+
+/// Real audio spectrogram front-end extracting a `64d` log-mel + modulation + cepstral descriptor.
+#[derive(Debug, Clone, Default)]
+pub struct AudioSpectrogramPipeline;
+
+impl AudioSpectrogramPipeline {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn encode_wav_file(&self, path: &Path, dim: usize) -> Result<SensoryFrame, WorkspaceError> {
+        let (samples, sample_rate) = read_wav_mono(path)?;
+        let raw_features = extract_audio_descriptor_from_waveform(&samples, sample_rate)?;
+        let modality = ModalityId::audio();
+        let embedding = project_perceptual_base(&modality, &raw_features, dim)?;
+        Ok(SensoryFrame {
+            modality,
+            embedding,
+            raw_features: Some(raw_features),
+            text: None,
+            salience: 1.0,
+            source_summary: Some(format!(
+                "AudioWav({}Hz, {} samples, {})",
+                sample_rate,
+                samples.len(),
+                path.file_name().and_then(|s| s.to_str()).unwrap_or("clip.wav")
+            )),
+        })
+    }
+
+    pub fn encode_waveform(
+        &self,
+        samples: &[f32],
+        sample_rate: u32,
+        dim: usize,
+    ) -> Result<SensoryFrame, WorkspaceError> {
+        let raw_features = extract_audio_descriptor_from_waveform(samples, sample_rate)?;
+        let modality = ModalityId::audio();
+        let embedding = project_perceptual_base(&modality, &raw_features, dim)?;
+        Ok(SensoryFrame {
+            modality,
+            embedding,
+            raw_features: Some(raw_features),
+            text: None,
+            salience: 1.0,
+            source_summary: Some(format!("AudioWave({sample_rate}Hz, n={})", samples.len())),
+        })
+    }
+}
+
+impl InputPipeline for AudioSpectrogramPipeline {
+    type RawInput = AudioRawInput;
+
+    fn modality(&self) -> ModalityId {
+        ModalityId::audio()
+    }
+
+    fn encode_frame(&self, raw: Self::RawInput, dim: usize) -> Result<SensoryFrame, WorkspaceError> {
+        match raw {
+            AudioRawInput::WavFile(path) => self.encode_wav_file(&path, dim),
+            AudioRawInput::Waveform {
+                samples,
+                sample_rate,
+            } => self.encode_waveform(&samples, sample_rate, dim),
+            AudioRawInput::Spectrogram(frames) => {
+                let raw_features = extract_audio_descriptor_from_spectrogram(&frames)?;
+                let modality = ModalityId::audio();
+                let embedding = project_perceptual_base(&modality, &raw_features, dim)?;
+                Ok(SensoryFrame {
+                    modality,
+                    embedding,
+                    raw_features: Some(raw_features),
+                    text: None,
+                    salience: 1.0,
+                    source_summary: Some(format!("AudioSpec(frames={})", frames.len())),
+                })
+            }
+            AudioRawInput::Bands(bands) => {
+                let raw_features = extract_audio_descriptor_from_spectrogram(&[bands])?;
+                let modality = ModalityId::audio();
+                let embedding = project_perceptual_base(&modality, &raw_features, dim)?;
+                Ok(SensoryFrame {
+                    modality,
+                    embedding,
+                    raw_features: Some(raw_features),
+                    text: None,
+                    salience: 1.0,
+                    source_summary: Some("AudioBandsFrame".to_string()),
+                })
+            }
+        }
+    }
+}
+
+fn fft_radix2_power_spectrum(frame: &[f32; 256]) -> [f32; 129] {
+    let mut re = [0.0f32; 256];
+    let mut im = [0.0f32; 256];
+    for (i, &x) in frame.iter().enumerate() {
+        let win = 0.5 * (1.0 - (TAU * (i as f32) / 255.0).cos());
+        re[i] = x * win;
+    }
+
+    // Bit-reversal permutation for N = 256 (8 bits).
+    for i in 0..256usize {
+        let rev = (i as u8).reverse_bits() as usize;
+        if i < rev {
+            re.swap(i, rev);
+        }
+    }
+
+    let mut len = 2usize;
+    while len <= 256 {
+        let half = len / 2;
+        let angle_step = -TAU / (len as f32);
+        for start in (0..256).step_by(len) {
+            for k in 0..half {
+                let angle = angle_step * (k as f32);
+                let wr = angle.cos();
+                let wi = angle.sin();
+                let u_re = re[start + k];
+                let u_im = im[start + k];
+                let t_re = wr * re[start + k + half] - wi * im[start + k + half];
+                let t_im = wr * im[start + k + half] + wi * re[start + k + half];
+                re[start + k] = u_re + t_re;
+                im[start + k] = u_im + t_im;
+                re[start + k + half] = u_re - t_re;
+                im[start + k + half] = u_im - t_im;
+            }
+        }
+        len *= 2;
+    }
+
+    let mut power = [0.0f32; 129];
+    for k in 0..129usize {
+        power[k] = (re[k] * re[k] + im[k] * im[k]) / 256.0;
+    }
+    power
+}
+
+fn hz_to_mel(hz: f32) -> f32 {
+    2595.0 * (1.0 + hz / 700.0).log10()
+}
+
+fn mel_to_hz(mel: f32) -> f32 {
+    700.0 * (10.0f32.powf(mel / 2595.0) - 1.0)
+}
+
+fn mel_filterbank_24(sample_rate: u32) -> [[f32; 129]; 24] {
+    let sr = sample_rate.max(1000) as f32;
+    let nyq = (sr * 0.5).min(16_000.0);
+    let mel_min = hz_to_mel(60.0_f32.min(nyq * 0.2));
+    let mel_max = hz_to_mel(nyq);
+    let mut bin_points = [0.0f32; 26];
+    for (m, dst) in bin_points.iter_mut().enumerate() {
+        let mel = mel_min + (mel_max - mel_min) * (m as f32) / 25.0;
+        let hz = mel_to_hz(mel);
+        *dst = (hz * 256.0) / sr;
+    }
+
+    let mut bank = [[0.0f32; 129]; 24];
+    for band in 0..24usize {
+        let left = bin_points[band];
+        let center = bin_points[band + 1];
+        let right = bin_points[band + 2];
+        for (k, cell) in bank[band].iter_mut().enumerate() {
+            let kf = k as f32;
+            let w = if kf >= left && kf <= center && center > left {
+                (kf - left) / (center - left)
+            } else if kf > center && kf <= right && right > center {
+                (right - kf) / (right - center)
+            } else {
+                0.0
+            };
+            *cell = w;
+        }
+    }
+    bank
+}
+
+fn finalize_audio_64d(
+    mel_frames: &[[f32; 24]],
+    zcrs: &[f32],
+    flatnesses: &[f32],
+    harmonicities: &[f32],
+) -> Vec<f32> {
+    let n_frames = mel_frames.len().max(1) as f32;
+    let mut mel_mean = [0.0f32; 24];
+    for frame in mel_frames {
+        for (dst, &v) in mel_mean.iter_mut().zip(frame.iter()) {
+            *dst += v;
+        }
+    }
+    for v in &mut mel_mean {
+        *v /= n_frames;
+    }
+
+    let mut mel_std = [0.0f32; 24];
+    for frame in mel_frames {
+        for (b, &v) in frame.iter().enumerate() {
+            let d = v - mel_mean[b];
+            mel_std[b] += d * d;
+        }
+    }
+    for v in &mut mel_std {
+        *v = (*v / n_frames).sqrt();
+    }
+
+    // Spectral summary over average mel spectrum (positive linear energy approx via expm1).
+    let lin_mean: Vec<f32> = mel_mean.iter().map(|&l| (l.exp() - 1.0).max(0.0)).collect();
+    let lin_sum = lin_mean.iter().sum::<f32>().max(1e-6);
+    let centroid = lin_mean
+        .iter()
+        .enumerate()
+        .map(|(i, &e)| ((i as f32) / 23.0) * e)
+        .sum::<f32>()
+        / lin_sum;
+    let bandwidth = (lin_mean
+        .iter()
+        .enumerate()
+        .map(|(i, &e)| (((i as f32) / 23.0) - centroid).powi(2) * e)
+        .sum::<f32>()
+        / lin_sum)
+        .sqrt();
+    let mut cum = 0.0f32;
+    let mut rolloff = 1.0f32;
+    for (i, &e) in lin_mean.iter().enumerate() {
+        cum += e;
+        if cum >= 0.85 * lin_sum {
+            rolloff = (i as f32) / 23.0;
+            break;
+        }
+    }
+
+    let zcr_mean = if zcrs.is_empty() {
+        0.15
+    } else {
+        zcrs.iter().sum::<f32>() / (zcrs.len() as f32)
+    };
+    let zcr_std = if zcrs.is_empty() {
+        0.0
+    } else {
+        (zcrs.iter().map(|z| (z - zcr_mean).powi(2)).sum::<f32>() / (zcrs.len() as f32)).sqrt()
+    };
+    let flat_mean = if flatnesses.is_empty() {
+        0.35
+    } else {
+        flatnesses.iter().sum::<f32>() / (flatnesses.len() as f32)
+    };
+    let harm_mean = if harmonicities.is_empty() {
+        0.4
+    } else {
+        harmonicities.iter().sum::<f32>() / (harmonicities.len() as f32)
+    };
+    let flux_mean = if mel_frames.len() >= 2 {
+        let mut flux = 0.0f32;
+        for pair in mel_frames.windows(2) {
+            let d: f32 = pair[0]
+                .iter()
+                .zip(pair[1].iter())
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f32>()
+                .sqrt();
+            flux += d;
+        }
+        flux / ((mel_frames.len() - 1) as f32)
+    } else {
+        0.0
+    };
+
+    let spec_stats = [
+        centroid - 0.35,
+        bandwidth - 0.18,
+        rolloff - 0.55,
+        flat_mean - 0.35,
+        (zcr_mean - 0.12) * 2.0,
+        zcr_std * 3.0 - 0.08,
+        (flux_mean * 0.25) - 0.25,
+        (harm_mean * 0.12) - 0.45,
+    ];
+
+    // 8 low-order DCT-II cepstral coefficients c_1..=c_8 (pitch/timbre shape, c_0 omitted).
+    let mut mfcc = [0.0f32; 8];
+    for (k_idx, dst) in mfcc.iter_mut().enumerate() {
+        let c_ord = (k_idx + 1) as f32;
+        let mut s = 0.0f32;
+        for (m, &val) in mel_mean.iter().enumerate() {
+            s += val * (PI * c_ord * ((m as f32) + 0.5) / 24.0).cos();
+        }
+        *dst = s;
+    }
+
+    let mut feat = Vec::with_capacity(PERCEPTUAL_AUDIO_FEAT_DIM);
+    push_zero_mean_block(&mut feat, &mel_mean, 1.35);
+    push_zero_mean_block(&mut feat, &mel_std, 1.05);
+    push_signed_block(&mut feat, &spec_stats, 1.00);
+    push_signed_block(&mut feat, &mfcc, 1.05);
+    debug_assert_eq!(feat.len(), PERCEPTUAL_AUDIO_FEAT_DIM);
+
+    let norm = l2_normalize(&feat);
+    if l2_norm(&norm) <= 1e-6 {
+        let mut fb = vec![0.0f32; PERCEPTUAL_AUDIO_FEAT_DIM];
+        fb[0] = 1.0;
+        fb
+    } else {
+        norm
+    }
+}
+
+/// Extracts a `64d` loudness-invariant log-mel + modulation + cepstral descriptor from mono audio.
+pub fn extract_audio_descriptor_from_waveform(
+    samples: &[f32],
+    sample_rate: u32,
+) -> Result<Vec<f32>, WorkspaceError> {
+    if samples.is_empty() || sample_rate == 0 {
+        return Err(WorkspaceError::InvalidConfig(
+            "audio waveform cannot be empty or have zero sample_rate".to_string(),
+        ));
+    }
+    let clean: Vec<f32> = samples
+        .iter()
+        .map(|&s| if s.is_finite() { s } else { 0.0 })
+        .collect();
+    let rms = (clean.iter().map(|&s| s * s).sum::<f32>() / (clean.len() as f32)).sqrt();
+    if rms <= 1e-6 {
+        return Err(WorkspaceError::InvalidConfig(
+            "zero-energy silence waveform cannot be encoded".to_string(),
+        ));
+    }
+
+    // RMS gain normalization + pre-emphasis (0.97).
+    let gain = 1.0 / rms;
+    let mut pre = Vec::with_capacity(clean.len());
+    let mut prev = 0.0f32;
+    for &x in &clean {
+        let s = x * gain;
+        pre.push(s - 0.97 * prev);
+        prev = s;
+    }
+
+    let frame_count = if pre.len() <= 256 {
+        1
+    } else {
+        ((pre.len() - 256) / 64 + 1).clamp(1, 64)
+    };
+    let bank = mel_filterbank_24(sample_rate);
+    let max_start = pre.len().saturating_sub(256);
+
+    let mut mel_frames = Vec::with_capacity(frame_count);
+    let mut zcrs = Vec::with_capacity(frame_count);
+    let mut flatnesses = Vec::with_capacity(frame_count);
+    let mut harmonicities = Vec::with_capacity(frame_count);
+
+    for f in 0..frame_count {
+        let start = if frame_count <= 1 || max_start == 0 {
+            0
+        } else {
+            (f * max_start) / (frame_count - 1)
+        };
+        let mut buf = [0.0f32; 256];
+        let avail = (pre.len() - start).min(256);
+        buf[..avail].copy_from_slice(&pre[start..start + avail]);
+
+        // Compute ZCR on RMS-normalized (non-preemphasized) slice.
+        let mut zc = 0usize;
+        let orig_end = (start + avail).min(clean.len());
+        let orig_slice = &clean[start..orig_end];
+        for pair in orig_slice.windows(2) {
+            if (pair[0] >= 0.0 && pair[1] < 0.0) || (pair[0] < 0.0 && pair[1] >= 0.0) {
+                zc += 1;
+            }
+        }
+        zcrs.push((zc as f32) / (avail.max(2) as f32));
+
+        let power = fft_radix2_power_spectrum(&buf);
+        let mut mel = [0.0f32; 24];
+        for (band, weights) in bank.iter().enumerate() {
+            let energy: f32 = power
+                .iter()
+                .zip(weights.iter())
+                .map(|(&p, &w)| p * w)
+                .sum();
+            mel[band] = (1.0 + 100.0 * energy.max(0.0)).ln();
+        }
+        mel_frames.push(mel);
+
+        let mean_p = (power[1..].iter().sum::<f32>() / 128.0).max(1e-8);
+        let max_p = power[1..].iter().copied().fold(0.0f32, f32::max);
+        let log_geom = power[1..]
+            .iter()
+            .map(|&p| (p.max(1e-8)).ln())
+            .sum::<f32>()
+            / 128.0;
+        let flatness = (log_geom.exp() / mean_p).clamp(0.0, 1.0);
+        let harm = (max_p / mean_p).ln_1p();
+        flatnesses.push(flatness);
+        harmonicities.push(harm);
+    }
+
+    Ok(finalize_audio_64d(&mel_frames, &zcrs, &flatnesses, &harmonicities))
+}
+
+fn extract_audio_descriptor_from_spectrogram(frames: &[Vec<f32>]) -> Result<Vec<f32>, WorkspaceError> {
+    if frames.is_empty() || frames.iter().all(|f| f.is_empty()) {
+        return Err(WorkspaceError::InvalidConfig(
+            "audio spectrogram frames cannot be empty".to_string(),
+        ));
+    }
+    let mut mel_frames = Vec::with_capacity(frames.len());
+    for frame in frames {
+        if frame.is_empty() {
+            continue;
+        }
+        let mut mel = [0.0f32; 24];
+        for (b, slot) in mel.iter_mut().enumerate() {
+            let src_idx = (b * frame.len()) / 24;
+            let raw = frame.get(src_idx).copied().unwrap_or(0.0);
+            *slot = if raw.is_finite() {
+                (1.0 + 100.0 * raw.max(0.0)).ln()
+            } else {
+                0.0
+            };
+        }
+        mel_frames.push(mel);
+    }
+    Ok(finalize_audio_64d(&mel_frames, &[], &[], &[]))
+}
+
+// ============================================================================
+// Sensor / Motor Telemetry Perceptual Pipeline (48d)
+// ============================================================================
+
+/// Reads a numeric CSV telemetry table (skipping optional column headers and blank/comment lines),
+/// returning per-column channel time-series `Vec<Vec<f32>>`.
+pub fn read_telemetry_csv(path: &Path) -> Result<Vec<Vec<f32>>, WorkspaceError> {
+    let raw = fs::read_to_string(path).map_err(|e| {
+        WorkspaceError::Store(format!("failed reading telemetry CSV '{}': {e}", path.display()))
+    })?;
+    let mut channels: Vec<Vec<f32>> = Vec::new();
+    let mut saw_first = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed
+            .split(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let parsed: Result<Vec<f32>, _> = parts.iter().map(|p| p.parse::<f32>()).collect();
+        match parsed {
+            Ok(vals) => {
+                if channels.is_empty() {
+                    channels.resize(vals.len(), Vec::new());
+                }
+                for (c_idx, dst) in channels.iter_mut().enumerate() {
+                    let v = vals.get(c_idx).copied().unwrap_or(0.0);
+                    dst.push(if v.is_finite() { v } else { 0.0 });
+                }
+                saw_first = true;
+            }
+            Err(_) if !saw_first => {
+                // Treat leading non-numeric line as CSV header row.
+                saw_first = true;
+            }
+            Err(e) => {
+                return Err(WorkspaceError::Store(format!(
+                    "invalid numeric token in telemetry CSV '{}': {e}",
+                    path.display()
+                )));
+            }
+        }
+    }
+
+    if channels.is_empty() || channels.iter().all(|c| c.is_empty()) {
+        return Err(WorkspaceError::Store(format!(
+            "telemetry CSV '{}' contained no numeric rows",
+            path.display()
+        )));
+    }
+    Ok(channels)
+}
+
+/// Raw telemetry inputs supported by [`SensorTelemetryPipeline`].
+#[derive(Debug, Clone)]
+pub enum SensorRawInput {
+    TimeSeries {
+        channels: Vec<Vec<f32>>,
+        sample_rate_hz: f32,
+    },
+    Snapshot(Vec<f32>),
+    CsvFile(PathBuf),
+}
+
+/// Physical sensor & motor telemetry front-end extracting a `48d` multi-channel descriptor
+/// (defaulting to [`ModalityId::sensor()`], [`ModalityId::motor()`], or any custom tag).
+#[derive(Debug, Clone)]
+pub struct SensorTelemetryPipeline {
+    modality: ModalityId,
+}
+
+impl SensorTelemetryPipeline {
+    pub fn new(modality: ModalityId) -> Self {
+        Self { modality }
+    }
+
+    pub fn sensor() -> Self {
+        Self::new(ModalityId::sensor())
+    }
+
+    pub fn motor() -> Self {
+        Self::new(ModalityId::motor())
+    }
+
+    /// Encodes multi-channel sensor telemetry directly into a [`SensoryFrame`].
+    pub fn encode_time_series(
+        &self,
+        channels: &[Vec<f32>],
+        sample_rate_hz: f32,
+        dim: usize,
+    ) -> Result<SensoryFrame, WorkspaceError> {
+        let raw_features = extract_sensor_descriptor_48(channels, sample_rate_hz)?;
+        let embedding = project_perceptual_base(&self.modality, &raw_features, dim)?;
+        Ok(SensoryFrame {
+            modality: self.modality.clone(),
+            embedding,
+            raw_features: Some(raw_features),
+            text: None,
+            salience: 1.0,
+            source_summary: Some(format!(
+                "{}Telemetry(ch={}, sr={sample_rate_hz:.1}Hz)",
+                self.modality,
+                channels.len()
+            )),
+        })
+    }
+}
+
+impl InputPipeline for SensorTelemetryPipeline {
+    type RawInput = SensorRawInput;
+
+    fn modality(&self) -> ModalityId {
+        self.modality.clone()
+    }
+
+    fn encode_frame(&self, raw: Self::RawInput, dim: usize) -> Result<SensoryFrame, WorkspaceError> {
+        match raw {
+            SensorRawInput::TimeSeries {
+                channels,
+                sample_rate_hz,
+            } => self.encode_time_series(&channels, sample_rate_hz, dim),
+            SensorRawInput::Snapshot(vals) => {
+                let channels: Vec<Vec<f32>> = vals.into_iter().map(|v| vec![v]).collect();
+                self.encode_time_series(&channels, 1.0, dim)
+            }
+            SensorRawInput::CsvFile(path) => {
+                let channels = read_telemetry_csv(&path)?;
+                self.encode_time_series(&channels, 50.0, dim)
+            }
+        }
+    }
+}
+
+/// Extracts a `48d` zero-mean normalized physical sensor / motor telemetry descriptor.
+pub fn extract_sensor_descriptor_48(
+    channels: &[Vec<f32>],
+    sample_rate_hz: f32,
+) -> Result<Vec<f32>, WorkspaceError> {
+    if channels.is_empty() || channels.iter().all(|c| c.is_empty()) {
+        return Err(WorkspaceError::InvalidConfig(
+            "sensor telemetry channels cannot be empty".to_string(),
+        ));
+    }
+
+    // Fold channels cleanly into up to 8 profiles (averaging folded groups if > 8 channels).
+    let n_ch = channels.len();
+    let n_slots = n_ch.min(8);
+    let mut folded: Vec<Vec<f32>> = vec![Vec::new(); n_slots];
+    for (idx, series) in channels.iter().enumerate() {
+        let slot = idx % 8;
+        if folded[slot].is_empty() {
+            folded[slot] = series
+                .iter()
+                .map(|&v| if v.is_finite() { v } else { 0.0 })
+                .collect();
+        } else {
+            for (dst, &src) in folded[slot].iter_mut().zip(series.iter()) {
+                if src.is_finite() {
+                    *dst += src;
+                }
+            }
+        }
+    }
+    if n_ch > 8 {
+        let counts = |s: usize| (n_ch - s).div_ceil(8).max(1) as f32;
+        for (s, buf) in folded.iter_mut().enumerate() {
+            let c = counts(s);
+            for v in buf {
+                *v /= c;
+            }
+        }
+    }
+
+    let mut total_sq = 0.0f32;
+    let mut total_cnt = 0usize;
+    let mut global_peak = 0.0f32;
+    for s in &folded {
+        for &v in s {
+            total_sq += v * v;
+            total_cnt += 1;
+            global_peak = global_peak.max(v.abs());
+        }
+    }
+    let frame_rms = (total_sq / (total_cnt.max(1) as f32)).sqrt();
+    if frame_rms <= 1e-6 {
+        return Err(WorkspaceError::InvalidConfig(
+            "zero-energy telemetry channels cannot be encoded".to_string(),
+        ));
+    }
+
+    let mut means = Vec::with_capacity(n_slots);
+    let mut ch_energies = Vec::with_capacity(n_slots);
+    for s in &folded {
+        let n = s.len().max(1) as f32;
+        means.push(s.iter().sum::<f32>() / n);
+        ch_energies.push((s.iter().map(|v| v * v).sum::<f32>() / n).sqrt());
+    }
+    let mean_dc = means.iter().sum::<f32>() / (n_slots as f32);
+
+    let mut profiles = [0.0f32; 40];
+    let mut total_jerk = 0.0f32;
+    let mut jerk_cnt = 0usize;
+    let mut total_zcr = 0.0f32;
+
+    for (slot, series) in folded.iter().enumerate() {
+        let n = series.len().max(1) as f32;
+        let m = means[slot];
+        let var = series.iter().map(|v| (v - m).powi(2)).sum::<f32>() / n;
+        let std = var.sqrt();
+        let min_v = series.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_v = series.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let span = if min_v.is_finite() && max_v.is_finite() {
+            max_v - min_v
+        } else {
+            0.0
+        };
+
+        let slope = if series.len() >= 2 {
+            let half_t = (series.len() as f32 - 1.0) * 0.5;
+            let mut num = 0.0f32;
+            let mut den = 0.0f32;
+            for (t, &v) in series.iter().enumerate() {
+                let dt = (t as f32) - half_t;
+                num += dt * (v - m);
+                den += dt * dt;
+            }
+            if den > 1e-6 {
+                ((num / den) * (series.len() as f32) / frame_rms).tanh()
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        let mut lag1_cov = 0.0f32;
+        let mut zc = 0usize;
+        for w in series.windows(2) {
+            lag1_cov += (w[0] - m) * (w[1] - m);
+            let d = (w[1] - w[0]).abs();
+            total_jerk += d;
+            jerk_cnt += 1;
+            if (w[0] - m) * (w[1] - m) < 0.0 {
+                zc += 1;
+            }
+        }
+        let lag1 = if var > 1e-6 && series.len() >= 2 {
+            (lag1_cov / (((series.len() - 1) as f32) * var)).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        total_zcr += (zc as f32) / ((series.len().saturating_sub(1)).max(1) as f32);
+
+        let base = slot * 5;
+        profiles[base] = (m - mean_dc) / frame_rms;
+        profiles[base + 1] = std / frame_rms - 0.18;
+        profiles[base + 2] = (span / (2.0 * frame_rms)) - 0.30;
+        profiles[base + 3] = slope;
+        profiles[base + 4] = lag1 * 0.65;
+    }
+
+    // Cross-channel correlation (consecutive pairs).
+    let mut corr_sum = 0.0f32;
+    let mut corr_cnt = 0usize;
+    for a in 0..n_slots {
+        let b = (a + 1) % n_slots;
+        if a == b {
+            continue;
+        }
+        let len = folded[a].len().min(folded[b].len());
+        if len >= 2 {
+            let ma = means[a];
+            let mb = means[b];
+            let mut sab = 0.0f32;
+            let mut saa = 0.0f32;
+            let mut sbb = 0.0f32;
+            for i in 0..len {
+                let da = folded[a][i] - ma;
+                let db = folded[b][i] - mb;
+                sab += da * db;
+                saa += da * da;
+                sbb += db * db;
+            }
+            if saa > 1e-6 && sbb > 1e-6 {
+                corr_sum += sab / (saa * sbb).sqrt();
+                corr_cnt += 1;
+            }
+        }
+    }
+    let mean_corr = if corr_cnt > 0 {
+        corr_sum / (corr_cnt as f32)
+    } else {
+        0.0
+    };
+
+    let e_sum = ch_energies.iter().sum::<f32>().max(1e-6);
+    let mut ch_ent = 0.0f32;
+    for &e in &ch_energies {
+        let p = e / e_sum;
+        if p > 1e-6 {
+            ch_ent -= p * p.ln();
+        }
+    }
+    let ent_norm = if n_slots > 1 {
+        ch_ent / (n_slots as f32).ln() - 0.70
+    } else {
+        -0.5
+    };
+    let dom_idx = ch_energies
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| (i as f32) / (n_slots.max(2) as f32 - 1.0) - 0.5)
+        .unwrap_or(0.0);
+
+    let globals = [
+        frame_rms.tanh() - 0.45,
+        mean_corr,
+        (global_peak / frame_rms - 1.45) * 0.40,
+        (total_jerk / (jerk_cnt.max(1) as f32)) / frame_rms - 0.25,
+        ent_norm,
+        dom_idx,
+        (total_zcr / (n_slots as f32)) - 0.18,
+        ((sample_rate_hz.max(0.1) / 100.0).ln_1p() - 0.5).clamp(-1.0, 1.0),
+    ];
+
+    let mut feat = Vec::with_capacity(PERCEPTUAL_SENSOR_FEAT_DIM);
+    push_signed_block(&mut feat, &profiles, 1.30);
+    push_signed_block(&mut feat, &globals, 0.85);
+    debug_assert_eq!(feat.len(), PERCEPTUAL_SENSOR_FEAT_DIM);
+
+    let norm = l2_normalize(&feat);
+    if l2_norm(&norm) <= 1e-6 {
+        let mut fb = vec![0.0f32; PERCEPTUAL_SENSOR_FEAT_DIM];
+        fb[0] = 1.0;
+        Ok(fb)
+    } else {
+        Ok(norm)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noema_core::cosine_similarity;
+
+    fn make_coastal_scene(w: u32, h: u32, shift_x: i32, brightness: f32) -> RgbImageFrame {
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let fy = (y as f32) / (h as f32);
+                let fx = (((x as i32 + shift_x).rem_euclid(w as i32)) as f32) / (w as f32);
+                let (mut r, mut g, mut b) = if fy < 0.42 {
+                    (90.0, 175.0, 245.0)
+                } else if fy < 0.68 {
+                    let wave = 18.0 * (fx * TAU * 4.0).sin();
+                    (25.0 + wave, 115.0 + wave, 200.0)
+                } else {
+                    (230.0, 202.0, 145.0)
+                };
+                if ((fx - 0.72).powi(2) + (fy - 0.22).powi(2)).sqrt() < 0.09 {
+                    r = 250.0;
+                    g = 225.0;
+                    b = 90.0;
+                }
+                let idx = ((y * w + x) * 3) as usize;
+                rgb[idx] = (r * brightness).clamp(0.0, 255.0) as u8;
+                rgb[idx + 1] = (g * brightness).clamp(0.0, 255.0) as u8;
+                rgb[idx + 2] = (b * brightness).clamp(0.0, 255.0) as u8;
+            }
+        }
+        RgbImageFrame::new(w, h, rgb).expect("valid coastal scene")
+    }
+
+    fn make_terracotta_amphora(w: u32, h: u32) -> RgbImageFrame {
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let fx = (x as f32) / (w as f32) - 0.5;
+                let fy = (y as f32) / (h as f32) - 0.5;
+                let rad = (fx * fx * 3.8 + fy * fy * 1.4).sqrt();
+                let (r, g, b) = if rad < 0.34 {
+                    (210.0 - fy * 60.0, 95.0, 52.0)
+                } else {
+                    (28.0, 26.0, 32.0)
+                };
+                let idx = ((y * w + x) * 3) as usize;
+                rgb[idx] = r as u8;
+                rgb[idx + 1] = g as u8;
+                rgb[idx + 2] = b as u8;
+            }
+        }
+        RgbImageFrame::new(w, h, rgb).expect("valid amphora")
+    }
+
+    #[test]
+    fn hd_png_vision_pipeline_keeps_perturbed_views_close_and_unrelated_objects_far() {
+        let pipe = VisionFileOrFramePipeline::new();
+        let tmp_dir = std::env::temp_dir().join(format!("noema_vision_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let p_beach1 = tmp_dir.join("beach_a.png");
+        let p_beach2 = tmp_dir.join("beach_b.png");
+        let p_amp = tmp_dir.join("amphora.png");
+
+        let beach1 = make_coastal_scene(256, 192, 0, 1.0);
+        let beach2 = make_coastal_scene(256, 192, 10, 0.85);
+        let amp = make_terracotta_amphora(256, 192);
+        beach1.save_png(&p_beach1).expect("save png");
+        beach2.save_png(&p_beach2).expect("save png");
+        amp.save_png(&p_amp).expect("save png");
+
+        let f_b1 = pipe.encode_file(&p_beach1, 256).expect("encode beach1");
+        let f_b2 = pipe.encode_file(&p_beach2, 256).expect("encode beach2");
+        let f_amp = pipe.encode_file(&p_amp, 256).expect("encode amphora");
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        assert_eq!(f_b1.raw_features.as_ref().map(Vec::len), Some(PERCEPTUAL_VISION_FEAT_DIM));
+        let same_cos = cosine_similarity(&f_b1.embedding, &f_b2.embedding);
+        let diff_cos = cosine_similarity(&f_b1.embedding, &f_amp.embedding);
+        assert!(same_cos > 0.75, "expected perturbed view cos > 0.75, got {same_cos:.3}");
+        assert!(diff_cos < 0.40, "expected unrelated object cos < 0.40, got {diff_cos:.3}");
+
+        let clip = pipe
+            .encode_video_clip(&[beach1, beach2], 256)
+            .expect("video clip encodes");
+        assert_eq!(clip.modality, ModalityId::video());
+        assert_eq!(clip.raw_features.as_ref().map(Vec::len), Some(PERCEPTUAL_VISION_FEAT_DIM));
+    }
+
+    #[test]
+    fn wav_spectrogram_pipeline_roundtrips_and_separates_distinct_sounds() {
+        let sr = 8000u32;
+        let len = 4000usize;
+        let mut chirp_a = Vec::with_capacity(len);
+        let mut chirp_b = Vec::with_capacity(len);
+        let mut drone = Vec::with_capacity(len);
+        for i in 0..len {
+            let t = (i as f32) / (sr as f32);
+            let f_chirp = 700.0 + 1400.0 * t / 0.5;
+            let s1 = (TAU * f_chirp * t).sin() + 0.3 * (TAU * 2.0 * f_chirp * t).sin();
+            chirp_a.push(0.45 * s1);
+            chirp_b.push(0.75 * (TAU * f_chirp * t + 0.4).sin() + 0.22 * (TAU * 2.0 * f_chirp * t).sin());
+            drone.push(0.5 * (TAU * 130.0 * t).sin() + 0.35 * (TAU * 195.0 * t).sin());
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!("noema_audio_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let wav_path = tmp_dir.join("chirp.wav");
+        write_wav_pcm16(&wav_path, &chirp_a, sr).expect("write wav");
+
+        let pipe = AudioSpectrogramPipeline::new();
+        let f_c1 = pipe.encode_wav_file(&wav_path, 256).expect("read wav");
+        let f_c2 = pipe.encode_waveform(&chirp_b, sr, 256).expect("encode perturbed chirp");
+        let f_d = pipe.encode_waveform(&drone, sr, 256).expect("encode low drone");
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        assert_eq!(f_c1.raw_features.as_ref().map(Vec::len), Some(PERCEPTUAL_AUDIO_FEAT_DIM));
+        let same_cos = cosine_similarity(&f_c1.embedding, &f_c2.embedding);
+        let diff_cos = cosine_similarity(&f_c1.embedding, &f_d.embedding);
+        assert!(same_cos > 0.72, "expected chirp variant cos > 0.72, got {same_cos:.3}");
+        assert!(diff_cos < 0.50, "expected unrelated sound cos < 0.50, got {diff_cos:.3}");
+    }
+
+    #[test]
+    fn sensor_telemetry_pipeline_reads_csv_and_distinguishes_regimes() {
+        let pipe = SensorTelemetryPipeline::motor();
+        let cruise = vec![
+            vec![0.82, 0.83, 0.81, 0.82, 0.83, 0.82, 0.81, 0.82],
+            vec![0.20, 0.21, 0.20, 0.19, 0.21, 0.20, 0.20, 0.21],
+            vec![0.35, 0.35, 0.36, 0.36, 0.36, 0.37, 0.37, 0.37],
+            vec![0.04, -0.03, 0.05, -0.04, 0.03, -0.03, 0.04, -0.02],
+        ];
+        let cruise_scaled = vec![
+            vec![1.62, 1.65, 1.60, 1.63, 1.66, 1.63, 1.61, 1.64],
+            vec![0.41, 0.42, 0.39, 0.39, 0.42, 0.40, 0.41, 0.42],
+            vec![0.70, 0.70, 0.71, 0.72, 0.72, 0.73, 0.74, 0.74],
+            vec![0.07, -0.06, 0.09, -0.08, 0.06, -0.06, 0.08, -0.05],
+        ];
+        let stall = vec![
+            vec![0.05, 0.04, 0.06, 0.03, 0.05, 0.04, 0.05, 0.04],
+            vec![0.92, 0.96, 0.90, 0.95, 0.93, 0.97, 0.91, 0.96],
+            vec![0.80, 0.83, 0.85, 0.88, 0.90, 0.93, 0.95, 0.98],
+            vec![0.65, -0.62, 0.70, -0.68, 0.64, -0.66, 0.69, -0.63],
+        ];
+
+        let f1 = pipe.encode_time_series(&cruise, 50.0, 256).expect("cruise encodes");
+        let f2 = pipe.encode_time_series(&cruise_scaled, 50.0, 256).expect("scaled cruise");
+        let f_stall = pipe.encode_time_series(&stall, 50.0, 256).expect("stall encodes");
+
+        let tmp_dir = std::env::temp_dir().join(format!("noema_csv_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let csv_path = tmp_dir.join("cruise.csv");
+        let mut csv = String::from("speed,current,temp,vib\n");
+        for i in 0..8 {
+            csv.push_str(&format!(
+                "{},{},{},{}\n",
+                cruise[0][i], cruise[1][i], cruise[2][i], cruise[3][i]
+            ));
+        }
+        fs::write(&csv_path, csv).expect("write csv");
+        let f_csv = pipe
+            .encode_frame(SensorRawInput::CsvFile(csv_path), 256)
+            .expect("csv frame");
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        assert_eq!(f1.raw_features.as_ref().map(Vec::len), Some(PERCEPTUAL_SENSOR_FEAT_DIM));
+        assert!(cosine_similarity(&f1.embedding, &f_csv.embedding) > 0.99);
+        let same_cos = cosine_similarity(&f1.embedding, &f2.embedding);
+        let diff_cos = cosine_similarity(&f1.embedding, &f_stall.embedding);
+        assert!(same_cos > 0.85, "expected scaled cruise cos > 0.85, got {same_cos:.3}");
+        assert!(diff_cos < 0.35, "expected stall cos < 0.35, got {diff_cos:.3}");
+    }
+}

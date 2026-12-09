@@ -1,167 +1,167 @@
-# `noema` Roadmap — Construção em Marcos Concebíveis
+# `noema` Roadmap — Building in Conceivable Milestones
 
-Este roadmap organiza o desenvolvimento do `noema` em **duas fases** de marcos verificáveis:
+This roadmap organizes the development of `noema` into **two phases** of verifiable milestones:
 
-- **Fase 1 — Núcleo Cognitivo & Plasticidade (Milestones 0–9)** *(Concluída)*: provou a arquitetura em Rust puro + Vulkan na Strix Halo, dicionário WordNet + grounding visual 256d, VRAM para 100k+ conceitos, JEPA com VICReg/BPTT, especialistas competitivos RIM com neurogênese dinâmica no sono, aquisição bilíngue auto-supervisionada (`en` + `pt`), política *Active Inference*, Inspector EEG, ontologia aberta e plasticidade neural contínua durante o sono.
-- **Fase 2 — Mente Multimodal Aberta, Loop Contínuo Real & Pipelines de Saída (Milestones 10–14)** *(Milestones 10–11 Concluídos · M12–M14 Planejados)*: alinha o sistema integralmente à sua visão arquitetural — gramática/léxico como acelerador de treino (não muleta permanente), **um pipeline de entrada dedicado por modalidade** seguindo o mesmo desenho em 4 estágios (text, image, video, audio, motor, sensores) com **indução automática de conceitos sem nome** unificados apenas durante o sono, e um **loop interno sem fim** alimentando **pipelines de saída desacoplados**.
-
----
-
-## Milestone 0 — Fundação Vertical & Hardware Loop *(Concluído)*
-- **Objetivo:** Provar a arquitetura completa ponta-a-ponta em **Rust puro + `burn` (Vulkan/`wgpu`)** na iGPU **AMD Radeon 8060S (Strix Halo)**.
-- **Entregas:**
-  - Workspace Cargo (`noema-core`, `noema-memory`, `noema-workspace`, `noema-cli`) com `jobs = 4` para proteger a RAM do sistema.
-  - Identificadores conceituais agnósticos a idioma (`ConceptId`) desacoplados de palavras de superfície (`LanguageTag`).
-  - `AssociativeMemory` com grafo Hebbiano online + buffer episódico *Modern Hopfield* + léxico inicial em inglês com definições, POS e protótipos visuais.
-  - `WorkspaceModel` (Global Workspace multi-slot estabilizado com `LayerNorm` + preditor latente JEPA) treinável com `Autodiff` em GPU Vulkan.
-  - `SyntacticLocationSpecialist` (indução zero-shot de localizações desconhecidas) e `MultimodalLanguageSpecialist` (vinculação cross-lingual de português `"praia"` via protótipo visual).
-  - CLI `noema doctor` e `noema demo` + suíte de testes de invariantes cognitivos.
+- **Phase 1 — Cognitive Core & Plasticity (Milestones 0–9)** *(Completed)*: proved the architecture in pure Rust + Vulkan on Strix Halo, WordNet dictionary + 256d visual grounding, VRAM for 100k+ concepts, JEPA with VICReg/BPTT, competitive RIM specialists with dynamic neurogenesis during sleep, self-supervised bilingual acquisition (`en` + `pt`), *Active Inference* policy, EEG Inspector, open ontology, and continuous neural plasticity during sleep.
+- **Phase 2 — Open Multimodal Mind, True Continuous Loop & Output Pipelines (Milestones 10–14)** *(Milestones 10–12 Completed · M13–M14 Planned)*: aligns the system completely with your architectural vision — grammar/lexicon as a training accelerator (not a permanent crutch), **one dedicated input pipeline per modality** following the same 4-stage design (text, image, video, audio, motor, sensors) with **automatic induction of nameless concepts** unified only during sleep, and an **endless internal loop** feeding **decoupled output pipelines**.
 
 ---
 
-## Milestone 1 — Pipeline Real de Léxico & Grounding Multimodal *(Concluído)*
-- **Objetivo:** Substituir o mini-léxico de semente por um dicionário real completo (Princeton WordNet 3.0) ancorado em imagens reais (CIFAR-100).
-- **Entregas:**
-  1. Crate `noema-ingest`: download e parsing streaming de **WordNet 3.0** (`117.659` synsets, definições, `lex_filenum`, ponteiros semânticos e tabelas de exceções morfológicas) e **CIFAR-100 Binary** (`50.000` imagens de treino + `10.000` de teste), com alinhamento determinístico 1-para-1 das 100 classes visuais aos synsets nominais do WordNet.
-  2. Crate `noema-grounding`: `VisionBackbone` convolucional único compartilhado (`Conv2d` + `GroupNorm` + blocos residuais) + `DefinitionProjector` (lemas, glosas, POS e categoria semântica) projetando ambos no mesmo espaço **`256d`** via perda contrastiva dupla **InfoNCE** na Radeon 8060S.
-  3. Hidratação completa (`hydrate_grounded_memory`) carregando ~`4.000` conceitos reais do WordNet, sinapses de hiperonímia/meronímia e protótipos visuais em `AssociativeMemory(256)` para o loop contínuo `grounded-demo`.
-- **Critério de sucesso:** Top-5 > 60% em imagens inéditas de validação (`test.bin`) e definições com lema mascarado, mais `grounded-demo` rodando em `256d` sobre fotos reais.
+## Milestone 0 — Vertical Foundation & Hardware Loop *(Completed)*
+- **Goal:** Prove the complete end-to-end architecture in **pure Rust + `burn` (Vulkan/`wgpu`)** on the **AMD Radeon 8060S (Strix Halo)** iGPU.
+- **Deliverables:**
+  - Cargo workspace (`noema-core`, `noema-memory`, `noema-workspace`, `noema-cli`) with `jobs = 4` to protect system RAM.
+  - Language-agnostic concept identifiers (`ConceptId`) decoupled from surface words (`LanguageTag`).
+  - `AssociativeMemory` with online Hebbian graph + *Modern Hopfield* episodic buffer + initial English seed lexicon with definitions, POS, and visual prototypes.
+  - `WorkspaceModel` (multi-slot Global Workspace stabilized with `LayerNorm` + JEPA latent predictor) trainable with `Autodiff` on the Vulkan GPU.
+  - `SyntacticLocationSpecialist` (zero-shot induction of unknown locations) and `MultimodalLanguageSpecialist` (cross-lingual binding of Portuguese `"praia"` via visual prototype).
+  - CLI `noema doctor` and `noema demo` + cognitive invariant test suite.
 
 ---
 
-## Milestone 2 — Memória Associativa em VRAM (32 GiB) & Consolidação "Sono" *(Concluído)*
-- **Objetivo:** Escalar de dezenas para **100.000+ de conceitos** e episódios aproveitando os **32 GiB de VRAM** do Strix Halo.
-- **Entregas:**
-  1. `AssociativeMemory` refatorada com embeddings flat `[N * dim]`, sinapses indexadas por linha, traços episódicos (`EpisodicTrace`) com *prediction surprise* e desambiguação morfossintática (`resolve_lexeme_with_hint`, resolvendo `"walked"` diretamente para o verbo de movimento `walk`).
-  2. `VramMemoryIndex` em `noema-workspace` mantendo **`100.010` conceitos (`100,67 MiB`)** e o buffer Modern Hopfield na VRAM da Radeon 8060S (`1,987 ms`/batch `Q=8`, **`4.026 queries/s`**) com leitura GPU→CPU fundida em passo único no `CognitiveEngine`.
-  3. **Escalonamento homeostático** (`apply_homeostasis`), poda simétrica (`max_deg` reduzido de `671` para `48`) e **consolidação offline ("sono")** em sequências `SensoryInput::Idle` (`ConsolidateSleep`), validados em `bench-vram --concepts 100000 --epochs 100` com latência média de **`2,014 ms`** por época (`p95 = 1,671 ms`) e **4 ciclos de sono**, além do Ato 5 em `grounded-demo`.
+## Milestone 1 — Real Lexicon & Multimodal Grounding Pipeline *(Completed)*
+- **Goal:** Replace the seed mini-lexicon with a full real dictionary (Princeton WordNet 3.0) grounded in real images (CIFAR-100).
+- **Deliverables:**
+  1. Crate `noema-ingest`: download and streaming parser for **WordNet 3.0** (`117,659` synsets, definitions, `lex_filenum`, semantic pointers, and morphological exception tables) and **CIFAR-100 Binary** (`50,000` training images + `10,000` test images), with deterministic 1-to-1 alignment of the 100 visual classes to WordNet noun synsets.
+  2. Crate `noema-grounding`: single shared convolutional `VisionBackbone` (`Conv2d` + `GroupNorm` + residual blocks) + `DefinitionProjector` (lemmas, glosses, POS, and semantic category) projecting both into the same **`256d`** space via dual contrastive **InfoNCE** loss on the Radeon 8060S.
+  3. Full hydration (`hydrate_grounded_memory`) loading ~`4,000` real WordNet concepts, hypernymy/meronymy synapses, and visual prototypes into `AssociativeMemory(256)` for the continuous `grounded-demo` loop.
+- **Success criteria:** Top-5 > 60% on unseen validation images (`test.bin`) and lemma-masked definitions, plus `grounded-demo` running in `256d` on real photos.
 
 ---
 
-## Milestone 3 — Treinamento Auto-Supervisionado do World Model (JEPA) *(Concluído)*
-- **Objetivo:** Treinar o loop temporal multi-slot do Global Workspace em narrativas longas e sequências visuais sem colapso de representação.
-- **Entregas:**
-  1. `WorkspaceModel` multi-escala (`slot_embed` simetria quebrada, `keep_bias` de `-0.4` a `+2.0`, cabeça `pred_next` L2-normalizada e cabeça lenta `context_state` + checkpoints `.bpk`).
-  2. Regularização **VICReg** pré-normalização (variância + covariância entre dimensões e ortogonalidade de Gram entre slots) com **BPTT truncado** (`chunk_len = 8`, `slots.detach()`) em `crates/noema-workspace/src/world_model.rs`.
-  3. Subcomando `noema train-jepa` (`320` episódios de treino + `80` validação com WordNet + CIFAR-100 inédito, salvando `workspace_jepa_256d.bpk` carregado automaticamente em `grounded-demo`): queda validada de perda (`val_pred 1.0183 -> 0.5260`, `val_ctx 0.9669 -> 0.3642`), zero colapso (`slot_cos = 0.088`) e retenção de `kitchen`/`beach`/`sea` por `10–30` épocas seguidas com troca de cena (`21/21` testes passando e `2,342 ms`/época com 100k conceitos em VRAM).
+## Milestone 2 — VRAM Associative Memory (32 GiB) & "Sleep" Consolidation *(Completed)*
+- **Goal:** Scale from dozens to **100,000+ concepts** and episodes taking advantage of the Strix Halo's **32 GiB of VRAM**.
+- **Deliverables:**
+  1. `AssociativeMemory` refactored with flat `[N * dim]` embeddings, row-indexed synapses, episodic traces (`EpisodicTrace`) with *prediction surprise*, and morphosyntactic disambiguation (`resolve_lexeme_with_hint`, resolving `"walked"` directly to the motion verb `walk`).
+  2. `VramMemoryIndex` in `noema-workspace` holding **`100,010` concepts (`100.67 MiB`)** and the Modern Hopfield buffer in Radeon 8060S VRAM (`1.987 ms`/batch `Q=8`, **`4,026 queries/s`**) with single-pass fused GPU→CPU readback in `CognitiveEngine`.
+  3. **Homeostatic scaling** (`apply_homeostasis`), symmetric pruning (`max_deg` reduced from `671` to `48`), and **offline consolidation ("sleep")** on `SensoryInput::Idle` sequences (`ConsolidateSleep`), validated in `bench-vram --concepts 100000 --epochs 100` with mean latency of **`2.014 ms`** per epoch (`p95 = 1.671 ms`) and **4 sleep cycles**, plus Act 5 in `grounded-demo`.
 
 ---
 
-## Milestone 4 — Especialistas Competitivos (RIMs) & Indução Zero-Shot Ampla *(Concluído)*
-- **Objetivo:** Evoluir os especialistas atuais para módulos neurais independentes (*Recurrent Independent Mechanisms*) que competem via atenção esparsa Top-$k$ pelos slots do Workspace.
-- **Entregas:**
-  1. `RimSpecialistBank` em `crates/noema-workspace/src/rim.rs` com 4 células independentes sem compartilhamento de pesos (**`SyntacticRelational`**, **`SpatialVisual`**, **`CausalTemporal`**, **`SurpriseDetector`**), roteamento neural chave-valor + priors modais, mascaramento Top-2 inteiramente em tensores na GPU (zero *readback* intermediário), congelamento estrito do estado dos especialistas perdedores e atenção esparsa entre vencedores + checkpoints `.bpk`.
-  2. Desambiguação morfossintática bidirecional e indução zero-shot multi-categoria para **`Location`**, **`PhysicalObject`**, **`Action`** e **`Property`** combinando padrões composicionais com pistas visuais multimodais (`specialists.rs` + `hydrate.rs` protegido contra homógrafos fechados do WordNet).
-  3. Integração no `CognitiveEngine` com upload empacotado `[7, dim]` + readback único fundido (`3,471 ms`/época com **`100.069`** conceitos em VRAM), `train-rim` na CLI e Ato 3 multi-categoria em `grounded-demo`: **`val_top2 = 100,0%`**, uso equilibrado `[33%, 17%, 25%, 25%]` e **`40/40 (100,0%)`** de acurácia zero-shot em 40 frames sintáticos inéditos sobre WordNet 256d (`cos = 0,842`; `28/28` testes passando).
+## Milestone 3 — Self-Supervised World Model Training (JEPA) *(Completed)*
+- **Goal:** Train the multi-slot temporal loop of the Global Workspace on long narratives and visual sequences without representation collapse.
+- **Deliverables:**
+  1. Multi-scale `WorkspaceModel` (symmetry-broken `slot_embed`, `keep_bias` from `-0.4` to `+2.0`, L2-normalized `pred_next` head, and slow `context_state` head + `.bpk` checkpoints).
+  2. Pre-normalization **VICReg** regularization (variance + cross-dimension covariance and inter-slot Gram orthogonality) with **truncated BPTT** (`chunk_len = 8`, `slots.detach()`) in `crates/noema-workspace/src/world_model.rs`.
+  3. Subcommand `noema train-jepa` (`320` training episodes + `80` validation with WordNet + unseen CIFAR-100, saving `workspace_jepa_256d.bpk` automatically loaded in `grounded-demo`): validated loss drop (`val_pred 1.0183 -> 0.5260`, `val_ctx 0.9669 -> 0.3642`), zero collapse (`slot_cos = 0.088`), and retention of `kitchen`/`beach`/`sea` across `10–30` consecutive epochs with scene switching (`21/21` tests passing and `2.342 ms`/epoch with 100k concepts in VRAM).
 
 ---
 
-## Milestone 5 — Currículo Completo de Aquisição de Segunda Língua (Português) & Aprendiz de Frames Sintáticos *(Concluído)*
-- **Objetivo:** Ensinar **português** ao sistema *sem* reconstruir os `ConceptId`s e sem apagar o inglês — validando o princípio de que idiomas são interfaces associativas sobre uma mesma camada conceitual — e substituir regras sintáticas fixas por um aprendiz auto-supervisionado agnóstico a idioma.
-- **Entregas:**
-  1. Suporte completo UTF-8 e morfologia portuguesa em [`noema-core`](crates/noema-core/src/lib.rs) / [`noema-memory`](crates/noema-memory/src/lib.rs), normalização L2 de `context_hint` na indução de conceitos e refinação de `Location` por hiperônimos do WordNet + prioridade de `MotionVerb` e âncora `"place"` em [`hydrate.rs`](crates/noema-grounding/src/hydrate.rs) sem invalidar `grounding_256d.bpk`.
-  2. [`SyntacticFrameLearner`](crates/noema-workspace/src/frame_learner.rs) por idioma: classificador logístico multinomial treinado por mascaramento auto-supervisionado de tokens conhecidos (aprendendo ordem `Adj+Noun` no inglês e `Noun+Adj` + preposições `"para"`, `"até"`, `"em"`, `"no"`, `"na"`, `"pelo"`, `"pela"`, `"sobre"`, `"sob"` no português sem regras hardcoded) + desambiguação bidirecional agnóstica a idioma em [`specialists.rs`](crates/noema-workspace/src/specialists.rs).
-  3. Currículo progressivo em 3 etapas ([`curriculum_pt.rs`](crates/noema-workspace/src/curriculum_pt.rs)) e CLI `noema train-pt --concepts 4000` (salvando `frame_learner_bilingual.json`, carregado automaticamente por `grounded-demo`): **`4.072 -> 4.072` conceitos (`0` duplicatas)**, **`15/15 (100,0%)` retenção de `ConceptId` em inglês** (`98,2%` overlap Stage 2 / `92,7%` pós-sono), **`6/6` alinhamento em PT**, **`36/40 (90,0%)` EN** e **`39/40 (97,5%)` PT** em frames inéditos (`cos = 0,843–0,844`), **`EN->PT = true | PT->EN = true`**, **`3,458 ms`/época** com `100.069` conceitos em VRAM (`33/33` testes passando e `0` avisos no `clippy`).
+## Milestone 4 — Competitive Specialists (RIMs) & Broad Zero-Shot Induction *(Completed)*
+- **Goal:** Evolve the existing specialists into independent neural modules (*Recurrent Independent Mechanisms*) competing via sparse Top-$k$ attention over Workspace slots.
+- **Deliverables:**
+  1. `RimSpecialistBank` in `crates/noema-workspace/src/rim.rs` with 4 independent cells without weight sharing (**`SyntacticRelational`**, **`SpatialVisual`**, **`CausalTemporal`**, **`SurpriseDetector`**), neural key-value routing + modality priors, Top-2 masking entirely in GPU tensors (zero intermediate *readback*), strict state freezing for losing specialists, and sparse attention among winners + `.bpk` checkpoints.
+  2. Bidirectional morphosyntactic disambiguation and multi-category zero-shot induction for **`Location`**, **`PhysicalObject`**, **`Action`**, and **`Property`** combining compositional patterns with multimodal visual cues (`specialists.rs` + `hydrate.rs` guarded against closed-class WordNet homographs).
+  3. Integration into `CognitiveEngine` with packed `[7, dim]` upload + single fused readback (`3.471 ms`/epoch with **`100,069`** concepts in VRAM), `train-rim` in the CLI, and multi-category Act 3 in `grounded-demo`: **`val_top2 = 100.0%`**, balanced usage `[33%, 17%, 25%, 25%]`, and **`40/40 (100.0%)`** zero-shot accuracy on 40 unseen syntactic frames over 256d WordNet (`cos = 0.842`; `28/28` tests passing).
 
 ---
 
-## Milestone 6 — Política de Ações (Active Inference) & Inspector Visual (`egui`) *(Concluído)*
-- **Objetivo:** Fechar o ciclo cognitivo completo (percepção → pensamento → ação interna/externa) e construir um "EEG visual" em tempo real com persistência de sessões para ensino contínuo ao vivo.
-- **Entregas:**
-  1. [`ActiveInferencePolicy`](crates/noema-workspace/src/policy.rs) (*Actor-Critic* + prior de energia livre esperada $G(\pi)$) integrada ao readback único da GPU no `CognitiveEngine`, arbitrando autonomamente `InternalRuminate`, `FocusAssociation`, `StoreEpisode` e `EmitConceptualResponse` (treinada via `noema train-policy --epochs 25 --concepts 4000` com **`97,7%` de acurácia em validação** na Radeon 8060S, `policy_256d.bpk`).
-  2. Gerador linguístico composicional ([`generator.rs`](crates/noema-workspace/src/generator.rs)) respeitando ordem `Adj+Noun` em inglês e `Noun+Adj` em português (`; recalling` / `; lembrando`), além de persistência atômica de memória associativa em CBOR + aprendiz sintático JSON ([`session.rs`](crates/noema-workspace/src/session.rs)) e REPL interativo `noema chat` (`/lang`, `/see`, `/teach`, `/sleep`, `/save`).
-  3. Crate [`noema-inspector`](crates/noema-inspector/src/main.rs) em **`egui 0.37` + `eframe` + `wgpu 30`** compartilhando Vulkan na Radeon 8060S para visualizar em tempo real os 8 slots do Workspace, especialistas RIM Top-2, política *Active Inference*, *sparklines* (Energia, Surpresa JEPA, Energia Livre $F$), grafo Hebbiano interativo e painel de ensino multimodal ao vivo (`--smoke-test` validado com recarga de `4.073` conceitos, `39/39` testes passando, `0` avisos no `clippy` e **`3,666 ms`/época** @ `100.069` conceitos em VRAM).
+## Milestone 5 — Full Second-Language Acquisition Curriculum (Portuguese) & Syntactic Frame Learner *(Completed)*
+- **Goal:** Teach **Portuguese** to the system *without* rebuilding `ConceptId`s and without erasing English — validating the principle that languages are associative interfaces over a shared conceptual layer — and replace hardcoded syntactic rules with a language-agnostic self-supervised learner.
+- **Deliverables:**
+  1. Full UTF-8 and Portuguese morphology support in [`noema-core`](crates/noema-core/src/lib.rs) / [`noema-memory`](crates/noema-memory/src/lib.rs), L2 normalization of `context_hint` in concept induction, and `Location` refinement via WordNet hypernyms + `MotionVerb` priority and `"place"` anchor in [`hydrate.rs`](crates/noema-grounding/src/hydrate.rs) without invalidating `grounding_256d.bpk`.
+  2. Per-language [`SyntacticFrameLearner`](crates/noema-workspace/src/frame_learner.rs): multinomial logistic classifier trained via self-supervised masking of known tokens (learning `Adj+Noun` order in English and `Noun+Adj` + prepositions `"para"`, `"até"`, `"em"`, `"no"`, `"na"`, `"pelo"`, `"pela"`, `"sobre"`, `"sob"` in Portuguese without hardcoded rules) + language-agnostic bidirectional disambiguation in [`specialists.rs`](crates/noema-workspace/src/specialists.rs).
+  3. 3-stage progressive curriculum ([`curriculum_pt.rs`](crates/noema-workspace/src/curriculum_pt.rs)) and CLI `noema train-pt --concepts 4000` (saving `frame_learner_bilingual.json`, loaded automatically by `grounded-demo`): **`4,072 -> 4,072` concepts (`0` duplicates)**, **`15/15 (100.0%)` English `ConceptId` retention** (`98.2%` Stage 2 overlap / `92.7%` post-sleep), **`6/6` PT alignment**, **`36/40 (90.0%)` EN** and **`39/40 (97.5%)` PT** on unseen frames (`cos = 0.843–0.844`), **`EN->PT = true | PT->EN = true`**, **`3.458 ms`/epoch** with `100,069` concepts in VRAM (`33/33` tests passing and `0` `clippy` warnings).
 
 ---
 
-## Milestone 7 — Conceitos Provisórios, Aprendizado Relacional Natural (`"X is a Y"`) & Categorias Emergentes no Sono *(Concluído)*
-- **Objetivo:** Superar a ontologia fechada de 4 categorias permitindo que o `noema` admita incerteza em vigília, aprenda definições relacionais em linguagem natural, atualize vetores na VRAM incrementalmente e materializa novas categorias durante o sono com generalização zero-shot.
-- **Entregas:**
-  1. Ontologia aberta em [`noema-core`](crates/noema-core/src/lib.rs) (`CategoryId`, `EmergentCategory`, `ConceptNode::{provisional, emergent_category}`, `CognitiveAction::{LearnRelation, MaterializeCategory}`) e memória relacional em [`noema-memory`](crates/noema-memory/src/lib.rs) (`ConceptRelation`, `SavedFrameContext`, `induce_provisional_concept`, `induce_emergent_concept`, `induce_anchor_noun`, `learn_definitional_relation`, `discover_emergent_categories`, persistência CBOR v2 compatível com v1).
-  2. Sincronização GPU in-place de linhas modificadas ([`VramMemoryIndex::sync_modified_rows`](crates/noema-workspace/src/vram_memory.rs)), extrator copular EN/PT `"X is a Y"` / `"X é um(a) Y"` (protegido contra pronomes como `"it is a quendel"` e contra poluição de frames de uso) e guarda epistêmica em `[MotionVerb] + <UNK> + [Determiner]` ([`specialists.rs`](crates/noema-workspace/src/specialists.rs)), além de expansão dinâmica para `4 + K` classes com replay contrastivo congelando as 4 classes base no [`SyntacticFrameLearner`](crates/noema-workspace/src/frame_learner.rs).
-  3. Inspector visual ([`noema-inspector`](crates/noema-inspector/src/main.rs)) e `noema chat` atualizados com cor distinta para `SpatialRelation`, anéis de destaque para nós Provisórios/`Emergent`, legenda viva, arestas contextuais fracas (`> 0.015`), relações `is-a` destacadas, *tooltip* interativo no hover e `/inspect <palavra>`: `43/43` testes passando, `0` avisos no `clippy`, `--smoke-test` materializando `Emergent("direction")` (`2,59 ms`/passo, `4.077` conceitos recarregados) e `bench-vram` mantendo **`3,918 ms`/época** @ **`100.069`** conceitos em VRAM.
+## Milestone 6 — Action Policy (Active Inference) & Visual Inspector (`egui`) *(Completed)*
+- **Goal:** Close the full cognitive cycle (perception → thought → internal/external action) and build a real-time "visual EEG" with session persistence for live continuous teaching.
+- **Deliverables:**
+  1. [`ActiveInferencePolicy`](crates/noema-workspace/src/policy.rs) (*Actor-Critic* + expected free energy prior $G(\pi)$) integrated into the single GPU readback in `CognitiveEngine`, autonomously arbitrating `InternalRuminate`, `FocusAssociation`, `StoreEpisode`, and `EmitConceptualResponse` (trained via `noema train-policy --epochs 25 --concepts 4000` with **`97.7%` validation accuracy** on the Radeon 8060S, `policy_256d.bpk`).
+  2. Compositional language generator ([`generator.rs`](crates/noema-workspace/src/generator.rs)) respecting `Adj+Noun` order in English and `Noun+Adj` in Portuguese (`; recalling` / `; lembrando`), plus atomic CBOR associative memory persistence + syntactic learner JSON ([`session.rs`](crates/noema-workspace/src/session.rs)) and interactive REPL `noema chat` (`/lang`, `/see`, `/teach`, `/sleep`, `/save`).
+  3. Crate [`noema-inspector`](crates/noema-inspector/src/main.rs) in **`egui 0.37` + `eframe` + `wgpu 30`** sharing Vulkan on the Radeon 8060S to visualize the 8 Workspace slots in real time, Top-2 RIM specialists, *Active Inference* policy, *sparklines* (Energy, JEPA Surprise, Free Energy $F$), interactive Hebbian graph, and live multimodal teaching panel (`--smoke-test` validated with reload of `4,073` concepts, `39/39` tests passing, `0` `clippy` warnings, and **`3.666 ms`/epoch** @ `100,069` concepts in VRAM).
 
 ---
 
-## Milestone 8 — Neurogênese & Poda Dinâmica de Especialistas no Sono *(Concluído)*
-- **Objetivo:** Evoluir o `RimSpecialistBank` de um conjunto fixo de 4 células para um sistema capaz de criar novos especialistas automaticamente durante o sono quando acumular experiências surpreendentes não explicadas pelos módulos atuais, além de podar/fundir módulos redundantes.
-- **Entregas:**
-  1. Wrapper [`DynamicRimPool`](crates/noema-workspace/src/neurogenesis.rs) (`M = 4 + K` células) envolvendo `RimSpecialistBank` em [`CognitiveEngine`](crates/noema-workspace/src/engine.rs) com 100% de compatibilidade com o checkpoint base (`rim_specialists_256d.bpk`), matrizes de chave/centróide cacheadas em VRAM (`[d_k, k_dyn]` / `[d, k_dyn]`), roteamento Top-2 vetorizado sem *readbacks* intermediários e congelamento estrito dos `M - 2` especialistas não selecionados.
-  2. **Detecção de lacuna na vigília (`observe_awake_step`):** Buffering seletivo em `novelty_buffer` apenas para experiências verdadeiramente não explicadas (OOD visual com fraca correspondência direta `< 0.45`, vocabulário desconhecido/provisório/emergente ou baixa confiança real `< 0.48`), preservando `0` falsos disparos em fluxos familiares (`bench-vram`, `grounded-demo`).
-  3. **Neurogênese isolada & homeostase no sono (`sleep_neurogenesis_and_pruning`):** Clusters semânticos recorrentes instanciam e treinam via AdamW em GPU apenas a nova célula `DynamicRimCellModule` (congelando os 4 especialistas base e aplicando repulsão de chave + contraste anti-sequestro sobre *replay* familiar), com persistência atômica `dynamic_rims.json` + `.bpk` em [`session.rs`](crates/noema-workspace/src/session.rs), ações `SpawnSpecialist`/`PruneSpecialist` em [`noema-core`](crates/noema-core/src/lib.rs), fusão por redundância (`redundant_merge`) e poda por ociosidade (`underutilized`).
-  4. **Validação em GPU (`AMD Radeon 8060S` Vulkan):** `46/46` testes passando, `0` avisos no `clippy`, `noema neurogenesis-demo` criando `Rim1("sonar_echo")` no sono em **`607,5 ms`** com **`4/4` Top-2** no novo domínio (`0` sequestro do baseline), latência estável de **`2,34 ms`/passo** e poda automática após privação prolongada; `noema-inspector --smoke-test` (`2,41 ms`/passo) e `bench-vram` (`3,613 ms`/época @ `100.069` conceitos em VRAM) validados.
+## Milestone 7 — Provisional Concepts, Natural Relational Learning (`"X is a Y"`) & Emergent Categories in Sleep *(Completed)*
+- **Goal:** Overcome the closed 4-category ontology by letting `noema` admit uncertainty while awake, learn relational definitions in natural language, update VRAM vectors incrementally, and materialize new categories during sleep with zero-shot generalization.
+- **Deliverables:**
+  1. Open ontology in [`noema-core`](crates/noema-core/src/lib.rs) (`CategoryId`, `EmergentCategory`, `ConceptNode::{provisional, emergent_category}`, `CognitiveAction::{LearnRelation, MaterializeCategory}`) and relational memory in [`noema-memory`](crates/noema-memory/src/lib.rs) (`ConceptRelation`, `SavedFrameContext`, `induce_provisional_concept`, `induce_emergent_concept`, `induce_anchor_noun`, `learn_definitional_relation`, `discover_emergent_categories`, CBOR v2 persistence backward-compatible with v1).
+  2. In-place GPU synchronization of modified rows ([`VramMemoryIndex::sync_modified_rows`](crates/noema-workspace/src/vram_memory.rs)), EN/PT copular extractor `"X is a Y"` / `"X é um(a) Y"` (guarded against pronouns such as `"it is a quendel"` and against usage-frame pollution), and epistemic guard on `[MotionVerb] + <UNK> + [Determiner]` ([`specialists.rs`](crates/noema-workspace/src/specialists.rs)), plus dynamic expansion to `4 + K` classes with contrastive replay freezing the 4 base classes in [`SyntacticFrameLearner`](crates/noema-workspace/src/frame_learner.rs).
+  3. Visual Inspector ([`noema-inspector`](crates/noema-inspector/src/main.rs)) and `noema chat` updated with distinct color for `SpatialRelation`, highlight rings for Provisional/`Emergent` nodes, live legend, weak contextual edges (`> 0.015`), highlighted `is-a` relations, interactive hover *tooltip*, and `/inspect <word>`: `43/43` tests passing, `0` `clippy` warnings, `--smoke-test` materializing `Emergent("direction")` (`2.59 ms`/step, `4,077` concepts reloaded), and `bench-vram` maintaining **`3.918 ms`/epoch** @ **`100,069`** concepts in VRAM.
 
 ---
 
-## Milestone 9 — Plasticidade Neural Contínua no Sono (JEPA + Política Active Inference) *(Concluído)*
-- **Objetivo:** Permitir que o modelo de mundo (`WorkspaceModel` JEPA) e a política decisória (`ActiveInferencePolicy`) adaptem continuamente seus pesos neurais a partir das experiências vivas e do feedback do usuário durante o sono (`ConsolidateSleep`), sem esquecimento catastrófico nem degradação do loop em VRAM.
-- **Entregas:**
-  1. Motor [`SleepPlasticityEngine`](crates/noema-workspace/src/plasticity.rs) acoplado ao [`CognitiveEngine`](crates/noema-workspace/src/engine.rs) capturando janelas temporais em vigília (filtradas por novidade real `direct_top_strength < 0,60`, vocabulário desconhecido ou conceito provisório/emergente) e feedback explícito ao vivo (`/good`, `/bad`, `/prefer <ruminate|focus|store|respond>` no `noema chat` e botões no `noema-inspector`), além da ação [`CognitiveAction::ConsolidateNeuralWeights`](crates/noema-core/src/lib.rs) e verbalização EN/PT em [`generator.rs`](crates/noema-workspace/src/generator.rs).
-  2. **Mixed-Replay + Anchor Distillation com Rollback:** Durante o sono, consolida `WorkspaceModel` via BPTT + VICReg e destilação por cosseno com *readback* em lote sobre âncoras hebbianas protegidas (`base_jepa_anchors` + *replay* recente), e consolida `ActiveInferencePolicy` via entropia cruzada ponderada + destilação KL contra reservatório de 96 amostras-âncora (`lambda_policy_distill = 1,45`, guarda `max_policy_kl = 0,20`).
-  3. **Persistência neural de sessão & validação em GPU:** [`session.rs`](crates/noema-workspace/src/session.rs) salva e restaura `workspace_jepa.bpk` + `policy.bpk` + especialistas dinâmicos (`load_session_neural_state_into_engine`). Validado com **`49/49` testes passando**, **`0` avisos no `clippy`**, `noema plasticity-demo` reduzindo surpresa cíclica inédita (**`1,452 -> 1,262`**), elevando a ação ensinada `FocusAssociation` ao Top-1 (**`0,270 -> 0,498`**) com **`88,3%`** de retenção em validação, `noema-inspector --smoke-test` (`2,60 ms`/passo) e `bench-vram` em **`3,605 ms`/época** @ **`100.069`** conceitos em VRAM.
+## Milestone 8 — Dynamic Specialist Neurogenesis & Pruning in Sleep *(Completed)*
+- **Goal:** Evolve `RimSpecialistBank` from a fixed set of 4 cells into a system capable of automatically creating new specialists during sleep when accumulating surprising experiences not explained by current modules, as well as pruning/merging redundant modules.
+- **Deliverables:**
+  1. Wrapper [`DynamicRimPool`](crates/noema-workspace/src/neurogenesis.rs) (`M = 4 + K` cells) wrapping `RimSpecialistBank` in [`CognitiveEngine`](crates/noema-workspace/src/engine.rs) with 100% compatibility with the base checkpoint (`rim_specialists_256d.bpk`), VRAM-cached key/centroid matrices (`[d_k, k_dyn]` / `[d, k_dyn]`), vectorized Top-2 routing with zero intermediate *readbacks*, and strict freezing of the `M - 2` unselected specialists.
+  2. **Awake gap detection (`observe_awake_step`):** Selective buffering in `novelty_buffer` only for genuinely unexplained experiences (visual OOD with weak direct match `< 0.45`, unknown/provisional/emergent vocabulary, or real low confidence `< 0.48`), preserving `0` false triggers on familiar streams (`bench-vram`, `grounded-demo`).
+  3. **Isolated neurogenesis & sleep homeostasis (`sleep_neurogenesis_and_pruning`):** Recurring semantic clusters instantiate and train via AdamW on GPU only the new `DynamicRimCellModule` cell (freezing the 4 base specialists and applying key repulsion + anti-hijack contrast over familiar *replay*), with atomic persistence `dynamic_rims.json` + `.bpk` in [`session.rs`](crates/noema-workspace/src/session.rs), `SpawnSpecialist`/`PruneSpecialist` actions in [`noema-core`](crates/noema-core/src/lib.rs), redundancy merging (`redundant_merge`), and idleness pruning (`underutilized`).
+  4. **GPU validation (`AMD Radeon 8060S` Vulkan):** `46/46` tests passing, `0` `clippy` warnings, `noema neurogenesis-demo` creating `Rim1("sonar_echo")` during sleep in **`607.5 ms`** with **`4/4` Top-2** on the new domain (`0` baseline hijack), stable **`2.34 ms`/step** latency, and automatic pruning after prolonged deprivation; `noema-inspector --smoke-test` (`2.41 ms`/step) and `bench-vram` (`3.613 ms`/epoch @ `100,069` concepts in VRAM) verified.
 
 ---
 
-# Fase 2 — Mente Multimodal Aberta, Loop Contínuo Real & Pipelines de Saída (Milestones 10–14)
-
-> **Princípios Arquiteturais da Fase 2:**
-> 1. **Gramática como acelerador de treino:** A hidratação de dicionário e o `SyntacticFrameLearner` reduzem o custo de *bootstrap*, mas o raciocínio conceitual nunca deve depender de linguagem verbal.
-> 2. **Um pipeline de entrada por modalidade com o mesmo desenho de alto nível:** Texto, imagem, vídeo, áudio, motores e sensores eletrônicos possuem seus próprios *pipelines* front-end seguindo 4 etapas idênticas (*Pré-processar → Codificar em `256d` → Casar protótipo da modalidade ou induzir `ConceptId` sem nome → Emitir `SensoryFrame`*). Conceitos sem palavras nascem imediatamente; conceitos duplicados entre modalidades coexistem até que o sono prove identidade (`UnifyConcepts`).
-> 3. **Loop infinito dirigindo pipelines de saída independentes:** A linha contínua de pensamento roda de forma assíncrona e contínua, enquanto *pipelines* de saída dedicados (Linguagem, Atuadores/Motores, Curiosidade, EEG UI) observam o fluxo interno e decidem quando agir ou silenciar via *Active Inference*.
-> 4. **MVP Incremental & Extensão Sem Retreino do Zero (`256d` Estável):** Manter `DEFAULT_CONCEPT_DIM = 256` e todos os 5 checkpoints pré-treinados existentes (`grounding_256d.bpk`, `workspace_jepa_256d.bpk`, `rim_specialists_256d.bpk`, `policy_256d.bpk`, `frame_learner_bilingual.json`) + sessões CBOR reutilizáveis ao longo dos Milestones 10–14 via *wrappers*, *schemas* retrocompatíveis e adaptadores modais leves (`modality -> 256d`). Só retreinar o núcleo do zero se as dimensões internas ou *layouts* centrais do `WorkspaceModel` mudarem intencionalmente.
-
----
-
-## Milestone 10 — Pipelines de Entrada por Modalidade, Conceitos Sem Nome & Unificação no Sono *(MVP End-to-End · Zero Retrain · Concluído)*
-- **Objetivo:** Substituir o enum rígido de entradas por *pipelines* modais extensíveis (`Text`, `Vision`, `Audio`, `Video`, `Motor`, `Sensor`), permitir que qualquer percepção inédita crie um conceito puramente sensorial sem nome verbal (mesmo se uma palavra para o mesmo referente já existir) e unificar conceitos equivalentes apenas após evidência consolidada durante o sono.
-- **Entregas realizadas:**
-  1. Definido [`ModalityId`](crates/noema-core/src/lib.rs) extensível (`text`, `vision`, `audio`, `video`, `motor`, `sensor`, custom tags), `SensoryFrame`, `SensoryInput::{PerceptualFrame, MultiFrame}`, `CognitiveAction::{InducePerceptualConcept, UnifyConcepts}` e o trait [`InputPipeline`](crates/noema-workspace/src/input_pipeline.rs) com implementações simétricas em 4 estágios (`TextInputPipeline`, `VisionInputPipeline`, `AudioInputPipeline`, `SensorInputPipeline`).
-  2. Evoluída [`AssociativeMemory`](crates/noema-memory/src/lib.rs) com `modality_prototypes` (`HashMap<(ConceptId, ModalityId), Vec<f32>>`), `merged_into`, `IdentityEvidence`, indução automática de conceitos sem nome (`nameless = true`) via `match_or_induce_perceptual_concept`, acumulação segura de co-ativação/identidade explícita (`teach_identity`), e persistência CBOR v3 retrocompatível com v1/v2 + sincronização in-place de linhas zeradas na VRAM (`embedding_row_count`).
-  3. Implementado `UnifyConcepts` no `ConsolidateSleep`, comando GPU `noema modality-demo`, comandos `/sense` e `/unify` no `noema chat` e controles de frames perceptuais/identidade + badges para conceitos sem nome no `noema-inspector`.
-- **Resultados verificados (Radeon 8060S Vulkan):** `modality-demo` cria `C4073` (vision) e `C4074` (audio) sem nome, os mantém separados na vigília (`nameless_count=2`), unifica ambos em `C101 ('beach')` no sono com `modalities=[audio, text, vision]` e reativa `'beach'` em sondas pós-sono somente de visão ou áudio com recarga CBOR v3 (`52/52` testes, `0` avisos do `clippy`, `bench-vram` `100.069` conceitos em `3,624 ms`/época).
-
-- **Política de Retreino & Escopo MVP:** **Zero retreino do zero** — reutilizou integralmente os 5 checkpoints `256d` existentes e sessões CBOR v3 compatíveis com v1/v2.
+## Milestone 9 — Continuous Neural Plasticity in Sleep (JEPA + Active Inference Policy) *(Completed)*
+- **Goal:** Allow the world model (`WorkspaceModel` JEPA) and decision policy (`ActiveInferencePolicy`) to continuously adapt their neural weights from live experience and user feedback during sleep (`ConsolidateSleep`), without catastrophic forgetting or degradation of the VRAM loop.
+- **Deliverables:**
+  1. Engine [`SleepPlasticityEngine`](crates/noema-workspace/src/plasticity.rs) coupled to [`CognitiveEngine`](crates/noema-workspace/src/engine.rs) capturing awake temporal windows (filtered by real novelty `direct_top_strength < 0.60`, unknown vocabulary, or provisional/emergent concept) and live explicit feedback (`/good`, `/bad`, `/prefer <ruminate|focus|store|respond>` in `noema chat` and buttons in `noema-inspector`), plus [`CognitiveAction::ConsolidateNeuralWeights`](crates/noema-core/src/lib.rs) and EN/PT verbalization in [`generator.rs`](crates/noema-workspace/src/generator.rs).
+  2. **Mixed-Replay + Anchor Distillation with Rollback:** During sleep, consolidates `WorkspaceModel` via BPTT + VICReg and cosine distillation with batched *readback* over protected Hebbian anchors (`base_jepa_anchors` + recent *replay*), and consolidates `ActiveInferencePolicy` via weighted cross-entropy + KL distillation against a 96-sample anchor reservoir (`lambda_policy_distill = 1.45`, guard `max_policy_kl = 0.20`).
+  3. **Neural session persistence & GPU validation:** [`session.rs`](crates/noema-workspace/src/session.rs) saves and restores `workspace_jepa.bpk` + `policy.bpk` + dynamic specialists (`load_session_neural_state_into_engine`). Validated with **`49/49` tests passing**, **`0` `clippy` warnings**, `noema plasticity-demo` reducing unseen cyclic surprise (**`1.452 -> 1.262`**), elevating the taught `FocusAssociation` action to Top-1 (**`0.270 -> 0.498`**) with **`88.3%`** validation retention, `noema-inspector --smoke-test` (`2.60 ms`/step), and `bench-vram` at **`3.605 ms`/epoch** @ **`100,069`** concepts in VRAM.
 
 ---
 
-## Milestone 11 — Loop Contínuo em Tempo Real ("Stream Endless") & Pipelines de Saída Modais *(Runtime MVP · Zero Retrain · Concluído)*
-- **Objetivo:** Evoluir o `noema` de chamadas síncronas por turno para um runtime contínuo em tempo real rodando em ciclo próprio, alimentando *pipelines* de saída independentes a partir do fluxo interno de consciência.
-- **Entregas realizadas:**
-  1. Contratos puros [`ThoughtState`](crates/noema-core/src/lib.rs), `SpeechOutput`, `MotorActionKind`/`MotorCommand`, e `EegPacket`/`EegGraphSnapshot` em `noema-core`; runtime contínuo [`CognitiveRuntime`](crates/noema-workspace/src/runtime.rs) + `RuntimeHandle` em *thread* neural dedicada (`"noema-cognitive-loop"`) com coalescência de frames (`MultiFrame`), ritmo fixo (`next_tick_at` / `0.0 Hz` contínuo), sono orgânico durante `Idle` e consulta/persistência sem travamentos.
-  2. Trait [`OutputPipeline`](crates/noema-workspace/src/output_pipeline.rs) + `OutputSubscriber` com **`LanguageOutputPipeline`** (inibição de silêncio na ruminação pura e cooldown anti-repetição), **`MotorActuatorOutputPipeline`** (projeção determinística contínua em `[-1, 1]^3`, `Explore`, `Approach`, `OrientFocus`, e `Rest` no sono) e **`EegOutputSubscriber`**, além do comando `noema stream-demo` e migração completa do [`noema-inspector`](crates/noema-inspector/src/main.rs) (controles `Play/Pause`, `2/5/10/20 Hz` e leitores de saída ao vivo sem acesso direto à engine).
-- **Resultados verificados (Radeon 8060S Vulkan):** `noema stream-demo` recebe entradas concorrentes (`Utterance` + `VisionFrame` + `AudioFrame`) a `15 Hz`, mantém `rumination_speech_leaks = 0` durante ruminação autônoma até `ConsolidateSleep` (`MotorActionKind::Rest`), responde à interrupção de vigília e sustenta `31` épocas contínuas com os 3 *pipelines* ativos em **`steady_step_ms = 2,785 ms`** (`mean = 2,799 ms`), com `--smoke-test` validando recarga via `CognitiveRuntime` (`3,66 ms`/passo), `55/55` testes, `0` avisos do `clippy` e `bench-vram` em `3,871 ms`/época (`100.069` conceitos).
+# Phase 2 — Open Multimodal Mind, True Continuous Loop & Output Pipelines (Milestones 10–14)
 
-- **Política de Retreino & Escopo MVP:** **Zero retreino do zero** — envolveu o `CognitiveEngine` atual no `CognitiveRuntime` com `OutputPipeline`s plugáveis, preservando integralmente os 5 `.bpk`/`.json` e sessões existentes.
-
----
-
-## Milestone 12 — Encoders Perceptuais Reais (Imagem HD, Áudio, Vídeo & Sensores) + Plasticidade Perceptual no Sono *(Treino Só nos Adaptadores · Planejado)*
-- **Objetivo:** Superar o limite de miniaturas CIFAR-100 `32×32` conectando *pipelines* reais de imagem/vídeo (`.png`/`.jpg`/webcam), espectrogramas de áudio e séries numéricas de motores/sensores eletrônicos, com plasticidade online durante o sono.
-- **Tarefas:**
-  1. Implementar `VisionFileOrFramePipeline` (encoder por patches/multiresolução para fotos e frames de vídeo arbitrários mapeando vistas repetidas do mesmo objeto ao mesmo agrupamento perceptual antes da nomeação), `AudioSpectrogramPipeline` e `SensorTelemetryPipeline` (leituras numéricas de motores/sensores físicos).
-  2. Estender [`SleepPlasticityEngine`](crates/noema-workspace/src/plasticity.rs) com *mixed-replay* e destilação por âncoras para adaptar projeções dos encoders perceptuais durante o sono sem esquecer conceitos prévios.
-- **Critério de sucesso:** Apresentar fotos inéditas em alta resolução ou fluxos sintéticos/reais de áudio e sensores cria conceitos sem nome estáveis (vistas diferentes acertam o mesmo `ConceptId`), preserva `> 85%` de retenção nas âncoras após plasticidade no sono e unifica múltiplos sentidos em conceitos multimodais completos.
-
-- **Política de Retreino:** **Treino apenas nos adaptadores modais** (`modality -> 256d` alinhados ao espaço latente já treinado), preservando os pesos centrais de Workspace/JEPA/RIM/Policy e memórias vivas existentes.
+> **Phase 2 Architectural Principles:**
+> 1. **Grammar as a training accelerator:** Dictionary hydration and `SyntacticFrameLearner` reduce *bootstrap* cost, but conceptual reasoning must never depend on verbal language.
+> 2. **One input pipeline per modality with the same high-level design:** Text, image, video, audio, motors, and electronic sensors have their own front-end *pipelines* following 4 identical stages (*Preprocess → Encode into `256d` → Match modality prototype or induce a nameless `ConceptId` → Emit `SensoryFrame`*). Concepts without words are born immediately; duplicate concepts across modalities coexist until sleep proves identity (`UnifyConcepts`).
+> 3. **Endless loop driving independent output pipelines:** The continuous stream of consciousness runs asynchronously and continuously, while dedicated output *pipelines* (Language, Actuators/Motors, Curiosity, EEG UI) observe the internal flow and decide when to act or stay silent via *Active Inference*.
+> 4. **Incremental MVP & Zero-Scratch-Retrain Extension (`256d` Stable):** Keep `DEFAULT_CONCEPT_DIM = 256` and all 5 existing pre-trained checkpoints (`grounding_256d.bpk`, `workspace_jepa_256d.bpk`, `rim_specialists_256d.bpk`, `policy_256d.bpk`, `frame_learner_bilingual.json`) + reusable CBOR sessions across Milestones 10–14 via *wrappers*, backward-compatible *schemas*, and lightweight modality adapters (`modality -> 256d`). Only retrain the core from scratch if internal dimensions or core `WorkspaceModel` layouts change intentionally.
 
 ---
 
-## Milestone 13 — Decodificador Neural de Fala ("Área de Broca"), Curiosidade Ativa & Léxico Limpo em Larga Escala *(Extensão Aditiva · Planejado)*
-- **Objetivo:** Substituir os templates de [generator.rs](crates/noema-workspace/src/generator.rs) por um *pipeline* de saída linguístico aprendido e flexível (mantendo gramática como *bootstrap*), habilitar perguntas espontâneas e Q&A fundamentado em memória, e escalar o léxico padrão com exibição canônica limpa.
-- **Tarefas:**
-  1. Substituir/aumentar o gerador de templates por um **Decodificador Neural Leve de Pensamento-para-Texto** (`LanguageOutputPipeline`) que lê `[context_state, conceitos ativos, relações]` (e verbaliza conceitos sem nome com incerteza ou curiosidade até serem nomeados/unificados).
-  2. Adicionar **`CognitiveAction::AskQuestion`** (curiosidade disparada por *Active Inference* diante de conceitos provisórios ou sem nome recorrentes) e **Q&A fundamentado** respondendo consultas sobre o grafo relacional e episódios armazenados (*"o que é towards?"*, *"o que você viu antes?"*).
-  3. Escalar a sessão interativa padrão de `4.072` para `30.000–100.000` conceitos WordNet com cache rápido em disco e corrigir ordenação canônica de lemas de exibição (exibindo `"walk"` / `"open"` em vez de sinônimos raros como `"take_the_air"` / `"open_up"`).
-- **Critério de sucesso:** O `noema` compõe respostas naturais em EN/PT diretamente do pensamento latente (atualizando automaticamente quando conceitos sem nome são unificados), faz perguntas quando encontra objetos desconhecidos, responde Q&A sobre memória episódica/relacional e inicia em `< 3s` com dezenas de milhares de conceitos em VRAM.
+## Milestone 10 — Per-Modality Input Pipelines, Nameless Concepts & Sleep Unification *(End-to-End MVP · Zero Retrain · Completed)*
+- **Goal:** Replace the rigid input enum with extensible modality *pipelines* (`Text`, `Vision`, `Audio`, `Video`, `Motor`, `Sensor`), let any novel percept create a purely sensory concept without a verbal name (even if a word for the same referent already exists), and unify equivalent concepts only after consolidated evidence during sleep.
+- **Delivered:**
+  1. Defined extensible [`ModalityId`](crates/noema-core/src/lib.rs) (`text`, `vision`, `audio`, `video`, `motor`, `sensor`, custom tags), `SensoryFrame`, `SensoryInput::{PerceptualFrame, MultiFrame}`, `CognitiveAction::{InducePerceptualConcept, UnifyConcepts}`, and the [`InputPipeline`](crates/noema-workspace/src/input_pipeline.rs) trait with symmetric 4-stage implementations (`TextInputPipeline`, `VisionInputPipeline`, `AudioInputPipeline`, `SensorInputPipeline`).
+  2. Evolved [`AssociativeMemory`](crates/noema-memory/src/lib.rs) with `modality_prototypes` (`HashMap<(ConceptId, ModalityId), Vec<f32>>`), `merged_into`, `IdentityEvidence`, automatic induction of nameless concepts (`nameless = true`) via `match_or_induce_perceptual_concept`, safe co-activation / explicit identity accumulation (`teach_identity`), and CBOR v3 persistence backward-compatible with v1/v2 + in-place synchronization of zeroed rows in VRAM (`embedding_row_count`).
+  3. Implemented `UnifyConcepts` in `ConsolidateSleep`, GPU command `noema modality-demo`, `/sense` and `/unify` commands in `noema chat`, and perceptual/identity frame controls + badges for nameless concepts in `noema-inspector`.
+- **Verified results (Radeon 8060S Vulkan):** `modality-demo` creates nameless `C4073` (vision) and `C4074` (audio), keeps them separate while awake (`nameless_count=2`), unifies both into `C101 ('beach')` during sleep with `modalities=[audio, text, vision]`, and reactivates `'beach'` on post-sleep vision-only or audio-only probes with CBOR v3 reload (`52/52` tests, `0` `clippy` warnings, `bench-vram` `100,069` concepts in `3.624 ms`/epoch).
 
-- **Política de Retreino:** **Extensão aditiva a jusante (*downstream*)** — adiciona decodificador de fala, `AskQuestion`, Q&A e cache de léxico sem invalidar ou retreinar o núcleo conceitual/JEPA existente.
+- **Retraining Policy & MVP Scope:** **Zero retraining from scratch** — fully reused the 5 existing `256d` checkpoints and v1/v2-compatible CBOR v3 sessions.
 
 ---
 
-## Milestone 14 — Ambiente Sensório-Motor Fechado ("Corpo" Interativo) *(Adaptação Online · Planejado)*
-- **Objetivo:** Fechar o ciclo completo percepção → pensamento contínuo → ação física → nova percepção (o núcleo científico final das anotações de 2016) em um mundo 2D interativo e/ou ponte física de hardware/sensores.
-- **Tarefas:**
-  1. Construir um **mundo simulado 2D interativo** (e ponte opcional UDP/JSON/serial para sensores e motores reais) onde as saídas do `MotorActuatorOutputPipeline` alteram posição, foco visual e contato no próximo frame dos *pipelines* de entrada.
-  2. Treinar e adaptar continuamente o JEPA (`WorkspaceModel`) e a política (*Active Inference*) para prever consequências sensoriais das próprias ações motoras, explorando objetos desconhecidos e navegando por metas aprendidas online.
-- **Critério de sucesso:** Ao explorar um ambiente inédito sem rótulos prévios, o `noema` forma conceitos espaciais/objetuais sem nome por experiência ativa, reduz a surpresa preditiva pós-ação durante o sono (`Plasticity`) e seleciona ações que reduzem energia livre esperada $G(\pi)$ para atingir metas no ambiente.
-- **Política de Retreino:** **Adaptação contínua online** — o cérebro já treinado entra no ambiente 2D/sensório-motor diretamente e aprende via Neurogênese (M8), Plasticidade no Sono (M9) e Unificação (M10), sem retreinar do zero.
+## Milestone 11 — Real-Time Continuous Loop ("Endless Stream") & Modal Output Pipelines *(Runtime MVP · Zero Retrain · Completed)*
+- **Goal:** Evolve `noema` from synchronous turn-based calls to a continuous real-time runtime running on its own cycle, feeding independent output *pipelines* from the internal stream of consciousness.
+- **Delivered:**
+  1. Pure contracts [`ThoughtState`](crates/noema-core/src/lib.rs), `SpeechOutput`, `MotorActionKind`/`MotorCommand`, and `EegPacket`/`EegGraphSnapshot` in `noema-core`; continuous runtime [`CognitiveRuntime`](crates/noema-workspace/src/runtime.rs) + `RuntimeHandle` on a dedicated neural thread (`"noema-cognitive-loop"`) with frame coalescing (`MultiFrame`), fixed-rate pacing (`next_tick_at` / `0.0 Hz` continuous), organic sleep during `Idle`, and non-blocking query/persistence.
+  2. [`OutputPipeline`](crates/noema-workspace/src/output_pipeline.rs) trait + `OutputSubscriber` with **`LanguageOutputPipeline`** (silence inhibition during pure rumination and anti-repetition cooldown), **`MotorActuatorOutputPipeline`** (deterministic continuous projection into `[-1, 1]^3`, `Explore`, `Approach`, `OrientFocus`, and `Rest` during sleep), and **`EegOutputSubscriber`**, plus the `noema stream-demo` command and full migration of [`noema-inspector`](crates/noema-inspector/src/main.rs) (`Play/Pause`, `2/5/10/20 Hz` controls, and live output readers without direct engine ownership).
+- **Verified results (Radeon 8060S Vulkan):** `noema stream-demo` receives concurrent inputs (`Utterance` + `VisionFrame` + `AudioFrame`) at `15 Hz`, maintains `rumination_speech_leaks = 0` during autonomous rumination through `ConsolidateSleep` (`MotorActionKind::Rest`), responds to awake interruption, and sustains `31` continuous epochs with all 3 *pipelines* active at **`steady_step_ms = 2.785 ms`** (`mean = 2.799 ms`), with `--smoke-test` validating reload via `CognitiveRuntime` (`3.66 ms`/step), `55/55` tests, `0` `clippy` warnings, and `bench-vram` at `3.871 ms`/epoch (`100,069` concepts).
+
+- **Retraining Policy & MVP Scope:** **Zero retraining from scratch** — wrapped the existing `CognitiveEngine` in `CognitiveRuntime` with pluggable `OutputPipeline`s, fully preserving the 5 `.bpk`/`.json` files and existing sessions.
+
+---
+
+## Milestone 12 — Real Perceptual Encoders (HD Image, Audio, Video & Sensors) + Perceptual Plasticity in Sleep *(Adapters-Only Training · Completed)*
+- **Goal:** Move beyond the `32×32` CIFAR-100 thumbnail limit by connecting real image/video *pipelines* (`.png`/`.jpg`/webcam), audio spectrograms, and numeric telemetry series from motors/electronic sensors, with online plasticity during sleep.
+- **Delivered:**
+  1. Implemented [`VisionFileOrFramePipeline`](crates/noema-workspace/src/perceptual.rs) (`96d` multi-resolution + multi-crop `.png`/`.jpg`/`.jpeg`/`.ppm` and `VideoClip` encoder using `image 0.25` with zero new transitive dependencies), [`AudioSpectrogramPipeline`](crates/noema-workspace/src/perceptual.rs) (RIFF/WAVE parser, pre-emphasis, 256-point Radix-2 FFT, 24-band Mel filterbank + MFCC `64d` descriptor), and [`SensorTelemetryPipeline`](crates/noema-workspace/src/perceptual.rs) (multi-channel time-series & CSV loader `48d` descriptor), carrying `raw_features: Option<Vec<f32>>` in [`SensoryFrame`](crates/noema-core/src/lib.rs).
+  2. Added lightweight residual [`ModalAdapterModule`](crates/noema-workspace/src/perceptual_adapter.rs) (`modality -> 256d`) with a zero-stall CPU [`HostAdapterCache`](crates/noema-workspace/src/perceptual_adapter.rs) (`< 1e-4` parity vs GPU forward) and `.bpk` session persistence (`PerceptualAdapterBank`), extended [`SleepPlasticityEngine`](crates/noema-workspace/src/plasticity.rs) with `consolidate_perceptual_adapters` (mixed-replay, contrast repulsion, anchor distillation & `>= 85%` retention rollback guard) updating [`AssociativeMemory::update_perceptual_embedding`](crates/noema-memory/src/lib.rs) + VRAM dirty rows (`ConsolidatePerceptualAdapter`), plus `noema perceptual-demo`, `/see-file`, `/hear-file`, `/telemetry`, and Inspector file/telemetry controls.
+- **Verified results (Radeon 8060S Vulkan):** `noema perceptual-demo` passes `4/4` HD `320×240` `.png` multi-view invariance (`C4073..C4076`), `3/3` `.wav` spectrogram matches (`C4077..C4079`), and `2/2` 4-channel motor telemetry matches (`C4080..C4081`); sleep (`3195.6 ms`) unifies `beach` (`C101`) across `[audio, text, vision]` and adapts all 3 modal encoders on GPU with `0` rollbacks and **`100.0%` anchor retention** (`audio: 0.3510 -> 0.0016`, `motor: 0.4378 -> 0.0040`, `vision: 0.4477 -> 0.0020`), reloading **`loaded_perceptual_adapters = 3`** cleanly across sessions (`61/61` tests, `0` `clippy` warnings, `bench-vram` at `3.673 ms`/epoch @ `100,069` concepts).
+
+- **Retraining Policy:** **Train modal adapters only** (`modality -> 256d` aligned to the already-trained latent space) — zero scratch retraining, preserving the 5 core `.bpk`/`.json` checkpoints and existing live memories.
+
+---
+
+## Milestone 13 — Neural Speech Decoder ("Broca's Area"), Active Curiosity & Clean Large-Scale Lexicon *(Additive Extension · Planned)*
+- **Goal:** Replace the templates in [generator.rs](crates/noema-workspace/src/generator.rs) with a learned, flexible linguistic output *pipeline* (keeping grammar as a *bootstrap*), enable spontaneous questions and memory-grounded Q&A, and scale the default lexicon with clean canonical display.
+- **Tasks:**
+  1. Replace/augment the template generator with a **Lightweight Neural Thought-to-Text Decoder** (`LanguageOutputPipeline`) reading `[context_state, active concepts, relations]` (and verbalizing nameless concepts with uncertainty or curiosity until named/unified).
+  2. Add **`CognitiveAction::AskQuestion`** (curiosity triggered by *Active Inference* on recurring provisional or nameless concepts) and **grounded Q&A** answering queries over the relational graph and stored episodes (*"what is towards?"*, *"what did you see earlier?"*).
+  3. Scale the default interactive session from `4,072` to `30,000–100,000` WordNet concepts with fast disk caching and fix canonical display lemma ordering (showing `"walk"` / `"open"` instead of rare synonyms such as `"take_the_air"` / `"open_up"`).
+- **Success criteria:** `noema` composes natural responses in EN/PT directly from latent thought (updating automatically when nameless concepts are unified), asks questions when encountering unknown objects, answers Q&A about episodic/relational memory, and starts up in `< 3s` with tens of thousands of concepts in VRAM.
+
+- **Retraining Policy:** **Additive downstream extension** — adds the speech decoder, `AskQuestion`, Q&A, and lexicon cache without invalidating or retraining the existing conceptual/JEPA core.
+
+---
+
+## Milestone 14 — Closed Sensorimotor Environment (Interactive "Body") *(Online Adaptation · Planned)*
+- **Goal:** Close the complete cycle perception → continuous thought → physical action → new perception (the final scientific core of the 2016 notes) inside an interactive 2D world and/or physical hardware/sensor bridge.
+- **Tasks:**
+  1. Build an **interactive simulated 2D world** (and optional UDP/JSON/serial bridge for real sensors and motors) where outputs from `MotorActuatorOutputPipeline` alter position, visual focus, and contact in the next frame of the input *pipelines*.
+  2. Continuously train and adapt JEPA (`WorkspaceModel`) and the policy (*Active Inference*) to predict sensory consequences of the agent's own motor actions, exploring unknown objects and navigating toward goals learned online.
+- **Success criteria:** When exploring an unseen environment with no prior labels, `noema` forms nameless spatial/object concepts through active experience, reduces post-action predictive surprise during sleep (`Plasticity`), and selects actions that minimize expected free energy $G(\pi)$ to reach goals in the environment.
+- **Retraining Policy:** **Continuous online adaptation** — the already-trained brain enters the 2D/sensorimotor environment directly and learns via Neurogenesis (M8), Sleep Plasticity (M9), and Unification (M10), without retraining from scratch.

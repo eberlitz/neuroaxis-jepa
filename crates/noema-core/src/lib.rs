@@ -141,6 +141,8 @@ pub struct SensoryFrame {
     pub modality: ModalityId,
     pub embedding: Vec<f32>,
     #[serde(default)]
+    pub raw_features: Option<Vec<f32>>,
+    #[serde(default)]
     pub text: Option<(LanguageTag, String)>,
     #[serde(default)]
     pub salience: f32,
@@ -430,6 +432,15 @@ pub enum CognitiveAction {
         explicit_feedback_count: usize,
         policy_loss_before: f32,
         policy_loss_after: f32,
+    },
+    /// Sleep plasticity pass adapting a lightweight modal perceptual encoder (`modality -> 256d`)
+    /// via mixed-replay + anchor distillation without forgetting prior perceptions.
+    ConsolidatePerceptualAdapter {
+        modality: ModalityId,
+        samples: usize,
+        loss_before: f32,
+        loss_after: f32,
+        anchor_retention: f32,
     },
     /// Intentionally consolidate a salient episodic snapshot in Modern Hopfield memory.
     StoreEpisode { surprise: f32, active_count: usize },

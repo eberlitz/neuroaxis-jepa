@@ -9,6 +9,8 @@ pub mod input_pipeline;
 pub mod model;
 pub mod neurogenesis;
 pub mod output_pipeline;
+pub mod perceptual;
+pub mod perceptual_adapter;
 pub mod plasticity;
 pub mod policy;
 pub mod rim;
@@ -44,6 +46,15 @@ pub use output_pipeline::{
     LanguageOutputPipeline, MotorActuatorOutputPipeline, MotorOutputConfig, OutputPipeline,
     OutputSubscriber, build_eeg_packet,
 };
+pub use perceptual::{
+    AudioRawInput, AudioSpectrogramPipeline, PERCEPTUAL_AUDIO_FEAT_DIM, PERCEPTUAL_SENSOR_FEAT_DIM,
+    PERCEPTUAL_VISION_FEAT_DIM, RgbImageFrame, SensorRawInput, SensorTelemetryPipeline,
+    VisionFileOrFramePipeline, VisionRawInput, base_projection_matrix,
+    extract_audio_descriptor_from_waveform, extract_sensor_descriptor_48,
+    extract_vision_descriptor_96, project_perceptual_base, read_telemetry_csv, read_wav_mono,
+    write_wav_pcm16,
+};
+pub use perceptual_adapter::{HostAdapterCache, ModalAdapterModule, PerceptualAdapterBank};
 pub use plasticity::{NeuralPlasticityStats, SleepPlasticityConfig, SleepPlasticityEngine};
 pub use policy::{
     ActiveInferencePolicy, NUM_POLICY_ACTIONS, POLICY_CUE_DIM, PolicyConfig, PolicyCueFeatures,

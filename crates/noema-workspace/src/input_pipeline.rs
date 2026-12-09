@@ -115,6 +115,7 @@ impl InputPipeline for TextInputPipeline {
         Ok(SensoryFrame {
             modality: ModalityId::text(),
             embedding: vec![0.0; dim],
+            raw_features: None,
             text: Some((self.default_lang.clone(), trimmed.clone())),
             salience: 1.0,
             source_summary: Some(format!("TextFrame({}): \"{}\"", self.default_lang, trimmed)),
@@ -147,6 +148,7 @@ impl VisionInputPipeline {
         Ok(SensoryFrame {
             modality: ModalityId::vision(),
             embedding: l2_normalize(&embedding),
+            raw_features: None,
             text: caption,
             salience: 1.0,
             source_summary: Some(format!("VisionFrame(dim={dim})")),
@@ -188,6 +190,7 @@ impl InputPipeline for AudioInputPipeline {
         Ok(SensoryFrame {
             modality: ModalityId::audio(),
             embedding: emb,
+            raw_features: None,
             text: None,
             salience: 1.0,
             source_summary: Some(format!("AudioFrame(bands={})", raw.len())),
@@ -227,6 +230,7 @@ impl InputPipeline for SensorInputPipeline {
         Ok(SensoryFrame {
             modality: self.modality.clone(),
             embedding: emb,
+            raw_features: None,
             text: None,
             salience: 1.0,
             source_summary: Some(format!("{}Frame(channels={})", self.modality, raw.len())),

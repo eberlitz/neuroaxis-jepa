@@ -712,6 +712,40 @@ impl AssociativeMemory {
         Ok(())
     }
 
+    /// Updates a concept's perceptual prototype for `modality` after sleep adapter consolidation,
+    /// optionally syncing its primary `embedding_data` row (with dirty VRAM tracking) only while nameless.
+    pub fn update_perceptual_embedding(
+        &mut self,
+        id: ConceptId,
+        modality: ModalityId,
+        proto: Vec<f32>,
+        update_primary_if_nameless: bool,
+    ) -> Result<(), MemoryError> {
+        let cid = self.canonical_id(id);
+        let norm = l2_normalize(&proto);
+        self.set_modality_prototype(cid, modality, norm.clone())?;
+        if update_primary_if_nameless && self.is_nameless(cid) {
+            self.set_concept_embedding(cid, norm);
+        }
+        Ok(())
+    }
+
+    /// Returns all canonical `(ConceptId, prototype)` entries stored for `modality`.
+    pub fn modality_prototypes_for(&self, modality: &ModalityId) -> Vec<(ConceptId, Vec<f32>)> {
+        let mut out: Vec<(ConceptId, Vec<f32>)> = self
+            .modality_prototypes
+            .iter()
+            .filter_map(|((cid, mod_id), proto)| {
+                let canon = self.canonical_id(*cid);
+                (mod_id == modality && self.concepts.contains_key(&canon))
+                    .then(|| (canon, proto.clone()))
+            })
+            .collect();
+        out.sort_by_key(|(cid, _)| *cid);
+        out.dedup_by_key(|(cid, _)| *cid);
+        out
+    }
+
     /// Returns the perceptual prototype embedding stored for `(id, modality)` if present.
     pub fn modality_prototype(&self, id: ConceptId, modality: &ModalityId) -> Option<&[f32]> {
         let cid = self.canonical_id(id);
