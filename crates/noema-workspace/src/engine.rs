@@ -25,6 +25,7 @@ pub struct CognitiveEngine {
     sleep_cycles: u64,
     cached_workspace_summary: Vec<f32>,
     cached_prev_pred: Vec<f32>,
+    cached_context_state: Vec<f32>,
     config: WorkspaceConfig,
     slots: Tensor<2>,
     working_activations: HashMap<ConceptId, f32>,
@@ -57,6 +58,7 @@ impl CognitiveEngine {
             sleep_cycles: 0,
             cached_workspace_summary: vec![0.0; config.dim],
             cached_prev_pred: vec![0.0; config.dim],
+            cached_context_state: vec![0.0; config.dim],
             config,
             slots,
             working_activations: HashMap::new(),
@@ -105,6 +107,11 @@ impl CognitiveEngine {
     /// Active inference device.
     pub fn device(&self) -> &Device {
         &self.device
+    }
+
+    /// Persistent slow-slot conceptual context readout from the most recent epoch (`[dim]`).
+    pub fn context_state(&self) -> &[f32] {
+        &self.cached_context_state
     }
 
     /// Advances the stream of consciousness by one epoch.
@@ -249,13 +256,25 @@ impl CognitiveEngine {
             0.0
         };
 
-        // 3. GPU-accelerated associative recall (VRAM semantic + Hopfield + CPU Hebbian graph).
+        // 3. GPU-accelerated associative recall (VRAM semantic + Hopfield + CPU Hebbian graph),
+        //    blending workspace mean with the persistent slow-slot context readout.
+        let recall_query = if l2_norm(&self.cached_context_state) > 1e-4 {
+            blend_unit_vecs(
+                &[
+                    (&workspace_summary, 0.45),
+                    (&self.cached_context_state, 0.55),
+                ],
+                dim,
+            )
+        } else {
+            workspace_summary.clone()
+        };
         let semantic_hits = self
             .vram_index
-            .search_semantic_topk(&workspace_summary, 24, 0.15)?;
-        let hopfield_vec = self.vram_index.hopfield_retrieve(&workspace_summary, 4.0)?;
+            .search_semantic_topk(&recall_query, 24, 0.15)?;
+        let hopfield_vec = self.vram_index.hopfield_retrieve(&recall_query, 4.0)?;
         let (memory_vec, recalled_associations) = self.memory.recall_with_candidates(
-            &workspace_summary,
+            &recall_query,
             &working_list,
             &self.preferred_lang,
             5,
@@ -321,11 +340,11 @@ impl CognitiveEngine {
         let memory_t =
             Tensor::<2>::from_data(TensorData::new(memory_vec, [1, dim]), &self.device);
 
-        let (next_slots, next_pred) =
+        let (next_slots, next_pred, next_context) =
             self.model
-                .forward_step(self.slots.clone(), sensory_t, memory_t);
+                .forward_step_full(self.slots.clone(), sensory_t, memory_t);
 
-        let combined = Tensor::cat(vec![next_slots.clone(), next_pred], 0);
+        let combined = Tensor::cat(vec![next_slots.clone(), next_pred, next_context], 0);
         let combined_vals = combined
             .try_into_data()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
@@ -353,10 +372,15 @@ impl CognitiveEngine {
             .get(slots_len..slots_len + dim)
             .map(|s| s.to_vec())
             .unwrap_or_else(|| vec![0.0; dim]);
+        let next_context_vec = combined_vals
+            .get(slots_len + dim..slots_len + dim * 2)
+            .map(|s| s.to_vec())
+            .unwrap_or_else(|| vec![0.0; dim]);
 
         self.slots = next_slots;
         self.cached_workspace_summary = next_summary;
         self.cached_prev_pred = next_pred_vec;
+        self.cached_context_state = next_context_vec;
 
         // 6. Select cognitive actions for telemetry.
         let active_concepts: Vec<(ConceptId, String, f32)> = working_list

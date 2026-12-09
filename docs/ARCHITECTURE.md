@@ -1,6 +1,6 @@
 # `noema` — Living Architecture & Technical Decisions
 
-> **Status:** Post-Milestone 2 Baseline (2026-12-09)  
+> **Status:** Post-Milestone 3 Baseline (2026-12-09)  
 > **Target Hardware:** Minisforum MS-S1 AI Pro — AMD Strix Halo (`AMD Radeon 8060S Graphics`, `RADV STRIX_HALO` / Mesa 26.2.7 Vulkan 1.4, **32 GiB dedicated VRAM** + **15.48 GiB GTT** / **30 GiB CPU System RAM** with zram)  
 > **Origin:** Evolved directly from the January 2016 conceptual notes preserved in [`ORIGIN_2016.md`](ORIGIN_2016.md).
 
@@ -38,21 +38,21 @@ Instead of predicting surface subword tokens in a stateless request/response pas
 
 ---
 
-## 2. Current System Design (Post-Milestone 2)
+## 2. Current System Design (Post-Milestone 3)
 
 ### 2.1 Workspace Crate Graph
 
 ```text
                        ┌──────────────────┐
-                       │    noema-cli     │  doctor | demo | train-grounding | grounded-demo | bench-vram
+                       │    noema-cli     │  doctor | demo | train-grounding | train-jepa | grounded-demo | bench-vram
                        └────┬────────┬────┘
                             │        │
             ┌───────────────▼──┐   ┌─▼──────────────────┐
             │ noema-workspace  │   │  noema-grounding   │  burn 0.22.1 (wgpu Vulkan / flex CPU)
-            │ WorkspaceModel   │   │  VisionBackbone    │
-            │ VramMemoryIndex  │   │  DefProjector      │
-            │ JEPA + Engine    │   │  InfoNCE + Hydrate │
-            │ Specialists      │   └───────┬──────┬─────┘
+            │ Multi-Scale Slots│   │  VisionBackbone    │
+            │ VICReg + BPTT    │   │  DefProjector      │
+            │ VramMemoryIndex  │   │  InfoNCE + Hydrate │
+            │ Engine + Spec.   │   └───────┬──────┬─────┘
             └───────┬──────────┘           │      │
                     └──────┬───────────────┘      │
                            ▼                      ▼
@@ -77,19 +77,19 @@ Instead of predicting surface subword tokens in a stateless request/response pas
 | `noema-memory` | [`crates/noema-memory/src/lib.rs`](../crates/noema-memory/src/lib.rs) | No | Dual-tier `AssociativeMemory`: contiguous `[N * dim]` concept embeddings, compact row-indexed Hebbian adjacency graph, multilingual lexicon + POS-hinted sense disambiguation, rich `EpisodicTrace` Hopfield ring buffer (`default 1,024` / `2,048` hydrated), homeostatic synaptic scaling & symmetric pruning (`apply_homeostasis`), offline sleep consolidation (`consolidate_sleep`), zero-shot `induce_concept`, and 64d starter `seed_english_lexicon`. |
 | `noema-ingest` | [`crates/noema-ingest/src/lib.rs`](../crates/noema-ingest/src/lib.rs) | No | Streaming dataset downloader (`download.rs`), Princeton WordNet 3.0 WNDB parser (`wordnet.rs`), CIFAR-100 binary loader (`cifar100.rs`), and 100/100 coarse-disambiguated CIFAR-to-WordNet alignment. |
 | `noema-grounding` | [`crates/noema-grounding/src/lib.rs`](../crates/noema-grounding/src/lib.rs) | Yes (`burn`) | Feature hashing & CIFAR-100 augmentation (`features.rs`), shared `VisionBackbone` + `DefinitionProjector` (`model.rs`), WordNet subgraph BFS + full-corpus top-up up to `100,000+` synsets (`lexicon.rs`), joint contrastive trainer (`train.rs`), validation & free-text probes (`eval.rs`), `.bpk` checkpointing, and `hydrate_grounded_memory` (`hydrate.rs`). |
-| `noema-workspace` | [`crates/noema-workspace/src/lib.rs`](../crates/noema-workspace/src/lib.rs) | Yes (`burn`) | `WorkspaceModel` + JEPA latent trainer (`model.rs`), GPU-resident `VramMemoryIndex` (`vram_memory.rs`), POS-hinted `SyntacticLocationSpecialist` & `MultimodalLanguageSpecialist` (`specialists.rs`), single-readback continuous `CognitiveEngine` loop with sleep trigger (`engine.rs`). |
-| `noema-cli` | [`crates/noema-cli/src/main.rs`](../crates/noema-cli/src/main.rs) | Yes (`burn`) | Hardware probe (`doctor`), Milestone 0 64d showcase (`demo`), Milestone 1 GPU training (`train-grounding`), 5-act 256d WordNet + sleep showcase (`grounded-demo`), and 100k+ VRAM latency & throughput suite (`bench-vram`). |
+| `noema-workspace` | [`crates/noema-workspace/src/lib.rs`](../crates/noema-workspace/src/lib.rs) | Yes (`burn`) | Multi-timescale `WorkspaceModel` + `.bpk` checkpointing (`model.rs`), VICReg anti-collapse + Truncated BPTT `train_jepa_bptt` + 30-epoch persistence probes (`world_model.rs`), GPU-resident `VramMemoryIndex` (`vram_memory.rs`), POS-hinted `SyntacticLocationSpecialist` & `MultimodalLanguageSpecialist` (`specialists.rs`), single-readback `CognitiveEngine` with context-primed recall & sleep trigger (`engine.rs`). |
+| `noema-cli` | [`crates/noema-cli/src/main.rs`](../crates/noema-cli/src/main.rs) | Yes (`burn`) | Hardware probe (`doctor`), Milestone 0 64d showcase (`demo`), Milestone 1 GPU training (`train-grounding`), Milestone 3 self-supervised JEPA world-model trainer + 30-epoch probes (`train-jepa`), 5-act 256d showcase (`grounded-demo`), and 100k+ VRAM latency & throughput suite (`bench-vram`). |
 
 ---
 
 ### 2.2 Continuous Epoch Loop (`CognitiveEngine::step`)
 
-`CognitiveEngine` ([`crates/noema-workspace/src/engine.rs`](../crates/noema-workspace/src/engine.rs)) converts `WorkspaceModel` into strict inference mode (`device.without_autodiff()` + `model.valid()`) and mirrors `AssociativeMemory` into GPU buffers via [`VramMemoryIndex`](../crates/noema-workspace/src/vram_memory.rs) (`device = IntegratedGpu(0)`), performing **only one fused GPU-to-CPU readback per epoch** (`Tensor::cat([next_slots, next_pred], 0)`).
+`CognitiveEngine` ([`crates/noema-workspace/src/engine.rs`](../crates/noema-workspace/src/engine.rs)) converts `WorkspaceModel` into strict inference mode (`device.without_autodiff()` + `model.valid()`) and mirrors `AssociativeMemory` into GPU buffers via [`VramMemoryIndex`](../crates/noema-workspace/src/vram_memory.rs) (`device = IntegratedGpu(0)`), performing **only one fused GPU-to-CPU readback per epoch** (`Tensor::cat([next_slots, next_pred, next_context], 0)`).
 
 Each tick (`step(&mut self, input: SensoryInput)`) executes a deterministic 6-stage epoch:
 
 1. **Reuse Cached Summary & Decay Working Activations:**
-   - Reads host-cached `cached_workspace_summary` (`[dim]`) and `cached_prev_pred` from the end of the prior epoch (eliminating start-of-step GPU stalls).
+   - Reads host-cached `cached_workspace_summary` (`[dim]`), `cached_prev_pred`, and `cached_context_state` from the end of the prior epoch (eliminating start-of-step GPU stalls).
    - Decays short-term `working_activations` multiplicatively (`* 0.72`, pruning entries `< 0.12`).
 2. **Modular Specialist Dispatch & Incremental VRAM Sync:**
    - `SensoryInput::Idle`: marks `is_idle = true` and increments `idle_streak`; sensory vector is zero (`[0.0; dim]`).
@@ -98,7 +98,8 @@ Each tick (`step(&mut self, input: SensoryInput)`) executes a deterministic 6-st
    - `SensoryInput::MultimodalEpisode { lang, text, visual_embedding }`: resets `idle_streak = 0`, runs `MultimodalLanguageSpecialist::ground` followed by `SyntacticLocationSpecialist::analyze`.
    - Calls `vram_index.sync_new_concepts(&memory)` so any zero-shot induced `ConceptId` is immediately uploaded to VRAM via owned `slice_assign` before associative recall.
    - Blends active concept/visual vectors into `sensory_vec` ($z_t$) and computes JEPA surprise `l2_distance(prev_pred_vec, &sensory_vec)` on non-idle stimulus ticks (`epoch > 1`).
-3. **GPU-Accelerated Dual-Tier Associative Recall:**
+3. **Context-Primed GPU Dual-Tier Associative Recall:**
+   - Blends `workspace_summary` (`0.45`) with the trained slow-slot `cached_context_state` (`0.55`) into `recall_query` when non-zero, keeping internal thought and association priming anchored to persistent scene context during `Idle` ticks.
    - **GPU Semantic Search:** `VramMemoryIndex::search_semantic_topk` runs an `[N, dim] × [dim, 1]` GEMV in Vulkan VRAM (against up to `100,000+` concepts), retrieving exact top-24 cosine hits (`> 0.15`) via an $O(N)$ bounded floor scan.
    - **GPU Modern Hopfield Retrieval:** `VramMemoryIndex::hopfield_retrieve` computes
      $$\text{hopfield}(q, E) = \operatorname{normalize}\!\left(\operatorname{softmax}(\beta \, q E^T)\, E\right), \qquad \beta = 4.0$$
@@ -113,17 +114,26 @@ Each tick (`step(&mut self, input: SensoryInput)`) executes a deterministic 6-st
      $$\text{priority} = \frac{\text{prediction\_surprise} + 0.10}{1.0 + \text{replay\_count}}$$
      (down-ranking repeatedly replayed low-surprise traces where `replay_count >= 3 && surprise < 0.15`).
    - Runs one batched `[Q, dim] × [dim, N]` GPU GEMM (`search_semantic_batch_topk`, `top_k = 4`, `min_sim = 0.35`) to discover semantic bridges in VRAM.
-   - Calls `AssociativeMemory::consolidate_sleep`:
-     1. Applies global downscaling (`global_decay = 0.02`) across synapses (Synaptic Homeostasis Hypothesis).
-     2. Replays high-surprise episodes with surprise-boosted Hebbian LR (`0.12 * (1 + surprise.min(1.5))`) and wires discovered semantic bridges (`0.35 * sim`).
-     3. Enforces multiplicative homeostasis + pruning (`apply_homeostasis`: scales rows exceeding `target_weight_budget = 12.0`, prunes `< 0.08`, caps degree `<= 48`, and guarantees strict endpoint symmetry).
-   - Emits `CognitiveAction::ConsolidateSleep`.
-6. **Global Workspace Neural Step (`WorkspaceModel::forward_step`):**
-   - Replicates `sensory_t` (`[1, dim]`) and `memory_t` (`[1, dim]`) across `num_slots` (`8` in CLI/config default, `4` in unit test) and computes gated convex update + `LayerNorm`:
-     $$g_t = \sigma(W_g X_t), \qquad \tilde{h}_t = \tanh(W_c X_t)$$
+   - Calls `AssociativeMemory::consolidate_sleep` (global decay `0.02`, surprise-weighted Hebbian replay, bridge wiring, `apply_homeostasis` degree cap `<= 48`, strict symmetry) and emits `CognitiveAction::ConsolidateSleep`.
+6. **Multi-Timescale Global Workspace Neural Step (`WorkspaceModel::forward_step_full`):**
+   - Breaks symmetry across the $K$ slots via learned `slot_embed` (`[K, dim]`) and concatenates `[slots, sensory, memory, slot_embed]` (`4 * dim`).
+   - Applies convex `sigmoid` keep-gate biased linearly across timescales (`keep_bias` from `-0.4` on fast sensory slot `0` up to `+2.0` on slow persistent context slot $K - 1$) against `tanh` candidate + per-slot `LayerNorm`:
+     $$g_t = \sigma(W_g X_t + b_{\text{keep}}), \qquad \tilde{h}_t = \tanh(W_c X_t)$$
      $$\text{slots}_{t+1} = \operatorname{LayerNorm}\!\big(g_t \odot \text{slots}_t + (1 - g_t) \odot \tilde{h}_t\big)$$
-   - Computes JEPA next-latent prediction via `Linear(dim, dim) -> GELU -> Linear(dim, dim)` over pooled slots.
-   - Concatenates `[next_slots, next_pred]` along axis `0`, executes ONE GPU readback, updates `cached_workspace_summary`, `cached_prev_pred`, and `workspace_energy`, and emits `EpochTelemetry`.
+   - **JEPA 1-Step Prediction Head:** pools all $K$ slots (`mean_dim(1)`), projects `Linear(dim, dim) -> GELU -> Linear(dim, dim)` → L2-normalized unit `pred_next`.
+   - **Slow Persistent Context Head:** pools slow slots $K/2 \dots K-1$, projects `Linear(dim, dim) -> GELU -> Linear(dim, dim)` → L2-normalized unit `context_state`.
+   - Concatenates `[next_slots, next_pred, next_context]` along axis `0`, executes ONE GPU readback, updates host caches (`cached_workspace_summary`, `cached_prev_pred`, `cached_context_state`, `workspace_energy`), and emits `EpochTelemetry`.
+
+#### Self-Supervised JEPA World-Model Training (`world_model.rs` & `noema train-jepa`)
+- **Checkpoint Serialization:** Saves/loads trained weights via Burn `.bpk` (`ModuleRecord`, default `data/checkpoints/workspace_jepa_256d.bpk`; automatically loaded by `noema grounded-demo` when present).
+- **Pre-Normalization VICReg + Inter-Slot Gram Diversity (`compute_vicreg_losses`):**
+  - Applied to pre-L2-normalization tensors `pred_raw` and `context_raw` (`[M, dim]`) plus unit-normalized slots `[M, K, dim]`:
+    $$\mathcal{L}_{\text{var}} = \frac{1}{D}\sum_{j=1}^D \max\!\big(0,\; \gamma - \sqrt{\operatorname{Var}(H_{:,j}) + 10^{-4}}\big), \qquad \mathcal{L}_{\text{cov}} = \frac{1}{D}\sum_{i \neq j} C(H)_{ij}^2$$
+    $$\mathcal{L}_{\text{slot}} = \frac{1}{M K (K - 1)} \sum_{m, a \neq b} \langle \hat{s}_{m,a}, \hat{s}_{m,b} \rangle^2$$
+- **Truncated BPTT Loop (`train_jepa_bptt`):**
+  - Unrolls episodes of length `32–34` in `chunk_len = 8` chunks, calling `slots = slots.detach()` between chunks.
+  - Trains `pred_next` via `next_active_mask`-masked cosine distance (skipping `Idle` next-steps so 1-step predictions never collapse toward zero) alongside persistent `context_state` cosine loss over every step (`Idle` ticks included), with `VicRegJepaConfig` defaults (`lambda_pred = 1.0`, `lambda_ctx = 1.0`, `lambda_var = 0.65`, `lambda_cov = 0.04`, `lambda_slot_div = 0.15`, `var_gamma = 1.0`).
+  - `noema train-jepa` trains over `320` episodes (`160` WordNet narrative sequences across 12 locations + `160` CIFAR-100 `train.bin` visual sequences) and validates held-out convergence over `80` episodes (`40` unseen narrative phrasings + `40` unseen `test.bin` sequences) plus three live `CognitiveEngine` 30-epoch persistence & switch probes.
 
 ---
 
@@ -266,30 +276,44 @@ Addresses the 2016 design question *"como é feito a classificação em massa de
   2. Pair POS-tagged morphological inference (`english_lemma_candidates_with_pos`) with local syntactic POS hints in `SyntacticLocationSpecialist` to rank matching verb vs noun senses cleanly.
 - **Consequences:** Long `Idle` streaks actively organize memory while shrinking runaway hubs (`max_deg` bounded from `671 -> 48`), and `"walked"` resolves accurately to motion verb `walk` / `take_the_air` in live `grounded-demo` narratives.
 
+### ADR-010 — Multi-Timescale Slot Specialization, Pre-Norm VICReg & Truncated BPTT
+- **Status:** Accepted (Milestone 3)
+- **Context:** Training a uniform multi-slot GRU/gated workspace on sequences mixed with long `Idle` stretches hit three pitfalls: (1) symmetric slots converged to near-identical copies unless initialized with symmetry breaking and diverse gate time constants; (2) computing VICReg variance (`gamma = 1.0`) *after* L2 row normalization mathematically conflicts with unit norm (`per-dim RMS = 1/sqrt(D)`), while an unmasked `Idle` JEPA loss or too-strong slow gate bias (`+2.6`) either collapses next-step predictions to zero or resists switching when a new location enters; (3) in `burn-autodiff 0.22.1`, calling `.to_device(&train_device).train().set_require_grad(true)` on parameters originally created on an autodiff device panics (`Can't convert a non leaf tensor into a tracked tensor`).
+- **Decision:**
+  1. Give `WorkspaceModel` learned `slot_embed` (`[K, dim]`) and linearly spaced timescale bias `keep_bias` (`-0.4` fast sensory slots to `+2.0` slow persistent slots), splitting `pred_next` (all slots, masked to active steps) from `context_state` (slow slots $K/2\dots K-1$, trained across all steps including `Idle`), normalizing outputs onto the unit hypersphere (`l2_normalize_rows`) while running VICReg variance/covariance on the **pre-norm** tensors (`pred_raw`, `context_raw`) plus inter-slot Gram orthogonality (`slot_div_loss`).
+  2. Train across 32–34 step narrative/visual episodes via Truncated BPTT (`chunk_len = 8`, `slots = slots.detach()` between chunks), explicitly simulating stale prior-scene `memory_vec` on location-switch transitions so slow gates learn 1–3 tick context shifts alongside 30-tick retention.
+  3. Normalize device/autodiff entry inside `train_jepa_bptt` cleanly via `model = model.valid().to_device(&train_device).train();` so weights initialized on either plain or autodiff devices transition safely as tracked leaves.
+- **Consequences:** Held-out `train-jepa` drops prediction loss `1.0183 -> 0.5260` and context loss `0.9669 -> 0.3642` in 18 GPU epochs (`~0.85s/epoch`) with diverse slots (`slot_cos = 0.088`) and holds scenes across `10–30` silent/distractor ticks while switching smoothly on new locations.
+
 ---
 
 ## 4. Verified Baselines & Benchmark History
 
 All measurements below were directly observed after their respective final commits on `AMD Radeon 8060S Graphics (RADV STRIX_HALO | backend=Vulkan | driver=radv Mesa 26.2.7)`.
 
-### Test Suite Baseline (Milestone 2, `2026-12-09`)
-Command: `systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo test`
-- **Result:** **18/18 tests passed, 0 failed, 0 compiler warnings** (`noema-core`: 3, `noema-memory`: 5, `noema-ingest`: 2, `noema-grounding`: 2 in `5.86s`, `noema-workspace`: 6 in `0.07s`).
+### Test Suite Baseline (Milestone 3, `2026-12-09`)
+Command: `systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo test -- --test-threads=1`
+*(Note: `--test-threads=1` avoids interleaving `Device::flex()`'s process-global RNG `SEED` across concurrent test threads.)*
+- **Result:** **21/21 tests passed, 0 failed, 0 compiler warnings** (`noema-core`: 3, `noema-memory`: 5, `noema-ingest`: 2, `noema-grounding`: 2 in `5.64s`, `noema-workspace`: 9 in `5.36s`).
+
+### Milestone 3 Self-Supervised JEPA + VICReg Training (`train-jepa --epochs 18 --concepts 4000`)
+- **Dataset:** `320` Train episodes (`160` WordNet narratives across 12 locations + `160` CIFAR-100 `train.bin` visual streams, length `32`) and `80` Held-Out Validation episodes (`40` unseen narrative phrasings + `40` unseen `test.bin` streams).
+- **Training & Held-Out Convergence (`18` GPU epochs, `~0.85s/epoch`, saved to `data/checkpoints/workspace_jepa_256d.bpk`):**
+  - Train loss: `1.8834 -> 1.1479` (`pred: 0.5471 -> 0.3254`, `ctx: 0.7266 -> 0.3492`).
+  - Held-Out `val_pred_loss`: **`1.0183 -> 0.5260`**; Held-Out `val_ctx_loss`: **`0.9669 -> 0.3642`**.
+  - VICReg Health (Epoch 00 → 18): `min_std: 0.013 -> 0.168`, `mean_std: 0.028 -> 0.376`, `cov_rms: 0.0566`, `slot_cos: 0.088`.
+- **Live 30-Epoch Temporal Persistence & Context-Switch Probes (`CognitiveEngine` over `4,015` WordNet synsets):**
+  - **Narrative 1 (`maria entered kitchen -> 30 ticks -> forest`):** `cos@1 = 0.762`, `cos@10 = 0.822 (top5=true)`, `cos@20 = 0.789 (top5=true)`, `cos@30 = 0.736 (top5=true)`; switch → `forest`: `cos = 0.621 (top5=true)`.
+  - **Narrative 2 (`traveler arrived beach -> 30 ticks -> hospital`):** `cos@1 = 0.635`, `cos@10 = 0.786 (top5=true)`, `cos@20 = 0.709 (top5=true)`, `cos@30 = 0.641 (top5=true)`; switch → `hospital`: `cos = 0.407 (top5=false)`.
+  - **Visual (`unseen CIFAR sea -> 30 Idle ticks -> unseen CIFAR castle`):** `cos@1 = 0.774`, `cos@10 = 0.905 (top5=true)`, `cos@20 = 0.698 (top5=true)`, `cos@30 = 0.521 (top5=false)`; switch → `castle`: `cos = 0.596 (top5=true)`.
+
+### Milestone 3 Regression Checks (`grounded-demo` & `bench-vram`)
+- **`grounded-demo` (auto-loaded `workspace_jepa_256d.bpk`):** bounded JEPA surprise across all 5 acts (`1.078`, `1.238`, `1.431`, `1.181`, `1.034`), rich `context_state`-primed `Idle` coastal recalls (`beaufort_sea`, `ross_sea`, `greenland_sea`, `baffin_bay`), `"walked"` → motion verb `take_the_air(C131)`, `"valdris"` induced zero-shot (`C4016`), `pt:"floresta"` → `forest(C34)`, and Act 5 `ConsolidateSleep(replayed=6, strengthened=39, pruned=2, mean_deg=1.712)`.
+- **`bench-vram --concepts 100000 --epochs 100` (with upgraded multi-timescale `WorkspaceModel`):**
+  - `100,010` concepts (`100.67 MiB` VRAM buffers) hydrated in `1.94s`; Q=8 GEMM recall **`1.727 ms` / batch (`4,632.0 queries/s`)**; 100-epoch live loop **`mean = 2.342 ms` | `p95 = 2.530 ms`** (under the `< 5.0 ms` threshold); **`4` sleep cycles** (`110,227` synapses, `mean_deg = 2.204`, `max_deg = 48`).
 
 ### Milestone 2 VRAM Scale & Sleep Benchmark (`bench-vram --concepts 100000 --epochs 100`)
-- **VRAM Footprint & Hydration:** `100,010` hydrated WordNet concepts synced into **`100.67 MiB`** tensor buffers on Radeon 8060S VRAM in **`1.88s`**.
-- **Initial Graph:** `122,715` edges (`mean_deg = 2.454`, `max_deg = 671`).
-- **Batched GPU Recall (`Q = 8` GEMM against `100,010` concepts):** **`1.987 ms` / batch (`4,026.2 queries/s`)**.
-- **Continuous `CognitiveEngine` Loop (`100` mixed epochs):** **`mean = 2.014 ms` | `p95 = 1.671 ms` | `max = 16.945 ms`** (beat the `< 5.0 ms` milestone target by >2x).
-- **Sleep Consolidation & Homeostasis:** **`4` cycles triggered** inside the 100-epoch run; final graph **`110,241` synapses (`mean_deg = 2.205`, `max_deg = 48`)**.
-
-### Milestone 2 Live 256d Cognitive Stream (`grounded-demo`, 5-Act)
-- Hydrated **4,015 real WordNet concepts** into `AssociativeMemory(256)` + VRAM index; `256d` JEPA warmup MSE `0.039480 -> 0.015851` (deterministic GPU `seed(42)`).
-- **Act 1:** Unseen `test.bin[4]` (`sea`) → activated `sea(C72:0.87)` and recalled `body_of_water`, `hydrosphere`, `adriatic`, `aegean`, `arabian_sea`.
-- **Act 2:** `"the traveler walked toward the forest"` resolved `"walked"` cleanly to WordNet motion verb synset `take_the_air` (`"walk"`), activating `[forest(C34:0.96), traveler(C127:0.90), take_the_air(C131:0.76), ...]` and recalling `vegetation`, `bosk`, `grove`, `jungle`, `rain_forest`.
-- **Act 3:** Induced unknown `"valdris"` (`C4016`, `ProperNoun`, `Location`) zero-shot inside real 256d WordNet memory; querying `"valdris"` recalled `position(C125)`.
-- **Act 4:** Unseen `test.bin[1]` (`forest`) + `pt:"floresta"` bound `"floresta"` → `C34 (forest)`; after `20` silent `Idle` ticks, text-only `pt:"floresta"` reactivated `C34` and recalled `vegetation`, `bosk`, `grove`, `jungle`, `rain_forest`.
-- **Act 5:** `15` `Idle` ticks triggered `ConsolidateSleep(replayed=6, strengthened=38, pruned=2, mean_deg=1.712)`; graph stats `3436 -> 3437` synapses, `mean_degree 1.711 -> 1.712`, `max_degree = 48`, `sleep_cycles 1 -> 2`.
+- **VRAM Footprint & Hydration:** `100,010` hydrated WordNet concepts synced into **`100.67 MiB`** tensor buffers on Radeon 8060S VRAM in **`1.88s`**; Q=8 recall `1.987 ms` (`4,026.2 queries/s`); live loop `mean = 2.014 ms` (`p95 = 1.671 ms`); `4` sleep cycles (`122,715 -> 110,241` synapses, `max_deg 671 -> 48`).
 
 ### Milestone 1 Multimodal Grounding Metrics (`train-grounding --epochs 12 --concepts 4000`)
 - **Corpus Extracted:** `117,659` WordNet 3.0 synsets, `147,306` unique lemmas; `50,000` train + `10,000` unseen test CIFAR-100 images; **100/100** CIFAR-WordNet class alignment; **4,000** curated subgraph concepts & **8,818** relation edges.
@@ -298,9 +322,6 @@ Command: `systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWe
   - Image → WordNet Concept: **Top-1 = `39.26%` | Top-5 = `70.90%`**
   - Masked-Headword Raw Gloss (no lemma, `POS=Unknown`, `Cat=Unknown`, 100 visual concepts): **Top-1 = `100.00%`**
   - Masked-Headword Raw Gloss (all 4,000 concepts): **Top-1 = `99.00%` | Top-5 = `100.00%`**
-- **Qualitative Probes:**
-  - Unseen `sea` photo → `[sea(0.68), plain(0.64), cloud(0.63), ...]`
-  - Free-form description `"large body of salt water"` → `[sea(0.78), ocean(0.58), estuary(0.58), body_of_water(0.57), stream(0.55)]`
 
 ---
 
@@ -308,8 +329,8 @@ Command: `systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWe
 
 | Area | Observed Issue / Limitation | Planned Milestone |
 |---|---|---|
-| **Canonical Display Lemma Ordering** | WordNet synsets can share multiple synonyms where secondary collision reduces the primary lemma's binding confidence (e.g., synset `v:walk` displays via synonym `"take_the_air"` at `0.90` while `"walk"` is stored at `0.76`). Functionally resolved to the exact motion-verb synset, but `label_for` could prefer the first WNDB canonical headword on display. | **Milestone 3+** |
-| **JEPA Single-Step MSE Warmup Only** | Current `train_jepa_steps` runs simple unregularized MSE over short 4-word chains; multi-sentence narrative persistence requires VICReg (variance + covariance) anti-collapse and truncated BPTT. Also `Idle` sleep consolidation currently updates associative synapses, not neural `WorkspaceModel` weights yet. | **Milestone 3** |
+| **Canonical Display Lemma Ordering** | WordNet synsets can share multiple synonyms where secondary collision reduces the primary lemma's binding confidence (e.g., synset `v:walk` displays via synonym `"take_the_air"` at `0.90` while `"walk"` is stored at `0.76`). | **Milestone 4+** |
+| **Neural Sleep Weight Consolidation** | `Idle` sleep cycles currently replay episodes to update associative synapses and semantic bridges; offline gradient replay into `WorkspaceModel` / modality encoders is not yet wired into live `Idle` ticks. | **Milestone 4+** |
 | **Heuristic Specialists (Non-Neural Competition)** | `SyntacticLocationSpecialist` and `MultimodalLanguageSpecialist` use deterministic rules and sequential dispatch rather than competing Recurrent Independent Mechanisms (RIMs) with Top-$k$ sparse gating covering `PhysicalObject`, `Action`, and `Property`. | **Milestone 4** |
 | **Monolingual Dataset Coverage** | Currently only English WordNet + 16 seeded function words; full Portuguese lexical & syntactic curriculum is not yet built. | **Milestone 5** |
 | **Telemetry & Fixed Action Heuristic** | `CognitiveEngine` emits fixed bracketed summaries `[c1, c2, ...]` to stdout rather than trained Actor-Critic / Active Inference action selection, compositional speech generation, or a live `egui` EEG UI. | **Milestone 6** |
@@ -323,4 +344,5 @@ Command: `systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWe
 | 2026-12-09 | `96e9cb7` | Milestone 0 — Vertical Foundation | Bootstrapped 4-crate pure-Rust workspace (`noema-core`, `noema-memory`, `noema-workspace`, `noema-cli`), language-agnostic `ConceptId`, dual-tier Hebbian+Hopfield memory, gated `LayerNorm` Global Workspace + JEPA on Radeon 8060S Vulkan, 4 cognitive invariant tests, `doctor` and `demo`. |
 | 2026-12-09 | `3dac0ad` | Milestone 1 — WordNet 3.0 & `256d` Grounding | Added `noema-ingest` and `noema-grounding`; parsed `117,659` WordNet synsets and CIFAR-100 (`100/100` sense alignment); trained `256d` shared `VisionBackbone` + `DefinitionProjector` (`70.90%` Top-5 unseen images, `99.00%` Top-1 masked gloss on 4k concepts); added `train-grounding` and `grounded-demo`; locked Strix Halo build/memory guardrails. |
 | 2026-12-09 | `30315cd` | Architecture Documentation | Created [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) as the living system design & ADR reference, wired maintenance rule #6 into [`AGENTS.md`](../AGENTS.md), linked in [`README.md`](../README.md), and aligned [`ROADMAP.md`](../ROADMAP.md) to the 32 GiB VRAM / `jobs = 4` hardware config. |
-| 2026-12-09 | *(milestone 2)* | Milestone 2 — VRAM Associative Memory, Homeostasis & Sleep | Refactored `noema-memory` to flat `[N×dim]` embeddings + row-indexed synapses; added `VramMemoryIndex` (`100,010` concepts in `100.67 MiB` VRAM, `2.014 ms` mean epoch latency, `4,026 queries/s` GEMM recall); implemented multiplicative homeostasis (`max_deg=48`), `Idle`-streak sleep consolidation (`ConsolidateSleep`), POS-hinted verbal sense disambiguation (`"walked"` -> motion verb `walk`), `bench-vram`, and 5-act `grounded-demo` (`18/18` tests passing). |
+| 2026-12-09 | `23386bd` | Milestone 2 — VRAM Associative Memory, Homeostasis & Sleep | Refactored `noema-memory` to flat `[N×dim]` embeddings + row-indexed synapses; added `VramMemoryIndex` (`100,010` concepts in `100.67 MiB` VRAM, `2.014 ms` mean epoch latency, `4,026 queries/s` GEMM recall); implemented multiplicative homeostasis (`max_deg=48`), `Idle`-streak sleep consolidation (`ConsolidateSleep`), POS-hinted verbal sense disambiguation (`"walked"` -> motion verb `walk`), `bench-vram`, and 5-act `grounded-demo` (`18/18` tests passing). |
+| 2026-12-09 | *(milestone 3)* | Milestone 3 — Self-Supervised JEPA World Model (VICReg + BPTT) | Upgraded `WorkspaceModel` with `slot_embed`, multi-timescale `keep_bias` (`-0.4..+2.0`), slow `context_state` readout, and `.bpk` checkpoints; built `world_model.rs` (pre-norm VICReg anti-collapse, inter-slot diversity, `chunk_len=8` Truncated BPTT, 30-epoch persistence probes); wired `context_state`-primed recall into `CognitiveEngine` (`mean = 2.342 ms` @ 100k VRAM concepts); added `train-jepa` (`val_pred 1.018->0.526`, `val_ctx 0.967->0.364`, 30-epoch `kitchen`/`beach` persistence, `21/21` tests passing). |

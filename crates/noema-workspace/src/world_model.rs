@@ -1,0 +1,1087 @@
+//! Self-supervised JEPA World-Model training with VICReg anti-collapse regularization,
+//! Truncated BPTT over multi-epoch narratives & visual streams, and temporal persistence probes.
+
+use std::time::Instant;
+
+use burn::grad_clipping::GradientClippingConfig;
+use burn::optim::{AdamWConfig, GradientsParams};
+use burn::prelude::*;
+use burn::tensor::TensorData;
+use noema_core::{
+    ConceptId, LanguageTag, SensoryInput, blend_unit_vecs, cosine_similarity, l2_norm, l2_normalize,
+};
+use noema_memory::AssociativeMemory;
+
+use crate::engine::CognitiveEngine;
+use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel, l2_normalize_rows};
+
+/// One continuous multi-epoch narrative or visual stream used to train/evaluate [`WorkspaceModel`].
+#[derive(Debug, Clone)]
+pub struct WorldEpisode {
+    /// Conceptual sensory vector $z_t$ at epoch `t` (`[L, dim]`, zeros on `Idle`).
+    pub sensory_vecs: Vec<Vec<f32>>,
+    /// Associative memory hint vector $m_t$ at epoch `t` (`[L, dim]`).
+    pub memory_vecs: Vec<Vec<f32>>,
+    /// Persistent conceptual scene/location context vector active at epoch `t` (`[L, dim]`).
+    pub context_targets: Vec<Vec<f32>>,
+    /// `true` when step `t -> t + 1` has a non-Idle active sensory target `sensory_vecs[t + 1]`.
+    pub next_active_mask: Vec<bool>,
+}
+
+/// Hyperparameters for [`train_jepa_bptt`].
+#[derive(Debug, Clone)]
+pub struct VicRegJepaConfig {
+    pub epochs: usize,
+    pub batch_size: usize,
+    pub chunk_len: usize,
+    pub max_lr: f64,
+    pub min_lr: f64,
+    pub weight_decay: f32,
+    pub lambda_pred: f32,
+    pub lambda_ctx: f32,
+    pub lambda_var: f32,
+    pub lambda_cov: f32,
+    pub lambda_slot_div: f32,
+    pub var_gamma: f32,
+}
+
+impl Default for VicRegJepaConfig {
+    fn default() -> Self {
+        Self {
+            epochs: 18,
+            batch_size: 16,
+            chunk_len: 8,
+            max_lr: 2.5e-3,
+            min_lr: 2.5e-4,
+            weight_decay: 1e-4,
+            lambda_pred: 1.0,
+            lambda_ctx: 1.0,
+            lambda_var: 0.65,
+            lambda_cov: 0.04,
+            lambda_slot_div: 0.15,
+            var_gamma: 1.0,
+        }
+    }
+}
+
+/// Anti-collapse health diagnostics computed on pre-normalization latent representations
+/// and workspace slots.
+#[derive(Debug, Clone, Default)]
+pub struct VicRegDiagnostics {
+    pub var_loss: f32,
+    pub cov_loss: f32,
+    pub slot_div_loss: f32,
+    pub min_dim_std: f32,
+    pub mean_dim_std: f32,
+    pub off_diag_cov_rms: f32,
+    pub mean_inter_slot_cos: f32,
+}
+
+/// Per-epoch report emitted by [`train_jepa_bptt`].
+#[derive(Debug, Clone)]
+pub struct WorldModelEpochReport {
+    pub epoch: usize,
+    pub train_loss: f32,
+    pub train_pred_loss: f32,
+    pub train_ctx_loss: f32,
+    pub val_pred_loss: f32,
+    pub val_ctx_loss: f32,
+    pub vicreg: VicRegDiagnostics,
+    pub learning_rate: f64,
+    pub elapsed_secs: f64,
+}
+
+/// Multi-epoch spatial/contextual persistence measurement inside a live [`CognitiveEngine`].
+#[derive(Debug, Clone)]
+pub struct PersistenceProbe {
+    pub name: String,
+    pub target_concept: ConceptId,
+    pub target_label: String,
+    pub switch_concept: Option<(ConceptId, String)>,
+    pub cos_at_1: f32,
+    pub cos_at_10: f32,
+    pub cos_at_20: f32,
+    pub cos_at_30: f32,
+    pub top5_at_10: bool,
+    pub top5_at_20: bool,
+    pub top5_at_30: bool,
+    pub post_switch_cos: Option<f32>,
+    pub post_switch_top5: Option<bool>,
+}
+
+/// Splits representation variance, covariance, and inter-slot similarity losses on raw
+/// (pre-L2-normalization) latent tensors and workspace slots.
+pub fn compute_vicreg_losses(
+    h_raw: Tensor<2>,
+    slots_3d: Tensor<3>,
+    gamma: f32,
+) -> (Tensor<1>, Tensor<1>, Tensor<1>) {
+    let [m, d] = h_raw.dims();
+    let [s_m, k, s_d] = slots_3d.dims();
+    let device = h_raw.device();
+
+    if m < 2 || d == 0 {
+        let z = Tensor::<1>::zeros([1], &device);
+        return (z.clone(), z.clone(), z);
+    }
+
+    let mean = h_raw.clone().mean_dim(0);
+    let centered = h_raw - mean;
+    let var = centered.clone().square().mean_dim(0);
+    let std = var.add_scalar(1e-4).sqrt();
+    let var_loss = std
+        .mul_scalar(-1.0)
+        .add_scalar(gamma)
+        .clamp_min(0.0)
+        .mean();
+
+    let cov = centered
+        .clone()
+        .transpose()
+        .matmul(centered)
+        .div_scalar((m - 1) as f32);
+    let eye_d = Tensor::<2>::eye(d, &device);
+    let off_diag = cov.clone() - cov * eye_d;
+    let cov_loss = off_diag.square().sum().div_scalar(d.max(1) as f32);
+
+    let slot_div_loss = if k > 1 && s_m > 0 && s_d == d {
+        let flat_norm = l2_normalize_rows(slots_3d.reshape([s_m * k, d]), d).reshape([s_m, k, d]);
+        let gram = flat_norm.clone().matmul(flat_norm.swap_dims(1, 2)); // [s_m, k, k]
+        let eye_k = Tensor::<2>::eye(k, &device).unsqueeze_dim::<3>(0);
+        let off_k = gram.clone() - gram * eye_k;
+        off_k
+            .square()
+            .sum()
+            .div_scalar((s_m * k * (k - 1)) as f32)
+    } else {
+        Tensor::<1>::zeros([1], &device)
+    };
+
+    (var_loss, cov_loss, slot_div_loss)
+}
+
+fn next_u64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn validate_episodes(episodes: &[WorldEpisode], dim: usize) -> Result<usize, WorkspaceError> {
+    if episodes.is_empty() {
+        return Err(WorkspaceError::InvalidConfig(
+            "episodes slice must be non-empty".to_string(),
+        ));
+    }
+    let mut min_len = usize::MAX;
+    for (idx, ep) in episodes.iter().enumerate() {
+        let len = ep.sensory_vecs.len();
+        if len < 2 || ep.memory_vecs.len() != len || ep.context_targets.len() != len {
+            return Err(WorkspaceError::InvalidConfig(format!(
+                "episode {idx} length mismatch (len={len}, mem={}, ctx={})",
+                ep.memory_vecs.len(),
+                ep.context_targets.len()
+            )));
+        }
+        for t in 0..len {
+            if ep.sensory_vecs[t].len() != dim
+                || ep.memory_vecs[t].len() != dim
+                || ep.context_targets[t].len() != dim
+            {
+                return Err(WorkspaceError::InvalidConfig(format!(
+                    "episode {idx} step {t} dimension mismatch (expected {dim})"
+                )));
+            }
+        }
+        min_len = min_len.min(len);
+    }
+    Ok(min_len)
+}
+
+fn build_batch_matrix(
+    episodes: &[&WorldEpisode],
+    selector: impl Fn(&WorldEpisode) -> &[f32],
+    dim: usize,
+    device: &Device,
+) -> Tensor<2> {
+    let b = episodes.len();
+    let mut flat = Vec::with_capacity(b * dim);
+    for ep in episodes {
+        flat.extend_from_slice(selector(ep));
+    }
+    Tensor::<2>::from_data(TensorData::new(flat, [b, dim]), device)
+}
+
+fn build_mask_tensor(
+    episodes: &[&WorldEpisode],
+    t: usize,
+    device: &Device,
+) -> (Tensor<2>, f32) {
+    let b = episodes.len();
+    let mut mask_vals = Vec::with_capacity(b);
+    let mut count = 0.0f32;
+    for ep in episodes {
+        let active = ep.next_active_mask.get(t).copied().unwrap_or_else(|| {
+            ep.sensory_vecs
+                .get(t + 1)
+                .map(|v| l2_norm(v) > 1e-4)
+                .unwrap_or(false)
+        });
+        if active {
+            mask_vals.push(1.0f32);
+            count += 1.0;
+        } else {
+            mask_vals.push(0.0f32);
+        }
+    }
+    (
+        Tensor::<2>::from_data(TensorData::new(mask_vals, [b, 1]), device),
+        count,
+    )
+}
+
+fn unroll_bptt_chunk(
+    model: &WorkspaceModel,
+    episodes: &[&WorldEpisode],
+    mut slots: Tensor<3>,
+    chunk_start: usize,
+    chunk_end: usize,
+    dim: usize,
+    cfg: &VicRegJepaConfig,
+    device: &Device,
+) -> (
+    Tensor<1>,
+    Tensor<1>,
+    Tensor<1>,
+    Tensor<2>,
+    Tensor<2>,
+    Tensor<3>,
+    Tensor<3>,
+) {
+    let steps = chunk_end.saturating_sub(chunk_start);
+    let mut pred_loss_acc: Option<Tensor<1>> = None;
+    let mut active_pred_steps = 0.0f32;
+    let mut ctx_loss_acc: Option<Tensor<1>> = None;
+
+    let mut pred_raw_list: Vec<Tensor<2>> = Vec::with_capacity(steps);
+    let mut ctx_raw_list: Vec<Tensor<2>> = Vec::with_capacity(steps);
+    let mut slot_list: Vec<Tensor<3>> = Vec::with_capacity(steps);
+
+    for t in chunk_start..chunk_end {
+        let sensory_t = build_batch_matrix(episodes, |ep| &ep.sensory_vecs[t], dim, device);
+        let memory_t = build_batch_matrix(episodes, |ep| &ep.memory_vecs[t], dim, device);
+        let target_next_t = build_batch_matrix(episodes, |ep| &ep.sensory_vecs[t + 1], dim, device);
+        let ctx_target_t = build_batch_matrix(episodes, |ep| &ep.context_targets[t], dim, device);
+        let (mask_t, mask_count) = build_mask_tensor(episodes, t, device);
+
+        let out = model.forward_step_batched(slots, sensory_t, memory_t);
+        slots = out.next_slots.clone();
+
+        if mask_count > 0.5 {
+            let cos_pred = (out.pred_next * target_next_t).sum_dim(1);
+            let step_pred = (cos_pred.mul_scalar(-1.0).add_scalar(1.0) * mask_t)
+                .sum()
+                .div_scalar(mask_count);
+            pred_loss_acc = Some(match pred_loss_acc {
+                Some(acc) => acc + step_pred,
+                None => step_pred,
+            });
+            active_pred_steps += 1.0;
+        }
+
+        let cos_ctx = (out.context_state * ctx_target_t).sum_dim(1);
+        let step_ctx = cos_ctx.mul_scalar(-1.0).add_scalar(1.0).mean();
+        ctx_loss_acc = Some(match ctx_loss_acc {
+            Some(acc) => acc + step_ctx,
+            None => step_ctx,
+        });
+
+        pred_raw_list.push(out.pred_raw);
+        ctx_raw_list.push(out.context_raw);
+        slot_list.push(out.next_slots);
+    }
+
+    let pred_loss = match pred_loss_acc {
+        Some(acc) if active_pred_steps > 0.5 => acc.div_scalar(active_pred_steps),
+        _ => Tensor::<1>::zeros([1], device),
+    };
+    let ctx_loss = match ctx_loss_acc {
+        Some(acc) if steps > 0 => acc.div_scalar(steps as f32),
+        _ => Tensor::<1>::zeros([1], device),
+    };
+
+    let all_pred_raw = Tensor::cat(pred_raw_list, 0);
+    let all_ctx_raw = Tensor::cat(ctx_raw_list, 0);
+    let all_slots = Tensor::cat(slot_list, 0);
+
+    let (vp, cp, sp) =
+        compute_vicreg_losses(all_pred_raw.clone(), all_slots.clone(), cfg.var_gamma);
+    let (vc, cc, _) =
+        compute_vicreg_losses(all_ctx_raw.clone(), all_slots.clone(), cfg.var_gamma);
+    let var_loss = (vp + vc) * 0.5;
+    let cov_loss = (cp + cc) * 0.5;
+
+    let total_loss = pred_loss.clone() * cfg.lambda_pred
+        + ctx_loss.clone() * cfg.lambda_ctx
+        + var_loss * cfg.lambda_var
+        + cov_loss * cfg.lambda_cov
+        + sp * cfg.lambda_slot_div;
+
+    (
+        total_loss,
+        pred_loss,
+        ctx_loss,
+        all_pred_raw,
+        all_ctx_raw,
+        all_slots,
+        slots,
+    )
+}
+
+/// Evaluates a trained [`WorkspaceModel`] on held-out episodes without autodiff, returning
+/// `(val_pred_loss, val_ctx_loss, VicRegDiagnostics)`.
+pub fn evaluate_world_model(
+    model: &WorkspaceModel,
+    ws_cfg: &WorkspaceConfig,
+    val_episodes: &[WorldEpisode],
+    cfg: &VicRegJepaConfig,
+    device: &Device,
+) -> Result<(f32, f32, VicRegDiagnostics), WorkspaceError> {
+    let min_len = validate_episodes(val_episodes, ws_cfg.dim)?;
+    let infer_device = device.clone().without_autodiff();
+    let valid_model = model.clone().valid().to_device(&infer_device);
+    let k = ws_cfg.num_slots.max(1);
+    let d = ws_cfg.dim;
+
+    let mut pred_sum = 0.0f32;
+    let mut ctx_sum = 0.0f32;
+    let mut batch_count = 0usize;
+    let mut ctx_batches: Vec<Tensor<2>> = Vec::new();
+    let mut slot_batches: Vec<Tensor<3>> = Vec::new();
+
+    for chunk in val_episodes.chunks(cfg.batch_size.max(4)) {
+        let ep_refs: Vec<&WorldEpisode> = chunk.iter().collect();
+        let b = ep_refs.len();
+        let slots = Tensor::<3>::zeros([b, k, d], &infer_device);
+        let (_, pred_loss, ctx_loss, _, ctx_raw, step_slots, _) = unroll_bptt_chunk(
+            &valid_model,
+            &ep_refs,
+            slots,
+            0,
+            min_len - 1,
+            d,
+            cfg,
+            &infer_device,
+        );
+
+        let p_val = pred_loss
+            .try_into_scalar::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        let c_val = ctx_loss
+            .try_into_scalar::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+
+        pred_sum += p_val;
+        ctx_sum += c_val;
+        batch_count += 1;
+        ctx_batches.push(ctx_raw);
+        slot_batches.push(step_slots);
+    }
+
+    let denom = batch_count.max(1) as f32;
+    let val_pred = pred_sum / denom;
+    let val_ctx = ctx_sum / denom;
+
+    let all_ctx_raw = Tensor::cat(ctx_batches, 0);
+    let all_slots = Tensor::cat(slot_batches, 0);
+    let [m, _] = all_ctx_raw.dims();
+
+    let (var_t, cov_t, sdiv_t) =
+        compute_vicreg_losses(all_ctx_raw.clone(), all_slots.clone(), cfg.var_gamma);
+
+    let centered = all_ctx_raw.clone() - all_ctx_raw.mean_dim(0);
+    let std_t = centered.clone().square().mean_dim(0).add_scalar(1e-4).sqrt();
+    let std_vals = std_t
+        .try_into_data()
+        .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+        .try_to_vec::<f32>()
+        .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+
+    let mut min_dim_std = f32::INFINITY;
+    let mut sum_dim_std = 0.0f32;
+    for &s in &std_vals {
+        if s < min_dim_std {
+            min_dim_std = s;
+        }
+        sum_dim_std += s;
+    }
+    if !min_dim_std.is_finite() {
+        min_dim_std = 0.0;
+    }
+    let mean_dim_std = sum_dim_std / (std_vals.len().max(1) as f32);
+
+    let off_diag_cov_rms = if m >= 2 && d >= 2 {
+        let cov = centered
+            .clone()
+            .transpose()
+            .matmul(centered)
+            .div_scalar((m - 1) as f32);
+        let eye_d = Tensor::<2>::eye(d, &infer_device);
+        let off = cov.clone() - cov * eye_d;
+        let mean_sq = off
+            .square()
+            .sum()
+            .div_scalar((d * (d - 1)) as f32)
+            .try_into_scalar::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        mean_sq.max(0.0).sqrt()
+    } else {
+        0.0
+    };
+
+    let mean_inter_slot_cos = if k > 1 && m > 0 {
+        let norm_slots = l2_normalize_rows(all_slots.reshape([m * k, d]), d).reshape([m, k, d]);
+        let gram = norm_slots.clone().matmul(norm_slots.swap_dims(1, 2));
+        let eye_k = Tensor::<2>::eye(k, &infer_device).unsqueeze_dim::<3>(0);
+        let off_k = gram.clone() - gram * eye_k;
+        off_k
+            .abs()
+            .sum()
+            .div_scalar((m * k * (k - 1)) as f32)
+            .try_into_scalar::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+    } else {
+        0.0
+    };
+
+    let diag = VicRegDiagnostics {
+        var_loss: var_t
+            .try_into_scalar::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?,
+        cov_loss: cov_t
+            .try_into_scalar::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?,
+        slot_div_loss: sdiv_t
+            .try_into_scalar::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?,
+        min_dim_std,
+        mean_dim_std,
+        off_diag_cov_rms,
+        mean_inter_slot_cos,
+    };
+
+    Ok((val_pred, val_ctx, diag))
+}
+
+/// Trains [`WorkspaceModel`] self-supervised using Truncated BPTT across chunked continuous
+/// episodes paired with pre-normalization VICReg anti-collapse regularization.
+pub fn train_jepa_bptt(
+    mut model: WorkspaceModel,
+    ws_cfg: &WorkspaceConfig,
+    train_episodes: &[WorldEpisode],
+    val_episodes: &[WorldEpisode],
+    cfg: &VicRegJepaConfig,
+    device: &Device,
+    mut on_epoch: impl FnMut(&WorldModelEpochReport),
+) -> Result<(WorkspaceModel, Vec<WorldModelEpochReport>), WorkspaceError> {
+    if cfg.epochs == 0 || cfg.batch_size == 0 || cfg.chunk_len == 0 {
+        return Err(WorkspaceError::InvalidConfig(
+            "epochs, batch_size, and chunk_len must be > 0".to_string(),
+        ));
+    }
+    let min_train_len = validate_episodes(train_episodes, ws_cfg.dim)?;
+    let _ = validate_episodes(val_episodes, ws_cfg.dim)?;
+
+    let train_device = device.clone().autodiff();
+    model = model.valid().to_device(&train_device).train();
+
+    let mut optimizer = AdamWConfig::new()
+        .with_weight_decay(cfg.weight_decay)
+        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
+        .init();
+
+    let mut order: Vec<usize> = (0..train_episodes.len()).collect();
+    let mut rng = 0x9e37_79b9_feed_faceu64;
+    let mut reports = Vec::with_capacity(cfg.epochs);
+    let k = ws_cfg.num_slots.max(1);
+    let d = ws_cfg.dim;
+
+    for epoch in 0..cfg.epochs {
+        let start = Instant::now();
+        let progress = if cfg.epochs <= 1 {
+            1.0
+        } else {
+            epoch as f64 / ((cfg.epochs - 1) as f64)
+        };
+        let lr = cfg.min_lr
+            + 0.5
+                * (cfg.max_lr - cfg.min_lr)
+                * (1.0 + (std::f64::consts::PI * progress).cos());
+
+        for i in (1..order.len()).rev() {
+            let j = (next_u64(&mut rng) as usize) % (i + 1);
+            order.swap(i, j);
+        }
+
+        let mut loss_sum = 0.0f32;
+        let mut pred_sum = 0.0f32;
+        let mut ctx_sum = 0.0f32;
+        let mut chunk_updates = 0usize;
+
+        for batch_indices in order.chunks(cfg.batch_size) {
+            if batch_indices.len() < 2 && order.len() >= 2 {
+                continue;
+            }
+            let batch_eps: Vec<&WorldEpisode> =
+                batch_indices.iter().map(|&idx| &train_episodes[idx]).collect();
+            let b = batch_eps.len();
+            let mut slots = Tensor::<3>::zeros([b, k, d], &train_device);
+
+            for chunk_start in (0..(min_train_len - 1)).step_by(cfg.chunk_len) {
+                let chunk_end = (chunk_start + cfg.chunk_len).min(min_train_len - 1);
+                if chunk_start > 0 {
+                    // Truncated BPTT boundary: carry state forward without backprop through prior chunks.
+                    slots = slots.detach();
+                }
+
+                let (total_loss, pred_loss, ctx_loss, _, _, _, next_slots) = unroll_bptt_chunk(
+                    &model,
+                    &batch_eps,
+                    slots,
+                    chunk_start,
+                    chunk_end,
+                    d,
+                    cfg,
+                    &train_device,
+                );
+                slots = next_slots;
+
+                let tot_val = total_loss
+                    .clone()
+                    .try_into_scalar::<f32>()
+                    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+                let p_val = pred_loss
+                    .try_into_scalar::<f32>()
+                    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+                let c_val = ctx_loss
+                    .try_into_scalar::<f32>()
+                    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+
+                loss_sum += tot_val;
+                pred_sum += p_val;
+                ctx_sum += c_val;
+                chunk_updates += 1;
+
+                let grads = total_loss.backward();
+                let grad_params = GradientsParams::from_grads(grads, &model);
+                model = optimizer.step(lr, model, grad_params);
+            }
+        }
+
+        let (val_pred_loss, val_ctx_loss, vicreg) =
+            evaluate_world_model(&model, ws_cfg, val_episodes, cfg, device)?;
+
+        let denom = chunk_updates.max(1) as f32;
+        let report = WorldModelEpochReport {
+            epoch: epoch + 1,
+            train_loss: loss_sum / denom,
+            train_pred_loss: pred_sum / denom,
+            train_ctx_loss: ctx_sum / denom,
+            val_pred_loss,
+            val_ctx_loss,
+            vicreg,
+            learning_rate: lr,
+            elapsed_secs: start.elapsed().as_secs_f64(),
+        };
+        on_epoch(&report);
+        reports.push(report);
+    }
+
+    Ok((model, reports))
+}
+
+fn resolve_word_vec<'a>(
+    memory: &'a AssociativeMemory,
+    word: &str,
+    hint: Option<noema_core::PartOfSpeech>,
+) -> Option<(ConceptId, &'a [f32])> {
+    let en = LanguageTag::en();
+    let hits = memory.resolve_lexeme_with_hint(&en, word, hint);
+    let &(cid, _) = hits.first()?;
+    let emb = memory.concept_embedding(cid)?;
+    Some((cid, emb))
+}
+
+/// Synthesizes deterministic continuous [`WorldEpisode`] narratives grounded in real
+/// [`AssociativeMemory`] concepts, featuring entry utterances, distractor objects, extended
+/// `Idle` retention stretches (`10–30` ticks), and mid-episode scene transitions.
+#[allow(clippy::too_many_arguments)]
+pub fn build_narrative_episodes(
+    memory: &AssociativeMemory,
+    scenes: &[(&str, &[&str])],
+    agents: &[&str],
+    motion_verbs: &[&str],
+    spatial_preps: &[&str],
+    episode_len: usize,
+    count: usize,
+    seed: u64,
+) -> Vec<WorldEpisode> {
+    let dim = memory.dim();
+    let mut rng = seed.max(1);
+    let mut out = Vec::with_capacity(count);
+    let valid_scenes: Vec<(&str, &[&str], Vec<f32>)> = scenes
+        .iter()
+        .filter_map(|&(loc, dist)| {
+            let (_, emb) = resolve_word_vec(memory, loc, Some(noema_core::PartOfSpeech::Noun))?;
+            Some((loc, dist, emb.to_vec()))
+        })
+        .collect();
+
+    if valid_scenes.is_empty() || episode_len < 4 {
+        return out;
+    }
+
+    let action_verbs = ["saw", "opened"];
+    let the_vec = resolve_word_vec(memory, "the", Some(noema_core::PartOfSpeech::Determiner));
+
+    for ep_idx in 0..count {
+        let s1 = ep_idx % valid_scenes.len();
+        let s2 = if valid_scenes.len() > 1 {
+            (s1 + 1 + ((next_u64(&mut rng) as usize) % (valid_scenes.len() - 1)))
+                % valid_scenes.len()
+        } else {
+            s1
+        };
+
+        // Mix full 30+ retention episodes (1/4) with mid/late-episode location switches (3/4).
+        let switch_t = if ep_idx % 4 == 0 {
+            episode_len + 1
+        } else {
+            let min_sw = (episode_len / 3).max(4);
+            let max_sw = episode_len.saturating_sub(4).max(min_sw + 1);
+            let span = (max_sw - min_sw).max(1);
+            min_sw + ((next_u64(&mut rng) as usize) % span)
+        };
+
+        let mut sensory_vecs = Vec::with_capacity(episode_len);
+        let mut memory_vecs = Vec::with_capacity(episode_len);
+        let mut context_targets = Vec::with_capacity(episode_len);
+        let mut next_active_mask = Vec::with_capacity(episode_len.saturating_sub(1));
+
+        for t in 0..episode_len {
+            let in_second = t >= switch_t;
+            let scene_idx = if in_second { s2 } else { s1 };
+            let (_loc_word, distractors, ref loc_emb) = valid_scenes[scene_idx];
+            let local_t = if in_second { t - switch_t } else { t };
+
+            let (sensory_vec, memory_vec) = if local_t == 0 {
+                // Entry utterance containing the location concept.
+                let agent = agents[(next_u64(&mut rng) as usize) % agents.len()];
+                let verb = motion_verbs[(next_u64(&mut rng) as usize) % motion_verbs.len()];
+                let prep = spatial_preps[(next_u64(&mut rng) as usize) % spatial_preps.len()];
+
+                let mut parts: Vec<(&[f32], f32)> = Vec::new();
+                if let Some((_, e)) = resolve_word_vec(memory, agent, None) {
+                    parts.push((e, 0.9));
+                }
+                if let Some((_, e)) =
+                    resolve_word_vec(memory, verb, Some(noema_core::PartOfSpeech::MotionVerb))
+                {
+                    parts.push((e, 0.8));
+                }
+                if let Some((_, e)) = resolve_word_vec(
+                    memory,
+                    prep,
+                    Some(noema_core::PartOfSpeech::SpatialPreposition),
+                ) {
+                    parts.push((e, 0.55));
+                }
+                if let Some((_, e)) = the_vec {
+                    parts.push((e, 0.35));
+                }
+                parts.push((loc_emb.as_slice(), 1.0));
+                let sens = blend_unit_vecs(&parts, dim);
+
+                // On a scene switch, real CognitiveEngine recall still carries the previous scene
+                // for 1 tick before the slow slots update; train the gate under that condition too.
+                let mem = if in_second {
+                    let prev_loc = &valid_scenes[s1].2;
+                    blend_unit_vecs(&[(prev_loc.as_slice(), 0.75)], dim)
+                } else {
+                    let mut mem_parts: Vec<(&[f32], f32)> = Vec::new();
+                    for &d_word in distractors.iter().take(2) {
+                        if let Some((_, e)) = resolve_word_vec(memory, d_word, None) {
+                            mem_parts.push((e, 0.7));
+                        }
+                    }
+                    blend_unit_vecs(&mem_parts, dim)
+                };
+                (sens, mem)
+            } else if !distractors.is_empty() && (local_t == 1 || local_t % 9 == 4) {
+                // Non-location action/object utterance inside the current scene.
+                let agent = agents[(next_u64(&mut rng) as usize) % agents.len()];
+                let verb = action_verbs[(local_t / 9) % action_verbs.len()];
+                let obj = distractors[(local_t / 4) % distractors.len()];
+                let mut parts: Vec<(&[f32], f32)> = Vec::new();
+                if let Some((_, e)) = resolve_word_vec(memory, agent, None) {
+                    parts.push((e, 0.85));
+                }
+                if let Some((_, e)) =
+                    resolve_word_vec(memory, verb, Some(noema_core::PartOfSpeech::Verb))
+                {
+                    parts.push((e, 0.75));
+                }
+                if let Some((_, e)) = the_vec {
+                    parts.push((e, 0.30));
+                }
+                if let Some((_, e)) = resolve_word_vec(memory, obj, None) {
+                    parts.push((e, 0.95));
+                }
+                let sens = blend_unit_vecs(&parts, dim);
+                let mem = if t % 2 == 0 {
+                    vec![0.0; dim]
+                } else {
+                    blend_unit_vecs(&[(loc_emb.as_slice(), 0.45)], dim)
+                };
+                (sens, mem)
+            } else {
+                // Idle tick: sensory is zero; memory alternates between zero and weak noise
+                // so slow recurrent slots carry the persistent scene.
+                let mem = if (next_u64(&mut rng) & 3) == 0 && !distractors.is_empty() {
+                    let obj = distractors[(next_u64(&mut rng) as usize) % distractors.len()];
+                    resolve_word_vec(memory, obj, None)
+                        .map(|(_, e)| l2_normalize(e))
+                        .unwrap_or_else(|| vec![0.0; dim])
+                } else {
+                    vec![0.0; dim]
+                };
+                (vec![0.0; dim], mem)
+            };
+
+            sensory_vecs.push(sensory_vec);
+            memory_vecs.push(memory_vec);
+            context_targets.push(loc_emb.clone());
+        }
+
+        for t in 0..(episode_len - 1) {
+            next_active_mask.push(l2_norm(&sensory_vecs[t + 1]) > 1e-4);
+        }
+
+        out.push(WorldEpisode {
+            sensory_vecs,
+            memory_vecs,
+            context_targets,
+            next_active_mask,
+        });
+    }
+
+    out
+}
+
+fn rank_in_memory(memory: &AssociativeMemory, query: &[f32], target: ConceptId) -> usize {
+    let Some(target_emb) = memory.concept_embedding(target) else {
+        return usize::MAX;
+    };
+    let dim = memory.dim();
+    if dim == 0 || query.len() != dim || l2_norm(query) <= 1e-4 {
+        return usize::MAX;
+    }
+    let target_sim = cosine_similarity(query, target_emb);
+    let mut higher = 0usize;
+    let data = memory.embedding_slice_range(0, memory.concept_count());
+    for row in data.chunks_exact(dim) {
+        if cosine_similarity(query, row) > target_sim + 1e-6 {
+            higher += 1;
+        }
+    }
+    higher + 1
+}
+
+/// Evaluates 10-, 20-, and 30-epoch contextual retention (plus scene switching) inside a live
+/// [`CognitiveEngine`] stream without modifying model weights.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_persistence_probe(
+    engine: &mut CognitiveEngine,
+    name: &str,
+    entry_input: SensoryInput,
+    target_concept: ConceptId,
+    target_label: &str,
+    follow_up_steps: Vec<SensoryInput>,
+    switch_step: Option<(SensoryInput, ConceptId, String)>,
+) -> Result<PersistenceProbe, WorkspaceError> {
+    let target_emb = engine
+        .memory()
+        .concept_embedding(target_concept)
+        .ok_or_else(|| WorkspaceError::InvalidConfig(format!("missing concept {target_concept}")))?
+        .to_vec();
+
+    engine.step(entry_input)?;
+    let cos_at_1 = cosine_similarity(engine.context_state(), &target_emb);
+
+    let mut cos_at_10 = 0.0;
+    let mut cos_at_20 = 0.0;
+    let mut cos_at_30 = 0.0;
+    let mut top5_at_10 = false;
+    let mut top5_at_20 = false;
+    let mut top5_at_30 = false;
+
+    for idx in 1..=30usize {
+        let input = follow_up_steps
+            .get(idx - 1)
+            .cloned()
+            .unwrap_or(SensoryInput::Idle);
+        engine.step(input)?;
+
+        let sim = cosine_similarity(engine.context_state(), &target_emb);
+        if idx == 10 {
+            cos_at_10 = sim;
+            top5_at_10 = rank_in_memory(engine.memory(), engine.context_state(), target_concept) <= 5;
+        } else if idx == 20 {
+            cos_at_20 = sim;
+            top5_at_20 = rank_in_memory(engine.memory(), engine.context_state(), target_concept) <= 5;
+        } else if idx == 30 {
+            cos_at_30 = sim;
+            top5_at_30 = rank_in_memory(engine.memory(), engine.context_state(), target_concept) <= 5;
+        }
+    }
+
+    let (switch_concept, post_switch_cos, post_switch_top5) =
+        if let Some((sw_in, sw_cid, sw_lbl)) = switch_step {
+            let sw_emb = engine
+                .memory()
+                .concept_embedding(sw_cid)
+                .ok_or_else(|| WorkspaceError::InvalidConfig(format!("missing switch concept {sw_cid}")))?
+                .to_vec();
+            engine.step(sw_in)?;
+            let mut best_sim = cosine_similarity(engine.context_state(), &sw_emb);
+            let mut best_top5 = rank_in_memory(engine.memory(), engine.context_state(), sw_cid) <= 5;
+            // Allow up to 2 post-switch stream ticks for working memory & recall to settle.
+            for _ in 0..2 {
+                engine.step(SensoryInput::Idle)?;
+                let s = cosine_similarity(engine.context_state(), &sw_emb);
+                let t5 = rank_in_memory(engine.memory(), engine.context_state(), sw_cid) <= 5;
+                if s > best_sim {
+                    best_sim = s;
+                }
+                best_top5 |= t5;
+            }
+            (Some((sw_cid, sw_lbl)), Some(best_sim), Some(best_top5))
+        } else {
+            (None, None, None)
+        };
+
+    Ok(PersistenceProbe {
+        name: name.to_string(),
+        target_concept,
+        target_label: target_label.to_string(),
+        switch_concept,
+        cos_at_1,
+        cos_at_10,
+        cos_at_20,
+        cos_at_30,
+        top5_at_10,
+        top5_at_20,
+        top5_at_30,
+        post_switch_cos,
+        post_switch_top5,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noema_core::PartOfSpeech;
+    use noema_memory::seed_english_lexicon;
+
+    fn test_scenes() -> Vec<(&'static str, &'static [&'static str])> {
+        vec![
+            ("kitchen", &["fridge", "water"]),
+            ("forest", &["tree", "river", "water"]),
+            ("beach", &["ocean", "sand", "wave", "water"]),
+            ("ocean", &["wave", "water", "sun"]),
+            ("hospital", &["city", "person"]),
+            ("city", &["hospital", "place"]),
+        ]
+    }
+
+    #[test]
+    fn vicreg_jepa_bptt_decreases_val_loss_without_collapse() {
+        let device = Device::flex();
+        device.seed(42);
+        let ws_cfg = WorkspaceConfig {
+            num_slots: 6,
+            dim: 32,
+            memory_decay: 0.05,
+        };
+        let mem = seed_english_lexicon(ws_cfg.dim);
+        let scenes = test_scenes();
+        let train_eps = build_narrative_episodes(
+            &mem,
+            &scenes,
+            &["traveler", "he"],
+            &["walked", "entered"],
+            &["to", "into"],
+            32,
+            24,
+            101,
+        );
+        let val_eps = build_narrative_episodes(
+            &mem,
+            &scenes,
+            &["maria", "she"],
+            &["arrived", "traveled"],
+            &["at", "toward"],
+            32,
+            8,
+            202,
+        );
+
+        let train_cfg = VicRegJepaConfig {
+            epochs: 20,
+            batch_size: 8,
+            chunk_len: 8,
+            max_lr: 8e-3,
+            min_lr: 1e-3,
+            ..VicRegJepaConfig::default()
+        };
+        let raw = WorkspaceModel::new(&ws_cfg, &device);
+        let (init_val_pred, init_val_ctx, _) =
+            evaluate_world_model(&raw, &ws_cfg, &val_eps, &train_cfg, &device)
+                .expect("initial eval succeeds");
+        let (_trained, reports) =
+            train_jepa_bptt(raw, &ws_cfg, &train_eps, &val_eps, &train_cfg, &device, |_| {})
+                .expect("BPTT training succeeds");
+
+        let first = reports.first().unwrap();
+        let last = reports.last().unwrap();
+        assert!(
+            last.val_ctx_loss < init_val_ctx * 0.40 && last.val_ctx_loss < first.val_ctx_loss * 0.80,
+            "expected validation context loss to drop substantially: init={init_val_ctx}, first={}, last={}",
+            first.val_ctx_loss,
+            last.val_ctx_loss
+        );
+        assert!(
+            last.val_pred_loss < init_val_pred * 0.80 && last.val_pred_loss <= first.val_pred_loss + 0.02,
+            "expected validation prediction loss to improve substantially: init={init_val_pred}, first={}, last={}",
+            first.val_pred_loss,
+            last.val_pred_loss
+        );
+        assert!(
+            last.vicreg.min_dim_std > 0.35,
+            "variance collapse detected: min_dim_std={}",
+            last.vicreg.min_dim_std
+        );
+        assert!(
+            last.vicreg.mean_inter_slot_cos < 0.70,
+            "slot collapse detected: mean_inter_slot_cos={}",
+            last.vicreg.mean_inter_slot_cos
+        );
+    }
+
+    #[test]
+    fn temporal_context_persists_across_30_epochs_and_switches_on_new_location() {
+        let device = Device::flex();
+        device.seed(99);
+        let ws_cfg = WorkspaceConfig {
+            num_slots: 6,
+            dim: 32,
+            memory_decay: 0.05,
+        };
+        let mem = seed_english_lexicon(ws_cfg.dim);
+        let scenes = test_scenes();
+        let train_eps = build_narrative_episodes(
+            &mem,
+            &scenes,
+            &["traveler", "she", "he", "maria"],
+            &["entered", "walked", "arrived"],
+            &["into", "to", "toward", "at"],
+            34,
+            30,
+            303,
+        );
+        let val_eps = build_narrative_episodes(
+            &mem,
+            &scenes,
+            &["maria", "she"],
+            &["entered", "walked"],
+            &["into", "toward"],
+            34,
+            6,
+            404,
+        );
+
+        let train_cfg = VicRegJepaConfig {
+            epochs: 22,
+            batch_size: 8,
+            chunk_len: 8,
+            max_lr: 8e-3,
+            min_lr: 1e-3,
+            ..VicRegJepaConfig::default()
+        };
+        let raw = WorkspaceModel::new(&ws_cfg, &device);
+        let (trained, _reports) =
+            train_jepa_bptt(raw, &ws_cfg, &train_eps, &val_eps, &train_cfg, &device, |_| {})
+                .expect("training succeeds");
+
+        let en = LanguageTag::en();
+        let kitchen_id = mem
+            .resolve_lexeme_with_hint(&en, "kitchen", Some(PartOfSpeech::Noun))[0]
+            .0;
+        let forest_id = mem
+            .resolve_lexeme_with_hint(&en, "forest", Some(PartOfSpeech::Noun))[0]
+            .0;
+
+        let mut engine = CognitiveEngine::new(trained, mem, ws_cfg, device);
+        let mut follow_up = vec![
+            SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "she opened the fridge".to_string(),
+            },
+            SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "she saw water".to_string(),
+            },
+        ];
+        follow_up.extend(std::iter::repeat_n(SensoryInput::Idle, 28));
+
+        let probe = evaluate_persistence_probe(
+            &mut engine,
+            "kitchen->forest",
+            SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "maria entered the kitchen".to_string(),
+            },
+            kitchen_id,
+            "kitchen",
+            follow_up,
+            Some((
+                SensoryInput::Utterance {
+                    lang: en,
+                    text: "maria entered the forest".to_string(),
+                },
+                forest_id,
+                "forest".to_string(),
+            )),
+        )
+        .expect("persistence probe succeeds");
+
+        assert!(
+            probe.cos_at_10 > 0.45 && probe.top5_at_10,
+            "expected kitchen active at t+10: {probe:?}"
+        );
+        assert!(
+            probe.cos_at_20 > 0.45 && probe.top5_at_20,
+            "expected kitchen active at t+20: {probe:?}"
+        );
+        assert!(
+            probe.cos_at_30 > 0.45 && probe.top5_at_30,
+            "expected kitchen active at t+30: {probe:?}"
+        );
+        assert!(
+            probe.post_switch_cos.unwrap_or(0.0) > 0.45 && probe.post_switch_top5 == Some(true),
+            "expected smooth switch to forest: {probe:?}"
+        );
+    }
+}
+

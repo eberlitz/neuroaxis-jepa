@@ -35,13 +35,12 @@ Este roadmap quebra a arquitetura do `noema` em **7 marcos independentes**. Cada
 
 ---
 
-## Milestone 3 — Treinamento Auto-Supervisionado do World Model (JEPA)
+## Milestone 3 — Treinamento Auto-Supervisionado do World Model (JEPA) *(Concluído)*
 - **Objetivo:** Treinar o loop temporal multi-slot do Global Workspace em narrativas longas e sequências visuais sem colapso de representação.
-- **Tarefas:**
-  1. Implementar regularização anti-colapso estilo **VICReg** (variância + covariância entre slots e entre dimensões) junto à perda preditiva JEPA.
-  2. Treinar em fluxos contínuos (textos narrativos + sequências de quadros visuais) usando *BPTT truncado* na Radeon 8060S.
-  3. Avaliar persistência temporal: após ler *"Maria entrou na cozinha"*, verificar se o contexto mantém o conceito de localização ativo por 10–30 épocas subsequentes.
-- **Critério de sucesso:** Zero colapso de variância, queda consistente do erro preditivo em validação e manutenção de estado contextual multi-época.
+- **Entregas:**
+  1. `WorkspaceModel` multi-escala (`slot_embed` simetria quebrada, `keep_bias` de `-0.4` a `+2.0`, cabeça `pred_next` L2-normalizada e cabeça lenta `context_state` + checkpoints `.bpk`).
+  2. Regularização **VICReg** pré-normalização (variância + covariância entre dimensões e ortogonalidade de Gram entre slots) com **BPTT truncado** (`chunk_len = 8`, `slots.detach()`) em `crates/noema-workspace/src/world_model.rs`.
+  3. Subcomando `noema train-jepa` (`320` episódios de treino + `80` validação com WordNet + CIFAR-100 inédito, salvando `workspace_jepa_256d.bpk` carregado automaticamente em `grounded-demo`): queda validada de perda (`val_pred 1.0183 -> 0.5260`, `val_ctx 0.9669 -> 0.3642`), zero colapso (`slot_cos = 0.088`) e retenção de `kitchen`/`beach`/`sea` por `10–30` épocas seguidas com troca de cena (`21/21` testes passando e `2,342 ms`/época com 100k conceitos em VRAM).
 
 ---
 

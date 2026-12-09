@@ -8,15 +8,22 @@ use std::time::Instant;
 
 use burn::prelude::*;
 use burn::tensor::DeviceKind;
-use noema_core::{CognitiveAction, DEFAULT_CONCEPT_DIM, EpochTelemetry, LanguageTag, SensoryInput};
+use noema_core::{
+    CognitiveAction, ConceptId, DEFAULT_CONCEPT_DIM, EpochTelemetry, LanguageTag, PartOfSpeech,
+    SensoryInput, blend_unit_vecs, l2_norm,
+};
 use noema_grounding::eval::{encode_concepts_matrix, query_free_text_top_k};
 use noema_grounding::{
     ConceptualGroundingModel, GroundingTrainConfig, SelectedLexicon, build_image_batch,
     evaluate_grounding, hydrate_grounded_memory, top_k_cosine, train_grounding,
 };
-use noema_ingest::{Cifar100Dataset, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
+use noema_ingest::{Cifar100Dataset, Cifar100Split, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
 use noema_memory::seed_english_lexicon;
-use noema_workspace::{CognitiveEngine, WorkspaceConfig, WorkspaceModel, train_jepa_steps};
+use noema_workspace::{
+    CognitiveEngine, VicRegJepaConfig, WorkspaceConfig, WorkspaceModel, WorldEpisode,
+    build_narrative_episodes, evaluate_persistence_probe, evaluate_world_model, train_jepa_bptt,
+    train_jepa_steps,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -26,6 +33,7 @@ fn main() -> ExitCode {
         "doctor" => run_doctor(),
         "demo" => run_demo(),
         "train-grounding" => run_train_grounding(&args[2..]),
+        "train-jepa" => run_train_jepa(&args[2..]),
         "grounded-demo" => run_grounded_demo(&args[2..]),
         "bench-vram" => run_bench_vram(&args[2..]),
         "help" | "--help" | "-h" => {
@@ -51,6 +59,7 @@ fn print_usage() {
     println!("  noema doctor                                   Verify Strix Halo Vulkan GPU & autodiff");
     println!("  noema demo                                     Run the Milestone 0 64d cognitive demo");
     println!("  noema train-grounding [--epochs N] [--concepts M]  Download WordNet+CIFAR100 & train 256d model");
+    println!("  noema train-jepa [--epochs N] [--concepts M]       Self-supervised VICReg+BPTT JEPA world model");
     println!("  noema grounded-demo                            Run 5-act 256d demo with real WordNet + sleep");
     println!("  noema bench-vram [--concepts N] [--epochs E]   Benchmark 100k+ VRAM concepts & sleep loop");
 }
@@ -398,14 +407,27 @@ fn run_grounded_demo(args: &[String]) -> Result<(), String> {
         dim: DEFAULT_CONCEPT_DIM,
         memory_decay: 0.05,
     };
-    let sequences = build_warmup_sequences(&mem);
-    let train_device = gpu_device.clone().autodiff();
-    train_device.seed(42);
-    let raw_ws = WorkspaceModel::new(&ws_config, &train_device);
-    let (trained_ws, init_loss, final_loss) =
-        train_jepa_steps(raw_ws, &ws_config, &sequences, 30, 0.02, &train_device)
-            .map_err(|e| format!("256d workspace warmup failed: {e}"))?;
-    println!("256d JEPA Workspace warmup loss: {init_loss:.6} -> {final_loss:.6}\n");
+    let ws_ckpt_path = data_root.join("checkpoints").join("workspace_jepa_256d.bpk");
+    let trained_ws = if ws_ckpt_path.is_file() {
+        let loaded = WorkspaceModel::new(&ws_config, &infer_device)
+            .load_checkpoint(&ws_ckpt_path)
+            .map_err(|e| format!("failed loading workspace JEPA checkpoint: {e}"))?;
+        println!(
+            "Loaded trained 256d JEPA world-model checkpoint: {}\n",
+            ws_ckpt_path.display()
+        );
+        loaded
+    } else {
+        let sequences = build_warmup_sequences(&mem);
+        let train_device = gpu_device.clone().autodiff();
+        train_device.seed(42);
+        let raw_ws = WorkspaceModel::new(&ws_config, &train_device);
+        let (ws, init_loss, final_loss) =
+            train_jepa_steps(raw_ws, &ws_config, &sequences, 30, 0.02, &train_device)
+                .map_err(|e| format!("256d workspace warmup failed: {e}"))?;
+        println!("256d JEPA Workspace warmup loss: {init_loss:.6} -> {final_loss:.6}\n");
+        ws
+    };
 
     let mut engine = CognitiveEngine::new(trained_ws, mem, ws_config, gpu_device);
     let en = LanguageTag::en();
@@ -914,6 +936,472 @@ fn run_demo() -> Result<(), String> {
         })
         .map_err(|e| format!("pt query failed: {e}"))?;
     print_telemetry(&t_pt);
+
+    Ok(())
+}
+
+fn encode_cifar_pool(
+    grounding_model: &ConceptualGroundingModel,
+    split: &Cifar100Split,
+    num_classes: usize,
+    per_class: usize,
+    device: &Device,
+) -> Result<Vec<Vec<Vec<f32>>>, String> {
+    let dim = grounding_model.dim();
+    let mut flat_slices = Vec::new();
+    let mut class_counts = Vec::with_capacity(num_classes);
+
+    for c in 0..num_classes {
+        let mut indices = split.indices_for_fine_class(c);
+        indices.truncate(per_class);
+        let mut kept = 0usize;
+        for idx in indices {
+            if let Some(s) = split.image_slice(idx) {
+                flat_slices.push(s);
+                kept += 1;
+            }
+        }
+        class_counts.push(kept);
+    }
+
+    let mut all_vecs = Vec::with_capacity(flat_slices.len() * dim);
+    for chunk in flat_slices.chunks(128) {
+        let batch_t = build_image_batch(chunk, None, device);
+        let emb = grounding_model.vision.forward(batch_t);
+        let vecs = emb
+            .try_into_data()
+            .map_err(|e| e.to_string())?
+            .try_to_vec::<f32>()
+            .map_err(|e| e.to_string())?;
+        all_vecs.extend_from_slice(&vecs);
+    }
+
+    let mut per_class_vecs = Vec::with_capacity(num_classes);
+    let mut cursor = 0usize;
+    for cnt in class_counts {
+        let mut class_list = Vec::with_capacity(cnt);
+        for _ in 0..cnt {
+            if let Some(slice) = all_vecs.get(cursor * dim..(cursor + 1) * dim) {
+                class_list.push(slice.to_vec());
+            }
+            cursor += 1;
+        }
+        per_class_vecs.push(class_list);
+    }
+    Ok(per_class_vecs)
+}
+
+fn build_visual_episodes(
+    pool: &[Vec<Vec<f32>>],
+    memory: &noema_memory::AssociativeMemory,
+    lexicon: &SelectedLexicon,
+    episode_len: usize,
+    count: usize,
+    seed: u64,
+) -> Vec<WorldEpisode> {
+    let dim = memory.dim();
+    let num_classes = pool.len().min(lexicon.cifar_indices.len());
+    let mut rng = seed.max(1);
+    let mut step_rand = || -> usize {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (rng >> 32) as usize
+    };
+
+    let mut out = Vec::with_capacity(count);
+    if num_classes < 2 || episode_len < 4 {
+        return out;
+    }
+
+    for ep_idx in 0..count {
+        let c1 = ep_idx % num_classes;
+        let c2 = (c1 + 1 + (step_rand() % (num_classes - 1))) % num_classes;
+        if pool[c1].is_empty() || pool[c2].is_empty() {
+            continue;
+        }
+        let Some(cid1) = memory.concept_id_at_row(lexicon.cifar_indices[c1]) else {
+            continue;
+        };
+        let Some(cid2) = memory.concept_id_at_row(lexicon.cifar_indices[c2]) else {
+            continue;
+        };
+        let (Some(emb1), Some(emb2)) = (memory.concept_embedding(cid1), memory.concept_embedding(cid2))
+        else {
+            continue;
+        };
+
+        let switch_t = if ep_idx % 4 == 0 {
+            episode_len + 1
+        } else {
+            let min_sw = (episode_len / 3).max(4);
+            let max_sw = episode_len.saturating_sub(4).max(min_sw + 1);
+            min_sw + (step_rand() % (max_sw - min_sw).max(1))
+        };
+
+        let mut sensory_vecs = Vec::with_capacity(episode_len);
+        let mut memory_vecs = Vec::with_capacity(episode_len);
+        let mut context_targets = Vec::with_capacity(episode_len);
+        let mut next_active_mask = Vec::with_capacity(episode_len.saturating_sub(1));
+
+        for t in 0..episode_len {
+            let in_second = t >= switch_t;
+            let (cls, target_emb) = if in_second { (c2, emb2) } else { (c1, emb1) };
+            let local_t = if in_second { t - switch_t } else { t };
+
+            let (sensory, mem) = if local_t == 0 || local_t == 1 {
+                let imgs = &pool[cls];
+                let vis = imgs[step_rand() % imgs.len()].clone();
+                let mem_vec = if in_second && local_t == 0 {
+                    blend_unit_vecs(&[(emb1, 0.75)], dim)
+                } else {
+                    blend_unit_vecs(&[(target_emb, 0.5)], dim)
+                };
+                (vis, mem_vec)
+            } else {
+                (vec![0.0; dim], vec![0.0; dim])
+            };
+
+            sensory_vecs.push(sensory);
+            memory_vecs.push(mem);
+            context_targets.push(target_emb.to_vec());
+        }
+
+        for t in 0..(episode_len - 1) {
+            next_active_mask.push(l2_norm(&sensory_vecs[t + 1]) > 1e-4);
+        }
+
+        out.push(WorldEpisode {
+            sensory_vecs,
+            memory_vecs,
+            context_targets,
+            next_active_mask,
+        });
+    }
+
+    out
+}
+
+fn resolve_noun_id(mem: &noema_memory::AssociativeMemory, word: &str) -> Result<ConceptId, String> {
+    let en = LanguageTag::en();
+    mem.resolve_lexeme_with_hint(&en, word, Some(PartOfSpeech::Noun))
+        .first()
+        .map(|&(cid, _)| cid)
+        .ok_or_else(|| format!("missing grounded noun concept '{word}' in WordNet memory"))
+}
+
+fn run_train_jepa(args: &[String]) -> Result<(), String> {
+    let epochs = parse_usize_flag(args, "--epochs", 18)?;
+    let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
+    let data_root = default_data_root();
+    let cache_dir = data_root.join("cache");
+    let grounding_ckpt = data_root.join("checkpoints").join("grounding_256d.bpk");
+    let ws_ckpt_path = data_root.join("checkpoints").join("workspace_jepa_256d.bpk");
+
+    if !grounding_ckpt.is_file() {
+        return Err(format!(
+            "missing grounding checkpoint '{}'. Run `noema train-grounding` first.",
+            grounding_ckpt.display()
+        ));
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+
+    let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset error: {e}"))?;
+    let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
+        .map_err(|e| format!("WordNet parse failed: {e}"))?;
+    let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
+        .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
+    let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
+        .map_err(|e| format!("alignment failed: {e}"))?;
+    let lexicon = SelectedLexicon::build(&wn, &cifar_keys, max_concepts);
+
+    let infer_device = gpu_device.clone().without_autodiff();
+    let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&grounding_ckpt)
+        .map_err(|e| format!("failed to load grounding checkpoint: {e}"))?;
+
+    println!("=== Hydrating 256d WordNet + CIFAR-100 Semantic Space ===");
+    let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
+        .map_err(|e| format!("hydration failed: {e}"))?;
+    println!("Hydrated {} real WordNet concepts.\n", mem.concept_count());
+
+    let scenes: Vec<(&str, &[&str])> = vec![
+        ("kitchen", &["fridge", "water"]),
+        ("forest", &["tree", "river", "water"]),
+        ("beach", &["ocean", "sand", "wave", "water"]),
+        ("sea", &["ocean", "wave", "water"]),
+        ("hospital", &["city", "person"]),
+        ("city", &["hospital", "place"]),
+        ("river", &["water", "forest", "tree"]),
+        ("castle", &["city", "place"]),
+        ("mountain", &["forest", "tree"]),
+        ("plain", &["tree", "water"]),
+        ("bridge", &["river", "city"]),
+        ("house", &["kitchen", "fridge"]),
+    ];
+
+    let episode_len = 32usize;
+    let train_narratives = build_narrative_episodes(
+        &mem,
+        &scenes,
+        &["traveler", "he", "person"],
+        &["walked", "entered", "went"],
+        &["into", "toward", "to"],
+        episode_len,
+        160,
+        101,
+    );
+    let val_narratives = build_narrative_episodes(
+        &mem,
+        &scenes,
+        &["maria", "she"],
+        &["arrived", "traveled", "entered"],
+        &["at", "toward", "into"],
+        episode_len,
+        40,
+        202,
+    );
+
+    let train_vis_pool =
+        encode_cifar_pool(&grounding_model, &cifar.train, lexicon.cifar_indices.len(), 8, &infer_device)?;
+    let test_vis_pool =
+        encode_cifar_pool(&grounding_model, &cifar.test, lexicon.cifar_indices.len(), 4, &infer_device)?;
+
+    let train_visual = build_visual_episodes(&train_vis_pool, &mem, &lexicon, episode_len, 160, 303);
+    let val_visual = build_visual_episodes(&test_vis_pool, &mem, &lexicon, episode_len, 40, 404);
+
+    let mut train_episodes = Vec::with_capacity(train_narratives.len() + train_visual.len());
+    for i in 0..train_narratives.len().max(train_visual.len()) {
+        if let Some(ep) = train_narratives.get(i) {
+            train_episodes.push(ep.clone());
+        }
+        if let Some(ep) = train_visual.get(i) {
+            train_episodes.push(ep.clone());
+        }
+    }
+
+    let mut val_episodes = Vec::with_capacity(val_narratives.len() + val_visual.len());
+    for i in 0..val_narratives.len().max(val_visual.len()) {
+        if let Some(ep) = val_narratives.get(i) {
+            val_episodes.push(ep.clone());
+        }
+        if let Some(ep) = val_visual.get(i) {
+            val_episodes.push(ep.clone());
+        }
+    }
+
+    println!(
+        "Constructed {} Train episodes ({} narrative + {} visual) and {} Held-Out Validation episodes ({} narrative + {} unseen CIFAR test).",
+        train_episodes.len(),
+        train_narratives.len(),
+        train_visual.len(),
+        val_episodes.len(),
+        val_narratives.len(),
+        val_visual.len()
+    );
+
+    let ws_cfg = WorkspaceConfig {
+        num_slots: 8,
+        dim: DEFAULT_CONCEPT_DIM,
+        memory_decay: 0.05,
+    };
+    let train_cfg = VicRegJepaConfig {
+        epochs,
+        batch_size: 16,
+        chunk_len: 8,
+        max_lr: 4.0e-3,
+        min_lr: 4.0e-4,
+        ..VicRegJepaConfig::default()
+    };
+
+    let train_device = gpu_device.clone().autodiff();
+    train_device.seed(42);
+    let raw_ws = WorkspaceModel::new(&ws_cfg, &train_device);
+
+    let (init_vp, init_vc, init_diag) =
+        evaluate_world_model(&raw_ws, &ws_cfg, &val_episodes, &train_cfg, &gpu_device)
+            .map_err(|e| format!("initial world-model eval failed: {e}"))?;
+    println!(
+        "Epoch 00/{:02} | val=(pred={:.4}, ctx={:.4}) | min_std={:.3} mean_std={:.3} cov_rms={:.4} slot_cos={:.3}",
+        epochs,
+        init_vp,
+        init_vc,
+        init_diag.min_dim_std,
+        init_diag.mean_dim_std,
+        init_diag.off_diag_cov_rms,
+        init_diag.mean_inter_slot_cos
+    );
+
+    println!("\n=== Training Multi-Timescale JEPA World Model (VICReg + Truncated BPTT on GPU) ===");
+    let (trained_ws, _reports) = train_jepa_bptt(
+        raw_ws,
+        &ws_cfg,
+        &train_episodes,
+        &val_episodes,
+        &train_cfg,
+        &gpu_device,
+        |rep| {
+            println!(
+                "Epoch {:02}/{:02} | train={:.4} (pred={:.4}, ctx={:.4}) | val=(pred={:.4}, ctx={:.4}) | min_std={:.3} mean_std={:.3} cov_rms={:.4} slot_cos={:.3} | lr={:.5} | {:.2}s",
+                rep.epoch,
+                epochs,
+                rep.train_loss,
+                rep.train_pred_loss,
+                rep.train_ctx_loss,
+                rep.val_pred_loss,
+                rep.val_ctx_loss,
+                rep.vicreg.min_dim_std,
+                rep.vicreg.mean_dim_std,
+                rep.vicreg.off_diag_cov_rms,
+                rep.vicreg.mean_inter_slot_cos,
+                rep.learning_rate,
+                rep.elapsed_secs
+            );
+        },
+    )
+    .map_err(|e| format!("JEPA BPTT training failed: {e}"))?;
+
+    trained_ws
+        .save_checkpoint(&ws_ckpt_path)
+        .map_err(|e| format!("workspace checkpoint save failed: {e}"))?;
+    println!(
+        "\nSaved 256d JEPA World Model checkpoint: {}\n",
+        ws_ckpt_path.display()
+    );
+
+    // Run 30-Epoch Temporal Persistence Probes in live CognitiveEngine.
+    println!("=== 30-Epoch Temporal Persistence & Context-Switch Probes (Live CognitiveEngine) ===");
+    let en = LanguageTag::en();
+    let kitchen_id = resolve_noun_id(&mem, "kitchen")?;
+    let forest_id = resolve_noun_id(&mem, "forest")?;
+    let beach_id = resolve_noun_id(&mem, "beach")?;
+    let hospital_id = resolve_noun_id(&mem, "hospital")?;
+    let sea_idx = cifar
+        .fine_names
+        .iter()
+        .position(|n| n == "sea")
+        .ok_or_else(|| "missing CIFAR 'sea'".to_string())?;
+    let castle_idx = cifar
+        .fine_names
+        .iter()
+        .position(|n| n == "castle")
+        .ok_or_else(|| "missing CIFAR 'castle'".to_string())?;
+    let sea_cid = mem
+        .concept_id_at_row(lexicon.cifar_indices[sea_idx])
+        .ok_or_else(|| "missing sea cid".to_string())?;
+    let castle_cid = mem
+        .concept_id_at_row(lexicon.cifar_indices[castle_idx])
+        .ok_or_else(|| "missing castle cid".to_string())?;
+    let unseen_sea_vis = test_vis_pool[sea_idx][0].clone();
+    let unseen_castle_vis = test_vis_pool[castle_idx][0].clone();
+
+    let mut engine1 = CognitiveEngine::new(trained_ws.clone(), mem.clone(), ws_cfg.clone(), gpu_device.clone());
+    let mut follow1 = vec![
+        SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "she opened the fridge".to_string(),
+        },
+        SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "she saw water".to_string(),
+        },
+    ];
+    follow1.extend(std::iter::repeat_n(SensoryInput::Idle, 28));
+    let probe1 = evaluate_persistence_probe(
+        &mut engine1,
+        "Narrative 1: maria entered kitchen -> 30 ticks -> forest",
+        SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "maria entered the kitchen".to_string(),
+        },
+        kitchen_id,
+        "kitchen",
+        follow1,
+        Some((
+            SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "maria walked toward the forest".to_string(),
+            },
+            forest_id,
+            "forest".to_string(),
+        )),
+    )
+    .map_err(|e| format!("probe1 failed: {e}"))?;
+
+    let mut engine2 = CognitiveEngine::new(trained_ws.clone(), mem.clone(), ws_cfg.clone(), gpu_device.clone());
+    let mut follow2 = vec![
+        SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "she saw wave".to_string(),
+        },
+        SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "she saw ocean".to_string(),
+        },
+    ];
+    follow2.extend(std::iter::repeat_n(SensoryInput::Idle, 28));
+    let probe2 = evaluate_persistence_probe(
+        &mut engine2,
+        "Narrative 2: traveler arrived beach -> 30 ticks -> hospital",
+        SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "the traveler arrived at the beach".to_string(),
+        },
+        beach_id,
+        "beach",
+        follow2,
+        Some((
+            SensoryInput::Utterance {
+                lang: en,
+                text: "the traveler arrived at the hospital".to_string(),
+            },
+            hospital_id,
+            "hospital".to_string(),
+        )),
+    )
+    .map_err(|e| format!("probe2 failed: {e}"))?;
+
+    let mut engine3 = CognitiveEngine::new(trained_ws, mem, ws_cfg, gpu_device);
+    let follow3 = vec![SensoryInput::Idle; 30];
+    let probe3 = evaluate_persistence_probe(
+        &mut engine3,
+        "Visual: unseen CIFAR sea -> 30 Idle ticks -> unseen CIFAR castle",
+        SensoryInput::VisualPrototype {
+            embedding: unseen_sea_vis,
+            label_hint: None,
+        },
+        sea_cid,
+        "sea",
+        follow3,
+        Some((
+            SensoryInput::VisualPrototype {
+                embedding: unseen_castle_vis,
+                label_hint: None,
+            },
+            castle_cid,
+            "castle".to_string(),
+        )),
+    )
+    .map_err(|e| format!("probe3 failed: {e}"))?;
+
+    for p in [&probe1, &probe2, &probe3] {
+        println!("[Probe] {} (target='{}')", p.name, p.target_label);
+        println!(
+            "        cos@1={:.3} | cos@10={:.3} (top5={}) | cos@20={:.3} (top5={}) | cos@30={:.3} (top5={})",
+            p.cos_at_1,
+            p.cos_at_10,
+            p.top5_at_10,
+            p.cos_at_20,
+            p.top5_at_20,
+            p.cos_at_30,
+            p.top5_at_30
+        );
+        if let (Some((_, ref sw_name)), Some(sw_cos), Some(sw_t5)) =
+            (&p.switch_concept, p.post_switch_cos, p.post_switch_top5)
+        {
+            println!("        switch->'{}': cos={:.3} (top5={})", sw_name, sw_cos, sw_t5);
+        }
+    }
 
     Ok(())
 }
