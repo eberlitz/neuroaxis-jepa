@@ -7,7 +7,7 @@ Este roadmap quebra a arquitetura do `noema` em **7 marcos independentes**. Cada
 ## Milestone 0 — Fundação Vertical & Hardware Loop *(Concluído)*
 - **Objetivo:** Provar a arquitetura completa ponta-a-ponta em **Rust puro + `burn` (Vulkan/`wgpu`)** na iGPU **AMD Radeon 8060S (Strix Halo)**.
 - **Entregas:**
-  - Workspace Cargo (`noema-core`, `noema-memory`, `noema-workspace`, `noema-cli`) com `jobs = 8` para proteger a RAM do sistema.
+  - Workspace Cargo (`noema-core`, `noema-memory`, `noema-workspace`, `noema-cli`) com `jobs = 4` para proteger a RAM do sistema.
   - Identificadores conceituais agnósticos a idioma (`ConceptId`) desacoplados de palavras de superfície (`LanguageTag`).
   - `AssociativeMemory` com grafo Hebbiano online + buffer episódico *Modern Hopfield* + léxico inicial em inglês com definições, POS e protótipos visuais.
   - `WorkspaceModel` (Global Workspace multi-slot estabilizado com `LayerNorm` + preditor latente JEPA) treinável com `Autodiff` em GPU Vulkan.
@@ -26,8 +26,8 @@ Este roadmap quebra a arquitetura do `noema` em **7 marcos independentes**. Cada
 
 ---
 
-## Milestone 2 — Memória Associativa em VRAM (48 GiB) & Consolidação "Sono"
-- **Objetivo:** Escalar de dezenas para **100.000–1.000.000 de conceitos** e episódios aproveitando os **48 GiB de VRAM** do Strix Halo.
+## Milestone 2 — Memória Associativa em VRAM (32 GiB) & Consolidação "Sono"
+- **Objetivo:** Escalar de dezenas para **100.000–1.000.000 de conceitos** e episódios aproveitando os **32 GiB de VRAM** do Strix Halo.
 - **Tarefas:**
   1. Manter a matriz de embeddings conceituais (`[N, 256]`) e índices esparsos de sinapses Hebbianas residentes em buffers `wgpu` na GPU para consulta em lote em sub-milissegundos.
   2. Implementar **escalonamento homeostático** e poda sináptica periódica (equivalente ao *synaptic pruning*) para evitar saturação.

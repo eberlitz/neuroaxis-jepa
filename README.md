@@ -67,4 +67,4 @@ scargo run --release -p noema-cli -- train-grounding --epochs 12 --concepts 4000
 scargo run --release -p noema-cli -- grounded-demo
 ```
 
-See [ROADMAP.md](ROADMAP.md) for the full 7-milestone plan designed for iterative development with AI agents.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the living technical design and Architecture Decision Records (ADRs), and [ROADMAP.md](ROADMAP.md) for the full 7-milestone plan designed for iterative development with AI agents.

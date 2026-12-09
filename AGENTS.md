@@ -32,6 +32,7 @@
    - `jepa_predictive_training_decreases_loss`,
    - `zero_shot_location_induction_from_syntax`,
    - `cross_lingual_portuguese_binding`.
+6. **Keep Living Architecture Docs Current:** Every completed milestone or significant architectural, algorithmic, or hardware/build decision MUST update [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) (System Design, ADR Log, Benchmarks, Known Quirks, and Changelog) in the same commit.
 
 ## Standard Verification Commands
 
