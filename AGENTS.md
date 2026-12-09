@@ -33,6 +33,8 @@
    - `zero_shot_location_induction_from_syntax`,
    - `cross_lingual_portuguese_binding`.
 6. **Keep Living Architecture Docs Current:** Every completed milestone or significant architectural, algorithmic, or hardware/build decision MUST update [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) (System Design, ADR Log, Benchmarks, Known Quirks, and Changelog) in the same commit.
+7. **Per-Modality Pipelines, Non-Verbal Concepts & Sleep Unification (Phase 2 Principle):** Treat grammar/lexicon seeding solely as a training accelerator, never a hard requirement for cognition. Keep modality front-ends (`Text`, `Vision`, `Video`, `Audio`, `Motor`, `Sensor`) structured as symmetric per-modality `InputPipeline` modules, allow unfamiliar non-verbal stimuli to mint **nameless `ConceptId`s** (merging duplicates only via offline sleep unification after cross-modal evidence), and route external behavior through decoupled per-modality `OutputPipeline`s fed by the continuous internal loop and gated by `ActiveInferencePolicy`.
+8. **MVP-First & Preserve Trained Checkpoints:** Ship working incremental MVPs on top of the `256d` stack and extend via additive wrappers, `modality -> 256d` adapters, and backwards-compatible CBOR/JSON schemas rather than invalidating or retraining the 5 core `.bpk`/`.json` checkpoints from scratch unless explicitly required by a deliberate core tensor layout change.
 
 ## Standard Verification Commands
 

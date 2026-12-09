@@ -95,4 +95,4 @@ scargo run --release -p noema-cli -- neurogenesis-demo
 scargo run --release -p noema-cli -- plasticity-demo
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the living technical design and Architecture Decision Records (ADRs), and [ROADMAP.md](ROADMAP.md) for the full roadmap (Milestones 0–9) designed for iterative development with AI agents.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the living technical design and Architecture Decision Records (ADRs), and [ROADMAP.md](ROADMAP.md) for the complete roadmap — **Phase 1 (Milestones 0–9, completed)** and **Phase 2 (Milestones 10–14, planned: per-modality I/O pipelines, nameless concepts & sleep unification, endless loop, real-world encoders, learned speech decoder & closed-loop embodiment)**.
