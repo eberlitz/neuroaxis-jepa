@@ -2,9 +2,11 @@
 //! competitive RIM specialists, and VRAM associative index.
 
 pub mod curriculum_pt;
+pub mod embodied;
 pub mod engine;
 pub mod frame_learner;
 pub mod generator;
+pub mod hardware_bridge;
 pub mod input_pipeline;
 pub mod model;
 pub mod neurogenesis;
@@ -27,12 +29,21 @@ pub use curriculum_pt::{
     capture_english_baseline, evaluate_bilingual_transfer, portuguese_zero_shot_unseen_test_frames,
     run_portuguese_curriculum,
 };
+pub use embodied::{
+    ActiveInferenceMotorController, AgentBody, EmbodiedGoal, EmbodiedObservation, MotorDecision,
+    MotorPrimitive, ObjectPattern, SensorimotorForwardModel, SimWorld2D, WorldConfig, WorldObject,
+    WorldStepOutcome, extract_hemifield_embeddings,
+};
 pub use engine::CognitiveEngine;
 pub use frame_learner::{
     FrameTrainReport, LanguageFrameModel, SyntacticFrameLearner, TARGET_CATEGORIES,
     extract_frame_features,
 };
 pub use generator::generate_conceptual_response;
+pub use hardware_bridge::{
+    HardwareMotorPacket, HardwareSensorPacket, UdpSensorMotorBridge, encode_sensor_packet,
+    motor_packet_from_decision, rgb_frame_from_packet, sensor_packet_from_observation,
+};
 pub use input_pipeline::{
     AudioInputPipeline, InputPipeline, PerceptualFrameOutcome, SensorInputPipeline,
     TextInputPipeline, VisionInputPipeline, default_match_threshold, process_perceptual_frame,

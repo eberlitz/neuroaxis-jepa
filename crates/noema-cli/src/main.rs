@@ -1,17 +1,19 @@
 //! CLI entrypoint for `noema`: GPU diagnostics, Milestone 0 demo, and Milestone 1
 //! WordNet 3.0 + CIFAR-100 `256d` multimodal grounding & live cognitive showcase.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, Write};
+use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use burn::prelude::*;
 use burn::tensor::DeviceKind;
 use noema_core::{
     CognitiveAction, ConceptId, DEFAULT_CONCEPT_DIM, EpochTelemetry, LanguageTag, ModalityId,
-    MotorActionKind, PartOfSpeech, PolicyActionKind, SensoryInput, SpecialistKind,
+    MotorActionKind, MotorCommand, PartOfSpeech, PolicyActionKind, SensoryInput, SpecialistKind,
     blend_unit_vecs, deterministic_unit_vec, l2_norm, stable_hash,
 };
 use noema_grounding::eval::{encode_concepts_matrix, query_free_text_top_k};
@@ -23,19 +25,23 @@ use noema_grounding::{
 use noema_ingest::{Cifar100Dataset, Cifar100Split, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
 use noema_memory::seed_english_lexicon;
 use noema_workspace::{
-    ActiveInferencePolicy, AudioInputPipeline, AudioSpectrogramPipeline, CognitiveEngine,
-    CognitiveRuntime, HostSpeechDecoderCache, InputPipeline, LanguageOutputPipeline,
-    MotorActuatorOutputPipeline, NUM_SPECIALISTS, NeurogenesisConfig, PolicyConfig,
-    PolicyTrainConfig, RgbImageFrame, RimConfig, RimSpecialistBank, RimTrainConfig, RuntimeConfig,
-    SensorInputPipeline, SensorRawInput, SensorTelemetryPipeline, SleepPlasticityConfig,
-    SpeechDecoderConfig, SpeechDecoderModule, SpeechTrainConfig, SyntacticFrameLearner,
-    TextInputPipeline, VicRegJepaConfig, VisionFileOrFramePipeline, VisionInputPipeline,
-    WorkspaceConfig, WorkspaceModel, WorldEpisode, build_narrative_episodes,
-    build_policy_training_dataset, build_rim_training_episodes, build_speech_training_dataset,
-    capture_english_baseline, evaluate_active_inference_policy, evaluate_bilingual_transfer,
-    evaluate_persistence_probe, evaluate_speech_decoder, evaluate_world_model,
-    evaluate_zero_shot_generalization, load_live_session, load_session_neural_state_into_engine,
-    run_portuguese_curriculum, save_live_session, train_active_inference_policy, train_jepa_bptt,
+    ActiveInferenceMotorController, ActiveInferencePolicy, AudioInputPipeline,
+    AudioSpectrogramPipeline, CognitiveEngine, CognitiveRuntime, HardwareMotorPacket,
+    HostAdapterCache, HostSpeechDecoderCache, InputPipeline, LanguageOutputPipeline,
+    MotorActuatorOutputPipeline,
+    MotorDecision, MotorPrimitive, NUM_SPECIALISTS, NeurogenesisConfig, PolicyConfig,
+    PolicyTrainConfig, RgbImageFrame, RimConfig, RimSpecialistBank, RimTrainConfig,
+    RuntimeConfig, RuntimeHandle, SensorInputPipeline, SensorRawInput, SensorTelemetryPipeline,
+    SimWorld2D, SleepPlasticityConfig, SpeechDecoderConfig, SpeechDecoderModule, SpeechTrainConfig,
+    SyntacticFrameLearner, TextInputPipeline, UdpSensorMotorBridge, VicRegJepaConfig,
+    VisionFileOrFramePipeline, VisionInputPipeline, WorkspaceConfig, WorkspaceModel, WorldEpisode,
+    build_narrative_episodes, build_policy_training_dataset, build_rim_training_episodes,
+    build_speech_training_dataset, capture_english_baseline, encode_sensor_packet,
+    evaluate_active_inference_policy, evaluate_bilingual_transfer, evaluate_persistence_probe,
+    evaluate_speech_decoder, evaluate_world_model, evaluate_zero_shot_generalization,
+    load_live_session, load_session_neural_state_into_engine, motor_packet_from_decision,
+    rgb_frame_from_packet, run_portuguese_curriculum, save_live_session,
+    sensor_packet_from_observation, train_active_inference_policy, train_jepa_bptt,
     train_jepa_steps, train_rim_specialists, train_speech_decoder, write_wav_pcm16,
     zero_shot_unseen_test_frames,
 };
@@ -61,6 +67,8 @@ fn main() -> ExitCode {
         "perceptual-demo" => run_perceptual_demo(),
         "stream-demo" => run_stream_demo(&args[2..]),
         "speech-demo" => run_speech_demo(&args[2..]),
+        "body-demo" => run_body_demo(&args[2..]),
+        "body-bridge" => run_body_bridge(&args[2..]),
         "bench-vram" => run_bench_vram(&args[2..]),
         "help" | "--help" | "-h" => {
             print_usage();
@@ -98,6 +106,8 @@ fn print_usage() {
     println!("  noema perceptual-demo                          Run HD image/WAV/telemetry pipelines & GPU sleep adapter plasticity");
     println!("  noema stream-demo [--hz F]                     Run endless background loop w/ decoupled Language, Motor & EEG outputs");
     println!("  noema speech-demo [--concepts M]               Run Broca speech decoder, AskQuestion, Q&A & cached 30k lexicon showcase");
+    println!("  noema body-demo [--steps N] [--concepts M]     Run closed 2D sensorimotor body, sleep surprise drop, G(pi) nav & UDP round-trip");
+    println!("  noema body-bridge [--bind A] [--remote B] ...  Run live UDP/JSON sensor-motor bridge for external hardware or simulators");
     println!("  noema bench-vram [--concepts N] [--epochs E]   Benchmark 100k+ VRAM concepts & sleep loop");
 }
 
@@ -4225,6 +4235,763 @@ fn run_speech_demo(args: &[String]) -> Result<(), String> {
     );
     let _ = runtime.shutdown();
     let _ = fs::remove_dir_all(&demo_dir);
+    Ok(())
+}
+
+fn build_embodied_engine(
+    max_concepts: usize,
+) -> Result<(CognitiveEngine, String, bool, f64), String> {
+    let data_root = default_data_root();
+    let cache_dir = data_root.join("cache");
+    let ckpt_dir = data_root.join("checkpoints");
+    let ground_ckpt = ckpt_dir.join("grounding_256d.bpk");
+    if !ground_ckpt.is_file() {
+        return Err(format!(
+            "missing checkpoint '{}'. Run `noema train-grounding` first.",
+            ground_ckpt.display()
+        ));
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    let infer_device = gpu_device.clone().without_autodiff();
+    let t_boot = Instant::now();
+    let (mem, cache_hit) =
+        load_or_hydrate_cached_memory(&cache_dir, &ground_ckpt, max_concepts, &infer_device)
+            .map_err(|e| format!("cached lexicon hydration failed: {e}"))?;
+    let dim = mem.dim();
+    let ws_cfg = WorkspaceConfig {
+        num_slots: 8,
+        dim,
+        memory_decay: 0.05,
+    };
+    let ws_p = ckpt_dir.join("workspace_jepa_256d.bpk");
+    let ws_model = if ws_p.is_file() {
+        WorkspaceModel::new(&ws_cfg, &infer_device)
+            .load_checkpoint(&ws_p)
+            .map_err(|e| format!("workspace ckpt error: {e}"))?
+    } else {
+        WorkspaceModel::new(&ws_cfg, &infer_device)
+    };
+    let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg, gpu_device)
+        .with_sleep_config(noema_memory::SleepConfig {
+            idle_trigger_streak: 4,
+            sleep_interval_ticks: 12,
+            min_unify_cooccurrences: 2,
+            min_unify_strength: 0.90,
+            ..Default::default()
+        })
+        .with_sleep_plasticity_config(SleepPlasticityConfig {
+            window_len: 8,
+            window_stride: 4,
+            min_live_jepa_windows: 2,
+            min_jepa_surprise: 0.25,
+            jepa_steps: 8,
+            jepa_lr: 3.0e-3,
+            ..Default::default()
+        });
+    let rim_p = ckpt_dir.join("rim_specialists_256d.bpk");
+    if rim_p.is_file() {
+        let rim = RimSpecialistBank::new(&RimConfig::for_dim(dim), &infer_device)
+            .load_checkpoint(&rim_p)
+            .map_err(|e| format!("RIM ckpt error: {e}"))?;
+        engine = engine.with_rim_bank(rim);
+    }
+    let pol_p = ckpt_dir.join("policy_256d.bpk");
+    if pol_p.is_file() {
+        let pol = ActiveInferencePolicy::new(&PolicyConfig::for_dim(dim), &infer_device)
+            .load_checkpoint(&pol_p)
+            .map_err(|e| format!("policy ckpt error: {e}"))?;
+        engine = engine.with_policy(pol);
+    }
+    let frame_p = ckpt_dir.join("frame_learner_bilingual.json");
+    if frame_p.is_file() {
+        let fl = SyntacticFrameLearner::load_json(&frame_p)
+            .map_err(|e| format!("frame learner error: {e}"))?;
+        engine = engine.with_frame_learner(fl);
+    }
+    let speech_p = ckpt_dir.join("speech_decoder_256d.bpk");
+    if speech_p.is_file() {
+        let dec = HostSpeechDecoderCache::load_checkpoint(&speech_p, dim, &infer_device)
+            .map_err(|e| format!("speech decoder load failed: {e}"))?;
+        engine = engine.with_speech_decoder(dec);
+    }
+    let boot_s = t_boot.elapsed().as_secs_f64();
+    Ok((engine, adapter_desc, cache_hit, boot_s))
+}
+
+fn run_body_demo(args: &[String]) -> Result<(), String> {
+    let explore_steps = parse_usize_flag(args, "--steps", 28)?.max(20);
+    let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
+
+    let (engine, adapter_desc, cache_hit, boot_s) = build_embodied_engine(max_concepts)?;
+    print_hardware_report(&adapter_desc);
+    let dim = engine.workspace_config().dim;
+    let init_concepts = engine.memory().concept_count();
+    let vram_mib = (engine.vram_index().vram_bytes_estimate() as f64) / (1024.0 * 1024.0);
+    println!(
+        "Booted cached body engine in {boot_s:.3}s (cache_hit={cache_hit}, concepts={init_concepts}, {vram_mib:.2} MiB VRAM, zero scratch retrain)"
+    );
+
+    let runtime = CognitiveRuntime::spawn(
+        engine,
+        RuntimeConfig {
+            tick_hz: 20.0,
+            start_paused: true,
+            max_batch_frames: 8,
+        },
+        Vec::new(),
+    )
+    .map_err(|e| format!("runtime spawn failed: {e}"))?;
+    let handle: RuntimeHandle = runtime.handle();
+    let _speech_rx = handle
+        .attach_pipeline(LanguageOutputPipeline::new())
+        .map_err(|e| format!("attach language pipeline failed: {e}"))?;
+    let mut vision_adapter: Option<HostAdapterCache> = handle
+        .query_host_adapter_cache(ModalityId::vision())
+        .unwrap_or(None);
+
+    let mut world = SimWorld2D::default_arena();
+    let mut controller = ActiveInferenceMotorController::new(dim);
+
+    println!("\n=== Act 1: Unseen Exploration & Sleep Cycle 1 (Sensory Discovery + Adapter Consolidation) ===");
+    let mut nameless_induced = 0usize;
+    let mut ask_count = 0usize;
+    let mut fwd_errs = Vec::new();
+    let mut discovered_objects: HashMap<u32, ConceptId> = HashMap::new();
+
+    for step in 0..explore_steps {
+        let obs = world
+            .build_sensory_input(dim)
+            .map_err(|e| format!("world obs error: {e}"))?;
+        let thought = handle
+            .step_and_wait(obs.sensory_input)
+            .map_err(|e| format!("runtime step error: {e}"))?;
+        for act in &thought.telemetry.actions {
+            match act {
+                CognitiveAction::InducePerceptualConcept { .. } => {
+                    nameless_induced += 1;
+                }
+                CognitiveAction::AskQuestion { .. } => {
+                    ask_count += 1;
+                }
+                _ => {}
+            }
+        }
+        if let Some((top_vis_cid, _, _)) = thought
+            .telemetry
+            .active_concepts
+            .iter()
+            .find(|(_, lbl, w)| lbl.contains("vision:") && *w >= 0.65)
+        {
+            let centered: Vec<u32> = world
+                .objects()
+                .iter()
+                .filter(|o| {
+                    world.object_in_center_fov(o.id)
+                        && world.distance_to_object(o.id).unwrap_or(99.0) < 2.6
+                })
+                .map(|o| o.id)
+                .collect();
+            for obj_id in centered {
+                discovered_objects.entry(obj_id).or_insert(*top_vis_cid);
+            }
+        }
+        let decision = controller
+            .decide(
+                &thought,
+                &obs.rgb_frame,
+                &obs.sensor_channels,
+                obs.valence,
+                vision_adapter.as_ref(),
+            )
+            .map_err(|e| format!("controller decide error: {e}"))?;
+        if let Some(err) = decision.last_action_pred_error {
+            fwd_errs.push(err);
+        }
+        let _outcome = world.apply_motor_command(&decision.command);
+        if step == 0 || (step + 1) % 7 == 0 {
+            println!(
+                "  [Explore {:02}/{explore_steps}] pose=({:.2},{:.2}, h={:.2}) prim={} G={:.2} surp={:.3} act={}",
+                step + 1,
+                world.agent().x,
+                world.agent().y,
+                world.agent().heading_rad,
+                decision.chosen_primitive.label(),
+                decision.chosen_g,
+                thought.telemetry.prediction_surprise,
+                thought
+                    .telemetry
+                    .active_concepts
+                    .first()
+                    .map(|(c, l, _)| format!("{c}:{l}"))
+                    .unwrap_or_else(|| "-".to_string()),
+            );
+        }
+    }
+
+    println!(
+        "Act 1 exploration: nameless_induced={nameless_induced}, ask_curiosity={ask_count}, close_objects={}",
+        discovered_objects.len()
+    );
+    if nameless_induced < 2 {
+        let _ = runtime.shutdown();
+        return Err(format!(
+            "expected >= 2 nameless perceptual concepts induced during exploration, got {nameless_induced}"
+        ));
+    }
+
+    if discovered_objects.len() < 2 || !discovered_objects.contains_key(&1) {
+        let mut peek_world = SimWorld2D::default_arena();
+        let vis_pipe = VisionFileOrFramePipeline::new();
+        for (obj_id, px, py, tx, ty) in [
+            (1u32, 7.8f32, 7.6f32, 9.6f32, 8.8f32),
+            (2u32, 4.2f32, 8.0f32, 2.4f32, 9.2f32),
+            (4u32, 7.0f32, 5.2f32, 8.4f32, 4.2f32),
+        ] {
+            for offset in [-0.08f32, 0.08f32] {
+                peek_world.reset_pose(px, py, (ty - py).atan2(tx - px) + offset);
+                let rgb = peek_world
+                    .render_egocentric_rgb()
+                    .map_err(|e| format!("closeup rgb err: {e}"))?;
+                let frame = vis_pipe
+                    .encode_rgb_frame(&rgb, dim)
+                    .map_err(|e| format!("closeup frame err: {e}"))?;
+                let t = handle
+                    .step_and_wait(SensoryInput::PerceptualFrame(frame))
+                    .map_err(|e| format!("closeup inspect err: {e}"))?;
+                if let Some((cid, _, _)) = t
+                    .telemetry
+                    .active_concepts
+                    .iter()
+                    .find(|(_, lbl, w)| lbl.contains("vision:") && *w >= 0.65)
+                    .or_else(|| t.telemetry.active_concepts.first())
+                {
+                    discovered_objects.insert(obj_id, *cid);
+                }
+            }
+        }
+    }
+
+    let sleep1 = handle
+        .trigger_sleep(4)
+        .map_err(|e| format!("sleep cycle 1 trigger error: {e}"))?;
+
+    let mut adapter_updates = 0usize;
+    for act in &sleep1.telemetry.actions {
+        if let CognitiveAction::ConsolidatePerceptualAdapter {
+            modality,
+            samples,
+            loss_before,
+            loss_after,
+            anchor_retention,
+        } = act
+        {
+            adapter_updates += 1;
+            println!(
+                "  Sleep 1 ConsolidatePerceptualAdapter({modality}): samples={samples}, loss={loss_before:.4}->{loss_after:.4}, retention={:.1}%",
+                anchor_retention * 100.0
+            );
+        }
+    }
+
+    let (fwd_before, fwd_after) = controller.consolidate_sleep(14);
+    let w_left = controller
+        .forward_model()
+        .routing_weights(MotorPrimitive::TurnLeft);
+    let w_right = controller
+        .forward_model()
+        .routing_weights(MotorPrimitive::TurnRight);
+    let w_fwd = controller
+        .forward_model()
+        .routing_weights(MotorPrimitive::MoveForward);
+    println!(
+        "  Sleep 1 ForwardModel replay L2: {fwd_before:.4} -> {fwd_after:.4} | transitions={} | adapters_updated={adapter_updates}",
+        controller.forward_model().transition_count()
+    );
+    println!(
+        "  Learned visuomotor routing [L,C,R,Z]: TurnLeft={w_left:.2?}, TurnRight={w_right:.2?}, MoveForward={w_fwd:.2?}"
+    );
+    if fwd_after > fwd_before + 1e-4 {
+        let _ = runtime.shutdown();
+        return Err(format!(
+            "expected ForwardModel replay error not to increase ({fwd_before:.4} -> {fwd_after:.4})"
+        ));
+    }
+
+    println!("\n=== Act 2: Stabilized Embodied Patrol & Sleep Cycle 2 (JEPA Consolidation) ===");
+    let mut eval_world = SimWorld2D::default_arena();
+    eval_world.reset_pose(6.8, 6.8, 0.35);
+    let eval_cmds = [
+        MotorPrimitive::MoveForward,
+        MotorPrimitive::TurnLeft,
+        MotorPrimitive::MoveForward,
+        MotorPrimitive::TurnRight,
+        MotorPrimitive::MoveForward,
+        MotorPrimitive::ExploreArc,
+        MotorPrimitive::TurnLeft,
+        MotorPrimitive::MoveForward,
+    ];
+    let mut eval_inputs = Vec::with_capacity(eval_cmds.len());
+    for (idx, prim) in eval_cmds.iter().enumerate() {
+        let obs = eval_world
+            .build_sensory_input(dim)
+            .map_err(|e| format!("eval obs error: {e}"))?;
+        eval_inputs.push(obs.sensory_input);
+        let cmd = MotorCommand {
+            epoch: idx as u64,
+            kind: prim.action_kind(),
+            target_concept: None,
+            target_label: None,
+            axes: prim.axes(1.0),
+            intensity: 0.85,
+            reason: "eval_patrol".to_string(),
+        };
+        let _ = eval_world.apply_motor_command(&cmd);
+    }
+
+    let mut lap_surp_sums = [0.0f32; 3];
+    let mut lap_surp_cnts = [0usize; 3];
+    for lap in 0..3usize {
+        for (idx, inp) in eval_inputs.iter().cloned().enumerate() {
+            let t = handle
+                .step_and_wait(inp)
+                .map_err(|e| format!("patrol step error: {e}"))?;
+            if idx >= 2 {
+                lap_surp_sums[lap] += t.telemetry.prediction_surprise;
+                lap_surp_cnts[lap] += 1;
+            }
+        }
+    }
+    let lap_means: Vec<f32> = (0..3)
+        .map(|i| lap_surp_sums[i] / (lap_surp_cnts[i].max(1) as f32))
+        .collect();
+    let pre_sleep_jepa_surprise = lap_means[0];
+    println!(
+        "  Patrol pre-sleep surprises (steps 2..8): Lap1={:.4}, Lap2={:.4}, Lap3={:.4}",
+        lap_means[0], lap_means[1], lap_means[2]
+    );
+
+    let sleep2 = handle
+        .trigger_sleep(4)
+        .map_err(|e| format!("sleep cycle 2 trigger error: {e}"))?;
+
+    let mut jepa_loss_delta: Option<(usize, f32, f32)> = None;
+    let mut sleep2_adapter_updates = 0usize;
+    for act in &sleep2.telemetry.actions {
+        match act {
+            CognitiveAction::ConsolidateNeuralWeights {
+                jepa_windows,
+                jepa_loss_before,
+                jepa_loss_after,
+                ..
+            } => {
+                if *jepa_windows > 0 {
+                    jepa_loss_delta = Some((*jepa_windows, *jepa_loss_before, *jepa_loss_after));
+                }
+                println!(
+                    "  Sleep 2 ConsolidateNeuralWeights: jepa_windows={jepa_windows}, jepa_loss={jepa_loss_before:.4} -> {jepa_loss_after:.4}"
+                );
+            }
+            CognitiveAction::ConsolidatePerceptualAdapter {
+                modality,
+                samples,
+                loss_before,
+                loss_after,
+                anchor_retention,
+            } => {
+                sleep2_adapter_updates += 1;
+                println!(
+                    "  Sleep 2 ConsolidatePerceptualAdapter({modality}): samples={samples}, loss={loss_before:.4}->{loss_after:.4}, retention={:.1}%",
+                    anchor_retention * 100.0
+                );
+            }
+            _ => {}
+        }
+    }
+    println!("  Sleep 2 redundant adapter shifts skipped check: adapter_updates={sleep2_adapter_updates}");
+
+    println!("\n=== Act 3: Post-Sleep Predictive Surprise Verification (Identical Trajectory) ===");
+    let mut post_surp_sum = 0.0f32;
+    let mut post_surp_cnt = 0usize;
+    for (idx, inp) in eval_inputs.into_iter().enumerate() {
+        let t = handle
+            .step_and_wait(inp)
+            .map_err(|e| format!("post-eval step error: {e}"))?;
+        if idx >= 2 {
+            post_surp_sum += t.telemetry.prediction_surprise;
+            post_surp_cnt += 1;
+        }
+    }
+    let post_sleep_jepa_surprise = post_surp_sum / (post_surp_cnt.max(1) as f32);
+    println!(
+        "  Mean JEPA surprise (steps 2..8): pre_sleep={pre_sleep_jepa_surprise:.4} -> post_sleep={post_sleep_jepa_surprise:.4} (delta={:.4})",
+        post_sleep_jepa_surprise - pre_sleep_jepa_surprise
+    );
+    if let Some((w_cnt, b_loss, a_loss)) = jepa_loss_delta {
+        println!("  Verified JEPA online window training: {w_cnt} windows, loss {b_loss:.4} -> {a_loss:.4}");
+    } else {
+        let _ = runtime.shutdown();
+        return Err("expected ConsolidateNeuralWeights JEPA update during Act 2 sleep".to_string());
+    }
+    if post_sleep_jepa_surprise >= pre_sleep_jepa_surprise {
+        let _ = runtime.shutdown();
+        return Err(format!(
+            "expected post-sleep JEPA surprise ({post_sleep_jepa_surprise:.4}) < pre-sleep ({pre_sleep_jepa_surprise:.4})"
+        ));
+    }
+
+    println!("\n=== Act 4: Online Identity Unification ('beacon') & Active Inference G(pi) Navigation ===");
+    let en = LanguageTag::en();
+    let pt = LanguageTag::pt();
+    let beacon_cid_visual = if let Some(&cid) = discovered_objects.get(&1) {
+        cid
+    } else {
+        let mut peek_world = SimWorld2D::default_arena();
+        peek_world.reset_pose(7.8, 7.6, (8.8f32 - 7.6).atan2(9.6 - 7.8));
+        let peek_obs = peek_world
+            .build_sensory_input(dim)
+            .map_err(|e| format!("beacon inspect obs: {e}"))?;
+        let peek_t = handle
+            .step_and_wait(peek_obs.sensory_input)
+            .map_err(|e| format!("beacon inspect step: {e}"))?;
+        peek_t
+            .telemetry
+            .active_concepts
+            .first()
+            .map(|(cid, _, _)| *cid)
+            .ok_or_else(|| "missing active visual concept for beacon".to_string())?
+    };
+
+    if handle
+        .resolve_concept_ref("beacon")
+        .map_err(|e| format!("resolve beacon: {e}"))?
+        .is_none()
+    {
+        let _ = handle
+            .step_and_wait(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "a beacon is a light".to_string(),
+            })
+            .map_err(|e| format!("teach beacon word: {e}"))?;
+    }
+    let beacon_word_cid = handle
+        .resolve_concept_ref("beacon")
+        .map_err(|e| format!("resolve beacon after teach: {e}"))?
+        .ok_or_else(|| "failed resolving 'beacon' word concept".to_string())?;
+    let _ = handle.bind_translation(
+        en.clone(),
+        "beacon".to_string(),
+        pt.clone(),
+        "farol".to_string(),
+        Some(PartOfSpeech::Noun),
+    );
+    let _ = handle.teach_identity(beacon_cid_visual, beacon_word_cid);
+    let unify_sleep = handle
+        .trigger_sleep(4)
+        .map_err(|e| format!("unification sleep: {e}"))?;
+    vision_adapter = handle
+        .query_host_adapter_cache(ModalityId::vision())
+        .unwrap_or(None);
+
+    let mut unified_label = String::new();
+    for act in &unify_sleep.telemetry.actions {
+        if let CognitiveAction::UnifyConcepts {
+            keep,
+            absorbed,
+            keep_label,
+            modalities_merged,
+            ..
+        } = act
+        {
+            println!(
+                "  Sleep UnifyConcepts: {absorbed} -> {keep} ('{keep_label}', modalities={modalities_merged:?})"
+            );
+            unified_label = keep_label.clone();
+        }
+    }
+
+    let qa_t = handle
+        .step_and_wait(SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "what did you see?".to_string(),
+        })
+        .map_err(|e| format!("episodic Q&A: {e}"))?;
+    let qa_ans = extract_response(&qa_t.telemetry);
+    println!("  Episodic Q&A [en] \"what did you see?\" -> {qa_ans}");
+    if !qa_ans.to_lowercase().contains("beacon") {
+        let _ = runtime.shutdown();
+        return Err(format!(
+            "expected episodic Q&A to reference unified 'beacon', got: {qa_ans}"
+        ));
+    }
+
+    let (goal_cid, goal_lbl, goal_proto) = handle
+        .query_concept_embedding(beacon_word_cid, Some(ModalityId::vision()))
+        .map_err(|e| format!("query goal embedding: {e}"))?
+        .ok_or_else(|| "missing visual prototype for unified beacon".to_string())?;
+    if unified_label.is_empty() {
+        unified_label = goal_lbl.clone();
+    }
+    controller.set_goal(goal_cid, unified_label.clone(), goal_proto);
+
+    // Place agent across the arena facing AWAY from Amber Beacon (near Crimson Hazard).
+    world.reset_pose(4.8, 6.2, std::f32::consts::PI);
+    controller.reset_episode_state();
+    let initial_dist = world
+        .distance_to_object(1)
+        .ok_or_else(|| "missing object 1".to_string())?;
+    let mut final_dist = initial_dist;
+    let mut hit_hazard = false;
+    let mut nav_steps = 0usize;
+
+    for step in 0..55usize {
+        nav_steps = step + 1;
+        let obs = world
+            .build_sensory_input(dim)
+            .map_err(|e| format!("nav obs error: {e}"))?;
+        let thought = handle
+            .step_and_wait(obs.sensory_input)
+            .map_err(|e| format!("nav runtime step: {e}"))?;
+        let decision = controller
+            .decide(
+                &thought,
+                &obs.rgb_frame,
+                &obs.sensor_channels,
+                obs.valence,
+                vision_adapter.as_ref(),
+            )
+            .map_err(|e| format!("nav decide error: {e}"))?;
+        let outcome = world.apply_motor_command(&decision.command);
+        if outcome.bumped_object == Some(4) {
+            hit_hazard = true;
+        }
+        final_dist = world
+            .distance_to_object(1)
+            .ok_or_else(|| "missing obj 1".to_string())?;
+        if step < 3 || (step + 1) % 10 == 0 || final_dist < 1.35 {
+            println!(
+                "  [Nav {:02}] pose=({:.2},{:.2}) prim={} G={:.2} dist_to_beacon={final_dist:.2}m",
+                step + 1,
+                world.agent().x,
+                world.agent().y,
+                decision.chosen_primitive.label(),
+                decision.chosen_g
+            );
+        }
+        if final_dist < 1.35 || outcome.bumped_object == Some(1) {
+            break;
+        }
+    }
+    println!(
+        "  Goal navigation complete: steps={nav_steps}, initial_dist={initial_dist:.2}m -> final_dist={final_dist:.2}m, avoided_hazard={}",
+        !hit_hazard
+    );
+    if final_dist >= 1.35 || hit_hazard {
+        let _ = runtime.shutdown();
+        return Err(format!(
+            "goal navigation failed: final_dist={final_dist:.2}m (expected < 1.35m), hit_hazard={hit_hazard}"
+        ));
+    }
+
+    println!("\n=== Act 5: Real UDP/JSON Hardware Bridge Loopback & CBOR v4 Persistence ===");
+    let probe = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("udp probe bind: {e}"))?;
+    let sim_port = probe.local_addr().map_err(|e| format!("local addr: {e}"))?.port();
+    drop(probe);
+    let brain_bridge = UdpSensorMotorBridge::bind("127.0.0.1:0", &format!("127.0.0.1:{sim_port}"))
+        .map_err(|e| format!("brain bridge bind: {e}"))?;
+    let brain_addr = brain_bridge
+        .local_addr()
+        .map_err(|e| format!("brain addr: {e}"))?;
+    let sim_bridge =
+        UdpSensorMotorBridge::bind(&format!("127.0.0.1:{sim_port}"), &brain_addr.to_string())
+            .map_err(|e| format!("sim bridge bind: {e}"))?;
+
+    let pre_udp_pose = (world.agent().x, world.agent().y, world.agent().heading_rad);
+    for seq in 1..=3u64 {
+        let obs = world
+            .build_sensory_input(dim)
+            .map_err(|e| format!("udp sim obs: {e}"))?;
+        let tx_pkt = sensor_packet_from_observation(seq, &obs, true);
+        sim_bridge
+            .send_sensor_packet(&tx_pkt)
+            .map_err(|e| format!("udp send sensor: {e}"))?;
+
+        let rx_pkt = brain_bridge
+            .try_recv_sensor_packet()
+            .map_err(|e| format!("udp recv sensor: {e}"))?
+            .ok_or_else(|| "missing UDP sensor packet on loopback".to_string())?;
+        let inp = encode_sensor_packet(&rx_pkt, dim)
+            .map_err(|e| format!("encode UDP packet: {e}"))?;
+        let thought = handle
+            .step_and_wait(inp)
+            .map_err(|e| format!("udp brain step: {e}"))?;
+        let rgb = rgb_frame_from_packet(&rx_pkt, &obs.rgb_frame)
+            .map_err(|e| format!("udp rgb decode: {e}"))?;
+        let decision = controller
+            .decide(
+                &thought,
+                &rgb,
+                &rx_pkt.sensor_channels,
+                rx_pkt.valence,
+                vision_adapter.as_ref(),
+            )
+            .map_err(|e| format!("udp decide: {e}"))?;
+        let motor_pkt: HardwareMotorPacket = motor_packet_from_decision(&decision);
+        brain_bridge
+            .send_motor_packet(&motor_pkt)
+            .map_err(|e| format!("udp send motor: {e}"))?;
+
+        let rx_motor = sim_bridge
+            .try_recv_motor_packet()
+            .map_err(|e| format!("udp recv motor: {e}"))?
+            .ok_or_else(|| "missing UDP motor packet on loopback".to_string())?;
+        let cmd = MotorCommand {
+            epoch: rx_motor.epoch,
+            kind: rx_motor.kind,
+            target_concept: rx_motor.target_concept,
+            target_label: rx_motor.target_label,
+            axes: rx_motor.axes,
+            intensity: rx_motor.intensity,
+            reason: rx_motor.reason,
+        };
+        let _ = world.apply_motor_command(&cmd);
+    }
+    let post_udp_pose = (world.agent().x, world.agent().y, world.agent().heading_rad);
+    println!(
+        "  UDP loopback 3 ticks: pose ({:.2},{:.2},{:.2}) -> ({:.2},{:.2},{:.2})",
+        pre_udp_pose.0,
+        pre_udp_pose.1,
+        pre_udp_pose.2,
+        post_udp_pose.0,
+        post_udp_pose.1,
+        post_udp_pose.2
+    );
+
+    let pid = std::process::id();
+    let sess_dir = std::env::temp_dir().join(format!("noema_body_demo_{pid}"));
+    let _ = fs::remove_dir_all(&sess_dir);
+    let t_save = Instant::now();
+    handle
+        .save_session(sess_dir.clone())
+        .map_err(|e| format!("body-demo save session: {e}"))?;
+    let save_ms = t_save.elapsed().as_secs_f64() * 1000.0;
+    let t_reload = Instant::now();
+    let (re_mem, _) = load_live_session(&sess_dir)
+        .map_err(|e| format!("body-demo reload session: {e}"))?
+        .ok_or_else(|| "missing saved session".to_string())?;
+    let reload_ms = t_reload.elapsed().as_secs_f64() * 1000.0;
+    let re_beacon = re_mem.label_for(goal_cid, &en);
+    let _ = runtime.shutdown();
+    let _ = fs::remove_dir_all(&sess_dir);
+    println!(
+        "  CBOR v4 saved {} concepts in {save_ms:.1} ms | reloaded in {reload_ms:.1} ms | beacon='{re_beacon}'",
+        re_mem.concept_count()
+    );
+    Ok(())
+}
+
+fn run_body_bridge(args: &[String]) -> Result<(), String> {
+    let bind_addr = parse_string_flag(args, "--bind")?.unwrap_or_else(|| "127.0.0.1:9450".to_string());
+    let remote_addr =
+        parse_string_flag(args, "--remote")?.unwrap_or_else(|| "127.0.0.1:9451".to_string());
+    let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
+    let tick_hz = parse_f32_flag(args, "--hz", 10.0)?.clamp(0.5, 60.0);
+    let max_ticks = parse_usize_flag(args, "--max-ticks", 0)?;
+
+    let (engine, adapter_desc, cache_hit, boot_s) = build_embodied_engine(max_concepts)?;
+    print_hardware_report(&adapter_desc);
+    let dim = engine.workspace_config().dim;
+    let concepts = engine.memory().concept_count();
+    let bridge = UdpSensorMotorBridge::bind(&bind_addr, &remote_addr)
+        .map_err(|e| format!("UDP bridge init error: {e}"))?;
+    let bound = bridge
+        .local_addr()
+        .map_err(|e| format!("UDP local addr error: {e}"))?;
+    println!(
+        "noema body-bridge listening on {bound} -> remote {remote_addr} | concepts={concepts} (cache_hit={cache_hit}, {boot_s:.2}s) | tick_hz={tick_hz:.1}"
+    );
+
+    let runtime = CognitiveRuntime::spawn(
+        engine,
+        RuntimeConfig {
+            tick_hz,
+            start_paused: true,
+            max_batch_frames: 8,
+        },
+        Vec::new(),
+    )
+    .map_err(|e| format!("runtime spawn failed: {e}"))?;
+    let handle = runtime.handle();
+    let mut controller = ActiveInferenceMotorController::new(dim);
+    let fallback_rgb = RgbImageFrame::new(32, 24, vec![48u8; 32 * 24 * 3])
+        .map_err(|e| format!("fallback rgb failed: {e}"))?;
+    let mut vision_adapter: Option<HostAdapterCache> = handle
+        .query_host_adapter_cache(ModalityId::vision())
+        .unwrap_or(None);
+
+    let tick_period = Duration::from_secs_f32((1.0 / tick_hz).clamp(0.01, 2.0));
+    let mut tick = 0usize;
+
+    loop {
+        if max_ticks > 0 && tick >= max_ticks {
+            break;
+        }
+        tick += 1;
+
+        // Drain to most recent sensor packet if multiple queued during the interval.
+        let mut latest_pkt = None;
+        while let Some(pkt) = bridge
+            .try_recv_sensor_packet()
+            .map_err(|e| format!("UDP poll failed: {e}"))?
+        {
+            latest_pkt = Some(pkt);
+        }
+
+        if let Some(pkt) = latest_pkt {
+            let inp =
+                encode_sensor_packet(&pkt, dim).map_err(|e| format!("packet encode failed: {e}"))?;
+            let thought = handle
+                .step_and_wait(inp)
+                .map_err(|e| format!("engine step failed: {e}"))?;
+            let rgb = rgb_frame_from_packet(&pkt, &fallback_rgb)
+                .map_err(|e| format!("packet rgb failed: {e}"))?;
+            let decision: MotorDecision = controller
+                .decide(
+                    &thought,
+                    &rgb,
+                    &pkt.sensor_channels,
+                    pkt.valence,
+                    vision_adapter.as_ref(),
+                )
+                .map_err(|e| format!("motor decide failed: {e}"))?;
+            let out = motor_packet_from_decision(&decision);
+            bridge
+                .send_motor_packet(&out)
+                .map_err(|e| format!("UDP motor send failed: {e}"))?;
+            println!(
+                "[Bridge tick={tick}] sensor seq={} -> epoch={} motor={} axes={:.2?} G={:.2}",
+                pkt.seq, thought.epoch, out.kind, out.axes, out.expected_free_energy
+            );
+        } else {
+            let thought = handle
+                .step_and_wait(SensoryInput::Idle)
+                .map_err(|e| format!("idle step failed: {e}"))?;
+            if thought
+                .telemetry
+                .actions
+                .iter()
+                .any(|a| matches!(a, CognitiveAction::ConsolidatePerceptualAdapter { .. }))
+            {
+                vision_adapter = handle
+                    .query_host_adapter_cache(ModalityId::vision())
+                    .unwrap_or(None);
+            }
+        }
+
+        std::thread::sleep(tick_period);
+    }
+
+    let _ = runtime.shutdown();
     Ok(())
 }
 

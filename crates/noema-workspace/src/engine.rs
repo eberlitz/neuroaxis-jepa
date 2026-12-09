@@ -55,6 +55,7 @@ pub struct CognitiveEngine {
     cached_prev_pred: Vec<f32>,
     cached_context_state: Vec<f32>,
     cached_prev_sensory: Vec<f32>,
+    cached_slots_flat: Vec<f32>,
     last_slot_energies: Vec<f32>,
     config: WorkspaceConfig,
     slots: Tensor<2>,
@@ -107,6 +108,7 @@ impl CognitiveEngine {
             cached_prev_pred: vec![0.0; config.dim],
             cached_context_state: vec![0.0; config.dim],
             cached_prev_sensory: vec![0.0; config.dim],
+            cached_slots_flat: vec![0.0; num_slots.max(1) * config.dim],
             last_slot_energies: vec![0.0; num_slots],
             config,
             slots,
@@ -1161,11 +1163,20 @@ impl CognitiveEngine {
             );
         }
 
-        let is_novel_step =
-            !is_idle && (direct_top_strength < 0.60 || unknown_ratio > 0.0 || has_provisional_or_emergent);
+        let is_novel_step = !is_idle
+            && (direct_top_strength < 0.60
+                || unknown_ratio > 0.0
+                || has_provisional_or_emergent
+                || direct_active.iter().any(|&(cid, _)| {
+                    self.memory
+                        .concept(cid)
+                        .map(|c| c.nameless)
+                        .unwrap_or(false)
+                }));
+        let slots_before = std::mem::take(&mut self.cached_slots_flat);
         self.slots = next_slots;
         self.rim_states = next_rim_states;
-        self.plasticity.observe_step(
+        self.plasticity.observe_step_with_slots(
             &sensory_vec,
             &memory_vec,
             &next_summary,
@@ -1176,7 +1187,12 @@ impl CognitiveEngine {
             is_novel_step,
             prediction_surprise,
             self.epoch,
+            Some(&slots_before),
         );
+        self.cached_slots_flat = combined_vals
+            .get(..slots_len)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| vec![0.0; slots_len]);
         self.cached_workspace_summary = next_summary;
         self.cached_prev_pred = next_pred_vec;
         self.cached_context_state = next_context_vec;

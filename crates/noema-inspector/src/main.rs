@@ -22,12 +22,13 @@ use noema_core::{
 use noema_grounding::{DEFAULT_INTERACTIVE_CONCEPTS, load_or_hydrate_cached_memory};
 use noema_memory::seed_english_lexicon;
 use noema_workspace::{
-    ActiveInferencePolicy, AudioInputPipeline, AudioSpectrogramPipeline, CognitiveEngine,
-    CognitiveRuntime, HostSpeechDecoderCache, InputPipeline, LanguageOutputPipeline,
-    MotorActuatorOutputPipeline, PolicyConfig, RimConfig, RimSpecialistBank, RuntimeConfig,
-    RuntimeHandle, SensorInputPipeline, SensorTelemetryPipeline, SyntacticFrameLearner,
-    VisionFileOrFramePipeline, WorkspaceConfig, WorkspaceModel, load_live_session,
-    load_session_neural_state_into_engine,
+    ActiveInferenceMotorController, ActiveInferencePolicy, AudioInputPipeline,
+    AudioSpectrogramPipeline, CognitiveEngine, CognitiveRuntime, HostSpeechDecoderCache,
+    InputPipeline, LanguageOutputPipeline, MotorActuatorOutputPipeline, MotorDecision,
+    PolicyConfig, RgbImageFrame, RimConfig, RimSpecialistBank, RuntimeConfig, RuntimeHandle,
+    SensorInputPipeline, SensorTelemetryPipeline, SimWorld2D, SyntacticFrameLearner,
+    VisionFileOrFramePipeline, WorkspaceConfig, WorkspaceModel, extract_vision_descriptor_96,
+    load_live_session, load_session_neural_state_into_engine, project_perceptual_base,
 };
 
 const HISTORY_CAPACITY: usize = 80;
@@ -41,12 +42,31 @@ struct EpochLogEntry {
     actions_note: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CenterView {
+    EegGraph,
+    EmbodiedBody,
+}
+
 struct InspectorApp {
     _runtime: CognitiveRuntime,
     handle: RuntimeHandle,
     eeg_rx: mpsc::Receiver<EegPacket>,
     speech_rx: mpsc::Receiver<SpeechOutput>,
     motor_rx: mpsc::Receiver<MotorCommand>,
+    center_view: CenterView,
+    sim_world: SimWorld2D,
+    motor_controller: ActiveInferenceMotorController,
+    body_running: bool,
+    last_body_tick: std::time::Instant,
+    body_last_rgb: Option<RgbImageFrame>,
+    body_camera_texture: Option<egui::TextureHandle>,
+    body_last_decision: Option<MotorDecision>,
+    body_last_surprise: f32,
+    body_last_valence: f32,
+    body_last_collided: bool,
+    body_goal_name: String,
+    body_tick_count: u64,
     latest_eeg: Option<EegPacket>,
     speech_log: VecDeque<SpeechOutput>,
     motor_log: VecDeque<MotorCommand>,
@@ -138,6 +158,19 @@ impl InspectorApp {
             tick_hz,
             last_step_ms: 0.0,
             status_banner: initial_banner,
+            center_view: CenterView::EegGraph,
+            sim_world: SimWorld2D::default_arena(),
+            motor_controller: ActiveInferenceMotorController::new(DEFAULT_CONCEPT_DIM),
+            body_running: false,
+            last_body_tick: std::time::Instant::now(),
+            body_last_rgb: None,
+            body_camera_texture: None,
+            body_last_decision: None,
+            body_last_surprise: 0.0,
+            body_last_valence: 0.0,
+            body_last_collided: false,
+            body_goal_name: "Explore (curious)".to_string(),
+            body_tick_count: 0,
             dirty: false,
         })
     }
@@ -812,10 +845,394 @@ fn draw_hebbian_graph(ui: &mut egui::Ui, packet: Option<&EegPacket>) {
     }
 }
 
+impl InspectorApp {
+    fn step_embodied_tick(&mut self) -> Result<(), String> {
+        let obs = self
+            .sim_world
+            .build_sensory_input(DEFAULT_CONCEPT_DIM)
+            .map_err(|e| format!("failed building embodied observation: {e}"))?;
+        let thought = self
+            .handle
+            .step_and_wait(obs.sensory_input)
+            .map_err(|e| format!("failed stepping embodied runtime: {e}"))?;
+        let adapter = self
+            .handle
+            .query_host_adapter_cache(ModalityId::vision())
+            .ok()
+            .flatten();
+        let decision = self
+            .motor_controller
+            .decide(
+                &thought,
+                &obs.rgb_frame,
+                &obs.sensor_channels,
+                self.body_last_valence,
+                adapter.as_ref(),
+            )
+            .map_err(|e| format!("failed computing embodied G(pi) decision: {e}"))?;
+        let outcome = self.sim_world.apply_motor_command(&decision.command);
+        self.body_last_rgb = Some(obs.rgb_frame);
+        self.body_last_surprise = thought.telemetry.prediction_surprise;
+        self.body_last_valence = outcome.valence;
+        self.body_last_collided = outcome.bumped_wall || outcome.bumped_object.is_some();
+        self.body_last_decision = Some(decision);
+        self.body_tick_count = self.body_tick_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn set_body_goal_object(&mut self, obj_id: Option<u32>) -> Result<(), String> {
+        let Some(target_id) = obj_id else {
+            self.motor_controller.clear_goal();
+            self.body_goal_name = "Explore (curious)".to_string();
+            return Ok(());
+        };
+        let obj = self
+            .sim_world
+            .objects()
+            .iter()
+            .find(|o| o.id == target_id)
+            .cloned()
+            .ok_or_else(|| format!("unknown arena object id {target_id}"))?;
+
+        let mut peek = self.sim_world.clone();
+        let dx = 6.0 - obj.x;
+        let dy = 6.0 - obj.y;
+        let len = (dx * dx + dy * dy).sqrt().max(1e-4);
+        let px = obj.x + 1.85 * dx / len;
+        let py = obj.y + 1.85 * dy / len;
+        let heading = (obj.y - py).atan2(obj.x - px);
+        peek.reset_pose(px, py, heading);
+
+        let rgb = peek
+            .render_egocentric_rgb()
+            .map_err(|e| format!("goal closeup render failed: {e}"))?;
+        let frame = VisionFileOrFramePipeline::new()
+            .encode_rgb_frame(&rgb, DEFAULT_CONCEPT_DIM)
+            .map_err(|e| format!("goal closeup frame failed: {e}"))?;
+        let thought = self
+            .handle
+            .step_and_wait(SensoryInput::PerceptualFrame(frame))
+            .map_err(|e| format!("goal closeup cognitive step failed: {e}"))?;
+        let (cid, lbl, _) = thought
+            .telemetry
+            .active_concepts
+            .iter()
+            .find(|(_, l, w)| l.contains("vision:") && *w >= 0.55)
+            .or_else(|| thought.telemetry.active_concepts.first())
+            .cloned()
+            .ok_or_else(|| "no active concept returned for goal closeup".to_string())?;
+
+        let desc = extract_vision_descriptor_96(&rgb);
+        let goal_z = match self
+            .handle
+            .query_host_adapter_cache(ModalityId::vision())
+            .ok()
+            .flatten()
+        {
+            Some(adapter) => adapter
+                .project_single_fast(&desc)
+                .map_err(|e| format!("goal adapter projection failed: {e}"))?,
+            None => project_perceptual_base(&ModalityId::vision(), &desc, DEFAULT_CONCEPT_DIM)
+                .map_err(|e| format!("goal perceptual base failed: {e}"))?,
+        };
+
+        self.motor_controller.set_goal(cid, lbl.clone(), goal_z);
+        self.body_goal_name = format!("{} ({lbl})", obj.ui_label);
+        Ok(())
+    }
+
+    fn reset_body_world(&mut self) {
+        self.body_running = false;
+        self.sim_world = SimWorld2D::default_arena();
+        self.motor_controller.reset_episode_state();
+        self.body_last_rgb = None;
+        self.body_last_decision = None;
+        self.body_last_surprise = 0.0;
+        self.body_last_valence = 0.0;
+        self.body_last_collided = false;
+        self.body_tick_count = 0;
+        self.status_banner = "2D embodied world reset to center pose.".to_string();
+    }
+
+    fn motor_goal_matches(&self, prefix: &str) -> bool {
+        self.motor_controller.goal().is_some() && self.body_goal_name.starts_with(prefix)
+    }
+
+    fn draw_embodied_body_tab(&mut self, ui: &mut egui::Ui) {
+        let mut clicked_goal: Option<Option<u32>> = None;
+
+        ui.horizontal_wrapped(|ui| {
+            let toggle_lbl = if self.body_running {
+                "Pause Auto-Steer"
+            } else {
+                "Play Auto-Steer"
+            };
+            if ui.button(toggle_lbl).clicked() {
+                self.body_running = !self.body_running;
+                self.last_body_tick = std::time::Instant::now();
+            }
+            if ui.button("Single Step").clicked() {
+                if let Err(err) = self.step_embodied_tick() {
+                    self.status_banner = err;
+                }
+            }
+            if ui.button("Sleep Replay (8x)").clicked() {
+                self.motor_controller.consolidate_sleep(8);
+                self.step_sleep();
+                self.status_banner =
+                    "Consolidated forward model replay + workspace sleep.".to_string();
+            }
+            if ui.button("Reset World").clicked() {
+                self.reset_body_world();
+            }
+            ui.separator();
+            ui.label("Goal:");
+            if ui
+                .selectable_label(self.motor_controller.goal().is_none(), "Explore")
+                .clicked()
+            {
+                clicked_goal = Some(None);
+            }
+            for obj in self.sim_world.objects() {
+                let active_lbl = format!("{} (", obj.ui_label);
+                let selected = self.motor_goal_matches(&active_lbl);
+                if ui.selectable_label(selected, &obj.ui_label).clicked() {
+                    clicked_goal = Some(Some(obj.id));
+                }
+            }
+        });
+
+        let agent = self.sim_world.agent();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!(
+                "Tick: {} | Pose: ({:.2}m, {:.2}m, {:.0} deg) | JEPA surprise: {:.3} | Valence: {:+.2} | Active goal: {}",
+                self.body_tick_count,
+                agent.x,
+                agent.y,
+                agent.heading_rad.to_degrees(),
+                self.body_last_surprise,
+                self.body_last_valence,
+                self.body_goal_name
+            ));
+        });
+        ui.separator();
+
+        ui.columns(2, |cols| {
+            // Left column: 12x12 interactive arena painter.
+            let left = &mut cols[0];
+            left.heading("Interactive 12x12 Arena (click object to set goal)");
+            let side = left.available_width().clamp(260.0, 440.0);
+            let (rect, response) =
+                left.allocate_exact_size(egui::vec2(side, side), egui::Sense::click());
+            let painter = left.painter_at(rect);
+            painter.rect_filled(rect, 6.0, egui::Color32::from_rgb(20, 24, 34));
+            painter.rect_stroke(
+                rect,
+                6.0,
+                egui::Stroke::new(2.0, egui::Color32::from_rgb(80, 96, 130)),
+                egui::StrokeKind::Inside,
+            );
+
+            let cfg = self.sim_world.config();
+            let to_screen = |wx: f32, wy: f32| -> egui::Pos2 {
+                let nx = (wx / cfg.width.max(1e-3)).clamp(0.0, 1.0);
+                let ny = 1.0 - (wy / cfg.height.max(1e-3)).clamp(0.0, 1.0);
+                egui::pos2(rect.left() + nx * rect.width(), rect.top() + ny * rect.height())
+            };
+
+            // Subtle 2m grid.
+            for g in 1..6 {
+                let wm = (g as f32) * 2.0;
+                let gx = to_screen(wm, 0.0).x;
+                let gy = to_screen(0.0, wm).y;
+                let grid_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(32, 38, 52));
+                painter.line_segment(
+                    [egui::pos2(gx, rect.top()), egui::pos2(gx, rect.bottom())],
+                    grid_stroke,
+                );
+                painter.line_segment(
+                    [egui::pos2(rect.left(), gy), egui::pos2(rect.right(), gy)],
+                    grid_stroke,
+                );
+            }
+
+            // Agent breadcrumb trail.
+            let trail: Vec<egui::Pos2> = self
+                .sim_world
+                .trail()
+                .iter()
+                .map(|&(x, y)| to_screen(x, y))
+                .collect();
+            if trail.len() >= 2 {
+                painter.add(egui::Shape::line(
+                    trail,
+                    egui::Stroke::new(
+                        1.6,
+                        egui::Color32::from_rgba_unmultiplied(110, 185, 255, 130),
+                    ),
+                ));
+            }
+
+            // 8 lidar rays.
+            for ((ax, ay), (bx, by), prox) in self.sim_world.lidar_endpoints() {
+                let p0 = to_screen(ax, ay);
+                let p1 = to_screen(bx, by);
+                let ray_color = if prox > 0.72 {
+                    egui::Color32::from_rgba_unmultiplied(245, 95, 90, 185)
+                } else if prox > 0.42 {
+                    egui::Color32::from_rgba_unmultiplied(240, 190, 75, 140)
+                } else {
+                    egui::Color32::from_rgba_unmultiplied(80, 195, 175, 95)
+                };
+                painter.line_segment([p0, p1], egui::Stroke::new(1.2, ray_color));
+            }
+
+            // 90-degree camera FOV cone outline.
+            let agent = self.sim_world.agent();
+            let fov_half = cfg.fov_rad * 0.5;
+            let cone_len = 2.6f32;
+            let a_pos = to_screen(agent.x, agent.y);
+            let l_pos = to_screen(
+                agent.x + cone_len * (agent.heading_rad + fov_half).cos(),
+                agent.y + cone_len * (agent.heading_rad + fov_half).sin(),
+            );
+            let r_pos = to_screen(
+                agent.x + cone_len * (agent.heading_rad - fov_half).cos(),
+                agent.y + cone_len * (agent.heading_rad - fov_half).sin(),
+            );
+            let fov_stroke =
+                egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 240, 160, 110));
+            painter.line_segment([a_pos, l_pos], fov_stroke);
+            painter.line_segment([a_pos, r_pos], fov_stroke);
+
+            // Arena objects + click hit testing.
+            let scale_px = rect.width() / cfg.width.max(1e-3);
+            let click_pos = response
+                .clicked()
+                .then(|| response.interact_pointer_pos())
+                .flatten();
+            for obj in self.sim_world.objects() {
+                let center = to_screen(obj.x, obj.y);
+                let rad_px = (obj.radius * scale_px).max(8.0);
+                if let Some(cp) = click_pos {
+                    if cp.distance(center) <= (rad_px + 10.0) {
+                        clicked_goal = Some(Some(obj.id));
+                    }
+                }
+                let fill = egui::Color32::from_rgb(obj.rgb[0], obj.rgb[1], obj.rgb[2]);
+                painter.circle_filled(center, rad_px, fill);
+                let active_prefix = format!("{} (", obj.ui_label);
+                if self.motor_goal_matches(&active_prefix) {
+                    painter.circle_stroke(
+                        center,
+                        rad_px + 4.0,
+                        egui::Stroke::new(2.5, egui::Color32::WHITE),
+                    );
+                }
+                painter.text(
+                    egui::pos2(center.x, center.y - rad_px - 10.0),
+                    egui::Align2::CENTER_BOTTOM,
+                    &obj.ui_label,
+                    egui::FontId::proportional(11.0),
+                    egui::Color32::from_rgb(225, 232, 244),
+                );
+            }
+
+            // Agent circle + heading arrow + bumper flash.
+            let agent_rad_px = (cfg.agent_radius * scale_px).max(7.0);
+            let agent_fill = if self.body_last_collided {
+                egui::Color32::from_rgb(235, 95, 85)
+            } else {
+                egui::Color32::from_rgb(100, 195, 255)
+            };
+            painter.circle_filled(a_pos, agent_rad_px, agent_fill);
+            painter.circle_stroke(
+                a_pos,
+                agent_rad_px,
+                egui::Stroke::new(2.0, egui::Color32::WHITE),
+            );
+            let nose = to_screen(
+                agent.x + 0.85 * agent.heading_rad.cos(),
+                agent.y + 0.85 * agent.heading_rad.sin(),
+            );
+            painter.line_segment(
+                [a_pos, nose],
+                egui::Stroke::new(2.6, egui::Color32::from_rgb(255, 230, 120)),
+            );
+
+            // Right column: Egocentric camera view + G(pi) free-energy breakdown.
+            let right = &mut cols[1];
+            right.heading("Egocentric Camera (64x48 @ 3x)");
+            if let Some(ref rgb) = self.body_last_rgb {
+                let img = egui::ColorImage::from_rgb(
+                    [rgb.width as usize, rgb.height as usize],
+                    &rgb.rgb,
+                );
+                let tex = self.body_camera_texture.get_or_insert_with(|| {
+                    right.ctx().load_texture(
+                        "embodied_camera_preview",
+                        img.clone(),
+                        egui::TextureOptions::NEAREST,
+                    )
+                });
+                tex.set(img, egui::TextureOptions::NEAREST);
+                right.image(egui::load::SizedTexture::new(
+                    tex.id(),
+                    egui::vec2(192.0, 144.0),
+                ));
+            } else {
+                right.label("Click 'Play Auto-Steer' or 'Single Step' to render camera input.");
+            }
+
+            right.add_space(8.0);
+            right.heading("Active Inference Expected Free Energy G(pi)");
+            if let Some(ref dec) = self.body_last_decision {
+                right.label(format!(
+                    "Selected: {} (G={:+.2}) | axes=[v:{:+.2}, yaw:{:+.2}, gaze:{:+.2}]",
+                    dec.chosen_primitive.label(),
+                    dec.chosen_g,
+                    dec.command.axes[0],
+                    dec.command.axes[1],
+                    dec.command.axes[2],
+                ));
+                right.add_space(4.0);
+                for (prim, g_val) in dec.candidate_g {
+                    let is_chosen = prim == dec.chosen_primitive;
+                    let norm = ((-g_val + 1.0) / 5.0).clamp(0.05, 1.0);
+                    right.horizontal(|ui| {
+                        let tag = if is_chosen { ">" } else { " " };
+                        ui.label(format!("{tag} {:<13} G={:+.2}", prim.label(), g_val));
+                        let bar = egui::ProgressBar::new(norm).desired_width(130.0);
+                        ui.add(bar);
+                    });
+                }
+            } else {
+                right.label("No motor decision recorded yet.");
+            }
+        });
+
+        if let Some(goal_choice) = clicked_goal {
+            if let Err(err) = self.set_body_goal_object(goal_choice) {
+                self.status_banner = format!("Goal update failed: {err}");
+            }
+        }
+    }
+}
+
 impl eframe::App for InspectorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_outputs();
         if self.stream_running {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
+        if self.body_running {
+            if self.last_body_tick.elapsed() >= Duration::from_millis(100) {
+                self.last_body_tick = std::time::Instant::now();
+                if let Err(err) = self.step_embodied_tick() {
+                    self.body_running = false;
+                    self.status_banner = format!("Body tick stopped: {err}");
+                }
+            }
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
 
@@ -1259,8 +1676,26 @@ impl eframe::App for InspectorApp {
                     });
             });
 
-        // Center Hebbian graph canvas.
+        // Center live view: Hebbian Graph or Interactive 2D Embodied Body.
         egui::CentralPanel::default().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(
+                    &mut self.center_view,
+                    CenterView::EegGraph,
+                    "EEG Hebbian Graph",
+                );
+                ui.selectable_value(
+                    &mut self.center_view,
+                    CenterView::EmbodiedBody,
+                    "2D Embodied Body",
+                );
+            });
+            ui.separator();
+            match self.center_view {
+                CenterView::EmbodiedBody => {
+                    self.draw_embodied_body_tab(ui);
+                }
+                CenterView::EegGraph => {
             ui.horizontal_wrapped(|ui| {
                 ui.heading("Live Hebbian & Associative Graph");
                 ui.separator();
@@ -1280,6 +1715,8 @@ impl eframe::App for InspectorApp {
                 }
             });
             draw_hebbian_graph(ui, self.latest_eeg.as_ref());
+                }
+            }
         });
     }
 }
@@ -1642,6 +2079,27 @@ fn run_smoke_test(
     if cleanup_temp {
         let _ = std::fs::remove_dir_all(&session_dir);
     }
+    for _ in 0..3 {
+        app.step_embodied_tick()?;
+    }
+    if app.body_tick_count != 3
+        || app.body_last_decision.is_none()
+        || app.body_last_rgb.is_none()
+    {
+        return Err("embodied smoke tick verification failed".to_string());
+    }
+    app.set_body_goal_object(Some(1))?;
+    if app.motor_controller.goal().is_none() {
+        return Err("failed setting embodied goal in inspector smoke check".to_string());
+    }
+    app.step_embodied_tick()?;
+    app.set_body_goal_object(None)?;
+    let body_pose = app.sim_world.agent();
+    println!(
+        "Inspector embodied 2D body smoke check passed (ticks={}, pose=({:.2},{:.2})).",
+        app.body_tick_count, body_pose.x, body_pose.y
+    );
+
     println!(
         "Inspector session persistence verified ({} concepts, {} emergent categories reloaded in {reload_ms:.1} ms, runtime ticks={} mean={:.2}ms).",
         reloaded.0.concept_count(),

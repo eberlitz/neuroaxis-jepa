@@ -56,5 +56,7 @@ systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 ni
 systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo run --release -p noema-cli -- stream-demo
 systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo run --release -p noema-cli -- perceptual-demo
 systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo run --release -p noema-cli -- speech-demo
+systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo run --release -p noema-cli -- body-demo
+systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo run --release -p noema-cli -- body-bridge --bind 127.0.0.1:0 --remote 127.0.0.1:9459 --max-ticks 2 --concepts 4000
 systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo run --release -p noema-cli -- bench-vram --concepts 100000 --epochs 100
 ```

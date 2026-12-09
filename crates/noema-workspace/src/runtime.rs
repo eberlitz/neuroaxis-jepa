@@ -12,7 +12,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use noema_core::{
-    CognitiveAction, ConceptId, EegPacket, LanguageTag, PartOfSpeech, PolicyActionKind,
+    CognitiveAction, ConceptId, EegPacket, LanguageTag, ModalityId, PartOfSpeech, PolicyActionKind,
     RuntimeMemoryStats, SensoryFrame, SensoryInput, ThoughtState,
 };
 
@@ -21,6 +21,7 @@ use crate::model::WorkspaceError;
 use crate::output_pipeline::{
     ChannelOutputSubscriber, EegOutputSubscriber, OutputPipeline, OutputSubscriber,
 };
+use crate::perceptual_adapter::HostAdapterCache;
 use crate::session::{SessionPaths, save_live_session};
 
 /// Execution configuration for the autonomous background cognitive stream.
@@ -100,6 +101,15 @@ pub enum RuntimeCommand {
     QueryVisualPrototype {
         cid: ConceptId,
         reply: mpsc::Sender<Option<Vec<f32>>>,
+    },
+    QueryConceptEmbedding {
+        cid: ConceptId,
+        modality: Option<ModalityId>,
+        reply: mpsc::Sender<Option<(ConceptId, String, Vec<f32>)>>,
+    },
+    QueryHostAdapterCache {
+        modality: ModalityId,
+        reply: mpsc::Sender<Option<HostAdapterCache>>,
     },
     SaveSession {
         session_dir: PathBuf,
@@ -265,6 +275,32 @@ impl RuntimeHandle {
     pub fn query_visual_prototype(&self, cid: ConceptId) -> Result<Option<Vec<f32>>, WorkspaceError> {
         let (reply, rx) = mpsc::channel();
         self.send_cmd(RuntimeCommand::QueryVisualPrototype { cid, reply })?;
+        rx.recv().map_err(|_| stopped_err())
+    }
+
+    /// Retrieves canonical ID, preferred-language label, and `dim`-vector for `cid`
+    /// (preferring `modality` prototype when supplied and falling back to concept embedding).
+    pub fn query_concept_embedding(
+        &self,
+        cid: ConceptId,
+        modality: Option<ModalityId>,
+    ) -> Result<Option<(ConceptId, String, Vec<f32>)>, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::QueryConceptEmbedding {
+            cid,
+            modality,
+            reply,
+        })?;
+        rx.recv().map_err(|_| stopped_err())
+    }
+
+    /// Clones the host CPU mirror of the sleep-consolidated perceptual adapter for `modality`, if initialized.
+    pub fn query_host_adapter_cache(
+        &self,
+        modality: ModalityId,
+    ) -> Result<Option<HostAdapterCache>, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::QueryHostAdapterCache { modality, reply })?;
         rx.recv().map_err(|_| stopped_err())
     }
 
@@ -586,6 +622,30 @@ impl RuntimeWorkerState {
             RuntimeCommand::QueryVisualPrototype { cid, reply } => {
                 let proto = engine.memory().visual_prototype(cid).map(ToOwned::to_owned);
                 let _ = reply.send(proto);
+            }
+            RuntimeCommand::QueryConceptEmbedding {
+                cid,
+                modality,
+                reply,
+            } => {
+                let mem = engine.memory();
+                let canon = mem.canonical_id(cid);
+                let emb_opt = modality
+                    .as_ref()
+                    .and_then(|m| mem.modality_prototype(canon, m))
+                    .or_else(|| mem.concept_embedding(canon));
+                let res = emb_opt.map(|emb| {
+                    let lbl = mem.label_for(canon, engine.preferred_lang());
+                    (canon, lbl, emb.to_vec())
+                });
+                let _ = reply.send(res);
+            }
+            RuntimeCommand::QueryHostAdapterCache { modality, reply } => {
+                let cache = engine
+                    .perceptual_adapters()
+                    .get(&modality)
+                    .map(|m| m.cache.clone());
+                let _ = reply.send(cache);
             }
             RuntimeCommand::SaveSession { session_dir, reply } => {
                 let res = save_live_session(engine, &session_dir);

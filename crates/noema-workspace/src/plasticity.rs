@@ -152,6 +152,7 @@ struct LiveStepSnapshot {
     sensory_vec: Vec<f32>,
     memory_vec: Vec<f32>,
     context_target: Vec<f32>,
+    slots_before: Option<Vec<f32>>,
     is_active: bool,
     is_novel: bool,
     surprise: f32,
@@ -169,8 +170,8 @@ struct LivePolicyEntry {
 struct PerceptualSampleEntry {
     concept_id: ConceptId,
     raw_features: Vec<f32>,
-    _similarity: f32,
-    _was_induced: bool,
+    similarity: f32,
+    was_induced: bool,
     epoch: u64,
 }
 
@@ -190,7 +191,7 @@ pub struct SleepPlasticityEngine {
     wake_trajectory: VecDeque<LiveStepSnapshot>,
     running_scene_ctx: Vec<f32>,
     steps_since_window: usize,
-    pending_jepa_windows: VecDeque<(WorldEpisode, f32)>,
+    pending_jepa_windows: VecDeque<(WorldEpisode, Option<Vec<f32>>, f32)>,
     base_jepa_anchors: Vec<WorldEpisode>,
     promoted_jepa_anchors: VecDeque<WorldEpisode>,
     pending_policy_samples: VecDeque<LivePolicyEntry>,
@@ -300,8 +301,8 @@ impl SleepPlasticityEngine {
         q.push_back(PerceptualSampleEntry {
             concept_id,
             raw_features: norm_raw,
-            _similarity: similarity,
-            _was_induced: was_induced,
+            similarity,
+            was_induced,
             epoch,
         });
     }
@@ -378,6 +379,10 @@ impl SleepPlasticityEngine {
             let mut by_cid: HashMap<ConceptId, Vec<&PerceptualSampleEntry>> = HashMap::new();
             for s in &samples {
                 by_cid.entry(s.concept_id).or_default().push(s);
+            }
+            // Prevent single-class encoder collapse when all live samples share one ConceptId.
+            if by_cid.len() < 2 {
+                continue;
             }
             let mut target_by_cid: HashMap<ConceptId, Vec<f32>> = HashMap::new();
             for &cid in by_cid.keys() {
@@ -458,6 +463,13 @@ impl SleepPlasticityEngine {
                 .get(&modality)
                 .ok_or_else(|| WorkspaceError::InvalidConfig(format!("missing adapter '{modality}'")))?;
             let is_first_update = managed_ref.updates == 0;
+            let needs_adaptation = is_first_update
+                || samples
+                    .iter()
+                    .any(|s| s.was_induced || s.similarity < 0.72);
+            if !needs_adaptation {
+                continue;
+            }
             let teacher_mod = managed_ref
                 .module
                 .clone()
@@ -703,7 +715,39 @@ impl SleepPlasticityEngine {
         is_idle: bool,
         is_novel_step: bool,
         surprise: f32,
+        epoch: u64,
+    ) {
+        self.observe_step_with_slots(
+            sensory_vec,
+            memory_vec,
+            workspace_summary,
+            context_state,
+            policy_cues,
+            chosen_action,
+            is_idle,
+            is_novel_step,
+            surprise,
+            epoch,
+            None,
+        );
+    }
+
+    /// Records one completed wakefulness/idle cognitive tick alongside the optional flattened
+    /// workspace `slots_before` tensor (`[num_slots * dim]`) fed into `WorkspaceModel`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_step_with_slots(
+        &mut self,
+        sensory_vec: &[f32],
+        memory_vec: &[f32],
+        workspace_summary: &[f32],
+        context_state: &[f32],
+        policy_cues: PolicyCueFeatures,
+        chosen_action: PolicyActionKind,
+        is_idle: bool,
+        is_novel_step: bool,
+        surprise: f32,
         _epoch: u64,
+        slots_before: Option<&[f32]>,
     ) {
         if !self.config.enabled {
             return;
@@ -747,6 +791,7 @@ impl SleepPlasticityEngine {
             sensory_vec: sensory_norm,
             memory_vec: mem_norm,
             context_target: ctx_target,
+            slots_before: slots_before.map(ToOwned::to_owned),
             is_active,
             is_novel: is_active && is_novel_step,
             surprise: if surprise.is_finite() {
@@ -792,6 +837,7 @@ impl SleepPlasticityEngine {
                 if self.pending_jepa_windows.len() >= MAX_PENDING_JEPA_WINDOWS {
                     self.pending_jepa_windows.pop_front();
                 }
+                let init_slots = slice.first().and_then(|s| s.slots_before.clone());
                 self.pending_jepa_windows.push_back((
                     WorldEpisode {
                         sensory_vecs,
@@ -799,6 +845,7 @@ impl SleepPlasticityEngine {
                         context_targets,
                         next_active_mask,
                     },
+                    init_slots,
                     mean_surprise,
                 ));
                 self.steps_since_window = 0;
@@ -938,7 +985,7 @@ impl SleepPlasticityEngine {
             let mean_pending_surp = self
                 .pending_jepa_windows
                 .iter()
-                .map(|(_, s)| *s)
+                .map(|(_, _, s)| *s)
                 .sum::<f32>()
                 / (self.pending_jepa_windows.len().max(1) as f32);
             if mean_pending_surp >= self.config.min_jepa_surprise {
@@ -1003,13 +1050,14 @@ impl SleepPlasticityEngine {
                 build_hebbian_anchor_episodes(memory, self.config.anchor_jepa_count.max(4), win_len, d);
         }
 
-        let live_eps: Vec<WorldEpisode> = self
+        let live_items: Vec<(WorldEpisode, Option<Vec<f32>>)> = self
             .pending_jepa_windows
             .iter()
             .rev()
             .take(8)
-            .map(|(ep, _)| ep.clone())
+            .map(|(ep, init_s, _)| (ep.clone(), init_s.clone()))
             .collect();
+        let live_eps: Vec<WorldEpisode> = live_items.iter().map(|(ep, _)| ep.clone()).collect();
         let live_refs: Vec<&WorldEpisode> = live_eps.iter().collect();
         if live_refs.is_empty() {
             return Ok(None);
@@ -1107,13 +1155,25 @@ impl SleepPlasticityEngine {
             .init();
 
         let b_live = live_refs.len();
+        let mut init_slots_flat = Vec::with_capacity(b_live * k * d);
+        for (_, slot_opt) in &live_items {
+            if let Some(s) = slot_opt.as_ref().filter(|v| v.len() == k * d) {
+                init_slots_flat.extend_from_slice(s);
+            } else {
+                init_slots_flat.extend(std::iter::repeat_n(0.0f32, k * d));
+            }
+        }
+        let live_init_slots = Tensor::<3>::from_data(
+            burn::tensor::TensorData::new(init_slots_flat, [b_live, k, d]),
+            &train_device,
+        );
         let mut loss_before = 0.0f32;
         let mut loss_after = 0.0f32;
         let mut last_drift = 0.0f32;
         let n_steps = self.config.jepa_steps.max(1);
 
         for step_idx in 0..n_steps {
-            let live_slots = Tensor::<3>::zeros([b_live, k, d], &train_device);
+            let live_slots = live_init_slots.clone();
             let (live_total, live_pred, _, _, _, _, _) = unroll_bptt_chunk(
                 &cand,
                 &live_refs,
