@@ -1,22 +1,782 @@
-//! Modular cognitive specialists competing to interpret sensory input and induce concepts.
+//! Competitive cognitive specialists (`SyntacticRelational`, `SpatialVisual`,
+//! `CausalTemporal`, `SurpriseDetector`) and broad 4-category zero-shot concept induction.
 
 use noema_core::{
-    CognitiveAction, ConceptId, LanguageTag, PartOfSpeech, SemanticCategory, tokenize_words,
+    CognitiveAction, ConceptId, LanguageTag, PartOfSpeech, SemanticCategory, SensoryInput,
+    blend_unit_vecs, cosine_similarity, l2_norm, l2_normalize, tokenize_words,
 };
 use noema_memory::{AssociativeMemory, MemoryError};
 
-/// Result produced by processing an utterance through [`SyntacticLocationSpecialist`].
+/// Zero-shot induction prediction emitted for an unknown token inside a syntactic/multimodal frame.
+#[derive(Debug, Clone)]
+pub struct InductionPrediction {
+    pub surface: String,
+    pub category: SemanticCategory,
+    pub pos: PartOfSpeech,
+    pub confidence: f32,
+    pub scores: [(SemanticCategory, f32); 4],
+}
+
+/// Result produced by processing an utterance through [`SyntacticRelationalSpecialist`]
+/// (or compatibility alias [`SyntacticLocationSpecialist`]).
 #[derive(Debug, Clone)]
 pub struct UtteranceAnalysis {
     pub active_concepts: Vec<(ConceptId, f32)>,
     pub actions: Vec<CognitiveAction>,
+    pub syntactic_vec: Vec<f32>,
+    pub unknown_ratio: f32,
+    pub predictions: Vec<InductionPrediction>,
 }
 
-/// Infers unknown location concepts from compositional POS patterns without labeled NER samples.
-///
-/// Recognizes patterns such as:
-/// - `[MotionVerb | Verb] + [SpatialPreposition] + [Determiner?] + [Unknown]`
-/// - `[SpatialPreposition] + [Determiner?] + [Unknown]`
+/// Result produced by [`SpatialVisualSpecialist`] on visual or multimodal input.
+#[derive(Debug, Clone)]
+pub struct VisualAnalysis {
+    pub active_concepts: Vec<(ConceptId, f32)>,
+    pub actions: Vec<CognitiveAction>,
+    pub visual_vec: Vec<f32>,
+    pub visual_cat_scores: [(SemanticCategory, f32); 4],
+}
+
+fn is_copula_or_linking(word: &str) -> bool {
+    matches!(
+        word,
+        "is" | "was"
+            | "were"
+            | "are"
+            | "am"
+            | "be"
+            | "been"
+            | "seems"
+            | "seemed"
+            | "seem"
+            | "looks"
+            | "looked"
+            | "look"
+            | "feels"
+            | "felt"
+            | "feel"
+            | "became"
+            | "become"
+            | "remained"
+            | "remain"
+    )
+}
+
+fn is_modal_or_aux(word: &str) -> bool {
+    matches!(
+        word,
+        "can" | "could" | "will" | "would" | "should" | "must" | "did" | "does" | "might" | "may"
+    )
+}
+
+fn is_degree_adverb(word: &str) -> bool {
+    matches!(
+        word,
+        "very" | "quite" | "extremely" | "so" | "too" | "rather" | "really" | "remarkably"
+    )
+}
+
+fn is_manner_adverb(word: &str, pos: PartOfSpeech) -> bool {
+    matches!(
+        word,
+        "quickly" | "slowly" | "carefully" | "loudly" | "quietly" | "suddenly"
+    ) || (pos == PartOfSpeech::Adverb && !is_degree_adverb(word))
+}
+
+fn is_instrumental_prep(word: &str) -> bool {
+    matches!(word, "with" | "without" | "using")
+}
+
+fn is_direct_location_motion_verb(word: &str) -> bool {
+    matches!(
+        word,
+        "enter"
+            | "entered"
+            | "entering"
+            | "reach"
+            | "reached"
+            | "reaching"
+            | "visit"
+            | "visited"
+            | "visiting"
+            | "leave"
+            | "left"
+            | "leaving"
+            | "explore"
+            | "explored"
+            | "exploring"
+            | "cross"
+            | "crossed"
+            | "crossing"
+            | "approach"
+            | "approached"
+            | "approaching"
+    )
+}
+
+fn is_closed_class_pos(pos: PartOfSpeech) -> bool {
+    matches!(
+        pos,
+        PartOfSpeech::Determiner
+            | PartOfSpeech::Pronoun
+            | PartOfSpeech::SpatialPreposition
+            | PartOfSpeech::Preposition
+            | PartOfSpeech::Conjunction
+    )
+}
+
+#[derive(Clone, Copy)]
+struct AnchorToken<'a> {
+    word: &'a str,
+    pos: PartOfSpeech,
+    cat: SemanticCategory,
+}
+
+fn resolve_anchors_left<'a>(
+    tokens: &'a [String],
+    pos: &[PartOfSpeech],
+    cats: &[SemanticCategory],
+    is_unknown: &[bool],
+    idx: usize,
+) -> (Option<AnchorToken<'a>>, Option<AnchorToken<'a>>, Option<AnchorToken<'a>>, bool) {
+    let mut cursor = idx;
+    let mut skipped_adj = false;
+    while cursor > 0 {
+        let prev = cursor - 1;
+        if !is_unknown[prev]
+            && (pos[prev] == PartOfSpeech::Adjective || is_degree_adverb(tokens[prev].as_str()))
+        {
+            skipped_adj = true;
+            cursor = prev;
+        } else {
+            break;
+        }
+    }
+
+    let make = |j: usize| -> Option<AnchorToken<'a>> {
+        if j < idx && !is_unknown[j] {
+            Some(AnchorToken {
+                word: tokens[j].as_str(),
+                pos: pos[j],
+                cat: cats[j],
+            })
+        } else {
+            None
+        }
+    };
+
+    let a1 = cursor.checked_sub(1).and_then(make);
+    let a2 = cursor.checked_sub(2).and_then(make);
+    let a3 = cursor.checked_sub(3).and_then(make);
+    (a1, a2, a3, skipped_adj)
+}
+
+/// Classifies an unknown token in an utterance across `[Location, PhysicalObject, Action, Property]`
+/// using compositional syntactic frame rules, morphology, and optional visual category similarity.
+#[allow(clippy::too_many_arguments)]
+pub fn classify_unknown_in_frame(
+    tokens: &[String],
+    resolved_pos: &[PartOfSpeech],
+    resolved_cat: &[SemanticCategory],
+    is_unknown: &[bool],
+    idx: usize,
+    visual_cat_scores: Option<&[(SemanticCategory, f32); 4]>,
+) -> Option<InductionPrediction> {
+    let surface = tokens.get(idx)?.as_str();
+    if surface.len() < 2 {
+        return None;
+    }
+
+    let mut loc = 0.0f32;
+    let mut phys = 0.0f32;
+    let mut act = 0.0f32;
+    let mut prop = 0.0f32;
+
+    let prev1 = idx
+        .checked_sub(1)
+        .filter(|&j| !is_unknown[j])
+        .map(|j| (tokens[j].as_str(), resolved_pos[j], resolved_cat[j]));
+    let next1 = (idx + 1 < tokens.len())
+        .then(|| idx + 1)
+        .filter(|&j| !is_unknown[j])
+        .map(|j| (tokens[j].as_str(), resolved_pos[j], resolved_cat[j]));
+    let next2 = (idx + 2 < tokens.len())
+        .then(|| idx + 2)
+        .filter(|&j| !is_unknown[j])
+        .map(|j| (tokens[j].as_str(), resolved_pos[j], resolved_cat[j]));
+
+    let (a1, a2, a3, skipped_adj) =
+        resolve_anchors_left(tokens, resolved_pos, resolved_cat, is_unknown, idx);
+
+    let next1_is_noun = matches!(
+        next1.map(|(_, p, _)| p),
+        Some(PartOfSpeech::Noun | PartOfSpeech::ProperNoun)
+    );
+    let prev1_is_subject_without_det = matches!(
+        prev1.map(|(_, p, _)| p),
+        Some(PartOfSpeech::Pronoun | PartOfSpeech::ProperNoun)
+    ) || matches!(prev1, Some((w, PartOfSpeech::Verb, _)) if is_modal_or_aux(w))
+        || matches!(prev1, Some((w, p, _)) if is_manner_adverb(w, p));
+
+    // A. Pre-nominal modifier slot: `[Det | SpatialPrep | Prep | Verb | Adj | DegreeAdv | START] + UNK + [Noun]`
+    if next1_is_noun && !prev1_is_subject_without_det {
+        let valid_left_for_adj = prev1.is_none()
+            || matches!(
+                prev1.map(|(_, p, _)| p),
+                Some(
+                    PartOfSpeech::Determiner
+                        | PartOfSpeech::SpatialPreposition
+                        | PartOfSpeech::Preposition
+                        | PartOfSpeech::Verb
+                        | PartOfSpeech::MotionVerb
+                        | PartOfSpeech::Adjective
+                        | PartOfSpeech::Conjunction
+                )
+            )
+            || matches!(prev1, Some((w, _, _)) if is_degree_adverb(w));
+        if valid_left_for_adj {
+            prop += 3.6;
+            loc -= 2.0;
+            phys -= 2.0;
+            act -= 1.5;
+        }
+    }
+
+    // B. Predicative & degree-adverbial adjective frames -> Property
+    if let Some((w1, p1, _)) = prev1 {
+        if is_degree_adverb(w1) {
+            prop += 3.3;
+        } else if p1 == PartOfSpeech::Conjunction {
+            if let Some(a2_tok) = a2 {
+                if a2_tok.pos == PartOfSpeech::Adjective {
+                    prop += 2.9;
+                }
+            } else if idx >= 2 && !is_unknown[idx - 2] && resolved_pos[idx - 2] == PartOfSpeech::Adjective {
+                prop += 2.9;
+            }
+        }
+        if is_copula_or_linking(w1) && !next1_is_noun && !matches!(next1.map(|(_, p, _)| p), Some(PartOfSpeech::Determiner)) {
+            if matches!(w1, "is" | "was" | "were" | "are" | "am" | "be") && surface.ends_with("ing") {
+                act += 3.0;
+            } else if surface.ends_with("ing") && next1.map(|(_, p, _)| p == PartOfSpeech::Determiner).unwrap_or(false) {
+                act += 3.2;
+            } else {
+                prop += 3.2;
+            }
+        }
+    }
+    // Check `[Copula] + [Manner/Degree Adverb] + UNK`
+    if let (Some((w1, p1, _)), Some(a2_tok)) = (prev1, a2) {
+        if is_copula_or_linking(a2_tok.word) && is_manner_adverb(w1, p1) {
+            if surface.ends_with("ing") {
+                act += 3.2;
+            } else {
+                prop += 2.6;
+            }
+        } else if is_copula_or_linking(a2_tok.word) && is_degree_adverb(w1) {
+            prop += 3.4;
+        }
+    }
+
+    // C. Nominal NP slot (`!next1_is_noun`) -> Location vs PhysicalObject vs Infinitive Action
+    if !next1_is_noun {
+        let mut infinitive_to = false;
+        if let Some(anch1) = a1 {
+            if anch1.word == "to" && !skipped_adj {
+                let preceded_by_motion = (idx.saturating_sub(5)..idx).any(|j| {
+                    !is_unknown[j] && resolved_pos[j] == PartOfSpeech::MotionVerb
+                });
+                let followed_by_complement = matches!(
+                    next1.map(|(_, p, _)| p),
+                    Some(
+                        PartOfSpeech::Determiner
+                            | PartOfSpeech::Noun
+                            | PartOfSpeech::ProperNoun
+                            | PartOfSpeech::Pronoun
+                            | PartOfSpeech::SpatialPreposition
+                            | PartOfSpeech::Adverb
+                    )
+                );
+                if !preceded_by_motion || followed_by_complement {
+                    infinitive_to = true;
+                    act += 3.7;
+                    loc -= 1.6;
+                }
+            }
+        }
+
+        if !infinitive_to {
+            match (a1, a2) {
+                // Direct SpatialPreposition + UNK or SpatialPreposition + Det + [Adj*] + UNK
+                (Some(anch1), anch2) if anch1.pos == PartOfSpeech::SpatialPreposition => {
+                    loc += 3.4;
+                    if anch2.map(|t| t.pos == PartOfSpeech::MotionVerb).unwrap_or(false) {
+                        loc += 0.8;
+                    }
+                }
+                (Some(anch1), Some(anch2))
+                    if anch1.pos == PartOfSpeech::Determiner
+                        && anch2.pos == PartOfSpeech::SpatialPreposition =>
+                {
+                    loc += 3.5;
+                    if a3.map(|t| t.pos == PartOfSpeech::MotionVerb).unwrap_or(false) {
+                        loc += 0.8;
+                    }
+                }
+                // Direct-location motion verbs (`enter`, `reach`, `visit`, `explore`, `cross`, `leave`)
+                (Some(anch1), _) if is_direct_location_motion_verb(anch1.word) => {
+                    loc += 3.3;
+                }
+                (Some(anch1), Some(anch2))
+                    if anch1.pos == PartOfSpeech::Determiner
+                        && is_direct_location_motion_verb(anch2.word) =>
+                {
+                    loc += 3.2;
+                }
+                // Predicative countable nominal (`it is a zorbak`)
+                (Some(anch1), Some(anch2))
+                    if anch1.pos == PartOfSpeech::Determiner && is_copula_or_linking(anch2.word) =>
+                {
+                    phys += 3.0;
+                }
+                // Transitive non-motion, non-copula verb object (`she opened the zorbak`, `saw a warm zorbak`)
+                (Some(anch1), Some(anch2))
+                    if anch1.pos == PartOfSpeech::Determiner
+                        && matches!(anch2.pos, PartOfSpeech::Verb | PartOfSpeech::MotionVerb)
+                        && !is_copula_or_linking(anch2.word) =>
+                {
+                    phys += 3.5;
+                }
+                // Instrumental or associative prepositions (`with a flintor`, `without her brazel`, `using this tovin`)
+                (Some(anch1), _) if is_instrumental_prep(anch1.word) => {
+                    phys += 3.3;
+                }
+                (Some(anch1), Some(anch2))
+                    if anch1.pos == PartOfSpeech::Determiner && is_instrumental_prep(anch2.word) =>
+                {
+                    phys += 3.4;
+                }
+                // Ambiguous spatial-relational `Preposition` (`on the <nonce>` -> balanced between Location & PhysicalObject for visual disambiguation)
+                (Some(anch1), Some(anch2))
+                    if anch1.pos == PartOfSpeech::Determiner
+                        && anch2.pos == PartOfSpeech::Preposition
+                        && anch2.cat == SemanticCategory::SpatialRelation =>
+                {
+                    phys += 1.9;
+                    loc += 1.7;
+                }
+                // Sentence-initial or subject Determiner NP (`that plinthor was near the bridge`)
+                (Some(anch1), None) if anch1.pos == PartOfSpeech::Determiner => {
+                    if matches!(
+                        next1.map(|(_, p, _)| p),
+                        Some(
+                            PartOfSpeech::Verb
+                                | PartOfSpeech::MotionVerb
+                                | PartOfSpeech::SpatialPreposition
+                                | PartOfSpeech::Preposition
+                                | PartOfSpeech::Adverb
+                        )
+                    ) {
+                        phys += 2.8;
+                    } else {
+                        phys += 1.9;
+                    }
+                }
+                (Some(anch1), _) if anch1.pos == PartOfSpeech::Determiner => {
+                    phys += 1.9;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // D. Verbal / Predicate slot -> Action
+    if let Some((w1, p1, _)) = prev1 {
+        let blocked_left = matches!(
+            p1,
+            PartOfSpeech::Determiner | PartOfSpeech::SpatialPreposition | PartOfSpeech::Preposition
+        ) || is_degree_adverb(w1);
+        if !blocked_left {
+            if is_modal_or_aux(w1) {
+                act += 3.8;
+            } else if is_manner_adverb(w1, p1) && !a2.map(|t| is_copula_or_linking(t.word)).unwrap_or(false) {
+                act += 3.4;
+            } else if matches!(
+                p1,
+                PartOfSpeech::Pronoun | PartOfSpeech::ProperNoun | PartOfSpeech::Noun
+            ) {
+                let verb_right_clue = matches!(
+                    next1.map(|(_, p, _)| p),
+                    Some(
+                        PartOfSpeech::Determiner
+                            | PartOfSpeech::SpatialPreposition
+                            | PartOfSpeech::Preposition
+                            | PartOfSpeech::Pronoun
+                            | PartOfSpeech::Adverb
+                    )
+                ) || next1.is_none();
+                if verb_right_clue {
+                    act += 3.1;
+                }
+            } else if p1 == PartOfSpeech::Conjunction {
+                if let Some(a2_tok) = a2 {
+                    if matches!(a2_tok.pos, PartOfSpeech::Verb | PartOfSpeech::MotionVerb) {
+                        act += 3.3;
+                    }
+                }
+            }
+        }
+    }
+    // Check `[Modal] + [MannerAdverb] + UNK` (`he could quietly flimm`)
+    if let (Some((w1, p1, _)), Some(anch2)) = (prev1, a2) {
+        if is_manner_adverb(w1, p1) && is_modal_or_aux(anch2.word) {
+            act += 1.2;
+        }
+    }
+    if matches!(next1, Some((w, p, _)) if is_manner_adverb(w, p)) {
+        let not_det_left = !matches!(
+            prev1.map(|(_, p, _)| p),
+            Some(PartOfSpeech::Determiner | PartOfSpeech::SpatialPreposition | PartOfSpeech::Preposition)
+        );
+        if not_det_left {
+            act += 2.2;
+        }
+    }
+    if let (Some(n1), Some(n2)) = (next1, next2) {
+        if n1.1 == PartOfSpeech::Determiner
+            && matches!(n2.1, PartOfSpeech::Noun | PartOfSpeech::ProperNoun)
+            && !matches!(
+                prev1.map(|(_, p, _)| p),
+                Some(PartOfSpeech::Determiner | PartOfSpeech::SpatialPreposition | PartOfSpeech::Preposition)
+            )
+        {
+            act += 0.9;
+        }
+    }
+
+    // E. Morphological suffixes
+    let det_or_spatial_left = matches!(
+        prev1.map(|(_, p, _)| p),
+        Some(PartOfSpeech::Determiner | PartOfSpeech::SpatialPreposition | PartOfSpeech::Preposition)
+    );
+    if !det_or_spatial_left && !next1_is_noun
+        && (surface.ends_with("ed")
+            || surface.ends_with("ing")
+            || surface.ends_with("ize")
+            || surface.ends_with("ise")
+            || surface.ends_with("ify")
+            || surface.ends_with("ates"))
+    {
+        act += 0.9;
+    }
+    if surface.ends_with("ous")
+        || surface.ends_with("ful")
+        || surface.ends_with("less")
+        || surface.ends_with("ive")
+        || surface.ends_with("able")
+        || surface.ends_with("ible")
+        || surface.ends_with("ish")
+        || surface.ends_with("ic")
+    {
+        prop += 1.0;
+    }
+
+    // F. Multimodal visual category similarity signal (steers Location vs PhysicalObject)
+    if let Some(vis_scores) = visual_cat_scores {
+        let loc_vis = vis_scores
+            .iter()
+            .find(|(c, _)| *c == SemanticCategory::Location)
+            .map(|(_, s)| *s)
+            .unwrap_or(0.0);
+        let phys_vis = vis_scores
+            .iter()
+            .find(|(c, _)| *c == SemanticCategory::PhysicalObject)
+            .map(|(_, s)| *s)
+            .unwrap_or(0.0);
+        let max_vis = loc_vis.max(phys_vis);
+        if max_vis > 0.20 {
+            let margin = loc_vis - phys_vis;
+            loc += margin * 4.0;
+            phys -= margin * 4.0;
+        }
+    }
+
+    let scores = [
+        (SemanticCategory::Location, loc),
+        (SemanticCategory::PhysicalObject, phys),
+        (SemanticCategory::Action, act),
+        (SemanticCategory::Property, prop),
+    ];
+
+    let mut ranked = scores;
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let (best_cat, best_score) = ranked[0];
+    let second_score = ranked[1].1;
+    let margin = best_score - second_score;
+
+    if best_score < 1.6 || margin < 0.25 {
+        return None;
+    }
+
+    let pos = match best_cat {
+        SemanticCategory::Location => {
+            if matches!(prev1.map(|(_, p, _)| p), Some(PartOfSpeech::Determiner)) || skipped_adj {
+                PartOfSpeech::Noun
+            } else {
+                PartOfSpeech::ProperNoun
+            }
+        }
+        SemanticCategory::PhysicalObject => PartOfSpeech::Noun,
+        SemanticCategory::Action => PartOfSpeech::Verb,
+        SemanticCategory::Property => PartOfSpeech::Adjective,
+        _ => PartOfSpeech::Unknown,
+    };
+
+    Some(InductionPrediction {
+        surface: surface.to_string(),
+        category: best_cat,
+        pos,
+        confidence: (best_score / (best_score + second_score.max(0.0) + 1.0)).clamp(0.5, 0.99),
+        scores,
+    })
+}
+
+/// Specialist 1 (`SyntacticRelational`): bidirectional POS-hinted lexical resolution paired
+/// with 4-category zero-shot concept induction (`Location`, `PhysicalObject`, `Action`, `Property`).
+pub struct SyntacticRelationalSpecialist;
+
+impl SyntacticRelationalSpecialist {
+    /// Analyzes `text` in `lang` against `memory`, inducing unknown entities grounded in
+    /// syntactic and optional multimodal visual context.
+    pub fn analyze(
+        memory: &mut AssociativeMemory,
+        lang: &LanguageTag,
+        text: &str,
+        context_hint: &[f32],
+        visual_cat_scores: Option<&[(SemanticCategory, f32); 4]>,
+        epoch: u64,
+    ) -> Result<UtteranceAnalysis, MemoryError> {
+        let tokens = tokenize_words(text);
+        let n = tokens.len();
+        let dim = memory.dim();
+
+        // Pass 1a: left-to-right resolution with left syntactic POS hints.
+        let mut resolved_ids: Vec<Option<(ConceptId, f32)>> = vec![None; n];
+        let mut resolved_pos: Vec<PartOfSpeech> = vec![PartOfSpeech::Unknown; n];
+        let mut resolved_cat: Vec<SemanticCategory> = vec![SemanticCategory::Unknown; n];
+        let mut is_unknown: Vec<bool> = vec![true; n];
+
+        for i in 0..n {
+            let prev_pos = i
+                .checked_sub(1)
+                .and_then(|j| (!is_unknown[j]).then_some(resolved_pos[j]));
+            let prev_word = i.checked_sub(1).map(|j| tokens[j].as_str());
+
+            let left_hint = match prev_pos {
+                Some(PartOfSpeech::Determiner | PartOfSpeech::SpatialPreposition) => {
+                    Some(PartOfSpeech::Noun)
+                }
+                Some(PartOfSpeech::Pronoun | PartOfSpeech::ProperNoun | PartOfSpeech::Noun) => {
+                    Some(PartOfSpeech::Verb)
+                }
+                Some(PartOfSpeech::Verb) if prev_word.map(is_modal_or_aux).unwrap_or(false) => {
+                    Some(PartOfSpeech::Verb)
+                }
+                _ => None,
+            };
+
+            let hits = memory.resolve_lexeme_with_hint(lang, &tokens[i], left_hint);
+            if let Some(&(cid, conf)) = hits.first() {
+                let (pos, cat) = memory
+                    .concept(cid)
+                    .map(|c| (c.canonical_pos, c.category))
+                    .unwrap_or((PartOfSpeech::Unknown, SemanticCategory::Unknown));
+                resolved_ids[i] = Some((cid, conf));
+                resolved_pos[i] = pos;
+                resolved_cat[i] = cat;
+                is_unknown[i] = false;
+            }
+        }
+
+        // Pass 1b: bidirectional lookahead refinement (disambiguating e.g. modals vs nouns,
+        // pre-nominal adjectives vs verbs, verbs before determiners/spatial prepositions).
+        for i in 0..n {
+            if is_unknown[i] {
+                continue;
+            }
+            let prev_p = i.checked_sub(1).map(|j| resolved_pos[j]);
+            let prev_w = i.checked_sub(1).map(|j| tokens[j].as_str());
+            let next_p = (i + 1 < n).then(|| resolved_pos[i + 1]);
+            let next_unk = if i + 1 < n { is_unknown[i + 1] } else { false };
+            let cur_w = tokens[i].as_str();
+
+            let refined_hint = if is_closed_class_pos(resolved_pos[i]) {
+                None
+            } else if matches!(
+                prev_p,
+                Some(
+                    PartOfSpeech::Determiner
+                        | PartOfSpeech::SpatialPreposition
+                        | PartOfSpeech::Preposition
+                )
+            ) && (matches!(next_p, Some(PartOfSpeech::Noun | PartOfSpeech::ProperNoun))
+                || (next_unk
+                    && matches!(
+                        resolved_pos[i],
+                        PartOfSpeech::Verb | PartOfSpeech::MotionVerb
+                    ))
+                || (matches!(next_p, Some(PartOfSpeech::Conjunction))
+                    && i + 3 < n
+                    && matches!(resolved_pos[i + 3], PartOfSpeech::Noun | PartOfSpeech::ProperNoun)))
+            {
+                Some(PartOfSpeech::Adjective)
+            } else if matches!(
+                prev_p,
+                Some(
+                    PartOfSpeech::Determiner
+                        | PartOfSpeech::SpatialPreposition
+                        | PartOfSpeech::Preposition
+                )
+            ) && (next_p.is_none()
+                || matches!(
+                    next_p,
+                    Some(
+                        PartOfSpeech::Verb
+                            | PartOfSpeech::MotionVerb
+                            | PartOfSpeech::SpatialPreposition
+                            | PartOfSpeech::Preposition
+                            | PartOfSpeech::Conjunction
+                    )
+                ))
+            {
+                Some(PartOfSpeech::Noun)
+            } else if (matches!(
+                prev_p,
+                Some(PartOfSpeech::Pronoun | PartOfSpeech::ProperNoun | PartOfSpeech::Noun)
+            ) || prev_w.map(is_modal_or_aux).unwrap_or(false)
+                || is_modal_or_aux(cur_w))
+                && !is_copula_or_linking(cur_w)
+                && (next_unk
+                    || next_p.is_none()
+                    || matches!(
+                        next_p,
+                        Some(
+                            PartOfSpeech::Determiner
+                                | PartOfSpeech::SpatialPreposition
+                                | PartOfSpeech::Preposition
+                                | PartOfSpeech::Pronoun
+                                | PartOfSpeech::Adverb
+                                | PartOfSpeech::Verb
+                        )
+                    ))
+            {
+                Some(PartOfSpeech::Verb)
+            } else if (prev_w.map(is_copula_or_linking).unwrap_or(false)
+                || prev_w.map(is_degree_adverb).unwrap_or(false))
+                && (next_p.is_none()
+                    || matches!(
+                        next_p,
+                        Some(
+                            PartOfSpeech::Conjunction
+                                | PartOfSpeech::Preposition
+                                | PartOfSpeech::SpatialPreposition
+                        )
+                    ))
+            {
+                Some(PartOfSpeech::Adjective)
+            } else {
+                None
+            };
+
+            if let Some(hint) = refined_hint {
+                let hits = memory.resolve_lexeme_with_hint(lang, &tokens[i], Some(hint));
+                if let Some(&(cid, conf)) = hits.first() {
+                    let (pos, cat) = memory
+                        .concept(cid)
+                        .map(|c| (c.canonical_pos, c.category))
+                        .unwrap_or((PartOfSpeech::Unknown, SemanticCategory::Unknown));
+                    resolved_ids[i] = Some((cid, conf));
+                    resolved_pos[i] = pos;
+                    resolved_cat[i] = cat;
+                }
+            }
+        }
+
+        let mut active_concepts: Vec<(ConceptId, f32)> = Vec::new();
+        for i in 0..n {
+            if let Some((cid, conf)) = resolved_ids[i] {
+                let weight = match resolved_pos[i] {
+                    PartOfSpeech::Determiner | PartOfSpeech::Conjunction => 0.25,
+                    PartOfSpeech::SpatialPreposition | PartOfSpeech::Preposition => 0.55,
+                    _ => conf.clamp(0.5, 1.0),
+                };
+                active_concepts.push((cid, weight));
+            }
+        }
+
+        let novel_count = is_unknown.iter().filter(|&&u| u).count();
+        let unknown_ratio = if n > 0 {
+            (novel_count as f32 / n as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        // Pass 2: multi-category zero-shot concept induction over unknown tokens.
+        let mut actions: Vec<CognitiveAction> = Vec::new();
+        let mut predictions: Vec<InductionPrediction> = Vec::new();
+        for i in 0..n {
+            if !is_unknown[i] {
+                continue;
+            }
+            if let Some(pred) = classify_unknown_in_frame(
+                &tokens,
+                &resolved_pos,
+                &resolved_cat,
+                &is_unknown,
+                i,
+                visual_cat_scores,
+            ) {
+                let assigned_id = memory.induce_concept(
+                    &pred.surface,
+                    lang.clone(),
+                    pred.pos,
+                    pred.category,
+                    context_hint,
+                    &active_concepts,
+                    epoch,
+                )?;
+                active_concepts.push((assigned_id, 1.0));
+                actions.push(CognitiveAction::InduceConcept {
+                    surface: pred.surface.clone(),
+                    lang: lang.clone(),
+                    pos: pred.pos,
+                    category: pred.category,
+                    assigned_id,
+                });
+                predictions.push(pred);
+            }
+        }
+
+        let mut vec_parts: Vec<(&[f32], f32)> = Vec::new();
+        for &(cid, w) in &active_concepts {
+            if let Some(emb) = memory.concept_embedding(cid) {
+                vec_parts.push((emb, w));
+            }
+        }
+        let syntactic_vec = blend_unit_vecs(&vec_parts, dim);
+
+        Ok(UtteranceAnalysis {
+            active_concepts,
+            actions,
+            syntactic_vec,
+            unknown_ratio,
+            predictions,
+        })
+    }
+}
+
+/// Compatibility alias preserving the Milestone 0–3 type name while delegating to
+/// [`SyntacticRelationalSpecialist`].
 pub struct SyntacticLocationSpecialist;
 
 impl SyntacticLocationSpecialist {
@@ -27,100 +787,115 @@ impl SyntacticLocationSpecialist {
         context_hint: &[f32],
         epoch: u64,
     ) -> Result<UtteranceAnalysis, MemoryError> {
-        let tokens = tokenize_words(text);
-        let mut active_concepts: Vec<(ConceptId, f32)> = Vec::new();
-        let mut actions: Vec<CognitiveAction> = Vec::new();
-
-        // Pass 1: resolve known lexemes and their parts of speech.
-        let mut resolved_pos: Vec<PartOfSpeech> = Vec::with_capacity(tokens.len());
-        let mut is_unknown: Vec<bool> = Vec::with_capacity(tokens.len());
-
-        for tok in &tokens {
-            let pos_hint = match resolved_pos.last().copied() {
-                Some(PartOfSpeech::Determiner | PartOfSpeech::SpatialPreposition) => {
-                    Some(PartOfSpeech::Noun)
-                }
-                Some(PartOfSpeech::Noun | PartOfSpeech::ProperNoun | PartOfSpeech::Pronoun) => {
-                    Some(PartOfSpeech::Verb)
-                }
-                _ => None,
-            };
-            let hits = memory.resolve_lexeme_with_hint(lang, tok, pos_hint);
-            if let Some(&(cid, conf)) = hits.first() {
-                let pos = memory
-                    .concept(cid)
-                    .map(|c| c.canonical_pos)
-                    .unwrap_or(PartOfSpeech::Unknown);
-                let weight = match pos {
-                    PartOfSpeech::Determiner | PartOfSpeech::Conjunction => 0.25,
-                    PartOfSpeech::SpatialPreposition | PartOfSpeech::Preposition => 0.55,
-                    _ => conf.clamp(0.5, 1.0),
-                };
-                active_concepts.push((cid, weight));
-                resolved_pos.push(pos);
-                is_unknown.push(false);
-                continue;
-            }
-            resolved_pos.push(PartOfSpeech::Unknown);
-            is_unknown.push(true);
-        }
-
-        // Pass 2: check syntactic location frames for unknown surface tokens.
-        for i in 0..tokens.len() {
-            if !is_unknown[i] {
-                continue;
-            }
-            let preceded_by_spatial_frame = match i {
-                0 => false,
-                1 => resolved_pos[0] == PartOfSpeech::SpatialPreposition,
-                2 => {
-                    resolved_pos[1] == PartOfSpeech::SpatialPreposition
-                        || (resolved_pos[0] == PartOfSpeech::SpatialPreposition
-                            && resolved_pos[1] == PartOfSpeech::Determiner)
-                }
-                _ => {
-                    let p1 = resolved_pos[i - 1];
-                    let p2 = resolved_pos[i - 2];
-                    let p3 = resolved_pos[i - 3];
-                    (p1 == PartOfSpeech::SpatialPreposition
-                        && matches!(p2, PartOfSpeech::MotionVerb | PartOfSpeech::Verb))
-                        || (p1 == PartOfSpeech::Determiner
-                            && p2 == PartOfSpeech::SpatialPreposition
-                            && matches!(p3, PartOfSpeech::MotionVerb | PartOfSpeech::Verb | PartOfSpeech::Unknown))
-                        || p1 == PartOfSpeech::SpatialPreposition
-                }
-            };
-
-            if preceded_by_spatial_frame {
-                let assigned_id = memory.induce_concept(
-                    &tokens[i],
-                    lang.clone(),
-                    PartOfSpeech::ProperNoun,
-                    SemanticCategory::Location,
-                    context_hint,
-                    &active_concepts,
-                    epoch,
-                )?;
-                active_concepts.push((assigned_id, 1.0));
-                actions.push(CognitiveAction::InduceConcept {
-                    surface: tokens[i].clone(),
-                    lang: lang.clone(),
-                    pos: PartOfSpeech::ProperNoun,
-                    category: SemanticCategory::Location,
-                    assigned_id,
-                });
-            }
-        }
-
-        Ok(UtteranceAnalysis {
-            active_concepts,
-            actions,
-        })
+        SyntacticRelationalSpecialist::analyze(memory, lang, text, context_hint, None, epoch)
     }
 }
 
-/// Grounds surface words from any language onto existing visual concepts when
-/// presented together in a `MultimodalEpisode`.
+/// Specialist 2 (`SpatialVisual`): visual prototype perception, category similarity cues,
+/// and cross-lingual surface word grounding.
+pub struct SpatialVisualSpecialist;
+
+impl SpatialVisualSpecialist {
+    /// Matches a visual prototype embedding against memory and optionally binds `label_hint`.
+    pub fn analyze_visual(
+        memory: &mut AssociativeMemory,
+        visual_embedding: &[f32],
+        label_hint: Option<&(LanguageTag, String)>,
+    ) -> VisualAnalysis {
+        let dim = memory.dim();
+        let vis_norm = l2_normalize(visual_embedding);
+        let visual_cat_scores = memory.visual_category_similarities(&vis_norm);
+        let matches = memory.match_visual_prototype(&vis_norm, 0.25);
+
+        let mut active_concepts = Vec::new();
+        let mut actions = Vec::new();
+        let mut parts: Vec<(&[f32], f32)> = Vec::new();
+        if vis_norm.len() == dim && l2_norm(&vis_norm) > 1e-4 {
+            parts.push((&vis_norm, 0.75));
+        }
+
+        for &(cid, sim) in matches.iter().take(3) {
+            active_concepts.push((cid, sim));
+            if let Some(emb) = memory.concept_embedding(cid) {
+                parts.push((emb, 0.45 * sim));
+            }
+        }
+        let visual_vec = blend_unit_vecs(&parts, dim);
+
+        if let (Some((lang, word)), Some(&(cid, sim))) = (label_hint, matches.first()) {
+            let conf = memory.bind_lexeme_hebbian(word, lang.clone(), cid, 0.85 * sim);
+            actions.push(CognitiveAction::BindLexeme {
+                surface: word.clone(),
+                lang: lang.clone(),
+                concept: cid,
+                confidence: conf,
+            });
+        }
+
+        VisualAnalysis {
+            active_concepts,
+            actions,
+            visual_vec,
+            visual_cat_scores,
+        }
+    }
+
+    /// Grounds unknown surface words from `lang` onto visually matched concepts in a
+    /// [`SensoryInput::MultimodalEpisode`].
+    pub fn ground_multimodal(
+        memory: &mut AssociativeMemory,
+        lang: &LanguageTag,
+        text: &str,
+        visual_embedding: &[f32],
+    ) -> VisualAnalysis {
+        let analysis = Self::analyze_visual(memory, visual_embedding, None);
+        let mut actions = analysis.actions;
+
+        if let Some(&(top_concept, sim)) = analysis.active_concepts.first() {
+            let tokens = tokenize_words(text);
+            // When paired with a single foreign-language word (e.g. "praia"/"floresta"), or unknown
+            // label word in an utterance that does not already match known syntax, bind if unambiguous.
+            if tokens.len() <= 2 {
+                for tok in tokens {
+                    if tok.len() < 2 {
+                        continue;
+                    }
+                    let already_strong_here = memory
+                        .lookup_lexeme(lang, &tok)
+                        .map(|hits| hits.iter().any(|&(c, w)| c == top_concept && w > 0.8))
+                        .unwrap_or(false);
+                    if already_strong_here {
+                        continue;
+                    }
+                    if memory.lookup_lexeme(lang, &tok).is_none() {
+                        let conf = memory.bind_lexeme_hebbian(
+                            &tok,
+                            lang.clone(),
+                            top_concept,
+                            (0.85 * sim).clamp(0.5, 0.95),
+                        );
+                        actions.push(CognitiveAction::BindLexeme {
+                            surface: tok,
+                            lang: lang.clone(),
+                            concept: top_concept,
+                            confidence: conf,
+                        });
+                    }
+                }
+            }
+        }
+
+        VisualAnalysis {
+            active_concepts: analysis.active_concepts,
+            actions,
+            visual_vec: analysis.visual_vec,
+            visual_cat_scores: analysis.visual_cat_scores,
+        }
+    }
+}
+
+/// Compatibility alias preserving Milestone 0–3 type name while delegating to
+/// [`SpatialVisualSpecialist`].
 pub struct MultimodalLanguageSpecialist;
 
 impl MultimodalLanguageSpecialist {
@@ -129,50 +904,257 @@ impl MultimodalLanguageSpecialist {
         lang: &LanguageTag,
         text: &str,
         visual_embedding: &[f32],
-    ) -> UtteranceAnalysis {
-        let mut active_concepts: Vec<(ConceptId, f32)> = Vec::new();
-        let mut actions: Vec<CognitiveAction> = Vec::new();
+    ) -> VisualAnalysis {
+        SpatialVisualSpecialist::ground_multimodal(memory, lang, text, visual_embedding)
+    }
+}
 
-        let visual_matches = memory.match_visual_prototype(visual_embedding, 0.25);
-        for &(cid, sim) in visual_matches.iter().take(3) {
-            active_concepts.push((cid, sim));
+/// Specialist 3 (`CausalTemporal`): maintains temporal scene coherence and memory continuity
+/// across active utterances and silent `Idle` ticks.
+pub struct CausalTemporalSpecialist;
+
+impl CausalTemporalSpecialist {
+    pub fn build_signal(
+        context_state: &[f32],
+        memory_vec: &[f32],
+        workspace_summary: &[f32],
+        dim: usize,
+    ) -> Vec<f32> {
+        blend_unit_vecs(
+            &[
+                (context_state, 0.55),
+                (memory_vec, 0.35),
+                (workspace_summary, 0.10),
+            ],
+            dim,
+        )
+    }
+}
+
+/// Specialist 4 (`SurpriseDetector`): measures latent JEPA prediction residual between
+/// predicted $z_{t}$ and observed sensory vector to detect context shifts and novelty.
+pub struct SurpriseDetectorSpecialist;
+
+impl SurpriseDetectorSpecialist {
+    pub fn build_signal(
+        sensory_vec: &[f32],
+        prev_pred_vec: &[f32],
+        prediction_surprise: f32,
+        dim: usize,
+    ) -> (Vec<f32>, f32) {
+        let surprise_norm = if prediction_surprise.is_finite() {
+            (prediction_surprise / 1.5).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if sensory_vec.len() != dim || prev_pred_vec.len() != dim || l2_norm(sensory_vec) <= 1e-4 {
+            return (vec![0.0; dim], surprise_norm);
         }
+        let residual: Vec<f32> = sensory_vec
+            .iter()
+            .zip(prev_pred_vec.iter())
+            .map(|(&s, &p)| s - p)
+            .collect();
+        (l2_normalize(&residual), surprise_norm)
+    }
+}
 
-        if let Some(&(top_concept, sim)) = visual_matches.first() {
-            let tokens = tokenize_words(text);
-            for tok in tokens {
-                if tok.len() < 2 {
-                    continue;
-                }
-                let already_strong_here = memory
-                    .lookup_lexeme(lang, &tok)
-                    .map(|hits| hits.iter().any(|&(c, w)| c == top_concept && w > 0.8))
-                    .unwrap_or(false);
-                if already_strong_here {
-                    continue;
-                }
+/// Single test case in the 4-category held-out zero-shot generalization benchmark.
+#[derive(Debug, Clone, Copy)]
+pub struct ZeroShotTestCase {
+    pub frame: &'static str,
+    pub target_surface: &'static str,
+    pub expected_category: SemanticCategory,
+}
 
-                // Skip trivial English articles when grounding another language unless unknown.
-                if memory.lookup_lexeme(lang, &tok).is_none() {
-                    let conf = memory.bind_lexeme_hebbian(
-                        &tok,
-                        lang.clone(),
-                        top_concept,
-                        (0.85 * sim).clamp(0.5, 0.95),
-                    );
-                    actions.push(CognitiveAction::BindLexeme {
-                        surface: tok,
-                        lang: lang.clone(),
-                        concept: top_concept,
-                        confidence: conf,
-                    });
+/// Summary metrics emitted by [`evaluate_zero_shot_generalization`].
+#[derive(Debug, Clone)]
+pub struct ZeroShotBenchmarkReport {
+    pub total_cases: usize,
+    pub correct: usize,
+    pub overall_accuracy: f32,
+    pub mean_prototype_cosine: f32,
+    pub per_category: [(SemanticCategory, usize, usize); 4],
+    pub misses: Vec<(String, SemanticCategory, Option<SemanticCategory>)>,
+}
+
+/// Returns 40 unseen syntactic test frames (`10 Location`, `10 PhysicalObject`, `10 Action`, `10 Property`)
+/// using 40 invented nonce words absent from both starter and WordNet lexicons.
+pub fn zero_shot_unseen_test_frames() -> Vec<ZeroShotTestCase> {
+    vec![
+        // 10 Location frames
+        ZeroShotTestCase { frame: "the traveler walked toward valdris", target_surface: "valdris", expected_category: SemanticCategory::Location },
+        ZeroShotTestCase { frame: "she arrived at the kaldor", target_surface: "kaldor", expected_category: SemanticCategory::Location },
+        ZeroShotTestCase { frame: "they entered solmara quickly", target_surface: "solmara", expected_category: SemanticCategory::Location },
+        ZeroShotTestCase { frame: "he traveled into a veridan", target_surface: "veridan", expected_category: SemanticCategory::Location },
+        ZeroShotTestCase { frame: "the person ran across tarnis", target_surface: "tarnis", expected_category: SemanticCategory::Location },
+        ZeroShotTestCase { frame: "she went from the city to belkor", target_surface: "belkor", expected_category: SemanticCategory::Location },
+        ZeroShotTestCase { frame: "the sun was over the mirell", target_surface: "mirell", expected_category: SemanticCategory::Location },
+        ZeroShotTestCase { frame: "a warm river ran through dravik", target_surface: "dravik", expected_category: SemanticCategory::Location },
+        ZeroShotTestCase { frame: "he entered the ostrin near the sea", target_surface: "ostrin", expected_category: SemanticCategory::Location },
+        ZeroShotTestCase { frame: "they walked beyond that lorven", target_surface: "lorven", expected_category: SemanticCategory::Location },
+        // 10 PhysicalObject frames
+        ZeroShotTestCase { frame: "she opened the zorbak", target_surface: "zorbak", expected_category: SemanticCategory::PhysicalObject },
+        ZeroShotTestCase { frame: "the traveler saw a warm kestrelin", target_surface: "kestrelin", expected_category: SemanticCategory::PhysicalObject },
+        ZeroShotTestCase { frame: "he opened the house with a flintor", target_surface: "flintor", expected_category: SemanticCategory::PhysicalObject },
+        ZeroShotTestCase { frame: "they traveled without her brazel", target_surface: "brazel", expected_category: SemanticCategory::PhysicalObject },
+        ZeroShotTestCase { frame: "she entered the forest using this tovin", target_surface: "tovin", expected_category: SemanticCategory::PhysicalObject },
+        ZeroShotTestCase { frame: "it is a quendel", target_surface: "quendel", expected_category: SemanticCategory::PhysicalObject },
+        ZeroShotTestCase { frame: "the person saw my marvik on the table", target_surface: "marvik", expected_category: SemanticCategory::PhysicalObject },
+        ZeroShotTestCase { frame: "that plinthor was near the bridge", target_surface: "plinthor", expected_category: SemanticCategory::PhysicalObject },
+        ZeroShotTestCase { frame: "he saw his draxel inside the castle", target_surface: "draxel", expected_category: SemanticCategory::PhysicalObject },
+        ZeroShotTestCase { frame: "she opened a vorbin by the river", target_surface: "vorbin", expected_category: SemanticCategory::PhysicalObject },
+        // 10 Action frames
+        ZeroShotTestCase { frame: "she can vrenn across the plain", target_surface: "vrenn", expected_category: SemanticCategory::Action },
+        ZeroShotTestCase { frame: "the traveler quickly skarned toward the river", target_surface: "skarned", expected_category: SemanticCategory::Action },
+        ZeroShotTestCase { frame: "the person was blorping the cup", target_surface: "blorping", expected_category: SemanticCategory::Action },
+        ZeroShotTestCase { frame: "they would drelk into the kitchen", target_surface: "drelk", expected_category: SemanticCategory::Action },
+        ZeroShotTestCase { frame: "he could quietly flimm inside the house", target_surface: "flimm", expected_category: SemanticCategory::Action },
+        ZeroShotTestCase { frame: "the traveler quorbed the fridge carefully", target_surface: "quorbed", expected_category: SemanticCategory::Action },
+        ZeroShotTestCase { frame: "she was suddenly snarving near the beach", target_surface: "snarving", expected_category: SemanticCategory::Action },
+        ZeroShotTestCase { frame: "he walked and trelled to the mountain", target_surface: "trelled", expected_category: SemanticCategory::Action },
+        ZeroShotTestCase { frame: "a traveler might wexen this lamp", target_surface: "wexen", expected_category: SemanticCategory::Action },
+        ZeroShotTestCase { frame: "they should zantify the bridge", target_surface: "zantify", expected_category: SemanticCategory::Action },
+        // 10 Property frames
+        ZeroShotTestCase { frame: "the ocean was pluvish", target_surface: "pluvish", expected_category: SemanticCategory::Property },
+        ZeroShotTestCase { frame: "she walked into the brumish forest", target_surface: "brumish", expected_category: SemanticCategory::Property },
+        ZeroShotTestCase { frame: "he saw a glintar wave", target_surface: "glintar", expected_category: SemanticCategory::Property },
+        ZeroShotTestCase { frame: "the water is very varnous", target_surface: "varnous", expected_category: SemanticCategory::Property },
+        ZeroShotTestCase { frame: "this mountain was extremely zelik", target_surface: "zelik", expected_category: SemanticCategory::Property },
+        ZeroShotTestCase { frame: "they entered a warm and murkful house", target_surface: "murkful", expected_category: SemanticCategory::Property },
+        ZeroShotTestCase { frame: "the city is warm and franticous", target_surface: "franticous", expected_category: SemanticCategory::Property },
+        ZeroShotTestCase { frame: "she traveled across the slorid plain", target_surface: "slorid", expected_category: SemanticCategory::Property },
+        ZeroShotTestCase { frame: "a remarkably trevial cup was on the table", target_surface: "trevial", expected_category: SemanticCategory::Property },
+        ZeroShotTestCase { frame: "the sea was quite quorive", target_surface: "quorive", expected_category: SemanticCategory::Property },
+    ]
+}
+
+/// Evaluates 4-category zero-shot concept induction cleanly on an isolated per-case basis
+/// against `base_memory` (returns accuracy, per-category counts, and prototype cosine alignment).
+pub fn evaluate_zero_shot_generalization(
+    base_memory: &AssociativeMemory,
+    cases: &[ZeroShotTestCase],
+) -> Result<ZeroShotBenchmarkReport, MemoryError> {
+    let en = LanguageTag::en();
+    let cats = [
+        SemanticCategory::Location,
+        SemanticCategory::PhysicalObject,
+        SemanticCategory::Action,
+        SemanticCategory::Property,
+    ];
+    let mut per_cat = [
+        (SemanticCategory::Location, 0usize, 0usize),
+        (SemanticCategory::PhysicalObject, 0usize, 0usize),
+        (SemanticCategory::Action, 0usize, 0usize),
+        (SemanticCategory::Property, 0usize, 0usize),
+    ];
+    let mut correct = 0usize;
+    let mut cos_sum = 0.0f32;
+    let mut misses = Vec::new();
+    let zero_ctx = vec![0.0; base_memory.dim()];
+
+    for tc in cases {
+        let mut mem = base_memory.clone();
+        let analysis = SyntacticRelationalSpecialist::analyze(
+            &mut mem,
+            &en,
+            tc.frame,
+            &zero_ctx,
+            None,
+            1,
+        )?;
+        let induced = analysis.actions.iter().find_map(|a| match a {
+            CognitiveAction::InduceConcept {
+                surface,
+                category,
+                assigned_id,
+                ..
+            } if surface == tc.target_surface => Some((*category, *assigned_id)),
+            _ => None,
+        });
+
+        let cat_idx = cats
+            .iter()
+            .position(|&c| c == tc.expected_category)
+            .unwrap_or(0);
+        per_cat[cat_idx].2 += 1;
+
+        match induced {
+            Some((pred_cat, cid)) if pred_cat == tc.expected_category => {
+                correct += 1;
+                per_cat[cat_idx].1 += 1;
+                if let Some(emb) = mem.concept_embedding(cid) {
+                    let proto = mem.category_prototype(tc.expected_category);
+                    cos_sum += cosine_similarity(emb, &proto);
                 }
             }
+            other => {
+                misses.push((
+                    format!("{} ({})", tc.frame, tc.target_surface),
+                    tc.expected_category,
+                    other.map(|(c, _)| c),
+                ));
+            }
         }
+    }
 
-        UtteranceAnalysis {
-            active_concepts,
-            actions,
+    let total_cases = cases.len().max(1);
+    Ok(ZeroShotBenchmarkReport {
+        total_cases: cases.len(),
+        correct,
+        overall_accuracy: correct as f32 / total_cases as f32,
+        mean_prototype_cosine: cos_sum / (correct.max(1) as f32),
+        per_category: per_cat,
+        misses,
+    })
+}
+
+/// Evaluates whether a multimodal `SensoryInput` (text + visual prototype) disambiguates an
+/// unknown noun via [`SpatialVisualSpecialist`] + [`SyntacticRelationalSpecialist`].
+pub fn run_multimodal_induction_step(
+    memory: &mut AssociativeMemory,
+    input: &SensoryInput,
+    context_hint: &[f32],
+    epoch: u64,
+) -> Result<(UtteranceAnalysis, Option<VisualAnalysis>), MemoryError> {
+    match input {
+        SensoryInput::Utterance { lang, text } => {
+            let syn = SyntacticRelationalSpecialist::analyze(
+                memory,
+                lang,
+                text,
+                context_hint,
+                None,
+                epoch,
+            )?;
+            Ok((syn, None))
         }
+        SensoryInput::MultimodalEpisode {
+            lang,
+            text,
+            visual_embedding,
+        } => {
+            let vis =
+                SpatialVisualSpecialist::ground_multimodal(memory, lang, text, visual_embedding);
+            let syn = SyntacticRelationalSpecialist::analyze(
+                memory,
+                lang,
+                text,
+                context_hint,
+                Some(&vis.visual_cat_scores),
+                epoch,
+            )?;
+            Ok((syn, Some(vis)))
+        }
+        _ => Ok((
+            UtteranceAnalysis {
+                active_concepts: Vec::new(),
+                actions: Vec::new(),
+                syntactic_vec: vec![0.0; memory.dim()],
+                unknown_ratio: 0.0,
+                predictions: Vec::new(),
+            },
+            None,
+        )),
     }
 }

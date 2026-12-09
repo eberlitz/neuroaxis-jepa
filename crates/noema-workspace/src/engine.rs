@@ -5,19 +5,26 @@ use std::collections::HashMap;
 use burn::prelude::*;
 use burn::tensor::TensorData;
 use noema_core::{
-    CognitiveAction, ConceptId, EpochTelemetry, LanguageTag, SensoryInput, blend_unit_vecs,
-    l2_distance, l2_norm, l2_normalize,
+    CognitiveAction, ConceptId, EpochTelemetry, LanguageTag, SensoryInput, SpecialistKind,
+    blend_unit_vecs, l2_distance, l2_norm, l2_normalize,
 };
 use noema_memory::{AssociativeMemory, SleepConfig};
 
-use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel};
-use crate::specialists::{MultimodalLanguageSpecialist, SyntacticLocationSpecialist};
+use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel, l2_normalize_rows};
+use crate::rim::{NUM_SPECIALISTS, RimConfig, RimCueFeatures, RimSpecialistBank};
+use crate::specialists::{
+    CausalTemporalSpecialist, SpatialVisualSpecialist, SurpriseDetectorSpecialist,
+    SyntacticRelationalSpecialist,
+};
 use crate::vram_memory::VramMemoryIndex;
 
 /// Continuous epoch-driven cognitive engine pairing a `burn` Global Workspace
-/// with a live Hebbian + Modern Hopfield associative memory accelerated in GPU VRAM.
+/// with competitive RIM specialists and a live Hebbian + Modern Hopfield memory in VRAM.
 pub struct CognitiveEngine {
     model: WorkspaceModel,
+    rim_bank: RimSpecialistBank,
+    rim_states: Tensor<2>,
+    rim_activation_counts: [u64; NUM_SPECIALISTS],
     memory: AssociativeMemory,
     vram_index: VramMemoryIndex,
     sleep_config: SleepConfig,
@@ -26,6 +33,7 @@ pub struct CognitiveEngine {
     cached_workspace_summary: Vec<f32>,
     cached_prev_pred: Vec<f32>,
     cached_context_state: Vec<f32>,
+    cached_prev_sensory: Vec<f32>,
     config: WorkspaceConfig,
     slots: Tensor<2>,
     working_activations: HashMap<ConceptId, f32>,
@@ -45,12 +53,17 @@ impl CognitiveEngine {
     ) -> Self {
         let infer_device = device.without_autodiff();
         let valid_model = model.valid().to_device(&infer_device);
+        let rim_bank = RimSpecialistBank::new(&RimConfig::for_dim(config.dim), &infer_device);
+        let rim_states = Tensor::<2>::zeros([NUM_SPECIALISTS, config.dim], &infer_device);
         let slots = Tensor::<2>::zeros([config.num_slots, config.dim], &infer_device);
         let max_eps = 2048usize.max(memory.episode_count());
         let vram_index = VramMemoryIndex::new_from_memory(&memory, max_eps, infer_device.clone());
 
         Self {
             model: valid_model,
+            rim_bank,
+            rim_states,
+            rim_activation_counts: [0; NUM_SPECIALISTS],
             memory,
             vram_index,
             sleep_config: SleepConfig::default(),
@@ -59,6 +72,7 @@ impl CognitiveEngine {
             cached_workspace_summary: vec![0.0; config.dim],
             cached_prev_pred: vec![0.0; config.dim],
             cached_context_state: vec![0.0; config.dim],
+            cached_prev_sensory: vec![0.0; config.dim],
             config,
             slots,
             working_activations: HashMap::new(),
@@ -66,6 +80,17 @@ impl CognitiveEngine {
             epoch: 0,
             device: infer_device,
         }
+    }
+
+    /// Replaces the default RIM specialist bank (converting weights to inference mode).
+    pub fn with_rim_bank(mut self, rim_bank: RimSpecialistBank) -> Self {
+        self.rim_bank = rim_bank.valid().to_device(&self.device);
+        self
+    }
+
+    /// Cumulative selection counts across epochs per [`SpecialistKind::index`].
+    pub fn rim_activation_counts(&self) -> [u64; NUM_SPECIALISTS] {
+        self.rim_activation_counts
     }
 
     /// Overrides the offline sleep consolidation parameters.
@@ -132,6 +157,12 @@ impl CognitiveEngine {
         let mut actions: Vec<CognitiveAction> = Vec::new();
         let mut direct_active: Vec<(ConceptId, f32)> = Vec::new();
         let mut is_idle = false;
+        let mut has_text = false;
+        let mut has_visual = false;
+        let mut is_multimodal = false;
+        let mut unknown_ratio = 0.0f32;
+        let mut syntactic_vec = vec![0.0f32; dim];
+        let mut visual_vec = vec![0.0f32; dim];
         let input_summary: String;
         let mut visual_part: Option<Vec<f32>> = None;
 
@@ -142,41 +173,39 @@ impl CognitiveEngine {
                 input_summary = "Idle (stream tick)".to_string();
             }
             SensoryInput::Utterance { lang, text } => {
+                has_text = true;
                 self.idle_streak = 0;
                 self.preferred_lang = lang.clone();
                 input_summary = format!("Utterance({}): \"{}\"", lang, text);
-                let analysis = SyntacticLocationSpecialist::analyze(
+                let analysis = SyntacticRelationalSpecialist::analyze(
                     &mut self.memory,
                     lang,
                     text,
                     &workspace_summary,
+                    None,
                     self.epoch,
                 )?;
                 direct_active.extend(analysis.active_concepts);
                 actions.extend(analysis.actions);
+                syntactic_vec = analysis.syntactic_vec;
+                unknown_ratio = analysis.unknown_ratio;
             }
             SensoryInput::VisualPrototype {
                 embedding,
                 label_hint,
             } => {
+                has_visual = true;
                 self.idle_streak = 0;
                 input_summary = format!("VisualPrototype(dim={})", embedding.len());
                 let vis_norm = l2_normalize(embedding);
-                let matches = self.memory.match_visual_prototype(&vis_norm, 0.25);
-                for &(cid, sim) in matches.iter().take(3) {
-                    direct_active.push((cid, sim));
-                }
-                if let (Some((lang, word)), Some(&(cid, sim))) = (label_hint, matches.first()) {
-                    let conf = self
-                        .memory
-                        .bind_lexeme_hebbian(word, lang.clone(), cid, 0.85 * sim);
-                    actions.push(CognitiveAction::BindLexeme {
-                        surface: word.clone(),
-                        lang: lang.clone(),
-                        concept: cid,
-                        confidence: conf,
-                    });
-                }
+                let vis = SpatialVisualSpecialist::analyze_visual(
+                    &mut self.memory,
+                    &vis_norm,
+                    label_hint.as_ref(),
+                );
+                direct_active.extend(vis.active_concepts);
+                actions.extend(vis.actions);
+                visual_vec = vis.visual_vec;
                 visual_part = Some(vis_norm);
             }
             SensoryInput::MultimodalEpisode {
@@ -184,6 +213,9 @@ impl CognitiveEngine {
                 text,
                 visual_embedding,
             } => {
+                has_text = true;
+                has_visual = true;
+                is_multimodal = true;
                 self.idle_streak = 0;
                 self.preferred_lang = lang.clone();
                 input_summary = format!(
@@ -193,7 +225,7 @@ impl CognitiveEngine {
                     visual_embedding.len()
                 );
                 let vis_norm = l2_normalize(visual_embedding);
-                let mm = MultimodalLanguageSpecialist::ground(
+                let mm = SpatialVisualSpecialist::ground_multimodal(
                     &mut self.memory,
                     lang,
                     text,
@@ -201,16 +233,20 @@ impl CognitiveEngine {
                 );
                 direct_active.extend(mm.active_concepts);
                 actions.extend(mm.actions);
+                visual_vec = mm.visual_vec;
 
-                let syn = SyntacticLocationSpecialist::analyze(
+                let syn = SyntacticRelationalSpecialist::analyze(
                     &mut self.memory,
                     lang,
                     text,
                     &workspace_summary,
+                    Some(&mm.visual_cat_scores),
                     self.epoch,
                 )?;
                 direct_active.extend(syn.active_concepts);
                 actions.extend(syn.actions);
+                syntactic_vec = syn.syntactic_vec;
+                unknown_ratio = syn.unknown_ratio;
                 visual_part = Some(vis_norm);
             }
         }
@@ -334,25 +370,99 @@ impl CognitiveEngine {
             }
         }
 
-        // 6. Advance burn Global Workspace on device with ONE fused GPU-to-CPU readback.
-        let sensory_t =
-            Tensor::<2>::from_data(TensorData::new(sensory_vec, [1, dim]), &self.device);
-        let memory_t =
-            Tensor::<2>::from_data(TensorData::new(memory_vec, [1, dim]), &self.device);
+        // 6. Competitive RIM bank + burn Global Workspace on device with ONE packed upload and ONE readback.
+        let causal_vec = CausalTemporalSpecialist::build_signal(
+            &self.cached_context_state,
+            &memory_vec,
+            &workspace_summary,
+            dim,
+        );
+        let (surprise_vec, surprise_norm) = SurpriseDetectorSpecialist::build_signal(
+            &sensory_vec,
+            prev_pred_vec,
+            prediction_surprise,
+            dim,
+        );
+        let memory_activity = recalled_associations
+            .first()
+            .map(|(_, _, s)| *s)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        let context_persistence = l2_norm(&self.cached_context_state).clamp(0.0, 1.0);
+        let cues = RimCueFeatures {
+            has_text: if has_text { 1.0 } else { 0.0 },
+            has_visual: if has_visual { 1.0 } else { 0.0 },
+            is_multimodal: if is_multimodal { 1.0 } else { 0.0 },
+            is_idle: if is_idle { 1.0 } else { 0.0 },
+            unknown_ratio,
+            surprise_norm,
+            memory_activity,
+            context_persistence,
+        };
+
+        let mut packed_host = Vec::with_capacity(7 * dim);
+        packed_host.extend_from_slice(&sensory_vec);
+        packed_host.extend_from_slice(&memory_vec);
+        packed_host.extend_from_slice(&self.cached_context_state);
+        packed_host.extend_from_slice(&syntactic_vec);
+        packed_host.extend_from_slice(&visual_vec);
+        packed_host.extend_from_slice(&causal_vec);
+        packed_host.extend_from_slice(&surprise_vec);
+
+        let packed = Tensor::<2>::from_data(TensorData::new(packed_host, [7, dim]), &self.device);
+        let sensory_t = packed.clone().slice([0..1, 0..dim]);
+        let memory_t = packed.clone().slice([1..2, 0..dim]);
+        let context_t = packed.clone().slice([2..3, 0..dim]);
+        let sp_inputs = [
+            packed.clone().slice([3..4, 0..dim]),
+            packed.clone().slice([4..5, 0..dim]),
+            packed.clone().slice([5..6, 0..dim]),
+            packed.slice([6..7, 0..dim]),
+        ];
+
+        let (next_rim_states, workspace_write, sparse_weights) = self.rim_bank.forward_step_single(
+            self.rim_states.clone(),
+            sensory_t.clone(),
+            memory_t.clone(),
+            context_t,
+            &sp_inputs,
+            cues,
+        );
+
+        let has_sensory_signal = !is_idle && l2_norm(&sensory_vec) > 1e-4;
+        let has_memory_signal = l2_norm(&memory_vec) > 1e-4;
+        let effective_sensory = if has_sensory_signal {
+            l2_normalize_rows(sensory_t * 0.80 + workspace_write.clone() * 0.20, dim)
+        } else {
+            sensory_t
+        };
+        let effective_memory = if has_memory_signal {
+            l2_normalize_rows(memory_t * 0.85 + workspace_write * 0.15, dim)
+        } else {
+            workspace_write * 0.15
+        };
 
         let (next_slots, next_pred, next_context) =
             self.model
-                .forward_step_full(self.slots.clone(), sensory_t, memory_t);
+                .forward_step_full(self.slots.clone(), effective_sensory, effective_memory);
 
-        let combined = Tensor::cat(vec![next_slots.clone(), next_pred, next_context], 0);
+        let slots_count = self.config.num_slots.max(1);
+        let slots_len = slots_count * dim;
+        let combined = Tensor::cat(
+            vec![
+                next_slots.clone().reshape([slots_len]),
+                next_pred.reshape([dim]),
+                next_context.reshape([dim]),
+                sparse_weights.reshape([NUM_SPECIALISTS]),
+            ],
+            0,
+        );
         let combined_vals = combined
             .try_into_data()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
             .try_to_vec::<f32>()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
 
-        let slots_count = self.config.num_slots.max(1);
-        let slots_len = slots_count * dim;
         let mut slot_norm_sum = 0.0f32;
         let mut next_summary = vec![0.0f32; dim];
         if let Some(slot_slice) = combined_vals.get(..slots_len) {
@@ -377,12 +487,30 @@ impl CognitiveEngine {
             .map(|s| s.to_vec())
             .unwrap_or_else(|| vec![0.0; dim]);
 
+        let mut active_specialists = Vec::new();
+        if let Some(w_slice) =
+            combined_vals.get(slots_len + dim * 2..slots_len + dim * 2 + NUM_SPECIALISTS)
+        {
+            for (idx, &w) in w_slice.iter().enumerate() {
+                if w > 1e-4 {
+                    if let Some(kind) = SpecialistKind::from_index(idx) {
+                        self.rim_activation_counts[idx] =
+                            self.rim_activation_counts[idx].saturating_add(1);
+                        active_specialists.push((kind, w));
+                    }
+                }
+            }
+        }
+        active_specialists.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
         self.slots = next_slots;
+        self.rim_states = next_rim_states;
         self.cached_workspace_summary = next_summary;
         self.cached_prev_pred = next_pred_vec;
         self.cached_context_state = next_context_vec;
+        self.cached_prev_sensory = sensory_vec;
 
-        // 6. Select cognitive actions for telemetry.
+        // 7. Select cognitive actions for telemetry.
         let active_concepts: Vec<(ConceptId, String, f32)> = working_list
             .iter()
             .take(6)
@@ -426,6 +554,7 @@ impl CognitiveEngine {
             recalled_associations,
             workspace_energy,
             prediction_surprise,
+            active_specialists,
             actions,
         })
     }
@@ -659,5 +788,187 @@ mod tests {
         assert!(slept, "expected ConsolidateSleep action during Idle streak");
         assert!(engine.sleep_cycles() >= 1);
         assert!(engine.memory().mean_synapse_degree() <= 48.0);
+    }
+
+    #[test]
+    fn zero_shot_multi_category_induction_exceeds_85_percent_on_unseen_frames() {
+        let device = Device::flex();
+        device.seed(42);
+        let config = WorkspaceConfig::default();
+        let base_mem = seed_english_lexicon(config.dim);
+        let base_model = WorkspaceModel::new(&config, &device);
+        let cases = crate::specialists::zero_shot_unseen_test_frames();
+        assert_eq!(cases.len(), 40);
+
+        let report = crate::specialists::evaluate_zero_shot_generalization(&base_mem, &cases)
+            .expect("zero-shot benchmark succeeds");
+        assert!(
+            report.overall_accuracy >= 0.85,
+            "expected overall unseen-frame accuracy >= 0.85, got {:.3}, misses={:?}",
+            report.overall_accuracy,
+            report.misses
+        );
+        for (cat, ok, total) in report.per_category {
+            let acc = ok as f32 / (total.max(1) as f32);
+            assert!(
+                acc >= 0.80,
+                "expected {:?} accuracy >= 0.80, got {ok}/{total} ({acc:.3}), misses={:?}",
+                cat,
+                report.misses
+            );
+        }
+        assert!(
+            report.mean_prototype_cosine > 0.45,
+            "expected mean prototype alignment > 0.45, got {:.3}",
+            report.mean_prototype_cosine
+        );
+
+        // Also validate representative unseen frames end-to-end through live CognitiveEngine.
+        let mut engine = CognitiveEngine::new(base_model, base_mem, config, device);
+        let en = LanguageTag::en();
+        for (frame, surface, expected) in [
+            ("she arrived at the kaldor", "kaldor", SemanticCategory::Location),
+            ("he saw his draxel inside the castle", "draxel", SemanticCategory::PhysicalObject),
+            ("the traveler quickly skarned toward the river", "skarned", SemanticCategory::Action),
+            ("she walked into the brumish forest", "brumish", SemanticCategory::Property),
+        ] {
+            let t = engine
+                .step(SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: frame.to_string(),
+                })
+                .expect("live engine utterance succeeds");
+            let induced = t.actions.iter().find_map(|a| match a {
+                CognitiveAction::InduceConcept {
+                    surface: s,
+                    category,
+                    ..
+                } if s == surface => Some(*category),
+                _ => None,
+            });
+            assert_eq!(
+                induced,
+                Some(expected),
+                "expected '{surface}' in '{frame}' to induce {expected:?}, got {:?}",
+                t.actions
+            );
+        }
+    }
+
+    #[test]
+    fn multimodal_visual_context_disambiguates_zero_shot_induction() {
+        let device = Device::flex();
+        device.seed(31);
+        let config = WorkspaceConfig::default();
+        let en = LanguageTag::en();
+
+        // Ambiguous frame ("she rested on the <nonce>") with Location visual (castle) -> Location.
+        let mem_loc = seed_english_lexicon(config.dim);
+        let castle_id = mem_loc.lookup_lexeme(&en, "castle").unwrap()[0].0;
+        let castle_vis = mem_loc.visual_prototype(castle_id).unwrap().to_vec();
+        let model_loc = WorkspaceModel::new(&config, &device);
+        let mut engine_loc = CognitiveEngine::new(model_loc, mem_loc, config.clone(), device.clone());
+        let tel_loc = engine_loc
+            .step(SensoryInput::MultimodalEpisode {
+                lang: en.clone(),
+                text: "she rested on the glimval".to_string(),
+                visual_embedding: castle_vis,
+            })
+            .expect("multimodal location disambiguation succeeds");
+        let cat_loc = tel_loc.actions.iter().find_map(|a| match a {
+            CognitiveAction::InduceConcept {
+                surface, category, ..
+            } if surface == "glimval" => Some(*category),
+            _ => None,
+        });
+        assert_eq!(
+            cat_loc,
+            Some(SemanticCategory::Location),
+            "expected castle visual context to steer 'glimval' to Location, actions={:?}",
+            tel_loc.actions
+        );
+
+        // Same ambiguous frame with PhysicalObject visual (cup) -> PhysicalObject.
+        let mem_obj = seed_english_lexicon(config.dim);
+        let cup_id = mem_obj.lookup_lexeme(&en, "cup").unwrap()[0].0;
+        let cup_vis = mem_obj.visual_prototype(cup_id).unwrap().to_vec();
+        let model_obj = WorkspaceModel::new(&config, &device);
+        let mut engine_obj = CognitiveEngine::new(model_obj, mem_obj, config, device);
+        let tel_obj = engine_obj
+            .step(SensoryInput::MultimodalEpisode {
+                lang: en,
+                text: "she rested on the zargcup".to_string(),
+                visual_embedding: cup_vis,
+            })
+            .expect("multimodal object disambiguation succeeds");
+        let cat_obj = tel_obj.actions.iter().find_map(|a| match a {
+            CognitiveAction::InduceConcept {
+                surface, category, ..
+            } if surface == "zargcup" => Some(*category),
+            _ => None,
+        });
+        assert_eq!(
+            cat_obj,
+            Some(SemanticCategory::PhysicalObject),
+            "expected cup visual context to steer 'zargcup' to PhysicalObject, actions={:?}",
+            tel_obj.actions
+        );
+    }
+
+    #[test]
+    fn cognitive_engine_emits_sparse_rim_telemetry_across_modalities() {
+        let device = Device::flex();
+        device.seed(42);
+        let config = WorkspaceConfig::default();
+        let model = WorkspaceModel::new(&config, &device);
+        let mem = seed_english_lexicon(config.dim);
+        let en = LanguageTag::en();
+        let beach_id = mem.lookup_lexeme(&en, "beach").unwrap()[0].0;
+        let beach_vis = mem.visual_prototype(beach_id).unwrap().to_vec();
+
+        let mut engine = CognitiveEngine::new(model, mem, config, device);
+
+        let t_text = engine
+            .step(SensoryInput::Utterance {
+                lang: en,
+                text: "the traveler walked toward valdris".to_string(),
+            })
+            .expect("text step succeeds");
+        assert_eq!(t_text.active_specialists.len(), 2);
+        assert!(
+            t_text
+                .active_specialists
+                .iter()
+                .any(|(k, _)| *k == SpecialistKind::SyntacticRelational),
+            "expected SyntacticRelational among active specialists, got {:?}",
+            t_text.active_specialists
+        );
+
+        let t_vis = engine
+            .step(SensoryInput::VisualPrototype {
+                embedding: beach_vis,
+                label_hint: None,
+            })
+            .expect("visual step succeeds");
+        assert_eq!(t_vis.active_specialists.len(), 2);
+        assert!(
+            t_vis
+                .active_specialists
+                .iter()
+                .any(|(k, _)| *k == SpecialistKind::SpatialVisual),
+            "expected SpatialVisual among active specialists, got {:?}",
+            t_vis.active_specialists
+        );
+
+        let t_idle = engine.step(SensoryInput::Idle).expect("idle step succeeds");
+        assert_eq!(t_idle.active_specialists.len(), 2);
+        assert!(
+            t_idle
+                .active_specialists
+                .iter()
+                .any(|(k, _)| *k == SpecialistKind::CausalTemporal),
+            "expected CausalTemporal among active specialists on Idle, got {:?}",
+            t_idle.active_specialists
+        );
     }
 }

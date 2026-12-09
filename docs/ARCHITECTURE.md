@@ -1,6 +1,6 @@
 # `noema` — Living Architecture & Technical Decisions
 
-> **Status:** Post-Milestone 3 Baseline (2026-12-09)  
+> **Status:** Post-Milestone 4 Baseline (2026-12-09)  
 > **Target Hardware:** Minisforum MS-S1 AI Pro — AMD Strix Halo (`AMD Radeon 8060S Graphics`, `RADV STRIX_HALO` / Mesa 26.2.7 Vulkan 1.4, **32 GiB dedicated VRAM** + **15.48 GiB GTT** / **30 GiB CPU System RAM** with zram)  
 > **Origin:** Evolved directly from the January 2016 conceptual notes preserved in [`ORIGIN_2016.md`](ORIGIN_2016.md).
 
@@ -38,21 +38,22 @@ Instead of predicting surface subword tokens in a stateless request/response pas
 
 ---
 
-## 2. Current System Design (Post-Milestone 3)
+## 2. Current System Design (Post-Milestone 4)
 
 ### 2.1 Workspace Crate Graph
 
 ```text
                        ┌──────────────────┐
-                       │    noema-cli     │  doctor | demo | train-grounding | train-jepa | grounded-demo | bench-vram
+                       │    noema-cli     │  doctor | demo | train-grounding | train-jepa | train-rim | grounded-demo | bench-vram
                        └────┬────────┬────┘
                             │        │
             ┌───────────────▼──┐   ┌─▼──────────────────┐
             │ noema-workspace  │   │  noema-grounding   │  burn 0.22.1 (wgpu Vulkan / flex CPU)
             │ Multi-Scale Slots│   │  VisionBackbone    │
             │ VICReg + BPTT    │   │  DefProjector      │
-            │ VramMemoryIndex  │   │  InfoNCE + Hydrate │
-            │ Engine + Spec.   │   └───────┬──────┬─────┘
+            │ RimSpecialistBank│   │  InfoNCE + Hydrate │
+            │ VramMemoryIndex  │   └───────┬──────┬─────┘
+            │ Engine + 4 Specs │           │      │
             └───────┬──────────┘           │      │
                     └──────┬───────────────┘      │
                            ▼                      ▼
@@ -66,25 +67,25 @@ Instead of predicting surface subword tokens in a stateless request/response pas
                           └──────────┬───────────┘
                                      ▼
                            ┌──────────────────┐
-                           │    noema-core    │  ConceptId, SensoryInput, CognitiveAction,
-                           │                  │  DEFAULT_CONCEPT_DIM=256, POS morphology
+                           │    noema-core    │  ConceptId, SpecialistKind, SensoryInput,
+                           │                  │  CognitiveAction, DEFAULT_CONCEPT_DIM=256
                            └──────────────────┘
 ```
 
 | Crate | Path | Neural / GPU | Responsibility |
 |---|---|---|---|
-| `noema-core` | [`crates/noema-core/src/lib.rs`](../crates/noema-core/src/lib.rs) | No | Domain types (`ConceptId`, `LanguageTag`, `PartOfSpeech`, `SemanticCategory`, `SemanticRelationKind`, `ConceptNode`, `SensoryInput`, `CognitiveAction` incl. `ConsolidateSleep`, `EpochTelemetry`), POS-tagged English inflection candidates (`english_lemma_candidates_with_pos`), L2/cosine/hash primitives, `DEFAULT_CONCEPT_DIM = 256`. |
-| `noema-memory` | [`crates/noema-memory/src/lib.rs`](../crates/noema-memory/src/lib.rs) | No | Dual-tier `AssociativeMemory`: contiguous `[N * dim]` concept embeddings, compact row-indexed Hebbian adjacency graph, multilingual lexicon + POS-hinted sense disambiguation, rich `EpisodicTrace` Hopfield ring buffer (`default 1,024` / `2,048` hydrated), homeostatic synaptic scaling & symmetric pruning (`apply_homeostasis`), offline sleep consolidation (`consolidate_sleep`), zero-shot `induce_concept`, and 64d starter `seed_english_lexicon`. |
+| `noema-core` | [`crates/noema-core/src/lib.rs`](../crates/noema-core/src/lib.rs) | No | Domain types (`ConceptId`, `SpecialistKind`, `LanguageTag`, `PartOfSpeech`, `SemanticCategory`, `SemanticRelationKind`, `ConceptNode`, `SensoryInput`, `CognitiveAction` incl. `ConsolidateSleep`, `EpochTelemetry` w/ `active_specialists`), POS-tagged English inflection candidates (`english_lemma_candidates_with_pos`), L2/cosine/hash primitives, `DEFAULT_CONCEPT_DIM = 256`. |
+| `noema-memory` | [`crates/noema-memory/src/lib.rs`](../crates/noema-memory/src/lib.rs) | No | Dual-tier `AssociativeMemory`: contiguous `[N * dim]` concept embeddings, compact row-indexed Hebbian adjacency graph, multilingual lexicon + POS-hinted sense disambiguation, rich `EpisodicTrace` Hopfield ring buffer (`default 1,024` / `2,048` hydrated), `category_prototype` & `visual_category_similarities`, homeostatic synaptic scaling & symmetric pruning (`apply_homeostasis`), offline sleep consolidation (`consolidate_sleep`), zero-shot `induce_concept`, and expanded starter `seed_english_lexicon`. |
 | `noema-ingest` | [`crates/noema-ingest/src/lib.rs`](../crates/noema-ingest/src/lib.rs) | No | Streaming dataset downloader (`download.rs`), Princeton WordNet 3.0 WNDB parser (`wordnet.rs`), CIFAR-100 binary loader (`cifar100.rs`), and 100/100 coarse-disambiguated CIFAR-to-WordNet alignment. |
-| `noema-grounding` | [`crates/noema-grounding/src/lib.rs`](../crates/noema-grounding/src/lib.rs) | Yes (`burn`) | Feature hashing & CIFAR-100 augmentation (`features.rs`), shared `VisionBackbone` + `DefinitionProjector` (`model.rs`), WordNet subgraph BFS + full-corpus top-up up to `100,000+` synsets (`lexicon.rs`), joint contrastive trainer (`train.rs`), validation & free-text probes (`eval.rs`), `.bpk` checkpointing, and `hydrate_grounded_memory` (`hydrate.rs`). |
-| `noema-workspace` | [`crates/noema-workspace/src/lib.rs`](../crates/noema-workspace/src/lib.rs) | Yes (`burn`) | Multi-timescale `WorkspaceModel` + `.bpk` checkpointing (`model.rs`), VICReg anti-collapse + Truncated BPTT `train_jepa_bptt` + 30-epoch persistence probes (`world_model.rs`), GPU-resident `VramMemoryIndex` (`vram_memory.rs`), POS-hinted `SyntacticLocationSpecialist` & `MultimodalLanguageSpecialist` (`specialists.rs`), single-readback `CognitiveEngine` with context-primed recall & sleep trigger (`engine.rs`). |
-| `noema-cli` | [`crates/noema-cli/src/main.rs`](../crates/noema-cli/src/main.rs) | Yes (`burn`) | Hardware probe (`doctor`), Milestone 0 64d showcase (`demo`), Milestone 1 GPU training (`train-grounding`), Milestone 3 self-supervised JEPA world-model trainer + 30-epoch probes (`train-jepa`), 5-act 256d showcase (`grounded-demo`), and 100k+ VRAM latency & throughput suite (`bench-vram`). |
+| `noema-grounding` | [`crates/noema-grounding/src/lib.rs`](../crates/noema-grounding/src/lib.rs) | Yes (`burn`) | Feature hashing & CIFAR-100 augmentation (`features.rs`), shared `VisionBackbone` + `DefinitionProjector` (`model.rs`), WordNet subgraph BFS + full-corpus top-up up to `100,000+` synsets (`lexicon.rs`), joint contrastive trainer (`train.rs`), validation & free-text probes (`eval.rs`), `.bpk` checkpointing, and closed-class-safe `hydrate_grounded_memory` (`hydrate.rs`). |
+| `noema-workspace` | [`crates/noema-workspace/src/lib.rs`](../crates/noema-workspace/src/lib.rs) | Yes (`burn`) | Multi-timescale `WorkspaceModel` + `.bpk` checkpointing (`model.rs`), VICReg anti-collapse + Truncated BPTT `train_jepa_bptt` + 30-epoch persistence probes (`world_model.rs`), GPU-resident `VramMemoryIndex` (`vram_memory.rs`), competitive Top-2 [`RimSpecialistBank`](../crates/noema-workspace/src/rim.rs) (`rim.rs`), 4 cognitive specialists & 4-category zero-shot induction suite (`specialists.rs`), single-readback `CognitiveEngine` with RIM routing + context-primed recall & sleep trigger (`engine.rs`). |
+| `noema-cli` | [`crates/noema-cli/src/main.rs`](../crates/noema-cli/src/main.rs) | Yes (`burn`) | Hardware probe (`doctor`), Milestone 0 64d showcase (`demo`), Milestone 1 GPU training (`train-grounding`), Milestone 3 self-supervised JEPA world-model trainer (`train-jepa`), Milestone 4 competitive RIM trainer + 4-category WordNet zero-shot benchmark (`train-rim`), 5-act 256d showcase (`grounded-demo`), and 100k+ VRAM latency & throughput suite (`bench-vram`). |
 
 ---
 
 ### 2.2 Continuous Epoch Loop (`CognitiveEngine::step`)
 
-`CognitiveEngine` ([`crates/noema-workspace/src/engine.rs`](../crates/noema-workspace/src/engine.rs)) converts `WorkspaceModel` into strict inference mode (`device.without_autodiff()` + `model.valid()`) and mirrors `AssociativeMemory` into GPU buffers via [`VramMemoryIndex`](../crates/noema-workspace/src/vram_memory.rs) (`device = IntegratedGpu(0)`), performing **only one fused GPU-to-CPU readback per epoch** (`Tensor::cat([next_slots, next_pred, next_context], 0)`).
+`CognitiveEngine` ([`crates/noema-workspace/src/engine.rs`](../crates/noema-workspace/src/engine.rs)) converts both `WorkspaceModel` and `RimSpecialistBank` into strict inference mode (`device.without_autodiff()` + `.valid()`) and mirrors `AssociativeMemory` into GPU buffers via [`VramMemoryIndex`](../crates/noema-workspace/src/vram_memory.rs) (`device = IntegratedGpu(0)`), performing **one packed `[7, dim]` upload** and **one fused 1D GPU-to-CPU readback per epoch** (`Tensor::cat([next_slots, next_pred, next_context, sparse_weights], 0)`).
 
 Each tick (`step(&mut self, input: SensoryInput)`) executes a deterministic 6-stage epoch:
 
@@ -115,14 +116,12 @@ Each tick (`step(&mut self, input: SensoryInput)`) executes a deterministic 6-st
      (down-ranking repeatedly replayed low-surprise traces where `replay_count >= 3 && surprise < 0.15`).
    - Runs one batched `[Q, dim] × [dim, N]` GPU GEMM (`search_semantic_batch_topk`, `top_k = 4`, `min_sim = 0.35`) to discover semantic bridges in VRAM.
    - Calls `AssociativeMemory::consolidate_sleep` (global decay `0.02`, surprise-weighted Hebbian replay, bridge wiring, `apply_homeostasis` degree cap `<= 48`, strict symmetry) and emits `CognitiveAction::ConsolidateSleep`.
-6. **Multi-Timescale Global Workspace Neural Step (`WorkspaceModel::forward_step_full`):**
-   - Breaks symmetry across the $K$ slots via learned `slot_embed` (`[K, dim]`) and concatenates `[slots, sensory, memory, slot_embed]` (`4 * dim`).
-   - Applies convex `sigmoid` keep-gate biased linearly across timescales (`keep_bias` from `-0.4` on fast sensory slot `0` up to `+2.0` on slow persistent context slot $K - 1$) against `tanh` candidate + per-slot `LayerNorm`:
-     $$g_t = \sigma(W_g X_t + b_{\text{keep}}), \qquad \tilde{h}_t = \tanh(W_c X_t)$$
-     $$\text{slots}_{t+1} = \operatorname{LayerNorm}\!\big(g_t \odot \text{slots}_t + (1 - g_t) \odot \tilde{h}_t\big)$$
-   - **JEPA 1-Step Prediction Head:** pools all $K$ slots (`mean_dim(1)`), projects `Linear(dim, dim) -> GELU -> Linear(dim, dim)` → L2-normalized unit `pred_next`.
-   - **Slow Persistent Context Head:** pools slow slots $K/2 \dots K-1$, projects `Linear(dim, dim) -> GELU -> Linear(dim, dim)` → L2-normalized unit `context_state`.
-   - Concatenates `[next_slots, next_pred, next_context]` along axis `0`, executes ONE GPU readback, updates host caches (`cached_workspace_summary`, `cached_prev_pred`, `cached_context_state`, `workspace_energy`), and emits `EpochTelemetry`.
+6. **Competitive RIM Gating & Multi-Timescale Global Workspace (`RimSpecialistBank` + `WorkspaceModel`):**
+   - `CausalTemporalSpecialist` blends `cached_context_state`, `memory_vec`, and `workspace_summary`; `SurpriseDetectorSpecialist` computes normalized prediction error residual `l2_normalize(sensory_vec - prev_pred_vec)`.
+   - Packs `[sensory, memory, context_state, syn_vec, vis_vec, causal_vec, surprise_vec]` in a single `[7, dim]` tensor upload and advances `RimSpecialistBank::forward_step_single` (`k = 2` active winners) producing `workspace_write` and `sparse_weights`.
+   - On non-idle stimulus ticks, blends `effective_sensory = normalize(0.80 * sensory + 0.20 * workspace_write)`; on `Idle` ticks keeps `effective_sensory = 0` so persistent 30-epoch spatial/contextual dynamics remain intact, modulating `effective_memory` (`0.85 * memory + 0.15 * workspace_write`).
+   - Advances `WorkspaceModel::forward_step_full` (learned `slot_embed`, multi-timescale `keep_bias` `-0.4..+2.0`, per-slot `LayerNorm`, L2-normalized `pred_next` + slow `context_state`).
+   - Flattens and concatenates `[next_slots, next_pred, next_context, sparse_weights]` along axis `0`, executes ONE GPU readback, records active `SpecialistKind` winners and host caches, and emits `EpochTelemetry`.
 
 #### Self-Supervised JEPA World-Model Training (`world_model.rs` & `noema train-jepa`)
 - **Checkpoint Serialization:** Saves/loads trained weights via Burn `.bpk` (`ModuleRecord`, default `data/checkpoints/workspace_jepa_256d.bpk`; automatically loaded by `noema grounded-demo` when present).
@@ -181,20 +180,35 @@ Addresses the 2016 design question *"como é feito a classificação em massa de
     $$\mathcal{L}_{\text{rel}} = 0.20 \cdot \mathbb{E}_{(u,v)}\!\left[\max(0,\; 0.35 - \langle u, v \rangle)^2\right]$$
 - **Serialization & Memory Hydration ([`hydrate.rs`](../crates/noema-grounding/src/hydrate.rs)):**
   - Saves/loads checkpoints in Burn `.bpk` format via `ModuleRecord` (`data/checkpoints/grounding_256d.bpk`).
-  - `hydrate_grounded_memory` encodes all `SelectedLexicon` concepts in `1024`-sized GPU batches, computes `32`-sample averaged `VisionBackbone` prototypes per CIFAR class, binds lemmas (and `spaced` underscores plus `"fridge"` alias), raises episodic capacity to `2,048`, wires WordNet relation edges as symmetric Hebbian synapses (`0.72`), registers `WordNetCorpus` exceptions, and seeds 16 English closed-class function words omitted by WordNet → yielding **4,015–100,010+ hydrated concepts** in `AssociativeMemory(256)`.
+  - `hydrate_grounded_memory` encodes all `SelectedLexicon` concepts in `1024`-sized GPU batches, computes `32`-sample averaged `VisionBackbone` prototypes per CIFAR class, binds lemmas (and `spaced` underscores plus `"fridge"` alias), raises episodic capacity to `2,048`, wires WordNet relation edges as symmetric Hebbian synapses (`0.72`), registers `WordNetCorpus` exceptions, and seeds closed-class English function words omitted by WordNet (`canonical_pos`-aware insertion so e.g. WordNet `"can"`/`"in"`/`"a"`/`"will"` nouns never mask determiner/preposition/modal senses) → yielding **4,071–100,069+ hydrated concepts** in `AssociativeMemory(256)`.
 
 ---
 
 ### 2.4 Lexical Resolution & Cross-Lingual Grounding
 
-1. **POS-Aware Resolution Cascade (`AssociativeMemory::resolve_lexeme_with_hint`):**
-   - Exact `(LanguageTag, normalized_surface)` lookup → registered irregular `exceptions` (`geese -> goose`, WNDB `*.exc`) → POS-tagged English morphological fallback (`english_lemma_candidates_with_pos`: `-ies`, `-ied`, `-ed`, `-ing`, `-es`, `-s`, plus common irregular verbs/nouns).
-   - `SyntacticLocationSpecialist` supplies syntactic `pos_hint` from the preceding resolved tag (`Determiner | SpatialPreposition -> Noun`; `Noun | ProperNoun | Pronoun -> Verb`), and morphological verb tags (`MotionVerb` / `Verb`) outrank unrelated primary nominal homographs (`"walked"` → motion verb `walk`/`take_the_air` instead of noun `base_on_balls`).
-2. **Zero-Shot Location Induction (`SyntacticLocationSpecialist`):**
-   - Scans resolved POS tags for spatial syntactic frames preceding an unknown word — e.g., `[MotionVerb | Verb] + [SpatialPreposition] + [Determiner?] + [Unknown]` or `[SpatialPreposition] + [Determiner?] + [Unknown]`.
-   - Calls `AssociativeMemory::induce_concept` blending `SemanticCategory::Location` anchor (`0.55`), surface hash basis (`0.35`), and active workspace context (`0.25`), registers the new `ConceptId`, binds `(lang, surface)`, and wires Hebbian synapses to active neighbors and `"place"`.
-3. **One-Shot Cross-Lingual Binding (`MultimodalLanguageSpecialist`):**
-   - Given `MultimodalEpisode { lang, text, visual_embedding }`, matches `visual_embedding` against stored `visual_prototypes` (`cos >= 0.25`) and binds unknown surface words in `lang` (e.g., `pt:"floresta"`) directly onto the matched visual `ConceptId` without touching weights or English bindings.
+1. **Bidirectional POS-Aware Resolution Cascade (`AssociativeMemory::resolve_lexeme_with_hint` + `SyntacticRelationalSpecialist`):**
+   - Pass 1a resolves `(LanguageTag, normalized_surface)` → irregular `exceptions` → morphological verb/noun candidates (`english_lemma_candidates_with_pos`) using left-context syntactic POS hints.
+   - Pass 1b applies bidirectional lookahead refinement (disambiguating modal verbs vs CIFAR/WordNet nouns, pre-nominal adjectives vs verb homographs like `"warm"` before unknown noun heads, and finite verbs before determiners/prepositions).
+2. **4-Category Zero-Shot Concept Induction (`classify_unknown_in_frame`):**
+   - Uses left/right anchor extraction (skipping known adjectives and degree adverbs via `resolve_anchors_left`), prior-clause `MotionVerb` spatial vs infinitive `"to"` disambiguation, subword morphology, and visual category cosine similarity (`AssociativeMemory::visual_category_similarities`) to induce unknown words across **`Location`**, **`PhysicalObject`**, **`Action`**, and **`Property`** above margin thresholds (`score >= 1.6`, `margin >= 0.25`), linking them to category prototypes (`category_prototype`) and canonical anchors (`place`, `object`/`thing`, `action`, `property`).
+3. **One-Shot Cross-Lingual Binding (`SpatialVisualSpecialist` / `MultimodalLanguageSpecialist`):**
+   - Given `MultimodalEpisode { lang, text, visual_embedding }`, matches `visual_embedding` against stored `visual_prototypes` (`cos >= 0.25`), exposes 4-category visual similarities for multimodal disambiguation, and binds single/pair foreign surface words in `lang` (e.g., `pt:"floresta"`) directly onto the matched visual `ConceptId` without touching weights or English bindings.
+
+---
+
+### 2.5 Competitive RIM Specialists (`crates/noema-workspace/src/rim.rs`)
+
+Transforms modular specialists into **4 independent Recurrent Independent Mechanisms (`RimCell`)** competing via sparse Top-2 routing (`RimSpecialistBank`, saved as `data/checkpoints/rim_specialists_256d.bpk` and auto-loaded by `noema grounded-demo`):
+
+- **4 Independent Mechanisms (`SpecialistKind`):**
+  1. `SyntacticRelational` (`keep_bias = 0.0`): lexical/syntactic relations and zero-shot argument induction.
+  2. `SpatialVisual` (`keep_bias = 0.2`): visual prototype perception and spatial-object multimodal disambiguation.
+  3. `CausalTemporal` (`keep_bias = 1.4`): slow workspace continuity and episodic memory carryover across `Idle` ticks.
+  4. `SurpriseDetector` (`keep_bias = -0.3`): latent JEPA prediction residual $z_t - \hat{z}_t$ detecting sudden context shifts and novel inputs.
+- **Zero-Readback GPU Top-$k$ Competition & Strict State Freeze:**
+  - Key-value router queries (`router_hidden -> router_query` dot `specialist_keys`) combine with modality/surprise inductive priors (`RimCueFeatures::prior_logits * 1.25`).
+  - Rank counts computed purely in Vulkan tensors via pairwise `greater` + `lower_elem(k)` with deterministic index tie-breaking (zero GPU-to-CPU barriers during competition), followed by finite `-1e4` masking, masked sparse `softmax`, and sparse cross-specialist attention (`comm_q/k/v/out` + `LayerNorm`) over active winners only.
+  - Unselected specialists (`topk_mask == 0.0`) remain **strictly frozen** (`next_states = mask * comm_updated + (1 - mask) * prev_states`), ensuring modular parameter & state isolation.
 
 ---
 
@@ -285,11 +299,37 @@ Addresses the 2016 design question *"como é feito a classificação em massa de
   3. Normalize device/autodiff entry inside `train_jepa_bptt` cleanly via `model = model.valid().to_device(&train_device).train();` so weights initialized on either plain or autodiff devices transition safely as tracked leaves.
 - **Consequences:** Held-out `train-jepa` drops prediction loss `1.0183 -> 0.5260` and context loss `0.9669 -> 0.3642` in 18 GPU epochs (`~0.85s/epoch`) with diverse slots (`slot_cos = 0.088`) and holds scenes across `10–30` silent/distractor ticks while switching smoothly on new locations.
 
+### ADR-011 — Competitive RIM Specialists via Zero-Readback GPU Top-$k$ Masking & Closed-Class Homograph Safety
+- **Status:** Accepted (Milestone 4)
+- **Context:** Scaling modular cognition beyond 2 deterministic specialists required 4 truly independent recurrent specialists (`SyntacticRelational`, `SpatialVisual`, `CausalTemporal`, `SurpriseDetector`) competing cleanly on every epoch without (a) CPU readback synchronization stalls in the inner `CognitiveEngine` loop, (b) `0 * -inf = NaN` explosions under masked attention, or (c) state drift in unselected specialists. Separately, real Princeton WordNet `data.noun` indexes chemical/unit/CIFAR homographs for English closed-class words (`"a"`, `"an"`, `"in"`, `"at"`, `"he"`, `"it"`, `"can"`, `"will"`, `"are"`), and `warm` appears in `data.verb` before `data.adj`, causing `if lookup_lexeme().is_none()` and single-pass left hints to misclassify function/modifier tokens on real 256d WordNet runs.
+- **Decision:**
+  1. Implement `RimSpecialistBank` ([`crates/noema-workspace/src/rim.rs`](../crates/noema-workspace/src/rim.rs)) using 4 unshared `RimCell` modules, key-value neural routing + `RimCueFeatures` priors, pure-tensor Top-$k$ ranking (`tie_broken` pairwise `greater` + `lower_elem(k)` with zero CPU readback), finite `-1e4` masked sparse softmax + key-masked cross-specialist attention, and exact frozen state blend `next_states = mask * updated + (1 - mask) * prev_states`.
+  2. Pack all 7 epoch input vectors into one `[7, dim]` host->GPU tensor upload and merge `sparse_weights` into `CognitiveEngine`'s single fused 1D GPU->CPU readback.
+  3. Expand closed-class seeding in `hydrate.rs` to check `canonical_pos == pos` (rather than `is_none()`) and add Pass 1b bidirectional POS disambiguation in [`SyntacticRelationalSpecialist`](../crates/noema-workspace/src/specialists.rs) plus 4-category compositional zero-shot induction with visual category scores.
+- **Consequences:** `noema train-rim` reaches **100.0% Top-2 routing match**, balanced utilization `[33%, 17%, 25%, 25%]`, **40/40 (100.0%)** unseen syntactic zero-shot induction across all 4 categories on real `4,071`-concept 256d WordNet (`mean cos = 0.842`), and keeps `100,069`-concept VRAM execution at **`3.471 ms/epoch`** (`p95 = 4.055 ms`).
+
 ---
 
 ## 4. Verified Baselines & Benchmark History
 
 All measurements below were directly observed after their respective final commits on `AMD Radeon 8060S Graphics (RADV STRIX_HALO | backend=Vulkan | driver=radv Mesa 26.2.7)`.
+
+### Test & Lint Baseline (Milestone 4, `2026-12-09`)
+- **Tests (`cargo test -- --test-threads=1`):** **28/28 tests passed, 0 failed, 0 compiler warnings** (`noema-core`: 3, `noema-memory`: 5, `noema-ingest`: 2, `noema-grounding`: 2 in `5.63s`, `noema-workspace`: 16 in `6.72s` — includes `rim_sparse_topk_gating_freezes_inactive_specialists`, `rim_router_specializes_by_input_modality`, `rim_training_improves_routing_and_balances_specialists`, `rim_checkpoint_save_and_load_roundtrip`, `zero_shot_multi_category_induction_exceeds_85_percent_on_unseen_frames`, `multimodal_visual_context_disambiguates_zero_shot_induction`, `cognitive_engine_emits_sparse_rim_telemetry_across_modalities`, and all 4 continuous loop invariants).
+- **Clippy (`cargo clippy -p noema-core -p noema-memory -p noema-workspace -p noema-cli --no-deps --all-targets -- -D warnings`):** **exits 0 with 0 warnings**. *(Pre-existing Milestone 1 lints remain in untouched `noema-ingest/src/cifar100.rs`.)*
+
+### Milestone 4 Competitive RIM Training & 256d Zero-Shot Benchmark (`train-rim --epochs 20 --concepts 4000`)
+- **Dataset & Architecture:** `4,071` hydrated WordNet concepts; `240` Train + `60` Held-Out Val episodes (length `16`) using real WordNet semantics and CIFAR-100 `train.bin`/`test.bin` visual vectors; 4 competing RIM cells with Top-2 sparse gating (`~1.39s/epoch` on GPU after shader warmup, saved to `data/checkpoints/rim_specialists_256d.bpk`).
+- **Convergence:** `train_loss`: `1.5167 -> 0.7084`; held-out `val_route`: `0.7891 -> 0.6677`; held-out `val_write` cosine loss: `0.6194 -> 0.0412`; **held-out `val_top2`: `100.0%`**; balanced specialist shares **`[syn=33%, vis=17%, cau=25%, sur=25%]`**.
+- **Held-Out 4-Category Zero-Shot Concept Induction (`256d` WordNet, 40 unseen syntactic frames):**
+  - **Overall: `40/40 (100.0%)` | mean prototype cosine = `0.842`**
+  - `Location`: `10/10 (100.0%)` | `PhysicalObject`: `10/10 (100.0%)` | `Action`: `10/10 (100.0%)` | `Property`: `10/10 (100.0%)`
+
+### Milestone 4 Regression Checks (`grounded-demo` & `bench-vram`)
+- **`grounded-demo` (auto-loaded `grounding_256d.bpk`, `workspace_jepa_256d.bpk`, `rim_specialists_256d.bpk`):**
+  - Live Top-2 specialization across acts (`[syn=8, vis=2, cau=40, sur=42]`): `spatial_visual + causal_temporal` on unseen CIFAR-100 `'sea'` photo (`Epoch 01`), `causal_temporal + surprise_detector` during `Idle` coastal recalls, `syntactic_relational + surprise_detector` inducing `valdris (Location)`, `zorbak (PhysicalObject)`, `skarned (Action)`, and `pluvish (Property)` in Act 3, `spatial_visual + syntactic_relational` grounding `pt:"floresta" -> forest(C34)` in Act 4, and `ConsolidateSleep(replayed=8, strengthened=72, pruned=3, mean_deg=1.700)` in Act 5.
+- **`bench-vram --concepts 100000 --epochs 100` (with Competitive RIM Bank + Multi-Timescale `WorkspaceModel`):**
+  - `100,069` hydrated concepts (`100.72 MiB` VRAM tensor buffers) in `1.91s`; Q=8 GEMM recall **`1.809 ms` / batch (`4,422.5 queries/s`)**; 100-epoch live loop **`mean = 3.471 ms` | `p95 = 4.055 ms`** (`< 5.0 ms` target); **`4` sleep cycles** (`110,227` synapses, `mean_deg = 2.203`, `max_deg = 48`).
 
 ### Test Suite Baseline (Milestone 3, `2026-12-09`)
 Command: `systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo test -- --test-threads=1`
@@ -329,10 +369,9 @@ Command: `systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWe
 
 | Area | Observed Issue / Limitation | Planned Milestone |
 |---|---|---|
-| **Canonical Display Lemma Ordering** | WordNet synsets can share multiple synonyms where secondary collision reduces the primary lemma's binding confidence (e.g., synset `v:walk` displays via synonym `"take_the_air"` at `0.90` while `"walk"` is stored at `0.76`). | **Milestone 4+** |
-| **Neural Sleep Weight Consolidation** | `Idle` sleep cycles currently replay episodes to update associative synapses and semantic bridges; offline gradient replay into `WorkspaceModel` / modality encoders is not yet wired into live `Idle` ticks. | **Milestone 4+** |
-| **Heuristic Specialists (Non-Neural Competition)** | `SyntacticLocationSpecialist` and `MultimodalLanguageSpecialist` use deterministic rules and sequential dispatch rather than competing Recurrent Independent Mechanisms (RIMs) with Top-$k$ sparse gating covering `PhysicalObject`, `Action`, and `Property`. | **Milestone 4** |
-| **Monolingual Dataset Coverage** | Currently only English WordNet + 16 seeded function words; full Portuguese lexical & syntactic curriculum is not yet built. | **Milestone 5** |
+| **Canonical Display Lemma Ordering** | WordNet synsets can share multiple synonyms where secondary collision reduces the primary lemma's binding confidence (e.g., synset `v:walk` displays via synonym `"take_the_air"` at `0.90` while `"walk"` is stored at `0.76`). | **Milestone 5+** |
+| **Neural Sleep Weight Consolidation** | `Idle` sleep cycles currently replay episodes to update associative synapses and semantic bridges; offline gradient replay into `WorkspaceModel` / `RimSpecialistBank` is not yet wired into live `Idle` ticks. | **Milestone 6+** |
+| **Monolingual Dataset Coverage** | Currently English WordNet + expanded closed-class function words; Portuguese acquisition only tested via single multimodal episodes (`"praia"`, `"floresta"`), lacking a full Portuguese syntactic/lexical curriculum. | **Milestone 5** |
 | **Telemetry & Fixed Action Heuristic** | `CognitiveEngine` emits fixed bracketed summaries `[c1, c2, ...]` to stdout rather than trained Actor-Critic / Active Inference action selection, compositional speech generation, or a live `egui` EEG UI. | **Milestone 6** |
 
 ---
@@ -345,4 +384,5 @@ Command: `systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWe
 | 2026-12-09 | `3dac0ad` | Milestone 1 — WordNet 3.0 & `256d` Grounding | Added `noema-ingest` and `noema-grounding`; parsed `117,659` WordNet synsets and CIFAR-100 (`100/100` sense alignment); trained `256d` shared `VisionBackbone` + `DefinitionProjector` (`70.90%` Top-5 unseen images, `99.00%` Top-1 masked gloss on 4k concepts); added `train-grounding` and `grounded-demo`; locked Strix Halo build/memory guardrails. |
 | 2026-12-09 | `30315cd` | Architecture Documentation | Created [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) as the living system design & ADR reference, wired maintenance rule #6 into [`AGENTS.md`](../AGENTS.md), linked in [`README.md`](../README.md), and aligned [`ROADMAP.md`](../ROADMAP.md) to the 32 GiB VRAM / `jobs = 4` hardware config. |
 | 2026-12-09 | `23386bd` | Milestone 2 — VRAM Associative Memory, Homeostasis & Sleep | Refactored `noema-memory` to flat `[N×dim]` embeddings + row-indexed synapses; added `VramMemoryIndex` (`100,010` concepts in `100.67 MiB` VRAM, `2.014 ms` mean epoch latency, `4,026 queries/s` GEMM recall); implemented multiplicative homeostasis (`max_deg=48`), `Idle`-streak sleep consolidation (`ConsolidateSleep`), POS-hinted verbal sense disambiguation (`"walked"` -> motion verb `walk`), `bench-vram`, and 5-act `grounded-demo` (`18/18` tests passing). |
-| 2026-12-09 | *(milestone 3)* | Milestone 3 — Self-Supervised JEPA World Model (VICReg + BPTT) | Upgraded `WorkspaceModel` with `slot_embed`, multi-timescale `keep_bias` (`-0.4..+2.0`), slow `context_state` readout, and `.bpk` checkpoints; built `world_model.rs` (pre-norm VICReg anti-collapse, inter-slot diversity, `chunk_len=8` Truncated BPTT, 30-epoch persistence probes); wired `context_state`-primed recall into `CognitiveEngine` (`mean = 2.342 ms` @ 100k VRAM concepts); added `train-jepa` (`val_pred 1.018->0.526`, `val_ctx 0.967->0.364`, 30-epoch `kitchen`/`beach` persistence, `21/21` tests passing). |
+| 2026-12-09 | `7da8e96` | Milestone 3 — Self-Supervised JEPA World Model (VICReg + BPTT) | Upgraded `WorkspaceModel` with `slot_embed`, multi-timescale `keep_bias` (`-0.4..+2.0`), slow `context_state` readout, and `.bpk` checkpoints; built `world_model.rs` (pre-norm VICReg anti-collapse, inter-slot diversity, `chunk_len=8` Truncated BPTT, 30-epoch persistence probes); wired `context_state`-primed recall into `CognitiveEngine` (`mean = 2.342 ms` @ 100k VRAM concepts); added `train-jepa` (`val_pred 1.018->0.526`, `val_ctx 0.967->0.364`, 30-epoch `kitchen`/`beach` persistence, `21/21` tests passing). |
+| 2026-12-09 | *(milestone 4)* | Milestone 4 — Competitive Specialists (RIMs) & Multi-Category Zero-Shot Induction | Added `SpecialistKind` + `EpochTelemetry::active_specialists` + expanded morphology (`noema-core`), category prototypes & visual category similarities (`noema-memory`), closed-class POS-safe WordNet hydration (`noema-grounding`), 4 unshared Top-2 GPU `RimSpecialistBank` cells with pure-tensor masking and strict frozen states (`rim.rs`), bidirectional POS disambiguation & 4-category zero-shot induction across `Location`, `PhysicalObject`, `Action`, and `Property` (`specialists.rs`), packed single-readback RIM+Workspace execution (`engine.rs`), and `train-rim` (`100.0%` held-out Top-2 routing, `40/40` 256d WordNet unseen-frame zero-shot induction, `3.471 ms`/epoch @ `100,069` VRAM concepts, `28/28` tests passing). |

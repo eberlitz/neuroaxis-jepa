@@ -87,7 +87,7 @@ pub enum SemanticCategory {
     Unknown,
 }
 
-/// Directed/undirected ontological relation kind between grounded concepts (e.g. from WordNet).
+/// Ontological relation kind between grounded concepts (e.g. from WordNet).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SemanticRelationKind {
     Hypernym,
@@ -96,6 +96,64 @@ pub enum SemanticRelationKind {
     Holonym,
     Similar,
     Associated,
+}
+
+/// Competitive Recurrent Independent Mechanism (RIM) specialist identity.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+pub enum SpecialistKind {
+    SyntacticRelational,
+    SpatialVisual,
+    CausalTemporal,
+    SurpriseDetector,
+}
+
+impl SpecialistKind {
+    /// Fixed ordered list of all 4 competitive RIM specialists.
+    pub const ALL: [Self; 4] = [
+        Self::SyntacticRelational,
+        Self::SpatialVisual,
+        Self::CausalTemporal,
+        Self::SurpriseDetector,
+    ];
+
+    /// Zero-based index into specialist arrays (`0..4`).
+    pub const fn index(self) -> usize {
+        match self {
+            Self::SyntacticRelational => 0,
+            Self::SpatialVisual => 1,
+            Self::CausalTemporal => 2,
+            Self::SurpriseDetector => 3,
+        }
+    }
+
+    /// Maps an index (`0..4`) back to a [`SpecialistKind`].
+    pub const fn from_index(idx: usize) -> Option<Self> {
+        match idx {
+            0 => Some(Self::SyntacticRelational),
+            1 => Some(Self::SpatialVisual),
+            2 => Some(Self::CausalTemporal),
+            3 => Some(Self::SurpriseDetector),
+            _ => None,
+        }
+    }
+
+    /// Stable human-readable label used in telemetry and CLI output.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SyntacticRelational => "syntactic_relational",
+            Self::SpatialVisual => "spatial_visual",
+            Self::CausalTemporal => "causal_temporal",
+            Self::SurpriseDetector => "surprise_detector",
+        }
+    }
+}
+
+impl fmt::Display for SpecialistKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
 }
 
 /// Metadata for a conceptual node stored in `noema-memory`.
@@ -175,6 +233,7 @@ pub struct EpochTelemetry {
     pub recalled_associations: Vec<(ConceptId, String, f32)>,
     pub workspace_energy: f32,
     pub prediction_surprise: f32,
+    pub active_specialists: Vec<(SpecialistKind, f32)>,
     pub actions: Vec<CognitiveAction>,
 }
 
@@ -213,8 +272,46 @@ pub fn english_lemma_candidates_with_pos(token: &str) -> Vec<(String, Option<Par
         "ran" | "running" => Some(("run", PartOfSpeech::MotionVerb)),
         "entered" | "entering" | "enters" => Some(("enter", PartOfSpeech::MotionVerb)),
         "arrived" | "arriving" | "arrives" => Some(("arrive", PartOfSpeech::MotionVerb)),
+        "sailed" | "sailing" | "sails" => Some(("sail", PartOfSpeech::MotionVerb)),
+        "flew" | "flying" | "flies" => Some(("fly", PartOfSpeech::MotionVerb)),
+        "climbed" | "climbing" => Some(("climb", PartOfSpeech::MotionVerb)),
+        "crossed" | "crossing" => Some(("cross", PartOfSpeech::MotionVerb)),
+        "stayed" | "staying" => Some(("stay", PartOfSpeech::MotionVerb)),
+        "reached" | "reaching" => Some(("reach", PartOfSpeech::MotionVerb)),
+        "visited" | "visiting" => Some(("visit", PartOfSpeech::MotionVerb)),
+        "left" | "leaving" => Some(("leave", PartOfSpeech::MotionVerb)),
+        "approached" => Some(("approach", PartOfSpeech::MotionVerb)),
+        "explored" => Some(("explore", PartOfSpeech::MotionVerb)),
         "saw" | "seen" => Some(("see", PartOfSpeech::Verb)),
         "opened" | "opening" | "opens" => Some(("open", PartOfSpeech::Verb)),
+        "held" | "holding" => Some(("hold", PartOfSpeech::Verb)),
+        "found" | "finding" => Some(("find", PartOfSpeech::Verb)),
+        "built" | "building" => Some(("build", PartOfSpeech::Verb)),
+        "bought" | "buying" => Some(("buy", PartOfSpeech::Verb)),
+        "broke" | "broken" | "breaking" => Some(("break", PartOfSpeech::Verb)),
+        "threw" | "throwing" => Some(("throw", PartOfSpeech::Verb)),
+        "felt" | "feeling" => Some(("feel", PartOfSpeech::Verb)),
+        "became" | "becoming" => Some(("become", PartOfSpeech::Verb)),
+        "grew" | "growing" => Some(("grow", PartOfSpeech::Verb)),
+        "carried" | "carrying" => Some(("carry", PartOfSpeech::Verb)),
+        "grabbed" | "grabbing" => Some(("grab", PartOfSpeech::Verb)),
+        "dropped" | "dropping" => Some(("drop", PartOfSpeech::Verb)),
+        "lifted" | "lifting" => Some(("lift", PartOfSpeech::Verb)),
+        "fixed" | "fixing" => Some(("fix", PartOfSpeech::Verb)),
+        "repaired" | "repairing" => Some(("repair", PartOfSpeech::Verb)),
+        "cut" | "cutting" => Some(("cut", PartOfSpeech::Verb)),
+        "placed" | "placing" => Some(("place", PartOfSpeech::Verb)),
+        "painted" | "painting" => Some(("paint", PartOfSpeech::Verb)),
+        "forged" | "forging" => Some(("forge", PartOfSpeech::Verb)),
+        "examined" | "examining" => Some(("examine", PartOfSpeech::Verb)),
+        "tried" | "trying" => Some(("try", PartOfSpeech::Verb)),
+        "wanted" | "wanting" => Some(("want", PartOfSpeech::Verb)),
+        "seemed" | "seems" => Some(("seem", PartOfSpeech::Verb)),
+        "looked" | "looks" => Some(("look", PartOfSpeech::Verb)),
+        "remained" | "remains" => Some(("remain", PartOfSpeech::Verb)),
+        "blew" => Some(("blow", PartOfSpeech::Verb)),
+        "rested" => Some(("rest", PartOfSpeech::Verb)),
+        "lay" => Some(("lie", PartOfSpeech::Verb)),
         "was" | "were" | "been" | "am" | "are" | "is" => Some(("be", PartOfSpeech::Verb)),
         "mice" => Some(("mouse", PartOfSpeech::Noun)),
         "leaves" => Some(("leaf", PartOfSpeech::Noun)),

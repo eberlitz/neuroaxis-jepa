@@ -33,8 +33,8 @@
 - **`crates/noema-memory`**: Dual-tier associative memory (`AssociativeMemory`), online Hebbian co-activation, Modern Hopfield retrieval, irregular inflection resolution, zero-shot concept induction, and starter English dictionary seeding.
 - **`crates/noema-ingest`**: Streaming acquisition & parsing of Princeton WordNet 3.0 (`117,659` synsets + irregular exceptions) and CIFAR-100 (`60,000` RGB images) with deterministic 100-class WordNet sense alignment.
 - **`crates/noema-grounding`**: Shared `256d` `VisionBackbone` + `DefinitionProjector` trained via dual InfoNCE contrastive learning in `burn`, checkpointing (`.bpk`), held-out evaluation, and `AssociativeMemory(256)` hydration.
-- **`crates/noema-workspace`**: `burn` multi-timescale Global Workspace + JEPA latent predictor + persistent `context_state` (`WorkspaceModel`), pre-norm VICReg & Truncated BPTT training (`train_jepa_bptt`), GPU `VramMemoryIndex`, specialists, and continuous `CognitiveEngine`.
-- **`crates/noema-cli`**: `noema doctor`, `noema demo`, `noema train-grounding`, `noema train-jepa`, `noema grounded-demo`, and `noema bench-vram`.
+- **`crates/noema-workspace`**: `burn` multi-timescale Global Workspace + JEPA latent predictor (`WorkspaceModel`), pre-norm VICReg & Truncated BPTT training (`train_jepa_bptt`), 4 competitive RIM cells with GPU Top-2 routing (`RimSpecialistBank`), GPU `VramMemoryIndex`, 4-category zero-shot induction specialists (`specialists.rs`), and continuous `CognitiveEngine`.
+- **`crates/noema-cli`**: `noema doctor`, `noema demo`, `noema train-grounding`, `noema train-jepa`, `noema train-rim`, `noema grounded-demo`, and `noema bench-vram`.
 
 ---
 
@@ -65,6 +65,9 @@ scargo run --release -p noema-cli -- train-grounding --epochs 12 --concepts 4000
 
 # Train the self-supervised multi-timescale JEPA world model (VICReg + Truncated BPTT) & verify 30-epoch persistence
 scargo run --release -p noema-cli -- train-jepa --epochs 18 --concepts 4000
+
+# Train the 4 competitive RIM specialists (Top-2 gating) & run the 4-category 256d WordNet zero-shot benchmark
+scargo run --release -p noema-cli -- train-rim --epochs 20 --concepts 4000
 
 # Run the live 256d cognitive stream demo hydrated with WordNet 3.0, unseen CIFAR-100 test photos, & Act 5 sleep consolidation
 scargo run --release -p noema-cli -- grounded-demo

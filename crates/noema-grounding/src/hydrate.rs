@@ -133,17 +133,63 @@ pub fn hydrate_grounded_memory(
         mem.register_inflection(en.clone(), inflected, base);
     }
 
-    // Seed closed-class English function words (determiners, spatial prepositions, pronouns)
-    // which WordNet deliberately omits as open-class entries.
+    // Seed closed-class English function words (determiners, copulas, auxiliaries,
+    // degree/manner adverbs, prepositions, pronouns) omitted or underspecified in WordNet.
     let function_words: &[(&str, PartOfSpeech, SemanticCategory)] = &[
         ("the", PartOfSpeech::Determiner, SemanticCategory::Abstract),
         ("a", PartOfSpeech::Determiner, SemanticCategory::Abstract),
         ("an", PartOfSpeech::Determiner, SemanticCategory::Abstract),
+        ("this", PartOfSpeech::Determiner, SemanticCategory::Abstract),
+        ("that", PartOfSpeech::Determiner, SemanticCategory::Abstract),
+        ("my", PartOfSpeech::Determiner, SemanticCategory::Abstract),
+        ("her", PartOfSpeech::Determiner, SemanticCategory::Abstract),
+        ("his", PartOfSpeech::Determiner, SemanticCategory::Abstract),
+        ("their", PartOfSpeech::Determiner, SemanticCategory::Abstract),
+        ("our", PartOfSpeech::Determiner, SemanticCategory::Abstract),
+        ("its", PartOfSpeech::Determiner, SemanticCategory::Abstract),
         ("she", PartOfSpeech::Pronoun, SemanticCategory::LivingBeing),
         ("he", PartOfSpeech::Pronoun, SemanticCategory::LivingBeing),
         ("they", PartOfSpeech::Pronoun, SemanticCategory::LivingBeing),
+        ("it", PartOfSpeech::Pronoun, SemanticCategory::Abstract),
+        ("is", PartOfSpeech::Verb, SemanticCategory::Abstract),
+        ("was", PartOfSpeech::Verb, SemanticCategory::Abstract),
+        ("were", PartOfSpeech::Verb, SemanticCategory::Abstract),
+        ("are", PartOfSpeech::Verb, SemanticCategory::Abstract),
+        ("am", PartOfSpeech::Verb, SemanticCategory::Abstract),
+        ("be", PartOfSpeech::Verb, SemanticCategory::Abstract),
+        ("can", PartOfSpeech::Verb, SemanticCategory::Abstract),
+        ("could", PartOfSpeech::Verb, SemanticCategory::Abstract),
+        ("will", PartOfSpeech::Verb, SemanticCategory::Abstract),
+        ("would", PartOfSpeech::Verb, SemanticCategory::Abstract),
+        ("should", PartOfSpeech::Verb, SemanticCategory::Abstract),
+        ("must", PartOfSpeech::Verb, SemanticCategory::Abstract),
+        ("did", PartOfSpeech::Verb, SemanticCategory::Abstract),
+        ("does", PartOfSpeech::Verb, SemanticCategory::Abstract),
+        ("might", PartOfSpeech::Verb, SemanticCategory::Abstract),
+        ("very", PartOfSpeech::Adverb, SemanticCategory::Property),
+        ("quite", PartOfSpeech::Adverb, SemanticCategory::Property),
+        ("extremely", PartOfSpeech::Adverb, SemanticCategory::Property),
+        ("so", PartOfSpeech::Adverb, SemanticCategory::Property),
+        ("too", PartOfSpeech::Adverb, SemanticCategory::Property),
+        ("rather", PartOfSpeech::Adverb, SemanticCategory::Property),
+        ("really", PartOfSpeech::Adverb, SemanticCategory::Property),
+        ("remarkably", PartOfSpeech::Adverb, SemanticCategory::Property),
+        ("quickly", PartOfSpeech::Adverb, SemanticCategory::Action),
+        ("slowly", PartOfSpeech::Adverb, SemanticCategory::Action),
+        ("carefully", PartOfSpeech::Adverb, SemanticCategory::Action),
+        ("loudly", PartOfSpeech::Adverb, SemanticCategory::Action),
+        ("quietly", PartOfSpeech::Adverb, SemanticCategory::Action),
+        ("suddenly", PartOfSpeech::Adverb, SemanticCategory::Action),
         ("and", PartOfSpeech::Conjunction, SemanticCategory::Abstract),
+        ("or", PartOfSpeech::Conjunction, SemanticCategory::Abstract),
+        ("but", PartOfSpeech::Conjunction, SemanticCategory::Abstract),
         ("with", PartOfSpeech::Preposition, SemanticCategory::Abstract),
+        ("without", PartOfSpeech::Preposition, SemanticCategory::Abstract),
+        ("using", PartOfSpeech::Preposition, SemanticCategory::Abstract),
+        ("on", PartOfSpeech::Preposition, SemanticCategory::SpatialRelation),
+        ("by", PartOfSpeech::Preposition, SemanticCategory::Abstract),
+        ("for", PartOfSpeech::Preposition, SemanticCategory::Abstract),
+        ("of", PartOfSpeech::Preposition, SemanticCategory::Abstract),
         ("to", PartOfSpeech::SpatialPreposition, SemanticCategory::SpatialRelation),
         ("toward", PartOfSpeech::SpatialPreposition, SemanticCategory::SpatialRelation),
         ("towards", PartOfSpeech::SpatialPreposition, SemanticCategory::SpatialRelation),
@@ -152,16 +198,44 @@ pub fn hydrate_grounded_memory(
         ("near", PartOfSpeech::SpatialPreposition, SemanticCategory::SpatialRelation),
         ("at", PartOfSpeech::SpatialPreposition, SemanticCategory::SpatialRelation),
         ("from", PartOfSpeech::SpatialPreposition, SemanticCategory::SpatialRelation),
+        ("across", PartOfSpeech::SpatialPreposition, SemanticCategory::SpatialRelation),
+        ("through", PartOfSpeech::SpatialPreposition, SemanticCategory::SpatialRelation),
+        ("inside", PartOfSpeech::SpatialPreposition, SemanticCategory::SpatialRelation),
+        ("outside", PartOfSpeech::SpatialPreposition, SemanticCategory::SpatialRelation),
+        ("beyond", PartOfSpeech::SpatialPreposition, SemanticCategory::SpatialRelation),
+        ("beside", PartOfSpeech::SpatialPreposition, SemanticCategory::SpatialRelation),
+        ("around", PartOfSpeech::SpatialPreposition, SemanticCategory::SpatialRelation),
+        ("over", PartOfSpeech::SpatialPreposition, SemanticCategory::SpatialRelation),
+        ("under", PartOfSpeech::SpatialPreposition, SemanticCategory::SpatialRelation),
     ];
 
     for &(word, pos, cat) in function_words {
-        if mem.lookup_lexeme(&en, word).is_none() {
+        let already_has_pos = mem
+            .lookup_lexeme(&en, word)
+            .map(|hits| {
+                hits.iter().any(|&(cid, _)| {
+                    mem.concept(cid)
+                        .map(|c| c.canonical_pos == pos)
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        if !already_has_pos {
             let emb = noema_core::deterministic_unit_vec(
                 noema_core::stable_hash(word.as_bytes()),
                 dim,
             );
             let cid = mem.insert_concept(cat, pos, Some(format!("English {pos:?}")), emb, None, 0)?;
-            mem.bind_lexeme_hebbian(word, en.clone(), cid, 0.95);
+            let bind_conf = match pos {
+                PartOfSpeech::Determiner
+                | PartOfSpeech::Pronoun
+                | PartOfSpeech::SpatialPreposition
+                | PartOfSpeech::Preposition
+                | PartOfSpeech::Conjunction => 0.97,
+                // Keep modal/copula verbs slightly below 0.96 so CIFAR nouns (e.g. "can") remain primary under Noun hints, while Verb hints promote them cleanly.
+                _ => 0.88,
+            };
+            mem.bind_lexeme_hebbian(word, en.clone(), cid, bind_conf);
         }
     }
 

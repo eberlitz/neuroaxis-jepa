@@ -218,6 +218,56 @@ impl AssociativeMemory {
         &self.location_anchor
     }
 
+    /// Prototype vector representing a given [`SemanticCategory`].
+    pub fn category_prototype(&self, category: SemanticCategory) -> Vec<f32> {
+        if category == SemanticCategory::Location {
+            self.location_anchor.clone()
+        } else {
+            deterministic_unit_vec(stable_hash(format!("category:{category:?}").as_bytes()), self.dim)
+        }
+    }
+
+    /// Evaluates a visual embedding against stored visual prototypes grouped by semantic category,
+    /// returning top-3 mean cosine similarity for `[Location, PhysicalObject, Action, Property]`.
+    pub fn visual_category_similarities(&self, visual_embedding: &[f32]) -> [(SemanticCategory, f32); 4] {
+        let targets = [
+            SemanticCategory::Location,
+            SemanticCategory::PhysicalObject,
+            SemanticCategory::Action,
+            SemanticCategory::Property,
+        ];
+        let mut buckets: [Vec<f32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        if visual_embedding.len() == self.dim && noema_core::l2_norm(visual_embedding) > 1e-4 {
+            for (&cid, proto) in &self.visual_prototypes {
+                let Some(cat) = self.concepts.get(&cid).map(|c| c.category) else {
+                    continue;
+                };
+                if let Some(slot) = targets.iter().position(|&t| t == cat) {
+                    let sim = cosine_similarity(visual_embedding, proto);
+                    if sim.is_finite() && sim > 0.0 {
+                        buckets[slot].push(sim);
+                    }
+                }
+            }
+        }
+        let mut out = [
+            (SemanticCategory::Location, 0.0),
+            (SemanticCategory::PhysicalObject, 0.0),
+            (SemanticCategory::Action, 0.0),
+            (SemanticCategory::Property, 0.0),
+        ];
+        for (idx, sims) in buckets.iter_mut().enumerate() {
+            if sims.is_empty() {
+                continue;
+            }
+            sims.sort_by(|a, b| b.total_cmp(a));
+            let take_n = sims.len().min(3);
+            let mean = sims[..take_n].iter().sum::<f32>() / (take_n as f32);
+            out[idx] = (targets[idx], mean);
+        }
+        out
+    }
+
     /// Registers a concept with its conceptual embedding and optional visual prototype.
     pub fn insert_concept(
         &mut self,
@@ -938,10 +988,7 @@ impl AssociativeMemory {
 
         let surface_basis =
             deterministic_unit_vec(stable_hash(normalized.as_bytes()), self.dim);
-        let cat_anchor = match category {
-            SemanticCategory::Location => self.location_anchor.clone(),
-            _ => deterministic_unit_vec(stable_hash(format!("{category:?}").as_bytes()), self.dim),
-        };
+        let cat_anchor = self.category_prototype(category);
 
         let mut parts: Vec<(&[f32], f32)> = vec![(&cat_anchor, 0.55), (&surface_basis, 0.35)];
         if context_hint.len() == self.dim {
@@ -959,14 +1006,22 @@ impl AssociativeMemory {
         )?;
         self.bind_lexeme_hebbian(&normalized, lang, id, 0.85);
 
-        // Link newly induced concept to active context concepts (and canonical location prototype).
+        // Link newly induced concept to active context concepts (and canonical category anchor).
         for &(neighbor, act) in active_neighbors {
             self.add_synapse(id, neighbor, (0.45 * act).clamp(0.25, 0.80));
         }
-        if category == SemanticCategory::Location {
-            if let Some(hits) = self.lookup_lexeme(&LanguageTag::en(), "place") {
-                if let Some(&(place_id, _)) = hits.first() {
-                    self.add_synapse(id, place_id, 0.70);
+        let anchor_words: &[(&str, f32)] = match category {
+            SemanticCategory::Location => &[("place", 0.70)],
+            SemanticCategory::PhysicalObject => &[("object", 0.65), ("thing", 0.65)],
+            SemanticCategory::Action => &[("action", 0.65)],
+            SemanticCategory::Property => &[("property", 0.65)],
+            _ => &[],
+        };
+        for &(anchor_word, w) in anchor_words {
+            if let Some(hits) = self.lookup_lexeme(&LanguageTag::en(), anchor_word) {
+                if let Some(&(anchor_id, _)) = hits.first() {
+                    self.add_synapse(id, anchor_id, w);
+                    break;
                 }
             }
         }
@@ -985,6 +1040,9 @@ pub fn seed_english_lexicon(dim: usize) -> AssociativeMemory {
     let indoor_cluster = deterministic_unit_vec(stable_hash(b"cluster:indoor"), dim);
     let motion_cluster = deterministic_unit_vec(stable_hash(b"cluster:motion"), dim);
     let loc_anchor = mem.location_prototype().to_vec();
+    let phys_anchor = mem.category_prototype(SemanticCategory::PhysicalObject);
+    let action_anchor = mem.category_prototype(SemanticCategory::Action);
+    let prop_anchor = mem.category_prototype(SemanticCategory::Property);
 
     struct SeedEntry {
         word: &'static str,
@@ -993,59 +1051,217 @@ pub fn seed_english_lexicon(dim: usize) -> AssociativeMemory {
         def: &'static str,
         cluster: Option<&'static str>,
         has_visual: bool,
+        visual_cat_aligned: bool,
     }
 
     let entries = [
         // Determiners & Pronouns
-        SeedEntry { word: "the", pos: PartOfSpeech::Determiner, cat: SemanticCategory::Abstract, def: "definite article", cluster: None, has_visual: false },
-        SeedEntry { word: "a", pos: PartOfSpeech::Determiner, cat: SemanticCategory::Abstract, def: "indefinite article", cluster: None, has_visual: false },
-        SeedEntry { word: "an", pos: PartOfSpeech::Determiner, cat: SemanticCategory::Abstract, def: "indefinite article before vowel", cluster: None, has_visual: false },
-        SeedEntry { word: "she", pos: PartOfSpeech::Pronoun, cat: SemanticCategory::LivingBeing, def: "third-person singular feminine pronoun", cluster: None, has_visual: false },
-        SeedEntry { word: "he", pos: PartOfSpeech::Pronoun, cat: SemanticCategory::LivingBeing, def: "third-person singular masculine pronoun", cluster: None, has_visual: false },
-        SeedEntry { word: "they", pos: PartOfSpeech::Pronoun, cat: SemanticCategory::LivingBeing, def: "third-person plural pronoun", cluster: None, has_visual: false },
+        SeedEntry { word: "the", pos: PartOfSpeech::Determiner, cat: SemanticCategory::Abstract, def: "definite article", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "a", pos: PartOfSpeech::Determiner, cat: SemanticCategory::Abstract, def: "indefinite article", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "an", pos: PartOfSpeech::Determiner, cat: SemanticCategory::Abstract, def: "indefinite article before vowel", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "she", pos: PartOfSpeech::Pronoun, cat: SemanticCategory::LivingBeing, def: "third-person singular feminine pronoun", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "he", pos: PartOfSpeech::Pronoun, cat: SemanticCategory::LivingBeing, def: "third-person singular masculine pronoun", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "they", pos: PartOfSpeech::Pronoun, cat: SemanticCategory::LivingBeing, def: "third-person plural pronoun", cluster: None, has_visual: false, visual_cat_aligned: false },
         // Conjunctions & Spatial Prepositions
-        SeedEntry { word: "and", pos: PartOfSpeech::Conjunction, cat: SemanticCategory::Abstract, def: "logical connective joining phrases", cluster: None, has_visual: false },
-        SeedEntry { word: "with", pos: PartOfSpeech::Preposition, cat: SemanticCategory::Abstract, def: "accompanied by or using", cluster: None, has_visual: false },
-        SeedEntry { word: "to", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "expressing motion in the direction of a location", cluster: Some("motion"), has_visual: false },
-        SeedEntry { word: "toward", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "in the direction of a destination", cluster: Some("motion"), has_visual: false },
-        SeedEntry { word: "towards", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "in the direction of a destination", cluster: Some("motion"), has_visual: false },
-        SeedEntry { word: "into", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "expressing movement inside an enclosed place", cluster: Some("motion"), has_visual: false },
-        SeedEntry { word: "in", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "situated within a space or location", cluster: None, has_visual: false },
-        SeedEntry { word: "near", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "at a short distance from", cluster: None, has_visual: false },
-        SeedEntry { word: "at", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "expressing location or arrival point", cluster: None, has_visual: false },
-        SeedEntry { word: "from", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "indicating point of origin", cluster: Some("motion"), has_visual: false },
-        // Motion & General Verbs
-        SeedEntry { word: "walked", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "moved on foot at a regular pace", cluster: Some("motion"), has_visual: false },
-        SeedEntry { word: "walk", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "move on foot", cluster: Some("motion"), has_visual: false },
-        SeedEntry { word: "traveled", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "made a journey from one place to another", cluster: Some("motion"), has_visual: false },
-        SeedEntry { word: "went", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "moved or traveled to another place", cluster: Some("motion"), has_visual: false },
-        SeedEntry { word: "arrived", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "reached a destination", cluster: Some("motion"), has_visual: false },
-        SeedEntry { word: "entered", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "came or went into a place", cluster: Some("motion"), has_visual: false },
-        SeedEntry { word: "saw", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "perceived with the eyes", cluster: None, has_visual: false },
-        SeedEntry { word: "opened", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "moved to allow access inside", cluster: None, has_visual: false },
-        SeedEntry { word: "is", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "copula expressing identity or state", cluster: None, has_visual: false },
+        SeedEntry { word: "and", pos: PartOfSpeech::Conjunction, cat: SemanticCategory::Abstract, def: "logical connective joining phrases", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "with", pos: PartOfSpeech::Preposition, cat: SemanticCategory::Abstract, def: "accompanied by or using", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "to", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "expressing motion in the direction of a location", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "toward", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "in the direction of a destination", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "towards", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "in the direction of a destination", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "into", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "expressing movement inside an enclosed place", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "in", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "situated within a space or location", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "near", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "at a short distance from", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "at", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "expressing location or arrival point", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "from", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "indicating point of origin", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        // Motion & General Verbs (Milestone 0-3 anchors preserved identically)
+        SeedEntry { word: "walked", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "moved on foot at a regular pace", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "walk", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "move on foot", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "traveled", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "made a journey from one place to another", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "went", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "moved or traveled to another place", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "arrived", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "reached a destination", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "entered", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "came or went into a place", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "saw", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "perceived with the eyes", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "opened", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "moved to allow access inside", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "is", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "copula expressing identity or state", cluster: None, has_visual: false, visual_cat_aligned: false },
         // Agents
-        SeedEntry { word: "traveler", pos: PartOfSpeech::Noun, cat: SemanticCategory::LivingBeing, def: "a person who journeys across places", cluster: Some("motion"), has_visual: true },
-        SeedEntry { word: "person", pos: PartOfSpeech::Noun, cat: SemanticCategory::LivingBeing, def: "a human individual", cluster: None, has_visual: true },
-        SeedEntry { word: "maria", pos: PartOfSpeech::ProperNoun, cat: SemanticCategory::LivingBeing, def: "a named person", cluster: None, has_visual: false },
+        SeedEntry { word: "traveler", pos: PartOfSpeech::Noun, cat: SemanticCategory::LivingBeing, def: "a person who journeys across places", cluster: Some("motion"), has_visual: true, visual_cat_aligned: false },
+        SeedEntry { word: "person", pos: PartOfSpeech::Noun, cat: SemanticCategory::LivingBeing, def: "a human individual", cluster: None, has_visual: true, visual_cat_aligned: false },
+        SeedEntry { word: "maria", pos: PartOfSpeech::ProperNoun, cat: SemanticCategory::LivingBeing, def: "a named person", cluster: None, has_visual: false, visual_cat_aligned: false },
         // Coastal Cluster
-        SeedEntry { word: "beach", pos: PartOfSpeech::Noun, cat: SemanticCategory::Location, def: "pebbly or sandy shore beside the ocean", cluster: Some("coastal"), has_visual: true },
-        SeedEntry { word: "ocean", pos: PartOfSpeech::Noun, cat: SemanticCategory::Location, def: "vast body of salt water covering the earth", cluster: Some("coastal"), has_visual: true },
-        SeedEntry { word: "sand", pos: PartOfSpeech::Noun, cat: SemanticCategory::PhysicalObject, def: "loose granular material on beaches", cluster: Some("coastal"), has_visual: true },
-        SeedEntry { word: "water", pos: PartOfSpeech::Noun, cat: SemanticCategory::PhysicalObject, def: "clear liquid essential to life", cluster: Some("coastal"), has_visual: true },
-        SeedEntry { word: "sun", pos: PartOfSpeech::Noun, cat: SemanticCategory::PhysicalObject, def: "star providing light and warmth to earth", cluster: Some("coastal"), has_visual: true },
-        SeedEntry { word: "wave", pos: PartOfSpeech::Noun, cat: SemanticCategory::PhysicalObject, def: "moving ridge on the surface of water", cluster: Some("coastal"), has_visual: true },
-        SeedEntry { word: "warm", pos: PartOfSpeech::Adjective, cat: SemanticCategory::Property, def: "having comfortable heat", cluster: Some("coastal"), has_visual: false },
+        SeedEntry { word: "beach", pos: PartOfSpeech::Noun, cat: SemanticCategory::Location, def: "pebbly or sandy shore beside the ocean", cluster: Some("coastal"), has_visual: true, visual_cat_aligned: false },
+        SeedEntry { word: "ocean", pos: PartOfSpeech::Noun, cat: SemanticCategory::Location, def: "vast body of salt water covering the earth", cluster: Some("coastal"), has_visual: true, visual_cat_aligned: false },
+        SeedEntry { word: "sand", pos: PartOfSpeech::Noun, cat: SemanticCategory::PhysicalObject, def: "loose granular material on beaches", cluster: Some("coastal"), has_visual: true, visual_cat_aligned: false },
+        SeedEntry { word: "water", pos: PartOfSpeech::Noun, cat: SemanticCategory::PhysicalObject, def: "clear liquid essential to life", cluster: Some("coastal"), has_visual: true, visual_cat_aligned: false },
+        SeedEntry { word: "sun", pos: PartOfSpeech::Noun, cat: SemanticCategory::PhysicalObject, def: "star providing light and warmth to earth", cluster: Some("coastal"), has_visual: true, visual_cat_aligned: false },
+        SeedEntry { word: "wave", pos: PartOfSpeech::Noun, cat: SemanticCategory::PhysicalObject, def: "moving ridge on the surface of water", cluster: Some("coastal"), has_visual: true, visual_cat_aligned: false },
+        SeedEntry { word: "warm", pos: PartOfSpeech::Adjective, cat: SemanticCategory::Property, def: "having comfortable heat", cluster: Some("coastal"), has_visual: false, visual_cat_aligned: false },
         // Forest Cluster
-        SeedEntry { word: "forest", pos: PartOfSpeech::Noun, cat: SemanticCategory::Location, def: "large area covered chiefly with trees", cluster: Some("forest"), has_visual: true },
-        SeedEntry { word: "tree", pos: PartOfSpeech::Noun, cat: SemanticCategory::LivingBeing, def: "woody perennial plant with trunk and branches", cluster: Some("forest"), has_visual: true },
-        SeedEntry { word: "river", pos: PartOfSpeech::Noun, cat: SemanticCategory::Location, def: "large natural stream of water", cluster: Some("forest"), has_visual: true },
+        SeedEntry { word: "forest", pos: PartOfSpeech::Noun, cat: SemanticCategory::Location, def: "large area covered chiefly with trees", cluster: Some("forest"), has_visual: true, visual_cat_aligned: false },
+        SeedEntry { word: "tree", pos: PartOfSpeech::Noun, cat: SemanticCategory::LivingBeing, def: "woody perennial plant with trunk and branches", cluster: Some("forest"), has_visual: true, visual_cat_aligned: false },
+        SeedEntry { word: "river", pos: PartOfSpeech::Noun, cat: SemanticCategory::Location, def: "large natural stream of water", cluster: Some("forest"), has_visual: true, visual_cat_aligned: false },
         // Indoor / Urban Locations
-        SeedEntry { word: "kitchen", pos: PartOfSpeech::Noun, cat: SemanticCategory::Location, def: "room equipped for preparing and cooking food", cluster: Some("indoor"), has_visual: true },
-        SeedEntry { word: "fridge", pos: PartOfSpeech::Noun, cat: SemanticCategory::PhysicalObject, def: "refrigerated cabinet for preserving food", cluster: Some("indoor"), has_visual: true },
-        SeedEntry { word: "hospital", pos: PartOfSpeech::Noun, cat: SemanticCategory::Location, def: "institution providing medical treatment", cluster: Some("indoor"), has_visual: true },
-        SeedEntry { word: "city", pos: PartOfSpeech::Noun, cat: SemanticCategory::Location, def: "large densely populated urban settlement", cluster: Some("indoor"), has_visual: true },
-        SeedEntry { word: "place", pos: PartOfSpeech::Noun, cat: SemanticCategory::Location, def: "a particular position or region in space", cluster: None, has_visual: false },
+        SeedEntry { word: "kitchen", pos: PartOfSpeech::Noun, cat: SemanticCategory::Location, def: "room equipped for preparing and cooking food", cluster: Some("indoor"), has_visual: true, visual_cat_aligned: false },
+        SeedEntry { word: "fridge", pos: PartOfSpeech::Noun, cat: SemanticCategory::PhysicalObject, def: "refrigerated cabinet for preserving food", cluster: Some("indoor"), has_visual: true, visual_cat_aligned: false },
+        SeedEntry { word: "hospital", pos: PartOfSpeech::Noun, cat: SemanticCategory::Location, def: "institution providing medical treatment", cluster: Some("indoor"), has_visual: true, visual_cat_aligned: false },
+        SeedEntry { word: "city", pos: PartOfSpeech::Noun, cat: SemanticCategory::Location, def: "large densely populated urban settlement", cluster: Some("indoor"), has_visual: true, visual_cat_aligned: false },
+        SeedEntry { word: "place", pos: PartOfSpeech::Noun, cat: SemanticCategory::Location, def: "a particular position or region in space", cluster: None, has_visual: false, visual_cat_aligned: false },
+        // Milestone 4: Closed-class determiners, copulas/auxiliaries, adverbs, prepositions, verbs, adjectives & concrete nouns
+        SeedEntry { word: "this", pos: PartOfSpeech::Determiner, cat: SemanticCategory::Abstract, def: "proximal demonstrative determiner", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "that", pos: PartOfSpeech::Determiner, cat: SemanticCategory::Abstract, def: "distal demonstrative determiner", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "my", pos: PartOfSpeech::Determiner, cat: SemanticCategory::Abstract, def: "first-person possessive determiner", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "her", pos: PartOfSpeech::Determiner, cat: SemanticCategory::Abstract, def: "third-person feminine possessive determiner", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "his", pos: PartOfSpeech::Determiner, cat: SemanticCategory::Abstract, def: "third-person masculine possessive determiner", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "their", pos: PartOfSpeech::Determiner, cat: SemanticCategory::Abstract, def: "third-person plural possessive determiner", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "it", pos: PartOfSpeech::Pronoun, cat: SemanticCategory::Abstract, def: "third-person neuter pronoun", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "was", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "past singular copula", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "were", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "past plural copula", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "are", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "present plural copula", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "seems", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "appears to be", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "seemed", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "appeared to be", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "seem", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "give the impression of being", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "looks", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "appears visually to be", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "looked", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "appeared visually to be", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "look", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "direct gaze or appear", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "feels", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "gives a tactile or emotional impression", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "felt", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "gave a tactile or emotional impression", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "feel", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "perceive by touch or emotion", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "became", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "came to be", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "become", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "come to be", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "remained", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "continued to be in the same state", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "remain", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "continue to exist or stay", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "can", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "modal auxiliary of ability", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "could", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "past modal auxiliary", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "will", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "future modal auxiliary", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "would", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "conditional modal auxiliary", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "should", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "deontic modal auxiliary", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "must", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "necessity modal auxiliary", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "did", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "past auxiliary verb", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "might", pos: PartOfSpeech::Verb, cat: SemanticCategory::Abstract, def: "possibility modal auxiliary", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "very", pos: PartOfSpeech::Adverb, cat: SemanticCategory::Property, def: "to a high degree", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "quite", pos: PartOfSpeech::Adverb, cat: SemanticCategory::Property, def: "to a certain extent", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "extremely", pos: PartOfSpeech::Adverb, cat: SemanticCategory::Property, def: "to a very great degree", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "so", pos: PartOfSpeech::Adverb, cat: SemanticCategory::Property, def: "to such a great extent", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "too", pos: PartOfSpeech::Adverb, cat: SemanticCategory::Property, def: "excessively", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "rather", pos: PartOfSpeech::Adverb, cat: SemanticCategory::Property, def: "moderately", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "really", pos: PartOfSpeech::Adverb, cat: SemanticCategory::Property, def: "truly or genuinely", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "remarkably", pos: PartOfSpeech::Adverb, cat: SemanticCategory::Property, def: "notably or unusually", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "quickly", pos: PartOfSpeech::Adverb, cat: SemanticCategory::Action, def: "at high speed", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "slowly", pos: PartOfSpeech::Adverb, cat: SemanticCategory::Action, def: "at low speed", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "carefully", pos: PartOfSpeech::Adverb, cat: SemanticCategory::Action, def: "with deliberate attention", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "loudly", pos: PartOfSpeech::Adverb, cat: SemanticCategory::Action, def: "with high sound volume", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "quietly", pos: PartOfSpeech::Adverb, cat: SemanticCategory::Action, def: "without making loud noise", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "suddenly", pos: PartOfSpeech::Adverb, cat: SemanticCategory::Action, def: "unexpectedly and abruptly", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "across", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "from one side to the other", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "through", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "moving in one side and out another", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "inside", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "situated in the interior of", cluster: Some("indoor"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "outside", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "on the outer side of", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "beyond", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "at or to the further side of", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "beside", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "at the side of", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "around", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "encircling or in the vicinity of", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "over", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "above or across", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "under", pos: PartOfSpeech::SpatialPreposition, cat: SemanticCategory::SpatialRelation, def: "directly beneath", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "without", pos: PartOfSpeech::Preposition, cat: SemanticCategory::Abstract, def: "in the absence of", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "using", pos: PartOfSpeech::Preposition, cat: SemanticCategory::Abstract, def: "employing as an instrument", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "on", pos: PartOfSpeech::Preposition, cat: SemanticCategory::SpatialRelation, def: "physically in contact with and supported by", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "by", pos: PartOfSpeech::Preposition, cat: SemanticCategory::Abstract, def: "identifying agent or means", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "for", pos: PartOfSpeech::Preposition, cat: SemanticCategory::Abstract, def: "indicating purpose or recipient", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "of", pos: PartOfSpeech::Preposition, cat: SemanticCategory::Abstract, def: "expressing association or possession", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "or", pos: PartOfSpeech::Conjunction, cat: SemanticCategory::Abstract, def: "disjunctive connective", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "but", pos: PartOfSpeech::Conjunction, cat: SemanticCategory::Abstract, def: "contrastive connective", cluster: None, has_visual: false, visual_cat_aligned: false },
+        // Additional transitive & motion verbs (base + past forms)
+        SeedEntry { word: "carried", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "supported and moved from one place to another", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "carry", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "support and move", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "held", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "grasped and kept in the hands", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "hold", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "grasp and support", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "found", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "discovered by chance or search", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "find", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "discover", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "grabbed", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "seized suddenly", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "grab", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "seize suddenly", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "dropped", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "let fall downward", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "drop", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "let fall", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "lifted", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "raised to a higher level", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "lift", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "raise upward", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "built", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "constructed from parts", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "build", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "construct from parts", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "fixed", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "mended or fastened", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "fix", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "mend or fasten", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "repaired", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "restored to working condition", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "repair", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "restore to working condition", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "bought", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "obtained by payment", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "buy", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "obtain by payment", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "touched", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "made physical contact with", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "used", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "employed for a task", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "broke", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "separated into pieces", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "break", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "separate into pieces", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "placed", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "put in a position", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "painted", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "coated with pigment", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "forged", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "shaped heated metal", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "examined", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "inspected closely", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "cut", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "divided with a sharp edge", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "tried", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "attempted", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "try", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "attempt", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "wanted", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "desired", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "blew", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "moved air forcefully", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "rested", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "ceased work or movement", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "lay", pos: PartOfSpeech::Verb, cat: SemanticCategory::Action, def: "was in a flat horizontal position", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "sailed", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "traveled across water by boat", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "sail", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "travel across water by boat", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "flew", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "moved through the air", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "fly", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "move through the air", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "climbed", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "ascended using hands and feet", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "climb", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "ascend", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "crossed", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "went from one side to another", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "cross", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "traverse from side to side", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "stayed", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "remained at a place", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "stay", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "remain at a place", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "reached", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "arrived at a destination", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "reach", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "arrive at a destination", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "visited", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "went to see a place or person", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "visit", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "go to see a place or person", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "ran", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "moved swiftly on foot", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "run", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "move swiftly on foot", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "left", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "departed from a place", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "leave", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "depart from a place", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "explored", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "traveled through an unfamiliar area", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "explore", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "travel through an unfamiliar area", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "enter", pos: PartOfSpeech::MotionVerb, cat: SemanticCategory::Action, def: "go into a place", cluster: Some("motion"), has_visual: false, visual_cat_aligned: false },
+        // Common Adjectives
+        SeedEntry { word: "cold", pos: PartOfSpeech::Adjective, cat: SemanticCategory::Property, def: "of low temperature", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "heavy", pos: PartOfSpeech::Adjective, cat: SemanticCategory::Property, def: "of great weight", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "bright", pos: PartOfSpeech::Adjective, cat: SemanticCategory::Property, def: "giving out much light", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "dark", pos: PartOfSpeech::Adjective, cat: SemanticCategory::Property, def: "with little or no light", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "ancient", pos: PartOfSpeech::Adjective, cat: SemanticCategory::Property, def: "belonging to the distant past", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "quiet", pos: PartOfSpeech::Adjective, cat: SemanticCategory::Property, def: "making little noise", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "sharp", pos: PartOfSpeech::Adjective, cat: SemanticCategory::Property, def: "having a keen edge", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "wooden", pos: PartOfSpeech::Adjective, cat: SemanticCategory::Property, def: "made of wood", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "rusty", pos: PartOfSpeech::Adjective, cat: SemanticCategory::Property, def: "corroded with rust", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "small", pos: PartOfSpeech::Adjective, cat: SemanticCategory::Property, def: "of limited size", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "large", pos: PartOfSpeech::Adjective, cat: SemanticCategory::Property, def: "of considerable size", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "smooth", pos: PartOfSpeech::Adjective, cat: SemanticCategory::Property, def: "even and regular surface", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "rough", pos: PartOfSpeech::Adjective, cat: SemanticCategory::Property, def: "uneven surface", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "broken", pos: PartOfSpeech::Adjective, cat: SemanticCategory::Property, def: "damaged and not in one piece", cluster: None, has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "misty", pos: PartOfSpeech::Adjective, cat: SemanticCategory::Property, def: "filled with mist", cluster: None, has_visual: false, visual_cat_aligned: false },
+        // Additional concrete physical objects (visual category aligned) & locations + canonical anchors
+        SeedEntry { word: "rope", pos: PartOfSpeech::Noun, cat: SemanticCategory::PhysicalObject, def: "cord of twisted strands", cluster: Some("coastal"), has_visual: true, visual_cat_aligned: true },
+        SeedEntry { word: "box", pos: PartOfSpeech::Noun, cat: SemanticCategory::PhysicalObject, def: "container with flat sides", cluster: Some("indoor"), has_visual: true, visual_cat_aligned: true },
+        SeedEntry { word: "door", pos: PartOfSpeech::Noun, cat: SemanticCategory::PhysicalObject, def: "hinged barrier closing an entrance", cluster: Some("indoor"), has_visual: true, visual_cat_aligned: true },
+        SeedEntry { word: "table", pos: PartOfSpeech::Noun, cat: SemanticCategory::PhysicalObject, def: "piece of furniture with flat top", cluster: Some("indoor"), has_visual: true, visual_cat_aligned: true },
+        SeedEntry { word: "stone", pos: PartOfSpeech::Noun, cat: SemanticCategory::PhysicalObject, def: "hard solid nonmetallic mineral matter", cluster: Some("forest"), has_visual: true, visual_cat_aligned: true },
+        SeedEntry { word: "lamp", pos: PartOfSpeech::Noun, cat: SemanticCategory::PhysicalObject, def: "device for giving light", cluster: Some("indoor"), has_visual: true, visual_cat_aligned: true },
+        SeedEntry { word: "cup", pos: PartOfSpeech::Noun, cat: SemanticCategory::PhysicalObject, def: "small bowl-shaped drinking container", cluster: Some("indoor"), has_visual: true, visual_cat_aligned: true },
+        SeedEntry { word: "dog", pos: PartOfSpeech::Noun, cat: SemanticCategory::LivingBeing, def: "domesticated carnivorous mammal", cluster: None, has_visual: true, visual_cat_aligned: false },
+        SeedEntry { word: "bird", pos: PartOfSpeech::Noun, cat: SemanticCategory::LivingBeing, def: "warm-blooded feathered vertebrate", cluster: Some("forest"), has_visual: true, visual_cat_aligned: false },
+        SeedEntry { word: "boat", pos: PartOfSpeech::Noun, cat: SemanticCategory::PhysicalObject, def: "small vessel propelled on water", cluster: Some("coastal"), has_visual: true, visual_cat_aligned: true },
+        SeedEntry { word: "house", pos: PartOfSpeech::Noun, cat: SemanticCategory::Location, def: "building for human habitation", cluster: Some("indoor"), has_visual: true, visual_cat_aligned: true },
+        SeedEntry { word: "bridge", pos: PartOfSpeech::Noun, cat: SemanticCategory::Location, def: "structure spanning a physical obstacle", cluster: Some("indoor"), has_visual: true, visual_cat_aligned: true },
+        SeedEntry { word: "mountain", pos: PartOfSpeech::Noun, cat: SemanticCategory::Location, def: "large natural elevation of earth", cluster: Some("forest"), has_visual: true, visual_cat_aligned: true },
+        SeedEntry { word: "plain", pos: PartOfSpeech::Noun, cat: SemanticCategory::Location, def: "large area of flat land", cluster: Some("forest"), has_visual: true, visual_cat_aligned: true },
+        SeedEntry { word: "castle", pos: PartOfSpeech::Noun, cat: SemanticCategory::Location, def: "large fortified historic building", cluster: Some("indoor"), has_visual: true, visual_cat_aligned: true },
+        SeedEntry { word: "wind", pos: PartOfSpeech::Noun, cat: SemanticCategory::PhysicalObject, def: "perceptible natural movement of air", cluster: Some("coastal"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "tape", pos: PartOfSpeech::Noun, cat: SemanticCategory::PhysicalObject, def: "narrow strip of material for binding", cluster: Some("indoor"), has_visual: false, visual_cat_aligned: false },
+        SeedEntry { word: "object", pos: PartOfSpeech::Noun, cat: SemanticCategory::PhysicalObject, def: "a material thing that can be seen and touched", cluster: None, has_visual: false, visual_cat_aligned: true },
+        SeedEntry { word: "action", pos: PartOfSpeech::Noun, cat: SemanticCategory::Action, def: "the fact or process of doing something", cluster: None, has_visual: false, visual_cat_aligned: true },
+        SeedEntry { word: "property", pos: PartOfSpeech::Noun, cat: SemanticCategory::Property, def: "an attribute, quality, or characteristic", cluster: None, has_visual: false, visual_cat_aligned: true },
     ];
 
     let mut word_ids: HashMap<&'static str, ConceptId> = HashMap::new();
@@ -1055,6 +1271,13 @@ pub fn seed_english_lexicon(dim: usize) -> AssociativeMemory {
         let mut parts: Vec<(&[f32], f32)> = vec![(&word_basis, 0.55)];
         if entry.cat == SemanticCategory::Location {
             parts.push((&loc_anchor, 0.30));
+        } else if entry.visual_cat_aligned {
+            match entry.cat {
+                SemanticCategory::PhysicalObject => parts.push((&phys_anchor, 0.30)),
+                SemanticCategory::Action => parts.push((&action_anchor, 0.30)),
+                SemanticCategory::Property => parts.push((&prop_anchor, 0.30)),
+                _ => {}
+            }
         }
         match entry.cluster {
             Some("coastal") => parts.push((&coastal_cluster, 0.45)),
@@ -1070,7 +1293,18 @@ pub fn seed_english_lexicon(dim: usize) -> AssociativeMemory {
                 stable_hash(format!("visual:{}", entry.word).as_bytes()),
                 dim,
             );
-            Some(blend_unit_vecs(&[(&emb, 0.92), (&vis_noise, 0.12)], dim))
+            if entry.visual_cat_aligned {
+                let cat_vec = match entry.cat {
+                    SemanticCategory::Location => &loc_anchor,
+                    SemanticCategory::PhysicalObject => &phys_anchor,
+                    SemanticCategory::Action => &action_anchor,
+                    SemanticCategory::Property => &prop_anchor,
+                    _ => &emb,
+                };
+                Some(blend_unit_vecs(&[(&emb, 0.65), (cat_vec, 0.45), (&vis_noise, 0.10)], dim))
+            } else {
+                Some(blend_unit_vecs(&[(&emb, 0.92), (&vis_noise, 0.12)], dim))
+            }
         } else {
             None
         };

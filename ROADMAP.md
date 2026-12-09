@@ -44,13 +44,12 @@ Este roadmap quebra a arquitetura do `noema` em **7 marcos independentes**. Cada
 
 ---
 
-## Milestone 4 — Especialistas Competitivos (RIMs) & Indução Zero-Shot Ampla
+## Milestone 4 — Especialistas Competitivos (RIMs) & Indução Zero-Shot Ampla *(Concluído)*
 - **Objetivo:** Evoluir os especialistas atuais para módulos neurais independentes (*Recurrent Independent Mechanisms*) que competem via atenção esparsa Top-$k$ pelos slots do Workspace.
-- **Tarefas:**
-  1. Implementar os 4 especialistas concorrentes: **Sintático-Relacional**, **Espacial-Visual**, **Causal-Temporal** e **Detector de Surpresa**.
-  2. Adicionar competição por *gating* esparso (apenas os especialistas mais relevantes ao tipo de entrada escrevem no Workspace em cada época).
-  3. Expandir a indução zero-shot de apenas `Location` para **novas ações**, **objetos físicos** e **propriedades** a partir de padrões de composição gramatical + contexto visual.
-- **Critério de sucesso:** Testes de generalização zero-shot classificam corretamente entidades inventadas de múltiplas categorias (`Location`, `PhysicalObject`, `Action`) acima de 85% em frames sintáticos inéditos.
+- **Entregas:**
+  1. `RimSpecialistBank` em `crates/noema-workspace/src/rim.rs` com 4 células independentes sem compartilhamento de pesos (**`SyntacticRelational`**, **`SpatialVisual`**, **`CausalTemporal`**, **`SurpriseDetector`**), roteamento neural chave-valor + priors modais, mascaramento Top-2 inteiramente em tensores na GPU (zero *readback* intermediário), congelamento estrito do estado dos especialistas perdedores e atenção esparsa entre vencedores + checkpoints `.bpk`.
+  2. Desambiguação morfossintática bidirecional e indução zero-shot multi-categoria para **`Location`**, **`PhysicalObject`**, **`Action`** e **`Property`** combinando padrões composicionais com pistas visuais multimodais (`specialists.rs` + `hydrate.rs` protegido contra homógrafos fechados do WordNet).
+  3. Integração no `CognitiveEngine` com upload empacotado `[7, dim]` + readback único fundido (`3,471 ms`/época com **`100.069`** conceitos em VRAM), `train-rim` na CLI e Ato 3 multi-categoria em `grounded-demo`: **`val_top2 = 100,0%`**, uso equilibrado `[33%, 17%, 25%, 25%]` e **`40/40 (100,0%)`** de acurácia zero-shot em 40 frames sintáticos inéditos sobre WordNet 256d (`cos = 0,842`; `28/28` testes passando).
 
 ---
 

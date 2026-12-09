@@ -241,6 +241,7 @@ fn build_mask_tensor(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn unroll_bptt_chunk(
     model: &WorkspaceModel,
     episodes: &[&WorldEpisode],

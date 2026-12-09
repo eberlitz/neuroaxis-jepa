@@ -10,7 +10,7 @@ use burn::prelude::*;
 use burn::tensor::DeviceKind;
 use noema_core::{
     CognitiveAction, ConceptId, DEFAULT_CONCEPT_DIM, EpochTelemetry, LanguageTag, PartOfSpeech,
-    SensoryInput, blend_unit_vecs, l2_norm,
+    SensoryInput, SpecialistKind, blend_unit_vecs, l2_norm,
 };
 use noema_grounding::eval::{encode_concepts_matrix, query_free_text_top_k};
 use noema_grounding::{
@@ -20,9 +20,11 @@ use noema_grounding::{
 use noema_ingest::{Cifar100Dataset, Cifar100Split, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
 use noema_memory::seed_english_lexicon;
 use noema_workspace::{
-    CognitiveEngine, VicRegJepaConfig, WorkspaceConfig, WorkspaceModel, WorldEpisode,
-    build_narrative_episodes, evaluate_persistence_probe, evaluate_world_model, train_jepa_bptt,
-    train_jepa_steps,
+    CognitiveEngine, NUM_SPECIALISTS, RimConfig, RimSpecialistBank, RimTrainConfig,
+    VicRegJepaConfig, WorkspaceConfig, WorkspaceModel, WorldEpisode, build_narrative_episodes,
+    build_rim_training_episodes, evaluate_persistence_probe, evaluate_world_model,
+    evaluate_zero_shot_generalization, train_jepa_bptt, train_jepa_steps, train_rim_specialists,
+    zero_shot_unseen_test_frames,
 };
 
 fn main() -> ExitCode {
@@ -34,6 +36,7 @@ fn main() -> ExitCode {
         "demo" => run_demo(),
         "train-grounding" => run_train_grounding(&args[2..]),
         "train-jepa" => run_train_jepa(&args[2..]),
+        "train-rim" => run_train_rim(&args[2..]),
         "grounded-demo" => run_grounded_demo(&args[2..]),
         "bench-vram" => run_bench_vram(&args[2..]),
         "help" | "--help" | "-h" => {
@@ -60,6 +63,7 @@ fn print_usage() {
     println!("  noema demo                                     Run the Milestone 0 64d cognitive demo");
     println!("  noema train-grounding [--epochs N] [--concepts M]  Download WordNet+CIFAR100 & train 256d model");
     println!("  noema train-jepa [--epochs N] [--concepts M]       Self-supervised VICReg+BPTT JEPA world model");
+    println!("  noema train-rim [--epochs N] [--concepts M]        Train 4 competitive RIM specialists + zero-shot benchmark");
     println!("  noema grounded-demo                            Run 5-act 256d demo with real WordNet + sleep");
     println!("  noema bench-vram [--concepts N] [--epochs E]   Benchmark 100k+ VRAM concepts & sleep loop");
 }
@@ -430,6 +434,18 @@ fn run_grounded_demo(args: &[String]) -> Result<(), String> {
     };
 
     let mut engine = CognitiveEngine::new(trained_ws, mem, ws_config, gpu_device);
+    let rim_ckpt_path = data_root.join("checkpoints").join("rim_specialists_256d.bpk");
+    if rim_ckpt_path.is_file() {
+        let loaded_rim =
+            RimSpecialistBank::new(&RimConfig::for_dim(DEFAULT_CONCEPT_DIM), &infer_device)
+                .load_checkpoint(&rim_ckpt_path)
+                .map_err(|e| format!("failed loading RIM checkpoint: {e}"))?;
+        println!(
+            "Loaded trained 256d competitive RIM specialists checkpoint: {}\n",
+            rim_ckpt_path.display()
+        );
+        engine = engine.with_rim_bank(loaded_rim);
+    }
     let en = LanguageTag::en();
     let pt = LanguageTag::pt();
 
@@ -488,21 +504,23 @@ fn run_grounded_demo(args: &[String]) -> Result<(), String> {
     print_telemetry(&t_narr);
     println!();
 
-    println!("=== Act 3: Zero-Shot Location Induction Inside 256d WordNet Memory ===");
-    let t_ind = engine
-        .step(SensoryInput::Utterance {
-            lang: en.clone(),
-            text: "the traveler walked toward valdris".to_string(),
-        })
-        .map_err(|e| format!("induction step failed: {e}"))?;
-    print_telemetry(&t_ind);
-    let t_q = engine
-        .step(SensoryInput::Utterance {
-            lang: en,
-            text: "valdris".to_string(),
-        })
-        .map_err(|e| format!("query step failed: {e}"))?;
-    print_telemetry(&t_q);
+    println!("=== Act 3: Multi-Category Zero-Shot Concept Induction Inside 256d WordNet Memory ===");
+    for frame in [
+        "the traveler walked toward valdris",
+        "valdris",
+        "she opened the zorbak",
+        "the traveler quickly skarned toward the river",
+        "the ocean was pluvish",
+    ] {
+        let t_ind = engine
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: frame.to_string(),
+            })
+            .map_err(|e| format!("induction step failed: {e}"))?;
+        print_telemetry(&t_ind);
+    }
+    let _ = en;
     println!();
 
     println!("=== Act 4: Grounding Portuguese (\"floresta\") from Unseen CIFAR-100 Photo ===");
@@ -558,6 +576,12 @@ fn run_grounded_demo(args: &[String]) -> Result<(), String> {
         sleep_before,
         engine.sleep_cycles()
     );
+    let rim_counts = engine.rim_activation_counts();
+    let rim_summary: Vec<String> = SpecialistKind::ALL
+        .iter()
+        .map(|k| format!("{}={}", k.label(), rim_counts[k.index()]))
+        .collect();
+    println!("RIM specialist selections across acts: [{}]", rim_summary.join(", "));
 
     Ok(())
 }
@@ -798,6 +822,14 @@ fn print_telemetry(t: &EpochTelemetry) {
             recall_str.join(", ")
         }
     );
+    if !t.active_specialists.is_empty() {
+        let rim_str: Vec<String> = t
+            .active_specialists
+            .iter()
+            .map(|(k, w)| format!("{}({w:.2})", k.label()))
+            .collect();
+        println!("           rim_top2=[{}]", rim_str.join(", "));
+    }
     for act in &t.actions {
         match act {
             CognitiveAction::InternalRuminate => {
@@ -1400,6 +1432,132 @@ fn run_train_jepa(args: &[String]) -> Result<(), String> {
             (&p.switch_concept, p.post_switch_cos, p.post_switch_top5)
         {
             println!("        switch->'{}': cos={:.3} (top5={})", sw_name, sw_cos, sw_t5);
+        }
+    }
+
+    Ok(())
+}
+
+fn run_train_rim(args: &[String]) -> Result<(), String> {
+    let epochs = parse_usize_flag(args, "--epochs", 20)?;
+    let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
+    let data_root = default_data_root();
+    let cache_dir = data_root.join("cache");
+    let grounding_ckpt = data_root.join("checkpoints").join("grounding_256d.bpk");
+    let rim_ckpt_path = data_root.join("checkpoints").join("rim_specialists_256d.bpk");
+
+    if !grounding_ckpt.is_file() {
+        return Err(format!(
+            "missing grounding checkpoint '{}'. Run `noema train-grounding` first.",
+            grounding_ckpt.display()
+        ));
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+
+    let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset error: {e}"))?;
+    let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
+        .map_err(|e| format!("WordNet parse failed: {e}"))?;
+    let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
+        .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
+    let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
+        .map_err(|e| format!("alignment failed: {e}"))?;
+    let lexicon = SelectedLexicon::build(&wn, &cifar_keys, max_concepts);
+
+    let infer_device = gpu_device.clone().without_autodiff();
+    let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&grounding_ckpt)
+        .map_err(|e| format!("failed to load grounding checkpoint: {e}"))?;
+
+    println!("=== Hydrating 256d WordNet + CIFAR-100 Semantic Space ===");
+    let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
+        .map_err(|e| format!("hydration failed: {e}"))?;
+    println!("Hydrated {} real WordNet concepts.\n", mem.concept_count());
+
+    let train_pool =
+        encode_cifar_pool(&grounding_model, &cifar.train, lexicon.cifar_indices.len(), 6, &infer_device)?;
+    let val_pool =
+        encode_cifar_pool(&grounding_model, &cifar.test, lexicon.cifar_indices.len(), 4, &infer_device)?;
+    let train_vis_flat: Vec<Vec<f32>> = train_pool.into_iter().flatten().collect();
+    let val_vis_flat: Vec<Vec<f32>> = val_pool.into_iter().flatten().collect();
+
+    let train_eps = build_rim_training_episodes(&mem, Some(&train_vis_flat), 240, 16, 1101);
+    let val_eps = build_rim_training_episodes(&mem, Some(&val_vis_flat), 60, 16, 2202);
+    println!(
+        "Constructed {} Train episodes and {} Held-Out Validation episodes for RIM competition ({NUM_SPECIALISTS} specialists, Top-2 gating).\n",
+        train_eps.len(),
+        val_eps.len()
+    );
+
+    let rim_cfg = RimConfig::for_dim(DEFAULT_CONCEPT_DIM);
+    let train_cfg = RimTrainConfig {
+        epochs,
+        batch_size: 16,
+        ..RimTrainConfig::default()
+    };
+
+    let train_device = gpu_device.clone().autodiff();
+    train_device.seed(42);
+    let raw_bank = RimSpecialistBank::new(&rim_cfg, &train_device);
+
+    println!("=== Training 4 Competitive RIM Specialists on Strix Halo GPU ===");
+    let (trained_bank, _reports) = train_rim_specialists(
+        raw_bank,
+        &train_eps,
+        &val_eps,
+        &train_cfg,
+        &gpu_device,
+        |rep| {
+            println!(
+                "Epoch {:02}/{:02} | loss={:.4} | val=(route={:.4}, write={:.4}) | val_top2={:.1}% | usage=[syn={:.0}%, vis={:.0}%, cau={:.0}%, sur={:.0}%] | lr={:.5} | {:.2}s",
+                rep.epoch,
+                epochs,
+                rep.train_loss,
+                rep.val_route_loss,
+                rep.val_write_loss,
+                rep.val_topk_match_rate * 100.0,
+                rep.specialist_usage[0] * 100.0,
+                rep.specialist_usage[1] * 100.0,
+                rep.specialist_usage[2] * 100.0,
+                rep.specialist_usage[3] * 100.0,
+                rep.learning_rate,
+                rep.elapsed_secs
+            );
+        },
+    )
+    .map_err(|e| format!("RIM specialist training failed: {e}"))?;
+
+    trained_bank
+        .save_checkpoint(&rim_ckpt_path)
+        .map_err(|e| format!("RIM checkpoint save failed: {e}"))?;
+    println!("\nSaved 256d RIM Specialists checkpoint: {}\n", rim_ckpt_path.display());
+
+    println!("=== Held-Out 4-Category Zero-Shot Concept Induction Benchmark (256d WordNet) ===");
+    let frames = zero_shot_unseen_test_frames();
+    let zs = evaluate_zero_shot_generalization(&mem, &frames)
+        .map_err(|e| format!("zero-shot eval failed: {e}"))?;
+    println!(
+        "Unseen syntactic frames ({}): {}/{} correct ({:.1}%) | mean prototype cosine = {:.3}",
+        zs.total_cases,
+        zs.correct,
+        zs.total_cases,
+        zs.overall_accuracy * 100.0,
+        zs.mean_prototype_cosine
+    );
+    for (cat, ok, tot) in zs.per_category {
+        println!(
+            "  - {:14?}: {}/{} ({:.1}%)",
+            cat,
+            ok,
+            tot,
+            (ok as f32 / tot.max(1) as f32) * 100.0
+        );
+    }
+    if !zs.misses.is_empty() {
+        println!("Misses:");
+        for (frame, exp, got) in &zs.misses {
+            println!("  * '{frame}': expected {exp:?}, got {got:?}");
         }
     }
 
