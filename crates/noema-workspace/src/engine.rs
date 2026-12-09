@@ -10,6 +10,7 @@ use noema_core::{
 };
 use noema_memory::{AssociativeMemory, SleepConfig};
 
+use crate::frame_learner::SyntacticFrameLearner;
 use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel, l2_normalize_rows};
 use crate::rim::{NUM_SPECIALISTS, RimConfig, RimCueFeatures, RimSpecialistBank};
 use crate::specialists::{
@@ -25,6 +26,7 @@ pub struct CognitiveEngine {
     rim_bank: RimSpecialistBank,
     rim_states: Tensor<2>,
     rim_activation_counts: [u64; NUM_SPECIALISTS],
+    frame_learner: SyntacticFrameLearner,
     memory: AssociativeMemory,
     vram_index: VramMemoryIndex,
     sleep_config: SleepConfig,
@@ -64,6 +66,7 @@ impl CognitiveEngine {
             rim_bank,
             rim_states,
             rim_activation_counts: [0; NUM_SPECIALISTS],
+            frame_learner: SyntacticFrameLearner::new(),
             memory,
             vram_index,
             sleep_config: SleepConfig::default(),
@@ -86,6 +89,22 @@ impl CognitiveEngine {
     pub fn with_rim_bank(mut self, rim_bank: RimSpecialistBank) -> Self {
         self.rim_bank = rim_bank.valid().to_device(&self.device);
         self
+    }
+
+    /// Attaches a pre-trained [`SyntacticFrameLearner`] for multilingual zero-shot induction.
+    pub fn with_frame_learner(mut self, learner: SyntacticFrameLearner) -> Self {
+        self.frame_learner = learner;
+        self
+    }
+
+    /// Immutable access to the self-supervised multilingual frame learner.
+    pub fn frame_learner(&self) -> &SyntacticFrameLearner {
+        &self.frame_learner
+    }
+
+    /// Mutable access to the self-supervised multilingual frame learner.
+    pub fn frame_learner_mut(&mut self) -> &mut SyntacticFrameLearner {
+        &mut self.frame_learner
     }
 
     /// Cumulative selection counts across epochs per [`SpecialistKind::index`].
@@ -177,12 +196,13 @@ impl CognitiveEngine {
                 self.idle_streak = 0;
                 self.preferred_lang = lang.clone();
                 input_summary = format!("Utterance({}): \"{}\"", lang, text);
-                let analysis = SyntacticRelationalSpecialist::analyze(
+                let analysis = SyntacticRelationalSpecialist::analyze_with_learner(
                     &mut self.memory,
                     lang,
                     text,
                     &workspace_summary,
                     None,
+                    Some(&mut self.frame_learner),
                     self.epoch,
                 )?;
                 direct_active.extend(analysis.active_concepts);
@@ -235,12 +255,13 @@ impl CognitiveEngine {
                 actions.extend(mm.actions);
                 visual_vec = mm.visual_vec;
 
-                let syn = SyntacticRelationalSpecialist::analyze(
+                let syn = SyntacticRelationalSpecialist::analyze_with_learner(
                     &mut self.memory,
                     lang,
                     text,
                     &workspace_summary,
                     Some(&mm.visual_cat_scores),
+                    Some(&mut self.frame_learner),
                     self.epoch,
                 )?;
                 direct_active.extend(syn.active_concepts);

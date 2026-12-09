@@ -293,7 +293,7 @@ mod tests {
             for (c_idx, (_, _, _, rgb)) in classes.iter().enumerate() {
                 raw.push(0u8);
                 raw.push(c_idx as u8);
-                for ch in 0..3 {
+                for &base_ch in rgb {
                     for y in 0..32usize {
                         for x in 0..32usize {
                             let stripe = if ((x + y + rep) / (c_idx + 2)).is_multiple_of(2) {
@@ -301,7 +301,7 @@ mod tests {
                             } else {
                                 -25i16
                             };
-                            let val = (i16::from(rgb[ch]) + stripe).clamp(0, 255) as u8;
+                            let val = (i16::from(base_ch) + stripe).clamp(0, 255) as u8;
                             raw.push(val);
                         }
                     }

@@ -21,10 +21,11 @@ use noema_ingest::{Cifar100Dataset, Cifar100Split, WordNetCorpus, align_cifar100
 use noema_memory::seed_english_lexicon;
 use noema_workspace::{
     CognitiveEngine, NUM_SPECIALISTS, RimConfig, RimSpecialistBank, RimTrainConfig,
-    VicRegJepaConfig, WorkspaceConfig, WorkspaceModel, WorldEpisode, build_narrative_episodes,
-    build_rim_training_episodes, evaluate_persistence_probe, evaluate_world_model,
-    evaluate_zero_shot_generalization, train_jepa_bptt, train_jepa_steps, train_rim_specialists,
-    zero_shot_unseen_test_frames,
+    SyntacticFrameLearner, VicRegJepaConfig, WorkspaceConfig, WorkspaceModel, WorldEpisode,
+    build_narrative_episodes, build_rim_training_episodes, capture_english_baseline,
+    evaluate_bilingual_transfer, evaluate_persistence_probe, evaluate_world_model,
+    evaluate_zero_shot_generalization, run_portuguese_curriculum, train_jepa_bptt,
+    train_jepa_steps, train_rim_specialists, zero_shot_unseen_test_frames,
 };
 
 fn main() -> ExitCode {
@@ -37,6 +38,7 @@ fn main() -> ExitCode {
         "train-grounding" => run_train_grounding(&args[2..]),
         "train-jepa" => run_train_jepa(&args[2..]),
         "train-rim" => run_train_rim(&args[2..]),
+        "train-pt" => run_train_pt(&args[2..]),
         "grounded-demo" => run_grounded_demo(&args[2..]),
         "bench-vram" => run_bench_vram(&args[2..]),
         "help" | "--help" | "-h" => {
@@ -64,6 +66,7 @@ fn print_usage() {
     println!("  noema train-grounding [--epochs N] [--concepts M]  Download WordNet+CIFAR100 & train 256d model");
     println!("  noema train-jepa [--epochs N] [--concepts M]       Self-supervised VICReg+BPTT JEPA world model");
     println!("  noema train-rim [--epochs N] [--concepts M]        Train 4 competitive RIM specialists + zero-shot benchmark");
+    println!("  noema train-pt [--concepts M]                      Portuguese 2nd-language curriculum & bilingual frame learner");
     println!("  noema grounded-demo                            Run 5-act 256d demo with real WordNet + sleep");
     println!("  noema bench-vram [--concepts N] [--epochs E]   Benchmark 100k+ VRAM concepts & sleep loop");
 }
@@ -445,6 +448,18 @@ fn run_grounded_demo(args: &[String]) -> Result<(), String> {
             rim_ckpt_path.display()
         );
         engine = engine.with_rim_bank(loaded_rim);
+    }
+    let frame_ckpt_path = data_root
+        .join("checkpoints")
+        .join("frame_learner_bilingual.json");
+    if frame_ckpt_path.is_file() {
+        let loaded_frames = SyntacticFrameLearner::load_json(&frame_ckpt_path)
+            .map_err(|e| format!("failed loading bilingual frame learner checkpoint: {e}"))?;
+        println!(
+            "Loaded bilingual syntactic frame learner checkpoint: {}\n",
+            frame_ckpt_path.display()
+        );
+        engine = engine.with_frame_learner(loaded_frames);
     }
     let en = LanguageTag::en();
     let pt = LanguageTag::pt();
@@ -1560,6 +1575,179 @@ fn run_train_rim(args: &[String]) -> Result<(), String> {
             println!("  * '{frame}': expected {exp:?}, got {got:?}");
         }
     }
+
+    Ok(())
+}
+
+fn run_train_pt(args: &[String]) -> Result<(), String> {
+    let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
+    let data_root = default_data_root();
+    let cache_dir = data_root.join("cache");
+    let grounding_ckpt = data_root.join("checkpoints").join("grounding_256d.bpk");
+    let ws_ckpt = data_root.join("checkpoints").join("workspace_jepa_256d.bpk");
+    let rim_ckpt = data_root.join("checkpoints").join("rim_specialists_256d.bpk");
+    let frame_ckpt = data_root
+        .join("checkpoints")
+        .join("frame_learner_bilingual.json");
+
+    if !grounding_ckpt.is_file() {
+        return Err(format!(
+            "missing grounding checkpoint '{}'. Run `noema train-grounding` first.",
+            grounding_ckpt.display()
+        ));
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+
+    let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset error: {e}"))?;
+    let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
+        .map_err(|e| format!("WordNet parse failed: {e}"))?;
+    let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
+        .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
+    let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
+        .map_err(|e| format!("alignment failed: {e}"))?;
+    let lexicon = SelectedLexicon::build(&wn, &cifar_keys, max_concepts);
+
+    let infer_device = gpu_device.clone().without_autodiff();
+    let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&grounding_ckpt)
+        .map_err(|e| format!("failed to load grounding checkpoint: {e}"))?;
+
+    println!("=== Hydrating 256d WordNet + CIFAR-100 Semantic Space ===");
+    let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
+        .map_err(|e| format!("hydration failed: {e}"))?;
+    println!("Hydrated {} real WordNet concepts.", mem.concept_count());
+
+    let ws_cfg = WorkspaceConfig {
+        num_slots: 8,
+        dim: DEFAULT_CONCEPT_DIM,
+        memory_decay: 0.05,
+    };
+    let ws_model = if ws_ckpt.is_file() {
+        WorkspaceModel::new(&ws_cfg, &infer_device)
+            .load_checkpoint(&ws_ckpt)
+            .map_err(|e| format!("failed loading workspace checkpoint: {e}"))?
+    } else {
+        WorkspaceModel::new(&ws_cfg, &infer_device)
+    };
+    let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg, gpu_device);
+    if rim_ckpt.is_file() {
+        let rim = RimSpecialistBank::new(&RimConfig::for_dim(DEFAULT_CONCEPT_DIM), &infer_device)
+            .load_checkpoint(&rim_ckpt)
+            .map_err(|e| format!("failed loading RIM checkpoint: {e}"))?;
+        engine = engine.with_rim_bank(rim);
+    }
+
+    let baseline = capture_english_baseline(engine.memory());
+    println!(
+        "Captured English baseline ({} lexical bindings, {} top-5 recall neighborhoods).\n",
+        baseline.bindings.len(),
+        baseline.recalls.len()
+    );
+
+    println!("=== Running Progressive Portuguese 2nd-Language Curriculum ===");
+    let cur = run_portuguese_curriculum(&mut engine, &baseline)
+        .map_err(|e| format!("Portuguese curriculum failed: {e}"))?;
+    println!(
+        "Concepts before/after curriculum: {} -> {} (duplicate concepts minted: {})",
+        cur.concepts_before,
+        cur.concepts_after,
+        cur.concepts_after.saturating_sub(cur.concepts_before)
+    );
+    println!(
+        "Multimodal PT visual bindings:    {} exactConceptId matches",
+        cur.multimodal_bindings
+    );
+    println!(
+        "Contextual PT lexical bindings:   {} surface mappings added on shared ConceptIds",
+        cur.contextual_bindings
+    );
+    println!(
+        "Stage 2 EN top-5 recall overlap:  {:.1}% (after live multimodal + lexical PT binding)",
+        cur.stage2_en_recall_preservation * 100.0
+    );
+    println!(
+        "FrameLearner EN self-supervised:  {} examples, train_acc={:.1}% (counts={:?})",
+        cur.en_frame_report.examples,
+        cur.en_frame_report.train_accuracy * 100.0,
+        cur.en_frame_report.class_counts
+    );
+    println!(
+        "FrameLearner PT self-supervised:  {} examples, train_acc={:.1}% (counts={:?})",
+        cur.pt_frame_report.examples,
+        cur.pt_frame_report.train_accuracy * 100.0,
+        cur.pt_frame_report.class_counts
+    );
+    println!("Live PT sleep consolidation runs: {}\n", cur.sleep_cycles_run);
+
+    engine
+        .frame_learner()
+        .save_json(&frame_ckpt)
+        .map_err(|e| format!("failed saving bilingual frame learner: {e}"))?;
+    println!(
+        "Saved bilingual syntactic frame learner checkpoint: {}\n",
+        frame_ckpt.display()
+    );
+
+    println!("=== Bilingual Evaluation & Cross-Lingual Transfer (256d WordNet) ===");
+    let eval = evaluate_bilingual_transfer(&mut engine, &baseline)
+        .map_err(|e| format!("bilingual evaluation failed: {e}"))?;
+    println!(
+        "English ConceptId retention:      {}/{} ({:.1}%)",
+        eval.en_id_retained,
+        eval.en_id_total,
+        (eval.en_id_retained as f32 / eval.en_id_total.max(1) as f32) * 100.0
+    );
+    println!(
+        "Post-sleep EN top-5 recall overlap: {:.1}%",
+        eval.en_recall_preservation * 100.0
+    );
+    println!(
+        "Portuguese ConceptId alignment:   {}/{} | PT associative cluster recalls: {}/{}",
+        eval.pt_aligned,
+        eval.pt_alignment_total,
+        eval.pt_cluster_recall_hits,
+        eval.pt_cluster_recall_total
+    );
+
+    let print_zs = |label: &str, zs: &noema_workspace::ZeroShotBenchmarkReport| {
+        println!(
+            "{label} ({}): {}/{} ({:.1}%) | mean prototype cos = {:.3}",
+            zs.total_cases,
+            zs.correct,
+            zs.total_cases,
+            zs.overall_accuracy * 100.0,
+            zs.mean_prototype_cosine
+        );
+        for (cat, ok, tot) in zs.per_category {
+            println!(
+                "  - {:14?}: {}/{} ({:.1}%)",
+                cat,
+                ok,
+                tot,
+                (ok as f32 / tot.max(1) as f32) * 100.0
+            );
+        }
+        if !zs.misses.is_empty() {
+            for (frame, exp, got) in &zs.misses {
+                println!("  * Miss: '{frame}' (expected {exp:?}, got {got:?})");
+            }
+        }
+    };
+
+    print_zs(
+        "Learned SyntacticFrameLearner EN unseen frames",
+        &eval.en_learned_zero_shot,
+    );
+    print_zs(
+        "Learned SyntacticFrameLearner PT unseen frames",
+        &eval.pt_learned_zero_shot,
+    );
+    println!(
+        "Cross-lingual transfer:           EN->PT={} | PT->EN={}",
+        eval.en_to_pt_transfer_ok, eval.pt_to_en_transfer_ok
+    );
 
     Ok(())
 }

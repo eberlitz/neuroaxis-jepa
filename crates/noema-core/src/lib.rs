@@ -237,10 +237,10 @@ pub struct EpochTelemetry {
     pub actions: Vec<CognitiveAction>,
 }
 
-/// Normalizes a surface token by trimming edge punctuation and lowercasing.
+/// Normalizes a surface token by trimming edge punctuation and lowercasing (UTF-8 aware).
 pub fn normalize_token(raw: &str) -> String {
     raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-')
-        .to_ascii_lowercase()
+        .to_lowercase()
 }
 
 /// Tokenizes text into normalized non-empty word tokens.
@@ -381,8 +381,14 @@ pub fn english_lemma_candidates_with_pos(token: &str) -> Vec<(String, Option<Par
         }
     }
 
-    let mut deduped: Vec<(String, Option<PartOfSpeech>)> = Vec::with_capacity(out.len());
-    for (lemma, pos) in out {
+    dedup_lemma_candidates(out)
+}
+
+fn dedup_lemma_candidates(
+    candidates: Vec<(String, Option<PartOfSpeech>)>,
+) -> Vec<(String, Option<PartOfSpeech>)> {
+    let mut deduped: Vec<(String, Option<PartOfSpeech>)> = Vec::with_capacity(candidates.len());
+    for (lemma, pos) in candidates {
         if let Some(existing) = deduped.iter_mut().find(|(l, _)| *l == lemma) {
             if existing.1.is_none() {
                 existing.1 = pos;
@@ -404,6 +410,128 @@ pub fn english_lemma_candidates(token: &str) -> Vec<String> {
         .into_iter()
         .map(|(lemma, _)| lemma)
         .collect()
+}
+
+/// Generates candidate base Portuguese lemmas alongside optional morphological POS hints
+/// for an inflected surface token (UTF-8 aware).
+pub fn portuguese_lemma_candidates_with_pos(token: &str) -> Vec<(String, Option<PartOfSpeech>)> {
+    let norm = normalize_token(token);
+    if norm.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<(String, Option<PartOfSpeech>)> = vec![(norm.clone(), None)];
+
+    let irregular: Option<(&'static str, PartOfSpeech)> = match norm.as_str() {
+        "caminhou" | "caminhava" | "caminhando" | "caminha" | "caminharam" => {
+            Some(("caminhar", PartOfSpeech::MotionVerb))
+        }
+        "andou" | "andava" | "andando" | "anda" | "andaram" => {
+            Some(("andar", PartOfSpeech::MotionVerb))
+        }
+        "viajou" | "viajava" | "viajando" | "viaja" | "viajaram" => {
+            Some(("viajar", PartOfSpeech::MotionVerb))
+        }
+        "foi" | "ia" | "indo" | "vai" | "foram" | "vão" => {
+            Some(("ir", PartOfSpeech::MotionVerb))
+        }
+        "chegou" | "chegava" | "chegando" | "chega" | "chegaram" => {
+            Some(("chegar", PartOfSpeech::MotionVerb))
+        }
+        "entrou" | "entrava" | "entrando" | "entra" | "entraram" => {
+            Some(("entrar", PartOfSpeech::MotionVerb))
+        }
+        "correu" | "corria" | "correndo" | "corre" | "correram" => {
+            Some(("correr", PartOfSpeech::MotionVerb))
+        }
+        "atravessou" | "atravessava" | "atravessando" | "atravessa" | "atravessaram" => {
+            Some(("atravessar", PartOfSpeech::MotionVerb))
+        }
+        "navegou" | "navegava" | "navegando" => Some(("navegar", PartOfSpeech::MotionVerb)),
+        "voou" | "voava" | "voando" => Some(("voar", PartOfSpeech::MotionVerb)),
+        "subiu" | "subia" | "subindo" | "sobe" => Some(("subir", PartOfSpeech::MotionVerb)),
+        "saiu" | "saía" | "saindo" | "sai" => Some(("sair", PartOfSpeech::MotionVerb)),
+        "explorou" | "explorava" | "explorando" => Some(("explorar", PartOfSpeech::MotionVerb)),
+        "viu" | "via" | "vendo" | "vê" | "viram" => Some(("ver", PartOfSpeech::Verb)),
+        "abriu" | "abria" | "abrindo" | "abre" | "abriram" => Some(("abrir", PartOfSpeech::Verb)),
+        "carregou" | "carregando" | "carrega" => Some(("carregar", PartOfSpeech::Verb)),
+        "segurou" | "segurando" | "segura" => Some(("segurar", PartOfSpeech::Verb)),
+        "encontrou" | "encontrando" | "encontra" => Some(("encontrar", PartOfSpeech::Verb)),
+        "construiu" | "construindo" => Some(("construir", PartOfSpeech::Verb)),
+        "quebrou" | "quebrando" => Some(("quebrar", PartOfSpeech::Verb)),
+        "colocou" | "colocando" => Some(("colocar", PartOfSpeech::Verb)),
+        "descansou" | "descansando" => Some(("descansar", PartOfSpeech::Verb)),
+        "é" | "era" | "eram" | "são" | "estava" | "está" | "estão" => {
+            Some(("ser", PartOfSpeech::Verb))
+        }
+        "parece" | "parecia" | "parecem" => Some(("parecer", PartOfSpeech::Verb)),
+        "ficou" | "ficava" | "fica" => Some(("ficar", PartOfSpeech::Verb)),
+        "pode" | "podia" | "podem" => Some(("poder", PartOfSpeech::Verb)),
+        "deve" | "deveria" | "devem" => Some(("dever", PartOfSpeech::Verb)),
+        _ => None,
+    };
+    if let Some((base, pos)) = irregular {
+        out.push((base.to_string(), Some(pos)));
+    }
+
+    for suffix in ["aram", "avam", "ando", "ou", "ava"] {
+        if let Some(stem) = norm.strip_suffix(suffix) {
+            if stem.chars().count() >= 2 {
+                out.push((format!("{stem}ar"), Some(PartOfSpeech::Verb)));
+            }
+        }
+    }
+    for suffix in ["eram", "endo", "eu", "ia"] {
+        if let Some(stem) = norm.strip_suffix(suffix) {
+            if stem.chars().count() >= 2 {
+                out.push((format!("{stem}er"), Some(PartOfSpeech::Verb)));
+            }
+        }
+    }
+    for suffix in ["iram", "indo", "iu"] {
+        if let Some(stem) = norm.strip_suffix(suffix) {
+            if stem.chars().count() >= 2 {
+                out.push((format!("{stem}ir"), Some(PartOfSpeech::Verb)));
+            }
+        }
+    }
+    if let Some(stem) = norm.strip_suffix("ões") {
+        if stem.chars().count() >= 2 {
+            out.push((format!("{stem}ão"), None));
+        }
+    }
+    if let Some(stem) = norm.strip_suffix("ais") {
+        if stem.chars().count() >= 2 {
+            out.push((format!("{stem}al"), None));
+        }
+    }
+    if let Some(stem) = norm.strip_suffix("es") {
+        if stem.chars().count() >= 3 {
+            out.push((stem.to_string(), None));
+        }
+    }
+    if let Some(stem) = norm.strip_suffix("as") {
+        if stem.chars().count() >= 2 {
+            out.push((format!("{stem}a"), None));
+            out.push((format!("{stem}o"), None));
+        }
+    }
+    if let Some(stem) = norm.strip_suffix("os") {
+        if stem.chars().count() >= 2 {
+            out.push((format!("{stem}o"), None));
+        }
+    }
+    if let Some(stem) = norm.strip_suffix('s') {
+        if stem.chars().count() >= 3 {
+            out.push((stem.to_string(), None));
+        }
+    }
+    if norm.chars().count() >= 4 {
+        if let Some(stem) = norm.strip_suffix('a') {
+            out.push((format!("{stem}o"), None));
+        }
+    }
+
+    dedup_lemma_candidates(out)
 }
 
 /// Computes the Euclidean (L2) norm of a slice.
@@ -535,5 +663,33 @@ mod tests {
                 .any(|(lemma, pos)| lemma == "jump" && *pos == Some(PartOfSpeech::Verb)),
             "expected 'jumped' to produce ('jump', Some(Verb)), got {jumped:?}"
         );
+    }
+
+    #[test]
+    fn portuguese_unicode_tokenization_and_morphology() {
+        let tokens = tokenize_words("Água! É para a Planície, e não à Xícara.");
+        assert_eq!(
+            tokens,
+            vec!["água", "é", "para", "a", "planície", "e", "não", "à", "xícara"]
+        );
+        assert_ne!(normalize_token("É"), normalize_token("e"));
+        assert_ne!(normalize_token("À"), normalize_token("a"));
+
+        let caminhou = portuguese_lemma_candidates_with_pos("caminhou");
+        assert!(
+            caminhou
+                .iter()
+                .any(|(l, p)| l == "caminhar" && *p == Some(PartOfSpeech::MotionVerb))
+        );
+        let abriu = portuguese_lemma_candidates_with_pos("abriu");
+        assert!(
+            abriu
+                .iter()
+                .any(|(l, p)| l == "abrir" && *p == Some(PartOfSpeech::Verb))
+        );
+        let praias = portuguese_lemma_candidates_with_pos("praias");
+        assert!(praias.iter().any(|(l, _)| l == "praia"));
+        let florestas = portuguese_lemma_candidates_with_pos("florestas");
+        assert!(florestas.iter().any(|(l, _)| l == "floresta"));
     }
 }

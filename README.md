@@ -29,12 +29,12 @@
 ```
 
 ### Workspace Crates
-- **`crates/noema-core`**: Language-agnostic `ConceptId`, `LanguageTag`, `PartOfSpeech`, `SemanticCategory`, `SemanticRelationKind`, `SensoryInput`, `CognitiveAction`, `EpochTelemetry`, English morphology fallback, and vector primitives.
-- **`crates/noema-memory`**: Dual-tier associative memory (`AssociativeMemory`), online Hebbian co-activation, Modern Hopfield retrieval, irregular inflection resolution, zero-shot concept induction, and starter English dictionary seeding.
+- **`crates/noema-core`**: Language-agnostic `ConceptId`, `LanguageTag`, `PartOfSpeech`, `SemanticCategory`, `SemanticRelationKind`, `SensoryInput`, `CognitiveAction`, `EpochTelemetry`, UTF-8 tokenization, English + Portuguese morphology fallback, and vector primitives.
+- **`crates/noema-memory`**: Dual-tier associative memory (`AssociativeMemory`), online Hebbian co-activation, Modern Hopfield retrieval, irregular inflection resolution, scale-normalized zero-shot concept induction, `lemmas_for_pos_category`, and starter English dictionary seeding.
 - **`crates/noema-ingest`**: Streaming acquisition & parsing of Princeton WordNet 3.0 (`117,659` synsets + irregular exceptions) and CIFAR-100 (`60,000` RGB images) with deterministic 100-class WordNet sense alignment.
-- **`crates/noema-grounding`**: Shared `256d` `VisionBackbone` + `DefinitionProjector` trained via dual InfoNCE contrastive learning in `burn`, checkpointing (`.bpk`), held-out evaluation, and `AssociativeMemory(256)` hydration.
-- **`crates/noema-workspace`**: `burn` multi-timescale Global Workspace + JEPA latent predictor (`WorkspaceModel`), pre-norm VICReg & Truncated BPTT training (`train_jepa_bptt`), 4 competitive RIM cells with GPU Top-2 routing (`RimSpecialistBank`), GPU `VramMemoryIndex`, 4-category zero-shot induction specialists (`specialists.rs`), and continuous `CognitiveEngine`.
-- **`crates/noema-cli`**: `noema doctor`, `noema demo`, `noema train-grounding`, `noema train-jepa`, `noema train-rim`, `noema grounded-demo`, and `noema bench-vram`.
+- **`crates/noema-grounding`**: Shared `256d` `VisionBackbone` + `DefinitionProjector` trained via dual InfoNCE contrastive learning in `burn`, checkpointing (`.bpk`), held-out evaluation, and `AssociativeMemory(256)` hydration (with WordNet hypernym spatial category refinement and closed-class POS safety).
+- **`crates/noema-workspace`**: `burn` multi-timescale Global Workspace + JEPA latent predictor (`WorkspaceModel`), pre-norm VICReg & Truncated BPTT training (`train_jepa_bptt`), 4 competitive RIM cells with GPU Top-2 routing (`RimSpecialistBank`), GPU `VramMemoryIndex`, language-agnostic self-supervised `SyntacticFrameLearner` (`frame_learner.rs`), progressive Portuguese L2 curriculum (`curriculum_pt.rs`), 4-category zero-shot induction specialists (`specialists.rs`), and continuous `CognitiveEngine`.
+- **`crates/noema-cli`**: `noema doctor`, `noema demo`, `noema train-grounding`, `noema train-jepa`, `noema train-rim`, `noema train-pt`, `noema grounded-demo`, and `noema bench-vram`.
 
 ---
 
@@ -69,6 +69,9 @@ scargo run --release -p noema-cli -- train-jepa --epochs 18 --concepts 4000
 # Train the 4 competitive RIM specialists (Top-2 gating) & run the 4-category 256d WordNet zero-shot benchmark
 scargo run --release -p noema-cli -- train-rim --epochs 20 --concepts 4000
 
+# Run the progressive Portuguese L2 curriculum, train self-supervised EN+PT SyntacticFrameLearner & verify EN<->PT transfer
+scargo run --release -p noema-cli -- train-pt --concepts 4000
+
 # Run the live 256d cognitive stream demo hydrated with WordNet 3.0, unseen CIFAR-100 test photos, & Act 5 sleep consolidation
 scargo run --release -p noema-cli -- grounded-demo
 
@@ -76,4 +79,4 @@ scargo run --release -p noema-cli -- grounded-demo
 scargo run --release -p noema-cli -- bench-vram --concepts 100000 --epochs 100
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the living technical design and Architecture Decision Records (ADRs), and [ROADMAP.md](ROADMAP.md) for the full 7-milestone plan designed for iterative development with AI agents.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the living technical design and Architecture Decision Records (ADRs), and [ROADMAP.md](ROADMAP.md) for the full 8-milestone plan (Milestones 0–7) designed for iterative development with AI agents.

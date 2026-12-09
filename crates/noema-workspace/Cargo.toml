@@ -9,4 +9,5 @@ noema-core = { path = "../noema-core" }
 noema-memory = { path = "../noema-memory" }
 burn.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true

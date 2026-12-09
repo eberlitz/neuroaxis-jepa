@@ -1,6 +1,6 @@
 # `noema` Roadmap — Construção em Marcos Concebíveis
 
-Este roadmap quebra a arquitetura do `noema` em **7 marcos independentes**. Cada marco foi projetado para que você possa abrir `/home/eberlitz/projects/noema` em uma sessão com agentes de IA e delegar um marco completo com critérios objetivos de verificação.
+Este roadmap quebra a arquitetura do `noema` em **8 marcos independentes** (Milestones 0 a 7). Cada marco foi projetado para que você possa abrir `/home/eberlitz/projects/noema` em uma sessão com agentes de IA e delegar um marco completo com critérios objetivos de verificação.
 
 ---
 
@@ -53,13 +53,12 @@ Este roadmap quebra a arquitetura do `noema` em **7 marcos independentes**. Cada
 
 ---
 
-## Milestone 5 — Currículo Completo de Aquisição de Segunda Língua (Português)
-- **Objetivo:** Ensinar **português** ao sistema *sem* reconstruir os `ConceptId`s e sem apagar o inglês — validando o princípio de que idiomas são interfaces associativas sobre uma mesma camada conceitual.
-- **Tarefas:**
-  1. Alimentar um currículo progressivo de episódios multimodais e frases paralelas contextuais em `LanguageTag::pt()`.
-  2. Permitir ao especialista sintático induzir padrões gramaticais próprios do português (ex.: ordem substantivo-adjetivo, preposições espaciais *"para"*, *"até"*, *"em"*).
-  3. Testar transferência cruzada: ensinar um conceito novo apenas por texto em inglês e testar se associações visuais/portuguesas correspondentes emergem corretamente (e vice-versa).
-- **Critério de sucesso:** O mesmo grafo conceitual responde coerentemente tanto a entradas em inglês quanto em português, com zero degradação de associações prévias.
+## Milestone 5 — Currículo Completo de Aquisição de Segunda Língua (Português) & Aprendiz de Frames Sintáticos *(Concluído)*
+- **Objetivo:** Ensinar **português** ao sistema *sem* reconstruir os `ConceptId`s e sem apagar o inglês — validando o princípio de que idiomas são interfaces associativas sobre uma mesma camada conceitual — e substituir regras sintáticas fixas por um aprendiz auto-supervisionado agnóstico a idioma.
+- **Entregas:**
+  1. Suporte completo UTF-8 e morfologia portuguesa em [`noema-core`](crates/noema-core/src/lib.rs) / [`noema-memory`](crates/noema-memory/src/lib.rs), normalização L2 de `context_hint` na indução de conceitos e refinação de `Location` por hiperônimos do WordNet + prioridade de `MotionVerb` e âncora `"place"` em [`hydrate.rs`](crates/noema-grounding/src/hydrate.rs) sem invalidar `grounding_256d.bpk`.
+  2. [`SyntacticFrameLearner`](crates/noema-workspace/src/frame_learner.rs) por idioma: classificador logístico multinomial treinado por mascaramento auto-supervisionado de tokens conhecidos (aprendendo ordem `Adj+Noun` no inglês e `Noun+Adj` + preposições `"para"`, `"até"`, `"em"`, `"no"`, `"na"`, `"pelo"`, `"pela"`, `"sobre"`, `"sob"` no português sem regras hardcoded) + desambiguação bidirecional agnóstica a idioma em [`specialists.rs`](crates/noema-workspace/src/specialists.rs).
+  3. Currículo progressivo em 3 etapas ([`curriculum_pt.rs`](crates/noema-workspace/src/curriculum_pt.rs)) e CLI `noema train-pt --concepts 4000` (salvando `frame_learner_bilingual.json`, carregado automaticamente por `grounded-demo`): **`4.072 -> 4.072` conceitos (`0` duplicatas)**, **`15/15 (100,0%)` retenção de `ConceptId` em inglês** (`98,2%` overlap Stage 2 / `92,7%` pós-sono), **`6/6` alinhamento em PT**, **`36/40 (90,0%)` EN** e **`39/40 (97,5%)` PT** em frames inéditos (`cos = 0,843–0,844`), **`EN->PT = true | PT->EN = true`**, **`3,458 ms`/época** com `100.069` conceitos em VRAM (`33/33` testes passando e `0` avisos no `clippy`).
 
 ---
 
@@ -70,3 +69,14 @@ Este roadmap quebra a arquitetura do `noema` em **7 marcos independentes**. Cada
   2. Construir gerador linguístico composicional baseado nos papéis sintáticos + conceitos ativos (substituindo o antigo "gerador de lero-lero" por fala ancorada em conceitos reais).
   3. Criar crate `noema-inspector` em **`egui` + `wgpu`** compartilhando o dispositivo Vulkan para visualizar em tempo real os slots do Workspace, grafo de ativações Hebbianas, *surprise* e histórico de épocas.
 - **Critério de sucesso:** Agente rodando em loop contínuo interativo (CLI + UI `egui`) mantendo coerência conversacional e visualizando ativações ao vivo.
+
+---
+
+## Milestone 7 — Neurogênese & Poda Dinâmica de Especialistas no Sono
+- **Objetivo:** Evoluir o `RimSpecialistBank` de um conjunto fixo de 4 células para um sistema capaz de criar novos especialistas automaticamente durante o sono quando acumular experiências surpreendentes não explicadas pelos módulos atuais, além de podar/fundir módulos redundantes.
+- **Tarefas:**
+  1. Migrar `RimSpecialistBank` de array fixo (`[RimCell; 4]`) para um pool dinâmico (`Vec<RimCell>`) mantendo roteamento Top-$k$ em GPU e congelamento estrito dos especialistas inativos.
+  2. **Detecção de lacuna na vigília:** Agrupar `EpisodicTrace`s de alta `prediction_surprise` e baixa confiança dos vencedores em clusters semânticos candidatos durante ciclos normais de operação.
+  3. **Neurogênese + replay offline no sono (`ConsolidateSleep`):** Quando um cluster recorrente ultrapassar o limiar de novidade semântica, instanciar um novo `RimCell` inicializado com chave de roteamento voltada ao centróide do cluster e treiná-lo via *replay* isolado por gradiente (congelando pesos pré-existentes + regularização para evitar colisão).
+  4. **Homeostase & poda/fusão de especialistas:** Medir taxa de utilização, divergência de chaves e ganho de perda ao longo do tempo para podar ou consolidar especialistas ociosos ou redundantes dentro do orçamento de VRAM/latência (`< 5 ms`/época).
+- **Critério de sucesso:** Ao apresentar um novo domínio sensorial ou padrão multimodal sustentado com alta surpresa, ciclos de sono criam um especialista especializado que conquista preferência Top-$k$ nesse domínio *sem* degradar tarefas anteriores nem estourar latência.

@@ -15,7 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use noema_core::{
     ConceptId, ConceptNode, LanguageTag, PartOfSpeech, SemanticCategory, blend_unit_vecs,
     cosine_similarity, deterministic_unit_vec, english_lemma_candidates_with_pos, l2_normalize,
-    normalize_token, stable_hash,
+    normalize_token, portuguese_lemma_candidates_with_pos, stable_hash,
 };
 use thiserror::Error;
 
@@ -432,8 +432,42 @@ impl AssociativeMemory {
                     return self.rank_hits_by_pos(hits, effective_hint);
                 }
             }
+        } else if lang.as_str() == "pt" {
+            for (candidate, morph_hint) in portuguese_lemma_candidates_with_pos(&norm) {
+                if let Some(hits) = self.lexicon.get(&(lang.clone(), candidate)) {
+                    let effective_hint = morph_hint.or(pos_hint);
+                    return self.rank_hits_by_pos(hits, effective_hint);
+                }
+            }
         }
         Vec::new()
+    }
+
+    /// Collects up to `limit` known surface lemmas bound in `lang` whose canonical concept
+    /// matches `pos` and `category`.
+    pub fn lemmas_for_pos_category(
+        &self,
+        lang: &LanguageTag,
+        pos: PartOfSpeech,
+        category: SemanticCategory,
+        limit: usize,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        for ((entry_lang, surface), hits) in &self.lexicon {
+            if entry_lang != lang {
+                continue;
+            }
+            if let Some(&(cid, _)) = hits.first() {
+                if let Some(node) = self.concepts.get(&cid) {
+                    if node.canonical_pos == pos && node.category == category {
+                        out.push(surface.clone());
+                    }
+                }
+            }
+        }
+        out.sort();
+        out.truncate(limit);
+        out
     }
 
     /// Returns metadata for a concept if present.
@@ -991,8 +1025,10 @@ impl AssociativeMemory {
         let cat_anchor = self.category_prototype(category);
 
         let mut parts: Vec<(&[f32], f32)> = vec![(&cat_anchor, 0.55), (&surface_basis, 0.35)];
-        if context_hint.len() == self.dim {
-            parts.push((context_hint, 0.25));
+        let norm_ctx;
+        if context_hint.len() == self.dim && noema_core::l2_norm(context_hint) > 1e-4 {
+            norm_ctx = l2_normalize(context_hint);
+            parts.push((norm_ctx.as_slice(), 0.25));
         }
         let emb = blend_unit_vecs(&parts, self.dim);
 
@@ -1555,5 +1591,32 @@ mod tests {
         assert_eq!(mem.synapse_weight(a, noise), 0.0);
         assert!(mem.episodes()[0].consolidated);
         assert_eq!(mem.episodes()[0].replay_count, 1);
+    }
+
+    #[test]
+    fn induce_concept_normalizes_unscaled_context_hint() {
+        let mut mem = AssociativeMemory::new(256);
+        let en = LanguageTag::en();
+        let scaled_ctx: Vec<f32> = deterministic_unit_vec(99, 256)
+            .into_iter()
+            .map(|v| v * 16.0)
+            .collect();
+        let cid = mem
+            .induce_concept(
+                "thalora",
+                en,
+                PartOfSpeech::ProperNoun,
+                SemanticCategory::Location,
+                &scaled_ctx,
+                &[],
+                1,
+            )
+            .expect("concept induction succeeds");
+        let emb = mem.concept_embedding(cid).expect("induced concept has embedding");
+        let cos = cosine_similarity(emb, mem.location_prototype());
+        assert!(
+            cos > 0.65,
+            "expected induced Location concept to preserve > 0.65 alignment with location_prototype despite unscaled LayerNorm context, got {cos:.3}"
+        );
     }
 }

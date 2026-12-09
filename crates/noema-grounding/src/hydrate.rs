@@ -1,6 +1,8 @@
 //! Hydrates [`AssociativeMemory`] with trained `256d` WordNet concepts, visual prototypes,
 //! WordNet relations, irregular morphology tables, and functional grammar words.
 
+use std::collections::{HashSet, VecDeque};
+
 use burn::prelude::*;
 use noema_core::{ConceptId, LanguageTag, PartOfSpeech, SemanticCategory, blend_unit_vecs};
 use noema_ingest::{Cifar100Split, WordNetCorpus, WordNetSynset};
@@ -11,6 +13,64 @@ use crate::eval::encode_concepts_matrix;
 use crate::features::build_image_batch;
 use crate::lexicon::SelectedLexicon;
 use crate::model::ConceptualGroundingModel;
+
+fn refine_hydrated_category(wn: &WordNetCorpus, syn: &WordNetSynset) -> SemanticCategory {
+    if syn.pos != PartOfSpeech::Noun
+        || syn.category == SemanticCategory::Location
+        || syn.category == SemanticCategory::LivingBeing
+    {
+        return syn.category;
+    }
+
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(syn.key);
+    queue.push_back((syn.key, 0usize));
+
+    while let Some((key, depth)) = queue.pop_front() {
+        let Some(anc) = wn.synsets.get(&key) else {
+            continue;
+        };
+        if anc.lex_filenum == 15
+            || anc.lemmas.iter().any(|lemma| {
+                matches!(
+                    lemma.as_str(),
+                    "location"
+                        | "region"
+                        | "geographic_area"
+                        | "geographical_area"
+                        | "body_of_water"
+                        | "geological_formation"
+                        | "land"
+                        | "tract"
+                        | "forest"
+                        | "woodland"
+                        | "building"
+                        | "edifice"
+                        | "room"
+                        | "dwelling"
+                        | "housing"
+                        | "bridge"
+                        | "municipality"
+                        | "urban_area"
+                        | "thoroughfare"
+                        | "road"
+                )
+            })
+        {
+            return SemanticCategory::Location;
+        }
+        if depth < 6 {
+            for ptr in &anc.pointers {
+                if (ptr.symbol == "@" || ptr.symbol == "@i") && visited.insert(ptr.target) {
+                    queue.push_back((ptr.target, depth + 1));
+                }
+            }
+        }
+    }
+
+    syn.category
+}
 
 /// Computes normalized `256d` visual prototype vectors per CIFAR-100 class from `VisionBackbone`.
 pub fn compute_visual_prototypes(
@@ -88,7 +148,7 @@ pub fn hydrate_grounded_memory(
         let vis_proto = cifar_lookup[lex_idx].map(|c| visual_protos[c].clone());
 
         let cid = mem.insert_concept_with_synset(
-            syn.category,
+            refine_hydrated_category(wn, syn),
             syn.pos,
             Some(syn.gloss.clone()),
             Some(syn.key.to_string()),
@@ -100,12 +160,21 @@ pub fn hydrate_grounded_memory(
 
         for lemma in &syn.lemmas {
             let is_primary = mem.lookup_lexeme(&en, lemma).is_none();
-            let base_conf = if cifar_lookup[lex_idx].is_some() {
+            let base_conf: f32 = if cifar_lookup[lex_idx].is_some() {
                 0.96
             } else if is_primary {
                 0.90
             } else {
                 0.76
+            };
+            let base_conf = if syn.pos == PartOfSpeech::MotionVerb
+                && matches!(
+                    lemma.as_str(),
+                    "enter" | "walk" | "go" | "run" | "arrive" | "travel"
+                ) {
+                base_conf.max(0.93)
+            } else {
+                base_conf
             };
             mem.bind_lexeme_hebbian(lemma, en.clone(), cid, base_conf);
             if lemma.contains('_') {
@@ -239,5 +308,58 @@ pub fn hydrate_grounded_memory(
         }
     }
 
+    // Ensure canonical spatial anchor `"place"` resolves to a Location Noun rather than a WordNet
+    // job/post homograph (`lex=4`), keeping Location concept induction anchored cleanly.
+    let loc_place_cid = mem.lookup_lexeme(&en, "place").and_then(|hits| {
+        hits.iter().find_map(|&(cid, _)| {
+            mem.concept(cid).and_then(|c| {
+                (c.canonical_pos == PartOfSpeech::Noun && c.category == SemanticCategory::Location)
+                    .then_some(cid)
+            })
+        })
+    });
+    if let Some(cid) = loc_place_cid {
+        mem.bind_lexeme_hebbian("place", en.clone(), cid, 0.94);
+    } else {
+        let place_emb = mem.location_prototype().to_vec();
+        let cid = mem.insert_concept(
+            SemanticCategory::Location,
+            PartOfSpeech::Noun,
+            Some("a particular position or region in space".to_string()),
+            place_emb,
+            None,
+            0,
+        )?;
+        mem.bind_lexeme_hebbian("place", en, cid, 0.94);
+    }
+
     Ok(mem)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noema_ingest::SynsetKey;
+
+    #[test]
+    fn refines_spatial_noun_categories_via_wordnet_hypernyms() {
+        let noun_data = "\
+            09217230 17 n 01 beach 0 001 @ 09287968 n 0000 | sandy shore\n\
+            09287968 17 n 01 geological_formation 0 000 | natural geological feature\n\
+            03619890 06 n 01 kitchen 0 001 @ 04105893 n 0000 | room for cooking\n\
+            04105893 06 n 01 room 0 000 | enclosed space in a building\n\
+            03147509 06 n 01 cup 0 001 @ 03094503 n 0000 | small open container\n\
+            03094503 06 n 01 container 0 000 | object that holds things\n";
+
+        let wn = WordNetCorpus::from_data_chunks(&[(noun_data, 'n')]).expect("parse WN chunk");
+
+        let beach = &wn.synsets[&SynsetKey::new('n', 9217230)];
+        let kitchen = &wn.synsets[&SynsetKey::new('n', 3619890)];
+        let cup = &wn.synsets[&SynsetKey::new('n', 3147509)];
+
+        assert_eq!(beach.category, SemanticCategory::PhysicalObject);
+        assert_eq!(refine_hydrated_category(&wn, beach), SemanticCategory::Location);
+        assert_eq!(refine_hydrated_category(&wn, kitchen), SemanticCategory::Location);
+        assert_eq!(refine_hydrated_category(&wn, cup), SemanticCategory::PhysicalObject);
+    }
 }

@@ -5,7 +5,19 @@ use noema_core::{
     CognitiveAction, ConceptId, LanguageTag, PartOfSpeech, SemanticCategory, SensoryInput,
     blend_unit_vecs, cosine_similarity, l2_norm, l2_normalize, tokenize_words,
 };
+use crate::frame_learner::SyntacticFrameLearner;
+
 use noema_memory::{AssociativeMemory, MemoryError};
+
+/// Bidirectional POS-resolved representation of an utterance produced prior to concept induction.
+#[derive(Debug, Clone)]
+pub struct ResolvedUtterance {
+    pub tokens: Vec<String>,
+    pub resolved_ids: Vec<Option<(ConceptId, f32)>>,
+    pub resolved_pos: Vec<PartOfSpeech>,
+    pub resolved_cat: Vec<SemanticCategory>,
+    pub is_unknown: Vec<bool>,
+}
 
 /// Zero-shot induction prediction emitted for an unknown token inside a syntactic/multimodal frame.
 #[derive(Debug, Clone)]
@@ -546,19 +558,15 @@ pub fn classify_unknown_in_frame(
 pub struct SyntacticRelationalSpecialist;
 
 impl SyntacticRelationalSpecialist {
-    /// Analyzes `text` in `lang` against `memory`, inducing unknown entities grounded in
-    /// syntactic and optional multimodal visual context.
-    pub fn analyze(
-        memory: &mut AssociativeMemory,
+    /// Performs bidirectional two-pass POS-hinted lexical resolution over `text` in `lang`
+    /// without mutating `memory`. Used identically by live perception and [`SyntacticFrameLearner`].
+    pub fn resolve_tokens_bidirectional(
+        memory: &AssociativeMemory,
         lang: &LanguageTag,
         text: &str,
-        context_hint: &[f32],
-        visual_cat_scores: Option<&[(SemanticCategory, f32); 4]>,
-        epoch: u64,
-    ) -> Result<UtteranceAnalysis, MemoryError> {
+    ) -> ResolvedUtterance {
         let tokens = tokenize_words(text);
         let n = tokens.len();
-        let dim = memory.dim();
 
         // Pass 1a: left-to-right resolution with left syntactic POS hints.
         let mut resolved_ids: Vec<Option<(ConceptId, f32)>> = vec![None; n];
@@ -570,6 +578,9 @@ impl SyntacticRelationalSpecialist {
             let prev_pos = i
                 .checked_sub(1)
                 .and_then(|j| (!is_unknown[j]).then_some(resolved_pos[j]));
+            let prev_cat = i
+                .checked_sub(1)
+                .and_then(|j| (!is_unknown[j]).then_some(resolved_cat[j]));
             let prev_word = i.checked_sub(1).map(|j| tokens[j].as_str());
 
             let left_hint = match prev_pos {
@@ -579,8 +590,14 @@ impl SyntacticRelationalSpecialist {
                 Some(PartOfSpeech::Pronoun | PartOfSpeech::ProperNoun | PartOfSpeech::Noun) => {
                     Some(PartOfSpeech::Verb)
                 }
-                Some(PartOfSpeech::Verb) if prev_word.map(is_modal_or_aux).unwrap_or(false) => {
+                Some(PartOfSpeech::Verb)
+                    if prev_cat == Some(SemanticCategory::Abstract)
+                        || prev_word.map(is_modal_or_aux).unwrap_or(false) =>
+                {
                     Some(PartOfSpeech::Verb)
+                }
+                Some(PartOfSpeech::Adverb) if prev_cat == Some(SemanticCategory::Property) => {
+                    Some(PartOfSpeech::Adjective)
                 }
                 _ => None,
             };
@@ -598,17 +615,30 @@ impl SyntacticRelationalSpecialist {
             }
         }
 
-        // Pass 1b: bidirectional lookahead refinement (disambiguating e.g. modals vs nouns,
-        // pre-nominal adjectives vs verbs, verbs before determiners/spatial prepositions).
+        // Pass 1b: bidirectional lookahead refinement (language-agnostic via POS + Category).
         for i in 0..n {
             if is_unknown[i] {
                 continue;
             }
             let prev_p = i.checked_sub(1).map(|j| resolved_pos[j]);
+            let prev_c = i.checked_sub(1).map(|j| resolved_cat[j]);
             let prev_w = i.checked_sub(1).map(|j| tokens[j].as_str());
             let next_p = (i + 1 < n).then(|| resolved_pos[i + 1]);
             let next_unk = if i + 1 < n { is_unknown[i + 1] } else { false };
             let cur_w = tokens[i].as_str();
+            let cur_is_copula_or_modal = (resolved_pos[i] == PartOfSpeech::Verb
+                && resolved_cat[i] == SemanticCategory::Abstract)
+                || is_copula_or_linking(cur_w)
+                || is_modal_or_aux(cur_w);
+            let prev_is_linking = (prev_p == Some(PartOfSpeech::Verb)
+                && prev_c == Some(SemanticCategory::Abstract))
+                || prev_w.map(is_copula_or_linking).unwrap_or(false);
+            let prev_is_modal = (prev_p == Some(PartOfSpeech::Verb)
+                && prev_c == Some(SemanticCategory::Abstract))
+                || prev_w.map(is_modal_or_aux).unwrap_or(false);
+            let prev_is_degree_adv = (prev_p == Some(PartOfSpeech::Adverb)
+                && prev_c == Some(SemanticCategory::Property))
+                || prev_w.map(is_degree_adverb).unwrap_or(false);
 
             let refined_hint = if is_closed_class_pos(resolved_pos[i]) {
                 None
@@ -650,12 +680,32 @@ impl SyntacticRelationalSpecialist {
                 ))
             {
                 Some(PartOfSpeech::Noun)
+            } else if prev_is_degree_adv
+                || (prev_is_linking
+                    && (next_p.is_none()
+                        || matches!(
+                            next_p,
+                            Some(
+                                PartOfSpeech::Conjunction
+                                    | PartOfSpeech::Preposition
+                                    | PartOfSpeech::SpatialPreposition
+                            )
+                        ))
+                    && memory
+                        .resolve_lexeme_with_hint(lang, &tokens[i], Some(PartOfSpeech::Adjective))
+                        .first()
+                        .and_then(|&(id, _)| memory.concept(id))
+                        .map(|c| c.canonical_pos == PartOfSpeech::Adjective)
+                        .unwrap_or(false))
+            {
+                Some(PartOfSpeech::Adjective)
             } else if (matches!(
                 prev_p,
                 Some(PartOfSpeech::Pronoun | PartOfSpeech::ProperNoun | PartOfSpeech::Noun)
-            ) || prev_w.map(is_modal_or_aux).unwrap_or(false)
+            ) || prev_is_modal
                 || is_modal_or_aux(cur_w))
-                && !is_copula_or_linking(cur_w)
+                && !cur_is_copula_or_modal
+                && resolved_pos[i] != PartOfSpeech::Adjective
                 && (next_unk
                     || next_p.is_none()
                     || matches!(
@@ -671,19 +721,6 @@ impl SyntacticRelationalSpecialist {
                     ))
             {
                 Some(PartOfSpeech::Verb)
-            } else if (prev_w.map(is_copula_or_linking).unwrap_or(false)
-                || prev_w.map(is_degree_adverb).unwrap_or(false))
-                && (next_p.is_none()
-                    || matches!(
-                        next_p,
-                        Some(
-                            PartOfSpeech::Conjunction
-                                | PartOfSpeech::Preposition
-                                | PartOfSpeech::SpatialPreposition
-                        )
-                    ))
-            {
-                Some(PartOfSpeech::Adjective)
             } else {
                 None
             };
@@ -702,10 +739,39 @@ impl SyntacticRelationalSpecialist {
             }
         }
 
+        ResolvedUtterance {
+            tokens,
+            resolved_ids,
+            resolved_pos,
+            resolved_cat,
+            is_unknown,
+        }
+    }
+
+    /// Analyzes `text` in `lang` against `memory`, inducing unknown entities using a trained
+    /// [`SyntacticFrameLearner`] when available (or English cold-start rules prior to training).
+    pub fn analyze_with_learner(
+        memory: &mut AssociativeMemory,
+        lang: &LanguageTag,
+        text: &str,
+        context_hint: &[f32],
+        visual_cat_scores: Option<&[(SemanticCategory, f32); 4]>,
+        mut learner: Option<&mut SyntacticFrameLearner>,
+        epoch: u64,
+    ) -> Result<UtteranceAnalysis, MemoryError> {
+        let dim = memory.dim();
+        let resolved = Self::resolve_tokens_bidirectional(memory, lang, text);
+        let n = resolved.tokens.len();
+
+        // Online self-supervised learning over already-known content tokens in multi-word utterances.
+        if let Some(ref mut l) = learner {
+            l.observe_resolved_online(lang, &resolved);
+        }
+
         let mut active_concepts: Vec<(ConceptId, f32)> = Vec::new();
         for i in 0..n {
-            if let Some((cid, conf)) = resolved_ids[i] {
-                let weight = match resolved_pos[i] {
+            if let Some((cid, conf)) = resolved.resolved_ids[i] {
+                let weight = match resolved.resolved_pos[i] {
                     PartOfSpeech::Determiner | PartOfSpeech::Conjunction => 0.25,
                     PartOfSpeech::SpatialPreposition | PartOfSpeech::Preposition => 0.55,
                     _ => conf.clamp(0.5, 1.0),
@@ -714,28 +780,51 @@ impl SyntacticRelationalSpecialist {
             }
         }
 
-        let novel_count = is_unknown.iter().filter(|&&u| u).count();
+        let novel_count = resolved.is_unknown.iter().filter(|&&u| u).count();
         let unknown_ratio = if n > 0 {
             (novel_count as f32 / n as f32).clamp(0.0, 1.0)
         } else {
             0.0
         };
 
+        let learner_ready = learner
+            .as_deref()
+            .map(|l| l.is_ready(lang))
+            .unwrap_or(false);
+
         // Pass 2: multi-category zero-shot concept induction over unknown tokens.
         let mut actions: Vec<CognitiveAction> = Vec::new();
         let mut predictions: Vec<InductionPrediction> = Vec::new();
         for i in 0..n {
-            if !is_unknown[i] {
+            if !resolved.is_unknown[i] {
                 continue;
             }
-            if let Some(pred) = classify_unknown_in_frame(
-                &tokens,
-                &resolved_pos,
-                &resolved_cat,
-                &is_unknown,
-                i,
-                visual_cat_scores,
-            ) {
+            let pred_opt = if learner_ready {
+                learner.as_deref().and_then(|l| {
+                    l.predict_unknown(
+                        lang,
+                        &resolved.tokens,
+                        &resolved.resolved_pos,
+                        &resolved.resolved_cat,
+                        &resolved.is_unknown,
+                        i,
+                        visual_cat_scores,
+                    )
+                })
+            } else if lang.as_str() == "en" {
+                classify_unknown_in_frame(
+                    &resolved.tokens,
+                    &resolved.resolved_pos,
+                    &resolved.resolved_cat,
+                    &resolved.is_unknown,
+                    i,
+                    visual_cat_scores,
+                )
+            } else {
+                None
+            };
+
+            if let Some(pred) = pred_opt {
                 let assigned_id = memory.induce_concept(
                     &pred.surface,
                     lang.clone(),
@@ -772,6 +861,27 @@ impl SyntacticRelationalSpecialist {
             unknown_ratio,
             predictions,
         })
+    }
+
+    /// Analyzes `text` in `lang` against `memory`, inducing unknown entities grounded in
+    /// syntactic and optional multimodal visual context.
+    pub fn analyze(
+        memory: &mut AssociativeMemory,
+        lang: &LanguageTag,
+        text: &str,
+        context_hint: &[f32],
+        visual_cat_scores: Option<&[(SemanticCategory, f32); 4]>,
+        epoch: u64,
+    ) -> Result<UtteranceAnalysis, MemoryError> {
+        Self::analyze_with_learner(
+            memory,
+            lang,
+            text,
+            context_hint,
+            visual_cat_scores,
+            None,
+            epoch,
+        )
     }
 }
 
@@ -1029,13 +1139,12 @@ pub fn zero_shot_unseen_test_frames() -> Vec<ZeroShotTestCase> {
     ]
 }
 
-/// Evaluates 4-category zero-shot concept induction cleanly on an isolated per-case basis
-/// against `base_memory` (returns accuracy, per-category counts, and prototype cosine alignment).
-pub fn evaluate_zero_shot_generalization(
+fn evaluate_zero_shot_inner(
     base_memory: &AssociativeMemory,
+    lang: &LanguageTag,
     cases: &[ZeroShotTestCase],
+    learner: Option<&SyntacticFrameLearner>,
 ) -> Result<ZeroShotBenchmarkReport, MemoryError> {
-    let en = LanguageTag::en();
     let cats = [
         SemanticCategory::Location,
         SemanticCategory::PhysicalObject,
@@ -1055,23 +1164,54 @@ pub fn evaluate_zero_shot_generalization(
 
     for tc in cases {
         let mut mem = base_memory.clone();
-        let analysis = SyntacticRelationalSpecialist::analyze(
-            &mut mem,
-            &en,
-            tc.frame,
-            &zero_ctx,
-            None,
-            1,
-        )?;
-        let induced = analysis.actions.iter().find_map(|a| match a {
-            CognitiveAction::InduceConcept {
-                surface,
-                category,
-                assigned_id,
-                ..
-            } if surface == tc.target_surface => Some((*category, *assigned_id)),
-            _ => None,
-        });
+        let induced = if let Some(l) = learner {
+            let resolved =
+                SyntacticRelationalSpecialist::resolve_tokens_bidirectional(&mem, lang, tc.frame);
+            resolved.tokens.iter().enumerate().find_map(|(idx, surf)| {
+                if !resolved.is_unknown[idx] || surf != tc.target_surface {
+                    return None;
+                }
+                let pred = l.predict_unknown(
+                    lang,
+                    &resolved.tokens,
+                    &resolved.resolved_pos,
+                    &resolved.resolved_cat,
+                    &resolved.is_unknown,
+                    idx,
+                    None,
+                )?;
+                let cid = mem
+                    .induce_concept(
+                        &pred.surface,
+                        lang.clone(),
+                        pred.pos,
+                        pred.category,
+                        &zero_ctx,
+                        &[],
+                        1,
+                    )
+                    .ok()?;
+                Some((pred.category, cid))
+            })
+        } else {
+            let analysis = SyntacticRelationalSpecialist::analyze(
+                &mut mem,
+                lang,
+                tc.frame,
+                &zero_ctx,
+                None,
+                1,
+            )?;
+            analysis.actions.iter().find_map(|a| match a {
+                CognitiveAction::InduceConcept {
+                    surface,
+                    category,
+                    assigned_id,
+                    ..
+                } if surface == tc.target_surface => Some((*category, *assigned_id)),
+                _ => None,
+            })
+        };
 
         let cat_idx = cats
             .iter()
@@ -1107,6 +1247,26 @@ pub fn evaluate_zero_shot_generalization(
         per_category: per_cat,
         misses,
     })
+}
+
+/// Evaluates 4-category zero-shot concept induction cleanly on an isolated per-case basis
+/// against `base_memory` (returns accuracy, per-category counts, and prototype cosine alignment).
+pub fn evaluate_zero_shot_generalization(
+    base_memory: &AssociativeMemory,
+    cases: &[ZeroShotTestCase],
+) -> Result<ZeroShotBenchmarkReport, MemoryError> {
+    evaluate_zero_shot_inner(base_memory, &LanguageTag::en(), cases, None)
+}
+
+/// Evaluates 4-category zero-shot concept induction in `lang` strictly through the learned
+/// [`SyntacticFrameLearner`] (zero hardcoded rule fallbacks).
+pub fn evaluate_zero_shot_with_learner(
+    base_memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    learner: &SyntacticFrameLearner,
+    cases: &[ZeroShotTestCase],
+) -> Result<ZeroShotBenchmarkReport, MemoryError> {
+    evaluate_zero_shot_inner(base_memory, lang, cases, Some(learner))
 }
 
 /// Evaluates whether a multimodal `SensoryInput` (text + visual prototype) disambiguates an
