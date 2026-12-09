@@ -1,0 +1,284 @@
+//! Core domain contracts and mathematical primitives for `noema`.
+//!
+//! All conceptual representations in `noema` are anchored to language-agnostic
+//! [`ConceptId`] identifiers rather than surface text tokens. Surface words in
+//! English, Portuguese, or any future language are external lexical bindings
+//! attached to these concepts.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// Language-agnostic identifier for an internal semantic concept.
+///
+/// Concepts are *not* English strings; lexical surface forms in any language
+/// map onto [`ConceptId`] values inside `noema-memory`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ConceptId(pub u32);
+
+impl fmt::Display for ConceptId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "C{}", self.0)
+    }
+}
+
+/// BCP-47 style language tag for external lexical bindings (e.g. `"en"`, `"pt"`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct LanguageTag(pub String);
+
+impl LanguageTag {
+    /// Creates a normalized lowercase language tag.
+    pub fn new(tag: impl Into<String>) -> Self {
+        Self(tag.into().trim().to_ascii_lowercase())
+    }
+
+    /// English language tag (`"en"`).
+    pub fn en() -> Self {
+        Self("en".to_string())
+    }
+
+    /// Portuguese language tag (`"pt"`).
+    pub fn pt() -> Self {
+        Self("pt".to_string())
+    }
+
+    /// Returns the tag string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for LanguageTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Coarse grammatical role used by syntactic composition and zero-shot induction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PartOfSpeech {
+    Determiner,
+    Noun,
+    ProperNoun,
+    Verb,
+    MotionVerb,
+    Adjective,
+    Adverb,
+    SpatialPreposition,
+    Preposition,
+    Pronoun,
+    Conjunction,
+    Unknown,
+}
+
+/// Ontological category of a concept node in associative memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SemanticCategory {
+    PhysicalObject,
+    LivingBeing,
+    Location,
+    Action,
+    Property,
+    SpatialRelation,
+    Abstract,
+    Unknown,
+}
+
+/// Metadata for a conceptual node stored in `noema-memory`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConceptNode {
+    pub id: ConceptId,
+    pub category: SemanticCategory,
+    pub canonical_pos: PartOfSpeech,
+    pub definition: Option<String>,
+    pub has_visual_prototype: bool,
+    pub origin_epoch: u64,
+}
+
+/// External or empty sensory input received at the start of an epoch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SensoryInput {
+    /// No external stimulus; the continuous stream of consciousness still advances.
+    Idle,
+    /// A surface utterance tagged with its input language.
+    Utterance { lang: LanguageTag, text: String },
+    /// A visual prototype embedding (e.g. from a vision encoder), optionally paired with a hint.
+    VisualPrototype {
+        embedding: Vec<f32>,
+        label_hint: Option<(LanguageTag, String)>,
+    },
+    /// Simultaneous linguistic and visual stimulus enabling cross-modal grounding.
+    MultimodalEpisode {
+        lang: LanguageTag,
+        text: String,
+        visual_embedding: Vec<f32>,
+    },
+}
+
+/// Internal or external action selected during an epoch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum CognitiveAction {
+    /// Continue internal processing without emitting an external response.
+    InternalRuminate,
+    /// Direct workspace attention toward a strongly recalled concept.
+    FocusAssociation { target: ConceptId, strength: f32 },
+    /// Induce a brand-new concept from syntactic/contextual expectation without labeled samples.
+    InduceConcept {
+        surface: String,
+        lang: LanguageTag,
+        pos: PartOfSpeech,
+        category: SemanticCategory,
+        assigned_id: ConceptId,
+    },
+    /// Bind a surface word (including from a newly observed language) to an existing grounded concept.
+    BindLexeme {
+        surface: String,
+        lang: LanguageTag,
+        concept: ConceptId,
+        confidence: f32,
+    },
+    /// Emit a conceptual summary grounded in active workspace concepts.
+    EmitConceptualResponse {
+        active_concepts: Vec<ConceptId>,
+        summary: String,
+    },
+}
+
+/// Live telemetry ("EEG") emitted by each tick of the continuous cognitive loop.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EpochTelemetry {
+    pub epoch: u64,
+    pub input_summary: String,
+    pub active_concepts: Vec<(ConceptId, String, f32)>,
+    pub recalled_associations: Vec<(ConceptId, String, f32)>,
+    pub workspace_energy: f32,
+    pub prediction_surprise: f32,
+    pub actions: Vec<CognitiveAction>,
+}
+
+/// Normalizes a surface token by trimming edge punctuation and lowercasing.
+pub fn normalize_token(raw: &str) -> String {
+    raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-')
+        .to_ascii_lowercase()
+}
+
+/// Tokenizes text into normalized non-empty word tokens.
+pub fn tokenize_words(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(normalize_token)
+        .filter(|tok| !tok.is_empty())
+        .collect()
+}
+
+/// Computes the Euclidean (L2) norm of a slice.
+pub fn l2_norm(v: &[f32]) -> f32 {
+    v.iter().map(|x| x * x).sum::<f32>().sqrt()
+}
+
+/// Returns an L2-normalized copy of `v`, or zeros if its norm is negligible.
+pub fn l2_normalize(v: &[f32]) -> Vec<f32> {
+    let norm = l2_norm(v);
+    if norm <= 1e-8 || !norm.is_finite() {
+        return vec![0.0; v.len()];
+    }
+    v.iter().map(|x| x / norm).collect()
+}
+
+/// Computes cosine similarity between two equal-length slices (returns `0.0` on mismatch or zero norm).
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let mut dot = 0.0f32;
+    let mut na = 0.0f32;
+    let mut nb = 0.0f32;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    let denom = na.sqrt() * nb.sqrt();
+    if denom <= 1e-8 || !denom.is_finite() {
+        0.0
+    } else {
+        (dot / denom).clamp(-1.0, 1.0)
+    }
+}
+
+/// Computes the Euclidean distance between two equal-length vectors.
+pub fn l2_distance(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() {
+        return 0.0;
+    }
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| {
+            let d = x - y;
+            d * d
+        })
+        .sum::<f32>()
+        .sqrt()
+}
+
+/// Deterministic FNV-1a 64-bit hash for reproducible seed derivation.
+pub fn stable_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// Generates a reproducible L2-normalized vector of dimension `dim` from `seed`.
+pub fn deterministic_unit_vec(seed: u64, dim: usize) -> Vec<f32> {
+    if dim == 0 {
+        return Vec::new();
+    }
+    let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
+    let mut out = Vec::with_capacity(dim);
+    for _ in 0..dim {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        // Map upper 24 bits deterministically to [-1.0, 1.0].
+        let unit = ((z >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+        out.push(unit);
+    }
+    l2_normalize(&out)
+}
+
+/// Blends weighted vectors and L2-normalizes the result.
+pub fn blend_unit_vecs(weighted: &[(&[f32], f32)], dim: usize) -> Vec<f32> {
+    let mut acc = vec![0.0f32; dim];
+    for &(vec, weight) in weighted {
+        if vec.len() != dim || !weight.is_finite() {
+            continue;
+        }
+        for (dst, &src) in acc.iter_mut().zip(vec.iter()) {
+            *dst += src * weight;
+        }
+    }
+    l2_normalize(&acc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deterministic_vectors_are_unit_normalized() {
+        let v = deterministic_unit_vec(42, 64);
+        assert_eq!(v.len(), 64);
+        assert!((l2_norm(&v) - 1.0).abs() < 1e-5);
+        assert_eq!(v, deterministic_unit_vec(42, 64));
+    }
+
+    #[test]
+    fn tokenize_normalizes_punctuation_and_case() {
+        let tokens = tokenize_words("The traveler walked toward Valdris!");
+        assert_eq!(tokens, vec!["the", "traveler", "walked", "toward", "valdris"]);
+    }
+}

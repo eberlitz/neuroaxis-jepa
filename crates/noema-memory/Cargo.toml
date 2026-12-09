@@ -1,0 +1,10 @@
+[package]
+name = "noema-memory"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+noema-core = { path = "../noema-core" }
+serde.workspace = true
+thiserror.workspace = true

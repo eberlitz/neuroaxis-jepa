@@ -1,0 +1,75 @@
+# `noema` Roadmap — Construção em Marcos Concebíveis
+
+Este roadmap quebra a arquitetura do `noema` em **7 marcos independentes**. Cada marco foi projetado para que você possa abrir `/home/eberlitz/projects/noema` em uma sessão com agentes de IA e delegar um marco completo com critérios objetivos de verificação.
+
+---
+
+## Milestone 0 — Fundação Vertical & Hardware Loop *(Concluído)*
+- **Objetivo:** Provar a arquitetura completa ponta-a-ponta em **Rust puro + `burn` (Vulkan/`wgpu`)** na iGPU **AMD Radeon 8060S (Strix Halo)**.
+- **Entregas:**
+  - Workspace Cargo (`noema-core`, `noema-memory`, `noema-workspace`, `noema-cli`) com `jobs = 8` para proteger a RAM do sistema.
+  - Identificadores conceituais agnósticos a idioma (`ConceptId`) desacoplados de palavras de superfície (`LanguageTag`).
+  - `AssociativeMemory` com grafo Hebbiano online + buffer episódico *Modern Hopfield* + léxico inicial em inglês com definições, POS e protótipos visuais.
+  - `WorkspaceModel` (Global Workspace multi-slot estabilizado com `LayerNorm` + preditor latente JEPA) treinável com `Autodiff` em GPU Vulkan.
+  - `SyntacticLocationSpecialist` (indução zero-shot de localizações desconhecidas) e `MultimodalLanguageSpecialist` (vinculação cross-lingual de português `"praia"` via protótipo visual).
+  - CLI `noema doctor` e `noema demo` + suíte de testes de invariantes cognitivos.
+
+---
+
+## Milestone 1 — Pipeline Real de Léxico & Grounding Multimodal
+- **Objetivo:** Substituir o mini-léxico de semente por um dicionário real completo (WordNet + Wiktionary) ancorado em imagens reais.
+- **Tarefas:**
+  1. Criar crate `noema-ingest` para parsear WordNet (`synsets`, definições, classes gramaticais e relações *hypernym/meronym*) em inglês.
+  2. Integrar um *backbone* visual único compartilhado (ex.: MobileCLIP/ViT leve exportado para ONNX/Burn, rodando congelado como "retina") para gerar vetores de imagem em datasets abertos (ex.: subconjunto do OpenImages / ImageNet / COCO).
+  3. Treinar um **Projetor Conceitual Contrastivo (`256d`)** na Radeon 8060S (loss InfoNCE) alinhando `definição + POS + imagem` no mesmo espaço vetorial.
+- **Critério de sucesso:** Dada uma imagem inédita ou definição textual, o ranking Top-5 no espaço `256d` recupera o `ConceptId` correto com precisão verificável em conjunto de validação.
+
+---
+
+## Milestone 2 — Memória Associativa em VRAM (48 GiB) & Consolidação "Sono"
+- **Objetivo:** Escalar de dezenas para **100.000–1.000.000 de conceitos** e episódios aproveitando os **48 GiB de VRAM** do Strix Halo.
+- **Tarefas:**
+  1. Manter a matriz de embeddings conceituais (`[N, 256]`) e índices esparsos de sinapses Hebbianas residentes em buffers `wgpu` na GPU para consulta em lote em sub-milissegundos.
+  2. Implementar **escalonamento homeostático** e poda sináptica periódica (equivalente ao *synaptic pruning*) para evitar saturação.
+  3. Implementar **consolidação offline ("sono")** durante sequências longas de `SensoryInput::Idle`: replay dos episódios de maior *prediction surprise* do buffer Hopfield para fortalecer sinapses semânticas.
+- **Critério de sucesso:** Benchmark com `100.000` conceitos em VRAM mantendo latência de época < 5 ms e taxa estável de sinapses ativas após ciclos de consolidação.
+
+---
+
+## Milestone 3 — Treinamento Auto-Supervisionado do World Model (JEPA)
+- **Objetivo:** Treinar o loop temporal multi-slot do Global Workspace em narrativas longas e sequências visuais sem colapso de representação.
+- **Tarefas:**
+  1. Implementar regularização anti-colapso estilo **VICReg** (variância + covariância entre slots e entre dimensões) junto à perda preditiva JEPA.
+  2. Treinar em fluxos contínuos (textos narrativos + sequências de quadros visuais) usando *BPTT truncado* na Radeon 8060S.
+  3. Avaliar persistência temporal: após ler *"Maria entrou na cozinha"*, verificar se o contexto mantém o conceito de localização ativo por 10–30 épocas subsequentes.
+- **Critério de sucesso:** Zero colapso de variância, queda consistente do erro preditivo em validação e manutenção de estado contextual multi-época.
+
+---
+
+## Milestone 4 — Especialistas Competitivos (RIMs) & Indução Zero-Shot Ampla
+- **Objetivo:** Evoluir os especialistas atuais para módulos neurais independentes (*Recurrent Independent Mechanisms*) que competem via atenção esparsa Top-$k$ pelos slots do Workspace.
+- **Tarefas:**
+  1. Implementar os 4 especialistas concorrentes: **Sintático-Relacional**, **Espacial-Visual**, **Causal-Temporal** e **Detector de Surpresa**.
+  2. Adicionar competição por *gating* esparso (apenas os especialistas mais relevantes ao tipo de entrada escrevem no Workspace em cada época).
+  3. Expandir a indução zero-shot de apenas `Location` para **novas ações**, **objetos físicos** e **propriedades** a partir de padrões de composição gramatical + contexto visual.
+- **Critério de sucesso:** Testes de generalização zero-shot classificam corretamente entidades inventadas de múltiplas categorias (`Location`, `PhysicalObject`, `Action`) acima de 85% em frames sintáticos inéditos.
+
+---
+
+## Milestone 5 — Currículo Completo de Aquisição de Segunda Língua (Português)
+- **Objetivo:** Ensinar **português** ao sistema *sem* reconstruir os `ConceptId`s e sem apagar o inglês — validando o princípio de que idiomas são interfaces associativas sobre uma mesma camada conceitual.
+- **Tarefas:**
+  1. Alimentar um currículo progressivo de episódios multimodais e frases paralelas contextuais em `LanguageTag::pt()`.
+  2. Permitir ao especialista sintático induzir padrões gramaticais próprios do português (ex.: ordem substantivo-adjetivo, preposições espaciais *"para"*, *"até"*, *"em"*).
+  3. Testar transferência cruzada: ensinar um conceito novo apenas por texto em inglês e testar se associações visuais/portuguesas correspondentes emergem corretamente (e vice-versa).
+- **Critério de sucesso:** O mesmo grafo conceitual responde coerentemente tanto a entradas em inglês quanto em português, com zero degradação de associações prévias.
+
+---
+
+## Milestone 6 — Política de Ações (Active Inference) & Inspector Visual (`egui`)
+- **Objetivo:** Fechar o ciclo cognitivo completo (percepção → pensamento → ação interna/externa) e construir um "EEG visual" em tempo real.
+- **Tarefas:**
+  1. Implementar cabeça de política (*Actor-Critic* / *Active Inference*) sobre o Workspace decidindo autonomamente entre: continuar pensando (`InternalRuminate`), aprofundar busca na memória (`FocusAssociation`), armazenar episódio ou responder (`EmitConceptualResponse`).
+  2. Construir gerador linguístico composicional baseado nos papéis sintáticos + conceitos ativos (substituindo o antigo "gerador de lero-lero" por fala ancorada em conceitos reais).
+  3. Criar crate `noema-inspector` em **`egui` + `wgpu`** compartilhando o dispositivo Vulkan para visualizar em tempo real os slots do Workspace, grafo de ativações Hebbianas, *surprise* e histórico de épocas.
+- **Critério de sucesso:** Agente rodando em loop contínuo interativo (CLI + UI `egui`) mantendo coerência conversacional e visualizando ativações ao vivo.
