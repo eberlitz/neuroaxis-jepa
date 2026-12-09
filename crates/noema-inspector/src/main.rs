@@ -25,7 +25,8 @@ use noema_workspace::{
     ActiveInferenceMotorController, ActiveInferencePolicy, AudioInputPipeline,
     AudioSpectrogramPipeline, CognitiveEngine, CognitiveRuntime, HostAdapterCache,
     HostSpeechDecoderCache, InputPipeline, IpcClient, IpcSubscription, LanguageOutputPipeline,
-    MotorActuatorOutputPipeline, MotorDecision, PolicyConfig, RgbImageFrame, RimConfig,
+    MotorActuatorOutputPipeline, MotorDecision, NeuralPerceptualEncoders, PolicyConfig,
+    RgbImageFrame, RimConfig,
     RimSpecialistBank, RuntimeConfig, RuntimeHandle, RuntimeLoopStats, SensorInputPipeline,
     SensorTelemetryPipeline, SimWorld2D, SyntacticFrameLearner, VisionFileOrFramePipeline,
     WorkspaceConfig, WorkspaceError, WorkspaceModel, extract_vision_descriptor_96,
@@ -248,6 +249,7 @@ struct InspectorApp {
     unify_a: String,
     unify_b: String,
     concept_dim: usize,
+    perceptual_encoders: NeuralPerceptualEncoders,
     preferred_lang: LanguageTag,
     stream_running: bool,
     tick_hz: f32,
@@ -265,6 +267,12 @@ impl InspectorApp {
     ) -> Result<Self, String> {
         let lang = engine.preferred_lang().clone();
         let concept_dim = engine.workspace_config().dim;
+        let engine_device = engine.device().clone();
+        let perceptual_encoders = NeuralPerceptualEncoders::load_from_checkpoint_dir(
+            &default_data_root().join("checkpoints"),
+            concept_dim,
+            &engine_device,
+        );
         let visual_labels = engine.memory().visual_concept_labels(&lang);
         let tick_hz = 10.0;
         let runtime = CognitiveRuntime::spawn(
@@ -318,6 +326,7 @@ impl InspectorApp {
             unify_a: String::new(),
             unify_b: String::new(),
             concept_dim,
+            perceptual_encoders,
             preferred_lang: lang,
             stream_running: !start_paused,
             tick_hz,
@@ -350,6 +359,11 @@ impl InspectorApp {
             .subscribe(true, true, true)
             .map_err(|e| format!("IPC subscribe failed: {e}"))?;
         let concept_dim = status.engine.concept_dim.max(1);
+        let perceptual_encoders = NeuralPerceptualEncoders::load_from_checkpoint_dir(
+            &default_data_root().join("checkpoints"),
+            concept_dim,
+            &Device::flex(),
+        );
         let lang = status.engine.preferred_lang.clone();
         let tick_hz = status.loop_stats.tick_hz;
         let stream_running = !status.loop_stats.paused;
@@ -386,6 +400,7 @@ impl InspectorApp {
             unify_a: String::new(),
             unify_b: String::new(),
             concept_dim,
+            perceptual_encoders,
             preferred_lang: lang,
             stream_running,
             tick_hz,
@@ -714,8 +729,12 @@ impl InspectorApp {
             .unwrap_or_default();
         let dim = self.concept_dim;
         let frame_res = match ext.as_str() {
-            "png" | "jpg" | "jpeg" | "ppm" => VisionFileOrFramePipeline::new().encode_file(path, dim),
-            "wav" => AudioSpectrogramPipeline::new().encode_wav_file(path, dim),
+            "png" | "jpg" | "jpeg" | "ppm" => {
+                VisionFileOrFramePipeline::with_neural(self.perceptual_encoders.clone())
+                    .encode_file(path, dim)
+            }
+            "wav" => AudioSpectrogramPipeline::with_neural(self.perceptual_encoders.clone())
+                .encode_wav_file(path, dim),
             "csv" => SensorTelemetryPipeline::sensor()
                 .encode_frame(noema_workspace::SensorRawInput::CsvFile(path.to_path_buf()), dim),
             _ => {

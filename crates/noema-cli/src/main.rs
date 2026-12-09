@@ -30,7 +30,8 @@ use noema_workspace::{
     EncoderTrainConfig, Esc50Dataset, HardwareMotorPacket, HostAdapterCache,
     HostSpeechDecoderCache, InputPipeline, IpcClient, LanguageOutputPipeline,
     MotorActuatorOutputPipeline, MotorDecision, MotorPrimitive, NUM_SPECIALISTS,
-    NeuralAudioEncoder, NeuralVisionEncoder, NeurogenesisConfig, NoemaDaemon, PolicyConfig,
+    NeuralAudioEncoder, NeuralPerceptualEncoders, NeuralVisionEncoder, NeurogenesisConfig,
+    NoemaDaemon, PolicyConfig,
     PolicyTrainConfig, RgbImageFrame, RimConfig, RimSpecialistBank, RimTrainConfig, RuntimeConfig,
     RuntimeHandle, SensorInputPipeline, SensorRawInput, SensorTelemetryPipeline, SimWorld2D,
     SleepPlasticityConfig, SoakConfig, SpeechDecoderConfig, SpeechDecoderModule,
@@ -5559,16 +5560,20 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
     print_hardware_report(&adapter_desc);
     let (engine, resumed) = load_engine_for_session(&session_dir, starter, max_concepts, device)?;
 
+    let ckpt_dir = data_root.join("checkpoints");
+    let dim = engine.workspace_config().dim;
+    let has_vis_enc = ckpt_dir.join(ckpt_name("vision_encoder", dim)).is_file();
+    let has_aud_enc = ckpt_dir.join(ckpt_name("audio_encoder", dim)).is_file();
     let mut cfg = DaemonConfig::for_paths(session_dir.clone(), socket_path.clone());
     cfg.tick_hz = tick_hz;
     cfg.sleep_every_study_items = sleep_every;
     cfg.max_epochs = max_epochs;
     cfg.exit_when_queue_empty = exit_when_queue_empty;
+    cfg.checkpoint_dir = Some(ckpt_dir);
 
     println!(
-        "Starting `noema daemon` (resumed={resumed}, concepts={}, dim={}, tick_hz={:.1})",
+        "Starting `noema daemon` (resumed={resumed}, concepts={}, dim={dim}, tick_hz={:.1}, neural_encoders=[vision:{has_vis_enc}, audio:{has_aud_enc}])",
         engine.memory().concept_count(),
-        engine.workspace_config().dim,
         cfg.tick_hz
     );
     println!("  session dir: {}", session_dir.display());
@@ -5811,10 +5816,17 @@ fn run_chat(args: &[String]) -> Result<(), String> {
 
     let (mut engine, _) = load_engine_for_session(&session_dir, starter, max_concepts, device)?;
     engine.set_preferred_lang(LanguageTag::new(&lang_arg));
+    let perceptual_encoders = NeuralPerceptualEncoders::load_from_checkpoint_dir(
+        &data_root.join("checkpoints"),
+        engine.workspace_config().dim,
+        engine.device(),
+    );
     println!(
-        "Active language: '{}' | SpeechDecoder: {} | Session dir: {}",
+        "Active language: '{}' | SpeechDecoder: {} | NeuralEncoders(vision={}, audio={}) | Session dir: {}",
         engine.preferred_lang(),
         engine.has_speech_decoder(),
+        perceptual_encoders.has_vision(),
+        perceptual_encoders.has_audio(),
         session_dir.display()
     );
     print_chat_help();
@@ -5894,7 +5906,9 @@ fn run_chat(args: &[String]) -> Result<(), String> {
                 .filter(|s| !s.is_empty())
                 .map(|c| (engine.preferred_lang().clone(), c.to_string()));
             let dim = engine.workspace_config().dim;
-            match VisionFileOrFramePipeline::new().encode_file(Path::new(path_str), dim) {
+            match VisionFileOrFramePipeline::with_neural(perceptual_encoders.clone())
+                .encode_file(Path::new(path_str), dim)
+            {
                 Ok(mut frame) => {
                     frame.text = caption;
                     let t = engine
@@ -5914,7 +5928,9 @@ fn run_chat(args: &[String]) -> Result<(), String> {
                 continue;
             }
             let dim = engine.workspace_config().dim;
-            match AudioSpectrogramPipeline::new().encode_wav_file(Path::new(path_str), dim) {
+            match AudioSpectrogramPipeline::with_neural(perceptual_encoders.clone())
+                .encode_wav_file(Path::new(path_str), dim)
+            {
                 Ok(frame) => {
                     let t = engine
                         .step(SensoryInput::PerceptualFrame(frame))
@@ -6283,15 +6299,22 @@ fn run_chat_attached(socket_path: &Path, lang_arg: &str) -> Result<(), String> {
     let status = client.status().map_err(|e| format!("status failed: {e}"))?;
     let dim = status.engine.concept_dim.max(1);
     let mut cur_lang = LanguageTag::new(lang_arg);
+    let perceptual_encoders = NeuralPerceptualEncoders::load_from_checkpoint_dir(
+        &default_data_root().join("checkpoints"),
+        dim,
+        &Device::flex(),
+    );
 
     println!(
-        "Attached to `noema daemon` at {} | session={} | epoch={} | concepts={} | sleep_cycles={} | pending_jobs={} | rss={:.1}MiB | vram={:.2}MiB",
+        "Attached to `noema daemon` at {} | session={} | epoch={} | concepts={} | sleep_cycles={} | pending_jobs={} | neural_encoders(vision={}, audio={}) | rss={:.1}MiB | vram={:.2}MiB",
         socket_path.display(),
         status.session_dir,
         status.engine.epoch,
         status.engine.concepts,
         status.engine.sleep_cycles,
         status.pending_jobs,
+        perceptual_encoders.has_vision(),
+        perceptual_encoders.has_audio(),
         status.rss_mib,
         status.engine.vram_mib,
     );
@@ -6570,7 +6593,9 @@ fn run_chat_attached(socket_path: &Path, lang_arg: &str) -> Result<(), String> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|c| (cur_lang.clone(), c.to_string()));
-            match VisionFileOrFramePipeline::new().encode_file(Path::new(path_str), dim) {
+            match VisionFileOrFramePipeline::with_neural(perceptual_encoders.clone())
+                .encode_file(Path::new(path_str), dim)
+            {
                 Ok(mut frame) => {
                     frame.text = caption;
                     let t = client
@@ -6588,7 +6613,9 @@ fn run_chat_attached(socket_path: &Path, lang_arg: &str) -> Result<(), String> {
                 println!("Usage: /hear-file <path/to/clip.wav>");
                 continue;
             }
-            match AudioSpectrogramPipeline::new().encode_wav_file(Path::new(path_str), dim) {
+            match AudioSpectrogramPipeline::with_neural(perceptual_encoders.clone())
+                .encode_wav_file(Path::new(path_str), dim)
+            {
                 Ok(frame) => {
                     let t = client
                         .step_and_wait(SensoryInput::PerceptualFrame(frame))

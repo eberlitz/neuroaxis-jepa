@@ -59,9 +59,9 @@ pub use model::{WorkspaceConfig, WorkspaceError, WorkspaceModel, train_jepa_step
 pub use neural_encoders::{
     AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES, AudioClassSample, AudioEvalReport, CocoImageRecord,
     CocoValDataset, EncoderEpochReport, EncoderTrainConfig, Esc50ClipRecord, Esc50Dataset,
-    NeuralAudioEncoder, NeuralVisionEncoder, VISION_INPUT_SIZE, VisionEvalReport, VisionTextPair,
-    evaluate_audio_encoder, evaluate_vision_encoder, rgb_frame_to_chw_64, train_audio_encoder,
-    train_vision_encoder, waveform_to_log_mel_40x64,
+    NeuralAudioEncoder, NeuralPerceptualEncoders, NeuralVisionEncoder, VISION_INPUT_SIZE,
+    VisionEvalReport, VisionTextPair, evaluate_audio_encoder, evaluate_vision_encoder,
+    rgb_frame_to_chw_64, train_audio_encoder, train_vision_encoder, waveform_to_log_mel_40x64,
 };
 pub use neurogenesis::{
     DynamicRimCellModule, DynamicRimPool, DynamicRimSpecialist, DynamicSpecialistSummary,

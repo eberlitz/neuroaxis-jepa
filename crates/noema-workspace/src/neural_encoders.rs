@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use burn::grad_clipping::GradientClippingConfig;
@@ -265,6 +266,38 @@ impl NeuralVisionEncoder {
         self.forward_all(images).0
     }
 
+    /// Encodes a flat `[batch_n, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE]` tensor on an
+    /// already-validated inference model and `without_autodiff()` device.
+    pub fn forward_chw_valid(
+        &self,
+        flat_chw: &[f32],
+        batch_n: usize,
+        infer_device: &Device,
+    ) -> Result<Vec<f32>, WorkspaceError> {
+        if batch_n == 0 {
+            return Ok(Vec::new());
+        }
+        let expected_len = batch_n * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        if flat_chw.len() != expected_len {
+            return Err(WorkspaceError::InvalidConfig(format!(
+                "expected {expected_len} CHW floats for batch_n={batch_n}, got {}",
+                flat_chw.len()
+            )));
+        }
+        let t = Tensor::<4>::from_data(
+            TensorData::new(
+                flat_chw.to_vec(),
+                [batch_n, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE],
+            ),
+            infer_device,
+        );
+        self.forward(t)
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))
+    }
+
     pub fn encode_chw_batch(
         &self,
         flat_chw: &[f32],
@@ -276,19 +309,7 @@ impl NeuralVisionEncoder {
         }
         let infer_device = device.clone().without_autodiff();
         let valid = self.clone().valid().to_device(&infer_device);
-        let t = Tensor::<4>::from_data(
-            TensorData::new(
-                flat_chw.to_vec(),
-                [batch_n, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE],
-            ),
-            &infer_device,
-        );
-        valid
-            .forward(t)
-            .try_into_data()
-            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
-            .try_to_vec::<f32>()
-            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))
+        valid.forward_chw_valid(flat_chw, batch_n, &infer_device)
     }
 
     pub fn encode_rgb_frame(
@@ -347,6 +368,38 @@ impl NeuralAudioEncoder {
         self.forward_all(spectrograms).0
     }
 
+    /// Encodes a flat `[batch_n, 1, AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES]` tensor on an
+    /// already-validated inference model and `without_autodiff()` device.
+    pub fn forward_mel_valid(
+        &self,
+        flat_mel: &[f32],
+        batch_n: usize,
+        infer_device: &Device,
+    ) -> Result<Vec<f32>, WorkspaceError> {
+        if batch_n == 0 {
+            return Ok(Vec::new());
+        }
+        let expected_len = batch_n * AUDIO_MEL_BANDS * AUDIO_TIME_FRAMES;
+        if flat_mel.len() != expected_len {
+            return Err(WorkspaceError::InvalidConfig(format!(
+                "expected {expected_len} Mel floats for batch_n={batch_n}, got {}",
+                flat_mel.len()
+            )));
+        }
+        let t = Tensor::<4>::from_data(
+            TensorData::new(
+                flat_mel.to_vec(),
+                [batch_n, 1, AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES],
+            ),
+            infer_device,
+        );
+        self.forward(t)
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))
+    }
+
     pub fn encode_mel_batch(
         &self,
         flat_mel: &[f32],
@@ -358,19 +411,7 @@ impl NeuralAudioEncoder {
         }
         let infer_device = device.clone().without_autodiff();
         let valid = self.clone().valid().to_device(&infer_device);
-        let t = Tensor::<4>::from_data(
-            TensorData::new(
-                flat_mel.to_vec(),
-                [batch_n, 1, AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES],
-            ),
-            &infer_device,
-        );
-        valid
-            .forward(t)
-            .try_into_data()
-            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
-            .try_to_vec::<f32>()
-            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))
+        valid.forward_mel_valid(flat_mel, batch_n, &infer_device)
     }
 
     pub fn encode_waveform(
@@ -400,6 +441,170 @@ impl NeuralAudioEncoder {
         let record = ModuleRecord::load(path).map_err(|e| WorkspaceError::Store(e.to_string()))?;
         self.try_load_record(record)
             .map_err(|e| WorkspaceError::Store(e.to_string()))
+    }
+}
+
+/// Shared, pre-validated neural vision and audio encoder holder for live pipelines.
+///
+/// Validates and moves loaded encoders onto `device.without_autodiff()` once at construction
+/// so live image, video, and audio encoding executes without repeated `.valid()` copies.
+#[derive(Debug, Clone)]
+pub struct NeuralPerceptualEncoders {
+    vision: Option<Arc<NeuralVisionEncoder>>,
+    audio: Option<Arc<NeuralAudioEncoder>>,
+    device: Device,
+    dim: usize,
+}
+
+impl NeuralPerceptualEncoders {
+    /// Creates an empty holder that triggers handcrafted descriptor fallbacks.
+    pub fn empty(dim: usize, device: Device) -> Self {
+        Self {
+            vision: None,
+            audio: None,
+            device: device.without_autodiff(),
+            dim,
+        }
+    }
+
+    /// Wraps optional pre-built encoders matching `dim`, validating them once on `device`.
+    pub fn from_encoders(
+        vision: Option<NeuralVisionEncoder>,
+        audio: Option<NeuralAudioEncoder>,
+        dim: usize,
+        device: Device,
+    ) -> Self {
+        let infer_device = device.without_autodiff();
+        let vision = vision
+            .filter(|v| dim > 0 && v.dim() == dim)
+            .map(|v| Arc::new(v.valid().to_device(&infer_device)));
+        let audio = audio
+            .filter(|a| dim > 0 && a.dim() == dim)
+            .map(|a| Arc::new(a.valid().to_device(&infer_device)));
+        Self {
+            vision,
+            audio,
+            device: infer_device,
+            dim,
+        }
+    }
+
+    /// Loads `vision_encoder_{dim}d.bpk` and `audio_encoder_{dim}d.bpk` if present in `ckpt_dir`.
+    /// Missing files silently resolve to `None`; corrupt checkpoints log a warning and fall back.
+    pub fn load_from_checkpoint_dir(ckpt_dir: &Path, dim: usize, device: &Device) -> Self {
+        let infer_device = device.clone().without_autodiff();
+        if dim == 0 {
+            return Self::empty(dim, infer_device);
+        }
+        let vision_path = ckpt_dir.join(format!("vision_encoder_{dim}d.bpk"));
+        let vision = if vision_path.is_file() {
+            match NeuralVisionEncoder::new(dim, &infer_device).load_checkpoint(&vision_path) {
+                Ok(enc) => Some(Arc::new(enc.valid().to_device(&infer_device))),
+                Err(err) => {
+                    eprintln!(
+                        "[neural_encoders] warning: failed loading '{}': {err}; falling back to handcrafted vision descriptor",
+                        vision_path.display()
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let audio_path = ckpt_dir.join(format!("audio_encoder_{dim}d.bpk"));
+        let audio = if audio_path.is_file() {
+            match NeuralAudioEncoder::new(dim, &infer_device).load_checkpoint(&audio_path) {
+                Ok(enc) => Some(Arc::new(enc.valid().to_device(&infer_device))),
+                Err(err) => {
+                    eprintln!(
+                        "[neural_encoders] warning: failed loading '{}': {err}; falling back to handcrafted audio descriptor",
+                        audio_path.display()
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        Self {
+            vision,
+            audio,
+            device: infer_device,
+            dim,
+        }
+    }
+
+    pub fn has_vision(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    pub fn has_audio(&self) -> bool {
+        self.audio.is_some()
+    }
+
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
+    /// Encodes a single RGB frame via [`NeuralVisionEncoder`] when loaded, or `Ok(None)`.
+    pub fn encode_rgb_frame(
+        &self,
+        frame: &RgbImageFrame,
+    ) -> Result<Option<Vec<f32>>, WorkspaceError> {
+        let Some(ref vision) = self.vision else {
+            return Ok(None);
+        };
+        let chw = rgb_frame_to_chw_64(frame);
+        let out = vision.forward_chw_valid(&chw, 1, &self.device)?;
+        Ok(Some(out))
+    }
+
+    /// Encodes a batch of RGB frames in one forward pass when [`NeuralVisionEncoder`] is loaded.
+    pub fn encode_rgb_batch(
+        &self,
+        frames: &[RgbImageFrame],
+    ) -> Result<Option<Vec<Vec<f32>>>, WorkspaceError> {
+        let Some(ref vision) = self.vision else {
+            return Ok(None);
+        };
+        if frames.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let per_frame = 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        let mut flat = Vec::with_capacity(frames.len() * per_frame);
+        for frame in frames {
+            flat.extend_from_slice(&rgb_frame_to_chw_64(frame));
+        }
+        let out = vision.forward_chw_valid(&flat, frames.len(), &self.device)?;
+        let d = self.dim.max(1);
+        if out.len() != frames.len() * d {
+            return Err(WorkspaceError::TensorRead(format!(
+                "expected {} floats from vision batch, got {}",
+                frames.len() * d,
+                out.len()
+            )));
+        }
+        Ok(Some(out.chunks(d).map(|c| c.to_vec()).collect()))
+    }
+
+    /// Encodes a mono waveform via [`NeuralAudioEncoder`] when loaded, or `Ok(None)`.
+    pub fn encode_waveform(
+        &self,
+        samples: &[f32],
+        sample_rate: u32,
+    ) -> Result<Option<Vec<f32>>, WorkspaceError> {
+        let Some(ref audio) = self.audio else {
+            return Ok(None);
+        };
+        let mel = waveform_to_log_mel_40x64(samples, sample_rate);
+        let out = audio.forward_mel_valid(&mel, 1, &self.device)?;
+        Ok(Some(out))
     }
 }
 

@@ -14,6 +14,7 @@ use noema_core::{
 
 use crate::input_pipeline::InputPipeline;
 use crate::model::WorkspaceError;
+use crate::neural_encoders::NeuralPerceptualEncoders;
 
 /// Descriptor dimensionality emitted by [`VisionFileOrFramePipeline`].
 pub const PERCEPTUAL_VISION_FEAT_DIM: usize = 96;
@@ -259,14 +260,31 @@ pub enum VisionRawInput {
     VideoClip(Vec<RgbImageFrame>),
 }
 
-/// Real multi-resolution, view-tolerant image & video front-end pipeline extracting a `96d`
-/// descriptor and projecting into `256d` (carrying `raw_features` for sleep adapter plasticity).
+/// Real multi-resolution, view-tolerant image & video front-end pipeline.
+/// Uses [`NeuralPerceptualEncoders`] (`VisionEncoder512`) when loaded for `dim`, falling back
+/// transparently to the `96d` descriptor + `raw_features` pipeline otherwise.
 #[derive(Debug, Clone, Default)]
-pub struct VisionFileOrFramePipeline;
+pub struct VisionFileOrFramePipeline {
+    neural: Option<NeuralPerceptualEncoders>,
+}
 
 impl VisionFileOrFramePipeline {
     pub fn new() -> Self {
-        Self
+        Self { neural: None }
+    }
+
+    /// Constructs a pipeline backed by pre-loaded neural perceptual encoders.
+    pub fn with_neural(encoders: NeuralPerceptualEncoders) -> Self {
+        Self {
+            neural: Some(encoders),
+        }
+    }
+
+    /// Returns `true` if a loaded neural vision encoder matches `dim`.
+    pub fn is_neural_active(&self, dim: usize) -> bool {
+        self.neural
+            .as_ref()
+            .is_some_and(|e| e.has_vision() && e.dim() == dim)
     }
 
     /// Decodes an image file (`.png`/`.jpg`/`.jpeg`/`.ppm`) and encodes a perceptual [`SensoryFrame`].
@@ -310,6 +328,58 @@ impl VisionFileOrFramePipeline {
         let mut sampled_indices: Vec<usize> = (0..frames.len()).step_by(step).collect();
         if sampled_indices.len() > max_sampled {
             sampled_indices.truncate(max_sampled);
+        }
+
+        if let Some(enc) = self
+            .neural
+            .as_ref()
+            .filter(|e| e.has_vision() && e.dim() == dim)
+        {
+            let sampled_frames: Vec<RgbImageFrame> = sampled_indices
+                .iter()
+                .filter_map(|&idx| frames.get(idx).cloned())
+                .collect();
+            if let Some(frame_embs) = enc.encode_rgb_batch(&sampled_frames)? {
+                if !frame_embs.is_empty() {
+                    let mut mean_vec = vec![0.0f32; dim];
+                    for emb in &frame_embs {
+                        for (dst, &src) in mean_vec.iter_mut().zip(emb.iter()) {
+                            *dst += src;
+                        }
+                    }
+                    let inv = 1.0 / (frame_embs.len() as f32);
+                    for v in &mut mean_vec {
+                        *v *= inv;
+                    }
+                    let base_emb = l2_normalize(&mean_vec);
+                    let embedding = if frame_embs.len() >= 2 {
+                        let first = l2_normalize(&frame_embs[0]);
+                        let last = l2_normalize(&frame_embs[frame_embs.len() - 1]);
+                        let delta = encode_motion_delta(&first, &last);
+                        if l2_norm(&delta) < 1e-5 {
+                            base_emb
+                        } else {
+                            let w = 0.20f32;
+                            let mixed: Vec<f32> = base_emb
+                                .iter()
+                                .zip(delta.iter())
+                                .map(|(b, d)| (1.0 - w) * b + w * d)
+                                .collect();
+                            l2_normalize(&mixed)
+                        }
+                    } else {
+                        base_emb
+                    };
+                    return Ok(SensoryFrame {
+                        modality: ModalityId::video(),
+                        embedding,
+                        raw_features: None,
+                        text: None,
+                        salience: 1.0,
+                        source_summary: Some(format!("VideoNeuralClip(frames={})", frames.len())),
+                    });
+                }
+            }
         }
 
         let mut acc = vec![0.0f32; PERCEPTUAL_VISION_FEAT_DIM];
@@ -400,25 +470,57 @@ impl VisionFileOrFramePipeline {
         path: Option<&Path>,
         dim: usize,
     ) -> Result<SensoryFrame, WorkspaceError> {
-        let raw_features = extract_vision_descriptor_96(frame);
         let modality = ModalityId::vision();
-        let embedding = project_perceptual_base(&modality, &raw_features, dim)?;
-        let summary = match path {
+        let format_summary = |neural: bool| match path {
             Some(p) => format!(
-                "VisionFile({}x{}, {})",
+                "{}({}x{}, {})",
+                if neural {
+                    "VisionNeuralFile"
+                } else {
+                    "VisionFile"
+                },
                 frame.width,
                 frame.height,
                 p.file_name().and_then(|s| s.to_str()).unwrap_or("image")
             ),
-            None => format!("VisionRgb({}x{})", frame.width, frame.height),
+            None => format!(
+                "{}({}x{})",
+                if neural {
+                    "VisionNeuralRgb"
+                } else {
+                    "VisionRgb"
+                },
+                frame.width,
+                frame.height
+            ),
         };
+
+        if let Some(enc) = self
+            .neural
+            .as_ref()
+            .filter(|e| e.has_vision() && e.dim() == dim)
+        {
+            if let Some(raw_emb) = enc.encode_rgb_frame(frame)? {
+                return Ok(SensoryFrame {
+                    modality,
+                    embedding: l2_normalize(&raw_emb),
+                    raw_features: None,
+                    text: caption,
+                    salience: 1.0,
+                    source_summary: Some(format_summary(true)),
+                });
+            }
+        }
+
+        let raw_features = extract_vision_descriptor_96(frame);
+        let embedding = project_perceptual_base(&modality, &raw_features, dim)?;
         Ok(SensoryFrame {
             modality,
             embedding,
             raw_features: Some(raw_features),
             text: caption,
             salience: 1.0,
-            source_summary: Some(summary),
+            source_summary: Some(format_summary(false)),
         })
     }
 }
@@ -988,19 +1090,59 @@ pub enum AudioRawInput {
     Bands(Vec<f32>),
 }
 
-/// Real audio spectrogram front-end extracting a `64d` log-mel + modulation + cepstral descriptor.
+/// Real audio spectrogram front-end.
+/// Uses [`NeuralPerceptualEncoders`] (`AudioEncoder512`) when loaded for `dim`, falling back
+/// transparently to the `64d` log-Mel/MFCC descriptor + `raw_features` pipeline otherwise.
 #[derive(Debug, Clone, Default)]
-pub struct AudioSpectrogramPipeline;
+pub struct AudioSpectrogramPipeline {
+    neural: Option<NeuralPerceptualEncoders>,
+}
 
 impl AudioSpectrogramPipeline {
     pub fn new() -> Self {
-        Self
+        Self { neural: None }
     }
 
-    pub fn encode_wav_file(&self, path: &Path, dim: usize) -> Result<SensoryFrame, WorkspaceError> {
-        let (samples, sample_rate) = read_wav_mono(path)?;
-        let raw_features = extract_audio_descriptor_from_waveform(&samples, sample_rate)?;
+    /// Constructs an audio pipeline backed by pre-loaded neural perceptual encoders.
+    pub fn with_neural(encoders: NeuralPerceptualEncoders) -> Self {
+        Self {
+            neural: Some(encoders),
+        }
+    }
+
+    /// Returns `true` if a loaded neural audio encoder matches `dim`.
+    pub fn is_neural_active(&self, dim: usize) -> bool {
+        self.neural
+            .as_ref()
+            .is_some_and(|e| e.has_audio() && e.dim() == dim)
+    }
+
+    fn encode_waveform_with_tag(
+        &self,
+        samples: &[f32],
+        sample_rate: u32,
+        dim: usize,
+        kind: &str,
+        meta: String,
+    ) -> Result<SensoryFrame, WorkspaceError> {
         let modality = ModalityId::audio();
+        if let Some(enc) = self
+            .neural
+            .as_ref()
+            .filter(|e| e.has_audio() && e.dim() == dim)
+        {
+            if let Some(raw_emb) = enc.encode_waveform(samples, sample_rate)? {
+                return Ok(SensoryFrame {
+                    modality,
+                    embedding: l2_normalize(&raw_emb),
+                    raw_features: None,
+                    text: None,
+                    salience: 1.0,
+                    source_summary: Some(format!("AudioNeural{kind}({meta})")),
+                });
+            }
+        }
+        let raw_features = extract_audio_descriptor_from_waveform(samples, sample_rate)?;
         let embedding = project_perceptual_base(&modality, &raw_features, dim)?;
         Ok(SensoryFrame {
             modality,
@@ -1008,13 +1150,19 @@ impl AudioSpectrogramPipeline {
             raw_features: Some(raw_features),
             text: None,
             salience: 1.0,
-            source_summary: Some(format!(
-                "AudioWav({}Hz, {} samples, {})",
-                sample_rate,
-                samples.len(),
-                path.file_name().and_then(|s| s.to_str()).unwrap_or("clip.wav")
-            )),
+            source_summary: Some(format!("Audio{kind}({meta})")),
         })
+    }
+
+    pub fn encode_wav_file(&self, path: &Path, dim: usize) -> Result<SensoryFrame, WorkspaceError> {
+        let (samples, sample_rate) = read_wav_mono(path)?;
+        let meta = format!(
+            "{}Hz, {} samples, {}",
+            sample_rate,
+            samples.len(),
+            path.file_name().and_then(|s| s.to_str()).unwrap_or("clip.wav")
+        );
+        self.encode_waveform_with_tag(&samples, sample_rate, dim, "Wav", meta)
     }
 
     pub fn encode_waveform(
@@ -1023,17 +1171,8 @@ impl AudioSpectrogramPipeline {
         sample_rate: u32,
         dim: usize,
     ) -> Result<SensoryFrame, WorkspaceError> {
-        let raw_features = extract_audio_descriptor_from_waveform(samples, sample_rate)?;
-        let modality = ModalityId::audio();
-        let embedding = project_perceptual_base(&modality, &raw_features, dim)?;
-        Ok(SensoryFrame {
-            modality,
-            embedding,
-            raw_features: Some(raw_features),
-            text: None,
-            salience: 1.0,
-            source_summary: Some(format!("AudioWave({sample_rate}Hz, n={})", samples.len())),
-        })
+        let meta = format!("{sample_rate}Hz, n={}", samples.len());
+        self.encode_waveform_with_tag(samples, sample_rate, dim, "Wave", meta)
     }
 }
 
@@ -2039,5 +2178,206 @@ mod tests {
             clip_cos < 0.96,
             "motion-fused video clips should distinguish L->R vs R->L traversal (cos={clip_cos:.3})"
         );
+    }
+
+    #[test]
+    fn neural_vision_and_video_pipeline_uses_loaded_encoder_and_omits_raw_features() {
+        use crate::neural_encoders::NeuralVisionEncoder;
+        use burn::prelude::Device;
+
+        let device = Device::flex();
+        device.seed(11);
+        let dim = 32usize;
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("noema_neural_vis_pipe_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let ckpt_dir = tmp_dir.join("ckpts");
+        let empty_dir = tmp_dir.join("empty_ckpts");
+        fs::create_dir_all(&empty_dir).expect("mkdir empty");
+
+        let vis_enc = NeuralVisionEncoder::new(dim, &device);
+        vis_enc
+            .save_checkpoint(&ckpt_dir.join(format!("vision_encoder_{dim}d.bpk")))
+            .expect("save vision checkpoint");
+
+        let loaded = NeuralPerceptualEncoders::load_from_checkpoint_dir(&ckpt_dir, dim, &device);
+        assert!(loaded.has_vision() && !loaded.has_audio());
+
+        let pipe = VisionFileOrFramePipeline::with_neural(loaded);
+        assert!(pipe.is_neural_active(dim));
+        assert!(!pipe.is_neural_active(dim + 32));
+
+        let beach1 = make_coastal_scene(64, 64, 0, 1.0);
+        let beach2 = make_coastal_scene(64, 64, 12, 0.85);
+        let amp = make_terracotta_amphora(64, 64);
+        let png_path = tmp_dir.join("beach.png");
+        beach1.save_png(&png_path).expect("save png");
+
+        let f_rgb = pipe.encode_rgb_frame(&beach1, dim).expect("neural rgb");
+        let f_file = pipe.encode_file(&png_path, dim).expect("neural file");
+        let direct_ref = vis_enc
+            .encode_rgb_frame(&beach1, &device)
+            .expect("direct encode");
+
+        assert!(
+            f_rgb.raw_features.is_none(),
+            "neural vision frame must omit raw_features to bypass JL adapter projection"
+        );
+        assert!(f_file.raw_features.is_none());
+        assert!(
+            f_rgb
+                .source_summary
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("VisionNeuralRgb")
+        );
+        assert!(
+            f_file
+                .source_summary
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("VisionNeuralFile")
+        );
+        assert!(cosine_similarity(&f_rgb.embedding, &direct_ref) > 0.9999);
+        assert!(cosine_similarity(&f_file.embedding, &f_rgb.embedding) > 0.9999);
+
+        let clip = pipe
+            .encode_video_clip(&[beach1.clone(), beach2, amp], dim)
+            .expect("neural video clip");
+        assert_eq!(clip.modality, ModalityId::video());
+        assert!(clip.raw_features.is_none());
+        assert!(
+            clip.source_summary
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("VideoNeuralClip")
+        );
+        assert!((l2_norm(&clip.embedding) - 1.0).abs() < 1e-4);
+
+        // Dimension mismatch and missing checkpoint dir fall back cleanly to 96d handcrafted path.
+        let mismatch = pipe.encode_rgb_frame(&beach1, 64).expect("fallback rgb");
+        assert_eq!(
+            mismatch.raw_features.as_ref().map(Vec::len),
+            Some(PERCEPTUAL_VISION_FEAT_DIM)
+        );
+        assert!(
+            mismatch
+                .source_summary
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("VisionRgb")
+        );
+
+        let missing = NeuralPerceptualEncoders::load_from_checkpoint_dir(&empty_dir, dim, &device);
+        assert!(!missing.has_vision());
+        let fallback_pipe = VisionFileOrFramePipeline::with_neural(missing);
+        let fallback = fallback_pipe
+            .encode_rgb_frame(&beach1, dim)
+            .expect("missing ckpt fallback");
+        assert_eq!(
+            fallback.raw_features.as_ref().map(Vec::len),
+            Some(PERCEPTUAL_VISION_FEAT_DIM)
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn neural_audio_pipeline_uses_loaded_encoder_and_omits_raw_features() {
+        use crate::neural_encoders::NeuralAudioEncoder;
+        use burn::prelude::Device;
+
+        let device = Device::flex();
+        device.seed(22);
+        let dim = 32usize;
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("noema_neural_aud_pipe_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let ckpt_dir = tmp_dir.join("ckpts");
+        let empty_dir = tmp_dir.join("empty_ckpts");
+        fs::create_dir_all(&empty_dir).expect("mkdir empty");
+
+        let aud_enc = NeuralAudioEncoder::new(dim, &device);
+        aud_enc
+            .save_checkpoint(&ckpt_dir.join(format!("audio_encoder_{dim}d.bpk")))
+            .expect("save audio checkpoint");
+
+        let loaded = NeuralPerceptualEncoders::load_from_checkpoint_dir(&ckpt_dir, dim, &device);
+        assert!(!loaded.has_vision() && loaded.has_audio());
+
+        let pipe = AudioSpectrogramPipeline::with_neural(loaded);
+        assert!(pipe.is_neural_active(dim));
+        assert!(!pipe.is_neural_active(dim + 32));
+
+        let sr = 16_000u32;
+        let samples: Vec<f32> = (0..8000)
+            .map(|i| {
+                let t = (i as f32) / (sr as f32);
+                0.5 * (TAU * (440.0 + 400.0 * t) * t).sin()
+            })
+            .collect();
+        let wav_path = tmp_dir.join("chirp.wav");
+        write_wav_pcm16(&wav_path, &samples, sr).expect("write wav");
+
+        let f_wave = pipe
+            .encode_waveform(&samples, sr, dim)
+            .expect("neural wave");
+        let f_wav = pipe.encode_wav_file(&wav_path, dim).expect("neural wav");
+        let direct_ref = aud_enc
+            .encode_waveform(&samples, sr, &device)
+            .expect("direct audio encode");
+
+        assert!(
+            f_wave.raw_features.is_none(),
+            "neural audio frame must omit raw_features to bypass JL adapter projection"
+        );
+        assert!(f_wav.raw_features.is_none());
+        assert!(
+            f_wave
+                .source_summary
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("AudioNeuralWave")
+        );
+        assert!(
+            f_wav
+                .source_summary
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("AudioNeuralWav")
+        );
+        assert!(cosine_similarity(&f_wave.embedding, &direct_ref) > 0.9999);
+        assert!(cosine_similarity(&f_wav.embedding, &f_wave.embedding) > 0.99);
+
+        // Dimension mismatch and missing checkpoint dir fall back cleanly to 64d handcrafted path.
+        let mismatch = pipe
+            .encode_waveform(&samples, sr, 64)
+            .expect("fallback wave");
+        assert_eq!(
+            mismatch.raw_features.as_ref().map(Vec::len),
+            Some(PERCEPTUAL_AUDIO_FEAT_DIM)
+        );
+        assert!(
+            mismatch
+                .source_summary
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("AudioWave")
+        );
+
+        let missing = NeuralPerceptualEncoders::load_from_checkpoint_dir(&empty_dir, dim, &device);
+        assert!(!missing.has_audio());
+        let fallback_pipe = AudioSpectrogramPipeline::with_neural(missing);
+        let fallback = fallback_pipe
+            .encode_waveform(&samples, sr, dim)
+            .expect("missing ckpt fallback");
+        assert_eq!(
+            fallback.raw_features.as_ref().map(Vec::len),
+            Some(PERCEPTUAL_AUDIO_FEAT_DIM)
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

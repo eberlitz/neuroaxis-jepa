@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::engine::CognitiveEngine;
 use crate::ipc::IpcServer;
 use crate::model::WorkspaceError;
+use crate::neural_encoders::NeuralPerceptualEncoders;
 use crate::perceptual::{
     AudioSpectrogramPipeline, SensorRawInput, SensorTelemetryPipeline, VisionFileOrFramePipeline,
 };
@@ -165,6 +166,8 @@ pub struct DaemonConfig {
     pub exit_when_queue_empty: bool,
     pub inter_item_yield_ms: u64,
     pub wal_config: WalConfig,
+    #[serde(default)]
+    pub checkpoint_dir: Option<PathBuf>,
 }
 
 impl DaemonConfig {
@@ -182,6 +185,7 @@ impl DaemonConfig {
             exit_when_queue_empty: false,
             inter_item_yield_ms: 2,
             wal_config: WalConfig::default(),
+            checkpoint_dir: None,
         }
     }
 }
@@ -381,6 +385,7 @@ impl NoemaDaemon {
         queue.save_json(&queue_path(&cfg.session_dir))?;
         cursors.save_json(&cursors_path(&cfg.session_dir))?;
 
+        let engine_device = engine.device().clone();
         let runtime_cfg = RuntimeConfig {
             tick_hz: cfg.tick_hz,
             start_paused: false,
@@ -389,6 +394,14 @@ impl NoemaDaemon {
         let runtime = CognitiveRuntime::spawn(engine, runtime_cfg, Vec::new())?;
         let handle = runtime.handle();
         let concept_dim = handle.engine_snapshot()?.concept_dim.max(1);
+        let neural_encoders = match cfg.checkpoint_dir.as_deref() {
+            Some(dir) => NeuralPerceptualEncoders::load_from_checkpoint_dir(
+                dir,
+                concept_dim,
+                &engine_device,
+            ),
+            None => NeuralPerceptualEncoders::empty(concept_dim, engine_device),
+        };
 
         let wal_config = cfg.wal_config;
         let session_dir = cfg.session_dir.clone();
@@ -424,6 +437,7 @@ impl NoemaDaemon {
                 run_scheduler_loop(
                     cfg,
                     concept_dim,
+                    neural_encoders,
                     sched_handle,
                     sched_shared,
                     sched_shutdown,
@@ -638,6 +652,7 @@ fn sleep_checkpoint_and_verify(
 fn run_scheduler_loop(
     cfg: DaemonConfig,
     concept_dim: usize,
+    neural_encoders: NeuralPerceptualEncoders,
     handle: RuntimeHandle,
     shared: Arc<Mutex<DaemonSharedState>>,
     shutdown_flag: Arc<AtomicBool>,
@@ -863,7 +878,13 @@ fn run_scheduler_loop(
                     caption,
                     lang,
                 } => {
-                    match encode_image_frame(path, caption.as_deref(), lang, concept_dim) {
+                    match encode_image_frame(
+                        path,
+                        caption.as_deref(),
+                        lang,
+                        concept_dim,
+                        &neural_encoders,
+                    ) {
                         Ok(frame) => {
                             if let Ok(thought) =
                                 handle.step_and_wait(SensoryInput::PerceptualFrame(frame))
@@ -885,7 +906,13 @@ fn run_scheduler_loop(
                     job_done = true;
                 }
                 StudyJobKind::AudioFile { path, label, lang } => {
-                    match encode_audio_frame(path, label.as_deref(), lang, concept_dim) {
+                    match encode_audio_frame(
+                        path,
+                        label.as_deref(),
+                        lang,
+                        concept_dim,
+                        &neural_encoders,
+                    ) {
                         Ok(frame) => {
                             if let Ok(thought) =
                                 handle.step_and_wait(SensoryInput::PerceptualFrame(frame))
@@ -979,8 +1006,10 @@ fn encode_image_frame(
     caption: Option<&str>,
     lang: &LanguageTag,
     dim: usize,
+    encoders: &NeuralPerceptualEncoders,
 ) -> Result<SensoryFrame, WorkspaceError> {
-    let mut frame = VisionFileOrFramePipeline::new().encode_file(path, dim)?;
+    let mut frame =
+        VisionFileOrFramePipeline::with_neural(encoders.clone()).encode_file(path, dim)?;
     frame.text = caption
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -993,11 +1022,128 @@ fn encode_audio_frame(
     label: Option<&str>,
     lang: &LanguageTag,
     dim: usize,
+    encoders: &NeuralPerceptualEncoders,
 ) -> Result<SensoryFrame, WorkspaceError> {
-    let mut frame = AudioSpectrogramPipeline::new().encode_wav_file(path, dim)?;
+    let mut frame =
+        AudioSpectrogramPipeline::with_neural(encoders.clone()).encode_wav_file(path, dim)?;
     frame.text = label
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| (lang.clone(), s.to_string()));
     Ok(frame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{WorkspaceConfig, WorkspaceModel};
+    use crate::neural_encoders::{NeuralAudioEncoder, NeuralVisionEncoder};
+    use crate::perceptual::{RgbImageFrame, write_wav_pcm16};
+    use crate::session::save_live_session;
+    use burn::prelude::Device;
+    use noema_memory::{SleepConfig, seed_english_lexicon};
+    use std::f32::consts::TAU;
+
+    #[test]
+    fn daemon_loads_neural_encoders_from_checkpoint_dir_and_ingests_media_jobs() {
+        let root = std::env::temp_dir().join(format!(
+            "noema_daemon_neural_media_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let session_dir = root.join("session");
+        let ckpt_dir = root.join("ckpts");
+        let media_dir = root.join("media");
+        let sock_path = root.join("noema.sock");
+        fs::create_dir_all(&session_dir).expect("mkdir session");
+        fs::create_dir_all(&ckpt_dir).expect("mkdir ckpts");
+        fs::create_dir_all(&media_dir).expect("mkdir media");
+
+        let device = Device::flex();
+        device.seed(77);
+        let dim = 32usize;
+        let vis_enc = NeuralVisionEncoder::new(dim, &device);
+        let aud_enc = NeuralAudioEncoder::new(dim, &device);
+        vis_enc
+            .save_checkpoint(&ckpt_dir.join(format!("vision_encoder_{dim}d.bpk")))
+            .expect("save vision ckpt");
+        aud_enc
+            .save_checkpoint(&ckpt_dir.join(format!("audio_encoder_{dim}d.bpk")))
+            .expect("save audio ckpt");
+
+        let mut rgb = vec![0u8; 64 * 64 * 3];
+        for y in 0..64 {
+            for x in 0..64 {
+                let off = (y * 64 + x) * 3;
+                rgb[off] = ((x * 4) % 255) as u8;
+                rgb[off + 1] = ((y * 4) % 255) as u8;
+                rgb[off + 2] = 180;
+            }
+        }
+        let img_path = media_dir.join("scene.png");
+        RgbImageFrame::new(64, 64, rgb)
+            .expect("rgb frame")
+            .save_png(&img_path)
+            .expect("save png");
+
+        let sr = 16_000u32;
+        let wave: Vec<f32> = (0..4000)
+            .map(|i| 0.45 * (TAU * 520.0 * (i as f32) / (sr as f32)).sin())
+            .collect();
+        let wav_path = media_dir.join("sound.wav");
+        write_wav_pcm16(&wav_path, &wave, sr).expect("write wav");
+
+        let cfg_ws = WorkspaceConfig {
+            num_slots: 4,
+            dim,
+            memory_decay: 0.05,
+        };
+        let model = WorkspaceModel::new(&cfg_ws, &device);
+        let mem = seed_english_lexicon(dim);
+        let engine = CognitiveEngine::new(model, mem, cfg_ws, device).with_sleep_config(SleepConfig {
+            idle_trigger_streak: 6,
+            sleep_interval_ticks: 6,
+            ..Default::default()
+        });
+        save_live_session(&engine, &session_dir).expect("seed session");
+
+        let mut cfg = DaemonConfig::for_paths(session_dir, sock_path.clone());
+        cfg.checkpoint_dir = Some(ckpt_dir);
+        cfg.tick_hz = 40.0;
+        cfg.sleep_every_study_items = 2;
+        cfg.sleep_ticks = 6;
+        cfg.inter_item_yield_ms = 0;
+        cfg.exit_when_queue_empty = true;
+
+        let jobs = vec![
+            StudyJobSpec {
+                job_id: "img_1".to_string(),
+                kind: StudyJobKind::ImageFile {
+                    path: img_path,
+                    caption: None,
+                    lang: LanguageTag::en(),
+                },
+                max_items: None,
+            },
+            StudyJobSpec {
+                job_id: "aud_1".to_string(),
+                kind: StudyJobKind::AudioFile {
+                    path: wav_path,
+                    label: None,
+                    lang: LanguageTag::en(),
+                },
+                max_items: None,
+            },
+        ];
+
+        let daemon = NoemaDaemon::start(engine, cfg, jobs).expect("start daemon");
+        let summary = daemon.wait_until_stopped().expect("daemon stopped");
+        assert_eq!(summary.items_studied_total, 2);
+        assert_eq!(summary.completed_jobs, 2);
+        assert_eq!(summary.pending_jobs, 0);
+        assert!(summary.wrote_final_checkpoint);
+        assert!(!sock_path.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
