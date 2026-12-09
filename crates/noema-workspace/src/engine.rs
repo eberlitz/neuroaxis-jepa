@@ -930,6 +930,8 @@ impl CognitiveEngine {
                 &self.config,
                 &self.device,
             )?;
+            self.retention_gate
+                .refresh_domain_anchors(&self.memory, self.config.dim);
 
             let prev_model = self.model.clone();
             let prev_policy = self.policy.clone();
@@ -996,6 +998,8 @@ impl CognitiveEngine {
                 rim_agreement: ret_report.rim_agreement,
                 jepa_finite: ret_report.jepa_finite,
                 reason: ret_report.failure_reason.clone(),
+                worst_domain_retention: ret_report.worst_domain_retention,
+                worst_domain: ret_report.worst_domain.clone(),
             });
             self.last_retention_report = Some(ret_report);
         }

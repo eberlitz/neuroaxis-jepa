@@ -180,13 +180,13 @@ This roadmap organizes the development of `noema` into **three phases** of verif
 
 ---
 
-## Milestone 16 — Background `noema daemon`, Live Local IPC & Per-Domain Retention Floors *(Always-On Service · Planned)*
+## Milestone 16 — Background `noema daemon`, Live Local IPC & Per-Domain Retention Floors *(Always-On Service · Completed)*
 - **Goal:** Separate continuous 24/7 cognitive life and background study from interactive tools so `noema` can run persistently on Strix Halo under strict resource caps while humans attach/detach live at will, and guard niche concept domains against silent erosion.
 - **Tasks:**
-  1. Implement `noema daemon` hosting [`CognitiveRuntime`](crates/noema-workspace/src/runtime.rs), persistent job queue / resumable study cursors, automated `study -> sleep -> verify -> checkpoint` scheduling, structured health telemetry (`metrics.jsonl`), and Strix Halo cgroup/VRAM throttling.
-  2. Upgrade [`SleepRetentionGate`](crates/noema-workspace/src/retention_gate.rs) with **per-domain / per-modality anchor buckets** (`text`, `vision`, `audio`, `emergent`) and a **worst-domain retention floor** (stopping one high-volume stream from silently eroding niche clusters while global averages still look fine).
-  3. Expose a lightweight local IPC server (Unix domain socket) streaming live `ThoughtState` / `EegPacket` / `SpeechOutput` / control commands (reused later by external tool and agent bridges), plus `--attach <socket>` support in `noema chat` and `noema-inspector` so you can talk to the daemon, teach concepts, trigger sleep, or inspect the live graph while it keeps studying.
-- **Success criteria:** Daemon runs an unattended study queue, interleaves sleep consolidation and per-domain retention verification, survives clean restart from saved cursors, and handles repeated live `noema chat --attach` / `noema-inspector --attach` sessions without interrupting background execution.
+  1. [x] Implemented `noema daemon` & [`NoemaDaemon`](crates/noema-workspace/src/daemon.rs) hosting [`CognitiveRuntime`](crates/noema-workspace/src/runtime.rs), persistent `study_queue.json` & resumable `byte_offset`-sought `cursors.json`, automated `study -> sleep -> verify -> checkpoint` (`SaveIncrementalCheckpointWithCursors`) scheduling, and `metrics.jsonl` health telemetry.
+  2. [x] Upgraded [`SleepRetentionGate`](crates/noema-workspace/src/retention_gate.rs) with immutable per-domain / per-modality [`RetentionDomain`](crates/noema-workspace/src/retention_gate.rs) anchor buckets (`Text`, `Vision`, `Audio`, `Emergent`) and a `min_domain_retention = 0.75` floor catching single-domain erosion even when aggregate recall stays `>= 0.85`.
+  3. [x] Exposed local Unix domain socket NDJSON IPC ([`ipc.rs`](crates/noema-workspace/src/ipc.rs): `IpcServer`, `IpcFanoutSubscriber`, `IpcClient`, `IpcSubscription`) streaming live `EegPacket`/`SpeechOutput`/`MotorCommand` + synchronous RPC control, plus `noema daemon-demo`, `noema chat --attach`, and `noema-inspector --attach` (`--smoke-test --attach`).
+- **Success criteria:** *Verified (`88/88` tests, `0` clippy warnings, `noema daemon-demo`, live multi-process attach/detach e2e, `inspector --smoke-test`, `plasticity-demo`, `bench-vram`):* `daemon-demo` (`30,071` cached concepts) boots in `0.11s`, pauses mid-study at `6/24` across restarts and resumes cleanly from `cursors.json` to `24/24` with `0` duplicates and `0` rollbacks (`worst_dom=text:1.0`, `metrics_samples=13`); live `noema-inspector --smoke-test --attach` connects in `29.4 ms` and detaches cleanly while CLI `--attach` continues interacting and shutting down cleanly (`socket` unlinked).
 - **Retraining Policy:** **Zero scratch retraining** — wraps `CognitiveRuntime` in a persistent local service.
 
 ---

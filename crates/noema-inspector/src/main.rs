@@ -23,11 +23,12 @@ use noema_grounding::{DEFAULT_INTERACTIVE_CONCEPTS, load_or_hydrate_cached_memor
 use noema_memory::seed_english_lexicon;
 use noema_workspace::{
     ActiveInferenceMotorController, ActiveInferencePolicy, AudioInputPipeline,
-    AudioSpectrogramPipeline, CognitiveEngine, CognitiveRuntime, HostSpeechDecoderCache,
-    InputPipeline, LanguageOutputPipeline, MotorActuatorOutputPipeline, MotorDecision,
-    PolicyConfig, RgbImageFrame, RimConfig, RimSpecialistBank, RuntimeConfig, RuntimeHandle,
-    SensorInputPipeline, SensorTelemetryPipeline, SimWorld2D, SyntacticFrameLearner,
-    VisionFileOrFramePipeline, WorkspaceConfig, WorkspaceModel, extract_vision_descriptor_96,
+    AudioSpectrogramPipeline, CognitiveEngine, CognitiveRuntime, HostAdapterCache,
+    HostSpeechDecoderCache, InputPipeline, IpcClient, IpcSubscription, LanguageOutputPipeline,
+    MotorActuatorOutputPipeline, MotorDecision, PolicyConfig, RgbImageFrame, RimConfig,
+    RimSpecialistBank, RuntimeConfig, RuntimeHandle, RuntimeLoopStats, SensorInputPipeline,
+    SensorTelemetryPipeline, SimWorld2D, SyntacticFrameLearner, VisionFileOrFramePipeline,
+    WorkspaceConfig, WorkspaceError, WorkspaceModel, extract_vision_descriptor_96,
     load_live_session, load_session_neural_state_into_engine, project_perceptual_base,
 };
 
@@ -48,12 +49,172 @@ enum CenterView {
     EmbodiedBody,
 }
 
+enum InspectorBackend {
+    Local {
+        _runtime: CognitiveRuntime,
+        handle: RuntimeHandle,
+    },
+    Remote(IpcClient),
+}
+
+impl InspectorBackend {
+    fn step_and_wait(&self, input: SensoryInput) -> Result<noema_core::ThoughtState, WorkspaceError> {
+        match self {
+            Self::Local { handle, .. } => handle.step_and_wait(input),
+            Self::Remote(client) => client.step_and_wait(input),
+        }
+    }
+
+    fn trigger_sleep(&self, ticks: usize) -> Result<noema_core::ThoughtState, WorkspaceError> {
+        match self {
+            Self::Local { handle, .. } => handle.trigger_sleep(ticks),
+            Self::Remote(client) => client.trigger_sleep(ticks),
+        }
+    }
+
+    fn set_preferred_lang(&self, lang: LanguageTag) -> Result<(), WorkspaceError> {
+        match self {
+            Self::Local { handle, .. } => handle.set_preferred_lang(lang),
+            Self::Remote(client) => client.set_preferred_lang(lang),
+        }
+    }
+
+    fn set_paused(&self, paused: bool) -> Result<(), WorkspaceError> {
+        match self {
+            Self::Local { handle, .. } => handle.set_paused(paused),
+            Self::Remote(client) => client.set_paused(paused),
+        }
+    }
+
+    fn set_tick_hz(&self, tick_hz: f32) -> Result<(), WorkspaceError> {
+        match self {
+            Self::Local { handle, .. } => handle.set_tick_hz(tick_hz),
+            Self::Remote(client) => client.set_tick_hz(tick_hz),
+        }
+    }
+
+    fn bind_translation(
+        &self,
+        source_lang: LanguageTag,
+        source_word: String,
+        target_lang: LanguageTag,
+        target_word: String,
+        pos_hint: Option<PartOfSpeech>,
+    ) -> Result<Option<ConceptId>, WorkspaceError> {
+        match self {
+            Self::Local { handle, .. } => {
+                handle.bind_translation(source_lang, source_word, target_lang, target_word, pos_hint)
+            }
+            Self::Remote(client) => {
+                client.bind_translation(source_lang, source_word, target_lang, target_word, pos_hint)
+            }
+        }
+    }
+
+    fn teach_identity(&self, a: ConceptId, b: ConceptId) -> Result<bool, WorkspaceError> {
+        match self {
+            Self::Local { handle, .. } => handle.teach_identity(a, b),
+            Self::Remote(client) => client.teach_identity(a, b),
+        }
+    }
+
+    fn resolve_concept_ref(&self, query: &str) -> Result<Option<ConceptId>, WorkspaceError> {
+        match self {
+            Self::Local { handle, .. } => handle.resolve_concept_ref(query),
+            Self::Remote(client) => client.resolve_concept_ref(query),
+        }
+    }
+
+    fn record_feedback(
+        &self,
+        preferred: Option<PolicyActionKind>,
+        reward: f32,
+    ) -> Result<bool, WorkspaceError> {
+        match self {
+            Self::Local { handle, .. } => handle.record_feedback(preferred, reward),
+            Self::Remote(client) => client.record_feedback(preferred, reward),
+        }
+    }
+
+    fn query_visual_labels(&self) -> Result<Vec<(ConceptId, String)>, WorkspaceError> {
+        match self {
+            Self::Local { handle, .. } => handle.query_visual_labels(),
+            Self::Remote(client) => client.query_visual_labels(),
+        }
+    }
+
+    fn query_visual_prototype(&self, cid: ConceptId) -> Result<Option<Vec<f32>>, WorkspaceError> {
+        match self {
+            Self::Local { handle, .. } => handle.query_visual_prototype(cid),
+            Self::Remote(client) => client.query_visual_prototype(cid),
+        }
+    }
+
+    fn query_host_adapter_cache(
+        &self,
+        modality: ModalityId,
+    ) -> Result<Option<HostAdapterCache>, WorkspaceError> {
+        match self {
+            Self::Local { handle, .. } => handle.query_host_adapter_cache(modality),
+            // Remote attached UI skips dense matrix download and falls back cleanly to perceptual base.
+            Self::Remote(_) => Ok(None),
+        }
+    }
+
+    fn save_session(&self, session_dir: PathBuf) -> Result<String, WorkspaceError> {
+        match self {
+            Self::Local { handle, .. } => handle
+                .save_session(session_dir)
+                .map(|paths| format!("Saved session to {}", paths.memory_path.display())),
+            Self::Remote(client) => client
+                .save_checkpoint()
+                .map(|msg| format!("Saved daemon checkpoint ({msg})")),
+        }
+    }
+
+    fn stats(&self) -> Result<RuntimeLoopStats, WorkspaceError> {
+        match self {
+            Self::Local { handle, .. } => handle.stats(),
+            Self::Remote(client) => client.stats(),
+        }
+    }
+}
+
+enum InspectorStreams {
+    Local {
+        eeg_rx: mpsc::Receiver<EegPacket>,
+        speech_rx: mpsc::Receiver<SpeechOutput>,
+        motor_rx: mpsc::Receiver<MotorCommand>,
+    },
+    Attached(IpcSubscription),
+}
+
+impl InspectorStreams {
+    fn try_recv_eeg(&self) -> Result<EegPacket, mpsc::TryRecvError> {
+        match self {
+            Self::Local { eeg_rx, .. } => eeg_rx.try_recv(),
+            Self::Attached(sub) => sub.eeg_rx.try_recv(),
+        }
+    }
+
+    fn try_recv_speech(&self) -> Result<SpeechOutput, mpsc::TryRecvError> {
+        match self {
+            Self::Local { speech_rx, .. } => speech_rx.try_recv(),
+            Self::Attached(sub) => sub.speech_rx.try_recv(),
+        }
+    }
+
+    fn try_recv_motor(&self) -> Result<MotorCommand, mpsc::TryRecvError> {
+        match self {
+            Self::Local { motor_rx, .. } => motor_rx.try_recv(),
+            Self::Attached(sub) => sub.motor_rx.try_recv(),
+        }
+    }
+}
+
 struct InspectorApp {
-    _runtime: CognitiveRuntime,
-    handle: RuntimeHandle,
-    eeg_rx: mpsc::Receiver<EegPacket>,
-    speech_rx: mpsc::Receiver<SpeechOutput>,
-    motor_rx: mpsc::Receiver<MotorCommand>,
+    handle: InspectorBackend,
+    streams: InspectorStreams,
     center_view: CenterView,
     sim_world: SimWorld2D,
     motor_controller: ActiveInferenceMotorController,
@@ -128,11 +289,15 @@ impl InspectorApp {
             .map_err(|e| format!("attach motor pipeline failed: {e}"))?;
 
         Ok(Self {
-            _runtime: runtime,
-            handle,
-            eeg_rx,
-            speech_rx,
-            motor_rx,
+            handle: InspectorBackend::Local {
+                _runtime: runtime,
+                handle,
+            },
+            streams: InspectorStreams::Local {
+                eeg_rx,
+                speech_rx,
+                motor_rx,
+            },
             latest_eeg: None,
             speech_log: VecDeque::with_capacity(HISTORY_CAPACITY),
             motor_log: VecDeque::with_capacity(HISTORY_CAPACITY),
@@ -160,7 +325,75 @@ impl InspectorApp {
             status_banner: initial_banner,
             center_view: CenterView::EegGraph,
             sim_world: SimWorld2D::default_arena(),
-            motor_controller: ActiveInferenceMotorController::new(DEFAULT_CONCEPT_DIM),
+            motor_controller: ActiveInferenceMotorController::new(concept_dim.max(1)),
+            body_running: false,
+            last_body_tick: std::time::Instant::now(),
+            body_last_rgb: None,
+            body_camera_texture: None,
+            body_last_decision: None,
+            body_last_surprise: 0.0,
+            body_last_valence: 0.0,
+            body_last_collided: false,
+            body_goal_name: "Explore (curious)".to_string(),
+            body_tick_count: 0,
+            dirty: false,
+        })
+    }
+
+    fn new_attached(socket_path: &Path) -> Result<Self, String> {
+        let client = IpcClient::connect(socket_path)
+            .map_err(|e| format!("failed attaching to daemon '{}': {e}", socket_path.display()))?;
+        client.ping().map_err(|e| format!("IPC ping failed: {e}"))?;
+        let status = client.status().map_err(|e| format!("IPC status failed: {e}"))?;
+        let visual_labels = client.query_visual_labels().unwrap_or_default();
+        let sub = client
+            .subscribe(true, true, true)
+            .map_err(|e| format!("IPC subscribe failed: {e}"))?;
+        let concept_dim = status.engine.concept_dim.max(1);
+        let lang = status.engine.preferred_lang.clone();
+        let tick_hz = status.loop_stats.tick_hz;
+        let stream_running = !status.loop_stats.paused;
+        let session_dir = PathBuf::from(&status.session_dir);
+        let banner = format!(
+            "ATTACHED -> {} | concepts={} ({}d) | session={} | rss={:.1}MiB | vram={:.2}MiB",
+            socket_path.display(),
+            status.engine.concepts,
+            concept_dim,
+            status.session_dir,
+            status.rss_mib,
+            status.engine.vram_mib,
+        );
+        Ok(Self {
+            handle: InspectorBackend::Remote(client),
+            streams: InspectorStreams::Attached(sub),
+            latest_eeg: None,
+            speech_log: VecDeque::with_capacity(HISTORY_CAPACITY),
+            motor_log: VecDeque::with_capacity(HISTORY_CAPACITY),
+            session_dir,
+            history: VecDeque::with_capacity(HISTORY_CAPACITY),
+            log_entries: VecDeque::with_capacity(HISTORY_CAPACITY),
+            visual_labels,
+            selected_visual_idx: 0,
+            visual_filter: String::new(),
+            visual_caption: String::new(),
+            utterance_input: String::new(),
+            teach_lang: "pt".to_string(),
+            teach_target_word: String::new(),
+            teach_en_word: String::new(),
+            sense_modality: "audio".to_string(),
+            sense_bands: "0.2, 0.9, 0.4, 0.1".to_string(),
+            perceptual_file_path: String::new(),
+            unify_a: String::new(),
+            unify_b: String::new(),
+            concept_dim,
+            preferred_lang: lang,
+            stream_running,
+            tick_hz,
+            last_step_ms: status.loop_stats.mean_step_ms,
+            status_banner: banner,
+            center_view: CenterView::EegGraph,
+            sim_world: SimWorld2D::default_arena(),
+            motor_controller: ActiveInferenceMotorController::new(concept_dim),
             body_running: false,
             last_body_tick: std::time::Instant::now(),
             body_last_rgb: None,
@@ -177,7 +410,7 @@ impl InspectorApp {
 
     fn drain_outputs(&mut self) {
         let mut should_refresh_labels = false;
-        while let Ok(pkt) = self.eeg_rx.try_recv() {
+        while let Ok(pkt) = self.streams.try_recv_eeg() {
             self.last_step_ms = pkt.thought.step_latency_ms;
             self.preferred_lang = pkt.thought.preferred_lang.clone();
             if pkt.thought.telemetry.actions.iter().any(|a| {
@@ -201,13 +434,13 @@ impl InspectorApp {
             }
             self.latest_eeg = Some(pkt);
         }
-        while let Ok(sp) = self.speech_rx.try_recv() {
+        while let Ok(sp) = self.streams.try_recv_speech() {
             if self.speech_log.len() >= HISTORY_CAPACITY {
                 self.speech_log.pop_front();
             }
             self.speech_log.push_back(sp);
         }
-        while let Ok(mc) = self.motor_rx.try_recv() {
+        while let Ok(mc) = self.streams.try_recv_motor() {
             if self.motor_log.len() >= HISTORY_CAPACITY {
                 self.motor_log.pop_front();
             }
@@ -336,10 +569,12 @@ impl InspectorApp {
                     passed,
                     rolled_back,
                     recall_retention,
+                    worst_domain_retention,
                     ..
                 } => notes.push(format!(
-                    "+RetGate(ok={passed}, rb={rolled_back}, rec={:.0}%)",
-                    recall_retention * 100.0
+                    "+RetGate(ok={passed}, rb={rolled_back}, rec={:.0}%, dom={:.0}%)",
+                    recall_retention * 100.0,
+                    worst_domain_retention * 100.0
                 )),
                 _ => {}
             }
@@ -565,9 +800,9 @@ impl InspectorApp {
 
     fn save_session_now(&mut self) {
         match self.handle.save_session(self.session_dir.clone()) {
-            Ok(paths) => {
+            Ok(msg) => {
                 self.dirty = false;
-                self.status_banner = format!("Saved session to {}", paths.memory_path.display());
+                self.status_banner = msg;
             }
             Err(err) => {
                 self.status_banner = format!("Session save error: {err}");
@@ -865,7 +1100,7 @@ impl InspectorApp {
     fn step_embodied_tick(&mut self) -> Result<(), String> {
         let obs = self
             .sim_world
-            .build_sensory_input(DEFAULT_CONCEPT_DIM)
+            .build_sensory_input(self.concept_dim)
             .map_err(|e| format!("failed building embodied observation: {e}"))?;
         let thought = self
             .handle
@@ -923,7 +1158,7 @@ impl InspectorApp {
             .render_egocentric_rgb()
             .map_err(|e| format!("goal closeup render failed: {e}"))?;
         let frame = VisionFileOrFramePipeline::new()
-            .encode_rgb_frame(&rgb, DEFAULT_CONCEPT_DIM)
+            .encode_rgb_frame(&rgb, self.concept_dim)
             .map_err(|e| format!("goal closeup frame failed: {e}"))?;
         let thought = self
             .handle
@@ -948,7 +1183,7 @@ impl InspectorApp {
             Some(adapter) => adapter
                 .project_single_fast(&desc)
                 .map_err(|e| format!("goal adapter projection failed: {e}"))?,
-            None => project_perceptual_base(&ModalityId::vision(), &desc, DEFAULT_CONCEPT_DIM)
+            None => project_perceptual_base(&ModalityId::vision(), &desc, self.concept_dim)
                 .map_err(|e| format!("goal perceptual base failed: {e}"))?,
         };
 
@@ -2130,6 +2365,53 @@ fn run_smoke_test(
     Ok(())
 }
 
+fn run_smoke_test_attached(socket_path: &Path) -> Result<(), String> {
+    let t_boot = Instant::now();
+    let mut app = InspectorApp::new_attached(socket_path)?;
+    let attach_ms = t_boot.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "Inspector attached smoke-test connected in {attach_ms:.1} ms: {}",
+        app.status_banner
+    );
+
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < deadline {
+        app.drain_outputs();
+        if app.latest_eeg.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    if app.latest_eeg.is_none() {
+        return Err("attached smoke-test did not receive live background EegPacket".to_string());
+    }
+
+    app.step_input(SensoryInput::Utterance {
+        lang: LanguageTag::en(),
+        text: "the traveler walked toward valdris".to_string(),
+    });
+    let forest_cid = app
+        .handle
+        .resolve_concept_ref("forest")
+        .map_err(|e| format!("attached lookup error: {e}"))?;
+    if forest_cid.is_none() {
+        return Err("attached smoke-test failed resolving 'forest'".to_string());
+    }
+    let stats = app
+        .handle
+        .stats()
+        .map_err(|e| format!("attached stats error: {e}"))?;
+    println!(
+        "Attached Inspector smoke-test passed: daemon epoch={} | concepts_history={} | mean_step={:.2}ms | forest={:?}",
+        stats.epoch,
+        app.history.len(),
+        stats.mean_step_ms,
+        forest_cid
+    );
+    drop(app);
+    Ok(())
+}
+
 fn parse_usize_flag(args: &[String], flag: &str, default: usize) -> Result<usize, String> {
     let mut i = 0usize;
     while i < args.len() {
@@ -2166,7 +2448,24 @@ fn main() -> ExitCode {
         }
     };
 
+    let attach_arg = match parse_string_flag(&args[1..], "--attach") {
+        Ok(s) => s.map(PathBuf::from),
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     if smoke {
+        if let Some(ref sock) = attach_arg {
+            return match run_smoke_test_attached(sock) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("attached smoke-test error: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         return match run_smoke_test(session_arg, starter, max_concepts) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -2176,27 +2475,38 @@ fn main() -> ExitCode {
         };
     }
 
-    let session_dir = session_arg.unwrap_or_else(|| default_data_root().join("sessions").join("live"));
-    let (device, adapter) = match init_device(false) {
-        Ok(res) => res,
-        Err(err) => {
-            eprintln!("GPU init error: {err}");
-            return ExitCode::FAILURE;
+    let app = if let Some(ref sock) = attach_arg {
+        match InspectorApp::new_attached(sock) {
+            Ok(a) => a,
+            Err(err) => {
+                eprintln!("Inspector attach error: {err}");
+                return ExitCode::FAILURE;
+            }
         }
-    };
-    let (engine, banner) = match build_engine(&session_dir, starter, max_concepts, device) {
-        Ok(res) => res,
-        Err(err) => {
-            eprintln!("Inspector init error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
+    } else {
+        let session_dir =
+            session_arg.unwrap_or_else(|| default_data_root().join("sessions").join("live"));
+        let (device, adapter) = match init_device(false) {
+            Ok(res) => res,
+            Err(err) => {
+                eprintln!("GPU init error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let (engine, banner) = match build_engine(&session_dir, starter, max_concepts, device) {
+            Ok(res) => res,
+            Err(err) => {
+                eprintln!("Inspector init error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
 
-    let app = match InspectorApp::new(engine, session_dir, format!("{adapter} | {banner}"), false) {
-        Ok(a) => a,
-        Err(err) => {
-            eprintln!("Runtime init error: {err}");
-            return ExitCode::FAILURE;
+        match InspectorApp::new(engine, session_dir, format!("{adapter} | {banner}"), false) {
+            Ok(a) => a,
+            Err(err) => {
+                eprintln!("Runtime init error: {err}");
+                return ExitCode::FAILURE;
+            }
         }
     };
     let native_options = eframe::NativeOptions {

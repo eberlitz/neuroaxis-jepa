@@ -25,7 +25,8 @@ use crate::perceptual_adapter::HostAdapterCache;
 use crate::session::{
     IncrementalSaveReport, SessionPaths, save_incremental_session, save_live_session,
 };
-use noema_memory::WalConfig;
+use noema_memory::{IngestionCursorStore, WalConfig};
+use serde::{Deserialize, Serialize};
 
 /// Execution configuration for the autonomous background cognitive stream.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,7 +47,7 @@ impl Default for RuntimeConfig {
 }
 
 /// Live timing and tick counters reported by [`RuntimeHandle::stats`].
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeLoopStats {
     pub total_ticks: u64,
     pub idle_ticks: u64,
@@ -58,6 +59,47 @@ pub struct RuntimeLoopStats {
     pub tick_hz: f32,
     pub epoch: u64,
     pub sleep_cycles: u64,
+}
+
+/// Serializable summary of one lexical concept for live CLI/IPC inspection (`/inspect`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConceptInspection {
+    pub concept_id: ConceptId,
+    pub label: String,
+    pub category: String,
+    pub pos: String,
+    pub provisional: bool,
+    pub nameless: bool,
+    pub definition: Option<String>,
+    pub relations: Vec<(String, ConceptId, String, f32)>,
+    pub neighbors: Vec<(ConceptId, String, f32)>,
+}
+
+/// Serializable snapshot of `CognitiveEngine` memory, plasticity, and per-domain retention state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeEngineSnapshot {
+    pub epoch: u64,
+    pub sleep_cycles: u64,
+    pub preferred_lang: LanguageTag,
+    pub concepts: usize,
+    pub nameless: usize,
+    pub merged: usize,
+    pub synapses: usize,
+    pub mean_degree: f32,
+    pub max_degree: usize,
+    pub episodes: usize,
+    pub emergent_categories: Vec<(String, usize)>,
+    pub dynamic_specialists: usize,
+    pub quarantined: usize,
+    pub retention_rollbacks: u64,
+    pub jepa_updates: u64,
+    pub policy_updates: u64,
+    pub pending_feedback: usize,
+    pub vram_mib: f64,
+    pub concept_dim: usize,
+    pub has_speech_decoder: bool,
+    pub worst_domain_retention: Option<f32>,
+    pub worst_domain: Option<String>,
 }
 
 type ThoughtReplyTx = mpsc::Sender<Result<ThoughtState, WorkspaceError>>;
@@ -122,6 +164,19 @@ pub enum RuntimeCommand {
         session_dir: PathBuf,
         wal_cfg: WalConfig,
         reply: mpsc::Sender<Result<IncrementalSaveReport, WorkspaceError>>,
+    },
+    SaveIncrementalCheckpointWithCursors {
+        session_dir: PathBuf,
+        cursors: IngestionCursorStore,
+        wal_cfg: WalConfig,
+        reply: mpsc::Sender<Result<IncrementalSaveReport, WorkspaceError>>,
+    },
+    InspectWord {
+        word: String,
+        reply: mpsc::Sender<Option<ConceptInspection>>,
+    },
+    GetEngineSnapshot {
+        reply: mpsc::Sender<RuntimeEngineSnapshot>,
     },
     AttachSubscriber(Box<dyn OutputSubscriber>),
     SetPaused(bool),
@@ -332,6 +387,40 @@ impl RuntimeHandle {
             reply,
         })?;
         rx.recv().map_err(|_| stopped_err())?
+    }
+
+    /// Appends an incremental WAL delta checkpoint alongside persistent dataset ingestion cursors (`cursors.json`).
+    pub fn save_incremental_checkpoint_with_cursors(
+        &self,
+        session_dir: PathBuf,
+        cursors: IngestionCursorStore,
+        wal_cfg: WalConfig,
+    ) -> Result<IncrementalSaveReport, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::SaveIncrementalCheckpointWithCursors {
+            session_dir,
+            cursors,
+            wal_cfg,
+            reply,
+        })?;
+        rx.recv().map_err(|_| stopped_err())?
+    }
+
+    /// Looks up detailed lexical/relational inspection info for `word` (or `C<id>`).
+    pub fn inspect_word(&self, word: &str) -> Result<Option<ConceptInspection>, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::InspectWord {
+            word: word.to_string(),
+            reply,
+        })?;
+        rx.recv().map_err(|_| stopped_err())
+    }
+
+    /// Captures a serializable snapshot of engine memory, plasticity, and per-domain retention state.
+    pub fn engine_snapshot(&self) -> Result<RuntimeEngineSnapshot, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::GetEngineSnapshot { reply })?;
+        rx.recv().map_err(|_| stopped_err())
     }
 
     /// Resets cumulative tick and latency counters cleanly on the worker thread.
@@ -685,6 +774,112 @@ impl RuntimeWorkerState {
             } => {
                 let res = save_incremental_session(engine, &session_dir, None, &wal_cfg);
                 let _ = reply.send(res);
+            }
+            RuntimeCommand::SaveIncrementalCheckpointWithCursors {
+                session_dir,
+                cursors,
+                wal_cfg,
+                reply,
+            } => {
+                let res = save_incremental_session(engine, &session_dir, Some(&cursors), &wal_cfg);
+                let _ = reply.send(res);
+            }
+            RuntimeCommand::InspectWord { word, reply } => {
+                let cur_lang = engine.preferred_lang().clone();
+                let mem = engine.memory();
+                let raw = word.trim();
+                let mut cid_opt = None;
+                let clean = raw.trim_start_matches('C').trim_start_matches('c');
+                if let Ok(num) = clean.parse::<u32>() {
+                    let cid = ConceptId(num);
+                    if mem.concept(cid).is_some() {
+                        cid_opt = Some(mem.canonical_id(cid));
+                    }
+                }
+                if cid_opt.is_none() && !raw.is_empty() {
+                    cid_opt = mem
+                        .resolve_lexeme(&cur_lang, raw)
+                        .first()
+                        .copied()
+                        .or_else(|| mem.resolve_lexeme(&LanguageTag::en(), raw).first().copied())
+                        .map(|(cid, _)| cid);
+                }
+                let res = cid_opt.map(|cid| {
+                    let node = mem.concept(cid);
+                    let pos = node
+                        .map(|c| format!("{:?}", c.canonical_pos))
+                        .unwrap_or_else(|| "Unknown".to_string());
+                    let provisional = node.map(|c| c.provisional).unwrap_or(false);
+                    let nameless = node.map(|c| c.nameless).unwrap_or(false);
+                    let definition = node.and_then(|c| c.definition.clone());
+                    let relations = mem
+                        .relations_for(cid)
+                        .into_iter()
+                        .map(|(rk, tgt, w)| {
+                            (
+                                format!("{rk:?}"),
+                                tgt,
+                                mem.label_for(tgt, &cur_lang),
+                                w,
+                            )
+                        })
+                        .collect();
+                    let neighbors = mem.top_neighbors(cid, &cur_lang, 5);
+                    ConceptInspection {
+                        concept_id: cid,
+                        label: mem.label_for(cid, &cur_lang),
+                        category: mem.category_display_name(cid),
+                        pos,
+                        provisional,
+                        nameless,
+                        definition,
+                        relations,
+                        neighbors,
+                    }
+                });
+                let _ = reply.send(res);
+            }
+            RuntimeCommand::GetEngineSnapshot { reply } => {
+                let m = engine.memory();
+                let ps = engine.plasticity_stats();
+                let (worst_domain_retention, worst_domain) = match engine.last_retention_report() {
+                    Some(rep) => (
+                        rep.worst_domain.as_ref().map(|_| rep.worst_domain_retention),
+                        rep.worst_domain.clone(),
+                    ),
+                    None => (None, None),
+                };
+                let emergent_categories = m
+                    .emergent_categories()
+                    .iter()
+                    .map(|ec| (ec.name.clone(), ec.members.len()))
+                    .collect();
+                let snap = RuntimeEngineSnapshot {
+                    epoch: engine.epoch(),
+                    sleep_cycles: engine.sleep_cycles(),
+                    preferred_lang: engine.preferred_lang().clone(),
+                    concepts: m.concept_count(),
+                    nameless: m.nameless_concept_count(),
+                    merged: m.merged_alias_count(),
+                    synapses: m.total_synapse_count(),
+                    mean_degree: m.mean_synapse_degree(),
+                    max_degree: m.max_synapse_degree(),
+                    episodes: m.episode_count(),
+                    emergent_categories,
+                    dynamic_specialists: engine.dynamic_specialist_count(),
+                    quarantined: m.quarantined_count(),
+                    retention_rollbacks: engine.retention_rollbacks(),
+                    jepa_updates: ps.jepa_updates,
+                    policy_updates: ps.policy_updates,
+                    pending_feedback: ps.pending_explicit_feedback,
+                    vram_mib: (engine.vram_index().vram_bytes_estimate() as f64)
+                        / (1024.0 * 1024.0),
+                    concept_dim: engine.workspace_config().dim,
+                    has_speech_decoder: engine.has_speech_decoder(),
+                    worst_domain_retention,
+                    worst_domain,
+                };
+                let _ = reply.send(snap);
             }
             RuntimeCommand::AttachSubscriber(sub) => {
                 self.subscribers.push(sub);

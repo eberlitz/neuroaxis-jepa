@@ -26,21 +26,21 @@ use noema_ingest::{Cifar100Dataset, Cifar100Split, WordNetCorpus, align_cifar100
 use noema_memory::{WalConfig, seed_english_lexicon};
 use noema_workspace::{
     ActiveInferenceMotorController, ActiveInferencePolicy, AudioInputPipeline,
-    AudioSpectrogramPipeline, CognitiveEngine, CognitiveRuntime, HardwareMotorPacket,
-    HostAdapterCache, HostSpeechDecoderCache, InputPipeline, LanguageOutputPipeline,
+    AudioSpectrogramPipeline, CognitiveEngine, CognitiveRuntime, DaemonConfig, HardwareMotorPacket,
+    HostAdapterCache, HostSpeechDecoderCache, InputPipeline, IpcClient, LanguageOutputPipeline,
     MotorActuatorOutputPipeline, MotorDecision, MotorPrimitive, NUM_SPECIALISTS,
-    NeurogenesisConfig, PolicyConfig, PolicyTrainConfig, RgbImageFrame, RimConfig,
+    NeurogenesisConfig, NoemaDaemon, PolicyConfig, PolicyTrainConfig, RgbImageFrame, RimConfig,
     RimSpecialistBank, RimTrainConfig, RuntimeConfig, RuntimeHandle, SensorInputPipeline,
     SensorRawInput, SensorTelemetryPipeline, SimWorld2D, SleepPlasticityConfig, SoakConfig,
-    SpeechDecoderConfig, SpeechDecoderModule, SpeechTrainConfig, SyntacticFrameLearner,
-    TextInputPipeline, UdpSensorMotorBridge, VicRegJepaConfig, VisionFileOrFramePipeline,
-    VisionInputPipeline, WorkspaceConfig, WorkspaceModel, WorldEpisode, build_narrative_episodes,
-    build_policy_training_dataset, build_rim_training_episodes, build_speech_training_dataset,
-    capture_english_baseline, encode_sensor_packet, evaluate_active_inference_policy,
-    evaluate_bilingual_transfer, evaluate_persistence_probe, evaluate_speech_decoder,
-    evaluate_world_model, evaluate_zero_shot_generalization, load_live_session,
-    load_session_neural_state_into_engine, motor_packet_from_decision, rgb_frame_from_packet,
-    run_portuguese_curriculum, run_soak_campaign, save_live_session,
+    SpeechDecoderConfig, SpeechDecoderModule, SpeechTrainConfig, StudyJobKind, StudyJobSpec,
+    SyntacticFrameLearner, TextInputPipeline, UdpSensorMotorBridge, VicRegJepaConfig,
+    VisionFileOrFramePipeline, VisionInputPipeline, WorkspaceConfig, WorkspaceModel, WorldEpisode,
+    build_narrative_episodes, build_policy_training_dataset, build_speech_training_dataset,
+    build_rim_training_episodes, capture_english_baseline, encode_sensor_packet,
+    evaluate_active_inference_policy, evaluate_bilingual_transfer, evaluate_persistence_probe,
+    evaluate_speech_decoder, evaluate_world_model, evaluate_zero_shot_generalization,
+    load_live_session, load_session_neural_state_into_engine, motor_packet_from_decision,
+    rgb_frame_from_packet, run_portuguese_curriculum, run_soak_campaign, save_live_session,
     sensor_packet_from_observation, train_active_inference_policy, train_jepa_bptt,
     train_jepa_steps, train_rim_specialists, train_speech_decoder, write_wav_pcm16,
     zero_shot_unseen_test_frames,
@@ -69,6 +69,8 @@ fn main() -> ExitCode {
         "speech-demo" => run_speech_demo(&args[2..]),
         "body-demo" => run_body_demo(&args[2..]),
         "body-bridge" => run_body_bridge(&args[2..]),
+        "daemon" => run_daemon(&args[2..]),
+        "daemon-demo" => run_daemon_demo(&args[2..]),
         "soak-test" => run_soak_test(&args[2..]),
         "bench-vram" => run_bench_vram(&args[2..]),
         "help" | "--help" | "-h" => {
@@ -99,7 +101,9 @@ fn print_usage() {
     println!("  noema train-pt [--concepts M]                      Portuguese 2nd-language curriculum & bilingual frame learner");
     println!("  noema train-policy [--epochs N] [--concepts M]     Train Active Inference Actor-Critic policy head");
     println!("  noema train-speech [--epochs N] [--concepts M]     Train Neural Speech Decoder (Broca's Area)");
-    println!("  noema chat [--lang en|pt] [--concepts M] [--session DIR] [--starter] Interactive REPL + live online teaching");
+    println!("  noema chat [--lang en|pt] [--concepts M] [--session DIR] [--starter] [--attach SOCK] Interactive REPL / daemon attach");
+    println!("  noema daemon [--session DIR] [--socket PATH] [--hz F] [--study-file PATH[:lang]] ... Always-on study+sleep service");
+    println!("  noema daemon-demo [--concepts M]               Verify GPU daemon, IPC attach/detach, cursor resume & domain gate");
     println!("  noema grounded-demo                            Run 5-act 256d demo with real WordNet + sleep");
     println!("  noema neurogenesis-demo                        Run sleep RIM specialist neurogenesis & pruning showcase");
     println!("  noema plasticity-demo                          Run lifelong sleep JEPA+policy mixed-replay consolidation demo");
@@ -1095,10 +1099,14 @@ fn print_telemetry(t: &EpochTelemetry) {
                 rim_agreement,
                 jepa_finite,
                 reason,
+                worst_domain_retention,
+                worst_domain,
             } => {
                 println!(
-                    "           action=SleepRetentionCheck(passed={passed}, rolled_back={rolled_back}, recall={:.1}%, policy={:.1}%, rim={:.1}%, jepa_finite={jepa_finite}, reason={:?})",
+                    "           action=SleepRetentionCheck(passed={passed}, rolled_back={rolled_back}, recall={:.1}%, worst_dom={:?}:{:.1}%, policy={:.1}%, rim={:.1}%, jepa_finite={jepa_finite}, reason={:?})",
                     recall_retention * 100.0,
+                    worst_domain,
+                    worst_domain_retention * 100.0,
                     policy_agreement * 100.0,
                     rim_agreement * 100.0,
                     reason
@@ -3820,7 +3828,9 @@ fn print_chat_help() {
     println!("  noema chat [--lang en|pt] [--concepts M]       (default 30,000 cached WordNet concepts)");
     println!("  What is <word>? / O que é <palavra>?           Ask relational graph Q&A");
     println!("  What did you see/hear earlier?                 Ask episodic memory recall Q&A");
-    println!("  /quit                          Save (if modified) and exit");
+    println!("  /quit                          Save local session (or detach if --attach) and exit");
+    println!("  (when attached) /study <path> [en|pt]  Enqueue background study file on daemon");
+    println!("  (when attached) /shutdown-daemon       Request clean daemon checkpoint & shutdown");
 }
 
 fn run_train_speech(args: &[String]) -> Result<(), String> {
@@ -5139,8 +5149,344 @@ fn extract_response(t: &EpochTelemetry) -> String {
         .unwrap_or_else(|| "<silent>".to_string())
 }
 
+fn parse_multi_string_flag(args: &[String], flag: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == flag {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| format!("missing value after {flag}"))?;
+            out.push(val.clone());
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn split_study_file_spec(raw: &str) -> (PathBuf, LanguageTag) {
+    if let Some((path, tag)) = raw.rsplit_once(':') {
+        let t = tag.trim().to_ascii_lowercase();
+        if !path.is_empty() && !t.is_empty() && t.len() <= 5 && t.chars().all(|c| c.is_ascii_alphabetic()) {
+            return (PathBuf::from(path), LanguageTag::new(&t));
+        }
+    }
+    (PathBuf::from(raw), LanguageTag::en())
+}
+
+fn split_media_spec(raw: &str) -> (PathBuf, Option<String>) {
+    if let Some((path, cap)) = raw.split_once(':') {
+        let clean_cap = cap.trim();
+        if !path.is_empty() && !clean_cap.is_empty() {
+            return (PathBuf::from(path), Some(clean_cap.to_string()));
+        }
+    }
+    (PathBuf::from(raw), None)
+}
+
+fn run_daemon(args: &[String]) -> Result<(), String> {
+    let data_root = default_data_root();
+    let session_dir = parse_string_flag(args, "--session")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_root.join("sessions").join("live"));
+    let socket_path = parse_string_flag(args, "--socket")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| session_dir.join("noema.sock"));
+    let tick_hz = parse_f32_flag(args, "--hz", 10.0)?;
+    let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
+    let starter = args.iter().any(|a| a == "--starter");
+    let sleep_every = parse_usize_flag(args, "--sleep-every", 24)? as u64;
+    let max_epochs = parse_string_flag(args, "--max-epochs")?
+        .map(|s| {
+            s.parse::<u64>()
+                .map_err(|e| format!("invalid integer for --max-epochs: {e}"))
+        })
+        .transpose()?;
+    let exit_when_queue_empty = args.iter().any(|a| a == "--exit-when-idle");
+
+    let mut initial_jobs = Vec::new();
+    for spec in parse_multi_string_flag(args, "--study-file")? {
+        let (path, lang) = split_study_file_spec(&spec);
+        let id = format!("text:{}:{:08x}", lang.as_str(), stable_hash(path.to_string_lossy().as_bytes()) as u32);
+        initial_jobs.push(StudyJobSpec {
+            job_id: id,
+            kind: StudyJobKind::TextFile { path, lang },
+            max_items: None,
+        });
+    }
+    for spec in parse_multi_string_flag(args, "--study-image")? {
+        let (path, caption) = split_media_spec(&spec);
+        let id = format!("image:{:08x}", stable_hash(path.to_string_lossy().as_bytes()) as u32);
+        initial_jobs.push(StudyJobSpec {
+            job_id: id,
+            kind: StudyJobKind::ImageFile {
+                path,
+                caption,
+                lang: LanguageTag::en(),
+            },
+            max_items: None,
+        });
+    }
+    for spec in parse_multi_string_flag(args, "--study-audio")? {
+        let (path, label) = split_media_spec(&spec);
+        let id = format!("audio:{:08x}", stable_hash(path.to_string_lossy().as_bytes()) as u32);
+        initial_jobs.push(StudyJobSpec {
+            job_id: id,
+            kind: StudyJobKind::AudioFile {
+                path,
+                label,
+                lang: LanguageTag::en(),
+            },
+            max_items: None,
+        });
+    }
+
+    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let (engine, resumed) = load_engine_for_session(&session_dir, starter, max_concepts, device)?;
+
+    let mut cfg = DaemonConfig::for_paths(session_dir.clone(), socket_path.clone());
+    cfg.tick_hz = tick_hz;
+    cfg.sleep_every_study_items = sleep_every;
+    cfg.max_epochs = max_epochs;
+    cfg.exit_when_queue_empty = exit_when_queue_empty;
+
+    println!(
+        "Starting `noema daemon` (resumed={resumed}, concepts={}, dim={}, tick_hz={:.1})",
+        engine.memory().concept_count(),
+        engine.workspace_config().dim,
+        cfg.tick_hz
+    );
+    println!("  session dir: {}", session_dir.display());
+    println!("  IPC socket:  {}", socket_path.display());
+    println!("  metrics log: {}", session_dir.join("metrics.jsonl").display());
+    println!(
+        "  attach CLI:  noema chat --attach {}",
+        socket_path.display()
+    );
+    println!(
+        "  attach GUI:  cargo run --release --offline -p noema-inspector -- --attach {}",
+        socket_path.display()
+    );
+
+    let daemon = NoemaDaemon::start(engine, cfg, initial_jobs)
+        .map_err(|e| format!("failed starting noema daemon: {e}"))?;
+    let summary = daemon
+        .wait_until_stopped()
+        .map_err(|e| format!("daemon exited with error: {e}"))?;
+    println!(
+        "Daemon stopped cleanly: epoch={} | sleeps={} | studied={} | pending={} | completed={} | rollbacks={} | worst_dom={:?}:{:?} | saved_ckpt={}",
+        summary.final_epoch,
+        summary.sleep_cycles,
+        summary.items_studied_total,
+        summary.pending_jobs,
+        summary.completed_jobs,
+        summary.retention_rollbacks,
+        summary.worst_domain,
+        summary.worst_domain_retention,
+        summary.wrote_final_checkpoint
+    );
+    Ok(())
+}
+
+fn run_daemon_demo(args: &[String]) -> Result<(), String> {
+    let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
+    let starter = args.iter().any(|a| a == "--starter");
+    let root = std::env::temp_dir().join(format!("noema_daemon_demo_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let session_dir = root.join("session");
+    let sock_path = root.join("noema.sock");
+    let corpus_path = root.join("study_24.txt");
+    fs::create_dir_all(&session_dir).map_err(|e| format!("mkdir error: {e}"))?;
+
+    let sample_sentences = [
+        "the traveler walked toward beach",
+        "the boat sailed across ocean",
+        "the bird flew over forest",
+        "she rested near tree",
+        "water flows into river",
+        "sun shines above mountain",
+    ];
+    {
+        let mut f = fs::File::create(&corpus_path).map_err(|e| format!("create corpus: {e}"))?;
+        for i in 0..24 {
+            let base = sample_sentences[i % sample_sentences.len()];
+            writeln!(f, "{base} waypoint_{i}").map_err(|e| format!("write corpus: {e}"))?;
+        }
+    }
+
+    let (device1, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let t_boot = Instant::now();
+    let (engine1, _) = load_engine_for_session(&session_dir, starter, max_concepts, device1)?;
+    save_live_session(&engine1, &session_dir).map_err(|e| format!("seed save error: {e}"))?;
+
+    let study_job = StudyJobSpec {
+        job_id: "demo_study_24".to_string(),
+        kind: StudyJobKind::TextFile {
+            path: corpus_path.clone(),
+            lang: LanguageTag::en(),
+        },
+        max_items: None,
+    };
+
+    // Pass 1: run background study queue + live attached IPC Client 1 + early stop via max_epochs to test cursor resumption.
+    let mut cfg1 = DaemonConfig::for_paths(session_dir.clone(), sock_path.clone());
+    cfg1.tick_hz = 20.0;
+    cfg1.study_block_items = 2;
+    cfg1.sleep_every_study_items = 6;
+    cfg1.sleep_ticks = 12;
+    cfg1.metrics_every_study_items = 4;
+    cfg1.inter_item_yield_ms = 5;
+    cfg1.max_epochs = Some(14);
+    cfg1.exit_when_queue_empty = true;
+
+    let daemon1 = NoemaDaemon::start(engine1, cfg1, vec![study_job.clone()])
+        .map_err(|e| format!("daemon pass 1 start failed: {e}"))?;
+
+    let (client1_epoch, client1_eeg_ok, client1_pt_id) = {
+        let c1 = IpcClient::connect(&sock_path).map_err(|e| format!("IPC connect 1: {e}"))?;
+        let sub1 = c1
+            .subscribe(true, true, true)
+            .map_err(|e| format!("IPC subscribe 1: {e}"))?;
+        let thought = c1
+            .step_and_wait(SensoryInput::Utterance {
+                lang: LanguageTag::en(),
+                text: "the traveler walked toward valdris".to_string(),
+            })
+            .map_err(|e| format!("IPC step 1: {e}"))?;
+        let pt_id = c1
+            .bind_translation(
+                LanguageTag::en(),
+                "forest".to_string(),
+                LanguageTag::pt(),
+                "floresta".to_string(),
+                None,
+            )
+            .map_err(|e| format!("IPC bind 1: {e}"))?;
+        let insp = c1
+            .inspect_word("forest")
+            .map_err(|e| format!("IPC inspect 1: {e}"))?;
+        if insp.is_none() {
+            return Err("IPC inspect_word('forest') returned None".to_string());
+        }
+        let mut saw_eeg = false;
+        let dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl {
+            if sub1.eeg_rx.recv_timeout(Duration::from_millis(50)).is_ok() {
+                saw_eeg = true;
+                break;
+            }
+        }
+        (thought.epoch, saw_eeg, pt_id)
+    };
+    if !client1_eeg_ok {
+        let _ = fs::remove_dir_all(&root);
+        return Err("client 1 did not receive live EegPacket over Unix IPC".to_string());
+    }
+
+    let summary1 = daemon1
+        .wait_until_stopped()
+        .map_err(|e| format!("daemon pass 1 stop error: {e}"))?;
+    if summary1.items_studied_total == 0 || summary1.items_studied_total >= 24 {
+        let _ = fs::remove_dir_all(&root);
+        return Err(format!(
+            "expected partial cursor pause before restart, got items_studied={}",
+            summary1.items_studied_total
+        ));
+    }
+
+    // Pass 2: reload saved WAL + cursors.json + study_queue.json, resume without duplicate items, attach Client 2, verify completion.
+    let (device2, _) = init_strix_halo_gpu()?;
+    let (engine2, resumed2) = load_engine_for_session(&session_dir, starter, max_concepts, device2)?;
+    if !resumed2 {
+        let _ = fs::remove_dir_all(&root);
+        return Err("expected Pass 2 to resume persisted WAL session".to_string());
+    }
+
+    let mut cfg2 = DaemonConfig::for_paths(session_dir.clone(), sock_path.clone());
+    cfg2.tick_hz = 20.0;
+    cfg2.study_block_items = 4;
+    cfg2.sleep_every_study_items = 8;
+    cfg2.sleep_ticks = 12;
+    cfg2.metrics_every_study_items = 4;
+    cfg2.inter_item_yield_ms = 2;
+    cfg2.exit_when_queue_empty = true;
+
+    let daemon2 = NoemaDaemon::start(engine2, cfg2, vec![study_job])
+        .map_err(|e| format!("daemon pass 2 start failed: {e}"))?;
+    let client2_status = {
+        let c2 = IpcClient::connect(&sock_path).map_err(|e| format!("IPC connect 2: {e}"))?;
+        let t_pt = c2
+            .step_and_wait(SensoryInput::Utterance {
+                lang: LanguageTag::pt(),
+                text: "floresta".to_string(),
+            })
+            .map_err(|e| format!("IPC step pt: {e}"))?;
+        let _ckpt_msg = c2
+            .save_checkpoint()
+            .map_err(|e| format!("IPC save_checkpoint: {e}"))?;
+        let st = c2.status().map_err(|e| format!("IPC status 2: {e}"))?;
+        (st, t_pt.telemetry.active_concepts.len())
+    };
+
+    let summary2 = daemon2
+        .wait_until_stopped()
+        .map_err(|e| format!("daemon pass 2 stop error: {e}"))?;
+
+    let metrics_count = fs::read_to_string(session_dir.join("metrics.jsonl"))
+        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0);
+    let _ = fs::remove_dir_all(&root);
+
+    if summary2.items_studied_total != 24 || summary2.completed_jobs != 1 || summary2.pending_jobs != 0 {
+        return Err(format!(
+            "cursor resumption invariant failed: total={} completed={} pending={}",
+            summary2.items_studied_total, summary2.completed_jobs, summary2.pending_jobs
+        ));
+    }
+    if summary2.retention_rollbacks != 0 {
+        return Err(format!(
+            "unexpected retention rollback during clean daemon study: {}",
+            summary2.retention_rollbacks
+        ));
+    }
+
+    println!("\n=== Milestone 16 Background Daemon + Live IPC Summary ===");
+    println!(
+        "Booted & ran 2-phase daemon in {:.2}s | Client1(epoch={}, pt_id={:?}, live_eeg={}) | Client2(status_epoch={}, rss={:.1}MiB, pt_active={})",
+        t_boot.elapsed().as_secs_f64(),
+        client1_epoch,
+        client1_pt_id,
+        client1_eeg_ok,
+        client2_status.0.engine.epoch,
+        client2_status.0.rss_mib,
+        client2_status.1
+    );
+    println!(
+        "Pass 1 checkpointed at items={}/24 (epoch={}, sleeps={}) -> Pass 2 resumed cleanly to items={}/24 (completed={}, pending={}, sleeps={}, rollbacks={}, worst_dom={:?}:{:?}, metrics_samples={})",
+        summary1.items_studied_total,
+        summary1.final_epoch,
+        summary1.sleep_cycles,
+        summary2.items_studied_total,
+        summary2.completed_jobs,
+        summary2.pending_jobs,
+        summary2.sleep_cycles,
+        summary2.retention_rollbacks,
+        summary2.worst_domain,
+        summary2.worst_domain_retention,
+        metrics_count
+    );
+    Ok(())
+}
+
 fn run_chat(args: &[String]) -> Result<(), String> {
     let lang_arg = parse_string_flag(args, "--lang")?.unwrap_or_else(|| "en".to_string());
+    if let Some(socket_arg) = parse_string_flag(args, "--attach")? {
+        return run_chat_attached(Path::new(&socket_arg), &lang_arg);
+    }
     let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
     let starter = args.iter().any(|a| a == "--starter");
     let data_root = default_data_root();
@@ -5600,5 +5946,449 @@ fn run_chat(args: &[String]) -> Result<(), String> {
             save_live_session(&engine, &session_dir).map_err(|e| format!("auto-save failed: {e}"))?;
         println!("Auto-saved session -> {}", paths.memory_path.display());
     }
+    Ok(())
+}
+
+fn run_chat_attached(socket_path: &Path, lang_arg: &str) -> Result<(), String> {
+    let client = IpcClient::connect(socket_path)
+        .map_err(|e| format!("failed attaching to daemon '{}': {e}", socket_path.display()))?;
+    client.ping().map_err(|e| format!("IPC ping failed: {e}"))?;
+    client
+        .set_preferred_lang(LanguageTag::new(lang_arg))
+        .map_err(|e| format!("set_preferred_lang failed: {e}"))?;
+
+    let status = client.status().map_err(|e| format!("status failed: {e}"))?;
+    let dim = status.engine.concept_dim.max(1);
+    let mut cur_lang = LanguageTag::new(lang_arg);
+
+    println!(
+        "Attached to `noema daemon` at {} | session={} | epoch={} | concepts={} | sleep_cycles={} | pending_jobs={} | rss={:.1}MiB | vram={:.2}MiB",
+        socket_path.display(),
+        status.session_dir,
+        status.engine.epoch,
+        status.engine.concepts,
+        status.engine.sleep_cycles,
+        status.pending_jobs,
+        status.rss_mib,
+        status.engine.vram_mib,
+    );
+    print_chat_help();
+    println!();
+
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+
+    loop {
+        print!("noema@{socket}[{lang}]> ", socket = socket_path.file_name().and_then(|s| s.to_str()).unwrap_or("daemon"), lang = cur_lang);
+        let _ = std::io::stdout().flush();
+        let Some(next_line) = lines.next() else {
+            break;
+        };
+        let line = next_line.map_err(|e| format!("stdin read failed: {e}"))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "/quit" || trimmed == "/exit" {
+            break;
+        }
+        if trimmed == "/help" {
+            print_chat_help();
+            continue;
+        }
+        if trimmed == "/shutdown-daemon" {
+            client
+                .shutdown_daemon()
+                .map_err(|e| format!("shutdown request failed: {e}"))?;
+            println!("Requested clean daemon shutdown.");
+            break;
+        }
+        if trimmed == "/save" {
+            match client.save_checkpoint() {
+                Ok(msg) => println!("Saved daemon incremental checkpoint ({msg})."),
+                Err(e) => println!("Save failed: {e}"),
+            }
+            continue;
+        }
+        if trimmed == "/stats" {
+            let st = client.status().map_err(|e| format!("status error: {e}"))?;
+            let e = &st.engine;
+            let ec_summary = if e.emergent_categories.is_empty() {
+                "none".to_string()
+            } else {
+                e.emergent_categories
+                    .iter()
+                    .map(|(n, c)| format!("{n}:{c}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            println!(
+                "epoch={} | lang={} | concepts={} (nameless={}, merged={}, quar={}) | synapses={} (mean_deg={:.2}, max_deg={}) | episodes={} | sleep={} (rb={}, worst_dom={:?}:{:?}) | emergent={} ({}) | dyn_rims={} | step_mean={:.2}ms | rss={:.1}MiB vram={:.2}MiB | study(active={:?}, pending={}, completed={}, total={})",
+                e.epoch,
+                e.preferred_lang,
+                e.concepts,
+                e.nameless,
+                e.merged,
+                e.quarantined,
+                e.synapses,
+                e.mean_degree,
+                e.max_degree,
+                e.episodes,
+                e.sleep_cycles,
+                e.retention_rollbacks,
+                e.worst_domain,
+                e.worst_domain_retention,
+                e.emergent_categories.len(),
+                ec_summary,
+                e.dynamic_specialists,
+                st.loop_stats.mean_step_ms,
+                st.rss_mib,
+                e.vram_mib,
+                st.active_job,
+                st.pending_jobs,
+                st.completed_jobs,
+                st.items_studied_total,
+            );
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/study ") {
+            let mut toks = rest.split_whitespace();
+            let Some(path_str) = toks.next() else {
+                println!("Usage: /study <path/to/file.txt|jsonl> [en|pt]");
+                continue;
+            };
+            let lang = toks.next().map(LanguageTag::new).unwrap_or_else(|| cur_lang.clone());
+            let path = PathBuf::from(path_str);
+            let job_id = format!(
+                "chat_study:{}:{:08x}",
+                lang.as_str(),
+                stable_hash(path.to_string_lossy().as_bytes()) as u32
+            );
+            match client.enqueue_study_job(StudyJobSpec {
+                job_id: job_id.clone(),
+                kind: StudyJobKind::TextFile { path, lang },
+                max_items: None,
+            }) {
+                Ok(qlen) => println!("Enqueued study job '{job_id}' (queue_len={qlen})."),
+                Err(e) => println!("Enqueue error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/inspect ") {
+            let word = rest.trim();
+            if word.is_empty() {
+                println!("Usage: /inspect <word>");
+                continue;
+            }
+            match client.inspect_word(word) {
+                Ok(Some(info)) => {
+                    println!(
+                        "{} ({}) | category={} | pos={} | provisional={} | nameless={}",
+                        info.label, info.concept_id, info.category, info.pos, info.provisional, info.nameless
+                    );
+                    println!(
+                        "  definition: {}",
+                        info.definition.as_deref().unwrap_or("(none)")
+                    );
+                    if !info.relations.is_empty() {
+                        let rels: Vec<String> = info
+                            .relations
+                            .iter()
+                            .map(|(rk, tgt, lbl, w)| format!("{rk} -> {lbl} ({tgt}, w={w:.2})"))
+                            .collect();
+                        println!("  relations:  {}", rels.join("; "));
+                    }
+                    if !info.neighbors.is_empty() {
+                        let nbrs: Vec<String> = info
+                            .neighbors
+                            .iter()
+                            .map(|(nid, lbl, w)| format!("{lbl} ({nid}, w={w:.2})"))
+                            .collect();
+                        println!("  neighbors:  {}", nbrs.join(", "));
+                    }
+                }
+                Ok(None) => println!("No concept found for '{word}'."),
+                Err(e) => println!("Inspect error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/lang ") {
+            let tag = rest.trim();
+            if !tag.is_empty() {
+                let next_lang = LanguageTag::new(tag);
+                client
+                    .set_preferred_lang(next_lang.clone())
+                    .map_err(|e| format!("lang error: {e}"))?;
+                cur_lang = next_lang;
+                println!("Switched active daemon language to '{cur_lang}'.");
+            }
+            continue;
+        }
+        if trimmed == "/sleep" {
+            let t = client
+                .trigger_sleep(12)
+                .map_err(|e| format!("sleep error: {e}"))?;
+            print_telemetry(&t.telemetry);
+            continue;
+        }
+        if trimmed == "/idle" || trimmed.starts_with("/idle ") {
+            let n = trimmed
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1)
+                .max(1);
+            for _ in 0..n {
+                let t = client
+                    .step_and_wait(SensoryInput::Idle)
+                    .map_err(|e| format!("idle step error: {e}"))?;
+                print_telemetry(&t.telemetry);
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/teach ") {
+            let Some((left, right)) = rest.split_once('=') else {
+                println!("Usage: /teach <lang> <foreign_word> = <english_word>");
+                continue;
+            };
+            let mut parts = left.split_whitespace();
+            let Some(tgt_lang) = parts.next() else {
+                println!("Usage: /teach <lang> <foreign_word> = <english_word>");
+                continue;
+            };
+            let target_word = parts.collect::<Vec<_>>().join(" ");
+            let source_word = right.trim();
+            if target_word.is_empty() || source_word.is_empty() {
+                println!("Usage: /teach <lang> <foreign_word> = <english_word>");
+                continue;
+            }
+            match client.bind_translation(
+                LanguageTag::en(),
+                source_word.to_string(),
+                LanguageTag::new(tgt_lang),
+                target_word.clone(),
+                None,
+            ) {
+                Ok(Some(cid)) => println!("Bound ({tgt_lang}) '{target_word}' -> {cid} ('{source_word}')."),
+                Ok(None) => println!("Could not find English concept '{source_word}'."),
+                Err(e) => println!("Bind error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/unify ") {
+            let Some((left, right)) = rest.split_once('=') else {
+                println!("Usage: /unify <C_id> = <word>");
+                continue;
+            };
+            let id_num = left
+                .trim()
+                .trim_start_matches('C')
+                .trim_start_matches('c')
+                .parse::<u32>();
+            let Ok(num) = id_num else {
+                println!("Invalid ConceptId '{}'.", left.trim());
+                continue;
+            };
+            let target_word = right.trim();
+            match client.resolve_concept_ref(target_word) {
+                Ok(Some(wc)) => match client.teach_identity(ConceptId(num), wc) {
+                    Ok(true) => println!("Linked C{num} <-> '{target_word}' ({wc}) for sleep unification (/sleep)."),
+                    Ok(false) => println!("Could not link C{num} to '{target_word}'."),
+                    Err(e) => println!("Teach identity error: {e}"),
+                },
+                Ok(None) => println!("Unknown word '{target_word}'."),
+                Err(e) => println!("Lookup error: {e}"),
+            }
+            continue;
+        }
+        if trimmed == "/good" {
+            match client.record_feedback(None, 1.0) {
+                Ok(true) => println!("Recorded positive policy feedback (+1.0) for next sleep."),
+                Ok(false) => println!("No prior policy context yet."),
+                Err(e) => println!("Feedback error: {e}"),
+            }
+            continue;
+        }
+        if trimmed == "/bad" {
+            match client.record_feedback(None, -1.0) {
+                Ok(true) => println!("Recorded negative policy feedback (-1.0) for next sleep."),
+                Ok(false) => println!("No prior policy context yet."),
+                Err(e) => println!("Feedback error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/prefer ") {
+            let target = match rest.trim().to_ascii_lowercase().as_str() {
+                "ruminate" | "internal_ruminate" => Some(PolicyActionKind::InternalRuminate),
+                "focus" | "focus_association" => Some(PolicyActionKind::FocusAssociation),
+                "store" | "store_episode" => Some(PolicyActionKind::StoreEpisode),
+                "respond" | "emit" | "emit_response" => Some(PolicyActionKind::EmitConceptualResponse),
+                _ => None,
+            };
+            if let Some(kind) = target {
+                match client.record_feedback(Some(kind), 1.0) {
+                    Ok(true) => println!("Recorded preference for '{kind}' (consolidates on /sleep)."),
+                    Ok(false) => println!("Send at least one input before teaching preference."),
+                    Err(e) => println!("Feedback error: {e}"),
+                }
+            } else {
+                println!("Usage: /prefer <ruminate|focus|store|respond>");
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/see-file ") {
+            let mut toks = rest.splitn(2, char::is_whitespace);
+            let Some(path_str) = toks.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                println!("Usage: /see-file <path/to/image.png> [caption]");
+                continue;
+            };
+            let caption = toks
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|c| (cur_lang.clone(), c.to_string()));
+            match VisionFileOrFramePipeline::new().encode_file(Path::new(path_str), dim) {
+                Ok(mut frame) => {
+                    frame.text = caption;
+                    let t = client
+                        .step_and_wait(SensoryInput::PerceptualFrame(frame))
+                        .map_err(|e| format!("see-file error: {e}"))?;
+                    print_telemetry(&t.telemetry);
+                }
+                Err(e) => println!("Image decode error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/hear-file ") {
+            let path_str = rest.trim();
+            if path_str.is_empty() {
+                println!("Usage: /hear-file <path/to/clip.wav>");
+                continue;
+            }
+            match AudioSpectrogramPipeline::new().encode_wav_file(Path::new(path_str), dim) {
+                Ok(frame) => {
+                    let t = client
+                        .step_and_wait(SensoryInput::PerceptualFrame(frame))
+                        .map_err(|e| format!("hear-file error: {e}"))?;
+                    print_telemetry(&t.telemetry);
+                }
+                Err(e) => println!("Audio decode error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/telemetry ") {
+            let arg = rest.trim();
+            let raw = if Path::new(arg).is_file() {
+                SensorRawInput::CsvFile(PathBuf::from(arg))
+            } else {
+                let vals: Result<Vec<f32>, _> = arg
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.parse::<f32>())
+                    .collect();
+                match vals {
+                    Ok(v) if !v.is_empty() => SensorRawInput::Snapshot(v),
+                    _ => {
+                        println!("Invalid numeric list or missing CSV file '{arg}'.");
+                        continue;
+                    }
+                }
+            };
+            match SensorTelemetryPipeline::sensor().encode_frame(raw, dim) {
+                Ok(frame) => {
+                    let t = client
+                        .step_and_wait(SensoryInput::PerceptualFrame(frame))
+                        .map_err(|e| format!("telemetry error: {e}"))?;
+                    print_telemetry(&t.telemetry);
+                }
+                Err(e) => println!("Telemetry encode error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/sense ") {
+            let mut toks = rest.split_whitespace();
+            let Some(kind) = toks.next() else {
+                println!("Usage: /sense <audio|sensor|vision> <f1 f2 ...>");
+                continue;
+            };
+            let vals: Vec<f32> = toks.filter_map(|s| s.parse::<f32>().ok()).collect();
+            if vals.is_empty() {
+                println!("Provide numeric feature values after modality name.");
+                continue;
+            }
+            let frame_res = match kind.to_ascii_lowercase().as_str() {
+                "audio" => AudioInputPipeline::new().encode_frame(vals, dim),
+                "sensor" => SensorInputPipeline::sensor().encode_frame(vals, dim),
+                "motor" => SensorInputPipeline::motor().encode_frame(vals, dim),
+                "vision" => {
+                    let seed = vals.iter().fold(0u64, |acc, v| acc ^ v.to_bits() as u64);
+                    let mut dense = vec![0.0f32; dim];
+                    for (i, dst) in dense.iter_mut().enumerate() {
+                        *dst = vals[i % vals.len()];
+                    }
+                    let basis = deterministic_unit_vec(seed.wrapping_add(13), dim);
+                    let emb = blend_unit_vecs(&[(&dense, 0.65), (&basis, 0.35)], dim);
+                    VisionInputPipeline::new().encode_frame(emb, dim)
+                }
+                other => {
+                    println!("Unsupported modality '{other}'.");
+                    continue;
+                }
+            };
+            match frame_res {
+                Ok(frame) => {
+                    let t = client
+                        .step_and_wait(SensoryInput::PerceptualFrame(frame))
+                        .map_err(|e| format!("sense error: {e}"))?;
+                    print_telemetry(&t.telemetry);
+                }
+                Err(e) => println!("Encode error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/see ") {
+            let mut toks = rest.split_whitespace();
+            let Some(query) = toks.next() else {
+                println!("Usage: /see <concept_name> [caption...]");
+                continue;
+            };
+            let caption = toks.collect::<Vec<_>>().join(" ");
+            let Some(cid) = client.resolve_concept_ref(query).ok().flatten() else {
+                println!("No concept found matching '{query}'.");
+                continue;
+            };
+            let Some(vis) = client.query_visual_prototype(cid).ok().flatten() else {
+                println!("Concept '{query}' ({cid}) has no stored visual prototype.");
+                continue;
+            };
+            let input = if caption.is_empty() {
+                SensoryInput::VisualPrototype {
+                    embedding: vis,
+                    label_hint: None,
+                }
+            } else {
+                SensoryInput::MultimodalEpisode {
+                    lang: cur_lang.clone(),
+                    text: caption,
+                    visual_embedding: vis,
+                }
+            };
+            let t = client
+                .step_and_wait(input)
+                .map_err(|e| format!("see error: {e}"))?;
+            print_telemetry(&t.telemetry);
+            continue;
+        }
+
+        let t = client
+            .step_and_wait(SensoryInput::Utterance {
+                lang: cur_lang.clone(),
+                text: trimmed.to_string(),
+            })
+            .map_err(|e| format!("step failed: {e}"))?;
+        print_telemetry(&t.telemetry);
+    }
+
+    println!("Detached from noema daemon (background service continues running).");
     Ok(())
 }

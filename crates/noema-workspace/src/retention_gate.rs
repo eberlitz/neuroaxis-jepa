@@ -1,11 +1,15 @@
 //! Automated post-sleep retention & stability safety gate with hard rollback protection
 //! for long-running unattended cognitive execution (`M15`).
 
-use noema_core::{ConceptId, LanguageTag, PolicyActionKind, SpecialistKind, l2_distance, l2_norm};
-use noema_memory::AssociativeMemory;
-use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
 use burn::prelude::*;
 use burn::tensor::TensorData;
+use noema_core::{
+    ConceptId, LanguageTag, ModalityId, PolicyActionKind, SpecialistKind, l2_distance, l2_norm,
+};
+use noema_memory::AssociativeMemory;
+use serde::{Deserialize, Serialize};
 
 use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel};
 use crate::neurogenesis::DynamicRimPool;
@@ -15,11 +19,41 @@ use crate::rim::{NUM_SPECIALISTS, RimCueFeatures};
 use crate::specialists::{CausalTemporalSpecialist, SurpriseDetectorSpecialist};
 use crate::world_model::WorldEpisode;
 
-/// Thresholds enforcing concept, JEPA, policy, RIM, and perceptual stability after sleep.
+/// Semantic/modality anchor bucket tracked independently by [`SleepRetentionGate`] so a high-volume
+/// stream in one domain cannot silently erode niche representations while global averages look healthy.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum RetentionDomain {
+    Text,
+    Vision,
+    Audio,
+    Emergent,
+}
+
+impl RetentionDomain {
+    /// Canonical lowercase key stored in `domain_retentions` and telemetry actions.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Vision => "vision",
+            Self::Audio => "audio",
+            Self::Emergent => "emergent",
+        }
+    }
+}
+
+fn default_min_domain_retention() -> f32 {
+    0.75
+}
+
+/// Thresholds enforcing concept, JEPA, policy, RIM, per-domain, and perceptual stability after sleep.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SleepRetentionConfig {
     pub enabled: bool,
     pub min_recall_retention: f32,
+    #[serde(default = "default_min_domain_retention")]
+    pub min_domain_retention: f32,
     pub min_policy_agreement: f32,
     pub min_rim_agreement: f32,
     pub max_jepa_surprise_ratio: f32,
@@ -32,6 +66,7 @@ impl Default for SleepRetentionConfig {
         Self {
             enabled: true,
             min_recall_retention: 0.85,
+            min_domain_retention: 0.75,
             min_policy_agreement: 0.80,
             min_rim_agreement: 0.80,
             max_jepa_surprise_ratio: 1.35,
@@ -52,6 +87,12 @@ pub struct SleepRetentionReport {
     pub jepa_finite: bool,
     pub jepa_surprise_ratio: f32,
     pub max_energy: f32,
+    #[serde(default)]
+    pub domain_retentions: BTreeMap<String, f32>,
+    #[serde(default)]
+    pub worst_domain_retention: f32,
+    #[serde(default)]
+    pub worst_domain: Option<String>,
     pub failure_reason: Option<String>,
 }
 
@@ -66,6 +107,9 @@ impl Default for SleepRetentionReport {
             jepa_finite: true,
             jepa_surprise_ratio: 1.0,
             max_energy: 0.0,
+            domain_retentions: BTreeMap::new(),
+            worst_domain_retention: 1.0,
+            worst_domain: None,
             failure_reason: None,
         }
     }
@@ -74,7 +118,9 @@ impl Default for SleepRetentionReport {
 #[derive(Debug, Clone)]
 struct ConceptAnchorProbe {
     concept_id: ConceptId,
+    domain: RetentionDomain,
     embedding: Vec<f32>,
+    modality_proto: Option<(ModalityId, Vec<f32>)>,
     neighbors: Vec<ConceptId>,
 }
 
@@ -166,27 +212,31 @@ impl SleepRetentionGate {
         let dim = ws_cfg.dim.max(1);
         let en = LanguageTag::en();
 
-        // 1. Collect up to 10 grounded concept anchors.
+        // 1. Collect immutable per-domain concept anchor buckets:
+        //    Text (up to 8), Vision (up to 6), Audio (up to 4), Emergent (up to 4).
         let preferred_words = [
             "beach", "forest", "walk", "ocean", "traveler", "person", "place", "water", "sun",
             "tree",
         ];
-        let mut chosen_ids: Vec<ConceptId> = Vec::new();
+        let mut chosen_text_ids: Vec<ConceptId> = Vec::new();
         for w in preferred_words {
+            if chosen_text_ids.len() >= 8 {
+                break;
+            }
             if let Some(hits) = memory.lookup_lexeme(&en, w) {
                 if let Some(&(cid, _)) = hits.first() {
                     let canon = memory.canonical_id(cid);
-                    if !chosen_ids.contains(&canon) && memory.concept(canon).is_some() {
-                        chosen_ids.push(canon);
+                    if !chosen_text_ids.contains(&canon) && memory.concept(canon).is_some() {
+                        chosen_text_ids.push(canon);
                     }
                 }
             }
         }
         for &cid in memory.concept_order() {
-            if chosen_ids.len() >= 10 {
+            if chosen_text_ids.len() >= 8 {
                 break;
             }
-            if cid.0 == 0 || chosen_ids.contains(&cid) {
+            if cid.0 == 0 || chosen_text_ids.contains(&cid) {
                 continue;
             }
             let Some(node) = memory.concept(cid) else {
@@ -195,11 +245,11 @@ impl SleepRetentionGate {
             if node.provisional || node.nameless {
                 continue;
             }
-            chosen_ids.push(cid);
+            chosen_text_ids.push(cid);
         }
 
         self.concept_anchors.clear();
-        for cid in chosen_ids.into_iter().take(10) {
+        for cid in chosen_text_ids {
             let Some(emb) = memory.concept_embedding(cid) else {
                 continue;
             };
@@ -213,10 +263,15 @@ impl SleepRetentionGate {
                 .collect();
             self.concept_anchors.push(ConceptAnchorProbe {
                 concept_id: cid,
+                domain: RetentionDomain::Text,
                 embedding: emb.to_vec(),
+                modality_proto: None,
                 neighbors,
             });
         }
+        self.populate_domain_anchors(memory, dim, RetentionDomain::Vision, 6);
+        self.populate_domain_anchors(memory, dim, RetentionDomain::Audio, 4);
+        self.populate_domain_anchors(memory, dim, RetentionDomain::Emergent, 4);
 
         // 2. Construct up to 2 compact 4-step JEPA trajectories from anchor embeddings.
         self.jepa_episodes.clear();
@@ -377,6 +432,136 @@ impl SleepRetentionGate {
         Ok(())
     }
 
+    fn domain_anchor_count(&self, domain: RetentionDomain) -> usize {
+        self.concept_anchors
+            .iter()
+            .filter(|a| a.domain == domain)
+            .count()
+    }
+
+    fn has_domain_anchor(&self, domain: RetentionDomain, cid: ConceptId) -> bool {
+        self.concept_anchors
+            .iter()
+            .any(|a| a.domain == domain && a.concept_id == cid)
+    }
+
+    fn populate_domain_anchors(
+        &mut self,
+        memory: &AssociativeMemory,
+        dim: usize,
+        domain: RetentionDomain,
+        target_cap: usize,
+    ) {
+        if dim == 0 || self.domain_anchor_count(domain) >= target_cap {
+            return;
+        }
+        let en = LanguageTag::en();
+        match domain {
+            RetentionDomain::Text => {}
+            RetentionDomain::Vision | RetentionDomain::Audio => {
+                let mod_id = if domain == RetentionDomain::Vision {
+                    ModalityId::vision()
+                } else {
+                    ModalityId::audio()
+                };
+                for &raw_cid in memory.concept_order() {
+                    if self.domain_anchor_count(domain) >= target_cap {
+                        break;
+                    }
+                    let cid = memory.canonical_id(raw_cid);
+                    if cid.0 == 0 || self.has_domain_anchor(domain, cid) {
+                        continue;
+                    }
+                    let Some(node) = memory.concept(cid) else {
+                        continue;
+                    };
+                    if node.provisional || node.nameless {
+                        continue;
+                    }
+                    let Some(emb) = memory.concept_embedding(cid) else {
+                        continue;
+                    };
+                    if emb.len() != dim || l2_norm(emb) <= 1e-4 {
+                        continue;
+                    }
+                    let Some(proto) = memory.modality_prototype(cid, &mod_id) else {
+                        continue;
+                    };
+                    if proto.len() != dim || l2_norm(proto) <= 1e-4 {
+                        continue;
+                    }
+                    let neighbors: Vec<ConceptId> = memory
+                        .top_neighbors(cid, &en, 3)
+                        .into_iter()
+                        .map(|(nid, _, _)| nid)
+                        .collect();
+                    self.concept_anchors.push(ConceptAnchorProbe {
+                        concept_id: cid,
+                        domain,
+                        embedding: emb.to_vec(),
+                        modality_proto: Some((mod_id.clone(), proto.to_vec())),
+                        neighbors,
+                    });
+                }
+            }
+            RetentionDomain::Emergent => {
+                for ec in memory.emergent_categories() {
+                    for &raw_cid in &ec.members {
+                        if self.domain_anchor_count(RetentionDomain::Emergent) >= target_cap {
+                            return;
+                        }
+                        let cid = memory.canonical_id(raw_cid);
+                        if cid.0 == 0 || self.has_domain_anchor(RetentionDomain::Emergent, cid) {
+                            continue;
+                        }
+                        let Some(node) = memory.concept(cid) else {
+                            continue;
+                        };
+                        if node.provisional || node.nameless {
+                            continue;
+                        }
+                        let Some(emb) = memory.concept_embedding(cid) else {
+                            continue;
+                        };
+                        if emb.len() != dim || l2_norm(emb) <= 1e-4 {
+                            continue;
+                        }
+                        let neighbors: Vec<ConceptId> = memory
+                            .top_neighbors(cid, &en, 3)
+                            .into_iter()
+                            .map(|(nid, _, _)| nid)
+                            .collect();
+                        self.concept_anchors.push(ConceptAnchorProbe {
+                            concept_id: cid,
+                            domain: RetentionDomain::Emergent,
+                            embedding: emb.to_vec(),
+                            modality_proto: None,
+                            neighbors,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Top-ups under-populated non-text domain buckets (`Vision`, `Audio`, `Emergent`) if new
+    /// grounded concepts in those domains have been acquired since initialization, while leaving
+    /// all previously frozen anchors strictly immutable.
+    pub fn refresh_domain_anchors(&mut self, memory: &AssociativeMemory, dim: usize) {
+        if !self.initialized || !self.config.enabled || dim == 0 {
+            return;
+        }
+        for domain in [
+            RetentionDomain::Vision,
+            RetentionDomain::Audio,
+            RetentionDomain::Emergent,
+        ] {
+            if self.domain_anchor_count(domain) < 4 {
+                self.populate_domain_anchors(memory, dim, domain, 4);
+            }
+        }
+    }
+
     /// Runs the full post-sleep safety retention gate and returns a [`SleepRetentionReport`].
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate(
@@ -393,14 +578,16 @@ impl SleepRetentionGate {
             return Ok(SleepRetentionReport::default());
         }
 
-        // 1. Concept & Hebbian neighborhood retention.
+        // 1. Concept, per-domain/per-modality prototype, & Hebbian neighborhood retention.
         let en = LanguageTag::en();
+        let mut domain_counts: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
         let recall_retention = if self.concept_anchors.is_empty() {
             1.0
         } else {
             let mut kept = 0usize;
             for probe in &self.concept_anchors {
                 let canon = memory.canonical_id(probe.concept_id);
+                let exists = memory.concept(canon).is_some();
                 let emb_ok = memory
                     .concept_embedding(canon)
                     .map(|e| {
@@ -408,6 +595,16 @@ impl SleepRetentionGate {
                             && noema_core::cosine_similarity(e, &probe.embedding) >= 0.65
                     })
                     .unwrap_or(false);
+                let proto_ok = match &probe.modality_proto {
+                    Some((mod_id, ref_proto)) => memory
+                        .modality_prototype(canon, mod_id)
+                        .map(|p| {
+                            p.len() == ref_proto.len()
+                                && noema_core::cosine_similarity(p, ref_proto) >= 0.65
+                        })
+                        .unwrap_or(false),
+                    None => true,
+                };
                 let nbrs_ok = if probe.neighbors.is_empty() {
                     true
                 } else {
@@ -421,12 +618,35 @@ impl SleepRetentionGate {
                         .iter()
                         .any(|nid| cur.contains(&memory.canonical_id(*nid)))
                 };
-                if memory.concept(canon).is_some() && (emb_ok || nbrs_ok) {
+                let anchor_ok = if probe.modality_proto.is_some() {
+                    exists && proto_ok && (emb_ok || nbrs_ok)
+                } else {
+                    exists && (emb_ok || nbrs_ok)
+                };
+                let entry = domain_counts.entry(probe.domain.as_str()).or_insert((0, 0));
+                entry.1 = entry.1.saturating_add(1);
+                if anchor_ok {
                     kept += 1;
+                    entry.0 = entry.0.saturating_add(1);
                 }
             }
             (kept as f32) / (self.concept_anchors.len() as f32)
         };
+
+        let mut domain_retentions = BTreeMap::new();
+        let mut worst_domain_retention = 1.0f32;
+        let mut worst_domain: Option<String> = None;
+        for (dom, (kept, total)) in domain_counts {
+            if total == 0 {
+                continue;
+            }
+            let ratio = (kept as f32) / (total as f32);
+            if worst_domain.is_none() || ratio < worst_domain_retention {
+                worst_domain_retention = ratio;
+                worst_domain = Some(dom.to_string());
+            }
+            domain_retentions.insert(dom.to_string(), ratio);
+        }
 
         // 2. JEPA stability & energy bounds.
         let (jepa_finite, cur_surp, max_energy) =
@@ -501,6 +721,14 @@ impl SleepRetentionGate {
                 recall_retention, self.config.min_recall_retention
             ));
         }
+        if let Some(ref dom) = worst_domain {
+            if worst_domain_retention < self.config.min_domain_retention {
+                reasons.push(format!(
+                    "domain '{dom}' retention {:.2} < {:.2}",
+                    worst_domain_retention, self.config.min_domain_retention
+                ));
+            }
+        }
         if !jepa_finite {
             reasons.push("non-finite JEPA state".to_string());
         } else if jepa_surprise_ratio > self.config.max_jepa_surprise_ratio {
@@ -548,6 +776,9 @@ impl SleepRetentionGate {
             jepa_finite,
             jepa_surprise_ratio,
             max_energy,
+            domain_retentions,
+            worst_domain_retention,
+            worst_domain,
             failure_reason,
         })
     }
@@ -709,4 +940,160 @@ fn eval_rim_single(
         .map(|(i, _)| i)
         .unwrap_or(0);
     Ok(SpecialistKind::from_index(best_idx).unwrap_or(SpecialistKind::SyntacticRelational))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{WorkspaceConfig, WorkspaceModel};
+    use crate::neurogenesis::NeurogenesisConfig;
+    use crate::policy::PolicyConfig;
+    use crate::rim::{RimConfig, RimSpecialistBank};
+    use noema_core::deterministic_unit_vec;
+    use noema_memory::seed_english_lexicon;
+
+    #[test]
+    fn per_domain_retention_catches_single_domain_erosion_when_global_recall_passes() {
+        let device = Device::flex();
+        device.seed(11);
+        let ws_cfg = WorkspaceConfig::default();
+        let dim = ws_cfg.dim;
+        let en = LanguageTag::en();
+
+        let mut mem = seed_english_lexicon(dim);
+        // Ensure at least 6 grounded concepts carry visual prototypes (`8 Text + 6 Vision = 14 anchors`),
+        // so eroding 2 of 6 Vision prototypes leaves global recall at `12/14 = 85.7% >= 85%`,
+        // while the Vision bucket drops to `4/6 = 66.7% < 75%`.
+        for (i, w) in ["beach", "forest", "ocean", "tree", "water", "sun", "person", "place"]
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(cid) = mem
+                .lookup_lexeme(&en, w)
+                .and_then(|v| v.first().map(|(c, _)| *c))
+            {
+                if mem.visual_prototype(cid).is_none() {
+                    mem.set_modality_prototype(
+                        cid,
+                        ModalityId::vision(),
+                        deterministic_unit_vec(9000 + i as u64, dim),
+                    )
+                    .expect("set vis proto");
+                }
+            }
+        }
+
+        let model = WorkspaceModel::new(&ws_cfg, &device);
+        let policy = ActiveInferencePolicy::new(&PolicyConfig::for_dim(dim), &device);
+        let rim_pool = DynamicRimPool::new(
+            RimSpecialistBank::new(&RimConfig::for_dim(dim), &device),
+            NeurogenesisConfig::default(),
+        );
+        let adapters = PerceptualAdapterBank::new();
+
+        let mut gate = SleepRetentionGate::new(SleepRetentionConfig::default());
+        gate.ensure_initialized(&model, &policy, &rim_pool, &mem, &ws_cfg, &device)
+            .expect("init retention gate");
+
+        let clean = gate
+            .evaluate(&model, &policy, &rim_pool, &adapters, &mem, &ws_cfg, &device)
+            .expect("clean eval");
+        assert!(clean.passed);
+        assert_eq!(clean.domain_retentions.get("text").copied(), Some(1.0));
+        assert_eq!(clean.domain_retentions.get("vision").copied(), Some(1.0));
+
+        // Corrupt 2 of the 6 Vision prototypes (`-orig` -> cos = -1.0).
+        let vis_probes: Vec<(ConceptId, Vec<f32>)> = gate
+            .concept_anchors
+            .iter()
+            .filter(|a| a.domain == RetentionDomain::Vision)
+            .filter_map(|a| {
+                a.modality_proto
+                    .as_ref()
+                    .map(|(_, p)| (a.concept_id, p.clone()))
+            })
+            .collect();
+        assert_eq!(vis_probes.len(), 6, "expected 6 frozen vision anchors");
+        for (cid, orig) in vis_probes.iter().take(2) {
+            let corrupted: Vec<f32> = orig.iter().map(|v| -v).collect();
+            mem.set_modality_prototype(*cid, ModalityId::vision(), corrupted)
+                .expect("corrupt vis proto");
+        }
+
+        let eroded = gate
+            .evaluate(&model, &policy, &rim_pool, &adapters, &mem, &ws_cfg, &device)
+            .expect("eroded eval");
+        assert!(
+            eroded.recall_retention >= 0.85,
+            "expected global recall >= 0.85, got {}",
+            eroded.recall_retention
+        );
+        assert!(!eroded.passed, "expected per-domain floor to catch vision erosion");
+        assert_eq!(eroded.worst_domain.as_deref(), Some("vision"));
+        assert!((eroded.worst_domain_retention - (4.0 / 6.0)).abs() < 1e-4);
+        assert!(
+            eroded
+                .failure_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("vision"),
+            "expected failure reason to name 'vision': {:?}",
+            eroded.failure_reason
+        );
+    }
+
+    #[test]
+    fn lazy_audio_and_emergent_buckets_populate_on_refresh_and_stay_immutable() {
+        let device = Device::flex();
+        device.seed(19);
+        let ws_cfg = WorkspaceConfig::default();
+        let dim = ws_cfg.dim;
+        let en = LanguageTag::en();
+
+        let mut mem = seed_english_lexicon(dim);
+        let model = WorkspaceModel::new(&ws_cfg, &device);
+        let policy = ActiveInferencePolicy::new(&PolicyConfig::for_dim(dim), &device);
+        let rim_pool = DynamicRimPool::new(
+            RimSpecialistBank::new(&RimConfig::for_dim(dim), &device),
+            NeurogenesisConfig::default(),
+        );
+        let adapters = PerceptualAdapterBank::new();
+
+        let mut gate = SleepRetentionGate::new(SleepRetentionConfig::default());
+        gate.ensure_initialized(&model, &policy, &rim_pool, &mem, &ws_cfg, &device)
+            .expect("init retention gate");
+        assert_eq!(gate.domain_anchor_count(RetentionDomain::Audio), 0);
+        assert_eq!(gate.domain_anchor_count(RetentionDomain::Emergent), 0);
+
+        let ocean_cid = mem
+            .lookup_lexeme(&en, "ocean")
+            .expect("ocean")[0]
+            .0;
+        let aud_proto = deterministic_unit_vec(7777, dim);
+        mem.set_modality_prototype(ocean_cid, ModalityId::audio(), aud_proto.clone())
+            .expect("set ocean audio");
+
+        gate.refresh_domain_anchors(&mem, dim);
+        assert_eq!(gate.domain_anchor_count(RetentionDomain::Audio), 1);
+
+        // Overwrite prototype in memory; existing frozen anchor must retain original reference `aud_proto`.
+        let flipped: Vec<f32> = aud_proto.iter().map(|v| -v).collect();
+        mem.set_modality_prototype(ocean_cid, ModalityId::audio(), flipped)
+            .expect("flip ocean audio");
+        gate.refresh_domain_anchors(&mem, dim);
+        let aud_probe = gate
+            .concept_anchors
+            .iter()
+            .find(|a| a.domain == RetentionDomain::Audio)
+            .expect("audio probe present");
+        let saved_ref = &aud_probe.modality_proto.as_ref().expect("proto ref").1;
+        assert!(noema_core::cosine_similarity(saved_ref, &aud_proto) > 0.99);
+
+        let rep = gate
+            .evaluate(&model, &policy, &rim_pool, &adapters, &mem, &ws_cfg, &device)
+            .expect("eval flipped audio");
+        assert!(!rep.passed);
+        assert_eq!(rep.worst_domain.as_deref(), Some("audio"));
+        assert!((rep.worst_domain_retention - 0.0).abs() < 1e-4);
+    }
 }

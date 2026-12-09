@@ -2,12 +2,14 @@
 //! competitive RIM specialists, and VRAM associative index.
 
 pub mod curriculum_pt;
+pub mod daemon;
 pub mod embodied;
 pub mod engine;
 pub mod frame_learner;
 pub mod generator;
 pub mod hardware_bridge;
 pub mod input_pipeline;
+pub mod ipc;
 pub mod model;
 pub mod neurogenesis;
 pub mod output_pipeline;
@@ -77,7 +79,14 @@ pub use policy::{
     evaluate_active_inference_policy, ranked_policy_probs, train_active_inference_policy,
 };
 pub use qa::{MemoryQaResult, MemoryQueryKind, parse_memory_query, try_answer_memory_query};
-pub use retention_gate::{SleepRetentionConfig, SleepRetentionGate, SleepRetentionReport};
+pub use daemon::{
+    DaemonConfig, DaemonMetricSample, DaemonStatus, DaemonStopSummary, NoemaDaemon, StudyJobKind,
+    StudyJobSpec, StudyQueueState,
+};
+pub use ipc::{IpcClient, IpcEvent, IpcRequest, IpcResponse, IpcServer, IpcSubscription};
+pub use retention_gate::{
+    RetentionDomain, SleepRetentionConfig, SleepRetentionGate, SleepRetentionReport,
+};
 pub use speech_decoder::{
     DecodedSpeechPlan, DiscourseIntent, HostSpeechDecoderCache, NUM_CLAUSE_SLOTS,
     NUM_DISCOURSE_INTENTS, NUM_STYLE_VARIANTS, SPEECH_CUE_DIM, SpeechCueFeatures,
@@ -85,7 +94,10 @@ pub use speech_decoder::{
     SpeechTrainConfig, build_speech_training_dataset, compose_curiosity_question,
     decode_thought_to_speech, evaluate_speech_decoder, extract_speech_cues, train_speech_decoder,
 };
-pub use runtime::{CognitiveRuntime, RuntimeCommand, RuntimeConfig, RuntimeHandle, RuntimeLoopStats};
+pub use runtime::{
+    CognitiveRuntime, ConceptInspection, RuntimeCommand, RuntimeConfig, RuntimeEngineSnapshot,
+    RuntimeHandle, RuntimeLoopStats,
+};
 pub use rim::{
     NUM_SPECIALISTS, RIM_CUE_DIM, RimConfig, RimCueFeatures, RimEpochReport, RimSpecialistBank,
     RimStepOutput, RimTrainConfig, RimTrainingEpisode, build_rim_training_episodes,

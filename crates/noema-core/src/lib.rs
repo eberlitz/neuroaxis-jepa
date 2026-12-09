@@ -466,6 +466,10 @@ pub enum CognitiveAction {
         rim_agreement: f32,
         jepa_finite: bool,
         reason: Option<String>,
+        #[serde(default = "default_one_f32")]
+        worst_domain_retention: f32,
+        #[serde(default)]
+        worst_domain: Option<String>,
     },
     /// Emit a conceptual response grounded in active workspace concepts.
     EmitConceptualResponse {
@@ -1017,6 +1021,10 @@ pub fn blend_unit_vecs(weighted: &[(&[f32], f32)], dim: usize) -> Vec<f32> {
     l2_normalize(&acc)
 }
 
+fn default_one_f32() -> f32 {
+    1.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1114,6 +1122,8 @@ mod tests {
             rim_agreement: 0.90,
             jepa_finite: true,
             reason: Some("synthetic drift check".to_string()),
+            worst_domain_retention: 0.50,
+            worst_domain: Some("vision".to_string()),
         };
         let enc_r = serde_json::to_string(&r).expect("serialize SleepRetentionCheck");
         let dec_r: CognitiveAction =
