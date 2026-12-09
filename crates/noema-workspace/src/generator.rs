@@ -86,6 +86,59 @@ pub fn generate_conceptual_response(
     let active_ids: Vec<ConceptId> = active.iter().map(|(id, _, _)| *id).collect();
     let is_pt = lang.as_str() == "pt";
 
+    // -1. Verbalize dynamic RIM specialist neurogenesis & homeostatic pruning during sleep.
+    if let Some(CognitiveAction::SpawnSpecialist {
+        specialist_id,
+        name,
+        cluster_size,
+        ..
+    }) = epoch_actions
+        .iter()
+        .find(|a| matches!(a, CognitiveAction::SpawnSpecialist { .. }))
+    {
+        if is_pt {
+            return format!(
+                "sono criou novo especialista neural {} ('{}', {} experiências).",
+                specialist_id,
+                clean_label(name),
+                cluster_size
+            );
+        } else {
+            return format!(
+                "sleep spawned new specialist {} ('{}', {} episodes).",
+                specialist_id,
+                clean_label(name),
+                cluster_size
+            );
+        }
+    }
+
+    if let Some(CognitiveAction::PruneSpecialist {
+        specialist_id,
+        name,
+        reason,
+        ..
+    }) = epoch_actions
+        .iter()
+        .find(|a| matches!(a, CognitiveAction::PruneSpecialist { .. }))
+    {
+        if is_pt {
+            return format!(
+                "sono podou especialista {} ('{}', {}).",
+                specialist_id,
+                clean_label(name),
+                reason
+            );
+        } else {
+            return format!(
+                "sleep pruned specialist {} ('{}', {}).",
+                specialist_id,
+                clean_label(name),
+                reason
+            );
+        }
+    }
+
     // 0. Verbalize emergent categories materialized during offline sleep.
     if let Some(CognitiveAction::MaterializeCategory {
         name,

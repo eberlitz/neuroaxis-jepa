@@ -5,14 +5,15 @@ use std::collections::HashMap;
 use burn::prelude::*;
 use burn::tensor::TensorData;
 use noema_core::{
-    CognitiveAction, ConceptId, EpochTelemetry, LanguageTag, PolicyActionKind, SensoryInput,
-    SpecialistKind, blend_unit_vecs, l2_distance, l2_norm, l2_normalize,
+    CognitiveAction, ConceptId, EpochTelemetry, LanguageTag, PartOfSpeech, PolicyActionKind,
+    SensoryInput, SpecialistKind, blend_unit_vecs, l2_distance, l2_norm, l2_normalize,
 };
 use noema_memory::{AssociativeMemory, SleepConfig};
 
 use crate::frame_learner::SyntacticFrameLearner;
 use crate::generator::generate_conceptual_response;
 use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel, l2_normalize_rows};
+use crate::neurogenesis::{DynamicRimPool, DynamicSpecialistSummary, NeurogenesisConfig};
 use crate::policy::{
     ActiveInferencePolicy, NUM_POLICY_ACTIONS, POLICY_CUE_DIM, PolicyConfig, PolicyCueFeatures,
     ranked_policy_probs,
@@ -25,10 +26,11 @@ use crate::specialists::{
 use crate::vram_memory::VramMemoryIndex;
 
 /// Continuous epoch-driven cognitive engine pairing a `burn` Global Workspace
-/// with competitive RIM specialists and a live Hebbian + Modern Hopfield memory in VRAM.
+/// with competitive RIM specialists (base + sleep-spawned dynamic pool) and a live Hebbian
+/// + Modern Hopfield memory in VRAM.
 pub struct CognitiveEngine {
     model: WorkspaceModel,
-    rim_bank: RimSpecialistBank,
+    rim_pool: DynamicRimPool,
     rim_states: Tensor<2>,
     rim_activation_counts: [u64; NUM_SPECIALISTS],
     policy: ActiveInferencePolicy,
@@ -63,6 +65,7 @@ impl CognitiveEngine {
         let infer_device = device.without_autodiff();
         let valid_model = model.valid().to_device(&infer_device);
         let rim_bank = RimSpecialistBank::new(&RimConfig::for_dim(config.dim), &infer_device);
+        let rim_pool = DynamicRimPool::new(rim_bank, NeurogenesisConfig::default());
         let rim_states = Tensor::<2>::zeros([NUM_SPECIALISTS, config.dim], &infer_device);
         let policy = ActiveInferencePolicy::new(&PolicyConfig::for_dim(config.dim), &infer_device);
         let slots = Tensor::<2>::zeros([config.num_slots, config.dim], &infer_device);
@@ -72,7 +75,7 @@ impl CognitiveEngine {
 
         Self {
             model: valid_model,
-            rim_bank,
+            rim_pool,
             rim_states,
             rim_activation_counts: [0; NUM_SPECIALISTS],
             policy,
@@ -96,10 +99,51 @@ impl CognitiveEngine {
         }
     }
 
-    /// Replaces the default RIM specialist bank (converting weights to inference mode).
+    /// Replaces the default base RIM specialist bank (converting weights to inference mode).
     pub fn with_rim_bank(mut self, rim_bank: RimSpecialistBank) -> Self {
-        self.rim_bank = rim_bank.valid().to_device(&self.device);
+        self.rim_pool
+            .set_base(rim_bank.valid().to_device(&self.device));
+        self.sync_rim_states_shape();
         self
+    }
+
+    /// Overrides the sleep neurogenesis and pruning configuration.
+    pub fn with_neurogenesis_config(mut self, cfg: NeurogenesisConfig) -> Self {
+        self.rim_pool.set_config(cfg);
+        self
+    }
+
+    /// Ensures `rim_states` row count matches `self.rim_pool.total_specialists()`.
+    pub fn sync_rim_states_shape(&mut self) {
+        let target_rows = self.rim_pool.total_specialists();
+        let cur_rows = self.rim_states.dims()[0];
+        let dim = self.config.dim;
+        if cur_rows < target_rows {
+            let extra = Tensor::<2>::zeros([target_rows - cur_rows, dim], &self.device);
+            self.rim_states = Tensor::cat(vec![self.rim_states.clone(), extra], 0);
+        } else if cur_rows > target_rows && target_rows > 0 {
+            self.rim_states = self.rim_states.clone().slice([0..target_rows, 0..dim]);
+        }
+    }
+
+    /// Immutable access to the dynamic RIM pool (base 4 + spawned specialists).
+    pub fn rim_pool(&self) -> &DynamicRimPool {
+        &self.rim_pool
+    }
+
+    /// Mutable access to the dynamic RIM pool.
+    pub fn rim_pool_mut(&mut self) -> &mut DynamicRimPool {
+        &mut self.rim_pool
+    }
+
+    /// Count of currently active dynamically spawned RIM specialists.
+    pub fn dynamic_specialist_count(&self) -> usize {
+        self.rim_pool.dynamic_count()
+    }
+
+    /// Summaries of all active dynamically spawned RIM specialists.
+    pub fn dynamic_specialist_summaries(&self) -> Vec<DynamicSpecialistSummary> {
+        self.rim_pool.summaries()
     }
 
     /// Replaces the default Active Inference policy head (converting weights to inference mode).
@@ -482,6 +526,15 @@ impl CognitiveEngine {
                     member_count,
                 });
             }
+
+            let neuro_actions = self.rim_pool.sleep_neurogenesis_and_pruning(
+                &self.memory,
+                &mut self.rim_states,
+                next_cycle,
+                self.epoch,
+                &self.device,
+            )?;
+            actions.extend(neuro_actions);
         }
 
         // 6. Competitive RIM bank + burn Global Workspace on device with ONE packed upload and ONE readback.
@@ -534,7 +587,7 @@ impl CognitiveEngine {
             packed.slice([6..7, 0..dim]),
         ];
 
-        let (next_rim_states, workspace_write, sparse_weights) = self.rim_bank.forward_step_single(
+        let (next_rim_states, workspace_write, sparse_weights) = self.rim_pool.forward_step_single(
             self.rim_states.clone(),
             sensory_t.clone(),
             memory_t.clone(),
@@ -601,12 +654,13 @@ impl CognitiveEngine {
 
         let slots_count = self.config.num_slots.max(1);
         let slots_len = slots_count * dim;
+        let total_rims = self.rim_pool.total_specialists();
         let combined = Tensor::cat(
             vec![
                 next_slots.clone().reshape([slots_len]),
                 next_pred.reshape([dim]),
                 next_context.reshape([dim]),
-                sparse_weights.reshape([NUM_SPECIALISTS]),
+                sparse_weights.reshape([total_rims]),
                 policy_probs_t.reshape([NUM_POLICY_ACTIONS]),
                 free_energy_t.reshape([1]),
             ],
@@ -646,21 +700,44 @@ impl CognitiveEngine {
             .unwrap_or_else(|| vec![0.0; dim]);
 
         let mut active_specialists = Vec::new();
+        let mut active_dynamic_specialists = Vec::new();
+        let mut all_winner_weights = Vec::new();
         let w_start = slots_len + dim * 2;
-        if let Some(w_slice) = combined_vals.get(w_start..w_start + NUM_SPECIALISTS) {
+        if let Some(w_slice) = combined_vals.get(w_start..w_start + total_rims) {
             for (idx, &w) in w_slice.iter().enumerate() {
                 if w > 1e-4 {
-                    if let Some(kind) = SpecialistKind::from_index(idx) {
-                        self.rim_activation_counts[idx] =
-                            self.rim_activation_counts[idx].saturating_add(1);
-                        active_specialists.push((kind, w));
+                    all_winner_weights.push(w);
+                    if idx < NUM_SPECIALISTS {
+                        if let Some(kind) = SpecialistKind::from_index(idx) {
+                            self.rim_activation_counts[idx] =
+                                self.rim_activation_counts[idx].saturating_add(1);
+                            active_specialists.push((kind, w));
+                        }
+                    } else {
+                        let dyn_idx = idx - NUM_SPECIALISTS;
+                        if let Some((spec_id, spec_name)) = self
+                            .rim_pool
+                            .dynamic_meta(dyn_idx)
+                            .map(|(id, name)| (id, name.to_string()))
+                        {
+                            self.rim_pool.record_dynamic_activation(dyn_idx);
+                            active_dynamic_specialists.push((spec_id, spec_name, w));
+                        }
                     }
                 }
             }
         }
         active_specialists.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        active_dynamic_specialists.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        all_winner_weights.sort_by(|a, b| b.total_cmp(a));
+        let top_winner_weight = all_winner_weights.first().copied().unwrap_or(0.5);
+        let winner_margin = if all_winner_weights.len() >= 2 {
+            all_winner_weights[0] - all_winner_weights[1]
+        } else {
+            top_winner_weight
+        };
 
-        let p_start = w_start + NUM_SPECIALISTS;
+        let p_start = w_start + total_rims;
         let policy_probs = combined_vals
             .get(p_start..p_start + NUM_POLICY_ACTIONS)
             .map(ranked_policy_probs)
@@ -670,6 +747,61 @@ impl CognitiveEngine {
             .copied()
             .filter(|v| v.is_finite())
             .unwrap_or(0.0);
+
+        if !is_idle && l2_norm(&sensory_vec) > 1e-4 {
+            let direct_top_strength = direct_active
+                .iter()
+                .map(|(_, s)| *s)
+                .fold(0.0f32, f32::max)
+                .clamp(0.0, 1.0);
+            let has_provisional_or_emergent = direct_active.iter().any(|&(cid, _)| {
+                self.memory
+                    .concept(cid)
+                    .map(|c| c.provisional || c.emergent_category.is_some())
+                    .unwrap_or(false)
+            });
+            let mut label_hint = direct_active.iter().find_map(|&(cid, _)| {
+                let is_closed = self
+                    .memory
+                    .concept(cid)
+                    .map(|c| {
+                        matches!(
+                            c.canonical_pos,
+                            PartOfSpeech::Determiner
+                                | PartOfSpeech::Pronoun
+                                | PartOfSpeech::Conjunction
+                        )
+                    })
+                    .unwrap_or(false);
+                if is_closed {
+                    None
+                } else {
+                    Some(self.memory.label_for(cid, &self.preferred_lang))
+                }
+            });
+            if label_hint.is_none() {
+                if let SensoryInput::VisualPrototype {
+                    label_hint: Some((_, w)),
+                    ..
+                } = &input
+                {
+                    label_hint = Some(w.clone());
+                }
+            }
+            self.rim_pool.observe_awake_step(
+                &sensory_vec,
+                &memory_vec,
+                &self.cached_context_state,
+                cues,
+                prediction_surprise,
+                top_winner_weight,
+                winner_margin,
+                direct_top_strength,
+                has_provisional_or_emergent,
+                label_hint,
+                self.epoch,
+            );
+        }
 
         self.slots = next_slots;
         self.rim_states = next_rim_states;
@@ -727,9 +859,14 @@ impl CognitiveEngine {
             });
         }
 
-        let materialized_now = actions
-            .iter()
-            .any(|a| matches!(a, CognitiveAction::MaterializeCategory { .. }));
+        let materialized_now = actions.iter().any(|a| {
+            matches!(
+                a,
+                CognitiveAction::MaterializeCategory { .. }
+                    | CognitiveAction::SpawnSpecialist { .. }
+                    | CognitiveAction::PruneSpecialist { .. }
+            )
+        });
         if (!active_concepts.is_empty()
             && (top_policy == PolicyActionKind::EmitConceptualResponse
                 || (!is_idle && prob_of(PolicyActionKind::EmitConceptualResponse) >= 0.22)))
@@ -759,6 +896,7 @@ impl CognitiveEngine {
             slot_energies,
             prediction_surprise,
             active_specialists,
+            active_dynamic_specialists,
             policy_probs,
             free_energy,
             actions,
@@ -1490,5 +1628,276 @@ mod tests {
         assert_eq!(reloaded_mem.emergent_categories()[0].name, "direction");
         assert!(!reloaded_mem.relations().is_empty());
         assert_eq!(reloaded_fl.num_classes(), 5);
+    }
+
+    #[test]
+    fn sleep_neurogenesis_spawns_specialist_capturing_novel_domain_without_degrading_baseline() {
+        let device = Device::flex();
+        device.seed(42);
+        let config = WorkspaceConfig::default();
+        let mem = seed_english_lexicon(config.dim);
+        let en = LanguageTag::en();
+
+        // Build orthogonal baseline-trained RimSpecialistBank for clean pre-sleep routing.
+        let rim_cfg = RimConfig::for_dim(config.dim);
+        let rim_eps = crate::rim::build_rim_training_episodes(&mem, None, 16, 10, 77);
+        let (trained_rim, _) = crate::rim::train_rim_specialists(
+            crate::rim::RimSpecialistBank::new(&rim_cfg, &device),
+            &rim_eps,
+            &rim_eps[..8],
+            &crate::rim::RimTrainConfig {
+                epochs: 4,
+                batch_size: 8,
+                ..Default::default()
+            },
+            &device,
+            |_| {},
+        )
+        .expect("rim warmup succeeds");
+
+        let model = WorkspaceModel::new(&config, &device);
+        let mut engine = CognitiveEngine::new(model, mem, config.clone(), device)
+            .with_rim_bank(trained_rim);
+
+        let base_t = engine
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "the traveler walked to the beach".to_string(),
+            })
+            .expect("baseline step succeeds");
+        assert!(
+            base_t
+                .active_specialists
+                .iter()
+                .any(|(k, _)| *k == SpecialistKind::SyntacticRelational)
+        );
+
+        let domain_anchor = noema_core::deterministic_unit_vec(
+            noema_core::stable_hash(b"m8_novel_radar_domain"),
+            config.dim,
+        );
+        let make_vec = |seed: usize| -> Vec<f32> {
+            let jitter = noema_core::deterministic_unit_vec(
+                noema_core::stable_hash(format!("m8_jitter_{seed}").as_bytes()),
+                config.dim,
+            );
+            blend_unit_vecs(&[(&domain_anchor, 0.90), (&jitter, 0.25)], config.dim)
+        };
+
+        for i in 0..6 {
+            engine
+                .step(SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: if i % 2 == 0 {
+                        "the traveler walked to the beach".to_string()
+                    } else {
+                        "she saw ocean and wave".to_string()
+                    },
+                })
+                .expect("familiar context step succeeds");
+            engine
+                .step(SensoryInput::VisualPrototype {
+                    embedding: make_vec(i),
+                    label_hint: Some((en.clone(), "radar_echo".to_string())),
+                })
+                .expect("novel stimulus step succeeds");
+        }
+        assert!(engine.rim_pool().novelty_buffer_len() >= 5);
+
+        let mut spawned_id = None;
+        for _ in 0..12 {
+            let t = engine.step(SensoryInput::Idle).expect("sleep tick succeeds");
+            for act in &t.actions {
+                if let CognitiveAction::SpawnSpecialist {
+                    specialist_id,
+                    name,
+                    cluster_size,
+                    ..
+                } = act
+                {
+                    assert_eq!(name, "radar_echo");
+                    assert!(*cluster_size >= 5);
+                    spawned_id = Some(*specialist_id);
+                }
+            }
+        }
+        let spec_id = spawned_id.expect("expected sleep to spawn dynamic specialist");
+        assert_eq!(engine.dynamic_specialist_count(), 1);
+
+        // Held-out probe from novel cluster must trigger spawned dynamic specialist in Top-2.
+        let probe_t = engine
+            .step(SensoryInput::VisualPrototype {
+                embedding: make_vec(201),
+                label_hint: None,
+            })
+            .expect("held-out novel probe succeeds");
+        assert!(
+            probe_t
+                .active_dynamic_specialists
+                .iter()
+                .any(|(sid, _, _)| *sid == spec_id),
+            "expected spawned specialist {spec_id} in Top-2 on held-out probe, got {:?}",
+            probe_t.active_dynamic_specialists
+        );
+
+        // Familiar baseline utterance must keep SyntacticRelational without hijacking by spawned cell.
+        let base_after = engine
+            .step(SensoryInput::Utterance {
+                lang: en,
+                text: "the traveler walked to the beach".to_string(),
+            })
+            .expect("baseline post-neurogenesis succeeds");
+        assert!(
+            base_after
+                .active_specialists
+                .iter()
+                .any(|(k, _)| *k == SpecialistKind::SyntacticRelational)
+                && base_after.active_dynamic_specialists.is_empty(),
+            "expected baseline domain to avoid dynamic specialist hijack, got dyn={:?}, base={:?}",
+            base_after.active_dynamic_specialists,
+            base_after.active_specialists
+        );
+    }
+
+    #[test]
+    fn sleep_homeostasis_prunes_underutilized_and_merges_redundant_specialists() {
+        let device = Device::flex();
+        device.seed(73);
+        let config = WorkspaceConfig::default();
+        let mem = seed_english_lexicon(config.dim);
+        let model = WorkspaceModel::new(&config, &device);
+        let neuro_cfg = NeurogenesisConfig {
+            grace_sleep_cycles: 2,
+            prune_after_idle_sleeps: 3,
+            ..NeurogenesisConfig::default()
+        };
+        let sleep_cfg = SleepConfig {
+            idle_trigger_streak: 4,
+            sleep_interval_ticks: 4,
+            ..SleepConfig::default()
+        };
+        let mut engine = CognitiveEngine::new(model, mem, config.clone(), device.clone())
+            .with_neurogenesis_config(neuro_cfg)
+            .with_sleep_config(sleep_cfg);
+
+        let d_k = engine.rim_pool().base().router_key_dim();
+        let cent_a = noema_core::deterministic_unit_vec(
+            noema_core::stable_hash(b"dup_domain"),
+            config.dim,
+        );
+        let key_a = noema_core::deterministic_unit_vec(
+            noema_core::stable_hash(b"dup_key"),
+            d_k,
+        );
+        let cent_b = blend_unit_vecs(
+            &[
+                (&cent_a, 0.96),
+                (
+                    &noema_core::deterministic_unit_vec(
+                        noema_core::stable_hash(b"dup_noise"),
+                        config.dim,
+                    ),
+                    0.04,
+                ),
+            ],
+            config.dim,
+        );
+        let key_b = key_a.clone();
+
+        let mod_a = crate::neurogenesis::DynamicRimCellModule::new(config.dim, d_k, -0.2, &device);
+        let mod_b = crate::neurogenesis::DynamicRimCellModule::new(config.dim, d_k, -0.2, &device);
+        let id_a;
+        let id_b;
+        {
+            let mut tmp_states = Tensor::<2>::zeros([NUM_SPECIALISTS, config.dim], &device);
+            id_a = engine.rim_pool_mut().push_dynamic_for_test(
+                "dup_a",
+                mod_a,
+                cent_a,
+                key_a,
+                0,
+                5,
+                &mut tmp_states,
+                &device,
+            );
+            id_b = engine.rim_pool_mut().push_dynamic_for_test(
+                "dup_b",
+                mod_b,
+                cent_b,
+                key_b,
+                0,
+                1,
+                &mut tmp_states,
+                &device,
+            );
+        }
+        engine.sync_rim_states_shape();
+        assert_eq!(engine.dynamic_specialist_count(), 2);
+
+        // Save & reload dynamic specialists BEFORE pruning (evaluate reloaded model prior to cleanup per ADR-013).
+        let sess_dir = std::env::temp_dir().join(format!(
+            "noema_m8_sess_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&sess_dir);
+        crate::session::save_live_session(&engine, &sess_dir).expect("save session w/ dyn rims");
+        let (rel_mem, rel_fl) = crate::session::load_live_session(&sess_dir)
+            .expect("load session")
+            .expect("files exist");
+        let mut reloaded_engine = CognitiveEngine::new(
+            WorkspaceModel::new(&config, &device),
+            rel_mem,
+            config,
+            device,
+        )
+        .with_frame_learner(rel_fl);
+        let reloaded_cnt =
+            crate::session::load_dynamic_rims_into_engine(&mut reloaded_engine, &sess_dir)
+                .expect("reload dynamic rims");
+        assert_eq!(reloaded_cnt, 2);
+        let _ = reloaded_engine
+            .step(SensoryInput::Utterance {
+                lang: LanguageTag::en(),
+                text: "the traveler walked to the beach".to_string(),
+            })
+            .expect("reloaded dynamic RIM forward step succeeds");
+        let _ = std::fs::remove_dir_all(&sess_dir);
+
+        // First sleep cycle merges redundant pair (`dup_b` into `dup_a`), leaving 1 dynamic cell.
+        let mut merged = false;
+        let mut pruned_underutilized = false;
+        for _ in 0..40 {
+            let t = engine.step(SensoryInput::Idle).expect("idle sleep step");
+            for act in &t.actions {
+                if let CognitiveAction::PruneSpecialist {
+                    specialist_id,
+                    reason,
+                    merged_into,
+                    ..
+                } = act
+                {
+                    if reason == "redundant_merge" && *specialist_id == id_b {
+                        assert_eq!(*merged_into, Some(id_a));
+                        merged = true;
+                    } else if reason == "underutilized" && *specialist_id == id_a {
+                        pruned_underutilized = true;
+                    }
+                }
+            }
+            if merged && pruned_underutilized {
+                break;
+            }
+        }
+        assert!(merged, "expected redundant pair to merge into {id_a}");
+        assert!(
+            pruned_underutilized,
+            "expected under-utilized survivor {id_a} to prune after grace + idle sleeps"
+        );
+        assert_eq!(engine.dynamic_specialist_count(), 0);
+        // Base 4 specialists remain functional after rim_states shrinking back to [4, dim].
+        let final_step = engine
+            .step(SensoryInput::Idle)
+            .expect("post-prune step succeeds cleanly");
+        assert_eq!(final_step.active_specialists.len(), 2);
     }
 }

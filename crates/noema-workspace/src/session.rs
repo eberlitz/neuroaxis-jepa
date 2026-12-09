@@ -31,7 +31,8 @@ impl SessionPaths {
     }
 }
 
-/// Saves the live `engine`'s [`AssociativeMemory`] and [`SyntacticFrameLearner`] to `dir`.
+/// Saves the live `engine`'s [`AssociativeMemory`], [`SyntacticFrameLearner`], and any
+/// dynamically spawned RIM specialists to `dir`.
 pub fn save_live_session(
     engine: &CognitiveEngine,
     dir: &Path,
@@ -39,7 +40,20 @@ pub fn save_live_session(
     let paths = SessionPaths::in_dir(dir);
     engine.memory().save_cbor(&paths.memory_path)?;
     engine.frame_learner().save_json(&paths.frame_learner_path)?;
+    engine.rim_pool().save_to_dir(dir)?;
     Ok(paths)
+}
+
+/// Loads previously persisted dynamic RIM specialists from `dir` into `engine` and resizes
+/// its `rim_states` tensor cleanly. Returns the number of loaded dynamic specialists.
+pub fn load_dynamic_rims_into_engine(
+    engine: &mut CognitiveEngine,
+    dir: &Path,
+) -> Result<usize, WorkspaceError> {
+    let device = engine.device().clone();
+    let count = engine.rim_pool_mut().load_from_dir(dir, &device)?;
+    engine.sync_rim_states_shape();
+    Ok(count)
 }
 
 /// Loads a previously saved [`AssociativeMemory`] and [`SyntacticFrameLearner`] from `dir`,

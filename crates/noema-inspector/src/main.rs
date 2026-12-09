@@ -22,7 +22,8 @@ use noema_ingest::{Cifar100Dataset, WordNetCorpus, align_cifar100_to_wordnet, en
 use noema_memory::seed_english_lexicon;
 use noema_workspace::{
     ActiveInferencePolicy, CognitiveEngine, PolicyConfig, RimConfig, RimSpecialistBank,
-    SyntacticFrameLearner, WorkspaceConfig, WorkspaceModel, load_live_session, save_live_session,
+    SyntacticFrameLearner, WorkspaceConfig, WorkspaceModel, load_dynamic_rims_into_engine,
+    load_live_session, save_live_session,
 };
 
 const HISTORY_CAPACITY: usize = 80;
@@ -101,12 +102,15 @@ impl InspectorApp {
             .map(|(k, p)| format!("{}={:.2}", k.label(), p))
             .collect::<Vec<_>>()
             .join(", ");
-        let rim_summary = t
+        let mut rim_parts: Vec<String> = t
             .active_specialists
             .iter()
             .map(|(k, w)| format!("{}={:.2}", k.label(), w))
-            .collect::<Vec<_>>()
-            .join(", ");
+            .collect();
+        for (sid, sname, w) in &t.active_dynamic_specialists {
+            rim_parts.push(format!("{sid}({sname})={w:.2}"));
+        }
+        let rim_summary = rim_parts.join(", ");
         let mut notes = Vec::new();
         for a in &t.actions {
             match a {
@@ -137,6 +141,22 @@ impl InspectorApp {
                     member_count,
                     ..
                 } => notes.push(format!("+NewCat('{name}', n={member_count})")),
+                CognitiveAction::SpawnSpecialist {
+                    specialist_id,
+                    name,
+                    cluster_size,
+                    ..
+                } => notes.push(format!(
+                    "+SpawnRim({specialist_id}:'{name}', n={cluster_size})"
+                )),
+                CognitiveAction::PruneSpecialist {
+                    specialist_id,
+                    name,
+                    reason,
+                    ..
+                } => notes.push(format!(
+                    "-PruneRim({specialist_id}:'{name}', {reason})"
+                )),
                 CognitiveAction::StoreEpisode { .. } => notes.push("+StoreEp".to_string()),
                 _ => {}
             }
@@ -583,13 +603,14 @@ impl eframe::App for InspectorApp {
                 ui.separator();
                 let mem = self.engine.memory();
                 ui.label(format!(
-                    "epoch={} | concepts={} | synapses={} (max_deg={}) | sleep={} | emergent_cats={} | step={:.2}ms{}",
+                    "epoch={} | concepts={} | synapses={} (max_deg={}) | sleep={} | emergent_cats={} | dyn_rims={} | step={:.2}ms{}",
                     self.engine.epoch(),
                     mem.concept_count(),
                     mem.total_synapse_count(),
                     mem.max_synapse_degree(),
                     self.engine.sleep_cycles(),
                     mem.emergent_categories().len(),
+                    self.engine.dynamic_specialist_count(),
                     self.last_step_ms,
                     if self.dirty { " *" } else { "" }
                 ));
@@ -664,8 +685,26 @@ impl eframe::App for InspectorApp {
                                     .text(format!("{}: {:.2}", kind.label(), w)),
                             );
                         }
+                        for (sid, sname, w) in &tel.active_dynamic_specialists {
+                            ui.add(
+                                egui::ProgressBar::new(w.clamp(0.0, 1.0))
+                                    .fill(egui::Color32::from_rgb(64, 230, 200))
+                                    .text(format!("[DYN] {sid}({sname}): {w:.2}")),
+                            );
+                        }
                     } else {
                         ui.weak("No step executed yet.");
+                    }
+                    let dyn_pool = self.engine.dynamic_specialist_summaries();
+                    if !dyn_pool.is_empty() {
+                        ui.add_space(4.0);
+                        ui.small(format!("Dynamic RIM Pool ({})", dyn_pool.len()));
+                        for ds in &dyn_pool {
+                            ui.small(format!(
+                                "  {} '{}': acts={}, idle_sleeps={}",
+                                ds.id, ds.name, ds.total_activations, ds.idle_sleep_cycles
+                            ));
+                        }
                     }
 
                     ui.add_space(6.0);
@@ -915,6 +954,7 @@ fn build_engine(
 
     let loaded_session = load_live_session(session_dir)
         .map_err(|e| format!("failed loading session '{}': {e}", session_dir.display()))?;
+    let resumed = loaded_session.is_some();
 
     let (mem, opt_learner, banner) = if let Some((mem, learner)) = loaded_session {
         let msg = format!(
@@ -1011,6 +1051,11 @@ fn build_engine(
                 .map_err(|e| format!("failed loading frame learner: {e}"))?;
             engine = engine.with_frame_learner(fl);
         }
+    }
+
+    if resumed {
+        let _ = load_dynamic_rims_into_engine(&mut engine, session_dir)
+            .map_err(|e| format!("failed loading dynamic RIMs: {e}"))?;
     }
 
     Ok((engine, banner))

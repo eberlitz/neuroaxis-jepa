@@ -203,6 +203,14 @@ impl RimSpecialistBank {
         self.top_k
     }
 
+    pub fn router_key_dim(&self) -> usize {
+        self.router_key_dim
+    }
+
+    pub fn prior_strength(&self) -> f32 {
+        self.prior_strength
+    }
+
     fn build_cue_tensors(
         b: usize,
         cues: &[RimCueFeatures],
@@ -225,6 +233,153 @@ impl RimSpecialistBank {
         t.clone().slice([0..b, idx..idx + 1, 0..d]).reshape([b, d])
     }
 
+    /// Computes router query `[B, d_k]`, base specialist routing logits `[B, 4]`,
+    /// and packed cue features `[B, RIM_CUE_DIM]`.
+    pub fn compute_base_router(
+        &self,
+        sensory: Tensor<2>,
+        memory: Tensor<2>,
+        context: Tensor<2>,
+        cues: &[RimCueFeatures],
+    ) -> (Tensor<2>, Tensor<2>, Tensor<2>) {
+        let [b, _] = sensory.dims();
+        let device = sensory.device();
+        let (cues_t, prior_logits) = Self::build_cue_tensors(b, cues, &device);
+
+        let router_in = Tensor::cat(vec![sensory, memory, context, cues_t.clone()], 1);
+        let hidden = activation::gelu(self.router_hidden.forward(router_in));
+        let query = self.router_query.forward(hidden);
+        let key_ids =
+            Tensor::<1, Int>::arange(0..(NUM_SPECIALISTS as i64), &device).unsqueeze_dim::<2>(0);
+        let keys = self
+            .specialist_keys
+            .forward(key_ids)
+            .reshape([NUM_SPECIALISTS, self.router_key_dim]);
+        let neural_logits = query
+            .clone()
+            .matmul(keys.transpose())
+            .div_scalar((self.router_key_dim as f32).sqrt());
+        let base_logits = neural_logits + prior_logits.mul_scalar(self.prior_strength);
+        (query, base_logits, cues_t)
+    }
+
+    /// Computes raw candidate hidden states for the 4 base specialists from `base_states[:, 0..4, :]`.
+    pub fn base_candidates(
+        &self,
+        base_states: &Tensor<3>,
+        specialist_inputs: &[Tensor<2>; NUM_SPECIALISTS],
+        cues_t: &Tensor<2>,
+    ) -> [Tensor<2>; NUM_SPECIALISTS] {
+        let [b, _, d] = base_states.dims();
+        let prev_0 = Self::cell_slice(base_states, b, 0, d);
+        let prev_1 = Self::cell_slice(base_states, b, 1, d);
+        let prev_2 = Self::cell_slice(base_states, b, 2, d);
+        let prev_3 = Self::cell_slice(base_states, b, 3, d);
+
+        let cand_0 = self.syntactic_relational.forward_candidate(
+            prev_0,
+            specialist_inputs[0].clone(),
+            cues_t.clone(),
+        );
+        let cand_1 = self.spatial_visual.forward_candidate(
+            prev_1,
+            specialist_inputs[1].clone(),
+            cues_t.clone(),
+        );
+        let cand_2 = self.causal_temporal.forward_candidate(
+            prev_2,
+            specialist_inputs[2].clone(),
+            cues_t.clone(),
+        );
+        let cand_3 = self.surprise_detector.forward_candidate(
+            prev_3,
+            specialist_inputs[3].clone(),
+            cues_t.clone(),
+        );
+        [cand_0, cand_1, cand_2, cand_3]
+    }
+
+    /// Applies sparse cross-specialist attention over `[B, M, D]` (`M >= 4`) and strictly freezes
+    /// unselected specialists (`topk_mask == 0.0`).
+    pub fn apply_sparse_comm(
+        &self,
+        stacked: Tensor<3>,
+        prev_states: Tensor<3>,
+        topk_mask: Tensor<2>,
+        inv_mask: Tensor<2>,
+    ) -> Tensor<3> {
+        let [b, m, d] = stacked.dims();
+        let flat = stacked.clone().reshape([b * m, d]);
+        let q_c = self
+            .comm_q
+            .forward(flat.clone())
+            .reshape([b, m, self.comm_dim]);
+        let k_c = self
+            .comm_k
+            .forward(flat.clone())
+            .reshape([b, m, self.comm_dim]);
+        let v_c = self
+            .comm_v
+            .forward(flat)
+            .reshape([b, m, self.comm_dim]);
+
+        let attn_raw = q_c
+            .matmul(k_c.swap_dims(1, 2))
+            .div_scalar((self.comm_dim.max(1) as f32).sqrt());
+        let key_mask = inv_mask.unsqueeze_dim::<3>(1).repeat_dim(1, m);
+        let attn_probs = activation::softmax(attn_raw + key_mask.mul_scalar(-1e4), 2);
+        let attended = attn_probs
+            .matmul(v_c)
+            .reshape([b * m, self.comm_dim]);
+        let comm_delta = self.comm_out.forward(attended).reshape([b, m, d]);
+        let comm_updated = self
+            .comm_norm
+            .forward((stacked + comm_delta * 0.25).reshape([b * m, d]))
+            .reshape([b, m, d]);
+
+        let mask_3d = topk_mask.unsqueeze_dim::<3>(2).repeat_dim(2, d);
+        let inv_mask_3d = mask_3d.clone().mul_scalar(-1.0).add_scalar(1.0);
+        mask_3d * comm_updated + inv_mask_3d * prev_states
+    }
+
+    /// Extracts normalized write proposals from the 4 base specialists in `next_states[:, 0..4, :]`.
+    pub fn base_write_proposals(
+        &self,
+        next_states: &Tensor<3>,
+        b: usize,
+    ) -> [Tensor<2>; NUM_SPECIALISTS] {
+        let d = self.dim;
+        [
+            self.syntactic_relational
+                .write_proposal(Self::cell_slice(next_states, b, 0, d)),
+            self.spatial_visual
+                .write_proposal(Self::cell_slice(next_states, b, 1, d)),
+            self.causal_temporal
+                .write_proposal(Self::cell_slice(next_states, b, 2, d)),
+            self.surprise_detector
+                .write_proposal(Self::cell_slice(next_states, b, 3, d)),
+        ]
+    }
+
+    /// Reads the 4 base routing key vectors (`[4][d_k]`) for anti-collision repulsion during neurogenesis.
+    pub fn base_key_vectors(&self, device: &Device) -> Result<Vec<Vec<f32>>, WorkspaceError> {
+        let key_ids =
+            Tensor::<1, Int>::arange(0..(NUM_SPECIALISTS as i64), device).unsqueeze_dim::<2>(0);
+        let keys = self
+            .specialist_keys
+            .forward(key_ids)
+            .reshape([NUM_SPECIALISTS, self.router_key_dim]);
+        let flat = keys
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        Ok(flat
+            .chunks_exact(self.router_key_dim)
+            .map(|c| c.to_vec())
+            .collect())
+    }
+
     /// Executes one batched competition step across all 4 RIM cells without CPU readback:
     /// - `states`: `[B, 4, D]`
     /// - `sensory`, `memory`, `context`: `[B, D]`
@@ -239,50 +394,15 @@ impl RimSpecialistBank {
         cues: &[RimCueFeatures],
     ) -> RimStepOutput {
         let [b, _, d] = states.dims();
-        let device = states.device();
-        let (cues_t, prior_logits) = Self::build_cue_tensors(b, cues, &device);
 
         // 1. Key-value neural router combined with cue inductive prior.
-        let router_in = Tensor::cat(vec![sensory, memory, context, cues_t.clone()], 1);
-        let hidden = activation::gelu(self.router_hidden.forward(router_in));
-        let query = self.router_query.forward(hidden); // [B, d_k]
-        let key_ids =
-            Tensor::<1, Int>::arange(0..(NUM_SPECIALISTS as i64), &device).unsqueeze_dim::<2>(0);
-        let keys = self
-            .specialist_keys
-            .forward(key_ids)
-            .reshape([NUM_SPECIALISTS, self.router_key_dim]);
-        let neural_logits = query
-            .matmul(keys.transpose())
-            .div_scalar((self.router_key_dim as f32).sqrt());
-        let router_logits = neural_logits + prior_logits.mul_scalar(self.prior_strength);
+        let (query, router_logits, cues_t) =
+            self.compute_base_router(sensory, memory, context, cues);
+        let _ = query;
 
         // 2. Pure tensor Top-k binary mask (zero CPU readbacks).
-        let tie_offset = Tensor::<2>::from_data(
-            TensorData::new(vec![0.0f32, -1e-5, -2e-5, -3e-5], [1, NUM_SPECIALISTS]),
-            &device,
-        )
-        .repeat_dim(0, b);
-        let tie_broken = router_logits.clone().detach() + tie_offset;
-        let a = tie_broken
-            .clone()
-            .unsqueeze_dim::<3>(2)
-            .repeat_dim(2, NUM_SPECIALISTS);
-        let b_cmp = tie_broken
-            .unsqueeze_dim::<3>(1)
-            .repeat_dim(1, NUM_SPECIALISTS);
-        let rank = b_cmp
-            .greater(a)
-            .float()
-            .sum_dim(2)
-            .squeeze_dim::<2>(2);
-        let topk_mask = rank
-            .lower_elem(self.top_k.clamp(1, NUM_SPECIALISTS) as f32)
-            .float();
-
-        let inv_mask = topk_mask.clone().mul_scalar(-1.0).add_scalar(1.0);
-        let masked_logits = router_logits.clone() + inv_mask.clone().mul_scalar(-1e4);
-        let sparse_weights = activation::softmax(masked_logits, 1) * topk_mask.clone();
+        let (topk_mask, inv_mask, sparse_weights) =
+            compute_topk_mask_and_weights(router_logits.clone(), self.top_k);
 
         // 3. Independent cell updates, freezing unselected specialist states exactly.
         let prev_0 = Self::cell_slice(&states, b, 0, d);
@@ -290,18 +410,8 @@ impl RimSpecialistBank {
         let prev_2 = Self::cell_slice(&states, b, 2, d);
         let prev_3 = Self::cell_slice(&states, b, 3, d);
 
-        let cand_0 = self
-            .syntactic_relational
-            .forward_candidate(prev_0.clone(), specialist_inputs[0].clone(), cues_t.clone());
-        let cand_1 = self
-            .spatial_visual
-            .forward_candidate(prev_1.clone(), specialist_inputs[1].clone(), cues_t.clone());
-        let cand_2 = self
-            .causal_temporal
-            .forward_candidate(prev_2.clone(), specialist_inputs[2].clone(), cues_t.clone());
-        let cand_3 = self
-            .surprise_detector
-            .forward_candidate(prev_3.clone(), specialist_inputs[3].clone(), cues_t);
+        let [cand_0, cand_1, cand_2, cand_3] =
+            self.base_candidates(&states, specialist_inputs, &cues_t);
 
         let blend_active = |idx: usize, cand: Tensor<2>, prev: Tensor<2>| -> Tensor<2> {
             let m = topk_mask.clone().slice([0..b, idx..idx + 1]).repeat_dim(1, d);
@@ -325,42 +435,12 @@ impl RimSpecialistBank {
         );
 
         // 4. Sparse cross-specialist attention among active RIMs; unselected states stay frozen.
-        let flat = stacked.clone().reshape([b * NUM_SPECIALISTS, d]);
-        let q_c = self
-            .comm_q
-            .forward(flat.clone())
-            .reshape([b, NUM_SPECIALISTS, self.comm_dim]);
-        let k_c = self
-            .comm_k
-            .forward(flat.clone())
-            .reshape([b, NUM_SPECIALISTS, self.comm_dim]);
-        let v_c = self
-            .comm_v
-            .forward(flat)
-            .reshape([b, NUM_SPECIALISTS, self.comm_dim]);
-
-        let attn_raw = q_c
-            .matmul(k_c.swap_dims(1, 2))
-            .div_scalar((self.comm_dim.max(1) as f32).sqrt());
-        let key_mask = inv_mask
-            .unsqueeze_dim::<3>(1)
-            .repeat_dim(1, NUM_SPECIALISTS);
-        let attn_probs = activation::softmax(attn_raw + key_mask.mul_scalar(-1e4), 2);
-        let attended = attn_probs
-            .matmul(v_c)
-            .reshape([b * NUM_SPECIALISTS, self.comm_dim]);
-        let comm_delta = self
-            .comm_out
-            .forward(attended)
-            .reshape([b, NUM_SPECIALISTS, d]);
-        let comm_updated = self
-            .comm_norm
-            .forward((stacked + comm_delta * 0.25).reshape([b * NUM_SPECIALISTS, d]))
-            .reshape([b, NUM_SPECIALISTS, d]);
-
-        let mask_3d = topk_mask.clone().unsqueeze_dim::<3>(2).repeat_dim(2, d);
-        let inv_mask_3d = mask_3d.clone().mul_scalar(-1.0).add_scalar(1.0);
-        let next_states = mask_3d * comm_updated + inv_mask_3d * states;
+        let next_states = self.apply_sparse_comm(
+            stacked,
+            states,
+            topk_mask.clone(),
+            inv_mask,
+        );
 
         // 5. Sparse weighted Workspace write proposal from winning specialists.
         let w0 = sparse_weights.clone().slice([0..b, 0..1]).repeat_dim(1, d);
@@ -368,18 +448,7 @@ impl RimSpecialistBank {
         let w2 = sparse_weights.clone().slice([0..b, 2..3]).repeat_dim(1, d);
         let w3 = sparse_weights.clone().slice([0..b, 3..4]).repeat_dim(1, d);
 
-        let p0 = self
-            .syntactic_relational
-            .write_proposal(Self::cell_slice(&next_states, b, 0, d));
-        let p1 = self
-            .spatial_visual
-            .write_proposal(Self::cell_slice(&next_states, b, 1, d));
-        let p2 = self
-            .causal_temporal
-            .write_proposal(Self::cell_slice(&next_states, b, 2, d));
-        let p3 = self
-            .surprise_detector
-            .write_proposal(Self::cell_slice(&next_states, b, 3, d));
+        let [p0, p1, p2, p3] = self.base_write_proposals(&next_states, b);
 
         let write_raw = w0 * p0 + w1 * p1 + w2 * p2 + w3 * p3;
         let workspace_write = l2_normalize_rows(write_raw, d);
@@ -436,6 +505,30 @@ impl RimSpecialistBank {
         self.try_load_record(record)
             .map_err(|e| WorkspaceError::Store(e.to_string()))
     }
+}
+
+/// Computes pure-tensor Top-$k$ binary mask, inverse mask, and sparse softmax weights for an
+/// arbitrary number of competing specialists `M = router_logits.dims()[1]`.
+pub fn compute_topk_mask_and_weights(
+    router_logits: Tensor<2>,
+    top_k: usize,
+) -> (Tensor<2>, Tensor<2>, Tensor<2>) {
+    let [b, m] = router_logits.dims();
+    let device = router_logits.device();
+    let k = top_k.clamp(1, m.max(1));
+    let offsets: Vec<f32> = (0..m).map(|idx| -(idx as f32) * 1e-5).collect();
+    let tie_offset =
+        Tensor::<2>::from_data(TensorData::new(offsets, [1, m]), &device).repeat_dim(0, b);
+    let tie_broken = router_logits.clone().detach() + tie_offset;
+    let a = tie_broken.clone().unsqueeze_dim::<3>(2).repeat_dim(2, m);
+    let b_cmp = tie_broken.unsqueeze_dim::<3>(1).repeat_dim(1, m);
+    let rank = b_cmp.greater(a).float().sum_dim(2).squeeze_dim::<2>(2);
+    let topk_mask = rank.lower_elem(k as f32).float();
+
+    let inv_mask = topk_mask.clone().mul_scalar(-1.0).add_scalar(1.0);
+    let masked_logits = router_logits + inv_mask.clone().mul_scalar(-1e4);
+    let sparse_weights = activation::softmax(masked_logits, 1) * topk_mask.clone();
+    (topk_mask, inv_mask, sparse_weights)
 }
 
 /// One multi-step multimodal/narrative/idle episode used to train and evaluate [`RimSpecialistBank`].

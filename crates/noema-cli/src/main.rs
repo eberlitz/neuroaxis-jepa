@@ -11,7 +11,7 @@ use burn::prelude::*;
 use burn::tensor::DeviceKind;
 use noema_core::{
     CognitiveAction, ConceptId, DEFAULT_CONCEPT_DIM, EpochTelemetry, LanguageTag, PartOfSpeech,
-    SensoryInput, SpecialistKind, blend_unit_vecs, l2_norm,
+    SensoryInput, SpecialistKind, blend_unit_vecs, deterministic_unit_vec, l2_norm, stable_hash,
 };
 use noema_grounding::eval::{encode_concepts_matrix, query_free_text_top_k};
 use noema_grounding::{
@@ -21,14 +21,15 @@ use noema_grounding::{
 use noema_ingest::{Cifar100Dataset, Cifar100Split, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
 use noema_memory::seed_english_lexicon;
 use noema_workspace::{
-    ActiveInferencePolicy, CognitiveEngine, NUM_SPECIALISTS, PolicyConfig, PolicyTrainConfig,
-    RimConfig, RimSpecialistBank, RimTrainConfig, SyntacticFrameLearner, VicRegJepaConfig,
-    WorkspaceConfig, WorkspaceModel, WorldEpisode, build_narrative_episodes,
+    ActiveInferencePolicy, CognitiveEngine, NUM_SPECIALISTS, NeurogenesisConfig, PolicyConfig,
+    PolicyTrainConfig, RimConfig, RimSpecialistBank, RimTrainConfig, SyntacticFrameLearner,
+    VicRegJepaConfig, WorkspaceConfig, WorkspaceModel, WorldEpisode, build_narrative_episodes,
     build_policy_training_dataset, build_rim_training_episodes, capture_english_baseline,
     evaluate_active_inference_policy, evaluate_bilingual_transfer, evaluate_persistence_probe,
-    evaluate_world_model, evaluate_zero_shot_generalization, load_live_session,
-    run_portuguese_curriculum, save_live_session, train_active_inference_policy, train_jepa_bptt,
-    train_jepa_steps, train_rim_specialists, zero_shot_unseen_test_frames,
+    evaluate_world_model, evaluate_zero_shot_generalization, load_dynamic_rims_into_engine,
+    load_live_session, run_portuguese_curriculum, save_live_session,
+    train_active_inference_policy, train_jepa_bptt, train_jepa_steps, train_rim_specialists,
+    zero_shot_unseen_test_frames,
 };
 
 fn main() -> ExitCode {
@@ -45,6 +46,7 @@ fn main() -> ExitCode {
         "train-policy" => run_train_policy(&args[2..]),
         "chat" => run_chat(&args[2..]),
         "grounded-demo" => run_grounded_demo(&args[2..]),
+        "neurogenesis-demo" => run_neurogenesis_demo(),
         "bench-vram" => run_bench_vram(&args[2..]),
         "help" | "--help" | "-h" => {
             print_usage();
@@ -75,6 +77,7 @@ fn print_usage() {
     println!("  noema train-policy [--epochs N] [--concepts M]     Train Active Inference Actor-Critic policy head");
     println!("  noema chat [--lang en|pt] [--session DIR] [--starter] Interactive REPL + live online teaching & persistence");
     println!("  noema grounded-demo                            Run 5-act 256d demo with real WordNet + sleep");
+    println!("  noema neurogenesis-demo                        Run sleep RIM specialist neurogenesis & pruning showcase");
     println!("  noema bench-vram [--concepts N] [--epochs E]   Benchmark 100k+ VRAM concepts & sleep loop");
 }
 
@@ -856,12 +859,15 @@ fn print_telemetry(t: &EpochTelemetry) {
             recall_str.join(", ")
         }
     );
-    if !t.active_specialists.is_empty() {
-        let rim_str: Vec<String> = t
+    if !t.active_specialists.is_empty() || !t.active_dynamic_specialists.is_empty() {
+        let mut rim_str: Vec<String> = t
             .active_specialists
             .iter()
             .map(|(k, w)| format!("{}({w:.2})", k.label()))
             .collect();
+        for (sid, sname, w) in &t.active_dynamic_specialists {
+            rim_str.push(format!("{sid}({sname}:{w:.2})"));
+        }
         println!("           rim_top2=[{}]", rim_str.join(", "));
     }
     let pol_str: Vec<String> = t
@@ -932,6 +938,26 @@ fn print_telemetry(t: &EpochTelemetry) {
             } => {
                 println!(
                     "           action=MaterializeCategory(id={category_id}, name=\"{name}\", anchor={anchor_concept}, members={member_count})"
+                );
+            }
+            CognitiveAction::SpawnSpecialist {
+                specialist_id,
+                name,
+                cluster_size,
+                mean_surprise,
+            } => {
+                println!(
+                    "           action=SpawnSpecialist(id={specialist_id}, name=\"{name}\", cluster={cluster_size}, mean_surprise={mean_surprise:.2})"
+                );
+            }
+            CognitiveAction::PruneSpecialist {
+                specialist_id,
+                name,
+                reason,
+                merged_into,
+            } => {
+                println!(
+                    "           action=PruneSpecialist(id={specialist_id}, name=\"{name}\", reason=\"{reason}\", merged_into={merged_into:?})"
                 );
             }
             CognitiveAction::StoreEpisode {
@@ -2020,7 +2046,221 @@ fn load_engine_for_session(
         }
     }
 
+    if resumed {
+        let _ = load_dynamic_rims_into_engine(&mut engine, session_dir)
+            .map_err(|e| format!("failed loading dynamic RIMs: {e}"))?;
+    }
+
     Ok((engine, resumed))
+}
+
+fn run_neurogenesis_demo() -> Result<(), String> {
+    let data_root = default_data_root();
+    let cache_dir = data_root.join("cache");
+    let ckpt_dir = data_root.join("checkpoints");
+    let ground_ckpt = ckpt_dir.join("grounding_256d.bpk");
+    if !ground_ckpt.is_file() {
+        return Err(format!(
+            "missing checkpoint '{}'. Run `noema train-grounding` first.",
+            ground_ckpt.display()
+        ));
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let infer_device = gpu_device.clone().without_autodiff();
+
+    let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset error: {e}"))?;
+    let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
+        .map_err(|e| format!("WordNet parse failed: {e}"))?;
+    let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
+        .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
+    let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
+        .map_err(|e| format!("alignment failed: {e}"))?;
+    let lexicon = SelectedLexicon::build(&wn, &cifar_keys, 4000);
+    let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&ground_ckpt)
+        .map_err(|e| format!("grounding checkpoint error: {e}"))?;
+    let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
+        .map_err(|e| format!("hydration failed: {e}"))?;
+
+    let ws_cfg = WorkspaceConfig {
+        num_slots: 8,
+        dim: DEFAULT_CONCEPT_DIM,
+        memory_decay: 0.05,
+    };
+    let ws_model = {
+        let p = ckpt_dir.join("workspace_jepa_256d.bpk");
+        if p.is_file() {
+            WorkspaceModel::new(&ws_cfg, &infer_device)
+                .load_checkpoint(&p)
+                .map_err(|e| format!("workspace checkpoint error: {e}"))?
+        } else {
+            WorkspaceModel::new(&ws_cfg, &infer_device)
+        }
+    };
+    let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg, gpu_device)
+        .with_neurogenesis_config(NeurogenesisConfig::default());
+
+    let rim_p = ckpt_dir.join("rim_specialists_256d.bpk");
+    if rim_p.is_file() {
+        let rim = RimSpecialistBank::new(&RimConfig::for_dim(DEFAULT_CONCEPT_DIM), &infer_device)
+            .load_checkpoint(&rim_p)
+            .map_err(|e| format!("RIM checkpoint error: {e}"))?;
+        engine = engine.with_rim_bank(rim);
+    }
+    let pol_p = ckpt_dir.join("policy_256d.bpk");
+    if pol_p.is_file() {
+        let pol = ActiveInferencePolicy::new(&PolicyConfig::for_dim(DEFAULT_CONCEPT_DIM), &infer_device)
+            .load_checkpoint(&pol_p)
+            .map_err(|e| format!("policy checkpoint error: {e}"))?;
+        engine = engine.with_policy(pol);
+    }
+    let frame_p = ckpt_dir.join("frame_learner_bilingual.json");
+    if frame_p.is_file() {
+        let fl = SyntacticFrameLearner::load_json(&frame_p)
+            .map_err(|e| format!("frame learner load error: {e}"))?;
+        engine = engine.with_frame_learner(fl);
+    }
+
+    let en = LanguageTag::en();
+    println!("=== Step 1: Familiar Baseline Routing Before Neurogenesis ===");
+    let base_t = engine
+        .step(SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "the traveler walked toward the forest".to_string(),
+        })
+        .map_err(|e| format!("baseline utterance failed: {e}"))?;
+    print_telemetry(&base_t);
+
+    println!("\n=== Step 2: Sustaining Novel Unseen Sensory Domain ('sonar_echo') ===");
+    let domain_anchor = deterministic_unit_vec(stable_hash(b"novel_sonar_echo_domain"), DEFAULT_CONCEPT_DIM);
+    let make_domain_vec = |seed: usize| -> Vec<f32> {
+        let jitter = deterministic_unit_vec(
+            stable_hash(format!("sonar_jitter_{seed}").as_bytes()),
+            DEFAULT_CONCEPT_DIM,
+        );
+        blend_unit_vecs(&[(&domain_anchor, 0.90), (&jitter, 0.25)], DEFAULT_CONCEPT_DIM)
+    };
+
+    for i in 0..6 {
+        // Alternate with a familiar utterance so baseline replay stays populated and surprise stays sharp.
+        engine
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: if i % 2 == 0 {
+                    "the traveler walked toward the forest".to_string()
+                } else {
+                    "she saw wave near ocean and beach".to_string()
+                },
+            })
+            .map_err(|e| format!("interleaved utterance failed: {e}"))?;
+        let t = engine
+            .step(SensoryInput::VisualPrototype {
+                embedding: make_domain_vec(i),
+                label_hint: Some((en.clone(), "sonar_echo".to_string())),
+            })
+            .map_err(|e| format!("novel sample failed: {e}"))?;
+        if i == 0 || i == 5 {
+            print_telemetry(&t);
+        }
+    }
+    println!(
+        "Novelty buffer captured: {} unexplained high-surprise gaps.",
+        engine.rim_pool().novelty_buffer_len()
+    );
+
+    println!("\n=== Step 3: Sleep Consolidation -> Isolated GPU Neurogenesis ===");
+    let t_sleep0 = Instant::now();
+    let mut spawned = false;
+    for _ in 0..12 {
+        let t = engine
+            .step(SensoryInput::Idle)
+            .map_err(|e| format!("sleep step failed: {e}"))?;
+        if t.actions
+            .iter()
+            .any(|a| matches!(a, CognitiveAction::SpawnSpecialist { .. }))
+        {
+            spawned = true;
+            print_telemetry(&t);
+        }
+    }
+    let sleep_elapsed_ms = t_sleep0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "Post-sleep dynamic RIMs: {} (sleep cycle w/ GPU neurogenesis took {:.1} ms)",
+        engine.dynamic_specialist_count(),
+        sleep_elapsed_ms
+    );
+    if !spawned || engine.dynamic_specialist_count() == 0 {
+        return Err("expected sleep neurogenesis to spawn a new dynamic RIM specialist".to_string());
+    }
+
+    println!("\n=== Step 4: Novel Domain Top-2 Conquest & Baseline Preservation ===");
+    let mut novel_wins = 0usize;
+    let probe_total = 4usize;
+    let mut timed_ms = Vec::new();
+    for p_idx in 0..probe_total {
+        let t0 = Instant::now();
+        let t = engine
+            .step(SensoryInput::VisualPrototype {
+                embedding: make_domain_vec(100 + p_idx),
+                label_hint: None,
+            })
+            .map_err(|e| format!("novel probe failed: {e}"))?;
+        timed_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        if !t.active_dynamic_specialists.is_empty() {
+            novel_wins += 1;
+        }
+        print_telemetry(&t);
+    }
+    let mut steady_ms = Vec::with_capacity(20);
+    for s_idx in 0..20 {
+        let t0 = Instant::now();
+        engine
+            .step(SensoryInput::VisualPrototype {
+                embedding: make_domain_vec(200 + s_idx),
+                label_hint: None,
+            })
+            .map_err(|e| format!("steady-state novel probe failed: {e}"))?;
+        steady_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let t_base_after = engine
+        .step(SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "the traveler walked toward the forest".to_string(),
+        })
+        .map_err(|e| format!("post-neurogenesis baseline failed: {e}"))?;
+    print_telemetry(&t_base_after);
+    let cold_first_ms = timed_ms.first().copied().unwrap_or(0.0);
+    let steady_mean_ms = steady_ms.iter().sum::<f64>() / (steady_ms.len().max(1) as f64);
+    println!(
+        "Novel domain Top-2 hit rate: {novel_wins}/{probe_total} | Baseline dynamic hijack: {} | Active dyn step steady mean: {:.2} ms (cold probe #1: {:.2} ms)",
+        !t_base_after.active_dynamic_specialists.is_empty(),
+        steady_mean_ms,
+        cold_first_ms
+    );
+
+    println!("\n=== Step 5: Extended Sleep Deprivation of Domain -> Homeostatic Pruning ===");
+    let mut pruned = false;
+    for _ in 0..(12 + 25 * 5) {
+        let t = engine
+            .step(SensoryInput::Idle)
+            .map_err(|e| format!("pruning sleep step failed: {e}"))?;
+        if t.actions
+            .iter()
+            .any(|a| matches!(a, CognitiveAction::PruneSpecialist { .. }))
+        {
+            pruned = true;
+            print_telemetry(&t);
+            break;
+        }
+    }
+    println!(
+        "Pruning triggered: {pruned} | Remaining dynamic specialists: {}",
+        engine.dynamic_specialist_count()
+    );
+
+    Ok(())
 }
 
 fn print_chat_help() {
@@ -2100,7 +2340,7 @@ fn run_chat(args: &[String]) -> Result<(), String> {
                     .join(", ")
             };
             println!(
-                "epoch={} | lang={} | concepts={} | synapses={} (mean_deg={:.2}, max_deg={}) | episodes={} | sleep_cycles={} | emergent_cats={} ({})",
+                "epoch={} | lang={} | concepts={} | synapses={} (mean_deg={:.2}, max_deg={}) | episodes={} | sleep_cycles={} | emergent_cats={} ({}) | dyn_rims={}",
                 engine.epoch(),
                 engine.preferred_lang(),
                 m.concept_count(),
@@ -2110,7 +2350,8 @@ fn run_chat(args: &[String]) -> Result<(), String> {
                 m.episode_count(),
                 engine.sleep_cycles(),
                 m.emergent_categories().len(),
-                ec_summary
+                ec_summary,
+                engine.dynamic_specialist_count()
             );
             continue;
         }

@@ -6,6 +6,7 @@ pub mod engine;
 pub mod frame_learner;
 pub mod generator;
 pub mod model;
+pub mod neurogenesis;
 pub mod policy;
 pub mod rim;
 pub mod session;
@@ -25,6 +26,10 @@ pub use frame_learner::{
 };
 pub use generator::generate_conceptual_response;
 pub use model::{WorkspaceConfig, WorkspaceError, WorkspaceModel, train_jepa_steps};
+pub use neurogenesis::{
+    DynamicRimCellModule, DynamicRimPool, DynamicRimSpecialist, DynamicSpecialistSummary,
+    NeurogenesisConfig,
+};
 pub use policy::{
     ActiveInferencePolicy, NUM_POLICY_ACTIONS, POLICY_CUE_DIM, PolicyConfig, PolicyCueFeatures,
     PolicyEpochReport, PolicyEpisodeSample, PolicyTrainConfig, build_policy_training_dataset,
@@ -35,7 +40,9 @@ pub use rim::{
     RimStepOutput, RimTrainConfig, RimTrainingEpisode, build_rim_training_episodes,
     evaluate_rim_specialists, train_rim_specialists,
 };
-pub use session::{SessionPaths, load_live_session, save_live_session};
+pub use session::{
+    SessionPaths, load_dynamic_rims_into_engine, load_live_session, save_live_session,
+};
 pub use specialists::{
     CausalTemporalSpecialist, InductionPrediction, MultimodalLanguageSpecialist, ResolvedUtterance,
     SpatialVisualSpecialist, SurpriseDetectorSpecialist, SyntacticLocationSpecialist,

@@ -35,6 +35,16 @@ impl fmt::Display for CategoryId {
     }
 }
 
+/// Identifier for a dynamic RIM specialist cell spawned during offline sleep neurogenesis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SpecialistId(pub u32);
+
+impl fmt::Display for SpecialistId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Rim{}", self.0)
+    }
+}
+
 /// Emergent semantic category materialized dynamically during sleep around an anchor concept.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EmergentCategory {
@@ -316,6 +326,20 @@ pub enum CognitiveAction {
         anchor_concept: ConceptId,
         member_count: usize,
     },
+    /// Spawn a brand-new neural RIM specialist cell during offline sleep neurogenesis.
+    SpawnSpecialist {
+        specialist_id: SpecialistId,
+        name: String,
+        cluster_size: usize,
+        mean_surprise: f32,
+    },
+    /// Prune or merge an under-utilized or redundant dynamic RIM specialist during sleep.
+    PruneSpecialist {
+        specialist_id: SpecialistId,
+        name: String,
+        reason: String,
+        merged_into: Option<SpecialistId>,
+    },
     /// Intentionally consolidate a salient episodic snapshot in Modern Hopfield memory.
     StoreEpisode { surprise: f32, active_count: usize },
     /// Emit a conceptual response grounded in active workspace concepts.
@@ -336,6 +360,8 @@ pub struct EpochTelemetry {
     pub slot_energies: Vec<f32>,
     pub prediction_surprise: f32,
     pub active_specialists: Vec<(SpecialistKind, f32)>,
+    #[serde(default)]
+    pub active_dynamic_specialists: Vec<(SpecialistId, String, f32)>,
     pub policy_probs: [(PolicyActionKind, f32); 4],
     pub free_energy: f32,
     pub actions: Vec<CognitiveAction>,
