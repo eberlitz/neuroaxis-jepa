@@ -6,8 +6,13 @@
 
 - **Host OS:** Immutable Linux (Bazzite / Fedora Kinoite) without system `/opt/rocm`.
 - **GPU Compute:** `AMD Radeon 8060S Graphics (RADV STRIX_HALO)` via **Vulkan + `burn` (`wgpu` backend)**.
-- **Memory Topology (CRITICAL):** BIOS splits unified memory into **~48 GiB GPU VRAM** and **16 GiB CPU System RAM**.
-  - **NEVER remove `[build] jobs = 8` in `.cargo/config.toml`.** Running 32 parallel `rustc` link/codegen jobs on 16 GiB RAM will thrash swap.
+- **Memory Topology (CRITICAL):** BIOS UMA splits unified memory into **32 GiB dedicated GPU VRAM** (+ **15.5 GiB GTT**) and **30 GiB CPU System RAM** (with zram swap inside RAM).
+  - **NEVER remove `[build] jobs = 4` in `.cargo/config.toml`.** Running unconstrained parallel `rustc` link/codegen jobs across 32 hardware threads can starve CPU RAM and freeze the desktop.
+  - **NEVER enable `[profile.dev.package."*"] opt-level = 2`** globally (only optimize targeted hot CPU math crates such as `gemm`, `gemm-common`, `gemm-f32`, and `burn-flex` while keeping `debug = 0` on dependencies).
+  - **MANDATORY cgroup v2 Memory Wall:** Always run Cargo builds, tests, and heavy training jobs inside a user systemd scope capped at 18 GiB so the kernel terminates only the build if memory spikes, keeping KDE Plasma responsive:
+    ```bash
+    systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo <args>
+    ```
   - Keep heavy tensor/matrix storage in `burn` GPU tensors (VRAM), not massive duplicated `Vec<f32>` buffers on CPU heap.
 
 ## Architectural Rules
@@ -17,8 +22,10 @@
 3. **Strict Crate Boundaries:**
    - `noema-core`: Pure domain contracts, types (`ConceptId`, `SensoryInput`, `CognitiveAction`, `EpochTelemetry`), and math primitives. No `burn` dependency.
    - `noema-memory`: Dual-tier associative memory (Hebbian semantic graph, Modern Hopfield episodic bank, multilingual lexicon, concept induction). No `burn` dependency.
+   - `noema-ingest`: Streaming WordNet 3.0 & CIFAR-100 acquisition, parsing, and sense alignment. No `burn` dependency.
+   - `noema-grounding`: Shared `256d` `VisionBackbone`, `DefinitionProjector`, InfoNCE training, evaluation, and `AssociativeMemory` hydration (`burn`).
    - `noema-workspace`: `burn` neural modules (`WorkspaceModel`, JEPA training, `CognitiveEngine`, specialists).
-   - `noema-cli` (and future `noema-inspector` / `noema-ingest`): Binaries, GPU probes, datasets, and UI.
+   - `noema-cli` (and future `noema-inspector`): Binaries, GPU probes, training drivers, and UI.
 4. **Never Panic in Non-Test Code:** Avoid `.unwrap()`, `.expect()`, and `panic!()` outside `#[cfg(test)]`. Propagate structured errors via `thiserror`.
 5. **Preserve Continuous Loop Invariants:** Any change to `WorkspaceModel` or `CognitiveEngine` MUST pass:
    - `idle_stream_stability_1000_epochs` (1,000 consecutive `SensoryInput::Idle` ticks remain finite, non-NaN, and bounded in workspace energy),
@@ -29,7 +36,9 @@
 ## Standard Verification Commands
 
 ```bash
-cargo test
-cargo run -p noema-cli -- doctor
-cargo run -p noema-cli -- demo
+systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo test
+systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo run -p noema-cli -- doctor
+systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo run -p noema-cli -- demo
+systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo run --release -p noema-cli -- train-grounding --epochs 12 --concepts 4000
+systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo run --release -p noema-cli -- grounded-demo
 ```

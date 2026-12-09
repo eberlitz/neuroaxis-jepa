@@ -1,0 +1,37 @@
+//! Dataset download, parsing, and alignment for `noema`:
+//! - Princeton WordNet 3.0 (`WNdb-3.0.tar.gz`)
+//! - CIFAR-100 Binary (`cifar-100-binary.tar.gz`)
+
+pub mod cifar100;
+pub mod download;
+pub mod wordnet;
+
+use std::path::PathBuf;
+
+use thiserror::Error;
+
+pub use cifar100::{Cifar100Dataset, Cifar100Split, align_cifar100_to_wordnet};
+pub use download::{DatasetPaths, ensure_datasets};
+pub use wordnet::{SynsetKey, WordNetCorpus, WordNetPointer, WordNetSynset, pointer_to_relation};
+
+/// Errors produced during dataset acquisition, parsing, or alignment.
+#[derive(Debug, Error)]
+pub enum IngestError {
+    #[error("I/O error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("HTTP download failed for {url}: {message}")]
+    Http { url: String, message: String },
+    #[error("parse error in {context}: {message}")]
+    Parse { context: String, message: String },
+    #[error("missing expected archive entry '{name}'")]
+    MissingArchiveEntry { name: String },
+    #[error("failed to align CIFAR-100 class '{fine_name}' ({coarse_name}) to a WordNet noun synset")]
+    AlignmentFailed {
+        fine_name: String,
+        coarse_name: String,
+    },
+}

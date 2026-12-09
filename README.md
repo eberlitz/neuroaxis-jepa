@@ -29,31 +29,42 @@
 ```
 
 ### Workspace Crates
-- **`crates/noema-core`**: Language-agnostic `ConceptId`, `LanguageTag`, `PartOfSpeech`, `SemanticCategory`, `SensoryInput`, `CognitiveAction`, `EpochTelemetry`, and vector primitives.
-- **`crates/noema-memory`**: Dual-tier associative memory (`AssociativeMemory`), online Hebbian co-activation, Modern Hopfield retrieval, zero-shot concept induction, and starter English dictionary seeding.
+- **`crates/noema-core`**: Language-agnostic `ConceptId`, `LanguageTag`, `PartOfSpeech`, `SemanticCategory`, `SemanticRelationKind`, `SensoryInput`, `CognitiveAction`, `EpochTelemetry`, English morphology fallback, and vector primitives.
+- **`crates/noema-memory`**: Dual-tier associative memory (`AssociativeMemory`), online Hebbian co-activation, Modern Hopfield retrieval, irregular inflection resolution, zero-shot concept induction, and starter English dictionary seeding.
+- **`crates/noema-ingest`**: Streaming acquisition & parsing of Princeton WordNet 3.0 (`117,659` synsets + irregular exceptions) and CIFAR-100 (`60,000` RGB images) with deterministic 100-class WordNet sense alignment.
+- **`crates/noema-grounding`**: Shared `256d` `VisionBackbone` + `DefinitionProjector` trained via dual InfoNCE contrastive learning in `burn`, checkpointing (`.bpk`), held-out evaluation, and `AssociativeMemory(256)` hydration.
 - **`crates/noema-workspace`**: `burn` recurrent multi-slot Global Workspace + JEPA latent predictor (`WorkspaceModel`), GPU/CPU training (`train_jepa_steps`), specialists, and continuous `CognitiveEngine`.
-- **`crates/noema-cli`**: `noema doctor` (Strix Halo GPU probe & autodiff check) and `noema demo` (4-act cognitive showcase).
+- **`crates/noema-cli`**: `noema doctor`, `noema demo`, `noema train-grounding`, and `noema grounded-demo`.
 
 ---
 
 ## Target Hardware Notes (Minisforum MS-S1 AI Pro — AMD Strix Halo)
 
 - Runs directly on **AMD Radeon 8060S Graphics (`RADV STRIX_HALO`)** via **`burn` + `wgpu` (Vulkan)** — no ROCm installation required on immutable Fedora/Bazzite hosts.
-- Takes advantage of the **48 GiB GPU VRAM** partition for tensor operations while `.cargo/config.toml` caps Cargo parallel build jobs (`jobs = 8`) to keep compilation friendly to the **16 GiB CPU RAM** split.
+- Configured for the **32 GiB dedicated GPU VRAM** (+ **15.5 GiB GTT**) / **30 GiB CPU RAM** UMA split: `.cargo/config.toml` caps parallel Cargo build jobs (`jobs = 4`), `Cargo.toml` disables debuginfo on dependencies (`debug = 0`) while optimizing only targeted math crates (`gemm`, `gemm-common`, `gemm-f32`, `burn-flex`), and builds should be wrapped in a cgroup v2 `systemd-run` memory cap (`MemoryHigh=14G`, `MemoryMax=18G`) so the desktop always stays responsive.
 
 ---
 
 ## Quickstart
 
 ```bash
+# Optional shell helper for memory-capped Cargo builds/runs
+alias scargo='systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo'
+
 # Run unit and cognitive invariant tests (CPU Flex backend)
-cargo test
+scargo test
 
 # Verify Strix Halo Vulkan GPU compute + autodiff training
-cargo run -p noema-cli -- doctor
+scargo run -p noema-cli -- doctor
 
-# Run the 4-act stream-of-consciousness demo on GPU
-cargo run -p noema-cli -- demo
+# Run the Milestone 0 4-act stream-of-consciousness demo on GPU
+scargo run -p noema-cli -- demo
+
+# Download WordNet 3.0 + CIFAR-100 and train the 256d shared visual + definition grounding model
+scargo run --release -p noema-cli -- train-grounding --epochs 12 --concepts 4000
+
+# Run the live 256d cognitive stream demo hydrated with WordNet 3.0 & unseen CIFAR-100 test photos
+scargo run --release -p noema-cli -- grounded-demo
 ```
 
 See [ROADMAP.md](ROADMAP.md) for the full 7-milestone plan designed for iterative development with AI agents.

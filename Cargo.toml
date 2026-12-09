@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/noema-core",
     "crates/noema-memory",
+    "crates/noema-ingest",
+    "crates/noema-grounding",
     "crates/noema-workspace",
     "crates/noema-cli",
 ]
@@ -16,4 +18,26 @@ license = "Apache-2.0 OR MIT"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
+flate2 = "1.1"
+tar = "0.4"
+ureq = "3.6"
 burn = { version = "0.22.1", features = ["wgpu", "autodiff", "flex"] }
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.dev.package.gemm]
+opt-level = 2
+
+[profile.dev.package.gemm-common]
+opt-level = 2
+
+[profile.dev.package.gemm-f32]
+opt-level = 2
+
+[profile.dev.package.burn-flex]
+opt-level = 2
+
+[profile.release]
+debug = false
+lto = false

@@ -1,0 +1,39 @@
+//! Multimodal `256d` conceptual grounding for `noema`:
+//! - Single shared [`VisionBackbone`] (`Conv2d` + `GroupNorm` residual network)
+//! - Dictionary/POS [`DefinitionProjector`]
+//! - Dual InfoNCE contrastive alignment over WordNet 3.0 + CIFAR-100
+//! - Hydration of `AssociativeMemory(256)` with real concepts, relations, and visual prototypes
+
+pub mod eval;
+pub mod features;
+pub mod hydrate;
+pub mod lexicon;
+pub mod model;
+pub mod train;
+
+use thiserror::Error;
+
+pub use eval::{GroundingMetrics, evaluate_grounding, top_k_cosine};
+pub use features::{
+    MAX_TEXT_FEATURES, VOCAB_BUCKETS, build_concept_text_batch, build_image_batch, cat_to_id,
+    pos_to_id,
+};
+pub use hydrate::hydrate_grounded_memory;
+pub use lexicon::SelectedLexicon;
+pub use model::{ConceptualGroundingModel, DefinitionProjector, VisionBackbone};
+pub use train::{GroundingEpochReport, GroundingTrainConfig, train_grounding};
+
+/// Errors raised during grounding model training, evaluation, checkpointing, or hydration.
+#[derive(Debug, Error)]
+pub enum GroundingError {
+    #[error("tensor read error: {0}")]
+    TensorRead(String),
+    #[error("checkpoint store error: {0}")]
+    Store(String),
+    #[error("invalid grounding configuration: {0}")]
+    InvalidConfig(String),
+    #[error("memory error: {0}")]
+    Memory(#[from] noema_memory::MemoryError),
+    #[error("ingest error: {0}")]
+    Ingest(#[from] noema_ingest::IngestError),
+}

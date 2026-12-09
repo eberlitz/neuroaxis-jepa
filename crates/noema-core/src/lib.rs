@@ -9,6 +9,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+/// Standard conceptual latent dimensionality for grounded `noema` embeddings.
+pub const DEFAULT_CONCEPT_DIM: usize = 256;
+
 /// Language-agnostic identifier for an internal semantic concept.
 ///
 /// Concepts are *not* English strings; lexical surface forms in any language
@@ -84,6 +87,17 @@ pub enum SemanticCategory {
     Unknown,
 }
 
+/// Directed/undirected ontological relation kind between grounded concepts (e.g. from WordNet).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SemanticRelationKind {
+    Hypernym,
+    Hyponym,
+    Meronym,
+    Holonym,
+    Similar,
+    Associated,
+}
+
 /// Metadata for a conceptual node stored in `noema-memory`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConceptNode {
@@ -91,6 +105,7 @@ pub struct ConceptNode {
     pub category: SemanticCategory,
     pub canonical_pos: PartOfSpeech,
     pub definition: Option<String>,
+    pub synset_key: Option<String>,
     pub has_visual_prototype: bool,
     pub origin_epoch: u64,
 }
@@ -168,6 +183,96 @@ pub fn tokenize_words(text: &str) -> Vec<String> {
         .map(normalize_token)
         .filter(|tok| !tok.is_empty())
         .collect()
+}
+
+/// Generates candidate base English lemmas for an inflected surface token.
+///
+/// Used as a lightweight morphological fallback after explicit lexicon and
+/// WordNet `*.exc` exception lookups so inflected utterances (e.g. `"walked"`)
+/// resolve onto WordNet base synsets (`"walk"`).
+pub fn english_lemma_candidates(token: &str) -> Vec<String> {
+    let norm = normalize_token(token);
+    if norm.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![norm.clone()];
+    let irregular = match norm.as_str() {
+        "went" | "gone" | "going" => Some("go"),
+        "walked" | "walking" | "walks" => Some("walk"),
+        "traveled" | "travelled" | "traveling" | "travelling" => Some("travel"),
+        "saw" | "seen" => Some("see"),
+        "ran" | "running" => Some("run"),
+        "entered" | "entering" | "enters" => Some("enter"),
+        "arrived" | "arriving" | "arrives" => Some("arrive"),
+        "opened" | "opening" | "opens" => Some("open"),
+        "was" | "were" | "been" | "am" | "are" | "is" => Some("be"),
+        "mice" => Some("mouse"),
+        "leaves" => Some("leaf"),
+        "wolves" => Some("wolf"),
+        "children" => Some("child"),
+        "men" => Some("man"),
+        "women" => Some("woman"),
+        "trees" => Some("tree"),
+        "beaches" => Some("beach"),
+        "oceans" => Some("ocean"),
+        "forests" => Some("forest"),
+        "cities" => Some("city"),
+        _ => None,
+    };
+    if let Some(base) = irregular {
+        if !out.iter().any(|c| c == base) {
+            out.push(base.to_string());
+        }
+    }
+
+    if let Some(stem) = norm.strip_suffix("ies") {
+        if stem.len() >= 2 {
+            out.push(format!("{stem}y"));
+        }
+    }
+    if let Some(stem) = norm.strip_suffix("ied") {
+        if stem.len() >= 2 {
+            out.push(format!("{stem}y"));
+        }
+    }
+    if let Some(stem) = norm.strip_suffix("ed") {
+        if stem.len() >= 2 {
+            out.push(stem.to_string());
+            out.push(format!("{stem}e"));
+            let bytes = stem.as_bytes();
+            if bytes.len() >= 2 && bytes[bytes.len() - 1] == bytes[bytes.len() - 2] {
+                out.push(stem[..stem.len() - 1].to_string());
+            }
+        }
+    }
+    if let Some(stem) = norm.strip_suffix("ing") {
+        if stem.len() >= 2 {
+            out.push(stem.to_string());
+            out.push(format!("{stem}e"));
+            let bytes = stem.as_bytes();
+            if bytes.len() >= 2 && bytes[bytes.len() - 1] == bytes[bytes.len() - 2] {
+                out.push(stem[..stem.len() - 1].to_string());
+            }
+        }
+    }
+    if let Some(stem) = norm.strip_suffix("es") {
+        if stem.len() >= 2 {
+            out.push(stem.to_string());
+        }
+    }
+    if let Some(stem) = norm.strip_suffix('s') {
+        if stem.len() >= 2 && !norm.ends_with("ss") {
+            out.push(stem.to_string());
+        }
+    }
+
+    let mut deduped = Vec::with_capacity(out.len());
+    for item in out {
+        if !deduped.contains(&item) {
+            deduped.push(item);
+        }
+    }
+    deduped
 }
 
 /// Computes the Euclidean (L2) norm of a slice.

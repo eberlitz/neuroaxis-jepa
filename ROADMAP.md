@@ -16,13 +16,13 @@ Este roadmap quebra a arquitetura do `noema` em **7 marcos independentes**. Cada
 
 ---
 
-## Milestone 1 — Pipeline Real de Léxico & Grounding Multimodal
-- **Objetivo:** Substituir o mini-léxico de semente por um dicionário real completo (WordNet + Wiktionary) ancorado em imagens reais.
-- **Tarefas:**
-  1. Criar crate `noema-ingest` para parsear WordNet (`synsets`, definições, classes gramaticais e relações *hypernym/meronym*) em inglês.
-  2. Integrar um *backbone* visual único compartilhado (ex.: MobileCLIP/ViT leve exportado para ONNX/Burn, rodando congelado como "retina") para gerar vetores de imagem em datasets abertos (ex.: subconjunto do OpenImages / ImageNet / COCO).
-  3. Treinar um **Projetor Conceitual Contrastivo (`256d`)** na Radeon 8060S (loss InfoNCE) alinhando `definição + POS + imagem` no mesmo espaço vetorial.
-- **Critério de sucesso:** Dada uma imagem inédita ou definição textual, o ranking Top-5 no espaço `256d` recupera o `ConceptId` correto com precisão verificável em conjunto de validação.
+## Milestone 1 — Pipeline Real de Léxico & Grounding Multimodal *(Concluído)*
+- **Objetivo:** Substituir o mini-léxico de semente por um dicionário real completo (Princeton WordNet 3.0) ancorado em imagens reais (CIFAR-100).
+- **Entregas:**
+  1. Crate `noema-ingest`: download e parsing streaming de **WordNet 3.0** (`117.659` synsets, definições, `lex_filenum`, ponteiros semânticos e tabelas de exceções morfológicas) e **CIFAR-100 Binary** (`50.000` imagens de treino + `10.000` de teste), com alinhamento determinístico 1-para-1 das 100 classes visuais aos synsets nominais do WordNet.
+  2. Crate `noema-grounding`: `VisionBackbone` convolucional único compartilhado (`Conv2d` + `GroupNorm` + blocos residuais) + `DefinitionProjector` (lemas, glosas, POS e categoria semântica) projetando ambos no mesmo espaço **`256d`** via perda contrastiva dupla **InfoNCE** na Radeon 8060S.
+  3. Hidratação completa (`hydrate_grounded_memory`) carregando ~`4.000` conceitos reais do WordNet, sinapses de hiperonímia/meronímia e protótipos visuais em `AssociativeMemory(256)` para o loop contínuo `grounded-demo`.
+- **Critério de sucesso:** Top-5 > 60% em imagens inéditas de validação (`test.bin`) e definições com lema mascarado, mais `grounded-demo` rodando em `256d` sobre fotos reais.
 
 ---
 

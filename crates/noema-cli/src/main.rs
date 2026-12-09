@@ -1,12 +1,20 @@
-//! CLI entrypoint for `noema`: hardware GPU checks (`doctor`) and cognitive loop demo (`demo`).
+//! CLI entrypoint for `noema`: GPU diagnostics, Milestone 0 demo, and Milestone 1
+//! WordNet 3.0 + CIFAR-100 `256d` multimodal grounding & live cognitive showcase.
 
 use std::fs;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
 use burn::prelude::*;
 use burn::tensor::DeviceKind;
-use noema_core::{CognitiveAction, EpochTelemetry, LanguageTag, SensoryInput};
+use noema_core::{CognitiveAction, DEFAULT_CONCEPT_DIM, EpochTelemetry, LanguageTag, SensoryInput};
+use noema_grounding::eval::{encode_concepts_matrix, query_free_text_top_k};
+use noema_grounding::{
+    ConceptualGroundingModel, GroundingTrainConfig, SelectedLexicon, build_image_batch,
+    evaluate_grounding, hydrate_grounded_memory, top_k_cosine, train_grounding,
+};
+use noema_ingest::{Cifar100Dataset, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
 use noema_memory::seed_english_lexicon;
 use noema_workspace::{CognitiveEngine, WorkspaceConfig, WorkspaceModel, train_jepa_steps};
 
@@ -17,6 +25,8 @@ fn main() -> ExitCode {
     let result = match cmd {
         "doctor" => run_doctor(),
         "demo" => run_demo(),
+        "train-grounding" => run_train_grounding(&args[2..]),
+        "grounded-demo" => run_grounded_demo(&args[2..]),
         "help" | "--help" | "-h" => {
             print_usage();
             Ok(())
@@ -37,8 +47,38 @@ fn print_usage() {
     println!("noema — continuous associative stream-of-consciousness prototype");
     println!();
     println!("USAGE:");
-    println!("  noema doctor   Verify AMD Strix Halo Vulkan/WGPU GPU compute & autodiff");
-    println!("  noema demo     Run the 4-act cognitive stream-of-consciousness demo on GPU");
+    println!("  noema doctor                                   Verify Strix Halo Vulkan GPU & autodiff");
+    println!("  noema demo                                     Run the Milestone 0 64d cognitive demo");
+    println!("  noema train-grounding [--epochs N] [--concepts M]  Download WordNet+CIFAR100 & train 256d model");
+    println!("  noema grounded-demo                            Run 4-act 256d demo with real WordNet + CIFAR-100");
+}
+
+fn default_data_root() -> PathBuf {
+    if let Ok(custom) = std::env::var("NOEMA_DATA_DIR") {
+        return PathBuf::from(custom);
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|root| root.join("data"))
+        .unwrap_or_else(|| PathBuf::from("data"))
+}
+
+fn parse_usize_flag(args: &[String], flag: &str, default: usize) -> Result<usize, String> {
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == flag {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| format!("missing value after {flag}"))?;
+            return val
+                .parse::<usize>()
+                .map_err(|e| format!("invalid integer for {flag}: {e}"));
+        }
+        i += 1;
+    }
+    Ok(default)
 }
 
 fn read_sysfs_gib(path: &str) -> Option<f64> {
@@ -94,21 +134,20 @@ fn print_hardware_report(adapter_desc: &str) {
 fn build_warmup_sequences(mem: &noema_memory::AssociativeMemory) -> Vec<Vec<Vec<f32>>> {
     let en = LanguageTag::en();
     let sample_chains = [
-        ["traveler", "walked", "beach", "ocean"],
-        ["traveler", "entered", "forest", "tree"],
-        ["maria", "entered", "kitchen", "fridge"],
-        ["traveler", "saw", "river", "water"],
+        ["traveler", "walk", "beach", "ocean"],
+        ["traveler", "enter", "forest", "tree"],
+        ["traveler", "enter", "kitchen", "fridge"],
+        ["traveler", "see", "river", "water"],
     ];
 
     let mut sequences = Vec::new();
     for chain in sample_chains {
         let mut seq = Vec::new();
         for word in chain {
-            if let Some(hits) = mem.lookup_lexeme(&en, word) {
-                if let Some(&(cid, _)) = hits.first() {
-                    if let Some(emb) = mem.concept_embedding(cid) {
-                        seq.push(emb.to_vec());
-                    }
+            let hits = mem.resolve_lexeme(&en, word);
+            if let Some(&(cid, _)) = hits.first() {
+                if let Some(emb) = mem.concept_embedding(cid) {
+                    seq.push(emb.to_vec());
                 }
             }
         }
@@ -131,7 +170,10 @@ fn run_doctor() -> Result<(), String> {
     train_device.seed(42);
     let model = WorkspaceModel::new(&config, &train_device);
 
-    println!("Running 25 JEPA GPU autodiff training steps (dim={}, slots={})...", config.dim, config.num_slots);
+    println!(
+        "Running 25 JEPA GPU autodiff training steps (dim={}, slots={})...",
+        config.dim, config.num_slots
+    );
     let start = Instant::now();
     let (_trained, init_loss, final_loss) =
         train_jepa_steps(model, &config, &sequences, 25, 0.025, &train_device)
@@ -150,6 +192,320 @@ fn run_doctor() -> Result<(), String> {
         ));
     }
     println!("Status: OK (Vulkan compute + Autodiff verified in GPU VRAM)");
+    Ok(())
+}
+
+fn run_train_grounding(args: &[String]) -> Result<(), String> {
+    let epochs = parse_usize_flag(args, "--epochs", 12)?;
+    let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
+    let data_root = default_data_root();
+    let cache_dir = data_root.join("cache");
+    let ckpt_path = data_root.join("checkpoints").join("grounding_256d.bpk");
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+
+    println!("=== Preparing Real Datasets (WordNet 3.0 + CIFAR-100) ===");
+    println!("Cache directory: {}", cache_dir.display());
+    let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset setup failed: {e}"))?;
+
+    let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
+        .map_err(|e| format!("WordNet parse failed: {e}"))?;
+    let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
+        .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
+    let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
+        .map_err(|e| format!("CIFAR-WordNet alignment failed: {e}"))?;
+    let lexicon = SelectedLexicon::build(&wn, &cifar_keys, max_concepts);
+
+    println!(
+        "WordNet 3.0 parsed:   {} synsets, {} unique lemmas, {} irregular exceptions",
+        wn.synsets.len(),
+        wn.lemma_index.len(),
+        wn.exceptions.len()
+    );
+    println!(
+        "CIFAR-100 loaded:     {} train + {} test images across {} fine classes",
+        cifar.train.num_images,
+        cifar.test.num_images,
+        cifar.fine_names.len()
+    );
+    println!(
+        "Aligned & Subgraph:   {}/100 CIFAR-WordNet links | {} curated concepts | {} relation edges",
+        cifar_keys.len(),
+        lexicon.concepts.len(),
+        lexicon.relation_edges.len()
+    );
+    println!();
+
+    let cfg = GroundingTrainConfig {
+        dim: DEFAULT_CONCEPT_DIM,
+        epochs,
+        ..GroundingTrainConfig::default()
+    };
+    let train_device = gpu_device.clone().autodiff();
+    train_device.seed(42);
+    let model = ConceptualGroundingModel::new(cfg.dim, &train_device);
+
+    println!(
+        "=== Training 256d Shared Vision + Definition Projector on GPU ({epochs} epochs) ==="
+    );
+    let (trained_model, _reports) =
+        train_grounding(model, &lexicon, &cifar.train, &cfg, &train_device, |rep| {
+            println!(
+                "Epoch {:02}/{:02} | loss={:.4} (vis={:.4}, def={:.4}) | lr={:.5} | {:.2}s",
+                rep.epoch,
+                epochs,
+                rep.avg_loss,
+                rep.avg_vis_loss,
+                rep.avg_def_loss,
+                rep.learning_rate,
+                rep.elapsed_secs
+            );
+        })
+        .map_err(|e| format!("grounding training failed: {e}"))?;
+
+    trained_model
+        .save_checkpoint(&ckpt_path)
+        .map_err(|e| format!("checkpoint save failed: {e}"))?;
+    println!("\nSaved 256d grounding checkpoint: {}", ckpt_path.display());
+
+    println!("\n=== Held-Out Validation Evaluation ===");
+    let metrics = evaluate_grounding(&trained_model, &lexicon, &cifar.test, &gpu_device)
+        .map_err(|e| format!("evaluation failed: {e}"))?;
+    println!(
+        "Unseen CIFAR-100 Test Images ({}):  Top-1 = {:.2}% | Top-5 = {:.2}% (random = 1.0% / 5.0%)",
+        metrics.evaluated_images,
+        metrics.image_top1 * 100.0,
+        metrics.image_top5 * 100.0
+    );
+    println!(
+        "Masked-Headword Raw Gloss (100 vis): Top-1 = {:.2}% | Top-5 = {:.2}%",
+        metrics.masked_def_100_top1 * 100.0,
+        metrics.masked_def_100_top5 * 100.0
+    );
+    println!(
+        "Masked-Headword Raw Gloss ({} all): Top-1 = {:.2}% | Top-5 = {:.2}%",
+        metrics.evaluated_concepts,
+        metrics.masked_def_all_top1 * 100.0,
+        metrics.masked_def_all_top5 * 100.0
+    );
+
+    // Qualitative checks on unseen test images and free-form descriptions
+    let infer_device = gpu_device.without_autodiff();
+    let valid_model = trained_model.valid().to_device(&infer_device);
+    let vis_refs: Vec<&_> = lexicon
+        .cifar_indices
+        .iter()
+        .map(|&idx| &lexicon.concepts[idx])
+        .collect();
+    let vis_vecs = encode_concepts_matrix(&valid_model, &vis_refs, false, &infer_device)
+        .map_err(|e| format!("concept matrix failed: {e}"))?;
+    let all_refs: Vec<&_> = lexicon.concepts.iter().collect();
+    let all_vecs = encode_concepts_matrix(&valid_model, &all_refs, false, &infer_device)
+        .map_err(|e| format!("all concept matrix failed: {e}"))?;
+
+    println!("\n=== Qualitative Unseen Test Images -> Top-5 WordNet Concepts ===");
+    for target_name in ["sea", "forest", "tiger", "bicycle", "castle"] {
+        if let Some(fine_idx) = cifar.fine_names.iter().position(|n| n == target_name) {
+            if let Some(&test_img_idx) = cifar.test.indices_for_fine_class(fine_idx).first() {
+                if let Some(slice) = cifar.test.image_slice(test_img_idx) {
+                    let img_t = build_image_batch(&[slice], None, &infer_device);
+                    let emb = valid_model
+                        .vision
+                        .forward(img_t)
+                        .try_into_data()
+                        .map_err(|e| e.to_string())?
+                        .try_to_vec::<f32>()
+                        .map_err(|e| e.to_string())?;
+                    let top5 = top_k_cosine(&emb, &vis_vecs, DEFAULT_CONCEPT_DIM, 5);
+                    let labels: Vec<String> = top5
+                        .iter()
+                        .map(|&(idx, score)| {
+                            let syn = vis_refs[idx];
+                            format!("{}({:.2})", syn.lemmas[0], score)
+                        })
+                        .collect();
+                    println!("Test photo [true='{target_name}'] -> [{}]", labels.join(", "));
+                }
+            }
+        }
+    }
+
+    println!("\n=== Qualitative Free-Form Definitions -> Top-5 WordNet Concepts ===");
+    for query in [
+        "large body of salt water",
+        "dense woodland of tall trees",
+        "four-legged striped wild predator cat",
+        "tall fortified medieval residence with towers",
+    ] {
+        let top5 = query_free_text_top_k(&valid_model, query, &all_vecs, 5, &infer_device)
+            .map_err(|e| format!("text query failed: {e}"))?;
+        let labels: Vec<String> = top5
+            .iter()
+            .map(|&(idx, score)| {
+                let syn = &lexicon.concepts[idx];
+                format!("{}({:.2})", syn.lemmas[0], score)
+            })
+            .collect();
+        println!("Query \"{query}\" -> [{}]", labels.join(", "));
+    }
+
+    Ok(())
+}
+
+fn run_grounded_demo(args: &[String]) -> Result<(), String> {
+    let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
+    let data_root = default_data_root();
+    let cache_dir = data_root.join("cache");
+    let ckpt_path = data_root.join("checkpoints").join("grounding_256d.bpk");
+
+    if !ckpt_path.is_file() {
+        return Err(format!(
+            "missing checkpoint '{}'. Run `noema train-grounding` first.",
+            ckpt_path.display()
+        ));
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+
+    let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset error: {e}"))?;
+    let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
+        .map_err(|e| format!("WordNet parse failed: {e}"))?;
+    let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
+        .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
+    let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
+        .map_err(|e| format!("alignment failed: {e}"))?;
+    let lexicon = SelectedLexicon::build(&wn, &cifar_keys, max_concepts);
+
+    let infer_device = gpu_device.clone().without_autodiff();
+    let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&ckpt_path)
+        .map_err(|e| format!("failed to load checkpoint: {e}"))?;
+
+    println!("Hydrating AssociativeMemory(256d) from WordNet 3.0 + CIFAR-100 prototypes...");
+    let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
+        .map_err(|e| format!("hydration failed: {e}"))?;
+    println!(
+        "Hydrated {} real WordNet concepts into 256d associative memory.\n",
+        mem.concept_count()
+    );
+
+    let ws_config = WorkspaceConfig {
+        num_slots: 8,
+        dim: DEFAULT_CONCEPT_DIM,
+        memory_decay: 0.05,
+    };
+    let sequences = build_warmup_sequences(&mem);
+    let train_device = gpu_device.clone().autodiff();
+    let raw_ws = WorkspaceModel::new(&ws_config, &train_device);
+    let (trained_ws, init_loss, final_loss) =
+        train_jepa_steps(raw_ws, &ws_config, &sequences, 30, 0.02, &train_device)
+            .map_err(|e| format!("256d workspace warmup failed: {e}"))?;
+    println!("256d JEPA Workspace warmup loss: {init_loss:.6} -> {final_loss:.6}\n");
+
+    let mut engine = CognitiveEngine::new(trained_ws, mem, ws_config, gpu_device);
+    let en = LanguageTag::en();
+    let pt = LanguageTag::pt();
+
+    // Helper to encode a real unseen CIFAR-100 test image live using VisionBackbone.
+    let encode_test_photo = |fine_name: &str| -> Result<(usize, Vec<f32>), String> {
+        let fine_idx = cifar
+            .fine_names
+            .iter()
+            .position(|n| n == fine_name)
+            .ok_or_else(|| format!("unknown CIFAR class '{fine_name}'"))?;
+        let test_idx = *cifar
+            .test
+            .indices_for_fine_class(fine_idx)
+            .first()
+            .ok_or_else(|| format!("no test image for '{fine_name}'"))?;
+        let slice = cifar
+            .test
+            .image_slice(test_idx)
+            .ok_or_else(|| "missing image slice".to_string())?;
+        let img_t = build_image_batch(&[slice], None, &infer_device);
+        let vec = grounding_model
+            .vision
+            .forward(img_t)
+            .try_into_data()
+            .map_err(|e| e.to_string())?
+            .try_to_vec::<f32>()
+            .map_err(|e| e.to_string())?;
+        Ok((test_idx, vec))
+    };
+
+    println!("=== Act 1: Real Unseen Test Photograph -> Live Visual Perception + Idle Stream ===");
+    let (sea_test_idx, sea_vec) = encode_test_photo("sea")?;
+    println!("Feeding unseen CIFAR-100 test.bin[{sea_test_idx}] ('sea' photo, no label hint)...");
+    let t_vis = engine
+        .step(SensoryInput::VisualPrototype {
+            embedding: sea_vec,
+            label_hint: None,
+        })
+        .map_err(|e| format!("visual step failed: {e}"))?;
+    print_telemetry(&t_vis);
+    for _ in 0..2 {
+        let t_idle = engine
+            .step(SensoryInput::Idle)
+            .map_err(|e| format!("idle step failed: {e}"))?;
+        print_telemetry(&t_idle);
+    }
+    println!();
+
+    println!("=== Act 2: English Narrative Resolved Against Real WordNet 3.0 ===");
+    let t_narr = engine
+        .step(SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "the traveler walked toward the forest".to_string(),
+        })
+        .map_err(|e| format!("narrative step failed: {e}"))?;
+    print_telemetry(&t_narr);
+    println!();
+
+    println!("=== Act 3: Zero-Shot Location Induction Inside 256d WordNet Memory ===");
+    let t_ind = engine
+        .step(SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "the traveler walked toward valdris".to_string(),
+        })
+        .map_err(|e| format!("induction step failed: {e}"))?;
+    print_telemetry(&t_ind);
+    let t_q = engine
+        .step(SensoryInput::Utterance {
+            lang: en,
+            text: "valdris".to_string(),
+        })
+        .map_err(|e| format!("query step failed: {e}"))?;
+    print_telemetry(&t_q);
+    println!();
+
+    println!("=== Act 4: Grounding Portuguese (\"floresta\") from Unseen CIFAR-100 Photo ===");
+    let (forest_test_idx, forest_vec) = encode_test_photo("forest")?;
+    println!("Feeding unseen CIFAR-100 test.bin[{forest_test_idx}] ('forest' photo) + pt:\"floresta\"...");
+    let t_mm = engine
+        .step(SensoryInput::MultimodalEpisode {
+            lang: pt.clone(),
+            text: "floresta".to_string(),
+            visual_embedding: forest_vec,
+        })
+        .map_err(|e| format!("multimodal episode failed: {e}"))?;
+    print_telemetry(&t_mm);
+
+    for _ in 0..20 {
+        engine
+            .step(SensoryInput::Idle)
+            .map_err(|e| format!("idle decay failed: {e}"))?;
+    }
+
+    let t_pt = engine
+        .step(SensoryInput::Utterance {
+            lang: pt,
+            text: "floresta".to_string(),
+        })
+        .map_err(|e| format!("Portuguese utterance failed: {e}"))?;
+    print_telemetry(&t_pt);
+
     Ok(())
 }
 
@@ -191,7 +547,9 @@ fn print_telemetry(t: &EpochTelemetry) {
                 println!("           action=InternalRuminate");
             }
             CognitiveAction::FocusAssociation { target, strength } => {
-                println!("           action=FocusAssociation(target={target}, strength={strength:.2})");
+                println!(
+                    "           action=FocusAssociation(target={target}, strength={strength:.2})"
+                );
             }
             CognitiveAction::InduceConcept {
                 surface,

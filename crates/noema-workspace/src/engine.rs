@@ -133,7 +133,7 @@ impl CognitiveEngine {
             } => {
                 input_summary = format!("VisualPrototype(dim={})", embedding.len());
                 let vis_norm = l2_normalize(embedding);
-                let matches = self.memory.match_visual_prototype(&vis_norm, 0.70);
+                let matches = self.memory.match_visual_prototype(&vis_norm, 0.25);
                 for &(cid, sim) in matches.iter().take(3) {
                     direct_active.push((cid, sim));
                 }

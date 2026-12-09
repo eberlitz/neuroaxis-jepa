@@ -36,22 +36,21 @@ impl SyntacticLocationSpecialist {
         let mut is_unknown: Vec<bool> = Vec::with_capacity(tokens.len());
 
         for tok in &tokens {
-            if let Some(hits) = memory.lookup_lexeme(lang, tok) {
-                if let Some(&(cid, conf)) = hits.first() {
-                    let pos = memory
-                        .concept(cid)
-                        .map(|c| c.canonical_pos)
-                        .unwrap_or(PartOfSpeech::Unknown);
-                    let weight = match pos {
-                        PartOfSpeech::Determiner | PartOfSpeech::Conjunction => 0.25,
-                        PartOfSpeech::SpatialPreposition | PartOfSpeech::Preposition => 0.55,
-                        _ => conf.clamp(0.5, 1.0),
-                    };
-                    active_concepts.push((cid, weight));
-                    resolved_pos.push(pos);
-                    is_unknown.push(false);
-                    continue;
-                }
+            let hits = memory.resolve_lexeme(lang, tok);
+            if let Some(&(cid, conf)) = hits.first() {
+                let pos = memory
+                    .concept(cid)
+                    .map(|c| c.canonical_pos)
+                    .unwrap_or(PartOfSpeech::Unknown);
+                let weight = match pos {
+                    PartOfSpeech::Determiner | PartOfSpeech::Conjunction => 0.25,
+                    PartOfSpeech::SpatialPreposition | PartOfSpeech::Preposition => 0.55,
+                    _ => conf.clamp(0.5, 1.0),
+                };
+                active_concepts.push((cid, weight));
+                resolved_pos.push(pos);
+                is_unknown.push(false);
+                continue;
             }
             resolved_pos.push(PartOfSpeech::Unknown);
             is_unknown.push(true);
@@ -125,7 +124,7 @@ impl MultimodalLanguageSpecialist {
         let mut active_concepts: Vec<(ConceptId, f32)> = Vec::new();
         let mut actions: Vec<CognitiveAction> = Vec::new();
 
-        let visual_matches = memory.match_visual_prototype(visual_embedding, 0.70);
+        let visual_matches = memory.match_visual_prototype(visual_embedding, 0.25);
         for &(cid, sim) in visual_matches.iter().take(3) {
             active_concepts.push((cid, sim));
         }

@@ -1,0 +1,13 @@
+[package]
+name = "noema-grounding"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+noema-core = { path = "../noema-core" }
+noema-memory = { path = "../noema-memory" }
+noema-ingest = { path = "../noema-ingest" }
+burn.workspace = true
+serde.workspace = true
+thiserror.workspace = true

@@ -4468,6 +4468,8 @@ version = "0.1.0"
 dependencies = [
  "burn",
  "noema-core",
+ "noema-grounding",
+ "noema-ingest",
  "noema-memory",
  "noema-workspace",
  "serde_json",
@@ -4478,6 +4480,29 @@ name = "noema-core"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "noema-grounding"
+version = "0.1.0"
+dependencies = [
+ "burn",
+ "noema-core",
+ "noema-ingest",
+ "noema-memory",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "noema-ingest"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "noema-core",
+ "tar",
+ "thiserror 2.0.21",
+ "ureq 3.6.0",
 ]
 
 [[package]]
@@ -7298,6 +7323,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d14ef2a0a9a4a8ae4425f87bf7e33a29dcbb7ccfa382d5becaae62dca7e588a4"
 dependencies = [
  "base64 0.23.1",
+ "flate2",
  "log",
  "percent-encoding",
  "rustls",

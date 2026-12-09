@@ -14,7 +14,8 @@ use std::collections::{HashMap, VecDeque};
 
 use noema_core::{
     ConceptId, ConceptNode, LanguageTag, PartOfSpeech, SemanticCategory, blend_unit_vecs,
-    cosine_similarity, deterministic_unit_vec, l2_normalize, normalize_token, stable_hash,
+    cosine_similarity, deterministic_unit_vec, english_lemma_candidates, l2_normalize,
+    normalize_token, stable_hash,
 };
 use thiserror::Error;
 
@@ -36,6 +37,7 @@ pub struct AssociativeMemory {
     visual_prototypes: HashMap<ConceptId, Vec<f32>>,
     lexicon: HashMap<(LanguageTag, String), Vec<(ConceptId, f32)>>,
     reverse_lexicon: HashMap<(ConceptId, LanguageTag), Vec<(String, f32)>>,
+    exceptions: HashMap<(LanguageTag, String), String>,
     synapses: HashMap<ConceptId, HashMap<ConceptId, f32>>,
     episodes: VecDeque<Vec<f32>>,
     max_episodes: usize,
@@ -54,6 +56,7 @@ impl AssociativeMemory {
             visual_prototypes: HashMap::new(),
             lexicon: HashMap::new(),
             reverse_lexicon: HashMap::new(),
+            exceptions: HashMap::new(),
             synapses: HashMap::new(),
             episodes: VecDeque::new(),
             max_episodes: 256,
@@ -91,6 +94,30 @@ impl AssociativeMemory {
         visual_prototype: Option<Vec<f32>>,
         origin_epoch: u64,
     ) -> Result<ConceptId, MemoryError> {
+        self.insert_concept_with_synset(
+            category,
+            canonical_pos,
+            definition,
+            None,
+            embedding,
+            visual_prototype,
+            origin_epoch,
+        )
+    }
+
+    /// Registers a concept with an optional WordNet synset identifier, conceptual embedding,
+    /// and optional visual prototype.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_concept_with_synset(
+        &mut self,
+        category: SemanticCategory,
+        canonical_pos: PartOfSpeech,
+        definition: Option<String>,
+        synset_key: Option<String>,
+        embedding: Vec<f32>,
+        visual_prototype: Option<Vec<f32>>,
+        origin_epoch: u64,
+    ) -> Result<ConceptId, MemoryError> {
         if embedding.len() != self.dim {
             return Err(MemoryError::DimensionMismatch {
                 expected: self.dim,
@@ -114,6 +141,7 @@ impl AssociativeMemory {
             category,
             canonical_pos,
             definition,
+            synset_key,
             has_visual_prototype: visual_prototype.is_some(),
             origin_epoch,
         };
@@ -126,6 +154,40 @@ impl AssociativeMemory {
         }
 
         Ok(id)
+    }
+
+    /// Registers an irregular morphological exception (`inflected -> base_lemma`) for `lang`.
+    pub fn register_inflection(&mut self, lang: LanguageTag, inflected: &str, base_lemma: &str) {
+        let inf = normalize_token(inflected);
+        let base = normalize_token(base_lemma);
+        if !inf.is_empty() && !base.is_empty() && inf != base {
+            self.exceptions.insert((lang, inf), base);
+        }
+    }
+
+    /// Resolves a surface token to candidate `(ConceptId, confidence)` pairs, checking exact
+    /// lexical entries first, then registered irregular exceptions, then English lemma candidates.
+    pub fn resolve_lexeme(&self, lang: &LanguageTag, surface: &str) -> Vec<(ConceptId, f32)> {
+        let norm = normalize_token(surface);
+        if norm.is_empty() {
+            return Vec::new();
+        }
+        if let Some(hits) = self.lexicon.get(&(lang.clone(), norm.clone())) {
+            return hits.clone();
+        }
+        if let Some(base) = self.exceptions.get(&(lang.clone(), norm.clone())) {
+            if let Some(hits) = self.lexicon.get(&(lang.clone(), base.clone())) {
+                return hits.clone();
+            }
+        }
+        if lang.as_str() == "en" {
+            for candidate in english_lemma_candidates(&norm) {
+                if let Some(hits) = self.lexicon.get(&(lang.clone(), candidate)) {
+                    return hits.clone();
+                }
+            }
+        }
+        Vec::new()
     }
 
     /// Returns metadata for a concept if present.
@@ -599,5 +661,40 @@ mod tests {
             "expected 'ocean' and 'sand' in recalls for 'beach', got {:?}",
             recalled_labels
         );
+    }
+
+    #[test]
+    fn resolve_lexeme_handles_exceptions_and_inflections() {
+        let mut mem = AssociativeMemory::new(16);
+        let en = LanguageTag::en();
+        let goose_id = mem
+            .insert_concept_with_synset(
+                SemanticCategory::LivingBeing,
+                PartOfSpeech::Noun,
+                Some("web-footed swimming bird".to_string()),
+                Some("n:01855672".to_string()),
+                deterministic_unit_vec(1, 16),
+                None,
+                0,
+            )
+            .unwrap();
+        mem.bind_lexeme_hebbian("goose", en.clone(), goose_id, 0.9);
+        mem.register_inflection(en.clone(), "geese", "goose");
+
+        let walk_id = mem
+            .insert_concept(
+                SemanticCategory::Action,
+                PartOfSpeech::MotionVerb,
+                Some("use one's feet to advance".to_string()),
+                deterministic_unit_vec(2, 16),
+                None,
+                0,
+            )
+            .unwrap();
+        mem.bind_lexeme_hebbian("walk", en.clone(), walk_id, 0.9);
+
+        assert_eq!(mem.resolve_lexeme(&en, "geese")[0].0, goose_id);
+        assert_eq!(mem.resolve_lexeme(&en, "walked")[0].0, walk_id);
+        assert_eq!(mem.resolve_lexeme(&en, "walking")[0].0, walk_id);
     }
 }
