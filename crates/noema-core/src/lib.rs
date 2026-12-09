@@ -156,6 +156,64 @@ impl fmt::Display for SpecialistKind {
     }
 }
 
+/// Autonomous Active Inference policy decision selected per epoch over the Global Workspace.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+pub enum PolicyActionKind {
+    InternalRuminate,
+    FocusAssociation,
+    StoreEpisode,
+    EmitConceptualResponse,
+}
+
+impl PolicyActionKind {
+    /// Fixed ordered list of all 4 Active Inference policy actions.
+    pub const ALL: [Self; 4] = [
+        Self::InternalRuminate,
+        Self::FocusAssociation,
+        Self::StoreEpisode,
+        Self::EmitConceptualResponse,
+    ];
+
+    /// Zero-based index into policy probability arrays (`0..4`).
+    pub const fn index(self) -> usize {
+        match self {
+            Self::InternalRuminate => 0,
+            Self::FocusAssociation => 1,
+            Self::StoreEpisode => 2,
+            Self::EmitConceptualResponse => 3,
+        }
+    }
+
+    /// Maps an index (`0..4`) back to a [`PolicyActionKind`].
+    pub const fn from_index(idx: usize) -> Option<Self> {
+        match idx {
+            0 => Some(Self::InternalRuminate),
+            1 => Some(Self::FocusAssociation),
+            2 => Some(Self::StoreEpisode),
+            3 => Some(Self::EmitConceptualResponse),
+            _ => None,
+        }
+    }
+
+    /// Stable human-readable label used in telemetry, CLI, and GUI inspector.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::InternalRuminate => "internal_ruminate",
+            Self::FocusAssociation => "focus_association",
+            Self::StoreEpisode => "store_episode",
+            Self::EmitConceptualResponse => "emit_response",
+        }
+    }
+}
+
+impl fmt::Display for PolicyActionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 /// Metadata for a conceptual node stored in `noema-memory`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConceptNode {
@@ -217,7 +275,9 @@ pub enum CognitiveAction {
         synapses_pruned: usize,
         mean_degree: f32,
     },
-    /// Emit a conceptual summary grounded in active workspace concepts.
+    /// Intentionally consolidate a salient episodic snapshot in Modern Hopfield memory.
+    StoreEpisode { surprise: f32, active_count: usize },
+    /// Emit a conceptual response grounded in active workspace concepts.
     EmitConceptualResponse {
         active_concepts: Vec<ConceptId>,
         summary: String,
@@ -232,8 +292,11 @@ pub struct EpochTelemetry {
     pub active_concepts: Vec<(ConceptId, String, f32)>,
     pub recalled_associations: Vec<(ConceptId, String, f32)>,
     pub workspace_energy: f32,
+    pub slot_energies: Vec<f32>,
     pub prediction_surprise: f32,
     pub active_specialists: Vec<(SpecialistKind, f32)>,
+    pub policy_probs: [(PolicyActionKind, f32); 4],
+    pub free_energy: f32,
     pub actions: Vec<CognitiveAction>,
 }
 

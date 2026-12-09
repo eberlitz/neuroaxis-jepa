@@ -1,6 +1,6 @@
 # `noema` — Living Architecture & Technical Decisions
 
-> **Status:** Post-Milestone 5 Baseline (2026-12-09)  
+> **Status:** Post-Milestone 6 Baseline (2026-12-09)  
 > **Target Hardware:** Minisforum MS-S1 AI Pro — AMD Strix Halo (`AMD Radeon 8060S Graphics`, `RADV STRIX_HALO` / Mesa 26.2.7 Vulkan 1.4, **32 GiB dedicated VRAM** + **15.48 GiB GTT** / **30 GiB CPU System RAM** with zram)  
 > **Origin:** Evolved directly from the January 2016 conceptual notes preserved in [`ORIGIN_2016.md`](ORIGIN_2016.md).
 
@@ -38,54 +38,54 @@ Instead of predicting surface subword tokens in a stateless request/response pas
 
 ---
 
-## 2. Current System Design (Post-Milestone 5)
+## 2. Current System Design (Post-Milestone 6)
 
 ### 2.1 Workspace Crate Graph
 
 ```text
-                       ┌──────────────────┐
-                       │    noema-cli     │  doctor | demo | train-grounding | train-jepa | train-rim | train-pt | grounded-demo | bench-vram
-                       └────┬────────┬────┘
-                            │        │
-            ┌───────────────▼──┐   ┌─▼──────────────────┐
-            │ noema-workspace  │   │  noema-grounding   │  burn 0.22.1 (wgpu Vulkan / flex CPU)
-            │ Multi-Scale Slots│   │  VisionBackbone    │
-            │ VICReg + BPTT    │   │  DefProjector      │
-            │ RimSpecialistBank│   │  InfoNCE + Hydrate │
-            │ VramMemoryIndex  │   └───────┬──────┬─────┘
-            │ Engine + 4 Specs │           │      │
-            └───────┬──────────┘           │      │
-                    └──────┬───────────────┘      │
-                           ▼                      ▼
-                 ┌──────────────────┐   ┌──────────────────┐
-                 │   noema-memory   │   │   noema-ingest   │  pure Rust (no burn)
-                 │ Flat [N×dim] Vec │   │ WNdb-3.0 Parser  │
-                 │ Hebbian + Homeo  │   │ CIFAR-100 Loader │
-                 │ Hopfield + Sleep │   │ Streaming Fetch  │
-                 └────────┬─────────┘   └────────┬─────────┘
-                          │                      │
-                          └──────────┬───────────┘
+           ┌───────────────────────┐   ┌───────────────────────────┐
+           │       noema-cli       │   │      noema-inspector      │  eframe 0.37 + egui + wgpu
+           │ doctor|train-*|chat.. │   │  Live EEG & Hebbian Graph │
+           └──────────┬────────────┘   └─────────────┬─────────────┘
+                      └──────────────┬───────────────┘
                                      ▼
-                           ┌──────────────────┐
-                           │    noema-core    │  ConceptId, SpecialistKind, SensoryInput,
-                           │                  │  CognitiveAction, DEFAULT_CONCEPT_DIM=256
-                           └──────────────────┘
+             ┌───────────────┬───────┴─────────┐
+             │noema-workspace│   noema-grounding│  burn 0.22.1 (wgpu Vulkan / flex CPU)
+             │Multi-Scale JEPA   VisionBackbone │
+             │RIM+Policy+Gen │   DefProjector   │
+             │VramMemoryIndex│   InfoNCE+Hydrate│
+             └───────┬───────┘─────────┬────────┘
+                     └────────┬────────┘
+                              ▼
+             ┌──────────────────┐   ┌──────────────────┐
+             │   noema-memory   │   │   noema-ingest   │  pure Rust (no burn)
+             │ Flat [N×dim] Vec │   │ WNdb-3.0 Parser  │
+             │ Hebbian + Homeo  │   │ CIFAR-100 Loader │
+             │ Hopfield + CBOR  │   │ Streaming Fetch  │
+             └────────┬─────────┘   └────────┬─────────┘
+                      └──────────┬───────────┘
+                                 ▼
+                       ┌──────────────────┐
+                       │    noema-core    │  ConceptId, SpecialistKind, PolicyActionKind,
+                       │                  │  SensoryInput, CognitiveAction, EEG Telemetry
+                       └──────────────────┘
 ```
 
 | Crate | Path | Neural / GPU | Responsibility |
 |---|---|---|---|
-| `noema-core` | [`crates/noema-core/src/lib.rs`](../crates/noema-core/src/lib.rs) | No | Domain types (`ConceptId`, `SpecialistKind`, `LanguageTag`, `PartOfSpeech`, `SemanticCategory`, `SemanticRelationKind`, `ConceptNode`, `SensoryInput`, `CognitiveAction` incl. `ConsolidateSleep`, `EpochTelemetry` w/ `active_specialists`), UTF-8 `.to_lowercase()` tokenization, POS-tagged English + Portuguese inflection candidates (`english_lemma_candidates_with_pos`, `portuguese_lemma_candidates_with_pos`), L2/cosine/hash primitives, `DEFAULT_CONCEPT_DIM = 256`. |
-| `noema-memory` | [`crates/noema-memory/src/lib.rs`](../crates/noema-memory/src/lib.rs) | No | Dual-tier `AssociativeMemory`: contiguous `[N * dim]` concept embeddings, compact row-indexed Hebbian adjacency graph, multilingual lexicon (`en`, `pt`) + POS-hinted sense disambiguation, `lemmas_for_pos_category`, rich `EpisodicTrace` Hopfield ring buffer (`default 1,024` / `2,048` hydrated), `category_prototype` & `visual_category_similarities`, homeostatic synaptic scaling & symmetric pruning (`apply_homeostasis`), offline sleep consolidation (`consolidate_sleep`), scale-normalized zero-shot `induce_concept`, and expanded starter `seed_english_lexicon`. |
+| `noema-core` | [`crates/noema-core/src/lib.rs`](../crates/noema-core/src/lib.rs) | No | Domain types (`ConceptId`, `SpecialistKind`, `PolicyActionKind`, `LanguageTag`, `PartOfSpeech`, `SemanticCategory`, `SemanticRelationKind`, `ConceptNode`, `SensoryInput`, `CognitiveAction` incl. `ConsolidateSleep` & `StoreEpisode`, `EpochTelemetry` w/ `slot_energies`, `policy_probs`, `free_energy`, `active_specialists`), UTF-8 `.to_lowercase()` tokenization, POS-tagged English + Portuguese inflection candidates, L2/cosine/hash primitives, `DEFAULT_CONCEPT_DIM = 256`. |
+| `noema-memory` | [`crates/noema-memory/src/lib.rs`](../crates/noema-memory/src/lib.rs) | No | Dual-tier `AssociativeMemory`: contiguous `[N * dim]` concept embeddings, compact row-indexed Hebbian adjacency graph, multilingual lexicon (`en`, `pt`) + POS-hinted sense disambiguation, `lemmas_for_pos_category`, `top_neighbors`, `bind_translation_online`, `visual_concept_labels`, CBOR session snapshots (`save_cbor` / `load_cbor`), rich `EpisodicTrace` Hopfield ring buffer, homeostatic synaptic scaling & symmetric pruning (`apply_homeostasis`), offline sleep consolidation (`consolidate_sleep`), and scale-normalized zero-shot `induce_concept`. |
 | `noema-ingest` | [`crates/noema-ingest/src/lib.rs`](../crates/noema-ingest/src/lib.rs) | No | Streaming dataset downloader (`download.rs`), Princeton WordNet 3.0 WNDB parser (`wordnet.rs`), CIFAR-100 binary loader (`cifar100.rs`), and 100/100 coarse-disambiguated CIFAR-to-WordNet alignment. |
 | `noema-grounding` | [`crates/noema-grounding/src/lib.rs`](../crates/noema-grounding/src/lib.rs) | Yes (`burn`) | Feature hashing & CIFAR-100 augmentation (`features.rs`), shared `VisionBackbone` + `DefinitionProjector` (`model.rs`), WordNet subgraph BFS + full-corpus top-up up to `100,000+` synsets (`lexicon.rs`), joint contrastive trainer (`train.rs`), validation & free-text probes (`eval.rs`), `.bpk` checkpointing, and `hydrate_grounded_memory` (`hydrate.rs`) with closed-class POS safety, WordNet hypernym spatial category refinement, core `MotionVerb` sense priority, and spatial `"place"` anchoring. |
-| `noema-workspace` | [`crates/noema-workspace/src/lib.rs`](../crates/noema-workspace/src/lib.rs) | Yes (`burn`) | Multi-timescale `WorkspaceModel` + `.bpk` checkpointing (`model.rs`), VICReg anti-collapse + Truncated BPTT `train_jepa_bptt` + 30-epoch persistence probes (`world_model.rs`), GPU-resident `VramMemoryIndex` (`vram_memory.rs`), competitive Top-2 [`RimSpecialistBank`](../crates/noema-workspace/src/rim.rs) (`rim.rs`), self-supervised language-agnostic [`SyntacticFrameLearner`](../crates/noema-workspace/src/frame_learner.rs) (`frame_learner.rs`), progressive Portuguese L2 curriculum & bilingual transfer evaluator (`curriculum_pt.rs`), language-agnostic bidirectional POS disambiguation & 4-category zero-shot induction (`specialists.rs`), and single-readback `CognitiveEngine` (`engine.rs`). |
-| `noema-cli` | [`crates/noema-cli/src/main.rs`](../crates/noema-cli/src/main.rs) | Yes (`burn`) | Hardware probe (`doctor`), Milestone 0 64d showcase (`demo`), Milestone 1 GPU training (`train-grounding`), Milestone 3 self-supervised JEPA world-model trainer (`train-jepa`), Milestone 4 competitive RIM trainer (`train-rim`), Milestone 5 bilingual EN+PT curriculum trainer & evaluator (`train-pt`), 5-act 256d showcase (`grounded-demo`, auto-loading all 4 checkpoints), and 100k+ VRAM latency & throughput suite (`bench-vram`). |
+| `noema-workspace` | [`crates/noema-workspace/src/lib.rs`](../crates/noema-workspace/src/lib.rs) | Yes (`burn`) | Multi-timescale `WorkspaceModel` + `.bpk` checkpointing (`model.rs`), VICReg anti-collapse + Truncated BPTT `train_jepa_bptt` (`world_model.rs`), GPU-resident `VramMemoryIndex` (`vram_memory.rs`), competitive Top-2 [`RimSpecialistBank`](../crates/noema-workspace/src/rim.rs) (`rim.rs`), Active Inference Actor-Critic [`ActiveInferencePolicy`](../crates/noema-workspace/src/policy.rs) (`policy.rs`), EN/PT compositional [`generate_conceptual_response`](../crates/noema-workspace/src/generator.rs) (`generator.rs`), self-supervised [`SyntacticFrameLearner`](../crates/noema-workspace/src/frame_learner.rs) (`frame_learner.rs`), progressive Portuguese L2 curriculum (`curriculum_pt.rs`), CBOR+JSON live session persistence ([`session.rs`](../crates/noema-workspace/src/session.rs)), bidirectional POS disambiguation & 4-category zero-shot induction (`specialists.rs`), and single-readback `CognitiveEngine` (`engine.rs`). |
+| `noema-cli` | [`crates/noema-cli/src/main.rs`](../crates/noema-cli/src/main.rs) | Yes (`burn`) | Hardware probe (`doctor`), Milestone 0 64d showcase (`demo`), trainers (`train-grounding`, `train-jepa`, `train-rim`, `train-pt`, `train-policy`), interactive bilingual REPL (`chat` with `/lang`, `/see`, `/teach`, `/sleep`, `/save`), 5-act 256d showcase (`grounded-demo`, auto-loading all 5 checkpoints), and 100k+ VRAM benchmark (`bench-vram`). |
+| `noema-inspector` | [`crates/noema-inspector/src/main.rs`](../crates/noema-inspector/src/main.rs) | Yes (`burn` + `eframe`) | Live `egui` + `wgpu` visual EEG Inspector: real-time 8-slot Workspace gauges, RIM Top-2 & Active Inference policy bars, 80-epoch sparklines (Energy, JEPA Surprise, Free Energy), interactive Hebbian node-link activation canvas, multimodal visual stimulus sender, inline translation binder, session persistence, and headless `--smoke-test`. |
 
 ---
 
 ### 2.2 Continuous Epoch Loop (`CognitiveEngine::step`)
 
-`CognitiveEngine` ([`crates/noema-workspace/src/engine.rs`](../crates/noema-workspace/src/engine.rs)) converts both `WorkspaceModel` and `RimSpecialistBank` into strict inference mode (`device.without_autodiff()` + `.valid()`) and mirrors `AssociativeMemory` into GPU buffers via [`VramMemoryIndex`](../crates/noema-workspace/src/vram_memory.rs) (`device = IntegratedGpu(0)`), performing **one packed `[7, dim]` upload** and **one fused 1D GPU-to-CPU readback per epoch** (`Tensor::cat([next_slots, next_pred, next_context, sparse_weights], 0)`).
+`CognitiveEngine` ([`crates/noema-workspace/src/engine.rs`](../crates/noema-workspace/src/engine.rs)) converts `WorkspaceModel`, `RimSpecialistBank`, and `ActiveInferencePolicy` into strict inference mode (`device.without_autodiff()` + `.valid()`) and mirrors `AssociativeMemory` into GPU buffers via [`VramMemoryIndex`](../crates/noema-workspace/src/vram_memory.rs) (`device = IntegratedGpu(0)`), performing **one packed `[7, dim]` upload** and **one fused 1D GPU-to-CPU readback per epoch** (`Tensor::cat([next_slots, next_pred, next_context, sparse_weights, policy_probs, free_energy], 0)`).
 
 Each tick (`step(&mut self, input: SensoryInput)`) executes a deterministic 6-stage epoch:
 
@@ -220,6 +220,14 @@ Transforms modular specialists into **4 independent Recurrent Independent Mechan
 
 ---
 
+### 2.7 Active Inference Policy, Compositional Speech & Live EEG Inspector (`policy.rs` + `generator.rs` + `session.rs` + `noema-inspector`)
+
+- **Autonomous Action Policy ([`policy.rs`](../crates/noema-workspace/src/policy.rs)):** Computes posterior probabilities over `[InternalRuminate, FocusAssociation, StoreEpisode, EmitConceptualResponse]` via $\text{softmax}(\text{actor\_logits} - \gamma \, G(\pi))$ over L2-normalized `[workspace_summary, context_state]` paired with 8 real-time epistemic/pragmatic cues (`PolicyCueFeatures`) and an Actor-Critic value baseline (`data/checkpoints/policy_256d.bpk`). Fuses cleanly into `CognitiveEngine`'s single end-of-step GPU-to-CPU readback along with scalar free energy $F = -\ln \sum_\pi \exp(\text{logit}_\pi)$.
+- **Compositional Language Generator ([`generator.rs`](../crates/noema-workspace/src/generator.rs)):** Replaces bracketed `[label, ...]` summaries with grounded phrases in `"en"` (`Adj + Noun`, `; recalling ...`) and `"pt"` (`Noun + Adj`, `; lembrando ...`), verbalizing zero-shot induction, cross-lingual visual/lexical bindings, narrative clauses, and perceptual scenes directly from `ConceptId` semantic/syntactic roles.
+- **Persistent Live Teaching & Visual Inspector ([`session.rs`](../crates/noema-workspace/src/session.rs), `noema chat`, [`noema-inspector`](../crates/noema-inspector/src/main.rs)):** `AssociativeMemory` serializes its entire `[N * dim]` vectors, Hebbian synapses, visual prototypes, Hopfield episodes, and multilingual lexicons atomically in CBOR (`memory.cbor`) alongside `frame_learner.json` so live conversational teaching (`/lang`, `/see`, `/teach`, `/sleep`) and visual EEG inspection persist cleanly across restarts.
+
+---
+
 ## 3. Architecture Decision Records (ADR Log)
 
 ### ADR-001 — Pure Rust + `burn 0.22.1` (`wgpu` Vulkan + `flex`) Instead of Python/PyTorch/ROCm
@@ -329,11 +337,33 @@ Transforms modular specialists into **4 independent Recurrent Independent Mechan
   3. L2-normalize non-zero `context_hint` vectors inside `AssociativeMemory::induce_concept` before weighted blending with `cat_anchor` (`0.55`) and `surface_basis` (`0.35`).
 - **Consequences:** Teaches Portuguese across `4,072` real WordNet concepts with **`0` duplicate concepts minted**, **`15/15 (100.0%)` English `ConceptId` retention** (`98.2%` Stage 2 / `92.7%` post-sleep recall overlap), **`6/6` PT ConceptId & cluster alignment**, **`36/40 (90.0%)` learned EN** and **`39/40 (97.5%)` learned PT** unseen 40-frame accuracy (`cos = 0.843–0.844`), and **`EN->PT=true | PT->EN=true`** bidirectional cross-lingual transfer while preserving **`3.458 ms/epoch`** at `100,069` VRAM concepts.
 
+### ADR-013 — Active Inference Actor-Critic Policy Head, Compositional Language Generation, CBOR Session Persistence & Visual EEG Inspector (`egui 0.37` + `wgpu 30`)
+- **Status:** Accepted (Milestone 6)
+- **Context:** With bilingual conceptualization and 4 competitive RIM cells working at `~3.5 ms/epoch`, closing the live cognitive loop required autonomous internal/external action arbitration instead of fixed bracketed emission, real compositional responses respecting English vs Portuguese word order, persistent live teaching across runs (`CBOR` + `JSON`), and a real-time EEG inspector compatible with `burn 0.22.1`'s `wgpu 30.0.2` stack on Wayland/X11. Also verified that `burn::store::ModuleRecord::load` retains lazy file-backed tensor references until evaluated, requiring tests to finish model evaluation before unlinking temporary `.bpk` files.
+- **Decision:**
+  1. Add [`ActiveInferencePolicy`](../crates/noema-workspace/src/policy.rs) combining normalized workspace/slow-context representations with expected free energy $G(\pi)$ priors inside `CognitiveEngine`'s single fused GPU-to-CPU readback (no extra sync barriers).
+  2. Add [`generate_conceptual_response`](../crates/noema-workspace/src/generator.rs) assembling phrases from `ConceptNode` grammatical/semantic roles (`en` `Adj+Noun` vs `pt` `Noun+Adj`).
+  3. Add atomic CBOR snapshot persistence (`AssociativeMemory::save_cbor`/`load_cbor`, [`session.rs`](../crates/noema-workspace/src/session.rs)) paired with `noema chat` interactive teaching and [`crates/noema-inspector`](../crates/noema-inspector/src/main.rs) built on `eframe 0.37.0` + `egui 0.37.0` + `wgpu 30.0.2` (with `--smoke-test` headless CI support).
+- **Consequences:** `noema train-policy` hits **`97.7%`** held-out action accuracy (`0.053s/epoch` GPU), `grounded-demo` and `chat` articulate grounded EN/PT thoughts autonomously, `noema-inspector --smoke-test` passes live end-to-end persistence (`4,072 -> 4,073` concepts reloaded cleanly), and `100,069`-concept VRAM epochs stay at **`3.666 ms/epoch` (`p95 = 4.709 ms`)** (`39/39` unit tests, `0` clippy warnings across all 6 crates).
+
 ---
 
 ## 4. Verified Baselines & Benchmark History
 
 All measurements below were directly observed after their respective final commits on `AMD Radeon 8060S Graphics (RADV STRIX_HALO | backend=Vulkan | driver=radv Mesa 26.2.7)`.
+
+### Test & Lint Baseline (Milestone 6, `2026-12-09`)
+- **Tests (`cargo test -- --test-threads=1`):** **39/39 tests passed, 0 failed, 0 compiler warnings** (`noema-core`: 4, `noema-grounding`: 3 in `5.70s`, `noema-ingest`: 2, `noema-inspector`: 0, `noema-memory`: 7 — incl. `associative_memory_cbor_snapshot_roundtrip_preserves_bilingual_state`, `noema-workspace`: 23 in `7.10s` — incl. `active_inference_policy_prefers_ruminate_on_idle_and_respond_on_utterance`, `active_inference_policy_training_improves_accuracy_and_checkpoint_roundtrips`, `generator_respects_en_and_pt_adjective_word_order`, `generator_verbalizes_induction_and_visual_perception`, and `live_session_save_and_reload_preserves_online_portuguese_learning`).
+- **Clippy (`cargo clippy -p noema-core -p noema-memory -p noema-grounding -p noema-workspace -p noema-cli -p noema-inspector --no-deps --all-targets -- -D warnings`):** **exits 0 with 0 warnings**. *(Pre-existing Milestone 1 lints remain only in untouched `noema-ingest/src/cifar100.rs`.)*
+
+### Milestone 6 Active Inference Policy, Inspector & Regression Checks
+- **`train-policy --epochs 25 --concepts 4000` (`4,072` hydrated WordNet `256d` concepts, `1,200` train + `300` held-out val samples):**
+  - Baseline Val -> Epoch 25 Val: `val_ce: 1.2025 -> 0.8653`, `val_v: 0.2410 -> 0.0003`, **held-out `val_acc: 66.3% -> 97.7%`** (`0.053s/epoch` on Radeon 8060S Vulkan GPU, saved to `data/checkpoints/policy_256d.bpk`).
+- **`grounded-demo` (auto-loaded all 5 checkpoints: `grounding_256d.bpk`, `workspace_jepa_256d.bpk`, `rim_specialists_256d.bpk`, `policy_256d.bpk`, `frame_learner_bilingual.json`):**
+  - Emits autonomous Active Inference posteriors & free energy (`F = -1.365` on `'sea'` photo -> `emit_response(0.56)` -> `perceiving sea (with plain, cloud); recalling body of water, hydrosphere.`; `F = -0.699` on next `Idle` -> `focus_association(0.64)` -> `FocusAssociation(beaufort_sea)`; `valdris`/`skarned`/`pluvish` inductions + `StoreEpisode`; `pt:"floresta"` multimodal binding + PT compositional response `"percebendo floresta; lembrando vegetation, bosk."`; Act 5 `internal_ruminate(0.81)` + `ConsolidateSleep(replayed=8, strengthened=68, pruned=1, mean_deg=1.700)`).
+- **`noema-inspector --smoke-test`:** Initializes `4,072` WordNet `256d` concepts on AMD Radeon 8060S Vulkan (`slots=8`, `last_F = -0.931`), executes live EN/PT utterances, multimodal `'floresta'` episode, online `/teach` translation (`pt:"oceano"`), `Idle` tick, and verifies CBOR+JSON session persistence (`4,073` concepts reloaded cleanly).
+- **`bench-vram --concepts 100000 --epochs 100` (with `ActiveInferencePolicy` + `RimSpecialistBank` + `WorkspaceModel`):**
+  - `100,069` hydrated concepts (`100.72 MiB` VRAM tensor buffers) in `3.35s`; Q=8 GEMM recall **`1.813 ms` / batch (`4,412.5 queries/s`)**; 100-epoch live loop **`mean = 3.666 ms` | `p95 = 4.709 ms` | `max = 22.994 ms`** (`< 5.0 ms` target); **`4` sleep cycles** (`110,229` synapses, `mean_deg = 2.203`, `max_deg = 48`).
 
 ### Test & Lint Baseline (Milestone 5, `2026-12-09`)
 - **Tests (`cargo test -- --test-threads=1`):** **33/33 tests passed, 0 failed, 0 compiler warnings** (`noema-core`: 4, `noema-grounding`: 3 in `5.67s`, `noema-ingest`: 2, `noema-memory`: 6 — incl. `induce_concept_normalizes_unscaled_context_hint`, `noema-workspace`: 18 in `6.82s` — incl. `frame_learner_acquires_english_and_portuguese_word_order_without_hardcoded_rules` and `portuguese_curriculum_reuses_concepts_with_zero_english_degradation`).
@@ -411,7 +441,7 @@ Command: `systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWe
 | **Canonical Display Lemma Ordering** | WordNet synsets can share multiple synonyms where secondary collision reduces the primary lemma's binding confidence (e.g., synset `v:walk` displays via synonym `"take_the_air"` at `0.90` while `"walk"` is stored at `0.76`). | **Milestone 6+** |
 | **Neural Sleep Weight Consolidation & Dynamic Specialist Neurogenesis** | `Idle` sleep cycles currently replay episodes into associative synapses and semantic bridges; offline gradient replay, dynamic creation of new `RimCell` specialists driven by episodic surprise clusters, and homeostatic pruning/merging of redundant cells are planned next. | **Milestone 7** |
 | **Bilingual Coverage (EN + PT Retired Risk → Future Additional Languages)** | English + Portuguese now share WordNet `ConceptId`s cleanly via self-supervised `SyntacticFrameLearner` (`frame_learner_bilingual.json`); extending to 3rd+ languages can reuse `curriculum_pt.rs`'s zero-duplicate multimodal + masked-frame pipeline. | **Milestone 5 (EN+PT Done)** |
-| **Telemetry & Fixed Action Heuristic** | `CognitiveEngine` emits fixed bracketed summaries `[c1, c2, ...]` to stdout rather than trained Actor-Critic / Active Inference action selection, compositional speech generation, or a live `egui` EEG UI. | **Milestone 6** |
+| **Telemetry & Fixed Action Heuristic (Retired)** | Addressed in Milestone 6: replaced by `ActiveInferencePolicy`, `generate_conceptual_response`, interactive `noema chat`, CBOR+JSON live session persistence, and `noema-inspector` (`egui` + `wgpu` live EEG UI). | **Milestone 6 (Done)** |
 
 ---
 
@@ -425,4 +455,5 @@ Command: `systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWe
 | 2026-12-09 | `23386bd` | Milestone 2 — VRAM Associative Memory, Homeostasis & Sleep | Refactored `noema-memory` to flat `[N×dim]` embeddings + row-indexed synapses; added `VramMemoryIndex` (`100,010` concepts in `100.67 MiB` VRAM, `2.014 ms` mean epoch latency, `4,026 queries/s` GEMM recall); implemented multiplicative homeostasis (`max_deg=48`), `Idle`-streak sleep consolidation (`ConsolidateSleep`), POS-hinted verbal sense disambiguation (`"walked"` -> motion verb `walk`), `bench-vram`, and 5-act `grounded-demo` (`18/18` tests passing). |
 | 2026-12-09 | `7da8e96` | Milestone 3 — Self-Supervised JEPA World Model (VICReg + BPTT) | Upgraded `WorkspaceModel` with `slot_embed`, multi-timescale `keep_bias` (`-0.4..+2.0`), slow `context_state` readout, and `.bpk` checkpoints; built `world_model.rs` (pre-norm VICReg anti-collapse, inter-slot diversity, `chunk_len=8` Truncated BPTT, 30-epoch persistence probes); wired `context_state`-primed recall into `CognitiveEngine` (`mean = 2.342 ms` @ 100k VRAM concepts); added `train-jepa` (`val_pred 1.018->0.526`, `val_ctx 0.967->0.364`, 30-epoch `kitchen`/`beach` persistence, `21/21` tests passing). |
 | 2026-12-09 | `eabf3fa` | Milestone 4 — Competitive Specialists (RIMs) & Multi-Category Zero-Shot Induction | Added `SpecialistKind` + `EpochTelemetry::active_specialists` + expanded morphology (`noema-core`), category prototypes & visual category similarities (`noema-memory`), closed-class POS-safe WordNet hydration (`noema-grounding`), 4 unshared Top-2 GPU `RimSpecialistBank` cells with pure-tensor masking and strict frozen states (`rim.rs`), bidirectional POS disambiguation & 4-category zero-shot induction across `Location`, `PhysicalObject`, `Action`, and `Property` (`specialists.rs`), packed single-readback RIM+Workspace execution (`engine.rs`), and `train-rim` (`100.0%` held-out Top-2 routing, `40/40` 256d WordNet unseen-frame zero-shot induction, `3.471 ms`/epoch @ `100,069` VRAM concepts, `28/28` tests passing). |
-| 2026-12-09 | *(milestone 5)* | Milestone 5 — Bilingual Portuguese Acquisition & Self-Supervised `SyntacticFrameLearner` | Added UTF-8 `.to_lowercase()` + Portuguese morphology (`noema-core`, `noema-memory`), `lemmas_for_pos_category`, scale-normalized `induce_concept`, WordNet hypernym spatial category refinement + `MotionVerb`/`"place"` priority (`hydrate.rs`), language-agnostic self-supervised `SyntacticFrameLearner` (`frame_learner.rs`) & language-agnostic `resolve_tokens_bidirectional`, 3-stage `run_portuguese_curriculum` & bilingual transfer evaluation (`curriculum_pt.rs`), and `noema train-pt` (`0` duplicate concepts across `4,072` WordNet nodes, `100%` EN `ConceptId` retention, `98.2%` Stage 2 / `92.7%` post-sleep recall overlap, `36/40` EN `90.0%` & `39/40` PT `97.5%` learned unseen-frame generalization, `EN->PT=true | PT->EN=true`, `3.458 ms`/epoch @ `100,069` VRAM concepts, `33/33` tests, `0` clippy warnings). |
+| 2026-12-09 | `d64d545` | Milestone 5 — Bilingual Portuguese Acquisition & Self-Supervised `SyntacticFrameLearner` | Added UTF-8 `.to_lowercase()` + Portuguese morphology (`noema-core`, `noema-memory`), `lemmas_for_pos_category`, scale-normalized `induce_concept`, WordNet hypernym spatial category refinement + `MotionVerb`/`"place"` priority (`hydrate.rs`), language-agnostic self-supervised `SyntacticFrameLearner` (`frame_learner.rs`) & language-agnostic `resolve_tokens_bidirectional`, 3-stage `run_portuguese_curriculum` & bilingual transfer evaluation (`curriculum_pt.rs`), and `noema train-pt` (`0` duplicate concepts across `4,072` WordNet nodes, `100%` EN `ConceptId` retention, `98.2%` Stage 2 / `92.7%` post-sleep recall overlap, `36/40` EN `90.0%` & `39/40` PT `97.5%` learned unseen-frame generalization, `EN->PT=true | PT->EN=true`, `3.458 ms`/epoch @ `100,069` VRAM concepts, `33/33` tests, `0` clippy warnings). |
+| 2026-12-09 | *(milestone 6)* | Milestone 6 — Active Inference Policy, Compositional Speech, Session Persistence & Visual EEG Inspector | Added `PolicyActionKind` + `CognitiveAction::StoreEpisode` + EEG telemetry (`noema-core`), CBOR snapshots + online teaching helpers (`noema-memory`), `ActiveInferencePolicy` + `train-policy` (`97.7%` val accuracy, `policy.rs`), EN/PT compositional `generate_conceptual_response` (`generator.rs`), `save_live_session`/`load_live_session` (`session.rs`), interactive `noema chat` REPL (`noema-cli`), and `crates/noema-inspector` (`eframe`/`egui 0.37` + `wgpu 30` visual EEG + Hebbian graph UI, `--smoke-test` verified); single-readback `CognitiveEngine` runs at `3.666 ms`/epoch @ `100,069` VRAM concepts (`39/39` tests passing, `0` clippy warnings across all 6 crates). |

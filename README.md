@@ -29,12 +29,13 @@
 ```
 
 ### Workspace Crates
-- **`crates/noema-core`**: Language-agnostic `ConceptId`, `LanguageTag`, `PartOfSpeech`, `SemanticCategory`, `SemanticRelationKind`, `SensoryInput`, `CognitiveAction`, `EpochTelemetry`, UTF-8 tokenization, English + Portuguese morphology fallback, and vector primitives.
-- **`crates/noema-memory`**: Dual-tier associative memory (`AssociativeMemory`), online Hebbian co-activation, Modern Hopfield retrieval, irregular inflection resolution, scale-normalized zero-shot concept induction, `lemmas_for_pos_category`, and starter English dictionary seeding.
+- **`crates/noema-core`**: Language-agnostic `ConceptId`, `SpecialistKind`, `PolicyActionKind`, `LanguageTag`, `PartOfSpeech`, `SemanticCategory`, `SemanticRelationKind`, `SensoryInput`, `CognitiveAction` (incl. `StoreEpisode`), `EpochTelemetry` (w/ `slot_energies`, `policy_probs`, `free_energy`), UTF-8 tokenization, English + Portuguese morphology fallback, and vector primitives.
+- **`crates/noema-memory`**: Dual-tier associative memory (`AssociativeMemory`), online Hebbian co-activation, Modern Hopfield retrieval, irregular inflection resolution, scale-normalized zero-shot concept induction, `lemmas_for_pos_category`, CBOR snapshot persistence (`save_cbor`/`load_cbor`), online translation helpers (`bind_translation_online`, `top_neighbors`), and starter English dictionary seeding.
 - **`crates/noema-ingest`**: Streaming acquisition & parsing of Princeton WordNet 3.0 (`117,659` synsets + irregular exceptions) and CIFAR-100 (`60,000` RGB images) with deterministic 100-class WordNet sense alignment.
 - **`crates/noema-grounding`**: Shared `256d` `VisionBackbone` + `DefinitionProjector` trained via dual InfoNCE contrastive learning in `burn`, checkpointing (`.bpk`), held-out evaluation, and `AssociativeMemory(256)` hydration (with WordNet hypernym spatial category refinement and closed-class POS safety).
-- **`crates/noema-workspace`**: `burn` multi-timescale Global Workspace + JEPA latent predictor (`WorkspaceModel`), pre-norm VICReg & Truncated BPTT training (`train_jepa_bptt`), 4 competitive RIM cells with GPU Top-2 routing (`RimSpecialistBank`), GPU `VramMemoryIndex`, language-agnostic self-supervised `SyntacticFrameLearner` (`frame_learner.rs`), progressive Portuguese L2 curriculum (`curriculum_pt.rs`), 4-category zero-shot induction specialists (`specialists.rs`), and continuous `CognitiveEngine`.
-- **`crates/noema-cli`**: `noema doctor`, `noema demo`, `noema train-grounding`, `noema train-jepa`, `noema train-rim`, `noema train-pt`, `noema grounded-demo`, and `noema bench-vram`.
+- **`crates/noema-workspace`**: `burn` multi-timescale Global Workspace + JEPA latent predictor (`WorkspaceModel`), pre-norm VICReg & Truncated BPTT training (`train_jepa_bptt`), 4 competitive RIM cells with GPU Top-2 routing (`RimSpecialistBank`), Active Inference Actor-Critic policy head (`policy.rs`), EN/PT compositional response generator (`generator.rs`), GPU `VramMemoryIndex`, language-agnostic self-supervised `SyntacticFrameLearner` (`frame_learner.rs`), progressive Portuguese L2 curriculum (`curriculum_pt.rs`), CBOR+JSON session persistence (`session.rs`), 4-category zero-shot induction specialists (`specialists.rs`), and continuous `CognitiveEngine`.
+- **`crates/noema-cli`**: `noema doctor`, `noema demo`, `noema train-grounding`, `noema train-jepa`, `noema train-rim`, `noema train-pt`, `noema train-policy`, `noema chat`, `noema grounded-demo`, and `noema bench-vram`.
+- **`crates/noema-inspector`**: Live `egui` + `wgpu` visual EEG Inspector showing real-time Workspace slot energies, RIM Top-2 & Active Inference gauges, 80-epoch sparklines, interactive Hebbian graph, multimodal stimulus sender, online translation binder, and session persistence.
 
 ---
 
@@ -71,6 +72,15 @@ scargo run --release -p noema-cli -- train-rim --epochs 20 --concepts 4000
 
 # Run the progressive Portuguese L2 curriculum, train self-supervised EN+PT SyntacticFrameLearner & verify EN<->PT transfer
 scargo run --release -p noema-cli -- train-pt --concepts 4000
+
+# Train the Active Inference Actor-Critic policy head over 4,072 256d concepts
+scargo run --release -p noema-cli -- train-policy --epochs 25 --concepts 4000
+
+# Chat live and teach Portuguese online with automatic session persistence (`memory.cbor` + `frame_learner.json`)
+scargo run --release -p noema-cli -- chat --lang pt
+
+# Launch the live egui + wgpu Visual EEG Inspector (or pass `--smoke-test` headless)
+scargo run --release -p noema-inspector
 
 # Run the live 256d cognitive stream demo hydrated with WordNet 3.0, unseen CIFAR-100 test photos, & Act 5 sleep consolidation
 scargo run --release -p noema-cli -- grounded-demo

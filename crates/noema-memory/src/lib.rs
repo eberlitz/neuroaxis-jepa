@@ -11,12 +11,16 @@
 //!    temperature-scaled softmax attention.
 
 use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::io::{BufReader, BufWriter};
+use std::path::Path;
 
 use noema_core::{
     ConceptId, ConceptNode, LanguageTag, PartOfSpeech, SemanticCategory, blend_unit_vecs,
     cosine_similarity, deterministic_unit_vec, english_lemma_candidates_with_pos, l2_normalize,
     normalize_token, portuguese_lemma_candidates_with_pos, stable_hash,
 };
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Errors returned by [`AssociativeMemory`] operations.
@@ -24,10 +28,14 @@ use thiserror::Error;
 pub enum MemoryError {
     #[error("embedding dimension mismatch: expected {expected}, got {actual}")]
     DimensionMismatch { expected: usize, actual: usize },
+    #[error("memory snapshot I/O error at {path}: {message}")]
+    Io { path: String, message: String },
+    #[error("memory snapshot serialization error: {0}")]
+    Serialization(String),
 }
 
 /// Episodic snapshot retained in the Modern Hopfield ring buffer for recall and sleep replay.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpisodicTrace {
     pub context_vec: Vec<f32>,
     pub active_concepts: Vec<(ConceptId, f32)>,
@@ -38,7 +46,7 @@ pub struct EpisodicTrace {
 }
 
 /// Configuration for homeostatic synaptic scaling and structural pruning.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HomeostasisConfig {
     pub max_degree_per_concept: usize,
     pub target_weight_budget: f32,
@@ -69,7 +77,7 @@ pub struct HomeostasisReport {
 }
 
 /// Configuration for offline sleep replay and consolidation during `Idle` streaks.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SleepConfig {
     pub idle_trigger_streak: u64,
     pub sleep_interval_ticks: u64,
@@ -98,6 +106,27 @@ pub struct SleepConsolidationReport {
     pub replayed_episodes: usize,
     pub synapses_strengthened: usize,
     pub homeostasis: HomeostasisReport,
+}
+
+const MEMORY_SNAPSHOT_VERSION: u32 = 1;
+
+type SerializedLexiconEntry = (LanguageTag, String, Vec<(ConceptId, f32)>);
+
+#[derive(Debug, Serialize, Deserialize)]
+struct AssociativeMemorySnapshot {
+    format_version: u32,
+    dim: usize,
+    next_id: u32,
+    concepts: Vec<ConceptNode>,
+    embedding_data: Vec<f32>,
+    concept_order: Vec<ConceptId>,
+    visual_prototypes: Vec<(ConceptId, Vec<f32>)>,
+    lexicon: Vec<SerializedLexiconEntry>,
+    exceptions: Vec<(LanguageTag, String, String)>,
+    synapses: Vec<Vec<(ConceptId, f32)>>,
+    episodes: Vec<EpisodicTrace>,
+    max_episodes: usize,
+    location_anchor: Vec<f32>,
 }
 
 /// Dual-tier associative memory combining compact flat embeddings, Hebbian concept
@@ -1064,6 +1093,227 @@ impl AssociativeMemory {
 
         Ok(id)
     }
+
+    /// Returns up to `limit` strongest Hebbian neighbors of `id`, labeled in `lang`.
+    pub fn top_neighbors(
+        &self,
+        id: ConceptId,
+        lang: &LanguageTag,
+        limit: usize,
+    ) -> Vec<(ConceptId, String, f32)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let Some(&row) = self.concept_to_row.get(&id) else {
+            return Vec::new();
+        };
+        let Some(adj) = self.synapses.get(row) else {
+            return Vec::new();
+        };
+        let mut sorted: Vec<(ConceptId, f32)> = adj.clone();
+        sorted.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        sorted.truncate(limit);
+        sorted
+            .into_iter()
+            .map(|(cid, w)| (cid, self.label_for(cid, lang), w))
+            .collect()
+    }
+
+    /// Binds `target_word` in `target_lang` online onto the existing concept resolved by
+    /// `source_word` in `source_lang` without minting duplicate concepts.
+    pub fn bind_translation_online(
+        &mut self,
+        source_lang: &LanguageTag,
+        source_word: &str,
+        target_lang: &LanguageTag,
+        target_word: &str,
+        pos_hint: Option<PartOfSpeech>,
+    ) -> Option<ConceptId> {
+        let hits = self.resolve_lexeme_with_hint(source_lang, source_word, pos_hint);
+        let &(cid, _) = hits.first()?;
+        let conf = self.bind_lexeme_hebbian(target_word, target_lang.clone(), cid, 0.95);
+        (conf > 0.0).then_some(cid)
+    }
+
+    /// Returns sorted `(ConceptId, label)` pairs for all concepts holding a visual prototype.
+    pub fn visual_concept_labels(&self, lang: &LanguageTag) -> Vec<(ConceptId, String)> {
+        let mut out: Vec<(ConceptId, String)> = self
+            .visual_prototypes
+            .keys()
+            .map(|&cid| (cid, self.label_for(cid, lang)))
+            .collect();
+        out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
+    /// Serializes the entire [`AssociativeMemory`] graph, lexicon, visual prototypes, and
+    /// episodic buffer into a compact CBOR snapshot at `path`.
+    pub fn save_cbor(&self, path: &Path) -> Result<(), MemoryError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| MemoryError::Io {
+                    path: parent.display().to_string(),
+                    message: e.to_string(),
+                })?;
+            }
+        }
+
+        let concepts: Vec<ConceptNode> = self
+            .concept_order
+            .iter()
+            .filter_map(|cid| self.concepts.get(cid).cloned())
+            .collect();
+        let mut visual_prototypes: Vec<(ConceptId, Vec<f32>)> = self
+            .visual_prototypes
+            .iter()
+            .map(|(&cid, v)| (cid, v.clone()))
+            .collect();
+        visual_prototypes.sort_by_key(|a| a.0);
+
+        let mut lexicon: Vec<SerializedLexiconEntry> = self
+            .lexicon
+            .iter()
+            .map(|((lang, surf), hits)| (lang.clone(), surf.clone(), hits.clone()))
+            .collect();
+        lexicon.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut exceptions: Vec<(LanguageTag, String, String)> = self
+            .exceptions
+            .iter()
+            .map(|((lang, inf), base)| (lang.clone(), inf.clone(), base.clone()))
+            .collect();
+        exceptions.sort();
+
+        let snap = AssociativeMemorySnapshot {
+            format_version: MEMORY_SNAPSHOT_VERSION,
+            dim: self.dim,
+            next_id: self.next_id,
+            concepts,
+            embedding_data: self.embedding_data.clone(),
+            concept_order: self.concept_order.clone(),
+            visual_prototypes,
+            lexicon,
+            exceptions,
+            synapses: self.synapses.clone(),
+            episodes: self.episodes.iter().cloned().collect(),
+            max_episodes: self.max_episodes,
+            location_anchor: self.location_anchor.clone(),
+        };
+
+        let tmp_path = path.with_extension("cbor.part");
+        {
+            let file = fs::File::create(&tmp_path).map_err(|e| MemoryError::Io {
+                path: tmp_path.display().to_string(),
+                message: e.to_string(),
+            })?;
+            let writer = BufWriter::new(file);
+            ciborium::into_writer(&snap, writer)
+                .map_err(|e| MemoryError::Serialization(e.to_string()))?;
+        }
+        fs::rename(&tmp_path, path).map_err(|e| MemoryError::Io {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+        Ok(())
+    }
+
+    /// Deserializes a CBOR [`AssociativeMemory`] snapshot saved via [`Self::save_cbor`].
+    pub fn load_cbor(path: &Path) -> Result<Self, MemoryError> {
+        let file = fs::File::open(path).map_err(|e| MemoryError::Io {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+        let reader = BufReader::new(file);
+        let snap: AssociativeMemorySnapshot = ciborium::from_reader(reader)
+            .map_err(|e| MemoryError::Serialization(e.to_string()))?;
+
+        if snap.format_version != MEMORY_SNAPSHOT_VERSION {
+            return Err(MemoryError::Serialization(format!(
+                "unsupported snapshot format_version {} (expected {MEMORY_SNAPSHOT_VERSION})",
+                snap.format_version
+            )));
+        }
+        let expected_emb_len = snap
+            .concept_order
+            .len()
+            .checked_mul(snap.dim)
+            .ok_or_else(|| MemoryError::Serialization("embedding size overflow".to_string()))?;
+        if snap.embedding_data.len() != expected_emb_len {
+            return Err(MemoryError::Serialization(format!(
+                "corrupt embedding_data len {} (expected {expected_emb_len})",
+                snap.embedding_data.len()
+            )));
+        }
+        if snap.synapses.len() != snap.concept_order.len() {
+            return Err(MemoryError::Serialization(format!(
+                "corrupt synapses len {} (expected {})",
+                snap.synapses.len(),
+                snap.concept_order.len()
+            )));
+        }
+        if snap.location_anchor.len() != snap.dim {
+            return Err(MemoryError::Serialization(format!(
+                "corrupt location_anchor dim {} (expected {})",
+                snap.location_anchor.len(),
+                snap.dim
+            )));
+        }
+
+        let mut concepts = HashMap::with_capacity(snap.concepts.len());
+        for node in snap.concepts {
+            concepts.insert(node.id, node);
+        }
+        let mut concept_to_row = HashMap::with_capacity(snap.concept_order.len());
+        for (row, &cid) in snap.concept_order.iter().enumerate() {
+            concept_to_row.insert(cid, row);
+        }
+        let visual_prototypes: HashMap<ConceptId, Vec<f32>> =
+            snap.visual_prototypes.into_iter().collect();
+
+        let mut lexicon: HashMap<(LanguageTag, String), Vec<(ConceptId, f32)>> = HashMap::new();
+        let mut reverse_lexicon: HashMap<(ConceptId, LanguageTag), Vec<(String, f32)>> =
+            HashMap::new();
+        for (lang, surf, mut hits) in snap.lexicon {
+            hits.retain(|(cid, _)| concepts.contains_key(cid));
+            if hits.is_empty() {
+                continue;
+            }
+            hits.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for &(cid, conf) in &hits {
+                reverse_lexicon
+                    .entry((cid, lang.clone()))
+                    .or_default()
+                    .push((surf.clone(), conf));
+            }
+            lexicon.insert((lang, surf), hits);
+        }
+        for entries in reverse_lexicon.values_mut() {
+            entries.sort_by(|a, b| b.1.total_cmp(&a.1));
+        }
+
+        let exceptions: HashMap<(LanguageTag, String), String> = snap
+            .exceptions
+            .into_iter()
+            .map(|(lang, inf, base)| ((lang, inf), base))
+            .collect();
+
+        Ok(Self {
+            dim: snap.dim,
+            next_id: snap.next_id.max(1),
+            concepts,
+            embedding_data: snap.embedding_data,
+            concept_order: snap.concept_order,
+            concept_to_row,
+            visual_prototypes,
+            lexicon,
+            reverse_lexicon,
+            exceptions,
+            synapses: snap.synapses,
+            episodes: snap.episodes.into_iter().collect(),
+            max_episodes: snap.max_episodes.max(1),
+            location_anchor: snap.location_anchor,
+        })
+    }
 }
 
 /// Seeds a compact English dictionary with parts of speech, definitions, semantic clusters,
@@ -1618,5 +1868,51 @@ mod tests {
             cos > 0.65,
             "expected induced Location concept to preserve > 0.65 alignment with location_prototype despite unscaled LayerNorm context, got {cos:.3}"
         );
+    }
+
+    #[test]
+    fn associative_memory_cbor_snapshot_roundtrip_preserves_bilingual_state() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let pt = LanguageTag::pt();
+
+        let beach_cid = mem
+            .bind_translation_online(&en, "beach", &pt, "praia", Some(PartOfSpeech::Noun))
+            .expect("online translation binding succeeds");
+        assert!(!mem.top_neighbors(beach_cid, &pt, 3).is_empty());
+        assert!(!mem.visual_concept_labels(&pt).is_empty());
+
+        let induced_id = mem
+            .induce_concept(
+                "valdris",
+                pt.clone(),
+                PartOfSpeech::ProperNoun,
+                SemanticCategory::Location,
+                &deterministic_unit_vec(17, 32),
+                &[(beach_cid, 0.8)],
+                5,
+            )
+            .expect("induce concept succeeds");
+        mem.store_episodic_trace(deterministic_unit_vec(21, 32), vec![(beach_cid, 0.9)], 0.72, 5);
+
+        let path = std::env::temp_dir().join(format!(
+            "noema_mem_roundtrip_{}_{}.cbor",
+            std::process::id(),
+            mem.concept_count()
+        ));
+        mem.save_cbor(&path).expect("save_cbor succeeds");
+        let loaded = AssociativeMemory::load_cbor(&path).expect("load_cbor succeeds");
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(loaded.dim(), mem.dim());
+        assert_eq!(loaded.concept_count(), mem.concept_count());
+        assert_eq!(loaded.total_synapse_count(), mem.total_synapse_count());
+        assert_eq!(loaded.episode_count(), mem.episode_count());
+        assert_eq!(
+            loaded.resolve_lexeme_with_hint(&pt, "praia", Some(PartOfSpeech::Noun))[0].0,
+            beach_cid
+        );
+        assert_eq!(loaded.resolve_lexeme(&pt, "valdris")[0].0, induced_id);
+        assert!(loaded.visual_prototype(beach_cid).is_some());
     }
 }

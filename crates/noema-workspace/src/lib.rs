@@ -4,8 +4,11 @@
 pub mod curriculum_pt;
 pub mod engine;
 pub mod frame_learner;
+pub mod generator;
 pub mod model;
+pub mod policy;
 pub mod rim;
+pub mod session;
 pub mod specialists;
 pub mod vram_memory;
 pub mod world_model;
@@ -20,12 +23,19 @@ pub use frame_learner::{
     FrameTrainReport, LanguageFrameModel, SyntacticFrameLearner, TARGET_CATEGORIES,
     extract_frame_features,
 };
+pub use generator::generate_conceptual_response;
 pub use model::{WorkspaceConfig, WorkspaceError, WorkspaceModel, train_jepa_steps};
+pub use policy::{
+    ActiveInferencePolicy, NUM_POLICY_ACTIONS, POLICY_CUE_DIM, PolicyConfig, PolicyCueFeatures,
+    PolicyEpochReport, PolicyEpisodeSample, PolicyTrainConfig, build_policy_training_dataset,
+    evaluate_active_inference_policy, ranked_policy_probs, train_active_inference_policy,
+};
 pub use rim::{
     NUM_SPECIALISTS, RIM_CUE_DIM, RimConfig, RimCueFeatures, RimEpochReport, RimSpecialistBank,
     RimStepOutput, RimTrainConfig, RimTrainingEpisode, build_rim_training_episodes,
     evaluate_rim_specialists, train_rim_specialists,
 };
+pub use session::{SessionPaths, load_live_session, save_live_session};
 pub use specialists::{
     CausalTemporalSpecialist, InductionPrediction, MultimodalLanguageSpecialist, ResolvedUtterance,
     SpatialVisualSpecialist, SurpriseDetectorSpecialist, SyntacticLocationSpecialist,

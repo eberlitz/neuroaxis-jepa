@@ -7,6 +7,7 @@ members = [
     "crates/noema-grounding",
     "crates/noema-workspace",
     "crates/noema-cli",
+    "crates/noema-inspector",
 ]
 
 [workspace.package]
@@ -17,11 +18,14 @@ license = "Apache-2.0 OR MIT"
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+ciborium = "0.2"
 thiserror = "2.0"
 flate2 = "1.1"
 tar = "0.4"
 ureq = "3.6"
 burn = { version = "0.22.1", features = ["wgpu", "autodiff", "flex"] }
+egui = { version = "0.37.0", default-features = false, features = ["default_fonts"] }
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "wayland", "wgpu", "x11"] }
 
 [profile.dev.package."*"]
 debug = 0

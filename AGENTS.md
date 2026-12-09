@@ -24,8 +24,8 @@
    - `noema-memory`: Dual-tier associative memory (Hebbian semantic graph, Modern Hopfield episodic bank, multilingual lexicon, concept induction). No `burn` dependency.
    - `noema-ingest`: Streaming WordNet 3.0 & CIFAR-100 acquisition, parsing, and sense alignment. No `burn` dependency.
    - `noema-grounding`: Shared `256d` `VisionBackbone`, `DefinitionProjector`, InfoNCE training, evaluation, and `AssociativeMemory` hydration (`burn`).
-   - `noema-workspace`: `burn` neural modules (multi-timescale `WorkspaceModel`, VICReg + Truncated BPTT `world_model`, 4 competitive Top-2 `RimSpecialistBank` cells in `rim.rs`, GPU `VramMemoryIndex`, language-agnostic self-supervised `SyntacticFrameLearner` in `frame_learner.rs`, progressive Portuguese L2 curriculum in `curriculum_pt.rs`, `CognitiveEngine` with RIM routing, `context_state`-primed recall & `Idle` sleep consolidation, and 4-category zero-shot specialists).
-   - `noema-cli` (and future `noema-inspector`): Binaries, GPU probes, grounding & JEPA world-model trainers, VRAM benchmarks, and UI.
+   - `noema-workspace`: `burn` neural modules (multi-timescale `WorkspaceModel`, VICReg + Truncated BPTT `world_model`, 4 competitive Top-2 `RimSpecialistBank` cells in `rim.rs`, Active Inference `ActiveInferencePolicy` in `policy.rs`, compositional EN/PT generator in `generator.rs`, GPU `VramMemoryIndex`, language-agnostic self-supervised `SyntacticFrameLearner` in `frame_learner.rs`, progressive Portuguese L2 curriculum in `curriculum_pt.rs`, CBOR+JSON session persistence in `session.rs`, `CognitiveEngine` with RIM routing, `context_state`-primed recall & `Idle` sleep consolidation, and 4-category zero-shot specialists).
+   - `noema-cli` & `noema-inspector`: Binaries, GPU probes, grounding/JEPA/RIM/PT/policy trainers, interactive `chat` REPL, `bench-vram`, and `egui` + `wgpu` live EEG Inspector UI.
 4. **Never Panic in Non-Test Code:** Avoid `.unwrap()`, `.expect()`, and `panic!()` outside `#[cfg(test)]`. Propagate structured errors via `thiserror`.
 5. **Preserve Continuous Loop Invariants:** Any change to `WorkspaceModel` or `CognitiveEngine` MUST pass:
    - `idle_stream_stability_1000_epochs` (1,000 consecutive `SensoryInput::Idle` ticks remain finite, non-NaN, and bounded in workspace energy),
@@ -44,6 +44,8 @@ systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 ni
 systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo run --release -p noema-cli -- train-jepa --epochs 18 --concepts 4000
 systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo run --release -p noema-cli -- train-rim --epochs 20 --concepts 4000
 systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo run --release -p noema-cli -- train-pt --concepts 4000
+systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo run --release -p noema-cli -- train-policy --epochs 25 --concepts 4000
 systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo run --release -p noema-cli -- grounded-demo
+systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo run --release -p noema-inspector -- --smoke-test
 systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo run --release -p noema-cli -- bench-vram --concepts 100000 --epochs 100
 ```

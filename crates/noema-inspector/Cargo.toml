@@ -1,0 +1,15 @@
+[package]
+name = "noema-inspector"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+noema-core = { path = "../noema-core" }
+noema-memory = { path = "../noema-memory" }
+noema-ingest = { path = "../noema-ingest" }
+noema-grounding = { path = "../noema-grounding" }
+noema-workspace = { path = "../noema-workspace" }
+burn.workspace = true
+eframe.workspace = true
+egui.workspace = true

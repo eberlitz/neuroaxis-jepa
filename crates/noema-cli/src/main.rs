@@ -2,7 +2,8 @@
 //! WordNet 3.0 + CIFAR-100 `256d` multimodal grounding & live cognitive showcase.
 
 use std::fs;
-use std::path::PathBuf;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -20,11 +21,13 @@ use noema_grounding::{
 use noema_ingest::{Cifar100Dataset, Cifar100Split, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
 use noema_memory::seed_english_lexicon;
 use noema_workspace::{
-    CognitiveEngine, NUM_SPECIALISTS, RimConfig, RimSpecialistBank, RimTrainConfig,
-    SyntacticFrameLearner, VicRegJepaConfig, WorkspaceConfig, WorkspaceModel, WorldEpisode,
-    build_narrative_episodes, build_rim_training_episodes, capture_english_baseline,
-    evaluate_bilingual_transfer, evaluate_persistence_probe, evaluate_world_model,
-    evaluate_zero_shot_generalization, run_portuguese_curriculum, train_jepa_bptt,
+    ActiveInferencePolicy, CognitiveEngine, NUM_SPECIALISTS, PolicyConfig, PolicyTrainConfig,
+    RimConfig, RimSpecialistBank, RimTrainConfig, SyntacticFrameLearner, VicRegJepaConfig,
+    WorkspaceConfig, WorkspaceModel, WorldEpisode, build_narrative_episodes,
+    build_policy_training_dataset, build_rim_training_episodes, capture_english_baseline,
+    evaluate_active_inference_policy, evaluate_bilingual_transfer, evaluate_persistence_probe,
+    evaluate_world_model, evaluate_zero_shot_generalization, load_live_session,
+    run_portuguese_curriculum, save_live_session, train_active_inference_policy, train_jepa_bptt,
     train_jepa_steps, train_rim_specialists, zero_shot_unseen_test_frames,
 };
 
@@ -39,6 +42,8 @@ fn main() -> ExitCode {
         "train-jepa" => run_train_jepa(&args[2..]),
         "train-rim" => run_train_rim(&args[2..]),
         "train-pt" => run_train_pt(&args[2..]),
+        "train-policy" => run_train_policy(&args[2..]),
+        "chat" => run_chat(&args[2..]),
         "grounded-demo" => run_grounded_demo(&args[2..]),
         "bench-vram" => run_bench_vram(&args[2..]),
         "help" | "--help" | "-h" => {
@@ -67,6 +72,8 @@ fn print_usage() {
     println!("  noema train-jepa [--epochs N] [--concepts M]       Self-supervised VICReg+BPTT JEPA world model");
     println!("  noema train-rim [--epochs N] [--concepts M]        Train 4 competitive RIM specialists + zero-shot benchmark");
     println!("  noema train-pt [--concepts M]                      Portuguese 2nd-language curriculum & bilingual frame learner");
+    println!("  noema train-policy [--epochs N] [--concepts M]     Train Active Inference Actor-Critic policy head");
+    println!("  noema chat [--lang en|pt] [--session DIR] [--starter] Interactive REPL + live online teaching & persistence");
     println!("  noema grounded-demo                            Run 5-act 256d demo with real WordNet + sleep");
     println!("  noema bench-vram [--concepts N] [--epochs E]   Benchmark 100k+ VRAM concepts & sleep loop");
 }
@@ -461,6 +468,18 @@ fn run_grounded_demo(args: &[String]) -> Result<(), String> {
         );
         engine = engine.with_frame_learner(loaded_frames);
     }
+    let policy_ckpt_path = data_root.join("checkpoints").join("policy_256d.bpk");
+    if policy_ckpt_path.is_file() {
+        let loaded_policy =
+            ActiveInferencePolicy::new(&PolicyConfig::for_dim(DEFAULT_CONCEPT_DIM), &infer_device)
+                .load_checkpoint(&policy_ckpt_path)
+                .map_err(|e| format!("failed loading policy checkpoint: {e}"))?;
+        println!(
+            "Loaded trained 256d Active Inference policy checkpoint: {}\n",
+            policy_ckpt_path.display()
+        );
+        engine = engine.with_policy(loaded_policy);
+    }
     let en = LanguageTag::en();
     let pt = LanguageTag::pt();
 
@@ -818,8 +837,8 @@ fn print_telemetry(t: &EpochTelemetry) {
         .collect();
 
     println!(
-        "[Epoch {:02}] {} | energy={:.3} | surprise={:.3}",
-        t.epoch, t.input_summary, t.workspace_energy, t.prediction_surprise
+        "[Epoch {:02}] {} | energy={:.3} | surprise={:.3} | F={:.3}",
+        t.epoch, t.input_summary, t.workspace_energy, t.prediction_surprise, t.free_energy
     );
     println!(
         "           active=[{}]",
@@ -845,6 +864,13 @@ fn print_telemetry(t: &EpochTelemetry) {
             .collect();
         println!("           rim_top2=[{}]", rim_str.join(", "));
     }
+    let pol_str: Vec<String> = t
+        .policy_probs
+        .iter()
+        .take(2)
+        .map(|(k, p)| format!("{}({p:.2})", k.label()))
+        .collect();
+    println!("           policy_top2=[{}]", pol_str.join(", "));
     for act in &t.actions {
         match act {
             CognitiveAction::InternalRuminate => {
@@ -886,8 +912,16 @@ fn print_telemetry(t: &EpochTelemetry) {
                     "           action=ConsolidateSleep(replayed={replayed_episodes}, strengthened={synapses_strengthened}, pruned={synapses_pruned}, mean_deg={mean_degree:.3})"
                 );
             }
+            CognitiveAction::StoreEpisode {
+                surprise,
+                active_count,
+            } => {
+                println!(
+                    "           action=StoreEpisode(surprise={surprise:.2}, active={active_count})"
+                );
+            }
             CognitiveAction::EmitConceptualResponse { summary, .. } => {
-                println!("           action=EmitConceptualResponse{summary}");
+                println!("           action=EmitConceptualResponse(\"{summary}\")");
             }
         }
     }
@@ -1749,5 +1783,435 @@ fn run_train_pt(args: &[String]) -> Result<(), String> {
         eval.en_to_pt_transfer_ok, eval.pt_to_en_transfer_ok
     );
 
+    Ok(())
+}
+
+fn parse_string_flag(args: &[String], flag: &str) -> Result<Option<String>, String> {
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == flag {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| format!("missing value after {flag}"))?;
+            return Ok(Some(val.clone()));
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+fn run_train_policy(args: &[String]) -> Result<(), String> {
+    let epochs = parse_usize_flag(args, "--epochs", 25)?;
+    let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
+    let data_root = default_data_root();
+    let cache_dir = data_root.join("cache");
+    let grounding_ckpt = data_root.join("checkpoints").join("grounding_256d.bpk");
+    let policy_ckpt_path = data_root.join("checkpoints").join("policy_256d.bpk");
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+
+    let mem = if grounding_ckpt.is_file() {
+        let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset error: {e}"))?;
+        let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
+            .map_err(|e| format!("WordNet parse failed: {e}"))?;
+        let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
+            .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
+        let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
+            .map_err(|e| format!("alignment failed: {e}"))?;
+        let lexicon = SelectedLexicon::build(&wn, &cifar_keys, max_concepts);
+        let infer_device = gpu_device.clone().without_autodiff();
+        let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
+            .load_checkpoint(&grounding_ckpt)
+            .map_err(|e| format!("failed to load grounding checkpoint: {e}"))?;
+        hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
+            .map_err(|e| format!("hydration failed: {e}"))?
+    } else {
+        println!("grounding_256d.bpk not found; falling back to 256d starter memory.");
+        seed_english_lexicon(DEFAULT_CONCEPT_DIM)
+    };
+
+    println!(
+        "Built policy training dataset atop {} concepts ({}d)...",
+        mem.concept_count(),
+        mem.dim()
+    );
+    let train_samples = build_policy_training_dataset(&mem, 1200, 101);
+    let val_samples = build_policy_training_dataset(&mem, 300, 307);
+
+    let cfg = PolicyConfig::for_dim(mem.dim());
+    let train_cfg = PolicyTrainConfig {
+        epochs,
+        ..PolicyTrainConfig::default()
+    };
+    let policy = ActiveInferencePolicy::new(&cfg, &gpu_device);
+    let (init_ce, init_v, init_acc) =
+        evaluate_active_inference_policy(&policy, &val_samples, train_cfg.batch_size, &gpu_device)
+            .map_err(|e| format!("initial policy eval failed: {e}"))?;
+    println!(
+        "Baseline Policy Val: ce_loss={init_ce:.4} | value_mse={init_v:.4} | acc={:.1}%\n",
+        init_acc * 100.0
+    );
+
+    println!("=== Training Active Inference Policy Head on Strix Halo GPU ({epochs} epochs) ===");
+    let (trained_policy, reports) = train_active_inference_policy(
+        policy,
+        &train_samples,
+        &val_samples,
+        &train_cfg,
+        &gpu_device,
+        |rep| {
+            if rep.epoch == 1 || rep.epoch.is_multiple_of(5) || rep.epoch == epochs {
+                println!(
+                    "  [Epoch {:02}/{:02}] train_loss={:.4} | val_ce={:.4} | val_v={:.4} | val_acc={:.1}% | {:.3}s",
+                    rep.epoch,
+                    epochs,
+                    rep.train_loss,
+                    rep.val_policy_loss,
+                    rep.val_value_loss,
+                    rep.val_accuracy * 100.0,
+                    rep.elapsed_secs
+                );
+            }
+        },
+    )
+    .map_err(|e| format!("policy training failed: {e}"))?;
+
+    trained_policy
+        .save_checkpoint(&policy_ckpt_path)
+        .map_err(|e| format!("failed saving policy checkpoint: {e}"))?;
+
+    if let Some(last) = reports.last() {
+        println!(
+            "\nFinal Val Metrics: val_ce {:.4} -> {:.4} | val_v {:.4} -> {:.4} | val_acc = {:.1}%",
+            init_ce,
+            last.val_policy_loss,
+            init_v,
+            last.val_value_loss,
+            last.val_accuracy * 100.0
+        );
+    }
+    println!(
+        "Saved trained Active Inference policy checkpoint: {}",
+        policy_ckpt_path.display()
+    );
+    Ok(())
+}
+
+fn load_engine_for_session(
+    session_dir: &Path,
+    use_starter: bool,
+    device: Device,
+) -> Result<(CognitiveEngine, bool), String> {
+    let data_root = default_data_root();
+    let infer_device = device.clone().without_autodiff();
+
+    let loaded_session = load_live_session(session_dir)
+        .map_err(|e| format!("failed loading session '{}': {e}", session_dir.display()))?;
+
+    let (mem, opt_learner, resumed) = if let Some((mem, learner)) = loaded_session {
+        println!(
+            "Resumed saved live session from '{}' ({} concepts, {} synapses, {} episodes).",
+            session_dir.display(),
+            mem.concept_count(),
+            mem.total_synapse_count(),
+            mem.episode_count()
+        );
+        (mem, Some(learner), true)
+    } else if use_starter {
+        let mem = seed_english_lexicon(64);
+        println!("Initialized 64d starter memory ({} concepts).", mem.concept_count());
+        (mem, None, false)
+    } else {
+        let grounding_ckpt = data_root.join("checkpoints").join("grounding_256d.bpk");
+        if grounding_ckpt.is_file() {
+            let paths =
+                ensure_datasets(&data_root.join("cache")).map_err(|e| format!("dataset error: {e}"))?;
+            let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
+                .map_err(|e| format!("WordNet parse failed: {e}"))?;
+            let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
+                .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
+            let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
+                .map_err(|e| format!("alignment failed: {e}"))?;
+            let lexicon = SelectedLexicon::build(&wn, &cifar_keys, 4000);
+            let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
+                .load_checkpoint(&grounding_ckpt)
+                .map_err(|e| format!("failed loading grounding checkpoint: {e}"))?;
+            let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
+                .map_err(|e| format!("hydration failed: {e}"))?;
+            println!("Hydrated {} WordNet 256d concepts.", mem.concept_count());
+            (mem, None, false)
+        } else {
+            let mem = seed_english_lexicon(64);
+            println!("No 256d checkpoints found; initialized 64d starter memory.");
+            (mem, None, false)
+        }
+    };
+
+    let dim = mem.dim();
+    let ws_cfg = WorkspaceConfig {
+        num_slots: 8,
+        dim,
+        memory_decay: 0.05,
+    };
+    let ws_model = if dim == DEFAULT_CONCEPT_DIM {
+        let p = data_root.join("checkpoints").join("workspace_jepa_256d.bpk");
+        if p.is_file() {
+            WorkspaceModel::new(&ws_cfg, &infer_device)
+                .load_checkpoint(&p)
+                .map_err(|e| format!("failed loading workspace checkpoint: {e}"))?
+        } else {
+            WorkspaceModel::new(&ws_cfg, &infer_device)
+        }
+    } else {
+        WorkspaceModel::new(&ws_cfg, &infer_device)
+    };
+
+    let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg, device);
+    if dim == DEFAULT_CONCEPT_DIM {
+        let rim_p = data_root.join("checkpoints").join("rim_specialists_256d.bpk");
+        if rim_p.is_file() {
+            let rim = RimSpecialistBank::new(&RimConfig::for_dim(dim), &infer_device)
+                .load_checkpoint(&rim_p)
+                .map_err(|e| format!("failed loading RIM checkpoint: {e}"))?;
+            engine = engine.with_rim_bank(rim);
+        }
+        let pol_p = data_root.join("checkpoints").join("policy_256d.bpk");
+        if pol_p.is_file() {
+            let pol = ActiveInferencePolicy::new(&PolicyConfig::for_dim(dim), &infer_device)
+                .load_checkpoint(&pol_p)
+                .map_err(|e| format!("failed loading policy checkpoint: {e}"))?;
+            engine = engine.with_policy(pol);
+        }
+    }
+
+    if let Some(learner) = opt_learner {
+        engine = engine.with_frame_learner(learner);
+    } else {
+        let frame_p = data_root
+            .join("checkpoints")
+            .join("frame_learner_bilingual.json");
+        if frame_p.is_file() {
+            let fl = SyntacticFrameLearner::load_json(&frame_p)
+                .map_err(|e| format!("failed loading frame learner: {e}"))?;
+            engine = engine.with_frame_learner(fl);
+        }
+    }
+
+    Ok((engine, resumed))
+}
+
+fn print_chat_help() {
+    println!("Interactive `noema chat` commands:");
+    println!("  <text>                         Send utterance in active language");
+    println!("  /lang en|pt                    Switch active language (recall & response)");
+    println!("  /idle [N]                      Advance N silent stream ticks (default 1)");
+    println!("  /see <concept> [caption...]    Feed visual prototype (and optional text binding in active lang)");
+    println!("  /teach <lang> <word> = <en>    Bind foreign word online onto existing English concept");
+    println!("  /sleep                         Run 12 Idle ticks to trigger sleep consolidation");
+    println!("  /stats                         Show memory graph & engine stats");
+    println!("  /save                          Persist live session (memory.cbor + frame_learner.json)");
+    println!("  /help                          Show this help");
+    println!("  /quit                          Save (if modified) and exit");
+}
+
+fn run_chat(args: &[String]) -> Result<(), String> {
+    let lang_arg = parse_string_flag(args, "--lang")?.unwrap_or_else(|| "en".to_string());
+    let starter = args.iter().any(|a| a == "--starter");
+    let data_root = default_data_root();
+    let session_dir = parse_string_flag(args, "--session")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_root.join("sessions").join("live"));
+
+    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+
+    let (mut engine, _) = load_engine_for_session(&session_dir, starter, device)?;
+    engine.set_preferred_lang(LanguageTag::new(&lang_arg));
+    println!(
+        "Active language: '{}' | Session dir: {}",
+        engine.preferred_lang(),
+        session_dir.display()
+    );
+    print_chat_help();
+    println!();
+
+    let mut dirty = false;
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+
+    loop {
+        print!("noema[{}]> ", engine.preferred_lang());
+        let _ = std::io::stdout().flush();
+        let Some(next_line) = lines.next() else {
+            break;
+        };
+        let line = next_line.map_err(|e| format!("stdin read failed: {e}"))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "/quit" || trimmed == "/exit" {
+            break;
+        }
+        if trimmed == "/help" {
+            print_chat_help();
+            continue;
+        }
+        if trimmed == "/save" {
+            let paths = save_live_session(&engine, &session_dir)
+                .map_err(|e| format!("save failed: {e}"))?;
+            dirty = false;
+            println!("Saved session -> {}", paths.memory_path.display());
+            continue;
+        }
+        if trimmed == "/stats" {
+            let m = engine.memory();
+            println!(
+                "epoch={} | lang={} | concepts={} | synapses={} (mean_deg={:.2}, max_deg={}) | episodes={} | sleep_cycles={}",
+                engine.epoch(),
+                engine.preferred_lang(),
+                m.concept_count(),
+                m.total_synapse_count(),
+                m.mean_synapse_degree(),
+                m.max_synapse_degree(),
+                m.episode_count(),
+                engine.sleep_cycles(),
+            );
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/lang ") {
+            let tag = rest.trim();
+            if !tag.is_empty() {
+                engine.set_preferred_lang(LanguageTag::new(tag));
+                println!("Switched active language to '{}'.", engine.preferred_lang());
+            }
+            continue;
+        }
+        if trimmed == "/sleep" {
+            for _ in 0..12 {
+                let t = engine
+                    .step(SensoryInput::Idle)
+                    .map_err(|e| format!("sleep step failed: {e}"))?;
+                if t.actions
+                    .iter()
+                    .any(|a| matches!(a, CognitiveAction::ConsolidateSleep { .. }))
+                {
+                    print_telemetry(&t);
+                }
+            }
+            dirty = true;
+            continue;
+        }
+        if trimmed == "/idle" || trimmed.starts_with("/idle ") {
+            let n = trimmed
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1)
+                .max(1);
+            for _ in 0..n {
+                let t = engine
+                    .step(SensoryInput::Idle)
+                    .map_err(|e| format!("idle step failed: {e}"))?;
+                print_telemetry(&t);
+            }
+            dirty = true;
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/teach ") {
+            let Some((left, right)) = rest.split_once('=') else {
+                println!("Usage: /teach <lang> <foreign_word> = <english_word>");
+                continue;
+            };
+            let mut parts = left.split_whitespace();
+            let Some(tgt_lang) = parts.next() else {
+                println!("Usage: /teach <lang> <foreign_word> = <english_word>");
+                continue;
+            };
+            let target_word = parts.collect::<Vec<_>>().join(" ");
+            let source_word = right.trim();
+            if target_word.is_empty() || source_word.is_empty() {
+                println!("Usage: /teach <lang> <foreign_word> = <english_word>");
+                continue;
+            }
+            match engine.memory_mut().bind_translation_online(
+                &LanguageTag::en(),
+                source_word,
+                &LanguageTag::new(tgt_lang),
+                &target_word,
+                None,
+            ) {
+                Some(cid) => {
+                    dirty = true;
+                    println!("Bound ({tgt_lang}) '{target_word}' -> {cid} ('{source_word}').");
+                }
+                None => println!("Could not find English concept '{source_word}'."),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/see ") {
+            let mut toks = rest.split_whitespace();
+            let Some(query) = toks.next() else {
+                println!("Usage: /see <concept_name> [caption...]");
+                continue;
+            };
+            let caption = toks.collect::<Vec<_>>().join(" ");
+            let cur_lang = engine.preferred_lang().clone();
+            let cid_opt = engine
+                .memory()
+                .resolve_lexeme(&cur_lang, query)
+                .first()
+                .copied()
+                .or_else(|| {
+                    engine
+                        .memory()
+                        .resolve_lexeme(&LanguageTag::en(), query)
+                        .first()
+                        .copied()
+                })
+                .map(|(cid, _)| cid);
+            let Some(cid) = cid_opt else {
+                println!("No concept found matching '{query}'.");
+                continue;
+            };
+            let Some(vis) = engine.memory().visual_prototype(cid).map(ToOwned::to_owned) else {
+                println!("Concept '{query}' ({cid}) has no stored visual prototype.");
+                continue;
+            };
+            let input = if caption.is_empty() {
+                SensoryInput::VisualPrototype {
+                    embedding: vis,
+                    label_hint: None,
+                }
+            } else {
+                SensoryInput::MultimodalEpisode {
+                    lang: cur_lang,
+                    text: caption,
+                    visual_embedding: vis,
+                }
+            };
+            let t = engine.step(input).map_err(|e| format!("see failed: {e}"))?;
+            print_telemetry(&t);
+            dirty = true;
+            continue;
+        }
+
+        let cur_lang = engine.preferred_lang().clone();
+        let t = engine
+            .step(SensoryInput::Utterance {
+                lang: cur_lang,
+                text: trimmed.to_string(),
+            })
+            .map_err(|e| format!("step failed: {e}"))?;
+        print_telemetry(&t);
+        dirty = true;
+    }
+
+    if dirty {
+        let paths =
+            save_live_session(&engine, &session_dir).map_err(|e| format!("auto-save failed: {e}"))?;
+        println!("Auto-saved session -> {}", paths.memory_path.display());
+    }
     Ok(())
 }

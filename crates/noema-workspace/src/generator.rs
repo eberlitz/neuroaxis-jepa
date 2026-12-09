@@ -1,0 +1,421 @@
+//! Compositional language generator translating active workspace concepts,
+//! syntactic/semantic roles, and associative recalls into grounded natural phrases
+//! in English (`Adj + Noun`) and Portuguese (`Noun + Adj`).
+
+use noema_core::{CognitiveAction, ConceptId, LanguageTag, PartOfSpeech, SemanticCategory};
+use noema_memory::AssociativeMemory;
+
+fn clean_label(raw: &str) -> String {
+    raw.replace('_', " ")
+}
+
+fn pt_category_label(cat: SemanticCategory) -> &'static str {
+    match cat {
+        SemanticCategory::Location => "lugar",
+        SemanticCategory::PhysicalObject => "objeto",
+        SemanticCategory::Action => "ação",
+        SemanticCategory::Property => "propriedade",
+        SemanticCategory::LivingBeing => "ser",
+        SemanticCategory::SpatialRelation => "relação espacial",
+        SemanticCategory::Abstract | SemanticCategory::Unknown => "conceito",
+    }
+}
+
+fn build_recall_tail(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    recalled: &[(ConceptId, String, f32)],
+    excluded: &[ConceptId],
+) -> String {
+    let mut rec_words: Vec<String> = Vec::new();
+    for &(cid, ref raw_label, _) in recalled {
+        if excluded.contains(&cid) {
+            continue;
+        }
+        let label = clean_label(&{
+            let l = memory.label_for(cid, lang);
+            if l.starts_with('#') {
+                raw_label.clone()
+            } else {
+                l
+            }
+        });
+        if !label.is_empty() && !rec_words.contains(&label) {
+            rec_words.push(label);
+            if rec_words.len() >= 2 {
+                break;
+            }
+        }
+    }
+    if rec_words.is_empty() {
+        return String::new();
+    }
+    if lang.as_str() == "pt" {
+        format!("; lembrando {}", rec_words.join(", "))
+    } else {
+        format!("; recalling {}", rec_words.join(", "))
+    }
+}
+
+fn compose_np(noun: Option<&str>, adj: Option<&str>, lang: &LanguageTag) -> Option<String> {
+    match (noun, adj) {
+        (Some(n), Some(a)) => {
+            if lang.as_str() == "pt" {
+                Some(format!("{n} {a}"))
+            } else {
+                Some(format!("{a} {n}"))
+            }
+        }
+        (Some(n), None) => Some(n.to_string()),
+        (None, Some(a)) => Some(a.to_string()),
+        (None, None) => None,
+    }
+}
+
+/// Generates a grounded compositional response from active workspace concepts,
+/// associative recalls, and cognitive actions in `lang` (`"en"` pre-nominal `Adj + Noun`
+/// vs `"pt"` post-nominal `Noun + Adj`).
+pub fn generate_conceptual_response(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    active: &[(ConceptId, String, f32)],
+    recalled: &[(ConceptId, String, f32)],
+    epoch_actions: &[CognitiveAction],
+    _surprise: f32,
+) -> String {
+    let active_ids: Vec<ConceptId> = active.iter().map(|(id, _, _)| *id).collect();
+    let is_pt = lang.as_str() == "pt";
+
+    // 1. Verbalize newly induced zero-shot concepts.
+    if let Some(CognitiveAction::InduceConcept {
+        surface,
+        category,
+        assigned_id,
+        ..
+    }) = epoch_actions
+        .iter()
+        .find(|a| matches!(a, CognitiveAction::InduceConcept { .. }))
+    {
+        let mut excl = vec![*assigned_id];
+        let anchor_label = active
+            .iter()
+            .find(|&&(cid, _, _)| {
+                cid != *assigned_id
+                    && memory
+                        .concept(cid)
+                        .map(|c| {
+                            !matches!(
+                                c.canonical_pos,
+                                PartOfSpeech::Determiner | PartOfSpeech::Conjunction
+                            )
+                        })
+                        .unwrap_or(true)
+            })
+            .map(|(cid, raw, _)| {
+                excl.push(*cid);
+                clean_label(&{
+                    let l = memory.label_for(*cid, lang);
+                    if l.starts_with('#') { raw.clone() } else { l }
+                })
+            })
+            .unwrap_or_else(|| {
+                if is_pt {
+                    "contexto".to_string()
+                } else {
+                    "context".to_string()
+                }
+            });
+        let tail = build_recall_tail(memory, lang, recalled, &excl);
+        if is_pt {
+            return format!(
+                "aprendi novo {} '{}' ligado a {}{}.",
+                pt_category_label(*category),
+                clean_label(surface),
+                anchor_label,
+                tail
+            );
+        } else {
+            return format!(
+                "learned new {:?} '{}' linked to {}{}.",
+                category,
+                clean_label(surface),
+                anchor_label,
+                tail
+            );
+        }
+    }
+
+    // 2. Verbalize cross-lingual multimodal or contextual binding.
+    if let Some(CognitiveAction::BindLexeme {
+        surface,
+        lang: bound_lang,
+        concept,
+        ..
+    }) = epoch_actions
+        .iter()
+        .find(|a| matches!(a, CognitiveAction::BindLexeme { .. }))
+    {
+        let concept_label = clean_label(&memory.label_for(*concept, lang));
+        let tail = build_recall_tail(memory, lang, recalled, &[*concept]);
+        if is_pt {
+            return format!(
+                "vinculei '{}' ({}) ao conceito {}{}.",
+                clean_label(surface),
+                bound_lang,
+                concept_label,
+                tail
+            );
+        } else {
+            return format!(
+                "bound '{}' ({}) to concept {}{}.",
+                clean_label(surface),
+                bound_lang,
+                concept_label,
+                tail
+            );
+        }
+    }
+
+    // 3. Collect roles from active workspace concepts.
+    let mut subj: Option<(ConceptId, String)> = None;
+    let mut verb: Option<(ConceptId, String)> = None;
+    let mut fallback_verb: Option<(ConceptId, String)> = None;
+    let mut prep: Option<(ConceptId, String)> = None;
+    let mut loc_or_obj: Option<(ConceptId, String)> = None;
+    let mut adj: Option<(ConceptId, String)> = None;
+    let mut extras: Vec<String> = Vec::new();
+
+    for &(cid, ref raw_label, _) in active {
+        let label = clean_label(&{
+            let l = memory.label_for(cid, lang);
+            if l.starts_with('#') {
+                raw_label.clone()
+            } else {
+                l
+            }
+        });
+        let (pos, cat) = memory
+            .concept(cid)
+            .map(|c| (c.canonical_pos, c.category))
+            .unwrap_or((PartOfSpeech::Unknown, SemanticCategory::Unknown));
+
+        match pos {
+            PartOfSpeech::Determiner | PartOfSpeech::Conjunction => {}
+            PartOfSpeech::Pronoun => {
+                if subj.is_none() {
+                    subj = Some((cid, label));
+                }
+            }
+            PartOfSpeech::MotionVerb => {
+                if verb.is_none() {
+                    verb = Some((cid, label));
+                }
+            }
+            PartOfSpeech::Verb => {
+                if cat != SemanticCategory::Abstract && verb.is_none() {
+                    verb = Some((cid, label));
+                } else if fallback_verb.is_none() {
+                    fallback_verb = Some((cid, label));
+                }
+            }
+            PartOfSpeech::SpatialPreposition | PartOfSpeech::Preposition => {
+                if prep.is_none() {
+                    prep = Some((cid, label));
+                }
+            }
+            PartOfSpeech::Adjective => {
+                if adj.is_none() {
+                    adj = Some((cid, label));
+                } else {
+                    extras.push(label);
+                }
+            }
+            _ if cat == SemanticCategory::LivingBeing => {
+                if subj.is_none() {
+                    subj = Some((cid, label));
+                } else {
+                    extras.push(label);
+                }
+            }
+            _ if matches!(cat, SemanticCategory::Location | SemanticCategory::PhysicalObject) => {
+                if loc_or_obj.is_none() {
+                    loc_or_obj = Some((cid, label));
+                } else {
+                    extras.push(label);
+                }
+            }
+            _ => {
+                if cat == SemanticCategory::Property && pos != PartOfSpeech::Adverb && adj.is_none() {
+                    adj = Some((cid, label));
+                } else {
+                    extras.push(label);
+                }
+            }
+        }
+    }
+
+    let chosen_verb = verb.or(fallback_verb);
+    let tail = build_recall_tail(memory, lang, recalled, &active_ids);
+
+    // 4. Narrative / relational compositional clause when a predicate or location relation exists.
+    if let Some((_, ref v)) = chosen_verb {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some((_, ref s)) = subj {
+            parts.push(s.clone());
+        }
+        parts.push(v.clone());
+        if let Some((_, ref p)) = prep {
+            parts.push(p.clone());
+        }
+        if let Some(np) = compose_np(
+            loc_or_obj.as_ref().map(|(_, s)| s.as_str()),
+            adj.as_ref().map(|(_, s)| s.as_str()),
+            lang,
+        ) {
+            parts.push(np);
+        }
+        if !parts.is_empty() {
+            return format!("{}{}.", parts.join(" "), tail);
+        }
+    }
+
+    // 5. Visual / noun-centric perceptual summary.
+    let mut head_np = compose_np(
+        loc_or_obj.as_ref().map(|(_, s)| s.as_str()),
+        adj.as_ref().map(|(_, s)| s.as_str()),
+        lang,
+    );
+    if head_np.is_none() {
+        head_np = subj.map(|(_, s)| s);
+    }
+
+    if let Some(np) = head_np {
+        let mut rem: Vec<String> = Vec::new();
+        for w in extras {
+            if w != np && !rem.contains(&w) {
+                rem.push(w);
+                if rem.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        if is_pt {
+            if rem.is_empty() {
+                return format!("percebendo {}{}.", np, tail);
+            } else {
+                return format!("percebendo {} (com {}){}.", np, rem.join(", "), tail);
+            }
+        } else if rem.is_empty() {
+            return format!("perceiving {}{}.", np, tail);
+        } else {
+            return format!("perceiving {} (with {}){}.", np, rem.join(", "), tail);
+        }
+    }
+
+    let raw_labels: Vec<String> = active
+        .iter()
+        .take(4)
+        .map(|(_, l, _)| clean_label(l))
+        .collect();
+    if raw_labels.is_empty() {
+        if is_pt {
+            "pensamento silencioso.".to_string()
+        } else {
+            "quiet thought.".to_string()
+        }
+    } else {
+        format!("{}{}.", raw_labels.join(", "), tail)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noema_memory::seed_english_lexicon;
+
+    #[test]
+    fn generator_respects_en_and_pt_adjective_word_order() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let pt = LanguageTag::pt();
+
+        let forest_id = mem
+            .bind_translation_online(&en, "forest", &pt, "floresta", Some(PartOfSpeech::Noun))
+            .unwrap();
+        let warm_id = mem
+            .bind_translation_online(&en, "warm", &pt, "quente", Some(PartOfSpeech::Adjective))
+            .unwrap();
+        let walk_id = mem
+            .bind_translation_online(&en, "walk", &pt, "caminhar", Some(PartOfSpeech::MotionVerb))
+            .unwrap();
+        let river_id = mem
+            .bind_translation_online(&en, "river", &pt, "rio", Some(PartOfSpeech::Noun))
+            .unwrap();
+
+        let active = vec![
+            (walk_id, "walk".to_string(), 0.9),
+            (forest_id, "forest".to_string(), 0.9),
+            (warm_id, "warm".to_string(), 0.8),
+        ];
+        let recalled = vec![(river_id, "river".to_string(), 0.7)];
+
+        let en_out = generate_conceptual_response(&mem, &en, &active, &recalled, &[], 0.2);
+        assert!(
+            en_out.contains("warm forest") && en_out.contains("recalling river"),
+            "unexpected EN response: {en_out}"
+        );
+
+        let pt_out = generate_conceptual_response(&mem, &pt, &active, &recalled, &[], 0.2);
+        assert!(
+            pt_out.contains("floresta quente") && pt_out.contains("lembrando rio"),
+            "unexpected PT response: {pt_out}"
+        );
+    }
+
+    #[test]
+    fn generator_verbalizes_induction_and_visual_perception() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let pt = LanguageTag::pt();
+
+        let beach_id = mem
+            .bind_translation_online(&en, "beach", &pt, "praia", Some(PartOfSpeech::Noun))
+            .unwrap();
+        let ocean_id = mem
+            .bind_translation_online(&en, "ocean", &pt, "oceano", Some(PartOfSpeech::Noun))
+            .unwrap();
+
+        let vis_resp = generate_conceptual_response(
+            &mem,
+            &pt,
+            &[(beach_id, "praia".to_string(), 0.95)],
+            &[(ocean_id, "oceano".to_string(), 0.82)],
+            &[],
+            0.1,
+        );
+        assert!(
+            vis_resp.starts_with("percebendo praia") && vis_resp.contains("lembrando oceano"),
+            "unexpected visual PT response: {vis_resp}"
+        );
+
+        let valdris_id = ConceptId(999);
+        let ind_resp = generate_conceptual_response(
+            &mem,
+            &pt,
+            &[(beach_id, "praia".to_string(), 0.9)],
+            &[(ocean_id, "oceano".to_string(), 0.7)],
+            &[CognitiveAction::InduceConcept {
+                surface: "valdris".to_string(),
+                lang: pt.clone(),
+                pos: PartOfSpeech::ProperNoun,
+                category: SemanticCategory::Location,
+                assigned_id: valdris_id,
+            }],
+            0.8,
+        );
+        assert!(
+            ind_resp.contains("aprendi novo lugar 'valdris'") && ind_resp.contains("praia"),
+            "unexpected PT induction response: {ind_resp}"
+        );
+    }
+}

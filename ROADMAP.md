@@ -62,13 +62,12 @@ Este roadmap quebra a arquitetura do `noema` em **8 marcos independentes** (Mile
 
 ---
 
-## Milestone 6 — Política de Ações (Active Inference) & Inspector Visual (`egui`)
-- **Objetivo:** Fechar o ciclo cognitivo completo (percepção → pensamento → ação interna/externa) e construir um "EEG visual" em tempo real.
-- **Tarefas:**
-  1. Implementar cabeça de política (*Actor-Critic* / *Active Inference*) sobre o Workspace decidindo autonomamente entre: continuar pensando (`InternalRuminate`), aprofundar busca na memória (`FocusAssociation`), armazenar episódio ou responder (`EmitConceptualResponse`).
-  2. Construir gerador linguístico composicional baseado nos papéis sintáticos + conceitos ativos (substituindo o antigo "gerador de lero-lero" por fala ancorada em conceitos reais).
-  3. Criar crate `noema-inspector` em **`egui` + `wgpu`** compartilhando o dispositivo Vulkan para visualizar em tempo real os slots do Workspace, grafo de ativações Hebbianas, *surprise* e histórico de épocas.
-- **Critério de sucesso:** Agente rodando em loop contínuo interativo (CLI + UI `egui`) mantendo coerência conversacional e visualizando ativações ao vivo.
+## Milestone 6 — Política de Ações (Active Inference) & Inspector Visual (`egui`) *(Concluído)*
+- **Objetivo:** Fechar o ciclo cognitivo completo (percepção → pensamento → ação interna/externa) e construir um "EEG visual" em tempo real com persistência de sessões para ensino contínuo ao vivo.
+- **Entregas:**
+  1. [`ActiveInferencePolicy`](crates/noema-workspace/src/policy.rs) (*Actor-Critic* + prior de energia livre esperada $G(\pi)$) integrada ao readback único da GPU no `CognitiveEngine`, arbitrando autonomamente `InternalRuminate`, `FocusAssociation`, `StoreEpisode` e `EmitConceptualResponse` (treinada via `noema train-policy --epochs 25 --concepts 4000` com **`97,7%` de acurácia em validação** na Radeon 8060S, `policy_256d.bpk`).
+  2. Gerador linguístico composicional ([`generator.rs`](crates/noema-workspace/src/generator.rs)) respeitando ordem `Adj+Noun` em inglês e `Noun+Adj` em português (`; recalling` / `; lembrando`), além de persistência atômica de memória associativa em CBOR + aprendiz sintático JSON ([`session.rs`](crates/noema-workspace/src/session.rs)) e REPL interativo `noema chat` (`/lang`, `/see`, `/teach`, `/sleep`, `/save`).
+  3. Crate [`noema-inspector`](crates/noema-inspector/src/main.rs) em **`egui 0.37` + `eframe` + `wgpu 30`** compartilhando Vulkan na Radeon 8060S para visualizar em tempo real os 8 slots do Workspace, especialistas RIM Top-2, política *Active Inference*, *sparklines* (Energia, Surpresa JEPA, Energia Livre $F$), grafo Hebbiano interativo e painel de ensino multimodal ao vivo (`--smoke-test` validado com recarga de `4.073` conceitos, `39/39` testes passando, `0` avisos no `clippy` e **`3,666 ms`/época** @ `100.069` conceitos em VRAM).
 
 ---
 

@@ -5,13 +5,18 @@ use std::collections::HashMap;
 use burn::prelude::*;
 use burn::tensor::TensorData;
 use noema_core::{
-    CognitiveAction, ConceptId, EpochTelemetry, LanguageTag, SensoryInput, SpecialistKind,
-    blend_unit_vecs, l2_distance, l2_norm, l2_normalize,
+    CognitiveAction, ConceptId, EpochTelemetry, LanguageTag, PolicyActionKind, SensoryInput,
+    SpecialistKind, blend_unit_vecs, l2_distance, l2_norm, l2_normalize,
 };
 use noema_memory::{AssociativeMemory, SleepConfig};
 
 use crate::frame_learner::SyntacticFrameLearner;
+use crate::generator::generate_conceptual_response;
 use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel, l2_normalize_rows};
+use crate::policy::{
+    ActiveInferencePolicy, NUM_POLICY_ACTIONS, POLICY_CUE_DIM, PolicyConfig, PolicyCueFeatures,
+    ranked_policy_probs,
+};
 use crate::rim::{NUM_SPECIALISTS, RimConfig, RimCueFeatures, RimSpecialistBank};
 use crate::specialists::{
     CausalTemporalSpecialist, SpatialVisualSpecialist, SurpriseDetectorSpecialist,
@@ -26,6 +31,7 @@ pub struct CognitiveEngine {
     rim_bank: RimSpecialistBank,
     rim_states: Tensor<2>,
     rim_activation_counts: [u64; NUM_SPECIALISTS],
+    policy: ActiveInferencePolicy,
     frame_learner: SyntacticFrameLearner,
     memory: AssociativeMemory,
     vram_index: VramMemoryIndex,
@@ -36,6 +42,7 @@ pub struct CognitiveEngine {
     cached_prev_pred: Vec<f32>,
     cached_context_state: Vec<f32>,
     cached_prev_sensory: Vec<f32>,
+    last_slot_energies: Vec<f32>,
     config: WorkspaceConfig,
     slots: Tensor<2>,
     working_activations: HashMap<ConceptId, f32>,
@@ -57,15 +64,18 @@ impl CognitiveEngine {
         let valid_model = model.valid().to_device(&infer_device);
         let rim_bank = RimSpecialistBank::new(&RimConfig::for_dim(config.dim), &infer_device);
         let rim_states = Tensor::<2>::zeros([NUM_SPECIALISTS, config.dim], &infer_device);
+        let policy = ActiveInferencePolicy::new(&PolicyConfig::for_dim(config.dim), &infer_device);
         let slots = Tensor::<2>::zeros([config.num_slots, config.dim], &infer_device);
         let max_eps = 2048usize.max(memory.episode_count());
         let vram_index = VramMemoryIndex::new_from_memory(&memory, max_eps, infer_device.clone());
+        let num_slots = config.num_slots;
 
         Self {
             model: valid_model,
             rim_bank,
             rim_states,
             rim_activation_counts: [0; NUM_SPECIALISTS],
+            policy,
             frame_learner: SyntacticFrameLearner::new(),
             memory,
             vram_index,
@@ -76,6 +86,7 @@ impl CognitiveEngine {
             cached_prev_pred: vec![0.0; config.dim],
             cached_context_state: vec![0.0; config.dim],
             cached_prev_sensory: vec![0.0; config.dim],
+            last_slot_energies: vec![0.0; num_slots],
             config,
             slots,
             working_activations: HashMap::new(),
@@ -91,10 +102,45 @@ impl CognitiveEngine {
         self
     }
 
+    /// Replaces the default Active Inference policy head (converting weights to inference mode).
+    pub fn with_policy(mut self, policy: ActiveInferencePolicy) -> Self {
+        self.policy = policy.valid().to_device(&self.device);
+        self
+    }
+
+    /// Immutable access to the Active Inference policy head.
+    pub fn policy(&self) -> &ActiveInferencePolicy {
+        &self.policy
+    }
+
     /// Attaches a pre-trained [`SyntacticFrameLearner`] for multilingual zero-shot induction.
     pub fn with_frame_learner(mut self, learner: SyntacticFrameLearner) -> Self {
         self.frame_learner = learner;
         self
+    }
+
+    /// Active preferred surface language.
+    pub fn preferred_lang(&self) -> &LanguageTag {
+        &self.preferred_lang
+    }
+
+    /// Updates the preferred response and recall language (`"en"`, `"pt"`, etc.).
+    pub fn set_preferred_lang(&mut self, lang: LanguageTag) {
+        self.preferred_lang = lang;
+    }
+
+    /// Per-slot L2 energies observed at the end of the latest epoch.
+    pub fn last_slot_energies(&self) -> &[f32] {
+        &self.last_slot_energies
+    }
+
+    /// Replaces `memory` (e.g. from a saved session) and rebuilds the GPU VRAM index cleanly.
+    pub fn replace_memory_and_resync(&mut self, memory: AssociativeMemory) {
+        self.memory = memory;
+        let max_eps = 2048usize.max(self.memory.episode_count());
+        self.vram_index =
+            VramMemoryIndex::new_from_memory(&self.memory, max_eps, self.device.clone());
+        self.working_activations.clear();
     }
 
     /// Immutable access to the self-supervised multilingual frame learner.
@@ -467,6 +513,45 @@ impl CognitiveEngine {
             self.model
                 .forward_step_full(self.slots.clone(), effective_sensory, effective_memory);
 
+        let top_active_strength = direct_active
+            .iter()
+            .map(|(_, s)| *s)
+            .fold(0.0f32, f32::max)
+            .max(working_list.first().map(|(_, s)| *s).unwrap_or(0.0))
+            .clamp(0.0, 1.0);
+        let top_recall_strength = recalled_associations
+            .first()
+            .map(|(_, _, s)| *s)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        let policy_cues = PolicyCueFeatures {
+            is_idle: if is_idle { 1.0 } else { 0.0 },
+            has_text: if has_text { 1.0 } else { 0.0 },
+            has_visual: if has_visual { 1.0 } else { 0.0 },
+            unknown_ratio,
+            surprise_norm,
+            top_active_strength,
+            top_recall_strength,
+            idle_streak_norm: (self.idle_streak as f32 / 12.0).clamp(0.0, 1.0),
+        };
+        let cue_t = Tensor::<2>::from_data(
+            TensorData::new(policy_cues.to_vec().to_vec(), [1, POLICY_CUE_DIM]),
+            &self.device,
+        );
+        let g_prior_t = Tensor::<2>::from_data(
+            TensorData::new(
+                policy_cues.expected_free_energy().to_vec(),
+                [1, NUM_POLICY_ACTIONS],
+            ),
+            &self.device,
+        );
+        let (policy_probs_t, _policy_val_t, free_energy_t) = self.policy.forward_step(
+            next_slots.clone().mean_dim(0),
+            next_context.clone(),
+            cue_t,
+            g_prior_t,
+        );
+
         let slots_count = self.config.num_slots.max(1);
         let slots_len = slots_count * dim;
         let combined = Tensor::cat(
@@ -475,6 +560,8 @@ impl CognitiveEngine {
                 next_pred.reshape([dim]),
                 next_context.reshape([dim]),
                 sparse_weights.reshape([NUM_SPECIALISTS]),
+                policy_probs_t.reshape([NUM_POLICY_ACTIONS]),
+                free_energy_t.reshape([1]),
             ],
             0,
         );
@@ -485,10 +572,13 @@ impl CognitiveEngine {
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
 
         let mut slot_norm_sum = 0.0f32;
+        let mut slot_energies = Vec::with_capacity(slots_count);
         let mut next_summary = vec![0.0f32; dim];
         if let Some(slot_slice) = combined_vals.get(..slots_len) {
             for chunk in slot_slice.chunks_exact(dim) {
-                slot_norm_sum += l2_norm(chunk);
+                let s_norm = l2_norm(chunk);
+                slot_energies.push(s_norm);
+                slot_norm_sum += s_norm;
                 for (dst, &src) in next_summary.iter_mut().zip(chunk.iter()) {
                     *dst += src;
                 }
@@ -509,9 +599,8 @@ impl CognitiveEngine {
             .unwrap_or_else(|| vec![0.0; dim]);
 
         let mut active_specialists = Vec::new();
-        if let Some(w_slice) =
-            combined_vals.get(slots_len + dim * 2..slots_len + dim * 2 + NUM_SPECIALISTS)
-        {
+        let w_start = slots_len + dim * 2;
+        if let Some(w_slice) = combined_vals.get(w_start..w_start + NUM_SPECIALISTS) {
             for (idx, &w) in w_slice.iter().enumerate() {
                 if w > 1e-4 {
                     if let Some(kind) = SpecialistKind::from_index(idx) {
@@ -524,48 +613,90 @@ impl CognitiveEngine {
         }
         active_specialists.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
+        let p_start = w_start + NUM_SPECIALISTS;
+        let policy_probs = combined_vals
+            .get(p_start..p_start + NUM_POLICY_ACTIONS)
+            .map(ranked_policy_probs)
+            .unwrap_or_else(|| ranked_policy_probs(&[]));
+        let free_energy = combined_vals
+            .get(p_start + NUM_POLICY_ACTIONS)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+
         self.slots = next_slots;
         self.rim_states = next_rim_states;
         self.cached_workspace_summary = next_summary;
         self.cached_prev_pred = next_pred_vec;
         self.cached_context_state = next_context_vec;
         self.cached_prev_sensory = sensory_vec;
+        self.last_slot_energies = slot_energies.clone();
 
-        // 7. Select cognitive actions for telemetry.
+        // 7. Select autonomous cognitive actions via Active Inference posterior & generate speech.
         let active_concepts: Vec<(ConceptId, String, f32)> = working_list
             .iter()
             .take(6)
             .map(|&(cid, w)| (cid, self.memory.label_for(cid, &self.preferred_lang), w))
             .collect();
 
-        if is_idle {
+        let top_policy = policy_probs[0].0;
+        let prob_of = |kind: PolicyActionKind| -> f32 {
+            policy_probs
+                .iter()
+                .find(|(k, _)| *k == kind)
+                .map(|(_, p)| *p)
+                .unwrap_or(0.0)
+        };
+
+        if top_policy == PolicyActionKind::InternalRuminate
+            || (is_idle && prob_of(PolicyActionKind::InternalRuminate) >= 0.30)
+        {
             actions.push(CognitiveAction::InternalRuminate);
-            if let Some(&(top_rec, _, strength)) = recalled_associations.first() {
-                if strength > 0.30 {
-                    actions.push(CognitiveAction::FocusAssociation {
-                        target: top_rec,
-                        strength,
-                    });
-                }
-            }
-        } else {
-            if let Some(&(top_rec, _, strength)) = recalled_associations.first() {
+        }
+
+        if let Some(&(top_rec, _, strength)) = recalled_associations.first() {
+            if top_policy == PolicyActionKind::FocusAssociation
+                || (prob_of(PolicyActionKind::FocusAssociation) >= 0.22 && strength > 0.25)
+                || (!is_idle && strength > 0.35)
+            {
                 actions.push(CognitiveAction::FocusAssociation {
                     target: top_rec,
                     strength,
                 });
             }
-            if !active_concepts.is_empty() {
-                let summary_words: Vec<&str> = active_concepts
-                    .iter()
-                    .map(|(_, label, _)| label.as_str())
-                    .collect();
-                let ids: Vec<ConceptId> = active_concepts.iter().map(|(id, _, _)| *id).collect();
-                actions.push(CognitiveAction::EmitConceptualResponse {
-                    active_concepts: ids,
-                    summary: format!("[{}]", summary_words.join(", ")),
-                });
+        }
+
+        if !is_idle
+            && !direct_active.is_empty()
+            && (top_policy == PolicyActionKind::StoreEpisode
+                || prob_of(PolicyActionKind::StoreEpisode) >= 0.28)
+        {
+            if prediction_surprise > 0.45 && direct_active.len() >= 2 {
+                self.memory.strengthen_hebbian(&direct_active, 0.05, 0.0);
             }
+            actions.push(CognitiveAction::StoreEpisode {
+                surprise: prediction_surprise,
+                active_count: direct_active.len(),
+            });
+        }
+
+        if !active_concepts.is_empty()
+            && (top_policy == PolicyActionKind::EmitConceptualResponse
+                || (!is_idle && prob_of(PolicyActionKind::EmitConceptualResponse) >= 0.22))
+        {
+            let summary = generate_conceptual_response(
+                &self.memory,
+                &self.preferred_lang,
+                &active_concepts,
+                &recalled_associations,
+                &actions,
+                prediction_surprise,
+            );
+            let ids: Vec<ConceptId> = active_concepts.iter().map(|(id, _, _)| *id).collect();
+            actions.push(CognitiveAction::EmitConceptualResponse {
+                active_concepts: ids,
+                summary,
+            });
         }
 
         Ok(EpochTelemetry {
@@ -574,8 +705,11 @@ impl CognitiveEngine {
             active_concepts,
             recalled_associations,
             workspace_energy,
+            slot_energies,
             prediction_surprise,
             active_specialists,
+            policy_probs,
+            free_energy,
             actions,
         })
     }
