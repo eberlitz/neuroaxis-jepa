@@ -60,6 +60,10 @@ enum InspectorBackend {
 }
 
 impl InspectorBackend {
+    fn is_local(&self) -> bool {
+        matches!(self, Self::Local { .. })
+    }
+
     fn step_and_wait(&self, input: SensoryInput) -> Result<noema_core::ThoughtState, WorkspaceError> {
         match self {
             Self::Local { handle, .. } => handle.step_and_wait(input),
@@ -92,6 +96,13 @@ impl InspectorBackend {
         match self {
             Self::Local { handle, .. } => handle.set_tick_hz(tick_hz),
             Self::Remote(client) => client.set_tick_hz(tick_hz),
+        }
+    }
+
+    fn set_host_fast_path(&self, enabled: bool) -> Result<(), WorkspaceError> {
+        match self {
+            Self::Local { handle, .. } => handle.set_host_fast_path(enabled),
+            Self::Remote(_) => Ok(()),
         }
     }
 
@@ -278,6 +289,7 @@ struct InspectorApp {
     perceptual_encoders: NeuralPerceptualEncoders,
     preferred_lang: LanguageTag,
     stream_running: bool,
+    host_fast_path: bool,
     tick_hz: f32,
     last_step_ms: f64,
     status_banner: String,
@@ -361,6 +373,7 @@ impl InspectorApp {
             perceptual_encoders,
             preferred_lang: lang,
             stream_running: !start_paused,
+            host_fast_path: false,
             tick_hz,
             last_step_ms: 0.0,
             status_banner: initial_banner,
@@ -441,6 +454,7 @@ impl InspectorApp {
             perceptual_encoders,
             preferred_lang: lang,
             stream_running,
+            host_fast_path: status.engine.host_fast_path_enabled,
             tick_hz,
             last_step_ms: status.loop_stats.mean_step_ms,
             status_banner: banner,
@@ -1828,6 +1842,25 @@ impl eframe::App for InspectorApp {
                 if ui.button("Sleep (12x Idle)").clicked() {
                     self.step_sleep();
                 }
+                if self.handle.is_local()
+                    && ui
+                        .selectable_label(self.host_fast_path, "Host B=1")
+                        .clicked()
+                {
+                    let next = !self.host_fast_path;
+                    match self.handle.set_host_fast_path(next) {
+                        Ok(()) => {
+                            self.host_fast_path = next;
+                            self.status_banner = format!(
+                                "Host B=1 fast-path {}",
+                                if next { "enabled" } else { "disabled" }
+                            );
+                        }
+                        Err(err) => {
+                            self.status_banner = format!("Host fast-path toggle error: {err}");
+                        }
+                    }
+                }
                 ui.separator();
                 let cur_pt = self.preferred_lang.as_str() == "pt";
                 if ui.selectable_label(!cur_pt, "EN").clicked() {
@@ -1849,7 +1882,7 @@ impl eframe::App for InspectorApp {
                     let t = &pkt.thought;
                     let m = &t.memory_stats;
                     ui.label(format!(
-                        "epoch={} | concepts={} (nameless={}, merged={}, quar={}) | synapses={} (max_deg={}) | sleep={} (rb={}) | emergent_cats={} | dyn_rims={} | step={:.2}ms{}",
+                        "epoch={} | concepts={} (nameless={}, merged={}, quar={}) | synapses={} (max_deg={}) | sleep={} (rb={}) | emergent_cats={} | dyn_rims={} | dt={:.2}s | dens={:.2} | step={:.2}ms{}",
                         t.epoch,
                         m.concept_count,
                         m.nameless_count,
@@ -1861,6 +1894,8 @@ impl eframe::App for InspectorApp {
                         m.retention_rollbacks,
                         m.emergent_categories,
                         m.dynamic_specialists,
+                        t.telemetry.elapsed_dt_secs,
+                        t.telemetry.subjective_time_density,
                         self.last_step_ms,
                         if self.dirty { " *" } else { "" }
                     ));
@@ -2042,6 +2077,11 @@ impl eframe::App for InspectorApp {
                     let surprises: Vec<f32> =
                         self.history.iter().map(|t| t.prediction_surprise).collect();
                     let fes: Vec<f32> = self.history.iter().map(|t| t.free_energy).collect();
+                    let densities: Vec<f32> = self
+                        .history
+                        .iter()
+                        .map(|t| t.subjective_time_density)
+                        .collect();
                     draw_sparkline(
                         ui,
                         "Workspace Energy",
@@ -2059,6 +2099,12 @@ impl eframe::App for InspectorApp {
                         "Free Energy F",
                         &fes,
                         egui::Color32::from_rgb(132, 224, 152),
+                    );
+                    draw_sparkline(
+                        ui,
+                        "Time Density",
+                        &densities,
+                        egui::Color32::from_rgb(186, 148, 255),
                     );
                 });
             });

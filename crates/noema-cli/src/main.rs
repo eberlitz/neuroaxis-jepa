@@ -14,8 +14,8 @@ use burn::tensor::DeviceKind;
 use noema_core::{
     CognitiveAction, ConceptId, DEFAULT_CONCEPT_DIM, EpochTelemetry, LanguageTag, ModalityId,
     MotorActionKind, MotorCommand, PartOfSpeech, PolicyActionKind, SemanticRelationKind,
-    SensoryInput, SpecialistKind, blend_unit_vecs, cosine_similarity, deterministic_unit_vec,
-    l2_norm, stable_hash,
+    SensoryFrame, SensoryInput, SpecialistKind, blend_unit_vecs, cosine_similarity,
+    deterministic_unit_vec, l2_norm, stable_hash,
 };
 use noema_grounding::eval::{encode_concepts_matrix, query_free_text_top_k};
 use noema_grounding::{
@@ -25,7 +25,7 @@ use noema_grounding::{
 };
 use noema_ingest::curriculum::{discover_curriculum_sources, read_tech_docs_chunk};
 use noema_ingest::{Cifar100Dataset, Cifar100Split, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
-use noema_memory::{AssociativeMemory, WalConfig, seed_english_lexicon};
+use noema_memory::{AssociativeMemory, SleepConfig, WalConfig, seed_english_lexicon};
 use noema_workspace::{
     ActiveInferenceMotorController, ActiveInferencePolicy, AudioClassSample, AudioInputPipeline,
     AudioSpectrogramPipeline, CoAlignConfig, CocoValDataset, CognitiveEngine, CognitiveRuntime,
@@ -38,9 +38,9 @@ use noema_workspace::{
     SensorInputPipeline, SensorRawInput, SensorTelemetryPipeline, SimWorld2D,
     SleepPlasticityConfig, SoakConfig, SpeechDecoderConfig, SpeechDecoderModule,
     SpeechTrainConfig, StudyJobKind, StudyJobSpec, SyntacticFrameLearner, TechnicalCue,
-    TextInputPipeline, UdpSensorMotorBridge, VISION_INPUT_SIZE,
-    VisionFileOrFramePipeline, VisionInputPipeline, VisionTextPair, WorkspaceConfig,
-    WorkspaceModel, WorldEpisode, build_narrative_episodes, build_policy_training_dataset,
+    TextInputPipeline, TimeInputPipeline, TimeObservation, UdpSensorMotorBridge,
+    VISION_INPUT_SIZE, VisionFileOrFramePipeline, VisionInputPipeline, VisionTextPair,
+    WorkspaceConfig, WorkspaceModel, WorldEpisode, build_narrative_episodes, build_policy_training_dataset,
     build_rim_training_episodes, build_speech_training_dataset, capture_english_baseline,
     coalign_multimodal_encoders, decode_thought_to_speech_with_relations, encode_sensor_packet,
     evaluate_active_inference_policy, evaluate_audio_encoder, evaluate_bilingual_transfer,
@@ -80,6 +80,7 @@ fn main() -> ExitCode {
         "stream-demo" => run_stream_demo(&args[2..]),
         "speech-demo" => run_speech_demo(&args[2..]),
         "discourse-demo" => run_discourse_demo(&args[2..]),
+        "time-demo" => run_time_demo(&args[2..]),
         "body-demo" => run_body_demo(&args[2..]),
         "body-bridge" => run_body_bridge(&args[2..]),
         "daemon" => run_daemon(&args[2..]),
@@ -132,10 +133,11 @@ fn print_usage() {
     println!("  noema stream-demo [--hz F]                     Run endless background loop w/ decoupled Language, Motor & EEG outputs");
     println!("  noema speech-demo [--concepts M]               Run Broca speech decoder, AskQuestion, Q&A & cached 30k lexicon showcase");
     println!("  noema discourse-demo [--concepts M]            Run M18 continuous discourse, coreference, multi-hop reasoning & Broca v2");
+    println!("  noema time-demo [--concepts M]                 Run M21 circadian/pause clock, decay, temporal Q&A, dt_proj, modality VRAM & B=1 fast-path demo");
     println!("  noema body-demo [--steps N] [--concepts M]     Run closed 2D sensorimotor body, sleep surprise drop, G(pi) nav & UDP round-trip");
     println!("  noema body-bridge [--bind A] [--remote B] ...  Run live UDP/JSON sensor-motor bridge for external hardware or simulators");
     println!("  noema soak-test [--epochs N] [--concepts M] [--sleep-every K] Run unattended multi-sleep stability, WAL & quarantine soak test");
-    println!("  noema bench-vram [--concepts N] [--epochs E]   Benchmark 100k+ VRAM concepts & sleep loop");
+    println!("  noema bench-vram [--concepts N] [--epochs E] [--host-fast-path] Benchmark 100k+ VRAM concepts & sleep loop");
 }
 
 fn ckpt_name(base: &str, dim: usize) -> String {
@@ -710,6 +712,7 @@ fn run_grounded_demo(args: &[String]) -> Result<(), String> {
 fn run_bench_vram(args: &[String]) -> Result<(), String> {
     let max_concepts = parse_usize_flag(args, "--concepts", 100_000)?;
     let epochs = parse_usize_flag(args, "--epochs", 100)?;
+    let host_fast_path = args.iter().any(|a| a == "--host-fast-path");
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
     let ckpt_path = data_root.join("checkpoints").join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
@@ -762,6 +765,10 @@ fn run_bench_vram(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("workspace warmup failed: {e}"))?;
 
     let mut engine = CognitiveEngine::new(trained_ws, mem, ws_config, gpu_device);
+    if host_fast_path {
+        engine.set_host_fast_path(true);
+        println!("Host B=1 fast-path:  enabled (Device::flex() CPU mirror + GPU VramMemoryIndex)");
+    }
     let vram_mib = engine.vram_index().vram_bytes_estimate() as f64 / (1024.0 * 1024.0);
     println!(
         "Hydrated concepts:   {} ({} synced to VRAM, {:.2} MiB tensor buffers) in {:.2}s",
@@ -8253,5 +8260,419 @@ fn run_encoders_demo(args: &[String]) -> Result<(), String> {
         );
     }
 
+    Ok(())
+}
+
+fn run_time_demo(args: &[String]) -> Result<(), String> {
+    let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
+    let (mut engine, _speech_cache, _adapter_desc, cache_hit, startup_secs) =
+        load_pretrained_discourse_engine(max_concepts)?;
+    let dim = engine.workspace_config().dim;
+    println!(
+        "Booted {}d Core v2 engine in {startup_secs:.3}s (cache_hit={cache_hit}) | concepts={} ({:.2} MiB VRAM)",
+        dim,
+        engine.memory().concept_count(),
+        engine.vram_index().vram_bytes_estimate() as f64 / (1024.0 * 1024.0)
+    );
+
+    let en = LanguageTag::en();
+    let pt = LanguageTag::pt();
+
+    println!("\n=== Act 1: Perceptual Clock (`ModalityId(\"time\")`) Circadian & Pause Discrimination ===");
+    let time_pipe = TimeInputPipeline::new();
+    let t_midnight: u64 = 1_700_006_400; // exact UTC midnight
+    let obs_morn = TimeObservation {
+        unix_secs: t_midnight + 28_800,
+        dt_secs: 1.0,
+        since_user_secs: 4.0,
+        since_novel_secs: 12.0,
+        since_sleep_secs: 45.0,
+        event_density: 0.35,
+        is_restart_gap: false,
+    };
+    let obs_eve = TimeObservation {
+        unix_secs: t_midnight + 72_000,
+        ..obs_morn
+    };
+    let obs_pause = TimeObservation {
+        unix_secs: t_midnight + 57_600,
+        dt_secs: 28_800.0,
+        since_user_secs: 28_800.0,
+        since_novel_secs: 28_800.0,
+        since_sleep_secs: 28_800.0,
+        event_density: 0.0,
+        is_restart_gap: true,
+    };
+    let f_morn = time_pipe
+        .encode_frame(obs_morn, dim)
+        .map_err(|e| format!("time morn encode: {e}"))?;
+    let f_eve = time_pipe
+        .encode_frame(obs_eve, dim)
+        .map_err(|e| format!("time eve encode: {e}"))?;
+    let f_pause = time_pipe
+        .encode_frame(obs_pause, dim)
+        .map_err(|e| format!("time pause encode: {e}"))?;
+    let cos_morn_eve = cosine_similarity(&f_morn.embedding, &f_eve.embedding);
+    let cos_morn_pause = cosine_similarity(&f_morn.embedding, &f_pause.embedding);
+    println!(
+        "cos(08:00, 20:00)={cos_morn_eve:.4} (<0.90) | cos(08:00, 8h_pause)={cos_morn_pause:.4} (<0.85)"
+    );
+    if cos_morn_eve >= 0.90 || cos_morn_pause >= 0.85 {
+        return Err(format!(
+            "time clock discrimination too weak: cos_morn_eve={cos_morn_eve:.4}, cos_morn_pause={cos_morn_pause:.4}"
+        ));
+    }
+
+    println!("\n=== Act 2: Tick-Rate-Invariant Working Decay (`e^(-dt/tau)`) ===");
+    let cpu_dev = Device::flex();
+    let act2_cfg = engine.workspace_config().clone();
+    let lex_small = seed_english_lexicon(dim);
+    let mut eng_fast =
+        CognitiveEngine::new(engine.model().clone(), lex_small.clone(), act2_cfg.clone(), cpu_dev.clone());
+    let mut eng_slow =
+        CognitiveEngine::new(engine.model().clone(), lex_small, act2_cfg, cpu_dev);
+    eng_fast.set_clock_unix_secs(obs_morn.unix_secs);
+    eng_slow.set_clock_unix_secs(obs_morn.unix_secs);
+    eng_fast
+        .step_with_dt(
+            SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "beach".to_string(),
+            },
+            1.0,
+        )
+        .map_err(|e| format!("act2 fast seed: {e}"))?;
+    eng_slow
+        .step_with_dt(
+            SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "beach".to_string(),
+            },
+            1.0,
+        )
+        .map_err(|e| format!("act2 slow seed: {e}"))?;
+
+    let mut w_fast = 0.0f32;
+    for _ in 0..10 {
+        let t = eng_fast
+            .step_with_dt(SensoryInput::Idle, 0.2)
+            .map_err(|e| format!("act2 fast idle: {e}"))?;
+        if let Some((_, _, w)) = t.active_concepts.iter().find(|(_, l, _)| l == "beach") {
+            w_fast = *w;
+        }
+    }
+    let mut w_slow = 0.0f32;
+    for _ in 0..2 {
+        let t = eng_slow
+            .step_with_dt(SensoryInput::Idle, 1.0)
+            .map_err(|e| format!("act2 slow idle: {e}"))?;
+        if let Some((_, _, w)) = t.active_concepts.iter().find(|(_, l, _)| l == "beach") {
+            w_slow = *w;
+        }
+    }
+    let decay_diff = (w_fast - w_slow).abs();
+    println!(
+        "10x0.2s (2.0s) beach_w={w_fast:.5} vs 2x1.0s (2.0s) beach_w={w_slow:.5} | diff={decay_diff:.6}"
+    );
+    if w_fast < 0.30 || decay_diff >= 1e-3 {
+        return Err(format!(
+            "tick-rate decay invariance check failed: w_fast={w_fast}, w_slow={w_slow}"
+        ));
+    }
+
+    println!("\n=== Act 3: Simulated 8h Daemon Restart, Subjective Density & EN/PT Temporal Q&A ===");
+    let ensure_noun = |eng: &mut CognitiveEngine, word: &str, seed: u64| -> Result<ConceptId, String> {
+        if let Some(&(cid, _)) = eng.memory().resolve_lexeme(&en, word).first() {
+            return Ok(cid);
+        }
+        eng.memory_mut()
+            .induce_anchor_noun(word, en.clone(), &deterministic_unit_vec(seed, dim), 0)
+            .map_err(|e| format!("induce '{word}': {e}"))
+    };
+    let dog_cid = ensure_noun(&mut engine, "dog", 9101)?;
+    engine.memory_mut().bind_lexeme_hebbian("cão", pt.clone(), dog_cid, 0.96);
+    let _rain_cid = ensure_noun(&mut engine, "rain", 9102)?;
+    let _rainbow_cid = ensure_noun(&mut engine, "rainbow", 9103)?;
+
+    let t0 = obs_morn.unix_secs;
+    engine.set_clock_unix_secs(t0);
+    engine
+        .step_with_dt(
+            SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "the dog walked by".to_string(),
+            },
+            1.0,
+        )
+        .map_err(|e| format!("t0 dog: {e}"))?;
+    engine
+        .step_with_dt(
+            SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "heavy rain fell".to_string(),
+            },
+            300.0,
+        )
+        .map_err(|e| format!("t0+300 rain: {e}"))?;
+    engine
+        .step_with_dt(
+            SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "bright rainbow shone".to_string(),
+            },
+            300.0,
+        )
+        .map_err(|e| format!("t0+600 rainbow: {e}"))?;
+
+    let demo_dir = std::env::temp_dir().join(format!("noema_time_demo_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&demo_dir);
+    save_live_session(&engine, &demo_dir).map_err(|e| format!("save session failed: {e}"))?;
+    let (re_mem, re_lrn) = load_live_session(&demo_dir)
+        .map_err(|e| format!("reload session failed: {e}"))?
+        .ok_or_else(|| "missing reloaded session".to_string())?;
+    let gpu_dev = engine.device().clone();
+    let ws_cfg = engine.workspace_config().clone();
+    let sleep_cfg = engine.sleep_config().clone();
+    let speech_dec = engine.has_speech_decoder();
+    drop(engine);
+
+    let mut engine2 = CognitiveEngine::new(WorkspaceModel::new(&ws_cfg, &gpu_dev), re_mem, ws_cfg, gpu_dev)
+        .with_frame_learner(re_lrn)
+        .with_sleep_config(SleepConfig {
+            idle_trigger_streak: 4,
+            sleep_interval_ticks: 8,
+            ..sleep_cfg
+        });
+    let _ = load_session_neural_state_into_engine(&mut engine2, &demo_dir)
+        .map_err(|e| format!("reload neural state failed: {e}"))?;
+    let _ = fs::remove_dir_all(&demo_dir);
+    if !speech_dec {
+        return Err("expected speech decoder loaded in time-demo".to_string());
+    }
+
+    // Jump 8 hours (28,800s) past last saved episode (`t0 + 601`).
+    engine2.set_clock_unix_secs(t0 + 601 + 28_800);
+    let restart_gap = engine2.last_restart_gap_secs();
+    let wake_tel = engine2
+        .step(SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "kestrel glided over brambleton".to_string(),
+        })
+        .map_err(|e| format!("post-restart wake step: {e}"))?;
+    let dense_tel = engine2
+        .step_with_dt(
+            SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "silver falcon chased thunder".to_string(),
+            },
+            1.0,
+        )
+        .map_err(|e| format!("dense step: {e}"))?;
+    let peak_density = dense_tel.subjective_time_density;
+    let mut calm_density = peak_density;
+    for _ in 0..6 {
+        let idle_t = engine2
+            .step_with_dt(SensoryInput::Idle, 1.0)
+            .map_err(|e| format!("density idle: {e}"))?;
+        calm_density = idle_t.subjective_time_density;
+    }
+    println!(
+        "Restart gap={restart_gap:.0}s | wake elapsed_dt={:.0}s | density peak={peak_density:.3} -> calm={calm_density:.3}",
+        wake_tel.elapsed_dt_secs
+    );
+    if restart_gap < 28_000.0 || wake_tel.elapsed_dt_secs < 28_000.0 || calm_density >= peak_density {
+        return Err("restart gap or subjective density check failed".to_string());
+    }
+
+    for (q_lang, q_text, expected_sub) in [
+        (&en, "How long ago did you see dog?", "8h ago"),
+        (&pt, "Há quanto tempo você viu cão?", "há 8h"),
+        (&en, "What happened before rain?", "dog"),
+        (&pt, "O que aconteceu depois de rain?", "rainbow"),
+        (&en, "How long ago did you see unicorn?", "unicorn"),
+    ] {
+        let t = engine2
+            .step_with_dt(
+                SensoryInput::Utterance {
+                    lang: q_lang.clone(),
+                    text: q_text.to_string(),
+                },
+                1.0,
+            )
+            .map_err(|e| format!("temporal QA '{q_text}': {e}"))?;
+        let ans = extract_response(&t);
+        println!("  [{q_lang}] \"{q_text}\" -> {ans}");
+        if !ans.to_lowercase().contains(&expected_sub.to_lowercase()) {
+            return Err(format!(
+                "temporal QA '{q_text}' missing '{expected_sub}' in '{ans}'"
+            ));
+        }
+    }
+
+    println!("\n=== Act 4: Live `dt_proj` Horizons & Sleep Temporal Replay (0 Rollbacks) ===");
+    let mut disp_vals = Vec::new();
+    for &h in &[1.0f32, 2.0, 4.0, 8.0, 16.0] {
+        let (_pred, disp) = engine2
+            .predict_at_horizon_secs(h)
+            .map_err(|e| format!("horizon {h}: {e}"))?;
+        disp_vals.push((h, disp));
+    }
+    let horizon_str: Vec<String> = disp_vals
+        .iter()
+        .map(|(h, d)| format!("{h:.0}s:{d:.4}"))
+        .collect();
+    println!("dt_proj epistemic_dispersion across horizons: [{}]", horizon_str.join(", "));
+    for _ in 0..8 {
+        engine2
+            .step_with_dt(SensoryInput::Idle, 1.0)
+            .map_err(|e| format!("sleep idle: {e}"))?;
+    }
+    println!(
+        "Sleep cycles={} | retention rollbacks={}",
+        engine2.sleep_cycles(),
+        engine2.retention_rollbacks()
+    );
+    if engine2.retention_rollbacks() != 0 {
+        return Err(format!(
+            "unexpected retention rollbacks: {}",
+            engine2.retention_rollbacks()
+        ));
+    }
+
+    println!("\n=== Act 5: Per-Modality VRAM Indexing & `< 1e-4` Vulkan vs Host B=1 Fast-Path Parity ===");
+    let v_vis = deterministic_unit_vec(9201, dim);
+    let v_aud = deterministic_unit_vec(9202, dim);
+    let hub_epoch = engine2.epoch();
+    for i in 0..50u64 {
+        let j = deterministic_unit_vec(9500 + i, dim);
+        let close = blend_unit_vecs(&[(&v_vis, 0.95), (&j, 0.05)], dim);
+        engine2
+            .memory_mut()
+            .induce_anchor_noun(&format!("time_hub_{i}"), en.clone(), &close, hub_epoch)
+            .map_err(|e| format!("hub insert: {e}"))?;
+    }
+    let vis_res = engine2
+        .step_with_dt(
+            SensoryInput::PerceptualFrame(SensoryFrame {
+                modality: ModalityId::vision(),
+                embedding: v_vis.clone(),
+                raw_features: None,
+                text: None,
+                salience: 1.0,
+                source_summary: Some("time_demo_vis".to_string()),
+            }),
+            1.0,
+        )
+        .map_err(|e| format!("vis frame: {e}"))?;
+    let cid_vis = vis_res
+        .active_concepts
+        .first()
+        .map(|(c, _, _)| *c)
+        .ok_or_else(|| "missing vision active concept".to_string())?;
+    let aud_res = engine2
+        .step_with_dt(
+            SensoryInput::PerceptualFrame(SensoryFrame {
+                modality: ModalityId::audio(),
+                embedding: v_aud.clone(),
+                raw_features: None,
+                text: None,
+                salience: 1.0,
+                source_summary: Some("time_demo_aud".to_string()),
+            }),
+            1.0,
+        )
+        .map_err(|e| format!("aud frame: {e}"))?;
+    let cid_aud = aud_res
+        .active_concepts
+        .first()
+        .map(|(c, _, _)| *c)
+        .ok_or_else(|| "missing audio active concept".to_string())?;
+    let vis_hits = engine2
+        .search_modality_vram(&ModalityId::vision(), &v_vis, 1, 0.5)
+        .map_err(|e| format!("vis modality search: {e}"))?;
+    let aud_hits = engine2
+        .search_modality_vram(&ModalityId::audio(), &v_aud, 1, 0.5)
+        .map_err(|e| format!("aud modality search: {e}"))?;
+    println!(
+        "Indexed VRAM modalities={:?} | vis rank-1={:?} (expected {cid_vis}) | aud rank-1={:?} (expected {cid_aud})",
+        engine2.vram_index().indexed_modalities(),
+        vis_hits.first(),
+        aud_hits.first()
+    );
+    if vis_hits.first().map(|h| h.0) != Some(cid_vis) || aud_hits.first().map(|h| h.0) != Some(cid_aud) {
+        return Err("per-modality VRAM lookup failed".to_string());
+    }
+
+    let max_diff = engine2
+        .measure_host_fast_path_max_diff()
+        .map_err(|e| format!("parity check failed: {e}"))?;
+    println!("Vulkan GPU vs Host CPU B=1 fast-path max_abs_diff = {max_diff:.6} (< 1e-4)");
+    if max_diff >= 1e-4 {
+        return Err(format!("host fast-path parity exceeded 1e-4: {max_diff:.6}"));
+    }
+
+    for _ in 0..5 {
+        engine2
+            .step_with_dt(
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "beach ocean".to_string(),
+                },
+                1.0,
+            )
+            .map_err(|e| format!("gpu warmup: {e}"))?;
+    }
+    engine2
+        .device()
+        .sync()
+        .map_err(|e| format!("gpu sync: {e}"))?;
+    let t_gpu = Instant::now();
+    for _ in 0..30 {
+        engine2
+            .step_with_dt(
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "beach ocean".to_string(),
+                },
+                1.0,
+            )
+            .map_err(|e| format!("gpu bench: {e}"))?;
+        engine2
+            .device()
+            .sync()
+            .map_err(|e| format!("gpu sync: {e}"))?;
+    }
+    let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0 / 30.0;
+
+    engine2.set_host_fast_path(true);
+    for _ in 0..5 {
+        engine2
+            .step_with_dt(
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "beach ocean".to_string(),
+                },
+                1.0,
+            )
+            .map_err(|e| format!("host warmup: {e}"))?;
+    }
+    let t_host = Instant::now();
+    for _ in 0..30 {
+        engine2
+            .step_with_dt(
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "beach ocean".to_string(),
+                },
+                1.0,
+            )
+            .map_err(|e| format!("host bench: {e}"))?;
+    }
+    let host_ms = t_host.elapsed().as_secs_f64() * 1000.0 / 30.0;
+    println!(
+        "Throughput (30 steady ticks @ {} concepts): Vulkan={gpu_ms:.3} ms/tick vs Host B=1={host_ms:.3} ms/tick ({:.2}x)",
+        engine2.memory().concept_count(),
+        gpu_ms / host_ms.max(1e-6)
+    );
     Ok(())
 }
