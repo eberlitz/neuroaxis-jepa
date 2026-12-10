@@ -5,9 +5,10 @@ use std::collections::HashMap;
 use burn::prelude::*;
 use burn::tensor::TensorData;
 use noema_core::{
-    CognitiveAction, ConceptId, EpochTelemetry, LanguageTag, MAX_SENSORY_ENTITIES, ModalityId,
-    PartOfSpeech, PolicyActionKind, SemanticRelationKind, SensoryFrame, SensoryInput,
-    SpecialistKind, blend_unit_vecs, cosine_similarity, l2_distance, l2_norm, l2_normalize,
+    ACTION_COND_DIM, CognitiveAction, ConceptId, EpochTelemetry, LanguageTag, MAX_SENSORY_ENTITIES,
+    ModalityId, MotorCommand, PartOfSpeech, PolicyActionKind, SemanticRelationKind, SensoryFrame,
+    SensoryInput, SpecialistKind, blend_unit_vecs, cosine_similarity, encode_motor_action_cond,
+    l2_distance, l2_norm, l2_normalize,
 };
 use noema_memory::{AssociativeMemory, RelationSource, SleepConfig};
 
@@ -88,6 +89,7 @@ pub struct CognitiveEngine {
     preferred_lang: LanguageTag,
     corpus_study_mode: bool,
     last_stimulus_source: Option<RelationSource>,
+    pending_action_cond: Option<[f32; ACTION_COND_DIM]>,
     epoch: u64,
     device: Device,
 }
@@ -154,6 +156,7 @@ impl CognitiveEngine {
             preferred_lang: LanguageTag::en(),
             corpus_study_mode: false,
             last_stimulus_source: None,
+            pending_action_cond: None,
             epoch: 0,
             device: infer_device,
         }
@@ -269,6 +272,22 @@ impl CognitiveEngine {
         self.plasticity.record_policy_feedback(preferred, reward)
     }
 
+    /// Queues an explicit `[ACTION_COND_DIM]` action-conditioning vector for the next non-idle step.
+    pub fn set_next_action_cond(&mut self, action_cond: Option<[f32; ACTION_COND_DIM]>) {
+        self.pending_action_cond = action_cond;
+    }
+
+    /// Records the latest executed [`MotorCommand`] so the next non-idle workspace step predicts
+    /// action-conditioned futures via `action_proj` and feeds `WorldEpisode::action_conds` in sleep.
+    pub fn record_motor_command(&mut self, cmd: &MotorCommand) {
+        self.pending_action_cond = Some(encode_motor_action_cond(cmd));
+    }
+
+    /// Returns any pending `[ACTION_COND_DIM]` vector queued for the next workspace step.
+    pub fn pending_action_cond(&self) -> Option<[f32; ACTION_COND_DIM]> {
+        self.pending_action_cond
+    }
+
     /// Returns sleep plasticity statistics and buffered sample counts.
     pub fn plasticity_stats(&self) -> NeuralPlasticityStats {
         self.plasticity.stats()
@@ -346,6 +365,7 @@ impl CognitiveEngine {
         self.cached_prev_pred.fill(0.0);
         self.cached_prev_sensory.fill(0.0);
         self.cached_slots_flat.fill(0.0);
+        self.pending_action_cond = None;
         self.slots = Tensor::<2>::zeros(
             [self.config.num_slots.max(1), self.config.dim],
             &self.device,
@@ -362,6 +382,7 @@ impl CognitiveEngine {
             *v >= 0.08
         });
         self.cached_prev_sensory.fill(0.0);
+        self.pending_action_cond = None;
     }
 
     /// Immutable access to the self-supervised multilingual frame learner.
@@ -1424,13 +1445,23 @@ impl CognitiveEngine {
             ))
         };
 
+        let live_action_cond = if is_idle {
+            self.pending_action_cond = None;
+            None
+        } else {
+            self.pending_action_cond.take()
+        };
+        let action_cond_t = live_action_cond.map(|act| {
+            Tensor::<2>::from_data(TensorData::new(act.to_vec(), [1, ACTION_COND_DIM]), &self.device)
+        });
+
         let (next_slots, next_pred, next_context, epistemic_disp_t) =
             self.model.forward_step_single_entities(
                 self.slots.clone(),
                 sensory_entities_t,
                 None,
                 memory_t,
-                None,
+                action_cond_t,
                 None,
                 slot_bias_delta,
             );
@@ -1624,6 +1655,7 @@ impl CognitiveEngine {
                 &self.cached_context_state,
                 cues,
                 prediction_surprise,
+                epistemic_dispersion,
                 top_winner_weight,
                 winner_margin,
                 direct_top_strength,
@@ -1646,7 +1678,7 @@ impl CognitiveEngine {
         let slots_before = std::mem::take(&mut self.cached_slots_flat);
         self.slots = next_slots;
         self.rim_states = next_rim_states;
-        self.plasticity.observe_step_with_slots(
+        self.plasticity.observe_step_with_slots_and_action(
             &sensory_vec,
             &memory_vec,
             &next_summary,
@@ -1658,6 +1690,7 @@ impl CognitiveEngine {
             prediction_surprise,
             self.epoch,
             Some(&slots_before),
+            live_action_cond,
         );
         self.cached_slots_flat = combined_vals
             .get(..slots_len)
@@ -1759,9 +1792,11 @@ impl CognitiveEngine {
                         0.0
                     };
                     let rec_term = 0.10 * ((count - 1) as f32).min(3.0) / 3.0;
+                    let match_gap = (1.0 - direct_top_strength.clamp(0.0, 1.0)).clamp(0.0, 1.0);
                     let uncertainty = (base
-                        + 0.22 * surprise_norm
-                        + 0.25 * epistemic_dispersion
+                        + 0.08 * surprise_norm
+                        + 0.38 * epistemic_dispersion
+                        + 0.22 * match_gap
                         + no_rel
                         + rec_term)
                         .clamp(0.35, 0.99);
@@ -4517,6 +4552,76 @@ mod tests {
         assert!(
             l2 > 0.5 && cos < 0.9995 && fast_l2 > 0.25 && fast_cos < 0.999,
             "expected swapped agent/patient roles to yield distinct workspace slot states: l2={l2:.4}, cos={cos:.5}, fast_l2={fast_l2:.4}, fast_cos={fast_cos:.5}"
+        );
+    }
+
+    #[test]
+    fn live_motor_command_conditions_workspace_prediction_and_clears_after_step() {
+        let device = Device::flex();
+        device.seed(404);
+        let config = WorkspaceConfig {
+            num_slots: 4,
+            dim: 32,
+            memory_decay: 0.05,
+        };
+        let model = WorkspaceModel::new(&config, &device);
+        let mem = seed_english_lexicon(config.dim);
+        let en = LanguageTag::en();
+
+        let mut eng_a = CognitiveEngine::new(model.clone(), mem.clone(), config.clone(), device.clone());
+        let mut eng_b = CognitiveEngine::new(model, mem, config.clone(), device);
+
+        let cmd_approach = MotorCommand {
+            epoch: 1,
+            kind: noema_core::MotorActionKind::Approach,
+            target_concept: None,
+            target_label: None,
+            axes: [1.0, 0.0, 0.0],
+            intensity: 0.9,
+            reason: "approach".to_string(),
+        };
+        let cmd_orient = MotorCommand {
+            epoch: 1,
+            kind: noema_core::MotorActionKind::OrientFocus,
+            target_concept: None,
+            target_label: None,
+            axes: [0.0, -1.0, 0.2],
+            intensity: 0.9,
+            reason: "orient".to_string(),
+        };
+
+        eng_a.record_motor_command(&cmd_approach);
+        eng_b.record_motor_command(&cmd_orient);
+        assert!(eng_a.pending_action_cond().is_some());
+        assert!(eng_b.pending_action_cond().is_some());
+
+        let vis = noema_core::deterministic_unit_vec(909, config.dim);
+        eng_a
+            .step(SensoryInput::VisualPrototype {
+                embedding: vis.clone(),
+                label_hint: Some((en.clone(), "target".to_string())),
+            })
+            .expect("eng_a step succeeds");
+        eng_b
+            .step(SensoryInput::VisualPrototype {
+                embedding: vis,
+                label_hint: Some((en, "target".to_string())),
+            })
+            .expect("eng_b step succeeds");
+
+        assert!(
+            eng_a.pending_action_cond().is_none(),
+            "pending_action_cond must clear after step"
+        );
+        assert!(
+            eng_b.pending_action_cond().is_none(),
+            "pending_action_cond must clear after step"
+        );
+        let slot_diff = l2_distance(eng_a.cached_slots_flat(), eng_b.cached_slots_flat());
+        let pred_diff = l2_distance(&eng_a.cached_prev_pred, &eng_b.cached_prev_pred);
+        assert!(
+            slot_diff > 1e-4 && pred_diff > 1e-4,
+            "expected live MotorCommand action_cond to modulate workspace slots & prediction: slot_diff={slot_diff}, pred_diff={pred_diff}"
         );
     }
 }

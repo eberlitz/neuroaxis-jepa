@@ -9,8 +9,9 @@ use burn::optim::{AdamWConfig, GradientsParams};
 use burn::prelude::*;
 use burn::tensor::{TensorData, activation};
 use noema_core::{
-    CognitiveAction, ConceptId, ModalityId, PolicyActionKind, blend_unit_vecs, cosine_similarity,
-    deterministic_unit_vec, l2_norm, l2_normalize,
+    ACTION_COND_DIM, CognitiveAction, ConceptId, ModalityId, NUM_FUTURE_BRANCHES,
+    PolicyActionKind, blend_unit_vecs, cosine_similarity, deterministic_unit_vec, l2_norm,
+    l2_normalize,
 };
 use noema_memory::AssociativeMemory;
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,7 @@ const MAX_PENDING_JEPA_WINDOWS: usize = 24;
 const MAX_PROMOTED_JEPA_ANCHORS: usize = 24;
 const MAX_PENDING_POLICY_SAMPLES: usize = 64;
 const MAX_EXPLICIT_POLICY_MEMORY: usize = 64;
+const MAX_VERIFIED_POLICY_ANCHORS: usize = 24;
 const MAX_PENDING_PERCEPTUAL_PER_MODALITY: usize = 64;
 const MAX_PERCEPTUAL_ANCHORS_PER_MODALITY: usize = 48;
 
@@ -54,6 +56,9 @@ fn default_min_perceptual_anchor_retention() -> f32 {
 fn default_max_perceptual_drift() -> f32 {
     0.35
 }
+fn default_lambda_jepa_sigreg() -> f32 {
+    1.20
+}
 
 /// Hyperparameters controlling mixed-replay neural consolidation during offline sleep.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,7 +71,8 @@ pub struct SleepPlasticityConfig {
     pub jepa_steps: usize,
     pub jepa_lr: f64,
     pub lambda_jepa_distill: f32,
-    pub lambda_jepa_vicreg: f32,
+    #[serde(alias = "lambda_jepa_vicreg", default = "default_lambda_jepa_sigreg")]
+    pub lambda_jepa_sigreg: f32,
     pub min_live_policy_samples: usize,
     pub policy_steps: usize,
     pub policy_lr: f64,
@@ -103,7 +109,7 @@ impl Default for SleepPlasticityConfig {
             jepa_steps: 6,
             jepa_lr: 2.0e-3,
             lambda_jepa_distill: 0.9,
-            lambda_jepa_vicreg: 0.30,
+            lambda_jepa_sigreg: default_lambda_jepa_sigreg(),
             min_live_policy_samples: 12,
             policy_steps: 18,
             policy_lr: 2.0e-3,
@@ -153,6 +159,7 @@ struct LiveStepSnapshot {
     memory_vec: Vec<f32>,
     context_target: Vec<f32>,
     slots_before: Option<Vec<f32>>,
+    action_cond: Option<[f32; ACTION_COND_DIM]>,
     is_active: bool,
     is_novel: bool,
     surprise: f32,
@@ -197,6 +204,7 @@ pub struct SleepPlasticityEngine {
     pending_policy_samples: VecDeque<LivePolicyEntry>,
     explicit_policy_memory: VecDeque<LivePolicyEntry>,
     policy_anchor_reservoir: Vec<PolicyEpisodeSample>,
+    verified_policy_anchors: VecDeque<PolicyEpisodeSample>,
     last_policy_entry: Option<LivePolicyEntry>,
     prev_active_surprise: Option<f32>,
     anchor_cursor: usize,
@@ -229,6 +237,7 @@ impl SleepPlasticityEngine {
             pending_policy_samples: VecDeque::with_capacity(MAX_PENDING_POLICY_SAMPLES),
             explicit_policy_memory: VecDeque::with_capacity(MAX_EXPLICIT_POLICY_MEMORY),
             policy_anchor_reservoir: Vec::new(),
+            verified_policy_anchors: VecDeque::with_capacity(MAX_VERIFIED_POLICY_ANCHORS),
             last_policy_entry: None,
             prev_active_surprise: None,
             anchor_cursor: 0,
@@ -253,6 +262,24 @@ impl SleepPlasticityEngine {
 
     pub fn set_config(&mut self, cfg: SleepPlasticityConfig) {
         self.config = cfg;
+    }
+
+    /// Number of verified real-episode non-idle policy anchors held for sleep preservation.
+    pub fn verified_policy_anchor_len(&self) -> usize {
+        self.verified_policy_anchors.len()
+    }
+
+    fn push_verified_policy_anchor(&mut self, sample: PolicyEpisodeSample) {
+        if sample.cues.is_idle >= 0.5 {
+            return;
+        }
+        self.verified_policy_anchors.retain(|existing| {
+            cosine_similarity(&existing.workspace_summary, &sample.workspace_summary) < 0.92
+        });
+        if self.verified_policy_anchors.len() >= MAX_VERIFIED_POLICY_ANCHORS {
+            self.verified_policy_anchors.pop_front();
+        }
+        self.verified_policy_anchors.push_back(sample);
     }
 
     /// Removes expired quarantine `ConceptId`s from pending perceptual buffers and anchors.
@@ -571,11 +598,19 @@ impl SleepPlasticityEngine {
 
                 let total_loss = if let (Some(ax), Some(t_anc)) = (&anc_x_tr, &teacher_anc_tr) {
                     let pred_anc = cand.forward_with_base(ax.clone(), base_train.clone());
-                    let distill = (pred_anc * t_anc.clone())
+                    let row_drift = (pred_anc * t_anc.clone())
                         .sum_dim(1)
                         .mul_scalar(-1.0)
                         .add_scalar(1.0)
-                        .mean();
+                        .reshape([b_anc]);
+                    let raw_w = row_drift
+                        .clone()
+                        .detach()
+                        .clamp_min(0.0)
+                        .mul_scalar(3.0)
+                        .add_scalar(1.0);
+                    let mean_w = raw_w.clone().mean().clamp_min(1e-4);
+                    let distill = (row_drift * (raw_w / mean_w)).mean();
                     supervised_loss.clone() + distill * self.config.lambda_perceptual_distill
                 } else {
                     supervised_loss.clone()
@@ -802,8 +837,42 @@ impl SleepPlasticityEngine {
         is_idle: bool,
         is_novel_step: bool,
         surprise: f32,
+        epoch: u64,
+        slots_before: Option<&[f32]>,
+    ) {
+        self.observe_step_with_slots_and_action(
+            sensory_vec,
+            memory_vec,
+            workspace_summary,
+            context_state,
+            policy_cues,
+            chosen_action,
+            is_idle,
+            is_novel_step,
+            surprise,
+            epoch,
+            slots_before,
+            None,
+        );
+    }
+
+    /// Records one completed wakefulness/idle cognitive tick alongside optional flattened
+    /// `slots_before` and the live `[ACTION_COND_DIM]` motor conditioning vector.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_step_with_slots_and_action(
+        &mut self,
+        sensory_vec: &[f32],
+        memory_vec: &[f32],
+        workspace_summary: &[f32],
+        context_state: &[f32],
+        policy_cues: PolicyCueFeatures,
+        chosen_action: PolicyActionKind,
+        is_idle: bool,
+        is_novel_step: bool,
+        surprise: f32,
         _epoch: u64,
         slots_before: Option<&[f32]>,
+        action_cond: Option<[f32; ACTION_COND_DIM]>,
     ) {
         if !self.config.enabled {
             return;
@@ -848,6 +917,7 @@ impl SleepPlasticityEngine {
             memory_vec: mem_norm,
             context_target: ctx_target,
             slots_before: slots_before.map(ToOwned::to_owned),
+            action_cond: if is_idle { None } else { action_cond },
             is_active,
             is_novel: is_active && is_novel_step,
             surprise: if surprise.is_finite() {
@@ -894,6 +964,18 @@ impl SleepPlasticityEngine {
                     self.pending_jepa_windows.pop_front();
                 }
                 let init_slots = slice.first().and_then(|s| s.slots_before.clone());
+                let action_conds = if slice.iter().any(|s| s.action_cond.is_some()) {
+                    slice
+                        .iter()
+                        .map(|s| {
+                            s.action_cond
+                                .map(|a| a.to_vec())
+                                .unwrap_or_else(|| vec![0.0; ACTION_COND_DIM])
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 self.pending_jepa_windows.push_back((
                     WorldEpisode {
                         sensory_vecs,
@@ -901,7 +983,7 @@ impl SleepPlasticityEngine {
                         memory_vecs,
                         context_targets,
                         next_active_mask,
-                        action_conds: Vec::new(),
+                        action_conds,
                     },
                     init_slots,
                     mean_surprise,
@@ -911,16 +993,29 @@ impl SleepPlasticityEngine {
         }
 
         // Self-supervised policy trace + epistemic surprise-reduction credit assignment.
+        let mut verified_wake_sample: Option<PolicyEpisodeSample> = None;
         if is_active {
             if let Some(prev_s) = self.prev_active_surprise {
                 if surprise < prev_s - 0.12 {
                     if let Some(ref mut prev_entry) = self.last_policy_entry {
                         prev_entry.sample.target_value =
                             (prev_entry.sample.target_value + 0.14).clamp(0.05, 0.96);
+                        let prev_best = PolicyActionKind::from_index(argmax4(
+                            &prev_entry.sample.target_probs,
+                        ))
+                        .unwrap_or(PolicyActionKind::InternalRuminate);
+                        if prev_entry.sample.cues.is_idle < 0.5
+                            && prev_entry.chosen_action == prev_best
+                        {
+                            verified_wake_sample = Some(prev_entry.sample.clone());
+                        }
                     }
                 }
             }
             self.prev_active_surprise = Some(surprise);
+        }
+        if let Some(sample) = verified_wake_sample {
+            self.push_verified_policy_anchor(sample);
         }
 
         if workspace_summary.len() == d && context_state.len() == d {
@@ -1008,6 +1103,9 @@ impl SleepPlasticityEngine {
         entry.is_explicit = true;
         entry.weight = self.config.explicit_feedback_weight.max(1.0);
 
+        self.verified_policy_anchors.retain(|existing| {
+            cosine_similarity(&existing.workspace_summary, &entry.sample.workspace_summary) < 0.92
+        });
         if self.explicit_policy_memory.len() >= MAX_EXPLICIT_POLICY_MEMORY {
             self.explicit_policy_memory.pop_front();
         }
@@ -1153,25 +1251,35 @@ impl SleepPlasticityEngine {
         let train_device = device.clone().autodiff();
         let teacher = model.clone().valid().to_device(&infer_device);
 
-        // Precompute non-autodiff teacher targets across anchor trajectories (batched 2-sync readback).
+        // Precompute non-autodiff teacher K-branch predictions, dispersion & context targets across anchors.
         let b_anc = anchor_refs.len();
-        let mut teacher_pred_targets: Vec<Tensor<2>> = Vec::with_capacity(steps);
+        let mut teacher_branch_targets: Vec<Tensor<3>> = Vec::with_capacity(steps);
+        let mut teacher_disp_targets: Vec<Tensor<1>> = Vec::with_capacity(steps);
         let mut teacher_ctx_targets: Vec<Tensor<2>> = Vec::with_capacity(steps);
         if b_anc > 0 {
+            let nb = NUM_FUTURE_BRANCHES.max(1);
             let mut t_slots = Tensor::<3>::zeros([b_anc, k, d], &infer_device);
-            let mut raw_preds: Vec<Tensor<2>> = Vec::with_capacity(steps);
+            let mut raw_branches: Vec<Tensor<3>> = Vec::with_capacity(steps);
+            let mut raw_disps: Vec<Tensor<2>> = Vec::with_capacity(steps);
             let mut raw_ctxs: Vec<Tensor<2>> = Vec::with_capacity(steps);
             for t in 0..steps {
                 let sen_t = build_batch_matrix(&anchor_refs, |ep| &ep.sensory_vecs[t], d, &infer_device);
                 let mem_t = build_batch_matrix(&anchor_refs, |ep| &ep.memory_vecs[t], d, &infer_device);
                 let out = teacher.forward_step_batched(t_slots, sen_t, mem_t);
                 t_slots = out.next_slots;
-                raw_preds.push(out.pred_next);
+                raw_branches.push(out.pred_branches);
+                raw_disps.push(out.epistemic_dispersion.reshape([b_anc, 1]));
                 raw_ctxs.push(out.context_state);
             }
-            let cat_preds = Tensor::cat(raw_preds, 0);
+            let cat_branches = Tensor::cat(raw_branches, 0);
+            let cat_disps = Tensor::cat(raw_disps, 0);
             let cat_ctxs = Tensor::cat(raw_ctxs, 0);
-            let pred_flat = cat_preds
+            let branch_flat = cat_branches
+                .try_into_data()
+                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+                .try_to_vec::<f32>()
+                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+            let disp_flat = cat_disps
                 .try_into_data()
                 .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
                 .try_to_vec::<f32>()
@@ -1181,8 +1289,12 @@ impl SleepPlasticityEngine {
                 .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
                 .try_to_vec::<f32>()
                 .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-            let train_preds_all = Tensor::<2>::from_data(
-                burn::tensor::TensorData::new(pred_flat, [steps * b_anc, d]),
+            let train_branches_all = Tensor::<3>::from_data(
+                burn::tensor::TensorData::new(branch_flat, [steps * b_anc, nb, d]),
+                &train_device,
+            );
+            let train_disp_all = Tensor::<2>::from_data(
+                burn::tensor::TensorData::new(disp_flat, [steps * b_anc, 1]),
                 &train_device,
             );
             let train_ctxs_all = Tensor::<2>::from_data(
@@ -1192,7 +1304,13 @@ impl SleepPlasticityEngine {
             for t in 0..steps {
                 let r0 = t * b_anc;
                 let r1 = (t + 1) * b_anc;
-                teacher_pred_targets.push(train_preds_all.clone().slice([r0..r1, 0..d]));
+                teacher_branch_targets.push(train_branches_all.clone().slice([r0..r1, 0..nb, 0..d]));
+                teacher_disp_targets.push(
+                    train_disp_all
+                        .clone()
+                        .slice([r0..r1, 0..1])
+                        .reshape([b_anc]),
+                );
                 teacher_ctx_targets.push(train_ctxs_all.clone().slice([r0..r1, 0..d]));
             }
         }
@@ -1200,11 +1318,8 @@ impl SleepPlasticityEngine {
         let vicreg_cfg = VicRegJepaConfig {
             lambda_pred: 1.0,
             lambda_ctx: 0.35,
-            lambda_var: self.config.lambda_jepa_vicreg,
-            lambda_cov: self.config.lambda_jepa_vicreg * 0.08,
-            lambda_slot_div: self.config.lambda_jepa_vicreg * 0.35,
-            use_sigreg: true,
-            lambda_sigreg: self.config.lambda_jepa_vicreg,
+            lambda_slot_div: (self.config.lambda_jepa_sigreg * 0.12).clamp(0.05, 0.30),
+            lambda_sigreg: self.config.lambda_jepa_sigreg,
             open_loop_horizon: 2,
             lambda_open_loop: 0.20,
             ..Default::default()
@@ -1250,6 +1365,7 @@ impl SleepPlasticityEngine {
             let (total_loss, drift_scalar) = if b_anc > 0 {
                 let mut a_slots = Tensor::<3>::zeros([b_anc, k, d], &train_device);
                 let mut distill_acc: Option<Tensor<1>> = None;
+                let mut raw_drift_acc: Option<Tensor<1>> = None;
                 for t in 0..steps {
                     let sen_t =
                         build_batch_matrix(&anchor_refs, |ep| &ep.sensory_vecs[t], d, &train_device);
@@ -1257,27 +1373,47 @@ impl SleepPlasticityEngine {
                         build_batch_matrix(&anchor_refs, |ep| &ep.memory_vecs[t], d, &train_device);
                     let out = cand.forward_step_batched(a_slots, sen_t, mem_t);
                     a_slots = out.next_slots;
-                    let d_pred = (out.pred_next * teacher_pred_targets[t].clone())
+                    let branch_drift = (out.pred_branches * teacher_branch_targets[t].clone())
+                        .sum_dim(2)
+                        .mul_scalar(-1.0)
+                        .add_scalar(1.0)
+                        .mean_dim(1)
+                        .reshape([b_anc]);
+                    let disp_drift = (out.epistemic_dispersion - teacher_disp_targets[t].clone())
+                        .square()
+                        .reshape([b_anc]);
+                    let ctx_drift = (out.context_state * teacher_ctx_targets[t].clone())
                         .sum_dim(1)
                         .mul_scalar(-1.0)
                         .add_scalar(1.0)
-                        .mean();
-                    let d_ctx = (out.context_state * teacher_ctx_targets[t].clone())
-                        .sum_dim(1)
-                        .mul_scalar(-1.0)
-                        .add_scalar(1.0)
-                        .mean();
-                    let step_d = (d_pred + d_ctx) * 0.5;
+                        .reshape([b_anc]);
+                    let base_row_drift = (branch_drift + ctx_drift) * 0.5;
+                    let row_drift = base_row_drift.clone() + disp_drift * 0.5;
+                    let raw_w = row_drift
+                        .clone()
+                        .detach()
+                        .clamp_min(0.0)
+                        .mul_scalar(3.0)
+                        .add_scalar(1.0);
+                    let mean_w = raw_w.clone().mean().clamp_min(1e-4);
+                    let step_d = (row_drift * (raw_w / mean_w)).mean();
+                    let step_raw_drift = base_row_drift.mean();
                     distill_acc = Some(match distill_acc {
                         Some(acc) => acc + step_d,
                         None => step_d,
+                    });
+                    raw_drift_acc = Some(match raw_drift_acc {
+                        Some(acc) => acc + step_raw_drift,
+                        None => step_raw_drift,
                     });
                 }
                 let distill_loss = distill_acc
                     .unwrap_or_else(|| Tensor::<1>::zeros([1], &train_device))
                     .div_scalar(steps as f32);
-                let ds = distill_loss
-                    .clone()
+                let raw_drift_loss = raw_drift_acc
+                    .unwrap_or_else(|| Tensor::<1>::zeros([1], &train_device))
+                    .div_scalar(steps as f32);
+                let ds = raw_drift_loss
                     .try_into_scalar::<f32>()
                     .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
                 (live_total + distill_loss * self.config.lambda_jepa_distill, ds)
@@ -1359,8 +1495,30 @@ impl SleepPlasticityEngine {
         let weights_vec: Vec<f32> = live_entries.iter().map(|e| e.weight.max(0.1)).collect();
         let weight_sum: f32 = weights_vec.iter().sum::<f32>().max(1e-4);
 
-        let anchor_refs: Vec<&PolicyEpisodeSample> =
-            self.policy_anchor_reservoir.iter().take(64).collect();
+        // Prioritize synthetic Idle anchors alongside balanced non-idle synthetic anchors (<= 48),
+        // then mix verified non-idle real episodes up to 25% of total anchors (max 64).
+        let mut selected_anchors: Vec<&PolicyEpisodeSample> = Vec::with_capacity(64);
+        for s in &self.policy_anchor_reservoir {
+            if s.cues.is_idle >= 0.5 {
+                selected_anchors.push(s);
+                if selected_anchors.len() >= 24 {
+                    break;
+                }
+            }
+        }
+        for s in &self.policy_anchor_reservoir {
+            if s.cues.is_idle < 0.5 {
+                selected_anchors.push(s);
+                if selected_anchors.len() >= 48 {
+                    break;
+                }
+            }
+        }
+        let max_verified = (selected_anchors.len() / 3).min(16);
+        for s in self.verified_policy_anchors.iter().rev().take(max_verified) {
+            selected_anchors.push(s);
+        }
+        let anchor_refs = selected_anchors;
 
         let infer_device = device.clone().without_autodiff();
         let train_device = device.clone().autodiff();
@@ -1581,6 +1739,16 @@ impl SleepPlasticityEngine {
         if let Some((good_cand, good_loss)) = chosen {
             *policy = good_cand.valid().to_device(&infer_device);
             self.policy_updates = self.policy_updates.saturating_add(1);
+            let mut promoted_explicit = 0usize;
+            for entry in live_entries {
+                if entry.is_explicit && entry.sample.cues.is_idle < 0.5 {
+                    self.push_verified_policy_anchor(entry.sample);
+                    promoted_explicit += 1;
+                    if promoted_explicit >= 2 {
+                        break;
+                    }
+                }
+            }
             Ok(Some((b_live, exp_count, loss_before, good_loss)))
         } else {
             self.policy_rollbacks = self.policy_rollbacks.saturating_add(1);
@@ -1957,5 +2125,223 @@ mod tests {
                 "first-sleep same-dim adapter moved grounded anchor '{label}' outside 0.65 envelope (cos={cos:.3})"
             );
         }
+    }
+
+    fn mean_anchor_dispersion(
+        model: &WorkspaceModel,
+        episodes: &[WorldEpisode],
+        ws_cfg: &WorkspaceConfig,
+        device: &Device,
+    ) -> f32 {
+        let infer = device.clone().without_autodiff();
+        let valid = model.clone().valid().to_device(&infer);
+        let ep_refs: Vec<&WorldEpisode> = episodes.iter().collect();
+        let b = ep_refs.len();
+        let steps = ep_refs
+            .iter()
+            .map(|e| e.sensory_vecs.len())
+            .min()
+            .unwrap_or(0)
+            .saturating_sub(1);
+        let mut slots = Tensor::<3>::zeros([b, ws_cfg.num_slots, ws_cfg.dim], &infer);
+        let mut sum = 0.0f32;
+        for t in 0..steps {
+            let sen_t = build_batch_matrix(&ep_refs, |ep| &ep.sensory_vecs[t], ws_cfg.dim, &infer);
+            let mem_t = build_batch_matrix(&ep_refs, |ep| &ep.memory_vecs[t], ws_cfg.dim, &infer);
+            let out = valid.forward_step_batched(slots, sen_t, mem_t);
+            slots = out.next_slots;
+            sum += out
+                .epistemic_dispersion
+                .mean()
+                .try_into_scalar::<f32>()
+                .expect("read disp");
+        }
+        sum / (steps.max(1) as f32)
+    }
+
+    #[test]
+    fn sleep_jepa_distillation_preserves_k_branch_dispersion() {
+        let device = Device::flex();
+        device.seed(303);
+        let ws_cfg = WorkspaceConfig {
+            num_slots: 4,
+            dim: 32,
+            memory_decay: 0.05,
+        };
+        let mut model = WorkspaceModel::new(&ws_cfg, &device);
+        let mut policy = ActiveInferencePolicy::new(&crate::policy::PolicyConfig::for_dim(32), &device);
+        let mem = seed_english_lexicon(32);
+
+        let anchors = build_hebbian_anchor_episodes(&mem, 4, 8, 32);
+        let disp_before = mean_anchor_dispersion(&model, &anchors, &ws_cfg, &device);
+        assert!(disp_before > 1e-4, "expected non-trivial anchor dispersion before sleep");
+
+        let mut engine = SleepPlasticityEngine::new(
+            32,
+            SleepPlasticityConfig {
+                window_len: 8,
+                window_stride: 4,
+                min_live_jepa_windows: 2,
+                min_jepa_surprise: 0.20,
+                jepa_steps: 8,
+                jepa_lr: 3e-3,
+                ..Default::default()
+            },
+        );
+        let cycle: Vec<Vec<f32>> = (0..4)
+            .map(|i| deterministic_unit_vec(stable_hash(format!("disp_cycle_{i}").as_bytes()), 32))
+            .collect();
+        let zero_ws = vec![0.0; 32];
+        for tick in 0..16u64 {
+            let s = &cycle[(tick as usize) % 4];
+            engine.observe_step(
+                s,
+                &zero_ws,
+                s,
+                s,
+                PolicyCueFeatures::default(),
+                PolicyActionKind::FocusAssociation,
+                false,
+                true,
+                1.2,
+                tick,
+            );
+        }
+        let _ = engine
+            .consolidate_sleep(&mut model, &mut policy, &ws_cfg, &mem, &device)
+            .expect("sleep succeeds");
+        assert_eq!(engine.stats().jepa_updates, 1);
+        assert_eq!(engine.stats().jepa_rollbacks, 0);
+
+        let disp_after = mean_anchor_dispersion(&model, &anchors, &ws_cfg, &device);
+        assert!(
+            disp_after >= disp_before * 0.50,
+            "expected K-branch distillation to preserve anchor dispersion: {disp_before:.4} -> {disp_after:.4}"
+        );
+    }
+
+    #[test]
+    fn sleep_policy_refreshes_verified_real_anchors_while_preserving_idle_inhibition() {
+        let device = Device::flex();
+        device.seed(404);
+        let dim = 32usize;
+        let ws_cfg = WorkspaceConfig {
+            num_slots: 4,
+            dim,
+            memory_decay: 0.05,
+        };
+        let mut model = WorkspaceModel::new(&ws_cfg, &device);
+        let mut policy = ActiveInferencePolicy::new(&crate::policy::PolicyConfig::for_dim(dim), &device);
+        let mem = seed_english_lexicon(dim);
+
+        let mut engine = SleepPlasticityEngine::new(
+            dim,
+            SleepPlasticityConfig {
+                policy_steps: 12,
+                policy_lr: 4e-3,
+                lambda_policy_distill: 0.8,
+                ..Default::default()
+            },
+        );
+
+        // Pre-train baseline policy briefly so calm Idle -> InternalRuminate starts well calibrated.
+        let train_samples = build_policy_training_dataset(&mem, 96, 11);
+        let (trained_policy, _) = crate::policy::train_active_inference_policy(
+            policy,
+            &train_samples,
+            &train_samples[..24],
+            &crate::policy::PolicyTrainConfig {
+                epochs: 12,
+                batch_size: 24,
+                ..Default::default()
+            },
+            &device,
+            |_| {},
+        )
+        .expect("baseline policy train");
+        policy = trained_policy;
+
+        let s_a = deterministic_unit_vec(stable_hash(b"pol_ws_a"), dim);
+        let s_b = deterministic_unit_vec(stable_hash(b"pol_ws_b"), dim);
+        let active_cue = PolicyCueFeatures {
+            has_text: 1.0,
+            surprise_norm: 0.15,
+            top_active_strength: 0.85,
+            top_recall_strength: 0.45,
+            ..Default::default()
+        };
+        let best_active = PolicyActionKind::from_index(argmax4(&softmax_neg_g(
+            &active_cue.expected_free_energy(),
+            1.8,
+        )))
+        .expect("best active");
+
+        // Verified wake step: high surprise followed by sharp surprise drop when action matches epistemic best.
+        engine.observe_step(
+            &s_a,
+            &s_b,
+            &s_a,
+            &s_b,
+            active_cue,
+            best_active,
+            false,
+            false,
+            1.2,
+            1,
+        );
+        engine.observe_step(
+            &s_a,
+            &s_b,
+            &s_a,
+            &s_b,
+            active_cue,
+            best_active,
+            false,
+            false,
+            0.5,
+            2,
+        );
+        assert!(engine.verified_policy_anchor_len() >= 1);
+
+        assert!(engine.record_policy_feedback(Some(PolicyActionKind::StoreEpisode), 1.0));
+        let _ = engine
+            .consolidate_sleep(&mut model, &mut policy, &ws_cfg, &mem, &device)
+            .expect("policy sleep succeeds");
+        assert_eq!(engine.stats().policy_updates, 1);
+        assert_eq!(engine.stats().policy_rollbacks, 0);
+        assert!(engine.verified_policy_anchor_len() >= 1);
+
+        // Verify calm Idle inhibition remains strong (> 0.70 InternalRuminate).
+        let infer = device.clone().without_autodiff();
+        let valid_pol = policy.valid().to_device(&infer);
+        let idle_cue = PolicyCueFeatures {
+            is_idle: 1.0,
+            top_recall_strength: 0.10,
+            idle_streak_norm: 0.80,
+            ..Default::default()
+        };
+        let ws_t = Tensor::<2>::from_data(TensorData::new(s_a, [1, dim]), &infer);
+        let ctx_t = Tensor::<2>::from_data(TensorData::new(s_b, [1, dim]), &infer);
+        let cue_t = Tensor::<2>::from_data(
+            TensorData::new(idle_cue.to_vec().to_vec(), [1, crate::policy::POLICY_CUE_DIM]),
+            &infer,
+        );
+        let g_t = Tensor::<2>::from_data(
+            TensorData::new(
+                idle_cue.expected_free_energy().to_vec(),
+                [1, NUM_POLICY_ACTIONS],
+            ),
+            &infer,
+        );
+        let (probs_t, _, _) = valid_pol.forward_step(ws_t, ctx_t, cue_t, g_t);
+        let probs = probs_t
+            .try_into_data()
+            .unwrap()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert!(
+            probs[PolicyActionKind::InternalRuminate.index()] > 0.70,
+            "expected calm Idle InternalRuminate > 0.70 after policy anchor refresh, got {probs:?}"
+        );
     }
 }

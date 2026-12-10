@@ -26,6 +26,14 @@ const MAX_NOVELTY_BUFFER: usize = 128;
 const MAX_BASELINE_REPLAY: usize = 96;
 const META_FILENAME: &str = "dynamic_rim_meta.json";
 
+fn default_min_epistemic_dispersion_for_gap() -> f32 {
+    0.02
+}
+
+fn default_max_familiar_match_strength() -> f32 {
+    0.70
+}
+
 /// Hyperparameters governing wakefulness novelty clustering, sleep neurogenesis,
 /// and homeostatic specialist pruning/merging.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +41,10 @@ pub struct NeurogenesisConfig {
     pub enabled: bool,
     pub max_dynamic_specialists: usize,
     pub min_surprise_for_gap: f32,
+    #[serde(default = "default_min_epistemic_dispersion_for_gap")]
+    pub min_epistemic_dispersion_for_gap: f32,
+    #[serde(default = "default_max_familiar_match_strength")]
+    pub max_familiar_match_strength: f32,
     pub low_confidence_threshold: f32,
     pub low_margin_threshold: f32,
     pub cluster_join_cosine: f32,
@@ -57,6 +69,8 @@ impl Default for NeurogenesisConfig {
             enabled: true,
             max_dynamic_specialists: 6,
             min_surprise_for_gap: 0.45,
+            min_epistemic_dispersion_for_gap: default_min_epistemic_dispersion_for_gap(),
+            max_familiar_match_strength: default_max_familiar_match_strength(),
             low_confidence_threshold: 0.62,
             low_margin_threshold: 0.20,
             cluster_join_cosine: 0.55,
@@ -451,7 +465,7 @@ impl DynamicRimPool {
     }
 
     /// Observes a non-idle epoch during wakefulness to populate familiar contrast replay samples
-    /// and capture genuinely unexplained high-surprise gaps in `novelty_buffer`.
+    /// and capture genuinely unexplained high-dispersion / low-match-strength gaps in `novelty_buffer`.
     #[allow(clippy::too_many_arguments)]
     pub fn observe_awake_step(
         &mut self,
@@ -460,6 +474,7 @@ impl DynamicRimPool {
         context_vec: &[f32],
         cues: RimCueFeatures,
         prediction_surprise: f32,
+        epistemic_dispersion: f32,
         top_winner_weight: f32,
         winner_margin: f32,
         direct_top_strength: f32,
@@ -503,7 +518,29 @@ impl DynamicRimPool {
             });
         }
 
-        if prediction_surprise < self.config.min_surprise_for_gap {
+        // Reject familiar domain-shifts even when 1-step surprise spikes (`Asleep at the Wheel`).
+        if direct_top_strength >= self.config.max_familiar_match_strength
+            && cues.unknown_ratio == 0.0
+            && !has_provisional_or_emergent
+        {
+            return;
+        }
+
+        let match_gap = (1.0 - direct_top_strength.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        let disp = if epistemic_dispersion.is_finite() {
+            epistemic_dispersion.max(0.0)
+        } else {
+            0.0
+        };
+        let epistemic_novelty = (0.45 * (disp / 0.25).clamp(0.0, 1.5)
+            + 0.40 * match_gap
+            + 0.15 * prediction_surprise.clamp(0.0, 1.5))
+        .clamp(0.0, 1.5);
+        let has_epistemic_gap = disp >= self.config.min_epistemic_dispersion_for_gap
+            || match_gap >= 0.55
+            || cues.unknown_ratio > 0.0
+            || has_provisional_or_emergent;
+        if epistemic_novelty < self.config.min_surprise_for_gap || !has_epistemic_gap {
             return;
         }
 
@@ -521,8 +558,13 @@ impl DynamicRimPool {
         let weak_ungrounded_routing = direct_top_strength < 0.48
             && (top_winner_weight < self.config.low_confidence_threshold
                 || winner_margin < self.config.low_margin_threshold);
+        let high_epistemic_uncertainty = disp >= 0.12 && match_gap >= 0.35;
 
-        if !(unexplained_visual || unexplained_lexical || weak_ungrounded_routing) {
+        if !(unexplained_visual
+            || unexplained_lexical
+            || weak_ungrounded_routing
+            || high_epistemic_uncertainty)
+        {
             return;
         }
 
@@ -534,7 +576,7 @@ impl DynamicRimPool {
             memory_vec: mem_clean,
             context_vec: ctx_clean,
             cues,
-            surprise: prediction_surprise,
+            surprise: epistemic_novelty,
             label_hint,
             epoch,
         });
@@ -1403,5 +1445,34 @@ mod tests {
         assert!(!dir.join(format!("dynamic_rim_{}.bpk", sid.0)).exists());
         assert!(unrelated_path.is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn neurogenesis_rejects_familiar_high_surprise_shift_and_accepts_epistemic_gap() {
+        let device = Device::flex();
+        device.seed(31);
+        let dim = 32;
+        let base = RimSpecialistBank::new(&RimConfig::for_dim(dim), &device);
+        let mut pool = DynamicRimPool::new(base, NeurogenesisConfig::default());
+
+        let sen = deterministic_unit_vec(stable_hash(b"neuro_gap_probe"), dim);
+        let mem = vec![0.0; dim];
+        let ctx = vec![0.0; dim];
+        let cues = RimCueFeatures {
+            has_text: 1.0,
+            ..Default::default()
+        };
+
+        // 1. High-surprise familiar domain shift (high direct_top_strength, no unknown tokens) must NOT buffer.
+        pool.observe_awake_step(&sen, &mem, &ctx, cues, 0.95, 0.01, 0.40, 0.05, 0.85, false, None, 1);
+        assert_eq!(pool.novelty_buffer_len(), 0);
+
+        // 2. Low dispersion with moderate match (below match_gap >= 0.55) despite high raw 1-step surprise must NOT buffer.
+        pool.observe_awake_step(&sen, &mem, &ctx, cues, 0.90, 0.005, 0.40, 0.05, 0.55, false, None, 2);
+        assert_eq!(pool.novelty_buffer_len(), 0);
+
+        // 3. Genuine high epistemic dispersion + match gap accepts even at moderate 1-step surprise.
+        pool.observe_awake_step(&sen, &mem, &ctx, cues, 0.20, 0.24, 0.40, 0.05, 0.50, false, None, 3);
+        assert_eq!(pool.novelty_buffer_len(), 1);
     }
 }

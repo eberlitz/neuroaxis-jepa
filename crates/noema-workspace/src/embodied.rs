@@ -1891,6 +1891,7 @@ mod tests {
                 )
                 .expect("decide");
             let outcome = world.apply_motor_command(&decision.command);
+            engine.record_motor_command(&decision.command);
             if outcome.bumped_object == Some(4) {
                 hit_hazard = true;
             }

@@ -648,6 +648,26 @@ pub struct MotorCommand {
     pub reason: String,
 }
 
+/// Encodes a [`MotorCommand`] into the fixed `[ACTION_COND_DIM]` conditioning vector consumed by
+/// `WorkspaceModel`'s `action_proj` (`[ax, ay, az, intensity, one-hot(OrientFocus, Approach, Explore, Hold)]`;
+/// zero-intensity `Rest` encodes to all zeros, matching `action_cond = None`).
+pub fn encode_motor_action_cond(cmd: &MotorCommand) -> [f32; ACTION_COND_DIM] {
+    let sanitize = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let mut out = [0.0f32; ACTION_COND_DIM];
+    out[0] = sanitize(cmd.axes[0]).clamp(-1.0, 1.0);
+    out[1] = sanitize(cmd.axes[1]).clamp(-1.0, 1.0);
+    out[2] = sanitize(cmd.axes[2]).clamp(-1.0, 1.0);
+    out[3] = sanitize(cmd.intensity).clamp(0.0, 1.0);
+    match cmd.kind {
+        MotorActionKind::OrientFocus => out[4] = 1.0,
+        MotorActionKind::Approach => out[5] = 1.0,
+        MotorActionKind::Explore => out[6] = 1.0,
+        MotorActionKind::Hold => out[7] = 1.0,
+        MotorActionKind::Rest => {}
+    }
+    out
+}
+
 /// Compact node snapshot rendered cleanly by UI/EEG subscribers without locking memory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EegNodeSnapshot {
@@ -1275,5 +1295,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn encode_motor_action_cond_bounded_and_distinct() {
+        let rest_zero = MotorCommand {
+            epoch: 0,
+            kind: MotorActionKind::Rest,
+            target_concept: None,
+            target_label: None,
+            axes: [0.0, 0.0, 0.0],
+            intensity: 0.0,
+            reason: String::new(),
+        };
+        assert_eq!(encode_motor_action_cond(&rest_zero), [0.0; ACTION_COND_DIM]);
+
+        let approach = MotorCommand {
+            epoch: 1,
+            kind: MotorActionKind::Approach,
+            target_concept: None,
+            target_label: None,
+            axes: [2.5, f32::NAN, -3.0],
+            intensity: 1.8,
+            reason: "approach".to_string(),
+        };
+        let a_vec = encode_motor_action_cond(&approach);
+        assert_eq!(a_vec, [1.0, 0.0, -1.0, 1.0, 0.0, 1.0, 0.0, 0.0]);
+
+        let orient = MotorCommand {
+            kind: MotorActionKind::OrientFocus,
+            axes: [0.0, 0.8, 0.0],
+            intensity: 0.5,
+            ..approach
+        };
+        let o_vec = encode_motor_action_cond(&orient);
+        assert_eq!(o_vec, [0.0, 0.8, 0.0, 0.5, 1.0, 0.0, 0.0, 0.0]);
+        assert_ne!(a_vec, o_vec);
     }
 }

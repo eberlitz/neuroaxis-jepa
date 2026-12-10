@@ -5450,6 +5450,7 @@ fn run_body_demo(args: &[String]) -> Result<(), String> {
             fwd_errs.push(err);
         }
         let _outcome = world.apply_motor_command(&decision.command);
+        let _ = handle.record_motor_command(decision.command.clone());
         if step == 0 || (step + 1) % 7 == 0 {
             println!(
                 "  [Explore {:02}/{explore_steps}] pose=({:.2},{:.2}, h={:.2}) prim={} G={:.2} surp={:.3} act={}",
@@ -5803,6 +5804,7 @@ fn run_body_demo(args: &[String]) -> Result<(), String> {
             )
             .map_err(|e| format!("nav decide error: {e}"))?;
         let outcome = world.apply_motor_command(&decision.command);
+        let _ = handle.record_motor_command(decision.command.clone());
         if outcome.bumped_object == Some(4) {
             hit_hazard = true;
         }
@@ -5896,6 +5898,7 @@ fn run_body_demo(args: &[String]) -> Result<(), String> {
             reason: rx_motor.reason,
         };
         let _ = world.apply_motor_command(&cmd);
+        let _ = handle.record_motor_command(cmd.clone());
     }
     let post_udp_pose = (world.agent().x, world.agent().y, world.agent().heading_rad);
     println!(
@@ -6009,6 +6012,7 @@ fn run_body_bridge(args: &[String]) -> Result<(), String> {
             bridge
                 .send_motor_packet(&out)
                 .map_err(|e| format!("UDP motor send failed: {e}"))?;
+            let _ = handle.record_motor_command(decision.command.clone());
             println!(
                 "[Bridge tick={tick}] sensor seq={} -> epoch={} motor={} axes={:.2?} G={:.2}",
                 pkt.seq, thought.epoch, out.kind, out.axes, out.expected_free_energy

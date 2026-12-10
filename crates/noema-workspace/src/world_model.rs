@@ -1,5 +1,6 @@
-//! Self-supervised JEPA World-Model training with VICReg anti-collapse regularization,
-//! Truncated BPTT over multi-epoch narratives & visual streams, and temporal persistence probes.
+//! Self-supervised JEPA World-Model training with Sub-JEPA Epps-Pulley `SIGReg`
+//! anti-collapse regularization, Truncated BPTT over multi-epoch narratives & visual streams,
+//! and temporal persistence probes.
 
 use std::time::Instant;
 
@@ -49,11 +50,7 @@ pub struct VicRegJepaConfig {
     pub weight_decay: f32,
     pub lambda_pred: f32,
     pub lambda_ctx: f32,
-    pub lambda_var: f32,
-    pub lambda_cov: f32,
     pub lambda_slot_div: f32,
-    pub var_gamma: f32,
-    pub use_sigreg: bool,
     pub lambda_sigreg: f32,
     pub sigreg_slices: usize,
     pub energy_score_beta: f32,
@@ -76,12 +73,8 @@ impl Default for VicRegJepaConfig {
             weight_decay: 1e-4,
             lambda_pred: 1.0,
             lambda_ctx: 1.0,
-            lambda_var: 0.65,
-            lambda_cov: 0.04,
             lambda_slot_div: 0.15,
-            var_gamma: 1.0,
-            use_sigreg: true,
-            lambda_sigreg: 6.0,
+            lambda_sigreg: 12.0,
             sigreg_slices: 32,
             energy_score_beta: 0.45,
             open_loop_horizon: 2,
@@ -147,90 +140,33 @@ pub struct PersistenceProbe {
     pub post_switch_top5: Option<bool>,
 }
 
-/// Splits representation variance, covariance, and inter-slot similarity losses on raw
-/// (pre-L2-normalization) latent tensors and workspace slots.
-pub fn compute_vicreg_losses(
-    h_raw: Tensor<2>,
-    slots_3d: Tensor<3>,
-    gamma: f32,
-) -> (Tensor<1>, Tensor<1>, Tensor<1>) {
-    let [m, d] = h_raw.dims();
-    let [s_m, k, s_d] = slots_3d.dims();
-    let device = h_raw.device();
-
-    if m < 2 || d == 0 {
-        let z = Tensor::<1>::zeros([1], &device);
-        return (z.clone(), z.clone(), z);
-    }
-
-    let mean = h_raw.clone().mean_dim(0);
-    let centered = h_raw - mean;
-    let var = centered.clone().square().mean_dim(0);
-    let std = var.add_scalar(1e-4).sqrt();
-    let var_loss = std
-        .mul_scalar(-1.0)
-        .add_scalar(gamma)
-        .clamp_min(0.0)
-        .mean();
-
-    let cov = centered
-        .clone()
-        .transpose()
-        .matmul(centered)
-        .div_scalar((m - 1) as f32);
-    let eye_d = Tensor::<2>::eye(d, &device);
-    let off_diag = cov.clone() - cov * eye_d;
-    let cov_loss = off_diag.square().sum().div_scalar(d.max(1) as f32);
-
-    let slot_div_loss = if k > 1 && s_m > 0 && s_d == d {
-        let flat_norm = l2_normalize_rows(slots_3d.reshape([s_m * k, d]), d).reshape([s_m, k, d]);
-        let gram = flat_norm.clone().matmul(flat_norm.swap_dims(1, 2)); // [s_m, k, k]
-        let eye_k = Tensor::<2>::eye(k, &device).unsqueeze_dim::<3>(0);
-        let off_k = gram.clone() - gram * eye_k;
-        off_k
-            .square()
-            .sum()
-            .div_scalar((s_m * k * (k - 1)) as f32)
-    } else {
-        Tensor::<1>::zeros([1], &device)
-    };
-
-    (var_loss, cov_loss, slot_div_loss)
-}
-
-/// Linear $O(B \cdot M \cdot D)$ Random-Subspace Sketched Isotropic Gaussian Regularizer (`Sub-JEPA`, `2605.09241`)
-/// measuring the weighted characteristic-function discrepancy between pre-normalization projections
-/// `h_raw @ A` inside a randomly drawn `sub_dim`-coordinate subspace and $\mathcal{N}(0, I_{\text{sub}})$.
-pub fn compute_sigreg_loss(h_raw: Tensor<2>, num_slices: usize, seed: u64) -> Tensor<1> {
-    let [m, d] = h_raw.dims();
-    let device = h_raw.device();
-    let slices = num_slices.max(4);
-    if m < 2 || d == 0 {
+/// Penalizes off-diagonal cosine similarity across the `K` multi-timescale workspace slots
+/// (`[M, K, D]`) so slots specialize instead of duplicating each other within a tick.
+pub fn compute_slot_diversity_loss(slots_3d: Tensor<3>) -> Tensor<1> {
+    let [s_m, k, d] = slots_3d.dims();
+    let device = slots_3d.device();
+    if k <= 1 || s_m == 0 || d == 0 {
         return Tensor::<1>::zeros([1], &device);
     }
+    let flat_norm = l2_normalize_rows(slots_3d.reshape([s_m * k, d]), d).reshape([s_m, k, d]);
+    let gram = flat_norm.clone().matmul(flat_norm.swap_dims(1, 2)); // [s_m, k, k]
+    let eye_k = Tensor::<2>::eye(k, &device).unsqueeze_dim::<3>(0);
+    let off_k = gram.clone() - gram * eye_k;
+    off_k
+        .square()
+        .sum()
+        .div_scalar((s_m * k * (k - 1)) as f32)
+}
 
-    let sub_dim = if d <= 16 { d } else { (d / 2).max(16) };
-    let mut coords: Vec<usize> = (0..d).collect();
-    let mut rng = (seed ^ 0x51a7_9e37_79b9_7f4a).max(1);
-    for i in 0..sub_dim {
-        let j = i + ((next_u64(&mut rng) as usize) % (d - i));
-        coords.swap(i, j);
-    }
-    let selected = &coords[..sub_dim];
-
-    // Build deterministic `[D, slices]` unit projection matrix supported on the random subspace.
-    let mut flat = vec![0.0f32; d * slices];
-    for s in 0..slices {
-        let v_sub = deterministic_unit_vec(
-            seed.wrapping_add((s as u64 + 1).wrapping_mul(1_000_003)),
-            sub_dim,
-        );
-        for (&row, &val) in selected.iter().zip(v_sub.iter()) {
-            flat[row * slices + s] = val;
-        }
-    }
-    let proj_mat = Tensor::<2>::from_data(TensorData::new(flat, [d, slices]), &device);
-    let u = h_raw.matmul(proj_mat); // [m, slices]
+fn epps_pulley_from_proj(
+    h_raw: Tensor<2>,
+    flat: Vec<f32>,
+    d: usize,
+    cols: usize,
+    device: &Device,
+) -> Tensor<1> {
+    let proj_mat = Tensor::<2>::from_data(TensorData::new(flat, [d, cols]), device);
+    let u = h_raw.matmul(proj_mat); // [m, cols]
 
     const KNOTS: [f32; 9] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5];
     let mut acc: Option<Tensor<1>> = None;
@@ -248,7 +184,95 @@ pub fn compute_sigreg_loss(h_raw: Tensor<2>, num_slices: usize, seed: u64) -> Te
         });
     }
     acc.map(|v| v.div_scalar(KNOTS.len() as f32))
-        .unwrap_or_else(|| Tensor::<1>::zeros([1], &device))
+        .unwrap_or_else(|| Tensor::<1>::zeros([1], device))
+}
+
+/// Linear $O(M \cdot S \cdot D)$ Subspace Sketched Isotropic Gaussian Regularizer (`Sub-JEPA`, `2605.09241`).
+/// Partitions the `D`-dimensional space into a frozen set of mutually orthogonal coordinate
+/// subspaces (`1` for `D<=16`, `2` for `D<128`, `4` for `D>=128`) and rotates 1D random slices
+/// within each frozen subspace by `seed` to evaluate the Epps-Pulley characteristic-function
+/// discrepancy against $\mathcal{N}(0, I_{\text{sub}})$.
+pub fn compute_subspace_sigreg_loss(h_raw: Tensor<2>, num_slices: usize, seed: u64) -> Tensor<1> {
+    const SUBSPACE_PARTITION_SEED: u64 = 0x51a7_9e37_79b9_7f4a;
+    let [m, d] = h_raw.dims();
+    let device = h_raw.device();
+    let slices = num_slices.max(4);
+    if m < 2 || d == 0 {
+        return Tensor::<1>::zeros([1], &device);
+    }
+
+    let num_groups = if d <= 16 {
+        1
+    } else if d < 128 {
+        2
+    } else {
+        4
+    };
+    let slices_per_group = (slices / num_groups).max(4);
+    let total_slices = num_groups * slices_per_group;
+
+    // Frozen orthogonal coordinate partition shared across all steps.
+    let mut coords: Vec<usize> = (0..d).collect();
+    let mut part_rng = SUBSPACE_PARTITION_SEED;
+    for i in 0..d {
+        let j = i + ((next_u64(&mut part_rng) as usize) % (d - i));
+        coords.swap(i, j);
+    }
+
+    // Build `[D, total_slices]` unit projection matrix with rotating 1D slices inside each frozen subspace.
+    let mut flat = vec![0.0f32; d * total_slices];
+    for g in 0..num_groups {
+        let start = (g * d) / num_groups;
+        let end = ((g + 1) * d) / num_groups;
+        let group_coords = &coords[start..end];
+        if group_coords.is_empty() {
+            continue;
+        }
+        for s in 0..slices_per_group {
+            let col = g * slices_per_group + s;
+            let v_sub = deterministic_unit_vec(
+                seed.wrapping_add(((col as u64) + 1).wrapping_mul(1_000_003)),
+                group_coords.len(),
+            );
+            for (&row, &val) in group_coords.iter().zip(v_sub.iter()) {
+                flat[row * total_slices + col] = val;
+            }
+        }
+    }
+    epps_pulley_from_proj(h_raw, flat, d, total_slices, &device)
+}
+
+/// Linear $O(M \cdot S \cdot D)$ Random-Subspace Sketched Isotropic Gaussian Regularizer (`SIGReg`,
+/// `LeJEPA` `2511.08544`) drawing `num_slices` unit projections on a `seed`-selected coordinate
+/// subset for paired multimodal encoder co-regularization (`MM-LeJEPA`).
+pub fn compute_sigreg_loss(h_raw: Tensor<2>, num_slices: usize, seed: u64) -> Tensor<1> {
+    let [m, d] = h_raw.dims();
+    let device = h_raw.device();
+    let slices = num_slices.max(4);
+    if m < 2 || d == 0 {
+        return Tensor::<1>::zeros([1], &device);
+    }
+
+    let sub_dim = if d <= 16 { d } else { (d / 2).max(16) };
+    let mut coords: Vec<usize> = (0..d).collect();
+    let mut rng = (seed ^ 0x51a7_9e37_79b9_7f4a).max(1);
+    for i in 0..sub_dim {
+        let j = i + ((next_u64(&mut rng) as usize) % (d - i));
+        coords.swap(i, j);
+    }
+    let selected = &coords[..sub_dim];
+
+    let mut flat = vec![0.0f32; d * slices];
+    for s in 0..slices {
+        let v_sub = deterministic_unit_vec(
+            seed.wrapping_add((s as u64 + 1).wrapping_mul(1_000_003)),
+            sub_dim,
+        );
+        for (&row, &val) in selected.iter().zip(v_sub.iter()) {
+            flat[row * slices + s] = val;
+        }
+    }
+    epps_pulley_from_proj(h_raw, flat, d, slices, &device)
 }
 
 /// MM-LeJEPA correlated SIGReg target (`2610.24681`) preserving intentional cross-modal correlation
@@ -880,35 +904,23 @@ fn unroll_bptt_chunk_with_inv(
     let all_ctx_raw = Tensor::cat(ctx_raw_list, 0);
     let all_slots = Tensor::cat(slot_list, 0);
 
-    let (vp, cp, sp) =
-        compute_vicreg_losses(all_pred_raw.clone(), all_slots.clone(), cfg.var_gamma);
-    let (vc, cc, _) =
-        compute_vicreg_losses(all_ctx_raw.clone(), all_slots.clone(), cfg.var_gamma);
-    let var_loss = (vp + vc) * 0.5;
-    let cov_loss = (cp + cc) * 0.5;
-
-    let anti_collapse = if cfg.use_sigreg {
-        let s_p = compute_sigreg_loss(
-            all_pred_raw.clone(),
-            cfg.sigreg_slices,
-            4001u64.wrapping_add(step_seed.wrapping_mul(131)),
-        );
-        let s_c = compute_sigreg_loss(
-            all_ctx_raw.clone(),
-            cfg.sigreg_slices,
-            7001u64.wrapping_add(step_seed.wrapping_mul(131)),
-        );
-        // Pair isotropic SIGReg with the lower-hinge var floor (`max(0, 1 - std_j)`, zero at N(0, I))
-        // so weak orthogonal axes never stall in low-rank minibatches.
-        ((s_p + s_c) * 0.5) * cfg.lambda_sigreg + var_loss * cfg.lambda_var
-    } else {
-        var_loss * cfg.lambda_var + cov_loss * cfg.lambda_cov
-    };
+    let slot_div_loss = compute_slot_diversity_loss(all_slots.clone());
+    let s_p = compute_subspace_sigreg_loss(
+        all_pred_raw.clone(),
+        cfg.sigreg_slices,
+        4001u64.wrapping_add(step_seed.wrapping_mul(131)),
+    );
+    let s_c = compute_subspace_sigreg_loss(
+        all_ctx_raw.clone(),
+        cfg.sigreg_slices,
+        7001u64.wrapping_add(step_seed.wrapping_mul(131)),
+    );
+    let anti_collapse = ((s_p + s_c) * 0.5) * cfg.lambda_sigreg;
 
     let total_loss = pred_loss.clone() * cfg.lambda_pred
         + ctx_loss.clone() * cfg.lambda_ctx
         + anti_collapse
-        + sp * cfg.lambda_slot_div
+        + slot_div_loss * cfg.lambda_slot_div
         + open_loop_loss.clone() * cfg.lambda_open_loop
         + inv_dyn_loss.clone() * cfg.lambda_inv_dyn
         + slot_pred_loss.clone() * cfg.lambda_slot_pred
@@ -1069,9 +1081,8 @@ pub fn evaluate_world_model(
     let all_slots = Tensor::cat(slot_batches, 0);
     let [m, _] = all_ctx_raw.dims();
 
-    let (var_t, cov_t, sdiv_t) =
-        compute_vicreg_losses(all_ctx_raw.clone(), all_slots.clone(), cfg.var_gamma);
-    let sigreg_t = compute_sigreg_loss(all_ctx_raw.clone(), cfg.sigreg_slices, 7001);
+    let sdiv_t = compute_slot_diversity_loss(all_slots.clone());
+    let sigreg_t = compute_subspace_sigreg_loss(all_ctx_raw.clone(), cfg.sigreg_slices, 7001);
 
     let centered = all_ctx_raw.clone() - all_ctx_raw.mean_dim(0);
     let std_t = centered.clone().square().mean_dim(0).add_scalar(1e-4).sqrt();
@@ -1093,6 +1104,15 @@ pub fn evaluate_world_model(
         min_dim_std = 0.0;
     }
     let mean_dim_std = sum_dim_std / (std_vals.len().max(1) as f32);
+    let var_loss = if std_vals.is_empty() {
+        0.0
+    } else {
+        std_vals
+            .iter()
+            .map(|&s| (1.0 - s).max(0.0))
+            .sum::<f32>()
+            / (std_vals.len() as f32)
+    };
 
     let off_diag_cov_rms = if m >= 2 && d >= 2 {
         let cov = centered
@@ -1129,12 +1149,8 @@ pub fn evaluate_world_model(
     };
 
     let diag = VicRegDiagnostics {
-        var_loss: var_t
-            .try_into_scalar::<f32>()
-            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?,
-        cov_loss: cov_t
-            .try_into_scalar::<f32>()
-            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?,
+        var_loss,
+        cov_loss: off_diag_cov_rms * off_diag_cov_rms * (d.saturating_sub(1) as f32),
         slot_div_loss: sdiv_t
             .try_into_scalar::<f32>()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?,
@@ -1694,9 +1710,15 @@ mod tests {
             last.val_pred_loss
         );
         assert!(
-            last.vicreg.min_dim_std > 0.35,
-            "variance collapse detected: min_dim_std={}",
-            last.vicreg.min_dim_std
+            last.vicreg.mean_dim_std > 0.40
+                && last.vicreg.min_dim_std > 0.08
+                && last.vicreg.sigreg_loss < 0.05,
+            "representation collapse detected under pure Sub-JEPA SIGReg: min_dim_std={}, mean_dim_std={}, sigreg_loss={}, val_pred_loss={}, val_ctx_loss={}",
+            last.vicreg.min_dim_std,
+            last.vicreg.mean_dim_std,
+            last.vicreg.sigreg_loss,
+            last.val_pred_loss,
+            last.val_ctx_loss
         );
         assert!(
             last.vicreg.mean_inter_slot_cos < 0.70,
@@ -2184,6 +2206,51 @@ mod tests {
                 && horizon_disps[2] < horizon_disps[3],
             "expected strict monotonic epistemic dispersion across dt=[1,2,4,8], got {horizon_disps:?}"
         );
+    }
+
+    #[test]
+    fn sub_jepa_sigreg_uses_frozen_subspace_partition_and_slot_diversity_is_standalone() {
+        let device = Device::flex();
+        device.seed(123);
+        let d = 32usize;
+        let m = 48usize;
+
+        // Isotropic Gaussian samples have much lower SIGReg loss than collapsed constant vectors.
+        let iso = Tensor::<2>::random(
+            [m, d],
+            burn::tensor::Distribution::Normal(0.0, 1.0),
+            &device,
+        );
+        let collapsed = Tensor::<2>::ones([m, d], &device);
+        let sig_iso = compute_subspace_sigreg_loss(iso, 32, 11)
+            .try_into_scalar::<f32>()
+            .unwrap();
+        let sig_col = compute_subspace_sigreg_loss(collapsed, 32, 11)
+            .try_into_scalar::<f32>()
+            .unwrap();
+        assert!(sig_iso.is_finite() && sig_col.is_finite());
+        assert!(
+            sig_iso < sig_col * 0.25,
+            "expected isotropic Gaussian SIGReg << collapsed constant: iso={sig_iso}, col={sig_col}"
+        );
+
+        // Standalone slot diversity loss: ~0 for orthogonal slots, ~1 for identical slots.
+        let mut ortho_flat = vec![0.0f32; 4 * 4 * d];
+        for s in 0..4 {
+            for k in 0..4 {
+                ortho_flat[(s * 4 + k) * d + k] = 1.0;
+            }
+        }
+        let ortho_t = Tensor::<3>::from_data(TensorData::new(ortho_flat, [4, 4, d]), &device);
+        let dup_t = Tensor::<3>::ones([4, 4, d], &device);
+        let div_ortho = compute_slot_diversity_loss(ortho_t)
+            .try_into_scalar::<f32>()
+            .unwrap();
+        let div_dup = compute_slot_diversity_loss(dup_t)
+            .try_into_scalar::<f32>()
+            .unwrap();
+        assert!(div_ortho < 1e-4, "expected orthogonal slot div ~0, got {div_ortho}");
+        assert!(div_dup > 0.95, "expected duplicate slot div ~1, got {div_dup}");
     }
 }
 

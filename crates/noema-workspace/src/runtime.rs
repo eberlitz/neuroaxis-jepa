@@ -12,8 +12,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use noema_core::{
-    CognitiveAction, ConceptId, EegPacket, LanguageTag, ModalityId, PartOfSpeech, PolicyActionKind,
-    RuntimeMemoryStats, SensoryFrame, SensoryInput, ThoughtState,
+    CognitiveAction, ConceptId, EegPacket, LanguageTag, ModalityId, MotorCommand, PartOfSpeech,
+    PolicyActionKind, RuntimeMemoryStats, SensoryFrame, SensoryInput, ThoughtState,
 };
 
 use crate::engine::CognitiveEngine;
@@ -164,6 +164,7 @@ pub enum RuntimeCommand {
         reward: f32,
         reply: mpsc::Sender<bool>,
     },
+    RecordMotorCommand(MotorCommand),
     QueryVisualLabels {
         reply: mpsc::Sender<Vec<(ConceptId, String)>>,
     },
@@ -390,6 +391,12 @@ impl RuntimeHandle {
             reply,
         })?;
         rx.recv().map_err(|_| stopped_err())
+    }
+
+    /// Records the latest executed [`MotorCommand`] so the next workspace step receives
+    /// live `action_cond` modulation.
+    pub fn record_motor_command(&self, cmd: MotorCommand) -> Result<(), WorkspaceError> {
+        self.send_cmd(RuntimeCommand::RecordMotorCommand(cmd))
     }
 
     /// Returns all `(ConceptId, label)` pairs currently having visual prototypes.
@@ -873,6 +880,9 @@ impl RuntimeWorkerState {
                 let ok = engine.record_policy_feedback(preferred, reward);
                 let _ = reply.send(ok);
             }
+            RuntimeCommand::RecordMotorCommand(cmd) => {
+                engine.record_motor_command(&cmd);
+            }
             RuntimeCommand::QueryVisualLabels { reply } => {
                 let lang = engine.preferred_lang().clone();
                 let labels = engine.memory().visual_concept_labels(&lang);
@@ -945,6 +955,7 @@ impl RuntimeWorkerState {
                         .first()
                         .copied()
                         .or_else(|| mem.resolve_lexeme(&LanguageTag::en(), raw).first().copied())
+                        .or_else(|| mem.resolve_lexeme(&LanguageTag::pt(), raw).first().copied())
                         .map(|(cid, _)| cid);
                 }
                 let res = cid_opt.map(|cid| {
@@ -1552,6 +1563,9 @@ mod tests {
         )
         .expect("spawn paused runtime");
         let handle = runtime.handle();
+        // Verify EN->PT InspectWord fallback works even while preferred_lang is still "en".
+        let cachorro = mem_pt_lookup_or_skip(&handle);
+        let _ = cachorro;
         let _ = handle
             .step_and_wait(SensoryInput::Utterance {
                 lang: pt,
@@ -1567,5 +1581,14 @@ mod tests {
         assert!(info.alternate_senses.iter().any(|(cid, _, _)| *cid == c2));
         assert!(info.alternate_senses.iter().any(|(cid, _, _)| *cid == c3));
         runtime.shutdown().expect("clean shutdown");
+    }
+
+    fn mem_pt_lookup_or_skip(handle: &RuntimeHandle) -> ConceptInspection {
+        let info = handle
+            .inspect_word("banco")
+            .expect("inspect_word pt while preferred=en")
+            .expect("Portuguese word 'banco' must resolve even when preferred_lang=='en'");
+        assert_eq!(info.label, "banco");
+        info
     }
 }
