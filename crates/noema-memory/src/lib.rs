@@ -421,8 +421,20 @@ pub struct QuarantineConfig {
     #[serde(default = "default_corpus_promote_min_documents")]
     pub corpus_promote_min_documents: u32,
     /// Sleep cycles an uncorroborated corpus-induced concept may survive before expiring.
+    /// Acts as a hard safety ceiling: survival is otherwise driven by live Hebbian edges.
     #[serde(default = "default_max_corpus_unpromoted_sleep_cycles")]
     pub max_corpus_unpromoted_sleep_cycles: u32,
+    /// Hebbian edge weight that counts as consolidated evidence for promotion
+    /// (matches `HomeostasisConfig::consolidated_floor`).
+    #[serde(default = "default_promote_min_synapse_weight")]
+    pub promote_min_synapse_weight: f32,
+    /// Prune promoted, runtime-induced (non-WordNet) concepts once all their Hebbian edges,
+    /// typed relations, and modality prototypes have decayed away.
+    #[serde(default = "default_prune_orphaned_induced")]
+    pub prune_orphaned_induced: bool,
+    /// Minimum concept age (epochs) before an orphaned induced concept may be pruned.
+    #[serde(default = "default_orphan_prune_grace_epochs")]
+    pub orphan_prune_grace_epochs: u64,
 }
 
 fn default_corpus_promote_min_documents() -> u32 {
@@ -430,7 +442,19 @@ fn default_corpus_promote_min_documents() -> u32 {
 }
 
 fn default_max_corpus_unpromoted_sleep_cycles() -> u32 {
-    24
+    240
+}
+
+fn default_promote_min_synapse_weight() -> f32 {
+    default_consolidated_floor()
+}
+
+fn default_prune_orphaned_induced() -> bool {
+    true
+}
+
+fn default_orphan_prune_grace_epochs() -> u64 {
+    2000
 }
 
 impl Default for QuarantineConfig {
@@ -440,9 +464,12 @@ impl Default for QuarantineConfig {
             promote_min_sightings: 3,
             max_unpromoted_sleep_cycles: 4,
             max_noise_sleep_cycles: 1,
-            max_quarantined_concepts: 2048,
+            max_quarantined_concepts: 4096,
             corpus_promote_min_documents: default_corpus_promote_min_documents(),
             max_corpus_unpromoted_sleep_cycles: default_max_corpus_unpromoted_sleep_cycles(),
+            promote_min_synapse_weight: default_promote_min_synapse_weight(),
+            prune_orphaned_induced: default_prune_orphaned_induced(),
+            orphan_prune_grace_epochs: default_orphan_prune_grace_epochs(),
         }
     }
 }
@@ -5353,6 +5380,87 @@ impl AssociativeMemory {
         Ok(mem)
     }
 
+    /// Returns `(degree, max_weight)` of canonical `cid`'s current Hebbian adjacency row.
+    fn synapse_degree_and_max(&self, cid: ConceptId) -> (usize, f32) {
+        self.concept_to_row
+            .get(&cid)
+            .and_then(|&row| self.synapses.get(row))
+            .map(|adj| {
+                (
+                    adj.len(),
+                    adj.iter().map(|&(_, w)| w).fold(0.0f32, f32::max),
+                )
+            })
+            .unwrap_or((0, 0.0))
+    }
+
+    /// `true` when canonical `cid` has a consolidated (`>= min_w`) Hebbian edge to a concept
+    /// grounded in a non-text modality (nameless percept, vision prototype, or non-text
+    /// modality prototype), i.e. it was corroborated across modalities.
+    fn has_consolidated_cross_modal_edge(&self, cid: ConceptId, min_w: f32) -> bool {
+        let Some(adj) = self
+            .concept_to_row
+            .get(&cid)
+            .and_then(|&row| self.synapses.get(row))
+        else {
+            return false;
+        };
+        adj.iter().any(|&(nid, w)| {
+            if w < min_w {
+                return false;
+            }
+            let n = self.canonical_id(nid);
+            n != cid
+                && (self.concepts.get(&n).is_some_and(|node| {
+                    node.nameless
+                        || node
+                            .origin_modality
+                            .as_ref()
+                            .is_some_and(|m| *m != ModalityId::text())
+                }) || self.visual_prototypes.contains_key(&n)
+                    || self
+                        .modality_prototypes
+                        .keys()
+                        .any(|(c, m)| *c == n && *m != ModalityId::text()))
+        })
+    }
+
+    /// Collects promoted runtime-induced (non-WordNet, non-perceptual) concepts older than
+    /// `grace_epochs` whose Hebbian edges, typed relations, and modality prototypes are all gone.
+    fn collect_orphaned_induced_concepts(&self, current_epoch: u64, grace_epochs: u64) -> Vec<ConceptId> {
+        let mut relation_endpoints: HashSet<ConceptId> = HashSet::new();
+        for r in &self.relations {
+            relation_endpoints.insert(self.canonical_id(r.subject));
+            relation_endpoints.insert(self.canonical_id(r.target));
+        }
+        let mut modal: HashSet<ConceptId> = self.visual_prototypes.keys().copied().collect();
+        for (c, _) in self.modality_prototypes.keys() {
+            modal.insert(*c);
+        }
+        let mut out: Vec<ConceptId> = self
+            .concepts
+            .iter()
+            .filter_map(|(&cid, node)| {
+                let runtime_induced = node.synset_key.is_none()
+                    && !node.nameless
+                    && node.emergent_category.is_none()
+                    && node.definition.as_deref().is_some_and(|d| {
+                        d.starts_with("Induced ") || d.starts_with("Provisional ")
+                    });
+                let eligible = runtime_induced
+                    && !self.quarantine.contains_key(&cid)
+                    && self.canonical_id(cid) == cid
+                    && current_epoch.saturating_sub(node.origin_epoch) >= grace_epochs
+                    && !relation_endpoints.contains(&cid)
+                    && !modal.contains(&cid)
+                    && self.synapse_degree_and_max(cid).0 == 0;
+                eligible.then_some(cid)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
     fn expire_quarantined_concept(&mut self, cid: ConceptId) {
         self.quarantine.remove(&cid);
         self.concepts.remove(&cid);
@@ -5497,9 +5605,15 @@ impl AssociativeMemory {
                 let has_identity_backing = self.identity_evidence.iter().any(|(&(a, b), ev)| {
                     (a == cid || b == cid) && ev.explicit_links >= 1
                 });
+                let (degree, _) = self.synapse_degree_and_max(cid);
+                // Cross-modal corroboration (e.g. seen in text, then co-activated with a sound or
+                // image) is consolidated Hebbian evidence even within a single document.
+                let cross_modal =
+                    self.has_consolidated_cross_modal_edge(cid, cfg.promote_min_synapse_weight);
                 if has_identity_backing
                     || (!entry.is_noise_like
-                        && entry.distinct_documents >= cfg.corpus_promote_min_documents.max(2))
+                        && (entry.distinct_documents >= cfg.corpus_promote_min_documents.max(2)
+                            || cross_modal))
                 {
                     if let Some(node) = self.concepts.get_mut(&cid) {
                         node.provisional = false;
@@ -5510,12 +5624,18 @@ impl AssociativeMemory {
                     continue;
                 }
                 entry.sleep_cycles_survived = entry.sleep_cycles_survived.saturating_add(1);
-                let limit = if entry.is_noise_like {
-                    cfg.max_noise_sleep_cycles.max(1)
+                // Survival is Hebbian-driven: the concept lives while it keeps live edges (every
+                // re-sighting refreshes them; unrefreshed sub-floor edges decay and prune during
+                // homeostasis). A long hard ceiling bounds pathological cases.
+                let should_expire = if entry.is_noise_like {
+                    entry.sleep_cycles_survived >= cfg.max_noise_sleep_cycles.max(1)
                 } else {
-                    cfg.max_corpus_unpromoted_sleep_cycles.max(1)
+                    (degree == 0
+                        && entry.sleep_cycles_survived >= cfg.max_unpromoted_sleep_cycles.max(1))
+                        || entry.sleep_cycles_survived
+                            >= cfg.max_corpus_unpromoted_sleep_cycles.max(1)
                 };
-                if entry.sleep_cycles_survived >= limit {
+                if should_expire {
                     expired_ids.push(cid);
                 } else {
                     self.quarantine.insert(cid, entry);
@@ -5552,8 +5672,14 @@ impl AssociativeMemory {
             let should_expire = if entry.is_noise_like {
                 entry.sleep_cycles_survived >= cfg.max_noise_sleep_cycles.max(1)
             } else {
-                entry.sightings < cfg.promote_min_sightings.max(1)
-                    && entry.sleep_cycles_survived >= cfg.max_unpromoted_sleep_cycles.max(1)
+                // Hebbian-driven: a provisional concept with no surviving edges expires after the
+                // short grace window; one still holding edges lives until the hard ceiling.
+                let (degree, _) = self.synapse_degree_and_max(cid);
+                (entry.sightings < cfg.promote_min_sightings.max(1) || degree == 0)
+                    && ((degree == 0
+                        && entry.sleep_cycles_survived >= cfg.max_unpromoted_sleep_cycles.max(1))
+                        || entry.sleep_cycles_survived
+                            >= cfg.max_corpus_unpromoted_sleep_cycles.max(1))
             };
             if should_expire {
                 expired_ids.push(cid);
@@ -5565,6 +5691,17 @@ impl AssociativeMemory {
 
         for &cid in &expired_ids {
             self.expire_quarantined_concept(cid);
+        }
+
+        // Hebbian-driven pruning of promoted runtime-induced concepts that became fully orphaned:
+        // no surviving synapses (all sub-floor edges decayed), no typed relations, no modality
+        // prototypes. Consolidated edges (>= floor) never decay, so corroborated concepts survive.
+        if cfg.prune_orphaned_induced {
+            let orphans = self.collect_orphaned_induced_concepts(current_epoch, cfg.orphan_prune_grace_epochs);
+            for cid in orphans {
+                self.expire_quarantined_concept(cid);
+                expired_ids.push(cid);
+            }
         }
 
         if cfg.max_quarantined_concepts > 0 && self.quarantine.len() > cfg.max_quarantined_concepts {
@@ -8073,5 +8210,77 @@ mod tests {
         mem.consolidate_sleep_at_cycle_and_epoch(&cfg, &[], 3, 7);
         assert!(mem.concept(one_off).is_none(), "uncorroborated corpus concept must expire");
         assert!(mem.concept(corroborated).is_some());
+    }
+
+    #[test]
+    fn corpus_concept_survives_on_live_edges_and_promotes_via_cross_modal_hebbian_edge() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let beach = mem.lookup_lexeme(&en, "beach").unwrap()[0].0;
+        let cfg = SleepConfig::default();
+
+        let word = mem
+            .induce_concept("zorbexton", en, PartOfSpeech::Noun, SemanticCategory::PhysicalObject, &[], &[(beach, 1.0)], 1)
+            .unwrap();
+        mem.quarantine_corpus_induced(word, 1);
+
+        // Seen only in one text document, no re-sightings: still alive while its edge lives,
+        // instead of being cut by a short fixed TTL.
+        for cycle in 1..=8u64 {
+            mem.consolidate_sleep_at_cycle_and_epoch(&cfg, &[], cycle, 1 + cycle);
+        }
+        assert!(mem.concept(word).is_some(), "concept with live Hebbian edges must survive");
+        assert!(mem.is_quarantined(word));
+
+        // Later co-activated with a sound: the cross-modal edge consolidates past the floor.
+        let (sound, _, induced) = mem
+            .match_or_induce_perceptual_concept(ModalityId::audio(), &deterministic_unit_vec(4242, 32), 0.70, &[], 20)
+            .unwrap();
+        assert!(induced);
+        for _ in 0..3 {
+            mem.strengthen_hebbian(&[(word, 1.0), (sound, 1.0)], 0.08, 0.0);
+        }
+        assert!(mem.synapse_weight(word, sound) >= cfg.quarantine.promote_min_synapse_weight);
+        mem.consolidate_sleep_at_cycle_and_epoch(&cfg, &[], 9, 21);
+        assert!(
+            !mem.is_quarantined(word),
+            "cross-modal consolidated edge must promote even within a single text document"
+        );
+    }
+
+    #[test]
+    fn orphaned_induced_concept_is_pruned_once_hebbian_edges_decay() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let beach = mem.lookup_lexeme(&en, "beach").unwrap()[0].0;
+        let ocean = mem.lookup_lexeme(&en, "ocean").unwrap()[0].0;
+        let mut cfg = SleepConfig::default();
+        cfg.quarantine.orphan_prune_grace_epochs = 100;
+
+        // Trusted (non-quarantined) inductions: one never reinforced, one consolidated.
+        let fading = mem
+            .induce_concept("plimbarak", en.clone(), PartOfSpeech::Noun, SemanticCategory::Abstract, &[], &[(beach, 1.0)], 1)
+            .unwrap();
+        let kept = mem
+            .induce_concept("vostrelle", en, PartOfSpeech::Noun, SemanticCategory::Abstract, &[], &[(ocean, 1.0)], 1)
+            .unwrap();
+        for _ in 0..3 {
+            mem.strengthen_hebbian(&[(kept, 1.0), (ocean, 1.0)], 0.08, 0.0);
+        }
+        // `Abstract` anchors (`concept`/`idea`) are absent from the seed lexicon, so only
+        // co-occurrence evidence links these concepts.
+        assert_eq!(mem.synapse_degree_and_max(fading).0, 1);
+        assert!(!mem.is_quarantined(fading) && !mem.is_quarantined(kept));
+
+        // Grace window protects young concepts even once they are edgeless.
+        for cycle in 1..=40u64 {
+            mem.consolidate_sleep_at_cycle_and_epoch(&cfg, &[], cycle, 50);
+        }
+        assert!(mem.concept(fading).is_some(), "grace window must protect young concepts");
+
+        mem.consolidate_sleep_at_cycle_and_epoch(&cfg, &[], 41, 500);
+        assert!(mem.concept(fading).is_none(), "edgeless induced concept must be pruned");
+        assert!(mem.concept(kept).is_some(), "consolidated induced concept must survive");
+        assert!(mem.concept(beach).is_some(), "seed lexicon concepts are never orphan-pruned");
     }
 }
