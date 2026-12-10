@@ -28,8 +28,8 @@ use noema_ingest::{Cifar100Dataset, Cifar100Split, WordNetCorpus, align_cifar100
 use noema_memory::{AssociativeMemory, WalConfig, seed_english_lexicon};
 use noema_workspace::{
     ActiveInferenceMotorController, ActiveInferencePolicy, AudioClassSample, AudioInputPipeline,
-    AudioSpectrogramPipeline, CocoValDataset, CognitiveEngine, CognitiveRuntime, DaemonConfig,
-    EncoderTrainConfig, Esc50Dataset, HardwareMotorPacket, HostAdapterCache,
+    AudioSpectrogramPipeline, CoAlignConfig, CocoValDataset, CognitiveEngine, CognitiveRuntime,
+    DaemonConfig, EncoderTrainConfig, Esc50Dataset, HardwareMotorPacket, HostAdapterCache,
     HostSpeechDecoderCache, InputPipeline, IpcClient, LanguageOutputPipeline,
     MotorActuatorOutputPipeline, MotorDecision, MotorPrimitive, NUM_SPECIALISTS,
     NeuralAudioEncoder, NeuralPerceptualEncoders, NeuralVisionEncoder, NeurogenesisConfig,
@@ -38,13 +38,13 @@ use noema_workspace::{
     SensorInputPipeline, SensorRawInput, SensorTelemetryPipeline, SimWorld2D,
     SleepPlasticityConfig, SoakConfig, SpeechDecoderConfig, SpeechDecoderModule,
     SpeechTrainConfig, StudyJobKind, StudyJobSpec, SyntacticFrameLearner, TechnicalCue,
-    TextInputPipeline, UdpSensorMotorBridge, VicRegJepaConfig, VisionFileOrFramePipeline,
-    VisionInputPipeline, VisionTextPair, WorkspaceConfig, WorkspaceModel, WorldEpisode,
-    build_narrative_episodes, build_policy_training_dataset, build_rim_training_episodes,
-    build_speech_training_dataset, capture_english_baseline, decode_thought_to_speech_with_relations,
-    encode_sensor_packet, evaluate_active_inference_policy, evaluate_audio_encoder,
-    evaluate_bilingual_transfer, evaluate_persistence_probe, evaluate_rim_counterfactual,
-    evaluate_speech_decoder,
+    TextInputPipeline, UdpSensorMotorBridge, VISION_INPUT_SIZE, VicRegJepaConfig,
+    VisionFileOrFramePipeline, VisionInputPipeline, VisionTextPair, WorkspaceConfig,
+    WorkspaceModel, WorldEpisode, build_narrative_episodes, build_policy_training_dataset,
+    build_rim_training_episodes, build_speech_training_dataset, capture_english_baseline,
+    coalign_multimodal_encoders, decode_thought_to_speech_with_relations, encode_sensor_packet,
+    evaluate_active_inference_policy, evaluate_audio_encoder, evaluate_bilingual_transfer,
+    evaluate_persistence_probe, evaluate_rim_counterfactual, evaluate_speech_decoder,
     evaluate_vision_encoder, evaluate_world_model, evaluate_zero_shot_generalization,
     load_live_session, load_session_neural_state_into_engine, motor_packet_from_decision,
     normalize_discourse_text, normalize_utterance_for_engine, read_metrics_history,
@@ -117,7 +117,7 @@ fn print_usage() {
     println!("  noema train-pt [--concepts M]                      Portuguese 2nd-language curriculum & bilingual frame learner");
     println!("  noema train-policy [--epochs N] [--concepts M]     Train Active Inference Actor-Critic policy head");
     println!("  noema train-speech [--epochs N] [--concepts M]     Train Neural Speech Decoder (Broca's Area)");
-    println!("  noema train-encoders [--vision-epochs N] [--audio-epochs M] [--max-coco K] Train {DEFAULT_CONCEPT_DIM}d neural Vision+Audio encoders");
+    println!("  noema train-encoders [--vision-epochs N] [--audio-epochs M] [--coalign-epochs K] [--max-coco C] Train {DEFAULT_CONCEPT_DIM}d neural Vision+Audio + co-align");
     println!("  noema encoders-demo                                Evaluate & probe {DEFAULT_CONCEPT_DIM}d neural Vision+Audio vs handcrafted baselines");
     println!("  noema chat [--lang en|pt] [--concepts M] [--session DIR] [--starter] [--attach SOCK] Interactive REPL / daemon attach");
     println!("  noema daemon [--session DIR] [--socket PATH] [--hz F] [--curriculum] ... Always-on multimodal service");
@@ -7724,7 +7724,7 @@ fn encode_coco_split_pairs(
             cursor += 1;
         }
         pairs.push(VisionTextPair {
-            chw_64: rec.chw_64.clone(),
+            chw: rec.chw.clone(),
             raw_96: rec.raw_96.clone(),
             text_embs,
         });
@@ -7732,9 +7732,66 @@ fn encode_coco_split_pairs(
     Ok(pairs)
 }
 
+fn collect_coalign_anchor_glosses(
+    cache_dir: &Path,
+    coco: &CocoValDataset,
+    esc_cat_glosses: &[String],
+    limit: usize,
+) -> Vec<String> {
+    let mut anchors = Vec::with_capacity(limit);
+    let mut seen = std::collections::HashSet::new();
+    let mut push_unique = |text: &str| -> bool {
+        if anchors.len() >= limit {
+            return false;
+        }
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            anchors.push(trimmed.to_string());
+        }
+        anchors.len() < limit
+    };
+
+    if let Ok(paths) = ensure_datasets(cache_dir) {
+        if let Ok(wn) = WordNetCorpus::load_from_dir(&paths.wordnet_dir) {
+            if let Ok(cifar) = Cifar100Dataset::load_from_dir(&paths.cifar100_dir) {
+                if let Ok(cifar_keys) = align_cifar100_to_wordnet(&cifar, &wn) {
+                    let lexicon = SelectedLexicon::build(&wn, &cifar_keys, 4_000);
+                    for &idx in &lexicon.cifar_indices {
+                        if let Some(syn) = lexicon.concepts.get(idx) {
+                            if !push_unique(&syn.gloss) {
+                                return anchors;
+                            }
+                        }
+                    }
+                    for syn in &lexicon.concepts {
+                        if !push_unique(&syn.gloss) {
+                            return anchors;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for g in esc_cat_glosses {
+        if !push_unique(g) {
+            return anchors;
+        }
+    }
+    for rec in &coco.train {
+        if let Some(cap) = rec.captions.first() {
+            if !push_unique(cap) {
+                return anchors;
+            }
+        }
+    }
+    anchors
+}
+
 struct Esc50Encoded {
     train: Vec<AudioClassSample>,
     test: Vec<AudioClassSample>,
+    class_glosses: Vec<String>,
     class_embs: Vec<Vec<f32>>,
 }
 
@@ -7764,6 +7821,7 @@ fn encode_esc50_targets(
     Ok(Esc50Encoded {
         train: map_clips(&esc.train),
         test: map_clips(&esc.test),
+        class_glosses: cat_glosses,
         class_embs,
     })
 }
@@ -7771,10 +7829,12 @@ fn encode_esc50_targets(
 fn run_train_encoders(args: &[String]) -> Result<(), String> {
     let vision_epochs = parse_usize_flag(args, "--vision-epochs", 28)?;
     let audio_epochs = parse_usize_flag(args, "--audio-epochs", 45)?;
+    let coalign_epochs = parse_usize_flag(args, "--coalign-epochs", 6)?;
     let max_coco = parse_usize_flag(args, "--max-coco", 5000)?;
 
     let data_root = default_data_root();
-    let datasets_dir = data_root.join("cache").join("datasets");
+    let cache_dir = data_root.join("cache");
+    let datasets_dir = cache_dir.join("datasets");
     let ckpt_dir = data_root.join("checkpoints");
     let ground_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
     let vision_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
@@ -7790,18 +7850,20 @@ fn run_train_encoders(args: &[String]) -> Result<(), String> {
     let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
     print_hardware_report(&adapter_desc);
     let infer_device = gpu_device.clone().without_autodiff();
-    let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
+    let mut grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
         .load_checkpoint(&ground_ckpt)
         .map_err(|e| format!("failed to load grounding checkpoint: {e}"))?;
 
     // 1. Train VisionEncoder512 on COCO val2017 natural images + captions
-    println!("=== Loading COCO val2017 Natural Images (max_images={max_coco}) ===");
+    println!(
+        "=== Loading COCO val2017 Natural Images ({VISION_INPUT_SIZE}x{VISION_INPUT_SIZE}, max_images={max_coco}) ==="
+    );
     let coco = CocoValDataset::load(&datasets_dir, max_coco)
         .map_err(|e| format!("COCO load failed: {e}"))?;
-    let coco_train = encode_coco_split_pairs(&grounding_model, &coco.train, &infer_device)?;
-    let coco_test = encode_coco_split_pairs(&grounding_model, &coco.test, &infer_device)?;
+    let mut coco_train = encode_coco_split_pairs(&grounding_model, &coco.train, &infer_device)?;
+    let mut coco_test = encode_coco_split_pairs(&grounding_model, &coco.test, &infer_device)?;
     println!(
-        "COCO val2017 ready: {} train photos / {} unseen test photos ({DEFAULT_CONCEPT_DIM}d targets).",
+        "COCO val2017 ready: {} train photos / {} unseen test photos ({VISION_INPUT_SIZE}x{VISION_INPUT_SIZE} -> {DEFAULT_CONCEPT_DIM}d).",
         coco_train.len(),
         coco_test.len()
     );
@@ -7816,7 +7878,7 @@ fn run_train_encoders(args: &[String]) -> Result<(), String> {
     let train_device = gpu_device.clone().autodiff();
     train_device.seed(42);
     let vis_init = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &train_device);
-    println!("\n=== Training VisionEncoder{DEFAULT_CONCEPT_DIM} on GPU ({vision_epochs} epochs) ===");
+    println!("\n=== Training VisionEncoder{DEFAULT_CONCEPT_DIM} ({VISION_INPUT_SIZE}x{VISION_INPUT_SIZE}) on GPU ({vision_epochs} epochs) ===");
     let (vis_trained, _) =
         train_vision_encoder(vis_init, &coco_train, &coco_test, &vis_cfg, &gpu_device, |r| {
             if r.epoch == 1 || r.epoch % 5 == 0 || r.epoch == vision_epochs {
@@ -7863,7 +7925,12 @@ fn run_train_encoders(args: &[String]) -> Result<(), String> {
     println!("\n=== Loading ESC-50 Environmental Audio (Folds 1..4 train / Fold 5 held-out) ===");
     let esc = Esc50Dataset::load(&datasets_dir).map_err(|e| format!("ESC-50 load failed: {e}"))?;
     let esc_enc = encode_esc50_targets(&grounding_model, &esc, &infer_device)?;
-    let (esc_train, esc_test, esc_cats) = (esc_enc.train, esc_enc.test, esc_enc.class_embs);
+    let (esc_train, esc_test, esc_cat_glosses, mut esc_cats) = (
+        esc_enc.train,
+        esc_enc.test,
+        esc_enc.class_glosses,
+        esc_enc.class_embs,
+    );
     println!(
         "ESC-50 ready: {} train clips / {} Fold-5 unseen test clips across {} categories.",
         esc_train.len(),
@@ -7928,6 +7995,94 @@ fn run_train_encoders(args: &[String]) -> Result<(), String> {
         aud_eval.baseline_linear64_top5 * 100.0,
         aud_eval.baseline_linear64_cos
     );
+
+    // 3. Stage 2 Joint Multimodal Co-Alignment (LeAVJEPA / VL-JEPA) with WordNet anchor guard
+    if coalign_epochs > 0 {
+        let anchor_glosses =
+            collect_coalign_anchor_glosses(&cache_dir, &coco, &esc_cat_glosses, 256);
+        let coalign_cfg = CoAlignConfig {
+            epochs: coalign_epochs,
+            ..CoAlignConfig::default()
+        };
+        println!(
+            "\n=== Stage 2 Joint Multimodal Co-Alignment ({coalign_epochs} epochs, {} WordNet anchors) ===",
+            anchor_glosses.len()
+        );
+        let (co_def, co_vis, co_aud, co_rep) = coalign_multimodal_encoders(
+            grounding_model.definition.clone(),
+            vis_trained.clone(),
+            aud_trained.clone(),
+            &coco.train,
+            &esc.train,
+            &esc_cat_glosses,
+            &anchor_glosses,
+            &coalign_cfg,
+            &gpu_device,
+            |r| {
+                println!(
+                    "CoAlign Ep {:02}/{:02} | loss={:.4} (vis_nce={:.4}, aud_ce={:.4}, anc={:.4}, sig={:.4}) | anchor_cos={:.4} | {:.2}s",
+                    r.epoch,
+                    coalign_epochs,
+                    r.train_loss,
+                    r.vis_con_loss,
+                    r.aud_con_loss,
+                    r.anchor_loss,
+                    r.sigreg_loss,
+                    r.anchor_cos,
+                    r.elapsed_secs
+                );
+            },
+        )
+        .map_err(|e| format!("joint multimodal co-alignment failed: {e}"))?;
+
+        if co_rep.rolled_back {
+            println!(
+                "Anchor guard triggered rollback (final_anchor_cos={:.4}); keeping Stage 1 checkpoints.",
+                co_rep.final_anchor_cos
+            );
+        } else {
+            grounding_model.definition = co_def;
+            grounding_model
+                .save_checkpoint(&ground_ckpt)
+                .map_err(|e| format!("save co-aligned grounding checkpoint failed: {e}"))?;
+            co_vis
+                .save_checkpoint(&vision_ckpt)
+                .map_err(|e| format!("save co-aligned vision checkpoint failed: {e}"))?;
+            co_aud
+                .save_checkpoint(&audio_ckpt)
+                .map_err(|e| format!("save co-aligned audio checkpoint failed: {e}"))?;
+
+            coco_train = encode_coco_split_pairs(&grounding_model, &coco.train, &infer_device)?;
+            coco_test = encode_coco_split_pairs(&grounding_model, &coco.test, &infer_device)?;
+            let esc_reenc = encode_esc50_targets(&grounding_model, &esc, &infer_device)?;
+            esc_cats = esc_reenc.class_embs;
+
+            let post_vis = evaluate_vision_encoder(&co_vis, &coco_train, &coco_test, &gpu_device)
+                .map_err(|e| format!("post-coalign vision eval failed: {e}"))?;
+            let post_aud =
+                evaluate_audio_encoder(&co_aud, &esc_train, &esc_test, &esc_cats, &gpu_device)
+                    .map_err(|e| format!("post-coalign audio eval failed: {e}"))?;
+            println!(
+                "Post-CoAlign Anchor Cosine: {:.4} | Saved updated grounding + vision + audio checkpoints.",
+                co_rep.final_anchor_cos
+            );
+            println!(
+                "Post-CoAlign COCO ({} imgs): R@1={:.2}% R@5={:.2}% R@10={:.2}% | cos={:.3}",
+                post_vis.test_count,
+                post_vis.neural_r1 * 100.0,
+                post_vis.neural_r5 * 100.0,
+                post_vis.neural_r10 * 100.0,
+                post_vis.neural_mean_pos_cos
+            );
+            println!(
+                "Post-CoAlign ESC-50 ({} clips): Top-1={:.2}% Top-5={:.2}% | cos={:.3}",
+                post_aud.test_count,
+                post_aud.neural_top1 * 100.0,
+                post_aud.neural_top5 * 100.0,
+                post_aud.neural_mean_pos_cos
+            );
+        }
+    }
 
     Ok(())
 }

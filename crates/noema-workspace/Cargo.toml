@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 noema-core = { path = "../noema-core" }
+noema-grounding = { path = "../noema-grounding" }
 noema-ingest = { path = "../noema-ingest" }
 noema-memory = { path = "../noema-memory" }
 burn.workspace = true

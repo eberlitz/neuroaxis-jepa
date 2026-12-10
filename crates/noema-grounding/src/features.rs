@@ -7,6 +7,7 @@ use noema_ingest::WordNetSynset;
 
 pub const VOCAB_BUCKETS: usize = 16_384;
 pub const MAX_TEXT_FEATURES: usize = 32;
+pub const MAX_SEQ_TOKENS: usize = 24;
 
 const CIFAR_MEAN: [f32; 3] = [0.5071, 0.4867, 0.4408];
 const CIFAR_STD: [f32; 3] = [0.2675, 0.2565, 0.2761];
@@ -80,6 +81,61 @@ fn add_word_and_grams(acc: &mut Vec<(i32, f32)>, word: &str, base_weight: f32) {
     }
 }
 
+fn push_split_subtokens(out: &mut Vec<String>, piece: &str) {
+    for sub in piece.split(['_', '\'']) {
+        if sub.len() >= 2 {
+            out.push(sub.to_string());
+        }
+    }
+}
+
+/// Tokenizes `text` into ordered lowercase words while expanding English `n't` contractions
+/// cleanly into explicit `"not"` tokens.
+pub fn tokenize_ordered_words(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '\'') {
+        if raw.is_empty() {
+            continue;
+        }
+        let low = raw.to_ascii_lowercase();
+        if low.contains('\'') {
+            match low.as_str() {
+                "won't" => {
+                    out.push("will".to_string());
+                    out.push("not".to_string());
+                }
+                "can't" => {
+                    out.push("can".to_string());
+                    out.push("not".to_string());
+                }
+                "shan't" => {
+                    out.push("shall".to_string());
+                    out.push("not".to_string());
+                }
+                "ain't" => {
+                    out.push("is".to_string());
+                    out.push("not".to_string());
+                }
+                _ if low.ends_with("n't") => {
+                    let stem = &low[..low.len().saturating_sub(3)];
+                    if !stem.is_empty() {
+                        push_split_subtokens(&mut out, stem);
+                    }
+                    out.push("not".to_string());
+                }
+                _ => push_split_subtokens(&mut out, &low),
+            }
+        } else {
+            push_split_subtokens(&mut out, &low);
+        }
+    }
+    out
+}
+
+fn is_negation_word(word: &str) -> bool {
+    matches!(word, "not" | "no" | "never" | "without")
+}
+
 /// Hashes optional lemmas + definition gloss prose into fixed-width bucket IDs and L1 weights.
 pub fn encode_text_features(
     lemmas: Option<&[String]>,
@@ -99,12 +155,16 @@ pub fn encode_text_features(
         }
     }
 
-    for raw_tok in gloss.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
-        let tok = raw_tok.to_ascii_lowercase();
-        if tok.len() < 2 || STOPWORDS.contains(&tok.as_str()) {
-            continue;
+    let gloss_tokens = tokenize_ordered_words(gloss);
+    let mut bigram_eligible: Vec<&str> = Vec::with_capacity(gloss_tokens.len());
+    for tok in &gloss_tokens {
+        if is_negation_word(tok) || !STOPWORDS.contains(&tok.as_str()) {
+            add_word_and_grams(&mut features, tok, 1.0);
+            bigram_eligible.push(tok.as_str());
         }
-        add_word_and_grams(&mut features, &tok, 1.0);
+    }
+    for win in bigram_eligible.windows(2) {
+        push_feature(&mut features, &format!("b:{}>{}", win[0], win[1]), 0.65);
     }
 
     features.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -124,12 +184,76 @@ pub fn encode_text_features(
     (ids, weights)
 }
 
+/// Encodes ordered token IDs and mask `[MAX_SEQ_TOKENS]` for the sequence convolution branch of
+/// [`crate::model::DefinitionProjector`].
+pub fn encode_ordered_seq_tokens(
+    lemmas: Option<&[String]>,
+    gloss: &str,
+) -> ([i32; MAX_SEQ_TOKENS], [f32; MAX_SEQ_TOKENS]) {
+    let mut tokens: Vec<String> = Vec::with_capacity(MAX_SEQ_TOKENS);
+    if let Some(first_lemma) = lemmas.and_then(|l| l.first()) {
+        for part in first_lemma.to_ascii_lowercase().split('_') {
+            if part.len() >= 2 {
+                tokens.push(part.to_string());
+            }
+        }
+    }
+    tokens.extend(tokenize_ordered_words(gloss));
+    tokens.truncate(MAX_SEQ_TOKENS);
+
+    let mut seq_ids = [0i32; MAX_SEQ_TOKENS];
+    let mut seq_mask = [0.0f32; MAX_SEQ_TOKENS];
+    for (i, tok) in tokens.iter().enumerate() {
+        seq_ids[i] = bucket_for(&format!("w:{tok}"));
+        seq_mask[i] = 1.0;
+    }
+    (seq_ids, seq_mask)
+}
+
 /// Batched tensor inputs for [`crate::model::DefinitionProjector`].
 pub struct TextFeatureBatch {
     pub token_ids: Tensor<2, Int>,
     pub token_weights: Tensor<2>,
+    pub seq_ids: Tensor<2, Int>,
+    pub seq_mask: Tensor<2>,
     pub pos_ids: Tensor<1, Int>,
     pub cat_ids: Tensor<1, Int>,
+}
+
+struct EncodedTextBuffers {
+    all_ids: Vec<i32>,
+    all_weights: Vec<f32>,
+    all_seq_ids: Vec<i32>,
+    all_seq_masks: Vec<f32>,
+    pos_vec: Vec<i32>,
+    cat_vec: Vec<i32>,
+}
+
+fn build_text_batch_from_encoded(
+    buf: EncodedTextBuffers,
+    b: usize,
+    device: &Device,
+) -> TextFeatureBatch {
+    TextFeatureBatch {
+        token_ids: Tensor::<2, Int>::from_ints(
+            TensorData::new(buf.all_ids, [b, MAX_TEXT_FEATURES]),
+            device,
+        ),
+        token_weights: Tensor::<2>::from_data(
+            TensorData::new(buf.all_weights, [b, MAX_TEXT_FEATURES]),
+            device,
+        ),
+        seq_ids: Tensor::<2, Int>::from_ints(
+            TensorData::new(buf.all_seq_ids, [b, MAX_SEQ_TOKENS]),
+            device,
+        ),
+        seq_mask: Tensor::<2>::from_data(
+            TensorData::new(buf.all_seq_masks, [b, MAX_SEQ_TOKENS]),
+            device,
+        ),
+        pos_ids: Tensor::<1, Int>::from_ints(TensorData::new(buf.pos_vec, [b]), device),
+        cat_ids: Tensor::<1, Int>::from_ints(TensorData::new(buf.cat_vec, [b]), device),
+    }
 }
 
 /// Builds a [`TextFeatureBatch`] from `(synset, mask_headword)` descriptors.
@@ -143,17 +267,19 @@ pub fn build_concept_text_batch(
     let b = items.len();
     let mut all_ids = Vec::with_capacity(b * MAX_TEXT_FEATURES);
     let mut all_weights = Vec::with_capacity(b * MAX_TEXT_FEATURES);
+    let mut all_seq_ids = Vec::with_capacity(b * MAX_SEQ_TOKENS);
+    let mut all_seq_masks = Vec::with_capacity(b * MAX_SEQ_TOKENS);
     let mut pos_vec = Vec::with_capacity(b);
     let mut cat_vec = Vec::with_capacity(b);
 
     for &(syn, mask_headword) in items {
-        let (ids, weights) = if mask_headword {
-            encode_text_features(None, &syn.gloss)
-        } else {
-            encode_text_features(Some(&syn.lemmas), &syn.gloss)
-        };
+        let lemma_opt = (!mask_headword).then_some(syn.lemmas.as_slice());
+        let (ids, weights) = encode_text_features(lemma_opt, &syn.gloss);
+        let (seq_ids, seq_mask) = encode_ordered_seq_tokens(lemma_opt, &syn.gloss);
         all_ids.extend_from_slice(&ids);
         all_weights.extend_from_slice(&weights);
+        all_seq_ids.extend_from_slice(&seq_ids);
+        all_seq_masks.extend_from_slice(&seq_mask);
         if mask_headword {
             pos_vec.push(pos_to_id(PartOfSpeech::Unknown));
             cat_vec.push(cat_to_id(SemanticCategory::Unknown));
@@ -163,18 +289,18 @@ pub fn build_concept_text_batch(
         }
     }
 
-    TextFeatureBatch {
-        token_ids: Tensor::<2, Int>::from_ints(
-            TensorData::new(all_ids, [b, MAX_TEXT_FEATURES]),
-            device,
-        ),
-        token_weights: Tensor::<2>::from_data(
-            TensorData::new(all_weights, [b, MAX_TEXT_FEATURES]),
-            device,
-        ),
-        pos_ids: Tensor::<1, Int>::from_ints(TensorData::new(pos_vec, [b]), device),
-        cat_ids: Tensor::<1, Int>::from_ints(TensorData::new(cat_vec, [b]), device),
-    }
+    build_text_batch_from_encoded(
+        EncodedTextBuffers {
+            all_ids,
+            all_weights,
+            all_seq_ids,
+            all_seq_masks,
+            pos_vec,
+            cat_vec,
+        },
+        b,
+        device,
+    )
 }
 
 /// Builds a [`TextFeatureBatch`] directly from free-form English definition strings.
@@ -182,27 +308,32 @@ pub fn build_raw_gloss_batch(glosses: &[&str], device: &Device) -> TextFeatureBa
     let b = glosses.len();
     let mut all_ids = Vec::with_capacity(b * MAX_TEXT_FEATURES);
     let mut all_weights = Vec::with_capacity(b * MAX_TEXT_FEATURES);
+    let mut all_seq_ids = Vec::with_capacity(b * MAX_SEQ_TOKENS);
+    let mut all_seq_masks = Vec::with_capacity(b * MAX_SEQ_TOKENS);
     let pos_vec = vec![pos_to_id(PartOfSpeech::Unknown); b];
     let cat_vec = vec![cat_to_id(SemanticCategory::Unknown); b];
 
     for gloss in glosses {
         let (ids, weights) = encode_text_features(None, gloss);
+        let (seq_ids, seq_mask) = encode_ordered_seq_tokens(None, gloss);
         all_ids.extend_from_slice(&ids);
         all_weights.extend_from_slice(&weights);
+        all_seq_ids.extend_from_slice(&seq_ids);
+        all_seq_masks.extend_from_slice(&seq_mask);
     }
 
-    TextFeatureBatch {
-        token_ids: Tensor::<2, Int>::from_ints(
-            TensorData::new(all_ids, [b, MAX_TEXT_FEATURES]),
-            device,
-        ),
-        token_weights: Tensor::<2>::from_data(
-            TensorData::new(all_weights, [b, MAX_TEXT_FEATURES]),
-            device,
-        ),
-        pos_ids: Tensor::<1, Int>::from_ints(TensorData::new(pos_vec, [b]), device),
-        cat_ids: Tensor::<1, Int>::from_ints(TensorData::new(cat_vec, [b]), device),
-    }
+    build_text_batch_from_encoded(
+        EncodedTextBuffers {
+            all_ids,
+            all_weights,
+            all_seq_ids,
+            all_seq_masks,
+            pos_vec,
+            cat_vec,
+        },
+        b,
+        device,
+    )
 }
 
 /// Tiny fast deterministic splitmix64 step for mini-batch image augmentation.

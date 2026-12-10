@@ -5122,6 +5122,7 @@ dependencies = [
  "burn",
  "image",
  "noema-core",
+ "noema-grounding",
  "noema-ingest",
  "noema-memory",
  "serde",

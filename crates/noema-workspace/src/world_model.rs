@@ -182,9 +182,9 @@ pub fn compute_vicreg_losses(
     (var_loss, cov_loss, slot_div_loss)
 }
 
-/// Linear $O(B \cdot M \cdot D)$ Sketched Isotropic Gaussian Regularizer (`SIGReg`, LeJEPA `2511.08544`)
+/// Linear $O(B \cdot M \cdot D)$ Random-Subspace Sketched Isotropic Gaussian Regularizer (`Sub-JEPA`, `2605.09241`)
 /// measuring the weighted characteristic-function discrepancy between pre-normalization projections
-/// `h_raw @ A` and $\mathcal{N}(0, I_D)$ across `num_slices` deterministic unit projections.
+/// `h_raw @ A` inside a randomly drawn `sub_dim`-coordinate subspace and $\mathcal{N}(0, I_{\text{sub}})$.
 pub fn compute_sigreg_loss(h_raw: Tensor<2>, num_slices: usize, seed: u64) -> Tensor<1> {
     let [m, d] = h_raw.dims();
     let device = h_raw.device();
@@ -193,12 +193,26 @@ pub fn compute_sigreg_loss(h_raw: Tensor<2>, num_slices: usize, seed: u64) -> Te
         return Tensor::<1>::zeros([1], &device);
     }
 
-    // Build deterministic `[D, slices]` unit projection matrix on device.
-    let mut flat = Vec::with_capacity(d * slices);
-    let cols: Vec<Vec<f32>> = (0..slices)
-        .map(|s| deterministic_unit_vec(seed.wrapping_add((s as u64).wrapping_mul(1_000_003)), d))
-        .collect();
-    flat.extend((0..d).flat_map(|r| cols.iter().map(move |col| col[r])));
+    let sub_dim = if d <= 16 { d } else { (d / 2).max(16) };
+    let mut coords: Vec<usize> = (0..d).collect();
+    let mut rng = (seed ^ 0x51a7_9e37_79b9_7f4a).max(1);
+    for i in 0..sub_dim {
+        let j = i + ((next_u64(&mut rng) as usize) % (d - i));
+        coords.swap(i, j);
+    }
+    let selected = &coords[..sub_dim];
+
+    // Build deterministic `[D, slices]` unit projection matrix supported on the random subspace.
+    let mut flat = vec![0.0f32; d * slices];
+    for s in 0..slices {
+        let v_sub = deterministic_unit_vec(
+            seed.wrapping_add((s as u64 + 1).wrapping_mul(1_000_003)),
+            sub_dim,
+        );
+        for (&row, &val) in selected.iter().zip(v_sub.iter()) {
+            flat[row * slices + s] = val;
+        }
+    }
     let proj_mat = Tensor::<2>::from_data(TensorData::new(flat, [d, slices]), &device);
     let u = h_raw.matmul(proj_mat); // [m, slices]
 
@@ -1695,6 +1709,48 @@ mod tests {
         let (_, _, disp_eval) = evaluate_world_model(&trained, &ws_cfg, &val_eps, &train_cfg, &device)
             .expect("eval succeeds");
         assert_eq!(disp_eval.inv_dyn_loss, 0.0);
+    }
+
+    #[test]
+    fn subspace_sigreg_preserves_gaussian_acceptance_and_varies_by_subspace() {
+        let device = Device::flex();
+        device.seed(515);
+        let gauss = Tensor::<2>::random(
+            [128, 64],
+            burn::tensor::Distribution::Normal(0.0, 1.0),
+            &device,
+        );
+        let l_s1 = compute_sigreg_loss(gauss.clone(), 32, 101)
+            .try_into_scalar::<f32>()
+            .unwrap();
+        let l_s2 = compute_sigreg_loss(gauss.clone(), 32, 202)
+            .try_into_scalar::<f32>()
+            .unwrap();
+        assert!(l_s1.is_finite() && l_s2.is_finite());
+        assert!(
+            l_s1 < 0.03 && l_s2 < 0.03,
+            "expected Gaussian batch < 0.03 in random subspaces, got l_s1={l_s1}, l_s2={l_s2}"
+        );
+        assert!(
+            (l_s1 - l_s2).abs() > 1e-6,
+            "expected distinct random subspace seeds to produce distinct sketches"
+        );
+
+        let active_half = Tensor::<2>::random(
+            [128, 32],
+            burn::tensor::Distribution::Normal(0.0, 1.0),
+            &device,
+        );
+        let zero_half = Tensor::<2>::zeros([128, 32], &device);
+        let aniso = Tensor::cat(vec![active_half, zero_half], 1);
+        let l_aniso = compute_sigreg_loss(aniso, 32, 101)
+            .try_into_scalar::<f32>()
+            .unwrap();
+        assert!(l_aniso.is_finite());
+        assert!(
+            l_aniso > l_s1 * 2.0,
+            "expected half-collapsed anisotropic batch ({l_aniso}) to exceed isotropic Gaussian ({l_s1}) * 2.0"
+        );
     }
 }
 

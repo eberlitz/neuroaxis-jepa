@@ -11,7 +11,10 @@ use noema_core::DEFAULT_CONCEPT_DIM;
 use noema_ingest::{Cifar100Split, WordNetSynset};
 
 use crate::GroundingError;
-use crate::features::{build_concept_text_batch, build_image_batch, next_u64};
+use crate::features::{
+    build_concept_text_batch, build_image_batch, build_raw_gloss_batch, next_u64,
+    tokenize_ordered_words,
+};
 use crate::lexicon::SelectedLexicon;
 use crate::model::ConceptualGroundingModel;
 
@@ -26,6 +29,7 @@ pub struct GroundingTrainConfig {
     pub temperature_inv: f32,
     pub def_batch_size: usize,
     pub def_loss_weight: f32,
+    pub order_aux_weight: f32,
 }
 
 impl Default for GroundingTrainConfig {
@@ -39,8 +43,39 @@ impl Default for GroundingTrainConfig {
             temperature_inv: 14.0,
             def_batch_size: 96,
             def_loss_weight: 0.5,
+            order_aux_weight: 0.15,
         }
     }
+}
+
+fn build_order_negation_triples(
+    glosses: &[&str],
+    limit: usize,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut origs = Vec::with_capacity(limit);
+    let mut revs = Vec::with_capacity(limit);
+    let mut negs = Vec::with_capacity(limit);
+    for &gloss in glosses {
+        if origs.len() >= limit {
+            break;
+        }
+        let toks = tokenize_ordered_words(gloss);
+        if toks.len() < 3 {
+            continue;
+        }
+        let mut rev_toks = toks.clone();
+        rev_toks.reverse();
+        if rev_toks == toks {
+            continue;
+        }
+        let orig = toks.join(" ");
+        let rev = rev_toks.join(" ");
+        let neg = format!("not {orig}");
+        origs.push(orig);
+        revs.push(rev);
+        negs.push(neg);
+    }
+    (origs, revs, negs)
 }
 
 /// Per-epoch training telemetry emitted by [`train_grounding`].
@@ -199,6 +234,37 @@ pub fn train_grounding(
                 loss_def = loss_def + rel_loss * 0.20;
             }
 
+            if config.order_aux_weight > 0.0 {
+                let def_glosses: Vec<&str> = full_items
+                    .iter()
+                    .map(|(syn, _)| syn.gloss.as_str())
+                    .collect();
+                let (origs, revs, negs) = build_order_negation_triples(&def_glosses, 16);
+                if !origs.is_empty() {
+                    let orig_refs: Vec<&str> = origs.iter().map(String::as_str).collect();
+                    let rev_refs: Vec<&str> = revs.iter().map(String::as_str).collect();
+                    let neg_refs: Vec<&str> = negs.iter().map(String::as_str).collect();
+                    let z_orig = model
+                        .definition
+                        .forward(&build_raw_gloss_batch(&orig_refs, &train_device));
+                    let z_rev = model
+                        .definition
+                        .forward(&build_raw_gloss_batch(&rev_refs, &train_device));
+                    let z_neg = model
+                        .definition
+                        .forward(&build_raw_gloss_batch(&neg_refs, &train_device));
+                    let rev_loss = ((z_orig.clone() * z_rev).sum_dim(1) - 0.75)
+                        .clamp_min(0.0)
+                        .square()
+                        .mean();
+                    let neg_loss = ((z_orig * z_neg).sum_dim(1) - 0.55)
+                        .clamp_min(0.0)
+                        .square()
+                        .mean();
+                    loss_def = loss_def + (rev_loss + neg_loss) * config.order_aux_weight;
+                }
+            }
+
             let total_loss = loss_vis.clone() + loss_def.clone() * config.def_loss_weight;
 
             let tot_val = total_loss
@@ -319,6 +385,7 @@ mod tests {
             temperature_inv: 12.0,
             def_batch_size: 6,
             def_loss_weight: 0.5,
+            order_aux_weight: 0.15,
         };
         let model = ConceptualGroundingModel::new_with_width(dim, 16, &device);
         let (trained, reports) =

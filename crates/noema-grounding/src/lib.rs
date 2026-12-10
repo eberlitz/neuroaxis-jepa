@@ -15,8 +15,8 @@ use thiserror::Error;
 
 pub use eval::{GroundingMetrics, encode_raw_glosses_matrix, evaluate_grounding, top_k_cosine};
 pub use features::{
-    MAX_TEXT_FEATURES, VOCAB_BUCKETS, build_concept_text_batch, build_image_batch, cat_to_id,
-    pos_to_id,
+    MAX_SEQ_TOKENS, MAX_TEXT_FEATURES, VOCAB_BUCKETS, build_concept_text_batch, build_image_batch,
+    build_raw_gloss_batch, cat_to_id, encode_ordered_seq_tokens, pos_to_id,
 };
 pub use hydrate::{
     DEFAULT_INTERACTIVE_CONCEPTS, hydrate_grounded_memory, load_or_hydrate_cached_memory,

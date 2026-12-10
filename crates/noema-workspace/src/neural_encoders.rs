@@ -19,6 +19,7 @@ use burn::prelude::*;
 use burn::store::ModuleRecord;
 use burn::tensor::{Int, TensorData, activation};
 use noema_core::{cosine_similarity, l2_normalize};
+use noema_grounding::{DefinitionProjector, build_raw_gloss_batch};
 use serde::Deserialize;
 
 use crate::model::{WorkspaceError, l2_normalize_rows};
@@ -29,7 +30,7 @@ use crate::perceptual::{
 };
 use crate::world_model::compute_correlated_sigreg_loss;
 
-pub const VISION_INPUT_SIZE: usize = 64;
+pub const VISION_INPUT_SIZE: usize = 128;
 pub const AUDIO_MEL_BANDS: usize = 40;
 pub const AUDIO_TIME_FRAMES: usize = 64;
 pub const AUDIO_TARGET_SR: u32 = 16_000;
@@ -58,8 +59,9 @@ fn groups_for(ch: usize) -> usize {
     1
 }
 
-/// Converts an [`RgbImageFrame`] to normalized `[3, 64, 64]` CHW floats ready for [`NeuralVisionEncoder`].
-pub fn rgb_frame_to_chw_64(frame: &RgbImageFrame) -> Vec<f32> {
+/// Converts an [`RgbImageFrame`] to normalized `[3, VISION_INPUT_SIZE, VISION_INPUT_SIZE]`
+/// CHW floats (`128×128`) ready for [`NeuralVisionEncoder`].
+pub fn rgb_frame_to_chw(frame: &RgbImageFrame) -> Vec<f32> {
     let hwc = resize_center_crop_rgb(frame, 1.0, VISION_INPUT_SIZE, VISION_INPUT_SIZE);
     let area = VISION_INPUT_SIZE * VISION_INPUT_SIZE;
     let mut chw = vec![0.0f32; 3 * area];
@@ -70,6 +72,11 @@ pub fn rgb_frame_to_chw_64(frame: &RgbImageFrame) -> Vec<f32> {
         chw[2 * area + idx] = (hwc[base + 2] - VISION_MEAN[2]) / VISION_STD[2];
     }
     chw
+}
+
+/// Backward-compatible alias for [`rgb_frame_to_chw`].
+pub fn rgb_frame_to_chw_64(frame: &RgbImageFrame) -> Vec<f32> {
+    rgb_frame_to_chw(frame)
 }
 
 fn resample_to_target_sr(samples: &[f32], src_sr: u32, target_sr: u32, max_secs: f32) -> Vec<f32> {
@@ -175,6 +182,8 @@ struct ConvTower2d {
     gn3: GroupNorm,
     conv4: Conv2d,
     gn4: GroupNorm,
+    conv4_res: Conv2d,
+    gn4_res: GroupNorm,
     fc_hidden: Linear,
     proj: Linear,
     pred_text: Linear,
@@ -188,9 +197,9 @@ impl ConvTower2d {
         let c3 = 128usize;
         let c4 = 256usize;
         Self {
-            conv1: Conv2dConfig::new([in_channels, c1], [3, 3])
+            conv1: Conv2dConfig::new([in_channels, c1], [5, 5])
                 .with_stride([2, 2])
-                .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
+                .with_padding(PaddingConfig2d::Explicit(2, 2, 2, 2))
                 .init(device),
             gn1: GroupNormConfig::new(groups_for(c1), c1).init(device),
             conv2: Conv2dConfig::new([c1, c2], [3, 3])
@@ -212,6 +221,10 @@ impl ConvTower2d {
                 .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
                 .init(device),
             gn4: GroupNormConfig::new(groups_for(c4), c4).init(device),
+            conv4_res: Conv2dConfig::new([c4, c4], [3, 3])
+                .with_padding(PaddingConfig2d::Same)
+                .init(device),
+            gn4_res: GroupNormConfig::new(groups_for(c4), c4).init(device),
             fc_hidden: LinearConfig::new(c4 * 2, dim).init(device),
             proj: LinearConfig::new(dim, dim).init(device),
             pred_text: LinearConfig::new(dim, dim).init(device),
@@ -226,6 +239,8 @@ impl ConvTower2d {
         let x = x + r;
         let x = activation::gelu(self.gn3.forward(self.conv3.forward(x)));
         let x = activation::gelu(self.gn4.forward(self.conv4.forward(x)));
+        let r4 = activation::gelu(self.gn4_res.forward(self.conv4_res.forward(x.clone())));
+        let x = x + r4;
 
         let [b, c, hh, ww] = x.dims();
         let avg = x.clone().mean_dims(&[2, 3]).reshape([b, c]);
@@ -239,7 +254,7 @@ impl ConvTower2d {
     }
 }
 
-/// Pure-Rust neural convolutional vision encoder projecting `[B, 3, 64, 64]` RGB frames
+/// Pure-Rust neural convolutional vision encoder projecting `[B, 3, 128, 128]` RGB frames
 /// into the `512d` linguistic semantic hypersphere (`VisionEncoder512`).
 #[derive(Module, Debug)]
 pub struct NeuralVisionEncoder {
@@ -317,7 +332,7 @@ impl NeuralVisionEncoder {
         frame: &RgbImageFrame,
         device: &Device,
     ) -> Result<Vec<f32>, WorkspaceError> {
-        let chw = rgb_frame_to_chw_64(frame);
+        let chw = rgb_frame_to_chw(frame);
         self.encode_chw_batch(&chw, 1, device)
     }
 
@@ -560,7 +575,7 @@ impl NeuralPerceptualEncoders {
         let Some(ref vision) = self.vision else {
             return Ok(None);
         };
-        let chw = rgb_frame_to_chw_64(frame);
+        let chw = rgb_frame_to_chw(frame);
         let out = vision.forward_chw_valid(&chw, 1, &self.device)?;
         Ok(Some(out))
     }
@@ -579,7 +594,7 @@ impl NeuralPerceptualEncoders {
         let per_frame = 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
         let mut flat = Vec::with_capacity(frames.len() * per_frame);
         for frame in frames {
-            flat.extend_from_slice(&rgb_frame_to_chw_64(frame));
+            flat.extend_from_slice(&rgb_frame_to_chw(frame));
         }
         let out = vision.forward_chw_valid(&flat, frames.len(), &self.device)?;
         let d = self.dim.max(1);
@@ -631,7 +646,7 @@ struct CocoAnnMeta {
 pub struct CocoImageRecord {
     pub image_id: u64,
     pub image_path: PathBuf,
-    pub chw_64: Vec<f32>,
+    pub chw: Vec<f32>,
     pub raw_96: Vec<f32>,
     pub captions: Vec<String>,
 }
@@ -685,12 +700,12 @@ impl CocoValDataset {
             let Ok(frame) = RgbImageFrame::from_file(&image_path) else {
                 continue;
             };
-            let chw_64 = rgb_frame_to_chw_64(&frame);
+            let chw = rgb_frame_to_chw(&frame);
             let raw_96 = l2_normalize(&extract_vision_descriptor_96(&frame));
             let rec = CocoImageRecord {
                 image_id: meta.id,
                 image_path,
-                chw_64,
+                chw,
                 raw_96,
                 captions: caps,
             };
@@ -808,7 +823,7 @@ impl Esc50Dataset {
 /// Pre-encoded multimodal sample for [`train_vision_encoder`].
 #[derive(Debug, Clone)]
 pub struct VisionTextPair {
-    pub chw_64: Vec<f32>,
+    pub chw: Vec<f32>,
     pub raw_96: Vec<f32>,
     pub text_embs: Vec<Vec<f32>>,
 }
@@ -939,10 +954,11 @@ fn augment_vision_batch(
         for v in img.iter_mut() {
             *v *= gain;
         }
-        // Spatial cutout box (patch dropout regularizer)
+        // Spatial cutout box (patch dropout regularizer scaled with VISION_INPUT_SIZE)
         if rand_f32(rng) < 0.5 {
-            let cut_h = 8 + ((next_u64(rng) as usize) % 9);
-            let cut_w = 8 + ((next_u64(rng) as usize) % 9);
+            let cut_min = (VISION_INPUT_SIZE / 8).max(4);
+            let cut_h = cut_min + ((next_u64(rng) as usize) % (cut_min + 1));
+            let cut_w = cut_min + ((next_u64(rng) as usize) % (cut_min + 1));
             let y0 = (next_u64(rng) as usize) % (VISION_INPUT_SIZE - cut_h + 1);
             let x0 = (next_u64(rng) as usize) % (VISION_INPUT_SIZE - cut_w + 1);
             for c in 0..3usize {
@@ -1186,7 +1202,7 @@ pub fn train_vision_encoder(
             let mut txt_flat = Vec::with_capacity(b * dim);
             for &idx in batch {
                 let sample = &train_samples[idx];
-                img_flat.extend_from_slice(&sample.chw_64);
+                img_flat.extend_from_slice(&sample.chw);
                 let cap_idx = (next_u64(&mut rng) as usize) % sample.text_embs.len().max(1);
                 if let Some(emb) = sample.text_embs.get(cap_idx) {
                     txt_flat.extend_from_slice(emb);
@@ -1266,7 +1282,7 @@ fn evaluate_vision_only(
     for chunk in samples.chunks(128) {
         let mut img_flat = Vec::with_capacity(chunk.len() * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE);
         for s in chunk {
-            img_flat.extend_from_slice(&s.chw_64);
+            img_flat.extend_from_slice(&s.chw);
             if let Some(first_txt) = s.text_embs.first() {
                 txt_embs.extend_from_slice(first_txt);
             } else {
@@ -1576,6 +1592,416 @@ pub fn evaluate_audio_encoder(
     })
 }
 
+/// Hyperparameters for [`coalign_multimodal_encoders`] (`LeAVJEPA` `2610.06226` & `VL-JEPA` `2512.10942`).
+#[derive(Debug, Clone)]
+pub struct CoAlignConfig {
+    pub epochs: usize,
+    pub batch_size: usize,
+    pub enc_lr: f64,
+    pub text_lr: f64,
+    pub weight_decay: f32,
+    pub temperature_inv: f32,
+    pub lambda_pred_align: f32,
+    pub lambda_corr_sigreg: f32,
+    pub lambda_anchor: f32,
+    pub target_rho: f32,
+    pub sigreg_slices: usize,
+    pub max_anchor_drift: f32,
+}
+
+impl Default for CoAlignConfig {
+    fn default() -> Self {
+        Self {
+            epochs: 6,
+            batch_size: 48,
+            enc_lr: 4.0e-4,
+            text_lr: 8.0e-5,
+            weight_decay: 1e-4,
+            temperature_inv: 16.0,
+            lambda_pred_align: 0.35,
+            lambda_corr_sigreg: 0.15,
+            lambda_anchor: 1.5,
+            target_rho: 0.78,
+            sigreg_slices: 32,
+            max_anchor_drift: 0.08,
+        }
+    }
+}
+
+/// Per-epoch telemetry emitted during [`coalign_multimodal_encoders`].
+#[derive(Debug, Clone)]
+pub struct CoAlignEpochReport {
+    pub epoch: usize,
+    pub train_loss: f32,
+    pub vis_con_loss: f32,
+    pub aud_con_loss: f32,
+    pub anchor_loss: f32,
+    pub sigreg_loss: f32,
+    pub anchor_cos: f32,
+    pub enc_lr: f64,
+    pub text_lr: f64,
+    pub elapsed_secs: f64,
+}
+
+/// Final outcome emitted by [`coalign_multimodal_encoders`], including anchor-guard rollback state.
+#[derive(Debug, Clone)]
+pub struct CoAlignReport {
+    pub epochs_ran: usize,
+    pub final_anchor_cos: f32,
+    pub rolled_back: bool,
+    pub epoch_reports: Vec<CoAlignEpochReport>,
+}
+
+fn encode_gloss_matrix_valid(
+    def: &DefinitionProjector,
+    glosses: &[String],
+    dim: usize,
+    infer_device: &Device,
+) -> Result<Vec<Vec<f32>>, WorkspaceError> {
+    let mut out = Vec::with_capacity(glosses.len());
+    for chunk in glosses.chunks(128) {
+        let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+        let batch = build_raw_gloss_batch(&refs, infer_device);
+        let vecs = def
+            .forward(&batch)
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        for row in vecs.chunks_exact(dim) {
+            out.push(row.to_vec());
+        }
+    }
+    Ok(out)
+}
+
+fn eval_definition_anchor_cosine(
+    def: &DefinitionProjector,
+    anchor_glosses: &[String],
+    anchor_targets: &[Vec<f32>],
+    dim: usize,
+    infer_device: &Device,
+) -> Result<f32, WorkspaceError> {
+    if anchor_glosses.is_empty() || anchor_targets.is_empty() {
+        return Ok(1.0);
+    }
+    let cur = encode_gloss_matrix_valid(def, anchor_glosses, dim, infer_device)?;
+    let n = cur.len().min(anchor_targets.len());
+    if n == 0 {
+        return Ok(1.0);
+    }
+    let sum: f32 = (0..n)
+        .map(|i| cosine_similarity(&cur[i], &anchor_targets[i]))
+        .sum();
+    Ok(sum / (n as f32))
+}
+
+fn shuffle_indices(order: &mut [usize], rng: &mut u64) {
+    for i in (1..order.len()).rev() {
+        let j = (next_u64(rng) as usize) % (i + 1);
+        order.swap(i, j);
+    }
+}
+
+/// Jointly co-aligns unfrozen [`DefinitionProjector`], [`NeuralVisionEncoder`], and [`NeuralAudioEncoder`]
+/// with correlated subspace `SIGReg` and a WordNet anchor guard (atomic rollback when
+/// `final_anchor_cos < 1.0 - cfg.max_anchor_drift`).
+#[allow(clippy::too_many_arguments)]
+pub fn coalign_multimodal_encoders(
+    definition: DefinitionProjector,
+    vision: NeuralVisionEncoder,
+    audio: NeuralAudioEncoder,
+    coco_train: &[CocoImageRecord],
+    esc_train: &[Esc50ClipRecord],
+    esc_category_glosses: &[String],
+    anchor_glosses: &[String],
+    cfg: &CoAlignConfig,
+    device: &Device,
+    mut on_epoch: impl FnMut(&CoAlignEpochReport),
+) -> Result<
+    (
+        DefinitionProjector,
+        NeuralVisionEncoder,
+        NeuralAudioEncoder,
+        CoAlignReport,
+    ),
+    WorkspaceError,
+> {
+    if cfg.epochs == 0
+        || coco_train.len() < 2
+        || esc_train.len() < 2
+        || esc_category_glosses.is_empty()
+    {
+        return Err(WorkspaceError::InvalidConfig(
+            "coalign_multimodal_encoders requires epochs > 0, >=2 COCO/ESC samples, and category glosses"
+                .to_string(),
+        ));
+    }
+    let dim = vision.dim();
+    if dim == 0 || audio.dim() != dim || definition.dim() != dim {
+        return Err(WorkspaceError::InvalidConfig(format!(
+            "encoder/definition dimension mismatch: vision={}, audio={}, definition={}",
+            dim,
+            audio.dim(),
+            definition.dim()
+        )));
+    }
+
+    let infer_device = device.clone().without_autodiff();
+    let orig_def = definition.valid().to_device(&infer_device);
+    let orig_vis = vision.valid().to_device(&infer_device);
+    let orig_aud = audio.valid().to_device(&infer_device);
+
+    let anchor_targets = encode_gloss_matrix_valid(&orig_def, anchor_glosses, dim, &infer_device)?;
+
+    let train_device = device.clone().autodiff();
+    let mut def_m = orig_def.clone().to_device(&train_device).train();
+    let mut vis_m = orig_vis.clone().to_device(&train_device).train();
+    let mut aud_m = orig_aud.clone().to_device(&train_device).train();
+
+    let mut opt_vis = AdamWConfig::new()
+        .with_weight_decay(cfg.weight_decay)
+        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
+        .init();
+    let mut opt_aud = AdamWConfig::new()
+        .with_weight_decay(cfg.weight_decay)
+        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
+        .init();
+    let mut opt_def = AdamWConfig::new()
+        .with_weight_decay(cfg.weight_decay)
+        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
+        .init();
+    let ce = CrossEntropyLossConfig::new().init(&train_device);
+
+    let mut coco_order: Vec<usize> = (0..coco_train.len()).collect();
+    let mut esc_order: Vec<usize> = (0..esc_train.len()).collect();
+    let mut anc_order: Vec<usize> = (0..anchor_glosses.len().min(anchor_targets.len())).collect();
+    let mut rng = 0xc0a1_1600_2026_512du64;
+    let mut step_counter = 0u64;
+    let mut epoch_reports = Vec::with_capacity(cfg.epochs);
+
+    let img_stride = 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+    let mel_stride = AUDIO_MEL_BANDS * AUDIO_TIME_FRAMES;
+    let batch_sz = cfg.batch_size.max(2);
+    let num_cats = esc_category_glosses.len();
+    let cat_refs: Vec<&str> = esc_category_glosses.iter().map(String::as_str).collect();
+
+    for epoch in 0..cfg.epochs {
+        let start = Instant::now();
+        let prog = if cfg.epochs <= 1 {
+            1.0
+        } else {
+            epoch as f64 / ((cfg.epochs - 1) as f64)
+        };
+        let cos_w = 0.5 * (1.0 + (std::f64::consts::PI * prog).cos());
+        let cur_enc_lr = cfg.enc_lr * (0.15 + 0.85 * cos_w);
+        let cur_text_lr = cfg.text_lr * (0.15 + 0.85 * cos_w);
+
+        shuffle_indices(&mut coco_order, &mut rng);
+        shuffle_indices(&mut esc_order, &mut rng);
+        shuffle_indices(&mut anc_order, &mut rng);
+
+        let mut total_sum = 0.0f32;
+        let mut vis_con_sum = 0.0f32;
+        let mut aud_con_sum = 0.0f32;
+        let mut anc_sum = 0.0f32;
+        let mut sig_sum = 0.0f32;
+        let mut steps = 0usize;
+
+        for (step_idx, coco_chunk) in coco_order.chunks(batch_sz).enumerate() {
+            if coco_chunk.len() < 2 {
+                continue;
+            }
+            let b_vis = coco_chunk.len();
+            let mut img_flat = Vec::with_capacity(b_vis * img_stride);
+            let mut cap_refs: Vec<&str> = Vec::with_capacity(b_vis);
+            for &idx in coco_chunk {
+                let rec = &coco_train[idx];
+                img_flat.extend_from_slice(&rec.chw);
+                let cap = if rec.captions.is_empty() {
+                    "object scene"
+                } else {
+                    let ci = (next_u64(&mut rng) as usize) % rec.captions.len();
+                    rec.captions[ci].as_str()
+                };
+                cap_refs.push(cap);
+            }
+            augment_vision_batch(&mut img_flat, b_vis, &mut rng);
+            let imgs_t = Tensor::<4>::from_data(
+                TensorData::new(img_flat, [b_vis, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE]),
+                &train_device,
+            );
+            let (z_vis, raw_vis, pred_vis_txt) = vis_m.forward_all(imgs_t);
+            let (z_txt_v, raw_txt_v) =
+                def_m.forward_with_raw(&build_raw_gloss_batch(&cap_refs, &train_device));
+
+            let logits_v = z_vis.matmul(z_txt_v.clone().transpose()) * cfg.temperature_inv;
+            let labels_v = Tensor::<1, Int>::arange(0..(b_vis as i64), &train_device);
+            let loss_vis_con = (ce.forward(logits_v.clone(), labels_v.clone())
+                + ce.forward(logits_v.transpose(), labels_v))
+                * 0.5;
+            let loss_vis_pred = (pred_vis_txt * z_txt_v.detach())
+                .sum_dim(1)
+                .mul_scalar(-1.0)
+                .add_scalar(1.0)
+                .mean();
+            let loss_sig_v = compute_correlated_sigreg_loss(
+                raw_vis,
+                raw_txt_v,
+                cfg.target_rho,
+                cfg.sigreg_slices,
+                7100u64.wrapping_add(step_counter.wrapping_mul(131)),
+            );
+
+            // Audio-Text batch
+            let b_aud = batch_sz.min(esc_train.len()).max(2);
+            let mut mel_flat = Vec::with_capacity(b_aud * mel_stride);
+            let mut aud_labels = Vec::with_capacity(b_aud);
+            let esc_start = (step_idx * b_aud) % esc_order.len();
+            for j in 0..b_aud {
+                let clip = &esc_train[esc_order[(esc_start + j) % esc_order.len()]];
+                mel_flat.extend_from_slice(&clip.mel_40x64);
+                aud_labels.push(i32::try_from(clip.target.min(num_cats - 1)).unwrap_or(0));
+            }
+            augment_audio_batch(&mut mel_flat, b_aud, &mut rng);
+            let mel_t = Tensor::<4>::from_data(
+                TensorData::new(mel_flat, [b_aud, 1, AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES]),
+                &train_device,
+            );
+            let labels_a_t =
+                Tensor::<1, Int>::from_ints(TensorData::new(aud_labels, [b_aud]), &train_device);
+            let (z_aud, raw_aud, pred_aud_txt) = aud_m.forward_all(mel_t);
+            let (z_cat_all, raw_cat_all) =
+                def_m.forward_with_raw(&build_raw_gloss_batch(&cat_refs, &train_device));
+
+            let logits_a = z_aud.matmul(z_cat_all.clone().transpose()) * cfg.temperature_inv;
+            let loss_aud_con = ce.forward(logits_a, labels_a_t.clone());
+            let z_txt_a = z_cat_all.select(0, labels_a_t.clone());
+            let raw_txt_a = raw_cat_all.select(0, labels_a_t);
+            let loss_aud_pred = (pred_aud_txt * z_txt_a.detach())
+                .sum_dim(1)
+                .mul_scalar(-1.0)
+                .add_scalar(1.0)
+                .mean();
+            let loss_sig_a = compute_correlated_sigreg_loss(
+                raw_aud,
+                raw_txt_a,
+                cfg.target_rho,
+                cfg.sigreg_slices,
+                7100u64
+                    .wrapping_add(step_counter.wrapping_mul(131))
+                    .wrapping_add(503),
+            );
+
+            // WordNet Anchor Preservation loss
+            let loss_anchor = if anc_order.is_empty() {
+                Tensor::<1>::zeros([1], &train_device)
+            } else {
+                let anc_n = 32usize.min(anc_order.len());
+                let anc_start = (step_idx * anc_n) % anc_order.len();
+                let mut anc_refs = Vec::with_capacity(anc_n);
+                let mut anc_tgt_flat = Vec::with_capacity(anc_n * dim);
+                for j in 0..anc_n {
+                    let a_idx = anc_order[(anc_start + j) % anc_order.len()];
+                    anc_refs.push(anchor_glosses[a_idx].as_str());
+                    anc_tgt_flat.extend_from_slice(&anchor_targets[a_idx]);
+                }
+                let anc_tgt_t =
+                    Tensor::<2>::from_data(TensorData::new(anc_tgt_flat, [anc_n, dim]), &train_device);
+                let z_anc = def_m.forward(&build_raw_gloss_batch(&anc_refs, &train_device));
+                let diff = (z_anc * anc_tgt_t)
+                    .sum_dim(1)
+                    .mul_scalar(-1.0)
+                    .add_scalar(1.0);
+                (diff.clone().square() + diff.mul_scalar(0.5)).mean()
+            };
+
+            let loss_sig = (loss_sig_v + loss_sig_a) * 0.5;
+            let total_loss = (loss_vis_con.clone() + loss_vis_pred * cfg.lambda_pred_align)
+                + (loss_aud_con.clone() + loss_aud_pred * cfg.lambda_pred_align)
+                + loss_sig.clone() * cfg.lambda_corr_sigreg
+                + loss_anchor.clone() * cfg.lambda_anchor;
+
+            total_sum += total_loss
+                .clone()
+                .try_into_scalar::<f32>()
+                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+            vis_con_sum += loss_vis_con
+                .try_into_scalar::<f32>()
+                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+            aud_con_sum += loss_aud_con
+                .try_into_scalar::<f32>()
+                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+            anc_sum += loss_anchor
+                .try_into_scalar::<f32>()
+                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+            sig_sum += loss_sig
+                .try_into_scalar::<f32>()
+                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+            steps += 1;
+            step_counter += 1;
+
+            let mut grads = total_loss.backward();
+            let gp_vis = GradientsParams::from_module(&mut grads, &vis_m);
+            let gp_aud = GradientsParams::from_module(&mut grads, &aud_m);
+            let gp_def = GradientsParams::from_module(&mut grads, &def_m);
+            vis_m = opt_vis.step(cur_enc_lr, vis_m, gp_vis);
+            aud_m = opt_aud.step(cur_enc_lr, aud_m, gp_aud);
+            def_m = opt_def.step(cur_text_lr, def_m, gp_def);
+        }
+
+        let def_valid = def_m.clone().valid().to_device(&infer_device);
+        let anchor_cos =
+            eval_definition_anchor_cosine(&def_valid, anchor_glosses, &anchor_targets, dim, &infer_device)?;
+        let denom = steps.max(1) as f32;
+        let rep = CoAlignEpochReport {
+            epoch: epoch + 1,
+            train_loss: total_sum / denom,
+            vis_con_loss: vis_con_sum / denom,
+            aud_con_loss: aud_con_sum / denom,
+            anchor_loss: anc_sum / denom,
+            sigreg_loss: sig_sum / denom,
+            anchor_cos,
+            enc_lr: cur_enc_lr,
+            text_lr: cur_text_lr,
+            elapsed_secs: start.elapsed().as_secs_f64(),
+        };
+        on_epoch(&rep);
+        epoch_reports.push(rep);
+    }
+
+    let final_anchor_cos = epoch_reports.last().map(|r| r.anchor_cos).unwrap_or(1.0);
+    let rolled_back =
+        !final_anchor_cos.is_finite() || final_anchor_cos < (1.0 - cfg.max_anchor_drift);
+    let epochs_ran = epoch_reports.len();
+
+    if rolled_back {
+        Ok((
+            orig_def,
+            orig_vis,
+            orig_aud,
+            CoAlignReport {
+                epochs_ran,
+                final_anchor_cos,
+                rolled_back: true,
+                epoch_reports,
+            },
+        ))
+    } else {
+        Ok((
+            def_m.valid().to_device(&infer_device),
+            vis_m.valid().to_device(&infer_device),
+            aud_m.valid().to_device(&infer_device),
+            CoAlignReport {
+                epochs_ran,
+                final_anchor_cos,
+                rolled_back: false,
+                epoch_reports,
+            },
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1625,12 +2051,12 @@ mod tests {
             let train_frame = make_color_img(r, g, b, stripe);
             let val_frame = make_color_img(r.saturating_sub(8), g.saturating_sub(6), b.saturating_sub(4), stripe);
             train_vis.push(VisionTextPair {
-                chw_64: rgb_frame_to_chw_64(&train_frame),
+                chw: rgb_frame_to_chw(&train_frame),
                 raw_96: l2_normalize(&extract_vision_descriptor_96(&train_frame)),
                 text_embs: vec![class_vecs[c_idx].clone()],
             });
             val_vis.push(VisionTextPair {
-                chw_64: rgb_frame_to_chw_64(&val_frame),
+                chw: rgb_frame_to_chw(&val_frame),
                 raw_96: l2_normalize(&extract_vision_descriptor_96(&val_frame)),
                 text_embs: vec![class_vecs[c_idx].clone()],
             });
@@ -1738,5 +2164,143 @@ mod tests {
         let z_a2 = aud_reloaded.encode_waveform(&sample_wave, sr, &device).unwrap();
         assert!(cosine_similarity(&z_a1, &z_a2) > 0.9999);
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn joint_multimodal_coalignment_improves_alignment_with_anchor_guard() {
+        let device = Device::flex();
+        device.seed(314);
+        let dim = 32usize;
+
+        let make_vis_frame = |r: u8, g: u8, b: u8| -> RgbImageFrame {
+            let mut rgb = Vec::with_capacity(32 * 32 * 3);
+            for y in 0..32 {
+                for x in 0..32 {
+                    let mod_v = if (x + y) % 4 == 0 { 1.0 } else { 0.6 };
+                    rgb.push(((r as f32) * mod_v).clamp(0.0, 255.0) as u8);
+                    rgb.push(((g as f32) * mod_v).clamp(0.0, 255.0) as u8);
+                    rgb.push(((b as f32) * mod_v).clamp(0.0, 255.0) as u8);
+                }
+            }
+            RgbImageFrame::new(32, 32, rgb).unwrap()
+        };
+
+        let items = [
+            ("crimson apple fruit", (230u8, 30u8, 30u8), 220.0f32),
+            ("emerald forest tree", (30, 220, 40), 440.0),
+            ("deep ocean water", (30, 50, 235), 880.0),
+            ("golden desert sun", (235, 210, 40), 1520.0),
+        ];
+
+        let mut coco_train = Vec::new();
+        let mut esc_train = Vec::new();
+        let mut esc_cats = Vec::new();
+        let mut anchor_glosses = Vec::new();
+        let sr = 16_000u32;
+
+        for (idx, &(caption, (r, g, b), hz)) in items.iter().enumerate() {
+            let frame = make_vis_frame(r, g, b);
+            coco_train.push(CocoImageRecord {
+                image_id: (idx + 1) as u64,
+                image_path: PathBuf::from(format!("synth_{idx}.jpg")),
+                chw: rgb_frame_to_chw(&frame),
+                raw_96: l2_normalize(&extract_vision_descriptor_96(&frame)),
+                captions: vec![caption.to_string()],
+            });
+            let wave: Vec<f32> = (0..16_000)
+                .map(|i| 0.6 * (TAU * hz * (i as f32) / (sr as f32)).sin())
+                .collect();
+            esc_train.push(Esc50ClipRecord {
+                filename: format!("clip_{idx}.wav"),
+                fold: 1,
+                target: idx,
+                category: caption.to_string(),
+                audio_path: PathBuf::from(format!("clip_{idx}.wav")),
+                mel_40x64: waveform_to_log_mel_40x64(&wave, sr),
+                raw_64: vec![0.0; PERCEPTUAL_AUDIO_FEAT_DIM],
+            });
+            esc_cats.push(caption.to_string());
+            anchor_glosses.push(caption.to_string());
+        }
+        anchor_glosses.push("small wooden mountain cabin".to_string());
+        anchor_glosses.push("quiet silver river stone".to_string());
+
+        let def_init = DefinitionProjector::new(dim, &device);
+        let vis_init = NeuralVisionEncoder::new(dim, &device);
+        let aud_init = NeuralAudioEncoder::new(dim, &device);
+
+        // 1. Normal co-alignment reduces loss and preserves anchors cleanly.
+        let cfg = CoAlignConfig {
+            epochs: 4,
+            batch_size: 4,
+            enc_lr: 3e-3,
+            text_lr: 1.5e-4,
+            lambda_anchor: 2.0,
+            max_anchor_drift: 0.15,
+            ..CoAlignConfig::default()
+        };
+        let (co_def, co_vis, co_aud, rep) = coalign_multimodal_encoders(
+            def_init.clone(),
+            vis_init.clone(),
+            aud_init.clone(),
+            &coco_train,
+            &esc_train,
+            &esc_cats,
+            &anchor_glosses,
+            &cfg,
+            &device,
+            |_| {},
+        )
+        .expect("co-alignment succeeds");
+
+        assert!(!rep.rolled_back, "expected co-alignment not to roll back: {rep:?}");
+        assert!(rep.final_anchor_cos.is_finite() && rep.final_anchor_cos >= 0.85);
+        let first_l = rep.epoch_reports.first().unwrap().train_loss;
+        let last_l = rep.epoch_reports.last().unwrap().train_loss;
+        assert!(
+            last_l < first_l,
+            "expected co-alignment loss to drop: first={first_l}, last={last_l}"
+        );
+        let v_emb = co_vis.encode_rgb_frame(&make_vis_frame(230, 30, 30), &device).unwrap();
+        let a_emb = co_aud.encode_mel_batch(&esc_train[0].mel_40x64, 1, &device).unwrap();
+        let g_emb = encode_gloss_matrix_valid(&co_def, &anchor_glosses[..1], dim, &device).unwrap();
+        assert!(v_emb.iter().all(|v| v.is_finite()));
+        assert!(a_emb.iter().all(|v| v.is_finite()));
+        assert!(g_emb[0].iter().all(|v| v.is_finite()));
+
+        // 2. Impossible max_anchor_drift = -0.1 triggers atomic rollback to original weights.
+        let strict_cfg = CoAlignConfig {
+            epochs: 2,
+            batch_size: 4,
+            enc_lr: 2e-3,
+            text_lr: 8e-4,
+            lambda_anchor: 0.0,
+            max_anchor_drift: -0.05,
+            ..CoAlignConfig::default()
+        };
+        let (rb_def, rb_vis, rb_aud, rb_rep) = coalign_multimodal_encoders(
+            def_init.clone(),
+            vis_init.clone(),
+            aud_init.clone(),
+            &coco_train,
+            &esc_train,
+            &esc_cats,
+            &anchor_glosses,
+            &strict_cfg,
+            &device,
+            |_| {},
+        )
+        .expect("anchor-guarded rollback succeeds cleanly");
+        assert!(rb_rep.rolled_back, "expected impossible anchor drift to roll back");
+
+        let v0 = vis_init.encode_rgb_frame(&make_vis_frame(230, 30, 30), &device).unwrap();
+        let v1 = rb_vis.encode_rgb_frame(&make_vis_frame(230, 30, 30), &device).unwrap();
+        assert!(cosine_similarity(&v0, &v1) > 0.99999);
+        let a0 = aud_init.encode_mel_batch(&esc_train[0].mel_40x64, 1, &device).unwrap();
+        let a1 = rb_aud.encode_mel_batch(&esc_train[0].mel_40x64, 1, &device).unwrap();
+        assert!(cosine_similarity(&a0, &a1) > 0.99999);
+        let d0 = encode_gloss_matrix_valid(&def_init, &anchor_glosses[..1], dim, &device).unwrap();
+        let d1 = encode_gloss_matrix_valid(&rb_def, &anchor_glosses[..1], dim, &device).unwrap();
+        assert!(cosine_similarity(&d0[0], &d1[0]) > 0.99999);
     }
 }
