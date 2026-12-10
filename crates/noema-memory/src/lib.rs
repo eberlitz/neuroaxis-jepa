@@ -717,6 +717,8 @@ pub struct AssociativeMemory {
     last_observed_epoch: u64,
     last_observed_unix_secs: u64,
     change_tracker: MemoryChangeTracker,
+    dirty_vram_modality_prototypes: HashSet<(ConceptId, ModalityId)>,
+    dirty_vram_modality_removals: HashSet<ModalityId>,
 }
 
 impl AssociativeMemory {
@@ -754,6 +756,8 @@ impl AssociativeMemory {
             last_observed_epoch: 0,
             last_observed_unix_secs: 0,
             change_tracker: MemoryChangeTracker::default(),
+            dirty_vram_modality_prototypes: HashSet::new(),
+            dirty_vram_modality_removals: HashSet::new(),
         }
     }
 
@@ -1101,6 +1105,8 @@ impl AssociativeMemory {
                 .insert((id, ModalityId::vision()), norm_vis);
             self.change_tracker
                 .dirty_modality_prototypes
+                .insert((id, ModalityId::vision()));
+            self.dirty_vram_modality_prototypes
                 .insert((id, ModalityId::vision()));
         }
 
@@ -1470,7 +1476,10 @@ impl AssociativeMemory {
         self.modality_prototypes.insert((cid, modality.clone()), norm);
         self.change_tracker
             .dirty_modality_prototypes
-            .insert((cid, modality));
+            .insert((cid, modality.clone()));
+        if modality != ModalityId::text() {
+            self.dirty_vram_modality_prototypes.insert((cid, modality));
+        }
         Ok(())
     }
 
@@ -1492,20 +1501,60 @@ impl AssociativeMemory {
         Ok(())
     }
 
-    /// Returns all canonical `(ConceptId, prototype)` entries stored for `modality`.
+    /// Returns all canonical `(ConceptId, prototype)` entries stored for `modality`
+    /// (including legacy `visual_prototypes` when `modality == ModalityId::vision()`).
     pub fn modality_prototypes_for(&self, modality: &ModalityId) -> Vec<(ConceptId, Vec<f32>)> {
-        let mut out: Vec<(ConceptId, Vec<f32>)> = self
-            .modality_prototypes
-            .iter()
-            .filter_map(|((cid, mod_id), proto)| {
-                let canon = self.canonical_id(*cid);
-                (mod_id == modality && self.concepts.contains_key(&canon))
-                    .then(|| (canon, proto.clone()))
-            })
-            .collect();
+        let mut by_id: HashMap<ConceptId, Vec<f32>> = HashMap::new();
+        for ((cid, mod_id), proto) in &self.modality_prototypes {
+            let canon = self.canonical_id(*cid);
+            if mod_id == modality && self.concepts.contains_key(&canon) {
+                by_id.entry(canon).or_insert_with(|| proto.clone());
+            }
+        }
+        if *modality == ModalityId::vision() {
+            for (&cid, proto) in &self.visual_prototypes {
+                let canon = self.canonical_id(cid);
+                if self.concepts.contains_key(&canon) {
+                    by_id.entry(canon).or_insert_with(|| proto.clone());
+                }
+            }
+        }
+        let mut out: Vec<(ConceptId, Vec<f32>)> = by_id.into_iter().collect();
         out.sort_by_key(|(cid, _)| *cid);
-        out.dedup_by_key(|(cid, _)| *cid);
         out
+    }
+
+    /// Returns a sorted, deduplicated list of all non-text modalities that have stored prototypes.
+    pub fn active_non_text_modalities(&self) -> Vec<ModalityId> {
+        let mut mods: HashSet<ModalityId> = HashSet::new();
+        for (cid, mod_id) in self.modality_prototypes.keys() {
+            let canon = self.canonical_id(*cid);
+            if *mod_id != ModalityId::text() && self.concepts.contains_key(&canon) {
+                mods.insert(mod_id.clone());
+            }
+        }
+        if self
+            .visual_prototypes
+            .keys()
+            .any(|cid| self.concepts.contains_key(&self.canonical_id(*cid)))
+        {
+            mods.insert(ModalityId::vision());
+        }
+        let mut out: Vec<ModalityId> = mods.into_iter().collect();
+        out.sort();
+        out
+    }
+
+    /// Drains pending `(ConceptId, ModalityId)` prototype upserts and full-modality rebuild triggers
+    /// for incremental [`VramMemoryIndex`](../noema_workspace/struct.VramMemoryIndex.html) sync
+    /// without clearing WAL delta change tracking.
+    pub fn take_dirty_vram_modality_updates(&mut self) -> (Vec<(ConceptId, ModalityId)>, Vec<ModalityId>) {
+        let updates: Vec<(ConceptId, ModalityId)> =
+            self.dirty_vram_modality_prototypes.drain().collect();
+        let mut rebuilds: Vec<ModalityId> = self.dirty_vram_modality_removals.drain().collect();
+        rebuilds.sort();
+        rebuilds.dedup();
+        (updates, rebuilds)
     }
 
     /// Returns the perceptual prototype embedding stored for `(id, modality)` if present.
@@ -1567,6 +1616,27 @@ impl AssociativeMemory {
         active_neighbors: &[(ConceptId, f32)],
         epoch: u64,
     ) -> Result<(ConceptId, f32, bool), MemoryError> {
+        self.match_or_induce_perceptual_concept_with_hint(
+            modality,
+            embedding,
+            match_threshold,
+            active_neighbors,
+            epoch,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::match_or_induce_perceptual_concept`] accepting an optional GPU-precomputed
+    /// top match `Some(hit)` (or `Some(None)` when VRAM already confirmed no prototype met threshold).
+    pub fn match_or_induce_perceptual_concept_with_hint(
+        &mut self,
+        modality: ModalityId,
+        embedding: &[f32],
+        match_threshold: f32,
+        active_neighbors: &[(ConceptId, f32)],
+        epoch: u64,
+        precomputed_best: Option<Option<(ConceptId, f32)>>,
+    ) -> Result<(ConceptId, f32, bool), MemoryError> {
         if embedding.len() != self.dim {
             return Err(MemoryError::DimensionMismatch {
                 expected: self.dim,
@@ -1581,8 +1651,19 @@ impl AssociativeMemory {
             });
         }
 
-        let hits = self.match_modality_prototype(&modality, &norm, match_threshold);
-        if let Some(&(best_cid, best_sim)) = hits.first() {
+        let best_hit = match precomputed_best {
+            Some(Some((raw_cid, sim))) => {
+                let canon = self.canonical_id(raw_cid);
+                (sim >= match_threshold && self.concepts.contains_key(&canon))
+                    .then_some((canon, sim))
+            }
+            Some(None) => None,
+            None => self
+                .match_modality_prototype(&modality, &norm, match_threshold)
+                .first()
+                .copied(),
+        };
+        if let Some((best_cid, best_sim)) = best_hit {
             if self
                 .concepts
                 .get(&best_cid)
@@ -2935,11 +3016,15 @@ impl AssociativeMemory {
                 self.change_tracker
                     .dirty_modality_prototypes
                     .insert((absorbed, m.clone()));
+                if *m != ModalityId::text() {
+                    self.dirty_vram_modality_removals.insert(m.clone());
+                }
             }
             if let Some(vis) = self.visual_prototypes.remove(&absorbed) {
                 self.change_tracker
                     .dirty_modality_prototypes
                     .insert((absorbed, ModalityId::vision()));
+                self.dirty_vram_modality_removals.insert(ModalityId::vision());
                 if !abs_mods.iter().any(|(m, _)| *m == ModalityId::vision()) {
                     let existing = self.visual_prototypes.get(&keep).cloned();
                     let next_vis = match existing {
@@ -2952,6 +3037,7 @@ impl AssociativeMemory {
                     self.change_tracker
                         .dirty_modality_prototypes
                         .insert((keep, ModalityId::vision()));
+                    self.dirty_vram_modality_removals.insert(ModalityId::vision());
                 }
             }
             for (m, proto) in abs_mods {
@@ -2962,6 +3048,9 @@ impl AssociativeMemory {
                 };
                 if m == ModalityId::vision() {
                     self.visual_prototypes.insert(keep, next_p.clone());
+                }
+                if m != ModalityId::text() {
+                    self.dirty_vram_modality_removals.insert(m.clone());
                 }
                 self.modality_prototypes.insert((keep, m.clone()), next_p);
                 self.change_tracker
@@ -5019,6 +5108,8 @@ impl AssociativeMemory {
             last_observed_epoch: 0,
             last_observed_unix_secs,
             change_tracker: MemoryChangeTracker::default(),
+            dirty_vram_modality_prototypes: HashSet::new(),
+            dirty_vram_modality_removals: HashSet::new(),
         };
         mem.rebuild_relations_index();
         mem.change_tracker.relations_cursor = relations_len;
@@ -5068,6 +5159,7 @@ impl AssociativeMemory {
             self.change_tracker
                 .dirty_modality_prototypes
                 .insert((cid, ModalityId::vision()));
+            self.dirty_vram_modality_removals.insert(ModalityId::vision());
         }
         let mod_keys: Vec<ModalityId> = self
             .modality_prototypes
@@ -5077,6 +5169,9 @@ impl AssociativeMemory {
             .collect();
         for m in mod_keys {
             self.modality_prototypes.remove(&(cid, m.clone()));
+            if m != ModalityId::text() {
+                self.dirty_vram_modality_removals.insert(m.clone());
+            }
             self.change_tracker.dirty_modality_prototypes.insert((cid, m));
         }
 
@@ -5485,12 +5580,19 @@ impl AssociativeMemory {
                         self.visual_prototypes.insert(*cid, p.clone());
                     }
                     self.modality_prototypes.insert((*cid, mod_id.clone()), p.clone());
+                    if *mod_id != ModalityId::text() {
+                        self.dirty_vram_modality_prototypes
+                            .insert((*cid, mod_id.clone()));
+                    }
                 }
                 None => {
                     if *mod_id == ModalityId::vision() {
                         self.visual_prototypes.remove(cid);
                     }
                     self.modality_prototypes.remove(&(*cid, mod_id.clone()));
+                    if *mod_id != ModalityId::text() {
+                        self.dirty_vram_modality_removals.insert(mod_id.clone());
+                    }
                 }
             }
         }
@@ -7387,5 +7489,84 @@ mod tests {
         assert!(!pairs.is_empty());
         assert!(pairs.iter().all(|&(i, j, dt)| i < j && dt > 0.0));
         assert!(pairs.iter().any(|&(i, j, dt)| i == 0 && j == 2 && (dt - 180.0).abs() < 1e-3));
+    }
+
+    #[test]
+    fn dirty_vram_modality_tracking_records_inserts_unification_and_quarantine_expiry() {
+        let dim = 32;
+        let mut mem = seed_english_lexicon(dim);
+        let en = LanguageTag::en();
+        let beach = mem.lookup_lexeme(&en, "beach").unwrap()[0].0;
+        let audio_mod = ModalityId::audio();
+        let vis_mod = ModalityId::vision();
+        let text_mod = ModalityId::text();
+
+        // Drain seed baseline.
+        let _ = mem.take_dirty_vram_modality_updates();
+
+        // Text prototype writes are ignored by non-text VRAM dirty tracking.
+        let v_txt = deterministic_unit_vec(11, dim);
+        mem.set_modality_prototype(beach, text_mod, v_txt).unwrap();
+        let (up0, rem0) = mem.take_dirty_vram_modality_updates();
+        assert!(up0.is_empty() && rem0.is_empty());
+
+        // Non-text perceptual prototype & match_or_induce_perceptual_concept_with_hint work cleanly.
+        let v_aud = deterministic_unit_vec(22, dim);
+        let (cid_aud, _, induced_aud) = mem
+            .match_or_induce_perceptual_concept_with_hint(
+                audio_mod.clone(),
+                &v_aud,
+                0.70,
+                &[],
+                1,
+                Some(None),
+            )
+            .unwrap();
+        assert!(induced_aud);
+        let (up1, rem1) = mem.take_dirty_vram_modality_updates();
+        assert!(up1.contains(&(cid_aud, audio_mod.clone())));
+        assert!(rem1.is_empty());
+
+        // Precomputed hit re-identifies identically.
+        let (hit_id, hit_sim, induced_again) = mem
+            .match_or_induce_perceptual_concept_with_hint(
+                audio_mod.clone(),
+                &v_aud,
+                0.70,
+                &[],
+                2,
+                Some(Some((cid_aud, 0.98))),
+            )
+            .unwrap();
+        assert!(!induced_again);
+        assert_eq!(hit_id, cid_aud);
+        assert!((hit_sim - 0.98).abs() < 1e-5);
+        let _ = mem.take_dirty_vram_modality_updates();
+
+        // Unification records removal rebuild trigger for the migrated modality.
+        let v_vis = deterministic_unit_vec(33, dim);
+        let (cid_vis, _, _) = mem
+            .match_or_induce_perceptual_concept(vis_mod.clone(), &v_vis, 0.60, &[], 3)
+            .unwrap();
+        let _ = mem.take_dirty_vram_modality_updates();
+        assert!(mem.record_explicit_identity(beach, cid_vis, 4));
+        let merged = mem.unify_concepts_in_sleep(&SleepConfig::default());
+        assert!(!merged.is_empty());
+        let (_up2, rem2) = mem.take_dirty_vram_modality_updates();
+        assert!(rem2.contains(&vis_mod));
+
+        // Quarantine expiry records removal rebuild trigger cleanly.
+        let q_cfg = QuarantineConfig {
+            enabled: true,
+            promote_min_sightings: 5,
+            max_unpromoted_sleep_cycles: 1,
+            max_noise_sleep_cycles: 1,
+            max_quarantined_concepts: 1024,
+        };
+        let _ = mem.take_dirty_vram_modality_updates();
+        let rep = mem.sweep_quarantine_in_sleep(&q_cfg, 50);
+        assert!(rep.expired_ids.contains(&cid_aud));
+        let (_up3, rem3) = mem.take_dirty_vram_modality_updates();
+        assert!(rem3.contains(&audio_mod));
     }
 }

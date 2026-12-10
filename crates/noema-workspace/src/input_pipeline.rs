@@ -10,6 +10,7 @@ use noema_memory::AssociativeMemory;
 
 use crate::model::WorkspaceError;
 use crate::perceptual::project_perceptual_base;
+use crate::vram_memory::VramMemoryIndex;
 
 /// Shared 4-stage front-end contract implemented independently by each sensory modality:
 /// preprocess -> encode `dim`-vector -> match/induce nameless concept -> emit [`SensoryFrame`].
@@ -317,6 +318,58 @@ pub fn process_perceptual_frame(
         active_neighbors,
         epoch,
     )?;
+
+    let modality_vec = memory
+        .concept_embedding(concept_id)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| l2_normalize(&frame.embedding));
+    let mut actions = Vec::new();
+    if was_induced {
+        actions.push(CognitiveAction::InducePerceptualConcept {
+            modality: frame.modality.clone(),
+            assigned_id: concept_id,
+        });
+    }
+
+    Ok(PerceptualFrameOutcome {
+        concept_id,
+        similarity,
+        was_induced,
+        modality_vec,
+        actions,
+    })
+}
+
+/// Resolves a perceptual [`SensoryFrame`] against the GPU per-modality prototype table in
+/// [`VramMemoryIndex`], avoiding full CPU scans over `modality_prototypes` while minting or
+/// blending canonical concepts cleanly inside [`AssociativeMemory`].
+pub fn process_perceptual_frame_with_vram(
+    memory: &mut AssociativeMemory,
+    vram_index: &mut VramMemoryIndex,
+    frame: &SensoryFrame,
+    active_neighbors: &[(ConceptId, f32)],
+    epoch: u64,
+) -> Result<PerceptualFrameOutcome, WorkspaceError> {
+    let threshold = default_match_threshold(&frame.modality);
+    vram_index.sync_modality_prototypes(memory);
+    let vram_hit = if vram_index.has_modality_table(&frame.modality) {
+        vram_index
+            .search_modality_topk(&frame.modality, &frame.embedding, 1, threshold)?
+            .into_iter()
+            .next()
+    } else {
+        None
+    };
+
+    let (concept_id, similarity, was_induced) = memory.match_or_induce_perceptual_concept_with_hint(
+        frame.modality.clone(),
+        &frame.embedding,
+        threshold,
+        active_neighbors,
+        epoch,
+        Some(vram_hit),
+    )?;
+    vram_index.sync_modality_prototypes(memory);
 
     let modality_vec = memory
         .concept_embedding(concept_id)

@@ -20,7 +20,7 @@ use crate::discourse::{
 use crate::frame_learner::SyntacticFrameLearner;
 use crate::generator::generate_conceptual_response;
 use crate::input_pipeline::{
-    InputPipeline, TimeInputPipeline, TimeObservation, process_perceptual_frame,
+    InputPipeline, TimeInputPipeline, TimeObservation, process_perceptual_frame_with_vram,
 };
 use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel};
 use crate::neurogenesis::{DynamicRimPool, DynamicSpecialistSummary, NeurogenesisConfig};
@@ -620,6 +620,19 @@ impl CognitiveEngine {
         &self.vram_index
     }
 
+    /// Queries the dedicated GPU per-modality prototype table for `modality` without
+    /// interference from taxonomic text embeddings, resolving canonical `ConceptId`s.
+    pub fn search_modality_vram(
+        &self,
+        modality: &ModalityId,
+        query_vec: &[f32],
+        top_k: usize,
+        min_sim: f32,
+    ) -> Result<Vec<(ConceptId, f32)>, WorkspaceError> {
+        self.vram_index
+            .search_modality_topk(modality, query_vec, top_k, min_sim)
+    }
+
     /// Total offline sleep consolidation cycles completed.
     pub fn sleep_cycles(&self) -> u64 {
         self.sleep_cycles
@@ -1090,8 +1103,9 @@ impl CognitiveEngine {
                             } else {
                                 f
                             };
-                            let out = process_perceptual_frame(
+                            let out = process_perceptual_frame_with_vram(
                                 &mut self.memory,
+                                &mut self.vram_index,
                                 frame_ref,
                                 &prior_nbrs,
                                 self.epoch,
@@ -1396,9 +1410,38 @@ impl CognitiveEngine {
         } else {
             workspace_summary.clone()
         };
-        let semantic_hits = self
+        let mut semantic_hits = self
             .vram_index
             .search_semantic_topk(&recall_query, 24, 0.15)?;
+        if !is_idle {
+            if let Some(ref perc_vec) = visual_part {
+                if perc_vec.len() == dim && l2_norm(perc_vec) > 1e-4 {
+                    let mut seen_mods: Vec<ModalityId> = Vec::new();
+                    for mod_id in &epoch_modalities {
+                        if *mod_id == ModalityId::text() || seen_mods.contains(mod_id) {
+                            continue;
+                        }
+                        seen_mods.push(mod_id.clone());
+                        if self.vram_index.has_modality_table(mod_id) {
+                            let mod_hits =
+                                self.vram_index
+                                    .search_modality_topk(mod_id, perc_vec, 8, 0.25)?;
+                            for (cid, sim) in mod_hits {
+                                if let Some(existing) =
+                                    semantic_hits.iter_mut().find(|(id, _)| *id == cid)
+                                {
+                                    existing.1 = existing.1.max(sim);
+                                } else {
+                                    semantic_hits.push((cid, sim));
+                                }
+                            }
+                        }
+                    }
+                    semantic_hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    semantic_hits.truncate(24);
+                }
+            }
+        }
         let hopfield_vec = self.vram_index.hopfield_retrieve_recency_weighted(
             &recall_query,
             4.0,
@@ -5150,5 +5193,90 @@ mod tests {
             assert!(l2_norm(&pred) > 0.99);
             assert!(disp.is_finite() && (0.0..=2.0).contains(&disp));
         }
+    }
+
+    #[test]
+    fn engine_per_modality_vram_resolves_visual_and_audio_frames_without_hub_interference() {
+        let device = Device::flex();
+        device.seed(611);
+        let config = WorkspaceConfig {
+            num_slots: 4,
+            dim: 32,
+            memory_decay: 0.05,
+        };
+        let model = WorkspaceModel::new(&config, &device);
+        let mut mem = seed_english_lexicon(config.dim);
+        let en = LanguageTag::en();
+        let beacon = mem
+            .induce_anchor_noun(
+                "beacon",
+                en.clone(),
+                &noema_core::deterministic_unit_vec(799, config.dim),
+                0,
+            )
+            .unwrap();
+
+        let v_vis = noema_core::deterministic_unit_vec(711, config.dim);
+        let v_aud = noema_core::deterministic_unit_vec(712, config.dim);
+        for i in 0..50u64 {
+            let j = noema_core::deterministic_unit_vec(9000 + i, config.dim);
+            let close = blend_unit_vecs(&[(&v_vis, 0.95), (&j, 0.05)], config.dim);
+            mem.induce_anchor_noun(&format!("hub_{i}"), en.clone(), &close, 0)
+                .unwrap();
+        }
+
+        let mut engine = CognitiveEngine::new(model, mem, config.clone(), device)
+            .with_sleep_config(SleepConfig {
+                idle_trigger_streak: 2,
+                sleep_interval_ticks: 4,
+                ..Default::default()
+            });
+
+        let tel_v = engine
+            .step(SensoryInput::PerceptualFrame(SensoryFrame {
+                modality: ModalityId::vision(),
+                embedding: v_vis.clone(),
+                raw_features: None,
+                text: None,
+                salience: 1.0,
+                source_summary: Some("vis_frame".to_string()),
+            }))
+            .expect("vision frame succeeds");
+        let cid_vis = tel_v.active_concepts[0].0;
+
+        let tel_a = engine
+            .step(SensoryInput::PerceptualFrame(SensoryFrame {
+                modality: ModalityId::audio(),
+                embedding: v_aud.clone(),
+                raw_features: None,
+                text: None,
+                salience: 1.0,
+                source_summary: Some("aud_frame".to_string()),
+            }))
+            .expect("audio frame succeeds");
+        let cid_aud = tel_a.active_concepts[0].0;
+
+        let mods = engine.vram_index().indexed_modalities();
+        assert!(mods.contains(&ModalityId::vision()));
+        assert!(mods.contains(&ModalityId::audio()));
+
+        let vis_hits = engine
+            .search_modality_vram(&ModalityId::vision(), &v_vis, 2, 0.5)
+            .expect("vis vram lookup");
+        assert_eq!(vis_hits.first().map(|h| h.0), Some(cid_vis));
+        let aud_hits = engine
+            .search_modality_vram(&ModalityId::audio(), &v_aud, 2, 0.5)
+            .expect("aud vram lookup");
+        assert_eq!(aud_hits.first().map(|h| h.0), Some(cid_aud));
+
+        // Sleep unification migrates the vision prototype onto `beacon` cleanly on GPU too.
+        assert!(engine.teach_identity(beacon, cid_vis));
+        for _ in 0..3 {
+            engine.step(SensoryInput::Idle).expect("sleep idle tick");
+        }
+        let post_unify = engine
+            .search_modality_vram(&ModalityId::vision(), &v_vis, 2, 0.5)
+            .expect("post-unify vis vram lookup");
+        assert_eq!(post_unify.first().map(|h| h.0), Some(beacon));
     }
 }

@@ -54,7 +54,8 @@ pub use hardware_bridge::{
 pub use input_pipeline::{
     AudioInputPipeline, InputPipeline, PerceptualFrameOutcome, SensorInputPipeline,
     TextInputPipeline, TimeInputPipeline, TimeObservation, VisionInputPipeline,
-    default_match_threshold, process_perceptual_frame, project_numeric_bands,
+    default_match_threshold, process_perceptual_frame, process_perceptual_frame_with_vram,
+    project_numeric_bands,
 };
 pub use model::{
     WorkspaceConfig, WorkspaceError, WorkspaceModel, WorkspaceStepOutput, quasimetric_from_coords,
