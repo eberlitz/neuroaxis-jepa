@@ -18,6 +18,16 @@ pub const NUM_FUTURE_BRANCHES: usize = 4;
 /// Compact optional action/skill conditioning width accepted by `WorkspaceModel`.
 pub const ACTION_COND_DIM: usize = 8;
 
+/// Maximum number of ordered/role-tagged sensory entities fed per epoch into `WorkspaceModel`'s
+/// slot cross-attention (`[B, M <= 8, D]`).
+pub const MAX_SENSORY_ENTITIES: usize = 8;
+
+/// Multi-scale horizon conditioning width accepted by `WorkspaceModel::dt_proj` (`HEPA`).
+pub const DT_COND_DIM: usize = 8;
+
+/// Compact asymmetric quasimetric / progression coordinate width (`Intrinsic-Energy JEPA` / `SD-JEPA`).
+pub const PROGRESS_DIM: usize = 32;
+
 /// Language-agnostic identifier for an internal semantic concept.
 ///
 /// Concepts are *not* English strings; lexical surface forms in any language
@@ -1070,6 +1080,28 @@ pub fn deterministic_unit_vec(seed: u64, dim: usize) -> Vec<f32> {
     l2_normalize(&out)
 }
 
+/// Encodes a prediction horizon `dt` (relative to 1 nominal tick) into a bounded
+/// `[DT_COND_DIM]` multi-scale log-harmonic feature vector (`HEPA`).
+///
+/// Returns exact zeros when `dt == 1.0`, `dt <= 0.0`, or non-finite so `dt_cond = None`
+/// and `dt_cond = Some(encode_dt_features(1.0))` are bit-for-bit identical.
+pub fn encode_dt_features(dt: f32) -> [f32; DT_COND_DIM] {
+    if !dt.is_finite() || dt <= 0.0 {
+        return [0.0; DT_COND_DIM];
+    }
+    let u = dt.clamp(1e-3, 1e6).ln();
+    [
+        (u / 2.5).clamp(-2.0, 2.0),
+        u.tanh(),
+        u.sin(),
+        1.0 - u.cos(),
+        (2.0 * u).sin(),
+        1.0 - (2.0 * u).cos(),
+        (4.0 * u).sin(),
+        1.0 - (4.0 * u).cos(),
+    ]
+}
+
 /// Blends weighted vectors and L2-normalizes the result.
 pub fn blend_unit_vecs(weighted: &[(&[f32], f32)], dim: usize) -> Vec<f32> {
     let mut acc = vec![0.0f32; dim];
@@ -1218,5 +1250,30 @@ mod tests {
         let dec_r: CognitiveAction =
             serde_json::from_str(&enc_r).expect("deserialize SleepRetentionCheck");
         assert_eq!(dec_r, r);
+    }
+
+    #[test]
+    fn encode_dt_features_zero_at_unit_horizon_and_bounded() {
+        assert_eq!(encode_dt_features(1.0), [0.0; DT_COND_DIM]);
+        assert_eq!(encode_dt_features(0.0), [0.0; DT_COND_DIM]);
+        assert_eq!(encode_dt_features(f32::NAN), [0.0; DT_COND_DIM]);
+
+        let horizons = [1.0f32, 2.0, 4.0, 8.0];
+        let encoded: Vec<[f32; DT_COND_DIM]> =
+            horizons.iter().map(|&dt| encode_dt_features(dt)).collect();
+        for vec in &encoded {
+            for &x in vec {
+                assert!(x.is_finite() && x.abs() <= 2.5, "out-of-bounds dt feature {x}");
+            }
+        }
+        for i in 0..encoded.len() {
+            for j in (i + 1)..encoded.len() {
+                assert_ne!(
+                    encoded[i], encoded[j],
+                    "horizons {} and {} must be distinct",
+                    horizons[i], horizons[j]
+                );
+            }
+        }
     }
 }

@@ -56,7 +56,10 @@ pub use input_pipeline::{
     TextInputPipeline, VisionInputPipeline, default_match_threshold, process_perceptual_frame,
     project_numeric_bands,
 };
-pub use model::{WorkspaceConfig, WorkspaceError, WorkspaceModel, train_jepa_steps};
+pub use model::{
+    WorkspaceConfig, WorkspaceError, WorkspaceModel, WorkspaceStepOutput, quasimetric_from_coords,
+    train_jepa_steps,
+};
 pub use neural_encoders::{
     AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES, AudioClassSample, AudioEvalReport, CoAlignConfig,
     CoAlignEpochReport, CoAlignReport, CocoImageRecord, CocoValDataset, EncoderEpochReport,

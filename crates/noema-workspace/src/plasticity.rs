@@ -897,6 +897,7 @@ impl SleepPlasticityEngine {
                 self.pending_jepa_windows.push_back((
                     WorldEpisode {
                         sensory_vecs,
+                        sensory_entities: Vec::new(),
                         memory_vecs,
                         context_targets,
                         next_active_mask,
@@ -1366,6 +1367,7 @@ impl SleepPlasticityEngine {
         let teacher = policy.clone().valid().to_device(&infer_device);
 
         // Precompute non-autodiff teacher policy probabilities & critic values on anchors.
+        let mut teacher_argmax: Vec<usize> = Vec::new();
         let (a_ws_t, a_ctx_t, a_cue_t, a_g_t, teacher_probs_t, teacher_vals_t) =
             if !anchor_refs.is_empty() {
                 let (aws, actx, acue, ag, _, _) =
@@ -1377,6 +1379,15 @@ impl SleepPlasticityEngine {
                     .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
                     .try_to_vec::<f32>()
                     .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+                for row in tp_vec.as_chunks::<NUM_POLICY_ACTIONS>().0 {
+                    let best_idx = row
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    teacher_argmax.push(best_idx);
+                }
                 let tv_vec = t_vals
                     .try_into_data()
                     .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
@@ -1412,11 +1423,11 @@ impl SleepPlasticityEngine {
             .init();
 
         let mut loss_before = 0.0f32;
-        let mut loss_after = 0.0f32;
-        let mut last_kl = 0.0f32;
+        let mut best_strict: Option<(ActiveInferencePolicy, f32, f32)> = None;
+        let mut best_kl_only: Option<(ActiveInferencePolicy, f32, f32, f32)> = None;
         let n_steps = self.config.policy_steps.max(1);
 
-        for step_idx in 0..n_steps {
+        for step_idx in 0..=n_steps {
             let (_, log_p, v_pred, _) = cand.forward_full(
                 l_ws.clone(),
                 l_ctx.clone(),
@@ -1429,7 +1440,7 @@ impl SleepPlasticityEngine {
             let live_val = (val_per_row * l_w.clone()).sum().div_scalar(weight_sum);
             let live_loss = live_ce.clone() + live_val * 0.35;
 
-            let (total_loss, kl_scalar) = if let (
+            let (total_loss, kl_scalar, kl_max_s, global_agree, min_class_agree) = if let (
                 Some(aws),
                 Some(actx),
                 Some(acue),
@@ -1450,42 +1461,127 @@ impl SleepPlasticityEngine {
                     acue.clone(),
                     ag.clone(),
                 );
+                let s_lp_vec = s_log_p
+                    .clone()
+                    .try_into_data()
+                    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+                    .try_to_vec::<f32>()
+                    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+                let mut class_hits = [0usize; NUM_POLICY_ACTIONS];
+                let mut class_totals = [0usize; NUM_POLICY_ACTIONS];
+                let mut hits = 0usize;
+                for (row, &t_idx) in s_lp_vec
+                    .as_chunks::<NUM_POLICY_ACTIONS>()
+                    .0
+                    .iter()
+                    .zip(teacher_argmax.iter())
+                {
+                    let pred_idx = row
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    if t_idx < NUM_POLICY_ACTIONS {
+                        class_totals[t_idx] += 1;
+                        if pred_idx == t_idx {
+                            class_hits[t_idx] += 1;
+                            hits += 1;
+                        }
+                    }
+                }
+                let global_agree = if teacher_argmax.is_empty() {
+                    1.0
+                } else {
+                    (hits as f32) / (teacher_argmax.len() as f32)
+                };
+                let mut min_class_agree = 1.0f32;
+                for (&hit, &total) in class_hits.iter().zip(class_totals.iter()) {
+                    if total >= 2 {
+                        let r = (hit as f32) / (total as f32);
+                        if r < min_class_agree {
+                            min_class_agree = r;
+                        }
+                    }
+                }
                 let t_log_p = tp.clone().clamp_min(1e-6).log();
-                let kl = (tp.clone() * (t_log_p - s_log_p)).sum_dim(1).mean();
+                let kl_per_row = (tp.clone() * (t_log_p - s_log_p)).sum_dim(1);
+                let kl = kl_per_row.clone().mean();
+                let kl_tail = kl_per_row.clone().clamp_min(0.0).square().mean();
+                let kl_max_val = kl_per_row
+                    .try_into_data()
+                    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+                    .try_to_vec::<f32>()
+                    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+                    .into_iter()
+                    .filter(|v| v.is_finite())
+                    .fold(0.0f32, f32::max);
                 let val_dist = (s_val - tv.clone()).square().mean();
                 let kl_s = kl
                     .clone()
                     .try_into_scalar::<f32>()
                     .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
                 (
-                    live_loss + (kl + val_dist * 0.35) * self.config.lambda_policy_distill,
+                    live_loss
+                        + (kl + kl_tail * 4.0 + val_dist * 0.35)
+                            * self.config.lambda_policy_distill,
                     kl_s,
+                    kl_max_val,
+                    global_agree,
+                    min_class_agree,
                 )
             } else {
-                (live_loss, 0.0)
+                (live_loss, 0.0, 0.0, 1.0, 1.0)
             };
 
             let live_s = live_ce
                 .try_into_scalar::<f32>()
                 .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+            if !live_s.is_finite() || !kl_scalar.is_finite() {
+                break;
+            }
             if step_idx == 0 {
                 loss_before = live_s;
             }
-            loss_after = live_s;
-            last_kl = kl_scalar;
+            if kl_scalar <= self.config.max_policy_kl && step_idx > 0 {
+                let score = live_s + kl_max_s * 2.0 + kl_scalar * 4.0;
+                if kl_scalar <= self.config.max_policy_kl * 0.65
+                    && kl_max_s <= self.config.max_policy_kl * 2.5
+                    && min_class_agree >= 0.85
+                    && global_agree >= 0.90
+                    && best_strict
+                        .as_ref()
+                        .is_none_or(|(_, _, best_score)| score <= *best_score)
+                {
+                    best_strict = Some((cand.clone(), live_s, score));
+                }
+                let update_kl_only = match best_kl_only.as_ref() {
+                    None => true,
+                    Some((_, _, best_score, best_agree)) => {
+                        min_class_agree > *best_agree + 1e-4
+                            || ((min_class_agree - *best_agree).abs() <= 1e-4
+                                && score <= *best_score)
+                    }
+                };
+                if update_kl_only {
+                    best_kl_only = Some((cand.clone(), live_s, score, min_class_agree));
+                }
+            }
 
-            let grads = total_loss.backward();
-            let grad_params = GradientsParams::from_grads(grads, &cand);
-            cand = optimizer.step(self.config.policy_lr, cand, grad_params);
+            if step_idx < n_steps {
+                let grads = total_loss.backward();
+                let grad_params = GradientsParams::from_grads(grads, &cand);
+                cand = optimizer.step(self.config.policy_lr, cand, grad_params);
+            }
         }
 
-        if loss_after.is_finite()
-            && last_kl.is_finite()
-            && last_kl <= self.config.max_policy_kl
-        {
-            *policy = cand.valid().to_device(&infer_device);
+        let chosen = best_strict
+            .map(|(c, loss, _)| (c, loss))
+            .or_else(|| best_kl_only.map(|(c, loss, _, _)| (c, loss)));
+        if let Some((good_cand, good_loss)) = chosen {
+            *policy = good_cand.valid().to_device(&infer_device);
             self.policy_updates = self.policy_updates.saturating_add(1);
-            Ok(Some((b_live, exp_count, loss_before, loss_after)))
+            Ok(Some((b_live, exp_count, loss_before, good_loss)))
         } else {
             self.policy_rollbacks = self.policy_rollbacks.saturating_add(1);
             Ok(None)
@@ -1552,6 +1648,7 @@ fn build_hebbian_anchor_episodes(
 
         episodes.push(WorldEpisode {
             sensory_vecs,
+            sensory_entities: Vec::new(),
             memory_vecs,
             context_targets,
             next_active_mask,

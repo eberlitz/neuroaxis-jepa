@@ -339,9 +339,9 @@ pub fn build_policy_training_dataset(
                 let ctx = blend_unit_vecs(&[(&emb_a, 0.65), (&emb_b, 0.35)], dim);
                 let c = PolicyCueFeatures {
                     has_text: 1.0,
-                    surprise_norm: 0.12 + 0.25 * r0,
+                    surprise_norm: 0.10 + 0.27 * r0,
                     top_active_strength: 0.68 + 0.30 * r1,
-                    top_recall_strength: 0.35 + 0.35 * r2,
+                    top_recall_strength: 0.15 + 0.55 * r2,
                     ..Default::default()
                 };
                 (ws, ctx, c, [0.02, 0.16, 0.08, 0.74], 0.90)

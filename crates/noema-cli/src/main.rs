@@ -1372,6 +1372,7 @@ fn build_visual_episodes(
 
         out.push(WorldEpisode {
             sensory_vecs,
+            sensory_entities: Vec::new(),
             memory_vecs,
             context_targets,
             next_active_mask,
@@ -1524,19 +1525,23 @@ fn run_train_jepa(args: &[String]) -> Result<(), String> {
         evaluate_world_model(&raw_ws, &ws_cfg, &val_episodes, &train_cfg, &gpu_device)
             .map_err(|e| format!("initial world-model eval failed: {e}"))?;
     println!(
-        "Epoch 00/{:02} | val=(pred={:.4}, ctx={:.4}) | sigreg={:.4} disp={:.3} ol={:.4} min_std={:.3} mean_std={:.3} slot_cos={:.3}",
+        "Epoch 00/{:02} | val=(pred={:.4}, ctx={:.4}) | sigreg={:.4} disp={:.3} ol={:.4} slot_p={:.4} mh={:.4} prog={:.4} ord={:.1}% min_std={:.3} mean_std={:.3} slot_cos={:.3}",
         epochs,
         init_vp,
         init_vc,
         init_diag.sigreg_loss,
         init_diag.branch_dispersion,
         init_diag.open_loop_loss,
+        init_diag.slot_pred_loss,
+        init_diag.multi_horizon_loss,
+        init_diag.progress_loss,
+        init_diag.progress_order_acc * 100.0,
         init_diag.min_dim_std,
         init_diag.mean_dim_std,
         init_diag.mean_inter_slot_cos
     );
 
-    println!("\n=== Training Multi-Timescale JEPA World Model (SIGReg + K-Branch + Open-Loop BPTT on GPU) ===");
+    println!("\n=== Training Multi-Timescale JEPA World Model (SIGReg + K-Branch + Open-Loop + Core v2 BPTT on GPU) ===");
     let (trained_ws, _reports) = train_jepa_bptt(
         raw_ws,
         &ws_cfg,
@@ -1546,7 +1551,7 @@ fn run_train_jepa(args: &[String]) -> Result<(), String> {
         &gpu_device,
         |rep| {
             println!(
-                "Epoch {:02}/{:02} | train={:.4} (pred={:.4}, ctx={:.4}) | val=(pred={:.4}, ctx={:.4}) | sig={:.4} disp={:.3} ol={:.4} min_std={:.3} slot_cos={:.3} | lr={:.5} | {:.2}s",
+                "Epoch {:02}/{:02} | train={:.4} (pred={:.4}, ctx={:.4}) | val=(pred={:.4}, ctx={:.4}) | sig={:.4} disp={:.3} ol={:.4} slot_p={:.4} mh={:.4} prog={:.4} ord={:.1}% min_std={:.3} slot_cos={:.3} | lr={:.5} | {:.2}s",
                 rep.epoch,
                 epochs,
                 rep.train_loss,
@@ -1557,6 +1562,10 @@ fn run_train_jepa(args: &[String]) -> Result<(), String> {
                 rep.vicreg.sigreg_loss,
                 rep.vicreg.branch_dispersion,
                 rep.vicreg.open_loop_loss,
+                rep.vicreg.slot_pred_loss,
+                rep.vicreg.multi_horizon_loss,
+                rep.vicreg.progress_loss,
+                rep.vicreg.progress_order_acc * 100.0,
                 rep.vicreg.min_dim_std,
                 rep.vicreg.mean_inter_slot_cos,
                 rep.learning_rate,

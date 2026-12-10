@@ -11,7 +11,9 @@ use burn::optim::{AdamWConfig, GradientsParams};
 use burn::prelude::*;
 use burn::store::ModuleRecord;
 use burn::tensor::{Int, TensorData, activation};
-use noema_core::{ACTION_COND_DIM, NUM_FUTURE_BRANCHES};
+use noema_core::{
+    ACTION_COND_DIM, DT_COND_DIM, MAX_SENSORY_ENTITIES, NUM_FUTURE_BRANCHES, PROGRESS_DIM,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -40,6 +42,18 @@ pub fn l2_normalize_rows(x: Tensor<2>, dim: usize) -> Tensor<2> {
     x / norm
 }
 
+/// Computes asymmetric quasimetric cost-to-go $d(u \to v) = \|\mathrm{ReLU}(f_v - f_u)\|_2$
+/// (`Intrinsic-Energy JEPA` `2602.12245`) from progression coordinates `[B, PROGRESS_DIM]`.
+pub fn quasimetric_from_coords(fu: Tensor<2>, fv: Tensor<2>) -> Tensor<1> {
+    let [b, _] = fu.dims();
+    activation::relu(fv - fu)
+        .square()
+        .sum_dim(1)
+        .add_scalar(1e-8)
+        .sqrt()
+        .reshape([b])
+}
+
 /// Configuration for the recurrent multi-slot Global Workspace.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceConfig {
@@ -58,9 +72,10 @@ impl Default for WorkspaceConfig {
     }
 }
 
-/// Outputs emitted by one batched step of [`WorkspaceModel::forward_step_batched_with_action`].
+/// Outputs emitted by one batched step of [`WorkspaceModel::forward_step_batched_entities`].
 pub struct WorkspaceStepOutput {
     pub next_slots: Tensor<3>,
+    pub pred_next_slots: Tensor<3>,
     pub pred_next: Tensor<2>,
     pub pred_raw: Tensor<2>,
     pub pred_branches: Tensor<3>,
@@ -68,20 +83,34 @@ pub struct WorkspaceStepOutput {
     pub epistemic_dispersion: Tensor<1>,
     pub context_state: Tensor<2>,
     pub context_raw: Tensor<2>,
+    pub progress_coords: Tensor<2>,
 }
 
-/// Multi-timescale gated recurrent Global Workspace paired with an action-conditioned
-/// $K$-branch JEPA latent predictor (`NUM_FUTURE_BRANCHES = 4`) and a persistent slow
-/// context readout head.
+/// Core v2 multi-timescale Global Workspace paired with ordered entity-set slot cross-attention
+/// (`GOLeWM`), residual 8-slot multi-head self-attention (`Slot-JEPA`), per-slot residual
+/// dynamics prediction, action & $\Delta t$ horizon conditioning (`HEPA`), an asymmetric
+/// quasimetric progression head (`Intrinsic-Energy JEPA` / `SD-JEPA`), $K$-branch JEPA future
+/// prediction (`NUM_FUTURE_BRANCHES = 4`), and a persistent slow context readout head.
 ///
-/// Each slot receives a learned symmetry-breaking `slot_embed` and a linearly
-/// spaced keep-gate bias from fast sensory slots (`-0.4`) to slow persistent
-/// context slots (`+2.0`), followed by `LayerNorm` so state energy stays strictly
-/// bounded across arbitrarily long `Idle` runs.
+/// Each slot receives a learned symmetry-breaking `slot_embed` and a linearly spaced
+/// keep-gate bias from fast sensory slots (`-0.4`) to slow persistent context slots (`+2.0`),
+/// followed by `LayerNorm` so state energy stays strictly bounded across arbitrarily long
+/// `Idle` runs.
 #[derive(Module, Debug)]
 pub struct WorkspaceModel {
     slot_embed: Embedding,
+    entity_pos_embed: Embedding,
+    cross_q: Linear,
+    cross_k: Linear,
+    cross_v: Linear,
+    self_q: Linear,
+    self_k: Linear,
+    self_v: Linear,
+    self_out: Linear,
+    self_norm: LayerNorm,
+    slot_pred_proj: Linear,
     action_proj: Linear,
+    dt_proj: Linear,
     gate_proj: Linear,
     cand_proj: Linear,
     slot_norm: LayerNorm,
@@ -89,22 +118,45 @@ pub struct WorkspaceModel {
     jepa_branches: Linear,
     context_hidden: Linear,
     context_out: Linear,
+    progress_head: Linear,
     num_slots: usize,
     dim: usize,
     num_branches: usize,
     action_dim: usize,
+    attn_dim: usize,
+    num_heads: usize,
+    dt_dim: usize,
+    progress_dim: usize,
 }
 
 impl WorkspaceModel {
-    /// Initializes a fresh schema-proofed workspace model on `device`.
+    /// Initializes a fresh Core v2 schema-locked workspace model on `device`.
     pub fn new(config: &WorkspaceConfig, device: &Device) -> Self {
         let num_slots = config.num_slots.max(1);
         let in_dim = config.dim * 4;
         let num_branches = NUM_FUTURE_BRANCHES.max(1);
         let action_dim = ACTION_COND_DIM.max(1);
+        let dt_dim = DT_COND_DIM.max(1);
+        let progress_dim = PROGRESS_DIM.max(1);
+        let num_heads = 4usize;
+        let attn_dim = (((config.dim / 4).clamp(16, 128) / num_heads) * num_heads).max(num_heads);
         Self {
             slot_embed: EmbeddingConfig::new(num_slots, config.dim).init(device),
+            entity_pos_embed: EmbeddingConfig::new(MAX_SENSORY_ENTITIES.max(1), config.dim)
+                .init(device),
+            cross_q: LinearConfig::new(config.dim, attn_dim).init(device),
+            cross_k: LinearConfig::new(config.dim, attn_dim).init(device),
+            cross_v: LinearConfig::new(config.dim, config.dim).init(device),
+            self_q: LinearConfig::new(config.dim, attn_dim).init(device),
+            self_k: LinearConfig::new(config.dim, attn_dim).init(device),
+            self_v: LinearConfig::new(config.dim, attn_dim).init(device),
+            self_out: LinearConfig::new(attn_dim, config.dim).init(device),
+            self_norm: LayerNormConfig::new(config.dim).init(device),
+            slot_pred_proj: LinearConfig::new(config.dim, config.dim).init(device),
             action_proj: LinearConfig::new(action_dim, config.dim)
+                .with_bias(false)
+                .init(device),
+            dt_proj: LinearConfig::new(dt_dim, config.dim)
                 .with_bias(false)
                 .init(device),
             gate_proj: LinearConfig::new(in_dim, config.dim).init(device),
@@ -114,10 +166,15 @@ impl WorkspaceModel {
             jepa_branches: LinearConfig::new(config.dim, config.dim * num_branches).init(device),
             context_hidden: LinearConfig::new(config.dim, config.dim).init(device),
             context_out: LinearConfig::new(config.dim, config.dim).init(device),
+            progress_head: LinearConfig::new(config.dim, progress_dim).init(device),
             num_slots,
             dim: config.dim,
             num_branches,
             action_dim,
+            attn_dim,
+            num_heads,
+            dt_dim,
+            progress_dim,
         }
     }
 
@@ -141,63 +198,39 @@ impl WorkspaceModel {
         self.action_dim
     }
 
-    /// Advances a batch of multi-slot Global Workspaces by one epoch with optional action
-    /// conditioning and optional per-slot `keep_bias` modulation (`[B, K, 1]`):
-    /// - `slots`: `[B, K, D]`
-    /// - `sensory`: `[B, D]`
-    /// - `memory`: `[B, D]`
-    /// - `action_cond`: `Option<[B, ACTION_COND_DIM]>`
-    /// - `slot_keep_bias_delta`: `Option<[B, K, 1]>`
-    pub fn forward_step_batched_with_action_and_slot_bias(
+    /// Multi-scale horizon conditioning input width (`DT_COND_DIM`).
+    pub fn dt_dim(&self) -> usize {
+        self.dt_dim
+    }
+
+    /// Asymmetric progression coordinate width (`PROGRESS_DIM`).
+    pub fn progress_dim(&self) -> usize {
+        self.progress_dim
+    }
+
+    /// Projects `[B, dim]` latent states into `[B, PROGRESS_DIM]` asymmetric progression coordinates.
+    pub fn progress_coords(&self, state: Tensor<2>) -> Tensor<2> {
+        self.progress_head.forward(state)
+    }
+
+    /// Computes asymmetric quasimetric cost-to-go $d(u \to v) = \|\mathrm{ReLU}(f(v) - f(u))\|_2$.
+    pub fn quasimetric_distance(&self, u: Tensor<2>, v: Tensor<2>) -> Tensor<1> {
+        quasimetric_from_coords(self.progress_coords(u), self.progress_coords(v))
+    }
+
+    fn predict_branches_from_dt_embed(
         &self,
-        slots: Tensor<3>,
-        sensory: Tensor<2>,
-        memory: Tensor<2>,
-        action_cond: Option<Tensor<2>>,
-        slot_keep_bias_delta: Option<Tensor<3>>,
-    ) -> WorkspaceStepOutput {
-        let [b, k, d] = slots.dims();
+        slots: &Tensor<3>,
+        dt_embed: Option<Tensor<2>>,
+    ) -> (Tensor<2>, Tensor<2>, Tensor<3>, Tensor<3>, Tensor<1>) {
+        let [b, _, d] = slots.dims();
         let nb = self.num_branches.max(1);
         let device = slots.device();
 
-        let mut bias_vals = Vec::with_capacity(k);
-        if k <= 1 {
-            bias_vals.push(0.0f32);
-        } else {
-            for idx in 0..k {
-                let frac = idx as f32 / ((k - 1) as f32);
-                bias_vals.push(-0.4 + 2.4 * frac);
-            }
+        let mut pooled_all = slots.clone().mean_dim(1).reshape([b, d]);
+        if let Some(dt_e) = dt_embed {
+            pooled_all = pooled_all + dt_e;
         }
-        let keep_bias = Tensor::<3>::from_data(TensorData::new(bias_vals, [1, k, 1]), &device);
-        let effective_keep_bias = match slot_keep_bias_delta {
-            Some(delta) => keep_bias + delta,
-            None => keep_bias,
-        };
-
-        let slot_ids = Tensor::<1, Int>::arange(0..(k as i64), &device).unsqueeze_dim::<2>(0);
-        let slot_emb = self.slot_embed.forward(slot_ids).repeat_dim(0, b);
-
-        let sensory_cond = match action_cond {
-            Some(act) => sensory + self.action_proj.forward(act),
-            None => sensory,
-        };
-        let sensory_rep = sensory_cond.unsqueeze_dim::<3>(1).repeat_dim(1, k);
-        let memory_rep = memory.unsqueeze_dim::<3>(1).repeat_dim(1, k);
-        let joined = Tensor::cat(vec![slots.clone(), sensory_rep, memory_rep, slot_emb], 2);
-        let joined_flat = joined.reshape([b * k, d * 4]);
-
-        let gate_logits = self.gate_proj.forward(joined_flat.clone()).reshape([b, k, d]);
-        let cand_logits = self.cand_proj.forward(joined_flat).reshape([b, k, d]);
-
-        let gate = activation::sigmoid(gate_logits + effective_keep_bias);
-        let candidate = activation::tanh(cand_logits);
-        let keep_weight = gate.clone().mul_scalar(-1.0).add_scalar(1.0);
-        let blended = (gate * slots + keep_weight * candidate).reshape([b * k, d]);
-        let next_slots = self.slot_norm.forward(blended).reshape([b, k, d]);
-
-        // K-branch JEPA latent prediction over all workspace slots (`[B, nb, D]`).
-        let pooled_all = next_slots.clone().mean_dim(1).reshape([b, d]);
         let jepa_hidden = activation::gelu(self.jepa_hidden.forward(pooled_all));
         let pred_branches_raw = self
             .jepa_branches
@@ -222,6 +255,188 @@ impl WorkspaceModel {
             Tensor::<1>::zeros([b], &device)
         };
 
+        (
+            pred_next,
+            pred_raw,
+            pred_branches,
+            pred_branches_raw,
+            epistemic_dispersion,
+        )
+    }
+
+    /// Predicts $K$-branch future latents and epistemic dispersion at an explicit horizon `dt_cond`.
+    pub fn predict_branches_at_horizon(
+        &self,
+        slots: &Tensor<3>,
+        dt_cond: Option<Tensor<2>>,
+    ) -> (Tensor<2>, Tensor<2>, Tensor<3>, Tensor<3>, Tensor<1>) {
+        let dt_embed = dt_cond.map(|dt| self.dt_proj.forward(dt));
+        self.predict_branches_from_dt_embed(slots, dt_embed)
+    }
+
+    /// Advances a batch of Core v2 multi-slot Global Workspaces with ordered/role-tagged sensory
+    /// entities `[B, M <= MAX_SENSORY_ENTITIES, D]`, optional entity presence mask `[B, M]`,
+    /// associative memory hint `[B, D]`, optional `action_cond`, optional `dt_cond`, and optional
+    /// per-slot `keep_bias` modulation (`[B, K, 1]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_step_batched_entities(
+        &self,
+        slots: Tensor<3>,
+        sensory_entities: Tensor<3>,
+        entity_mask: Option<Tensor<2>>,
+        memory: Tensor<2>,
+        action_cond: Option<Tensor<2>>,
+        dt_cond: Option<Tensor<2>>,
+        slot_keep_bias_delta: Option<Tensor<3>>,
+    ) -> WorkspaceStepOutput {
+        let [b, k, d] = slots.dims();
+        let [_, m_raw, _] = sensory_entities.dims();
+        let m = m_raw.clamp(1, MAX_SENSORY_ENTITIES);
+        let sensory_entities = if m_raw > m {
+            sensory_entities.slice([0..b, 0..m, 0..d])
+        } else {
+            sensory_entities
+        };
+        let device = slots.device();
+
+        let mut bias_vals = Vec::with_capacity(k);
+        if k <= 1 {
+            bias_vals.push(0.0f32);
+        } else {
+            for idx in 0..k {
+                let frac = idx as f32 / ((k - 1) as f32);
+                bias_vals.push(-0.4 + 2.4 * frac);
+            }
+        }
+        let keep_bias = Tensor::<3>::from_data(TensorData::new(bias_vals, [1, k, 1]), &device);
+        let effective_keep_bias = match slot_keep_bias_delta {
+            Some(delta) => keep_bias + delta,
+            None => keep_bias,
+        };
+
+        let slot_ids = Tensor::<1, Int>::arange(0..(k as i64), &device).unsqueeze_dim::<2>(0);
+        let slot_emb = self.slot_embed.forward(slot_ids).repeat_dim(0, b); // [B, K, D]
+
+        // Exact-zero entity presence gate keeps `Idle` (`[B, 1, D] == 0`) strictly bias-free.
+        let ent_sq = sensory_entities.clone().square().sum_dim(2); // [B, M, 1]
+        let mut ent_active = ent_sq.mul_scalar(1e4).clamp(0.0, 1.0);
+        if let Some(mask) = entity_mask {
+            let mask_clamped = mask
+                .slice([0..b, 0..m])
+                .unsqueeze_dim::<3>(2)
+                .clamp(0.0, 1.0);
+            ent_active = ent_active * mask_clamped;
+        }
+        let any_active = ent_active
+            .clone()
+            .max_dim(1)
+            .reshape([b, 1, 1])
+            .clamp(0.0, 1.0);
+
+        let pos_ids = Tensor::<1, Int>::arange(0..(m as i64), &device).unsqueeze_dim::<2>(0);
+        let pos_unit = l2_normalize_rows(
+            self.entity_pos_embed.forward(pos_ids).reshape([m, d]),
+            d,
+        )
+        .reshape([1, m, d])
+        .repeat_dim(0, b); // [B, M, D], unit L2 norm
+        let pos_elem = pos_unit.clone().mul_scalar((d as f32).sqrt()); // unit RMS per coordinate
+        let role_bound = sensory_entities.clone() * (pos_elem.mul_scalar(0.75).add_scalar(1.0));
+        let tagged_ent = (role_bound.clone() + pos_unit.mul_scalar(0.25)) * ent_active.clone();
+        let v_proj = activation::gelu(
+            self.cross_v
+                .forward(tagged_ent.clone().reshape([b * m, d]))
+                .reshape([b, m, d]),
+        );
+        let v_ent = (role_bound + v_proj.mul_scalar(0.6)) * ent_active.clone();
+
+        let slot_sensory_raw = if m == 1 {
+            v_ent.repeat_dim(1, k) * any_active
+        } else {
+            let q_in = (slots.clone() + slot_emb.clone()).reshape([b * k, d]);
+            let q = self.cross_q.forward(q_in).reshape([b, k, self.attn_dim]);
+            let k_ent = self
+                .cross_k
+                .forward(tagged_ent.reshape([b * m, d]))
+                .reshape([b, m, self.attn_dim]);
+            let scores = q
+                .matmul(k_ent.swap_dims(1, 2))
+                .div_scalar((self.attn_dim as f32).sqrt()); // [B, K, M]
+            let mask_bias = ent_active
+                .mul_scalar(-1.0)
+                .add_scalar(1.0)
+                .swap_dims(1, 2)
+                .mul_scalar(-1e4); // [B, 1, M]
+            let attn = activation::softmax(scores + mask_bias, 2);
+            attn.matmul(v_ent) * any_active
+        };
+
+        let slot_sensory = match action_cond {
+            Some(act) => slot_sensory_raw + self.action_proj.forward(act).unsqueeze_dim::<3>(1),
+            None => slot_sensory_raw,
+        };
+        let memory_rep = memory.unsqueeze_dim::<3>(1).repeat_dim(1, k);
+        let joined = Tensor::cat(vec![slots.clone(), slot_sensory, memory_rep, slot_emb], 2);
+        let joined_flat = joined.reshape([b * k, d * 4]);
+
+        let gate_logits = self.gate_proj.forward(joined_flat.clone()).reshape([b, k, d]);
+        let cand_logits = self.cand_proj.forward(joined_flat).reshape([b, k, d]);
+
+        let gate = activation::sigmoid(gate_logits + effective_keep_bias);
+        let candidate = activation::tanh(cand_logits);
+        let keep_weight = gate.clone().mul_scalar(-1.0).add_scalar(1.0);
+        let blended = (gate * slots + keep_weight * candidate).reshape([b * k, d]);
+        let post_gate_slots = self.slot_norm.forward(blended).reshape([b, k, d]);
+
+        // Residual K x K Multi-Head Self-Attention binding entities/roles across slots.
+        let flat_pg = post_gate_slots.clone().reshape([b * k, d]);
+        let h_cnt = self.num_heads.max(1);
+        let h_dim = (self.attn_dim / h_cnt).max(1);
+        let sq = self
+            .self_q
+            .forward(flat_pg.clone())
+            .reshape([b, k, h_cnt, h_dim])
+            .swap_dims(1, 2);
+        let sk = self
+            .self_k
+            .forward(flat_pg.clone())
+            .reshape([b, k, h_cnt, h_dim])
+            .swap_dims(1, 2);
+        let sv = self
+            .self_v
+            .forward(flat_pg)
+            .reshape([b, k, h_cnt, h_dim])
+            .swap_dims(1, 2);
+        let s_scores = sq
+            .matmul(sk.swap_dims(2, 3))
+            .div_scalar((h_dim as f32).sqrt()); // [B, H, K, K]
+        let s_attn = activation::softmax(s_scores, 3);
+        let s_ctx = s_attn
+            .matmul(sv)
+            .swap_dims(1, 2)
+            .reshape([b * k, self.attn_dim]);
+        let s_delta = self.self_out.forward(s_ctx).reshape([b, k, d]);
+        let next_slots = self
+            .self_norm
+            .forward((post_gate_slots + s_delta.mul_scalar(0.35)).reshape([b * k, d]))
+            .reshape([b, k, d]);
+
+        // Per-slot residual next-state predictor (`Slot-JEPA`).
+        let dt_embed = dt_cond.map(|dt| self.dt_proj.forward(dt));
+        let slot_pred_in = match &dt_embed {
+            Some(dt_e) => next_slots.clone() + dt_e.clone().unsqueeze_dim::<3>(1),
+            None => next_slots.clone(),
+        };
+        let slot_delta = self
+            .slot_pred_proj
+            .forward(slot_pred_in.reshape([b * k, d]))
+            .reshape([b, k, d]);
+        let pred_next_slots = next_slots.clone() + slot_delta.mul_scalar(0.5);
+
+        // K-branch JEPA latent prediction over all workspace slots (`[B, nb, D]`).
+        let (pred_next, pred_raw, pred_branches, pred_branches_raw, epistemic_dispersion) =
+            self.predict_branches_from_dt_embed(&next_slots, dt_embed);
+
         // Persistent context readout anchored in the slow half of the workspace slots.
         let slow_start = (k / 2).min(k.saturating_sub(1));
         let pooled_slow = next_slots
@@ -233,8 +448,13 @@ impl WorkspaceModel {
         let context_raw = self.context_out.forward(ctx_hidden);
         let context_state = l2_normalize_rows(context_raw.clone(), d);
 
+        // Compact asymmetric quasimetric progression coordinates (`Intrinsic-Energy JEPA` / `SD-JEPA`).
+        let pooled_norm = l2_normalize_rows(next_slots.clone().mean_dim(1).reshape([b, d]), d);
+        let progress_coords = self.progress_head.forward(pooled_norm);
+
         WorkspaceStepOutput {
             next_slots,
+            pred_next_slots,
             pred_next,
             pred_raw,
             pred_branches,
@@ -242,7 +462,64 @@ impl WorkspaceModel {
             epistemic_dispersion,
             context_state,
             context_raw,
+            progress_coords,
         }
+    }
+
+    /// Advances a batch of multi-slot Global Workspaces by one epoch with optional action
+    /// conditioning and optional per-slot `keep_bias` modulation (`[B, K, 1]`):
+    /// - `slots`: `[B, K, D]`
+    /// - `sensory`: `[B, D]`
+    /// - `memory`: `[B, D]`
+    /// - `action_cond`: `Option<[B, ACTION_COND_DIM]>`
+    /// - `slot_keep_bias_delta`: `Option<[B, K, 1]>`
+    pub fn forward_step_batched_with_action_and_slot_bias(
+        &self,
+        slots: Tensor<3>,
+        sensory: Tensor<2>,
+        memory: Tensor<2>,
+        action_cond: Option<Tensor<2>>,
+        slot_keep_bias_delta: Option<Tensor<3>>,
+    ) -> WorkspaceStepOutput {
+        self.forward_step_batched_entities(
+            slots,
+            sensory.unsqueeze_dim::<3>(1),
+            None,
+            memory,
+            action_cond,
+            None,
+            slot_keep_bias_delta,
+        )
+    }
+
+    /// Advances a single Global Workspace (`B = 1`) from ordered entity sets `[1, M, D]`,
+    /// returning `(next_slots, pred_next, context_state, epistemic_dispersion)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_step_single_entities(
+        &self,
+        slots: Tensor<2>,
+        sensory_entities: Tensor<3>,
+        entity_mask: Option<Tensor<2>>,
+        memory: Tensor<2>,
+        action_cond: Option<Tensor<2>>,
+        dt_cond: Option<Tensor<2>>,
+        slot_keep_bias_delta: Option<Tensor<3>>,
+    ) -> (Tensor<2>, Tensor<2>, Tensor<2>, Tensor<1>) {
+        let out = self.forward_step_batched_entities(
+            slots.unsqueeze_dim::<3>(0),
+            sensory_entities,
+            entity_mask,
+            memory,
+            action_cond,
+            dt_cond,
+            slot_keep_bias_delta,
+        );
+        (
+            out.next_slots.squeeze_dim::<2>(0),
+            out.pred_next,
+            out.context_state,
+            out.epistemic_dispersion,
+        )
     }
 
     /// Advances a batch of multi-slot Global Workspaces by one epoch with optional action
@@ -594,5 +871,161 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .sum();
         assert!(act_diff > 1e-3, "non-zero action must modulate predictions");
+    }
+
+    #[test]
+    fn entity_set_cross_attention_separates_swapped_roles_and_preserves_zero_invariance() {
+        let device = Device::flex();
+        device.seed(777);
+        let config = WorkspaceConfig {
+            num_slots: 8,
+            dim: 32,
+            memory_decay: 0.05,
+        };
+        let model = WorkspaceModel::new(&config, &device);
+        let slots = Tensor::<3>::zeros([1, 8, 32], &device);
+        let mem = Tensor::<2>::zeros([1, 32], &device);
+
+        // 1. M=1 matches forward_step_batched_with_action within 1e-6.
+        let sens1 = Tensor::<2>::random([1, 32], burn::tensor::Distribution::Default, &device);
+        let out_m1 = model.forward_step_batched_with_action(
+            slots.clone(),
+            sens1.clone(),
+            mem.clone(),
+            None,
+        );
+        let out_ent1 = model.forward_step_batched_entities(
+            slots.clone(),
+            sens1.unsqueeze_dim::<3>(1),
+            None,
+            mem.clone(),
+            None,
+            None,
+            None,
+        );
+        let v_m1 = out_m1
+            .pred_next
+            .try_into_data()
+            .unwrap()
+            .try_to_vec::<f32>()
+            .unwrap();
+        let v_e1 = out_ent1
+            .pred_next
+            .try_into_data()
+            .unwrap()
+            .try_to_vec::<f32>()
+            .unwrap();
+        for (a, b) in v_m1.iter().zip(v_e1.iter()) {
+            assert!((a - b).abs() < 1e-6, "M=1 mismatch: {a} vs {b}");
+        }
+
+        // 2. dt_cond = None matches zeros and encode_dt_features(1.0); dt=8.0 modulates branches.
+        let dt_zeros = Tensor::<2>::zeros([1, DT_COND_DIM], &device);
+        let dt_one = Tensor::<2>::from_data(
+            TensorData::new(noema_core::encode_dt_features(1.0).to_vec(), [1, DT_COND_DIM]),
+            &device,
+        );
+        let dt_eight = Tensor::<2>::from_data(
+            TensorData::new(noema_core::encode_dt_features(8.0).to_vec(), [1, DT_COND_DIM]),
+            &device,
+        );
+        let (_, _, b_none, _, _) = model.predict_branches_at_horizon(&out_ent1.next_slots, None);
+        let (_, _, b_zero, _, _) =
+            model.predict_branches_at_horizon(&out_ent1.next_slots, Some(dt_zeros));
+        let (_, _, b_one, _, _) =
+            model.predict_branches_at_horizon(&out_ent1.next_slots, Some(dt_one));
+        let (_, _, b_eight, _, _) =
+            model.predict_branches_at_horizon(&out_ent1.next_slots, Some(dt_eight));
+
+        let bn_v = b_none.try_into_data().unwrap().try_to_vec::<f32>().unwrap();
+        let bz_v = b_zero.try_into_data().unwrap().try_to_vec::<f32>().unwrap();
+        let bo_v = b_one.try_into_data().unwrap().try_to_vec::<f32>().unwrap();
+        let be_v = b_eight.try_into_data().unwrap().try_to_vec::<f32>().unwrap();
+        for i in 0..bn_v.len() {
+            assert!((bn_v[i] - bz_v[i]).abs() < 1e-6);
+            assert!((bn_v[i] - bo_v[i]).abs() < 1e-6);
+        }
+        let dt_diff: f32 = bn_v.iter().zip(be_v.iter()).map(|(a, b)| (a - b).abs()).sum();
+        assert!(dt_diff > 1e-3, "dt=8.0 must modulate future branches, got diff={dt_diff}");
+
+        // 3. Zero entities (Idle) match M=1 zero sensory and stay finite/bounded.
+        let z_m1 = Tensor::<2>::zeros([1, 32], &device);
+        let z_m3 = Tensor::<3>::zeros([1, 3, 32], &device);
+        let out_z1 =
+            model.forward_step_batched_with_action(slots.clone(), z_m1, mem.clone(), None);
+        let out_z3 = model.forward_step_batched_entities(
+            slots.clone(),
+            z_m3,
+            None,
+            mem.clone(),
+            None,
+            None,
+            None,
+        );
+        let s_z1 = out_z1
+            .next_slots
+            .try_into_data()
+            .unwrap()
+            .try_to_vec::<f32>()
+            .unwrap();
+        let s_z3 = out_z3
+            .next_slots
+            .try_into_data()
+            .unwrap()
+            .try_to_vec::<f32>()
+            .unwrap();
+        for (a, b) in s_z1.iter().zip(s_z3.iter()) {
+            assert!(a.is_finite() && b.is_finite() && (a - b).abs() < 1e-5);
+        }
+
+        // 4. [cat, chased, bird] vs [bird, chased, cat] produce distinct workspace slots despite identical mean.
+        let cat = deterministic_unit_vec(stable_hash(b"cat"), 32);
+        let chased = deterministic_unit_vec(stable_hash(b"chased"), 32);
+        let bird = deterministic_unit_vec(stable_hash(b"bird"), 32);
+
+        let mut seq_a = Vec::with_capacity(3 * 32);
+        seq_a.extend_from_slice(&cat);
+        seq_a.extend_from_slice(&chased);
+        seq_a.extend_from_slice(&bird);
+
+        let mut seq_b = Vec::with_capacity(3 * 32);
+        seq_b.extend_from_slice(&bird);
+        seq_b.extend_from_slice(&chased);
+        seq_b.extend_from_slice(&cat);
+
+        let t_a = Tensor::<3>::from_data(TensorData::new(seq_a, [1, 3, 32]), &device);
+        let t_b = Tensor::<3>::from_data(TensorData::new(seq_b, [1, 3, 32]), &device);
+        let out_a = model.forward_step_batched_entities(
+            slots.clone(),
+            t_a,
+            None,
+            mem.clone(),
+            None,
+            None,
+            None,
+        );
+        let out_b =
+            model.forward_step_batched_entities(slots, t_b, None, mem, None, None, None);
+
+        let sa = out_a
+            .next_slots
+            .try_into_data()
+            .unwrap()
+            .try_to_vec::<f32>()
+            .unwrap();
+        let sb = out_b
+            .next_slots
+            .try_into_data()
+            .unwrap()
+            .try_to_vec::<f32>()
+            .unwrap();
+        let l2 = noema_core::l2_distance(&sa, &sb);
+        let cos = noema_core::cosine_similarity(&sa, &sb);
+        let fast_l2 = noema_core::l2_distance(&sa[..32], &sb[..32]);
+        let fast_cos = noema_core::cosine_similarity(&sa[..32], &sb[..32]);
+        assert!(
+            l2 > 1.0 && cos < 0.998 && fast_l2 > 0.4 && fast_cos < 0.995,
+            "expected slot cross-attention to separate [cat,chased,bird] vs [bird,chased,cat]: l2={l2}, cos={cos}, fast_l2={fast_l2}, fast_cos={fast_cos}"
+        );
     }
 }

@@ -314,6 +314,7 @@ impl SleepRetentionGate {
             }
             self.jepa_episodes.push(WorldEpisode {
                 sensory_vecs,
+                sensory_entities: Vec::new(),
                 memory_vecs,
                 context_targets,
                 next_active_mask,
@@ -401,11 +402,22 @@ impl SleepRetentionGate {
             },
         ];
         self.policy_probes.clear();
-        for cues in cue_specs {
-            let act = eval_policy_single(policy, &v0, &v1, cues, dim, device)?;
+        let n_anc = self.concept_anchors.len();
+        for (idx, cues) in cue_specs.into_iter().enumerate() {
+            let ws_vec = if n_anc > 0 {
+                self.concept_anchors[(idx * 2) % n_anc].embedding.clone()
+            } else {
+                v0.clone()
+            };
+            let ctx_vec = if n_anc > 0 {
+                self.concept_anchors[(idx * 2 + 1) % n_anc].embedding.clone()
+            } else {
+                v1.clone()
+            };
+            let act = eval_policy_single(policy, &ws_vec, &ctx_vec, cues, dim, device)?;
             self.policy_probes.push(PolicyProbe {
-                ws: v0.clone(),
-                ctx: v1.clone(),
+                ws: ws_vec,
+                ctx: ctx_vec,
                 cues,
                 expected: act,
             });

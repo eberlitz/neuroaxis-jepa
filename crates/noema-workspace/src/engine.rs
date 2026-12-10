@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use burn::prelude::*;
 use burn::tensor::TensorData;
 use noema_core::{
-    CognitiveAction, ConceptId, EpochTelemetry, LanguageTag, ModalityId, PartOfSpeech,
-    PolicyActionKind, SemanticRelationKind, SensoryFrame, SensoryInput, SpecialistKind,
-    blend_unit_vecs, cosine_similarity, l2_distance, l2_norm, l2_normalize,
+    CognitiveAction, ConceptId, EpochTelemetry, LanguageTag, MAX_SENSORY_ENTITIES, ModalityId,
+    PartOfSpeech, PolicyActionKind, SemanticRelationKind, SensoryFrame, SensoryInput,
+    SpecialistKind, blend_unit_vecs, cosine_similarity, l2_distance, l2_norm, l2_normalize,
 };
 use noema_memory::{AssociativeMemory, RelationSource, SleepConfig};
 
@@ -438,6 +438,11 @@ impl CognitiveEngine {
     /// Mean Global Workspace slot summary vector from the most recent epoch (`[dim]`).
     pub fn workspace_summary(&self) -> &[f32] {
         &self.cached_workspace_summary
+    }
+
+    /// Flattened `[num_slots * dim]` Global Workspace slot states from the most recent epoch.
+    pub fn cached_slots_flat(&self) -> &[f32] {
+        &self.cached_slots_flat
     }
 
     /// Scales RIM `workspace_write` contribution into Global Workspace inputs (`0.0` = ablation).
@@ -1009,6 +1014,41 @@ impl CognitiveEngine {
             blend_unit_vecs(&vec_parts, dim)
         };
 
+        // Build ordered/role-tagged entity sequence (`1 <= M <= MAX_SENSORY_ENTITIES`) so Core v2
+        // slot cross-attention distinguishes swapped agent/patient roles even when bag mean matches.
+        let sensory_entity_vecs: Vec<Vec<f32>> = if is_idle {
+            vec![vec![0.0; dim]]
+        } else {
+            let mut entities = Vec::with_capacity(MAX_SENSORY_ENTITIES);
+            let mut seen_ids: Vec<ConceptId> = Vec::with_capacity(MAX_SENSORY_ENTITIES);
+            for &(cid, w) in &direct_active {
+                if entities.len() >= MAX_SENSORY_ENTITIES {
+                    break;
+                }
+                if seen_ids.contains(&cid) {
+                    continue;
+                }
+                if let Some(emb) = self.memory.concept_embedding(cid) {
+                    let scale = w.clamp(0.4, 1.0);
+                    let scaled: Vec<f32> = emb.iter().map(|&v| v * scale).collect();
+                    entities.push(scaled);
+                    seen_ids.push(cid);
+                }
+            }
+            if let Some(ref vis) = visual_part {
+                if vis.len() == dim
+                    && l2_norm(vis) > 1e-4
+                    && entities.len() < MAX_SENSORY_ENTITIES
+                {
+                    entities.push(l2_normalize(vis));
+                }
+            }
+            if entities.is_empty() {
+                entities.push(sensory_vec.clone());
+            }
+            entities
+        };
+
         // 2. JEPA latent prediction surprise.
         let prediction_surprise = if self.epoch > 1 && !is_idle && l2_norm(&sensory_vec) > 1e-4 {
             l2_distance(prev_pred_vec, &sensory_vec)
@@ -1334,7 +1374,9 @@ impl CognitiveEngine {
             context_persistence,
         };
 
-        let mut packed_host = Vec::with_capacity(7 * dim);
+        let m_entities = sensory_entity_vecs.len().clamp(1, MAX_SENSORY_ENTITIES);
+        let total_rows = 7 + m_entities;
+        let mut packed_host = Vec::with_capacity(total_rows * dim);
         packed_host.extend_from_slice(&sensory_vec);
         packed_host.extend_from_slice(&memory_vec);
         packed_host.extend_from_slice(&self.cached_context_state);
@@ -1342,8 +1384,15 @@ impl CognitiveEngine {
         packed_host.extend_from_slice(&visual_vec);
         packed_host.extend_from_slice(&causal_vec);
         packed_host.extend_from_slice(&surprise_vec);
+        for ent in sensory_entity_vecs.iter().take(m_entities) {
+            if ent.len() == dim {
+                packed_host.extend_from_slice(ent);
+            } else {
+                packed_host.extend(std::iter::repeat_n(0.0f32, dim));
+            }
+        }
 
-        let packed = Tensor::<2>::from_data(TensorData::new(packed_host, [7, dim]), &self.device);
+        let packed = Tensor::<2>::from_data(TensorData::new(packed_host, [total_rows, dim]), &self.device);
         let sensory_t = packed.clone().slice([0..1, 0..dim]);
         let memory_t = packed.clone().slice([1..2, 0..dim]);
         let context_t = packed.clone().slice([2..3, 0..dim]);
@@ -1351,12 +1400,13 @@ impl CognitiveEngine {
             packed.clone().slice([3..4, 0..dim]),
             packed.clone().slice([4..5, 0..dim]),
             packed.clone().slice([5..6, 0..dim]),
-            packed.slice([6..7, 0..dim]),
+            packed.clone().slice([6..7, 0..dim]),
         ];
+        let sensory_entities_t = packed.slice([7..total_rows, 0..dim]).unsqueeze_dim::<3>(0);
 
         let (next_rim_states, _workspace_write, sparse_weights) = self.rim_pool.forward_step_single(
             self.rim_states.clone(),
-            sensory_t.clone(),
+            sensory_t,
             memory_t.clone(),
             context_t,
             &sp_inputs,
@@ -1375,10 +1425,12 @@ impl CognitiveEngine {
         };
 
         let (next_slots, next_pred, next_context, epistemic_disp_t) =
-            self.model.forward_step_full_with_dispersion_and_slot_bias(
+            self.model.forward_step_single_entities(
                 self.slots.clone(),
-                sensory_t,
+                sensory_entities_t,
+                None,
                 memory_t,
+                None,
                 None,
                 slot_bias_delta,
             );
@@ -3074,7 +3126,12 @@ mod tests {
                 consolidated = true;
             }
         }
-        assert!(consolidated, "expected sleep to consolidate explicit policy feedback");
+        assert!(
+            consolidated,
+            "expected sleep to consolidate explicit policy feedback; stats={:?}, retention={:?}",
+            engine.plasticity_stats(),
+            engine.last_retention_report()
+        );
         assert_eq!(engine.plasticity_stats().policy_updates, 1);
 
         let probe_after = engine
@@ -4380,6 +4437,86 @@ mod tests {
         assert!(
             (1.0 - cos) > 1e-4,
             "expected rim_write_scale=0.0 ablation to change workspace summary, got cos={cos:.6}"
+        );
+    }
+
+    #[test]
+    fn core_v2_engine_separates_cat_chased_bird_from_bird_chased_cat_in_workspace_slots() {
+        let device = Device::flex();
+        device.seed(409);
+        let config = WorkspaceConfig::default();
+        let model = WorkspaceModel::new(&config, &device);
+        let mut mem = seed_english_lexicon(config.dim);
+        let en = LanguageTag::en();
+
+        let make_emb = |offset: usize| -> Vec<f32> {
+            let mut v = vec![0.0f32; config.dim];
+            v[offset % config.dim] = 1.0;
+            v[(offset + 1) % config.dim] = 0.5;
+            noema_core::l2_normalize(&v)
+        };
+        let cat = mem
+            .insert_concept(
+                SemanticCategory::LivingBeing,
+                PartOfSpeech::Noun,
+                None,
+                make_emb(12),
+                None,
+                0,
+            )
+            .unwrap();
+        let chased = mem
+            .insert_concept(
+                SemanticCategory::Action,
+                PartOfSpeech::Verb,
+                None,
+                make_emb(24),
+                None,
+                0,
+            )
+            .unwrap();
+        let bird = mem
+            .insert_concept(
+                SemanticCategory::LivingBeing,
+                PartOfSpeech::Noun,
+                None,
+                make_emb(36),
+                None,
+                0,
+            )
+            .unwrap();
+        for (w, cid) in [("cat", cat), ("chased", chased), ("bird", bird)] {
+            mem.bind_lexeme_hebbian(w, en.clone(), cid, 0.95);
+        }
+
+        let dim = config.dim;
+        let mut eng_a = CognitiveEngine::new(model.clone(), mem.clone(), config.clone(), device.clone());
+        let mut eng_b = CognitiveEngine::new(model, mem, config, device);
+
+        eng_a
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "cat chased bird".to_string(),
+            })
+            .expect("cat chased bird step succeeds");
+        eng_b
+            .step(SensoryInput::Utterance {
+                lang: en,
+                text: "bird chased cat".to_string(),
+            })
+            .expect("bird chased cat step succeeds");
+
+        let sa = eng_a.cached_slots_flat();
+        let sb = eng_b.cached_slots_flat();
+        assert!(!sa.is_empty() && sa.iter().all(|v| v.is_finite()));
+        assert!(!sb.is_empty() && sb.iter().all(|v| v.is_finite()));
+        let l2 = l2_distance(sa, sb);
+        let cos = cosine_similarity(sa, sb);
+        let fast_l2 = l2_distance(&sa[..dim], &sb[..dim]);
+        let fast_cos = cosine_similarity(&sa[..dim], &sb[..dim]);
+        assert!(
+            l2 > 0.5 && cos < 0.9995 && fast_l2 > 0.25 && fast_cos < 0.999,
+            "expected swapped agent/patient roles to yield distinct workspace slot states: l2={l2:.4}, cos={cos:.5}, fast_l2={fast_l2:.4}, fast_cos={fast_cos:.5}"
         );
     }
 }
