@@ -1011,13 +1011,230 @@ impl SyntacticRelationalSpecialist {
         source: RelationSource,
     ) -> Result<UtteranceAnalysis, MemoryError> {
         let dim = memory.dim();
-        let resolved = Self::resolve_tokens_bidirectional(memory, lang, text);
+        let mut resolved = Self::resolve_tokens_bidirectional(memory, lang, text);
         let n = resolved.tokens.len();
+
+        let is_def_template = {
+            let tokens = &resolved.tokens;
+            let has_neg = tokens.iter().any(|t| {
+                matches!(
+                    t.as_str(),
+                    "not" | "never" | "no" | "não" | "nao" | "nunca" | "nem"
+                )
+            });
+            if (4..=7).contains(&n) && !has_neg {
+                let first_det = (!resolved.is_unknown.first().copied().unwrap_or(true)
+                    && resolved.resolved_pos.first().copied() == Some(PartOfSpeech::Determiner))
+                    || matches!(
+                        tokens.first().map(String::as_str),
+                        Some("the" | "a" | "an" | "o" | "um" | "uma")
+                    );
+                let x_idx = usize::from(first_det);
+                let cop_idx = x_idx + 1;
+                let art_idx = x_idx + 2;
+                tokens
+                    .get(cop_idx)
+                    .is_some_and(|w| is_definitional_copula(w.as_str()))
+                    && tokens
+                        .get(art_idx)
+                        .is_some_and(|w| is_indefinite_article(w.as_str()))
+                    && {
+                        let y_idx = if art_idx + 3 < n
+                            && tokens
+                                .get(art_idx + 1)
+                                .is_some_and(|w| matches!(w.as_str(), "kind" | "type" | "tipo"))
+                            && tokens
+                                .get(art_idx + 2)
+                                .is_some_and(|w| matches!(w.as_str(), "of" | "de"))
+                        {
+                            art_idx + 3
+                        } else {
+                            art_idx + 1
+                        };
+                        y_idx + 1 == n
+                    }
+            } else {
+                false
+            }
+        };
+
+        // Pass 1c: 512d latent-proximity contextual disambiguation & non-definitional sense fission.
+        let base_ids = resolved.resolved_ids.clone();
+        let base_pos = resolved.resolved_pos.clone();
+        let base_cat = resolved.resolved_cat.clone();
+        let mut fission_actions: Vec<CognitiveAction> = Vec::new();
+
+        for i in 0..n {
+            if resolved.is_unknown.get(i).copied().unwrap_or(true) {
+                continue;
+            }
+            let cur_tok = resolved.tokens.get(i).map(String::as_str).unwrap_or("");
+            let cur_pos = base_pos.get(i).copied().unwrap_or(PartOfSpeech::Unknown);
+            let cur_cat = base_cat.get(i).copied().unwrap_or(SemanticCategory::Unknown);
+            let cur_is_cop_or_aux = (cur_pos == PartOfSpeech::Verb
+                && cur_cat == SemanticCategory::Abstract)
+                || is_copula_or_linking(cur_tok)
+                || is_definitional_copula(cur_tok)
+                || is_modal_or_aux(cur_tok);
+            if is_closed_class_pos(cur_pos) || cur_is_cop_or_aux {
+                continue;
+            }
+
+            let mut other_neighbors: Vec<(ConceptId, f32)> = Vec::new();
+            for j in 0..n {
+                if j == i || resolved.is_unknown.get(j).copied().unwrap_or(true) {
+                    continue;
+                }
+                let n_tok = resolved.tokens.get(j).map(String::as_str).unwrap_or("");
+                let n_pos = base_pos.get(j).copied().unwrap_or(PartOfSpeech::Unknown);
+                let n_cat = base_cat.get(j).copied().unwrap_or(SemanticCategory::Unknown);
+                let n_cop_or_aux = (n_pos == PartOfSpeech::Verb
+                    && n_cat == SemanticCategory::Abstract)
+                    || is_copula_or_linking(n_tok)
+                    || is_definitional_copula(n_tok)
+                    || is_modal_or_aux(n_tok);
+                if is_closed_class_pos(n_pos) || n_cop_or_aux {
+                    continue;
+                }
+                if let Some((cid_j, _)) = base_ids.get(j).copied().flatten() {
+                    if !other_neighbors.iter().any(|(c, _)| *c == cid_j) {
+                        other_neighbors.push((cid_j, 0.9));
+                    }
+                }
+            }
+
+            let mut ctx_parts: Vec<(&[f32], f32)> = Vec::new();
+            for &(cid_j, _) in &other_neighbors {
+                if let Some(emb) = memory.concept_embedding(cid_j) {
+                    ctx_parts.push((emb, 1.0));
+                }
+            }
+            if context_hint.len() == dim && l2_norm(context_hint) > 1e-4 {
+                let w_hint = if ctx_parts.is_empty() { 1.0 } else { 0.15 };
+                ctx_parts.push((context_hint, w_hint));
+            }
+            let local_ctx = if ctx_parts.is_empty() || dim == 0 {
+                vec![0.0; dim]
+            } else {
+                blend_unit_vecs(&ctx_parts, dim)
+            };
+
+            let prev_idx = i.checked_sub(1);
+            let prev_pos = prev_idx.and_then(|j| base_pos.get(j).copied());
+            let prev_cat = prev_idx.and_then(|j| base_cat.get(j).copied());
+            let prev_tok = prev_idx.and_then(|j| resolved.tokens.get(j).map(String::as_str));
+            let next_pos = (i + 1 < n).then(|| base_pos.get(i + 1).copied()).flatten();
+            let next_unk = (i + 1 < n)
+                && resolved.is_unknown.get(i + 1).copied().unwrap_or(false);
+
+            let pos_hint_i = if prev_pos == Some(PartOfSpeech::Pronoun)
+                || prev_tok.is_some_and(is_modal_or_aux)
+                || (prev_pos == Some(PartOfSpeech::Verb)
+                    && prev_cat == Some(SemanticCategory::Abstract)
+                    && !prev_tok.is_some_and(is_definitional_copula))
+            {
+                Some(PartOfSpeech::Verb)
+            } else if matches!(
+                prev_pos,
+                Some(
+                    PartOfSpeech::Determiner
+                        | PartOfSpeech::SpatialPreposition
+                        | PartOfSpeech::Preposition
+                )
+            ) && !next_unk
+                && !matches!(
+                    next_pos,
+                    Some(
+                        PartOfSpeech::Noun
+                            | PartOfSpeech::ProperNoun
+                            | PartOfSpeech::Adjective
+                    )
+                )
+            {
+                Some(PartOfSpeech::Noun)
+            } else {
+                None
+            };
+
+            let ranked = memory.resolve_lexeme_in_context(
+                lang,
+                cur_tok,
+                pos_hint_i,
+                &local_ctx,
+                &other_neighbors,
+            );
+            if let Some(&(best_cid, best_score, _)) = ranked.first() {
+                let (best_pos, best_cat) = memory
+                    .concept(best_cid)
+                    .map(|c| (c.canonical_pos, c.category))
+                    .unwrap_or((PartOfSpeech::Unknown, SemanticCategory::Unknown));
+                if let Some(slot) = resolved.resolved_ids.get_mut(i) {
+                    *slot = Some((best_cid, best_score.clamp(0.5, 1.0)));
+                }
+                if let Some(slot) = resolved.resolved_pos.get_mut(i) {
+                    *slot = best_pos;
+                }
+                if let Some(slot) = resolved.resolved_cat.get_mut(i) {
+                    *slot = best_cat;
+                }
+                memory.touch_concept_sighting(best_cid, epoch);
+            }
+
+            if !is_def_template && other_neighbors.len() >= 2 {
+                let cat_hint = if pos_hint_i == Some(PartOfSpeech::Verb) {
+                    SemanticCategory::Action
+                } else {
+                    SemanticCategory::Unknown
+                };
+                if let Some(new_cid) = memory.evaluate_sense_fission(
+                    cur_tok,
+                    lang,
+                    pos_hint_i,
+                    cat_hint,
+                    &local_ctx,
+                    &other_neighbors,
+                    epoch,
+                    true,
+                )? {
+                    let (new_pos, new_cat) = memory
+                        .concept(new_cid)
+                        .map(|c| (c.canonical_pos, c.category))
+                        .unwrap_or((pos_hint_i.unwrap_or(PartOfSpeech::Unknown), cat_hint));
+                    if let Some(slot) = resolved.resolved_ids.get_mut(i) {
+                        *slot = Some((new_cid, 0.85));
+                    }
+                    if let Some(slot) = resolved.resolved_pos.get_mut(i) {
+                        *slot = new_pos;
+                    }
+                    if let Some(slot) = resolved.resolved_cat.get_mut(i) {
+                        *slot = new_cat;
+                    }
+                    if n >= 2 {
+                        let feats = extract_frame_features(
+                            &resolved.tokens,
+                            &resolved.resolved_pos,
+                            &resolved.resolved_cat,
+                            &resolved.is_unknown,
+                            i,
+                        );
+                        memory.record_frame_context(new_cid, lang.clone(), feats, epoch);
+                    }
+                    fission_actions.push(CognitiveAction::InduceConcept {
+                        surface: cur_tok.to_string(),
+                        lang: lang.clone(),
+                        pos: new_pos,
+                        category: new_cat,
+                        assigned_id: new_cid,
+                    });
+                }
+            }
+        }
 
         let mut active_concepts: Vec<(ConceptId, f32)> = Vec::new();
         for i in 0..n {
-            if let Some((cid, conf)) = resolved.resolved_ids[i] {
-                let weight = match resolved.resolved_pos[i] {
+            if let Some((cid, conf)) = resolved.resolved_ids.get(i).copied().flatten() {
+                let pos_i = resolved.resolved_pos.get(i).copied().unwrap_or(PartOfSpeech::Unknown);
+                let weight = match pos_i {
                     PartOfSpeech::Determiner | PartOfSpeech::Conjunction => 0.25,
                     PartOfSpeech::SpatialPreposition | PartOfSpeech::Preposition => 0.55,
                     _ => conf.clamp(0.5, 1.0),
@@ -1026,7 +1243,7 @@ impl SyntacticRelationalSpecialist {
             }
         }
 
-        let mut actions: Vec<CognitiveAction> = Vec::new();
+        let mut actions: Vec<CognitiveAction> = fission_actions;
         let def_handled_pair = try_learn_definitional_relation_with_source(
             memory,
             lang,

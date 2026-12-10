@@ -1767,6 +1767,15 @@ impl InspectorApp {
                             .collect();
                         ui.small(format!("Neighbors: {}", nbrs.join(", ")));
                     }
+                    if !info.alternate_senses.is_empty() {
+                        let alts: Vec<String> = info
+                            .alternate_senses
+                            .iter()
+                            .take(5)
+                            .map(|(cid, cat, pos)| format!("{cid}[{cat}/{pos}]"))
+                            .collect();
+                        ui.small(format!("Other senses: {}", alts.join(", ")));
+                    }
                 });
             }
         });

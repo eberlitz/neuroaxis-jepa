@@ -349,6 +349,8 @@ pub struct SleepConsolidationReport {
 
 const MEMORY_SNAPSHOT_VERSION: u32 = 4;
 const MAX_SAVED_FRAMES: usize = 2048;
+/// Maximum number of distinct latent senses automatically split onto a single surface lexeme.
+pub const MAX_SENSES_PER_SURFACE: usize = 6;
 
 mod f32_le_bytes {
     use serde::{Deserializer, Serializer, de};
@@ -399,6 +401,8 @@ mod f32_le_bytes {
 }
 
 type SerializedLexiconEntry = (LanguageTag, String, Vec<(ConceptId, f32)>);
+type PendingSenseClusterMap =
+    HashMap<(LanguageTag, String), Vec<(Vec<f32>, PartOfSpeech, u32, u64)>>;
 /// Language tag and weighted structural frame feature vector captured from an utterance.
 pub type FrameSample = (LanguageTag, Vec<(String, f32)>);
 /// Labeled structural frame sample paired with its known core semantic category for contrastive replay.
@@ -512,12 +516,14 @@ pub struct AssociativeMemory {
     max_episodes: usize,
     location_anchor: Vec<f32>,
     relations: Vec<ConceptRelation>,
+    relations_by_subject: HashMap<ConceptId, Vec<usize>>,
     emergent_categories: Vec<EmergentCategory>,
     next_category_id: u32,
     saved_frames: VecDeque<SavedFrameContext>,
     dirty_embedding_rows: Vec<usize>,
     quarantine: HashMap<ConceptId, QuarantineEntry>,
     free_rows: Vec<usize>,
+    pending_sense_clusters: PendingSenseClusterMap,
     last_observed_epoch: u64,
     change_tracker: MemoryChangeTracker,
 }
@@ -546,12 +552,14 @@ impl AssociativeMemory {
             max_episodes: 1024,
             location_anchor,
             relations: Vec::new(),
+            relations_by_subject: HashMap::new(),
             emergent_categories: Vec::new(),
             next_category_id: 1,
             saved_frames: VecDeque::new(),
             dirty_embedding_rows: Vec::new(),
             quarantine: HashMap::new(),
             free_rows: Vec::new(),
+            pending_sense_clusters: HashMap::new(),
             last_observed_epoch: 0,
             change_tracker: MemoryChangeTracker::default(),
         }
@@ -958,15 +966,66 @@ impl AssociativeMemory {
         ranked
     }
 
+    fn collect_morphological_hits(
+        &self,
+        lang: &LanguageTag,
+        norm: &str,
+    ) -> Vec<(ConceptId, f32)> {
+        let mut merged: Vec<(ConceptId, f32)> = Vec::new();
+        let mut push_hit = |cid: ConceptId, conf: f32| {
+            let canon = self.canonical_id(cid);
+            if !self.concepts.contains_key(&canon) {
+                return;
+            }
+            if let Some(ex) = merged.iter_mut().find(|(id, _)| *id == canon) {
+                ex.1 = ex.1.max(conf);
+            } else {
+                merged.push((canon, conf));
+            }
+        };
+
+        if let Some(base) = self.exceptions.get(&(lang.clone(), norm.to_string())) {
+            if let Some(hits) = self.lexicon.get(&(lang.clone(), base.clone())) {
+                for &(cid, conf) in hits {
+                    push_hit(cid, conf * 0.95);
+                }
+            }
+        }
+
+        let candidates = if lang.as_str() == "en" {
+            english_lemma_candidates_with_pos(norm)
+        } else if lang.as_str() == "pt" {
+            portuguese_lemma_candidates_with_pos(norm)
+        } else {
+            Vec::new()
+        };
+
+        for (candidate, morph_hint) in candidates {
+            if candidate == norm {
+                continue;
+            }
+            if let Some(hits) = self.lexicon.get(&(lang.clone(), candidate)) {
+                for &(cid, conf) in hits {
+                    if let Some(mh) = morph_hint {
+                        if self.pos_match_bonus(cid, mh) <= 0.0 {
+                            continue;
+                        }
+                    }
+                    push_hit(cid, conf * 0.95);
+                }
+            }
+        }
+        merged
+    }
+
     /// Resolves a surface token to candidate `(ConceptId, confidence)` pairs, checking exact
-    /// lexical entries first, then registered irregular exceptions, then English lemma candidates.
+    /// lexical entries first, then registered irregular exceptions, then lemma candidates.
     pub fn resolve_lexeme(&self, lang: &LanguageTag, surface: &str) -> Vec<(ConceptId, f32)> {
         self.resolve_lexeme_with_hint(lang, surface, None)
     }
 
-    /// Resolves a surface token with an optional syntactic POS preference so ambiguous inflected
-    /// forms (e.g., `"walked"` -> motion verb `"walk"` rather than noun `"base_on_balls"`) pick
-    /// the matching grammatical sense.
+    /// Resolves a surface token with an optional syntactic POS preference, merging morphological
+    /// verb/noun candidates whenever exact surface hits miss `pos_hint` (e.g., `"eu banco"` -> `"bancar"`).
     pub fn resolve_lexeme_with_hint(
         &self,
         lang: &LanguageTag,
@@ -978,29 +1037,157 @@ impl AssociativeMemory {
             return Vec::new();
         }
         if let Some(hits) = self.lexicon.get(&(lang.clone(), norm.clone())) {
-            return self.rank_hits_by_pos(hits, pos_hint);
-        }
-        if let Some(base) = self.exceptions.get(&(lang.clone(), norm.clone())) {
-            if let Some(hits) = self.lexicon.get(&(lang.clone(), base.clone())) {
+            let needs_morph_union = pos_hint.is_some_and(|hint| {
+                !hits
+                    .iter()
+                    .any(|&(cid, _)| self.pos_match_bonus(cid, hint) > 0.0)
+            });
+            if !needs_morph_union {
                 return self.rank_hits_by_pos(hits, pos_hint);
             }
+            let mut combined = hits.to_vec();
+            for (cid, conf) in self.collect_morphological_hits(lang, &norm) {
+                if let Some(ex) = combined
+                    .iter_mut()
+                    .find(|(id, _)| self.canonical_id(*id) == cid)
+                {
+                    ex.1 = ex.1.max(conf);
+                } else {
+                    combined.push((cid, conf));
+                }
+            }
+            return self.rank_hits_by_pos(&combined, pos_hint);
         }
-        if lang.as_str() == "en" {
-            for (candidate, morph_hint) in english_lemma_candidates_with_pos(&norm) {
-                if let Some(hits) = self.lexicon.get(&(lang.clone(), candidate)) {
-                    let effective_hint = morph_hint.or(pos_hint);
-                    return self.rank_hits_by_pos(hits, effective_hint);
+
+        let morph_hits = self.collect_morphological_hits(lang, &norm);
+        if !morph_hits.is_empty() {
+            let mut effective_hint = pos_hint;
+            if effective_hint.is_none() {
+                let candidates = if lang.as_str() == "en" {
+                    english_lemma_candidates_with_pos(&norm)
+                } else if lang.as_str() == "pt" {
+                    portuguese_lemma_candidates_with_pos(&norm)
+                } else {
+                    Vec::new()
+                };
+                for (cand, mh) in candidates {
+                    if cand != norm
+                        && mh.is_some()
+                        && self.lexicon.contains_key(&(lang.clone(), cand))
+                    {
+                        effective_hint = mh;
+                        break;
+                    }
                 }
             }
-        } else if lang.as_str() == "pt" {
-            for (candidate, morph_hint) in portuguese_lemma_candidates_with_pos(&norm) {
-                if let Some(hits) = self.lexicon.get(&(lang.clone(), candidate)) {
-                    let effective_hint = morph_hint.or(pos_hint);
-                    return self.rank_hits_by_pos(hits, effective_hint);
-                }
-            }
+            return self.rank_hits_by_pos(&morph_hits, effective_hint);
         }
         Vec::new()
+    }
+
+    /// Resolves `surface` in `lang` across **both** exact lexical senses and POS-valid
+    /// morphological lemmas, ranked by lexical confidence, `pos_hint`, and `512d` latent proximity
+    /// (`0.65 * emb_sim + 0.35 * neighbor_synapse_sim`). Returns `(cid, combined_score, latent_sim)`.
+    pub fn resolve_lexeme_in_context(
+        &self,
+        lang: &LanguageTag,
+        surface: &str,
+        pos_hint: Option<PartOfSpeech>,
+        context_vec: &[f32],
+        active_neighbors: &[(ConceptId, f32)],
+    ) -> Vec<(ConceptId, f32, f32)> {
+        let norm = normalize_token(surface);
+        if norm.is_empty() {
+            return Vec::new();
+        }
+        let mut pool: Vec<(ConceptId, f32)> = Vec::new();
+        if let Some(hits) = self.lexicon.get(&(lang.clone(), norm.clone())) {
+            for &(cid, conf) in hits {
+                let canon = self.canonical_id(cid);
+                if !self.concepts.contains_key(&canon) {
+                    continue;
+                }
+                if let Some(ex) = pool.iter_mut().find(|(id, _)| *id == canon) {
+                    ex.1 = ex.1.max(conf);
+                } else {
+                    pool.push((canon, conf));
+                }
+            }
+        }
+        for (cid, conf) in self.collect_morphological_hits(lang, &norm) {
+            if let Some(ex) = pool.iter_mut().find(|(id, _)| *id == cid) {
+                ex.1 = ex.1.max(conf);
+            } else {
+                pool.push((cid, conf));
+            }
+        }
+        if pool.is_empty() {
+            return Vec::new();
+        }
+
+        let has_ctx =
+            self.dim > 0 && context_vec.len() == self.dim && l2_norm(context_vec) > 1e-4;
+        let norm_ctx = has_ctx.then(|| l2_normalize(context_vec));
+
+        let mut scored: Vec<(ConceptId, f32, f32, f32)> = pool
+            .into_iter()
+            .map(|(cid, conf)| {
+                let emb_sim = norm_ctx
+                    .as_ref()
+                    .and_then(|nc| self.concept_embedding(cid).map(|e| cosine_similarity(nc, e)))
+                    .unwrap_or(0.0);
+                let nbr_sim = active_neighbors
+                    .iter()
+                    .filter(|&&(nid, _)| self.canonical_id(nid) != cid)
+                    .map(|&(nid, act)| {
+                        (self.synapse_weight(cid, nid) * act.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+                    })
+                    .fold(0.0f32, f32::max);
+                let latent_sim = if has_ctx {
+                    (0.65 * emb_sim + 0.35 * nbr_sim).clamp(-1.0, 1.0)
+                } else {
+                    nbr_sim
+                };
+                let pos_bonus = pos_hint.map(|h| self.pos_match_bonus(cid, h)).unwrap_or(0.0);
+                let combined = conf + pos_bonus + 0.75 * latent_sim;
+                (cid, combined, latent_sim, conf)
+            })
+            .collect();
+
+        scored.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| b.2.total_cmp(&a.2))
+                .then_with(|| b.3.total_cmp(&a.3))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        scored
+            .into_iter()
+            .map(|(cid, combined, lsim, _)| (cid, combined, lsim))
+            .collect()
+    }
+
+    /// Returns all distinct canonical [`ConceptId`] senses bound to `surface` in `lang`
+    /// (exact entries plus POS-compatible morphological lemma hits).
+    pub fn all_senses_for(&self, lang: &LanguageTag, surface: &str) -> Vec<ConceptId> {
+        let norm = normalize_token(surface);
+        if norm.is_empty() {
+            return Vec::new();
+        }
+        let mut senses: Vec<ConceptId> = Vec::new();
+        if let Some(hits) = self.lexicon.get(&(lang.clone(), norm.clone())) {
+            for &(cid, _) in hits {
+                let canon = self.canonical_id(cid);
+                if self.concepts.contains_key(&canon) && !senses.contains(&canon) {
+                    senses.push(canon);
+                }
+            }
+        }
+        for (cid, _) in self.collect_morphological_hits(lang, &norm) {
+            if !senses.contains(&cid) {
+                senses.push(cid);
+            }
+        }
+        senses
     }
 
     /// Collects up to `limit` known surface lemmas bound in `lang` whose canonical concept
@@ -1884,6 +2071,65 @@ impl AssociativeMemory {
 
         let homeostasis = self.apply_homeostasis(&cfg.homeostasis, false);
         let _ = self.prune_relations_in_sleep(effective_epoch);
+        self.pending_sense_clusters.retain(|_, clusters| {
+            clusters.retain(|(_, _, _, last_ep)| effective_epoch.saturating_sub(*last_ep) <= 500);
+            !clusters.is_empty()
+        });
+        if self.dim > 0 {
+            let prov_cids: Vec<ConceptId> = self
+                .concepts
+                .iter()
+                .filter_map(|(&cid, node)| {
+                    (node.provisional && !self.is_grounded_lexicon_concept(cid)).then_some(cid)
+                })
+                .collect();
+            for cid in prov_cids {
+                let Some(&row) = self.concept_to_row.get(&cid) else {
+                    continue;
+                };
+                let Some(adj) = self.synapses.get(row) else {
+                    continue;
+                };
+                if adj.len() < 2 {
+                    continue;
+                }
+                let mut sorted_nbrs: Vec<(ConceptId, f32)> = adj
+                    .iter()
+                    .copied()
+                    .filter(|&(nid, w)| {
+                        nid != cid
+                            && w > 0.0
+                            && self
+                                .concepts
+                                .get(&self.canonical_id(nid))
+                                .is_some_and(|n| !n.provisional && !n.nameless)
+                    })
+                    .collect();
+                if sorted_nbrs.len() < 2 {
+                    continue;
+                }
+                sorted_nbrs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                sorted_nbrs.truncate(6);
+                let nbr_vecs: Vec<(Vec<f32>, f32)> = sorted_nbrs
+                    .into_iter()
+                    .filter_map(|(nid, w)| self.concept_embedding(nid).map(|e| (e.to_vec(), w)))
+                    .collect();
+                if nbr_vecs.len() < 2 {
+                    continue;
+                }
+                let parts: Vec<(&[f32], f32)> =
+                    nbr_vecs.iter().map(|(v, w)| (v.as_slice(), *w)).collect();
+                let centroid = blend_unit_vecs(&parts, self.dim);
+                if l2_norm(&centroid) > 1e-4 {
+                    if let Some(cur) = self.concept_embedding(cid).map(ToOwned::to_owned) {
+                        let next_emb =
+                            blend_unit_vecs(&[(&cur, 0.92), (&centroid, 0.08)], self.dim);
+                        self.set_concept_embedding(cid, next_emb);
+                    }
+                }
+            }
+        }
+        self.reconcile_converged_senses_in_sleep(effective_epoch);
         let materialized_categories = self.discover_emergent_categories(cfg, sleep_cycle);
         let unified_concepts = self.unify_concepts_in_sleep(cfg);
         let quarantine = self.sweep_quarantine_in_sleep(&cfg.quarantine, effective_epoch);
@@ -1894,6 +2140,58 @@ impl AssociativeMemory {
             materialized_categories,
             unified_concepts,
             quarantine,
+        }
+    }
+
+    fn reconcile_converged_senses_in_sleep(&mut self, epoch: u64) {
+        if self.dim == 0 {
+            return;
+        }
+        let mut pairs_to_merge: Vec<(ConceptId, ConceptId)> = Vec::new();
+        for hits in self.lexicon.values() {
+            if hits.len() < 2 {
+                continue;
+            }
+            let mut distinct: Vec<ConceptId> = Vec::with_capacity(hits.len());
+            for &(cid, _) in hits {
+                let canon = self.canonical_id(cid);
+                if self.concepts.contains_key(&canon) && !distinct.contains(&canon) {
+                    distinct.push(canon);
+                }
+            }
+            if distinct.len() < 2 {
+                continue;
+            }
+            for i in 0..distinct.len() {
+                for j in (i + 1)..distinct.len() {
+                    let a = distinct[i];
+                    let b = distinct[j];
+                    let (Some(na), Some(nb)) = (self.concepts.get(&a), self.concepts.get(&b)) else {
+                        continue;
+                    };
+                    let a_grounded = self.is_grounded_lexicon_concept(a);
+                    let b_grounded = self.is_grounded_lexicon_concept(b);
+                    if !((na.provisional || !a_grounded) || (nb.provisional || !b_grounded)) {
+                        continue;
+                    }
+                    let pos_compat = na.canonical_pos == nb.canonical_pos
+                        || na.canonical_pos == PartOfSpeech::Unknown
+                        || nb.canonical_pos == PartOfSpeech::Unknown;
+                    if !pos_compat {
+                        continue;
+                    }
+                    if let (Some(ea), Some(eb)) =
+                        (self.concept_embedding(a), self.concept_embedding(b))
+                    {
+                        if cosine_similarity(ea, eb) >= 0.72 {
+                            pairs_to_merge.push((a, b));
+                        }
+                    }
+                }
+            }
+        }
+        for (a, b) in pairs_to_merge {
+            self.record_explicit_identity(a, b, epoch);
         }
     }
 
@@ -2288,6 +2586,9 @@ impl AssociativeMemory {
             unified.push((keep, absorbed, keep_label, modalities_merged, ev.strength));
         }
 
+        if !unified.is_empty() {
+            self.rebuild_relations_index();
+        }
         unified
     }
 
@@ -2309,6 +2610,8 @@ impl AssociativeMemory {
             let mut newly_added: Vec<ConceptId> = Vec::new();
             for rel in &self.relations {
                 if rel.relation == SemanticRelationKind::Hypernym
+                    && rel.source != RelationSource::Dictionary
+                    && rel.is_confirmed()
                     && rel.target == anchor_cid
                     && !self.emergent_categories[ec_idx]
                         .members
@@ -2360,11 +2663,14 @@ impl AssociativeMemory {
             }
         }
 
-        // 2. Group Hypernym relations by target anchor deterministically.
+        // 2. Group non-Dictionary confirmed Hypernym relations by target anchor deterministically.
         let mut by_anchor: std::collections::BTreeMap<ConceptId, Vec<ConceptId>> =
             std::collections::BTreeMap::new();
         for rel in &self.relations {
-            if rel.relation != SemanticRelationKind::Hypernym {
+            if rel.relation != SemanticRelationKind::Hypernym
+                || rel.source == RelationSource::Dictionary
+                || !rel.is_confirmed()
+            {
                 continue;
             }
             let entry = by_anchor.entry(rel.target).or_default();
@@ -2586,6 +2892,73 @@ impl AssociativeMemory {
         format!("{:?}", node.category)
     }
 
+    fn rebuild_relations_index(&mut self) {
+        self.relations_by_subject.clear();
+        for (idx, rel) in self.relations.iter().enumerate() {
+            let subj = self.canonical_id(rel.subject);
+            self.relations_by_subject.entry(subj).or_default().push(idx);
+        }
+    }
+
+    fn index_pushed_relation(&mut self, idx: usize) {
+        if let Some(rel) = self.relations.get(idx) {
+            let subj = self.canonical_id(rel.subject);
+            self.relations_by_subject.entry(subj).or_default().push(idx);
+        }
+    }
+
+    /// Seeds confirmed dictionary typed semantic relations (e.g. WordNet `Hypernym`/`PartOf`)
+    /// in bulk, deduplicating against existing canonical triples and rebuilding the $O(1)$ index.
+    pub fn seed_dictionary_relations_bulk(
+        &mut self,
+        edges: &[(ConceptId, SemanticRelationKind, ConceptId, f32)],
+    ) -> usize {
+        if edges.is_empty() {
+            return 0;
+        }
+        let mut seen: HashSet<(ConceptId, SemanticRelationKind, ConceptId)> = self
+            .relations
+            .iter()
+            .map(|r| {
+                (
+                    self.canonical_id(r.subject),
+                    r.relation,
+                    self.canonical_id(r.target),
+                )
+            })
+            .collect();
+        let mut inserted = 0usize;
+        for &(raw_s, rel, raw_t, weight) in edges {
+            let subj = self.canonical_id(raw_s);
+            let tgt = self.canonical_id(raw_t);
+            if subj == tgt
+                || !self.concepts.contains_key(&subj)
+                || !self.concepts.contains_key(&tgt)
+            {
+                continue;
+            }
+            if seen.insert((subj, rel, tgt)) {
+                self.relations.push(ConceptRelation {
+                    subject: subj,
+                    relation: rel,
+                    target: tgt,
+                    weight: weight.clamp(0.5, 1.0),
+                    origin_epoch: 0,
+                    source: RelationSource::Dictionary,
+                    evidence_count: 1,
+                    contradictions: 0,
+                    last_seen_epoch: 0,
+                });
+                inserted += 1;
+            }
+        }
+        if inserted > 0 {
+            self.rebuild_relations_index();
+            self.change_tracker.relations_override_needed = true;
+        }
+        inserted
+    }
+
     /// All typed semantic relationships recorded in memory (including staged candidates).
     pub fn relations(&self) -> &[ConceptRelation] {
         &self.relations
@@ -2594,18 +2967,25 @@ impl AssociativeMemory {
     /// All outgoing typed semantic relationships (including staged candidates) for diagnostics.
     pub fn all_relations_for(&self, cid: ConceptId) -> Vec<&ConceptRelation> {
         let canon = self.canonical_id(cid);
-        self.relations
+        let Some(indices) = self.relations_by_subject.get(&canon) else {
+            return Vec::new();
+        };
+        indices
             .iter()
-            .filter(|r| self.canonical_id(r.subject) == canon)
+            .filter_map(|&idx| self.relations.get(idx))
             .collect()
     }
 
     /// Confirmed outgoing typed semantic relationships originating at `cid` (canonicalized).
     pub fn relations_for(&self, cid: ConceptId) -> Vec<(SemanticRelationKind, ConceptId, f32)> {
         let canon = self.canonical_id(cid);
-        self.relations
+        let Some(indices) = self.relations_by_subject.get(&canon) else {
+            return Vec::new();
+        };
+        indices
             .iter()
-            .filter(|r| r.is_confirmed() && self.canonical_id(r.subject) == canon)
+            .filter_map(|&idx| self.relations.get(idx))
+            .filter(|r| r.is_confirmed())
             .map(|r| (r.relation, self.canonical_id(r.target), r.weight))
             .collect()
     }
@@ -2810,6 +3190,252 @@ impl AssociativeMemory {
         Ok(id)
     }
 
+    /// Induces a distinct provisional sense (`ConceptId`) for an already-known `surface` when it
+    /// appears in an orthogonal `512d` latent context, anchoring the embedding strictly in
+    /// `context_vec`, `active_neighbors`, and (when non-Unknown) `category` — never mixing in
+    /// `hash(surface)`, which would pull distinct senses of the same spelling artificially close.
+    #[allow(clippy::too_many_arguments)]
+    pub fn induce_polysemous_sense(
+        &mut self,
+        surface: &str,
+        lang: LanguageTag,
+        pos: PartOfSpeech,
+        category: SemanticCategory,
+        context_vec: &[f32],
+        active_neighbors: &[(ConceptId, f32)],
+        epoch: u64,
+    ) -> Result<ConceptId, MemoryError> {
+        self.last_observed_epoch = self.last_observed_epoch.max(epoch);
+        let normalized = normalize_token(surface);
+        let neighbor_vec = if !active_neighbors.is_empty() && self.dim > 0 {
+            let mut n_parts: Vec<(&[f32], f32)> = Vec::new();
+            for &(nid, act) in active_neighbors {
+                if act > 0.0 {
+                    if let Some(emb) = self.concept_embedding(nid) {
+                        n_parts.push((emb, act));
+                    }
+                }
+            }
+            if n_parts.is_empty() {
+                None
+            } else {
+                let v = blend_unit_vecs(&n_parts, self.dim);
+                (l2_norm(&v) > 1e-4).then_some(v)
+            }
+        } else {
+            None
+        };
+        let norm_ctx = (context_vec.len() == self.dim && l2_norm(context_vec) > 1e-4)
+            .then(|| l2_normalize(context_vec));
+
+        let mut parts: Vec<(&[f32], f32)> = Vec::new();
+        if let Some(ref nc) = norm_ctx {
+            parts.push((nc.as_slice(), 0.55));
+        }
+        if let Some(ref nv) = neighbor_vec {
+            parts.push((nv.as_slice(), 0.35));
+        }
+        let cat_proto_storage;
+        if category != SemanticCategory::Unknown {
+            cat_proto_storage = self.category_prototype(category);
+            parts.push((cat_proto_storage.as_slice(), 0.10));
+        }
+        if parts.is_empty() {
+            if let Some(&(first_cid, _)) = self
+                .lexicon
+                .get(&(lang.clone(), normalized.clone()))
+                .and_then(|h| h.first())
+            {
+                return Ok(self.canonical_id(first_cid));
+            }
+        }
+        let emb = blend_unit_vecs(&parts, self.dim);
+
+        let id = self.insert_concept(
+            category,
+            pos,
+            Some(format!("Provisional sense for '{normalized}'")),
+            emb,
+            None,
+            epoch,
+        )?;
+        if let Some(node) = self.concepts.get_mut(&id) {
+            node.provisional = true;
+        }
+        self.quarantine.insert(
+            id,
+            QuarantineEntry {
+                created_epoch: epoch,
+                last_seen_epoch: epoch,
+                sightings: 1,
+                sleep_cycles_survived: 0,
+                stability_score: 1.0,
+                is_noise_like: false,
+            },
+        );
+        self.change_tracker.dirty_concepts.insert(id);
+        self.change_tracker.dirty_quarantine.insert(id);
+        self.bind_lexeme_hebbian(&normalized, lang, id, 0.76);
+
+        for &(neighbor, act) in active_neighbors {
+            if act > 0.0 {
+                self.add_synapse(id, neighbor, (0.50 * act).clamp(0.28, 0.75));
+            }
+        }
+
+        Ok(id)
+    }
+
+    /// Evaluates whether an already-known `surface` in `context_vec` with `active_neighbors`
+    /// occupies an orthogonal latent region far from all existing lexical senses (`512d` distance),
+    /// accumulating recurring context clusters before fissioning (or splitting immediately on clear
+    /// `Verb`/`Noun` POS clash when `allow_immediate_pos_clash` is true).
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_sense_fission(
+        &mut self,
+        surface: &str,
+        lang: &LanguageTag,
+        pos_hint: Option<PartOfSpeech>,
+        cat_hint: SemanticCategory,
+        context_vec: &[f32],
+        active_neighbors: &[(ConceptId, f32)],
+        epoch: u64,
+        allow_immediate_pos_clash: bool,
+    ) -> Result<Option<ConceptId>, MemoryError> {
+        let norm = normalize_token(surface);
+        if norm.is_empty()
+            || is_noise_like_surface(&norm)
+            || self.dim == 0
+            || context_vec.len() != self.dim
+            || l2_norm(context_vec) <= 1e-4
+            || active_neighbors.len() < 2
+        {
+            return Ok(None);
+        }
+        let existing_count = self
+            .lexicon
+            .get(&(lang.clone(), norm.clone()))
+            .map(|h| h.len())
+            .unwrap_or(0);
+        if existing_count == 0 || existing_count >= MAX_SENSES_PER_SURFACE {
+            return Ok(None);
+        }
+
+        let norm_ctx = l2_normalize(context_vec);
+        let candidates = self.resolve_lexeme_in_context(
+            lang,
+            &norm,
+            pos_hint,
+            &norm_ctx,
+            active_neighbors,
+        );
+        let best_latent_sim = candidates
+            .iter()
+            .map(|&(_, _, lsim)| lsim)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let any_direct_synapse = candidates.iter().any(|&(cid, _, _)| {
+            active_neighbors
+                .iter()
+                .any(|&(nid, _)| self.canonical_id(nid) != cid && self.synapse_weight(cid, nid) >= 0.20)
+        });
+
+        let pos_clash = allow_immediate_pos_clash
+            && pos_hint.is_some_and(|h| {
+                matches!(h, PartOfSpeech::Verb | PartOfSpeech::Noun)
+                    && candidates
+                        .iter()
+                        .all(|&(cid, _, _)| self.pos_match_bonus(cid, h) <= 0.0)
+            });
+
+        if pos_clash && best_latent_sim < 0.25 {
+            let new_cid = self.induce_polysemous_sense(
+                &norm,
+                lang.clone(),
+                pos_hint.unwrap_or(PartOfSpeech::Unknown),
+                cat_hint,
+                &norm_ctx,
+                active_neighbors,
+                epoch,
+            )?;
+            return Ok(Some(new_cid));
+        }
+
+        if best_latent_sim >= 0.14 || any_direct_synapse {
+            return Ok(None);
+        }
+
+        let key = (lang.clone(), norm.clone());
+        let mut split_vec: Option<(Vec<f32>, PartOfSpeech)> = None;
+        if let Some(clusters) = self.pending_sense_clusters.get_mut(&key) {
+            if let Some(pos_idx) = clusters
+                .iter()
+                .position(|(c_vec, _, _, _)| cosine_similarity(c_vec, &norm_ctx) >= 0.25)
+            {
+                let (ref mut c_vec, c_pos, ref mut count, ref mut last_ep) = clusters[pos_idx];
+                let merged = blend_unit_vecs(
+                    &[(c_vec.as_slice(), 0.5), (norm_ctx.as_slice(), 0.5)],
+                    self.dim,
+                );
+                *c_vec = merged.clone();
+                *count = count.saturating_add(1);
+                *last_ep = epoch;
+                let eff_pos = pos_hint.unwrap_or(c_pos);
+                if *count >= 2 {
+                    clusters.remove(pos_idx);
+                    split_vec = Some((merged, eff_pos));
+                }
+            } else if clusters.len() < 4 {
+                clusters.push((
+                    norm_ctx,
+                    pos_hint.unwrap_or(PartOfSpeech::Unknown),
+                    1,
+                    epoch,
+                ));
+            }
+        } else {
+            if self.pending_sense_clusters.len() >= 512 {
+                if let Some(oldest_key) = self
+                    .pending_sense_clusters
+                    .iter()
+                    .min_by_key(|(_, cs)| cs.iter().map(|c| c.3).max().unwrap_or(0))
+                    .map(|(k, _)| k.clone())
+                {
+                    self.pending_sense_clusters.remove(&oldest_key);
+                }
+            }
+            self.pending_sense_clusters.insert(
+                key.clone(),
+                vec![(
+                    norm_ctx,
+                    pos_hint.unwrap_or(PartOfSpeech::Unknown),
+                    1,
+                    epoch,
+                )],
+            );
+        }
+        if self
+            .pending_sense_clusters
+            .get(&key)
+            .is_some_and(Vec::is_empty)
+        {
+            self.pending_sense_clusters.remove(&key);
+        }
+
+        if let Some((merged_vec, split_pos)) = split_vec {
+            let new_cid = self.induce_polysemous_sense(
+                &norm,
+                lang.clone(),
+                split_pos,
+                cat_hint,
+                &merged_vec,
+                active_neighbors,
+                epoch,
+            )?;
+            return Ok(Some(new_cid));
+        }
+        Ok(None)
+    }
+
     /// Induces a new concept already assigned to an emergent category materialized during sleep.
     #[allow(clippy::too_many_arguments)]
     pub fn induce_emergent_concept(
@@ -2879,6 +3505,8 @@ impl AssociativeMemory {
             contradictions: 0,
             last_seen_epoch: epoch,
         });
+        let pushed_idx = self.relations.len().saturating_sub(1);
+        self.index_pushed_relation(pushed_idx);
         if let Some(ec) = self.emergent_categories.iter_mut().find(|c| c.id == category_id) {
             if !ec.members.contains(&id) {
                 ec.members.push(id);
@@ -3042,6 +3670,8 @@ impl AssociativeMemory {
             };
             let ok = rel.is_confirmed();
             self.relations.push(rel);
+            let pushed_idx = self.relations.len().saturating_sub(1);
+            self.index_pushed_relation(pushed_idx);
             ok
         };
 
@@ -3229,6 +3859,7 @@ impl AssociativeMemory {
         }
 
         let mut i = self.relations.len();
+        let mut removed = false;
         while i > 0 {
             i -= 1;
             let drop_it = self.relations.get(i).is_some_and(|r| {
@@ -3240,7 +3871,11 @@ impl AssociativeMemory {
             });
             if drop_it {
                 self.relations.remove(i);
+                removed = true;
             }
+        }
+        if removed {
+            self.rebuild_relations_index();
         }
         self.change_tracker.relations_override_needed = true;
         self.change_tracker.dirty_concepts.insert(subj);
@@ -3360,6 +3995,7 @@ impl AssociativeMemory {
         let pruned = before.saturating_sub(retained.len());
         self.relations = retained;
         if modified || pruned > 0 {
+            self.rebuild_relations_index();
             self.change_tracker.relations_override_needed = true;
         }
         pruned
@@ -3384,10 +4020,13 @@ impl AssociativeMemory {
         let mut visited = vec![self.canonical_id(id)];
         let mut cursor = visited[0];
         for _ in 0..max_hops {
-            let outgoing: Vec<(ConceptId, SemanticRelationKind, f32)> = self
-                .relations
+            let Some(indices) = self.relations_by_subject.get(&cursor) else {
+                break;
+            };
+            let outgoing: Vec<(ConceptId, SemanticRelationKind, f32)> = indices
                 .iter()
-                .filter(|r| r.is_confirmed() && self.canonical_id(r.subject) == cursor)
+                .filter_map(|&idx| self.relations.get(idx))
+                .filter(|r| r.is_confirmed())
                 .filter_map(|r| {
                     let tgt = self.canonical_id(r.target);
                     (!visited.contains(&tgt)).then_some((tgt, r.relation, r.weight))
@@ -3453,14 +4092,13 @@ impl AssociativeMemory {
         let mut visited = vec![self.canonical_id(id)];
         let mut cursor = visited[0];
         for _ in 0..max_hops {
-            let next = self
-                .relations
+            let Some(indices) = self.relations_by_subject.get(&cursor) else {
+                break;
+            };
+            let next = indices
                 .iter()
-                .filter(|r| {
-                    r.is_confirmed()
-                        && self.canonical_id(r.subject) == cursor
-                        && kinds.contains(&r.relation)
-                })
+                .filter_map(|&idx| self.relations.get(idx))
+                .filter(|r| r.is_confirmed() && kinds.contains(&r.relation))
                 .filter_map(|r| {
                     let tgt = self.canonical_id(r.target);
                     (!visited.contains(&tgt)).then_some((tgt, r.relation, r.weight))
@@ -3792,15 +4430,18 @@ impl AssociativeMemory {
             max_episodes: snap.max_episodes.max(1),
             location_anchor: snap.location_anchor,
             relations: snap.relations,
+            relations_by_subject: HashMap::new(),
             emergent_categories: snap.emergent_categories,
             next_category_id,
             saved_frames: snap.saved_frames.into_iter().collect(),
             dirty_embedding_rows: Vec::new(),
             quarantine,
             free_rows,
+            pending_sense_clusters: HashMap::new(),
             last_observed_epoch: 0,
             change_tracker: MemoryChangeTracker::default(),
         };
+        mem.rebuild_relations_index();
         mem.change_tracker.relations_cursor = relations_len;
         Ok(mem)
     }
@@ -3864,6 +4505,7 @@ impl AssociativeMemory {
         let rel_before = self.relations.len();
         self.relations.retain(|r| r.subject != cid && r.target != cid);
         if self.relations.len() != rel_before {
+            self.rebuild_relations_index();
             self.change_tracker.relations_override_needed = true;
         }
         self.saved_frames.retain(|sf| sf.concept_id != cid);
@@ -4326,6 +4968,13 @@ impl AssociativeMemory {
                 .collect();
         }
 
+        if frame.relations_override.is_some()
+            || !frame.appended_relations.is_empty()
+            || !frame.new_merged_into.is_empty()
+            || !frame.expired_concept_ids.is_empty()
+        {
+            self.rebuild_relations_index();
+        }
         self.last_observed_epoch = self.last_observed_epoch.max(frame.epoch);
         Ok(())
     }
@@ -5531,5 +6180,251 @@ mod tests {
             .typed_relations_for(dog)
             .iter()
             .all(|&(rel, tgt, _)| !(rel == SemanticRelationKind::Hypernym && tgt == mammal)));
+    }
+
+    #[test]
+    fn context_disambiguates_polysemous_banco_across_four_senses() {
+        let mut mem = AssociativeMemory::new(32);
+        let pt = LanguageTag::pt();
+
+        let bench_ctx = deterministic_unit_vec(stable_hash(b"ctx:sentar"), 32);
+        let money_ctx = deterministic_unit_vec(stable_hash(b"ctx:dinheiro"), 32);
+        let eye_ctx = deterministic_unit_vec(stable_hash(b"ctx:olhos"), 32);
+        let pay_ctx = deterministic_unit_vec(stable_hash(b"ctx:pagar"), 32);
+
+        let sentar = mem
+            .insert_concept(
+                SemanticCategory::Action,
+                PartOfSpeech::Verb,
+                Some("sentar".to_string()),
+                bench_ctx.clone(),
+                None,
+                0,
+            )
+            .unwrap();
+        let dinheiro = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("dinheiro".to_string()),
+                money_ctx.clone(),
+                None,
+                0,
+            )
+            .unwrap();
+        let olhos = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("olhos".to_string()),
+                eye_ctx.clone(),
+                None,
+                0,
+            )
+            .unwrap();
+        let pagar = mem
+            .insert_concept(
+                SemanticCategory::Action,
+                PartOfSpeech::Verb,
+                Some("pagar".to_string()),
+                pay_ctx.clone(),
+                None,
+                0,
+            )
+            .unwrap();
+
+        let c_bench = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("banco de sentar".to_string()),
+                bench_ctx.clone(),
+                None,
+                0,
+            )
+            .unwrap();
+        let c_fin = mem
+            .insert_concept(
+                SemanticCategory::Location,
+                PartOfSpeech::Noun,
+                Some("banco de dinheiro".to_string()),
+                money_ctx.clone(),
+                None,
+                0,
+            )
+            .unwrap();
+        let c_eye = mem
+            .insert_concept(
+                SemanticCategory::Location,
+                PartOfSpeech::Noun,
+                Some("banco de olhos".to_string()),
+                eye_ctx.clone(),
+                None,
+                0,
+            )
+            .unwrap();
+        let c_bancar = mem
+            .insert_concept(
+                SemanticCategory::Action,
+                PartOfSpeech::Verb,
+                Some("eu bancar".to_string()),
+                pay_ctx.clone(),
+                None,
+                0,
+            )
+            .unwrap();
+
+        mem.bind_lexeme_hebbian("banco", pt.clone(), c_bench, 0.90);
+        mem.bind_lexeme_hebbian("banco", pt.clone(), c_fin, 0.88);
+        mem.bind_lexeme_hebbian("banco", pt.clone(), c_eye, 0.87);
+        mem.bind_lexeme_hebbian("bancar", pt.clone(), c_bancar, 0.90);
+
+        mem.add_synapse(c_bench, sentar, 0.85);
+        mem.add_synapse(c_fin, dinheiro, 0.85);
+        mem.add_synapse(c_eye, olhos, 0.85);
+        mem.add_synapse(c_bancar, pagar, 0.85);
+
+        assert_eq!(
+            mem.resolve_lexeme_in_context(&pt, "banco", Some(PartOfSpeech::Noun), &bench_ctx, &[(sentar, 0.9)])[0].0,
+            c_bench
+        );
+        assert_eq!(
+            mem.resolve_lexeme_in_context(&pt, "banco", Some(PartOfSpeech::Noun), &money_ctx, &[(dinheiro, 0.9)])[0].0,
+            c_fin
+        );
+        assert_eq!(
+            mem.resolve_lexeme_in_context(&pt, "banco", Some(PartOfSpeech::Noun), &eye_ctx, &[(olhos, 0.9)])[0].0,
+            c_eye
+        );
+        assert_eq!(
+            mem.resolve_lexeme_in_context(&pt, "banco", Some(PartOfSpeech::Verb), &pay_ctx, &[(pagar, 0.9)])[0].0,
+            c_bancar
+        );
+        assert_eq!(mem.all_senses_for(&pt, "banco").len(), 4);
+    }
+
+    #[test]
+    fn sense_fission_splits_orthogonal_contexts_without_surface_hash_and_reconciles_converged() {
+        let dim = 64;
+        let mut mem = AssociativeMemory::new(dim);
+        let pt = LanguageTag::pt();
+
+        let make_basis_vec = |start: usize| -> Vec<f32> {
+            let mut v = vec![0.0f32; dim];
+            for slot in v.iter_mut().skip(start).take(12) {
+                *slot = 1.0;
+            }
+            l2_normalize(&v)
+        };
+
+        let ctx_a = make_basis_vec(0);
+        let ctx_b = make_basis_vec(16);
+        let ctx_c = make_basis_vec(32);
+
+        let madeira = mem
+            .insert_concept(SemanticCategory::PhysicalObject, PartOfSpeech::Noun, None, ctx_a.clone(), None, 0)
+            .unwrap();
+        let praca = mem
+            .insert_concept(SemanticCategory::Location, PartOfSpeech::Noun, None, ctx_a.clone(), None, 0)
+            .unwrap();
+        let dinheiro = mem
+            .insert_concept(SemanticCategory::PhysicalObject, PartOfSpeech::Noun, None, ctx_b.clone(), None, 0)
+            .unwrap();
+        let conta = mem
+            .insert_concept(SemanticCategory::Abstract, PartOfSpeech::Noun, None, ctx_b.clone(), None, 0)
+            .unwrap();
+        let cornea = mem
+            .insert_concept(SemanticCategory::PhysicalObject, PartOfSpeech::Noun, None, ctx_c.clone(), None, 0)
+            .unwrap();
+        let doacao = mem
+            .insert_concept(SemanticCategory::Action, PartOfSpeech::Noun, None, ctx_c.clone(), None, 0)
+            .unwrap();
+
+        let c_bench = mem
+            .insert_concept(SemanticCategory::PhysicalObject, PartOfSpeech::Noun, Some("banco madeira".to_string()), ctx_a.clone(), None, 0)
+            .unwrap();
+        mem.bind_lexeme_hebbian("banco", pt.clone(), c_bench, 0.90);
+        mem.add_synapse(c_bench, madeira, 0.8);
+        mem.add_synapse(c_bench, praca, 0.8);
+
+        let nbrs_b = vec![(dinheiro, 0.9), (conta, 0.9)];
+        let nbrs_c = vec![(cornea, 0.9), (doacao, 0.9)];
+
+        // 1-off orthogonal context must not immediately split on matching POS.
+        let one_off = mem
+            .evaluate_sense_fission("banco", &pt, Some(PartOfSpeech::Noun), SemanticCategory::Unknown, &ctx_b, &nbrs_b, 1, true)
+            .unwrap();
+        assert!(one_off.is_none());
+
+        // 2nd consistent sighting triggers fission without hash("banco") contamination.
+        let c_fin = mem
+            .evaluate_sense_fission("banco", &pt, Some(PartOfSpeech::Noun), SemanticCategory::Unknown, &ctx_b, &nbrs_b, 2, true)
+            .unwrap()
+            .expect("second consistent orthogonal sighting splits sense");
+        assert_ne!(c_fin, c_bench);
+        let cos_ab = cosine_similarity(
+            mem.concept_embedding(c_bench).unwrap(),
+            mem.concept_embedding(c_fin).unwrap(),
+        );
+        assert!(
+            cos_ab < 0.25,
+            "split embedding must stay orthogonal without surface-hash bleed, got cos={cos_ab}"
+        );
+
+        // Enforce MAX_SENSES_PER_SURFACE cap.
+        mem.evaluate_sense_fission("banco", &pt, Some(PartOfSpeech::Noun), SemanticCategory::Unknown, &ctx_c, &nbrs_c, 3, true).unwrap();
+        let c_eye = mem
+            .evaluate_sense_fission("banco", &pt, Some(PartOfSpeech::Noun), SemanticCategory::Unknown, &ctx_c, &nbrs_c, 4, true)
+            .unwrap()
+            .expect("third orthogonal sense splits");
+        for k in 0..10u64 {
+            let mut extra = vec![0.0f32; dim];
+            let offset = (48 + ((k as usize * 3) % 12)) % dim;
+            extra[offset] = 1.0;
+            extra[(offset + 1) % dim] = 1.0;
+            let n_vec = l2_normalize(&extra);
+            let n1 = mem.insert_concept(SemanticCategory::Abstract, PartOfSpeech::Noun, None, n_vec.clone(), None, 5).unwrap();
+            let n2 = mem.insert_concept(SemanticCategory::Abstract, PartOfSpeech::Noun, None, n_vec.clone(), None, 5).unwrap();
+            let _ = mem.evaluate_sense_fission("banco", &pt, Some(PartOfSpeech::Noun), SemanticCategory::Unknown, &n_vec, &[(n1, 0.9), (n2, 0.9)], 10 + k * 2, true);
+            let _ = mem.evaluate_sense_fission("banco", &pt, Some(PartOfSpeech::Noun), SemanticCategory::Unknown, &n_vec, &[(n1, 0.9), (n2, 0.9)], 11 + k * 2, true);
+        }
+        assert!(mem.lookup_lexeme(&pt, "banco").unwrap().len() <= MAX_SENSES_PER_SURFACE);
+
+        // Sleep convergence merges an accidental provisional split back when embeddings converge.
+        let mut mem_conv = AssociativeMemory::new(dim);
+        let n_base = mem_conv.insert_concept(SemanticCategory::PhysicalObject, PartOfSpeech::Noun, None, ctx_a.clone(), None, 0).unwrap();
+        let n_nbr = mem_conv.insert_concept(SemanticCategory::Location, PartOfSpeech::Noun, None, ctx_a.clone(), None, 0).unwrap();
+        let split_dup = mem_conv
+            .induce_polysemous_sense("banco", pt.clone(), PartOfSpeech::Noun, SemanticCategory::Unknown, &ctx_a, &[(n_nbr, 0.9)], 1)
+            .unwrap_or(c_eye);
+        mem_conv.bind_lexeme_hebbian("banco", pt.clone(), n_base, 0.90);
+        assert_eq!(mem_conv.all_senses_for(&pt, "banco").len(), 2);
+        let rep = mem_conv.consolidate_sleep_at_cycle_and_epoch(&SleepConfig::default(), &[], 1, 2);
+        assert_eq!(rep.unified_concepts.len(), 1);
+        assert_eq!(mem_conv.canonical_id(split_dup), mem_conv.canonical_id(n_base));
+    }
+
+    #[test]
+    fn bulk_dictionary_relations_index_o1_and_survive_sleep() {
+        let mut mem = AssociativeMemory::new(16);
+        let cat = mem.insert_concept(SemanticCategory::LivingBeing, PartOfSpeech::Noun, None, deterministic_unit_vec(1, 16), None, 0).unwrap();
+        let feline = mem.insert_concept(SemanticCategory::LivingBeing, PartOfSpeech::Noun, None, deterministic_unit_vec(2, 16), None, 0).unwrap();
+        let claw = mem.insert_concept(SemanticCategory::PhysicalObject, PartOfSpeech::Noun, None, deterministic_unit_vec(3, 16), None, 0).unwrap();
+
+        let inserted = mem.seed_dictionary_relations_bulk(&[
+            (cat, SemanticRelationKind::Hypernym, feline, 0.85),
+            (claw, SemanticRelationKind::PartOf, cat, 0.80),
+            (cat, SemanticRelationKind::Hypernym, feline, 0.85),
+        ]);
+        assert_eq!(inserted, 2);
+        assert_eq!(mem.relations_for(cat).len(), 1);
+        assert_eq!(mem.hypernym_chain(cat, 3), vec![(feline, SemanticRelationKind::Hypernym)]);
+        assert_eq!(mem.relation_chain(claw, &[SemanticRelationKind::PartOf], 3), vec![(cat, SemanticRelationKind::PartOf)]);
+
+        for step in 0..10 {
+            mem.prune_relations_in_sleep(100 + step * 50);
+        }
+        assert_eq!(mem.relations_for(cat).len(), 1);
+        assert_eq!(mem.relations_for(claw).len(), 1);
     }
 }

@@ -73,6 +73,8 @@ pub struct ConceptInspection {
     pub definition: Option<String>,
     pub relations: Vec<(String, ConceptId, String, f32)>,
     pub neighbors: Vec<(ConceptId, String, f32)>,
+    #[serde(default)]
+    pub alternate_senses: Vec<(ConceptId, String, String)>,
 }
 
 /// Serializable snapshot of `CognitiveEngine` memory, plasticity, and per-domain retention state.
@@ -966,6 +968,37 @@ impl RuntimeWorkerState {
                         })
                         .collect();
                     let neighbors = mem.top_neighbors(cid, &cur_lang, 5);
+                    let mut alternate_senses: Vec<(ConceptId, String, String)> = Vec::new();
+                    let is_explicit_cid = raw.starts_with('C')
+                        && raw
+                            .get(1..)
+                            .is_some_and(|rest| rest.parse::<u32>().is_ok());
+                    if !raw.is_empty() && !is_explicit_cid {
+                        let mut seen_alt: Vec<ConceptId> = vec![cid];
+                        for search_lang in [&cur_lang, &LanguageTag::en()] {
+                            for alt_cid in mem.all_senses_for(search_lang, raw) {
+                                if seen_alt.contains(&alt_cid) {
+                                    continue;
+                                }
+                                seen_alt.push(alt_cid);
+                                let alt_pos = mem
+                                    .concept(alt_cid)
+                                    .map(|c| format!("{:?}", c.canonical_pos))
+                                    .unwrap_or_else(|| "Unknown".to_string());
+                                alternate_senses.push((
+                                    alt_cid,
+                                    mem.category_display_name(alt_cid),
+                                    alt_pos,
+                                ));
+                                if alternate_senses.len() >= 8 {
+                                    break;
+                                }
+                            }
+                            if alternate_senses.len() >= 8 {
+                                break;
+                            }
+                        }
+                    }
                     ConceptInspection {
                         concept_id: cid,
                         label: mem.label_for(cid, &cur_lang),
@@ -976,6 +1009,7 @@ impl RuntimeWorkerState {
                         definition,
                         relations,
                         neighbors,
+                        alternate_senses,
                     }
                 });
                 let _ = reply.send(res);
@@ -1465,5 +1499,73 @@ mod tests {
                 .map(|(cid, _)| *cid),
             resolved
         );
+    }
+
+    #[test]
+    fn inspect_word_reports_alternate_senses_for_polysemous_word() {
+        let mut engine = make_test_engine(17);
+        let dim = engine.workspace_config().dim;
+        let pt = LanguageTag::pt();
+        let mem = engine.memory_mut();
+        let c1 = mem
+            .insert_concept(
+                noema_core::SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("banco de sentar".to_string()),
+                noema_core::deterministic_unit_vec(101, dim),
+                None,
+                0,
+            )
+            .unwrap();
+        let c2 = mem
+            .insert_concept(
+                noema_core::SemanticCategory::Location,
+                PartOfSpeech::Noun,
+                Some("banco financeiro".to_string()),
+                noema_core::deterministic_unit_vec(102, dim),
+                None,
+                0,
+            )
+            .unwrap();
+        let c3 = mem
+            .insert_concept(
+                noema_core::SemanticCategory::Action,
+                PartOfSpeech::Verb,
+                Some("verbo bancar".to_string()),
+                noema_core::deterministic_unit_vec(103, dim),
+                None,
+                0,
+            )
+            .unwrap();
+        mem.bind_lexeme_hebbian("banco", pt.clone(), c1, 0.92);
+        mem.bind_lexeme_hebbian("banco", pt.clone(), c2, 0.88);
+        mem.bind_lexeme_hebbian("bancar", pt.clone(), c3, 0.90);
+
+        let runtime = CognitiveRuntime::spawn(
+            engine,
+            RuntimeConfig {
+                tick_hz: 20.0,
+                start_paused: true,
+                max_batch_frames: 4,
+            },
+            Vec::new(),
+        )
+        .expect("spawn paused runtime");
+        let handle = runtime.handle();
+        let _ = handle
+            .step_and_wait(SensoryInput::Utterance {
+                lang: pt,
+                text: "o".to_string(),
+            })
+            .expect("set preferred_lang pt");
+        let info = handle
+            .inspect_word("banco")
+            .expect("inspect_word ipc")
+            .expect("banco resolves");
+        assert_eq!(info.concept_id, c1);
+        assert_eq!(info.alternate_senses.len(), 2);
+        assert!(info.alternate_senses.iter().any(|(cid, _, _)| *cid == c2));
+        assert!(info.alternate_senses.iter().any(|(cid, _, _)| *cid == c3));
+        runtime.shutdown().expect("clean shutdown");
     }
 }

@@ -591,6 +591,43 @@ fn answer_define_concept(
         }
     }
 
+    let alt_senses: Vec<String> = memory
+        .all_senses_for(lang, surface)
+        .into_iter()
+        .filter(|&alt| alt != cid)
+        .filter(|&alt| {
+            memory.concept(alt).is_some_and(|n| {
+                !n.provisional
+                    || memory
+                        .concept(cid)
+                        .is_none_or(|c| c.canonical_pos != n.canonical_pos)
+                    || !memory.top_neighbors(alt, lang, 1).is_empty()
+            })
+        })
+        .take(3)
+        .map(|alt| {
+            let cat = memory.category_display_name(alt);
+            let pos = memory
+                .concept(alt)
+                .map(|n| format!("{:?}", n.canonical_pos))
+                .unwrap_or_else(|| "Unknown".to_string());
+            let nbr = memory
+                .top_neighbors(alt, lang, 1)
+                .into_iter()
+                .next()
+                .map(|(_, l, _)| format!(", {}", clean_label(&l)))
+                .unwrap_or_default();
+            format!("{alt} ({cat}/{pos}{nbr})")
+        })
+        .collect();
+    if !alt_senses.is_empty() {
+        if is_pt {
+            clauses.push(format!("outros sentidos: {}", alt_senses.join(", ")));
+        } else {
+            clauses.push(format!("other senses: {}", alt_senses.join(", ")));
+        }
+    }
+
     MemoryQaResult {
         kind: MemoryQueryKind::DefineConcept {
             surface: surface.to_string(),

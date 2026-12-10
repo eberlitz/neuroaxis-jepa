@@ -8,7 +8,8 @@ use std::time::UNIX_EPOCH;
 
 use burn::prelude::*;
 use noema_core::{
-    ConceptId, DEFAULT_CONCEPT_DIM, LanguageTag, PartOfSpeech, SemanticCategory, blend_unit_vecs,
+    ConceptId, DEFAULT_CONCEPT_DIM, LanguageTag, PartOfSpeech, SemanticCategory,
+    SemanticRelationKind, blend_unit_vecs,
 };
 use noema_ingest::{
     Cifar100Dataset, Cifar100Split, WordNetCorpus, WordNetSynset, align_cifar100_to_wordnet,
@@ -124,7 +125,7 @@ pub fn compute_visual_prototypes(
 /// Default WordNet concept capacity hydrated for interactive `noema chat` / Inspector sessions.
 pub const DEFAULT_INTERACTIVE_CONCEPTS: usize = 30_000;
 
-const LEXICON_CACHE_SCHEMA_VERSION: u32 = 3;
+const LEXICON_CACHE_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct LexiconCacheMeta {
@@ -243,15 +244,28 @@ pub fn hydrate_grounded_memory(
         }
     }
 
-    // Wire WordNet hypernym / meronym / holonym / similar relations as initial Hebbian links.
-    for &(u, v, _) in &lexicon.relation_edges {
-        let cu = lex_to_cid[u];
-        let cv = lex_to_cid[v];
+    // Wire WordNet hypernym / meronym / holonym / similar relations as initial Hebbian links,
+    // and seed confirmed Dictionary typed Hypernym / PartOf edges protected from corpus pruning.
+    let mut dict_edges: Vec<(ConceptId, SemanticRelationKind, ConceptId, f32)> = Vec::new();
+    for &(u, v, rel) in &lexicon.relation_edges {
+        let (Some(&cu), Some(&cv)) = (lex_to_cid.get(u), lex_to_cid.get(v)) else {
+            continue;
+        };
         let prev = mem.synapse_weight(cu, cv);
         if prev < 0.72 {
             mem.add_synapse(cu, cv, 0.72);
         }
+        match rel {
+            SemanticRelationKind::Hypernym => {
+                dict_edges.push((cu, SemanticRelationKind::Hypernym, cv, 0.85));
+            }
+            SemanticRelationKind::Holonym => {
+                dict_edges.push((cu, SemanticRelationKind::PartOf, cv, 0.80));
+            }
+            _ => {}
+        }
     }
+    let _ = mem.seed_dictionary_relations_bulk(&dict_edges);
 
     // Register official WordNet irregular morphology exceptions.
     for (_pos, inflected, base) in &wn.exceptions {
@@ -600,6 +614,54 @@ mod tests {
             mem.concept(cat_id).and_then(|c| c.synset_key.as_deref()),
             Some("n:02121620"),
             "Sense #1 feline mammal must beat earlier secondary sense"
+        );
+    }
+
+    #[test]
+    fn wordnet_dictionary_relations_hydrate_and_survive_sleep_pruning() {
+        let noun_data = "\
+            02121620 05 n 01 cat 0 002 @ 02120997 n 0000 #m 02120000 n 0000 | feline mammal\n\
+            02120997 05 n 01 feline 0 000 | any of various lithe-bodied carnivorous mammals\n\
+            02120000 05 n 01 felidae 0 000 | family of cats\n";
+        let noun_index = "cat n 1 0 1 1 02121620\nfeline n 1 0 1 1 02120997\nfelidae n 1 0 1 1 02120000\n";
+        let wn = WordNetCorpus::from_data_and_index_chunks(&[(noun_data, 'n')], &[(noun_index, 'n')])
+            .expect("parse WN");
+        let lexicon = SelectedLexicon::build(&wn, &[], 16);
+        let device = Device::flex();
+        let model = ConceptualGroundingModel::new(64, &device);
+        let empty_split = Cifar100Split {
+            num_images: 0,
+            coarse_labels: Vec::new(),
+            fine_labels: Vec::new(),
+            pixels_chw: Vec::new(),
+        };
+        let mut mem = hydrate_grounded_memory(&model, &wn, &lexicon, &empty_split, &device)
+            .expect("hydrate memory");
+        let en = LanguageTag::en();
+        let cat_id = mem.resolve_lexeme_with_hint(&en, "cat", Some(PartOfSpeech::Noun))[0].0;
+        let feline_id = mem.resolve_lexeme_with_hint(&en, "feline", Some(PartOfSpeech::Noun))[0].0;
+
+        let rels = mem.all_relations_for(cat_id);
+        assert!(
+            rels.iter().any(|r| {
+                r.relation == SemanticRelationKind::Hypernym
+                    && r.target == feline_id
+                    && r.source == noema_memory::RelationSource::Dictionary
+            }),
+            "expected Dictionary Hypernym edge cat -> feline, got {rels:?}"
+        );
+        assert!(
+            rels.iter()
+                .any(|r| r.relation == SemanticRelationKind::PartOf),
+            "expected Holonym pointer hydrated as PartOf, got {rels:?}"
+        );
+
+        for step in 0..8 {
+            mem.prune_relations_in_sleep(100 + step * 50);
+        }
+        assert_eq!(
+            mem.hypernym_chain(cat_id, 2),
+            vec![(feline_id, SemanticRelationKind::Hypernym)]
         );
     }
 }

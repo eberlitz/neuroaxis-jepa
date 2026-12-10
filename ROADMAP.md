@@ -247,6 +247,22 @@ This roadmap organizes the development of `noema` into **four phases** of verifi
 
 ---
 
+## Milestone 19.6 — Latent-Proximity Sense Disambiguation, Polysemy Fission (`1 Surface -> N Concepts`) & Dictionary Typed Relations (`512d`) *(Additive Pass · Completed)*
+- **Goal:** Enforce the core 2016 principle that **proximity in `512d` latent space—never surface spelling—determines conceptual identity** (`UnifyConcepts` merges close multi-word/multi-modal referents; orthogonal `512d` contexts split polysemous/homonymous labels into distinct `ConceptId`s), while hydrating WordNet `Dictionary` typed relations directly into the relation graph.
+- **Delivered:**
+  1. **Portuguese 1st/3rd-Person Present Verb Morphology ([`noema-core`](crates/noema-core/src/lib.rs)):** Extended `portuguese_lemma_candidates_with_pos` (`-o` → `-ar`/`-er`/`-ir`, `-a` → `-ar`) so conjugated forms overlapping with nouns/adjectives (e.g., `"eu banco"` → `"bancar"`) resolve cleanly to verbs.
+  2. **Unified Latent-Proximity Lookup, Sense Fission & Sleep Reconciliation ([`noema-memory`](crates/noema-memory/src/lib.rs)):**
+     - Added derived non-serialized `relations_by_subject` $O(1)$ subject index and `seed_dictionary_relations_bulk` (with `RelationSource::Dictionary` excluded from `discover_emergent_categories`).
+     - Expanded `resolve_lexeme_with_hint` + added `resolve_lexeme_in_context` & `all_senses_for` to evaluate **both** exact hits and POS-compatible morphological lemmas weighted by `512d` cosine similarity + active neighbor synapse affinity.
+     - Implemented two-stage `evaluate_sense_fission` + `induce_polysemous_sense` (`MAX_SENSES_PER_SURFACE = 6`, spawning quarantined `ConceptId`s anchored purely in latent context/neighbors **without `hash(surface)` contamination** when recurring contexts are orthogonal or clash syntactically—e.g. *banco de sentar* vs. *banco de dinheiro* vs. *banco de olhos* vs. *eu banco*).
+     - Added sleep-time provisional neighbor attraction + `reconcile_converged_senses_in_sleep` to merge accidental provisional splits via `UnifyConcepts` if embeddings converge (`cosine >= 0.72`).
+  3. **Dictionary Typed-Relation Hydration ([`hydrate.rs`](crates/noema-grounding/src/hydrate.rs), [`lexicon.rs`](crates/noema-grounding/src/lexicon.rs)):** Seeded WordNet `Hypernym` and `Holonym -> PartOf` edges from `SelectedLexicon::relation_edges` directly into `AssociativeMemory::relations` with `RelationSource::Dictionary` (protected from corpus pruning) and bumped `LEXICON_CACHE_SCHEMA_VERSION` to `v4`.
+  4. **Contextual Pipeline Wiring, Multi-Sense Inspection & Q&A ([`specialists.rs`](crates/noema-workspace/src/specialists.rs), [`qa.rs`](crates/noema-workspace/src/qa.rs), [`runtime.rs`](crates/noema-workspace/src/runtime.rs), [`noema-inspector`](crates/noema-inspector/src/main.rs)):** Wired contextual disambiguation and non-definitional sense fission in Pass 1c of `SyntacticRelationalSpecialist`, exposed `alternate_senses` on `ConceptInspection` (and in Inspector UI), and surfaced `other senses` / `outros sentidos` in `answer_define_concept` when queried without disambiguating context.
+- **Success criteria:** *Verified (`134/134` tests passing across all 7 workspace crates, `0` clippy warnings across `--all-targets -- -D warnings`, `LEXICON_CACHE_SCHEMA_VERSION = 4` sleep-survival test, end-to-end PT 4-sense `"banco"` disambiguation + fission + `"o que é banco?"` test, and `CognitiveRuntime::inspect_word("banco")` `alternate_senses` test).*
+- **Retraining Policy:** **Zero retraining** — additive runtime/memory upgrade backwards-compatible with CBOR v4, WAL deltas, and all `512d` checkpoints.
+
+---
+
 ## Milestone 20 — Hierarchical Multi-Step Goal Planning & External Coding Agent Bridge ("Big Brain + Hands") *(Online Adaptation · Planned)*
 - **Goal:** Pair `noema`'s persistent conceptual mind (`512d` daemon, memory, episodic history, and causal knowledge) with an external LLM-based coding/tool agent acting purely as syntactic hands, while preserving `noema`'s non-LLM core 100% pure.
 - **Tasks:**

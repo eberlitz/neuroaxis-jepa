@@ -3912,4 +3912,179 @@ mod tests {
             "previous document antecedent must not leak across end_document_boundary()"
         );
     }
+
+    #[test]
+    fn polysemy_fission_and_contextual_disambiguation_handle_banco_senses_end_to_end() {
+        let device = Device::flex();
+        device.seed(61);
+        let config = WorkspaceConfig {
+            dim: noema_core::DEFAULT_CONCEPT_DIM,
+            ..WorkspaceConfig::default()
+        };
+        let dim = config.dim;
+        let model = WorkspaceModel::new(&config, &device);
+        let mut mem = AssociativeMemory::new(dim);
+        let pt = LanguageTag::pt();
+
+        let make_block = |offset: usize| -> Vec<f32> {
+            let mut v = vec![0.0f32; dim];
+            for slot in v.iter_mut().skip(offset).take(64) {
+                *slot = 1.0;
+            }
+            noema_core::l2_normalize(&v)
+        };
+        let ctx_bench = make_block(0);
+        let ctx_money = make_block(80);
+        let ctx_eye = make_block(160);
+        let ctx_verb = make_block(240);
+
+        for (w, pos, cat) in [
+            ("o", PartOfSpeech::Determiner, SemanticCategory::Abstract),
+            ("a", PartOfSpeech::Determiner, SemanticCategory::Abstract),
+            ("e", PartOfSpeech::Conjunction, SemanticCategory::Abstract),
+            ("de", PartOfSpeech::Preposition, SemanticCategory::Abstract),
+            ("no", PartOfSpeech::Preposition, SemanticCategory::SpatialRelation),
+            ("na", PartOfSpeech::Preposition, SemanticCategory::SpatialRelation),
+            ("do", PartOfSpeech::Preposition, SemanticCategory::Abstract),
+            ("eu", PartOfSpeech::Pronoun, SemanticCategory::LivingBeing),
+        ] {
+            let cid = mem
+                .insert_concept(cat, pos, Some(format!("PT {pos:?}")), make_block(320), None, 0)
+                .unwrap();
+            mem.bind_lexeme_hebbian(w, pt.clone(), cid, 0.96);
+        }
+
+        let sentar = mem.insert_concept(SemanticCategory::Action, PartOfSpeech::Verb, None, ctx_bench.clone(), None, 0).unwrap();
+        let madeira = mem.insert_concept(SemanticCategory::PhysicalObject, PartOfSpeech::Noun, None, ctx_bench.clone(), None, 0).unwrap();
+        let praca = mem.insert_concept(SemanticCategory::Location, PartOfSpeech::Noun, None, ctx_bench.clone(), None, 0).unwrap();
+        mem.bind_lexeme_hebbian("sentar", pt.clone(), sentar, 0.92);
+        mem.bind_lexeme_hebbian("madeira", pt.clone(), madeira, 0.92);
+        mem.bind_lexeme_hebbian("praça", pt.clone(), praca, 0.92);
+
+        let c_bench = mem
+            .insert_concept(SemanticCategory::PhysicalObject, PartOfSpeech::Noun, Some("assento de madeira".to_string()), ctx_bench, None, 0)
+            .unwrap();
+        mem.bind_lexeme_hebbian("banco", pt.clone(), c_bench, 0.90);
+        mem.add_synapse(c_bench, sentar, 0.80);
+        mem.add_synapse(c_bench, madeira, 0.80);
+        mem.add_synapse(c_bench, praca, 0.80);
+
+        for (w, pos, cat, emb) in [
+            ("dinheiro", PartOfSpeech::Noun, SemanticCategory::PhysicalObject, ctx_money.clone()),
+            ("conta", PartOfSpeech::Noun, SemanticCategory::Abstract, ctx_money.clone()),
+            ("juros", PartOfSpeech::Noun, SemanticCategory::Abstract, ctx_money.clone()),
+            ("olhos", PartOfSpeech::Noun, SemanticCategory::PhysicalObject, ctx_eye.clone()),
+            ("córnea", PartOfSpeech::Noun, SemanticCategory::PhysicalObject, ctx_eye.clone()),
+            ("doação", PartOfSpeech::Noun, SemanticCategory::Action, ctx_eye.clone()),
+            ("pagar", PartOfSpeech::Verb, SemanticCategory::Action, ctx_verb.clone()),
+            ("viagem", PartOfSpeech::Noun, SemanticCategory::Abstract, ctx_verb),
+        ] {
+            let cid = mem.insert_concept(cat, pos, None, emb, None, 0).unwrap();
+            mem.bind_lexeme_hebbian(w, pt.clone(), cid, 0.92);
+        }
+
+        let mut engine = CognitiveEngine::new(model, mem, config, device);
+
+        // 1. Money bank emerges across 2 consistent sightings without contaminating c_bench.
+        for txt in [
+            "o banco guarda dinheiro e conta",
+            "dinheiro fica no banco com conta e juros",
+        ] {
+            engine
+                .step(SensoryInput::Utterance {
+                    lang: pt.clone(),
+                    text: txt.to_string(),
+                })
+                .unwrap();
+        }
+        let after_money = engine.memory().all_senses_for(&pt, "banco");
+        assert_eq!(after_money.len(), 2, "expected bench + money senses: {after_money:?}");
+        let c_money = after_money.iter().copied().find(|&c| c != c_bench).unwrap();
+
+        // 2. Eye bank emerges across 2 consistent sightings.
+        for txt in [
+            "o banco de olhos recebe córnea",
+            "doação de olhos no banco ajuda córnea",
+        ] {
+            engine
+                .step(SensoryInput::Utterance {
+                    lang: pt.clone(),
+                    text: txt.to_string(),
+                })
+                .unwrap();
+        }
+        let after_eye = engine.memory().all_senses_for(&pt, "banco");
+        assert_eq!(after_eye.len(), 3, "expected 3 noun senses: {after_eye:?}");
+        let c_eye = after_eye
+            .iter()
+            .copied()
+            .find(|&c| c != c_bench && c != c_money)
+            .unwrap();
+
+        // 3. Conjugated verb `"eu banco"` splits on clear Verb POS clash in orthogonal context.
+        engine
+            .step(SensoryInput::Utterance {
+                lang: pt.clone(),
+                text: "eu banco a viagem e pagar".to_string(),
+            })
+            .unwrap();
+        let after_verb = engine.memory().all_senses_for(&pt, "banco");
+        assert_eq!(after_verb.len(), 4, "expected 4 distinct senses of banco: {after_verb:?}");
+        let c_verb = after_verb
+            .iter()
+            .copied()
+            .find(|&c| c != c_bench && c != c_money && c != c_eye)
+            .unwrap();
+        assert_eq!(
+            engine.memory().concept(c_verb).map(|c| c.canonical_pos),
+            Some(PartOfSpeech::Verb)
+        );
+
+        // 4. Contextual lookup selects the matching ConceptId for each domain.
+        let tel_bench = engine
+            .step(SensoryInput::Utterance {
+                lang: pt.clone(),
+                text: "sentar na madeira do banco".to_string(),
+            })
+            .unwrap();
+        assert!(tel_bench.active_concepts.iter().any(|&(c, _, _)| c == c_bench));
+        assert!(!tel_bench.active_concepts.iter().any(|&(c, _, _)| c == c_money));
+
+        let tel_money = engine
+            .step(SensoryInput::Utterance {
+                lang: pt.clone(),
+                text: "juros e dinheiro no banco".to_string(),
+            })
+            .unwrap();
+        assert!(tel_money.active_concepts.iter().any(|&(c, _, _)| c == c_money));
+        assert!(!tel_money.active_concepts.iter().any(|&(c, _, _)| c == c_bench));
+
+        let tel_eye = engine
+            .step(SensoryInput::Utterance {
+                lang: pt.clone(),
+                text: "córnea e olhos no banco".to_string(),
+            })
+            .unwrap();
+        assert!(tel_eye.active_concepts.iter().any(|&(c, _, _)| c == c_eye));
+
+        // 5. Ambiguous query `"o que é banco?"` surfaces alternate senses.
+        let qa_tel = engine
+            .step(SensoryInput::Utterance {
+                lang: pt,
+                text: "o que é banco?".to_string(),
+            })
+            .unwrap();
+        let qa_summary = qa_tel
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                CognitiveAction::EmitConceptualResponse { summary, .. } => Some(summary.as_str()),
+                _ => None,
+            })
+            .expect("expected conceptual response for 'o que é banco?'");
+        assert!(
+            qa_summary.contains("outros sentidos:"),
+            "expected multi-sense hint in Q&A response, got: {qa_summary}"
+        );
+    }
 }

@@ -972,8 +972,18 @@ pub fn portuguese_lemma_candidates_with_pos(token: &str) -> Vec<(String, Option<
         }
     }
     if norm.chars().count() >= 4 {
+        if let Some(stem) = norm.strip_suffix('o') {
+            if stem.chars().count() >= 3 {
+                out.push((format!("{stem}ar"), Some(PartOfSpeech::Verb)));
+                out.push((format!("{stem}er"), Some(PartOfSpeech::Verb)));
+                out.push((format!("{stem}ir"), Some(PartOfSpeech::Verb)));
+            }
+        }
         if let Some(stem) = norm.strip_suffix('a') {
             out.push((format!("{stem}o"), None));
+            if stem.chars().count() >= 3 {
+                out.push((format!("{stem}ar"), Some(PartOfSpeech::Verb)));
+            }
         }
     }
 
@@ -1141,6 +1151,32 @@ mod tests {
         assert!(praias.iter().any(|(l, _)| l == "praia"));
         let florestas = portuguese_lemma_candidates_with_pos("florestas");
         assert!(florestas.iter().any(|(l, _)| l == "floresta"));
+
+        let banco = portuguese_lemma_candidates_with_pos("banco");
+        assert!(
+            banco
+                .iter()
+                .any(|(l, p)| l == "bancar" && *p == Some(PartOfSpeech::Verb)),
+            "expected 'banco' to propose ('bancar', Some(Verb)), got {banco:?}"
+        );
+        let corro = portuguese_lemma_candidates_with_pos("corro");
+        assert!(
+            corro
+                .iter()
+                .any(|(l, p)| l == "correr" && *p == Some(PartOfSpeech::Verb))
+        );
+        let parto = portuguese_lemma_candidates_with_pos("parto");
+        assert!(
+            parto
+                .iter()
+                .any(|(l, p)| l == "partir" && *p == Some(PartOfSpeech::Verb))
+        );
+        let banca = portuguese_lemma_candidates_with_pos("banca");
+        assert!(
+            banca
+                .iter()
+                .any(|(l, p)| l == "bancar" && *p == Some(PartOfSpeech::Verb))
+        );
     }
 
     #[test]
