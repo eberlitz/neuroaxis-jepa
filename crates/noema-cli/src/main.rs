@@ -804,7 +804,8 @@ fn run_bench_vram(args: &[String]) -> Result<(), String> {
     }
 
     let en = LanguageTag::en();
-    // Warm up Vulkan shaders & pipelines cleanly before recording timings.
+    // Warm up Vulkan shaders & pipelines (utterance, vision, and initial sleep/retention probes)
+    // cleanly before recording timings.
     for _ in 0..10 {
         engine
             .step(SensoryInput::Utterance {
@@ -812,6 +813,19 @@ fn run_bench_vram(args: &[String]) -> Result<(), String> {
                 text: "the traveler walked toward the forest".to_string(),
             })
             .map_err(|e| format!("warmup step failed: {e}"))?;
+    }
+    if let Some(sample_emb) = sample_photos.first() {
+        engine
+            .step(SensoryInput::VisualPrototype {
+                embedding: sample_emb.clone(),
+                label_hint: None,
+            })
+            .map_err(|e| format!("visual warmup step failed: {e}"))?;
+    }
+    for _ in 0..12 {
+        engine
+            .step(SensoryInput::Idle)
+            .map_err(|e| format!("sleep warmup step failed: {e}"))?;
     }
     let _ = engine
         .vram_index()
@@ -849,6 +863,8 @@ fn run_bench_vram(args: &[String]) -> Result<(), String> {
 
     // 2. Timed continuous CognitiveEngine loop with interleaved Idle sleep bursts.
     let mut epoch_ms = Vec::with_capacity(epochs);
+    let mut steady_ms = Vec::with_capacity(epochs);
+    let mut gpu_sleep_epochs = 0usize;
     for tick in 0..epochs {
         let input = if tick % 25 >= 10 {
             SensoryInput::Idle
@@ -879,22 +895,47 @@ fn run_bench_vram(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("GPU sync error: {e}"))?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         epoch_ms.push(elapsed_ms);
+        if telemetry.actions.iter().any(|a| {
+            matches!(
+                a,
+                CognitiveAction::ConsolidateNeuralWeights { .. }
+                    | CognitiveAction::ConsolidatePerceptualAdapter { .. }
+                    | CognitiveAction::SpawnSpecialist { .. }
+            )
+        }) {
+            gpu_sleep_epochs += 1;
+        } else {
+            steady_ms.push(elapsed_ms);
+        }
 
         if !telemetry.workspace_energy.is_finite() {
             return Err(format!("non-finite workspace energy at bench tick {tick}"));
         }
     }
 
-    let mean_ms = epoch_ms.iter().sum::<f64>() / (epoch_ms.len().max(1) as f64);
-    epoch_ms.sort_by(|a, b| a.total_cmp(b));
-    let p95_idx = ((epoch_ms.len().saturating_sub(1)) as f64 * 0.95).round() as usize;
-    let p95_ms = epoch_ms.get(p95_idx).copied().unwrap_or(0.0);
-    let max_ms = epoch_ms.last().copied().unwrap_or(0.0);
+    let summarize = |vals: &mut [f64]| -> (f64, f64, f64) {
+        if vals.is_empty() {
+            return (0.0, 0.0, 0.0);
+        }
+        let mean = vals.iter().sum::<f64>() / (vals.len() as f64);
+        vals.sort_by(|a, b| a.total_cmp(b));
+        let p95_idx = ((vals.len().saturating_sub(1)) as f64 * 0.95).round() as usize;
+        let p95 = vals.get(p95_idx).copied().unwrap_or(0.0);
+        let max = vals.last().copied().unwrap_or(0.0);
+        (mean, p95, max)
+    };
+    let (mean_ms, p95_ms, max_ms) = summarize(&mut epoch_ms);
+    let steady_n = steady_ms.len();
+    let (steady_mean, steady_p95, steady_max) = summarize(&mut steady_ms);
 
     println!("=== Continuous CognitiveEngine Benchmark ({epochs} epochs) ===");
     println!(
-        "Epoch latency:       mean = {:.3} ms | p95 = {:.3} ms | max = {:.3} ms",
+        "Epoch latency (all {epochs}): mean = {:.3} ms | p95 = {:.3} ms | max = {:.3} ms (gpu_sleep_epochs={gpu_sleep_epochs})",
         mean_ms, p95_ms, max_ms
+    );
+    println!(
+        "Steady latency (N={steady_n}):  mean = {:.3} ms | p95 = {:.3} ms | max = {:.3} ms",
+        steady_mean, steady_p95, steady_max
     );
     println!(
         "Sleep consolidation: {} cycles triggered | {} synced concepts in VRAM",

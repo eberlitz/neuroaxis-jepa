@@ -7,7 +7,7 @@ use noema_core::{
     ConceptId, LanguageTag, ModalityId, PartOfSpeech, SemanticCategory, SemanticRelationKind,
     normalize_token,
 };
-use noema_memory::AssociativeMemory;
+use noema_memory::{AssociativeMemory, RelationSource};
 
 use crate::discourse::normalize_discourse_text;
 
@@ -702,23 +702,38 @@ fn answer_examples_of_category(
 
     let cid = memory.canonical_id(raw_cid);
     let cat_lbl = clean_label(&memory.label_for(cid, lang));
-    let mut member_ids: Vec<ConceptId> = Vec::new();
+    let mut ranked: Vec<(u8, f32, ConceptId)> = Vec::new();
     for rel in memory.incoming_relations_for(cid) {
         let s = memory.canonical_id(rel.subject);
-        if s != cid && !member_ids.contains(&s) {
-            member_ids.push(s);
+        if s != cid {
+            let tier = match rel.source {
+                RelationSource::HumanDirect => 0,
+                RelationSource::Corpus => 2,
+                RelationSource::Dictionary => 3,
+            };
+            ranked.push((tier, rel.weight, s));
         }
     }
     for ec in memory.emergent_categories() {
         if memory.canonical_id(ec.anchor_concept) == cid {
             for &m in &ec.members {
                 let cm = memory.canonical_id(m);
-                if cm != cid && !member_ids.contains(&cm) {
-                    member_ids.push(cm);
+                if cm != cid {
+                    ranked.push((1, 0.0, cm));
                 }
             }
         }
     }
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let mut seen: HashSet<ConceptId> = HashSet::new();
+    let member_ids: Vec<ConceptId> = ranked
+        .into_iter()
+        .filter_map(|(_, _, s)| seen.insert(s).then_some(s))
+        .collect();
 
     let mut active_concepts = vec![(cid, 1.0f32)];
     for &mid in member_ids.iter().take(6) {
@@ -1236,5 +1251,41 @@ mod tests {
         let res = try_answer_memory_query(&mem, &en, "what is wolfhound?").expect("define wolfhound");
         let count = res.answer.to_lowercase().matches("has fur").count();
         assert_eq!(count, 1, "expected 'has fur' at most once, got: {}", res.answer);
+    }
+
+    #[test]
+    fn examples_of_category_prioritizes_human_direct_over_dictionary_hyponyms() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+
+        let dir = mem
+            .induce_anchor_noun("direction", en.clone(), &deterministic_unit_vec(20, 32), 0)
+            .unwrap();
+        for i in 0..8usize {
+            let name = format!("bearing{i}");
+            let hyp = mem
+                .induce_anchor_noun(&name, en.clone(), &deterministic_unit_vec(30 + i as u64, 32), 0)
+                .unwrap();
+            mem.learn_relation_with_source(
+                hyp,
+                SemanticRelationKind::Hypernym,
+                dir,
+                0.2,
+                1,
+                RelationSource::Dictionary,
+            );
+        }
+        let towards = mem
+            .induce_anchor_noun("towards", en.clone(), &deterministic_unit_vec(99, 32), 1)
+            .unwrap();
+        mem.learn_definitional_relation(towards, SemanticRelationKind::Hypernym, dir, 0.2, 2);
+
+        let res = try_answer_memory_query(&mem, &en, "examples of direction")
+            .expect("examples of direction");
+        assert!(
+            res.grounded && res.answer.contains("towards"),
+            "expected HumanDirect 'towards' ahead of 8 Dictionary hyponyms, got: {}",
+            res.answer
+        );
     }
 }
