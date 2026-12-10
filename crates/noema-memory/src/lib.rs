@@ -398,6 +398,15 @@ pub struct QuarantineEntry {
     pub sleep_cycles_survived: u32,
     pub stability_score: f32,
     pub is_noise_like: bool,
+    /// `true` for concepts induced from unattended `Corpus` text: they stay quarantined (and out of
+    /// recall) until corroborated in at least two distinct documents, even when not `provisional`.
+    #[serde(default)]
+    pub corpus_origin: bool,
+    /// Number of distinct documents (see [`AssociativeMemory::begin_new_document`]) this concept was seen in.
+    #[serde(default)]
+    pub distinct_documents: u32,
+    #[serde(default)]
+    pub last_document_seq: u64,
 }
 
 /// Configuration controlling wakefulness noise filtering and offline sleep quarantine sweeps.
@@ -408,6 +417,20 @@ pub struct QuarantineConfig {
     pub max_unpromoted_sleep_cycles: u32,
     pub max_noise_sleep_cycles: u32,
     pub max_quarantined_concepts: usize,
+    /// Minimum distinct documents required before a corpus-induced concept is promoted.
+    #[serde(default = "default_corpus_promote_min_documents")]
+    pub corpus_promote_min_documents: u32,
+    /// Sleep cycles an uncorroborated corpus-induced concept may survive before expiring.
+    #[serde(default = "default_max_corpus_unpromoted_sleep_cycles")]
+    pub max_corpus_unpromoted_sleep_cycles: u32,
+}
+
+fn default_corpus_promote_min_documents() -> u32 {
+    2
+}
+
+fn default_max_corpus_unpromoted_sleep_cycles() -> u32 {
+    24
 }
 
 impl Default for QuarantineConfig {
@@ -418,6 +441,8 @@ impl Default for QuarantineConfig {
             max_unpromoted_sleep_cycles: 4,
             max_noise_sleep_cycles: 1,
             max_quarantined_concepts: 2048,
+            corpus_promote_min_documents: default_corpus_promote_min_documents(),
+            max_corpus_unpromoted_sleep_cycles: default_max_corpus_unpromoted_sleep_cycles(),
         }
     }
 }
@@ -755,6 +780,8 @@ pub struct AssociativeMemory {
     change_tracker: MemoryChangeTracker,
     dirty_vram_modality_prototypes: HashSet<(ConceptId, ModalityId)>,
     dirty_vram_modality_removals: HashSet<ModalityId>,
+    /// Runtime-only monotonically increasing document counter used for cross-document corroboration.
+    document_seq: u64,
 }
 
 impl AssociativeMemory {
@@ -794,6 +821,7 @@ impl AssociativeMemory {
             change_tracker: MemoryChangeTracker::default(),
             dirty_vram_modality_prototypes: HashSet::new(),
             dirty_vram_modality_removals: HashSet::new(),
+            document_seq: 0,
         }
     }
 
@@ -833,7 +861,13 @@ impl AssociativeMemory {
     pub fn touch_concept_sighting(&mut self, id: ConceptId, epoch: u64) {
         self.last_observed_epoch = self.last_observed_epoch.max(epoch);
         let cid = self.canonical_id(id);
+        let doc_seq = self.document_seq;
         if let Some(entry) = self.quarantine.get_mut(&cid) {
+            if entry.last_document_seq != doc_seq {
+                entry.last_document_seq = doc_seq;
+                entry.distinct_documents = entry.distinct_documents.saturating_add(1);
+                self.change_tracker.dirty_quarantine.insert(cid);
+            }
             if epoch <= entry.last_seen_epoch {
                 return;
             }
@@ -852,6 +886,47 @@ impl AssociativeMemory {
     pub fn promote_from_quarantine(&mut self, id: ConceptId) {
         let cid = self.canonical_id(id);
         self.quarantine.remove(&cid);
+    }
+
+    /// Marks the start of a new independent document (curriculum item / stream switch) so
+    /// quarantined corpus concepts can accumulate cross-document corroboration.
+    pub fn begin_new_document(&mut self) {
+        self.document_seq = self.document_seq.saturating_add(1);
+    }
+
+    /// Current runtime document sequence number.
+    pub fn document_seq(&self) -> u64 {
+        self.document_seq
+    }
+
+    /// Places a freshly corpus-induced concept into quarantine so it stays out of associative
+    /// recall until it is corroborated in at least `corpus_promote_min_documents` documents.
+    /// No-op for concepts already quarantined.
+    pub fn quarantine_corpus_induced(&mut self, id: ConceptId, epoch: u64) {
+        let cid = self.canonical_id(id);
+        if !self.concepts.contains_key(&cid) || self.quarantine.contains_key(&cid) {
+            return;
+        }
+        let noise_like = self
+            .label_for(cid, &LanguageTag::en())
+            .split_whitespace()
+            .next()
+            .is_some_and(is_noise_like_surface);
+        self.quarantine.insert(
+            cid,
+            QuarantineEntry {
+                created_epoch: epoch,
+                last_seen_epoch: epoch,
+                sightings: 1,
+                sleep_cycles_survived: 0,
+                stability_score: if noise_like { 0.25 } else { 1.0 },
+                is_noise_like: noise_like,
+                corpus_origin: true,
+                distinct_documents: 1,
+                last_document_seq: self.document_seq,
+            },
+        );
+        self.change_tracker.dirty_quarantine.insert(cid);
     }
 
     /// Embedding vector dimension.
@@ -1746,6 +1821,9 @@ impl AssociativeMemory {
                 sleep_cycles_survived: 0,
                 stability_score: 1.0,
                 is_noise_like: false,
+                corpus_origin: false,
+                distinct_documents: 1,
+                last_document_seq: self.document_seq,
             },
         );
         self.change_tracker.dirty_concepts.insert(new_id);
@@ -3970,6 +4048,9 @@ impl AssociativeMemory {
                 sleep_cycles_survived: 0,
                 stability_score: if noise_like { 0.25 } else { 1.0 },
                 is_noise_like: noise_like,
+                corpus_origin: false,
+                distinct_documents: 1,
+                last_document_seq: self.document_seq,
             },
         );
         self.change_tracker.dirty_concepts.insert(id);
@@ -4047,6 +4128,9 @@ impl AssociativeMemory {
                 sleep_cycles_survived: 0,
                 stability_score: 1.0,
                 is_noise_like: false,
+                corpus_origin: false,
+                distinct_documents: 1,
+                last_document_seq: self.document_seq,
             },
         );
         self.change_tracker.dirty_concepts.insert(id);
@@ -5262,6 +5346,7 @@ impl AssociativeMemory {
             change_tracker: MemoryChangeTracker::default(),
             dirty_vram_modality_prototypes: HashSet::new(),
             dirty_vram_modality_removals: HashSet::new(),
+            document_seq: 0,
         };
         mem.rebuild_relations_index();
         mem.change_tracker.relations_cursor = relations_len;
@@ -5402,9 +5487,40 @@ impl AssociativeMemory {
                 .map(|n| (n.provisional, n.nameless))
                 .unwrap_or((false, false));
 
-            if !is_provisional && !is_nameless {
+            if !is_provisional && !is_nameless && !entry.corpus_origin {
                 self.quarantine.remove(&cid);
                 promoted_ids.push(cid);
+                continue;
+            }
+
+            if entry.corpus_origin {
+                let has_identity_backing = self.identity_evidence.iter().any(|(&(a, b), ev)| {
+                    (a == cid || b == cid) && ev.explicit_links >= 1
+                });
+                if has_identity_backing
+                    || (!entry.is_noise_like
+                        && entry.distinct_documents >= cfg.corpus_promote_min_documents.max(2))
+                {
+                    if let Some(node) = self.concepts.get_mut(&cid) {
+                        node.provisional = false;
+                    }
+                    self.change_tracker.dirty_concepts.insert(cid);
+                    self.quarantine.remove(&cid);
+                    promoted_ids.push(cid);
+                    continue;
+                }
+                entry.sleep_cycles_survived = entry.sleep_cycles_survived.saturating_add(1);
+                let limit = if entry.is_noise_like {
+                    cfg.max_noise_sleep_cycles.max(1)
+                } else {
+                    cfg.max_corpus_unpromoted_sleep_cycles.max(1)
+                };
+                if entry.sleep_cycles_survived >= limit {
+                    expired_ids.push(cid);
+                } else {
+                    self.quarantine.insert(cid, entry);
+                    self.change_tracker.dirty_quarantine.insert(cid);
+                }
                 continue;
             }
 
@@ -7714,6 +7830,7 @@ mod tests {
             max_unpromoted_sleep_cycles: 1,
             max_noise_sleep_cycles: 1,
             max_quarantined_concepts: 1024,
+            ..QuarantineConfig::default()
         };
         let _ = mem.take_dirty_vram_modality_updates();
         let rep = mem.sweep_quarantine_in_sleep(&q_cfg, 50);
@@ -7908,5 +8025,53 @@ mod tests {
         let after = mem.episodes_after_any_concept(&[forest_primary, forest_alt], 3);
         assert_eq!(after.len(), 1);
         assert!(after[0].active_concepts.iter().any(|&(c, _)| c == ocean));
+    }
+
+    #[test]
+    fn corpus_induced_concept_needs_second_document_before_recall() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let beach = mem.lookup_lexeme(&en, "beach").unwrap()[0].0;
+        let beach_emb = mem.concept_embedding(beach).unwrap().to_vec();
+        let mut cfg = SleepConfig::default();
+        cfg.quarantine.max_corpus_unpromoted_sleep_cycles = 3;
+
+        let corroborated = mem
+            .induce_concept("zorbexton", en.clone(), PartOfSpeech::ProperNoun, SemanticCategory::Location, &[], &[(beach, 1.0)], 1)
+            .unwrap();
+        mem.quarantine_corpus_induced(corroborated, 1);
+        let one_off = mem
+            .induce_concept("quelmarith", en.clone(), PartOfSpeech::ProperNoun, SemanticCategory::Location, &[], &[(beach, 1.0)], 1)
+            .unwrap();
+        mem.quarantine_corpus_induced(one_off, 1);
+        assert!(mem.is_quarantined(corroborated) && mem.is_quarantined(one_off));
+        assert!(!mem.concept(corroborated).unwrap().provisional);
+
+        let recall_ids = |m: &AssociativeMemory| -> Vec<ConceptId> {
+            m.recall_with_candidates(&beach_emb, &[(beach, 1.0)], &en, 8, &[(corroborated, 0.9), (one_off, 0.9)], None)
+                .1
+                .into_iter()
+                .map(|(c, _, _)| c)
+                .collect()
+        };
+        assert!(!recall_ids(&mem).contains(&corroborated));
+
+        // Repeated mentions inside the same document do not count as corroboration.
+        mem.touch_concept_sighting(corroborated, 2);
+        mem.touch_concept_sighting(corroborated, 3);
+        mem.consolidate_sleep_at_cycle_and_epoch(&cfg, &[], 1, 4);
+        assert!(mem.is_quarantined(corroborated), "same-document repeats must not promote");
+
+        // A sighting in a second, independent document promotes it at the next sleep.
+        mem.begin_new_document();
+        mem.touch_concept_sighting(corroborated, 5);
+        mem.consolidate_sleep_at_cycle_and_epoch(&cfg, &[], 2, 6);
+        assert!(!mem.is_quarantined(corroborated));
+        assert!(recall_ids(&mem).contains(&corroborated));
+
+        // The uncorroborated one-off expires after the corpus TTL.
+        mem.consolidate_sleep_at_cycle_and_epoch(&cfg, &[], 3, 7);
+        assert!(mem.concept(one_off).is_none(), "uncorroborated corpus concept must expire");
+        assert!(mem.concept(corroborated).is_some());
     }
 }

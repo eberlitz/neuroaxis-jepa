@@ -810,6 +810,7 @@ impl CognitiveEngine {
     /// study and interactive `HumanDirect` chat so neither stream bleeds working activations,
     /// discourse antecedents, JEPA wake windows, or cached slow-slot vectors into the other.
     pub fn isolate_context_boundary(&mut self) {
+        self.memory.begin_new_document();
         self.working_activations.clear();
         self.discourse_memory.clear();
         self.plasticity.flush_document_boundary();
@@ -834,6 +835,7 @@ impl CognitiveEngine {
     /// Resets document-scoped transient state (coreference antecedents, open JEPA trajectory
     /// segment, residual surface activations) at an independent curriculum item or stream switch.
     pub fn end_document_boundary(&mut self) {
+        self.memory.begin_new_document();
         self.discourse_memory.clear();
         self.plasticity.flush_document_boundary();
         self.working_activations.retain(|_, v| {
@@ -6098,5 +6100,52 @@ mod tests {
             summary.contains("traveler") || summary.contains("walked"),
             "expected temporal Q&A across alternate sense to recall preceding 'traveler walked', got: {summary}"
         );
+    }
+
+    #[test]
+    fn corpus_inductions_are_quarantined_while_chat_inductions_are_trusted() {
+        let device = Device::flex();
+        let config = WorkspaceConfig::default();
+        let model = WorkspaceModel::new(&config, &device);
+        let mem = seed_english_lexicon(config.dim);
+        let mut engine = CognitiveEngine::new(model, mem, config, device);
+        let en = LanguageTag::en();
+
+        engine
+            .step_with_source(
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "she walked toward zentrixville".to_string(),
+                },
+                RelationSource::Corpus,
+            )
+            .unwrap();
+        let corpus_cid = engine
+            .memory()
+            .resolve_lexeme(&en, "zentrixville")
+            .first()
+            .map(|&(c, _)| c)
+            .expect("corpus word induced");
+        assert!(engine.memory().is_quarantined(corpus_cid), "corpus induction must be quarantined");
+        let doc_before = engine.memory().document_seq();
+        engine.end_document_boundary();
+        assert_eq!(engine.memory().document_seq(), doc_before + 1);
+
+        engine
+            .step_with_source(
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "she walked toward morvathia".to_string(),
+                },
+                RelationSource::HumanDirect,
+            )
+            .unwrap();
+        let chat_cid = engine
+            .memory()
+            .resolve_lexeme(&en, "morvathia")
+            .first()
+            .map(|&(c, _)| c)
+            .expect("chat word induced");
+        assert!(!engine.memory().is_quarantined(chat_cid), "chat induction stays trusted");
     }
 }

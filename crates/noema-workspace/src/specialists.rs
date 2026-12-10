@@ -1406,6 +1406,9 @@ impl SyntacticRelationalSpecialist {
                 !noema_memory::is_noise_like_surface(&p.surface)
                     && !noema_memory::is_non_inducible_function_word(&p.surface)
             }) {
+                let pre_existing = memory
+                    .lookup_lexeme(lang, &pred.surface)
+                    .is_some_and(|h| !h.is_empty());
                 let assigned_id = if let Some(ec_id) = pred.emergent_category {
                     memory.induce_emergent_concept(
                         &pred.surface,
@@ -1426,6 +1429,11 @@ impl SyntacticRelationalSpecialist {
                         epoch,
                     )?
                 };
+                if !pre_existing && source == RelationSource::Corpus {
+                    // Unattended corpus inductions stay quarantined (out of recall) until
+                    // corroborated across distinct documents.
+                    memory.quarantine_corpus_induced(assigned_id, epoch);
+                }
                 if !feats.is_empty() {
                     memory.record_frame_context(assigned_id, lang.clone(), feats, epoch);
                 }
