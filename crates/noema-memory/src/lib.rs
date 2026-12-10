@@ -49,6 +49,8 @@ pub struct EpisodicTrace {
     pub consolidated: bool,
     #[serde(default)]
     pub modalities: Vec<ModalityId>,
+    #[serde(default)]
+    pub timestamp_unix_secs: u64,
 }
 
 fn default_consolidated_floor() -> f32 {
@@ -630,6 +632,8 @@ struct AssociativeMemorySnapshot {
     canonical_labels: Vec<(ConceptId, LanguageTag, String)>,
     #[serde(default)]
     quarantine: Vec<(ConceptId, QuarantineEntry)>,
+    #[serde(default)]
+    last_observed_unix_secs: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -711,6 +715,7 @@ pub struct AssociativeMemory {
     free_rows: Vec<usize>,
     pending_sense_clusters: PendingSenseClusterMap,
     last_observed_epoch: u64,
+    last_observed_unix_secs: u64,
     change_tracker: MemoryChangeTracker,
 }
 
@@ -747,7 +752,20 @@ impl AssociativeMemory {
             free_rows: Vec::new(),
             pending_sense_clusters: HashMap::new(),
             last_observed_epoch: 0,
+            last_observed_unix_secs: 0,
             change_tracker: MemoryChangeTracker::default(),
+        }
+    }
+
+    /// Last observed wall-clock Unix timestamp (seconds) recorded in memory or episodes.
+    pub fn last_observed_unix_secs(&self) -> u64 {
+        self.last_observed_unix_secs
+    }
+
+    /// Monotonically advances the recorded wall-clock Unix timestamp when `ts > 0`.
+    pub fn record_observed_unix_secs(&mut self, ts: u64) {
+        if ts > 0 {
+            self.last_observed_unix_secs = self.last_observed_unix_secs.max(ts);
         }
     }
 
@@ -1849,6 +1867,26 @@ impl AssociativeMemory {
         epoch: u64,
         modalities: Vec<ModalityId>,
     ) {
+        self.store_episodic_trace_with_modalities_and_timestamp(
+            context_vec,
+            active_concepts,
+            prediction_surprise,
+            epoch,
+            modalities,
+            0,
+        );
+    }
+
+    /// Stores a full episodic trace annotated with active [`ModalityId`]s and wall-clock `timestamp_unix_secs`.
+    pub fn store_episodic_trace_with_modalities_and_timestamp(
+        &mut self,
+        context_vec: Vec<f32>,
+        active_concepts: Vec<(ConceptId, f32)>,
+        prediction_surprise: f32,
+        epoch: u64,
+        modalities: Vec<ModalityId>,
+        timestamp_unix_secs: u64,
+    ) {
         if context_vec.len() != self.dim || self.max_episodes == 0 {
             return;
         }
@@ -1865,6 +1903,7 @@ impl AssociativeMemory {
         clean_mods.sort();
         clean_mods.dedup();
         self.last_observed_epoch = self.last_observed_epoch.max(epoch);
+        self.record_observed_unix_secs(timestamp_unix_secs);
         let ep = EpisodicTrace {
             context_vec: normalized,
             active_concepts,
@@ -1873,6 +1912,7 @@ impl AssociativeMemory {
             replay_count: 0,
             consolidated: false,
             modalities: clean_mods,
+            timestamp_unix_secs,
         };
         if self.change_tracker.episodes_written.len() >= self.max_episodes {
             self.change_tracker.episodes_written.remove(0);
@@ -1881,9 +1921,12 @@ impl AssociativeMemory {
         self.episodes.push_back(ep);
     }
 
-    /// Modern Hopfield retrieval over stored episodic context vectors:
-    /// $\text{softmax}(\beta \langle q, E^T \rangle) E$.
-    pub fn hopfield_retrieve(&self, query: &[f32], beta: f32) -> Vec<f32> {
+    fn hopfield_retrieve_with_bias(
+        &self,
+        query: &[f32],
+        beta: f32,
+        bias_fn: impl Fn(&EpisodicTrace) -> f32,
+    ) -> Vec<f32> {
         if self.episodes.is_empty() || query.len() != self.dim {
             return vec![0.0; self.dim];
         }
@@ -1896,7 +1939,7 @@ impl AssociativeMemory {
                 .zip(ep.context_vec.iter())
                 .map(|(&a, &b)| a * b)
                 .sum();
-            let logit = beta * dot;
+            let logit = beta * dot + bias_fn(ep);
             if logit > max_logit {
                 max_logit = logit;
             }
@@ -1922,6 +1965,134 @@ impl AssociativeMemory {
             }
         }
         l2_normalize(&out)
+    }
+
+    /// Modern Hopfield retrieval over stored episodic context vectors:
+    /// $\text{softmax}(\beta \langle q, E^T \rangle) E$.
+    pub fn hopfield_retrieve(&self, query: &[f32], beta: f32) -> Vec<f32> {
+        self.hopfield_retrieve_with_bias(query, beta, |_| 0.0)
+    }
+
+    /// Recency-biased Modern Hopfield retrieval adding an exponential wall-clock recency bonus
+    /// for timestamped episodes while leaving legacy `timestamp_unix_secs == 0` traces unpenalized.
+    pub fn hopfield_retrieve_recency_weighted(
+        &self,
+        query: &[f32],
+        beta: f32,
+        now_unix_secs: u64,
+        recency_weight: f32,
+        half_life_secs: f32,
+    ) -> Vec<f32> {
+        self.hopfield_retrieve_with_bias(query, beta, |ep| {
+            if now_unix_secs > 0
+                && ep.timestamp_unix_secs > 0
+                && recency_weight > 0.0
+                && recency_weight.is_finite()
+                && half_life_secs.is_finite()
+                && half_life_secs > 1e-3
+            {
+                let age_secs = now_unix_secs.saturating_sub(ep.timestamp_unix_secs) as f32;
+                recency_weight * (-age_secs * std::f32::consts::LN_2 / half_life_secs).exp()
+            } else {
+                0.0
+            }
+        })
+    }
+
+    fn episode_matches_concept(&self, ep: &EpisodicTrace, canon_target: ConceptId) -> bool {
+        ep.active_concepts
+            .iter()
+            .any(|&(c, w)| w > 0.0 && self.canonical_id(c) == canon_target)
+    }
+
+    /// Returns the most recent episodic trace involving canonical `target`.
+    pub fn latest_episode_for_concept(&self, target: ConceptId) -> Option<&EpisodicTrace> {
+        let canon = self.canonical_id(target);
+        self.episodes
+            .iter()
+            .rev()
+            .find(|ep| self.episode_matches_concept(ep, canon))
+    }
+
+    /// Returns up to `limit` immediately preceding episodes (newest-first) before the latest
+    /// occurrence of canonical `target`.
+    pub fn episodes_before_concept(&self, target: ConceptId, limit: usize) -> Vec<&EpisodicTrace> {
+        if limit == 0 || self.episodes.is_empty() {
+            return Vec::new();
+        }
+        let canon = self.canonical_id(target);
+        let Some(idx) = self
+            .episodes
+            .iter()
+            .rposition(|ep| self.episode_matches_concept(ep, canon))
+        else {
+            return Vec::new();
+        };
+        self.episodes.range(0..idx).rev().take(limit).collect()
+    }
+
+    /// Returns up to `limit` subsequent episodes (chronological order) following the latest
+    /// occurrence of canonical `target` that has subsequent episodes (falling back to latest occurrence).
+    pub fn episodes_after_concept(&self, target: ConceptId, limit: usize) -> Vec<&EpisodicTrace> {
+        if limit == 0 || self.episodes.is_empty() {
+            return Vec::new();
+        }
+        let canon = self.canonical_id(target);
+        let len = self.episodes.len();
+        let Some(idx) = self
+            .episodes
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(i, ep)| *i + 1 < len && self.episode_matches_concept(ep, canon))
+            .map(|(i, _)| i)
+            .or_else(|| {
+                self.episodes
+                    .iter()
+                    .rposition(|ep| self.episode_matches_concept(ep, canon))
+            })
+        else {
+            return Vec::new();
+        };
+        ((idx + 1)..len)
+            .take(limit)
+            .filter_map(|i| self.episodes.get(i))
+            .collect()
+    }
+
+    /// Collects ordered multi-scale episode index pairs `(i, j, dt_secs)` with `i < j` and `dt_secs > 0`.
+    pub fn timestamped_episode_pairs(&self, max_pairs: usize) -> Vec<(usize, usize, f32)> {
+        if max_pairs == 0 || self.episodes.len() < 2 {
+            return Vec::new();
+        }
+        let n = self.episodes.len();
+        let mut pairs = Vec::with_capacity(max_pairs.min(n * 4));
+        for gap in [1usize, 2, 4, 8, 16, 32, 64] {
+            if gap >= n || pairs.len() >= max_pairs {
+                break;
+            }
+            for i in (0..(n - gap)).rev() {
+                if pairs.len() >= max_pairs {
+                    break;
+                }
+                let j = i + gap;
+                let a = &self.episodes[i];
+                let b = &self.episodes[j];
+                let dt = if a.timestamp_unix_secs > 0
+                    && b.timestamp_unix_secs > a.timestamp_unix_secs
+                {
+                    (b.timestamp_unix_secs - a.timestamp_unix_secs) as f32
+                } else if b.origin_epoch > a.origin_epoch {
+                    (b.origin_epoch - a.origin_epoch) as f32
+                } else {
+                    0.0
+                };
+                if dt > 0.0 && dt.is_finite() {
+                    pairs.push((i, j, dt));
+                }
+            }
+        }
+        pairs
     }
 
     /// Combines Hebbian spreading activation, conceptual embedding similarity, and
@@ -4662,6 +4833,7 @@ impl AssociativeMemory {
             identity_evidence,
             canonical_labels,
             quarantine,
+            last_observed_unix_secs: self.last_observed_unix_secs,
         };
 
         let tmp_path = path.with_extension("cbor.part");
@@ -4808,6 +4980,13 @@ impl AssociativeMemory {
             .filter(|(cid, _)| concepts.contains_key(cid))
             .collect();
         let relations_len = snap.relations.len();
+        let max_ep_ts = snap
+            .episodes
+            .iter()
+            .map(|e| e.timestamp_unix_secs)
+            .max()
+            .unwrap_or(0);
+        let last_observed_unix_secs = snap.last_observed_unix_secs.max(max_ep_ts);
 
         let mut mem = Self {
             dim: snap.dim,
@@ -4838,6 +5017,7 @@ impl AssociativeMemory {
             free_rows,
             pending_sense_clusters: HashMap::new(),
             last_observed_epoch: 0,
+            last_observed_unix_secs,
             change_tracker: MemoryChangeTracker::default(),
         };
         mem.rebuild_relations_index();
@@ -5165,6 +5345,7 @@ impl AssociativeMemory {
         MemoryDeltaFrame {
             seq,
             epoch,
+            last_observed_unix_secs: self.last_observed_unix_secs,
             next_id: self.next_id,
             next_category_id: self.next_category_id,
             global_synapse_decay_factor: self.change_tracker.global_synapse_decay_factor,
@@ -5332,6 +5513,7 @@ impl AssociativeMemory {
             while self.episodes.len() >= self.max_episodes {
                 self.episodes.pop_front();
             }
+            self.last_observed_unix_secs = self.last_observed_unix_secs.max(ep.timestamp_unix_secs);
             self.episodes.push_back(ep.clone());
         }
         for &(ep_epoch, rc, cons) in &frame.episode_updates {
@@ -5375,6 +5557,7 @@ impl AssociativeMemory {
             self.rebuild_relations_index();
         }
         self.last_observed_epoch = self.last_observed_epoch.max(frame.epoch);
+        self.last_observed_unix_secs = self.last_observed_unix_secs.max(frame.last_observed_unix_secs);
         Ok(())
     }
 }
@@ -7051,5 +7234,158 @@ mod tests {
         // Identical English loanwords/homographs MUST remain separate.
         assert_ne!(mem.canonical_id(pt_sun_loan), en_sun);
         assert_ne!(mem.canonical_id(pt_rust_loan), en_rust);
+    }
+
+    #[test]
+    fn timestamped_episodes_roundtrip_cbor_and_wal_with_legacy_defaults() {
+        let dim = 32;
+        let mut mem = seed_english_lexicon(dim);
+        let ts_ep1 = 1_750_000_100u64;
+        let ts_ep2 = 1_750_000_250u64;
+        let beach = mem
+            .lookup_lexeme(&LanguageTag::en(), "beach")
+            .unwrap()[0]
+            .0;
+
+        mem.store_episodic_trace_with_modalities_and_timestamp(
+            deterministic_unit_vec(101, dim),
+            vec![(beach, 0.9)],
+            0.5,
+            10,
+            vec![ModalityId::vision()],
+            ts_ep1,
+        );
+
+        let dir = std::env::temp_dir().join("noema_test_m21a_wal");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wal_cfg = crate::journal::WalConfig::default();
+        crate::journal::IncrementalMemoryStore::save_base(&dir, &mut mem).unwrap();
+
+        // Append a second timestamped episode via delta WAL frame.
+        mem.store_episodic_trace_with_modalities_and_timestamp(
+            deterministic_unit_vec(102, dim),
+            vec![(beach, 1.0)],
+            0.7,
+            15,
+            vec![ModalityId::text(), ModalityId::time()],
+            ts_ep2,
+        );
+        let _ = crate::journal::IncrementalMemoryStore::append_delta(&dir, &mut mem, 15, &wal_cfg)
+            .unwrap();
+
+        let (reloaded, rep) = crate::journal::IncrementalMemoryStore::load_with_wal(&dir).unwrap();
+        assert_eq!(rep.replayed_frames, 1);
+        assert_eq!(reloaded.last_observed_unix_secs(), ts_ep2);
+        assert_eq!(reloaded.episode_count(), 2);
+        assert_eq!(reloaded.episodes()[0].timestamp_unix_secs, ts_ep1);
+        assert_eq!(reloaded.episodes()[1].timestamp_unix_secs, ts_ep2);
+        assert!(reloaded.episodes()[1].modalities.contains(&ModalityId::time()));
+
+        // Verify serde/CBOR backwards-compatibility when new timestamp fields are omitted.
+        let legacy_json = serde_json::json!({
+            "context_vec": vec![0.0f32; dim],
+            "active_concepts": [],
+            "prediction_surprise": 0.25,
+            "origin_epoch": 3,
+            "replay_count": 0,
+            "consolidated": false,
+            "modalities": []
+        });
+        let legacy_ep: EpisodicTrace = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy_ep.timestamp_unix_secs, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recency_weighted_hopfield_prefers_newer_matching_episode() {
+        let dim = 32;
+        let mut mem = AssociativeMemory::new(dim);
+        let old_vec = deterministic_unit_vec(10, dim);
+        let new_vec = deterministic_unit_vec(20, dim);
+        let query = blend_unit_vecs(&[(&old_vec, 1.0), (&new_vec, 1.0)], dim);
+
+        let now = 1_750_010_000u64;
+        mem.store_episodic_trace_with_modalities_and_timestamp(
+            old_vec.clone(),
+            Vec::new(),
+            0.5,
+            1,
+            vec![ModalityId::text()],
+            now - 86_400,
+        );
+        mem.store_episodic_trace_with_modalities_and_timestamp(
+            new_vec.clone(),
+            Vec::new(),
+            0.5,
+            2,
+            vec![ModalityId::text()],
+            now - 10,
+        );
+
+        let uniform = mem.hopfield_retrieve(&query, 2.0);
+        let recency = mem.hopfield_retrieve_recency_weighted(&query, 2.0, now, 2.5, 3600.0);
+        let sim_new_rec = noema_core::cosine_similarity(&recency, &new_vec);
+        let sim_old_rec = noema_core::cosine_similarity(&recency, &old_vec);
+        let sim_new_uni = noema_core::cosine_similarity(&uniform, &new_vec);
+        assert!(
+            sim_new_rec > sim_old_rec && sim_new_rec > sim_new_uni + 0.1,
+            "expected recency retrieval to prefer newer trace: new={sim_new_rec}, old={sim_old_rec}, uni={sim_new_uni}"
+        );
+    }
+
+    #[test]
+    fn temporal_episode_ordering_queries_before_after_and_pairs() {
+        let dim = 32;
+        let mut mem = seed_english_lexicon(dim);
+        let en = LanguageTag::en();
+        let beach = mem.lookup_lexeme(&en, "beach").unwrap()[0].0;
+        let forest = mem.lookup_lexeme(&en, "forest").unwrap()[0].0;
+        let ocean = mem.lookup_lexeme(&en, "ocean").unwrap()[0].0;
+
+        let t0 = 1_750_000_000u64;
+        mem.store_episodic_trace_with_modalities_and_timestamp(
+            deterministic_unit_vec(1, dim),
+            vec![(beach, 1.0)],
+            0.3,
+            1,
+            vec![ModalityId::vision()],
+            t0,
+        );
+        mem.store_episodic_trace_with_modalities_and_timestamp(
+            deterministic_unit_vec(2, dim),
+            vec![(forest, 1.0)],
+            0.4,
+            2,
+            vec![ModalityId::text()],
+            t0 + 60,
+        );
+        mem.store_episodic_trace_with_modalities_and_timestamp(
+            deterministic_unit_vec(3, dim),
+            vec![(ocean, 1.0)],
+            0.5,
+            3,
+            vec![ModalityId::audio()],
+            t0 + 180,
+        );
+
+        let latest = mem.latest_episode_for_concept(forest).unwrap();
+        assert_eq!(latest.timestamp_unix_secs, t0 + 60);
+
+        let before = mem.episodes_before_concept(ocean, 4);
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[0].timestamp_unix_secs, t0 + 60);
+        assert_eq!(before[1].timestamp_unix_secs, t0);
+
+        let after = mem.episodes_after_concept(beach, 4);
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0].timestamp_unix_secs, t0 + 60);
+        assert_eq!(after[1].timestamp_unix_secs, t0 + 180);
+
+        let pairs = mem.timestamped_episode_pairs(16);
+        assert!(!pairs.is_empty());
+        assert!(pairs.iter().all(|&(i, j, dt)| i < j && dt > 0.0));
+        assert!(pairs.iter().any(|&(i, j, dt)| i == 0 && j == 2 && (dt - 180.0).abs() < 1e-3));
     }
 }

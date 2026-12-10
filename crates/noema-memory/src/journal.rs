@@ -41,6 +41,8 @@ pub type DeltaLexemeEntry = (LanguageTag, String, Vec<(ConceptId, f32)>);
 pub struct MemoryDeltaFrame {
     pub seq: u64,
     pub epoch: u64,
+    #[serde(default)]
+    pub last_observed_unix_secs: u64,
     pub next_id: u32,
     pub next_category_id: u32,
     pub global_synapse_decay_factor: f32,

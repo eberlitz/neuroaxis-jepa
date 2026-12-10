@@ -1901,6 +1901,9 @@ impl CognitiveEngine {
             policy_probs,
             free_energy,
             epistemic_dispersion,
+            elapsed_dt_secs: 0.0,
+            subjective_time_density: 0.0,
+            timestamp_unix_secs: 0,
             actions,
         })
     }

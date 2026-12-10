@@ -25,6 +25,9 @@ pub const MAX_SENSORY_ENTITIES: usize = 8;
 /// Multi-scale horizon conditioning width accepted by `WorkspaceModel::dt_proj` (`HEPA`).
 pub const DT_COND_DIM: usize = 8;
 
+/// Cyclic wall-clock + multi-scale time-cell + subjective density descriptor width (`ModalityId::time()`).
+pub const TIME_CELL_FEAT_DIM: usize = 24;
+
 /// Compact asymmetric quasimetric / progression coordinate width (`Intrinsic-Energy JEPA` / `SD-JEPA`).
 pub const PROGRESS_DIM: usize = 32;
 
@@ -137,6 +140,10 @@ impl ModalityId {
 
     pub fn sensor() -> Self {
         Self("sensor".to_string())
+    }
+
+    pub fn time() -> Self {
+        Self("time".to_string())
     }
 
     /// Returns the modality tag string slice.
@@ -556,6 +563,12 @@ pub struct EpochTelemetry {
     pub free_energy: f32,
     #[serde(default)]
     pub epistemic_dispersion: f32,
+    #[serde(default)]
+    pub elapsed_dt_secs: f32,
+    #[serde(default)]
+    pub subjective_time_density: f32,
+    #[serde(default)]
+    pub timestamp_unix_secs: u64,
     pub actions: Vec<CognitiveAction>,
 }
 
@@ -1122,6 +1135,111 @@ pub fn encode_dt_features(dt: f32) -> [f32; DT_COND_DIM] {
     ]
 }
 
+/// Returns current wall-clock Unix seconds (`0` if system clock precedes the Unix epoch).
+pub fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Computes continuous exponential decay factor $e^{-\Delta t / \tau}$ clipped to `[0.0, 1.0]`.
+pub fn exponential_decay_factor(dt_secs: f32, tau_secs: f32) -> f32 {
+    if !dt_secs.is_finite() || dt_secs <= 0.0 {
+        return 1.0;
+    }
+    if !tau_secs.is_finite() || tau_secs <= 1e-6 {
+        return 0.0;
+    }
+    (-dt_secs / tau_secs).exp().clamp(0.0, 1.0)
+}
+
+/// Encodes wall-clock circadian/calendar harmonics (10 dims), 4 multi-scale log/exponential
+/// time-cell intervals (`dt_tick`, `dt_last_user`, `dt_last_novel`, `dt_last_sleep`, 12 dims),
+/// and subjective cognitive time density (2 dims) into `[TIME_CELL_FEAT_DIM]`.
+pub fn encode_time_cells(
+    unix_secs: u64,
+    dt_tick_secs: f32,
+    dt_last_user_secs: f32,
+    dt_last_novel_secs: f32,
+    dt_last_sleep_secs: f32,
+    subjective_density: f32,
+) -> [f32; TIME_CELL_FEAT_DIM] {
+    let mut out = [0.0f32; TIME_CELL_FEAT_DIM];
+    let periods: [u64; 5] = [60, 3_600, 86_400, 604_800, 31_557_600];
+    for (idx, &p) in periods.iter().enumerate() {
+        let phase = std::f64::consts::TAU * ((unix_secs % p) as f64 / (p as f64));
+        let p32 = phase as f32;
+        out[idx * 2] = p32.sin();
+        out[idx * 2 + 1] = p32.cos();
+    }
+
+    let intervals = [
+        dt_tick_secs,
+        dt_last_user_secs,
+        dt_last_novel_secs,
+        dt_last_sleep_secs,
+    ];
+    for (idx, &raw_dt) in intervals.iter().enumerate() {
+        let dt = if raw_dt.is_finite() {
+            raw_dt.max(0.0)
+        } else {
+            0.0
+        };
+        let base = 10 + idx * 3;
+        out[base] = (dt.ln_1p() / 10.0).clamp(0.0, 1.5);
+        out[base + 1] = 1.0 - (-dt / 60.0).exp();
+        out[base + 2] = 1.0 - (-dt / 3600.0).exp();
+    }
+
+    let d = if subjective_density.is_finite() {
+        subjective_density.clamp(0.0, 10.0)
+    } else {
+        0.0
+    };
+    out[22] = (d.ln_1p() / 2.5).clamp(0.0, 1.5);
+    out[23] = d / (1.0 + d);
+    out
+}
+
+/// Formats an elapsed duration in seconds cleanly for EN or PT temporal answers.
+pub fn format_relative_duration(delta_secs: u64, is_pt: bool) -> String {
+    if delta_secs < 5 {
+        if is_pt {
+            "agora mesmo".to_string()
+        } else {
+            "just now".to_string()
+        }
+    } else if delta_secs < 60 {
+        if is_pt {
+            format!("há {delta_secs}s")
+        } else {
+            format!("{delta_secs}s ago")
+        }
+    } else if delta_secs < 3_600 {
+        let mins = delta_secs / 60;
+        if is_pt {
+            format!("há {mins} min")
+        } else {
+            format!("{mins}m ago")
+        }
+    } else if delta_secs < 86_400 {
+        let hours = delta_secs / 3_600;
+        if is_pt {
+            format!("há {hours}h")
+        } else {
+            format!("{hours}h ago")
+        }
+    } else {
+        let days = delta_secs / 86_400;
+        if is_pt {
+            format!("há {days} dias")
+        } else {
+            format!("{days}d ago")
+        }
+    }
+}
+
 /// Blends weighted vectors and L2-normalizes the result.
 pub fn blend_unit_vecs(weighted: &[(&[f32], f32)], dim: usize) -> Vec<f32> {
     let mut acc = vec![0.0f32; dim];
@@ -1331,5 +1449,46 @@ mod tests {
         let o_vec = encode_motor_action_cond(&orient);
         assert_eq!(o_vec, [0.0, 0.8, 0.0, 0.5, 1.0, 0.0, 0.0, 0.0]);
         assert_ne!(a_vec, o_vec);
+    }
+
+    #[test]
+    fn time_cells_distinguish_circadian_phase_and_pause_scales() {
+        let base_ts = 1_700_000_000u64;
+        let morning = encode_time_cells(base_ts, 0.1, 2.0, 5.0, 120.0, 1.2);
+        let later_day = encode_time_cells(base_ts + 21_600, 0.1, 2.0, 5.0, 120.0, 1.2);
+        let long_pause = encode_time_cells(base_ts, 28_800.0, 28_800.0, 28_800.0, 28_800.0, 0.05);
+
+        assert!(morning.iter().all(|v| v.is_finite() && v.abs() <= 1.5));
+        assert!(later_day.iter().all(|v| v.is_finite() && v.abs() <= 1.5));
+        assert!(long_pause.iter().all(|v| v.is_finite() && v.abs() <= 1.5));
+        assert_ne!(morning, later_day);
+        assert_ne!(morning, long_pause);
+        assert!(long_pause[10] > morning[10]);
+        assert!(morning[22] > long_pause[22]);
+    }
+
+    #[test]
+    fn exponential_decay_is_tick_rate_invariant() {
+        let one_step = exponential_decay_factor(10.0, 5.0);
+        let ten_steps = (0..10)
+            .fold(1.0f32, |acc, _| acc * exponential_decay_factor(1.0, 5.0));
+        assert!((one_step - ten_steps).abs() < 1e-5, "{one_step} vs {ten_steps}");
+        assert_eq!(exponential_decay_factor(0.0, 5.0), 1.0);
+        assert_eq!(exponential_decay_factor(f32::NAN, 5.0), 1.0);
+        assert_eq!(exponential_decay_factor(5.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn format_relative_duration_covers_en_and_pt_scales() {
+        assert_eq!(format_relative_duration(2, false), "just now");
+        assert_eq!(format_relative_duration(2, true), "agora mesmo");
+        assert_eq!(format_relative_duration(45, false), "45s ago");
+        assert_eq!(format_relative_duration(45, true), "há 45s");
+        assert_eq!(format_relative_duration(180, false), "3m ago");
+        assert_eq!(format_relative_duration(180, true), "há 3 min");
+        assert_eq!(format_relative_duration(7200, false), "2h ago");
+        assert_eq!(format_relative_duration(7200, true), "há 2h");
+        assert_eq!(format_relative_duration(172_800, false), "2d ago");
+        assert_eq!(format_relative_duration(172_800, true), "há 2 dias");
     }
 }
