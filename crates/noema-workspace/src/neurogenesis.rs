@@ -280,6 +280,41 @@ impl DynamicRimPool {
         self.base = base;
     }
 
+    /// Clones the base RIM bank and all dynamically spawned specialist modules onto `target_device`
+    /// in inference mode (omitting wake replay buffers) for zero-stall host CPU mirroring.
+    pub fn clone_for_inference_device(&self, target_device: &Device) -> Self {
+        let infer_dev = target_device.clone().without_autodiff();
+        let dynamic = self
+            .dynamic
+            .iter()
+            .map(|spec| DynamicRimSpecialist {
+                id: spec.id,
+                name: spec.name.clone(),
+                module: spec.module.clone().valid().to_device(&infer_dev),
+                domain_centroid: spec.domain_centroid.clone(),
+                init_router_key: spec.init_router_key.clone(),
+                origin_sleep_cycle: spec.origin_sleep_cycle,
+                origin_epoch: spec.origin_epoch,
+                activations_since_last_sleep: spec.activations_since_last_sleep,
+                total_activations: spec.total_activations,
+                idle_sleep_cycles: spec.idle_sleep_cycles,
+                last_write_loss: spec.last_write_loss,
+            })
+            .collect();
+        let mut cloned = Self {
+            base: self.base.clone().valid().to_device(&infer_dev),
+            dynamic,
+            next_specialist_id: self.next_specialist_id,
+            config: self.config.clone(),
+            novelty_buffer: VecDeque::new(),
+            baseline_replay: VecDeque::new(),
+            cached_init_keys_t: None,
+            cached_centroids_t: None,
+        };
+        cloned.rebuild_gpu_caches(&infer_dev);
+        cloned
+    }
+
     /// Active neurogenesis configuration.
     pub fn config(&self) -> &NeurogenesisConfig {
         &self.config

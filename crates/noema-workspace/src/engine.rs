@@ -45,6 +45,17 @@ use crate::speech_decoder::{
 };
 use crate::vram_memory::VramMemoryIndex;
 
+#[derive(Debug, Clone)]
+struct HostStepFastPath {
+    device: Device,
+    model: WorkspaceModel,
+    rim_pool: DynamicRimPool,
+    policy: ActiveInferencePolicy,
+    rim_slot_gate_mat: Tensor<2>,
+    slots: Tensor<2>,
+    rim_states: Tensor<2>,
+}
+
 /// Output of an adaptive multi-hop internal JEPA reasoning rollout (`StepJEPA` / `Metro-WM`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LatentReasoningTrace {
@@ -108,6 +119,7 @@ pub struct CognitiveEngine {
     last_sleep_unix_secs: u64,
     subjective_time_density: f32,
     last_time_frame: Option<SensoryFrame>,
+    host_fast_path: Option<HostStepFastPath>,
     epoch: u64,
     device: Device,
 }
@@ -197,9 +209,239 @@ impl CognitiveEngine {
             last_sleep_unix_secs: now_unix,
             subjective_time_density: 0.0,
             last_time_frame: None,
+            host_fast_path: None,
             epoch: 0,
             device: infer_device,
         }
+    }
+
+    fn build_host_fast_path(&self) -> HostStepFastPath {
+        let cpu = Device::flex().without_autodiff();
+        let k_slots = self.config.num_slots.max(1);
+        let rim_slot_gate_mat = Tensor::<2>::from_data(
+            TensorData::new(rim_slot_gate_matrix(k_slots), [RIM_GATE_DIM, k_slots]),
+            &cpu,
+        );
+        HostStepFastPath {
+            model: self.model.clone().valid().to_device(&cpu),
+            rim_pool: self.rim_pool.clone_for_inference_device(&cpu),
+            policy: self.policy.clone().valid().to_device(&cpu),
+            rim_slot_gate_mat,
+            slots: self.slots.clone().to_device(&cpu),
+            rim_states: self.rim_states.clone().to_device(&cpu),
+            device: cpu,
+        }
+    }
+
+    fn sync_host_state_back_to_device(&mut self) {
+        if let Some(ref hfp) = self.host_fast_path {
+            self.slots = hfp.slots.clone().to_device(&self.device);
+            self.rim_states = hfp.rim_states.clone().to_device(&self.device);
+        }
+    }
+
+    fn refresh_host_fast_path_if_enabled(&mut self) {
+        if self.host_fast_path.is_some() {
+            self.host_fast_path = Some(self.build_host_fast_path());
+        }
+    }
+
+    /// Enables or disables the optional zero-stall `B=1` host CPU fast-path (`Device::flex()`)
+    /// for wake workspace/RIM/policy inference while keeping `VramMemoryIndex` GEMMs and
+    /// sleep autodiff on `self.device`.
+    pub fn with_host_fast_path(mut self, enabled: bool) -> Self {
+        self.set_host_fast_path(enabled);
+        self
+    }
+
+    /// Toggles the optional zero-stall `B=1` host CPU fast-path live, migrating `slots` and
+    /// `rim_states` seamlessly with `< 1e-4` numerical continuity.
+    pub fn set_host_fast_path(&mut self, enabled: bool) {
+        if enabled {
+            if self.host_fast_path.is_none() {
+                self.host_fast_path = Some(self.build_host_fast_path());
+            }
+        } else if self.host_fast_path.is_some() {
+            self.sync_host_state_back_to_device();
+            self.host_fast_path = None;
+        }
+    }
+
+    /// Returns `true` when `B=1` wake workspace/RIM/policy steps execute on the host CPU mirror.
+    pub fn host_fast_path_enabled(&self) -> bool {
+        self.host_fast_path.is_some()
+    }
+
+    /// Dry-run parity check comparing one `B=1` RIM + WorkspaceModel + ActiveInferencePolicy step on
+    /// `self.device` vs the host CPU fast-path mirror, returning max absolute element-wise delta.
+    pub fn measure_host_fast_path_max_diff(&self) -> Result<f32, WorkspaceError> {
+        let dim = self.config.dim;
+        let k_slots = self.config.num_slots.max(1);
+        let slots_len = k_slots * dim;
+        let total_rims = self.rim_pool.total_specialists();
+        let sen_probe = noema_core::deterministic_unit_vec(101, dim);
+        let mem_probe = noema_core::deterministic_unit_vec(202, dim);
+        let ctx_probe = noema_core::deterministic_unit_vec(303, dim);
+        let sp0 = noema_core::deterministic_unit_vec(401, dim);
+        let sp1 = noema_core::deterministic_unit_vec(402, dim);
+        let sp2 = noema_core::deterministic_unit_vec(403, dim);
+        let sp3 = noema_core::deterministic_unit_vec(404, dim);
+        let ent0 = noema_core::deterministic_unit_vec(501, dim);
+        let ent1 = noema_core::deterministic_unit_vec(502, dim);
+        let cues = RimCueFeatures {
+            has_text: 1.0,
+            has_visual: 1.0,
+            is_multimodal: 1.0,
+            is_idle: 0.0,
+            unknown_ratio: 0.1,
+            surprise_norm: 0.4,
+            memory_activity: 0.65,
+            context_persistence: 0.5,
+        };
+        let policy_cues = PolicyCueFeatures {
+            is_idle: 0.0,
+            has_text: 1.0,
+            has_visual: 1.0,
+            unknown_ratio: 0.1,
+            surprise_norm: 0.4,
+            top_active_strength: 0.8,
+            top_recall_strength: 0.65,
+            idle_streak_norm: 0.0,
+        };
+        let act_vec = [0.25f32; ACTION_COND_DIM];
+        let dt_vec = encode_dt_features(2.0);
+
+        let dev_slots = if let Some(ref hfp) = self.host_fast_path {
+            hfp.slots.clone().to_device(&self.device)
+        } else {
+            self.slots.clone()
+        };
+        let dev_rim_states = if let Some(ref hfp) = self.host_fast_path {
+            hfp.rim_states.clone().to_device(&self.device)
+        } else {
+            self.rim_states.clone()
+        };
+
+        let run_probe = |dev: &Device,
+                         mdl: &WorkspaceModel,
+                         rim: &DynamicRimPool,
+                         pol: &ActiveInferencePolicy,
+                         gate_mat: &Tensor<2>,
+                         slots_t: &Tensor<2>,
+                         rim_st: &Tensor<2>|
+         -> Result<Vec<f32>, WorkspaceError> {
+            let mut host = Vec::with_capacity(9 * dim);
+            host.extend_from_slice(&sen_probe);
+            host.extend_from_slice(&mem_probe);
+            host.extend_from_slice(&ctx_probe);
+            host.extend_from_slice(&sp0);
+            host.extend_from_slice(&sp1);
+            host.extend_from_slice(&sp2);
+            host.extend_from_slice(&sp3);
+            host.extend_from_slice(&ent0);
+            host.extend_from_slice(&ent1);
+            let packed = Tensor::<2>::from_data(TensorData::new(host, [9, dim]), dev);
+            let s_t = packed.clone().slice([0..1, 0..dim]);
+            let m_t = packed.clone().slice([1..2, 0..dim]);
+            let c_t = packed.clone().slice([2..3, 0..dim]);
+            let sp = [
+                packed.clone().slice([3..4, 0..dim]),
+                packed.clone().slice([4..5, 0..dim]),
+                packed.clone().slice([5..6, 0..dim]),
+                packed.clone().slice([6..7, 0..dim]),
+            ];
+            let ents_t = packed.slice([7..9, 0..dim]).unsqueeze_dim::<3>(0);
+
+            let (_n_rim, _w_write, sparse_w) =
+                rim.forward_step_single(rim_st.clone(), s_t, m_t.clone(), c_t, &sp, cues);
+            let rim_scale = self.rim_write_scale.clamp(0.0, 2.0);
+            let slot_bias = if rim_scale <= 1e-6 {
+                None
+            } else {
+                Some(rim_routing_slot_bias_with_mat(&sparse_w, gate_mat, rim_scale))
+            };
+            let act_t = Some(Tensor::<2>::from_data(
+                TensorData::new(act_vec.to_vec(), [1, ACTION_COND_DIM]),
+                dev,
+            ));
+            let dt_t = Some(Tensor::<2>::from_data(
+                TensorData::new(dt_vec.to_vec(), [1, DT_COND_DIM]),
+                dev,
+            ));
+            let (next_slots, next_pred, next_ctx, disp_t) = mdl.forward_step_single_entities(
+                slots_t.clone(),
+                ents_t,
+                None,
+                m_t,
+                act_t,
+                dt_t,
+                slot_bias,
+            );
+            let cue_t = Tensor::<2>::from_data(
+                TensorData::new(policy_cues.to_vec().to_vec(), [1, POLICY_CUE_DIM]),
+                dev,
+            );
+            let g_t = Tensor::<2>::from_data(
+                TensorData::new(
+                    policy_cues.expected_free_energy().to_vec(),
+                    [1, NUM_POLICY_ACTIONS],
+                ),
+                dev,
+            );
+            let (probs_t, _val_t, fe_t) =
+                pol.forward_step(next_slots.clone().mean_dim(0), next_ctx.clone(), cue_t, g_t);
+            let combined = Tensor::cat(
+                vec![
+                    next_slots.reshape([slots_len]),
+                    next_pred.reshape([dim]),
+                    next_ctx.reshape([dim]),
+                    sparse_w.reshape([total_rims]),
+                    probs_t.reshape([NUM_POLICY_ACTIONS]),
+                    fe_t.reshape([1]),
+                    disp_t.reshape([1]),
+                ],
+                0,
+            );
+            combined
+                .try_into_data()
+                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+                .try_to_vec::<f32>()
+                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))
+        };
+
+        let dev_vals = run_probe(
+            &self.device,
+            &self.model,
+            &self.rim_pool,
+            &self.policy,
+            &self.rim_slot_gate_mat,
+            &dev_slots,
+            &dev_rim_states,
+        )?;
+        let owned_cpu;
+        let hfp = match self.host_fast_path {
+            Some(ref existing) => existing,
+            None => {
+                owned_cpu = self.build_host_fast_path();
+                &owned_cpu
+            }
+        };
+        let cpu_vals = run_probe(
+            &hfp.device,
+            &hfp.model,
+            &hfp.rim_pool,
+            &hfp.policy,
+            &hfp.rim_slot_gate_mat,
+            &hfp.slots,
+            &hfp.rim_states,
+        )?;
+
+        let max_diff = dev_vals
+            .iter()
+            .zip(cpu_vals.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        Ok(max_diff)
     }
 
     /// Replaces the default base RIM specialist bank (converting weights to inference mode).
@@ -218,6 +460,7 @@ impl CognitiveEngine {
 
     /// Ensures `rim_states` row count matches `self.rim_pool.total_specialists()`.
     pub fn sync_rim_states_shape(&mut self) {
+        self.sync_host_state_back_to_device();
         let target_rows = self.rim_pool.total_specialists();
         let cur_rows = self.rim_states.dims()[0];
         let dim = self.config.dim;
@@ -227,6 +470,7 @@ impl CognitiveEngine {
         } else if cur_rows > target_rows && target_rows > 0 {
             self.rim_states = self.rim_states.clone().slice([0..target_rows, 0..dim]);
         }
+        self.refresh_host_fast_path_if_enabled();
     }
 
     /// Immutable access to the dynamic RIM pool (base 4 + spawned specialists).
@@ -252,6 +496,7 @@ impl CognitiveEngine {
     /// Replaces the default Active Inference policy head (converting weights to inference mode).
     pub fn with_policy(mut self, policy: ActiveInferencePolicy) -> Self {
         self.policy = policy.valid().to_device(&self.device);
+        self.refresh_host_fast_path_if_enabled();
         self
     }
 
@@ -262,7 +507,9 @@ impl CognitiveEngine {
 
     /// Replaces the live Active Inference policy head cleanly (converted to inference mode).
     pub fn replace_policy(&mut self, policy: ActiveInferencePolicy) {
+        self.sync_host_state_back_to_device();
         self.policy = policy.valid().to_device(&self.device);
+        self.refresh_host_fast_path_if_enabled();
     }
 
     /// Attaches a zero-stall neural Speech Decoder ("Broca's Area") cache for output synthesis.
@@ -288,7 +535,9 @@ impl CognitiveEngine {
 
     /// Replaces the live Global Workspace + JEPA world model cleanly (converted to inference mode).
     pub fn replace_workspace_model(&mut self, model: WorkspaceModel) {
+        self.sync_host_state_back_to_device();
         self.model = model.valid().to_device(&self.device);
+        self.refresh_host_fast_path_if_enabled();
     }
 
     /// Active Global Workspace dimension & slot configuration.
@@ -434,18 +683,33 @@ impl CognitiveEngine {
             self.nominal_tick_secs
         };
         let dt_ratio = (safe_horizon / self.nominal_tick_secs.max(1e-3)).clamp(1.0, 1e6);
-        let dt_cond_t = if dt_ratio > 1.05 {
-            let feats = encode_dt_features(dt_ratio);
-            Some(Tensor::<2>::from_data(
-                TensorData::new(feats.to_vec(), [1, DT_COND_DIM]),
-                &self.device,
-            ))
+        let (pred_next_t, disp_t) = if let Some(ref hfp) = self.host_fast_path {
+            let dt_cond_h = if dt_ratio > 1.05 {
+                let feats = encode_dt_features(dt_ratio);
+                Some(Tensor::<2>::from_data(
+                    TensorData::new(feats.to_vec(), [1, DT_COND_DIM]),
+                    &hfp.device,
+                ))
+            } else {
+                None
+            };
+            let slots_3d = hfp.slots.clone().unsqueeze_dim::<3>(0);
+            let (pn, _, _, _, d) = hfp.model.predict_branches_at_horizon(&slots_3d, dt_cond_h);
+            (pn, d)
         } else {
-            None
+            let dt_cond_t = if dt_ratio > 1.05 {
+                let feats = encode_dt_features(dt_ratio);
+                Some(Tensor::<2>::from_data(
+                    TensorData::new(feats.to_vec(), [1, DT_COND_DIM]),
+                    &self.device,
+                ))
+            } else {
+                None
+            };
+            let slots_3d = self.slots.clone().unsqueeze_dim::<3>(0);
+            let (pn, _, _, _, d) = self.model.predict_branches_at_horizon(&slots_3d, dt_cond_t);
+            (pn, d)
         };
-        let slots_3d = self.slots.clone().unsqueeze_dim::<3>(0);
-        let (pred_next_t, _, _, _, disp_t) =
-            self.model.predict_branches_at_horizon(&slots_3d, dt_cond_t);
         let dim = self.config.dim;
         let packed = Tensor::cat(vec![pred_next_t.reshape([dim]), disp_t.reshape([1])], 0);
         let vals = packed
@@ -559,6 +823,12 @@ impl CognitiveEngine {
             [self.config.num_slots.max(1), self.config.dim],
             &self.device,
         );
+        if let Some(ref mut hfp) = self.host_fast_path {
+            hfp.slots = Tensor::<2>::zeros(
+                [self.config.num_slots.max(1), self.config.dim],
+                &hfp.device,
+            );
+        }
     }
 
     /// Resets document-scoped transient state (coreference antecedents, open JEPA trajectory
@@ -830,7 +1100,6 @@ impl CognitiveEngine {
 
         // 1. Reuse cached device summary & previous prediction (avoids start-of-step GPU stalls).
         let workspace_summary = self.cached_workspace_summary.clone();
-        let prev_pred_vec = &self.cached_prev_pred;
 
         // Continuous e^(-dt / tau) decay of short-term working activations.
         let decay = exponential_decay_factor(dt_secs, self.working_decay_tau_secs);
@@ -1392,7 +1661,7 @@ impl CognitiveEngine {
 
         // 2. JEPA latent prediction surprise.
         let prediction_surprise = if self.epoch > 1 && !is_idle && l2_norm(&sensory_vec) > 1e-4 {
-            l2_distance(prev_pred_vec, &sensory_vec)
+            l2_distance(&self.cached_prev_pred, &sensory_vec)
         } else {
             0.0
         };
@@ -1589,6 +1858,7 @@ impl CognitiveEngine {
                 });
             }
 
+            self.sync_host_state_back_to_device();
             self.retention_gate.ensure_initialized(
                 &self.model,
                 &self.policy,
@@ -1719,6 +1989,7 @@ impl CognitiveEngine {
             }
             self.device.memory_cleanup();
             self.device.clone().autodiff().memory_cleanup();
+            self.refresh_host_fast_path_if_enabled();
         }
 
         // 6. Competitive RIM bank + burn Global Workspace on device with ONE packed upload and ONE readback.
@@ -1730,7 +2001,7 @@ impl CognitiveEngine {
         );
         let (surprise_vec, surprise_norm) = SurpriseDetectorSpecialist::build_signal(
             &sensory_vec,
-            prev_pred_vec,
+            &self.cached_prev_pred,
             prediction_surprise,
             dim,
         );
@@ -1769,70 +2040,12 @@ impl CognitiveEngine {
             }
         }
 
-        let packed = Tensor::<2>::from_data(TensorData::new(packed_host, [total_rows, dim]), &self.device);
-        let sensory_t = packed.clone().slice([0..1, 0..dim]);
-        let memory_t = packed.clone().slice([1..2, 0..dim]);
-        let context_t = packed.clone().slice([2..3, 0..dim]);
-        let sp_inputs = [
-            packed.clone().slice([3..4, 0..dim]),
-            packed.clone().slice([4..5, 0..dim]),
-            packed.clone().slice([5..6, 0..dim]),
-            packed.clone().slice([6..7, 0..dim]),
-        ];
-        let sensory_entities_t = packed.slice([7..total_rows, 0..dim]).unsqueeze_dim::<3>(0);
-
-        let (next_rim_states, _workspace_write, sparse_weights) = self.rim_pool.forward_step_single(
-            self.rim_states.clone(),
-            sensory_t,
-            memory_t.clone(),
-            context_t,
-            &sp_inputs,
-            cues,
-        );
-
-        let rim_scale = self.rim_write_scale.clamp(0.0, 2.0);
-        let slot_bias_delta = if rim_scale <= 1e-6 {
-            None
-        } else {
-            Some(rim_routing_slot_bias_with_mat(
-                &sparse_weights,
-                &self.rim_slot_gate_mat,
-                rim_scale,
-            ))
-        };
-
         let live_action_cond = if is_idle {
             self.pending_action_cond = None;
             None
         } else {
             self.pending_action_cond.take()
         };
-        let action_cond_t = live_action_cond.map(|act| {
-            Tensor::<2>::from_data(TensorData::new(act.to_vec(), [1, ACTION_COND_DIM]), &self.device)
-        });
-
-        let dt_ratio = (dt_secs / self.nominal_tick_secs.max(1e-3)).clamp(1.0, 1e6);
-        let dt_cond_t = if dt_ratio > 1.05 {
-            let dt_feats = encode_dt_features(dt_ratio);
-            Some(Tensor::<2>::from_data(
-                TensorData::new(dt_feats.to_vec(), [1, DT_COND_DIM]),
-                &self.device,
-            ))
-        } else {
-            None
-        };
-
-        let (next_slots, next_pred, next_context, epistemic_disp_t) =
-            self.model.forward_step_single_entities(
-                self.slots.clone(),
-                sensory_entities_t,
-                None,
-                memory_t,
-                action_cond_t,
-                dt_cond_t,
-                slot_bias_delta,
-            );
-
         let top_active_strength = direct_active
             .iter()
             .map(|(_, s)| *s)
@@ -1854,44 +2067,142 @@ impl CognitiveEngine {
             top_recall_strength,
             idle_streak_norm: (self.idle_streak as f32 / 12.0).clamp(0.0, 1.0),
         };
-        let cue_t = Tensor::<2>::from_data(
-            TensorData::new(policy_cues.to_vec().to_vec(), [1, POLICY_CUE_DIM]),
-            &self.device,
-        );
-        let g_prior_t = Tensor::<2>::from_data(
-            TensorData::new(
-                policy_cues.expected_free_energy().to_vec(),
-                [1, NUM_POLICY_ACTIONS],
-            ),
-            &self.device,
-        );
-        let (policy_probs_t, _policy_val_t, free_energy_t) = self.policy.forward_step(
-            next_slots.clone().mean_dim(0),
-            next_context.clone(),
-            cue_t,
-            g_prior_t,
-        );
-
         let slots_count = self.config.num_slots.max(1);
         let slots_len = slots_count * dim;
         let total_rims = self.rim_pool.total_specialists();
-        let combined = Tensor::cat(
-            vec![
-                next_slots.clone().reshape([slots_len]),
-                next_pred.reshape([dim]),
-                next_context.reshape([dim]),
-                sparse_weights.reshape([total_rims]),
-                policy_probs_t.reshape([NUM_POLICY_ACTIONS]),
-                free_energy_t.reshape([1]),
-                epistemic_disp_t.reshape([1]),
-            ],
-            0,
-        );
-        let combined_vals = combined
-            .try_into_data()
-            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
-            .try_to_vec::<f32>()
-            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        let rim_scale = self.rim_write_scale.clamp(0.0, 2.0);
+        let dt_ratio = (dt_secs / self.nominal_tick_secs.max(1e-3)).clamp(1.0, 1e6);
+
+        let (next_slots, next_rim_states, combined_vals) = {
+            let (
+                step_device,
+                step_model,
+                step_rim_pool,
+                step_policy,
+                step_gate_mat,
+                step_slots,
+                step_rim_states,
+            ) = if let Some(ref hfp) = self.host_fast_path {
+                (
+                    &hfp.device,
+                    &hfp.model,
+                    &hfp.rim_pool,
+                    &hfp.policy,
+                    &hfp.rim_slot_gate_mat,
+                    &hfp.slots,
+                    &hfp.rim_states,
+                )
+            } else {
+                (
+                    &self.device,
+                    &self.model,
+                    &self.rim_pool,
+                    &self.policy,
+                    &self.rim_slot_gate_mat,
+                    &self.slots,
+                    &self.rim_states,
+                )
+            };
+
+            let packed = Tensor::<2>::from_data(
+                TensorData::new(packed_host, [total_rows, dim]),
+                step_device,
+            );
+            let sensory_t = packed.clone().slice([0..1, 0..dim]);
+            let memory_t = packed.clone().slice([1..2, 0..dim]);
+            let context_t = packed.clone().slice([2..3, 0..dim]);
+            let sp_inputs = [
+                packed.clone().slice([3..4, 0..dim]),
+                packed.clone().slice([4..5, 0..dim]),
+                packed.clone().slice([5..6, 0..dim]),
+                packed.clone().slice([6..7, 0..dim]),
+            ];
+            let sensory_entities_t = packed.slice([7..total_rows, 0..dim]).unsqueeze_dim::<3>(0);
+
+            let (next_rim_states, _workspace_write, sparse_weights) =
+                step_rim_pool.forward_step_single(
+                    step_rim_states.clone(),
+                    sensory_t,
+                    memory_t.clone(),
+                    context_t,
+                    &sp_inputs,
+                    cues,
+                );
+
+            let slot_bias_delta = if rim_scale <= 1e-6 {
+                None
+            } else {
+                Some(rim_routing_slot_bias_with_mat(
+                    &sparse_weights,
+                    step_gate_mat,
+                    rim_scale,
+                ))
+            };
+
+            let action_cond_t = live_action_cond.map(|act| {
+                Tensor::<2>::from_data(
+                    TensorData::new(act.to_vec(), [1, ACTION_COND_DIM]),
+                    step_device,
+                )
+            });
+            let dt_cond_t = if dt_ratio > 1.05 {
+                let dt_feats = encode_dt_features(dt_ratio);
+                Some(Tensor::<2>::from_data(
+                    TensorData::new(dt_feats.to_vec(), [1, DT_COND_DIM]),
+                    step_device,
+                ))
+            } else {
+                None
+            };
+
+            let (next_slots, next_pred, next_context, epistemic_disp_t) =
+                step_model.forward_step_single_entities(
+                    step_slots.clone(),
+                    sensory_entities_t,
+                    None,
+                    memory_t,
+                    action_cond_t,
+                    dt_cond_t,
+                    slot_bias_delta,
+                );
+
+            let cue_t = Tensor::<2>::from_data(
+                TensorData::new(policy_cues.to_vec().to_vec(), [1, POLICY_CUE_DIM]),
+                step_device,
+            );
+            let g_prior_t = Tensor::<2>::from_data(
+                TensorData::new(
+                    policy_cues.expected_free_energy().to_vec(),
+                    [1, NUM_POLICY_ACTIONS],
+                ),
+                step_device,
+            );
+            let (policy_probs_t, _policy_val_t, free_energy_t) = step_policy.forward_step(
+                next_slots.clone().mean_dim(0),
+                next_context.clone(),
+                cue_t,
+                g_prior_t,
+            );
+
+            let combined = Tensor::cat(
+                vec![
+                    next_slots.clone().reshape([slots_len]),
+                    next_pred.reshape([dim]),
+                    next_context.reshape([dim]),
+                    sparse_weights.reshape([total_rims]),
+                    policy_probs_t.reshape([NUM_POLICY_ACTIONS]),
+                    free_energy_t.reshape([1]),
+                    epistemic_disp_t.reshape([1]),
+                ],
+                0,
+            );
+            let combined_vals = combined
+                .try_into_data()
+                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+                .try_to_vec::<f32>()
+                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+            (next_slots, next_rim_states, combined_vals)
+        };
 
         let mut slot_norm_sum = 0.0f32;
         let mut slot_energies = Vec::with_capacity(slots_count);
@@ -2043,8 +2354,13 @@ impl CognitiveEngine {
                         .unwrap_or(false)
                 }));
         let slots_before = std::mem::take(&mut self.cached_slots_flat);
-        self.slots = next_slots;
-        self.rim_states = next_rim_states;
+        if let Some(ref mut hfp) = self.host_fast_path {
+            hfp.slots = next_slots;
+            hfp.rim_states = next_rim_states;
+        } else {
+            self.slots = next_slots;
+            self.rim_states = next_rim_states;
+        }
         self.plasticity.observe_step_with_slots_and_action(
             &sensory_vec,
             &memory_vec,
@@ -2388,7 +2704,11 @@ impl CognitiveEngine {
                 .incoming_typed_relations_for(canon_seed, &explanatory_kinds)
                 .is_empty();
 
-        let mut cur_slots = self.slots.clone();
+        let (reason_model, reason_device, mut cur_slots) = if let Some(ref hfp) = self.host_fast_path {
+            (&hfp.model, &hfp.device, hfp.slots.clone())
+        } else {
+            (&self.model, &self.device, self.slots.clone())
+        };
         let mut cur_cid = canon_seed;
         let mut cur_vec = seed_vec;
         let mut visited_concepts = vec![canon_seed];
@@ -2427,11 +2747,12 @@ impl CognitiveEngine {
                 vec![0.0f32; dim]
             };
 
-            let sensory_t = Tensor::<2>::from_data(TensorData::new(cur_vec.clone(), [1, dim]), &self.device);
-            let mem_t = Tensor::<2>::from_data(TensorData::new(mem_vec, [1, dim]), &self.device);
+            let sensory_t =
+                Tensor::<2>::from_data(TensorData::new(cur_vec.clone(), [1, dim]), reason_device);
+            let mem_t =
+                Tensor::<2>::from_data(TensorData::new(mem_vec, [1, dim]), reason_device);
             let (next_slots, next_pred_t, next_ctx_t, _) =
-                self.model
-                    .forward_step_full_with_dispersion(cur_slots, sensory_t, mem_t, None);
+                reason_model.forward_step_full_with_dispersion(cur_slots, sensory_t, mem_t, None);
             cur_slots = next_slots;
 
             let pair_vals = Tensor::cat(vec![next_pred_t.reshape([dim]), next_ctx_t.reshape([dim])], 0)
@@ -5278,5 +5599,272 @@ mod tests {
             .search_modality_vram(&ModalityId::vision(), &v_vis, 2, 0.5)
             .expect("post-unify vis vram lookup");
         assert_eq!(post_unify.first().map(|h| h.0), Some(beacon));
+    }
+
+    fn max_abs_slice_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    fn assert_engine_parity(
+        label: &str,
+        a: &CognitiveEngine,
+        b: &CognitiveEngine,
+        ta: &EpochTelemetry,
+        tb: &EpochTelemetry,
+    ) {
+        let slot_d = max_abs_slice_diff(a.cached_slots_flat(), b.cached_slots_flat());
+        let ws_d = max_abs_slice_diff(a.workspace_summary(), b.workspace_summary());
+        let ctx_d = max_abs_slice_diff(a.context_state(), b.context_state());
+        let surp_d = (ta.prediction_surprise - tb.prediction_surprise).abs();
+        let fe_d = (ta.free_energy - tb.free_energy).abs();
+        let disp_d = (ta.epistemic_dispersion - tb.epistemic_dispersion).abs();
+        let pol_d = ta
+            .policy_probs
+            .iter()
+            .zip(tb.policy_probs.iter())
+            .map(|((ka, pa), (kb, pb))| {
+                assert_eq!(ka, kb, "{label}: policy order diverged");
+                (pa - pb).abs()
+            })
+            .fold(0.0f32, f32::max);
+        let worst = [slot_d, ws_d, ctx_d, surp_d, fe_d, disp_d, pol_d]
+            .into_iter()
+            .fold(0.0f32, f32::max);
+        assert!(
+            worst < 1e-4,
+            "{label}: host fast-path parity delta {worst:.6} >= 1e-4 (slots={slot_d:.6}, ws={ws_d:.6}, ctx={ctx_d:.6}, surp={surp_d:.6}, fe={fe_d:.6}, disp={disp_d:.6}, pol={pol_d:.6})"
+        );
+    }
+
+    #[test]
+    fn host_fast_path_matches_device_step_and_survives_sleep_and_toggle() {
+        let device = Device::flex();
+        device.seed(619);
+        let config = WorkspaceConfig {
+            num_slots: 4,
+            dim: 32,
+            memory_decay: 0.05,
+        };
+        let model = WorkspaceModel::new(&config, &device);
+        let rim = RimSpecialistBank::new(&RimConfig::for_dim(config.dim), &device);
+        let policy = ActiveInferencePolicy::new(&PolicyConfig::for_dim(config.dim), &device);
+        let mut mem = seed_english_lexicon(config.dim);
+        let en = LanguageTag::en();
+
+        let cat = mem
+            .induce_anchor_noun("cat", en.clone(), &noema_core::deterministic_unit_vec(11, config.dim), 0)
+            .unwrap();
+        let bird = mem
+            .induce_anchor_noun("bird", en.clone(), &noema_core::deterministic_unit_vec(12, config.dim), 0)
+            .unwrap();
+        let ocean = mem.lookup_lexeme(&en, "ocean").unwrap()[0].0;
+        let rain = mem
+            .induce_anchor_noun("rain", en.clone(), &noema_core::deterministic_unit_vec(13, config.dim), 0)
+            .unwrap();
+        mem.learn_definitional_relation(cat, SemanticRelationKind::Causes, rain, 0.4, 0);
+        mem.learn_definitional_relation(rain, SemanticRelationKind::Causes, ocean, 0.4, 0);
+        let _ = bird;
+
+        let sleep_cfg = SleepConfig {
+            idle_trigger_streak: 2,
+            sleep_interval_ticks: 4,
+            ..Default::default()
+        };
+        let mut eng_ref = CognitiveEngine::new(model.clone(), mem.clone(), config.clone(), device.clone())
+            .with_rim_bank(rim.clone())
+            .with_policy(policy.clone())
+            .with_sleep_config(sleep_cfg.clone());
+        let mut eng_fast = CognitiveEngine::new(model, mem, config.clone(), device)
+            .with_rim_bank(rim)
+            .with_policy(policy)
+            .with_sleep_config(sleep_cfg)
+            .with_host_fast_path(true);
+
+        eng_ref.set_clock_unix_secs(1_700_000_000);
+        eng_fast.set_clock_unix_secs(1_700_000_000);
+        assert!(!eng_ref.host_fast_path_enabled());
+        assert!(eng_fast.host_fast_path_enabled());
+
+        // 1. Multi-entity utterance step.
+        let r1 = eng_ref
+            .step_with_dt(
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "cat near bird".to_string(),
+                },
+                1.0,
+            )
+            .unwrap();
+        let f1 = eng_fast
+            .step_with_dt(
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "cat near bird".to_string(),
+                },
+                1.0,
+            )
+            .unwrap();
+        assert_engine_parity("step1_utterance", &eng_ref, &eng_fast, &r1, &f1);
+
+        // 2. Perceptual frame step.
+        let vis_frame = SensoryFrame {
+            modality: ModalityId::vision(),
+            embedding: noema_core::deterministic_unit_vec(55, config.dim),
+            raw_features: None,
+            text: None,
+            salience: 1.0,
+            source_summary: Some("vis_test".to_string()),
+        };
+        let r2 = eng_ref
+            .step_with_dt(SensoryInput::PerceptualFrame(vis_frame.clone()), 1.0)
+            .unwrap();
+        let f2 = eng_fast
+            .step_with_dt(SensoryInput::PerceptualFrame(vis_frame), 1.0)
+            .unwrap();
+        assert_engine_parity("step2_perceptual", &eng_ref, &eng_fast, &r2, &f2);
+
+        // 3. Delayed utterance with live dt_proj (> 1.05s).
+        let r3 = eng_ref
+            .step_with_dt(
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "ocean storm".to_string(),
+                },
+                4.0,
+            )
+            .unwrap();
+        let f3 = eng_fast
+            .step_with_dt(
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "ocean storm".to_string(),
+                },
+                4.0,
+            )
+            .unwrap();
+        assert_engine_parity("step3_delayed", &eng_ref, &eng_fast, &r3, &f3);
+
+        // 4. Motor-conditioned visual step.
+        let cmd = MotorCommand {
+            epoch: 4,
+            kind: noema_core::MotorActionKind::Approach,
+            target_concept: Some(cat),
+            target_label: Some("cat".to_string()),
+            axes: [0.8, -0.2, 0.1],
+            intensity: 0.9,
+            reason: "approach cat".to_string(),
+        };
+        eng_ref.record_motor_command(&cmd);
+        eng_fast.record_motor_command(&cmd);
+        let vis_proto = noema_core::deterministic_unit_vec(66, config.dim);
+        let r4 = eng_ref
+            .step_with_dt(
+                SensoryInput::VisualPrototype {
+                    embedding: vis_proto.clone(),
+                    label_hint: Some((en.clone(), "cat".to_string())),
+                },
+                1.0,
+            )
+            .unwrap();
+        let f4 = eng_fast
+            .step_with_dt(
+                SensoryInput::VisualPrototype {
+                    embedding: vis_proto,
+                    label_hint: Some((en.clone(), "cat".to_string())),
+                },
+                1.0,
+            )
+            .unwrap();
+        assert_engine_parity("step4_motor", &eng_ref, &eng_fast, &r4, &f4);
+
+        // 5. Sleep consolidation & retention gate cycle.
+        for i in 0..3 {
+            let rs = eng_ref.step_with_dt(SensoryInput::Idle, 1.0).unwrap();
+            let fs = eng_fast.step_with_dt(SensoryInput::Idle, 1.0).unwrap();
+            assert_engine_parity(&format!("sleep_idle_{i}"), &eng_ref, &eng_fast, &rs, &fs);
+        }
+
+        // 6. Post-sleep utterance + multi-horizon forecast + multi-hop reasoning parity.
+        let r5 = eng_ref
+            .step_with_dt(
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "cat rain".to_string(),
+                },
+                2.0,
+            )
+            .unwrap();
+        let f5 = eng_fast
+            .step_with_dt(
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "cat rain".to_string(),
+                },
+                2.0,
+            )
+            .unwrap();
+        assert_engine_parity("step6_post_sleep", &eng_ref, &eng_fast, &r5, &f5);
+
+        let (hp_ref, hd_ref) = eng_ref.predict_at_horizon_secs(8.0).unwrap();
+        let (hp_fast, hd_fast) = eng_fast.predict_at_horizon_secs(8.0).unwrap();
+        assert!(max_abs_slice_diff(&hp_ref, &hp_fast) < 1e-4);
+        assert!((hd_ref - hd_fast).abs() < 1e-4);
+
+        let tr_ref = eng_ref.reason_multi_hop(cat, 2);
+        let tr_fast = eng_fast.reason_multi_hop(cat, 2);
+        assert_eq!(tr_ref.reasoning_chain, tr_fast.reasoning_chain);
+        assert!(max_abs_slice_diff(&tr_ref.hop_cosines, &tr_fast.hop_cosines) < 1e-4);
+
+        // 7. Live toggle off -> step -> on -> step keeps full parity.
+        eng_fast.set_host_fast_path(false);
+        assert!(!eng_fast.host_fast_path_enabled());
+        let r6 = eng_ref
+            .step_with_dt(
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "ocean rain".to_string(),
+                },
+                1.0,
+            )
+            .unwrap();
+        let f6 = eng_fast
+            .step_with_dt(
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "ocean rain".to_string(),
+                },
+                1.0,
+            )
+            .unwrap();
+        assert_engine_parity("step7_toggled_off", &eng_ref, &eng_fast, &r6, &f6);
+
+        eng_fast.set_host_fast_path(true);
+        assert!(eng_fast.host_fast_path_enabled());
+        let r7 = eng_ref
+            .step_with_dt(
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "bird".to_string(),
+                },
+                1.0,
+            )
+            .unwrap();
+        let f7 = eng_fast
+            .step_with_dt(
+                SensoryInput::Utterance {
+                    lang: en,
+                    text: "bird".to_string(),
+                },
+                1.0,
+            )
+            .unwrap();
+        assert_engine_parity("step8_toggled_on", &eng_ref, &eng_fast, &r7, &f7);
+
+        let probe_diff = eng_ref.measure_host_fast_path_max_diff().expect("probe diff");
+        assert!(probe_diff < 1e-4, "probe_diff={probe_diff}");
     }
 }

@@ -106,6 +106,8 @@ pub struct RuntimeEngineSnapshot {
     pub domain_retentions: BTreeMap<String, f32>,
     #[serde(default)]
     pub perceptual_adapter_updates: u64,
+    #[serde(default)]
+    pub host_fast_path_enabled: bool,
 }
 
 type ThoughtReplyTx = mpsc::Sender<Result<ThoughtState, WorkspaceError>>;
@@ -206,6 +208,7 @@ pub enum RuntimeCommand {
     AttachSubscriber(Box<dyn OutputSubscriber>),
     SetPaused(bool),
     SetTickHz(f32),
+    SetHostFastPath(bool),
     ResetStats {
         reply: mpsc::Sender<()>,
     },
@@ -260,6 +263,11 @@ impl RuntimeHandle {
     /// Adjusts background ticking cadence (`tick_hz`) live.
     pub fn set_tick_hz(&self, tick_hz: f32) -> Result<(), WorkspaceError> {
         self.send_cmd(RuntimeCommand::SetTickHz(tick_hz))
+    }
+
+    /// Toggles the zero-stall `B=1` host CPU fast-path on the live cognitive worker thread.
+    pub fn set_host_fast_path(&self, enabled: bool) -> Result<(), WorkspaceError> {
+        self.send_cmd(RuntimeCommand::SetHostFastPath(enabled))
     }
 
     /// Attaches an already-constructed [`OutputSubscriber`] to the live runtime broadcast.
@@ -1068,6 +1076,7 @@ impl RuntimeWorkerState {
                     worst_domain,
                     domain_retentions,
                     perceptual_adapter_updates: engine.perceptual_adapters().total_updates(),
+                    host_fast_path_enabled: engine.host_fast_path_enabled(),
                 };
                 let _ = reply.send(snap);
             }
@@ -1083,6 +1092,9 @@ impl RuntimeWorkerState {
             RuntimeCommand::SetTickHz(hz) => {
                 self.tick_hz = hz;
                 self.next_tick_at = Instant::now() + self.tick_period();
+            }
+            RuntimeCommand::SetHostFastPath(enabled) => {
+                engine.set_host_fast_path(enabled);
             }
             RuntimeCommand::ResetStats { reply } => {
                 self.total_ticks = 0;
@@ -1591,5 +1603,44 @@ mod tests {
             .expect("Portuguese word 'banco' must resolve even when preferred_lang=='en'");
         assert_eq!(info.label, "banco");
         info
+    }
+
+    #[test]
+    fn runtime_toggles_host_fast_path_live() {
+        let device = Device::flex();
+        let config = WorkspaceConfig {
+            num_slots: 4,
+            dim: 32,
+            memory_decay: 0.05,
+        };
+        let model = WorkspaceModel::new(&config, &device);
+        let mem = seed_english_lexicon(config.dim);
+        let engine = CognitiveEngine::new(model, mem, config, device);
+
+        let runtime = CognitiveRuntime::spawn(
+            engine,
+            RuntimeConfig {
+                tick_hz: 20.0,
+                start_paused: true,
+                max_batch_frames: 4,
+            },
+            Vec::new(),
+        )
+        .expect("spawn paused runtime");
+        let handle = runtime.handle();
+        assert!(!handle.engine_snapshot().unwrap().host_fast_path_enabled);
+
+        handle.set_host_fast_path(true).expect("enable fast path");
+        let _ = handle
+            .step_and_wait(SensoryInput::Utterance {
+                lang: LanguageTag::en(),
+                text: "beach wave".to_string(),
+            })
+            .expect("step under host fast path");
+        assert!(handle.engine_snapshot().unwrap().host_fast_path_enabled);
+
+        handle.set_host_fast_path(false).expect("disable fast path");
+        assert!(!handle.engine_snapshot().unwrap().host_fast_path_enabled);
+        runtime.shutdown().expect("clean shutdown");
     }
 }
