@@ -1,7 +1,7 @@
 //! Sleep neurogenesis, wakefulness novelty clustering, dynamic `RimCell` allocation,
 //! isolated offline gradient replay, and homeostatic pruning/merging for competitive RIMs.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 
 use burn::grad_clipping::GradientClippingConfig;
@@ -1093,15 +1093,20 @@ impl DynamicRimPool {
             if meta_path.is_file() {
                 let _ = std::fs::remove_file(&meta_path);
             }
+            if dir.is_dir() {
+                prune_orphaned_rim_checkpoints(dir, &HashSet::new());
+            }
             return Ok(());
         }
         std::fs::create_dir_all(dir)
             .map_err(|e| WorkspaceError::Store(format!("failed creating dir: {e}")))?;
 
         let mut records = Vec::with_capacity(self.dynamic.len());
+        let mut keep_files = HashSet::with_capacity(self.dynamic.len());
         for spec in &self.dynamic {
             let ckpt_name = format!("dynamic_rim_{}.bpk", spec.id.0);
             spec.module.save_checkpoint(&dir.join(&ckpt_name))?;
+            keep_files.insert(ckpt_name.clone());
             records.push(DynamicSpecialistRecord {
                 id: spec.id,
                 name: spec.name.clone(),
@@ -1125,7 +1130,9 @@ impl DynamicRimPool {
         };
         let body = serde_json::to_string_pretty(&meta)
             .map_err(|e| WorkspaceError::Store(e.to_string()))?;
-        std::fs::write(&meta_path, body).map_err(|e| WorkspaceError::Store(e.to_string()))
+        std::fs::write(&meta_path, body).map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        prune_orphaned_rim_checkpoints(dir, &keep_files);
+        Ok(())
     }
 
     /// Reloads persisted dynamic specialists from `dir` onto `device` (`Ok(0)` when absent).
@@ -1212,6 +1219,27 @@ impl DynamicRimPool {
         *rim_states = Tensor::cat(vec![rim_states.clone(), zero_row], 0);
         self.rebuild_gpu_caches(&infer_device);
         id
+    }
+}
+
+fn prune_orphaned_rim_checkpoints(dir: &Path, keep_files: &HashSet<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with("dynamic_rim_")
+            && name.ends_with(".bpk")
+            && !keep_files.contains(name)
+        {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -1324,5 +1352,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn save_to_dir_prunes_orphaned_dynamic_rim_checkpoints() {
+        let device = Device::flex();
+        device.seed(19);
+        let dim = 32;
+        let base_cfg = RimConfig::for_dim(dim);
+        let base = RimSpecialistBank::new(&base_cfg, &device);
+        let mut pool = DynamicRimPool::new(base.clone(), NeurogenesisConfig::default());
+        let mut states = Tensor::<2>::zeros([NUM_SPECIALISTS, dim], &device);
+
+        let dyn_mod = DynamicRimCellModule::new(dim, base_cfg.router_key_dim, -0.2, &device);
+        let sid = pool.push_dynamic_for_test(
+            "active_spec",
+            dyn_mod,
+            deterministic_unit_vec(1, dim),
+            deterministic_unit_vec(2, base_cfg.router_key_dim),
+            1,
+            5,
+            &mut states,
+            &device,
+        );
+
+        let dir = std::env::temp_dir().join("noema_test_prune_orphaned_rim_bpk");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stale_path = dir.join("dynamic_rim_999.bpk");
+        let unrelated_path = dir.join("workspace_jepa_512d.bpk");
+        std::fs::write(&stale_path, b"stale").unwrap();
+        std::fs::write(&unrelated_path, b"keep").unwrap();
+
+        pool.save_to_dir(&dir).expect("save with active cell");
+        assert!(!stale_path.exists(), "stale dynamic_rim_999.bpk should be pruned");
+        assert!(
+            dir.join(format!("dynamic_rim_{}.bpk", sid.0)).is_file(),
+            "active dynamic_rim .bpk must remain"
+        );
+        assert!(unrelated_path.is_file(), "unrelated .bpk checkpoints must not be touched");
+
+        let empty_pool = DynamicRimPool::new(base, NeurogenesisConfig::default());
+        empty_pool.save_to_dir(&dir).expect("save empty pool");
+        assert!(!dir.join(format!("dynamic_rim_{}.bpk", sid.0)).exists());
+        assert!(unrelated_path.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

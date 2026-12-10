@@ -51,6 +51,18 @@ pub struct EpisodicTrace {
     pub modalities: Vec<ModalityId>,
 }
 
+fn default_consolidated_floor() -> f32 {
+    0.22
+}
+
+fn apply_synapse_decay(weight: &mut f32, decay_factor: f32, consolidated_floor: f32) {
+    if consolidated_floor > 0.0 && *weight >= consolidated_floor {
+        *weight = (*weight * decay_factor).max(consolidated_floor);
+    } else {
+        *weight *= decay_factor;
+    }
+}
+
 /// Configuration for homeostatic synaptic scaling and structural pruning.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HomeostasisConfig {
@@ -58,6 +70,8 @@ pub struct HomeostasisConfig {
     pub target_weight_budget: f32,
     pub prune_threshold: f32,
     pub global_decay: f32,
+    #[serde(default = "default_consolidated_floor")]
+    pub consolidated_floor: f32,
 }
 
 impl Default for HomeostasisConfig {
@@ -67,6 +81,7 @@ impl Default for HomeostasisConfig {
             target_weight_budget: 12.0,
             prune_threshold: 0.08,
             global_decay: 0.02,
+            consolidated_floor: default_consolidated_floor(),
         }
     }
 }
@@ -82,6 +97,43 @@ pub struct HomeostasisReport {
     pub max_degree: usize,
 }
 
+/// Provenance tier for a typed semantic relationship.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum RelationSource {
+    /// Grounded dictionary/ontology link (WordNet) — confirmed immediately, immune to decay.
+    Dictionary,
+    /// Direct interactive teaching (chat / MCP / unit tests) — confirmed immediately, immune to decay.
+    #[default]
+    HumanDirect,
+    /// Unattended corpus extraction — staged provisionally until corroborated across sightings.
+    Corpus,
+}
+
+impl RelationSource {
+    const fn trust_rank(self) -> u8 {
+        match self {
+            Self::Corpus => 0,
+            Self::HumanDirect => 1,
+            Self::Dictionary => 2,
+        }
+    }
+}
+
+fn default_evidence_one() -> u32 {
+    1
+}
+
+/// Outcome of attempting to learn a typed relation with source provenance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelationLearnStatus {
+    /// Rejected (e.g., invalid endpoints or blocked generic corpus noise target).
+    Rejected,
+    /// Recorded as an uncorroborated corpus candidate awaiting corroborating sightings.
+    Staged,
+    /// Confirmed in semantic memory (`revised_provisional` is true when a provisional concept was grounded).
+    Confirmed { revised_provisional: bool },
+}
+
 /// Typed semantic relationship stored between two grounded concepts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConceptRelation {
@@ -90,7 +142,34 @@ pub struct ConceptRelation {
     pub target: ConceptId,
     pub weight: f32,
     pub origin_epoch: u64,
+    #[serde(default)]
+    pub source: RelationSource,
+    #[serde(default = "default_evidence_one")]
+    pub evidence_count: u32,
+    #[serde(default)]
+    pub contradictions: u32,
+    #[serde(default)]
+    pub last_seen_epoch: u64,
 }
+
+impl ConceptRelation {
+    /// Returns `true` when this relation is grounded or corroborated enough for semantic recall/Q&A.
+    pub fn is_confirmed(&self) -> bool {
+        if self.contradictions > 0 && self.contradictions >= self.evidence_count {
+            return false;
+        }
+        match self.source {
+            RelationSource::Dictionary | RelationSource::HumanDirect => self.weight >= 0.20,
+            RelationSource::Corpus => self.evidence_count >= 2 && self.weight >= 0.55,
+        }
+    }
+}
+
+const GENERIC_CORPUS_RELATION_TARGETS: &[&str] = &[
+    "case", "thing", "way", "time", "day", "part", "place", "kind", "type", "lot", "bit", "one",
+    "something", "anything", "nothing", "someone", "person", "man", "woman", "people", "coisa",
+    "caso", "vez", "dia", "forma", "tipo", "parte", "lugar", "algo", "alguem", "alguém", "pessoa",
+];
 
 /// Captured syntactic frame context around a concept occurrence, retained for
 /// offline replay when sleep materializes a new emergent category.
@@ -378,6 +457,7 @@ struct MemoryChangeTracker {
     episode_updates: HashMap<u64, (u32, bool)>,
     saved_frames_written: Vec<SavedFrameContext>,
     global_synapse_decay_factor: f32,
+    global_synapse_decay_floor: f32,
     emergent_dirty: bool,
     exceptions_dirty: bool,
     dirty_quarantine: HashSet<ConceptId>,
@@ -400,6 +480,7 @@ impl Default for MemoryChangeTracker {
             episode_updates: HashMap::new(),
             saved_frames_written: Vec::new(),
             global_synapse_decay_factor: 1.0,
+            global_synapse_decay_floor: 0.0,
             emergent_dirty: false,
             exceptions_dirty: false,
             dirty_quarantine: HashSet::new(),
@@ -1580,6 +1661,10 @@ impl AssociativeMemory {
         };
         if (decay_factor - 1.0).abs() > f32::EPSILON {
             self.change_tracker.global_synapse_decay_factor *= decay_factor;
+            self.change_tracker.global_synapse_decay_floor = self
+                .change_tracker
+                .global_synapse_decay_floor
+                .max(cfg.consolidated_floor);
         }
 
         let mut modified_rows = Vec::new();
@@ -1587,7 +1672,7 @@ impl AssociativeMemory {
             let mut row_changed = false;
             if (decay_factor - 1.0).abs() > f32::EPSILON {
                 for (_, w) in adj.iter_mut() {
-                    *w *= decay_factor;
+                    apply_synapse_decay(w, decay_factor, cfg.consolidated_floor);
                 }
             }
 
@@ -1742,10 +1827,14 @@ impl AssociativeMemory {
             let decay_factor = (1.0 - cfg.homeostasis.global_decay).clamp(0.0, 1.0);
             for adj in &mut self.synapses {
                 for (_, w) in adj.iter_mut() {
-                    *w *= decay_factor;
+                    apply_synapse_decay(w, decay_factor, cfg.homeostasis.consolidated_floor);
                 }
             }
             self.change_tracker.global_synapse_decay_factor *= decay_factor;
+            self.change_tracker.global_synapse_decay_floor = self
+                .change_tracker
+                .global_synapse_decay_floor
+                .max(cfg.homeostasis.consolidated_floor);
         }
 
         let mut replayed_episodes = 0usize;
@@ -1794,6 +1883,7 @@ impl AssociativeMemory {
         }
 
         let homeostasis = self.apply_homeostasis(&cfg.homeostasis, false);
+        let _ = self.prune_relations_in_sleep(effective_epoch);
         let materialized_categories = self.discover_emergent_categories(cfg, sleep_cycle);
         let unified_concepts = self.unify_concepts_in_sleep(cfg);
         let quarantine = self.sweep_quarantine_in_sleep(&cfg.quarantine, effective_epoch);
@@ -2496,17 +2586,26 @@ impl AssociativeMemory {
         format!("{:?}", node.category)
     }
 
-    /// All typed semantic relationships recorded in memory.
+    /// All typed semantic relationships recorded in memory (including staged candidates).
     pub fn relations(&self) -> &[ConceptRelation] {
         &self.relations
     }
 
-    /// Outgoing typed semantic relationships originating at `cid` (canonicalized).
-    pub fn relations_for(&self, cid: ConceptId) -> Vec<(SemanticRelationKind, ConceptId, f32)> {
+    /// All outgoing typed semantic relationships (including staged candidates) for diagnostics.
+    pub fn all_relations_for(&self, cid: ConceptId) -> Vec<&ConceptRelation> {
         let canon = self.canonical_id(cid);
         self.relations
             .iter()
             .filter(|r| self.canonical_id(r.subject) == canon)
+            .collect()
+    }
+
+    /// Confirmed outgoing typed semantic relationships originating at `cid` (canonicalized).
+    pub fn relations_for(&self, cid: ConceptId) -> Vec<(SemanticRelationKind, ConceptId, f32)> {
+        let canon = self.canonical_id(cid);
+        self.relations
+            .iter()
+            .filter(|r| r.is_confirmed() && self.canonical_id(r.subject) == canon)
             .map(|r| (r.relation, self.canonical_id(r.target), r.weight))
             .collect()
     }
@@ -2775,6 +2874,10 @@ impl AssociativeMemory {
             target: ec_anchor,
             weight: 0.85,
             origin_epoch: epoch,
+            source: RelationSource::HumanDirect,
+            evidence_count: 1,
+            contradictions: 0,
+            last_seen_epoch: epoch,
         });
         if let Some(ec) = self.emergent_categories.iter_mut().find(|c| c.id == category_id) {
             if !ec.members.contains(&id) {
@@ -2828,42 +2931,124 @@ impl AssociativeMemory {
             .is_some_and(|n| !n.provisional && !n.nameless && n.synset_key.is_some())
     }
 
-    /// Learns a typed definitional relation (`subject --relation--> target`), strengthens
-    /// their Hebbian synapse, pulls `subject`'s conceptual vector toward `target`, and
-    /// clears provisional status immediately if `target` already anchors an emergent category.
-    /// Returns `true` when a provisional or generically induced concept was revised.
-    pub fn learn_definitional_relation(
+    /// Returns `true` when `target` is a vague generic noun that should not be attached to a
+    /// grounded concept via unattended corpus `Hypernym` / `HasProperty` extraction.
+    pub fn is_generic_corpus_target(
+        &self,
+        subject: ConceptId,
+        relation: SemanticRelationKind,
+        target: ConceptId,
+    ) -> bool {
+        let subj = self.canonical_id(subject);
+        let tgt = self.canonical_id(target);
+        if !matches!(
+            relation,
+            SemanticRelationKind::Hypernym | SemanticRelationKind::HasProperty
+        ) || !self.is_grounded_lexicon_concept(subj)
+        {
+            return false;
+        }
+        let en_lbl = normalize_token(&self.label_for(tgt, &LanguageTag::en()));
+        let pt_lbl = normalize_token(&self.label_for(tgt, &LanguageTag::pt()));
+        GENERIC_CORPUS_RELATION_TARGETS
+            .iter()
+            .any(|&g| en_lbl == g || pt_lbl == g)
+    }
+
+    /// Returns `true` if `word` (trimmed, lowercased) is a vague generic noun blocked from
+    /// unattended corpus `Hypernym` / `HasProperty` extraction onto grounded concepts.
+    pub fn is_generic_corpus_surface(&self, subject: ConceptId, relation: SemanticRelationKind, word: &str) -> bool {
+        let subj = self.canonical_id(subject);
+        if !matches!(
+            relation,
+            SemanticRelationKind::Hypernym | SemanticRelationKind::HasProperty
+        ) || !self.is_grounded_lexicon_concept(subj)
+        {
+            return false;
+        }
+        let norm = normalize_token(word);
+        GENERIC_CORPUS_RELATION_TARGETS.contains(&norm.as_str())
+    }
+
+    /// Learns a typed relation with explicit provenance (`Dictionary`, `HumanDirect`, or `Corpus`),
+    /// staging uncorroborated `Corpus` extractions until corroborated by multiple sightings.
+    pub fn learn_relation_with_source_status(
         &mut self,
         subject: ConceptId,
         relation: SemanticRelationKind,
         target: ConceptId,
         pull_alpha: f32,
         epoch: u64,
-    ) -> bool {
+        source: RelationSource,
+    ) -> RelationLearnStatus {
+        let subject = self.canonical_id(subject);
+        let target = self.canonical_id(target);
         if subject == target
             || !self.concepts.contains_key(&subject)
             || !self.concepts.contains_key(&target)
         {
-            return false;
+            return RelationLearnStatus::Rejected;
+        }
+        if source == RelationSource::Corpus && self.is_generic_corpus_target(subject, relation, target)
+        {
+            return RelationLearnStatus::Rejected;
         }
 
-        if let Some(existing) = self
-            .relations
-            .iter_mut()
-            .find(|r| r.subject == subject && r.relation == relation && r.target == target)
-        {
-            existing.weight = existing.weight.max(0.85);
+        let existing_pos = self.relations.iter().position(|r| {
+            self.canonical_id(r.subject) == subject
+                && r.relation == relation
+                && self.canonical_id(r.target) == target
+        });
+        let confirmed = if let Some(existing) = existing_pos.and_then(|idx| self.relations.get_mut(idx)) {
+            existing.evidence_count = existing.evidence_count.saturating_add(1);
+            existing.last_seen_epoch = existing.last_seen_epoch.max(epoch);
             existing.origin_epoch = epoch;
+            if source.trust_rank() > existing.source.trust_rank() {
+                existing.source = source;
+            }
+            existing.weight = match existing.source {
+                RelationSource::Dictionary | RelationSource::HumanDirect => {
+                    existing.weight.max(0.85)
+                }
+                RelationSource::Corpus => {
+                    if existing.evidence_count >= 3 {
+                        existing.weight.max(0.82)
+                    } else if existing.evidence_count >= 2 {
+                        existing.weight.max(0.68)
+                    } else {
+                        existing.weight.max(0.42)
+                    }
+                }
+            };
+            let ok = existing.is_confirmed();
             self.change_tracker.relations_override_needed = true;
+            ok
         } else {
-            self.relations.push(ConceptRelation {
+            let init_weight = if source == RelationSource::Corpus {
+                0.42
+            } else {
+                0.85
+            };
+            let rel = ConceptRelation {
                 subject,
                 relation,
                 target,
-                weight: 0.85,
+                weight: init_weight,
                 origin_epoch: epoch,
-            });
+                source,
+                evidence_count: 1,
+                contradictions: 0,
+                last_seen_epoch: epoch,
+            };
+            let ok = rel.is_confirmed();
+            self.relations.push(rel);
+            ok
+        };
+
+        if !confirmed {
+            return RelationLearnStatus::Staged;
         }
+
         self.quarantine.remove(&subject);
         self.change_tracker.dirty_concepts.insert(subject);
 
@@ -2922,21 +3107,23 @@ impl AssociativeMemory {
                     })
                     .unwrap_or(true);
             let rel_clause = format!("{} {}", relation.label_en(), target_label);
-            if is_placeholder
-                && (relation == SemanticRelationKind::Hypernym
-                    || node
-                        .definition
-                        .as_deref()
-                        .is_none_or(|d| d.starts_with("Induced ")))
-            {
-                node.definition = Some(rel_clause);
-            } else if let Some(ref mut def) = node.definition {
-                if !def.contains(&rel_clause) {
-                    def.push_str("; ");
-                    def.push_str(&rel_clause);
+            if !is_grounded || is_placeholder {
+                if is_placeholder
+                    && (relation == SemanticRelationKind::Hypernym
+                        || node
+                            .definition
+                            .as_deref()
+                            .is_none_or(|d| d.starts_with("Induced ")))
+                {
+                    node.definition = Some(rel_clause);
+                } else if let Some(ref mut def) = node.definition {
+                    if !def.contains(&rel_clause) {
+                        def.push_str("; ");
+                        def.push_str(&rel_clause);
+                    }
+                } else {
+                    node.definition = Some(rel_clause);
                 }
-            } else {
-                node.definition = Some(rel_clause);
             }
 
             if let Some(ec_pos) = owning_ec {
@@ -2950,15 +3137,240 @@ impl AssociativeMemory {
             }
         }
 
-        revised_provisional
+        RelationLearnStatus::Confirmed {
+            revised_provisional,
+        }
     }
 
-    /// Returns all incoming semantic relations pointing to `id` (e.g. hyponyms targeting `id`).
+    /// Learns a typed relation with explicit provenance, returning `true` when confirmed and
+    /// revising a provisional or generically induced concept.
+    pub fn learn_relation_with_source(
+        &mut self,
+        subject: ConceptId,
+        relation: SemanticRelationKind,
+        target: ConceptId,
+        pull_alpha: f32,
+        epoch: u64,
+        source: RelationSource,
+    ) -> bool {
+        matches!(
+            self.learn_relation_with_source_status(
+                subject, relation, target, pull_alpha, epoch, source
+            ),
+            RelationLearnStatus::Confirmed {
+                revised_provisional: true
+            }
+        )
+    }
+
+    /// Learns a typed definitional relation (`subject --relation--> target`), strengthens
+    /// their Hebbian synapse, pulls `subject`'s conceptual vector toward `target`, and
+    /// clears provisional status immediately if `target` already anchors an emergent category.
+    /// Returns `true` when a provisional or generically induced concept was revised.
+    pub fn learn_definitional_relation(
+        &mut self,
+        subject: ConceptId,
+        relation: SemanticRelationKind,
+        target: ConceptId,
+        pull_alpha: f32,
+        epoch: u64,
+    ) -> bool {
+        self.learn_relation_with_source(
+            subject,
+            relation,
+            target,
+            pull_alpha,
+            epoch,
+            RelationSource::HumanDirect,
+        )
+    }
+
+    /// Contradicts and demotes or removes matching relation(s) `(subject, relation?, target)`,
+    /// gently weakening the corresponding synapse and cleaning any appended definition clause.
+    /// Returns `true` when at least one relation was updated or removed.
+    pub fn contradict_relation(
+        &mut self,
+        subject: ConceptId,
+        relation: Option<SemanticRelationKind>,
+        target: ConceptId,
+        epoch: u64,
+    ) -> bool {
+        let subj = self.canonical_id(subject);
+        let tgt = self.canonical_id(target);
+        if subj == tgt {
+            return false;
+        }
+        let merged_into = &self.merged_into;
+        let resolve_canon = |mut id: ConceptId| -> ConceptId {
+            for _ in 0..8 {
+                match merged_into.get(&id) {
+                    Some(&next) if next != id => id = next,
+                    _ => break,
+                }
+            }
+            id
+        };
+        let mut matched_kinds: Vec<SemanticRelationKind> = Vec::new();
+        for r in &mut self.relations {
+            if resolve_canon(r.subject) == subj
+                && resolve_canon(r.target) == tgt
+                && relation.is_none_or(|k| r.relation == k)
+            {
+                r.contradictions = r.contradictions.saturating_add(1);
+                r.weight *= 0.25;
+                r.last_seen_epoch = epoch;
+                if !matched_kinds.contains(&r.relation) {
+                    matched_kinds.push(r.relation);
+                }
+            }
+        }
+        if matched_kinds.is_empty() {
+            return false;
+        }
+
+        let mut i = self.relations.len();
+        while i > 0 {
+            i -= 1;
+            let drop_it = self.relations.get(i).is_some_and(|r| {
+                self.canonical_id(r.subject) == subj
+                    && self.canonical_id(r.target) == tgt
+                    && relation.is_none_or(|k| r.relation == k)
+                    && r.source != RelationSource::Dictionary
+                    && (r.weight < 0.20 || r.contradictions >= r.evidence_count)
+            });
+            if drop_it {
+                self.relations.remove(i);
+            }
+        }
+        self.change_tracker.relations_override_needed = true;
+        self.change_tracker.dirty_concepts.insert(subj);
+
+        let cur_syn = self.synapse_weight(subj, tgt);
+        if cur_syn > 0.0 {
+            let reduced = cur_syn * 0.35;
+            if reduced < 0.08 {
+                self.remove_synapse_pair(subj, tgt);
+            } else {
+                self.add_synapse(subj, tgt, reduced);
+            }
+        }
+
+        let target_label = self.label_for(tgt, &LanguageTag::en());
+        if let Some(node) = self.concepts.get_mut(&subj) {
+            if let Some(ref def) = node.definition {
+                let kept: Vec<String> = def
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|seg| {
+                        !seg.is_empty()
+                            && !matched_kinds.iter().any(|kind| {
+                                let pat = format!("{} {}", kind.label_en(), target_label);
+                                seg.eq_ignore_ascii_case(&pat)
+                            })
+                    })
+                    .map(ToOwned::to_owned)
+                    .collect();
+                if kept.is_empty() && !def.is_empty() {
+                    node.definition = None;
+                } else {
+                    node.definition = Some(kept.join("; "));
+                }
+            }
+        }
+
+        true
+    }
+
+    fn remove_synapse_pair(&mut self, a: ConceptId, b: ConceptId) {
+        if let Some(&row_a) = self.concept_to_row.get(&a) {
+            if let Some(adj) = self.synapses.get_mut(row_a) {
+                adj.retain(|&(cid, _)| cid != b);
+            }
+            self.mark_synapse_row_dirty(row_a);
+        }
+        if let Some(&row_b) = self.concept_to_row.get(&b) {
+            if let Some(adj) = self.synapses.get_mut(row_b) {
+                adj.retain(|&(cid, _)| cid != a);
+            }
+            self.mark_synapse_row_dirty(row_b);
+        }
+    }
+
+    /// Decays and prunes uncorroborated corpus candidate relations, contradicted relations,
+    /// and low-evidence outlier hypernyms during sleep consolidation.
+    pub fn prune_relations_in_sleep(&mut self, effective_epoch: u64) -> usize {
+        if self.relations.is_empty() {
+            return 0;
+        }
+        let mut strong_hypernym_subjects: HashSet<ConceptId> = HashSet::new();
+        for r in &self.relations {
+            if r.relation == SemanticRelationKind::Hypernym
+                && r.is_confirmed()
+                && (r.source == RelationSource::Dictionary || r.evidence_count >= 3)
+            {
+                strong_hypernym_subjects.insert(self.canonical_id(r.subject));
+            }
+        }
+
+        let before = self.relations.len();
+        let mut modified = false;
+        let mut retained = Vec::with_capacity(before);
+        let merged_into = &self.merged_into;
+        let resolve_canon = |mut id: ConceptId| -> ConceptId {
+            for _ in 0..8 {
+                match merged_into.get(&id) {
+                    Some(&next) if next != id => id = next,
+                    _ => break,
+                }
+            }
+            id
+        };
+        for mut r in std::mem::take(&mut self.relations) {
+            if r.source != RelationSource::Dictionary
+                && r.contradictions > 0
+                && r.contradictions >= r.evidence_count
+            {
+                modified = true;
+                continue;
+            }
+            let age = effective_epoch.saturating_sub(r.last_seen_epoch.max(r.origin_epoch));
+            if r.source == RelationSource::Corpus && !r.is_confirmed() {
+                if age >= 48 {
+                    r.weight *= 0.85;
+                    modified = true;
+                }
+                if r.weight < 0.20 {
+                    modified = true;
+                    continue;
+                }
+            } else if r.relation == SemanticRelationKind::Hypernym
+                && r.source == RelationSource::Corpus
+                && r.evidence_count == 1
+                && age >= 24
+                && strong_hypernym_subjects.contains(&resolve_canon(r.subject))
+            {
+                r.weight *= 0.70;
+                modified = true;
+                if r.weight < 0.20 {
+                    continue;
+                }
+            }
+            retained.push(r);
+        }
+        let pruned = before.saturating_sub(retained.len());
+        self.relations = retained;
+        if modified || pruned > 0 {
+            self.change_tracker.relations_override_needed = true;
+        }
+        pruned
+    }
+
+    /// Returns confirmed incoming semantic relations pointing to `id` (e.g. hyponyms targeting `id`).
     pub fn incoming_relations_for(&self, id: ConceptId) -> Vec<&ConceptRelation> {
         let canon = self.canonical_id(id);
         self.relations
             .iter()
-            .filter(|r| self.canonical_id(r.target) == canon)
+            .filter(|r| r.is_confirmed() && self.canonical_id(r.target) == canon)
             .collect()
     }
 
@@ -2975,7 +3387,7 @@ impl AssociativeMemory {
             let outgoing: Vec<(ConceptId, SemanticRelationKind, f32)> = self
                 .relations
                 .iter()
-                .filter(|r| self.canonical_id(r.subject) == cursor)
+                .filter(|r| r.is_confirmed() && self.canonical_id(r.subject) == cursor)
                 .filter_map(|r| {
                     let tgt = self.canonical_id(r.target);
                     (!visited.contains(&tgt)).then_some((tgt, r.relation, r.weight))
@@ -3004,7 +3416,7 @@ impl AssociativeMemory {
         out
     }
 
-    /// Returns incoming typed relations pointing to `id` filtered by `kinds`, sorted by weight descending.
+    /// Returns confirmed incoming typed relations pointing to `id` filtered by `kinds`, sorted by weight descending.
     pub fn incoming_typed_relations_for(
         &self,
         id: ConceptId,
@@ -3014,7 +3426,11 @@ impl AssociativeMemory {
         let mut out: Vec<(ConceptId, SemanticRelationKind, f32)> = self
             .relations
             .iter()
-            .filter(|r| self.canonical_id(r.target) == canon && kinds.contains(&r.relation))
+            .filter(|r| {
+                r.is_confirmed()
+                    && self.canonical_id(r.target) == canon
+                    && kinds.contains(&r.relation)
+            })
             .map(|r| (self.canonical_id(r.subject), r.relation, r.weight))
             .filter(|(s, _, _)| *s != canon)
             .collect();
@@ -3022,7 +3438,7 @@ impl AssociativeMemory {
         out
     }
 
-    /// Walks up to `max_hops` outgoing relations matching any of `kinds` starting from `id`,
+    /// Walks up to `max_hops` confirmed outgoing relations matching any of `kinds` starting from `id`,
     /// avoiding cycles and returning canonical `(target_id, relation_kind)` pairs in hop order.
     pub fn relation_chain(
         &self,
@@ -3040,7 +3456,11 @@ impl AssociativeMemory {
             let next = self
                 .relations
                 .iter()
-                .filter(|r| self.canonical_id(r.subject) == cursor && kinds.contains(&r.relation))
+                .filter(|r| {
+                    r.is_confirmed()
+                        && self.canonical_id(r.subject) == cursor
+                        && kinds.contains(&r.relation)
+                })
                 .filter_map(|r| {
                     let tgt = self.canonical_id(r.target);
                     (!visited.contains(&tgt)).then_some((tgt, r.relation, r.weight))
@@ -3707,6 +4127,7 @@ impl AssociativeMemory {
             next_id: self.next_id,
             next_category_id: self.next_category_id,
             global_synapse_decay_factor: self.change_tracker.global_synapse_decay_factor,
+            global_synapse_decay_floor: self.change_tracker.global_synapse_decay_floor,
             upserted_concepts,
             expired_concept_ids: self.change_tracker.expired_concepts.clone(),
             new_merged_into,
@@ -3735,7 +4156,7 @@ impl AssociativeMemory {
             let df = frame.global_synapse_decay_factor.clamp(0.0, 1.0);
             for adj in &mut self.synapses {
                 for (_, w) in adj.iter_mut() {
-                    *w *= df;
+                    apply_synapse_decay(w, df, frame.global_synapse_decay_floor);
                 }
             }
         }
@@ -4358,6 +4779,7 @@ mod tests {
             target_weight_budget: 2.0,
             prune_threshold: 0.08,
             global_decay: 0.05,
+            consolidated_floor: 0.22,
         };
         let report = mem.apply_homeostasis(&cfg, true);
 
@@ -4911,5 +5333,203 @@ mod tests {
                 > cosine_similarity(&prov_init, mem.concept_embedding(animal).expect("animal")),
             "provisional concepts should still align strongly toward their Hypernym target"
         );
+    }
+
+    #[test]
+    fn consolidated_synapses_survive_hundreds_of_sleeps_while_noise_prunes() {
+        let mut mem = AssociativeMemory::new(16);
+        let a = mem
+            .insert_concept(
+                SemanticCategory::LivingBeing,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(1, 16),
+                None,
+                0,
+            )
+            .unwrap();
+        let b = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(2, 16),
+                None,
+                0,
+            )
+            .unwrap();
+        let noise = mem
+            .insert_concept(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Unknown,
+                None,
+                deterministic_unit_vec(3, 16),
+                None,
+                0,
+            )
+            .unwrap();
+
+        mem.add_synapse(a, b, 0.72);
+        mem.add_synapse(a, noise, 0.12);
+
+        let mut wal_mem = mem.clone();
+        let dir = std::env::temp_dir().join("noema_test_homeostasis_floor_wal");
+        let _ = fs::remove_dir_all(&dir);
+        crate::IncrementalMemoryStore::save_base(&dir, &mut wal_mem).expect("save base");
+
+        let cfg = SleepConfig::default();
+        for cycle in 1..=250u64 {
+            mem.consolidate_sleep_at_cycle(&cfg, &[], cycle);
+            wal_mem.consolidate_sleep_at_cycle(&cfg, &[], cycle);
+        }
+
+        let w_strong = mem.synapse_weight(a, b);
+        assert!(
+            w_strong >= cfg.homeostasis.consolidated_floor - 1e-6,
+            "consolidated strong synapse should remain at or above floor {}, got {w_strong}",
+            cfg.homeostasis.consolidated_floor
+        );
+        assert_eq!(
+            mem.synapse_weight(a, noise),
+            0.0,
+            "weak noise synapse (< consolidated_floor) should decay and prune"
+        );
+
+        let wal_cfg = crate::WalConfig {
+            max_wal_frames: 512,
+            max_wal_bytes: 64 * 1024 * 1024,
+        };
+        crate::IncrementalMemoryStore::append_delta(&dir, &mut wal_mem, 250, &wal_cfg)
+            .expect("append delta");
+        let (reloaded, _) = crate::IncrementalMemoryStore::load_with_wal(&dir).expect("load wal");
+        assert!(
+            (reloaded.synapse_weight(a, b) - w_strong).abs() < 1e-5,
+            "WAL replay must preserve floored synapse weights"
+        );
+        assert_eq!(reloaded.synapse_weight(a, noise), 0.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corpus_staging_generic_guard_sleep_pruning_and_contradiction_work() {
+        let mut mem = seed_english_lexicon(16);
+        let en = LanguageTag::en();
+
+        let dog = mem
+            .insert_concept_with_synset(
+                SemanticCategory::LivingBeing,
+                PartOfSpeech::Noun,
+                Some("domesticated canine".to_string()),
+                Some("n:02084071".to_string()),
+                deterministic_unit_vec(71, 16),
+                None,
+                0,
+            )
+            .unwrap();
+        mem.bind_lexeme_hebbian("dog", en.clone(), dog, 0.95);
+        let case_c = mem.induce_anchor_noun("case", en.clone(), &[], 0).unwrap();
+        let fur = mem.induce_anchor_noun("fur", en.clone(), &[], 0).unwrap();
+        let mammal = mem.induce_anchor_noun("mammal", en.clone(), &[], 0).unwrap();
+        let blip = mem.induce_anchor_noun("blip", en.clone(), &[], 0).unwrap();
+
+        // 1. Generic-noun guard blocks `"dog is a case"` / `"dog has case"` in Corpus mode.
+        assert_eq!(
+            mem.learn_relation_with_source_status(
+                dog,
+                SemanticRelationKind::Hypernym,
+                case_c,
+                0.4,
+                1,
+                RelationSource::Corpus,
+            ),
+            RelationLearnStatus::Rejected
+        );
+        assert_eq!(
+            mem.learn_relation_with_source_status(
+                dog,
+                SemanticRelationKind::HasProperty,
+                case_c,
+                0.4,
+                1,
+                RelationSource::Corpus,
+            ),
+            RelationLearnStatus::Rejected
+        );
+
+        // 2. Corpus single sighting of `"dog has fur"` stays staged & hidden until corroborated.
+        assert_eq!(
+            mem.learn_relation_with_source_status(
+                dog,
+                SemanticRelationKind::HasProperty,
+                fur,
+                0.35,
+                2,
+                RelationSource::Corpus,
+            ),
+            RelationLearnStatus::Staged
+        );
+        assert!(mem.typed_relations_for(dog).is_empty());
+        assert_eq!(mem.all_relations_for(dog).len(), 1);
+
+        // Unseen candidate `"dog is a blip"` decays & prunes during sleep without corroboration.
+        assert_eq!(
+            mem.learn_relation_with_source_status(
+                dog,
+                SemanticRelationKind::Hypernym,
+                blip,
+                0.4,
+                2,
+                RelationSource::Corpus,
+            ),
+            RelationLearnStatus::Staged
+        );
+        for step in 0..8 {
+            mem.prune_relations_in_sleep(100 + step * 50);
+        }
+        assert!(
+            mem.all_relations_for(dog)
+                .iter()
+                .all(|r| r.target != blip && r.target != fur),
+            "uncorroborated corpus candidates should prune after aging in sleep"
+        );
+
+        // 3. Corroborated corpus sightings (2x) graduate into semantic Q&A, while grounded WordNet
+        //    definition stays clean (`"domesticated canine"` without `"; has fur"` appended).
+        assert_eq!(
+            mem.learn_relation_with_source_status(
+                dog,
+                SemanticRelationKind::HasProperty,
+                fur,
+                0.35,
+                500,
+                RelationSource::Corpus,
+            ),
+            RelationLearnStatus::Staged
+        );
+        assert!(matches!(
+            mem.learn_relation_with_source_status(
+                dog,
+                SemanticRelationKind::HasProperty,
+                fur,
+                0.35,
+                501,
+                RelationSource::Corpus,
+            ),
+            RelationLearnStatus::Confirmed { .. }
+        ));
+        assert_eq!(mem.typed_relations_for(dog).len(), 1);
+        assert_eq!(
+            mem.concept(dog).and_then(|c| c.definition.as_deref()),
+            Some("domesticated canine")
+        );
+
+        // 4. HumanDirect commits on 1 sighting and explicit contradiction removes/demotes it.
+        mem.learn_definitional_relation(dog, SemanticRelationKind::Hypernym, mammal, 0.4, 502);
+        assert_eq!(mem.typed_relations_for(dog).len(), 2);
+        assert!(mem.contradict_relation(dog, Some(SemanticRelationKind::Hypernym), mammal, 503));
+        assert!(mem
+            .typed_relations_for(dog)
+            .iter()
+            .all(|&(rel, tgt, _)| !(rel == SemanticRelationKind::Hypernym && tgt == mammal)));
     }
 }

@@ -44,6 +44,8 @@ pub struct MemoryDeltaFrame {
     pub next_id: u32,
     pub next_category_id: u32,
     pub global_synapse_decay_factor: f32,
+    #[serde(default)]
+    pub global_synapse_decay_floor: f32,
     pub upserted_concepts: Vec<(ConceptNode, Vec<f32>)>,
     pub expired_concept_ids: Vec<ConceptId>,
     pub new_merged_into: Vec<(ConceptId, ConceptId)>,

@@ -124,7 +124,7 @@ pub fn compute_visual_prototypes(
 /// Default WordNet concept capacity hydrated for interactive `noema chat` / Inspector sessions.
 pub const DEFAULT_INTERACTIVE_CONCEPTS: usize = 30_000;
 
-const LEXICON_CACHE_SCHEMA_VERSION: u32 = 1;
+const LEXICON_CACHE_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct LexiconCacheMeta {
@@ -196,6 +196,8 @@ pub fn hydrate_grounded_memory(
         }
 
         for (lemma_idx, lemma) in syn.lemmas.iter().enumerate() {
+            let wn_rank = wn.sense_rank(lemma, syn.key);
+            let is_primary_wn = wn_rank == Some(0);
             let is_primary = mem
                 .lookup_lexeme(&en, lemma)
                 .map(|hits| hits.iter().all(|&(_, w)| w < 0.90))
@@ -203,6 +205,11 @@ pub fn hydrate_grounded_memory(
             let base_conf: f32 = if lemma_idx == 0 {
                 let head_conf: f32 = if cifar_lookup[lex_idx].is_some() {
                     0.96
+                } else if is_primary_wn {
+                    0.94
+                } else if wn_rank.is_some() {
+                    // Explicit secondary WordNet senses stay below Sense #1 even if visited first in BFS.
+                    0.84
                 } else if is_primary {
                     0.92
                 } else {
@@ -218,6 +225,8 @@ pub fn hydrate_grounded_memory(
                 } else {
                     head_conf
                 }
+            } else if is_primary_wn {
+                0.90
             } else if lemma.contains('_') {
                 0.72
             } else {
@@ -440,8 +449,12 @@ pub fn load_or_hydrate_cached_memory_for_dim(
         ckpt_mtime_secs,
     };
 
-    let cbor_path = cache_dir.join(format!("hydrated_memory_{max_concepts}_{dim}d_v1.cbor"));
-    let meta_path = cache_dir.join(format!("hydrated_memory_{max_concepts}_{dim}d_v1.meta.json"));
+    let cbor_path = cache_dir.join(format!(
+        "hydrated_memory_{max_concepts}_{dim}d_v{LEXICON_CACHE_SCHEMA_VERSION}.cbor"
+    ));
+    let meta_path = cache_dir.join(format!(
+        "hydrated_memory_{max_concepts}_{dim}d_v{LEXICON_CACHE_SCHEMA_VERSION}.meta.json"
+    ));
 
     if cbor_path.is_file() && meta_path.is_file() {
         if let Ok(meta_bytes) = fs::read(&meta_path) {
@@ -550,5 +563,43 @@ mod tests {
             .expect("walk resolves")
             .0;
         assert_eq!(mem.label_for(walk_id, &en), "walk");
+    }
+
+    #[test]
+    fn wordnet_sense_one_beats_earlier_visited_secondary_sense() {
+        let noun_data = "\
+            010153414 18 n 01 cat 0 000 | a spiteful woman gossip\n\
+            002121620 05 n 02 cat 0 true_cat 0 000 | feline mammal usually having thick soft fur\n";
+        let noun_index = "cat n 2 0 2 1 02121620 10153414\n";
+        let wn = WordNetCorpus::from_data_and_index_chunks(&[(noun_data, 'n')], &[(noun_index, 'n')])
+            .expect("parse WN data + index");
+        let mut lexicon = SelectedLexicon::build(&wn, &[], 16);
+        // Force secondary sense first in lexicon order to simulate BFS visiting a secondary sense first.
+        lexicon.concepts = vec![
+            wn.synsets[&SynsetKey::new('n', 10153414)].clone(),
+            wn.synsets[&SynsetKey::new('n', 2121620)].clone(),
+        ];
+
+        let device = Device::flex();
+        let model = ConceptualGroundingModel::new(64, &device);
+        let empty_split = Cifar100Split {
+            num_images: 0,
+            coarse_labels: Vec::new(),
+            fine_labels: Vec::new(),
+            pixels_chw: Vec::new(),
+        };
+        let mem = hydrate_grounded_memory(&model, &wn, &lexicon, &empty_split, &device)
+            .expect("hydrate memory");
+        let en = LanguageTag::en();
+        let cat_id = mem
+            .resolve_lexeme_with_hint(&en, "cat", Some(PartOfSpeech::Noun))
+            .first()
+            .expect("cat resolves")
+            .0;
+        assert_eq!(
+            mem.concept(cat_id).and_then(|c| c.synset_key.as_deref()),
+            Some("n:02121620"),
+            "Sense #1 feline mammal must beat earlier secondary sense"
+        );
     }
 }

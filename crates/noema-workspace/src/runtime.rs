@@ -25,7 +25,7 @@ use crate::perceptual_adapter::HostAdapterCache;
 use crate::session::{
     IncrementalSaveReport, SessionPaths, save_incremental_session, save_live_session,
 };
-use noema_memory::{IngestionCursorStore, WalConfig};
+use noema_memory::{IngestionCursorStore, RelationSource, WalConfig};
 use serde::{Deserialize, Serialize};
 
 /// Execution configuration for the autonomous background cognitive stream.
@@ -107,7 +107,7 @@ pub struct RuntimeEngineSnapshot {
 }
 
 type ThoughtReplyTx = mpsc::Sender<Result<ThoughtState, WorkspaceError>>;
-type QueuedInput = (SensoryInput, Option<ThoughtReplyTx>);
+type QueuedInput = (SensoryInput, RelationSource, Option<ThoughtReplyTx>);
 
 /// Asynchronous commands accepted by the background cognitive loop.
 pub enum RuntimeCommand {
@@ -117,10 +117,23 @@ pub enum RuntimeCommand {
         input: SensoryInput,
         reply: mpsc::Sender<Result<ThoughtState, WorkspaceError>>,
     },
+    StudyStepAndWait {
+        input: SensoryInput,
+        reply: mpsc::Sender<Result<ThoughtState, WorkspaceError>>,
+    },
     StepParagraphAndWait {
         lang: LanguageTag,
         text: String,
         reply: mpsc::Sender<Result<ThoughtState, WorkspaceError>>,
+    },
+    StudyStepParagraphAndWait {
+        lang: LanguageTag,
+        text: String,
+        reply: mpsc::Sender<Result<ThoughtState, WorkspaceError>>,
+    },
+    SetCorpusStudyMode(bool),
+    EndDocumentBoundary {
+        reply: mpsc::Sender<()>,
     },
     TriggerSleep {
         ticks: usize,
@@ -269,15 +282,21 @@ impl RuntimeHandle {
         Ok(rx)
     }
 
-    /// Enqueues an input and blocks until that specific epoch completes and emits [`ThoughtState`].
+    /// Enqueues an interactive input (`RelationSource::HumanDirect`) and blocks until completed.
     pub fn step_and_wait(&self, input: SensoryInput) -> Result<ThoughtState, WorkspaceError> {
         let (reply, rx) = mpsc::channel();
         self.send_cmd(RuntimeCommand::StepAndWait { input, reply })?;
         rx.recv().map_err(|_| stopped_err())?
     }
 
-    /// Processes a multi-clause paragraph across consecutive clauses, broadcasting telemetry for
-    /// each clause and returning the final [`ThoughtState`].
+    /// Enqueues an unattended study input (`RelationSource::Corpus`) and blocks until completed.
+    pub fn study_step_and_wait(&self, input: SensoryInput) -> Result<ThoughtState, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::StudyStepAndWait { input, reply })?;
+        rx.recv().map_err(|_| stopped_err())?
+    }
+
+    /// Processes a multi-clause interactive paragraph (`RelationSource::HumanDirect`).
     pub fn step_paragraph_and_wait(
         &self,
         lang: LanguageTag,
@@ -286,6 +305,29 @@ impl RuntimeHandle {
         let (reply, rx) = mpsc::channel();
         self.send_cmd(RuntimeCommand::StepParagraphAndWait { lang, text, reply })?;
         rx.recv().map_err(|_| stopped_err())?
+    }
+
+    /// Processes a multi-clause unattended corpus study paragraph (`RelationSource::Corpus`).
+    pub fn study_step_paragraph_and_wait(
+        &self,
+        lang: LanguageTag,
+        text: String,
+    ) -> Result<ThoughtState, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::StudyStepParagraphAndWait { lang, text, reply })?;
+        rx.recv().map_err(|_| stopped_err())?
+    }
+
+    /// Toggles default unattended corpus provenance mode for queued/idle steps.
+    pub fn set_corpus_study_mode(&self, enabled: bool) -> Result<(), WorkspaceError> {
+        self.send_cmd(RuntimeCommand::SetCorpusStudyMode(enabled))
+    }
+
+    /// Flushes queued work and resets document-scoped transient state at a topic/document boundary.
+    pub fn end_document_boundary(&self) -> Result<(), WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::EndDocumentBoundary { reply })?;
+        rx.recv().map_err(|_| stopped_err())
     }
 
     /// Runs `ticks` consecutive `Idle` sleep consolidation steps and returns the final [`ThoughtState`].
@@ -595,12 +637,13 @@ impl RuntimeWorkerState {
         &mut self,
         engine: &mut CognitiveEngine,
         input: SensoryInput,
+        source: RelationSource,
         reply: Option<mpsc::Sender<Result<ThoughtState, WorkspaceError>>>,
     ) {
         let is_idle = matches!(&input, SensoryInput::Idle)
             || matches!(&input, SensoryInput::MultiFrame(fs) if fs.is_empty());
         let t0 = Instant::now();
-        let res = engine.step(input);
+        let res = engine.step_with_source(input, source);
         let step_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         match res {
@@ -631,11 +674,60 @@ impl RuntimeWorkerState {
             if batch.len() == 1 {
                 if let Some(f) = batch.into_iter().next() {
                     self.queued_inputs
-                        .push_back((SensoryInput::PerceptualFrame(f), None));
+                        .push_back((SensoryInput::PerceptualFrame(f), RelationSource::HumanDirect, None));
                 }
             } else if !batch.is_empty() {
                 self.queued_inputs
-                    .push_back((SensoryInput::MultiFrame(batch), None));
+                    .push_back((SensoryInput::MultiFrame(batch), RelationSource::HumanDirect, None));
+            }
+        }
+    }
+
+    fn execute_paragraph_cmd(
+        &mut self,
+        engine: &mut CognitiveEngine,
+        lang: LanguageTag,
+        text: String,
+        source: RelationSource,
+        reply: mpsc::Sender<Result<ThoughtState, WorkspaceError>>,
+    ) {
+        self.flush_coalesced_frames();
+        while let Some((pending_in, pending_src, pending_reply)) = self.queued_inputs.pop_front() {
+            self.execute_one_step(engine, pending_in, pending_src, pending_reply);
+        }
+        let t0 = Instant::now();
+        match engine.step_paragraph_with_source(&lang, &text, source) {
+            Ok(telemetries) => {
+                if telemetries.is_empty() {
+                    self.execute_one_step(
+                        engine,
+                        SensoryInput::Utterance { lang, text },
+                        source,
+                        Some(reply),
+                    );
+                } else {
+                    let per_clause_ms =
+                        t0.elapsed().as_secs_f64() * 1000.0 / (telemetries.len() as f64);
+                    let mut last_thought = None;
+                    for telemetry in telemetries {
+                        last_thought = Some(self.record_and_broadcast(
+                            engine,
+                            telemetry,
+                            false,
+                            per_clause_ms,
+                        ));
+                    }
+                    if let Some(t) = last_thought {
+                        let _ = reply.send(Ok(t));
+                    } else {
+                        let _ = reply.send(Err(WorkspaceError::InvalidConfig(
+                            "paragraph step produced no thought".to_string(),
+                        )));
+                    }
+                }
+            }
+            Err(err) => {
+                let _ = reply.send(Err(err));
             }
         }
     }
@@ -647,59 +739,47 @@ impl RuntimeWorkerState {
     ) -> ControlFlow<()> {
         match cmd {
             RuntimeCommand::Input(input) => {
-                self.queued_inputs.push_back((input, None));
+                let src = engine.relation_source();
+                self.queued_inputs.push_back((input, src, None));
             }
             RuntimeCommand::Frame(frame) => {
                 self.queued_frames.push_back(frame);
             }
             RuntimeCommand::StepAndWait { input, reply } => {
                 self.flush_coalesced_frames();
-                self.queued_inputs.push_back((input, Some(reply)));
+                self.queued_inputs
+                    .push_back((input, RelationSource::HumanDirect, Some(reply)));
+            }
+            RuntimeCommand::StudyStepAndWait { input, reply } => {
+                self.flush_coalesced_frames();
+                self.queued_inputs
+                    .push_back((input, RelationSource::Corpus, Some(reply)));
             }
             RuntimeCommand::StepParagraphAndWait { lang, text, reply } => {
+                self.execute_paragraph_cmd(engine, lang, text, RelationSource::HumanDirect, reply);
+            }
+            RuntimeCommand::StudyStepParagraphAndWait { lang, text, reply } => {
+                self.execute_paragraph_cmd(engine, lang, text, RelationSource::Corpus, reply);
+            }
+            RuntimeCommand::SetCorpusStudyMode(enabled) => {
+                engine.set_corpus_study_mode(enabled);
+            }
+            RuntimeCommand::EndDocumentBoundary { reply } => {
                 self.flush_coalesced_frames();
-                while let Some((pending_in, pending_reply)) = self.queued_inputs.pop_front() {
-                    self.execute_one_step(engine, pending_in, pending_reply);
+                while let Some((pending_in, pending_src, pending_reply)) =
+                    self.queued_inputs.pop_front()
+                {
+                    self.execute_one_step(engine, pending_in, pending_src, pending_reply);
                 }
-                let t0 = Instant::now();
-                match engine.step_paragraph(&lang, &text) {
-                    Ok(telemetries) => {
-                        if telemetries.is_empty() {
-                            self.execute_one_step(
-                                engine,
-                                SensoryInput::Utterance { lang, text },
-                                Some(reply),
-                            );
-                        } else {
-                            let per_clause_ms = t0.elapsed().as_secs_f64() * 1000.0
-                                / (telemetries.len() as f64);
-                            let mut last_thought = None;
-                            for telemetry in telemetries {
-                                last_thought = Some(self.record_and_broadcast(
-                                    engine,
-                                    telemetry,
-                                    false,
-                                    per_clause_ms,
-                                ));
-                            }
-                            if let Some(t) = last_thought {
-                                let _ = reply.send(Ok(t));
-                            } else {
-                                let _ = reply.send(Err(WorkspaceError::InvalidConfig(
-                                    "paragraph step produced no thought".to_string(),
-                                )));
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        let _ = reply.send(Err(err));
-                    }
-                }
+                engine.end_document_boundary();
+                let _ = reply.send(());
             }
             RuntimeCommand::TriggerSleep { ticks, reply } => {
                 self.flush_coalesced_frames();
-                while let Some((pending_in, pending_reply)) = self.queued_inputs.pop_front() {
-                    self.execute_one_step(engine, pending_in, pending_reply);
+                while let Some((pending_in, pending_src, pending_reply)) =
+                    self.queued_inputs.pop_front()
+                {
+                    self.execute_one_step(engine, pending_in, pending_src, pending_reply);
                 }
                 let n = ticks.max(1);
                 let mut last_thought: Option<ThoughtState> = None;
@@ -1051,8 +1131,8 @@ impl CognitiveRuntime {
 
                     state.flush_coalesced_frames();
                     if !state.queued_inputs.is_empty() {
-                        while let Some((input, reply)) = state.queued_inputs.pop_front() {
-                            state.execute_one_step(&mut engine, input, reply);
+                        while let Some((input, src, reply)) = state.queued_inputs.pop_front() {
+                            state.execute_one_step(&mut engine, input, src, reply);
                         }
                         continue;
                     }
@@ -1114,12 +1194,17 @@ impl CognitiveRuntime {
 
                     state.flush_coalesced_frames();
                     if !state.queued_inputs.is_empty() {
-                        while let Some((input, reply)) = state.queued_inputs.pop_front() {
-                            state.execute_one_step(&mut engine, input, reply);
+                        while let Some((input, src, reply)) = state.queued_inputs.pop_front() {
+                            state.execute_one_step(&mut engine, input, src, reply);
                         }
                         state.next_tick_at = Instant::now() + state.tick_period();
                     } else if !state.paused {
-                        state.execute_one_step(&mut engine, SensoryInput::Idle, None);
+                        state.execute_one_step(
+                            &mut engine,
+                            SensoryInput::Idle,
+                            RelationSource::HumanDirect,
+                            None,
+                        );
                         let step_period = state.tick_period();
                         if !step_period.is_zero() {
                             state.next_tick_at += step_period;

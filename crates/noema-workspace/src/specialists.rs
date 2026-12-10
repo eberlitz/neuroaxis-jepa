@@ -8,7 +8,7 @@ use noema_core::{
 };
 use crate::frame_learner::{SyntacticFrameLearner, extract_frame_features};
 
-use noema_memory::{AssociativeMemory, MemoryError};
+use noema_memory::{AssociativeMemory, MemoryError, RelationLearnStatus, RelationSource};
 
 /// Bidirectional POS-resolved representation of an utterance produced prior to concept induction.
 #[derive(Debug, Clone)]
@@ -611,7 +611,7 @@ fn is_pronoun_like(word: &str, pos: PartOfSpeech) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn try_learn_definitional_relation(
+fn try_learn_definitional_relation_with_source(
     memory: &mut AssociativeMemory,
     lang: &LanguageTag,
     resolved: &ResolvedUtterance,
@@ -619,10 +619,19 @@ fn try_learn_definitional_relation(
     active_concepts: &mut Vec<(ConceptId, f32)>,
     actions: &mut Vec<CognitiveAction>,
     epoch: u64,
+    source: RelationSource,
 ) -> Result<Option<(usize, usize)>, MemoryError> {
     let tokens = &resolved.tokens;
     let n = tokens.len();
     if !(4..=7).contains(&n) {
+        return Ok(None);
+    }
+    if tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "not" | "never" | "no" | "não" | "nao" | "nunca" | "nem"
+        )
+    }) {
         return Ok(None);
     }
 
@@ -664,6 +673,17 @@ fn try_learn_definitional_relation(
         return Ok(None);
     }
 
+    let existing_x = resolved.resolved_ids[x_idx]
+        .map(|(cid, _)| cid)
+        .or_else(|| memory.resolve_lexeme(lang, x_word).first().map(|&(c, _)| c));
+    if source == RelationSource::Corpus {
+        if let Some(x_cid) = existing_x {
+            if memory.is_generic_corpus_surface(x_cid, SemanticRelationKind::Hypernym, y_word) {
+                return Ok(None);
+            }
+        }
+    }
+
     let y_resolved = memory
         .resolve_lexeme_with_hint(lang, y_word, Some(PartOfSpeech::Noun))
         .first()
@@ -687,9 +707,7 @@ fn try_learn_definitional_relation(
         memory.induce_anchor_noun(y_word, lang.clone(), context_hint, epoch)?
     };
 
-    let x_id = if let Some((cid, _)) = resolved.resolved_ids[x_idx] {
-        cid
-    } else if let Some(&(cid, _)) = memory.resolve_lexeme(lang, x_word).first() {
+    let x_id = if let Some(cid) = existing_x {
         cid
     } else {
         memory.induce_provisional_concept(
@@ -717,32 +735,51 @@ fn try_learn_definitional_relation(
         .unwrap_or(true);
     let pull_alpha = if is_generic_or_prov { 0.55 } else { 0.40 };
 
-    let revised_provisional = memory.learn_definitional_relation(
+    let status = memory.learn_relation_with_source_status(
         x_id,
         SemanticRelationKind::Hypernym,
         y_id,
         pull_alpha,
         epoch,
+        source,
     );
-
-    let upsert_active = |list: &mut Vec<(ConceptId, f32)>, cid: ConceptId, w: f32| {
-        if let Some(entry) = list.iter_mut().find(|(id, _)| *id == cid) {
-            entry.1 = entry.1.max(w);
-        } else {
-            list.push((cid, w));
+    match status {
+        RelationLearnStatus::Rejected => return Ok(None),
+        RelationLearnStatus::Staged => {
+            let upsert_active = |list: &mut Vec<(ConceptId, f32)>, cid: ConceptId, w: f32| {
+                if let Some(entry) = list.iter_mut().find(|(id, _)| *id == cid) {
+                    entry.1 = entry.1.max(w);
+                } else {
+                    list.push((cid, w));
+                }
+            };
+            upsert_active(active_concepts, x_id, 1.0);
+            upsert_active(active_concepts, y_id, 0.90);
+            return Ok(Some((x_idx, y_idx)));
         }
-    };
-    upsert_active(active_concepts, x_id, 1.0);
-    upsert_active(active_concepts, y_id, 0.95);
+        RelationLearnStatus::Confirmed {
+            revised_provisional,
+        } => {
+            let upsert_active = |list: &mut Vec<(ConceptId, f32)>, cid: ConceptId, w: f32| {
+                if let Some(entry) = list.iter_mut().find(|(id, _)| *id == cid) {
+                    entry.1 = entry.1.max(w);
+                } else {
+                    list.push((cid, w));
+                }
+            };
+            upsert_active(active_concepts, x_id, 1.0);
+            upsert_active(active_concepts, y_id, 0.95);
 
-    actions.push(CognitiveAction::LearnRelation {
-        subject: x_id,
-        subject_surface: x_word.to_string(),
-        relation: SemanticRelationKind::Hypernym,
-        target: y_id,
-        target_surface: y_word.to_string(),
-        revised_provisional,
-    });
+            actions.push(CognitiveAction::LearnRelation {
+                subject: x_id,
+                subject_surface: x_word.to_string(),
+                relation: SemanticRelationKind::Hypernym,
+                target: y_id,
+                target_surface: y_word.to_string(),
+                revised_provisional,
+            });
+        }
+    }
 
     Ok(Some((x_idx, y_idx)))
 }
@@ -946,8 +983,32 @@ impl SyntacticRelationalSpecialist {
         text: &str,
         context_hint: &[f32],
         visual_cat_scores: Option<&[(SemanticCategory, f32); 4]>,
+        learner: Option<&mut SyntacticFrameLearner>,
+        epoch: u64,
+    ) -> Result<UtteranceAnalysis, MemoryError> {
+        Self::analyze_with_learner_and_source(
+            memory,
+            lang,
+            text,
+            context_hint,
+            visual_cat_scores,
+            learner,
+            epoch,
+            RelationSource::HumanDirect,
+        )
+    }
+
+    /// Analyzes `text` in `lang` with explicit typed-relation provenance (`HumanDirect` vs `Corpus`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn analyze_with_learner_and_source(
+        memory: &mut AssociativeMemory,
+        lang: &LanguageTag,
+        text: &str,
+        context_hint: &[f32],
+        visual_cat_scores: Option<&[(SemanticCategory, f32); 4]>,
         mut learner: Option<&mut SyntacticFrameLearner>,
         epoch: u64,
+        source: RelationSource,
     ) -> Result<UtteranceAnalysis, MemoryError> {
         let dim = memory.dim();
         let resolved = Self::resolve_tokens_bidirectional(memory, lang, text);
@@ -966,7 +1027,7 @@ impl SyntacticRelationalSpecialist {
         }
 
         let mut actions: Vec<CognitiveAction> = Vec::new();
-        let def_handled_pair = try_learn_definitional_relation(
+        let def_handled_pair = try_learn_definitional_relation_with_source(
             memory,
             lang,
             &resolved,
@@ -974,6 +1035,7 @@ impl SyntacticRelationalSpecialist {
             &mut active_concepts,
             &mut actions,
             epoch,
+            source,
         )?;
 
         // Online self-supervised learning & frame context capture run on natural usage utterances,

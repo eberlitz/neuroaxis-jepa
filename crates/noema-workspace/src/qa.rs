@@ -475,9 +475,12 @@ fn answer_define_concept(
         .and_then(|n| n.emergent_category)
         .and_then(|ec_id| memory.emergent_category(ec_id))
         .map(|ec| clean_label(&ec.name));
-    let real_def = node
+    let real_def_clean = node
         .and_then(|n| n.definition.as_deref())
-        .filter(|d| !is_placeholder_definition(d) && !d.starts_with("is a "));
+        .filter(|d| !is_placeholder_definition(d) && !d.starts_with("is a "))
+        .map(dedup_semicolon_segments)
+        .filter(|s| !s.is_empty());
+    let real_def = real_def_clean.as_deref();
     let modalities = memory.concept_modalities(cid);
 
     let chain_ids: Vec<ConceptId> = chain.iter().map(|(t, _)| *t).collect();
@@ -571,22 +574,21 @@ fn answer_define_concept(
         }
     }
 
-    let typed_facts: Vec<String> = memory
+    for (rel, tgt, _) in memory
         .typed_relations_for(cid)
         .into_iter()
         .filter(|(rel, _, _)| !matches!(rel, SemanticRelationKind::Hypernym))
         .take(3)
-        .map(|(rel, tgt, _)| {
-            let tl = clean_label(&memory.label_for(tgt, lang));
-            if is_pt {
-                format!("{} {tl}", rel.label_pt())
-            } else {
-                format!("{} {tl}", rel.label_en())
-            }
-        })
-        .collect();
-    if !typed_facts.is_empty() {
-        clauses.extend(typed_facts);
+    {
+        let tl = clean_label(&memory.label_for(tgt, lang));
+        let fact = if is_pt {
+            format!("{} {tl}", rel.label_pt())
+        } else {
+            format!("{} {tl}", rel.label_en())
+        };
+        if !clause_already_present(&clauses, &fact) {
+            clauses.push(fact);
+        }
     }
 
     MemoryQaResult {
@@ -599,6 +601,31 @@ fn answer_define_concept(
         target_concept: Some(cid),
         grounded: true,
     }
+}
+
+fn dedup_semicolon_segments(raw: &str) -> String {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    for seg in raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = seg.to_ascii_lowercase();
+        if !seen.contains(&lower) {
+            seen.push(lower);
+            out.push(seg.to_string());
+        }
+    }
+    out.join("; ")
+}
+
+fn clause_already_present(clauses: &[String], candidate: &str) -> bool {
+    let needle = candidate.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    clauses.iter().any(|existing| {
+        existing
+            .split(';')
+            .any(|seg| seg.trim().to_ascii_lowercase() == needle)
+    })
 }
 
 fn answer_examples_of_category(
@@ -1131,5 +1158,36 @@ mod tests {
 
     fn timeout_id(mem: &mut AssociativeMemory, en: &LanguageTag) -> ConceptId {
         mem.induce_anchor_noun("timeout", en.clone(), &deterministic_unit_vec(6, 32), 1).unwrap()
+    }
+
+    #[test]
+    fn define_concept_deduplicates_legacy_definition_clauses_and_typed_facts() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+
+        let dog = mem
+            .insert_concept_with_synset(
+                SemanticCategory::LivingBeing,
+                PartOfSpeech::Noun,
+                Some("domesticated canine; has fur; has fur".to_string()),
+                Some("n:02084071".to_string()),
+                deterministic_unit_vec(11, 32),
+                None,
+                0,
+            )
+            .unwrap();
+        mem.bind_lexeme_hebbian("wolfhound", en.clone(), dog, 0.96);
+        let fur = mem
+            .induce_anchor_noun("fur", en.clone(), &deterministic_unit_vec(12, 32), 0)
+            .unwrap();
+        let animal = mem
+            .induce_anchor_noun("animal", en.clone(), &deterministic_unit_vec(13, 32), 0)
+            .unwrap();
+        mem.learn_definitional_relation(dog, SemanticRelationKind::Hypernym, animal, 0.2, 1);
+        mem.learn_definitional_relation(dog, SemanticRelationKind::HasProperty, fur, 0.2, 1);
+
+        let res = try_answer_memory_query(&mem, &en, "what is wolfhound?").expect("define wolfhound");
+        let count = res.answer.to_lowercase().matches("has fur").count();
+        assert_eq!(count, 1, "expected 'has fur' at most once, got: {}", res.answer);
     }
 }

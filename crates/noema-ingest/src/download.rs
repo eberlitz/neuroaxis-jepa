@@ -19,6 +19,10 @@ const WORDNET_FILES: &[&str] = &[
     "data.verb",
     "data.adj",
     "data.adv",
+    "index.noun",
+    "index.verb",
+    "index.adj",
+    "index.adv",
 ];
 
 const CIFAR100_FILES: &[&str] = &[

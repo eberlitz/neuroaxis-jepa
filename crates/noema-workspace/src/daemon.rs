@@ -874,13 +874,14 @@ fn run_scheduler_loop(
                                         cursor.record_index =
                                             cursor.record_index.saturating_add(1);
                                         if let Some(text) = parse_text_record_line(&line_buf) {
-                                            let res = handle.step_and_wait(
+                                            let res = handle.study_step_and_wait(
                                                 SensoryInput::Utterance {
                                                     lang: lang.clone(),
                                                     text,
                                                 },
                                             );
                                             if let Ok(thought) = res {
+                                                let _ = handle.end_document_boundary();
                                                 after_item_studied(
                                                     &thought,
                                                     "text",
@@ -940,10 +941,11 @@ fn run_scheduler_loop(
                         };
                         cursor.record_index = cursor.record_index.saturating_add(1);
                         if let Some(text) = parse_text_record_line(raw) {
-                            if let Ok(thought) = handle.step_and_wait(SensoryInput::Utterance {
+                            if let Ok(thought) = handle.study_step_and_wait(SensoryInput::Utterance {
                                 lang: lang.clone(),
                                 text,
                             }) {
+                                let _ = handle.end_document_boundary();
                                 after_item_studied(
                                     &thought,
                                     "text",
@@ -978,8 +980,9 @@ fn run_scheduler_loop(
                     ) {
                         Ok(frame) => {
                             if let Ok(thought) =
-                                handle.step_and_wait(SensoryInput::PerceptualFrame(frame))
+                                handle.study_step_and_wait(SensoryInput::PerceptualFrame(frame))
                             {
+                                let _ = handle.end_document_boundary();
                                 cursor.record_index = cursor.record_index.saturating_add(1);
                                 after_item_studied(
                                     &thought,
@@ -1012,8 +1015,9 @@ fn run_scheduler_loop(
                     ) {
                         Ok(frame) => {
                             if let Ok(thought) =
-                                handle.step_and_wait(SensoryInput::PerceptualFrame(frame))
+                                handle.study_step_and_wait(SensoryInput::PerceptualFrame(frame))
                             {
+                                let _ = handle.end_document_boundary();
                                 cursor.record_index = cursor.record_index.saturating_add(1);
                                 after_item_studied(
                                     &thought,
@@ -1044,8 +1048,9 @@ fn run_scheduler_loop(
                     ) {
                         Ok(frame) => {
                             if let Ok(thought) =
-                                handle.step_and_wait(SensoryInput::PerceptualFrame(frame))
+                                handle.study_step_and_wait(SensoryInput::PerceptualFrame(frame))
                             {
+                                let _ = handle.end_document_boundary();
                                 cursor.record_index = cursor.record_index.saturating_add(1);
                                 after_item_studied(
                                     &thought,
@@ -1251,7 +1256,7 @@ fn run_scheduler_loop(
 
                         let outcome = match item {
                             CurriculumItem::TextParagraph { lang, text, .. } => {
-                                match handle.step_paragraph_and_wait(lang, text) {
+                                match handle.study_step_paragraph_and_wait(lang, text) {
                                     Ok(thought) => CurriculumOutcome::Stepped {
                                         thought: Box::new(thought),
                                         modality: "text",
@@ -1279,9 +1284,9 @@ fn run_scheduler_loop(
                                     &neural_encoders,
                                 ) {
                                     Ok(frame) => {
-                                        match handle.step_and_wait(SensoryInput::PerceptualFrame(
-                                            frame,
-                                        )) {
+                                        match handle.study_step_and_wait(
+                                            SensoryInput::PerceptualFrame(frame),
+                                        ) {
                                             Ok(thought) => CurriculumOutcome::Stepped {
                                                 thought: Box::new(thought),
                                                 modality: "vision",
@@ -1319,9 +1324,9 @@ fn run_scheduler_loop(
                                     &neural_encoders,
                                 ) {
                                     Ok(frame) => {
-                                        match handle.step_and_wait(SensoryInput::PerceptualFrame(
-                                            frame,
-                                        )) {
+                                        match handle.study_step_and_wait(
+                                            SensoryInput::PerceptualFrame(frame),
+                                        ) {
                                             Ok(thought) => CurriculumOutcome::Stepped {
                                                 thought: Box::new(thought),
                                                 modality: "audio",
@@ -1359,6 +1364,7 @@ fn run_scheduler_loop(
                                 modality,
                                 dropout_used,
                             } => {
+                                let _ = handle.end_document_boundary();
                                 cursor.byte_offset = next_byte_offset;
                                 cursor.record_index = next_record_index;
                                 after_item_studied(
@@ -1392,6 +1398,22 @@ fn run_scheduler_loop(
 
         if job_done {
             cursor.completed = true;
+            if let StudyJobKind::CurriculumStream { source } = &job.kind {
+                match source {
+                    CurriculumSourceKind::TechMarkdownDocs { path, lang } => {
+                        caches
+                            .tech_docs
+                            .remove(&(path.clone(), lang.as_str().to_string()));
+                    }
+                    CurriculumSourceKind::CocoCaptions { captions_json, .. } => {
+                        caches.coco.remove(captions_json);
+                    }
+                    CurriculumSourceKind::Esc50Audio { meta_csv, .. } => {
+                        caches.esc50.remove(meta_csv);
+                    }
+                    _ => {}
+                }
+            }
             if let Ok(mut guard) = shared.lock() {
                 guard.cursors.update(cursor.clone());
                 if guard

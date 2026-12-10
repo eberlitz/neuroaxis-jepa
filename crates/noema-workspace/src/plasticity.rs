@@ -740,10 +740,22 @@ impl SleepPlasticityEngine {
 
     /// Resets the running scene context EMA (e.g. upon finishing sleep consolidation).
     pub fn reset_scene_context(&mut self) {
+        self.flush_document_boundary();
+    }
+
+    /// Flushes in-flight wakefulness trajectory buffers at an independent document or stream
+    /// boundary so JEPA replay windows never span unrelated documents, while retaining already
+    /// extracted `pending_jepa_windows`.
+    pub fn flush_document_boundary(&mut self) {
         self.running_scene_ctx.fill(0.0);
         self.prev_active_surprise = None;
         self.wake_trajectory.clear();
         self.steps_since_window = 0;
+    }
+
+    /// Current length of the active open wakefulness trajectory segment.
+    pub fn wake_trajectory_len(&self) -> usize {
+        self.wake_trajectory.len()
     }
 
     /// Records one completed wakefulness/idle cognitive tick without triggering GPU syncs.

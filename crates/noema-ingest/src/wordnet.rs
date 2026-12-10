@@ -60,19 +60,39 @@ pub struct WordNetSynset {
     pub pointers: Vec<WordNetPointer>,
 }
 
-/// In-memory WordNet 3.0 corpus with lemma reverse index and irregular exceptions.
+/// In-memory WordNet 3.0 corpus with lemma reverse index, sense ordering, and irregular exceptions.
 #[derive(Debug, Clone)]
 pub struct WordNetCorpus {
     pub synsets: HashMap<SynsetKey, WordNetSynset>,
     pub lemma_index: HashMap<String, Vec<SynsetKey>>,
+    pub sense_ranks: HashMap<(String, SynsetKey), u16>,
     pub exceptions: Vec<(PartOfSpeech, String, String)>,
 }
 
 impl WordNetCorpus {
-    /// Parses all 4 WordNet `data.*` files and 4 `*.exc` files from `wordnet_dir`.
+    /// Returns the 0-based WordNet frequency/sense rank for `(lemma, key)` when `index.*`
+    /// metadata is loaded (`Some(0)` is WordNet Sense #1).
+    pub fn sense_rank(&self, lemma: &str, key: SynsetKey) -> Option<u16> {
+        let norm = clean_wn_lemma(lemma);
+        self.sense_ranks.get(&(norm, key)).copied()
+    }
+
+    /// Returns WordNet Sense #1 (`rank == Some(0)`) for `lemma` in `pos_code`, if available.
+    pub fn primary_sense_for_pos(&self, lemma: &str, pos_code: char) -> Option<SynsetKey> {
+        let norm = clean_wn_lemma(lemma);
+        let norm_pos = if pos_code == 's' { 'a' } else { pos_code };
+        let keys = self.lemma_index.get(&norm)?;
+        keys.iter().copied().find(|&k| {
+            k.pos_code == norm_pos && self.sense_ranks.get(&(norm.clone(), k)) == Some(&0)
+        })
+    }
+
+    /// Parses all 4 WordNet `data.*` files, optional `index.*` sense rankings, and 4 `*.exc`
+    /// files from `wordnet_dir`.
     pub fn load_from_dir(wordnet_dir: &Path) -> Result<Self, IngestError> {
         let mut synsets = HashMap::new();
         let mut lemma_index: HashMap<String, Vec<SynsetKey>> = HashMap::new();
+        let mut sense_ranks: HashMap<(String, SynsetKey), u16> = HashMap::new();
 
         for (file_name, expected_pos) in [
             ("data.noun", 'n'),
@@ -88,6 +108,24 @@ impl WordNetCorpus {
             let text = String::from_utf8_lossy(&bytes);
             parse_data_str(&text, expected_pos, &mut synsets, &mut lemma_index)?;
         }
+
+        for (file_name, expected_pos) in [
+            ("index.noun", 'n'),
+            ("index.verb", 'v'),
+            ("index.adj", 'a'),
+            ("index.adv", 'r'),
+        ] {
+            let path = wordnet_dir.join(file_name);
+            if path.is_file() {
+                let bytes = fs::read(&path).map_err(|source| IngestError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+                let text = String::from_utf8_lossy(&bytes);
+                parse_index_str(&text, expected_pos, &mut sense_ranks);
+            }
+        }
+        sort_lemma_index_by_sense(&mut lemma_index, &sense_ranks);
 
         let mut exceptions = Vec::new();
         for (file_name, pos) in [
@@ -110,22 +148,107 @@ impl WordNetCorpus {
         Ok(Self {
             synsets,
             lemma_index,
+            sense_ranks,
             exceptions,
         })
     }
 
     /// Parses a WNDB data string slice (useful for unit tests without disk archives).
     pub fn from_data_chunks(chunks: &[(&str, char)]) -> Result<Self, IngestError> {
+        Self::from_data_and_index_chunks(chunks, &[])
+    }
+
+    /// Parses WNDB `data.*` and `index.*` chunks directly from string slices (useful for tests).
+    pub fn from_data_and_index_chunks(
+        data_chunks: &[(&str, char)],
+        index_chunks: &[(&str, char)],
+    ) -> Result<Self, IngestError> {
         let mut synsets = HashMap::new();
         let mut lemma_index = HashMap::new();
-        for &(text, pos) in chunks {
+        let mut sense_ranks = HashMap::new();
+        for &(text, pos) in data_chunks {
             parse_data_str(text, pos, &mut synsets, &mut lemma_index)?;
+        }
+        for &(text, pos) in index_chunks {
+            parse_index_str(text, pos, &mut sense_ranks);
+        }
+        if !sense_ranks.is_empty() {
+            sort_lemma_index_by_sense(&mut lemma_index, &sense_ranks);
         }
         Ok(Self {
             synsets,
             lemma_index,
+            sense_ranks,
             exceptions: Vec::new(),
         })
+    }
+}
+
+fn pos_sort_rank(pos: char) -> u8 {
+    match pos {
+        'n' => 0,
+        'v' => 1,
+        'a' | 's' => 2,
+        'r' => 3,
+        _ => 4,
+    }
+}
+
+fn sort_lemma_index_by_sense(
+    lemma_index: &mut HashMap<String, Vec<SynsetKey>>,
+    sense_ranks: &HashMap<(String, SynsetKey), u16>,
+) {
+    if sense_ranks.is_empty() {
+        return;
+    }
+    for (lemma, keys) in lemma_index.iter_mut() {
+        keys.sort_by_key(|&k| {
+            let rank = sense_ranks
+                .get(&(lemma.clone(), k))
+                .copied()
+                .unwrap_or(u16::MAX);
+            (rank, pos_sort_rank(k.pos_code), k.offset)
+        });
+    }
+}
+
+fn parse_index_str(
+    text: &str,
+    default_pos: char,
+    sense_ranks: &mut HashMap<(String, SynsetKey), u16>,
+) {
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with(' ') {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_ascii_whitespace().collect();
+        if tokens.len() < 7 {
+            continue;
+        }
+        let lemma = clean_wn_lemma(tokens[0]);
+        if lemma.is_empty() {
+            continue;
+        }
+        let pos_char = tokens[1].chars().next().unwrap_or(default_pos);
+        let Ok(synset_cnt) = tokens[2].parse::<usize>() else {
+            continue;
+        };
+        let Ok(p_cnt) = tokens[3].parse::<usize>() else {
+            continue;
+        };
+        let offsets_start = 4 + p_cnt + 2;
+        if offsets_start + synset_cnt > tokens.len() {
+            continue;
+        }
+        for rank in 0..synset_cnt {
+            if let Ok(offset) = tokens[offsets_start + rank].parse::<u32>() {
+                let key = SynsetKey::new(pos_char, offset);
+                sense_ranks
+                    .entry((lemma.clone(), key))
+                    .and_modify(|prev| *prev = (*prev).min(rank as u16))
+                    .or_insert(rank as u16);
+            }
+        }
     }
 }
 
@@ -349,5 +472,26 @@ mod tests {
         assert_eq!(walk.category, SemanticCategory::Action);
 
         assert!(corpus.synsets.contains_key(&SynsetKey::new('n', 200)));
+    }
+
+    #[test]
+    fn index_sense_ordering_ranks_sense_one_before_earlier_offsets() {
+        let noun_data = "\
+            010153414 18 n 01 cat 0 000 | a spiteful woman gossip\n\
+            002121620 05 n 02 cat 0 true_cat 0 000 | feline mammal usually having thick soft fur\n";
+        let noun_index = "\
+            cat n 2 2 @ ~ 2 1 02121620 10153414  \n";
+
+        let corpus = WordNetCorpus::from_data_and_index_chunks(
+            &[(noun_data, 'n')],
+            &[(noun_index, 'n')],
+        )
+        .expect("parse data + index");
+
+        let sense1 = SynsetKey::new('n', 2121620);
+        let sense2 = SynsetKey::new('n', 10153414);
+        assert_eq!(corpus.sense_rank("cat", sense1), Some(0));
+        assert_eq!(corpus.sense_rank("cat", sense2), Some(1));
+        assert_eq!(corpus.lemma_index.get("cat").map(|v| v.as_slice()), Some(&[sense1, sense2][..]));
     }
 }

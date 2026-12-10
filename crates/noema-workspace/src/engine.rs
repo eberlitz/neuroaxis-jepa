@@ -9,10 +9,11 @@ use noema_core::{
     PolicyActionKind, SemanticRelationKind, SensoryFrame, SensoryInput, SpecialistKind,
     blend_unit_vecs, cosine_similarity, l2_distance, l2_norm, l2_normalize,
 };
-use noema_memory::{AssociativeMemory, SleepConfig};
+use noema_memory::{AssociativeMemory, RelationSource, SleepConfig};
 
 use crate::discourse::{
-    DiscourseMemory, normalize_utterance_for_engine, segment_clauses, try_induce_typed_relations,
+    DiscourseMemory, normalize_utterance_for_engine, segment_clauses, try_contradict_typed_relation,
+    try_induce_typed_relations_with_source,
 };
 use crate::frame_learner::SyntacticFrameLearner;
 use crate::generator::generate_conceptual_response;
@@ -80,6 +81,7 @@ pub struct CognitiveEngine {
     last_question_epoch: HashMap<ConceptId, u64>,
     discourse_memory: DiscourseMemory,
     preferred_lang: LanguageTag,
+    corpus_study_mode: bool,
     epoch: u64,
     device: Device,
 }
@@ -137,6 +139,7 @@ impl CognitiveEngine {
             last_question_epoch: HashMap::new(),
             discourse_memory: DiscourseMemory::default(),
             preferred_lang: LanguageTag::en(),
+            corpus_study_mode: false,
             epoch: 0,
             device: infer_device,
         }
@@ -316,6 +319,18 @@ impl CognitiveEngine {
         self.discourse_memory.clear();
     }
 
+    /// Resets document-scoped transient state (coreference antecedents, open JEPA trajectory
+    /// segment, residual surface activations) at an independent curriculum item or stream switch.
+    pub fn end_document_boundary(&mut self) {
+        self.discourse_memory.clear();
+        self.plasticity.flush_document_boundary();
+        self.working_activations.retain(|_, v| {
+            *v *= 0.25;
+            *v >= 0.08
+        });
+        self.cached_prev_sensory.fill(0.0);
+    }
+
     /// Immutable access to the self-supervised multilingual frame learner.
     pub fn frame_learner(&self) -> &SyntacticFrameLearner {
         &self.frame_learner
@@ -407,8 +422,34 @@ impl CognitiveEngine {
         self.retention_gate.set_config(cfg);
     }
 
-    /// Advances the stream of consciousness by one epoch.
+    /// Enables or disables unattended corpus provenance (`RelationSource::Corpus`) for `step` /
+    /// `step_paragraph` calls (interactive `HumanDirect` callers use `step_with_source`).
+    pub fn set_corpus_study_mode(&mut self, enabled: bool) {
+        self.corpus_study_mode = enabled;
+    }
+
+    /// Default typed-relation provenance used by [`CognitiveEngine::step`] when no explicit source
+    /// is supplied.
+    pub fn relation_source(&self) -> RelationSource {
+        if self.corpus_study_mode {
+            RelationSource::Corpus
+        } else {
+            RelationSource::HumanDirect
+        }
+    }
+
+    /// Advances the stream of consciousness by one epoch using default provenance.
     pub fn step(&mut self, input: SensoryInput) -> Result<EpochTelemetry, WorkspaceError> {
+        let src = self.relation_source();
+        self.step_with_source(input, src)
+    }
+
+    /// Advances the stream of consciousness by one epoch with explicit typed-relation provenance.
+    pub fn step_with_source(
+        &mut self,
+        input: SensoryInput,
+        source: RelationSource,
+    ) -> Result<EpochTelemetry, WorkspaceError> {
         self.epoch = self.epoch.saturating_add(1);
         let dim = self.config.dim;
 
@@ -434,6 +475,7 @@ impl CognitiveEngine {
         let input_summary: String;
         let mut visual_part: Option<Vec<f32>> = None;
         let mut qa_answer: Option<MemoryQaResult> = None;
+        let mut negation_summary: Option<String> = None;
         let mut reasoning_chain: Vec<(ConceptId, SemanticRelationKind, ConceptId)> = Vec::new();
         let mut epoch_modalities: Vec<ModalityId> = Vec::new();
 
@@ -470,8 +512,24 @@ impl CognitiveEngine {
                         }
                     }
                     qa_answer = Some(qa);
+                } else if let Some(neg) = try_contradict_typed_relation(
+                    &mut self.memory,
+                    lang,
+                    &resolved_text,
+                    self.epoch,
+                ) {
+                    direct_active.extend(neg.active_concepts.clone());
+                    let mut vec_parts: Vec<(&[f32], f32)> = Vec::new();
+                    for &(cid, w) in &neg.active_concepts {
+                        if let Some(emb) = self.memory.concept_embedding(cid) {
+                            vec_parts.push((emb, w));
+                        }
+                    }
+                    syntactic_vec = blend_unit_vecs(&vec_parts, dim);
+                    unknown_ratio = 0.0;
+                    negation_summary = Some(neg.summary);
                 } else {
-                    let analysis = SyntacticRelationalSpecialist::analyze_with_learner(
+                    let analysis = SyntacticRelationalSpecialist::analyze_with_learner_and_source(
                         &mut self.memory,
                         lang,
                         &resolved_text,
@@ -479,6 +537,7 @@ impl CognitiveEngine {
                         None,
                         Some(&mut self.frame_learner),
                         self.epoch,
+                        source,
                     )?;
                     let has_learn_rel = analysis
                         .actions
@@ -498,12 +557,13 @@ impl CognitiveEngine {
                     }
 
                     if !has_learn_rel {
-                        if let Some(rel_ind) = try_induce_typed_relations(
+                        if let Some(rel_ind) = try_induce_typed_relations_with_source(
                             &mut self.memory,
                             lang,
                             &resolved_text,
                             &workspace_summary,
                             self.epoch,
+                            source,
                         )? {
                             for (idx_rel, &(cid, w)) in rel_ind.active_concepts.iter().enumerate() {
                                 let boosted = if idx_rel == 0 { w.max(1.15) } else { w };
@@ -580,7 +640,7 @@ impl CognitiveEngine {
                 actions.extend(mm.actions);
                 visual_vec = mm.visual_vec;
 
-                let syn = SyntacticRelationalSpecialist::analyze_with_learner(
+                let syn = SyntacticRelationalSpecialist::analyze_with_learner_and_source(
                     &mut self.memory,
                     lang,
                     text,
@@ -588,6 +648,7 @@ impl CognitiveEngine {
                     Some(&mm.visual_cat_scores),
                     Some(&mut self.frame_learner),
                     self.epoch,
+                    source,
                 )?;
                 direct_active.extend(syn.active_concepts);
                 actions.extend(syn.actions);
@@ -1038,91 +1099,95 @@ impl CognitiveEngine {
                 .refresh_domain_anchors(&self.memory, self.config.dim);
             let pre_mem_snapshot = self.retention_gate.evaluate_memory_anchors(&self.memory);
 
-            let prev_model = self.model.clone();
-            let prev_policy = self.policy.clone();
-            let prev_adapters = self.perceptual_adapters.clone();
-            let prev_rim_pool = self.rim_pool.clone();
-            let prev_rim_states = self.rim_states.clone();
-            let mut tracked_modalities = vec![
-                ModalityId::vision(),
-                ModalityId::audio(),
-                ModalityId::video(),
-                ModalityId::sensor(),
-            ];
-            for (m, _) in self.perceptual_adapters.entries() {
-                if !tracked_modalities.contains(m) {
-                    tracked_modalities.push(m.clone());
-                }
-            }
-            let prev_modality_protos: Vec<_> = tracked_modalities
-                .into_iter()
-                .map(|m| {
-                    let protos = self.memory.modality_prototypes_for(&m);
-                    (m, protos)
-                })
-                .collect();
-
-            let mut sleep_neural_actions = self.rim_pool.sleep_neurogenesis_and_pruning(
-                &self.memory,
-                &mut self.rim_states,
-                next_cycle,
-                self.epoch,
-                &self.device,
-            )?;
-
-            if let Some(neural_action) = self.plasticity.consolidate_sleep(
-                &mut self.model,
-                &mut self.policy,
-                &self.config,
-                &self.memory,
-                &self.device,
-            )? {
-                sleep_neural_actions.push(neural_action);
-            }
-            let perc_actions = self.plasticity.consolidate_perceptual_adapters(
-                &mut self.perceptual_adapters,
-                &mut self.memory,
-                &self.device,
-            )?;
-            if !perc_actions.is_empty() {
-                self.vram_index.sync_modified_rows(&mut self.memory);
-                sleep_neural_actions.extend(perc_actions);
-            }
-
-            if self.retention_gate.take_synthetic_drift_armed() {
-                self.policy.invert_precision_for_drift_test();
-            }
-
-            let mut ret_report = self.retention_gate.evaluate_with_pre_sleep(
-                &self.model,
-                &self.policy,
-                &self.rim_pool,
-                &self.perceptual_adapters,
-                &self.memory,
-                &self.config,
-                &self.device,
-                Some(&pre_mem_snapshot),
-            )?;
-            if !ret_report.passed {
-                self.model = prev_model;
-                self.policy = prev_policy;
-                self.perceptual_adapters = prev_adapters;
-                self.rim_pool = prev_rim_pool;
-                self.rim_states = prev_rim_states;
-                for (mod_id, protos) in prev_modality_protos {
-                    for (cid, proto) in protos {
-                        let _ = self.memory.update_perceptual_embedding(
-                            cid,
-                            mod_id.clone(),
-                            proto,
-                            true,
-                        );
+            let (ret_report, sleep_neural_actions) = {
+                let prev_model = self.model.clone();
+                let prev_policy = self.policy.clone();
+                let prev_adapters = self.perceptual_adapters.clone();
+                let prev_rim_pool = self.rim_pool.clone();
+                let prev_rim_states = self.rim_states.clone();
+                let mut tracked_modalities = vec![
+                    ModalityId::vision(),
+                    ModalityId::audio(),
+                    ModalityId::video(),
+                    ModalityId::sensor(),
+                ];
+                for (m, _) in self.perceptual_adapters.entries() {
+                    if !tracked_modalities.contains(m) {
+                        tracked_modalities.push(m.clone());
                     }
                 }
-                self.vram_index.sync_modified_rows(&mut self.memory);
-                self.retention_gate.record_rollback();
-                ret_report.rolled_back = true;
-            } else {
+                let prev_modality_protos: Vec<_> = tracked_modalities
+                    .into_iter()
+                    .map(|m| {
+                        let protos = self.memory.modality_prototypes_for(&m);
+                        (m, protos)
+                    })
+                    .collect();
+
+                let mut sleep_neural_actions = self.rim_pool.sleep_neurogenesis_and_pruning(
+                    &self.memory,
+                    &mut self.rim_states,
+                    next_cycle,
+                    self.epoch,
+                    &self.device,
+                )?;
+
+                if let Some(neural_action) = self.plasticity.consolidate_sleep(
+                    &mut self.model,
+                    &mut self.policy,
+                    &self.config,
+                    &self.memory,
+                    &self.device,
+                )? {
+                    sleep_neural_actions.push(neural_action);
+                }
+                let perc_actions = self.plasticity.consolidate_perceptual_adapters(
+                    &mut self.perceptual_adapters,
+                    &mut self.memory,
+                    &self.device,
+                )?;
+                if !perc_actions.is_empty() {
+                    self.vram_index.sync_modified_rows(&mut self.memory);
+                    sleep_neural_actions.extend(perc_actions);
+                }
+
+                if self.retention_gate.take_synthetic_drift_armed() {
+                    self.policy.invert_precision_for_drift_test();
+                }
+
+                let mut ret_report = self.retention_gate.evaluate_with_pre_sleep(
+                    &self.model,
+                    &self.policy,
+                    &self.rim_pool,
+                    &self.perceptual_adapters,
+                    &self.memory,
+                    &self.config,
+                    &self.device,
+                    Some(&pre_mem_snapshot),
+                )?;
+                if !ret_report.passed {
+                    self.model = prev_model;
+                    self.policy = prev_policy;
+                    self.perceptual_adapters = prev_adapters;
+                    self.rim_pool = prev_rim_pool;
+                    self.rim_states = prev_rim_states;
+                    for (mod_id, protos) in prev_modality_protos {
+                        for (cid, proto) in protos {
+                            let _ = self.memory.update_perceptual_embedding(
+                                cid,
+                                mod_id.clone(),
+                                proto,
+                                true,
+                            );
+                        }
+                    }
+                    self.vram_index.sync_modified_rows(&mut self.memory);
+                    self.retention_gate.record_rollback();
+                    ret_report.rolled_back = true;
+                }
+                (ret_report, sleep_neural_actions)
+            };
+            if !ret_report.rolled_back {
                 actions.extend(sleep_neural_actions);
             }
             actions.push(CognitiveAction::SleepRetentionCheck {
@@ -1137,6 +1202,21 @@ impl CognitiveEngine {
                 worst_domain: ret_report.worst_domain.clone(),
             });
             self.last_retention_report = Some(ret_report);
+
+            let cur_epoch = self.epoch;
+            self.last_question_epoch
+                .retain(|_, &mut prev| cur_epoch.saturating_sub(prev) < 2000);
+            self.uncertain_encounters.retain(|cid, _| {
+                self.memory
+                    .concept(*cid)
+                    .is_some_and(|n| n.nameless || n.provisional)
+            });
+            if next_cycle.is_multiple_of(64) {
+                self.last_question_epoch.shrink_to_fit();
+                self.uncertain_encounters.shrink_to_fit();
+            }
+            self.device.memory_cleanup();
+            self.device.clone().autodiff().memory_cleanup();
         }
 
         // 6. Competitive RIM bank + burn Global Workspace on device with ONE packed upload and ONE readback.
@@ -1501,7 +1581,7 @@ impl CognitiveEngine {
             });
         }
 
-        if !is_idle && qa_answer.is_none() {
+        if !is_idle && qa_answer.is_none() && negation_summary.is_none() {
             let newly_defined: Vec<ConceptId> = actions
                 .iter()
                 .filter_map(|a| match a {
@@ -1597,8 +1677,11 @@ impl CognitiveEngine {
         if (!active_concepts.is_empty() && (!is_idle || top_policy == PolicyActionKind::EmitConceptualResponse))
             || materialized_now
             || qa_answer.is_some()
+            || negation_summary.is_some()
         {
-            let summary = if let Some(ref dec) = self.speech_decoder {
+            let summary = if let Some(ref neg_sum) = negation_summary {
+                neg_sum.clone()
+            } else if let Some(ref dec) = self.speech_decoder {
                 decode_thought_to_speech_with_relations(
                     dec,
                     &self.memory,
@@ -1658,6 +1741,17 @@ impl CognitiveEngine {
         lang: &LanguageTag,
         paragraph: &str,
     ) -> Result<Vec<EpochTelemetry>, WorkspaceError> {
+        let src = self.relation_source();
+        self.step_paragraph_with_source(lang, paragraph, src)
+    }
+
+    /// Processes a multi-sentence or compound paragraph with explicit relation provenance (`source`).
+    pub fn step_paragraph_with_source(
+        &mut self,
+        lang: &LanguageTag,
+        paragraph: &str,
+        source: RelationSource,
+    ) -> Result<Vec<EpochTelemetry>, WorkspaceError> {
         let norm = normalize_utterance_for_engine(paragraph, lang);
         let mut clauses = segment_clauses(&norm.normalized);
         if clauses.is_empty() {
@@ -1668,10 +1762,13 @@ impl CognitiveEngine {
         }
         let mut traces = Vec::with_capacity(clauses.len());
         for clause in clauses {
-            traces.push(self.step(SensoryInput::Utterance {
-                lang: lang.clone(),
-                text: clause,
-            })?);
+            traces.push(self.step_with_source(
+                SensoryInput::Utterance {
+                    lang: lang.clone(),
+                    text: clause,
+                },
+                source,
+            )?);
         }
         Ok(traces)
     }
@@ -3660,5 +3757,159 @@ mod tests {
         let iso = engine.reason_multi_hop(island, 4);
         assert!(iso.reasoning_chain.is_empty());
         assert!(!iso.hop_cosines.is_empty());
+    }
+
+    #[test]
+    fn corpus_staging_interactive_commit_and_negation_correction_in_engine() {
+        let device = Device::flex();
+        device.seed(47);
+        let config = WorkspaceConfig::default();
+        let dim = config.dim;
+        let model = WorkspaceModel::new(&config, &device);
+        let mut mem = seed_english_lexicon(dim);
+        let en = LanguageTag::en();
+
+        let dog = mem
+            .insert_concept_with_synset(
+                SemanticCategory::LivingBeing,
+                PartOfSpeech::Noun,
+                Some("domesticated canine".to_string()),
+                Some("n:02084071".to_string()),
+                deterministic_unit_vec(701, dim),
+                None,
+                0,
+            )
+            .unwrap();
+        mem.bind_lexeme_hebbian("wolfhound", en.clone(), dog, 0.96);
+        mem.induce_anchor_noun("fur", en.clone(), &deterministic_unit_vec(702, dim), 0)
+            .unwrap();
+        mem.induce_anchor_noun("case", en.clone(), &deterministic_unit_vec(703, dim), 0)
+            .unwrap();
+        let tutor = mem
+            .induce_anchor_noun("tutor", en.clone(), &deterministic_unit_vec(704, dim), 0)
+            .unwrap();
+
+        let mut engine = CognitiveEngine::new(model, mem, config, device);
+
+        // 1. Corpus sighting #1 stages "wolfhound has fur" without exposing in semantic Q&A.
+        engine
+            .step_with_source(
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "the wolfhound has fur".to_string(),
+                },
+                RelationSource::Corpus,
+            )
+            .unwrap();
+        assert!(engine.memory().typed_relations_for(dog).is_empty());
+
+        // 2. Corpus sighting #2 promotes it; generic target "case" stays blocked.
+        engine
+            .step_with_source(
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "the wolfhound has fur".to_string(),
+                },
+                RelationSource::Corpus,
+            )
+            .unwrap();
+        assert_eq!(engine.memory().typed_relations_for(dog).len(), 1);
+
+        engine
+            .step_with_source(
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "a wolfhound is a case".to_string(),
+                },
+                RelationSource::Corpus,
+            )
+            .unwrap();
+        assert_eq!(engine.memory().typed_relations_for(dog).len(), 1);
+
+        // 3. Direct interactive teaching commits on 1 sighting, and negation removes it.
+        engine
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "a wolfhound is a tutor".to_string(),
+            })
+            .unwrap();
+        assert!(engine
+            .memory()
+            .typed_relations_for(dog)
+            .iter()
+            .any(|&(r, t, _)| r == SemanticRelationKind::Hypernym && t == tutor));
+
+        let neg_tel = engine
+            .step(SensoryInput::Utterance {
+                lang: en,
+                text: "a wolfhound is not a tutor".to_string(),
+            })
+            .unwrap();
+        let neg_resp = neg_tel
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                CognitiveAction::EmitConceptualResponse { summary, .. } => Some(summary.as_str()),
+                _ => None,
+            })
+            .expect("negation response emitted");
+        assert!(neg_resp.contains("removed"), "got: {neg_resp}");
+        assert!(engine
+            .memory()
+            .typed_relations_for(dog)
+            .iter()
+            .all(|&(r, t, _)| !(r == SemanticRelationKind::Hypernym && t == tutor)));
+    }
+
+    #[test]
+    fn end_document_boundary_preserves_intra_paragraph_coref_but_isolates_unrelated_docs() {
+        let device = Device::flex();
+        device.seed(53);
+        let config = WorkspaceConfig::default();
+        let model = WorkspaceModel::new(&config, &device);
+        let mem = seed_english_lexicon(config.dim);
+        let mut engine = CognitiveEngine::new(model, mem, config, device);
+        let en = LanguageTag::en();
+
+        let traces = engine
+            .step_paragraph(
+                &en,
+                "The rover_alpha reached mars_orbit. It has solar_array.",
+            )
+            .expect("intra-paragraph coreference");
+        assert_eq!(traces.len(), 2);
+        assert!(engine.plasticity.wake_trajectory_len() >= 2);
+
+        let rover_id = engine
+            .memory()
+            .resolve_lexeme(&en, "rover_alpha")
+            .first()
+            .map(|&(c, _)| c)
+            .expect("rover_alpha created");
+        assert!(
+            engine
+                .memory()
+                .typed_relations_for(rover_id)
+                .iter()
+                .any(|&(r, _, _)| r == SemanticRelationKind::HasProperty),
+            "intra-paragraph pronoun must bind to rover_alpha"
+        );
+
+        engine.end_document_boundary();
+        assert_eq!(
+            engine.plasticity.wake_trajectory_len(),
+            0,
+            "JEPA wake trajectory must split cleanly at document boundary"
+        );
+
+        // Next unrelated document: `"It has lunar_dust"` must NOT attach onto `rover_alpha`.
+        engine
+            .step_paragraph(&en, "It has lunar_dust.")
+            .expect("next independent doc");
+        assert_eq!(
+            engine.memory().typed_relations_for(rover_id).len(),
+            1,
+            "previous document antecedent must not leak across end_document_boundary()"
+        );
     }
 }

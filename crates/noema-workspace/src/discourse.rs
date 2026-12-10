@@ -6,7 +6,7 @@ use noema_core::{
     CognitiveAction, ConceptId, LanguageTag, PartOfSpeech, SemanticCategory,
     SemanticRelationKind, normalize_token, tokenize_words,
 };
-use noema_memory::{AssociativeMemory, MemoryError};
+use noema_memory::{AssociativeMemory, MemoryError, RelationLearnStatus, RelationSource};
 
 /// Technical log/diff status cue extracted directly via standard text ingestion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -589,6 +589,233 @@ fn resolve_or_induce_term(
     Ok(Some((cid, surface.replace('_', " "))))
 }
 
+fn contains_negation_cue(tokens: &[String]) -> bool {
+    tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "not" | "never" | "no" | "não" | "nao" | "nunca" | "nem"
+        )
+    })
+}
+
+fn resolve_existing_term_no_induce(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    phrase_tokens: &[String],
+) -> Option<(ConceptId, String)> {
+    let trimmed = strip_leading_det(phrase_tokens);
+    let head_tok = trimmed.last()?;
+    if head_tok.chars().count() < 2
+        || matches!(
+            head_tok.as_str(),
+            "it" | "he" | "she" | "they" | "ele" | "ela" | "isso" | "what" | "which" | "who"
+        )
+    {
+        return None;
+    }
+
+    if trimmed.len() >= 2 {
+        let comp = trimmed.join("_");
+        if let Some(&(cid, _)) = memory.resolve_lexeme(lang, &comp).first() {
+            return Some((memory.canonical_id(cid), comp.replace('_', " ")));
+        }
+    }
+    if let Some(&(cid, _)) = memory
+        .resolve_lexeme_with_hint(lang, head_tok, Some(PartOfSpeech::Noun))
+        .first()
+    {
+        return Some((memory.canonical_id(cid), head_tok.clone()));
+    }
+    if let Some(&(cid, _)) = memory.resolve_lexeme(lang, head_tok).first() {
+        return Some((memory.canonical_id(cid), head_tok.clone()));
+    }
+    if lang.as_str() != "en" {
+        if let Some(&(cid, _)) = memory.resolve_lexeme(&LanguageTag::en(), head_tok).first() {
+            return Some((memory.canonical_id(cid), head_tok.clone()));
+        }
+    }
+    None
+}
+
+const NEGATED_RELATION_PATTERNS: &[(&[&str], SemanticRelationKind)] = &[
+    (
+        &[
+            "is not located in",
+            "are not located in",
+            "is not in",
+            "are not in",
+            "não está em",
+            "nao esta em",
+            "não fica em",
+            "nao fica em",
+        ],
+        SemanticRelationKind::LocatedIn,
+    ),
+    (
+        &[
+            "is not part of",
+            "are not part of",
+            "does not belong to",
+            "do not belong to",
+            "não faz parte de",
+            "nao faz parte de",
+            "não pertence a",
+            "nao pertence a",
+        ],
+        SemanticRelationKind::PartOf,
+    ),
+    (
+        &[
+            "is not used for",
+            "are not used for",
+            "não serve para",
+            "nao serve para",
+            "não é usado para",
+            "nao e usado para",
+        ],
+        SemanticRelationKind::UsedFor,
+    ),
+    (
+        &[
+            "does not depend on",
+            "do not depend on",
+            "does not require",
+            "do not require",
+            "não depende de",
+            "nao depende de",
+            "não precisa de",
+            "nao precisa de",
+        ],
+        SemanticRelationKind::DependsOn,
+    ),
+    (
+        &[
+            "does not cause",
+            "do not cause",
+            "does not trigger",
+            "não causa",
+            "nao causa",
+            "não provoca",
+            "nao provoca",
+        ],
+        SemanticRelationKind::Causes,
+    ),
+    (
+        &[
+            "does not have a",
+            "does not have an",
+            "does not have",
+            "do not have a",
+            "do not have an",
+            "do not have",
+            "has no",
+            "have no",
+            "não tem um",
+            "não tem uma",
+            "não tem",
+            "nao tem um",
+            "nao tem uma",
+            "nao tem",
+            "não possui",
+            "nao possui",
+        ],
+        SemanticRelationKind::HasProperty,
+    ),
+    (
+        &[
+            "is not a",
+            "is not an",
+            "is not",
+            "are not a",
+            "are not an",
+            "are not",
+            "não é um",
+            "não é uma",
+            "não é",
+            "nao e um",
+            "nao e uma",
+            "nao e",
+        ],
+        SemanticRelationKind::Hypernym,
+    ),
+];
+
+/// Result of contradicting an existing typed relation from a natural-language EN/PT correction.
+#[derive(Debug, Clone)]
+pub struct TypedRelationContradiction {
+    pub active_concepts: Vec<(ConceptId, f32)>,
+    pub summary: String,
+}
+
+/// Parses natural-language EN/PT negations (`"dog is not a case"`, `"a dog does not have a case"`,
+/// `"um gato não é um tutor"`) and demotes/removes any matching stored relation without inducing
+/// new anchor concepts or falling through to positive relation learning.
+pub fn try_contradict_typed_relation(
+    memory: &mut AssociativeMemory,
+    lang: &LanguageTag,
+    clause_text: &str,
+    epoch: u64,
+) -> Option<TypedRelationContradiction> {
+    let tokens = tokenize_words(clause_text);
+    if tokens.len() < 4 || tokens.len() > 14 || is_question_or_stop(&tokens, clause_text) {
+        return None;
+    }
+
+    let mut matched: Option<(usize, usize, SemanticRelationKind)> = None;
+    'outer: for &(patterns, rel_kind) in NEGATED_RELATION_PATTERNS {
+        for &pat in patterns {
+            let pat_words: Vec<&str> = pat.split_whitespace().collect();
+            let plen = pat_words.len();
+            if plen == 0 || tokens.len() < plen + 2 {
+                continue;
+            }
+            for start in 1..=(tokens.len() - plen - 1) {
+                let slice_match = pat_words
+                    .iter()
+                    .enumerate()
+                    .all(|(k, &pw)| tokens[start + k] == pw);
+                if slice_match {
+                    matched = Some((start, start + plen, rel_kind));
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    let (rel_start, rel_end, rel_kind) = matched?;
+    let subj_slice = strip_leading_det(&tokens[..rel_start]);
+    let obj_slice = strip_leading_det(&tokens[rel_end..]);
+    if subj_slice.is_empty() || obj_slice.is_empty() || subj_slice.len() > 4 || obj_slice.len() > 4 {
+        return None;
+    }
+
+    let (subj_id, subj_surface) = resolve_existing_term_no_induce(memory, lang, subj_slice)?;
+    let (tgt_id, tgt_surface) = resolve_existing_term_no_induce(memory, lang, obj_slice)?;
+    if subj_id == tgt_id {
+        return None;
+    }
+
+    if !memory.contradict_relation(subj_id, Some(rel_kind), tgt_id, epoch) {
+        return None;
+    }
+
+    let is_pt = lang.as_str() == "pt";
+    let rel_phrase = if is_pt {
+        rel_kind.label_pt()
+    } else {
+        rel_kind.label_en()
+    };
+    let summary = if is_pt {
+        format!("memória atualizada: removida relação '{subj_surface} {rel_phrase} {tgt_surface}'.")
+    } else {
+        format!("updated memory: removed '{subj_surface} {rel_phrase} {tgt_surface}'.")
+    };
+    Some(TypedRelationContradiction {
+        active_concepts: vec![(subj_id, 1.0), (tgt_id, 0.85)],
+        summary,
+    })
+}
+
 /// Result of inducing a structured typed relation from a single normalized clause.
 #[derive(Debug, Clone)]
 pub struct TypedRelationInduction {
@@ -597,16 +824,21 @@ pub struct TypedRelationInduction {
 }
 
 /// Attempts table-driven EN/PT typed relation induction (`HasProperty`, `PartOf`, `LocatedIn`,
-/// `Causes`, `UsedFor`, `DependsOn`) from `clause_text` without disturbing existing `IsA` (`Hypernym`) rules.
-pub fn try_induce_typed_relations(
+/// `Causes`, `UsedFor`, `DependsOn`) from `clause_text` with explicit provenance `source`.
+pub fn try_induce_typed_relations_with_source(
     memory: &mut AssociativeMemory,
     lang: &LanguageTag,
     clause_text: &str,
     context_hint: &[f32],
     epoch: u64,
+    source: RelationSource,
 ) -> Result<Option<TypedRelationInduction>, MemoryError> {
     let tokens = tokenize_words(clause_text);
-    if tokens.len() < 3 || tokens.len() > 14 || is_question_or_stop(&tokens, clause_text) {
+    if tokens.len() < 3
+        || tokens.len() > 14
+        || is_question_or_stop(&tokens, clause_text)
+        || contains_negation_cue(&tokens)
+    {
         return Ok(None);
     }
 
@@ -651,6 +883,13 @@ pub fn try_induce_typed_relations(
     else {
         return Ok(None);
     };
+    if source == RelationSource::Corpus {
+        if let Some(head_tok) = obj_slice.last() {
+            if memory.is_generic_corpus_surface(subj_id, rel_kind, head_tok) {
+                return Ok(None);
+            }
+        }
+    }
     let Some((tgt_id, tgt_surface)) = resolve_or_induce_term(
         memory,
         lang,
@@ -666,18 +905,48 @@ pub fn try_induce_typed_relations(
         return Ok(None);
     }
 
-    let revised = memory.learn_definitional_relation(subj_id, rel_kind, tgt_id, 0.35, epoch);
+    let status =
+        memory.learn_relation_with_source_status(subj_id, rel_kind, tgt_id, 0.35, epoch, source);
+    let mut actions = Vec::new();
+    match status {
+        RelationLearnStatus::Rejected => return Ok(None),
+        RelationLearnStatus::Staged => {}
+        RelationLearnStatus::Confirmed {
+            revised_provisional,
+        } => {
+            actions.push(CognitiveAction::LearnRelation {
+                subject: subj_id,
+                subject_surface: subj_surface,
+                relation: rel_kind,
+                target: tgt_id,
+                target_surface: tgt_surface,
+                revised_provisional,
+            });
+        }
+    }
     Ok(Some(TypedRelationInduction {
         active_concepts: vec![(subj_id, 1.0), (tgt_id, 0.92)],
-        actions: vec![CognitiveAction::LearnRelation {
-            subject: subj_id,
-            subject_surface: subj_surface,
-            relation: rel_kind,
-            target: tgt_id,
-            target_surface: tgt_surface,
-            revised_provisional: revised,
-        }],
+        actions,
     }))
+}
+
+/// Attempts table-driven EN/PT typed relation induction (`HasProperty`, `PartOf`, `LocatedIn`,
+/// `Causes`, `UsedFor`, `DependsOn`) from `clause_text` using direct interactive provenance.
+pub fn try_induce_typed_relations(
+    memory: &mut AssociativeMemory,
+    lang: &LanguageTag,
+    clause_text: &str,
+    context_hint: &[f32],
+    epoch: u64,
+) -> Result<Option<TypedRelationInduction>, MemoryError> {
+    try_induce_typed_relations_with_source(
+        memory,
+        lang,
+        clause_text,
+        context_hint,
+        epoch,
+        RelationSource::HumanDirect,
+    )
 }
 
 #[cfg(test)]
@@ -802,5 +1071,46 @@ mod tests {
                 "clause '{clause}' should induce {expected_rel:?}"
             );
         }
+    }
+
+    #[test]
+    fn en_and_pt_negation_contradicts_wrong_relations_and_blocks_positive_learning() {
+        let mut mem = seed_english_lexicon(16);
+        let en = LanguageTag::en();
+        let pt = LanguageTag::pt();
+
+        let dog = mem.induce_anchor_noun("dog", en.clone(), &[], 1).unwrap();
+        let case_c = mem.induce_anchor_noun("case", en.clone(), &[], 1).unwrap();
+        let tutor = mem.induce_anchor_noun("tutor", en.clone(), &[], 1).unwrap();
+        let gato = mem.induce_anchor_noun("gato", pt.clone(), &[], 1).unwrap();
+        let dog_canon = dog;
+
+        mem.learn_definitional_relation(dog_canon, SemanticRelationKind::Hypernym, tutor, 0.4, 2);
+        mem.learn_definitional_relation(dog_canon, SemanticRelationKind::HasProperty, case_c, 0.4, 2);
+        mem.learn_definitional_relation(gato, SemanticRelationKind::Hypernym, tutor, 0.4, 2);
+
+        let c1 = try_contradict_typed_relation(&mut mem, &en, "a dog is not a tutor", 3)
+            .expect("should contradict EN hypernym");
+        assert!(c1.summary.contains("removed"));
+        assert!(mem
+            .typed_relations_for(dog_canon)
+            .iter()
+            .all(|&(rel, tgt, _)| !(rel == SemanticRelationKind::Hypernym && tgt == tutor)));
+
+        let c2 = try_contradict_typed_relation(&mut mem, &en, "a dog does not have a case", 4)
+            .expect("should contradict EN HasProperty");
+        assert!(c2.summary.contains("removed"));
+        assert!(mem.typed_relations_for(dog_canon).is_empty());
+
+        let c3 = try_contradict_typed_relation(&mut mem, &pt, "um gato não é um tutor", 5)
+            .expect("should contradict PT hypernym");
+        assert!(c3.summary.contains("removida"));
+        assert!(mem.typed_relations_for(gato).is_empty());
+
+        assert!(
+            try_induce_typed_relations(&mut mem, &en, "a dog does not have fur", &[], 6)
+                .unwrap()
+                .is_none()
+        );
     }
 }
