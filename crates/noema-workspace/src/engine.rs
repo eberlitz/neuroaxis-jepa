@@ -5867,4 +5867,236 @@ mod tests {
         let probe_diff = eng_ref.measure_host_fast_path_max_diff().expect("probe diff");
         assert!(probe_diff < 1e-4, "probe_diff={probe_diff}");
     }
+
+    #[test]
+    fn noise_and_closed_class_tokens_do_not_induce_provisional_concepts() {
+        let device = Device::flex();
+        let config = WorkspaceConfig::default();
+        let model = WorkspaceModel::new(&config, &device);
+        let mem = seed_english_lexicon(config.dim);
+        let mut engine = CognitiveEngine::new(model, mem, config, device);
+        let en = LanguageTag::en();
+
+        let tel = engine
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "the traveler walked then 1600 river".to_string(),
+            })
+            .expect("utterance succeeds");
+
+        assert!(
+            !tel.actions.iter().any(|a| match a {
+                CognitiveAction::InduceConcept { surface, .. } => surface == "then",
+                _ => false,
+            }),
+            "must not induce concept for 'then': actions={:?}",
+            tel.actions
+        );
+        assert!(
+            engine.memory().resolve_lexeme(&en, "then").is_empty(),
+            "'then' must not enter lexicon"
+        );
+
+        // Noise tokens may enter quarantine (so sleep can expire them) but never recall.
+        if let Some(&(noise_cid, _)) = engine.memory().resolve_lexeme(&en, "1600").first() {
+            assert!(
+                engine.memory().is_quarantined_or_provisional(noise_cid),
+                "'1600' must stay quarantined/provisional"
+            );
+            assert!(
+                !tel.recalled_associations.iter().any(|(c, _, _)| *c == noise_cid),
+                "quarantined noise must not appear in recall: {:?}",
+                tel.recalled_associations
+            );
+        }
+    }
+
+    #[test]
+    fn corpus_fission_requires_stricter_corroboration_than_human_direct() {
+        let device = Device::flex();
+        device.seed(81);
+        let config = WorkspaceConfig {
+            dim: noema_core::DEFAULT_CONCEPT_DIM,
+            ..WorkspaceConfig::default()
+        };
+        let dim = config.dim;
+        let model = WorkspaceModel::new(&config, &device);
+        let mut mem = AssociativeMemory::new(dim);
+        let pt = LanguageTag::pt();
+
+        let make_block = |offset: usize| -> Vec<f32> {
+            let mut v = vec![0.0f32; dim];
+            for slot in v.iter_mut().skip(offset).take(64) {
+                *slot = 1.0;
+            }
+            noema_core::l2_normalize(&v)
+        };
+        let ctx_bench = make_block(0);
+        let ctx_money = make_block(96);
+
+        for (w, pos, cat) in [
+            ("o", PartOfSpeech::Determiner, SemanticCategory::Abstract),
+            ("e", PartOfSpeech::Conjunction, SemanticCategory::Abstract),
+            ("no", PartOfSpeech::Preposition, SemanticCategory::SpatialRelation),
+            ("do", PartOfSpeech::Preposition, SemanticCategory::Abstract),
+            ("com", PartOfSpeech::Preposition, SemanticCategory::Abstract),
+            ("eu", PartOfSpeech::Pronoun, SemanticCategory::LivingBeing),
+        ] {
+            let cid = mem
+                .insert_concept(cat, pos, Some(format!("PT {pos:?}")), make_block(240), None, 0)
+                .unwrap();
+            mem.bind_lexeme_hebbian(w, pt.clone(), cid, 0.96);
+        }
+
+        let c_bench = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("assento de madeira".to_string()),
+                ctx_bench,
+                None,
+                0,
+            )
+            .unwrap();
+        mem.bind_lexeme_hebbian("banco", pt.clone(), c_bench, 0.90);
+
+        for w in [
+            "dinheiro", "conta", "juros", "cofre", "saldo", "credito", "emprestimo", "agencia",
+            "taxa", "cheque",
+        ] {
+            let cid = mem
+                .insert_concept(SemanticCategory::PhysicalObject, PartOfSpeech::Noun, None, ctx_money.clone(), None, 0)
+                .unwrap();
+            mem.bind_lexeme_hebbian(w, pt.clone(), cid, 0.92);
+        }
+
+        let mut engine = CognitiveEngine::new(model, mem, config, device);
+
+        // Distinct money-word pairs per utterance so no single banco<->word Hebbian edge is
+        // reinforced past the direct-synapse guard before corroboration completes.
+        for txt in ["o banco com dinheiro e conta", "juros no banco e cofre"] {
+            engine
+                .step_with_source(
+                    SensoryInput::Utterance {
+                        lang: pt.clone(),
+                        text: txt.to_string(),
+                    },
+                    RelationSource::Corpus,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            engine.memory().all_senses_for(&pt, "banco").len(),
+            1,
+            "2 Corpus sightings must not split noun sense yet"
+        );
+
+        // Uncorroborated Corpus verb POS clash must NOT split immediately.
+        engine
+            .step_with_source(
+                SensoryInput::Utterance {
+                    lang: pt.clone(),
+                    text: "eu banco saldo e credito".to_string(),
+                },
+                RelationSource::Corpus,
+            )
+            .unwrap();
+        assert_eq!(
+            engine.memory().all_senses_for(&pt, "banco").len(),
+            1,
+            "Corpus POS clash must not split on a single sighting"
+        );
+
+        // Two more consistent Corpus sightings reach threshold 4 and split cleanly.
+        for txt in ["emprestimo do banco e agencia", "o banco com taxa e cheque"] {
+            engine
+                .step_with_source(
+                    SensoryInput::Utterance {
+                        lang: pt.clone(),
+                        text: txt.to_string(),
+                    },
+                    RelationSource::Corpus,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            engine.memory().all_senses_for(&pt, "banco").len(),
+            2,
+            "4 corroborated orthogonal Corpus sightings should split sense: {:?}",
+            engine.memory().all_senses_for(&pt, "banco")
+        );
+    }
+
+    #[test]
+    fn temporal_qa_finds_episode_recorded_under_alternate_sense() {
+        let device = Device::flex();
+        let config = WorkspaceConfig::default();
+        let dim = config.dim;
+        let model = WorkspaceModel::new(&config, &device);
+        let mut mem = seed_english_lexicon(dim);
+        let en = LanguageTag::en();
+
+        let kitchen = mem.resolve_lexeme(&en, "kitchen")[0].0;
+        let orth = mem.concept_embedding(kitchen).unwrap().to_vec();
+        let forest_alt = mem
+            .insert_concept(
+                SemanticCategory::Unknown,
+                PartOfSpeech::Noun,
+                Some("alternate forest sense".to_string()),
+                orth,
+                None,
+                0,
+            )
+            .unwrap();
+        mem.bind_lexeme_hebbian("forest", en.clone(), forest_alt, 0.90);
+        mem.add_synapse(forest_alt, kitchen, 0.90);
+
+        let mut engine = CognitiveEngine::new(model, mem, config, device);
+
+        engine
+            .step_with_dt(
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "the traveler walked".to_string(),
+                },
+                1.0,
+            )
+            .unwrap();
+        let ep_forest = engine
+            .step_with_dt(
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "kitchen forest".to_string(),
+                },
+                1.0,
+            )
+            .unwrap();
+        assert!(
+            ep_forest.active_concepts.iter().any(|&(c, _, _)| c == forest_alt),
+            "expected contextual disambiguation to record alternate sense {forest_alt:?}, got {:?}",
+            ep_forest.active_concepts
+        );
+
+        let qa = engine
+            .step_with_dt(
+                SensoryInput::Utterance {
+                    lang: en,
+                    text: "What happened before forest?".to_string(),
+                },
+                1.0,
+            )
+            .unwrap();
+        let summary = qa
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                CognitiveAction::EmitConceptualResponse { summary, .. } => Some(summary.as_str()),
+                _ => None,
+            })
+            .expect("expected EmitConceptualResponse");
+        assert!(
+            summary.contains("traveler") || summary.contains("walked"),
+            "expected temporal Q&A across alternate sense to recall preceding 'traveler walked', got: {summary}"
+        );
+    }
 }

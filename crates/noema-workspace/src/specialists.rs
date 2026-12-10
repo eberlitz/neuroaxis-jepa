@@ -1220,7 +1220,10 @@ impl SyntacticRelationalSpecialist {
                 } else {
                     SemanticCategory::Unknown
                 };
-                if let Some(new_cid) = memory.evaluate_sense_fission(
+                let is_corpus = source == RelationSource::Corpus;
+                let allow_pos_clash = !is_corpus;
+                let min_sightings = if is_corpus { 4 } else { 2 };
+                if let Some(new_cid) = memory.evaluate_sense_fission_with_min_sightings(
                     cur_tok,
                     lang,
                     pos_hint_i,
@@ -1228,7 +1231,8 @@ impl SyntacticRelationalSpecialist {
                     &local_ctx,
                     &other_neighbors,
                     epoch,
-                    true,
+                    allow_pos_clash,
+                    min_sightings,
                 )? {
                     let (new_pos, new_cat) = memory
                         .concept(new_cid)
@@ -1398,7 +1402,10 @@ impl SyntacticRelationalSpecialist {
                 Vec::new()
             };
 
-            if let Some(pred) = pred_opt.filter(|p| !noema_memory::is_noise_like_surface(&p.surface)) {
+            if let Some(pred) = pred_opt.filter(|p| {
+                !noema_memory::is_noise_like_surface(&p.surface)
+                    && !noema_memory::is_non_inducible_function_word(&p.surface)
+            }) {
                 let assigned_id = if let Some(ec_id) = pred.emergent_category {
                     memory.induce_emergent_concept(
                         &pred.surface,
@@ -1431,7 +1438,10 @@ impl SyntacticRelationalSpecialist {
                     assigned_id,
                 });
                 predictions.push(pred);
-            } else if n >= 2 && resolved.tokens[i].chars().count() >= 2 {
+            } else if n >= 2
+                && resolved.tokens[i].chars().count() >= 2
+                && !noema_memory::is_non_inducible_function_word(&resolved.tokens[i])
+            {
                 let surface = &resolved.tokens[i];
                 let assigned_id = memory.induce_provisional_concept(
                     surface,

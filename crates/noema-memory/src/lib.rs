@@ -476,6 +476,42 @@ pub fn is_noise_like_surface(surface: &str) -> bool {
     false
 }
 
+/// Returns `true` for unambiguous closed-class discourse connectors commonly omitted from
+/// WordNet headwords so they are neither provisionally induced nor promoted to content concepts.
+pub fn is_non_inducible_function_word(surface: &str) -> bool {
+    let clean = normalize_token(surface);
+    matches!(
+        clean.as_str(),
+        "then"
+            | "than"
+            | "also"
+            | "yet"
+            | "else"
+            | "either"
+            | "neither"
+            | "both"
+            | "each"
+            | "every"
+            | "então"
+            | "entao"
+            | "também"
+            | "tambem"
+            | "ainda"
+            | "já"
+            | "ja"
+            | "pois"
+            | "logo"
+            | "porém"
+            | "porem"
+            | "há"
+            | "ha"
+            | "aí"
+            | "ai"
+            | "lá"
+            | "la"
+    )
+}
+
 /// Accumulated cross-modal co-activation / teaching evidence linking two concepts as the same referent.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct IdentityEvidence {
@@ -2080,32 +2116,55 @@ impl AssociativeMemory {
         })
     }
 
-    fn episode_matches_concept(&self, ep: &EpisodicTrace, canon_target: ConceptId) -> bool {
-        ep.active_concepts
-            .iter()
-            .any(|&(c, w)| w > 0.0 && self.canonical_id(c) == canon_target)
+    fn episode_matches_any_concept(&self, ep: &EpisodicTrace, targets: &[ConceptId]) -> bool {
+        if targets.is_empty() {
+            return false;
+        }
+        ep.active_concepts.iter().any(|&(c, w)| {
+            w > 0.0 && {
+                let canon = self.canonical_id(c);
+                targets.contains(&canon)
+            }
+        })
     }
 
     /// Returns the most recent episodic trace involving canonical `target`.
     pub fn latest_episode_for_concept(&self, target: ConceptId) -> Option<&EpisodicTrace> {
         let canon = self.canonical_id(target);
+        self.latest_episode_for_any_concept(&[canon])
+    }
+
+    /// Returns the most recent episodic trace involving any canonical concept in `targets`.
+    pub fn latest_episode_for_any_concept(&self, targets: &[ConceptId]) -> Option<&EpisodicTrace> {
+        let canons: Vec<ConceptId> = targets.iter().map(|&c| self.canonical_id(c)).collect();
         self.episodes
             .iter()
             .rev()
-            .find(|ep| self.episode_matches_concept(ep, canon))
+            .find(|ep| self.episode_matches_any_concept(ep, &canons))
     }
 
     /// Returns up to `limit` immediately preceding episodes (newest-first) before the latest
     /// occurrence of canonical `target`.
     pub fn episodes_before_concept(&self, target: ConceptId, limit: usize) -> Vec<&EpisodicTrace> {
-        if limit == 0 || self.episodes.is_empty() {
+        let canon = self.canonical_id(target);
+        self.episodes_before_any_concept(&[canon], limit)
+    }
+
+    /// Returns up to `limit` immediately preceding episodes (newest-first) before the latest
+    /// occurrence of any canonical concept in `targets`.
+    pub fn episodes_before_any_concept(
+        &self,
+        targets: &[ConceptId],
+        limit: usize,
+    ) -> Vec<&EpisodicTrace> {
+        if limit == 0 || self.episodes.is_empty() || targets.is_empty() {
             return Vec::new();
         }
-        let canon = self.canonical_id(target);
+        let canons: Vec<ConceptId> = targets.iter().map(|&c| self.canonical_id(c)).collect();
         let Some(idx) = self
             .episodes
             .iter()
-            .rposition(|ep| self.episode_matches_concept(ep, canon))
+            .rposition(|ep| self.episode_matches_any_concept(ep, &canons))
         else {
             return Vec::new();
         };
@@ -2115,22 +2174,33 @@ impl AssociativeMemory {
     /// Returns up to `limit` subsequent episodes (chronological order) following the latest
     /// occurrence of canonical `target` that has subsequent episodes (falling back to latest occurrence).
     pub fn episodes_after_concept(&self, target: ConceptId, limit: usize) -> Vec<&EpisodicTrace> {
-        if limit == 0 || self.episodes.is_empty() {
+        let canon = self.canonical_id(target);
+        self.episodes_after_any_concept(&[canon], limit)
+    }
+
+    /// Returns up to `limit` subsequent episodes (chronological order) following the latest
+    /// occurrence of any canonical concept in `targets` that has subsequent episodes.
+    pub fn episodes_after_any_concept(
+        &self,
+        targets: &[ConceptId],
+        limit: usize,
+    ) -> Vec<&EpisodicTrace> {
+        if limit == 0 || self.episodes.is_empty() || targets.is_empty() {
             return Vec::new();
         }
-        let canon = self.canonical_id(target);
+        let canons: Vec<ConceptId> = targets.iter().map(|&c| self.canonical_id(c)).collect();
         let len = self.episodes.len();
         let Some(idx) = self
             .episodes
             .iter()
             .enumerate()
             .rev()
-            .find(|(i, ep)| *i + 1 < len && self.episode_matches_concept(ep, canon))
+            .find(|(i, ep)| *i + 1 < len && self.episode_matches_any_concept(ep, &canons))
             .map(|(i, _)| i)
             .or_else(|| {
                 self.episodes
                     .iter()
-                    .rposition(|ep| self.episode_matches_concept(ep, canon))
+                    .rposition(|ep| self.episode_matches_any_concept(ep, &canons))
             })
         else {
             return Vec::new();
@@ -2280,6 +2350,13 @@ impl AssociativeMemory {
         !pt.starts_with('#') && check_label(&pt)
     }
 
+    /// Returns `true` when canonical `cid` is still in quarantine or marked provisional.
+    pub fn is_quarantined_or_provisional(&self, cid: ConceptId) -> bool {
+        let canon = self.canonical_id(cid);
+        self.quarantine.contains_key(&canon)
+            || self.concepts.get(&canon).is_some_and(|n| n.provisional)
+    }
+
     fn hub_damp_factor(&self, cid: ConceptId) -> f32 {
         let canon = self.canonical_id(cid);
         let deg = self
@@ -2314,7 +2391,9 @@ impl AssociativeMemory {
                 if let Some(neighbors) = self.synapses.get(row) {
                     for &(neighbor_id, w) in neighbors {
                         let canon = self.canonical_id(neighbor_id);
-                        if self.is_recall_stop_concept(canon) {
+                        if self.is_recall_stop_concept(canon)
+                            || self.is_quarantined_or_provisional(canon)
+                        {
                             continue;
                         }
                         let damp = self.hub_damp_factor(canon);
@@ -2331,6 +2410,7 @@ impl AssociativeMemory {
                 && sim.is_finite()
                 && self.concepts.contains_key(&cid)
                 && !self.is_recall_stop_concept(cid)
+                && !self.is_quarantined_or_provisional(cid)
             {
                 let damp = self.hub_damp_factor(cid);
                 *scores.entry(cid).or_insert(0.0) += sim * 0.65 * damp;
@@ -2688,6 +2768,34 @@ impl AssociativeMemory {
         }
     }
 
+    fn substantive_neighbors_for_reconcile(&self, cid: ConceptId) -> HashSet<ConceptId> {
+        let canon = self.canonical_id(cid);
+        let mut out = HashSet::new();
+        let mut maybe_insert = |raw_id: ConceptId| {
+            let nc = self.canonical_id(raw_id);
+            if nc != canon
+                && self.concepts.contains_key(&nc)
+                && !self.is_recall_stop_concept(nc)
+                && !self.is_quarantined_or_provisional(nc)
+            {
+                out.insert(nc);
+            }
+        };
+        if let Some(&row) = self.concept_to_row.get(&canon) {
+            if let Some(adj) = self.synapses.get(row) {
+                for &(nid, w) in adj {
+                    if w > 0.05 {
+                        maybe_insert(nid);
+                    }
+                }
+            }
+        }
+        for (_, target_id, _) in self.relations_for(canon) {
+            maybe_insert(target_id);
+        }
+        out
+    }
+
     fn reconcile_converged_senses_in_sleep(&mut self, epoch: u64) {
         if self.dim == 0 {
             return;
@@ -2707,6 +2815,10 @@ impl AssociativeMemory {
             if distinct.len() < 2 {
                 continue;
             }
+            let nbr_sets: Vec<HashSet<ConceptId>> = distinct
+                .iter()
+                .map(|&c| self.substantive_neighbors_for_reconcile(c))
+                .collect();
             for i in 0..distinct.len() {
                 for j in (i + 1)..distinct.len() {
                     let a = distinct[i];
@@ -2725,12 +2837,18 @@ impl AssociativeMemory {
                     if !pos_compat {
                         continue;
                     }
-                    if let (Some(ea), Some(eb)) =
-                        (self.concept_embedding(a), self.concept_embedding(b))
+                    let cos = match (self.concept_embedding(a), self.concept_embedding(b)) {
+                        (Some(ea), Some(eb)) => cosine_similarity(ea, eb),
+                        _ => -1.0,
+                    };
+                    let shared_nbrs = nbr_sets[i].intersection(&nbr_sets[j]).count();
+                    let direct_syn = self.synapse_weight(a, b) >= 0.18;
+                    if cos >= 0.72
+                        || shared_nbrs >= 2
+                        || (shared_nbrs >= 1 && cos >= 0.45)
+                        || (direct_syn && cos >= 0.35)
                     {
-                        if cosine_similarity(ea, eb) >= 0.72 {
-                            pairs_to_merge.push((a, b));
-                        }
+                        pairs_to_merge.push((a, b));
                     }
                 }
             }
@@ -3460,6 +3578,35 @@ impl AssociativeMemory {
 
     /// Induces a new concept dynamically (e.g. a novel location inferred from syntax without labeled samples).
     #[allow(clippy::too_many_arguments)]
+    fn blend_neighbor_embeddings(&self, active_neighbors: &[(ConceptId, f32)]) -> Option<Vec<f32>> {
+        if active_neighbors.is_empty() || self.dim == 0 {
+            return None;
+        }
+        let mut n_parts: Vec<(&[f32], f32)> = Vec::new();
+        for &(nid, act) in active_neighbors {
+            if act > 0.0 {
+                if let Some(emb) = self.concept_embedding(nid) {
+                    n_parts.push((emb, act));
+                }
+            }
+        }
+        if n_parts.is_empty() {
+            return None;
+        }
+        let v = blend_unit_vecs(&n_parts, self.dim);
+        (l2_norm(&v) > 1e-4).then_some(v)
+    }
+
+    #[inline]
+    fn initial_induction_synapse_weight(act: f32) -> f32 {
+        // Keep initial single-sighting co-occurrence links below ConsolidatedFloor (0.22)
+        // so transient corpus noise decays unless corroborated across repeated encounters.
+        (0.12 * act).clamp(0.08, 0.13)
+    }
+
+    /// Induces a new concept from syntactic context, anchoring its representation in its
+    /// category prototype, surface hash, co-occurring neighbors, and optional workspace context.
+    #[allow(clippy::too_many_arguments)]
     pub fn induce_concept(
         &mut self,
         surface: &str,
@@ -3480,12 +3627,16 @@ impl AssociativeMemory {
         let surface_basis =
             deterministic_unit_vec(stable_hash(normalized.as_bytes()), self.dim);
         let cat_anchor = self.category_prototype(category);
+        let neighbor_vec = self.blend_neighbor_embeddings(active_neighbors);
+        let norm_ctx = (context_hint.len() == self.dim && noema_core::l2_norm(context_hint) > 1e-4)
+            .then(|| l2_normalize(context_hint));
 
-        let mut parts: Vec<(&[f32], f32)> = vec![(&cat_anchor, 0.55), (&surface_basis, 0.35)];
-        let norm_ctx;
-        if context_hint.len() == self.dim && noema_core::l2_norm(context_hint) > 1e-4 {
-            norm_ctx = l2_normalize(context_hint);
-            parts.push((norm_ctx.as_slice(), 0.25));
+        let mut parts: Vec<(&[f32], f32)> = vec![(&cat_anchor, 0.45), (&surface_basis, 0.30)];
+        if let Some(ref nv) = neighbor_vec {
+            parts.push((nv.as_slice(), 0.25));
+        }
+        if let Some(ref nc) = norm_ctx {
+            parts.push((nc.as_slice(), 0.15));
         }
         let emb = blend_unit_vecs(&parts, self.dim);
 
@@ -3501,7 +3652,7 @@ impl AssociativeMemory {
 
         // Link newly induced concept to active context concepts (and canonical category anchor).
         for &(neighbor, act) in active_neighbors {
-            self.add_synapse(id, neighbor, (0.45 * act).clamp(0.25, 0.80));
+            self.add_synapse(id, neighbor, Self::initial_induction_synapse_weight(act));
         }
         let anchor_words: &[(&str, f32)] = match category {
             SemanticCategory::Location => &[("place", 0.70)],
@@ -3787,24 +3938,7 @@ impl AssociativeMemory {
             deterministic_unit_vec(stable_hash(normalized.as_bytes()), self.dim);
         let norm_ctx = (context_hint.len() == self.dim && l2_norm(context_hint) > 1e-4)
             .then(|| l2_normalize(context_hint));
-        let neighbor_vec = if !active_neighbors.is_empty() && self.dim > 0 {
-            let mut n_parts: Vec<(&[f32], f32)> = Vec::new();
-            for &(nid, act) in active_neighbors {
-                if act > 0.0 {
-                    if let Some(emb) = self.concept_embedding(nid) {
-                        n_parts.push((emb, act));
-                    }
-                }
-            }
-            if n_parts.is_empty() {
-                None
-            } else {
-                let v = blend_unit_vecs(&n_parts, self.dim);
-                (l2_norm(&v) > 1e-4).then_some(v)
-            }
-        } else {
-            None
-        };
+        let neighbor_vec = self.blend_neighbor_embeddings(active_neighbors);
 
         let mut parts: Vec<(&[f32], f32)> = vec![(&surface_basis, 0.40)];
         if let Some(ref nc) = norm_ctx {
@@ -3843,7 +3977,7 @@ impl AssociativeMemory {
         self.bind_lexeme_hebbian(&normalized, lang, id, 0.78);
 
         for &(neighbor, act) in active_neighbors {
-            self.add_synapse(id, neighbor, (0.50 * act).clamp(0.28, 0.75));
+            self.add_synapse(id, neighbor, Self::initial_induction_synapse_weight(act));
         }
 
         Ok(id)
@@ -3866,24 +4000,7 @@ impl AssociativeMemory {
     ) -> Result<ConceptId, MemoryError> {
         self.last_observed_epoch = self.last_observed_epoch.max(epoch);
         let normalized = normalize_token(surface);
-        let neighbor_vec = if !active_neighbors.is_empty() && self.dim > 0 {
-            let mut n_parts: Vec<(&[f32], f32)> = Vec::new();
-            for &(nid, act) in active_neighbors {
-                if act > 0.0 {
-                    if let Some(emb) = self.concept_embedding(nid) {
-                        n_parts.push((emb, act));
-                    }
-                }
-            }
-            if n_parts.is_empty() {
-                None
-            } else {
-                let v = blend_unit_vecs(&n_parts, self.dim);
-                (l2_norm(&v) > 1e-4).then_some(v)
-            }
-        } else {
-            None
-        };
+        let neighbor_vec = self.blend_neighbor_embeddings(active_neighbors);
         let norm_ctx = (context_vec.len() == self.dim && l2_norm(context_vec) > 1e-4)
             .then(|| l2_normalize(context_vec));
 
@@ -3938,7 +4055,7 @@ impl AssociativeMemory {
 
         for &(neighbor, act) in active_neighbors {
             if act > 0.0 {
-                self.add_synapse(id, neighbor, (0.50 * act).clamp(0.28, 0.75));
+                self.add_synapse(id, neighbor, Self::initial_induction_synapse_weight(act));
             }
         }
 
@@ -3961,9 +4078,38 @@ impl AssociativeMemory {
         epoch: u64,
         allow_immediate_pos_clash: bool,
     ) -> Result<Option<ConceptId>, MemoryError> {
+        self.evaluate_sense_fission_with_min_sightings(
+            surface,
+            lang,
+            pos_hint,
+            cat_hint,
+            context_vec,
+            active_neighbors,
+            epoch,
+            allow_immediate_pos_clash,
+            2,
+        )
+    }
+
+    /// Same as [`Self::evaluate_sense_fission`] with configurable minimum cluster sighting count
+    /// (`>= 2`) so unattended corpus streams require stronger corroboration before splitting senses.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_sense_fission_with_min_sightings(
+        &mut self,
+        surface: &str,
+        lang: &LanguageTag,
+        pos_hint: Option<PartOfSpeech>,
+        cat_hint: SemanticCategory,
+        context_vec: &[f32],
+        active_neighbors: &[(ConceptId, f32)],
+        epoch: u64,
+        allow_immediate_pos_clash: bool,
+        min_cluster_sightings: u32,
+    ) -> Result<Option<ConceptId>, MemoryError> {
         let norm = normalize_token(surface);
         if norm.is_empty()
             || is_noise_like_surface(&norm)
+            || is_non_inducible_function_word(&norm)
             || self.dim == 0
             || context_vec.len() != self.dim
             || l2_norm(context_vec) <= 1e-4
@@ -3981,6 +4127,11 @@ impl AssociativeMemory {
         }
 
         let norm_ctx = l2_normalize(context_vec);
+        // Trusted interactive input keeps the original separation thresholds; unattended corpus
+        // streams (min_cluster_sightings > 2) demand stricter latent separation & cluster cohesion.
+        let strict = min_cluster_sightings > 2;
+        let latent_ceiling = if strict { 0.10 } else { 0.14 };
+        let cluster_match_cos = if strict { 0.42 } else { 0.25 };
         let candidates = self.resolve_lexeme_in_context(
             lang,
             &norm,
@@ -4019,16 +4170,17 @@ impl AssociativeMemory {
             return Ok(Some(new_cid));
         }
 
-        if best_latent_sim >= 0.14 || any_direct_synapse {
+        if best_latent_sim >= latent_ceiling || any_direct_synapse {
             return Ok(None);
         }
 
         let key = (lang.clone(), norm.clone());
         let mut split_vec: Option<(Vec<f32>, PartOfSpeech)> = None;
+        let required_sightings = min_cluster_sightings.max(2);
         if let Some(clusters) = self.pending_sense_clusters.get_mut(&key) {
             if let Some(pos_idx) = clusters
                 .iter()
-                .position(|(c_vec, _, _, _)| cosine_similarity(c_vec, &norm_ctx) >= 0.25)
+                .position(|(c_vec, _, _, _)| cosine_similarity(c_vec, &norm_ctx) >= cluster_match_cos)
             {
                 let (ref mut c_vec, c_pos, ref mut count, ref mut last_ep) = clusters[pos_idx];
                 let merged = blend_unit_vecs(
@@ -4039,7 +4191,7 @@ impl AssociativeMemory {
                 *count = count.saturating_add(1);
                 *last_ep = epoch;
                 let eff_pos = pos_hint.unwrap_or(c_pos);
-                if *count >= 2 {
+                if *count >= required_sightings {
                     clusters.remove(pos_idx);
                     split_vec = Some((merged, eff_pos));
                 }
@@ -4150,7 +4302,7 @@ impl AssociativeMemory {
         self.bind_lexeme_hebbian(&normalized, lang, id, 0.85);
 
         for &(neighbor, act) in active_neighbors {
-            self.add_synapse(id, neighbor, (0.45 * act).clamp(0.25, 0.80));
+            self.add_synapse(id, neighbor, Self::initial_induction_synapse_weight(act));
         }
         self.add_synapse(id, ec_anchor, self.synapse_weight(id, ec_anchor).max(0.72));
         self.relations.push(ConceptRelation {
@@ -7568,5 +7720,193 @@ mod tests {
         assert!(rep.expired_ids.contains(&cid_aud));
         let (_up3, rem3) = mem.take_dirty_vram_modality_updates();
         assert!(rem3.contains(&audio_mod));
+    }
+
+    #[test]
+    fn one_off_induction_synapse_decays_below_consolidated_floor_while_repeated_survives() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let beach = mem.lookup_lexeme(&en, "beach").unwrap()[0].0;
+        let ocean = mem.lookup_lexeme(&en, "ocean").unwrap()[0].0;
+
+        let transient = mem
+            .induce_provisional_concept("oneoff_noise_edge", en.clone(), &[], &[(beach, 1.0)], 1)
+            .expect("induce transient");
+        let w_init = mem.synapse_weight(transient, beach);
+        assert!(
+            w_init > 0.05 && w_init < default_consolidated_floor(),
+            "single-sighting induction synapse must start below consolidated floor, got {w_init}"
+        );
+
+        let recurrent = mem
+            .induce_provisional_concept("recurrent_edge", en, &[], &[(ocean, 1.0)], 1)
+            .expect("induce recurrent");
+        for _ in 0..3 {
+            mem.strengthen_hebbian(&[(recurrent, 1.0), (ocean, 1.0)], 0.08, 0.0);
+        }
+        assert!(
+            mem.synapse_weight(recurrent, ocean) >= default_consolidated_floor(),
+            "corroborated synapse must cross consolidated floor"
+        );
+
+        let mut cfg = SleepConfig::default();
+        cfg.quarantine.enabled = false;
+        for cycle in 1..=120u64 {
+            mem.consolidate_sleep_at_cycle(&cfg, &[], cycle);
+        }
+
+        assert_eq!(
+            mem.synapse_weight(transient, beach),
+            0.0,
+            "uncorroborated induction edge must decay and prune"
+        );
+        assert!(
+            mem.synapse_weight(recurrent, ocean) >= cfg.homeostasis.consolidated_floor - 1e-6,
+            "corroborated induction edge must stay at or above consolidated floor"
+        );
+    }
+
+    #[test]
+    fn recall_excludes_quarantined_and_provisional_concepts() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let beach = mem.lookup_lexeme(&en, "beach").unwrap()[0].0;
+        let beach_emb = mem.concept_embedding(beach).unwrap().to_vec();
+
+        let prov = mem
+            .induce_provisional_concept("junk_prov_tok", en.clone(), &[], &[(beach, 1.0)], 1)
+            .expect("induce provisional");
+        assert!(mem.is_quarantined_or_provisional(prov));
+
+        let seagull = mem
+            .insert_concept(
+                SemanticCategory::LivingBeing,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(777, 32),
+                None,
+                1,
+            )
+            .expect("insert grounded concept");
+        mem.bind_lexeme_hebbian("seagull", en.clone(), seagull, 0.92);
+        mem.add_synapse(beach, seagull, 0.65);
+
+        let (_, recalls) = mem.recall_with_candidates(
+            &beach_emb,
+            &[(beach, 1.0)],
+            &en,
+            5,
+            &[(prov, 0.99), (seagull, 0.70)],
+            None,
+        );
+        let ids: Vec<ConceptId> = recalls.iter().map(|(c, _, _)| *c).collect();
+        assert!(
+            !ids.contains(&prov),
+            "quarantined/provisional concept must not appear in recall: {recalls:?}"
+        );
+        assert!(
+            ids.contains(&seagull),
+            "promoted/grounded neighbor must still recall normally: {recalls:?}"
+        );
+    }
+
+    #[test]
+    fn sleep_reconciles_overfissioned_senses_with_shared_neighbors() {
+        let dim = 32;
+        let mut mem = AssociativeMemory::new(dim);
+        let en = LanguageTag::en();
+
+        let rain_base = mem
+            .insert_concept_with_synset(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Noun,
+                Some("water falling in drops".to_string()),
+                Some("n:11501381".to_string()),
+                deterministic_unit_vec(1, dim),
+                None,
+                0,
+            )
+            .unwrap();
+        mem.bind_lexeme_hebbian("rain", en.clone(), rain_base, 0.96);
+
+        let cloud = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(2, dim),
+                None,
+                0,
+            )
+            .unwrap();
+        let storm = mem
+            .insert_concept(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(3, dim),
+                None,
+                0,
+            )
+            .unwrap();
+        mem.add_synapse(rain_base, cloud, 0.80);
+        mem.add_synapse(rain_base, storm, 0.80);
+
+        let split_rain = mem
+            .induce_polysemous_sense(
+                "rain",
+                en.clone(),
+                PartOfSpeech::Noun,
+                SemanticCategory::Unknown,
+                &deterministic_unit_vec(99, dim),
+                &[],
+                1,
+            )
+            .unwrap();
+        mem.add_synapse(split_rain, cloud, 0.30);
+        mem.add_synapse(split_rain, storm, 0.30);
+        assert_eq!(mem.all_senses_for(&en, "rain").len(), 2);
+
+        let rep = mem.consolidate_sleep_at_cycle_and_epoch(&SleepConfig::default(), &[], 1, 2);
+        assert!(
+            !rep.unified_concepts.is_empty(),
+            "expected shared-neighbor sense split to unify in sleep"
+        );
+        assert_eq!(mem.canonical_id(split_rain), mem.canonical_id(rain_base));
+        assert_eq!(mem.all_senses_for(&en, "rain").len(), 1);
+    }
+
+    #[test]
+    fn episodes_before_any_concept_finds_alternate_sense_episodes() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let beach = mem.lookup_lexeme(&en, "beach").unwrap()[0].0;
+        let ocean = mem.lookup_lexeme(&en, "ocean").unwrap()[0].0;
+        let forest_primary = mem.lookup_lexeme(&en, "forest").unwrap()[0].0;
+
+        let forest_alt = mem
+            .insert_concept(
+                SemanticCategory::Unknown,
+                PartOfSpeech::Noun,
+                Some("alt forest".to_string()),
+                deterministic_unit_vec(88, 32),
+                None,
+                1,
+            )
+            .unwrap();
+        mem.bind_lexeme_hebbian("forest", en, forest_alt, 0.72);
+
+        mem.store_episodic_trace(deterministic_unit_vec(10, 32), vec![(beach, 1.0)], 0.5, 1);
+        mem.store_episodic_trace(deterministic_unit_vec(11, 32), vec![(forest_alt, 1.0)], 0.5, 2);
+        mem.store_episodic_trace(deterministic_unit_vec(12, 32), vec![(ocean, 1.0)], 0.5, 3);
+
+        assert!(mem.episodes_before_concept(forest_primary, 3).is_empty());
+        let before = mem.episodes_before_any_concept(&[forest_primary, forest_alt], 3);
+        assert_eq!(before.len(), 1);
+        assert!(before[0].active_concepts.iter().any(|&(c, _)| c == beach));
+
+        let after = mem.episodes_after_any_concept(&[forest_primary, forest_alt], 3);
+        assert_eq!(after.len(), 1);
+        assert!(after[0].active_concepts.iter().any(|&(c, _)| c == ocean));
     }
 }

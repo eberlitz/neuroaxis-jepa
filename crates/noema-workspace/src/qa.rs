@@ -88,21 +88,21 @@ fn strip_leading_article(s: &str, is_pt: bool) -> &str {
     trimmed
 }
 
-fn resolve_query_target(
+fn resolve_all_query_targets(
     memory: &AssociativeMemory,
     lang: &LanguageTag,
     raw_target: &str,
-) -> Option<ConceptId> {
+) -> Vec<ConceptId> {
     let trimmed = raw_target.trim();
     if trimmed.is_empty() {
-        return None;
+        return Vec::new();
     }
     if let Some(num_str) = trimmed.strip_prefix('c').or_else(|| trimmed.strip_prefix('C')) {
         if !num_str.is_empty() && num_str.chars().all(|c| c.is_ascii_digit()) {
             if let Ok(num) = num_str.parse::<u32>() {
                 let cid = memory.canonical_id(ConceptId(num));
                 if memory.concept(cid).is_some() {
-                    return Some(cid);
+                    return vec![cid];
                 }
             }
         }
@@ -113,12 +113,22 @@ fn resolve_query_target(
         trimmed.to_lowercase(),
         trimmed.to_lowercase().replace(' ', "_"),
     ];
+    let mut out: Vec<ConceptId> = Vec::new();
+    let collect_hits = |hits: &[(ConceptId, f32)], out: &mut Vec<ConceptId>| {
+        for &(cid, _) in hits {
+            let canon = memory.canonical_id(cid);
+            if memory.concept(canon).is_some() && !out.contains(&canon) {
+                out.push(canon);
+            }
+        }
+    };
     for candidate in &variants {
         if candidate.is_empty() {
             continue;
         }
-        if let Some(&(cid, _)) = memory.resolve_lexeme(lang, candidate).first() {
-            return Some(memory.canonical_id(cid));
+        collect_hits(&memory.resolve_lexeme(lang, candidate), &mut out);
+        if !out.is_empty() {
+            return out;
         }
     }
     if lang.as_str() != "en" {
@@ -127,12 +137,23 @@ fn resolve_query_target(
             if candidate.is_empty() {
                 continue;
             }
-            if let Some(&(cid, _)) = memory.resolve_lexeme(&en, candidate).first() {
-                return Some(memory.canonical_id(cid));
+            collect_hits(&memory.resolve_lexeme(&en, candidate), &mut out);
+            if !out.is_empty() {
+                return out;
             }
         }
     }
-    None
+    out
+}
+
+fn resolve_query_target(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    raw_target: &str,
+) -> Option<ConceptId> {
+    resolve_all_query_targets(memory, lang, raw_target)
+        .into_iter()
+        .next()
 }
 
 /// Parses an EN or PT conversational query targeting relational knowledge, category examples,
@@ -1160,7 +1181,11 @@ fn answer_how_long_ago(
 
     let cid = memory.canonical_id(raw_cid);
     let lbl = clean_label(&memory.label_for(cid, lang));
-    let Some(ep) = memory.latest_episode_for_concept(cid) else {
+    let mut all_targets = resolve_all_query_targets(memory, lang, surface);
+    if !all_targets.contains(&cid) {
+        all_targets.insert(0, cid);
+    }
+    let Some(ep) = memory.latest_episode_for_any_concept(&all_targets) else {
         let answer = if is_pt {
             format!("conheço '{lbl}', mas ainda não o observei em nenhum episódio recente.")
         } else {
@@ -1244,13 +1269,17 @@ fn answer_happened_relative(
 
     let cid = memory.canonical_id(raw_cid);
     let lbl = clean_label(&memory.label_for(cid, lang));
+    let mut all_targets = resolve_all_query_targets(memory, lang, surface);
+    if !all_targets.contains(&cid) {
+        all_targets.insert(0, cid);
+    }
     let neighbors = if is_before {
-        memory.episodes_before_concept(cid, 3)
+        memory.episodes_before_any_concept(&all_targets, 3)
     } else {
-        memory.episodes_after_concept(cid, 3)
+        memory.episodes_after_any_concept(&all_targets, 3)
     };
 
-    let mut seen: HashSet<ConceptId> = HashSet::new();
+    let mut seen: HashSet<ConceptId> = all_targets.iter().copied().collect();
     seen.insert(cid);
     let mut items: Vec<(ConceptId, String, u64)> = Vec::new();
     let mut active_concepts: Vec<(ConceptId, f32)> = vec![(cid, 0.90)];
