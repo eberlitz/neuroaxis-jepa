@@ -117,9 +117,11 @@ pub use runtime::{
     RuntimeHandle, RuntimeLoopStats,
 };
 pub use rim::{
-    NUM_SPECIALISTS, RIM_CUE_DIM, RimConfig, RimCueFeatures, RimEpochReport, RimSpecialistBank,
-    RimStepOutput, RimTrainConfig, RimTrainingEpisode, build_rim_training_episodes,
-    evaluate_rim_specialists, train_rim_specialists,
+    NUM_SPECIALISTS, RIM_CUE_DIM, RIM_GATE_DIM, RimConfig, RimCounterfactualReport,
+    RimCueFeatures, RimEpochReport, RimSpecialistBank, RimStepOutput, RimTrainConfig,
+    RimTrainingEpisode, build_rim_training_episodes, evaluate_rim_counterfactual,
+    evaluate_rim_specialists, neutral_rim_cue, rim_routing_slot_bias_tensor,
+    rim_routing_slot_bias_with_mat, rim_slot_gate_matrix, train_rim_specialists,
 };
 pub use session::{
     IncrementalSaveReport, SessionNeuralLoadReport, SessionPaths, load_dynamic_rims_into_engine,

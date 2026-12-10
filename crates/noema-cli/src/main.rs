@@ -14,7 +14,8 @@ use burn::tensor::DeviceKind;
 use noema_core::{
     CognitiveAction, ConceptId, DEFAULT_CONCEPT_DIM, EpochTelemetry, LanguageTag, ModalityId,
     MotorActionKind, MotorCommand, PartOfSpeech, PolicyActionKind, SemanticRelationKind,
-    SensoryInput, SpecialistKind, blend_unit_vecs, deterministic_unit_vec, l2_norm, stable_hash,
+    SensoryInput, SpecialistKind, blend_unit_vecs, cosine_similarity, deterministic_unit_vec,
+    l2_norm, stable_hash,
 };
 use noema_grounding::eval::{encode_concepts_matrix, query_free_text_top_k};
 use noema_grounding::{
@@ -24,7 +25,7 @@ use noema_grounding::{
 };
 use noema_ingest::curriculum::{discover_curriculum_sources, read_tech_docs_chunk};
 use noema_ingest::{Cifar100Dataset, Cifar100Split, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
-use noema_memory::{WalConfig, seed_english_lexicon};
+use noema_memory::{AssociativeMemory, WalConfig, seed_english_lexicon};
 use noema_workspace::{
     ActiveInferenceMotorController, ActiveInferencePolicy, AudioClassSample, AudioInputPipeline,
     AudioSpectrogramPipeline, CocoValDataset, CognitiveEngine, CognitiveRuntime, DaemonConfig,
@@ -32,9 +33,9 @@ use noema_workspace::{
     HostSpeechDecoderCache, InputPipeline, IpcClient, LanguageOutputPipeline,
     MotorActuatorOutputPipeline, MotorDecision, MotorPrimitive, NUM_SPECIALISTS,
     NeuralAudioEncoder, NeuralPerceptualEncoders, NeuralVisionEncoder, NeurogenesisConfig,
-    NoemaDaemon, NoemaMcpProxy, PolicyConfig,
-    PolicyTrainConfig, RgbImageFrame, RimConfig, RimSpecialistBank, RimTrainConfig, RuntimeConfig,
-    RuntimeHandle, SensorInputPipeline, SensorRawInput, SensorTelemetryPipeline, SimWorld2D,
+    NoemaDaemon, NoemaMcpProxy, PolicyConfig, PolicyTrainConfig, RgbImageFrame, RimConfig,
+    RimCounterfactualReport, RimSpecialistBank, RimTrainConfig, RuntimeConfig, RuntimeHandle,
+    SensorInputPipeline, SensorRawInput, SensorTelemetryPipeline, SimWorld2D,
     SleepPlasticityConfig, SoakConfig, SpeechDecoderConfig, SpeechDecoderModule,
     SpeechTrainConfig, StudyJobKind, StudyJobSpec, SyntacticFrameLearner, TechnicalCue,
     TextInputPipeline, UdpSensorMotorBridge, VicRegJepaConfig, VisionFileOrFramePipeline,
@@ -42,7 +43,8 @@ use noema_workspace::{
     build_narrative_episodes, build_policy_training_dataset, build_rim_training_episodes,
     build_speech_training_dataset, capture_english_baseline, decode_thought_to_speech_with_relations,
     encode_sensor_packet, evaluate_active_inference_policy, evaluate_audio_encoder,
-    evaluate_bilingual_transfer, evaluate_persistence_probe, evaluate_speech_decoder,
+    evaluate_bilingual_transfer, evaluate_persistence_probe, evaluate_rim_counterfactual,
+    evaluate_speech_decoder,
     evaluate_vision_encoder, evaluate_world_model, evaluate_zero_shot_generalization,
     load_live_session, load_session_neural_state_into_engine, motor_packet_from_decision,
     normalize_discourse_text, normalize_utterance_for_engine, read_metrics_history,
@@ -63,6 +65,7 @@ fn main() -> ExitCode {
         "train-grounding" => run_train_grounding(&args[2..]),
         "train-jepa" => run_train_jepa(&args[2..]),
         "train-rim" => run_train_rim(&args[2..]),
+        "rim-ablation" => run_rim_ablation(&args[2..]),
         "train-pt" => run_train_pt(&args[2..]),
         "train-policy" => run_train_policy(&args[2..]),
         "train-speech" => run_train_speech(&args[2..]),
@@ -110,6 +113,7 @@ fn print_usage() {
     println!("  noema train-grounding [--epochs N] [--concepts M]  Download WordNet+CIFAR100 & train {DEFAULT_CONCEPT_DIM}d model");
     println!("  noema train-jepa [--epochs N] [--concepts M]       Self-supervised SIGReg+BPTT JEPA world model");
     println!("  noema train-rim [--epochs N] [--concepts M]        Train 4 competitive RIM specialists + zero-shot benchmark");
+    println!("  noema rim-ablation [--concepts M]                  Run controlled RIM counterfactual swap & workspace_write=0 ablation");
     println!("  noema train-pt [--concepts M]                      Portuguese 2nd-language curriculum & bilingual frame learner");
     println!("  noema train-policy [--epochs N] [--concepts M]     Train Active Inference Actor-Critic policy head");
     println!("  noema train-speech [--epochs N] [--concepts M]     Train Neural Speech Decoder (Broca's Area)");
@@ -1829,6 +1833,677 @@ fn run_train_rim(args: &[String]) -> Result<(), String> {
             println!("  * '{frame}': expected {exp:?}, got {got:?}");
         }
     }
+
+    Ok(())
+}
+
+#[derive(Default, Clone)]
+struct AblationRegimeStats {
+    count: usize,
+    surp_active_sum: f32,
+    surp_zero_sum: f32,
+    disp_active_sum: f32,
+    disp_zero_sum: f32,
+    energy_active_sum: f32,
+    energy_zero_sum: f32,
+    summary_shift_sum: f32,
+    ms_active_sum: f64,
+    ms_zero_sum: f64,
+}
+
+impl AblationRegimeStats {
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &mut self,
+        ta: &EpochTelemetry,
+        tz: &EpochTelemetry,
+        summary_shift: f32,
+        ms_a: f64,
+        ms_z: f64,
+    ) {
+        self.count += 1;
+        self.surp_active_sum += ta.prediction_surprise;
+        self.surp_zero_sum += tz.prediction_surprise;
+        self.disp_active_sum += ta.epistemic_dispersion;
+        self.disp_zero_sum += tz.epistemic_dispersion;
+        self.energy_active_sum += ta.workspace_energy;
+        self.energy_zero_sum += tz.workspace_energy;
+        self.summary_shift_sum += summary_shift;
+        self.ms_active_sum += ms_a;
+        self.ms_zero_sum += ms_z;
+    }
+
+    fn print_row(&self, label: &str) {
+        let n = self.count.max(1) as f32;
+        let n64 = self.count.max(1) as f64;
+        let sa = self.surp_active_sum / n;
+        let sz = self.surp_zero_sum / n;
+        let da = self.disp_active_sum / n;
+        let dz = self.disp_zero_sum / n;
+        let ea = self.energy_active_sum / n;
+        let ez = self.energy_zero_sum / n;
+        let sh = self.summary_shift_sum / n;
+        let ma = self.ms_active_sum / n64;
+        let mz = self.ms_zero_sum / n64;
+        println!(
+            "  {:<11} {:>3} | {:>5.3} / {:>5.3} ({:+6.3}) | {:>5.3} / {:>5.3} ({:+6.3}) | {:>5.3} / {:>5.3} | {:>7.4} | {:>5.2} / {:>5.2}",
+            label,
+            self.count,
+            sa,
+            sz,
+            sa - sz,
+            da,
+            dz,
+            da - dz,
+            ea,
+            ez,
+            sh,
+            ma,
+            mz
+        );
+    }
+}
+
+fn print_rim_cf_row(label: &str, r: &RimCounterfactualReport) {
+    println!(
+        "  {:<18} | {:>5.2} | {:>6.1}% | {:>6.4} | {:>7.2}x | {:>7.1}% | {:>7.1}% | {:>6.3} | {:>7.1}% | {:>6.3} | {:>6.1}% | [{:>2.0},{:>2.0},{:>2.0},{:>2.0}]%",
+        label,
+        r.prior_strength,
+        r.val_topk_match_rate * 100.0,
+        r.val_write_loss,
+        r.prior_to_neural_ratio,
+        r.cue_swap_top1_flip_rate * 100.0,
+        r.cue_swap_top2_flip_rate * 100.0,
+        r.cue_swap_tv_dist,
+        r.semantic_swap_top1_change_rate * 100.0,
+        r.semantic_swap_tv_dist,
+        r.semantic_only_top2_match_rate * 100.0,
+        r.specialist_usage[0] * 100.0,
+        r.specialist_usage[1] * 100.0,
+        r.specialist_usage[2] * 100.0,
+        r.specialist_usage[3] * 100.0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ablation_engine(
+    ws_model: WorkspaceModel,
+    mem: AssociativeMemory,
+    ws_cfg: WorkspaceConfig,
+    rim: Option<RimSpecialistBank>,
+    policy: Option<ActiveInferencePolicy>,
+    frame_learner: Option<SyntacticFrameLearner>,
+    sleep_cfg: noema_memory::SleepConfig,
+    rim_write_scale: f32,
+    device: Device,
+) -> CognitiveEngine {
+    let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg, device)
+        .with_sleep_config(sleep_cfg)
+        .with_neurogenesis_config(NeurogenesisConfig::default())
+        .with_rim_write_scale(rim_write_scale);
+    if let Some(r) = rim {
+        engine = engine.with_rim_bank(r);
+    }
+    if let Some(p) = policy {
+        engine = engine.with_policy(p);
+    }
+    if let Some(fl) = frame_learner {
+        engine = engine.with_frame_learner(fl);
+    }
+    engine
+}
+
+fn eval_ablation_probes(
+    engine: &mut CognitiveEngine,
+    probes: &[SensoryInput],
+) -> Result<(f32, f32, usize), String> {
+    let mut surp_sum = 0.0f32;
+    let mut disp_sum = 0.0f32;
+    let mut dyn_wins = 0usize;
+    for inp in probes {
+        let tel = engine
+            .step(inp.clone())
+            .map_err(|e| format!("ablation probe step failed: {e}"))?;
+        surp_sum += tel.prediction_surprise;
+        disp_sum += tel.epistemic_dispersion;
+        if !tel.active_dynamic_specialists.is_empty() {
+            dyn_wins += 1;
+        }
+    }
+    let denom = probes.len().max(1) as f32;
+    Ok((surp_sum / denom, disp_sum / denom, dyn_wins))
+}
+
+fn run_rim_ablation(args: &[String]) -> Result<(), String> {
+    let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
+    let data_root = default_data_root();
+    let cache_dir = data_root.join("cache");
+    let ckpt_dir = data_root.join("checkpoints");
+
+    let ground_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let ws_ckpt = ckpt_dir.join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM));
+    let rim_ckpt = ckpt_dir.join(ckpt_name("rim_specialists", DEFAULT_CONCEPT_DIM));
+    let policy_ckpt = ckpt_dir.join(ckpt_name("policy", DEFAULT_CONCEPT_DIM));
+    let frame_ckpt = ckpt_dir.join("frame_learner_bilingual.json");
+
+    for req in [&ground_ckpt, &ws_ckpt, &rim_ckpt] {
+        if !req.is_file() {
+            return Err(format!("missing required checkpoint '{}'", req.display()));
+        }
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let infer_device = gpu_device.clone().without_autodiff();
+
+    let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset error: {e}"))?;
+    let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
+        .map_err(|e| format!("WordNet parse failed: {e}"))?;
+    let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
+        .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
+    let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
+        .map_err(|e| format!("alignment failed: {e}"))?;
+    let lexicon = SelectedLexicon::build(&wn, &cifar_keys, max_concepts);
+
+    let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&ground_ckpt)
+        .map_err(|e| format!("grounding checkpoint load failed: {e}"))?;
+    let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
+        .map_err(|e| format!("hydration failed: {e}"))?;
+    println!(
+        "Hydrated {} concepts ({DEFAULT_CONCEPT_DIM}d) for controlled RIM ablation.",
+        mem.concept_count()
+    );
+
+    let ws_cfg = WorkspaceConfig {
+        num_slots: 8,
+        dim: DEFAULT_CONCEPT_DIM,
+        memory_decay: 0.05,
+    };
+    let ws_model = WorkspaceModel::new(&ws_cfg, &infer_device)
+        .load_checkpoint(&ws_ckpt)
+        .map_err(|e| format!("workspace checkpoint load failed: {e}"))?;
+    let loaded_rim = RimSpecialistBank::new(&RimConfig::for_dim(DEFAULT_CONCEPT_DIM), &infer_device)
+        .load_checkpoint(&rim_ckpt)
+        .map_err(|e| format!("RIM checkpoint load failed: {e}"))?;
+    let loaded_policy = if policy_ckpt.is_file() {
+        Some(
+            ActiveInferencePolicy::new(&PolicyConfig::for_dim(DEFAULT_CONCEPT_DIM), &infer_device)
+                .load_checkpoint(&policy_ckpt)
+                .map_err(|e| format!("policy checkpoint load failed: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let loaded_frame = if frame_ckpt.is_file() {
+        Some(
+            SyntacticFrameLearner::load_json(&frame_ckpt)
+                .map_err(|e| format!("frame learner load failed: {e}"))?,
+        )
+    } else {
+        None
+    };
+
+    let train_pool = encode_cifar_pool(
+        &grounding_model,
+        &cifar.train,
+        lexicon.cifar_indices.len(),
+        6,
+        &infer_device,
+    )?;
+    let val_pool = encode_cifar_pool(
+        &grounding_model,
+        &cifar.test,
+        lexicon.cifar_indices.len(),
+        4,
+        &infer_device,
+    )?;
+    let train_vis_flat: Vec<Vec<f32>> = train_pool.into_iter().flatten().collect();
+    let val_vis_flat: Vec<Vec<f32>> = val_pool.iter().flatten().cloned().collect();
+
+    // =========================================================================
+    // Part A — Counterfactual Modality-Swap & Prior-Strength Sweep
+    // =========================================================================
+    println!("\n=== Part A: Counterfactual Modality-Swap & Prior-Strength Sweep (arXiv:2607.27530) ===");
+    let val_eps = build_rim_training_episodes(&mem, Some(&val_vis_flat), 60, 16, 2202);
+    let eval_cfg = RimTrainConfig::default();
+
+    println!(
+        "  {:<18} | {:>5} | {:>7} | {:>6} | {:>8} | {:>8} | {:>8} | {:>6} | {:>8} | {:>6} | {:>7} | usage[syn,vis,cau,sur]",
+        "variant",
+        "prior",
+        "val_top2",
+        "writeL",
+        "pri/neu",
+        "cue1Flip",
+        "cue2Flip",
+        "cue_TV",
+        "sem1Chg",
+        "sem_TV",
+        "semTop2"
+    );
+
+    for prior in [1.25f32, 0.50, 0.25, 0.0] {
+        let rep = evaluate_rim_counterfactual(
+            &loaded_rim,
+            &val_eps,
+            &eval_cfg,
+            Some(prior),
+            &gpu_device,
+        )
+        .map_err(|e| format!("counterfactual eval failed (prior={prior}): {e}"))?;
+        print_rim_cf_row(&format!("ckpt_prior_{prior:.2}"), &rep);
+    }
+
+    let train_eps = build_rim_training_episodes(&mem, Some(&train_vis_flat), 160, 16, 1101);
+    for (label, prior_s, cue_drop, ep_cnt) in [
+        ("inmem_train_p0.00", 0.0f32, 0.0f32, 10usize),
+        ("inmem_p0.25_cd0.25", 0.25f32, 0.25f32, 15usize),
+    ] {
+        let probe_cfg = RimConfig {
+            prior_strength: prior_s,
+            ..RimConfig::for_dim(DEFAULT_CONCEPT_DIM)
+        };
+        let probe_train_cfg = RimTrainConfig {
+            epochs: ep_cnt,
+            batch_size: 16,
+            cue_dropout_prob: cue_drop,
+            ..RimTrainConfig::default()
+        };
+        let train_device = gpu_device.clone().autodiff();
+        train_device.seed(42);
+        let fresh_bank = RimSpecialistBank::new(&probe_cfg, &train_device);
+        let (trained_probe, _) = train_rim_specialists(
+            fresh_bank,
+            &train_eps,
+            &val_eps,
+            &probe_train_cfg,
+            &gpu_device,
+            |_| {},
+        )
+        .map_err(|e| format!("{label} in-memory RIM probe training failed: {e}"))?;
+        let probe_rep = evaluate_rim_counterfactual(
+            &trained_probe,
+            &val_eps,
+            &eval_cfg,
+            Some(prior_s),
+            &gpu_device,
+        )
+        .map_err(|e| format!("{label} counterfactual eval failed: {e}"))?;
+        print_rim_cf_row(label, &probe_rep);
+    }
+
+    // =========================================================================
+    // Part B — Live CognitiveEngine Causal Ablation (rim_write_scale 1.0 vs 0.0)
+    // =========================================================================
+    println!("\n=== Part B: Live CognitiveEngine Causal Ablation (rim_write_scale = 1.0 vs 0.0) ===");
+    let no_sleep_cfg = noema_memory::SleepConfig {
+        idle_trigger_streak: 1000,
+        sleep_interval_ticks: 1000,
+        ..Default::default()
+    };
+    let mut eng_active = build_ablation_engine(
+        ws_model.clone(),
+        mem.clone(),
+        ws_cfg.clone(),
+        Some(loaded_rim.clone()),
+        loaded_policy.clone(),
+        loaded_frame.clone(),
+        no_sleep_cfg.clone(),
+        1.0,
+        gpu_device.clone(),
+    );
+    let mut eng_zero = build_ablation_engine(
+        ws_model.clone(),
+        mem.clone(),
+        ws_cfg.clone(),
+        Some(loaded_rim.clone()),
+        loaded_policy.clone(),
+        loaded_frame.clone(),
+        no_sleep_cfg,
+        0.0,
+        gpu_device.clone(),
+    );
+
+    let en = LanguageTag::en();
+    let vis_pick = |idx: usize| -> Vec<f32> {
+        if val_vis_flat.is_empty() {
+            deterministic_unit_vec(stable_hash(format!("vis_fallback_{idx}").as_bytes()), DEFAULT_CONCEPT_DIM)
+        } else {
+            val_vis_flat[idx % val_vis_flat.len()].clone()
+        }
+    };
+
+    // Warm up 1 tick so epoch > 1 and prev_pred is populated on tick 0 of the 96-tick stream.
+    let warmup = SensoryInput::Utterance {
+        lang: en.clone(),
+        text: "the traveler walked toward the forest".to_string(),
+    };
+    eng_active
+        .step(warmup.clone())
+        .map_err(|e| format!("warmup active failed: {e}"))?;
+    eng_zero
+        .step(warmup)
+        .map_err(|e| format!("warmup zero failed: {e}"))?;
+
+    let story_lines = [
+        "a cat walked quietly through the green garden",
+        "a small bird sat on a tall tree",
+        "the cat watched the bird near the tree",
+        "the bird flew above the garden house",
+        "the cat rested under the warm tree",
+        "cool water flowed beside the garden path",
+        "the bird returned to the quiet tree",
+        "the cat slept near the wooden house",
+        "a brown dog ran into the deep forest",
+        "clear water rushed down the rocky mountain",
+        "the dog drank cool water by the river",
+        "a tall tree shaded the forest trail",
+        "the dog followed a scent through the forest",
+        "dark clouds gathered above the high mountain",
+        "the dog found shelter near a mountain cave",
+        "soft rain fell across the quiet forest",
+        "a white boat sailed across the blue ocean",
+        "silver fish swam beneath the clear water",
+        "the boat moved slowly toward the sandy beach",
+        "a sea bird glided over the ocean wave",
+        "warm wind pushed the boat near the island",
+        "the fisherman carried a net onto the beach",
+        "tall palms stood along the quiet beach",
+        "the ocean grew calm under the evening sky",
+    ];
+    let mm_lines = [
+        "a cat sat beside the warm house",
+        "the dog ran toward a green tree",
+        "clear water flowed past the garden",
+        "a bird flew above the high mountain",
+        "the boat drifted across the blue ocean",
+        "cool rain touched the forest leaves",
+        "a small fish swam near the island",
+        "warm sun shone over the sandy beach",
+    ];
+    let switch_lines = [
+        "a silver airplane crossed the stormy mountain",
+        "the quiet library held ancient wooden tables",
+        "hot lava flowed along the volcanic island",
+        "a tiny beetle climbed the wet flower",
+        "cold snow covered the frozen northern river",
+        "the busy market smelled of fresh bread",
+    ];
+
+    let mut stream: Vec<(&'static str, SensoryInput)> = Vec::with_capacity(96);
+    for line in story_lines {
+        stream.push((
+            "text",
+            SensoryInput::Utterance {
+                lang: en.clone(),
+                text: line.to_string(),
+            },
+        ));
+    }
+    for blk in 0..5 {
+        let emb = vis_pick(blk * 11 + 3);
+        for _ in 0..4 {
+            stream.push((
+                "visual",
+                SensoryInput::VisualPrototype {
+                    embedding: emb.clone(),
+                    label_hint: None,
+                },
+            ));
+        }
+    }
+    for i in 0..16 {
+        stream.push((
+            "multimodal",
+            SensoryInput::MultimodalEpisode {
+                lang: en.clone(),
+                text: mm_lines[i % mm_lines.len()].to_string(),
+                visual_embedding: vis_pick(i * 7 + 5),
+            },
+        ));
+    }
+    for i in 0..12 {
+        if i % 2 == 0 {
+            stream.push((
+                "switch",
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: switch_lines[(i / 2) % switch_lines.len()].to_string(),
+                },
+            ));
+        } else {
+            stream.push((
+                "switch",
+                SensoryInput::VisualPrototype {
+                    embedding: vis_pick(i * 19 + 1),
+                    label_hint: None,
+                },
+            ));
+        }
+    }
+    for _ in 0..2 {
+        stream.push((
+            "idle",
+            SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "the dog rested inside the quiet forest".to_string(),
+            },
+        ));
+    }
+    for _ in 0..22 {
+        stream.push(("idle", SensoryInput::Idle));
+    }
+
+    let mut overall = AblationRegimeStats::default();
+    let mut by_regime: [AblationRegimeStats; 5] = Default::default();
+    let regime_idx = |name: &str| -> usize {
+        match name {
+            "text" => 0,
+            "visual" => 1,
+            "multimodal" => 2,
+            "switch" => 3,
+            _ => 4,
+        }
+    };
+
+    let mut idle_started = false;
+    let mut idle_tick = 0usize;
+    let mut anchor_active: Vec<f32> = Vec::new();
+    let mut anchor_zero: Vec<f32> = Vec::new();
+    let mut persist_active: Vec<(usize, f32)> = Vec::new();
+    let mut persist_zero: Vec<(usize, f32)> = Vec::new();
+
+    for (regime, inp) in stream {
+        let is_idle_tick = matches!(inp, SensoryInput::Idle);
+        if regime == "idle" && is_idle_tick && !idle_started {
+            anchor_active = eng_active.context_state().to_vec();
+            anchor_zero = eng_zero.context_state().to_vec();
+            idle_started = true;
+        }
+
+        let t_a0 = Instant::now();
+        let ta = eng_active
+            .step(inp.clone())
+            .map_err(|e| format!("active stream step failed: {e}"))?;
+        let ms_a = t_a0.elapsed().as_secs_f64() * 1000.0;
+
+        let t_z0 = Instant::now();
+        let tz = eng_zero
+            .step(inp)
+            .map_err(|e| format!("zero stream step failed: {e}"))?;
+        let ms_z = t_z0.elapsed().as_secs_f64() * 1000.0;
+
+        let shift = 1.0 - cosine_similarity(eng_active.workspace_summary(), eng_zero.workspace_summary());
+        overall.record(&ta, &tz, shift, ms_a, ms_z);
+        by_regime[regime_idx(regime)].record(&ta, &tz, shift, ms_a, ms_z);
+
+        if is_idle_tick {
+            idle_tick += 1;
+            if matches!(idle_tick, 1 | 5 | 10 | 20) {
+                persist_active.push((
+                    idle_tick,
+                    cosine_similarity(eng_active.context_state(), &anchor_active),
+                ));
+                persist_zero.push((
+                    idle_tick,
+                    cosine_similarity(eng_zero.context_state(), &anchor_zero),
+                ));
+            }
+        }
+    }
+
+    println!(
+        "  {:<11} {:>3} | {:>21} | {:>21} | {:>13} | {:>7} | {:>13}",
+        "regime",
+        "N",
+        "surp(1.0/0.0, dlt)",
+        "disp(1.0/0.0, dlt)",
+        "engy(1.0/0.0)",
+        "sumShft",
+        "ms(1.0/0.0)"
+    );
+    overall.print_row("overall");
+    for (idx, name) in ["text", "visual", "multimodal", "switch", "idle"]
+        .iter()
+        .enumerate()
+    {
+        by_regime[idx].print_row(name);
+    }
+    println!(
+        "  Idle context persistence cos(ctx[t], anchor): ACTIVE={:?} | ZERO={:?}",
+        persist_active, persist_zero
+    );
+
+    // =========================================================================
+    // Part C — Dynamic Specialist Neurogenesis Causal Ablation
+    // =========================================================================
+    println!("\n=== Part C: Dynamic Specialist Neurogenesis Causal Ablation (rim_write_scale = 1.0 vs 0.0) ===");
+    let fast_sleep_cfg = noema_memory::SleepConfig {
+        idle_trigger_streak: 4,
+        sleep_interval_ticks: 4,
+        ..Default::default()
+    };
+    let mut eng_dyn_active = build_ablation_engine(
+        ws_model.clone(),
+        mem.clone(),
+        ws_cfg.clone(),
+        Some(loaded_rim.clone()),
+        loaded_policy.clone(),
+        loaded_frame.clone(),
+        fast_sleep_cfg.clone(),
+        1.0,
+        gpu_device.clone(),
+    );
+    let mut eng_dyn_zero = build_ablation_engine(
+        ws_model,
+        mem,
+        ws_cfg,
+        Some(loaded_rim),
+        loaded_policy,
+        loaded_frame,
+        fast_sleep_cfg,
+        0.0,
+        gpu_device,
+    );
+
+    let domain_anchor = deterministic_unit_vec(
+        stable_hash(b"ablation_novel_sonar_echo_domain"),
+        DEFAULT_CONCEPT_DIM,
+    );
+    let make_novel_vec = |seed: usize| -> Vec<f32> {
+        let jitter = deterministic_unit_vec(
+            stable_hash(format!("ablation_novel_jitter_{seed}").as_bytes()),
+            DEFAULT_CONCEPT_DIM,
+        );
+        blend_unit_vecs(&[(&domain_anchor, 0.90), (&jitter, 0.25)], DEFAULT_CONCEPT_DIM)
+    };
+
+    let novel_probes: Vec<SensoryInput> = (0..6)
+        .map(|i| SensoryInput::VisualPrototype {
+            embedding: make_novel_vec(100 + i),
+            label_hint: None,
+        })
+        .collect();
+    let familiar_controls: Vec<SensoryInput> = (0..6)
+        .map(|i| SensoryInput::VisualPrototype {
+            embedding: vis_pick(i * 13 + 2),
+            label_hint: None,
+        })
+        .collect();
+
+    let warm_c = SensoryInput::Utterance {
+        lang: en.clone(),
+        text: "the traveler walked toward the forest".to_string(),
+    };
+    eng_dyn_active
+        .step(warm_c.clone())
+        .map_err(|e| format!("part C warmup active failed: {e}"))?;
+    eng_dyn_zero
+        .step(warm_c)
+        .map_err(|e| format!("part C warmup zero failed: {e}"))?;
+
+    let (pre_fam_surp_a, pre_fam_disp_a, pre_fam_dyn_a) =
+        eval_ablation_probes(&mut eng_dyn_active, &familiar_controls)?;
+    let (pre_fam_surp_z, pre_fam_disp_z, pre_fam_dyn_z) =
+        eval_ablation_probes(&mut eng_dyn_zero, &familiar_controls)?;
+    let (pre_nov_surp_a, pre_nov_disp_a, pre_nov_dyn_a) =
+        eval_ablation_probes(&mut eng_dyn_active, &novel_probes)?;
+    let (pre_nov_surp_z, pre_nov_disp_z, pre_nov_dyn_z) =
+        eval_ablation_probes(&mut eng_dyn_zero, &novel_probes)?;
+
+    for i in 0..8 {
+        let novel_train = SensoryInput::VisualPrototype {
+            embedding: make_novel_vec(i),
+            label_hint: Some((en.clone(), "ablation_sonar".to_string())),
+        };
+        eng_dyn_active
+            .step(novel_train.clone())
+            .map_err(|e| format!("novel train active failed: {e}"))?;
+        eng_dyn_zero
+            .step(novel_train)
+            .map_err(|e| format!("novel train zero failed: {e}"))?;
+    }
+    let buf_a_before_sleep = eng_dyn_active.rim_pool().novelty_buffer_len();
+    let buf_z_before_sleep = eng_dyn_zero.rim_pool().novelty_buffer_len();
+
+    for _ in 0..6 {
+        eng_dyn_active
+            .step(SensoryInput::Idle)
+            .map_err(|e| format!("sleep active failed: {e}"))?;
+        eng_dyn_zero
+            .step(SensoryInput::Idle)
+            .map_err(|e| format!("sleep zero failed: {e}"))?;
+    }
+
+    let dyn_cnt_a = eng_dyn_active.dynamic_specialist_count();
+    let dyn_cnt_z = eng_dyn_zero.dynamic_specialist_count();
+
+    let (post_nov_surp_a, post_nov_disp_a, post_nov_dyn_a) =
+        eval_ablation_probes(&mut eng_dyn_active, &novel_probes)?;
+    let (post_nov_surp_z, post_nov_disp_z, post_nov_dyn_z) =
+        eval_ablation_probes(&mut eng_dyn_zero, &novel_probes)?;
+    let (post_fam_surp_a, post_fam_disp_a, post_fam_dyn_a) =
+        eval_ablation_probes(&mut eng_dyn_active, &familiar_controls)?;
+    let (post_fam_surp_z, post_fam_disp_z, post_fam_dyn_z) =
+        eval_ablation_probes(&mut eng_dyn_zero, &familiar_controls)?;
+
+    println!(
+        "  Pre-sleep  ACTIVE(1.0): novel=(surp={:.3}, disp={:.3}, dynWins={}/6) | fam=(surp={:.3}, disp={:.3}, dynWins={}/6) | buf={}",
+        pre_nov_surp_a, pre_nov_disp_a, pre_nov_dyn_a, pre_fam_surp_a, pre_fam_disp_a, pre_fam_dyn_a, buf_a_before_sleep
+    );
+    println!(
+        "  Pre-sleep  ZERO  (0.0): novel=(surp={:.3}, disp={:.3}, dynWins={}/6) | fam=(surp={:.3}, disp={:.3}, dynWins={}/6) | buf={}",
+        pre_nov_surp_z, pre_nov_disp_z, pre_nov_dyn_z, pre_fam_surp_z, pre_fam_disp_z, pre_fam_dyn_z, buf_z_before_sleep
+    );
+    println!(
+        "  Post-sleep ACTIVE(1.0): dyn={dyn_cnt_a} | novel=(surp={:.3}, disp={:.3}, dynWins={}/6) | fam=(surp={:.3}, disp={:.3}, dynWins={}/6)",
+        post_nov_surp_a, post_nov_disp_a, post_nov_dyn_a, post_fam_surp_a, post_fam_disp_a, post_fam_dyn_a
+    );
+    println!(
+        "  Post-sleep ZERO  (0.0): dyn={dyn_cnt_z} | novel=(surp={:.3}, disp={:.3}, dynWins={}/6) | fam=(surp={:.3}, disp={:.3}, dynWins={}/6)",
+        post_nov_surp_z, post_nov_disp_z, post_nov_dyn_z, post_fam_surp_z, post_fam_disp_z, post_fam_dyn_z
+    );
 
     Ok(())
 }

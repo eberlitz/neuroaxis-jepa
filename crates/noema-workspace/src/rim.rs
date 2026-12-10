@@ -26,6 +26,91 @@ pub const NUM_SPECIALISTS: usize = 4;
 /// Dimensionality of modality/context routing cue vector [`RimCueFeatures`].
 pub const RIM_CUE_DIM: usize = 8;
 
+/// Width of the aggregated RIM slot-gate vector (`4 base specialists + 1 dynamic specialist sum`).
+pub const RIM_GATE_DIM: usize = NUM_SPECIALISTS + 1;
+
+/// Returns neutral modality cues used for cue-dropout training and semantic counterfactual probes.
+pub fn neutral_rim_cue() -> RimCueFeatures {
+    RimCueFeatures {
+        has_text: 0.5,
+        has_visual: 0.5,
+        is_multimodal: 0.0,
+        is_idle: 0.0,
+        unknown_ratio: 0.0,
+        surprise_norm: 0.25,
+        memory_activity: 0.5,
+        context_persistence: 0.5,
+    }
+}
+
+/// Builds the row-major `[RIM_GATE_DIM, num_slots]` matrix mapping
+/// `[w_syn, w_vis, w_cau, w_sur, w_dyn]` onto Global Workspace per-slot `keep_bias` deltas.
+pub fn rim_slot_gate_matrix(num_slots: usize) -> Vec<f32> {
+    let k = num_slots.max(1);
+    let mut mat = vec![0.0f32; RIM_GATE_DIM * k];
+    for idx in 0..k {
+        let frac = if k <= 1 {
+            0.5
+        } else {
+            idx as f32 / ((k - 1) as f32)
+        };
+        let fast = 1.0 - frac;
+        let slow = frac;
+        mat[idx] = -0.30 * fast + 0.10 * slow;
+        mat[k + idx] = -0.35 * fast + 0.10 * slow;
+        mat[2 * k + idx] = 0.15 * fast + 0.55 * slow;
+        mat[3 * k + idx] = -0.65 * fast - 0.35 * slow;
+        mat[4 * k + idx] = -0.55 * fast - 0.15 * slow;
+    }
+    mat
+}
+
+/// Projects `[B, total_rims]` sparse specialist weights onto `[B, num_slots, 1]` Global Workspace
+/// `keep_bias` deltas using a prebuilt `[RIM_GATE_DIM, num_slots]` device matrix with zero CPU readbacks.
+pub fn rim_routing_slot_bias_with_mat(
+    sparse_weights: &Tensor<2>,
+    gate_mat: &Tensor<2>,
+    scale: f32,
+) -> Tensor<3> {
+    let [b, total_rims] = sparse_weights.dims();
+    let device = sparse_weights.device();
+    let base_w = if total_rims >= NUM_SPECIALISTS {
+        sparse_weights.clone().slice([0..b, 0..NUM_SPECIALISTS])
+    } else {
+        let pad = Tensor::<2>::zeros([b, NUM_SPECIALISTS - total_rims], &device);
+        Tensor::cat(vec![sparse_weights.clone(), pad], 1)
+    };
+    let dyn_w = if total_rims > NUM_SPECIALISTS {
+        sparse_weights
+            .clone()
+            .slice([0..b, NUM_SPECIALISTS..total_rims])
+            .sum_dim(1)
+    } else {
+        Tensor::<2>::zeros([b, 1], &device)
+    };
+    let routing_5 = Tensor::cat(vec![base_w, dyn_w], 1);
+    routing_5
+        .matmul(gate_mat.clone())
+        .mul_scalar(scale)
+        .unsqueeze_dim::<3>(2)
+}
+
+/// Projects `[B, total_rims]` sparse specialist weights onto `[B, num_slots, 1]` Global Workspace
+/// `keep_bias` deltas entirely on device with zero CPU readbacks.
+pub fn rim_routing_slot_bias_tensor(
+    sparse_weights: &Tensor<2>,
+    num_slots: usize,
+    scale: f32,
+) -> Tensor<3> {
+    let k = num_slots.max(1);
+    let device = sparse_weights.device();
+    let m_gate = Tensor::<2>::from_data(
+        TensorData::new(rim_slot_gate_matrix(k), [RIM_GATE_DIM, k]),
+        &device,
+    );
+    rim_routing_slot_bias_with_mat(sparse_weights, &m_gate, scale)
+}
+
 /// Hyperparameters configuring [`RimSpecialistBank`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RimConfig {
@@ -44,7 +129,7 @@ impl RimConfig {
             top_k: 2,
             router_hidden: 64,
             router_key_dim: 32,
-            prior_strength: 1.25,
+            prior_strength: 0.25,
         }
     }
 }
@@ -211,6 +296,18 @@ impl RimSpecialistBank {
         self.prior_strength
     }
 
+    /// Returns a clone of this specialist bank with `prior_strength` overridden (clamped `>= 0.0`).
+    pub fn with_prior_strength(&self, prior_strength: f32) -> Self {
+        let mut out = self.clone();
+        out.prior_strength = prior_strength.max(0.0);
+        out
+    }
+
+    /// Overrides the inductive prior multiplier in-place (clamped `>= 0.0`).
+    pub fn set_prior_strength(&mut self, prior_strength: f32) {
+        self.prior_strength = prior_strength.max(0.0);
+    }
+
     fn build_cue_tensors(
         b: usize,
         cues: &[RimCueFeatures],
@@ -233,15 +330,15 @@ impl RimSpecialistBank {
         t.clone().slice([0..b, idx..idx + 1, 0..d]).reshape([b, d])
     }
 
-    /// Computes router query `[B, d_k]`, base specialist routing logits `[B, 4]`,
+    /// Computes router query `[B, d_k]`, neural logits `[B, 4]`, scaled inductive prior logits `[B, 4]`,
     /// and packed cue features `[B, RIM_CUE_DIM]`.
-    pub fn compute_base_router(
+    pub fn compute_base_router_breakdown(
         &self,
         sensory: Tensor<2>,
         memory: Tensor<2>,
         context: Tensor<2>,
         cues: &[RimCueFeatures],
-    ) -> (Tensor<2>, Tensor<2>, Tensor<2>) {
+    ) -> (Tensor<2>, Tensor<2>, Tensor<2>, Tensor<2>) {
         let [b, _] = sensory.dims();
         let device = sensory.device();
         let (cues_t, prior_logits) = Self::build_cue_tensors(b, cues, &device);
@@ -259,7 +356,22 @@ impl RimSpecialistBank {
             .clone()
             .matmul(keys.transpose())
             .div_scalar((self.router_key_dim as f32).sqrt());
-        let base_logits = neural_logits + prior_logits.mul_scalar(self.prior_strength);
+        let prior_term = prior_logits.mul_scalar(self.prior_strength);
+        (query, neural_logits, prior_term, cues_t)
+    }
+
+    /// Computes router query `[B, d_k]`, base specialist routing logits `[B, 4]`,
+    /// and packed cue features `[B, RIM_CUE_DIM]`.
+    pub fn compute_base_router(
+        &self,
+        sensory: Tensor<2>,
+        memory: Tensor<2>,
+        context: Tensor<2>,
+        cues: &[RimCueFeatures],
+    ) -> (Tensor<2>, Tensor<2>, Tensor<2>) {
+        let (query, neural_logits, prior_term, cues_t) =
+            self.compute_base_router_breakdown(sensory, memory, context, cues);
+        let base_logits = neural_logits + prior_term;
         (query, base_logits, cues_t)
     }
 
@@ -554,6 +666,7 @@ pub struct RimTrainConfig {
     pub lambda_route: f32,
     pub lambda_write: f32,
     pub lambda_balance: f32,
+    pub cue_dropout_prob: f32,
 }
 
 impl Default for RimTrainConfig {
@@ -567,6 +680,7 @@ impl Default for RimTrainConfig {
             lambda_route: 1.0,
             lambda_write: 1.0,
             lambda_balance: 0.35,
+            cue_dropout_prob: 0.25,
         }
     }
 }
@@ -1031,6 +1145,7 @@ fn unroll_rim_batch(
     steps: usize,
     dim: usize,
     cfg: &RimTrainConfig,
+    cue_dropout_seed: Option<u64>,
     device: &Device,
 ) -> (Tensor<1>, Tensor<1>, Tensor<1>, Vec<Tensor<2>>) {
     let b = batch.len();
@@ -1040,10 +1155,24 @@ fn unroll_rim_batch(
     let mut active_write_steps = 0.0f32;
     let mut probs_list: Vec<Tensor<2>> = Vec::with_capacity(steps);
     let mut mask_list: Vec<Tensor<2>> = Vec::with_capacity(steps);
+    let mut drop_rng = cue_dropout_seed.map(|s| s.max(1));
+    let drop_p = cfg.cue_dropout_prob.clamp(0.0, 1.0);
+    let neutral = neutral_rim_cue();
 
     for t in 0..steps {
-        let (sen_t, mem_t, ctx_t, sp_in, cues, tgt_route, tgt_write, write_mask, mask_cnt) =
+        let (sen_t, mem_t, ctx_t, sp_in, mut cues, tgt_route, tgt_write, write_mask, mask_cnt) =
             build_rim_step_inputs(batch, t, dim, device);
+
+        if let Some(ref mut rng) = drop_rng {
+            if drop_p > 0.0 {
+                for cue in &mut cues {
+                    let u = ((next_u64(rng) >> 11) as f64 / ((1u64 << 53) as f64)) as f32;
+                    if u < drop_p {
+                        *cue = neutral;
+                    }
+                }
+            }
+        }
 
         let out = bank.forward_step_batched(states, sen_t, mem_t, ctx_t, &sp_in, &cues);
         states = out.next_states;
@@ -1137,7 +1266,7 @@ pub fn evaluate_rim_specialists(
         let ep_refs: Vec<&RimTrainingEpisode> = chunk.iter().collect();
         let b = ep_refs.len();
         let (_, r_loss, w_loss, masks) =
-            unroll_rim_batch(&valid_bank, &ep_refs, min_len, d, cfg, &infer_device);
+            unroll_rim_batch(&valid_bank, &ep_refs, min_len, d, cfg, None, &infer_device);
         route_sum += r_loss
             .try_into_scalar::<f32>()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
@@ -1189,6 +1318,276 @@ pub fn evaluate_rim_specialists(
         (topk_matches as f32) / (total_steps.max(1) as f32),
         usage,
     ))
+}
+
+/// Counterfactual modality-swap & logit-attribution probe results for [`RimSpecialistBank`]
+/// (measuring surface cue channelization vs. dense semantic routing per `arXiv:2607.27530`).
+#[derive(Debug, Clone)]
+pub struct RimCounterfactualReport {
+    pub prior_strength: f32,
+    pub val_route_loss: f32,
+    pub val_write_loss: f32,
+    pub val_topk_match_rate: f32,
+    pub specialist_usage: [f32; NUM_SPECIALISTS],
+    pub mean_neural_logit_std: f32,
+    pub mean_prior_logit_std: f32,
+    pub prior_to_neural_ratio: f32,
+    pub cue_swap_samples: usize,
+    pub cue_swap_top1_flip_rate: f32,
+    pub cue_swap_top2_flip_rate: f32,
+    pub cue_swap_tv_dist: f32,
+    pub semantic_swap_pairs: usize,
+    pub semantic_swap_top1_change_rate: f32,
+    pub semantic_swap_tv_dist: f32,
+    pub semantic_only_top2_match_rate: f32,
+}
+
+fn tensor2_to_vec_f32(t: Tensor<2>) -> Result<Vec<f32>, WorkspaceError> {
+    t.try_into_data()
+        .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+        .try_to_vec::<f32>()
+        .map_err(|e| WorkspaceError::TensorRead(e.to_string()))
+}
+
+fn row_pop_std(row: &[f32]) -> f32 {
+    if row.is_empty() {
+        return 0.0;
+    }
+    let n = row.len() as f32;
+    let mean = row.iter().sum::<f32>() / n;
+    let var = row.iter().map(|&x| (x - mean) * (x - mean)).sum::<f32>() / n;
+    var.sqrt()
+}
+
+fn softmax_and_top1(row: &[f32]) -> ([f32; NUM_SPECIALISTS], usize) {
+    let mut max_v = f32::NEG_INFINITY;
+    for &x in row.iter().take(NUM_SPECIALISTS) {
+        if x > max_v {
+            max_v = x;
+        }
+    }
+    if !max_v.is_finite() {
+        max_v = 0.0;
+    }
+    let mut probs = [0.0f32; NUM_SPECIALISTS];
+    let mut sum = 0.0f32;
+    for (dst, &x) in probs.iter_mut().zip(row.iter().take(NUM_SPECIALISTS)) {
+        let e = (x - max_v).clamp(-60.0, 0.0).exp();
+        *dst = e;
+        sum += e;
+    }
+    let inv = if sum > 1e-12 { 1.0 / sum } else { 0.0 };
+    let mut top_idx = 0usize;
+    let mut top_p = f32::NEG_INFINITY;
+    for (idx, p) in probs.iter_mut().enumerate() {
+        *p *= inv;
+        if *p > top_p {
+            top_p = *p;
+            top_idx = idx;
+        }
+    }
+    (probs, top_idx)
+}
+
+fn tv_distance(a: &[f32; NUM_SPECIALISTS], b: &[f32; NUM_SPECIALISTS]) -> f32 {
+    let sum: f32 = a.iter().zip(b.iter()).map(|(&x, &y)| (x - y).abs()).sum();
+    0.5 * sum
+}
+
+/// Evaluates [`RimSpecialistBank`] with counterfactual cue-swap and neutral-cue semantic probes
+/// to quantify how strongly surface cues and `prior_strength` drive routing relative to dense
+/// `(sensory, memory, context)` representations.
+pub fn evaluate_rim_counterfactual(
+    bank: &RimSpecialistBank,
+    val_episodes: &[RimTrainingEpisode],
+    cfg: &RimTrainConfig,
+    prior_override: Option<f32>,
+    device: &Device,
+) -> Result<RimCounterfactualReport, WorkspaceError> {
+    let min_len = validate_rim_episodes(val_episodes, bank.dim())?;
+    let infer_device = device.clone().without_autodiff();
+    let mut eval_bank = bank.clone().valid().to_device(&infer_device);
+    if let Some(p) = prior_override {
+        eval_bank.set_prior_strength(p);
+    }
+    let prior_strength = eval_bank.prior_strength();
+    let d = eval_bank.dim();
+
+    let (val_route_loss, val_write_loss, val_topk_match_rate, specialist_usage) =
+        evaluate_rim_specialists(&eval_bank, val_episodes, cfg, device)?;
+
+    let neutral_cue = neutral_rim_cue();
+
+    let mut total_rows = 0usize;
+    let mut neural_std_sum = 0.0f32;
+    let mut prior_std_sum = 0.0f32;
+
+    let mut cue_swap_samples = 0usize;
+    let mut cue_swap_top1_flips = 0usize;
+    let mut cue_swap_top2_flips = 0usize;
+    let mut cue_swap_tv_sum = 0.0f32;
+
+    let mut semantic_only_top2_matches = 0usize;
+    let mut pure_text_neutral: Vec<([f32; NUM_SPECIALISTS], usize)> = Vec::new();
+    let mut pure_visual_neutral: Vec<([f32; NUM_SPECIALISTS], usize)> = Vec::new();
+
+    for chunk in val_episodes.chunks(cfg.batch_size.max(4)) {
+        let ep_refs: Vec<&RimTrainingEpisode> = chunk.iter().collect();
+        let b = ep_refs.len();
+        let neutral_cues = vec![neutral_cue; b];
+
+        for t in 0..min_len {
+            let (sen_t, mem_t, ctx_t, _, cues, _, _, _, _) =
+                build_rim_step_inputs(&ep_refs, t, d, &infer_device);
+
+            let (_, neural_t, prior_t, _) = eval_bank.compute_base_router_breakdown(
+                sen_t.clone(),
+                mem_t.clone(),
+                ctx_t.clone(),
+                &cues,
+            );
+            let neural_vec = tensor2_to_vec_f32(neural_t)?;
+            let prior_vec = tensor2_to_vec_f32(prior_t)?;
+
+            let mut swap_indices = Vec::new();
+            let mut swapped_cues = cues.clone();
+            for (bi, cue) in cues.iter().enumerate() {
+                if ((cue.has_text > 0.5) != (cue.has_visual > 0.5))
+                    && cue.is_multimodal < 0.5
+                    && cue.is_idle < 0.5
+                {
+                    let mut sw = *cue;
+                    std::mem::swap(&mut sw.has_text, &mut sw.has_visual);
+                    swapped_cues[bi] = sw;
+                    swap_indices.push(bi);
+                }
+            }
+
+            let swapped_vec = if swap_indices.is_empty() {
+                Vec::new()
+            } else {
+                let (_, sw_logits, _) = eval_bank.compute_base_router(
+                    sen_t.clone(),
+                    mem_t.clone(),
+                    ctx_t.clone(),
+                    &swapped_cues,
+                );
+                tensor2_to_vec_f32(sw_logits)?
+            };
+
+            let (_, neutral_logits, _) =
+                eval_bank.compute_base_router(sen_t, mem_t, ctx_t, &neutral_cues);
+            let neutral_vec = tensor2_to_vec_f32(neutral_logits)?;
+
+            for (bi, cue) in cues.iter().enumerate() {
+                let off = bi * NUM_SPECIALISTS;
+                let (Some(n_row), Some(p_row)) = (
+                    neural_vec.get(off..off + NUM_SPECIALISTS),
+                    prior_vec.get(off..off + NUM_SPECIALISTS),
+                ) else {
+                    continue;
+                };
+                neural_std_sum += row_pop_std(n_row);
+                prior_std_sum += row_pop_std(p_row);
+                total_rows += 1;
+
+                if let Some(neut_row) = neutral_vec.get(off..off + NUM_SPECIALISTS) {
+                    let pred_top2 = top2_set(neut_row);
+                    let tgt_top2 = top2_set(&ep_refs[bi].target_routing[t]);
+                    if pred_top2 == tgt_top2 {
+                        semantic_only_top2_matches += 1;
+                    }
+                    let (p_neut, top1_neut) = softmax_and_top1(neut_row);
+                    if cue.has_text > 0.5
+                        && cue.has_visual < 0.5
+                        && cue.is_idle < 0.5
+                        && cue.surprise_norm < 0.5
+                    {
+                        pure_text_neutral.push((p_neut, top1_neut));
+                    } else if cue.has_visual > 0.5
+                        && cue.has_text < 0.5
+                        && cue.is_idle < 0.5
+                        && cue.surprise_norm < 0.5
+                    {
+                        pure_visual_neutral.push((p_neut, top1_neut));
+                    }
+                }
+            }
+
+            for bi in swap_indices {
+                let off = bi * NUM_SPECIALISTS;
+                let (Some(n_row), Some(p_row), Some(sw_row)) = (
+                    neural_vec.get(off..off + NUM_SPECIALISTS),
+                    prior_vec.get(off..off + NUM_SPECIALISTS),
+                    swapped_vec.get(off..off + NUM_SPECIALISTS),
+                ) else {
+                    continue;
+                };
+                let orig_row = [
+                    n_row[0] + p_row[0],
+                    n_row[1] + p_row[1],
+                    n_row[2] + p_row[2],
+                    n_row[3] + p_row[3],
+                ];
+                let (p_orig, top1_orig) = softmax_and_top1(&orig_row);
+                let (p_swap, top1_swap) = softmax_and_top1(sw_row);
+                if top1_orig != top1_swap {
+                    cue_swap_top1_flips += 1;
+                }
+                if top2_set(&orig_row) != top2_set(sw_row) {
+                    cue_swap_top2_flips += 1;
+                }
+                cue_swap_tv_sum += tv_distance(&p_orig, &p_swap);
+                cue_swap_samples += 1;
+            }
+        }
+    }
+
+    let mean_neural_logit_std = neural_std_sum / (total_rows.max(1) as f32);
+    let mean_prior_logit_std = prior_std_sum / (total_rows.max(1) as f32);
+    let prior_to_neural_ratio = mean_prior_logit_std / mean_neural_logit_std.max(1e-6);
+
+    let cue_swap_top1_flip_rate =
+        (cue_swap_top1_flips as f32) / (cue_swap_samples.max(1) as f32);
+    let cue_swap_top2_flip_rate =
+        (cue_swap_top2_flips as f32) / (cue_swap_samples.max(1) as f32);
+    let cue_swap_tv_dist = cue_swap_tv_sum / (cue_swap_samples.max(1) as f32);
+
+    let semantic_swap_pairs = pure_text_neutral.len().min(pure_visual_neutral.len());
+    let mut sem_top1_changes = 0usize;
+    let mut sem_tv_sum = 0.0f32;
+    for i in 0..semantic_swap_pairs {
+        let (p_t, top1_t) = pure_text_neutral[i];
+        let (p_v, top1_v) = pure_visual_neutral[i];
+        if top1_t != top1_v {
+            sem_top1_changes += 1;
+        }
+        sem_tv_sum += tv_distance(&p_t, &p_v);
+    }
+    let semantic_swap_top1_change_rate =
+        (sem_top1_changes as f32) / (semantic_swap_pairs.max(1) as f32);
+    let semantic_swap_tv_dist = sem_tv_sum / (semantic_swap_pairs.max(1) as f32);
+    let semantic_only_top2_match_rate =
+        (semantic_only_top2_matches as f32) / (total_rows.max(1) as f32);
+
+    Ok(RimCounterfactualReport {
+        prior_strength,
+        val_route_loss,
+        val_write_loss,
+        val_topk_match_rate,
+        specialist_usage,
+        mean_neural_logit_std,
+        mean_prior_logit_std,
+        prior_to_neural_ratio,
+        cue_swap_samples,
+        cue_swap_top1_flip_rate,
+        cue_swap_top2_flip_rate,
+        cue_swap_tv_dist,
+        semantic_swap_pairs,
+        semantic_swap_top1_change_rate,
+        semantic_swap_tv_dist,
+        semantic_only_top2_match_rate,
+    })
 }
 
 /// Trains [`RimSpecialistBank`] with GPU/CPU autodiff on competitive routing, sparse writes,
@@ -1244,8 +1643,16 @@ pub fn train_rim_specialists(
         for batch_ids in perm.chunks(cfg.batch_size) {
             let batch_eps: Vec<&RimTrainingEpisode> =
                 batch_ids.iter().map(|&idx| &train_episodes[idx]).collect();
-            let (total_loss, _, _, _) =
-                unroll_rim_batch(&bank, &batch_eps, min_train_len, d, cfg, &train_device);
+            let drop_seed = next_u64(&mut rng);
+            let (total_loss, _, _, _) = unroll_rim_batch(
+                &bank,
+                &batch_eps,
+                min_train_len,
+                d,
+                cfg,
+                Some(drop_seed),
+                &train_device,
+            );
             let loss_val = total_loss
                 .clone()
                 .try_into_scalar::<f32>()
@@ -1520,5 +1927,96 @@ mod tests {
         for (a, b) in exp_w.iter().zip(got_w.iter()) {
             assert!((a - b).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn rim_counterfactual_probe_detects_prior_channelization() {
+        let device = Device::flex();
+        device.seed(31);
+        let dim = 32;
+        let mem = seed_english_lexicon(dim);
+        let val_eps = build_rim_training_episodes(&mem, None, 10, 12, 99);
+        let cfg = RimConfig::for_dim(dim);
+        let bank = RimSpecialistBank::new(&cfg, &device);
+        let train_cfg = RimTrainConfig::default();
+
+        let with_prior = evaluate_rim_counterfactual(&bank, &val_eps, &train_cfg, Some(1.25), &device)
+            .expect("counterfactual probe with prior=1.25 succeeds");
+        assert!(with_prior.cue_swap_samples > 0);
+        assert!(
+            with_prior.cue_swap_top1_flip_rate >= 0.90,
+            "expected cue-swap top1 flip >= 0.90 under strong prior, got {}",
+            with_prior.cue_swap_top1_flip_rate
+        );
+        assert!(
+            with_prior.prior_to_neural_ratio > 1.0,
+            "expected prior_to_neural_ratio > 1.0, got {}",
+            with_prior.prior_to_neural_ratio
+        );
+        assert!(with_prior.val_route_loss.is_finite());
+        assert!(with_prior.cue_swap_tv_dist.is_finite());
+
+        let no_prior = evaluate_rim_counterfactual(&bank, &val_eps, &train_cfg, Some(0.0), &device)
+            .expect("counterfactual probe with prior=0.0 succeeds");
+        assert_eq!(no_prior.mean_prior_logit_std, 0.0);
+        assert_eq!(no_prior.prior_to_neural_ratio, 0.0);
+        assert!((0.0..=1.0).contains(&no_prior.cue_swap_top1_flip_rate));
+        assert!((0.0..=1.0).contains(&no_prior.cue_swap_top2_flip_rate));
+        assert!((0.0..=1.0).contains(&no_prior.semantic_swap_top1_change_rate));
+        assert!((0.0..=1.0).contains(&no_prior.semantic_only_top2_match_rate));
+    }
+
+    #[test]
+    fn rim_training_with_cue_dropout_improves_semantic_routing() {
+        let device = Device::flex();
+        device.seed(47);
+        let dim = 32;
+        let mem = seed_english_lexicon(dim);
+        let vis_anchor = noema_core::deterministic_unit_vec(0xA11CE, dim);
+        let vis_samples: Vec<Vec<f32>> = (0..16)
+            .map(|i| {
+                let jitter = noema_core::deterministic_unit_vec(1000 + i as u64, dim);
+                blend_unit_vecs(&[(&vis_anchor, 0.85), (&jitter, 0.35)], dim)
+            })
+            .collect();
+        let train_eps = build_rim_training_episodes(&mem, Some(&vis_samples), 36, 12, 77);
+        let val_eps = build_rim_training_episodes(&mem, Some(&vis_samples), 12, 12, 99);
+
+        let cfg = RimConfig::for_dim(dim);
+        assert!((cfg.prior_strength - 0.25).abs() < 1e-6);
+        let train_device = device.clone().autodiff();
+        train_device.seed(47);
+        let bank = RimSpecialistBank::new(&cfg, &train_device);
+
+        let train_cfg = RimTrainConfig {
+            epochs: 16,
+            batch_size: 8,
+            max_lr: 4.5e-3,
+            min_lr: 8e-4,
+            cue_dropout_prob: 0.25,
+            ..RimTrainConfig::default()
+        };
+
+        let (trained, _) =
+            train_rim_specialists(bank, &train_eps, &val_eps, &train_cfg, &device, |_| {})
+                .expect("RIM cue-dropout training succeeds on flex CPU");
+
+        let report = evaluate_rim_counterfactual(&trained, &val_eps, &train_cfg, None, &device)
+            .expect("counterfactual evaluation succeeds");
+        assert!(
+            report.val_topk_match_rate >= 0.85,
+            "expected val_topk_match_rate >= 0.85, got {}",
+            report.val_topk_match_rate
+        );
+        assert!(
+            report.cue_swap_top2_flip_rate < 0.35,
+            "expected cue_swap_top2_flip_rate < 0.35, got {}",
+            report.cue_swap_top2_flip_rate
+        );
+        assert!(
+            report.semantic_only_top2_match_rate > 0.30,
+            "expected semantic_only_top2_match_rate > 0.30, got {}",
+            report.semantic_only_top2_match_rate
+        );
     }
 }

@@ -142,17 +142,19 @@ impl WorkspaceModel {
     }
 
     /// Advances a batch of multi-slot Global Workspaces by one epoch with optional action
-    /// conditioning (`None` or zero-vector yields exact zero action modulation):
+    /// conditioning and optional per-slot `keep_bias` modulation (`[B, K, 1]`):
     /// - `slots`: `[B, K, D]`
     /// - `sensory`: `[B, D]`
     /// - `memory`: `[B, D]`
     /// - `action_cond`: `Option<[B, ACTION_COND_DIM]>`
-    pub fn forward_step_batched_with_action(
+    /// - `slot_keep_bias_delta`: `Option<[B, K, 1]>`
+    pub fn forward_step_batched_with_action_and_slot_bias(
         &self,
         slots: Tensor<3>,
         sensory: Tensor<2>,
         memory: Tensor<2>,
         action_cond: Option<Tensor<2>>,
+        slot_keep_bias_delta: Option<Tensor<3>>,
     ) -> WorkspaceStepOutput {
         let [b, k, d] = slots.dims();
         let nb = self.num_branches.max(1);
@@ -168,6 +170,10 @@ impl WorkspaceModel {
             }
         }
         let keep_bias = Tensor::<3>::from_data(TensorData::new(bias_vals, [1, k, 1]), &device);
+        let effective_keep_bias = match slot_keep_bias_delta {
+            Some(delta) => keep_bias + delta,
+            None => keep_bias,
+        };
 
         let slot_ids = Tensor::<1, Int>::arange(0..(k as i64), &device).unsqueeze_dim::<2>(0);
         let slot_emb = self.slot_embed.forward(slot_ids).repeat_dim(0, b);
@@ -184,7 +190,7 @@ impl WorkspaceModel {
         let gate_logits = self.gate_proj.forward(joined_flat.clone()).reshape([b, k, d]);
         let cand_logits = self.cand_proj.forward(joined_flat).reshape([b, k, d]);
 
-        let gate = activation::sigmoid(gate_logits + keep_bias);
+        let gate = activation::sigmoid(gate_logits + effective_keep_bias);
         let candidate = activation::tanh(cand_logits);
         let keep_weight = gate.clone().mul_scalar(-1.0).add_scalar(1.0);
         let blended = (gate * slots + keep_weight * candidate).reshape([b * k, d]);
@@ -239,6 +245,22 @@ impl WorkspaceModel {
         }
     }
 
+    /// Advances a batch of multi-slot Global Workspaces by one epoch with optional action
+    /// conditioning (`None` or zero-vector yields exact zero action modulation):
+    /// - `slots`: `[B, K, D]`
+    /// - `sensory`: `[B, D]`
+    /// - `memory`: `[B, D]`
+    /// - `action_cond`: `Option<[B, ACTION_COND_DIM]>`
+    pub fn forward_step_batched_with_action(
+        &self,
+        slots: Tensor<3>,
+        sensory: Tensor<2>,
+        memory: Tensor<2>,
+        action_cond: Option<Tensor<2>>,
+    ) -> WorkspaceStepOutput {
+        self.forward_step_batched_with_action_and_slot_bias(slots, sensory, memory, action_cond, None)
+    }
+
     /// Action-free batched workspace step delegating cleanly to [`Self::forward_step_batched_with_action`].
     pub fn forward_step_batched(
         &self,
@@ -247,6 +269,31 @@ impl WorkspaceModel {
         memory: Tensor<2>,
     ) -> WorkspaceStepOutput {
         self.forward_step_batched_with_action(slots, sensory, memory, None)
+    }
+
+    /// Advances a single Global Workspace (`B = 1`) with optional slot `keep_bias` modulation,
+    /// returning `(next_slots, pred_next, context_state, epistemic_dispersion)`.
+    pub fn forward_step_full_with_dispersion_and_slot_bias(
+        &self,
+        slots: Tensor<2>,
+        sensory: Tensor<2>,
+        memory: Tensor<2>,
+        action_cond: Option<Tensor<2>>,
+        slot_keep_bias_delta: Option<Tensor<3>>,
+    ) -> (Tensor<2>, Tensor<2>, Tensor<2>, Tensor<1>) {
+        let out = self.forward_step_batched_with_action_and_slot_bias(
+            slots.unsqueeze_dim::<3>(0),
+            sensory,
+            memory,
+            action_cond,
+            slot_keep_bias_delta,
+        );
+        (
+            out.next_slots.squeeze_dim::<2>(0),
+            out.pred_next,
+            out.context_state,
+            out.epistemic_dispersion,
+        )
     }
 
     /// Advances a single Global Workspace (`B = 1`) returning
@@ -258,17 +305,12 @@ impl WorkspaceModel {
         memory: Tensor<2>,
         action_cond: Option<Tensor<2>>,
     ) -> (Tensor<2>, Tensor<2>, Tensor<2>, Tensor<1>) {
-        let out = self.forward_step_batched_with_action(
-            slots.unsqueeze_dim::<3>(0),
+        self.forward_step_full_with_dispersion_and_slot_bias(
+            slots,
             sensory,
             memory,
             action_cond,
-        );
-        (
-            out.next_slots.squeeze_dim::<2>(0),
-            out.pred_next,
-            out.context_state,
-            out.epistemic_dispersion,
+            None,
         )
     }
 

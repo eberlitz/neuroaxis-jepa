@@ -18,7 +18,7 @@ use crate::discourse::{
 use crate::frame_learner::SyntacticFrameLearner;
 use crate::generator::generate_conceptual_response;
 use crate::input_pipeline::process_perceptual_frame;
-use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel, l2_normalize_rows};
+use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel};
 use crate::neurogenesis::{DynamicRimPool, DynamicSpecialistSummary, NeurogenesisConfig};
 use crate::perceptual_adapter::PerceptualAdapterBank;
 use crate::plasticity::{NeuralPlasticityStats, SleepPlasticityConfig, SleepPlasticityEngine};
@@ -28,7 +28,10 @@ use crate::policy::{
 };
 use crate::qa::{MemoryQaResult, try_answer_memory_query};
 use crate::retention_gate::{SleepRetentionConfig, SleepRetentionGate, SleepRetentionReport};
-use crate::rim::{NUM_SPECIALISTS, RimConfig, RimCueFeatures, RimSpecialistBank};
+use crate::rim::{
+    NUM_SPECIALISTS, RIM_GATE_DIM, RimConfig, RimCueFeatures, RimSpecialistBank,
+    rim_routing_slot_bias_with_mat, rim_slot_gate_matrix,
+};
 use crate::specialists::{
     CausalTemporalSpecialist, SpatialVisualSpecialist, SurpriseDetectorSpecialist,
     SyntacticRelationalSpecialist,
@@ -56,6 +59,8 @@ pub struct CognitiveEngine {
     rim_pool: DynamicRimPool,
     rim_states: Tensor<2>,
     rim_activation_counts: [u64; NUM_SPECIALISTS],
+    rim_write_scale: f32,
+    rim_slot_gate_mat: Tensor<2>,
     policy: ActiveInferencePolicy,
     speech_decoder: Option<HostSpeechDecoderCache>,
     perceptual_adapters: PerceptualAdapterBank,
@@ -106,6 +111,11 @@ impl CognitiveEngine {
         let max_eps = 2048usize.max(memory.episode_count());
         let vram_index = VramMemoryIndex::new_from_memory(&memory, max_eps, infer_device.clone());
         let num_slots = config.num_slots;
+        let k_slots = num_slots.max(1);
+        let rim_slot_gate_mat = Tensor::<2>::from_data(
+            TensorData::new(rim_slot_gate_matrix(k_slots), [RIM_GATE_DIM, k_slots]),
+            &infer_device,
+        );
         let perceptual_adapters = PerceptualAdapterBank::new();
         let plasticity = SleepPlasticityEngine::new(config.dim, SleepPlasticityConfig::default());
         let retention_gate = SleepRetentionGate::new(SleepRetentionConfig::default());
@@ -115,6 +125,8 @@ impl CognitiveEngine {
             rim_pool,
             rim_states,
             rim_activation_counts: [0; NUM_SPECIALISTS],
+            rim_write_scale: 1.0,
+            rim_slot_gate_mat,
             policy,
             speech_decoder: None,
             perceptual_adapters,
@@ -421,6 +433,27 @@ impl CognitiveEngine {
     /// Persistent slow-slot conceptual context readout from the most recent epoch (`[dim]`).
     pub fn context_state(&self) -> &[f32] {
         &self.cached_context_state
+    }
+
+    /// Mean Global Workspace slot summary vector from the most recent epoch (`[dim]`).
+    pub fn workspace_summary(&self) -> &[f32] {
+        &self.cached_workspace_summary
+    }
+
+    /// Scales RIM `workspace_write` contribution into Global Workspace inputs (`0.0` = ablation).
+    pub fn with_rim_write_scale(mut self, scale: f32) -> Self {
+        self.rim_write_scale = scale.clamp(0.0, 2.0);
+        self
+    }
+
+    /// Updates the RIM `workspace_write` contribution scale (`0.0` = ablation).
+    pub fn set_rim_write_scale(&mut self, scale: f32) {
+        self.rim_write_scale = scale.clamp(0.0, 2.0);
+    }
+
+    /// Current RIM `workspace_write` contribution scale.
+    pub fn rim_write_scale(&self) -> f32 {
+        self.rim_write_scale
     }
 
     /// Number of sleep cycles rolled back by the retention safety gate.
@@ -1321,7 +1354,7 @@ impl CognitiveEngine {
             packed.slice([6..7, 0..dim]),
         ];
 
-        let (next_rim_states, workspace_write, sparse_weights) = self.rim_pool.forward_step_single(
+        let (next_rim_states, _workspace_write, sparse_weights) = self.rim_pool.forward_step_single(
             self.rim_states.clone(),
             sensory_t.clone(),
             memory_t.clone(),
@@ -1330,25 +1363,24 @@ impl CognitiveEngine {
             cues,
         );
 
-        let has_sensory_signal = !is_idle && l2_norm(&sensory_vec) > 1e-4;
-        let has_memory_signal = l2_norm(&memory_vec) > 1e-4;
-        let effective_sensory = if has_sensory_signal {
-            l2_normalize_rows(sensory_t * 0.80 + workspace_write.clone() * 0.20, dim)
+        let rim_scale = self.rim_write_scale.clamp(0.0, 2.0);
+        let slot_bias_delta = if rim_scale <= 1e-6 {
+            None
         } else {
-            sensory_t
-        };
-        let effective_memory = if has_memory_signal {
-            l2_normalize_rows(memory_t * 0.85 + workspace_write * 0.15, dim)
-        } else {
-            workspace_write * 0.15
+            Some(rim_routing_slot_bias_with_mat(
+                &sparse_weights,
+                &self.rim_slot_gate_mat,
+                rim_scale,
+            ))
         };
 
         let (next_slots, next_pred, next_context, epistemic_disp_t) =
-            self.model.forward_step_full_with_dispersion(
+            self.model.forward_step_full_with_dispersion_and_slot_bias(
                 self.slots.clone(),
-                effective_sensory,
-                effective_memory,
+                sensory_t,
+                memory_t,
                 None,
+                slot_bias_delta,
             );
 
         let top_active_strength = direct_active
@@ -4296,5 +4328,58 @@ mod tests {
         let cat_pos = summary.find("cat").unwrap();
         let bird_pos = summary.find("bird").unwrap();
         assert!(cat_pos < bird_pos, "expected agent 'cat' before patient 'bird', got: {summary}");
+    }
+
+    #[test]
+    fn rim_write_scale_zero_ablation_preserves_stability_and_changes_workspace() {
+        let device = Device::flex();
+        device.seed(103);
+        let config = WorkspaceConfig::default();
+        let model = WorkspaceModel::new(&config, &device);
+        let mem = seed_english_lexicon(config.dim);
+        let rim = RimSpecialistBank::new(&RimConfig::for_dim(config.dim), &device);
+        let policy = ActiveInferencePolicy::new(&PolicyConfig::for_dim(config.dim), &device);
+
+        let mut eng_active = CognitiveEngine::new(model.clone(), mem.clone(), config.clone(), device.clone())
+            .with_rim_bank(rim.clone())
+            .with_policy(policy.clone())
+            .with_rim_write_scale(1.0);
+        let mut eng_zero = CognitiveEngine::new(model, mem, config.clone(), device)
+            .with_rim_bank(rim)
+            .with_policy(policy)
+            .with_rim_write_scale(0.0);
+
+        let en = LanguageTag::en();
+        let vis = noema_core::deterministic_unit_vec(404, config.dim);
+        let inputs = vec![
+            SensoryInput::Utterance {
+                lang: en,
+                text: "the cat walked into the garden".to_string(),
+            },
+            SensoryInput::VisualPrototype {
+                embedding: vis,
+                label_hint: None,
+            },
+            SensoryInput::Idle,
+            SensoryInput::Idle,
+            SensoryInput::Idle,
+            SensoryInput::Idle,
+            SensoryInput::Idle,
+        ];
+
+        for inp in inputs {
+            let ta = eng_active.step(inp.clone()).expect("active engine step succeeds");
+            let tz = eng_zero.step(inp).expect("zero-rim engine step succeeds");
+            assert!(ta.workspace_energy.is_finite() && ta.workspace_energy < 10.0);
+            assert!(tz.workspace_energy.is_finite() && tz.workspace_energy < 10.0);
+            assert!(ta.prediction_surprise.is_finite());
+            assert!(tz.prediction_surprise.is_finite());
+        }
+
+        let cos = cosine_similarity(eng_active.workspace_summary(), eng_zero.workspace_summary());
+        assert!(
+            (1.0 - cos) > 1e-4,
+            "expected rim_write_scale=0.0 ablation to change workspace summary, got cos={cos:.6}"
+        );
     }
 }

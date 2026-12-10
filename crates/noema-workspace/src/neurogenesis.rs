@@ -385,7 +385,13 @@ impl DynamicRimPool {
                 .collect(),
             1,
         );
-        let all_logits = Tensor::cat(vec![base_logits, init_terms + learned_terms + dom_bonuses], 1);
+        let idle_penalty = 6.0 * cues.is_idle.clamp(0.0, 1.0);
+        let dyn_logits = if idle_penalty > 0.0 {
+            (init_terms + learned_terms + dom_bonuses).sub_scalar(idle_penalty)
+        } else {
+            init_terms + learned_terms + dom_bonuses
+        };
+        let all_logits = Tensor::cat(vec![base_logits, dyn_logits], 1);
         let (topk_mask, inv_mask, sparse_weights) =
             compute_topk_mask_and_weights(all_logits, self.base.top_k().clamp(1, m));
 
