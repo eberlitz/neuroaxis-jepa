@@ -524,13 +524,9 @@ pub fn classify_unknown_in_frame(
 
     let mut ranked = scores;
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let (best_cat, best_score) = ranked[0];
+    let (mut best_cat, best_score) = ranked[0];
     let second_score = ranked[1].1;
     let margin = best_score - second_score;
-
-    if best_score < 1.6 || margin < 0.25 {
-        return None;
-    }
 
     // Epistemic humility: `[MotionVerb] + <UNK> + [Determiner]` is a relational/prepositional slot
     // (e.g. "she walks glorb the sun"), not a Location noun; leave provisional unless emergent.
@@ -540,15 +536,53 @@ pub fn classify_unknown_in_frame(
         return None;
     }
 
+    let prev1_is_det = matches!(prev1.map(|(_, p, _)| p), Some(PartOfSpeech::Determiner));
+    let a1_is_det = a1.is_some_and(|anch| anch.pos == PartOfSpeech::Determiner);
+    let next1_is_unknown = (idx + 1 < tokens.len()) && is_unknown[idx + 1];
+    let det_noun_slot = (prev1_is_det || a1_is_det) && !next1_is_noun && !next1_is_unknown;
+    let has_strong_visual = visual_cat_scores.is_some_and(|vs| {
+        vs.iter().any(|(c, s)| {
+            matches!(
+                c,
+                SemanticCategory::Location | SemanticCategory::PhysicalObject
+            ) && *s > 0.25
+        })
+    });
+
+    if !has_strong_visual
+        && det_noun_slot
+        && crate::frame_learner::is_abstract_noun_surface(surface)
+        && best_score >= 1.2
+    {
+        best_cat = SemanticCategory::Abstract;
+    } else {
+        if best_score < 1.6 || margin < 0.25 {
+            return None;
+        }
+        if !has_strong_visual {
+            if !next1_is_noun
+                && !next1_is_unknown
+                && crate::frame_learner::is_abstract_noun_surface(surface)
+                && (best_cat == SemanticCategory::PhysicalObject
+                    || best_cat == SemanticCategory::Location
+                    || (best_cat == SemanticCategory::Property && det_noun_slot))
+            {
+                best_cat = SemanticCategory::Abstract;
+            } else if best_cat == SemanticCategory::Property && det_noun_slot {
+                best_cat = SemanticCategory::PhysicalObject;
+            }
+        }
+    }
+
     let pos = match best_cat {
         SemanticCategory::Location => {
-            if matches!(prev1.map(|(_, p, _)| p), Some(PartOfSpeech::Determiner)) || skipped_adj {
+            if prev1_is_det || skipped_adj {
                 PartOfSpeech::Noun
             } else {
                 PartOfSpeech::ProperNoun
             }
         }
-        SemanticCategory::PhysicalObject => PartOfSpeech::Noun,
+        SemanticCategory::PhysicalObject | SemanticCategory::Abstract => PartOfSpeech::Noun,
         SemanticCategory::Action => PartOfSpeech::Verb,
         SemanticCategory::Property => PartOfSpeech::Adjective,
         _ => PartOfSpeech::Unknown,

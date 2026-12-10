@@ -15,6 +15,75 @@ use serde::{Deserialize, Serialize};
 use crate::model::WorkspaceError;
 use crate::specialists::{InductionPrediction, ResolvedUtterance, SyntacticRelationalSpecialist};
 
+/// Returns `true` when `surface` is a high-signal English or Portuguese abstract noun
+/// (curated core stems or length-guarded abstract derivational morphology).
+pub fn is_abstract_noun_surface(surface: &str) -> bool {
+    let s = surface.trim().to_lowercase();
+    if s.chars().count() < 2 {
+        return false;
+    }
+
+    const EN_PT_ABSTRACT_STEMS: &[&str] = &[
+        // English abstract stems
+        "truth", "freedom", "liberty", "love", "fear", "peace", "war", "time", "hope", "faith",
+        "mind", "thought", "power", "life", "death", "justice", "knowledge", "energy", "music",
+        "science", "art", "value", "reason", "nature", "history", "theory", "policy", "politics",
+        "culture", "society", "economy", "memory", "logic", "ethics", "health", "wealth",
+        "strength", "wisdom", "courage", "honesty", "beauty", "danger", "safety", "silence",
+        "chaos", "order", "dream", "idea", "concept", "law", "fact", "proof", "risk", "emotion",
+        "feeling", "democracy", "philosophy", "destiny", "fate", "honor", "duty", "guilt",
+        "pride", "pain", "joy", "anger", "sadness", "happiness", "luck", "purpose", "meaning",
+        "rule", "method", "system", "process", "problem", "solution", "language", "space",
+        "matter", "motion", "change", "growth", "reality",
+        // Portuguese abstract stems (accented & unaccented forms)
+        "verdade", "liberdade", "amor", "medo", "paz", "guerra", "tempo", "esperança",
+        "esperanca", "fé", "fe", "mente", "pensamento", "poder", "vida", "morte", "justiça",
+        "justica", "conhecimento", "energia", "música", "musica", "ciência", "ciencia", "arte",
+        "valor", "razão", "razao", "natureza", "história", "historia", "teoria", "política",
+        "politica", "cultura", "sociedade", "economia", "memória", "memoria", "lógica", "logica",
+        "ética", "etica", "saúde", "saude", "força", "forca", "trabalho", "sabedoria", "coragem",
+        "beleza", "perigo", "silêncio", "silencio", "caos", "ordem", "sonho", "ideia", "conceito",
+        "lei", "fato", "prova", "risco", "emoção", "emocao", "sentimento", "democracia",
+        "filosofia", "destino", "honra", "dever", "culpa", "orgulho", "dor", "alegria", "raiva",
+        "tristeza", "felicidade", "sorte", "propósito", "proposito", "significado", "regra",
+        "método", "metodo", "sistema", "processo", "problema", "solução", "solucao", "linguagem",
+        "espaço", "espaco", "matéria", "materia", "movimento", "mudança", "mudanca", "crescimento",
+        "realidade",
+    ];
+    if EN_PT_ABSTRACT_STEMS.contains(&s.as_str()) {
+        return true;
+    }
+
+    const CONCRETE_IA_EXCLUDES: &[&str] = &[
+        "familia", "família", "padaria", "livraria", "farmacia", "farmácia", "cozinha", "igreja",
+        "escola", "pizzaria", "sorveteria", "cafeteria", "papelaria", "barbearia",
+    ];
+    if CONCRETE_IA_EXCLUDES.contains(&s.as_str()) {
+        return false;
+    }
+
+    let char_len = s.chars().count();
+    if char_len >= 6
+        && !s.contains('_')
+        && !s.ends_with("city")
+        && [
+            "tion", "sion", "ment", "ness", "ity", "ism", "ance", "ence", "dom", "ship", "hood",
+            "logy", "cracy", "graphy", "ics", "acy", "ção", "cao", "são", "sao", "dade", "ismo",
+            "ência", "encia", "ância", "ancia", "mento", "logia", "cracia", "grafia",
+        ]
+        .iter()
+        .any(|suf| s.ends_with(suf))
+    {
+        return true;
+    }
+
+    if char_len >= 7 && !s.contains('_') && (s.ends_with("fia") || s.ends_with("ica") || s.ends_with("ia")) {
+        return true;
+    }
+
+    false
+}
+
 /// The 4 inductive target categories learned by [`SyntacticFrameLearner`].
 pub const TARGET_CATEGORIES: [SemanticCategory; 4] = [
     SemanticCategory::Location,
@@ -745,6 +814,32 @@ impl SyntacticFrameLearner {
         let second_prob = indexed_probs.get(1).map(|&(_, p)| p).unwrap_or(0.0);
         let margin = best_prob - second_prob;
 
+        let has_strong_visual = visual_cat_scores.is_some_and(|vs| {
+            vs.iter().any(|(c, s)| {
+                matches!(
+                    c,
+                    SemanticCategory::Location | SemanticCategory::PhysicalObject
+                ) && *s > 0.25
+            })
+        });
+        let (a1_idx, _, _) =
+            resolve_structural_anchors(resolved_pos, resolved_cat, is_unknown, idx);
+        let prev_det_anchor = a1_idx
+            .map(|j| !is_unknown[j] && resolved_pos[j] == PartOfSpeech::Determiner)
+            .unwrap_or(false);
+        let prev_det = idx
+            .checked_sub(1)
+            .map(|j| !is_unknown[j] && resolved_pos[j] == PartOfSpeech::Determiner)
+            .unwrap_or(false);
+        let next_is_noun = (idx + 1 < tokens.len())
+            && !is_unknown[idx + 1]
+            && matches!(
+                resolved_pos[idx + 1],
+                PartOfSpeech::Noun | PartOfSpeech::ProperNoun
+            );
+        let next_is_unknown = (idx + 1 < tokens.len()) && is_unknown[idx + 1];
+        let det_noun_slot = (prev_det || prev_det_anchor) && !next_is_noun && !next_is_unknown;
+
         // Emergent category learned in sleep takes precedence when confident.
         if best_idx >= 4 {
             let ec_id = *self.emergent_classes.get(best_idx - 4)?;
@@ -774,16 +869,37 @@ impl SyntacticFrameLearner {
             return None;
         }
 
+        // High-signal abstract nouns inside a nominal `[Det (+ Adj)] + <UNK>` slot induce directly
+        // as `(Abstract, Noun)` even when concrete object/property frame logits nearly tie.
+        if !has_strong_visual && det_noun_slot && is_abstract_noun_surface(surface) {
+            return Some(InductionPrediction {
+                surface: surface.to_string(),
+                category: SemanticCategory::Abstract,
+                emergent_category: None,
+                pos: PartOfSpeech::Noun,
+                confidence: best_prob.clamp(0.75, 0.99),
+                scores,
+            });
+        }
+
         if best_prob < 0.42 || margin < 0.10 {
             return None;
         }
 
-        let best_cat = TARGET_CATEGORIES.get(best_idx).copied()?;
-
-        let prev_det = idx
-            .checked_sub(1)
-            .map(|j| !is_unknown[j] && resolved_pos[j] == PartOfSpeech::Determiner)
-            .unwrap_or(false);
+        let mut best_cat = TARGET_CATEGORIES.get(best_idx).copied()?;
+        if !has_strong_visual {
+            if !next_is_noun
+                && !next_is_unknown
+                && is_abstract_noun_surface(surface)
+                && (best_cat == SemanticCategory::PhysicalObject
+                    || best_cat == SemanticCategory::Location
+                    || (best_cat == SemanticCategory::Property && det_noun_slot))
+            {
+                best_cat = SemanticCategory::Abstract;
+            } else if best_cat == SemanticCategory::Property && det_noun_slot {
+                best_cat = SemanticCategory::PhysicalObject;
+            }
+        }
 
         let pos = match best_cat {
             SemanticCategory::Location => {
@@ -793,7 +909,7 @@ impl SyntacticFrameLearner {
                     PartOfSpeech::ProperNoun
                 }
             }
-            SemanticCategory::PhysicalObject => PartOfSpeech::Noun,
+            SemanticCategory::PhysicalObject | SemanticCategory::Abstract => PartOfSpeech::Noun,
             SemanticCategory::Action => PartOfSpeech::Verb,
             SemanticCategory::Property => PartOfSpeech::Adjective,
             _ => PartOfSpeech::Unknown,
@@ -996,5 +1112,120 @@ mod tests {
         assert_eq!(new_idx, 4);
         assert_eq!(learner.num_classes(), 5);
         assert_eq!(learner.model_for(&en).unwrap().bias.len(), 5);
+    }
+
+    #[test]
+    fn unseen_abstract_nouns_in_en_and_pt_induce_as_abstract_noun_preserving_concrete_frames() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let pt = LanguageTag::pt();
+
+        for (en_w, pt_w, pos) in [
+            ("the", "o", Some(PartOfSpeech::Determiner)),
+            ("the", "a", Some(PartOfSpeech::Determiner)),
+            ("a", "um", Some(PartOfSpeech::Determiner)),
+            ("a", "uma", Some(PartOfSpeech::Determiner)),
+            ("she", "ela", Some(PartOfSpeech::Pronoun)),
+            ("he", "ele", Some(PartOfSpeech::Pronoun)),
+            ("entered", "entrou", Some(PartOfSpeech::MotionVerb)),
+            ("walked", "caminhou", Some(PartOfSpeech::MotionVerb)),
+            ("saw", "viu", Some(PartOfSpeech::Verb)),
+            ("opened", "abriu", Some(PartOfSpeech::Verb)),
+            ("is", "é", Some(PartOfSpeech::Verb)),
+            ("was", "era", Some(PartOfSpeech::Verb)),
+            ("into", "na", Some(PartOfSpeech::SpatialPreposition)),
+            ("forest", "floresta", Some(PartOfSpeech::Noun)),
+            ("ocean", "oceano", Some(PartOfSpeech::Noun)),
+            ("beach", "praia", Some(PartOfSpeech::Noun)),
+            ("cup", "xícara", Some(PartOfSpeech::Noun)),
+            ("warm", "quente", Some(PartOfSpeech::Adjective)),
+        ] {
+            let cid: ConceptId = mem.resolve_lexeme_with_hint(&en, en_w, pos)[0].0;
+            mem.bind_lexeme_hebbian(pt_w, pt.clone(), cid, 0.95);
+        }
+
+        let en_sents: Vec<String> = [
+            "she walked toward the beach",
+            "he entered the forest",
+            "she walked into the warm forest",
+            "he saw a warm cup",
+            "the ocean was warm",
+            "she opened the fridge",
+            "he opened a cup",
+            "she saw the beach",
+            "the warm sun was over the ocean",
+            "they walked near the warm river",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let pt_sents: Vec<String> = [
+            "ela caminhou para a praia",
+            "ela entrou na floresta",
+            "ela entrou na floresta quente",
+            "ele viu uma xícara quente",
+            "o oceano era quente",
+            "ela abriu a geladeira",
+            "ele abriu uma xícara",
+            "ela viu a praia",
+            "o oceano estava quente",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        for (en_w, pt_w, pos) in [
+            ("fridge", "geladeira", Some(PartOfSpeech::Noun)),
+            ("toward", "para", Some(PartOfSpeech::SpatialPreposition)),
+            ("near", "perto", Some(PartOfSpeech::SpatialPreposition)),
+            ("river", "rio", Some(PartOfSpeech::Noun)),
+        ] {
+            let cid: ConceptId = mem.resolve_lexeme_with_hint(&en, en_w, pos)[0].0;
+            mem.bind_lexeme_hebbian(pt_w, pt.clone(), cid, 0.95);
+        }
+
+        let mut learner = SyntacticFrameLearner::new();
+        let en_rep = learner.train_from_corpus(&en, &mem, &en_sents, 16);
+        let pt_rep = learner.train_from_corpus(&pt, &mem, &pt_sents, 16);
+        assert!(en_rep.examples >= 12 && learner.is_ready(&en), "en_rep={en_rep:?}");
+        assert!(pt_rep.examples >= 12 && learner.is_ready(&pt), "pt_rep={pt_rep:?}");
+
+        let pred_abs = |l: &LanguageTag, text: &str, idx: usize| {
+            let res = SyntacticRelationalSpecialist::resolve_tokens_bidirectional(&mem, l, text);
+            learner
+                .predict_unknown(
+                    l,
+                    &res.tokens,
+                    &res.resolved_pos,
+                    &res.resolved_cat,
+                    &res.is_unknown,
+                    idx,
+                    None,
+                )
+                .unwrap_or_else(|| panic!("expected prediction for '{text}'"))
+        };
+
+        let p_truth = pred_abs(&en, "she saw the truth", 3);
+        assert_eq!(p_truth.category, SemanticCategory::Abstract);
+        assert_eq!(p_truth.pos, PartOfSpeech::Noun);
+
+        for (pt_sent, idx) in [
+            ("ela viu a liberdade", 3),
+            ("ele viu a energia", 3),
+            ("ela viu a democracia", 3),
+        ] {
+            let p = pred_abs(&pt, pt_sent, idx);
+            assert_eq!(p.category, SemanticCategory::Abstract, "failed on {pt_sent}");
+            assert_eq!(p.pos, PartOfSpeech::Noun, "POS failed on {pt_sent}");
+        }
+
+        // Pre-nominal concrete adjective & concrete nonce object remain intact.
+        let p_adj = pred_abs(&en, "she opened the radiant cup", 3);
+        assert_eq!(p_adj.category, SemanticCategory::Property);
+        assert_eq!(p_adj.pos, PartOfSpeech::Adjective);
+
+        let p_obj = pred_abs(&en, "he opened a glorb", 3);
+        assert_eq!(p_obj.category, SemanticCategory::PhysicalObject);
+        assert_eq!(p_obj.pos, PartOfSpeech::Noun);
     }
 }

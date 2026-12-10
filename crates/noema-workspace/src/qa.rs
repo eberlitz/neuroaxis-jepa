@@ -484,13 +484,23 @@ fn answer_define_concept(
     let modalities = memory.concept_modalities(cid);
 
     let chain_ids: Vec<ConceptId> = chain.iter().map(|(t, _)| *t).collect();
-    let neighbors: Vec<String> = memory
-        .top_neighbors(cid, lang, 6)
-        .into_iter()
-        .filter(|(nid, _, _)| *nid != cid && !chain_ids.contains(nid))
+    let raw_neighbors = memory.top_neighbors(cid, lang, 16);
+    let mut neighbors: Vec<String> = raw_neighbors
+        .iter()
+        .filter(|(nid, _, _)| {
+            *nid != cid && !chain_ids.contains(nid) && !memory.is_recall_stop_concept(*nid)
+        })
         .take(3)
-        .map(|(_, l, _)| clean_label(&l))
+        .map(|(_, l, _)| clean_label(l))
         .collect();
+    if neighbors.is_empty() {
+        neighbors = raw_neighbors
+            .into_iter()
+            .filter(|(nid, _, _)| *nid != cid && !chain_ids.contains(nid))
+            .take(3)
+            .map(|(_, l, _)| clean_label(&l))
+            .collect();
+    }
 
     let mut clauses: Vec<String> = Vec::new();
     if is_nameless && chain_labels.is_empty() && real_def.is_none() {

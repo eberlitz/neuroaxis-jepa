@@ -444,6 +444,8 @@ pub fn generate_conceptual_response(
     let mut subj: Option<(ConceptId, String)> = None;
     let mut verb: Option<(ConceptId, String)> = None;
     let mut fallback_verb: Option<(ConceptId, String)> = None;
+    let mut direct_obj: Option<(ConceptId, String)> = None;
+    let mut direct_obj_adj: Option<String> = None;
     let mut prep: Option<(ConceptId, String)> = None;
     let mut loc_or_obj: Option<(ConceptId, String)> = None;
     let mut adj: Option<(ConceptId, String)> = None;
@@ -497,19 +499,38 @@ pub fn generate_conceptual_response(
             _ if cat == SemanticCategory::LivingBeing => {
                 if subj.is_none() {
                     subj = Some((cid, label));
+                } else if direct_obj.is_none() {
+                    direct_obj = Some((cid, label));
+                    if prep.is_none() && direct_obj_adj.is_none() {
+                        if let Some((_, a)) = adj.take() {
+                            direct_obj_adj = Some(a);
+                        }
+                    }
                 } else {
                     extras.push(label);
                 }
             }
             _ if matches!(cat, SemanticCategory::Location | SemanticCategory::PhysicalObject) => {
-                if loc_or_obj.is_none() {
+                if cat == SemanticCategory::PhysicalObject
+                    && (verb.is_some() || fallback_verb.is_some())
+                    && prep.is_none()
+                    && direct_obj.is_none()
+                {
+                    direct_obj = Some((cid, label));
+                    if direct_obj_adj.is_none() {
+                        if let Some((_, a)) = adj.take() {
+                            direct_obj_adj = Some(a);
+                        }
+                    }
+                } else if loc_or_obj.is_none() {
                     loc_or_obj = Some((cid, label));
                 } else {
                     extras.push(label);
                 }
             }
             _ => {
-                if cat == SemanticCategory::Property && pos != PartOfSpeech::Adverb && adj.is_none() {
+                if cat == SemanticCategory::Property && pos != PartOfSpeech::Adverb && adj.is_none()
+                {
                     adj = Some((cid, label));
                 } else {
                     extras.push(label);
@@ -528,6 +549,13 @@ pub fn generate_conceptual_response(
             parts.push(s.clone());
         }
         parts.push(v.clone());
+        if let Some(obj_np) = compose_np(
+            direct_obj.as_ref().map(|(_, s)| s.as_str()),
+            direct_obj_adj.as_deref(),
+            lang,
+        ) {
+            parts.push(obj_np);
+        }
         if let Some((_, ref p)) = prep {
             parts.push(p.clone());
         }
@@ -549,6 +577,13 @@ pub fn generate_conceptual_response(
         adj.as_ref().map(|(_, s)| s.as_str()),
         lang,
     );
+    if head_np.is_none() {
+        head_np = compose_np(
+            direct_obj.as_ref().map(|(_, s)| s.as_str()),
+            direct_obj_adj.as_deref(),
+            lang,
+        );
+    }
     if head_np.is_none() {
         head_np = subj.map(|(_, s)| s);
     }
@@ -681,5 +716,38 @@ mod tests {
             ind_resp.contains("aprendi novo lugar 'valdris'") && ind_resp.contains("praia"),
             "unexpected PT induction response: {ind_resp}"
         );
+    }
+
+    #[test]
+    fn generator_preserves_agent_verb_patient_location_clause() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+
+        let add = |m: &mut noema_memory::AssociativeMemory, w: &str, cat, pos, seed: u64| {
+            let emb = noema_core::l2_normalize(&[if seed.is_multiple_of(2) { 1.0 } else { -1.0 }; 32]);
+            let cid = m.insert_concept(cat, pos, None, emb, None, 0).unwrap();
+            m.bind_lexeme_hebbian(w, LanguageTag::en(), cid, 0.94);
+            cid
+        };
+
+        let bird = add(&mut mem, "bird", SemanticCategory::LivingBeing, PartOfSpeech::Noun, 1);
+        let cat = add(&mut mem, "cat", SemanticCategory::LivingBeing, PartOfSpeech::Noun, 2);
+        let chase = add(&mut mem, "chase", SemanticCategory::Action, PartOfSpeech::Verb, 3);
+        let small = add(&mut mem, "small", SemanticCategory::Property, PartOfSpeech::Adjective, 4);
+        let in_prep = add(&mut mem, "in", SemanticCategory::SpatialRelation, PartOfSpeech::SpatialPreposition, 5);
+        let garden = add(&mut mem, "garden", SemanticCategory::Location, PartOfSpeech::Noun, 6);
+
+        assert!(bird.0 < cat.0);
+        let active = vec![
+            (cat, "cat".to_string(), 0.94),
+            (chase, "chase".to_string(), 0.94),
+            (small, "small".to_string(), 0.94),
+            (bird, "bird".to_string(), 0.94),
+            (in_prep, "in".to_string(), 0.55),
+            (garden, "garden".to_string(), 0.94),
+        ];
+
+        let out = generate_conceptual_response(&mem, &en, &active, &[], &[], 0.1);
+        assert_eq!(out, "cat chase small bird in garden.");
     }
 }

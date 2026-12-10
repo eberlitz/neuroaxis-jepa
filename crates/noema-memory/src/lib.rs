@@ -171,6 +171,192 @@ const GENERIC_CORPUS_RELATION_TARGETS: &[&str] = &[
     "caso", "vez", "dia", "forma", "tipo", "parte", "lugar", "algo", "alguem", "alguém", "pessoa",
 ];
 
+fn strip_pt_accents(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ã' => 'a',
+            'é' | 'ê' => 'e',
+            'í' => 'i',
+            'ó' | 'ô' | 'õ' => 'o',
+            'ú' | 'ü' => 'u',
+            'ç' => 'c',
+            other => other,
+        })
+        .collect()
+}
+
+fn curated_pt_abstract_en(ascii: &str) -> Option<&'static [&'static str]> {
+    match ascii {
+        "liberdade" => Some(&["freedom", "liberty"]),
+        "verdade" => Some(&["truth"]),
+        "amor" => Some(&["love"]),
+        "medo" => Some(&["fear"]),
+        "paz" => Some(&["peace"]),
+        "guerra" => Some(&["war"]),
+        "tempo" => Some(&["time"]),
+        "conhecimento" => Some(&["knowledge"]),
+        "justica" => Some(&["justice"]),
+        "esperanca" => Some(&["hope"]),
+        "fe" => Some(&["faith"]),
+        "poder" => Some(&["power"]),
+        "vida" => Some(&["life"]),
+        "morte" => Some(&["death"]),
+        "mente" => Some(&["mind"]),
+        "pensamento" => Some(&["thought"]),
+        "razao" => Some(&["reason"]),
+        "valor" => Some(&["value"]),
+        "saude" => Some(&["health"]),
+        "forca" => Some(&["strength", "force"]),
+        "trabalho" => Some(&["work"]),
+        "arte" => Some(&["art"]),
+        "natureza" => Some(&["nature"]),
+        "mundo" => Some(&["world"]),
+        "sabedoria" => Some(&["wisdom"]),
+        "coragem" => Some(&["courage"]),
+        "beleza" => Some(&["beauty"]),
+        "perigo" => Some(&["danger"]),
+        "silencio" => Some(&["silence"]),
+        "sonho" => Some(&["dream"]),
+        "lei" => Some(&["law"]),
+        "ciencia" => Some(&["science"]),
+        "musica" => Some(&["music"]),
+        "memoria" => Some(&["memory"]),
+        "historia" => Some(&["history"]),
+        "teoria" => Some(&["theory"]),
+        "energia" => Some(&["energy"]),
+        "filosofia" => Some(&["philosophy"]),
+        "economia" => Some(&["economy"]),
+        "politica" => Some(&["politics", "policy"]),
+        "cultura" => Some(&["culture"]),
+        "sociedade" => Some(&["society"]),
+        "democracia" => Some(&["democracy"]),
+        "felicidade" => Some(&["happiness"]),
+        "tristeza" => Some(&["sadness"]),
+        "raiva" => Some(&["anger"]),
+        "alegria" => Some(&["joy"]),
+        "dor" => Some(&["pain"]),
+        "culpa" => Some(&["guilt"]),
+        "orgulho" => Some(&["pride"]),
+        "honra" => Some(&["honor"]),
+        "dever" => Some(&["duty"]),
+        "destino" => Some(&["destiny", "fate"]),
+        "sorte" => Some(&["luck"]),
+        "caos" => Some(&["chaos"]),
+        "ordem" => Some(&["order"]),
+        "regra" => Some(&["rule"]),
+        "ideia" => Some(&["idea"]),
+        "conceito" => Some(&["concept"]),
+        "linguagem" => Some(&["language"]),
+        "espaco" => Some(&["space"]),
+        "materia" => Some(&["matter"]),
+        "movimento" => Some(&["motion", "movement"]),
+        "mudanca" => Some(&["change"]),
+        "crescimento" => Some(&["growth"]),
+        "sistema" => Some(&["system"]),
+        "estrutura" => Some(&["structure"]),
+        "funcao" => Some(&["function"]),
+        "processo" => Some(&["process"]),
+        "metodo" => Some(&["method"]),
+        "problema" => Some(&["problem"]),
+        "solucao" => Some(&["solution"]),
+        "fato" => Some(&["fact"]),
+        "prova" => Some(&["proof", "evidence"]),
+        "risco" => Some(&["risk"]),
+        "governo" => Some(&["government"]),
+        "estado" => Some(&["state"]),
+        "nacao" => Some(&["nation"]),
+        "proposito" => Some(&["purpose"]),
+        "significado" => Some(&["meaning"]),
+        "emocao" => Some(&["emotion"]),
+        "sentimento" => Some(&["feeling", "sentiment"]),
+        "psicologia" => Some(&["psychology"]),
+        _ => None,
+    }
+}
+
+/// Returns candidate English abstract surface equivalents for a Portuguese abstract noun surface
+/// via a compact curated core table plus systematic Romance suffix cognate transforms.
+/// Identical spellings (`en == pt`, e.g. English loanwords `"sun"` / `"rust"`) are excluded.
+pub fn bilingual_abstract_en_candidates(pt_surface: &str) -> Vec<String> {
+    let raw = pt_surface.trim().to_lowercase();
+    let ascii = strip_pt_accents(&raw);
+    if ascii.chars().count() < 2 {
+        return Vec::new();
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    if let Some(curated) = curated_pt_abstract_en(&ascii) {
+        for &c in curated {
+            out.push(c.to_string());
+        }
+    }
+
+    if ascii.len() >= 5 {
+        let mut push_stem = |cand: String| {
+            if cand != raw && cand != ascii && !out.contains(&cand) {
+                out.push(cand);
+            }
+        };
+        if let Some(stem) = ascii.strip_suffix("cao") {
+            push_stem(format!("{stem}tion"));
+        }
+        if let Some(stem) = ascii.strip_suffix("sao") {
+            push_stem(format!("{stem}sion"));
+        }
+        if let Some(stem) = ascii.strip_suffix("idade") {
+            push_stem(format!("{stem}ity"));
+        }
+        if let Some(stem) = ascii.strip_suffix("dade") {
+            push_stem(format!("{stem}ty"));
+        }
+        if let Some(stem) = ascii.strip_suffix("ismo") {
+            push_stem(format!("{stem}ism"));
+        }
+        if let Some(stem) = ascii.strip_suffix("encia") {
+            push_stem(format!("{stem}ence"));
+        }
+        if let Some(stem) = ascii.strip_suffix("ancia") {
+            push_stem(format!("{stem}ance"));
+        }
+        if let Some(stem) = ascii.strip_suffix("mento") {
+            push_stem(format!("{stem}ment"));
+        }
+        if let Some(stem) = ascii.strip_suffix("logia") {
+            push_stem(format!("{stem}logy"));
+        }
+        if let Some(stem) = ascii.strip_suffix("cracia") {
+            push_stem(format!("{stem}cracy"));
+        }
+        if let Some(stem) = ascii.strip_suffix("grafia") {
+            push_stem(format!("{stem}graphy"));
+        }
+        if ascii.len() >= 6 {
+            if let Some(stem) = ascii.strip_suffix("ia") {
+                let c = format!("{stem}y");
+                if let Some(rest) = c.strip_prefix('f') {
+                    push_stem(format!("ph{rest}"));
+                }
+                push_stem(c);
+            }
+        }
+        if let Some(stem) = ascii.strip_suffix("ica") {
+            let ic = format!("{stem}ic");
+            let ics = format!("{stem}ics");
+            if let Some(rest) = ic.strip_prefix('f') {
+                push_stem(format!("ph{rest}"));
+            }
+            if let Some(rest) = ics.strip_prefix('f') {
+                push_stem(format!("ph{rest}"));
+            }
+            push_stem(ic);
+            push_stem(ics);
+        }
+    }
+
+    out.retain(|c| c != &raw && c != &ascii);
+    out
+}
+
 /// Captured syntactic frame context around a concept occurrence, retained for
 /// offline replay when sleep materializes a new emergent category.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1761,6 +1947,102 @@ impl AssociativeMemory {
         self.recall_with_candidates(query, active, preferred_lang, top_k, &semantic_hits, None)
     }
 
+    /// Returns `true` when `cid` is a closed-class function word, copula/auxiliary verb, or
+    /// negation particle that should not crowd out substantive semantic recalls.
+    pub fn is_recall_stop_concept(&self, cid: ConceptId) -> bool {
+        let canon = self.canonical_id(cid);
+        let Some(node) = self.concepts.get(&canon) else {
+            return false;
+        };
+        if matches!(
+            node.canonical_pos,
+            PartOfSpeech::Determiner
+                | PartOfSpeech::Pronoun
+                | PartOfSpeech::Conjunction
+                | PartOfSpeech::Preposition
+                | PartOfSpeech::SpatialPreposition
+        ) {
+            return true;
+        }
+        let check_label = |raw: &str| -> bool {
+            let s = raw.trim().to_lowercase();
+            if matches!(
+                s.as_str(),
+                "is" | "was"
+                    | "are"
+                    | "were"
+                    | "be"
+                    | "been"
+                    | "being"
+                    | "am"
+                    | "do"
+                    | "does"
+                    | "did"
+                    | "not"
+                    | "no"
+                    | "yes"
+                    | "é"
+                    | "era"
+                    | "são"
+                    | "sao"
+                    | "ser"
+                    | "estar"
+                    | "foi"
+                    | "eram"
+                    | "não"
+                    | "nao"
+                    | "sim"
+            ) {
+                return true;
+            }
+            if matches!(
+                node.canonical_pos,
+                PartOfSpeech::Verb | PartOfSpeech::Adverb | PartOfSpeech::Unknown
+            ) && matches!(
+                s.as_str(),
+                "have"
+                    | "has"
+                    | "had"
+                    | "will"
+                    | "would"
+                    | "could"
+                    | "should"
+                    | "can"
+                    | "may"
+                    | "might"
+                    | "must"
+                    | "ter"
+                    | "tem"
+                    | "tinha"
+                    | "pode"
+            ) {
+                return true;
+            }
+            false
+        };
+        let en = self.label_for(canon, &LanguageTag::en());
+        if !en.starts_with('#') && check_label(&en) {
+            return true;
+        }
+        let pt = self.label_for(canon, &LanguageTag::pt());
+        !pt.starts_with('#') && check_label(&pt)
+    }
+
+    fn hub_damp_factor(&self, cid: ConceptId) -> f32 {
+        let canon = self.canonical_id(cid);
+        let deg = self
+            .concept_to_row
+            .get(&canon)
+            .and_then(|&row| self.synapses.get(row))
+            .map(Vec::len)
+            .unwrap_or(0);
+        if deg > 12 {
+            1.0 / (1.0 + ((deg as f32) / 12.0).ln())
+        } else {
+            1.0
+        }
+    }
+
     /// Same recall combination as [`Self::recall`], accepting GPU-accelerated semantic cosine
     /// candidates and an optional GPU-computed Modern Hopfield trace.
     pub fn recall_with_candidates(
@@ -1774,12 +2056,17 @@ impl AssociativeMemory {
     ) -> (Vec<f32>, Vec<(ConceptId, String, f32)>) {
         let mut scores: HashMap<ConceptId, f32> = HashMap::new();
 
-        // 1. Hebbian spreading activation from currently active concepts.
+        // 1. Hebbian spreading activation from currently active concepts (hub-damped, content-only).
         for &(cid, act) in active {
             if let Some(&row) = self.concept_to_row.get(&cid) {
                 if let Some(neighbors) = self.synapses.get(row) {
                     for &(neighbor_id, w) in neighbors {
-                        *scores.entry(neighbor_id).or_insert(0.0) += act * w * 1.4;
+                        let canon = self.canonical_id(neighbor_id);
+                        if self.is_recall_stop_concept(canon) {
+                            continue;
+                        }
+                        let damp = self.hub_damp_factor(canon);
+                        *scores.entry(canon).or_insert(0.0) += act * w * 1.4 * damp;
                     }
                 }
             }
@@ -1788,15 +2075,20 @@ impl AssociativeMemory {
         // 2. Semantic embedding cosine candidates from workspace query.
         for &(cid, sim) in semantic_hits {
             let cid = self.canonical_id(cid);
-            if sim > 0.15 && sim.is_finite() && self.concepts.contains_key(&cid) {
-                *scores.entry(cid).or_insert(0.0) += sim * 0.65;
+            if sim > 0.15
+                && sim.is_finite()
+                && self.concepts.contains_key(&cid)
+                && !self.is_recall_stop_concept(cid)
+            {
+                let damp = self.hub_damp_factor(cid);
+                *scores.entry(cid).or_insert(0.0) += sim * 0.65 * damp;
             }
         }
 
         // Exclude concepts explicitly present in the active direct input set so recalls highlight
         // genuinely associated concepts brought into consciousness.
         for &(cid, _) in active {
-            scores.remove(&cid);
+            scores.remove(&self.canonical_id(cid));
         }
 
         let mut ranked: Vec<(ConceptId, f32)> = scores
@@ -2130,6 +2422,7 @@ impl AssociativeMemory {
             }
         }
         self.reconcile_converged_senses_in_sleep(effective_epoch);
+        self.align_cross_lingual_abstract_concepts_in_sleep(effective_epoch);
         let materialized_categories = self.discover_emergent_categories(cfg, sleep_cycle);
         let unified_concepts = self.unify_concepts_in_sleep(cfg);
         let quarantine = self.sweep_quarantine_in_sleep(&cfg.quarantine, effective_epoch);
@@ -2192,6 +2485,105 @@ impl AssociativeMemory {
         }
         for (a, b) in pairs_to_merge {
             self.record_explicit_identity(a, b, epoch);
+        }
+    }
+
+    fn align_cross_lingual_abstract_concepts_in_sleep(&mut self, epoch: u64) {
+        let mut en_bound_cids: HashSet<ConceptId> = HashSet::new();
+        for ((lang, _), hits) in &self.lexicon {
+            if lang.as_str() == "en" {
+                for &(cid, _) in hits {
+                    en_bound_cids.insert(self.canonical_id(cid));
+                }
+            }
+        }
+
+        let en = LanguageTag::en();
+        let mut seen_pt: HashSet<ConceptId> = HashSet::new();
+        let mut pairs: Vec<(ConceptId, ConceptId)> = Vec::new();
+
+        for ((lang, pt_surface), hits) in &self.lexicon {
+            if lang.as_str() != "pt" {
+                continue;
+            }
+            let candidates = bilingual_abstract_en_candidates(pt_surface);
+            if candidates.is_empty() {
+                continue;
+            }
+            let ascii = strip_pt_accents(&pt_surface.trim().to_lowercase());
+            let is_curated = curated_pt_abstract_en(&ascii).is_some();
+
+            for &(raw_pt_cid, _) in hits {
+                let pt_cid = self.canonical_id(raw_pt_cid);
+                if en_bound_cids.contains(&pt_cid)
+                    || seen_pt.contains(&pt_cid)
+                    || self.is_grounded_lexicon_concept(pt_cid)
+                {
+                    continue;
+                }
+                let Some(pt_node) = self.concepts.get(&pt_cid) else {
+                    continue;
+                };
+                if matches!(
+                    pt_node.canonical_pos,
+                    PartOfSpeech::Verb
+                        | PartOfSpeech::MotionVerb
+                        | PartOfSpeech::Determiner
+                        | PartOfSpeech::Pronoun
+                        | PartOfSpeech::Conjunction
+                        | PartOfSpeech::Preposition
+                        | PartOfSpeech::SpatialPreposition
+                ) {
+                    continue;
+                }
+
+                let mut matched_en: Option<ConceptId> = None;
+                for en_cand in &candidates {
+                    let Some(en_hits) = self.lexicon.get(&(en.clone(), en_cand.clone())) else {
+                        continue;
+                    };
+                    for &(raw_en_cid, _) in en_hits {
+                        let en_cid = self.canonical_id(raw_en_cid);
+                        if en_cid == pt_cid || !self.is_grounded_lexicon_concept(en_cid) {
+                            continue;
+                        }
+                        let Some(en_node) = self.concepts.get(&en_cid) else {
+                            continue;
+                        };
+                        if matches!(
+                            en_node.canonical_pos,
+                            PartOfSpeech::Verb
+                                | PartOfSpeech::MotionVerb
+                                | PartOfSpeech::Determiner
+                                | PartOfSpeech::Pronoun
+                                | PartOfSpeech::Conjunction
+                                | PartOfSpeech::Preposition
+                                | PartOfSpeech::SpatialPreposition
+                        ) {
+                            continue;
+                        }
+                        let valid_cat = en_node.category == SemanticCategory::Abstract
+                            || (matches!(en_node.canonical_pos, PartOfSpeech::Noun)
+                                && (is_curated || pt_node.category == SemanticCategory::Abstract));
+                        if valid_cat {
+                            matched_en = Some(en_cid);
+                            break;
+                        }
+                    }
+                    if matched_en.is_some() {
+                        break;
+                    }
+                }
+
+                if let Some(en_cid) = matched_en {
+                    seen_pt.insert(pt_cid);
+                    pairs.push((en_cid, pt_cid));
+                }
+            }
+        }
+
+        for (en_cid, pt_cid) in pairs {
+            self.record_explicit_identity(en_cid, pt_cid, epoch);
         }
     }
 
@@ -2340,9 +2732,15 @@ impl AssociativeMemory {
 
             let a_named = !self.is_nameless(ca);
             let b_named = !self.is_nameless(cb);
+            let a_grounded = self.is_grounded_lexicon_concept(ca);
+            let b_grounded = self.is_grounded_lexicon_concept(cb);
             let (keep, absorbed) = if a_named && !b_named {
                 (ca, cb)
             } else if b_named && !a_named {
+                (cb, ca)
+            } else if a_grounded && !b_grounded {
+                (ca, cb)
+            } else if b_grounded && !a_grounded {
                 (cb, ca)
             } else if ca <= cb {
                 (ca, cb)
@@ -2850,6 +3248,7 @@ impl AssociativeMemory {
             SemanticCategory::PhysicalObject => &[("object", 0.65), ("thing", 0.65)],
             SemanticCategory::Action => &[("action", 0.65)],
             SemanticCategory::Property => &[("property", 0.65)],
+            SemanticCategory::Abstract => &[("concept", 0.65), ("idea", 0.65)],
             _ => &[],
         };
         for &(anchor_word, w) in anchor_words {
@@ -6426,5 +6825,231 @@ mod tests {
         }
         assert_eq!(mem.relations_for(cat).len(), 1);
         assert_eq!(mem.relations_for(claw).len(), 1);
+    }
+
+    #[test]
+    fn recall_suppresses_stop_words_and_damps_high_degree_story_hubs() {
+        let mut mem = AssociativeMemory::new(16);
+        let en = LanguageTag::en();
+
+        let query_seed = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(1, 16),
+                None,
+                0,
+            )
+            .unwrap();
+        let was_hub = mem
+            .insert_concept(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Verb,
+                None,
+                deterministic_unit_vec(2, 16),
+                None,
+                0,
+            )
+            .unwrap();
+        mem.bind_lexeme_hebbian("was", en.clone(), was_hub, 0.96);
+
+        let noisy_hub = mem
+            .insert_concept(
+                SemanticCategory::LivingBeing,
+                PartOfSpeech::ProperNoun,
+                None,
+                deterministic_unit_vec(3, 16),
+                None,
+                0,
+            )
+            .unwrap();
+        mem.bind_lexeme_hebbian("max_hub", en.clone(), noisy_hub, 0.94);
+
+        let semantic_nbr = mem
+            .insert_concept(
+                SemanticCategory::LivingBeing,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(4, 16),
+                None,
+                0,
+            )
+            .unwrap();
+        mem.bind_lexeme_hebbian("kitten", en.clone(), semantic_nbr, 0.94);
+
+        // Give `noisy_hub` degree ~180 while `semantic_nbr` is specific (degree <= 4).
+        for k in 0..180u64 {
+            let sp = mem
+                .insert_concept(
+                    SemanticCategory::PhysicalObject,
+                    PartOfSpeech::Noun,
+                    None,
+                    deterministic_unit_vec(100 + k, 16),
+                    None,
+                    0,
+                )
+                .unwrap();
+            mem.add_synapse(noisy_hub, sp, 0.5);
+        }
+
+        mem.add_synapse(query_seed, was_hub, 0.95);
+        mem.add_synapse(query_seed, noisy_hub, 0.90);
+        mem.add_synapse(query_seed, semantic_nbr, 0.65);
+
+        let (_, recalls) = mem.recall(
+            &deterministic_unit_vec(1, 16),
+            &[(query_seed, 1.0)],
+            &en,
+            5,
+        );
+        let labels: Vec<&str> = recalls.iter().map(|(_, l, _)| l.as_str()).collect();
+        assert!(!labels.contains(&"was"), "stop-word must be suppressed: {labels:?}");
+        assert_eq!(
+            labels.first().copied(),
+            Some("kitten"),
+            "specific neighbor must outrank high-degree hub: {labels:?}"
+        );
+    }
+
+    #[test]
+    fn sleep_cross_lingual_abstract_alignment_unifies_pt_to_en_without_merging_loanwords() {
+        let dim = 32;
+        let mut mem = AssociativeMemory::new(dim);
+        let en = LanguageTag::en();
+        let pt = LanguageTag::pt();
+
+        // Grounded EN WordNet concepts (created with smaller or even larger IDs than PT nodes).
+        let pt_liberdade = mem
+            .insert_concept(
+                SemanticCategory::Property,
+                PartOfSpeech::Adjective,
+                None,
+                deterministic_unit_vec(10, dim),
+                None,
+                1,
+            )
+            .unwrap();
+        let pt_energia = mem
+            .insert_concept(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(11, dim),
+                None,
+                1,
+            )
+            .unwrap();
+        let pt_musica = mem
+            .insert_concept(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(12, dim),
+                None,
+                1,
+            )
+            .unwrap();
+        let pt_sun_loan = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(13, dim),
+                None,
+                1,
+            )
+            .unwrap();
+        let pt_rust_loan = mem
+            .insert_concept(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(14, dim),
+                None,
+                1,
+            )
+            .unwrap();
+        mem.bind_lexeme_hebbian("liberdade", pt.clone(), pt_liberdade, 0.90);
+        mem.bind_lexeme_hebbian("energia", pt.clone(), pt_energia, 0.90);
+        mem.bind_lexeme_hebbian("música", pt.clone(), pt_musica, 0.90);
+        mem.bind_lexeme_hebbian("sun", pt.clone(), pt_sun_loan, 0.88);
+        mem.bind_lexeme_hebbian("rust", pt.clone(), pt_rust_loan, 0.88);
+
+        let en_freedom = mem
+            .insert_concept_with_synset(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Noun,
+                Some("the condition of being free".to_string()),
+                Some("wn:freedom".to_string()),
+                deterministic_unit_vec(20, dim),
+                None,
+                0,
+            )
+            .unwrap();
+        let en_energy = mem
+            .insert_concept_with_synset(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Noun,
+                Some("the capacity for doing work".to_string()),
+                Some("wn:energy".to_string()),
+                deterministic_unit_vec(21, dim),
+                None,
+                0,
+            )
+            .unwrap();
+        let en_music = mem
+            .insert_concept_with_synset(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("an artistic form of auditory communication".to_string()),
+                Some("wn:music".to_string()),
+                deterministic_unit_vec(22, dim),
+                None,
+                0,
+            )
+            .unwrap();
+        let en_sun = mem
+            .insert_concept_with_synset(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("the star at the center of our planetary system".to_string()),
+                Some("wn:sun".to_string()),
+                deterministic_unit_vec(23, dim),
+                None,
+                0,
+            )
+            .unwrap();
+        let en_rust = mem
+            .insert_concept_with_synset(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("iron oxide coating".to_string()),
+                Some("wn:rust".to_string()),
+                deterministic_unit_vec(24, dim),
+                None,
+                0,
+            )
+            .unwrap();
+        mem.bind_lexeme_hebbian("freedom", en.clone(), en_freedom, 0.95);
+        mem.bind_lexeme_hebbian("energy", en.clone(), en_energy, 0.95);
+        mem.bind_lexeme_hebbian("music", en.clone(), en_music, 0.95);
+        mem.bind_lexeme_hebbian("sun", en.clone(), en_sun, 0.95);
+        mem.bind_lexeme_hebbian("rust", en, en_rust, 0.95);
+
+        let rep = mem.consolidate_sleep_at_cycle_and_epoch(&SleepConfig::default(), &[], 1, 20);
+        assert_eq!(rep.unified_concepts.len(), 3, "unified: {:?}", rep.unified_concepts);
+
+        // Even when PT had lower raw ConceptId, grounded EN ConceptId must be kept!
+        assert_eq!(mem.canonical_id(pt_liberdade), en_freedom);
+        assert_eq!(mem.canonical_id(pt_energia), en_energy);
+        assert_eq!(mem.canonical_id(pt_musica), en_music);
+        assert_eq!(mem.label_for(en_freedom, &pt), "liberdade");
+        assert_eq!(mem.label_for(en_energy, &pt), "energia");
+        assert_eq!(mem.label_for(en_music, &pt), "música");
+
+        // Identical English loanwords/homographs MUST remain separate.
+        assert_ne!(mem.canonical_id(pt_sun_loan), en_sun);
+        assert_ne!(mem.canonical_id(pt_rust_loan), en_rust);
     }
 }

@@ -82,6 +82,7 @@ pub struct CognitiveEngine {
     discourse_memory: DiscourseMemory,
     preferred_lang: LanguageTag,
     corpus_study_mode: bool,
+    last_stimulus_source: Option<RelationSource>,
     epoch: u64,
     device: Device,
 }
@@ -140,6 +141,7 @@ impl CognitiveEngine {
             discourse_memory: DiscourseMemory::default(),
             preferred_lang: LanguageTag::en(),
             corpus_study_mode: false,
+            last_stimulus_source: None,
             epoch: 0,
             device: infer_device,
         }
@@ -312,11 +314,30 @@ impl CognitiveEngine {
         self.uncertain_encounters.clear();
         self.last_question_epoch.clear();
         self.discourse_memory.clear();
+        self.last_stimulus_source = None;
     }
 
     /// Clears rolling coreference state when starting a new unrelated document or thread.
     pub fn clear_discourse_memory(&mut self) {
         self.discourse_memory.clear();
+    }
+
+    /// Clears transient context completely when switching between unattended `Corpus` curriculum
+    /// study and interactive `HumanDirect` chat so neither stream bleeds working activations,
+    /// discourse antecedents, JEPA wake windows, or cached slow-slot vectors into the other.
+    pub fn isolate_context_boundary(&mut self) {
+        self.working_activations.clear();
+        self.discourse_memory.clear();
+        self.plasticity.flush_document_boundary();
+        self.cached_workspace_summary.fill(0.0);
+        self.cached_context_state.fill(0.0);
+        self.cached_prev_pred.fill(0.0);
+        self.cached_prev_sensory.fill(0.0);
+        self.cached_slots_flat.fill(0.0);
+        self.slots = Tensor::<2>::zeros(
+            [self.config.num_slots.max(1), self.config.dim],
+            &self.device,
+        );
     }
 
     /// Resets document-scoped transient state (coreference antecedents, open JEPA trajectory
@@ -450,6 +471,17 @@ impl CognitiveEngine {
         input: SensoryInput,
         source: RelationSource,
     ) -> Result<EpochTelemetry, WorkspaceError> {
+        if !matches!(input, SensoryInput::Idle) {
+            if let Some(prev_src) = self.last_stimulus_source {
+                if prev_src != source
+                    && (prev_src == RelationSource::Corpus || source == RelationSource::Corpus)
+                {
+                    self.isolate_context_boundary();
+                }
+            }
+            self.last_stimulus_source = Some(source);
+        }
+
         self.epoch = self.epoch.saturating_add(1);
         let dim = self.config.dim;
 
@@ -893,7 +925,12 @@ impl CognitiveEngine {
                 .train_emergent_class_with_contrast(ec_id, &pos_frames, &neg_frames, 8);
         }
 
-        // Boost short-term working activations with directly observed concepts.
+        // Boost short-term working activations with directly observed concepts while preserving
+        // utterance order as tie-breaker so agent -> verb -> patient roles stay coherent.
+        let mut direct_order: HashMap<ConceptId, usize> = HashMap::new();
+        for (idx, &(cid, _)) in direct_active.iter().enumerate() {
+            direct_order.entry(cid).or_insert(idx);
+        }
         for &(cid, w) in &direct_active {
             let entry = self.working_activations.entry(cid).or_insert(0.0);
             *entry = (*entry + w).clamp(0.0, 1.0);
@@ -904,7 +941,22 @@ impl CognitiveEngine {
             .iter()
             .map(|(&cid, &w)| (cid, w))
             .collect();
-        working_list.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let rank_key = |cid: ConceptId, w: f32| -> (i32, usize) {
+            if let Some(&ord) = direct_order.get(&cid) {
+                if w >= 0.85 {
+                    return (1000, ord);
+                }
+            }
+            ((w * 1000.0).round() as i32, usize::MAX)
+        };
+        working_list.sort_by(|a, b| {
+            let (ba, oa) = rank_key(a.0, a.1);
+            let (bb, ob) = rank_key(b.0, b.1);
+            bb.cmp(&ba)
+                .then_with(|| oa.cmp(&ob))
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
 
         // Build sensory vector z_t in conceptual space.
         let sensory_vec = if is_idle {
@@ -4086,5 +4138,163 @@ mod tests {
             qa_summary.contains("outros sentidos:"),
             "expected multi-sense hint in Q&A response, got: {qa_summary}"
         );
+    }
+
+    #[test]
+    fn corpus_to_human_direct_isolates_chat_context_while_multi_turn_chat_persists() {
+        let device = Device::flex();
+        device.seed(71);
+        let config = WorkspaceConfig::default();
+        let model = WorkspaceModel::new(&config, &device);
+        let mut mem = seed_english_lexicon(config.dim);
+        let en = LanguageTag::en();
+
+        let corpus_tok = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                None,
+                noema_core::l2_normalize(&vec![1.0; config.dim]),
+                None,
+                0,
+            )
+            .unwrap();
+        mem.bind_lexeme_hebbian("lantern_bg", en.clone(), corpus_tok, 0.94);
+
+        let mut engine = CognitiveEngine::new(model, mem, config, device);
+
+        // 1. Background corpus study step populates working memory, JEPA wake trace & discourse memory.
+        engine
+            .step_with_source(
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "rover_bg has lantern_bg".to_string(),
+                },
+                RelationSource::Corpus,
+            )
+            .unwrap();
+        assert!(engine.working_activations.contains_key(&corpus_tok));
+        assert!(engine.plasticity.wake_trajectory_len() >= 1);
+
+        // 2. Switching to interactive HumanDirect chat isolates stale corpus working activations & JEPA state.
+        let chat_tel_1 = engine
+            .step_with_source(
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "she walked toward beach".to_string(),
+                },
+                RelationSource::HumanDirect,
+            )
+            .unwrap();
+        assert!(
+            !chat_tel_1
+                .active_concepts
+                .iter()
+                .any(|&(c, _, _)| c == corpus_tok),
+            "background corpus concepts must not bleed into live HumanDirect chat: {:?}",
+            chat_tel_1.active_concepts
+        );
+
+        let beach_id = engine
+            .memory()
+            .resolve_lexeme(&en, "beach")
+            .first()
+            .map(|&(c, _)| c)
+            .unwrap();
+
+        // 3. Second consecutive HumanDirect chat turn keeps conversational continuity (`beach` stays active).
+        engine
+            .step_with_source(
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "ocean warm".to_string(),
+                },
+                RelationSource::HumanDirect,
+            )
+            .unwrap();
+        assert!(
+            engine.working_activations.contains_key(&beach_id),
+            "consecutive HumanDirect chat turns should retain conversational context"
+        );
+
+        // 4. Returning to Corpus isolates chat activations so chat doesn't bleed back into study.
+        engine
+            .step_with_source(
+                SensoryInput::Utterance {
+                    lang: en,
+                    text: "forest river".to_string(),
+                },
+                RelationSource::Corpus,
+            )
+            .unwrap();
+        assert!(
+            !engine.working_activations.contains_key(&beach_id),
+            "switching back from HumanDirect to Corpus must isolate prior chat context"
+        );
+    }
+
+    #[test]
+    fn engine_preserves_agent_verb_patient_order_when_patient_has_lower_concept_id() {
+        let device = Device::flex();
+        device.seed(73);
+        let config = WorkspaceConfig::default();
+        let model = WorkspaceModel::new(&config, &device);
+        let mut mem = seed_english_lexicon(config.dim);
+        let en = LanguageTag::en();
+
+        let make_emb = |offset: usize| -> Vec<f32> {
+            let mut v = vec![0.0f32; config.dim];
+            v[offset % config.dim] = 1.0;
+            v[(offset + 1) % config.dim] = 0.5;
+            noema_core::l2_normalize(&v)
+        };
+        let bird = mem
+            .insert_concept(SemanticCategory::LivingBeing, PartOfSpeech::Noun, None, make_emb(10), None, 0)
+            .unwrap();
+        let cat = mem
+            .insert_concept(SemanticCategory::LivingBeing, PartOfSpeech::Noun, None, make_emb(20), None, 0)
+            .unwrap();
+        let chase = mem
+            .insert_concept(SemanticCategory::Action, PartOfSpeech::Verb, None, make_emb(30), None, 0)
+            .unwrap();
+        let small = mem
+            .insert_concept(SemanticCategory::Property, PartOfSpeech::Adjective, None, make_emb(40), None, 0)
+            .unwrap();
+        let garden = mem
+            .insert_concept(SemanticCategory::Location, PartOfSpeech::Noun, None, make_emb(50), None, 0)
+            .unwrap();
+        for (w, cid) in [
+            ("bird", bird),
+            ("cat", cat),
+            ("chase", chase),
+            ("small", small),
+            ("garden", garden),
+        ] {
+            mem.bind_lexeme_hebbian(w, en.clone(), cid, 0.94);
+        }
+        assert!(bird.0 < cat.0);
+
+        let mut engine = CognitiveEngine::new(model, mem, config, device);
+        let tel = engine
+            .step(SensoryInput::Utterance {
+                lang: en,
+                text: "the cat chase a small bird in the garden".to_string(),
+            })
+            .unwrap();
+        let summary = tel
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                CognitiveAction::EmitConceptualResponse { summary, .. } => Some(summary.as_str()),
+                _ => None,
+            })
+            .expect("expected EmitConceptualResponse");
+        assert!(
+            summary.contains("cat") && summary.contains("bird") && summary.contains("garden"),
+            "expected agent, verb, patient, and location preserved, got: {summary}"
+        );
+        let cat_pos = summary.find("cat").unwrap();
+        let bird_pos = summary.find("bird").unwrap();
+        assert!(cat_pos < bird_pos, "expected agent 'cat' before patient 'bird', got: {summary}");
     }
 }
