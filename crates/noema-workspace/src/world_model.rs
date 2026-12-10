@@ -41,7 +41,7 @@ pub struct WorldEpisode {
 
 /// Hyperparameters for [`train_jepa_bptt`].
 #[derive(Debug, Clone)]
-pub struct VicRegJepaConfig {
+pub struct JepaTrainConfig {
     pub epochs: usize,
     pub batch_size: usize,
     pub chunk_len: usize,
@@ -62,7 +62,7 @@ pub struct VicRegJepaConfig {
     pub lambda_progress: f32,
 }
 
-impl Default for VicRegJepaConfig {
+impl Default for JepaTrainConfig {
     fn default() -> Self {
         Self {
             epochs: 18,
@@ -90,9 +90,7 @@ impl Default for VicRegJepaConfig {
 /// Anti-collapse & multi-branch health diagnostics computed on pre-normalization latent
 /// representations, future branches, and workspace slots.
 #[derive(Debug, Clone, Default)]
-pub struct VicRegDiagnostics {
-    pub var_loss: f32,
-    pub cov_loss: f32,
+pub struct JepaDiagnostics {
     pub slot_div_loss: f32,
     pub min_dim_std: f32,
     pub mean_dim_std: f32,
@@ -117,7 +115,7 @@ pub struct WorldModelEpochReport {
     pub train_ctx_loss: f32,
     pub val_pred_loss: f32,
     pub val_ctx_loss: f32,
-    pub vicreg: VicRegDiagnostics,
+    pub diag: JepaDiagnostics,
     pub learning_rate: f64,
     pub elapsed_secs: f64,
 }
@@ -606,7 +604,7 @@ pub(crate) fn unroll_bptt_chunk(
     chunk_start: usize,
     chunk_end: usize,
     dim: usize,
-    cfg: &VicRegJepaConfig,
+    cfg: &JepaTrainConfig,
     device: &Device,
 ) -> (
     Tensor<1>,
@@ -649,7 +647,7 @@ fn unroll_bptt_chunk_with_inv(
     chunk_start: usize,
     chunk_end: usize,
     dim: usize,
-    cfg: &VicRegJepaConfig,
+    cfg: &JepaTrainConfig,
     step_seed: u64,
     device: &Device,
 ) -> BpttChunkOutputs {
@@ -946,14 +944,14 @@ fn unroll_bptt_chunk_with_inv(
 }
 
 /// Evaluates a trained [`WorkspaceModel`] on held-out episodes without autodiff, returning
-/// `(val_pred_loss, val_ctx_loss, VicRegDiagnostics)`.
+/// `(val_pred_loss, val_ctx_loss, JepaDiagnostics)`.
 pub fn evaluate_world_model(
     model: &WorkspaceModel,
     ws_cfg: &WorkspaceConfig,
     val_episodes: &[WorldEpisode],
-    cfg: &VicRegJepaConfig,
+    cfg: &JepaTrainConfig,
     device: &Device,
-) -> Result<(f32, f32, VicRegDiagnostics), WorkspaceError> {
+) -> Result<(f32, f32, JepaDiagnostics), WorkspaceError> {
     let min_len = validate_episodes(val_episodes, ws_cfg.dim)?;
     let infer_device = device.clone().without_autodiff();
     let valid_model = model.clone().valid().to_device(&infer_device);
@@ -1104,15 +1102,6 @@ pub fn evaluate_world_model(
         min_dim_std = 0.0;
     }
     let mean_dim_std = sum_dim_std / (std_vals.len().max(1) as f32);
-    let var_loss = if std_vals.is_empty() {
-        0.0
-    } else {
-        std_vals
-            .iter()
-            .map(|&s| (1.0 - s).max(0.0))
-            .sum::<f32>()
-            / (std_vals.len() as f32)
-    };
 
     let off_diag_cov_rms = if m >= 2 && d >= 2 {
         let cov = centered
@@ -1148,9 +1137,7 @@ pub fn evaluate_world_model(
         0.0
     };
 
-    let diag = VicRegDiagnostics {
-        var_loss,
-        cov_loss: off_diag_cov_rms * off_diag_cov_rms * (d.saturating_sub(1) as f32),
+    let diag = JepaDiagnostics {
         slot_div_loss: sdiv_t
             .try_into_scalar::<f32>()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?,
@@ -1174,14 +1161,14 @@ pub fn evaluate_world_model(
 }
 
 /// Trains [`WorkspaceModel`] self-supervised using Truncated BPTT across chunked continuous
-/// episodes paired with pre-normalization SIGReg/VICReg anti-collapse regularization,
+/// episodes paired with pre-normalization Sub-JEPA `SIGReg` anti-collapse regularization,
 /// $K=4$ Branch Energy Score prediction, open-loop rollouts, and a training-only inverse-dynamics head.
 pub fn train_jepa_bptt(
     model: WorkspaceModel,
     ws_cfg: &WorkspaceConfig,
     train_episodes: &[WorldEpisode],
     val_episodes: &[WorldEpisode],
-    cfg: &VicRegJepaConfig,
+    cfg: &JepaTrainConfig,
     device: &Device,
     mut on_epoch: impl FnMut(&WorldModelEpochReport),
 ) -> Result<(WorkspaceModel, Vec<WorldModelEpochReport>), WorkspaceError> {
@@ -1296,11 +1283,11 @@ pub fn train_jepa_bptt(
             }
         }
 
-        let (val_pred_loss, val_ctx_loss, mut vicreg) =
+        let (val_pred_loss, val_ctx_loss, mut diag) =
             evaluate_world_model(&bundle.workspace, ws_cfg, val_episodes, cfg, device)?;
 
         let denom = chunk_updates.max(1) as f32;
-        vicreg.inv_dyn_loss = inv_sum / denom;
+        diag.inv_dyn_loss = inv_sum / denom;
         let report = WorldModelEpochReport {
             epoch: epoch + 1,
             train_loss: loss_sum / denom,
@@ -1308,7 +1295,7 @@ pub fn train_jepa_bptt(
             train_ctx_loss: ctx_sum / denom,
             val_pred_loss,
             val_ctx_loss,
-            vicreg,
+            diag,
             learning_rate: lr,
             elapsed_secs: start.elapsed().as_secs_f64(),
         };
@@ -1648,7 +1635,7 @@ mod tests {
     }
 
     #[test]
-    fn vicreg_jepa_bptt_decreases_val_loss_without_collapse() {
+    fn sigreg_jepa_bptt_decreases_val_loss_without_collapse() {
         let device = Device::flex();
         device.seed(42);
         let ws_cfg = WorkspaceConfig {
@@ -1679,13 +1666,13 @@ mod tests {
             202,
         );
 
-        let train_cfg = VicRegJepaConfig {
+        let train_cfg = JepaTrainConfig {
             epochs: 20,
             batch_size: 8,
             chunk_len: 8,
             max_lr: 8e-3,
             min_lr: 1e-3,
-            ..VicRegJepaConfig::default()
+            ..JepaTrainConfig::default()
         };
         let raw = WorkspaceModel::new(&ws_cfg, &device);
         let (init_val_pred, init_val_ctx, _) =
@@ -1710,20 +1697,20 @@ mod tests {
             last.val_pred_loss
         );
         assert!(
-            last.vicreg.mean_dim_std > 0.40
-                && last.vicreg.min_dim_std > 0.08
-                && last.vicreg.sigreg_loss < 0.05,
+            last.diag.mean_dim_std > 0.40
+                && last.diag.min_dim_std > 0.08
+                && last.diag.sigreg_loss < 0.05,
             "representation collapse detected under pure Sub-JEPA SIGReg: min_dim_std={}, mean_dim_std={}, sigreg_loss={}, val_pred_loss={}, val_ctx_loss={}",
-            last.vicreg.min_dim_std,
-            last.vicreg.mean_dim_std,
-            last.vicreg.sigreg_loss,
+            last.diag.min_dim_std,
+            last.diag.mean_dim_std,
+            last.diag.sigreg_loss,
             last.val_pred_loss,
             last.val_ctx_loss
         );
         assert!(
-            last.vicreg.mean_inter_slot_cos < 0.70,
+            last.diag.mean_inter_slot_cos < 0.70,
             "slot collapse detected: mean_inter_slot_cos={}",
-            last.vicreg.mean_inter_slot_cos
+            last.diag.mean_inter_slot_cos
         );
     }
 
@@ -1759,13 +1746,13 @@ mod tests {
             404,
         );
 
-        let train_cfg = VicRegJepaConfig {
+        let train_cfg = JepaTrainConfig {
             epochs: 22,
             batch_size: 8,
             chunk_len: 8,
             max_lr: 8e-3,
             min_lr: 1e-3,
-            ..VicRegJepaConfig::default()
+            ..JepaTrainConfig::default()
         };
         let raw = WorkspaceModel::new(&ws_cfg, &device);
         let (trained, _reports) =
@@ -2002,7 +1989,7 @@ mod tests {
         }
         let val_eps = train_eps[..4].to_vec();
 
-        let train_cfg = VicRegJepaConfig {
+        let train_cfg = JepaTrainConfig {
             epochs: 16,
             batch_size: 6,
             chunk_len: 10,
@@ -2010,15 +1997,15 @@ mod tests {
             min_lr: 1e-3,
             lambda_inv_dyn: 0.8,
             lambda_open_loop: 0.0,
-            ..VicRegJepaConfig::default()
+            ..JepaTrainConfig::default()
         };
         let raw = WorkspaceModel::new(&ws_cfg, &device);
         let (trained, reports) =
             train_jepa_bptt(raw, &ws_cfg, &train_eps, &val_eps, &train_cfg, &device, |_| {})
                 .expect("action-conditioned BPTT succeeds");
 
-        let first_inv = reports.first().unwrap().vicreg.inv_dyn_loss;
-        let last_inv = reports.last().unwrap().vicreg.inv_dyn_loss;
+        let first_inv = reports.first().unwrap().diag.inv_dyn_loss;
+        let last_inv = reports.last().unwrap().diag.inv_dyn_loss;
         assert!(
             last_inv < first_inv * 0.65,
             "expected inverse dynamics loss to decrease substantially: first={first_inv}, last={last_inv}"
@@ -2104,13 +2091,13 @@ mod tests {
             602,
         );
 
-        let train_cfg = VicRegJepaConfig {
+        let train_cfg = JepaTrainConfig {
             epochs: 18,
             batch_size: 8,
             chunk_len: 8,
             max_lr: 8e-3,
             min_lr: 1e-3,
-            ..VicRegJepaConfig::default()
+            ..JepaTrainConfig::default()
         };
         let raw = WorkspaceModel::new(&ws_cfg, &device);
         let (_, _, init_diag) =
@@ -2122,16 +2109,16 @@ mod tests {
 
         let last = reports.last().unwrap();
         assert!(
-            last.vicreg.slot_pred_loss < init_diag.slot_pred_loss * 0.50
-                && last.vicreg.slot_pred_loss < 0.05,
+            last.diag.slot_pred_loss < init_diag.slot_pred_loss * 0.50
+                && last.diag.slot_pred_loss < 0.05,
             "expected per-slot residual prediction loss to drop substantially from untrained init: init={}, last={}",
             init_diag.slot_pred_loss,
-            last.vicreg.slot_pred_loss
+            last.diag.slot_pred_loss
         );
         assert!(
-            last.vicreg.progress_order_acc >= 0.85,
+            last.diag.progress_order_acc >= 0.85,
             "expected held-out quasimetric ordering accuracy >= 0.85, got {}",
-            last.vicreg.progress_order_acc
+            last.diag.progress_order_acc
         );
 
         // Verify quasimetric self-distance and directional asymmetry directly on held-out slots.

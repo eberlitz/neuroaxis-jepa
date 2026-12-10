@@ -190,15 +190,19 @@ pub fn encode_ordered_seq_tokens(
     lemmas: Option<&[String]>,
     gloss: &str,
 ) -> ([i32; MAX_SEQ_TOKENS], [f32; MAX_SEQ_TOKENS]) {
-    let mut tokens: Vec<String> = Vec::with_capacity(MAX_SEQ_TOKENS);
-    if let Some(first_lemma) = lemmas.and_then(|l| l.first()) {
-        for part in first_lemma.to_ascii_lowercase().split('_') {
-            if part.len() >= 2 {
-                tokens.push(part.to_string());
+    let mut tokens: Vec<String> = tokenize_ordered_words(gloss)
+        .into_iter()
+        .filter(|tok| is_negation_word(tok) || !STOPWORDS.contains(&tok.as_str()))
+        .collect();
+    if tokens.is_empty() {
+        if let Some(first_lemma) = lemmas.and_then(|l| l.first()) {
+            for part in first_lemma.to_ascii_lowercase().split('_') {
+                if part.len() >= 2 {
+                    tokens.push(part.to_string());
+                }
             }
         }
     }
-    tokens.extend(tokenize_ordered_words(gloss));
     tokens.truncate(MAX_SEQ_TOKENS);
 
     let mut seq_ids = [0i32; MAX_SEQ_TOKENS];

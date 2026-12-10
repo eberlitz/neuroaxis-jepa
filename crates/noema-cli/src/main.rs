@@ -30,7 +30,7 @@ use noema_workspace::{
     ActiveInferenceMotorController, ActiveInferencePolicy, AudioClassSample, AudioInputPipeline,
     AudioSpectrogramPipeline, CoAlignConfig, CocoValDataset, CognitiveEngine, CognitiveRuntime,
     DaemonConfig, EncoderTrainConfig, Esc50Dataset, HardwareMotorPacket, HostAdapterCache,
-    HostSpeechDecoderCache, InputPipeline, IpcClient, LanguageOutputPipeline,
+    HostSpeechDecoderCache, InputPipeline, IpcClient, JepaTrainConfig, LanguageOutputPipeline,
     MotorActuatorOutputPipeline, MotorDecision, MotorPrimitive, NUM_SPECIALISTS,
     NeuralAudioEncoder, NeuralPerceptualEncoders, NeuralVisionEncoder, NeurogenesisConfig,
     NoemaDaemon, NoemaMcpProxy, PolicyConfig, PolicyTrainConfig, RgbImageFrame, RimConfig,
@@ -38,7 +38,7 @@ use noema_workspace::{
     SensorInputPipeline, SensorRawInput, SensorTelemetryPipeline, SimWorld2D,
     SleepPlasticityConfig, SoakConfig, SpeechDecoderConfig, SpeechDecoderModule,
     SpeechTrainConfig, StudyJobKind, StudyJobSpec, SyntacticFrameLearner, TechnicalCue,
-    TextInputPipeline, UdpSensorMotorBridge, VISION_INPUT_SIZE, VicRegJepaConfig,
+    TextInputPipeline, UdpSensorMotorBridge, VISION_INPUT_SIZE,
     VisionFileOrFramePipeline, VisionInputPipeline, VisionTextPair, WorkspaceConfig,
     WorkspaceModel, WorldEpisode, build_narrative_episodes, build_policy_training_dataset,
     build_rim_training_episodes, build_speech_training_dataset, capture_english_baseline,
@@ -1508,13 +1508,13 @@ fn run_train_jepa(args: &[String]) -> Result<(), String> {
         dim: DEFAULT_CONCEPT_DIM,
         memory_decay: 0.05,
     };
-    let train_cfg = VicRegJepaConfig {
+    let train_cfg = JepaTrainConfig {
         epochs,
         batch_size: 16,
         chunk_len: 8,
         max_lr: 4.0e-3,
         min_lr: 4.0e-4,
-        ..VicRegJepaConfig::default()
+        ..JepaTrainConfig::default()
     };
 
     let train_device = gpu_device.clone().autodiff();
@@ -1559,15 +1559,15 @@ fn run_train_jepa(args: &[String]) -> Result<(), String> {
                 rep.train_ctx_loss,
                 rep.val_pred_loss,
                 rep.val_ctx_loss,
-                rep.vicreg.sigreg_loss,
-                rep.vicreg.branch_dispersion,
-                rep.vicreg.open_loop_loss,
-                rep.vicreg.slot_pred_loss,
-                rep.vicreg.multi_horizon_loss,
-                rep.vicreg.progress_loss,
-                rep.vicreg.progress_order_acc * 100.0,
-                rep.vicreg.min_dim_std,
-                rep.vicreg.mean_inter_slot_cos,
+                rep.diag.sigreg_loss,
+                rep.diag.branch_dispersion,
+                rep.diag.open_loop_loss,
+                rep.diag.slot_pred_loss,
+                rep.diag.multi_horizon_loss,
+                rep.diag.progress_loss,
+                rep.diag.progress_order_acc * 100.0,
+                rep.diag.min_dim_std,
+                rep.diag.mean_inter_slot_cos,
                 rep.learning_rate,
                 rep.elapsed_secs
             );

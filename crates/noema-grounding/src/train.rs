@@ -43,7 +43,7 @@ impl Default for GroundingTrainConfig {
             temperature_inv: 14.0,
             def_batch_size: 96,
             def_loss_weight: 0.5,
-            order_aux_weight: 0.15,
+            order_aux_weight: 0.06,
         }
     }
 }
@@ -253,11 +253,11 @@ pub fn train_grounding(
                     let z_neg = model
                         .definition
                         .forward(&build_raw_gloss_batch(&neg_refs, &train_device));
-                    let rev_loss = ((z_orig.clone() * z_rev).sum_dim(1) - 0.75)
+                    let rev_loss = ((z_orig.clone() * z_rev).sum_dim(1) - 0.85)
                         .clamp_min(0.0)
                         .square()
                         .mean();
-                    let neg_loss = ((z_orig * z_neg).sum_dim(1) - 0.55)
+                    let neg_loss = ((z_orig * z_neg).sum_dim(1) - 0.65)
                         .clamp_min(0.0)
                         .square()
                         .mean();
@@ -385,7 +385,7 @@ mod tests {
             temperature_inv: 12.0,
             def_batch_size: 6,
             def_loss_weight: 0.5,
-            order_aux_weight: 0.15,
+            order_aux_weight: 0.06,
         };
         let model = ConceptualGroundingModel::new_with_width(dim, 16, &device);
         let (trained, reports) =

@@ -9,10 +9,10 @@ use burn::nn::{
 };
 use burn::prelude::*;
 use burn::store::ModuleRecord;
-use burn::tensor::{Int, activation};
+use burn::tensor::activation;
 
 use crate::GroundingError;
-use crate::features::{MAX_SEQ_TOKENS, TextFeatureBatch, VOCAB_BUCKETS};
+use crate::features::{TextFeatureBatch, VOCAB_BUCKETS};
 
 /// Normalizes each row of a `[batch, dim]` matrix to unit L2 norm.
 pub fn l2_normalize_rows(x: Tensor<2>, dim: usize) -> Tensor<2> {
@@ -126,7 +126,6 @@ impl VisionBackbone {
 pub struct DefinitionProjector {
     token_embed: Embedding,
     seq_in_proj: Linear,
-    seq_pos_embed: Embedding,
     seq_conv_proj: Linear,
     seq_norm: LayerNorm,
     pos_embed: Embedding,
@@ -150,7 +149,6 @@ impl DefinitionProjector {
         Self {
             token_embed: EmbeddingConfig::new(VOCAB_BUCKETS, tok_dim).init(device),
             seq_in_proj: LinearConfig::new(tok_dim, seq_dim).init(device),
-            seq_pos_embed: EmbeddingConfig::new(MAX_SEQ_TOKENS, seq_dim).init(device),
             seq_conv_proj: LinearConfig::new(seq_dim * 3, seq_dim).init(device),
             seq_norm: LayerNormConfig::new(seq_dim).init(device),
             pos_embed: EmbeddingConfig::new(16, tag_dim).init(device),
@@ -168,18 +166,14 @@ impl DefinitionProjector {
         let tok_vecs = self.token_embed.forward(batch.token_ids.clone()); // [B, K, 256]
         let weights = batch.token_weights.clone().reshape([b, k, 1]);
         let pooled_tok = (tok_vecs * weights).sum_dim(1).reshape([b, 256]);
+        let tok_balanced = l2_normalize_rows(pooled_tok, 256).mul_scalar(8.0);
 
-        // Ordered kernel-3 sequence branch (`[B, L, 256]`).
+        // Translation-invariant ordered kernel-3 sequence branch (`[B, L, 256]`).
         let [_, l] = batch.seq_ids.dims();
         let device = batch.seq_ids.device();
         let seq_tok = self.token_embed.forward(batch.seq_ids.clone()); // [B, L, 256]
-        let pos_ids = Tensor::<1, Int>::arange(0..(l as i64), &device).unsqueeze_dim::<2>(0);
-        let pos_emb = self.seq_pos_embed.forward(pos_ids).repeat_dim(0, b); // [B, L, 256]
         let mask_3d = batch.seq_mask.clone().reshape([b, l, 1]);
-        let tok_h = self.seq_in_proj.forward(seq_tok);
-        let seq_h = activation::gelu(
-            tok_h * (pos_emb.clone().mul_scalar(0.35).add_scalar(1.0)) + pos_emb.mul_scalar(0.15),
-        ) * mask_3d.clone();
+        let seq_h = activation::gelu(self.seq_in_proj.forward(seq_tok)) * mask_3d.clone();
 
         let zero_pad = Tensor::<3>::zeros([b, 1, 256], &device);
         let left = if l > 1 {
@@ -205,18 +199,25 @@ impl DefinitionProjector {
             * mask_3d.clone();
         let denom = mask_3d.sum_dim(1).clamp_min(1.0).reshape([b, 1]);
         let seq_pooled = conv_out.sum_dim(1).reshape([b, 256]) / denom;
+        let seq_balanced = l2_normalize_rows(seq_pooled, 256).mul_scalar(4.5);
 
-        let pos_vec = self
-            .pos_embed
-            .forward(batch.pos_ids.clone().reshape([b, 1]))
-            .reshape([b, 32]);
-        let cat_vec = self
-            .cat_embed
-            .forward(batch.cat_ids.clone().reshape([b, 1]))
-            .reshape([b, 32]);
+        let pos_vec = l2_normalize_rows(
+            self.pos_embed
+                .forward(batch.pos_ids.clone().reshape([b, 1]))
+                .reshape([b, 32]),
+            32,
+        )
+        .mul_scalar(1.5);
+        let cat_vec = l2_normalize_rows(
+            self.cat_embed
+                .forward(batch.cat_ids.clone().reshape([b, 1]))
+                .reshape([b, 32]),
+            32,
+        )
+        .mul_scalar(1.5);
 
-        let joined = Tensor::cat(vec![pooled_tok, seq_pooled, pos_vec, cat_vec], 1);
-        let h = self.norm.forward(activation::gelu(self.fc1.forward(joined)));
+        let joined = Tensor::cat(vec![tok_balanced, seq_balanced, pos_vec, cat_vec], 1);
+        let h = activation::gelu(self.norm.forward(self.fc1.forward(joined)));
         let raw_out = self.fc2.forward(h);
         (l2_normalize_rows(raw_out.clone(), self.dim), raw_out)
     }

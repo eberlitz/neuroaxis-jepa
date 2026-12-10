@@ -1,4 +1,4 @@
-//! Lifelong sleep neural plasticity for [`WorkspaceModel`] (JEPA + VICReg) and
+//! Lifelong sleep neural plasticity for [`WorkspaceModel`] (JEPA + Sub-JEPA `SIGReg`) and
 //! [`ActiveInferencePolicy`] via wakefulness trajectory capture, mixed-replay anchor
 //! distillation, and KL/drift rollback safety.
 
@@ -23,7 +23,7 @@ use crate::policy::{
     build_policy_training_dataset, pack_policy_batch,
 };
 use crate::world_model::{
-    VicRegJepaConfig, WorldEpisode, build_batch_matrix, unroll_bptt_chunk,
+    JepaTrainConfig, WorldEpisode, build_batch_matrix, unroll_bptt_chunk,
 };
 
 const MAX_WAKE_TRAJECTORY: usize = 128;
@@ -71,7 +71,7 @@ pub struct SleepPlasticityConfig {
     pub jepa_steps: usize,
     pub jepa_lr: f64,
     pub lambda_jepa_distill: f32,
-    #[serde(alias = "lambda_jepa_vicreg", default = "default_lambda_jepa_sigreg")]
+    #[serde(default = "default_lambda_jepa_sigreg")]
     pub lambda_jepa_sigreg: f32,
     pub min_live_policy_samples: usize,
     pub policy_steps: usize,
@@ -1315,7 +1315,7 @@ impl SleepPlasticityEngine {
             }
         }
 
-        let vicreg_cfg = VicRegJepaConfig {
+        let jepa_cfg = JepaTrainConfig {
             lambda_pred: 1.0,
             lambda_ctx: 0.35,
             lambda_slot_div: (self.config.lambda_jepa_sigreg * 0.12).clamp(0.05, 0.30),
@@ -1358,7 +1358,7 @@ impl SleepPlasticityEngine {
                 0,
                 steps,
                 d,
-                &vicreg_cfg,
+                &jepa_cfg,
                 &train_device,
             );
 

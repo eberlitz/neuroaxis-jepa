@@ -143,7 +143,7 @@ pub use specialists::{
 };
 pub use vram_memory::VramMemoryIndex;
 pub use world_model::{
-    PersistenceProbe, VicRegDiagnostics, VicRegJepaConfig, WorldEpisode, WorldModelEpochReport,
+    JepaDiagnostics, JepaTrainConfig, PersistenceProbe, WorldEpisode, WorldModelEpochReport,
     build_narrative_episodes, compute_branch_energy_score_loss, compute_correlated_sigreg_loss,
     compute_sigreg_loss, compute_slot_diversity_loss, compute_subspace_sigreg_loss,
     evaluate_persistence_probe, evaluate_world_model, train_jepa_bptt,
