@@ -3,12 +3,13 @@
 //! and nameless [`ConceptId`] representations in [`AssociativeMemory`].
 
 use noema_core::{
-    CognitiveAction, ConceptId, LanguageTag, ModalityId, SensoryFrame, deterministic_unit_vec,
-    l2_norm, l2_normalize, stable_hash,
+    CognitiveAction, ConceptId, LanguageTag, ModalityId, SensoryFrame, TIME_CELL_FEAT_DIM,
+    deterministic_unit_vec, encode_time_cells, l2_norm, l2_normalize, stable_hash,
 };
 use noema_memory::AssociativeMemory;
 
 use crate::model::WorkspaceError;
+use crate::perceptual::project_perceptual_base;
 
 /// Shared 4-stage front-end contract implemented independently by each sensory modality:
 /// preprocess -> encode `dim`-vector -> match/induce nameless concept -> emit [`SensoryFrame`].
@@ -35,6 +36,8 @@ pub struct PerceptualFrameOutcome {
 pub fn default_match_threshold(modality: &ModalityId) -> f32 {
     if modality.as_str() == "vision" || modality.as_str() == "video" {
         0.58
+    } else if modality.as_str() == "time" {
+        0.86
     } else {
         0.68
     }
@@ -238,6 +241,66 @@ impl InputPipeline for SensorInputPipeline {
     }
 }
 
+/// Snapshot of wall-clock phase, inter-event intervals, and subjective cognitive event density
+/// projected by [`TimeInputPipeline`] into [`ModalityId::time()`] sensory frames.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimeObservation {
+    pub unix_secs: u64,
+    pub dt_secs: f32,
+    pub since_user_secs: f32,
+    pub since_novel_secs: f32,
+    pub since_sleep_secs: f32,
+    pub event_density: f32,
+    pub is_restart_gap: bool,
+}
+
+/// Perceptual clock front-end encoding circadian harmonics, multi-scale time-cell intervals,
+/// and subjective cognitive time density into `dim`-dimensional conceptual space.
+#[derive(Debug, Clone, Default)]
+pub struct TimeInputPipeline;
+
+impl TimeInputPipeline {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl InputPipeline for TimeInputPipeline {
+    type RawInput = TimeObservation;
+
+    fn modality(&self) -> ModalityId {
+        ModalityId::time()
+    }
+
+    fn encode_frame(&self, raw: Self::RawInput, dim: usize) -> Result<SensoryFrame, WorkspaceError> {
+        if dim == 0 {
+            return Err(WorkspaceError::InvalidConfig(
+                "cannot encode time observation into zero dim".to_string(),
+            ));
+        }
+        let feats: [f32; TIME_CELL_FEAT_DIM] = encode_time_cells(
+            raw.unix_secs,
+            raw.dt_secs,
+            raw.since_user_secs,
+            raw.since_novel_secs,
+            raw.since_sleep_secs,
+            raw.event_density,
+        );
+        let embedding = project_perceptual_base(&ModalityId::time(), &feats, dim)?;
+        Ok(SensoryFrame {
+            modality: ModalityId::time(),
+            embedding,
+            raw_features: Some(feats.to_vec()),
+            text: None,
+            salience: if raw.is_restart_gap { 0.85 } else { 0.35 },
+            source_summary: Some(format!(
+                "TimeFrame(dt={:.2}s, density={:.2})",
+                raw.dt_secs, raw.event_density
+            )),
+        })
+    }
+}
+
 /// Resolves a perceptual [`SensoryFrame`] against [`AssociativeMemory`], reusing an existing
 /// modality prototype above threshold or minting a brand-new nameless concept when unfamiliar.
 pub fn process_perceptual_frame(
@@ -320,5 +383,73 @@ mod tests {
             mem.concept_modalities(out_s.concept_id),
             vec![ModalityId::sensor()]
         );
+    }
+
+    #[test]
+    fn time_input_pipeline_distinguishes_circadian_phase_and_restart_gap() {
+        use noema_core::cosine_similarity;
+
+        let mut mem = seed_english_lexicon(256);
+        let pipe = TimeInputPipeline::new();
+        assert_eq!(pipe.modality(), ModalityId::time());
+
+        let base_ts: u64 = 1_700_035_200; // exact multiple of 86_400? Use 08:00 offset below.
+        let morning = TimeObservation {
+            unix_secs: base_ts + 28_800,
+            dt_secs: 1.0,
+            since_user_secs: 4.0,
+            since_novel_secs: 12.0,
+            since_sleep_secs: 45.0,
+            event_density: 0.3,
+            is_restart_gap: false,
+        };
+        let evening = TimeObservation {
+            unix_secs: base_ts + 72_000,
+            ..morning
+        };
+        let long_pause = TimeObservation {
+            unix_secs: base_ts + 57_600,
+            dt_secs: 28_800.0,
+            since_user_secs: 28_800.0,
+            since_novel_secs: 28_800.0,
+            since_sleep_secs: 28_800.0,
+            event_density: 0.0,
+            is_restart_gap: true,
+        };
+
+        let f_morn = pipe.encode_frame(morning, 256).expect("morning encodes");
+        let f_eve = pipe.encode_frame(evening, 256).expect("evening encodes");
+        let f_pause = pipe.encode_frame(long_pause, 256).expect("pause encodes");
+
+        assert_eq!(f_morn.modality, ModalityId::time());
+        assert_eq!(
+            f_morn.raw_features.as_ref().map(Vec::len),
+            Some(TIME_CELL_FEAT_DIM)
+        );
+        assert!(
+            cosine_similarity(&f_morn.embedding, &f_eve.embedding) < 0.90,
+            "expected morning vs evening circadian phases to differ"
+        );
+        assert!(
+            cosine_similarity(&f_morn.embedding, &f_pause.embedding) < 0.85,
+            "expected short tick vs 8h pause to differ strongly"
+        );
+
+        let out1 = process_perceptual_frame(&mut mem, &f_morn, &[], 1).expect("induce time concept");
+        assert!(out1.was_induced);
+        let near_morn = pipe
+            .encode_frame(
+                TimeObservation {
+                    unix_secs: morning.unix_secs + 2,
+                    dt_secs: 1.5,
+                    ..morning
+                },
+                256,
+            )
+            .expect("near morning encodes");
+        let out2 =
+            process_perceptual_frame(&mut mem, &near_morn, &[], 2).expect("reidentify time concept");
+        assert_eq!(out2.concept_id, out1.concept_id);
+        assert!(out2.similarity >= default_match_threshold(&ModalityId::time()));
     }
 }

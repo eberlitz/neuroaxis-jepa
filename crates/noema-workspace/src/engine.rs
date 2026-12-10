@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use burn::prelude::*;
 use burn::tensor::TensorData;
 use noema_core::{
-    ACTION_COND_DIM, CognitiveAction, ConceptId, EpochTelemetry, LanguageTag, MAX_SENSORY_ENTITIES,
-    ModalityId, MotorCommand, PartOfSpeech, PolicyActionKind, SemanticRelationKind, SensoryFrame,
-    SensoryInput, SpecialistKind, blend_unit_vecs, cosine_similarity, encode_motor_action_cond,
-    l2_distance, l2_norm, l2_normalize,
+    ACTION_COND_DIM, CognitiveAction, ConceptId, DT_COND_DIM, EpochTelemetry, LanguageTag,
+    MAX_SENSORY_ENTITIES, ModalityId, MotorCommand, PartOfSpeech, PolicyActionKind,
+    SemanticRelationKind, SensoryFrame, SensoryInput, SpecialistKind, blend_unit_vecs,
+    cosine_similarity, current_unix_secs, encode_dt_features, encode_motor_action_cond,
+    exponential_decay_factor, l2_distance, l2_norm, l2_normalize,
 };
 use noema_memory::{AssociativeMemory, RelationSource, SleepConfig};
 
@@ -18,7 +19,9 @@ use crate::discourse::{
 };
 use crate::frame_learner::SyntacticFrameLearner;
 use crate::generator::generate_conceptual_response;
-use crate::input_pipeline::process_perceptual_frame;
+use crate::input_pipeline::{
+    InputPipeline, TimeInputPipeline, TimeObservation, process_perceptual_frame,
+};
 use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel};
 use crate::neurogenesis::{DynamicRimPool, DynamicSpecialistSummary, NeurogenesisConfig};
 use crate::perceptual_adapter::PerceptualAdapterBank;
@@ -27,7 +30,7 @@ use crate::policy::{
     ActiveInferencePolicy, NUM_POLICY_ACTIONS, POLICY_CUE_DIM, PolicyConfig, PolicyCueFeatures,
     ranked_policy_probs,
 };
-use crate::qa::{MemoryQaResult, try_answer_memory_query};
+use crate::qa::{MemoryQaResult, try_answer_memory_query_at};
 use crate::retention_gate::{SleepRetentionConfig, SleepRetentionGate, SleepRetentionReport};
 use crate::rim::{
     NUM_SPECIALISTS, RIM_GATE_DIM, RimConfig, RimCueFeatures, RimSpecialistBank,
@@ -90,6 +93,21 @@ pub struct CognitiveEngine {
     corpus_study_mode: bool,
     last_stimulus_source: Option<RelationSource>,
     pending_action_cond: Option<[f32; ACTION_COND_DIM]>,
+    time_pipeline: TimeInputPipeline,
+    working_decay_tau_secs: f32,
+    nominal_tick_secs: f32,
+    episodic_recency_tau_secs: f32,
+    real_time_subsecond_dt: bool,
+    manual_clock_secs: Option<f64>,
+    last_step_clock_secs: f64,
+    last_step_instant: Option<std::time::Instant>,
+    pending_restart_gap_secs: Option<f32>,
+    last_restart_gap_secs: f32,
+    last_user_unix_secs: u64,
+    last_novel_unix_secs: u64,
+    last_sleep_unix_secs: u64,
+    subjective_time_density: f32,
+    last_time_frame: Option<SensoryFrame>,
     epoch: u64,
     device: Device,
 }
@@ -121,6 +139,13 @@ impl CognitiveEngine {
         let perceptual_adapters = PerceptualAdapterBank::new();
         let plasticity = SleepPlasticityEngine::new(config.dim, SleepPlasticityConfig::default());
         let retention_gate = SleepRetentionGate::new(SleepRetentionConfig::default());
+        let now_unix = current_unix_secs();
+        let prev_obs = memory.last_observed_unix_secs();
+        let initial_gap = if prev_obs > 0 && now_unix > prev_obs {
+            Some((now_unix - prev_obs) as f32)
+        } else {
+            None
+        };
 
         Self {
             model: valid_model,
@@ -157,6 +182,21 @@ impl CognitiveEngine {
             corpus_study_mode: false,
             last_stimulus_source: None,
             pending_action_cond: None,
+            time_pipeline: TimeInputPipeline::new(),
+            working_decay_tau_secs: 3.043_86,
+            nominal_tick_secs: 1.0,
+            episodic_recency_tau_secs: 3600.0,
+            real_time_subsecond_dt: false,
+            manual_clock_secs: None,
+            last_step_clock_secs: now_unix as f64,
+            last_step_instant: None,
+            pending_restart_gap_secs: initial_gap,
+            last_restart_gap_secs: initial_gap.unwrap_or(0.0),
+            last_user_unix_secs: now_unix,
+            last_novel_unix_secs: now_unix,
+            last_sleep_unix_secs: now_unix,
+            subjective_time_density: 0.0,
+            last_time_frame: None,
             epoch: 0,
             device: infer_device,
         }
@@ -288,6 +328,144 @@ impl CognitiveEngine {
         self.pending_action_cond
     }
 
+    /// Overrides the continuous working-activation decay time constant $\tau$ in seconds
+    /// (`e^{-\Delta t / \tau}`; default `3.04386s` matching `0.72` decay at `dt = 1s`).
+    pub fn with_working_decay_tau_secs(mut self, tau_secs: f32) -> Self {
+        if tau_secs.is_finite() {
+            self.working_decay_tau_secs = tau_secs.max(0.05);
+        }
+        self
+    }
+
+    /// Overrides nominal tick duration in seconds (baseline horizon for `dt_proj`).
+    pub fn with_nominal_tick_secs(mut self, nominal_secs: f32) -> Self {
+        if nominal_secs.is_finite() {
+            self.nominal_tick_secs = nominal_secs.max(0.01);
+        }
+        self
+    }
+
+    /// Overrides the Hopfield episodic recency bias time constant $\tau$ in seconds.
+    pub fn with_episodic_recency_tau_secs(mut self, tau_secs: f32) -> Self {
+        if tau_secs.is_finite() {
+            self.episodic_recency_tau_secs = tau_secs.max(1.0);
+        }
+        self
+    }
+
+    /// Enables or disables true sub-second wall-clock `dt` resolution on live un-clocked
+    /// `step()` calls (`false` by default so tight synchronous test loops step at `nominal_tick_secs`,
+    /// `true` inside live `CognitiveRuntime` loops).
+    pub fn with_real_time_subsecond_dt(mut self, enabled: bool) -> Self {
+        self.real_time_subsecond_dt = enabled;
+        self
+    }
+
+    /// Toggles true sub-second wall-clock `dt` resolution live.
+    pub fn set_real_time_subsecond_dt(&mut self, enabled: bool) {
+        self.real_time_subsecond_dt = enabled;
+    }
+
+    /// Switches to deterministic clock mode at `unix_secs`. If invoked before `epoch == 0`,
+    /// also compares against `memory.last_observed_unix_secs()` to detect a simulated restart gap.
+    pub fn set_clock_unix_secs(&mut self, unix_secs: u64) {
+        self.manual_clock_secs = Some(unix_secs as f64);
+        self.last_step_instant = None;
+        if self.epoch == 0 {
+            let prev = self.memory.last_observed_unix_secs();
+            if prev > 0 && unix_secs > prev {
+                let gap = (unix_secs - prev) as f32;
+                self.pending_restart_gap_secs = Some(gap);
+                self.last_restart_gap_secs = gap;
+                self.last_step_clock_secs = prev as f64;
+                self.last_user_unix_secs = prev;
+                self.last_novel_unix_secs = prev;
+                self.last_sleep_unix_secs = prev;
+            } else {
+                self.pending_restart_gap_secs = None;
+                self.last_restart_gap_secs = 0.0;
+                self.last_step_clock_secs = unix_secs as f64;
+                self.last_user_unix_secs = unix_secs;
+                self.last_novel_unix_secs = unix_secs;
+                self.last_sleep_unix_secs = unix_secs;
+            }
+        }
+    }
+
+    /// Advances the deterministic virtual clock forward by `dt_secs` seconds.
+    pub fn advance_clock_secs(&mut self, dt_secs: f64) {
+        let base = self.manual_clock_secs.unwrap_or(self.last_step_clock_secs);
+        let delta = if dt_secs.is_finite() { dt_secs.max(0.0) } else { 0.0 };
+        self.manual_clock_secs = Some(base + delta);
+    }
+
+    /// Active Unix timestamp (seconds) from either the injected test clock or wall clock.
+    pub fn current_clock_unix_secs(&self) -> u64 {
+        match self.manual_clock_secs {
+            Some(ts) => ts.max(0.0).round() as u64,
+            None => current_unix_secs(),
+        }
+    }
+
+    /// Duration in seconds of the most recently detected offline restart pause (`0.0` if none).
+    pub fn last_restart_gap_secs(&self) -> f32 {
+        self.last_restart_gap_secs
+    }
+
+    /// Smoothed subjective cognitive time density `(surprise + dispersion + novelty) / dt`.
+    pub fn subjective_time_density(&self) -> f32 {
+        self.subjective_time_density
+    }
+
+    /// Most recent `ModalityId::time()` sensory frame generated by the perceptual clock.
+    pub fn last_time_frame(&self) -> Option<&SensoryFrame> {
+        self.last_time_frame.as_ref()
+    }
+
+    /// Forecasts latent state `[dim]` and K-branch epistemic dispersion at `horizon_secs` seconds
+    /// ahead using Core v2's `dt_proj` horizon conditioning without mutating live workspace slots.
+    pub fn predict_at_horizon_secs(
+        &self,
+        horizon_secs: f32,
+    ) -> Result<(Vec<f32>, f32), WorkspaceError> {
+        let safe_horizon = if horizon_secs.is_finite() {
+            horizon_secs.max(self.nominal_tick_secs)
+        } else {
+            self.nominal_tick_secs
+        };
+        let dt_ratio = (safe_horizon / self.nominal_tick_secs.max(1e-3)).clamp(1.0, 1e6);
+        let dt_cond_t = if dt_ratio > 1.05 {
+            let feats = encode_dt_features(dt_ratio);
+            Some(Tensor::<2>::from_data(
+                TensorData::new(feats.to_vec(), [1, DT_COND_DIM]),
+                &self.device,
+            ))
+        } else {
+            None
+        };
+        let slots_3d = self.slots.clone().unsqueeze_dim::<3>(0);
+        let (pred_next_t, _, _, _, disp_t) =
+            self.model.predict_branches_at_horizon(&slots_3d, dt_cond_t);
+        let dim = self.config.dim;
+        let packed = Tensor::cat(vec![pred_next_t.reshape([dim]), disp_t.reshape([1])], 0);
+        let vals = packed
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        let pred = vals
+            .get(..dim)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| vec![0.0; dim]);
+        let disp = vals
+            .get(dim)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+            .clamp(0.0, 2.0);
+        Ok((pred, disp))
+    }
+
     /// Returns sleep plasticity statistics and buffered sample counts.
     pub fn plasticity_stats(&self) -> NeuralPlasticityStats {
         self.plasticity.stats()
@@ -346,6 +524,17 @@ impl CognitiveEngine {
         self.last_question_epoch.clear();
         self.discourse_memory.clear();
         self.last_stimulus_source = None;
+        let now_unix = self.current_clock_unix_secs();
+        let prev_obs = self.memory.last_observed_unix_secs();
+        if prev_obs > 0 && now_unix > prev_obs {
+            let gap = (now_unix - prev_obs) as f32;
+            self.pending_restart_gap_secs = Some(gap);
+            self.last_restart_gap_secs = gap;
+            self.last_step_clock_secs = prev_obs as f64;
+        } else {
+            self.pending_restart_gap_secs = None;
+            self.last_restart_gap_secs = 0.0;
+        }
     }
 
     /// Clears rolling coreference state when starting a new unrelated document or thread.
@@ -530,6 +719,88 @@ impl CognitiveEngine {
         input: SensoryInput,
         source: RelationSource,
     ) -> Result<EpochTelemetry, WorkspaceError> {
+        self.step_internal(input, source, None)
+    }
+
+    /// Advances the stream of consciousness by one epoch with an explicit elapsed `dt_secs`.
+    pub fn step_with_dt(
+        &mut self,
+        input: SensoryInput,
+        dt_secs: f32,
+    ) -> Result<EpochTelemetry, WorkspaceError> {
+        let src = self.relation_source();
+        self.step_with_source_and_dt(input, src, dt_secs)
+    }
+
+    /// Advances the stream of consciousness by one epoch with explicit provenance and `dt_secs`.
+    pub fn step_with_source_and_dt(
+        &mut self,
+        input: SensoryInput,
+        source: RelationSource,
+        dt_secs: f32,
+    ) -> Result<EpochTelemetry, WorkspaceError> {
+        self.step_internal(input, source, Some(dt_secs))
+    }
+
+    fn resolve_step_clock(&mut self, override_dt_secs: Option<f32>) -> (u64, f32, bool) {
+        if let Some(raw_dt) = override_dt_secs {
+            let dt = if raw_dt.is_finite() {
+                raw_dt.clamp(0.001, 604_800.0)
+            } else {
+                self.nominal_tick_secs
+            };
+            let base = self.manual_clock_secs.unwrap_or(self.last_step_clock_secs);
+            let next = base + f64::from(dt);
+            self.manual_clock_secs = Some(next);
+            self.last_step_clock_secs = next;
+            self.pending_restart_gap_secs = None;
+            let now_unix = next.max(0.0).round() as u64;
+            return (now_unix, dt, dt >= 60.0);
+        }
+
+        if let Some(clock_f64) = self.manual_clock_secs {
+            let (dt, is_gap) = if let Some(gap) = self.pending_restart_gap_secs.take() {
+                (gap.clamp(0.001, 604_800.0), gap >= 60.0)
+            } else if clock_f64 > self.last_step_clock_secs {
+                let d = ((clock_f64 - self.last_step_clock_secs) as f32).clamp(0.001, 604_800.0);
+                (d, d >= 60.0)
+            } else {
+                (self.nominal_tick_secs, false)
+            };
+            self.last_step_clock_secs = clock_f64;
+            let now_unix = clock_f64.max(0.0).round() as u64;
+            return (now_unix, dt, is_gap);
+        }
+
+        let now_unix = current_unix_secs();
+        let now_inst = std::time::Instant::now();
+        let (dt, is_gap) = if let Some(gap) = self.pending_restart_gap_secs.take() {
+            (gap.clamp(0.001, 604_800.0), gap >= 60.0)
+        } else if let Some(prev_inst) = self.last_step_instant {
+            let raw = now_inst.duration_since(prev_inst).as_secs_f32();
+            let d = if self.real_time_subsecond_dt {
+                raw.clamp(0.001, 604_800.0)
+            } else {
+                raw.max(self.nominal_tick_secs).clamp(0.001, 604_800.0)
+            };
+            (d, d >= 60.0)
+        } else {
+            (self.nominal_tick_secs, false)
+        };
+        self.last_step_instant = Some(now_inst);
+        self.last_step_clock_secs = now_unix as f64;
+        (now_unix, dt, is_gap)
+    }
+
+    fn step_internal(
+        &mut self,
+        input: SensoryInput,
+        source: RelationSource,
+        override_dt_secs: Option<f32>,
+    ) -> Result<EpochTelemetry, WorkspaceError> {
+        let (now_unix_secs, dt_secs, is_restart_gap) = self.resolve_step_clock(override_dt_secs);
+        self.memory.record_observed_unix_secs(now_unix_secs);
+
         if !matches!(input, SensoryInput::Idle) {
             if let Some(prev_src) = self.last_stimulus_source {
                 if prev_src != source
@@ -548,9 +819,10 @@ impl CognitiveEngine {
         let workspace_summary = self.cached_workspace_summary.clone();
         let prev_pred_vec = &self.cached_prev_pred;
 
-        // Decay short-term working activations over time.
+        // Continuous e^(-dt / tau) decay of short-term working activations.
+        let decay = exponential_decay_factor(dt_secs, self.working_decay_tau_secs);
         self.working_activations.retain(|_, v| {
-            *v *= 0.72;
+            *v *= decay;
             *v >= 0.12
         });
 
@@ -586,7 +858,9 @@ impl CognitiveEngine {
                 let (resolved_text, coref_binds) = self
                     .discourse_memory
                     .resolve_pronouns_in_clause(&norm.normalized, lang);
-                if let Some(qa) = try_answer_memory_query(&self.memory, lang, &resolved_text) {
+                if let Some(qa) =
+                    try_answer_memory_query_at(&self.memory, lang, &resolved_text, now_unix_secs)
+                {
                     direct_active.extend(qa.active_concepts.clone());
                     let mut vec_parts: Vec<(&[f32], f32)> = Vec::new();
                     for &(cid, w) in &qa.active_concepts {
@@ -863,7 +1137,12 @@ impl CognitiveEngine {
                             epoch_modalities.push(ModalityId::text());
                             self.preferred_lang = lang.clone();
                             if frames.len() == 1 && f.modality == ModalityId::text() {
-                                if let Some(qa) = try_answer_memory_query(&self.memory, lang, txt) {
+                                if let Some(qa) = try_answer_memory_query_at(
+                                    &self.memory,
+                                    lang,
+                                    txt,
+                                    now_unix_secs,
+                                ) {
                                     direct_active.extend(qa.active_concepts.clone());
                                     let mut vec_parts: Vec<(&[f32], f32)> = Vec::new();
                                     for &(cid, w) in &qa.active_concepts {
@@ -1035,6 +1314,26 @@ impl CognitiveEngine {
             blend_unit_vecs(&vec_parts, dim)
         };
 
+        // Encode perceptual clock state (circadian phase, inter-event pauses, subjective density)
+        // and inject cleanly on non-idle ticks (keeping Idle strictly zero-entity for stability).
+        let time_obs = TimeObservation {
+            unix_secs: now_unix_secs,
+            dt_secs,
+            since_user_secs: now_unix_secs.saturating_sub(self.last_user_unix_secs) as f32,
+            since_novel_secs: now_unix_secs.saturating_sub(self.last_novel_unix_secs) as f32,
+            since_sleep_secs: now_unix_secs.saturating_sub(self.last_sleep_unix_secs) as f32,
+            event_density: self.subjective_time_density,
+            is_restart_gap,
+        };
+        let time_frame = self.time_pipeline.encode_frame(time_obs, dim)?;
+        let time_vec = if let Some(raw) = time_frame.raw_features.as_deref() {
+            self.perceptual_adapters
+                .project_embedding(&ModalityId::time(), raw, dim, &self.device)?
+        } else {
+            time_frame.embedding.clone()
+        };
+        self.last_time_frame = Some(time_frame);
+
         // Build ordered/role-tagged entity sequence (`1 <= M <= MAX_SENSORY_ENTITIES`) so Core v2
         // slot cross-attention distinguishes swapped agent/patient roles even when bag mean matches.
         let sensory_entity_vecs: Vec<Vec<f32>> = if is_idle {
@@ -1067,6 +1366,13 @@ impl CognitiveEngine {
             if entities.is_empty() {
                 entities.push(sensory_vec.clone());
             }
+            if (is_restart_gap || dt_secs >= 10.0)
+                && l2_norm(&time_vec) > 1e-4
+                && entities.len() < MAX_SENSORY_ENTITIES
+            {
+                let time_scale = if is_restart_gap { 0.45 } else { 0.25 };
+                entities.push(time_vec.iter().map(|&v| v * time_scale).collect());
+            }
             entities
         };
 
@@ -1077,7 +1383,7 @@ impl CognitiveEngine {
             0.0
         };
 
-        // 3. GPU-accelerated associative recall (VRAM semantic + Hopfield + CPU Hebbian graph),
+        // 3. GPU-accelerated associative recall (VRAM semantic + recency-weighted Hopfield + CPU Hebbian),
         //    blending workspace mean with the persistent slow-slot context readout.
         let recall_query = if l2_norm(&self.cached_context_state) > 1e-4 {
             blend_unit_vecs(
@@ -1093,7 +1399,12 @@ impl CognitiveEngine {
         let semantic_hits = self
             .vram_index
             .search_semantic_topk(&recall_query, 24, 0.15)?;
-        let hopfield_vec = self.vram_index.hopfield_retrieve(&recall_query, 4.0)?;
+        let hopfield_vec = self.vram_index.hopfield_retrieve_recency_weighted(
+            &recall_query,
+            4.0,
+            now_unix_secs,
+            self.episodic_recency_tau_secs,
+        )?;
         let (memory_vec, recalled_associations) = self.memory.recall_with_candidates(
             &recall_query,
             &working_list,
@@ -1103,19 +1414,21 @@ impl CognitiveEngine {
             Some(&hopfield_vec),
         );
 
-        // 4. Online Hebbian consolidation & rich episodic trace storage (CPU + VRAM).
+        // 4. Online Hebbian consolidation & timestamped episodic trace storage (CPU + VRAM).
         if direct_active.len() >= 2 {
             self.memory.strengthen_hebbian(&direct_active, 0.08, 0.01);
         }
         if !is_idle && qa_answer.is_none() && l2_norm(&sensory_vec) > 1e-4 {
-            self.memory.store_episodic_trace_with_modalities(
+            self.memory.store_episodic_trace_with_modalities_and_timestamp(
                 sensory_vec.clone(),
                 direct_active.clone(),
                 prediction_surprise,
                 self.epoch,
                 epoch_modalities,
+                now_unix_secs,
             );
-            self.vram_index.push_episode(&sensory_vec);
+            self.vram_index
+                .push_episode_with_timestamp(&sensory_vec, now_unix_secs);
         }
 
         // 5. Offline sleep consolidation during extended Idle streaks.
@@ -1455,6 +1768,17 @@ impl CognitiveEngine {
             Tensor::<2>::from_data(TensorData::new(act.to_vec(), [1, ACTION_COND_DIM]), &self.device)
         });
 
+        let dt_ratio = (dt_secs / self.nominal_tick_secs.max(1e-3)).clamp(1.0, 1e6);
+        let dt_cond_t = if dt_ratio > 1.05 {
+            let dt_feats = encode_dt_features(dt_ratio);
+            Some(Tensor::<2>::from_data(
+                TensorData::new(dt_feats.to_vec(), [1, DT_COND_DIM]),
+                &self.device,
+            ))
+        } else {
+            None
+        };
+
         let (next_slots, next_pred, next_context, epistemic_disp_t) =
             self.model.forward_step_single_entities(
                 self.slots.clone(),
@@ -1462,7 +1786,7 @@ impl CognitiveEngine {
                 None,
                 memory_t,
                 action_cond_t,
-                None,
+                dt_cond_t,
                 slot_bias_delta,
             );
 
@@ -1888,6 +2212,37 @@ impl CognitiveEngine {
             });
         }
 
+        // Update temporal timestamps and subjective cognitive time density EMA.
+        let induced_count = actions
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a,
+                    CognitiveAction::InduceConcept { .. }
+                        | CognitiveAction::InducePerceptualConcept { .. }
+                )
+            })
+            .count() as f32;
+        let novel_events = induced_count + if is_novel_step { 0.5 } else { 0.0 };
+        let inst_density = if is_idle {
+            0.0
+        } else {
+            ((prediction_surprise + epistemic_dispersion + novel_events) / dt_secs.max(0.25))
+                .clamp(0.0, 10.0)
+        };
+        let density_alpha = (1.0 - exponential_decay_factor(dt_secs, 5.0)).clamp(0.15, 0.75);
+        self.subjective_time_density =
+            (1.0 - density_alpha) * self.subjective_time_density + density_alpha * inst_density;
+        if !is_idle && source == RelationSource::HumanDirect {
+            self.last_user_unix_secs = now_unix_secs;
+        }
+        if novel_events > 0.0 {
+            self.last_novel_unix_secs = now_unix_secs;
+        }
+        if should_sleep {
+            self.last_sleep_unix_secs = now_unix_secs;
+        }
+
         Ok(EpochTelemetry {
             epoch: self.epoch,
             input_summary,
@@ -1901,9 +2256,9 @@ impl CognitiveEngine {
             policy_probs,
             free_energy,
             epistemic_dispersion,
-            elapsed_dt_secs: 0.0,
-            subjective_time_density: 0.0,
-            timestamp_unix_secs: 0,
+            elapsed_dt_secs: dt_secs,
+            subjective_time_density: self.subjective_time_density,
+            timestamp_unix_secs: now_unix_secs,
             actions,
         })
     }
@@ -4626,5 +4981,174 @@ mod tests {
             slot_diff > 1e-4 && pred_diff > 1e-4,
             "expected live MotorCommand action_cond to modulate workspace slots & prediction: slot_diff={slot_diff}, pred_diff={pred_diff}"
         );
+    }
+
+    #[test]
+    fn working_activation_decay_is_tick_rate_invariant() {
+        let device = Device::flex();
+        device.seed(601);
+        let config = WorkspaceConfig {
+            num_slots: 4,
+            dim: 32,
+            memory_decay: 0.05,
+        };
+        let model = WorkspaceModel::new(&config, &device);
+        let mut mem = seed_english_lexicon(config.dim);
+        let en = LanguageTag::en();
+        let dog_id = mem
+            .induce_anchor_noun(
+                "dog",
+                en.clone(),
+                &noema_core::deterministic_unit_vec(71, config.dim),
+                0,
+            )
+            .unwrap();
+
+        let mut eng_fast = CognitiveEngine::new(model.clone(), mem.clone(), config.clone(), device.clone());
+        let mut eng_slow = CognitiveEngine::new(model, mem, config, device);
+        eng_fast.set_clock_unix_secs(1_700_000_000);
+        eng_slow.set_clock_unix_secs(1_700_000_000);
+
+        eng_fast
+            .step_with_dt(
+                SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "dog".to_string(),
+                },
+                1.0,
+            )
+            .unwrap();
+        eng_slow
+            .step_with_dt(
+                SensoryInput::Utterance {
+                    lang: en,
+                    text: "dog".to_string(),
+                },
+                1.0,
+            )
+            .unwrap();
+
+        // Both advance identically by 2.0 seconds total: 10 ticks @ 0.2s vs 2 ticks @ 1.0s.
+        for _ in 0..10 {
+            eng_fast.step_with_dt(SensoryInput::Idle, 0.2).unwrap();
+        }
+        for _ in 0..2 {
+            eng_slow.step_with_dt(SensoryInput::Idle, 1.0).unwrap();
+        }
+
+        let w_fast = eng_fast.working_activations.get(&dog_id).copied().unwrap_or(0.0);
+        let w_slow = eng_slow.working_activations.get(&dog_id).copied().unwrap_or(0.0);
+        assert!(
+            w_fast > 0.35 && w_slow > 0.35 && (w_fast - w_slow).abs() < 1e-3,
+            "expected tick-rate invariant exponential decay: w_fast={w_fast:.5}, w_slow={w_slow:.5}"
+        );
+    }
+
+    #[test]
+    fn engine_detects_simulated_restart_gap_and_tracks_subjective_density() {
+        let device = Device::flex();
+        device.seed(602);
+        let config = WorkspaceConfig {
+            num_slots: 4,
+            dim: 32,
+            memory_decay: 0.05,
+        };
+        let model = WorkspaceModel::new(&config, &device);
+        let mem = seed_english_lexicon(config.dim);
+        let en = LanguageTag::en();
+        let t0: u64 = 1_700_000_000;
+
+        let mut eng1 = CognitiveEngine::new(model.clone(), mem, config.clone(), device.clone());
+        eng1.set_clock_unix_secs(t0);
+        let t1 = eng1
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "she walked toward valdris".to_string(),
+            })
+            .expect("first utterance succeeds");
+        assert_eq!(t1.timestamp_unix_secs, t0);
+        assert_eq!(eng1.memory().last_observed_unix_secs(), t0);
+
+        let restarted_mem = eng1.memory().clone();
+        let mut eng2 = CognitiveEngine::new(model, restarted_mem, config, device);
+        // Simulate daemon restart 8 hours later.
+        eng2.set_clock_unix_secs(t0 + 28_800);
+        assert!(
+            eng2.last_restart_gap_secs() >= 28_000.0,
+            "expected restart gap detection >= 28000s, got {}",
+            eng2.last_restart_gap_secs()
+        );
+
+        let tel_wake = eng2
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "valdris glows near zaltar".to_string(),
+            })
+            .expect("post-restart utterance succeeds");
+        assert!(
+            tel_wake.elapsed_dt_secs >= 28_000.0,
+            "expected elapsed_dt_secs >= 28000s, got {}",
+            tel_wake.elapsed_dt_secs
+        );
+        assert_eq!(tel_wake.timestamp_unix_secs, t0 + 28_800);
+        assert!(eng2.last_time_frame().is_some());
+
+        // Dense novel utterance right after (dt = 1s) raises subjective_time_density,
+        // and subsequent calm Idle ticks smoothly decay it back down.
+        let dense_tel = eng2
+            .step_with_dt(
+                SensoryInput::Utterance {
+                    lang: en,
+                    text: "kestrel flew over brambleton".to_string(),
+                },
+                1.0,
+            )
+            .expect("novel dense utterance succeeds");
+        let peak_density = dense_tel.subjective_time_density;
+        assert!(peak_density > 0.05, "expected positive density on novel tick, got {peak_density}");
+
+        let mut calm_density = peak_density;
+        for _ in 0..8 {
+            let idle_tel = eng2.step_with_dt(SensoryInput::Idle, 1.0).expect("idle tick");
+            calm_density = idle_tel.subjective_time_density;
+        }
+        assert!(
+            calm_density < peak_density * 0.75,
+            "expected subjective_time_density to decay during Idle: peak={peak_density}, calm={calm_density}"
+        );
+    }
+
+    #[test]
+    fn live_horizon_query_returns_finite_predictions_across_dt() {
+        let device = Device::flex();
+        device.seed(603);
+        let config = WorkspaceConfig {
+            num_slots: 4,
+            dim: 32,
+            memory_decay: 0.05,
+        };
+        let model = WorkspaceModel::new(&config, &device);
+        let mem = seed_english_lexicon(config.dim);
+        let mut engine = CognitiveEngine::new(model, mem, config, device);
+        engine.set_clock_unix_secs(1_700_000_000);
+        engine
+            .step_with_dt(
+                SensoryInput::Utterance {
+                    lang: LanguageTag::en(),
+                    text: "ocean tides rise".to_string(),
+                },
+                1.0,
+            )
+            .expect("initial utterance succeeds");
+
+        for horizon in [1.0f32, 4.0, 16.0] {
+            let (pred, disp) = engine
+                .predict_at_horizon_secs(horizon)
+                .expect("horizon prediction succeeds");
+            assert_eq!(pred.len(), 32);
+            assert!(pred.iter().all(|v| v.is_finite()));
+            assert!(l2_norm(&pred) > 0.99);
+            assert!(disp.is_finite() && (0.0..=2.0).contains(&disp));
+        }
     }
 }

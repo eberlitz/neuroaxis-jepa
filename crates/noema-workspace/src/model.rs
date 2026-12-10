@@ -614,6 +614,14 @@ impl WorkspaceModel {
         (next_slots, pred_next)
     }
 
+    /// Projects batched latent states `[B, D]` into asymmetric quasimetric progression
+    /// coordinates `[B, PROGRESS_DIM]`.
+    pub fn project_progress_coords(&self, states: Tensor<2>) -> Tensor<2> {
+        let d = self.dim;
+        let normed = l2_normalize_rows(states, d);
+        self.progress_head.forward(normed)
+    }
+
     /// Saves workspace weights in Burn `.bpk` format via [`ModuleRecord`].
     pub fn save_checkpoint(&self, path: &Path) -> Result<(), WorkspaceError> {
         if let Some(parent) = path.parent() {

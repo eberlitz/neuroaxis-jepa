@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use noema_core::{
     ConceptId, LanguageTag, ModalityId, PartOfSpeech, SemanticCategory, SemanticRelationKind,
-    normalize_token,
+    current_unix_secs, format_relative_duration, normalize_token,
 };
 use noema_memory::{AssociativeMemory, RelationSource};
 
@@ -48,6 +48,18 @@ pub enum MemoryQueryKind {
     },
     RecallEpisodic {
         modality_filter: Option<ModalityId>,
+    },
+    HowLongAgo {
+        surface: String,
+        target: Option<ConceptId>,
+    },
+    HappenedBefore {
+        surface: String,
+        target: Option<ConceptId>,
+    },
+    HappenedAfter {
+        surface: String,
+        target: Option<ConceptId>,
     },
 }
 
@@ -153,12 +165,121 @@ pub fn parse_memory_query(
         || cleaned.starts_with("do que ")
         || cleaned.starts_with("o que ")
         || cleaned.starts_with("do que você")
-        || cleaned.starts_with("do que voce");
+        || cleaned.starts_with("do que voce")
+        || cleaned.starts_with("há quanto tempo")
+        || cleaned.starts_with("ha quanto tempo")
+        || cleaned.starts_with("quanto tempo faz")
+        || cleaned.starts_with("quando ");
     let query_lang = if detect_pt {
         LanguageTag::pt()
     } else {
         lang.clone()
     };
+
+    // 0. Temporal & sequence episodic queries (checked before generic `"o que aconteceu antes"`).
+    for prefix in [
+        "what happened before ",
+        "what occurred before ",
+        "what came before ",
+        "o que aconteceu antes de ",
+        "o que aconteceu antes do ",
+        "o que aconteceu antes da ",
+        "o que aconteceu antes dos ",
+        "o que aconteceu antes das ",
+        "o que veio antes de ",
+        "o que veio antes do ",
+        "o que veio antes da ",
+    ] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            let surf = strip_leading_article(rest, detect_pt).to_string();
+            if !surf.is_empty() {
+                let target = resolve_query_target(memory, &query_lang, &surf);
+                return Some((
+                    MemoryQueryKind::HappenedBefore {
+                        surface: surf,
+                        target,
+                    },
+                    query_lang,
+                ));
+            }
+        }
+    }
+    for prefix in [
+        "what happened after ",
+        "what occurred after ",
+        "what came after ",
+        "o que aconteceu depois de ",
+        "o que aconteceu depois do ",
+        "o que aconteceu depois da ",
+        "o que aconteceu depois dos ",
+        "o que aconteceu depois das ",
+        "o que veio depois de ",
+        "o que veio depois do ",
+        "o que veio depois da ",
+    ] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            let surf = strip_leading_article(rest, detect_pt).to_string();
+            if !surf.is_empty() {
+                let target = resolve_query_target(memory, &query_lang, &surf);
+                return Some((
+                    MemoryQueryKind::HappenedAfter {
+                        surface: surf,
+                        target,
+                    },
+                    query_lang,
+                ));
+            }
+        }
+    }
+    for prefix in [
+        "how long ago did you last see ",
+        "how long ago did you see ",
+        "how long ago did you hear ",
+        "how long ago did we talk about ",
+        "how long ago did ",
+        "how long ago was ",
+        "how long ago ",
+        "when did you last see ",
+        "when did you see ",
+        "when did you hear ",
+        "when did we talk about ",
+        "when did ",
+        "when was ",
+        "há quanto tempo você viu ",
+        "ha quanto tempo voce viu ",
+        "há quanto tempo falamos de ",
+        "ha quanto tempo falamos de ",
+        "há quanto tempo falamos sobre ",
+        "ha quanto tempo falamos sobre ",
+        "há quanto tempo foi ",
+        "ha quanto tempo foi ",
+        "há quanto tempo ",
+        "ha quanto tempo ",
+        "quando você viu ",
+        "quando voce viu ",
+        "quando foi ",
+    ] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            let trimmed = rest
+                .trim()
+                .trim_end_matches(" happened")
+                .trim_end_matches(" happen")
+                .trim_end_matches(" occurred")
+                .trim_end_matches(" occur")
+                .trim();
+            let surf = strip_leading_article(trimmed, detect_pt).to_string();
+            if !surf.is_empty() {
+                let target = resolve_query_target(memory, &query_lang, &surf);
+                return Some((
+                    MemoryQueryKind::HowLongAgo {
+                        surface: surf,
+                        target,
+                    },
+                    query_lang,
+                ));
+            }
+        }
+    }
 
     // 1. Episodic recall queries (vision / audio / general).
     for prefix in [
@@ -1010,12 +1131,230 @@ fn answer_typed_chain_query(
     }
 }
 
+/// Helper formatting how long ago `target` was last experienced against `now_unix_secs`.
+fn answer_how_long_ago(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    surface: &str,
+    target: Option<ConceptId>,
+    now_unix_secs: u64,
+) -> MemoryQaResult {
+    let is_pt = lang.as_str() == "pt";
+    let Some(raw_cid) = target else {
+        let answer = if is_pt {
+            format!("ainda não conheço '{surface}' nem tenho registro temporal na memória.")
+        } else {
+            format!("I do not recognize '{surface}' or have a timestamped memory of it yet.")
+        };
+        return MemoryQaResult {
+            kind: MemoryQueryKind::HowLongAgo {
+                surface: surface.to_string(),
+                target: None,
+            },
+            answer,
+            active_concepts: Vec::new(),
+            target_concept: None,
+            grounded: false,
+        };
+    };
+
+    let cid = memory.canonical_id(raw_cid);
+    let lbl = clean_label(&memory.label_for(cid, lang));
+    let Some(ep) = memory.latest_episode_for_concept(cid) else {
+        let answer = if is_pt {
+            format!("conheço '{lbl}', mas ainda não o observei em nenhum episódio recente.")
+        } else {
+            format!("I know '{lbl}', but I have not observed it in any stored episode yet.")
+        };
+        return MemoryQaResult {
+            kind: MemoryQueryKind::HowLongAgo {
+                surface: surface.to_string(),
+                target: Some(cid),
+            },
+            answer,
+            active_concepts: vec![(cid, 0.85)],
+            target_concept: Some(cid),
+            grounded: false,
+        };
+    };
+
+    let answer = if ep.timestamp_unix_secs > 0 && now_unix_secs >= ep.timestamp_unix_secs {
+        let delta = now_unix_secs - ep.timestamp_unix_secs;
+        let dur = format_relative_duration(delta, is_pt);
+        if is_pt {
+            format!("observei '{lbl}' pela última vez {dur} (época {}).", ep.origin_epoch)
+        } else {
+            format!("I last observed '{lbl}' {dur} (epoch {}).", ep.origin_epoch)
+        }
+    } else if is_pt {
+        format!("observei '{lbl}' na época {} (sem carimbo de tempo real).", ep.origin_epoch)
+    } else {
+        format!("I observed '{lbl}' at epoch {} (no wall-clock timestamp recorded).", ep.origin_epoch)
+    };
+
+    MemoryQaResult {
+        kind: MemoryQueryKind::HowLongAgo {
+            surface: surface.to_string(),
+            target: Some(cid),
+        },
+        answer,
+        active_concepts: vec![(cid, 1.0)],
+        target_concept: Some(cid),
+        grounded: true,
+    }
+}
+
+/// Helper listing concepts observed immediately before or after `target` across episodic traces.
+fn answer_happened_relative(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    surface: &str,
+    target: Option<ConceptId>,
+    is_before: bool,
+) -> MemoryQaResult {
+    let is_pt = lang.as_str() == "pt";
+    let make_kind = |tgt: Option<ConceptId>| {
+        if is_before {
+            MemoryQueryKind::HappenedBefore {
+                surface: surface.to_string(),
+                target: tgt,
+            }
+        } else {
+            MemoryQueryKind::HappenedAfter {
+                surface: surface.to_string(),
+                target: tgt,
+            }
+        }
+    };
+
+    let Some(raw_cid) = target else {
+        let answer = if is_pt {
+            format!("não encontrei '{surface}' na memória episódica para comparar a ordem temporal.")
+        } else {
+            format!("I have no episodic record of '{surface}' to check sequence order yet.")
+        };
+        return MemoryQaResult {
+            kind: make_kind(None),
+            answer,
+            active_concepts: Vec::new(),
+            target_concept: None,
+            grounded: false,
+        };
+    };
+
+    let cid = memory.canonical_id(raw_cid);
+    let lbl = clean_label(&memory.label_for(cid, lang));
+    let neighbors = if is_before {
+        memory.episodes_before_concept(cid, 3)
+    } else {
+        memory.episodes_after_concept(cid, 3)
+    };
+
+    let mut seen: HashSet<ConceptId> = HashSet::new();
+    seen.insert(cid);
+    let mut items: Vec<(ConceptId, String, u64)> = Vec::new();
+    let mut active_concepts: Vec<(ConceptId, f32)> = vec![(cid, 0.90)];
+
+    for ep in neighbors {
+        let mut ep_concepts = ep.active_concepts.clone();
+        ep_concepts.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (raw_neighbor, w) in ep_concepts {
+            let nbr_cid = memory.canonical_id(raw_neighbor);
+            if !seen.insert(nbr_cid) {
+                continue;
+            }
+            let Some(node) = memory.concept(nbr_cid) else {
+                continue;
+            };
+            if matches!(
+                node.canonical_pos,
+                PartOfSpeech::Determiner | PartOfSpeech::Conjunction | PartOfSpeech::Pronoun
+            ) && node.category == SemanticCategory::Abstract
+            {
+                continue;
+            }
+            let nbr_lbl = clean_label(&memory.label_for(nbr_cid, lang));
+            items.push((nbr_cid, nbr_lbl, ep.origin_epoch));
+            active_concepts.push((nbr_cid, w.clamp(0.55, 1.0)));
+            if items.len() >= 4 {
+                break;
+            }
+        }
+        if items.len() >= 4 {
+            break;
+        }
+    }
+
+    if items.is_empty() {
+        let answer = if is_before {
+            if is_pt {
+                format!("não há episódios registrados antes de '{lbl}' na memória.")
+            } else {
+                format!("I have no stored episodes recorded before '{lbl}' yet.")
+            }
+        } else if is_pt {
+            format!("não há episódios registrados depois de '{lbl}' na memória.")
+        } else {
+            format!("I have no stored episodes recorded after '{lbl}' yet.")
+        };
+        return MemoryQaResult {
+            kind: make_kind(Some(cid)),
+            answer,
+            active_concepts,
+            target_concept: Some(cid),
+            grounded: false,
+        };
+    }
+
+    let formatted: Vec<String> = items
+        .iter()
+        .map(|(_, l, ep)| {
+            if is_pt {
+                format!("{l} (época {ep})")
+            } else {
+                format!("{l} (epoch {ep})")
+            }
+        })
+        .collect();
+    let answer = if is_before {
+        if is_pt {
+            format!("antes de '{lbl}', observei: {}.", formatted.join(", "))
+        } else {
+            format!("before '{lbl}', I observed: {}.", formatted.join(", "))
+        }
+    } else if is_pt {
+        format!("depois de '{lbl}', observei: {}.", formatted.join(", "))
+    } else {
+        format!("after '{lbl}', I observed: {}.", formatted.join(", "))
+    };
+
+    MemoryQaResult {
+        kind: make_kind(Some(cid)),
+        answer,
+        active_concepts,
+        target_concept: Some(cid),
+        grounded: true,
+    }
+}
+
 /// Attempts to answer `text` (in `lang`) directly against [`AssociativeMemory`]'s
-/// relational graph (`ConceptRelation`) and episodic Modern Hopfield buffer (`EpisodicTrace`).
+/// relational graph (`ConceptRelation`) and episodic Modern Hopfield buffer (`EpisodicTrace`)
+/// using the current wall clock.
 pub fn try_answer_memory_query(
     memory: &AssociativeMemory,
     lang: &LanguageTag,
     text: &str,
+) -> Option<MemoryQaResult> {
+    try_answer_memory_query_at(memory, lang, text, current_unix_secs())
+}
+
+/// Attempts to answer `text` (in `lang`) against [`AssociativeMemory`] at explicit Unix clock
+/// timestamp `now_unix_secs` (enabling deterministic relative-time Q&A testing).
+pub fn try_answer_memory_query_at(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    text: &str,
+    now_unix_secs: u64,
 ) -> Option<MemoryQaResult> {
     let (kind, query_lang) = parse_memory_query(memory, lang, text)?;
     let res = match &kind {
@@ -1071,6 +1410,15 @@ pub fn try_answer_memory_query(
         ),
         MemoryQueryKind::RecallEpisodic { modality_filter } => {
             answer_recall_episodic(memory, &query_lang, modality_filter.clone())
+        }
+        MemoryQueryKind::HowLongAgo { surface, target } => {
+            answer_how_long_ago(memory, &query_lang, surface, *target, now_unix_secs)
+        }
+        MemoryQueryKind::HappenedBefore { surface, target } => {
+            answer_happened_relative(memory, &query_lang, surface, *target, true)
+        }
+        MemoryQueryKind::HappenedAfter { surface, target } => {
+            answer_happened_relative(memory, &query_lang, surface, *target, false)
         }
     };
     Some(res)
@@ -1287,5 +1635,90 @@ mod tests {
             "expected HumanDirect 'towards' ahead of 8 Dictionary hyponyms, got: {}",
             res.answer
         );
+    }
+
+    #[test]
+    fn temporal_qa_answers_how_long_ago_before_and_after_in_en_and_pt_and_refuses_unknown() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let pt = LanguageTag::pt();
+
+        let dog = mem
+            .induce_anchor_noun("dog", en.clone(), &deterministic_unit_vec(101, 32), 1)
+            .unwrap();
+        mem.bind_lexeme_hebbian("cão", pt.clone(), dog, 0.96);
+        let rain = mem
+            .induce_anchor_noun("rain", en.clone(), &deterministic_unit_vec(102, 32), 1)
+            .unwrap();
+        let rainbow = mem
+            .induce_anchor_noun("rainbow", en.clone(), &deterministic_unit_vec(103, 32), 1)
+            .unwrap();
+
+        mem.store_episodic_trace_with_modalities_and_timestamp(
+            deterministic_unit_vec(101, 32),
+            vec![(dog, 1.0)],
+            0.3,
+            10,
+            vec![ModalityId::vision()],
+            10_000,
+        );
+        mem.store_episodic_trace_with_modalities_and_timestamp(
+            deterministic_unit_vec(102, 32),
+            vec![(rain, 1.0)],
+            0.4,
+            11,
+            vec![ModalityId::audio()],
+            10_300,
+        );
+        mem.store_episodic_trace_with_modalities_and_timestamp(
+            deterministic_unit_vec(103, 32),
+            vec![(rainbow, 1.0)],
+            0.5,
+            12,
+            vec![ModalityId::vision()],
+            10_600,
+        );
+
+        let now = 11_200u64;
+        let ago_en =
+            try_answer_memory_query_at(&mem, &en, "How long ago did you see dog?", now)
+                .expect("how long ago EN");
+        assert!(
+            ago_en.grounded && ago_en.answer.contains("20m ago"),
+            "got: {}",
+            ago_en.answer
+        );
+
+        let ago_pt =
+            try_answer_memory_query_at(&mem, &pt, "Há quanto tempo você viu cão?", now)
+                .expect("how long ago PT");
+        assert!(
+            ago_pt.grounded && ago_pt.answer.contains("há 20 min"),
+            "got: {}",
+            ago_pt.answer
+        );
+
+        let before_en =
+            try_answer_memory_query_at(&mem, &en, "What happened before rain?", now)
+                .expect("before EN");
+        assert!(
+            before_en.grounded && before_en.answer.contains("dog"),
+            "got: {}",
+            before_en.answer
+        );
+
+        let after_pt =
+            try_answer_memory_query_at(&mem, &pt, "O que aconteceu depois de rain?", now)
+                .expect("after PT");
+        assert!(
+            after_pt.grounded && after_pt.answer.contains("rainbow"),
+            "got: {}",
+            after_pt.answer
+        );
+
+        let unk =
+            try_answer_memory_query_at(&mem, &en, "How long ago did you see unicorn?", now)
+                .expect("unknown temporal refusal");
+        assert!(!unk.grounded, "expected grounded=false for unknown unicorn");
     }
 }

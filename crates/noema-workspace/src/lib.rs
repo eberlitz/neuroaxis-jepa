@@ -53,8 +53,8 @@ pub use hardware_bridge::{
 };
 pub use input_pipeline::{
     AudioInputPipeline, InputPipeline, PerceptualFrameOutcome, SensorInputPipeline,
-    TextInputPipeline, VisionInputPipeline, default_match_threshold, process_perceptual_frame,
-    project_numeric_bands,
+    TextInputPipeline, TimeInputPipeline, TimeObservation, VisionInputPipeline,
+    default_match_threshold, process_perceptual_frame, project_numeric_bands,
 };
 pub use model::{
     WorkspaceConfig, WorkspaceError, WorkspaceModel, WorkspaceStepOutput, quasimetric_from_coords,
@@ -93,7 +93,10 @@ pub use policy::{
     PolicyEpochReport, PolicyEpisodeSample, PolicyTrainConfig, build_policy_training_dataset,
     evaluate_active_inference_policy, ranked_policy_probs, train_active_inference_policy,
 };
-pub use qa::{MemoryQaResult, MemoryQueryKind, parse_memory_query, try_answer_memory_query};
+pub use qa::{
+    MemoryQaResult, MemoryQueryKind, parse_memory_query, try_answer_memory_query,
+    try_answer_memory_query_at,
+};
 pub use daemon::{
     DaemonConfig, DaemonMetricSample, DaemonStatus, DaemonStopSummary, NoemaDaemon, StudyJobKind,
     StudyJobSpec, StudyQueueState, read_metrics_history, study_jobs_from_curriculum,

@@ -16,7 +16,7 @@ use noema_core::{
 use noema_memory::AssociativeMemory;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel};
+use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel, quasimetric_from_coords};
 use crate::perceptual_adapter::PerceptualAdapterBank;
 use crate::policy::{
     ActiveInferencePolicy, NUM_POLICY_ACTIONS, PolicyCueFeatures, PolicyEpisodeSample,
@@ -59,6 +59,9 @@ fn default_max_perceptual_drift() -> f32 {
 fn default_lambda_jepa_sigreg() -> f32 {
     1.20
 }
+fn default_lambda_jepa_temporal() -> f32 {
+    0.15
+}
 
 /// Hyperparameters controlling mixed-replay neural consolidation during offline sleep.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +76,8 @@ pub struct SleepPlasticityConfig {
     pub lambda_jepa_distill: f32,
     #[serde(default = "default_lambda_jepa_sigreg")]
     pub lambda_jepa_sigreg: f32,
+    #[serde(default = "default_lambda_jepa_temporal")]
+    pub lambda_jepa_temporal: f32,
     pub min_live_policy_samples: usize,
     pub policy_steps: usize,
     pub policy_lr: f64,
@@ -110,6 +115,7 @@ impl Default for SleepPlasticityConfig {
             jepa_lr: 2.0e-3,
             lambda_jepa_distill: 0.9,
             lambda_jepa_sigreg: default_lambda_jepa_sigreg(),
+            lambda_jepa_temporal: default_lambda_jepa_temporal(),
             min_live_policy_samples: 12,
             policy_steps: 18,
             policy_lr: 2.0e-3,
@@ -1344,6 +1350,51 @@ impl SleepPlasticityEngine {
             burn::tensor::TensorData::new(init_slots_flat, [b_live, k, d]),
             &train_device,
         );
+
+        let temporal_tensors: Option<(Tensor<2>, Tensor<2>, Tensor<1>)> =
+            if self.config.lambda_jepa_temporal > 0.0 {
+                let raw_pairs = memory.timestamped_episode_pairs(16);
+                let mut za_flat = Vec::new();
+                let mut zb_flat = Vec::new();
+                let mut tgt_flat = Vec::new();
+                let episodes = memory.episodes();
+                for (ia, ib, dt_secs) in raw_pairs {
+                    if let (Some(ep_a), Some(ep_b)) = (episodes.get(ia), episodes.get(ib)) {
+                        if ep_a.context_vec.len() == d
+                            && ep_b.context_vec.len() == d
+                            && l2_norm(&ep_a.context_vec) > 1e-4
+                            && l2_norm(&ep_b.context_vec) > 1e-4
+                        {
+                            za_flat.extend_from_slice(&ep_a.context_vec);
+                            zb_flat.extend_from_slice(&ep_b.context_vec);
+                            let target = ((1.0 + dt_secs.max(0.0)).ln() * 0.20).clamp(0.05, 2.0);
+                            tgt_flat.push(target);
+                        }
+                    }
+                }
+                let np = tgt_flat.len();
+                if np > 0 {
+                    Some((
+                        Tensor::<2>::from_data(
+                            burn::tensor::TensorData::new(za_flat, [np, d]),
+                            &train_device,
+                        ),
+                        Tensor::<2>::from_data(
+                            burn::tensor::TensorData::new(zb_flat, [np, d]),
+                            &train_device,
+                        ),
+                        Tensor::<1>::from_data(
+                            burn::tensor::TensorData::new(tgt_flat, [np]),
+                            &train_device,
+                        ),
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
         let mut loss_before = 0.0f32;
         let mut loss_after = 0.0f32;
         let mut last_drift = 0.0f32;
@@ -1419,6 +1470,19 @@ impl SleepPlasticityEngine {
                 (live_total + distill_loss * self.config.lambda_jepa_distill, ds)
             } else {
                 (live_total, 0.0)
+            };
+
+            let total_loss = if let Some((za_t, zb_t, tgt_t)) = &temporal_tensors {
+                let pa = cand.project_progress_coords(za_t.clone());
+                let pb = cand.project_progress_coords(zb_t.clone());
+                let d_fwd = quasimetric_from_coords(pa.clone(), pb.clone());
+                let d_bwd = quasimetric_from_coords(pb, pa);
+                let order_hinge = activation::relu(d_fwd.clone() - d_bwd + 0.35).mean();
+                let fwd_cal = (d_fwd - tgt_t.clone()).square().mean();
+                let temporal_loss = order_hinge * 0.5 + fwd_cal;
+                total_loss + temporal_loss * self.config.lambda_jepa_temporal
+            } else {
+                total_loss
             };
 
             let pred_s = live_pred
@@ -2342,6 +2406,92 @@ mod tests {
         assert!(
             probs[PolicyActionKind::InternalRuminate.index()] > 0.70,
             "expected calm Idle InternalRuminate > 0.70 after policy anchor refresh, got {probs:?}"
+        );
+    }
+
+    #[test]
+    fn sleep_consolidate_jepa_supervises_temporal_progress_without_rollback() {
+        let device = Device::flex();
+        device.seed(415);
+        let ws_cfg = WorkspaceConfig {
+            num_slots: 4,
+            dim: 32,
+            memory_decay: 0.05,
+        };
+        let mut model = WorkspaceModel::new(&ws_cfg, &device);
+        let mut policy = ActiveInferencePolicy::new(&crate::policy::PolicyConfig::for_dim(32), &device);
+        let mut mem = seed_english_lexicon(32);
+
+        let vecs: Vec<Vec<f32>> = (0..4)
+            .map(|i| deterministic_unit_vec(stable_hash(format!("temp_ep_{i}").as_bytes()), 32))
+            .collect();
+        let timestamps = [1_000u64, 1_010, 1_100, 2_000];
+        for (i, (v, &ts)) in vecs.iter().zip(timestamps.iter()).enumerate() {
+            mem.store_episodic_trace_with_modalities_and_timestamp(
+                v.clone(),
+                Vec::new(),
+                0.55,
+                (i as u64) + 1,
+                vec![ModalityId::text()],
+                ts,
+            );
+        }
+
+        let mut engine = SleepPlasticityEngine::new(
+            32,
+            SleepPlasticityConfig {
+                window_len: 8,
+                window_stride: 4,
+                min_live_jepa_windows: 2,
+                min_jepa_surprise: 0.20,
+                jepa_steps: 14,
+                jepa_lr: 4e-3,
+                lambda_jepa_temporal: 0.50,
+                ..Default::default()
+            },
+        );
+        let zero_ws = vec![0.0; 32];
+        for tick in 0..16u64 {
+            let s = &vecs[(tick as usize) % 4];
+            engine.observe_step(
+                s,
+                &zero_ws,
+                s,
+                s,
+                PolicyCueFeatures::default(),
+                PolicyActionKind::FocusAssociation,
+                false,
+                true,
+                1.2,
+                tick,
+            );
+        }
+
+        let _ = engine
+            .consolidate_sleep(&mut model, &mut policy, &ws_cfg, &mem, &device)
+            .expect("sleep temporal consolidation succeeds");
+        assert!(engine.stats().jepa_updates >= 1);
+        assert_eq!(engine.stats().jepa_rollbacks, 0);
+
+        let infer = device.clone().without_autodiff();
+        let valid = model.valid().to_device(&infer);
+        let pa = valid.project_progress_coords(Tensor::<2>::from_data(
+            TensorData::new(vecs[0].clone(), [1, 32]),
+            &infer,
+        ));
+        let pb = valid.project_progress_coords(Tensor::<2>::from_data(
+            TensorData::new(vecs[3].clone(), [1, 32]),
+            &infer,
+        ));
+        let d_fwd = quasimetric_from_coords(pa.clone(), pb.clone())
+            .try_into_scalar::<f32>()
+            .expect("d_fwd scalar");
+        let d_bwd = quasimetric_from_coords(pb, pa)
+            .try_into_scalar::<f32>()
+            .expect("d_bwd scalar");
+        assert!(
+            d_fwd + 0.01 < d_bwd,
+            "expected sleep temporal replay to make progress head asymmetric d(early->late) < d(late->early): d_fwd={d_fwd:.4}, d_bwd={d_bwd:.4}"
         );
     }
 }

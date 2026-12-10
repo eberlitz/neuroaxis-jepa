@@ -1140,6 +1140,7 @@ impl CognitiveRuntime {
         let builder = std::thread::Builder::new().name("noema-cognitive-loop".to_string());
         let join_handle = builder
             .spawn(move || {
+                engine.set_real_time_subsecond_dt(true);
                 let init_period = if tick_hz <= 0.0 || !tick_hz.is_finite() {
                     Duration::ZERO
                 } else {
