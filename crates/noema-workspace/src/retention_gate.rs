@@ -115,6 +115,26 @@ impl Default for SleepRetentionReport {
     }
 }
 
+/// CPU/memory anchor retention snapshot evaluated prior to neural sleep updates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryAnchorSnapshot {
+    pub recall_retention: f32,
+    pub domain_retentions: BTreeMap<String, f32>,
+    pub worst_domain_retention: f32,
+    pub worst_domain: Option<String>,
+}
+
+impl Default for MemoryAnchorSnapshot {
+    fn default() -> Self {
+        Self {
+            recall_retention: 1.0,
+            domain_retentions: BTreeMap::new(),
+            worst_domain_retention: 1.0,
+            worst_domain: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ConceptAnchorProbe {
     concept_id: ConceptId,
@@ -563,23 +583,12 @@ impl SleepRetentionGate {
         }
     }
 
-    /// Runs the full post-sleep safety retention gate and returns a [`SleepRetentionReport`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn evaluate(
-        &self,
-        model: &WorkspaceModel,
-        policy: &ActiveInferencePolicy,
-        rim_pool: &DynamicRimPool,
-        adapters: &PerceptualAdapterBank,
-        memory: &AssociativeMemory,
-        ws_cfg: &WorkspaceConfig,
-        device: &Device,
-    ) -> Result<SleepRetentionReport, WorkspaceError> {
+    /// Evaluates CPU/memory concept, per-domain prototype, and Hebbian neighborhood retention.
+    pub fn evaluate_memory_anchors(&self, memory: &AssociativeMemory) -> MemoryAnchorSnapshot {
         if !self.config.enabled || !self.initialized {
-            return Ok(SleepRetentionReport::default());
+            return MemoryAnchorSnapshot::default();
         }
 
-        // 1. Concept, per-domain/per-modality prototype, & Hebbian neighborhood retention.
         let en = LanguageTag::en();
         let mut domain_counts: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
         let recall_retention = if self.concept_anchors.is_empty() {
@@ -649,6 +658,55 @@ impl SleepRetentionGate {
             domain_retentions.insert(dom.to_string(), ratio);
         }
 
+        MemoryAnchorSnapshot {
+            recall_retention,
+            domain_retentions,
+            worst_domain_retention,
+            worst_domain,
+        }
+    }
+
+    /// Runs the full post-sleep safety retention gate against strict absolute thresholds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate(
+        &self,
+        model: &WorkspaceModel,
+        policy: &ActiveInferencePolicy,
+        rim_pool: &DynamicRimPool,
+        adapters: &PerceptualAdapterBank,
+        memory: &AssociativeMemory,
+        ws_cfg: &WorkspaceConfig,
+        device: &Device,
+    ) -> Result<SleepRetentionReport, WorkspaceError> {
+        self.evaluate_with_pre_sleep(model, policy, rim_pool, adapters, memory, ws_cfg, device, None)
+    }
+
+    /// Runs the full post-sleep safety retention gate, optionally comparing concept/domain anchor
+    /// retention against a pre-sleep [`MemoryAnchorSnapshot`] so pre-existing wakefulness drift
+    /// cannot trap subsequent sleep cycles in an infinite neural rollback loop.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_with_pre_sleep(
+        &self,
+        model: &WorkspaceModel,
+        policy: &ActiveInferencePolicy,
+        rim_pool: &DynamicRimPool,
+        adapters: &PerceptualAdapterBank,
+        memory: &AssociativeMemory,
+        ws_cfg: &WorkspaceConfig,
+        device: &Device,
+        pre_mem: Option<&MemoryAnchorSnapshot>,
+    ) -> Result<SleepRetentionReport, WorkspaceError> {
+        if !self.config.enabled || !self.initialized {
+            return Ok(SleepRetentionReport::default());
+        }
+
+        // 1. Concept, per-domain/per-modality prototype, & Hebbian neighborhood retention.
+        let mem_snap = self.evaluate_memory_anchors(memory);
+        let recall_retention = mem_snap.recall_retention;
+        let domain_retentions = mem_snap.domain_retentions;
+        let worst_domain_retention = mem_snap.worst_domain_retention;
+        let worst_domain = mem_snap.worst_domain;
+
         // 2. JEPA stability & energy bounds.
         let (jepa_finite, cur_surp, max_energy) =
             eval_jepa_probes(&self.jepa_episodes, model, ws_cfg, device)?;
@@ -717,17 +775,38 @@ impl SleepRetentionGate {
 
         let mut reasons = Vec::new();
         if recall_retention < self.config.min_recall_retention {
-            reasons.push(format!(
-                "recall_retention {:.2} < {:.2}",
-                recall_retention, self.config.min_recall_retention
-            ));
-        }
-        if let Some(ref dom) = worst_domain {
-            if worst_domain_retention < self.config.min_domain_retention {
+            let regressed = match pre_mem {
+                None => true,
+                Some(pre) => {
+                    pre.recall_retention >= self.config.min_recall_retention
+                        || recall_retention < pre.recall_retention - 1e-4
+                }
+            };
+            if regressed {
                 reasons.push(format!(
-                    "domain '{dom}' retention {:.2} < {:.2}",
-                    worst_domain_retention, self.config.min_domain_retention
+                    "recall_retention {:.2} < {:.2}",
+                    recall_retention, self.config.min_recall_retention
                 ));
+            }
+        }
+        for (dom, &ratio) in &domain_retentions {
+            if ratio < self.config.min_domain_retention {
+                let regressed = match pre_mem {
+                    None => true,
+                    Some(pre) => match pre.domain_retentions.get(dom) {
+                        None => true,
+                        Some(&pre_ratio) => {
+                            pre_ratio >= self.config.min_domain_retention
+                                || ratio < pre_ratio - 1e-4
+                        }
+                    },
+                };
+                if regressed {
+                    reasons.push(format!(
+                        "domain '{dom}' retention {:.2} < {:.2}",
+                        ratio, self.config.min_domain_retention
+                    ));
+                }
             }
         }
         if !jepa_finite {
@@ -1096,5 +1175,89 @@ mod tests {
         assert!(!rep.passed);
         assert_eq!(rep.worst_domain.as_deref(), Some("audio"));
         assert!((rep.worst_domain_retention - 0.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn pre_sleep_baseline_prevents_infinite_rollback_loop_while_still_catching_new_regressions() {
+        let device = Device::flex();
+        device.seed(23);
+        let ws_cfg = WorkspaceConfig::default();
+        let dim = ws_cfg.dim;
+        let en = LanguageTag::en();
+
+        let mut mem = seed_english_lexicon(dim);
+        let model = WorkspaceModel::new(&ws_cfg, &device);
+        let policy = ActiveInferencePolicy::new(&PolicyConfig::for_dim(dim), &device);
+        let rim_pool = DynamicRimPool::new(
+            RimSpecialistBank::new(&RimConfig::for_dim(dim), &device),
+            NeurogenesisConfig::default(),
+        );
+        let adapters = PerceptualAdapterBank::new();
+
+        let mut gate = SleepRetentionGate::new(SleepRetentionConfig::default());
+        gate.ensure_initialized(&model, &policy, &rim_pool, &mem, &ws_cfg, &device)
+            .expect("init retention gate");
+
+        let words = ["ocean", "beach", "forest", "walk"];
+        let mut protos = Vec::new();
+        for (idx, w) in words.iter().enumerate() {
+            let cid = mem.lookup_lexeme(&en, w).expect("word")[0].0;
+            let p = deterministic_unit_vec(9000 + idx as u64, dim);
+            mem.set_modality_prototype(cid, ModalityId::audio(), p.clone())
+                .expect("set audio proto");
+            protos.push((cid, p));
+        }
+        gate.refresh_domain_anchors(&mem, dim);
+        assert_eq!(gate.domain_anchor_count(RetentionDomain::Audio), 4);
+
+        // Simulate two audio anchors having drifted below threshold BEFORE sleep starts (0.50).
+        for &(cid, ref p) in protos.iter().take(2) {
+            let flipped: Vec<f32> = p.iter().map(|v| -v).collect();
+            mem.set_modality_prototype(cid, ModalityId::audio(), flipped)
+                .expect("corrupt pre-sleep audio");
+        }
+
+        let pre_mem = gate.evaluate_memory_anchors(&mem);
+        assert!((pre_mem.domain_retentions["audio"] - 0.50).abs() < 1e-4);
+
+        // Without further degradation during sleep, `evaluate_with_pre_sleep` passes while still reporting 0.50 honestly.
+        let rep_steady = gate
+            .evaluate_with_pre_sleep(
+                &model,
+                &policy,
+                &rim_pool,
+                &adapters,
+                &mem,
+                &ws_cfg,
+                &device,
+                Some(&pre_mem),
+            )
+            .expect("steady eval");
+        assert!(
+            rep_steady.passed,
+            "unchanged pre-sleep audio=0.50 must not trap sleep in infinite rollback: {:?}",
+            rep_steady.failure_reason
+        );
+        assert!((rep_steady.domain_retentions["audio"] - 0.50).abs() < 1e-4);
+
+        // If sleep causes a NEW drop (0.50 -> 0.25), the gate must catch it and fail cleanly.
+        let (cid3, ref p3) = protos[2];
+        let flipped3: Vec<f32> = p3.iter().map(|v| -v).collect();
+        mem.set_modality_prototype(cid3, ModalityId::audio(), flipped3)
+            .expect("corrupt 3rd audio during sleep");
+        let rep_regressed = gate
+            .evaluate_with_pre_sleep(
+                &model,
+                &policy,
+                &rim_pool,
+                &adapters,
+                &mem,
+                &ws_cfg,
+                &device,
+                Some(&pre_mem),
+            )
+            .expect("regressed eval");
+        assert!(!rep_regressed.passed);
+        assert!((rep_regressed.domain_retentions["audio"] - 0.25).abs() < 1e-4);
     }
 }

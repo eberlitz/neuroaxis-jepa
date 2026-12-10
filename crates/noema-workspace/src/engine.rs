@@ -1036,6 +1036,7 @@ impl CognitiveEngine {
             )?;
             self.retention_gate
                 .refresh_domain_anchors(&self.memory, self.config.dim);
+            let pre_mem_snapshot = self.retention_gate.evaluate_memory_anchors(&self.memory);
 
             let prev_model = self.model.clone();
             let prev_policy = self.policy.clone();
@@ -1092,7 +1093,7 @@ impl CognitiveEngine {
                 self.policy.invert_precision_for_drift_test();
             }
 
-            let mut ret_report = self.retention_gate.evaluate(
+            let mut ret_report = self.retention_gate.evaluate_with_pre_sleep(
                 &self.model,
                 &self.policy,
                 &self.rim_pool,
@@ -1100,6 +1101,7 @@ impl CognitiveEngine {
                 &self.memory,
                 &self.config,
                 &self.device,
+                Some(&pre_mem_snapshot),
             )?;
             if !ret_report.passed {
                 self.model = prev_model;

@@ -2256,7 +2256,13 @@ impl AssociativeMemory {
             if l2_norm(&proto) > 1e-4 {
                 for mid in newly_added {
                     if let Some(m_emb) = self.concept_embedding(mid).map(ToOwned::to_owned) {
-                        let aligned = blend_unit_vecs(&[(&m_emb, 0.80), (&proto, 0.20)], self.dim);
+                        let alpha = if self.is_grounded_lexicon_concept(mid) {
+                            0.05
+                        } else {
+                            0.20
+                        };
+                        let aligned =
+                            blend_unit_vecs(&[(&m_emb, 1.0 - alpha), (&proto, alpha)], self.dim);
                         self.set_concept_embedding(mid, aligned);
                     }
                 }
@@ -2342,7 +2348,15 @@ impl AssociativeMemory {
             self.next_category_id = self.next_category_id.saturating_add(1);
 
             for (mid, m_emb) in &member_vecs {
-                let aligned = blend_unit_vecs(&[(m_emb.as_slice(), 0.80), (&proto, 0.20)], self.dim);
+                let alpha = if self.is_grounded_lexicon_concept(*mid) {
+                    0.05
+                } else {
+                    0.20
+                };
+                let aligned = blend_unit_vecs(
+                    &[(m_emb.as_slice(), 1.0 - alpha), (&proto, alpha)],
+                    self.dim,
+                );
                 self.set_concept_embedding(*mid, aligned);
                 if let Some(node) = self.concepts.get_mut(mid) {
                     node.emergent_category = Some(cat_id);
@@ -2808,6 +2822,12 @@ impl AssociativeMemory {
         Ok(id)
     }
 
+    fn is_grounded_lexicon_concept(&self, cid: ConceptId) -> bool {
+        self.concepts
+            .get(&cid)
+            .is_some_and(|n| !n.provisional && !n.nameless && n.synset_key.is_some())
+    }
+
     /// Learns a typed definitional relation (`subject --relation--> target`), strengthens
     /// their Hebbian synapse, pulls `subject`'s conceptual vector toward `target`, and
     /// clears provisional status immediately if `target` already anchors an emergent category.
@@ -2850,15 +2870,26 @@ impl AssociativeMemory {
         let syn_w = self.synapse_weight(subject, target).max(0.72);
         self.add_synapse(subject, target, syn_w);
 
-        if let (Some(subj_emb), Some(tgt_emb)) = (
-            self.concept_embedding(subject).map(ToOwned::to_owned),
-            self.concept_embedding(target).map(ToOwned::to_owned),
-        ) {
-            if l2_norm(&tgt_emb) > 1e-4 {
-                let alpha = pull_alpha.clamp(0.15, 0.75);
-                let blended =
-                    blend_unit_vecs(&[(&subj_emb, 1.0 - alpha), (&tgt_emb, alpha)], self.dim);
-                self.set_concept_embedding(subject, blended);
+        let is_grounded = self.is_grounded_lexicon_concept(subject);
+        let eff_alpha = if is_grounded {
+            if relation == SemanticRelationKind::Hypernym {
+                Some((pull_alpha * 0.08).clamp(0.01, 0.04))
+            } else {
+                None
+            }
+        } else {
+            Some(pull_alpha.clamp(0.15, 0.75))
+        };
+        if let Some(alpha) = eff_alpha {
+            if let (Some(subj_emb), Some(tgt_emb)) = (
+                self.concept_embedding(subject).map(ToOwned::to_owned),
+                self.concept_embedding(target).map(ToOwned::to_owned),
+            ) {
+                if l2_norm(&tgt_emb) > 1e-4 {
+                    let blended =
+                        blend_unit_vecs(&[(&subj_emb, 1.0 - alpha), (&tgt_emb, alpha)], self.dim);
+                    self.set_concept_embedding(subject, blended);
+                }
             }
         }
 
@@ -4817,5 +4848,68 @@ mod tests {
         );
         assert_eq!(chain2, chain);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grounded_wordnet_embedding_resists_non_hypernym_relation_drift() {
+        let mut mem = seed_english_lexicon(16);
+        let en = LanguageTag::en();
+
+        let grounded_init = deterministic_unit_vec(101, 16);
+        let dog = mem
+            .insert_concept_with_synset(
+                SemanticCategory::LivingBeing,
+                PartOfSpeech::Noun,
+                Some("domesticated canine".to_string()),
+                Some("dog.n.01".to_string()),
+                grounded_init.clone(),
+                None,
+                1,
+            )
+            .expect("insert grounded dog");
+        mem.bind_lexeme_hebbian("hound", en.clone(), dog, 0.95);
+
+        let loud = mem
+            .induce_anchor_noun("loud", en.clone(), &deterministic_unit_vec(202, 16), 1)
+            .expect("loud");
+        let park = mem
+            .induce_anchor_noun("park", en.clone(), &deterministic_unit_vec(303, 16), 1)
+            .expect("park");
+        let bark = mem
+            .induce_anchor_noun("bark", en.clone(), &deterministic_unit_vec(404, 16), 1)
+            .expect("bark");
+        let animal = mem
+            .induce_anchor_noun("animal", en.clone(), &deterministic_unit_vec(505, 16), 1)
+            .expect("animal");
+
+        mem.learn_definitional_relation(dog, SemanticRelationKind::HasProperty, loud, 0.5, 2);
+        mem.learn_definitional_relation(dog, SemanticRelationKind::LocatedIn, park, 0.5, 3);
+        mem.learn_definitional_relation(dog, SemanticRelationKind::Causes, bark, 0.5, 4);
+
+        let after_non_hyp = mem.concept_embedding(dog).expect("emb").to_vec();
+        assert!(
+            cosine_similarity(&grounded_init, &after_non_hyp) >= 0.999,
+            "non-Hypernym relations must not drift grounded WordNet embeddings"
+        );
+        assert_eq!(mem.typed_relations_for(dog).len(), 3);
+
+        mem.learn_definitional_relation(dog, SemanticRelationKind::Hypernym, animal, 0.5, 5);
+        let after_hyp = mem.concept_embedding(dog).expect("emb").to_vec();
+        assert!(
+            cosine_similarity(&grounded_init, &after_hyp) >= 0.98,
+            "Hypernym relation should only gently nudge grounded WordNet embeddings"
+        );
+
+        let prov_init = deterministic_unit_vec(606, 16);
+        let prov = mem
+            .induce_provisional_concept("blorf", en, &prov_init, &[], 6)
+            .expect("provisional");
+        mem.learn_definitional_relation(prov, SemanticRelationKind::Hypernym, animal, 0.5, 7);
+        let prov_after = mem.concept_embedding(prov).expect("prov emb").to_vec();
+        assert!(
+            cosine_similarity(&prov_after, mem.concept_embedding(animal).expect("animal"))
+                > cosine_similarity(&prov_init, mem.concept_embedding(animal).expect("animal")),
+            "provisional concepts should still align strongly toward their Hypernym target"
+        );
     }
 }

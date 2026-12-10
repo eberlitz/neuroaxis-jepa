@@ -101,7 +101,8 @@ pub use discourse::{
 pub use ipc::{IpcClient, IpcEvent, IpcRequest, IpcResponse, IpcServer, IpcSubscription};
 pub use mcp::NoemaMcpProxy;
 pub use retention_gate::{
-    RetentionDomain, SleepRetentionConfig, SleepRetentionGate, SleepRetentionReport,
+    MemoryAnchorSnapshot, RetentionDomain, SleepRetentionConfig, SleepRetentionGate,
+    SleepRetentionReport,
 };
 pub use speech_decoder::{
     DecodedSpeechPlan, DiscourseIntent, HostSpeechDecoderCache, NUM_CLAUSE_SLOTS,
