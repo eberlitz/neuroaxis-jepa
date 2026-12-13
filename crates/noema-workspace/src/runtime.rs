@@ -132,6 +132,12 @@ pub struct RuntimeEngineSnapshot {
     pub text_detail_entries: usize,
     #[serde(default)]
     pub text_focus_activations: u64,
+    #[serde(default)]
+    pub grammar_rule_count: usize,
+    #[serde(default)]
+    pub deep_sleep_cycles: u64,
+    #[serde(default)]
+    pub distilled_rules_count: usize,
 }
 
 type ThoughtReplyTx = mpsc::Sender<Result<ThoughtState, WorkspaceError>>;
@@ -1182,6 +1188,9 @@ impl RuntimeWorkerState {
                     s1_nmi_handled: engine.s1_nmi_handled_count(),
                     text_detail_entries: engine.text_detail_bank().len(),
                     text_focus_activations: engine.text_focus_activations(),
+                    grammar_rule_count: engine.grammar_rules().active_rule_count(),
+                    deep_sleep_cycles: engine.deep_sleep_cycles(),
+                    distilled_rules_count: engine.distilled_rules_count(),
                 };
                 let _ = reply.send(snap);
             }

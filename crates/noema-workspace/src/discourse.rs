@@ -4,9 +4,11 @@
 
 use noema_core::{
     CognitiveAction, ConceptId, EpisodeRoles, LanguageTag, PartOfSpeech, SemanticCategory,
-    SemanticRelationKind, normalize_token, tokenize_words,
+    normalize_token, tokenize_words,
 };
 use noema_memory::{AssociativeMemory, MemoryError, RelationLearnStatus, RelationSource};
+
+use crate::grammar_rules::{GrammarRuleStore, default_grammar_rule_store};
 
 /// Technical log/diff status cue extracted directly via standard text ingestion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -46,66 +48,12 @@ pub struct DiscourseNormalized {
     pub technical_cues: Vec<TechnicalCue>,
 }
 
-const EN_CONTRACTIONS: &[(&str, &str)] = &[
-    ("what's", "what is"),
-    ("whats", "what is"),
-    ("who's", "who is"),
-    ("where's", "where is"),
-    ("wheres", "where is"),
-    ("why's", "why is"),
-    ("whys", "why is"),
-    ("how's", "how is"),
-    ("that's", "that is"),
-    ("there's", "there is"),
-    ("it's", "it is"),
-    ("he's", "he is"),
-    ("she's", "she is"),
-    ("i'm", "i am"),
-    ("you're", "you are"),
-    ("we're", "we are"),
-    ("they're", "they are"),
-    ("don't", "do not"),
-    ("dont", "do not"),
-    ("doesn't", "does not"),
-    ("doesnt", "does not"),
-    ("didn't", "did not"),
-    ("didnt", "did not"),
-    ("can't", "cannot"),
-    ("cant", "cannot"),
-    ("won't", "will not"),
-    ("wont", "will not"),
-    ("isn't", "is not"),
-    ("isnt", "is not"),
-    ("aren't", "are not"),
-    ("arent", "are not"),
-    ("wasn't", "was not"),
-    ("wasnt", "was not"),
-    ("weren't", "were not"),
-    ("werent", "were not"),
-    ("haven't", "have not"),
-    ("havent", "have not"),
-    ("hasn't", "has not"),
-    ("hasnt", "has not"),
-];
-
-const PT_CONTRACTIONS: &[(&str, &str)] = &[
-    ("pra", "para"),
-    ("tá", "está"),
-    ("ta", "está"),
-    ("vc", "você"),
-    ("d'água", "de água"),
-];
-
-fn lookup_contraction(tok_lower: &str, lang: &LanguageTag) -> Option<&'static str> {
-    if lang.as_str() == "pt" {
-        if let Some(&(_, exp)) = PT_CONTRACTIONS.iter().find(|&&(c, _)| c == tok_lower) {
-            return Some(exp);
-        }
-    }
-    EN_CONTRACTIONS
-        .iter()
-        .find(|&&(c, _)| c == tok_lower)
-        .map(|&(_, exp)| exp)
+fn lookup_contraction<'a>(
+    tok_lower: &str,
+    lang: &LanguageTag,
+    grammar: &'a GrammarRuleStore,
+) -> Option<&'a str> {
+    grammar.lookup_contraction(lang, tok_lower)
 }
 
 fn split_identifier_subtokens(raw_core: &str) -> Option<Vec<String>> {
@@ -160,12 +108,13 @@ fn detect_token_cue(tok_lower: &str, cues: &mut Vec<TechnicalCue>) {
     }
 }
 
-/// Normalizes EN/PT contractions, extracts log/diff cues while preserving sentence boundaries
-/// (`?`, `.`, `!`, `;`), and splits `camelCase` (plus optionally `snake_case`) identifiers.
-pub fn normalize_discourse_text_with_options(
+/// Normalizes contractions via declarative [`GrammarRuleStore`], extracts log/diff cues while
+/// preserving sentence boundaries (`?`, `.`, `!`, `;`), and splits `camelCase` (plus optionally `snake_case`).
+pub fn normalize_discourse_text_with_grammar(
     raw: &str,
     lang: &LanguageTag,
     split_snake_identifiers: bool,
+    grammar: &GrammarRuleStore,
 ) -> DiscourseNormalized {
     let unified_quotes = raw.replace(['’', '‘'], "'");
     let mut out_lines = Vec::new();
@@ -223,7 +172,7 @@ pub fn normalize_discourse_text_with_options(
             let core_lower = core.to_lowercase();
             detect_token_cue(&core_lower, &mut technical_cues);
 
-            if let Some(expanded) = lookup_contraction(&core_lower, lang) {
+            if let Some(expanded) = lookup_contraction(&core_lower, lang, grammar) {
                 contractions_expanded += 1;
                 tokens_out.push(format!("{lead}{expanded}{trail}"));
             } else if split_snake_identifiers || !core.contains('_') {
@@ -271,6 +220,20 @@ pub fn normalize_discourse_text_with_options(
         split_identifiers,
         technical_cues,
     }
+}
+
+/// Normalizes EN/PT contractions using the default declarative [`GrammarRuleStore`].
+pub fn normalize_discourse_text_with_options(
+    raw: &str,
+    lang: &LanguageTag,
+    split_snake_identifiers: bool,
+) -> DiscourseNormalized {
+    normalize_discourse_text_with_grammar(
+        raw,
+        lang,
+        split_snake_identifiers,
+        default_grammar_rule_store(),
+    )
 }
 
 /// Normalizes EN/PT contractions, splits `snake_case`/`camelCase` identifiers into readable
@@ -602,14 +565,7 @@ impl DiscourseMemory {
     }
 }
 
-const TYPED_RELATION_PATTERNS: &[(&[&str], SemanticRelationKind)] = &[
-    (&["is located in", "fica em", "está em", "esta em", "is in", "lives in"], SemanticRelationKind::LocatedIn),
-    (&["is part of", "belongs to", "faz parte de"], SemanticRelationKind::PartOf),
-    (&["is used for", "serves for", "serve para", "é usado para", "e usado para"], SemanticRelationKind::UsedFor),
-    (&["depends on", "depende de", "requires", "needs", "precisa de"], SemanticRelationKind::DependsOn),
-    (&["causes", "triggers", "leads to", "produces", "causa", "provoca", "gera"], SemanticRelationKind::Causes),
-    (&["has", "contains", "features", "tem", "possui"], SemanticRelationKind::HasProperty),
-];
+// Hardcoded `TYPED_RELATION_PATTERNS` retired into `GrammarRuleStore::with_seeded_en_pt_defaults()` (`M42`).
 
 fn strip_leading_det(tokens: &[String]) -> &[String] {
     if let Some(first) = tokens.first() {
@@ -734,152 +690,30 @@ fn resolve_existing_term_no_induce(
     None
 }
 
-const NEGATED_RELATION_PATTERNS: &[(&[&str], SemanticRelationKind)] = &[
-    (
-        &[
-            "is not located in",
-            "are not located in",
-            "is not in",
-            "are not in",
-            "não está em",
-            "nao esta em",
-            "não fica em",
-            "nao fica em",
-        ],
-        SemanticRelationKind::LocatedIn,
-    ),
-    (
-        &[
-            "is not part of",
-            "are not part of",
-            "does not belong to",
-            "do not belong to",
-            "não faz parte de",
-            "nao faz parte de",
-            "não pertence a",
-            "nao pertence a",
-        ],
-        SemanticRelationKind::PartOf,
-    ),
-    (
-        &[
-            "is not used for",
-            "are not used for",
-            "não serve para",
-            "nao serve para",
-            "não é usado para",
-            "nao e usado para",
-        ],
-        SemanticRelationKind::UsedFor,
-    ),
-    (
-        &[
-            "does not depend on",
-            "do not depend on",
-            "does not require",
-            "do not require",
-            "não depende de",
-            "nao depende de",
-            "não precisa de",
-            "nao precisa de",
-        ],
-        SemanticRelationKind::DependsOn,
-    ),
-    (
-        &[
-            "does not cause",
-            "do not cause",
-            "does not trigger",
-            "não causa",
-            "nao causa",
-            "não provoca",
-            "nao provoca",
-        ],
-        SemanticRelationKind::Causes,
-    ),
-    (
-        &[
-            "does not have a",
-            "does not have an",
-            "does not have",
-            "do not have a",
-            "do not have an",
-            "do not have",
-            "has no",
-            "have no",
-            "não tem um",
-            "não tem uma",
-            "não tem",
-            "nao tem um",
-            "nao tem uma",
-            "nao tem",
-            "não possui",
-            "nao possui",
-        ],
-        SemanticRelationKind::HasProperty,
-    ),
-    (
-        &[
-            "is not a",
-            "is not an",
-            "is not",
-            "are not a",
-            "are not an",
-            "are not",
-            "não é um",
-            "não é uma",
-            "não é",
-            "nao e um",
-            "nao e uma",
-            "nao e",
-        ],
-        SemanticRelationKind::Hypernym,
-    ),
-];
+// Hardcoded `NEGATED_RELATION_PATTERNS` retired into `GrammarRuleStore::with_seeded_en_pt_defaults()` (`M42`).
 
-/// Result of contradicting an existing typed relation from a natural-language EN/PT correction.
+/// Result of contradicting an existing typed relation from a natural-language correction.
 #[derive(Debug, Clone)]
 pub struct TypedRelationContradiction {
     pub active_concepts: Vec<(ConceptId, f32)>,
     pub summary: String,
 }
 
-/// Parses natural-language EN/PT negations (`"dog is not a case"`, `"a dog does not have a case"`,
-/// `"um gato não é um tutor"`) and demotes/removes any matching stored relation without inducing
-/// new anchor concepts or falling through to positive relation learning.
-pub fn try_contradict_typed_relation(
+/// Parses natural-language negations using declarative [`GrammarRuleStore`] rules and demotes/removes
+/// any matching stored relation without inducing new anchor concepts.
+pub fn try_contradict_typed_relation_with_grammar(
     memory: &mut AssociativeMemory,
     lang: &LanguageTag,
     clause_text: &str,
     epoch: u64,
+    grammar: &GrammarRuleStore,
 ) -> Option<TypedRelationContradiction> {
     let tokens = tokenize_words(clause_text);
     if tokens.len() < 4 || tokens.len() > 14 || is_question_or_stop(&tokens, clause_text) {
         return None;
     }
 
-    let mut matched: Option<(usize, usize, SemanticRelationKind)> = None;
-    'outer: for &(patterns, rel_kind) in NEGATED_RELATION_PATTERNS {
-        for &pat in patterns {
-            let pat_words: Vec<&str> = pat.split_whitespace().collect();
-            let plen = pat_words.len();
-            if plen == 0 || tokens.len() < plen + 2 {
-                continue;
-            }
-            for start in 1..=(tokens.len() - plen - 1) {
-                let slice_match = pat_words
-                    .iter()
-                    .enumerate()
-                    .all(|(k, &pw)| tokens[start + k] == pw);
-                if slice_match {
-                    matched = Some((start, start + plen, rel_kind));
-                    break 'outer;
-                }
-            }
-        }
-    }
-
-    let (rel_start, rel_end, rel_kind) = matched?;
+    let (rel_start, rel_end, rel_kind) = grammar.match_relation_pattern(lang, &tokens, true)?;
     let subj_slice = strip_leading_det(&tokens[..rel_start]);
     let obj_slice = strip_leading_det(&tokens[rel_end..]);
     if subj_slice.is_empty() || obj_slice.is_empty() || subj_slice.len() > 4 || obj_slice.len() > 4 {
@@ -913,6 +747,22 @@ pub fn try_contradict_typed_relation(
     })
 }
 
+/// Parses natural-language negations using the default declarative [`GrammarRuleStore`].
+pub fn try_contradict_typed_relation(
+    memory: &mut AssociativeMemory,
+    lang: &LanguageTag,
+    clause_text: &str,
+    epoch: u64,
+) -> Option<TypedRelationContradiction> {
+    try_contradict_typed_relation_with_grammar(
+        memory,
+        lang,
+        clause_text,
+        epoch,
+        default_grammar_rule_store(),
+    )
+}
+
 /// Result of inducing a structured typed relation from a single normalized clause.
 #[derive(Debug, Clone)]
 pub struct TypedRelationInduction {
@@ -920,15 +770,16 @@ pub struct TypedRelationInduction {
     pub actions: Vec<CognitiveAction>,
 }
 
-/// Attempts table-driven EN/PT typed relation induction (`HasProperty`, `PartOf`, `LocatedIn`,
-/// `Causes`, `UsedFor`, `DependsOn`) from `clause_text` with explicit provenance `source`.
-pub fn try_induce_typed_relations_with_source(
+/// Attempts declarative [`GrammarRuleStore`] typed relation induction (`HasProperty`, `PartOf`,
+/// `LocatedIn`, `Causes`, `UsedFor`, `DependsOn`, `Hypernym`, ...) from `clause_text`.
+pub fn try_induce_typed_relations_with_grammar(
     memory: &mut AssociativeMemory,
     lang: &LanguageTag,
     clause_text: &str,
     context_hint: &[f32],
     epoch: u64,
     source: RelationSource,
+    grammar: &GrammarRuleStore,
 ) -> Result<Option<TypedRelationInduction>, MemoryError> {
     let tokens = tokenize_words(clause_text);
     if tokens.len() < 3
@@ -939,28 +790,8 @@ pub fn try_induce_typed_relations_with_source(
         return Ok(None);
     }
 
-    let mut matched: Option<(usize, usize, SemanticRelationKind)> = None;
-    'outer: for &(patterns, rel_kind) in TYPED_RELATION_PATTERNS {
-        for &pat in patterns {
-            let pat_words: Vec<&str> = pat.split_whitespace().collect();
-            let plen = pat_words.len();
-            if plen == 0 || tokens.len() < plen + 2 {
-                continue;
-            }
-            for start in 1..=(tokens.len() - plen - 1) {
-                let slice_match = pat_words
-                    .iter()
-                    .enumerate()
-                    .all(|(k, &pw)| tokens[start + k] == pw);
-                if slice_match {
-                    matched = Some((start, start + plen, rel_kind));
-                    break 'outer;
-                }
-            }
-        }
-    }
-
-    let Some((rel_start, rel_end, rel_kind)) = matched else {
+    let Some((rel_start, rel_end, rel_kind)) = grammar.match_relation_pattern(lang, &tokens, false)
+    else {
         return Ok(None);
     };
     let subj_slice = strip_leading_det(&tokens[..rel_start]);
@@ -1027,6 +858,26 @@ pub fn try_induce_typed_relations_with_source(
     }))
 }
 
+/// Attempts declarative typed relation induction using the default EN/PT [`GrammarRuleStore`].
+pub fn try_induce_typed_relations_with_source(
+    memory: &mut AssociativeMemory,
+    lang: &LanguageTag,
+    clause_text: &str,
+    context_hint: &[f32],
+    epoch: u64,
+    source: RelationSource,
+) -> Result<Option<TypedRelationInduction>, MemoryError> {
+    try_induce_typed_relations_with_grammar(
+        memory,
+        lang,
+        clause_text,
+        context_hint,
+        epoch,
+        source,
+        default_grammar_rule_store(),
+    )
+}
+
 /// Attempts table-driven EN/PT typed relation induction (`HasProperty`, `PartOf`, `LocatedIn`,
 /// `Causes`, `UsedFor`, `DependsOn`) from `clause_text` using direct interactive provenance.
 pub fn try_induce_typed_relations(
@@ -1049,6 +900,7 @@ pub fn try_induce_typed_relations(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use noema_core::SemanticRelationKind;
     use noema_memory::seed_english_lexicon;
 
     #[test]

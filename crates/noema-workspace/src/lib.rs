@@ -5,6 +5,7 @@ pub mod audio_spatial;
 pub mod curriculum_pt;
 pub mod daemon;
 pub mod decoders;
+pub mod deep_sleep;
 pub mod discourse;
 pub mod embodied;
 pub mod encoder_alignment;
@@ -12,6 +13,7 @@ pub mod engine;
 pub mod eval;
 pub mod frame_learner;
 pub mod generator;
+pub mod grammar_rules;
 pub mod hardware_bridge;
 pub mod inner_voice;
 pub mod input_pipeline;
@@ -63,6 +65,10 @@ pub use decoders::{
     LlmTalkerRequest, LlmTalkerResponse, LlmTalkerStats, MockUnixTalkerHandle,
     spawn_mock_unix_talker_server,
 };
+pub use deep_sleep::{
+    DeepSleepConfig, DeepSleepDistiller, DeepSleepReport, GroundedAnchorSample, RoleDistillExample,
+    SpeechDistillSample, role_prototype_vec,
+};
 pub use embodied::{
     ActiveInferenceMotorController, AgentBody, EmbodiedGoal, EmbodiedObservation, MotorDecision,
     MotorPrimitive, ObjectPattern, SensorimotorForwardModel, SimWorld2D, WorldConfig, WorldObject,
@@ -84,6 +90,11 @@ pub use frame_learner::{
     extract_frame_features,
 };
 pub use generator::generate_conceptual_response;
+pub use grammar_rules::{
+    BeliefRevisionTask, DeclarativeGrammarRule, DeepSleepGateConfig, GrammarParseBinding,
+    GrammarParseResult, GrammarRuleKind, GrammarRuleStore, GrammaticalCase, ThematicRole,
+    default_grammar_rule_store,
+};
 pub use hardware_bridge::{
     HardwareElectricalPacket, HardwareMotorPacket, HardwareSensorPacket, UdpSensorMotorBridge,
     encode_sensor_packet, motor_packet_from_decision, rgb_frame_from_packet,

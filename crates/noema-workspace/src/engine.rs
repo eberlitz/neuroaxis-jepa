@@ -18,13 +18,18 @@ use noema_memory::{AssociativeMemory, RelationSource, SleepConfig};
 use crate::audio_spatial::{
     AcousticDetailBank, AcousticDetailEntry, DEFAULT_ACOUSTIC_DETAIL_CAPACITY,
 };
+use crate::deep_sleep::{
+    DeepSleepConfig, DeepSleepDistiller, DeepSleepReport, GroundedAnchorSample, RoleDistillExample,
+    SpeechDistillSample,
+};
 use crate::discourse::{
-    DiscourseMemory, normalize_utterance_for_engine, segment_clauses, try_contradict_typed_relation,
-    try_induce_typed_relations_with_source,
+    DiscourseMemory, normalize_discourse_text_with_grammar, segment_clauses,
+    try_contradict_typed_relation_with_grammar, try_induce_typed_relations_with_grammar,
 };
 use crate::encoder_alignment::{AlignedEncoderBridge, AnchorPair, semantic_drift_compensation};
 use crate::frame_learner::SyntacticFrameLearner;
 use crate::generator::generate_conceptual_response;
+use crate::grammar_rules::GrammarRuleStore;
 use crate::input_pipeline::{
     InputPipeline, TimeInputPipeline, TimeObservation, process_perceptual_frame_with_vram,
 };
@@ -89,6 +94,9 @@ pub struct EngineEvalSnapshot {
     text_detail_bank: TextDetailBank,
     text_focus_activations: u64,
     pending_clarification: Option<PendingClarification>,
+    grammar_rules: GrammarRuleStore,
+    deep_sleep_cycles: u64,
+    distilled_rules_count: usize,
 }
 
 /// Output of an adaptive multi-hop internal JEPA reasoning rollout (`StepJEPA` / `Metro-WM`).
@@ -172,6 +180,9 @@ pub struct CognitiveEngine {
     text_detail_bank: TextDetailBank,
     text_focus_activations: u64,
     pending_clarification: Option<PendingClarification>,
+    grammar_rules: GrammarRuleStore,
+    deep_sleep_cycles: u64,
+    distilled_rules_count: usize,
     host_fast_path: Option<HostStepFastPath>,
     epoch: u64,
     device: Device,
@@ -287,6 +298,9 @@ impl CognitiveEngine {
             text_detail_bank: TextDetailBank::new(DEFAULT_TEXT_DETAIL_CAPACITY),
             text_focus_activations: 0,
             pending_clarification: None,
+            grammar_rules: GrammarRuleStore::with_seeded_en_pt_defaults(),
+            deep_sleep_cycles: 0,
+            distilled_rules_count: 0,
             host_fast_path: None,
             epoch: initial_epoch,
             device: infer_device,
@@ -499,6 +513,71 @@ impl CognitiveEngine {
     /// Total selective Plane-2 syntactic focus activations (`M41`).
     pub fn text_focus_activations(&self) -> u64 {
         self.text_focus_activations
+    }
+
+    /// Returns the live System-2 declarative [`GrammarRuleStore`] (`M42`).
+    pub fn grammar_rules(&self) -> &GrammarRuleStore {
+        &self.grammar_rules
+    }
+
+    /// Mutable access to the live System-2 [`GrammarRuleStore`] (`M42`).
+    pub fn grammar_rules_mut(&mut self) -> &mut GrammarRuleStore {
+        &mut self.grammar_rules
+    }
+
+    /// Total extensive-sleep distillation cycles completed (`M42`).
+    pub fn deep_sleep_cycles(&self) -> u64 {
+        self.deep_sleep_cycles
+    }
+
+    /// Total rules materialized into Plane-1 encoders/decoders via extensive sleep (`M42`).
+    pub fn distilled_rules_count(&self) -> usize {
+        self.distilled_rules_count
+    }
+
+    /// Runs an extensive-sleep distillation cycle (`M42`) materializing entrenched System-2
+    /// grammar rules and belief revisions into the attached Plane-1 [`ContextualTextEncoder`]
+    /// and a neural [`SpeechDecoderModule`], guarded by `>= 50%` grounded replay, SDC, and
+    /// automatic rollback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_extensive_sleep_distillation(
+        &mut self,
+        dec: crate::speech_decoder::SpeechDecoderModule,
+        role_examples: &[RoleDistillExample],
+        grounded_anchors: &[GroundedAnchorSample],
+        speech_distill_samples: &[SpeechDistillSample],
+        speech_base_replay: &[SpeechDistillSample],
+        cfg: &DeepSleepConfig,
+    ) -> Result<(crate::speech_decoder::SpeechDecoderModule, DeepSleepReport), WorkspaceError> {
+        let Some(enc) = self.contextual_text.take() else {
+            return Err(WorkspaceError::InvalidConfig(
+                "run_extensive_sleep_distillation requires an attached ContextualTextEncoder"
+                    .to_string(),
+            ));
+        };
+        let (new_enc, new_dec, rep) = DeepSleepDistiller::run_deep_sleep_cycle(
+            enc,
+            dec,
+            &mut self.grammar_rules,
+            role_examples,
+            grounded_anchors,
+            speech_distill_samples,
+            speech_base_replay,
+            &mut self.memory,
+            &mut self.text_detail_bank,
+            cfg,
+            self.epoch,
+            &self.device,
+        )?;
+        self.contextual_text = Some(new_enc);
+        if !rep.rolled_back {
+            self.deep_sleep_cycles = self.deep_sleep_cycles.saturating_add(1);
+            self.distilled_rules_count = self
+                .distilled_rules_count
+                .saturating_add(rep.ready_rules);
+            self.vram_index.sync_modified_rows(&mut self.memory);
+        }
+        Ok((new_dec, rep))
     }
 
     /// Current pending multi-turn clarification target (set when `AskQuestion` fires, `M41`).
@@ -1158,6 +1237,9 @@ impl CognitiveEngine {
             text_detail_bank: self.text_detail_bank.clone(),
             text_focus_activations: self.text_focus_activations,
             pending_clarification: self.pending_clarification.clone(),
+            grammar_rules: self.grammar_rules.clone(),
+            deep_sleep_cycles: self.deep_sleep_cycles,
+            distilled_rules_count: self.distilled_rules_count,
         }
     }
 
@@ -1179,6 +1261,9 @@ impl CognitiveEngine {
         self.text_detail_bank = snap.text_detail_bank;
         self.text_focus_activations = snap.text_focus_activations;
         self.pending_clarification = snap.pending_clarification;
+        self.grammar_rules = snap.grammar_rules;
+        self.deep_sleep_cycles = snap.deep_sleep_cycles;
+        self.distilled_rules_count = snap.distilled_rules_count;
         self.pending_micro_adapt_pairs.clear();
         self.last_micro_adapt_epoch.clear();
     }
@@ -1555,10 +1640,22 @@ impl CognitiveEngine {
                 self.idle_streak = 0;
                 self.preferred_lang = lang.clone();
                 input_summary = format!("Utterance({}): \"{}\"", lang, text);
-                let norm = normalize_utterance_for_engine(text, lang);
+                // Explicit System-2 declarative grammar teaching (`M42`, Ullman D/P).
+                let taught_grammar_msg =
+                    self.grammar_rules
+                        .try_teach_grammar_rule(lang, text, self.epoch);
+                let norm =
+                    normalize_discourse_text_with_grammar(text, lang, false, &self.grammar_rules);
                 let (resolved_text, coref_binds) = self
                     .discourse_memory
                     .resolve_pronouns_in_clause(&norm.normalized, lang);
+                if taught_grammar_msg.is_none()
+                    && self.grammar_rules.has_morphosyntactic_rules_for(lang)
+                {
+                    let _ = self
+                        .grammar_rules
+                        .parse_clause_roles(lang, &resolved_text, self.epoch);
+                }
                 // Multi-turn clarification resolution (`M41`): concise reply right after AskQuestion.
                 let mut clarification_handled = false;
                 if let Some(pend) = self.pending_clarification.clone() {
@@ -1668,7 +1765,18 @@ impl CognitiveEngine {
                 } else {
                     None
                 };
-                if clarification_handled {
+                if let Some(gram_msg) = taught_grammar_msg {
+                    unknown_ratio = 0.0;
+                    qa_answer = Some(MemoryQaResult {
+                        kind: crate::qa::MemoryQueryKind::RecallEpisodic {
+                            modality_filter: Some(ModalityId::text()),
+                        },
+                        answer: gram_msg,
+                        active_concepts: Vec::new(),
+                        target_concept: None,
+                        grounded: true,
+                    });
+                } else if clarification_handled {
                     // Handled above via multi-turn clarification.
                 } else if let Some(vqa) = verbatim_qa {
                     direct_active.extend(vqa.active_concepts.clone());
@@ -1700,11 +1808,12 @@ impl CognitiveEngine {
                         }
                     }
                     qa_answer = Some(qa);
-                } else if let Some(neg) = try_contradict_typed_relation(
+                } else if let Some(neg) = try_contradict_typed_relation_with_grammar(
                     &mut self.memory,
                     lang,
                     &resolved_text,
                     self.epoch,
+                    &self.grammar_rules,
                 ) {
                     direct_active.extend(neg.active_concepts.clone());
                     let mut vec_parts: Vec<(&[f32], f32)> = Vec::new();
@@ -1795,13 +1904,14 @@ impl CognitiveEngine {
                     }
 
                     if !has_learn_rel {
-                        if let Some(rel_ind) = try_induce_typed_relations_with_source(
+                        if let Some(rel_ind) = try_induce_typed_relations_with_grammar(
                             &mut self.memory,
                             lang,
                             &resolved_text,
                             &workspace_summary,
                             self.epoch,
                             source,
+                            &self.grammar_rules,
                         )? {
                             for (idx_rel, &(cid, w)) in rel_ind.active_concepts.iter().enumerate() {
                                 let boosted = if idx_rel == 0 { w.max(1.15) } else { w };
@@ -3466,7 +3576,7 @@ impl CognitiveEngine {
         paragraph: &str,
         source: RelationSource,
     ) -> Result<Vec<EpochTelemetry>, WorkspaceError> {
-        let norm = normalize_utterance_for_engine(paragraph, lang);
+        let norm = normalize_discourse_text_with_grammar(paragraph, lang, false, &self.grammar_rules);
         let mut clauses = segment_clauses(&norm.normalized);
         if clauses.is_empty() {
             let trimmed = norm.normalized.trim();

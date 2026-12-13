@@ -170,17 +170,20 @@ pub fn encode_contextual_tokens(
             word_ids[pos] = CTX_MASK_ID;
             continue;
         }
-        let low = tok.trim().to_ascii_lowercase();
+        let low = tok.trim().to_lowercase();
         if low.is_empty() {
             mask[pos] = 0.0;
             continue;
         }
         word_ids[pos] = ctx_bucket(&format!("w:{low}"));
-        if low.len() >= 4 {
-            let stem_len = (low.len() - 1).min(5);
-            stem_ids[pos] = ctx_bucket(&format!("s:{}", &low[..stem_len]));
-            let suf_start = low.len().saturating_sub(3);
-            suf_ids[pos] = ctx_bucket(&format!("f:{}", &low[suf_start..]));
+        let chars: Vec<char> = low.chars().collect();
+        if chars.len() >= 4 {
+            let stem_len = (chars.len() - 1).min(5);
+            let stem: String = chars[..stem_len].iter().collect();
+            stem_ids[pos] = ctx_bucket(&format!("s:{stem}"));
+            let suf_start = chars.len().saturating_sub(3);
+            let suf: String = chars[suf_start..].iter().collect();
+            suf_ids[pos] = ctx_bucket(&format!("f:{suf}"));
         }
     }
 
