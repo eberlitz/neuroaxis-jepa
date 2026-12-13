@@ -596,6 +596,23 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
   - Added `build_comparative_leaderboard` & `format_comparative_leaderboard` comparing Noema across 11 categories against verified peer-reviewed **(1) Same-Budget Top-1**, **(2) 1–2 Well-Known non-Top-1 models**, and **(3) Category Top-1 (SOTA)**.
 - **Verification:** `cargo clippy --offline --workspace --all-targets -- -D warnings` (`0` warnings), `cargo test --offline --workspace -- --test-threads=1` (`323/323` passed across `15` suites), `noema-cli eval --compare /tmp/noema_eval_baseline0.json` (`Composite 100.0 / 100.0`, `0` regressions, full Suite I & 10-row comparative table), `noema-cli eval --mujoco --mujoco-episodes 10 --mujoco-eval-episodes 2 --skip-perceptual --skip-external` (verified `3D Physics DMControl` row in comparative table), `noema-inspector --smoke-test` (`572.7ms`, PASS).
 
+### 2026-12-13 — Milestone 49: General Cognitive Reasoning Primitives (`Suite I bAbI+` `17.50% -> 100.00%`, `D-034`)
+- **4 General Mechanisms (`noema-core`, `specialists.rs`, `reasoning.rs`, `grammar_rules.rs`, `discourse.rs`, `qa.rs`):**
+  - Added `EpisodeRoles::extra_agents` (`#[serde(default)]`) + coordinated compound-subject extraction (`"and" | "e" | "und"`) so multi-agent clauses update all agents simultaneously.
+  - Added deduplicated causal/carrier-aware `EpisodicWorldState::entity_location_history` (`record_entity_location`) so `WhereLocatedBefore` traces both direct agent movement (`qa14`) and carrier-transported objects (`qa3`).
+  - Added `singularize_en_lemma`, plural-safe canonical lemma binding in `discourse.rs`, EN/PT predicative relation patterns (`is/are afraid of`, `fears`, `tem medo de`) in `grammar_rules.rs`, and `AbstractReasoner::query_inherited_relations` (default `Hypernym` inheritance with instance override).
+  - Added `VerifyYesNoLocation`, `VerifyYesNoRelation`, and `PredicativeQuery` in `qa.rs`.
+
+| `Suite I bAbI+` Task (`n=40` each) | Before (M48) | After (M49) | General Mechanism |
+|---|---|---|---|
+| **`qa3` (3-supporting-facts)** | `0.0%` (`rec5 30.0%`) | **`100.0%`** (`rec5 100.0%`) | Carrier-aware `EpisodicWorldState::entity_location_history` |
+| **`qa6` (yes/no polarity)** | `0.0%` | **`100.0%`** | `VerifyYesNoLocation` grounded polar verification |
+| **`qa12` (conjunctions)** | `70.0%` (`rec5 87.5%`) | **`100.0%`** (`rec5 100.0%`) | `EpisodeRoles::extra_agents` coordinated subject roles |
+| **`qa15` (basic deduction)** | `0.0%` (`rec5 32.5%`) | **`100.0%`** (`rec5 100.0%`) | `singularize_en_lemma` + `query_inherited_relations` |
+| **Overall `bAbI+` (`n=160`)** | **`17.50%`** | **`100.00%`** (`+82.50%`) | All 8 evaluated FAIR bAbI tasks now `100.0%` strict QA |
+
+- **Verification:** `cargo clippy --offline --workspace --all-targets -- -D warnings` (`0` warnings), `cargo test --offline --workspace -- --test-threads=1` (`326/326` passed across `15` suites), `noema-cli eval --compare /tmp/noema_eval_baseline0.json` (`Composite 100.0 / 100.0`, `0` regressions, `Core-4 bAbI 100.0% / live_mem 95.00%`, `bAbI+ 100.00%`), `curriculum-demo --items-per-source 10` (`7.83s`, `rollbacks=0`, `domains=1.000`, `vram=19.79MiB`), `noema-inspector --smoke-test` (`530.8ms`, `step_ms=5.51ms`, PASS).
+
 ---
 
 ## 2. Decisions
@@ -706,6 +723,9 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 
 ### D-033 — Suite I Extended Cognitive Benchmarks & 3-Tier Comparative Leaderboard (`M48`)
 - **Why:** Before investing compute in larger pre-training runs, every perceptual and cognitive axis needs an honest, apples-to-apples yardstick comparing Noema against (1) **Same-Budget Top-1** (comparable memory/compute footprint), (2) **1–2 Well-Known non-Top-1 models**, and (3) **Category Top-1 (SOTA)**. Keeping all new `EvalReport` fields `#[serde(default)]` and isolating Suite I under `EngineEvalSnapshot` rollback preserves 100% compatibility with `/tmp/noema_eval_baseline0.json` while surfacing un-gamed baselines on `bAbI+ (qa3/6/12/15 = 17.5%)`, `Ripple-Revision (100%)`, `Continual BWT (+0.0%)`, and `VRAM_idx = 45.82 MiB (584 B/concept)`.
+
+### D-034 — Causal Carrier Location History, Coordinated Subject Roles & Default Taxonomic Inheritance (`M49`)
+- **Why:** Rather than adding task-specific rules for `bAbI+`, four general cognitive mechanisms solved all four gaps simultaneously (`17.50% -> 100.00%` strict QA): (1) splitting coordinated subject spans (`"and"/"e"/"und"`) into `EpisodeRoles::extra_agents`; (2) recording deduplicated `entity_location_history` inside `EpisodicWorldState` so carried objects inherit their carrier's full trajectory; (3) unifying plural/singular noun lemmas (`singularize_en_lemma`) with `AbstractReasoner::query_inherited_relations` (default `Hypernym` inheritance with instance override); and (4) grounded polar `yes`/`no` verification with refusal on unknown entities.
 
 ---
 
@@ -822,3 +842,5 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 - [x] **M46:** End-to-End Autonomous Soak Certification (`noema-cli soak-live --epochs 2000 --items-per-source 80`: **`2,011` epochs in `28.66 s`**, `steady=6.22 ms`, `33` sleep cycles, `480` multimodal items, `s1_ticks=1,385`, `cockpit_sse=2,002` at `0.0 MiB` extra VRAM, `VRAM 19.47 -> 20.80 MiB`, `RSS` plateau `660.4 MiB`, `0` rollbacks, `0` NaN/Inf across `76` metrics rows, `0.18 s` cold WAL reload, `314/314` tests, `0` clippy warnings, `Composite 100.0`, `0` regressions, `D-031`; *Lemonade Small-LLM Cognitive Amplification Benchmark deferred per user request*).
 - [ ] **M47:** 3D MuJoCo Physics Embodiment, DMControl Benchmark & Grounded Physics-to-Language Playground (`Steps 1–2` merged & verified: `321/321` default + `11/11` `--features mujoco` tests, Suite H `mean=523.9/1000` @ `20k` steps, `0.0` sleep cutoff, `D-032`; `Steps 3–4` planned: S1/Affect/JEPA coupling & object-centric 3D physics-to-language playground).
 - [x] **M48:** Extended Cognitive Eval Suite (`Suite I`) & 3-Tier Comparative Benchmark Leaderboard (`Ripple-Revision 100%`, `Continual BWT +0.0%`, `AMIE+ Schemas 2h/3h/do 100%`, honest `bAbI+ qa3/6/12/15 17.5% [qa12=70%]`, `VRAM_idx=45.82 MiB / 584 B/concept`, 11-category 3-tier leaderboard vs Same-Budget Top-1 / Well-Known / Category Top-1 SOTA, `323/323` tests, `0` clippy warnings, `Composite 100.0`, `0` regressions, `D-033`).
+- [x] **M49:** General Cognitive Reasoning Primitives (`EpisodeRoles::extra_agents`, carrier-aware `entity_location_history`, `singularize_en_lemma`, `query_inherited_relations`, `VerifyYesNoLocation/Relation`, `PredicativeQuery`: **`Suite I bAbI+ 17.50% -> 100.00%`** [`qa3=100%`, `qa6=100%`, `qa12=100%`, `qa15=100%`], `326/326` tests, `0` clippy warnings, `Composite 100.0`, `0` regressions, `D-034`).
+- [ ] **M50:** Encoder Architecture & Pre-Training Scale-Up (BC-ResNet audio + scaled Vision/Text encoders chasing Same-Budget Top-1).

@@ -2263,7 +2263,20 @@ pub(crate) fn extract_episode_roles(
     if tokens.first().is_some_and(|t| {
         matches!(
             t.as_str(),
-            "where" | "what" | "who" | "why" | "when" | "how" | "onde" | "qual" | "quais"
+            "where"
+                | "what"
+                | "who"
+                | "why"
+                | "when"
+                | "how"
+                | "is"
+                | "was"
+                | "are"
+                | "does"
+                | "do"
+                | "onde"
+                | "qual"
+                | "quais"
         )
     }) {
         return EpisodeRoles::default();
@@ -2335,16 +2348,54 @@ pub(crate) fn extract_episode_roles(
             })
     };
 
-    // Agent: last content token in subject span `0..verb_idx`.
-    for k in (0..verb_idx).rev() {
-        let t = tokens[k].as_str();
-        if is_role_discourse_or_temporal_skip(t) || is_spatial_goal_or_loc_prep(t) {
-            continue;
+    // Agent(s): handle coordinated compound subjects (`"John and Mary travelled..."`,
+    // `"João e Maria foram..."`) by splitting `0..verb_idx` on coordinating conjunctions and
+    // taking the head noun of each conjunct (`M49`). Single-agent spans keep exact behavior.
+    let is_coord_conj = |t: &str| matches!(t, "and" | "e" | "und");
+    let has_coord = (0..verb_idx).any(|k| is_coord_conj(tokens[k].as_str()));
+    if has_coord {
+        let mut span_start = 0usize;
+        let mut coord_agents: Vec<(ConceptId, String)> = Vec::new();
+        for k in 0..=verb_idx {
+            let at_sep = k == verb_idx || is_coord_conj(tokens[k].as_str());
+            if at_sep {
+                for j in (span_start..k).rev() {
+                    let t = tokens[j].as_str();
+                    if is_role_discourse_or_temporal_skip(t)
+                        || is_spatial_goal_or_loc_prep(t)
+                        || matches!(
+                            t,
+                            "the" | "a" | "an" | "o" | "os" | "as" | "um" | "uma"
+                        )
+                    {
+                        continue;
+                    }
+                    if let Some(cid) = cid_at(j) {
+                        if !coord_agents.iter().any(|(c, _)| *c == cid) {
+                            coord_agents.push((cid, tokens[j].clone()));
+                        }
+                        break;
+                    }
+                }
+                span_start = k + 1;
+            }
         }
-        if let Some(cid) = cid_at(k) {
-            roles.agent = Some(cid);
-            roles.agent_surface = Some(tokens[k].clone());
-            break;
+        if let Some((last_cid, last_surf)) = coord_agents.pop() {
+            roles.agent = Some(last_cid);
+            roles.agent_surface = Some(last_surf);
+            roles.extra_agents = coord_agents;
+        }
+    } else {
+        for k in (0..verb_idx).rev() {
+            let t = tokens[k].as_str();
+            if is_role_discourse_or_temporal_skip(t) || is_spatial_goal_or_loc_prep(t) {
+                continue;
+            }
+            if let Some(cid) = cid_at(k) {
+                roles.agent = Some(cid);
+                roles.agent_surface = Some(tokens[k].clone());
+                break;
+            }
         }
     }
 

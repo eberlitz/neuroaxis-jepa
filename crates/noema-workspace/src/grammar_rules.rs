@@ -398,6 +398,24 @@ impl GrammarRuleStore {
             (&pt, &["causa", "provoca", "gera"], SemanticRelationKind::Causes),
             (&en, &["has", "contains", "features"], SemanticRelationKind::HasProperty),
             (&pt, &["tem", "possui"], SemanticRelationKind::HasProperty),
+            (
+                &en,
+                &[
+                    "is afraid of",
+                    "are afraid of",
+                    "is scared of",
+                    "are scared of",
+                    "fears",
+                    "fear",
+                ],
+                SemanticRelationKind::ActionTarget,
+            ),
+            (
+                &pt,
+                &["tem medo de", "têm medo de", "teme", "temem"],
+                SemanticRelationKind::ActionTarget,
+            ),
+            (&en, &["are a", "are an"], SemanticRelationKind::Hypernym),
         ];
         for &(lang, pats, rel) in pos_patterns {
             for &pat in pats {

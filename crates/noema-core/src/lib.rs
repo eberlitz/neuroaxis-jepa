@@ -259,6 +259,8 @@ pub struct EpisodeRoles {
     pub action_role: EpisodeActionRole,
     #[serde(default)]
     pub temporal_rank: Option<i8>,
+    #[serde(default)]
+    pub extra_agents: Vec<(ConceptId, String)>,
 }
 
 impl EpisodeRoles {
@@ -269,6 +271,7 @@ impl EpisodeRoles {
             && self.location.is_none()
             && self.action_role == EpisodeActionRole::Neutral
             && self.temporal_rank.is_none()
+            && self.extra_agents.is_empty()
     }
 }
 
@@ -1059,6 +1062,62 @@ pub fn tokenize_words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Normalizes a plural English noun to its singular base lemma (`M49`).
+///
+/// Handles common English irregulars (`mice -> mouse`, `children -> child`), `-ves` nouns
+/// (`wolves -> wolf`, `knives -> knife`), `-ies -> -y`, `-ches/-shes/-xes/-zes/-sses`, and
+/// productive trailing `-s` while preserving short words (`is`, `us`, `as`) and `-ss`/`-us`/`-is`
+/// stems (`grass`, `bus`, `valdris`).
+pub fn singularize_en_lemma(word: &str) -> String {
+    let w = normalize_token(word);
+    match w.as_str() {
+        "mice" => return "mouse".to_string(),
+        "geese" => return "goose".to_string(),
+        "men" => return "man".to_string(),
+        "women" => return "woman".to_string(),
+        "children" => return "child".to_string(),
+        "teeth" => return "tooth".to_string(),
+        "feet" => return "foot".to_string(),
+        "oxen" => return "ox".to_string(),
+        "wolves" | "calves" | "halves" | "leaves" | "loaves" | "shelves" | "thieves" | "elves"
+        | "sheaves" => {
+            if let Some(stem) = w.strip_suffix("ves") {
+                return format!("{stem}f");
+            }
+        }
+        "knives" | "wives" | "lives" => {
+            if let Some(stem) = w.strip_suffix("ves") {
+                return format!("{stem}fe");
+            }
+        }
+        _ => {}
+    }
+    if w.is_ascii() && w.len() >= 5 {
+        if let Some(stem) = w.strip_suffix("ies") {
+            return format!("{stem}y");
+        }
+        if w.ends_with("ches")
+            || w.ends_with("shes")
+            || w.ends_with("xes")
+            || w.ends_with("zes")
+            || w.ends_with("sses")
+        {
+            return w[..w.len() - 2].to_string();
+        }
+    }
+    if w.is_ascii()
+        && w.len() >= 4
+        && w.ends_with('s')
+        && !w.ends_with("ss")
+        && !w.ends_with("us")
+        && !w.ends_with("is")
+        && !w.ends_with("os")
+    {
+        return w[..w.len() - 1].to_string();
+    }
+    w
+}
+
 /// Generates candidate base English lemmas alongside optional morphological POS hints
 /// for an inflected surface token.
 ///
@@ -1835,5 +1894,19 @@ mod tests {
         assert_eq!(format_relative_duration(7200, true), "há 2h");
         assert_eq!(format_relative_duration(172_800, false), "2d ago");
         assert_eq!(format_relative_duration(172_800, true), "há 2 dias");
+    }
+
+    #[test]
+    fn singularize_en_lemma_handles_regular_and_irregular_plurals() {
+        assert_eq!(singularize_en_lemma("wolves"), "wolf");
+        assert_eq!(singularize_en_lemma("mice"), "mouse");
+        assert_eq!(singularize_en_lemma("cats"), "cat");
+        assert_eq!(singularize_en_lemma("sheep"), "sheep");
+        assert_eq!(singularize_en_lemma("cities"), "city");
+        assert_eq!(singularize_en_lemma("foxes"), "fox");
+        assert_eq!(singularize_en_lemma("knives"), "knife");
+        assert_eq!(singularize_en_lemma("grass"), "grass");
+        assert_eq!(singularize_en_lemma("valdris"), "valdris");
+        assert_eq!(singularize_en_lemma("is"), "is");
     }
 }

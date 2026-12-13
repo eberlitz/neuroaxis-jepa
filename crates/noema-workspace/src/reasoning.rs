@@ -240,6 +240,9 @@ pub fn classify_episode_action_role(memory: &AssociativeMemory, ep: &EpisodicTra
 }
 
 /// Reconstructed chronological world state over `AssociativeMemory::episodes()`.
+/// One chronological location visit `(loc_cid, epoch, weight, surface)` recorded in [`EpisodicWorldState`].
+pub type EntityLocationVisit = (ConceptId, u64, f32, Option<String>);
+
 #[derive(Debug, Clone, Default)]
 pub struct EpisodicWorldState {
     /// Latest known `(location_cid, epoch, weight)` per tracked entity (`LivingBeing` or `PhysicalObject`).
@@ -254,6 +257,33 @@ pub struct EpisodicWorldState {
     pub agent_surfaces: HashMap<ConceptId, String>,
     /// Maps lowercase episodic surface (`"john"`, `"sandra"`, `"apple"`) -> latest canonical `ConceptId`.
     pub surface_to_entity: HashMap<String, ConceptId>,
+    /// Chronological deduplicated location history `(loc_cid, epoch, weight, surface)` per entity
+    /// (including locations visited while carried by an agent, `M49`).
+    pub entity_location_history: HashMap<ConceptId, Vec<EntityLocationVisit>>,
+}
+
+fn record_entity_location(
+    state: &mut EpisodicWorldState,
+    entity_cid: ConceptId,
+    loc_cid: ConceptId,
+    epoch: u64,
+    weight: f32,
+    loc_surface: Option<String>,
+) {
+    state
+        .entity_locations
+        .insert(entity_cid, (loc_cid, epoch, weight));
+    if let Some(ref lsurf) = loc_surface {
+        state
+            .entity_location_surfaces
+            .insert(entity_cid, lsurf.clone());
+    } else {
+        state.entity_location_surfaces.remove(&entity_cid);
+    }
+    let hist = state.entity_location_history.entry(entity_cid).or_default();
+    if hist.last().is_none_or(|(prev_loc, _, _, _)| *prev_loc != loc_cid) {
+        hist.push((loc_cid, epoch, weight, loc_surface));
+    }
 }
 
 /// Detailed episodic location resolution returned by [`resolve_episodic_entity_location_detailed`].
@@ -341,6 +371,20 @@ pub fn trace_episodic_world_state_with_doc_filter(
                 .surface_to_entity
                 .insert(surf.to_ascii_lowercase(), agent_cid);
         }
+        let mut all_agents: Vec<ConceptId> = Vec::new();
+        if let Some((agent_cid, _)) = agent {
+            all_agents.push(agent_cid);
+        }
+        for (raw_extra, surf) in &ep.roles.extra_agents {
+            let extra_cid = canonical_role_cid(*raw_extra);
+            state.agent_surfaces.insert(extra_cid, surf.clone());
+            state
+                .surface_to_entity
+                .insert(surf.to_ascii_lowercase(), extra_cid);
+            if !all_agents.contains(&extra_cid) {
+                all_agents.push(extra_cid);
+            }
+        }
         if let (Some((obj_cid, _)), Some(ref surf)) = (object, &ep.roles.object_surface) {
             state
                 .surface_to_entity
@@ -359,33 +403,31 @@ pub fn trace_episodic_world_state_with_doc_filter(
             EpisodeActionRole::Neutral => classify_episode_action_role_in_lang(memory, lang, ep),
         };
 
-        // 1. Agent movement to a Location carries all currently held objects along.
-        if let (Some((agent_cid, _)), Some((loc_cid, loc_w))) = (agent, location) {
-            state
-                .entity_locations
-                .insert(agent_cid, (loc_cid, ep.origin_epoch, loc_w));
-            if let Some(ref lsurf) = ep.roles.location_surface {
-                state
-                    .entity_location_surfaces
-                    .insert(agent_cid, lsurf.clone());
-            } else {
-                state.entity_location_surfaces.remove(&agent_cid);
-            }
-            let carried: Vec<ConceptId> = state
-                .held_by
-                .iter()
-                .filter_map(|(&obj, &holder)| (holder == agent_cid).then_some(obj))
-                .collect();
-            for obj_cid in carried {
-                state
-                    .entity_locations
-                    .insert(obj_cid, (loc_cid, ep.origin_epoch, loc_w));
-                if let Some(ref lsurf) = ep.roles.location_surface {
-                    state
-                        .entity_location_surfaces
-                        .insert(obj_cid, lsurf.clone());
-                } else {
-                    state.entity_location_surfaces.remove(&obj_cid);
+        // 1. Agent(s) movement to a Location carries all currently held objects along.
+        if let Some((loc_cid, loc_w)) = location {
+            for &agent_cid in &all_agents {
+                record_entity_location(
+                    &mut state,
+                    agent_cid,
+                    loc_cid,
+                    ep.origin_epoch,
+                    loc_w,
+                    ep.roles.location_surface.clone(),
+                );
+                let carried: Vec<ConceptId> = state
+                    .held_by
+                    .iter()
+                    .filter_map(|(&obj, &holder)| (holder == agent_cid).then_some(obj))
+                    .collect();
+                for obj_cid in carried {
+                    record_entity_location(
+                        &mut state,
+                        obj_cid,
+                        loc_cid,
+                        ep.origin_epoch,
+                        loc_w,
+                        ep.roles.location_surface.clone(),
+                    );
                 }
             }
         }
@@ -396,57 +438,61 @@ pub fn trace_episodic_world_state_with_doc_filter(
             if role == ActionRole::Release {
                 // Freeze object at agent's current location and detach from carrier.
                 if let Some(&(agent_loc, _, agent_w)) = state.entity_locations.get(&agent_cid) {
-                    state
-                        .entity_locations
-                        .insert(obj_cid, (agent_loc, ep.origin_epoch, agent_w));
-                    if let Some(lsurf) = state.entity_location_surfaces.get(&agent_cid).cloned() {
-                        state.entity_location_surfaces.insert(obj_cid, lsurf);
-                    }
+                    let lsurf = state.entity_location_surfaces.get(&agent_cid).cloned();
+                    record_entity_location(
+                        &mut state,
+                        obj_cid,
+                        agent_loc,
+                        ep.origin_epoch,
+                        agent_w,
+                        lsurf,
+                    );
                 } else if let Some((loc_cid, loc_w)) = location {
-                    state
-                        .entity_locations
-                        .insert(obj_cid, (loc_cid, ep.origin_epoch, loc_w));
-                    if let Some(ref lsurf) = ep.roles.location_surface {
-                        state
-                            .entity_location_surfaces
-                            .insert(obj_cid, lsurf.clone());
-                    }
+                    record_entity_location(
+                        &mut state,
+                        obj_cid,
+                        loc_cid,
+                        ep.origin_epoch,
+                        loc_w,
+                        ep.roles.location_surface.clone(),
+                    );
                 }
                 state.held_by.remove(&obj_cid);
             } else {
                 // Acquire / carry: attach object to agent and inherit agent's current location.
                 state.held_by.insert(obj_cid, agent_cid);
                 if let Some(&(agent_loc, _, agent_w)) = state.entity_locations.get(&agent_cid) {
-                    state
-                        .entity_locations
-                        .insert(obj_cid, (agent_loc, ep.origin_epoch, agent_w));
-                    if let Some(lsurf) = state.entity_location_surfaces.get(&agent_cid).cloned() {
-                        state.entity_location_surfaces.insert(obj_cid, lsurf);
-                    }
+                    let lsurf = state.entity_location_surfaces.get(&agent_cid).cloned();
+                    record_entity_location(
+                        &mut state,
+                        obj_cid,
+                        agent_loc,
+                        ep.origin_epoch,
+                        agent_w,
+                        lsurf,
+                    );
                 } else if let Some((loc_cid, loc_w)) = location {
-                    state
-                        .entity_locations
-                        .insert(obj_cid, (loc_cid, ep.origin_epoch, loc_w));
-                    if let Some(ref lsurf) = ep.roles.location_surface {
-                        state
-                            .entity_location_surfaces
-                            .insert(obj_cid, lsurf.clone());
-                    }
+                    record_entity_location(
+                        &mut state,
+                        obj_cid,
+                        loc_cid,
+                        ep.origin_epoch,
+                        loc_w,
+                        ep.roles.location_surface.clone(),
+                    );
                 }
             }
         } else if let (None, Some((obj_cid, _)), Some((loc_cid, loc_w))) = (agent, object, location)
         {
             // Direct object-at-location observation without an agent.
-            state
-                .entity_locations
-                .insert(obj_cid, (loc_cid, ep.origin_epoch, loc_w));
-            if let Some(ref lsurf) = ep.roles.location_surface {
-                state
-                    .entity_location_surfaces
-                    .insert(obj_cid, lsurf.clone());
-            } else {
-                state.entity_location_surfaces.remove(&obj_cid);
-            }
+            record_entity_location(
+                &mut state,
+                obj_cid,
+                loc_cid,
+                ep.origin_epoch,
+                loc_w,
+                ep.roles.location_surface.clone(),
+            );
             state.held_by.remove(&obj_cid);
         }
     }
@@ -1840,6 +1886,94 @@ impl AbstractReasoner {
             explanation,
         }
     }
+
+    /// Queries direct outgoing relations of `rel_kinds` on `subject`, falling back to
+    /// taxonomic inheritance across `Hypernym` ancestors up to `max_hypernym_hops`
+    /// (`Collins & Quillian 1969`, `Touretzky 1986` default inheritance, `M49`).
+    ///
+    /// Returns `(target_cid, relation_kind, effective_weight, via_ancestor_opt)`.
+    pub fn query_inherited_relations(
+        memory: &AssociativeMemory,
+        subject: ConceptId,
+        rel_kinds: &[SemanticRelationKind],
+        max_hypernym_hops: usize,
+    ) -> Vec<(ConceptId, SemanticRelationKind, f32, Option<ConceptId>)> {
+        let s = memory.canonical_id(subject);
+        let mut direct: Vec<(ConceptId, SemanticRelationKind, f32, Option<ConceptId>)> = Vec::new();
+        for rel in memory.all_relations_for(s) {
+            if memory.canonical_id(rel.subject) == s
+                && rel_kinds.contains(&rel.relation)
+                && rel.weight >= 0.20
+            {
+                let t = memory.canonical_id(rel.target);
+                if t != s {
+                    direct.push((t, rel.relation, rel.weight, None));
+                }
+            }
+        }
+        if !direct.is_empty() {
+            direct.sort_by(|a, b| b.2.total_cmp(&a.2));
+            return direct;
+        }
+
+        // BFS up Hypernym taxonomy (default inheritance with distance attenuation).
+        let max_h = max_hypernym_hops.max(1);
+        let mut visited: HashSet<ConceptId> = HashSet::new();
+        visited.insert(s);
+        let mut queue: VecDeque<(ConceptId, usize)> = VecDeque::new();
+        queue.push_back((s, 0));
+
+        let mut best_by_target: HashMap<ConceptId, (SemanticRelationKind, f32, ConceptId)> =
+            HashMap::new();
+        while let Some((cur, depth)) = queue.pop_front() {
+            if depth >= max_h {
+                continue;
+            }
+            for rel in memory.all_relations_for(cur) {
+                if memory.canonical_id(rel.subject) != cur
+                    || rel.relation != SemanticRelationKind::Hypernym
+                    || rel.weight < 0.20
+                {
+                    continue;
+                }
+                let anc = memory.canonical_id(rel.target);
+                if !visited.insert(anc) {
+                    continue;
+                }
+                let next_depth = depth + 1;
+                let decay = 0.90_f32.powi(next_depth as i32);
+                for arel in memory.all_relations_for(anc) {
+                    if memory.canonical_id(arel.subject) == anc
+                        && rel_kinds.contains(&arel.relation)
+                        && arel.weight >= 0.20
+                    {
+                        let tgt = memory.canonical_id(arel.target);
+                        if tgt == s || tgt == anc {
+                            continue;
+                        }
+                        let eff_w = arel.weight * decay;
+                        best_by_target
+                            .entry(tgt)
+                            .and_modify(|e| {
+                                if eff_w > e.1 {
+                                    *e = (arel.relation, eff_w, anc);
+                                }
+                            })
+                            .or_insert((arel.relation, eff_w, anc));
+                    }
+                }
+                queue.push_back((anc, next_depth));
+            }
+        }
+
+        let mut inherited: Vec<(ConceptId, SemanticRelationKind, f32, Option<ConceptId>)> =
+            best_by_target
+                .into_iter()
+                .map(|(tgt, (rk, w, anc))| (tgt, rk, w, Some(anc)))
+                .collect();
+        inherited.sort_by(|a, b| b.2.total_cmp(&a.2));
+        inherited
+    }
 }
 
 /// Policy gating sandboxed command outputs (`DecoderChannelKind::AgentBridge`, `M34`).
@@ -2455,6 +2589,7 @@ mod tests {
             location_surface: None,
             action_role: EpisodeActionRole::Acquire,
             temporal_rank: None,
+            ..noema_core::EpisodeRoles::default()
         });
 
         // 2. John went to the hallway.
@@ -2475,6 +2610,7 @@ mod tests {
             location_surface: Some("hallway".to_string()),
             action_role: EpisodeActionRole::Move,
             temporal_rank: None,
+            ..noema_core::EpisodeRoles::default()
         });
 
         // 3. John put down the football. (No location in clause -> must NOT grab `john`/`toilet`!)
@@ -2495,6 +2631,7 @@ mod tests {
             location_surface: None,
             action_role: EpisodeActionRole::Release,
             temporal_rank: None,
+            ..noema_core::EpisodeRoles::default()
         });
 
         // 4. John went to the kitchen.
@@ -2515,6 +2652,7 @@ mod tests {
             location_surface: Some("kitchen".to_string()),
             action_role: EpisodeActionRole::Move,
             temporal_rank: None,
+            ..noema_core::EpisodeRoles::default()
         });
 
         let fb = resolve_episodic_entity_location_detailed(
@@ -2737,5 +2875,73 @@ mod tests {
         // Overload pain must also inhibit tool execution even for allowlisted commands.
         let (act_ov, _) = ActiveInferenceToolSelector::decide_and_execute(&exec, &safe_req, 0.95, 0.2, 0.80);
         assert!(matches!(act_ov, CognitiveAction::InvokeTool { allowed: false, .. }));
+    }
+
+    #[test]
+    fn taxonomic_inheritance_resolves_ancestor_relations_with_instance_override() {
+        let mut mem = AssociativeMemory::new(32);
+        let en = LanguageTag::en();
+        let mut add = |name: &str, seed: u64| {
+            let cid = mem
+                .insert_concept(
+                    SemanticCategory::LivingBeing,
+                    PartOfSpeech::Noun,
+                    Some(name.into()),
+                    deterministic_unit_vec(seed, 32),
+                    None,
+                    1,
+                )
+                .expect("insert");
+            mem.bind_lexeme_hebbian(name, en.clone(), cid, 0.95);
+            cid
+        };
+        let winona = add("winona", 4901);
+        let sheep = add("sheep", 4902);
+        let mouse = add("mouse", 4903);
+        let wolf = add("wolf", 4904);
+        mem.learn_relation_with_source(
+            winona,
+            SemanticRelationKind::Hypernym,
+            sheep,
+            0.9,
+            1,
+            noema_memory::RelationSource::HumanDirect,
+        );
+        mem.learn_relation_with_source(
+            sheep,
+            SemanticRelationKind::ActionTarget,
+            mouse,
+            0.9,
+            1,
+            noema_memory::RelationSource::HumanDirect,
+        );
+
+        let inherited = AbstractReasoner::query_inherited_relations(
+            &mem,
+            winona,
+            &[SemanticRelationKind::ActionTarget],
+            3,
+        );
+        assert_eq!(inherited.len(), 1);
+        assert_eq!(inherited[0].0, mouse);
+        assert_eq!(inherited[0].3, Some(sheep));
+
+        // Direct instance override supersedes ancestor default.
+        mem.learn_relation_with_source(
+            winona,
+            SemanticRelationKind::ActionTarget,
+            wolf,
+            0.9,
+            2,
+            noema_memory::RelationSource::HumanDirect,
+        );
+        let overridden = AbstractReasoner::query_inherited_relations(
+            &mem,
+            winona,
+            &[SemanticRelationKind::ActionTarget],
+            3,
+        );
+        assert_eq!(overridden[0].0, wolf);
+        assert_eq!(overridden[0].3, None);
     }
 }

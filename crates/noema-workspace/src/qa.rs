@@ -5,11 +5,12 @@ use std::collections::HashSet;
 
 use noema_core::{
     ConceptId, LanguageTag, ModalityId, PartOfSpeech, SemanticCategory, SemanticRelationKind,
-    current_unix_secs, format_relative_duration, normalize_token,
+    current_unix_secs, format_relative_duration, normalize_token, singularize_en_lemma,
 };
 use noema_memory::{AssociativeMemory, RelationSource};
 
 use crate::discourse::normalize_discourse_text;
+use crate::reasoning::{AbstractReasoner, HypothesisVerdict};
 
 fn clean_label(raw: &str) -> String {
     raw.replace('_', " ")
@@ -81,6 +82,23 @@ pub enum MemoryQueryKind {
         c_surface: String,
         c: Option<ConceptId>,
     },
+    VerifyYesNoLocation {
+        entity_surface: String,
+        entity: Option<ConceptId>,
+        loc_surface: String,
+        loc: Option<ConceptId>,
+    },
+    VerifyYesNoRelation {
+        subject_surface: String,
+        subject: Option<ConceptId>,
+        target_surface: String,
+        target: Option<ConceptId>,
+    },
+    PredicativeQuery {
+        subject_surface: String,
+        subject: Option<ConceptId>,
+        predicate_cue: String,
+    },
 }
 
 /// Answer and activated concepts returned when a query hits relational or episodic memory.
@@ -128,11 +146,17 @@ fn resolve_all_query_targets(
         }
     }
 
-    let variants = [
+    let mut variants = vec![
         normalize_token(trimmed),
         trimmed.to_lowercase(),
         trimmed.to_lowercase().replace(' ', "_"),
     ];
+    if lang.as_str() == "en" {
+        let sing = singularize_en_lemma(trimmed);
+        if !sing.is_empty() && !variants.contains(&sing) {
+            variants.push(sing);
+        }
+    }
     let mut out: Vec<ConceptId> = Vec::new();
     let collect_hits = |hits: &[(ConceptId, f32)], out: &mut Vec<ConceptId>| {
         for &(cid, _) in hits {
@@ -494,13 +518,42 @@ pub fn parse_memory_query(
 
     for prefix in [
         "what is ",
+        "what are ",
+        "what does ",
+        "what do ",
         "o que é ",
         "o que e ",
+        "do que ",
         "para que serve ",
         "para que e usado ",
         "para que é usado ",
     ] {
         if let Some(rest) = cleaned.strip_prefix(prefix) {
+            // General predicative queries (`"what is X afraid of?"`, `"what does X fear?"`,
+            // `"do que X tem medo?"`, `M49`) checked before generic `"what is "` definitions.
+            for (suffix, cue) in [
+                (" afraid of", "afraid of"),
+                (" scared of", "scared of"),
+                (" fear", "afraid of"),
+                (" fears", "afraid of"),
+                (" tem medo", "tem medo de"),
+                (" têm medo", "tem medo de"),
+            ] {
+                if let Some(subj_part) = rest.strip_suffix(suffix) {
+                    let surf = strip_leading_article(subj_part, detect_pt).to_string();
+                    if !surf.is_empty() {
+                        let subject = resolve_query_target(memory, &query_lang, &surf);
+                        return Some((
+                            MemoryQueryKind::PredicativeQuery {
+                                subject_surface: surf,
+                                subject,
+                                predicate_cue: cue.to_string(),
+                            },
+                            query_lang,
+                        ));
+                    }
+                }
+            }
             if prefix.starts_with("para que") {
                 let surf = strip_leading_article(rest, detect_pt).to_string();
                 if !surf.is_empty() {
@@ -533,6 +586,83 @@ pub fn parse_memory_query(
                         MemoryQueryKind::WhatHas {
                             surface: surf,
                             target,
+                        },
+                        query_lang,
+                    ));
+                }
+            }
+        }
+    }
+
+    // Polar Yes/No location & taxonomic verification (`"Is John in the kitchen?"`,
+    // `"Is a dog an animal?"`, `"O João está na cozinha?"`, `M49`).
+    for (prefix, seps) in [
+        ("is ", &[" in ", " at ", " near "][..]),
+        ("was ", &[" in ", " at ", " near "][..]),
+        ("está ", &[" em ", " no ", " na "][..]),
+        ("esta ", &[" em ", " no ", " na "][..]),
+    ] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            for &sep in seps {
+                if let Some((raw_ent, raw_loc)) = rest.split_once(sep) {
+                    let entity_surface = strip_leading_article(raw_ent.trim(), detect_pt).to_string();
+                    let loc_surface = strip_leading_article(raw_loc.trim(), detect_pt).to_string();
+                    if !entity_surface.is_empty() && !loc_surface.is_empty() {
+                        let entity = resolve_query_target(memory, &query_lang, &entity_surface);
+                        let loc = resolve_query_target(memory, &query_lang, &loc_surface);
+                        return Some((
+                            MemoryQueryKind::VerifyYesNoLocation {
+                                entity_surface,
+                                entity,
+                                loc_surface,
+                                loc,
+                            },
+                            query_lang,
+                        ));
+                    }
+                }
+            }
+            if prefix == "is " {
+                for sep in [" a ", " an "] {
+                    if let Some((raw_subj, raw_tgt)) = rest.split_once(sep) {
+                        let subject_surface =
+                            strip_leading_article(raw_subj.trim(), detect_pt).to_string();
+                        let target_surface =
+                            strip_leading_article(raw_tgt.trim(), detect_pt).to_string();
+                        if !subject_surface.is_empty() && !target_surface.is_empty() {
+                            let subject =
+                                resolve_query_target(memory, &query_lang, &subject_surface);
+                            let target =
+                                resolve_query_target(memory, &query_lang, &target_surface);
+                            return Some((
+                                MemoryQueryKind::VerifyYesNoRelation {
+                                    subject_surface,
+                                    subject,
+                                    target_surface,
+                                    target,
+                                },
+                                query_lang,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if text.trim().ends_with('?') {
+        for sep in [" está em ", " está no ", " está na ", " esta em ", " esta no ", " esta na "] {
+            if let Some((raw_ent, raw_loc)) = cleaned.split_once(sep) {
+                let entity_surface = strip_leading_article(raw_ent.trim(), true).to_string();
+                let loc_surface = strip_leading_article(raw_loc.trim(), true).to_string();
+                if !entity_surface.is_empty() && !loc_surface.is_empty() {
+                    let entity = resolve_query_target(memory, &query_lang, &entity_surface);
+                    let loc = resolve_query_target(memory, &query_lang, &loc_surface);
+                    return Some((
+                        MemoryQueryKind::VerifyYesNoLocation {
+                            entity_surface,
+                            entity,
+                            loc_surface,
+                            loc,
                         },
                         query_lang,
                     ));
@@ -1621,6 +1751,43 @@ pub fn try_answer_memory_query_at(
             c_surface,
             *c,
         ),
+        MemoryQueryKind::VerifyYesNoLocation {
+            entity_surface,
+            entity,
+            loc_surface,
+            loc,
+        } => answer_verify_yes_no_location(
+            memory,
+            &query_lang,
+            entity_surface,
+            *entity,
+            loc_surface,
+            *loc,
+        ),
+        MemoryQueryKind::VerifyYesNoRelation {
+            subject_surface,
+            subject,
+            target_surface,
+            target,
+        } => answer_verify_yes_no_relation(
+            memory,
+            &query_lang,
+            subject_surface,
+            *subject,
+            target_surface,
+            *target,
+        ),
+        MemoryQueryKind::PredicativeQuery {
+            subject_surface,
+            subject,
+            predicate_cue,
+        } => answer_predicative_query(
+            memory,
+            &query_lang,
+            subject_surface,
+            *subject,
+            predicate_cue,
+        ),
     };
     Some(res)
 }
@@ -2013,7 +2180,11 @@ fn answer_episodic_location_before(
                     .roles
                     .agent_surface
                     .as_deref()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(&ent_surf_low));
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&ent_surf_low))
+                || ep.roles.extra_agents.iter().any(|(c, s)| {
+                    ent_targets.contains(&memory.canonical_id(*c))
+                        || s.eq_ignore_ascii_case(&ent_surf_low)
+                });
             let has_ent = role_ent_match
                 || episode_contains_any(memory, ep, &ent_targets)
                 || ep.active_concepts.iter().any(|&(rc, _)| {
@@ -2128,6 +2299,90 @@ fn answer_episodic_location_before(
         }
     }
 
+    // Carrier-aware causal location history fallback (`M49`): handles objects transported by
+    // agents (`"Where was the apple before the bathroom?"`) as well as direct agent movement
+    // when explicit temporal-rank cues are absent.
+    if !any_temporal {
+        let ws = if cur_doc > 0 {
+            let doc_ws = crate::reasoning::trace_episodic_world_state_with_doc_filter(
+                memory,
+                lang,
+                Some(cur_doc),
+            );
+            if doc_ws.entity_location_history.is_empty() {
+                crate::reasoning::trace_episodic_world_state_with_doc_filter(memory, lang, None)
+            } else {
+                doc_ws
+            }
+        } else {
+            crate::reasoning::trace_episodic_world_state_with_doc_filter(memory, lang, None)
+        };
+        let mut hist_candidates: Vec<ConceptId> = Vec::new();
+        if let Some(&sc) = ws.surface_to_entity.get(&ent_surf_low) {
+            hist_candidates.push(sc);
+        }
+        for &t in &ent_targets {
+            if !hist_candidates.contains(&t) {
+                hist_candidates.push(t);
+            }
+            if let Some((wc, _)) = crate::reasoning::resolve_world_entity_sense(memory, lang, t) {
+                if !hist_candidates.contains(&wc) {
+                    hist_candidates.push(wc);
+                }
+            }
+        }
+        for cand_ent in hist_candidates {
+            if let Some(hist) = ws.entity_location_history.get(&cand_ent) {
+                if let Some(rp) = hist
+                    .iter()
+                    .rposition(|(lc, _, _, lsurf)| is_ref_match(*lc, lsurf.as_deref()))
+                {
+                    if let Some((prev_loc_cid, prev_epoch, prev_w, prev_surf)) = hist[..rp]
+                        .iter()
+                        .rev()
+                        .find(|(lc, _, _, lsurf)| {
+                            !is_ref_match(*lc, lsurf.as_deref()) && !exclude.contains(lc)
+                        })
+                    {
+                        let ent_lbl = if !entity_surface.trim().is_empty() {
+                            entity_surface.trim().to_string()
+                        } else {
+                            clean_label(&memory.label_for(ent_cid, lang))
+                        };
+                        let ref_lbl = if !ref_surface.trim().is_empty() {
+                            ref_surface.trim().to_string()
+                        } else {
+                            clean_label(&memory.label_for(ref_cid, lang))
+                        };
+                        let prev_lbl = prev_surf
+                            .clone()
+                            .unwrap_or_else(|| clean_label(&memory.label_for(*prev_loc_cid, lang)));
+                        let answer = if is_pt {
+                            format!(
+                                "antes de {ref_lbl}, {ent_lbl} esteve em {prev_lbl} (época {prev_epoch})."
+                            )
+                        } else {
+                            format!(
+                                "before {ref_lbl}, {ent_lbl} was at {prev_lbl} (epoch {prev_epoch})."
+                            )
+                        };
+                        return MemoryQaResult {
+                            kind,
+                            answer,
+                            active_concepts: vec![
+                                (ent_cid, 0.90),
+                                (*prev_loc_cid, prev_w.clamp(0.75, 1.0)),
+                                (ref_cid, 0.70),
+                            ],
+                            target_concept: Some(ent_cid),
+                            grounded: true,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
     let ent_lbl = clean_label(&memory.label_for(ent_cid, lang));
     let ref_lbl = clean_label(&memory.label_for(ref_cid, lang));
     let answer = if is_pt {
@@ -2140,6 +2395,322 @@ fn answer_episodic_location_before(
         answer,
         active_concepts: vec![(ent_cid, 0.80)],
         target_concept: Some(ent_cid),
+        grounded: false,
+    }
+}
+
+fn answer_verify_yes_no_location(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    entity_surface: &str,
+    entity: Option<ConceptId>,
+    loc_surface: &str,
+    loc: Option<ConceptId>,
+) -> MemoryQaResult {
+    let is_pt = lang.as_str() == "pt";
+    let kind = MemoryQueryKind::VerifyYesNoLocation {
+        entity_surface: entity_surface.to_string(),
+        entity,
+        loc_surface: loc_surface.to_string(),
+        loc,
+    };
+    let Some(ent_cid) = entity else {
+        return MemoryQaResult {
+            kind,
+            answer: if is_pt {
+                format!("não sei onde '{entity_surface}' está.")
+            } else {
+                format!("I do not know where '{entity_surface}' is.")
+            },
+            active_concepts: Vec::new(),
+            target_concept: None,
+            grounded: false,
+        };
+    };
+
+    let mut ent_targets = resolve_all_query_targets(memory, lang, entity_surface);
+    if !ent_targets.contains(&ent_cid) {
+        ent_targets.insert(0, ent_cid);
+    }
+    let loc_targets = resolve_all_query_targets(memory, lang, loc_surface);
+    let loc_low = loc_surface.trim().to_ascii_lowercase();
+    let ent_lbl = if !entity_surface.trim().is_empty() {
+        entity_surface.trim().to_string()
+    } else {
+        clean_label(&memory.label_for(ent_cid, lang))
+    };
+    let loc_lbl = if !loc_surface.trim().is_empty() {
+        loc_surface.trim().to_string()
+    } else if let Some(lcid) = loc {
+        clean_label(&memory.label_for(lcid, lang))
+    } else {
+        loc_surface.to_string()
+    };
+
+    let ep_loc = crate::reasoning::resolve_episodic_entity_location_detailed(
+        memory,
+        lang,
+        &ent_targets,
+        Some(entity_surface),
+        true,
+    )
+    .or_else(|| {
+        crate::reasoning::resolve_episodic_entity_location_detailed(
+            memory,
+            lang,
+            &ent_targets,
+            Some(entity_surface),
+            false,
+        )
+    });
+
+    if let Some(m) = ep_loc {
+        let actual_lbl = m
+            .location_surface
+            .clone()
+            .unwrap_or_else(|| clean_label(&memory.label_for(m.location_cid, lang)));
+        let matches_loc = loc.is_some_and(|l| memory.canonical_id(l) == m.location_cid)
+            || loc_targets.contains(&m.location_cid)
+            || actual_lbl.eq_ignore_ascii_case(&loc_low);
+        let answer = if matches_loc {
+            if is_pt {
+                format!("sim, {ent_lbl} está em {actual_lbl}.")
+            } else {
+                format!("yes, {ent_lbl} is in {actual_lbl}.")
+            }
+        } else if is_pt {
+            format!("não, {ent_lbl} está em {actual_lbl} (em vez de {loc_lbl}).")
+        } else {
+            format!("no, {ent_lbl} is in {actual_lbl} (not {loc_lbl}).")
+        };
+        return MemoryQaResult {
+            kind,
+            answer,
+            active_concepts: vec![(ent_cid, 1.0), (m.location_cid, 0.90)],
+            target_concept: Some(ent_cid),
+            grounded: true,
+        };
+    }
+
+    // Static LocatedIn fallback when no episodic trace exists.
+    let static_locs: Vec<ConceptId> = memory
+        .all_relations_for(ent_cid)
+        .into_iter()
+        .filter(|r| {
+            memory.canonical_id(r.subject) == ent_cid
+                && r.relation == SemanticRelationKind::LocatedIn
+                && r.weight >= 0.25
+        })
+        .map(|r| memory.canonical_id(r.target))
+        .collect();
+    if let Some(&first_loc) = static_locs.first() {
+        let matches_loc = static_locs.iter().any(|&lc| {
+            loc.is_some_and(|l| memory.canonical_id(l) == lc)
+                || loc_targets.contains(&lc)
+                || clean_label(&memory.label_for(lc, lang)).eq_ignore_ascii_case(&loc_low)
+        });
+        let actual_lbl = clean_label(&memory.label_for(first_loc, lang));
+        let answer = if matches_loc {
+            if is_pt {
+                format!("sim, {ent_lbl} fica em {loc_lbl}.")
+            } else {
+                format!("yes, {ent_lbl} is in {loc_lbl}.")
+            }
+        } else if is_pt {
+            format!("não, {ent_lbl} fica em {actual_lbl}.")
+        } else {
+            format!("no, {ent_lbl} is in {actual_lbl} (not {loc_lbl}).")
+        };
+        return MemoryQaResult {
+            kind,
+            answer,
+            active_concepts: vec![(ent_cid, 1.0), (first_loc, 0.85)],
+            target_concept: Some(ent_cid),
+            grounded: true,
+        };
+    }
+
+    MemoryQaResult {
+        kind,
+        answer: if is_pt {
+            format!("não tenho evidência sobre onde {ent_lbl} está.")
+        } else {
+            format!("I do not have grounded evidence of where {ent_lbl} is.")
+        },
+        active_concepts: vec![(ent_cid, 0.85)],
+        target_concept: Some(ent_cid),
+        grounded: false,
+    }
+}
+
+fn answer_verify_yes_no_relation(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    subject_surface: &str,
+    subject: Option<ConceptId>,
+    target_surface: &str,
+    target: Option<ConceptId>,
+) -> MemoryQaResult {
+    let is_pt = lang.as_str() == "pt";
+    let kind = MemoryQueryKind::VerifyYesNoRelation {
+        subject_surface: subject_surface.to_string(),
+        subject,
+        target_surface: target_surface.to_string(),
+        target,
+    };
+    let (Some(s_cid), Some(t_cid)) = (subject, target) else {
+        return MemoryQaResult {
+            kind,
+            answer: if is_pt {
+                format!("não tenho evidência se '{subject_surface}' é '{target_surface}'.")
+            } else {
+                format!("I do not have grounded evidence whether '{subject_surface}' is '{target_surface}'.")
+            },
+            active_concepts: Vec::new(),
+            target_concept: subject,
+            grounded: false,
+        };
+    };
+    let s_lbl = clean_label(&memory.label_for(s_cid, lang));
+    let t_lbl = clean_label(&memory.label_for(t_cid, lang));
+    let verdict = AbstractReasoner::test_hypothesis(
+        memory,
+        s_cid,
+        SemanticRelationKind::Hypernym,
+        t_cid,
+        4,
+        lang,
+    );
+    if matches!(verdict, HypothesisVerdict::Supported { .. }) {
+        return MemoryQaResult {
+            kind,
+            answer: if is_pt {
+                format!("sim, {s_lbl} é um(a) {t_lbl}.")
+            } else {
+                format!("yes, {s_lbl} is a {t_lbl}.")
+            },
+            active_concepts: vec![(s_cid, 1.0), (t_cid, 0.90)],
+            target_concept: Some(s_cid),
+            grounded: true,
+        };
+    }
+    if let Some(other_hyp) = memory
+        .all_relations_for(s_cid)
+        .into_iter()
+        .find(|r| {
+            memory.canonical_id(r.subject) == s_cid
+                && r.relation == SemanticRelationKind::Hypernym
+                && r.weight >= 0.25
+        })
+        .map(|r| memory.canonical_id(r.target))
+    {
+        let o_lbl = clean_label(&memory.label_for(other_hyp, lang));
+        return MemoryQaResult {
+            kind,
+            answer: if is_pt {
+                format!("não, {s_lbl} é um(a) {o_lbl}.")
+            } else {
+                format!("no, {s_lbl} is a {o_lbl} (not {t_lbl}).")
+            },
+            active_concepts: vec![(s_cid, 1.0), (other_hyp, 0.85)],
+            target_concept: Some(s_cid),
+            grounded: true,
+        };
+    }
+    MemoryQaResult {
+        kind,
+        answer: if is_pt {
+            format!("não sei se {s_lbl} é {t_lbl}.")
+        } else {
+            format!("I do not know whether {s_lbl} is a {t_lbl}.")
+        },
+        active_concepts: vec![(s_cid, 0.85)],
+        target_concept: Some(s_cid),
+        grounded: false,
+    }
+}
+
+fn answer_predicative_query(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    subject_surface: &str,
+    subject: Option<ConceptId>,
+    predicate_cue: &str,
+) -> MemoryQaResult {
+    let is_pt = lang.as_str() == "pt";
+    let kind = MemoryQueryKind::PredicativeQuery {
+        subject_surface: subject_surface.to_string(),
+        subject,
+        predicate_cue: predicate_cue.to_string(),
+    };
+    let Some(s_cid) = subject else {
+        return MemoryQaResult {
+            kind,
+            answer: if is_pt {
+                format!("não conheço '{subject_surface}'.")
+            } else {
+                format!("I do not know '{subject_surface}'.")
+            },
+            active_concepts: Vec::new(),
+            target_concept: None,
+            grounded: false,
+        };
+    };
+
+    let hits = AbstractReasoner::query_inherited_relations(
+        memory,
+        s_cid,
+        &[
+            SemanticRelationKind::ActionTarget,
+            SemanticRelationKind::HasProperty,
+        ],
+        3,
+    );
+    let s_lbl = if !subject_surface.trim().is_empty() {
+        subject_surface.trim().to_string()
+    } else {
+        clean_label(&memory.label_for(s_cid, lang))
+    };
+
+    if let Some(&(tgt_cid, _, _, via_anc)) = hits.first() {
+        let raw_tgt = clean_label(&memory.label_for(tgt_cid, lang));
+        let tgt_lbl = if lang.as_str() == "en" {
+            singularize_en_lemma(&raw_tgt)
+        } else {
+            raw_tgt
+        };
+        let mut active = vec![(s_cid, 1.0), (tgt_cid, 0.95)];
+        let answer = if let Some(anc_cid) = via_anc {
+            let anc_lbl = clean_label(&memory.label_for(anc_cid, lang));
+            active.push((anc_cid, 0.85));
+            if is_pt {
+                format!("{s_lbl} é {anc_lbl}, que {predicate_cue} {tgt_lbl}.")
+            } else {
+                format!("{s_lbl} is a {anc_lbl}, which is {predicate_cue} {tgt_lbl}.")
+            }
+        } else if is_pt {
+            format!("{s_lbl} {predicate_cue} {tgt_lbl}.")
+        } else {
+            format!("{s_lbl} is {predicate_cue} {tgt_lbl}.")
+        };
+        return MemoryQaResult {
+            kind,
+            answer,
+            active_concepts: active,
+            target_concept: Some(s_cid),
+            grounded: true,
+        };
+    }
+
+    MemoryQaResult {
+        kind,
+        answer: if is_pt {
+            format!("não tenho evidência sobre {predicate_cue} para {s_lbl}.")
+        } else {
+            format!("I have no grounded record of what {s_lbl} is {predicate_cue}.")
+        },
+        active_concepts: vec![(s_cid, 0.85)],
+        target_concept: Some(s_cid),
         grounded: false,
     }
 }
@@ -2696,4 +3267,74 @@ mod tests {
             r_before.answer
         );
     }
+
+    #[test]
+    fn polar_yes_no_and_inherited_predicative_qa_work_cleanly() {
+        use noema_core::{EpisodeActionRole, EpisodeRoles};
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let v = deterministic_unit_vec(4910, 32);
+        let john = mem
+            .insert_concept(SemanticCategory::LivingBeing, PartOfSpeech::Noun, Some("john".into()), deterministic_unit_vec(4911, 32), None, 1)
+            .expect("john");
+        mem.bind_lexeme_hebbian("john", en.clone(), john, 0.95);
+        let kitchen = mem.resolve_lexeme(&en, "kitchen")[0].0;
+        let garden = mem
+            .insert_concept(SemanticCategory::Location, PartOfSpeech::Noun, Some("garden".into()), deterministic_unit_vec(4912, 32), None, 1)
+            .expect("garden");
+        mem.bind_lexeme_hebbian("garden", en.clone(), garden, 0.95);
+
+        mem.store_episodic_trace(v, vec![(john, 1.0), (garden, 0.9)], 0.2, 2);
+        mem.set_latest_episode_roles(EpisodeRoles {
+            agent: Some(john),
+            agent_surface: Some("john".into()),
+            location: Some(garden),
+            location_surface: Some("garden".into()),
+            action_role: EpisodeActionRole::Move,
+            ..EpisodeRoles::default()
+        });
+
+        let r_yes = try_answer_memory_query(&mem, &en, "Is John in the garden?").expect("yes");
+        assert!(r_yes.grounded && r_yes.answer.starts_with("yes"), "{}", r_yes.answer);
+        let r_no = try_answer_memory_query(&mem, &en, "Is John in the kitchen?").expect("no");
+        assert!(r_no.grounded && r_no.answer.starts_with("no"), "{}", r_no.answer);
+        let _ = kitchen;
+
+        let winona = mem
+            .insert_concept(SemanticCategory::LivingBeing, PartOfSpeech::Noun, Some("winona".into()), deterministic_unit_vec(4913, 32), None, 1)
+            .expect("winona");
+        mem.bind_lexeme_hebbian("winona", en.clone(), winona, 0.95);
+        let sheep = mem
+            .insert_concept(SemanticCategory::LivingBeing, PartOfSpeech::Noun, Some("sheep".into()), deterministic_unit_vec(4914, 32), None, 1)
+            .expect("sheep");
+        mem.bind_lexeme_hebbian("sheep", en.clone(), sheep, 0.95);
+        let mouse = mem
+            .insert_concept(SemanticCategory::LivingBeing, PartOfSpeech::Noun, Some("mouse".into()), deterministic_unit_vec(4915, 32), None, 1)
+            .expect("mouse");
+        mem.bind_lexeme_hebbian("mouse", en.clone(), mouse, 0.95);
+        mem.learn_relation_with_source(
+            winona,
+            SemanticRelationKind::Hypernym,
+            sheep,
+            0.9,
+            1,
+            RelationSource::HumanDirect,
+        );
+        mem.learn_relation_with_source(
+            sheep,
+            SemanticRelationKind::ActionTarget,
+            mouse,
+            0.9,
+            1,
+            RelationSource::HumanDirect,
+        );
+
+        let r_pred = try_answer_memory_query(&mem, &en, "What is Winona afraid of?").expect("pred");
+        assert!(
+            r_pred.grounded && r_pred.answer.contains("mouse"),
+            "expected inherited 'mouse', got: {}",
+            r_pred.answer
+        );
+    }
 }
+

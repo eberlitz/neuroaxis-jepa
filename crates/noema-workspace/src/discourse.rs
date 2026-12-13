@@ -4,7 +4,7 @@
 
 use noema_core::{
     CognitiveAction, ConceptId, EpisodeRoles, LanguageTag, PartOfSpeech, SemanticCategory,
-    normalize_token, tokenize_words,
+    normalize_token, singularize_en_lemma, tokenize_words,
 };
 use noema_memory::{AssociativeMemory, MemoryError, RelationLearnStatus, RelationSource};
 
@@ -623,13 +623,58 @@ fn resolve_or_induce_term(
             return Ok(Some((memory.canonical_id(cid), comp.replace('_', " "))));
         }
     }
+    let lemma = if lang.as_str() == "en" {
+        singularize_en_lemma(head_tok)
+    } else {
+        head_tok.clone()
+    };
+    if lemma != *head_tok {
+        let l_hinted = memory.resolve_lexeme_with_hint(lang, &lemma, Some(default_pos_cat.0));
+        if let Some(&(cid, _)) = l_hinted.first() {
+            let canon = memory.canonical_id(cid);
+            memory.bind_lexeme_hebbian(head_tok, lang.clone(), canon, 0.90);
+            return Ok(Some((canon, lemma)));
+        }
+        let l_plain = memory.resolve_lexeme(lang, &lemma);
+        if let Some(&(cid, _)) = l_plain.first() {
+            let canon = memory.canonical_id(cid);
+            memory.bind_lexeme_hebbian(head_tok, lang.clone(), canon, 0.90);
+            return Ok(Some((canon, lemma)));
+        }
+    }
     let hinted = memory.resolve_lexeme_with_hint(lang, head_tok, Some(default_pos_cat.0));
     if let Some(&(cid, _)) = hinted.first() {
-        return Ok(Some((memory.canonical_id(cid), head_tok.clone())));
+        let canon = memory.canonical_id(cid);
+        if lemma != *head_tok {
+            memory.bind_lexeme_hebbian(&lemma, lang.clone(), canon, 0.95);
+            if memory.concept(canon).is_some_and(|c| {
+                c.provisional
+                    || c.definition.as_deref().is_some_and(|d| {
+                        d.starts_with("Provisional ") || d.starts_with("Induced ")
+                    })
+            }) {
+                memory.set_canonical_label(canon, lang.clone(), &lemma);
+            }
+            return Ok(Some((canon, lemma)));
+        }
+        return Ok(Some((canon, head_tok.clone())));
     }
     let plain = memory.resolve_lexeme(lang, head_tok);
     if let Some(&(cid, _)) = plain.first() {
-        return Ok(Some((memory.canonical_id(cid), head_tok.clone())));
+        let canon = memory.canonical_id(cid);
+        if lemma != *head_tok {
+            memory.bind_lexeme_hebbian(&lemma, lang.clone(), canon, 0.95);
+            if memory.concept(canon).is_some_and(|c| {
+                c.provisional
+                    || c.definition.as_deref().is_some_and(|d| {
+                        d.starts_with("Provisional ") || d.starts_with("Induced ")
+                    })
+            }) {
+                memory.set_canonical_label(canon, lang.clone(), &lemma);
+            }
+            return Ok(Some((canon, lemma)));
+        }
+        return Ok(Some((canon, head_tok.clone())));
     }
     if lang.as_str() != "en" {
         if let Some(&(cid, _)) = memory.resolve_lexeme(&LanguageTag::en(), head_tok).first() {
@@ -637,8 +682,11 @@ fn resolve_or_induce_term(
         }
     }
 
-    let surface = compound.unwrap_or_else(|| head_tok.clone());
+    let surface = compound.clone().unwrap_or_else(|| lemma.clone());
     let cid = memory.induce_anchor_noun(&surface, lang.clone(), context_hint, epoch)?;
+    if compound.is_none() && lemma != *head_tok {
+        memory.bind_lexeme_hebbian(head_tok, lang.clone(), cid, 0.90);
+    }
     Ok(Some((cid, surface.replace('_', " "))))
 }
 
@@ -681,6 +729,14 @@ fn resolve_existing_term_no_induce(
     }
     if let Some(&(cid, _)) = memory.resolve_lexeme(lang, head_tok).first() {
         return Some((memory.canonical_id(cid), head_tok.clone()));
+    }
+    if lang.as_str() == "en" {
+        let lemma = singularize_en_lemma(head_tok);
+        if lemma != *head_tok {
+            if let Some(&(cid, _)) = memory.resolve_lexeme(lang, &lemma).first() {
+                return Some((memory.canonical_id(cid), lemma));
+            }
+        }
     }
     if lang.as_str() != "en" {
         if let Some(&(cid, _)) = memory.resolve_lexeme(&LanguageTag::en(), head_tok).first() {

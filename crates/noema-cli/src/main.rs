@@ -14446,13 +14446,13 @@ fn run_autonomy_demo() -> Result<(), String> {
     let v = deterministic_unit_vec(8105, dim);
 
     emem.store_episodic_trace_with_modalities_and_timestamp(v.clone(), vec![(john, 1.0), (football, 1.0), (there, 0.9)], 0.2, 1, vec![ModalityId::text()], 1);
-    emem.set_latest_episode_roles(EpisodeRoles { agent: Some(john), agent_surface: Some("john".into()), object: Some(football), object_surface: Some("football".into()), location: None, location_surface: None, action_role: EpisodeActionRole::Acquire, temporal_rank: None });
+    emem.set_latest_episode_roles(EpisodeRoles { agent: Some(john), agent_surface: Some("john".into()), object: Some(football), object_surface: Some("football".into()), location: None, location_surface: None, action_role: EpisodeActionRole::Acquire, temporal_rank: None, ..EpisodeRoles::default() });
     emem.store_episodic_trace_with_modalities_and_timestamp(v.clone(), vec![(john, 1.0), (hallway, 1.0)], 0.2, 2, vec![ModalityId::text()], 2);
-    emem.set_latest_episode_roles(EpisodeRoles { agent: Some(john), agent_surface: Some("john".into()), object: None, object_surface: None, location: Some(hallway), location_surface: Some("hallway".into()), action_role: EpisodeActionRole::Move, temporal_rank: None });
+    emem.set_latest_episode_roles(EpisodeRoles { agent: Some(john), agent_surface: Some("john".into()), object: None, object_surface: None, location: Some(hallway), location_surface: Some("hallway".into()), action_role: EpisodeActionRole::Move, temporal_rank: None, ..EpisodeRoles::default() });
     emem.store_episodic_trace_with_modalities_and_timestamp(v.clone(), vec![(john, 1.0), (football, 1.0)], 0.2, 3, vec![ModalityId::text()], 3);
-    emem.set_latest_episode_roles(EpisodeRoles { agent: Some(john), agent_surface: Some("john".into()), object: Some(football), object_surface: Some("football".into()), location: None, location_surface: None, action_role: EpisodeActionRole::Release, temporal_rank: None });
+    emem.set_latest_episode_roles(EpisodeRoles { agent: Some(john), agent_surface: Some("john".into()), object: Some(football), object_surface: Some("football".into()), location: None, location_surface: None, action_role: EpisodeActionRole::Release, temporal_rank: None, ..EpisodeRoles::default() });
     emem.store_episodic_trace_with_modalities_and_timestamp(v, vec![(john, 1.0), (kitchen, 1.0)], 0.2, 4, vec![ModalityId::text()], 4);
-    emem.set_latest_episode_roles(EpisodeRoles { agent: Some(john), agent_surface: Some("john".into()), object: None, object_surface: None, location: Some(kitchen), location_surface: Some("kitchen".into()), action_role: EpisodeActionRole::Move, temporal_rank: None });
+    emem.set_latest_episode_roles(EpisodeRoles { agent: Some(john), agent_surface: Some("john".into()), object: None, object_surface: None, location: Some(kitchen), location_surface: Some("kitchen".into()), action_role: EpisodeActionRole::Move, temporal_rank: None, ..EpisodeRoles::default() });
 
     let fb_loc = resolve_episodic_entity_location(&emem, &[football]).map(|(c, _, _, _)| c);
     let john_loc = resolve_episodic_entity_location(&emem, &[john]).map(|(c, _, _, _)| c);
