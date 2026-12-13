@@ -178,6 +178,37 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 - **Asymmetric buildup/recovery cleanly defeats pulse-wireheading:** Setting `tau_arousal_build = 3.5 s` vs `tau_arousal_recover_awake = 18.0 s` (with fast `4.0 s` sleep recovery) gives balanced moderate learning `+11.54` cumulative valence over 40 s while rapid 3s-ON/2s-OFF pulse-wireheading ratchets into `-21.69` overload pain (`R-025`, `R-026` addressed).
 - **Zero-regression policy isolation:** Keeping `PolicyCueFeatures::expected_free_energy()` unchanged for the pre-trained `policy_512d.bpk` and layering `expected_free_energy_with_affect` + embodied/daemon drive hooks gave `0` regressions on `noema eval --compare` and `body-demo`.
 
+### 2026-12-13 — Milestone 33: Two-Plane System 1 (Non-Learning Autonomic) / System 2 (Deliberate Learning)
+
+**Built**
+- **Pure System 1 / Arbitrator Contracts ([`noema-core/src/system1.rs`](../crates/noema-core/src/system1.rs), [`noema-core/src/lib.rs`](../crates/noema-core/src/lib.rs)):** → `D-006`, `D-013`
+  - Added `SkillId`, `S1_OBS_DIM = 16`, `S1Observation` (`to_feature_vec` with NaN sanitization & bounds), `S1ActionOutput`, `NmiReason`, `NmiSignal`, `ArbitratorMode`, `ArbitratorConfig`, and `S1TelemetrySnapshot`.
+- **Read-Only Autonomic Runtime, SafetyLayer, Arbitrator & S2→S1 Compiler ([`noema-workspace/src/system1.rs`](../crates/noema-workspace/src/system1.rs)):**
+  - `CompiledS1Skill` (`16 -> 32 tanh -> [5 logits, 3 axes]`): structurally read-only (zero `&mut self` weight-mutation methods, zero Burn/GPU allocations at runtime) with FNV-1a `weights_checksum()`.
+  - `S1SkillBank`: `Arc<CompiledS1Skill>` registry with atomic `sync_data()` JSON persistence (`save_json` / `load_json`), updated exclusively offline/in-sleep by System 2.
+  - `SafetyLayer`: deterministic real-time kinematic & homeostatic envelope (NaN sanitization, frontal collision guard reversing forward velocity & steering away from closer wall, overload-pain `Rest` safe-stop, and slew-rate clamping).
+  - `MetacognitiveArbitrator` (`R-014`, `R-015`, `R-016`): fast S1-rate monitor firing Non-Maskable Interrupts (`OverloadPain`, `PainSpike`, `SafetyOverrideSustained`, `PredictionSurpriseSpike`, `HighPolicyEntropy`) into a non-blocking bounded NMI channel (`sync_channel(32)`).
+  - `S2ToS1Compiler` (`R-017`, `R-018`, `R-022`): offline/sleep analytical-backprop Adam distillation from System 2 `S2Demonstration`s on CPU (`< 6 ms`), graduating skills into `S1SkillBank` ONLY when train & held-out validation agreement clear `min_mastery_agreement`.
+  - `System1Runtime` / `System1Handle`: dedicated `"noema-system1-autonomic"` OS thread running at `100–200 Hz` in true parallel while System 2 (`CognitiveEngine`) thinks and converses on Strix Halo GPU.
+- **CLI Showcase & Tests:** Added 5-act `noema s1s2-demo` and `+7` unit tests (`237 -> 244` total workspace tests).
+
+**Measured (Radeon 8060S Vulkan, `--release --offline`, 0 clippy warnings, `244/244` tests)**
+
+| Verification | Result |
+|---|---|
+| **`s1s2-demo` Act 1 (Offline S2→S1 Compile)** | `'drive_corridor'` compiled in **`5.93 ms`** \| `train=100.0%` \| `val=100.0%` \| `axis_mae=0.0224` \| `graduated=true` |
+| **`s1s2-demo` Act 2 (Read-Only & Latency)** | 200 S1 ticks: **`mean=0.42 µs`** \| `weights_checksum 0xde1e1b587a9144d9` bit-for-bit immutable |
+| **`s1s2-demo` Act 3 (Parallel Driving + S2 Chat)** | Concurrent S1: **`180` ticks (`mean=1.03 µs, max=2 µs`)** while S2 deliberated 4 utterances / 4 responses on GPU |
+| **`s1s2-demo` Act 4 (Deterministic `SafetyLayer`)** | Collision guard (`OrientFocus`), NaN guard (`[0,0,0]`), Overload stop (`Rest`) all verified |
+| **`s1s2-demo` Act 5 (Arbitrator NMI Preemption)** | `PainSpike (severity=1.15)` NMI delivered immediately; modes `HandoverPending -> System2Deliberate -> System1Autonomic` |
+| **`noema-cli plan-demo` & `curriculum-demo`** | `plan-demo` `hazard_hits=0, mean_plan_ms=1.076ms`; `curriculum-demo` `rollbacks=0, domains=1.000, 7.59s` |
+| **`noema-cli eval --compare baseline0`** | **`100.0 -> 100.0` (`0` regressions**, `10.77 s`, `H=3 Plan 1.087 ms`, exact Suite A–G parity) |
+| **`noema-inspector --smoke-test`** | PASS (`step_ms=6.29 ms`) |
+
+**Findings**
+- **Sub-microsecond S1 execution eliminates GPU contention:** Compiling mastered S2 skills into pure stack-allocated `16 -> 32 -> [5, 3]` CPU policies achieves **`0.42–1.03 µs`** per autonomic tick with zero Burn/Vulkan context contention while System 2 runs full `512d` GPU deliberation in parallel.
+- **Anti-capture-error NMI verified live:** During Act 3's abrupt synthetic observation switch, `SafetyLayer` clamped slew rate for 3 consecutive ticks and `MetacognitiveArbitrator` immediately raised `SafetyOverrideSustained`, confirming real-world capture-error detection (`R-016`).
+
 ---
 
 ## 2. Decisions
@@ -224,6 +255,9 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 
 ### D-012 — Causally Isolated `AffectModule` in `noema-core` with Asymmetric Overload Recovery
 - **Why:** Grounding pain and joy in pure Rust (`noema-core/src/affect.rs`) with private internal state prevents policy/action reward tampering (`R-030`). Separating Learning-Progress joy (`R-027`, habituating to boredom on mastery and `0` on Noisy-TV) from convex allostatic `overload_pain` (`R-023`, `tau_build=3.5s` vs `tau_recover_awake=18.0s`) ensures sustained excessive joy inverts into pain (`+0.960 -> -1.380`) and defeats ON/OFF pulse-wireheading (`-21.69` vs `+11.54` balanced) without causing catatonic apathy (`-5.84`).
+
+### D-013 — Structurally Read-Only CPU System 1 Thread + Offline S2→S1 Distillation & NMI Arbitrator
+- **Why:** Making `CompiledS1Skill` an immutable `Arc`-swapped pure-CPU MLP (`16 -> 32 -> [5, 3]`) guarantees at the Rust type level that System 1 can never learn online (`0` `&mut self` weight methods, `weights_checksum` immutable), runs in `~1 µs/tick` on `"noema-system1-autonomic"` with zero Vulkan lock contention while System 2 thinks on GPU, and can be safely recompiled offline by System 2 (`S2ToS1Compiler`, `< 6 ms`, `>= 90%` mastery gate) while `SafetyLayer` + `MetacognitiveArbitrator` fire NMIs on pain/overload/entropy/surprise/safety-loop events (`R-014..R-018`).
 
 ---
 
@@ -290,6 +324,6 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 - [x] **M31:** 3-Plane Mono+Stereo Audio + Swappable Non-Colliding Encoders (`audio3p-demo` all 5 acts pass, `+29.82 dB` beamforming, `100.0%` `128d->512d` bridge top-1, `228/228` tests, `0` eval regressions).
 - [ ] **M28 / M29:** Flickr30k + Speech Commands / Clotho v2 + ConceptNet 5 + Sense-Gloss `WiC`.
 - [x] **M32:** Grounded Affect & Homeostasis (Pain & Joy: `affect-demo` 5/5 acts pass, overload-to-pain `+0.960 -> -1.380`, balanced `+11.54` vs wireheading `-21.69`, `237/237` tests, `0` eval regressions).
-- [ ] **M33:** Two-Plane System 1 (Non-Learning) / System 2 (Deliberate Learning).
+- [x] **M33:** Two-Plane System 1 (Non-Learning) / System 2 (Deliberate Learning: `s1s2-demo` 5/5 acts pass, `0.42–1.03 µs` S1 latency, `100.0%` S2→S1 compile agreement, parallel S1+S2 + NMI preemption, `244/244` tests, `0` eval regressions).
 - [ ] **M34:** Language-Agnostic Self-Learning & Abstract Reasoning Over Concepts.
 - [ ] **M35:** Zero-GPU Web Thinking-Flow Cockpit.

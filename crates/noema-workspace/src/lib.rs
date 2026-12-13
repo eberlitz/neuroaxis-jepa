@@ -35,6 +35,7 @@ pub mod session;
 pub mod soak;
 pub mod specialists;
 pub mod speech_decoder;
+pub mod system1;
 pub mod vram_memory;
 pub mod world_model;
 
@@ -174,6 +175,11 @@ pub use speech_decoder::{
     SpeechTrainConfig, build_speech_training_dataset, compose_curiosity_question,
     decode_thought_to_speech, decode_thought_to_speech_with_relations, evaluate_speech_decoder,
     extract_speech_cues, train_speech_decoder,
+};
+pub use system1::{
+    CompiledS1Skill, MetacognitiveArbitrator, S1_HIDDEN_DIM, S1_NUM_PRIMITIVES, S1SkillBank,
+    S2Demonstration, S2DemonstrationBuffer, S2ToS1Compiler, SafetyConfig, SafetyLayer,
+    SkillCompileReport, System1Handle, System1Runtime, primitive_idx_to_motor_kind,
 };
 pub use runtime::{
     CognitiveRuntime, ConceptInspection, RuntimeCommand, RuntimeConfig, RuntimeEngineSnapshot,

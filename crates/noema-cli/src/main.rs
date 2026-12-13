@@ -94,6 +94,7 @@ fn main() -> ExitCode {
         "perceptual-demo" => run_perceptual_demo(),
         "audio3p-demo" => run_audio3p_demo(),
         "affect-demo" => run_affect_demo(),
+        "s1s2-demo" => run_s1s2_demo(),
         "stream-demo" => run_stream_demo(&args[2..]),
         "speech-demo" => run_speech_demo(&args[2..]),
         "discourse-demo" => run_discourse_demo(&args[2..]),
@@ -155,6 +156,7 @@ fn print_usage() {
     println!("  noema perceptual-demo                          Run HD image/WAV/telemetry pipelines & GPU sleep adapter plasticity");
     println!("  noema audio3p-demo                             Run M31 3-plane stereo/mono audio, beamforming, detail bank & swappable encoder alignment demo");
     println!("  noema affect-demo                              Run M32 grounded pain/joy homeostasis, overload-to-pain inversion, anti-wireheading & drive demo");
+    println!("  noema s1s2-demo                                Run M33 two-plane System 1 (read-only autonomic) / System 2 (deliberate) & NMI arbitrator demo");
     println!("  noema stream-demo [--hz F]                     Run endless background loop w/ decoupled Language, Motor & EEG outputs");
     println!("  noema speech-demo [--concepts M]               Run Broca speech decoder, AskQuestion, Q&A & cached 30k lexicon showcase");
     println!("  noema discourse-demo [--concepts M]            Run M18 continuous discourse, coreference, multi-hop reasoning & Broca v2");
@@ -10823,5 +10825,209 @@ fn run_affect_demo() -> Result<(), String> {
     }
 
     println!("Status: OK (Milestone 32 Grounded Affect & Homeostasis verified)");
+    Ok(())
+}
+
+fn run_s1s2_demo() -> Result<(), String> {
+    use noema_core::{ArbitratorConfig, ArbitratorMode, NmiReason, S1Observation, SkillId};
+    use noema_workspace::{
+        S1SkillBank, S2Demonstration, S2ToS1Compiler, SafetyConfig, SafetyLayer, System1Runtime,
+    };
+
+    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    println!("=== Milestone 33: Two-Plane System 1 (Non-Learning Autonomic) / System 2 (Deliberate) ===\n");
+
+    // Act 1: System 2 Deliberate Mastery & Offline S2->S1 Compilation
+    println!("--- Act 1: Offline S2->S1 Skill Compilation (ACT-R / ExIt Distillation) ---");
+    let mut demos = Vec::with_capacity(120);
+    for i in 0..120usize {
+        let mode = i % 4;
+        let jitter = ((i % 7) as f32 - 3.0) * 0.02;
+        let mut obs = S1Observation {
+            goal_distance: 3.0 + jitter,
+            ..Default::default()
+        };
+        let (prim, axes) = match mode {
+            0 => {
+                obs.goal_heading_delta = jitter;
+                (0usize, [0.85, 0.0, 0.0])
+            }
+            1 => {
+                obs.goal_heading_delta = 0.75 + jitter;
+                (1usize, [0.15, 0.75, 0.0])
+            }
+            2 => {
+                obs.goal_heading_delta = -0.75 + jitter;
+                (2usize, [0.15, -0.75, 0.0])
+            }
+            _ => {
+                obs.sensor_channels[3] = 0.90 + jitter * 0.5;
+                obs.sensor_channels[4] = 0.88;
+                (4usize, [-0.55, 0.60, 0.0])
+            }
+        };
+        demos.push(S2Demonstration {
+            obs,
+            primitive_idx: prim,
+            axes,
+        });
+    }
+    let (skill_opt, rep) = S2ToS1Compiler::compile_skill(
+        SkillId::new("drive_corridor"),
+        &demos,
+        0.90,
+        120,
+        0.025,
+        1,
+    )
+    .map_err(|e| e.to_string())?;
+    let skill = skill_opt.ok_or_else(|| format!("Act 1 skill failed to graduate: {rep:?}"))?;
+    println!(
+        "  Skill '{}' compiled in {:.2} ms | train={:.1}% | val={:.1}% | axis_mae={:.4} | graduated={}\n",
+        rep.skill_id,
+        rep.compile_ms,
+        rep.train_agreement * 100.0,
+        rep.val_agreement * 100.0,
+        rep.mean_axis_mae,
+        rep.graduated
+    );
+
+    // Act 2: Strict Read-Only Invariant & Sub-ms S1 Inference
+    println!("--- Act 2: Strict Read-Only Autonomic Execution (Zero Online Learning in S1) ---");
+    let hash_before = skill.weights_checksum();
+    let t0 = Instant::now();
+    for i in 0..200 {
+        let _ = skill.infer(&demos[i % demos.len()].obs);
+    }
+    let mean_us = (t0.elapsed().as_secs_f64() * 1e6) / 200.0;
+    let hash_after = skill.weights_checksum();
+    println!(
+        "  200 S1 ticks: mean_latency={mean_us:.2} us | weights_checksum: 0x{hash_before:016x} == 0x{hash_after:016x} (immutable={})\n",
+        hash_before == hash_after
+    );
+    if hash_before != hash_after || mean_us >= 500.0 {
+        return Err("Act 2 read-only or latency check failed".to_string());
+    }
+
+    // Act 3: True Parallel "Driving While Thinking" (S1 @ 100 Hz + S2 Deliberate Chat on GPU)
+    println!("--- Act 3: Parallel 'Driving While Thinking' (S1 Thread + S2 GPU Deliberation) ---");
+    let mut bank = S1SkillBank::new();
+    bank.insert_compiled(skill, true);
+    let mut s1 = System1Runtime::spawn(
+        bank,
+        SafetyConfig::default(),
+        ArbitratorConfig::default(),
+        100.0,
+    )
+    .map_err(|e| e.to_string())?;
+    s1.update_observation(demos[0].obs);
+
+    let ws_cfg = WorkspaceConfig::default();
+    let mem = seed_english_lexicon(ws_cfg.dim);
+    let mut s2 = CognitiveEngine::new(
+        WorkspaceModel::new(&ws_cfg, &device),
+        mem,
+        ws_cfg,
+        device,
+    );
+    let en = LanguageTag::en();
+    let mut qa_replies = 0usize;
+    for (idx, utt) in [
+        "traveler walked toward forest near river",
+        "what is forest?",
+        "ocean has water and beach",
+        "where is traveler?",
+    ]
+    .iter()
+    .enumerate()
+    {
+        s1.update_observation(demos[idx % 3].obs);
+        let tel = s2
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: (*utt).to_string(),
+            })
+            .map_err(|e| e.to_string())?;
+        if tel
+            .actions
+            .iter()
+            .any(|a| matches!(a, CognitiveAction::EmitConceptualResponse { .. }))
+        {
+            qa_replies += 1;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let s1_tel = s1.telemetry();
+    println!(
+        "  Concurrent S1: ticks={} | mean={:.2} us | max={} us | safety_int={} | checksum_intact={}",
+        s1_tel.s1_ticks,
+        s1_tel.s1_mean_latency_us,
+        s1_tel.s1_max_latency_us,
+        s1_tel.safety_interventions,
+        s1.active_skill_checksum() == Some(hash_before)
+    );
+    println!("  Concurrent S2: deliberate utterances processed=4 | responses={qa_replies}\n");
+    if s1_tel.s1_ticks < 5 || s1.active_skill_checksum() != Some(hash_before) {
+        return Err(format!("Act 3 concurrent S1+S2 check failed: {s1_tel:?}"));
+    }
+
+    // Act 4: Deterministic SafetyLayer Hard Envelope
+    println!("--- Act 4: Deterministic SafetyLayer (Collision, NaN, Slew & Overload Guard) ---");
+    let mut safety = SafetyLayer::new(SafetyConfig::default());
+    let mut wall_obs = S1Observation::default();
+    wall_obs.sensor_channels[3] = 0.93;
+    wall_obs.sensor_channels[6] = 0.82;
+    let (k_col, ax_col, int_col, r_col) =
+        safety.filter(&wall_obs, MotorActionKind::Approach, [0.95, 0.0, 0.0]);
+    let (_, ax_nan, int_nan, r_nan) =
+        safety.filter(&S1Observation::default(), MotorActionKind::Approach, [f32::NAN, 0.0, 0.0]);
+    let ov_obs = S1Observation {
+        affect_overload_pain: 0.60,
+        ..Default::default()
+    };
+    let (k_ov, ax_ov, int_ov, r_ov) =
+        safety.filter(&ov_obs, MotorActionKind::Approach, [0.8, 0.2, 0.0]);
+    println!(
+        "  Collision guard: kind={:?}, axes={:?}, reason={:?}",
+        k_col, ax_col, r_col
+    );
+    println!("  NaN guard:       axes={:?}, reason={:?}", ax_nan, r_nan);
+    println!(
+        "  Overload stop:   kind={:?}, axes={:?}, reason={:?}\n",
+        k_ov, ax_ov, r_ov
+    );
+    if !(int_col && int_nan && int_ov && k_ov == MotorActionKind::Rest && ax_ov == [0.0, 0.0, 0.0]) {
+        return Err("Act 4 SafetyLayer check failed".to_string());
+    }
+
+    // Act 5: Metacognitive Arbitrator NMI Preemption into System 2
+    println!("--- Act 5: Metacognitive Arbitrator & NMI Preemption ---");
+    while s1.try_recv_nmi().is_some() {}
+    s1.hand_back_to_s1();
+    let mut pain_obs = demos[0].obs;
+    pain_obs.affect_pain = 1.15;
+    s1.update_observation(pain_obs);
+    let nmi = s1
+        .recv_nmi_timeout(Duration::from_millis(250))
+        .ok_or_else(|| "Act 5 did not receive NMI preemption on pain spike".to_string())?;
+    let mode_pending = s1.telemetry().mode;
+    s1.acknowledge_s2_takeover();
+    s1.update_observation(demos[0].obs);
+    std::thread::sleep(Duration::from_millis(25));
+    let mode_s2 = s1.telemetry().mode;
+    s1.hand_back_to_s1();
+    std::thread::sleep(Duration::from_millis(25));
+    let mode_s1 = s1.telemetry().mode;
+    s1.stop();
+    println!(
+        "  NMI received: reason={:?} (severity={:.2}, detail='{}') | modes: {:?} -> {:?} -> {:?}\n",
+        nmi.reason, nmi.severity, nmi.detail, mode_pending, mode_s2, mode_s1
+    );
+    if nmi.reason != NmiReason::PainSpike || mode_s2 != ArbitratorMode::System2Deliberate {
+        return Err("Act 5 NMI mode transition check failed".to_string());
+    }
+
+    println!("Status: OK (Milestone 33 Two-Plane System 1 / System 2 & Arbitrator verified)");
     Ok(())
 }

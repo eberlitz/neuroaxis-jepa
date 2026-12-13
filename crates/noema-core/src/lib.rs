@@ -10,7 +10,12 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub mod affect;
+pub mod system1;
 pub use affect::{AffectConfig, AffectModule, AffectSignals, AffectSnapshot, AffectState};
+pub use system1::{
+    ArbitratorConfig, ArbitratorMode, NmiReason, NmiSignal, S1_OBS_DIM, S1ActionOutput,
+    S1Observation, S1TelemetrySnapshot, SkillId,
+};
 
 /// Standard conceptual latent dimensionality for grounded `noema` embeddings.
 pub const DEFAULT_CONCEPT_DIM: usize = 512;
