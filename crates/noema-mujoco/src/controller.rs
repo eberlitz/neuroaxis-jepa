@@ -144,7 +144,7 @@ impl MujocoForwardModel {
                 total_cost += w * dist;
             }
             // Small control effort regularizer
-            let effort: f32 = cand.iter().map(|a| a * a).sum::<f32>() * 0.008;
+            let effort: f32 = cand.iter().map(|a| a * a).sum::<f32>() * 0.0005;
             total_cost += effort;
 
             if total_cost.is_finite() && total_cost < best_cost {

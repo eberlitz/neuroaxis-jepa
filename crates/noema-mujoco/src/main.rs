@@ -1,4 +1,4 @@
-//! CLI entrypoint for `noema-mujoco` (`demo` and `bridge` UDP sidecar).
+//! CLI entrypoint for `noema-mujoco` (`demo`, `bench`, and `bridge` UDP sidecar).
 
 use std::env;
 use std::process::ExitCode;
@@ -9,7 +9,7 @@ use noema_mujoco::MujocoTaskKind;
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  noema-mujoco demo [--task point_mass|reacher|cartpole] [--steps N] [--no-camera]\n  noema-mujoco bridge [--task point_mass|reacher|cartpole] [--bind 127.0.0.1:41002] [--remote 127.0.0.1:41001] [--steps N] [--no-camera]"
+        "Usage:\n  noema-mujoco demo [--task point_mass|reacher|cartpole|walker] [--steps N] [--no-camera]\n  noema-mujoco bench [--tasks point_mass,reacher,cartpole,walker] [--train-episodes N] [--eval-episodes N] [--steps 1000] [--no-camera] [--json PATH]\n  noema-mujoco bridge [--task point_mass|reacher|cartpole|walker] [--bind 127.0.0.1:41002] [--remote 127.0.0.1:41001] [--steps N] [--no-camera]"
     );
 }
 
@@ -36,6 +36,7 @@ fn run_cli() -> Result<(), MujocoError> {
             Ok(())
         }
         "demo" => run_demo_cmd(&args[1..]),
+        "bench" => run_bench_cmd(&args[1..]),
         "bridge" => run_bridge_cmd(&args[1..]),
         other => {
             print_usage();
@@ -140,6 +141,108 @@ fn run_demo_cmd(_args: &[String]) -> Result<(), MujocoError> {
 }
 
 #[cfg(feature = "mujoco")]
+fn run_bench_cmd(args: &[String]) -> Result<(), MujocoError> {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use noema_mujoco::{DmControlBenchConfig, run_dmcontrol_benchmark};
+
+    let mut cfg = DmControlBenchConfig::default();
+    let mut json_out: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tasks" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| MujocoError::Physics("--tasks requires a comma list".to_string()))?;
+                let mut tasks = Vec::new();
+                for part in val.split(',').filter(|s| !s.trim().is_empty()) {
+                    tasks.push(MujocoTaskKind::from_str_name(part)?);
+                }
+                if tasks.is_empty() {
+                    return Err(MujocoError::Physics("--tasks list cannot be empty".to_string()));
+                }
+                cfg.tasks = tasks;
+            }
+            "--train-episodes" | "--episodes" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    MujocoError::Physics("--train-episodes requires an integer".to_string())
+                })?;
+                cfg.train_episodes = val.parse::<usize>().map_err(|e| {
+                    MujocoError::Physics(format!("invalid --train-episodes '{val}': {e}"))
+                })?;
+            }
+            "--eval-episodes" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    MujocoError::Physics("--eval-episodes requires an integer".to_string())
+                })?;
+                cfg.eval_episodes = val.parse::<usize>().map_err(|e| {
+                    MujocoError::Physics(format!("invalid --eval-episodes '{val}': {e}"))
+                })?;
+            }
+            "--steps" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| MujocoError::Physics("--steps requires an integer".to_string()))?;
+                cfg.episode_steps = val
+                    .parse::<usize>()
+                    .map_err(|e| MujocoError::Physics(format!("invalid --steps '{val}': {e}")))?;
+            }
+            "--seed" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| MujocoError::Physics("--seed requires an integer".to_string()))?;
+                cfg.seed = val
+                    .parse::<u64>()
+                    .map_err(|e| MujocoError::Physics(format!("invalid --seed '{val}': {e}")))?;
+            }
+            "--no-camera" => {
+                cfg.enable_eval_camera = false;
+            }
+            "--json" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| MujocoError::Physics("--json requires a file path".to_string()))?;
+                json_out = Some(PathBuf::from(val));
+            }
+            other => {
+                return Err(MujocoError::Physics(format!("unrecognized flag '{other}'")));
+            }
+        }
+        i += 1;
+    }
+
+    let stats = run_dmcontrol_benchmark(&cfg)?;
+    print!("{}", stats.format_table());
+
+    if let Some(ref out_path) = json_out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let bytes = serde_json::to_vec_pretty(&stats)
+            .map_err(|e| MujocoError::Physics(format!("serialize MujocoEvalStats: {e}")))?;
+        fs::write(out_path, bytes)?;
+        println!("Saved DMControl benchmark JSON -> {}", out_path.display());
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "mujoco"))]
+fn run_bench_cmd(_args: &[String]) -> Result<(), MujocoError> {
+    Err(MujocoError::FeatureDisabled)
+}
+
+#[cfg(feature = "mujoco")]
 fn run_bridge_cmd(args: &[String]) -> Result<(), MujocoError> {
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -168,7 +271,7 @@ fn run_bridge_cmd(args: &[String]) -> Result<(), MujocoError> {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
-        // Downsample 128x128 -> 32x24 if needed so JSON datagram fits cleanly inside UDP 64 KiB
+        // Downsample 128x128 -> 32x24 so JSON datagram fits cleanly inside UDP 64 KiB
         let (rgb_width, rgb_height, rgb_pixels) = if let Some(ref rgb) = obs.rgb_frame {
             downsample_rgb_for_udp(rgb.width, rgb.height, &rgb.rgb, 32, 24)
         } else {
@@ -189,7 +292,6 @@ fn run_bridge_cmd(args: &[String]) -> Result<(), MujocoError> {
         };
         let _ = bridge.send_sensor_packet(&pkt)?;
 
-        // Poll briefly for incoming electrical or motor command from `noema body-bridge`
         thread::sleep(Duration::from_millis(15));
         if let Ok(Some(elec_pkt)) = bridge.try_recv_electrical_packet() {
             rx_packets += 1;

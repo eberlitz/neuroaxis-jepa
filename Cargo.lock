@@ -5103,6 +5103,7 @@ dependencies = [
  "noema-grounding",
  "noema-ingest",
  "noema-memory",
+ "noema-mujoco",
  "noema-workspace",
  "serde_json",
 ]

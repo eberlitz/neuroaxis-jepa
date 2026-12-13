@@ -1,5 +1,6 @@
 //! Real 3D MuJoCo physics & headless EGL camera wrapper (`#[cfg(feature = "mujoco")]`).
 
+use std::f64::consts::PI;
 use std::sync::Arc;
 
 use mujoco_rs::prelude::*;
@@ -12,6 +13,9 @@ use noema_workspace::{
     VisionFileOrFramePipeline, encode_motion_delta,
 };
 
+use crate::rewards::{
+    reward_cartpole_swingup, reward_point_mass_easy, reward_reacher_easy, reward_walker_walk,
+};
 use crate::scenes::{
     DEFAULT_CAMERA_HEIGHT, DEFAULT_CAMERA_WIDTH, MujocoError, MujocoObservation, MujocoTaskKind,
     obs_to_sensor_channels,
@@ -34,10 +38,9 @@ pub struct MujocoEnv {
 impl MujocoEnv {
     /// Loads the MJCF scene for `task` and optionally initializes a `128x128` headless EGL camera.
     pub fn new(task: MujocoTaskKind, enable_camera: bool) -> Result<Self, MujocoError> {
-        let model = Arc::new(
-            MjModel::from_xml_string(task.mjcf_xml())
-                .map_err(|e| MujocoError::Physics(format!("failed loading MJCF '{}': {e}", task.as_str())))?,
-        );
+        let model = Arc::new(MjModel::from_xml_string(task.mjcf_xml()).map_err(|e| {
+            MujocoError::Physics(format!("failed loading MJCF '{}': {e}", task.as_str()))
+        })?);
         let data = MjData::new(Arc::clone(&model));
 
         let mut renderer = None;
@@ -95,7 +98,7 @@ impl MujocoEnv {
         self.renderer_warning.as_deref()
     }
 
-    /// Resets the simulation to a deterministic non-zero initial pose away from the target.
+    /// Resets the simulation to the deterministic demo initial pose.
     pub fn reset(&mut self) {
         self.data.reset();
         let init_q = self.task.initial_qpos();
@@ -103,6 +106,75 @@ impl MujocoEnv {
             let qpos = self.data.qpos_mut();
             for (dst, &val) in qpos.iter_mut().zip(init_q.iter()) {
                 *dst = val;
+            }
+        }
+        if self.task == MujocoTaskKind::Reacher && !self.data.mocap_pos().is_empty() {
+            self.data.mocap_pos_mut()[0] = [0.14, 0.10, 0.01];
+        }
+        self.data.ctrl_mut().fill(0.0);
+        self.data.forward();
+        self.step_count = 0;
+        self.last_vision_z = None;
+    }
+
+    /// Resets the simulation using official DMControl randomized episode initialization for `seed`.
+    pub fn reset_dmcontrol(&mut self, seed: u64) {
+        self.data.reset();
+        let mut rng = seed ^ 0xA5A5_5A5A_F00D_CAFE;
+        let next_u = |st: &mut u64| -> f64 {
+            *st = st
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((*st >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let next_range = |st: &mut u64, lo: f64, hi: f64| -> f64 { lo + (hi - lo) * next_u(st) };
+
+        match self.task {
+            MujocoTaskKind::PointMass => {
+                // Random position away from origin target (so agent must genuinely navigate to target)
+                let angle = next_range(&mut rng, -PI, PI);
+                let radius = next_range(&mut rng, 0.12, 0.26);
+                let qpos = self.data.qpos_mut();
+                if qpos.len() >= 2 {
+                    qpos[0] = (radius * angle.cos()).clamp(-0.27, 0.27);
+                    qpos[1] = (radius * angle.sin()).clamp(-0.27, 0.27);
+                }
+            }
+            MujocoTaskKind::Reacher => {
+                let q0 = next_range(&mut rng, -PI, PI);
+                let q1 = next_range(&mut rng, -2.2, 2.2);
+                {
+                    let qpos = self.data.qpos_mut();
+                    if qpos.len() >= 2 {
+                        qpos[0] = q0;
+                        qpos[1] = q1;
+                    }
+                }
+                if !self.data.mocap_pos().is_empty() {
+                    let t_angle = next_range(&mut rng, -PI, PI);
+                    let t_rad = next_range(&mut rng, 0.06, 0.20);
+                    self.data.mocap_pos_mut()[0] =
+                        [t_rad * t_angle.cos(), t_rad * t_angle.sin(), 0.01];
+                }
+            }
+            MujocoTaskKind::CartPole => {
+                // Official DMControl `cartpole-swingup`: pole starts hanging straight down (theta ~ PI)
+                let qpos = self.data.qpos_mut();
+                if qpos.len() >= 2 {
+                    qpos[0] = next_range(&mut rng, -0.02, 0.02);
+                    qpos[1] = PI + next_range(&mut rng, -0.02, 0.02);
+                }
+            }
+            MujocoTaskKind::WalkerWalk => {
+                let qpos = self.data.qpos_mut();
+                if qpos.len() >= 9 {
+                    qpos[0] = 0.0;
+                    qpos[1] = 0.0;
+                    qpos[2] = next_range(&mut rng, -0.05, 0.05);
+                    for slot in qpos.iter_mut().take(9).skip(3) {
+                        *slot = next_range(&mut rng, -0.15, 0.15);
+                    }
+                }
             }
         }
         self.data.ctrl_mut().fill(0.0);
@@ -163,11 +235,46 @@ impl MujocoEnv {
             self.data.step();
         }
         self.step_count = self.step_count.saturating_add(1);
-        self.observe()
+        self.observe_with_camera(true)
     }
 
-    /// Reads the current observation without advancing simulation time.
+    /// Executes `action_repeat` official DMControl control steps (each running
+    /// `task.dmcontrol_control_substeps()` physics steps) and sums the exact official per-step
+    /// DMControl reward across every control step.
+    pub fn step_dmcontrol_action(
+        &mut self,
+        ctrls: &[f32],
+        action_repeat: usize,
+        render_camera: bool,
+    ) -> Result<(MujocoObservation, f32), MujocoError> {
+        self.apply_controls(ctrls);
+        let repeat = action_repeat.max(1);
+        let substeps = self.task.dmcontrol_control_substeps();
+        let mut reward_sum = 0.0_f64;
+
+        for _ in 0..repeat {
+            for _ in 0..substeps {
+                self.data.step();
+            }
+            self.step_count = self.step_count.saturating_add(1);
+            self.data.forward();
+            reward_sum += self.compute_current_dmcontrol_reward();
+        }
+
+        let obs = self.observe_with_camera(render_camera)?;
+        Ok((obs, reward_sum as f32))
+    }
+
+    /// Reads the current observation (rendering camera if enabled).
     pub fn observe(&mut self) -> Result<MujocoObservation, MujocoError> {
+        self.observe_with_camera(true)
+    }
+
+    /// Reads the current observation, optionally skipping EGL rendering on training steps.
+    pub fn observe_with_camera(
+        &mut self,
+        render_camera: bool,
+    ) -> Result<MujocoObservation, MujocoError> {
         self.data.forward();
 
         let qpos: Vec<f32> = self.data.qpos().iter().map(|&v| v as f32).collect();
@@ -175,37 +282,72 @@ impl MujocoEnv {
         let sensordata: Vec<f32> = self.data.sensordata().iter().map(|&v| v as f32).collect();
         let actuator_ctrl: Vec<f32> = self.data.ctrl().iter().map(|&v| v as f32).collect();
 
-        // Sensor layout defined in scenes.rs: [touch(1), effector_pos(3), target_pos(3)]
-        let effector_pos = [
-            sensordata.get(1).copied().unwrap_or(0.0),
-            sensordata.get(2).copied().unwrap_or(0.0),
-            sensordata.get(3).copied().unwrap_or(0.0),
-        ];
-        let target_pos = [
-            sensordata.get(4).copied().unwrap_or(0.0),
-            sensordata.get(5).copied().unwrap_or(0.0),
-            sensordata.get(6).copied().unwrap_or(0.0),
-        ];
+        let (effector_pos, target_pos, torso_height, torso_upright, horizontal_vel, pole_cos) =
+            match self.task {
+                MujocoTaskKind::PointMass | MujocoTaskKind::Reacher => {
+                    let eff = [
+                        sensordata.get(1).copied().unwrap_or(0.0),
+                        sensordata.get(2).copied().unwrap_or(0.0),
+                        sensordata.get(3).copied().unwrap_or(0.0),
+                    ];
+                    let tgt = [
+                        sensordata.get(4).copied().unwrap_or(0.0),
+                        sensordata.get(5).copied().unwrap_or(0.0),
+                        sensordata.get(6).copied().unwrap_or(0.0),
+                    ];
+                    (eff, tgt, 0.0, 1.0, 0.0, 1.0)
+                }
+                MujocoTaskKind::CartPole => {
+                    let eff = [
+                        sensordata.get(1).copied().unwrap_or(0.0),
+                        sensordata.get(2).copied().unwrap_or(0.0),
+                        sensordata.get(3).copied().unwrap_or(0.0),
+                    ];
+                    let tgt = [
+                        sensordata.get(4).copied().unwrap_or(0.0),
+                        sensordata.get(5).copied().unwrap_or(0.0),
+                        sensordata.get(6).copied().unwrap_or(0.0),
+                    ];
+                    // pole_zaxis sensor starts at index 7: [zx, zy, zz]
+                    let p_cos = sensordata
+                        .get(9)
+                        .copied()
+                        .unwrap_or_else(|| qpos.get(1).copied().unwrap_or(0.0).cos());
+                    (eff, tgt, 0.0, p_cos, qvel.first().copied().unwrap_or(0.0), p_cos)
+                }
+                MujocoTaskKind::WalkerWalk => {
+                    // walker sensors: [subtreelinvel(3), torso_pos(3), torso_zaxis(3)]
+                    let hvel = sensordata.first().copied().unwrap_or(0.0);
+                    let tpos = [
+                        sensordata.get(3).copied().unwrap_or(0.0),
+                        sensordata.get(4).copied().unwrap_or(0.0),
+                        sensordata.get(5).copied().unwrap_or(1.3),
+                    ];
+                    let upright = sensordata.get(8).copied().unwrap_or(1.0);
+                    let target = [tpos[0] + 1.0, 0.0, 1.25];
+                    (tpos, target, tpos[2], upright, hvel, upright)
+                }
+            };
 
         let dx = target_pos[0] - effector_pos[0];
         let dy = target_pos[1] - effector_pos[1];
         let dz = target_pos[2] - effector_pos[2];
-        let distance_to_target = (dx * dx + dy * dy + dz * dz).sqrt();
-
-        let reward = match self.task {
-            MujocoTaskKind::PointMass | MujocoTaskKind::Reacher => {
-                1.0 / (1.0 + 18.0 * distance_to_target * distance_to_target)
-            }
-            MujocoTaskKind::CartPole => {
-                let theta = qpos.get(1).copied().unwrap_or(0.0);
-                let upright = 0.5 * (1.0 + theta.cos());
-                let centered = 1.0 / (1.0 + qpos.first().copied().unwrap_or(0.0).powi(2));
-                (upright * centered).clamp(0.0, 1.0)
+        let distance_to_target = match self.task {
+            MujocoTaskKind::PointMass | MujocoTaskKind::Reacher => (dx * dx + dy * dy).sqrt(),
+            MujocoTaskKind::CartPole | MujocoTaskKind::WalkerWalk => {
+                (dx * dx + dy * dy + dz * dz).sqrt()
             }
         };
+
+        let dmcontrol_reward = self.compute_current_dmcontrol_reward() as f32;
+        let reward = dmcontrol_reward;
         let valence = (reward * 2.0 - 1.0).clamp(-1.0, 1.0);
 
-        let rgb_frame = self.render_rgb_frame()?;
+        let rgb_frame = if render_camera {
+            self.render_rgb_frame()?
+        } else {
+            None
+        };
 
         Ok(MujocoObservation {
             task: self.task,
@@ -218,10 +360,54 @@ impl MujocoEnv {
             effector_pos,
             target_pos,
             distance_to_target,
+            torso_height,
+            torso_upright,
+            horizontal_vel,
+            pole_cos,
+            dmcontrol_reward,
             reward,
             valence,
             rgb_frame,
         })
+    }
+
+    fn compute_current_dmcontrol_reward(&self) -> f64 {
+        let sd = self.data.sensordata();
+        let ctrl = self.data.ctrl();
+        match self.task {
+            MujocoTaskKind::PointMass => {
+                let ex = sd.get(1).copied().unwrap_or(0.0);
+                let ey = sd.get(2).copied().unwrap_or(0.0);
+                let tx = sd.get(4).copied().unwrap_or(0.0);
+                let ty = sd.get(5).copied().unwrap_or(0.0);
+                let dist = ((tx - ex).powi(2) + (ty - ey).powi(2)).sqrt();
+                reward_point_mass_easy(dist, 0.015, ctrl)
+            }
+            MujocoTaskKind::Reacher => {
+                let ex = sd.get(1).copied().unwrap_or(0.0);
+                let ey = sd.get(2).copied().unwrap_or(0.0);
+                let tx = sd.get(4).copied().unwrap_or(0.0);
+                let ty = sd.get(5).copied().unwrap_or(0.0);
+                let dist = ((tx - ex).powi(2) + (ty - ey).powi(2)).sqrt();
+                reward_reacher_easy(dist, 0.05, 0.01)
+            }
+            MujocoTaskKind::CartPole => {
+                let cart_x = self.data.qpos().first().copied().unwrap_or(0.0);
+                let pole_cos = sd
+                    .get(9)
+                    .copied()
+                    .unwrap_or_else(|| self.data.qpos().get(1).copied().unwrap_or(0.0).cos());
+                let ctrl0 = ctrl.first().copied().unwrap_or(0.0);
+                let ang_vel = self.data.qvel().get(1).copied().unwrap_or(0.0);
+                reward_cartpole_swingup(cart_x, pole_cos, ctrl0, ang_vel)
+            }
+            MujocoTaskKind::WalkerWalk => {
+                let horiz_vel = sd.first().copied().unwrap_or(0.0);
+                let torso_h = sd.get(5).copied().unwrap_or(0.0);
+                let torso_up = sd.get(8).copied().unwrap_or(0.0);
+                reward_walker_walk(torso_h, torso_up, horiz_vel)
+            }
+        }
     }
 
     fn render_rgb_frame(&mut self) -> Result<Option<RgbImageFrame>, MujocoError> {
@@ -293,7 +479,7 @@ impl MujocoEnv {
         }
     }
 
-    /// Exposes the underlying model pointer count for diagnostics.
+    /// Exposes the underlying model DOF count for diagnostics.
     pub fn nq(&self) -> usize {
         self.model.nq() as usize
     }
