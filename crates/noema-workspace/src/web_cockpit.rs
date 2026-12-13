@@ -556,6 +556,33 @@ fn summarize_action(a: &CognitiveAction) -> String {
             synapses_pruned,
             ..
         } => format!("ConsolidateSleep(replayed={replayed_episodes}, pruned={synapses_pruned})"),
+        CognitiveAction::SleepRetentionCheck {
+            passed,
+            rolled_back,
+            recall_retention,
+            worst_domain_retention,
+            worst_domain,
+            ..
+        } => {
+            let dom = worst_domain.as_deref().unwrap_or("all");
+            format!(
+                "SleepRetentionCheck(passed={passed}, rb={rolled_back}, recall={recall_retention:.2}, worst={dom}:{worst_domain_retention:.2})"
+            )
+        }
+        CognitiveAction::PruneQuarantine {
+            expired_count,
+            promoted_count,
+            remaining_quarantined,
+        } => format!(
+            "PruneQuarantine(expired={expired_count}, promoted={promoted_count}, rem={remaining_quarantined})"
+        ),
+        CognitiveAction::ConsolidateNeuralWeights {
+            jepa_windows,
+            policy_samples,
+            ..
+        } => format!(
+            "ConsolidateNeuralWeights(jepa_win={jepa_windows}, policy={policy_samples})"
+        ),
         CognitiveAction::EmitConceptualResponse { summary, .. } => {
             format!("EmitConceptualResponse(\"{summary}\")")
         }
@@ -1254,6 +1281,10 @@ pub const COCKPIT_HTML: &str = r##"<!DOCTYPE html>
 const valHistory = [];
 const painHistory = [];
 const joyHistory = [];
+let lastRenderedSeq = -1;
+let lastLogBody = null;
+let lastLogStartEpoch = null;
+let lastLogCount = 0;
 
 function esc(s) {
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
@@ -1331,6 +1362,8 @@ function drawGraph(nodes, edges) {
 
 function renderEvent(ev) {
   if (!ev) return;
+  if (ev.seq != null && ev.seq === lastRenderedSeq) return;
+  if (ev.seq != null) lastRenderedSeq = ev.seq;
   document.getElementById('h-epoch').textContent = ev.epoch;
   document.getElementById('h-lat').textContent = `${(ev.step_latency_ms || 0).toFixed(2)} ms`;
   if (ev.memory_stats) {
@@ -1389,13 +1422,25 @@ function renderEvent(ev) {
   document.getElementById('router-bars').innerHTML = gatesHtml + polHtml;
 
   const log = document.getElementById('action-log');
-  const line = `[E${ev.epoch}] ${ev.input_summary}` +
+  const body = `${ev.input_summary}` +
     (ev.speech_text ? ` | speech: "${ev.speech_text}"` : '') +
     ((ev.actions && ev.actions.length) ? ` | ${ev.actions.join('; ')}` : '');
-  const div = document.createElement('div');
-  div.textContent = line;
-  log.prepend(div);
-  while (log.children.length > 40) log.removeChild(log.lastChild);
+  if (lastLogBody === null) {
+    log.textContent = '';
+  }
+  if (lastLogBody === body && log.firstChild) {
+    lastLogCount += 1;
+    const range = lastLogStartEpoch === ev.epoch ? `E${ev.epoch}` : `E${lastLogStartEpoch}..E${ev.epoch}`;
+    log.firstChild.textContent = `[${range}] ${body} (x${lastLogCount})`;
+  } else {
+    lastLogBody = body;
+    lastLogStartEpoch = ev.epoch;
+    lastLogCount = 1;
+    const div = document.createElement('div');
+    div.textContent = `[E${ev.epoch}] ${body}`;
+    log.prepend(div);
+    while (log.children.length > 40) log.removeChild(log.lastChild);
+  }
 }
 
 async function refreshStatus() {
