@@ -186,6 +186,7 @@ fn run_single_dmcontrol_task(
     // Unified CognitiveEngine (dim=64 fast control loop) + JEPA progress head + causally isolated AffectModule
     let dim = 64_usize;
     let device = Device::flex();
+    device.seed(seed);
     let ws_cfg = WorkspaceConfig {
         dim,
         ..WorkspaceConfig::default()
@@ -211,8 +212,14 @@ fn run_single_dmcontrol_task(
         MujocoTaskKind::Reacher => 6,
         MujocoTaskKind::WalkerWalk => 8,
     };
-    let pop_size = 44;
-    let elites = 6;
+    let pop_size = match task {
+        MujocoTaskKind::WalkerWalk => 56,
+        _ => 44,
+    };
+    let elites = match task {
+        MujocoTaskKind::WalkerWalk => 8,
+        _ => 6,
+    };
     let cem_iters = 3;
 
     let mut all_finite = true;
@@ -233,10 +240,16 @@ fn run_single_dmcontrol_task(
         for step in 0..decision_steps {
             let aff_now = engine.affect_snapshot();
             let planned = if ep < 2 {
-                // Smooth correlated exploration for the first 2 episodes to populate replay
+                // Smooth correlated exploration for the first 2 episodes to populate replay.
+                // Gentler scale on bipedal WalkerWalk keeps more early steps upright.
+                let act_lim = if matches!(task, MujocoTaskKind::WalkerWalk) {
+                    0.55
+                } else {
+                    1.0
+                };
                 for slot in smooth_act.iter_mut().take(actuator_dim) {
                     let noise = lcg_uniform_signed(&mut rng);
-                    *slot = (0.72 * *slot + 0.55 * noise).clamp(-1.0, 1.0);
+                    *slot = (0.72 * *slot + 0.55 * noise).clamp(-act_lim, act_lim);
                 }
                 smooth_act.clone()
             } else {
@@ -311,8 +324,15 @@ fn run_single_dmcontrol_task(
                 reward_norm,
             });
 
-            if ep >= 1 && (step % 4 == 3) {
-                let _ = wm.train_batch(32, &mut rng);
+            if ep >= 1 {
+                if matches!(task, MujocoTaskKind::WalkerWalk) {
+                    if step % 2 == 1 {
+                        let _ = wm.train_batch(32, &mut rng);
+                        let _ = wm.train_batch(32, &mut rng);
+                    }
+                } else if step % 4 == 3 {
+                    let _ = wm.train_batch(32, &mut rng);
+                }
             }
 
             prev_obs_opt = Some(cur_obs);

@@ -293,11 +293,12 @@ pub fn obs_to_world_state(obs: &MujocoObservation) -> Vec<f32> {
         }
         MujocoTaskKind::WalkerWalk => {
             let rooty = obs.qpos.get(2).copied().unwrap_or(0.0);
-            let mut s = Vec::with_capacity(18);
+            let mut s = Vec::with_capacity(19);
             s.push(sanitize_state(obs.torso_height - 1.2));
             s.push(sanitize_state(obs.torso_upright));
             s.push(sanitize_state(obs.horizontal_vel * 0.5));
             s.push(sanitize_state(obs.qvel.first().copied().unwrap_or(0.0) * 0.3));
+            s.push(sanitize_state(obs.qvel.get(2).copied().unwrap_or(0.0) * 0.15));
             s.push(sanitize_state(rooty.sin()));
             s.push(sanitize_state(rooty.cos()));
             for idx in 3..9 {
