@@ -529,3 +529,62 @@ Every Phase 6 milestone is additive or strictly bug-fixing, preserves `noema`'s 
 
 ## Optional Interactive Track — Live Local LLM Talker (`llama-server` / `ollama`) + Guarded Inner Voice
 - Connect a local `7B–14B` OpenAI-compatible server alongside `data/sessions/live` (`~85 MiB` VRAM) via `--talker-url` + `--inner-voice` across `chat`, `daemon`, `noema-inspector`, and MCP for fluent EN/PT verbalization and live reflective inner-voice priming.
+
+---
+
+# Phase 7: Unified Autonomous Mind, 3-Plane Text, Deep-Sleep Distillation & Full Goal Realization (`Milestones 40–46`)
+
+Every Phase 7 milestone builds additively on Core v2 `512d` (`AssociativeMemory`, `WorkspaceModel`, `noema eval --compare`), validates architectural choices against peer-reviewed papers in [`docs/JOURNAL.md`](docs/JOURNAL.md) (`R-070..R-078`), and closes every remaining gap to the full cognitive vision.
+
+## Milestone 40 — Live Cognitive Unification & Telemetry Hardening *(Completed — Zero Core Retrain)*
+- **Goal:** Wire all verified Phase 6 primitives into the live `CognitiveEngine` / `NoemaDaemon` execution loop so affect, System 1, 3-plane stereo audio, unseen-language self-learning, online encoder micro-adaptation, encoder hot-swapping, and allowlisted command outputs operate continuously outside demos.
+- **Scope:**
+  1. Fix cockpit `aff.arousal_load` rendering (`web_cockpit.rs`) and real `affect_{valence,pain,joy}` logging in `metrics.jsonl` (`runtime.rs`, `daemon.rs`).
+  2. Wire `AffectModule` into live S2 `ActiveInferencePolicy` (`expected_free_energy_with_affect`), `NoemaDaemon` affective study scheduling (`select_affective_study_job_index`), and $H=3$ `plan_motor_horizon_with_affect` (`planner.rs`, `embodied.rs`).
+  3. Wire live `--mic` VAD (`compute_audio_vad_rms`, `Audio3PlaneBurstAccumulator`) + 3-Plane stereo/focus audio + `AcousticDetailBank` into `CognitiveEngine` / `NoemaDaemon`.
+  4. Wire live `System1Runtime` observation streaming, NMI preemption into System 2 (`handle_s1_nmi`), real wake `S2Demonstration` recording, and automatic sleep `S2ToS1Compiler` graduation.
+  5. Wire `DecoderRegistry` + allowlist-gated `AgentBridgeCommandDecoder` (`SandboxedCommandExecutor`), `IpcRequest::RunSandboxedCommand`, live `LanguageSelfLearner` pivots & sleep suffix discovery, wake `adapt_perceptual_online_micro`, `CognitiveEngine::hot_swap_encoder` (`AlignedEncoderBridge` + `SDC` + `rekey_all`), `noema swap-encoder`, and 7-act `noema unify-demo`.
+- **Done when:** `cargo clippy --offline --workspace --all-targets -- -D warnings` (`0` warnings); `cargo test --offline --workspace -- --test-threads=1` (`289/289` pass); `noema-cli unify-demo` passes all 7 acts; `noema-cli swap-encoder --modality audio --src-dim 128 --dry-run` passes (`fit_cos >= 0.90`); `noema-cli curriculum-demo --items-per-source 10` (`rollbacks=0`, all 3 domains `1.000`); `noema-inspector --smoke-test` passes; `noema-cli eval --compare /tmp/noema_eval_baseline0.json` shows `0` regressions (`Composite 100.0`, `SimLex EN >= 0.51`, `PT-SimLex >= 0.48`, `WiC >= 52.3%`, `SugarCrepe >= 59.8%`, `ESC-50 >= 50.0%`, `SpeechCmd >= 78.8%`, `bAbI scratch 100%/100%`, `live_mem >= 85.0%`); and `docs/JOURNAL.md` logs M40 + `D-025`.
+
+## Milestone 41 — 3-Plane Text Architecture (Lossy Contextual JEPA + Syntactic Focus + Verbatim `TextDetailBank`) *(Planned)*
+- **Goal:** Give text the same lossy-gist + focus + detached-detail separation as vision and audio (`Kintsch 1988`, `Brainerd & Reyna FTT`, `Baddeley 2000`, `Meta LCM 2024`, `LLM-JEPA 2025`, `See et al. 2017`, `R-076..R-078`).
+- **Scope:**
+  1. **Plane 1 (Lossy Contextual Semantic Encoder):** Upgrade `DefinitionProjector` with a lightweight pure-Rust 2-layer contextual token self-attention block and load it live in `CognitiveEngine` to feed `WorkspaceModel` JEPA.
+  2. **Plane 2 (On-Demand Syntactic/Morphological Focus — "Reading Fovea"):** Triggered on high epistemic dispersion/ambiguity to inspect exact token spans, morphology, and role bindings.
+  3. **Plane 3 (Detached `TextDetailBank`):** Store exact verbatim spans (numbers, proper nouns, code identifiers, quotes) outside JEPA autodiff keyed by Plane-1 vectors with pointer/copy into Q&A, Broca, `LlmTalkerBridge`, and command outputs, plus multi-turn clarification dialogue state.
+- **Done when:** `noema-cli text3p-demo` passes all acts (live Plane-1 contextual encoder inside `CognitiveEngine`, selective Plane-2 syntactic focus on high epistemic dispersion/ambiguity, Plane-3 `TextDetailBank` `100%` exact-match recall on unseen numbers/names/code/quotes via pointer/copy, multi-turn `AskQuestion` clarification); strictly leak-free `noema-cli eval --compare` lifts **`WiC dev (n=638)` from `52.35% -> >= 65.0%`** and **`100%` unseen `SugarCrepe (n=740)` from `59.86% -> >= 65.0%`** with `0` regressions (`Composite 100.0`, `SimLex EN >= 0.51`, `PT-SimLex >= 0.48`, `ESC-50 >= 50.0%`, `SpeechCmd >= 78.8%`, `bAbI scratch 100%`, `live_mem >= 85.0%`); `curriculum-demo` (`rollbacks=0`); `0` clippy warnings; full `cargo test` green; and verified A/B results logged in `docs/JOURNAL.md`.
+
+## Milestone 42 — System-2 Explicit Grammar Rule Learning & Extensive-Sleep Encoder/Decoder Distillation *(Planned)*
+- **Goal:** Learn explicit morphosyntactic grammar rules in System 2 (like a student learning German *Dativ*/*Akkusativ*) and materialize entrenched rules into Plane-1 encoders and neural decoders during extensive sleep (`Ullman D/P`, `DeKeyser SAT`, `Hu et al. ACL 2016`, `DreamCoder`, `Yu et al. 2024`, `Golden et al. 2022`, `Shumailov et al. 2024`, `SDC`, `R-070..R-075`).
+- **Scope:**
+  1. Build an explicit System-2 declarative Grammar Rule Store (case roles, agreement, word-order templates, negation/question schemas), progressively retiring hardcoded EN/PT branches and validating end-to-end on German dative/accusative with zero hardcoded German rules.
+  2. Build `DeepSleepDistiller` running anchored LoRA/residual posterior-regularized backprop during extensive sleep once rules/revisions pass an entrenchment + spaced-repetition gate (`>= 50%` grounded WordNet/ConceptNet/multimodal replay against model collapse, `anchor_cos >= 0.95`, `SDC` prototype migration, `SleepRetentionGate` rollback, and belief-revision unlearning).
+- **Done when:** `noema-cli grammar-sleep-demo` passes all acts with **zero hardcoded German rules** (System 2 achieves `>= 90%` on unseen German *Dativ*/*Akkusativ* role-disambiguation probes; unentrenched rules are blocked from deep sleep; entrenched rules distill via `DeepSleepDistiller` + `>= 50%` grounded replay + `SDC` + `SleepRetentionGate` so the fast single-pass Plane-1 encoder & neural decoder achieve `>= 85%` without System-2 rule lookup; belief revision propagates through deep sleep without forgetting base anchors `anchor_cos >= 0.95`, `0` rollbacks; `>= 50%` of hardcoded EN/PT surface branches retired into declarative rules); `0` clippy warnings; full `cargo test` green; `noema-cli eval --compare` shows `0` regressions; and `docs/JOURNAL.md` records measured A/B before/after distillation.
+
+## Milestone 43 — Autonomous Curiosity, Abstract Schema/Variable Reasoning & Causal Counterfactuals *(Planned)*
+- **Goal:** Move from passive FIFO study and fixed-enum abstractions to genuine curiosity-driven self-study, relational variable/schema induction, and causal counterfactual reasoning.
+- **Scope:**
+  1. Upgrade `S2GoalStack` with live goal decomposition & autonomous gap-filling (`AskQuestion` triggering self-directed local corpus/dictionary lookup).
+  2. Replace fixed-enum `extract_common_abstractions` with genuine relational schema/variable induction (`?X rel1 ?Y & ?Y rel2 ?Z => ...`) and causal/counterfactual `HypothesisVerdict::{Supported, Refuted, Unknown}`.
+  3. Add an Active Inference tool/command action primitive and lift `bAbI live_mem(n=40)` from `85% -> 95%+`.
+- **Done when:** `noema-cli autonomy-demo` passes all acts (`S2GoalStack` decomposes a high-level goal into `>= 3` subgoals and resolves an `AskQuestion` gap autonomously via local corpus/dictionary lookup; variable relational schema learner predicts held-out unseen triples at `>= 80%` precision; causal `test_hypothesis` accurately separates `Supported`/`Refuted`/`Unknown`; Active Inference safely invokes allowlisted `SandboxedCommandExecutor` while blocking unsafe commands); **`bAbI live_mem(n=40)` lifts from `85.0% -> >= 95.0%`** on the full 82k+ live mind; `0` clippy warnings; full `cargo test` green; `noema-cli eval --compare` shows `0` regressions; and `docs/JOURNAL.md` updated.
+
+## Milestone 44 — Memory Sparsity, Quantized VRAM & GPU Scaling (`100k–500k` Concepts) *(Planned)*
+- **Goal:** Eliminate dense CPU/VRAM `f32[512]` duplication and brute-force $O(N \cdot D)$ scaling so `noema` stays sparse and fast at `250k–500k` concepts.
+- **Scope:**
+  1. Quantized `i8`/`fp16` concept storage + deduplicated read-through cache (`3–4×` RAM/VRAM drop).
+  2. Coarse-centroid/IVF sparse GPU search ($O(\sqrt{N})$) and batched dirty-row VRAM sync replacing per-row `slice_assign`, verified at `250k+` concepts within `< 200 MiB` VRAM and zero recall/eval regression.
+- **Done when:** `noema-cli bench-vram --concepts 250000 --epochs 50` completes with **VRAM `< 200 MiB`**, **CPU RSS reduction `>= 2.5×`** vs. dense duplicated `f32`, **`>= 99.0%` top-5 cosine recall parity** vs. exact `f32`, steady latency `< 12 ms/step` (`p95 < 15 ms`), and backwards-compatible CBOR/WAL persistence; `0` clippy warnings; full `cargo test` green; `noema-cli eval --compare` shows `0` regressions; and before/after RAM/VRAM/latency A/B table logged in `docs/JOURNAL.md`.
+
+## Milestone 45 — Native Spoken Audio Output Pipeline (Plane-3 Acoustic Synthesis) *(Planned)*
+- **Goal:** Close the spoken voice loop in pure Rust with zero new dependencies.
+- **Scope:**
+  1. Add `DecoderChannelKind::AudioSpeech` pure-Rust formant/diphone prosody synthesizer conditioned on Plane-3 `AcousticDetailBank`, Broca discourse intent, and affect state, emitting PCM/`.wav` and optional live `pw-play` playback.
+- **Done when:** `noema-cli voice-demo` passes all acts with **zero new Cargo dependencies** (`DecoderChannelKind::AudioSpeech` emits non-clipped finite `16 kHz` PCM/`.wav` with `peak <= 0.98`, measurable pitch/tempo modulation across `affect` and Broca `DiscourseIntent`, Plane-3 `AcousticDetailBank` conditioning, `0` audio leaks during `Idle`/sleep, clean roundtrip through `AudioSpectrogramPipeline`, and optional non-blocking `pw-play`); `0` clippy warnings; full `cargo test` green; `noema-cli eval --compare` shows `0` regressions; and `docs/JOURNAL.md` updated.
+
+## Milestone 46 — Small-LLM Cognitive Amplification Benchmark (Lemonade `http://localhost:13305`) & End-to-End Autonomous Soak Certification *(Planned)*
+- **Goal:** Quantitatively validate whether `Noema + lightweight local LLM` outperforms a larger standalone LLM while certifying the complete autonomous daemon end-to-end.
+- **Scope:**
+  1. Build a grounded Noema context/reasoning/episodic/entrenchment bridge for lightweight models on Lemonade (`http://localhost:13305`) and run an honest A/B benchmark (`Small LLM solo` vs `Small LLM + Noema` vs `Large LLM solo`) on episodic state tracking, fake-news belief revision, multi-hop Q&A, factual refusal, and EN/PT grounding.
+  2. Run full unattended live `daemon + cockpit + S1 + mic + curriculum` soak certification.
+- **Done when:** `noema-cli lemonade-bench --url http://localhost:13305` completes a strictly leak-free A/B/C benchmark (`Small LLM solo` vs. `Small LLM + Noema` vs. `Larger LLM solo`) across episodic state, belief revision/fake news, multi-hop reasoning, refusal, and EN/PT grounding demonstrating **`>= +15%` absolute accuracy lift** for `Small LLM + Noema` over `Small LLM solo` on state/revision/refusal while keeping `noema` core 100% LLM-free; plus an unattended `>= 2,000`-epoch live `daemon + cockpit + S1 + mic + curriculum` soak completes with `0` panics, `0` NaN/Inf, `0` retention rollbacks, bounded RAM/VRAM, and full A/B scorecard logged in `docs/JOURNAL.md`.

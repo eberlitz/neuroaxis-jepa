@@ -1003,6 +1003,144 @@ impl Drop for PipewireMicSource {
     }
 }
 
+/// Pure-Rust deterministic Voice/Sound Activity Detector (VAD) returning `(rms, is_active)`.
+pub fn compute_audio_vad_rms(buf: &AudioBuffer, threshold: f32) -> (f32, bool) {
+    let mono = buf.to_mono();
+    if mono.is_empty() {
+        return (0.0, false);
+    }
+    let energy: f64 = mono
+        .iter()
+        .map(|&s| {
+            let v = if s.is_finite() { f64::from(s) } else { 0.0 };
+            v * v
+        })
+        .sum();
+    let rms = (energy / (mono.len() as f64)).sqrt() as f32;
+    let thr = threshold.max(1e-5);
+    (rms, rms >= thr)
+}
+
+/// Accumulates active VAD mic chunks into bounded stereo/mono bursts (`0.5s..=1.0s` @ `16 kHz`)
+/// so live `--mic` audio feeds `AudioSpectrogramPipeline::encode_3plane` cleanly without flooding
+/// `CognitiveRuntime` with silence.
+#[derive(Debug, Clone)]
+pub struct Audio3PlaneBurstAccumulator {
+    pub sample_rate: u32,
+    pub vad_threshold: f32,
+    pub min_burst_samples: usize,
+    pub max_burst_samples: usize,
+    pub silence_hangover_chunks: usize,
+    is_stereo: bool,
+    active: bool,
+    silent_chunks: usize,
+    left: Vec<f32>,
+    right: Vec<f32>,
+}
+
+impl Default for Audio3PlaneBurstAccumulator {
+    fn default() -> Self {
+        Self::new(16_000, 0.015, 8_000, 16_000, 3)
+    }
+}
+
+impl Audio3PlaneBurstAccumulator {
+    pub fn new(
+        sample_rate: u32,
+        vad_threshold: f32,
+        min_burst_samples: usize,
+        max_burst_samples: usize,
+        silence_hangover_chunks: usize,
+    ) -> Self {
+        let min_s = min_burst_samples.max(256);
+        let max_s = max_burst_samples.max(min_s);
+        Self {
+            sample_rate: sample_rate.max(8_000),
+            vad_threshold: vad_threshold.max(1e-4),
+            min_burst_samples: min_s,
+            max_burst_samples: max_s,
+            silence_hangover_chunks: silence_hangover_chunks.max(1),
+            is_stereo: false,
+            active: false,
+            silent_chunks: 0,
+            left: Vec::with_capacity(max_s),
+            right: Vec::with_capacity(max_s),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.active = false;
+        self.silent_chunks = 0;
+        self.left.clear();
+        self.right.clear();
+    }
+
+    /// Pushes one live audio chunk; returns `Some(AudioBuffer)` when an active burst completes.
+    pub fn push_chunk(&mut self, buf: &AudioBuffer) -> Option<AudioBuffer> {
+        let (_, voiced) = compute_audio_vad_rms(buf, self.vad_threshold);
+        if !self.active && !voiced {
+            return None;
+        }
+        if !self.active {
+            self.active = true;
+            self.silent_chunks = 0;
+            self.sample_rate = buf.sample_rate.max(8_000);
+            self.is_stereo = matches!(buf.layout, AudioChannelLayout::Stereo { .. });
+            self.left.clear();
+            self.right.clear();
+        }
+        match &buf.layout {
+            AudioChannelLayout::Stereo { left, right } => {
+                if !self.is_stereo && !self.left.is_empty() {
+                    self.right = self.left.clone();
+                }
+                self.is_stereo = true;
+                let n = left.len().min(right.len());
+                self.left.extend_from_slice(&left[..n]);
+                self.right.extend_from_slice(&right[..n]);
+            }
+            AudioChannelLayout::Mono(m) => {
+                self.left.extend_from_slice(m);
+                if self.is_stereo {
+                    self.right.extend_from_slice(m);
+                }
+            }
+        }
+        if voiced {
+            self.silent_chunks = 0;
+        } else {
+            self.silent_chunks = self.silent_chunks.saturating_add(1);
+        }
+
+        let reached_cap = self.left.len() >= self.max_burst_samples;
+        let ended_after_voice = self.silent_chunks >= self.silence_hangover_chunks;
+        if reached_cap || ended_after_voice {
+            let ready = self.left.len() >= self.min_burst_samples;
+            let sr = self.sample_rate;
+            let stereo = self.is_stereo && self.right.len() == self.left.len();
+            let mut l = std::mem::take(&mut self.left);
+            let mut r = std::mem::take(&mut self.right);
+            self.active = false;
+            self.silent_chunks = 0;
+            if ready {
+                l.truncate(self.max_burst_samples);
+                if stereo {
+                    r.truncate(l.len());
+                    return Some(AudioBuffer {
+                        sample_rate: sr,
+                        layout: AudioChannelLayout::Stereo { left: l, right: r },
+                    });
+                }
+                return Some(AudioBuffer {
+                    sample_rate: sr,
+                    layout: AudioChannelLayout::Mono(l),
+                });
+            }
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1234,5 +1372,40 @@ mod tests {
         let mono = pcm_bytes_to_audio_buffer(&bytes, 1, 16_000);
         assert!(!mono.is_stereo());
         assert_eq!(mono.num_frames(), 4);
+    }
+
+    #[test]
+    fn vad_and_burst_accumulator_emit_stereo_burst_and_ignore_silence() {
+        let sr = 16_000u32;
+        let silence = AudioBuffer {
+            sample_rate: sr,
+            layout: AudioChannelLayout::Stereo {
+                left: vec![0.0; 1024],
+                right: vec![0.0; 1024],
+            },
+        };
+        let (rms_s, act_s) = compute_audio_vad_rms(&silence, 0.015);
+        assert!(rms_s < 1e-5 && !act_s);
+
+        let tone_l = synth_tone(440.0, sr, 1024, 0.4, 0.0);
+        let tone_r = synth_tone(440.0, sr, 1024, 0.2, 4.0);
+        let active = AudioBuffer {
+            sample_rate: sr,
+            layout: AudioChannelLayout::Stereo {
+                left: tone_l,
+                right: tone_r,
+            },
+        };
+        let (rms_a, act_a) = compute_audio_vad_rms(&active, 0.015);
+        assert!(rms_a > 0.1 && act_a);
+
+        let mut acc = Audio3PlaneBurstAccumulator::new(sr, 0.015, 2048, 8192, 2);
+        assert!(acc.push_chunk(&silence).is_none());
+        assert!(acc.push_chunk(&active).is_none());
+        assert!(acc.push_chunk(&active).is_none());
+        assert!(acc.push_chunk(&silence).is_none());
+        let burst = acc.push_chunk(&silence).expect("expected completed stereo burst");
+        assert!(burst.is_stereo());
+        assert!(burst.num_frames() >= 2048);
     }
 }

@@ -104,6 +104,11 @@ pub enum IpcRequest {
     EnqueueStudyJob {
         job: StudyJobSpec,
     },
+    RunSandboxedCommand {
+        program: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
     Shutdown,
 }
 
@@ -125,6 +130,13 @@ pub enum IpcResponse {
     Status(Box<DaemonStatus>),
     MetricsHistory(Vec<DaemonMetricSample>),
     JobEnqueued { job_id: String, queue_len: usize },
+    CommandResult {
+        allowed: bool,
+        exit_code: Option<i32>,
+        stdout: String,
+        stderr: String,
+        rejection_reason: Option<String>,
+    },
     Error { message: String },
 }
 
@@ -729,6 +741,18 @@ fn handle_rpc_request(
                 message: "daemon shared state lock poisoned".to_string(),
             },
         },
+        IpcRequest::RunSandboxedCommand { program, args } => {
+            let exec = crate::reasoning::SandboxedCommandExecutor::default();
+            let req = crate::reasoning::AgentCommandRequest { program, args };
+            let res = exec.execute(&req);
+            IpcResponse::CommandResult {
+                allowed: res.allowed,
+                exit_code: res.exit_code,
+                stdout: res.stdout,
+                stderr: res.stderr,
+                rejection_reason: res.rejection_reason,
+            }
+        }
         IpcRequest::Shutdown => IpcResponse::Ok,
     }
 }
@@ -1165,6 +1189,34 @@ impl IpcClient {
             IpcResponse::JobEnqueued { queue_len, .. } => Ok(queue_len),
             other => Err(WorkspaceError::Store(format!(
                 "unexpected enqueue_study_job reply: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn run_sandboxed_command(
+        &self,
+        program: &str,
+        args: &[String],
+    ) -> Result<crate::reasoning::AgentCommandResult, WorkspaceError> {
+        match self.request(&IpcRequest::RunSandboxedCommand {
+            program: program.to_string(),
+            args: args.to_vec(),
+        })? {
+            IpcResponse::CommandResult {
+                allowed,
+                exit_code,
+                stdout,
+                stderr,
+                rejection_reason,
+            } => Ok(crate::reasoning::AgentCommandResult {
+                allowed,
+                exit_code,
+                stdout,
+                stderr,
+                rejection_reason,
+            }),
+            other => Err(WorkspaceError::Store(format!(
+                "unexpected run_sandboxed_command reply: {other:?}"
             ))),
         }
     }

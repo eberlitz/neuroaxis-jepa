@@ -12,10 +12,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use noema_core::{
-    CognitiveAction, ConceptId, EegPacket, LanguageTag, ModalityId, MotorCommand, PartOfSpeech,
-    PolicyActionKind, RuntimeMemoryStats, SensoryFrame, SensoryInput, ThoughtState,
+    AffectSnapshot, CognitiveAction, ConceptId, EegPacket, LanguageTag, ModalityId, MotorCommand,
+    NmiSignal, PartOfSpeech, PolicyActionKind, RuntimeMemoryStats, SensoryFrame, SensoryInput,
+    SkillId, ThoughtState,
 };
 
+use crate::audio_spatial::AcousticDetailEntry;
+use crate::encoder_alignment::AnchorPair;
 use crate::engine::CognitiveEngine;
 use crate::model::WorkspaceError;
 use crate::output_pipeline::{
@@ -25,6 +28,7 @@ use crate::perceptual_adapter::HostAdapterCache;
 use crate::session::{
     IncrementalSaveReport, SessionPaths, save_incremental_session, save_live_session,
 };
+use crate::system1::CompiledS1Skill;
 use noema_memory::{IngestionCursorStore, RelationSource, WalConfig};
 use serde::{Deserialize, Serialize};
 
@@ -116,6 +120,14 @@ pub struct RuntimeEngineSnapshot {
     pub host_fast_path_enabled: bool,
     #[serde(default)]
     pub has_output_router: bool,
+    #[serde(default)]
+    pub affect: AffectSnapshot,
+    #[serde(default)]
+    pub acoustic_detail_entries: usize,
+    #[serde(default)]
+    pub online_micro_adapt_updates: u64,
+    #[serde(default)]
+    pub s1_nmi_handled: u64,
 }
 
 type ThoughtReplyTx = mpsc::Sender<Result<ThoughtState, WorkspaceError>>;
@@ -175,6 +187,20 @@ pub enum RuntimeCommand {
         reply: mpsc::Sender<bool>,
     },
     RecordMotorCommand(MotorCommand),
+    RecordAcousticDetail(AcousticDetailEntry),
+    HandleS1Nmi(NmiSignal),
+    CompileS1SkillIfReady {
+        skill_id: SkillId,
+        min_demos: usize,
+        min_agreement: f32,
+        reply: mpsc::Sender<Result<Option<CompiledS1Skill>, WorkspaceError>>,
+    },
+    HotSwapEncoder {
+        modality: ModalityId,
+        anchors: Vec<AnchorPair>,
+        ridge_lambda: f64,
+        reply: mpsc::Sender<Result<usize, WorkspaceError>>,
+    },
     QueryVisualLabels {
         reply: mpsc::Sender<Vec<(ConceptId, String)>>,
     },
@@ -523,6 +549,58 @@ impl RuntimeHandle {
         let (reply, rx) = mpsc::channel();
         self.send_cmd(RuntimeCommand::GetStats { reply })?;
         rx.recv().map_err(|_| stopped_err())
+    }
+
+    /// Records a Plane-3 [`AcousticDetailEntry`] into the engine's detached detail bank (`M40`).
+    pub fn record_acoustic_detail(&self, entry: AcousticDetailEntry) -> Result<(), WorkspaceError> {
+        self.tx
+            .send(RuntimeCommand::RecordAcousticDetail(entry))
+            .map_err(|_| stopped_err())
+    }
+
+    /// Forwards a live System-1 [`NmiSignal`] interrupt into System 2 (`M40`).
+    pub fn handle_s1_nmi(&self, nmi: NmiSignal) -> Result<(), WorkspaceError> {
+        self.tx
+            .send(RuntimeCommand::HandleS1Nmi(nmi))
+            .map_err(|_| stopped_err())
+    }
+
+    /// Attempts offline S2→S1 skill compilation from buffered demonstrations (`M40`).
+    pub fn compile_s1_skill_if_ready(
+        &self,
+        skill_id: SkillId,
+        min_demos: usize,
+        min_agreement: f32,
+    ) -> Result<Option<CompiledS1Skill>, WorkspaceError> {
+        let (tx, rx) = mpsc::channel();
+        self.tx
+            .send(RuntimeCommand::CompileS1SkillIfReady {
+                skill_id,
+                min_demos,
+                min_agreement,
+                reply: tx,
+            })
+            .map_err(|_| stopped_err())?;
+        rx.recv().map_err(|_| stopped_err())?
+    }
+
+    /// Hot-swaps an external encoder for `modality` without core retraining (`M40`).
+    pub fn hot_swap_encoder(
+        &self,
+        modality: ModalityId,
+        anchors: Vec<AnchorPair>,
+        ridge_lambda: f64,
+    ) -> Result<usize, WorkspaceError> {
+        let (tx, rx) = mpsc::channel();
+        self.tx
+            .send(RuntimeCommand::HotSwapEncoder {
+                modality,
+                anchors,
+                ridge_lambda,
+                reply: tx,
+            })
+            .map_err(|_| stopped_err())?;
+        rx.recv().map_err(|_| stopped_err())?
     }
 
     /// Signals the background loop to exit gracefully.
@@ -1094,11 +1172,41 @@ impl RuntimeWorkerState {
                     perceptual_adapter_updates: engine.perceptual_adapters().total_updates(),
                     host_fast_path_enabled: engine.host_fast_path_enabled(),
                     has_output_router: engine.has_output_router(),
+                    affect: engine.affect_snapshot(),
+                    acoustic_detail_entries: engine.acoustic_detail_bank().len(),
+                    online_micro_adapt_updates: engine.online_micro_adapt_updates(),
+                    s1_nmi_handled: engine.s1_nmi_handled_count(),
                 };
                 let _ = reply.send(snap);
             }
             RuntimeCommand::AttachSubscriber(sub) => {
                 self.subscribers.push(sub);
+            }
+            RuntimeCommand::RecordAcousticDetail(entry) => {
+                engine.record_acoustic_detail(entry);
+            }
+            RuntimeCommand::HandleS1Nmi(nmi) => {
+                engine.handle_s1_nmi(&nmi);
+            }
+            RuntimeCommand::CompileS1SkillIfReady {
+                skill_id,
+                min_demos,
+                min_agreement,
+                reply,
+            } => {
+                let res = engine.compile_s1_skill_if_ready(skill_id, min_demos, min_agreement);
+                let _ = reply.send(res);
+            }
+            RuntimeCommand::HotSwapEncoder {
+                modality,
+                anchors,
+                ridge_lambda,
+                reply,
+            } => {
+                let res = engine
+                    .hot_swap_encoder(modality, &anchors, ridge_lambda)
+                    .map(|(_, migrated)| migrated);
+                let _ = reply.send(res);
             }
             RuntimeCommand::SetPaused(p) => {
                 if self.paused && !p {

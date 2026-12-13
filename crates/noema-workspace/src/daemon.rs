@@ -27,7 +27,10 @@ use noema_memory::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::audio_spatial::{PipewireMicSource, extract_spatial_audio_cue};
+use crate::audio_spatial::{
+    ACOUSTIC_DETAIL_MAX_PCM, AcousticDetailEntry, Audio3PlaneBurstAccumulator, AudioFocusTarget,
+    PipewireMicSource, extract_fine_log_mel_24x16, extract_spatial_audio_cue,
+};
 use crate::decoders::{LlmTalkerBridge, LlmTalkerConfig, LlmTalkerEndpoint};
 use crate::discourse::{normalize_discourse_text, segment_clauses};
 use crate::engine::CognitiveEngine;
@@ -37,7 +40,7 @@ use crate::model::WorkspaceError;
 use crate::neural_encoders::{
     NeuralPerceptualEncoders, rgb_frame_to_chw, waveform_to_log_mel_40x64,
 };
-use crate::output_pipeline::OutputSubscriber;
+use crate::output_pipeline::{AgentBridgeCommandDecoder, DecoderRegistry, OutputSubscriber};
 use crate::perceptual::{
     AudioSpectrogramPipeline, RgbImageFrame, SensorRawInput, SensorTelemetryPipeline,
     VisionFileOrFramePipeline, compute_audio_window_ranges, extract_audio_descriptor_from_waveform,
@@ -296,6 +299,8 @@ pub struct DaemonConfig {
     pub enable_system1: bool,
     #[serde(default)]
     pub enable_mic: bool,
+    #[serde(default)]
+    pub enable_agent_commands: bool,
 }
 
 impl DaemonConfig {
@@ -323,6 +328,7 @@ impl DaemonConfig {
             prefetch_workers: default_prefetch_workers(),
             enable_system1: true,
             enable_mic: false,
+            enable_agent_commands: false,
         }
     }
 }
@@ -490,9 +496,9 @@ fn append_metric_sample(
         items_studied_total: status.items_studied_total,
         modality_counts: status.modality_counts,
         modality_dropout_applied: status.modality_dropout_applied,
-        affect_valence: 0.0,
-        affect_pain: 0.0,
-        affect_joy: 0.0,
+        affect_valence: status.engine.affect.valence,
+        affect_pain: status.engine.affect.pain,
+        affect_joy: status.engine.affect.joy,
     };
     let session_dir = PathBuf::from(&status.session_dir);
     let path = metrics_path(&session_dir);
@@ -653,16 +659,27 @@ fn spawn_default_daemon_system1() -> Result<System1Handle, WorkspaceError> {
     Ok(handle)
 }
 
-fn run_daemon_mic_loop(shared: Arc<Mutex<DaemonSharedState>>, shutdown_flag: Arc<AtomicBool>) {
+fn run_daemon_mic_loop(
+    handle: RuntimeHandle,
+    concept_dim: usize,
+    shared: Arc<Mutex<DaemonSharedState>>,
+    shutdown_flag: Arc<AtomicBool>,
+) {
     let Ok(mut mic) = PipewireMicSource::spawn(16_000, 1024) else {
         return;
     };
+    let mut burst_acc = Audio3PlaneBurstAccumulator::default();
+    let audio_pipe = AudioSpectrogramPipeline::new();
     while !shutdown_flag.load(Ordering::Relaxed) {
         if let Some(buf) = mic.recv_timeout(Duration::from_millis(120)) {
+            let mut last_az_est = 0.0f32;
+            let mut last_focus_active = false;
             if let Ok(cue) = extract_spatial_audio_cue(&buf, 64) {
                 let az_deg = (cue.azimuth_est * 90.0).clamp(-90.0, 90.0);
                 let ild_db = cue.wideband_ild_db;
                 let focus_active = ild_db.abs() > 1.5 || az_deg.abs() > 8.0;
+                last_az_est = cue.azimuth_est;
+                last_focus_active = focus_active;
                 if let Ok(mut g) = shared.lock() {
                     g.audio_spatial = AudioSpatialTelemetry {
                         is_stereo: cue.is_stereo,
@@ -673,9 +690,85 @@ fn run_daemon_mic_loop(shared: Arc<Mutex<DaemonSharedState>>, shutdown_flag: Arc
                     };
                 }
             }
+            if let Some(burst) = burst_acc.push_chunk(&buf) {
+                let focus_target = if last_focus_active {
+                    Some(AudioFocusTarget {
+                        azimuth: Some(last_az_est),
+                        pitch_band_hz: None,
+                    })
+                } else {
+                    None
+                };
+                if let Ok(out) =
+                    audio_pipe.encode_3plane(&burst, focus_target.as_ref(), 0, concept_dim)
+                {
+                    let mut frames = vec![out.semantic_frame];
+                    if let Some(sf) = out.spatial_cue.spatial_frame {
+                        frames.push(sf);
+                    }
+                    if let Some(ff) = out.focus_frame {
+                        frames.push(ff);
+                    }
+                    let _ = handle.send_input(SensoryInput::MultiFrame(frames));
+                    let _ = handle.record_acoustic_detail(out.detail_entry);
+                    if let Ok(snap) = handle.engine_snapshot() {
+                        if let Ok(mut g) = shared.lock() {
+                            g.audio_spatial.detail_entries = snap.acoustic_detail_entries;
+                        }
+                    }
+                }
+            }
         }
     }
     mic.stop();
+}
+
+/// Synchronizes live System-2 telemetry into `System1Runtime` and forwards any System-1
+/// Non-Maskable Interrupts (`NmiSignal`) back into System 2 (`M33`/`M40`).
+fn sync_daemon_system1_and_nmis(
+    handle: &RuntimeHandle,
+    shared: &Arc<Mutex<DaemonSharedState>>,
+) -> Option<noema_core::AffectSnapshot> {
+    let snap = handle.engine_snapshot().ok()?;
+    let aff = snap.affect;
+    let mut obs = S1Observation {
+        affect_pain: aff.pain,
+        affect_overload_pain: aff.overload_pain,
+        prediction_surprise: 0.0,
+        timestamp_ms: unix_secs_now().saturating_mul(1000),
+        ..S1Observation::default()
+    };
+    obs.sensor_channels[0] = aff.arousal_load.clamp(0.0, 1.0);
+    obs.sensor_channels[1] = aff.joy.clamp(0.0, 1.0);
+    obs.sensor_channels[2] = aff.boredom.clamp(0.0, 1.0);
+    obs.sensor_channels[3] = aff.fatigue.clamp(0.0, 1.0);
+
+    let mut nmis = Vec::new();
+    if let Ok(mut g) = shared.lock() {
+        g.audio_spatial.detail_entries = snap.acoustic_detail_entries;
+        if let Some(ref s1) = g.s1_handle {
+            s1.update_observation(obs);
+            while let Some(nmi) = s1.try_recv_nmi() {
+                nmis.push(nmi);
+            }
+        }
+    }
+    for nmi in nmis {
+        let reason_label = format!("resolve S1 NMI: {:?}", nmi.reason);
+        let _ = handle.handle_s1_nmi(nmi);
+        if let Ok(mut g) = shared.lock() {
+            if g.goal_stack.active_goals().len() < 8
+                && !g
+                    .goal_stack
+                    .active_goals()
+                    .iter()
+                    .any(|goal| goal.description == reason_label)
+            {
+                g.goal_stack.push_goal(reason_label, None);
+            }
+        }
+    }
+    Some(aff)
 }
 
 /// Persistent always-on cognitive service managing study queues, sleep consolidation,
@@ -734,7 +827,11 @@ impl NoemaDaemon {
             start_paused: false,
             max_batch_frames: 8,
         };
-        let runtime = CognitiveRuntime::spawn(engine, runtime_cfg, Vec::new())?;
+        let mut reg = DecoderRegistry::new(None);
+        reg.register(Box::new(AgentBridgeCommandDecoder::new(
+            cfg.enable_agent_commands,
+        )));
+        let runtime = CognitiveRuntime::spawn(engine, runtime_cfg, vec![Box::new(reg)])?;
         let handle = runtime.handle();
         let concept_dim = handle.engine_snapshot()?.concept_dim.max(1);
         let neural_encoders = match cfg.checkpoint_dir.as_deref() {
@@ -772,11 +869,12 @@ impl NoemaDaemon {
         let subscriber_count = Arc::new(AtomicUsize::new(0));
 
         let mic_handle = if cfg.enable_mic {
+            let mic_rt = handle.clone();
             let mic_shared = Arc::clone(&shared);
             let mic_stop = Arc::clone(&shutdown_flag);
             std::thread::Builder::new()
                 .name("noema-daemon-mic".to_string())
-                .spawn(move || run_daemon_mic_loop(mic_shared, mic_stop))
+                .spawn(move || run_daemon_mic_loop(mic_rt, concept_dim, mic_shared, mic_stop))
                 .ok()
         } else {
             None
@@ -1041,6 +1139,16 @@ fn sleep_checkpoint_and_verify(
             persist_queue_and_cursors(shared);
             *sleeps_since_ckpt = 0;
         }
+        // Offline S2->S1 skill graduation during sleep (`M33`/`M40`).
+        if let Ok(Some(compiled_skill)) =
+            handle.compile_s1_skill_if_ready(SkillId::new("autonomic_guard"), 16, 0.90)
+        {
+            if let Ok(g) = shared.lock() {
+                if let Some(ref s1) = g.s1_handle {
+                    s1.install_compiled_skill(compiled_skill, true);
+                }
+            }
+        }
         append_metric_sample(handle, shared, subs);
     }
 }
@@ -1085,12 +1193,49 @@ fn run_scheduler_loop(
     let mut sleeps_since_ckpt = 0u64;
     let mut last_idle_metric = Instant::now();
     let mut caches = CurriculumCaches::default();
+    let mut job_lp: HashMap<String, f32> = HashMap::new();
+    let mut job_pain: HashMap<String, f32> = HashMap::new();
+    let mut last_affect = noema_core::AffectSnapshot::default();
 
     while !should_stop(&handle, &shutdown_flag, cfg.max_epochs) {
-        let maybe_job = shared
-            .lock()
-            .ok()
-            .and_then(|g| g.queue.pending.front().cloned());
+        if let Some(aff) = sync_daemon_system1_and_nmis(&handle, &shared) {
+            last_affect = aff;
+        }
+        let mut overload_pause = false;
+        let maybe_job = shared.lock().ok().and_then(|mut g| {
+            if g.queue.pending.len() <= 1 || !cfg.interleave_jobs {
+                return g.queue.pending.front().cloned();
+            }
+            match select_affective_study_job_index(&g.queue.pending, &job_lp, &job_pain, &last_affect) {
+                Some(idx) => {
+                    if idx > 0 {
+                        if let Some(chosen) = g.queue.pending.remove(idx) {
+                            g.queue.pending.push_front(chosen);
+                        }
+                    }
+                    g.queue.pending.front().cloned()
+                }
+                None => {
+                    overload_pause = true;
+                    None
+                }
+            }
+        });
+        if overload_pause {
+            // Recovery sleep when AffectModule signals overload pain or high fatigue (`M32`/`M40`).
+            sleep_checkpoint_and_verify(
+                &cfg,
+                &handle,
+                &shared,
+                &subs,
+                &mut sleeps_since_ckpt,
+                &mut items_since_sleep,
+            );
+            if let Some(aff) = sync_daemon_system1_and_nmis(&handle, &shared) {
+                last_affect = aff;
+            }
+            continue;
+        }
 
         let Some(job) = maybe_job else {
             if cfg.exit_when_queue_empty {
@@ -1306,9 +1451,30 @@ fn run_scheduler_loop(
                         &neural_encoders,
                     ) {
                         Ok(frame) => {
+                            let detail_opt = read_wav_mono(path).ok().map(|(mono, sr)| {
+                                let fine_log_mel = extract_fine_log_mel_24x16(&mono, sr);
+                                let pcm_snippet =
+                                    mono.iter().take(ACOUSTIC_DETAIL_MAX_PCM).copied().collect();
+                                AcousticDetailEntry {
+                                    semantic_key: frame.embedding.clone(),
+                                    concept_id: None,
+                                    sample_rate: sr,
+                                    is_stereo: false,
+                                    azimuth_est: 0.0,
+                                    fine_log_mel,
+                                    pcm_snippet,
+                                    epoch: 0,
+                                }
+                            });
                             if let Ok(thought) =
                                 handle.study_step_and_wait(SensoryInput::PerceptualFrame(frame))
                             {
+                                if let Some(mut entry) = detail_opt {
+                                    entry.epoch = thought.epoch;
+                                    entry.concept_id =
+                                        thought.telemetry.active_concepts.first().map(|(c, _, _)| *c);
+                                    let _ = handle.record_acoustic_detail(entry);
+                                }
                                 let _ = handle.end_document_boundary();
                                 cursor.record_index = cursor.record_index.saturating_add(1);
                                 after_item_studied(
@@ -1846,6 +2012,13 @@ fn run_scheduler_loop(
                     }
                 }
                 guard.active_job = None;
+            }
+            if let Some(aff) = sync_daemon_system1_and_nmis(&handle, &shared) {
+                last_affect = aff;
+                let lp_e = job_lp.entry(job.job_id.clone()).or_insert(0.0);
+                *lp_e = 0.7 * *lp_e + 0.3 * aff.joy;
+                let p_e = job_pain.entry(job.job_id.clone()).or_insert(0.0);
+                *p_e = 0.7 * *p_e + 0.3 * aff.pain;
             }
             persist_queue_and_cursors(&shared);
         }

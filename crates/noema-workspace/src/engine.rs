@@ -6,22 +6,28 @@ use burn::prelude::*;
 use burn::tensor::TensorData;
 use noema_core::{
     ACTION_COND_DIM, CognitiveAction, ConceptId, DT_COND_DIM, EpochTelemetry, LanguageTag,
-    MAX_SENSORY_ENTITIES, ModalityId, MotorCommand, NUM_FUTURE_BRANCHES, PartOfSpeech,
-    PolicyActionKind, SemanticRelationKind, SensoryFrame, SensoryInput, SpecialistKind,
-    blend_unit_vecs, cosine_similarity, current_unix_secs, encode_dt_features,
-    encode_motor_action_cond, exponential_decay_factor, l2_distance, l2_norm, l2_normalize,
+    MAX_SENSORY_ENTITIES, ModalityId, MotorCommand, NUM_FUTURE_BRANCHES, NmiReason, NmiSignal,
+    PartOfSpeech, PolicyActionKind, S1Observation, SemanticRelationKind, SensoryFrame,
+    SensoryInput, SkillId, SpecialistKind, blend_unit_vecs, cosine_similarity, current_unix_secs,
+    encode_dt_features, encode_motor_action_cond, exponential_decay_factor, l2_distance, l2_norm,
+    l2_normalize, tokenize_words,
 };
 use noema_memory::{AssociativeMemory, RelationSource, SleepConfig};
 
+use crate::audio_spatial::{
+    AcousticDetailBank, AcousticDetailEntry, DEFAULT_ACOUSTIC_DETAIL_CAPACITY,
+};
 use crate::discourse::{
     DiscourseMemory, normalize_utterance_for_engine, segment_clauses, try_contradict_typed_relation,
     try_induce_typed_relations_with_source,
 };
+use crate::encoder_alignment::{AlignedEncoderBridge, AnchorPair, semantic_drift_compensation};
 use crate::frame_learner::SyntacticFrameLearner;
 use crate::generator::generate_conceptual_response;
 use crate::input_pipeline::{
     InputPipeline, TimeInputPipeline, TimeObservation, process_perceptual_frame_with_vram,
 };
+use crate::language_learner::LanguageSelfLearner;
 use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel};
 use crate::neurogenesis::{DynamicRimPool, DynamicSpecialistSummary, NeurogenesisConfig};
 use crate::output_router::HostOutputRouterCache;
@@ -44,7 +50,10 @@ use crate::specialists::{
 use crate::speech_decoder::{
     HostSpeechDecoderCache, compose_curiosity_question, decode_thought_to_speech_with_relations,
 };
+use crate::system1::{CompiledS1Skill, S2Demonstration, S2DemonstrationBuffer, S2ToS1Compiler};
 use crate::vram_memory::VramMemoryIndex;
+
+type MicroAdaptSample = (ConceptId, Vec<f32>, Vec<f32>);
 
 #[derive(Debug, Clone)]
 struct HostStepFastPath {
@@ -67,6 +76,11 @@ pub struct EngineEvalSnapshot {
     affect: noema_core::AffectModule,
     frame_learner: SyntacticFrameLearner,
     last_step_clock_secs: f64,
+    acoustic_detail_bank: AcousticDetailBank,
+    language_learner: LanguageSelfLearner,
+    s2_demos: S2DemonstrationBuffer,
+    online_micro_adapt_updates: u64,
+    s1_nmi_handled: u64,
 }
 
 /// Output of an adaptive multi-hop internal JEPA reasoning rollout (`StepJEPA` / `Metro-WM`).
@@ -138,6 +152,14 @@ pub struct CognitiveEngine {
     pending_hazard_contact: f32,
     pending_goal_progress: f32,
     pending_empowerment: f32,
+    acoustic_detail_bank: AcousticDetailBank,
+    language_learner: LanguageSelfLearner,
+    s2_demos: S2DemonstrationBuffer,
+    online_micro_adapt_enabled: bool,
+    online_micro_adapt_updates: u64,
+    last_micro_adapt_epoch: HashMap<ModalityId, u64>,
+    pending_micro_adapt_pairs: HashMap<ModalityId, Vec<MicroAdaptSample>>,
+    s1_nmi_handled: u64,
     host_fast_path: Option<HostStepFastPath>,
     epoch: u64,
     device: Device,
@@ -241,6 +263,14 @@ impl CognitiveEngine {
             pending_hazard_contact: 0.0,
             pending_goal_progress: 0.0,
             pending_empowerment: 0.5,
+            acoustic_detail_bank: AcousticDetailBank::new(DEFAULT_ACOUSTIC_DETAIL_CAPACITY),
+            language_learner: LanguageSelfLearner::default(),
+            s2_demos: S2DemonstrationBuffer::new(256),
+            online_micro_adapt_enabled: true,
+            online_micro_adapt_updates: 0,
+            last_micro_adapt_epoch: HashMap::new(),
+            pending_micro_adapt_pairs: HashMap::new(),
+            s1_nmi_handled: 0,
             host_fast_path: None,
             epoch: initial_epoch,
             device: infer_device,
@@ -306,6 +336,190 @@ impl CognitiveEngine {
         if empowerment_proxy.is_finite() {
             self.pending_empowerment = empowerment_proxy.clamp(0.0, 1.0);
         }
+    }
+
+    /// Returns the detached Plane-3 [`AcousticDetailBank`] (`M31`/`M40`).
+    pub fn acoustic_detail_bank(&self) -> &AcousticDetailBank {
+        &self.acoustic_detail_bank
+    }
+
+    /// Synchronizes any dirty memory rows into the GPU VRAM index.
+    pub fn sync_vram_modified_rows(&mut self) {
+        self.vram_index.sync_modified_rows(&mut self.memory);
+    }
+
+    /// Mutable reference to the detached Plane-3 [`AcousticDetailBank`].
+    pub fn acoustic_detail_bank_mut(&mut self) -> &mut AcousticDetailBank {
+        &mut self.acoustic_detail_bank
+    }
+
+    /// Records a Plane-3 [`AcousticDetailEntry`] into the engine's detached acoustic detail bank.
+    pub fn record_acoustic_detail(&mut self, entry: AcousticDetailEntry) -> bool {
+        self.acoustic_detail_bank.insert(entry)
+    }
+
+    /// Returns the live language-agnostic [`LanguageSelfLearner`] (`M34`/`M40`).
+    pub fn language_learner(&self) -> &LanguageSelfLearner {
+        &self.language_learner
+    }
+
+    /// Mutable reference to the live [`LanguageSelfLearner`].
+    pub fn language_learner_mut(&mut self) -> &mut LanguageSelfLearner {
+        &mut self.language_learner
+    }
+
+    /// Returns buffered System-2 demonstrations awaiting sleep-time S2→S1 compilation.
+    pub fn s2_demos(&self) -> &S2DemonstrationBuffer {
+        &self.s2_demos
+    }
+
+    /// Records a real System-2 observation/action demonstration for offline S2→S1 distillation.
+    pub fn record_s2_demonstration(
+        &mut self,
+        obs: S1Observation,
+        primitive_idx: usize,
+        axes: [f32; 3],
+    ) {
+        self.s2_demos.push(S2Demonstration {
+            obs,
+            primitive_idx: primitive_idx.min(4),
+            axes,
+        });
+    }
+
+    /// Handles a live Non-Maskable Interrupt ([`NmiSignal`]) emitted by System 1 (`M33`/`M40`),
+    /// routing safety/pain urgency into `AffectModule` and recording a corrective S2 demonstration.
+    pub fn handle_s1_nmi(&mut self, nmi: &NmiSignal) {
+        self.s1_nmi_handled = self.s1_nmi_handled.saturating_add(1);
+        match nmi.reason {
+            NmiReason::PainSpike | NmiReason::SafetyOverrideSustained => {
+                self.report_affect_external(0.55, -0.25, 0.35);
+            }
+            NmiReason::OverloadPain => {
+                self.report_affect_external(0.0, 0.0, 0.40);
+            }
+            NmiReason::HighPolicyEntropy
+            | NmiReason::PredictionSurpriseSpike
+            | NmiReason::CaptureErrorGuard => {
+                self.report_affect_external(0.10, 0.0, 0.45);
+            }
+        }
+        // Record a corrective conservative S2 demonstration (Hold/Rest) so sleep refines S1.
+        let mut obs = S1Observation {
+            affect_pain: nmi.severity.clamp(0.0, 1.0),
+            timestamp_ms: nmi.tick,
+            ..S1Observation::default()
+        };
+        obs.sensor_channels[0] = nmi.severity.clamp(0.0, 1.0);
+        self.record_s2_demonstration(obs, 4, [0.0, 0.0, 0.0]);
+    }
+
+    /// Compiles a read-only System-1 skill from buffered S2 demonstrations if mastery passes (`M40`).
+    pub fn compile_s1_skill_if_ready(
+        &self,
+        skill_id: SkillId,
+        min_demos: usize,
+        min_agreement: f32,
+    ) -> Result<Option<CompiledS1Skill>, WorkspaceError> {
+        if self.s2_demos.len() < min_demos.max(8) {
+            return Ok(None);
+        }
+        let (skill_opt, _rep) = S2ToS1Compiler::compile_skill(
+            skill_id,
+            self.s2_demos.as_slice(),
+            min_agreement,
+            32,
+            0.03,
+            self.epoch,
+        )?;
+        Ok(skill_opt)
+    }
+
+    /// Enables or disables bounded wake-time online perceptual adapter micro-adaptation (`M40`).
+    pub fn set_online_micro_adapt(&mut self, enabled: bool) {
+        self.online_micro_adapt_enabled = enabled;
+    }
+
+    /// Total committed wake-time online perceptual adapter micro-adaptation passes (`M40`).
+    pub fn online_micro_adapt_updates(&self) -> u64 {
+        self.online_micro_adapt_updates
+    }
+
+    /// Total live System-1 Non-Maskable Interrupts handled by System 2 (`M40`).
+    pub fn s1_nmi_handled_count(&self) -> u64 {
+        self.s1_nmi_handled
+    }
+
+    /// Hot-swaps an external encoder for `modality` without core retraining (`M31`/`M40`):
+    /// fits a closed-form [`AlignedEncoderBridge`], runs [`semantic_drift_compensation`] on stored
+    /// modality prototypes, installs the zero-residual bridge into [`PerceptualAdapterBank`],
+    /// re-keys [`AcousticDetailBank`] when swapping audio, and syncs dirty rows to VRAM.
+    pub fn hot_swap_encoder(
+        &mut self,
+        modality: ModalityId,
+        anchors: &[AnchorPair],
+        ridge_lambda: f64,
+    ) -> Result<(AlignedEncoderBridge, usize), WorkspaceError> {
+        let bridge = AlignedEncoderBridge::fit(anchors, ridge_lambda, true)?;
+        let old_new_anchors: Vec<(Vec<f32>, Vec<f32>)> = anchors
+            .iter()
+            .filter_map(|a| {
+                let projected = bridge.project(&a.source_vec).ok()?;
+                Some((a.target_hub_vec.clone(), projected))
+            })
+            .collect();
+        let sdc = semantic_drift_compensation(&mut self.memory, &modality, &old_new_anchors, 0.35)?;
+        self.perceptual_adapters
+            .install_aligned_bridge(&modality, &bridge, &self.device)?;
+        if modality == ModalityId::audio() {
+            let bridge_ref = &bridge;
+            let dim = self.config.dim;
+            let two_sigma_sq = 2.0f64 * 0.35 * 0.35;
+            let deltas: Vec<Vec<f32>> = old_new_anchors
+                .iter()
+                .filter(|(o, n)| o.len() == dim && n.len() == dim)
+                .map(|(o, n)| o.iter().zip(n.iter()).map(|(&a, &b)| b - a).collect())
+                .collect();
+            self.acoustic_detail_bank.rekey_all(|old_key| {
+                if old_key.len() == bridge_ref.in_dim {
+                    bridge_ref
+                        .project(old_key)
+                        .unwrap_or_else(|_| old_key.to_vec())
+                } else if old_key.len() == dim && !deltas.is_empty() {
+                    let mut shift = vec![0.0f64; dim];
+                    let mut w_sum = 0.0f64;
+                    for ((old_a, _), delta) in old_new_anchors.iter().zip(deltas.iter()) {
+                        let dist_sq: f64 = old_key
+                            .iter()
+                            .zip(old_a.iter())
+                            .map(|(&x, &y)| {
+                                let d = f64::from(x - y);
+                                d * d
+                            })
+                            .sum();
+                        let w = (-dist_sq / two_sigma_sq).exp();
+                        w_sum += w;
+                        for (s, &dv) in shift.iter_mut().zip(delta.iter()) {
+                            *s += w * f64::from(dv);
+                        }
+                    }
+                    if w_sum > 1e-12 {
+                        let moved: Vec<f32> = old_key
+                            .iter()
+                            .zip(shift.iter())
+                            .map(|(&v, &s)| v + (s / w_sum) as f32)
+                            .collect();
+                        l2_normalize(&moved)
+                    } else {
+                        old_key.to_vec()
+                    }
+                } else {
+                    old_key.to_vec()
+                }
+            });
+        }
+        self.vram_index.sync_modified_rows(&mut self.memory);
+        Ok((bridge, sdc.prototypes_updated))
     }
 
     /// Enables or disables the optional zero-stall `B=1` host CPU fast-path (`Device::flex()`)
@@ -880,6 +1094,11 @@ impl CognitiveEngine {
             affect: self.affect.clone(),
             frame_learner: self.frame_learner.clone(),
             last_step_clock_secs: self.last_step_clock_secs,
+            acoustic_detail_bank: self.acoustic_detail_bank.clone(),
+            language_learner: self.language_learner.clone(),
+            s2_demos: self.s2_demos.clone(),
+            online_micro_adapt_updates: self.online_micro_adapt_updates,
+            s1_nmi_handled: self.s1_nmi_handled,
         }
     }
 
@@ -893,6 +1112,13 @@ impl CognitiveEngine {
         self.affect = snap.affect;
         self.frame_learner = snap.frame_learner;
         self.last_step_clock_secs = snap.last_step_clock_secs;
+        self.acoustic_detail_bank = snap.acoustic_detail_bank;
+        self.language_learner = snap.language_learner;
+        self.s2_demos = snap.s2_demos;
+        self.online_micro_adapt_updates = snap.online_micro_adapt_updates;
+        self.s1_nmi_handled = snap.s1_nmi_handled;
+        self.pending_micro_adapt_pairs.clear();
+        self.last_micro_adapt_epoch.clear();
     }
 
     /// Replaces `memory` (e.g. from a saved session) and rebuilds the GPU VRAM index cleanly.
@@ -1546,7 +1772,7 @@ impl CognitiveEngine {
                             )?;
                             // Always record unadapted raw descriptors or frozen neural embeddings
                             // so sleep plasticity never double-applies the residual modal adapter.
-                            if let Some(raw) = &f.raw_features {
+                            let raw_for_adapt: Option<Vec<f32>> = if let Some(raw) = &f.raw_features {
                                 self.plasticity.observe_perceptual_sample(
                                     f.modality.clone(),
                                     raw.clone(),
@@ -1555,6 +1781,7 @@ impl CognitiveEngine {
                                     out.was_induced,
                                     self.epoch,
                                 );
+                                Some(raw.clone())
                             } else if f.embedding.len() == dim && l2_norm(&f.embedding) > 1e-6 {
                                 self.plasticity.observe_perceptual_sample(
                                     f.modality.clone(),
@@ -1564,6 +1791,86 @@ impl CognitiveEngine {
                                     out.was_induced,
                                     self.epoch,
                                 );
+                                Some(f.embedding.clone())
+                            } else {
+                                None
+                            };
+                            // Bounded wake-time online perceptual micro-adaptation (`M31`/`M40`),
+                            // gated off during bulk `corpus_study_mode` so sleep handles curriculum.
+                            if self.online_micro_adapt_enabled
+                                && !self.corpus_study_mode
+                                && !out.was_induced
+                                && out.similarity < 0.72
+                            {
+                                if let (Some(raw_vec), Some(target_emb)) = (
+                                    raw_for_adapt,
+                                    self.memory.concept_embedding(out.concept_id).map(|e| e.to_vec()),
+                                ) {
+                                    let entry = self
+                                        .pending_micro_adapt_pairs
+                                        .entry(f.modality.clone())
+                                        .or_default();
+                                    if entry.len() < 16 {
+                                        entry.push((out.concept_id, raw_vec, target_emb));
+                                    }
+                                    let last_ep = self
+                                        .last_micro_adapt_epoch
+                                        .get(&f.modality)
+                                        .copied()
+                                        .unwrap_or(0);
+                                    if entry.len() >= 4
+                                        && self.epoch.saturating_sub(last_ep) >= 16
+                                    {
+                                        let pairs = std::mem::take(entry);
+                                        if let Ok(rep) = self.plasticity.adapt_perceptual_online_micro(
+                                            &f.modality,
+                                            &pairs,
+                                            &mut self.perceptual_adapters,
+                                            &mut self.memory,
+                                            &self.device,
+                                            3,
+                                        ) {
+                                            if rep.committed {
+                                                self.online_micro_adapt_updates =
+                                                    self.online_micro_adapt_updates.saturating_add(1);
+                                                self.last_micro_adapt_epoch
+                                                    .insert(f.modality.clone(), self.epoch);
+                                                self.vram_index
+                                                    .sync_modified_rows(&mut self.memory);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // Live perceptual pivot binding (`M34`/`M40`) for unseen languages.
+                            if !out.was_induced && out.similarity >= 0.60 {
+                                if let Some((lang, txt)) = &f.text {
+                                    if lang.as_str() != "en" {
+                                        for tok in tokenize_words(txt) {
+                                            if tok.chars().count() < 2
+                                                || !self.memory.resolve_lexeme(lang, &tok).is_empty()
+                                            {
+                                                continue;
+                                            }
+                                            let piv =
+                                                self.language_learner.observe_perceptual_pivot(
+                                                    &mut self.memory,
+                                                    lang,
+                                                    &tok,
+                                                    out.concept_id,
+                                                    out.similarity,
+                                                );
+                                            if piv.bound {
+                                                actions.push(CognitiveAction::BindLexeme {
+                                                    surface: piv.surface,
+                                                    lang: piv.lang,
+                                                    concept: piv.concept_id,
+                                                    confidence: out.similarity,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             let act_w = if out.was_induced {
                                 1.0
@@ -2172,6 +2479,20 @@ impl CognitiveEngine {
                     .concept(*cid)
                     .is_some_and(|n| n.nameless || n.provisional)
             });
+            // Unsupervised morphology discovery during sleep for any acquired non-EN/PT language (`M34`/`M40`).
+            if self.preferred_lang.as_str() != "en" && self.preferred_lang.as_str() != "pt" {
+                let mut surfaces = Vec::new();
+                for &cid in self.memory.concept_order() {
+                    for (surf, _) in self.memory.lexemes_for_concept(cid, &self.preferred_lang) {
+                        surfaces.push(surf.clone());
+                    }
+                }
+                if surfaces.len() >= 6 {
+                    let _ = self
+                        .language_learner
+                        .discover_productive_suffixes(&self.preferred_lang, &surfaces, 2);
+                }
+            }
             if next_cycle.is_multiple_of(64) {
                 self.last_question_epoch.shrink_to_fit();
                 self.uncertain_encounters.shrink_to_fit();
@@ -2361,7 +2682,9 @@ impl CognitiveEngine {
             );
             let g_prior_t = Tensor::<2>::from_data(
                 TensorData::new(
-                    policy_cues.expected_free_energy().to_vec(),
+                    policy_cues
+                        .expected_free_energy_with_affect(&pre_affect_snap)
+                        .to_vec(),
                     [1, NUM_POLICY_ACTIONS],
                 ),
                 step_device,
@@ -2839,6 +3162,30 @@ impl CognitiveEngine {
             is_sleep: did_sleep,
             dt_secs: dt_secs.max(0.05),
         });
+
+        // Record compact real System-2 demonstration on active non-inner-voice ticks so sleep
+        // can compile/refine System 1 autonomic skills (`M33`/`M40`).
+        if !is_idle && !is_inner_voice_tick {
+            let best_pol_idx = policy_probs
+                .first()
+                .map(|(k, _)| k.index())
+                .unwrap_or(0)
+                .min(4);
+            let mut obs = S1Observation {
+                affect_pain: affect_snap.pain,
+                affect_overload_pain: affect_snap.overload_pain,
+                prediction_surprise,
+                timestamp_ms: now_unix_secs.saturating_mul(1000),
+                ..S1Observation::default()
+            };
+            obs.sensor_channels[0] = workspace_energy.clamp(0.0, 1.0);
+            obs.sensor_channels[1] = surprise_norm.clamp(0.0, 1.0);
+            obs.sensor_channels[2] = top_active_strength.clamp(0.0, 1.0);
+            obs.sensor_channels[3] = top_recall_strength.clamp(0.0, 1.0);
+            obs.sensor_channels[4] = affect_snap.joy.clamp(0.0, 1.0);
+            obs.sensor_channels[5] = affect_snap.boredom.clamp(0.0, 1.0);
+            self.record_s2_demonstration(obs, best_pol_idx, [0.0, 0.0, 0.0]);
+        }
 
         Ok(EpochTelemetry {
             epoch: self.epoch,
@@ -4219,6 +4566,9 @@ mod tests {
             let stats = engine.plasticity_stats();
             assert!(stats.jepa_updates >= 1 && stats.policy_updates >= 1);
 
+            // Reset transient affect & workspace slot state so pre-save and post-reload evaluate identical policy weights.
+            engine.affect = noema_core::AffectModule::default();
+            engine.isolate_context_boundary();
             let check_t = engine
                 .step(SensoryInput::Utterance {
                     lang: en.clone(),
@@ -6386,5 +6736,107 @@ mod tests {
             .map(|&(c, _)| c)
             .expect("chat word induced");
         assert!(!engine.memory().is_quarantined(chat_cid), "chat induction stays trusted");
+    }
+
+    #[test]
+    fn m40_live_nmi_compile_hot_swap_and_pivot_binding() {
+        let device = Device::flex();
+        let cfg = WorkspaceConfig {
+            dim: 32,
+            ..Default::default()
+        };
+        let model = WorkspaceModel::new(&cfg, &device);
+        let mem = noema_memory::seed_english_lexicon(cfg.dim);
+        let mut engine = CognitiveEngine::new(model, mem, cfg.clone(), device);
+
+        // 1. Live NMI handling + S2 demonstration recording -> sleep S2->S1 compile.
+        let nmi = NmiSignal {
+            reason: NmiReason::PainSpike,
+            severity: 0.9,
+            skill_id: SkillId::new("autonomic_guard"),
+            tick: 100,
+            detail: "unit_test_pain_spike".to_string(),
+        };
+        engine.handle_s1_nmi(&nmi);
+        assert_eq!(engine.s1_nmi_handled_count(), 1);
+        assert!(!engine.s2_demos().is_empty());
+        for i in 0..16 {
+            let mut obs = S1Observation::default();
+            obs.sensor_channels[0] = if i % 2 == 0 { 0.85 } else { 0.15 };
+            engine.record_s2_demonstration(obs, if i % 2 == 0 { 0 } else { 1 }, [0.0, 0.0, 0.0]);
+        }
+        let compiled = engine
+            .compile_s1_skill_if_ready(SkillId::new("m40_test_skill"), 12, 0.70)
+            .expect("compile s1 skill");
+        assert!(compiled.is_some(), "expected S2->S1 skill compilation to succeed");
+
+        // 2. Live hot_swap_encoder + AcousticDetailBank re-keying.
+        let beach_cid = engine
+            .memory()
+            .resolve_lexeme(&LanguageTag::en(), "beach")
+            .first()
+            .map(|&(c, _)| c)
+            .expect("beach concept");
+        let beach_emb = engine
+            .memory()
+            .concept_embedding(beach_cid)
+            .expect("beach emb")
+            .to_vec();
+        engine.record_acoustic_detail(AcousticDetailEntry {
+            semantic_key: beach_emb.clone(),
+            concept_id: Some(beach_cid),
+            sample_rate: 16_000,
+            is_stereo: false,
+            azimuth_est: 0.0,
+            fine_log_mel: vec![0.1; 24 * 16],
+            pcm_snippet: vec![0.0; 128],
+            epoch: 1,
+        });
+        let mut anchors = Vec::new();
+        for (i, &cid) in engine.memory().concept_order().iter().take(12).enumerate() {
+            if let Some(emb) = engine.memory().concept_embedding(cid) {
+                let mut src = vec![0.0f32; 16];
+                for j in 0..16 {
+                    src[j] = emb[(j + i) % cfg.dim] + 0.05 * ((i + j) as f32).sin();
+                }
+                anchors.push(AnchorPair {
+                    source_vec: l2_normalize(&src),
+                    target_hub_vec: emb.to_vec(),
+                    concept_id: Some(cid),
+                });
+            }
+        }
+        let (bridge, _migrated) = engine
+            .hot_swap_encoder(ModalityId::audio(), &anchors, 1e-2)
+            .expect("hot swap audio encoder");
+        assert_eq!(bridge.in_dim, 16);
+        assert_eq!(bridge.out_dim, cfg.dim);
+        assert_eq!(engine.acoustic_detail_bank().len(), 1);
+
+        // 3. Live LanguageSelfLearner perceptual pivot binding inside CognitiveEngine::step.
+        let kl = LanguageTag::new("kl");
+        let _ = engine.memory_mut().update_perceptual_embedding(
+            beach_cid,
+            ModalityId::vision(),
+            beach_emb.clone(),
+            true,
+        );
+        engine.sync_vram_modified_rows();
+        let frame = SensoryFrame {
+            modality: ModalityId::vision(),
+            embedding: beach_emb.clone(),
+            raw_features: None,
+            text: Some((kl.clone(), "zorbak".to_string())),
+            salience: 1.0,
+            source_summary: Some("kl_pivot_frame".to_string()),
+        };
+        for _ in 0..3 {
+            let _ = engine.step(SensoryInput::PerceptualFrame(frame.clone())).expect("step");
+        }
+        let kl_hits = engine.memory().resolve_lexeme(&kl, "zorbak");
+        assert!(
+            kl_hits.iter().any(|&(c, _)| c == beach_cid),
+            "expected live LanguageSelfLearner pivot to bind kl:'zorbak' -> beach, got {kl_hits:?}"
+        );
     }
 }

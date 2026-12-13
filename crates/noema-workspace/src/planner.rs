@@ -511,6 +511,39 @@ pub fn plan_motor_horizon(
     arc_sign: f32,
     cfg: &PlannerConfig,
 ) -> HorizonPlan {
+    plan_motor_horizon_with_affect(
+        forward_model,
+        initial_fields,
+        initial_sensor,
+        goal_latent,
+        active_subgoal,
+        progress,
+        stall,
+        prev_action,
+        epist_drive,
+        arc_sign,
+        cfg,
+        None,
+    )
+}
+
+/// Affect-modulated $H$-step beam search (`M40`), scaling hazard risk under `affect.pain` and
+/// penalizing high-effort forward/exploration arcs under `affect.overload_pain`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_motor_horizon_with_affect(
+    forward_model: &SensorimotorForwardModel,
+    initial_fields: &[Vec<f32>; 4],
+    initial_sensor: &[f32],
+    goal_latent: Option<&[f32]>,
+    active_subgoal: Option<SubGoalCandidate>,
+    progress: Option<&HostProgressHeadCache>,
+    stall: &StallStatus,
+    prev_action: Option<MotorPrimitive>,
+    epist_drive: f32,
+    arc_sign: f32,
+    cfg: &PlannerConfig,
+    affect: Option<&noema_core::AffectSnapshot>,
+) -> HorizonPlan {
     let t0 = Instant::now();
     let horizon = cfg.horizon.clamp(1, 5);
     let beam_width = cfg.beam_width.clamp(1, 16);
@@ -605,7 +638,24 @@ pub fn plan_motor_horizon(
                     } else {
                         0.0
                     };
-                let mut risk = 2.6 * p_haz;
+                let pain_mult = affect
+                    .filter(|a| a.pain > 0.20)
+                    .map(|a| 1.0 + 0.50 * a.pain.min(1.5))
+                    .unwrap_or(1.0);
+                let mut risk = 2.6 * p_haz * pain_mult;
+
+                if let Some(aff) = affect {
+                    if aff.pain > 0.20
+                        && matches!(prim, MotorPrimitive::MoveForward | MotorPrimitive::ExploreArc)
+                    {
+                        risk += 0.85 * aff.pain.min(1.5);
+                    }
+                    if aff.overload_pain > 0.25
+                        && matches!(prim, MotorPrimitive::MoveForward | MotorPrimitive::ExploreArc)
+                    {
+                        risk += 0.90 * aff.overload_pain.min(1.5);
+                    }
+                }
 
                 // Visual hazard proximity on the predicted direction.
                 let vis_haz = forward_model
@@ -996,6 +1046,81 @@ mod tests {
         assert!(
             hazard_hits <= 1,
             "expected hazard avoidance in detour arena, got {hazard_hits} hazard hits"
+        );
+    }
+
+    #[test]
+    fn plan_motor_horizon_with_affect_matches_calm_and_penalizes_pain() {
+        let dim = 32;
+        let fm = SensorimotorForwardModel::new(dim);
+        let z = l2_normalize(&vec![0.25f32; dim]);
+        let fields = [z.clone(), z.clone(), z.clone(), z.clone()];
+        let sensor = vec![0.1f32; 10];
+        let stall = StallStatus {
+            stalled: false,
+            reason: None,
+            detour_active: false,
+            detour_turn_sign: 1.0,
+        };
+        let cfg = PlannerConfig::default();
+
+        let base = plan_motor_horizon(
+            &fm,
+            &fields,
+            &sensor,
+            Some(&z),
+            None,
+            None,
+            &stall,
+            None,
+            0.5,
+            1.0,
+            &cfg,
+        );
+        let calm = noema_core::AffectSnapshot::default();
+        let with_calm = plan_motor_horizon_with_affect(
+            &fm,
+            &fields,
+            &sensor,
+            Some(&z),
+            None,
+            None,
+            &stall,
+            None,
+            0.5,
+            1.0,
+            &cfg,
+            Some(&calm),
+        );
+        assert_eq!(base.chosen_primitive, with_calm.chosen_primitive);
+        assert!((base.expected_g - with_calm.expected_g).abs() < 1e-5);
+
+        let painful = noema_core::AffectSnapshot {
+            pain: 1.2,
+            overload_pain: 0.9,
+            ..Default::default()
+        };
+        let with_pain = plan_motor_horizon_with_affect(
+            &fm,
+            &fields,
+            &sensor,
+            Some(&z),
+            None,
+            None,
+            &stall,
+            None,
+            0.5,
+            1.0,
+            &cfg,
+            Some(&painful),
+        );
+        assert!(
+            with_pain.expected_g > base.expected_g
+                || !matches!(
+                    with_pain.chosen_primitive,
+                    MotorPrimitive::MoveForward | MotorPrimitive::ExploreArc
+                ),
+            "expected pain/overload to raise expected_g or divert from MoveForward/ExploreArc"
         );
     }
 }

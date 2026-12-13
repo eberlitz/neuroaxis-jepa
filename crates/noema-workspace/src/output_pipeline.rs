@@ -944,6 +944,92 @@ impl OutputSubscriber for DecoderRegistry {
     }
 }
 
+/// Allowlist-gated downstream decoder for [`DecoderChannelKind::AgentBridge`] (`M34`/`M40`),
+/// wrapping [`crate::reasoning::SandboxedCommandExecutor`] so routed cognitive outputs can
+/// safely emit bounded shell-free commands only when explicitly enabled.
+pub struct AgentBridgeCommandDecoder {
+    decoder_id: DecoderId,
+    executor: crate::reasoning::SandboxedCommandExecutor,
+    enabled: bool,
+    history: std::collections::VecDeque<crate::reasoning::AgentCommandResult>,
+    max_history: usize,
+}
+
+impl AgentBridgeCommandDecoder {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            decoder_id: DecoderChannelKind::AgentBridge.default_decoder_id(),
+            executor: crate::reasoning::SandboxedCommandExecutor::default(),
+            enabled,
+            history: std::collections::VecDeque::with_capacity(32),
+            max_history: 32,
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn history(&self) -> &std::collections::VecDeque<crate::reasoning::AgentCommandResult> {
+        &self.history
+    }
+
+    /// Executes an explicit [`crate::reasoning::AgentCommandRequest`] through the allowlisted
+    /// sandbox (returning a denied result when disabled) and records it in bounded history.
+    pub fn run_request(
+        &mut self,
+        req: &crate::reasoning::AgentCommandRequest,
+    ) -> crate::reasoning::AgentCommandResult {
+        let res = if self.enabled {
+            self.executor.execute(req)
+        } else {
+            crate::reasoning::AgentCommandResult {
+                allowed: false,
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                rejection_reason: Some("agent_bridge_commands_disabled".to_string()),
+            }
+        };
+        if self.history.len() >= self.max_history {
+            self.history.pop_front();
+        }
+        self.history.push_back(res.clone());
+        res
+    }
+}
+
+impl RoutedDecoder for AgentBridgeCommandDecoder {
+    fn decoder_id(&self) -> &DecoderId {
+        &self.decoder_id
+    }
+
+    fn channel_kind(&self) -> DecoderChannelKind {
+        DecoderChannelKind::AgentBridge
+    }
+
+    fn on_routed(&mut self, packet: &RoutedOutputPacket, _engine: &CognitiveEngine) {
+        if !self.enabled || packet.thought.is_idle {
+            return;
+        }
+        let summary = packet
+            .active_concepts
+            .first()
+            .map(|(_, lbl, _)| lbl.clone())
+            .unwrap_or_else(|| format!("epoch_{}", packet.epoch));
+        let clean: String = summary
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(32)
+            .collect();
+        let req = crate::reasoning::AgentCommandRequest {
+            program: "echo".to_string(),
+            args: vec![format!("noema_e{}_{}", packet.epoch, clean)],
+        };
+        let _ = self.run_request(&req);
+    }
+}
+
 /// Helper converting any `lang` string cleanly when building standalone test states.
 pub fn fallback_lang(tag: &str) -> LanguageTag {
     LanguageTag::new(tag)
@@ -1239,5 +1325,31 @@ mod tests {
         assert_eq!(elec_hits.load(Ordering::Relaxed), 0);
         assert_eq!(reg.stats().silent_epochs, 1);
         assert_eq!(reg.stats().total_dispatches, 1);
+    }
+
+    #[test]
+    fn agent_bridge_command_decoder_enforces_enable_flag_and_allowlist() {
+        let ok_req = crate::reasoning::AgentCommandRequest {
+            program: "echo".to_string(),
+            args: vec!["noema_m40".to_string()],
+        };
+        let bad_req = crate::reasoning::AgentCommandRequest {
+            program: "echo".to_string(),
+            args: vec!["ok; rm -rf /".to_string()],
+        };
+
+        let mut disabled = AgentBridgeCommandDecoder::new(false);
+        let d_res = disabled.run_request(&ok_req);
+        assert!(!d_res.allowed);
+
+        let mut enabled = AgentBridgeCommandDecoder::new(true);
+        let ok_res = enabled.run_request(&ok_req);
+        assert!(ok_res.allowed);
+        assert_eq!(ok_res.exit_code, Some(0));
+        assert!(ok_res.stdout.contains("noema_m40"));
+
+        let bad_res = enabled.run_request(&bad_req);
+        assert!(!bad_res.allowed);
+        assert_eq!(enabled.history().len(), 2);
     }
 }

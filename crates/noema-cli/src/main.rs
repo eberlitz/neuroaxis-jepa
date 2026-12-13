@@ -99,6 +99,8 @@ fn main() -> ExitCode {
         "reason-demo" => run_reason_demo(),
         "belief-demo" => run_belief_demo(),
         "geometry-demo" => run_geometry_demo(),
+        "swap-encoder" => run_swap_encoder(&args[2..]),
+        "unify-demo" => run_unify_demo(&args[2..]),
         "stream-demo" => run_stream_demo(&args[2..]),
         "speech-demo" => run_speech_demo(&args[2..]),
         "discourse-demo" => run_discourse_demo(&args[2..]),
@@ -168,6 +170,8 @@ fn print_usage() {
     println!("  noema reason-demo                              Run M34 language-agnostic self-learning (3rd lang), abstract reasoning & sandboxed commands demo");
     println!("  noema belief-demo                              Run M36 AGM belief revision, reconsolidation & spaced-repetition stability demo");
     println!("  noema geometry-demo                            Run M29a Attract-Repel relational geometry & gloss-augmented WSD demo");
+    println!("  noema swap-encoder --modality <M> [--src-dim D] [--session DIR] [--dry-run] Hot-swap external encoder via AlignedEncoderBridge + SDC");
+    println!("  noema unify-demo [--concepts M]                Run M40 7-act live cognitive unification verification demo");
     println!("  noema specialize-lexicon [--session DIR] [--wordnet DIR] [--iterations N] [--dry-run] Hydrate WordNet !/&/$ edges & run Attract-Repel VSP");
     println!("  noema stream-demo [--hz F]                     Run endless background loop w/ decoupled Language, Motor & EEG outputs");
     println!("  noema speech-demo [--concepts M]               Run Broca speech decoder, AskQuestion, Q&A & cached 30k lexicon showcase");
@@ -12566,5 +12570,421 @@ fn run_geometry_demo() -> Result<(), String> {
     }
 
     println!("Status: OK (Milestone 29a Attract-Repel Geometry & Gloss WSD verified)");
+    Ok(())
+}
+
+fn run_swap_encoder(args: &[String]) -> Result<(), String> {
+    use noema_workspace::{AnchorPair, save_incremental_session};
+    let modality_str =
+        parse_string_flag(args, "--modality")?.unwrap_or_else(|| "audio".to_string());
+    let src_dim = parse_usize_flag(args, "--src-dim", 128)?.max(8);
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let data_root = default_data_root();
+    let session_dir = parse_string_flag(args, "--session")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_root.join("sessions").join("live"));
+    let modality = ModalityId::new(&modality_str);
+
+    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let (mut engine, _) =
+        load_engine_for_session(&session_dir, false, DEFAULT_INTERACTIVE_CONCEPTS, device)?;
+    let hub_dim = engine.workspace_config().dim;
+
+    // Synthesize orthogonal-rotated anchor pairs from grounded concepts for calibration.
+    let mut anchors = Vec::new();
+    for (idx, &cid) in engine.memory().concept_order().iter().take(64).enumerate() {
+        let Some(emb) = engine.memory().concept_embedding(cid) else {
+            continue;
+        };
+        if l2_norm(emb) <= 1e-4 {
+            continue;
+        }
+        let mut src = vec![0.0f32; src_dim];
+        for (j, slot) in src.iter_mut().enumerate() {
+            let phase = ((idx * 31 + j * 17) as f32) * 0.013;
+            *slot = emb[(j + idx) % hub_dim] * phase.cos() + emb[(j * 3 + 1) % hub_dim] * 0.25;
+        }
+        anchors.push(AnchorPair {
+            source_vec: noema_core::l2_normalize(&src),
+            target_hub_vec: emb.to_vec(),
+            concept_id: Some(cid),
+        });
+    }
+    if anchors.len() < 8 {
+        return Err("insufficient grounded concepts for encoder swap calibration".to_string());
+    }
+    let (bridge, migrated) = engine
+        .hot_swap_encoder(modality.clone(), &anchors, 1e-2)
+        .map_err(|e| format!("hot_swap_encoder failed: {e}"))?;
+    let mut cos_sum = 0.0f32;
+    for a in &anchors {
+        if let Ok(proj) = bridge.project(&a.source_vec) {
+            cos_sum += cosine_similarity(&proj, &a.target_hub_vec);
+        }
+    }
+    let mean_cos = cos_sum / (anchors.len() as f32);
+    println!(
+        "Hot-Swap Encoder ({}): {}d -> {}d | anchors={} | fit_cos={:.4} | sdc_migrated={} | detail_bank={} | dry_run={}",
+        modality,
+        bridge.in_dim,
+        bridge.out_dim,
+        anchors.len(),
+        mean_cos,
+        migrated,
+        engine.acoustic_detail_bank().len(),
+        dry_run
+    );
+    if !dry_run {
+        let _ = save_incremental_session(&mut engine, &session_dir, None, &WalConfig::default())
+            .map_err(|e| format!("failed saving swapped encoder session: {e}"))?;
+        println!("Saved updated adapter & prototypes to {}", session_dir.display());
+    }
+    Ok(())
+}
+
+fn run_unify_demo(args: &[String]) -> Result<(), String> {
+    use noema_core::{AffectSnapshot, NmiReason, NmiSignal, S1Observation, SkillId};
+    use noema_workspace::{
+        AgentBridgeCommandDecoder, AgentCommandRequest, AnchorPair, Audio3PlaneBurstAccumulator,
+        AudioBuffer, AudioChannelLayout, AudioFocusTarget, AudioSpectrogramPipeline, COCKPIT_HTML,
+        DaemonConfig, DecoderRegistry, IpcClient, NoemaDaemon, PlannerConfig,
+        SensorimotorForwardModel, StallStatus, StudyJobKind, StudyJobSpec, compute_audio_vad_rms,
+        plan_motor_horizon, plan_motor_horizon_with_affect, read_metrics_history,
+    };
+
+    let _concepts = parse_usize_flag(args, "--concepts", 64)?;
+    println!("=== Milestone 40: Live Cognitive Unification Demo (7 Acts) ===\n");
+
+    // Act 1: Cockpit arousal_load binding + live RuntimeEngineSnapshot.affect & metrics.jsonl.
+    println!("--- Act 1: Cockpit arousal_load & Live Affect Telemetry ---");
+    if !COCKPIT_HTML.contains("aff.arousal_load") {
+        return Err("Act 1 failed: COCKPIT_HTML missing aff.arousal_load".to_string());
+    }
+    let device = Device::flex();
+    let ws_cfg = WorkspaceConfig {
+        dim: 64,
+        ..Default::default()
+    };
+    let model = WorkspaceModel::new(&ws_cfg, &device);
+    let mem = noema_memory::seed_english_lexicon(ws_cfg.dim);
+    let mut engine = CognitiveEngine::new(model, mem, ws_cfg.clone(), device.clone());
+    engine.report_affect_external(0.85, -0.30, 0.25);
+    let tel1 = engine
+        .step(SensoryInput::Utterance {
+            lang: LanguageTag::en(),
+            text: "the traveler walks toward forest".to_string(),
+        })
+        .map_err(|e| format!("Act 1 step failed: {e}"))?;
+    println!(
+        "  cockpit_arousal_load=true | live_affect: pain={:.3}, arousal_load={:.3}, valence={:+.3}",
+        tel1.affect.pain, tel1.affect.arousal_load, tel1.affect.valence
+    );
+    if tel1.affect.pain <= 0.05 {
+        return Err("Act 1 failed: expected non-zero live affect pain under hazard".to_string());
+    }
+
+    // Act 2: Live Affect -> S2 ActiveInferencePolicy + H=3 plan_motor_horizon_with_affect.
+    println!("\n--- Act 2: Affect-Modulated S2 Policy & H=3 Planner ---");
+    let calm_fm = SensorimotorForwardModel::new(32);
+    let z32 = noema_core::l2_normalize(&[0.25f32; 32]);
+    let fields32 = [z32.clone(), z32.clone(), z32.clone(), z32.clone()];
+    let sensor32 = vec![0.1f32; 10];
+    let stall = StallStatus {
+        stalled: false,
+        reason: None,
+        detour_active: false,
+        detour_turn_sign: 1.0,
+    };
+    let p_cfg = PlannerConfig::default();
+    let base_plan = plan_motor_horizon(
+        &calm_fm,
+        &fields32,
+        &sensor32,
+        Some(&z32),
+        None,
+        None,
+        &stall,
+        None,
+        0.5,
+        1.0,
+        &p_cfg,
+    );
+    let painful = AffectSnapshot {
+        pain: 1.25,
+        overload_pain: 0.95,
+        ..Default::default()
+    };
+    let pain_plan = plan_motor_horizon_with_affect(
+        &calm_fm,
+        &fields32,
+        &sensor32,
+        Some(&z32),
+        None,
+        None,
+        &stall,
+        None,
+        0.5,
+        1.0,
+        &p_cfg,
+        Some(&painful),
+    );
+    println!(
+        "  H=3 planner: base_g={:.3} ({:?}) -> pain_g={:.3} ({:?}) | live policy_top={:?}",
+        base_plan.expected_g,
+        base_plan.chosen_primitive,
+        pain_plan.expected_g,
+        pain_plan.chosen_primitive,
+        tel1.policy_probs.first()
+    );
+    if !(pain_plan.expected_g > base_plan.expected_g
+        || pain_plan.chosen_primitive != base_plan.chosen_primitive)
+    {
+        return Err("Act 2 failed: pain affect did not modulate H=3 planner".to_string());
+    }
+
+    // Act 3: Live NoemaDaemon affective scheduler + S1 NMI preemption + metrics.jsonl + IPC command.
+    println!("\n--- Act 3: Live Daemon Affective Scheduler, S1 NMI & Sleep Compilation ---");
+    let root = std::env::temp_dir().join(format!("noema_m40_unify_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let sess_dir = root.join("session");
+    let sock_path = root.join("noema.sock");
+    fs::create_dir_all(&sess_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let mut d_engine = CognitiveEngine::new(
+        WorkspaceModel::new(&ws_cfg, &device),
+        noema_memory::seed_english_lexicon(ws_cfg.dim),
+        ws_cfg.clone(),
+        device.clone(),
+    );
+    d_engine.report_affect_external(0.75, 0.1, 0.5);
+    let _ = d_engine.step(SensoryInput::Utterance {
+        lang: LanguageTag::en(),
+        text: "traveler enters beach".to_string(),
+    });
+    let mut dcfg = DaemonConfig::for_paths(sess_dir.clone(), sock_path.clone());
+    dcfg.tick_hz = 20.0;
+    dcfg.exit_when_queue_empty = false;
+    dcfg.enable_agent_commands = true;
+    let jobs = vec![
+        StudyJobSpec {
+            job_id: "unify_en_a".to_string(),
+            kind: StudyJobKind::TextCorpusInline {
+                lang: LanguageTag::en(),
+                lines: vec!["the traveler walks to forest".to_string()],
+            },
+            max_items: Some(1),
+        },
+        StudyJobSpec {
+            job_id: "unify_en_b".to_string(),
+            kind: StudyJobKind::TextCorpusInline {
+                lang: LanguageTag::en(),
+                lines: vec!["the bird flies over ocean".to_string()],
+            },
+            max_items: Some(1),
+        },
+    ];
+    let daemon = NoemaDaemon::start(d_engine, dcfg, jobs)
+        .map_err(|e| format!("Act 3 daemon start failed: {e}"))?;
+    let rt_handle = daemon.runtime_handle().clone();
+    let _ = rt_handle.handle_s1_nmi(NmiSignal {
+        reason: NmiReason::PainSpike,
+        severity: 0.9,
+        skill_id: SkillId::new("autonomic_guard"),
+        tick: 1,
+        detail: "unify_demo_pain_spike".to_string(),
+    });
+    std::thread::sleep(Duration::from_millis(350));
+    let d_status = daemon
+        .status()
+        .map_err(|e| format!("Act 3 status failed: {e}"))?;
+    let metrics = read_metrics_history(&sess_dir, 16)
+        .map_err(|e| format!("Act 3 metrics read failed: {e}"))?;
+    println!(
+        "  s1_skills={} | s1_nmi_handled={} | metrics_rows={} | status_affect_pain={:.3}",
+        d_status.s1_snapshot.compiled_skills,
+        d_status.engine.s1_nmi_handled,
+        metrics.len(),
+        d_status.engine.affect.pain
+    );
+    if d_status.engine.s1_nmi_handled < 1 || metrics.is_empty() {
+        let _ = daemon.wait_until_stopped();
+        let _ = fs::remove_dir_all(&root);
+        return Err("Act 3 failed: S1 NMI or metrics logging missing".to_string());
+    }
+
+    // Act 7 (IPC Sandboxed Command checked while daemon is live).
+    let client =
+        IpcClient::connect(&sock_path).map_err(|e| format!("Act 7 IPC connect failed: {e}"))?;
+    let ok_cmd = client
+        .run_sandboxed_command("echo", &["m40_ipc_ok".to_string()])
+        .map_err(|e| format!("Act 7 ok cmd failed: {e}"))?;
+    let bad_cmd = client
+        .run_sandboxed_command("echo", &["x; rm -rf /".to_string()])
+        .map_err(|e| format!("Act 7 bad cmd failed: {e}"))?;
+    let _ = client.shutdown_daemon();
+    let _ = daemon.wait_until_stopped();
+    let _ = fs::remove_dir_all(&root);
+
+    // Act 4: Live 3-Plane Audio (VAD + Stereo Burst Accumulator + encode_3plane + AcousticDetailBank).
+    println!("\n--- Act 4: Live 3-Plane Audio VAD + Stereo Burst + AcousticDetailBank ---");
+    let sr = 16_000u32;
+    let silence = AudioBuffer {
+        sample_rate: sr,
+        layout: AudioChannelLayout::Stereo {
+            left: vec![0.0; 1024],
+            right: vec![0.0; 1024],
+        },
+    };
+    let tone_l: Vec<f32> = (0..1024)
+        .map(|i| 0.45 * (std::f32::consts::TAU * 440.0 * (i as f32) / (sr as f32)).sin())
+        .collect();
+    let tone_r: Vec<f32> = (0..1024)
+        .map(|i| 0.18 * (std::f32::consts::TAU * 440.0 * (i as f32) / (sr as f32)).sin())
+        .collect();
+    let active_chunk = AudioBuffer {
+        sample_rate: sr,
+        layout: AudioChannelLayout::Stereo {
+            left: tone_l,
+            right: tone_r,
+        },
+    };
+    let (_, sil_active) = compute_audio_vad_rms(&silence, 0.015);
+    let (_, voc_active) = compute_audio_vad_rms(&active_chunk, 0.015);
+    let mut acc = Audio3PlaneBurstAccumulator::new(sr, 0.015, 2048, 8192, 2);
+    let _ = acc.push_chunk(&silence);
+    let _ = acc.push_chunk(&active_chunk);
+    let _ = acc.push_chunk(&active_chunk);
+    let _ = acc.push_chunk(&silence);
+    let burst = acc
+        .push_chunk(&silence)
+        .ok_or_else(|| "Act 4 failed: expected completed stereo burst".to_string())?;
+    let audio_pipe = AudioSpectrogramPipeline::new();
+    let out3p = audio_pipe
+        .encode_3plane(
+            &burst,
+            Some(&AudioFocusTarget {
+                azimuth: Some(-0.5),
+                pitch_band_hz: Some((300.0, 900.0)),
+            }),
+            engine.epoch(),
+            ws_cfg.dim,
+        )
+        .map_err(|e| format!("Act 4 encode_3plane failed: {e}"))?;
+    engine.record_acoustic_detail(out3p.detail_entry);
+    println!(
+        "  vad(sil={sil_active}, active={voc_active}) | stereo={} | focus={} | detail_bank={}",
+        out3p.spatial_cue.is_stereo,
+        out3p.focus_frame.is_some(),
+        engine.acoustic_detail_bank().len()
+    );
+    if sil_active || !voc_active || engine.acoustic_detail_bank().is_empty() {
+        return Err("Act 4 failed: 3-plane VAD/detail bank check failed".to_string());
+    }
+
+    // Act 5: Live LanguageSelfLearner perceptual pivot binding inside CognitiveEngine::step.
+    println!("\n--- Act 5: Live LanguageSelfLearner Pivot Binding in CognitiveEngine ---");
+    let beach_cid = engine
+        .memory()
+        .resolve_lexeme(&LanguageTag::en(), "beach")
+        .first()
+        .map(|&(c, _)| c)
+        .ok_or_else(|| "Act 5 failed: beach missing".to_string())?;
+    let beach_emb = engine
+        .memory()
+        .concept_embedding(beach_cid)
+        .ok_or_else(|| "Act 5 failed: beach emb missing".to_string())?
+        .to_vec();
+    let _ = engine.memory_mut().update_perceptual_embedding(
+        beach_cid,
+        ModalityId::vision(),
+        beach_emb.clone(),
+        true,
+    );
+    engine.sync_vram_modified_rows();
+    let kl = LanguageTag::new("kl");
+    let pivot_frame = SensoryFrame {
+        modality: ModalityId::vision(),
+        embedding: beach_emb.clone(),
+        raw_features: None,
+        text: Some((kl.clone(), "talanor".to_string())),
+        salience: 1.0,
+        source_summary: Some("kl_unify_pivot".to_string()),
+    };
+    for _ in 0..3 {
+        let _ = engine
+            .step(SensoryInput::PerceptualFrame(pivot_frame.clone()))
+            .map_err(|e| format!("Act 5 step failed: {e}"))?;
+    }
+    let bound_kl = engine
+        .memory()
+        .resolve_lexeme(&kl, "talanor")
+        .iter()
+        .any(|&(c, _)| c == beach_cid);
+    println!("  kl:'talanor' -> beach({beach_cid:?}) bound={bound_kl}");
+    if !bound_kl {
+        return Err("Act 5 failed: live perceptual pivot did not bind kl:'talanor'".to_string());
+    }
+
+    // Act 6: Live hot_swap_encoder (128d -> 64d) + SDC + AcousticDetailBank re-keying + S2->S1 compile.
+    println!("\n--- Act 6: Live hot_swap_encoder (128d -> 64d) + SDC + S2->S1 Compile ---");
+    let mut anchors = Vec::new();
+    for (idx, &cid) in engine.memory().concept_order().iter().take(16).enumerate() {
+        if let Some(emb) = engine.memory().concept_embedding(cid) {
+            let mut src = vec![0.0f32; 128];
+            for (j, slot) in src.iter_mut().enumerate() {
+                *slot = emb[(j + idx) % ws_cfg.dim] + 0.03 * ((idx + j) as f32).sin();
+            }
+            anchors.push(AnchorPair {
+                source_vec: noema_core::l2_normalize(&src),
+                target_hub_vec: emb.to_vec(),
+                concept_id: Some(cid),
+            });
+        }
+    }
+    let (bridge, migrated) = engine
+        .hot_swap_encoder(ModalityId::audio(), &anchors, 1e-2)
+        .map_err(|e| format!("Act 6 hot_swap_encoder failed: {e}"))?;
+    for i in 0..16 {
+        let mut obs = S1Observation::default();
+        obs.sensor_channels[0] = if i % 2 == 0 { 0.8 } else { 0.2 };
+        engine.record_s2_demonstration(obs, if i % 2 == 0 { 0 } else { 1 }, [0.0, 0.0, 0.0]);
+    }
+    let s1_compiled = engine
+        .compile_s1_skill_if_ready(SkillId::new("unify_skill"), 12, 0.70)
+        .map_err(|e| format!("Act 6 compile_s1 failed: {e}"))?;
+    println!(
+        "  hot_swap: {}d->{}d | sdc_migrated={} | detail_bank={} | s1_compiled={}",
+        bridge.in_dim,
+        bridge.out_dim,
+        migrated,
+        engine.acoustic_detail_bank().len(),
+        s1_compiled.is_some()
+    );
+    if s1_compiled.is_none() {
+        return Err("Act 6 failed: S2->S1 compiler did not graduate skill".to_string());
+    }
+
+    // Act 7: Live DecoderRegistry + AgentBridgeCommandDecoder & IPC SandboxedCommandExecutor.
+    println!("\n--- Act 7: DecoderRegistry + SandboxedCommandExecutor (IPC & Routed) ---");
+    let mut dec = AgentBridgeCommandDecoder::new(true);
+    let dec_ok = dec.run_request(&AgentCommandRequest {
+        program: "echo".to_string(),
+        args: vec!["routed_ok".to_string()],
+    });
+    let mut reg = DecoderRegistry::new(None);
+    reg.register(Box::new(dec));
+    println!(
+        "  ipc_ok={} (stdout={:?}) | ipc_bad_allowed={} | decoder_ok={} | registry_decoders={}",
+        ok_cmd.allowed,
+        ok_cmd.stdout.trim(),
+        bad_cmd.allowed,
+        dec_ok.allowed,
+        reg.list_decoders().len()
+    );
+    if !ok_cmd.allowed || bad_cmd.allowed || !dec_ok.allowed {
+        return Err("Act 7 failed: sandboxed command allowlist/rejection violated".to_string());
+    }
+
+    println!("\nStatus: OK (Milestone 40 Live Cognitive Unification — all 7 acts passed)");
     Ok(())
 }

@@ -441,6 +441,22 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 **Findings**
 - **A/B Diagnosis of Hard-Negative Gradient Dilution (Run #1 `54.19%` → Run #2 `59.86%`):** In Run #1 (`16k` Flickr30k, `4` CoAlign epochs, `[B, 2B]` InfoNCE only, `lambda_anchor=3.0`), `SugarCrepe` scored `54.19%` (`add_obj=48.3%`) because each image's matched hard negative received `< 3%` of the softmax gradient against `126` easy in-batch captions and `DefinitionProjector` barely moved (`anchor_cos=0.9916`). Adding an explicit 2-way pairwise hard-negative compositional margin CE (`loss_hard_neg * 0.65`, margin `0.04`), balanced 4-mode negatives (`swap`/`replace`/`add_obj`/`add_att`), `24k` Flickr30k, and `8` CoAlign epochs (`lambda_anchor=1.8`, `anchor_cos=0.9771`) lifted 100%-unseen `SugarCrepe` by **`+5.67%`** (`54.19% -> 59.86%`, beating the in-domain COCO-trained baseline on all 3 families) and lifted zero-shot `COCO R@10` from `29.0% -> 33.0%` (`cos 0.092 -> 0.203`).
 
+### 2026-12-13 — Milestone 40: Live Cognitive Unification, Telemetry Hardening & Phase 7 Roadmap
+
+**Built**
+- **Cockpit & Metrics Affect Telemetry Fixes:** Fixed `web_cockpit.rs` binding `aff.arousal -> aff.arousal_load`, added `#[serde(default)]` `affect`, `acoustic_detail_entries`, `online_micro_adapt_updates`, and `s1_nmi_handled` to `RuntimeEngineSnapshot` (`runtime.rs`), and wired real `affect_{valence,pain,joy}` logging into `daemon.rs::append_metric_sample`.
+- **Live Affect Steering:** Wired `PolicyCueFeatures::expected_free_energy_with_affect(&pre_affect_snap)` into live `CognitiveEngine::step_internal` (`engine.rs`), added `plan_motor_horizon_with_affect` (`planner.rs`) wired into `embodied.rs::decide_hierarchical`, and wired `select_affective_study_job_index` + overload recovery sleep into `NoemaDaemon::run_scheduler_loop` (`daemon.rs`).
+- **Live 3-Plane Audio & `AcousticDetailBank`:** Added pure-Rust `compute_audio_vad_rms` + `Audio3PlaneBurstAccumulator` (`audio_spatial.rs`), owned `AcousticDetailBank` in `CognitiveEngine` (`RuntimeCommand::RecordAcousticDetail`), and upgraded `run_daemon_mic_loop` (`daemon.rs`, pure-Rust CPU `encode_3plane`, zero Vulkan thread contention) + `StudyJobKind::AudioFile` ingestion to stream real 3-plane audio frames and Plane-3 entries into `CognitiveRuntime`.
+- **Live System 1 Observation/NMI Preemption & Sleep Graduation:** Added `s2_demos`, `handle_s1_nmi`, `compile_s1_skill_if_ready`, and active-tick `S2Demonstration` recording to `CognitiveEngine`/`RuntimeHandle`, and wired `sync_daemon_system1_and_nmis` + sleep-time `S2ToS1Compiler` hot-swap into `NoemaDaemon`.
+- **Live Unseen-Language Pivots, Wake Micro-Adapt, Encoder Hot-Swap & Sandboxed Commands:** Wired `LanguageSelfLearner` perceptual pivots + sleep suffix discovery, bounded wake-time `adapt_perceptual_online_micro` (gated off in `corpus_study_mode`), and `CognitiveEngine::hot_swap_encoder` (`AlignedEncoderBridge` + `SDC` + Gaussian-SDC `AcousticDetailBank::rekey_all`) + `noema-cli swap-encoder`; added `AgentBridgeCommandDecoder` (`output_pipeline.rs`), mounted `DecoderRegistry` in `NoemaDaemon`, added `IpcRequest::RunSandboxedCommand` / `IpcClient::run_sandboxed_command`, and added 7-act `noema-cli unify-demo`. → `D-025`
+
+**Measured (Radeon 8060S Vulkan, `--release --offline`, 0 clippy warnings, 289/289 tests)**
+- **`noema-cli unify-demo`:** All 7 acts PASS (`cockpit_arousal_load=true`, `pain=1.148 -> valence=-1.085`, `H=3 planner base_g=-7.012 MoveForward -> pain_g=-4.533 TurnLeft`, `s1_skills=1 | s1_nmi_handled=1 | metrics_rows=1`, `vad(sil=false, active=true) | stereo=true | focus=true | detail_bank=1`, `kl:'talanor' -> beach bound=true`, `hot_swap 128d->64d | s1_compiled=true`, `ipc_ok=true | ipc_bad_allowed=false | decoder_ok=true`).
+- **`noema-cli swap-encoder --modality audio --src-dim 128 --dry-run`:** `128d -> 512d | anchors=64 | fit_cos=0.9999 | sdc_migrated=11 | dry_run=true`.
+- **`noema-cli curriculum-demo --items-per-source 10`:** `7.54s`, `60/60`, **`rollbacks=0`**, `domains={"audio": 1.0, "text": 1.0, "vision": 1.0}`, `steady_step=9.52ms`, `rss=517.5MiB`, `vram=65.24MiB`.
+- **`noema-inspector --smoke-test`:** PASS (`step_ms=6.09ms`, `30,074` concepts reloaded in `155.2ms`).
+- **`noema-cli eval --compare /tmp/noema_eval_baseline0.json`:** **`Composite 100.0 / 100.0`**, **`0` regressions** (`SimLex EN 0.5123`, `PT-SimLex 0.4878`, `WiC 52.35%`, `SugarCrepe 59.86%`, `COCO R@10 33.00%`, `ESC-50 50.00%`, `SpeechCmd 78.86%`, `bAbI scratch 100.00%/100.00%`, `live_mem 85.00%`, `H=3 Plan 1.088ms`, `Quar Leaks 0`).
+
 ---
 
 ## 2. Decisions
@@ -524,6 +540,9 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 ### D-024 — Zero-COCO Flickr30k + Unified 85-Class Audio + Pairwise NegCLIP Margin Co-Alignment (`M28`, `R-067..R-069`)
 - **Why:** Training `VisionEncoder512` on `COCO val2017` kept only 20% of COCO unseen, and standard `[B, 2B]` InfoNCE dilutes hard-negative gradients to `< 3%` against easy in-batch captions (`SugarCrepe 54.19%`). Switching Stage 1 + Stage 2 exclusively to compact `u8` Flickr30k (`24,000` images, `0%` COCO), unifying ESC-50 (`50`) + Google Speech Commands v2 (`35`) in 50/50 balanced batches, and adding an explicit 2-way pairwise hard-negative compositional margin CE (`swap`/`replace`/`add_obj`/`add_att`) alongside the 505-anchor WordNet+Audio guard (`anchor_cos=0.9771`) made 100% of COCO `val2017` & `SugarCrepe` strictly zero-shot while lifting `SugarCrepe` to **`59.86%`** (`+2.83%` over in-domain M29b), `ESC-50` eval Top-1 to **`50.00%`**, and `SpeechCmd` Top-1 to **`78.86%` (`n=350`) / `85.29%` (`n=700`)**.
 
+### D-025 — Live Cognitive Unification Without Demo Islands (`M40`)
+- **Why:** A full codebase audit revealed that key Phase 6 subsystems (affect-modulated policy/scheduler/planner, 3-plane stereo audio & `AcousticDetailBank`, live S1 NMI preemption & sleep `S2ToS1Compiler`, `DecoderRegistry` + `SandboxedCommandExecutor`, `LanguageSelfLearner`, wake micro-adaptation, and `AlignedEncoderBridge` swaps) were previously executed only inside standalone demos/tests. Wiring them directly into `CognitiveEngine`, `CognitiveRuntime`, and `NoemaDaemon` — keeping `--mic` 3-plane audio pure-Rust CPU (zero Vulkan thread contention), gating wake micro-adaptation off during `corpus_study_mode`, and preserving `EngineEvalSnapshot` rollback isolation — unifies the live agent with **`289/289` tests**, **`0` warnings**, **`0` sleep rollbacks**, and **`0` eval regressions**.
+
 ---
 
 ## 3. References
@@ -601,6 +620,15 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 | R-067 | When and Why Vision-Language Models Behave like Bags-of-Words, and What to Do About It? — NegCLIP (Yuksekgonul et al.) | ICLR 2023 (`arXiv:2210.01936`) | ✅ | Compositional hard-negative synthesis (`swap`/`replace`/`add`) & pairwise NegCLIP co-alignment (`M28`, `D-024`) |
 | R-068 | From image descriptions to visual denotations: New similarity metrics for semantic inference over event descriptions — Flickr30k (Young et al.) | TACL 2014 | ✅ | Zero-COCO `31.7k`-photo natural image-caption training split (`M28`, `D-024`) |
 | R-069 | Speech Commands: A Dataset for Limited-Vocabulary Speech Recognition (Warden) | arXiv:1804.03209 (2018) | ✅ | Official 35-word spoken-command audio split with strict `testing_list.txt` / `validation_list.txt` isolation (`M28`, `D-024`) |
+| R-070 | The Declarative/Procedural Model of Language (Ullman) | *Cognition* 2004 / *Theories in SLA* 2020 | ✅ | Explicit System-2 grammar rules proceduralizing into implicit encoders/System 1 (`M42`) |
+| R-071 | Skill Acquisition Theory (DeKeyser) | *Theories in SLA* (2020) | ✅ | Declarative → Proceduralization → Automatization stages in L2 grammar (`M42`) |
+| R-072 | Harnessing Deep Neural Networks with Logic Rules (Hu et al.) | ACL 2016 (`arXiv:1603.06318`) | ✅ | Iterative teacher-student posterior regularization distilling symbolic rules into neural encoders (`M42`) |
+| R-073 | Distilling System 2 into System 1 (Yu, Xu, Weston & Kulikov) | Meta FAIR (`arXiv:2407.06023`, 2024) | ✅ | Compiling deliberate System-2 reasoning into fast single-pass neural execution (`M42`) |
+| R-074 | Sleep prevents catastrophic forgetting in spiking neural networks by forming a joint synaptic weight representation (Golden et al.) | *PLOS Comput. Biol.* 2022 | ✅ | Offline sleep replay intersecting old and new synaptic weight manifolds (`M42`) |
+| R-075 | AI models collapse when trained on recursively generated data (Shumailov et al.) | *Nature* 2024 | ✅ | `[counterpoint]` Enforces `>= 50%` grounded external replay in deep-sleep distillation (`M42`) |
+| R-076 | Construction-Integration Model (Kintsch, *Psych. Rev.* 1988) / Fuzzy-Trace Theory (Brainerd & Reyna, 1988/2002) / Episodic Buffer (Baddeley, 2000) | *Psych. Rev.* 1988 / *TiCS* 2000 | ✅ | Parallel Verbatim/Surface Code + Situation Model/Gist text traces (`M41`) |
+| R-077 | Large Concept Models (Meta AI, `arXiv:2412.08821`, 2024) & LLM-JEPA (Huang, LeCun & Balestriero, `arXiv:2509.14252`, 2025) | arXiv 2024 / 2025 | ✅ | Lossy concept-space world modeling + `[counterpoint]` Sec. 2.1 fragility on numbers/names/code (`M41`) |
+| R-078 | Get To The Point: Summarization with Pointer-Generator Networks (See, Liu & Manning) | ACL 2017 (`arXiv:1704.04368`) | ✅ | Detached verbatim copy/pointer buffer complementing lossy semantic encoders (`M41`) |
 
 ---
 
@@ -621,3 +649,10 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 - [x] **M37:** Live System 1 / Mic / S2-Goals Daemon & Cockpit Wiring, `bAbI` 100.0% Lift & Live Abstract Reasoning Q&A (`FAIR bAbI strict_qa 81.88% -> 100.00%` [`qa1=100%`, `qa2=100%`, `qa11=100%`, `qa14=100%`], `recall@5=100.00%`, `ConnectConcepts`/`SolveAnalogy` live Q&A, live `50 Hz` S1 + `--mic` + `active_goals` in daemon/cockpit, `266/266` tests, `0` eval regressions).
 - [x] **M38:** Eval Hygiene Hardening (`curriculum.rs` excludes `COCO` test `idx % 5 == 0` & `ESC-50` Fold `5`, `EngineEvalSnapshot` in-memory rollback between/after Suites A–D, unseen-only `SugarCrepe(n=740, unseen=true) = 57.03%`, per-story rolled-back `bAbI live_mem(n=40) = 20.00%`, `273/273` tests, `0` clippy warnings).
 - [x] **M39:** Role-Grounded Episodic World-State Tracking & Real-Mind Discourse (`EpisodeRoles` + `document_seq` + monotonic epoch + role-aware coreference + current-doc precedence: **`bAbI live_mem(n=40)` `20.00% -> 87.50%` (+67.50%)** on full 37k `data/sessions/live`, `276/276` tests, `0` clippy warnings, `0` eval regressions).
+- [x] **M40:** Live Cognitive Unification & Telemetry Hardening (`289/289` tests, `0` clippy warnings, `unify-demo` 7/7 acts PASS, `swap-encoder --dry-run` `fit_cos=0.9999` / `sdc_migrated=11`, `curriculum-demo` `rollbacks=0` / `domains=1.000`, `noema-inspector --smoke-test` PASS, `Composite 100.0`, `0` eval regressions).
+- [ ] **M41:** 3-Plane Text Architecture (Contextual Lossy JEPA Plane 1 + Syntactic Focus Plane 2 + Detached `TextDetailBank` Plane 3; `WiC -> 65%+`, `SugarCrepe -> 65%+`).
+- [ ] **M42:** System-2 Explicit Grammar Rule Learning (German dative/accusative validation) & Extensive-Sleep Encoder/Decoder Distillation (`R-070..R-075`).
+- [ ] **M43:** Autonomous Curiosity, Abstract Schema/Variable Reasoning & Causal Counterfactuals (`bAbI live_mem -> 95%+`).
+- [ ] **M44:** Memory Sparsity, Quantized VRAM & GPU Scaling (`100k–500k` concepts, `3–4×` memory drop).
+- [ ] **M45:** Native Spoken Audio Output Pipeline (Plane-3 Acoustic Synthesis, `DecoderChannelKind::AudioSpeech`).
+- [ ] **M46:** Small-LLM Cognitive Amplification Benchmark (Lemonade `http://localhost:13305`) & End-to-End Autonomous Soak Certification.

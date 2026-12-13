@@ -1546,7 +1546,7 @@ function renderEvent(ev) {
     barRow('Joy (LP)', aff.joy || 0, 1.5, 'joy') +
     barRow('Pain (Total)', aff.pain || 0, 2.0, 'pain') +
     barRow('Overload Pain', aff.overload_pain || 0, 2.0, 'warn') +
-    barRow('Arousal', aff.arousal || 0, 2.5, 'violet') +
+    barRow('Arousal', aff.arousal_load || 0, 2.5, 'violet') +
     barRow('Boredom', aff.boredom || 0, 1.0, '') +
     barRow('Empowerment', aff.empowerment || 0, 1.0, 'joy');
   valHistory.push(aff.valence || 0);
@@ -1995,6 +1995,10 @@ mod tests {
         }
         assert!(saw_sse_thought, "expected live SSE thought event from daemon IPC");
 
+        assert!(
+            COCKPIT_HTML.contains("aff.arousal_load"),
+            "cockpit HTML must bind AffectSnapshot::arousal_load"
+        );
         if let Ok(c) = IpcClient::connect(&sock_path) {
             let _ = c.shutdown_daemon();
         }

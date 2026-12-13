@@ -24,7 +24,7 @@ use crate::perceptual::{
 };
 use crate::perceptual_adapter::HostAdapterCache;
 use crate::planner::{
-    HorizonPlan, PlannerConfig, StallBreaker, plan_motor_horizon, propose_graph_subgoals,
+    HorizonPlan, PlannerConfig, StallBreaker, propose_graph_subgoals,
 };
 use noema_memory::AssociativeMemory;
 
@@ -1865,7 +1865,7 @@ impl ActiveInferenceMotorController {
             self.arc_sign = stall_status.detour_turn_sign;
         }
         let epist_drive = 0.65 + 0.55 * (p_store + p_focus);
-        let plan = plan_motor_horizon(
+        let plan = crate::planner::plan_motor_horizon_with_affect(
             &self.forward_model,
             &fields,
             sensor_channels,
@@ -1877,6 +1877,7 @@ impl ActiveInferenceMotorController {
             epist_drive,
             self.arc_sign,
             planner_cfg,
+            Some(&thought.telemetry.affect),
         );
 
         let chosen_primitive = plan.chosen_primitive;

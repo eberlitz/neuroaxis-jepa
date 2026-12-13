@@ -44,9 +44,10 @@ pub mod world_model;
 
 pub use audio_spatial::{
     ACOUSTIC_DETAIL_MAX_PCM, ACOUSTIC_DETAIL_MEL_BANDS, ACOUSTIC_DETAIL_TIME_FRAMES,
-    AcousticDetailBank, AcousticDetailEntry, Audio3PlaneOutput, AudioFocusTarget, AudioSpatialCue,
-    DEFAULT_ACOUSTIC_DETAIL_CAPACITY, PERCEPTUAL_AUDIO_SPATIAL_FEAT_DIM, PipewireMicSource,
-    absent_spatial_embedding, extract_audio_focus_frame, extract_fine_log_mel_24x16,
+    AcousticDetailBank, AcousticDetailEntry, Audio3PlaneBurstAccumulator, Audio3PlaneOutput,
+    AudioFocusTarget, AudioSpatialCue, DEFAULT_ACOUSTIC_DETAIL_CAPACITY,
+    PERCEPTUAL_AUDIO_SPATIAL_FEAT_DIM, PipewireMicSource, absent_spatial_embedding,
+    compute_audio_vad_rms, extract_audio_focus_frame, extract_fine_log_mel_24x16,
     extract_spatial_audio_cue, pcm_bytes_to_audio_buffer,
 };
 pub use curriculum_pt::{
@@ -117,10 +118,10 @@ pub use neurogenesis::{
     NeurogenesisConfig,
 };
 pub use output_pipeline::{
-    ChannelOutputSubscriber, DecoderRegistrationInfo, DecoderRegistry, DecoderRegistryStats,
-    EegInspectorOutputPipeline, EegOutputSubscriber, LanguageOutputConfig, LanguageOutputPipeline,
-    MotorActuatorOutputPipeline, MotorOutputConfig, OutputPipeline, OutputSubscriber,
-    RoutedDecoder, build_eeg_packet,
+    AgentBridgeCommandDecoder, ChannelOutputSubscriber, DecoderRegistrationInfo, DecoderRegistry,
+    DecoderRegistryStats, EegInspectorOutputPipeline, EegOutputSubscriber, LanguageOutputConfig,
+    LanguageOutputPipeline, MotorActuatorOutputPipeline, MotorOutputConfig, OutputPipeline,
+    OutputSubscriber, RoutedDecoder, build_eeg_packet,
 };
 pub use output_router::{
     HostOutputRouterCache, OutputRouterConfig, OutputRouterModule, RouterCounterfactualReport,
@@ -143,7 +144,7 @@ pub use perceptual_adapter::{
 };
 pub use planner::{
     HorizonPlan, PlannerConfig, StallBreaker, StallStatus, SubGoalCandidate, SubGoalSource,
-    plan_motor_horizon, propose_graph_subgoals,
+    plan_motor_horizon, plan_motor_horizon_with_affect, propose_graph_subgoals,
 };
 pub use plasticity::{
     NeuralPlasticityStats, OnlineMicroAdaptReport, SleepPlasticityConfig, SleepPlasticityEngine,
