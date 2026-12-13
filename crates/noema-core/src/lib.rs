@@ -154,6 +154,16 @@ impl ModalityId {
         Self("inner_voice".to_string())
     }
 
+    /// Spatial binaural audio cue modality (`ILD`, `IPD`, `ITD`, azimuth — `M31`).
+    pub fn audio_spatial() -> Self {
+        Self("audio_spatial".to_string())
+    }
+
+    /// On-demand auditory focus ("auditory fovea") beamformed/fine-hop modality (`M31`).
+    pub fn audio_focus() -> Self {
+        Self("audio_focus".to_string())
+    }
+
     /// Returns the modality tag string slice.
     pub fn as_str(&self) -> &str {
         &self.0

@@ -1,11 +1,13 @@
 //! Burn-powered Global Workspace loop, JEPA latent world-model predictor,
 //! competitive RIM specialists, and VRAM associative index.
 
+pub mod audio_spatial;
 pub mod curriculum_pt;
 pub mod daemon;
 pub mod decoders;
 pub mod discourse;
 pub mod embodied;
+pub mod encoder_alignment;
 pub mod engine;
 pub mod eval;
 pub mod frame_learner;
@@ -36,6 +38,13 @@ pub mod speech_decoder;
 pub mod vram_memory;
 pub mod world_model;
 
+pub use audio_spatial::{
+    ACOUSTIC_DETAIL_MAX_PCM, ACOUSTIC_DETAIL_MEL_BANDS, ACOUSTIC_DETAIL_TIME_FRAMES,
+    AcousticDetailBank, AcousticDetailEntry, Audio3PlaneOutput, AudioFocusTarget, AudioSpatialCue,
+    DEFAULT_ACOUSTIC_DETAIL_CAPACITY, PERCEPTUAL_AUDIO_SPATIAL_FEAT_DIM, PipewireMicSource,
+    absent_spatial_embedding, extract_audio_focus_frame, extract_fine_log_mel_24x16,
+    extract_spatial_audio_cue, pcm_bytes_to_audio_buffer,
+};
 pub use curriculum_pt::{
     BilingualEvaluationReport, EnglishBaselineSnapshot, PortugueseCurriculumReport,
     capture_english_baseline, evaluate_bilingual_transfer, portuguese_zero_shot_unseen_test_frames,
@@ -51,6 +60,10 @@ pub use embodied::{
     ActiveInferenceMotorController, AgentBody, EmbodiedGoal, EmbodiedObservation, MotorDecision,
     MotorPrimitive, ObjectPattern, SensorimotorForwardModel, SimWorld2D, WorldConfig, WorldObject,
     WorldStepOutcome, extract_hemifield_embeddings,
+};
+pub use encoder_alignment::{
+    AlignedEncoderBridge, AnchorPair, SdcReport, relative_representation,
+    semantic_drift_compensation,
 };
 pub use engine::{CognitiveEngine, LatentReasoningTrace};
 pub use eval::{
@@ -109,19 +122,25 @@ pub use output_router::{
     evaluate_router_counterfactual, train_output_router,
 };
 pub use perceptual::{
-    AudioRawInput, AudioSpectrogramPipeline, PERCEPTUAL_AUDIO_FEAT_DIM, PERCEPTUAL_SENSOR_FEAT_DIM,
-    PERCEPTUAL_VISION_FEAT_DIM, RgbImageFrame, SensorRawInput, SensorTelemetryPipeline,
-    VisionFileOrFramePipeline, VisionRawInput, base_projection_matrix, encode_motion_delta,
+    AudioBuffer, AudioChannelLayout, AudioRawInput, AudioSpectrogramPipeline,
+    PERCEPTUAL_AUDIO_FEAT_DIM, PERCEPTUAL_SENSOR_FEAT_DIM, PERCEPTUAL_VISION_FEAT_DIM,
+    RgbImageFrame, SensorRawInput, SensorTelemetryPipeline, VisionFileOrFramePipeline,
+    VisionRawInput, base_projection_matrix, encode_motion_delta,
     extract_audio_descriptor_from_waveform, extract_sensor_descriptor_48,
     extract_vision_descriptor_96, fuse_pose_and_motion, project_perceptual_base, read_telemetry_csv,
-    read_wav_mono, write_wav_pcm16,
+    read_wav_audio, read_wav_mono, write_wav_pcm16, write_wav_stereo_pcm16,
 };
-pub use perceptual_adapter::{HostAdapterCache, ModalAdapterModule, PerceptualAdapterBank};
+pub use perceptual_adapter::{
+    ADAPTER_HIDDEN_DIM, EmaAdapterShadow, HostAdapterCache, ModalAdapterModule,
+    PerceptualAdapterBank,
+};
 pub use planner::{
     HorizonPlan, PlannerConfig, StallBreaker, StallStatus, SubGoalCandidate, SubGoalSource,
     plan_motor_horizon, propose_graph_subgoals,
 };
-pub use plasticity::{NeuralPlasticityStats, SleepPlasticityConfig, SleepPlasticityEngine};
+pub use plasticity::{
+    NeuralPlasticityStats, OnlineMicroAdaptReport, SleepPlasticityConfig, SleepPlasticityEngine,
+};
 pub use policy::{
     ActiveInferencePolicy, NUM_POLICY_ACTIONS, POLICY_CUE_DIM, PolicyConfig, PolicyCueFeatures,
     PolicyEpochReport, PolicyEpisodeSample, PolicyTrainConfig, build_policy_training_dataset,

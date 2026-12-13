@@ -926,9 +926,70 @@ pub fn extract_vision_descriptor_96(frame: &RgbImageFrame) -> Vec<f32> {
 // Audio Spectrogram Perceptual Pipeline (64d)
 // ============================================================================
 
-/// Reads an uncompressed PCM (8/16/24/32-bit) or IEEE 32-bit float RIFF/WAVE file, downmixing
-/// multi-channel recordings cleanly to mono `f32` samples in `[-1.0, 1.0]`.
-pub fn read_wav_mono(path: &Path) -> Result<(Vec<f32>, u32), WorkspaceError> {
+/// Channel layout of a decoded PCM/float audio buffer (`M31`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AudioChannelLayout {
+    Mono(Vec<f32>),
+    Stereo { left: Vec<f32>, right: Vec<f32> },
+}
+
+/// Decoded audio buffer preserving mono or stereo channel layout (`M31`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioBuffer {
+    pub sample_rate: u32,
+    pub layout: AudioChannelLayout,
+}
+
+impl AudioBuffer {
+    /// Constructs a mono [`AudioBuffer`].
+    pub fn mono(samples: Vec<f32>, sample_rate: u32) -> Self {
+        Self {
+            sample_rate,
+            layout: AudioChannelLayout::Mono(samples),
+        }
+    }
+
+    /// Constructs a stereo [`AudioBuffer`], truncating to the shorter channel length if unequal.
+    pub fn stereo(mut left: Vec<f32>, mut right: Vec<f32>, sample_rate: u32) -> Self {
+        let n = left.len().min(right.len());
+        left.truncate(n);
+        right.truncate(n);
+        Self {
+            sample_rate,
+            layout: AudioChannelLayout::Stereo { left, right },
+        }
+    }
+
+    /// Returns `true` when this buffer carries distinct left and right stereo channels.
+    pub fn is_stereo(&self) -> bool {
+        matches!(self.layout, AudioChannelLayout::Stereo { .. })
+    }
+
+    /// Returns the number of audio sample frames per channel.
+    pub fn num_frames(&self) -> usize {
+        match &self.layout {
+            AudioChannelLayout::Mono(s) => s.len(),
+            AudioChannelLayout::Stereo { left, right } => left.len().min(right.len()),
+        }
+    }
+
+    /// Returns a mono downmix (`0.5 * (L + R)` for stereo, cloned samples for mono).
+    pub fn to_mono(&self) -> Vec<f32> {
+        match &self.layout {
+            AudioChannelLayout::Mono(s) => s.clone(),
+            AudioChannelLayout::Stereo { left, right } => left
+                .iter()
+                .zip(right.iter())
+                .map(|(&l, &r)| 0.5 * (l + r))
+                .collect(),
+        }
+    }
+}
+
+/// Reads an uncompressed PCM (8/16/24/32-bit) or IEEE 32-bit float RIFF/WAVE file,
+/// preserving mono (`1ch`) and stereo (`2ch`) layouts (`3+ch` is folded into stereo by
+/// averaging even channels into left and odd channels into right).
+pub fn read_wav_audio(path: &Path) -> Result<AudioBuffer, WorkspaceError> {
     let bytes = fs::read(path)
         .map_err(|e| WorkspaceError::Store(format!("failed reading WAV '{}': {e}", path.display())))?;
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
@@ -989,54 +1050,91 @@ pub fn read_wav_mono(path: &Path) -> Result<(Vec<f32>, u32), WorkspaceError> {
         return Err(WorkspaceError::Store("empty or truncated WAV sample data".to_string()));
     }
     let num_frames = payload.len() / frame_bytes;
-    let mut mono = Vec::with_capacity(num_frames);
-
-    for f in 0..num_frames {
-        let mut sum = 0.0f32;
-        for ch in 0..(channels as usize) {
-            let off = f * frame_bytes + ch * bytes_per_sample;
-            let sample = match (fmt, bits_per_sample) {
-                (1, 8) => (payload[off] as f32 - 128.0) / 128.0,
-                (1, 16) => {
-                    let v = i16::from_le_bytes([payload[off], payload[off + 1]]);
-                    (v as f32) / 32768.0
-                }
-                (1, 24) => {
-                    let sign = if (payload[off + 2] & 0x80) != 0 {
-                        0xFFu8
-                    } else {
-                        0x00u8
-                    };
-                    let v = i32::from_le_bytes([payload[off], payload[off + 1], payload[off + 2], sign]);
-                    (v as f32) / 8_388_608.0
-                }
-                (1, 32) => {
-                    let v = i32::from_le_bytes([
-                        payload[off],
-                        payload[off + 1],
-                        payload[off + 2],
-                        payload[off + 3],
-                    ]);
-                    (v as f32) / 2_147_483_648.0
-                }
-                (3, 32) => f32::from_le_bytes([
+    let decode_sample = |off: usize| -> Result<f32, WorkspaceError> {
+        let sample = match (fmt, bits_per_sample) {
+            (1, 8) => (payload[off] as f32 - 128.0) / 128.0,
+            (1, 16) => {
+                let v = i16::from_le_bytes([payload[off], payload[off + 1]]);
+                (v as f32) / 32768.0
+            }
+            (1, 24) => {
+                let sign = if (payload[off + 2] & 0x80) != 0 {
+                    0xFFu8
+                } else {
+                    0x00u8
+                };
+                let v = i32::from_le_bytes([payload[off], payload[off + 1], payload[off + 2], sign]);
+                (v as f32) / 8_388_608.0
+            }
+            (1, 32) => {
+                let v = i32::from_le_bytes([
                     payload[off],
                     payload[off + 1],
                     payload[off + 2],
                     payload[off + 3],
-                ]),
-                _ => {
-                    return Err(WorkspaceError::Store(format!(
-                        "unsupported WAV format={fmt} bits={bits_per_sample}"
-                    )));
-                }
-            };
-            sum += if sample.is_finite() { sample } else { 0.0 };
+                ]);
+                (v as f32) / 2_147_483_648.0
+            }
+            (3, 32) => f32::from_le_bytes([
+                payload[off],
+                payload[off + 1],
+                payload[off + 2],
+                payload[off + 3],
+            ]),
+            _ => {
+                return Err(WorkspaceError::Store(format!(
+                    "unsupported WAV format={fmt} bits={bits_per_sample}"
+                )));
+            }
+        };
+        Ok(if sample.is_finite() { sample } else { 0.0 })
+    };
+
+    if channels == 1 {
+        let mut mono = Vec::with_capacity(num_frames);
+        for f in 0..num_frames {
+            mono.push(decode_sample(f * frame_bytes)?);
         }
-        mono.push(sum / (channels as f32));
+        return Ok(AudioBuffer::mono(mono, sample_rate));
     }
 
-    Ok((mono, sample_rate))
+    let mut left = Vec::with_capacity(num_frames);
+    let mut right = Vec::with_capacity(num_frames);
+    if channels == 2 {
+        for f in 0..num_frames {
+            let base = f * frame_bytes;
+            left.push(decode_sample(base)?);
+            right.push(decode_sample(base + bytes_per_sample)?);
+        }
+    } else {
+        let n_left = (channels as usize).div_ceil(2) as f32;
+        let n_right = ((channels as usize) / 2).max(1) as f32;
+        for f in 0..num_frames {
+            let base = f * frame_bytes;
+            let mut l_sum = 0.0f32;
+            let mut r_sum = 0.0f32;
+            for ch in 0..(channels as usize) {
+                let s = decode_sample(base + ch * bytes_per_sample)?;
+                if ch % 2 == 0 {
+                    l_sum += s;
+                } else {
+                    r_sum += s;
+                }
+            }
+            left.push(l_sum / n_left);
+            right.push(r_sum / n_right);
+        }
+    }
+
+    Ok(AudioBuffer::stereo(left, right, sample_rate))
+}
+
+/// Reads an uncompressed PCM (8/16/24/32-bit) or IEEE 32-bit float RIFF/WAVE file, downmixing
+/// multi-channel recordings cleanly to mono `f32` samples in `[-1.0, 1.0]`.
+pub fn read_wav_mono(path: &Path) -> Result<(Vec<f32>, u32), WorkspaceError> {
+    let buf = read_wav_audio(path)?;
+    let sr = buf.sample_rate;
+    Ok((buf.to_mono(), sr))
 }
 
 /// Writes mono `f32` samples (`[-1.0, 1.0]`) to a canonical 16-bit PCM RIFF/WAVE file.
@@ -1081,11 +1179,59 @@ pub fn write_wav_pcm16(
         .map_err(|e| WorkspaceError::Store(format!("failed writing WAV '{}': {e}", path.display())))
 }
 
+/// Writes interleaved stereo `f32` samples (`[-1.0, 1.0]`) to a canonical 16-bit PCM RIFF/WAVE file.
+pub fn write_wav_stereo_pcm16(
+    path: &Path,
+    left: &[f32],
+    right: &[f32],
+    sample_rate: u32,
+) -> Result<(), WorkspaceError> {
+    let n = left.len().min(right.len());
+    if sample_rate == 0 || n == 0 {
+        return Err(WorkspaceError::InvalidConfig(
+            "cannot write empty stereo WAV or zero sample rate".to_string(),
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| WorkspaceError::Store(format!("failed creating WAV dir: {e}")))?;
+        }
+    }
+    let data_len = (n * 4) as u32;
+    let riff_len = 36u32.saturating_add(data_len);
+    let mut out = Vec::with_capacity(44 + n * 4);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_len.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&2u16.to_le_bytes()); // stereo
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+    out.extend_from_slice(&4u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for i in 0..n {
+        for &s in &[left[i], right[i]] {
+            let clamped = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+            let q = (clamped * 32767.0).round() as i16;
+            out.extend_from_slice(&q.to_le_bytes());
+        }
+    }
+    fs::write(path, out).map_err(|e| {
+        WorkspaceError::Store(format!("failed writing stereo WAV '{}': {e}", path.display()))
+    })
+}
+
 /// Raw audio inputs supported by [`AudioSpectrogramPipeline`].
 #[derive(Debug, Clone)]
 pub enum AudioRawInput {
     WavFile(PathBuf),
     Waveform { samples: Vec<f32>, sample_rate: u32 },
+    StereoWaveform { left: Vec<f32>, right: Vec<f32>, sample_rate: u32 },
     Spectrogram(Vec<Vec<f32>>),
     Bands(Vec<f32>),
 }
@@ -1292,6 +1438,14 @@ impl InputPipeline for AudioSpectrogramPipeline {
                 samples,
                 sample_rate,
             } => self.encode_waveform(&samples, sample_rate, dim),
+            AudioRawInput::StereoWaveform {
+                left,
+                right,
+                sample_rate,
+            } => {
+                let mono = AudioBuffer::stereo(left, right, sample_rate).to_mono();
+                self.encode_waveform(&mono, sample_rate, dim)
+            }
             AudioRawInput::Spectrogram(frames) => {
                 let raw_features = extract_audio_descriptor_from_spectrogram(&frames)?;
                 let modality = ModalityId::audio();
@@ -1322,10 +1476,12 @@ impl InputPipeline for AudioSpectrogramPipeline {
     }
 }
 
-pub(crate) fn fft_radix2_power_slice(frame: &[f32]) -> Vec<f32> {
+/// Computes a Hann-windowed radix-2 complex FFT of a power-of-two slice, returning the
+/// non-redundant positive-frequency bins `(re, im)` of length `n / 2 + 1`.
+pub(crate) fn fft_radix2_complex_slice(frame: &[f32]) -> (Vec<f32>, Vec<f32>) {
     let n = frame.len();
     if n == 0 || !n.is_power_of_two() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let mut re = vec![0.0f32; n];
     let mut im = vec![0.0f32; n];
@@ -1344,14 +1500,22 @@ pub(crate) fn fft_radix2_power_slice(frame: &[f32]) -> Vec<f32> {
     }
 
     let mut len = 2usize;
+    let mut tw_re = Vec::with_capacity(n / 2);
+    let mut tw_im = Vec::with_capacity(n / 2);
     while len <= n {
         let half = len / 2;
         let angle_step = -TAU / (len as f32);
+        tw_re.clear();
+        tw_im.clear();
+        for k in 0..half {
+            let angle = angle_step * (k as f32);
+            tw_re.push(angle.cos());
+            tw_im.push(angle.sin());
+        }
         for start in (0..n).step_by(len) {
             for k in 0..half {
-                let angle = angle_step * (k as f32);
-                let wr = angle.cos();
-                let wi = angle.sin();
+                let wr = tw_re[k];
+                let wi = tw_im[k];
                 let u_re = re[start + k];
                 let u_im = im[start + k];
                 let t_re = wr * re[start + k + half] - wi * im[start + k + half];
@@ -1366,12 +1530,22 @@ pub(crate) fn fft_radix2_power_slice(frame: &[f32]) -> Vec<f32> {
     }
 
     let bins = n / 2 + 1;
-    let scale = 1.0 / (n as f32);
-    let mut power = Vec::with_capacity(bins);
-    for k in 0..bins {
-        power.push((re[k] * re[k] + im[k] * im[k]) * scale);
+    re.truncate(bins);
+    im.truncate(bins);
+    (re, im)
+}
+
+pub(crate) fn fft_radix2_power_slice(frame: &[f32]) -> Vec<f32> {
+    let n = frame.len();
+    if n == 0 || !n.is_power_of_two() {
+        return Vec::new();
     }
-    power
+    let (re, im) = fft_radix2_complex_slice(frame);
+    let scale = 1.0 / (n as f32);
+    re.iter()
+        .zip(im.iter())
+        .map(|(&r, &i)| (r * r + i * i) * scale)
+        .collect()
 }
 
 fn fft_radix2_power_spectrum(frame: &[f32; 256]) -> [f32; 129] {

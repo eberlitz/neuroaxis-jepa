@@ -1859,6 +1859,19 @@ impl CognitiveEngine {
             } else {
                 Vec::new()
             };
+            self.sync_host_state_back_to_device();
+            self.retention_gate.ensure_initialized(
+                &self.model,
+                &self.policy,
+                &self.rim_pool,
+                &self.memory,
+                &self.config,
+                &self.device,
+            )?;
+            self.retention_gate
+                .refresh_domain_anchors(&self.memory, self.config.dim);
+            let pre_mem_snapshot = self.retention_gate.evaluate_memory_anchors(&self.memory);
+
             let next_cycle = self.sleep_cycles.saturating_add(1);
             let report = self.memory.consolidate_sleep_at_cycle_and_epoch(
                 &self.sleep_config,
@@ -1946,19 +1959,6 @@ impl CognitiveEngine {
                     member_count,
                 });
             }
-
-            self.sync_host_state_back_to_device();
-            self.retention_gate.ensure_initialized(
-                &self.model,
-                &self.policy,
-                &self.rim_pool,
-                &self.memory,
-                &self.config,
-                &self.device,
-            )?;
-            self.retention_gate
-                .refresh_domain_anchors(&self.memory, self.config.dim);
-            let pre_mem_snapshot = self.retention_gate.evaluate_memory_anchors(&self.memory);
 
             let (ret_report, sleep_neural_actions) = {
                 let prev_model = self.model.clone();
@@ -2049,6 +2049,8 @@ impl CognitiveEngine {
                 (ret_report, sleep_neural_actions)
             };
             if !ret_report.rolled_back {
+                self.retention_gate
+                    .refresh_domain_anchors(&self.memory, self.config.dim);
                 actions.extend(sleep_neural_actions);
             }
             actions.push(CognitiveAction::SleepRetentionCheck {

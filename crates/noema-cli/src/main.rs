@@ -27,35 +27,39 @@ use noema_ingest::curriculum::{discover_curriculum_sources, read_tech_docs_chunk
 use noema_ingest::{Cifar100Dataset, Cifar100Split, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
 use noema_memory::{AssociativeMemory, SleepConfig, WalConfig, seed_english_lexicon};
 use noema_workspace::{
-    ActiveInferenceMotorController, ActiveInferencePolicy, AudioClassSample, AudioInputPipeline,
-    AudioSpectrogramPipeline, CoAlignConfig, CocoValDataset, CognitiveEngine, CognitiveRuntime,
-    DaemonConfig, DecoderRegistry, EncoderTrainConfig, Esc50Dataset, HardwareMotorPacket,
-    HostAdapterCache, HostOutputRouterCache, HostSpeechDecoderCache, InputPipeline, IpcClient,
-    JepaTrainConfig, LanguageOutputPipeline, MotorActuatorOutputPipeline, MotorDecision,
-    MotorPrimitive, NUM_SPECIALISTS, NeuralAudioEncoder, NeuralPerceptualEncoders,
-    NeuralVisionEncoder, NeurogenesisConfig, NoemaDaemon, NoemaMcpProxy, OutputRouterConfig,
-    OutputRouterModule, OutputSubscriber, PolicyConfig, PolicyCueFeatures, PolicyTrainConfig,
-    RgbImageFrame, RimConfig, RimCounterfactualReport, RimSpecialistBank, RimTrainConfig,
-    RoutedDecoder, RouterTrainConfig, RuntimeConfig, RuntimeHandle, SensorInputPipeline,
-    SensorRawInput, SensorTelemetryPipeline, SimWorld2D, SleepPlasticityConfig, SoakConfig,
+    ADAPTER_HIDDEN_DIM, AcousticDetailBank, ActiveInferenceMotorController, ActiveInferencePolicy,
+    AlignedEncoderBridge, AnchorPair, AudioBuffer, AudioClassSample, AudioFocusTarget,
+    AudioInputPipeline, AudioSpectrogramPipeline, CoAlignConfig, CocoValDataset, CognitiveEngine,
+    CognitiveRuntime, DaemonConfig, DecoderRegistry, EncoderTrainConfig, Esc50Dataset,
+    HardwareMotorPacket, HostAdapterCache, HostOutputRouterCache, HostSpeechDecoderCache,
+    InputPipeline, IpcClient, JepaTrainConfig, LanguageOutputPipeline, ModalAdapterModule,
+    MotorActuatorOutputPipeline, MotorDecision, MotorPrimitive, NUM_SPECIALISTS,
+    NeuralAudioEncoder, NeuralPerceptualEncoders, NeuralVisionEncoder, NeurogenesisConfig,
+    NoemaDaemon, NoemaMcpProxy, OutputRouterConfig, OutputRouterModule, OutputSubscriber,
+    PerceptualAdapterBank, PolicyConfig, PolicyCueFeatures, PolicyTrainConfig, RgbImageFrame,
+    RimConfig, RimCounterfactualReport, RimSpecialistBank, RimTrainConfig, RoutedDecoder,
+    RouterTrainConfig, RuntimeConfig, RuntimeHandle, SensorInputPipeline, SensorRawInput,
+    SensorTelemetryPipeline, SimWorld2D, SleepPlasticityConfig, SleepPlasticityEngine, SoakConfig,
     SpeechDecoderConfig, SpeechDecoderModule, SpeechTrainConfig, StudyJobKind, StudyJobSpec,
     SyntacticFrameLearner, TechnicalCue, TextInputPipeline, TimeInputPipeline, TimeObservation,
     UdpSensorMotorBridge, VISION_INPUT_SIZE, VisionFileOrFramePipeline, VisionInputPipeline,
-    VisionTextPair, WorkspaceConfig, WorkspaceModel, WorldEpisode, build_narrative_episodes,
-    build_policy_training_dataset, build_rim_training_episodes, build_router_training_dataset,
-    build_speech_training_dataset, capture_english_baseline, channel_semantic_prototype,
-    coalign_multimodal_encoders, decode_thought_to_speech_with_relations, encode_sensor_packet,
+    VisionTextPair, WorkspaceConfig, WorkspaceModel, WorldEpisode, absent_spatial_embedding,
+    base_projection_matrix, build_narrative_episodes, build_policy_training_dataset,
+    build_rim_training_episodes, build_router_training_dataset, build_speech_training_dataset,
+    capture_english_baseline, channel_semantic_prototype, coalign_multimodal_encoders,
+    decode_thought_to_speech_with_relations, encode_sensor_packet,
     evaluate_active_inference_policy, evaluate_audio_encoder, evaluate_bilingual_transfer,
     evaluate_output_router, evaluate_persistence_probe, evaluate_rim_counterfactual,
     evaluate_router_counterfactual, evaluate_speech_decoder, evaluate_vision_encoder,
-    evaluate_world_model, evaluate_zero_shot_generalization, load_live_session,
-    load_session_neural_state_into_engine, motor_packet_from_decision, normalize_discourse_text,
-    normalize_utterance_for_engine, read_metrics_history, rgb_frame_from_packet,
+    evaluate_world_model, evaluate_zero_shot_generalization, extract_audio_focus_frame,
+    extract_spatial_audio_cue, load_live_session, load_session_neural_state_into_engine,
+    motor_packet_from_decision, normalize_discourse_text, normalize_utterance_for_engine,
+    read_metrics_history, relative_representation, rgb_frame_from_packet,
     run_portuguese_curriculum, run_soak_campaign, save_live_session, segment_clauses,
-    sensor_packet_from_observation, study_jobs_from_curriculum, train_active_inference_policy,
-    train_audio_encoder, train_jepa_bptt, train_jepa_steps, train_output_router,
-    train_rim_specialists, train_speech_decoder, train_vision_encoder, write_wav_pcm16,
-    zero_shot_unseen_test_frames,
+    semantic_drift_compensation, sensor_packet_from_observation, study_jobs_from_curriculum,
+    train_active_inference_policy, train_audio_encoder, train_jepa_bptt, train_jepa_steps,
+    train_output_router, train_rim_specialists, train_speech_decoder, train_vision_encoder,
+    write_wav_pcm16, zero_shot_unseen_test_frames,
 };
 
 fn main() -> ExitCode {
@@ -88,6 +92,7 @@ fn main() -> ExitCode {
         "plasticity-demo" => run_plasticity_demo(),
         "modality-demo" => run_modality_demo(),
         "perceptual-demo" => run_perceptual_demo(),
+        "audio3p-demo" => run_audio3p_demo(),
         "stream-demo" => run_stream_demo(&args[2..]),
         "speech-demo" => run_speech_demo(&args[2..]),
         "discourse-demo" => run_discourse_demo(&args[2..]),
@@ -147,6 +152,7 @@ fn print_usage() {
     println!("  noema plasticity-demo                          Run lifelong sleep JEPA+policy mixed-replay consolidation demo");
     println!("  noema modality-demo                            Run per-modality pipelines, nameless concepts & sleep unification demo");
     println!("  noema perceptual-demo                          Run HD image/WAV/telemetry pipelines & GPU sleep adapter plasticity");
+    println!("  noema audio3p-demo                             Run M31 3-plane stereo/mono audio, beamforming, detail bank & swappable encoder alignment demo");
     println!("  noema stream-demo [--hz F]                     Run endless background loop w/ decoupled Language, Motor & EEG outputs");
     println!("  noema speech-demo [--concepts M]               Run Broca speech decoder, AskQuestion, Q&A & cached 30k lexicon showcase");
     println!("  noema discourse-demo [--concepts M]            Run M18 continuous discourse, coreference, multi-hop reasoning & Broca v2");
@@ -10175,5 +10181,364 @@ fn run_shadow_read(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("failed saving session '{}': {e}", session_dir.display()))?;
         println!("Saved shadow-merged session -> {}", session_dir.display());
     }
+    Ok(())
+}
+
+fn run_audio3p_demo() -> Result<(), String> {
+    use std::f32::consts::TAU;
+    use noema_core::l2_normalize;
+
+    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    println!("=== Milestone 31: 3-Plane Mono+Stereo Audio & Swappable Non-Colliding Encoders ===\n");
+
+    let sr = 16_000u32;
+    let n = 4096usize;
+    let dim = DEFAULT_CONCEPT_DIM;
+    let synth_tone = |freq_hz: f32, amp: f32, delay_samples: f32| -> Vec<f32> {
+        let sr_f = sr as f32;
+        (0..n)
+            .map(|i| {
+                let t = (i as f32 - delay_samples) / sr_f;
+                if t < 0.0 {
+                    0.0
+                } else {
+                    amp * (TAU * freq_hz * t).sin()
+                }
+            })
+            .collect()
+    };
+    let synth_chirp = |amp: f32, delay_samples: f32| -> Vec<f32> {
+        let sr_f = sr as f32;
+        let dur = (n as f32) / sr_f;
+        (0..n)
+            .map(|i| {
+                let t = (i as f32 - delay_samples) / sr_f;
+                if t < 0.0 {
+                    0.0
+                } else {
+                    let f = 250.0 + 1800.0 * (t / dur);
+                    amp * (TAU * f * t).sin()
+                }
+            })
+            .collect()
+    };
+
+    // Act 1: Plane 1 Stereo L/R vs Centered Stereo vs Mono explicit absent slot
+    println!("--- Act 1: Plane 1 Spatial Audio (Stereo L/R vs Mono Absent Slot) ---");
+    let buf_right = AudioBuffer::stereo(synth_chirp(0.35, 8.0), synth_chirp(0.90, 0.0), sr);
+    let buf_left = AudioBuffer::stereo(synth_chirp(0.90, 0.0), synth_chirp(0.35, 8.0), sr);
+    let center_sig = synth_chirp(0.70, 0.0);
+    let buf_center = AudioBuffer::stereo(center_sig.clone(), center_sig.clone(), sr);
+    let buf_mono = AudioBuffer::mono(center_sig, sr);
+
+    let cue_r = extract_spatial_audio_cue(&buf_right, dim).map_err(|e| e.to_string())?;
+    let cue_l = extract_spatial_audio_cue(&buf_left, dim).map_err(|e| e.to_string())?;
+    let cue_c = extract_spatial_audio_cue(&buf_center, dim).map_err(|e| e.to_string())?;
+    let cue_m = extract_spatial_audio_cue(&buf_mono, dim).map_err(|e| e.to_string())?;
+    let absent_emb = absent_spatial_embedding(dim);
+    let center_emb = cue_c
+        .spatial_frame
+        .as_ref()
+        .ok_or_else(|| "expected stereo center frame".to_string())?
+        .embedding
+        .as_slice();
+    let cos_center_absent = cosine_similarity(center_emb, &absent_emb);
+    println!(
+        "  Right:  az={:+.2}, itd={:+.2}ms, ild={:+.1}dB | Left: az={:+.2}, itd={:+.2}ms, ild={:+.1}dB",
+        cue_r.azimuth_est,
+        cue_r.itd_seconds * 1000.0,
+        cue_r.wideband_ild_db,
+        cue_l.azimuth_est,
+        cue_l.itd_seconds * 1000.0,
+        cue_l.wideband_ild_db
+    );
+    println!(
+        "  Center: az={:+.2} | Mono: is_stereo={}, spatial_frame={:?} | cos(center, absent)={:.3}\n",
+        cue_c.azimuth_est,
+        cue_m.is_stereo,
+        cue_m.spatial_frame.is_some(),
+        cos_center_absent
+    );
+    if !(cue_r.azimuth_est > 0.35 && cue_l.azimuth_est < -0.35 && cue_m.spatial_frame.is_none()) {
+        return Err("Act 1 failed stereo/mono spatial invariants".to_string());
+    }
+
+    // Act 2: Plane 2 Cocktail-Party Auditory Focus ("Auditory Fovea")
+    println!("--- Act 2: Plane 2 Cocktail-Party Beamforming ('Auditory Fovea') ---");
+    let tgt_r = synth_tone(440.0, 0.85, 0.0);
+    let tgt_l = synth_tone(440.0, 0.25, 8.0);
+    let int_l = synth_tone(1500.0, 0.85, 0.0);
+    let int_r = synth_tone(1500.0, 0.25, 8.0);
+    let mix_l: Vec<f32> = tgt_l.iter().zip(int_l.iter()).map(|(a, b)| a + b).collect();
+    let mix_r: Vec<f32> = tgt_r.iter().zip(int_r.iter()).map(|(a, b)| a + b).collect();
+    let mix = AudioBuffer::stereo(mix_l, mix_r, sr);
+    let mono_mix = mix.to_mono();
+    let band_energy = |sig: &[f32], freq_hz: f32| -> f32 {
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        let w = (TAU as f64) * (freq_hz as f64) / (sr as f64);
+        for (i, &s) in sig.iter().enumerate() {
+            let ang = w * (i as f64);
+            re += (s as f64) * ang.cos();
+            im += (s as f64) * ang.sin();
+        }
+        ((re * re + im * im) / (sig.len().max(1) as f64)) as f32
+    };
+    let snr_before = 10.0 * ((band_energy(&mono_mix, 440.0) + 1e-9) / (band_energy(&mono_mix, 1500.0) + 1e-9)).log10();
+    let target = AudioFocusTarget {
+        azimuth: Some(0.85),
+        pitch_band_hz: Some((350.0, 550.0)),
+    };
+    let (focus_frame, isolated) =
+        extract_audio_focus_frame(&mix, &target, dim).map_err(|e| e.to_string())?;
+    let snr_after = 10.0 * ((band_energy(&isolated, 440.0) + 1e-9) / (band_energy(&isolated, 1500.0) + 1e-9)).log10();
+    let snr_gain = snr_after - snr_before;
+    println!(
+        "  Modality: {} | Target 440Hz (Right) vs Interferer 1500Hz (Left): SNR {:.2} dB -> {:.2} dB (gain {:+.2} dB)\n",
+        focus_frame.modality, snr_before, snr_after, snr_gain
+    );
+    if snr_gain <= 3.0 {
+        return Err(format!("Act 2 beamforming SNR gain {snr_gain:.2} dB <= +3.0 dB"));
+    }
+
+    // Act 3: Plane 3 Detached Episodic Acoustic Detail Bank + Coverage Eviction + Re-Key
+    println!("--- Act 3: Plane 3 AcousticDetailBank (Retrieval, 24-Probe Eviction & Re-Key) ---");
+    let pipe = AudioSpectrogramPipeline::new();
+    let out3 = pipe
+        .encode_3plane(&buf_right, Some(&target), 1, dim)
+        .map_err(|e| e.to_string())?;
+    let mut bank = AcousticDetailBank::new(6);
+    let key_a = deterministic_unit_vec(stable_hash(b"demo_cluster_a"), dim);
+    let key_b = deterministic_unit_vec(stable_hash(b"demo_cluster_b"), dim);
+    let key_c = deterministic_unit_vec(stable_hash(b"demo_cluster_c"), dim);
+    let key_d = deterministic_unit_vec(stable_hash(b"demo_cluster_d"), dim);
+    for ep in 0..4u64 {
+        let mut e = out3.detail_entry.clone();
+        e.semantic_key = key_a.clone();
+        e.epoch = ep;
+        bank.insert(e);
+    }
+    for (ep, k) in [(4u64, &key_b), (5u64, &key_c), (6u64, &key_d)] {
+        let mut e = out3.detail_entry.clone();
+        e.semantic_key = k.clone();
+        e.epoch = ep;
+        bank.insert(e);
+    }
+    let mel_before = bank.entries()[0].fine_log_mel.clone();
+    bank.rekey_all(|k| k.iter().rev().copied().collect());
+    let rev_d: Vec<f32> = key_d.iter().rev().copied().collect();
+    let top_sim = bank.retrieve(&rev_d, 1).first().map(|(s, _)| *s).unwrap_or(0.0);
+    println!(
+        "  Stored: {}/{} | Evictions: {} | Fine mel len: {} | PCM len: {} | Post-rekey top-1 cos: {:.4} (mel preserved={})\n",
+        bank.len(),
+        bank.capacity(),
+        bank.evictions(),
+        out3.detail_entry.fine_log_mel.len(),
+        out3.detail_entry.pcm_snippet.len(),
+        top_sim,
+        bank.entries()[0].fine_log_mel == mel_before
+    );
+
+    // Act 4: Swappable Rotated 128d Encoder Alignment + Relative Rep + SDC (Zero Core Retrain)
+    println!("--- Act 4: Swappable Rotated 128d Encoder Alignment & Semantic Drift Compensation ---");
+    let in_dim = 128usize;
+    let mut true_w = vec![0.0f32; in_dim * dim];
+    for r in 0..in_dim {
+        let row = deterministic_unit_vec(stable_hash(format!("m31_w_{r}").as_bytes()), dim);
+        true_w[r * dim..(r + 1) * dim].copy_from_slice(&row);
+    }
+    let gap_src: Vec<f32> = (0..in_dim).map(|i| if i % 2 == 0 { 0.2 } else { -0.1 }).collect();
+    let gap_tgt = deterministic_unit_vec(stable_hash(b"m31_gap_tgt"), dim);
+    let project_true = |x: &[f32]| -> Vec<f32> {
+        let mut y = gap_tgt.clone();
+        for i in 0..in_dim {
+            let xi = x[i] - gap_src[i];
+            for j in 0..dim {
+                y[j] += xi * true_w[i * dim + j];
+            }
+        }
+        l2_normalize(&y)
+    };
+    let anchors: Vec<AnchorPair> = (0..160usize)
+        .map(|i| {
+            let base = deterministic_unit_vec(stable_hash(format!("m31_anc_{i}").as_bytes()), in_dim);
+            let src: Vec<f32> = base.iter().zip(gap_src.iter()).map(|(a, b)| a + b).collect();
+            let tgt = project_true(&src);
+            AnchorPair {
+                source_vec: src,
+                target_hub_vec: tgt,
+                concept_id: Some(ConceptId(i as u32)),
+            }
+        })
+        .collect();
+    let bridge = AlignedEncoderBridge::fit(&anchors, 1e-3, true).map_err(|e| e.to_string())?;
+    let mut adapter_bank = PerceptualAdapterBank::new();
+    adapter_bank
+        .install_aligned_bridge(&ModalityId::audio(), &bridge, &device)
+        .map_err(|e| e.to_string())?;
+
+    let mut test_src = Vec::new();
+    let mut test_tgt = Vec::new();
+    for i in 0..32usize {
+        let base = deterministic_unit_vec(stable_hash(format!("m31_test_{i}").as_bytes()), in_dim);
+        let src: Vec<f32> = base.iter().zip(gap_src.iter()).map(|(a, b)| a + b).collect();
+        test_tgt.push(project_true(&src));
+        test_src.push(src);
+    }
+    let mut hits = 0usize;
+    for (i, src) in test_src.iter().enumerate() {
+        let pred = adapter_bank
+            .project_embedding(&ModalityId::audio(), src, dim, &device)
+            .map_err(|e| e.to_string())?;
+        let best = test_tgt
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| cosine_similarity(&pred, a).total_cmp(&cosine_similarity(&pred, b)))
+            .map(|(idx, _)| idx);
+        if best == Some(i) {
+            hits += 1;
+        }
+    }
+    let top1 = (hits as f32) / (test_src.len() as f32);
+
+    // Check relative representation invariance under Householder reflection.
+    let u = deterministic_unit_vec(stable_hash(b"m31_rot_axis"), in_dim);
+    let rot = |v: &[f32]| -> Vec<f32> {
+        let dot: f32 = v.iter().zip(u.iter()).map(|(a, b)| a * b).sum();
+        v.iter().zip(u.iter()).map(|(&vi, &ui)| vi - 2.0 * dot * ui).collect()
+    };
+    let rel_ancs: Vec<Vec<f32>> = anchors.iter().take(16).map(|a| a.source_vec.clone()).collect();
+    let rel_ancs_rot: Vec<Vec<f32>> = rel_ancs.iter().map(|a| rot(a)).collect();
+    let r1 = relative_representation(&test_src[0], &rel_ancs);
+    let r2 = relative_representation(&rot(&test_src[0]), &rel_ancs_rot);
+    let rel_diff = r1.iter().zip(r2.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+
+    // Semantic Drift Compensation on seeded memory.
+    let mut mem = seed_english_lexicon(dim);
+    let cids: Vec<ConceptId> = mem.concept_order().iter().copied().take(6).collect();
+    let drift_dir = deterministic_unit_vec(stable_hash(b"m31_sdc_shift"), dim);
+    let mut old_new = Vec::new();
+    for &cid in &cids {
+        let old_p = deterministic_unit_vec(stable_hash(format!("m31_p_{}", cid.0).as_bytes()), dim);
+        let new_p = l2_normalize(&old_p.iter().zip(drift_dir.iter()).map(|(a, b)| a + 0.3 * b).collect::<Vec<f32>>());
+        mem.update_perceptual_embedding(cid, ModalityId::audio(), old_p.clone(), true)
+            .map_err(|e| e.to_string())?;
+        old_new.push((old_p, new_p));
+    }
+    let sdc = semantic_drift_compensation(&mut mem, &ModalityId::audio(), &old_new[..4], 1.2)
+        .map_err(|e| e.to_string())?;
+    println!(
+        "  128d->512d AlignedBridge Top-1: {:.1}% ({hits}/32, 0 core retrain) | RelRep rot diff: {:.2e} | SDC updated={} (mean_shift={:.4})\n",
+        top1 * 100.0,
+        rel_diff,
+        sdc.prototypes_updated,
+        sdc.mean_shift
+    );
+    if top1 < 0.90 || rel_diff > 1e-5 {
+        return Err(format!("Act 4 alignment failed (top1={top1:.3}, rel_diff={rel_diff:.2e})"));
+    }
+
+    // Act 5: ER-ACE Online Micro-Adaptation + Continual Backprop Zero-Perturbation Unit Recycle
+    println!("--- Act 5: ER-ACE Online Micro-Adaptation & Continual Backprop Unit Recycle ---");
+    let micro_dim = 64usize;
+    let micro_in = 32usize;
+    let mut micro_mem = seed_english_lexicon(micro_dim);
+    let mut micro_adapters = PerceptualAdapterBank::new();
+    let mut plasticity = SleepPlasticityEngine::new(micro_dim, SleepPlasticityConfig::default());
+    let mcids: Vec<ConceptId> = micro_mem.concept_order().iter().copied().take(4).collect();
+    for (idx, &cid) in mcids[..3].iter().enumerate() {
+        let raw = deterministic_unit_vec(stable_hash(format!("m31_anc_raw_{idx}").as_bytes()), micro_in);
+        let proj = micro_adapters
+            .project_embedding(&ModalityId::audio(), &raw, micro_dim, &device)
+            .map_err(|e| e.to_string())?;
+        micro_mem
+            .update_perceptual_embedding(cid, ModalityId::audio(), proj, true)
+            .map_err(|e| e.to_string())?;
+        plasticity.observe_perceptual_sample(ModalityId::audio(), raw.clone(), cid, 0.95, false, idx as u64 + 1);
+        plasticity.register_perceptual_anchor(ModalityId::audio(), cid, raw, idx as u64 + 1);
+    }
+    let novel_raw = deterministic_unit_vec(stable_hash(b"m31_novel_sound"), micro_in);
+    let novel_tgt = micro_mem
+        .concept_embedding(mcids[3])
+        .map(l2_normalize)
+        .unwrap_or_else(|| deterministic_unit_vec(stable_hash(b"m31_novel_tgt"), micro_dim));
+    let micro_rep = plasticity
+        .adapt_perceptual_online_micro(
+            &ModalityId::audio(),
+            &[(mcids[3], novel_raw, novel_tgt)],
+            &mut micro_adapters,
+            &mut micro_mem,
+            &device,
+            5,
+        )
+        .map_err(|e| e.to_string())?;
+
+    // Continual Backprop zero-perturbation check on dead unit.
+    let infer_dev = device.clone().without_autodiff();
+    let mut cbp_mod = ModalAdapterModule::new(micro_in, micro_dim, &infer_dev);
+    let cbp_base = base_projection_matrix(&ModalityId::audio(), micro_in, micro_dim);
+    let mut utilities = vec![1.0f32; ADAPTER_HIDDEN_DIM];
+    let mut ages = vec![10u64; ADAPTER_HIDDEN_DIM];
+    utilities[3] = 0.0;
+    let _ = cbp_mod
+        .recycle_lowest_utility_unit(&mut utilities, &mut ages, 4, 101)
+        .map_err(|e| e.to_string())?;
+    ages[3] = 10;
+    utilities[3] = 0.0;
+    let probe = deterministic_unit_vec(stable_hash(b"m31_cbp_probe"), micro_in);
+    let x_t = Tensor::<2>::from_data(burn::tensor::TensorData::new(probe, [1, micro_in]), &infer_dev);
+    let b_t = Tensor::<2>::from_data(burn::tensor::TensorData::new(cbp_base, [micro_in, micro_dim]), &infer_dev);
+    let before = cbp_mod
+        .forward_with_base(x_t.clone(), b_t.clone())
+        .try_into_data()
+        .map_err(|e| e.to_string())?
+        .try_to_vec::<f32>()
+        .map_err(|e| e.to_string())?;
+    let recycled = cbp_mod
+        .recycle_lowest_utility_unit(&mut utilities, &mut ages, 4, 202)
+        .map_err(|e| e.to_string())?;
+    let after = cbp_mod
+        .forward_with_base(x_t, b_t)
+        .try_into_data()
+        .map_err(|e| e.to_string())?
+        .try_to_vec::<f32>()
+        .map_err(|e| e.to_string())?;
+    let cbp_diff = before.iter().zip(after.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let cbp_cos = cosine_similarity(&before, &after);
+    let w2_flat = cbp_mod
+        .fc2
+        .weight
+        .val()
+        .reshape([ADAPTER_HIDDEN_DIM * micro_dim])
+        .try_into_data()
+        .map_err(|e| e.to_string())?
+        .try_to_vec::<f32>()
+        .map_err(|e| e.to_string())?;
+    let victim_row_max = w2_flat[3 * micro_dim..(3 + 1) * micro_dim]
+        .iter()
+        .map(|v| v.abs())
+        .fold(0.0f32, f32::max);
+    println!(
+        "  Online micro-adapt: committed={} | steps={} | loss {:.4}->{:.4} | drift={:.4} | anchor_ret={:.1}%",
+        micro_rep.committed,
+        micro_rep.steps_run,
+        micro_rep.loss_before,
+        micro_rep.loss_after,
+        micro_rep.mean_anchor_drift,
+        micro_rep.anchor_retention * 100.0
+    );
+    println!(
+        "  Continual Backprop recycle: unit={:?} | fc2_row_max={:.2e} | output cos={:.6}, delta={:.2e}\n",
+        recycled, victim_row_max, cbp_cos, cbp_diff
+    );
+    if !micro_rep.committed || victim_row_max != 0.0 || cbp_cos < 0.999 || cbp_diff >= 5e-3 {
+        return Err(format!(
+            "Act 5 failed (committed={}, fc2_row_max={victim_row_max:.2e}, cos={cbp_cos:.6}, delta={cbp_diff:.2e})",
+            micro_rep.committed
+        ));
+    }
+
+    println!("Status: OK (Milestone 31 3-Plane Audio & Swappable Non-Colliding Encoders verified)");
     Ok(())
 }

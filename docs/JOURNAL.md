@@ -106,6 +106,44 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 - **GPU `topk_with_indices` beats full readback at 100k concepts:** Because `VramMemoryIndex` runs on `without_autodiff()`, `topk_with_indices` avoids Burn's autodiff fallback (`jep` `D-026`) and cuts 100k-concept steady tick latency by **15.8%–25.1%**.
 - **Keep `fusion`, skip `autotune` for now:** `burn/fusion` reduced `curriculum-demo` steady step by **26.7%** (`14.11 -> 10.34 ms`) and wall time to `7.52 s` with zero `Cargo.lock` changes. Adding `autotune` hurt short runs (`7.98 -> 9.49 s`) due to cold-start kernel profiling; direct `cubecl-vulkan` is not in `noema/Cargo.lock` and stays deferred unless M28 training benchmarks justify an offline lock update.
 
+### 2026-12-13 — Milestone 31: 3-Plane Mono+Stereo Audio & Swappable Non-Colliding Encoders
+
+**Built**
+- **Stereo-preserving WAV I/O & Complex FFT ([`noema-core/src/lib.rs`](../crates/noema-core/src/lib.rs), [`perceptual.rs`](../crates/noema-workspace/src/perceptual.rs)):**
+  - Added `ModalityId::audio_spatial()` (`"audio_spatial"`) and `ModalityId::audio_focus()` (`"audio_focus"`).
+  - Added `AudioChannelLayout::{Mono, Stereo}`, `AudioBuffer`, `read_wav_audio`, `write_wav_stereo_pcm16`, and `AudioRawInput::StereoWaveform`, keeping `read_wav_mono` 100% backwards-compatible.
+  - Refactored radix-2 FFT into `fft_radix2_complex_slice` (with precomputed per-stage twiddles) and delegated `fft_radix2_power_slice` to it with `< 1e-6` parity.
+- **3-Plane Audio Front-End ([`audio_spatial.rs`](../crates/noema-workspace/src/audio_spatial.rs)):** → `D-009`
+  - **Plane 1 Spatial Branch (`48d`):** `extract_spatial_audio_cue` computes 12 log-spaced bands (`100 Hz..7 kHz`) of `ILD`, `cos(IPD)`, `sin(IPD)` plus 12 global binaural cues (wideband `ILD`, parabolic-refined cross-correlation `ITD` over `±1 ms`, `azimuth_est`, coherence, stereo width, centroid delta, stereo flag). Mono inputs return `is_stereo: false, spatial_frame: None` with a distinct `absent_spatial_embedding(dim)` (never conflated with centered stereo).
+  - **Plane 2 On-Demand Auditory Focus ("Auditory Fovea"):** `extract_audio_focus_frame` runs delay-and-sum beamforming (`±0.65 ms` head model) + fine `128`-sample hop phase/level soft TF masking (`m ∈ [0.15, 1.0]`) + optional `1.5×` pitch-band weighting, reconstructing isolated mono via inverse radix-2 FFT overlap-add.
+  - **Plane 3 Detached Episodic Acoustic Detail Bank:** `AcousticDetailBank` (outside autodiff, cap `512`) stores `24×16` fine log-mel patches (`384` floats) and compact mono PCM (`<= 4000` samples) with 24-probe coverage-preserving eviction (`8` candidates, `1.5×` hysteresis), cosine retrieval, and `rekey_all` for zero-data-loss encoder swaps.
+  - **Live PipeWire Mic Source:** `PipewireMicSource` spawning `pw-record --format=f32` (stereo with mono fallback) into bounded `sync_channel(8)` with clean `Drop` kill/reap, plus `pcm_bytes_to_audio_buffer`.
+- **Swappable Non-Colliding Encoders ([`encoder_alignment.rs`](../crates/noema-workspace/src/encoder_alignment.rs), [`perceptual_adapter.rs`](../crates/noema-workspace/src/perceptual_adapter.rs), [`plasticity.rs`](../crates/noema-workspace/src/plasticity.rs), [`engine.rs`](../crates/noema-workspace/src/engine.rs)):** → `D-010`, `D-011`
+  - `AlignedEncoderBridge::fit`: exact `f64` dual (`M <= D`) / primal (`M > D`) ridge linear alignment with Liang et al. (`R-037`) modality-gap mean debiasing (`source_mean`, `target_mean`), persisted via `perceptual_base_{modality}.bin` (backwards-compatible `perceptual_adapters.json`) and installed with zero-residual `fc2=0` (`PerceptualAdapterBank::install_aligned_bridge`, `< 1e-4` GPU/CPU `HostAdapterCache` parity).
+  - `relative_representation` (`R-011`) for orthogonal-rotation-invariant coordinates, and `semantic_drift_compensation` (`R-038`) migrating stored `modality_prototypes` smoothly without re-encoding raw data.
+  - Continual Backpropagation (`R-040`): per-unit utility/age tracking + `ModalAdapterModule::recycle_lowest_utility_unit` (reinit `fc1` column, reset `norm`, zero `fc2` row for zero direct output contribution) + `EmaAdapterShadow` (`tau = 0.85`, `restore_ema_shadow`).
+  - ER-ACE asymmetric old-vs-new repulsion (`R-039`) in `consolidate_perceptual_adapters` (gated by `!is_first_update` to avoid Cycle-1 bootstrap double-counting) and bounded wake-time `SleepPlasticityEngine::adapt_perceptual_online_micro` (`3–6` AdamW steps, tight `<= 0.12` drift cap, `>= 95%` anchor retention, instant rollback).
+  - Fixed sleep retention anchor timing in `engine.rs`: moved `retention_gate.ensure_initialized` + `refresh_domain_anchors` to the start of sleep (before `unify_concepts_in_sleep`) and refreshed again after passing sleep so newly unified unadapted JL prototypes are not frozen mid-sleep milliseconds before their first-ever adapter alignment.
+- **Demo & Tests:** Added 5-act `noema audio3p-demo` CLI showcase and `+13` unit tests (`215 -> 228` total workspace tests).
+
+**Measured (Radeon 8060S Vulkan, `--release --offline`, 0 clippy warnings, `228/228` tests)**
+
+| Verification | Result |
+|---|---|
+| **`noema-cli audio3p-demo` Act 1 (Spatial vs Mono)** | Right `az=+0.71, itd=+0.50ms, ild=+8.2dB`; Left `az=-0.71, itd=-0.50ms, ild=-8.2dB`; Mono `spatial_frame=None`, `cos(center, absent)=0.087` |
+| **`noema-cli audio3p-demo` Act 2 (Cocktail-Party Focus)** | `440Hz` (Right) vs `1500Hz` (Left): SNR `0.41 dB -> 30.23 dB` (**`+29.82 dB` gain**) |
+| **`noema-cli audio3p-demo` Act 3 (Plane 3 Detail Bank)** | `6/6` stored, `1` coverage eviction, `384` mel + `4000` PCM preserved verbatim across `rekey_all`, post-rekey top-1 `cos=1.0000` |
+| **`noema-cli audio3p-demo` Act 4 (Swappable 128d→512d)** | `AlignedBridge` Top-1 **`100.0%` (`32/32`, `0` core retrain)**; `RelRep` orthogonal rot diff **`1.49e-7`**; SDC updated `6` prototypes (`mean_shift=0.2882`) |
+| **`noema-cli audio3p-demo` Act 5 (ER-ACE + CBP)** | Online micro-adapt `committed=true`, loss `1.0025 -> 0.1784`, drift `0.0398`, anchor retention **`100.0%`**; CBP recycle `fc2_row_max=0.00e0`, output `cos=1.000000` (`delta=4.20e-5`) |
+| **`noema-cli perceptual-demo`** | PASS (`4/4` PNG, `3/3` WAV, `2/2` motor, `adapter_updates=3`, `rollbacks=0`) |
+| **`noema-cli curriculum-demo --items-per-source 10`** | PASS (`rollbacks=0`, `domains={"audio": 1.0, "text": 1.0, "vision": 1.0}`, `steady_step=9.55 ms`) |
+| **`noema-cli eval --compare baseline0`** | **`100.0 -> 100.0` (`0` regressions**, `10.70 s`, `H=3 Plan 1.120 ms`, `ESC-50 47.00%/65.00%`, `COCO R@10 34.00%`, exact Suite G parity) |
+| **`noema-inspector --smoke-test`** | PASS (`step_ms=6.34 ms`, embodied + session persistence verified) |
+
+**Findings**
+- **Sleep retention anchor timing catch:** Running `perceptual-demo` exposed a subtle interaction between M30a's grounded-embedding protection in `unify_concepts_in_sleep` and `engine.rs`'s old mid-sleep `refresh_domain_anchors` placement (which froze a brand-new unadapted JL prototype milliseconds before its first-ever `consolidate_perceptual_adapters` pass). Moving pre-sleep snapshot/refresh to the start of sleep and refreshing post-sleep on pass resolved the false rollback cleanly while strengthening protection across both memory and neural consolidation.
+- **LayerNorm coupling in Continual Backprop:** Because `ModalAdapterModule` retains `LayerNorm(128)` after `fc1` (preserving `.bpk` checkpoint compatibility), zeroing `fc2.weight[victim, :]` guarantees strictly zero direct output contribution (`0.00e0`) while indirect `LayerNorm` mean/var coupling across 128 units stays negligible (`delta=4.20e-5`, `cos=1.000000`).
+
 ---
 
 ## 2. Decisions
@@ -140,6 +178,15 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 
 ### D-008 — Enable `burn/fusion` on `wgpu`; defer `autotune` and `cubecl-vulkan`
 - **Why:** `wgpu + fusion` compiles 100% `--offline` with zero `Cargo.lock` changes, stays compatible with `noema-inspector`'s `eframe`/`wgpu`, and beat both baseline `wgpu` and `wgpu + fusion + autotune` on every benchmark (`curriculum-demo` steady step `-26.7%`, `bench-vram` `-18.5%` GPU / `-25.1%` Host B=1, `eval` `-10.4%`). `autotune` caused cold-start stalls on short runs (`7.98 -> 9.49 s`). Revisit `autotune` or `vulkan` only for multi-minute M28 training loops if needed.
+
+### D-009 — 3-Plane Mono+Stereo Audio Split with Explicit Absent Spatial Slot
+- **Why:** Keeping Plane 1 semantic (`ModalityId::audio()`) mono preserves 100% compatibility with `ESC-50` (`47.00%` Top-1) and existing checkpoints, while a separate `48d` `ModalityId::audio_spatial()` branch captures stereo `ILD`/`cos(IPD)`/`sin(IPD)`/`ITD` and leaves `spatial_frame = None` (plus orthogonal `absent_spatial_embedding`) on mono (`R-031`, `R-032`). On-demand Plane 2 beamforming (`ModalityId::audio_focus()`, `+29.82 dB` SNR gain, `R-034`) and detached Plane 3 `AcousticDetailBank` (24-probe coverage eviction + `rekey_all`, `R-009`, `R-035`) keep raw acoustic detail out of JEPA's autodiff graph.
+
+### D-010 — Closed-Form `f64` Ridge + Mean-Debiased Encoder Swaps with Zero-Residual Adapters & SDC
+- **Why:** Swapping an external encoder (`128d -> 512d`, rotated or shifted by modality gap `R-037`) must require zero core retraining. Dual/primal `f64` ridge alignment (`AlignedEncoderBridge::fit`) + `source_mean`/`target_mean` debiasing + zero-initialized residual `ModalAdapterModule::new_zero_residual` delivers `100.0%` top-1 alignment immediately on install, while `relative_representation` (`R-011`, `1.49e-7` rotation invariance) and `semantic_drift_compensation` (`R-038`) migrate historical prototypes without re-encoding raw media.
+
+### D-011 — ER-ACE Repulsion, Continual Backprop Unit Recycling, EMA Shadow & Pre/Post-Sleep Anchor Timing
+- **Why:** Online/sleep encoder adaptation must neither collide with old concepts nor lose plasticity. Adding ER-ACE asymmetric old-vs-new repulsion (`R-039`, gated by `!is_first_update` during sleep so Cycle-1 bootstrap nameless anchors are not double-counted), Continual Backprop low-utility unit recycling (`R-040`, zeroing `fc2` row for `0.00e0` direct perturbation), `EmaAdapterShadow` (`tau = 0.85`), and moving `SleepRetentionGate::refresh_domain_anchors` to pre-sleep + post-passing-sleep keeps `perceptual-demo` and `curriculum-demo` at `0` rollbacks and `100%` anchor retention.
 
 ---
 
@@ -203,7 +250,7 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 - [x] Baseline #0 captured on `data/sessions/live` (`noema eval` Suite v2, `bench-vram`, `curriculum-demo`).
 - [x] **M30a:** Surgical core fixes (`build_eeg_packet` indexed edges, $O(1)$ `label_for`, grounded unification protection, multi-branch min-distance surprise, `sync_data()` durability; `215/215` tests, `0` eval regressions).
 - [x] **M30b:** Honest GPU A/B benchmark (`VramMemoryIndex` GPU `topk` + `burn/fusion` shipped: `bench-vram` steady `-18.5%` / `-25.1%` Host B=1, `curriculum-demo` steady step `-26.7%`, `eval` `-10.4%`, `0` regressions).
-- [ ] **M31:** 3-Plane Mono+Stereo Audio + Swappable Non-Colliding Encoders.
+- [x] **M31:** 3-Plane Mono+Stereo Audio + Swappable Non-Colliding Encoders (`audio3p-demo` all 5 acts pass, `+29.82 dB` beamforming, `100.0%` `128d->512d` bridge top-1, `228/228` tests, `0` eval regressions).
 - [ ] **M28 / M29:** Flickr30k + Speech Commands / Clotho v2 + ConceptNet 5 + Sense-Gloss `WiC`.
 - [ ] **M32:** Grounded Affect & Homeostasis (Pain & Joy).
 - [ ] **M33:** Two-Plane System 1 (Non-Learning) / System 2 (Deliberate Learning).

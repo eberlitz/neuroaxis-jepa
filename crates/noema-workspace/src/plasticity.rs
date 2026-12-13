@@ -136,6 +136,19 @@ impl Default for SleepPlasticityConfig {
     }
 }
 
+/// Result of a bounded wake-time online micro-adaptation pass on a perceptual adapter (`M31`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnlineMicroAdaptReport {
+    pub modality: ModalityId,
+    pub samples: usize,
+    pub steps_run: usize,
+    pub loss_before: f32,
+    pub loss_after: f32,
+    pub mean_anchor_drift: f32,
+    pub anchor_retention: f32,
+    pub committed: bool,
+}
+
 /// Telemetry & introspection counters for lifelong neural sleep consolidation.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NeuralPlasticityStats {
@@ -354,6 +367,32 @@ impl SleepPlasticityEngine {
         });
     }
 
+    /// Registers a protected perceptual anchor for `modality` so subsequent sleep consolidation
+    /// and wake-time ER-ACE micro-adaptation preserve its representation without collision.
+    pub fn register_perceptual_anchor(
+        &mut self,
+        modality: ModalityId,
+        concept_id: ConceptId,
+        raw_features: Vec<f32>,
+        epoch: u64,
+    ) {
+        if raw_features.is_empty() || l2_norm(&raw_features) <= 1e-6 {
+            return;
+        }
+        let norm_raw = l2_normalize(&raw_features);
+        let anc_q = self.perceptual_anchors.entry(modality).or_default();
+        if !anc_q.iter().any(|a| a.concept_id == concept_id) {
+            if anc_q.len() >= MAX_PERCEPTUAL_ANCHORS_PER_MODALITY {
+                anc_q.pop_front();
+            }
+            anc_q.push_back(PerceptualAnchorEntry {
+                concept_id,
+                raw_features: norm_raw,
+                epoch,
+            });
+        }
+    }
+
     /// Rewrites buffered perceptual sample and anchor IDs after `UnifyConcepts` merges concepts.
     pub fn remap_unified_concepts(&mut self, memory: &AssociativeMemory) {
         for q in self.pending_perceptual_samples.values_mut() {
@@ -529,34 +568,62 @@ impl SleepPlasticityEngine {
                 .valid()
                 .to_device(&infer_device);
 
+            let (sm_inf, tm_inf) = adapters.mean_tensors(&modality, &infer_device);
+            let (sm_tr, tm_tr) = adapters.mean_tensors(&modality, &train_device);
+
             let b_anc = anchor_list.len();
-            let (anc_x_flat, teacher_anc_cpu, teacher_anc_tr) = if b_anc > 0 {
-                let mut af = Vec::with_capacity(b_anc * in_dim);
-                for a in &anchor_list {
-                    af.extend_from_slice(&a.raw_features);
-                }
-                let anc_x_inf = Tensor::<2>::from_data(
-                    TensorData::new(af.clone(), [b_anc, in_dim]),
-                    &infer_device,
-                );
-                let t_out = if is_first_update {
-                    crate::model::l2_normalize_rows(anc_x_inf.matmul(base_infer.clone()), d)
+            let (anc_x_flat, teacher_anc_cpu, teacher_anc_tr, er_ace_mask_tr, er_ace_pairs) =
+                if b_anc > 0 {
+                    let mut af = Vec::with_capacity(b_anc * in_dim);
+                    for a in &anchor_list {
+                        af.extend_from_slice(&a.raw_features);
+                    }
+                    let anc_x_inf = Tensor::<2>::from_data(
+                        TensorData::new(af.clone(), [b_anc, in_dim]),
+                        &infer_device,
+                    );
+                    let t_out = if is_first_update && sm_inf.is_none() && tm_inf.is_none() {
+                        crate::model::l2_normalize_rows(anc_x_inf.matmul(base_infer.clone()), d)
+                    } else {
+                        teacher_mod.forward_with_base_and_means(
+                            anc_x_inf,
+                            base_infer.clone(),
+                            sm_inf.clone(),
+                            tm_inf.clone(),
+                        )
+                    };
+                    let t_cpu = t_out
+                        .try_into_data()
+                        .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+                        .try_to_vec::<f32>()
+                        .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+                    let t_tr = Tensor::<2>::from_data(
+                        TensorData::new(t_cpu.clone(), [b_anc, d]),
+                        &train_device,
+                    );
+                    // ER-ACE asymmetric old-vs-new mask: 1.0 when live sample != anchor concept.
+                    let mut ace_mask = vec![0.0f32; b_live * b_anc];
+                    let mut ace_cnt = 0.0f32;
+                    for (i, s) in samples.iter().enumerate() {
+                        for (j, a) in anchor_list.iter().enumerate() {
+                            if s.concept_id != a.concept_id {
+                                ace_mask[i * b_anc + j] = 1.0;
+                                ace_cnt += 1.0;
+                            }
+                        }
+                    }
+                    let ace_mask_t = if ace_cnt > 0.0 {
+                        Some(Tensor::<2>::from_data(
+                            TensorData::new(ace_mask, [b_live, b_anc]),
+                            &train_device,
+                        ))
+                    } else {
+                        None
+                    };
+                    (af, t_cpu, Some(t_tr), ace_mask_t, ace_cnt)
                 } else {
-                    teacher_mod.forward_with_base(anc_x_inf, base_infer.clone())
+                    (Vec::new(), Vec::new(), None, None, 0.0)
                 };
-                let t_cpu = t_out
-                    .try_into_data()
-                    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
-                    .try_to_vec::<f32>()
-                    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-                let t_tr = Tensor::<2>::from_data(
-                    TensorData::new(t_cpu.clone(), [b_anc, d]),
-                    &train_device,
-                );
-                (af, t_cpu, Some(t_tr))
-            } else {
-                (Vec::new(), Vec::new(), None)
-            };
 
             let live_x_tr =
                 Tensor::<2>::from_data(TensorData::new(live_x_flat.clone(), [b_live, in_dim]), &train_device);
@@ -586,15 +653,20 @@ impl SleepPlasticityEngine {
             let mut loss_after = 0.0f32;
 
             for step_idx in 0..n_steps {
-                let pred_live = cand.forward_with_base(live_x_tr.clone(), base_train.clone());
+                let pred_live = cand.forward_with_base_and_means(
+                    live_x_tr.clone(),
+                    base_train.clone(),
+                    sm_tr.clone(),
+                    tm_tr.clone(),
+                );
                 let align_loss = (pred_live.clone() * live_t_tr.clone())
                     .sum_dim(1)
                     .mul_scalar(-1.0)
                     .add_scalar(1.0)
                     .mean();
 
-                let supervised_loss = if diff_pairs > 0.0 {
-                    let sim_mat = pred_live.clone().matmul(pred_live.transpose());
+                let mut supervised_loss = if diff_pairs > 0.0 {
+                    let sim_mat = pred_live.clone().matmul(pred_live.clone().transpose());
                     let margin = activation::relu(sim_mat.sub_scalar(0.25)) * diff_mask_tr.clone();
                     let contrast = margin.sum().div_scalar(diff_pairs);
                     align_loss + contrast * self.config.lambda_perceptual_contrast
@@ -602,8 +674,30 @@ impl SleepPlasticityEngine {
                     align_loss
                 };
 
+                // ER-ACE asymmetric old-vs-new repulsion (Caccia et al., ICLR 2022):
+                // pushes new concepts away from frozen prior-cycle anchor embeddings without
+                // double-counting intra-batch contrast on Cycle 1 bootstrap.
+                if !is_first_update {
+                    if let (Some(t_anc), Some(ace_mask)) = (&teacher_anc_tr, &er_ace_mask_tr) {
+                        if er_ace_pairs > 0.0 {
+                            let cross_sim = pred_live.matmul(t_anc.clone().detach().transpose());
+                            let hinge = activation::relu(cross_sim.sub_scalar(0.25))
+                                .square()
+                                * ace_mask.clone();
+                            let er_ace_loss = hinge.sum().div_scalar(er_ace_pairs);
+                            supervised_loss = supervised_loss
+                                + er_ace_loss * (self.config.lambda_perceptual_contrast * 0.75);
+                        }
+                    }
+                }
+
                 let total_loss = if let (Some(ax), Some(t_anc)) = (&anc_x_tr, &teacher_anc_tr) {
-                    let pred_anc = cand.forward_with_base(ax.clone(), base_train.clone());
+                    let pred_anc = cand.forward_with_base_and_means(
+                        ax.clone(),
+                        base_train.clone(),
+                        sm_tr.clone(),
+                        tm_tr.clone(),
+                    );
                     let row_drift = (pred_anc * t_anc.clone())
                         .sum_dim(1)
                         .mul_scalar(-1.0)
@@ -637,11 +731,16 @@ impl SleepPlasticityEngine {
                 cand = optimizer.step(self.config.perceptual_lr, cand, grad_params);
             }
 
-            let cand_valid = cand.valid().to_device(&infer_device);
+            let mut cand_valid = cand.valid().to_device(&infer_device);
             let live_x_inf =
                 Tensor::<2>::from_data(TensorData::new(live_x_flat, [b_live, in_dim]), &infer_device);
             let cand_live_flat = cand_valid
-                .forward_with_base(live_x_inf.clone(), base_infer.clone())
+                .forward_with_base_and_means(
+                    live_x_inf.clone(),
+                    base_infer.clone(),
+                    sm_inf.clone(),
+                    tm_inf.clone(),
+                )
                 .try_into_data()
                 .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
                 .try_to_vec::<f32>()
@@ -676,7 +775,12 @@ impl SleepPlasticityEngine {
                     &infer_device,
                 );
                 let cand_anc_flat = cand_valid
-                    .forward_with_base(anc_x_inf, base_infer)
+                    .forward_with_base_and_means(
+                        anc_x_inf,
+                        base_infer,
+                        sm_inf.clone(),
+                        tm_inf.clone(),
+                    )
                     .try_into_data()
                     .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
                     .try_to_vec::<f32>()
@@ -699,10 +803,15 @@ impl SleepPlasticityEngine {
                 }
                 (drift_sum / (b_anc as f32), (retained as f32) / (b_anc as f32))
             } else {
-                let teacher_live_out = if is_first_update {
-                    crate::model::l2_normalize_rows(live_x_inf.matmul(base_infer), d)
+                let teacher_live_out = if is_first_update && sm_inf.is_none() && tm_inf.is_none() {
+                    crate::model::l2_normalize_rows(live_x_inf.clone().matmul(base_infer), d)
                 } else {
-                    teacher_mod.forward_with_base(live_x_inf, base_infer)
+                    teacher_mod.forward_with_base_and_means(
+                        live_x_inf.clone(),
+                        base_infer,
+                        sm_inf.clone(),
+                        tm_inf.clone(),
+                    )
                 };
                 let teacher_live_flat = teacher_live_out
                     .try_into_data()
@@ -746,6 +855,27 @@ impl SleepPlasticityEngine {
                 && mean_drift <= self.config.max_perceptual_drift
                 && anchor_retention >= self.config.min_perceptual_anchor_retention
             {
+                // Continual Backpropagation (Dohare et al., Nature 2024): update unit utilities
+                // and recycle at most 1 mature low-utility unit (zero immediate output perturbation).
+                if let Ok(batch_u) = cand_valid.compute_unit_utilities(live_x_inf) {
+                    if let Some(managed) = adapters.get_mut(&modality) {
+                        for (u_ema, &bu) in managed.unit_utility.iter_mut().zip(batch_u.iter()) {
+                            *u_ema = 0.90 * *u_ema + 0.10 * bu;
+                        }
+                        for age in &mut managed.unit_age {
+                            *age = age.saturating_add(1);
+                        }
+                        let seed = self.perceptual_updates.wrapping_add(managed.updates).wrapping_add(1);
+                        if let Ok(Some(_)) = cand_valid.recycle_lowest_utility_unit(
+                            &mut managed.unit_utility,
+                            &mut managed.unit_age,
+                            4,
+                            seed,
+                        ) {
+                            managed.units_recycled = managed.units_recycled.saturating_add(1);
+                        }
+                    }
+                }
                 adapters.install_adapted(&modality, cand_valid, device)?;
                 for (cid, new_p) in updated_protos {
                     memory.update_perceptual_embedding(cid, modality.clone(), new_p, true)?;
@@ -777,6 +907,372 @@ impl SleepPlasticityEngine {
         }
 
         Ok(emitted)
+    }
+
+    /// Bounded wake-time online micro-adaptation (`3..=6` AdamW steps, tight drift cap `<= 0.12`,
+    /// ER-ACE old-vs-new repulsion against frozen anchors, instant rollback on violation).
+    ///
+    /// Adapts ONLY the modal adapter for `modality` to unforeseen `(concept_id, raw_features, target_vec)`
+    /// data without touching `noema`'s frozen 512d core or colliding with existing anchor concepts.
+    pub fn adapt_perceptual_online_micro(
+        &mut self,
+        modality: &ModalityId,
+        novel_pairs: &[(ConceptId, Vec<f32>, Vec<f32>)],
+        adapters: &mut PerceptualAdapterBank,
+        memory: &mut AssociativeMemory,
+        device: &Device,
+        max_steps: usize,
+    ) -> Result<OnlineMicroAdaptReport, WorkspaceError> {
+        let d = self.dim;
+        if novel_pairs.is_empty() {
+            return Ok(OnlineMicroAdaptReport {
+                modality: modality.clone(),
+                samples: 0,
+                steps_run: 0,
+                loss_before: 0.0,
+                loss_after: 0.0,
+                mean_anchor_drift: 0.0,
+                anchor_retention: 1.0,
+                committed: false,
+            });
+        }
+        let in_dim = novel_pairs[0].1.len();
+        if in_dim == 0 {
+            return Err(WorkspaceError::InvalidConfig(
+                "online micro-adapt requires non-empty raw_features".to_string(),
+            ));
+        }
+        let samples: Vec<(ConceptId, Vec<f32>, Vec<f32>)> = novel_pairs
+            .iter()
+            .filter(|(_, raw, tgt)| raw.len() == in_dim && tgt.len() == d)
+            .map(|(cid, raw, tgt)| {
+                let canonical = memory.canonical_id(*cid);
+                (canonical, l2_normalize(raw), l2_normalize(tgt))
+            })
+            .collect();
+        if samples.is_empty() {
+            return Ok(OnlineMicroAdaptReport {
+                modality: modality.clone(),
+                samples: 0,
+                steps_run: 0,
+                loss_before: 0.0,
+                loss_after: 0.0,
+                mean_anchor_drift: 0.0,
+                anchor_retention: 1.0,
+                committed: false,
+            });
+        }
+
+        let infer_device = device.clone().without_autodiff();
+        let train_device = device.clone().autodiff();
+        adapters.ensure_adapter(modality, in_dim, d, &infer_device)?;
+        let base_infer = adapters.base_tensor(modality, &infer_device)?;
+        let base_train = adapters.base_tensor(modality, &train_device)?;
+        let (sm_inf, tm_inf) = adapters.mean_tensors(modality, &infer_device);
+        let (sm_tr, tm_tr) = adapters.mean_tensors(modality, &train_device);
+
+        let managed_ref = adapters
+            .get(modality)
+            .ok_or_else(|| WorkspaceError::InvalidConfig(format!("missing adapter '{modality}'")))?;
+        let is_first_update = managed_ref.updates == 0;
+        let teacher_mod = managed_ref
+            .module
+            .clone()
+            .valid()
+            .to_device(&infer_device);
+
+        let b_live = samples.len();
+        let mut live_x_flat = Vec::with_capacity(b_live * in_dim);
+        let mut live_t_flat = Vec::with_capacity(b_live * d);
+        for (_, raw, tgt) in &samples {
+            live_x_flat.extend_from_slice(raw);
+            live_t_flat.extend_from_slice(tgt);
+        }
+
+        let mut diff_mask_flat = vec![0.0f32; b_live * b_live];
+        let mut diff_pairs = 0.0f32;
+        for i in 0..b_live {
+            for j in 0..b_live {
+                if samples[i].0 != samples[j].0 {
+                    diff_mask_flat[i * b_live + j] = 1.0;
+                    diff_pairs += 1.0;
+                }
+            }
+        }
+
+        let anchor_list: Vec<PerceptualAnchorEntry> = self
+            .perceptual_anchors
+            .get(modality)
+            .map(|q| {
+                q.iter()
+                    .filter(|a| a.raw_features.len() == in_dim)
+                    .map(|a| PerceptualAnchorEntry {
+                        concept_id: memory.canonical_id(a.concept_id),
+                        raw_features: a.raw_features.clone(),
+                        epoch: a.epoch,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let b_anc = anchor_list.len();
+        let (anc_x_flat, teacher_anc_cpu, teacher_anc_tr, er_ace_mask_tr, er_ace_pairs) =
+            if b_anc > 0 {
+                let mut af = Vec::with_capacity(b_anc * in_dim);
+                for a in &anchor_list {
+                    af.extend_from_slice(&a.raw_features);
+                }
+                let anc_x_inf = Tensor::<2>::from_data(
+                    TensorData::new(af.clone(), [b_anc, in_dim]),
+                    &infer_device,
+                );
+                let t_out = if is_first_update && sm_inf.is_none() && tm_inf.is_none() {
+                    crate::model::l2_normalize_rows(anc_x_inf.matmul(base_infer.clone()), d)
+                } else {
+                    teacher_mod.forward_with_base_and_means(
+                        anc_x_inf,
+                        base_infer.clone(),
+                        sm_inf.clone(),
+                        tm_inf.clone(),
+                    )
+                };
+                let t_cpu = t_out
+                    .try_into_data()
+                    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+                    .try_to_vec::<f32>()
+                    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+                let t_tr = Tensor::<2>::from_data(
+                    TensorData::new(t_cpu.clone(), [b_anc, d]),
+                    &train_device,
+                );
+                let mut ace_mask = vec![0.0f32; b_live * b_anc];
+                let mut ace_cnt = 0.0f32;
+                for (i, (cid, _, _)) in samples.iter().enumerate() {
+                    for (j, a) in anchor_list.iter().enumerate() {
+                        if *cid != a.concept_id {
+                            ace_mask[i * b_anc + j] = 1.0;
+                            ace_cnt += 1.0;
+                        }
+                    }
+                }
+                let ace_mask_t = if ace_cnt > 0.0 {
+                    Some(Tensor::<2>::from_data(
+                        TensorData::new(ace_mask, [b_live, b_anc]),
+                        &train_device,
+                    ))
+                } else {
+                    None
+                };
+                (af, t_cpu, Some(t_tr), ace_mask_t, ace_cnt)
+            } else {
+                (Vec::new(), Vec::new(), None, None, 0.0)
+            };
+
+        let live_x_tr = Tensor::<2>::from_data(
+            TensorData::new(live_x_flat.clone(), [b_live, in_dim]),
+            &train_device,
+        );
+        let live_t_tr =
+            Tensor::<2>::from_data(TensorData::new(live_t_flat, [b_live, d]), &train_device);
+        let diff_mask_tr = Tensor::<2>::from_data(
+            TensorData::new(diff_mask_flat, [b_live, b_live]),
+            &train_device,
+        );
+        let anc_x_tr = if b_anc > 0 {
+            Some(Tensor::<2>::from_data(
+                TensorData::new(anc_x_flat.clone(), [b_anc, in_dim]),
+                &train_device,
+            ))
+        } else {
+            None
+        };
+
+        let mut cand = teacher_mod.clone().valid().to_device(&train_device).train();
+        let mut optimizer = AdamWConfig::new()
+            .with_weight_decay(1e-4)
+            .with_grad_clipping(Some(GradientClippingConfig::Norm(0.75)))
+            .init();
+
+        let steps = max_steps.clamp(3, 6);
+        let micro_lr = (self.config.perceptual_lr * 0.5).min(0.004);
+        let mut loss_before = 0.0f32;
+        let mut loss_after = 0.0f32;
+
+        for step_idx in 0..steps {
+            let pred_live = cand.forward_with_base_and_means(
+                live_x_tr.clone(),
+                base_train.clone(),
+                sm_tr.clone(),
+                tm_tr.clone(),
+            );
+            let align_loss = (pred_live.clone() * live_t_tr.clone())
+                .sum_dim(1)
+                .mul_scalar(-1.0)
+                .add_scalar(1.0)
+                .mean();
+
+            let mut supervised_loss = if diff_pairs > 0.0 {
+                let sim_mat = pred_live.clone().matmul(pred_live.clone().transpose());
+                let margin = activation::relu(sim_mat.sub_scalar(0.25)) * diff_mask_tr.clone();
+                align_loss + margin.sum().div_scalar(diff_pairs) * self.config.lambda_perceptual_contrast
+            } else {
+                align_loss
+            };
+
+            if let (Some(t_anc), Some(ace_mask)) = (&teacher_anc_tr, &er_ace_mask_tr) {
+                if er_ace_pairs > 0.0 {
+                    let cross_sim = pred_live.matmul(t_anc.clone().detach().transpose());
+                    let hinge = activation::relu(cross_sim.sub_scalar(0.25)).square()
+                        * ace_mask.clone();
+                    supervised_loss = supervised_loss
+                        + hinge.sum().div_scalar(er_ace_pairs)
+                            * (self.config.lambda_perceptual_contrast * 1.25);
+                }
+            }
+
+            let total_loss = if let (Some(ax), Some(t_anc)) = (&anc_x_tr, &teacher_anc_tr) {
+                let pred_anc = cand.forward_with_base_and_means(
+                    ax.clone(),
+                    base_train.clone(),
+                    sm_tr.clone(),
+                    tm_tr.clone(),
+                );
+                let distill = (pred_anc * t_anc.clone())
+                    .sum_dim(1)
+                    .mul_scalar(-1.0)
+                    .add_scalar(1.0)
+                    .mean();
+                supervised_loss.clone() + distill * (self.config.lambda_perceptual_distill * 1.5)
+            } else {
+                supervised_loss.clone()
+            };
+
+            if step_idx == 0 || step_idx + 1 == steps {
+                let sv = supervised_loss
+                    .try_into_scalar::<f32>()
+                    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+                if step_idx == 0 {
+                    loss_before = sv;
+                }
+                loss_after = sv;
+            }
+
+            let grads = total_loss.backward();
+            let grad_params = GradientsParams::from_grads(grads, &cand);
+            cand = optimizer.step(micro_lr, cand, grad_params);
+        }
+
+        let cand_valid = cand.valid().to_device(&infer_device);
+        let live_x_inf =
+            Tensor::<2>::from_data(TensorData::new(live_x_flat, [b_live, in_dim]), &infer_device);
+        let cand_live_flat = cand_valid
+            .forward_with_base_and_means(
+                live_x_inf.clone(),
+                base_infer.clone(),
+                sm_inf.clone(),
+                tm_inf.clone(),
+            )
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+
+        let mut sum_by_cid: HashMap<ConceptId, Vec<f32>> = HashMap::new();
+        for (i, (cid, _, _)) in samples.iter().enumerate() {
+            if let Some(vec_i) = cand_live_flat.get(i * d..(i + 1) * d) {
+                let acc = sum_by_cid.entry(*cid).or_insert_with(|| vec![0.0; d]);
+                for (dst, &src) in acc.iter_mut().zip(vec_i.iter()) {
+                    *dst += src;
+                }
+            }
+        }
+        let updated_protos: HashMap<ConceptId, Vec<f32>> = sum_by_cid
+            .into_iter()
+            .map(|(cid, acc)| (cid, l2_normalize(&acc)))
+            .collect();
+
+        let mut proto_map: HashMap<ConceptId, Vec<f32>> =
+            memory.modality_prototypes_for(modality).into_iter().collect();
+        for (cid, new_p) in &updated_protos {
+            proto_map.insert(*cid, new_p.clone());
+        }
+        let proto_list: Vec<(ConceptId, Vec<f32>)> = proto_map.into_iter().collect();
+
+        let (mean_drift, anchor_retention) = if b_anc > 0 {
+            let anc_x_inf = Tensor::<2>::from_data(
+                TensorData::new(anc_x_flat, [b_anc, in_dim]),
+                &infer_device,
+            );
+            let cand_anc_flat = cand_valid
+                .forward_with_base_and_means(anc_x_inf, base_infer, sm_inf, tm_inf)
+                .try_into_data()
+                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+                .try_to_vec::<f32>()
+                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+            let mut drift_sum = 0.0f32;
+            let mut retained = 0usize;
+            for (i, a) in anchor_list.iter().enumerate() {
+                let c_vec = &cand_anc_flat[i * d..(i + 1) * d];
+                let t_vec = &teacher_anc_cpu[i * d..(i + 1) * d];
+                drift_sum += 1.0 - cosine_similarity(c_vec, t_vec);
+                let best_cid = proto_list
+                    .iter()
+                    .max_by(|(_, pa), (_, pb)| {
+                        cosine_similarity(c_vec, pa).total_cmp(&cosine_similarity(c_vec, pb))
+                    })
+                    .map(|(cid, _)| *cid);
+                if best_cid == Some(a.concept_id) {
+                    retained += 1;
+                }
+            }
+            (drift_sum / (b_anc as f32), (retained as f32) / (b_anc as f32))
+        } else {
+            let teacher_live_out = if is_first_update && sm_inf.is_none() && tm_inf.is_none() {
+                crate::model::l2_normalize_rows(live_x_inf.matmul(base_infer), d)
+            } else {
+                teacher_mod.forward_with_base_and_means(live_x_inf, base_infer, sm_inf, tm_inf)
+            };
+            let teacher_live_flat = teacher_live_out
+                .try_into_data()
+                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+                .try_to_vec::<f32>()
+                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+            let mut drift_sum = 0.0f32;
+            for i in 0..b_live {
+                let c_vec = &cand_live_flat[i * d..(i + 1) * d];
+                let t_vec = &teacher_live_flat[i * d..(i + 1) * d];
+                drift_sum += 1.0 - cosine_similarity(c_vec, t_vec);
+            }
+            (drift_sum / (b_live.max(1) as f32), 1.0)
+        };
+
+        let tight_drift_cap = 0.12f32;
+        let min_ret = if b_anc > 0 { 0.95f32 } else { 0.0 };
+        let committed = loss_after.is_finite()
+            && mean_drift.is_finite()
+            && mean_drift <= tight_drift_cap
+            && anchor_retention >= min_ret;
+
+        if committed {
+            adapters.install_adapted(modality, cand_valid, device)?;
+            for (cid, new_p) in updated_protos {
+                memory.update_perceptual_embedding(cid, modality.clone(), new_p, true)?;
+            }
+            self.perceptual_updates = self.perceptual_updates.saturating_add(1);
+        } else {
+            self.perceptual_rollbacks = self.perceptual_rollbacks.saturating_add(1);
+        }
+
+        Ok(OnlineMicroAdaptReport {
+            modality: modality.clone(),
+            samples: b_live,
+            steps_run: steps,
+            loss_before,
+            loss_after,
+            mean_anchor_drift: mean_drift,
+            anchor_retention,
+            committed,
+        })
     }
 
     /// Resets the running scene context EMA (e.g. upon finishing sleep consolidation).
@@ -2508,5 +3004,55 @@ mod tests {
             d_fwd + 0.01 < d_bwd,
             "expected sleep temporal replay to make progress head asymmetric d(early->late) < d(late->early): d_fwd={d_fwd:.4}, d_bwd={d_bwd:.4}"
         );
+    }
+
+    #[test]
+    fn online_micro_adapt_commits_novel_class_without_anchor_collision() {
+        let device = Device::flex();
+        device.seed(303);
+        let dim = 32usize;
+        let in_dim = 24usize;
+        let modality = ModalityId::audio();
+        let mut mem = seed_english_lexicon(dim);
+        let mut adapters = PerceptualAdapterBank::new();
+        let mut engine = SleepPlasticityEngine::new(dim, SleepPlasticityConfig::default());
+
+        let cids: Vec<ConceptId> = mem.concept_order().iter().copied().take(4).collect();
+        // Seed 3 anchor concepts with stored prototypes & anchor entries.
+        for (idx, &cid) in cids[..3].iter().enumerate() {
+            let raw = deterministic_unit_vec(stable_hash(format!("anc_raw_{idx}").as_bytes()), in_dim);
+            let proj = adapters
+                .project_embedding(&modality, &raw, dim, &device)
+                .expect("base proj");
+            mem.update_perceptual_embedding(cid, modality.clone(), proj, true)
+                .expect("store anchor proto");
+            engine.observe_perceptual_sample(modality.clone(), raw.clone(), cid, 0.9, false, idx as u64 + 1);
+            engine.register_perceptual_anchor(modality.clone(), cid, raw, idx as u64 + 1);
+        }
+
+        // Introduce an unforeseen 4th concept and run bounded online micro-adaptation.
+        let novel_cid = cids[3];
+        let novel_raw = deterministic_unit_vec(stable_hash(b"novel_sound_raw"), in_dim);
+        let novel_tgt = mem
+            .concept_embedding(novel_cid)
+            .map(l2_normalize)
+            .unwrap_or_else(|| deterministic_unit_vec(stable_hash(b"novel_tgt"), dim));
+
+        let report = engine
+            .adapt_perceptual_online_micro(
+                &modality,
+                &[(novel_cid, novel_raw, novel_tgt)],
+                &mut adapters,
+                &mut mem,
+                &device,
+                5,
+            )
+            .expect("online micro-adapt");
+
+        assert_eq!(report.steps_run, 5);
+        assert!(report.committed, "expected micro-adapt to commit: {report:?}");
+        assert!(report.mean_anchor_drift <= 0.12, "drift={}", report.mean_anchor_drift);
+        assert!(report.anchor_retention >= 0.95, "retention={}", report.anchor_retention);
+        assert!(report.loss_after <= report.loss_before + 1e-4);
     }
 }
