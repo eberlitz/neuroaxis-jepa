@@ -16,6 +16,7 @@ pub mod hardware_bridge;
 pub mod inner_voice;
 pub mod input_pipeline;
 pub mod ipc;
+pub mod language_learner;
 pub mod mcp;
 pub mod model;
 pub mod neural_encoders;
@@ -28,6 +29,7 @@ pub mod planner;
 pub mod plasticity;
 pub mod policy;
 pub mod qa;
+pub mod reasoning;
 pub mod retention_gate;
 pub mod rim;
 pub mod runtime;
@@ -163,7 +165,17 @@ pub use discourse::{
     try_induce_typed_relations,
 };
 pub use ipc::{IpcClient, IpcEvent, IpcRequest, IpcResponse, IpcServer, IpcSubscription};
+pub use language_learner::{
+    CslsAlignmentReport, DiscoveredSuffix, LanguageSelfLearner, PivotObservationReport,
+    build_ppmi_embeddings, csls_score,
+};
 pub use mcp::NoemaMcpProxy;
+pub use reasoning::{
+    AbstractReasoner, ActionRole, AgentCommandRequest, AgentCommandResult, AnalogyResult,
+    CognitiveGoal, CommandPolicy, ConceptAbstraction, EpisodicWorldState, GoalStatus,
+    HypothesisVerdict, ReasoningChain, ReasoningStep, S2GoalStack, SandboxedCommandExecutor,
+    classify_episode_action_role, resolve_episodic_entity_location, trace_episodic_world_state,
+};
 pub use retention_gate::{
     MemoryAnchorSnapshot, RetentionDomain, SleepRetentionConfig, SleepRetentionGate,
     SleepRetentionReport,

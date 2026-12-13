@@ -1561,11 +1561,56 @@ fn answer_episodic_location(
     let is_pt = lang.as_str() == "pt";
     let lbl = clean_label(&memory.label_for(cid, lang));
 
-    let latest_target_ep = memory
-        .episodes()
-        .iter()
-        .rev()
-        .find(|ep| episode_contains_any(memory, ep, &all_targets))?;
+    if let Some((loc_cid, loc_epoch, loc_w, carrier_opt)) =
+        crate::reasoning::resolve_episodic_entity_location_in_lang(memory, lang, &all_targets)
+    {
+        let loc_lbl = clean_label(&memory.label_for(loc_cid, lang));
+        let is_physical_obj = memory
+            .concept(cid)
+            .is_some_and(|n| n.category == SemanticCategory::PhysicalObject);
+        let (answer, active_concepts) = if is_physical_obj {
+            if let Some(carrier_cid) = carrier_opt {
+                let carrier_lbl = clean_label(&memory.label_for(carrier_cid, lang));
+                let ans = if is_pt {
+                    format!("{lbl} estava com {carrier_lbl} em {loc_lbl} (época {loc_epoch}).")
+                } else {
+                    format!("{lbl} was last with {carrier_lbl} at {loc_lbl} (epoch {loc_epoch}).")
+                };
+                (
+                    ans,
+                    vec![
+                        (cid, 0.95),
+                        (loc_cid, loc_w.clamp(0.75, 1.0)),
+                        (carrier_cid, 0.80),
+                    ],
+                )
+            } else {
+                let ans = if is_pt {
+                    format!("{lbl} foi visto por último em {loc_lbl} (época {loc_epoch}).")
+                } else {
+                    format!("{lbl} was last seen at {loc_lbl} (epoch {loc_epoch}).")
+                };
+                (ans, vec![(cid, 0.95), (loc_cid, loc_w.clamp(0.75, 1.0))])
+            }
+        } else {
+            let ans = if is_pt {
+                format!("{lbl} foi visto por último em {loc_lbl} (época {loc_epoch}).")
+            } else {
+                format!("{lbl} was last seen at {loc_lbl} (epoch {loc_epoch}).")
+            };
+            (ans, vec![(cid, 0.95), (loc_cid, loc_w.clamp(0.75, 1.0))])
+        };
+        return Some(MemoryQaResult {
+            kind: MemoryQueryKind::WhereLocated {
+                surface: surface.to_string(),
+                target: Some(cid),
+            },
+            answer,
+            active_concepts,
+            target_concept: Some(cid),
+            grounded: true,
+        });
+    }
 
     let latest_direct_loc = memory.episodes().iter().rev().find_map(|ep| {
         if !episode_contains_any(memory, ep, &all_targets) {
@@ -1575,78 +1620,6 @@ fn answer_episodic_location(
             episode_top_category_concept(memory, ep, SemanticCategory::Location, &all_targets)?;
         Some((ep.origin_epoch, loc_cid, loc_w))
     });
-
-    let is_physical_obj = memory
-        .concept(cid)
-        .is_some_and(|n| n.category == SemanticCategory::PhysicalObject);
-
-    if is_physical_obj {
-        if let Some((carrier_cid, _)) = episode_top_category_concept(
-            memory,
-            latest_target_ep,
-            SemanticCategory::LivingBeing,
-            &all_targets,
-        ) {
-            let carrier_targets = [carrier_cid];
-            let carrier_loc_after = memory.episodes().iter().rev().find_map(|ep| {
-                if ep.origin_epoch < latest_target_ep.origin_epoch
-                    || !episode_contains_any(memory, ep, &carrier_targets)
-                {
-                    return None;
-                }
-                let (loc_cid, loc_w) = episode_top_category_concept(
-                    memory,
-                    ep,
-                    SemanticCategory::Location,
-                    &carrier_targets,
-                )?;
-                Some((ep.origin_epoch, loc_cid, loc_w))
-            });
-            let carrier_loc = carrier_loc_after.or_else(|| {
-                memory.episodes().iter().rev().find_map(|ep| {
-                    if !episode_contains_any(memory, ep, &carrier_targets) {
-                        return None;
-                    }
-                    let (loc_cid, loc_w) = episode_top_category_concept(
-                        memory,
-                        ep,
-                        SemanticCategory::Location,
-                        &carrier_targets,
-                    )?;
-                    Some((ep.origin_epoch, loc_cid, loc_w))
-                })
-            });
-            if let Some((loc_epoch, loc_cid, loc_w)) = carrier_loc {
-                let direct_is_newer = latest_direct_loc
-                    .is_some_and(|(d_epoch, _, _)| d_epoch >= loc_epoch && d_epoch >= latest_target_ep.origin_epoch);
-                if !direct_is_newer {
-                    let carrier_lbl = clean_label(&memory.label_for(carrier_cid, lang));
-                    let loc_lbl = clean_label(&memory.label_for(loc_cid, lang));
-                    let answer = if is_pt {
-                        format!(
-                            "{lbl} estava com {carrier_lbl} em {loc_lbl} (época {loc_epoch})."
-                        )
-                    } else {
-                        format!("{lbl} was last with {carrier_lbl} at {loc_lbl} (epoch {loc_epoch}).")
-                    };
-                    return Some(MemoryQaResult {
-                        kind: MemoryQueryKind::WhereLocated {
-                            surface: surface.to_string(),
-                            target: Some(cid),
-                        },
-                        answer,
-                        active_concepts: vec![
-                            (cid, 0.95),
-                            (loc_cid, loc_w.clamp(0.75, 1.0)),
-                            (carrier_cid, 0.80),
-                        ],
-                        target_concept: Some(cid),
-                        grounded: true,
-                    });
-                }
-            }
-        }
-    }
 
     let (loc_epoch, loc_cid, loc_w) = latest_direct_loc?;
     let loc_lbl = clean_label(&memory.label_for(loc_cid, lang));

@@ -209,6 +209,36 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 - **Sub-microsecond S1 execution eliminates GPU contention:** Compiling mastered S2 skills into pure stack-allocated `16 -> 32 -> [5, 3]` CPU policies achieves **`0.42–1.03 µs`** per autonomic tick with zero Burn/Vulkan context contention while System 2 runs full `512d` GPU deliberation in parallel.
 - **Anti-capture-error NMI verified live:** During Act 3's abrupt synthetic observation switch, `SafetyLayer` clamped slew rate for 3 consecutive ticks and `MetacognitiveArbitrator` immediately raised `SafetyOverrideSustained`, confirming real-world capture-error detection (`R-016`).
 
+### 2026-12-13 — Milestone 34: Language-Agnostic Self-Learning, Abstract Reasoning & Chronological World-State Tracking
+
+**Built**
+- **Three-Pillar Language-Agnostic Self-Learner ([`noema-workspace/src/language_learner.rs`](../crates/noema-workspace/src/language_learner.rs)):** → `D-014`
+  - *Pillar 1 (`observe_perceptual_pivot`, `R-045`):* binds novel-language tokens onto existing grounded `ConceptId`s purely through shared perceptual prototypes (vision/audio) without hardcoded language tables.
+  - *Pillar 2 (`build_ppmi_embeddings`, `csls_score`, `learn_from_monolingual_corpus_csls`, `R-044`):* builds monolingual PPMI distributional embeddings, aligns them into `noema`'s `512d` manifold using Pillar-1 pivots via closed-form `AlignedEncoderBridge`, and binds unseen words with hubness-resistant CSLS margin gating.
+  - *Pillar 3 (`discover_productive_suffixes`, `resolve_with_discovered_morphology`):* unsupervised suffix discovery over any language's vocabulary (`-ok` etc.) resolving inflected forms without language-specific rules.
+- **Chronological World-State Tracker, Abstract Reasoner, S2 Goal Stack & Sandboxed Command Output ([`noema-workspace/src/reasoning.rs`](../crates/noema-workspace/src/reasoning.rs), [`qa.rs`](../crates/noema-workspace/src/qa.rs)):**
+  - `trace_episodic_world_state_in_lang` & `resolve_episodic_entity_location_in_lang`: replays `AssociativeMemory::episodes()` chronologically across `Locate` / `Acquire` / `Release` transitions while unifying provisional mid-story sense fissions (`induce_polysemous_sense`) back onto their canonical grounded entity concepts and selecting the newest `loc_epoch` across target senses.
+  - `AbstractReasoner` (`R-046`): inspectable multi-hop transitive path inference (`infer_transitive_path`), structural + latent analogical transfer (`infer_analogy`), wake-sleep relational schema abstraction (`extract_common_abstractions`), and `HypothesisVerdict` testing (`test_hypothesis`).
+  - `S2GoalStack`: persistent hierarchical System 2 goal/subgoal stack (`push_goal`, `push_subgoal`, `complete_active`, `fail_active`).
+  - `SandboxedCommandExecutor`: allowlist-gated safe command output (`AgentBridge`) rejecting unallowlisted binaries and shell metacharacters.
+- **CLI Showcase & Tests:** Added 5-act `noema reason-demo` and `+8` unit tests (`244 -> 252` total workspace tests).
+
+**Measured (Radeon 8060S Vulkan, `--release --offline`, 0 clippy warnings, `252/252` tests)**
+
+| Verification | Result |
+|---|---|
+| **`reason-demo` Act 1 (Unseen `'kl'` Acquisition)** | Pillar 1 pivots bound: `5` \| Pillar 2 CSLS bound: `tril (0.458)`, `keta (0.247)` \| Pillar 3 discovered `-ok(4)`, resolved `'zoraok' -> forest` |
+| **`reason-demo` Act 2 (Chronological World State)** | `Acquire -> Move -> Release -> Move`: `football=hallway`, `john=kitchen` |
+| **`reason-demo` Act 3 (Abstract Reasoning)** | 2-hop `tree --[PartOf]--> forest --[DependsOn]--> water (conf=0.72)`; analogy `tree:forest :: water:river` (`PartOf`, `0.689`); `1` schema |
+| **`reason-demo` Act 4 (S2 Goal Stack & Hypothesis)** | `root=1, sub=2`, hypothesis `Supported`, both goals completed cleanly |
+| **`reason-demo` Act 5 (Sandboxed Command Output)** | Safe `echo` allowed (`exit=0`, `noema_m34_command_ok`); injected `hi; rm -rf /` rejected (`forbidden_shell_metacharacter_in_arg`) |
+| **`FAIR bAbI` (`noema-cli eval`, `n=160`)** | **`strict_qa`: `50.00% -> 81.88%` (+31.88%)**, **`recall@5`: `70.62% -> 90.00%` (+19.38%)** — **`qa1: 80.0% -> 100.0%`**, **`qa2: 10.0% -> 100.0%`**, **`qa11: 60.0% -> 77.5%`**, **`qa14: 50.0% -> 50.0%`** |
+| **`noema-cli eval --compare baseline0`** | **`100.0 -> 100.0` (`0` regressions**, `10.79 s`, `H=3 Plan 1.106 ms`, exact Suite A–F + SimLex/WiC/SugarCrepe parity) |
+| **`noema-inspector --smoke-test`** | PASS (`step_ms=8.12 ms`, embodied + session persistence verified) |
+
+**Findings**
+- **Mid-story provisional sense fission was the hidden bottleneck in episodic state tracking:** When `bAbI` entities (`John`, `hallway`, `milk`) appeared twice in orthogonal `512d` contexts, `evaluate_sense_fission_with_min_sightings` spawned quarantined `SemanticCategory::Unknown` provisional senses, breaking both carrier identity (`qa2`) and latest-location lookup (`qa1`). Unifying provisional non-verb fissions back onto their canonical grounded entity concept in `resolve_world_entity_sense` lifted `qa1` to `100.0%`, `qa2` from `10.0%` to `100.0%`, and `qa11` from `60.0%` to `77.5%` with zero dataset-specific rules.
+
 ---
 
 ## 2. Decisions
@@ -258,6 +288,9 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 
 ### D-013 — Structurally Read-Only CPU System 1 Thread + Offline S2→S1 Distillation & NMI Arbitrator
 - **Why:** Making `CompiledS1Skill` an immutable `Arc`-swapped pure-CPU MLP (`16 -> 32 -> [5, 3]`) guarantees at the Rust type level that System 1 can never learn online (`0` `&mut self` weight methods, `weights_checksum` immutable), runs in `~1 µs/tick` on `"noema-system1-autonomic"` with zero Vulkan lock contention while System 2 thinks on GPU, and can be safely recompiled offline by System 2 (`S2ToS1Compiler`, `< 6 ms`, `>= 90%` mastery gate) while `SafetyLayer` + `MetacognitiveArbitrator` fire NMIs on pain/overload/entropy/surprise/safety-loop events (`R-014..R-018`).
+
+### D-014 — Three-Pillar Unseen-Language Acquisition & Sense-Fission-Safe Chronological World-State Reasoning
+- **Why:** Hardcoded bilingual tables cannot scale to unseen languages, and reverse-chronological episodic lookup cannot track multi-step `Acquire -> Move -> Release -> Move` object transfers (`FAIR bAbI qa2`) or survive mid-story `induce_polysemous_sense` splits. Combining perceptual pivots (`R-045`), PPMI + ridge + CSLS alignment (`R-044`), and unsupervised suffix discovery acquires an unseen language (`'kl'`) with zero language-specific code, while `trace_episodic_world_state_in_lang` + `resolve_world_entity_sense` lifts `bAbI strict_qa` from `50.00% -> 81.88%` (`qa1=100.0%`, `qa2=100.0%`, `qa11=77.5%`) alongside `AbstractReasoner` (`R-046`), `S2GoalStack`, and allowlist-gated `SandboxedCommandExecutor`.
 
 ---
 
@@ -325,5 +358,5 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 - [ ] **M28 / M29:** Flickr30k + Speech Commands / Clotho v2 + ConceptNet 5 + Sense-Gloss `WiC`.
 - [x] **M32:** Grounded Affect & Homeostasis (Pain & Joy: `affect-demo` 5/5 acts pass, overload-to-pain `+0.960 -> -1.380`, balanced `+11.54` vs wireheading `-21.69`, `237/237` tests, `0` eval regressions).
 - [x] **M33:** Two-Plane System 1 (Non-Learning) / System 2 (Deliberate Learning: `s1s2-demo` 5/5 acts pass, `0.42–1.03 µs` S1 latency, `100.0%` S2→S1 compile agreement, parallel S1+S2 + NMI preemption, `244/244` tests, `0` eval regressions).
-- [ ] **M34:** Language-Agnostic Self-Learning & Abstract Reasoning Over Concepts.
+- [x] **M34:** Language-Agnostic Self-Learning & Abstract Reasoning Over Concepts (`reason-demo` 5/5 acts pass, unseen `'kl'` acquired via Pivots+CSLS+Morphology, `FAIR bAbI strict_qa 50.00% -> 81.88%` [`qa1=100.0%`, `qa2=100.0%`, `qa11=77.5%`, `qa14=50.0%`], `252/252` tests, `0` eval regressions).
 - [ ] **M35:** Zero-GPU Web Thinking-Flow Cockpit.

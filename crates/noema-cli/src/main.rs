@@ -95,6 +95,7 @@ fn main() -> ExitCode {
         "audio3p-demo" => run_audio3p_demo(),
         "affect-demo" => run_affect_demo(),
         "s1s2-demo" => run_s1s2_demo(),
+        "reason-demo" => run_reason_demo(),
         "stream-demo" => run_stream_demo(&args[2..]),
         "speech-demo" => run_speech_demo(&args[2..]),
         "discourse-demo" => run_discourse_demo(&args[2..]),
@@ -157,6 +158,7 @@ fn print_usage() {
     println!("  noema audio3p-demo                             Run M31 3-plane stereo/mono audio, beamforming, detail bank & swappable encoder alignment demo");
     println!("  noema affect-demo                              Run M32 grounded pain/joy homeostasis, overload-to-pain inversion, anti-wireheading & drive demo");
     println!("  noema s1s2-demo                                Run M33 two-plane System 1 (read-only autonomic) / System 2 (deliberate) & NMI arbitrator demo");
+    println!("  noema reason-demo                              Run M34 language-agnostic self-learning (3rd lang), abstract reasoning & sandboxed commands demo");
     println!("  noema stream-demo [--hz F]                     Run endless background loop w/ decoupled Language, Motor & EEG outputs");
     println!("  noema speech-demo [--concepts M]               Run Broca speech decoder, AskQuestion, Q&A & cached 30k lexicon showcase");
     println!("  noema discourse-demo [--concepts M]            Run M18 continuous discourse, coreference, multi-hop reasoning & Broca v2");
@@ -11029,5 +11031,232 @@ fn run_s1s2_demo() -> Result<(), String> {
     }
 
     println!("Status: OK (Milestone 33 Two-Plane System 1 / System 2 & Arbitrator verified)");
+    Ok(())
+}
+
+fn run_reason_demo() -> Result<(), String> {
+    use noema_core::SemanticCategory;
+    use noema_memory::RelationSource;
+    use noema_workspace::{
+        AbstractReasoner, AgentCommandRequest, GoalStatus, HypothesisVerdict,
+        LanguageSelfLearner, S2GoalStack, SandboxedCommandExecutor,
+        resolve_episodic_entity_location,
+    };
+
+    println!("=== Milestone 34: Language-Agnostic Self-Learning & Abstract Reasoning (D-014) ===\n");
+
+    // Act 1: Acquire an Unseen 3rd Language ('kl') with Zero Hardcoded Rules
+    println!("--- Act 1: 3-Pillar Unseen Language ('kl') Acquisition (Pivots + CSLS + Morphology) ---");
+    let mut mem = seed_english_lexicon(64);
+    let en = LanguageTag::en();
+    let kl = LanguageTag::new("kl");
+    let mut learner = LanguageSelfLearner::new(1.5);
+
+    let pairs = [
+        ("zora", "forest"),
+        ("tril", "tree"),
+        ("mela", "river"),
+        ("vaku", "water"),
+        ("sano", "ocean"),
+        ("keta", "beach"),
+        ("biri", "bird"),
+    ];
+    let mut candidates = Vec::new();
+    for &(kl_w, en_w) in &pairs {
+        let cid = mem.resolve_lexeme(&en, en_w)[0].0;
+        candidates.push(cid);
+        if kl_w != "keta" && kl_w != "tril" {
+            learner.observe_perceptual_pivot(&mut mem, &kl, kl_w, cid, 0.9);
+            learner.observe_perceptual_pivot(&mut mem, &kl, kl_w, cid, 0.9);
+        }
+    }
+    let sentences = vec![
+        "zora tril biri zora tril".to_string(),
+        "tril zora biri tril zora".to_string(),
+        "mela vaku mela vaku".to_string(),
+        "sano vaku keta sano keta vaku".to_string(),
+        "keta sano vaku keta sano".to_string(),
+        "zora tril mela vaku".to_string(),
+        "sano keta vaku mela".to_string(),
+    ];
+    let csls_rep = learner
+        .learn_from_monolingual_corpus_csls(&mut mem, &kl, &sentences, &candidates, -0.5)
+        .map_err(|e| e.to_string())?;
+    let morph_corpus: Vec<String> = [
+        "zora", "zoraok", "mela", "melaok", "tril", "trilok", "sano", "sanook",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let suffixes = learner.discover_productive_suffixes(&kl, &morph_corpus, 3);
+    let inflected_hits = learner.resolve_with_discovered_morphology(&mem, &kl, "zoraok");
+    let forest_cid = mem.resolve_lexeme(&en, "forest")[0].0;
+    println!(
+        "  Pillar 1 pivots bound: 5 | Pillar 2 CSLS newly_bound: {:?} | Pillar 3 suffixes: {:?} | 'zoraok' -> {:?}",
+        csls_rep.newly_bound,
+        suffixes.iter().map(|s| format!("-{}({})", s.suffix, s.stem_count)).collect::<Vec<_>>(),
+        inflected_hits.first().map(|(c, _)| mem.label_for(*c, &en))
+    );
+    if csls_rep.newly_bound.is_empty() || inflected_hits.first().map(|(c, _)| *c) != Some(forest_cid)
+    {
+        return Err("Act 1 language-agnostic self-learning failed".to_string());
+    }
+    println!();
+
+    // Act 2: Multi-Step Chronological World-State Reasoning (Acquire -> Move -> Release -> Move)
+    println!("--- Act 2: Chronological World-State Reasoning (Acquire -> Move -> Release -> Move) ---");
+    let insert = |m: &mut AssociativeMemory, w: &str, cat: SemanticCategory| -> ConceptId {
+        if let Some(&(cid, _)) = m.resolve_lexeme(&en, w).first() {
+            return cid;
+        }
+        let emb = deterministic_unit_vec(stable_hash(w.as_bytes()), 64);
+        let cid = m
+            .insert_concept(cat, PartOfSpeech::Noun, Some(w.to_string()), emb, None, 0)
+            .unwrap_or(ConceptId(0));
+        m.bind_lexeme_hebbian(w, en.clone(), cid, 0.95);
+        cid
+    };
+    let john = insert(&mut mem, "john", SemanticCategory::LivingBeing);
+    let hallway = insert(&mut mem, "hallway", SemanticCategory::Location);
+    let kitchen = insert(&mut mem, "kitchen", SemanticCategory::Location);
+    let football = insert(&mut mem, "football", SemanticCategory::PhysicalObject);
+    let grabbed = mem.resolve_lexeme(&en, "grabbed")[0].0;
+    let dropped = mem.resolve_lexeme(&en, "dropped")[0].0;
+    let dv = deterministic_unit_vec(7, 64);
+    mem.store_episodic_trace_with_modalities_and_timestamp(
+        dv.clone(),
+        vec![(john, 1.0), (grabbed, 0.9), (football, 1.0)],
+        0.2,
+        1,
+        vec![ModalityId::text()],
+        1,
+    );
+    mem.store_episodic_trace_with_modalities_and_timestamp(
+        dv.clone(),
+        vec![(john, 1.0), (hallway, 1.0)],
+        0.2,
+        2,
+        vec![ModalityId::text()],
+        2,
+    );
+    mem.store_episodic_trace_with_modalities_and_timestamp(
+        dv.clone(),
+        vec![(john, 1.0), (dropped, 0.9), (football, 1.0)],
+        0.2,
+        3,
+        vec![ModalityId::text()],
+        3,
+    );
+    mem.store_episodic_trace_with_modalities_and_timestamp(
+        dv,
+        vec![(john, 1.0), (kitchen, 1.0)],
+        0.2,
+        4,
+        vec![ModalityId::text()],
+        4,
+    );
+    let fb_loc = resolve_episodic_entity_location(&mem, &[football]).map(|(l, _, _, _)| l);
+    let john_loc = resolve_episodic_entity_location(&mem, &[john]).map(|(l, _, _, _)| l);
+    println!(
+        "  After John grabbed football -> hallway -> dropped football -> kitchen: football={:?}, john={:?}\n",
+        fb_loc.map(|c| mem.label_for(c, &en)),
+        john_loc.map(|c| mem.label_for(c, &en))
+    );
+    if fb_loc != Some(hallway) || john_loc != Some(kitchen) {
+        return Err("Act 2 world-state tracking failed".to_string());
+    }
+
+    // Act 3: Abstract Multi-Hop Reasoning, Analogy & Schema Compression
+    println!("--- Act 3: Multi-Hop Reasoning, Analogical Transfer & Schema Abstraction ---");
+    let tree = mem.resolve_lexeme(&en, "tree")[0].0;
+    let water = mem.resolve_lexeme(&en, "water")[0].0;
+    let river = mem.resolve_lexeme(&en, "river")[0].0;
+    mem.learn_relation_with_source(
+        tree,
+        SemanticRelationKind::PartOf,
+        forest_cid,
+        0.92,
+        1,
+        RelationSource::HumanDirect,
+    );
+    mem.learn_relation_with_source(
+        forest_cid,
+        SemanticRelationKind::DependsOn,
+        water,
+        0.90,
+        1,
+        RelationSource::HumanDirect,
+    );
+    mem.learn_relation_with_source(
+        water,
+        SemanticRelationKind::PartOf,
+        river,
+        0.90,
+        1,
+        RelationSource::HumanDirect,
+    );
+    let chain = AbstractReasoner::infer_transitive_path(&mem, tree, water, 3, &en)
+        .ok_or_else(|| "Act 3 transitive path missing".to_string())?;
+    let analogy = AbstractReasoner::infer_analogy(&mem, tree, forest_cid, water, &en)
+        .ok_or_else(|| "Act 3 analogy missing".to_string())?;
+    let schemas = AbstractReasoner::extract_common_abstractions(&mem, 2);
+    println!("  Transitive chain: {} (conf={:.2})", chain.explanation, chain.confidence);
+    println!("  Analogy:          {} (score={:.3})", analogy.explanation, analogy.score);
+    println!("  Schemas found:    {}\n", schemas.len());
+    if analogy.target != river || schemas.is_empty() {
+        return Err("Act 3 abstract reasoning failed".to_string());
+    }
+
+    // Act 4: Persistent System 2 Goal Stack & Hypothesis Testing
+    println!("--- Act 4: Persistent System 2 Goal Stack & Hypothesis Testing ---");
+    let mut stack = S2GoalStack::new();
+    let g_root = stack.push_goal("verify ecosystem water dependency", Some(water));
+    let g_sub = stack.push_subgoal("trace tree -> forest -> water chain", Some(forest_cid));
+    let verdict = AbstractReasoner::test_hypothesis(
+        &mem,
+        tree,
+        SemanticRelationKind::DependsOn,
+        water,
+        3,
+        &en,
+    );
+    let done_sub = stack.complete_active();
+    let done_root = stack.complete_active();
+    println!(
+        "  Goals pushed: root={g_root}, sub={g_sub} | Hypothesis verdict={:?} | completed={}/{}\n",
+        matches!(verdict, HypothesisVerdict::Supported { .. }),
+        done_sub.map(|g| g.status == GoalStatus::Completed).unwrap_or(false),
+        done_root.map(|g| g.status == GoalStatus::Completed).unwrap_or(false)
+    );
+    if !matches!(verdict, HypothesisVerdict::Supported { .. }) || stack.depth() != 0 {
+        return Err("Act 4 goal stack / hypothesis test failed".to_string());
+    }
+
+    // Act 5: Sandboxed Command Output (`AgentBridge`)
+    println!("--- Act 5: Sandboxed AgentBridge Command Execution ---");
+    let exec = SandboxedCommandExecutor::default();
+    let safe = exec.execute(&AgentCommandRequest {
+        program: "echo".to_string(),
+        args: vec!["noema_m34_command_ok".to_string()],
+    });
+    let blocked = exec.execute(&AgentCommandRequest {
+        program: "echo".to_string(),
+        args: vec!["hi; rm -rf /".to_string()],
+    });
+    println!(
+        "  Safe cmd:    allowed={}, exit={:?}, stdout='{}'",
+        safe.allowed,
+        safe.exit_code,
+        safe.stdout.trim()
+    );
+    println!(
+        "  Injected cmd: allowed={}, reason={:?}\n",
+        blocked.allowed, blocked.rejection_reason
+    );
+    if !safe.allowed || safe.stdout.trim() != "noema_m34_command_ok" || blocked.allowed {
+        return Err("Act 5 sandboxed command check failed".to_string());
+    }
+
+    println!("Status: OK (Milestone 34 Language-Agnostic Self-Learning & Abstract Reasoning verified)");
     Ok(())
 }
