@@ -19,8 +19,9 @@ pub use features::{
     build_raw_gloss_batch, cat_to_id, encode_ordered_seq_tokens, pos_to_id,
 };
 pub use hydrate::{
-    DEFAULT_INTERACTIVE_CONCEPTS, OpenWordNetPtHydrationReport, hydrate_grounded_memory,
-    hydrate_openwordnet_pt, load_or_hydrate_cached_memory, load_or_hydrate_cached_memory_for_dim,
+    DEFAULT_INTERACTIVE_CONCEPTS, OpenWordNetPtHydrationReport, WordNetLexicalRelationsReport,
+    hydrate_grounded_memory, hydrate_openwordnet_pt, hydrate_wordnet_lexical_relations,
+    load_or_hydrate_cached_memory, load_or_hydrate_cached_memory_for_dim,
 };
 pub use lexicon::SelectedLexicon;
 pub use model::{ConceptualGroundingModel, DefinitionProjector, VisionBackbone};

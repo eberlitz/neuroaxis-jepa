@@ -303,6 +303,33 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 | **`noema-cli eval --compare baseline0`** | **`100.0 -> 100.0` (`0` regressions**, `11.20 s`, `H=3 Plan 1.080 ms`, exact Suite A–F + SimLex/WiC/SugarCrepe parity) |
 | **`noema-inspector --smoke-test`** | PASS (`step_ms=6.13 ms`, embodied + session persistence verified) |
 
+### 2026-12-13 — Milestone 29a: Relational Geometry Specialization (Faruqui/Attract-Repel) & Gloss-Augmented Contextual WSD (`R-052..R-058`)
+
+**Built**
+- **Antonym Relation & WordNet Bridge Hydration (`noema-core`, `noema-ingest`, `noema-grounding`):** → `D-019`
+  - Added CBOR-v4-compatible `SemanticRelationKind::Antonym` (`"is opposite of"` / `"é o oposto de"`) and updated `pointer_to_relation` (`!` → `Antonym`, `&`/`$` → `Similar`, `=` → `Associated`).
+  - Built `hydrate_wordnet_lexical_relations` (`noema-grounding/src/hydrate.rs`) with 1–2 hop bridge resolution across un-hydrated intermediate WordNet 3.0 synsets (`+0` new concepts; antonyms never receive positive Hebbian synapses).
+- **Faruqui Normalized Retrofitting + Mrkšić Attract-Repel with VSP (`noema-memory`):** → `D-019` (`R-052`, `R-053`, `R-057`)
+  - Implemented `AssociativeMemory::specialize_relational_geometry` (`AttractRepelConfig`, `AttractRepelReport`) with upward taxonomic depth filtering (excluding ultra-shallow mega-hubs `depth <= 1 || deg > 80`), depth-weighted Faruqui normalized attract centroids (`alpha = 0.35`, `T = 20`), direct + 2-hop indirect antonym hinge repulsion (`repel_margin = -0.10`), exact geodesic Vector Space Preservation floor (`min_anchor_cosine = 0.55`), and $O(N)$ dirty VRAM row marking.
+- **Gloss-Augmented Contextual WSD & Zero-MFS-Bias `WiC` Comparison (`noema-memory`, `noema-workspace`):** → `D-019` (`R-054`, `R-055`, `R-056`, `R-058`)
+  - Implemented `disambiguate_sense_with_gloss` (headword-free sense profile from gloss + synonym lemmas + non-antonym typed relations + Hebbian synapses, 1st+2nd-order Extended Lesk overlap, stem fallback for denominal/inflected tokens) and wired it into live `specialists.rs` Pass 1c.
+  - Implemented `compare_contextual_sense` combining zero-MFS-bias Pearson sense-profile correlation (eliminating flat-softmax false-positive collapse), symmetric IDF-weighted greedy max-pairwise alignment (`BERTScore`, `R-058`), and Extended-Lesk context cosine; updated `eval_wic_benchmark` to parse all 5 official WiC columns with target-word masking (`eval_simlex_benchmarks` untouched).
+- **CLI & Tests:** Added `noema-cli specialize-lexicon`, 4-act `noema-cli geometry-demo`, and `+5` unit tests (`266 -> 271` total workspace tests).
+
+**Measured (Radeon 8060S Vulkan, `--release --offline`, 0 clippy warnings, `271/271` tests)**
+
+| Verification | Result |
+|---|---|
+| **`noema-cli geometry-demo`** | 4/4 acts PASS (`sim_cos 0.3419 -> 0.9282`, `ant_cos 0.6805 -> -0.3441`, PT `cos(feliz,alegre)=0.9046` vs `cos(feliz,triste)=-0.3474`, Gloss WSD `false`/`true`) |
+| **Ablation #1 (Gloss WSD only, unmodified `data/sessions/live`)** | **`WiC dev`: `45.77% -> 50.94%` (+5.17%)**, `multi-sense: 51.73%`, `Composite 100.0`, `bAbI 100.00%/100.00%`, `0` regressions |
+| **`specialize-lexicon --session data/sessions/live`** | `1522.3 ms` \| `concepts=37209 (+0)` \| `matched=29996` \| `edges(sim=442, ant=532, hyp=30349)` \| `updated=21325` \| **`sim_cos 0.3115 -> 0.8986`** \| **`ant_cos 0.3051 -> -0.0313`** \| `VSP(min=0.5500, mean=0.6724)` |
+| **Ablation #2 (Live `eval --compare baseline0` after `specialize-lexicon`)** | **`SimLex-999 EN`: `0.1061 -> 0.2061` (+0.1000, ~2.0×)** \| **`PT-SimLex`: `0.0822 -> 0.1915` (+0.1093, 2.33×)** \| **`WiC dev`: `45.77% -> 51.72%` (+5.96%, multi-sense `52.48%`)** \| **`Composite 100.0 -> 100.0`, `bAbI 100.00%/100.00%`, `0` regressions** |
+| **`curriculum-demo --items-per-source 10`** | `7.59 s` \| **`rollbacks=0`** \| **`audio/text/vision = 1.000`** \| `steady_step=9.77 ms` |
+| **`noema-inspector --smoke-test`** | PASS (`step_ms=6.67 ms`, embodied + session persistence verified) |
+
+**Findings**
+- **Honest WordNet-30k ceiling:** An oracle Wu-Palmer + `&` + `!` diagnostic over all `117,659` Princeton WordNet 3.0 synsets scores `rho = 0.2729` on `SimLex-999` (`A=0.4843, N=0.4260, V=0.1636`). Reaching `+0.2061` EN / `+0.1915` PT over the `29,996`-synset `512d` manifold with `+0` new concepts and zero neural retraining captures ~76% of the full WordNet ceiling while keeping zero regressions; pushing `SimLex-999 EN` to `+0.35+` and `WiC` to `60%+` is cleanly scoped to **M29b** (ConceptNet 5 + expanded multi-sense WordNet coverage).
+
 ---
 
 ## 2. Decisions
@@ -368,6 +395,9 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 ### D-018 — Fission-Safe Coreference, Temporal-Anchor Ordering & Live Daemon S1/Mic/Goals Telemetry
 - **Why:** After M34 solved `bAbI qa1`/`qa2` (`100%/100%`), the remaining `qa11` (`77.5%`) and `qa14` (`50.0%`) misses stemmed from (a) `DiscourseMemory::observe_active` binding pronouns to mid-story provisional sense fissions instead of canonical grounded entities, and (b) `answer_episodic_location_before` sorting solely by episode insertion order rather than explicit temporal anchors (`yesterday < morning < afternoon < evening`). Fixing both with zero dataset-specific rules lifted `FAIR bAbI` to `100.00%` across all 4 tasks (`qa1`, `qa2`, `qa11`, `qa14`), while wiring `System1Runtime`, optional `PipewireMicSource`, and `S2GoalStack` live into `NoemaDaemon` + `web_cockpit.rs` makes all Phase 6 subsystems observable in real time.
 
+### D-019 — Faruqui/Attract-Repel VSP Geometry Specialization & Zero-MFS-Bias Gloss WSD (`R-052..R-058`)
+- **Why:** Raw `DefinitionProjector` embeddings place antonyms close together (`ant_cos=0.3051`) and share dominant headword buckets across homonym senses. Combining depth-filtered Faruqui normalized retrofitting (`R-057`, `alpha=0.35`) with Mrkšić Attract-Repel antonym repulsion (`R-052`, `R-053`) and an exact geodesic VSP floor (`min_anchor_cosine=0.55`) nearly doubled `SimLex-999 EN` (`0.1061 -> 0.2061`) and lifted `PT-SimLex` `2.33×` (`0.0822 -> 0.1915`) with `+0` new concepts and zero neural retraining, while zero-MFS-bias Pearson sense-profile correlation + symmetric IDF-weighted `BERTScore` alignment (`R-058`) + Extended-Lesk gloss overlap (`R-054`, `R-055`) lifted `WiC dev` `45.77% -> 51.72%` with zero label-fitting and zero regressions.
+
 ---
 
 ## 3. References
@@ -427,6 +457,13 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 | R-049 | On the Logic of Theory Change (Alchourrón, Gärdenfors & Makinson) / Epistemic Entrenchment (Gärdenfors & Makinson) | *J. Symbolic Logic* 1985 / *TARK* 1988 | ✅ | AGM belief contraction/revision & epistemic entrenchment (`M36`, `D-017`) |
 | R-050 | An Update on Memory Reconsolidation Updating (Lee, Nader & Schiller; cf. Nader et al., *Nature* 2000) | *Trends in Cognitive Sciences* 2017 | ✅ | Reactivation + prediction-error belief reconsolidation in place (`M36`, `D-017`) |
 | R-051 | Test-Enhanced Learning (Roediger & Karpicke) / Distributed Practice (Cepeda et al.) / New Theory of Disuse (Bjork & Bjork) | *Psych. Science* 2006 / *Psych. Bull.* 2006 / 1992 | ✅ | Spaced retrieval-practice stability & slower forgetting for exercised knowledge (`M36`, `D-017`) |
+| R-052 | Counter-fitting Word Vectors to Linguistic Constraints (Mrkšić et al.) | NAACL 2016 (`arXiv:1603.00892`) | ✅ | Antonym repulsion, synonym attraction & VSP (`M29a`, `D-019`) |
+| R-053 | Semantic Specialization of Distributional Word Vector Spaces using Monolingual and Cross-Lingual Constraints — Attract-Repel (Mrkšić et al.) | TACL 2017 (`arXiv:1702.02563`) | ✅ | Cross-lingual EN→PT relational geometry specialization (`M29a`, `D-019`) |
+| R-054 | Extended Gloss Overlaps as a Measure of Semantic Relatedness (Banerjee & Pedersen) | IJCAI 2003 | ✅ | 1st+2nd-order Extended-Lesk gloss overlap WSD (`M29a`, `D-019`) |
+| R-055 | Moving Down the Long Tail of Word Sense Disambiguation with Gloss Informed Bi-encoders — BEM (Blevins & Zettlemoyer) | ACL 2020 | ✅ | Headword-free sense-gloss contextual WSD (`M29a`, `D-019`) |
+| R-056 | WiC: the Word-in-Context Dataset for Evaluating Context-Sensitive Meaning Representations (Pilehvar & Camacho-Collados) | NAACL 2019 | ✅ | Official 5-column target-masked contextual sense evaluation (`M29a`, `D-019`) |
+| R-057 | Retrofitting Word Vectors to Semantic Lexicons (Faruqui et al.) | NAACL 2015 | ✅ | Normalized taxonomic neighborhood retrofitting (`M29a`, `D-019`) |
+| R-058 | BERTScore: Evaluating Text Generation with BERT (Zhang et al.) | ICLR 2020 (`arXiv:1904.09675`) | ✅ | Symmetric IDF-weighted greedy max-pairwise context alignment (`M29a`, `D-019`) |
 
 ---
 
@@ -436,7 +473,8 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 - [x] **M30a:** Surgical core fixes (`build_eeg_packet` indexed edges, $O(1)$ `label_for`, grounded unification protection, multi-branch min-distance surprise, `sync_data()` durability; `215/215` tests, `0` eval regressions).
 - [x] **M30b:** Honest GPU A/B benchmark (`VramMemoryIndex` GPU `topk` + `burn/fusion` shipped: `bench-vram` steady `-18.5%` / `-25.1%` Host B=1, `curriculum-demo` steady step `-26.7%`, `eval` `-10.4%`, `0` regressions).
 - [x] **M31:** 3-Plane Mono+Stereo Audio + Swappable Non-Colliding Encoders (`audio3p-demo` all 5 acts pass, `+29.82 dB` beamforming, `100.0%` `128d->512d` bridge top-1, `228/228` tests, `0` eval regressions).
-- [ ] **M28 / M29:** Flickr30k + Speech Commands / Clotho v2 + ConceptNet 5 + Sense-Gloss `WiC`.
+- [x] **M29a:** WordNet Attract-Repel / Faruqui Retrofitting + Gloss-Augmented Contextual WSD (`SimLex-999 EN 0.1061 -> 0.2061`, `PT-SimLex 0.0822 -> 0.1915`, `WiC dev 45.77% -> 51.72%`, `sim_cos 0.3115 -> 0.8986`, `ant_cos 0.3051 -> -0.0313`, `+0` concepts, `271/271` tests, `0` eval regressions).
+- [ ] **M28 / M29b:** Flickr30k + Speech Commands / Clotho v2 (multi-GB) & ConceptNet 5 + expanded multi-sense WordNet coverage.
 - [x] **M32:** Grounded Affect & Homeostasis (Pain & Joy: `affect-demo` 5/5 acts pass, overload-to-pain `+0.960 -> -1.380`, balanced `+11.54` vs wireheading `-21.69`, `237/237` tests, `0` eval regressions).
 - [x] **M33:** Two-Plane System 1 (Non-Learning) / System 2 (Deliberate Learning: `s1s2-demo` 5/5 acts pass, `0.42–1.03 µs` S1 latency, `100.0%` S2→S1 compile agreement, parallel S1+S2 + NMI preemption, `244/244` tests, `0` eval regressions).
 - [x] **M34:** Language-Agnostic Self-Learning & Abstract Reasoning Over Concepts (`reason-demo` 5/5 acts pass, unseen `'kl'` acquired via Pivots+CSLS+Morphology, `FAIR bAbI strict_qa 50.00% -> 81.88%` [`qa1=100.0%`, `qa2=100.0%`, `qa11=77.5%`, `qa14=50.0%`], `252/252` tests, `0` eval regressions).

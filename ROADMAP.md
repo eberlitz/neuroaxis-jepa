@@ -431,11 +431,17 @@ With the `512d` Core v2 architecture and Evaluation Suite v2 locked (`noema eval
   1. Add **Flickr30k** (`~4.4 GiB`, `31.7k` images × 5 captions) to `VisionEncoder512` training/co-alignment using Track C's zero-stall GPU accumulators.
   2. Add **Google Speech Commands v2** (`~2.4 GiB`, 35 spoken words) and/or **Clotho v2** (`15–30s` audio captions exercising `AudioSpectrogramPipeline::encode_wav_windows`) for `AudioEncoder512`.
 
-## Milestone 29 — Relational Geometry & Contextual Polysemy Sharpening (ConceptNet 5 + Sense-Gloss `WiC`) *(Planned)*
-- **Target Metric:** `SimLex-999 EN` Spearman $\rho$ (`+0.1061 -> +0.35+`) & `WiC dev` accuracy (`45.77% -> 60%+`).
-- **Scope:**
-  1. Integrate **ConceptNet 5** (`PartOf`, `UsedFor`, `LocatedIn`, `Causes`, `HasProperty`, CC BY-SA 4.0) with strict train/eval split and synonym/hypernym pull + antonym push metric regularization.
-  2. Evaluate per-sense gloss prototypes for contextual sense disambiguation on `WiC`.
+## Milestone 29a — WordNet Relational Geometry Specialization & Gloss-Augmented Contextual WSD *(Completed)*
+- **Goal:** Sharpen `512d` relational similarity (pulling synonyms/taxonomic neighbors, repelling antonyms with VSP preservation) and upgrade contextual polysemy disambiguation with zero external downloads and zero Core v2 retraining (`R-052..R-058`).
+- **Delivered:**
+  1. Added CBOR-v4-compatible `SemanticRelationKind::Antonym` (`noema-core`), WordNet `!`/`&`/`$`/`=` pointer parsing (`wordnet.rs`), and 1–2 hop bridged `hydrate_wordnet_lexical_relations` (`hydrate.rs`, `+0` new concepts, zero positive Hebbian synapses on antonyms).
+  2. Built Faruqui normalized retrofitting + Mrkšić Attract-Repel with exact geodesic VSP floor (`specialize_relational_geometry`, `noema-memory`) and `noema-cli specialize-lexicon` + 4-act `noema-cli geometry-demo`.
+  3. Built headword-free `disambiguate_sense_with_gloss` + zero-MFS-bias Pearson sense-correlation & `BERTScore`-aligned `compare_contextual_sense` (`noema-memory`), wired into live `specialists.rs` Pass 1c and 5-column target-masked `eval_wic_benchmark`.
+- **Verified on `data/sessions/live`:** `271/271` workspace tests, `0` clippy warnings, `geometry-demo` 4/4 acts PASS, `curriculum-demo` (`rollbacks=0`, `domains=1.000`), `noema-inspector --smoke-test` PASS, **`SimLex-999 EN` `0.1061 -> 0.2061` (+0.1000)**, **`PT-SimLex` `0.0822 -> 0.1915` (+0.1093, `2.33×`)**, **`WiC dev` `45.77% -> 51.72%` (+5.96%, `multi-sense 52.48%`)**, `sim_cos 0.3115 -> 0.8986`, `ant_cos 0.3051 -> -0.0313`, `VSP min=0.5500`, `Concepts 37209 (+0)`, and **`0` regressions** (`Composite 100.0`, `bAbI 100.00%/100.00%`).
+
+## Milestone 29b — ConceptNet 5 Expansion & Multi-Sense Coverage *(Planned)*
+- **Target Metric:** Lift `SimLex-999 EN` beyond the WordNet-only ceiling (`+0.21 -> +0.35+`) & `WiC dev` (`51.72% -> 60%+`).
+- **Scope:** Integrate ConceptNet 5 (`PartOf`, `UsedFor`, `LocatedIn`, `Causes`, `HasProperty`, `Synonym`/`Antonym`, CC BY-SA 4.0) with strict train/eval split and expanded multi-sense WordNet coverage.
 
 ---
 

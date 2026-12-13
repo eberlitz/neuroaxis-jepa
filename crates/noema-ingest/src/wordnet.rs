@@ -259,7 +259,9 @@ pub fn pointer_to_relation(symbol: &str) -> Option<SemanticRelationKind> {
         "~" | "~i" => Some(SemanticRelationKind::Hyponym),
         "#m" | "#s" | "#p" => Some(SemanticRelationKind::Holonym),
         "%m" | "%s" | "%p" => Some(SemanticRelationKind::Meronym),
-        "&" | "=" => Some(SemanticRelationKind::Similar),
+        "&" | "$" => Some(SemanticRelationKind::Similar),
+        "=" => Some(SemanticRelationKind::Associated),
+        "!" => Some(SemanticRelationKind::Antonym),
         _ => None,
     }
 }
@@ -493,5 +495,14 @@ mod tests {
         assert_eq!(corpus.sense_rank("cat", sense1), Some(0));
         assert_eq!(corpus.sense_rank("cat", sense2), Some(1));
         assert_eq!(corpus.lemma_index.get("cat").map(|v| v.as_slice()), Some(&[sense1, sense2][..]));
+    }
+
+    #[test]
+    fn pointer_to_relation_maps_antonym_similar_and_attribute() {
+        assert_eq!(pointer_to_relation("!"), Some(SemanticRelationKind::Antonym));
+        assert_eq!(pointer_to_relation("&"), Some(SemanticRelationKind::Similar));
+        assert_eq!(pointer_to_relation("$"), Some(SemanticRelationKind::Similar));
+        assert_eq!(pointer_to_relation("="), Some(SemanticRelationKind::Associated));
+        assert_eq!(pointer_to_relation("@"), Some(SemanticRelationKind::Hypernym));
     }
 }

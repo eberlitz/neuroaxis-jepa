@@ -1215,7 +1215,34 @@ impl SyntacticRelationalSpecialist {
                 &local_ctx,
                 &other_neighbors,
             );
-            if let Some(&(best_cid, best_score, _)) = ranked.first() {
+            let mut chosen = ranked.first().map(|&(cid, sc, _)| (cid, sc));
+            if !other_neighbors.is_empty() && memory.all_senses_for(lang, cur_tok).len() >= 2 {
+                let ctx_toks: Vec<String> = resolved
+                    .tokens
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != i)
+                    .map(|(_, t)| t.clone())
+                    .collect();
+                let gloss_ranked = memory.disambiguate_sense_with_gloss(
+                    lang,
+                    cur_tok,
+                    pos_hint_i,
+                    &ctx_toks,
+                    Some(&local_ctx),
+                    &other_neighbors,
+                );
+                if let Some(top) = gloss_ranked.first() {
+                    let margin = gloss_ranked
+                        .get(1)
+                        .map(|s| top.score - s.score)
+                        .unwrap_or(0.0);
+                    if top.gloss_overlap >= 0.08 || (margin >= 0.12 && top.dense_sim >= 0.15) {
+                        chosen = Some((top.concept_id, (0.75 + top.score).clamp(0.5, 1.0)));
+                    }
+                }
+            }
+            if let Some((best_cid, best_score)) = chosen {
                 let (best_pos, best_cat) = memory
                     .concept(best_cid)
                     .map(|c| (c.canonical_pos, c.category))
@@ -2022,5 +2049,99 @@ pub fn run_multimodal_induction_step(
             },
             None,
         )),
+    }
+}
+
+#[cfg(test)]
+mod m29a_wsd_tests {
+    use super::*;
+    use noema_core::deterministic_unit_vec;
+
+    #[test]
+    fn live_pass1c_disambiguates_river_bank_vs_money_bank_via_gloss() {
+        let mut mem = AssociativeMemory::new(64);
+        let en = LanguageTag::en();
+
+        let seed = |m: &mut AssociativeMemory, w: &str, cat: SemanticCategory, pos: PartOfSpeech, def: &str, s: u64| -> ConceptId {
+            let cid = m
+                .insert_concept_with_synset(
+                    cat,
+                    pos,
+                    Some(def.to_string()),
+                    Some(format!("n:{s:08}")),
+                    deterministic_unit_vec(s, 64),
+                    None,
+                    0,
+                )
+                .expect("insert");
+            m.bind_lexeme_hebbian(w, en.clone(), cid, 0.94);
+            m.set_canonical_label(cid, en.clone(), w);
+            cid
+        };
+
+        let _the = seed(&mut mem, "the", SemanticCategory::Abstract, PartOfSpeech::Determiner, "definite article", 9001);
+        let _walk = seed(&mut mem, "walked", SemanticCategory::Action, PartOfSpeech::MotionVerb, "move along on foot", 9002);
+        let _along = seed(&mut mem, "along", SemanticCategory::SpatialRelation, PartOfSpeech::SpatialPreposition, "following the length", 9003);
+        let _river = seed(&mut mem, "river", SemanticCategory::Location, PartOfSpeech::Noun, "large natural stream of water", 9004);
+        let _deposit = seed(&mut mem, "deposited", SemanticCategory::Action, PartOfSpeech::Verb, "put money into a financial account", 9005);
+        let _money = seed(&mut mem, "money", SemanticCategory::Abstract, PartOfSpeech::Noun, "currency funds cash", 9006);
+        let _at = seed(&mut mem, "at", SemanticCategory::SpatialRelation, PartOfSpeech::Preposition, "in location", 9007);
+
+        let shared = deterministic_unit_vec(9010, 64);
+        let bank_river = mem
+            .insert_concept_with_synset(
+                SemanticCategory::Location,
+                PartOfSpeech::Noun,
+                Some("sloping land beside a river stream or body of water".to_string()),
+                Some("n:09213565".to_string()),
+                shared.clone(),
+                None,
+                0,
+            )
+            .expect("bank river");
+        let bank_finance = mem
+            .insert_concept_with_synset(
+                SemanticCategory::Location,
+                PartOfSpeech::Noun,
+                Some("financial institution that accepts money deposits and loans currency".to_string()),
+                Some("n:08420278".to_string()),
+                shared,
+                None,
+                0,
+            )
+            .expect("bank finance");
+        mem.bind_lexeme_hebbian("bank", en.clone(), bank_river, 0.94);
+        mem.bind_lexeme_hebbian("bank", en.clone(), bank_finance, 0.80);
+
+        let ctx = vec![0.0f32; 64];
+        let a1 = SyntacticRelationalSpecialist::analyze(
+            &mut mem,
+            &en,
+            "walked along the river bank",
+            &ctx,
+            None,
+            1,
+        )
+        .expect("analyze river bank");
+        let a2 = SyntacticRelationalSpecialist::analyze(
+            &mut mem,
+            &en,
+            "deposited money at the bank",
+            &ctx,
+            None,
+            2,
+        )
+        .expect("analyze money bank");
+
+        assert!(
+            a1.active_concepts.iter().any(|&(c, _)| c == bank_river),
+            "expected river-bank sense in active_concepts: {:?}",
+            a1.active_concepts
+        );
+        assert!(
+            a2.active_concepts.iter().any(|&(c, _)| c == bank_finance),
+            "expected finance-bank sense in active_concepts: {:?}",
+            a2.active_concepts
+        );
     }
 }

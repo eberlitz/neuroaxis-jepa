@@ -1,7 +1,7 @@
 //! Hydrates [`AssociativeMemory`] with trained `256d` WordNet concepts, visual prototypes,
 //! WordNet relations, irregular morphology tables, and functional grammar words.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
@@ -251,9 +251,11 @@ pub fn hydrate_grounded_memory(
         let (Some(&cu), Some(&cv)) = (lex_to_cid.get(u), lex_to_cid.get(v)) else {
             continue;
         };
-        let prev = mem.synapse_weight(cu, cv);
-        if prev < 0.72 {
-            mem.add_synapse(cu, cv, 0.72);
+        if rel != SemanticRelationKind::Antonym {
+            let prev = mem.synapse_weight(cu, cv);
+            if prev < 0.72 {
+                mem.add_synapse(cu, cv, 0.72);
+            }
         }
         match rel {
             SemanticRelationKind::Hypernym => {
@@ -261,6 +263,12 @@ pub fn hydrate_grounded_memory(
             }
             SemanticRelationKind::Holonym => {
                 dict_edges.push((cu, SemanticRelationKind::PartOf, cv, 0.80));
+            }
+            SemanticRelationKind::Similar => {
+                dict_edges.push((cu, SemanticRelationKind::Similar, cv, 0.88));
+            }
+            SemanticRelationKind::Antonym => {
+                dict_edges.push((cu, SemanticRelationKind::Antonym, cv, 0.90));
             }
             _ => {}
         }
@@ -709,6 +717,267 @@ mod tests {
         assert_eq!(hits.first().map(|&(cid, _)| cid), Some(c1));
         assert!(hits.len() >= 2);
     }
+
+    #[test]
+    fn hydrate_wordnet_lexical_relations_seeds_similar_and_antonym_with_zero_new_concepts() {
+        let adj_data = "\
+            01247240 00 a 01 hot 0 002 ! 01251128 a 0101 & 01247999 a 0000 | having a high temperature\n\
+            01251128 00 a 01 cold 0 001 ! 01247240 a 0101 | having a low temperature\n\
+            01247999 00 a 01 warm 0 001 & 01247240 a 0000 | moderately hot\n";
+        let wn = WordNetCorpus::from_data_chunks(&[(adj_data, 'a')]).expect("parse adj");
+        let mut mem = AssociativeMemory::new(16);
+        let en = LanguageTag::en();
+        let mut ids = Vec::new();
+        for (i, (w, key)) in [
+            ("hot", "a:01247240"),
+            ("cold", "a:01251128"),
+            ("warm", "a:01247999"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let cid = mem
+                .insert_concept_with_synset(
+                    SemanticCategory::Property,
+                    PartOfSpeech::Adjective,
+                    Some(format!("{w} gloss")),
+                    Some((*key).to_string()),
+                    noema_core::deterministic_unit_vec((i + 1) as u64, 16),
+                    None,
+                    0,
+                )
+                .expect("insert");
+            mem.bind_lexeme_hebbian(w, en.clone(), cid, 0.94);
+            ids.push(cid);
+        }
+
+        let before = mem.concept_count();
+        let rep = hydrate_wordnet_lexical_relations(&mut mem, &wn);
+        assert_eq!(mem.concept_count(), before);
+        assert_eq!(rep.concepts_matched, 3);
+        assert!(rep.antonym_edges_added >= 2);
+        assert!(rep.similar_edges_added >= 2);
+        assert!(
+            mem.relations_for(ids[0])
+                .iter()
+                .any(|&(k, t, _)| k == SemanticRelationKind::Antonym && t == ids[1])
+        );
+        assert!(
+            mem.relations_for(ids[0])
+                .iter()
+                .any(|&(k, t, _)| k == SemanticRelationKind::Similar && t == ids[2])
+        );
+        assert_eq!(
+            mem.synapse_weight(ids[0], ids[1]),
+            0.0,
+            "antonyms must not receive positive Hebbian synapses"
+        );
+    }
+}
+
+/// Summary returned by [`hydrate_wordnet_lexical_relations`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WordNetLexicalRelationsReport {
+    pub concepts_matched: usize,
+    pub similar_edges_added: usize,
+    pub antonym_edges_added: usize,
+    pub hypernym_edges_added: usize,
+}
+
+/// Enriches an existing [`AssociativeMemory`] with WordNet 3.0 `Hypernym` (`@`), `Similar` (`&`/`$`),
+/// and `Antonym` (`!`) `Dictionary`-provenance typed relations between already-hydrated `synset_key`
+/// concepts, creating **zero** new concepts.
+pub fn hydrate_wordnet_lexical_relations(
+    mem: &mut AssociativeMemory,
+    wn: &WordNetCorpus,
+) -> WordNetLexicalRelationsReport {
+    let mut key_to_cid: HashMap<String, ConceptId> = HashMap::new();
+    for &cid in mem.concept_order() {
+        let Some(node) = mem.concept(cid) else {
+            continue;
+        };
+        if node.provisional || node.nameless || mem.is_quarantined(cid) {
+            continue;
+        }
+        if let Some(ref key) = node.synset_key {
+            key_to_cid.entry(key.clone()).or_insert(cid);
+        }
+    }
+
+    let mut report = WordNetLexicalRelationsReport {
+        concepts_matched: key_to_cid.len(),
+        ..WordNetLexicalRelationsReport::default()
+    };
+    let mut dict_edges: Vec<(ConceptId, SemanticRelationKind, ConceptId, f32)> = Vec::new();
+    let mut seen: HashSet<(ConceptId, SemanticRelationKind, ConceptId)> = HashSet::new();
+
+    for (key, syn) in &wn.synsets {
+        let Some(&cu) = key_to_cid.get(&key.to_string()) else {
+            continue;
+        };
+        for ptr in &syn.pointers {
+            let sym = ptr.symbol.as_str();
+            if let Some(&cv) = key_to_cid.get(&ptr.target.to_string()) {
+                if cu == cv {
+                    continue;
+                }
+                match sym {
+                    "@" | "@i" => {
+                        if seen.insert((cu, SemanticRelationKind::Hypernym, cv)) {
+                            dict_edges.push((cu, SemanticRelationKind::Hypernym, cv, 0.85));
+                            report.hypernym_edges_added += 1;
+                        }
+                    }
+                    "&" | "$" => {
+                        if seen.insert((cu, SemanticRelationKind::Similar, cv)) {
+                            dict_edges.push((cu, SemanticRelationKind::Similar, cv, 0.88));
+                            report.similar_edges_added += 1;
+                        }
+                        if seen.insert((cv, SemanticRelationKind::Similar, cu)) {
+                            dict_edges.push((cv, SemanticRelationKind::Similar, cu, 0.88));
+                            report.similar_edges_added += 1;
+                        }
+                    }
+                    "!" => {
+                        if seen.insert((cu, SemanticRelationKind::Antonym, cv)) {
+                            dict_edges.push((cu, SemanticRelationKind::Antonym, cv, 0.90));
+                            report.antonym_edges_added += 1;
+                        }
+                        if seen.insert((cv, SemanticRelationKind::Antonym, cu)) {
+                            dict_edges.push((cv, SemanticRelationKind::Antonym, cu, 0.90));
+                            report.antonym_edges_added += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            } else if let Some(mid) = wn.synsets.get(&ptr.target) {
+                // Bridge across un-hydrated intermediate WordNet synsets (+0 new concepts).
+                match sym {
+                    "@" | "@i" => {
+                        let mut frontier = vec![mid];
+                        for _hop in 0..2 {
+                            let mut next_frontier = Vec::new();
+                            let mut found_here = false;
+                            for m in frontier {
+                                for mp in &m.pointers {
+                                    if matches!(mp.symbol.as_str(), "@" | "@i") {
+                                        if let Some(&cv) = key_to_cid.get(&mp.target.to_string()) {
+                                            if cu != cv
+                                                && seen.insert((
+                                                    cu,
+                                                    SemanticRelationKind::Hypernym,
+                                                    cv,
+                                                ))
+                                            {
+                                                dict_edges.push((
+                                                    cu,
+                                                    SemanticRelationKind::Hypernym,
+                                                    cv,
+                                                    0.78,
+                                                ));
+                                                report.hypernym_edges_added += 1;
+                                                found_here = true;
+                                            }
+                                        } else if let Some(m2) = wn.synsets.get(&mp.target) {
+                                            next_frontier.push(m2);
+                                        }
+                                    }
+                                }
+                            }
+                            if found_here || next_frontier.is_empty() {
+                                break;
+                            }
+                            frontier = next_frontier;
+                        }
+                    }
+                    "&" | "$" => {
+                        for mp in &mid.pointers {
+                            let ms = mp.symbol.as_str();
+                            if matches!(ms, "&" | "$") {
+                                if let Some(&cv) = key_to_cid.get(&mp.target.to_string()) {
+                                    if cu != cv {
+                                        if seen.insert((cu, SemanticRelationKind::Similar, cv)) {
+                                            dict_edges.push((
+                                                cu,
+                                                SemanticRelationKind::Similar,
+                                                cv,
+                                                0.82,
+                                            ));
+                                            report.similar_edges_added += 1;
+                                        }
+                                        if seen.insert((cv, SemanticRelationKind::Similar, cu)) {
+                                            dict_edges.push((
+                                                cv,
+                                                SemanticRelationKind::Similar,
+                                                cu,
+                                                0.82,
+                                            ));
+                                            report.similar_edges_added += 1;
+                                        }
+                                    }
+                                }
+                            } else if ms == "!" && sym == "&" {
+                                if let Some(&cv) = key_to_cid.get(&mp.target.to_string()) {
+                                    if cu != cv {
+                                        if seen.insert((cu, SemanticRelationKind::Antonym, cv)) {
+                                            dict_edges.push((
+                                                cu,
+                                                SemanticRelationKind::Antonym,
+                                                cv,
+                                                0.85,
+                                            ));
+                                            report.antonym_edges_added += 1;
+                                        }
+                                        if seen.insert((cv, SemanticRelationKind::Antonym, cu)) {
+                                            dict_edges.push((
+                                                cv,
+                                                SemanticRelationKind::Antonym,
+                                                cu,
+                                                0.85,
+                                            ));
+                                            report.antonym_edges_added += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "!" => {
+                        for mp in &mid.pointers {
+                            if mp.symbol.as_str() == "&" {
+                                if let Some(&cv) = key_to_cid.get(&mp.target.to_string()) {
+                                    if cu != cv {
+                                        if seen.insert((cu, SemanticRelationKind::Antonym, cv)) {
+                                            dict_edges.push((
+                                                cu,
+                                                SemanticRelationKind::Antonym,
+                                                cv,
+                                                0.85,
+                                            ));
+                                            report.antonym_edges_added += 1;
+                                        }
+                                        if seen.insert((cv, SemanticRelationKind::Antonym, cu)) {
+                                            dict_edges.push((
+                                                cv,
+                                                SemanticRelationKind::Antonym,
+                                                cu,
+                                                0.85,
+                                            ));
+                                            report.antonym_edges_added += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let _ = mem.seed_dictionary_relations_bulk(&dict_edges);
+    report
 }
 
 /// Summary returned by [`hydrate_openwordnet_pt`].

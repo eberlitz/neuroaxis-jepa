@@ -6740,6 +6740,1323 @@ pub fn seed_english_lexicon(dim: usize) -> AssociativeMemory {
     mem
 }
 
+// ============================================================================
+// Milestone 29a — Attract-Repel Relational Geometry Specialization (R-052/053/057)
+// & Gloss-Augmented Contextual Sense Disambiguation (R-054/055/056)
+// ============================================================================
+
+/// Hyperparameters for WordNet-grounded Attract-Repel / Counter-Fitting relational geometry
+/// specialization with Vector Space Preservation (`Mrkšić et al., NAACL 2016 / TACL 2017`;
+/// `Faruqui et al., NAACL 2015`).
+#[derive(Debug, Clone)]
+pub struct AttractRepelConfig {
+    pub iterations: usize,
+    pub step_size: f32,
+    pub attract_margin: f32,
+    pub repel_margin: f32,
+    pub similar_weight: f32,
+    pub hypernym_weight: f32,
+    pub antonym_weight: f32,
+    pub indirect_antonym_weight: f32,
+    pub vsp_anchor_weight: f32,
+    pub min_anchor_cosine: f32,
+}
+
+impl Default for AttractRepelConfig {
+    fn default() -> Self {
+        Self {
+            iterations: 20,
+            step_size: 0.45,
+            attract_margin: 0.88,
+            repel_margin: -0.10,
+            similar_weight: 1.20,
+            hypernym_weight: 0.85,
+            antonym_weight: 1.50,
+            indirect_antonym_weight: 0.85,
+            vsp_anchor_weight: 0.35,
+            min_anchor_cosine: 0.55,
+        }
+    }
+}
+
+/// Quantitative audit report returned by [`AssociativeMemory::specialize_relational_geometry`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AttractRepelReport {
+    pub concepts_updated: usize,
+    pub attract_edges: usize,
+    pub repel_edges: usize,
+    pub mean_similar_cos_before: f32,
+    pub mean_similar_cos_after: f32,
+    pub mean_antonym_cos_before: f32,
+    pub mean_antonym_cos_after: f32,
+    pub min_anchor_vsp_cos: f32,
+    pub mean_anchor_vsp_cos: f32,
+}
+
+/// Ranked sense candidate produced by [`AssociativeMemory::disambiguate_sense_with_gloss`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DisambiguatedSense {
+    pub concept_id: ConceptId,
+    pub score: f32,
+    pub gloss_overlap: f32,
+    pub dense_sim: f32,
+    pub lexical_prior: f32,
+}
+
+/// Outcome of comparing two contextual occurrences of a word via
+/// [`AssociativeMemory::compare_contextual_sense`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextualSenseComparison {
+    pub same_sense: bool,
+    pub top_sense_a: Option<ConceptId>,
+    pub top_sense_b: Option<ConceptId>,
+    pub sense_distribution_sim: f32,
+    pub context_sim: f32,
+    pub combined_score: f32,
+    pub multi_sense: bool,
+}
+
+fn pos_family_matches(actual: PartOfSpeech, hint: PartOfSpeech) -> bool {
+    match hint {
+        PartOfSpeech::Noun | PartOfSpeech::ProperNoun => {
+            matches!(actual, PartOfSpeech::Noun | PartOfSpeech::ProperNoun)
+        }
+        PartOfSpeech::Verb | PartOfSpeech::MotionVerb => {
+            matches!(actual, PartOfSpeech::Verb | PartOfSpeech::MotionVerb)
+        }
+        PartOfSpeech::Adjective => actual == PartOfSpeech::Adjective,
+        PartOfSpeech::Adverb => actual == PartOfSpeech::Adverb,
+        PartOfSpeech::Preposition | PartOfSpeech::SpatialPreposition => {
+            matches!(
+                actual,
+                PartOfSpeech::Preposition | PartOfSpeech::SpatialPreposition
+            )
+        }
+        other => actual == other,
+    }
+}
+
+fn is_wsd_stopword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "a" | "an"
+            | "the"
+            | "of"
+            | "in"
+            | "on"
+            | "to"
+            | "and"
+            | "or"
+            | "with"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "being"
+            | "that"
+            | "which"
+            | "who"
+            | "whom"
+            | "whose"
+            | "this"
+            | "these"
+            | "those"
+            | "for"
+            | "by"
+            | "as"
+            | "from"
+            | "at"
+            | "into"
+            | "onto"
+            | "it"
+            | "its"
+            | "he"
+            | "she"
+            | "they"
+            | "them"
+            | "their"
+            | "his"
+            | "her"
+            | "him"
+            | "we"
+            | "us"
+            | "our"
+            | "you"
+            | "your"
+            | "my"
+            | "me"
+            | "one"
+            | "ones"
+            | "some"
+            | "any"
+            | "all"
+            | "such"
+            | "other"
+            | "than"
+            | "then"
+            | "very"
+            | "also"
+            | "just"
+            | "only"
+            | "more"
+            | "most"
+            | "much"
+            | "many"
+            | "have"
+            | "has"
+            | "had"
+            | "having"
+            | "do"
+            | "does"
+            | "did"
+            | "doing"
+            | "will"
+            | "would"
+            | "shall"
+            | "should"
+            | "can"
+            | "could"
+            | "may"
+            | "might"
+            | "must"
+            | "not"
+            | "no"
+            | "nor"
+            | "but"
+            | "if"
+            | "about"
+            | "over"
+            | "after"
+            | "before"
+            | "between"
+            | "through"
+            | "during"
+            | "under"
+            | "up"
+            | "down"
+            | "out"
+            | "off"
+            | "there"
+            | "here"
+            | "when"
+            | "where"
+            | "while"
+            | "how"
+            | "what"
+            | "usually"
+            | "especially"
+            | "used"
+            | "made"
+            | "something"
+            | "someone"
+            | "person"
+            | "thing"
+            | "act"
+            | "state"
+            | "process"
+            | "manner"
+            | "way"
+            | "kind"
+            | "type"
+            | "form"
+            | "part"
+            | "de"
+            | "da"
+            | "das"
+            | "dos"
+            | "em"
+            | "na"
+            | "nos"
+            | "nas"
+            | "um"
+            | "uma"
+            | "os"
+            | "que"
+            | "com"
+            | "por"
+            | "para"
+            | "se"
+            | "ao"
+    )
+}
+
+fn is_target_surface_match(tok: &str, target: &str) -> bool {
+    if tok == target {
+        return true;
+    }
+    if target.len() >= 3 {
+        if let Some(suffix) = tok.strip_prefix(target) {
+            if matches!(suffix, "s" | "es" | "ed" | "d" | "ing" | "er" | "ers") {
+                return true;
+            }
+        }
+    }
+    if target.len() >= 4 && target.ends_with('e') {
+        let stem = &target[..target.len() - 1];
+        if let Some(suffix) = tok.strip_prefix(stem) {
+            if matches!(suffix, "ed" | "ing" | "er" | "ers" | "es") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn wsd_stem_key(tok: &str) -> String {
+    let mut s = tok.to_string();
+    if s.len() > 5 {
+        for suf in ["ingly", "edly", "ness", "ment", "tion", "sion", "able", "ible"] {
+            if let Some(base) = s.strip_suffix(suf) {
+                if base.len() >= 3 {
+                    s = base.to_string();
+                    break;
+                }
+            }
+        }
+    }
+    if s.len() > 4 {
+        for suf in ["ies", "ing", "ied", "es", "ed", "ly", "er", "s"] {
+            if let Some(base) = s.strip_suffix(suf) {
+                if base.len() >= 3 {
+                    s = base.to_string();
+                    break;
+                }
+            }
+        }
+    }
+    s
+}
+
+fn extract_gloss_content_tokens(text: &str, exclude_target: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.split(|c: char| !c.is_alphanumeric() && c != '\'') {
+        let low = raw.trim_matches('\'').to_lowercase();
+        if low.len() < 2 || is_wsd_stopword(&low) || is_target_surface_match(&low, exclude_target) {
+            continue;
+        }
+        if !out.contains(&low) {
+            out.push(low);
+        }
+    }
+    out
+}
+
+/// Ensures unit vector `cand` stays at least `min_cos` cosine-aligned with unit `anchor`
+/// by exact orthogonal projection clamping when needed.
+fn enforce_vsp_cosine_floor(cand: &[f32], anchor: &[f32], min_cos: f32) -> Vec<f32> {
+    let clamped_min = min_cos.clamp(-1.0, 0.9999);
+    let c = cosine_similarity(cand, anchor);
+    if c >= clamped_min {
+        return cand.to_vec();
+    }
+    let dim = cand.len().min(anchor.len());
+    // Decompose cand = c * anchor + perp, then reconstruct clamped_min * anchor + sqrt(1 - min^2) * perp_unit.
+    let mut perp = vec![0.0f32; dim];
+    let mut perp_sq = 0.0f32;
+    for k in 0..dim {
+        let p = cand[k] - c * anchor[k];
+        perp[k] = p;
+        perp_sq += p * p;
+    }
+    let perp_norm = perp_sq.sqrt();
+    if perp_norm <= 1e-6 {
+        return anchor.to_vec();
+    }
+    let sin_max = (1.0 - clamped_min * clamped_min).max(0.0).sqrt();
+    let scale = sin_max / perp_norm;
+    let mut out = vec![0.0f32; dim];
+    for k in 0..dim {
+        out[k] = clamped_min * anchor[k] + scale * perp[k];
+    }
+    l2_normalize(&out)
+}
+
+type MaskedContextProfile<'a> = (
+    Vec<(ConceptId, f32, &'a [f32], Vec<String>)>,
+    Vec<String>,
+    Vec<f32>,
+);
+
+impl AssociativeMemory {
+    /// Refines grounded WordNet concept embeddings in place via Attract-Repel / Counter-Fitting
+    /// Preservation (`VSP`).
+    ///
+    /// - Pulls `Similar` (`&`/`$`) and degree-damped `Hypernym` (`@`/`~`) neighbors closer.
+    /// - Pushes direct `Antonym` (`!`) and 2-hop indirect antonyms (`Similar -> Antonym <- Similar`)
+    ///   apart below `repel_margin`.
+    /// - Anchors every updated concept to its original `DefinitionProjector` vector (`>= min_anchor_cosine`)
+    ///   so multimodal encoders, `WorkspaceModel`, and `SleepRetentionGate` remain manifold-compatible.
+    pub fn specialize_relational_geometry(&mut self, cfg: &AttractRepelConfig) -> AttractRepelReport {
+        if self.dim == 0 || cfg.iterations == 0 {
+            return AttractRepelReport::default();
+        }
+        let dim = self.dim;
+        let num_rows = self.concept_order.len();
+        if num_rows == 0 {
+            return AttractRepelReport::default();
+        }
+
+        // 1. Identify eligible grounded WordNet concept rows.
+        let mut eligible = vec![false; num_rows];
+        for (row, &cid) in self.concept_order.iter().enumerate() {
+            if cid.0 == 0 || self.is_quarantined(cid) {
+                continue;
+            }
+            let Some(node) = self.concepts.get(&cid) else {
+                continue;
+            };
+            if node.provisional || node.nameless || node.synset_key.is_none() {
+                continue;
+            }
+            if let Some(emb) = self.embedding_row(row) {
+                if emb.len() == dim && l2_norm(emb) > 1e-4 {
+                    eligible[row] = true;
+                }
+            }
+        }
+
+        // 2. Collect symmetric Similar, Hypernym, and Antonym edges from confirmed Dictionary/HumanDirect relations.
+        let mut similar_pairs: HashSet<(usize, usize)> = HashSet::new();
+        let mut hypernym_pairs: HashSet<(usize, usize)> = HashSet::new();
+        let mut directed_hypernyms: Vec<(usize, usize)> = Vec::new();
+        let mut hyp_parents: Vec<Vec<usize>> = vec![Vec::new(); num_rows];
+        let mut antonym_pairs: HashSet<(usize, usize)> = HashSet::new();
+        let mut hyp_degree = vec![0usize; num_rows];
+
+        for rel in &self.relations {
+            if !rel.is_confirmed()
+                || !matches!(
+                    rel.source,
+                    RelationSource::Dictionary | RelationSource::HumanDirect
+                )
+            {
+                continue;
+            }
+            let s = self.canonical_id(rel.subject);
+            let t = self.canonical_id(rel.target);
+            if s == t {
+                continue;
+            }
+            let (Some(&rs), Some(&rt)) = (self.concept_to_row.get(&s), self.concept_to_row.get(&t))
+            else {
+                continue;
+            };
+            if rs >= num_rows || rt >= num_rows || !eligible[rs] || !eligible[rt] {
+                continue;
+            }
+            let pair = if rs < rt { (rs, rt) } else { (rt, rs) };
+            match rel.relation {
+                SemanticRelationKind::Similar => {
+                    similar_pairs.insert(pair);
+                }
+                SemanticRelationKind::Hypernym => {
+                    if hypernym_pairs.insert(pair) {
+                        hyp_degree[rs] += 1;
+                        hyp_degree[rt] += 1;
+                        directed_hypernyms.push((rs, rt));
+                        hyp_parents[rs].push(rt);
+                    }
+                }
+                SemanticRelationKind::Antonym => {
+                    antonym_pairs.insert(pair);
+                }
+                _ => {}
+            }
+        }
+
+        // Compute upward taxonomic depth (distance to root, capped at 16) so ultra-shallow roots
+        // (`entity`, `physical_entity`, `abstraction`, `act`) do not collapse unrelated subtrees.
+        let mut hyp_depth = vec![0u8; num_rows];
+        for r in 0..num_rows {
+            if !eligible[r] || hyp_parents[r].is_empty() {
+                continue;
+            }
+            let mut max_d = 0u8;
+            let mut frontier = vec![(r, 0u8)];
+            let mut visited: HashSet<usize> = HashSet::new();
+            visited.insert(r);
+            while let Some((u, d)) = frontier.pop() {
+                if d > max_d {
+                    max_d = d;
+                }
+                if d >= 16 {
+                    continue;
+                }
+                for &p in &hyp_parents[u] {
+                    if visited.insert(p) {
+                        frontier.push((p, d + 1));
+                    }
+                }
+            }
+            hyp_depth[r] = max_d;
+        }
+
+        // Explicit direct antonyms override any taxonomic pull.
+        for &p in &antonym_pairs {
+            similar_pairs.remove(&p);
+            hypernym_pairs.remove(&p);
+        }
+
+        // 3. Build Similar adjacency to derive 2-hop indirect antonyms (`u --Sim--> h1 --Ant--> h2 <--Sim-- v`).
+        let mut sim_adj: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &(u, v) in &similar_pairs {
+            sim_adj.entry(u).or_default().push(v);
+            sim_adj.entry(v).or_default().push(u);
+        }
+        let mut indirect_antonyms: HashSet<(usize, usize)> = HashSet::new();
+        if cfg.indirect_antonym_weight > 0.0 {
+            let mut per_node_indirect: HashMap<usize, usize> = HashMap::new();
+            let mut sorted_ants: Vec<(usize, usize)> = antonym_pairs.iter().copied().collect();
+            sorted_ants.sort();
+            for (h1, h2) in sorted_ants {
+                let mut g1 = vec![h1];
+                if let Some(nbrs) = sim_adj.get(&h1) {
+                    g1.extend(nbrs.iter().copied().take(8));
+                }
+                let mut g2 = vec![h2];
+                if let Some(nbrs) = sim_adj.get(&h2) {
+                    g2.extend(nbrs.iter().copied().take(8));
+                }
+                for &u in &g1 {
+                    for &v in &g2 {
+                        if u == v {
+                            continue;
+                        }
+                        let pair = if u < v { (u, v) } else { (v, u) };
+                        if antonym_pairs.contains(&pair)
+                            || similar_pairs.contains(&pair)
+                            || hypernym_pairs.contains(&pair)
+                        {
+                            continue;
+                        }
+                        let cu = *per_node_indirect.get(&u).unwrap_or(&0);
+                        let cv = *per_node_indirect.get(&v).unwrap_or(&0);
+                        if cu < 24 && cv < 24 && indirect_antonyms.insert(pair) {
+                            *per_node_indirect.entry(u).or_insert(0) += 1;
+                            *per_node_indirect.entry(v).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Assemble weighted attract & repel adjacency lists.
+        let mut attract_adj: Vec<Vec<(usize, f32)>> = vec![Vec::new(); num_rows];
+        let mut repel_adj: Vec<Vec<(usize, f32)>> = vec![Vec::new(); num_rows];
+
+        for &(u, v) in &similar_pairs {
+            attract_adj[u].push((v, cfg.similar_weight));
+            attract_adj[v].push((u, cfg.similar_weight));
+        }
+        for &(child, parent) in &directed_hypernyms {
+            let pair = if child < parent {
+                (child, parent)
+            } else {
+                (parent, child)
+            };
+            if !hypernym_pairs.contains(&pair) || similar_pairs.contains(&pair) {
+                continue;
+            }
+            // Skip ultra-shallow mega-hubs (`entity`, `abstraction`, `act`) so unrelated subtrees stay separated.
+            if hyp_depth[parent] <= 1 || hyp_degree[parent] > 80 {
+                continue;
+            }
+            let depth_spec = hyp_depth[parent] as f32 / (hyp_depth[parent] as f32 + 2.0);
+            let w = cfg.hypernym_weight * depth_spec / (1.0 + (hyp_degree[parent] as f32).sqrt());
+            attract_adj[child].push((parent, w));
+            attract_adj[parent].push((child, w));
+        }
+        for &(u, v) in &antonym_pairs {
+            repel_adj[u].push((v, cfg.antonym_weight));
+            repel_adj[v].push((u, cfg.antonym_weight));
+        }
+        for &(u, v) in &indirect_antonyms {
+            repel_adj[u].push((v, cfg.indirect_antonym_weight));
+            repel_adj[v].push((u, cfg.indirect_antonym_weight));
+        }
+
+        let active_rows: Vec<usize> = (0..num_rows)
+            .filter(|&r| eligible[r] && (!attract_adj[r].is_empty() || !repel_adj[r].is_empty()))
+            .collect();
+        if active_rows.is_empty() {
+            return AttractRepelReport::default();
+        }
+
+        // 5. Snapshot original embeddings for VSP and measure before-metrics.
+        let orig_data = self.embedding_data.clone();
+        let mut cur_data = self.embedding_data.clone();
+        let mut next_data = self.embedding_data.clone();
+
+        let mean_pair_cos = |data: &[f32], pairs: &HashSet<(usize, usize)>| -> f32 {
+            if pairs.is_empty() {
+                return 0.0;
+            }
+            let mut sum = 0.0f64;
+            let mut cnt = 0usize;
+            for &(u, v) in pairs {
+                let eu = &data[u * dim..(u + 1) * dim];
+                let ev = &data[v * dim..(v + 1) * dim];
+                sum += cosine_similarity(eu, ev) as f64;
+                cnt += 1;
+            }
+            if cnt == 0 {
+                0.0
+            } else {
+                (sum / cnt as f64) as f32
+            }
+        };
+
+        let mean_similar_cos_before = mean_pair_cos(&cur_data, &similar_pairs);
+        let mean_antonym_cos_before = mean_pair_cos(&cur_data, &antonym_pairs);
+
+        // 6. Run Faruqui (NAACL 2015, R-057) normalized retrofitting + Mrkšić (2016/2017, R-052/053)
+        //    Attract-Repel antonym hinge updates with exact VSP cosine floor.
+        let mut att_vec = vec![0.0f32; dim];
+        let mut cand = vec![0.0f32; dim];
+        let alpha = cfg.vsp_anchor_weight.clamp(0.05, 0.95);
+        for _ in 0..cfg.iterations {
+            for &r in &active_rows {
+                let rs = r * dim;
+                let qi = &cur_data[rs..rs + dim];
+                let orig_i = &orig_data[rs..rs + dim];
+                att_vec.fill(0.0);
+                let mut att_w = 0.0f32;
+
+                for &(j, w) in &attract_adj[r] {
+                    let qj = &cur_data[j * dim..(j + 1) * dim];
+                    let c = cosine_similarity(qi, qj);
+                    if c < cfg.attract_margin {
+                        att_w += w;
+                        for k in 0..dim {
+                            att_vec[k] += w * qj[k];
+                        }
+                    }
+                }
+
+                if att_w > 1e-6 {
+                    let inv_att = 1.0 / att_w;
+                    for k in 0..dim {
+                        cand[k] = alpha * orig_i[k] + (1.0 - alpha) * (att_vec[k] * inv_att);
+                    }
+                } else {
+                    cand.copy_from_slice(qi);
+                }
+
+                if !repel_adj[r].is_empty() {
+                    let cand_unit = l2_normalize(&cand);
+                    for &(j, w) in &repel_adj[r] {
+                        let qj = &cur_data[j * dim..(j + 1) * dim];
+                        let c = cosine_similarity(&cand_unit, qj);
+                        if c > cfg.repel_margin {
+                            let scale = cfg.step_size * w * (c - cfg.repel_margin);
+                            for k in 0..dim {
+                                cand[k] -= scale * qj[k];
+                            }
+                        }
+                    }
+                }
+
+                let norm_cand = l2_normalize(&cand);
+                let vsp_safe = enforce_vsp_cosine_floor(&norm_cand, orig_i, cfg.min_anchor_cosine);
+                next_data[rs..rs + dim].copy_from_slice(&vsp_safe);
+            }
+            for &r in &active_rows {
+                let rs = r * dim;
+                cur_data[rs..rs + dim].copy_from_slice(&next_data[rs..rs + dim]);
+            }
+        }
+
+        // 7. Write back updated embeddings and mark dirty rows in O(N).
+        let mean_similar_cos_after = mean_pair_cos(&cur_data, &similar_pairs);
+        let mean_antonym_cos_after = mean_pair_cos(&cur_data, &antonym_pairs);
+
+        let mut existing_dirty: HashSet<usize> = self.dirty_embedding_rows.iter().copied().collect();
+        let mut min_vsp = 1.0f32;
+        let mut sum_vsp = 0.0f64;
+
+        for &r in &active_rows {
+            let rs = r * dim;
+            let orig_i = &orig_data[rs..rs + dim];
+            let new_i = &cur_data[rs..rs + dim];
+            let vsp_c = cosine_similarity(new_i, orig_i);
+            min_vsp = min_vsp.min(vsp_c);
+            sum_vsp += vsp_c as f64;
+            self.embedding_data[rs..rs + dim].copy_from_slice(new_i);
+            if existing_dirty.insert(r) {
+                self.dirty_embedding_rows.push(r);
+            }
+            if let Some(&cid) = self.concept_order.get(r) {
+                self.change_tracker.dirty_concepts.insert(cid);
+            }
+        }
+
+        AttractRepelReport {
+            concepts_updated: active_rows.len(),
+            attract_edges: similar_pairs.len() + hypernym_pairs.len(),
+            repel_edges: antonym_pairs.len() + indirect_antonyms.len(),
+            mean_similar_cos_before,
+            mean_similar_cos_after,
+            mean_antonym_cos_before,
+            mean_antonym_cos_after,
+            min_anchor_vsp_cos: min_vsp,
+            mean_anchor_vsp_cos: (sum_vsp / active_rows.len() as f64) as f32,
+        }
+    }
+
+    fn synapse_degree(&self, cid: ConceptId) -> usize {
+        self.concept_to_row
+            .get(&cid)
+            .and_then(|&row| self.synapses.get(row))
+            .map(Vec::len)
+            .unwrap_or(0)
+    }
+
+    /// Resolves `context_tokens` (excluding `exclude_target` & stopwords) into IDF-weighted
+    /// concept records `(cid, idf_weight, emb_slice, gloss_stem_set)` and a blended `512d` vector.
+    fn build_masked_context_profile<'a>(
+        &'a self,
+        lang: &LanguageTag,
+        exclude_target: &str,
+        context_tokens: &[String],
+    ) -> MaskedContextProfile<'a> {
+        let mut cleaned_tokens = Vec::new();
+        for raw in context_tokens {
+            let low = normalize_token(raw);
+            if low.len() < 2
+                || is_wsd_stopword(&low)
+                || is_target_surface_match(&low, exclude_target)
+            {
+                continue;
+            }
+            if !cleaned_tokens.contains(&low) {
+                cleaned_tokens.push(low);
+            }
+        }
+
+        let mut resolved = Vec::new();
+        let mut vec_parts: Vec<(&[f32], f32)> = Vec::new();
+        for tok in &cleaned_tokens {
+            let mut hits = self.resolve_lexeme(lang, tok);
+            if hits.is_empty() {
+                let stem = wsd_stem_key(tok);
+                if stem != *tok {
+                    hits = self.resolve_lexeme(lang, &stem);
+                }
+            }
+            let best = hits
+                .into_iter()
+                .map(|(cid, _)| self.canonical_id(cid))
+                .find(|&cid| !self.is_quarantined(cid) && self.concept_embedding(cid).is_some());
+            if let Some(w_cid) = best {
+                if let Some(emb) = self.concept_embedding(w_cid) {
+                    let deg = self.synapse_degree(w_cid);
+                    let idf = 1.0 / (1.0 + (1.0 + deg as f32).ln());
+                    let mut gloss_stems = self
+                        .concepts
+                        .get(&w_cid)
+                        .and_then(|n| n.definition.as_deref())
+                        .map(|def| {
+                            extract_gloss_content_tokens(def, exclude_target)
+                                .into_iter()
+                                .map(|t| wsd_stem_key(&t))
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    let mut hyp_added = 0usize;
+                    for (rk, tgt, _) in self.relations_for(w_cid) {
+                        if !matches!(
+                            rk,
+                            SemanticRelationKind::Hypernym | SemanticRelationKind::Similar
+                        ) {
+                            continue;
+                        }
+                        if hyp_added >= 3 {
+                            break;
+                        }
+                        let tc = self.canonical_id(tgt);
+                        if let Some(lbl) = self.canonical_label(tc, lang) {
+                            for t in extract_gloss_content_tokens(lbl, exclude_target) {
+                                gloss_stems.push(wsd_stem_key(&t));
+                            }
+                        }
+                        if let Some(def) = self
+                            .concepts
+                            .get(&tc)
+                            .and_then(|n| n.definition.as_deref())
+                        {
+                            for t in extract_gloss_content_tokens(def, exclude_target)
+                                .into_iter()
+                                .take(8)
+                            {
+                                gloss_stems.push(wsd_stem_key(&t));
+                            }
+                        }
+                        hyp_added += 1;
+                    }
+                    vec_parts.push((emb, idf));
+                    resolved.push((w_cid, idf, emb, gloss_stems));
+                }
+            }
+        }
+
+        let ctx_vec = if vec_parts.is_empty() || self.dim == 0 {
+            vec![0.0f32; self.dim]
+        } else {
+            blend_unit_vecs(&vec_parts, self.dim)
+        };
+        (resolved, cleaned_tokens, ctx_vec)
+    }
+
+    /// Gloss-augmented contextual word sense disambiguation (`R-054` Extended Gloss Overlap,
+    /// `R-055` Gloss-Informed Bi-Encoder WSD, `R-056` WiC).
+    ///
+    /// Builds a headword-free semantic profile for each candidate sense of `(lang, surface)` from
+    /// its stored WordNet/learned `definition`, synonym lemmas, non-antonym typed relations, and
+    /// Hebbian neighborhood, then ranks candidates against the target-masked context.
+    pub fn disambiguate_sense_with_gloss(
+        &self,
+        lang: &LanguageTag,
+        surface: &str,
+        pos_hint: Option<PartOfSpeech>,
+        context_tokens: &[String],
+        external_context_vec: Option<&[f32]>,
+        active_neighbors: &[(ConceptId, f32)],
+    ) -> Vec<DisambiguatedSense> {
+        self.disambiguate_sense_with_gloss_with_prior(
+            lang,
+            surface,
+            pos_hint,
+            context_tokens,
+            external_context_vec,
+            active_neighbors,
+            0.06,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn disambiguate_sense_with_gloss_with_prior(
+        &self,
+        lang: &LanguageTag,
+        surface: &str,
+        pos_hint: Option<PartOfSpeech>,
+        context_tokens: &[String],
+        external_context_vec: Option<&[f32]>,
+        active_neighbors: &[(ConceptId, f32)],
+        prior_weight: f32,
+    ) -> Vec<DisambiguatedSense> {
+        let norm = normalize_token(surface);
+        if norm.is_empty() {
+            return Vec::new();
+        }
+
+        // 1. Collect all non-quarantined candidate senses (exact + morphological).
+        let mut pool: Vec<(ConceptId, f32)> = Vec::new();
+        if let Some(hits) = self.lexicon.get(&(lang.clone(), norm.clone())) {
+            for &(cid, conf) in hits {
+                let canon = self.canonical_id(cid);
+                if !self.concepts.contains_key(&canon) || self.is_quarantined(canon) {
+                    continue;
+                }
+                if let Some(ex) = pool.iter_mut().find(|(id, _)| *id == canon) {
+                    ex.1 = ex.1.max(conf);
+                } else {
+                    pool.push((canon, conf));
+                }
+            }
+        }
+        for (cid, conf) in self.collect_morphological_hits(lang, &norm) {
+            if self.is_quarantined(cid) {
+                continue;
+            }
+            if let Some(ex) = pool.iter_mut().find(|(id, _)| *id == cid) {
+                ex.1 = ex.1.max(conf);
+            } else {
+                pool.push((cid, conf));
+            }
+        }
+        if pool.is_empty() {
+            return Vec::new();
+        }
+
+        // 2. POS family filter when pos_hint matches at least one candidate.
+        if let Some(hint) = pos_hint {
+            let matching: Vec<(ConceptId, f32)> = pool
+                .iter()
+                .copied()
+                .filter(|&(cid, _)| {
+                    self.concepts
+                        .get(&cid)
+                        .is_some_and(|n| pos_family_matches(n.canonical_pos, hint))
+                })
+                .collect();
+            if !matching.is_empty() {
+                pool = matching;
+            }
+        }
+
+        // 3. Build target-masked context profile.
+        let (ctx_concepts, cleaned_ctx_tokens, mem_ctx_vec) =
+            self.build_masked_context_profile(lang, &norm, context_tokens);
+        let ctx_stems: HashSet<String> = cleaned_ctx_tokens
+            .iter()
+            .map(|t| wsd_stem_key(t))
+            .collect();
+        let mut ctx_gloss_stems: HashSet<String> = HashSet::new();
+        for (_, _, _, gstems) in &ctx_concepts {
+            for s in gstems {
+                ctx_gloss_stems.insert(s.clone());
+            }
+        }
+        let has_mem_ctx = self.dim > 0 && l2_norm(&mem_ctx_vec) > 1e-4;
+        let norm_ext_ctx = external_context_vec.and_then(|v| {
+            if self.dim > 0 && v.len() == self.dim && l2_norm(v) > 1e-4 {
+                Some(l2_normalize(v))
+            } else {
+                None
+            }
+        });
+        let has_any_ctx =
+            has_mem_ctx || norm_ext_ctx.is_some() || !cleaned_ctx_tokens.is_empty() || !active_neighbors.is_empty();
+
+        let mut results = Vec::with_capacity(pool.len());
+        for (cid, lex_conf) in pool {
+            if !has_any_ctx {
+                results.push(DisambiguatedSense {
+                    concept_id: cid,
+                    score: lex_conf,
+                    gloss_overlap: 0.0,
+                    dense_sim: 0.0,
+                    lexical_prior: lex_conf,
+                });
+                continue;
+            }
+
+            // 4. Construct headword-free semantic profile for this candidate sense.
+            let mut sense_gloss_tokens: Vec<String> = Vec::new();
+            let mut sense_stems: HashSet<String> = HashSet::new();
+            let mut sense_vec_parts: Vec<(&[f32], f32)> = Vec::new();
+            let mut sense_anchor_vecs: Vec<&[f32]> = Vec::new();
+            let mut rel_neighbor_ids: HashSet<ConceptId> = HashSet::new();
+
+            if let Some(node) = self.concepts.get(&cid) {
+                if let Some(def) = node.definition.as_deref() {
+                    for tok in extract_gloss_content_tokens(def, &norm) {
+                        sense_stems.insert(wsd_stem_key(&tok));
+                        sense_gloss_tokens.push(tok);
+                    }
+                }
+            }
+            // Alternate synonym lemmas bound to this sense in `lang` (O(1) reverse_lexicon lookup).
+            if let Some(syns) = self.reverse_lexicon.get(&(cid, lang.clone())) {
+                for (lem, _) in syns {
+                    for piece in lem.split(['_', ' ']) {
+                        let low = normalize_token(piece);
+                        if low.len() >= 2
+                            && !is_wsd_stopword(&low)
+                            && !is_target_surface_match(&low, &norm)
+                        {
+                            sense_stems.insert(wsd_stem_key(&low));
+                            if !sense_gloss_tokens.contains(&low) {
+                                sense_gloss_tokens.push(low);
+                            }
+                        }
+                    }
+                }
+            }
+
+            for tok in &sense_gloss_tokens {
+                if let Some((gcid, _)) = self.resolve_lexeme(lang, tok).into_iter().next() {
+                    let gcanon = self.canonical_id(gcid);
+                    if gcanon != cid && !self.is_quarantined(gcanon) {
+                        if let Some(emb) = self.concept_embedding(gcanon) {
+                            let idf = 1.0 / (1.0 + (1.0 + self.synapse_degree(gcanon) as f32).ln());
+                            sense_vec_parts.push((emb, 0.90 * idf));
+                            sense_anchor_vecs.push(emb);
+                        }
+                    }
+                }
+            }
+
+            // Typed relational neighbors (1-hop + 2-hop Hypernym), explicitly excluding Antonym.
+            let mut hop1_hypernyms: Vec<ConceptId> = Vec::new();
+            for (rel_kind, tgt, w) in self.relations_for(cid) {
+                if rel_kind == SemanticRelationKind::Antonym {
+                    continue;
+                }
+                let tcanon = self.canonical_id(tgt);
+                if tcanon == cid || self.is_quarantined(tcanon) {
+                    continue;
+                }
+                let rw = match rel_kind {
+                    SemanticRelationKind::Hypernym | SemanticRelationKind::Similar => 1.0 * w,
+                    SemanticRelationKind::PartOf
+                    | SemanticRelationKind::Meronym
+                    | SemanticRelationKind::Holonym => 0.75 * w,
+                    _ => 0.60 * w,
+                };
+                rel_neighbor_ids.insert(tcanon);
+                if rel_kind == SemanticRelationKind::Hypernym {
+                    hop1_hypernyms.push(tcanon);
+                }
+                if let Some(emb) = self.concept_embedding(tcanon) {
+                    sense_vec_parts.push((emb, rw));
+                    sense_anchor_vecs.push(emb);
+                }
+                if matches!(
+                    rel_kind,
+                    SemanticRelationKind::Hypernym | SemanticRelationKind::Similar
+                ) {
+                    if let Some(lbl) = self.canonical_label(tcanon, lang) {
+                        for tok in extract_gloss_content_tokens(lbl, &norm) {
+                            sense_stems.insert(wsd_stem_key(&tok));
+                        }
+                    }
+                    if let Some(def) = self
+                        .concepts
+                        .get(&tcanon)
+                        .and_then(|n| n.definition.as_deref())
+                    {
+                        for tok in extract_gloss_content_tokens(def, &norm).into_iter().take(10) {
+                            sense_stems.insert(wsd_stem_key(&tok));
+                        }
+                    }
+                }
+            }
+            for h1 in hop1_hypernyms.into_iter().take(4) {
+                for (rk, h2, w) in self.relations_for(h1) {
+                    if rk == SemanticRelationKind::Hypernym {
+                        let h2c = self.canonical_id(h2);
+                        if h2c != cid && !self.is_quarantined(h2c) {
+                            rel_neighbor_ids.insert(h2c);
+                            if let Some(emb) = self.concept_embedding(h2c) {
+                                sense_vec_parts.push((emb, 0.45 * w));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Top-8 Hebbian synapses of `cid`.
+            if let Some(&row) = self.concept_to_row.get(&cid) {
+                if let Some(syns) = self.synapses.get(row) {
+                    let mut top_syns: Vec<(ConceptId, f32)> = syns
+                        .iter()
+                        .copied()
+                        .filter(|&(nid, _)| !self.is_quarantined(nid) && nid != cid)
+                        .collect();
+                    top_syns.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    for (nid, sw) in top_syns.into_iter().take(8) {
+                        if let Some(emb) = self.concept_embedding(nid) {
+                            sense_vec_parts.push((emb, 0.50 * sw));
+                        }
+                    }
+                }
+            }
+
+            // Mild anchor to the concept's own embedding so terse glosses keep a valid vector.
+            if let Some(own_emb) = self.concept_embedding(cid) {
+                sense_vec_parts.push((own_emb, 0.25));
+                if sense_anchor_vecs.is_empty() {
+                    sense_anchor_vecs.push(own_emb);
+                }
+            }
+
+            let sense_gloss_vec = if sense_vec_parts.is_empty() || self.dim == 0 {
+                vec![0.0f32; self.dim]
+            } else {
+                blend_unit_vecs(&sense_vec_parts, self.dim)
+            };
+
+            // 5. Dense similarity (mem_ctx + top-2 max-pairwise clue + optional external projector ctx).
+            let mem_cos = if has_mem_ctx && l2_norm(&sense_gloss_vec) > 1e-4 {
+                cosine_similarity(&mem_ctx_vec, &sense_gloss_vec)
+            } else {
+                0.0
+            };
+
+            let mut clue_sims: Vec<f32> = ctx_concepts
+                .iter()
+                .filter_map(|(_, _, w_emb, _)| {
+                    if sense_anchor_vecs.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            sense_anchor_vecs
+                                .iter()
+                                .map(|a_emb| cosine_similarity(w_emb, a_emb))
+                                .fold(f32::NEG_INFINITY, f32::max),
+                        )
+                    }
+                })
+                .collect();
+            clue_sims.sort_by(|a, b| b.total_cmp(a));
+            let top_pair_cos = if clue_sims.is_empty() {
+                0.0
+            } else {
+                let k = clue_sims.len().min(2);
+                clue_sims[..k].iter().sum::<f32>() / k as f32
+            };
+
+            let ext_cos = if let Some(ref ext) = norm_ext_ctx {
+                let g_c = if l2_norm(&sense_gloss_vec) > 1e-4 {
+                    cosine_similarity(ext, &sense_gloss_vec)
+                } else {
+                    0.0
+                };
+                let o_c = self
+                    .concept_embedding(cid)
+                    .map(|e| cosine_similarity(ext, e))
+                    .unwrap_or(0.0);
+                0.55 * g_c + 0.45 * o_c
+            } else {
+                0.0
+            };
+
+            let dense_sim = if norm_ext_ctx.is_some() && has_mem_ctx {
+                0.45 * mem_cos + 0.35 * top_pair_cos + 0.20 * ext_cos
+            } else if has_mem_ctx {
+                0.55 * mem_cos + 0.45 * top_pair_cos
+            } else {
+                ext_cos
+            };
+
+            // 6. Extended Lesk gloss lexical overlap (1st-order + 2nd-order gloss-to-gloss).
+            let direct_hits = ctx_stems.intersection(&sense_stems).count() as f32;
+            let second_order_hits = ctx_gloss_stems.intersection(&sense_stems).count() as f32;
+            let norm_denom = 1.0 + (1.0 + sense_stems.len() as f32).ln();
+            let gloss_overlap = ((direct_hits + 0.40 * second_order_hits.min(8.0)) / norm_denom)
+                .clamp(0.0, 1.0);
+
+            // 7. Direct Hebbian synapse / 1-hop relation hit from context concepts + active neighbors.
+            let mut nbr_syn = 0.0f32;
+            for &(w_cid, _, _, _) in &ctx_concepts {
+                if w_cid == cid {
+                    continue;
+                }
+                let mut s = self.synapse_weight(cid, w_cid);
+                if rel_neighbor_ids.contains(&w_cid) {
+                    s = s.max(0.85);
+                }
+                nbr_syn = nbr_syn.max(s);
+            }
+            for &(nid, act) in active_neighbors {
+                let nc = self.canonical_id(nid);
+                if nc == cid {
+                    continue;
+                }
+                let mut s = (self.synapse_weight(cid, nc) * act.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                if rel_neighbor_ids.contains(&nc) {
+                    s = s.max(0.75 * act.clamp(0.0, 1.0));
+                }
+                nbr_syn = nbr_syn.max(s);
+            }
+
+            let score =
+                0.45 * dense_sim + 0.40 * gloss_overlap + 0.15 * nbr_syn + prior_weight * lex_conf;
+            results.push(DisambiguatedSense {
+                concept_id: cid,
+                score,
+                gloss_overlap,
+                dense_sim,
+                lexical_prior: lex_conf,
+            });
+        }
+
+        results.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| b.gloss_overlap.total_cmp(&a.gloss_overlap))
+                .then_with(|| b.dense_sim.total_cmp(&a.dense_sim))
+                .then_with(|| b.lexical_prior.total_cmp(&a.lexical_prior))
+                .then_with(|| a.concept_id.cmp(&b.concept_id))
+        });
+        results
+    }
+
+    /// Compares two contextual occurrences of `surface` (`WiC`, Pilehvar & Camacho-Collados 2019,
+    /// `R-056`) using zero-MFS-bias [`disambiguate_sense_with_gloss`] Pearson sense-profile
+    /// correlation, symmetric IDF-weighted greedy max-pairwise alignment (`BERTScore`, `R-058`),
+    /// and Extended-Lesk context overlap (`R-054`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compare_contextual_sense(
+        &self,
+        lang: &LanguageTag,
+        surface: &str,
+        pos_hint: Option<PartOfSpeech>,
+        ctx_tokens_1: &[String],
+        ext_vec_1: Option<&[f32]>,
+        ctx_tokens_2: &[String],
+        ext_vec_2: Option<&[f32]>,
+    ) -> ContextualSenseComparison {
+        let norm = normalize_token(surface);
+        // Zero MFS lexical prior prevents Sense #1 from creating false-positive agreement.
+        let r1 = self.disambiguate_sense_with_gloss_with_prior(
+            lang,
+            &norm,
+            pos_hint,
+            ctx_tokens_1,
+            ext_vec_1,
+            &[],
+            0.0,
+        );
+        let r2 = self.disambiguate_sense_with_gloss_with_prior(
+            lang,
+            &norm,
+            pos_hint,
+            ctx_tokens_2,
+            ext_vec_2,
+            &[],
+            0.0,
+        );
+
+        let (c1_concepts, c1_toks, c1_vec) =
+            self.build_masked_context_profile(lang, &norm, ctx_tokens_1);
+        let (c2_concepts, c2_toks, c2_vec) =
+            self.build_masked_context_profile(lang, &norm, ctx_tokens_2);
+
+        let mem_ctx_cos = if self.dim > 0 && l2_norm(&c1_vec) > 1e-4 && l2_norm(&c2_vec) > 1e-4 {
+            cosine_similarity(&c1_vec, &c2_vec)
+        } else {
+            0.0
+        };
+        let ext_ctx_cos = match (ext_vec_1, ext_vec_2) {
+            (Some(v1), Some(v2))
+                if self.dim > 0
+                    && v1.len() == self.dim
+                    && v2.len() == self.dim
+                    && l2_norm(v1) > 1e-4
+                    && l2_norm(v2) > 1e-4 =>
+            {
+                Some(cosine_similarity(v1, v2))
+            }
+            _ => None,
+        };
+
+        // Symmetric IDF-weighted greedy max-pairwise alignment (BERTScore-style, Zhang et al. ICLR 2020, R-058).
+        let align_sim = if !c1_concepts.is_empty() && !c2_concepts.is_empty() {
+            let mut prec_num = 0.0f32;
+            let mut prec_den = 0.0f32;
+            for &(_, w1, e1, _) in &c1_concepts {
+                let best = c2_concepts
+                    .iter()
+                    .map(|&(_, _, e2, _)| cosine_similarity(e1, e2))
+                    .fold(f32::NEG_INFINITY, f32::max);
+                prec_num += w1 * best;
+                prec_den += w1;
+            }
+            let mut rec_num = 0.0f32;
+            let mut rec_den = 0.0f32;
+            for &(_, w2, e2, _) in &c2_concepts {
+                let best = c1_concepts
+                    .iter()
+                    .map(|&(_, _, e1, _)| cosine_similarity(e2, e1))
+                    .fold(f32::NEG_INFINITY, f32::max);
+                rec_num += w2 * best;
+                rec_den += w2;
+            }
+            let p = if prec_den > 1e-6 { prec_num / prec_den } else { 0.0 };
+            let r = if rec_den > 1e-6 { rec_num / rec_den } else { 0.0 };
+            (0.5 * (p + r)).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+
+        // Extended-Lesk context cosine (direct content stems + expanded gloss/hypernym stems).
+        let dir1: HashSet<String> = c1_toks.iter().map(|t| wsd_stem_key(t)).collect();
+        let dir2: HashSet<String> = c2_toks.iter().map(|t| wsd_stem_key(t)).collect();
+        let ov_dir = (dir1.intersection(&dir2).count() as f32)
+            / (((dir1.len() + 1) * (dir2.len() + 1)) as f32).sqrt();
+
+        let mut bag1 = dir1;
+        for (_, _, _, gs) in &c1_concepts {
+            for s in gs {
+                bag1.insert(s.clone());
+            }
+        }
+        let mut bag2 = dir2;
+        for (_, _, _, gs) in &c2_concepts {
+            for s in gs {
+                bag2.insert(s.clone());
+            }
+        }
+        let ov_exp = (bag1.intersection(&bag2).count() as f32)
+            / (((bag1.len() + 1) * (bag2.len() + 1)) as f32).sqrt();
+        let lesk_sim = 0.60 * ov_dir + 0.40 * ov_exp;
+        let lesk_scaled = (lesk_sim * 4.0).clamp(0.0, 1.0);
+
+        let context_sim = match ext_ctx_cos {
+            Some(ec) => {
+                0.45 * align_sim.max(0.0)
+                    + 0.25 * mem_ctx_cos.max(0.0)
+                    + 0.15 * ec.max(0.0)
+                    + 0.15 * lesk_scaled
+            }
+            None => {
+                0.55 * align_sim.max(0.0) + 0.25 * mem_ctx_cos.max(0.0) + 0.20 * lesk_scaled
+            }
+        };
+
+        let top_sense_a = r1.first().map(|s| s.concept_id);
+        let top_sense_b = r2.first().map(|s| s.concept_id);
+        let multi_sense = r1.len() >= 2 && r2.len() >= 2;
+
+        if multi_sense {
+            // Zero-mean Pearson correlation of sense preference profiles (eliminates flat-softmax FP collapse).
+            let mut ids: Vec<ConceptId> = r1.iter().map(|s| s.concept_id).collect();
+            for s in &r2 {
+                if !ids.contains(&s.concept_id) {
+                    ids.push(s.concept_id);
+                }
+            }
+            let centered = |ranked: &[DisambiguatedSense]| -> Vec<f32> {
+                let raw: Vec<f32> = ids
+                    .iter()
+                    .map(|&id| {
+                        ranked
+                            .iter()
+                            .find(|s| s.concept_id == id)
+                            .map(|s| s.score)
+                            .unwrap_or(0.0)
+                    })
+                    .collect();
+                let mean = raw.iter().sum::<f32>() / (raw.len().max(1) as f32);
+                raw.into_iter().map(|v| v - mean).collect()
+            };
+            let z1 = centered(&r1);
+            let z2 = centered(&r2);
+            let sense_corr = if l2_norm(&z1) >= 0.02 && l2_norm(&z2) >= 0.02 {
+                cosine_similarity(&z1, &z2).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            let combined_score = context_sim + 0.14 * sense_corr;
+            let same_sense = combined_score >= 0.24;
+            ContextualSenseComparison {
+                same_sense,
+                top_sense_a,
+                top_sense_b,
+                sense_distribution_sim: sense_corr,
+                context_sim,
+                combined_score,
+                multi_sense: true,
+            }
+        } else {
+            let same_sense = context_sim >= 0.24;
+            ContextualSenseComparison {
+                same_sense,
+                top_sense_a,
+                top_sense_b,
+                sense_distribution_sim: 0.0,
+                context_sim,
+                combined_score: context_sim,
+                multi_sense: false,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8980,5 +10297,232 @@ mod tests {
         let n = reloaded.concept(forest).expect("forest node");
         assert!(n.exercise_count >= 2);
         assert!(n.stability > 1.2);
+    }
+
+    #[test]
+    fn attract_repel_specializes_similar_and_antonym_geometry_with_vsp() {
+        let mut mem = AssociativeMemory::new(64);
+        let en = LanguageTag::en();
+
+        // Construct correlated initial vectors where antonyms start close (like raw gloss embeddings)
+        // and synonyms start only moderately close.
+        let base_temp = deterministic_unit_vec(7001, 64);
+        let eps_hot = deterministic_unit_vec(7002, 64);
+        let eps_cold = deterministic_unit_vec(7003, 64);
+        let eps_warm = deterministic_unit_vec(7004, 64);
+        let eps_chilly = deterministic_unit_vec(7005, 64);
+
+        let hot_v = blend_unit_vecs(&[(&base_temp, 0.85), (&eps_hot, 0.52)], 64);
+        let cold_v = blend_unit_vecs(&[(&base_temp, 0.85), (&eps_cold, 0.52)], 64);
+        let warm_v = blend_unit_vecs(&[(&base_temp, 0.45), (&eps_warm, 0.89)], 64);
+        let chilly_v = blend_unit_vecs(&[(&base_temp, 0.45), (&eps_chilly, 0.89)], 64);
+
+        let hot = mem
+            .insert_concept_with_synset(
+                SemanticCategory::Property,
+                PartOfSpeech::Adjective,
+                Some("having a high temperature".to_string()),
+                Some("a:01247240".to_string()),
+                hot_v,
+                None,
+                0,
+            )
+            .expect("insert hot");
+        let cold = mem
+            .insert_concept_with_synset(
+                SemanticCategory::Property,
+                PartOfSpeech::Adjective,
+                Some("having a low temperature".to_string()),
+                Some("a:01251128".to_string()),
+                cold_v,
+                None,
+                0,
+            )
+            .expect("insert cold");
+        let warm = mem
+            .insert_concept_with_synset(
+                SemanticCategory::Property,
+                PartOfSpeech::Adjective,
+                Some("moderately hot".to_string()),
+                Some("a:01247999".to_string()),
+                warm_v,
+                None,
+                0,
+            )
+            .expect("insert warm");
+        let chilly = mem
+            .insert_concept_with_synset(
+                SemanticCategory::Property,
+                PartOfSpeech::Adjective,
+                Some("noticeably cold".to_string()),
+                Some("a:01252999".to_string()),
+                chilly_v,
+                None,
+                0,
+            )
+            .expect("insert chilly");
+
+        mem.bind_lexeme_hebbian("hot", en.clone(), hot, 0.94);
+        mem.bind_lexeme_hebbian("cold", en.clone(), cold, 0.94);
+        mem.bind_lexeme_hebbian("warm", en.clone(), warm, 0.94);
+        mem.bind_lexeme_hebbian("chilly", en.clone(), chilly, 0.94);
+
+        mem.seed_dictionary_relations_bulk(&[
+            (hot, SemanticRelationKind::Antonym, cold, 0.90),
+            (hot, SemanticRelationKind::Similar, warm, 0.88),
+            (cold, SemanticRelationKind::Similar, chilly, 0.88),
+        ]);
+
+        let ant_before = cosine_similarity(
+            mem.concept_embedding(hot).expect("hot"),
+            mem.concept_embedding(cold).expect("cold"),
+        );
+        let sim_before = cosine_similarity(
+            mem.concept_embedding(hot).expect("hot"),
+            mem.concept_embedding(warm).expect("warm"),
+        );
+
+        let cfg = AttractRepelConfig::default();
+        let rep = mem.specialize_relational_geometry(&cfg);
+
+        let ant_after = cosine_similarity(
+            mem.concept_embedding(hot).expect("hot"),
+            mem.concept_embedding(cold).expect("cold"),
+        );
+        let sim_after = cosine_similarity(
+            mem.concept_embedding(hot).expect("hot"),
+            mem.concept_embedding(warm).expect("warm"),
+        );
+        let indirect_after = cosine_similarity(
+            mem.concept_embedding(warm).expect("warm"),
+            mem.concept_embedding(chilly).expect("chilly"),
+        );
+
+        assert_eq!(rep.concepts_updated, 4);
+        assert!(rep.repel_edges >= 2, "direct + 2-hop indirect antonyms should be derived");
+        assert!(
+            sim_after > sim_before + 0.15,
+            "Similar pair should pull closer: {sim_before:.3} -> {sim_after:.3}"
+        );
+        assert!(
+            ant_after < ant_before - 0.30,
+            "Antonym pair should push apart: {ant_before:.3} -> {ant_after:.3}"
+        );
+        assert!(
+            indirect_after < sim_after,
+            "2-hop indirect antonyms ({indirect_after:.3}) should stay well below synonyms ({sim_after:.3})"
+        );
+        assert!(
+            rep.min_anchor_vsp_cos >= cfg.min_anchor_cosine - 1e-3,
+            "VSP floor violated: min={:.4}",
+            rep.min_anchor_vsp_cos
+        );
+        assert!(!mem.take_dirty_embedding_rows().is_empty());
+    }
+
+    #[test]
+    fn disambiguate_sense_with_gloss_separates_homonyms_via_gloss_and_hypernyms() {
+        let mut mem = AssociativeMemory::new(64);
+        let en = LanguageTag::en();
+
+        // Seed context anchor words.
+        let seed_word = |m: &mut AssociativeMemory, w: &str, def: &str, seed: u64| -> ConceptId {
+            let cid = m
+                .insert_concept_with_synset(
+                    SemanticCategory::PhysicalObject,
+                    PartOfSpeech::Noun,
+                    Some(def.to_string()),
+                    Some(format!("n:{seed:08}")),
+                    deterministic_unit_vec(seed, 64),
+                    None,
+                    0,
+                )
+                .expect("insert");
+            m.bind_lexeme_hebbian(w, en.clone(), cid, 0.94);
+            m.set_canonical_label(cid, en.clone(), w);
+            cid
+        };
+
+        let timber = seed_word(&mut mem, "timber", "wood prepared for building", 8001);
+        let nail = seed_word(&mut mem, "nail", "metal pin hammered into wood timber", 8002);
+        let window = seed_word(&mut mem, "window", "opening in a wall or building frame", 8003);
+        let meal = seed_word(&mut mem, "meal", "food served at a table for lodging", 8004);
+        let room = seed_word(&mut mem, "room", "sleeping lodging space inside a house", 8005);
+
+        // Two homonym senses of "board" sharing identical raw headword-dominated embeddings!
+        let shared_headword = deterministic_unit_vec(8010, 64);
+        let board_wood = mem
+            .insert_concept_with_synset(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("a stout length of sawn timber wood plank".to_string()),
+                Some("n:02856463".to_string()),
+                shared_headword.clone(),
+                None,
+                0,
+            )
+            .expect("board wood");
+        let board_meals = mem
+            .insert_concept_with_synset(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Noun,
+                Some("lodging and meals provided for payment in a house".to_string()),
+                Some("n:07577615".to_string()),
+                shared_headword,
+                None,
+                0,
+            )
+            .expect("board meals");
+        // Give board_wood higher MFS lexical prior to prove gloss overrides MFS when context fits board_meals!
+        mem.bind_lexeme_hebbian("board", en.clone(), board_wood, 0.94);
+        mem.bind_lexeme_hebbian("board", en.clone(), board_meals, 0.78);
+        mem.seed_dictionary_relations_bulk(&[
+            (board_wood, SemanticRelationKind::Hypernym, timber, 0.85),
+            (board_meals, SemanticRelationKind::Hypernym, meal, 0.85),
+        ]);
+        let _ = (nail, window, room);
+
+        let wood_ctx = vec!["nailed".to_string(), "across".to_string(), "windows".to_string()];
+        let meal_ctx = vec!["room".to_string(), "lodging".to_string(), "meals".to_string()];
+
+        let r_wood = mem.disambiguate_sense_with_gloss(
+            &en,
+            "board",
+            Some(PartOfSpeech::Noun),
+            &wood_ctx,
+            None,
+            &[],
+        );
+        let r_meal = mem.disambiguate_sense_with_gloss(
+            &en,
+            "board",
+            Some(PartOfSpeech::Noun),
+            &meal_ctx,
+            None,
+            &[],
+        );
+        assert_eq!(r_wood[0].concept_id, board_wood);
+        assert_eq!(r_meal[0].concept_id, board_meals);
+
+        let cmp_diff = mem.compare_contextual_sense(
+            &en,
+            "board",
+            Some(PartOfSpeech::Noun),
+            &wood_ctx,
+            None,
+            &meal_ctx,
+            None,
+        );
+        let cmp_same = mem.compare_contextual_sense(
+            &en,
+            "board",
+            Some(PartOfSpeech::Noun),
+            &wood_ctx,
+            None,
+            &["timber".to_string(), "nail".to_string(), "plank".to_string()],
+            None,
+        );
+        assert!(!cmp_diff.same_sense, "contrasting board contexts should be different senses");
+        assert!(cmp_same.same_sense, "matching board contexts should be same sense");
     }
 }

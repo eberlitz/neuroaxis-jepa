@@ -245,6 +245,7 @@ pub enum SemanticRelationKind {
     UsedFor,
     ActionTarget,
     DependsOn,
+    Antonym,
 }
 
 impl SemanticRelationKind {
@@ -263,6 +264,7 @@ impl SemanticRelationKind {
             Self::UsedFor => "is used for",
             Self::ActionTarget => "acts on",
             Self::DependsOn => "depends on",
+            Self::Antonym => "is opposite of",
         }
     }
 
@@ -281,6 +283,7 @@ impl SemanticRelationKind {
             Self::UsedFor => "serve para",
             Self::ActionTarget => "age sobre",
             Self::DependsOn => "depende de",
+            Self::Antonym => "é o oposto de",
         }
     }
 }

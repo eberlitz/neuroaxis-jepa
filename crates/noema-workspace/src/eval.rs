@@ -1226,6 +1226,39 @@ fn eval_simlex_benchmarks(
     Some(stats)
 }
 
+fn mask_target_sentence(
+    sentence: &str,
+    target: &str,
+    token_idx: Option<usize>,
+) -> (String, Vec<String>) {
+    let target_low = target.trim().to_lowercase();
+    let raw_tokens: Vec<&str> = sentence.split_whitespace().collect();
+    let mut kept_raw = Vec::with_capacity(raw_tokens.len());
+    let mut kept_words = Vec::with_capacity(raw_tokens.len());
+
+    for (idx, &raw) in raw_tokens.iter().enumerate() {
+        if token_idx == Some(idx) {
+            continue;
+        }
+        let cleaned = raw
+            .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
+            .to_lowercase();
+        if cleaned.is_empty() {
+            continue;
+        }
+        if token_idx.is_none() && cleaned == target_low {
+            continue;
+        }
+        kept_raw.push(raw);
+        for w in tokenize_words(&cleaned) {
+            if !w.is_empty() {
+                kept_words.push(w);
+            }
+        }
+    }
+    (kept_raw.join(" "), kept_words)
+}
+
 fn eval_wic_benchmark(
     memory: &AssociativeMemory,
     grounding: Option<&ConceptualGroundingModel>,
@@ -1238,19 +1271,45 @@ fn eval_wic_benchmark(
     let gold_raw = fs::read_to_string(wic_dir.join("dev.gold.txt")).ok()?;
 
     let en = LanguageTag::en();
-    let mut rows: Vec<(String, String, String, bool)> = Vec::new();
+    struct WicRow {
+        target: String,
+        pos_hint: Option<PartOfSpeech>,
+        masked_s1: String,
+        masked_s2: String,
+        toks1: Vec<String>,
+        toks2: Vec<String>,
+        gold_same: bool,
+    }
+
+    let mut rows: Vec<WicRow> = Vec::new();
     for (dline, gline) in data_raw.lines().zip(gold_raw.lines()) {
         let cols: Vec<&str> = dline.split('\t').collect();
         let g = gline.trim();
         if cols.len() < 5 || (g != "T" && g != "F") {
             continue;
         }
-        rows.push((
-            cols[0].trim().to_lowercase(),
-            cols[3].trim().to_string(),
-            cols[4].trim().to_string(),
-            g == "T",
-        ));
+        let target = cols[0].trim().to_lowercase();
+        let pos_hint = match cols[1].trim() {
+            "N" => Some(PartOfSpeech::Noun),
+            "V" => Some(PartOfSpeech::Verb),
+            _ => None,
+        };
+        let (idx1, idx2) = cols[2]
+            .trim()
+            .split_once('-')
+            .map(|(a, b)| (a.parse::<usize>().ok(), b.parse::<usize>().ok()))
+            .unwrap_or((None, None));
+        let (masked_s1, toks1) = mask_target_sentence(cols[3].trim(), &target, idx1);
+        let (masked_s2, toks2) = mask_target_sentence(cols[4].trim(), &target, idx2);
+        rows.push(WicRow {
+            target,
+            pos_hint,
+            masked_s1,
+            masked_s2,
+            toks1,
+            toks2,
+            gold_same: g == "T",
+        });
     }
     if rows.is_empty() {
         return None;
@@ -1258,9 +1317,9 @@ fn eval_wic_benchmark(
 
     let ctx_embs: Vec<(Vec<f32>, Vec<f32>)> = if let Some(gm) = grounding {
         let mut all_sents = Vec::with_capacity(rows.len() * 2);
-        for (_, s1, s2, _) in &rows {
-            all_sents.push(s1.clone());
-            all_sents.push(s2.clone());
+        for row in &rows {
+            all_sents.push(row.masked_s1.clone());
+            all_sents.push(row.masked_s2.clone());
         }
         if let Ok(flat) = encode_raw_glosses_matrix(gm, &all_sents, device) {
             let vecs: Vec<Vec<f32>> = flat.chunks_exact(dim).map(l2_normalize).collect();
@@ -1271,20 +1330,20 @@ fn eval_wic_benchmark(
                 .collect()
         } else {
             rows.iter()
-                .map(|(_, s1, s2, _)| {
+                .map(|row| {
                     (
-                        blend_text_embedding(memory, &en, s1, dim),
-                        blend_text_embedding(memory, &en, s2, dim),
+                        blend_text_embedding(memory, &en, &row.masked_s1, dim),
+                        blend_text_embedding(memory, &en, &row.masked_s2, dim),
                     )
                 })
                 .collect()
         }
     } else {
         rows.iter()
-            .map(|(_, s1, s2, _)| {
+            .map(|row| {
                 (
-                    blend_text_embedding(memory, &en, s1, dim),
-                    blend_text_embedding(memory, &en, s2, dim),
+                    blend_text_embedding(memory, &en, &row.masked_s1, dim),
+                    blend_text_embedding(memory, &en, &row.masked_s2, dim),
                 )
             })
             .collect()
@@ -1293,25 +1352,23 @@ fn eval_wic_benchmark(
     let mut correct = 0usize;
     let mut multi_total = 0usize;
     let mut multi_correct = 0usize;
-    for ((target, _, _, gold_same), (c1, c2)) in rows.iter().zip(ctx_embs.iter()) {
-        let senses = memory.all_senses_for(&en, target);
-        let pred_same = if senses.len() >= 2 {
-            let r1 = memory.resolve_lexeme_in_context(&en, target, None, c1, &[]);
-            let r2 = memory.resolve_lexeme_in_context(&en, target, None, c2, &[]);
-            if let (Some(&(cid1, _, _)), Some(&(cid2, _, _))) = (r1.first(), r2.first()) {
-                let p = cid1 == cid2;
-                multi_total += 1;
-                if p == *gold_same {
-                    multi_correct += 1;
-                }
-                p
-            } else {
-                cosine_similarity(c1, c2) >= 0.42
+    for (row, (c1, c2)) in rows.iter().zip(ctx_embs.iter()) {
+        let cmp = memory.compare_contextual_sense(
+            &en,
+            &row.target,
+            row.pos_hint,
+            &row.toks1,
+            Some(c1),
+            &row.toks2,
+            Some(c2),
+        );
+        if cmp.multi_sense {
+            multi_total += 1;
+            if cmp.same_sense == row.gold_same {
+                multi_correct += 1;
             }
-        } else {
-            cosine_similarity(c1, c2) >= 0.42
-        };
-        if pred_same == *gold_same {
+        }
+        if cmp.same_sense == row.gold_same {
             correct += 1;
         }
     }

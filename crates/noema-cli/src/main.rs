@@ -85,6 +85,7 @@ fn main() -> ExitCode {
         "plan-demo" => run_plan_demo(&args[2..]),
         "eval" => run_eval(&args[2..]),
         "hydrate-pt" => run_hydrate_pt(&args[2..]),
+        "specialize-lexicon" => run_specialize_lexicon(&args[2..]),
         "shadow-read" => run_shadow_read(&args[2..]),
         "chat" => run_chat(&args[2..]),
         "grounded-demo" => run_grounded_demo(&args[2..]),
@@ -97,6 +98,7 @@ fn main() -> ExitCode {
         "s1s2-demo" => run_s1s2_demo(),
         "reason-demo" => run_reason_demo(),
         "belief-demo" => run_belief_demo(),
+        "geometry-demo" => run_geometry_demo(),
         "stream-demo" => run_stream_demo(&args[2..]),
         "speech-demo" => run_speech_demo(&args[2..]),
         "discourse-demo" => run_discourse_demo(&args[2..]),
@@ -165,6 +167,8 @@ fn print_usage() {
     println!("  noema s1s2-demo                                Run M33 two-plane System 1 (read-only autonomic) / System 2 (deliberate) & NMI arbitrator demo");
     println!("  noema reason-demo                              Run M34 language-agnostic self-learning (3rd lang), abstract reasoning & sandboxed commands demo");
     println!("  noema belief-demo                              Run M36 AGM belief revision, reconsolidation & spaced-repetition stability demo");
+    println!("  noema geometry-demo                            Run M29a Attract-Repel relational geometry & gloss-augmented WSD demo");
+    println!("  noema specialize-lexicon [--session DIR] [--wordnet DIR] [--iterations N] [--dry-run] Hydrate WordNet !/&/$ edges & run Attract-Repel VSP");
     println!("  noema stream-demo [--hz F]                     Run endless background loop w/ decoupled Language, Motor & EEG outputs");
     println!("  noema speech-demo [--concepts M]               Run Broca speech decoder, AskQuestion, Q&A & cached 30k lexicon showcase");
     println!("  noema discourse-demo [--concepts M]            Run M18 continuous discourse, coreference, multi-hop reasoning & Broca v2");
@@ -11733,5 +11737,291 @@ fn run_belief_demo() -> Result<(), String> {
     }
 
     println!("Status: OK (Milestone 36 AGM Belief Revision, Reconsolidation & Spaced Stability verified)");
+    Ok(())
+}
+
+fn run_specialize_lexicon(args: &[String]) -> Result<(), String> {
+    use noema_grounding::hydrate_wordnet_lexical_relations;
+    use noema_ingest::WordNetCorpus;
+    use noema_memory::AttractRepelConfig;
+
+    let data_root = default_data_root();
+    let session_dir = parse_string_flag(args, "--session")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_root.join("sessions").join("live"));
+    let wordnet_dir = parse_string_flag(args, "--wordnet")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_root.join("cache").join("wordnet30"));
+    let iterations = parse_usize_flag(args, "--iterations", 20)?;
+    let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
+    let starter = args.iter().any(|a| a == "--starter");
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+
+    if !wordnet_dir.is_dir() {
+        return Err(format!(
+            "missing WordNet 3.0 directory '{}'.",
+            wordnet_dir.display()
+        ));
+    }
+
+    let t0 = Instant::now();
+    let wn = WordNetCorpus::load_from_dir(&wordnet_dir)
+        .map_err(|e| format!("failed loading WordNet '{}': {e}", wordnet_dir.display()))?;
+    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let (mut engine, resumed) =
+        load_engine_for_session(&session_dir, starter, max_concepts, device)?;
+
+    let before_concepts = engine.memory().concept_count();
+    let rel_rep = hydrate_wordnet_lexical_relations(engine.memory_mut(), &wn);
+    let cfg = AttractRepelConfig {
+        iterations,
+        ..AttractRepelConfig::default()
+    };
+    let ar_rep = engine.memory_mut().specialize_relational_geometry(&cfg);
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "Relational geometry specialization complete in {elapsed_ms:.1} ms (resumed={resumed}, iterations={iterations}):"
+    );
+    println!(
+        "  concepts={} (delta=+{}) | matched_synsets={} | edges(sim={}, ant={}, hyp={})",
+        engine.memory().concept_count(),
+        engine.memory().concept_count().saturating_sub(before_concepts),
+        rel_rep.concepts_matched,
+        rel_rep.similar_edges_added,
+        rel_rep.antonym_edges_added,
+        rel_rep.hypernym_edges_added
+    );
+    println!(
+        "  Attract-Repel: updated={} | attract_edges={} | repel_edges={} | sim_cos {:.4} -> {:.4} | ant_cos {:.4} -> {:.4} | VSP(min={:.4}, mean={:.4})",
+        ar_rep.concepts_updated,
+        ar_rep.attract_edges,
+        ar_rep.repel_edges,
+        ar_rep.mean_similar_cos_before,
+        ar_rep.mean_similar_cos_after,
+        ar_rep.mean_antonym_cos_before,
+        ar_rep.mean_antonym_cos_after,
+        ar_rep.min_anchor_vsp_cos,
+        ar_rep.mean_anchor_vsp_cos
+    );
+
+    if !dry_run {
+        save_live_session(&engine, &session_dir)
+            .map_err(|e| format!("failed saving session '{}': {e}", session_dir.display()))?;
+        println!("Saved specialized session -> {}", session_dir.display());
+    }
+    Ok(())
+}
+
+fn run_geometry_demo() -> Result<(), String> {
+    use noema_core::{
+        LanguageTag, PartOfSpeech, SemanticCategory, SemanticRelationKind, blend_unit_vecs,
+        cosine_similarity, deterministic_unit_vec,
+    };
+    use noema_grounding::hydrate_wordnet_lexical_relations;
+    use noema_ingest::WordNetCorpus;
+    use noema_memory::{AssociativeMemory, AttractRepelConfig};
+
+    println!("=== Milestone 29a: Attract-Repel Geometry & Gloss-Augmented WSD Demo (R-052..R-057) ===\n");
+    let en = LanguageTag::en();
+    let pt = LanguageTag::pt();
+
+    // Act 1: WordNet ! Antonym & &/$ Similar Hydration (+0 new concepts)
+    println!("--- Act 1: WordNet Lexical Relation Hydration (+0 New Concepts) ---");
+    let adj_data = "\
+        01247240 00 a 01 hot 0 002 ! 01251128 a 0101 & 01247999 a 0000 | having a high temperature\n\
+        01251128 00 a 01 cold 0 002 ! 01247240 a 0101 & 01252999 a 0000 | having a low temperature\n\
+        01247999 00 a 01 warm 0 001 & 01247240 a 0000 | moderately hot and pleasant\n\
+        01252999 00 a 01 chilly 0 001 & 01251128 a 0000 | noticeably cold\n\
+        01148283 00 a 01 happy 0 002 ! 02061062 a 0101 & 01149000 a 0000 | enjoying pleasure and joy\n\
+        02061062 00 a 01 sad 0 001 ! 01148283 a 0101 | experiencing sorrow\n\
+        01149000 00 a 01 cheerful 0 001 & 01148283 a 0000 | full of gladness and cheer\n";
+    let wn = WordNetCorpus::from_data_chunks(&[(adj_data, 'a')]).map_err(|e| e.to_string())?;
+    let mut mem = AssociativeMemory::new(64);
+
+    let temp_base = deterministic_unit_vec(101, 64);
+    let mood_base = deterministic_unit_vec(201, 64);
+    struct GeoSpec<'a> {
+        en_w: &'a str,
+        pt_w: &'a str,
+        key: &'a str,
+        base: &'a [f32],
+        seed: u64,
+        bw: f32,
+    }
+    let specs = [
+        GeoSpec { en_w: "hot", pt_w: "quente", key: "a:01247240", base: &temp_base, seed: 102, bw: 0.85 },
+        GeoSpec { en_w: "cold", pt_w: "frio", key: "a:01251128", base: &temp_base, seed: 103, bw: 0.85 },
+        GeoSpec { en_w: "warm", pt_w: "morno", key: "a:01247999", base: &temp_base, seed: 104, bw: 0.45 },
+        GeoSpec { en_w: "chilly", pt_w: "gelado", key: "a:01252999", base: &temp_base, seed: 105, bw: 0.45 },
+        GeoSpec { en_w: "happy", pt_w: "feliz", key: "a:01148283", base: &mood_base, seed: 202, bw: 0.85 },
+        GeoSpec { en_w: "sad", pt_w: "triste", key: "a:02061062", base: &mood_base, seed: 203, bw: 0.85 },
+        GeoSpec { en_w: "cheerful", pt_w: "alegre", key: "a:01149000", base: &mood_base, seed: 204, bw: 0.45 },
+    ];
+    for s in &specs {
+        let eps = deterministic_unit_vec(s.seed, 64);
+        let emb = blend_unit_vecs(&[(s.base, s.bw), (&eps, (1.0 - s.bw * s.bw).sqrt())], 64);
+        let cid = mem
+            .insert_concept_with_synset(
+                SemanticCategory::Property,
+                PartOfSpeech::Adjective,
+                Some(format!("{} property", s.en_w)),
+                Some(s.key.to_string()),
+                emb,
+                None,
+                0,
+            )
+            .map_err(|e| e.to_string())?;
+        mem.bind_lexeme_hebbian(s.en_w, en.clone(), cid, 0.94);
+        mem.bind_lexeme_hebbian(s.pt_w, pt.clone(), cid, 0.94);
+    }
+
+    let before_count = mem.concept_count();
+    let rel_rep = hydrate_wordnet_lexical_relations(&mut mem, &wn);
+    println!(
+        "  concepts={} (delta=+{}) | matched={} | similar_edges={} | antonym_edges={}\n",
+        mem.concept_count(),
+        mem.concept_count().saturating_sub(before_count),
+        rel_rep.concepts_matched,
+        rel_rep.similar_edges_added,
+        rel_rep.antonym_edges_added
+    );
+    if mem.concept_count() != before_count || rel_rep.antonym_edges_added < 4 {
+        return Err("Act 1 WordNet lexical relation hydration check failed".to_string());
+    }
+
+    // Act 2: Attract-Repel Relational Geometry Specialization with VSP (R-052, R-053)
+    println!("--- Act 2: Attract-Repel Specialization + VSP Preservation (R-052, R-053) ---");
+    let cfg = AttractRepelConfig::default();
+    let ar_rep = mem.specialize_relational_geometry(&cfg);
+    println!(
+        "  updated={} | sim_cos {:.4} -> {:.4} | ant_cos {:.4} -> {:.4} | VSP(min={:.4}, mean={:.4})\n",
+        ar_rep.concepts_updated,
+        ar_rep.mean_similar_cos_before,
+        ar_rep.mean_similar_cos_after,
+        ar_rep.mean_antonym_cos_before,
+        ar_rep.mean_antonym_cos_after,
+        ar_rep.min_anchor_vsp_cos,
+        ar_rep.mean_anchor_vsp_cos
+    );
+    if ar_rep.mean_similar_cos_after <= ar_rep.mean_similar_cos_before + 0.15
+        || ar_rep.mean_antonym_cos_after >= ar_rep.mean_antonym_cos_before - 0.30
+        || ar_rep.min_anchor_vsp_cos < cfg.min_anchor_cosine - 1e-3
+    {
+        return Err("Act 2 Attract-Repel geometry check failed".to_string());
+    }
+
+    // Act 3: Cross-Lingual Transfer onto Shared Portuguese Concepts (R-053)
+    println!("--- Act 3: Zero-Rule Cross-Lingual Transfer (EN -> PT) ---");
+    let pt_cos = |a: &str, b: &str| -> Result<f32, String> {
+        let ca = mem
+            .resolve_lexeme(&pt, a)
+            .first()
+            .map(|&(c, _)| c)
+            .ok_or_else(|| format!("missing PT '{a}'"))?;
+        let cb = mem
+            .resolve_lexeme(&pt, b)
+            .first()
+            .map(|&(c, _)| c)
+            .ok_or_else(|| format!("missing PT '{b}'"))?;
+        let ea = mem.concept_embedding(ca).ok_or("missing emb a")?;
+        let eb = mem.concept_embedding(cb).ok_or("missing emb b")?;
+        Ok(cosine_similarity(ea, eb))
+    };
+    let pt_sim_feliz = pt_cos("feliz", "alegre")?;
+    let pt_ant_feliz = pt_cos("feliz", "triste")?;
+    let pt_ant_quente = pt_cos("quente", "frio")?;
+    println!(
+        "  PT cos(feliz, alegre)={pt_sim_feliz:.4} vs cos(feliz, triste)={pt_ant_feliz:.4} | cos(quente, frio)={pt_ant_quente:.4}\n"
+    );
+    if pt_sim_feliz <= pt_ant_feliz + 0.30 {
+        return Err("Act 3 PT cross-lingual transfer check failed".to_string());
+    }
+
+    // Act 4: Gloss-Augmented Contextual Sense Disambiguation (R-054, R-055, R-056)
+    println!("--- Act 4: Gloss-Augmented Contextual Sense Disambiguation (WiC) ---");
+    let mut seed_noun = |w: &str, def: &str, s: u64| -> Result<noema_core::ConceptId, String> {
+        let cid = mem
+            .insert_concept_with_synset(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some(def.to_string()),
+                Some(format!("n:{s:08}")),
+                deterministic_unit_vec(s, 64),
+                None,
+                0,
+            )
+            .map_err(|e| e.to_string())?;
+        mem.bind_lexeme_hebbian(w, en.clone(), cid, 0.94);
+        mem.set_canonical_label(cid, en.clone(), w);
+        Ok(cid)
+    };
+    let timber = seed_noun("timber", "wood lumber prepared for building", 301)?;
+    let _nail = seed_noun("nail", "metal pin hammered into wood timber", 302)?;
+    let _window = seed_noun("window", "opening in a wall frame", 303)?;
+    let meal = seed_noun("meal", "food served at a table for lodging", 304)?;
+    let _room = seed_noun("room", "sleeping lodging space inside a house", 305)?;
+
+    let shared_board = deterministic_unit_vec(310, 64);
+    let board_wood = mem
+        .insert_concept_with_synset(
+            SemanticCategory::PhysicalObject,
+            PartOfSpeech::Noun,
+            Some("a stout length of sawn timber wood plank".to_string()),
+            Some("n:02856463".to_string()),
+            shared_board.clone(),
+            None,
+            0,
+        )
+        .map_err(|e| e.to_string())?;
+    let board_meals = mem
+        .insert_concept_with_synset(
+            SemanticCategory::Abstract,
+            PartOfSpeech::Noun,
+            Some("lodging and meals provided for payment".to_string()),
+            Some("n:07577615".to_string()),
+            shared_board,
+            None,
+            0,
+        )
+        .map_err(|e| e.to_string())?;
+    mem.bind_lexeme_hebbian("board", en.clone(), board_wood, 0.94);
+    mem.bind_lexeme_hebbian("board", en.clone(), board_meals, 0.78);
+    mem.seed_dictionary_relations_bulk(&[
+        (board_wood, SemanticRelationKind::Hypernym, timber, 0.85),
+        (board_meals, SemanticRelationKind::Hypernym, meal, 0.85),
+    ]);
+
+    let ctx_wood = vec!["nailed".to_string(), "across".to_string(), "windows".to_string()];
+    let ctx_meal = vec!["room".to_string(), "lodging".to_string(), "meals".to_string()];
+    let ctx_plank = vec!["timber".to_string(), "nail".to_string(), "plank".to_string()];
+    let cmp_diff = mem.compare_contextual_sense(
+        &en,
+        "board",
+        Some(PartOfSpeech::Noun),
+        &ctx_wood,
+        None,
+        &ctx_meal,
+        None,
+    );
+    let cmp_same = mem.compare_contextual_sense(
+        &en,
+        "board",
+        Some(PartOfSpeech::Noun),
+        &ctx_wood,
+        None,
+        &ctx_plank,
+        None,
+    );
+    println!(
+        "  'nailed boards' vs 'room and board': same_sense={} (top={:?} vs {:?}) | 'nailed boards' vs 'timber plank': same_sense={}\n",
+        cmp_diff.same_sense, cmp_diff.top_sense_a, cmp_diff.top_sense_b, cmp_same.same_sense
+    );
+    if cmp_diff.same_sense || !cmp_same.same_sense {
+        return Err("Act 4 Gloss WSD check failed".to_string());
+    }
+
+    println!("Status: OK (Milestone 29a Attract-Repel Geometry & Gloss WSD verified)");
     Ok(())
 }
