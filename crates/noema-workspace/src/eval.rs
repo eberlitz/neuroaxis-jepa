@@ -41,9 +41,13 @@ pub struct EvalConfig {
     pub session_label: String,
     pub include_perceptual: bool,
     pub include_external: bool,
+    pub full_splits: bool,
     pub plan_steps: usize,
     pub data_root: PathBuf,
     pub benchmarks_dir: PathBuf,
+    pub max_coco_test: usize,
+    pub max_esc50_test: usize,
+    pub max_speech_cmd_per_class: usize,
     pub max_sugarcrepe_per_subset: usize,
     pub max_babi_per_task: usize,
 }
@@ -54,12 +58,29 @@ impl Default for EvalConfig {
             session_label: "in-memory".to_string(),
             include_perceptual: false,
             include_external: true,
+            full_splits: false,
             plan_steps: 45,
             data_root: PathBuf::from("data"),
             benchmarks_dir: PathBuf::from("data/cache/benchmarks"),
+            max_coco_test: 100,
+            max_esc50_test: 100,
+            max_speech_cmd_per_class: 10,
             max_sugarcrepe_per_subset: 120,
             max_babi_per_task: 40,
         }
+    }
+}
+
+impl EvalConfig {
+    /// Uncaps every perceptual and external benchmark to its full official held-out test split.
+    pub fn with_full_splits(mut self) -> Self {
+        self.full_splits = true;
+        self.max_coco_test = usize::MAX;
+        self.max_esc50_test = usize::MAX;
+        self.max_speech_cmd_per_class = usize::MAX;
+        self.max_sugarcrepe_per_subset = usize::MAX;
+        self.max_babi_per_task = usize::MAX;
+        self
     }
 }
 
@@ -228,6 +249,8 @@ pub struct EvalReport {
     pub perceptual: Option<PerceptualEvalStats>,
     #[serde(default)]
     pub external: Option<ExternalBenchmarksStats>,
+    #[serde(default)]
+    pub full_splits: bool,
     pub composite_score: f32,
     pub elapsed_secs: f32,
 }
@@ -258,8 +281,9 @@ impl EvalReport {
 
     pub fn format_summary(&self) -> String {
         let mut s = String::new();
+        let mode_tag = if self.full_splits { " [FULL SPLITS]" } else { "" };
         s.push_str(&format!(
-            "=== Noema Cognitive Eval Scorecard ({}, {}d) ===\n",
+            "=== Noema Cognitive Eval Scorecard ({}, {}d){mode_tag} ===\n",
             self.session_label, self.dim
         ));
         s.push_str(&format!(
@@ -896,25 +920,39 @@ pub fn run_cognitive_eval(
         };
         if let Some(ref enc_ref) = encs {
             if enc_ref.has_vision() {
-                if let Ok(ds) = CocoValDataset::load(&ds_dir, 500) {
-                    let test_recs: Vec<_> = ds.test.iter().take(100).collect();
+                let coco_load_cap = if cfg.full_splits || cfg.max_coco_test > 100 {
+                    5_000
+                } else {
+                    500
+                };
+                if let Ok(ds) = CocoValDataset::load(&ds_dir, coco_load_cap) {
+                    let test_recs: Vec<_> = ds.test.iter().take(cfg.max_coco_test).collect();
                     let chws: Vec<Vec<f32>> = test_recs.iter().map(|r| r.chw.clone()).collect();
                     let caps: Vec<String> = test_recs
                         .iter()
                         .map(|r| r.captions.first().cloned().unwrap_or_default())
                         .collect();
-                    if let Ok(Some(vis_embs)) = enc_ref.encode_chw_batch(&chws) {
+                    if let Ok(Some(vis_embs)) = encode_chw_chunked(enc_ref, &chws, 64) {
                         let cap_embs_opt: Option<Vec<Vec<f32>>> =
                             if let Some((ref ctx_enc, ref ctx_meta)) = contextual_text {
                                 let wl = eval_word_lookup.as_ref();
-                                let ctx_vecs = ctx_enc
-                                    .encode_vis_sentences_with_lookup(
-                                        &caps,
+                                let mut ctx_all = Vec::with_capacity(caps.len());
+                                let mut ctx_ok = true;
+                                for chunk in caps.chunks(256) {
+                                    let chunk_vec = chunk.to_vec();
+                                    match ctx_enc.encode_vis_sentences_with_lookup(
+                                        &chunk_vec,
                                         |w| wl.and_then(|m| m.get(w).map(Vec::as_slice)),
                                         &infer_device,
-                                    )
-                                    .ok()
-                                    .map(|vs| vs.into_iter().map(|v| l2_normalize(&v)).collect::<Vec<_>>());
+                                    ) {
+                                        Ok(vs) => ctx_all.extend(vs.into_iter().map(|v| l2_normalize(&v))),
+                                        Err(_) => {
+                                            ctx_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                let ctx_vecs = ctx_ok.then_some(ctx_all);
                                 let gb = ctx_meta.sugarcrepe_ground_blend.clamp(0.0, 0.8);
                                 match (ctx_vecs, grounding_model.as_ref()) {
                                     (Some(cv), Some(gm)) if gb > 0.0 => {
@@ -1005,11 +1043,11 @@ pub fn run_cognitive_eval(
                             .map(|c| blend_text_embedding(engine.memory(), &en, c, dim))
                             .collect()
                     };
-                    let test_clips: Vec<_> = ds.test.iter().take(100).collect();
+                    let test_clips: Vec<_> = ds.test.iter().take(cfg.max_esc50_test).collect();
                     let mels: Vec<Vec<f32>> =
                         test_clips.iter().map(|r| r.mel_40x64.clone()).collect();
                     if !class_embs.is_empty() {
-                        if let Ok(Some(aud_embs)) = enc_ref.encode_mels_batch(&mels) {
+                        if let Ok(Some(aud_embs)) = encode_mels_chunked(enc_ref, &mels, 64) {
                             let mut total = 0usize;
                             let mut top1 = 0usize;
                             let mut top5 = 0usize;
@@ -1039,8 +1077,11 @@ pub fn run_cognitive_eval(
                     }
                 }
                 if ds_dir.join("speech_commands_v2").is_dir() {
-                    if let Ok(sc) = crate::neural_encoders::SpeechCommandsDataset::load(&ds_dir, 1, 10)
-                    {
+                    if let Ok(sc) = crate::neural_encoders::SpeechCommandsDataset::load(
+                        &ds_dir,
+                        1,
+                        cfg.max_speech_cmd_per_class,
+                    ) {
                         let sc_glosses: Vec<String> = sc
                             .categories
                             .iter()
@@ -1060,7 +1101,7 @@ pub fn run_cognitive_eval(
                         let mels: Vec<Vec<f32>> =
                             sc.test.iter().map(|r| r.mel_40x64.clone()).collect();
                         if !sc_class_embs.is_empty() && !mels.is_empty() {
-                            if let Ok(Some(aud_embs)) = enc_ref.encode_mels_batch(&mels) {
+                            if let Ok(Some(aud_embs)) = encode_mels_chunked(enc_ref, &mels, 64) {
                                 let mut total = 0usize;
                                 let mut top1 = 0usize;
                                 let mut top5 = 0usize;
@@ -1191,9 +1232,46 @@ pub fn run_cognitive_eval(
         planning,
         perceptual,
         external,
+        full_splits: cfg.full_splits,
         composite_score,
         elapsed_secs: t0.elapsed().as_secs_f32(),
     })
+}
+
+fn encode_chw_chunked(
+    encs: &NeuralPerceptualEncoders,
+    chws: &[Vec<f32>],
+    chunk_size: usize,
+) -> Result<Option<Vec<Vec<f32>>>, WorkspaceError> {
+    if !encs.has_vision() {
+        return Ok(None);
+    }
+    let mut all = Vec::with_capacity(chws.len());
+    for chunk in chws.chunks(chunk_size.max(1)) {
+        match encs.encode_chw_batch(chunk)? {
+            Some(embs) => all.extend(embs),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(all))
+}
+
+fn encode_mels_chunked(
+    encs: &NeuralPerceptualEncoders,
+    mels: &[Vec<f32>],
+    chunk_size: usize,
+) -> Result<Option<Vec<Vec<f32>>>, WorkspaceError> {
+    if !encs.has_audio() {
+        return Ok(None);
+    }
+    let mut all = Vec::with_capacity(mels.len());
+    for chunk in mels.chunks(chunk_size.max(1)) {
+        match encs.encode_mels_batch(chunk)? {
+            Some(embs) => all.extend(embs),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(all))
 }
 
 fn blend_text_embedding(
@@ -1893,12 +1971,24 @@ fn eval_sugarcrepe_benchmark(
         }
         jepa_weight = meta.sugarcrepe_jepa_weight.clamp(0.0, 0.5);
         if jepa_weight > 0.0 {
-            if let Ok(coh) = ctx_enc.compute_jepa_coherence_batch(
-                &all_caps,
-                |w| word_lookup.and_then(|m| m.get(w).map(Vec::as_slice)),
-                device,
-            ) {
-                jepa_coh = Some(coh);
+            let mut coh_all = Vec::with_capacity(all_caps.len());
+            let mut coh_ok = true;
+            for chunk in all_caps.chunks(256) {
+                let chunk_vec = chunk.to_vec();
+                match ctx_enc.compute_jepa_coherence_batch(
+                    &chunk_vec,
+                    |w| word_lookup.and_then(|m| m.get(w).map(Vec::as_slice)),
+                    device,
+                ) {
+                    Ok(c) => coh_all.extend(c),
+                    Err(_) => {
+                        coh_ok = false;
+                        break;
+                    }
+                }
+            }
+            if coh_ok {
+                jepa_coh = Some(coh_all);
             }
         }
         out
@@ -2383,6 +2473,7 @@ mod tests {
             benchmarks_dir: tmp.clone(),
             max_sugarcrepe_per_subset: 5,
             max_babi_per_task: 5,
+            ..EvalConfig::default()
         };
         let rep = run_cognitive_eval(&mut engine, &eval_cfg).expect("eval ext");
         let ext = rep.external.as_ref().expect("external stats present");
@@ -2506,5 +2597,16 @@ mod tests {
         );
         assert_eq!(unseen.len() + train_files.len(), 10);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn eval_config_with_full_splits_uncaps_all_benchmarks() {
+        let cfg = EvalConfig::default().with_full_splits();
+        assert!(cfg.full_splits);
+        assert_eq!(cfg.max_coco_test, usize::MAX);
+        assert_eq!(cfg.max_esc50_test, usize::MAX);
+        assert_eq!(cfg.max_speech_cmd_per_class, usize::MAX);
+        assert_eq!(cfg.max_sugarcrepe_per_subset, usize::MAX);
+        assert_eq!(cfg.max_babi_per_task, usize::MAX);
     }
 }

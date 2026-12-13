@@ -106,6 +106,7 @@ fn main() -> ExitCode {
         "swap-encoder" => run_swap_encoder(&args[2..]),
         "unify-demo" => run_unify_demo(&args[2..]),
         "text3p-demo" => run_text3p_demo(),
+        "grammar-sleep-demo" => run_grammar_sleep_demo(),
         "stream-demo" => run_stream_demo(&args[2..]),
         "speech-demo" => run_speech_demo(&args[2..]),
         "discourse-demo" => run_discourse_demo(&args[2..]),
@@ -157,7 +158,7 @@ fn print_usage() {
     println!("  noema decoders-demo [--concepts M]                 Run M23 ElectricalSignalDecoder (UDP + safe-idle) & external LlmTalkerBridge failover demo");
     println!("  noema inner-voice-demo [--concepts M]              Run M24 source-tagged guarded ModalityId(\"inner_voice\") recall priming & containment demo");
     println!("  noema plan-demo [--steps N] [--concepts M] [--talker-url URL|--talker-sock PATH] Run M25a hierarchical H>1 quasimetric planner & stall-breaker demo");
-    println!("  noema eval [--session DIR] [--concepts M] [--json PATH] [--compare BASE.json] [--skip-perceptual] Run repeatable cognitive eval scorecard");
+    println!("  noema eval [--session DIR] [--concepts M] [--full] [--json PATH] [--compare BASE.json] [--skip-perceptual] [--skip-external] Run repeatable cognitive eval scorecard");
     println!("  noema chat [--lang en|pt] [--concepts M] [--session DIR] [--starter] [--attach SOCK] [--talker-url URL|--talker-sock PATH] [--talker-model M] [--inner-voice] Interactive REPL / daemon attach");
     println!("  noema daemon [--session DIR] [--socket PATH] [--hz F] [--curriculum] [--talker-url URL|--talker-sock PATH] [--inner-voice] ... Always-on multimodal service");
     println!("  noema mcp [--socket PATH] [--session DIR]      Run zero-GPU JSON-RPC 2.0 MCP proxy over stdio");
@@ -179,6 +180,7 @@ fn print_usage() {
     println!("  noema swap-encoder --modality <M> [--src-dim D] [--session DIR] [--dry-run] Hot-swap external encoder via AlignedEncoderBridge + SDC");
     println!("  noema unify-demo [--concepts M]                Run M40 7-act live cognitive unification verification demo");
     println!("  noema text3p-demo                              Run M41 5-act 3-plane text architecture verification demo");
+    println!("  noema grammar-sleep-demo                       Run M42 6-act System-2 grammar & deep-sleep distillation demo (zero hardcoded German)");
     println!("  noema specialize-lexicon [--session DIR] [--wordnet DIR] [--iterations N] [--dry-run] Hydrate WordNet !/&/$ edges & run Attract-Repel VSP");
     println!("  noema stream-demo [--hz F]                     Run endless background loop w/ decoupled Language, Motor & EEG outputs");
     println!("  noema speech-demo [--concepts M]               Run Broca speech decoder, AskQuestion, Q&A & cached 30k lexicon showcase");
@@ -10411,13 +10413,24 @@ fn run_eval(args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| data_root.join("sessions").join("live"));
     let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
     let starter = args.iter().any(|a| a == "--starter");
+    let full = args.iter().any(|a| a == "--full");
     let skip_perceptual = args.iter().any(|a| a == "--skip-perceptual");
     let skip_external = args.iter().any(|a| a == "--skip-external");
     let benchmarks_dir = parse_string_flag(args, "--benchmarks-dir")?
         .map(PathBuf::from)
         .unwrap_or_else(|| data_root.join("cache").join("benchmarks"));
-    let max_sugarcrepe = parse_usize_flag(args, "--max-sugarcrepe", 120)?;
-    let max_babi = parse_usize_flag(args, "--max-babi", 40)?;
+    let max_sugarcrepe_override = parse_string_flag(args, "--max-sugarcrepe")?
+        .map(|s| {
+            s.parse::<usize>()
+                .map_err(|e| format!("invalid integer for --max-sugarcrepe: {e}"))
+        })
+        .transpose()?;
+    let max_babi_override = parse_string_flag(args, "--max-babi")?
+        .map(|s| {
+            s.parse::<usize>()
+                .map_err(|e| format!("invalid integer for --max-babi: {e}"))
+        })
+        .transpose()?;
     let json_out = parse_string_flag(args, "--json")?.map(PathBuf::from);
     let compare_path = parse_string_flag(args, "--compare")?.map(PathBuf::from);
     let plan_steps = parse_usize_flag(args, "--plan-steps", 55)?;
@@ -10431,19 +10444,26 @@ fn run_eval(args: &[String]) -> Result<(), String> {
         format!("fresh({max_concepts})")
     };
 
-    let report = run_cognitive_eval(
-        &mut engine,
-        &EvalConfig {
-            session_label: label,
-            include_perceptual: !skip_perceptual,
-            include_external: !skip_external,
-            plan_steps,
-            data_root,
-            benchmarks_dir,
-            max_sugarcrepe_per_subset: max_sugarcrepe,
-            max_babi_per_task: max_babi,
-        },
-    )
+    let mut eval_cfg = EvalConfig {
+        session_label: label,
+        include_perceptual: !skip_perceptual,
+        include_external: !skip_external,
+        plan_steps,
+        data_root,
+        benchmarks_dir,
+        ..EvalConfig::default()
+    };
+    if full {
+        eval_cfg = eval_cfg.with_full_splits();
+    }
+    if let Some(n) = max_sugarcrepe_override {
+        eval_cfg.max_sugarcrepe_per_subset = n;
+    }
+    if let Some(n) = max_babi_override {
+        eval_cfg.max_babi_per_task = n;
+    }
+
+    let report = run_cognitive_eval(&mut engine, &eval_cfg)
     .map_err(|e| format!("cognitive eval failed: {e}"))?;
 
     print!("{}", report.format_summary());
@@ -13318,5 +13338,447 @@ fn run_text3p_demo() -> Result<(), String> {
     }
 
     println!("\nStatus: OK (Milestone 41 3-Plane Text Architecture — all 5 acts passed)");
+    Ok(())
+}
+
+fn run_grammar_sleep_demo() -> Result<(), String> {
+    use noema_core::tokenize_words;
+    use noema_workspace::{
+        BeliefRevisionTask, DeepSleepConfig, DeepSleepDistiller, DeepSleepGateConfig,
+        GrammarRuleStore, GroundedAnchorSample, SpeechDistillSample, ThematicRole,
+        role_prototype_vec,
+    };
+
+    println!("=== Milestone 42: System-2 Explicit Grammar & Deep-Sleep Distillation 6-Act Demo ===");
+    let device = Device::flex();
+    device.seed(42);
+    let dim = 64usize;
+    let de = LanguageTag::new("de");
+    let en = LanguageTag::en();
+
+    // Act 1: Zero-Hardcoded-German System-2 Explicit Teaching & 20 Unseen Probes (>= 90%).
+    println!("\n--- Act 1: Zero-Hardcoded-German System-2 Teaching & Unseen Role Disambiguation ---");
+    let mut store = GrammarRuleStore::new_empty();
+    if !store.rules_for_lang(&de).is_empty() {
+        return Err("Act 1 failed: store must start with zero German rules".to_string());
+    }
+    let lessons = [
+        "grammar rule de: marker 'der' marks nominative agent",
+        "grammar rule de: marker 'den' marks accusative patient",
+        "grammar rule de: marker 'dem' marks dative recipient",
+        "grammar rule de: marker 'das' marks accusative patient",
+        "grammar rule de: preposition 'mit' governs dative instrument",
+        "grammar rule de: preposition 'zu' governs dative location",
+    ];
+    for (i, lesson) in lessons.iter().enumerate() {
+        store
+            .try_teach_grammar_rule(&de, lesson, i as u64 + 1)
+            .ok_or_else(|| format!("Act 1 failed teaching: {lesson}"))?;
+    }
+
+    // 20 unseen German Dativ/Akkusativ probes (10 canonical + 10 scrambled OVS/Dat-first!).
+    #[allow(clippy::type_complexity)]
+    let unseen_s2_probes: &[(&str, Option<&str>, Option<&str>, Option<&str>, Option<&str>, Option<&str>)] = &[
+        ("Der Hund beißt den Mann", Some("hund"), Some("mann"), None, None, None),
+        ("Den Mann beißt der Hund", Some("hund"), Some("mann"), None, None, None),
+        ("Der Lehrer gibt dem Kind den Apfel", Some("lehrer"), Some("apfel"), Some("kind"), None, None),
+        ("Dem Kind gibt der Lehrer den Apfel", Some("lehrer"), Some("apfel"), Some("kind"), None, None),
+        ("Der Junge wirft dem Freund den Ball", Some("junge"), Some("ball"), Some("freund"), None, None),
+        ("Den Ball wirft der Junge dem Freund", Some("junge"), Some("ball"), Some("freund"), None, None),
+        ("Der Arzt hilft dem Patient", Some("arzt"), None, Some("patient"), None, None),
+        ("Dem Patient hilft der Arzt", Some("arzt"), None, Some("patient"), None, None),
+        ("Der Fuchs jagt den Hasen", Some("fuchs"), Some("hasen"), None, None, None),
+        ("Den Hasen jagt der Fuchs", Some("fuchs"), Some("hasen"), None, None, None),
+        ("Der Vater schenkt dem Sohn den Hut", Some("vater"), Some("hut"), Some("sohn"), None, None),
+        ("Dem Sohn schenkt der Vater den Hut", Some("vater"), Some("hut"), Some("sohn"), None, None),
+        ("Der Koch schneidet das Brot mit dem Messer", Some("koch"), Some("brot"), None, None, Some("messer")),
+        ("Mit dem Messer schneidet der Koch das Brot", Some("koch"), Some("brot"), None, None, Some("messer")),
+        ("Der Gast geht zu dem Haus", Some("gast"), None, None, Some("haus"), None),
+        ("Zu dem Haus geht der Gast", Some("gast"), None, None, Some("haus"), None),
+        ("Der Bauer trägt den Sack zu dem Stall", Some("bauer"), Some("sack"), None, Some("stall"), None),
+        ("Den Sack trägt der Bauer zu dem Stall", Some("bauer"), Some("sack"), None, Some("stall"), None),
+        ("Der Maler malt das Bild mit dem Pinsel", Some("maler"), Some("bild"), None, None, Some("pinsel")),
+        ("Das Bild malt der Maler mit dem Pinsel", Some("maler"), Some("bild"), None, None, Some("pinsel")),
+    ];
+    let mut s2_hits = 0usize;
+    for (i, &(clause, ag, pat, rec, loc, inst)) in unseen_s2_probes.iter().enumerate() {
+        let p = store
+            .parse_clause_roles(&de, clause, 10 + (i as u64) * 3)
+            .ok_or_else(|| format!("Act 1 failed parsing '{clause}'"))?;
+        if p.agent.as_deref() == ag
+            && p.patient.as_deref() == pat
+            && p.recipient.as_deref() == rec
+            && p.location.as_deref() == loc
+            && p.instrument.as_deref() == inst
+        {
+            s2_hits += 1;
+        }
+    }
+    let s2_acc = s2_hits as f32 / unseen_s2_probes.len() as f32;
+    println!(
+        "  zero_hardcoded_de=true | s2_unseen_probes={}/{} ({:.1}% >= 90%)",
+        s2_hits,
+        unseen_s2_probes.len(),
+        s2_acc * 100.0
+    );
+    if s2_acc < 0.90 {
+        return Err(format!("Act 1 failed: S2 accuracy {:.1}% < 90%", s2_acc * 100.0));
+    }
+
+    // Act 2: Entrenchment & Spaced-Repetition Gate Blocks Unentrenched Rules.
+    println!("\n--- Act 2: Entrenchment & Spaced-Repetition Gate ---");
+    store
+        .try_teach_grammar_rule(
+            &de,
+            "grammar rule de: marker 'des' marks genitive modifier",
+            95,
+        )
+        .ok_or_else(|| "Act 2 failed adding unentrenched rule".to_string())?;
+    let gate = DeepSleepGateConfig::default();
+    let (ready_r, blocked_r) = store.ready_rules_for_deep_sleep(&gate);
+    println!(
+        "  ready_entrenched_rules={} | blocked_unentrenched_rules={}",
+        ready_r.len(),
+        blocked_r.len()
+    );
+    if ready_r.len() < 4 || blocked_r.is_empty() {
+        return Err("Act 2 failed: entrenchment gate did not separate ready vs unentrenched rules".to_string());
+    }
+
+    // Act 3: Extensive-Sleep Distillation into Plane-1 Encoder & Neural Speech Decoder (>= 85% without S2).
+    println!("\n--- Act 3: DeepSleepDistiller -> Plane-1 Encoder & SpeechDecoder (Zero S2 Lookup) ---");
+    let train_clauses = vec![
+        (de.clone(), "der hund beißt den mann".to_string()),
+        (de.clone(), "den mann beißt der hund".to_string()),
+        (de.clone(), "der lehrer gibt dem kind den apfel".to_string()),
+        (de.clone(), "dem kind gibt der lehrer den apfel".to_string()),
+        (de.clone(), "der junge wirft dem freund den ball".to_string()),
+        (de.clone(), "den ball wirft der junge dem freund".to_string()),
+        (de.clone(), "der koch schneidet das brot mit dem messer".to_string()),
+        (de.clone(), "mit dem messer schneidet der koch das brot".to_string()),
+        (de.clone(), "der gast geht zu dem haus".to_string()),
+        (de.clone(), "zu dem haus geht der gast".to_string()),
+        (de.clone(), "der bauer trägt den sack zu dem stall".to_string()),
+        (de.clone(), "der maler malt das bild mit dem pinsel".to_string()),
+        (de.clone(), "der meister baut das boot mit dem beil".to_string()),
+        (de.clone(), "mit dem beil baut der meister das boot".to_string()),
+        (de.clone(), "der bote reitet zu dem dorf".to_string()),
+        (de.clone(), "zu dem dorf reitet der bote".to_string()),
+    ];
+    let role_examples =
+        DeepSleepDistiller::build_role_teacher_examples(&mut store, &train_clauses, &gate, 110);
+
+    let anchors: Vec<GroundedAnchorSample> = [
+        "a dog runs through the green forest",
+        "the bright sun warms the deep river",
+        "a small bird sings in the tall tree",
+        "rain falls gently onto the quiet mountain",
+        "the cat sleeps near the warm fire",
+        "a traveler walks along the stone road",
+        "fresh water flows toward the wide ocean",
+        "the wind blows across the open field",
+        "fish swim beneath the clear lake",
+        "snow covers the high peak in winter",
+    ]
+    .iter()
+    .map(|s| GroundedAnchorSample {
+        text: (*s).to_string(),
+        tokens: tokenize_words(s),
+    })
+    .collect();
+
+    // Unseen German test probes (brand-new nouns/verbs never in `train_clauses`!).
+    let unseen_enc_probes = vec![
+        (tokenize_words("der wolf jagt den hirsch"), 1usize, ThematicRole::Agent),
+        (tokenize_words("der wolf jagt den hirsch"), 4usize, ThematicRole::Patient),
+        (tokenize_words("den hirsch jagt der wolf"), 1usize, ThematicRole::Patient),
+        (tokenize_words("den hirsch jagt der wolf"), 4usize, ThematicRole::Agent),
+        (tokenize_words("dem bruder schenkt der onkel den mantel"), 1usize, ThematicRole::Recipient),
+        (tokenize_words("dem bruder schenkt der onkel den mantel"), 4usize, ThematicRole::Agent),
+        (tokenize_words("dem bruder schenkt der onkel den mantel"), 6usize, ThematicRole::Patient),
+        (tokenize_words("der schmied formt das eisen mit dem hammer"), 7usize, ThematicRole::Instrument),
+        (tokenize_words("der wanderer läuft zu dem berg"), 5usize, ThematicRole::Location),
+        (tokenize_words("zu dem berg läuft der wanderer"), 2usize, ThematicRole::Location),
+    ];
+
+    // SpeechDecoder role-intent training & unseen test samples + grounded base replay.
+    let make_speech_sample = |role: ThematicRole, seed: u64, is_replay: bool| -> SpeechDistillSample {
+        let ridx = role.core_index().unwrap_or(0);
+        let proto = role_prototype_vec(role, dim);
+        let noise = deterministic_unit_vec(seed, dim);
+        let ws_vec = blend_unit_vecs(&[(&proto, 0.90), (&noise, 0.10)], dim);
+        let ctx_vec = blend_unit_vecs(&[(&proto, 0.80), (&noise, 0.20)], dim);
+        let mut cues = [0.0f32; noema_workspace::speech_decoder::SPEECH_CUE_DIM];
+        cues[ridx % cues.len()] = 1.0;
+        SpeechDistillSample {
+            ws_vec,
+            ctx_vec,
+            cues,
+            intent_idx: ridx,
+            slot_idx: ridx % 6,
+            style_idx: 0,
+            target_concept_vec: proto,
+            retracted_concept_vec: None,
+            is_grounded_replay: is_replay,
+        }
+    };
+    let mut dec_train = Vec::new();
+    let mut dec_unseen = Vec::new();
+    let mut dec_base_replay = Vec::new();
+    for (ri, &role) in ThematicRole::CORE_ROLES.iter().enumerate() {
+        for k in 0..4u64 {
+            dec_train.push(make_speech_sample(role, 1000 + ri as u64 * 17 + k, false));
+        }
+        for k in 0..3u64 {
+            dec_unseen.push(make_speech_sample(role, 5000 + ri as u64 * 23 + k, false));
+        }
+        // Base grounded replay on intents 5..9 (distinct from role intents 0..4!).
+        let base_v = deterministic_unit_vec(stable_hash(format!("base_sp_{ri}").as_bytes()), dim);
+        let mut cues = [0.0f32; noema_workspace::speech_decoder::SPEECH_CUE_DIM];
+        cues[(ri + 5) % cues.len()] = 0.8;
+        dec_base_replay.push(SpeechDistillSample {
+            ws_vec: base_v.clone(),
+            ctx_vec: base_v.clone(),
+            cues,
+            intent_idx: (ri + 5) % 10,
+            slot_idx: ri % 6,
+            style_idx: 1,
+            target_concept_vec: base_v,
+            retracted_concept_vec: None,
+            is_grounded_replay: true,
+        });
+    }
+
+    let enc0 = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &device);
+    let dec0 = SpeechDecoderModule::new(&SpeechDecoderConfig::for_dim(dim), &device);
+    let mut mem = seed_english_lexicon(dim);
+    // Attach text perceptual prototypes so SDC actually migrates stored prototypes!
+    for &cid in mem.concept_order().to_vec().iter().take(6) {
+        if let Some(e) = mem.concept_embedding(cid).map(|v| v.to_vec()) {
+            let _ = mem.update_perceptual_embedding(cid, ModalityId::text(), e, true);
+        }
+    }
+    let mut bank = noema_workspace::TextDetailBank::default();
+
+    let enc_before = DeepSleepDistiller::evaluate_plane1_roles(&enc0, &unseen_enc_probes, &device)
+        .map_err(|e| format!("Act 3 enc_before failed: {e}"))?;
+    let dec_before = DeepSleepDistiller::evaluate_speech_decoder_roles(&dec0, &dec_unseen, &device)
+        .map_err(|e| format!("Act 3 dec_before failed: {e}"))?;
+
+    // First pre-align base speech replay on dec0 (simulating existing base Broca decoder before deep sleep).
+    let cfg = DeepSleepConfig {
+        min_decoder_agreement: 0.0, // Base untrained dec0 has random preds before first sleep; checked strictly in Act 4!
+        ..Default::default()
+    };
+    let (enc_after, dec_after, rep3) = DeepSleepDistiller::run_deep_sleep_cycle(
+        enc0,
+        dec0,
+        &mut store,
+        &role_examples,
+        &anchors,
+        &dec_train,
+        &dec_base_replay,
+        &mut mem,
+        &mut bank,
+        &cfg,
+        120,
+        &device,
+    )
+    .map_err(|e| format!("Act 3 deep sleep failed: {e}"))?;
+
+    let enc_after_acc =
+        DeepSleepDistiller::evaluate_plane1_roles(&enc_after, &unseen_enc_probes, &device)
+            .map_err(|e| format!("Act 3 enc_after failed: {e}"))?;
+    let dec_after_acc =
+        DeepSleepDistiller::evaluate_speech_decoder_roles(&dec_after, &dec_unseen, &device)
+            .map_err(|e| format!("Act 3 dec_after failed: {e}"))?;
+
+    println!(
+        "  Plane-1 Encoder (zero S2 lookup): {:.1}% -> {:.1}% (>= 85%) | SpeechDecoder: {:.1}% -> {:.1}% (>= 85%)",
+        enc_before * 100.0,
+        enc_after_acc * 100.0,
+        dec_before * 100.0,
+        dec_after_acc * 100.0
+    );
+    println!(
+        "  replay_ratio={:.2} (>= 0.50) | anchor_cos={:.4} (>= 0.95) | sdc_migrated={} | rolled_back={}",
+        rep3.replay_ratio,
+        rep3.encoder_anchor_cos_after,
+        rep3.sdc_migrated_prototypes,
+        rep3.rolled_back
+    );
+    if rep3.rolled_back
+        || enc_after_acc < 0.85
+        || dec_after_acc < 0.85
+        || rep3.encoder_anchor_cos_after < 0.95
+        || rep3.replay_ratio < 0.50
+        || rep3.sdc_migrated_prototypes == 0
+    {
+        return Err("Act 3 failed: deep-sleep distillation did not meet M42 gates".to_string());
+    }
+
+    // Act 4: Belief Revision & Unlearning Propagation Through Deep Sleep (with strict anchor & decoder retention!).
+    println!("\n--- Act 4: Belief Revision & Unlearning Propagation Through Deep Sleep ---");
+    let planet_vec = deterministic_unit_vec(stable_hash(b"m42_belief_planet"), dim);
+    let dwarf_vec = deterministic_unit_vec(stable_hash(b"m42_belief_dwarf"), dim);
+    let mut rev_task = BeliefRevisionTask {
+        id: "rev_pluto".to_string(),
+        subject_text: "pluto astronomical body".to_string(),
+        retracted_target_vec: planet_vec.clone(),
+        revised_target_vec: dwarf_vec.clone(),
+        retracted_intent_idx: 2,
+        revised_intent_idx: 7,
+        spaced_rehearsals: 0,
+        stability: 1.0,
+        entrenchment: 0.4,
+        last_exercised_epoch: 120,
+        distilled: false,
+    };
+    for step in 0..4u64 {
+        rev_task.exercise(125 + step * 3, 2);
+    }
+    store.add_belief_revision(rev_task);
+    let pluto_s = SpeechDistillSample {
+        ws_vec: deterministic_unit_vec(stable_hash(b"pluto_ws"), dim),
+        ctx_vec: deterministic_unit_vec(stable_hash(b"pluto_ctx"), dim),
+        cues: [0.2; noema_workspace::speech_decoder::SPEECH_CUE_DIM],
+        intent_idx: 7,
+        slot_idx: 1,
+        style_idx: 0,
+        target_concept_vec: dwarf_vec.clone(),
+        retracted_concept_vec: Some(planet_vec.clone()),
+        is_grounded_replay: false,
+    };
+    let cfg4 = DeepSleepConfig {
+        epochs: 18,
+        ..Default::default()
+    };
+    let (enc_rev, dec_rev, rep4) = DeepSleepDistiller::run_deep_sleep_cycle(
+        enc_after,
+        dec_after,
+        &mut store,
+        &[],
+        &anchors,
+        std::slice::from_ref(&pluto_s),
+        &dec_base_replay,
+        &mut mem,
+        &mut bank,
+        &cfg4,
+        145,
+        &device,
+    )
+    .map_err(|e| format!("Act 4 belief-revision sleep failed: {e}"))?;
+
+    let pluto_emb = enc_rev
+        .encode_sentences(&["pluto astronomical body".to_string()], &device)
+        .map_err(|e| format!("Act 4 encode failed: {e}"))?;
+    let cos_dwarf = cosine_similarity(&pluto_emb[0], &dwarf_vec);
+    let cos_planet = cosine_similarity(&pluto_emb[0], &planet_vec);
+    let dec_rev_ok = DeepSleepDistiller::evaluate_speech_decoder_roles(&dec_rev, &[pluto_s], &device)
+        .map_err(|e| format!("Act 4 dec_rev eval failed: {e}"))?;
+    println!(
+        "  revisions={} | cos(pluto, dwarf)={:.4} > cos(pluto, planet)={:.4} | dec_revised_ok={:.0}% | anchor_cos={:.4} | dec_agree={:.2} | rolled_back={}",
+        rep4.belief_revisions_applied,
+        cos_dwarf,
+        cos_planet,
+        dec_rev_ok * 100.0,
+        rep4.encoder_anchor_cos_after,
+        rep4.decoder_base_agreement,
+        rep4.rolled_back
+    );
+    if rep4.rolled_back
+        || rep4.belief_revisions_applied < 1
+        || cos_dwarf <= cos_planet
+        || dec_rev_ok < 0.99
+        || rep4.encoder_anchor_cos_after < 0.95
+    {
+        return Err("Act 4 failed: belief revision did not propagate cleanly through deep sleep".to_string());
+    }
+
+    // Act 5: SleepRetentionGate Automatic Rollback on Synthetic Drift.
+    println!("\n--- Act 5: Automatic Rollback Verification on Synthetic Drift ---");
+    let mut rev_drift = BeliefRevisionTask {
+        id: "rev_drift_probe".to_string(),
+        subject_text: "drift probe sentence".to_string(),
+        retracted_target_vec: planet_vec,
+        revised_target_vec: dwarf_vec,
+        retracted_intent_idx: 0,
+        revised_intent_idx: 1,
+        spaced_rehearsals: 4,
+        stability: 4.0,
+        entrenchment: 0.9,
+        last_exercised_epoch: 150,
+        distilled: false,
+    };
+    rev_drift.exercise(155, 2);
+    store.add_belief_revision(rev_drift);
+    let drift_cfg = DeepSleepConfig {
+        inject_synthetic_drift: true,
+        epochs: 4,
+        ..Default::default()
+    };
+    let (_, _, rep5) = DeepSleepDistiller::run_deep_sleep_cycle(
+        enc_rev,
+        dec_rev,
+        &mut store,
+        &[],
+        &anchors,
+        &[],
+        &dec_base_replay,
+        &mut mem,
+        &mut bank,
+        &drift_cfg,
+        160,
+        &device,
+    )
+    .map_err(|e| format!("Act 5 rollback cycle failed: {e}"))?;
+    println!(
+        "  rolled_back={} | reason={:?} | drift_anchor_cos={:.4}",
+        rep5.rolled_back, rep5.rollback_reason, rep5.encoder_anchor_cos_after
+    );
+    if !rep5.rolled_back {
+        return Err("Act 5 failed: synthetic drift was not rolled back".to_string());
+    }
+
+    // Act 6: Live CognitiveEngine Declarative EN/PT Branch Retirement (>= 50%) & Dynamic German Relation Rule.
+    println!("\n--- Act 6: Retired EN/PT Surface Branches (>= 50%) & Live Dynamic German Rule ---");
+    let ws_cfg = WorkspaceConfig {
+        num_slots: 8,
+        dim,
+        memory_decay: 0.05,
+    };
+    let ws = WorkspaceModel::new(&ws_cfg, &device);
+    let mut engine = CognitiveEngine::new(ws, seed_english_lexicon(dim), ws_cfg, device);
+    let retired_frac = engine.grammar_rules().retired_surface_fraction();
+    let _ = engine
+        .step(SensoryInput::Utterance {
+            lang: de.clone(),
+            text: "grammar rule de: relation hypernym pattern 'ist ein'".to_string(),
+        })
+        .map_err(|e| format!("Act 6 teach step failed: {e}"))?;
+    let tel_de = engine
+        .step(SensoryInput::Utterance {
+            lang: de.clone(),
+            text: "hund ist ein tier".to_string(),
+        })
+        .map_err(|e| format!("Act 6 de induction step failed: {e}"))?;
+    let learned_de_rel = tel_de
+        .actions
+        .iter()
+        .any(|a| matches!(a, CognitiveAction::LearnRelation { relation: SemanticRelationKind::Hypernym, .. }));
+    let en_norm = normalize_utterance_for_engine("dog isn't a cat", &en);
+    println!(
+        "  retired_surface_tables={}/{} ({:.0}% >= 50%) | en_declarative_contraction={:?} | live_de_hypernym_learned={}",
+        engine.grammar_rules().retired_surface_table_count(),
+        engine.grammar_rules().total_surface_table_count(),
+        retired_frac * 100.0,
+        en_norm.normalized,
+        learned_de_rel
+    );
+    if retired_frac < 0.50 || !en_norm.normalized.contains("is not") || !learned_de_rel {
+        return Err("Act 6 failed: declarative EN/PT retirement or live German relation rule failed".to_string());
+    }
+
+    println!("\nStatus: OK (Milestone 42 System-2 Grammar & Deep-Sleep Distillation — all 6 acts passed)");
     Ok(())
 }
