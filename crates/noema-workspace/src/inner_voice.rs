@@ -466,6 +466,7 @@ mod tests {
                 timestamp_unix_secs: 1_700_000_000,
                 router_gates: vec![(DecoderChannelKind::InnerVoice, gate)],
                 is_inner_voice,
+                affect: noema_core::AffectSnapshot::default(),
                 actions,
             },
             context_state: ws,

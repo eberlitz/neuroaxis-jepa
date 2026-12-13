@@ -93,6 +93,7 @@ fn main() -> ExitCode {
         "modality-demo" => run_modality_demo(),
         "perceptual-demo" => run_perceptual_demo(),
         "audio3p-demo" => run_audio3p_demo(),
+        "affect-demo" => run_affect_demo(),
         "stream-demo" => run_stream_demo(&args[2..]),
         "speech-demo" => run_speech_demo(&args[2..]),
         "discourse-demo" => run_discourse_demo(&args[2..]),
@@ -153,6 +154,7 @@ fn print_usage() {
     println!("  noema modality-demo                            Run per-modality pipelines, nameless concepts & sleep unification demo");
     println!("  noema perceptual-demo                          Run HD image/WAV/telemetry pipelines & GPU sleep adapter plasticity");
     println!("  noema audio3p-demo                             Run M31 3-plane stereo/mono audio, beamforming, detail bank & swappable encoder alignment demo");
+    println!("  noema affect-demo                              Run M32 grounded pain/joy homeostasis, overload-to-pain inversion, anti-wireheading & drive demo");
     println!("  noema stream-demo [--hz F]                     Run endless background loop w/ decoupled Language, Motor & EEG outputs");
     println!("  noema speech-demo [--concepts M]               Run Broca speech decoder, AskQuestion, Q&A & cached 30k lexicon showcase");
     println!("  noema discourse-demo [--concepts M]            Run M18 continuous discourse, coreference, multi-hop reasoning & Broca v2");
@@ -10540,5 +10542,286 @@ fn run_audio3p_demo() -> Result<(), String> {
     }
 
     println!("Status: OK (Milestone 31 3-Plane Audio & Swappable Non-Colliding Encoders verified)");
+    Ok(())
+}
+
+fn run_affect_demo() -> Result<(), String> {
+    use std::collections::{HashMap, VecDeque};
+    use noema_core::{AffectModule, AffectSignals, AffectSnapshot};
+    use noema_workspace::select_affective_study_job_index;
+
+    println!("=== Milestone 32: Grounded Affect & Homeostasis (Pain & Joy, D-005) ===\n");
+
+    // Act 1: Pain Avoidance on Hazard Contact
+    println!("--- Act 1: Grounded Pain & Avoidance ---");
+    let mut affect = AffectModule::default();
+    let calm = affect.step(AffectSignals {
+        prediction_surprise: 0.25,
+        empowerment_proxy: 0.60,
+        dt_secs: 1.0,
+        ..Default::default()
+    });
+    let hit = affect.step(AffectSignals {
+        prediction_surprise: 0.30,
+        hazard_contact: 1.0,
+        empowerment_proxy: 0.30,
+        dt_secs: 1.0,
+        ..Default::default()
+    });
+    let mut world = SimWorld2D::default_arena();
+    let mut ctrl = ActiveInferenceMotorController::new(256);
+    let obs = world.build_sensory_input(256).map_err(|e| e.to_string())?;
+    let mut thought = noema_core::ThoughtState {
+        epoch: 1,
+        elapsed_ms: 1000,
+        step_latency_ms: 1.0,
+        preferred_lang: LanguageTag::en(),
+        is_idle: false,
+        idle_streak: 0,
+        sleep_cycles: 0,
+        telemetry: EpochTelemetry {
+            epoch: 1,
+            input_summary: "hazard".to_string(),
+            active_concepts: Vec::new(),
+            recalled_associations: Vec::new(),
+            workspace_energy: 1.0,
+            slot_energies: vec![0.4; 8],
+            prediction_surprise: 0.3,
+            active_specialists: Vec::new(),
+            active_dynamic_specialists: Vec::new(),
+            policy_probs: [
+                (PolicyActionKind::FocusAssociation, 0.4),
+                (PolicyActionKind::StoreEpisode, 0.3),
+                (PolicyActionKind::EmitConceptualResponse, 0.2),
+                (PolicyActionKind::InternalRuminate, 0.1),
+            ],
+            free_energy: 0.2,
+            epistemic_dispersion: 0.1,
+            elapsed_dt_secs: 1.0,
+            subjective_time_density: 0.2,
+            timestamp_unix_secs: 1,
+            router_gates: Vec::new(),
+            is_inner_voice: false,
+            affect: hit,
+            actions: Vec::new(),
+        },
+        context_state: vec![0.0; 256],
+        memory_stats: noema_core::RuntimeMemoryStats::default(),
+    };
+    let avoid_dec = ctrl
+        .decide(&thought, &obs.rgb_frame, &obs.sensor_channels, hit.valence, None)
+        .map_err(|e| e.to_string())?;
+    println!(
+        "  Calm valence={:+.3} (pain={:.3}) -> Hazard hit valence={:+.3} (pain={:.3}) | motor={:?} ({})\n",
+        calm.valence, calm.pain, hit.valence, hit.pain, avoid_dec.command.kind, avoid_dec.command.reason
+    );
+    if !(hit.pain > 1.0 && hit.valence < -1.0) {
+        return Err(format!("Act 1 pain check failed: {hit:?}"));
+    }
+
+    // Act 2: Sustained Excessive Joy -> Overload Pain Inversion + Recovery
+    println!("--- Act 2: Sustained Excessive Joy -> Overload Pain Inversion & Recovery ---");
+    let mut joy_mod = AffectModule::default();
+    let initial = joy_mod.step(AffectSignals {
+        goal_progress: 1.0,
+        empowerment_proxy: 0.6,
+        dt_secs: 1.0,
+        ..Default::default()
+    });
+    let mut peak_overload = initial;
+    for _ in 0..16 {
+        peak_overload = joy_mod.step(AffectSignals {
+            goal_progress: 1.0,
+            empowerment_proxy: 0.6,
+            dt_secs: 1.0,
+            ..Default::default()
+        });
+    }
+    thought.telemetry.affect = peak_overload;
+    let backoff_dec = ctrl
+        .decide(&thought, &obs.rgb_frame, &obs.sensor_channels, peak_overload.valence, None)
+        .map_err(|e| e.to_string())?;
+    let mut recovered = peak_overload;
+    for _ in 0..15 {
+        recovered = joy_mod.step(AffectSignals {
+            is_sleep: true,
+            empowerment_proxy: 0.5,
+            dt_secs: 1.0,
+            ..Default::default()
+        });
+    }
+    println!(
+        "  t=1s:  joy={:.3}, overload_pain={:.3}, valence={:+.3}",
+        initial.joy, initial.overload_pain, initial.valence
+    );
+    println!(
+        "  t=17s: joy={:.3}, overload_pain={:.3}, arousal={:.3}, valence={:+.3} -> motor={:?} ({})",
+        peak_overload.joy,
+        peak_overload.overload_pain,
+        peak_overload.arousal_load,
+        peak_overload.valence,
+        backoff_dec.command.kind,
+        backoff_dec.command.reason
+    );
+    println!(
+        "  After 15s sleep: overload_pain={:.3}, arousal={:.3}, valence={:+.3}\n",
+        recovered.overload_pain, recovered.arousal_load, recovered.valence
+    );
+    if !(initial.valence > 0.5
+        && peak_overload.overload_pain > 0.5
+        && peak_overload.valence < -0.5
+        && backoff_dec.command.kind == MotorActionKind::Rest
+        && recovered.overload_pain < 0.01)
+    {
+        return Err("Act 2 overload-to-pain inversion or recovery failed".to_string());
+    }
+
+    // Act 3: Anti-Pulse-Wireheading & Anti-Noisy-TV A/B
+    println!("--- Act 3: Anti-Wireheading & Anti-Noisy-TV Immunity (A/B) ---");
+    let mut wire = AffectModule::default();
+    let mut wire_sum = 0.0f32;
+    for t in 0..40 {
+        let pulse = if t % 5 < 3 { 1.0 } else { 0.0 };
+        wire_sum += wire
+            .step(AffectSignals {
+                goal_progress: pulse,
+                empowerment_proxy: 0.5,
+                dt_secs: 1.0,
+                ..Default::default()
+            })
+            .valence;
+    }
+    let mut bal = AffectModule::default();
+    let mut bal_sum = 0.0f32;
+    for _ in 0..40 {
+        bal_sum += bal
+            .step(AffectSignals {
+                goal_progress: 0.35,
+                empowerment_proxy: 0.6,
+                dt_secs: 1.0,
+                ..Default::default()
+            })
+            .valence;
+    }
+    let mut tv = AffectModule::default();
+    let tv_pat = [1.8f32, 2.2, 1.6, 2.3, 1.7, 2.1, 1.9, 2.0];
+    let mut tv_sum = 0.0f32;
+    for t in 0..32 {
+        tv_sum += tv
+            .step(AffectSignals {
+                prediction_surprise: tv_pat[t % tv_pat.len()],
+                empowerment_proxy: 0.4,
+                dt_secs: 1.0,
+                ..Default::default()
+            })
+            .valence;
+    }
+    println!(
+        "  40s Cumulative Valence: Balanced={:+.2} vs Pulse-Wireheading={:+.2} | 32s Noisy-TV={:+.2}\n",
+        bal_sum, wire_sum, tv_sum
+    );
+    if !(bal_sum > 0.0 && wire_sum < 0.0 && tv_sum < 0.0) {
+        return Err("Act 3 anti-wireheading / anti-Noisy-TV failed".to_string());
+    }
+
+    // Act 4: Anti-Apathy & Drive-Directed Study Selection
+    println!("--- Act 4: Anti-Apathy & Drive-Directed Study Selection ---");
+    let mut stag = AffectModule::default();
+    let mut stag_sum = 0.0f32;
+    let mut stag_last = AffectSnapshot::default();
+    for _ in 0..30 {
+        stag_last = stag.step(AffectSignals {
+            prediction_surprise: 0.1,
+            empowerment_proxy: 0.2,
+            dt_secs: 1.0,
+            ..Default::default()
+        });
+        stag_sum += stag_last.valence;
+    }
+    let mut pending = VecDeque::new();
+    let mk = |id: &str| StudyJobSpec {
+        job_id: id.to_string(),
+        kind: StudyJobKind::TextFile {
+            path: PathBuf::from("dummy.txt"),
+            lang: LanguageTag::en(),
+        },
+        max_items: Some(10),
+    };
+    pending.push_back(mk("mastered_boring"));
+    pending.push_back(mk("noisy_tv"));
+    pending.push_back(mk("learnable_physics"));
+    let lp_map = HashMap::from([
+        ("mastered_boring".to_string(), 0.01f32),
+        ("noisy_tv".to_string(), 0.02f32),
+        ("learnable_physics".to_string(), 0.45f32),
+    ]);
+    let pain_map = HashMap::from([
+        ("mastered_boring".to_string(), 0.0f32),
+        ("noisy_tv".to_string(), 0.85f32),
+        ("learnable_physics".to_string(), 0.05f32),
+    ]);
+    let picked = select_affective_study_job_index(&pending, &lp_map, &pain_map, &stag_last);
+    let paused = select_affective_study_job_index(&pending, &lp_map, &pain_map, &peak_overload);
+    println!(
+        "  30s Stagnant Apathy: valence_sum={:+.2}, boredom={:.2} | Selected stream={:?} ('{}') | Under overload={:?}\n",
+        stag_sum,
+        stag_last.boredom,
+        picked,
+        picked.and_then(|i| pending.get(i)).map(|j| j.job_id.as_str()).unwrap_or("-"),
+        paused
+    );
+    if !(stag_sum < 0.0 && picked == Some(2) && paused.is_none()) {
+        return Err("Act 4 anti-apathy / affective study selection failed".to_string());
+    }
+
+    // Act 5: Valence-Weighted Episodic Replay & CBOR v4 Round-Trip
+    println!("--- Act 5: Valence-Weighted Episodic Sleep Replay & CBOR v4 Persistence ---");
+    let mut mem = seed_english_lexicon(64);
+    let cids: Vec<ConceptId> = mem.concept_order().iter().copied().take(3).collect();
+    mem.store_episodic_trace_with_affect(
+        deterministic_unit_vec(1, 64),
+        vec![(cids[0], 1.0)],
+        0.25,
+        1,
+        vec![ModalityId::text()],
+        100,
+        0.0,
+        0.0,
+    );
+    mem.store_episodic_trace_with_affect(
+        deterministic_unit_vec(2, 64),
+        vec![(cids[1], 1.0)],
+        0.25,
+        2,
+        vec![ModalityId::text()],
+        101,
+        0.85,
+        0.0,
+    );
+    mem.store_episodic_trace_with_affect(
+        deterministic_unit_vec(3, 64),
+        vec![(cids[2], 1.0)],
+        0.25,
+        3,
+        vec![ModalityId::sensor()],
+        102,
+        -1.25,
+        1.35,
+    );
+    let order = mem.select_sleep_replay_indices(3);
+    let tmp = std::env::temp_dir().join(format!("noema_affect_demo_{}.cbor", std::process::id()));
+    mem.save_cbor(&tmp).map_err(|e| e.to_string())?;
+    let reloaded = AssociativeMemory::load_cbor(&tmp).map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(&tmp);
+    let order_after = reloaded.select_sleep_replay_indices(3);
+    println!(
+        "  Replay order (0=neutral, 1=joy, 2=pain): {:?} -> CBOR reloaded {:?}\n",
+        order, order_after
+    );
+    if order != vec![2, 1, 0] || order_after != vec![2, 1, 0] {
+        return Err(format!("Act 5 replay order mismatch: {order:?} vs {order_after:?}"));
+    }
+
+    println!("Status: OK (Milestone 32 Grounded Affect & Homeostasis verified)");
     Ok(())
 }

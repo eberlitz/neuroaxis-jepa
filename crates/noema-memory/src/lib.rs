@@ -51,6 +51,10 @@ pub struct EpisodicTrace {
     pub modalities: Vec<ModalityId>,
     #[serde(default)]
     pub timestamp_unix_secs: u64,
+    #[serde(default)]
+    pub affect_valence: f32,
+    #[serde(default)]
+    pub affect_pain: f32,
 }
 
 fn default_consolidated_floor() -> f32 {
@@ -2134,6 +2138,32 @@ impl AssociativeMemory {
         modalities: Vec<ModalityId>,
         timestamp_unix_secs: u64,
     ) {
+        self.store_episodic_trace_with_affect(
+            context_vec,
+            active_concepts,
+            prediction_surprise,
+            epoch,
+            modalities,
+            timestamp_unix_secs,
+            0.0,
+            0.0,
+        );
+    }
+
+    /// Stores a full episodic trace annotated with modalities, wall-clock timestamp, and
+    /// affective salience `(affect_valence, affect_pain)` (`M32`) for valence-weighted sleep replay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_episodic_trace_with_affect(
+        &mut self,
+        context_vec: Vec<f32>,
+        active_concepts: Vec<(ConceptId, f32)>,
+        prediction_surprise: f32,
+        epoch: u64,
+        modalities: Vec<ModalityId>,
+        timestamp_unix_secs: u64,
+        affect_valence: f32,
+        affect_pain: f32,
+    ) {
         if context_vec.len() != self.dim || self.max_episodes == 0 {
             return;
         }
@@ -2143,6 +2173,16 @@ impl AssociativeMemory {
         }
         let clean_surprise = if prediction_surprise.is_finite() {
             prediction_surprise.max(0.0)
+        } else {
+            0.0
+        };
+        let clean_valence = if affect_valence.is_finite() {
+            affect_valence.clamp(-2.0, 2.0)
+        } else {
+            0.0
+        };
+        let clean_pain = if affect_pain.is_finite() {
+            affect_pain.clamp(0.0, 2.0)
         } else {
             0.0
         };
@@ -2160,6 +2200,8 @@ impl AssociativeMemory {
             consolidated: false,
             modalities: clean_mods,
             timestamp_unix_secs,
+            affect_valence: clean_valence,
+            affect_pain: clean_pain,
         };
         if self.change_tracker.episodes_written.len() >= self.max_episodes {
             self.change_tracker.episodes_written.remove(0);
@@ -2713,12 +2755,17 @@ impl AssociativeMemory {
             .iter()
             .enumerate()
             .filter_map(|(idx, ep)| {
+                let affect_salience =
+                    ep.affect_pain.abs() * 0.85 + ep.affect_valence.abs() * 0.40;
                 if ep.active_concepts.is_empty()
-                    || (ep.replay_count >= 3 && ep.prediction_surprise < 0.15)
+                    || (ep.replay_count >= 3
+                        && ep.prediction_surprise < 0.15
+                        && affect_salience < 0.20)
                 {
                     return None;
                 }
-                let priority = (ep.prediction_surprise + 0.10) / (1.0 + ep.replay_count as f32);
+                let priority =
+                    (ep.prediction_surprise + affect_salience + 0.10) / (1.0 + ep.replay_count as f32);
                 Some((idx, priority, ep.origin_epoch))
             })
             .collect();
@@ -8400,5 +8447,60 @@ mod tests {
             mem.modality_prototype(beach, &ModalityId::vision()).is_some(),
             "absorbed vision prototype must still migrate onto grounded keep concept"
         );
+    }
+
+    #[test]
+    fn valence_weighted_sleep_replay_prioritizes_pain_and_roundtrips_cbor() {
+        let mut mem = seed_english_lexicon(32);
+        let cids: Vec<ConceptId> = mem.concept_order().iter().copied().take(3).collect();
+        let v0 = deterministic_unit_vec(1001, 32);
+        let v1 = deterministic_unit_vec(1002, 32);
+        let v2 = deterministic_unit_vec(1003, 32);
+
+        // Neutral episode (index 0), high-joy episode (index 1), high-pain episode (index 2).
+        mem.store_episodic_trace_with_affect(
+            v0,
+            vec![(cids[0], 1.0)],
+            0.25,
+            1,
+            vec![ModalityId::text()],
+            100,
+            0.0,
+            0.0,
+        );
+        mem.store_episodic_trace_with_affect(
+            v1,
+            vec![(cids[1], 1.0)],
+            0.25,
+            2,
+            vec![ModalityId::text()],
+            101,
+            0.85,
+            0.0,
+        );
+        mem.store_episodic_trace_with_affect(
+            v2,
+            vec![(cids[2], 1.0)],
+            0.25,
+            3,
+            vec![ModalityId::sensor()],
+            102,
+            -1.25,
+            1.35,
+        );
+
+        let top = mem.select_sleep_replay_indices(3);
+        assert_eq!(top, vec![2, 1, 0], "pain > joy > neutral replay priority");
+
+        let tmp = std::env::temp_dir().join(format!("noema_m32_affect_{}.cbor", std::process::id()));
+        mem.save_cbor(&tmp).expect("save cbor");
+        let reloaded = AssociativeMemory::load_cbor(&tmp).expect("load cbor");
+        let _ = std::fs::remove_file(&tmp);
+
+        let eps = reloaded.episodes();
+        assert_eq!(eps.len(), 3);
+        assert!((eps[2].affect_pain - 1.35).abs() < 1e-5);
+        assert!((eps[2].affect_valence - (-1.25)).abs() < 1e-5);
+        assert_eq!(reloaded.select_sleep_replay_indices(3), vec![2, 1, 0]);
     }
 }

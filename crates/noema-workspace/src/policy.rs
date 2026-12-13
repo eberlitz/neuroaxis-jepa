@@ -109,6 +109,28 @@ impl PolicyCueFeatures {
 
         [g_ruminate, g_focus, g_store, g_respond]
     }
+
+    /// Affect-modulated Expected Free Energy (`M32`, `D-005`) for autonomous drive/study/embodied
+    /// selection while keeping [`Self::expected_free_energy`] invariant for `policy_512d.bpk`.
+    pub fn expected_free_energy_with_affect(
+        self,
+        affect: &noema_core::AffectSnapshot,
+    ) -> [f32; NUM_POLICY_ACTIONS] {
+        let mut g = self.expected_free_energy();
+        // Overload pain or high fatigue biases toward calming rest / rumination.
+        if affect.overload_pain > 0.20 || affect.fatigue > 0.80 {
+            g[0] -= 0.90 * affect.overload_pain.min(1.5) + 0.50 * (affect.fatigue - 0.75).max(0.0);
+        }
+        // Boredom biases toward active attentional focus / novelty seeking (anti-apathy).
+        if affect.boredom > 0.25 {
+            g[1] -= 0.65 * affect.boredom;
+        }
+        // High affective salience (pain or joy) biases toward episodic storage.
+        if affect.pain > 0.25 || affect.joy > 0.25 {
+            g[2] -= 0.50 * affect.pain.max(affect.joy).min(1.5);
+        }
+        g
+    }
 }
 
 /// Neural Actor-Critic / Active Inference policy head over Workspace summary,

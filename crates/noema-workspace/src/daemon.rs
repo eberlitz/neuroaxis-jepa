@@ -176,6 +176,42 @@ pub struct DaemonMetricSample {
     pub modality_counts: BTreeMap<String, u64>,
     #[serde(default)]
     pub modality_dropout_applied: u64,
+    #[serde(default)]
+    pub affect_valence: f32,
+    #[serde(default)]
+    pub affect_pain: f32,
+    #[serde(default)]
+    pub affect_joy: f32,
+}
+
+/// Drive-directed study job selector (`M32`, `D-005`): pauses study (`None`) under overload pain
+/// or high fatigue, escapes boring mastered streams (`lp ≈ 0`), and avoids painful Noisy-TV streams.
+pub fn select_affective_study_job_index(
+    pending: &VecDeque<StudyJobSpec>,
+    stream_lp: &std::collections::HashMap<String, f32>,
+    stream_pain: &std::collections::HashMap<String, f32>,
+    affect: &noema_core::AffectSnapshot,
+) -> Option<usize> {
+    if pending.is_empty() || affect.overload_pain > 0.25 || affect.fatigue > 0.82 {
+        return None;
+    }
+    let mut best_idx = 0usize;
+    let mut best_score = f32::NEG_INFINITY;
+    for (idx, job) in pending.iter().enumerate() {
+        let lp = stream_lp.get(&job.job_id).copied().unwrap_or(0.25);
+        let pain = stream_pain.get(&job.job_id).copied().unwrap_or(0.0);
+        let novelty_bonus = if affect.boredom > 0.25 && !stream_lp.contains_key(&job.job_id) {
+            0.30
+        } else {
+            0.0
+        };
+        let score = lp + novelty_bonus - 1.2 * pain;
+        if score > best_score {
+            best_score = score;
+            best_idx = idx;
+        }
+    }
+    Some(best_idx)
 }
 
 /// Full live status returned to `noema chat --attach`, `noema-inspector --attach`, or IPC tools.
@@ -424,6 +460,9 @@ fn append_metric_sample(
         items_studied_total: status.items_studied_total,
         modality_counts: status.modality_counts,
         modality_dropout_applied: status.modality_dropout_applied,
+        affect_valence: 0.0,
+        affect_pain: 0.0,
+        affect_joy: 0.0,
     };
     let session_dir = PathBuf::from(&status.session_dir);
     let path = metrics_path(&session_dir);
@@ -2910,5 +2949,52 @@ mod tests {
             "expected sleep consolidation cycle to complete after shadow merge"
         );
         assert_eq!(eng.retention_rollbacks(), 0);
+    }
+
+    #[test]
+    fn affective_study_selector_prefers_high_lp_avoids_noisy_tv_and_pauses_on_overload() {
+        let mut pending = VecDeque::new();
+        let make_job = |id: &str| StudyJobSpec {
+            job_id: id.to_string(),
+            kind: StudyJobKind::TextFile {
+                path: PathBuf::from("dummy.txt"),
+                lang: LanguageTag::en(),
+            },
+            max_items: Some(10),
+        };
+        pending.push_back(make_job("mastered_boring"));
+        pending.push_back(make_job("noisy_tv"));
+        pending.push_back(make_job("learnable_science"));
+
+        let mut lp = std::collections::HashMap::new();
+        lp.insert("mastered_boring".to_string(), 0.01);
+        lp.insert("noisy_tv".to_string(), 0.02);
+        lp.insert("learnable_science".to_string(), 0.42);
+
+        let mut pain = std::collections::HashMap::new();
+        pain.insert("mastered_boring".to_string(), 0.0);
+        pain.insert("noisy_tv".to_string(), 0.85);
+        pain.insert("learnable_science".to_string(), 0.05);
+
+        let bored = noema_core::AffectSnapshot {
+            boredom: 0.60,
+            ..Default::default()
+        };
+        assert_eq!(
+            select_affective_study_job_index(&pending, &lp, &pain, &bored),
+            Some(2),
+            "must select high-LP stream over boring mastered and painful Noisy-TV streams"
+        );
+
+        let overloaded = noema_core::AffectSnapshot {
+            overload_pain: 0.55,
+            pain: 0.55,
+            ..Default::default()
+        };
+        assert_eq!(
+            select_affective_study_job_index(&pending, &lp, &pain, &overloaded),
+            None,
+            "must pause study for recovery under overload pain"
+        );
     }
 }

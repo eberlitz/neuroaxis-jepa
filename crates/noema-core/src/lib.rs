@@ -9,6 +9,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub mod affect;
+pub use affect::{AffectConfig, AffectModule, AffectSignals, AffectSnapshot, AffectState};
+
 /// Standard conceptual latent dimensionality for grounded `noema` embeddings.
 pub const DEFAULT_CONCEPT_DIM: usize = 512;
 
@@ -591,6 +594,8 @@ pub struct EpochTelemetry {
     pub router_gates: Vec<(DecoderChannelKind, f32)>,
     #[serde(default)]
     pub is_inner_voice: bool,
+    #[serde(default)]
+    pub affect: AffectSnapshot,
     pub actions: Vec<CognitiveAction>,
 }
 

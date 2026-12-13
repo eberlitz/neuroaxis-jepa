@@ -122,6 +122,10 @@ pub struct CognitiveEngine {
     last_sleep_unix_secs: u64,
     subjective_time_density: f32,
     last_time_frame: Option<SensoryFrame>,
+    affect: noema_core::AffectModule,
+    pending_hazard_contact: f32,
+    pending_goal_progress: f32,
+    pending_empowerment: f32,
     host_fast_path: Option<HostStepFastPath>,
     epoch: u64,
     device: Device,
@@ -214,6 +218,10 @@ impl CognitiveEngine {
             last_sleep_unix_secs: now_unix,
             subjective_time_density: 0.0,
             last_time_frame: None,
+            affect: noema_core::AffectModule::default(),
+            pending_hazard_contact: 0.0,
+            pending_goal_progress: 0.0,
+            pending_empowerment: 0.5,
             host_fast_path: None,
             epoch: 0,
             device: infer_device,
@@ -248,6 +256,36 @@ impl CognitiveEngine {
     fn refresh_host_fast_path_if_enabled(&mut self) {
         if self.host_fast_path.is_some() {
             self.host_fast_path = Some(self.build_host_fast_path());
+        }
+    }
+
+    /// Returns the most recent homeostatic [`AffectSnapshot`](noema_core::AffectSnapshot) (`M32`).
+    pub fn affect_snapshot(&self) -> noema_core::AffectSnapshot {
+        self.affect.last_snapshot()
+    }
+
+    /// Returns the read-only Markovian [`AffectState`](noema_core::AffectState) (`M32`).
+    pub fn affect_state(&self) -> &noema_core::AffectState {
+        self.affect.state()
+    }
+
+    /// Reports objective external body/environment affect cues for the next cognitive epoch
+    /// (consumed once inside [`CognitiveEngine::step`]; `AffectModule` itself remains causally isolated).
+    pub fn report_affect_external(
+        &mut self,
+        hazard_contact: f32,
+        goal_progress: f32,
+        empowerment_proxy: f32,
+    ) {
+        if hazard_contact.is_finite() {
+            self.pending_hazard_contact =
+                self.pending_hazard_contact.max(hazard_contact.clamp(0.0, 1.0));
+        }
+        if goal_progress.is_finite() {
+            self.pending_goal_progress = goal_progress.clamp(-1.0, 1.0);
+        }
+        if empowerment_proxy.is_finite() {
+            self.pending_empowerment = empowerment_proxy.clamp(0.0, 1.0);
         }
     }
 
@@ -1819,14 +1857,17 @@ impl CognitiveEngine {
         if !is_inner_voice_tick && direct_active.len() >= 2 {
             self.memory.strengthen_hebbian(&direct_active, 0.08, 0.01);
         }
+        let pre_affect_snap = self.affect.last_snapshot();
         if !is_idle && !is_inner_voice_tick && qa_answer.is_none() && l2_norm(&sensory_vec) > 1e-4 {
-            self.memory.store_episodic_trace_with_modalities_and_timestamp(
+            self.memory.store_episodic_trace_with_affect(
                 sensory_vec.clone(),
                 direct_active.clone(),
                 prediction_surprise,
                 self.epoch,
                 epoch_modalities,
                 now_unix_secs,
+                pre_affect_snap.valence,
+                pre_affect_snap.pain,
             );
             self.vram_index
                 .push_episode_with_timestamp(&sensory_vec, now_unix_secs);
@@ -2720,6 +2761,24 @@ impl CognitiveEngine {
             Vec::new()
         };
 
+        let did_sleep = actions
+            .iter()
+            .any(|a| matches!(a, CognitiveAction::ConsolidateSleep { .. }));
+        let ext_hazard = std::mem::take(&mut self.pending_hazard_contact);
+        let ext_goal = std::mem::take(&mut self.pending_goal_progress);
+        let ext_emp = self.pending_empowerment;
+        let affect_snap = self.affect.step(noema_core::AffectSignals {
+            prediction_surprise,
+            epistemic_dispersion,
+            workspace_energy,
+            hazard_contact: ext_hazard,
+            goal_progress: ext_goal,
+            empowerment_proxy: ext_emp,
+            is_idle,
+            is_sleep: did_sleep,
+            dt_secs: dt_secs.max(0.05),
+        });
+
         Ok(EpochTelemetry {
             epoch: self.epoch,
             input_summary,
@@ -2738,6 +2797,7 @@ impl CognitiveEngine {
             timestamp_unix_secs: now_unix_secs,
             router_gates,
             is_inner_voice: is_inner_voice_tick,
+            affect: affect_snap,
             actions,
         })
     }

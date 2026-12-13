@@ -1372,6 +1372,34 @@ impl ActiveInferenceMotorController {
             .iter()
             .any(|a| matches!(a, CognitiveAction::ConsolidateSleep { .. }));
 
+        let affect = thought.telemetry.affect;
+        if affect.overload_pain > 0.25 {
+            self.prev_action = None;
+            let rest_g = [
+                (MotorPrimitive::MoveForward, 1.0),
+                (MotorPrimitive::TurnLeft, 1.0),
+                (MotorPrimitive::TurnRight, 1.0),
+                (MotorPrimitive::ExploreArc, 1.0),
+                (MotorPrimitive::BackTurn, 1.0),
+            ];
+            return Ok(MotorDecision {
+                command: MotorCommand {
+                    epoch: thought.epoch,
+                    kind: MotorActionKind::Rest,
+                    target_concept: None,
+                    target_label: None,
+                    axes: [0.0, 0.0, 0.0],
+                    intensity: 0.15,
+                    reason: "affect_overload_recovery".to_string(),
+                },
+                chosen_primitive: MotorPrimitive::MoveForward,
+                candidate_g: rest_g,
+                chosen_g: 1.0,
+                predicted_next_z: fields[3].clone(),
+                last_action_pred_error,
+            });
+        }
+
         if is_sleeping || (thought.is_idle && p_ruminate >= 0.40) {
             self.prev_action = None;
             let rest_g = [
@@ -1498,6 +1526,14 @@ impl ActiveInferenceMotorController {
             }
 
             let mut risk = 2.1 * p_haz;
+            if affect.pain > 0.20 {
+                match prim {
+                    MotorPrimitive::MoveForward => risk += 1.5 * affect.pain * front_prox,
+                    MotorPrimitive::ExploreArc => risk += 0.9 * affect.pain * front_prox,
+                    MotorPrimitive::BackTurn => risk -= 0.35 * affect.pain.min(1.0),
+                    MotorPrimitive::TurnLeft | MotorPrimitive::TurnRight => {}
+                }
+            }
             let obstacle_ahead = (front_prox > 0.80 && !goal_centered_safe) || bumped_l || bumped_r;
             if obstacle_ahead {
                 match prim {
@@ -1681,6 +1717,46 @@ impl ActiveInferenceMotorController {
             .actions
             .iter()
             .any(|a| matches!(a, CognitiveAction::ConsolidateSleep { .. }));
+
+        let affect = thought.telemetry.affect;
+        if affect.overload_pain > 0.25 {
+            self.prev_action = None;
+            let rest_g = [
+                (MotorPrimitive::MoveForward, 1.0),
+                (MotorPrimitive::TurnLeft, 1.0),
+                (MotorPrimitive::TurnRight, 1.0),
+                (MotorPrimitive::ExploreArc, 1.0),
+                (MotorPrimitive::BackTurn, 1.0),
+            ];
+            let dec = MotorDecision {
+                command: MotorCommand {
+                    epoch: thought.epoch,
+                    kind: MotorActionKind::Rest,
+                    target_concept: None,
+                    target_label: None,
+                    axes: [0.0, 0.0, 0.0],
+                    intensity: 0.15,
+                    reason: "affect_overload_recovery".to_string(),
+                },
+                chosen_primitive: MotorPrimitive::MoveForward,
+                candidate_g: rest_g,
+                chosen_g: 1.0,
+                predicted_next_z: fields[3].clone(),
+                last_action_pred_error,
+            };
+            let plan = HorizonPlan {
+                chosen_primitive: MotorPrimitive::MoveForward,
+                action_sequence: vec![MotorPrimitive::MoveForward; planner_cfg.horizon.clamp(1, 5)],
+                horizon: planner_cfg.horizon.clamp(1, 5),
+                expected_g: 1.0,
+                directed_cost_to_go: 0.0,
+                active_subgoal: None,
+                stall_triggered: false,
+                stall_reason: None,
+                plan_ms: 0.0,
+            };
+            return Ok((dec, plan));
+        }
 
         if is_sleeping || (thought.is_idle && p_ruminate >= 0.40) {
             self.prev_action = None;
@@ -1958,6 +2034,7 @@ mod tests {
                 timestamp_unix_secs: 0,
                 router_gates: Vec::new(),
                 is_inner_voice: false,
+                affect: noema_core::AffectSnapshot::default(),
                 actions: if is_idle {
                     vec![CognitiveAction::InternalRuminate]
                 } else {
@@ -2239,5 +2316,22 @@ mod tests {
             "Active Inference failed to reach Amber Beacon goal (initial={initial_dist:.2}, min_dist={min_dist:.2})"
         );
         assert!(!hit_hazard, "agent collided with Crimson Hazard on the way to goal");
+    }
+
+    #[test]
+    fn embodied_controller_backs_off_on_affect_overload_pain() {
+        let mut world = SimWorld2D::default_arena();
+        let mut controller = ActiveInferenceMotorController::new(256);
+        let obs = world.build_sensory_input(256).expect("obs");
+        let mut thought = make_thought(1, false);
+        thought.telemetry.affect.overload_pain = 0.65;
+        thought.telemetry.affect.pain = 0.65;
+        thought.telemetry.affect.valence = -0.55;
+
+        let dec = controller
+            .decide(&thought, &obs.rgb_frame, &obs.sensor_channels, -0.55, None)
+            .expect("decide under overload");
+        assert_eq!(dec.command.kind, MotorActionKind::Rest);
+        assert_eq!(dec.command.reason, "affect_overload_recovery");
     }
 }

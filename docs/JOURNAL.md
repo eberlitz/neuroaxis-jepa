@@ -144,6 +144,40 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 - **Sleep retention anchor timing catch:** Running `perceptual-demo` exposed a subtle interaction between M30a's grounded-embedding protection in `unify_concepts_in_sleep` and `engine.rs`'s old mid-sleep `refresh_domain_anchors` placement (which froze a brand-new unadapted JL prototype milliseconds before its first-ever `consolidate_perceptual_adapters` pass). Moving pre-sleep snapshot/refresh to the start of sleep and refreshing post-sleep on pass resolved the false rollback cleanly while strengthening protection across both memory and neural consolidation.
 - **LayerNorm coupling in Continual Backprop:** Because `ModalAdapterModule` retains `LayerNorm(128)` after `fc1` (preserving `.bpk` checkpoint compatibility), zeroing `fc2.weight[victim, :]` guarantees strictly zero direct output contribution (`0.00e0`) while indirect `LayerNorm` mean/var coupling across 128 units stays negligible (`delta=4.20e-5`, `cos=1.000000`).
 
+### 2026-12-13 — Milestone 32: Grounded Affect & Homeostasis (Pain & Joy)
+
+**Built**
+- **Causally Isolated `AffectModule` ([`noema-core/src/affect.rs`](../crates/noema-core/src/affect.rs), [`noema-core/src/lib.rs`](../crates/noema-core/src/lib.rs)):** → `D-005`, `D-012`
+  - Pure-Rust, zero-`burn` homeostatic affect evaluator (`AffectConfig`, `AffectSignals`, `AffectState`, `AffectSnapshot`, `AffectModule`) with private internal state and no policy/action override hooks (`R-030`).
+  - Tick-rate-invariant dynamics (`dt_secs ∈ [0.05, 60.0]`): Learning-Progress epistemic joy (`err_slow - err_fast`, `R-027`) habituating monotonically to `0` (boredom) on mastery; asymmetric arousal/joy-overload reservoir (`tau_build=3.5 s` vs `tau_recover_awake=18.0 s`, fast `4.0 s` sleep recovery) driving convex `overload_pain` above `overload_threshold=0.75` (`R-023`, `R-024`) while suppressing `joy` ("too much joy for extended time causes pain"); grounded viability pain (`hazard_pain`, `instability_pain`, `fatigue_pain`); mild Empowerment + Boredom anti-apathy drive (`R-028`).
+  - Exposed Markovian `#[serde(default)] pub affect: AffectSnapshot` on `EpochTelemetry` (100% backwards-compatible).
+- **Valence-Weighted Episodic Replay ([`noema-memory/src/lib.rs`](../crates/noema-memory/src/lib.rs)):**
+  - Added `#[serde(default)] affect_valence` & `affect_pain` on `EpisodicTrace` (CBOR v4 backwards-compatible), `store_episodic_trace_with_affect`, and affective salience weighting (`0.85 * |pain| + 0.40 * |valence|`) in `select_sleep_replay_indices`.
+- **Engine, Policy, Embodied & Daemon Integration ([`engine.rs`](../crates/noema-workspace/src/engine.rs), [`policy.rs`](../crates/noema-workspace/src/policy.rs), [`embodied.rs`](../crates/noema-workspace/src/embodied.rs), [`daemon.rs`](../crates/noema-workspace/src/daemon.rs)):**
+  - Wired `AffectModule` into `CognitiveEngine::step` (`affect_snapshot`, `affect_state`, `report_affect_external`) and valence-tagged episode storage.
+  - Added `PolicyCueFeatures::expected_free_energy_with_affect` (keeping `expected_free_energy` invariant for `policy_512d.bpk`).
+  - Added overload-recovery `Rest` backoff (`affect.overload_pain > 0.25`) and pain-avoidance risk penalty (`affect.pain > 0.20`) in `ActiveInferenceMotorController::{decide, decide_hierarchical}`.
+  - Added `select_affective_study_job_index` in `daemon.rs` (pauses under overload/fatigue, picks highest-LP learnable stream over boring mastered & painful Noisy-TV streams) + `affect_{valence,pain,joy}` fields in `DaemonMetricSample`.
+- **CLI Showcase & Tests:** Added 5-act `noema affect-demo` and `+9` unit tests (`228 -> 237` total workspace tests).
+
+**Measured (Radeon 8060S Vulkan, `--release --offline`, 0 clippy warnings, `237/237` tests)**
+
+| Verification / A/B Experiment | Result |
+|---|---|
+| **`affect-demo` Act 1 (Pain Avoidance)** | Calm `valence=+0.117 (pain=0.000)` → Hazard hit `valence=-1.301 (pain=1.350)`, motor steers `OrientFocus(turn_left)` |
+| **`affect-demo` Act 2 (Excessive Joy → Pain Inversion)** | `t=1s: joy=0.810, overload=0.000, valence=+0.960` → `t=17s: joy=0.070, overload=1.600, arousal=2.429, valence=-1.380` → `Rest(affect_overload_recovery)` → 15s sleep: `overload=0.000, arousal=0.057, valence=+0.125` |
+| **`affect-demo` Act 3 (Anti-Wireheading & Noisy-TV)** | 40s cumulative valence: **Balanced `+11.54`** vs **Pulse-Wireheading `-21.69`**; 32s **Noisy-TV `-2.70`** |
+| **`affect-demo` Act 4 (Anti-Apathy & Study Drive)** | 30s stagnant apathy: `valence_sum=-5.84, boredom=0.95`; selector picks `Some(2) ('learnable_physics')` over boring & Noisy-TV, returns `None` under overload |
+| **`affect-demo` Act 5 (Valence Replay & CBOR)** | Replay order `[2 (pain), 1 (joy), 0 (neutral)]` preserved verbatim across CBOR v4 save/reload |
+| **`noema-cli body-demo`** | PASS (all acts, `avoided_hazard=true`, `sleep_rollbacks=0`) |
+| **`noema-cli curriculum-demo --items-per-source 10`** | PASS (`rollbacks=0`, `domains={"audio": 1.0, "text": 1.0, "vision": 1.0}`, `steady_step=9.74 ms`) |
+| **`noema-cli eval --compare baseline0`** | **`100.0 -> 100.0` (`0` regressions**, `10.73 s`, `H=3 Plan 1.080 ms`, exact Suite A–G parity) |
+| **`noema-inspector --smoke-test`** | PASS (`step_ms=6.25 ms`, embodied + session persistence verified) |
+
+**Findings**
+- **Asymmetric buildup/recovery cleanly defeats pulse-wireheading:** Setting `tau_arousal_build = 3.5 s` vs `tau_arousal_recover_awake = 18.0 s` (with fast `4.0 s` sleep recovery) gives balanced moderate learning `+11.54` cumulative valence over 40 s while rapid 3s-ON/2s-OFF pulse-wireheading ratchets into `-21.69` overload pain (`R-025`, `R-026` addressed).
+- **Zero-regression policy isolation:** Keeping `PolicyCueFeatures::expected_free_energy()` unchanged for the pre-trained `policy_512d.bpk` and layering `expected_free_energy_with_affect` + embodied/daemon drive hooks gave `0` regressions on `noema eval --compare` and `body-demo`.
+
 ---
 
 ## 2. Decisions
@@ -187,6 +221,9 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 
 ### D-011 — ER-ACE Repulsion, Continual Backprop Unit Recycling, EMA Shadow & Pre/Post-Sleep Anchor Timing
 - **Why:** Online/sleep encoder adaptation must neither collide with old concepts nor lose plasticity. Adding ER-ACE asymmetric old-vs-new repulsion (`R-039`, gated by `!is_first_update` during sleep so Cycle-1 bootstrap nameless anchors are not double-counted), Continual Backprop low-utility unit recycling (`R-040`, zeroing `fc2` row for `0.00e0` direct perturbation), `EmaAdapterShadow` (`tau = 0.85`), and moving `SleepRetentionGate::refresh_domain_anchors` to pre-sleep + post-passing-sleep keeps `perceptual-demo` and `curriculum-demo` at `0` rollbacks and `100%` anchor retention.
+
+### D-012 — Causally Isolated `AffectModule` in `noema-core` with Asymmetric Overload Recovery
+- **Why:** Grounding pain and joy in pure Rust (`noema-core/src/affect.rs`) with private internal state prevents policy/action reward tampering (`R-030`). Separating Learning-Progress joy (`R-027`, habituating to boredom on mastery and `0` on Noisy-TV) from convex allostatic `overload_pain` (`R-023`, `tau_build=3.5s` vs `tau_recover_awake=18.0s`) ensures sustained excessive joy inverts into pain (`+0.960 -> -1.380`) and defeats ON/OFF pulse-wireheading (`-21.69` vs `+11.54` balanced) without causing catatonic apathy (`-5.84`).
 
 ---
 
@@ -252,7 +289,7 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 - [x] **M30b:** Honest GPU A/B benchmark (`VramMemoryIndex` GPU `topk` + `burn/fusion` shipped: `bench-vram` steady `-18.5%` / `-25.1%` Host B=1, `curriculum-demo` steady step `-26.7%`, `eval` `-10.4%`, `0` regressions).
 - [x] **M31:** 3-Plane Mono+Stereo Audio + Swappable Non-Colliding Encoders (`audio3p-demo` all 5 acts pass, `+29.82 dB` beamforming, `100.0%` `128d->512d` bridge top-1, `228/228` tests, `0` eval regressions).
 - [ ] **M28 / M29:** Flickr30k + Speech Commands / Clotho v2 + ConceptNet 5 + Sense-Gloss `WiC`.
-- [ ] **M32:** Grounded Affect & Homeostasis (Pain & Joy).
+- [x] **M32:** Grounded Affect & Homeostasis (Pain & Joy: `affect-demo` 5/5 acts pass, overload-to-pain `+0.960 -> -1.380`, balanced `+11.54` vs wireheading `-21.69`, `237/237` tests, `0` eval regressions).
 - [ ] **M33:** Two-Plane System 1 (Non-Learning) / System 2 (Deliberate Learning).
 - [ ] **M34:** Language-Agnostic Self-Learning & Abstract Reasoning Over Concepts.
 - [ ] **M35:** Zero-GPU Web Thinking-Flow Cockpit.

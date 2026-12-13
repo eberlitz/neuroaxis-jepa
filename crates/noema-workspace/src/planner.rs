@@ -949,6 +949,7 @@ mod tests {
                     timestamp_unix_secs: 1_700_000_000 + step,
                     router_gates: Vec::new(),
                     is_inner_voice: false,
+                    affect: noema_core::AffectSnapshot::default(),
                     actions: Vec::new(),
                 },
                 context_state: vec![0.0; dim],

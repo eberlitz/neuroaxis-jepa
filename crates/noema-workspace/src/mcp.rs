@@ -1467,6 +1467,9 @@ mod tests {
             items_studied_total: 12,
             modality_counts: BTreeMap::from([("text".to_string(), 12)]),
             modality_dropout_applied: 2,
+            affect_valence: 0.0,
+            affect_pain: 0.0,
+            affect_joy: 0.0,
         };
         let s2 = DaemonMetricSample {
             timestamp_unix_secs: 1060,
@@ -1497,6 +1500,9 @@ mod tests {
                 ("vision".to_string(), 12),
             ]),
             modality_dropout_applied: 4,
+            affect_valence: 0.0,
+            affect_pain: 0.0,
+            affect_joy: 0.0,
         };
         let metrics_text = format!(
             "{}\n{}\n",

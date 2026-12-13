@@ -153,8 +153,8 @@ pub use qa::{
 pub use daemon::{
     DaemonConfig, DaemonMetricSample, DaemonStatus, DaemonStopSummary, NoemaDaemon,
     ShadowShardSummary, StudyJobKind, StudyJobSpec, StudyQueueState,
-    merge_shadow_summary_in_sleep, read_metrics_history, shadow_read_text_shards,
-    spawn_async_inner_voice_worker, study_jobs_from_curriculum,
+    merge_shadow_summary_in_sleep, read_metrics_history, select_affective_study_job_index,
+    shadow_read_text_shards, spawn_async_inner_voice_worker, study_jobs_from_curriculum,
 };
 pub use discourse::{
     DiscourseMemory, DiscourseNormalized, TechnicalCue, TypedRelationInduction,
