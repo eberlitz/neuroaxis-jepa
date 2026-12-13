@@ -12,8 +12,8 @@ use noema_core::{
     SemanticRelationKind, blend_unit_vecs,
 };
 use noema_ingest::{
-    Cifar100Dataset, Cifar100Split, WordNetCorpus, WordNetSynset, align_cifar100_to_wordnet,
-    ensure_datasets,
+    Cifar100Dataset, Cifar100Split, OpenWordNetPt, WordNetCorpus, WordNetSynset,
+    align_cifar100_to_wordnet, ensure_datasets,
 };
 use noema_memory::AssociativeMemory;
 use serde::{Deserialize, Serialize};
@@ -664,4 +664,128 @@ mod tests {
             vec![(feline_id, SemanticRelationKind::Hypernym)]
         );
     }
+
+    #[test]
+    fn hydrate_openwordnet_pt_binds_zero_duplicate_concepts_with_headword_priority() {
+        let mut mem = AssociativeMemory::new(32);
+        let en = LanguageTag::en();
+        let pt = LanguageTag::pt();
+        let c1 = mem
+            .insert_concept_with_synset(
+                SemanticCategory::LivingBeing,
+                PartOfSpeech::Noun,
+                Some("domestic canine".to_string()),
+                Some("n:02084071".to_string()),
+                noema_core::deterministic_unit_vec(11, 32),
+                None,
+                0,
+            )
+            .expect("insert c1");
+        mem.bind_lexeme_hebbian("dog", en.clone(), c1, 0.96);
+        let c2 = mem
+            .insert_concept_with_synset(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("secondary sense".to_string()),
+                Some("n:09999999".to_string()),
+                noema_core::deterministic_unit_vec(22, 32),
+                None,
+                0,
+            )
+            .expect("insert c2");
+        mem.bind_lexeme_hebbian("hound", en, c2, 0.90);
+
+        let own = OpenWordNetPt::from_tab_str(
+            "02084071-n\tlemma\tcão\n02084071-n\tlemma\tcachorro\n09999999-n\tlemma\tcão\n",
+        );
+        let before = mem.concept_count();
+        let rep = hydrate_openwordnet_pt(&mut mem, &own);
+
+        assert_eq!(mem.concept_count(), before, "must create zero duplicate concepts");
+        assert_eq!(rep.concepts_matched, 2);
+        assert!(rep.pt_lemmas_bound >= 3);
+        assert_eq!(mem.canonical_label(c1, &pt), Some("cão"));
+        let hits = mem.resolve_lexeme(&pt, "cão");
+        assert_eq!(hits.first().map(|&(cid, _)| cid), Some(c1));
+        assert!(hits.len() >= 2);
+    }
+}
+
+/// Summary returned by [`hydrate_openwordnet_pt`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenWordNetPtHydrationReport {
+    pub concepts_matched: usize,
+    pub pt_lemmas_bound: usize,
+    pub canonical_pt_labels_set: usize,
+}
+
+/// Binds OpenWordNet-PT lemmas directly onto existing Princeton WordNet 3.0 `ConceptId`s
+/// via `ConceptNode::synset_key` without creating any duplicate concepts.
+pub fn hydrate_openwordnet_pt(
+    mem: &mut AssociativeMemory,
+    own_pt: &OpenWordNetPt,
+) -> OpenWordNetPtHydrationReport {
+    let pt = LanguageTag::pt();
+    let mut targets: Vec<(ConceptId, String)> = mem
+        .concept_order()
+        .iter()
+        .filter_map(|&cid| {
+            let node = mem.concept(cid)?;
+            if node.provisional || node.nameless || mem.is_quarantined(cid) {
+                return None;
+            }
+            node.synset_key.as_ref().map(|k| (cid, k.clone()))
+        })
+        .collect();
+    // Lowest ConceptId corresponds to highest WordNet frequency/BFS priority.
+    targets.sort_by_key(|(cid, _)| cid.0);
+
+    let mut report = OpenWordNetPtHydrationReport::default();
+    for (cid, key) in targets {
+        let Some(lemmas) = own_pt.lemmas_for_synset_key(&key) else {
+            continue;
+        };
+        if lemmas.is_empty() {
+            continue;
+        }
+        report.concepts_matched += 1;
+
+        if mem.canonical_label(cid, &pt).is_none() {
+            let preferred = lemmas
+                .iter()
+                .find(|l| !l.contains(' ') && l.chars().count() >= 2)
+                .or_else(|| lemmas.first());
+            if let Some(pref) = preferred {
+                mem.set_canonical_label(cid, pt.clone(), pref);
+                report.canonical_pt_labels_set += 1;
+            }
+        }
+
+        for (idx, lemma) in lemmas.iter().enumerate() {
+            let trimmed = lemma.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 48 {
+                continue;
+            }
+            let existing = mem.lookup_lexeme(&pt, trimmed);
+            let already_on_cid = existing
+                .map(|hits| hits.iter().any(|&(c, w)| c == cid && w >= 0.80))
+                .unwrap_or(false);
+            if already_on_cid {
+                continue;
+            }
+            let has_primary_elsewhere = existing
+                .map(|hits| hits.iter().any(|&(c, w)| c != cid && w >= 0.90))
+                .unwrap_or(false);
+            let conf = if idx == 0 && !has_primary_elsewhere {
+                0.94
+            } else if !has_primary_elsewhere {
+                0.88
+            } else {
+                0.82
+            };
+            mem.bind_lexeme_hebbian(trimmed, pt.clone(), cid, conf);
+            report.pt_lemmas_bound += 1;
+        }
+    }
+    report
 }

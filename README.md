@@ -159,6 +159,10 @@ scargo run --release -p noema-cli -- plan-demo --concepts 4000
 # Attach a live local OpenAI-compatible LLM Talker (llama-server / ollama) + guarded inner voice to chat, daemon, or inspector
 scargo run --release -p noema-cli -- chat --talker-url http://127.0.0.1:8080/v1/chat/completions --talker-model local --inner-voice
 
+# Hydrate OpenWordNet-PT directly onto Princeton WordNet 3.0 ConceptIds (zero duplicate concepts) & run Level 3 parallel shadow-read
+scargo run --release -p noema-cli -- hydrate-pt --session data/sessions/live
+scargo run --release -p noema-cli -- shadow-read --file data/cache/datasets/text/ptwiki_pt.jsonl:pt --max-docs 4000 --workers 4 --session data/sessions/live
+
 # Download published external benchmarks (SimLex-999 EN/PT, WiC, SugarCrepe, FAIR bAbI) & run the 7-suite cognitive eval scorecard
 bash scripts/download_eval_benchmarks.sh
 scargo run --release -p noema-cli -- eval --session data/sessions/live --json /tmp/noema_eval_v2.json

@@ -80,6 +80,8 @@ fn main() -> ExitCode {
         "inner-voice-demo" => run_inner_voice_demo(&args[2..]),
         "plan-demo" => run_plan_demo(&args[2..]),
         "eval" => run_eval(&args[2..]),
+        "hydrate-pt" => run_hydrate_pt(&args[2..]),
+        "shadow-read" => run_shadow_read(&args[2..]),
         "chat" => run_chat(&args[2..]),
         "grounded-demo" => run_grounded_demo(&args[2..]),
         "neurogenesis-demo" => run_neurogenesis_demo(),
@@ -9989,6 +9991,189 @@ fn run_eval(args: &[String]) -> Result<(), String> {
             .save_json(out_path)
             .map_err(|e| format!("failed saving eval JSON '{}': {e}", out_path.display()))?;
         println!("Saved eval scorecard JSON -> {}", out_path.display());
+    }
+    Ok(())
+}
+
+fn run_hydrate_pt(args: &[String]) -> Result<(), String> {
+    use noema_grounding::hydrate_openwordnet_pt;
+    use noema_ingest::OpenWordNetPt;
+
+    let data_root = default_data_root();
+    let session_dir = parse_string_flag(args, "--session")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_root.join("sessions").join("live"));
+    let own_pt_path = parse_string_flag(args, "--own-pt")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            data_root
+                .join("cache")
+                .join("datasets")
+                .join("wordnet_pt")
+                .join("wn-data-por.tab")
+        });
+    let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
+    let starter = args.iter().any(|a| a == "--starter");
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+
+    if !own_pt_path.is_file() {
+        return Err(format!(
+            "missing OpenWordNet-PT file '{}'. Run `bash scripts/download_datasets.sh` first.",
+            own_pt_path.display()
+        ));
+    }
+
+    let own_pt = OpenWordNetPt::load(&own_pt_path)
+        .map_err(|e| format!("failed loading OpenWordNet-PT '{}': {e}", own_pt_path.display()))?;
+    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let (mut engine, resumed) = load_engine_for_session(&session_dir, starter, max_concepts, device)?;
+
+    let t0 = Instant::now();
+    let before_concepts = engine.memory().concept_count();
+    let rep = hydrate_openwordnet_pt(engine.memory_mut(), &own_pt);
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "OpenWordNet-PT hydration complete in {elapsed_ms:.1} ms (resumed={resumed}, own_pt={} synsets/{} lemmas):",
+        own_pt.synset_count(),
+        own_pt.lemma_count()
+    );
+    println!(
+        "  concepts={} (delta=+{}) | matched={} | pt_lemmas_bound={} | canonical_pt_labels={}",
+        engine.memory().concept_count(),
+        engine.memory().concept_count().saturating_sub(before_concepts),
+        rep.concepts_matched,
+        rep.pt_lemmas_bound,
+        rep.canonical_pt_labels_set
+    );
+
+    if !dry_run {
+        save_live_session(&engine, &session_dir)
+            .map_err(|e| format!("failed saving session '{}': {e}", session_dir.display()))?;
+        println!("Saved hydrated session -> {}", session_dir.display());
+    }
+    Ok(())
+}
+
+fn run_shadow_read(args: &[String]) -> Result<(), String> {
+    use noema_ingest::curriculum::{CurriculumItem, read_tinystories_chunk, read_wiki_jsonl_chunk};
+    use noema_workspace::{merge_shadow_summary_in_sleep, shadow_read_text_shards};
+
+    let data_root = default_data_root();
+    let session_dir = parse_string_flag(args, "--session")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_root.join("sessions").join("live"));
+    let file_spec = parse_string_flag(args, "--file")?.ok_or_else(|| {
+        "missing required --file PATH[:lang] (e.g. --file data/cache/datasets/text/ptwiki_pt.jsonl:pt)".to_string()
+    })?;
+    let (file_path, lang) = split_study_file_spec(&file_spec);
+    let max_docs = parse_usize_flag(args, "--max-docs", 5_000)?.max(1);
+    let workers = parse_usize_flag(args, "--workers", 4)?.clamp(1, 4);
+    let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
+    let starter = args.iter().any(|a| a == "--starter");
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+
+    if !file_path.is_file() {
+        return Err(format!("missing shadow-read file '{}'", file_path.display()));
+    }
+
+    let t_read = Instant::now();
+    let mut docs: Vec<(LanguageTag, String)> = Vec::with_capacity(max_docs.min(16_384));
+    let is_jsonl = file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+    if is_jsonl {
+        let mut offset = 0u64;
+        let mut rec_idx = 0u64;
+        while docs.len() < max_docs {
+            let want = (max_docs - docs.len()).min(1024);
+            let ch = read_wiki_jsonl_chunk(&file_path, &lang, offset, rec_idx, want)
+                .map_err(|e| format!("failed reading JSONL '{}': {e}", file_path.display()))?;
+            let got = ch.items.len();
+            for item in ch.items {
+                if let CurriculumItem::TextParagraph { lang: l, text, .. } = item {
+                    docs.push((l, text));
+                }
+            }
+            offset = ch.next_byte_offset;
+            rec_idx = ch.next_record_index;
+            if ch.exhausted || got == 0 {
+                break;
+            }
+        }
+    } else {
+        let mut offset = 0u64;
+        let mut rec_idx = 0u64;
+        while docs.len() < max_docs {
+            let want = (max_docs - docs.len()).min(1024);
+            let ch = read_tinystories_chunk(&file_path, &lang, offset, rec_idx, want)
+                .map_err(|e| format!("failed reading text '{}': {e}", file_path.display()))?;
+            let got = ch.items.len();
+            for item in ch.items {
+                if let CurriculumItem::TextParagraph { lang: l, text, .. } = item {
+                    docs.push((l, text));
+                }
+            }
+            offset = ch.next_byte_offset;
+            rec_idx = ch.next_record_index;
+            if ch.exhausted || got == 0 {
+                break;
+            }
+        }
+    }
+    let read_secs = t_read.elapsed().as_secs_f64();
+
+    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let (mut engine, _resumed) = load_engine_for_session(&session_dir, starter, max_concepts, device)?;
+    engine.set_host_fast_path(true);
+
+    let t_shard = Instant::now();
+    let summary = shadow_read_text_shards(engine.memory(), &docs, workers);
+    let shard_secs = t_shard.elapsed().as_secs_f64();
+
+    let rb_before = engine.retention_rollbacks();
+    let syn_before = engine.memory().total_synapse_count();
+    let rel_before = engine.memory().relations().len();
+    let t_merge = Instant::now();
+    let _tel = merge_shadow_summary_in_sleep(&mut engine, &summary)
+        .map_err(|e| format!("shadow merge in sleep failed: {e}"))?;
+    let merge_secs = t_merge.elapsed().as_secs_f64();
+    let rb_after = engine.retention_rollbacks();
+
+    println!(
+        "Shadow-read complete: docs={} ({:.2}s IO) | workers={} ({:.2}s shard, {:.0} docs/s) | sleep_merge={:.2}s",
+        summary.documents_read,
+        read_secs,
+        workers,
+        shard_secs,
+        summary.documents_read as f64 / shard_secs.max(1e-6),
+        merge_secs
+    );
+    println!(
+        "  candidates: coactivations={} | relations={} | synapses {} -> {} | relations {} -> {} | rollbacks={}",
+        summary.candidate_coactivations.len(),
+        summary.candidate_relations.len(),
+        syn_before,
+        engine.memory().total_synapse_count(),
+        rel_before,
+        engine.memory().relations().len(),
+        rb_after.saturating_sub(rb_before)
+    );
+
+    if rb_after > rb_before {
+        return Err(format!(
+            "SleepRetentionGate triggered {} rollback(s) during shadow-read merge; not saving session",
+            rb_after - rb_before
+        ));
+    }
+
+    if !dry_run {
+        save_live_session(&engine, &session_dir)
+            .map_err(|e| format!("failed saving session '{}': {e}", session_dir.display()))?;
+        println!("Saved shadow-merged session -> {}", session_dir.display());
     }
     Ok(())
 }

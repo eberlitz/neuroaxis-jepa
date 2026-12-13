@@ -401,3 +401,38 @@ This roadmap organizes the development of `noema` into **four phases** of verifi
 - **Track B (MCP Talker/InnerVoice Upgrade, `8c92026`):** Surfaced `enable_inner_voice`, `talker_endpoint`, `is_inner_voice`, and `router_gates` across `DaemonStatus` and `NoemaMcpProxy`, plus optional external `LlmTalkerBridge` verbalization (`--talker-url` / `NOEMA_TALKER_URL` w/ Broca v2 failover).
 - **Track C (Training & Ingestion Performance Pass, `0655229`):** Eliminated per-minibatch Vulkan `try_into_scalar` stalls via GPU-side detached `[1]` epoch accumulators across `train.rs`, `neural_encoders.rs`, `world_model.rs`, and `plasticity.rs`; added `encode_chw_batch`/`encode_mels_batch`, sliding-window multi-frame audio (`AudioSpectrogramPipeline::encode_wav_windows`) + `AudioFolder` (`--study-audio-dir`), and 3-level parallel daemon ingestion (`<= 4` scoped CPU decode/Mel workers + 1 batched GPU forward, `use_host_fast_path = true`, `inter_item_yield_ms = 0`, and zero-clone read-only Level 3 `shadow_read_text_shards` + `merge_shadow_summary_in_sleep`), cutting `curriculum-demo` wall-clock from `9.03s` to **`5.95s` (`1.52×` faster, `0` rollbacks, `207/207` tests, `0` Clippy warnings)**.
 - **Evaluation Suite v2 (Published External Benchmarks + Suite F Fix):** Added `scripts/download_eval_benchmarks.sh` and Suite G (`SimLex-999` EN/PT, `WiC` dev, all 7 `SugarCrepe` subsets on COCO `val2017`, `FAIR bAbI` Tasks 1/2/11/14) plus `DefinitionProjector`-aligned batched Suite F scoring in `eval.rs` (`ESC-50` `47.00%` Top-1 / `65.00%` Top-5, `SugarCrepe` `57.74%` beating chance on all 7 subsets, `bAbI` `recall@5 = 50.63%` / `qa11 = 80.0%`, `209/209` tests, `0` Clippy warnings).
+
+---
+
+# Phase 5: Benchmark-Driven Cognitive Scaling (`Milestones 26–29`)
+
+With the `512d` Core v2 architecture and Evaluation Suite v2 locked (`noema eval --compare`), Phase 5 uses published external benchmarks to target concrete cognitive bottlenecks additively — zero core scratch retraining unless explicitly justified by measured evidence.
+
+## Milestone 26 — OpenWordNet-PT Alignment, Uncapped EN/PT Wiki & `noema shadow-read` *(Completed)*
+- **Target Metric:** `PT-SimLex-999` coverage (`167/999 -> 600+/999`) & Spearman $\rho$ (`-0.1476 -> positive`), plus bulk Level 3 offline reading throughput.
+- **Delivered:**
+  1. Added **OpenWordNet-PT** (`wn-data-por.tab`, CC BY-SA) download and `--reparse-wiki` expansion (`60,000` SimpleWiki EN / `40,000` PtWiki PT from cached `.xml.bz2` dumps) in `scripts/download_datasets.sh`.
+  2. Built `OpenWordNetPt` (`noema-ingest/src/openwordnet_pt.rs`), `hydrate_openwordnet_pt` (`noema-grounding/src/hydrate.rs`, zero duplicate `ConceptId`s, headword-priority PT bindings & canonical PT labels), `noema hydrate-pt`, and `noema shadow-read` (`noema-cli`).
+  3. **Measured on `data/sessions/live`:** `hydrate-pt` (`41.8 ms`) matched `13,996` WordNet concepts (`+0` duplicates), bound `23,641` PT lemmas & `13,337` canonical PT labels, lifting **`PT-SimLex` coverage `167 -> 652/999` (`3.9×`)** and **$\rho$: `-0.1476 -> +0.0822` (`+0.2298`)**; `shadow-read` ran at `151,704 docs/s` (PT) / `121,435 docs/s` (EN) with **`0` rollbacks**.
+
+## Milestone 27 — Episodic State-Tracking Q&A *(Completed)*
+- **Target Metric:** `FAIR bAbI` Tasks 1, 2, 11, 14 `strict_qa` (`0.00% -> strong positive`) while preserving `100.0%` static relational Q&A and zero symbolic-NLP rule creep.
+- **Delivered:**
+  1. Added pure reverse-chronological `EpisodicTrace` fallback (`answer_episodic_location` with direct latest entity+location co-occurrence + 2-hop `PhysicalObject -> LivingBeing carrier -> Location` traversal) to `WhereLocated` in `qa.rs`.
+  2. Added `MemoryQueryKind::WhereLocatedBefore` (`"where was X before Y?"` / `"onde estava X antes de Y?"`) resolving prior episodic locations strictly before a reference location episode.
+  3. **Measured on `data/sessions/live` (`noema eval --compare`):** **`FAIR bAbI` (`n=160`) jumped `strict_qa: 0.00% -> 50.00%` (`qa1 = 80.0%`, `qa11 = 60.0%`, `qa14 = 50.0%`, `qa2 = 10.0%`) and `recall@5: 50.63% -> 70.62%` (`qa1 = 95.0%`)** with `0` regressions (`213/213` tests, `0` Clippy warnings).
+
+## Milestone 28 — Multimodal Grounding Scale-Up (Flickr30k + Spoken Audio / Clotho v2) *(Planned)*
+- **Target Metric:** `COCO val2017` `R@1/R@5/R@10` (`8%/24%/34%`), `SugarCrepe` (`57.74% -> 65%+`), plus spoken-word recognition & long-form sliding-window audio captioning.
+- **Scope:**
+  1. Add **Flickr30k** (`~4.4 GiB`, `31.7k` images × 5 captions) to `VisionEncoder512` training/co-alignment using Track C's zero-stall GPU accumulators.
+  2. Add **Google Speech Commands v2** (`~2.4 GiB`, 35 spoken words) and/or **Clotho v2** (`15–30s` audio captions exercising `AudioSpectrogramPipeline::encode_wav_windows`) for `AudioEncoder512`.
+
+## Milestone 29 — Relational Geometry & Contextual Polysemy Sharpening (ConceptNet 5 + Sense-Gloss `WiC`) *(Planned)*
+- **Target Metric:** `SimLex-999 EN` Spearman $\rho$ (`+0.1060 -> +0.35+`) & `WiC dev` accuracy (`45.77% -> 60%+`).
+- **Scope:**
+  1. Integrate **ConceptNet 5** (`PartOf`, `UsedFor`, `LocatedIn`, `Causes`, `HasProperty`, CC BY-SA 4.0) with strict train/eval split and synonym/hypernym pull + antonym push metric regularization.
+  2. Evaluate per-sense gloss prototypes for contextual sense disambiguation on `WiC`.
+
+## Optional Interactive Track — Live Local LLM Talker (`llama-server` / `ollama`) + Guarded Inner Voice
+- Connect a local `7B–14B` OpenAI-compatible server alongside `data/sessions/live` (`~85 MiB` VRAM) via `--talker-url` + `--inner-voice` across `chat`, `daemon`, `noema-inspector`, and MCP for fluent EN/PT verbalization and live reflective inner-voice priming.

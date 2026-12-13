@@ -38,6 +38,12 @@ pub enum MemoryQueryKind {
         surface: String,
         target: Option<ConceptId>,
     },
+    WhereLocatedBefore {
+        entity_surface: String,
+        entity: Option<ConceptId>,
+        ref_surface: String,
+        ref_loc: Option<ConceptId>,
+    },
     WhatHas {
         surface: String,
         target: Option<ConceptId>,
@@ -417,6 +423,33 @@ pub fn parse_memory_query(
                     },
                     query_lang,
                 ));
+            }
+        }
+    }
+
+    for (prefix, sep) in [
+        ("where was ", " before "),
+        ("onde estava ", " antes de "),
+        ("onde estava ", " antes do "),
+        ("onde estava ", " antes da "),
+    ] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            if let Some((raw_ent, raw_ref)) = rest.split_once(sep) {
+                let entity_surface = strip_leading_article(raw_ent.trim(), detect_pt).to_string();
+                let ref_surface = strip_leading_article(raw_ref.trim(), detect_pt).to_string();
+                if !entity_surface.is_empty() && !ref_surface.is_empty() {
+                    let entity = resolve_query_target(memory, &query_lang, &entity_surface);
+                    let ref_loc = resolve_query_target(memory, &query_lang, &ref_surface);
+                    return Some((
+                        MemoryQueryKind::WhereLocatedBefore {
+                            entity_surface,
+                            entity,
+                            ref_surface,
+                            ref_loc,
+                        },
+                        query_lang,
+                    ));
+                }
             }
         }
     }
@@ -1403,18 +1436,42 @@ pub fn try_answer_memory_query_at(
             &[SemanticRelationKind::Causes, SemanticRelationKind::DependsOn],
             true,
         ),
-        MemoryQueryKind::WhereLocated { surface, target } => answer_typed_chain_query(
+        MemoryQueryKind::WhereLocated { surface, target } => {
+            let static_res = answer_typed_chain_query(
+                memory,
+                &query_lang,
+                &kind,
+                surface,
+                *target,
+                &[
+                    SemanticRelationKind::LocatedIn,
+                    SemanticRelationKind::PartOf,
+                    SemanticRelationKind::Meronym,
+                ],
+                false,
+            );
+            if static_res.grounded {
+                static_res
+            } else if let Some(ep_res) =
+                answer_episodic_location(memory, &query_lang, surface, *target)
+            {
+                ep_res
+            } else {
+                static_res
+            }
+        }
+        MemoryQueryKind::WhereLocatedBefore {
+            entity_surface,
+            entity,
+            ref_surface,
+            ref_loc,
+        } => answer_episodic_location_before(
             memory,
             &query_lang,
-            &kind,
-            surface,
-            *target,
-            &[
-                SemanticRelationKind::LocatedIn,
-                SemanticRelationKind::PartOf,
-                SemanticRelationKind::Meronym,
-            ],
-            false,
+            entity_surface,
+            *entity,
+            ref_surface,
+            *ref_loc,
         ),
         MemoryQueryKind::WhatHas { surface, target } => answer_typed_chain_query(
             memory,
@@ -1452,6 +1509,270 @@ pub fn try_answer_memory_query_at(
         }
     };
     Some(res)
+}
+
+fn episode_contains_any(
+    memory: &AssociativeMemory,
+    ep: &noema_memory::EpisodicTrace,
+    targets: &[ConceptId],
+) -> bool {
+    ep.active_concepts
+        .iter()
+        .any(|&(cid, _)| targets.contains(&memory.canonical_id(cid)))
+}
+
+fn episode_top_category_concept(
+    memory: &AssociativeMemory,
+    ep: &noema_memory::EpisodicTrace,
+    category: SemanticCategory,
+    exclude: &[ConceptId],
+) -> Option<(ConceptId, f32)> {
+    let mut best: Option<(ConceptId, f32)> = None;
+    for &(raw_cid, w) in &ep.active_concepts {
+        let cid = memory.canonical_id(raw_cid);
+        if exclude.contains(&cid) || memory.is_quarantined(cid) {
+            continue;
+        }
+        if let Some(node) = memory.concept(cid) {
+            if node.category == category && best.is_none_or(|(_, bw)| w > bw) {
+                best = Some((cid, w));
+            }
+        }
+    }
+    best
+}
+
+/// Pure temporal-precedence episodic fallback for `WhereLocated`:
+/// 1) Resolves the most recent episode pairing `target` with a `Location`.
+/// 2) For `PhysicalObject` targets without a direct newer location episode, traverses
+///    2-hop carrier co-occurrence (`object -> LivingBeing carrier -> carrier's latest Location`).
+fn answer_episodic_location(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    surface: &str,
+    target: Option<ConceptId>,
+) -> Option<MemoryQaResult> {
+    let raw_cid = target?;
+    let cid = memory.canonical_id(raw_cid);
+    let mut all_targets = resolve_all_query_targets(memory, lang, surface);
+    if !all_targets.contains(&cid) {
+        all_targets.insert(0, cid);
+    }
+    let is_pt = lang.as_str() == "pt";
+    let lbl = clean_label(&memory.label_for(cid, lang));
+
+    let latest_target_ep = memory
+        .episodes()
+        .iter()
+        .rev()
+        .find(|ep| episode_contains_any(memory, ep, &all_targets))?;
+
+    let latest_direct_loc = memory.episodes().iter().rev().find_map(|ep| {
+        if !episode_contains_any(memory, ep, &all_targets) {
+            return None;
+        }
+        let (loc_cid, loc_w) =
+            episode_top_category_concept(memory, ep, SemanticCategory::Location, &all_targets)?;
+        Some((ep.origin_epoch, loc_cid, loc_w))
+    });
+
+    let is_physical_obj = memory
+        .concept(cid)
+        .is_some_and(|n| n.category == SemanticCategory::PhysicalObject);
+
+    if is_physical_obj {
+        if let Some((carrier_cid, _)) = episode_top_category_concept(
+            memory,
+            latest_target_ep,
+            SemanticCategory::LivingBeing,
+            &all_targets,
+        ) {
+            let carrier_targets = [carrier_cid];
+            let carrier_loc_after = memory.episodes().iter().rev().find_map(|ep| {
+                if ep.origin_epoch < latest_target_ep.origin_epoch
+                    || !episode_contains_any(memory, ep, &carrier_targets)
+                {
+                    return None;
+                }
+                let (loc_cid, loc_w) = episode_top_category_concept(
+                    memory,
+                    ep,
+                    SemanticCategory::Location,
+                    &carrier_targets,
+                )?;
+                Some((ep.origin_epoch, loc_cid, loc_w))
+            });
+            let carrier_loc = carrier_loc_after.or_else(|| {
+                memory.episodes().iter().rev().find_map(|ep| {
+                    if !episode_contains_any(memory, ep, &carrier_targets) {
+                        return None;
+                    }
+                    let (loc_cid, loc_w) = episode_top_category_concept(
+                        memory,
+                        ep,
+                        SemanticCategory::Location,
+                        &carrier_targets,
+                    )?;
+                    Some((ep.origin_epoch, loc_cid, loc_w))
+                })
+            });
+            if let Some((loc_epoch, loc_cid, loc_w)) = carrier_loc {
+                let direct_is_newer = latest_direct_loc
+                    .is_some_and(|(d_epoch, _, _)| d_epoch >= loc_epoch && d_epoch >= latest_target_ep.origin_epoch);
+                if !direct_is_newer {
+                    let carrier_lbl = clean_label(&memory.label_for(carrier_cid, lang));
+                    let loc_lbl = clean_label(&memory.label_for(loc_cid, lang));
+                    let answer = if is_pt {
+                        format!(
+                            "{lbl} estava com {carrier_lbl} em {loc_lbl} (época {loc_epoch})."
+                        )
+                    } else {
+                        format!("{lbl} was last with {carrier_lbl} at {loc_lbl} (epoch {loc_epoch}).")
+                    };
+                    return Some(MemoryQaResult {
+                        kind: MemoryQueryKind::WhereLocated {
+                            surface: surface.to_string(),
+                            target: Some(cid),
+                        },
+                        answer,
+                        active_concepts: vec![
+                            (cid, 0.95),
+                            (loc_cid, loc_w.clamp(0.75, 1.0)),
+                            (carrier_cid, 0.80),
+                        ],
+                        target_concept: Some(cid),
+                        grounded: true,
+                    });
+                }
+            }
+        }
+    }
+
+    let (loc_epoch, loc_cid, loc_w) = latest_direct_loc?;
+    let loc_lbl = clean_label(&memory.label_for(loc_cid, lang));
+    let answer = if is_pt {
+        format!("{lbl} foi visto por último em {loc_lbl} (época {loc_epoch}).")
+    } else {
+        format!("{lbl} was last seen at {loc_lbl} (epoch {loc_epoch}).")
+    };
+    Some(MemoryQaResult {
+        kind: MemoryQueryKind::WhereLocated {
+            surface: surface.to_string(),
+            target: Some(cid),
+        },
+        answer,
+        active_concepts: vec![(cid, 0.95), (loc_cid, loc_w.clamp(0.75, 1.0))],
+        target_concept: Some(cid),
+        grounded: true,
+    })
+}
+
+/// Resolves `"where was <entity> before <ref_loc>?"` purely from reverse-chronological
+/// `EpisodicTrace` sequences.
+fn answer_episodic_location_before(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    entity_surface: &str,
+    entity: Option<ConceptId>,
+    ref_surface: &str,
+    ref_loc: Option<ConceptId>,
+) -> MemoryQaResult {
+    let is_pt = lang.as_str() == "pt";
+    let kind = MemoryQueryKind::WhereLocatedBefore {
+        entity_surface: entity_surface.to_string(),
+        entity,
+        ref_surface: ref_surface.to_string(),
+        ref_loc,
+    };
+
+    let (Some(raw_ent), Some(raw_ref)) = (entity, ref_loc) else {
+        let answer = if is_pt {
+            format!("não encontrei episódios anteriores de '{entity_surface}' antes de '{ref_surface}'.")
+        } else {
+            format!("I have no episodic location record for '{entity_surface}' before '{ref_surface}'.")
+        };
+        return MemoryQaResult {
+            kind,
+            answer,
+            active_concepts: Vec::new(),
+            target_concept: entity,
+            grounded: false,
+        };
+    };
+
+    let ent_cid = memory.canonical_id(raw_ent);
+    let ref_cid = memory.canonical_id(raw_ref);
+    let mut ent_targets = resolve_all_query_targets(memory, lang, entity_surface);
+    if !ent_targets.contains(&ent_cid) {
+        ent_targets.insert(0, ent_cid);
+    }
+    let mut ref_targets = resolve_all_query_targets(memory, lang, ref_surface);
+    if !ref_targets.contains(&ref_cid) {
+        ref_targets.insert(0, ref_cid);
+    }
+    let mut exclude = ent_targets.clone();
+    exclude.extend_from_slice(&ref_targets);
+
+    let ref_epoch = memory.episodes().iter().rev().find_map(|ep| {
+        if episode_contains_any(memory, ep, &ent_targets)
+            && episode_contains_any(memory, ep, &ref_targets)
+        {
+            Some(ep.origin_epoch)
+        } else {
+            None
+        }
+    });
+
+    if let Some(r_epoch) = ref_epoch {
+        let prior = memory.episodes().iter().rev().find_map(|ep| {
+            if ep.origin_epoch >= r_epoch || !episode_contains_any(memory, ep, &ent_targets) {
+                return None;
+            }
+            let (loc_cid, loc_w) =
+                episode_top_category_concept(memory, ep, SemanticCategory::Location, &exclude)?;
+            Some((ep.origin_epoch, loc_cid, loc_w))
+        });
+        if let Some((prev_epoch, prev_loc_cid, prev_w)) = prior {
+            let ent_lbl = clean_label(&memory.label_for(ent_cid, lang));
+            let ref_lbl = clean_label(&memory.label_for(ref_cid, lang));
+            let prev_lbl = clean_label(&memory.label_for(prev_loc_cid, lang));
+            let answer = if is_pt {
+                format!(
+                    "antes de {ref_lbl}, {ent_lbl} esteve em {prev_lbl} (época {prev_epoch})."
+                )
+            } else {
+                format!(
+                    "before {ref_lbl}, {ent_lbl} was at {prev_lbl} (epoch {prev_epoch})."
+                )
+            };
+            return MemoryQaResult {
+                kind,
+                answer,
+                active_concepts: vec![
+                    (ent_cid, 0.90),
+                    (prev_loc_cid, prev_w.clamp(0.75, 1.0)),
+                    (ref_cid, 0.70),
+                ],
+                target_concept: Some(ent_cid),
+                grounded: true,
+            };
+        }
+    }
+
+    let ent_lbl = clean_label(&memory.label_for(ent_cid, lang));
+    let ref_lbl = clean_label(&memory.label_for(ref_cid, lang));
+    let answer = if is_pt {
+        format!("não há registro episódico de onde {ent_lbl} estava antes de {ref_lbl}.")
+    } else {
+        format!("I have no episodic record of where {ent_lbl} was before {ref_lbl}.")
+    };
+    MemoryQaResult {
+        kind,
+        answer,
+        active_concepts: vec![(ent_cid, 0.80)],
+        target_concept: Some(ent_cid),
+        grounded: false,
+    }
 }
 
 #[cfg(test)]
@@ -1750,5 +2071,132 @@ mod tests {
             try_answer_memory_query_at(&mem, &en, "How long ago did you see unicorn?", now)
                 .expect("unknown temporal refusal");
         assert!(!unk.grounded, "expected grounded=false for unknown unicorn");
+    }
+
+    #[test]
+    fn episodic_location_qa_tracks_latest_motion_and_two_hop_carrier_in_en_and_pt() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let pt = LanguageTag::pt();
+
+        let mary = mem
+            .insert_concept(
+                SemanticCategory::LivingBeing,
+                PartOfSpeech::Noun,
+                Some("person".to_string()),
+                deterministic_unit_vec(101, 32),
+                None,
+                0,
+            )
+            .expect("mary");
+        mem.bind_lexeme_hebbian("mary", en.clone(), mary, 0.95);
+        mem.bind_lexeme_hebbian("maria", pt.clone(), mary, 0.95);
+
+        let kitchen = mem
+            .insert_concept(
+                SemanticCategory::Location,
+                PartOfSpeech::Noun,
+                Some("room".to_string()),
+                deterministic_unit_vec(102, 32),
+                None,
+                0,
+            )
+            .expect("kitchen");
+        mem.bind_lexeme_hebbian("kitchen", en.clone(), kitchen, 0.95);
+        mem.bind_lexeme_hebbian("cozinha", pt.clone(), kitchen, 0.95);
+
+        let hallway = mem
+            .insert_concept(
+                SemanticCategory::Location,
+                PartOfSpeech::Noun,
+                Some("corridor".to_string()),
+                deterministic_unit_vec(103, 32),
+                None,
+                0,
+            )
+            .expect("hallway");
+        mem.bind_lexeme_hebbian("hallway", en.clone(), hallway, 0.95);
+        mem.bind_lexeme_hebbian("corredor", pt.clone(), hallway, 0.95);
+
+        let football = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("ball".to_string()),
+                deterministic_unit_vec(104, 32),
+                None,
+                0,
+            )
+            .expect("football");
+        mem.bind_lexeme_hebbian("football", en.clone(), football, 0.95);
+        mem.bind_lexeme_hebbian("bola", pt.clone(), football, 0.95);
+
+        let v = deterministic_unit_vec(105, 32);
+        mem.store_episodic_trace(v.clone(), vec![(mary, 1.0), (kitchen, 0.9)], 0.2, 1);
+        mem.store_episodic_trace(v.clone(), vec![(mary, 1.0), (football, 0.9)], 0.2, 2);
+        mem.store_episodic_trace(v, vec![(mary, 1.0), (hallway, 0.9)], 0.2, 3);
+
+        let r_mary = try_answer_memory_query(&mem, &en, "Where is Mary?").expect("qa mary");
+        assert!(r_mary.grounded && r_mary.answer.contains("hallway"), "got: {}", r_mary.answer);
+
+        let r_ball = try_answer_memory_query(&mem, &en, "Where is the football?").expect("qa ball");
+        assert!(r_ball.grounded && r_ball.answer.contains("hallway"), "got: {}", r_ball.answer);
+
+        let r_pt = try_answer_memory_query(&mem, &pt, "Onde está a bola?").expect("qa pt ball");
+        assert!(r_pt.grounded && r_pt.answer.contains("corredor"), "got: {}", r_pt.answer);
+    }
+
+    #[test]
+    fn episodic_location_before_qa_answers_prior_location_and_refuses_missing() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+
+        let mary = mem
+            .insert_concept(
+                SemanticCategory::LivingBeing,
+                PartOfSpeech::Noun,
+                Some("person".to_string()),
+                deterministic_unit_vec(201, 32),
+                None,
+                0,
+            )
+            .expect("mary");
+        mem.bind_lexeme_hebbian("mary", en.clone(), mary, 0.95);
+
+        let garden = mem
+            .insert_concept(
+                SemanticCategory::Location,
+                PartOfSpeech::Noun,
+                Some("yard".to_string()),
+                deterministic_unit_vec(202, 32),
+                None,
+                0,
+            )
+            .expect("garden");
+        mem.bind_lexeme_hebbian("garden", en.clone(), garden, 0.95);
+
+        let kitchen = mem
+            .insert_concept(
+                SemanticCategory::Location,
+                PartOfSpeech::Noun,
+                Some("room".to_string()),
+                deterministic_unit_vec(203, 32),
+                None,
+                0,
+            )
+            .expect("kitchen");
+        mem.bind_lexeme_hebbian("kitchen", en.clone(), kitchen, 0.95);
+
+        let v = deterministic_unit_vec(204, 32);
+        mem.store_episodic_trace(v.clone(), vec![(mary, 1.0), (garden, 0.9)], 0.2, 1);
+        mem.store_episodic_trace(v, vec![(mary, 1.0), (kitchen, 0.9)], 0.2, 2);
+
+        let res = try_answer_memory_query(&mem, &en, "Where was Mary before the kitchen?")
+            .expect("qa before");
+        assert!(res.grounded && res.answer.contains("garden"), "got: {}", res.answer);
+
+        let missing = try_answer_memory_query(&mem, &en, "Where was Mary before the garden?")
+            .expect("qa before first");
+        assert!(!missing.grounded, "expected refusal when no prior location exists");
     }
 }

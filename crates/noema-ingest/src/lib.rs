@@ -5,6 +5,7 @@
 pub mod cifar100;
 pub mod curriculum;
 pub mod download;
+pub mod openwordnet_pt;
 pub mod wordnet;
 
 use std::path::PathBuf;
@@ -19,6 +20,7 @@ pub use curriculum::{
     read_tech_docs_chunk, read_tinystories_chunk, read_wiki_jsonl_chunk,
 };
 pub use download::{DatasetPaths, ensure_datasets};
+pub use openwordnet_pt::OpenWordNetPt;
 pub use wordnet::{SynsetKey, WordNetCorpus, WordNetPointer, WordNetSynset, pointer_to_relation};
 
 /// Errors produced during dataset acquisition, parsing, or alignment.

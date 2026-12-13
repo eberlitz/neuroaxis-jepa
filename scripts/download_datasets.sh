@@ -1,16 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+REPARSE_WIKI=0
+for arg in "$@"; do
+    if [[ "${arg}" == "--reparse-wiki" ]]; then
+        REPARSE_WIKI=1
+    fi
+done
+SIMPLEWIKI_MAX_ARTICLES="${SIMPLEWIKI_MAX_ARTICLES:-60000}"
+PTWIKI_MAX_ARTICLES="${PTWIKI_MAX_ARTICLES:-40000}"
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DATASETS_DIR="${ROOT_DIR}/data/cache/datasets"
 ARCHIVE_DIR="${DATASETS_DIR}/archives"
 TEXT_DIR="${DATASETS_DIR}/text"
 ESC50_DIR="${DATASETS_DIR}/esc50"
 COCO_DIR="${DATASETS_DIR}/coco2017"
+WN_PT_DIR="${DATASETS_DIR}/wordnet_pt"
 LOG_FILE="${DATASETS_DIR}/download.log"
 MANIFEST_FILE="${DATASETS_DIR}/MANIFEST.json"
 
-mkdir -p "${ARCHIVE_DIR}" "${TEXT_DIR}" "${ESC50_DIR}" "${COCO_DIR}"
+mkdir -p "${ARCHIVE_DIR}" "${TEXT_DIR}" "${ESC50_DIR}" "${COCO_DIR}" "${WN_PT_DIR}"
 
 # Tee stdout/stderr to download.log
 exec > >(tee -a "${LOG_FILE}") 2>&1
@@ -99,7 +109,7 @@ parse_wiki_bz2() {
     local out_jsonl="$2"
     local max_articles="$3"
     local label="$4"
-    if [[ -f "${out_jsonl}" && -s "${out_jsonl}" ]]; then
+    if [[ "${REPARSE_WIKI}" != "1" && -f "${out_jsonl}" && -s "${out_jsonl}" ]]; then
         echo "[skip] ${label} already parsed: ${out_jsonl} ($(wc -l < "${out_jsonl}") articles)"
         return 0
     fi
@@ -216,23 +226,29 @@ PYEOF
     echo "[ok] ${label}: $(wc -l < "${out_jsonl}") articles -> ${out_jsonl}"
 }
 
-# 5. Simple English Wikipedia (~345 MiB bz2 -> 15,000 clean articles)
+# 5. Simple English Wikipedia (~345 MiB bz2 -> up to SIMPLEWIKI_MAX_ARTICLES clean articles)
 SIMPLE_BZ2="${ARCHIVE_DIR}/simplewiki-latest-pages-articles.xml.bz2"
 download_atomic \
     "https://dumps.wikimedia.org/simplewiki/latest/simplewiki-latest-pages-articles.xml.bz2" \
     "${SIMPLE_BZ2}" \
     1
-parse_wiki_bz2 "${SIMPLE_BZ2}" "${TEXT_DIR}/simplewiki_en.jsonl" 15000 "Simple English Wikipedia"
+parse_wiki_bz2 "${SIMPLE_BZ2}" "${TEXT_DIR}/simplewiki_en.jsonl" "${SIMPLEWIKI_MAX_ARTICLES}" "Simple English Wikipedia"
 
-# 6. Portuguese Wikipedia Part 1 (clean articles <= 10,000)
+# 6. Portuguese Wikipedia Part 1 (clean articles <= PTWIKI_MAX_ARTICLES)
 PT_BZ2="${ARCHIVE_DIR}/ptwiki-latest-pages-articles1.xml-p1p105695.bz2"
 download_atomic \
     "https://dumps.wikimedia.org/ptwiki/latest/ptwiki-latest-pages-articles1.xml-p1p105695.bz2" \
     "${PT_BZ2}" \
     1
-parse_wiki_bz2 "${PT_BZ2}" "${TEXT_DIR}/ptwiki_pt.jsonl" 10000 "Portuguese Wikipedia Part 1"
+parse_wiki_bz2 "${PT_BZ2}" "${TEXT_DIR}/ptwiki_pt.jsonl" "${PTWIKI_MAX_ARTICLES}" "Portuguese Wikipedia Part 1"
 
-# 7. Write MANIFEST.json
+# 7. OpenWordNet-PT (OMW wn-data-por.tab mapped directly to Princeton WordNet 3.0 offsets, CC BY-SA)
+download_atomic \
+    "https://raw.githubusercontent.com/omwn/omw-data/main/wns/por/wn-data-por.tab" \
+    "${WN_PT_DIR}/wn-data-por.tab" \
+    0
+
+# 8. Write MANIFEST.json
 python3 - "${DATASETS_DIR}" "${MANIFEST_FILE}" <<'PYEOF'
 import json
 import os
@@ -290,6 +306,10 @@ manifest = {
             "bytes": os.path.getsize(os.path.join(datasets_dir, "text/ptwiki_pt.jsonl")) if os.path.isfile(os.path.join(datasets_dir, "text/ptwiki_pt.jsonl")) else 0,
             "articles": count_lines(os.path.join(datasets_dir, "text/ptwiki_pt.jsonl")),
         },
+    },
+    "openwordnet_pt": {
+        "path": os.path.join(datasets_dir, "wordnet_pt/wn-data-por.tab"),
+        "lines": count_lines(os.path.join(datasets_dir, "wordnet_pt/wn-data-por.tab")),
     },
 }
 
