@@ -1395,9 +1395,9 @@ impl SleepPlasticityEngine {
                 None
             };
 
-        let mut loss_before = 0.0f32;
-        let mut loss_after = 0.0f32;
-        let mut last_drift = 0.0f32;
+        let mut first_pred_t: Option<Tensor<1>> = None;
+        let mut last_pred_t: Option<Tensor<1>> = None;
+        let mut last_drift_t: Option<Tensor<1>> = None;
         let n_steps = self.config.jepa_steps.max(1);
 
         for step_idx in 0..n_steps {
@@ -1464,12 +1464,12 @@ impl SleepPlasticityEngine {
                 let raw_drift_loss = raw_drift_acc
                     .unwrap_or_else(|| Tensor::<1>::zeros([1], &train_device))
                     .div_scalar(steps as f32);
-                let ds = raw_drift_loss
-                    .try_into_scalar::<f32>()
-                    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-                (live_total + distill_loss * self.config.lambda_jepa_distill, ds)
+                (
+                    live_total + distill_loss * self.config.lambda_jepa_distill,
+                    Some(raw_drift_loss.detach()),
+                )
             } else {
-                (live_total, 0.0)
+                (live_total, None)
             };
 
             let total_loss = if let Some((za_t, zb_t, tgt_t)) = &temporal_tensors {
@@ -1485,19 +1485,34 @@ impl SleepPlasticityEngine {
                 total_loss
             };
 
-            let pred_s = live_pred
-                .try_into_scalar::<f32>()
-                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+            let pred_det = live_pred.detach();
             if step_idx == 0 {
-                loss_before = pred_s;
+                first_pred_t = Some(pred_det.clone());
             }
-            loss_after = pred_s;
-            last_drift = drift_scalar;
+            last_pred_t = Some(pred_det);
+            last_drift_t = drift_scalar;
 
             let grads = total_loss.backward();
             let grad_params = GradientsParams::from_grads(grads, &cand);
             cand = optimizer.step(self.config.jepa_lr, cand, grad_params);
         }
+
+        let zero_t = Tensor::<1>::zeros([1], &train_device);
+        let packed = Tensor::cat(
+            vec![
+                first_pred_t.unwrap_or_else(|| zero_t.clone()),
+                last_pred_t.unwrap_or_else(|| zero_t.clone()),
+                last_drift_t.unwrap_or(zero_t),
+            ],
+            0,
+        )
+        .try_into_data()
+        .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+        .try_to_vec::<f32>()
+        .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        let loss_before = packed.first().copied().unwrap_or(0.0);
+        let loss_after = packed.get(1).copied().unwrap_or(0.0);
+        let last_drift = packed.get(2).copied().unwrap_or(0.0);
 
         if loss_after.is_finite()
             && last_drift.is_finite()

@@ -958,16 +958,16 @@ pub fn evaluate_world_model(
     let k = ws_cfg.num_slots.max(1);
     let d = ws_cfg.dim;
 
-    let mut pred_sum = 0.0f32;
-    let mut ctx_sum = 0.0f32;
+    let mut pred_acc = Tensor::<1>::zeros([1], &infer_device);
+    let mut ctx_acc = Tensor::<1>::zeros([1], &infer_device);
     let mut batch_count = 0usize;
     let mut ctx_batches: Vec<Tensor<2>> = Vec::new();
     let mut slot_batches: Vec<Tensor<3>> = Vec::new();
-    let mut disp_sum = 0.0f32;
-    let mut ol_sum = 0.0f32;
-    let mut sp_sum = 0.0f32;
-    let mut mh_sum = 0.0f32;
-    let mut prog_sum = 0.0f32;
+    let mut disp_acc = Tensor::<1>::zeros([1], &infer_device);
+    let mut ol_acc = Tensor::<1>::zeros([1], &infer_device);
+    let mut sp_acc = Tensor::<1>::zeros([1], &infer_device);
+    let mut mh_acc = Tensor::<1>::zeros([1], &infer_device);
+    let mut prog_acc = Tensor::<1>::zeros([1], &infer_device);
     let mut ord_correct = 0usize;
     let mut ord_total = 0usize;
 
@@ -994,30 +994,13 @@ pub fn evaluate_world_model(
         let disp_t = chunk_out.disp_mean;
         let ol_t = chunk_out.open_loop_loss;
 
-        let p_val = pred_loss
-            .try_into_scalar::<f32>()
-            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-        let c_val = ctx_loss
-            .try_into_scalar::<f32>()
-            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-        let d_val = disp_t
-            .try_into_scalar::<f32>()
-            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-        let ol_val = ol_t
-            .try_into_scalar::<f32>()
-            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-        let sp_val = chunk_out
-            .slot_pred_loss
-            .try_into_scalar::<f32>()
-            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-        let mh_val = chunk_out
-            .multi_horizon_loss
-            .try_into_scalar::<f32>()
-            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-        let prog_val = chunk_out
-            .progress_loss
-            .try_into_scalar::<f32>()
-            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        pred_acc = pred_acc + pred_loss;
+        ctx_acc = ctx_acc + ctx_loss;
+        disp_acc = disp_acc + disp_t;
+        ol_acc = ol_acc + ol_t;
+        sp_acc = sp_acc + chunk_out.slot_pred_loss;
+        mh_acc = mh_acc + chunk_out.multi_horizon_loss;
+        prog_acc = prog_acc + chunk_out.progress_loss;
 
         for lag in [1usize, 2, 4] {
             if chunk_out.progress_seq.len() <= lag {
@@ -1049,17 +1032,28 @@ pub fn evaluate_world_model(
             }
         }
 
-        pred_sum += p_val;
-        ctx_sum += c_val;
-        disp_sum += d_val;
-        ol_sum += ol_val;
-        sp_sum += sp_val;
-        mh_sum += mh_val;
-        prog_sum += prog_val;
         batch_count += 1;
         ctx_batches.push(ctx_raw);
         slot_batches.push(step_slots);
     }
+
+    let packed_eval = Tensor::cat(
+        vec![
+            pred_acc, ctx_acc, disp_acc, ol_acc, sp_acc, mh_acc, prog_acc,
+        ],
+        0,
+    )
+    .try_into_data()
+    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+    .try_to_vec::<f32>()
+    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+    let pred_sum = packed_eval.first().copied().unwrap_or(0.0);
+    let ctx_sum = packed_eval.get(1).copied().unwrap_or(0.0);
+    let disp_sum = packed_eval.get(2).copied().unwrap_or(0.0);
+    let ol_sum = packed_eval.get(3).copied().unwrap_or(0.0);
+    let sp_sum = packed_eval.get(4).copied().unwrap_or(0.0);
+    let mh_sum = packed_eval.get(5).copied().unwrap_or(0.0);
+    let prog_sum = packed_eval.get(6).copied().unwrap_or(0.0);
 
     let denom = batch_count.max(1) as f32;
     let val_pred = pred_sum / denom;
@@ -1214,10 +1208,10 @@ pub fn train_jepa_bptt(
             order.swap(i, j);
         }
 
-        let mut loss_sum = 0.0f32;
-        let mut pred_sum = 0.0f32;
-        let mut ctx_sum = 0.0f32;
-        let mut inv_sum = 0.0f32;
+        let mut loss_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut pred_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut ctx_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut inv_acc = Tensor::<1>::zeros([1], &train_device);
         let mut chunk_updates = 0usize;
 
         for batch_indices in order.chunks(cfg.batch_size) {
@@ -1257,24 +1251,10 @@ pub fn train_jepa_bptt(
                 let inv_loss = chunk_out.inv_dyn_loss;
                 slots = chunk_out.next_slots;
 
-                let tot_val = total_loss
-                    .clone()
-                    .try_into_scalar::<f32>()
-                    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-                let p_val = pred_loss
-                    .try_into_scalar::<f32>()
-                    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-                let c_val = ctx_loss
-                    .try_into_scalar::<f32>()
-                    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-                let inv_val = inv_loss
-                    .try_into_scalar::<f32>()
-                    .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-
-                loss_sum += tot_val;
-                pred_sum += p_val;
-                ctx_sum += c_val;
-                inv_sum += inv_val;
+                loss_acc = loss_acc + total_loss.clone().detach();
+                pred_acc = pred_acc + pred_loss.detach();
+                ctx_acc = ctx_acc + ctx_loss.detach();
+                inv_acc = inv_acc + inv_loss.detach();
                 chunk_updates += 1;
 
                 let grads = total_loss.backward();
@@ -1282,6 +1262,16 @@ pub fn train_jepa_bptt(
                 bundle = optimizer.step(lr, bundle, grad_params);
             }
         }
+
+        let packed_train = Tensor::cat(vec![loss_acc, pred_acc, ctx_acc, inv_acc], 0)
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        let loss_sum = packed_train.first().copied().unwrap_or(0.0);
+        let pred_sum = packed_train.get(1).copied().unwrap_or(0.0);
+        let ctx_sum = packed_train.get(2).copied().unwrap_or(0.0);
+        let inv_sum = packed_train.get(3).copied().unwrap_or(0.0);
 
         let (val_pred_loss, val_ctx_loss, mut diag) =
             evaluate_world_model(&bundle.workspace, ws_cfg, val_episodes, cfg, device)?;

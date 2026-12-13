@@ -130,9 +130,10 @@ pub use qa::{
     try_answer_memory_query_at,
 };
 pub use daemon::{
-    DaemonConfig, DaemonMetricSample, DaemonStatus, DaemonStopSummary, NoemaDaemon, StudyJobKind,
-    StudyJobSpec, StudyQueueState, read_metrics_history, spawn_async_inner_voice_worker,
-    study_jobs_from_curriculum,
+    DaemonConfig, DaemonMetricSample, DaemonStatus, DaemonStopSummary, NoemaDaemon,
+    ShadowShardSummary, StudyJobKind, StudyJobSpec, StudyQueueState,
+    merge_shadow_summary_in_sleep, read_metrics_history, shadow_read_text_shards,
+    spawn_async_inner_voice_worker, study_jobs_from_curriculum,
 };
 pub use discourse::{
     DiscourseMemory, DiscourseNormalized, TechnicalCue, TypedRelationInduction,

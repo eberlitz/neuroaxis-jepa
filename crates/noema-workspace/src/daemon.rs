@@ -12,23 +12,34 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use noema_core::{LanguageTag, ModalityId, SensoryFrame, SensoryInput, ThoughtState, stable_hash};
-use noema_ingest::curriculum::{
-    CocoCurriculumIndex, CurriculumItem, CurriculumSourceKind, CurriculumSourceSpec,
-    Esc50CurriculumIndex, read_tech_docs_chunk, read_tinystories_chunk, read_wiki_jsonl_chunk,
+use noema_core::{
+    ConceptId, EpochTelemetry, LanguageTag, ModalityId, SemanticRelationKind, SensoryFrame,
+    SensoryInput, ThoughtState, l2_normalize, stable_hash, tokenize_words,
 };
-use noema_memory::{IngestionCursorStore, StudyCursor, WalConfig};
+use noema_ingest::curriculum::{
+    AudioFolderCurriculumIndex, CocoCurriculumIndex, CurriculumItem, CurriculumSourceKind,
+    CurriculumSourceSpec, Esc50CurriculumIndex, read_tech_docs_chunk, read_tinystories_chunk,
+    read_wiki_jsonl_chunk,
+};
+use noema_memory::{
+    AssociativeMemory, IngestionCursorStore, RelationSource, StudyCursor, WalConfig,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::decoders::{LlmTalkerBridge, LlmTalkerConfig, LlmTalkerEndpoint};
+use crate::discourse::{normalize_discourse_text, segment_clauses};
 use crate::engine::CognitiveEngine;
 use crate::inner_voice::{InnerVoiceConfig, InnerVoiceInputPipeline, InnerVoiceOutputPipeline};
 use crate::ipc::IpcServer;
 use crate::model::WorkspaceError;
-use crate::neural_encoders::NeuralPerceptualEncoders;
+use crate::neural_encoders::{
+    NeuralPerceptualEncoders, rgb_frame_to_chw, waveform_to_log_mel_40x64,
+};
 use crate::output_pipeline::OutputSubscriber;
 use crate::perceptual::{
-    AudioSpectrogramPipeline, SensorRawInput, SensorTelemetryPipeline, VisionFileOrFramePipeline,
+    AudioSpectrogramPipeline, RgbImageFrame, SensorRawInput, SensorTelemetryPipeline,
+    VisionFileOrFramePipeline, compute_audio_window_ranges, extract_audio_descriptor_from_waveform,
+    extract_vision_descriptor_96, project_perceptual_base, read_wav_mono,
 };
 use crate::runtime::{
     CognitiveRuntime, RuntimeConfig, RuntimeEngineSnapshot, RuntimeHandle, RuntimeLoopStats,
@@ -186,6 +197,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_prefetch_workers() -> usize {
+    4
+}
+
 fn default_modality_dropout_prob() -> f32 {
     0.25
 }
@@ -217,6 +232,10 @@ pub struct DaemonConfig {
     pub enable_inner_voice: bool,
     #[serde(default)]
     pub inner_voice_config: InnerVoiceConfig,
+    #[serde(default = "default_true")]
+    pub use_host_fast_path: bool,
+    #[serde(default = "default_prefetch_workers")]
+    pub prefetch_workers: usize,
 }
 
 impl DaemonConfig {
@@ -232,7 +251,7 @@ impl DaemonConfig {
             metrics_every_study_items: 16,
             max_epochs: None,
             exit_when_queue_empty: false,
-            inter_item_yield_ms: 2,
+            inter_item_yield_ms: 0,
             wal_config: WalConfig::default(),
             checkpoint_dir: None,
             interleave_jobs: true,
@@ -240,6 +259,8 @@ impl DaemonConfig {
             talker_endpoint: None,
             enable_inner_voice: false,
             inner_voice_config: InnerVoiceConfig::default(),
+            use_host_fast_path: true,
+            prefetch_workers: default_prefetch_workers(),
         }
     }
 }
@@ -443,7 +464,8 @@ fn initial_cursor_for_job(job: &StudyJobSpec) -> StudyCursor {
             | CurriculumSourceKind::TinyStoriesText { .. }
             | CurriculumSourceKind::TechMarkdownDocs { .. } => ModalityId::text(),
             CurriculumSourceKind::CocoCaptions { .. } => ModalityId::vision(),
-            CurriculumSourceKind::Esc50Audio { .. } => ModalityId::audio(),
+            CurriculumSourceKind::Esc50Audio { .. }
+            | CurriculumSourceKind::AudioFolder { .. } => ModalityId::audio(),
         },
     };
     StudyCursor {
@@ -535,7 +557,7 @@ impl NoemaDaemon {
     /// Boots the background `CognitiveRuntime`, local Unix domain socket [`IpcServer`],
     /// and resumable study/sleep/checkpoint scheduler loop.
     pub fn start(
-        engine: CognitiveEngine,
+        mut engine: CognitiveEngine,
         cfg: DaemonConfig,
         initial_jobs: Vec<StudyJobSpec>,
     ) -> Result<Self, WorkspaceError> {
@@ -565,6 +587,7 @@ impl NoemaDaemon {
         cursors.save_json(&cursors_path(&cfg.session_dir))?;
 
         let engine_device = engine.device().clone();
+        engine.set_host_fast_path(cfg.use_host_fast_path);
         let runtime_cfg = RuntimeConfig {
             tick_hz: cfg.tick_hz,
             start_paused: false,
@@ -870,6 +893,7 @@ fn should_drop_paired_text(job_id: &str, record_idx: u64, dropout_prob: f32) -> 
 struct CurriculumCaches {
     coco: HashMap<PathBuf, CocoCurriculumIndex>,
     esc50: HashMap<PathBuf, Esc50CurriculumIndex>,
+    audio_folders: HashMap<PathBuf, AudioFolderCurriculumIndex>,
     tech_docs: HashMap<(PathBuf, String), Vec<CurriculumItem>>,
 }
 
@@ -1168,34 +1192,35 @@ fn run_scheduler_loop(
                     job_done = true;
                 }
                 StudyJobKind::CurriculumStream { source } => {
-                    let mut processed_in_block = 0usize;
-                    while processed_in_block < block_limit
-                        && !should_stop(&handle, &shutdown_flag, cfg.max_epochs)
-                    {
-                        if let Some(cap) = job.max_items {
-                            if cursor.items_ingested >= cap as u64 {
-                                job_done = true;
-                                break;
-                            }
-                        }
-
+                    let remaining_cap = job
+                        .max_items
+                        .map(|cap| (cap as u64).saturating_sub(cursor.items_ingested) as usize)
+                        .unwrap_or(usize::MAX);
+                    let fetch_count = block_limit.min(remaining_cap);
+                    if fetch_count == 0 {
+                        job_done = true;
+                    } else if !should_stop(&handle, &shutdown_flag, cfg.max_epochs) {
+                        let start_rec = cursor.record_index;
                         let mut next_byte_offset = cursor.byte_offset;
                         let mut next_record_index = cursor.record_index;
                         let mut stream_exhausted = false;
-                        let next_item: Option<CurriculumItem> = match source {
+                        let mut is_byte_stream = false;
+
+                        let fetched_items: Vec<CurriculumItem> = match source {
                             CurriculumSourceKind::SimpleWikiJsonl { path, lang } => {
+                                is_byte_stream = true;
                                 match read_wiki_jsonl_chunk(
                                     path,
                                     lang,
                                     cursor.byte_offset,
                                     cursor.record_index,
-                                    1,
+                                    fetch_count,
                                 ) {
                                     Ok(ch) => {
                                         next_byte_offset = ch.next_byte_offset;
                                         next_record_index = ch.next_record_index;
                                         stream_exhausted = ch.exhausted;
-                                        ch.items.into_iter().next()
+                                        ch.items
                                     }
                                     Err(e) => {
                                         eprintln!(
@@ -1203,23 +1228,24 @@ fn run_scheduler_loop(
                                             path.display()
                                         );
                                         job_done = true;
-                                        None
+                                        Vec::new()
                                     }
                                 }
                             }
                             CurriculumSourceKind::TinyStoriesText { path, lang } => {
+                                is_byte_stream = true;
                                 match read_tinystories_chunk(
                                     path,
                                     lang,
                                     cursor.byte_offset,
                                     cursor.record_index,
-                                    1,
+                                    fetch_count,
                                 ) {
                                     Ok(ch) => {
                                         next_byte_offset = ch.next_byte_offset;
                                         next_record_index = ch.next_record_index;
                                         stream_exhausted = ch.exhausted;
-                                        ch.items.into_iter().next()
+                                        ch.items
                                     }
                                     Err(e) => {
                                         eprintln!(
@@ -1227,7 +1253,7 @@ fn run_scheduler_loop(
                                             path.display()
                                         );
                                         job_done = true;
-                                        None
+                                        Vec::new()
                                     }
                                 }
                             }
@@ -1248,18 +1274,13 @@ fn run_scheduler_loop(
                                     }
                                 }
                                 if let Some(all_items) = caches.tech_docs.get(&key) {
-                                    let idx = cursor.record_index as usize;
-                                    if idx >= all_items.len() {
-                                        stream_exhausted = true;
-                                        None
-                                    } else {
-                                        next_record_index = cursor.record_index.saturating_add(1);
-                                        stream_exhausted =
-                                            (next_record_index as usize) >= all_items.len();
-                                        all_items.get(idx).cloned()
-                                    }
+                                    let start = (cursor.record_index as usize).min(all_items.len());
+                                    let end = start.saturating_add(fetch_count).min(all_items.len());
+                                    next_record_index = end as u64;
+                                    stream_exhausted = end >= all_items.len();
+                                    all_items[start..end].to_vec()
                                 } else {
-                                    None
+                                    Vec::new()
                                 }
                             }
                             CurriculumSourceKind::CocoCaptions {
@@ -1282,12 +1303,12 @@ fn run_scheduler_loop(
                                     }
                                 }
                                 if let Some(idx_ref) = caches.coco.get(captions_json) {
-                                    let ch = idx_ref.slice(cursor.record_index, 1, lang);
+                                    let ch = idx_ref.slice(cursor.record_index, fetch_count, lang);
                                     next_record_index = ch.next_record_index;
                                     stream_exhausted = ch.exhausted;
-                                    ch.items.into_iter().next()
+                                    ch.items
                                 } else {
-                                    None
+                                    Vec::new()
                                 }
                             }
                             CurriculumSourceKind::Esc50Audio {
@@ -1310,20 +1331,41 @@ fn run_scheduler_loop(
                                     }
                                 }
                                 if let Some(idx_ref) = caches.esc50.get(meta_csv) {
-                                    let ch = idx_ref.slice(cursor.record_index, 1, lang);
+                                    let ch = idx_ref.slice(cursor.record_index, fetch_count, lang);
                                     next_record_index = ch.next_record_index;
                                     stream_exhausted = ch.exhausted;
-                                    ch.items.into_iter().next()
+                                    ch.items
                                 } else {
-                                    None
+                                    Vec::new()
+                                }
+                            }
+                            CurriculumSourceKind::AudioFolder { wav_dir, lang } => {
+                                if !caches.audio_folders.contains_key(wav_dir) {
+                                    match AudioFolderCurriculumIndex::load(wav_dir) {
+                                        Ok(idx) => {
+                                            caches.audio_folders.insert(wav_dir.clone(), idx);
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "[daemon] audio-folder index error '{}': {e}",
+                                                wav_dir.display()
+                                            );
+                                            job_done = true;
+                                        }
+                                    }
+                                }
+                                if let Some(idx_ref) = caches.audio_folders.get(wav_dir) {
+                                    let ch = idx_ref.slice(cursor.record_index, fetch_count, lang);
+                                    next_record_index = ch.next_record_index;
+                                    stream_exhausted = ch.exhausted;
+                                    ch.items
+                                } else {
+                                    Vec::new()
                                 }
                             }
                         };
 
-                        if job_done {
-                            break;
-                        }
-                        let Some(item) = next_item else {
+                        if !job_done && fetched_items.is_empty() {
                             let made_progress = next_byte_offset != cursor.byte_offset
                                 || next_record_index != cursor.record_index;
                             cursor.byte_offset = next_byte_offset;
@@ -1333,155 +1375,244 @@ fn run_scheduler_loop(
                             }
                             if stream_exhausted || !made_progress {
                                 job_done = true;
-                                break;
                             }
-                            continue;
-                        };
+                        } else if !job_done {
+                            let workers = cfg.prefetch_workers.clamp(1, 4);
+                            let mut stopped_early = false;
 
-                        enum CurriculumOutcome {
-                            Stepped {
-                                thought: Box<ThoughtState>,
-                                modality: &'static str,
-                                dropout_used: bool,
-                            },
-                            SkipMedia,
-                            RuntimeStopped,
-                        }
-
-                        let outcome = match item {
-                            CurriculumItem::TextParagraph { lang, text, .. } => {
-                                match handle.study_step_paragraph_and_wait(lang, text) {
-                                    Ok(thought) => CurriculumOutcome::Stepped {
-                                        thought: Box::new(thought),
-                                        modality: "text",
-                                        dropout_used: false,
-                                    },
-                                    Err(_) => CurriculumOutcome::RuntimeStopped,
-                                }
-                            }
-                            CurriculumItem::CaptionedImage {
-                                image_path,
-                                caption,
-                                lang,
-                            } => {
-                                let dropout_used = should_drop_paired_text(
-                                    &job.job_id,
-                                    cursor.items_ingested,
-                                    cfg.modality_dropout_prob,
-                                );
-                                let cap_opt = (!dropout_used).then_some(caption.as_str());
-                                match encode_image_frame(
-                                    &image_path,
-                                    cap_opt,
-                                    &lang,
-                                    concept_dim,
-                                    &neural_encoders,
-                                ) {
-                                    Ok(frame) => {
-                                        match handle.study_step_and_wait(
-                                            SensoryInput::PerceptualFrame(frame),
-                                        ) {
-                                            Ok(thought) => CurriculumOutcome::Stepped {
-                                                thought: Box::new(thought),
-                                                modality: "vision",
-                                                dropout_used,
-                                            },
-                                            Err(_) => CurriculumOutcome::RuntimeStopped,
+                            match fetched_items.first() {
+                                Some(CurriculumItem::TextParagraph { .. }) => {
+                                    for (idx, item) in fetched_items.into_iter().enumerate() {
+                                        if should_stop(&handle, &shutdown_flag, cfg.max_epochs) {
+                                            stopped_early = true;
+                                            break;
+                                        }
+                                        if let CurriculumItem::TextParagraph { lang, text, .. } = item {
+                                            match handle.study_step_paragraph_and_wait(lang, text) {
+                                                Ok(thought) => {
+                                                    let _ = handle.end_document_boundary();
+                                                    if !is_byte_stream {
+                                                        cursor.record_index =
+                                                            start_rec.saturating_add((idx + 1) as u64);
+                                                    }
+                                                    after_item_studied(
+                                                        &thought,
+                                                        "text",
+                                                        false,
+                                                        &mut cursor,
+                                                        &cfg,
+                                                        &handle,
+                                                        &shared,
+                                                        &subs,
+                                                        &mut items_since_sleep,
+                                                        &mut items_since_metrics,
+                                                        &mut sleeps_since_ckpt,
+                                                    );
+                                                }
+                                                Err(_) => {
+                                                    stopped_early = true;
+                                                    break;
+                                                }
+                                            }
                                         }
                                     }
-                                    Err(e) => {
-                                        eprintln!(
-                                            "[daemon] curriculum image error '{}': {e}",
-                                            image_path.display()
-                                        );
-                                        CurriculumOutcome::SkipMedia
-                                    }
                                 }
-                            }
-                            CurriculumItem::LabeledAudio {
-                                wav_path,
-                                label,
-                                lang,
-                                ..
-                            } => {
-                                let dropout_used = should_drop_paired_text(
-                                    &job.job_id,
-                                    cursor.items_ingested,
-                                    cfg.modality_dropout_prob,
-                                );
-                                let lbl_opt = (!dropout_used).then_some(label.as_str());
-                                match encode_audio_frame(
-                                    &wav_path,
-                                    lbl_opt,
-                                    &lang,
-                                    concept_dim,
-                                    &neural_encoders,
-                                ) {
-                                    Ok(frame) => {
-                                        match handle.study_step_and_wait(
-                                            SensoryInput::PerceptualFrame(frame),
-                                        ) {
-                                            Ok(thought) => CurriculumOutcome::Stepped {
-                                                thought: Box::new(thought),
-                                                modality: "audio",
-                                                dropout_used,
-                                            },
-                                            Err(_) => CurriculumOutcome::RuntimeStopped,
+                                Some(CurriculumItem::CaptionedImage { .. }) => {
+                                    let base_ingested = cursor.items_ingested;
+                                    let specs: Vec<(PathBuf, Option<String>, LanguageTag, bool)> =
+                                        fetched_items
+                                            .into_iter()
+                                            .enumerate()
+                                            .filter_map(|(i, item)| match item {
+                                                CurriculumItem::CaptionedImage {
+                                                    image_path,
+                                                    caption,
+                                                    lang,
+                                                } => {
+                                                    let drop_txt = should_drop_paired_text(
+                                                        &job.job_id,
+                                                        base_ingested.saturating_add(i as u64),
+                                                        cfg.modality_dropout_prob,
+                                                    );
+                                                    let cap_opt = (!drop_txt).then_some(caption);
+                                                    Some((image_path, cap_opt, lang, drop_txt))
+                                                }
+                                                _ => None,
+                                            })
+                                            .collect();
+
+                                    let encoded_batch = encode_image_block_parallel(
+                                        &specs,
+                                        concept_dim,
+                                        &neural_encoders,
+                                        workers,
+                                    );
+                                    for (idx, res) in encoded_batch.into_iter().enumerate() {
+                                        if should_stop(&handle, &shutdown_flag, cfg.max_epochs) {
+                                            stopped_early = true;
+                                            break;
+                                        }
+                                        let drop_txt = specs.get(idx).map(|s| s.3).unwrap_or(false);
+                                        match res {
+                                            Ok(frame) => {
+                                                match handle.study_step_and_wait(
+                                                    SensoryInput::PerceptualFrame(frame),
+                                                ) {
+                                                    Ok(thought) => {
+                                                        let _ = handle.end_document_boundary();
+                                                        cursor.record_index = start_rec
+                                                            .saturating_add((idx + 1) as u64);
+                                                        after_item_studied(
+                                                            &thought,
+                                                            "vision",
+                                                            drop_txt,
+                                                            &mut cursor,
+                                                            &cfg,
+                                                            &handle,
+                                                            &shared,
+                                                            &subs,
+                                                            &mut items_since_sleep,
+                                                            &mut items_since_metrics,
+                                                            &mut sleeps_since_ckpt,
+                                                        );
+                                                    }
+                                                    Err(_) => {
+                                                        stopped_early = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => {
+                                                eprintln!(
+                                                    "[daemon] curriculum image error '{}': {e}",
+                                                    specs
+                                                        .get(idx)
+                                                        .map(|s| s.0.display().to_string())
+                                                        .unwrap_or_default()
+                                                );
+                                                cursor.record_index =
+                                                    start_rec.saturating_add((idx + 1) as u64);
+                                                if let Ok(mut guard) = shared.lock() {
+                                                    guard.cursors.update(cursor.clone());
+                                                }
+                                            }
                                         }
                                     }
-                                    Err(e) => {
-                                        eprintln!(
-                                            "[daemon] curriculum audio error '{}': {e}",
-                                            wav_path.display()
-                                        );
-                                        CurriculumOutcome::SkipMedia
+                                }
+                                Some(CurriculumItem::LabeledAudio { .. }) => {
+                                    let base_ingested = cursor.items_ingested;
+                                    let specs: Vec<(PathBuf, Option<String>, LanguageTag, bool)> =
+                                        fetched_items
+                                            .into_iter()
+                                            .enumerate()
+                                            .filter_map(|(i, item)| match item {
+                                                CurriculumItem::LabeledAudio {
+                                                    wav_path,
+                                                    label,
+                                                    lang,
+                                                    ..
+                                                } => {
+                                                    let drop_txt = should_drop_paired_text(
+                                                        &job.job_id,
+                                                        base_ingested.saturating_add(i as u64),
+                                                        cfg.modality_dropout_prob,
+                                                    );
+                                                    let lbl_opt = (!drop_txt).then_some(label);
+                                                    Some((wav_path, lbl_opt, lang, drop_txt))
+                                                }
+                                                _ => None,
+                                            })
+                                            .collect();
+
+                                    let encoded_batch = encode_audio_block_parallel(
+                                        &specs,
+                                        concept_dim,
+                                        &neural_encoders,
+                                        workers,
+                                    );
+                                    for (idx, res) in encoded_batch.into_iter().enumerate() {
+                                        if should_stop(&handle, &shutdown_flag, cfg.max_epochs) {
+                                            stopped_early = true;
+                                            break;
+                                        }
+                                        let drop_txt = specs.get(idx).map(|s| s.3).unwrap_or(false);
+                                        match res {
+                                            Ok(frames) if !frames.is_empty() => {
+                                                let mut last_thought = None;
+                                                for frame in frames {
+                                                    match handle.study_step_and_wait(
+                                                        SensoryInput::PerceptualFrame(frame),
+                                                    ) {
+                                                        Ok(thought) => {
+                                                            last_thought = Some(thought);
+                                                        }
+                                                        Err(_) => {
+                                                            stopped_early = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                if stopped_early {
+                                                    break;
+                                                }
+                                                if let Some(thought) = last_thought {
+                                                    let _ = handle.end_document_boundary();
+                                                    cursor.record_index =
+                                                        start_rec.saturating_add((idx + 1) as u64);
+                                                    after_item_studied(
+                                                        &thought,
+                                                        "audio",
+                                                        drop_txt,
+                                                        &mut cursor,
+                                                        &cfg,
+                                                        &handle,
+                                                        &shared,
+                                                        &subs,
+                                                        &mut items_since_sleep,
+                                                        &mut items_since_metrics,
+                                                        &mut sleeps_since_ckpt,
+                                                    );
+                                                }
+                                            }
+                                            Ok(_) => {
+                                                cursor.record_index =
+                                                    start_rec.saturating_add((idx + 1) as u64);
+                                                if let Ok(mut guard) = shared.lock() {
+                                                    guard.cursors.update(cursor.clone());
+                                                }
+                                            }
+                                            Err(e) => {
+                                                eprintln!(
+                                                    "[daemon] curriculum audio error '{}': {e}",
+                                                    specs
+                                                        .get(idx)
+                                                        .map(|s| s.0.display().to_string())
+                                                        .unwrap_or_default()
+                                                );
+                                                cursor.record_index =
+                                                    start_rec.saturating_add((idx + 1) as u64);
+                                                if let Ok(mut guard) = shared.lock() {
+                                                    guard.cursors.update(cursor.clone());
+                                                }
+                                            }
+                                        }
                                     }
                                 }
+                                None => {}
                             }
-                        };
 
-                        match outcome {
-                            CurriculumOutcome::RuntimeStopped => break,
-                            CurriculumOutcome::SkipMedia => {
+                            if !stopped_early {
                                 cursor.byte_offset = next_byte_offset;
                                 cursor.record_index = next_record_index;
                                 if let Ok(mut guard) = shared.lock() {
                                     guard.cursors.update(cursor.clone());
                                 }
-                                if stream_exhausted {
-                                    job_done = true;
-                                    break;
-                                }
-                            }
-                            CurriculumOutcome::Stepped {
-                                thought,
-                                modality,
-                                dropout_used,
-                            } => {
-                                let _ = handle.end_document_boundary();
-                                cursor.byte_offset = next_byte_offset;
-                                cursor.record_index = next_record_index;
-                                after_item_studied(
-                                    &thought,
-                                    modality,
-                                    dropout_used,
-                                    &mut cursor,
-                                    &cfg,
-                                    &handle,
-                                    &shared,
-                                    &subs,
-                                    &mut items_since_sleep,
-                                    &mut items_since_metrics,
-                                    &mut sleeps_since_ckpt,
-                                );
-                                processed_in_block += 1;
                                 if stream_exhausted
                                     || job
                                         .max_items
                                         .is_some_and(|cap| cursor.items_ingested >= cap as u64)
                                 {
                                     job_done = true;
-                                    break;
                                 }
                             }
                         }
@@ -1504,6 +1635,9 @@ fn run_scheduler_loop(
                     }
                     CurriculumSourceKind::Esc50Audio { meta_csv, .. } => {
                         caches.esc50.remove(meta_csv);
+                    }
+                    CurriculumSourceKind::AudioFolder { wav_dir, .. } => {
+                        caches.audio_folders.remove(wav_dir);
                     }
                     _ => {}
                 }
@@ -1624,6 +1758,592 @@ fn encode_audio_frame(
         .filter(|s| !s.is_empty())
         .map(|s| (lang.clone(), s.to_string()));
     Ok(frame)
+}
+
+/// Level 1/2 parallel image block encoder: decodes RGB images and builds `128×128` CHW tensors
+/// across up to `workers.clamp(1, 4)` scoped CPU threads, then runs 1 batched GPU forward pass.
+fn encode_image_block_parallel(
+    specs: &[(PathBuf, Option<String>, LanguageTag, bool)],
+    dim: usize,
+    encoders: &NeuralPerceptualEncoders,
+    workers: usize,
+) -> Vec<Result<SensoryFrame, WorkspaceError>> {
+    if specs.is_empty() {
+        return Vec::new();
+    }
+    let use_neural = encoders.has_vision() && encoders.dim() == dim;
+    let num_workers = workers.clamp(1, 4).min(specs.len());
+    let chunk_size = specs.len().div_ceil(num_workers);
+
+    enum PreppedVision {
+        Neural {
+            chw: Vec<f32>,
+            width: u32,
+            height: u32,
+            fname: String,
+        },
+        Handcrafted(SensoryFrame),
+    }
+
+    let prepped: Vec<Result<PreppedVision, WorkspaceError>> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for chunk in specs.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::with_capacity(chunk.len());
+                for (path, caption, lang, _) in chunk {
+                    let res = RgbImageFrame::from_file(path).and_then(|rgb| {
+                        let fname = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("image")
+                            .to_string();
+                        if use_neural {
+                            let chw = rgb_frame_to_chw(&rgb);
+                            Ok(PreppedVision::Neural {
+                                chw,
+                                width: rgb.width,
+                                height: rgb.height,
+                                fname,
+                            })
+                        } else {
+                            let raw_features = extract_vision_descriptor_96(&rgb);
+                            let modality = ModalityId::vision();
+                            let embedding = project_perceptual_base(&modality, &raw_features, dim)?;
+                            let text = caption
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| (lang.clone(), s.to_string()));
+                            Ok(PreppedVision::Handcrafted(SensoryFrame {
+                                modality,
+                                embedding,
+                                raw_features: Some(raw_features),
+                                text,
+                                salience: 1.0,
+                                source_summary: Some(format!(
+                                    "VisionFile({}x{}, {fname})",
+                                    rgb.width, rgb.height
+                                )),
+                            }))
+                        }
+                    });
+                    local.push(res);
+                }
+                local
+            }));
+        }
+        let mut all = Vec::with_capacity(specs.len());
+        for h in handles {
+            if let Ok(local) = h.join() {
+                all.extend(local);
+            }
+        }
+        all
+    });
+
+    if !use_neural {
+        return prepped
+            .into_iter()
+            .map(|r| {
+                r.and_then(|p| match p {
+                    PreppedVision::Handcrafted(f) => Ok(f),
+                    PreppedVision::Neural { .. } => Err(WorkspaceError::InvalidConfig(
+                        "unexpected neural vision prep without encoder".to_string(),
+                    )),
+                })
+            })
+            .collect();
+    }
+
+    let mut chws = Vec::new();
+    let mut meta: Vec<(usize, u32, u32, String)> = Vec::new();
+    let mut out: Vec<Option<Result<SensoryFrame, WorkspaceError>>> =
+        (0..specs.len()).map(|_| None).collect();
+
+    for (idx, item) in prepped.into_iter().enumerate() {
+        match item {
+            Ok(PreppedVision::Neural {
+                chw,
+                width,
+                height,
+                fname,
+            }) => {
+                chws.push(chw);
+                meta.push((idx, width, height, fname));
+            }
+            Ok(PreppedVision::Handcrafted(f)) => {
+                if let Some(slot) = out.get_mut(idx) {
+                    *slot = Some(Ok(f));
+                }
+            }
+            Err(e) => {
+                if let Some(slot) = out.get_mut(idx) {
+                    *slot = Some(Err(e));
+                }
+            }
+        }
+    }
+
+    if !chws.is_empty() {
+        match encoders.encode_chw_batch(&chws) {
+            Ok(Some(embs)) => {
+                for ((idx, width, height, fname), emb) in meta.into_iter().zip(embs) {
+                    let text = specs
+                        .get(idx)
+                        .and_then(|(_, cap, lang, _)| {
+                            cap.as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| (lang.clone(), s.to_string()))
+                        });
+                    if let Some(slot) = out.get_mut(idx) {
+                        *slot = Some(Ok(SensoryFrame {
+                            modality: ModalityId::vision(),
+                            embedding: l2_normalize(&emb),
+                            raw_features: None,
+                            text,
+                            salience: 1.0,
+                            source_summary: Some(format!(
+                                "VisionNeuralFile({width}x{height}, {fname})"
+                            )),
+                        }));
+                    }
+                }
+            }
+            Ok(None) => {
+                for (idx, _, _, _) in meta {
+                    if let Some(slot) = out.get_mut(idx) {
+                        *slot = Some(Err(WorkspaceError::InvalidConfig(
+                            "vision encoder unavailable during batch".to_string(),
+                        )));
+                    }
+                }
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                for (idx, _, _, _) in meta {
+                    if let Some(slot) = out.get_mut(idx) {
+                        *slot = Some(Err(WorkspaceError::TensorRead(msg.clone())));
+                    }
+                }
+            }
+        }
+    }
+
+    out.into_iter()
+        .map(|opt| {
+            opt.unwrap_or_else(|| {
+                Err(WorkspaceError::InvalidConfig(
+                    "missing image slot in parallel batch".to_string(),
+                ))
+            })
+        })
+        .collect()
+}
+
+/// Level 1/2 parallel audio block encoder: decodes WAV files and computes `40×64` log-Mel
+/// spectrograms (with automatic sliding-window chunking for clips `> 6.0s`) across up to
+/// `workers.clamp(1, 4)` scoped CPU threads, then runs 1 batched GPU forward pass.
+fn encode_audio_block_parallel(
+    specs: &[(PathBuf, Option<String>, LanguageTag, bool)],
+    dim: usize,
+    encoders: &NeuralPerceptualEncoders,
+    workers: usize,
+) -> Vec<Result<Vec<SensoryFrame>, WorkspaceError>> {
+    if specs.is_empty() {
+        return Vec::new();
+    }
+    let use_neural = encoders.has_audio() && encoders.dim() == dim;
+    let num_workers = workers.clamp(1, 4).min(specs.len());
+    let chunk_size = specs.len().div_ceil(num_workers);
+
+    enum PreppedAudio {
+        Neural {
+            mels: Vec<Vec<f32>>,
+            summaries: Vec<String>,
+        },
+        Handcrafted(Vec<SensoryFrame>),
+    }
+
+    let prepped: Vec<Result<PreppedAudio, WorkspaceError>> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for chunk in specs.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::with_capacity(chunk.len());
+                for (path, label, lang, _) in chunk {
+                    let res = read_wav_mono(path).and_then(|(samples, sample_rate)| {
+                        let fname = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("clip.wav");
+                        let sr_f = sample_rate.max(1) as f32;
+                        let duration_secs = samples.len() as f32 / sr_f;
+                        let ranges = if duration_secs > 6.0 {
+                            compute_audio_window_ranges(samples.len(), sample_rate, 5.0, 2.5)
+                        } else {
+                            vec![(0, samples.len())]
+                        };
+                        let total = ranges.len().max(1);
+                        let label_text = label
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| (lang.clone(), s.to_string()));
+
+                        if use_neural {
+                            let mut mels = Vec::with_capacity(ranges.len());
+                            let mut summaries = Vec::with_capacity(ranges.len());
+                            for (w_idx, &(s, e)) in ranges.iter().enumerate() {
+                                mels.push(waveform_to_log_mel_40x64(&samples[s..e], sample_rate));
+                                if total == 1 {
+                                    summaries.push(format!(
+                                        "AudioNeuralWav({sample_rate}Hz, {} samples, {fname})",
+                                        samples.len()
+                                    ));
+                                } else {
+                                    let t0 = s as f32 / sr_f;
+                                    let t1 = e as f32 / sr_f;
+                                    summaries.push(format!(
+                                        "AudioNeuralWavWin({}/{total}, {t0:.1}s-{t1:.1}s, {fname})",
+                                        w_idx + 1
+                                    ));
+                                }
+                            }
+                            Ok(PreppedAudio::Neural { mels, summaries })
+                        } else {
+                            let modality = ModalityId::audio();
+                            let mut frames = Vec::with_capacity(ranges.len());
+                            for (w_idx, &(s, e)) in ranges.iter().enumerate() {
+                                let raw_features = extract_audio_descriptor_from_waveform(
+                                    &samples[s..e],
+                                    sample_rate,
+                                )?;
+                                let embedding =
+                                    project_perceptual_base(&modality, &raw_features, dim)?;
+                                let summary = if total == 1 {
+                                    format!(
+                                        "AudioWav({sample_rate}Hz, {} samples, {fname})",
+                                        samples.len()
+                                    )
+                                } else {
+                                    let t0 = s as f32 / sr_f;
+                                    let t1 = e as f32 / sr_f;
+                                    format!(
+                                        "AudioWavWin({}/{total}, {t0:.1}s-{t1:.1}s, {fname})",
+                                        w_idx + 1
+                                    )
+                                };
+                                frames.push(SensoryFrame {
+                                    modality: modality.clone(),
+                                    embedding,
+                                    raw_features: Some(raw_features),
+                                    text: if w_idx == 0 { label_text.clone() } else { None },
+                                    salience: 1.0,
+                                    source_summary: Some(summary),
+                                });
+                            }
+                            Ok(PreppedAudio::Handcrafted(frames))
+                        }
+                    });
+                    local.push(res);
+                }
+                local
+            }));
+        }
+        let mut all = Vec::with_capacity(specs.len());
+        for h in handles {
+            if let Ok(local) = h.join() {
+                all.extend(local);
+            }
+        }
+        all
+    });
+
+    if !use_neural {
+        return prepped
+            .into_iter()
+            .map(|r| {
+                r.and_then(|p| match p {
+                    PreppedAudio::Handcrafted(frames) => Ok(frames),
+                    PreppedAudio::Neural { .. } => Err(WorkspaceError::InvalidConfig(
+                        "unexpected neural audio prep without encoder".to_string(),
+                    )),
+                })
+            })
+            .collect();
+    }
+
+    let mut all_mels = Vec::new();
+    let mut owners: Vec<(usize, usize, String)> = Vec::new();
+    let mut out: Vec<Option<Result<Vec<SensoryFrame>, WorkspaceError>>> =
+        (0..specs.len()).map(|_| None).collect();
+
+    for (idx, item) in prepped.into_iter().enumerate() {
+        match item {
+            Ok(PreppedAudio::Neural { mels, summaries }) => {
+                if let Some(slot) = out.get_mut(idx) {
+                    *slot = Some(Ok(Vec::with_capacity(mels.len())));
+                }
+                for (w_idx, (mel, summary)) in mels.into_iter().zip(summaries).enumerate() {
+                    all_mels.push(mel);
+                    owners.push((idx, w_idx, summary));
+                }
+            }
+            Ok(PreppedAudio::Handcrafted(frames)) => {
+                if let Some(slot) = out.get_mut(idx) {
+                    *slot = Some(Ok(frames));
+                }
+            }
+            Err(e) => {
+                if let Some(slot) = out.get_mut(idx) {
+                    *slot = Some(Err(e));
+                }
+            }
+        }
+    }
+
+    if !all_mels.is_empty() {
+        match encoders.encode_mels_batch(&all_mels) {
+            Ok(Some(embs)) => {
+                for ((idx, w_idx, summary), emb) in owners.into_iter().zip(embs) {
+                    let text = if w_idx == 0 {
+                        specs.get(idx).and_then(|(_, lbl, lang, _)| {
+                            lbl.as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| (lang.clone(), s.to_string()))
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(Some(Ok(frames))) = out.get_mut(idx) {
+                        frames.push(SensoryFrame {
+                            modality: ModalityId::audio(),
+                            embedding: l2_normalize(&emb),
+                            raw_features: None,
+                            text,
+                            salience: 1.0,
+                            source_summary: Some(summary),
+                        });
+                    }
+                }
+            }
+            Ok(None) => {
+                for (idx, _, _) in owners {
+                    if let Some(slot) = out.get_mut(idx) {
+                        *slot = Some(Err(WorkspaceError::InvalidConfig(
+                            "audio encoder unavailable during batch".to_string(),
+                        )));
+                    }
+                }
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                for (idx, _, _) in owners {
+                    if let Some(slot) = out.get_mut(idx) {
+                        *slot = Some(Err(WorkspaceError::TensorRead(msg.clone())));
+                    }
+                }
+            }
+        }
+    }
+
+    out.into_iter()
+        .map(|opt| {
+            opt.unwrap_or_else(|| {
+                Err(WorkspaceError::InvalidConfig(
+                    "missing audio slot in parallel batch".to_string(),
+                ))
+            })
+        })
+        .collect()
+}
+
+/// Aggregated offline sharded reading summary produced by [`shadow_read_text_shards`]
+/// and merged safely into the live engine during sleep via [`merge_shadow_summary_in_sleep`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ShadowShardSummary {
+    pub documents_read: usize,
+    pub candidate_coactivations: Vec<(ConceptId, ConceptId, f32)>,
+    pub candidate_relations: Vec<(ConceptId, SemanticRelationKind, ConceptId, f32)>,
+}
+
+fn resolve_grounded_shadow_concept(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    token: &str,
+) -> Option<ConceptId> {
+    if token.chars().count() < 3 {
+        return None;
+    }
+    let candidates = memory.resolve_lexeme(lang, token);
+    for (cid, weight) in candidates {
+        if weight < 0.45 || memory.is_quarantined(cid) {
+            continue;
+        }
+        if let Some(node) = memory.concept(cid) {
+            if !node.provisional && !node.nameless {
+                return Some(memory.canonical_id(cid));
+            }
+        }
+    }
+    None
+}
+
+/// Level 3 parallel offline "Shadow Reader": borrows `&AssociativeMemory` read-only across up to
+/// `max_workers.clamp(1, 4)` scoped threads (zero memory cloning) to extract corroborated
+/// co-activations and simple grounded `Hypernym` relations across bulk text shards.
+pub fn shadow_read_text_shards(
+    memory: &AssociativeMemory,
+    docs: &[(LanguageTag, String)],
+    max_workers: usize,
+) -> ShadowShardSummary {
+    if docs.is_empty() {
+        return ShadowShardSummary::default();
+    }
+    let workers = max_workers.clamp(1, 4).min(docs.len());
+    let chunk_size = docs.len().div_ceil(workers);
+
+    type PairMap = HashMap<(ConceptId, ConceptId), u32>;
+    type RelMap = HashMap<(ConceptId, SemanticRelationKind, ConceptId), u32>;
+
+    let shard_results: Vec<(PairMap, RelMap)> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for chunk in docs.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let mut pairs: HashMap<(ConceptId, ConceptId), u32> = HashMap::new();
+                let mut rels: HashMap<(ConceptId, SemanticRelationKind, ConceptId), u32> =
+                    HashMap::new();
+                for (lang, raw_text) in chunk {
+                    let norm = normalize_discourse_text(raw_text, lang);
+                    for clause in segment_clauses(&norm.normalized) {
+                        let toks = tokenize_words(&clause);
+                        if toks.len() < 2 {
+                            continue;
+                        }
+                        let mut clause_cids: Vec<ConceptId> = Vec::new();
+                        for tok in &toks {
+                            if let Some(cid) = resolve_grounded_shadow_concept(memory, lang, tok) {
+                                if !clause_cids.contains(&cid) {
+                                    clause_cids.push(cid);
+                                }
+                            }
+                        }
+                        for i in 0..clause_cids.len() {
+                            for j in (i + 1)..clause_cids.len().min(i + 6) {
+                                let a = clause_cids[i];
+                                let b = clause_cids[j];
+                                let key = if a.0 <= b.0 { (a, b) } else { (b, a) };
+                                *pairs.entry(key).or_insert(0) += 1;
+                            }
+                        }
+                        // Simple grounded copular IsA extraction ("X is a Y" / "X é um(a) Y").
+                        for pos in 1..toks.len().saturating_sub(2) {
+                            let is_cop = (lang.as_str() == "en"
+                                && toks[pos] == "is"
+                                && matches!(toks[pos + 1].as_str(), "a" | "an"))
+                                || (lang.as_str() == "pt"
+                                    && toks[pos] == "é"
+                                    && matches!(toks[pos + 1].as_str(), "um" | "uma"));
+                            if is_cop {
+                                if let (Some(subj), Some(obj)) = (
+                                    resolve_grounded_shadow_concept(memory, lang, &toks[pos - 1]),
+                                    resolve_grounded_shadow_concept(memory, lang, &toks[pos + 2]),
+                                ) {
+                                    if subj != obj {
+                                        *rels
+                                            .entry((subj, SemanticRelationKind::Hypernym, obj))
+                                            .or_insert(0) += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                (pairs, rels)
+            }));
+        }
+        let mut out = Vec::with_capacity(handles.len());
+        for h in handles {
+            if let Ok(res) = h.join() {
+                out.push(res);
+            }
+        }
+        out
+    });
+
+    let mut total_pairs: HashMap<(ConceptId, ConceptId), u32> = HashMap::new();
+    let mut total_rels: HashMap<(ConceptId, SemanticRelationKind, ConceptId), u32> = HashMap::new();
+    for (p_map, r_map) in shard_results {
+        for (k, v) in p_map {
+            *total_pairs.entry(k).or_insert(0) += v;
+        }
+        for (k, v) in r_map {
+            *total_rels.entry(k).or_insert(0) += v;
+        }
+    }
+
+    let mut candidate_coactivations: Vec<(ConceptId, ConceptId, f32)> = total_pairs
+        .into_iter()
+        .filter(|&(_, count)| count >= 2)
+        .map(|((a, b), count)| {
+            let weight = (0.08 + 0.02 * (count.saturating_sub(2).min(6) as f32)).min(0.20);
+            (a, b, weight)
+        })
+        .collect();
+    candidate_coactivations.sort_by_key(|&(a, b, _)| (a.0, b.0));
+
+    let mut candidate_relations: Vec<(ConceptId, SemanticRelationKind, ConceptId, f32)> = total_rels
+        .into_iter()
+        .filter(|&(_, count)| count >= 2)
+        .map(|((s, r, o), count)| {
+            let alpha = (0.06 + 0.02 * (count.saturating_sub(2).min(5) as f32)).min(0.16);
+            (s, r, o, alpha)
+        })
+        .collect();
+    candidate_relations.sort_by_key(|&(s, _, o, _)| (s.0, o.0));
+
+    ShadowShardSummary {
+        documents_read: docs.len(),
+        candidate_coactivations,
+        candidate_relations,
+    }
+}
+
+/// Safely integrates a [`ShadowShardSummary`] into `engine` and executes a
+/// `SleepRetentionGate`-guarded sleep consolidation cycle.
+pub fn merge_shadow_summary_in_sleep(
+    engine: &mut CognitiveEngine,
+    summary: &ShadowShardSummary,
+) -> Result<EpochTelemetry, WorkspaceError> {
+    let epoch = engine.epoch();
+    {
+        let mem = engine.memory_mut();
+        for &(a, b, weight) in &summary.candidate_coactivations {
+            let cur = mem.synapse_weight(a, b);
+            mem.add_synapse(a, b, (cur + weight * 0.5).min(0.20));
+        }
+        for &(subj, rel, obj, alpha) in &summary.candidate_relations {
+            mem.learn_relation_with_source(
+                subj,
+                rel,
+                obj,
+                alpha.clamp(0.04, 0.20),
+                epoch,
+                RelationSource::Corpus,
+            );
+        }
+    }
+
+    let before_sleeps = engine.sleep_cycles();
+    let mut last_thought = engine.step(SensoryInput::Idle)?;
+    for _ in 0..32 {
+        if engine.sleep_cycles() > before_sleeps {
+            break;
+        }
+        last_thought = engine.step(SensoryInput::Idle)?;
+    }
+    Ok(last_thought)
 }
 
 #[cfg(test)]
@@ -2012,5 +2732,175 @@ mod tests {
 
         assert!(saw_inner_voice, "expected async daemon inner-voice worker to inject a guarded inner_voice tick");
         assert_eq!(summary.retention_rollbacks, 0);
+    }
+
+    #[test]
+    fn parallel_block_media_encoding_matches_serial_and_ingests_audio_folder() {
+        let root = std::env::temp_dir().join(format!(
+            "noema_parallel_media_audio_folder_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let session_dir = root.join("session");
+        let ckpt_dir = root.join("ckpts");
+        let media_dir = root.join("media");
+        let audio_dir = root.join("audio_folder");
+        let sock_path = root.join("noema.sock");
+        fs::create_dir_all(&session_dir).expect("mkdir session");
+        fs::create_dir_all(&ckpt_dir).expect("mkdir ckpts");
+        fs::create_dir_all(&media_dir).expect("mkdir media");
+        fs::create_dir_all(&audio_dir).expect("mkdir audio");
+
+        let device = Device::flex();
+        device.seed(123);
+        let dim = 32usize;
+        let vis_enc = NeuralVisionEncoder::new(dim, &device);
+        let aud_enc = NeuralAudioEncoder::new(dim, &device);
+        vis_enc
+            .save_checkpoint(&ckpt_dir.join(format!("vision_encoder_{dim}d.bpk")))
+            .expect("save vis");
+        aud_enc
+            .save_checkpoint(&ckpt_dir.join(format!("audio_encoder_{dim}d.bpk")))
+            .expect("save aud");
+        let encoders = NeuralPerceptualEncoders::load_from_checkpoint_dir(&ckpt_dir, dim, &device);
+
+        // Create 2 distinct PNG images and verify parallel batch matches serial encoding.
+        let mut img_paths = Vec::new();
+        for idx in 0..2u8 {
+            let mut rgb = vec![0u8; 64 * 64 * 3];
+            for y in 0..64 {
+                for x in 0..64 {
+                    let off = (y * 64 + x) * 3;
+                    rgb[off] = ((x as u8).wrapping_mul(3 + idx)).wrapping_add(idx * 40);
+                    rgb[off + 1] = ((y as u8).wrapping_mul(2 + idx)).wrapping_add(20);
+                    rgb[off + 2] = 100 + idx * 50;
+                }
+            }
+            let p = media_dir.join(format!("img_{idx}.png"));
+            RgbImageFrame::new(64, 64, rgb)
+                .expect("rgb")
+                .save_png(&p)
+                .expect("save png");
+            img_paths.push(p);
+        }
+        let vis_specs: Vec<(PathBuf, Option<String>, LanguageTag, bool)> = img_paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.clone(), Some(format!("scene {i}")), LanguageTag::en(), false))
+            .collect();
+        let par_vis = encode_image_block_parallel(&vis_specs, dim, &encoders, 2);
+        assert_eq!(par_vis.len(), 2);
+        for (i, res) in par_vis.into_iter().enumerate() {
+            let f_par = res.expect("par vis");
+            let f_ser = encode_image_frame(
+                &img_paths[i],
+                Some(&format!("scene {i}")),
+                &LanguageTag::en(),
+                dim,
+                &encoders,
+            )
+            .expect("ser vis");
+            let max_diff = f_par
+                .embedding
+                .iter()
+                .zip(f_ser.embedding.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "parallel batched vision encoding diverged from serial by {max_diff}"
+            );
+        }
+
+        // Create a long 8-second WAV + sibling .txt label in audio_dir and ingest via AudioFolder.
+        let sr = 8_000u32;
+        let samples: Vec<f32> = (0..(sr as usize * 8))
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                let freq = if t < 4.0 { 440.0 } else { 880.0 };
+                (TAU * freq * t).sin() * 0.6
+            })
+            .collect();
+        let long_wav = audio_dir.join("ocean_waves.wav");
+        write_wav_pcm16(&long_wav, &samples, sr).expect("write long wav");
+        fs::write(audio_dir.join("ocean_waves.txt"), "ocean surf\n").expect("write txt");
+
+        let ws_cfg = WorkspaceConfig {
+            num_slots: 8,
+            dim,
+            memory_decay: 0.05,
+        };
+        let mem = seed_english_lexicon(dim);
+        let eng = CognitiveEngine::new(WorkspaceModel::new(&ws_cfg, &device), mem, ws_cfg, device);
+        let mut cfg = DaemonConfig::for_paths(session_dir, sock_path);
+        cfg.checkpoint_dir = Some(ckpt_dir);
+        cfg.tick_hz = 40.0;
+        cfg.study_block_items = 4;
+        cfg.sleep_every_study_items = 1;
+        cfg.sleep_ticks = 4;
+        cfg.exit_when_queue_empty = true;
+        cfg.use_host_fast_path = true;
+        cfg.prefetch_workers = 2;
+
+        let jobs = vec![StudyJobSpec {
+            job_id: "audio_folder:test".to_string(),
+            kind: StudyJobKind::CurriculumStream {
+                source: CurriculumSourceKind::AudioFolder {
+                    wav_dir: audio_dir,
+                    lang: LanguageTag::en(),
+                },
+            },
+            max_items: None,
+        }];
+        let daemon = NoemaDaemon::start(eng, cfg, jobs).expect("start daemon");
+        let summary = daemon.wait_until_stopped().expect("daemon done");
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(summary.items_studied_total, 1);
+        assert_eq!(summary.completed_jobs, 1);
+        assert_eq!(summary.retention_rollbacks, 0);
+        assert_eq!(summary.modality_counts.get("audio").copied().unwrap_or(0), 1);
+    }
+
+    #[test]
+    fn shadow_reader_parallel_shards_merge_safely_with_zero_rollbacks() {
+        let device = Device::flex();
+        device.seed(456);
+        let dim = 32usize;
+        let ws_cfg = WorkspaceConfig {
+            num_slots: 8,
+            dim,
+            memory_decay: 0.05,
+        };
+        let mem = seed_english_lexicon(dim);
+        let mut eng = CognitiveEngine::new(WorkspaceModel::new(&ws_cfg, &device), mem, ws_cfg, device)
+            .with_sleep_config(SleepConfig {
+                idle_trigger_streak: 2,
+                sleep_interval_ticks: 2,
+                ..Default::default()
+            });
+
+        let en = LanguageTag::en();
+        let docs = vec![
+            (en.clone(), "The forest is a place with river and water.".to_string()),
+            (en.clone(), "A forest is a place near river and water.".to_string()),
+            (en.clone(), "The traveler walked toward forest and river.".to_string()),
+            (en.clone(), "Traveler near forest sees calm water.".to_string()),
+        ];
+
+        let summary = shadow_read_text_shards(eng.memory(), &docs, 4);
+        assert_eq!(summary.documents_read, 4);
+        assert!(
+            !summary.candidate_coactivations.is_empty(),
+            "expected corroborated co-activations across parallel shards"
+        );
+
+        let before_sleeps = eng.sleep_cycles();
+        let _thought = merge_shadow_summary_in_sleep(&mut eng, &summary).expect("merge shadow");
+        assert!(
+            eng.sleep_cycles() > before_sleeps,
+            "expected sleep consolidation cycle to complete after shadow merge"
+        );
+        assert_eq!(eng.retention_rollbacks(), 0);
     }
 }

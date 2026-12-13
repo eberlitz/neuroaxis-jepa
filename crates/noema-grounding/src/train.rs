@@ -147,9 +147,9 @@ pub fn train_grounding(
             concept_order.swap(i, j);
         }
 
-        let mut loss_sum = 0.0f32;
-        let mut vis_sum = 0.0f32;
-        let mut def_sum = 0.0f32;
+        let mut loss_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut vis_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut def_acc = Tensor::<1>::zeros([1], &train_device);
         let mut step_count = 0usize;
 
         for (step_idx, batch_indices) in order.chunks(config.batch_size).enumerate() {
@@ -267,26 +267,24 @@ pub fn train_grounding(
 
             let total_loss = loss_vis.clone() + loss_def.clone() * config.def_loss_weight;
 
-            let tot_val = total_loss
-                .clone()
-                .try_into_scalar::<f32>()
-                .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
-            let vis_val = loss_vis
-                .try_into_scalar::<f32>()
-                .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
-            let def_val = loss_def
-                .try_into_scalar::<f32>()
-                .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
-
-            loss_sum += tot_val;
-            vis_sum += vis_val;
-            def_sum += def_val;
+            loss_acc = loss_acc + total_loss.clone().detach();
+            vis_acc = vis_acc + loss_vis.detach();
+            def_acc = def_acc + loss_def.detach();
             step_count += 1;
 
             let grads = total_loss.backward();
             let grad_params = GradientsParams::from_grads(grads, &model);
             model = optimizer.step(lr, model, grad_params);
         }
+
+        let packed = Tensor::cat(vec![loss_acc, vis_acc, def_acc], 0)
+            .try_into_data()
+            .map_err(|e| GroundingError::TensorRead(e.to_string()))?
+            .try_to_vec::<f32>()
+            .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
+        let loss_sum = packed.first().copied().unwrap_or(0.0);
+        let vis_sum = packed.get(1).copied().unwrap_or(0.0);
+        let def_sum = packed.get(2).copied().unwrap_or(0.0);
 
         let denom = step_count.max(1) as f32;
         let report = GroundingEpochReport {

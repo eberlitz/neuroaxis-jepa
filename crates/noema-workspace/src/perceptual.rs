@@ -1174,6 +1174,108 @@ impl AudioSpectrogramPipeline {
         let meta = format!("{sample_rate}Hz, n={}", samples.len());
         self.encode_waveform_with_tag(samples, sample_rate, dim, "Wave", meta)
     }
+
+    /// Encodes an arbitrarily long WAV clip into ordered sliding-window [`SensoryFrame`]s.
+    /// Clips shorter than `window_secs` yield a single frame; longer recordings are split by
+    /// `hop_secs` and batched in a single GPU forward pass when `AudioEncoder512` is active.
+    pub fn encode_wav_windows(
+        &self,
+        path: &Path,
+        window_secs: f32,
+        hop_secs: f32,
+        dim: usize,
+    ) -> Result<Vec<SensoryFrame>, WorkspaceError> {
+        let (samples, sample_rate) = read_wav_mono(path)?;
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("clip.wav");
+        let ranges = compute_audio_window_ranges(samples.len(), sample_rate, window_secs, hop_secs);
+        let total = ranges.len().max(1);
+        let sr_f = sample_rate.max(1) as f32;
+        let modality = ModalityId::audio();
+
+        if let Some(enc) = self
+            .neural
+            .as_ref()
+            .filter(|e| e.has_audio() && e.dim() == dim)
+        {
+            let mels: Vec<Vec<f32>> = ranges
+                .iter()
+                .map(|&(s, e)| {
+                    crate::neural_encoders::waveform_to_log_mel_40x64(&samples[s..e], sample_rate)
+                })
+                .collect();
+            if let Some(embs) = enc.encode_mels_batch(&mels)? {
+                let mut frames = Vec::with_capacity(embs.len());
+                for (idx, (emb, &(s, e))) in embs.into_iter().zip(ranges.iter()).enumerate() {
+                    let t0 = s as f32 / sr_f;
+                    let t1 = e as f32 / sr_f;
+                    frames.push(SensoryFrame {
+                        modality: modality.clone(),
+                        embedding: l2_normalize(&emb),
+                        raw_features: None,
+                        text: None,
+                        salience: 1.0,
+                        source_summary: Some(format!(
+                            "AudioNeuralWavWin({}/{total}, {t0:.1}s-{t1:.1}s, {fname})",
+                            idx + 1
+                        )),
+                    });
+                }
+                return Ok(frames);
+            }
+        }
+
+        let mut frames = Vec::with_capacity(ranges.len());
+        for (idx, &(s, e)) in ranges.iter().enumerate() {
+            let t0 = s as f32 / sr_f;
+            let t1 = e as f32 / sr_f;
+            let raw_features = extract_audio_descriptor_from_waveform(&samples[s..e], sample_rate)?;
+            let embedding = project_perceptual_base(&modality, &raw_features, dim)?;
+            frames.push(SensoryFrame {
+                modality: modality.clone(),
+                embedding,
+                raw_features: Some(raw_features),
+                text: None,
+                salience: 1.0,
+                source_summary: Some(format!(
+                    "AudioWavWin({}/{total}, {t0:.1}s-{t1:.1}s, {fname})",
+                    idx + 1
+                )),
+            });
+        }
+        Ok(frames)
+    }
+}
+
+/// Computes ordered `(start, end)` sample ranges for sliding-window audio chunking.
+pub(crate) fn compute_audio_window_ranges(
+    total_samples: usize,
+    sample_rate: u32,
+    window_secs: f32,
+    hop_secs: f32,
+) -> Vec<(usize, usize)> {
+    if total_samples == 0 {
+        return vec![(0, 0)];
+    }
+    let sr = sample_rate.max(1) as f32;
+    let win_samples = ((window_secs.max(0.25) * sr).round() as usize).max(256);
+    let hop_samples = ((hop_secs.max(0.10) * sr).round() as usize).max(128);
+    if total_samples <= win_samples {
+        return vec![(0, total_samples)];
+    }
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    while start + win_samples <= total_samples {
+        ranges.push((start, start + win_samples));
+        start = start.saturating_add(hop_samples);
+    }
+    let covered_end = ranges.last().map(|&(_, e)| e).unwrap_or(0);
+    if total_samples.saturating_sub(covered_end) >= (win_samples / 4).max(1) {
+        ranges.push((total_samples - win_samples, total_samples));
+    }
+    ranges
 }
 
 impl InputPipeline for AudioSpectrogramPipeline {
@@ -2376,6 +2478,54 @@ mod tests {
         assert_eq!(
             fallback.raw_features.as_ref().map(Vec::len),
             Some(PERCEPTUAL_AUDIO_FEAT_DIM)
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn audio_sliding_window_chunks_long_wav_into_ordered_frames() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "noema_audio_sliding_window_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("mkdir tmp");
+
+        let sr = 8_000u32;
+        let total_secs = 10usize;
+        let n = (sr as usize) * total_secs;
+        let mut samples = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f32 / sr as f32;
+            let freq = if t < 5.0 { 440.0 } else { 1320.0 };
+            samples.push((TAU * freq * t).sin() * 0.65);
+        }
+        let wav_path = tmp_dir.join("long_transition.wav");
+        write_wav_pcm16(&wav_path, &samples, sr).expect("write long wav");
+
+        let pipe = AudioSpectrogramPipeline::new();
+        let frames = pipe
+            .encode_wav_windows(&wav_path, 3.0, 2.0, 32)
+            .expect("encode sliding windows");
+        assert!(
+            frames.len() >= 4,
+            "expected >= 4 sliding windows for 10s clip (win=3s, hop=2s), got {}",
+            frames.len()
+        );
+        for f in &frames {
+            assert_eq!(f.embedding.len(), 32);
+            assert!(f.embedding.iter().all(|v| v.is_finite()));
+            let norm = l2_norm(&f.embedding);
+            assert!((norm - 1.0).abs() < 1e-3, "expected unit norm, got {norm}");
+        }
+        let cos_early_late = cosine_similarity(
+            &frames.first().expect("first").embedding,
+            &frames.last().expect("last").embedding,
+        );
+        assert!(
+            cos_early_late < 0.99,
+            "distinct 440Hz vs 1320Hz windows must produce distinct embeddings (cos={cos_early_late:.4})"
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);

@@ -608,6 +608,41 @@ impl NeuralPerceptualEncoders {
         Ok(Some(out.chunks(d).map(|c| c.to_vec()).collect()))
     }
 
+    /// Encodes a batch of precomputed `3 × VISION_INPUT_SIZE × VISION_INPUT_SIZE` CHW tensors
+    /// in one GPU forward pass when [`NeuralVisionEncoder`] is loaded.
+    pub fn encode_chw_batch(
+        &self,
+        chws: &[Vec<f32>],
+    ) -> Result<Option<Vec<Vec<f32>>>, WorkspaceError> {
+        let Some(ref vision) = self.vision else {
+            return Ok(None);
+        };
+        if chws.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let per_frame = 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        let mut flat = Vec::with_capacity(chws.len() * per_frame);
+        for (idx, chw) in chws.iter().enumerate() {
+            if chw.len() != per_frame {
+                return Err(WorkspaceError::InvalidConfig(format!(
+                    "encode_chw_batch item {idx} length {} != expected {per_frame}",
+                    chw.len()
+                )));
+            }
+            flat.extend_from_slice(chw);
+        }
+        let out = vision.forward_chw_valid(&flat, chws.len(), &self.device)?;
+        let d = self.dim.max(1);
+        if out.len() != chws.len() * d {
+            return Err(WorkspaceError::TensorRead(format!(
+                "expected {} floats from vision CHW batch, got {}",
+                chws.len() * d,
+                out.len()
+            )));
+        }
+        Ok(Some(out.chunks(d).map(|c| c.to_vec()).collect()))
+    }
+
     /// Encodes a mono waveform via [`NeuralAudioEncoder`] when loaded, or `Ok(None)`.
     pub fn encode_waveform(
         &self,
@@ -620,6 +655,41 @@ impl NeuralPerceptualEncoders {
         let mel = waveform_to_log_mel_40x64(samples, sample_rate);
         let out = audio.forward_mel_valid(&mel, 1, &self.device)?;
         Ok(Some(out))
+    }
+
+    /// Encodes a batch of precomputed `40 × 64` log-Mel spectrograms in one GPU forward pass
+    /// when [`NeuralAudioEncoder`] is loaded.
+    pub fn encode_mels_batch(
+        &self,
+        mels: &[Vec<f32>],
+    ) -> Result<Option<Vec<Vec<f32>>>, WorkspaceError> {
+        let Some(ref audio) = self.audio else {
+            return Ok(None);
+        };
+        if mels.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let per_clip = AUDIO_MEL_BANDS * AUDIO_TIME_FRAMES;
+        let mut flat = Vec::with_capacity(mels.len() * per_clip);
+        for (idx, mel) in mels.iter().enumerate() {
+            if mel.len() != per_clip {
+                return Err(WorkspaceError::InvalidConfig(format!(
+                    "encode_mels_batch item {idx} length {} != expected {per_clip}",
+                    mel.len()
+                )));
+            }
+            flat.extend_from_slice(mel);
+        }
+        let out = audio.forward_mel_valid(&flat, mels.len(), &self.device)?;
+        let d = self.dim.max(1);
+        if out.len() != mels.len() * d {
+            return Err(WorkspaceError::TensorRead(format!(
+                "expected {} floats from audio Mel batch, got {}",
+                mels.len() * d,
+                out.len()
+            )));
+        }
+        Ok(Some(out.chunks(d).map(|c| c.to_vec()).collect()))
     }
 }
 
@@ -1187,10 +1257,10 @@ pub fn train_vision_encoder(
             order.swap(i, j);
         }
 
-        let mut loss_sum = 0.0f32;
-        let mut con_sum = 0.0f32;
-        let mut pred_sum = 0.0f32;
-        let mut sig_sum = 0.0f32;
+        let mut loss_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut con_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut pred_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut sig_acc = Tensor::<1>::zeros([1], &train_device);
         let mut steps = 0usize;
 
         for batch in order.chunks(cfg.batch_size.max(2)) {
@@ -1237,10 +1307,10 @@ pub fn train_vision_encoder(
                 + loss_pred.clone() * cfg.lambda_pred_align
                 + loss_sig.clone() * cfg.lambda_corr_sigreg;
 
-            loss_sum += total.clone().try_into_scalar::<f32>().map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-            con_sum += loss_con.try_into_scalar::<f32>().map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-            pred_sum += loss_pred.try_into_scalar::<f32>().map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-            sig_sum += loss_sig.try_into_scalar::<f32>().map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+            loss_acc = loss_acc + total.clone().detach();
+            con_acc = con_acc + loss_con.detach();
+            pred_acc = pred_acc + loss_pred.detach();
+            sig_acc = sig_acc + loss_sig.detach();
             steps += 1;
             step_counter += 1;
 
@@ -1248,6 +1318,16 @@ pub fn train_vision_encoder(
             let gp = GradientsParams::from_grads(grads, &model);
             model = opt.step(lr, model, gp);
         }
+
+        let packed = Tensor::cat(vec![loss_acc, con_acc, pred_acc, sig_acc], 0)
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        let loss_sum = packed.first().copied().unwrap_or(0.0);
+        let con_sum = packed.get(1).copied().unwrap_or(0.0);
+        let pred_sum = packed.get(2).copied().unwrap_or(0.0);
+        let sig_sum = packed.get(3).copied().unwrap_or(0.0);
 
         let eval = evaluate_vision_only(&model, val_samples, device)?;
         let denom = steps.max(1) as f32;
@@ -1413,10 +1493,10 @@ pub fn train_audio_encoder(
             order.swap(i, j);
         }
 
-        let mut loss_sum = 0.0f32;
-        let mut con_sum = 0.0f32;
-        let mut pred_sum = 0.0f32;
-        let mut sig_sum = 0.0f32;
+        let mut loss_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut con_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut pred_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut sig_acc = Tensor::<1>::zeros([1], &train_device);
         let mut steps = 0usize;
 
         for batch in order.chunks(cfg.batch_size.max(2)) {
@@ -1459,10 +1539,10 @@ pub fn train_audio_encoder(
                 + loss_pred.clone() * cfg.lambda_pred_align
                 + loss_sig.clone() * cfg.lambda_corr_sigreg;
 
-            loss_sum += total.clone().try_into_scalar::<f32>().map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-            con_sum += loss_con.try_into_scalar::<f32>().map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-            pred_sum += loss_pred.try_into_scalar::<f32>().map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-            sig_sum += loss_sig.try_into_scalar::<f32>().map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+            loss_acc = loss_acc + total.clone().detach();
+            con_acc = con_acc + loss_con.detach();
+            pred_acc = pred_acc + loss_pred.detach();
+            sig_acc = sig_acc + loss_sig.detach();
             steps += 1;
             step_counter += 1;
 
@@ -1470,6 +1550,16 @@ pub fn train_audio_encoder(
             let gp = GradientsParams::from_grads(grads, &model);
             model = opt.step(lr, model, gp);
         }
+
+        let packed = Tensor::cat(vec![loss_acc, con_acc, pred_acc, sig_acc], 0)
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        let loss_sum = packed.first().copied().unwrap_or(0.0);
+        let con_sum = packed.get(1).copied().unwrap_or(0.0);
+        let pred_sum = packed.get(2).copied().unwrap_or(0.0);
+        let sig_sum = packed.get(3).copied().unwrap_or(0.0);
 
         let (top1, _top5, mean_cos) = evaluate_audio_embs_only(&model, val_clips, class_text_embs, device)?;
         let denom = steps.max(1) as f32;
@@ -1801,11 +1891,11 @@ pub fn coalign_multimodal_encoders(
         shuffle_indices(&mut esc_order, &mut rng);
         shuffle_indices(&mut anc_order, &mut rng);
 
-        let mut total_sum = 0.0f32;
-        let mut vis_con_sum = 0.0f32;
-        let mut aud_con_sum = 0.0f32;
-        let mut anc_sum = 0.0f32;
-        let mut sig_sum = 0.0f32;
+        let mut total_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut vis_con_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut aud_con_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut anc_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut sig_acc = Tensor::<1>::zeros([1], &train_device);
         let mut steps = 0usize;
 
         for (step_idx, coco_chunk) in coco_order.chunks(batch_sz).enumerate() {
@@ -1922,22 +2012,11 @@ pub fn coalign_multimodal_encoders(
                 + loss_sig.clone() * cfg.lambda_corr_sigreg
                 + loss_anchor.clone() * cfg.lambda_anchor;
 
-            total_sum += total_loss
-                .clone()
-                .try_into_scalar::<f32>()
-                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-            vis_con_sum += loss_vis_con
-                .try_into_scalar::<f32>()
-                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-            aud_con_sum += loss_aud_con
-                .try_into_scalar::<f32>()
-                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-            anc_sum += loss_anchor
-                .try_into_scalar::<f32>()
-                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-            sig_sum += loss_sig
-                .try_into_scalar::<f32>()
-                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+            total_acc = total_acc + total_loss.clone().detach();
+            vis_con_acc = vis_con_acc + loss_vis_con.detach();
+            aud_con_acc = aud_con_acc + loss_aud_con.detach();
+            anc_acc = anc_acc + loss_anchor.detach();
+            sig_acc = sig_acc + loss_sig.detach();
             steps += 1;
             step_counter += 1;
 
@@ -1949,6 +2028,20 @@ pub fn coalign_multimodal_encoders(
             aud_m = opt_aud.step(cur_enc_lr, aud_m, gp_aud);
             def_m = opt_def.step(cur_text_lr, def_m, gp_def);
         }
+
+        let packed = Tensor::cat(
+            vec![total_acc, vis_con_acc, aud_con_acc, anc_acc, sig_acc],
+            0,
+        )
+        .try_into_data()
+        .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+        .try_to_vec::<f32>()
+        .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        let total_sum = packed.first().copied().unwrap_or(0.0);
+        let vis_con_sum = packed.get(1).copied().unwrap_or(0.0);
+        let aud_con_sum = packed.get(2).copied().unwrap_or(0.0);
+        let anc_sum = packed.get(3).copied().unwrap_or(0.0);
+        let sig_sum = packed.get(4).copied().unwrap_or(0.0);
 
         let def_valid = def_m.clone().valid().to_device(&infer_device);
         let anchor_cos =

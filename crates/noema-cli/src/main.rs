@@ -6320,6 +6320,8 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
     let exit_when_queue_empty = args.iter().any(|a| a == "--exit-when-idle");
     let talker_endpoint = parse_talker_endpoint_flags(args)?;
     let enable_inner_voice = args.iter().any(|a| a == "--inner-voice");
+    let use_host_fast_path = !args.iter().any(|a| a == "--no-host-fast-path");
+    let prefetch_workers = parse_usize_flag(args, "--prefetch-workers", 4)?.clamp(1, 4);
 
     let mut initial_jobs = Vec::new();
     let mut curriculum_sources = Vec::new();
@@ -6372,6 +6374,21 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
             max_items: None,
         });
     }
+    for spec in parse_multi_string_flag(args, "--study-audio-dir")? {
+        let (wav_dir, lang) = split_study_file_spec(&spec);
+        let id = format!(
+            "audio_dir:{}:{:08x}",
+            lang.as_str(),
+            stable_hash(wav_dir.to_string_lossy().as_bytes()) as u32
+        );
+        initial_jobs.push(StudyJobSpec {
+            job_id: id,
+            kind: StudyJobKind::CurriculumStream {
+                source: noema_ingest::CurriculumSourceKind::AudioFolder { wav_dir, lang },
+            },
+            max_items: max_per_source,
+        });
+    }
 
     let (device, adapter_desc) = init_strix_halo_gpu()?;
     print_hardware_report(&adapter_desc);
@@ -6392,13 +6409,17 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
     cfg.modality_dropout_prob = modality_dropout;
     cfg.talker_endpoint = talker_endpoint.clone();
     cfg.enable_inner_voice = enable_inner_voice;
+    cfg.use_host_fast_path = use_host_fast_path;
+    cfg.prefetch_workers = prefetch_workers;
 
     println!(
-        "Starting `noema daemon` (resumed={resumed}, concepts={}, dim={dim}, tick_hz={:.1}, neural_encoders=[vision:{has_vis_enc}, audio:{has_aud_enc}], interleave={}, dropout={:.2}, inner_voice={}, talker={})",
+        "Starting `noema daemon` (resumed={resumed}, concepts={}, dim={dim}, tick_hz={:.1}, neural_encoders=[vision:{has_vis_enc}, audio:{has_aud_enc}], interleave={}, dropout={:.2}, host_fast_path={}, prefetch_workers={}, inner_voice={}, talker={})",
         engine.memory().concept_count(),
         cfg.tick_hz,
         cfg.interleave_jobs,
         cfg.modality_dropout_prob,
+        cfg.use_host_fast_path,
+        cfg.prefetch_workers,
         cfg.enable_inner_voice,
         cfg.talker_endpoint
             .as_ref()

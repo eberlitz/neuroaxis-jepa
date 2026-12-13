@@ -31,6 +31,10 @@ pub enum CurriculumSourceKind {
         meta_csv: PathBuf,
         lang: LanguageTag,
     },
+    AudioFolder {
+        wav_dir: PathBuf,
+        lang: LanguageTag,
+    },
 }
 
 /// Top-level curriculum source descriptor produced by [`discover_curriculum_sources`].
@@ -771,6 +775,130 @@ impl Esc50CurriculumIndex {
                 label: e.label.clone(),
                 category: e.category.clone(),
                 fold: e.fold,
+                lang: lang.clone(),
+            })
+            .collect();
+        CurriculumChunk {
+            items,
+            next_byte_offset: 0,
+            next_record_index: end as u64,
+            exhausted: end >= self.entries.len(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct IndexedAudioFolderItem {
+    wav_path: PathBuf,
+    label: String,
+    category: String,
+}
+
+fn collect_wav_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), IngestError> {
+    if path.is_file() {
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+        {
+            out.push(path.to_path_buf());
+        }
+        return Ok(());
+    }
+    if !path.is_dir() {
+        return Err(IngestError::Parse {
+            context: path.display().to_string(),
+            message: "audio folder path is neither file nor directory".to_string(),
+        });
+    }
+    let entries = fs::read_dir(path).map_err(|source| IngestError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut children = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| IngestError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        children.push(entry.path());
+    }
+    children.sort();
+    for child in children {
+        let name = child.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if child.is_dir() {
+            if matches!(name, "target" | ".git" | "node_modules") || name.starts_with('.') {
+                continue;
+            }
+            collect_wav_files(&child, out)?;
+        } else {
+            collect_wav_files(&child, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Deterministic index over a folder of `.wav` files (with optional sibling `.txt` transcripts
+/// or filename-stem labels) for resumable audio curriculum streaming.
+#[derive(Debug, Clone)]
+pub struct AudioFolderCurriculumIndex {
+    entries: Vec<IndexedAudioFolderItem>,
+}
+
+impl AudioFolderCurriculumIndex {
+    pub fn load(wav_dir: &Path) -> Result<Self, IngestError> {
+        let mut files = Vec::new();
+        collect_wav_files(wav_dir, &mut files)?;
+        files.sort();
+        let mut entries = Vec::with_capacity(files.len());
+        for wav_path in files {
+            let stem = wav_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("audio")
+                .to_string();
+            let txt_path = wav_path.with_extension("txt");
+            let label = fs::read_to_string(&txt_path)
+                .ok()
+                .and_then(|raw| {
+                    raw.lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .map(ToString::to_string)
+                })
+                .unwrap_or_else(|| stem.replace(['_', '-'], " ").trim().to_string());
+            entries.push(IndexedAudioFolderItem {
+                wav_path,
+                label,
+                category: stem,
+            });
+        }
+        Ok(Self { entries })
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn slice(
+        &self,
+        start_record_index: u64,
+        max_items: usize,
+        lang: &LanguageTag,
+    ) -> CurriculumChunk {
+        let start = (start_record_index as usize).min(self.entries.len());
+        let end = start.saturating_add(max_items).min(self.entries.len());
+        let items = self.entries[start..end]
+            .iter()
+            .map(|e| CurriculumItem::LabeledAudio {
+                wav_path: e.wav_path.clone(),
+                label: e.label.clone(),
+                category: e.category.clone(),
+                fold: 0,
                 lang: lang.clone(),
             })
             .collect();
