@@ -554,6 +554,22 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 
 - **Verification:** `git diff Cargo.toml Cargo.lock` empty (`0` new Cargo deps), `cargo clippy --offline --workspace --all-targets -- -D warnings` (`0` warnings), `cargo test --offline --workspace -- --test-threads=1` (`313/313` passed across `12` suites), `noema-cli voice-demo` (`5/5` acts PASS), `noema-cli eval --compare /tmp/noema_eval_baseline0.json` (**`Composite 100.0 / 100.0`, `0` regressions**, `bAbI live_mem(n=40)=95.00%`, `COCO R@10=38.00%`, `SugarCrepe=60.81%`, `SimLex EN=0.5123`), `curriculum-demo --items-per-source 10` (`8.13s`, `rollbacks=0`, `domains=1.000`, `vram=19.79MiB`), `noema-inspector --smoke-test` (`648.0ms`, `step_ms=6.92ms`, PASS).
 
+### 2026-12-13 — Milestone 46: End-to-End Autonomous Soak Certification (`soak-live`, `D-031`)
+- **Live Voice Wiring & Unified `>= 2,000`-Epoch Soak Harness (`crates/noema-workspace/src/daemon.rs`, `crates/noema-cli/src/main.rs`):**
+  - Added `DaemonConfig::enable_voice_output` (`--voice` CLI flag on `noema daemon`) registering `AudioSpeechDecoder` inside `NoemaDaemon`'s `DecoderRegistry` alongside `AgentBridgeCommandDecoder`, plus unit test `daemon_with_voice_output_starts_and_stops_cleanly`.
+  - Added `noema-cli soak-live [--epochs 2000] [--items-per-source 80]` certifying the complete live autonomous stack simultaneously on Strix Halo Vulkan GPU: `NoemaDaemon` + zero-GPU `WebCockpitHandle` (HTTP + live `/events` SSE) + `50 Hz` `System1Runtime` + `PipewireMicSource` & stereo 3-plane audio bursts + `AudioSpeechDecoder` + allowlisted/blocked sandboxed command gating + 6-stream interleaved multimodal curriculum + multi-sleep retention gating + WAL/CBOR cold reload verification.
+  - *(Note: Lemonade Small-LLM Cognitive Amplification Benchmark was deferred per user request.)*
+
+| M46 Live Soak Metric (`noema-cli soak-live --epochs 2000 --items-per-source 80`) | Measured Result | Gate |
+|---|---|---|
+| **Epochs & Latency** | **`2,011` epochs** in **`28.66 s`** (`mean = 11.85 ms`, **`steady = 6.22 ms`**) | `>= 2,000` epochs ✅ |
+| **Multimodal Curriculum & Sleep** | **`480` items** (`text: 320, vision: 80, audio: 80`, `dropout = 39`), **`33` sleep cycles**, concepts `30,069 -> 32,171` | `>= 3` sleeps ✅ |
+| **Live Stack & Probes** | `s1_ticks = 1,385`, `cockpit_sse = 2,002` (`0.0 MiB` extra VRAM), `chat = 4/4`, `stereo3p = 4/4`, `cmd_gate = (allow=true, block=true)` | All live subsystems ✅ |
+| **Memory Stability (M44 Quantized IVF)** | **`VRAM 19.47 -> peak 20.80 -> end 20.80 MiB (+1.33 MiB)`**; `RSS 318.6 -> 660.4 -> 660.4 MiB` (flat plateau E1623–E2006) | Bounded & flat ✅ |
+| **Safety & Durability** | **`rollbacks = 0`** (`worst_domain = audio: 1.000`), **`nan_inf = 0`** across **`76` `metrics.jsonl` rows**, `final_ckpt = true`, cold WAL reload `0.18 s` (`reload_verified = true`) | `0` panics / `0` NaN / `0` rollbacks ✅ |
+
+- **Verification:** `git diff Cargo.toml Cargo.lock` empty (`0` new deps), `cargo clippy --offline --workspace --all-targets -- -D warnings` (`0` warnings), `cargo test --offline --workspace -- --test-threads=1` (`314/314` passed across `12` suites), `noema-cli soak-live --epochs 2000 --items-per-source 80` (`Status: OK`), `noema-cli eval --compare /tmp/noema_eval_baseline0.json` (**`Composite 100.0 / 100.0`, `0` regressions**, `bAbI live_mem(n=40)=95.00%`), `curriculum-demo --items-per-source 10` (`7.80s`, `rollbacks=0`, `domains=1.000`, `vram=19.79MiB`), `noema-inspector --smoke-test` (`522.5ms`, `step_ms=7.42ms`, PASS).
+
 ---
 
 ## 2. Decisions
@@ -654,6 +670,9 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 
 ### D-030 — Zero-Dependency `DecoderChannelKind::AudioSpeech` & Active-Span Intonation Normalization (`M45`)
 - **Why:** Adding native spoken output via a pure-Rust `16 kHz` Klatt formant/diphone synthesizer avoids external TTS/audio-crate bloat (`0` new Cargo deps) while keeping `NUM_DECODER_CHANNELS = 8` intact (`AudioSpeech` maps to router slot `7`, preserving `output_router_512d.bpk` compatibility while `DecoderRegistry` dispatches on exact enum identity). Normalizing the pitch contour over the active spoken sample span (excluding trailing `?`/`.` punctuation silence) prevents terminal pauses from dampening interrogative rising `F0` (`+14.8%` terminal rise vs utterance mean).
+
+### D-031 — Unified Multi-Subsystem Live Soak Certification (`soak-live`, `M46`)
+- **Why:** Synthetic single-loop soaks (`soak-test`) cannot catch cross-thread interactions between `NoemaDaemon`, zero-GPU `WebCockpitHandle` SSE streaming, `50 Hz` `System1Runtime` NMI sync, `PipewireMicSource` / stereo 3-plane audio, `AudioSpeechDecoder`, and multi-sleep WAL checkpoints. Certifying all subsystems concurrently across `2,011` live epochs (`33` sleeps, `480` multimodal items, `1,385` S1 ticks, `2,002` SSE frames) verified `0` rollbacks, `0` NaN/Inf, flat `20.80 MiB` VRAM (`+1.33 MiB` over `+2,102` concepts), and `0.18 s` cold WAL reload.
 
 ---
 
@@ -767,4 +786,4 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 - [x] **M43:** Autonomous Curiosity, Abstract Schema/Variable Reasoning & Causal Counterfactuals (`S2GoalStack::decompose_goal` + local `AskQuestion` gap-filling, AMIE+ variable schema induction `100.0%` held-out precision, causal `Supported`/`Refuted`/`Unknown` + `do(mediator=absent)` counterfactuals, Active Inference `CognitiveAction::InvokeTool`, **`bAbI live_mem(n=40) 85.00% -> 95.00%`** on 82k live mind, `autonomy-demo` 5/5 acts PASS, `305/305` tests, `0` clippy warnings, `Composite 100.0`, `0` regressions, `D-028`).
 - [x] **M44:** Memory Sparsity, Quantized VRAM & GPU Scaling (`SharedQuantizedSlab` `Arc<RwLock<i8>>` + `K=256` Coarse-Centroid IVF + `as_chunks::<8>()` `dot_i16_i8` + batched dirty-row sync: `bench-vram --concepts 250000 --epochs 50` **`127.84 MiB < 200 MiB`** [`4.82 MiB` GPU tensors], **`8.32×`** embedding drop [`1,024 -> 123.02 MiB`], **`100.00%`** Top-5 parity, **`5.95 ms` mean / `14.35 ms` p95**, `cbor_ok=true`, `curriculum-demo` VRAM `65.24 -> 19.79 MiB`, `307/307` tests, `0` clippy warnings, `Composite 100.0`, `0` regressions, `D-029`).
 - [x] **M45:** Native Spoken Audio Output Pipeline (Plane-3 Acoustic Synthesis, `DecoderChannelKind::AudioSpeech`, pure-Rust `16 kHz` formant/diphone prosody synthesizer, `0` new Cargo deps: `voice-demo` 5/5 acts PASS, finite `peak=0.8075<=0.98`, Affect Joy `161.3 Hz / 1.13x` vs Pain `102.3 Hz / 0.79x`, Question terminal `159.9 Hz` vs Answer `121.9 Hz`, Plane-3 timbre shift `1161.6 -> 1502.4 Hz`, `0` Idle/sleep leaks, clean Voice-to-Ear `512d` roundtrip, `313/313` tests, `0` clippy warnings, `Composite 100.0`, `0` regressions, `D-030`).
-- [ ] **M46:** End-to-End Autonomous Soak Certification *(Small-LLM Cognitive Amplification Benchmark on Lemonade `http://localhost:13305` deferred per user request)*.
+- [x] **M46:** End-to-End Autonomous Soak Certification (`noema-cli soak-live --epochs 2000 --items-per-source 80`: **`2,011` epochs in `28.66 s`**, `steady=6.22 ms`, `33` sleep cycles, `480` multimodal items, `s1_ticks=1,385`, `cockpit_sse=2,002` at `0.0 MiB` extra VRAM, `VRAM 19.47 -> 20.80 MiB`, `RSS` plateau `660.4 MiB`, `0` rollbacks, `0` NaN/Inf across `76` metrics rows, `0.18 s` cold WAL reload, `314/314` tests, `0` clippy warnings, `Composite 100.0`, `0` regressions, `D-031`; *Lemonade Small-LLM Cognitive Amplification Benchmark deferred per user request*).

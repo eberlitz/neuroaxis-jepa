@@ -122,6 +122,7 @@ fn main() -> ExitCode {
         "ui-demo" => run_ui_demo(),
         "curriculum-demo" => run_curriculum_demo(&args[2..]),
         "soak-test" => run_soak_test(&args[2..]),
+        "soak-live" => run_soak_live(&args[2..]),
         "bench-vram" => run_bench_vram(&args[2..]),
         "help" | "--help" | "-h" => {
             print_usage();
@@ -162,7 +163,7 @@ fn print_usage() {
     println!("  noema plan-demo [--steps N] [--concepts M] [--talker-url URL|--talker-sock PATH] Run M25a hierarchical H>1 quasimetric planner & stall-breaker demo");
     println!("  noema eval [--session DIR] [--concepts M] [--full] [--json PATH] [--compare BASE.json] [--skip-perceptual] [--skip-external] Run repeatable cognitive eval scorecard");
     println!("  noema chat [--lang en|pt] [--concepts M] [--session DIR] [--starter] [--attach SOCK] [--talker-url URL|--talker-sock PATH] [--talker-model M] [--inner-voice] Interactive REPL / daemon attach");
-    println!("  noema daemon [--session DIR] [--socket PATH] [--hz F] [--curriculum] [--talker-url URL|--talker-sock PATH] [--inner-voice] ... Always-on multimodal service");
+    println!("  noema daemon [--session DIR] [--socket PATH] [--hz F] [--curriculum] [--voice] [--mic] [--talker-url URL|--talker-sock PATH] [--inner-voice] ... Always-on multimodal service");
     println!("  noema mcp [--socket PATH] [--session DIR]      Run zero-GPU JSON-RPC 2.0 MCP proxy over stdio");
     println!("  noema ui [--bind ADDR] [--socket PATH] [--session DIR] [--duration-secs N] Run M35 zero-GPU web thinking-flow cockpit (0 MiB VRAM)");
     println!("  noema ui-demo                                  Run M35 5-act zero-GPU web cockpit HTTP/SSE/IPC verification demo");
@@ -193,6 +194,7 @@ fn print_usage() {
     println!("  noema body-demo [--steps N] [--concepts M]     Run closed 2D sensorimotor body, sleep surprise drop, G(pi) nav & UDP round-trip");
     println!("  noema body-bridge [--bind A] [--remote B] ...  Run live UDP/JSON sensor-motor bridge for external hardware or simulators");
     println!("  noema soak-test [--epochs N] [--concepts M] [--sleep-every K] Run unattended multi-sleep stability, WAL & quarantine soak test");
+    println!("  noema soak-live [--epochs N] [--items-per-source M] [--concepts C] [--starter] Run M46 >=2000-epoch live daemon + cockpit + S1 + mic + voice + curriculum soak");
     println!("  noema bench-vram [--concepts N] [--epochs E] [--host-fast-path] Benchmark 100k+ VRAM concepts & sleep loop");
 }
 
@@ -6609,6 +6611,7 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
     let use_host_fast_path = !args.iter().any(|a| a == "--no-host-fast-path");
     let enable_system1 = !args.iter().any(|a| a == "--no-system1");
     let enable_mic = args.iter().any(|a| a == "--mic");
+    let enable_voice = args.iter().any(|a| a == "--voice");
     let prefetch_workers = parse_usize_flag(args, "--prefetch-workers", 4)?.clamp(1, 4);
 
     let mut initial_jobs = Vec::new();
@@ -6700,6 +6703,7 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
     cfg.use_host_fast_path = use_host_fast_path;
     cfg.enable_system1 = enable_system1;
     cfg.enable_mic = enable_mic;
+    cfg.enable_voice_output = enable_voice;
     cfg.prefetch_workers = prefetch_workers;
 
     println!(
@@ -14659,5 +14663,502 @@ fn run_voice_demo() -> Result<(), String> {
     let _ = fs::remove_dir(&tmp_dir);
 
     println!("\nStatus: OK (Milestone 45 Native Spoken Audio Output Pipeline — all 5 acts passed)");
+    Ok(())
+}
+
+/// Milestone 46: End-to-End Autonomous Live Soak Certification (`>= 2,000` epochs exercising
+/// `NoemaDaemon` + zero-GPU `WebCockpit` HTTP/SSE + `50 Hz` `System1Runtime` + 3-plane audio/mic
+/// + `AudioSpeechDecoder` + interleaved multimodal curriculum + multi-sleep + WAL reload).
+fn run_soak_live(args: &[String]) -> Result<(), String> {
+    use std::io::{BufReader, Read};
+    use std::net::TcpStream;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    use noema_workspace::{
+        CockpitSnapshot, WebCockpitConfig, WebCockpitHandle, read_process_rss_mib,
+    };
+
+    fn http_req(addr: std::net::SocketAddr, raw: &str) -> Result<String, String> {
+        let mut s = TcpStream::connect(addr).map_err(|e| format!("tcp connect: {e}"))?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+        s.write_all(raw.as_bytes())
+            .map_err(|e| format!("tcp write: {e}"))?;
+        let _ = s.flush();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        Ok(out)
+    }
+
+    let target_epochs = parse_usize_flag(args, "--epochs", 2000)?.max(200) as u64;
+    let items_per_source = parse_usize_flag(args, "--items-per-source", 80)?.max(10);
+    let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
+    let starter = args.iter().any(|a| a == "--starter");
+
+    let data_root = default_data_root();
+    let datasets_dir = data_root.join("cache").join("datasets");
+    let ckpt_dir = data_root.join("checkpoints");
+    let arch_doc = default_repo_docs_dir()
+        .map(|d| d.join("ARCHITECTURE.md"))
+        .ok_or_else(|| "unable to locate docs/ARCHITECTURE.md".to_string())?;
+
+    let specs = discover_curriculum_sources(&datasets_dir, Some(&arch_doc), Some(items_per_source));
+    if specs.len() < 6 {
+        return Err(format!(
+            "soak-live requires all 6 curriculum datasets under '{}' (found {})",
+            datasets_dir.display(),
+            specs.len()
+        ));
+    }
+
+    let root = std::env::temp_dir().join(format!("noema_m46_soak_live_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let session_dir = root.join("session");
+    let sock_path = root.join("noema.sock");
+    fs::create_dir_all(&session_dir).map_err(|e| format!("mkdir session: {e}"))?;
+
+    println!("=== Milestone 46: End-to-End Autonomous Live Soak Certification (target_epochs={target_epochs}, items/src={items_per_source}) ===");
+    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+
+    let t_start = Instant::now();
+    let (engine, _) = load_engine_for_session(&session_dir, starter, max_concepts, device)?;
+    let concepts_start = engine.memory().concept_count();
+    save_live_session(&engine, &session_dir).map_err(|e| format!("seed save error: {e}"))?;
+
+    let jobs = study_jobs_from_curriculum(specs);
+    let mut cfg = DaemonConfig::for_paths(session_dir.clone(), sock_path.clone());
+    cfg.checkpoint_dir = Some(ckpt_dir);
+    cfg.tick_hz = 120.0;
+    cfg.study_block_items = 4;
+    cfg.sleep_every_study_items = 40;
+    cfg.sleep_ticks = 16;
+    cfg.checkpoint_every_sleeps = 2;
+    cfg.metrics_every_study_items = 8;
+    cfg.inter_item_yield_ms = 0;
+    cfg.interleave_jobs = true;
+    cfg.modality_dropout_prob = 0.25;
+    cfg.enable_system1 = true;
+    cfg.enable_mic = true;
+    cfg.enable_voice_output = true;
+    cfg.enable_agent_commands = true;
+    cfg.max_epochs = Some(target_epochs);
+    cfg.exit_when_queue_empty = false;
+
+    let daemon = NoemaDaemon::start(engine, cfg, jobs)
+        .map_err(|e| format!("soak-live daemon start failed: {e}"))?;
+
+    let cockpit = WebCockpitHandle::start(WebCockpitConfig {
+        bind_addr: "127.0.0.1:0".to_string(),
+        socket_path: sock_path.clone(),
+        session_dir: session_dir.clone(),
+        history_capacity: 128,
+    })
+    .map_err(|e| format!("soak-live cockpit start failed: {e}"))?;
+
+    let connect_dl = Instant::now() + Duration::from_secs(5);
+    while !cockpit.daemon_connected() && Instant::now() < connect_dl {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if !cockpit.daemon_connected() {
+        cockpit.stop();
+        let _ = daemon.shutdown();
+        let _ = fs::remove_dir_all(&root);
+        return Err("cockpit failed to connect to live soak daemon".to_string());
+    }
+    let addr = cockpit.local_addr();
+
+    // Verify HTML dashboard & initial /api/status JSON (zero extra VRAM).
+    let html_resp = http_req(addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+    let (html_hdr, html_body) = html_resp
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "malformed cockpit HTML response".to_string())?;
+    if !html_hdr.starts_with("HTTP/1.1 200 OK") || !html_body.contains("NOEMA THINKING-FLOW COCKPIT")
+    {
+        return Err("cockpit HTML dashboard check failed".to_string());
+    }
+    let st_resp = http_req(addr, "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+    let (_, st_body) = st_resp
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "malformed cockpit status response".to_string())?;
+    let init_snap: CockpitSnapshot =
+        serde_json::from_str(st_body).map_err(|e| format!("parse init cockpit status: {e}"))?;
+    let cockpit_extra_vram = init_snap.extra_gpu_vram_mib;
+    if !init_snap.daemon_connected || cockpit_extra_vram != 0.0 {
+        return Err(format!(
+            "cockpit initial state invalid: connected={} extra_vram={:.2}",
+            init_snap.daemon_connected, cockpit_extra_vram
+        ));
+    }
+
+    // Spawn background SSE reader counting live ThinkingFlowEvent frames over /events.
+    let sse_stop = Arc::new(AtomicBool::new(false));
+    let sse_count = Arc::new(AtomicU64::new(0));
+    let sse_stop_bg = Arc::clone(&sse_stop);
+    let sse_count_bg = Arc::clone(&sse_count);
+    let sse_handle = std::thread::Builder::new()
+        .name("noema-m46-sse".to_string())
+        .spawn(move || {
+            if let Ok(mut stream) = TcpStream::connect(addr) {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                if stream
+                    .write_all(b"GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .is_ok()
+                {
+                    let _ = stream.flush();
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    while !sse_stop_bg.load(Ordering::Relaxed) {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                if line.starts_with("event: thought") {
+                                    sse_count_bg.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            Err(ref e)
+                                if e.kind() == std::io::ErrorKind::WouldBlock
+                                    || e.kind() == std::io::ErrorKind::TimedOut =>
+                            {
+                                continue;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        })
+        .map_err(|e| format!("spawn SSE thread: {e}"))?;
+
+    // Connect live IPC client for telemetry & active multimodal/command probing.
+    let ipc = IpcClient::connect(&sock_path).map_err(|e| format!("IPC connect: {e}"))?;
+    let init_status = ipc.status().map_err(|e| format!("init IPC status: {e}"))?;
+    let rss_start_mib = read_process_rss_mib().max(init_status.rss_mib);
+    let vram_start_mib = init_status.engine.vram_mib;
+    let mut rss_peak_mib = rss_start_mib;
+    let mut rss_end_mib = rss_start_mib;
+    let mut vram_peak_mib = vram_start_mib;
+    let mut vram_end_mib = vram_start_mib;
+    let mut max_s1_ticks = init_status.s1_snapshot.s1_ticks;
+    let mut nan_inf_count = 0usize;
+    let mut last_epoch = init_status.engine.epoch;
+    let mut last_printed_bucket = 0u64;
+
+    let probe_thresholds = [
+        target_epochs / 8,
+        (target_epochs * 3) / 8,
+        (target_epochs * 5) / 8,
+        (target_epochs * 7) / 8,
+    ];
+    let probe_utterances = [
+        ("en", "what is forest?"),
+        ("pt", "a floresta tem arvores"),
+        ("en", "where is the river?"),
+        ("en", "the traveler walked toward mountain"),
+    ];
+    let mut next_probe_idx = 0usize;
+    let mut chat_probes_ok = 0usize;
+    let mut audio_3p_injected = 0usize;
+    let mut cmd_allow_ok = false;
+    let mut cmd_block_ok = false;
+    let ear_pipe = AudioSpectrogramPipeline::default();
+
+    let soak_deadline = Instant::now() + Duration::from_secs(300);
+    while Instant::now() < soak_deadline {
+        let status = match ipc.status() {
+            Ok(s) => s,
+            Err(_) => {
+                // Graceful shutdown in progress once daemon reached max_epochs.
+                if last_epoch + 100 >= target_epochs {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                if let Ok(s) = ipc.status() {
+                    s
+                } else {
+                    break;
+                }
+            }
+        };
+
+        last_epoch = status.engine.epoch;
+        let rss_now = read_process_rss_mib().max(status.rss_mib);
+        let vram_now = status.engine.vram_mib;
+        rss_end_mib = rss_now;
+        vram_end_mib = vram_now;
+        if rss_now > rss_peak_mib {
+            rss_peak_mib = rss_now;
+        }
+        if vram_now > vram_peak_mib {
+            vram_peak_mib = vram_now;
+        }
+        if status.s1_snapshot.s1_ticks > max_s1_ticks {
+            max_s1_ticks = status.s1_snapshot.s1_ticks;
+        }
+
+        let floats = [
+            status.rss_mib as f32,
+            status.engine.vram_mib as f32,
+            status.loop_stats.mean_step_ms as f32,
+            status.loop_stats.steady_step_ms as f32,
+            status.engine.affect.pain,
+            status.engine.affect.joy,
+            status.engine.affect.valence,
+            status.engine.affect.overload_pain,
+            status.engine.affect.boredom,
+            status.engine.affect.fatigue,
+            status.engine.affect.arousal_load,
+            status.audio_spatial.azimuth_deg,
+            status.audio_spatial.ild_db,
+            status.s1_snapshot.s1_mean_latency_us as f32,
+        ];
+        if floats.iter().any(|v| !v.is_finite()) {
+            nan_inf_count += 1;
+        }
+
+        // Periodic live multimodal + cockpit chat + stereo 3-plane audio + sandboxed command probes.
+        if next_probe_idx < probe_thresholds.len() && last_epoch >= probe_thresholds[next_probe_idx]
+        {
+            let (lang, text) = probe_utterances[next_probe_idx];
+            let body = format!(r#"{{"text":"{text}","lang":"{lang}"}}"#);
+            let req = format!(
+                "POST /api/chat HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            if let Ok(resp) = http_req(addr, &req) {
+                if resp.starts_with("HTTP/1.1 200 OK") {
+                    chat_probes_ok += 1;
+                }
+            }
+
+            // Inject deterministic stereo 3-plane audio burst (440 Hz tone, right-panned ILD+ITD).
+            let sr = 16_000u32;
+            let n = 4000usize;
+            let mut left = Vec::with_capacity(n);
+            let mut right = Vec::with_capacity(n);
+            for i in 0..n {
+                let t = i as f32 / sr as f32;
+                let base = (2.0 * std::f32::consts::PI * (440.0 + 40.0 * next_probe_idx as f32) * t)
+                    .sin();
+                left.push(0.28 * base);
+                let td = (i as f32 + 6.0) / sr as f32;
+                right.push(
+                    0.72 * (2.0
+                        * std::f32::consts::PI
+                        * (440.0 + 40.0 * next_probe_idx as f32)
+                        * td)
+                        .sin(),
+                );
+            }
+            let stereo = AudioBuffer::stereo(left, right, sr);
+            if let Ok(out) = ear_pipe.encode_3plane(&stereo, None, last_epoch, DEFAULT_CONCEPT_DIM)
+            {
+                let mut frames = vec![out.semantic_frame];
+                if let Some(sf) = out.spatial_cue.spatial_frame {
+                    frames.push(sf);
+                }
+                if let Some(ff) = out.focus_frame {
+                    frames.push(ff);
+                }
+                if ipc.send_input(SensoryInput::MultiFrame(frames)).is_ok() {
+                    audio_3p_injected += 1;
+                }
+            }
+
+            if next_probe_idx == 1 {
+                if let Ok(res_ok) =
+                    ipc.run_sandboxed_command("echo", &["noema_m46_soak".to_string()])
+                {
+                    cmd_allow_ok = res_ok.allowed && res_ok.stdout.trim() == "noema_m46_soak";
+                }
+                if let Ok(res_bad) =
+                    ipc.run_sandboxed_command("rm", &["-rf".to_string(), "/".to_string()])
+                {
+                    cmd_block_ok = !res_bad.allowed;
+                }
+            }
+            next_probe_idx += 1;
+        }
+
+        let bucket = last_epoch / 400;
+        if bucket > last_printed_bucket {
+            last_printed_bucket = bucket;
+            println!(
+                "  [E{last_epoch:04}/{target_epochs}] sleeps={} | studied={} | s1_ticks={} | sse={} | rss={:.1}MiB | vram={:.2}MiB | steady={:.2}ms | rollbacks={}",
+                status.engine.sleep_cycles,
+                status.items_studied_total,
+                max_s1_ticks,
+                sse_count.load(Ordering::Relaxed),
+                rss_now,
+                vram_now,
+                status.loop_stats.steady_step_ms,
+                status.engine.retention_rollbacks,
+            );
+        }
+
+        if last_epoch >= target_epochs {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    sse_stop.store(true, Ordering::SeqCst);
+    let _ = sse_handle.join();
+    let summary = daemon
+        .wait_until_stopped()
+        .map_err(|e| format!("soak-live daemon stop failed: {e}"))?;
+    cockpit.stop();
+    let elapsed_secs = t_start.elapsed().as_secs_f64();
+    let sse_events = sse_count.load(Ordering::Relaxed);
+
+    // Audit every row of metrics.jsonl for NaN/Inf and rollbacks.
+    let metrics_rows = read_metrics_history(&session_dir, 4096)
+        .map_err(|e| format!("read metrics.jsonl: {e}"))?;
+    let mut metrics_rollbacks = 0u64;
+    let mut mean_step_ms = 0.0f64;
+    let mut steady_step_ms = 0.0f64;
+    for row in &metrics_rows {
+        let mfloats = [
+            row.rss_mib as f32,
+            row.vram_mib as f32,
+            row.mean_step_ms as f32,
+            row.steady_step_ms as f32,
+            row.affect_valence,
+            row.affect_pain,
+            row.affect_joy,
+        ];
+        if mfloats.iter().any(|v| !v.is_finite()) {
+            nan_inf_count += 1;
+        }
+        metrics_rollbacks = metrics_rollbacks.max(row.retention_rollbacks);
+        mean_step_ms = row.mean_step_ms;
+        steady_step_ms = row.steady_step_ms;
+    }
+
+    // Post-soak cold WAL/CBOR reload verification on GPU.
+    let (dev2, _) = init_strix_halo_gpu()?;
+    let (mut reloaded_engine, resumed) =
+        load_engine_for_session(&session_dir, starter, max_concepts, dev2)?;
+    let concepts_end = reloaded_engine.memory().concept_count();
+    let qa_post = reloaded_engine
+        .step(SensoryInput::Utterance {
+            lang: LanguageTag::en(),
+            text: "what is forest?".to_string(),
+        })
+        .map_err(|e| format!("post-reload step failed: {e}"))?;
+    let qa_post_resp = extract_response(&qa_post);
+    let reload_verified = resumed
+        && concepts_end >= concepts_start
+        && qa_post.workspace_energy.is_finite()
+        && !qa_post_resp.trim().is_empty();
+
+    let _ = fs::remove_dir_all(&root);
+
+    println!("\n=== Milestone 46 End-to-End Autonomous Live Soak Scorecard ===");
+    println!(
+        "  Epochs:       {} (target >= {}) in {:.2}s | mean_step={:.2}ms | steady_step={:.2}ms",
+        summary.final_epoch, target_epochs, elapsed_secs, mean_step_ms, steady_step_ms
+    );
+    println!(
+        "  Curriculum:   studied={} | modalities={:?} | dropout={} | sleeps={} | concepts {} -> {}",
+        summary.items_studied_total,
+        summary.modality_counts,
+        summary.modality_dropout_applied,
+        summary.sleep_cycles,
+        concepts_start,
+        concepts_end
+    );
+    println!(
+        "  Live Stack:   s1_ticks={} | cockpit_sse={} | cockpit_extra_vram={:.1}MiB | chat_ok={}/4 | stereo3p_ok={}/4 | cmd_gate=(allow={}, block={})",
+        max_s1_ticks,
+        sse_events,
+        cockpit_extra_vram,
+        chat_probes_ok,
+        audio_3p_injected,
+        cmd_allow_ok,
+        cmd_block_ok
+    );
+    println!(
+        "  Memory:       RSS {:.1} -> peak {:.1} -> end {:.1} MiB (delta {:+.1}) | VRAM {:.2} -> peak {:.2} -> end {:.2} MiB (delta {:+.2})",
+        rss_start_mib,
+        rss_peak_mib,
+        rss_end_mib,
+        rss_end_mib - rss_start_mib,
+        vram_start_mib,
+        vram_peak_mib,
+        vram_end_mib,
+        vram_end_mib - vram_start_mib
+    );
+    println!(
+        "  Safety:       rollbacks={} (metrics_max={}) | worst_domain={:?}:{:.3} | nan_inf={} | metrics_rows={} | final_ckpt={} | reload_verified={}",
+        summary.retention_rollbacks,
+        metrics_rollbacks,
+        summary.worst_domain,
+        summary.worst_domain_retention.unwrap_or(1.0),
+        nan_inf_count,
+        metrics_rows.len(),
+        summary.wrote_final_checkpoint,
+        reload_verified
+    );
+
+    if summary.final_epoch < target_epochs {
+        return Err(format!(
+            "soak-live ended early at epoch {} < {}",
+            summary.final_epoch, target_epochs
+        ));
+    }
+    if summary.sleep_cycles < 3 {
+        return Err(format!("expected >= 3 sleep cycles, got {}", summary.sleep_cycles));
+    }
+    if summary.retention_rollbacks != 0 || metrics_rollbacks != 0 {
+        return Err(format!(
+            "non-zero retention rollbacks: summary={}, metrics={}",
+            summary.retention_rollbacks, metrics_rollbacks
+        ));
+    }
+    if summary.worst_domain_retention.unwrap_or(1.0) < 0.90 {
+        return Err(format!(
+            "worst domain retention below 0.90: {:?}",
+            summary.worst_domain_retention
+        ));
+    }
+    if !summary.wrote_final_checkpoint || !reload_verified {
+        return Err(format!(
+            "checkpoint/reload failed: wrote_final_checkpoint={} reload_verified={}",
+            summary.wrote_final_checkpoint, reload_verified
+        ));
+    }
+    if nan_inf_count != 0 || metrics_rows.len() < 10 {
+        return Err(format!(
+            "telemetry audit failed: nan_inf={nan_inf_count} metrics_rows={}",
+            metrics_rows.len()
+        ));
+    }
+    if max_s1_ticks == 0 || sse_events == 0 || cockpit_extra_vram != 0.0 {
+        return Err(format!(
+            "live stack check failed: s1_ticks={max_s1_ticks} sse_events={sse_events} extra_vram={cockpit_extra_vram:.2}"
+        ));
+    }
+    if chat_probes_ok < 3 || audio_3p_injected < 3 || !cmd_allow_ok || !cmd_block_ok {
+        return Err(format!(
+            "live probe check failed: chat={chat_probes_ok} stereo3p={audio_3p_injected} allow={cmd_allow_ok} block={cmd_block_ok}"
+        ));
+    }
+    if vram_peak_mib >= 200.0
+        || vram_end_mib > vram_start_mib + 40.0
+        || rss_end_mib > rss_start_mib + 450.0
+    {
+        return Err(format!(
+            "memory bound exceeded: vram_peak={vram_peak_mib:.2} vram_delta={:.2} rss_delta={:.1}",
+            vram_end_mib - vram_start_mib,
+            rss_end_mib - rss_start_mib
+        ));
+    }
+
+    println!("\nStatus: OK (Milestone 46 End-to-End Autonomous Live Soak Certification passed)");
     Ok(())
 }

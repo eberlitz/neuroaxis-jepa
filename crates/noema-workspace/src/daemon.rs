@@ -54,6 +54,7 @@ use crate::soak::read_process_rss_mib;
 use crate::system1::{
     S1SkillBank, S2Demonstration, S2ToS1Compiler, SafetyConfig, System1Handle, System1Runtime,
 };
+use crate::voice_synth::{AudioSpeechDecoder, VoiceProsodyConfig};
 
 /// Input specification for one queued autonomous study source in `NoemaDaemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,6 +302,8 @@ pub struct DaemonConfig {
     pub enable_mic: bool,
     #[serde(default)]
     pub enable_agent_commands: bool,
+    #[serde(default)]
+    pub enable_voice_output: bool,
 }
 
 impl DaemonConfig {
@@ -329,6 +332,7 @@ impl DaemonConfig {
             enable_system1: true,
             enable_mic: false,
             enable_agent_commands: false,
+            enable_voice_output: false,
         }
     }
 }
@@ -831,6 +835,11 @@ impl NoemaDaemon {
         reg.register(Box::new(AgentBridgeCommandDecoder::new(
             cfg.enable_agent_commands,
         )));
+        if cfg.enable_voice_output {
+            reg.register(Box::new(AudioSpeechDecoder::new(
+                VoiceProsodyConfig::default(),
+            )));
+        }
         let runtime = CognitiveRuntime::spawn(engine, runtime_cfg, vec![Box::new(reg)])?;
         let handle = runtime.handle();
         let concept_dim = handle.engine_snapshot()?.concept_dim.max(1);
@@ -3296,5 +3305,39 @@ mod tests {
             None,
             "must pause study for recovery under overload pain"
         );
+    }
+
+    #[test]
+    fn daemon_with_voice_output_starts_and_stops_cleanly() {
+        let root = std::env::temp_dir().join(format!(
+            "noema_daemon_voice_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let session_dir = root.join("session");
+        let sock_path = root.join("noema.sock");
+
+        let dev = burn::prelude::Device::flex();
+        let ws_cfg = crate::model::WorkspaceConfig {
+            dim: 32,
+            ..Default::default()
+        };
+        let model = crate::model::WorkspaceModel::new(&ws_cfg, &dev);
+        let mem = noema_memory::seed_english_lexicon(ws_cfg.dim);
+        let engine = CognitiveEngine::new(model, mem, ws_cfg, dev);
+
+        let mut cfg = DaemonConfig::for_paths(session_dir, sock_path);
+        cfg.tick_hz = 100.0;
+        cfg.enable_system1 = true;
+        cfg.enable_voice_output = true;
+        cfg.enable_agent_commands = true;
+        cfg.max_epochs = Some(6);
+        cfg.exit_when_queue_empty = false;
+
+        let daemon = NoemaDaemon::start(engine, cfg, Vec::new()).expect("start voice daemon");
+        let summary = daemon.wait_until_stopped().expect("stop voice daemon");
+        let _ = fs::remove_dir_all(&root);
+        assert!(summary.final_epoch >= 6);
+        assert_eq!(summary.retention_rollbacks, 0);
     }
 }
