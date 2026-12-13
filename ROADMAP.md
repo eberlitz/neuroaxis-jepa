@@ -425,11 +425,12 @@ With the `512d` Core v2 architecture and Evaluation Suite v2 locked (`noema eval
   2. Added `MemoryQueryKind::WhereLocatedBefore` (`"where was X before Y?"` / `"onde estava X antes de Y?"`) resolving prior episodic locations strictly before a reference location episode.
   3. **Measured on `data/sessions/live` (`noema eval --compare`):** **`FAIR bAbI` (`n=160`) jumped `strict_qa: 0.00% -> 50.00%` (`qa1 = 80.0%`, `qa11 = 60.0%`, `qa14 = 50.0%`, `qa2 = 10.0%`) and `recall@5: 50.63% -> 70.62%` (`qa1 = 95.0%`)** with `0` regressions (`213/213` tests, `0` Clippy warnings).
 
-## Milestone 28 — Multimodal Grounding Scale-Up (Flickr30k + Spoken Audio / Clotho v2) *(Planned)*
-- **Target Metric:** `COCO val2017` `R@1/R@5/R@10` (`8%/24%/34%`), `SugarCrepe` (`57.74% -> 65%+`), plus spoken-word recognition & long-form sliding-window audio captioning.
-- **Scope:**
-  1. Add **Flickr30k** (`~4.4 GiB`, `31.7k` images × 5 captions) to `VisionEncoder512` training/co-alignment using Track C's zero-stall GPU accumulators.
-  2. Add **Google Speech Commands v2** (`~2.4 GiB`, 35 spoken words) and/or **Clotho v2** (`15–30s` audio captions exercising `AudioSpectrogramPipeline::encode_wav_windows`) for `AudioEncoder512`.
+## Milestone 28 — Multimodal Grounding Scale-Up (Flickr30k + Google Speech Commands v2 + Pairwise NegCLIP) *(Completed)*
+- **Goal:** Broaden vision and spoken-audio coverage while making **100% of `COCO val2017` and `SugarCrepe` strictly unseen zero-shot** (`D-024`, `R-067..R-069`).
+- **Delivered:**
+  1. Added compact `u8` RGB helpers (`rgb_frame_to_u8_hwc`, zero-alloc `rgb_u8_hwc_to_chw_into`), `Flickr30kDataset` (RFC-4180 CSV parser + 4-worker parallel JPEG decode), and `SpeechCommandsDataset` (`35` spoken words, strict `testing_list.txt`/`validation_list.txt` isolation + 4-worker parallel WAV→log-Mel) in `crates/noema-workspace/src/neural_encoders.rs`.
+  2. Added zero-COCO `train_vision_encoder_u8` (`24,000` Flickr30k images), unified 85-class 50/50 balanced `train_audio_encoder_joint` (`50` ESC-50 + `35` Speech Commands), 4-mode `synthesize_negclip_caption` (`swap`/`replace`/`add_obj`/`add_att`), and `coalign_multimodal_encoders_m28` with explicit 2-way pairwise hard-negative compositional margin CE + 505-anchor WordNet+Audio rollback guard, wired into `noema-cli train-encoders --m28` and Suite F `eval.rs`.
+- **Verified on Radeon 8060S Vulkan (`285/285` tests, `0` clippy warnings):** **`100%` unseen `COCO val2017` (`n=100`) `R@1=7.00% / R@5=21.00% / R@10=33.00%` (`cos=0.203`)**, **`100%` unseen `SugarCrepe` (`n=740`) `57.03% -> 59.86%`** (`replace=58.89%`, `swap=58.55%`, `add=62.28%`, all 7 subsets `56.4%..64.2%`), **`ESC-50` Fold-5 `50.00%` eval (`n=100`) / `49.00%` full (`n=400`)**, **`Speech Commands v2` `78.86%` eval (`n=350`) / `85.29%` full (`n=700`)**, `anchor_cos=0.9771` (`rolled_back=false`), `Composite 100.0`, `SimLex EN 0.5123`, `PT-SimLex 0.4878`, `WiC 52.35%`, `curriculum-demo rollbacks=0`, `noema-inspector --smoke-test PASS`.
 
 ## Milestone 29a — WordNet Relational Geometry Specialization & Gloss-Augmented Contextual WSD *(Completed)*
 - **Goal:** Sharpen `512d` relational similarity (pulling synonyms/taxonomic neighbors, repelling antonyms with VSP preservation) and upgrade contextual polysemy disambiguation with zero external downloads and zero Core v2 retraining (`R-052..R-058`).

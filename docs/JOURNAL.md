@@ -413,6 +413,34 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 - **Honest `WiC` ceiling on static paradigmatic embeddings (`52.66%` vs `60%+` goal):** Multi-sense coverage rose from `421 -> 592/638` (`92.8%`) and prediction balance normalized (`pred_T = 54.1%`), but strictly zero-shot leak-free `WiC` reached `52.66%`. Per Pilehvar & Camacho-Collados (`R-056`, Table 1), even 100B-word Word2Vec/FastText BoW and WordNet DeConf plateau at `58.7%` (with a supervised `WiC train` threshold), and specializing embeddings for *paradigmatic similarity* (`SimLex = 0.5123`) intentionally separates *syntagmatic topical relatedness* (`Hill et al. 2015`); crossing `60%+` on WiC requires contextual sentence encoding beyond static word embeddings.
 - **`bAbI live_mem`:** At `82,209` concepts (`2.2×` memory scale), `live_mem(n=40)` scored `85.00%` (`34/40`, 1 question below M39's `87.50%`).
 
+### 2026-12-13 — Milestone 28: Flickr30k + Google Speech Commands v2 + Pairwise NegCLIP Co-Alignment (`100%` Unseen `COCO` / `SugarCrepe`, `D-024`, `R-067..R-069`)
+
+**Built**
+- **Compact `u8` Flickr30k & Official-Split Speech Commands v2 Loaders ([`neural_encoders.rs`](../crates/noema-workspace/src/neural_encoders.rs), [`lib.rs`](../crates/noema-workspace/src/lib.rs)):**
+  - Added `rgb_frame_to_u8_hwc`, zero-alloc `rgb_u8_hwc_to_chw_into`, and `rgb_u8_hwc_to_chw` (`48 KiB`/image, `4×` RAM reduction so `24,000` Flickr30k images fit in `~1.15 GiB` RAM).
+  - Added `Flickr30kDataset` (`parse_flickr30k_csv_row` RFC-4180 escaped JSON captions, 4-worker parallel JPEG decode, skipping AppleDouble `._*` files) and `SpeechCommandsDataset` (`35` spoken words, strict `testing_list.txt` & `validation_list.txt` exclusion from `train`, 4-worker parallel WAV → `40×64` log-Mel).
+- **Zero-COCO Vision + Unified 85-Class Audio + Pairwise NegCLIP Co-Alignment ([`neural_encoders.rs`](../crates/noema-workspace/src/neural_encoders.rs), [`main.rs`](../crates/noema-cli/src/main.rs)):** → `D-024`
+  - Added `train_vision_encoder_u8` (`24,000` Flickr30k images, `16` epochs, `bs=128`, **ZERO COCO images**), `train_audio_encoder_joint` (`85` unified classes: `50` ESC-50 + `35` Speech Commands v2 with 50/50 balanced domain batching, `30` epochs), `synthesize_negclip_caption` (4 balanced compositional hard-negative modes: `swap`, `replace`, `add_obj`, `add_att`), and `coalign_multimodal_encoders_m28` (`8` epochs, `bs=96`, explicit 2-way pairwise hard-negative compositional margin CE `[sim_pos * tau, (sim_neg + 0.04) * tau]` + `[B, 2B]` NegCLIP InfoNCE + direct cosine pull + 505 WordNet+Audio anchor guard with atomic rollback — **ZERO COCO images**).
+- **Suite F Speech Commands Eval & Tests ([`eval.rs`](../crates/noema-workspace/src/eval.rs), [`neural_encoders.rs`](../crates/noema-workspace/src/neural_encoders.rs)):**
+  - Added backwards-compatible `#[serde(default)]` `speech_cmd_samples`, `speech_cmd_top1`, `speech_cmd_top5` to `PerceptualEvalStats` (`350` official unseen `testing_list.txt` clips) and `+4` unit tests (`281 -> 285` passing).
+
+**Measured (`noema-cli train-encoders --m28 --max-flickr 24000 --max-speech-per-class 250 --vision-epochs 16 --audio-epochs 30 --coalign-epochs 8`, Radeon 8060S Vulkan, `--release --offline`, `0` clippy warnings, `285/285` tests)**
+
+| Metric | Baseline #0 (`5656d3d`, 4k COCO in train) | M29b (`ca37705`, 4k COCO in train) | **M28 (ZERO COCO in train!)** | Delta vs M29b / Baseline |
+|---|---|---|---|---|
+| **COCO / SugarCrepe Training Overlap** | 80% COCO `val2017` (`4,000` imgs) | 80% COCO `val2017` (`4,000` imgs) | **`0.0%` (100% UNSEEN zero-shot)** | **strictly zero-shot** |
+| **`COCO val2017` (`n=100`, `R@1/R@5/R@10`)** | `8.0% / 24.0% / 34.0%` | `— / — / 34.0%` | **`7.00% / 21.00% / 33.00%`** (`cos=0.203`) | `-1.0%` R@10 @ **100% unseen** |
+| **`SugarCrepe` (`n=740, unseen=true`)** | `57.74%` *(pre-M38 unfiltered)* | `57.03%` (`rep=55.0, swp=57.2, add=60.1`) | **`59.86%`** (`rep=58.89, swp=58.55, add=62.28`) | **`+2.83%`** vs M29b (`+2.13%` vs B0) |
+| **`SugarCrepe` 7-subset min..max** | `52.5%..65.0%` | `> 50%` | **`56.4%..64.2%`** *(every subset `>= 56.4%`)* | **all 7 subsets lifted** |
+| **`ESC-50` Fold-5 (`eval n=100` / `full n=400`)** | `47.00%` / `~49.75%` *(50-cls only)* | `47.00%` / — | **`50.00%` (`66.0%` T5) / `49.00%` (`67.5%` T5)** | **`+3.00%`** eval Top-1 @ **85 cls** |
+| **`Speech Commands v2` (`eval n=350` / `full n=700`)** | `N/A` (`0%`) | `N/A` (`0%`) | **`78.86%` (`87.71%` T5) / `85.29%` (`92.14%` T5)** | **`27.6×–29.8×` random chance** |
+| **CoAlign Anchor Cosine (505 anchors)** | — | — | **`0.9771`** (`rolled_back=false`) | tight anchor retention |
+| **`SimLex-999 EN` / `PT-SimLex` / `WiC dev`** | `0.1061` / `0.0822` / `45.77%` | `0.5123` / `0.4878` / `52.66%` | **`0.5123` / `0.4878` / `52.35%`** (`592/638`) | preserved (`0` SimLex drift) |
+| **`Composite` / `bAbI` / `curriculum-demo` / `inspector`** | `100.0` / `50%` / `0 rb` / PASS | `100.0` / `100%` (`85%` live) / `0 rb` | **`100.0` / `100%` (`85%` live) / `0 rb` (`1.000`, `9.20ms`) / PASS (`5.48ms`)** | **`0` regressions** |
+
+**Findings**
+- **A/B Diagnosis of Hard-Negative Gradient Dilution (Run #1 `54.19%` → Run #2 `59.86%`):** In Run #1 (`16k` Flickr30k, `4` CoAlign epochs, `[B, 2B]` InfoNCE only, `lambda_anchor=3.0`), `SugarCrepe` scored `54.19%` (`add_obj=48.3%`) because each image's matched hard negative received `< 3%` of the softmax gradient against `126` easy in-batch captions and `DefinitionProjector` barely moved (`anchor_cos=0.9916`). Adding an explicit 2-way pairwise hard-negative compositional margin CE (`loss_hard_neg * 0.65`, margin `0.04`), balanced 4-mode negatives (`swap`/`replace`/`add_obj`/`add_att`), `24k` Flickr30k, and `8` CoAlign epochs (`lambda_anchor=1.8`, `anchor_cos=0.9771`) lifted 100%-unseen `SugarCrepe` by **`+5.67%`** (`54.19% -> 59.86%`, beating the in-domain COCO-trained baseline on all 3 families) and lifted zero-shot `COCO R@10` from `29.0% -> 33.0%` (`cos 0.092 -> 0.203`).
+
 ---
 
 ## 2. Decisions
@@ -493,6 +521,9 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 ### D-023 — Leak-Free Multi-Sense WordNet Expansion, Sense-Selective Commonsense & Centroid-Centered Positional WSD (`M29b`, `R-056`, `R-065`, `R-066`)
 - **Why:** Expanding WordNet coverage (`+45,000` tiered single-word primary + polysemous secondary senses) strictly with clean `syn.gloss` (NEVER indexing `; "example"` quotes, because `WiC` draws directly from WordNet examples) lifted `WiC` multi-sense coverage from `421 -> 592/638 (92.8%)` while preserving `100%` eval hygiene. Centering candidate sense gloss vectors around each word's own mean sense centroid $\bar{g}$ before mixing $\tilde{v}_i = \sum_k (p_i(k) - 1/K)(g_k - \bar{g})$ eliminated uncentered mixture FP collapse (`pred_T=54.1%`, `WiC 52.66%` zero-shot).
 
+### D-024 — Zero-COCO Flickr30k + Unified 85-Class Audio + Pairwise NegCLIP Margin Co-Alignment (`M28`, `R-067..R-069`)
+- **Why:** Training `VisionEncoder512` on `COCO val2017` kept only 20% of COCO unseen, and standard `[B, 2B]` InfoNCE dilutes hard-negative gradients to `< 3%` against easy in-batch captions (`SugarCrepe 54.19%`). Switching Stage 1 + Stage 2 exclusively to compact `u8` Flickr30k (`24,000` images, `0%` COCO), unifying ESC-50 (`50`) + Google Speech Commands v2 (`35`) in 50/50 balanced batches, and adding an explicit 2-way pairwise hard-negative compositional margin CE (`swap`/`replace`/`add_obj`/`add_att`) alongside the 505-anchor WordNet+Audio guard (`anchor_cos=0.9771`) made 100% of COCO `val2017` & `SugarCrepe` strictly zero-shot while lifting `SugarCrepe` to **`59.86%`** (`+2.83%` over in-domain M29b), `ESC-50` eval Top-1 to **`50.00%`**, and `SpeechCmd` Top-1 to **`78.86%` (`n=350`) / `85.29%` (`n=700`)**.
+
 ---
 
 ## 3. References
@@ -567,6 +598,9 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 | R-064 | Finding Structure with Randomness: Probabilistic Algorithms for Constructing Approximate Matrix Decompositions (Halko, Martinsson & Tropp) | *SIAM Review* 2011 (`arXiv:0909.4061`) | ✅ | Pure-Rust Randomized Truncated SVD over sparse PPMI (`M29b`, `D-022`) |
 | R-065 | De-Conflated Semantic Representations — DeConf (Pilehvar & Collier, EMNLP 2016) / UKB (Agirre & Soroa, EACL 2009) | EMNLP 2016 / EACL 2009 | ✅ | Sense-selective knowledge-graph linking & WordNet sense coverage (`M29b`, `D-023`) |
 | R-066 | Word Sense Disambiguation: A Survey (Navigli) | *ACM Computing Surveys* 2009 | ✅ | Positional proximity weighting & phrasal-verb cues for contextual WSD (`M29b`, `D-023`) |
+| R-067 | When and Why Vision-Language Models Behave like Bags-of-Words, and What to Do About It? — NegCLIP (Yuksekgonul et al.) | ICLR 2023 (`arXiv:2210.01936`) | ✅ | Compositional hard-negative synthesis (`swap`/`replace`/`add`) & pairwise NegCLIP co-alignment (`M28`, `D-024`) |
+| R-068 | From image descriptions to visual denotations: New similarity metrics for semantic inference over event descriptions — Flickr30k (Young et al.) | TACL 2014 | ✅ | Zero-COCO `31.7k`-photo natural image-caption training split (`M28`, `D-024`) |
+| R-069 | Speech Commands: A Dataset for Limited-Vocabulary Speech Recognition (Warden) | arXiv:1804.03209 (2018) | ✅ | Official 35-word spoken-command audio split with strict `testing_list.txt` / `validation_list.txt` isolation (`M28`, `D-024`) |
 
 ---
 
@@ -578,7 +612,7 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 - [x] **M31:** 3-Plane Mono+Stereo Audio + Swappable Non-Colliding Encoders (`audio3p-demo` all 5 acts pass, `+29.82 dB` beamforming, `100.0%` `128d->512d` bridge top-1, `228/228` tests, `0` eval regressions).
 - [x] **M29a:** WordNet Attract-Repel / Faruqui Retrofitting + Gloss-Augmented Contextual WSD (`SimLex-999 EN 0.1061 -> 0.2061`, `PT-SimLex 0.0822 -> 0.1915`, `WiC dev 45.77% -> 51.72%`, `sim_cos 0.3115 -> 0.8986`, `ant_cos 0.3051 -> -0.0313`, `+0` concepts, `271/271` tests, `0` eval regressions).
 - [x] **M29b:** ConceptNet 5.7.0 Typed PPMI-SVD + Orthogonal Procrustes + Multi-Sense WordNet Expansion (`+45,000` senses -> `82,209` concepts, **`SimLex-999 EN 0.1061 -> 0.5123`**, **`PT-SimLex 0.0822 -> 0.4878`**, **`WiC dev 45.77% -> 52.66%`** [`592/638` multi-sense, `pred_T=54.1%`], `281/281` tests, `0` clippy warnings, `0` regressions).
-- [ ] **M28:** Flickr30k + Google Speech Commands v2 + NegCLIP Co-Alignment (100% unseen `COCO val2017` & `SugarCrepe`).
+- [x] **M28:** Flickr30k + Google Speech Commands v2 + Pairwise NegCLIP Co-Alignment (`100%` unseen `COCO val2017` `R@10=33.00%`, **`SugarCrepe(n=740, unseen=true) 57.03% -> 59.86%`** [all 7 subsets `56.4%..64.2%`], **`ESC-50` `50.00%` eval / `49.00%` full**, **`SpeechCmd` `78.86%` eval / `85.29%` full**, `anchor_cos=0.9771`, `285/285` tests, `0` clippy warnings, `0` regressions).
 - [x] **M32:** Grounded Affect & Homeostasis (Pain & Joy: `affect-demo` 5/5 acts pass, overload-to-pain `+0.960 -> -1.380`, balanced `+11.54` vs wireheading `-21.69`, `237/237` tests, `0` eval regressions).
 - [x] **M33:** Two-Plane System 1 (Non-Learning) / System 2 (Deliberate Learning: `s1s2-demo` 5/5 acts pass, `0.42–1.03 µs` S1 latency, `100.0%` S2→S1 compile agreement, parallel S1+S2 + NMI preemption, `244/244` tests, `0` eval regressions).
 - [x] **M34:** Language-Agnostic Self-Learning & Abstract Reasoning Over Concepts (`reason-demo` 5/5 acts pass, unseen `'kl'` acquired via Pivots+CSLS+Morphology, `FAIR bAbI strict_qa 50.00% -> 81.88%` [`qa1=100.0%`, `qa2=100.0%`, `qa11=77.5%`, `qa14=50.0%`], `252/252` tests, `0` eval regressions).

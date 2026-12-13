@@ -128,6 +128,12 @@ pub struct PerceptualEvalStats {
     #[serde(default)]
     pub esc50_top5: Option<f32>,
     #[serde(default)]
+    pub speech_cmd_samples: usize,
+    #[serde(default)]
+    pub speech_cmd_top1: Option<f32>,
+    #[serde(default)]
+    pub speech_cmd_top5: Option<f32>,
+    #[serde(default)]
     pub used_grounding_projector: bool,
 }
 
@@ -316,8 +322,18 @@ impl EvalReport {
                 v.map(|x| format!("{:.2}%", x * 100.0))
                     .unwrap_or_else(|| "n/a".to_string())
             };
+            let sc_str = if p.speech_cmd_samples > 0 {
+                format!(
+                    " | SpeechCmd(n={}) Top-1={} Top-5={}",
+                    p.speech_cmd_samples,
+                    fmt_pct(p.speech_cmd_top1),
+                    fmt_pct(p.speech_cmd_top5)
+                )
+            } else {
+                String::new()
+            };
             s.push_str(&format!(
-                "Suite F Prc: COCO(n={}) R@1={} R@5={} R@10={} | ESC-50(n={}) Top-1={} Top-5={} (proj={})\n",
+                "Suite F Prc: COCO(n={}) R@1={} R@5={} R@10={} | ESC-50(n={}) Top-1={} Top-5={}{} (proj={})\n",
                 p.coco_samples,
                 fmt_pct(p.coco_r1),
                 fmt_pct(p.coco_r5),
@@ -325,6 +341,7 @@ impl EvalReport {
                 p.esc50_samples,
                 fmt_pct(p.esc50_top1),
                 fmt_pct(p.esc50_top5),
+                sc_str,
                 p.used_grounding_projector
             ));
         }
@@ -951,6 +968,58 @@ pub fn run_cognitive_eval(
                             if total > 0 {
                                 stats.esc50_top1 = Some(top1 as f32 / total as f32);
                                 stats.esc50_top5 = Some(top5 as f32 / total as f32);
+                            }
+                        }
+                    }
+                }
+                if ds_dir.join("speech_commands_v2").is_dir() {
+                    if let Ok(sc) = crate::neural_encoders::SpeechCommandsDataset::load(&ds_dir, 1, 10)
+                    {
+                        let sc_glosses: Vec<String> = sc
+                            .categories
+                            .iter()
+                            .map(|w| format!("spoken word {w} speech voice audio command"))
+                            .collect();
+                        let sc_class_embs: Vec<Vec<f32>> = if let Some(ref gm) = grounding_model {
+                            encode_raw_glosses_matrix(gm, &sc_glosses, &infer_device)
+                                .ok()
+                                .map(|flat| flat.chunks_exact(dim).map(l2_normalize).collect())
+                                .unwrap_or_default()
+                        } else {
+                            sc.categories
+                                .iter()
+                                .map(|w| blend_text_embedding(engine.memory(), &en, w, dim))
+                                .collect()
+                        };
+                        let mels: Vec<Vec<f32>> =
+                            sc.test.iter().map(|r| r.mel_40x64.clone()).collect();
+                        if !sc_class_embs.is_empty() && !mels.is_empty() {
+                            if let Ok(Some(aud_embs)) = enc_ref.encode_mels_batch(&mels) {
+                                let mut total = 0usize;
+                                let mut top1 = 0usize;
+                                let mut top5 = 0usize;
+                                for (rec, a_emb) in sc.test.iter().zip(aud_embs.iter()) {
+                                    if rec.target >= sc_class_embs.len() {
+                                        continue;
+                                    }
+                                    let tgt = cosine_similarity(a_emb, &sc_class_embs[rec.target]);
+                                    let higher = sc_class_embs
+                                        .iter()
+                                        .filter(|ce| cosine_similarity(a_emb, ce) > tgt + 1e-6)
+                                        .count();
+                                    total += 1;
+                                    if higher == 0 {
+                                        top1 += 1;
+                                    }
+                                    if higher < 5 {
+                                        top5 += 1;
+                                    }
+                                }
+                                stats.speech_cmd_samples = total;
+                                if total > 0 {
+                                    stats.speech_cmd_top1 = Some(top1 as f32 / total as f32);
+                                    stats.speech_cmd_top5 = Some(top5 as f32 / total as f32);
+                                }
                             }
                         }
                     }

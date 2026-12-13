@@ -8144,6 +8144,12 @@ fn encode_esc50_targets(
 }
 
 fn run_train_encoders(args: &[String]) -> Result<(), String> {
+    let m28_mode = args
+        .iter()
+        .any(|a| a == "--m28" || a == "--flickr" || a == "--speech-commands");
+    if m28_mode {
+        return run_train_encoders_m28(args);
+    }
     let vision_epochs = parse_usize_flag(args, "--vision-epochs", 28)?;
     let audio_epochs = parse_usize_flag(args, "--audio-epochs", 45)?;
     let coalign_epochs = parse_usize_flag(args, "--coalign-epochs", 6)?;
@@ -8187,8 +8193,8 @@ fn run_train_encoders(args: &[String]) -> Result<(), String> {
 
     let vis_cfg = EncoderTrainConfig {
         epochs: vision_epochs,
-        batch_size: 64,
-        max_lr: 2.0e-3,
+        batch_size: 128,
+        max_lr: 2.8e-3,
         min_lr: 2.0e-4,
         ..EncoderTrainConfig::default()
     };
@@ -8399,6 +8405,407 @@ fn run_train_encoders(args: &[String]) -> Result<(), String> {
                 post_aud.neural_mean_pos_cos
             );
         }
+    }
+
+    Ok(())
+}
+
+fn encode_flickr_u8_pairs(
+    grounding_model: &ConceptualGroundingModel,
+    recs: &[noema_workspace::FlickrImageRecord],
+    device: &Device,
+) -> Result<Vec<noema_workspace::VisionTextPairU8>, String> {
+    let dim = grounding_model.dim();
+    let mut all_caps: Vec<String> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(recs.len());
+    for rec in recs {
+        let start = all_caps.len();
+        all_caps.extend(rec.captions.iter().cloned());
+        spans.push((start, all_caps.len()));
+    }
+    let mut flat_embs: Vec<f32> = Vec::with_capacity(all_caps.len() * dim);
+    for chunk in all_caps.chunks(1024) {
+        let part = encode_raw_glosses_matrix(grounding_model, chunk, device)
+            .map_err(|e| format!("Flickr30k caption encoding failed: {e}"))?;
+        flat_embs.extend_from_slice(&part);
+    }
+    let mut out = Vec::with_capacity(recs.len());
+    for (rec, (s, e)) in recs.iter().zip(spans) {
+        let mut text_embs = Vec::with_capacity(e - s);
+        for idx in s..e {
+            let row = &flat_embs[idx * dim..(idx + 1) * dim];
+            text_embs.push(row.to_vec());
+        }
+        out.push(noema_workspace::VisionTextPairU8 {
+            rgb_u8: rec.rgb_u8.clone(),
+            text_embs,
+        });
+    }
+    Ok(out)
+}
+
+fn run_train_encoders_m28(args: &[String]) -> Result<(), String> {
+    use noema_workspace::{
+        Flickr30kDataset, SpeechCommandsDataset, coalign_multimodal_encoders_m28,
+        evaluate_audio_subset, train_audio_encoder_joint, train_vision_encoder_u8,
+    };
+
+    let vision_epochs = parse_usize_flag(args, "--vision-epochs", 16)?;
+    let audio_epochs = parse_usize_flag(args, "--audio-epochs", 30)?;
+    let coalign_epochs = parse_usize_flag(args, "--coalign-epochs", 8)?;
+    let max_flickr = parse_usize_flag(args, "--max-flickr", 24_000)?;
+    let max_speech_per_class = parse_usize_flag(args, "--max-speech-per-class", 250)?;
+
+    let data_root = default_data_root();
+    let cache_dir = data_root.join("cache");
+    let datasets_dir = cache_dir.join("datasets");
+    let ckpt_dir = data_root.join("checkpoints");
+    let ground_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let vision_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
+    let audio_ckpt = ckpt_dir.join(ckpt_name("audio_encoder", DEFAULT_CONCEPT_DIM));
+
+    if !ground_ckpt.is_file() {
+        return Err(format!(
+            "missing grounding checkpoint '{}'. Run `noema train-grounding` first.",
+            ground_ckpt.display()
+        ));
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let infer_device = gpu_device.clone().without_autodiff();
+    let mut grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&ground_ckpt)
+        .map_err(|e| format!("failed to load grounding checkpoint: {e}"))?;
+
+    // 1. Load Flickr30k (compact u8 RGB) — ZERO COCO images used in training!
+    println!(
+        "=== M28: Loading Flickr30k ({VISION_INPUT_SIZE}x{VISION_INPUT_SIZE} compact u8, max_train={max_flickr}) ==="
+    );
+    let t_fl = Instant::now();
+    let flickr = Flickr30kDataset::load(&datasets_dir, max_flickr, 1014, 1000)
+        .map_err(|e| format!("Flickr30k load failed: {e}"))?;
+    let flickr_train_pairs = encode_flickr_u8_pairs(&grounding_model, &flickr.train, &infer_device)?;
+    let flickr_val_pairs = encode_flickr_u8_pairs(&grounding_model, &flickr.val, &infer_device)?;
+    println!(
+        "Flickr30k ready in {:.2}s: {} train / {} val / {} test photos (ZERO COCO images in training).",
+        t_fl.elapsed().as_secs_f64(),
+        flickr.train.len(),
+        flickr.val.len(),
+        flickr.test.len()
+    );
+
+    let vis_cfg = EncoderTrainConfig {
+        epochs: vision_epochs,
+        batch_size: 128,
+        max_lr: 2.8e-3,
+        min_lr: 2.0e-4,
+        ..EncoderTrainConfig::default()
+    };
+    let train_device = gpu_device.clone().autodiff();
+    train_device.seed(42);
+    let vis_init = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &train_device);
+    println!(
+        "\n=== M28 Stage 1 VisionEncoder{DEFAULT_CONCEPT_DIM} on Flickr30k ({vision_epochs} epochs) ==="
+    );
+    let (vis_trained, _) = train_vision_encoder_u8(
+        vis_init,
+        &flickr_train_pairs,
+        &flickr_val_pairs,
+        &vis_cfg,
+        &gpu_device,
+        |r| {
+            if r.epoch == 1 || r.epoch % 4 == 0 || r.epoch == vision_epochs {
+                println!(
+                    "Vision Ep {:02}/{:02} | loss={:.4} (nce={:.4}, pred={:.4}, sig={:.4}) | flickr_val_R@1={:.1}% cos={:.3} | {:.2}s",
+                    r.epoch,
+                    vision_epochs,
+                    r.train_loss,
+                    r.train_contrastive,
+                    r.train_pred_align,
+                    r.train_sigreg,
+                    r.val_metric_top1 * 100.0,
+                    r.val_mean_pos_cos,
+                    r.elapsed_secs
+                );
+            }
+        },
+    )
+    .map_err(|e| format!("M28 vision training failed: {e}"))?;
+    drop(flickr_train_pairs);
+    drop(flickr_val_pairs);
+    vis_trained
+        .save_checkpoint(&vision_ckpt)
+        .map_err(|e| format!("save vision encoder failed: {e}"))?;
+    println!("Saved Stage 1 VisionEncoder{DEFAULT_CONCEPT_DIM}: {}", vision_ckpt.display());
+
+    // 2. Load ESC-50 (Folds 1..4 train / Fold 5 held-out) + Google Speech Commands v2 (35 words)
+    println!("\n=== M28: Loading ESC-50 + Google Speech Commands v2 (85 unified audio classes) ===");
+    let esc = Esc50Dataset::load(&datasets_dir).map_err(|e| format!("ESC-50 load failed: {e}"))?;
+    let esc_enc = encode_esc50_targets(&grounding_model, &esc, &infer_device)?;
+    let esc_num = esc.categories.len();
+    let sc = SpeechCommandsDataset::load(&datasets_dir, max_speech_per_class, 20)
+        .map_err(|e| format!("Speech Commands v2 load failed: {e}"))?;
+    let sc_glosses: Vec<String> = sc
+        .categories
+        .iter()
+        .map(|w| format!("spoken word {w} speech voice audio command"))
+        .collect();
+    let sc_flat = encode_raw_glosses_matrix(&grounding_model, &sc_glosses, &infer_device)
+        .map_err(|e| format!("Speech Commands prompt encoding failed: {e}"))?;
+    let sc_class_embs: Vec<Vec<f32>> = sc_flat
+        .as_chunks::<DEFAULT_CONCEPT_DIM>()
+        .0
+        .iter()
+        .map(|row| row.to_vec())
+        .collect();
+
+    let mut all_audio_glosses = esc_enc.class_glosses.clone();
+    all_audio_glosses.extend(sc_glosses.iter().cloned());
+    let mut all_audio_embs = esc_enc.class_embs.clone();
+    all_audio_embs.extend(sc_class_embs.iter().cloned());
+
+    let map_sc = |recs: &[noema_workspace::SpeechCommandRecord]| -> Vec<AudioClassSample> {
+        recs.iter()
+            .map(|r| AudioClassSample {
+                mel_40x64: r.mel_40x64.clone(),
+                raw_64: vec![0.0; 64],
+                class_idx: esc_num + r.target,
+            })
+            .collect()
+    };
+    let sc_train_samples = map_sc(&sc.train);
+    let sc_test_samples = map_sc(&sc.test);
+    println!(
+        "Joint Audio ready: ESC-50 ({} train / {} Fold-5 test, {} cls) + SpeechCmd ({} train / {} official test, {} cls) = {} total classes.",
+        esc_enc.train.len(),
+        esc_enc.test.len(),
+        esc_num,
+        sc_train_samples.len(),
+        sc_test_samples.len(),
+        sc.categories.len(),
+        all_audio_glosses.len()
+    );
+
+    let aud_cfg = EncoderTrainConfig {
+        epochs: audio_epochs,
+        batch_size: 64,
+        max_lr: 2.5e-3,
+        min_lr: 2.0e-4,
+        ..EncoderTrainConfig::default()
+    };
+    train_device.seed(108);
+    let aud_init = NeuralAudioEncoder::new(DEFAULT_CONCEPT_DIM, &train_device);
+    println!(
+        "\n=== M28 Stage 1 Joint AudioEncoder{DEFAULT_CONCEPT_DIM} ({audio_epochs} epochs, 50/50 balanced ESC-50 + SpeechCmd) ==="
+    );
+    let (aud_trained, _) = train_audio_encoder_joint(
+        aud_init,
+        &esc_enc.train,
+        &sc_train_samples,
+        &esc_enc.test,
+        &sc_test_samples,
+        &all_audio_embs,
+        esc_num,
+        &aud_cfg,
+        &gpu_device,
+        |r| {
+            if r.epoch == 1 || r.epoch % 5 == 0 || r.epoch == audio_epochs {
+                println!(
+                    "Audio Ep {:02}/{:02} | loss={:.4} (ce={:.4}, pred={:.4}, sig={:.4}) | joint_val_Top1={:.1}% cos={:.3} | {:.2}s",
+                    r.epoch,
+                    audio_epochs,
+                    r.train_loss,
+                    r.train_contrastive,
+                    r.train_pred_align,
+                    r.train_sigreg,
+                    r.val_metric_top1 * 100.0,
+                    r.val_mean_pos_cos,
+                    r.elapsed_secs
+                );
+            }
+        },
+    )
+    .map_err(|e| format!("M28 joint audio training failed: {e}"))?;
+    aud_trained
+        .save_checkpoint(&audio_ckpt)
+        .map_err(|e| format!("save audio encoder failed: {e}"))?;
+
+    let (e_t1, e_t5, e_cos) = evaluate_audio_subset(
+        &aud_trained,
+        &esc_enc.test,
+        &all_audio_embs[..esc_num],
+        0,
+        &gpu_device,
+    )
+    .map_err(|e| format!("ESC-50 eval failed: {e}"))?;
+    let (s_t1, s_t5, s_cos) = evaluate_audio_subset(
+        &aud_trained,
+        &sc_test_samples,
+        &all_audio_embs[esc_num..],
+        esc_num,
+        &gpu_device,
+    )
+    .map_err(|e| format!("SpeechCmd eval failed: {e}"))?;
+    println!(
+        "Stage 1 Audio Unseen: ESC-50 Fold-5 Top-1={:.2}% Top-5={:.2}% (cos={:.3}) | SpeechCmd Top-1={:.2}% Top-5={:.2}% (cos={:.3})",
+        e_t1 * 100.0,
+        e_t5 * 100.0,
+        e_cos,
+        s_t1 * 100.0,
+        s_t5 * 100.0,
+        s_cos
+    );
+
+    // 3. Stage 2 Joint Multimodal Co-Alignment with NegCLIP Hard Negatives (ZERO COCO images!)
+    if coalign_epochs > 0 {
+        let mut anchor_glosses: Vec<String> = Vec::with_capacity(512);
+        let mut seen_anc = std::collections::HashSet::new();
+        let wordnet_dir = cache_dir.join("wordnet30");
+        if wordnet_dir.is_dir() {
+            if let Ok(wn) = noema_ingest::WordNetCorpus::load_from_dir(&wordnet_dir) {
+                let mut keys: Vec<_> = wn.synsets.keys().copied().collect();
+                keys.sort();
+                let stride = (keys.len() / 420).max(1);
+                for key in keys.into_iter().step_by(stride) {
+                    if anchor_glosses.len() >= 420 {
+                        break;
+                    }
+                    if let Some(syn) = wn.synsets.get(&key) {
+                        let g = syn.gloss.trim();
+                        if !g.is_empty() && seen_anc.insert(g.to_string()) {
+                            anchor_glosses.push(g.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        for g in &all_audio_glosses {
+            if anchor_glosses.len() >= 512 {
+                break;
+            }
+            if seen_anc.insert(g.clone()) {
+                anchor_glosses.push(g.clone());
+            }
+        }
+
+        let coalign_cfg = CoAlignConfig {
+            epochs: coalign_epochs,
+            batch_size: 96,
+            enc_lr: 7.5e-4,
+            text_lr: 2.0e-4,
+            temperature_inv: 18.0,
+            lambda_anchor: 1.8,
+            max_anchor_drift: 0.07,
+            ..CoAlignConfig::default()
+        };
+        println!(
+            "\n=== M28 Stage 2 NegCLIP Joint Co-Alignment ({coalign_epochs} epochs, {} WordNet+Audio anchors, ZERO COCO) ===",
+            anchor_glosses.len()
+        );
+        let (co_def, co_vis, co_aud, co_rep) = coalign_multimodal_encoders_m28(
+            grounding_model.definition.clone(),
+            vis_trained.clone(),
+            aud_trained.clone(),
+            &flickr.train,
+            &esc.train,
+            &sc.train,
+            &all_audio_glosses,
+            esc_num,
+            &anchor_glosses,
+            &coalign_cfg,
+            &gpu_device,
+            |r| {
+                println!(
+                    "CoAlign Ep {:02}/{:02} | loss={:.4} (vis_negclip={:.4}, aud_ce={:.4}, anc={:.4}, sig={:.4}) | anchor_cos={:.4} | {:.2}s",
+                    r.epoch,
+                    coalign_epochs,
+                    r.train_loss,
+                    r.vis_con_loss,
+                    r.aud_con_loss,
+                    r.anchor_loss,
+                    r.sigreg_loss,
+                    r.anchor_cos,
+                    r.elapsed_secs
+                );
+            },
+        )
+        .map_err(|e| format!("M28 NegCLIP co-alignment failed: {e}"))?;
+
+        if co_rep.rolled_back {
+            println!(
+                "Anchor guard triggered rollback (final_anchor_cos={:.4}); keeping Stage 1 checkpoints.",
+                co_rep.final_anchor_cos
+            );
+        } else {
+            grounding_model.definition = co_def;
+            grounding_model
+                .save_checkpoint(&ground_ckpt)
+                .map_err(|e| format!("save co-aligned grounding checkpoint failed: {e}"))?;
+            co_vis
+                .save_checkpoint(&vision_ckpt)
+                .map_err(|e| format!("save co-aligned vision checkpoint failed: {e}"))?;
+            co_aud
+                .save_checkpoint(&audio_ckpt)
+                .map_err(|e| format!("save co-aligned audio checkpoint failed: {e}"))?;
+
+            let flat_all =
+                encode_raw_glosses_matrix(&grounding_model, &all_audio_glosses, &infer_device)
+                    .map_err(|e| format!("re-encode audio prompts failed: {e}"))?;
+            let reenc_audio: Vec<Vec<f32>> = flat_all
+                .as_chunks::<DEFAULT_CONCEPT_DIM>()
+                .0
+                .iter()
+                .map(|row| row.to_vec())
+                .collect();
+            let (pe_t1, pe_t5, pe_cos) = evaluate_audio_subset(
+                &co_aud,
+                &esc_enc.test,
+                &reenc_audio[..esc_num],
+                0,
+                &gpu_device,
+            )
+            .map_err(|e| format!("post-coalign ESC-50 eval failed: {e}"))?;
+            let (ps_t1, ps_t5, ps_cos) = evaluate_audio_subset(
+                &co_aud,
+                &sc_test_samples,
+                &reenc_audio[esc_num..],
+                esc_num,
+                &gpu_device,
+            )
+            .map_err(|e| format!("post-coalign SpeechCmd eval failed: {e}"))?;
+            println!(
+                "Post-CoAlign Anchor Cosine: {:.4} | Saved updated grounding + vision + audio checkpoints.",
+                co_rep.final_anchor_cos
+            );
+            println!(
+                "Post-CoAlign Unseen Audio: ESC-50 Fold-5 Top-1={:.2}% Top-5={:.2}% (cos={:.3}) | SpeechCmd Top-1={:.2}% Top-5={:.2}% (cos={:.3})",
+                pe_t1 * 100.0,
+                pe_t5 * 100.0,
+                pe_cos,
+                ps_t1 * 100.0,
+                ps_t5 * 100.0,
+                ps_cos
+            );
+        }
+    }
+
+    // 4. Strictly zero-shot unseen COCO val2017 probe (100% unseen!)
+    if let Ok(coco) = CocoValDataset::load(&datasets_dir, 500) {
+        let coco_test = encode_coco_split_pairs(&grounding_model, &coco.test, &infer_device)?;
+        let vis_final = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &infer_device)
+            .load_checkpoint(&vision_ckpt)
+            .map_err(|e| format!("reload vision ckpt failed: {e}"))?;
+        let coco_eval = evaluate_vision_encoder(&vis_final, &coco_test, &coco_test, &gpu_device)
+            .map_err(|e| format!("zero-shot COCO eval failed: {e}"))?;
+        println!(
+            "100% UNSEEN Zero-Shot COCO val2017 ({} imgs): R@1={:.2}% R@5={:.2}% R@10={:.2}% | cos={:.3}",
+            coco_eval.test_count,
+            coco_eval.neural_r1 * 100.0,
+            coco_eval.neural_r5 * 100.0,
+            coco_eval.neural_r10 * 100.0,
+            coco_eval.neural_mean_pos_cos
+        );
     }
 
     Ok(())

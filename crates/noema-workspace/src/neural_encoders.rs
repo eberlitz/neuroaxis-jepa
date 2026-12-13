@@ -2,7 +2,7 @@
 //! trained with symmetric/prototype InfoNCE, cross-modal predictive alignment (`U-JEPA`/`LeAVJEPA`),
 //! and correlated hypersphere `SIGReg` (`MM-LeJEPA`), targeting frozen `512d` linguistic concepts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -77,6 +77,42 @@ pub fn rgb_frame_to_chw(frame: &RgbImageFrame) -> Vec<f32> {
 /// Backward-compatible alias for [`rgb_frame_to_chw`].
 pub fn rgb_frame_to_chw_64(frame: &RgbImageFrame) -> Vec<f32> {
     rgb_frame_to_chw(frame)
+}
+
+/// Resizes and center-crops an RGB frame into compact `u8` HWC (`128x128x3 = 48 KiB`), reducing
+/// CPU RAM by 4x when holding tens of thousands of Flickr30k training images in memory (`M28`).
+pub fn rgb_frame_to_u8_hwc(frame: &RgbImageFrame) -> Vec<u8> {
+    let hwc = resize_center_crop_rgb(frame, 1.0, VISION_INPUT_SIZE, VISION_INPUT_SIZE);
+    hwc.into_iter()
+        .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+        .collect()
+}
+
+/// Appends ImageNet-normalized `f32` CHW floats for a compact `u8` HWC (`128x128x3`) buffer
+/// directly into `out`, avoiding per-image heap allocations during training (`M28`).
+pub fn rgb_u8_hwc_to_chw_into(hwc_u8: &[u8], out: &mut Vec<f32>) {
+    let area = VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+    let start = out.len();
+    out.resize(start + 3 * area, 0.0);
+    if hwc_u8.len() < 3 * area {
+        return;
+    }
+    let dst = &mut out[start..start + 3 * area];
+    let inv255 = 1.0f32 / 255.0;
+    for idx in 0..area {
+        let base = idx * 3;
+        dst[idx] = (hwc_u8[base] as f32 * inv255 - VISION_MEAN[0]) / VISION_STD[0];
+        dst[area + idx] = (hwc_u8[base + 1] as f32 * inv255 - VISION_MEAN[1]) / VISION_STD[1];
+        dst[2 * area + idx] = (hwc_u8[base + 2] as f32 * inv255 - VISION_MEAN[2]) / VISION_STD[2];
+    }
+}
+
+/// Converts a compact `u8` HWC (`128x128x3`) buffer into ImageNet-normalized `f32` CHW matching
+/// [`rgb_frame_to_chw`].
+pub fn rgb_u8_hwc_to_chw(hwc_u8: &[u8]) -> Vec<f32> {
+    let mut chw = Vec::with_capacity(3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE);
+    rgb_u8_hwc_to_chw_into(hwc_u8, &mut chw);
+    chw
 }
 
 fn resample_to_target_sr(samples: &[f32], src_sr: u32, target_sr: u32, max_secs: f32) -> Vec<f32> {
@@ -2095,6 +2131,1185 @@ pub fn coalign_multimodal_encoders(
     }
 }
 
+// ============================================================================
+// Milestone 28 — Flickr30k + Google Speech Commands v2 + NegCLIP Co-Alignment
+// ============================================================================
+
+/// One compact `u8`-backed Flickr30k image with its 5 human captions (`M28`, `R-068`).
+#[derive(Debug, Clone)]
+pub struct FlickrImageRecord {
+    pub filename: String,
+    pub image_path: PathBuf,
+    pub rgb_u8: Vec<u8>,
+    pub captions: Vec<String>,
+}
+
+/// Parsed Flickr30k Karpathy split (`train` / `val` / `test`) using compact `u8` RGB buffers.
+#[derive(Debug, Clone)]
+pub struct Flickr30kDataset {
+    pub train: Vec<FlickrImageRecord>,
+    pub val: Vec<FlickrImageRecord>,
+    pub test: Vec<FlickrImageRecord>,
+}
+
+/// Parses one RFC-4180 CSV line from `flickr_annotations_30k.csv` into
+/// `(captions, split, filename)`.
+pub fn parse_flickr30k_csv_row(line: &str) -> Option<(Vec<String>, String, String)> {
+    let mut fields: Vec<String> = Vec::with_capacity(5);
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.trim_end_matches(['\r', '\n']).chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == ',' {
+            fields.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    fields.push(cur);
+    if fields.len() < 4 {
+        return None;
+    }
+    let raw_caps = fields[0].trim();
+    let split = fields[2].trim().to_lowercase();
+    let filename = fields[3].trim().to_string();
+    if filename.is_empty() || filename.starts_with("._") {
+        return None;
+    }
+    let captions: Vec<String> = serde_json::from_str::<Vec<String>>(raw_caps)
+        .ok()?
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if captions.is_empty() {
+        return None;
+    }
+    Some((captions, split, filename))
+}
+
+impl Flickr30kDataset {
+    /// Loads Flickr30k (`{dataset_root}/flickr30k`) in parallel across up to 4 CPU workers into
+    /// compact `u8` `128x128x3` buffers (`48 KiB`/image).
+    pub fn load(
+        dataset_root: &Path,
+        max_train: usize,
+        max_val: usize,
+        max_test: usize,
+    ) -> Result<Self, WorkspaceError> {
+        let fdir = dataset_root.join("flickr30k");
+        let csv_path = fdir.join("flickr_annotations_30k.csv");
+        let img_dir = fdir.join("images");
+        let raw_csv = fs::read_to_string(&csv_path).map_err(|e| {
+            WorkspaceError::Store(format!(
+                "failed reading Flickr30k CSV '{}': {e}",
+                csv_path.display()
+            ))
+        })?;
+
+        let mut train_meta: Vec<(String, PathBuf, Vec<String>)> = Vec::new();
+        let mut val_meta: Vec<(String, PathBuf, Vec<String>)> = Vec::new();
+        let mut test_meta: Vec<(String, PathBuf, Vec<String>)> = Vec::new();
+
+        for (idx, line) in raw_csv.lines().enumerate() {
+            if idx == 0 || line.trim().is_empty() {
+                continue;
+            }
+            let Some((caps, split, filename)) = parse_flickr30k_csv_row(line) else {
+                continue;
+            };
+            let img_path = img_dir.join(&filename);
+            if !img_path.is_file() {
+                continue;
+            }
+            match split.as_str() {
+                "train" if train_meta.len() < max_train => {
+                    train_meta.push((filename, img_path, caps));
+                }
+                "val" if val_meta.len() < max_val => {
+                    val_meta.push((filename, img_path, caps));
+                }
+                "test" if test_meta.len() < max_test => {
+                    test_meta.push((filename, img_path, caps));
+                }
+                _ => {}
+            }
+        }
+
+        let decode_split = |meta: Vec<(String, PathBuf, Vec<String>)>| -> Vec<FlickrImageRecord> {
+            if meta.is_empty() {
+                return Vec::new();
+            }
+            let workers = 4usize.min(meta.len()).max(1);
+            let chunk_sz = meta.len().div_ceil(workers);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk in meta.chunks(chunk_sz) {
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for (filename, image_path, captions) in chunk {
+                            if let Ok(frame) = RgbImageFrame::from_file(image_path) {
+                                local.push(FlickrImageRecord {
+                                    filename: filename.clone(),
+                                    image_path: image_path.clone(),
+                                    rgb_u8: rgb_frame_to_u8_hwc(&frame),
+                                    captions: captions.clone(),
+                                });
+                            }
+                        }
+                        local
+                    }));
+                }
+                let mut out = Vec::with_capacity(meta.len());
+                for h in handles {
+                    if let Ok(local) = h.join() {
+                        out.extend(local);
+                    }
+                }
+                out
+            })
+        };
+
+        let train = decode_split(train_meta);
+        let val = decode_split(val_meta);
+        let test = decode_split(test_meta);
+        if train.is_empty() {
+            return Err(WorkspaceError::InvalidConfig(format!(
+                "Flickr30k loader found 0 train images in '{}'",
+                img_dir.display()
+            )));
+        }
+        Ok(Self { train, val, test })
+    }
+}
+
+/// Compact `u8`-backed vision-text sample for [`train_vision_encoder_u8`].
+#[derive(Debug, Clone)]
+pub struct VisionTextPairU8 {
+    pub rgb_u8: Vec<u8>,
+    pub text_embs: Vec<Vec<f32>>,
+}
+
+/// One decoded Google Speech Commands v2 clip (`M28`, `R-069`).
+#[derive(Debug, Clone)]
+pub struct SpeechCommandRecord {
+    pub rel_path: String,
+    pub target: usize,
+    pub label: String,
+    pub mel_40x64: Vec<f32>,
+}
+
+/// Parsed Google Speech Commands v2 dataset (`35` spoken words) with strict official
+/// `testing_list.txt` and `validation_list.txt` isolation.
+#[derive(Debug, Clone)]
+pub struct SpeechCommandsDataset {
+    pub train: Vec<SpeechCommandRecord>,
+    pub test: Vec<SpeechCommandRecord>,
+    pub categories: Vec<String>,
+}
+
+fn load_split_list_set(path: &Path) -> HashSet<String> {
+    fs::read_to_string(path)
+        .map(|raw| {
+            raw.lines()
+                .map(|l| l.trim().replace('\\', "/"))
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+impl SpeechCommandsDataset {
+    /// Loads Google Speech Commands v2 (`{dataset_root}/speech_commands_v2`) across 35 spoken
+    /// words using up to 4 CPU workers. Official `testing_list.txt` clips enter `test`; both
+    /// `testing_list.txt` and `validation_list.txt` are strictly excluded from `train`.
+    pub fn load(
+        dataset_root: &Path,
+        max_train_per_class: usize,
+        max_test_per_class: usize,
+    ) -> Result<Self, WorkspaceError> {
+        let sc_dir = dataset_root.join("speech_commands_v2");
+        if !sc_dir.is_dir() {
+            return Err(WorkspaceError::Store(format!(
+                "missing Speech Commands v2 directory '{}'",
+                sc_dir.display()
+            )));
+        }
+        let test_set = load_split_list_set(&sc_dir.join("testing_list.txt"));
+        let val_set = load_split_list_set(&sc_dir.join("validation_list.txt"));
+
+        let mut categories: Vec<String> = Vec::new();
+        let entries = fs::read_dir(&sc_dir).map_err(|e| {
+            WorkspaceError::Store(format!("failed reading '{}': {e}", sc_dir.display()))
+        })?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if !name.starts_with('_') && !name.starts_with('.') {
+                    categories.push(name.to_string());
+                }
+            }
+        }
+        categories.sort();
+        if categories.is_empty() {
+            return Err(WorkspaceError::InvalidConfig(
+                "Speech Commands v2 found 0 class directories".to_string(),
+            ));
+        }
+
+        let mut train_jobs: Vec<(String, PathBuf, usize, String)> = Vec::new();
+        let mut test_jobs: Vec<(String, PathBuf, usize, String)> = Vec::new();
+
+        for (cls_idx, label) in categories.iter().enumerate() {
+            let cls_dir = sc_dir.join(label);
+            let Ok(files) = fs::read_dir(&cls_dir) else {
+                continue;
+            };
+            let mut wav_names: Vec<String> = files
+                .flatten()
+                .filter_map(|e| {
+                    let n = e.file_name().to_str()?.to_string();
+                    (n.ends_with(".wav") && !n.starts_with("._")).then_some(n)
+                })
+                .collect();
+            wav_names.sort();
+
+            let mut tr_taken = 0usize;
+            let mut te_taken = 0usize;
+            for fname in wav_names {
+                let rel = format!("{label}/{fname}");
+                let full = cls_dir.join(&fname);
+                if test_set.contains(&rel) {
+                    if te_taken < max_test_per_class {
+                        test_jobs.push((rel, full, cls_idx, label.clone()));
+                        te_taken += 1;
+                    }
+                } else if !val_set.contains(&rel) && tr_taken < max_train_per_class {
+                    train_jobs.push((rel, full, cls_idx, label.clone()));
+                    tr_taken += 1;
+                }
+            }
+        }
+
+        let decode_jobs =
+            |jobs: Vec<(String, PathBuf, usize, String)>| -> Vec<SpeechCommandRecord> {
+                if jobs.is_empty() {
+                    return Vec::new();
+                }
+                let workers = 4usize.min(jobs.len()).max(1);
+                let chunk_sz = jobs.len().div_ceil(workers);
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for chunk in jobs.chunks(chunk_sz) {
+                        handles.push(scope.spawn(move || {
+                            let mut local = Vec::with_capacity(chunk.len());
+                            for (rel_path, path, target, label) in chunk {
+                                if let Ok((samples, sr)) = read_wav_mono(path) {
+                                    let mel_40x64 = waveform_to_log_mel_40x64(&samples, sr);
+                                    local.push(SpeechCommandRecord {
+                                        rel_path: rel_path.clone(),
+                                        target: *target,
+                                        label: label.clone(),
+                                        mel_40x64,
+                                    });
+                                }
+                            }
+                            local
+                        }));
+                    }
+                    let mut out = Vec::with_capacity(jobs.len());
+                    for h in handles {
+                        if let Ok(local) = h.join() {
+                            out.extend(local);
+                        }
+                    }
+                    out
+                })
+            };
+
+        let train = decode_jobs(train_jobs);
+        let test = decode_jobs(test_jobs);
+        if test.is_empty() {
+            return Err(WorkspaceError::InvalidConfig(
+                "Speech Commands v2 produced empty official test split".to_string(),
+            ));
+        }
+        Ok(Self {
+            train,
+            test,
+            categories,
+        })
+    }
+}
+
+/// Evaluates [`NeuralVisionEncoder`] on compact `u8` samples without holding all `f32` CHWs in RAM.
+fn evaluate_vision_only_u8(
+    model: &NeuralVisionEncoder,
+    samples: &[VisionTextPairU8],
+    device: &Device,
+) -> Result<(f32, f32, f32, f32), WorkspaceError> {
+    let dim = model.dim();
+    let infer_device = device.clone().without_autodiff();
+    let valid = model.clone().valid().to_device(&infer_device);
+    let mut img_embs = Vec::with_capacity(samples.len() * dim);
+    let mut txt_embs = Vec::with_capacity(samples.len() * dim);
+    for chunk in samples.chunks(128) {
+        let mut img_flat = Vec::with_capacity(chunk.len() * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE);
+        for s in chunk {
+            rgb_u8_hwc_to_chw_into(&s.rgb_u8, &mut img_flat);
+            if let Some(first_txt) = s.text_embs.first() {
+                txt_embs.extend_from_slice(first_txt);
+            } else {
+                txt_embs.extend(std::iter::repeat_n(0.0f32, dim));
+            }
+        }
+        let batch_emb = valid.encode_chw_batch(&img_flat, chunk.len(), &infer_device)?;
+        img_embs.extend_from_slice(&batch_emb);
+    }
+    Ok(retrieval_recalls_and_cos(&img_embs, &txt_embs, dim))
+}
+
+/// Trains [`NeuralVisionEncoder`] on compact `u8` Flickr30k image-caption pairs (zero COCO images!)
+/// using symmetric InfoNCE, direct alignment, `U-JEPA` predictive alignment, and correlated SIGReg.
+pub fn train_vision_encoder_u8(
+    model: NeuralVisionEncoder,
+    train_samples: &[VisionTextPairU8],
+    val_samples: &[VisionTextPairU8],
+    cfg: &EncoderTrainConfig,
+    device: &Device,
+    mut on_epoch: impl FnMut(&EncoderEpochReport),
+) -> Result<(NeuralVisionEncoder, Vec<EncoderEpochReport>), WorkspaceError> {
+    if train_samples.len() < 2 || val_samples.is_empty() || cfg.epochs == 0 {
+        return Err(WorkspaceError::InvalidConfig(
+            "train_vision_encoder_u8 requires >=2 train samples, >=1 val sample, and epochs > 0"
+                .to_string(),
+        ));
+    }
+    let dim = model.dim();
+    let train_device = device.clone().autodiff();
+    let mut model = model.valid().to_device(&train_device).train();
+    let mut opt = AdamWConfig::new()
+        .with_weight_decay(cfg.weight_decay)
+        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
+        .init();
+    let ce = CrossEntropyLossConfig::new().init(&train_device);
+
+    let mut order: Vec<usize> = (0..train_samples.len()).collect();
+    let mut rng = 0x9e37_79b9_2828_5678u64;
+    let mut step_counter = 0u64;
+    let mut reports = Vec::with_capacity(cfg.epochs);
+    let scale_target = (dim as f32).sqrt();
+    let img_stride = 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+
+    for epoch in 0..cfg.epochs {
+        let start = Instant::now();
+        let prog = if cfg.epochs <= 1 {
+            1.0
+        } else {
+            epoch as f64 / ((cfg.epochs - 1) as f64)
+        };
+        let lr = cfg.min_lr
+            + 0.5 * (cfg.max_lr - cfg.min_lr) * (1.0 + (std::f64::consts::PI * prog).cos());
+        shuffle_indices(&mut order, &mut rng);
+
+        let mut loss_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut con_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut pred_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut sig_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut steps = 0usize;
+
+        for batch in order.chunks(cfg.batch_size.max(2)) {
+            if batch.len() < 2 {
+                continue;
+            }
+            let b = batch.len();
+            let mut img_flat = Vec::with_capacity(b * img_stride);
+            let mut txt_flat = Vec::with_capacity(b * dim);
+            for &idx in batch {
+                let sample = &train_samples[idx];
+                rgb_u8_hwc_to_chw_into(&sample.rgb_u8, &mut img_flat);
+                let cap_idx = (next_u64(&mut rng) as usize) % sample.text_embs.len().max(1);
+                if let Some(emb) = sample.text_embs.get(cap_idx) {
+                    txt_flat.extend_from_slice(emb);
+                } else {
+                    txt_flat.extend(std::iter::repeat_n(0.0f32, dim));
+                }
+            }
+            augment_vision_batch(&mut img_flat, b, &mut rng);
+
+            let imgs_t = Tensor::<4>::from_data(
+                TensorData::new(img_flat, [b, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE]),
+                &train_device,
+            );
+            let txt_t = Tensor::<2>::from_data(TensorData::new(txt_flat, [b, dim]), &train_device);
+            let (z_vis, raw_z, pred_txt) = model.forward_all(imgs_t);
+
+            let logits = z_vis.clone().matmul(txt_t.clone().transpose()) * cfg.temperature_inv;
+            let labels = Tensor::<1, Int>::arange(0..(b as i64), &train_device);
+            let loss_con = (ce.forward(logits.clone(), labels.clone())
+                + ce.forward(logits.transpose(), labels))
+                * 0.5;
+            let loss_direct = (z_vis * txt_t.clone())
+                .sum_dim(1)
+                .mul_scalar(-1.0)
+                .add_scalar(1.0)
+                .mean();
+            let loss_pred = (pred_txt * txt_t.clone())
+                .sum_dim(1)
+                .mul_scalar(-1.0)
+                .add_scalar(1.0)
+                .mean();
+            let loss_sig = compute_correlated_sigreg_loss(
+                raw_z,
+                txt_t.mul_scalar(scale_target),
+                cfg.target_rho,
+                cfg.sigreg_slices,
+                9100u64.wrapping_add(step_counter.wrapping_mul(131)),
+            );
+            let total = loss_con.clone()
+                + loss_direct * 0.35
+                + loss_pred.clone() * cfg.lambda_pred_align
+                + loss_sig.clone() * cfg.lambda_corr_sigreg;
+
+            loss_acc = loss_acc + total.clone().detach();
+            con_acc = con_acc + loss_con.detach();
+            pred_acc = pred_acc + loss_pred.detach();
+            sig_acc = sig_acc + loss_sig.detach();
+            steps += 1;
+            step_counter += 1;
+
+            let grads = total.backward();
+            let gp = GradientsParams::from_grads(grads, &model);
+            model = opt.step(lr, model, gp);
+        }
+
+        let packed = Tensor::cat(vec![loss_acc, con_acc, pred_acc, sig_acc], 0)
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        let eval = evaluate_vision_only_u8(&model, val_samples, device)?;
+        let denom = steps.max(1) as f32;
+        let rep = EncoderEpochReport {
+            epoch: epoch + 1,
+            train_loss: packed.first().copied().unwrap_or(0.0) / denom,
+            train_contrastive: packed.get(1).copied().unwrap_or(0.0) / denom,
+            train_pred_align: packed.get(2).copied().unwrap_or(0.0) / denom,
+            train_sigreg: packed.get(3).copied().unwrap_or(0.0) / denom,
+            val_metric_top1: eval.0,
+            val_mean_pos_cos: eval.3,
+            learning_rate: lr,
+            elapsed_secs: start.elapsed().as_secs_f64(),
+        };
+        on_epoch(&rep);
+        reports.push(rep);
+    }
+
+    Ok((model.valid().to_device(&device.clone().without_autodiff()), reports))
+}
+
+/// Evaluates [`NeuralAudioEncoder`] on a subset of classes `class_offset..class_offset+num_subset`.
+pub fn evaluate_audio_subset(
+    model: &NeuralAudioEncoder,
+    clips: &[AudioClassSample],
+    subset_class_embs: &[Vec<f32>],
+    class_offset: usize,
+    device: &Device,
+) -> Result<(f32, f32, f32), WorkspaceError> {
+    if clips.is_empty() || subset_class_embs.is_empty() {
+        return Ok((0.0, 0.0, 0.0));
+    }
+    let dim = model.dim();
+    let infer_device = device.clone().without_autodiff();
+    let valid = model.clone().valid().to_device(&infer_device);
+    let mut mel_flat = Vec::with_capacity(clips.len() * AUDIO_MEL_BANDS * AUDIO_TIME_FRAMES);
+    for c in clips {
+        mel_flat.extend_from_slice(&c.mel_40x64);
+    }
+    let mut embs = Vec::with_capacity(clips.len() * dim);
+    let mel_stride = AUDIO_MEL_BANDS * AUDIO_TIME_FRAMES;
+    for chunk in clips.chunks(128) {
+        let mut sub_flat = Vec::with_capacity(chunk.len() * mel_stride);
+        for c in chunk {
+            sub_flat.extend_from_slice(&c.mel_40x64);
+        }
+        let z = valid.encode_mel_batch(&sub_flat, chunk.len(), &infer_device)?;
+        embs.extend_from_slice(&z);
+    }
+    let _ = mel_flat;
+    let mut top1 = 0usize;
+    let mut top5 = 0usize;
+    let mut cos_sum = 0.0f32;
+    let mut total = 0usize;
+    for (i, clip) in clips.iter().enumerate() {
+        let local_cls = clip.class_idx.saturating_sub(class_offset);
+        if local_cls >= subset_class_embs.len() {
+            continue;
+        }
+        let z = &embs[i * dim..(i + 1) * dim];
+        let tgt = cosine_similarity(z, &subset_class_embs[local_cls]);
+        let higher = subset_class_embs
+            .iter()
+            .filter(|ce| cosine_similarity(z, ce) > tgt + 1e-6)
+            .count();
+        if higher == 0 {
+            top1 += 1;
+        }
+        if higher < 5 {
+            top5 += 1;
+        }
+        cos_sum += tgt;
+        total += 1;
+    }
+    let n = total.max(1) as f32;
+    Ok((top1 as f32 / n, top5 as f32 / n, cos_sum / n))
+}
+
+/// Trains a single unified [`NeuralAudioEncoder`] jointly on ESC-50 (Folds 1–4, 50 classes) and
+/// Google Speech Commands v2 (`train`, 35 spoken words -> 85 total classes) with balanced 50/50
+/// domain batching so neither dataset drowns out the other (`M28`).
+#[allow(clippy::too_many_arguments)]
+pub fn train_audio_encoder_joint(
+    model: NeuralAudioEncoder,
+    esc_train: &[AudioClassSample],
+    speech_train: &[AudioClassSample],
+    val_esc: &[AudioClassSample],
+    val_speech: &[AudioClassSample],
+    all_class_text_embs: &[Vec<f32>],
+    esc_num_classes: usize,
+    cfg: &EncoderTrainConfig,
+    device: &Device,
+    mut on_epoch: impl FnMut(&EncoderEpochReport),
+) -> Result<(NeuralAudioEncoder, Vec<EncoderEpochReport>), WorkspaceError> {
+    if esc_train.len() < 2
+        || speech_train.len() < 2
+        || all_class_text_embs.len() <= esc_num_classes
+        || cfg.epochs == 0
+    {
+        return Err(WorkspaceError::InvalidConfig(
+            "train_audio_encoder_joint requires non-empty ESC-50 + Speech Commands splits".to_string(),
+        ));
+    }
+    let dim = model.dim();
+    let num_classes = all_class_text_embs.len();
+    let train_device = device.clone().autodiff();
+    let mut model = model.valid().to_device(&train_device).train();
+    let mut opt = AdamWConfig::new()
+        .with_weight_decay(cfg.weight_decay)
+        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
+        .init();
+    let ce = CrossEntropyLossConfig::new().init(&train_device);
+
+    let mut c_flat = Vec::with_capacity(num_classes * dim);
+    for emb in all_class_text_embs {
+        c_flat.extend_from_slice(emb);
+    }
+    let class_matrix_t =
+        Tensor::<2>::from_data(TensorData::new(c_flat, [num_classes, dim]), &train_device)
+            .transpose();
+
+    let mut esc_order: Vec<usize> = (0..esc_train.len()).collect();
+    let mut sp_order: Vec<usize> = (0..speech_train.len()).collect();
+    let mut rng = 0x55aa_2828_7711_9900u64;
+    let mut step_counter = 0u64;
+    let mut reports = Vec::with_capacity(cfg.epochs);
+    let scale_target = (dim as f32).sqrt();
+    let mel_stride = AUDIO_MEL_BANDS * AUDIO_TIME_FRAMES;
+    let half_b = (cfg.batch_size / 2).max(2);
+    // Drive epoch steps by Speech Commands coverage while cycling ESC-50 cleanly (50/50 per batch).
+    let steps_per_epoch = (speech_train.len() / half_b).max(esc_train.len() / half_b).max(1);
+
+    for epoch in 0..cfg.epochs {
+        let start = Instant::now();
+        let prog = if cfg.epochs <= 1 {
+            1.0
+        } else {
+            epoch as f64 / ((cfg.epochs - 1) as f64)
+        };
+        let lr = cfg.min_lr
+            + 0.5 * (cfg.max_lr - cfg.min_lr) * (1.0 + (std::f64::consts::PI * prog).cos());
+        shuffle_indices(&mut esc_order, &mut rng);
+        shuffle_indices(&mut sp_order, &mut rng);
+
+        let mut loss_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut con_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut pred_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut sig_acc = Tensor::<1>::zeros([1], &train_device);
+
+        for step in 0..steps_per_epoch {
+            let b = half_b * 2;
+            let mut mel_flat = Vec::with_capacity(b * mel_stride);
+            let mut labels_i32 = Vec::with_capacity(b);
+            let mut txt_flat = Vec::with_capacity(b * dim);
+
+            for j in 0..half_b {
+                let e_idx = esc_order[(step * half_b + j) % esc_order.len()];
+                let rec = &esc_train[e_idx];
+                mel_flat.extend_from_slice(&rec.mel_40x64);
+                let cls = rec.class_idx.min(num_classes - 1);
+                labels_i32.push(i32::try_from(cls).unwrap_or(0));
+                txt_flat.extend_from_slice(&all_class_text_embs[cls]);
+            }
+            for j in 0..half_b {
+                let s_idx = sp_order[(step * half_b + j) % sp_order.len()];
+                let rec = &speech_train[s_idx];
+                mel_flat.extend_from_slice(&rec.mel_40x64);
+                let cls = rec.class_idx.min(num_classes - 1);
+                labels_i32.push(i32::try_from(cls).unwrap_or(0));
+                txt_flat.extend_from_slice(&all_class_text_embs[cls]);
+            }
+            augment_audio_batch(&mut mel_flat, b, &mut rng);
+
+            let mel_t = Tensor::<4>::from_data(
+                TensorData::new(mel_flat, [b, 1, AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES]),
+                &train_device,
+            );
+            let txt_t = Tensor::<2>::from_data(TensorData::new(txt_flat, [b, dim]), &train_device);
+            let labels_t =
+                Tensor::<1, Int>::from_ints(TensorData::new(labels_i32, [b]), &train_device);
+            let (z_aud, raw_z, pred_txt) = model.forward_all(mel_t);
+
+            let logits = z_aud.clone().matmul(class_matrix_t.clone()) * cfg.temperature_inv;
+            let loss_ce = ce.forward(logits, labels_t);
+            let loss_direct = (z_aud * txt_t.clone())
+                .sum_dim(1)
+                .mul_scalar(-1.0)
+                .add_scalar(1.0)
+                .mean();
+            let loss_pred = (pred_txt * txt_t.clone())
+                .sum_dim(1)
+                .mul_scalar(-1.0)
+                .add_scalar(1.0)
+                .mean();
+            let loss_sig = compute_correlated_sigreg_loss(
+                raw_z,
+                txt_t.mul_scalar(scale_target),
+                cfg.target_rho,
+                cfg.sigreg_slices,
+                8300u64.wrapping_add(step_counter.wrapping_mul(131)),
+            );
+            let total = loss_ce.clone()
+                + loss_direct * 0.35
+                + loss_pred.clone() * cfg.lambda_pred_align
+                + loss_sig.clone() * cfg.lambda_corr_sigreg;
+
+            loss_acc = loss_acc + total.clone().detach();
+            con_acc = con_acc + loss_ce.detach();
+            pred_acc = pred_acc + loss_pred.detach();
+            sig_acc = sig_acc + loss_sig.detach();
+            step_counter += 1;
+
+            let grads = total.backward();
+            let gp = GradientsParams::from_grads(grads, &model);
+            model = opt.step(lr, model, gp);
+        }
+
+        let packed = Tensor::cat(vec![loss_acc, con_acc, pred_acc, sig_acc], 0)
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+
+        let (esc_top1, _, esc_cos) = evaluate_audio_subset(
+            &model,
+            val_esc,
+            &all_class_text_embs[..esc_num_classes],
+            0,
+            device,
+        )?;
+        let (sp_top1, _, sp_cos) = evaluate_audio_subset(
+            &model,
+            val_speech,
+            &all_class_text_embs[esc_num_classes..],
+            esc_num_classes,
+            device,
+        )?;
+        let denom = steps_per_epoch as f32;
+        let rep = EncoderEpochReport {
+            epoch: epoch + 1,
+            train_loss: packed.first().copied().unwrap_or(0.0) / denom,
+            train_contrastive: packed.get(1).copied().unwrap_or(0.0) / denom,
+            train_pred_align: packed.get(2).copied().unwrap_or(0.0) / denom,
+            train_sigreg: packed.get(3).copied().unwrap_or(0.0) / denom,
+            val_metric_top1: 0.5 * (esc_top1 + sp_top1),
+            val_mean_pos_cos: 0.5 * (esc_cos + sp_cos),
+            learning_rate: lr,
+            elapsed_secs: start.elapsed().as_secs_f64(),
+        };
+        on_epoch(&rep);
+        reports.push(rep);
+    }
+
+    Ok((model.valid().to_device(&device.clone().without_autodiff()), reports))
+}
+
+fn is_negclip_stopword(w: &str) -> bool {
+    matches!(
+        w,
+        "a" | "an"
+            | "the"
+            | "and"
+            | "or"
+            | "of"
+            | "in"
+            | "on"
+            | "at"
+            | "to"
+            | "for"
+            | "with"
+            | "by"
+            | "from"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "that"
+            | "this"
+            | "it"
+            | "its"
+            | "as"
+            | "his"
+            | "her"
+            | "their"
+    )
+}
+
+/// Synthesizes a compositional hard-negative caption (`NegCLIP`, Yuksekgonul et al., ICLR 2023,
+/// `R-067`) by swapping two content words (`mode % 3 == 0`), replacing a content word with one
+/// from `donor_caption` (`mode % 3 == 1`), or adding a spurious phrase (`mode % 3 == 2`).
+pub fn synthesize_negclip_caption(
+    caption: &str,
+    donor_caption: &str,
+    mode: u64,
+    rng: &mut u64,
+) -> String {
+    let mut words: Vec<String> = caption
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'').to_string())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() {
+        return format!("unrelated {donor_caption}");
+    }
+    let content_idxs: Vec<usize> = words
+        .iter()
+        .enumerate()
+        .filter_map(|(i, w)| {
+            let low = w.to_lowercase();
+            (low.len() >= 3 && !is_negclip_stopword(&low)).then_some(i)
+        })
+        .collect();
+    let existing_low: HashSet<String> = words.iter().map(|w| w.to_lowercase()).collect();
+    let donor_words: Vec<String> = donor_caption
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'').to_string())
+        .filter(|w| {
+            let low = w.to_lowercase();
+            low.len() >= 3 && !is_negclip_stopword(&low) && !existing_low.contains(&low)
+        })
+        .collect();
+
+    match mode % 4 {
+        0 if content_idxs.len() >= 2 => {
+            let a = (next_u64(rng) as usize) % content_idxs.len();
+            let mut b = (next_u64(rng) as usize) % (content_idxs.len() - 1);
+            if b >= a {
+                b += 1;
+            }
+            let ia = content_idxs[a];
+            let ib = content_idxs[b];
+            words.swap(ia, ib);
+            words.join(" ")
+        }
+        1 if !content_idxs.is_empty() && !donor_words.is_empty() => {
+            let target = content_idxs[(next_u64(rng) as usize) % content_idxs.len()];
+            let repl = &donor_words[(next_u64(rng) as usize) % donor_words.len()];
+            words[target] = repl.clone();
+            words.join(" ")
+        }
+        2 if !donor_words.is_empty() => {
+            let add_w = &donor_words[(next_u64(rng) as usize) % donor_words.len()];
+            let preps = ["with a", "near the", "and a"];
+            let prep = preps[(next_u64(rng) as usize) % preps.len()];
+            format!("{} {prep} {add_w}", words.join(" "))
+        }
+        3 if !content_idxs.is_empty() && !donor_words.is_empty() => {
+            let target = content_idxs[(next_u64(rng) as usize) % content_idxs.len()];
+            let add_w = &donor_words[(next_u64(rng) as usize) % donor_words.len()];
+            words.insert(target, add_w.clone());
+            words.join(" ")
+        }
+        _ if !donor_words.is_empty() => {
+            let add_w = &donor_words[(next_u64(rng) as usize) % donor_words.len()];
+            format!("{} with a {add_w}", words.join(" "))
+        }
+        _ => {
+            words.reverse();
+            words.join(" ")
+        }
+    }
+}
+
+/// Stage 2 Joint Multimodal Co-Alignment with **NegCLIP** compositional hard negatives (`R-067`)
+/// trained strictly on **Flickr30k** (`train`) + **ESC-50** (Folds 1–4) + **Google Speech Commands v2**
+/// (`train`) + **WordNet anchors** — leaving **100% of COCO val2017 & SugarCrepe strictly unseen**.
+#[allow(clippy::too_many_arguments)]
+pub fn coalign_multimodal_encoders_m28(
+    definition: DefinitionProjector,
+    vision: NeuralVisionEncoder,
+    audio: NeuralAudioEncoder,
+    flickr_train: &[FlickrImageRecord],
+    esc_train: &[Esc50ClipRecord],
+    speech_train: &[SpeechCommandRecord],
+    all_audio_glosses: &[String],
+    esc_num_classes: usize,
+    anchor_glosses: &[String],
+    cfg: &CoAlignConfig,
+    device: &Device,
+    mut on_epoch: impl FnMut(&CoAlignEpochReport),
+) -> Result<
+    (
+        DefinitionProjector,
+        NeuralVisionEncoder,
+        NeuralAudioEncoder,
+        CoAlignReport,
+    ),
+    WorkspaceError,
+> {
+    if cfg.epochs == 0
+        || flickr_train.len() < 2
+        || esc_train.len() < 2
+        || speech_train.len() < 2
+        || all_audio_glosses.len() <= esc_num_classes
+    {
+        return Err(WorkspaceError::InvalidConfig(
+            "coalign_multimodal_encoders_m28 requires valid Flickr30k, ESC-50, and Speech Commands splits"
+                .to_string(),
+        ));
+    }
+    let dim = vision.dim();
+    let infer_device = device.clone().without_autodiff();
+    let orig_def = definition.valid().to_device(&infer_device);
+    let orig_vis = vision.valid().to_device(&infer_device);
+    let orig_aud = audio.valid().to_device(&infer_device);
+    let anchor_targets = encode_gloss_matrix_valid(&orig_def, anchor_glosses, dim, &infer_device)?;
+
+    let train_device = device.clone().autodiff();
+    let mut def_m = orig_def.clone().to_device(&train_device).train();
+    let mut vis_m = orig_vis.clone().to_device(&train_device).train();
+    let mut aud_m = orig_aud.clone().to_device(&train_device).train();
+
+    let mut opt_vis = AdamWConfig::new()
+        .with_weight_decay(cfg.weight_decay)
+        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
+        .init();
+    let mut opt_aud = AdamWConfig::new()
+        .with_weight_decay(cfg.weight_decay)
+        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
+        .init();
+    let mut opt_def = AdamWConfig::new()
+        .with_weight_decay(cfg.weight_decay)
+        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
+        .init();
+    let ce = CrossEntropyLossConfig::new().init(&train_device);
+
+    let mut fl_order: Vec<usize> = (0..flickr_train.len()).collect();
+    let mut esc_order: Vec<usize> = (0..esc_train.len()).collect();
+    let mut sp_order: Vec<usize> = (0..speech_train.len()).collect();
+    let mut anc_order: Vec<usize> = (0..anchor_glosses.len().min(anchor_targets.len())).collect();
+    let mut rng = 0xc0a1_2828_2026_512du64;
+    let mut step_counter = 0u64;
+    let mut epoch_reports = Vec::with_capacity(cfg.epochs);
+
+    let img_stride = 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+    let mel_stride = AUDIO_MEL_BANDS * AUDIO_TIME_FRAMES;
+    let batch_sz = cfg.batch_size.max(2);
+    let half_aud = (batch_sz / 2).max(2);
+    let num_cats = all_audio_glosses.len();
+    let cat_refs: Vec<&str> = all_audio_glosses.iter().map(String::as_str).collect();
+
+    for epoch in 0..cfg.epochs {
+        let start = Instant::now();
+        let prog = if cfg.epochs <= 1 {
+            1.0
+        } else {
+            epoch as f64 / ((cfg.epochs - 1) as f64)
+        };
+        let cos_w = 0.5 * (1.0 + (std::f64::consts::PI * prog).cos());
+        let cur_enc_lr = cfg.enc_lr * (0.15 + 0.85 * cos_w);
+        let cur_text_lr = cfg.text_lr * (0.15 + 0.85 * cos_w);
+
+        shuffle_indices(&mut fl_order, &mut rng);
+        shuffle_indices(&mut esc_order, &mut rng);
+        shuffle_indices(&mut sp_order, &mut rng);
+        shuffle_indices(&mut anc_order, &mut rng);
+
+        let mut total_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut vis_con_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut aud_con_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut anc_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut sig_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut steps = 0usize;
+
+        for (step_idx, fl_chunk) in fl_order.chunks(batch_sz).enumerate() {
+            if fl_chunk.len() < 2 {
+                continue;
+            }
+            let b_vis = fl_chunk.len();
+            let mut img_flat = Vec::with_capacity(b_vis * img_stride);
+            let mut pos_caps: Vec<String> = Vec::with_capacity(b_vis);
+            for &idx in fl_chunk {
+                let rec = &flickr_train[idx];
+                rgb_u8_hwc_to_chw_into(&rec.rgb_u8, &mut img_flat);
+                let cap = if rec.captions.is_empty() {
+                    "object scene".to_string()
+                } else {
+                    let ci = (next_u64(&mut rng) as usize) % rec.captions.len();
+                    rec.captions[ci].clone()
+                };
+                pos_caps.push(cap);
+            }
+            let mut neg_caps: Vec<String> = Vec::with_capacity(b_vis);
+            for i in 0..b_vis {
+                let donor = &pos_caps[(i + 1 + ((next_u64(&mut rng) as usize) % (b_vis - 1))) % b_vis];
+                neg_caps.push(synthesize_negclip_caption(
+                    &pos_caps[i],
+                    donor,
+                    step_counter + i as u64,
+                    &mut rng,
+                ));
+            }
+            let mut all_caps: Vec<&str> = Vec::with_capacity(b_vis * 2);
+            for c in &pos_caps {
+                all_caps.push(c.as_str());
+            }
+            for c in &neg_caps {
+                all_caps.push(c.as_str());
+            }
+
+            augment_vision_batch(&mut img_flat, b_vis, &mut rng);
+            let imgs_t = Tensor::<4>::from_data(
+                TensorData::new(img_flat, [b_vis, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE]),
+                &train_device,
+            );
+            let (z_vis, raw_vis, pred_vis_txt) = vis_m.forward_all(imgs_t);
+            let (z_txt_all, raw_txt_all) =
+                def_m.forward_with_raw(&build_raw_gloss_batch(&all_caps, &train_device));
+            let z_txt_pos = z_txt_all.clone().slice([0..b_vis, 0..dim]);
+            let raw_txt_pos = raw_txt_all.slice([0..b_vis, 0..dim]);
+
+            // NegCLIP asymmetric image-to-[pos; neg] CE + text-to-image CE on positives,
+            // plus explicit 2-way pairwise hard-negative compositional margin loss (R-067).
+            let logits_i2t =
+                z_vis.clone().matmul(z_txt_all.clone().transpose()) * cfg.temperature_inv;
+            let logits_t2i =
+                z_txt_pos.clone().matmul(z_vis.clone().transpose()) * cfg.temperature_inv;
+            let labels_v = Tensor::<1, Int>::arange(0..(b_vis as i64), &train_device);
+            let loss_vis_con =
+                (ce.forward(logits_i2t, labels_v.clone()) + ce.forward(logits_t2i, labels_v)) * 0.5;
+            let z_txt_neg = z_txt_all.slice([b_vis..(b_vis * 2), 0..dim]);
+            let sim_pos = (z_vis.clone() * z_txt_pos.clone()).sum_dim(1); // [B, 1]
+            let sim_neg = (z_vis * z_txt_neg).sum_dim(1); // [B, 1]
+            let pair_logits = Tensor::cat(
+                vec![
+                    sim_pos.clone() * cfg.temperature_inv,
+                    sim_neg.add_scalar(0.04) * cfg.temperature_inv,
+                ],
+                1,
+            ); // [B, 2]
+            let pair_labels = Tensor::<1, Int>::zeros([b_vis], &train_device);
+            let loss_hard_neg = ce.forward(pair_logits, pair_labels);
+            let loss_vis_direct = sim_pos.mul_scalar(-1.0).add_scalar(1.0).mean();
+            let loss_vis_pred = (pred_vis_txt * z_txt_pos.detach())
+                .sum_dim(1)
+                .mul_scalar(-1.0)
+                .add_scalar(1.0)
+                .mean();
+            let loss_sig_v = compute_correlated_sigreg_loss(
+                raw_vis,
+                raw_txt_pos,
+                cfg.target_rho,
+                cfg.sigreg_slices,
+                7100u64.wrapping_add(step_counter.wrapping_mul(131)),
+            );
+
+            // Balanced 50/50 ESC-50 + Speech Commands audio-text batch.
+            let b_aud = half_aud * 2;
+            let mut mel_flat = Vec::with_capacity(b_aud * mel_stride);
+            let mut aud_labels = Vec::with_capacity(b_aud);
+            for j in 0..half_aud {
+                let clip = &esc_train[esc_order[(step_idx * half_aud + j) % esc_order.len()]];
+                mel_flat.extend_from_slice(&clip.mel_40x64);
+                aud_labels.push(i32::try_from(clip.target.min(num_cats - 1)).unwrap_or(0));
+            }
+            for j in 0..half_aud {
+                let clip = &speech_train[sp_order[(step_idx * half_aud + j) % sp_order.len()]];
+                mel_flat.extend_from_slice(&clip.mel_40x64);
+                let cls = (esc_num_classes + clip.target).min(num_cats - 1);
+                aud_labels.push(i32::try_from(cls).unwrap_or(0));
+            }
+            augment_audio_batch(&mut mel_flat, b_aud, &mut rng);
+            let mel_t = Tensor::<4>::from_data(
+                TensorData::new(mel_flat, [b_aud, 1, AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES]),
+                &train_device,
+            );
+            let labels_a_t =
+                Tensor::<1, Int>::from_ints(TensorData::new(aud_labels, [b_aud]), &train_device);
+            let (z_aud, raw_aud, pred_aud_txt) = aud_m.forward_all(mel_t);
+            let (z_cat_all, raw_cat_all) =
+                def_m.forward_with_raw(&build_raw_gloss_batch(&cat_refs, &train_device));
+            let logits_a = z_aud.matmul(z_cat_all.clone().transpose()) * cfg.temperature_inv;
+            let loss_aud_con = ce.forward(logits_a, labels_a_t.clone());
+            let z_txt_a = z_cat_all.select(0, labels_a_t.clone());
+            let raw_txt_a = raw_cat_all.select(0, labels_a_t);
+            let loss_aud_pred = (pred_aud_txt * z_txt_a.detach())
+                .sum_dim(1)
+                .mul_scalar(-1.0)
+                .add_scalar(1.0)
+                .mean();
+            let loss_sig_a = compute_correlated_sigreg_loss(
+                raw_aud,
+                raw_txt_a,
+                cfg.target_rho,
+                cfg.sigreg_slices,
+                7100u64
+                    .wrapping_add(step_counter.wrapping_mul(131))
+                    .wrapping_add(503),
+            );
+
+            // WordNet Anchor Preservation loss
+            let loss_anchor = if anc_order.is_empty() {
+                Tensor::<1>::zeros([1], &train_device)
+            } else {
+                let anc_n = 32usize.min(anc_order.len());
+                let anc_start = (step_idx * anc_n) % anc_order.len();
+                let mut anc_refs = Vec::with_capacity(anc_n);
+                let mut anc_tgt_flat = Vec::with_capacity(anc_n * dim);
+                for j in 0..anc_n {
+                    let a_idx = anc_order[(anc_start + j) % anc_order.len()];
+                    anc_refs.push(anchor_glosses[a_idx].as_str());
+                    anc_tgt_flat.extend_from_slice(&anchor_targets[a_idx]);
+                }
+                let anc_tgt_t = Tensor::<2>::from_data(
+                    TensorData::new(anc_tgt_flat, [anc_n, dim]),
+                    &train_device,
+                );
+                let z_anc = def_m.forward(&build_raw_gloss_batch(&anc_refs, &train_device));
+                let diff = (z_anc * anc_tgt_t)
+                    .sum_dim(1)
+                    .mul_scalar(-1.0)
+                    .add_scalar(1.0);
+                (diff.clone().square() + diff.mul_scalar(0.5)).mean()
+            };
+
+            let loss_sig = (loss_sig_v + loss_sig_a) * 0.5;
+            let total_loss = (loss_vis_con.clone()
+                + loss_hard_neg * 0.65
+                + loss_vis_direct * 0.20
+                + loss_vis_pred * cfg.lambda_pred_align)
+                + (loss_aud_con.clone() + loss_aud_pred * cfg.lambda_pred_align)
+                + loss_sig.clone() * cfg.lambda_corr_sigreg
+                + loss_anchor.clone() * cfg.lambda_anchor;
+
+            total_acc = total_acc + total_loss.clone().detach();
+            vis_con_acc = vis_con_acc + loss_vis_con.detach();
+            aud_con_acc = aud_con_acc + loss_aud_con.detach();
+            anc_acc = anc_acc + loss_anchor.detach();
+            sig_acc = sig_acc + loss_sig.detach();
+            steps += 1;
+            step_counter += 1;
+
+            let mut grads = total_loss.backward();
+            let gp_vis = GradientsParams::from_module(&mut grads, &vis_m);
+            let gp_aud = GradientsParams::from_module(&mut grads, &aud_m);
+            let gp_def = GradientsParams::from_module(&mut grads, &def_m);
+            vis_m = opt_vis.step(cur_enc_lr, vis_m, gp_vis);
+            aud_m = opt_aud.step(cur_enc_lr, aud_m, gp_aud);
+            def_m = opt_def.step(cur_text_lr, def_m, gp_def);
+        }
+
+        let packed = Tensor::cat(
+            vec![total_acc, vis_con_acc, aud_con_acc, anc_acc, sig_acc],
+            0,
+        )
+        .try_into_data()
+        .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+        .try_to_vec::<f32>()
+        .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        let def_valid = def_m.clone().valid().to_device(&infer_device);
+        let anchor_cos = eval_definition_anchor_cosine(
+            &def_valid,
+            anchor_glosses,
+            &anchor_targets,
+            dim,
+            &infer_device,
+        )?;
+        let denom = steps.max(1) as f32;
+        let rep = CoAlignEpochReport {
+            epoch: epoch + 1,
+            train_loss: packed.first().copied().unwrap_or(0.0) / denom,
+            vis_con_loss: packed.get(1).copied().unwrap_or(0.0) / denom,
+            aud_con_loss: packed.get(2).copied().unwrap_or(0.0) / denom,
+            anchor_loss: packed.get(3).copied().unwrap_or(0.0) / denom,
+            sigreg_loss: packed.get(4).copied().unwrap_or(0.0) / denom,
+            anchor_cos,
+            enc_lr: cur_enc_lr,
+            text_lr: cur_text_lr,
+            elapsed_secs: start.elapsed().as_secs_f64(),
+        };
+        on_epoch(&rep);
+        epoch_reports.push(rep);
+    }
+
+    let final_anchor_cos = epoch_reports.last().map(|r| r.anchor_cos).unwrap_or(1.0);
+    let rolled_back =
+        !final_anchor_cos.is_finite() || final_anchor_cos < (1.0 - cfg.max_anchor_drift);
+    let epochs_ran = epoch_reports.len();
+
+    if rolled_back {
+        Ok((
+            orig_def,
+            orig_vis,
+            orig_aud,
+            CoAlignReport {
+                epochs_ran,
+                final_anchor_cos,
+                rolled_back: true,
+                epoch_reports,
+            },
+        ))
+    } else {
+        Ok((
+            def_m.valid().to_device(&infer_device),
+            vis_m.valid().to_device(&infer_device),
+            aud_m.valid().to_device(&infer_device),
+            CoAlignReport {
+                epochs_ran,
+                final_anchor_cos,
+                rolled_back: false,
+                epoch_reports,
+            },
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2395,5 +3610,81 @@ mod tests {
         let d0 = encode_gloss_matrix_valid(&def_init, &anchor_glosses[..1], dim, &device).unwrap();
         let d1 = encode_gloss_matrix_valid(&rb_def, &anchor_glosses[..1], dim, &device).unwrap();
         assert!(cosine_similarity(&d0[0], &d1[0]) > 0.99999);
+    }
+
+    #[test]
+    fn rgb_u8_hwc_to_chw_matches_rgb_frame_to_chw() {
+        let mut rgb = Vec::with_capacity(64 * 64 * 3);
+        for i in 0..(64 * 64) {
+            rgb.push((i % 256) as u8);
+            rgb.push(((i * 7) % 256) as u8);
+            rgb.push(((i * 13) % 256) as u8);
+        }
+        let frame = RgbImageFrame::new(64, 64, rgb).expect("frame");
+        let direct = rgb_frame_to_chw(&frame);
+        let compact = rgb_u8_hwc_to_chw(&rgb_frame_to_u8_hwc(&frame));
+        assert_eq!(direct.len(), compact.len());
+        let max_diff = direct
+            .iter()
+            .zip(compact.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 0.015, "u8 roundtrip drift too large: {max_diff}");
+    }
+
+    #[test]
+    fn flickr30k_csv_caption_parser_handles_escaped_json_quotes() {
+        let row = r#""[""Two young guys in green shirts."", ""A man in a blue shirt standing in a garden.""]","[0, 1]",train,1000092795.jpg,0"#;
+        let (caps, split, fname) = parse_flickr30k_csv_row(row).expect("parse row");
+        assert_eq!(split, "train");
+        assert_eq!(fname, "1000092795.jpg");
+        assert_eq!(caps.len(), 2);
+        assert_eq!(caps[0], "Two young guys in green shirts.");
+    }
+
+    #[test]
+    fn synthesize_negclip_caption_generates_distinct_swap_replace_and_add_negatives() {
+        let pos = "a brown dog chases a white cat across the yard";
+        let donor = "two cyclists ride blue bicycles down a mountain road";
+        let mut rng = 42u64;
+        let n_swap = synthesize_negclip_caption(pos, donor, 0, &mut rng);
+        let n_repl = synthesize_negclip_caption(pos, donor, 1, &mut rng);
+        let n_add_obj = synthesize_negclip_caption(pos, donor, 2, &mut rng);
+        let n_add_att = synthesize_negclip_caption(pos, donor, 3, &mut rng);
+        assert_ne!(n_swap, pos);
+        assert_ne!(n_repl, pos);
+        assert_ne!(n_add_obj, pos);
+        assert_ne!(n_add_att, pos);
+        assert!(n_add_obj.len() > pos.len());
+        assert!(n_add_att.len() > pos.len());
+    }
+
+    #[test]
+    fn speech_commands_split_excludes_test_and_val_from_train() {
+        let tmp = std::env::temp_dir().join(format!("noema_sc_split_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let sc = tmp.join("speech_commands_v2");
+        fs::create_dir_all(sc.join("yes")).expect("mkdir yes");
+        fs::create_dir_all(sc.join("no")).expect("mkdir no");
+        fs::create_dir_all(sc.join("_background_noise_")).expect("mkdir bg");
+
+        let wave: Vec<f32> = (0..16_000)
+            .map(|i| 0.3 * (TAU * 440.0 * (i as f32) / 16_000.0).sin())
+            .collect();
+        for cls in ["yes", "no"] {
+            for f in ["train_a.wav", "val_a.wav", "test_a.wav"] {
+                crate::write_wav_pcm16(&sc.join(cls).join(f), &wave, 16_000).expect("write wav");
+            }
+        }
+        fs::write(sc.join("validation_list.txt"), "yes/val_a.wav\nno/val_a.wav\n").expect("val");
+        fs::write(sc.join("testing_list.txt"), "yes/test_a.wav\nno/test_a.wav\n").expect("test");
+
+        let ds = SpeechCommandsDataset::load(&tmp, 10, 10).expect("load sc");
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(ds.categories, vec!["no".to_string(), "yes".to_string()]);
+        assert_eq!(ds.train.len(), 2);
+        assert_eq!(ds.test.len(), 2);
+        assert!(ds.train.iter().all(|r| r.rel_path.ends_with("train_a.wav")));
+        assert!(ds.test.iter().all(|r| r.rel_path.ends_with("test_a.wav")));
     }
 }

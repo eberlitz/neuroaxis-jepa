@@ -103,10 +103,13 @@ pub use model::{
 pub use neural_encoders::{
     AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES, AudioClassSample, AudioEvalReport, CoAlignConfig,
     CoAlignEpochReport, CoAlignReport, CocoImageRecord, CocoValDataset, EncoderEpochReport,
-    EncoderTrainConfig, Esc50ClipRecord, Esc50Dataset, NeuralAudioEncoder,
-    NeuralPerceptualEncoders, NeuralVisionEncoder, VISION_INPUT_SIZE, VisionEvalReport,
-    VisionTextPair, coalign_multimodal_encoders, evaluate_audio_encoder, evaluate_vision_encoder,
-    rgb_frame_to_chw, rgb_frame_to_chw_64, train_audio_encoder, train_vision_encoder,
+    EncoderTrainConfig, Esc50ClipRecord, Esc50Dataset, Flickr30kDataset, FlickrImageRecord,
+    NeuralAudioEncoder, NeuralPerceptualEncoders, NeuralVisionEncoder, SpeechCommandRecord,
+    SpeechCommandsDataset, VISION_INPUT_SIZE, VisionEvalReport, VisionTextPair, VisionTextPairU8,
+    coalign_multimodal_encoders, coalign_multimodal_encoders_m28, evaluate_audio_encoder,
+    evaluate_audio_subset, evaluate_vision_encoder, parse_flickr30k_csv_row, rgb_frame_to_chw,
+    rgb_frame_to_chw_64, rgb_frame_to_u8_hwc, rgb_u8_hwc_to_chw, synthesize_negclip_caption,
+    train_audio_encoder, train_audio_encoder_joint, train_vision_encoder, train_vision_encoder_u8,
     waveform_to_log_mel_40x64,
 };
 pub use neurogenesis::{
