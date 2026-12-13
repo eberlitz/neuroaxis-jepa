@@ -8534,7 +8534,7 @@ fn run_train_encoders(args: &[String]) -> Result<(), String> {
         &aud_cfg,
         &gpu_device,
         |r| {
-            if r.epoch == 1 || r.epoch % 5 == 0 || r.epoch == audio_epochs {
+            if r.epoch == 1 || r.epoch % 2 == 0 || r.epoch == audio_epochs {
                 println!(
                     "Audio Ep {:02}/{:02}  | loss={:.4} (ce={:.4}, pred={:.4}, sig={:.4}) | val_Top1={:.1}% val_cos={:.3} | {:.2}s",
                     r.epoch,
@@ -8710,6 +8710,8 @@ fn run_train_encoders_m28(args: &[String]) -> Result<(), String> {
     let coalign_epochs = parse_usize_flag(args, "--coalign-epochs", 8)?;
     let max_flickr = parse_usize_flag(args, "--max-flickr", 24_000)?;
     let max_speech_per_class = parse_usize_flag(args, "--max-speech-per-class", 250)?;
+    let audio_only = args.iter().any(|a| a == "--audio-only");
+    let vision_only = args.iter().any(|a| a == "--vision-only");
 
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
@@ -8733,66 +8735,81 @@ fn run_train_encoders_m28(args: &[String]) -> Result<(), String> {
         .load_checkpoint(&ground_ckpt)
         .map_err(|e| format!("failed to load grounding checkpoint: {e}"))?;
 
-    // 1. Load Flickr30k (compact u8 RGB) — ZERO COCO images used in training!
-    println!(
-        "=== M28: Loading Flickr30k ({VISION_INPUT_SIZE}x{VISION_INPUT_SIZE} compact u8, max_train={max_flickr}) ==="
-    );
-    let t_fl = Instant::now();
-    let flickr = Flickr30kDataset::load(&datasets_dir, max_flickr, 1014, 1000)
-        .map_err(|e| format!("Flickr30k load failed: {e}"))?;
-    let flickr_train_pairs = encode_flickr_u8_pairs(&grounding_model, &flickr.train, &infer_device)?;
-    let flickr_val_pairs = encode_flickr_u8_pairs(&grounding_model, &flickr.val, &infer_device)?;
-    println!(
-        "Flickr30k ready in {:.2}s: {} train / {} val / {} test photos (ZERO COCO images in training).",
-        t_fl.elapsed().as_secs_f64(),
-        flickr.train.len(),
-        flickr.val.len(),
-        flickr.test.len()
-    );
-
-    let vis_cfg = EncoderTrainConfig {
-        epochs: vision_epochs,
-        batch_size: 128,
-        max_lr: 2.8e-3,
-        min_lr: 2.0e-4,
-        ..EncoderTrainConfig::default()
-    };
     let train_device = gpu_device.clone().autodiff();
-    train_device.seed(42);
-    let vis_init = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &train_device);
-    println!(
-        "\n=== M28 Stage 1 VisionEncoder{DEFAULT_CONCEPT_DIM} on Flickr30k ({vision_epochs} epochs) ==="
-    );
-    let (vis_trained, _) = train_vision_encoder_u8(
-        vis_init,
-        &flickr_train_pairs,
-        &flickr_val_pairs,
-        &vis_cfg,
-        &gpu_device,
-        |r| {
-            if r.epoch == 1 || r.epoch % 4 == 0 || r.epoch == vision_epochs {
-                println!(
-                    "Vision Ep {:02}/{:02} | loss={:.4} (nce={:.4}, pred={:.4}, sig={:.4}) | flickr_val_R@1={:.1}% cos={:.3} | {:.2}s",
-                    r.epoch,
-                    vision_epochs,
-                    r.train_loss,
-                    r.train_contrastive,
-                    r.train_pred_align,
-                    r.train_sigreg,
-                    r.val_metric_top1 * 100.0,
-                    r.val_mean_pos_cos,
-                    r.elapsed_secs
-                );
-            }
-        },
-    )
-    .map_err(|e| format!("M28 vision training failed: {e}"))?;
-    drop(flickr_train_pairs);
-    drop(flickr_val_pairs);
-    vis_trained
-        .save_checkpoint(&vision_ckpt)
-        .map_err(|e| format!("save vision encoder failed: {e}"))?;
-    println!("Saved Stage 1 VisionEncoder{DEFAULT_CONCEPT_DIM}: {}", vision_ckpt.display());
+
+    // 1. Load Flickr30k (compact u8 RGB) — ZERO COCO images used in training!
+    let (flickr_opt, vis_trained_opt) = if !audio_only {
+        println!(
+            "=== M28: Loading Flickr30k ({VISION_INPUT_SIZE}x{VISION_INPUT_SIZE} compact u8, max_train={max_flickr}) ==="
+        );
+        let t_fl = Instant::now();
+        let flickr = Flickr30kDataset::load(&datasets_dir, max_flickr, 1014, 1000)
+            .map_err(|e| format!("Flickr30k load failed: {e}"))?;
+        let flickr_train_pairs = encode_flickr_u8_pairs(&grounding_model, &flickr.train, &infer_device)?;
+        let flickr_val_pairs = encode_flickr_u8_pairs(&grounding_model, &flickr.val, &infer_device)?;
+        println!(
+            "Flickr30k ready in {:.2}s: {} train / {} val / {} test photos (ZERO COCO images in training).",
+            t_fl.elapsed().as_secs_f64(),
+            flickr.train.len(),
+            flickr.val.len(),
+            flickr.test.len()
+        );
+
+        let vis_cfg = EncoderTrainConfig {
+            epochs: vision_epochs,
+            batch_size: 128,
+            max_lr: 2.8e-3,
+            min_lr: 2.0e-4,
+            ..EncoderTrainConfig::default()
+        };
+        train_device.seed(42);
+        let vis_init = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &train_device);
+        println!(
+            "\n=== M28 Stage 1 VisionEncoder{DEFAULT_CONCEPT_DIM} on Flickr30k ({vision_epochs} epochs) ==="
+        );
+        let (vis_trained, _) = train_vision_encoder_u8(
+            vis_init,
+            &flickr_train_pairs,
+            &flickr_val_pairs,
+            &vis_cfg,
+            &gpu_device,
+            |r| {
+                if r.epoch == 1 || r.epoch % 4 == 0 || r.epoch == vision_epochs {
+                    println!(
+                        "Vision Ep {:02}/{:02} | loss={:.4} (nce={:.4}, pred={:.4}, sig={:.4}) | flickr_val_R@1={:.1}% cos={:.3} | {:.2}s",
+                        r.epoch,
+                        vision_epochs,
+                        r.train_loss,
+                        r.train_contrastive,
+                        r.train_pred_align,
+                        r.train_sigreg,
+                        r.val_metric_top1 * 100.0,
+                        r.val_mean_pos_cos,
+                        r.elapsed_secs
+                    );
+                }
+            },
+        )
+        .map_err(|e| format!("M28 vision training failed: {e}"))?;
+        drop(flickr_train_pairs);
+        drop(flickr_val_pairs);
+        vis_trained
+            .save_checkpoint(&vision_ckpt)
+            .map_err(|e| format!("save vision encoder failed: {e}"))?;
+        let bak_dir = data_root.join("checkpoints_pre_m41_backup");
+        let _ = fs::create_dir_all(&bak_dir);
+        let _ = fs::copy(
+            &vision_ckpt,
+            bak_dir.join(format!("vision_encoder_{DEFAULT_CONCEPT_DIM}d.bpk")),
+        );
+        println!("Saved Stage 1 VisionEncoder{DEFAULT_CONCEPT_DIM}: {}", vision_ckpt.display());
+        if vision_only {
+            return Ok(());
+        }
+        (Some(flickr), Some(vis_trained))
+    } else {
+        (None, None)
+    };
 
     // 2. Load ESC-50 (Folds 1..4 train / Fold 5 held-out) + Google Speech Commands v2 (35 words)
     println!("\n=== M28: Loading ESC-50 + Google Speech Commands v2 (85 unified audio classes) ===");
@@ -8844,15 +8861,16 @@ fn run_train_encoders_m28(args: &[String]) -> Result<(), String> {
 
     let aud_cfg = EncoderTrainConfig {
         epochs: audio_epochs,
-        batch_size: 64,
+        batch_size: 128,
         max_lr: 2.5e-3,
-        min_lr: 2.0e-4,
+        min_lr: 1.0e-4,
+        temperature_inv: 32.0,
         ..EncoderTrainConfig::default()
     };
     train_device.seed(108);
     let aud_init = NeuralAudioEncoder::new(DEFAULT_CONCEPT_DIM, &train_device);
     println!(
-        "\n=== M28 Stage 1 Joint AudioEncoder{DEFAULT_CONCEPT_DIM} ({audio_epochs} epochs, 50/50 balanced ESC-50 + SpeechCmd) ==="
+        "\n=== M50 Stage 1 Joint BC-ResNet AudioEncoder{DEFAULT_CONCEPT_DIM} ({audio_epochs} epochs, 25/75 Mixup ESC-50 + SpeechCmd) ==="
     );
     let (aud_trained, _) = train_audio_encoder_joint(
         aud_init,
@@ -8865,7 +8883,7 @@ fn run_train_encoders_m28(args: &[String]) -> Result<(), String> {
         &aud_cfg,
         &gpu_device,
         |r| {
-            if r.epoch == 1 || r.epoch % 5 == 0 || r.epoch == audio_epochs {
+            if r.epoch == 1 || r.epoch % 2 == 0 || r.epoch == audio_epochs {
                 println!(
                     "Audio Ep {:02}/{:02} | loss={:.4} (ce={:.4}, pred={:.4}, sig={:.4}) | joint_val_Top1={:.1}% cos={:.3} | {:.2}s",
                     r.epoch,
@@ -8911,6 +8929,13 @@ fn run_train_encoders_m28(args: &[String]) -> Result<(), String> {
         s_t5 * 100.0,
         s_cos
     );
+    if audio_only {
+        println!("Saved BC-ResNet AudioEncoder{DEFAULT_CONCEPT_DIM}: {}", audio_ckpt.display());
+        return Ok(());
+    }
+    let (Some(flickr), Some(vis_trained)) = (flickr_opt, vis_trained_opt) else {
+        return Ok(());
+    };
 
     // 3. Stage 2 Joint Multimodal Co-Alignment with NegCLIP Hard Negatives (ZERO COCO images!)
     if coalign_epochs > 0 {

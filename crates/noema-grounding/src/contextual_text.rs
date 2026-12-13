@@ -47,9 +47,9 @@ impl ContextualTextConfig {
     pub fn for_dim(dim: usize) -> Self {
         Self {
             dim,
-            d_model: 256,
-            n_heads: 4,
-            d_ff: 512,
+            d_model: 320,
+            n_heads: 8,
+            d_ff: 768,
             max_seq_len: CTX_MAX_SEQ_LEN,
             vocab_buckets: CTX_VOCAB_BUCKETS,
         }
@@ -394,7 +394,7 @@ impl TextTransformerBlock {
     }
 }
 
-/// Plane-1 2-Layer Contextual Self-Attention Text Encoder (`M41`).
+/// Plane-1 3-Layer Contextual Self-Attention Text Encoder (`M41`/`M50`).
 #[derive(Module, Debug)]
 pub struct ContextualTextEncoder {
     token_embed: Embedding,
@@ -403,6 +403,7 @@ pub struct ContextualTextEncoder {
     lex_norm: LayerNorm,
     block1: TextTransformerBlock,
     block2: TextTransformerBlock,
+    block3: TextTransformerBlock,
     final_norm: LayerNorm,
     sent_proj: Linear,
     tok_proj: Linear,
@@ -422,6 +423,7 @@ impl ContextualTextEncoder {
             lex_norm: LayerNormConfig::new(d).init(device),
             block1: TextTransformerBlock::new(d, cfg.n_heads, cfg.d_ff, device),
             block2: TextTransformerBlock::new(d, cfg.n_heads, cfg.d_ff, device),
+            block3: TextTransformerBlock::new(d, cfg.n_heads, cfg.d_ff, device),
             final_norm: LayerNormConfig::new(d).init(device),
             sent_proj: LinearConfig::new(d, cfg.dim).init(device),
             tok_proj: LinearConfig::new(d, cfg.dim).init(device),
@@ -474,7 +476,8 @@ impl ContextualTextEncoder {
 
         let h1 = self.block1.forward(x0, &attn_bias_4d) * mask_3d.clone();
         let h2 = self.block2.forward(h1, &attn_bias_4d) * mask_3d.clone();
-        let h_out = self.final_norm.forward(h2) * mask_3d;
+        let h3 = self.block3.forward(h2, &attn_bias_4d) * mask_3d.clone();
+        let h_out = self.final_norm.forward(h3) * mask_3d;
 
         // Sentence pooling: 0.5 * [CLS] + 0.5 * masked_mean(tokens 1..L).
         let cls_h = h_out

@@ -59,13 +59,13 @@ impl Default for ContextualTextTrainConfig {
     fn default() -> Self {
         Self {
             dim: noema_core::DEFAULT_CONCEPT_DIM,
-            stage1_epochs: 8,
+            stage1_epochs: 10,
             stage2_epochs: 8,
-            max_wiki_sents: 36_000,
-            max_story_sents: 12_000,
-            max_glosses: 36_000,
+            max_wiki_sents: 60_000,
+            max_story_sents: 18_000,
+            max_glosses: 48_000,
             max_flickr: 29_000,
-            batch_size_s1: 128,
+            batch_size_s1: 160,
             batch_size_s2: 80,
             lr_s1: 1.0e-3,
             lr_s2_text: 2.0e-4,
@@ -1416,9 +1416,19 @@ pub fn train_contextual_text_encoder(
     }
 
     // Always start Stage 2 from the clean pre-M41 M28 vision encoder backup when present!
+    // If the backup uses an older encoder schema, gracefully fall back to `vis_ckpt_path` and refresh the backup.
     let mut vis_enc = NeuralVisionEncoder::new(cfg.dim, &train_dev);
     if bak_vis.is_file() {
-        vis_enc = vis_enc.load_checkpoint(&bak_vis)?;
+        match vis_enc.load_checkpoint(&bak_vis) {
+            Ok(loaded) => vis_enc = loaded,
+            Err(_) if vis_ckpt_path.is_file() => {
+                vis_enc = NeuralVisionEncoder::new(cfg.dim, &train_dev)
+                    .load_checkpoint(&vis_ckpt_path)?;
+                let _ = fs::create_dir_all(&backup_dir);
+                let _ = fs::copy(&vis_ckpt_path, &bak_vis);
+            }
+            Err(e) => return Err(e),
+        }
     } else if vis_ckpt_path.is_file() {
         vis_enc = vis_enc.load_checkpoint(&vis_ckpt_path)?;
     }
