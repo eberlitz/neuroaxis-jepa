@@ -9,7 +9,7 @@ use noema_mujoco::MujocoTaskKind;
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  noema-mujoco demo [--task point_mass|reacher|cartpole|walker] [--steps N] [--no-camera]\n  noema-mujoco bench [--tasks point_mass,reacher,cartpole,walker] [--train-episodes N] [--eval-episodes N] [--steps 1000] [--no-camera] [--json PATH]\n  noema-mujoco bridge [--task point_mass|reacher|cartpole|walker] [--bind 127.0.0.1:41002] [--remote 127.0.0.1:41001] [--steps N] [--no-camera]"
+        "Usage:\n  noema-mujoco demo [--task point_mass|reacher|cartpole|walker] [--steps N] [--no-camera]\n  noema-mujoco bench [--tasks point_mass,reacher,cartpole,walker] [--train-episodes N] [--eval-episodes N] [--steps 1000] [--no-camera] [--json PATH]\n  noema-mujoco playground-demo [--no-camera] [--checkpoints DIR] [--export-pairs PATH]\n  noema-mujoco bridge [--task point_mass|reacher|cartpole|walker] [--bind 127.0.0.1:41002] [--remote 127.0.0.1:41001] [--steps N] [--no-camera]"
     );
 }
 
@@ -37,6 +37,7 @@ fn run_cli() -> Result<(), MujocoError> {
         }
         "demo" => run_demo_cmd(&args[1..]),
         "bench" => run_bench_cmd(&args[1..]),
+        "playground-demo" => run_playground_cmd(&args[1..]),
         "bridge" => run_bridge_cmd(&args[1..]),
         other => {
             print_usage();
@@ -131,6 +132,24 @@ fn run_demo_cmd(args: &[String]) -> Result<(), MujocoError> {
         report.min_distance,
         report.control_mean_reward,
         report.all_finite
+    );
+    println!(
+        "  jepa: steps={} quasimetric_coupled={} mean_dispersion={:.4}",
+        report.jepa_steps, report.jepa_quasimetric_coupled, report.jepa_mean_dispersion
+    );
+    println!(
+        "  affect: max_pain={:.3} mean_joy={:.3} final_valence={:.3}",
+        report.affect_max_pain, report.affect_mean_joy, report.affect_final_valence
+    );
+    println!(
+        "  system1: compiled={} mastery={:.2} ticks={} mean_us={:.1} immutable={} nmi={} s2_takeovers={}",
+        report.s1_skill_compiled,
+        report.s1_mastery_agreement,
+        report.s1_ticks,
+        report.s1_mean_latency_us,
+        report.s1_weights_immutable,
+        report.s1_nmi_count,
+        report.s2_takeovers
     );
     Ok(())
 }
@@ -239,6 +258,90 @@ fn run_bench_cmd(args: &[String]) -> Result<(), MujocoError> {
 
 #[cfg(not(feature = "mujoco"))]
 fn run_bench_cmd(_args: &[String]) -> Result<(), MujocoError> {
+    Err(MujocoError::FeatureDisabled)
+}
+
+#[cfg(feature = "mujoco")]
+fn run_playground_cmd(args: &[String]) -> Result<(), MujocoError> {
+    use std::path::PathBuf;
+
+    let mut enable_camera = true;
+    let mut checkpoint_dir: Option<PathBuf> = None;
+    let mut export_pairs: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--no-camera" => {
+                enable_camera = false;
+            }
+            "--checkpoints" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    MujocoError::Physics("--checkpoints requires a directory path".to_string())
+                })?;
+                checkpoint_dir = Some(PathBuf::from(val));
+            }
+            "--export-pairs" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    MujocoError::Physics("--export-pairs requires a file path".to_string())
+                })?;
+                export_pairs = Some(PathBuf::from(val));
+            }
+            other => {
+                return Err(MujocoError::Physics(format!("unrecognized flag '{other}'")));
+            }
+        }
+        i += 1;
+    }
+
+    let rep = noema_mujoco::run_physics_playground_demo(
+        enable_camera,
+        checkpoint_dir.as_deref(),
+        export_pairs.as_deref(),
+    )?;
+    println!("=== noema-mujoco playground-demo (M47 Step 4) ===");
+    println!(
+        "  camera_active={} frames_rendered={} vision_encoder={} contextual_text={}",
+        rep.camera_active,
+        rep.frames_rendered,
+        rep.vision_encoder_active,
+        rep.contextual_text_active
+    );
+    println!(
+        "  physics: scenarios={} tray={} wall_block={} occlusion={} gravity_fall={} ramp_roll={}",
+        rep.scenarios_completed,
+        rep.sphere_entered_tray,
+        rep.wall_blocked_sphere,
+        rep.sphere_occluded_by_wall,
+        rep.marble_fell_after_support_removed,
+        rep.ramp_gravity_rolled
+    );
+    println!(
+        "  grounding: predicates={} sleep_cycles={} max_sleep_abs_torque={:.6}",
+        rep.predicates_grounded, rep.sleep_cycles, rep.max_sleep_abs_torque
+    );
+    println!(
+        "  reasoning: qa={}/{} schemas_induced={} unseen_2hop={} do_counterfactual_necessary={}",
+        rep.qa_hits,
+        rep.qa_total,
+        rep.schemas_induced,
+        rep.unseen_2hop_hit,
+        rep.counterfactual_support_necessary
+    );
+    println!(
+        "  cross_modal: matched_cos={:.4} mismatched_cos={:.4} exported_pairs={} all_finite={}",
+        rep.mean_matched_cos, rep.mean_mismatched_cos, rep.exported_pairs, rep.all_finite
+    );
+    for line in &rep.qa_trace {
+        println!("    {line}");
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "mujoco"))]
+fn run_playground_cmd(_args: &[String]) -> Result<(), MujocoError> {
     Err(MujocoError::FeatureDisabled)
 }
 

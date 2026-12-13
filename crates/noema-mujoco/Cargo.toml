@@ -12,6 +12,7 @@ viewer = ["mujoco", "mujoco-rs/viewer"]
 
 [dependencies]
 noema-core = { path = "../noema-core" }
+noema-grounding = { path = "../noema-grounding" }
 noema-memory = { path = "../noema-memory" }
 noema-workspace = { path = "../noema-workspace" }
 burn = { workspace = true }

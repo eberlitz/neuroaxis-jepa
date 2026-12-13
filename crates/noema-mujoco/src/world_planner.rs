@@ -2,6 +2,11 @@
 //! EMA target network, episodic replay buffer, and warm-started receding-horizon CEM planner
 //! (inspired by `TD-MPC2`, `PETS`, and `LeWorldModel` — zero external ML deps, zero panics).
 
+use noema_core::AffectSnapshot;
+use noema_workspace::HostProgressHeadCache;
+
+use crate::cognitive_bridge::StateToJepaBridge;
+
 /// Normalization scale for single-step state deltas `z_{t+1} - z_t` so small-step dynamics
 /// (`point_mass`) have `O(1)` regression targets for the `tanh` MLP.
 pub const DELTA_SCALE: f32 = 0.25;
@@ -545,6 +550,35 @@ impl OnlineWorldModel {
         explore_bonus: f32,
         rng: &mut u64,
     ) -> Vec<f32> {
+        self.plan_cem_action_coupled(
+            z0,
+            horizon,
+            pop_size,
+            elites,
+            iters,
+            explore_bonus,
+            None,
+            None,
+            rng,
+        )
+    }
+
+    /// Receding-horizon CEM planner directly coupled to `CognitiveEngine`'s JEPA asymmetric
+    /// quasimetric `progress_head` (via [`StateToJepaBridge`]) and causally isolated
+    /// [`AffectSnapshot`] (pain/overload avoidance + boredom-modulated epistemic exploration).
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_cem_action_coupled(
+        &mut self,
+        z0: &[f32],
+        horizon: usize,
+        pop_size: usize,
+        elites: usize,
+        iters: usize,
+        explore_bonus: f32,
+        jepa_coupling: Option<(&StateToJepaBridge, &HostProgressHeadCache, f32)>,
+        affect: Option<&AffectSnapshot>,
+        rng: &mut u64,
+    ) -> Vec<f32> {
         let h_steps = horizon.max(2);
         let pop = pop_size.max(8);
         let n_elites = elites.clamp(2, pop);
@@ -552,6 +586,24 @@ impl OnlineWorldModel {
         let a = self.action_dim;
         let s = self.state_dim;
         let seq_len = h_steps * a;
+
+        let eff_explore_bonus = if let Some(aff) = affect {
+            (explore_bonus + 0.04 * aff.boredom.clamp(0.0, 1.0)).max(0.0)
+        } else {
+            explore_bonus.max(0.0)
+        };
+        let pain_effort_penalty = if let Some(aff) = affect {
+            if aff.overload_pain > 0.30 || aff.pain > 0.65 {
+                0.04 * (aff.pain.clamp(0.0, 1.0) + aff.overload_pain.clamp(0.0, 1.0))
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let preproj_goal_coords = jepa_coupling
+            .filter(|(b, _, w)| b.has_goal() && *w > 0.0)
+            .and_then(|(b, pc, _)| b.goal_coords(pc));
 
         let mut mean = vec![0.0_f32; seq_len];
         if self.cem_prev_horizon == h_steps && self.cem_prev_mean.len() == seq_len {
@@ -571,7 +623,7 @@ impl OnlineWorldModel {
         let mut out_d_alt = vec![0.0_f32; s + 1];
         let mut v_out = vec![0.0_f32; 1];
 
-        for _iter in 0..n_iters {
+        for iter in 0..n_iters {
             for p in 0..pop {
                 let base = p * seq_len;
                 for j in 0..seq_len {
@@ -597,13 +649,14 @@ impl OnlineWorldModel {
                 for t in 0..h_steps {
                     x_in[..s].copy_from_slice(&z_cur[..s]);
                     let act_base = base + t * a;
-                    x_in[s..(s + a)].copy_from_slice(&candidates[act_base..(act_base + a)]);
+                    let act_slice = &candidates[act_base..(act_base + a)];
+                    x_in[s..(s + a)].copy_from_slice(act_slice);
 
                     self.dynamics[model_idx].forward_into(&x_in, &mut h1, &mut h2, &mut out_d);
 
                     let r_hat = sigmoid(out_d[s]);
                     let mut disp_bonus = 0.0_f32;
-                    if t == 0 && explore_bonus > 0.0 {
+                    if t == 0 && eff_explore_bonus > 0.0 {
                         self.dynamics[1 - model_idx]
                             .forward_into(&x_in, &mut h1, &mut h2, &mut out_d_alt);
                         let mut sq = 0.0_f32;
@@ -611,7 +664,7 @@ impl OnlineWorldModel {
                             let d = (out_d[k] - out_d_alt[k]) * DELTA_SCALE;
                             sq += d * d;
                         }
-                        disp_bonus = explore_bonus * (sq / (s as f32)).sqrt().clamp(0.0, 1.5);
+                        disp_bonus = eff_explore_bonus * (sq / (s as f32)).sqrt().clamp(0.0, 1.5);
                     }
 
                     for k in 0..s {
@@ -620,7 +673,13 @@ impl OnlineWorldModel {
                     }
 
                     let goal_bonus = self.goal_proximity_bonus(&z_cur);
-                    total += disc * (r_hat + goal_bonus + disp_bonus);
+                    let effort_cost = if pain_effort_penalty > 0.0 {
+                        let a_sq: f32 = act_slice.iter().map(|v| v * v).sum::<f32>() / (a as f32);
+                        pain_effort_penalty * a_sq
+                    } else {
+                        0.0
+                    };
+                    total += disc * (r_hat + goal_bonus + disp_bonus - effort_cost);
                     disc *= self.gamma;
                 }
 
@@ -631,6 +690,15 @@ impl OnlineWorldModel {
                 } else {
                     let v_term = self.eval_target_value(&z_cur, &mut h1, &mut h2, &mut v_out);
                     total += disc * v_term;
+                }
+                if iter + 1 == n_iters {
+                    if let (Some((bridge, progress_cache, weight)), Some(ref gc)) =
+                        (jepa_coupling, &preproj_goal_coords)
+                    {
+                        total += disc
+                            * weight
+                            * bridge.quasimetric_goal_bonus_preprojected(&z_cur, progress_cache, gc);
+                    }
                 }
                 *score_slot = if total.is_finite() { total } else { -1e6 };
             }

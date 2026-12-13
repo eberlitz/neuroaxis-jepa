@@ -2312,12 +2312,41 @@ impl CognitiveEngine {
                                 Some(&mut self.frame_learner),
                                 self.epoch,
                             )?;
+                            let has_syn_rel = syn
+                                .actions
+                                .iter()
+                                .any(|a| matches!(a, CognitiveAction::LearnRelation { .. }));
                             direct_active.extend(syn.active_concepts);
                             actions.extend(syn.actions);
                             syn_vecs.push(syn.syntactic_vec);
                             unk_sum += syn.unknown_ratio;
                             if !syn.episode_roles.is_empty() {
                                 latest_episode_roles = Some(syn.episode_roles);
+                            }
+                            if !has_syn_rel {
+                                if let Some(rel_ind) = try_induce_typed_relations_with_grammar(
+                                    &mut self.memory,
+                                    lang,
+                                    txt,
+                                    &workspace_summary,
+                                    self.epoch,
+                                    source,
+                                    &self.grammar_rules,
+                                )? {
+                                    for (idx_rel, &(cid, w)) in
+                                        rel_ind.active_concepts.iter().enumerate()
+                                    {
+                                        let boosted = if idx_rel == 0 { w.max(1.15) } else { w };
+                                        if let Some((_, cur_w)) =
+                                            direct_active.iter_mut().find(|(id, _)| *id == cid)
+                                        {
+                                            *cur_w = cur_w.max(boosted);
+                                        } else {
+                                            direct_active.push((cid, boosted));
+                                        }
+                                    }
+                                    actions.extend(rel_ind.actions);
+                                }
                             }
                             text_cnt += 1;
                         }

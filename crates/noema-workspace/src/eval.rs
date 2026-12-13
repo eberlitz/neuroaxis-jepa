@@ -344,6 +344,22 @@ pub struct MujocoTaskBenchStats {
     pub max_sleep_abs_torque: f32,
     pub all_finite: bool,
     #[serde(default)]
+    pub jepa_steps: u64,
+    #[serde(default)]
+    pub jepa_quasimetric_coupled: bool,
+    #[serde(default)]
+    pub s1_skill_compiled: bool,
+    #[serde(default)]
+    pub s1_ticks: u64,
+    #[serde(default)]
+    pub s1_nmi_count: u64,
+    #[serde(default)]
+    pub s1_weights_immutable: bool,
+    #[serde(default)]
+    pub affect_max_pain: f32,
+    #[serde(default)]
+    pub affect_mean_joy: f32,
+    #[serde(default)]
     pub baselines: Vec<PublishedDmControlBaseline>,
 }
 
@@ -422,8 +438,23 @@ impl MujocoEvalStats {
                 .goal_success_rate
                 .map(|v| format!(" | goal_sr={:.1}%", v * 100.0))
                 .unwrap_or_default();
+            let coupling_str = if t.jepa_quasimetric_coupled || t.s1_skill_compiled {
+                format!(
+                    " | JEPA(steps={},qm={}) S1(comp={},ticks={},nmi={},immut={}) Affect(max_pain={:.2},joy={:.2})",
+                    t.jepa_steps,
+                    t.jepa_quasimetric_coupled,
+                    t.s1_skill_compiled,
+                    t.s1_ticks,
+                    t.s1_nmi_count,
+                    t.s1_weights_immutable,
+                    t.affect_max_pain,
+                    t.affect_mean_joy,
+                )
+            } else {
+                String::new()
+            };
             s.push_str(&format!(
-                "  - {}: return={:.1}+/-{:.1} (best={:.1}) @ {}k online steps | pre/post_sleep={:.1}/{:.1} (ret={:.2}x){} | step={:.2}ms plan={:.2}ms | cam={} ({}f)\n",
+                "  - {}: return={:.1}+/-{:.1} (best={:.1}) @ {}k online steps | pre/post_sleep={:.1}/{:.1} (ret={:.2}x){} | step={:.2}ms plan={:.2}ms | cam={} ({}f){}\n",
                 t.dmcontrol_name,
                 t.mean_return,
                 t.std_return,
@@ -436,7 +467,8 @@ impl MujocoEvalStats {
                 t.mean_step_ms,
                 t.mean_plan_ms,
                 t.camera_active,
-                t.frames_rendered
+                t.frames_rendered,
+                coupling_str
             ));
         }
         s.push_str("  Baselines: DreamerV3 (arXiv:2301.04104, danijar/dreamerv3 proprio @100k/500k), TD-MPC2 (arXiv:2310.16828, nicklashansen/tdmpc2 state @100k/500k), DINO-WM (arXiv:2411.04983, offline pixel goal SR%), LeWorldModel (arXiv:2603.19312, SIGReg offline pixel goal SR%).\n");

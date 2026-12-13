@@ -5,7 +5,9 @@
 //! remain 100% pure Rust with zero physics/FFI dependencies.
 
 pub mod bench;
+pub mod cognitive_bridge;
 pub mod controller;
+pub mod playground;
 pub mod rewards;
 pub mod scenes;
 pub mod world_planner;
@@ -14,9 +16,18 @@ pub mod world_planner;
 pub mod sim;
 
 pub use bench::{DmControlBenchConfig, published_baselines_for_task, run_dmcontrol_benchmark};
+pub use cognitive_bridge::{
+    PhysicalAffectCues, StateToJepaBridge, action_to_s1_demo, compute_physical_affect_cues,
+    obs_to_s1_observation,
+};
 pub use controller::{MujocoAgentReport, MujocoForwardModel};
 #[cfg(feature = "mujoco")]
 pub use controller::run_mujoco_demo_episode;
+pub use playground::{
+    PLAYGROUND_MJCF, PlaygroundBodyPose, PlaygroundExportPair, PlaygroundReport, PlaygroundState,
+    extract_causal_events, extract_spatial_predicates, is_occluded_by_aabb,
+    run_physics_playground_demo,
+};
 pub use rewards::{
     DEFAULT_VALUE_AT_MARGIN, SigmoidKind, reward_cartpole_swingup, reward_point_mass_easy,
     reward_reacher_easy, reward_walker_walk, tolerance,
@@ -97,6 +108,43 @@ mod integration_tests {
             "expected agent to approach target: init={} min={}",
             report.initial_distance,
             report.min_distance
+        );
+        assert!(report.jepa_steps >= 20);
+        assert!(report.jepa_quasimetric_coupled);
+        assert!(report.s1_skill_compiled, "expected S2->S1 skill compiled");
+        assert!(report.s1_weights_immutable, "S1 weights must be strictly read-only");
+        assert!(report.s1_ticks >= 3, "expected live 50 Hz S1 ticks, got {}", report.s1_ticks);
+        assert!(report.s1_nmi_count >= 1, "expected live S1->S2 NMI on disturbance");
+        assert!(report.s2_takeovers >= 1, "expected S2 takeover on NMI");
+    }
+
+    #[test]
+    fn mujoco_physics_playground_grounds_spatial_causal_qa_and_amie_schemas() {
+        let rep = run_physics_playground_demo(true, None, None).expect("playground demo");
+        assert!(rep.all_finite);
+        assert_eq!(rep.scenarios_completed, 5);
+        assert!(rep.sphere_entered_tray, "expected sphere to enter tray");
+        assert!(rep.wall_blocked_sphere, "expected wall to physically block sphere");
+        assert!(rep.sphere_occluded_by_wall, "expected 3D ray-AABB wall occlusion");
+        assert!(
+            rep.marble_fell_after_support_removed,
+            "expected marble to fall under gravity after pedestal knocked away"
+        );
+        assert!(rep.ramp_gravity_rolled, "expected sphere to roll down ramp under gravity");
+        assert!(rep.sleep_cycles >= 1);
+        assert_eq!(rep.max_sleep_abs_torque, 0.0);
+        assert!(
+            rep.qa_hits >= 5,
+            "expected grounded spatial/causal QA >= 5/{}, got {}: {:?}",
+            rep.qa_total,
+            rep.qa_hits,
+            rep.qa_trace
+        );
+        assert!(rep.schemas_induced >= 1, "expected >= 1 AMIE+ schema induced");
+        assert!(rep.unseen_2hop_hit, "expected unseen 2-hop schema prediction hit");
+        assert!(
+            rep.counterfactual_support_necessary,
+            "expected do() counterfactual to confirm necessary causal mediator"
         );
     }
 

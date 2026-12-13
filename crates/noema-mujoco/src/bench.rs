@@ -8,19 +8,24 @@ use noema_workspace::MujocoTaskBenchStats;
 use crate::scenes::{MujocoError, MujocoTaskKind};
 
 #[cfg(feature = "mujoco")]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 #[cfg(feature = "mujoco")]
 use burn::prelude::Device;
 #[cfg(feature = "mujoco")]
-use noema_core::{DEFAULT_CONCEPT_DIM, SensoryInput};
+use noema_core::{ArbitratorConfig, SensoryInput, SkillId};
 #[cfg(feature = "mujoco")]
 use noema_memory::{AssociativeMemory, SleepConfig};
 #[cfg(feature = "mujoco")]
 use noema_workspace::{
-    CognitiveEngine, ElectricalSignalDecoder, WorkspaceConfig, WorkspaceModel,
+    CognitiveEngine, ElectricalSignalDecoder, HostProgressHeadCache, S1SkillBank, S2ToS1Compiler,
+    SafetyConfig, System1Handle, System1Runtime, WorkspaceConfig, WorkspaceModel,
 };
 #[cfg(feature = "mujoco")]
-use crate::scenes::{build_electrical_config, obs_to_world_state};
+use crate::cognitive_bridge::{
+    StateToJepaBridge, action_to_s1_demo, compute_physical_affect_cues, obs_to_s1_observation,
+};
+#[cfg(feature = "mujoco")]
+use crate::scenes::{MujocoObservation, build_electrical_config, obs_to_world_state};
 #[cfg(feature = "mujoco")]
 use crate::sim::MujocoEnv;
 #[cfg(feature = "mujoco")]
@@ -178,6 +183,28 @@ fn run_single_dmcontrol_task(
     let mut wm = OnlineWorldModel::new(state_dim, actuator_dim, goal_err_slice, seed);
     let mut rng = seed ^ 0x517C_C1B7_2722_0A95;
 
+    // Unified CognitiveEngine (dim=64 fast control loop) + JEPA progress head + causally isolated AffectModule
+    let dim = 64_usize;
+    let device = Device::flex();
+    let ws_cfg = WorkspaceConfig {
+        dim,
+        ..WorkspaceConfig::default()
+    };
+    let model = WorkspaceModel::new(&ws_cfg, &device);
+    let memory = AssociativeMemory::new(dim);
+    let sleep_cfg = SleepConfig {
+        idle_trigger_streak: 2,
+        sleep_interval_ticks: 2,
+        ..SleepConfig::default()
+    };
+    let mut engine = CognitiveEngine::new(model, memory, ws_cfg, device).with_sleep_config(sleep_cfg);
+    let mut jepa_bridge = StateToJepaBridge::new_with_slice(state_dim, dim, goal_err_slice);
+    let mut progress_cache = engine.progress_cache()?;
+    let mut jepa_steps = 0_u64;
+    let mut affect_max_pain = 0.0_f32;
+    let mut affect_joy_sum = 0.0_f32;
+    let mut affect_samples = 0_u64;
+
     let horizon = match task {
         MujocoTaskKind::CartPole => 15,
         MujocoTaskKind::PointMass => 10,
@@ -192,16 +219,19 @@ fn run_single_dmcontrol_task(
     let mut train_env_steps = 0_usize;
 
     // ------------------------------------------------------------------
-    // Phase 1: Online World-Model Interaction & Learning
+    // Phase 1: Online World-Model Interaction + JEPA/Affect Coupling & S2 Demos
     // ------------------------------------------------------------------
+    let cog_stride = (decision_steps / 8).max(15);
     for ep in 0..train_episodes {
         env.reset_dmcontrol(seed + 100 + (ep as u64));
         wm.reset_planner_warm_start();
-        let obs = env.observe_with_camera(false)?;
-        let mut z = obs_to_world_state(&obs);
+        let mut cur_obs = env.observe_with_camera(false)?;
+        let mut prev_obs_opt: Option<MujocoObservation> = None;
+        let mut z = obs_to_world_state(&cur_obs);
         let mut smooth_act = vec![0.0_f32; actuator_dim];
 
         for step in 0..decision_steps {
+            let aff_now = engine.affect_snapshot();
             let planned = if ep < 2 {
                 // Smooth correlated exploration for the first 2 episodes to populate replay
                 for slot in smooth_act.iter_mut().take(actuator_dim) {
@@ -210,13 +240,20 @@ fn run_single_dmcontrol_task(
                 }
                 smooth_act.clone()
             } else {
-                let mut act = wm.plan_cem_action(
+                let jepa_arg = if jepa_bridge.has_goal() {
+                    Some((&jepa_bridge, &progress_cache, 0.12_f32))
+                } else {
+                    None
+                };
+                let mut act = wm.plan_cem_action_coupled(
                     &z,
                     horizon,
                     pop_size,
                     elites,
                     cem_iters,
                     0.06,
+                    jepa_arg,
+                    Some(&aff_now),
                     &mut rng,
                 );
                 // Small decaying exploration noise during online training
@@ -238,6 +275,35 @@ fn run_single_dmcontrol_task(
             let next_z = obs_to_world_state(&next_obs);
             let reward_norm = (step_reward_sum / (action_repeat as f32)).clamp(0.0, 1.0);
 
+            // Periodically couple real MuJoCo telemetry into CognitiveEngine + Affect + JEPA + S2 demo buffer
+            if step % cog_stride == 0 {
+                let cues = compute_physical_affect_cues(prev_obs_opt.as_ref(), &cur_obs, &bounded);
+                engine.report_affect_external(
+                    cues.hazard_contact,
+                    cues.goal_progress,
+                    cues.empowerment_proxy,
+                );
+                let sensory = env.build_sensory_input(&cur_obs, dim)?;
+                let tel = engine.step(sensory)?;
+                jepa_steps = jepa_steps.saturating_add(1);
+                let aff = engine.affect_snapshot();
+                affect_max_pain = affect_max_pain.max(aff.pain);
+                affect_joy_sum += aff.joy;
+                affect_samples = affect_samples.saturating_add(1);
+                jepa_bridge.update(&z, engine.workspace_summary(), reward_norm);
+
+                if ep >= 2 {
+                    let demo = action_to_s1_demo(
+                        &cur_obs,
+                        &bounded,
+                        &aff,
+                        tel.prediction_surprise,
+                        (train_env_steps as u64) * 20,
+                    );
+                    engine.record_s2_demonstration(demo.obs, demo.primitive_idx, demo.axes);
+                }
+            }
+
             wm.push_transition(Transition {
                 state: z,
                 action: bounded,
@@ -249,6 +315,8 @@ fn run_single_dmcontrol_task(
                 let _ = wm.train_batch(32, &mut rng);
             }
 
+            prev_obs_opt = Some(cur_obs);
+            cur_obs = next_obs;
             z = next_z;
         }
 
@@ -273,29 +341,20 @@ fn run_single_dmcontrol_task(
         elites,
         cem_iters,
         false,
+        if jepa_bridge.has_goal() {
+            Some((&jepa_bridge, &progress_cache, 0.10))
+        } else {
+            None
+        },
+        None,
         &mut rng,
     )?;
     let pre_sleep_return = pre_sleep_eval.total_return;
     all_finite &= pre_sleep_eval.all_finite;
 
     // ------------------------------------------------------------------
-    // Phase 3: CognitiveEngine Multimodal Ingest + Sleep + Zero-Torque Cutoff
+    // Phase 3: CognitiveEngine Multimodal Ingest + Sleep + S1 Compilation + Zero-Torque Cutoff
     // ------------------------------------------------------------------
-    let dim = DEFAULT_CONCEPT_DIM;
-    let device = Device::flex();
-    let ws_cfg = WorkspaceConfig {
-        dim,
-        ..WorkspaceConfig::default()
-    };
-    let model = WorkspaceModel::new(&ws_cfg, &device);
-    let memory = AssociativeMemory::new(dim);
-    let sleep_cfg = SleepConfig {
-        idle_trigger_streak: 2,
-        sleep_interval_ticks: 2,
-        ..SleepConfig::default()
-    };
-    let mut engine = CognitiveEngine::new(model, memory, ws_cfg, device).with_sleep_config(sleep_cfg);
-
     let mut frames_rendered = 0_usize;
     env.reset_dmcontrol(seed + 6_000);
     for step in 0..6 {
@@ -303,10 +362,28 @@ fn run_single_dmcontrol_task(
         if obs_cam.rgb_frame.is_some() {
             frames_rendered += 1;
         }
+        let cues = compute_physical_affect_cues(None, &obs_cam, &obs_cam.actuator_ctrl);
+        engine.report_affect_external(cues.hazard_contact, cues.goal_progress, cues.empowerment_proxy);
         let sensory = env.build_sensory_input(&obs_cam, dim)?;
         let _ = engine.step(sensory)?;
+        jepa_steps = jepa_steps.saturating_add(1);
         let z_cur = obs_to_world_state(&obs_cam);
-        let planned = wm.plan_cem_action(&z_cur, horizon, 24, 6, 2, 0.0, &mut rng);
+        jepa_bridge.update(&z_cur, engine.workspace_summary(), obs_cam.dmcontrol_reward);
+        let planned = wm.plan_cem_action_coupled(
+            &z_cur,
+            horizon,
+            24,
+            6,
+            2,
+            0.0,
+            if jepa_bridge.has_goal() {
+                Some((&jepa_bridge, &progress_cache, 0.10))
+            } else {
+                None
+            },
+            None,
+            &mut rng,
+        );
         let bounded = clamp_through_decoder(&mut decoder, step as u64, &planned, false);
         let _ = env.step_dmcontrol_action(&bounded, action_repeat, false)?;
     }
@@ -325,6 +402,39 @@ fn run_single_dmcontrol_task(
         max_sleep_abs_torque = max_sleep_abs_torque.max(env.max_abs_ctrl());
     }
     let sleep_cycles = engine.sleep_cycles();
+    progress_cache = engine.progress_cache()?;
+
+    // Compile read-only System-1 skill from Phase-1 S2 CEM demonstrations
+    let skill_id = SkillId::new(format!("dmc_{}", task.as_str()));
+    let compiled_skill = match engine.compile_s1_skill_if_ready(skill_id.clone(), 8, 0.60)? {
+        Some(sk) => Some(sk),
+        None if engine.s2_demos().len() >= 6 => {
+            let (sk_opt, _) = S2ToS1Compiler::compile_skill(
+                skill_id,
+                engine.s2_demos().as_slice(),
+                0.40,
+                48,
+                0.03,
+                engine.epoch(),
+            )?;
+            sk_opt
+        }
+        None => None,
+    };
+    let s1_skill_compiled = compiled_skill.is_some();
+    let s1_checksum_before = compiled_skill.as_ref().map(|s| s.weights_checksum());
+    let s1_handle = if let Some(skill) = compiled_skill {
+        let mut bank = S1SkillBank::new();
+        bank.insert_compiled(skill, true);
+        Some(System1Runtime::spawn(
+            bank,
+            SafetyConfig::default(),
+            ArbitratorConfig::default(),
+            50.0,
+        )?)
+    } else {
+        None
+    };
 
     // ------------------------------------------------------------------
     // Phase 4: Post-Sleep Held-Out Evaluation Episodes (1,000 steps each)
@@ -335,7 +445,7 @@ fn run_single_dmcontrol_task(
     let mut plan_ms_sum = 0.0_f32;
 
     for ev in 0..eval_episodes {
-        // Render ego_cam on first 20 steps of eval episode 0 to verify live visual pipeline
+        // Render ego_cam on first 15 steps of eval episode 0 to verify live visual pipeline
         let render_cam = cfg.enable_eval_camera && ev == 0;
         let res = eval_one_episode(
             &mut env,
@@ -349,6 +459,12 @@ fn run_single_dmcontrol_task(
             elites,
             cem_iters,
             render_cam,
+            if jepa_bridge.has_goal() {
+                Some((&jepa_bridge, &progress_cache, 0.10))
+            } else {
+                None
+            },
+            s1_handle.as_ref(),
             &mut rng,
         )?;
         returns.push(res.total_return);
@@ -360,6 +476,22 @@ fn run_single_dmcontrol_task(
             goal_successes += 1;
         }
     }
+
+    let (s1_ticks, s1_nmi_count, s1_weights_immutable) = if let Some(mut s1) = s1_handle {
+        std::thread::sleep(Duration::from_millis(30));
+        let tel = s1.telemetry();
+        let immut = s1_checksum_before.is_some() && s1.active_skill_checksum() == s1_checksum_before;
+        s1.stop();
+        (tel.s1_ticks, tel.nmi_count, immut)
+    } else {
+        (0, 0, false)
+    };
+
+    let affect_mean_joy = if affect_samples > 0 {
+        affect_joy_sum / (affect_samples as f32)
+    } else {
+        0.0
+    };
 
     let mean_return = returns.iter().sum::<f32>() / (returns.len() as f32);
     let var = returns
@@ -401,6 +533,14 @@ fn run_single_dmcontrol_task(
         sleep_cycles,
         max_sleep_abs_torque,
         all_finite,
+        jepa_steps,
+        jepa_quasimetric_coupled: jepa_bridge.has_goal(),
+        s1_skill_compiled,
+        s1_ticks,
+        s1_nmi_count,
+        s1_weights_immutable,
+        affect_max_pain,
+        affect_mean_joy,
         baselines: published_baselines_for_task(task),
     })
 }
@@ -429,6 +569,8 @@ fn eval_one_episode(
     elites: usize,
     cem_iters: usize,
     render_sample_frames: bool,
+    jepa_coupling: Option<(&StateToJepaBridge, &HostProgressHeadCache, f32)>,
+    s1_handle: Option<&System1Handle>,
     rng: &mut u64,
 ) -> Result<SingleEvalEpisode, MujocoError> {
     env.reset_dmcontrol(seed);
@@ -436,6 +578,7 @@ fn eval_one_episode(
     let mut obs = env.observe_with_camera(render_sample_frames)?;
     let mut frames_rendered = usize::from(obs.rgb_frame.is_some());
     let mut z = obs_to_world_state(&obs);
+    let calm_aff = noema_core::AffectSnapshot::default();
 
     let mut total_return = 0.0_f32;
     let mut tail_reward_sum = 0.0_f32;
@@ -447,8 +590,23 @@ fn eval_one_episode(
     let tail_start = decision_steps.saturating_sub(50);
 
     for step in 0..decision_steps {
+        if let Some(s1) = s1_handle {
+            if step % 10 == 0 {
+                s1.update_observation(obs_to_s1_observation(&obs, &calm_aff, 0.05, (step as u64) * 20));
+            }
+        }
         let t_p = Instant::now();
-        let planned = wm.plan_cem_action(&z, horizon, pop_size, elites, cem_iters, 0.0, rng);
+        let planned = wm.plan_cem_action_coupled(
+            &z,
+            horizon,
+            pop_size,
+            elites,
+            cem_iters,
+            0.0,
+            jepa_coupling,
+            None,
+            rng,
+        );
         plan_secs += t_p.elapsed().as_secs_f64();
 
         let bounded = clamp_through_decoder(decoder, step as u64, &planned, false);

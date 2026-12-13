@@ -5174,6 +5174,7 @@ dependencies = [
  "burn",
  "mujoco-rs",
  "noema-core",
+ "noema-grounding",
  "noema-memory",
  "noema-workspace",
  "serde",

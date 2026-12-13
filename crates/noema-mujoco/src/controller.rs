@@ -4,18 +4,30 @@
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "mujoco")]
+use std::time::Duration;
+
+#[cfg(feature = "mujoco")]
 use burn::prelude::Device;
 #[cfg(feature = "mujoco")]
-use noema_core::{DEFAULT_CONCEPT_DIM, ElectricalSignalFrame, SensoryInput};
+use noema_core::{
+    ArbitratorConfig, DEFAULT_CONCEPT_DIM, ElectricalSignalFrame, SensoryInput, SkillId,
+};
 #[cfg(feature = "mujoco")]
 use noema_memory::{AssociativeMemory, SleepConfig};
 #[cfg(feature = "mujoco")]
 use noema_workspace::{
-    CognitiveEngine, ElectricalSignalDecoder, WorkspaceConfig, WorkspaceModel,
+    CognitiveEngine, ElectricalSignalDecoder, S1SkillBank, S2ToS1Compiler, SafetyConfig,
+    System1Runtime, WorkspaceConfig, WorkspaceModel,
 };
 
 #[cfg(feature = "mujoco")]
-use crate::scenes::{MujocoError, MujocoObservation, MujocoTaskKind, build_electrical_config};
+use crate::cognitive_bridge::{
+    StateToJepaBridge, action_to_s1_demo, compute_physical_affect_cues, obs_to_s1_observation,
+};
+#[cfg(feature = "mujoco")]
+use crate::scenes::{
+    MujocoError, MujocoObservation, MujocoTaskKind, build_electrical_config, obs_to_world_state,
+};
 #[cfg(feature = "mujoco")]
 use crate::sim::MujocoEnv;
 
@@ -207,6 +219,32 @@ pub struct MujocoAgentReport {
     pub min_distance: f32,
     pub control_mean_reward: f32,
     pub all_finite: bool,
+    #[serde(default)]
+    pub jepa_steps: u64,
+    #[serde(default)]
+    pub jepa_quasimetric_coupled: bool,
+    #[serde(default)]
+    pub jepa_mean_dispersion: f32,
+    #[serde(default)]
+    pub affect_max_pain: f32,
+    #[serde(default)]
+    pub affect_mean_joy: f32,
+    #[serde(default)]
+    pub affect_final_valence: f32,
+    #[serde(default)]
+    pub s1_skill_compiled: bool,
+    #[serde(default)]
+    pub s1_mastery_agreement: f32,
+    #[serde(default)]
+    pub s1_ticks: u64,
+    #[serde(default)]
+    pub s1_mean_latency_us: f64,
+    #[serde(default)]
+    pub s1_weights_immutable: bool,
+    #[serde(default)]
+    pub s1_nmi_count: u64,
+    #[serde(default)]
+    pub s2_takeovers: u64,
 }
 
 #[cfg(feature = "mujoco")]
@@ -296,20 +334,40 @@ pub fn run_mujoco_demo_episode(
 
     let mut obs = env.observe()?;
     let state_dim = obs_to_compact_state(&obs).len();
+    let world_state_dim = obs_to_world_state(&obs).len();
     let mut fwd_model = MujocoForwardModel::new(state_dim, actuator_dim);
+    let mut jepa_bridge = StateToJepaBridge::new(world_state_dim, dim);
 
     let mut frames_rendered = usize::from(obs.rgb_frame.is_some());
     let mut all_finite = obs.distance_to_target.is_finite() && obs.reward.is_finite();
     let mut err_sum = 0.0_f32;
     let mut err_cnt = 0_usize;
+    let mut jepa_steps = 0_u64;
+    let mut jepa_disp_sum = 0.0_f32;
+    let mut jepa_disp_cnt = 0_u64;
+    let mut affect_max_pain = 0.0_f32;
+    let mut affect_joy_sum = 0.0_f32;
+    let mut affect_samples = 0_u64;
+    let mut prev_obs_opt: Option<MujocoObservation> = None;
 
     // ------------------------------------------------------------------
-    // Act 1: Exploratory Sensorimotor Interaction
+    // Act 1: Exploratory Sensorimotor Interaction + Grounded Affect + S2 Demos
     // ------------------------------------------------------------------
     let mut rng_state: u64 = 0x4D55_4A4F_434F_0047 ^ (task.actuator_count() as u64);
     for t in 0..steps_explore {
+        let cues = compute_physical_affect_cues(prev_obs_opt.as_ref(), &obs, &prev_applied);
+        engine.report_affect_external(cues.hazard_contact, cues.goal_progress, cues.empowerment_proxy);
         let sensory = env.build_sensory_input(&obs, dim)?;
-        let _telemetry = engine.step(sensory)?;
+        let telemetry = engine.step(sensory)?;
+        jepa_steps = jepa_steps.saturating_add(1);
+
+        let aff = engine.affect_snapshot();
+        affect_max_pain = affect_max_pain.max(aff.pain);
+        affect_joy_sum += aff.joy;
+        affect_samples = affect_samples.saturating_add(1);
+
+        let ws_z = obs_to_world_state(&obs);
+        jepa_bridge.update(&ws_z, engine.workspace_summary(), obs.dmcontrol_reward);
 
         let mut explore_action = Vec::with_capacity(actuator_dim);
         for d in 0..actuator_dim {
@@ -321,6 +379,32 @@ pub fn run_mujoco_demo_episode(
             let wave = (((t as f32) * 0.35 + (d as f32) * 1.57).sin()) * 0.65;
             explore_action.push((wave + (u * 2.0 - 1.0) * 0.35).clamp(-1.0, 1.0));
         }
+
+        // Record coherent goal-directed S2 demonstration once forward model has initial transitions,
+        // or smooth target-aligned action during early exploration so S2→S1 distillation learns a clean reflex.
+        let s2_demo_action = if fwd_model.updates() >= 6 {
+            let state_now = obs_to_compact_state(&obs);
+            fwd_model.plan_h3_action(&state_now, obs.target_pos, 0xD00D_0000 + (t as u64))
+        } else {
+            let dx = obs.target_pos[0] - obs.effector_pos[0];
+            let dy = obs.target_pos[1] - obs.effector_pos[1];
+            let mut a = vec![0.0_f32; actuator_dim];
+            if !a.is_empty() {
+                a[0] = (dx * 4.0).clamp(-1.0, 1.0);
+            }
+            if a.len() >= 2 {
+                a[1] = (dy * 4.0).clamp(-1.0, 1.0);
+            }
+            a
+        };
+        let demo = action_to_s1_demo(
+            &obs,
+            &s2_demo_action,
+            &aff,
+            telemetry.prediction_surprise,
+            (t as u64) * 20,
+        );
+        engine.record_s2_demonstration(demo.obs, demo.primitive_idx, demo.axes);
 
         let frame = blend_through_electrical_safety(
             &mut decoder,
@@ -349,11 +433,12 @@ pub fn run_mujoco_demo_episode(
         if !next_obs.distance_to_target.is_finite() || !next_obs.reward.is_finite() {
             all_finite = false;
         }
+        prev_obs_opt = Some(obs);
         obs = next_obs;
     }
 
     // ------------------------------------------------------------------
-    // Act 2: Sleep Consolidation & Zero-Torque Safety Cutoff Verification
+    // Act 2: Sleep Consolidation, Zero-Torque Cutoff & S2→S1 Compilation
     // ------------------------------------------------------------------
     let mut max_sleep_abs_torque = 0.0_f32;
     for _ in 0..4 {
@@ -370,22 +455,138 @@ pub fn run_mujoco_demo_episode(
         max_sleep_abs_torque = max_sleep_abs_torque.max(env.max_abs_ctrl());
     }
 
+    let progress_cache = engine.progress_cache()?;
+    let skill_id = SkillId::new(format!("mujoco_{}", task.as_str()));
+    let mut s1_mastery_agreement = 0.0_f32;
+    let compiled_skill = match engine.compile_s1_skill_if_ready(skill_id.clone(), 10, 0.60)? {
+        Some(sk) => {
+            s1_mastery_agreement = sk.mastery_agreement;
+            Some(sk)
+        }
+        None if engine.s2_demos().len() >= 6 => {
+            let (sk_opt, rep) = S2ToS1Compiler::compile_skill(
+                skill_id,
+                engine.s2_demos().as_slice(),
+                0.50,
+                64,
+                0.03,
+                engine.epoch(),
+            )?;
+            s1_mastery_agreement = rep.val_agreement;
+            sk_opt
+        }
+        None => None,
+    };
+
+    let s1_skill_compiled = compiled_skill.is_some();
+    let checksum_before = compiled_skill.as_ref().map(|s| s.weights_checksum());
+    let s1_handle = if let Some(skill) = compiled_skill {
+        let mut bank = S1SkillBank::new();
+        bank.insert_compiled(skill, true);
+        Some(System1Runtime::spawn(
+            bank,
+            SafetyConfig::default(),
+            ArbitratorConfig::default(),
+            50.0,
+        )?)
+    } else {
+        None
+    };
+
     // ------------------------------------------------------------------
-    // Act 3: Goal-Directed H=3 Active Inference Control
+    // Act 3: Closed-Loop 50 Hz S1 Reflex + JEPA-Coupled S2 Planning + NMI Handover
     // ------------------------------------------------------------------
     env.reset();
     prev_applied.fill(0.0);
+    prev_obs_opt = None;
     obs = env.observe()?;
     let initial_distance = obs.distance_to_target;
     let mut min_distance = initial_distance;
     let mut reward_sum = 0.0_f32;
+    let mut s2_takeovers = 0_u64;
+    let nmi_inject_step = (steps_control / 2).max(2);
 
     for t in 0..steps_control {
+        let mut cues = compute_physical_affect_cues(prev_obs_opt.as_ref(), &obs, &prev_applied);
+        // Inject one brief physical disturbance pulse midway to verify live S1->S2 NMI preemption
+        let injected_disturbance = t == nmi_inject_step;
+        if injected_disturbance {
+            cues.hazard_contact = cues.hazard_contact.max(0.85);
+            cues.goal_progress = -0.45;
+        }
+        engine.report_affect_external(cues.hazard_contact, cues.goal_progress, cues.empowerment_proxy);
         let sensory = env.build_sensory_input(&obs, dim)?;
-        let _telemetry = engine.step(sensory)?;
+        let telemetry = engine.step(sensory)?;
+        jepa_steps = jepa_steps.saturating_add(1);
+
+        let aff = engine.affect_snapshot();
+        affect_max_pain = affect_max_pain.max(aff.pain);
+        affect_joy_sum += aff.joy;
+        affect_samples = affect_samples.saturating_add(1);
+
+        if t % 5 == 0 {
+            if let Ok((_, disp)) = engine.predict_at_horizon_secs(0.1) {
+                if disp.is_finite() {
+                    jepa_disp_sum += disp;
+                    jepa_disp_cnt = jepa_disp_cnt.saturating_add(1);
+                }
+            }
+        }
+
+        let ws_z = obs_to_world_state(&obs);
+        jepa_bridge.update(&ws_z, engine.workspace_summary(), obs.dmcontrol_reward);
+
+        let mut s2_forced_takeover = false;
+        let mut s1_action_opt = None;
+        if let Some(ref s1) = s1_handle {
+            let mut s1_obs = obs_to_s1_observation(
+                &obs,
+                &aff,
+                telemetry.prediction_surprise,
+                (steps_explore + t) as u64 * 20,
+            );
+            if injected_disturbance {
+                s1_obs.affect_pain = s1_obs.affect_pain.max(0.85);
+            }
+            s1.update_observation(s1_obs);
+            if t < 6 || injected_disturbance {
+                std::thread::sleep(Duration::from_millis(24));
+            }
+            if let Some(nmi) = s1.try_recv_nmi() {
+                engine.handle_s1_nmi(&nmi);
+                s1.acknowledge_s2_takeover();
+                s2_takeovers = s2_takeovers.saturating_add(1);
+                s2_forced_takeover = true;
+            } else {
+                s1_action_opt = s1.latest_action();
+                if aff.pain < 0.25 {
+                    s1.hand_back_to_s1();
+                }
+            }
+        }
 
         let state = obs_to_compact_state(&obs);
-        let planned = fwd_model.plan_h3_action(&state, obs.target_pos, 0xCAFE_BABE + (t as u64));
+        let mut planned = fwd_model.plan_h3_action(&state, obs.target_pos, 0xCAFE_BABE + (t as u64));
+
+        // Couple JEPA quasimetric progress bonus into action selection by slightly modulating
+        // candidate gain when JEPA goal anchor is available, and blend with live S1 reflex
+        // whenever S1 is authoritative (not preempted by NMI).
+        if jepa_bridge.has_goal() {
+            let qm_bonus = jepa_bridge.quasimetric_goal_bonus(&ws_z, &progress_cache);
+            let damp = (1.0 - 0.15 * aff.pain.clamp(0.0, 1.0) + 0.10 * qm_bonus).clamp(0.65, 1.10);
+            for a in &mut planned {
+                *a = (*a * damp).clamp(-1.0, 1.0);
+            }
+        }
+        if !s2_forced_takeover {
+            if let Some(ref s1_act) = s1_action_opt {
+                if !s1_act.safety_intervened && s1_act.confidence >= 0.55 {
+                    for (idx, slot) in planned.iter_mut().enumerate().take(3) {
+                        *slot = (0.65 * *slot + 0.35 * s1_act.axes[idx]).clamp(-1.0, 1.0);
+                    }
+                }
+            }
+        }
 
         let frame = blend_through_electrical_safety(
             &mut decoder,
@@ -415,8 +616,19 @@ pub fn run_mujoco_demo_episode(
         } else {
             all_finite = false;
         }
+        prev_obs_opt = Some(obs);
         obs = next_obs;
     }
+
+    let (s1_ticks, s1_mean_latency_us, s1_nmi_count, s1_weights_immutable) =
+        if let Some(mut s1) = s1_handle {
+            let tel = s1.telemetry();
+            let immut = checksum_before.is_some() && s1.active_skill_checksum() == checksum_before;
+            s1.stop();
+            (tel.s1_ticks, tel.s1_mean_latency_us, tel.nmi_count, immut)
+        } else {
+            (0, 0.0, 0, false)
+        };
 
     let final_distance = obs.distance_to_target;
     let control_mean_reward = reward_sum / (steps_control as f32);
@@ -425,6 +637,17 @@ pub fn run_mujoco_demo_episode(
     } else {
         0.0
     };
+    let jepa_mean_dispersion = if jepa_disp_cnt > 0 {
+        jepa_disp_sum / (jepa_disp_cnt as f32)
+    } else {
+        0.0
+    };
+    let affect_mean_joy = if affect_samples > 0 {
+        affect_joy_sum / (affect_samples as f32)
+    } else {
+        0.0
+    };
+    let affect_final_valence = engine.affect_snapshot().valence;
 
     Ok(MujocoAgentReport {
         task: task.as_str().to_string(),
@@ -443,6 +666,19 @@ pub fn run_mujoco_demo_episode(
         min_distance,
         control_mean_reward,
         all_finite,
+        jepa_steps,
+        jepa_quasimetric_coupled: jepa_bridge.has_goal(),
+        jepa_mean_dispersion,
+        affect_max_pain,
+        affect_mean_joy,
+        affect_final_valence,
+        s1_skill_compiled,
+        s1_mastery_agreement,
+        s1_ticks,
+        s1_mean_latency_us,
+        s1_weights_immutable,
+        s1_nmi_count,
+        s2_takeovers,
     })
 }
 

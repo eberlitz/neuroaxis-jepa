@@ -597,10 +597,10 @@ pub fn parse_memory_query(
     // Polar Yes/No location & taxonomic verification (`"Is John in the kitchen?"`,
     // `"Is a dog an animal?"`, `"O João está na cozinha?"`, `M49`).
     for (prefix, seps) in [
-        ("is ", &[" in ", " at ", " near "][..]),
-        ("was ", &[" in ", " at ", " near "][..]),
-        ("está ", &[" em ", " no ", " na "][..]),
-        ("esta ", &[" em ", " no ", " na "][..]),
+        ("is ", &[" in ", " at ", " near ", " on ", " behind ", " under ", " inside "][..]),
+        ("was ", &[" in ", " at ", " near ", " on ", " behind ", " under ", " inside "][..]),
+        ("está ", &[" em ", " no ", " na ", " sobre ", " atrás de ", " atras de ", " dentro de "][..]),
+        ("esta ", &[" em ", " no ", " na ", " sobre ", " atrás de ", " atras de ", " dentro de "][..]),
     ] {
         if let Some(rest) = cleaned.strip_prefix(prefix) {
             for &sep in seps {
@@ -3335,6 +3335,45 @@ mod tests {
             "expected inherited 'mouse', got: {}",
             r_pred.answer
         );
+    }
+
+    #[test]
+    fn spatial_preposition_polar_qa_and_relation_induction() {
+        let mut mem = AssociativeMemory::new(32);
+        let en = LanguageTag::en();
+        let rules = crate::grammar_rules::default_grammar_rule_store();
+        let ws = vec![0.0_f32; 32];
+
+        let ind1 = crate::discourse::try_induce_typed_relations_with_grammar(
+            &mut mem,
+            &en,
+            "marble is on pedestal",
+            &ws,
+            1,
+            RelationSource::HumanDirect,
+            rules,
+        )
+        .expect("induce on");
+        assert!(ind1.is_some(), "expected 'marble is on pedestal' to induce LocatedIn");
+
+        let ind2 = crate::discourse::try_induce_typed_relations_with_grammar(
+            &mut mem,
+            &en,
+            "sphere is behind wall",
+            &ws,
+            2,
+            RelationSource::HumanDirect,
+            rules,
+        )
+        .expect("induce behind");
+        assert!(ind2.is_some(), "expected 'sphere is behind wall' to induce LocatedIn");
+
+        let r_on = try_answer_memory_query(&mem, &en, "Is marble on pedestal?").expect("polar on");
+        assert!(r_on.grounded && r_on.answer.starts_with("yes"), "{}", r_on.answer);
+        let r_beh = try_answer_memory_query(&mem, &en, "Is sphere behind wall?").expect("polar behind");
+        assert!(r_beh.grounded && r_beh.answer.starts_with("yes"), "{}", r_beh.answer);
+        let r_no = try_answer_memory_query(&mem, &en, "Is marble behind wall?").expect("polar no");
+        assert!(r_no.grounded && r_no.answer.starts_with("no"), "{}", r_no.answer);
     }
 }
 
