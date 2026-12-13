@@ -130,10 +130,20 @@ impl IncrementalMemoryStore {
         let tmp = path.with_extension("json.part");
         let bytes = serde_json::to_vec_pretty(meta)
             .map_err(|e| MemoryError::Serialization(e.to_string()))?;
-        fs::write(&tmp, bytes).map_err(|e| MemoryError::Io {
-            path: tmp.display().to_string(),
-            message: e.to_string(),
-        })?;
+        {
+            let mut f = fs::File::create(&tmp).map_err(|e| MemoryError::Io {
+                path: tmp.display().to_string(),
+                message: e.to_string(),
+            })?;
+            f.write_all(&bytes).map_err(|e| MemoryError::Io {
+                path: tmp.display().to_string(),
+                message: e.to_string(),
+            })?;
+            f.sync_data().map_err(|e| MemoryError::Io {
+                path: tmp.display().to_string(),
+                message: e.to_string(),
+            })?;
+        }
         fs::rename(&tmp, &path).map_err(|e| MemoryError::Io {
             path: path.display().to_string(),
             message: e.to_string(),
@@ -258,6 +268,10 @@ impl IncrementalMemoryStore {
                 message: e.to_string(),
             })?;
             f.flush().map_err(|e| MemoryError::Io {
+                path: wal_path.display().to_string(),
+                message: e.to_string(),
+            })?;
+            f.sync_data().map_err(|e| MemoryError::Io {
                 path: wal_path.display().to_string(),
                 message: e.to_string(),
             })?;
@@ -412,10 +426,20 @@ impl IngestionCursorStore {
         let tmp = path.with_extension("json.part");
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|e| MemoryError::Serialization(e.to_string()))?;
-        fs::write(&tmp, bytes).map_err(|e| MemoryError::Io {
-            path: tmp.display().to_string(),
-            message: e.to_string(),
-        })?;
+        {
+            let mut f = fs::File::create(&tmp).map_err(|e| MemoryError::Io {
+                path: tmp.display().to_string(),
+                message: e.to_string(),
+            })?;
+            f.write_all(&bytes).map_err(|e| MemoryError::Io {
+                path: tmp.display().to_string(),
+                message: e.to_string(),
+            })?;
+            f.sync_data().map_err(|e| MemoryError::Io {
+                path: tmp.display().to_string(),
+                message: e.to_string(),
+            })?;
+        }
         fs::rename(&tmp, path).map_err(|e| MemoryError::Io {
             path: path.display().to_string(),
             message: e.to_string(),

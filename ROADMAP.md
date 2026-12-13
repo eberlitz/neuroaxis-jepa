@@ -404,9 +404,12 @@ This roadmap organizes the development of `noema` into **four phases** of verifi
 
 ---
 
-# Phase 5: Benchmark-Driven Cognitive Scaling (`Milestones 26–29`)
+# Phase 5: Benchmark-Driven Cognitive Scaling & Phase 6: Autonomous Embodied Cognition (`Milestones 26–35`)
 
-With the `512d` Core v2 architecture and Evaluation Suite v2 locked (`noema eval --compare`), Phase 5 uses published external benchmarks to target concrete cognitive bottlenecks additively — zero core scratch retraining unless explicitly justified by measured evidence.
+With the `512d` Core v2 architecture and Evaluation Suite v2 locked (`noema eval --compare`), Phase 5 & Phase 6 advance `noema` additively with **zero core scratch retraining** unless explicitly justified by measured evidence in [`docs/JOURNAL.md`](docs/JOURNAL.md).
+
+> **Recommended Execution Order (Avoid Double-Retraining):**
+> `M26 (Done) -> M27 (Done) -> M30 (Journal, Core Fixes & GPU Benchmark) -> M31 (3-Plane Mono+Stereo Audio & Swappable Non-Colliding Encoders) -> M28 (Flickr30k + Speech Commands/Clotho on faster GPU & stereo-capable audio) -> M29 (ConceptNet 5 + Sense-Gloss WiC) -> M32 (Affect & Homeostasis: Pain/Joy) -> M33 (Two-Plane System 1 / System 2 Split) -> M34 (Language-Agnostic Self-Learning & Abstract Reasoning) -> M35 (Zero-GPU Web Thinking-Flow Cockpit)`
 
 ## Milestone 26 — OpenWordNet-PT Alignment, Uncapped EN/PT Wiki & `noema shadow-read` *(Completed)*
 - **Target Metric:** `PT-SimLex-999` coverage (`167/999 -> 600+/999`) & Spearman $\rho$ (`-0.1476 -> positive`), plus bulk Level 3 offline reading throughput.
@@ -429,10 +432,57 @@ With the `512d` Core v2 architecture and Evaluation Suite v2 locked (`noema eval
   2. Add **Google Speech Commands v2** (`~2.4 GiB`, 35 spoken words) and/or **Clotho v2** (`15–30s` audio captions exercising `AudioSpectrogramPipeline::encode_wav_windows`) for `AudioEncoder512`.
 
 ## Milestone 29 — Relational Geometry & Contextual Polysemy Sharpening (ConceptNet 5 + Sense-Gloss `WiC`) *(Planned)*
-- **Target Metric:** `SimLex-999 EN` Spearman $\rho$ (`+0.1060 -> +0.35+`) & `WiC dev` accuracy (`45.77% -> 60%+`).
+- **Target Metric:** `SimLex-999 EN` Spearman $\rho$ (`+0.1061 -> +0.35+`) & `WiC dev` accuracy (`45.77% -> 60%+`).
 - **Scope:**
   1. Integrate **ConceptNet 5** (`PartOf`, `UsedFor`, `LocatedIn`, `Causes`, `HasProperty`, CC BY-SA 4.0) with strict train/eval split and synonym/hypernym pull + antonym push metric regularization.
   2. Evaluate per-sense gloss prototypes for contextual sense disambiguation on `WiC`.
+
+---
+
+# Phase 6: Autonomous Multimodal Mind, Affect & Dual-Process Architecture (`Milestones 30–35`)
+
+Every Phase 6 milestone is additive or strictly bug-fixing, preserves `noema`'s `512d` Core v2 and `AssociativeMemory`, must pass `cargo test` + `noema eval --compare` with zero regressions, and logs quantitative A/B results and paper citations in [`docs/JOURNAL.md`](docs/JOURNAL.md).
+
+## Milestone 30 — Living Journal, Core Bug Fixes & GPU Performance Pass *(In Progress — Run Before M28)*
+- **Goal:** Establish `docs/JOURNAL.md` (append-only evidence log + verified paper table), fix concrete hot-path/durability/latent-hygiene bugs, and A/B benchmark GPU `topk` & Burn `fusion`/`autotune`/`vulkan` before M28 training.
+- **Scope:**
+  1. Create [`docs/JOURNAL.md`](docs/JOURNAL.md) with Baseline #0 (`noema eval`, `bench-vram`, `curriculum-demo`), concise `D-xxx` decisions, and verified `R-xxx` references (including counterpoint papers).
+  2. Surgical core fixes: $O(1)$-indexed `build_eeg_packet` hypernym edges, $O(1)$ `label_for` fallback index, multi-branch `min_k` live JEPA surprise, grounded-concept embedding protection in `unify_concepts_in_sleep`, and `sync_data()` durability on WAL/CBOR/JSON saves.
+  3. Honest A/B GPU benchmark: GPU `topk_with_indices` in `VramMemoryIndex` and Burn `fusion` / `autotune` / `vulkan` features vs. baseline `wgpu` (keeping only measured winners).
+- **Done when:** `docs/JOURNAL.md` populated with Baseline #0 & verified `R-xxx` table; all 5 surgical fixes unit-tested; GPU A/B logged; `cargo clippy -D warnings`, full `cargo test`, and `noema eval --compare` pass with zero regressions.
+
+## Milestone 31 — 3-Plane Mono+Stereo Audio & Swappable Non-Colliding Encoders *(Planned — Run Before M28)*
+- **Goal:** Preserve stereo spatial audio (`IPD`/`ILD`) without breaking mono compatibility, add an on-demand auditory focus plane + detached acoustic detail cache for future speech, and enable swappable/online-adapting encoders without latent-space collisions.
+- **Scope:**
+  1. **3-Plane Audio Front-End:** Stereo-preserving WAV/stream reader + Stream 1 (swappable mono semantic log-Mel) + Stream 2 (explicit STFT `cos/sin(IPD)` & `ILD` with learned `absent` slot on mono — `BinauralGrad` / `Spatial-AST`) + Plane 2 on-demand attentional focus/beamforming (`Mesgarani & Chang 2012`) + Plane 3 stop-gradient episodic/RVQ acoustic detail cache (`AudioLM` / `Mimi` / `D-JEPA`) + live PipeWire mic input (`pw-record`).
+  2. **Swappable & Non-Colliding Encoders:** Anchor-based Procrustes/affine alignment (`Maiorca et al. 2023`, `Moschella et al. 2023`), modality-gap debiasing (`Liang et al. 2022`), raw-prototype re-keying / Semantic Drift Compensation (`Yu et al. 2020`), unified vision geometry, and `ER-ACE` (`Caccia et al. 2022`) + Continual Backpropagation (`Dohare et al., Nature 2024`) + `EmaShadow` rollback on online/sleep adapter updates.
+- **Done when:** Stereo WAVs preserve azimuth/IPD-ILD while mono cleanly activates the `absent` slot; swapping/adapting an encoder re-keys prototypes with `0` latent collapse, `0` plasticity freeze, and `0` regressions on `noema eval --compare`.
+
+## Milestone 32 — Grounded Affect & Homeostasis (Pain & Joy) *(Planned)*
+- **Goal:** Give `noema` intrinsic drives (avoid pain; sustained excessive joy/arousal turns into pain) grounded in homeostatic RL without pulse-wireheading, addiction spirals, or catatonic apathy.
+- **Scope:**
+  1. Add a deterministic, causally isolated `AffectModule` in `noema-core` (`Everitt et al. 2021`): Learning-Progress epistemic joy habituating monotonically to `0` (boredom, `Oudeyer et al. 2007`) + convex homeostatic/allostatic viability & prolonged-arousal/joy-overload pain (`Keramati & Gutkin 2014`) + mild Empowerment (`Klyubin et al. 2005`).
+  2. Expose internal homeostatic/habituation state $(\mathbf{h}_t, \mathbf{b}_t)$ explicitly to `WorkspaceModel`, `ActiveInferencePolicy`, and `EpochTelemetry` (keeping value estimation Markovian); weight episodic replay by valence and drive autonomous study selection in `NoemaDaemon`.
+- **Done when:** A/B experiment in `docs/JOURNAL.md` verifies pain avoidance, overload-to-pain inversion, immunity to pulse-wireheading and apathy, drive-directed study, and `0` regressions on `noema eval --compare`.
+
+## Milestone 33 — Two-Plane System 1 (Non-Learning Autonomic) / System 2 (Deliberate Learning) *(Planned)*
+- **Goal:** Run a fast, read-only autonomic System 1 nervous system in parallel while System 2 thinks, learns, and converses on disjoint channels ("driving while thinking").
+- **Scope:**
+  1. Decouple a lock-free, read-only high-frequency System 1 thread executing S2-compiled skill policies + deterministic `SafetyLayer` + parallel Metacognitive Arbitrator / Non-Maskable Interrupt (NMI) bus (`Daw et al. 2005`, `Lee et al. 2014`, `Norman & Shallice 1986`). System 1 never runs backprop or learns online.
+  2. Keep `CognitiveEngine` + M25a quasimetric/graph planner as System 2; add offline/sleep S2→S1 distillation (`ExIt` / `ACT-R` / `TD-MPC2`) replacing synthetic router and random electrical projections.
+- **Done when:** Concurrent S1 motor/reflex execution + S2 deliberation/chat runs with bounded S1 latency, zero safety violations, verified NMI preemption on surprise/pain spikes, and `0` regressions on `noema eval --compare`.
+
+## Milestone 34 — Language-Agnostic Self-Learning & Abstract Reasoning Over Concepts *(Planned)*
+- **Goal:** Start from English-only bootstrap, self-learn arbitrary new languages without hardcoded language rules, and perform multi-step abstract reasoning + safe autonomous command outputs over grounded concepts.
+- **Scope:**
+  1. Decouple hardcoded EN/PT tables (`noema-core`, `discourse.rs`, `qa.rs`) into optional bootstrap modules; implement Three-Pillar language self-learning (multimodal perceptual pivots + semi-supervised non-isometric CSLS alignment + subword distributional/curiosity loop).
+  2. Add System 2 persistent goal stack, multi-step working-memory hypothesis testing (`DreamCoder` / `GFlowNet`-inspired wake-sleep abstraction compression), and sandboxed command/tool output execution (`DecoderChannelKind::AgentBridge`).
+- **Done when:** `noema` acquires a 3rd unseen language with zero language-specific code edits, lifts `FAIR bAbI qa2` `10% -> 70%+`, executes safe command outputs, and holds `0` regressions on `noema eval --compare`.
+
+## Milestone 35 — Zero-GPU Web Thinking-Flow Cockpit *(Planned)*
+- **Goal:** Provide a zero-VRAM, remotely accessible browser inspector of `noema`'s complete thinking flow over its existing Unix IPC without contending with Burn's GPU context.
+- **Scope:** Pure-Rust HTTP/SSE server (modeled on `jep-ui`) rendering live System 1 vs. System 2 ticks/interrupts, pain/joy homeostasis, stereo L/R cochleagrams + auditory focus, concept/relation reasoning chains, and live chat.
+- **Done when:** `noema ui` streams live thinking flow over Unix IPC at `0 MiB` extra GPU VRAM with zero actor-loop stalls.
 
 ## Optional Interactive Track — Live Local LLM Talker (`llama-server` / `ollama`) + Guarded Inner Voice
 - Connect a local `7B–14B` OpenAI-compatible server alongside `data/sessions/live` (`~85 MiB` VRAM) via `--talker-url` + `--inner-voice` across `chat`, `daemon`, `noema-inspector`, and MCP for fluent EN/PT verbalization and live reflective inner-voice priming.

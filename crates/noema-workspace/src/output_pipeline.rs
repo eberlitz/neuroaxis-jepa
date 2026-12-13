@@ -517,10 +517,14 @@ pub fn build_eeg_packet(thought: &ThoughtState, engine: &CognitiveEngine) -> Eeg
         for j in (i + 1)..nodes.len() {
             let ci = nodes[i].id;
             let cj = nodes[j].id;
-            let is_hypernym = mem.relations().iter().any(|r| {
-                r.relation == SemanticRelationKind::Hypernym
-                    && ((r.subject == ci && r.target == cj) || (r.subject == cj && r.target == ci))
-            });
+            let is_hypernym = mem
+                .all_relations_for(ci)
+                .iter()
+                .any(|r| r.relation == SemanticRelationKind::Hypernym && r.target == cj)
+                || mem
+                    .all_relations_for(cj)
+                    .iter()
+                    .any(|r| r.relation == SemanticRelationKind::Hypernym && r.target == ci);
             let syn_w = mem.synapse_weight(ci, cj);
             let fallback_assoc = if nodes[i].is_active && !nodes[j].is_active && i == 0 {
                 0.28

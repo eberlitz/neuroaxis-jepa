@@ -1,6 +1,7 @@
 # `noema` — Living Architecture & Technical Decisions
 
-> **Status:** Post-Milestone 17 Baseline (2026-12-09)  
+> **Status:** Post-Milestone 27 Baseline (2026-12-13)  
+> **Living Experiment Log & Paper Registry:** See [`docs/JOURNAL.md`](JOURNAL.md) for dated A/B measurements, honest caveats, concise decisions (`D-xxx`), and verified peer-reviewed references (`R-xxx`).  
 > **Target Hardware:** Minisforum MS-S1 AI Pro — AMD Strix Halo (`AMD Radeon 8060S Graphics`, `RADV STRIX_HALO` / Mesa 26.2.7 Vulkan 1.4, **32 GiB dedicated VRAM** + **15.48 GiB GTT** / **30 GiB CPU System RAM** with zram)  
 > **Origin:** Evolved directly from the January 2016 conceptual notes preserved in [`ORIGIN_2016.md`](ORIGIN_2016.md).
 

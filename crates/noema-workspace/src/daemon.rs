@@ -116,9 +116,17 @@ impl StudyQueueState {
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| {
             WorkspaceError::Store(format!("failed serializing study queue: {e}"))
         })?;
-        fs::write(&tmp, bytes).map_err(|e| {
-            WorkspaceError::Store(format!("failed writing '{}': {e}", tmp.display()))
-        })?;
+        {
+            let mut f = fs::File::create(&tmp).map_err(|e| {
+                WorkspaceError::Store(format!("failed creating '{}': {e}", tmp.display()))
+            })?;
+            std::io::Write::write_all(&mut f, &bytes).map_err(|e| {
+                WorkspaceError::Store(format!("failed writing '{}': {e}", tmp.display()))
+            })?;
+            f.sync_data().map_err(|e| {
+                WorkspaceError::Store(format!("failed syncing '{}': {e}", tmp.display()))
+            })?;
+        }
         fs::rename(&tmp, path).map_err(|e| {
             WorkspaceError::Store(format!("failed renaming '{}': {e}", path.display()))
         })?;

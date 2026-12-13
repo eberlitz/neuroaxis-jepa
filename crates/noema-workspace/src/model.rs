@@ -601,9 +601,9 @@ impl WorkspaceModel {
     }
 
     /// Advances a single Global Workspace (`B = 1`) from ordered entity sets `[1, M, D]`,
-    /// returning `(next_slots, pred_next, context_state, epistemic_dispersion)`.
+    /// returning `(next_slots, pred_next, pred_branches, context_state, epistemic_dispersion)`.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_step_single_entities(
+    pub fn forward_step_single_entities_with_branches(
         &self,
         slots: Tensor<2>,
         sensory_entities: Tensor<3>,
@@ -612,7 +612,7 @@ impl WorkspaceModel {
         action_cond: Option<Tensor<2>>,
         dt_cond: Option<Tensor<2>>,
         slot_keep_bias_delta: Option<Tensor<3>>,
-    ) -> (Tensor<2>, Tensor<2>, Tensor<2>, Tensor<1>) {
+    ) -> (Tensor<2>, Tensor<2>, Tensor<3>, Tensor<2>, Tensor<1>) {
         let out = self.forward_step_batched_entities(
             slots.unsqueeze_dim::<3>(0),
             sensory_entities,
@@ -625,9 +625,36 @@ impl WorkspaceModel {
         (
             out.next_slots.squeeze_dim::<2>(0),
             out.pred_next,
+            out.pred_branches,
             out.context_state,
             out.epistemic_dispersion,
         )
+    }
+
+    /// Advances a single Global Workspace (`B = 1`) from ordered entity sets `[1, M, D]`,
+    /// returning `(next_slots, pred_next, context_state, epistemic_dispersion)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_step_single_entities(
+        &self,
+        slots: Tensor<2>,
+        sensory_entities: Tensor<3>,
+        entity_mask: Option<Tensor<2>>,
+        memory: Tensor<2>,
+        action_cond: Option<Tensor<2>>,
+        dt_cond: Option<Tensor<2>>,
+        slot_keep_bias_delta: Option<Tensor<3>>,
+    ) -> (Tensor<2>, Tensor<2>, Tensor<2>, Tensor<1>) {
+        let (next_slots, pred_next, _pred_branches, context_state, epistemic_dispersion) = self
+            .forward_step_single_entities_with_branches(
+                slots,
+                sensory_entities,
+                entity_mask,
+                memory,
+                action_cond,
+                dt_cond,
+                slot_keep_bias_delta,
+            );
+        (next_slots, pred_next, context_state, epistemic_dispersion)
     }
 
     /// Advances a batch of multi-slot Global Workspaces by one epoch with optional action

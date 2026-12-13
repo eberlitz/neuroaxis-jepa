@@ -792,6 +792,8 @@ pub struct AssociativeMemory {
     lexicon: HashMap<(LanguageTag, String), Vec<(ConceptId, f32)>>,
     reverse_lexicon: HashMap<(ConceptId, LanguageTag), Vec<(String, f32)>>,
     canonical_labels: HashMap<(ConceptId, LanguageTag), String>,
+    /// Derived O(1) fallback label index (any bound language) for `label_for`; rebuilt on load.
+    any_label_index: HashMap<ConceptId, String>,
     exceptions: HashMap<(LanguageTag, String), String>,
     synapses: Vec<Vec<(ConceptId, f32)>>,
     episodes: VecDeque<EpisodicTrace>,
@@ -833,6 +835,7 @@ impl AssociativeMemory {
             lexicon: HashMap::new(),
             reverse_lexicon: HashMap::new(),
             canonical_labels: HashMap::new(),
+            any_label_index: HashMap::new(),
             exceptions: HashMap::new(),
             synapses: Vec::new(),
             episodes: VecDeque::new(),
@@ -1880,12 +1883,36 @@ impl AssociativeMemory {
         self.concepts.get(&top_id).map(|c| c.canonical_pos)
     }
 
+    /// Rebuilds the derived O(1) fallback label index from `canonical_labels` and `reverse_lexicon`.
+    fn rebuild_any_label_index(&mut self) {
+        self.any_label_index.clear();
+        for ((cid, _lang), canon) in &self.canonical_labels {
+            if !canon.is_empty() {
+                self.any_label_index
+                    .entry(*cid)
+                    .or_insert_with(|| canon.clone());
+            }
+        }
+        for ((cid, _lang), entries) in &self.reverse_lexicon {
+            if let Some((word, _)) = entries.first() {
+                if !word.is_empty() {
+                    self.any_label_index
+                        .entry(*cid)
+                        .or_insert_with(|| word.clone());
+                }
+            }
+        }
+    }
+
     /// Registers the preferred canonical display lemma for `(id, lang)` so `label_for`
     /// surfaces the human-natural headword (e.g. `"walk"`, `"open"`) over rare synonyms.
     pub fn set_canonical_label(&mut self, id: ConceptId, lang: LanguageTag, label: &str) {
         let cid = self.canonical_id(id);
         let normalized = normalize_token(label);
         if !normalized.is_empty() && self.concepts.contains_key(&cid) {
+            self.any_label_index
+                .entry(cid)
+                .or_insert_with(|| normalized.clone());
             self.canonical_labels.insert((cid, lang.clone()), normalized);
             self.change_tracker.dirty_canonical_labels.insert((cid, lang));
         }
@@ -1925,17 +1952,8 @@ impl AssociativeMemory {
             }
             return format!("{cid}");
         }
-        for ((entry_cid, _lang), canon) in &self.canonical_labels {
-            if *entry_cid == cid {
-                return canon.clone();
-            }
-        }
-        for ((entry_cid, _lang), entries) in &self.reverse_lexicon {
-            if *entry_cid == cid {
-                if let Some((word, _)) = entries.first() {
-                    return word.clone();
-                }
-            }
+        if let Some(fallback) = self.any_label_index.get(&cid) {
+            return fallback.clone();
         }
         if let Some(Some(mod_id)) = self.concepts.get(&cid).map(|n| &n.origin_modality) {
             return format!("[{mod_id}:{cid}]");
@@ -1979,9 +1997,12 @@ impl AssociativeMemory {
         if let Some(existing) = rev.iter_mut().find(|(w, _)| *w == normalized) {
             existing.1 = new_conf;
         } else {
-            rev.push((normalized, new_conf));
+            rev.push((normalized.clone(), new_conf));
         }
         rev.sort_by(|a, b| b.1.total_cmp(&a.1));
+        self.any_label_index
+            .entry(concept)
+            .or_insert(normalized);
 
         new_conf
     }
@@ -3352,13 +3373,20 @@ impl AssociativeMemory {
                 self.change_tracker.dirty_canonical_labels.insert((keep, lang));
             }
 
-            // 3. Blend keep embedding & zero absorbed embedding row in place for VRAM consistency.
-            if let (Some(k_emb), Some(a_emb)) = (
-                self.concept_embedding(keep).map(ToOwned::to_owned),
-                self.concept_embedding(absorbed).map(ToOwned::to_owned),
-            ) {
-                let blended = blend_unit_vecs(&[(&k_emb, 0.70), (&a_emb, 0.30)], self.dim);
-                self.set_concept_embedding(keep, blended);
+            // 3. Blend keep embedding only for ungrounded concepts (grounded WordNet synsets
+            //    keep their semantic geometry intact while absorbing modality prototypes above),
+            //    and always zero the absorbed embedding row in place for VRAM consistency.
+            if !self.is_grounded_lexicon_concept(keep) {
+                if let (Some(k_emb), Some(a_emb)) = (
+                    self.concept_embedding(keep).map(ToOwned::to_owned),
+                    self.concept_embedding(absorbed).map(ToOwned::to_owned),
+                ) {
+                    let blended = blend_unit_vecs(&[(&k_emb, 0.70), (&a_emb, 0.30)], self.dim);
+                    self.set_concept_embedding(keep, blended);
+                }
+            }
+            if let Some(abs_lbl) = self.any_label_index.remove(&absorbed) {
+                self.any_label_index.entry(keep).or_insert(abs_lbl);
             }
             self.zero_embedding_row(absorbed);
 
@@ -5202,9 +5230,17 @@ impl AssociativeMemory {
                 path: tmp_path.display().to_string(),
                 message: e.to_string(),
             })?;
-            let writer = BufWriter::new(file);
-            ciborium::into_writer(&snap, writer)
+            let mut writer = BufWriter::new(file);
+            ciborium::into_writer(&snap, &mut writer)
                 .map_err(|e| MemoryError::Serialization(e.to_string()))?;
+            let file = writer.into_inner().map_err(|e| MemoryError::Io {
+                path: tmp_path.display().to_string(),
+                message: e.error().to_string(),
+            })?;
+            file.sync_data().map_err(|e| MemoryError::Io {
+                path: tmp_path.display().to_string(),
+                message: e.to_string(),
+            })?;
         }
         fs::rename(&tmp_path, path).map_err(|e| MemoryError::Io {
             path: path.display().to_string(),
@@ -5362,6 +5398,7 @@ impl AssociativeMemory {
             lexicon,
             reverse_lexicon,
             canonical_labels,
+            any_label_index: HashMap::new(),
             exceptions,
             synapses: snap.synapses,
             episodes: snap.episodes.into_iter().collect(),
@@ -5384,6 +5421,7 @@ impl AssociativeMemory {
             document_seq: 0,
         };
         mem.rebuild_relations_index();
+        mem.rebuild_any_label_index();
         mem.change_tracker.relations_cursor = relations_len;
         Ok(mem)
     }
@@ -5507,6 +5545,7 @@ impl AssociativeMemory {
                 .dirty_canonical_labels
                 .insert((cid, lang));
         }
+        self.any_label_index.remove(&cid);
 
         if self.visual_prototypes.remove(&cid).is_some() {
             self.change_tracker
@@ -5984,6 +6023,12 @@ impl AssociativeMemory {
                     self.canonical_labels.remove(&(*cid, lang.clone()));
                 }
             }
+        }
+        if !frame.new_merged_into.is_empty()
+            || !frame.upserted_lexemes.is_empty()
+            || !frame.upserted_canonical_labels.is_empty()
+        {
+            self.rebuild_any_label_index();
         }
 
         for (cid, mod_id, proto_opt) in &frame.upserted_modality_prototypes {
@@ -8290,5 +8335,70 @@ mod tests {
         assert!(mem.concept(fading).is_none(), "edgeless induced concept must be pruned");
         assert!(mem.concept(kept).is_some(), "consolidated induced concept must survive");
         assert!(mem.concept(beach).is_some(), "seed lexicon concepts are never orphan-pruned");
+    }
+
+    #[test]
+    fn label_for_o1_fallback_resolves_third_language_across_bind_unify_and_cbor() {
+        let mut mem = seed_english_lexicon(32);
+        let es = LanguageTag::new("es");
+        let en = LanguageTag::en();
+        let (c_nameless, _, induced) = mem
+            .match_or_induce_perceptual_concept(
+                ModalityId::vision(),
+                &deterministic_unit_vec(9001, 32),
+                0.70,
+                &[],
+                1,
+            )
+            .unwrap();
+        assert!(induced);
+        mem.bind_lexeme_hebbian("mariposa", es.clone(), c_nameless, 0.90);
+        // Querying in English when only Spanish is bound must hit O(1) any_label_index.
+        assert_eq!(mem.label_for(c_nameless, &en), "mariposa");
+
+        // Survives CBOR save/load roundtrip.
+        let tmp = std::env::temp_dir().join(format!(
+            "noema_m30_any_label_{}.cbor",
+            std::process::id()
+        ));
+        mem.save_cbor(&tmp).unwrap();
+        let reloaded = AssociativeMemory::load_cbor(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(reloaded.label_for(c_nameless, &en), "mariposa");
+    }
+
+    #[test]
+    fn unify_concepts_in_sleep_preserves_grounded_lexicon_embedding() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let beach = mem.lookup_lexeme(&en, "beach").unwrap()[0].0;
+        // Mark as a grounded WordNet synset (matching hydrated WordNet concepts).
+        mem.concepts.get_mut(&beach).unwrap().synset_key = Some("n:09217230".to_string());
+        let orig_emb = mem.concept_embedding(beach).unwrap().to_vec();
+
+        let proto = deterministic_unit_vec(7777, 32);
+        let (vis_id, _, induced) = mem
+            .match_or_induce_perceptual_concept(ModalityId::vision(), &proto, 0.70, &[], 1)
+            .unwrap();
+        assert!(induced);
+        mem.record_explicit_identity(beach, vis_id, 1);
+
+        let cfg = SleepConfig::default();
+        let report = mem.consolidate_sleep_at_cycle_and_epoch(&cfg, &[], 1, 2);
+        assert!(
+            !report.unified_concepts.is_empty(),
+            "explicit identity teaching must unify nameless percept into beach"
+        );
+        assert_eq!(mem.canonical_id(vis_id), beach);
+        let after_emb = mem.concept_embedding(beach).unwrap();
+        let cos = cosine_similarity(&orig_emb, after_emb);
+        assert!(
+            (cos - 1.0).abs() < 1e-5,
+            "grounded WordNet/seed embedding must not drift on sleep unification (cos={cos})"
+        );
+        assert!(
+            mem.modality_prototype(beach, &ModalityId::vision()).is_some(),
+            "absorbed vision prototype must still migrate onto grounded keep concept"
+        );
     }
 }

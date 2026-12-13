@@ -6,10 +6,10 @@ use burn::prelude::*;
 use burn::tensor::TensorData;
 use noema_core::{
     ACTION_COND_DIM, CognitiveAction, ConceptId, DT_COND_DIM, EpochTelemetry, LanguageTag,
-    MAX_SENSORY_ENTITIES, ModalityId, MotorCommand, PartOfSpeech, PolicyActionKind,
-    SemanticRelationKind, SensoryFrame, SensoryInput, SpecialistKind, blend_unit_vecs,
-    cosine_similarity, current_unix_secs, encode_dt_features, encode_motor_action_cond,
-    exponential_decay_factor, l2_distance, l2_norm, l2_normalize,
+    MAX_SENSORY_ENTITIES, ModalityId, MotorCommand, NUM_FUTURE_BRANCHES, PartOfSpeech,
+    PolicyActionKind, SemanticRelationKind, SensoryFrame, SensoryInput, SpecialistKind,
+    blend_unit_vecs, cosine_similarity, current_unix_secs, encode_dt_features,
+    encode_motor_action_cond, exponential_decay_factor, l2_distance, l2_norm, l2_normalize,
 };
 use noema_memory::{AssociativeMemory, RelationSource, SleepConfig};
 
@@ -92,6 +92,7 @@ pub struct CognitiveEngine {
     sleep_cycles: u64,
     cached_workspace_summary: Vec<f32>,
     cached_prev_pred: Vec<f32>,
+    cached_prev_pred_branches: Vec<Vec<f32>>,
     cached_context_state: Vec<f32>,
     cached_prev_sensory: Vec<f32>,
     cached_slots_flat: Vec<f32>,
@@ -183,6 +184,7 @@ impl CognitiveEngine {
             sleep_cycles: 0,
             cached_workspace_summary: vec![0.0; config.dim],
             cached_prev_pred: vec![0.0; config.dim],
+            cached_prev_pred_branches: Vec::new(),
             cached_context_state: vec![0.0; config.dim],
             cached_prev_sensory: vec![0.0; config.dim],
             cached_slots_flat: vec![0.0; num_slots.max(1) * config.dim],
@@ -851,6 +853,7 @@ impl CognitiveEngine {
         self.cached_workspace_summary.fill(0.0);
         self.cached_context_state.fill(0.0);
         self.cached_prev_pred.fill(0.0);
+        self.cached_prev_pred_branches.clear();
         self.cached_prev_sensory.fill(0.0);
         self.cached_slots_flat.fill(0.0);
         self.pending_action_cond = None;
@@ -1737,9 +1740,17 @@ impl CognitiveEngine {
             entities
         };
 
-        // 2. JEPA latent prediction surprise.
+        // 2. JEPA latent prediction surprise (min-branch distance across K=4 future heads to
+        //    avoid penalizing bimodal transitions against the blurred branch centroid).
         let prediction_surprise = if self.epoch > 1 && !is_idle && l2_norm(&sensory_vec) > 1e-4 {
-            l2_distance(&self.cached_prev_pred, &sensory_vec)
+            if !self.cached_prev_pred_branches.is_empty() {
+                self.cached_prev_pred_branches
+                    .iter()
+                    .map(|br| l2_distance(br, &sensory_vec))
+                    .fold(f32::INFINITY, f32::min)
+            } else {
+                l2_distance(&self.cached_prev_pred, &sensory_vec)
+            }
         } else {
             0.0
         };
@@ -2233,8 +2244,8 @@ impl CognitiveEngine {
                 None
             };
 
-            let (next_slots, next_pred, next_context, epistemic_disp_t) =
-                step_model.forward_step_single_entities(
+            let (next_slots, next_pred, next_pred_branches, next_context, epistemic_disp_t) =
+                step_model.forward_step_single_entities_with_branches(
                     step_slots.clone(),
                     sensory_entities_t,
                     None,
@@ -2271,6 +2282,7 @@ impl CognitiveEngine {
                     policy_probs_t.reshape([NUM_POLICY_ACTIONS]),
                     free_energy_t.reshape([1]),
                     epistemic_disp_t.reshape([1]),
+                    next_pred_branches.reshape([NUM_FUTURE_BRANCHES * dim]),
                 ],
                 0,
             );
@@ -2455,12 +2467,19 @@ impl CognitiveEngine {
                 live_action_cond,
             );
         }
+        let branches_start = p_start + NUM_POLICY_ACTIONS + 2;
+        let next_pred_branches_vecs: Vec<Vec<f32>> = combined_vals
+            .get(branches_start..branches_start + NUM_FUTURE_BRANCHES * dim)
+            .map(|slice| slice.chunks_exact(dim).map(|c| c.to_vec()).collect())
+            .unwrap_or_default();
+
         self.cached_slots_flat = combined_vals
             .get(..slots_len)
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| vec![0.0; slots_len]);
         self.cached_workspace_summary = next_summary;
         self.cached_prev_pred = next_pred_vec;
+        self.cached_prev_pred_branches = next_pred_branches_vecs;
         self.cached_context_state = next_context_vec;
         self.cached_prev_sensory = sensory_vec;
         self.last_slot_energies = slot_energies.clone();
