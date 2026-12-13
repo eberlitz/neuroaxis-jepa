@@ -81,11 +81,13 @@ pub use encoder_alignment::{
 };
 pub use engine::{CognitiveEngine, LatentReasoningTrace};
 pub use eval::{
-    BabiEvalStats, BabiTaskStats, CoreV2HealthStats, EvalConfig, EvalReport,
+    BabiEvalStats, BabiTaskStats, ComparativeBenchmarkRow, ContinualRetentionEvalStats,
+    CoreV2HealthStats, EfficiencyEvalStats, EvalConfig, EvalReport, ExtendedCognitiveEvalStats,
     ExternalBenchmarksStats, MujocoEvalStats, MujocoTaskBenchStats, PerceptualEvalStats,
     PlanningEvalStats, PublishedDmControlBaseline, QaEvalStats, RecallHygieneStats,
-    RouterAndInnerVoiceStats, SimLexEvalStats, SugarCrepeEvalStats, WicEvalStats,
-    run_cognitive_eval, spearman_rho,
+    ReferenceModelEntry, RippleRevisionEvalStats, RouterAndInnerVoiceStats,
+    SchemaReasoningEvalStats, SimLexEvalStats, SugarCrepeEvalStats, WicEvalStats,
+    build_comparative_leaderboard, format_comparative_leaderboard, run_cognitive_eval, spearman_rho,
 };
 pub use frame_learner::{
     FrameTrainReport, LanguageFrameModel, SyntacticFrameLearner, TARGET_CATEGORIES,

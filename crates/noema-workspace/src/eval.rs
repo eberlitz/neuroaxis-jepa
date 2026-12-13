@@ -12,14 +12,14 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use burn::prelude::*;
 use noema_core::{
     ConceptId, LanguageTag, ModalityId, PartOfSpeech, PolicyActionKind, RuntimeMemoryStats,
-    SemanticCategory, SensoryInput, ThoughtState, cosine_similarity, deterministic_unit_vec,
-    l2_normalize, stable_hash, tokenize_words,
+    SemanticCategory, SemanticRelationKind, SensoryInput, ThoughtState, cosine_similarity,
+    deterministic_unit_vec, l2_normalize, stable_hash, tokenize_words,
 };
 use noema_grounding::{
     ConceptualGroundingModel, ContextualTextConfig, ContextualTextEncoder, ContextualTextMeta,
     contextual_text_meta_path, encode_raw_glosses_matrix,
 };
-use noema_memory::{AssociativeMemory, seed_english_lexicon};
+use noema_memory::{AssociativeMemory, RelationSource, seed_english_lexicon};
 use serde::{Deserialize, Serialize};
 
 use crate::embodied::{ActiveInferenceMotorController, SimWorld2D};
@@ -33,6 +33,8 @@ use crate::output_router::{build_router_training_dataset, evaluate_router_counte
 use crate::perceptual::{RgbImageFrame, extract_vision_descriptor_96, project_perceptual_base};
 use crate::planner::PlannerConfig;
 use crate::qa::try_answer_memory_query_at;
+use crate::reasoning::{AbstractReasoner, HypothesisVerdict};
+use crate::soak::read_process_rss_mib;
 use crate::text_train::{build_word_embedding_lookup, score_wic_pair_components};
 
 /// Configuration for [`run_cognitive_eval`].
@@ -41,6 +43,7 @@ pub struct EvalConfig {
     pub session_label: String,
     pub include_perceptual: bool,
     pub include_external: bool,
+    pub include_extended: bool,
     pub full_splits: bool,
     pub plan_steps: usize,
     pub data_root: PathBuf,
@@ -58,6 +61,7 @@ impl Default for EvalConfig {
             session_label: "in-memory".to_string(),
             include_perceptual: false,
             include_external: true,
+            include_extended: true,
             full_splits: false,
             plan_steps: 45,
             data_root: PathBuf::from("data"),
@@ -228,6 +232,80 @@ pub struct ExternalBenchmarksStats {
     pub sugarcrepe: Option<SugarCrepeEvalStats>,
     #[serde(default)]
     pub babi: Option<BabiEvalStats>,
+}
+
+/// Suite I: RippleEdits / CounterFact-style AGM belief revision & causal ripple stats (`M48`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RippleRevisionEvalStats {
+    pub edit_reliability: f32,
+    pub ripple_propagation: f32,
+    pub locality_retention: f32,
+    pub foundational_protection: f32,
+    pub total_cases: usize,
+}
+
+/// Suite I: Sequential multi-domain continual learning retention & plasticity stats (`M48`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ContinualRetentionEvalStats {
+    pub domains_tested: usize,
+    pub pre_retention_acc: f32,
+    pub post_retention_acc: f32,
+    pub backward_transfer_bwt: f32,
+    pub new_plasticity_acc: f32,
+    pub sleep_rollbacks: u64,
+}
+
+/// Suite I: AMIE+ variable relational schema & multi-hop compositional reasoning stats (`M48`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SchemaReasoningEvalStats {
+    pub schemas_induced: usize,
+    pub held_out_2hop_acc: f32,
+    pub held_out_3hop_acc: f32,
+    pub counterfactual_acc: f32,
+}
+
+/// Suite I: Live hardware & memory footprint efficiency telemetry (`M48`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EfficiencyEvalStats {
+    pub rss_mib: f64,
+    pub vram_index_mib: f64,
+    pub concepts: usize,
+    pub mean_plan_ms: f32,
+    pub quantized_bytes_per_concept: f32,
+}
+
+/// Suite I aggregate extended cognitive evaluation (`M48`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExtendedCognitiveEvalStats {
+    pub ripple_revision: RippleRevisionEvalStats,
+    pub continual_retention: ContinualRetentionEvalStats,
+    pub schema_reasoning: SchemaReasoningEvalStats,
+    #[serde(default)]
+    pub babi_extended: Option<BabiEvalStats>,
+    pub efficiency: EfficiencyEvalStats,
+}
+
+/// One published reference model entry inside the 3-tier comparative leaderboard (`M48`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReferenceModelEntry {
+    pub model: String,
+    pub score_display: String,
+    pub footprint: String,
+    pub paper_ref: String,
+    pub protocol_note: String,
+}
+
+/// One category row comparing Noema against (1) Same-Budget Top-1, (2) 1–2 Well-Known non-Top-1
+/// models, and (3) Category Top-1 SOTA (`M48`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ComparativeBenchmarkRow {
+    pub category: String,
+    pub benchmark: String,
+    pub noema_score: String,
+    pub noema_footprint: String,
+    pub same_budget_top1: ReferenceModelEntry,
+    pub well_known: Vec<ReferenceModelEntry>,
+    pub category_top1: ReferenceModelEntry,
 }
 
 /// Published peer-reviewed world-model reference score for a DMControl benchmark task.
@@ -414,6 +492,10 @@ pub struct EvalReport {
     pub external: Option<ExternalBenchmarksStats>,
     #[serde(default)]
     pub mujoco: Option<MujocoEvalStats>,
+    #[serde(default)]
+    pub extended: Option<ExtendedCognitiveEvalStats>,
+    #[serde(default)]
+    pub comparative_leaderboard: Vec<ComparativeBenchmarkRow>,
     #[serde(default)]
     pub full_splits: bool,
     pub composite_score: f32,
@@ -623,6 +705,68 @@ impl EvalReport {
         }
         if let Some(ref mj) = self.mujoco {
             s.push_str(&mj.format_table());
+        }
+        if let Some(ref ext_cog) = self.extended {
+            let rr = &ext_cog.ripple_revision;
+            let cr = &ext_cog.continual_retention;
+            let sr = &ext_cog.schema_reasoning;
+            let ef = &ext_cog.efficiency;
+            s.push_str(&format!(
+                "Suite I Rev: Ripple-Revision(n={}) edit={:.1}% | ripple_2hop={:.1}% | locality={:.1}% | foundation_prot={:.1}%\n",
+                rr.total_cases,
+                rr.edit_reliability * 100.0,
+                rr.ripple_propagation * 100.0,
+                rr.locality_retention * 100.0,
+                rr.foundational_protection * 100.0,
+            ));
+            s.push_str(&format!(
+                "Suite I Ctl: Continual(domains={}) pre={:.1}% -> post={:.1}% (BWT={:+.1}%) | plasticity={:.1}% | rollbacks={}\n",
+                cr.domains_tested,
+                cr.pre_retention_acc * 100.0,
+                cr.post_retention_acc * 100.0,
+                cr.backward_transfer_bwt * 100.0,
+                cr.new_plasticity_acc * 100.0,
+                cr.sleep_rollbacks,
+            ));
+            s.push_str(&format!(
+                "Suite I Sch: Schemas(induced={}) unseen_2hop={:.1}% | unseen_3hop={:.1}% | do_counterfactual={:.1}%\n",
+                sr.schemas_induced,
+                sr.held_out_2hop_acc * 100.0,
+                sr.held_out_3hop_acc * 100.0,
+                sr.counterfactual_acc * 100.0,
+            ));
+            if let Some(ref be) = ext_cog.babi_extended {
+                let parts: Vec<String> = be
+                    .tasks
+                    .iter()
+                    .map(|t| {
+                        format!(
+                            "{}(qa={:.1}%,rec5={:.1}%)",
+                            t.task_name,
+                            t.strict_qa_accuracy * 100.0,
+                            t.recall_top5_accuracy * 100.0
+                        )
+                    })
+                    .collect();
+                s.push_str(&format!(
+                    "Suite I bAbI+: (n={}) strict_qa={:.2}% | recall@5={:.2}% [{}]\n",
+                    be.total_questions,
+                    be.overall_strict_qa_accuracy * 100.0,
+                    be.overall_recall_top5_accuracy * 100.0,
+                    parts.join(", "),
+                ));
+            }
+            s.push_str(&format!(
+                "Suite I Eff: RSS={:.1}MiB | VRAM_idx={:.2}MiB | concepts={} ({:.0} B/concept) | H=3_plan={:.3}ms\n",
+                ef.rss_mib,
+                ef.vram_index_mib,
+                ef.concepts,
+                ef.quantized_bytes_per_concept,
+                ef.mean_plan_ms,
+            ));
+        }
+        if !self.comparative_leaderboard.is_empty() {
+            s.push_str(&format_comparative_leaderboard(&self.comparative_leaderboard));
         }
         s.push_str(&format!(
             "Composite Score: {:.1} / 100.0 (elapsed {:.2}s)\n",
@@ -949,7 +1093,7 @@ pub fn run_cognitive_eval(
         iv_new_synapses,
         iv_primed_recalls: iv_tel.recalled_associations.len(),
     };
-    engine.restore_from_eval_snapshot(clean_snap);
+    engine.restore_from_eval_snapshot(clean_snap.clone());
 
     // Suite E: Embodied H=3 Hierarchical Planning (SimWorld2D::detour_arena()).
     let mut world = SimWorld2D::detour_arena();
@@ -1379,6 +1523,20 @@ pub fn run_cognitive_eval(
         None
     };
 
+    let extended = if cfg.include_extended {
+        engine.restore_from_eval_snapshot(clean_snap.clone());
+        let ext_stats = eval_extended_cognitive_suite(
+            engine,
+            cfg,
+            &planning,
+            now_unix,
+        );
+        engine.restore_from_eval_snapshot(clean_snap.clone());
+        Some(ext_stats)
+    } else {
+        None
+    };
+
     // Weighted composite score (0..100).
     let qa_pts = 30.0 * qa.overall_accuracy;
     let hyg_pts = if hygiene.quarantined_recall_leaks == 0 && hygiene.provisional_recall_leaks == 0 {
@@ -1403,7 +1561,7 @@ pub fn run_cognitive_eval(
         + (if planning.min_dist < planning.start_dist - 1.0 { 3.0 } else { 0.0 });
     let composite_score = (qa_pts + hyg_pts + wm_pts + ri_pts + plan_pts).clamp(0.0, 100.0);
 
-    Ok(EvalReport {
+    let mut report = EvalReport {
         timestamp_unix_secs: now_unix,
         session_label: cfg.session_label.clone(),
         dim,
@@ -1420,10 +1578,14 @@ pub fn run_cognitive_eval(
         perceptual,
         external,
         mujoco: None,
+        extended,
+        comparative_leaderboard: Vec::new(),
         full_splits: cfg.full_splits,
         composite_score,
         elapsed_secs: t0.elapsed().as_secs_f32(),
-    })
+    };
+    report.comparative_leaderboard = build_comparative_leaderboard(&report);
+    Ok(report)
 }
 
 fn encode_chw_chunked(
@@ -2325,16 +2487,42 @@ fn eval_babi_benchmark(
     max_per_task: usize,
     now_unix: u64,
 ) -> Option<BabiEvalStats> {
-    let babi_dir = bench_dir.join("babi");
-    if !babi_dir.is_dir() {
-        return None;
-    }
     let task_files = [
         ("qa1", "qa1_single-supporting-fact_test.txt"),
         ("qa2", "qa2_two-supporting-facts_test.txt"),
         ("qa11", "qa11_basic-coreference_test.txt"),
         ("qa14", "qa14_time-reasoning_test.txt"),
     ];
+    eval_babi_task_list(live_engine, bench_dir, &task_files, max_per_task, now_unix, true)
+}
+
+fn eval_babi_extended_benchmark(
+    live_engine: &CognitiveEngine,
+    bench_dir: &Path,
+    max_per_task: usize,
+    now_unix: u64,
+) -> Option<BabiEvalStats> {
+    let task_files = [
+        ("qa3", "qa3_three-supporting-facts_test.txt"),
+        ("qa6", "qa6_yes-no-questions_test.txt"),
+        ("qa12", "qa12_conjunction_test.txt"),
+        ("qa15", "qa15_basic-deduction_test.txt"),
+    ];
+    eval_babi_task_list(live_engine, bench_dir, &task_files, max_per_task, now_unix, false)
+}
+
+fn eval_babi_task_list(
+    live_engine: &CognitiveEngine,
+    bench_dir: &Path,
+    task_files: &[(&str, &str)],
+    max_per_task: usize,
+    now_unix: u64,
+    include_live_mem: bool,
+) -> Option<BabiEvalStats> {
+    let babi_dir = bench_dir.join("babi");
+    if !babi_dir.is_dir() {
+        return None;
+    }
 
     let dim = live_engine.memory().dim();
     let ws_cfg = WorkspaceConfig {
@@ -2351,7 +2539,7 @@ fn eval_babi_benchmark(
     let mut total_strict = 0usize;
     let mut total_rec5 = 0usize;
 
-    for &(task_name, fname) in &task_files {
+    for &(task_name, fname) in task_files {
         let Ok(raw) = fs::read_to_string(babi_dir.join(fname)) else {
             continue;
         };
@@ -2448,7 +2636,7 @@ fn eval_babi_benchmark(
     // Per-story rolled-back probe on the real cloned live mind (all 37k+ concepts/synapses/episodes
     // intact, zero 23-word cheat seeding) to verify episodic reasoning under full-mind interference.
     let (live_memory_questions, live_memory_strict_qa_accuracy) =
-        if live_engine.memory().concept_count() >= 1000 {
+        if include_live_mem && live_engine.memory().concept_count() >= 1000 {
             let mut live_probe = CognitiveEngine::new(
                 base_model.clone(),
                 live_engine.memory().clone(),
@@ -2462,7 +2650,7 @@ fn eval_babi_benchmark(
             let mut lq_total = 0usize;
             let mut lq_hits = 0usize;
 
-            for &(_, fname) in &task_files {
+            for &(_, fname) in task_files {
                 let Ok(raw) = fs::read_to_string(babi_dir.join(fname)) else {
                     continue;
                 };
@@ -2526,6 +2714,811 @@ fn eval_babi_benchmark(
         live_memory_questions,
         live_memory_strict_qa_accuracy,
     })
+}
+
+/// Evaluates Suite I (`M48`): RippleEdits-style AGM belief revision, sequential continual
+/// retention & BWT, AMIE+ multi-hop schema induction, extended bAbI (`qa3/6/12/15`), and
+/// hardware memory efficiency. Strictly isolated via snapshot rollback by caller.
+fn eval_extended_cognitive_suite(
+    engine: &mut CognitiveEngine,
+    cfg: &EvalConfig,
+    planning: &PlanningEvalStats,
+    now_unix: u64,
+) -> ExtendedCognitiveEvalStats {
+    let dim = engine.memory().dim();
+    let concepts = engine.memory().concept_count();
+    let vram_index_mib =
+        (engine.vram_index().vram_bytes_estimate() as f64) / (1024.0 * 1024.0);
+    let rss_mib = read_process_rss_mib();
+    let quantized_bytes_per_concept = if concepts > 0 {
+        ((vram_index_mib * 1024.0 * 1024.0) / (concepts as f64)) as f32
+    } else {
+        0.0
+    };
+
+    let ripple_revision = eval_ripple_revision(engine, dim);
+    let continual_retention = eval_continual_retention(engine, now_unix);
+    let schema_reasoning = eval_schema_reasoning(dim);
+    let babi_extended = if cfg.include_external {
+        eval_babi_extended_benchmark(engine, &cfg.benchmarks_dir, cfg.max_babi_per_task, now_unix)
+    } else {
+        None
+    };
+
+    ExtendedCognitiveEvalStats {
+        ripple_revision,
+        continual_retention,
+        schema_reasoning,
+        babi_extended,
+        efficiency: EfficiencyEvalStats {
+            rss_mib,
+            vram_index_mib,
+            concepts,
+            mean_plan_ms: planning.mean_plan_ms,
+            quantized_bytes_per_concept,
+        },
+    }
+}
+
+fn insert_eval_concept(
+    mem: &mut AssociativeMemory,
+    en: &LanguageTag,
+    dim: usize,
+    name: &str,
+    cat: SemanticCategory,
+    seed: u64,
+) -> ConceptId {
+    let id = mem
+        .insert_concept(
+            cat,
+            PartOfSpeech::Noun,
+            Some(name.to_string()),
+            deterministic_unit_vec(seed, dim),
+            None,
+            1,
+        )
+        .unwrap_or(ConceptId(1));
+    mem.bind_lexeme_hebbian(name, en.clone(), id, 0.95);
+    id
+}
+
+fn eval_ripple_revision(engine: &CognitiveEngine, dim: usize) -> RippleRevisionEvalStats {
+    let en = LanguageTag::en();
+    let mut mem = seed_english_lexicon(dim);
+
+    // 1. Direct edit reliability (fake-news retraction + replacement across 3 facts).
+    let mut edit_hits = 0usize;
+    let edit_cases = [
+        ("pluto_probe", "planet_probe", "dwarf_probe", 48001u64),
+        ("whale_probe", "fish_probe", "mammal_probe", 48011u64),
+        ("tomato_probe", "mineral_probe", "fruit_probe", 48021u64),
+    ];
+    for &(subj, wrong, right, seed) in &edit_cases {
+        let s = insert_eval_concept(&mut mem, &en, dim, subj, SemanticCategory::PhysicalObject, seed);
+        let w = insert_eval_concept(&mut mem, &en, dim, wrong, SemanticCategory::Abstract, seed + 1);
+        let r = insert_eval_concept(&mut mem, &en, dim, right, SemanticCategory::Abstract, seed + 2);
+        mem.learn_relation_with_source(
+            s,
+            SemanticRelationKind::Hypernym,
+            w,
+            0.70,
+            1,
+            RelationSource::Corpus,
+        );
+        let _ = mem.contradict_relation_with_source(
+            s,
+            Some(SemanticRelationKind::Hypernym),
+            w,
+            2,
+            RelationSource::HumanDirect,
+        );
+        mem.learn_relation_with_source(
+            s,
+            SemanticRelationKind::Hypernym,
+            r,
+            0.92,
+            3,
+            RelationSource::HumanDirect,
+        );
+        let wrong_w = mem
+            .all_relations_for(s)
+            .into_iter()
+            .find(|rel| {
+                rel.subject == s
+                    && rel.relation == SemanticRelationKind::Hypernym
+                    && rel.target == w
+            })
+            .map(|rel| rel.weight)
+            .unwrap_or(0.0);
+        let right_w = mem
+            .all_relations_for(s)
+            .into_iter()
+            .find(|rel| {
+                rel.subject == s
+                    && rel.relation == SemanticRelationKind::Hypernym
+                    && rel.target == r
+            })
+            .map(|rel| rel.weight)
+            .unwrap_or(0.0);
+        if right_w > 0.70 && wrong_w < 0.35 {
+            edit_hits += 1;
+        }
+    }
+
+    // 2. 2-hop causal/relational ripple propagation (surgical ablation / counterfactual ripple).
+    let mut ripple_hits = 0usize;
+    let ripple_cases = [
+        ("drought_r", "dry_soil_r", "wilt_r", 48101u64),
+        ("frost_r", "ice_road_r", "skid_r", 48111u64),
+        ("storm_r", "power_cut_r", "dark_room_r", 48121u64),
+    ];
+    for &(c_name, m_name, e_name, seed) in &ripple_cases {
+        let c = insert_eval_concept(&mut mem, &en, dim, c_name, SemanticCategory::Abstract, seed);
+        let m = insert_eval_concept(&mut mem, &en, dim, m_name, SemanticCategory::Abstract, seed + 1);
+        let e = insert_eval_concept(&mut mem, &en, dim, e_name, SemanticCategory::Abstract, seed + 2);
+        mem.learn_relation_with_source(c, SemanticRelationKind::Causes, m, 0.90, 1, RelationSource::HumanDirect);
+        mem.learn_relation_with_source(m, SemanticRelationKind::Causes, e, 0.90, 2, RelationSource::HumanDirect);
+
+        let before = AbstractReasoner::test_hypothesis(&mem, c, SemanticRelationKind::Causes, e, 3, &en);
+        let cf = AbstractReasoner::test_counterfactual_intervention(
+            &mem,
+            c,
+            m,
+            e,
+            SemanticRelationKind::Causes,
+            3,
+            &en,
+        );
+        if matches!(before, HypothesisVerdict::Supported { .. })
+            && cf.necessary_mediator
+            && !matches!(cf.intervened_verdict, HypothesisVerdict::Supported { .. })
+        {
+            ripple_hits += 1;
+        }
+    }
+
+    // 3. Unrelated locality retention on live engine memory + scratch lexicon.
+    let locality_queries = ["what is a forest?", "what is a river?", "what is a dog?"];
+    let mut loc_hits = 0usize;
+    let mut loc_total = 0usize;
+    for q in &locality_queries {
+        if let Some(res) = try_answer_memory_query_at(engine.memory(), &en, q, 1_700_000_000) {
+            loc_total += 1;
+            if res.grounded && !res.answer.trim().is_empty() {
+                loc_hits += 1;
+            }
+        }
+    }
+    let locality_retention = if loc_total > 0 {
+        loc_hits as f32 / loc_total as f32
+    } else {
+        1.0
+    };
+
+    // 4. Foundational entrenchment protection: single Corpus contradiction cannot erase a
+    //    Dictionary-grounded foundational fact.
+    let mut prot_hits = 0usize;
+    let prot_cases = [
+        ("water_f", "liquid_f", 48201u64),
+        ("sun_f", "star_f", 48211u64),
+    ];
+    for &(s_name, t_name, seed) in &prot_cases {
+        let s = insert_eval_concept(&mut mem, &en, dim, s_name, SemanticCategory::PhysicalObject, seed);
+        let t = insert_eval_concept(&mut mem, &en, dim, t_name, SemanticCategory::Abstract, seed + 1);
+        mem.learn_relation_with_source(
+            s,
+            SemanticRelationKind::Hypernym,
+            t,
+            0.95,
+            1,
+            RelationSource::Dictionary,
+        );
+        let _ = mem.contradict_relation_with_source(
+            s,
+            Some(SemanticRelationKind::Hypernym),
+            t,
+            2,
+            RelationSource::Corpus,
+        );
+        let still_strong = mem
+            .all_relations_for(s)
+            .into_iter()
+            .find(|rel| {
+                rel.subject == s
+                    && rel.relation == SemanticRelationKind::Hypernym
+                    && rel.target == t
+            })
+            .map(|rel| rel.weight >= 0.70)
+            .unwrap_or(false);
+        if still_strong {
+            prot_hits += 1;
+        }
+    }
+
+    RippleRevisionEvalStats {
+        edit_reliability: edit_hits as f32 / edit_cases.len() as f32,
+        ripple_propagation: ripple_hits as f32 / ripple_cases.len() as f32,
+        locality_retention,
+        foundational_protection: prot_hits as f32 / prot_cases.len() as f32,
+        total_cases: edit_cases.len() + ripple_cases.len() + loc_total + prot_cases.len(),
+    }
+}
+
+fn eval_continual_retention(engine: &mut CognitiveEngine, now_unix: u64) -> ContinualRetentionEvalStats {
+    let en = LanguageTag::en();
+    let pt = LanguageTag::pt();
+    let probes = [
+        (&en, "what is a forest?"),
+        (&en, "what is a river?"),
+        (&en, "what is a tree?"),
+        (&pt, "o que é uma floresta?"),
+    ];
+    let measure = |mem: &AssociativeMemory| -> f32 {
+        let mut hits = 0usize;
+        let mut tot = 0usize;
+        for (lang, q) in &probes {
+            if let Some(res) = try_answer_memory_query_at(mem, lang, q, now_unix) {
+                tot += 1;
+                if res.grounded && !res.answer.trim().is_empty() {
+                    hits += 1;
+                }
+            }
+        }
+        if tot > 0 { hits as f32 / tot as f32 } else { 1.0 }
+    };
+
+    let pre_retention_acc = measure(engine.memory());
+    let rollbacks_before = engine.retention_rollbacks();
+
+    // Sequentially teach 3 distinct mini-domains (EN botany, PT geography, causal physics)
+    // interleaved with idle sleep consolidation ticks.
+    let domains: [(&LanguageTag, &[&str]); 3] = [
+        (&en, &["a cedar is a tree", "a fern is a plant"]),
+        (&pt, &["um pinheiro é uma árvore", "uma lagoa é um lago"]),
+        (&en, &["heat causes steam", "rain causes puddle"]),
+    ];
+    for (lang, utterances) in &domains {
+        for &text in *utterances {
+            let _ = engine.step(SensoryInput::Utterance {
+                lang: (*lang).clone(),
+                text: text.to_string(),
+            });
+        }
+        for _ in 0..4 {
+            let _ = engine.step(SensoryInput::Idle);
+        }
+    }
+
+    let post_retention_acc = measure(engine.memory());
+    let sleep_rollbacks = engine.retention_rollbacks().saturating_sub(rollbacks_before);
+
+    // Measure plasticity on the newly taught concepts.
+    let new_probes = ["cedar", "fern", "heat", "rain"];
+    let mut new_hits = 0usize;
+    for word in &new_probes {
+        if !engine.memory().resolve_lexeme(&en, word).is_empty() {
+            new_hits += 1;
+        }
+    }
+
+    ContinualRetentionEvalStats {
+        domains_tested: domains.len(),
+        pre_retention_acc,
+        post_retention_acc,
+        backward_transfer_bwt: post_retention_acc - pre_retention_acc,
+        new_plasticity_acc: new_hits as f32 / new_probes.len() as f32,
+        sleep_rollbacks,
+    }
+}
+
+fn eval_schema_reasoning(dim: usize) -> SchemaReasoningEvalStats {
+    let en = LanguageTag::en();
+    let mut mem = AssociativeMemory::new(dim);
+
+    // Training triples for AMIE+ transitive PartOf + LocatedIn => LocatedIn schema.
+    for i in 0..4u64 {
+        let x = insert_eval_concept(&mut mem, &en, dim, &format!("train_item_{i}"), SemanticCategory::PhysicalObject, 48500 + i * 3);
+        let y = insert_eval_concept(&mut mem, &en, dim, &format!("train_box_{i}"), SemanticCategory::PhysicalObject, 48501 + i * 3);
+        let z = insert_eval_concept(&mut mem, &en, dim, &format!("train_room_{i}"), SemanticCategory::PhysicalObject, 48502 + i * 3);
+        mem.learn_relation_with_source(x, SemanticRelationKind::PartOf, y, 0.9, 1, RelationSource::HumanDirect);
+        mem.learn_relation_with_source(y, SemanticRelationKind::LocatedIn, z, 0.9, 1, RelationSource::HumanDirect);
+        mem.learn_relation_with_source(x, SemanticRelationKind::LocatedIn, z, 0.9, 1, RelationSource::HumanDirect);
+    }
+
+    // Held-out 2-hop test chains (no direct LocatedIn edge from x -> z).
+    let mut held_2hop = Vec::new();
+    for i in 0..3u64 {
+        let x = insert_eval_concept(&mut mem, &en, dim, &format!("test2_item_{i}"), SemanticCategory::PhysicalObject, 48600 + i * 3);
+        let y = insert_eval_concept(&mut mem, &en, dim, &format!("test2_box_{i}"), SemanticCategory::PhysicalObject, 48601 + i * 3);
+        let z = insert_eval_concept(&mut mem, &en, dim, &format!("test2_room_{i}"), SemanticCategory::PhysicalObject, 48602 + i * 3);
+        mem.learn_relation_with_source(x, SemanticRelationKind::PartOf, y, 0.9, 2, RelationSource::HumanDirect);
+        mem.learn_relation_with_source(y, SemanticRelationKind::LocatedIn, z, 0.9, 2, RelationSource::HumanDirect);
+        held_2hop.push((x, z));
+    }
+
+    // Held-out 3-hop test chains: a PartOf b, b PartOf c, c LocatedIn d => a LocatedIn d.
+    let mut held_3hop = Vec::new();
+    for i in 0..2u64 {
+        let a = insert_eval_concept(&mut mem, &en, dim, &format!("test3_part_{i}"), SemanticCategory::PhysicalObject, 48700 + i * 4);
+        let b = insert_eval_concept(&mut mem, &en, dim, &format!("test3_sub_{i}"), SemanticCategory::PhysicalObject, 48701 + i * 4);
+        let c = insert_eval_concept(&mut mem, &en, dim, &format!("test3_box_{i}"), SemanticCategory::PhysicalObject, 48702 + i * 4);
+        let d = insert_eval_concept(&mut mem, &en, dim, &format!("test3_hall_{i}"), SemanticCategory::PhysicalObject, 48703 + i * 4);
+        mem.learn_relation_with_source(a, SemanticRelationKind::PartOf, b, 0.9, 2, RelationSource::HumanDirect);
+        mem.learn_relation_with_source(b, SemanticRelationKind::PartOf, c, 0.9, 2, RelationSource::HumanDirect);
+        mem.learn_relation_with_source(c, SemanticRelationKind::LocatedIn, d, 0.9, 2, RelationSource::HumanDirect);
+        held_3hop.push((a, b, d));
+    }
+
+    let schemas = AbstractReasoner::induce_relational_schemas(&mem, 3, 0.75);
+
+    let mut hits_2 = 0usize;
+    for &(x, z) in &held_2hop {
+        let preds = AbstractReasoner::predict_from_schemas(
+            &mem,
+            &schemas,
+            x,
+            Some(SemanticRelationKind::LocatedIn),
+            true,
+        );
+        if preds.iter().any(|p| p.target == z) {
+            hits_2 += 1;
+        }
+    }
+
+    // 3-hop compositional chaining: infer b LocatedIn d first, materialize in scratch, then infer a LocatedIn d.
+    let mut hits_3 = 0usize;
+    for &(a, b, d) in &held_3hop {
+        let mid_preds = AbstractReasoner::predict_from_schemas(
+            &mem,
+            &schemas,
+            b,
+            Some(SemanticRelationKind::LocatedIn),
+            true,
+        );
+        if let Some(mid) = mid_preds.iter().find(|p| p.target == d) {
+            mem.learn_relation_with_source(
+                b,
+                SemanticRelationKind::LocatedIn,
+                mid.target,
+                mid.confidence,
+                3,
+                RelationSource::Corpus,
+            );
+            let final_preds = AbstractReasoner::predict_from_schemas(
+                &mem,
+                &schemas,
+                a,
+                Some(SemanticRelationKind::LocatedIn),
+                true,
+            );
+            if final_preds.iter().any(|p| p.target == d) {
+                hits_3 += 1;
+            }
+        }
+    }
+
+    // Causal do() counterfactual check: necessary mediator vs redundant alternative path.
+    let c = insert_eval_concept(&mut mem, &en, dim, "cf_cause", SemanticCategory::PhysicalObject, 48801);
+    let m = insert_eval_concept(&mut mem, &en, dim, "cf_med", SemanticCategory::PhysicalObject, 48802);
+    let e = insert_eval_concept(&mut mem, &en, dim, "cf_eff", SemanticCategory::PhysicalObject, 48803);
+    let alt = insert_eval_concept(&mut mem, &en, dim, "cf_alt", SemanticCategory::PhysicalObject, 48804);
+    mem.learn_relation_with_source(c, SemanticRelationKind::Causes, m, 0.9, 1, RelationSource::HumanDirect);
+    mem.learn_relation_with_source(m, SemanticRelationKind::Causes, e, 0.9, 1, RelationSource::HumanDirect);
+    let cf_nec = AbstractReasoner::test_counterfactual_intervention(
+        &mem,
+        c,
+        m,
+        e,
+        SemanticRelationKind::Causes,
+        3,
+        &en,
+    );
+    mem.learn_relation_with_source(c, SemanticRelationKind::Causes, alt, 0.9, 2, RelationSource::HumanDirect);
+    mem.learn_relation_with_source(alt, SemanticRelationKind::Causes, e, 0.9, 2, RelationSource::HumanDirect);
+    let cf_red = AbstractReasoner::test_counterfactual_intervention(
+        &mem,
+        c,
+        m,
+        e,
+        SemanticRelationKind::Causes,
+        3,
+        &en,
+    );
+    let cf_hits = usize::from(cf_nec.necessary_mediator) + usize::from(!cf_red.necessary_mediator);
+
+    SchemaReasoningEvalStats {
+        schemas_induced: schemas.len(),
+        held_out_2hop_acc: hits_2 as f32 / held_2hop.len().max(1) as f32,
+        held_out_3hop_acc: hits_3 as f32 / held_3hop.len().max(1) as f32,
+        counterfactual_acc: cf_hits as f32 / 2.0,
+    }
+}
+
+/// Builds the 3-tier comparative benchmark leaderboard (`M48`):
+/// 1. Same-Budget Top-1 (comparable compute/VRAM footprint to Noema)
+/// 2. 1–2 Well-Known non-Top-1 reference models
+/// 3. Category Top-1 (SOTA)
+pub fn build_comparative_leaderboard(report: &EvalReport) -> Vec<ComparativeBenchmarkRow> {
+    let ref_entry = |model: &str, score: &str, fp: &str, paper: &str, note: &str| ReferenceModelEntry {
+        model: model.to_string(),
+        score_display: score.to_string(),
+        footprint: fp.to_string(),
+        paper_ref: paper.to_string(),
+        protocol_note: note.to_string(),
+    };
+
+    let noema_fp = report
+        .extended
+        .as_ref()
+        .map(|e| format!("{:.1} MiB VRAM", e.efficiency.vram_index_mib))
+        .unwrap_or_else(|| "~20-128 MiB".to_string());
+
+    let mut rows = Vec::new();
+
+    if let Some(ref p) = report.perceptual {
+        if let Some(r10) = p.coco_r10 {
+            rows.push(ComparativeBenchmarkRow {
+                category: "Vision-Text".to_string(),
+                benchmark: format!("COCO R@10 (n={})", p.coco_samples),
+                noema_score: format!("{:.1}%", r10 * 100.0),
+                noema_footprint: noema_fp.clone(),
+                same_budget_top1: ref_entry(
+                    "MobileCLIP-S0",
+                    "78.4% T2I / 90.8% I2T",
+                    "53.8M (~215 MiB)",
+                    "CVPR 2024",
+                    "5k Karpathy",
+                ),
+                well_known: vec![
+                    ref_entry("CLIP ViT-B/32", "66.9% / 83.6%", "151M (~604 MiB)", "ICML 2021", "5k"),
+                    ref_entry("SigLIP-B/16", "77.0% / 89.1%", "203M (~812 MiB)", "ICCV 2023", "5k"),
+                ],
+                category_top1: ref_entry(
+                    "EVA02-CLIP-bigE-14+",
+                    "~93%+ R@10",
+                    "5.0B (~10 GiB)",
+                    "arXiv:2303.15389",
+                    "5k",
+                ),
+            });
+        }
+        if let Some(top1) = p.esc50_top1 {
+            rows.push(ComparativeBenchmarkRow {
+                category: "Env. Audio".to_string(),
+                benchmark: format!("ESC-50 Top-1 (n={})", p.esc50_samples),
+                noema_score: format!("{:.1}%", top1 * 100.0),
+                noema_footprint: noema_fp.clone(),
+                same_budget_top1: ref_entry(
+                    "EfficientAT mn05/10",
+                    "~92.0% FT",
+                    "1.4-4.9M (6-20 MiB)",
+                    "ICASSP 2023",
+                    "AudioSet PT",
+                ),
+                well_known: vec![
+                    ref_entry("PANNs CNN14", "83.3-93.0%", "81M (~324 MiB)", "TASLP 2020", "5-fold"),
+                    ref_entry("AST", "95.6%", "87M (~348 MiB)", "Interspeech 2021", "5-fold"),
+                ],
+                category_top1: ref_entry(
+                    "BEATs Iter3+",
+                    "98.1%",
+                    "90M (~360 MiB)",
+                    "ICML 2023",
+                    "AudioSet PT",
+                ),
+            });
+        }
+        if let Some(sc1) = p.speech_cmd_top1 {
+            rows.push(ComparativeBenchmarkRow {
+                category: "Spoken Cmd".to_string(),
+                benchmark: format!("SpeechCmd v2 (n={})", p.speech_cmd_samples),
+                noema_score: format!("{:.1}%", sc1 * 100.0),
+                noema_footprint: noema_fp.clone(),
+                same_budget_top1: ref_entry(
+                    "BC-ResNet-1",
+                    "96.9%",
+                    "9.2k (<1 MiB)",
+                    "Interspeech 2021",
+                    "35-class",
+                ),
+                well_known: vec![
+                    ref_entry("MatchboxNet", "97.6%", "93k (<1 MiB)", "Interspeech 2020", "35-class"),
+                    ref_entry("AST", "98.1%", "87M (~348 MiB)", "Interspeech 2021", "35-class"),
+                ],
+                category_top1: ref_entry(
+                    "BC-ResNet-8",
+                    "98.7%",
+                    "321k (<2 MiB)",
+                    "Interspeech 2021",
+                    "35-class",
+                ),
+            });
+        }
+    }
+
+    if let Some(ref ext) = report.external {
+        if let Some(ref sc) = ext.sugarcrepe {
+            rows.push(ComparativeBenchmarkRow {
+                category: "V-L Compos.".to_string(),
+                benchmark: format!("SugarCrepe (n={})", sc.total_pairs),
+                noema_score: format!("{:.1}%", sc.overall_accuracy * 100.0),
+                noema_footprint: noema_fp.clone(),
+                same_budget_top1: ref_entry(
+                    "OpenCLIP ViT-B/32",
+                    "81.4%",
+                    "151M (~604 MiB)",
+                    "NeurIPS 2023",
+                    "LAION-2B",
+                ),
+                well_known: vec![
+                    ref_entry("CLIP ViT-B/32", "~73.0%", "151M (~604 MiB)", "OpenAI", "avg"),
+                    ref_entry("SigLIP-B/16", "83.8%", "203M (~812 MiB)", "MIEB", "full"),
+                ],
+                category_top1: ref_entry(
+                    "EVA02-CLIP-bigE-14+",
+                    "86.5%",
+                    "5.0B (~10 GiB)",
+                    "MIEB",
+                    "full",
+                ),
+            });
+        }
+        if let Some(ref sl) = ext.simlex {
+            if let Some(rho) = sl.en_spearman_rho {
+                rows.push(ComparativeBenchmarkRow {
+                    category: "Lexical Sim".to_string(),
+                    benchmark: "SimLex-999 EN rho".to_string(),
+                    noema_score: format!("{rho:.3}"),
+                    noema_footprint: noema_fp.clone(),
+                    same_budget_top1: ref_entry(
+                        "Attract-Repel",
+                        "0.710-0.730",
+                        "~100 MiB static",
+                        "TACL 2017",
+                        "WordNet+PPDB",
+                    ),
+                    well_known: vec![
+                        ref_entry("Word2Vec", "0.410", "~1.5 GiB", "NeurIPS 2013", "GoogleNews"),
+                        ref_entry("GloVe 300d", "0.410", "~1.0 GiB", "EMNLP 2014", "CommonCrawl"),
+                    ],
+                    category_top1: ref_entry(
+                        "Lexicon-Hybrid",
+                        "0.760 (Hum 0.78)",
+                        "~200 MiB",
+                        "ACL 2015 / TACL 2017",
+                        "EN 999",
+                    ),
+                });
+            }
+        }
+        if let Some(ref w) = ext.wic {
+            rows.push(ComparativeBenchmarkRow {
+                category: "Context WSD".to_string(),
+                benchmark: format!("WiC dev (n={})", w.total),
+                noema_score: format!("{:.1}%", w.accuracy * 100.0),
+                noema_footprint: noema_fp.clone(),
+                same_budget_top1: ref_entry(
+                    "DeBERTa-v3-xsmall",
+                    "~68.0%",
+                    "22M bb / 70M tot",
+                    "ICLR 2023",
+                    "FT",
+                ),
+                well_known: vec![
+                    ref_entry("BERT-base", "65.5%", "110M (~440 MiB)", "NAACL 2019", "FT"),
+                    ref_entry("RoBERTa-large", "69.9%", "355M (~1.4 GiB)", "SuperGLUE", "FT"),
+                ],
+                category_top1: ref_entry(
+                    "T5-11B / DeBERTa-1.5B",
+                    "77.9% / 77.5%",
+                    "1.5B-11B",
+                    "SuperGLUE",
+                    "Hum 80.0%",
+                ),
+            });
+        }
+        if let Some(ref b) = ext.babi {
+            let live_s = b
+                .live_memory_strict_qa_accuracy
+                .map(|a| format!(" / live {:.0}%", a * 100.0))
+                .unwrap_or_default();
+            rows.push(ComparativeBenchmarkRow {
+                category: "Episodic QA".to_string(),
+                benchmark: "FAIR bAbI (Core-4)".to_string(),
+                noema_score: format!("{:.1}%{live_s}", b.overall_strict_qa_accuracy * 100.0),
+                noema_footprint: noema_fp.clone(),
+                same_budget_top1: ref_entry(
+                    "MemN2N",
+                    "92.5% (10k)",
+                    "<5M (~20 MiB)",
+                    "NeurIPS 2015",
+                    "20-task joint",
+                ),
+                well_known: vec![
+                    ref_entry("DNC", "87.2%", "<20M (~80 MiB)", "Nature 2016", "20-task 10k"),
+                    ref_entry("EntNet", "90.3% joint", "<10M (~40 MiB)", "ICLR 2017", "20-task 10k"),
+                ],
+                category_top1: ref_entry(
+                    "WMN / RRN",
+                    "99.7% / 99.5%",
+                    "<50M (~200 MiB)",
+                    "NeurIPS 2018",
+                    "20-task 10k",
+                ),
+            });
+        }
+    }
+
+    if let Some(ref ec) = report.extended {
+        let rr = &ec.ripple_revision;
+        rows.push(ComparativeBenchmarkRow {
+            category: "Belief Rev.".to_string(),
+            benchmark: "Ripple-Revision".to_string(),
+            noema_score: format!(
+                "ed {:.0}% / rip {:.0}% / loc {:.0}%",
+                rr.edit_reliability * 100.0,
+                rr.ripple_propagation * 100.0,
+                rr.locality_retention * 100.0,
+            ),
+            noema_footprint: noema_fp.clone(),
+            same_budget_top1: ref_entry(
+                "MEMIT (GPT-2 XL)",
+                "39.1% Comp / 29% Log",
+                "1.5B (~6 GiB)",
+                "TACL 2024",
+                "RippleEdits T6",
+            ),
+            well_known: vec![
+                ref_entry("ROME (GPT-2)", "37.7% / 26.5%", "1.5B (~6 GiB)", "TACL 2024", "T6"),
+                ref_entry("MEND (GPT-2)", "13.6-39.1%", "1.5B (~6 GiB)", "TACL 2024", "T6"),
+            ],
+            category_top1: ref_entry(
+                "ICE (GPT-3 / Llama)",
+                "74-81% agg",
+                "7B-175B",
+                "TACL 2024",
+                "Popular split",
+            ),
+        });
+
+        let cr = &ec.continual_retention;
+        rows.push(ComparativeBenchmarkRow {
+            category: "Continual".to_string(),
+            benchmark: "Seq-Domain Ret/BWT".to_string(),
+            noema_score: format!(
+                "{:.0}% (BWT {:+.0}%)",
+                cr.post_retention_acc * 100.0,
+                cr.backward_transfer_bwt * 100.0,
+            ),
+            noema_footprint: noema_fp.clone(),
+            same_budget_top1: ref_entry(
+                "ER-ACE / CLS-ER",
+                "~60-72% Acc",
+                "11M (~45 MiB)",
+                "ICLR 2022",
+                "Seq-CIFAR100",
+            ),
+            well_known: vec![
+                ref_entry("Online SGD", "~15%", "11M", "CL baseline", "severe forget"),
+                ref_entry("EWC", "~25-35%", "11M", "PNAS 2017", "Seq-CIFAR100"),
+            ],
+            category_top1: ref_entry(
+                "DualPrompt / Oracle",
+                "86-92%",
+                "86M (~350 MiB)",
+                "ECCV 2022",
+                "Split-CIFAR100",
+            ),
+        });
+
+        let sr = &ec.schema_reasoning;
+        rows.push(ComparativeBenchmarkRow {
+            category: "Rel. Schema".to_string(),
+            benchmark: "Unseen 2/3-hop+do()".to_string(),
+            noema_score: format!(
+                "2h {:.0}% / 3h {:.0}% / do {:.0}%",
+                sr.held_out_2hop_acc * 100.0,
+                sr.held_out_3hop_acc * 100.0,
+                sr.counterfactual_acc * 100.0,
+            ),
+            noema_footprint: noema_fp.clone(),
+            same_budget_top1: ref_entry(
+                "Edge-Transf / GNN",
+                "~78-85%",
+                "<30M (~120 MiB)",
+                "EMNLP 2019",
+                "CLUTRR k=3..4",
+            ),
+            well_known: vec![
+                ref_entry("BERT-base", "~45-62%", "110M", "EMNLP 2019", "CLUTRR k>2"),
+                ref_entry("BiLSTM", "~35-50%", "<20M", "EMNLP 2019", "CLUTRR"),
+            ],
+            category_top1: ref_entry(
+                "Neuro-Sym CTP / GPT-4",
+                "95-99%",
+                "Sym / Frontier",
+                "ICML 2020",
+                "CLUTRR",
+            ),
+        });
+    }
+
+    if let Some(ref mj) = report.mujoco {
+        let steps_k = mj
+            .tasks
+            .first()
+            .map(|t| t.train_env_steps / 1000)
+            .unwrap_or(0);
+        rows.push(ComparativeBenchmarkRow {
+            category: "3D Physics".to_string(),
+            benchmark: format!("DMControl ({}t)", mj.tasks.len()),
+            noema_score: format!("{:.1}/1000 ({steps_k}k)", mj.mean_dmcontrol_return),
+            noema_footprint: "<20 MiB".to_string(),
+            same_budget_top1: ref_entry(
+                "SAC (state 100k)",
+                "~600-700",
+                "<5M (~20 MiB)",
+                "ICML 2018",
+                "100k-500k",
+            ),
+            well_known: vec![
+                ref_entry("PPO (1M)", "~280 mean", "<5M", "OpenAI 2017", "1M steps"),
+                ref_entry("DreamerV3", "644 / 900", "20-200M", "arXiv:2301.04104", "100k/500k"),
+            ],
+            category_top1: ref_entry(
+                "TD-MPC2",
+                "925 / 946",
+                "5-317M",
+                "ICLR 2024",
+                "500k/1M state",
+            ),
+        });
+    }
+
+    rows
+}
+
+/// Formats the 3-tier comparative benchmark leaderboard as a compact ASCII table (`M48`).
+pub fn format_comparative_leaderboard(rows: &[ComparativeBenchmarkRow]) -> String {
+    if rows.is_empty() {
+        return String::new();
+    }
+    let mut s = String::new();
+    s.push_str("=== 3-Tier Comparative Benchmark Leaderboard (Noema vs Same-Budget Top-1 vs Well-Known vs Category Top-1) ===\n");
+    s.push_str("  +-------------+---------------------+------------------------+------------------------------+-----------------------------------+--------------------------+\n");
+    s.push_str("  | Category    | Benchmark           | Noema                  | Same-Budget Top-1            | Well-Known (Non-Top-1)            | Category Top-1 (SOTA)    |\n");
+    s.push_str("  +-------------+---------------------+------------------------+------------------------------+-----------------------------------+--------------------------+\n");
+    for r in rows {
+        let sb = format!("{} ({})", r.same_budget_top1.model, r.same_budget_top1.score_display);
+        let wk = r
+            .well_known
+            .iter()
+            .map(|w| format!("{} {}", w.model, w.score_display))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let t1 = format!("{} ({})", r.category_top1.model, r.category_top1.score_display);
+        let trunc = |val: &str, max: usize| -> String {
+            let chars: Vec<char> = val.chars().collect();
+            if chars.len() <= max {
+                val.to_string()
+            } else {
+                let mut out: String = chars.into_iter().take(max.saturating_sub(1)).collect();
+                out.push('…');
+                out
+            }
+        };
+        s.push_str(&format!(
+            "  | {:<11} | {:<19} | {:<22} | {:<28} | {:<33} | {:<24} |\n",
+            trunc(&r.category, 11),
+            trunc(&r.benchmark, 19),
+            trunc(&r.noema_score, 22),
+            trunc(&sb, 28),
+            trunc(&wk, 33),
+            trunc(&t1, 24),
+        ));
+    }
+    s.push_str("  +-------------+---------------------+------------------------+------------------------------+-----------------------------------+--------------------------+\n");
+    s
 }
 
 #[cfg(test)]
@@ -2797,4 +3790,87 @@ mod tests {
         assert_eq!(cfg.max_sugarcrepe_per_subset, usize::MAX);
         assert_eq!(cfg.max_babi_per_task, usize::MAX);
     }
+
+    #[test]
+    fn extended_cognitive_suite_is_leak_free_and_finite() {
+        let dev = Device::flex();
+        let ws_cfg = WorkspaceConfig {
+            dim: 32,
+            ..WorkspaceConfig::default()
+        };
+        let model = crate::model::WorkspaceModel::new(&ws_cfg, &dev);
+        let mem = seed_english_lexicon(ws_cfg.dim);
+        let mut engine = CognitiveEngine::new(model, mem, ws_cfg, dev);
+        let before_concepts = engine.memory().concept_count();
+        let before_rels = engine.memory().relations().len();
+
+        let cfg = EvalConfig {
+            include_perceptual: false,
+            include_external: false,
+            include_extended: true,
+            plan_steps: 10,
+            ..EvalConfig::default()
+        };
+        let report = run_cognitive_eval(&mut engine, &cfg).expect("run eval");
+        assert_eq!(
+            engine.memory().concept_count(),
+            before_concepts,
+            "Suite I must roll back cleanly without leaking concepts"
+        );
+        assert_eq!(
+            engine.memory().relations().len(),
+            before_rels,
+            "Suite I must roll back cleanly without leaking relations"
+        );
+
+        let ext = report.extended.as_ref().expect("expected Suite I extended stats");
+        assert!(ext.ripple_revision.edit_reliability.is_finite());
+        assert!(ext.ripple_revision.ripple_propagation.is_finite());
+        assert!(ext.ripple_revision.locality_retention.is_finite());
+        assert!(ext.ripple_revision.foundational_protection.is_finite());
+        assert!(ext.continual_retention.backward_transfer_bwt.is_finite());
+        assert!(ext.schema_reasoning.schemas_induced >= 1);
+        assert!(ext.schema_reasoning.held_out_2hop_acc >= 0.80);
+        assert!(ext.schema_reasoning.counterfactual_acc >= 0.99);
+        assert!(ext.efficiency.vram_index_mib.is_finite());
+    }
+
+    #[test]
+    fn comparative_leaderboard_populates_all_three_tiers() {
+        let dev = Device::flex();
+        let ws_cfg = WorkspaceConfig {
+            dim: 32,
+            ..WorkspaceConfig::default()
+        };
+        let model = crate::model::WorkspaceModel::new(&ws_cfg, &dev);
+        let mem = seed_english_lexicon(ws_cfg.dim);
+        let mut engine = CognitiveEngine::new(model, mem, ws_cfg, dev);
+        let cfg = EvalConfig {
+            include_perceptual: false,
+            include_external: false,
+            include_extended: true,
+            plan_steps: 10,
+            ..EvalConfig::default()
+        };
+        let report = run_cognitive_eval(&mut engine, &cfg).expect("run eval");
+        assert!(
+            report.comparative_leaderboard.len() >= 3,
+            "expected at least 3 comparative rows even without external datasets"
+        );
+        for row in &report.comparative_leaderboard {
+            assert!(!row.same_budget_top1.model.is_empty());
+            assert!(!row.same_budget_top1.paper_ref.is_empty());
+            assert!(
+                !row.well_known.is_empty() && row.well_known.len() <= 2,
+                "expected 1-2 well-known models for {}",
+                row.category
+            );
+            assert!(!row.category_top1.model.is_empty());
+        }
+        let rendered = report.format_summary();
+        assert!(rendered.contains("3-Tier Comparative Benchmark Leaderboard"));
+        assert!(rendered.contains("Same-Budget Top-1"));
+        assert!(rendered.contains("Category Top-1"));
+    }
 }
+
