@@ -432,13 +432,31 @@ impl VramMemoryIndex {
             .clone()
             .slice([0..n, 0..self.dim])
             .matmul(q_t.transpose());
-        let scores = scores_t
+        let k = top_k.min(n);
+        let (vals_t, idxs_t) = scores_t.reshape([n]).topk_with_indices(k, 0);
+        let vals = vals_t
             .try_into_data()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
             .try_to_vec::<f32>()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        let idxs = idxs_t
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .convert::<i64>()
+            .try_to_vec::<i64>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
 
-        Ok(select_top_k(&scores, &self.row_to_concept, top_k, min_sim))
+        let mut out: Vec<(ConceptId, f32)> = Vec::with_capacity(k);
+        for (&sim, &row_i) in vals.iter().zip(idxs.iter()) {
+            if !sim.is_finite() || sim < min_sim || row_i < 0 {
+                continue;
+            }
+            if let Some(&cid) = self.row_to_concept.get(row_i as usize) {
+                out.push((cid, sim));
+            }
+        }
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(out)
     }
 
     /// Computes exact GPU cosine Top-`k` prototype matches restricted cleanly to `modality`
@@ -471,13 +489,31 @@ impl VramMemoryIndex {
             .clone()
             .slice([0..n, 0..self.dim])
             .matmul(q_t.transpose());
-        let scores = scores_t
+        let k = top_k.min(n);
+        let (vals_t, idxs_t) = scores_t.reshape([n]).topk_with_indices(k, 0);
+        let vals = vals_t
             .try_into_data()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
             .try_to_vec::<f32>()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        let idxs = idxs_t
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .convert::<i64>()
+            .try_to_vec::<i64>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
 
-        Ok(select_top_k(&scores, &table.row_to_concept, top_k, min_sim))
+        let mut out: Vec<(ConceptId, f32)> = Vec::with_capacity(k);
+        for (&sim, &row_i) in vals.iter().zip(idxs.iter()) {
+            if !sim.is_finite() || sim < min_sim || row_i < 0 {
+                continue;
+            }
+            if let Some(&cid) = table.row_to_concept.get(row_i as usize) {
+                out.push((cid, sim));
+            }
+        }
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(out)
     }
 
     /// Computes batched GPU cosine Top-`k` semantic matches across multiple query vectors

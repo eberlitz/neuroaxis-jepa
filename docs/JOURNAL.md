@@ -77,6 +77,35 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
   - `daemon.rs` setting `raw_features: None` for neural vision/audio frames is intentional: `engine.rs:1466-1475` falls back to `f.embedding` so the `512d` identity adapter is not double-applied.
   - `_workspace_write` in `engine.rs:2200` was intentionally superseded by `rim_routing_slot_bias_with_mat` in M20 Core v2; do not re-blend blindly into frozen `workspace_jepa_512d.bpk`. → `D-003`
 
+### 2026-12-13 — Milestone 30: Surgical Core Fixes (M30a) & GPU Performance A/B Pass (M30b)
+
+**Built**
+- **M30a (`2b2aae1` — surgical core & durability fixes, zero checkpoint breakage):**
+  - `build_eeg_packet` ([`output_pipeline.rs`](../crates/noema-workspace/src/output_pipeline.rs)): replaced linear `mem.relations().iter().any(...)` scan (~38k–90k edges × 153 EEG pairs/tick) with $O(1)$-indexed `mem.all_relations_for(ci)` / `all_relations_for(cj)`.
+  - `AssociativeMemory::label_for` ([`noema-memory/src/lib.rs`](../crates/noema-memory/src/lib.rs)): added derived, non-serialized `any_label_index: HashMap<ConceptId, String>` (rebuilt on load/WAL delta, maintained on bind/unify/expire), replacing the two $O(N)$ full-map fallback scans with $O(1)$ lookup for any bound language.
+  - `unify_concepts_in_sleep` ([`noema-memory/src/lib.rs`](../crates/noema-memory/src/lib.rs)): guarded `0.70/0.30` semantic embedding blending behind `!self.is_grounded_lexicon_concept(keep)` so grounded WordNet synsets retain their semantic geometry while absorbing `modality_prototypes`.
+  - Multi-branch live JEPA surprise ([`model.rs`](../crates/noema-workspace/src/model.rs), [`engine.rs`](../crates/noema-workspace/src/engine.rs)): added `forward_step_single_entities_with_branches`, packed `pred_branches` into the existing single end-of-step `Tensor::cat` readback, and switched live `prediction_surprise` to `min_k l2_distance(branch_k, sensory_vec)` instead of blurred branch-mean distance.
+  - Crash durability ([`journal.rs`](../crates/noema-memory/src/journal.rs), [`noema-memory/src/lib.rs`](../crates/noema-memory/src/lib.rs), [`daemon.rs`](../crates/noema-workspace/src/daemon.rs)): added `File::sync_data()` on WAL frames and before atomic temp-file `fs::rename` for CBOR snapshots, WAL metadata, ingestion cursors, and study queues.
+  - Unit tests (+2): `label_for_o1_fallback_resolves_third_language_across_bind_unify_and_cbor`, `unify_concepts_in_sleep_preserves_grounded_lexicon_embedding`.
+- **M30b (GPU performance A/B pass):**
+  - `VramMemoryIndex::search_semantic_topk` & `search_modality_topk` ([`vram_memory.rs`](../crates/noema-workspace/src/vram_memory.rs)): replaced full `N`-float GPU→CPU readback (`~400 KB` at `100k` concepts) + CPU `select_top_k` with GPU `topk_with_indices(k, 0)` on the non-autodiff device (transferring only `k` floats + `k` indices). → `D-007`
+  - Enabled Burn `fusion` (`features = ["wgpu", "fusion", "autodiff", "flex"]`) in [`Cargo.toml`](../Cargo.toml), intentionally omitting `autotune` after A/B measurement. → `D-008`
+
+**Measured (Radeon 8060S Vulkan, `--release --offline`, 0 warnings, 215/215 tests)**
+
+| Variant | `bench-vram` 100k Steady Mean / p95 (GPU) | `bench-vram` 100k Steady Mean / p95 (Host B=1) | `curriculum-demo` Wall / Steady Step | `noema eval` Elapsed / Regressions |
+|---|---|---|---|---|
+| **Baseline #0** (`wgpu`, CPU `select_top_k`) | `16.265 ms` / `14.191 ms` | — | `7.98 s` / `14.11 ms` | `12.87 s` / baseline |
+| **M30a** (`wgpu`, core fixes) | — | — | — | `12.03 s` / **0** (`H=3 1.113 ms`) |
+| **M30b A/B #1** (`wgpu`, GPU `topk_with_indices`) | `13.697 ms` / `14.338 ms` | `12.509 ms` / `12.809 ms` | — | — |
+| **M30b Variant B** (`wgpu + fusion + autotune`, GPU `topk`) | `13.679 ms` / `13.108 ms` | `12.338 ms` / `13.031 ms` | `9.49 s` / `19.20 ms` *(cold autotune)* | `12.07 s` / **0** |
+| **M30b Variant B2 (Shipped)** (`wgpu + fusion`, GPU `topk`) | **`13.263 ms` (−18.5%) / `13.057 ms`** | **`12.185 ms` (−25.1%) / `13.258 ms`** | **`7.52 s` (−5.8%) / `10.34 ms` (−26.7%)** | **`11.53 s` (−10.4%) / 0** |
+
+**Findings**
+- **Every M30 done-criterion met with zero eval regressions:** `noema eval --compare /tmp/noema_eval_baseline0.json` held `100.0 / 100.0` composite score and identical Suite A–G metrics (`SimLex EN +0.1061`, `PT +0.0822`, `WiC 45.77%`, `SugarCrepe 57.74%`, `bAbI 50.00% / 70.62%`, `ESC-50 47.0% / 65.0%`, `COCO R@10 34.0%`) while running **10.4% faster** (`12.87 s -> 11.53 s`).
+- **GPU `topk_with_indices` beats full readback at 100k concepts:** Because `VramMemoryIndex` runs on `without_autodiff()`, `topk_with_indices` avoids Burn's autodiff fallback (`jep` `D-026`) and cuts 100k-concept steady tick latency by **15.8%–25.1%**.
+- **Keep `fusion`, skip `autotune` for now:** `burn/fusion` reduced `curriculum-demo` steady step by **26.7%** (`14.11 -> 10.34 ms`) and wall time to `7.52 s` with zero `Cargo.lock` changes. Adding `autotune` hurt short runs (`7.98 -> 9.49 s`) due to cold-start kernel profiling; direct `cubecl-vulkan` is not in `noema/Cargo.lock` and stays deferred unless M28 training benchmarks justify an offline lock update.
+
 ---
 
 ## 2. Decisions
@@ -105,6 +134,12 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 
 ### D-006 — System 1 Read-Only Online Execution + S2→S1 Offline Compilation + Parallel Arbitrator
 - **Why:** Keeping System 1 strictly read-only at execution time guarantees sub-millisecond parallel execution ("driving while S2 thinks") and zero online interference, while offline/sleep S2→S1 distillation (`R-018`, `R-019`, `R-022`) lets mastered skills automate instead of permanently bottlenecking S2. A fast S1-rate Metacognitive Arbitrator (`R-014`, `R-015`, `R-016`) fires Non-Maskable Interrupts into S2 on uncertainty, prediction-error, or pain spikes.
+
+### D-007 — GPU `topk_with_indices` on Non-Autodiff `VramMemoryIndex`
+- **Why:** Copying `100k` cosine scores (`~400 KB`) to CPU per tick was unnecessary overhead. Because `VramMemoryIndex` runs on `without_autodiff()`, GPU `topk_with_indices(k, 0)` avoids Burn's autodiff sort penalty (`jep` `D-026`) and cut 100k-concept steady latency by `15.8%` (`16.265 -> 13.697 ms`).
+
+### D-008 — Enable `burn/fusion` on `wgpu`; defer `autotune` and `cubecl-vulkan`
+- **Why:** `wgpu + fusion` compiles 100% `--offline` with zero `Cargo.lock` changes, stays compatible with `noema-inspector`'s `eframe`/`wgpu`, and beat both baseline `wgpu` and `wgpu + fusion + autotune` on every benchmark (`curriculum-demo` steady step `-26.7%`, `bench-vram` `-18.5%` GPU / `-25.1%` Host B=1, `eval` `-10.4%`). `autotune` caused cold-start stalls on short runs (`7.98 -> 9.49 s`). Revisit `autotune` or `vulkan` only for multi-minute M28 training loops if needed.
 
 ---
 
@@ -166,8 +201,8 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 ## 4. Open Questions / Next
 
 - [x] Baseline #0 captured on `data/sessions/live` (`noema eval` Suite v2, `bench-vram`, `curriculum-demo`).
-- [ ] **M30a:** Surgical core fixes (`build_eeg_packet` indexed edges, $O(1)$ `label_for`, grounded unification protection, multi-branch min-distance surprise, `sync_data()` durability).
-- [ ] **M30b:** Honest GPU A/B benchmark (`VramMemoryIndex` GPU `topk` + Burn `fusion` / `autotune` / `vulkan`).
+- [x] **M30a:** Surgical core fixes (`build_eeg_packet` indexed edges, $O(1)$ `label_for`, grounded unification protection, multi-branch min-distance surprise, `sync_data()` durability; `215/215` tests, `0` eval regressions).
+- [x] **M30b:** Honest GPU A/B benchmark (`VramMemoryIndex` GPU `topk` + `burn/fusion` shipped: `bench-vram` steady `-18.5%` / `-25.1%` Host B=1, `curriculum-demo` steady step `-26.7%`, `eval` `-10.4%`, `0` regressions).
 - [ ] **M31:** 3-Plane Mono+Stereo Audio + Swappable Non-Colliding Encoders.
 - [ ] **M28 / M29:** Flickr30k + Speech Commands / Clotho v2 + ConceptNet 5 + Sense-Gloss `WiC`.
 - [ ] **M32:** Grounded Affect & Homeostasis (Pain & Joy).

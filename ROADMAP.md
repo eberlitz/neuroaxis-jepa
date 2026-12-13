@@ -443,7 +443,7 @@ With the `512d` Core v2 architecture and Evaluation Suite v2 locked (`noema eval
 
 Every Phase 6 milestone is additive or strictly bug-fixing, preserves `noema`'s `512d` Core v2 and `AssociativeMemory`, must pass `cargo test` + `noema eval --compare` with zero regressions, and logs quantitative A/B results and paper citations in [`docs/JOURNAL.md`](docs/JOURNAL.md).
 
-## Milestone 30 — Living Journal, Core Bug Fixes & GPU Performance Pass *(In Progress — Run Before M28)*
+## Milestone 30 — Living Journal, Core Bug Fixes & GPU Performance Pass *(Completed)*
 - **Goal:** Establish `docs/JOURNAL.md` (append-only evidence log + verified paper table), fix concrete hot-path/durability/latent-hygiene bugs, and A/B benchmark GPU `topk` & Burn `fusion`/`autotune`/`vulkan` before M28 training.
 - **Scope:**
   1. Create [`docs/JOURNAL.md`](docs/JOURNAL.md) with Baseline #0 (`noema eval`, `bench-vram`, `curriculum-demo`), concise `D-xxx` decisions, and verified `R-xxx` references (including counterpoint papers).
