@@ -38,6 +38,8 @@ pub mod soak;
 pub mod specialists;
 pub mod speech_decoder;
 pub mod system1;
+pub mod text_planes;
+pub mod text_train;
 pub mod vram_memory;
 pub mod web_cockpit;
 pub mod world_model;
@@ -197,6 +199,17 @@ pub use system1::{
     CompiledS1Skill, MetacognitiveArbitrator, S1_HIDDEN_DIM, S1_NUM_PRIMITIVES, S1SkillBank,
     S2Demonstration, S2DemonstrationBuffer, S2ToS1Compiler, SafetyConfig, SafetyLayer,
     SkillCompileReport, System1Handle, System1Runtime, primitive_idx_to_motor_kind,
+};
+pub use text_planes::{
+    DEFAULT_TEXT_DETAIL_CAPACITY, PendingClarification, TextDetailBank, TextDetailEntry,
+    TextFocusOutput, TextFocusTrigger, TextTokenFocus, VerbatimSpan, VerbatimSpanKind,
+    detect_verbatim_query_kind, extract_verbatim_spans, maybe_run_text_focus,
+    try_parse_clarification_reply,
+};
+pub use text_train::{
+    ContextualTextTrainConfig, ContextualTextTrainReport, build_clean_sense_profile,
+    build_word_embedding_lookup, calibrate_contextual_text_encoder, score_wic_pair_components,
+    synthesize_negclip_5way_m41, train_contextual_text_encoder,
 };
 pub use runtime::{
     CognitiveRuntime, ConceptInspection, RuntimeCommand, RuntimeConfig, RuntimeEngineSnapshot,

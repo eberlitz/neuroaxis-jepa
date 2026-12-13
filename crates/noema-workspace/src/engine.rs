@@ -12,6 +12,7 @@ use noema_core::{
     encode_dt_features, encode_motor_action_cond, exponential_decay_factor, l2_distance, l2_norm,
     l2_normalize, tokenize_words,
 };
+use noema_grounding::ContextualTextEncoder;
 use noema_memory::{AssociativeMemory, RelationSource, SleepConfig};
 
 use crate::audio_spatial::{
@@ -51,6 +52,10 @@ use crate::speech_decoder::{
     HostSpeechDecoderCache, compose_curiosity_question, decode_thought_to_speech_with_relations,
 };
 use crate::system1::{CompiledS1Skill, S2Demonstration, S2DemonstrationBuffer, S2ToS1Compiler};
+use crate::text_planes::{
+    DEFAULT_TEXT_DETAIL_CAPACITY, PendingClarification, TextDetailBank, TextDetailEntry,
+    detect_verbatim_query_kind, maybe_run_text_focus, try_parse_clarification_reply,
+};
 use crate::vram_memory::VramMemoryIndex;
 
 type MicroAdaptSample = (ConceptId, Vec<f32>, Vec<f32>);
@@ -81,6 +86,9 @@ pub struct EngineEvalSnapshot {
     s2_demos: S2DemonstrationBuffer,
     online_micro_adapt_updates: u64,
     s1_nmi_handled: u64,
+    text_detail_bank: TextDetailBank,
+    text_focus_activations: u64,
+    pending_clarification: Option<PendingClarification>,
 }
 
 /// Output of an adaptive multi-hop internal JEPA reasoning rollout (`StepJEPA` / `Metro-WM`).
@@ -160,6 +168,10 @@ pub struct CognitiveEngine {
     last_micro_adapt_epoch: HashMap<ModalityId, u64>,
     pending_micro_adapt_pairs: HashMap<ModalityId, Vec<MicroAdaptSample>>,
     s1_nmi_handled: u64,
+    contextual_text: Option<ContextualTextEncoder>,
+    text_detail_bank: TextDetailBank,
+    text_focus_activations: u64,
+    pending_clarification: Option<PendingClarification>,
     host_fast_path: Option<HostStepFastPath>,
     epoch: u64,
     device: Device,
@@ -271,6 +283,10 @@ impl CognitiveEngine {
             last_micro_adapt_epoch: HashMap::new(),
             pending_micro_adapt_pairs: HashMap::new(),
             s1_nmi_handled: 0,
+            contextual_text: None,
+            text_detail_bank: TextDetailBank::new(DEFAULT_TEXT_DETAIL_CAPACITY),
+            text_focus_activations: 0,
+            pending_clarification: None,
             host_fast_path: None,
             epoch: initial_epoch,
             device: infer_device,
@@ -448,6 +464,46 @@ impl CognitiveEngine {
     /// Total live System-1 Non-Maskable Interrupts handled by System 2 (`M40`).
     pub fn s1_nmi_handled_count(&self) -> u64 {
         self.s1_nmi_handled
+    }
+
+    /// Attaches a live Plane-1 [`ContextualTextEncoder`] (`M41`) onto this engine.
+    pub fn with_contextual_text_encoder(mut self, encoder: ContextualTextEncoder) -> Self {
+        let valid_enc = encoder.valid().to_device(&self.device);
+        self.contextual_text = Some(valid_enc);
+        self
+    }
+
+    /// Installs or replaces the live Plane-1 [`ContextualTextEncoder`] in place (`M41`).
+    pub fn set_contextual_text_encoder(&mut self, encoder: Option<ContextualTextEncoder>) {
+        self.contextual_text = encoder.map(|e| e.valid().to_device(&self.device));
+    }
+
+    pub fn has_contextual_text_encoder(&self) -> bool {
+        self.contextual_text.is_some()
+    }
+
+    pub fn contextual_text_encoder(&self) -> Option<&ContextualTextEncoder> {
+        self.contextual_text.as_ref()
+    }
+
+    /// Returns the detached Plane-3 verbatim [`TextDetailBank`] (`M41`).
+    pub fn text_detail_bank(&self) -> &TextDetailBank {
+        &self.text_detail_bank
+    }
+
+    /// Mutable access to Plane-3 [`TextDetailBank`].
+    pub fn text_detail_bank_mut(&mut self) -> &mut TextDetailBank {
+        &mut self.text_detail_bank
+    }
+
+    /// Total selective Plane-2 syntactic focus activations (`M41`).
+    pub fn text_focus_activations(&self) -> u64 {
+        self.text_focus_activations
+    }
+
+    /// Current pending multi-turn clarification target (set when `AskQuestion` fires, `M41`).
+    pub fn pending_clarification(&self) -> Option<&PendingClarification> {
+        self.pending_clarification.as_ref()
     }
 
     /// Hot-swaps an external encoder for `modality` without core retraining (`M31`/`M40`):
@@ -1099,6 +1155,9 @@ impl CognitiveEngine {
             s2_demos: self.s2_demos.clone(),
             online_micro_adapt_updates: self.online_micro_adapt_updates,
             s1_nmi_handled: self.s1_nmi_handled,
+            text_detail_bank: self.text_detail_bank.clone(),
+            text_focus_activations: self.text_focus_activations,
+            pending_clarification: self.pending_clarification.clone(),
         }
     }
 
@@ -1117,6 +1176,9 @@ impl CognitiveEngine {
         self.s2_demos = snap.s2_demos;
         self.online_micro_adapt_updates = snap.online_micro_adapt_updates;
         self.s1_nmi_handled = snap.s1_nmi_handled;
+        self.text_detail_bank = snap.text_detail_bank;
+        self.text_focus_activations = snap.text_focus_activations;
+        self.pending_clarification = snap.pending_clarification;
         self.pending_micro_adapt_pairs.clear();
         self.last_micro_adapt_epoch.clear();
     }
@@ -1497,7 +1559,129 @@ impl CognitiveEngine {
                 let (resolved_text, coref_binds) = self
                     .discourse_memory
                     .resolve_pronouns_in_clause(&norm.normalized, lang);
-                if let Some(qa) =
+                // Multi-turn clarification resolution (`M41`): concise reply right after AskQuestion.
+                let mut clarification_handled = false;
+                if let Some(pend) = self.pending_clarification.clone() {
+                    if self.epoch.saturating_sub(pend.asked_epoch) <= 8 {
+                        if let Some(target_term) = try_parse_clarification_reply(text, lang) {
+                            if let Some((target_cid, _)) = self
+                                .memory
+                                .resolve_lexeme(lang, &target_term)
+                                .into_iter()
+                                .next()
+                            {
+                                let target_canon = self.memory.canonical_id(target_cid);
+                                let subj_canon = self.memory.canonical_id(pend.concept_id);
+                                if target_canon != subj_canon {
+                                    let revised_provisional =
+                                        self.memory.learn_definitional_relation(
+                                            subj_canon,
+                                            SemanticRelationKind::Hypernym,
+                                            target_canon,
+                                            0.45,
+                                            self.epoch,
+                                        );
+                                    self.uncertain_encounters.remove(&subj_canon);
+                                    self.vram_index.sync_modified_rows(&mut self.memory);
+                                    direct_active.push((subj_canon, 1.0));
+                                    direct_active.push((target_canon, 0.90));
+                                    let mut vec_parts: Vec<(&[f32], f32)> = Vec::new();
+                                    if let Some(e) = self.memory.concept_embedding(subj_canon) {
+                                        vec_parts.push((e, 1.0));
+                                    }
+                                    if let Some(e) = self.memory.concept_embedding(target_canon) {
+                                        vec_parts.push((e, 0.9));
+                                    }
+                                    syntactic_vec = blend_unit_vecs(&vec_parts, dim);
+                                    unknown_ratio = 0.0;
+                                    actions.push(CognitiveAction::LearnRelation {
+                                        subject: subj_canon,
+                                        subject_surface: pend.surface.clone(),
+                                        relation: SemanticRelationKind::Hypernym,
+                                        target: target_canon,
+                                        target_surface: target_term,
+                                        revised_provisional,
+                                    });
+                                    self.pending_clarification = None;
+                                    clarification_handled = true;
+                                }
+                            }
+                        }
+                    } else {
+                        self.pending_clarification = None;
+                    }
+                }
+                // Plane-3 Verbatim Pointer/Copy Q&A (`M41`, See et al. 2017).
+                let verbatim_qa = if !clarification_handled {
+                    if let Some(wanted_kind) = detect_verbatim_query_kind(text) {
+                        let q_key = if let Some(ref enc) = self.contextual_text {
+                            enc.encode_sentences_with_lookup(
+                                std::slice::from_ref(text),
+                                |w| {
+                                    self.memory
+                                        .resolve_lexeme(lang, w)
+                                        .first()
+                                        .and_then(|&(c, _)| {
+                                            self.memory.concept_embedding(self.memory.canonical_id(c))
+                                        })
+                                },
+                                &self.device,
+                            )
+                            .ok()
+                            .and_then(|mut v| v.pop())
+                            .unwrap_or_else(|| workspace_summary.clone())
+                        } else {
+                            workspace_summary.clone()
+                        };
+                        let q_cids: Vec<ConceptId> = tokenize_words(text)
+                            .iter()
+                            .filter_map(|t| {
+                                self.memory
+                                    .resolve_lexeme(lang, t)
+                                    .first()
+                                    .map(|&(c, _)| self.memory.canonical_id(c))
+                            })
+                            .collect();
+                        self.text_detail_bank
+                            .lookup_verbatim_for_query(text, &q_key, &q_cids, wanted_kind)
+                            .map(|(span, src_raw)| MemoryQaResult {
+                                kind: crate::qa::MemoryQueryKind::RecallEpisodic {
+                                    modality_filter: Some(ModalityId::text()),
+                                },
+                                answer: format!(
+                                    "exact {} from memory: {} (from: \"{}\")",
+                                    span.kind.label(),
+                                    span.text,
+                                    src_raw
+                                ),
+                                active_concepts: q_cids
+                                    .into_iter()
+                                    .take(4)
+                                    .map(|c| (c, 0.9))
+                                    .collect(),
+                                target_concept: None,
+                                grounded: true,
+                            })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if clarification_handled {
+                    // Handled above via multi-turn clarification.
+                } else if let Some(vqa) = verbatim_qa {
+                    direct_active.extend(vqa.active_concepts.clone());
+                    let mut vec_parts: Vec<(&[f32], f32)> = Vec::new();
+                    for &(cid, w) in &vqa.active_concepts {
+                        if let Some(emb) = self.memory.concept_embedding(cid) {
+                            vec_parts.push((emb, w));
+                        }
+                    }
+                    syntactic_vec = blend_unit_vecs(&vec_parts, dim);
+                    unknown_ratio = 0.0;
+                    qa_answer = Some(vqa);
+                } else if let Some(qa) =
                     try_answer_memory_query_at(&self.memory, lang, &resolved_text, now_unix_secs)
                 {
                     direct_active.extend(qa.active_concepts.clone());
@@ -1560,6 +1744,53 @@ impl CognitiveEngine {
                             *cur_w = (*cur_w).max(1.10);
                         } else {
                             direct_active.push((cid, 1.10));
+                        }
+                    }
+                    // Plane 1 (Lossy Contextual Gist), Plane 2 (Selective Focus) & Plane 3 (TextDetailBank) (`M41`).
+                    let ctx_gist_opt = self.contextual_text.as_ref().and_then(|enc| {
+                        enc.encode_sentences_with_lookup(
+                            std::slice::from_ref(text),
+                            |w| {
+                                self.memory
+                                    .resolve_lexeme(lang, w)
+                                    .first()
+                                    .and_then(|&(c, _)| {
+                                        self.memory.concept_embedding(self.memory.canonical_id(c))
+                                    })
+                            },
+                            &self.device,
+                        )
+                        .ok()
+                        .and_then(|mut v| v.pop())
+                    });
+                    if let Some(ref gist) = ctx_gist_opt {
+                        if gist.len() == dim && l2_norm(gist) > 1e-4 {
+                            syntactic_vec =
+                                blend_unit_vecs(&[(&syntactic_vec, 0.75), (gist.as_slice(), 0.25)], dim);
+                        }
+                    }
+                    let prev_disp = if !self.cached_prev_pred_branches.is_empty() {
+                        0.25f32
+                    } else {
+                        0.0f32
+                    };
+                    if let Some(focus) = maybe_run_text_focus(text, prev_disp, unknown_ratio, false) {
+                        self.text_focus_activations = self.text_focus_activations.saturating_add(1);
+                        if !focus.exact_spans.is_empty() {
+                            let sem_key = ctx_gist_opt.unwrap_or_else(|| syntactic_vec.clone());
+                            let cids: Vec<ConceptId> = direct_active
+                                .iter()
+                                .map(|&(c, _)| self.memory.canonical_id(c))
+                                .collect();
+                            let _ = self.text_detail_bank.insert(TextDetailEntry {
+                                semantic_key: sem_key,
+                                concept_ids: cids,
+                                raw_text: text.clone(),
+                                exact_spans: focus.exact_spans,
+                                lang: lang.clone(),
+                                epoch: self.epoch,
+                                document_seq: self.memory.document_seq(),
+                            });
                         }
                     }
 
@@ -3020,6 +3251,13 @@ impl CognitiveEngine {
                             style,
                         );
                         self.last_question_epoch.insert(uncertain_cid, self.epoch);
+                        let surf = self.memory.label_for(uncertain_cid, &self.preferred_lang);
+                        self.pending_clarification = Some(PendingClarification {
+                            concept_id: uncertain_cid,
+                            surface: surf,
+                            lang: self.preferred_lang.clone(),
+                            asked_epoch: self.epoch,
+                        });
                         actions.push(CognitiveAction::AskQuestion {
                             target: uncertain_cid,
                             question,

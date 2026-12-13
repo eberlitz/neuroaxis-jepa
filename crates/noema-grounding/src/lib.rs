@@ -5,6 +5,7 @@
 //! - Hydration of `AssociativeMemory(256)` with real concepts, relations, and visual prototypes
 
 pub mod conceptnet_hydrate;
+pub mod contextual_text;
 pub mod eval;
 pub mod features;
 pub mod hydrate;
@@ -16,6 +17,12 @@ use thiserror::Error;
 
 pub use conceptnet_hydrate::{
     ConceptNetHydrationConfig, ConceptNetHydrationReport, hydrate_conceptnet_and_collect_features,
+};
+pub use contextual_text::{
+    CTX_CLS_ID, CTX_MASK_ID, CTX_MAX_SEQ_LEN, CTX_PAD_ID, CTX_SEQ_WITH_CLS, CTX_VOCAB_BUCKETS,
+    ContextualTextBatch, ContextualTextConfig, ContextualTextEncoder, ContextualTextMeta,
+    build_contextual_text_batch, build_contextual_text_batch_with_lex, contextual_text_meta_path,
+    encode_contextual_tokens, lookup_with_morph,
 };
 pub use eval::{GroundingMetrics, encode_raw_glosses_matrix, evaluate_grounding, top_k_cosine};
 pub use features::{

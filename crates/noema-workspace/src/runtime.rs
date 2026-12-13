@@ -128,6 +128,10 @@ pub struct RuntimeEngineSnapshot {
     pub online_micro_adapt_updates: u64,
     #[serde(default)]
     pub s1_nmi_handled: u64,
+    #[serde(default)]
+    pub text_detail_entries: usize,
+    #[serde(default)]
+    pub text_focus_activations: u64,
 }
 
 type ThoughtReplyTx = mpsc::Sender<Result<ThoughtState, WorkspaceError>>;
@@ -1176,6 +1180,8 @@ impl RuntimeWorkerState {
                     acoustic_detail_entries: engine.acoustic_detail_bank().len(),
                     online_micro_adapt_updates: engine.online_micro_adapt_updates(),
                     s1_nmi_handled: engine.s1_nmi_handled_count(),
+                    text_detail_entries: engine.text_detail_bank().len(),
+                    text_focus_activations: engine.text_focus_activations(),
                 };
                 let _ = reply.send(snap);
             }

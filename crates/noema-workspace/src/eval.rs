@@ -15,7 +15,10 @@ use noema_core::{
     SemanticCategory, SensoryInput, ThoughtState, cosine_similarity, deterministic_unit_vec,
     l2_normalize, stable_hash, tokenize_words,
 };
-use noema_grounding::{ConceptualGroundingModel, encode_raw_glosses_matrix};
+use noema_grounding::{
+    ConceptualGroundingModel, ContextualTextConfig, ContextualTextEncoder, ContextualTextMeta,
+    contextual_text_meta_path, encode_raw_glosses_matrix,
+};
 use noema_memory::{AssociativeMemory, seed_english_lexicon};
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +33,7 @@ use crate::output_router::{build_router_training_dataset, evaluate_router_counte
 use crate::perceptual::{RgbImageFrame, extract_vision_descriptor_96, project_perceptual_base};
 use crate::planner::PlannerConfig;
 use crate::qa::try_answer_memory_query_at;
+use crate::text_train::{build_word_embedding_lookup, score_wic_pair_components};
 
 /// Configuration for [`run_cognitive_eval`].
 #[derive(Debug, Clone)]
@@ -849,6 +853,30 @@ pub fn run_cognitive_eval(
         } else {
             None
         };
+    let contextual_text: Option<(ContextualTextEncoder, ContextualTextMeta)> =
+        if cfg.include_perceptual || cfg.include_external {
+            let ctx_path = ckpt_dir.join(format!("contextual_text_{dim}d.bpk"));
+            if ctx_path.is_file() {
+                ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &infer_device)
+                    .load_checkpoint(&ctx_path)
+                    .ok()
+                    .map(|enc| {
+                        let meta =
+                            ContextualTextEncoder::load_meta(&contextual_text_meta_path(&ctx_path))
+                                .unwrap_or_else(|| ContextualTextMeta {
+                                    dim,
+                                    ..ContextualTextMeta::default()
+                                });
+                        (enc, meta)
+                    })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    let eval_word_lookup: Option<HashMap<String, Vec<f32>>> =
+        contextual_text.as_ref().map(|_| build_word_embedding_lookup(engine.memory()));
     let encs: Option<NeuralPerceptualEncoders> = if cfg.include_perceptual || cfg.include_external {
         Some(NeuralPerceptualEncoders::load_from_checkpoint_dir(
             &ckpt_dir,
@@ -877,7 +905,45 @@ pub fn run_cognitive_eval(
                         .collect();
                     if let Ok(Some(vis_embs)) = enc_ref.encode_chw_batch(&chws) {
                         let cap_embs_opt: Option<Vec<Vec<f32>>> =
-                            if let Some(ref gm) = grounding_model {
+                            if let Some((ref ctx_enc, ref ctx_meta)) = contextual_text {
+                                let wl = eval_word_lookup.as_ref();
+                                let ctx_vecs = ctx_enc
+                                    .encode_vis_sentences_with_lookup(
+                                        &caps,
+                                        |w| wl.and_then(|m| m.get(w).map(Vec::as_slice)),
+                                        &infer_device,
+                                    )
+                                    .ok()
+                                    .map(|vs| vs.into_iter().map(|v| l2_normalize(&v)).collect::<Vec<_>>());
+                                let gb = ctx_meta.sugarcrepe_ground_blend.clamp(0.0, 0.8);
+                                match (ctx_vecs, grounding_model.as_ref()) {
+                                    (Some(cv), Some(gm)) if gb > 0.0 => {
+                                        if let Ok(flat) =
+                                            encode_raw_glosses_matrix(gm, &caps, &infer_device)
+                                        {
+                                            let dv: Vec<Vec<f32>> =
+                                                flat.chunks_exact(dim).map(l2_normalize).collect();
+                                            Some(
+                                                cv.into_iter()
+                                                    .zip(dv)
+                                                    .map(|(c, d)| {
+                                                        let b: Vec<f32> = c
+                                                            .iter()
+                                                            .zip(d.iter())
+                                                            .map(|(&x, &y)| (1.0 - gb) * x + gb * y)
+                                                            .collect();
+                                                        l2_normalize(&b)
+                                                    })
+                                                    .collect(),
+                                            )
+                                        } else {
+                                            Some(cv)
+                                        }
+                                    }
+                                    (Some(cv), _) => Some(cv),
+                                    _ => None,
+                                }
+                            } else if let Some(ref gm) = grounding_model {
                                 encode_raw_glosses_matrix(gm, &caps, &infer_device)
                                     .ok()
                                     .map(|flat| {
@@ -1043,20 +1109,26 @@ pub fn run_cognitive_eval(
         let wic = eval_wic_benchmark(
             engine.memory(),
             grounding_model.as_ref(),
+            contextual_text.as_ref(),
+            eval_word_lookup.as_ref(),
             &cfg.benchmarks_dir,
             &infer_device,
             dim,
         );
-        let sugarcrepe = match (encs.as_ref(), grounding_model.as_ref()) {
-            (Some(e), Some(gm)) if e.has_vision() => eval_sugarcrepe_benchmark(
-                e,
-                gm,
-                &cfg.benchmarks_dir,
-                &ds_dir.join("coco2017"),
-                &infer_device,
-                dim,
-                cfg.max_sugarcrepe_per_subset,
-            ),
+        let sugarcrepe = match encs.as_ref() {
+            Some(e) if e.has_vision() && (contextual_text.is_some() || grounding_model.is_some()) => {
+                eval_sugarcrepe_benchmark(
+                    e,
+                    grounding_model.as_ref(),
+                    contextual_text.as_ref(),
+                    eval_word_lookup.as_ref(),
+                    &cfg.benchmarks_dir,
+                    &ds_dir.join("coco2017"),
+                    &infer_device,
+                    dim,
+                    cfg.max_sugarcrepe_per_subset,
+                )
+            }
             _ => None,
         };
         let babi = eval_babi_benchmark(
@@ -1357,9 +1429,12 @@ fn mask_target_sentence(
     (kept_raw.join(" "), kept_words)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_wic_benchmark(
     memory: &AssociativeMemory,
     grounding: Option<&ConceptualGroundingModel>,
+    contextual_text: Option<&(ContextualTextEncoder, ContextualTextMeta)>,
+    word_lookup: Option<&HashMap<String, Vec<f32>>>,
     bench_dir: &Path,
     device: &Device,
     dim: usize,
@@ -1423,6 +1498,104 @@ fn eval_wic_benchmark(
     }
     if rows.is_empty() {
         return None;
+    }
+
+    if let Some((ctx_enc, meta)) = contextual_text {
+        let resolve_pos = |toks: &[String], target: &str, idx_hint: Option<usize>| -> usize {
+            if let Some(i) = idx_hint {
+                if i < toks.len() {
+                    return i;
+                }
+            }
+            toks.iter()
+                .position(|t| {
+                    let clean: String = t
+                        .chars()
+                        .filter(|c| c.is_alphanumeric())
+                        .collect::<String>()
+                        .to_ascii_lowercase();
+                    clean == target || clean.starts_with(target)
+                })
+                .unwrap_or(0)
+        };
+        let mut all_pairs: Vec<(Vec<String>, usize)> = Vec::with_capacity(rows.len() * 2);
+        for row in &rows {
+            let p1 = resolve_pos(&row.raw_toks1, &row.target, row.idx1);
+            let p2 = resolve_pos(&row.raw_toks2, &row.target, row.idx2);
+            all_pairs.push((row.raw_toks1.clone(), p1));
+            all_pairs.push((row.raw_toks2.clone(), p2));
+        }
+
+        let mut masked_vecs: Vec<Vec<f32>> = Vec::with_capacity(all_pairs.len());
+        let mut ctx_ok = true;
+        for chunk in all_pairs.chunks(256) {
+            match ctx_enc.encode_target_positions_with_lookup(
+                chunk,
+                true,
+                |w| word_lookup.and_then(|m| m.get(w).map(Vec::as_slice)),
+                device,
+            ) {
+                Ok(mv) => masked_vecs.extend(mv),
+                Err(_) => {
+                    ctx_ok = false;
+                    break;
+                }
+            }
+        }
+        if ctx_ok && masked_vecs.len() == rows.len() * 2 {
+            let empty_map = HashMap::new();
+            let wl = word_lookup.unwrap_or(&empty_map);
+            let mut gloss_cache: HashMap<ConceptId, Vec<f32>> = HashMap::new();
+            let wc = meta.wic_ctx_weight;
+            let ws = meta.wic_sense_weight;
+            let wa = meta.wic_align_weight;
+            let mut correct = 0usize;
+            let mut pred_true = 0usize;
+            let mut multi_total = 0usize;
+            let mut multi_correct = 0usize;
+
+            for (i, row) in rows.iter().enumerate() {
+                let m1 = &masked_vecs[i * 2];
+                let m2 = &masked_vecs[i * 2 + 1];
+                let (c_s, s_s, a_s, multi_sense) = score_wic_pair_components(
+                    memory,
+                    ctx_enc,
+                    wl,
+                    &row.target,
+                    row.pos_hint,
+                    &row.raw_toks1,
+                    row.idx1,
+                    &row.raw_toks2,
+                    row.idx2,
+                    m1,
+                    m2,
+                    &mut gloss_cache,
+                    device,
+                );
+                let score = wc * c_s + ws * s_s + wa * a_s;
+                let same_sense = score >= meta.wic_same_threshold;
+                if same_sense {
+                    pred_true += 1;
+                }
+                if multi_sense {
+                    multi_total += 1;
+                    if same_sense == row.gold_same {
+                        multi_correct += 1;
+                    }
+                }
+                if same_sense == row.gold_same {
+                    correct += 1;
+                }
+            }
+            return Some(WicEvalStats {
+                total: rows.len(),
+                accuracy: correct as f32 / rows.len() as f32,
+                multi_sense_pairs: multi_total,
+                multi_sense_accuracy: (multi_total > 0)
+                    .then(|| multi_correct as f32 / multi_total as f32),
+                predicted_true_rate: pred_true as f32 / rows.len() as f32,
+            });
+        }
     }
 
     let ctx_embs: Vec<(Vec<f32>, Vec<f32>)> = if let Some(gm) = grounding {
@@ -1557,9 +1730,12 @@ pub(crate) fn load_coco_val_unseen_test_filenames(coco_dir: &Path) -> Option<Has
     (!test_files.is_empty()).then_some(test_files)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_sugarcrepe_benchmark(
     encs: &NeuralPerceptualEncoders,
-    grounding: &ConceptualGroundingModel,
+    grounding: Option<&ConceptualGroundingModel>,
+    contextual_text: Option<&(ContextualTextEncoder, ContextualTextMeta)>,
+    word_lookup: Option<&HashMap<String, Vec<f32>>>,
     bench_dir: &Path,
     coco_dir: &Path,
     device: &Device,
@@ -1689,8 +1865,48 @@ fn eval_sugarcrepe_benchmark(
         all_caps.push(pos.clone());
         all_caps.push(neg.clone());
     }
-    let cap_flat = encode_raw_glosses_matrix(grounding, &all_caps, device).ok()?;
-    let cap_vecs: Vec<Vec<f32>> = cap_flat.chunks_exact(dim).map(l2_normalize).collect();
+    let mut jepa_coh: Option<Vec<f32>> = None;
+    let mut jepa_weight = 0.0f32;
+    let mut def_cap_vecs: Option<Vec<Vec<f32>>> = None;
+    let mut ground_blend = 0.0f32;
+
+    let cap_vecs: Vec<Vec<f32>> = if let Some((ctx_enc, meta)) = contextual_text {
+        let mut out = Vec::with_capacity(all_caps.len());
+        for chunk in all_caps.chunks(256) {
+            let chunk_vec: Vec<String> = chunk.to_vec();
+            let enc_vecs = ctx_enc
+                .encode_vis_sentences_with_lookup(
+                    &chunk_vec,
+                    |w| word_lookup.and_then(|m| m.get(w).map(Vec::as_slice)),
+                    device,
+                )
+                .ok()?;
+            out.extend(enc_vecs.into_iter().map(|v| l2_normalize(&v)));
+        }
+        ground_blend = meta.sugarcrepe_ground_blend.clamp(0.0, 0.8);
+        if ground_blend > 0.0 {
+            if let Some(gm) = grounding {
+                if let Ok(cap_flat) = encode_raw_glosses_matrix(gm, &all_caps, device) {
+                    def_cap_vecs = Some(cap_flat.chunks_exact(dim).map(l2_normalize).collect());
+                }
+            }
+        }
+        jepa_weight = meta.sugarcrepe_jepa_weight.clamp(0.0, 0.5);
+        if jepa_weight > 0.0 {
+            if let Ok(coh) = ctx_enc.compute_jepa_coherence_batch(
+                &all_caps,
+                |w| word_lookup.and_then(|m| m.get(w).map(Vec::as_slice)),
+                device,
+            ) {
+                jepa_coh = Some(coh);
+            }
+        }
+        out
+    } else {
+        let gm = grounding?;
+        let cap_flat = encode_raw_glosses_matrix(gm, &all_caps, device).ok()?;
+        cap_flat.chunks_exact(dim).map(l2_normalize).collect()
+    };
 
     let mut sub_hits: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut total_hits = 0usize;
@@ -1712,7 +1928,25 @@ fn eval_sugarcrepe_benchmark(
         let Some(z_neg) = cap_vecs.get(i * 2 + 1) else {
             continue;
         };
-        let ok = cosine_similarity(z_img, z_pos) > cosine_similarity(z_img, z_neg);
+        let mut s_pos = cosine_similarity(z_img, z_pos);
+        let mut s_neg = cosine_similarity(z_img, z_neg);
+        if ground_blend > 0.0 {
+            if let Some(ref dv) = def_cap_vecs {
+                if let (Some(dp), Some(dn)) = (dv.get(i * 2), dv.get(i * 2 + 1)) {
+                    s_pos = (1.0 - ground_blend) * s_pos + ground_blend * cosine_similarity(z_img, dp);
+                    s_neg = (1.0 - ground_blend) * s_neg + ground_blend * cosine_similarity(z_img, dn);
+                }
+            }
+        }
+        if jepa_weight > 0.0 {
+            if let Some(ref coh) = jepa_coh {
+                if let (Some(&cp), Some(&cn)) = (coh.get(i * 2), coh.get(i * 2 + 1)) {
+                    s_pos += jepa_weight * cp;
+                    s_neg += jepa_weight * cn;
+                }
+            }
+        }
+        let ok = s_pos > s_neg;
         total_pairs += 1;
         if ok {
             total_hits += 1;

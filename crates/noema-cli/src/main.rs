@@ -19,8 +19,9 @@ use noema_core::{
 };
 use noema_grounding::eval::{encode_concepts_matrix, query_free_text_top_k};
 use noema_grounding::{
-    ConceptualGroundingModel, DEFAULT_INTERACTIVE_CONCEPTS, GroundingTrainConfig, SelectedLexicon,
-    build_image_batch, encode_raw_glosses_matrix, evaluate_grounding, hydrate_grounded_memory,
+    ConceptualGroundingModel, ContextualTextConfig, ContextualTextEncoder,
+    DEFAULT_INTERACTIVE_CONCEPTS, GroundingTrainConfig, SelectedLexicon, build_image_batch,
+    encode_raw_glosses_matrix, evaluate_grounding, hydrate_grounded_memory,
     load_or_hydrate_cached_memory, top_k_cosine, train_grounding,
 };
 use noema_ingest::curriculum::{discover_curriculum_sources, read_tech_docs_chunk};
@@ -30,7 +31,8 @@ use noema_workspace::{
     ADAPTER_HIDDEN_DIM, AcousticDetailBank, ActiveInferenceMotorController, ActiveInferencePolicy,
     AlignedEncoderBridge, AnchorPair, AudioBuffer, AudioClassSample, AudioFocusTarget,
     AudioInputPipeline, AudioSpectrogramPipeline, CoAlignConfig, CocoValDataset, CognitiveEngine,
-    CognitiveRuntime, DaemonConfig, DecoderRegistry, EncoderTrainConfig, Esc50Dataset,
+    CognitiveRuntime, ContextualTextTrainConfig, DaemonConfig, DecoderRegistry, EncoderTrainConfig,
+    Esc50Dataset,
     HardwareMotorPacket, HostAdapterCache, HostOutputRouterCache, HostSpeechDecoderCache,
     InputPipeline, IpcClient, JepaTrainConfig, LanguageOutputPipeline, ModalAdapterModule,
     MotorActuatorOutputPipeline, MotorDecision, MotorPrimitive, NUM_SPECIALISTS,
@@ -46,7 +48,7 @@ use noema_workspace::{
     VisionTextPair, WorkspaceConfig, WorkspaceModel, WorldEpisode, absent_spatial_embedding,
     base_projection_matrix, build_narrative_episodes, build_policy_training_dataset,
     build_rim_training_episodes, build_router_training_dataset, build_speech_training_dataset,
-    capture_english_baseline, channel_semantic_prototype, coalign_multimodal_encoders,
+    calibrate_contextual_text_encoder, capture_english_baseline, channel_semantic_prototype, coalign_multimodal_encoders,
     decode_thought_to_speech_with_relations, encode_sensor_packet,
     evaluate_active_inference_policy, evaluate_audio_encoder, evaluate_bilingual_transfer,
     evaluate_output_router, evaluate_persistence_probe, evaluate_rim_counterfactual,
@@ -57,7 +59,8 @@ use noema_workspace::{
     read_metrics_history, relative_representation, rgb_frame_from_packet,
     run_portuguese_curriculum, run_soak_campaign, save_live_session, segment_clauses,
     semantic_drift_compensation, sensor_packet_from_observation, study_jobs_from_curriculum,
-    train_active_inference_policy, train_audio_encoder, train_jepa_bptt, train_jepa_steps,
+    train_active_inference_policy, train_audio_encoder, train_contextual_text_encoder,
+    train_jepa_bptt, train_jepa_steps,
     train_output_router, train_rim_specialists, train_speech_decoder, train_vision_encoder,
     write_wav_pcm16, zero_shot_unseen_test_frames,
 };
@@ -78,6 +81,7 @@ fn main() -> ExitCode {
         "train-speech" => run_train_speech(&args[2..]),
         "train-router" => run_train_router(&args[2..]),
         "train-encoders" => run_train_encoders(&args[2..]),
+        "train-text-encoder" => run_train_text_encoder(&args[2..]),
         "encoders-demo" => run_encoders_demo(&args[2..]),
         "router-demo" => run_router_demo(&args[2..]),
         "decoders-demo" => run_decoders_demo(&args[2..]),
@@ -101,6 +105,7 @@ fn main() -> ExitCode {
         "geometry-demo" => run_geometry_demo(),
         "swap-encoder" => run_swap_encoder(&args[2..]),
         "unify-demo" => run_unify_demo(&args[2..]),
+        "text3p-demo" => run_text3p_demo(),
         "stream-demo" => run_stream_demo(&args[2..]),
         "speech-demo" => run_speech_demo(&args[2..]),
         "discourse-demo" => run_discourse_demo(&args[2..]),
@@ -146,6 +151,7 @@ fn print_usage() {
     println!("  noema train-speech [--epochs N] [--concepts M]     Train Neural Speech Decoder (Broca's Area)");
     println!("  noema train-router [--epochs N] [--concepts M]     Train Sparse Multi-Decoder OutputRouter (M22)");
     println!("  noema train-encoders [--vision-epochs N] [--audio-epochs M] [--coalign-epochs K] [--max-coco C] Train {DEFAULT_CONCEPT_DIM}d neural Vision+Audio + co-align");
+    println!("  noema train-text-encoder [--stage1-epochs N] [--stage2-epochs M] [--max-jepa K] [--max-flickr F] Train M41 {DEFAULT_CONCEPT_DIM}d Plane-1 ContextualTextEncoder");
     println!("  noema encoders-demo                                Evaluate & probe {DEFAULT_CONCEPT_DIM}d neural Vision+Audio vs handcrafted baselines");
     println!("  noema router-demo [--concepts M]                   Run M22 sparse OutputRouter, DecoderRegistry, selective IPC & counterfactual swap demo");
     println!("  noema decoders-demo [--concepts M]                 Run M23 ElectricalSignalDecoder (UDP + safe-idle) & external LlmTalkerBridge failover demo");
@@ -172,6 +178,7 @@ fn print_usage() {
     println!("  noema geometry-demo                            Run M29a Attract-Repel relational geometry & gloss-augmented WSD demo");
     println!("  noema swap-encoder --modality <M> [--src-dim D] [--session DIR] [--dry-run] Hot-swap external encoder via AlignedEncoderBridge + SDC");
     println!("  noema unify-demo [--concepts M]                Run M40 7-act live cognitive unification verification demo");
+    println!("  noema text3p-demo                              Run M41 5-act 3-plane text architecture verification demo");
     println!("  noema specialize-lexicon [--session DIR] [--wordnet DIR] [--iterations N] [--dry-run] Hydrate WordNet !/&/$ edges & run Attract-Repel VSP");
     println!("  noema stream-demo [--hz F]                     Run endless background loop w/ decoupled Language, Motor & EEG outputs");
     println!("  noema speech-demo [--concepts M]               Run Broca speech decoder, AskQuestion, Q&A & cached 30k lexicon showcase");
@@ -3013,6 +3020,17 @@ fn load_engine_for_session(
             let router = HostOutputRouterCache::load_checkpoint(&router_p, dim, &infer_device)
                 .map_err(|e| format!("failed loading output router checkpoint: {e}"))?;
             engine = engine.with_output_router(router);
+        }
+        let ctx_text_p = data_root
+            .join("checkpoints")
+            .join(ckpt_name("contextual_text", DEFAULT_CONCEPT_DIM));
+        if ctx_text_p.is_file() {
+            if let Ok(ctx_enc) =
+                ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &infer_device)
+                    .load_checkpoint(&ctx_text_p)
+            {
+                engine = engine.with_contextual_text_encoder(ctx_enc);
+            }
         }
     }
 
@@ -12986,5 +13004,319 @@ fn run_unify_demo(args: &[String]) -> Result<(), String> {
     }
 
     println!("\nStatus: OK (Milestone 40 Live Cognitive Unification — all 7 acts passed)");
+    Ok(())
+}
+
+fn run_train_text_encoder(args: &[String]) -> Result<(), String> {
+    let mut cfg = ContextualTextTrainConfig::default();
+    let mut data_root = default_data_root();
+    let mut calibrate_only = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--calibrate-only" => calibrate_only = true,
+            "--stage1-epochs" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.stage1_epochs = v.parse().map_err(|_| format!("invalid --stage1-epochs '{v}'"))?;
+                }
+            }
+            "--stage2-epochs" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.stage2_epochs = v.parse().map_err(|_| format!("invalid --stage2-epochs '{v}'"))?;
+                }
+            }
+            "--max-jepa" | "--max-wiki" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_wiki_sents = v.parse().map_err(|_| format!("invalid --max-wiki '{v}'"))?;
+                }
+            }
+            "--max-flickr" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_flickr = v.parse().map_err(|_| format!("invalid --max-flickr '{v}'"))?;
+                }
+            }
+            "--max-gloss" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_glosses = v.parse().map_err(|_| format!("invalid --max-gloss '{v}'"))?;
+                }
+            }
+            "--data-root" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    data_root = PathBuf::from(v);
+                }
+            }
+            other => return Err(format!("unknown option for train-text-encoder: '{other}'")),
+        }
+        i += 1;
+    }
+
+    let device = Device::default();
+    let infer_device = device.clone().without_autodiff();
+    let ckpt_dir = data_root.join("checkpoints");
+    let datasets_root = data_root.join("cache").join("datasets");
+    let session_dir = data_root.join("sessions").join("live");
+    let memory = if let Some((mem, _)) = load_live_session(&session_dir)
+        .map_err(|e| format!("failed loading live session '{}': {e}", session_dir.display()))?
+    {
+        println!(
+            "Loaded specialized live session memory ({} concepts) for M41 text training.",
+            mem.concept_count()
+        );
+        mem
+    } else {
+        let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", cfg.dim));
+        let (mem, _) = load_or_hydrate_cached_memory(
+            &data_root.join("cache"),
+            &grounding_ckpt,
+            DEFAULT_INTERACTIVE_CONCEPTS,
+            &infer_device,
+        )
+        .map_err(|e| format!("failed hydrating cached memory: {e}"))?;
+        mem
+    };
+    if calibrate_only {
+        println!(
+            "=== M41: Calibrating Plane-1 ContextualTextEncoder ({}d) on {:?} ===",
+            cfg.dim, device
+        );
+        let meta = calibrate_contextual_text_encoder(&memory, &datasets_root, &ckpt_dir, cfg.dim, &device)
+            .map_err(|e| format!("calibrate-only failed: {e}"))?;
+        println!(
+            "Summary: anchor_cos={:.4} | wic_thr={:.4} | wiki_calib={:.1}% | flickr_val_5way={:.1}% | ground_blend={:.2} | jepa_w={:.2}",
+            meta.anchor_cos,
+            meta.wic_same_threshold,
+            meta.wiki_calib_acc * 100.0,
+            meta.flickr_val_negclip_acc * 100.0,
+            meta.sugarcrepe_ground_blend,
+            meta.sugarcrepe_jepa_weight
+        );
+        return Ok(());
+    }
+    println!(
+        "=== M41: Training Plane-1 ContextualTextEncoder ({}d) on {:?} ===",
+        cfg.dim, device
+    );
+    let report = train_contextual_text_encoder(&memory, &datasets_root, &ckpt_dir, &cfg, &device)
+        .map_err(|e| format!("train-text-encoder failed: {e}"))?;
+    println!(
+        "\nSummary: jepa_samples={} | gloss_samples={} | flickr_images={} | calib_pairs={} | s1_loss={:.4} | s2_loss={:.4} | anchor_cos={:.4} | wic_thr={:.4} ({:.1}s)",
+        report.text_jepa_samples,
+        report.gloss_samples,
+        report.flickr_images,
+        report.calib_pairs,
+        report.final_s1_loss,
+        report.final_s2_loss,
+        report.anchor_cos,
+        report.meta.wic_same_threshold,
+        report.elapsed_secs
+    );
+    Ok(())
+}
+
+fn run_text3p_demo() -> Result<(), String> {
+    println!("=== Milestone 41: 3-Plane Text Architecture 5-Act Verification Demo ===");
+    let device = Device::flex();
+    device.seed(41);
+    let dim = 64usize;
+    let en = LanguageTag::en();
+
+    // Act 1: Plane-1 Contextual Self-Attention order sensitivity & WSD discrimination.
+    println!("\n--- Act 1: Plane-1 Contextual Self-Attention Order & WSD Discrimination ---");
+    let order_sents = vec![
+        "a red dog next to a blue car".to_string(),
+        "a blue dog next to a red car".to_string(),
+    ];
+    let wsd_pairs = vec![
+        (
+            vec!["the", "fisherman", "sat", "on", "the", "bank", "of", "the", "river"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>(),
+            5usize,
+        ),
+        (
+            vec!["she", "deposited", "money", "at", "the", "bank", "downtown"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>(),
+            5usize,
+        ),
+    ];
+    let trained_ctx_path = default_data_root()
+        .join("checkpoints")
+        .join(ckpt_name("contextual_text", DEFAULT_CONCEPT_DIM));
+    if trained_ctx_path.is_file() {
+        if let Ok(trained_enc) = ContextualTextEncoder::new(
+            &ContextualTextConfig::for_dim(DEFAULT_CONCEPT_DIM),
+            &device,
+        )
+        .load_checkpoint(&trained_ctx_path)
+        {
+            let order_vecs = trained_enc
+                .encode_vis_sentences_with_lookup(&order_sents, |_| None, &device)
+                .map_err(|e| format!("Act 1 trained encode_vis failed: {e}"))?;
+            let order_cos = cosine_similarity(&order_vecs[0], &order_vecs[1]);
+            let wsd_vecs = trained_enc
+                .encode_target_positions(&wsd_pairs, true, &device)
+                .map_err(|e| format!("Act 1 trained encode_target failed: {e}"))?;
+            let wsd_cos = cosine_similarity(&wsd_vecs[0], &wsd_vecs[1]);
+            println!(
+                "  [trained 512d] swap_attr_cos={order_cos:.4} (< 0.99) | wsd_masked_cos={wsd_cos:.4} (< 0.95)"
+            );
+            if order_cos >= 0.99 || wsd_cos >= 0.95 {
+                return Err(
+                    "Act 1 failed: trained Plane-1 failed order or contextual WSD separation"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    let ctx_enc = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &device);
+    let order_vecs = ctx_enc
+        .encode_sentences(&order_sents, &device)
+        .map_err(|e| format!("Act 1 encode_sentences failed: {e}"))?;
+    let order_cos = cosine_similarity(&order_vecs[0], &order_vecs[1]);
+    let wsd_vecs = ctx_enc
+        .encode_target_positions(&wsd_pairs, true, &device)
+        .map_err(|e| format!("Act 1 encode_target_positions failed: {e}"))?;
+    let wsd_cos = cosine_similarity(&wsd_vecs[0], &wsd_vecs[1]);
+    println!("  [seeded 64d]   swap_attr_cos={order_cos:.6} (< 0.9999) | wsd_masked_cos={wsd_cos:.6} (< 0.9999)");
+    if order_cos >= 0.9999 || wsd_cos >= 0.9999 {
+        return Err("Act 1 failed: Plane-1 failed order or contextual WSD separation".to_string());
+    }
+
+    // Build live CognitiveEngine with Plane-1 ContextualTextEncoder attached.
+    let mem = seed_english_lexicon(dim);
+    let ws_cfg = WorkspaceConfig {
+        num_slots: 8,
+        dim,
+        memory_decay: 0.05,
+    };
+    let ws = WorkspaceModel::new(&ws_cfg, &device);
+    let mut engine = CognitiveEngine::new(ws, mem, ws_cfg.clone(), device.clone())
+        .with_contextual_text_encoder(ctx_enc);
+
+    // Act 2: Plane-2 Selective Syntactic Focus gating.
+    println!("\n--- Act 2: Plane-2 Selective Syntactic Focus Gating ---");
+    let before_focus = engine.text_focus_activations();
+    let _ = engine
+        .step(SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "dog".to_string(),
+        })
+        .map_err(|e| format!("Act 2 simple step failed: {e}"))?;
+    let after_simple = engine.text_focus_activations();
+    let _ = engine
+        .step(SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "the cat is not larger than the dog".to_string(),
+        })
+        .map_err(|e| format!("Act 2 complex step failed: {e}"))?;
+    let after_complex = engine.text_focus_activations();
+    println!(
+        "  focus_activations: start={before_focus} -> simple={after_simple} -> negated_comparison={after_complex}"
+    );
+    if after_complex <= after_simple {
+        return Err("Act 2 failed: Plane-2 syntactic focus did not trigger on negated comparison".to_string());
+    }
+
+    // Act 3: Plane-3 Detached TextDetailBank verbatim capture + pointer/copy Q&A.
+    println!("\n--- Act 3: Plane-3 TextDetailBank Verbatim Capture & Pointer/Copy Q&A ---");
+    let _ = engine
+        .step(SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "Deploy config at https://docs.noema.ai/v41/spec and /var/home/noema/config.toml with `cargo test --offline`".to_string(),
+        })
+        .map_err(|e| format!("Act 3 ingest failed: {e}"))?;
+    let ask_verbatim = |eng: &mut CognitiveEngine, q: &str| -> Result<String, String> {
+        let tel = eng
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: q.to_string(),
+            })
+            .map_err(|e| format!("verbatim query '{q}' failed: {e}"))?;
+        tel.actions
+            .iter()
+            .find_map(|a| match a {
+                CognitiveAction::EmitConceptualResponse { summary, .. } => Some(summary.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| format!("missing EmitSpeech for verbatim query '{q}'"))
+    };
+    let url_ans = ask_verbatim(&mut engine, "what was the url?")?;
+    let path_ans = ask_verbatim(&mut engine, "what file path did I mention?")?;
+    let code_ans = ask_verbatim(&mut engine, "repeat the exact command")?;
+    println!(
+        "  entries={} | url_ans={:?} | path_ans={:?} | code_ans={:?}",
+        engine.text_detail_bank().len(),
+        url_ans,
+        path_ans,
+        code_ans
+    );
+    if !url_ans.contains("https://docs.noema.ai/v41/spec")
+        || !path_ans.contains("/var/home/noema/config.toml")
+        || !code_ans.contains("cargo test --offline")
+    {
+        return Err("Act 3 failed: verbatim pointer/copy mismatch".to_string());
+    }
+
+    // Act 4: Multi-turn AskQuestion -> PendingClarification -> learn_definitional_relation.
+    println!("\n--- Act 4: Multi-turn AskQuestion Clarification Resolution ---");
+    let _ = engine
+        .step(SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "dog walk quorvax".to_string(),
+        })
+        .map_err(|e| format!("Act 4 unknown step 1 failed: {e}"))?;
+    let _ = engine
+        .step(SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "cat walk quorvax".to_string(),
+        })
+        .map_err(|e| format!("Act 4 unknown step 2 failed: {e}"))?;
+    let had_pending = engine.pending_clarification().is_some();
+    let _ = engine
+        .step(SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "it is a dog".to_string(),
+        })
+        .map_err(|e| format!("Act 4 reply step failed: {e}"))?;
+    let cleared_pending = engine.pending_clarification().is_none();
+    let quorvax_cids = engine.memory().resolve_lexeme(&en, "quorvax");
+    println!(
+        "  had_pending={had_pending} | cleared_after_reply={cleared_pending} | quorvax_resolved={}",
+        !quorvax_cids.is_empty()
+    );
+    if !had_pending || !cleared_pending || quorvax_cids.is_empty() {
+        return Err("Act 4 failed: multi-turn clarification did not resolve".to_string());
+    }
+
+    // Act 5: TextDetailBank::rekey_all SDC preservation under encoder drift.
+    println!("\n--- Act 5: TextDetailBank::rekey_all Swap-Encoder SDC Preservation ---");
+    let before_n = engine.text_detail_bank().len();
+    engine.text_detail_bank_mut().rekey_all(|z| {
+        let mut shifted = z.to_vec();
+        if let Some(first) = shifted.first_mut() {
+            *first += 0.05;
+        }
+        shifted
+    });
+    let after_n = engine.text_detail_bank().len();
+    let after_url = ask_verbatim(&mut engine, "what was the url?")?;
+    println!(
+        "  before={before_n} | after={after_n} | post_rekey_url_ok={}",
+        after_url.contains("https://docs.noema.ai/v41/spec")
+    );
+    if after_n != before_n || !after_url.contains("https://docs.noema.ai/v41/spec") {
+        return Err("Act 5 failed: TextDetailBank::rekey_all failed".to_string());
+    }
+
+    println!("\nStatus: OK (Milestone 41 3-Plane Text Architecture — all 5 acts passed)");
     Ok(())
 }
