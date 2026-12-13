@@ -346,6 +346,12 @@ pub struct PlaygroundReport {
     pub counterfactual_support_necessary: bool,
     pub mean_matched_cos: f32,
     pub mean_mismatched_cos: f32,
+    #[serde(default)]
+    pub tactile_frames_emitted: usize,
+    #[serde(default)]
+    pub tactile_contact_separation: f32,
+    #[serde(default)]
+    pub video_order_separation: f32,
     pub exported_pairs: usize,
     pub all_finite: bool,
 }
@@ -547,10 +553,16 @@ pub fn run_physics_playground_demo(
     let en = LanguageTag::en();
     let mut frames_rendered = 0_usize;
     let mut predicates_grounded = 0_usize;
+    let mut tactile_frames_emitted = 0_usize;
     let mut scene_vis_cap_pairs: Vec<(String, Vec<f32>, String)> = Vec::new();
     let mut exported_records: Vec<PlaygroundExportPair> = Vec::new();
+    let tactile_pipe = noema_workspace::TactilePipeline;
+    let mut prev_tactile: Option<noema_core::TactileSnapshot> = None;
+    let mut tactile_free_emb: Option<Vec<f32>> = None;
+    let mut tactile_contact_emb: Option<Vec<f32>> = None;
+    let temp_vis_enc = noema_workspace::TemporalVisionEncoder::new(dim, &device);
 
-    // Helper closure to co-ground a 3D frame + state + narration utterance into CognitiveEngine
+    // Helper closure to co-ground a 3D frame + state + tactile + narration utterance into CognitiveEngine
     let mut ground_step = |engine: &mut CognitiveEngine,
                            renderer: &mut Option<MjRenderer>,
                            data: &mut MjData<Arc<MjModel>>,
@@ -560,8 +572,53 @@ pub fn run_physics_playground_demo(
         let state = read_playground_state(data);
         let sensor_frame = SensorTelemetryPipeline::sensor()
             .encode_frame(SensorRawInput::Snapshot(playground_state_channels(&state)), dim)?;
+        let ncon = data.ncon() as usize;
+        let cube_speed = (state.cube.vel[0].powi(2)
+            + state.cube.vel[1].powi(2)
+            + state.cube.vel[2].powi(2))
+        .sqrt();
+        let sphere_speed = (state.sphere.vel[0].powi(2)
+            + state.sphere.vel[1].powi(2)
+            + state.sphere.vel[2].powi(2))
+        .sqrt();
+        let active_contact = ncon > 4 || cube_speed > 0.05 || sphere_speed > 0.05;
+        let force_mag = if active_contact {
+            (ncon as f32 * 0.6 + (cube_speed + sphere_speed) * 4.0).clamp(0.5, 12.0)
+        } else {
+            0.0
+        };
+        let tac_snap = noema_core::TactileSnapshot {
+            taxels: vec![if active_contact { force_mag * 0.25 } else { 0.0 }; 16],
+            grid_rows: 4,
+            grid_cols: 4,
+            force_torque: [
+                state.cube.vel[0] * 2.0,
+                state.cube.vel[1] * 2.0,
+                force_mag,
+                0.0,
+                0.0,
+                0.0,
+            ],
+            slip_estimate: (cube_speed + sphere_speed).clamp(0.0, 2.0),
+            compliance_estimate: 0.15,
+            contact_active: active_contact,
+        };
+        let tac_frame = tactile_pipe.encode_snapshot(
+            &tac_snap,
+            prev_tactile.as_ref(),
+            frames_rendered as u64,
+            dim,
+        );
+        tactile_frames_emitted += 1;
+        if active_contact && tactile_contact_emb.is_none() {
+            tactile_contact_emb = Some(tac_frame.embedding.clone());
+        } else if !active_contact && tactile_free_emb.is_none() {
+            tactile_free_emb = Some(tac_frame.embedding.clone());
+        }
+        prev_tactile = Some(tac_snap);
+
         let rgb_opt = render_playground_frame(renderer, data)?;
-        let mut frames = vec![sensor_frame];
+        let mut frames = vec![sensor_frame, tac_frame];
         if let Some(ref rgb) = rgb_opt {
             frames_rendered += 1;
             let vis_frame =
@@ -1060,6 +1117,49 @@ pub fn run_physics_playground_demo(
         0.0
     };
 
+    // Tactile contact vs free-space separation & 4-frame TemporalVisionEncoder (V-JEPA) order separation
+    let free_ref = tactile_free_emb.unwrap_or_else(|| {
+        tactile_pipe
+            .encode_snapshot(&noema_core::TactileSnapshot::default(), None, 0, dim)
+            .embedding
+    });
+    let tactile_contact_separation = tactile_contact_emb
+        .as_ref()
+        .map(|c| cosine_similarity(&free_ref, c))
+        .unwrap_or(1.0);
+
+    let video_order_separation = if scene_vis_cap_pairs.len() >= noema_workspace::VIDEO_CLIP_FRAMES
+    {
+        let fwd_seq: Vec<Vec<f32>> = scene_vis_cap_pairs
+            .iter()
+            .take(noema_workspace::VIDEO_CLIP_FRAMES)
+            .map(|(_, v, _)| v.clone())
+            .collect();
+        let mut rev_seq = fwd_seq.clone();
+        rev_seq.reverse();
+        match (
+            temp_vis_enc.encode_frame_sequence(&fwd_seq, &device),
+            temp_vis_enc.encode_frame_sequence(&rev_seq, &device),
+        ) {
+            (Ok(zf), Ok(zr)) => {
+                // Also feed live ModalityId::video() temporal clip frame into CognitiveEngine
+                let vid_frame = noema_core::SensoryFrame {
+                    modality: noema_core::ModalityId::video(),
+                    embedding: zf.clone(),
+                    raw_features: None,
+                    text: None,
+                    salience: 0.88,
+                    source_summary: Some("mujoco_video_clip".to_string()),
+                };
+                let _ = engine.step(SensoryInput::MultiFrame(vec![vid_frame]));
+                cosine_similarity(&zf, &zr)
+            }
+            _ => 1.0,
+        }
+    } else {
+        1.0
+    };
+
     // Optional JSON export for M50 encoder scale-up
     let mut exported_pairs = 0_usize;
     if let Some(out_path) = export_pairs_path {
@@ -1096,8 +1196,14 @@ pub fn run_physics_playground_demo(
         counterfactual_support_necessary,
         mean_matched_cos,
         mean_mismatched_cos,
+        tactile_frames_emitted,
+        tactile_contact_separation,
+        video_order_separation,
         exported_pairs,
-        all_finite: mean_matched_cos.is_finite() && mean_mismatched_cos.is_finite(),
+        all_finite: mean_matched_cos.is_finite()
+            && mean_mismatched_cos.is_finite()
+            && tactile_contact_separation.is_finite()
+            && video_order_separation.is_finite(),
     })
 }
 

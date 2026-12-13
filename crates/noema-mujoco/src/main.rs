@@ -331,8 +331,14 @@ fn run_playground_cmd(args: &[String]) -> Result<(), MujocoError> {
         rep.counterfactual_support_necessary
     );
     println!(
-        "  cross_modal: matched_cos={:.4} mismatched_cos={:.4} exported_pairs={} all_finite={}",
-        rep.mean_matched_cos, rep.mean_mismatched_cos, rep.exported_pairs, rep.all_finite
+        "  cross_modal: matched_cos={:.4} mismatched_cos={:.4} tactile_frames={} tac_sep={:.4} vid_order_sep={:.4} exported_pairs={} all_finite={}",
+        rep.mean_matched_cos,
+        rep.mean_mismatched_cos,
+        rep.tactile_frames_emitted,
+        rep.tactile_contact_separation,
+        rep.video_order_separation,
+        rep.exported_pairs,
+        rep.all_finite
     );
     for line in &rep.qa_trace {
         println!("    {line}");

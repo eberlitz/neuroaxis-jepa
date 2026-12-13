@@ -118,6 +118,46 @@ impl fmt::Display for LanguageTag {
     }
 }
 
+/// Pure-domain tactile / force-torque contact snapshot (`M51`).
+/// Supports both dense taxel pressure grids (e.g. `12x32` robot finger sensors) and
+/// 6-axis wrist force-torque + slip/compliance cues from MuJoCo or physical robots.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TactileSnapshot {
+    /// Flattened row-major taxel pressure readings (`grid_rows * grid_cols`).
+    #[serde(default)]
+    pub taxels: Vec<f32>,
+    #[serde(default)]
+    pub grid_rows: usize,
+    #[serde(default)]
+    pub grid_cols: usize,
+    /// 6-axis force-torque vector `[fx, fy, fz, tx, ty, tz]`.
+    #[serde(default)]
+    pub force_torque: [f32; 6],
+    /// Estimated tangential slip magnitude (`>= 0.0`).
+    #[serde(default)]
+    pub slip_estimate: f32,
+    /// Estimated surface compliance / softness (`0.0 = rigid`, `1.0 = soft`).
+    #[serde(default)]
+    pub compliance_estimate: f32,
+    /// Whether physical contact is currently active.
+    #[serde(default)]
+    pub contact_active: bool,
+}
+
+impl Default for TactileSnapshot {
+    fn default() -> Self {
+        Self {
+            taxels: Vec::new(),
+            grid_rows: 0,
+            grid_cols: 0,
+            force_torque: [0.0; 6],
+            slip_estimate: 0.0,
+            compliance_estimate: 0.0,
+            contact_active: false,
+        }
+    }
+}
+
 /// Extensible modality tag identifying a sensory/motor channel (`"text"`, `"vision"`,
 /// `"audio"`, `"video"`, `"motor"`, `"sensor"`, etc.).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -170,6 +210,11 @@ impl ModalityId {
     /// On-demand auditory focus ("auditory fovea") beamformed/fine-hop modality (`M31`).
     pub fn audio_focus() -> Self {
         Self("audio_focus".to_string())
+    }
+
+    /// Force-torque / taxel tactile contact modality (`M51`).
+    pub fn tactile() -> Self {
+        Self("tactile".to_string())
     }
 
     /// Returns the modality tag string slice.

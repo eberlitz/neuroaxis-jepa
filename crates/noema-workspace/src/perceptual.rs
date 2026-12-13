@@ -2236,6 +2236,229 @@ pub fn fuse_pose_and_motion(
     l2_normalize(&blended)
 }
 
+/// Dimensionality of the pure-Rust tactile & force-torque raw descriptor (`M51`).
+pub const TACTILE_RAW_DIM: usize = 64;
+
+/// Pure-Rust tactile & force-torque perceptual pipeline (`M51`).
+///
+/// Converts arbitrary `TactileSnapshot` readings (dense `12x32` taxel arrays or MuJoCo contact
+/// forces + slip/compliance) into a finite, scale-invariant `64d` descriptor projected into the
+/// shared `512d` hub under `ModalityId::tactile()`.
+#[derive(Debug, Clone, Default)]
+pub struct TactilePipeline;
+
+impl TactilePipeline {
+    /// Extracts a deterministic `64d` physical tactile descriptor from `snap` and optional `prev`.
+    pub fn extract_raw_features(
+        snap: &noema_core::TactileSnapshot,
+        prev: Option<&noema_core::TactileSnapshot>,
+    ) -> Vec<f32> {
+        let mut out = vec![0.0_f32; TACTILE_RAW_DIM];
+        let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
+
+        // 0..6: 6-axis force-torque (soft-bounded via tanh)
+        for (i, &ft) in snap.force_torque.iter().enumerate() {
+            out[i] = (clean(ft) * 0.25).tanh();
+        }
+        let ft_norm = snap
+            .force_torque
+            .iter()
+            .take(3)
+            .map(|&v| {
+                let c = clean(v);
+                c * c
+            })
+            .sum::<f32>()
+            .sqrt();
+
+        // Spatial 4x4 taxel pressure map & global pressure stats
+        let rows = snap.grid_rows.max(1);
+        let cols = snap.grid_cols.max(1);
+        let expected = rows.saturating_mul(cols);
+        let mut cur_grid = [0.0_f32; 16];
+        let mut grid_cnt = [0_usize; 16];
+        let mut sum_p = 0.0_f32;
+        let mut peak_p = 0.0_f32;
+        let mut active_cnt = 0_usize;
+        let mut cx_num = 0.0_f32;
+        let mut cy_num = 0.0_f32;
+
+        if !snap.taxels.is_empty() && expected > 0 {
+            let n = snap.taxels.len().min(expected);
+            for (idx, &raw_v) in snap.taxels.iter().take(n).enumerate() {
+                let v = clean(raw_v).max(0.0);
+                let r = idx / cols;
+                let c = idx % cols;
+                let br = ((r * 4) / rows).min(3);
+                let bc = ((c * 4) / cols).min(3);
+                let b = br * 4 + bc;
+                cur_grid[b] += v;
+                grid_cnt[b] += 1;
+                sum_p += v;
+                if v > peak_p {
+                    peak_p = v;
+                }
+                if v > 1e-3 {
+                    active_cnt += 1;
+                    let ny = (r as f32 + 0.5) / (rows as f32);
+                    let nx = (c as f32 + 0.5) / (cols as f32);
+                    cx_num += nx * v;
+                    cy_num += ny * v;
+                }
+            }
+            for b in 0..16 {
+                if grid_cnt[b] > 0 {
+                    cur_grid[b] /= grid_cnt[b] as f32;
+                }
+            }
+        }
+
+        let total_force = sum_p + ft_norm;
+        let mean_p = if !snap.taxels.is_empty() {
+            sum_p / (snap.taxels.len() as f32)
+        } else {
+            ft_norm
+        };
+        let contact_area = if !snap.taxels.is_empty() {
+            (active_cnt as f32) / (snap.taxels.len() as f32)
+        } else if snap.contact_active || ft_norm > 1e-3 {
+            1.0
+        } else {
+            0.0
+        };
+        let (cx, cy) = if sum_p > 1e-5 {
+            (cx_num / sum_p, cy_num / sum_p)
+        } else {
+            (0.5, 0.5)
+        };
+        let mut spread_x = 0.0_f32;
+        let mut spread_y = 0.0_f32;
+        let mut g_sum = 0.0_f32;
+        for br in 0..4 {
+            for bc in 0..4 {
+                let v = cur_grid[br * 4 + bc];
+                let nx = (bc as f32 + 0.5) * 0.25;
+                let ny = (br as f32 + 0.5) * 0.25;
+                spread_x += v * (nx - cx).abs();
+                spread_y += v * (ny - cy).abs();
+                g_sum += v;
+            }
+        }
+        if g_sum > 1e-5 {
+            spread_x /= g_sum;
+            spread_y /= g_sum;
+        }
+
+        let mut prev_grid = [0.0_f32; 16];
+        let mut prev_total_force = 0.0_f32;
+        let mut prev_peak = 0.0_f32;
+        if let Some(p) = prev {
+            let pr = p.grid_rows.max(1);
+            let pc = p.grid_cols.max(1);
+            let p_exp = pr.saturating_mul(pc);
+            let mut p_cnt = [0_usize; 16];
+            let p_ft = p
+                .force_torque
+                .iter()
+                .take(3)
+                .map(|&v| {
+                    let c = clean(v);
+                    c * c
+                })
+                .sum::<f32>()
+                .sqrt();
+            let mut p_sum = 0.0_f32;
+            for (idx, &raw_v) in p.taxels.iter().take(p_exp).enumerate() {
+                let v = clean(raw_v).max(0.0);
+                let r = idx / pc;
+                let c = idx % pc;
+                let b = ((r * 4) / pr).min(3) * 4 + ((c * 4) / pc).min(3);
+                prev_grid[b] += v;
+                p_cnt[b] += 1;
+                p_sum += v;
+                if v > prev_peak {
+                    prev_peak = v;
+                }
+            }
+            for b in 0..16 {
+                if p_cnt[b] > 0 {
+                    prev_grid[b] /= p_cnt[b] as f32;
+                }
+            }
+            prev_total_force = p_sum + p_ft;
+        }
+
+        // 6..16: Global tactile/physical stats
+        out[6] = (total_force * 0.10).tanh();
+        out[7] = (peak_p * 0.25).tanh();
+        out[8] = contact_area.clamp(0.0, 1.0);
+        out[9] = (cx - 0.5) * 2.0;
+        out[10] = (cy - 0.5) * 2.0;
+        out[11] = (spread_x * 4.0).clamp(0.0, 1.0);
+        out[12] = (spread_y * 4.0).clamp(0.0, 1.0);
+        out[13] = (clean(snap.slip_estimate).max(0.0) * 2.0).tanh();
+        out[14] = clean(snap.compliance_estimate).clamp(0.0, 1.0);
+        out[15] = if snap.contact_active || total_force > 1e-3 {
+            1.0
+        } else {
+            -1.0
+        };
+
+        // 16..32: 4x4 pooled spatial taxel pressure bins
+        for b in 0..16 {
+            out[16 + b] = (cur_grid[b] * 0.25).tanh();
+        }
+        // 32..48: 4x4 pooled temporal taxel delta bins
+        for b in 0..16 {
+            out[32 + b] = ((cur_grid[b] - prev_grid[b]) * 0.5).tanh();
+        }
+        // 48..64: spatial edge/roughness gradients + global force transients
+        for br in 0..4 {
+            for bc in 0..4 {
+                let b = br * 4 + bc;
+                let gx = cur_grid[br * 4 + (bc + 1).min(3)] - cur_grid[b];
+                let gy = cur_grid[(br + 1).min(3) * 4 + bc] - cur_grid[b];
+                out[48 + b] = ((gx * gx + gy * gy).sqrt() * 0.5).tanh();
+            }
+        }
+        out[62] = ((total_force - prev_total_force) * 0.25).tanh();
+        out[63] = ((peak_p - prev_peak + mean_p * 0.1) * 0.25).tanh();
+
+        if l2_norm(&out) > 1e-6 {
+            l2_normalize(&out)
+        } else {
+            out
+        }
+    }
+
+    /// Projects a [`noema_core::TactileSnapshot`] into a `dim`-dimensional `ModalityId::tactile()`
+    /// [`SensoryFrame`] carrying its raw `64d` descriptor for online/sleep adapter refinement.
+    pub fn encode_snapshot(
+        &self,
+        snap: &noema_core::TactileSnapshot,
+        prev: Option<&noema_core::TactileSnapshot>,
+        _timestamp_ms: u64,
+        dim: usize,
+    ) -> SensoryFrame {
+        let raw_64 = Self::extract_raw_features(snap, prev);
+        let emb = project_perceptual_base(&ModalityId::tactile(), &raw_64, dim)
+            .unwrap_or_else(|_| vec![0.0; dim]);
+        let salience = if snap.contact_active { 0.92 } else { 0.70 };
+        SensoryFrame {
+            modality: ModalityId::tactile(),
+            embedding: emb,
+            raw_features: Some(raw_64),
+            text: None,
+            salience,
+            source_summary: Some(if snap.contact_active {
+                "tactile_contact".to_string()
+            } else {
+                "tactile_free".to_string()
+            }),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2703,5 +2926,56 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn tactile_pipeline_separates_contact_slip_and_compliance() {
+        let pipe = TactilePipeline;
+        let free = noema_core::TactileSnapshot::default();
+        let mut rigid_press = noema_core::TactileSnapshot {
+            taxels: vec![0.0; 12 * 32],
+            grid_rows: 12,
+            grid_cols: 32,
+            force_torque: [0.0, 0.0, 8.5, 0.0, 0.0, 0.0],
+            slip_estimate: 0.0,
+            compliance_estimate: 0.05,
+            contact_active: true,
+        };
+        for r in 2..6 {
+            for c in 4..12 {
+                rigid_press.taxels[r * 32 + c] = 5.0;
+            }
+        }
+        let mut soft_slip = rigid_press.clone();
+        soft_slip.force_torque = [2.5, -1.5, 2.0, 0.3, -0.2, 0.1];
+        soft_slip.slip_estimate = 0.85;
+        soft_slip.compliance_estimate = 0.90;
+        soft_slip.taxels.fill(0.0);
+        for r in 6..11 {
+            for c in 18..28 {
+                soft_slip.taxels[r * 32 + c] = 1.5;
+            }
+        }
+
+        let f_free = pipe.encode_snapshot(&free, None, 1, 64);
+        let f_rigid = pipe.encode_snapshot(&rigid_press, Some(&free), 2, 64);
+        let f_soft = pipe.encode_snapshot(&soft_slip, Some(&rigid_press), 3, 64);
+        assert_eq!(f_rigid.modality, ModalityId::tactile());
+        assert_eq!(
+            f_rigid.raw_features.as_ref().map(Vec::len),
+            Some(TACTILE_RAW_DIM)
+        );
+        assert!(f_rigid.embedding.iter().all(|v| v.is_finite()));
+
+        let cos_free_rigid = cosine_similarity(&f_free.embedding, &f_rigid.embedding);
+        let cos_rigid_soft = cosine_similarity(&f_rigid.embedding, &f_soft.embedding);
+        assert!(
+            cos_free_rigid < 0.70,
+            "expected free vs rigid contact separation, got {cos_free_rigid:.4}"
+        );
+        assert!(
+            cos_rigid_soft < 0.80,
+            "expected rigid vs soft-slip contact separation, got {cos_rigid_soft:.4}"
+        );
     }
 }

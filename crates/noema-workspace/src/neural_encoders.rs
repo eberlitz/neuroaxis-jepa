@@ -10,7 +10,8 @@ use std::time::Instant;
 
 use burn::grad_clipping::GradientClippingConfig;
 use burn::nn::{
-    GroupNorm, GroupNormConfig, Linear, LinearConfig, PaddingConfig2d,
+    GroupNorm, GroupNormConfig, Initializer, LayerNorm, LayerNormConfig, Linear, LinearConfig,
+    PaddingConfig2d,
     conv::{Conv2d, Conv2dConfig},
     loss::CrossEntropyLossConfig,
 };
@@ -691,7 +692,172 @@ impl NeuralAudioEncoder {
     }
 }
 
-/// Shared, pre-validated neural vision and audio encoder holder for live pipelines.
+/// Number of consecutive frames aggregated by [`TemporalVisionEncoder`] (`V-JEPA` clip window).
+pub const VIDEO_CLIP_FRAMES: usize = 4;
+
+/// Action conditioning dimension expected by [`TemporalVisionEncoder::forward_clip`].
+pub const TEMPORAL_VISION_ACTION_DIM: usize = 8;
+
+/// Lightweight order-sensitive temporal clip encoder & action-conditioned V-JEPA future-frame
+/// predictor (`M51`), operating over `T = 4` `NeuralVisionEncoder` frame embeddings `[B, 4, D]`.
+///
+/// Explicitly computes antisymmetric temporal motion features (`mean_step_diff`, `late_minus_early`,
+/// `signed_accel`) so forward vs. reversed clips separate cleanly while remaining anchored to the
+/// static `VisionEncoder512` hypersphere via a residual mean-frame skip.
+#[derive(Module, Debug)]
+pub struct TemporalVisionEncoder {
+    motion_in: Linear,
+    motion_norm: LayerNorm,
+    motion_out: Linear,
+    action_proj: Linear,
+    future_fc1: Linear,
+    future_norm: LayerNorm,
+    future_fc2: Linear,
+    dim: usize,
+}
+
+impl TemporalVisionEncoder {
+    pub fn new(dim: usize, device: &Device) -> Self {
+        let d = dim.max(8);
+        let hidden = 256usize;
+        Self {
+            motion_in: LinearConfig::new(d * 3, hidden).init(device),
+            motion_norm: LayerNormConfig::new(hidden).init(device),
+            motion_out: LinearConfig::new(hidden, d)
+                .with_initializer(Initializer::Normal {
+                    mean: 0.0,
+                    std: 0.02,
+                })
+                .init(device),
+            action_proj: LinearConfig::new(TEMPORAL_VISION_ACTION_DIM, hidden)
+                .with_bias(false)
+                .init(device),
+            future_fc1: LinearConfig::new(d + hidden, hidden).init(device),
+            future_norm: LayerNormConfig::new(hidden).init(device),
+            future_fc2: LinearConfig::new(hidden, d)
+                .with_initializer(Initializer::Normal {
+                    mean: 0.0,
+                    std: 0.02,
+                })
+                .init(device),
+            dim: d,
+        }
+    }
+
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// Forward pass over `[B, 4, D]` frame embeddings and optional `[B, 8]` continuous action.
+    ///
+    /// Returns `(clip_z_unit, clip_raw, pred_next_z_unit)`.
+    pub fn forward_clip(
+        &self,
+        frames_btd: Tensor<3>,
+        action_opt: Option<Tensor<2>>,
+    ) -> (Tensor<2>, Tensor<2>, Tensor<2>) {
+        let [b, t, d] = frames_btd.dims();
+        let last_idx = t.saturating_sub(1);
+        let z0 = frames_btd.clone().slice([0..b, 0..1, 0..d]).reshape([b, d]);
+        let z1 = frames_btd
+            .clone()
+            .slice([0..b, 1.min(last_idx)..(1.min(last_idx) + 1), 0..d])
+            .reshape([b, d]);
+        let z2 = frames_btd
+            .clone()
+            .slice([0..b, 2.min(last_idx)..(2.min(last_idx) + 1), 0..d])
+            .reshape([b, d]);
+        let z3 = frames_btd
+            .clone()
+            .slice([0..b, last_idx..(last_idx + 1), 0..d])
+            .reshape([b, d]);
+
+        let static_mean = frames_btd.mean_dim(1).reshape([b, d]);
+        let diff01 = z1.clone() - z0.clone();
+        let diff12 = z2.clone() - z1;
+        let diff23 = z3.clone() - z2;
+        let mean_step_diff = (diff01.clone() + diff12 + diff23.clone()) * (1.0 / 3.0);
+        let late_minus_early = z3.clone() - z0;
+        let signed_accel = diff23 - diff01;
+
+        let motion_cat = Tensor::cat(vec![mean_step_diff, late_minus_early, signed_accel], 1);
+        let m_h = activation::gelu(self.motion_norm.forward(self.motion_in.forward(motion_cat)));
+        let motion_delta = self.motion_out.forward(m_h.clone());
+        let clip_raw = static_mean + motion_delta * 0.35;
+        let clip_z = l2_normalize_rows(clip_raw.clone(), d);
+
+        let act_h = match action_opt {
+            Some(act) => m_h + self.action_proj.forward(act),
+            None => m_h,
+        };
+        let fut_in = Tensor::cat(vec![clip_z.clone(), act_h], 1);
+        let fut_h = activation::gelu(self.future_norm.forward(self.future_fc1.forward(fut_in)));
+        let fut_delta = self.future_fc2.forward(fut_h);
+        let pred_next_z = l2_normalize_rows(z3 + fut_delta * 0.45, d);
+
+        (clip_z, clip_raw, pred_next_z)
+    }
+
+    /// Encodes a single `T`-frame sequence of `D`-dim frame embeddings (padded/truncated to `4`)
+    /// into a `D`-dim `ModalityId::video()` clip embedding.
+    pub fn encode_frame_sequence(
+        &self,
+        frame_embs: &[Vec<f32>],
+        device: &Device,
+    ) -> Result<Vec<f32>, WorkspaceError> {
+        if frame_embs.is_empty() {
+            return Err(WorkspaceError::InvalidConfig(
+                "encode_frame_sequence requires at least 1 frame embedding".to_string(),
+            ));
+        }
+        let d = self.dim;
+        let mut flat = Vec::with_capacity(VIDEO_CLIP_FRAMES * d);
+        for slot in 0..VIDEO_CLIP_FRAMES {
+            let src = if slot < frame_embs.len() {
+                &frame_embs[slot]
+            } else {
+                &frame_embs[frame_embs.len() - 1]
+            };
+            if src.len() != d {
+                return Err(WorkspaceError::InvalidConfig(format!(
+                    "expected {d}-dim frame embedding, got {}",
+                    src.len()
+                )));
+            }
+            flat.extend_from_slice(src);
+        }
+        let infer_dev = device.clone().without_autodiff();
+        let valid = self.clone().valid().to_device(&infer_dev);
+        let t = Tensor::<3>::from_data(TensorData::new(flat, [1, VIDEO_CLIP_FRAMES, d]), &infer_dev);
+        let (clip_z, _, _) = valid.forward_clip(t, None);
+        clip_z
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))
+    }
+
+    pub fn save_checkpoint(&self, path: &Path) -> Result<(), WorkspaceError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| WorkspaceError::Store(format!("failed creating dir: {e}")))?;
+            }
+        }
+        self.clone()
+            .into_record()
+            .save(path)
+            .map_err(|e| WorkspaceError::Store(e.to_string()))
+    }
+
+    pub fn load_checkpoint(self, path: &Path) -> Result<Self, WorkspaceError> {
+        let record = ModuleRecord::load(path).map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        self.try_load_record(record)
+            .map_err(|e| WorkspaceError::Store(e.to_string()))
+    }
+}
+
+/// Shared, pre-validated neural vision, audio, and optional temporal-video encoder holder for live pipelines.
 ///
 /// Validates and moves loaded encoders onto `device.without_autodiff()` once at construction
 /// so live image, video, and audio encoding executes without repeated `.valid()` copies.
@@ -699,6 +865,7 @@ impl NeuralAudioEncoder {
 pub struct NeuralPerceptualEncoders {
     vision: Option<Arc<NeuralVisionEncoder>>,
     audio: Option<Arc<NeuralAudioEncoder>>,
+    temporal_vision: Option<Arc<TemporalVisionEncoder>>,
     device: Device,
     dim: usize,
 }
@@ -709,6 +876,7 @@ impl NeuralPerceptualEncoders {
         Self {
             vision: None,
             audio: None,
+            temporal_vision: None,
             device: device.without_autodiff(),
             dim,
         }
@@ -731,12 +899,14 @@ impl NeuralPerceptualEncoders {
         Self {
             vision,
             audio,
+            temporal_vision: None,
             device: infer_device,
             dim,
         }
     }
 
-    /// Loads `vision_encoder_{dim}d.bpk` and `audio_encoder_{dim}d.bpk` if present in `ckpt_dir`.
+    /// Loads `vision_encoder_{dim}d.bpk`, `audio_encoder_{dim}d.bpk`, and optional
+    /// `temporal_vision_{dim}d.bpk` if present in `ckpt_dir`.
     /// Missing files silently resolve to `None`; corrupt checkpoints log a warning and fall back.
     pub fn load_from_checkpoint_dir(ckpt_dir: &Path, dim: usize, device: &Device) -> Self {
         let infer_device = device.clone().without_autodiff();
@@ -775,9 +945,26 @@ impl NeuralPerceptualEncoders {
             None
         };
 
+        let temp_path = ckpt_dir.join(format!("temporal_vision_{dim}d.bpk"));
+        let temporal_vision = if temp_path.is_file() {
+            match TemporalVisionEncoder::new(dim, &infer_device).load_checkpoint(&temp_path) {
+                Ok(enc) => Some(Arc::new(enc.valid().to_device(&infer_device))),
+                Err(err) => {
+                    eprintln!(
+                        "[neural_encoders] warning: failed loading '{}': {err}; falling back to single-frame video mean",
+                        temp_path.display()
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Self {
             vision,
             audio,
+            temporal_vision,
             device: infer_device,
             dim,
         }
@@ -789,6 +976,22 @@ impl NeuralPerceptualEncoders {
 
     pub fn has_audio(&self) -> bool {
         self.audio.is_some()
+    }
+
+    pub fn has_temporal_vision(&self) -> bool {
+        self.temporal_vision.is_some()
+    }
+
+    /// Encodes a sequence of `T` frame embeddings via [`TemporalVisionEncoder`] when loaded.
+    pub fn encode_video_clip(
+        &self,
+        frame_embs: &[Vec<f32>],
+    ) -> Result<Option<Vec<f32>>, WorkspaceError> {
+        let Some(ref temp) = self.temporal_vision else {
+            return Ok(None);
+        };
+        let z = temp.encode_frame_sequence(frame_embs, &self.device)?;
+        Ok(Some(z))
     }
 
     pub fn dim(&self) -> usize {
@@ -4153,5 +4356,119 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(max_diff < 1e-4, "vision roundtrip mismatch: {max_diff}");
+    }
+
+    #[test]
+    fn temporal_vision_encoder_order_sensitive_and_roundtrips_bpk() {
+        let device = Device::flex();
+        device.seed(51);
+        let dim = 64usize;
+        let enc = TemporalVisionEncoder::new(dim, &device);
+
+        let f0 = deterministic_unit_vec(noema_core::stable_hash(b"frame_t0"), dim);
+        let f1 = deterministic_unit_vec(noema_core::stable_hash(b"frame_t1"), dim);
+        let f2 = deterministic_unit_vec(noema_core::stable_hash(b"frame_t2"), dim);
+        let f3 = deterministic_unit_vec(noema_core::stable_hash(b"frame_t3"), dim);
+        let fwd = vec![f0.clone(), f1.clone(), f2.clone(), f3.clone()];
+        let rev = vec![f3, f2, f1, f0];
+
+        let z_fwd = enc.encode_frame_sequence(&fwd, &device).expect("fwd");
+        let z_rev = enc.encode_frame_sequence(&rev, &device).expect("rev");
+        assert_eq!(z_fwd.len(), dim);
+        assert!(z_fwd.iter().all(|v| v.is_finite()));
+        let cos_order = cosine_similarity(&z_fwd, &z_rev);
+        assert!(
+            cos_order < 0.999,
+            "forward vs reversed clips must produce distinct embeddings, got cos={cos_order:.6}"
+        );
+
+        let ckpt = std::env::temp_dir().join(format!(
+            "noema_temporal_vis_test_{}.bpk",
+            std::process::id()
+        ));
+        enc.save_checkpoint(&ckpt).expect("save temporal vision");
+        let reloaded = TemporalVisionEncoder::new(dim, &device)
+            .load_checkpoint(&ckpt)
+            .expect("load temporal vision");
+        let z_fwd2 = reloaded
+            .encode_frame_sequence(&fwd, &device)
+            .expect("reloaded fwd");
+        let _ = fs::remove_file(&ckpt);
+        let max_diff = z_fwd
+            .iter()
+            .zip(z_fwd2.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_diff < 1e-4, "temporal vision roundtrip mismatch: {max_diff}");
+    }
+
+    #[test]
+    fn v_jepa_future_prediction_decreases_loss() {
+        let device = Device::flex().autodiff();
+        device.seed(52);
+        let dim = 32usize;
+        let mut enc = TemporalVisionEncoder::new(dim, &device);
+        let mut optim = AdamWConfig::new().init();
+
+        let b = 8usize;
+        let mut clip_data = Vec::with_capacity(b * VIDEO_CLIP_FRAMES * dim);
+        let mut act_data = Vec::with_capacity(b * TEMPORAL_VISION_ACTION_DIM);
+        let mut target_data = Vec::with_capacity(b * dim);
+        for i in 0..b {
+            let base =
+                deterministic_unit_vec(noema_core::stable_hash(format!("seq_{i}").as_bytes()), dim);
+            let dir =
+                deterministic_unit_vec(noema_core::stable_hash(format!("dir_{i}").as_bytes()), dim);
+            for t in 0..VIDEO_CLIP_FRAMES {
+                let alpha = (t as f32) * 0.20;
+                let frame: Vec<f32> = base
+                    .iter()
+                    .zip(dir.iter())
+                    .map(|(&u, &v)| u + alpha * v)
+                    .collect();
+                clip_data.extend_from_slice(&l2_normalize(&frame));
+            }
+            let next_frame: Vec<f32> = base
+                .iter()
+                .zip(dir.iter())
+                .map(|(&u, &v)| u + 0.80 * v)
+                .collect();
+            target_data.extend_from_slice(&l2_normalize(&next_frame));
+            for a in 0..TEMPORAL_VISION_ACTION_DIM {
+                act_data.push(if a == i % TEMPORAL_VISION_ACTION_DIM {
+                    1.0
+                } else {
+                    0.0
+                });
+            }
+        }
+
+        let x_clips =
+            Tensor::<3>::from_data(TensorData::new(clip_data, [b, VIDEO_CLIP_FRAMES, dim]), &device);
+        let x_acts = Tensor::<2>::from_data(
+            TensorData::new(act_data, [b, TEMPORAL_VISION_ACTION_DIM]),
+            &device,
+        );
+        let y_next = Tensor::<2>::from_data(TensorData::new(target_data, [b, dim]), &device);
+
+        let mut first_loss = 0.0_f32;
+        let mut last_loss = 0.0_f32;
+        for step in 0..35 {
+            let (_, _, pred_next) = enc.forward_clip(x_clips.clone(), Some(x_acts.clone()));
+            let cos = (pred_next * y_next.clone()).sum_dim(1).mean();
+            let loss = (cos * -1.0) + 1.0;
+            let lv = loss.clone().into_scalar::<f32>();
+            if step == 0 {
+                first_loss = lv;
+            }
+            last_loss = lv;
+            let grads = GradientsParams::from_grads(loss.backward(), &enc);
+            enc = optim.step(3e-3, enc, grads);
+        }
+        assert!(last_loss.is_finite());
+        assert!(
+            last_loss < first_loss * 0.5,
+            "expected V-JEPA future prediction loss drop: {first_loss:.4} -> {last_loss:.4}"
+        );
     }
 }
