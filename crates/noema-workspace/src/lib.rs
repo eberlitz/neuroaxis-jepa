@@ -189,10 +189,12 @@ pub use language_learner::{
 };
 pub use mcp::NoemaMcpProxy;
 pub use reasoning::{
-    AbstractReasoner, ActionRole, AgentCommandRequest, AgentCommandResult, AnalogyResult,
-    CognitiveGoal, CommandPolicy, ConceptAbstraction, EpisodicWorldState, GoalStatus,
-    HypothesisVerdict, ReasoningChain, ReasoningStep, S2GoalStack, SandboxedCommandExecutor,
-    classify_episode_action_role, resolve_episodic_entity_location, trace_episodic_world_state,
+    AbstractReasoner, ActionRole, ActiveInferenceToolSelector, AgentCommandRequest,
+    AgentCommandResult, AnalogyResult, AutonomousGapResolution, CognitiveGoal, CommandPolicy,
+    ConceptAbstraction, CounterfactualResult, EpisodicWorldState, GoalKind, GoalStatus,
+    HypothesisVerdict, ReasoningChain, ReasoningStep, RelationalSchemaKind, RelationalSchemaRule,
+    S2GoalStack, SandboxedCommandExecutor, SchemaPrediction, classify_episode_action_role,
+    resolve_episodic_entity_location, trace_episodic_world_state,
 };
 pub use retention_gate::{
     MemoryAnchorSnapshot, RetentionDomain, SleepRetentionConfig, SleepRetentionGate,

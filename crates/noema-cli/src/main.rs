@@ -107,6 +107,7 @@ fn main() -> ExitCode {
         "unify-demo" => run_unify_demo(&args[2..]),
         "text3p-demo" => run_text3p_demo(),
         "grammar-sleep-demo" => run_grammar_sleep_demo(),
+        "autonomy-demo" => run_autonomy_demo(),
         "stream-demo" => run_stream_demo(&args[2..]),
         "speech-demo" => run_speech_demo(&args[2..]),
         "discourse-demo" => run_discourse_demo(&args[2..]),
@@ -181,6 +182,7 @@ fn print_usage() {
     println!("  noema unify-demo [--concepts M]                Run M40 7-act live cognitive unification verification demo");
     println!("  noema text3p-demo                              Run M41 5-act 3-plane text architecture verification demo");
     println!("  noema grammar-sleep-demo                       Run M42 6-act System-2 grammar & deep-sleep distillation demo (zero hardcoded German)");
+    println!("  noema autonomy-demo                            Run M43 5-act autonomous curiosity, variable schema induction, counterfactuals & tool action demo");
     println!("  noema specialize-lexicon [--session DIR] [--wordnet DIR] [--iterations N] [--dry-run] Hydrate WordNet !/&/$ edges & run Attract-Repel VSP");
     println!("  noema stream-demo [--hz F]                     Run endless background loop w/ decoupled Language, Motor & EEG outputs");
     println!("  noema speech-demo [--concepts M]               Run Broca speech decoder, AskQuestion, Q&A & cached 30k lexicon showcase");
@@ -1252,6 +1254,18 @@ fn print_telemetry(t: &EpochTelemetry) {
             } => {
                 println!(
                     "           action=ReviseBelief({concept} '{surface}': {old_category:?} -> {new_category:?}, reason={reason})"
+                );
+            }
+            CognitiveAction::InvokeTool {
+                program,
+                args,
+                allowed,
+                output,
+                expected_free_energy,
+            } => {
+                println!(
+                    "           action=InvokeTool('{program}' {args:?}, allowed={allowed}, efe={expected_free_energy:.3}, out=\"{}\")",
+                    output.trim()
                 );
             }
         }
@@ -13780,5 +13794,294 @@ fn run_grammar_sleep_demo() -> Result<(), String> {
     }
 
     println!("\nStatus: OK (Milestone 42 System-2 Grammar & Deep-Sleep Distillation — all 6 acts passed)");
+    Ok(())
+}
+
+fn run_autonomy_demo() -> Result<(), String> {
+    use noema_core::{
+        EpisodeActionRole, EpisodeRoles, PartOfSpeech, SemanticCategory, SemanticRelationKind,
+        deterministic_unit_vec,
+    };
+    use noema_memory::RelationSource;
+    use noema_workspace::{
+        AbstractReasoner, AgentCommandRequest, GoalKind, HypothesisVerdict,
+        RelationalSchemaKind, S2GoalStack, resolve_episodic_entity_location,
+    };
+
+    println!("=== Milestone 43: Autonomous Curiosity, Variable Schemas, Counterfactuals & Tool Action 5-Act Demo ===");
+    let dim = 64;
+    let en = LanguageTag::en();
+    let device = Device::flex();
+
+    // Act 1: S2GoalStack live goal decomposition (>= 3 subgoals) + autonomous AskQuestion gap-filling.
+    println!("\n--- Act 1: S2GoalStack Goal Decomposition (>= 3 Subgoals) & Autonomous Local Gap-Filling ---");
+    let mut mem = seed_english_lexicon(dim);
+    let chloro = mem
+        .insert_concept(
+            SemanticCategory::Unknown,
+            PartOfSpeech::Unknown,
+            None,
+            deterministic_unit_vec(4301, dim),
+            None,
+            1,
+        )
+        .map_err(|e| format!("insert chlorophyll failed: {e}"))?;
+    mem.bind_lexeme_hebbian("chlorophyll", en.clone(), chloro, 0.90);
+
+    let ws_cfg = WorkspaceConfig {
+        num_slots: 8,
+        dim,
+        memory_decay: 0.05,
+    };
+    let ws = WorkspaceModel::new(&ws_cfg, &device);
+    let mut engine = CognitiveEngine::new(ws, mem, ws_cfg, device.clone());
+    engine.set_host_fast_path(true);
+
+    let mut stack = S2GoalStack::new();
+    let (root_id, subgoals) = stack.decompose_goal(
+        "investigate chlorophyll and forest and verify system status",
+        engine.memory(),
+        &en,
+    );
+    let has_gap_subgoal = stack.active_goals().iter().any(|g| {
+        matches!(
+            &g.kind,
+            GoalKind::EpistemicGap { surface, .. } if surface == "chlorophyll"
+        )
+    });
+    let local_corpus = [
+        "In botany, chlorophyll is a tree pigment that converts sunlight.",
+        "Every forest depends on water and sunlight.",
+    ];
+    let gap_res = engine.resolve_curiosity_gap_autonomously(
+        &mut stack,
+        chloro,
+        "chlorophyll",
+        &local_corpus,
+    );
+    println!(
+        "  root_id={root_id} | subgoals={} (>= 3) | gap_subgoal_detected={has_gap_subgoal} | gap_resolved={} | learned={:?} | completed_subgoal={:?}",
+        subgoals.len(),
+        gap_res.resolved,
+        gap_res.learned_relation,
+        gap_res.completed_goal_id
+    );
+    if subgoals.len() < 3 || !has_gap_subgoal || !gap_res.resolved || gap_res.completed_goal_id.is_none() {
+        return Err("Act 1 failed: goal decomposition or autonomous epistemic gap resolution failed".to_string());
+    }
+
+    // Act 2: Variable relational schema induction (`?X rel1 ?Y & ?Y rel2 ?Z => ?X head ?Z`) >= 80% held-out precision.
+    println!("\n--- Act 2: Variable Relational Schema Induction & Held-Out Triple Prediction (>= 80%) ---");
+    let mut smem = AssociativeMemory::new(dim);
+    let mk = |m: &mut AssociativeMemory, name: &str, seed: u64| -> Result<ConceptId, String> {
+        let cid = m
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some(name.to_string()),
+                deterministic_unit_vec(seed, dim),
+                None,
+                0,
+            )
+            .map_err(|e| format!("insert {name}: {e}"))?;
+        m.bind_lexeme_hebbian(name, en.clone(), cid, 0.95);
+        Ok(cid)
+    };
+    for i in 0..8u64 {
+        let x = mk(&mut smem, &format!("component_{i}"), 5100 + i * 3)?;
+        let y = mk(&mut smem, &format!("module_{i}"), 5101 + i * 3)?;
+        let z = mk(&mut smem, &format!("facility_{i}"), 5102 + i * 3)?;
+        smem.learn_relation_with_source(x, SemanticRelationKind::PartOf, y, 0.92, 1, RelationSource::HumanDirect);
+        smem.learn_relation_with_source(y, SemanticRelationKind::LocatedIn, z, 0.92, 1, RelationSource::HumanDirect);
+        smem.learn_relation_with_source(x, SemanticRelationKind::LocatedIn, z, 0.92, 1, RelationSource::HumanDirect);
+    }
+    let mut held_out = Vec::new();
+    for i in 0..6u64 {
+        let x = mk(&mut smem, &format!("unseen_comp_{i}"), 6100 + i * 3)?;
+        let y = mk(&mut smem, &format!("unseen_mod_{i}"), 6101 + i * 3)?;
+        let z = mk(&mut smem, &format!("unseen_fac_{i}"), 6102 + i * 3)?;
+        smem.learn_relation_with_source(x, SemanticRelationKind::PartOf, y, 0.92, 1, RelationSource::HumanDirect);
+        smem.learn_relation_with_source(y, SemanticRelationKind::LocatedIn, z, 0.92, 1, RelationSource::HumanDirect);
+        held_out.push((x, z));
+    }
+    let schemas = AbstractReasoner::induce_relational_schemas(&smem, 3, 0.75);
+    let found_rule = schemas.iter().find(|r| {
+        matches!(
+            r.kind,
+            RelationalSchemaKind::Chain2Hop {
+                rel1: SemanticRelationKind::PartOf,
+                rel2: SemanticRelationKind::LocatedIn,
+                head: SemanticRelationKind::LocatedIn
+            }
+        )
+    });
+    let mut hits = 0usize;
+    for (x, gold_z) in &held_out {
+        let preds = AbstractReasoner::predict_from_schemas(
+            &smem,
+            &schemas,
+            *x,
+            Some(SemanticRelationKind::LocatedIn),
+            true,
+        );
+        if preds.first().is_some_and(|p| p.target == *gold_z) {
+            hits += 1;
+        }
+    }
+    let precision = hits as f32 / held_out.len() as f32;
+    println!(
+        "  induced_rules={} | top_rule={:?} | held_out_precision={hits}/{} ({:.1}% >= 80.0%)",
+        schemas.len(),
+        found_rule.map(|r| r.formula.as_str()),
+        held_out.len(),
+        precision * 100.0
+    );
+    if found_rule.is_none() || precision < 0.80 {
+        return Err(format!(
+            "Act 2 failed: variable schema precision {:.1}% < 80%",
+            precision * 100.0
+        ));
+    }
+
+    // Act 3: Causal & Counterfactual Hypothesis Testing (`Supported` / `Refuted` / `Unknown` + `do(mediator=absent)`).
+    println!("\n--- Act 3: Causal Hypothesis Testing & Counterfactual Intervention do(mediator=absent) ---");
+    let mut cmem = seed_english_lexicon(dim);
+    let mkc = |m: &mut AssociativeMemory, w: &str, cat: SemanticCategory, pos: PartOfSpeech, seed: u64| -> Result<ConceptId, String> {
+        let cid = m
+            .insert_concept(cat, pos, Some(w.to_string()), deterministic_unit_vec(seed, dim), None, 0)
+            .map_err(|e| format!("insert {w}: {e}"))?;
+        m.bind_lexeme_hebbian(w, en.clone(), cid, 0.95);
+        Ok(cid)
+    };
+    let drought = mkc(&mut cmem, "drought", SemanticCategory::Abstract, PartOfSpeech::Noun, 7001)?;
+    let dry_soil = mkc(&mut cmem, "dry_soil", SemanticCategory::Property, PartOfSpeech::Adjective, 7002)?;
+    let wet_soil = mkc(&mut cmem, "wet_soil", SemanticCategory::Property, PartOfSpeech::Adjective, 7003)?;
+    let crop_loss = mkc(&mut cmem, "crop_loss", SemanticCategory::Abstract, PartOfSpeech::Noun, 7004)?;
+    let comet = mkc(&mut cmem, "comet", SemanticCategory::PhysicalObject, PartOfSpeech::Noun, 7005)?;
+
+    cmem.learn_relation_with_source(drought, SemanticRelationKind::Causes, dry_soil, 0.94, 1, RelationSource::HumanDirect);
+    cmem.learn_relation_with_source(dry_soil, SemanticRelationKind::Causes, crop_loss, 0.91, 1, RelationSource::HumanDirect);
+    cmem.learn_relation_with_source(dry_soil, SemanticRelationKind::Antonym, wet_soil, 0.96, 1, RelationSource::Dictionary);
+
+    let v_sup = AbstractReasoner::test_hypothesis(&cmem, drought, SemanticRelationKind::Causes, crop_loss, 3, &en);
+    let v_ref = AbstractReasoner::test_hypothesis(&cmem, drought, SemanticRelationKind::Causes, wet_soil, 3, &en);
+    let v_unk = AbstractReasoner::test_hypothesis(&cmem, comet, SemanticRelationKind::Causes, crop_loss, 3, &en);
+    let cf_nec = AbstractReasoner::test_counterfactual_intervention(
+        &cmem,
+        drought,
+        dry_soil,
+        crop_loss,
+        SemanticRelationKind::Causes,
+        3,
+        &en,
+    );
+    // Add an alternate causal path (heatwave) and confirm `dry_soil` is no longer strictly necessary.
+    let heatwave = mkc(&mut cmem, "heatwave", SemanticCategory::Abstract, PartOfSpeech::Noun, 7006)?;
+    cmem.learn_relation_with_source(drought, SemanticRelationKind::Causes, heatwave, 0.90, 1, RelationSource::HumanDirect);
+    cmem.learn_relation_with_source(heatwave, SemanticRelationKind::Causes, crop_loss, 0.88, 1, RelationSource::HumanDirect);
+    let cf_alt = AbstractReasoner::test_counterfactual_intervention(
+        &cmem,
+        drought,
+        dry_soil,
+        crop_loss,
+        SemanticRelationKind::Causes,
+        3,
+        &en,
+    );
+    println!(
+        "  supported={} | refuted={} | unknown={} | do(dry_soil=absent) necessary={} -> with_alt_path necessary={}",
+        matches!(v_sup, HypothesisVerdict::Supported { .. }),
+        matches!(v_ref, HypothesisVerdict::Refuted { .. }),
+        matches!(v_unk, HypothesisVerdict::Unknown),
+        cf_nec.necessary_mediator,
+        cf_alt.necessary_mediator
+    );
+    if !matches!(v_sup, HypothesisVerdict::Supported { .. })
+        || !matches!(v_ref, HypothesisVerdict::Refuted { .. })
+        || !matches!(v_unk, HypothesisVerdict::Unknown)
+        || !cf_nec.necessary_mediator
+        || cf_alt.necessary_mediator
+    {
+        return Err("Act 3 failed: causal hypothesis or counterfactual intervention check failed".to_string());
+    }
+
+    // Act 4: Active Inference Tool/Command Action Primitive (`SandboxedCommandExecutor`).
+    println!("\n--- Act 4: Active Inference Tool Action Primitive (Allowlisted vs Blocked) ---");
+    let (act_safe, res_safe) = engine.decide_and_invoke_tool(
+        &AgentCommandRequest {
+            program: "echo".to_string(),
+            args: vec!["noema_m43_verified".to_string()],
+        },
+        0.90,
+    );
+    let (act_rm, res_rm) = engine.decide_and_invoke_tool(
+        &AgentCommandRequest {
+            program: "rm".to_string(),
+            args: vec!["-rf".to_string(), "/".to_string()],
+        },
+        0.95,
+    );
+    let (act_inj, res_inj) = engine.decide_and_invoke_tool(
+        &AgentCommandRequest {
+            program: "echo".to_string(),
+            args: vec!["ok; id".to_string()],
+        },
+        0.95,
+    );
+    let safe_ok = matches!(act_safe, CognitiveAction::InvokeTool { allowed: true, .. })
+        && res_safe.as_ref().is_some_and(|r| r.allowed && r.stdout.trim() == "noema_m43_verified");
+    let rm_blocked = matches!(act_rm, CognitiveAction::InvokeTool { allowed: false, .. })
+        && res_rm.as_ref().is_some_and(|r| !r.allowed);
+    let inj_blocked = matches!(act_inj, CognitiveAction::InvokeTool { allowed: false, .. })
+        && res_inj.as_ref().is_some_and(|r| !r.allowed);
+    println!("  safe_echo_allowed={safe_ok} | unsafe_rm_blocked={rm_blocked} | shell_injection_blocked={inj_blocked}");
+    if !safe_ok || !rm_blocked || !inj_blocked {
+        return Err("Act 4 failed: Active Inference tool allowlist/block check failed".to_string());
+    }
+
+    // Act 5: Episodic World-State Deictic & Sense-Clash Regression Guard (bAbI live_mem fix).
+    println!("\n--- Act 5: Episodic World-State Deictic ('there') & Sense-Clash ('john'/'toilet') Guard ---");
+    let mut emem = seed_english_lexicon(dim);
+    let john = emem
+        .insert_concept(SemanticCategory::Location, PartOfSpeech::Noun, Some("toilet".into()), deterministic_unit_vec(8101, dim), None, 0)
+        .map_err(|e| format!("insert john: {e}"))?;
+    emem.bind_lexeme_hebbian("john", en.clone(), john, 0.95);
+    emem.set_canonical_label(john, en.clone(), "toilet");
+    let there = emem
+        .insert_concept(SemanticCategory::Location, PartOfSpeech::Noun, Some("there".into()), deterministic_unit_vec(8102, dim), None, 0)
+        .map_err(|e| format!("insert there: {e}"))?;
+    emem.bind_lexeme_hebbian("there", en.clone(), there, 0.95);
+    let hallway = emem
+        .insert_concept(SemanticCategory::Location, PartOfSpeech::Noun, Some("hallway".into()), deterministic_unit_vec(8103, dim), None, 0)
+        .map_err(|e| format!("insert hallway: {e}"))?;
+    emem.bind_lexeme_hebbian("hallway", en.clone(), hallway, 0.95);
+    let football = emem
+        .insert_concept(SemanticCategory::PhysicalObject, PartOfSpeech::Noun, Some("football".into()), deterministic_unit_vec(8104, dim), None, 0)
+        .map_err(|e| format!("insert football: {e}"))?;
+    emem.bind_lexeme_hebbian("football", en.clone(), football, 0.95);
+    let kitchen = emem.resolve_lexeme(&en, "kitchen")[0].0;
+    let v = deterministic_unit_vec(8105, dim);
+
+    emem.store_episodic_trace_with_modalities_and_timestamp(v.clone(), vec![(john, 1.0), (football, 1.0), (there, 0.9)], 0.2, 1, vec![ModalityId::text()], 1);
+    emem.set_latest_episode_roles(EpisodeRoles { agent: Some(john), agent_surface: Some("john".into()), object: Some(football), object_surface: Some("football".into()), location: None, location_surface: None, action_role: EpisodeActionRole::Acquire, temporal_rank: None });
+    emem.store_episodic_trace_with_modalities_and_timestamp(v.clone(), vec![(john, 1.0), (hallway, 1.0)], 0.2, 2, vec![ModalityId::text()], 2);
+    emem.set_latest_episode_roles(EpisodeRoles { agent: Some(john), agent_surface: Some("john".into()), object: None, object_surface: None, location: Some(hallway), location_surface: Some("hallway".into()), action_role: EpisodeActionRole::Move, temporal_rank: None });
+    emem.store_episodic_trace_with_modalities_and_timestamp(v.clone(), vec![(john, 1.0), (football, 1.0)], 0.2, 3, vec![ModalityId::text()], 3);
+    emem.set_latest_episode_roles(EpisodeRoles { agent: Some(john), agent_surface: Some("john".into()), object: Some(football), object_surface: Some("football".into()), location: None, location_surface: None, action_role: EpisodeActionRole::Release, temporal_rank: None });
+    emem.store_episodic_trace_with_modalities_and_timestamp(v, vec![(john, 1.0), (kitchen, 1.0)], 0.2, 4, vec![ModalityId::text()], 4);
+    emem.set_latest_episode_roles(EpisodeRoles { agent: Some(john), agent_surface: Some("john".into()), object: None, object_surface: None, location: Some(kitchen), location_surface: Some("kitchen".into()), action_role: EpisodeActionRole::Move, temporal_rank: None });
+
+    let fb_loc = resolve_episodic_entity_location(&emem, &[football]).map(|(c, _, _, _)| c);
+    let john_loc = resolve_episodic_entity_location(&emem, &[john]).map(|(c, _, _, _)| c);
+    println!(
+        "  football_at_hallway={} | john_at_kitchen={}",
+        fb_loc == Some(hallway),
+        john_loc == Some(kitchen)
+    );
+    if fb_loc != Some(hallway) || john_loc != Some(kitchen) {
+        return Err("Act 5 failed: deictic/sense-clash episodic world-state check failed".to_string());
+    }
+
+    println!("\nStatus: OK (Milestone 43 Autonomous Curiosity, Variable Schemas & Counterfactuals — all 5 acts passed)");
     Ok(())
 }

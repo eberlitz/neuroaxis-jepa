@@ -17,10 +17,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::Command;
 
 use noema_core::{
-    ConceptId, EpisodeActionRole, LanguageTag, PartOfSpeech, SemanticCategory,
-    SemanticRelationKind, cosine_similarity, l2_norm, l2_normalize,
+    CognitiveAction, ConceptId, EpisodeActionRole, LanguageTag, PartOfSpeech, SemanticCategory,
+    SemanticRelationKind, cosine_similarity, l2_norm, l2_normalize, tokenize_words,
 };
-use noema_memory::{AssociativeMemory, EpisodicTrace};
+use noema_memory::{AssociativeMemory, EpisodicTrace, RelationSource};
 use serde::{Deserialize, Serialize};
 
 /// Conceptual action role inferred from an episode's active action concepts (language-agnostic
@@ -105,6 +105,24 @@ fn is_world_entity_category(c: SemanticCategory) -> bool {
     )
 }
 
+fn is_deictic_locative_adverb(label: &str) -> bool {
+    matches!(
+        label.trim().to_ascii_lowercase().as_str(),
+        "there"
+            | "here"
+            | "everywhere"
+            | "somewhere"
+            | "nowhere"
+            | "anywhere"
+            | "lá"
+            | "la"
+            | "aqui"
+            | "ali"
+            | "aí"
+            | "ai"
+    )
+}
+
 /// Resolves a concept inside an episodic trace to its canonical grounded world-entity identity
 /// `(entity_cid, category)`, unifying provisional mid-story sense fissions (`induce_polysemous_sense`)
 /// back onto their canonical grounded entity concept across any surface language.
@@ -118,6 +136,12 @@ pub(crate) fn resolve_world_entity_sense(
 
     if node.canonical_pos == PartOfSpeech::Pronoun {
         return None;
+    }
+    if node.category == SemanticCategory::Location {
+        let lbl = memory.label_for(cid, lang);
+        if is_deictic_locative_adverb(&lbl) {
+            return None;
+        }
     }
 
     if is_world_entity_category(node.category) && !node.provisional && !memory.is_quarantined(cid) {
@@ -288,16 +312,28 @@ pub fn trace_episodic_world_state_with_doc_filter(
             .agent
             .map(|c| (canonical_role_cid(c), 1.0f32))
             .or_else(|| episode_top_world_entity(memory, lang, ep, SemanticCategory::LivingBeing));
-        let location = ep
-            .roles
-            .location
-            .map(|c| (canonical_role_cid(c), 1.0f32))
-            .or_else(|| episode_top_world_entity(memory, lang, ep, SemanticCategory::Location));
         let object = ep
             .roles
             .object
             .map(|c| (canonical_role_cid(c), 1.0f32))
             .or_else(|| episode_top_world_entity(memory, lang, ep, SemanticCategory::PhysicalObject));
+        // When construction grammar (`ep.roles.action_role != Neutral`) already parsed the clause's
+        // argument structure, trust `ep.roles.location` strictly (e.g. `"John put down the football"`
+        // has no location change; falling back to `active_concepts` would misread WordNet's
+        // `john -> toilet` or deictic `"there"` as a location!). Even in `Neutral` fallback,
+        // never let `location` alias `agent` or `object`.
+        let location = if let Some(rloc) = ep.roles.location {
+            Some((canonical_role_cid(rloc), 1.0f32))
+        } else if ep.roles.action_role != EpisodeActionRole::Neutral {
+            None
+        } else {
+            episode_top_world_entity(memory, lang, ep, SemanticCategory::Location).filter(
+                |&(lcid, _)| {
+                    agent.is_none_or(|(acid, _)| acid != lcid)
+                        && object.is_none_or(|(ocid, _)| ocid != lcid)
+                },
+            )
+        };
 
         if let (Some((agent_cid, _)), Some(ref surf)) = (agent, &ep.roles.agent_surface) {
             state.agent_surfaces.insert(agent_cid, surf.clone());
@@ -560,6 +596,50 @@ pub struct ConceptAbstraction {
     pub support: usize,
 }
 
+/// First-order variable relational schema shape (`M43`, AMIE+-style Horn-clause induction).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RelationalSchemaKind {
+    /// `?X --[rel1]--> ?Y  ∧  ?Y --[rel2]--> ?Z  ⇒  ?X --[head]--> ?Z`
+    Chain2Hop {
+        rel1: SemanticRelationKind,
+        rel2: SemanticRelationKind,
+        head: SemanticRelationKind,
+    },
+    /// `?X --[rel]--> ?Y  ⇒  ?Y --[rel]--> ?X`
+    Symmetric { rel: SemanticRelationKind },
+}
+
+/// Induced variable relational schema rule with PCA confidence & support (`M43`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RelationalSchemaRule {
+    pub kind: RelationalSchemaKind,
+    pub support: usize,
+    pub body_matches: usize,
+    pub confidence: f32,
+    pub formula: String,
+}
+
+/// Concrete unseen triple predicted by applying an induced [`RelationalSchemaRule`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SchemaPrediction {
+    pub subject: ConceptId,
+    pub relation: SemanticRelationKind,
+    pub target: ConceptId,
+    pub confidence: f32,
+    pub via_intermediate: Option<ConceptId>,
+    pub rule_formula: String,
+}
+
+/// Outcome of a `do(mediator = absent)` causal counterfactual intervention (`M43`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CounterfactualResult {
+    pub baseline_verdict: HypothesisVerdict,
+    pub intervened_verdict: HypothesisVerdict,
+    pub mediator: ConceptId,
+    pub necessary_mediator: bool,
+    pub explanation: String,
+}
+
 /// Outcome of testing a conceptual [`Hypothesis`] against `AssociativeMemory`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum HypothesisVerdict {
@@ -576,6 +656,22 @@ pub enum GoalStatus {
     Failed,
 }
 
+/// Typed classification of a System 2 [`CognitiveGoal`] (`M43`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum GoalKind {
+    #[default]
+    TopLevel,
+    Subgoal,
+    EpistemicGap {
+        target: ConceptId,
+        surface: String,
+    },
+    ToolAction {
+        program: String,
+        args: Vec<String>,
+    },
+}
+
 /// One hierarchical goal on System 2's persistent [`S2GoalStack`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CognitiveGoal {
@@ -584,6 +680,20 @@ pub struct CognitiveGoal {
     pub description: String,
     pub target_concept: Option<ConceptId>,
     pub status: GoalStatus,
+    #[serde(default)]
+    pub kind: GoalKind,
+}
+
+/// Result of autonomously resolving an `AskQuestion` / `EpistemicGap` via local corpus or
+/// dictionary lookup (`M43`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutonomousGapResolution {
+    pub resolved: bool,
+    pub target: ConceptId,
+    pub surface: String,
+    pub learned_relation: Option<(SemanticRelationKind, ConceptId, String)>,
+    pub source_snippet: Option<String>,
+    pub completed_goal_id: Option<u64>,
 }
 
 /// Persistent System 2 hierarchical goal & subgoal stack (`M34`).
@@ -608,6 +718,7 @@ impl S2GoalStack {
             description: description.into(),
             target_concept: target,
             status: GoalStatus::Active,
+            kind: GoalKind::TopLevel,
         });
         id
     }
@@ -622,8 +733,344 @@ impl S2GoalStack {
             description: description.into(),
             target_concept: target,
             status: GoalStatus::Active,
+            kind: GoalKind::Subgoal,
         });
         id
+    }
+
+    /// Pushes a typed subgoal under an explicit `parent_id` (`M43`).
+    pub fn push_typed_subgoal(
+        &mut self,
+        parent_id: Option<u64>,
+        description: impl Into<String>,
+        target: Option<ConceptId>,
+        kind: GoalKind,
+    ) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.stack.push(CognitiveGoal {
+            id,
+            parent_id,
+            description: description.into(),
+            target_concept: target,
+            status: GoalStatus::Active,
+            kind,
+        });
+        id
+    }
+
+    /// Decomposes a high-level goal into `>= 3` concrete ordered subgoals (grounding/epistemic-gap
+    /// lookup, relational/causal tracing, hypothesis/tool verification, and synthesis) pushed onto
+    /// the stack with `parent_id` pointing to the root goal (`M43`).
+    ///
+    /// Returns `(root_goal_id, subgoal_ids)` where subgoals are pushed in reverse execution order
+    /// so `active_goal()` pops the first subgoal to execute next.
+    pub fn decompose_goal(
+        &mut self,
+        goal_text: &str,
+        memory: &AssociativeMemory,
+        lang: &LanguageTag,
+    ) -> (u64, Vec<u64>) {
+        let root_id = self.push_goal(goal_text, None);
+        let tokens = tokenize_words(goal_text);
+
+        let mut grounded_concepts: Vec<(ConceptId, String)> = Vec::new();
+        let mut gap_concepts: Vec<(ConceptId, String)> = Vec::new();
+        let mut unknown_terms: Vec<String> = Vec::new();
+
+        for tok in &tokens {
+            if tok.len() < 3
+                || matches!(
+                    tok.as_str(),
+                    "the"
+                        | "and"
+                        | "for"
+                        | "with"
+                        | "from"
+                        | "that"
+                        | "this"
+                        | "how"
+                        | "what"
+                        | "why"
+                        | "where"
+                        | "when"
+                        | "investigate"
+                        | "explain"
+                        | "verify"
+                        | "check"
+                        | "connect"
+                        | "connects"
+                        | "resolve"
+                        | "understand"
+                        | "learn"
+                        | "about"
+                        | "into"
+                        | "then"
+                        | "concept"
+                        | "unknown"
+                        | "system"
+                        | "status"
+                        | "using"
+                        | "via"
+                )
+            {
+                continue;
+            }
+            let cands = memory.resolve_lexeme(lang, tok);
+            if let Some(&(raw_cid, _)) = cands.first() {
+                let cid = memory.canonical_id(raw_cid);
+                let is_gap = memory.concept(cid).is_some_and(|n| {
+                    n.provisional
+                        || n.category == SemanticCategory::Unknown
+                        || (n.definition.is_none() && memory.all_relations_for(cid).is_empty())
+                });
+                if is_gap {
+                    if !gap_concepts.iter().any(|(c, _)| *c == cid) {
+                        gap_concepts.push((cid, tok.clone()));
+                    }
+                } else if !grounded_concepts.iter().any(|(c, _)| *c == cid) {
+                    grounded_concepts.push((cid, tok.clone()));
+                }
+            } else if !unknown_terms.contains(tok) {
+                unknown_terms.push(tok.clone());
+            }
+        }
+
+        // Build ordered execution steps (Step 1 executes first).
+        let mut planned: Vec<(String, Option<ConceptId>, GoalKind)> = Vec::new();
+
+        // Step 1: Ground epistemic gaps (provisional/ungrounded concepts or unknown terms).
+        if let Some((cid, surf)) = gap_concepts.first() {
+            planned.push((
+                format!("resolve epistemic gap for '{surf}' via local dictionary/corpus"),
+                Some(*cid),
+                GoalKind::EpistemicGap {
+                    target: *cid,
+                    surface: surf.clone(),
+                },
+            ));
+        } else if let Some(term) = unknown_terms.first() {
+            planned.push((
+                format!("lookup unknown term '{term}' in local corpus/dictionary"),
+                None,
+                GoalKind::Subgoal,
+            ));
+        } else if let Some((cid, surf)) = grounded_concepts.first() {
+            planned.push((
+                format!("retrieve grounded definition & hypernyms for '{surf}'"),
+                Some(*cid),
+                GoalKind::Subgoal,
+            ));
+        } else {
+            planned.push((
+                "ground key concepts from goal prompt".to_string(),
+                None,
+                GoalKind::Subgoal,
+            ));
+        }
+
+        // Step 2: Trace multi-hop relational / causal paths or induce schemas.
+        if grounded_concepts.len() >= 2 {
+            let (c1, s1) = &grounded_concepts[0];
+            let (_, s2) = &grounded_concepts[1];
+            planned.push((
+                format!("trace multi-hop relational/causal chain between '{s1}' and '{s2}'"),
+                Some(*c1),
+                GoalKind::Subgoal,
+            ));
+        } else if let Some((cid, surf)) = grounded_concepts.first() {
+            planned.push((
+                format!("induce relational schemas & neighbors around '{surf}'"),
+                Some(*cid),
+                GoalKind::Subgoal,
+            ));
+        } else {
+            planned.push((
+                "trace relational & causal paths over active concepts".to_string(),
+                None,
+                GoalKind::Subgoal,
+            ));
+        }
+
+        // Step 3: Verification (sandboxed tool check if requested, otherwise counterfactual test).
+        let low = goal_text.to_ascii_lowercase();
+        if low.contains("verify") || low.contains("status") || low.contains("system") {
+            planned.push((
+                "verify environment state via allowlisted sandboxed tool".to_string(),
+                None,
+                GoalKind::ToolAction {
+                    program: "uname".to_string(),
+                    args: vec!["-s".to_string()],
+                },
+            ));
+        } else {
+            planned.push((
+                "test causal/counterfactual hypothesis consistency".to_string(),
+                grounded_concepts.first().map(|(c, _)| *c),
+                GoalKind::Subgoal,
+            ));
+        }
+
+        // Step 4: Synthesize grounded conclusion and close parent goal.
+        planned.push((
+            format!("synthesize grounded answer for '{goal_text}'"),
+            grounded_concepts.first().map(|(c, _)| *c),
+            GoalKind::Subgoal,
+        ));
+
+        // Push in reverse so Step 1 is at the top of the stack (`active_goal()`).
+        let mut subgoal_ids = Vec::with_capacity(planned.len());
+        for (desc, target, kind) in planned.into_iter().rev() {
+            let sid = self.push_typed_subgoal(Some(root_id), desc, target, kind);
+            subgoal_ids.push(sid);
+        }
+        subgoal_ids.reverse();
+        (root_id, subgoal_ids)
+    }
+
+    /// Autonomously resolves an `AskQuestion` / `EpistemicGap` for `(target, surface)` by
+    /// querying local memory/dictionary definitions and local corpus passages (`M43`).
+    ///
+    /// When a grounded relation (`Hypernym`, `Causes`, `UsedFor`, `LocatedIn`, `PartOf`) is
+    /// extracted, it is learned into `memory`, any provisional target concept is promoted, and
+    /// any matching active `EpistemicGap` subgoal on the stack is marked `Completed`.
+    pub fn resolve_epistemic_gap_locally(
+        &mut self,
+        memory: &mut AssociativeMemory,
+        target: ConceptId,
+        surface: &str,
+        lang: &LanguageTag,
+        local_corpus: &[&str],
+        epoch: u64,
+    ) -> AutonomousGapResolution {
+        let canon_target = memory.canonical_id(target);
+        let surf_low = surface.trim().to_ascii_lowercase();
+
+        let mut learned: Option<(SemanticRelationKind, ConceptId, String)> = None;
+        let mut matched_snippet: Option<String> = None;
+
+        // 1. Check local dictionary/memory first: does another grounded sense of `surface`
+        //    already carry a Hypernym or definition?
+        for (cand_raw, _) in memory.resolve_lexeme(lang, &surf_low) {
+            let cand = memory.canonical_id(cand_raw);
+            if cand == canon_target || memory.is_quarantined(cand) {
+                continue;
+            }
+            let cand_info = memory.concept(cand).and_then(|cnode| {
+                (!cnode.provisional && cnode.category != SemanticCategory::Unknown)
+                    .then(|| cnode.definition.clone())
+            });
+            if let Some(def_clone) = cand_info {
+                if let Some(rel) = memory
+                    .all_relations_for(cand)
+                    .into_iter()
+                    .find(|r| {
+                        memory.canonical_id(r.subject) == cand
+                            && r.relation == SemanticRelationKind::Hypernym
+                    })
+                {
+                    let obj = memory.canonical_id(rel.target);
+                    let obj_lbl = memory.label_for(obj, lang);
+                    memory.learn_relation_with_source(
+                        canon_target,
+                        SemanticRelationKind::Hypernym,
+                        obj,
+                        0.86,
+                        epoch,
+                        RelationSource::Corpus,
+                    );
+                    learned = Some((SemanticRelationKind::Hypernym, obj, obj_lbl));
+                    matched_snippet = def_clone;
+                    break;
+                }
+            }
+        }
+
+        // 2. Scan local corpus passages for definitional or typed relational statements about `surface`.
+        if learned.is_none() && !surf_low.is_empty() {
+            let patterns: &[(&str, SemanticRelationKind)] = &[
+                (" is a ", SemanticRelationKind::Hypernym),
+                (" is an ", SemanticRelationKind::Hypernym),
+                (" causes ", SemanticRelationKind::Causes),
+                (" is used for ", SemanticRelationKind::UsedFor),
+                (" is located in ", SemanticRelationKind::LocatedIn),
+                (" is part of ", SemanticRelationKind::PartOf),
+                (" é um ", SemanticRelationKind::Hypernym),
+                (" é uma ", SemanticRelationKind::Hypernym),
+                (" causa ", SemanticRelationKind::Causes),
+            ];
+            'outer: for &passage in local_corpus {
+                for sentence in passage.split(['.', '!', '?', '\n']) {
+                    let s_trim = sentence.trim();
+                    if s_trim.is_empty() {
+                        continue;
+                    }
+                    let s_low = s_trim.to_ascii_lowercase();
+                    if !s_low.contains(&surf_low) {
+                        continue;
+                    }
+                    for &(pat, rel_kind) in patterns {
+                        let needle = format!("{surf_low}{pat}");
+                        if let Some(pos) = s_low.find(&needle) {
+                            let rhs = &s_low[(pos + needle.len())..];
+                            let rhs_tokens = tokenize_words(rhs);
+                            for tok in rhs_tokens.iter().take(4) {
+                                if matches!(
+                                    tok.as_str(),
+                                    "the" | "a" | "an" | "very" | "type" | "kind" | "of" | "green" | "small" | "large"
+                                ) {
+                                    continue;
+                                }
+                                if let Some(&(obj_raw, _)) = memory.resolve_lexeme(lang, tok).first()
+                                {
+                                    let obj = memory.canonical_id(obj_raw);
+                                    if obj != canon_target && !memory.is_quarantined(obj) {
+                                        memory.learn_relation_with_source(
+                                            canon_target,
+                                            rel_kind,
+                                            obj,
+                                            0.88,
+                                            epoch,
+                                            RelationSource::Corpus,
+                                        );
+                                        if rel_kind == SemanticRelationKind::Hypernym {
+                                            memory.promote_from_quarantine(canon_target);
+                                        }
+                                        learned = Some((rel_kind, obj, tok.clone()));
+                                        matched_snippet = Some(s_trim.to_string());
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut completed_goal_id = None;
+        if learned.is_some() {
+            if let Some(pos) = self.stack.iter().rposition(|g| match &g.kind {
+                GoalKind::EpistemicGap { target: t, surface: s } => {
+                    *t == canon_target || s.eq_ignore_ascii_case(&surf_low)
+                }
+                _ => g.target_concept == Some(canon_target),
+            }) {
+                let mut g = self.stack.remove(pos);
+                g.status = GoalStatus::Completed;
+                completed_goal_id = Some(g.id);
+                self.history.push(g);
+            }
+        }
+
+        AutonomousGapResolution {
+            resolved: learned.is_some(),
+            target: canon_target,
+            surface: surface.to_string(),
+            learned_relation: learned,
+            source_snippet: matched_snippet,
+            completed_goal_id,
+        }
     }
 
     pub fn active_goal(&self) -> Option<&CognitiveGoal> {
@@ -862,8 +1309,280 @@ impl AbstractReasoner {
         out
     }
 
-    /// Evaluates whether a conceptual hypothesis `(subject, relation, object)` is supported
-    /// directly or transitively in `AssociativeMemory`.
+    /// Induces first-order variable relational Horn-clause schemas over `AssociativeMemory` (`M43`):
+    /// - 2-hop chains: `?X --[rel1]--> ?Y  ∧  ?Y --[rel2]--> ?Z  ⇒  ?X --[head]--> ?Z`
+    /// - 1-hop symmetries: `?X --[rel]--> ?Y  ⇒  ?Y --[rel]--> ?X`
+    ///
+    /// Uses Partial Completeness Assumption (PCA) confidence (`support / pca_matches`) so
+    /// incomplete open-world graphs still discover accurate compositional laws.
+    pub fn induce_relational_schemas(
+        memory: &AssociativeMemory,
+        min_support: usize,
+        min_confidence: f32,
+    ) -> Vec<RelationalSchemaRule> {
+        let min_sup = min_support.max(2);
+        let min_conf = min_confidence.clamp(0.05, 1.0);
+
+        let mut outgoing: HashMap<ConceptId, Vec<(SemanticRelationKind, ConceptId)>> =
+            HashMap::new();
+        let mut direct_set: HashSet<(ConceptId, SemanticRelationKind, ConceptId)> = HashSet::new();
+        let mut has_head_out: HashSet<(ConceptId, SemanticRelationKind)> = HashSet::new();
+        let mut all_rels: Vec<(ConceptId, SemanticRelationKind, ConceptId)> = Vec::new();
+
+        for rel in memory.relations() {
+            if rel.weight < 0.25 {
+                continue;
+            }
+            let s = memory.canonical_id(rel.subject);
+            let o = memory.canonical_id(rel.target);
+            if s == o || memory.is_quarantined(s) || memory.is_quarantined(o) {
+                continue;
+            }
+            if direct_set.insert((s, rel.relation, o)) {
+                outgoing.entry(s).or_default().push((rel.relation, o));
+                has_head_out.insert((s, rel.relation));
+                all_rels.push((s, rel.relation, o));
+            }
+        }
+
+        // 1. Mine 2-hop compositional chains `(rel1, rel2) -> head`.
+        let mut chain_pairs: HashMap<(SemanticRelationKind, SemanticRelationKind), HashSet<(ConceptId, ConceptId)>> =
+            HashMap::new();
+        for &(x, rel1, y) in &all_rels {
+            if let Some(y_edges) = outgoing.get(&y) {
+                for &(rel2, z) in y_edges {
+                    if z == x || z == y {
+                        continue;
+                    }
+                    chain_pairs.entry((rel1, rel2)).or_default().insert((x, z));
+                }
+            }
+        }
+
+        let mut rules: Vec<RelationalSchemaRule> = Vec::new();
+        let candidate_heads = [
+            SemanticRelationKind::Hypernym,
+            SemanticRelationKind::PartOf,
+            SemanticRelationKind::LocatedIn,
+            SemanticRelationKind::Causes,
+            SemanticRelationKind::DependsOn,
+            SemanticRelationKind::UsedFor,
+            SemanticRelationKind::HasProperty,
+            SemanticRelationKind::Similar,
+            SemanticRelationKind::Antonym,
+        ];
+
+        for ((rel1, rel2), xz_pairs) in &chain_pairs {
+            if xz_pairs.len() < min_sup {
+                continue;
+            }
+            for &head in &candidate_heads {
+                // Avoid trivial noisy antonym chains unless strongly supported.
+                if head == SemanticRelationKind::Antonym
+                    && (*rel1 != SemanticRelationKind::Antonym
+                        && *rel2 != SemanticRelationKind::Antonym)
+                {
+                    continue;
+                }
+                let mut support = 0usize;
+                let mut pca_denom = 0usize;
+                for &(x, z) in xz_pairs {
+                    if direct_set.contains(&(x, head, z)) {
+                        support += 1;
+                        pca_denom += 1;
+                    } else if has_head_out.contains(&(x, head)) {
+                        pca_denom += 1;
+                    }
+                }
+                if support < min_sup || pca_denom == 0 {
+                    continue;
+                }
+                let confidence = support as f32 / pca_denom as f32;
+                if confidence >= min_conf {
+                    rules.push(RelationalSchemaRule {
+                        kind: RelationalSchemaKind::Chain2Hop {
+                            rel1: *rel1,
+                            rel2: *rel2,
+                            head,
+                        },
+                        support,
+                        body_matches: pca_denom,
+                        confidence,
+                        formula: format!(
+                            "?X --[{rel1:?}]--> ?Y & ?Y --[{rel2:?}]--> ?Z => ?X --[{head:?}]--> ?Z"
+                        ),
+                    });
+                }
+            }
+        }
+
+        // 2. Mine 1-hop symmetric schemas `?X --[rel]--> ?Y => ?Y --[rel]--> ?X`.
+        let mut rel_counts: HashMap<SemanticRelationKind, (usize, usize)> = HashMap::new();
+        for &(x, rel, y) in &all_rels {
+            let entry = rel_counts.entry(rel).or_insert((0, 0));
+            entry.1 += 1;
+            if direct_set.contains(&(y, rel, x)) {
+                entry.0 += 1;
+            }
+        }
+        for (rel, (sym_hits, total)) in rel_counts {
+            if sym_hits >= min_sup && total > 0 {
+                let confidence = sym_hits as f32 / total as f32;
+                if confidence >= min_conf {
+                    rules.push(RelationalSchemaRule {
+                        kind: RelationalSchemaKind::Symmetric { rel },
+                        support: sym_hits,
+                        body_matches: total,
+                        confidence,
+                        formula: format!("?X --[{rel:?}]--> ?Y => ?Y --[{rel:?}]--> ?X"),
+                    });
+                }
+            }
+        }
+
+        rules.sort_by(|a, b| {
+            let sa = a.confidence * (1.0 + a.support as f32).ln();
+            let sb = b.confidence * (1.0 + b.support as f32).ln();
+            sb.total_cmp(&sa)
+        });
+        rules
+    }
+
+    /// Applies induced [`RelationalSchemaRule`]s to predict unseen `(subject, head_rel, ?Z)`
+    /// triples with variable bindings (`?Y`) and calibrated rule confidence (`M43`).
+    pub fn predict_from_schemas(
+        memory: &AssociativeMemory,
+        schemas: &[RelationalSchemaRule],
+        subject: ConceptId,
+        head_rel: Option<SemanticRelationKind>,
+        exclude_existing: bool,
+    ) -> Vec<SchemaPrediction> {
+        let s = memory.canonical_id(subject);
+        let mut existing: HashSet<(SemanticRelationKind, ConceptId)> = HashSet::new();
+        for rel in memory.all_relations_for(s) {
+            if memory.canonical_id(rel.subject) == s && rel.weight >= 0.25 {
+                existing.insert((rel.relation, memory.canonical_id(rel.target)));
+            }
+        }
+
+        let mut best_by_key: HashMap<(SemanticRelationKind, ConceptId), SchemaPrediction> =
+            HashMap::new();
+
+        for rule in schemas {
+            match rule.kind {
+                RelationalSchemaKind::Chain2Hop { rel1, rel2, head } => {
+                    if head_rel.is_some_and(|h| h != head) {
+                        continue;
+                    }
+                    for e1 in memory.all_relations_for(s) {
+                        if memory.canonical_id(e1.subject) != s
+                            || e1.relation != rel1
+                            || e1.weight < 0.25
+                        {
+                            continue;
+                        }
+                        let y = memory.canonical_id(e1.target);
+                        if y == s || memory.is_quarantined(y) {
+                            continue;
+                        }
+                        for e2 in memory.all_relations_for(y) {
+                            if memory.canonical_id(e2.subject) != y
+                                || e2.relation != rel2
+                                || e2.weight < 0.25
+                            {
+                                continue;
+                            }
+                            let z = memory.canonical_id(e2.target);
+                            if z == s || z == y || memory.is_quarantined(z) {
+                                continue;
+                            }
+                            if exclude_existing && existing.contains(&(head, z)) {
+                                continue;
+                            }
+                            let conf =
+                                (rule.confidence * e1.weight.clamp(0.1, 1.0) * e2.weight.clamp(0.1, 1.0))
+                                    .clamp(0.0, 1.0);
+                            let key = (head, z);
+                            if best_by_key
+                                .get(&key)
+                                .is_none_or(|prev| conf > prev.confidence)
+                            {
+                                best_by_key.insert(
+                                    key,
+                                    SchemaPrediction {
+                                        subject: s,
+                                        relation: head,
+                                        target: z,
+                                        confidence: conf,
+                                        via_intermediate: Some(y),
+                                        rule_formula: rule.formula.clone(),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                RelationalSchemaKind::Symmetric { rel } => {
+                    if head_rel.is_some_and(|h| h != rel) {
+                        continue;
+                    }
+                    for e in memory.all_relations_for(s) {
+                        if memory.canonical_id(e.target) != s
+                            || e.relation != rel
+                            || e.weight < 0.25
+                        {
+                            continue;
+                        }
+                        let other = memory.canonical_id(e.subject);
+                        if other == s || memory.is_quarantined(other) {
+                            continue;
+                        }
+                        if exclude_existing && existing.contains(&(rel, other)) {
+                            continue;
+                        }
+                        let conf = (rule.confidence * e.weight.clamp(0.1, 1.0)).clamp(0.0, 1.0);
+                        let key = (rel, other);
+                        if best_by_key
+                            .get(&key)
+                            .is_none_or(|prev| conf > prev.confidence)
+                        {
+                            best_by_key.insert(
+                                key,
+                                SchemaPrediction {
+                                    subject: s,
+                                    relation: rel,
+                                    target: other,
+                                    confidence: conf,
+                                    via_intermediate: None,
+                                    rule_formula: rule.formula.clone(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut preds: Vec<SchemaPrediction> = best_by_key.into_values().collect();
+        preds.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
+        preds
+    }
+
+    fn has_antonym_link(memory: &AssociativeMemory, a: ConceptId, b: ConceptId) -> bool {
+        let ca = memory.canonical_id(a);
+        let cb = memory.canonical_id(b);
+        memory.all_relations_for(ca).into_iter().any(|r| {
+            r.relation == SemanticRelationKind::Antonym
+                && r.weight >= 0.25
+                && ((memory.canonical_id(r.subject) == ca && memory.canonical_id(r.target) == cb)
+                    || (memory.canonical_id(r.subject) == cb
+                        && memory.canonical_id(r.target) == ca))
+        })
+    }
+
+    /// Evaluates whether a conceptual hypothesis `(subject, relation, object)` is `Supported`,
+    /// `Refuted` (via direct/inherited `Antonym`, explicit contradiction, or incompatible
+    /// functional target), or `Unknown` in `AssociativeMemory` (`M43`).
     pub fn test_hypothesis(
         memory: &AssociativeMemory,
         subject: ConceptId,
@@ -874,12 +1593,252 @@ impl AbstractReasoner {
     ) -> HypothesisVerdict {
         let s = memory.canonical_id(subject);
         let o = memory.canonical_id(object);
-        if let Some(chain) = Self::infer_transitive_path(memory, s, o, max_hops, lang) {
+        let s_lbl = memory.label_for(s, lang);
+        let o_lbl = memory.label_for(o, lang);
+
+        // 1. Check direct antonym contradiction (for non-Antonym hypotheses).
+        if relation != SemanticRelationKind::Antonym && Self::has_antonym_link(memory, s, o) {
+            return HypothesisVerdict::Refuted {
+                reason: format!("'{s_lbl}' and '{o_lbl}' are direct antonyms"),
+            };
+        }
+
+        // 2. Check inherited/functional contradiction:
+        //    e.g., `s --[relation]--> alt` where `alt` is an antonym of `o`, OR `s` has a
+        //    strong entrenched `Hypernym`/`LocatedIn` target that is mutually exclusive with `o`.
+        for rel in memory.all_relations_for(s) {
+            if memory.canonical_id(rel.subject) != s || rel.weight < 0.35 {
+                continue;
+            }
+            let alt = memory.canonical_id(rel.target);
+            if alt == o {
+                continue;
+            }
+            if rel.relation == relation && Self::has_antonym_link(memory, alt, o) {
+                let alt_lbl = memory.label_for(alt, lang);
+                return HypothesisVerdict::Refuted {
+                    reason: format!(
+                        "'{s_lbl}' has {relation:?} '{alt_lbl}', which is an antonym of '{o_lbl}'"
+                    ),
+                };
+            }
+            if relation == SemanticRelationKind::HasProperty
+                && rel.relation == SemanticRelationKind::HasProperty
+                && Self::has_antonym_link(memory, alt, o)
+            {
+                let alt_lbl = memory.label_for(alt, lang);
+                return HypothesisVerdict::Refuted {
+                    reason: format!(
+                        "'{s_lbl}' has property '{alt_lbl}', contradicting '{o_lbl}'"
+                    ),
+                };
+            }
+        }
+
+        // 3. Check if `s` has an explicit contradicted/suppressed edge (`weight <= 0.12`) to `o`.
+        let explicitly_suppressed = memory.all_relations_for(s).into_iter().any(|r| {
+            memory.canonical_id(r.subject) == s
+                && memory.canonical_id(r.target) == o
+                && r.relation == relation
+                && r.weight <= 0.12
+        });
+        if explicitly_suppressed {
+            return HypothesisVerdict::Refuted {
+                reason: format!(
+                    "relation '{s_lbl}' --[{relation:?}]--> '{o_lbl}' was previously contradicted"
+                ),
+            };
+        }
+
+        // 4. Check direct or transitive supporting chain (ignoring suppressed/antonym edges).
+        if let Some(chain) = Self::infer_transitive_path_excluding(
+            memory,
+            s,
+            o,
+            max_hops,
+            lang,
+            None,
+            relation != SemanticRelationKind::Antonym,
+        ) {
             if chain.steps.iter().any(|st| st.relation == relation) {
                 return HypothesisVerdict::Supported { chain };
             }
         }
+
+        // 5. Check disjoint taxonomic category incompatibility for `Hypernym` hypotheses
+        //    (e.g. testing whether an established `LivingBeing` is a `PhysicalObject` or vice versa).
+        if relation == SemanticRelationKind::Hypernym {
+            if let (Some(sn), Some(on)) = (memory.concept(s), memory.concept(o)) {
+                if !sn.provisional
+                    && !on.provisional
+                    && matches!(
+                        (sn.category, on.category),
+                        (SemanticCategory::LivingBeing, SemanticCategory::Location)
+                            | (SemanticCategory::Location, SemanticCategory::LivingBeing)
+                            | (SemanticCategory::Action, SemanticCategory::Location)
+                            | (SemanticCategory::Location, SemanticCategory::Action)
+                    )
+                {
+                    return HypothesisVerdict::Refuted {
+                        reason: format!(
+                            "disjoint ontological categories: '{s_lbl}' ({:?}) vs '{o_lbl}' ({:?})",
+                            sn.category, on.category
+                        ),
+                    };
+                }
+            }
+        }
+
         HypothesisVerdict::Unknown
+    }
+
+    fn infer_transitive_path_excluding(
+        memory: &AssociativeMemory,
+        from: ConceptId,
+        to: ConceptId,
+        max_hops: usize,
+        lang: &LanguageTag,
+        blocked_node: Option<ConceptId>,
+        skip_antonym: bool,
+    ) -> Option<ReasoningChain> {
+        let start = memory.canonical_id(from);
+        let goal = memory.canonical_id(to);
+        let blocked = blocked_node.map(|b| memory.canonical_id(b));
+        if start == goal || max_hops == 0 || blocked == Some(start) || blocked == Some(goal) {
+            return None;
+        }
+        let mut queue: VecDeque<(ConceptId, Vec<ReasoningStep>)> = VecDeque::new();
+        let mut visited: HashSet<ConceptId> = HashSet::new();
+        visited.insert(start);
+        queue.push_back((start, Vec::new()));
+
+        while let Some((cur, path)) = queue.pop_front() {
+            if path.len() >= max_hops {
+                continue;
+            }
+            for rel in memory.all_relations_for(cur) {
+                if rel.weight <= 0.12 {
+                    continue;
+                }
+                if skip_antonym && rel.relation == SemanticRelationKind::Antonym {
+                    continue;
+                }
+                let s = memory.canonical_id(rel.subject);
+                let o = memory.canonical_id(rel.target);
+                if s != cur || memory.is_quarantined(o) || blocked == Some(o) {
+                    continue;
+                }
+                let mut next_path = path.clone();
+                next_path.push(ReasoningStep {
+                    from: s,
+                    relation: rel.relation,
+                    to: o,
+                    weight: rel.weight,
+                });
+                if o == goal {
+                    let confidence = next_path
+                        .iter()
+                        .map(|st| st.weight.clamp(0.05, 1.0))
+                        .product::<f32>();
+                    let parts: Vec<String> = next_path
+                        .iter()
+                        .map(|st| {
+                            format!(
+                                "{} --[{:?}]--> {}",
+                                memory.label_for(st.from, lang),
+                                st.relation,
+                                memory.label_for(st.to, lang)
+                            )
+                        })
+                        .collect();
+                    return Some(ReasoningChain {
+                        steps: next_path,
+                        confidence,
+                        explanation: parts.join(" ; "),
+                    });
+                }
+                if visited.insert(o) {
+                    queue.push_back((o, next_path));
+                }
+            }
+        }
+        None
+    }
+
+    /// Evaluates a causal counterfactual intervention `do(mediator = absent)`:
+    /// tests whether `(cause, relation, effect)` remains supported when `mediator` is surgically
+    /// ablated from the causal graph (`M43`).
+    pub fn test_counterfactual_intervention(
+        memory: &AssociativeMemory,
+        cause: ConceptId,
+        mediator: ConceptId,
+        effect: ConceptId,
+        relation: SemanticRelationKind,
+        max_hops: usize,
+        lang: &LanguageTag,
+    ) -> CounterfactualResult {
+        let c = memory.canonical_id(cause);
+        let m = memory.canonical_id(mediator);
+        let e = memory.canonical_id(effect);
+        let c_lbl = memory.label_for(c, lang);
+        let m_lbl = memory.label_for(m, lang);
+        let e_lbl = memory.label_for(e, lang);
+
+        let baseline_verdict = Self::test_hypothesis(memory, c, relation, e, max_hops, lang);
+        let intervened_verdict = match &baseline_verdict {
+            HypothesisVerdict::Supported { .. } => {
+                if let Some(alt_chain) = Self::infer_transitive_path_excluding(
+                    memory,
+                    c,
+                    e,
+                    max_hops,
+                    lang,
+                    Some(m),
+                    relation != SemanticRelationKind::Antonym,
+                ) {
+                    if alt_chain.steps.iter().any(|st| st.relation == relation) {
+                        HypothesisVerdict::Supported { chain: alt_chain }
+                    } else {
+                        HypothesisVerdict::Refuted {
+                            reason: format!(
+                                "under do({m_lbl}=absent), no {relation:?} path remains from '{c_lbl}' to '{e_lbl}'"
+                            ),
+                        }
+                    }
+                } else {
+                    HypothesisVerdict::Refuted {
+                        reason: format!(
+                            "under do({m_lbl}=absent), causal path '{c_lbl}' -> '{e_lbl}' is severed"
+                        ),
+                    }
+                }
+            }
+            other => other.clone(),
+        };
+
+        let necessary_mediator = matches!(baseline_verdict, HypothesisVerdict::Supported { .. })
+            && matches!(intervened_verdict, HypothesisVerdict::Refuted { .. });
+        let explanation = if necessary_mediator {
+            format!(
+                "'{m_lbl}' is a necessary causal mediator: '{c_lbl}' -> '{e_lbl}' holds at baseline but fails under do({m_lbl}=absent)."
+            )
+        } else if matches!(intervened_verdict, HypothesisVerdict::Supported { .. }) {
+            format!(
+                "'{m_lbl}' is NOT necessary: an alternate causal path from '{c_lbl}' to '{e_lbl}' survives do({m_lbl}=absent)."
+            )
+        } else {
+            format!(
+                "baseline hypothesis '{c_lbl}' --[{relation:?}]--> '{e_lbl}' was not supported."
+            )
+        };
+
+        CounterfactualResult {
+            baseline_verdict,
+            intervened_verdict,
+            mediator: m,
+            necessary_mediator,
+            explanation,
+        }
     }
 }
 
@@ -937,39 +1896,37 @@ impl SandboxedCommandExecutor {
             .any(|c| matches!(c, '|' | ';' | '&' | '$' | '`' | '>' | '<' | '\n' | '\r' | '\0'))
     }
 
-    /// Executes `req` directly via `std::process::Command` (no shell!) iff `req.program` is
-    /// in the strict allowlist and neither program nor arguments contain shell metacharacters.
-    pub fn execute(&self, req: &AgentCommandRequest) -> AgentCommandResult {
+    /// Validates `req` against the allowlist and shell-metacharacter rules without spawning a
+    /// subprocess (`M43`).
+    pub fn validate(&self, req: &AgentCommandRequest) -> Result<(), String> {
         let prog = req.program.trim();
         if prog.is_empty() || prog.contains('/') || Self::has_forbidden_metachar(prog) {
-            return AgentCommandResult {
-                allowed: false,
-                exit_code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                rejection_reason: Some("invalid_or_path_program".to_string()),
-            };
+            return Err("invalid_or_path_program".to_string());
         }
         if !self.policy.allowlist.iter().any(|a| a == prog) {
-            return AgentCommandResult {
-                allowed: false,
-                exit_code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                rejection_reason: Some(format!("program '{prog}' not in allowlist")),
-            };
+            return Err(format!("program '{prog}' not in allowlist"));
         }
         for arg in &req.args {
             if Self::has_forbidden_metachar(arg) {
-                return AgentCommandResult {
-                    allowed: false,
-                    exit_code: None,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    rejection_reason: Some("forbidden_shell_metacharacter_in_arg".to_string()),
-                };
+                return Err("forbidden_shell_metacharacter_in_arg".to_string());
             }
         }
+        Ok(())
+    }
+
+    /// Executes `req` directly via `std::process::Command` (no shell!) iff `req.program` is
+    /// in the strict allowlist and neither program nor arguments contain shell metacharacters.
+    pub fn execute(&self, req: &AgentCommandRequest) -> AgentCommandResult {
+        if let Err(reason) = self.validate(req) {
+            return AgentCommandResult {
+                allowed: false,
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                rejection_reason: Some(reason),
+            };
+        }
+        let prog = req.program.trim();
 
         match Command::new(prog).args(&req.args).output() {
             Ok(out) => {
@@ -993,6 +1950,100 @@ impl SandboxedCommandExecutor {
                 rejection_reason: None,
             },
         }
+    }
+}
+
+/// Active Inference tool/command action selector (`M43`): computes Expected Free Energy
+/// `G(invoke_tool) = pragmatic_risk(policy, affect) - epistemic_value(info_gain)` and only
+/// invokes [`SandboxedCommandExecutor`] when the request passes allowlist validation, affect
+/// is not in overload pain, and epistemic value outweighs risk (`G < 0.0`).
+pub struct ActiveInferenceToolSelector;
+
+impl ActiveInferenceToolSelector {
+    /// Evaluates Expected Free Energy `G` for invoking `req`.
+    /// Lower `G` is preferred; `G < 0.0` triggers execution when `validate(req)` succeeds.
+    pub fn evaluate_efe(
+        executor: &SandboxedCommandExecutor,
+        req: &AgentCommandRequest,
+        expected_info_gain: f32,
+        affect_pain: f32,
+        affect_overload: f32,
+    ) -> (f32, Option<String>) {
+        if let Err(reason) = executor.validate(req) {
+            return (1e3, Some(reason));
+        }
+        if affect_overload > 0.35 {
+            return (
+                10.0 + affect_overload,
+                Some("affect_overload_pain_inhibited_tool".to_string()),
+            );
+        }
+        let pragmatic_risk = 0.20 + 0.80 * affect_pain.clamp(0.0, 2.0);
+        let epistemic_val = expected_info_gain.clamp(0.0, 2.0);
+        let efe = pragmatic_risk - epistemic_val;
+        (efe, None)
+    }
+
+    /// Decides via Active Inference whether to execute `req` through `executor` and returns
+    /// `(CognitiveAction::InvokeTool, Option<AgentCommandResult>)`.
+    pub fn decide_and_execute(
+        executor: &SandboxedCommandExecutor,
+        req: &AgentCommandRequest,
+        expected_info_gain: f32,
+        affect_pain: f32,
+        affect_overload: f32,
+    ) -> (CognitiveAction, Option<AgentCommandResult>) {
+        let (efe, block_reason) = Self::evaluate_efe(
+            executor,
+            req,
+            expected_info_gain,
+            affect_pain,
+            affect_overload,
+        );
+        if let Some(reason) = block_reason {
+            let blocked = AgentCommandResult {
+                allowed: false,
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                rejection_reason: Some(reason.clone()),
+            };
+            return (
+                CognitiveAction::InvokeTool {
+                    program: req.program.clone(),
+                    args: req.args.clone(),
+                    allowed: false,
+                    output: format!("blocked: {reason}"),
+                    expected_free_energy: efe,
+                },
+                Some(blocked),
+            );
+        }
+        if efe >= 0.0 {
+            return (
+                CognitiveAction::InvokeTool {
+                    program: req.program.clone(),
+                    args: req.args.clone(),
+                    allowed: false,
+                    output: format!("abstained: G={efe:.3} >= 0"),
+                    expected_free_energy: efe,
+                },
+                None,
+            );
+        }
+        let res = executor.execute(req);
+        let action = CognitiveAction::InvokeTool {
+            program: req.program.clone(),
+            args: req.args.clone(),
+            allowed: res.allowed && res.exit_code == Some(0),
+            output: if res.allowed {
+                res.stdout.trim().to_string()
+            } else {
+                res.rejection_reason.clone().unwrap_or_default()
+            },
+            expected_free_energy: efe,
+        };
+        (action, Some(res))
     }
 }
 
@@ -1324,5 +2375,367 @@ mod tests {
             args: vec!["hi; rm -rf /".to_string()],
         });
         assert!(!blocked_meta.allowed);
+    }
+
+    #[test]
+    fn episodic_world_state_ignores_deictic_there_and_agent_location_sense_clash() {
+        let dim = 32;
+        let mut mem = seed_english_lexicon(dim);
+        let en = LanguageTag::en();
+
+        // Simulate WordNet's `john -> toilet (Location)` and `there -> Location` sense clashes.
+        let john = mem
+            .insert_concept(
+                SemanticCategory::Location,
+                PartOfSpeech::Noun,
+                Some("a room equipped with toilets".to_string()),
+                deterministic_unit_vec(901, dim),
+                None,
+                0,
+            )
+            .expect("john");
+        mem.bind_lexeme_hebbian("john", en.clone(), john, 0.95);
+        mem.set_canonical_label(john, en.clone(), "toilet");
+
+        let there = mem
+            .insert_concept(
+                SemanticCategory::Location,
+                PartOfSpeech::Noun,
+                Some("a location other than here".to_string()),
+                deterministic_unit_vec(902, dim),
+                None,
+                0,
+            )
+            .expect("there");
+        mem.bind_lexeme_hebbian("there", en.clone(), there, 0.95);
+        mem.set_canonical_label(there, en.clone(), "there");
+
+        let hallway = mem
+            .insert_concept(
+                SemanticCategory::Location,
+                PartOfSpeech::Noun,
+                Some("hallway".to_string()),
+                deterministic_unit_vec(903, dim),
+                None,
+                0,
+            )
+            .expect("hallway");
+        mem.bind_lexeme_hebbian("hallway", en.clone(), hallway, 0.95);
+
+        let football = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("football".to_string()),
+                deterministic_unit_vec(904, dim),
+                None,
+                0,
+            )
+            .expect("football");
+        mem.bind_lexeme_hebbian("football", en.clone(), football, 0.95);
+
+        let kitchen = mem.resolve_lexeme(&en, "kitchen")[0].0;
+        let v = deterministic_unit_vec(99, dim);
+
+        // 1. John got the football there.
+        mem.store_episodic_trace_with_modalities_and_timestamp(
+            v.clone(),
+            vec![(john, 1.0), (football, 1.0), (there, 0.9)],
+            0.2,
+            1,
+            vec![ModalityId::text()],
+            1,
+        );
+        mem.set_latest_episode_roles(noema_core::EpisodeRoles {
+            agent: Some(john),
+            agent_surface: Some("john".to_string()),
+            object: Some(football),
+            object_surface: Some("football".to_string()),
+            location: None,
+            location_surface: None,
+            action_role: EpisodeActionRole::Acquire,
+            temporal_rank: None,
+        });
+
+        // 2. John went to the hallway.
+        mem.store_episodic_trace_with_modalities_and_timestamp(
+            v.clone(),
+            vec![(john, 1.0), (hallway, 1.0)],
+            0.2,
+            2,
+            vec![ModalityId::text()],
+            2,
+        );
+        mem.set_latest_episode_roles(noema_core::EpisodeRoles {
+            agent: Some(john),
+            agent_surface: Some("john".to_string()),
+            object: None,
+            object_surface: None,
+            location: Some(hallway),
+            location_surface: Some("hallway".to_string()),
+            action_role: EpisodeActionRole::Move,
+            temporal_rank: None,
+        });
+
+        // 3. John put down the football. (No location in clause -> must NOT grab `john`/`toilet`!)
+        mem.store_episodic_trace_with_modalities_and_timestamp(
+            v.clone(),
+            vec![(john, 1.0), (football, 1.0)],
+            0.2,
+            3,
+            vec![ModalityId::text()],
+            3,
+        );
+        mem.set_latest_episode_roles(noema_core::EpisodeRoles {
+            agent: Some(john),
+            agent_surface: Some("john".to_string()),
+            object: Some(football),
+            object_surface: Some("football".to_string()),
+            location: None,
+            location_surface: None,
+            action_role: EpisodeActionRole::Release,
+            temporal_rank: None,
+        });
+
+        // 4. John went to the kitchen.
+        mem.store_episodic_trace_with_modalities_and_timestamp(
+            v,
+            vec![(john, 1.0), (kitchen, 1.0)],
+            0.2,
+            4,
+            vec![ModalityId::text()],
+            4,
+        );
+        mem.set_latest_episode_roles(noema_core::EpisodeRoles {
+            agent: Some(john),
+            agent_surface: Some("john".to_string()),
+            object: None,
+            object_surface: None,
+            location: Some(kitchen),
+            location_surface: Some("kitchen".to_string()),
+            action_role: EpisodeActionRole::Move,
+            temporal_rank: None,
+        });
+
+        let fb = resolve_episodic_entity_location_detailed(
+            &mem,
+            &en,
+            &[football],
+            Some("football"),
+            false,
+        )
+        .expect("football loc");
+        assert_eq!(fb.location_cid, hallway, "football must remain in hallway");
+        assert_eq!(fb.location_surface.as_deref(), Some("hallway"));
+    }
+
+    #[test]
+    fn goal_decomposition_and_autonomous_epistemic_gap_resolution_work() {
+        let dim = 32;
+        let mut mem = seed_english_lexicon(dim);
+        let en = LanguageTag::en();
+
+        // Mint an ungrounded provisional concept `'chlorophyll'`.
+        let chloro = mem
+            .insert_concept(
+                SemanticCategory::Unknown,
+                PartOfSpeech::Unknown,
+                None,
+                deterministic_unit_vec(711, dim),
+                None,
+                1,
+            )
+            .expect("chloro");
+        mem.bind_lexeme_hebbian("chlorophyll", en.clone(), chloro, 0.90);
+
+        let mut stack = S2GoalStack::new();
+        let (root_id, subgoals) = stack.decompose_goal(
+            "investigate chlorophyll and forest and verify system status",
+            &mem,
+            &en,
+        );
+        assert!(subgoals.len() >= 3, "expected >= 3 subgoals, got {}", subgoals.len());
+        assert!(
+            stack
+                .active_goals()
+                .iter()
+                .filter(|g| g.parent_id == Some(root_id))
+                .count()
+                >= 3
+        );
+        assert!(matches!(
+            stack.active_goal().map(|g| &g.kind),
+            Some(GoalKind::EpistemicGap { surface, .. }) if surface == "chlorophyll"
+        ));
+
+        let local_corpus = [
+            "In plant biology, chlorophyll is a tree pigment that absorbs sunlight.",
+            "Forests depend on water and sunlight.",
+        ];
+        let res = stack.resolve_epistemic_gap_locally(
+            &mut mem,
+            chloro,
+            "chlorophyll",
+            &en,
+            &local_corpus,
+            2,
+        );
+        assert!(res.resolved, "expected autonomous local corpus gap resolution");
+        assert!(res.completed_goal_id.is_some());
+        assert!(res.learned_relation.is_some());
+    }
+
+    #[test]
+    fn variable_relational_schema_induction_predicts_held_out_triples_above_80_percent() {
+        let dim = 32;
+        let mut mem = AssociativeMemory::new(dim);
+        let en = LanguageTag::en();
+
+        let mk = |m: &mut AssociativeMemory, name: &str, seed: u64| -> ConceptId {
+            let cid = m
+                .insert_concept(
+                    SemanticCategory::PhysicalObject,
+                    PartOfSpeech::Noun,
+                    Some(name.to_string()),
+                    deterministic_unit_vec(seed, dim),
+                    None,
+                    0,
+                )
+                .expect("insert");
+            m.bind_lexeme_hebbian(name, en.clone(), cid, 0.95);
+            cid
+        };
+
+        // 6 training chains: x_i --PartOf--> y_i --LocatedIn--> z_i  AND  x_i --LocatedIn--> z_i
+        for i in 0..6u64 {
+            let x = mk(&mut mem, &format!("part_{i}"), 100 + i * 3);
+            let y = mk(&mut mem, &format!("room_{i}"), 101 + i * 3);
+            let z = mk(&mut mem, &format!("city_{i}"), 102 + i * 3);
+            mem.learn_relation_with_source(x, SemanticRelationKind::PartOf, y, 0.92, 1, RelationSource::HumanDirect);
+            mem.learn_relation_with_source(y, SemanticRelationKind::LocatedIn, z, 0.92, 1, RelationSource::HumanDirect);
+            mem.learn_relation_with_source(x, SemanticRelationKind::LocatedIn, z, 0.92, 1, RelationSource::HumanDirect);
+        }
+
+        // 5 held-out test chains: x_t --PartOf--> y_t --LocatedIn--> z_t (NO direct x_t -> z_t!)
+        let mut held_out = Vec::new();
+        for i in 0..5u64 {
+            let x = mk(&mut mem, &format!("test_part_{i}"), 500 + i * 3);
+            let y = mk(&mut mem, &format!("test_room_{i}"), 501 + i * 3);
+            let z = mk(&mut mem, &format!("test_city_{i}"), 502 + i * 3);
+            mem.learn_relation_with_source(x, SemanticRelationKind::PartOf, y, 0.92, 1, RelationSource::HumanDirect);
+            mem.learn_relation_with_source(y, SemanticRelationKind::LocatedIn, z, 0.92, 1, RelationSource::HumanDirect);
+            held_out.push((x, z));
+        }
+
+        let schemas = AbstractReasoner::induce_relational_schemas(&mem, 3, 0.75);
+        assert!(
+            schemas.iter().any(|r| matches!(
+                r.kind,
+                RelationalSchemaKind::Chain2Hop {
+                    rel1: SemanticRelationKind::PartOf,
+                    rel2: SemanticRelationKind::LocatedIn,
+                    head: SemanticRelationKind::LocatedIn
+                }
+            )),
+            "expected PartOf & LocatedIn => LocatedIn schema, got {schemas:?}"
+        );
+
+        let mut correct = 0usize;
+        for (x, gold_z) in &held_out {
+            let preds = AbstractReasoner::predict_from_schemas(
+                &mem,
+                &schemas,
+                *x,
+                Some(SemanticRelationKind::LocatedIn),
+                true,
+            );
+            if preds.first().is_some_and(|p| p.target == *gold_z) {
+                correct += 1;
+            }
+        }
+        let prec = correct as f32 / held_out.len() as f32;
+        assert!(prec >= 0.80, "expected held-out precision >= 0.80, got {prec:.2}");
+    }
+
+    #[test]
+    fn causal_hypothesis_and_counterfactual_intervention_separate_supported_refuted_unknown() {
+        let dim = 32;
+        let mut mem = seed_english_lexicon(dim);
+        let en = LanguageTag::en();
+
+        let rain = mem
+            .insert_concept(SemanticCategory::Abstract, PartOfSpeech::Noun, Some("rain".into()), deterministic_unit_vec(801, dim), None, 0)
+            .expect("rain");
+        let wet = mem
+            .insert_concept(SemanticCategory::Property, PartOfSpeech::Adjective, Some("wet".into()), deterministic_unit_vec(802, dim), None, 0)
+            .expect("wet");
+        let dry = mem
+            .insert_concept(SemanticCategory::Property, PartOfSpeech::Adjective, Some("dry".into()), deterministic_unit_vec(803, dim), None, 0)
+            .expect("dry");
+        let slip = mem
+            .insert_concept(SemanticCategory::Action, PartOfSpeech::Verb, Some("slip".into()), deterministic_unit_vec(804, dim), None, 0)
+            .expect("slip");
+        let cloud = mem
+            .insert_concept(SemanticCategory::PhysicalObject, PartOfSpeech::Noun, Some("cloud".into()), deterministic_unit_vec(805, dim), None, 0)
+            .expect("cloud");
+
+        mem.bind_lexeme_hebbian("rain", en.clone(), rain, 0.95);
+        mem.bind_lexeme_hebbian("wet", en.clone(), wet, 0.95);
+        mem.bind_lexeme_hebbian("dry", en.clone(), dry, 0.95);
+        mem.bind_lexeme_hebbian("slip", en.clone(), slip, 0.95);
+        mem.bind_lexeme_hebbian("cloud", en.clone(), cloud, 0.95);
+
+        mem.learn_relation_with_source(rain, SemanticRelationKind::Causes, wet, 0.92, 1, RelationSource::HumanDirect);
+        mem.learn_relation_with_source(wet, SemanticRelationKind::Causes, slip, 0.90, 1, RelationSource::HumanDirect);
+        mem.learn_relation_with_source(wet, SemanticRelationKind::Antonym, dry, 0.95, 1, RelationSource::Dictionary);
+
+        // Supported
+        let sup = AbstractReasoner::test_hypothesis(&mem, rain, SemanticRelationKind::Causes, slip, 3, &en);
+        assert!(matches!(sup, HypothesisVerdict::Supported { .. }));
+
+        // Refuted (inherited antonym: rain Causes wet, wet Antonym dry => rain Causes dry is Refuted)
+        let refut = AbstractReasoner::test_hypothesis(&mem, rain, SemanticRelationKind::Causes, dry, 3, &en);
+        assert!(matches!(refut, HypothesisVerdict::Refuted { .. }));
+
+        // Unknown
+        let unk = AbstractReasoner::test_hypothesis(&mem, cloud, SemanticRelationKind::Causes, slip, 3, &en);
+        assert!(matches!(unk, HypothesisVerdict::Unknown));
+
+        // Counterfactual intervention: do(wet = absent) severs rain -> slip
+        let cf = AbstractReasoner::test_counterfactual_intervention(
+            &mem,
+            rain,
+            wet,
+            slip,
+            SemanticRelationKind::Causes,
+            3,
+            &en,
+        );
+        assert!(cf.necessary_mediator);
+        assert!(matches!(cf.intervened_verdict, HypothesisVerdict::Refuted { .. }));
+    }
+
+    #[test]
+    fn active_inference_tool_selector_invokes_safe_and_blocks_unsafe_and_overload() {
+        let exec = SandboxedCommandExecutor::default();
+        let safe_req = AgentCommandRequest {
+            program: "echo".to_string(),
+            args: vec!["ai_tool_ok".to_string()],
+        };
+        let (act_ok, res_ok) = ActiveInferenceToolSelector::decide_and_execute(&exec, &safe_req, 0.85, 0.0, 0.0);
+        assert!(matches!(act_ok, CognitiveAction::InvokeTool { allowed: true, .. }));
+        assert_eq!(res_ok.expect("res").stdout.trim(), "ai_tool_ok");
+
+        let unsafe_req = AgentCommandRequest {
+            program: "rm".to_string(),
+            args: vec!["-rf".to_string(), "/".to_string()],
+        };
+        let (act_bad, res_bad) = ActiveInferenceToolSelector::decide_and_execute(&exec, &unsafe_req, 0.95, 0.0, 0.0);
+        assert!(matches!(act_bad, CognitiveAction::InvokeTool { allowed: false, .. }));
+        assert!(!res_bad.expect("blocked").allowed);
+
+        // Overload pain must also inhibit tool execution even for allowlisted commands.
+        let (act_ov, _) = ActiveInferenceToolSelector::decide_and_execute(&exec, &safe_req, 0.95, 0.2, 0.80);
+        assert!(matches!(act_ov, CognitiveAction::InvokeTool { allowed: false, .. }));
     }
 }

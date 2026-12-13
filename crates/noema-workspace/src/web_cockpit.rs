@@ -682,6 +682,12 @@ fn summarize_action(a: &CognitiveAction) -> String {
             ..
         } => format!("ReviseBelief('{surface}': {old_category:?} -> {new_category:?} via {reason})"),
         CognitiveAction::AskQuestion { question, .. } => format!("AskQuestion(\"{question}\")"),
+        CognitiveAction::InvokeTool {
+            program,
+            allowed,
+            expected_free_energy,
+            ..
+        } => format!("InvokeTool('{program}', allowed={allowed}, G={expected_free_energy:.2})"),
         other => format!("{other:?}"),
     }
 }

@@ -653,6 +653,14 @@ pub enum CognitiveAction {
         new_category: SemanticCategory,
         reason: String,
     },
+    /// Active Inference tool/command invocation gated by `SandboxedCommandExecutor` (`M43`).
+    InvokeTool {
+        program: String,
+        args: Vec<String>,
+        allowed: bool,
+        output: String,
+        expected_free_energy: f32,
+    },
 }
 
 /// Live telemetry ("EEG") emitted by each tick of the continuous cognitive loop.
@@ -1667,6 +1675,21 @@ mod tests {
         let encoded = serde_json::to_string(&action).expect("serialize AskQuestion");
         let decoded: CognitiveAction =
             serde_json::from_str(&encoded).expect("deserialize AskQuestion");
+        assert_eq!(decoded, action);
+    }
+
+    #[test]
+    fn invoke_tool_action_roundtrips_json() {
+        let action = CognitiveAction::InvokeTool {
+            program: "echo".to_string(),
+            args: vec!["noema_ok".to_string()],
+            allowed: true,
+            output: "noema_ok".to_string(),
+            expected_free_energy: -0.65,
+        };
+        let encoded = serde_json::to_string(&action).expect("serialize InvokeTool");
+        let decoded: CognitiveAction =
+            serde_json::from_str(&encoded).expect("deserialize InvokeTool");
         assert_eq!(decoded, action);
     }
 

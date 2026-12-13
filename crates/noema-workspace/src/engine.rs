@@ -585,6 +585,56 @@ impl CognitiveEngine {
         self.pending_clarification.as_ref()
     }
 
+    /// Active Inference tool/command action primitive (`M43`): computes Expected Free Energy
+    /// against `SandboxedCommandExecutor` and current affect state (`pain`, `overload_pain`),
+    /// safely invoking allowlisted commands while blocking unsafe or overload invocations.
+    pub fn decide_and_invoke_tool(
+        &mut self,
+        req: &crate::reasoning::AgentCommandRequest,
+        expected_info_gain: f32,
+    ) -> (CognitiveAction, Option<crate::reasoning::AgentCommandResult>) {
+        let aff = self.affect.last_snapshot();
+        let exec = crate::reasoning::SandboxedCommandExecutor::default();
+        crate::reasoning::ActiveInferenceToolSelector::decide_and_execute(
+            &exec,
+            req,
+            expected_info_gain,
+            aff.pain,
+            aff.overload_pain,
+        )
+    }
+
+    /// Autonomously resolves an `AskQuestion` / `EpistemicGap` subgoal using local dictionary/memory
+    /// definitions and local corpus passages (`M43`), syncing any updated concept rows to VRAM.
+    pub fn resolve_curiosity_gap_autonomously(
+        &mut self,
+        goal_stack: &mut crate::reasoning::S2GoalStack,
+        target: ConceptId,
+        surface: &str,
+        local_corpus: &[&str],
+    ) -> crate::reasoning::AutonomousGapResolution {
+        let lang = self.preferred_lang.clone();
+        let res = goal_stack.resolve_epistemic_gap_locally(
+            &mut self.memory,
+            target,
+            surface,
+            &lang,
+            local_corpus,
+            self.epoch,
+        );
+        if res.resolved {
+            self.vram_index.sync_modified_rows(&mut self.memory);
+            if self
+                .pending_clarification
+                .as_ref()
+                .is_some_and(|p| p.concept_id == res.target)
+            {
+                self.pending_clarification = None;
+            }
+        }
+        res
+    }
+
     /// Hot-swaps an external encoder for `modality` without core retraining (`M31`/`M40`):
     /// fits a closed-form [`AlignedEncoderBridge`], runs [`semantic_drift_compensation`] on stored
     /// modality prototypes, installs the zero-residual bridge into [`PerceptualAdapterBank`],

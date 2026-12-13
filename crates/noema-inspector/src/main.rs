@@ -718,6 +718,9 @@ impl InspectorApp {
                 } => notes.push(format!(
                     "+ReviseBelief('{surface}': {old_category:?}->{new_category:?})"
                 )),
+                CognitiveAction::InvokeTool {
+                    program, allowed, ..
+                } => notes.push(format!("+InvokeTool('{program}', allowed={allowed})")),
                 _ => {}
             }
         }
