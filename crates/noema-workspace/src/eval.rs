@@ -1853,6 +1853,7 @@ fn eval_babi_benchmark(
                 dev.clone(),
             );
             live_probe.set_host_fast_path(true);
+            live_probe.isolate_context_boundary();
             let live_snap = live_probe.snapshot_for_eval();
             let live_cap = 10usize.min(cap);
             let mut lq_total = 0usize;

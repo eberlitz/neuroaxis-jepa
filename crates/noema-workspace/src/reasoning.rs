@@ -17,8 +17,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::Command;
 
 use noema_core::{
-    ConceptId, LanguageTag, PartOfSpeech, SemanticCategory, SemanticRelationKind,
-    cosine_similarity, l2_norm, l2_normalize,
+    ConceptId, EpisodeActionRole, LanguageTag, PartOfSpeech, SemanticCategory,
+    SemanticRelationKind, cosine_similarity, l2_norm, l2_normalize,
 };
 use noema_memory::{AssociativeMemory, EpisodicTrace};
 use serde::{Deserialize, Serialize};
@@ -224,6 +224,23 @@ pub struct EpisodicWorldState {
     pub held_by: HashMap<ConceptId, ConceptId>,
     /// Last `LivingBeing` carrier associated with an object (for human-readable explanation).
     pub last_carrier: HashMap<ConceptId, ConceptId>,
+    /// Episodic surface form heard for each entity's latest location (`Tulving 1972`, e.g. `"cinema"` vs `"film"`).
+    pub entity_location_surfaces: HashMap<ConceptId, String>,
+    /// Episodic surface form heard for each agent (`e.g. "john"` vs `"toilet"`).
+    pub agent_surfaces: HashMap<ConceptId, String>,
+    /// Maps lowercase episodic surface (`"john"`, `"sandra"`, `"apple"`) -> latest canonical `ConceptId`.
+    pub surface_to_entity: HashMap<String, ConceptId>,
+}
+
+/// Detailed episodic location resolution returned by [`resolve_episodic_entity_location_detailed`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct EpisodicLocationMatch {
+    pub location_cid: ConceptId,
+    pub epoch: u64,
+    pub weight: f32,
+    pub carrier: Option<ConceptId>,
+    pub location_surface: Option<String>,
+    pub carrier_surface: Option<String>,
 }
 
 fn episode_top_world_entity(
@@ -243,32 +260,81 @@ fn episode_top_world_entity(
     best
 }
 
-/// Replays `memory.episodes()` chronologically in `lang` to reconstruct entity locations and
-/// carrier-object transfers (`Locate`, `Acquire`, `Release`), cleanly ignoring unanswered question
-/// episodes and unifying provisional mid-story sense fissions onto their canonical entities.
-pub fn trace_episodic_world_state_in_lang(
+/// Replays `memory.episodes()` chronologically in `lang` (optionally filtered to a single
+/// `document_seq`) to reconstruct entity locations and carrier-object transfers (`Locate`,
+/// `Acquire`, `Release`), preferring construction-grammar `EpisodeRoles` when present (`M39`).
+pub fn trace_episodic_world_state_with_doc_filter(
     memory: &AssociativeMemory,
     lang: &LanguageTag,
+    doc_seq_filter: Option<u64>,
 ) -> EpisodicWorldState {
     let mut state = EpisodicWorldState::default();
 
+    let canonical_role_cid = |raw: ConceptId| -> ConceptId {
+        resolve_world_entity_sense(memory, lang, raw)
+            .map(|(c, _)| c)
+            .unwrap_or_else(|| memory.canonical_id(raw))
+    };
+
     for ep in memory.episodes() {
-        let agent = episode_top_world_entity(memory, lang, ep, SemanticCategory::LivingBeing);
-        let location = episode_top_world_entity(memory, lang, ep, SemanticCategory::Location);
-        let object = episode_top_world_entity(memory, lang, ep, SemanticCategory::PhysicalObject);
+        if let Some(ds) = doc_seq_filter {
+            if ep.document_seq != ds {
+                continue;
+            }
+        }
+
+        let agent = ep
+            .roles
+            .agent
+            .map(|c| (canonical_role_cid(c), 1.0f32))
+            .or_else(|| episode_top_world_entity(memory, lang, ep, SemanticCategory::LivingBeing));
+        let location = ep
+            .roles
+            .location
+            .map(|c| (canonical_role_cid(c), 1.0f32))
+            .or_else(|| episode_top_world_entity(memory, lang, ep, SemanticCategory::Location));
+        let object = ep
+            .roles
+            .object
+            .map(|c| (canonical_role_cid(c), 1.0f32))
+            .or_else(|| episode_top_world_entity(memory, lang, ep, SemanticCategory::PhysicalObject));
+
+        if let (Some((agent_cid, _)), Some(ref surf)) = (agent, &ep.roles.agent_surface) {
+            state.agent_surfaces.insert(agent_cid, surf.clone());
+            state
+                .surface_to_entity
+                .insert(surf.to_ascii_lowercase(), agent_cid);
+        }
+        if let (Some((obj_cid, _)), Some(ref surf)) = (object, &ep.roles.object_surface) {
+            state
+                .surface_to_entity
+                .insert(surf.to_ascii_lowercase(), obj_cid);
+        }
 
         // Skip episodes with neither a Location nor an (Agent, Object) interaction (e.g. questions).
         if location.is_none() && !(agent.is_some() && object.is_some()) {
             continue;
         }
 
-        let role = classify_episode_action_role_in_lang(memory, lang, ep);
+        let role = match ep.roles.action_role {
+            EpisodeActionRole::Acquire => ActionRole::Acquire,
+            EpisodeActionRole::Release => ActionRole::Release,
+            EpisodeActionRole::Move => ActionRole::Neutral,
+            EpisodeActionRole::Neutral => classify_episode_action_role_in_lang(memory, lang, ep),
+        };
 
         // 1. Agent movement to a Location carries all currently held objects along.
         if let (Some((agent_cid, _)), Some((loc_cid, loc_w))) = (agent, location) {
             state
                 .entity_locations
                 .insert(agent_cid, (loc_cid, ep.origin_epoch, loc_w));
+            if let Some(ref lsurf) = ep.roles.location_surface {
+                state
+                    .entity_location_surfaces
+                    .insert(agent_cid, lsurf.clone());
+            } else {
+                state.entity_location_surfaces.remove(&agent_cid);
+            }
             let carried: Vec<ConceptId> = state
                 .held_by
                 .iter()
@@ -278,6 +344,13 @@ pub fn trace_episodic_world_state_in_lang(
                 state
                     .entity_locations
                     .insert(obj_cid, (loc_cid, ep.origin_epoch, loc_w));
+                if let Some(ref lsurf) = ep.roles.location_surface {
+                    state
+                        .entity_location_surfaces
+                        .insert(obj_cid, lsurf.clone());
+                } else {
+                    state.entity_location_surfaces.remove(&obj_cid);
+                }
             }
         }
 
@@ -290,10 +363,18 @@ pub fn trace_episodic_world_state_in_lang(
                     state
                         .entity_locations
                         .insert(obj_cid, (agent_loc, ep.origin_epoch, agent_w));
+                    if let Some(lsurf) = state.entity_location_surfaces.get(&agent_cid).cloned() {
+                        state.entity_location_surfaces.insert(obj_cid, lsurf);
+                    }
                 } else if let Some((loc_cid, loc_w)) = location {
                     state
                         .entity_locations
                         .insert(obj_cid, (loc_cid, ep.origin_epoch, loc_w));
+                    if let Some(ref lsurf) = ep.roles.location_surface {
+                        state
+                            .entity_location_surfaces
+                            .insert(obj_cid, lsurf.clone());
+                    }
                 }
                 state.held_by.remove(&obj_cid);
             } else {
@@ -303,10 +384,18 @@ pub fn trace_episodic_world_state_in_lang(
                     state
                         .entity_locations
                         .insert(obj_cid, (agent_loc, ep.origin_epoch, agent_w));
+                    if let Some(lsurf) = state.entity_location_surfaces.get(&agent_cid).cloned() {
+                        state.entity_location_surfaces.insert(obj_cid, lsurf);
+                    }
                 } else if let Some((loc_cid, loc_w)) = location {
                     state
                         .entity_locations
                         .insert(obj_cid, (loc_cid, ep.origin_epoch, loc_w));
+                    if let Some(ref lsurf) = ep.roles.location_surface {
+                        state
+                            .entity_location_surfaces
+                            .insert(obj_cid, lsurf.clone());
+                    }
                 }
             }
         } else if let (None, Some((obj_cid, _)), Some((loc_cid, loc_w))) = (agent, object, location)
@@ -315,6 +404,13 @@ pub fn trace_episodic_world_state_in_lang(
             state
                 .entity_locations
                 .insert(obj_cid, (loc_cid, ep.origin_epoch, loc_w));
+            if let Some(ref lsurf) = ep.roles.location_surface {
+                state
+                    .entity_location_surfaces
+                    .insert(obj_cid, lsurf.clone());
+            } else {
+                state.entity_location_surfaces.remove(&obj_cid);
+            }
             state.held_by.remove(&obj_cid);
         }
     }
@@ -322,11 +418,90 @@ pub fn trace_episodic_world_state_in_lang(
     state
 }
 
+/// Replays `memory.episodes()` chronologically in `lang` to reconstruct entity locations and
+/// carrier-object transfers (`Locate`, `Acquire`, `Release`), cleanly ignoring unanswered question
+/// episodes and unifying provisional mid-story sense fissions onto their canonical entities.
+pub fn trace_episodic_world_state_in_lang(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+) -> EpisodicWorldState {
+    trace_episodic_world_state_with_doc_filter(memory, lang, None)
+}
+
 /// Replays `memory.episodes()` chronologically to reconstruct entity locations and carrier-object
 /// transfers (`Locate`, `Acquire`, `Release`), cleanly ignoring unanswered question episodes.
 pub fn trace_episodic_world_state(memory: &AssociativeMemory) -> EpisodicWorldState {
     let en = LanguageTag::en();
     trace_episodic_world_state_in_lang(memory, &en)
+}
+
+/// Resolves the latest episodic location with preserved episodic surface forms (`Tulving 1972`).
+/// When `current_doc_only` is `true`, searches strictly within `memory.current_document_seq()`.
+pub fn resolve_episodic_entity_location_detailed(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    all_targets: &[ConceptId],
+    entity_surface: Option<&str>,
+    current_doc_only: bool,
+) -> Option<EpisodicLocationMatch> {
+    let lookup_in_state = |state: &EpisodicWorldState| -> Option<EpisodicLocationMatch> {
+        let mut candidates: Vec<ConceptId> = Vec::with_capacity(all_targets.len() + 1);
+        for &raw_t in all_targets {
+            let t = resolve_world_entity_sense(memory, lang, raw_t)
+                .map(|(c, _)| c)
+                .unwrap_or_else(|| memory.canonical_id(raw_t));
+            if !candidates.contains(&t) {
+                candidates.push(t);
+            }
+        }
+        if let Some(surf) = entity_surface {
+            let low = surf.trim().to_ascii_lowercase();
+            if let Some(&scid) = state.surface_to_entity.get(&low) {
+                if !candidates.contains(&scid) {
+                    candidates.push(scid);
+                }
+            }
+        }
+        let mut best: Option<EpisodicLocationMatch> = None;
+        for t in candidates {
+            if let Some(&(loc_cid, loc_epoch, loc_w)) = state.entity_locations.get(&t) {
+                let carrier = state
+                    .held_by
+                    .get(&t)
+                    .copied()
+                    .or_else(|| state.last_carrier.get(&t).copied());
+                let loc_surface = state.entity_location_surfaces.get(&t).cloned();
+                let carrier_surface = carrier.and_then(|c| state.agent_surfaces.get(&c).cloned());
+                if best.as_ref().is_none_or(|b| loc_epoch > b.epoch) {
+                    best = Some(EpisodicLocationMatch {
+                        location_cid: loc_cid,
+                        epoch: loc_epoch,
+                        weight: loc_w,
+                        carrier,
+                        location_surface: loc_surface,
+                        carrier_surface,
+                    });
+                }
+            }
+        }
+        best
+    };
+
+    let cur_doc = memory.current_document_seq();
+    if cur_doc > 0 {
+        let doc_state = trace_episodic_world_state_with_doc_filter(memory, lang, Some(cur_doc));
+        if let Some(hit) = lookup_in_state(&doc_state) {
+            return Some(hit);
+        }
+        if current_doc_only {
+            return None;
+        }
+    } else if current_doc_only {
+        return None;
+    }
+
+    let full_state = trace_episodic_world_state_with_doc_filter(memory, lang, None);
+    lookup_in_state(&full_state)
 }
 
 /// Resolves the latest episodic location `(loc_cid, loc_epoch, loc_w, carrier_opt)` for any
@@ -337,24 +512,8 @@ pub fn resolve_episodic_entity_location_in_lang(
     lang: &LanguageTag,
     all_targets: &[ConceptId],
 ) -> Option<(ConceptId, u64, f32, Option<ConceptId>)> {
-    let state = trace_episodic_world_state_in_lang(memory, lang);
-    let mut best: Option<(ConceptId, u64, f32, Option<ConceptId>)> = None;
-    for &raw_t in all_targets {
-        let t = resolve_world_entity_sense(memory, lang, raw_t)
-            .map(|(c, _)| c)
-            .unwrap_or_else(|| memory.canonical_id(raw_t));
-        if let Some(&(loc_cid, loc_epoch, loc_w)) = state.entity_locations.get(&t) {
-            let carrier = state
-                .held_by
-                .get(&t)
-                .copied()
-                .or_else(|| state.last_carrier.get(&t).copied());
-            if best.is_none_or(|(_, be, _, _)| loc_epoch > be) {
-                best = Some((loc_cid, loc_epoch, loc_w, carrier));
-            }
-        }
-    }
-    best
+    resolve_episodic_entity_location_detailed(memory, lang, all_targets, None, false)
+        .map(|m| (m.location_cid, m.epoch, m.weight, m.carrier))
 }
 
 /// Resolves the latest episodic location `(loc_cid, loc_epoch, loc_w, carrier_opt)` for any

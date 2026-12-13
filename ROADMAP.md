@@ -515,5 +515,12 @@ Every Phase 6 milestone is additive or strictly bug-fixing, preserves `noema`'s 
   3. Restricted `eval_sugarcrepe_benchmark` strictly to unseen `coco.test` images (`unseen_only = true`) and added a per-story rolled-back `live_mem(n=40)` `bAbI` probe directly on the cloned 37,209-concept live mind.
 - **Verified:** `273/273` workspace tests, `0` clippy warnings, **`SugarCrepe(n=740, unseen=true) = 57.03%`** (all 7 subsets `> 50%`), `bAbI scratch = 100.00%/100.00%` & `live_mem(n=40) = 20.00%` (surfacing a real live-mind episodic/epoch gap), `curriculum-demo` (`rollbacks=0`, `domains=1.000`), `noema-inspector --smoke-test` PASS, `Composite 100.0`.
 
+## Milestone 39 — Role-Grounded Episodic World-State Tracking & Real-Mind Discourse Comprehension *(Completed)*
+- **Goal:** Resolve the full-mind episodic reasoning & coreference gap surfaced by M38 (`live_mem(n=40) = 20.00%`) using general construction-grammar thematic roles (`Fillmore 1968`, `Goldberg 1995`) and episodic-vs-semantic separation (`Tulving 1972`, `D-021`).
+- **Delivered:**
+  1. Added CBOR-v4-compatible `EpisodeActionRole` & `EpisodeRoles` (`noema-core`), `EpisodicTrace::{document_seq, roles}`, `current_document_seq()`, `last_observed_epoch()`, and `set_latest_episode_roles` (`noema-memory`).
+  2. Implemented `extract_episode_roles` (`specialists.rs`), `DiscourseMemory::observe_active_with_roles` (`discourse.rs`), monotonic `CognitiveEngine::new` epoch initialization (`engine.rs`), document-scoped `trace_episodic_world_state_with_doc_filter` / `resolve_episodic_entity_location_detailed` (`reasoning.rs`), and current-document episodic precedence + surface preservation in `qa.rs`.
+- **Verified:** `276/276` workspace tests, `0` clippy warnings, **`bAbI live_mem(n=40)` jumped `20.00% -> 87.50%` (+67.50%)** on full 37,209-concept `data/sessions/live` (zero hardcoded vocab, per-story rollback), `bAbI scratch 100.00%/100.00%`, `SugarCrepe(n=740, unseen=true) = 57.03%`, `curriculum-demo` (`rollbacks=0`, `domains=1.000`), `noema-inspector --smoke-test` PASS, `Composite 100.0` (`0` regressions).
+
 ## Optional Interactive Track — Live Local LLM Talker (`llama-server` / `ollama`) + Guarded Inner Voice
 - Connect a local `7B–14B` OpenAI-compatible server alongside `data/sessions/live` (`~85 MiB` VRAM) via `--talker-url` + `--inner-voice` across `chat`, `daemon`, `noema-inspector`, and MCP for fluent EN/PT verbalization and live reflective inner-voice priming.

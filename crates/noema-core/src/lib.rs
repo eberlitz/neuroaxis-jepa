@@ -229,6 +229,49 @@ pub enum SemanticCategory {
     Unknown,
 }
 
+/// Thematic event action role extracted from an utterance's construction grammar (`M39`, `R-059`, `R-061`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EpisodeActionRole {
+    #[default]
+    Neutral,
+    Move,
+    Acquire,
+    Release,
+}
+
+/// Construction-grammar thematic roles & episodic surface bindings attached to an `EpisodicTrace`
+/// (`Fillmore 1968`, `Tulving 1972`, `Goldberg 1995`, `M39`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpisodeRoles {
+    #[serde(default)]
+    pub agent: Option<ConceptId>,
+    #[serde(default)]
+    pub agent_surface: Option<String>,
+    #[serde(default)]
+    pub object: Option<ConceptId>,
+    #[serde(default)]
+    pub object_surface: Option<String>,
+    #[serde(default)]
+    pub location: Option<ConceptId>,
+    #[serde(default)]
+    pub location_surface: Option<String>,
+    #[serde(default)]
+    pub action_role: EpisodeActionRole,
+    #[serde(default)]
+    pub temporal_rank: Option<i8>,
+}
+
+impl EpisodeRoles {
+    /// Returns `true` when no thematic role, surface binding, or temporal anchor was populated.
+    pub fn is_empty(&self) -> bool {
+        self.agent.is_none()
+            && self.object.is_none()
+            && self.location.is_none()
+            && self.action_role == EpisodeActionRole::Neutral
+            && self.temporal_rank.is_none()
+    }
+}
+
 /// Ontological relation kind between grounded concepts (e.g. from WordNet).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SemanticRelationKind {

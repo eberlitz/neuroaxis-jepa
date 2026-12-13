@@ -170,6 +170,13 @@ impl CognitiveEngine {
         let perceptual_adapters = PerceptualAdapterBank::new();
         let plasticity = SleepPlasticityEngine::new(config.dim, SleepPlasticityConfig::default());
         let retention_gate = SleepRetentionGate::new(SleepRetentionConfig::default());
+        let initial_epoch = memory
+            .episodes()
+            .iter()
+            .map(|e| e.origin_epoch)
+            .max()
+            .unwrap_or(0)
+            .max(memory.last_observed_epoch());
         let now_unix = current_unix_secs();
         let prev_obs = memory.last_observed_unix_secs();
         let initial_gap = if prev_obs > 0 && now_unix > prev_obs {
@@ -235,7 +242,7 @@ impl CognitiveEngine {
             pending_goal_progress: 0.0,
             pending_empowerment: 0.5,
             host_fast_path: None,
-            epoch: 0,
+            epoch: initial_epoch,
             device: infer_device,
         }
     }
@@ -1244,6 +1251,7 @@ impl CognitiveEngine {
         let mut visual_part: Option<Vec<f32>> = None;
         let mut qa_answer: Option<MemoryQaResult> = None;
         let mut negation_summary: Option<String> = None;
+        let mut latest_episode_roles: Option<noema_core::EpisodeRoles> = None;
         let mut reasoning_chain: Vec<(ConceptId, SemanticRelationKind, ConceptId)> = Vec::new();
         let mut epoch_modalities: Vec<ModalityId> = Vec::new();
 
@@ -1317,6 +1325,9 @@ impl CognitiveEngine {
                     actions.extend(analysis.actions);
                     syntactic_vec = analysis.syntactic_vec;
                     unknown_ratio = analysis.unknown_ratio;
+                    if !analysis.episode_roles.is_empty() {
+                        latest_episode_roles = Some(analysis.episode_roles);
+                    }
 
                     for (cid, _, _) in coref_binds {
                         if let Some((_, cur_w)) = direct_active.iter_mut().find(|(id, _)| *id == cid) {
@@ -1424,6 +1435,9 @@ impl CognitiveEngine {
                 actions.extend(syn.actions);
                 syntactic_vec = syn.syntactic_vec;
                 unknown_ratio = syn.unknown_ratio;
+                if !syn.episode_roles.is_empty() {
+                    latest_episode_roles = Some(syn.episode_roles);
+                }
                 visual_part = Some(vis_norm);
             }
             SensoryInput::PerceptualFrame(_) | SensoryInput::MultiFrame(_) => {
@@ -1604,6 +1618,9 @@ impl CognitiveEngine {
                             actions.extend(syn.actions);
                             syn_vecs.push(syn.syntactic_vec);
                             unk_sum += syn.unknown_ratio;
+                            if !syn.episode_roles.is_empty() {
+                                latest_episode_roles = Some(syn.episode_roles);
+                            }
                             text_cnt += 1;
                         }
                     }
@@ -1906,6 +1923,9 @@ impl CognitiveEngine {
                 pre_affect_snap.valence,
                 pre_affect_snap.pain,
             );
+            if let Some(ref roles) = latest_episode_roles {
+                self.memory.set_latest_episode_roles(roles.clone());
+            }
             self.vram_index
                 .push_episode_with_timestamp(&sensory_vec, now_unix_secs);
         }
@@ -2692,8 +2712,12 @@ impl CognitiveEngine {
             && !direct_active.is_empty()
             && qa_answer.as_ref().is_none_or(|q| q.grounded)
         {
-            self.discourse_memory
-                .observe_active(&self.memory, &direct_active, &self.preferred_lang);
+            self.discourse_memory.observe_active_with_roles(
+                &self.memory,
+                &direct_active,
+                latest_episode_roles.as_ref(),
+                &self.preferred_lang,
+            );
         }
 
         let materialized_now = actions.iter().any(|a| {

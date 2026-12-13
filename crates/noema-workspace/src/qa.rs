@@ -1520,27 +1520,35 @@ pub fn try_answer_memory_query_at(
             true,
         ),
         MemoryQueryKind::WhereLocated { surface, target } => {
-            let static_res = answer_typed_chain_query(
-                memory,
-                &query_lang,
-                &kind,
-                surface,
-                *target,
-                &[
-                    SemanticRelationKind::LocatedIn,
-                    SemanticRelationKind::PartOf,
-                    SemanticRelationKind::Meronym,
-                ],
-                false,
-            );
-            if static_res.grounded {
-                static_res
-            } else if let Some(ep_res) =
-                answer_episodic_location(memory, &query_lang, surface, *target)
+            // Current-conversation episodic location takes precedence over static dictionary
+            // PartOf/Meronym edges (e.g. "apple" placed in garden overrides `apple PartOf tree`, M39).
+            if let Some(cur_ep_res) =
+                answer_episodic_location_scoped(memory, &query_lang, surface, *target, true)
             {
-                ep_res
+                cur_ep_res
             } else {
-                static_res
+                let static_res = answer_typed_chain_query(
+                    memory,
+                    &query_lang,
+                    &kind,
+                    surface,
+                    *target,
+                    &[
+                        SemanticRelationKind::LocatedIn,
+                        SemanticRelationKind::PartOf,
+                        SemanticRelationKind::Meronym,
+                    ],
+                    false,
+                );
+                if static_res.grounded {
+                    static_res
+                } else if let Some(ep_res) =
+                    answer_episodic_location_scoped(memory, &query_lang, surface, *target, false)
+                {
+                    ep_res
+                } else {
+                    static_res
+                }
             }
         }
         MemoryQueryKind::WhereLocatedBefore {
@@ -1649,14 +1657,14 @@ fn episode_top_category_concept(
 }
 
 /// Pure temporal-precedence episodic fallback for `WhereLocated`:
-/// 1) Resolves the most recent episode pairing `target` with a `Location`.
-/// 2) For `PhysicalObject` targets without a direct newer location episode, traverses
-///    2-hop carrier co-occurrence (`object -> LivingBeing carrier -> carrier's latest Location`).
-fn answer_episodic_location(
+/// 1) Resolves the most recent episode pairing `target` with a `Location` (preferring `EpisodeRoles`).
+/// 2) For carried objects, traverses carrier co-occurrence (`object -> Agent -> Location`).
+fn answer_episodic_location_scoped(
     memory: &AssociativeMemory,
     lang: &LanguageTag,
     surface: &str,
     target: Option<ConceptId>,
+    current_doc_only: bool,
 ) -> Option<MemoryQaResult> {
     let raw_cid = target?;
     let cid = memory.canonical_id(raw_cid);
@@ -1665,18 +1673,33 @@ fn answer_episodic_location(
         all_targets.insert(0, cid);
     }
     let is_pt = lang.as_str() == "pt";
-    let lbl = clean_label(&memory.label_for(cid, lang));
+    let lbl = if !surface.trim().is_empty() {
+        surface.trim().to_string()
+    } else {
+        clean_label(&memory.label_for(cid, lang))
+    };
 
-    if let Some((loc_cid, loc_epoch, loc_w, carrier_opt)) =
-        crate::reasoning::resolve_episodic_entity_location_in_lang(memory, lang, &all_targets)
-    {
-        let loc_lbl = clean_label(&memory.label_for(loc_cid, lang));
+    if let Some(hit) = crate::reasoning::resolve_episodic_entity_location_detailed(
+        memory,
+        lang,
+        &all_targets,
+        Some(surface),
+        current_doc_only,
+    ) {
+        let loc_cid = hit.location_cid;
+        let loc_epoch = hit.epoch;
+        let loc_w = hit.weight;
+        let loc_lbl = hit
+            .location_surface
+            .unwrap_or_else(|| clean_label(&memory.label_for(loc_cid, lang)));
         let is_physical_obj = memory
             .concept(cid)
             .is_some_and(|n| n.category == SemanticCategory::PhysicalObject);
         let (answer, active_concepts) = if is_physical_obj {
-            if let Some(carrier_cid) = carrier_opt {
-                let carrier_lbl = clean_label(&memory.label_for(carrier_cid, lang));
+            if let Some(carrier_cid) = hit.carrier {
+                let carrier_lbl = hit
+                    .carrier_surface
+                    .unwrap_or_else(|| clean_label(&memory.label_for(carrier_cid, lang)));
                 let ans = if is_pt {
                     format!("{lbl} estava com {carrier_lbl} em {loc_lbl} (época {loc_epoch}).")
                 } else {
@@ -1716,6 +1739,10 @@ fn answer_episodic_location(
             target_concept: Some(cid),
             grounded: true,
         });
+    }
+
+    if current_doc_only {
+        return None;
     }
 
     let latest_direct_loc = memory.episodes().iter().rev().find_map(|ep| {
@@ -1961,56 +1988,123 @@ fn answer_episodic_location_before(
     let mut exclude = ent_targets.clone();
     exclude.extend_from_slice(&ref_targets);
 
-    // Collect every episodic location observation of `ent_targets`, unifying fissioned senses.
-    let mut obs: Vec<(Option<i32>, u64, ConceptId, f32)> = Vec::new();
-    for ep in memory.episodes() {
-        let has_ent = episode_contains_any(memory, ep, &ent_targets)
-            || ep.active_concepts.iter().any(|&(rc, _)| {
-                crate::reasoning::resolve_world_entity_sense(memory, lang, rc)
-                    .is_some_and(|(c, _)| ent_targets.contains(&c))
-            });
-        if !has_ent {
-            continue;
-        }
-        let mut best_loc: Option<(ConceptId, f32)> = None;
-        for &(rc, w) in &ep.active_concepts {
-            if let Some((lc, cat)) = crate::reasoning::resolve_world_entity_sense(memory, lang, rc)
-            {
-                if cat == SemanticCategory::Location
-                    && !ent_targets.contains(&lc)
-                    && best_loc.is_none_or(|(_, bw)| w > bw)
-                {
-                    best_loc = Some((lc, w));
+    // Collect every episodic location observation of `ent_targets`, preferring the current
+    // active document/discourse sequence (`M39`) and `EpisodeRoles` surface bindings.
+    let ent_surf_low = entity_surface.trim().to_ascii_lowercase();
+    let ref_surf_low = ref_surface.trim().to_ascii_lowercase();
+    type LocBeforeObs = (Option<i32>, u64, ConceptId, f32, Option<String>);
+    let collect_obs = |doc_filter: Option<u64>| -> Vec<LocBeforeObs> {
+        let mut out = Vec::new();
+        for ep in memory.episodes() {
+            if let Some(ds) = doc_filter {
+                if ep.document_seq != ds {
+                    continue;
                 }
             }
+            let role_ent_match = ep
+                .roles
+                .agent
+                .is_some_and(|c| ent_targets.contains(&memory.canonical_id(c)))
+                || ep
+                    .roles
+                    .object
+                    .is_some_and(|c| ent_targets.contains(&memory.canonical_id(c)))
+                || ep
+                    .roles
+                    .agent_surface
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&ent_surf_low));
+            let has_ent = role_ent_match
+                || episode_contains_any(memory, ep, &ent_targets)
+                || ep.active_concepts.iter().any(|&(rc, _)| {
+                    crate::reasoning::resolve_world_entity_sense(memory, lang, rc)
+                        .is_some_and(|(c, _)| ent_targets.contains(&c))
+                });
+            if !has_ent {
+                continue;
+            }
+            let (loc_cid, loc_w, loc_surf) = if let Some(rloc) = ep.roles.location {
+                let lc = crate::reasoning::resolve_world_entity_sense(memory, lang, rloc)
+                    .map(|(c, _)| c)
+                    .unwrap_or_else(|| memory.canonical_id(rloc));
+                (lc, 1.0f32, ep.roles.location_surface.clone())
+            } else {
+                let mut best_loc: Option<(ConceptId, f32)> = None;
+                for &(rc, w) in &ep.active_concepts {
+                    if let Some((lc, cat)) =
+                        crate::reasoning::resolve_world_entity_sense(memory, lang, rc)
+                    {
+                        if cat == SemanticCategory::Location
+                            && !ent_targets.contains(&lc)
+                            && best_loc.is_none_or(|(_, bw)| w > bw)
+                        {
+                            best_loc = Some((lc, w));
+                        }
+                    }
+                }
+                let Some((lc, lw)) = best_loc.or_else(|| {
+                    episode_top_category_concept(memory, ep, SemanticCategory::Location, &ent_targets)
+                }) else {
+                    continue;
+                };
+                (lc, lw, None)
+            };
+            let t_rank = ep
+                .roles
+                .temporal_rank
+                .map(i32::from)
+                .or_else(|| episode_temporal_order_rank(memory, lang, ep));
+            out.push((t_rank, ep.origin_epoch, loc_cid, loc_w, loc_surf));
         }
-        let Some((loc_cid, loc_w)) = best_loc.or_else(|| {
-            episode_top_category_concept(memory, ep, SemanticCategory::Location, &ent_targets)
-        }) else {
-            continue;
-        };
-        let t_rank = episode_temporal_order_rank(memory, lang, ep);
-        obs.push((t_rank, ep.origin_epoch, loc_cid, loc_w));
+        out
+    };
+
+    let cur_doc = memory.current_document_seq();
+    let mut obs = if cur_doc > 0 {
+        let doc_obs = collect_obs(Some(cur_doc));
+        if doc_obs.is_empty() {
+            collect_obs(None)
+        } else {
+            doc_obs
+        }
+    } else {
+        collect_obs(None)
+    };
+
+    let any_temporal = obs.iter().any(|(r, _, _, _, _)| r.is_some());
+    if any_temporal {
+        obs.sort_by_key(|(r, ep_num, _, _, _)| (r.unwrap_or(i32::MAX), *ep_num));
     }
 
-    let any_temporal = obs.iter().any(|(r, _, _, _)| r.is_some());
-    if any_temporal {
-        obs.sort_by_key(|&(r, ep_num, _, _)| (r.unwrap_or(i32::MAX), ep_num));
-    }
+    let is_ref_match = |lc: ConceptId, lsurf: Option<&str>| -> bool {
+        lc == ref_cid
+            || ref_targets.contains(&lc)
+            || lsurf.is_some_and(|s| s.eq_ignore_ascii_case(&ref_surf_low))
+    };
 
     let ref_pos = obs
         .iter()
-        .rposition(|&(_, _, loc_cid, _)| loc_cid == ref_cid || ref_targets.contains(&loc_cid));
+        .rposition(|(_, _, loc_cid, _, lsurf)| is_ref_match(*loc_cid, lsurf.as_deref()));
 
     if let Some(rp) = ref_pos {
-        if let Some(&(_, prev_epoch, prev_loc_cid, prev_w)) = obs[..rp]
+        if let Some((_, prev_epoch, prev_loc_cid, prev_w, prev_surf)) = obs[..rp]
             .iter()
             .rev()
-            .find(|&&(_, _, lc, _)| lc != ref_cid && !exclude.contains(&lc))
+            .find(|(_, _, lc, _, lsurf)| !is_ref_match(*lc, lsurf.as_deref()) && !exclude.contains(lc))
         {
-            let ent_lbl = clean_label(&memory.label_for(ent_cid, lang));
-            let ref_lbl = clean_label(&memory.label_for(ref_cid, lang));
-            let prev_lbl = clean_label(&memory.label_for(prev_loc_cid, lang));
+            let ent_lbl = if !entity_surface.trim().is_empty() {
+                entity_surface.trim().to_string()
+            } else {
+                clean_label(&memory.label_for(ent_cid, lang))
+            };
+            let ref_lbl = if !ref_surface.trim().is_empty() {
+                ref_surface.trim().to_string()
+            } else {
+                clean_label(&memory.label_for(ref_cid, lang))
+            };
+            let prev_lbl = prev_surf
+                .clone()
+                .unwrap_or_else(|| clean_label(&memory.label_for(*prev_loc_cid, lang)));
             let answer = if is_pt {
                 format!(
                     "antes de {ref_lbl}, {ent_lbl} esteve em {prev_lbl} (época {prev_epoch})."
@@ -2025,7 +2119,7 @@ fn answer_episodic_location_before(
                 answer,
                 active_concepts: vec![
                     (ent_cid, 0.90),
-                    (prev_loc_cid, prev_w.clamp(0.75, 1.0)),
+                    (*prev_loc_cid, prev_w.clamp(0.75, 1.0)),
                     (ref_cid, 0.70),
                 ],
                 target_concept: Some(ent_cid),
@@ -2522,5 +2616,84 @@ mod tests {
         let ana = try_answer_memory_query(&mem, &en, "tree is to forest as water is to what?")
             .expect("analogy query");
         assert!(ana.grounded && ana.answer.contains("river"), "got: {}", ana.answer);
+    }
+
+    #[test]
+    fn current_doc_episodic_location_overrides_static_partof_and_uses_episodic_surface() {
+        use noema_core::{EpisodeActionRole, EpisodeRoles, deterministic_unit_vec};
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+
+        let seed = |m: &mut AssociativeMemory, w: &str, cat: SemanticCategory, s: u64| -> ConceptId {
+            let cid = m
+                .insert_concept(cat, PartOfSpeech::Noun, Some(format!("{w} def")), deterministic_unit_vec(s, 32), None, 0)
+                .unwrap();
+            m.bind_lexeme_hebbian(w, en.clone(), cid, 0.95);
+            cid
+        };
+        let apple = seed(&mut mem, "apple", SemanticCategory::PhysicalObject, 401);
+        let apple_tree = seed(&mut mem, "apple_tree", SemanticCategory::LivingBeing, 402);
+        let garden = seed(&mut mem, "garden", SemanticCategory::Location, 403);
+        let bill = seed(&mut mem, "bill", SemanticCategory::Abstract, 404);
+        let cinema = seed(&mut mem, "cinema", SemanticCategory::Abstract, 405);
+        mem.set_canonical_label(cinema, en.clone(), "film");
+        let server = seed(&mut mem, "server", SemanticCategory::PhysicalObject, 406);
+        let rack = seed(&mut mem, "rack", SemanticCategory::Location, 407);
+
+        // Static WordNet PartOf edge on apple + static LocatedIn edge on server.
+        mem.seed_dictionary_relations_bulk(&[
+            (apple, SemanticRelationKind::PartOf, apple_tree, 0.80),
+            (server, SemanticRelationKind::LocatedIn, rack, 0.85),
+        ]);
+
+        // Start a fresh conversation document.
+        mem.begin_new_document();
+        let v = deterministic_unit_vec(410, 32);
+        mem.store_episodic_trace(v.clone(), vec![(bill, 1.0), (cinema, 0.9)], 0.2, 10);
+        mem.set_latest_episode_roles(EpisodeRoles {
+            agent: Some(bill),
+            agent_surface: Some("bill".to_string()),
+            location: Some(cinema),
+            location_surface: Some("cinema".to_string()),
+            action_role: EpisodeActionRole::Move,
+            ..EpisodeRoles::default()
+        });
+        mem.store_episodic_trace(v.clone(), vec![(bill, 1.0), (apple, 0.9)], 0.2, 11);
+        mem.set_latest_episode_roles(EpisodeRoles {
+            agent: Some(bill),
+            agent_surface: Some("bill".to_string()),
+            object: Some(apple),
+            object_surface: Some("apple".to_string()),
+            action_role: EpisodeActionRole::Acquire,
+            ..EpisodeRoles::default()
+        });
+        mem.store_episodic_trace(v, vec![(bill, 1.0), (garden, 0.9)], 0.2, 12);
+        mem.set_latest_episode_roles(EpisodeRoles {
+            agent: Some(bill),
+            agent_surface: Some("bill".to_string()),
+            location: Some(garden),
+            location_surface: Some("garden".to_string()),
+            action_role: EpisodeActionRole::Move,
+            ..EpisodeRoles::default()
+        });
+
+        let r_apple = try_answer_memory_query(&mem, &en, "Where is the apple?").expect("apple qa");
+        assert!(
+            r_apple.grounded && r_apple.answer.contains("garden"),
+            "current-doc episodic location must override static PartOf: {}",
+            r_apple.answer
+        );
+        let r_server = try_answer_memory_query(&mem, &en, "Where is the server?").expect("server qa");
+        assert!(
+            r_server.grounded && r_server.answer.contains("rack"),
+            "static LocatedIn must still answer when entity is not in current-doc episodes: {}",
+            r_server.answer
+        );
+        let r_before = try_answer_memory_query(&mem, &en, "Where was Bill before the garden?").expect("before qa");
+        assert!(
+            r_before.grounded && r_before.answer.contains("cinema"),
+            "episodic location_surface 'cinema' should be preserved over canonical 'film': {}",
+            r_before.answer
+        );
     }
 }

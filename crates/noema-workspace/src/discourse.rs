@@ -3,7 +3,7 @@
 //! and table-driven EN/PT typed relation induction without an LLM or separate code brain.
 
 use noema_core::{
-    CognitiveAction, ConceptId, LanguageTag, PartOfSpeech, SemanticCategory,
+    CognitiveAction, ConceptId, EpisodeRoles, LanguageTag, PartOfSpeech, SemanticCategory,
     SemanticRelationKind, normalize_token, tokenize_words,
 };
 use noema_memory::{AssociativeMemory, MemoryError, RelationLearnStatus, RelationSource};
@@ -360,6 +360,19 @@ impl DiscourseMemory {
         active: &[(ConceptId, f32)],
         lang: &LanguageTag,
     ) {
+        self.observe_active_with_roles(memory, active, None, lang);
+    }
+
+    /// Updates salient entity antecedents from both resolved concepts and construction-grammar
+    /// [`EpisodeRoles`] (`M39`), ensuring proper names whose static dictionary tag is non-person
+    /// (e.g. `john -> toilet`, `mary -> Action`, or freshly induced names) still anchor `"he"`/`"she"`.
+    pub fn observe_active_with_roles(
+        &mut self,
+        memory: &AssociativeMemory,
+        active: &[(ConceptId, f32)],
+        roles: Option<&EpisodeRoles>,
+        lang: &LanguageTag,
+    ) {
         let mut sorted = active.to_vec();
         sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
         for &(raw_cid, w) in sorted.iter().take(6).rev() {
@@ -462,6 +475,41 @@ impl DiscourseMemory {
                 _ => {
                     self.last_entity = Some(entry);
                     self.last_entity_is_grounded_person = false;
+                }
+            }
+        }
+        if let Some(r) = roles {
+            if let Some(loc_cid) = r.location {
+                let c = memory.canonical_id(loc_cid);
+                let lbl = r
+                    .location_surface
+                    .clone()
+                    .unwrap_or_else(|| memory.label_for(c, lang));
+                if !lbl.is_empty() && !lbl.starts_with('#') {
+                    self.last_location = Some((c, lbl));
+                }
+            }
+            if let Some(obj_cid) = r.object {
+                let c = memory.canonical_id(obj_cid);
+                let lbl = r
+                    .object_surface
+                    .clone()
+                    .unwrap_or_else(|| memory.label_for(c, lang));
+                if !lbl.is_empty() && !lbl.starts_with('#') {
+                    self.last_object = Some((c, lbl));
+                }
+            }
+            if let Some(agent_cid) = r.agent {
+                let c = memory.canonical_id(agent_cid);
+                let lbl = r
+                    .agent_surface
+                    .clone()
+                    .unwrap_or_else(|| memory.label_for(c, lang));
+                if !lbl.is_empty() && !lbl.starts_with('#') {
+                    let entry = (c, lbl);
+                    self.last_person = Some(entry.clone());
+                    self.last_entity = Some(entry);
+                    self.last_entity_is_grounded_person = true;
                 }
             }
         }
@@ -1212,5 +1260,38 @@ mod tests {
             "expected 'he' to resolve to 'john' across sense fission, got: {rewritten}"
         );
         assert!(binds.iter().any(|(c, _, _)| *c == john));
+    }
+
+    #[test]
+    fn discourse_coreference_tracks_role_agent_even_when_static_category_is_non_person() {
+        use noema_core::{EpisodeActionRole, deterministic_unit_vec};
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let mary_act = mem
+            .insert_concept(
+                SemanticCategory::Action,
+                PartOfSpeech::Verb,
+                Some("Induced Action concept for 'mary'".to_string()),
+                deterministic_unit_vec(911, 32),
+                None,
+                0,
+            )
+            .unwrap();
+        mem.bind_lexeme_hebbian("mary", en.clone(), mary_act, 0.94);
+
+        let mut dm = DiscourseMemory::default();
+        let roles = EpisodeRoles {
+            agent: Some(mary_act),
+            agent_surface: Some("mary".to_string()),
+            action_role: EpisodeActionRole::Move,
+            ..EpisodeRoles::default()
+        };
+        dm.observe_active_with_roles(&mem, &[(mary_act, 0.95)], Some(&roles), &en);
+        let (rewritten, binds) = dm.resolve_pronouns_in_clause("Afterwards she went to the cinema.", &en);
+        assert!(
+            rewritten.to_lowercase().contains("mary"),
+            "expected 'she' to resolve to 'mary' via EpisodeRoles::agent, got: {rewritten}"
+        );
+        assert!(binds.iter().any(|(c, _, _)| *c == mary_act));
     }
 }

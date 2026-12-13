@@ -357,6 +357,31 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 - **Strict unseen `SugarCrepe` (`57.03%` on `n=740` unseen images)** confirmed `VisionEncoder512` genuinely generalizes beyond its 80% COCO training split (`-0.71%` vs unfiltered `57.74%`).
 - **Adding `live_mem(n=40)` immediately surfaced a real gap (`20.00%` on 37k live mind vs `100.00%` on 23-word scratch):** `live_probe` starts at `epoch = 0` while `data/sessions/live` holds `2,048` older curriculum episodes at `epoch > 0` (plus real WordNet/live-session polysemy on names/locations), proving why evaluating directly on a rolled-back live mind is far more honest than a toy sandbox.
 
+### 2026-12-13 — Milestone 39: Role-Grounded Episodic World-State Tracking & Real-Mind Discourse Comprehension (`R-059..R-061`)
+
+**Built**
+- **CBOR-v4-Compatible `EpisodeRoles` & Document-Scoped Episodes (`noema-core`, `noema-memory`):** → `D-021` (`R-059`, `R-060`, `R-061`)
+  - Added `EpisodeActionRole::{Neutral, Move, Acquire, Release}` and `EpisodeRoles { agent, agent_surface, object, object_surface, location, location_surface, action_role, temporal_rank }` (`noema-core`), plus `#[serde(default)]` `document_seq` and `roles` on `EpisodicTrace` (`noema-memory`) with `current_document_seq()`, `last_observed_epoch()`, and `set_latest_episode_roles(...)`.
+- **Construction-Grammar Thematic Role Extraction (`specialists.rs`, `discourse.rs`, `engine.rs`):**
+  - Implemented `extract_episode_roles` (`specialists.rs`) extracting `Agent`, `Object`, `Location`, `EpisodeActionRole` (`Move`/`Acquire`/`Release`), and `temporal_rank` (`1..=4`) directly from clause argument structure after Pass 2 zero-shot induction (overcoming static dictionary/live-session noise such as `john -> toilet`, `mary`/`fred -> Action`, `office`/`hallway -> PhysicalObject`, `cinema -> film`, `park -> Verb`, `left -> Location`, `evening -> flush`, and brand-new OOV names like `sandra`/`julie`/`eduardo`).
+  - Added `DiscourseMemory::observe_active_with_roles` (`discourse.rs`) so role-extracted agents/locations/objects anchor `"he"`/`"she"` coreference cleanly using episodic surface labels (`"john"` instead of `"toilet"`).
+  - Fixed `CognitiveEngine::new` (`engine.rs`) to initialize `epoch` monotonically from `max(max_episode_epoch, last_observed_epoch())` (still `0` on fresh memory) and attached `latest_episode_roles` onto newly stored episodes.
+- **Current-Document Episodic Precedence & Episodic Surface Preservation (`reasoning.rs`, `qa.rs`, `eval.rs`):**
+  - Added `trace_episodic_world_state_with_doc_filter` and `resolve_episodic_entity_location_detailed` (`reasoning.rs`) preferring current-document (`document_seq`) episodes and `EpisodeRoles` with preserved episodic surfaces (`Tulving 1972`, `R-060`).
+  - Updated `qa.rs` (`WhereLocated`) so current-conversation episodic locations take precedence over static WordNet `PartOf`/`Meronym` edges (e.g. `"apple"` carried to `"garden"` overrides static `apple PartOf apple_tree`, while static `LocatedIn` queries like `"Where is the server?"` still answer `"rack"`), and upgraded `answer_episodic_location_before` with `document_seq` scoping + `EpisodeRoles` + `temporal_rank`.
+  - Isolated `live_probe` in `eval.rs` (`live_probe.isolate_context_boundary()` before snapshotting) to mirror real interactive chat boundaries.
+- **Tests:** Added `+3` unit tests (`extract_episode_roles_handles_non_location_places_mis_tagged_names_and_left_release`, `discourse_coreference_tracks_role_agent_even_when_static_category_is_non_person`, `current_doc_episodic_location_overrides_static_partof_and_uses_episodic_surface`; `273 -> 276` total workspace tests).
+
+**Measured (Radeon 8060S Vulkan, `--release --offline`, 0 clippy warnings, `276/276` tests)**
+
+| Verification | Result |
+|---|---|
+| **`FAIR bAbI` full 37k live mind (`live_mem`, `n=40`, per-story rollback)** | **`20.00% -> 87.50%` (+67.50%, 35/40 inside real 37,209-concept `data/sessions/live` w/ zero hardcoded vocab)** |
+| **`FAIR bAbI` scratch (`n=160`)** | **`100.00% / 100.00%`** (`qa1/qa2/qa11/qa14` all `100.0%`) |
+| **`noema-cli eval --compare baseline0`** | **`100.0 -> 100.0` (`12.90 s`, `0` regressions)** \| `SugarCrepe(n=740, unseen=true)=57.03%`, `SimLex EN 0.2061`, `PT 0.1915`, `WiC 51.72%` |
+| **`curriculum-demo --items-per-source 10`** | `7.39 s` \| **`rollbacks=0`** \| **`audio/text/vision = 1.000`** \| `steady_step=9.69 ms` |
+| **`noema-inspector --smoke-test`** | PASS (`step_ms=6.18 ms`, embodied + session persistence verified) |
+
 ---
 
 ## 2. Decisions
@@ -428,6 +453,9 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 ### D-020 — Strict Train/Eval Split Isolation, In-Memory Eval Rollback & Live-Mind `bAbI` Probing (`M38`)
 - **Why:** Online learning (`curriculum.rs`) and multi-suite `noema-cli eval` must never contaminate each other. Excluding `COCO` test (`valid_idx % 5 == 0`) and `ESC-50` Fold `5` from online curriculum ingestion, restricting `SugarCrepe` strictly to unseen `coco.test` images (`unseen=true`), rolling back `CognitiveEngine` via `EngineEvalSnapshot` between and after Suites A–D, and probing `bAbI` on a per-story rolled-back clone of the full 37k live mind guarantees every benchmark number is leak-free and immediately surfaces real full-mind interference gaps (`live_mem(n=40)=20.00%`).
 
+### D-021 — Construction-Grammar Thematic `EpisodeRoles` & Document-Scoped Episodic Precedence (`M39`, `R-059..R-061`)
+- **Why:** Static WordNet/online category tags frequently disagree with live event roles (`john -> toilet`, `office -> PhysicalObject`, `cinema -> film`, `left -> Location`, `apple PartOf tree`), causing `bAbI` on the real 37k mind to drop to `20.00%`. Extracting thematic roles (`Agent`/`Object`/`Location`/`ActionRole`/`temporal_rank`) from clause argument structure (`R-059`, `R-061`), preserving episodic surface bindings alongside `ConceptId`s (`R-060`), initializing `epoch` monotonically from loaded memory, and prioritizing current-document episodes lifted `live_mem(n=40)` from **`20.00% -> 87.50%`** (`+67.50%`) with zero hardcoded vocabularies and zero regressions.
+
 ---
 
 ## 3. References
@@ -494,6 +522,9 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 | R-056 | WiC: the Word-in-Context Dataset for Evaluating Context-Sensitive Meaning Representations (Pilehvar & Camacho-Collados) | NAACL 2019 | ✅ | Official 5-column target-masked contextual sense evaluation (`M29a`, `D-019`) |
 | R-057 | Retrofitting Word Vectors to Semantic Lexicons (Faruqui et al.) | NAACL 2015 | ✅ | Normalized taxonomic neighborhood retrofitting (`M29a`, `D-019`) |
 | R-058 | BERTScore: Evaluating Text Generation with BERT (Zhang et al.) | ICLR 2020 (`arXiv:1904.09675`) | ✅ | Symmetric IDF-weighted greedy max-pairwise context alignment (`M29a`, `D-019`) |
+| R-059 | The Case for Case (Fillmore) | *Universals in Linguistic Theory* (1968) | ✅ | Thematic event roles (`Agent`, `Object`, `Location`) independent of static tags (`M39`, `D-021`) |
+| R-060 | Episodic and Semantic Memory (Tulving) | *Organization of Memory* (1972) | ✅ | Episodic surface bindings & current-context precedence over static semantic graph (`M39`, `D-021`) |
+| R-061 | Constructions: A Construction Grammar Approach to Argument Structure (Goldberg) | *Univ. Chicago Press* (1995) | ✅ | Clause-construction argument structure extraction (`M39`, `D-021`) |
 
 ---
 
@@ -512,3 +543,4 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 - [x] **M36:** AGM Belief Revision, Memory Reconsolidation & Spaced-Repetition Stability (`belief-demo` 4/4 acts pass, `'eduardo'` `Action -> LivingBeing`, spaced contextual revision, fake-news retraction vs foundational protection, spaced stability `3.757` vs massed `1.568`, `263/263` tests, `0` eval regressions).
 - [x] **M37:** Live System 1 / Mic / S2-Goals Daemon & Cockpit Wiring, `bAbI` 100.0% Lift & Live Abstract Reasoning Q&A (`FAIR bAbI strict_qa 81.88% -> 100.00%` [`qa1=100%`, `qa2=100%`, `qa11=100%`, `qa14=100%`], `recall@5=100.00%`, `ConnectConcepts`/`SolveAnalogy` live Q&A, live `50 Hz` S1 + `--mic` + `active_goals` in daemon/cockpit, `266/266` tests, `0` eval regressions).
 - [x] **M38:** Eval Hygiene Hardening (`curriculum.rs` excludes `COCO` test `idx % 5 == 0` & `ESC-50` Fold `5`, `EngineEvalSnapshot` in-memory rollback between/after Suites A–D, unseen-only `SugarCrepe(n=740, unseen=true) = 57.03%`, per-story rolled-back `bAbI live_mem(n=40) = 20.00%`, `273/273` tests, `0` clippy warnings).
+- [x] **M39:** Role-Grounded Episodic World-State Tracking & Real-Mind Discourse (`EpisodeRoles` + `document_seq` + monotonic epoch + role-aware coreference + current-doc precedence: **`bAbI live_mem(n=40)` `20.00% -> 87.50%` (+67.50%)** on full 37k `data/sessions/live`, `276/276` tests, `0` clippy warnings, `0` eval regressions).

@@ -19,8 +19,8 @@ pub mod journal;
 pub use journal::*;
 
 use noema_core::{
-    CategoryId, ConceptId, ConceptNode, EmergentCategory, LanguageTag, ModalityId, PartOfSpeech,
-    SemanticCategory, SemanticRelationKind, blend_unit_vecs, cosine_similarity,
+    CategoryId, ConceptId, ConceptNode, EmergentCategory, EpisodeRoles, LanguageTag, ModalityId,
+    PartOfSpeech, SemanticCategory, SemanticRelationKind, blend_unit_vecs, cosine_similarity,
     deterministic_unit_vec, english_lemma_candidates_with_pos, l2_norm, l2_normalize,
     normalize_token, portuguese_lemma_candidates_with_pos, stable_hash,
 };
@@ -55,6 +55,10 @@ pub struct EpisodicTrace {
     pub affect_valence: f32,
     #[serde(default)]
     pub affect_pain: f32,
+    #[serde(default)]
+    pub document_seq: u64,
+    #[serde(default)]
+    pub roles: EpisodeRoles,
 }
 
 fn default_consolidated_floor() -> f32 {
@@ -2343,12 +2347,37 @@ impl AssociativeMemory {
             timestamp_unix_secs,
             affect_valence: clean_valence,
             affect_pain: clean_pain,
+            document_seq: self.document_seq,
+            roles: EpisodeRoles::default(),
         };
         if self.change_tracker.episodes_written.len() >= self.max_episodes {
             self.change_tracker.episodes_written.remove(0);
         }
         self.change_tracker.episodes_written.push(ep.clone());
         self.episodes.push_back(ep);
+    }
+
+    /// Returns the active document/discourse sequence counter stamped onto newly stored episodes.
+    pub fn current_document_seq(&self) -> u64 {
+        self.document_seq
+    }
+
+    /// Returns the highest epoch observed or persisted in this memory.
+    pub fn last_observed_epoch(&self) -> u64 {
+        self.last_observed_epoch
+    }
+
+    /// Attaches construction-grammar [`EpisodeRoles`] to the most recently stored episodic trace.
+    pub fn set_latest_episode_roles(&mut self, roles: EpisodeRoles) {
+        if roles.is_empty() {
+            return;
+        }
+        if let Some(ep) = self.episodes.back_mut() {
+            ep.roles = roles.clone();
+        }
+        if let Some(ep) = self.change_tracker.episodes_written.last_mut() {
+            ep.roles = roles;
+        }
     }
 
     fn hopfield_retrieve_with_bias(

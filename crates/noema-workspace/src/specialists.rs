@@ -2,9 +2,9 @@
 //! `CausalTemporal`, `SurpriseDetector`) and broad 4-category zero-shot concept induction.
 
 use noema_core::{
-    CategoryId, CognitiveAction, ConceptId, LanguageTag, PartOfSpeech, SemanticCategory,
-    SemanticRelationKind, SensoryInput, blend_unit_vecs, cosine_similarity, l2_norm, l2_normalize,
-    tokenize_words,
+    CategoryId, CognitiveAction, ConceptId, EpisodeActionRole, EpisodeRoles, LanguageTag,
+    PartOfSpeech, SemanticCategory, SemanticRelationKind, SensoryInput, blend_unit_vecs,
+    cosine_similarity, l2_norm, l2_normalize, tokenize_words,
 };
 use crate::frame_learner::{SyntacticFrameLearner, extract_frame_features};
 
@@ -40,6 +40,7 @@ pub struct UtteranceAnalysis {
     pub syntactic_vec: Vec<f32>,
     pub unknown_ratio: f32,
     pub predictions: Vec<InductionPrediction>,
+    pub episode_roles: EpisodeRoles,
 }
 
 /// Result produced by [`SpatialVisualSpecialist`] on visual or multimodal input.
@@ -1544,6 +1545,9 @@ impl SyntacticRelationalSpecialist {
                     memory.record_frame_context(assigned_id, lang.clone(), feats, epoch);
                 }
                 active_concepts.push((assigned_id, 1.0));
+                if let Some(slot) = resolved.resolved_ids.get_mut(i) {
+                    *slot = Some((assigned_id, 1.0));
+                }
                 actions.push(CognitiveAction::InduceConcept {
                     surface: pred.surface.clone(),
                     lang: lang.clone(),
@@ -1568,6 +1572,9 @@ impl SyntacticRelationalSpecialist {
                     memory.record_frame_context(assigned_id, lang.clone(), feats, epoch);
                 }
                 active_concepts.push((assigned_id, 0.85));
+                if let Some(slot) = resolved.resolved_ids.get_mut(i) {
+                    *slot = Some((assigned_id, 0.85));
+                }
                 actions.push(CognitiveAction::InduceConcept {
                     surface: surface.clone(),
                     lang: lang.clone(),
@@ -1586,6 +1593,14 @@ impl SyntacticRelationalSpecialist {
             }
         }
         let syntactic_vec = blend_unit_vecs(&vec_parts, dim);
+        let episode_roles = extract_episode_roles(
+            memory,
+            lang,
+            text,
+            &resolved.tokens,
+            &resolved.resolved_ids,
+            &resolved.resolved_pos,
+        );
 
         Ok(UtteranceAnalysis {
             active_concepts,
@@ -1593,6 +1608,7 @@ impl SyntacticRelationalSpecialist {
             syntactic_vec,
             unknown_ratio,
             predictions,
+            episode_roles,
         })
     }
 
@@ -2046,10 +2062,371 @@ pub fn run_multimodal_induction_step(
                 syntactic_vec: vec![0.0; memory.dim()],
                 unknown_ratio: 0.0,
                 predictions: Vec::new(),
+                episode_roles: EpisodeRoles::default(),
             },
             None,
         )),
     }
+}
+
+fn is_role_discourse_or_temporal_skip(tok: &str) -> bool {
+    matches!(
+        tok,
+        "the"
+            | "a"
+            | "an"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "my"
+            | "his"
+            | "her"
+            | "their"
+            | "our"
+            | "o"
+            | "os"
+            | "as"
+            | "um"
+            | "uma"
+            | "yesterday"
+            | "today"
+            | "tomorrow"
+            | "morning"
+            | "afternoon"
+            | "evening"
+            | "night"
+            | "ontem"
+            | "hoje"
+            | "manhã"
+            | "manha"
+            | "tarde"
+            | "noite"
+            | "afterwards"
+            | "after"
+            | "following"
+            | "then"
+            | "later"
+            | "before"
+            | "and"
+            | "but"
+            | "depois"
+            | "então"
+            | "entao"
+            | "e"
+            | "there"
+            | "here"
+            | "back"
+    )
+}
+
+fn is_spatial_goal_or_loc_prep(tok: &str) -> bool {
+    matches!(
+        tok,
+        "to" | "into"
+            | "toward"
+            | "towards"
+            | "in"
+            | "at"
+            | "inside"
+            | "onto"
+            | "para"
+            | "em"
+            | "no"
+            | "na"
+            | "ao"
+            | "à"
+    )
+}
+
+fn classify_construction_verb(
+    memory: &AssociativeMemory,
+    tok: &str,
+    resolved_id: Option<(ConceptId, f32)>,
+    resolved_pos: PartOfSpeech,
+    has_following_spatial_prep: bool,
+) -> EpisodeActionRole {
+    if matches!(
+        tok,
+        "drop"
+            | "dropped"
+            | "discard"
+            | "discarded"
+            | "put"
+            | "leave"
+            | "left"
+            | "release"
+            | "released"
+            | "soltar"
+            | "soltou"
+            | "deixar"
+            | "deixou"
+            | "largar"
+            | "largou"
+    ) {
+        return EpisodeActionRole::Release;
+    }
+    if matches!(
+        tok,
+        "get"
+            | "got"
+            | "grab"
+            | "grabbed"
+            | "pick"
+            | "picked"
+            | "take"
+            | "took"
+            | "carry"
+            | "carried"
+            | "hold"
+            | "held"
+            | "pegar"
+            | "pegou"
+            | "levar"
+            | "levou"
+    ) {
+        return EpisodeActionRole::Acquire;
+    }
+    if matches!(
+        tok,
+        "go" | "went"
+            | "move"
+            | "moved"
+            | "walk"
+            | "walked"
+            | "journey"
+            | "journeyed"
+            | "travel"
+            | "travelled"
+            | "traveled"
+            | "run"
+            | "ran"
+            | "enter"
+            | "entered"
+            | "arrive"
+            | "arrived"
+            | "return"
+            | "returned"
+            | "ir"
+            | "foi"
+            | "andar"
+            | "andou"
+            | "entrar"
+            | "entrou"
+            | "chegar"
+            | "chegou"
+    ) {
+        return EpisodeActionRole::Move;
+    }
+    if has_following_spatial_prep
+        && matches!(
+            tok,
+            "is" | "was" | "were" | "are" | "está" | "esta" | "estava"
+        )
+    {
+        return EpisodeActionRole::Move;
+    }
+    if resolved_pos == PartOfSpeech::MotionVerb {
+        if let Some((cid, _)) = resolved_id {
+            if memory
+                .concept(memory.canonical_id(cid))
+                .is_some_and(|n| n.synset_key.is_some())
+            {
+                return EpisodeActionRole::Move;
+            }
+        }
+    }
+    EpisodeActionRole::Neutral
+}
+
+/// Extracts language-general construction-grammar thematic roles (`Agent`, `Object`, `Location`,
+/// `EpisodeActionRole`, and `temporal_rank`) directly from the resolved clause (`Fillmore 1968`,
+/// `Tulving 1972`, `Goldberg 1995`, `M39`).
+pub(crate) fn extract_episode_roles(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    raw_text: &str,
+    tokens: &[String],
+    resolved_ids: &[Option<(ConceptId, f32)>],
+    resolved_pos: &[PartOfSpeech],
+) -> EpisodeRoles {
+    if tokens.len() < 2 || raw_text.trim_end().ends_with('?') {
+        return EpisodeRoles::default();
+    }
+    if tokens.first().is_some_and(|t| {
+        matches!(
+            t.as_str(),
+            "where" | "what" | "who" | "why" | "when" | "how" | "onde" | "qual" | "quais"
+        )
+    }) {
+        return EpisodeRoles::default();
+    }
+
+    let mut roles = EpisodeRoles::default();
+    for tok in tokens {
+        let rank = match tok.as_str() {
+            "yesterday" | "ontem" => Some(1),
+            "morning" | "manhã" | "manha" => Some(2),
+            "afternoon" | "tarde" => Some(3),
+            "evening" | "night" | "noite" => Some(4),
+            _ => None,
+        };
+        if rank.is_some() {
+            roles.temporal_rank = rank;
+            break;
+        }
+    }
+
+    // Negated clauses (`no longer`, `not`, `never`, `não`) do not assert positive movement/possession.
+    let is_negated = tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "not" | "never" | "não" | "nao" | "nunca" | "neither"
+        )
+    }) || tokens
+        .windows(2)
+        .any(|w| w[0] == "no" && w[1] == "longer");
+    if is_negated {
+        return roles;
+    }
+
+    // Locate main predicate verb (must follow at least one non-skip subject token).
+    let mut verb_match: Option<(usize, EpisodeActionRole)> = None;
+    for j in 1..tokens.len() {
+        let has_subj_before = (0..j).any(|k| !is_role_discourse_or_temporal_skip(&tokens[k]));
+        if !has_subj_before {
+            continue;
+        }
+        let has_spatial_after = ((j + 1)..tokens.len()).any(|k| is_spatial_goal_or_loc_prep(&tokens[k]));
+        let r_id = resolved_ids.get(j).copied().flatten();
+        let r_pos = resolved_pos.get(j).copied().unwrap_or(PartOfSpeech::Unknown);
+        let role = classify_construction_verb(memory, &tokens[j], r_id, r_pos, has_spatial_after);
+        if role != EpisodeActionRole::Neutral {
+            verb_match = Some((j, role));
+            break;
+        }
+    }
+
+    let Some((verb_idx, action_role)) = verb_match else {
+        return roles;
+    };
+    roles.action_role = action_role;
+
+    let cid_at = |idx: usize| -> Option<ConceptId> {
+        resolved_ids
+            .get(idx)
+            .copied()
+            .flatten()
+            .map(|(c, _)| memory.canonical_id(c))
+            .or_else(|| {
+                tokens.get(idx).and_then(|t| {
+                    memory
+                        .resolve_lexeme(lang, t)
+                        .first()
+                        .map(|&(c, _)| memory.canonical_id(c))
+                })
+            })
+    };
+
+    // Agent: last content token in subject span `0..verb_idx`.
+    for k in (0..verb_idx).rev() {
+        let t = tokens[k].as_str();
+        if is_role_discourse_or_temporal_skip(t) || is_spatial_goal_or_loc_prep(t) {
+            continue;
+        }
+        if let Some(cid) = cid_at(k) {
+            roles.agent = Some(cid);
+            roles.agent_surface = Some(tokens[k].clone());
+            break;
+        }
+    }
+
+    // Location: head noun after spatial goal/locative preposition following `verb_idx`.
+    for p_idx in (verb_idx + 1)..tokens.len() {
+        if !is_spatial_goal_or_loc_prep(&tokens[p_idx]) {
+            continue;
+        }
+        let mut head_idx: Option<usize> = None;
+        for k in (p_idx + 1)..tokens.len() {
+            let t = tokens[k].as_str();
+            if matches!(
+                t,
+                "the" | "a" | "an" | "my" | "his" | "her" | "their" | "our" | "o" | "os" | "as" | "um" | "uma"
+            ) {
+                continue;
+            }
+            if is_role_discourse_or_temporal_skip(t) || is_spatial_goal_or_loc_prep(t) {
+                break;
+            }
+            head_idx = Some(k);
+            // Stop at the first head noun after optional single-word modifiers, or take the last
+            // noun before trailing temporal/adverbial phrases.
+            if k + 1 < tokens.len()
+                && (is_role_discourse_or_temporal_skip(&tokens[k + 1])
+                    || is_spatial_goal_or_loc_prep(&tokens[k + 1]))
+            {
+                break;
+            }
+        }
+        if let Some(l_idx) = head_idx {
+            if let Some(cid) = cid_at(l_idx) {
+                roles.location = Some(cid);
+                roles.location_surface = Some(tokens[l_idx].clone());
+                break;
+            }
+        }
+    }
+
+    // Object: direct-object head noun after `Acquire` / `Release` verb.
+    if matches!(
+        action_role,
+        EpisodeActionRole::Acquire | EpisodeActionRole::Release
+    ) {
+        let mut head_idx: Option<usize> = None;
+        for k in (verb_idx + 1)..tokens.len() {
+            let t = tokens[k].as_str();
+            if matches!(
+                t,
+                "up" | "down"
+                    | "out"
+                    | "off"
+                    | "away"
+                    | "back"
+                    | "the"
+                    | "a"
+                    | "an"
+                    | "his"
+                    | "her"
+                    | "their"
+                    | "my"
+                    | "o"
+                    | "os"
+                    | "as"
+                    | "um"
+                    | "uma"
+            ) {
+                continue;
+            }
+            if is_role_discourse_or_temporal_skip(t) || is_spatial_goal_or_loc_prep(t) {
+                break;
+            }
+            head_idx = Some(k);
+            if k + 1 < tokens.len()
+                && (is_role_discourse_or_temporal_skip(&tokens[k + 1])
+                    || is_spatial_goal_or_loc_prep(&tokens[k + 1]))
+            {
+                break;
+            }
+        }
+        if let Some(o_idx) = head_idx {
+            if let Some(cid) = cid_at(o_idx) {
+                roles.object = Some(cid);
+                roles.object_surface = Some(tokens[o_idx].clone());
+            }
+        }
+    }
+
+    roles
 }
 
 #[cfg(test)]
@@ -2143,5 +2520,73 @@ mod m29a_wsd_tests {
             "expected finance-bank sense in active_concepts: {:?}",
             a2.active_concepts
         );
+    }
+
+    #[test]
+    fn extract_episode_roles_handles_non_location_places_mis_tagged_names_and_left_release() {
+        let mut mem = AssociativeMemory::new(32);
+        let en = LanguageTag::en();
+
+        let seed = |m: &mut AssociativeMemory, w: &str, cat: SemanticCategory, pos: PartOfSpeech, s: u64| -> ConceptId {
+            let cid = m
+                .insert_concept_with_synset(
+                    cat,
+                    pos,
+                    Some(format!("{w} def")),
+                    Some(format!("n:{s:08}")),
+                    deterministic_unit_vec(s, 32),
+                    None,
+                    0,
+                )
+                .expect("insert");
+            m.bind_lexeme_hebbian(w, en.clone(), cid, 0.94);
+            cid
+        };
+
+        let _the = seed(&mut mem, "the", SemanticCategory::Abstract, PartOfSpeech::Determiner, 9101);
+        let _to = seed(&mut mem, "to", SemanticCategory::SpatialRelation, PartOfSpeech::SpatialPreposition, 9102);
+        let _went = seed(&mut mem, "went", SemanticCategory::Action, PartOfSpeech::MotionVerb, 9103);
+        let _this = seed(&mut mem, "this", SemanticCategory::Abstract, PartOfSpeech::Determiner, 9104);
+        // Simulate real-world noisy WordNet / pre-fix live-session categories:
+        let mary = seed(&mut mem, "mary", SemanticCategory::Action, PartOfSpeech::Verb, 9105);
+        let john = seed(&mut mem, "john", SemanticCategory::Location, PartOfSpeech::Noun, 9106);
+        let office = seed(&mut mem, "office", SemanticCategory::PhysicalObject, PartOfSpeech::Noun, 9107);
+        let cinema = seed(&mut mem, "cinema", SemanticCategory::Abstract, PartOfSpeech::Noun, 9108);
+        mem.set_canonical_label(cinema, en.clone(), "film");
+        let _left_loc = seed(&mut mem, "left", SemanticCategory::Location, PartOfSpeech::Noun, 9109);
+        let football = seed(&mut mem, "football", SemanticCategory::PhysicalObject, PartOfSpeech::Noun, 9110);
+        let _evening_verb = seed(&mut mem, "evening", SemanticCategory::Action, PartOfSpeech::Verb, 9111);
+
+        let ctx = vec![0.0f32; 32];
+        let a1 = SyntacticRelationalSpecialist::analyze(
+            &mut mem,
+            &en,
+            "This evening Mary went to the cinema",
+            &ctx,
+            None,
+            1,
+        )
+        .expect("analyze move");
+        assert_eq!(a1.episode_roles.action_role, EpisodeActionRole::Move);
+        assert_eq!(a1.episode_roles.agent, Some(mary));
+        assert_eq!(a1.episode_roles.agent_surface.as_deref(), Some("mary"));
+        assert_eq!(a1.episode_roles.location, Some(cinema));
+        assert_eq!(a1.episode_roles.location_surface.as_deref(), Some("cinema"));
+        assert_eq!(a1.episode_roles.temporal_rank, Some(4));
+
+        let a2 = SyntacticRelationalSpecialist::analyze(
+            &mut mem,
+            &en,
+            "John left the football",
+            &ctx,
+            None,
+            2,
+        )
+        .expect("analyze release");
+        assert_eq!(a2.episode_roles.action_role, EpisodeActionRole::Release);
+        assert_eq!(a2.episode_roles.agent, Some(john));
+        assert_eq!(a2.episode_roles.object, Some(football));
+        assert_eq!(a2.episode_roles.location, None, "'left' must not be parsed as Location");
+        let _ = office;
     }
 }
