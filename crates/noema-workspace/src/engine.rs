@@ -24,6 +24,7 @@ use crate::input_pipeline::{
 };
 use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel};
 use crate::neurogenesis::{DynamicRimPool, DynamicSpecialistSummary, NeurogenesisConfig};
+use crate::output_router::HostOutputRouterCache;
 use crate::perceptual_adapter::PerceptualAdapterBank;
 use crate::plasticity::{NeuralPlasticityStats, SleepPlasticityConfig, SleepPlasticityEngine};
 use crate::policy::{
@@ -78,6 +79,7 @@ pub struct CognitiveEngine {
     rim_slot_gate_mat: Tensor<2>,
     policy: ActiveInferencePolicy,
     speech_decoder: Option<HostSpeechDecoderCache>,
+    output_router: Option<HostOutputRouterCache>,
     perceptual_adapters: PerceptualAdapterBank,
     plasticity: SleepPlasticityEngine,
     retention_gate: SleepRetentionGate,
@@ -168,6 +170,7 @@ impl CognitiveEngine {
             rim_slot_gate_mat,
             policy,
             speech_decoder: None,
+            output_router: None,
             perceptual_adapters,
             plasticity,
             retention_gate,
@@ -526,6 +529,27 @@ impl CognitiveEngine {
     /// Returns `true` when a trained neural Speech Decoder is attached to this engine.
     pub fn has_speech_decoder(&self) -> bool {
         self.speech_decoder.is_some()
+    }
+
+    /// Attaches a zero-stall sparse [`HostOutputRouterCache`] for multi-decoder channel gating (`M22`).
+    pub fn with_output_router(mut self, router: HostOutputRouterCache) -> Self {
+        self.output_router = Some(router);
+        self
+    }
+
+    /// Installs or clears the optional [`HostOutputRouterCache`] live.
+    pub fn set_output_router(&mut self, router: Option<HostOutputRouterCache>) {
+        self.output_router = router;
+    }
+
+    /// Returns `true` when a trained [`HostOutputRouterCache`] is attached to this engine.
+    pub fn has_output_router(&self) -> bool {
+        self.output_router.is_some()
+    }
+
+    /// Immutable access to the attached [`HostOutputRouterCache`], if present.
+    pub fn output_router(&self) -> Option<&HostOutputRouterCache> {
+        self.output_router.as_ref()
     }
 
     /// Immutable access to the recurrent Global Workspace + JEPA world model.
@@ -2604,6 +2628,21 @@ impl CognitiveEngine {
             self.last_sleep_unix_secs = now_unix_secs;
         }
 
+        let router_gates = if let Some(ref router) = self.output_router {
+            router
+                .infer(
+                    &self.cached_workspace_summary,
+                    &self.cached_context_state,
+                    policy_cues,
+                    &policy_probs,
+                    is_idle,
+                )
+                .map(|d| d.all_gates)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         Ok(EpochTelemetry {
             epoch: self.epoch,
             input_summary,
@@ -2620,6 +2659,7 @@ impl CognitiveEngine {
             elapsed_dt_secs: dt_secs,
             subjective_time_density: self.subjective_time_density,
             timestamp_unix_secs: now_unix_secs,
+            router_gates,
             actions,
         })
     }

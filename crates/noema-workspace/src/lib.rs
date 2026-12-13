@@ -16,6 +16,7 @@ pub mod model;
 pub mod neural_encoders;
 pub mod neurogenesis;
 pub mod output_pipeline;
+pub mod output_router;
 pub mod perceptual;
 pub mod perceptual_adapter;
 pub mod plasticity;
@@ -75,9 +76,16 @@ pub use neurogenesis::{
     NeurogenesisConfig,
 };
 pub use output_pipeline::{
-    ChannelOutputSubscriber, EegInspectorOutputPipeline, EegOutputSubscriber, LanguageOutputConfig,
-    LanguageOutputPipeline, MotorActuatorOutputPipeline, MotorOutputConfig, OutputPipeline,
-    OutputSubscriber, build_eeg_packet,
+    ChannelOutputSubscriber, DecoderRegistrationInfo, DecoderRegistry, DecoderRegistryStats,
+    EegInspectorOutputPipeline, EegOutputSubscriber, LanguageOutputConfig, LanguageOutputPipeline,
+    MotorActuatorOutputPipeline, MotorOutputConfig, OutputPipeline, OutputSubscriber,
+    RoutedDecoder, build_eeg_packet,
+};
+pub use output_router::{
+    HostOutputRouterCache, OutputRouterConfig, OutputRouterModule, RouterCounterfactualReport,
+    RouterEpochReport, RouterEvalReport, RouterSample, RouterTrainConfig, RoutingDecision,
+    build_router_training_dataset, channel_semantic_prototype, evaluate_output_router,
+    evaluate_router_counterfactual, train_output_router,
 };
 pub use perceptual::{
     AudioRawInput, AudioSpectrogramPipeline, PERCEPTUAL_AUDIO_FEAT_DIM, PERCEPTUAL_SENSOR_FEAT_DIM,

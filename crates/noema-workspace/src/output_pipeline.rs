@@ -9,13 +9,15 @@ use std::collections::HashSet;
 use std::sync::mpsc;
 
 use noema_core::{
-    CognitiveAction, ConceptId, EegEdgeSnapshot, EegGraphSnapshot, EegNodeSnapshot, EegPacket,
-    LanguageTag, MotorActionKind, MotorCommand, PartOfSpeech, PolicyActionKind, SemanticCategory,
-    SemanticRelationKind, SpecialistKind, SpeechOutput, ThoughtState, deterministic_unit_vec,
-    l2_norm, stable_hash,
+    CognitiveAction, ConceptId, DecoderChannelKind, DecoderId, EegEdgeSnapshot, EegGraphSnapshot,
+    EegNodeSnapshot, EegPacket, LanguageTag, MotorActionKind, MotorCommand, PartOfSpeech,
+    PolicyActionKind, RoutedOutputPacket, SemanticCategory, SemanticRelationKind, SpecialistKind,
+    SpeechOutput, ThoughtState, deterministic_unit_vec, l2_norm, stable_hash,
 };
 
 use crate::engine::CognitiveEngine;
+use crate::output_router::HostOutputRouterCache;
+use crate::policy::PolicyCueFeatures;
 
 /// Shared downstream contract translating an internal [`ThoughtState`] into an optional
 /// modality-specific external output (`SpeechOutput`, `MotorCommand`, `EegPacket`, ...).
@@ -676,6 +678,268 @@ impl OutputSubscriber for EegOutputSubscriber {
     }
 }
 
+/// Downstream decoder contract invoked by [`DecoderRegistry`] strictly when its target
+/// [`DecoderChannelKind`] is selected by `OutputRouterModule` (`M22`, `ADR-029`).
+pub trait RoutedDecoder: Send {
+    fn decoder_id(&self) -> &DecoderId;
+
+    fn channel_kind(&self) -> DecoderChannelKind;
+
+    fn on_routed(&mut self, packet: &RoutedOutputPacket, engine: &CognitiveEngine);
+
+    /// Optional lightweight hook called when this channel is dormant/silent (zero-cost default).
+    fn on_dormant(&mut self, _epoch: u64) {}
+}
+
+/// Public metadata snapshot for one decoder registered inside [`DecoderRegistry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecoderRegistrationInfo {
+    pub decoder_id: DecoderId,
+    pub channel: DecoderChannelKind,
+    pub enabled: bool,
+    pub invocations: u64,
+    pub dormant_ticks: u64,
+}
+
+/// Aggregate dispatch counters emitted by [`DecoderRegistry`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DecoderRegistryStats {
+    pub total_epochs: u64,
+    pub silent_epochs: u64,
+    pub total_dispatches: u64,
+    pub total_dormant_skips: u64,
+}
+
+struct RegisteredDecoder {
+    decoder: Box<dyn RoutedDecoder>,
+    enabled: bool,
+    invocations: u64,
+    dormant_ticks: u64,
+}
+
+/// Pluggable sparse multi-decoder registry implementing [`OutputSubscriber`].
+///
+/// Reads per-epoch sparse router gates (from `ThoughtState.telemetry.router_gates` or its own
+/// zero-stall [`HostOutputRouterCache`]) and invokes only selected decoders, leaving unselected
+/// channels dormant at zero downstream execution cost.
+pub struct DecoderRegistry {
+    router: Option<HostOutputRouterCache>,
+    decoders: Vec<RegisteredDecoder>,
+    top_k: usize,
+    gate_threshold: f32,
+    silent_inhibit_threshold: f32,
+    stats: DecoderRegistryStats,
+}
+
+impl DecoderRegistry {
+    pub fn new(router: Option<HostOutputRouterCache>) -> Self {
+        let (top_k, gate_threshold, silent_inhibit_threshold) = router
+            .as_ref()
+            .map(|r| {
+                let c = r.config();
+                (c.top_k, c.gate_threshold, c.silent_inhibit_threshold)
+            })
+            .unwrap_or((2, 0.20, 0.55));
+        Self {
+            router,
+            decoders: Vec::new(),
+            top_k,
+            gate_threshold,
+            silent_inhibit_threshold,
+            stats: DecoderRegistryStats::default(),
+        }
+    }
+
+    pub fn with_thresholds(
+        mut self,
+        top_k: usize,
+        gate_threshold: f32,
+        silent_inhibit_threshold: f32,
+    ) -> Self {
+        self.top_k = top_k.max(1);
+        self.gate_threshold = gate_threshold;
+        self.silent_inhibit_threshold = silent_inhibit_threshold;
+        self
+    }
+
+    /// Registers a swappable [`RoutedDecoder`], replacing any existing decoder with the same id.
+    pub fn register(&mut self, decoder: Box<dyn RoutedDecoder>) {
+        let id = decoder.decoder_id().clone();
+        self.decoders.retain(|d| d.decoder.decoder_id() != &id);
+        self.decoders.push(RegisteredDecoder {
+            decoder,
+            enabled: true,
+            invocations: 0,
+            dormant_ticks: 0,
+        });
+    }
+
+    /// Unregisters a decoder by [`DecoderId`], returning `true` if found and removed.
+    pub fn unregister(&mut self, id: &DecoderId) -> bool {
+        let before = self.decoders.len();
+        self.decoders.retain(|d| d.decoder.decoder_id() != id);
+        self.decoders.len() != before
+    }
+
+    /// Enables or disables a registered decoder without removing it.
+    pub fn set_enabled(&mut self, id: &DecoderId, enabled: bool) -> bool {
+        if let Some(entry) = self.decoders.iter_mut().find(|d| d.decoder.decoder_id() == id) {
+            entry.enabled = enabled;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn list_decoders(&self) -> Vec<DecoderRegistrationInfo> {
+        self.decoders
+            .iter()
+            .map(|d| DecoderRegistrationInfo {
+                decoder_id: d.decoder.decoder_id().clone(),
+                channel: d.decoder.channel_kind(),
+                enabled: d.enabled,
+                invocations: d.invocations,
+                dormant_ticks: d.dormant_ticks,
+            })
+            .collect()
+    }
+
+    pub fn stats(&self) -> &DecoderRegistryStats {
+        &self.stats
+    }
+
+    pub fn invocations_for(&self, id: &DecoderId) -> u64 {
+        self.decoders
+            .iter()
+            .find(|d| d.decoder.decoder_id() == id)
+            .map(|d| d.invocations)
+            .unwrap_or(0)
+    }
+
+    fn resolve_selected_channels(
+        &self,
+        thought: &ThoughtState,
+        engine: &CognitiveEngine,
+    ) -> (Vec<(DecoderChannelKind, f32)>, bool) {
+        if !thought.telemetry.router_gates.is_empty() {
+            let gates = &thought.telemetry.router_gates;
+            let top_is_silent = gates
+                .first()
+                .is_some_and(|(k, p)| {
+                    *k == DecoderChannelKind::Silent && *p >= self.silent_inhibit_threshold
+                });
+            let p_rum = policy_prob(thought, PolicyActionKind::InternalRuminate);
+            if top_is_silent || (thought.is_idle && p_rum >= self.silent_inhibit_threshold) {
+                return (Vec::new(), true);
+            }
+            let selected: Vec<(DecoderChannelKind, f32)> = gates
+                .iter()
+                .filter(|(k, p)| *k != DecoderChannelKind::Silent && *p >= self.gate_threshold)
+                .take(self.top_k.max(1))
+                .cloned()
+                .collect();
+            let silent = selected.is_empty();
+            return (selected, silent);
+        }
+
+        if let Some(ref router) = self.router {
+            let cues = PolicyCueFeatures {
+                is_idle: if thought.is_idle { 1.0 } else { 0.0 },
+                has_text: if thought.telemetry.input_summary.starts_with("Utterance") {
+                    1.0
+                } else {
+                    0.0
+                },
+                has_visual: if thought.telemetry.input_summary.contains("Vision")
+                    || thought.telemetry.input_summary.contains("MultiFrame")
+                {
+                    1.0
+                } else {
+                    0.0
+                },
+                unknown_ratio: 0.0,
+                surprise_norm: (thought.telemetry.prediction_surprise / 2.0).clamp(0.0, 1.0),
+                top_active_strength: thought
+                    .telemetry
+                    .active_concepts
+                    .first()
+                    .map(|(_, _, w)| w.clamp(0.0, 1.0))
+                    .unwrap_or(0.0),
+                top_recall_strength: thought
+                    .telemetry
+                    .recalled_associations
+                    .first()
+                    .map(|(_, _, w)| w.clamp(0.0, 1.0))
+                    .unwrap_or(0.0),
+                idle_streak_norm: ((thought.idle_streak as f32) / 12.0).clamp(0.0, 1.0),
+            };
+            if let Ok(dec) = router.infer(
+                engine.workspace_summary(),
+                &thought.context_state,
+                cues,
+                &thought.telemetry.policy_probs,
+                thought.is_idle,
+            ) {
+                return (dec.selected, dec.is_silent);
+            }
+        }
+        (Vec::new(), true)
+    }
+}
+
+impl OutputSubscriber for DecoderRegistry {
+    fn name(&self) -> &'static str {
+        "decoder_registry"
+    }
+
+    fn on_epoch(&mut self, thought: &ThoughtState, engine: &CognitiveEngine) {
+        self.stats.total_epochs = self.stats.total_epochs.saturating_add(1);
+        let (selected, is_silent) = self.resolve_selected_channels(thought, engine);
+        if is_silent || selected.is_empty() {
+            self.stats.silent_epochs = self.stats.silent_epochs.saturating_add(1);
+            for entry in &mut self.decoders {
+                entry.dormant_ticks = entry.dormant_ticks.saturating_add(1);
+                self.stats.total_dormant_skips = self.stats.total_dormant_skips.saturating_add(1);
+                entry.decoder.on_dormant(thought.epoch);
+            }
+            return;
+        }
+
+        let ws_summary = engine.workspace_summary();
+        for entry in &mut self.decoders {
+            let ch = entry.decoder.channel_kind();
+            let gate_opt = if entry.enabled {
+                selected
+                    .iter()
+                    .find(|(k, _)| *k == ch)
+                    .map(|(_, p)| *p)
+            } else {
+                None
+            };
+            if let Some(gate_prob) = gate_opt {
+                let pkt = RoutedOutputPacket {
+                    epoch: thought.epoch,
+                    decoder_id: entry.decoder.decoder_id().clone(),
+                    channel: ch,
+                    gate_prob,
+                    workspace_summary: ws_summary.to_vec(),
+                    context_state: thought.context_state.clone(),
+                    active_concepts: thought.telemetry.active_concepts.clone(),
+                    recalled_associations: thought.telemetry.recalled_associations.clone(),
+                    thought: thought.clone(),
+                };
+                entry.decoder.on_routed(&pkt, engine);
+                entry.invocations = entry.invocations.saturating_add(1);
+                self.stats.total_dispatches = self.stats.total_dispatches.saturating_add(1);
+            } else {
+                entry.dormant_ticks = entry.dormant_ticks.saturating_add(1);
+                self.stats.total_dormant_skips = self.stats.total_dormant_skips.saturating_add(1);
+                entry.decoder.on_dormant(thought.epoch);
+            }
+        }
+    }
+}
+
 /// Helper converting any `lang` string cleanly when building standalone test states.
 pub fn fallback_lang(tag: &str) -> LanguageTag {
     LanguageTag::new(tag)
@@ -726,6 +990,7 @@ mod tests {
                 elapsed_dt_secs: 0.0,
                 subjective_time_density: 0.0,
                 timestamp_unix_secs: 0,
+                router_gates: Vec::new(),
                 actions,
             },
             context_state: deterministic_unit_vec(77, 32),
@@ -871,5 +1136,102 @@ mod tests {
             .expect("ConsolidateSleep should emit Rest");
         assert_eq!(rest_cmd.kind, MotorActionKind::Rest);
         assert_eq!(rest_cmd.axes, [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn decoder_registry_keeps_unselected_channels_dormant_at_zero_cost() {
+        use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+
+        struct CountingDecoder {
+            id: DecoderId,
+            ch: DecoderChannelKind,
+            routed_hits: Arc<AtomicU64>,
+            last_dim: Arc<AtomicU64>,
+        }
+        impl RoutedDecoder for CountingDecoder {
+            fn decoder_id(&self) -> &DecoderId {
+                &self.id
+            }
+            fn channel_kind(&self) -> DecoderChannelKind {
+                self.ch.clone()
+            }
+            fn on_routed(&mut self, packet: &RoutedOutputPacket, _engine: &CognitiveEngine) {
+                self.routed_hits.fetch_add(1, Ordering::Relaxed);
+                self.last_dim
+                    .store(packet.workspace_summary.len() as u64, Ordering::Relaxed);
+            }
+        }
+
+        let device = burn::prelude::Device::flex();
+        let cfg = crate::model::WorkspaceConfig {
+            dim: 32,
+            ..crate::model::WorkspaceConfig::default()
+        };
+        let model = crate::model::WorkspaceModel::new(&cfg, &device);
+        let mem = noema_memory::seed_english_lexicon(32);
+        let engine = CognitiveEngine::new(model, mem, cfg, device);
+
+        let speech_hits = Arc::new(AtomicU64::new(0));
+        let motor_hits = Arc::new(AtomicU64::new(0));
+        let elec_hits = Arc::new(AtomicU64::new(0));
+        let speech_dim = Arc::new(AtomicU64::new(0));
+
+        let mut reg = DecoderRegistry::new(None);
+        reg.register(Box::new(CountingDecoder {
+            id: DecoderId::new("broca_test"),
+            ch: DecoderChannelKind::BrocaSpeech,
+            routed_hits: Arc::clone(&speech_hits),
+            last_dim: Arc::clone(&speech_dim),
+        }));
+        reg.register(Box::new(CountingDecoder {
+            id: DecoderId::new("motor_test"),
+            ch: DecoderChannelKind::MotorActuator,
+            routed_hits: Arc::clone(&motor_hits),
+            last_dim: Arc::new(AtomicU64::new(0)),
+        }));
+        reg.register(Box::new(CountingDecoder {
+            id: DecoderId::new("elec_test"),
+            ch: DecoderChannelKind::ElectricalSignal,
+            routed_hits: Arc::clone(&elec_hits),
+            last_dim: Arc::new(AtomicU64::new(0)),
+        }));
+
+        let emit_probs = [
+            (PolicyActionKind::EmitConceptualResponse, 0.80),
+            (PolicyActionKind::FocusAssociation, 0.10),
+            (PolicyActionKind::StoreEpisode, 0.08),
+            (PolicyActionKind::InternalRuminate, 0.02),
+        ];
+        let mut t1 = make_thought(1, false, 0.3, emit_probs, Vec::new());
+        t1.telemetry.router_gates = vec![
+            (DecoderChannelKind::BrocaSpeech, 0.78),
+            (DecoderChannelKind::Silent, 0.12),
+            (DecoderChannelKind::MotorActuator, 0.06),
+            (DecoderChannelKind::ElectricalSignal, 0.04),
+        ];
+        reg.on_epoch(&t1, &engine);
+        assert_eq!(speech_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(speech_dim.load(Ordering::Relaxed), 32);
+        assert_eq!(motor_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(elec_hits.load(Ordering::Relaxed), 0);
+
+        // Silent/Idle epoch keeps all decoders dormant.
+        let rum_probs = [
+            (PolicyActionKind::InternalRuminate, 0.85),
+            (PolicyActionKind::FocusAssociation, 0.08),
+            (PolicyActionKind::StoreEpisode, 0.05),
+            (PolicyActionKind::EmitConceptualResponse, 0.02),
+        ];
+        let mut t2 = make_thought(2, true, 0.0, rum_probs, Vec::new());
+        t2.telemetry.router_gates = vec![
+            (DecoderChannelKind::Silent, 0.92),
+            (DecoderChannelKind::BrocaSpeech, 0.04),
+        ];
+        reg.on_epoch(&t2, &engine);
+        assert_eq!(speech_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(motor_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(elec_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(reg.stats().silent_epochs, 1);
+        assert_eq!(reg.stats().total_dispatches, 1);
     }
 }

@@ -24,7 +24,8 @@ use noema_memory::seed_english_lexicon;
 use noema_workspace::{
     ActiveInferenceMotorController, ActiveInferencePolicy, AudioInputPipeline,
     AudioSpectrogramPipeline, CognitiveEngine, CognitiveRuntime, ConceptInspection,
-    DaemonMetricSample, DaemonStatus, HostAdapterCache, HostSpeechDecoderCache, InputPipeline,
+    DaemonMetricSample, DaemonStatus, HostAdapterCache, HostOutputRouterCache,
+    HostSpeechDecoderCache, InputPipeline,
     IpcClient, IpcSubscription, LanguageOutputPipeline, MotorActuatorOutputPipeline, MotorDecision,
     NeuralPerceptualEncoders, PolicyConfig, RgbImageFrame, RimConfig, RimSpecialistBank,
     RuntimeConfig, RuntimeHandle, RuntimeLoopStats, SensorInputPipeline, SensorTelemetryPipeline,
@@ -2022,6 +2023,21 @@ impl eframe::App for InspectorApp {
                                     .text(format!("{}: {:.2}", kind.label(), p)),
                             );
                         }
+                        if !tel.router_gates.is_empty() {
+                            ui.add_space(6.0);
+                            ui.strong("Output Router Gates (M22)");
+                            for (ch, prob) in tel.router_gates.iter().take(6) {
+                                let tag = if *prob >= 0.20 && ch.index() != 0 {
+                                    "ACTIVE"
+                                } else {
+                                    "dormant"
+                                };
+                                ui.add(
+                                    egui::ProgressBar::new(prob.clamp(0.0, 1.0))
+                                        .text(format!("{} [{}]: {:.2}", ch.label(), tag, prob)),
+                                );
+                            }
+                        }
                     } else {
                         ui.weak("Waiting for epoch 1.");
                     }
@@ -2506,6 +2522,14 @@ fn build_engine(
             let dec = HostSpeechDecoderCache::load_checkpoint(&speech_p, dim, &infer_device)
                 .map_err(|e| format!("failed loading speech decoder checkpoint: {e}"))?;
             engine = engine.with_speech_decoder(dec);
+        }
+        let router_p = data_root
+            .join("checkpoints")
+            .join(ckpt_name("output_router", dim));
+        if router_p.is_file() {
+            let router = HostOutputRouterCache::load_checkpoint(&router_p, dim, &infer_device)
+                .map_err(|e| format!("failed loading output router checkpoint: {e}"))?;
+            engine = engine.with_output_router(router);
         }
     }
 

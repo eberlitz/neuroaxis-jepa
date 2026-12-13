@@ -31,6 +31,9 @@ pub const TIME_CELL_FEAT_DIM: usize = 24;
 /// Compact asymmetric quasimetric / progression coordinate width (`Intrinsic-Energy JEPA` / `SD-JEPA`).
 pub const PROGRESS_DIM: usize = 32;
 
+/// Number of canonical downstream decoder channels routed by `OutputRouterModule` (`M22`).
+pub const NUM_DECODER_CHANNELS: usize = 8;
+
 /// Language-agnostic identifier for an internal semantic concept.
 ///
 /// Concepts are *not* English strings; lexical surface forms in any language
@@ -569,6 +572,8 @@ pub struct EpochTelemetry {
     pub subjective_time_density: f32,
     #[serde(default)]
     pub timestamp_unix_secs: u64,
+    #[serde(default)]
+    pub router_gates: Vec<(DecoderChannelKind, f32)>,
     pub actions: Vec<CognitiveAction>,
 }
 
@@ -724,6 +729,125 @@ pub struct EegPacket {
     pub graph: EegGraphSnapshot,
     pub emergent_categories: Vec<(CategoryId, String, usize)>,
     pub dynamic_specialists: Vec<(SpecialistId, String, u64, u64)>,
+}
+
+/// Unique normalized identifier for a registered downstream decoder (`M22`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DecoderId(pub String);
+
+impl DecoderId {
+    /// Creates a normalized lowercase decoder identifier.
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into().trim().to_ascii_lowercase())
+    }
+
+    /// Returns the identifier string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for DecoderId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Sparse downstream output channel targeted by `OutputRouterModule` (`M22`, `ADR-029`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum DecoderChannelKind {
+    Silent,
+    BrocaSpeech,
+    LlmTalker,
+    InnerVoice,
+    ElectricalSignal,
+    MotorActuator,
+    AgentBridge,
+    Custom(String),
+}
+
+impl DecoderChannelKind {
+    /// Stable slot index in `0..NUM_DECODER_CHANNELS` used by `OutputRouterModule`.
+    pub fn index(&self) -> usize {
+        match self {
+            Self::Silent => 0,
+            Self::BrocaSpeech => 1,
+            Self::LlmTalker => 2,
+            Self::InnerVoice => 3,
+            Self::ElectricalSignal => 4,
+            Self::MotorActuator => 5,
+            Self::AgentBridge => 6,
+            Self::Custom(_) => 7,
+        }
+    }
+
+    /// Converts a router head index `0..NUM_DECODER_CHANNELS` back into a [`DecoderChannelKind`].
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::Silent,
+            1 => Self::BrocaSpeech,
+            2 => Self::LlmTalker,
+            3 => Self::InnerVoice,
+            4 => Self::ElectricalSignal,
+            5 => Self::MotorActuator,
+            6 => Self::AgentBridge,
+            _ => Self::Custom("custom".to_string()),
+        }
+    }
+
+    /// Canonical list of all 8 router channel slots in index order.
+    pub fn builtin_all() -> [Self; NUM_DECODER_CHANNELS] {
+        [
+            Self::Silent,
+            Self::BrocaSpeech,
+            Self::LlmTalker,
+            Self::InnerVoice,
+            Self::ElectricalSignal,
+            Self::MotorActuator,
+            Self::AgentBridge,
+            Self::Custom("custom".to_string()),
+        ]
+    }
+
+    /// Human-readable lowercase channel label.
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Silent => "silent",
+            Self::BrocaSpeech => "broca_speech",
+            Self::LlmTalker => "llm_talker",
+            Self::InnerVoice => "inner_voice",
+            Self::ElectricalSignal => "electrical_signal",
+            Self::MotorActuator => "motor_actuator",
+            Self::AgentBridge => "agent_bridge",
+            Self::Custom(name) => name.as_str(),
+        }
+    }
+
+    /// Default [`DecoderId`] matching this channel kind.
+    pub fn default_decoder_id(&self) -> DecoderId {
+        DecoderId::new(self.label())
+    }
+}
+
+impl fmt::Display for DecoderChannelKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Routed downstream packet dispatched only to selected decoders, preserving the intact `512d`
+/// latent payload alongside active concepts and the full [`ThoughtState`] (`M22`, `ADR-029`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoutedOutputPacket {
+    pub epoch: u64,
+    pub decoder_id: DecoderId,
+    pub channel: DecoderChannelKind,
+    pub gate_prob: f32,
+    pub workspace_summary: Vec<f32>,
+    pub context_state: Vec<f32>,
+    pub active_concepts: Vec<(ConceptId, String, f32)>,
+    pub recalled_associations: Vec<(ConceptId, String, f32)>,
+    pub thought: ThoughtState,
 }
 
 /// Normalizes a surface token by trimming edge punctuation and lowercasing (UTF-8 aware).

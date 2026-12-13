@@ -12,8 +12,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use noema_core::{
-    ConceptId, EegPacket, LanguageTag, ModalityId, MotorCommand, PartOfSpeech, PolicyActionKind,
-    SensoryInput, SpeechOutput, ThoughtState,
+    ConceptId, DecoderChannelKind, EegPacket, LanguageTag, ModalityId, MotorCommand, PartOfSpeech,
+    PolicyActionKind, RoutedOutputPacket, SensoryInput, SpeechOutput, ThoughtState,
 };
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +37,8 @@ pub enum IpcRequest {
         eeg: bool,
         speech: bool,
         motor: bool,
+        #[serde(default)]
+        routed_channels: Vec<DecoderChannelKind>,
     },
     StepInput {
         input: SensoryInput,
@@ -128,6 +130,7 @@ pub enum IpcEvent {
     Eeg(Box<EegPacket>),
     Speech(SpeechOutput),
     Motor(MotorCommand),
+    Routed(Box<RoutedOutputPacket>),
 }
 
 struct SubClient {
@@ -135,6 +138,7 @@ struct SubClient {
     send_eeg: bool,
     send_speech: bool,
     send_motor: bool,
+    routed_channels: Vec<DecoderChannelKind>,
     tx: mpsc::SyncSender<IpcEvent>,
 }
 
@@ -166,6 +170,40 @@ impl OutputSubscriber for IpcFanoutSubscriber {
         let need_eeg = guard.iter().any(|c| c.send_eeg);
         let eeg_opt = need_eeg.then(|| build_eeg_packet(thought, engine));
 
+        let need_routed = guard.iter().any(|c| !c.routed_channels.is_empty());
+        let routed_pkts: Vec<RoutedOutputPacket> = if need_routed
+            && !thought.telemetry.router_gates.is_empty()
+        {
+            let gates = &thought.telemetry.router_gates;
+            let top_is_silent = gates
+                .first()
+                .is_some_and(|(k, p)| *k == DecoderChannelKind::Silent && *p >= 0.55);
+            if top_is_silent {
+                Vec::new()
+            } else {
+                let ws_summary = engine.workspace_summary();
+                gates
+                    .iter()
+                    .filter(|(k, p)| *k != DecoderChannelKind::Silent && *p >= 0.20)
+                    .take(2)
+                    .filter(|(k, _)| guard.iter().any(|c| c.routed_channels.contains(k)))
+                    .map(|(k, p)| RoutedOutputPacket {
+                        epoch: thought.epoch,
+                        decoder_id: k.default_decoder_id(),
+                        channel: k.clone(),
+                        gate_prob: *p,
+                        workspace_summary: ws_summary.to_vec(),
+                        context_state: thought.context_state.clone(),
+                        active_concepts: thought.telemetry.active_concepts.clone(),
+                        recalled_associations: thought.telemetry.recalled_associations.clone(),
+                        thought: thought.clone(),
+                    })
+                    .collect()
+            }
+        } else {
+            Vec::new()
+        };
+
         guard.retain(|client| {
             let mut keep = true;
             if client.send_eeg {
@@ -192,6 +230,18 @@ impl OutputSubscriber for IpcFanoutSubscriber {
                         client.tx.try_send(IpcEvent::Motor(mc.clone()))
                     {
                         keep = false;
+                    }
+                }
+            }
+            if keep && !client.routed_channels.is_empty() {
+                for pkt in &routed_pkts {
+                    if client.routed_channels.contains(&pkt.channel) {
+                        if let Err(mpsc::TrySendError::Disconnected(_)) =
+                            client.tx.try_send(IpcEvent::Routed(Box::new(pkt.clone())))
+                        {
+                            keep = false;
+                            break;
+                        }
                     }
                 }
             }
@@ -381,7 +431,13 @@ fn serve_client_connection(
                     }
                 };
 
-                if let IpcRequest::Subscribe { eeg, speech, motor } = req {
+                if let IpcRequest::Subscribe {
+                    eeg,
+                    speech,
+                    motor,
+                    routed_channels,
+                } = req
+                {
                     let (tx, rx) = mpsc::sync_channel::<IpcEvent>(128);
                     if let Ok(mut g) = clients.lock() {
                         g.push(SubClient {
@@ -389,6 +445,7 @@ fn serve_client_connection(
                             send_eeg: eeg,
                             send_speech: speech,
                             send_motor: motor,
+                            routed_channels,
                             tx,
                         });
                         sub_count.store(g.len(), Ordering::Relaxed);
@@ -655,6 +712,7 @@ pub struct IpcSubscription {
     pub eeg_rx: mpsc::Receiver<EegPacket>,
     pub speech_rx: mpsc::Receiver<SpeechOutput>,
     pub motor_rx: mpsc::Receiver<MotorCommand>,
+    pub routed_rx: mpsc::Receiver<RoutedOutputPacket>,
     stop: Arc<AtomicBool>,
     reader_thread: Option<JoinHandle<()>>,
 }
@@ -728,6 +786,16 @@ impl IpcClient {
         speech: bool,
         motor: bool,
     ) -> Result<IpcSubscription, WorkspaceError> {
+        self.subscribe_with_channels(eeg, speech, motor, Vec::new())
+    }
+
+    pub fn subscribe_with_channels(
+        &self,
+        eeg: bool,
+        speech: bool,
+        motor: bool,
+        routed_channels: Vec<DecoderChannelKind>,
+    ) -> Result<IpcSubscription, WorkspaceError> {
         let stream = UnixStream::connect(&self.socket_path).map_err(|e| {
             WorkspaceError::Store(format!(
                 "failed opening subscription to '{}': {e}",
@@ -739,7 +807,15 @@ impl IpcClient {
             WorkspaceError::Store(format!("failed cloning subscription stream: {e}"))
         })?;
         let mut reader = BufReader::new(stream);
-        write_json_line(&mut writer, &IpcRequest::Subscribe { eeg, speech, motor })?;
+        write_json_line(
+            &mut writer,
+            &IpcRequest::Subscribe {
+                eeg,
+                speech,
+                motor,
+                routed_channels,
+            },
+        )?;
 
         let mut ack = String::new();
         let n = reader.read_line(&mut ack).map_err(|e| {
@@ -772,6 +848,7 @@ impl IpcClient {
         let (eeg_tx, eeg_rx) = mpsc::channel();
         let (speech_tx, speech_rx) = mpsc::channel();
         let (motor_tx, motor_rx) = mpsc::channel();
+        let (routed_tx, routed_rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
 
@@ -799,6 +876,9 @@ impl IpcClient {
                                     IpcEvent::Motor(mc) => {
                                         let _ = motor_tx.send(mc);
                                     }
+                                    IpcEvent::Routed(pkt) => {
+                                        let _ = routed_tx.send(*pkt);
+                                    }
                                 }
                             }
                         }
@@ -820,6 +900,7 @@ impl IpcClient {
             eeg_rx,
             speech_rx,
             motor_rx,
+            routed_rx,
             stop,
             reader_thread: Some(reader_thread),
         })
@@ -1270,6 +1351,95 @@ mod tests {
         assert!(summary.wrote_final_checkpoint);
         assert!(!sock_path.exists(), "socket should be removed cleanly on shutdown");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ipc_selective_routed_channel_subscription_filters_packets() {
+        let root = std::env::temp_dir().join(format!(
+            "noema_ipc_routed_filter_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let sess_dir = root.join("session");
+        let sock_path = root.join("routed.sock");
+
+        let device = burn::prelude::Device::flex();
+        device.seed(33);
+        let dim = 32;
+        let ws_cfg = crate::model::WorkspaceConfig {
+            dim,
+            ..crate::model::WorkspaceConfig::default()
+        };
+        let model = crate::model::WorkspaceModel::new(&ws_cfg, &device);
+        let mem = noema_memory::seed_english_lexicon(dim);
+        let router_cfg = crate::output_router::OutputRouterConfig::for_dim(dim);
+        let router_mod = crate::output_router::OutputRouterModule::new(&router_cfg, &device);
+        let router_cache =
+            crate::output_router::HostOutputRouterCache::from_module(&router_mod, router_cfg)
+                .expect("router cache");
+        let engine = CognitiveEngine::new(model, mem, ws_cfg, device)
+            .with_output_router(router_cache);
+
+        let mut dcfg = crate::daemon::DaemonConfig::for_paths(sess_dir, sock_path.clone());
+        dcfg.tick_hz = 25.0;
+        let daemon = crate::daemon::NoemaDaemon::start(engine, dcfg, Vec::new())
+            .expect("start daemon with router");
+
+        {
+            let client = IpcClient::connect(&sock_path).expect("connect");
+            let sub_all = client
+                .subscribe_with_channels(
+                    false,
+                    false,
+                    false,
+                    DecoderChannelKind::builtin_all()
+                        .into_iter()
+                        .filter(|c| *c != DecoderChannelKind::Silent)
+                        .collect(),
+                )
+                .expect("subscribe all non-silent");
+            let sub_custom = client
+                .subscribe_with_channels(
+                    false,
+                    false,
+                    false,
+                    vec![DecoderChannelKind::Custom("never_routed_custom".to_string())],
+                )
+                .expect("subscribe unmatched custom");
+
+            let thought = client
+                .step_and_wait(SensoryInput::Utterance {
+                    lang: LanguageTag::en(),
+                    text: "the traveler walked to the beach".to_string(),
+                })
+                .expect("step");
+            assert!(
+                !thought.telemetry.router_gates.is_empty(),
+                "expected router_gates populated when OutputRouter is attached"
+            );
+
+            let mut received_any = false;
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                if let Ok(pkt) = sub_all.routed_rx.recv_timeout(Duration::from_millis(50)) {
+                    assert_eq!(pkt.workspace_summary.len(), dim);
+                    assert_ne!(pkt.channel, DecoderChannelKind::Silent);
+                    received_any = true;
+                    break;
+                }
+            }
+            assert!(received_any, "expected routed packet on matching channel subscriber");
+            assert!(
+                sub_custom
+                    .routed_rx
+                    .recv_timeout(Duration::from_millis(120))
+                    .is_err(),
+                "unmatched channel subscriber must receive zero routed packets"
+            );
+        }
+
+        let _ = daemon.shutdown();
         let _ = fs::remove_dir_all(&root);
     }
 }

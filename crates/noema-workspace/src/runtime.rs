@@ -108,6 +108,8 @@ pub struct RuntimeEngineSnapshot {
     pub perceptual_adapter_updates: u64,
     #[serde(default)]
     pub host_fast_path_enabled: bool,
+    #[serde(default)]
+    pub has_output_router: bool,
 }
 
 type ThoughtReplyTx = mpsc::Sender<Result<ThoughtState, WorkspaceError>>;
@@ -1077,6 +1079,7 @@ impl RuntimeWorkerState {
                     domain_retentions,
                     perceptual_adapter_updates: engine.perceptual_adapters().total_updates(),
                     host_fast_path_enabled: engine.host_fast_path_enabled(),
+                    has_output_router: engine.has_output_router(),
                 };
                 let _ = reply.send(snap);
             }

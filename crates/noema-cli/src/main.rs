@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 use burn::prelude::*;
 use burn::tensor::DeviceKind;
 use noema_core::{
-    CognitiveAction, ConceptId, DEFAULT_CONCEPT_DIM, EpochTelemetry, LanguageTag, ModalityId,
-    MotorActionKind, MotorCommand, PartOfSpeech, PolicyActionKind, SemanticRelationKind,
-    SensoryFrame, SensoryInput, SpecialistKind, blend_unit_vecs, cosine_similarity,
-    deterministic_unit_vec, l2_norm, stable_hash,
+    CognitiveAction, ConceptId, DEFAULT_CONCEPT_DIM, DecoderChannelKind, DecoderId, EpochTelemetry,
+    LanguageTag, ModalityId, MotorActionKind, MotorCommand, PartOfSpeech, PolicyActionKind,
+    RoutedOutputPacket, SemanticRelationKind, SensoryFrame, SensoryInput, SpecialistKind,
+    blend_unit_vecs, cosine_similarity, deterministic_unit_vec, l2_norm, stable_hash,
 };
 use noema_grounding::eval::{encode_concepts_matrix, query_free_text_top_k};
 use noema_grounding::{
@@ -29,28 +29,31 @@ use noema_memory::{AssociativeMemory, SleepConfig, WalConfig, seed_english_lexic
 use noema_workspace::{
     ActiveInferenceMotorController, ActiveInferencePolicy, AudioClassSample, AudioInputPipeline,
     AudioSpectrogramPipeline, CoAlignConfig, CocoValDataset, CognitiveEngine, CognitiveRuntime,
-    DaemonConfig, EncoderTrainConfig, Esc50Dataset, HardwareMotorPacket, HostAdapterCache,
-    HostSpeechDecoderCache, InputPipeline, IpcClient, JepaTrainConfig, LanguageOutputPipeline,
-    MotorActuatorOutputPipeline, MotorDecision, MotorPrimitive, NUM_SPECIALISTS,
-    NeuralAudioEncoder, NeuralPerceptualEncoders, NeuralVisionEncoder, NeurogenesisConfig,
-    NoemaDaemon, NoemaMcpProxy, PolicyConfig, PolicyTrainConfig, RgbImageFrame, RimConfig,
-    RimCounterfactualReport, RimSpecialistBank, RimTrainConfig, RuntimeConfig, RuntimeHandle,
-    SensorInputPipeline, SensorRawInput, SensorTelemetryPipeline, SimWorld2D,
-    SleepPlasticityConfig, SoakConfig, SpeechDecoderConfig, SpeechDecoderModule,
-    SpeechTrainConfig, StudyJobKind, StudyJobSpec, SyntacticFrameLearner, TechnicalCue,
-    TextInputPipeline, TimeInputPipeline, TimeObservation, UdpSensorMotorBridge,
-    VISION_INPUT_SIZE, VisionFileOrFramePipeline, VisionInputPipeline, VisionTextPair,
-    WorkspaceConfig, WorkspaceModel, WorldEpisode, build_narrative_episodes, build_policy_training_dataset,
-    build_rim_training_episodes, build_speech_training_dataset, capture_english_baseline,
+    DaemonConfig, DecoderRegistry, EncoderTrainConfig, Esc50Dataset, HardwareMotorPacket,
+    HostAdapterCache, HostOutputRouterCache, HostSpeechDecoderCache, InputPipeline, IpcClient,
+    JepaTrainConfig, LanguageOutputPipeline, MotorActuatorOutputPipeline, MotorDecision,
+    MotorPrimitive, NUM_SPECIALISTS, NeuralAudioEncoder, NeuralPerceptualEncoders,
+    NeuralVisionEncoder, NeurogenesisConfig, NoemaDaemon, NoemaMcpProxy, OutputRouterConfig,
+    OutputRouterModule, OutputSubscriber, PolicyConfig, PolicyCueFeatures, PolicyTrainConfig,
+    RgbImageFrame, RimConfig, RimCounterfactualReport, RimSpecialistBank, RimTrainConfig,
+    RoutedDecoder, RouterTrainConfig, RuntimeConfig, RuntimeHandle, SensorInputPipeline,
+    SensorRawInput, SensorTelemetryPipeline, SimWorld2D, SleepPlasticityConfig, SoakConfig,
+    SpeechDecoderConfig, SpeechDecoderModule, SpeechTrainConfig, StudyJobKind, StudyJobSpec,
+    SyntacticFrameLearner, TechnicalCue, TextInputPipeline, TimeInputPipeline, TimeObservation,
+    UdpSensorMotorBridge, VISION_INPUT_SIZE, VisionFileOrFramePipeline, VisionInputPipeline,
+    VisionTextPair, WorkspaceConfig, WorkspaceModel, WorldEpisode, build_narrative_episodes,
+    build_policy_training_dataset, build_rim_training_episodes, build_router_training_dataset,
+    build_speech_training_dataset, capture_english_baseline, channel_semantic_prototype,
     coalign_multimodal_encoders, decode_thought_to_speech_with_relations, encode_sensor_packet,
     evaluate_active_inference_policy, evaluate_audio_encoder, evaluate_bilingual_transfer,
-    evaluate_persistence_probe, evaluate_rim_counterfactual, evaluate_speech_decoder,
-    evaluate_vision_encoder, evaluate_world_model, evaluate_zero_shot_generalization,
-    load_live_session, load_session_neural_state_into_engine, motor_packet_from_decision,
-    normalize_discourse_text, normalize_utterance_for_engine, read_metrics_history,
-    rgb_frame_from_packet, run_portuguese_curriculum, run_soak_campaign, save_live_session,
-    segment_clauses, sensor_packet_from_observation, study_jobs_from_curriculum,
-    train_active_inference_policy, train_audio_encoder, train_jepa_bptt, train_jepa_steps,
+    evaluate_output_router, evaluate_persistence_probe, evaluate_rim_counterfactual,
+    evaluate_router_counterfactual, evaluate_speech_decoder, evaluate_vision_encoder,
+    evaluate_world_model, evaluate_zero_shot_generalization, load_live_session,
+    load_session_neural_state_into_engine, motor_packet_from_decision, normalize_discourse_text,
+    normalize_utterance_for_engine, read_metrics_history, rgb_frame_from_packet,
+    run_portuguese_curriculum, run_soak_campaign, save_live_session, segment_clauses,
+    sensor_packet_from_observation, study_jobs_from_curriculum, train_active_inference_policy,
+    train_audio_encoder, train_jepa_bptt, train_jepa_steps, train_output_router,
     train_rim_specialists, train_speech_decoder, train_vision_encoder, write_wav_pcm16,
     zero_shot_unseen_test_frames,
 };
@@ -69,8 +72,10 @@ fn main() -> ExitCode {
         "train-pt" => run_train_pt(&args[2..]),
         "train-policy" => run_train_policy(&args[2..]),
         "train-speech" => run_train_speech(&args[2..]),
+        "train-router" => run_train_router(&args[2..]),
         "train-encoders" => run_train_encoders(&args[2..]),
         "encoders-demo" => run_encoders_demo(&args[2..]),
+        "router-demo" => run_router_demo(&args[2..]),
         "chat" => run_chat(&args[2..]),
         "grounded-demo" => run_grounded_demo(&args[2..]),
         "neurogenesis-demo" => run_neurogenesis_demo(),
@@ -118,8 +123,10 @@ fn print_usage() {
     println!("  noema train-pt [--concepts M]                      Portuguese 2nd-language curriculum & bilingual frame learner");
     println!("  noema train-policy [--epochs N] [--concepts M]     Train Active Inference Actor-Critic policy head");
     println!("  noema train-speech [--epochs N] [--concepts M]     Train Neural Speech Decoder (Broca's Area)");
+    println!("  noema train-router [--epochs N] [--concepts M]     Train Sparse Multi-Decoder OutputRouter (M22)");
     println!("  noema train-encoders [--vision-epochs N] [--audio-epochs M] [--coalign-epochs K] [--max-coco C] Train {DEFAULT_CONCEPT_DIM}d neural Vision+Audio + co-align");
     println!("  noema encoders-demo                                Evaluate & probe {DEFAULT_CONCEPT_DIM}d neural Vision+Audio vs handcrafted baselines");
+    println!("  noema router-demo [--concepts M]                   Run M22 sparse OutputRouter, DecoderRegistry, selective IPC & counterfactual swap demo");
     println!("  noema chat [--lang en|pt] [--concepts M] [--session DIR] [--starter] [--attach SOCK] Interactive REPL / daemon attach");
     println!("  noema daemon [--session DIR] [--socket PATH] [--hz F] [--curriculum] ... Always-on multimodal service");
     println!("  noema mcp [--socket PATH] [--session DIR]      Run zero-GPU JSON-RPC 2.0 MCP proxy over stdio");
@@ -2951,6 +2958,14 @@ fn load_engine_for_session(
             let dec = HostSpeechDecoderCache::load_checkpoint(&speech_p, dim, &infer_device)
                 .map_err(|e| format!("failed loading speech decoder checkpoint: {e}"))?;
             engine = engine.with_speech_decoder(dec);
+        }
+        let router_p = data_root
+            .join("checkpoints")
+            .join(ckpt_name("output_router", DEFAULT_CONCEPT_DIM));
+        if router_p.is_file() {
+            let router = HostOutputRouterCache::load_checkpoint(&router_p, dim, &infer_device)
+                .map_err(|e| format!("failed loading output router checkpoint: {e}"))?;
+            engine = engine.with_output_router(router);
         }
     }
 
@@ -8674,5 +8689,328 @@ fn run_time_demo(args: &[String]) -> Result<(), String> {
         engine2.memory().concept_count(),
         gpu_ms / host_ms.max(1e-6)
     );
+    Ok(())
+}
+
+fn run_train_router(args: &[String]) -> Result<(), String> {
+    let epochs = parse_usize_flag(args, "--epochs", 30)?;
+    let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
+    let train_count = parse_usize_flag(args, "--train", 2400)?;
+    let val_count = parse_usize_flag(args, "--val", 480)?;
+
+    let data_root = default_data_root();
+    let cache_dir = data_root.join("cache");
+    let ground_ckpt = data_root
+        .join("checkpoints")
+        .join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    if !ground_ckpt.is_file() {
+        return Err(format!(
+            "missing grounding checkpoint '{}'; run `noema train-grounding` first",
+            ground_ckpt.display()
+        ));
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let (mem, _cache_hit) = load_or_hydrate_cached_memory(&cache_dir, &ground_ckpt, max_concepts, &gpu_device)
+        .map_err(|e| format!("failed hydrating memory: {e}"))?;
+    let dim = mem.dim();
+    println!(
+        "=== Training Sparse OutputRouterModule ({dim}d, train={train_count}, val={val_count}, epochs={epochs}) ==="
+    );
+    let (train, val) = build_router_training_dataset(&mem, train_count, val_count, 2026);
+    let train_device = gpu_device.clone().autodiff();
+    train_device.seed(42);
+
+    let cfg = OutputRouterConfig::for_dim(dim);
+    let module = OutputRouterModule::new(&cfg, &train_device);
+    let base_eval = evaluate_output_router(&module, &val, 32, &train_device)
+        .map_err(|e| format!("baseline router eval failed: {e}"))?;
+    println!(
+        "Baseline untrained val top-1 accuracy: {:.2}%",
+        base_eval.top1_acc * 100.0
+    );
+
+    let train_cfg = RouterTrainConfig {
+        epochs,
+        ..RouterTrainConfig::default()
+    };
+    let (trained, _reports) = train_output_router(
+        module,
+        &train,
+        &val,
+        &train_cfg,
+        &train_device,
+        |rep| {
+            if rep.epoch == 1 || rep.epoch % 5 == 0 || rep.epoch == epochs {
+                println!(
+                    "  [Router Epoch {:02}/{epochs:02}] loss={:.4} | val_acc={:.2}% | lr={:.2e} | {:.2}s",
+                    rep.epoch,
+                    rep.train_loss,
+                    rep.val_acc * 100.0,
+                    rep.lr,
+                    rep.elapsed_secs
+                );
+            }
+        },
+    )
+    .map_err(|e| format!("router training failed: {e}"))?;
+
+    let ckpt_path = data_root
+        .join("checkpoints")
+        .join(ckpt_name("output_router", dim));
+    trained
+        .save_checkpoint(&ckpt_path)
+        .map_err(|e| format!("failed saving router checkpoint: {e}"))?;
+    println!("Saved router checkpoint: {}", ckpt_path.display());
+
+    let final_eval = evaluate_output_router(&trained, &val, 32, &train_device)
+        .map_err(|e| format!("final router eval failed: {e}"))?;
+    let host_cache = HostOutputRouterCache::load_checkpoint(&ckpt_path, dim, &gpu_device)
+        .map_err(|e| format!("host cache reload failed: {e}"))?;
+    let cf = evaluate_router_counterfactual(&host_cache, &val)
+        .map_err(|e| format!("counterfactual router probe failed: {e}"))?;
+    println!(
+        "Final Val Top-1 = {:.2}% | cue_swap_flip={:.2}% (tv={:.4}, n={}) | semantic_swap_change={:.2}% (tv={:.4}, n={})",
+        final_eval.top1_acc * 100.0,
+        cf.cue_swap_top1_flip_rate * 100.0,
+        cf.cue_swap_tv_dist,
+        cf.cue_swap_samples,
+        cf.semantic_swap_top1_change_rate * 100.0,
+        cf.semantic_swap_tv_dist,
+        cf.semantic_swap_pairs
+    );
+    Ok(())
+}
+
+fn run_router_demo(args: &[String]) -> Result<(), String> {
+    use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+
+    let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
+    let data_root = default_data_root();
+    let ckpt_dir = data_root.join("checkpoints");
+    let router_ckpt = ckpt_dir.join(ckpt_name("output_router", DEFAULT_CONCEPT_DIM));
+    if !router_ckpt.is_file() {
+        return Err(format!(
+            "missing router checkpoint '{}'; run `noema train-router` first",
+            router_ckpt.display()
+        ));
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let infer_device = gpu_device.clone().without_autodiff();
+    let (mem, _cache_hit) = load_or_hydrate_cached_memory(
+        &data_root.join("cache"),
+        &ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM)),
+        max_concepts,
+        &gpu_device,
+    )
+    .map_err(|e| format!("failed hydrating memory: {e}"))?;
+    let dim = mem.dim();
+    let router = HostOutputRouterCache::load_checkpoint(&router_ckpt, dim, &infer_device)
+        .map_err(|e| format!("failed loading router checkpoint: {e}"))?;
+
+    println!("=== Milestone 22: Sparse Multi-Decoder OutputRouter & Counterfactual Probe ===");
+    let (_train, val) = build_router_training_dataset(&mem, 160, 240, 2026);
+    let cf = evaluate_router_counterfactual(&router, &val)
+        .map_err(|e| format!("router counterfactual failed: {e}"))?;
+    println!(
+        "Act 1 [OutputRouter Counterfactual]: cue_swap_flip={:.2}% (tv={:.4}) | semantic_swap_change={:.2}% (tv={:.4})",
+        cf.cue_swap_top1_flip_rate * 100.0,
+        cf.cue_swap_tv_dist,
+        cf.semantic_swap_top1_change_rate * 100.0,
+        cf.semantic_swap_tv_dist
+    );
+
+    // Act 2: Counterfactual probe on RIM specialists checkpoint if present.
+    let rim_ckpt = ckpt_dir.join(ckpt_name("rim_specialists", dim));
+    if rim_ckpt.is_file() {
+        let rim = RimSpecialistBank::new(&RimConfig::for_dim(dim), &infer_device)
+            .load_checkpoint(&rim_ckpt)
+            .map_err(|e| format!("failed loading rim checkpoint: {e}"))?;
+        let rim_eps = build_rim_training_episodes(&mem, None, 32, 6, 99);
+        let rim_cf = evaluate_rim_counterfactual(&rim, &rim_eps, &RimTrainConfig::default(), None, &infer_device)
+            .map_err(|e| format!("rim counterfactual failed: {e}"))?;
+        println!(
+            "Act 2 [RIM Counterfactual]: prior_ratio={:.3} | cue_swap_flip={:.2}% (tv={:.4}) | semantic_swap_change={:.2}% (tv={:.4})",
+            rim_cf.prior_to_neural_ratio,
+            rim_cf.cue_swap_top1_flip_rate * 100.0,
+            rim_cf.cue_swap_tv_dist,
+            rim_cf.semantic_swap_top1_change_rate * 100.0,
+            rim_cf.semantic_swap_tv_dist
+        );
+    }
+
+    // Act 3: Sparse DecoderRegistry dormant zero-cost dispatch check.
+    struct DemoCounterDecoder {
+        id: DecoderId,
+        ch: DecoderChannelKind,
+        hits: Arc<AtomicU64>,
+    }
+    impl RoutedDecoder for DemoCounterDecoder {
+        fn decoder_id(&self) -> &DecoderId {
+            &self.id
+        }
+        fn channel_kind(&self) -> DecoderChannelKind {
+            self.ch.clone()
+        }
+        fn on_routed(&mut self, _packet: &RoutedOutputPacket, _engine: &CognitiveEngine) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let ws_cfg = WorkspaceConfig {
+        dim,
+        ..WorkspaceConfig::default()
+    };
+    let ws_ckpt = ckpt_dir.join(ckpt_name("workspace_jepa", dim));
+    let ws_model = if ws_ckpt.is_file() {
+        WorkspaceModel::new(&ws_cfg, &infer_device)
+            .load_checkpoint(&ws_ckpt)
+            .map_err(|e| format!("failed loading workspace checkpoint: {e}"))?
+    } else {
+        WorkspaceModel::new(&ws_cfg, &infer_device)
+    };
+    let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg, infer_device.clone())
+        .with_output_router(router.clone());
+    let hits_broca = Arc::new(AtomicU64::new(0));
+    let hits_elec = Arc::new(AtomicU64::new(0));
+    let hits_agent = Arc::new(AtomicU64::new(0));
+    let mut reg = DecoderRegistry::new(Some(router.clone()));
+    reg.register(Box::new(DemoCounterDecoder {
+        id: DecoderId::new("broca_demo"),
+        ch: DecoderChannelKind::BrocaSpeech,
+        hits: Arc::clone(&hits_broca),
+    }));
+    reg.register(Box::new(DemoCounterDecoder {
+        id: DecoderId::new("elec_demo"),
+        ch: DecoderChannelKind::ElectricalSignal,
+        hits: Arc::clone(&hits_elec),
+    }));
+    reg.register(Box::new(DemoCounterDecoder {
+        id: DecoderId::new("agent_demo"),
+        ch: DecoderChannelKind::AgentBridge,
+        hits: Arc::clone(&hits_agent),
+    }));
+
+    let emit_probs = [
+        (PolicyActionKind::EmitConceptualResponse, 0.78),
+        (PolicyActionKind::FocusAssociation, 0.12),
+        (PolicyActionKind::StoreEpisode, 0.08),
+        (PolicyActionKind::InternalRuminate, 0.02),
+    ];
+    let cues_active = PolicyCueFeatures {
+        is_idle: 0.0,
+        has_text: 1.0,
+        has_visual: 0.0,
+        unknown_ratio: 0.0,
+        surprise_norm: 0.45,
+        top_active_strength: 0.9,
+        top_recall_strength: 0.6,
+        idle_streak_norm: 0.0,
+    };
+    for target_ch in [
+        DecoderChannelKind::BrocaSpeech,
+        DecoderChannelKind::ElectricalSignal,
+    ] {
+        let proto = channel_semantic_prototype(&target_ch, dim);
+        let dec = router
+            .infer(&proto, &proto, cues_active, &emit_probs, false)
+            .map_err(|e| format!("router infer failed: {e}"))?;
+        let tel = engine
+            .step(SensoryInput::Utterance {
+                lang: LanguageTag::en(),
+                text: "the ocean is calm".to_string(),
+            })
+            .map_err(|e| format!("engine step failed: {e}"))?;
+        let mut t_tel = tel;
+        t_tel.router_gates = dec.all_gates.clone();
+        let thought = noema_core::ThoughtState {
+            epoch: t_tel.epoch,
+            elapsed_ms: t_tel.epoch * 10,
+            step_latency_ms: 1.0,
+            preferred_lang: LanguageTag::en(),
+            is_idle: false,
+            idle_streak: 0,
+            sleep_cycles: 0,
+            telemetry: t_tel,
+            context_state: proto,
+            memory_stats: noema_core::RuntimeMemoryStats::default(),
+        };
+        reg.on_epoch(&thought, &engine);
+    }
+    println!(
+        "Act 3 [DecoderRegistry Sparse Dispatch]: broca_hits={} | elec_hits={} | dormant_agent_hits={} | total_dormant_skips={}",
+        hits_broca.load(Ordering::Relaxed),
+        hits_elec.load(Ordering::Relaxed),
+        hits_agent.load(Ordering::Relaxed),
+        reg.stats().total_dormant_skips
+    );
+    if hits_broca.load(Ordering::Relaxed) == 0
+        || hits_elec.load(Ordering::Relaxed) == 0
+        || hits_agent.load(Ordering::Relaxed) != 0
+    {
+        return Err("sparse DecoderRegistry invariant violated".to_string());
+    }
+
+    // Act 4: Selective Unix IPC routed channel subscription.
+    let tmp_root = std::env::temp_dir().join(format!("noema_router_demo_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_root);
+    let sock = tmp_root.join("router_demo.sock");
+    let mut dcfg = DaemonConfig::for_paths(tmp_root.join("sess"), sock.clone());
+    dcfg.tick_hz = 20.0;
+    let daemon = NoemaDaemon::start(engine, dcfg, Vec::new())
+        .map_err(|e| format!("start router demo daemon: {e}"))?;
+    {
+        let client = IpcClient::connect(&sock).map_err(|e| format!("ipc connect: {e}"))?;
+        let sub_match = client
+            .subscribe_with_channels(
+                false,
+                false,
+                false,
+                DecoderChannelKind::builtin_all()
+                    .into_iter()
+                    .filter(|c| *c != DecoderChannelKind::Silent)
+                    .collect(),
+            )
+            .map_err(|e| format!("subscribe match: {e}"))?;
+        let sub_unmatched = client
+            .subscribe_with_channels(
+                false,
+                false,
+                false,
+                vec![DecoderChannelKind::Custom("unmatched_channel".to_string())],
+            )
+            .map_err(|e| format!("subscribe unmatched: {e}"))?;
+        let _ = client
+            .step_and_wait(SensoryInput::Utterance {
+                lang: LanguageTag::en(),
+                text: "the cat walked to the garden".to_string(),
+            })
+            .map_err(|e| format!("ipc step: {e}"))?;
+        let mut got_pkt = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(pkt) = sub_match.routed_rx.recv_timeout(Duration::from_millis(50)) {
+                println!(
+                    "Act 4 [Selective Unix IPC]: received RoutedOutputPacket(channel={}, gate={:.2}, ws_dim={}) | unmatched_rx_empty={}",
+                    pkt.channel,
+                    pkt.gate_prob,
+                    pkt.workspace_summary.len(),
+                    sub_unmatched.routed_rx.try_recv().is_err()
+                );
+                got_pkt = true;
+                break;
+            }
+        }
+        if !got_pkt {
+            let _ = daemon.shutdown();
+            let _ = fs::remove_dir_all(&tmp_root);
+            return Err("expected routed IPC packet on matching channel subscriber".to_string());
+        }
+    }
+    let _ = daemon.shutdown();
+    let _ = fs::remove_dir_all(&tmp_root);
     Ok(())
 }

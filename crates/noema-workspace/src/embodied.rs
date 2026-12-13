@@ -1632,6 +1632,7 @@ mod tests {
                 elapsed_dt_secs: 0.0,
                 subjective_time_density: 0.0,
                 timestamp_unix_secs: 0,
+                router_gates: Vec::new(),
                 actions: if is_idle {
                     vec![CognitiveAction::InternalRuminate]
                 } else {
