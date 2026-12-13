@@ -1211,10 +1211,13 @@ impl SyntacticRelationalSpecialist {
                 if let Some(slot) = resolved.resolved_cat.get_mut(i) {
                     *slot = best_cat;
                 }
-                memory.touch_concept_sighting(best_cid, epoch);
+                if source != RelationSource::InnerVoice {
+                    memory.touch_concept_sighting(best_cid, epoch);
+                }
             }
 
-            if !is_def_template && other_neighbors.len() >= 2 {
+            if source != RelationSource::InnerVoice && !is_def_template && other_neighbors.len() >= 2
+            {
                 let cat_hint = if pos_hint_i == Some(PartOfSpeech::Verb) {
                     SemanticCategory::Action
                 } else {
@@ -1271,6 +1274,9 @@ impl SyntacticRelationalSpecialist {
         let mut active_concepts: Vec<(ConceptId, f32)> = Vec::new();
         for i in 0..n {
             if let Some((cid, conf)) = resolved.resolved_ids.get(i).copied().flatten() {
+                if source == RelationSource::InnerVoice && memory.is_quarantined(cid) {
+                    continue;
+                }
                 let pos_i = resolved.resolved_pos.get(i).copied().unwrap_or(PartOfSpeech::Unknown);
                 let weight = match pos_i {
                     PartOfSpeech::Determiner | PartOfSpeech::Conjunction => 0.25,
@@ -1282,21 +1288,24 @@ impl SyntacticRelationalSpecialist {
         }
 
         let mut actions: Vec<CognitiveAction> = fission_actions;
-        let def_handled_pair = try_learn_definitional_relation_with_source(
-            memory,
-            lang,
-            &resolved,
-            context_hint,
-            &mut active_concepts,
-            &mut actions,
-            epoch,
-            source,
-        )?;
+        let def_handled_pair = if source == RelationSource::InnerVoice {
+            None
+        } else {
+            try_learn_definitional_relation_with_source(
+                memory,
+                lang,
+                &resolved,
+                context_hint,
+                &mut active_concepts,
+                &mut actions,
+                epoch,
+                source,
+            )?
+        };
 
         // Online self-supervised learning & frame context capture run on natural usage utterances,
-        // skipping copular definitional templates (`"X is a Y"`) so definitions never masquerade
-        // as distributional usage frames for an emergent category.
-        if def_handled_pair.is_none() {
+        // skipping copular definitional templates (`"X is a Y"`) and `InnerVoice` reflections.
+        if source != RelationSource::InnerVoice && def_handled_pair.is_none() {
             if let Some(ref mut l) = learner {
                 l.observe_resolved_online(lang, &resolved);
             }
@@ -1354,8 +1363,9 @@ impl SyntacticRelationalSpecialist {
             .map(|l| l.is_ready(lang))
             .unwrap_or(false);
 
-        // Pass 2: multi-category zero-shot concept induction (with provisional fallback on uncertainty).
+        // Pass 2: multi-category zero-shot concept induction (disabled for `InnerVoice` to prevent hallucination writes).
         let mut predictions: Vec<InductionPrediction> = Vec::new();
+        if source != RelationSource::InnerVoice {
         for i in 0..n {
             if !resolved.is_unknown[i] {
                 continue;
@@ -1470,6 +1480,7 @@ impl SyntacticRelationalSpecialist {
                     assigned_id,
                 });
             }
+        }
         }
 
         let mut vec_parts: Vec<(&[f32], f32)> = Vec::new();

@@ -109,14 +109,17 @@ pub enum RelationSource {
     HumanDirect,
     /// Unattended corpus extraction — staged provisionally until corroborated across sightings.
     Corpus,
+    /// Guarded inner-voice phonological feedback (`M24`) — never writes permanent relations.
+    InnerVoice,
 }
 
 impl RelationSource {
     const fn trust_rank(self) -> u8 {
         match self {
-            Self::Corpus => 0,
-            Self::HumanDirect => 1,
-            Self::Dictionary => 2,
+            Self::InnerVoice => 0,
+            Self::Corpus => 1,
+            Self::HumanDirect => 2,
+            Self::Dictionary => 3,
         }
     }
 }
@@ -163,6 +166,7 @@ impl ConceptRelation {
         match self.source {
             RelationSource::Dictionary | RelationSource::HumanDirect => self.weight >= 0.20,
             RelationSource::Corpus => self.evidence_count >= 2 && self.weight >= 0.55,
+            RelationSource::InnerVoice => false,
         }
     }
 }
@@ -4531,6 +4535,9 @@ impl AssociativeMemory {
         epoch: u64,
         source: RelationSource,
     ) -> RelationLearnStatus {
+        if source == RelationSource::InnerVoice {
+            return RelationLearnStatus::Rejected;
+        }
         let subject = self.canonical_id(subject);
         let target = self.canonical_id(target);
         if subject == target
@@ -4569,6 +4576,7 @@ impl AssociativeMemory {
                         existing.weight.max(0.42)
                     }
                 }
+                RelationSource::InnerVoice => 0.0,
             };
             let ok = existing.is_confirmed();
             self.change_tracker.relations_override_needed = true;

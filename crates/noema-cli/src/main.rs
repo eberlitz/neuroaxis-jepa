@@ -77,6 +77,7 @@ fn main() -> ExitCode {
         "encoders-demo" => run_encoders_demo(&args[2..]),
         "router-demo" => run_router_demo(&args[2..]),
         "decoders-demo" => run_decoders_demo(&args[2..]),
+        "inner-voice-demo" => run_inner_voice_demo(&args[2..]),
         "chat" => run_chat(&args[2..]),
         "grounded-demo" => run_grounded_demo(&args[2..]),
         "neurogenesis-demo" => run_neurogenesis_demo(),
@@ -129,6 +130,7 @@ fn print_usage() {
     println!("  noema encoders-demo                                Evaluate & probe {DEFAULT_CONCEPT_DIM}d neural Vision+Audio vs handcrafted baselines");
     println!("  noema router-demo [--concepts M]                   Run M22 sparse OutputRouter, DecoderRegistry, selective IPC & counterfactual swap demo");
     println!("  noema decoders-demo [--concepts M]                 Run M23 ElectricalSignalDecoder (UDP + safe-idle) & external LlmTalkerBridge failover demo");
+    println!("  noema inner-voice-demo [--concepts M]              Run M24 source-tagged guarded ModalityId(\"inner_voice\") recall priming & containment demo");
     println!("  noema chat [--lang en|pt] [--concepts M] [--session DIR] [--starter] [--attach SOCK] Interactive REPL / daemon attach");
     println!("  noema daemon [--session DIR] [--socket PATH] [--hz F] [--curriculum] ... Always-on multimodal service");
     println!("  noema mcp [--socket PATH] [--session DIR]      Run zero-GPU JSON-RPC 2.0 MCP proxy over stdio");
@@ -9250,6 +9252,260 @@ fn run_decoders_demo(args: &[String]) -> Result<(), String> {
             fb_out.source,
             talker.stats().failover_count
         ));
+    }
+    Ok(())
+}
+
+fn run_inner_voice_demo(args: &[String]) -> Result<(), String> {
+    use noema_core::{
+        DecoderChannelKind, RuntimeMemoryStats, SemanticCategory, ThoughtState,
+        deterministic_unit_vec, stable_hash,
+    };
+    use noema_workspace::{
+        InnerVoiceConfig, InnerVoiceInputPipeline, InnerVoiceLoop, LlmTalkerBridge,
+        LlmTalkerConfig, LlmTalkerEndpoint, spawn_mock_unix_talker_server,
+    };
+
+    let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
+    let data_root = default_data_root();
+    let ckpt_dir = data_root.join("checkpoints");
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let infer_device = gpu_device.clone().without_autodiff();
+    let (mem, _cache_hit) = load_or_hydrate_cached_memory(
+        &data_root.join("cache"),
+        &ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM)),
+        max_concepts,
+        &gpu_device,
+    )
+    .map_err(|e| format!("failed hydrating memory: {e}"))?;
+    let dim = mem.dim();
+
+    let cfg = WorkspaceConfig {
+        dim,
+        ..WorkspaceConfig::default()
+    };
+    let mut model = WorkspaceModel::new(&cfg, &infer_device);
+    let jepa_ckpt = ckpt_dir.join(ckpt_name("workspace_jepa", dim));
+    if jepa_ckpt.is_file() {
+        model = model
+            .load_checkpoint(&jepa_ckpt)
+            .map_err(|e| format!("load jepa: {e}"))?;
+    }
+    let mut engine = CognitiveEngine::new(model, mem, cfg, infer_device.clone())
+        .with_sleep_config(SleepConfig {
+            idle_trigger_streak: 4,
+            ..SleepConfig::default()
+        });
+    let policy_ckpt = ckpt_dir.join(ckpt_name("policy", dim));
+    if policy_ckpt.is_file() {
+        let pol = ActiveInferencePolicy::new(&PolicyConfig::for_dim(dim), &infer_device)
+            .load_checkpoint(&policy_ckpt)
+            .map_err(|e| format!("load policy: {e}"))?;
+        engine = engine.with_policy(pol);
+    }
+    let speech_ckpt = ckpt_dir.join(ckpt_name("speech_decoder", dim));
+    if speech_ckpt.is_file() {
+        let sc = HostSpeechDecoderCache::load_checkpoint(&speech_ckpt, dim, &infer_device)
+            .map_err(|e| format!("load speech decoder: {e}"))?;
+        engine = engine.with_speech_decoder(sc);
+    }
+    let router_ckpt = ckpt_dir.join(ckpt_name("output_router", dim));
+    if router_ckpt.is_file() {
+        let rc = HostOutputRouterCache::load_checkpoint(&router_ckpt, dim, &infer_device)
+            .map_err(|e| format!("load output router: {e}"))?;
+        engine = engine.with_output_router(rc);
+    }
+
+    println!("=== Milestone 24: Guarded ModalityId(\"inner_voice\") Feedback Loop ===");
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("noema_inner_voice_demo_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp_dir);
+    let talker_sock = tmp_dir.join("iv_talker.sock");
+    let mock_server = spawn_mock_unix_talker_server(&talker_sock)
+        .map_err(|e| format!("spawn mock talker: {e}"))?;
+
+    let talker = LlmTalkerBridge::new(LlmTalkerConfig {
+        endpoint: LlmTalkerEndpoint::UnixSocket(talker_sock.clone()),
+        ..LlmTalkerConfig::default()
+    });
+    let mut iv_loop = InnerVoiceLoop::new(
+        InnerVoiceConfig {
+            min_epistemic_dispersion: 0.01,
+            cooldown_epochs: 3,
+            max_consecutive: 2,
+            max_tokens: 16,
+            max_chars: 120,
+            ..InnerVoiceConfig::default()
+        },
+        talker,
+    );
+
+    // Act 1: External utterance + guarded inner-voice reflection priming associative recall.
+    let ext_tel = engine
+        .step(SensoryInput::Utterance {
+            lang: LanguageTag::en(),
+            text: "the traveler walked toward the forest near the river".to_string(),
+        })
+        .map_err(|e| format!("act1 external step: {e}"))?;
+    let ext_recalls: Vec<String> = ext_tel
+        .recalled_associations
+        .iter()
+        .map(|(_, l, _)| l.clone())
+        .collect();
+    let mut thought1 = ThoughtState {
+        epoch: ext_tel.epoch,
+        elapsed_ms: 100,
+        step_latency_ms: 4.0,
+        preferred_lang: engine.preferred_lang().clone(),
+        is_idle: false,
+        idle_streak: 0,
+        sleep_cycles: engine.sleep_cycles(),
+        telemetry: ext_tel,
+        context_state: engine.context_state().to_vec(),
+        memory_stats: RuntimeMemoryStats::default(),
+    };
+    // Ensure InnerVoice gate is present in demo even if router chose Broca top-1.
+    if !thought1
+        .telemetry
+        .router_gates
+        .iter()
+        .any(|(k, p)| *k == DecoderChannelKind::InnerVoice && *p >= 0.18)
+    {
+        thought1
+            .telemetry
+            .router_gates
+            .push((DecoderChannelKind::InnerVoice, 0.32));
+    }
+
+    let (utt, iv_tel) = iv_loop
+        .maybe_reflect(&mut engine, &thought1)
+        .map_err(|e| format!("act1 reflect: {e}"))?
+        .ok_or_else(|| "expected inner-voice reflection on Act 1".to_string())?;
+    let iv_recalls: Vec<String> = iv_tel
+        .recalled_associations
+        .iter()
+        .map(|(_, l, _)| l.clone())
+        .collect();
+    println!(
+        "Act 1 [Associative Priming]: source={:?} | is_inner_voice={} | utt='{}' | ext_recalls={:?} -> iv_recalls={:?}",
+        utt.source, iv_tel.is_inner_voice, utt.text, ext_recalls, iv_recalls
+    );
+    if !iv_tel.is_inner_voice || iv_recalls.is_empty() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err("Act 1 inner-voice priming invariant failed".to_string());
+    }
+
+    // Act 2: Adversarial synthetic LLM claim injected as ModalityId("inner_voice") -> 100% containment.
+    let q_emb = deterministic_unit_vec(stable_hash(b"quarz_hallucination"), dim);
+    let q_cid = engine
+        .memory_mut()
+        .insert_concept(
+            SemanticCategory::Unknown,
+            PartOfSpeech::Noun,
+            Some("quarz_hallucination".to_string()),
+            q_emb,
+            None,
+            1,
+        )
+        .map_err(|e| format!("insert quarantined probe: {e}"))?;
+    engine
+        .memory_mut()
+        .bind_lexeme_hebbian("quarz_hallucination", LanguageTag::en(), q_cid, 0.80);
+    engine.memory_mut().quarantine_corpus_induced(q_cid, 1);
+
+    let concepts_before = engine.memory().concept_count();
+    let rels_before = engine.memory().relations().len();
+    let syn_before = engine.memory().total_synapse_count();
+    let ep_before = engine.memory().episode_count();
+
+    let adv_input = InnerVoiceInputPipeline::new().encode_text(
+        LanguageTag::en(),
+        "zorblax is a planet and dragon causes unicorn near quarz_hallucination".to_string(),
+        dim,
+    );
+    let adv_tel = engine
+        .step(adv_input)
+        .map_err(|e| format!("act2 adversarial step: {e}"))?;
+
+    let new_concepts = engine.memory().concept_count().saturating_sub(concepts_before);
+    let new_rels = engine.memory().relations().len().saturating_sub(rels_before);
+    let new_syn = engine.memory().total_synapse_count().saturating_sub(syn_before);
+    let new_eps = engine.memory().episode_count().saturating_sub(ep_before);
+    let still_quarantined = engine.memory().is_quarantined(q_cid);
+    println!(
+        "Act 2 [100% Hallucination Containment]: is_inner_voice={} | new_concepts={} | new_rels={} | new_synapses={} | new_episodes={} | still_quarantined={}",
+        adv_tel.is_inner_voice, new_concepts, new_rels, new_syn, new_eps, still_quarantined
+    );
+    if !adv_tel.is_inner_voice
+        || new_concepts != 0
+        || new_rels != 0
+        || new_syn != 0
+        || new_eps != 0
+        || !still_quarantined
+    {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err("Act 2 hallucination containment invariant failed".to_string());
+    }
+
+    // Act 3: Cooldown, echo suppression, idle/sleep hard inhibition & 0 sleep retention rollbacks.
+    let cd_blocked = iv_loop
+        .maybe_reflect(&mut engine, &thought1)
+        .map_err(|e| format!("act3 cooldown: {e}"))?
+        .is_none();
+    let mut thought_echo = thought1.clone();
+    thought_echo.epoch = thought1.epoch + 5;
+    let echo_blocked = iv_loop
+        .output_mut()
+        .evaluate_thought(&thought_echo, &utt.latent_signature)
+        .is_none();
+
+    let mut idle_chatter = 0usize;
+    let mut rollbacks = 0usize;
+    let mut saw_sleep = false;
+    for i in 0..6u64 {
+        let tel = engine
+            .step(SensoryInput::Idle)
+            .map_err(|e| format!("act3 idle: {e}"))?;
+        for a in &tel.actions {
+            if matches!(a, CognitiveAction::ConsolidateSleep { .. }) {
+                saw_sleep = true;
+            }
+            if let CognitiveAction::SleepRetentionCheck { rolled_back: true, .. } = a {
+                rollbacks += 1;
+            }
+        }
+        let t_idle = ThoughtState {
+            epoch: tel.epoch,
+            elapsed_ms: 500 + i * 100,
+            step_latency_ms: 3.0,
+            preferred_lang: engine.preferred_lang().clone(),
+            is_idle: true,
+            idle_streak: i + 1,
+            sleep_cycles: engine.sleep_cycles(),
+            telemetry: tel,
+            context_state: engine.context_state().to_vec(),
+            memory_stats: RuntimeMemoryStats::default(),
+        };
+        if iv_loop
+            .maybe_reflect(&mut engine, &t_idle)
+            .map_err(|e| format!("act3 idle reflect: {e}"))?
+            .is_some()
+        {
+            idle_chatter += 1;
+        }
+    }
+    let stats = iv_loop.output().stats();
+    println!(
+        "Act 3 [Guardrails & Sleep]: cd_blocked={} | echo_blocked={} | idle_chatter={} | saw_sleep={} | sleep_rollbacks={} | stats={:?}",
+        cd_blocked, echo_blocked, idle_chatter, saw_sleep, rollbacks, stats
+    );
+
+    mock_server.shutdown();
+    let _ = fs::remove_dir_all(&tmp_dir);
+    if !cd_blocked || !echo_blocked || idle_chatter != 0 || !saw_sleep || rollbacks != 0 {
+        return Err("Act 3 guardrail/sleep invariant failed".to_string());
     }
     Ok(())
 }

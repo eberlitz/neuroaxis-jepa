@@ -1040,6 +1040,7 @@ mod tests {
                 subjective_time_density: 0.4,
                 timestamp_unix_secs: 1_700_000_000,
                 router_gates: Vec::new(),
+                is_inner_voice: false,
                 actions,
             },
             context_state: ws,

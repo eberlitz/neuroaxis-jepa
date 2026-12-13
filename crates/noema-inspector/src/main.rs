@@ -43,6 +43,7 @@ struct EpochLogEntry {
     policy_summary: String,
     rim_summary: String,
     actions_note: String,
+    is_inner_voice: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -663,6 +664,7 @@ impl InspectorApp {
             policy_summary,
             rim_summary,
             actions_note: notes.join(" "),
+            is_inner_voice: t.is_inner_voice,
         });
         if self.history.len() >= HISTORY_CAPACITY {
             self.history.pop_front();
@@ -2011,6 +2013,12 @@ impl eframe::App for InspectorApp {
                     let fe_val = latest.map(|t| t.free_energy).unwrap_or(0.0);
                     ui.strong(format!("Active Inference Policy (F = {fe_val:.3})"));
                     if let Some(tel) = latest {
+                        if tel.is_inner_voice {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(196, 154, 255),
+                                "[INNER VOICE] Guarded phonological re-entry (read-only priming)",
+                            );
+                        }
                         for kind in PolicyActionKind::ALL {
                             let p = tel
                                 .policy_probs
@@ -2284,7 +2292,14 @@ impl eframe::App for InspectorApp {
                     .show(ui, |ui| {
                         for entry in &self.log_entries {
                             ui.group(|ui| {
-                                ui.small(format!("[Epoch {}] {}", entry.epoch, entry.input));
+                                if entry.is_inner_voice {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(196, 154, 255),
+                                        format!("[INNER VOICE · Epoch {}] {}", entry.epoch, entry.input),
+                                    );
+                                } else {
+                                    ui.small(format!("[Epoch {}] {}", entry.epoch, entry.input));
+                                }
                                 if let Some(ref resp) = entry.response {
                                     ui.strong(format!("-> {resp}"));
                                 }

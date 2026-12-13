@@ -10,6 +10,7 @@ pub mod engine;
 pub mod frame_learner;
 pub mod generator;
 pub mod hardware_bridge;
+pub mod inner_voice;
 pub mod input_pipeline;
 pub mod ipc;
 pub mod mcp;
@@ -59,6 +60,10 @@ pub use hardware_bridge::{
     HardwareElectricalPacket, HardwareMotorPacket, HardwareSensorPacket, UdpSensorMotorBridge,
     encode_sensor_packet, motor_packet_from_decision, rgb_frame_from_packet,
     sensor_packet_from_observation,
+};
+pub use inner_voice::{
+    InnerVoiceConfig, InnerVoiceInputPipeline, InnerVoiceLoop, InnerVoiceOutputPipeline,
+    InnerVoiceStats, InnerVoiceUtterance,
 };
 pub use input_pipeline::{
     AudioInputPipeline, InputPipeline, PerceptualFrameOutcome, SensorInputPipeline,

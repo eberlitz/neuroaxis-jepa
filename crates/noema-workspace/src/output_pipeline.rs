@@ -991,6 +991,7 @@ mod tests {
                 subjective_time_density: 0.0,
                 timestamp_unix_secs: 0,
                 router_gates: Vec::new(),
+                is_inner_voice: false,
                 actions,
             },
             context_state: deterministic_unit_vec(77, 32),

@@ -1110,7 +1110,15 @@ impl CognitiveEngine {
         let (now_unix_secs, dt_secs, is_restart_gap) = self.resolve_step_clock(override_dt_secs);
         self.memory.record_observed_unix_secs(now_unix_secs);
 
-        if !matches!(input, SensoryInput::Idle) {
+        let is_pure_inner_voice = match &input {
+            SensoryInput::PerceptualFrame(f) => f.modality == ModalityId::inner_voice(),
+            SensoryInput::MultiFrame(fs) => {
+                !fs.is_empty() && fs.iter().all(|f| f.modality == ModalityId::inner_voice())
+            }
+            _ => false,
+        };
+
+        if !matches!(input, SensoryInput::Idle) && !is_pure_inner_voice {
             if let Some(prev_src) = self.last_stimulus_source {
                 if prev_src != source
                     && (prev_src == RelationSource::Corpus || source == RelationSource::Corpus)
@@ -1137,6 +1145,7 @@ impl CognitiveEngine {
         let mut actions: Vec<CognitiveAction> = Vec::new();
         let mut direct_active: Vec<(ConceptId, f32)> = Vec::new();
         let mut is_idle = false;
+        let mut is_inner_voice_tick = false;
         let mut has_text = false;
         let mut has_visual = false;
         let mut is_multimodal = false;
@@ -1362,6 +1371,34 @@ impl CognitiveEngine {
                                 .clone()
                                 .unwrap_or_else(|| format!("{}Frame", f.modality)),
                         );
+                        if f.modality == ModalityId::inner_voice() {
+                            epoch_modalities.push(ModalityId::inner_voice());
+                            if let Some((lang, txt)) = &f.text {
+                                has_text = true;
+                                let syn = SyntacticRelationalSpecialist::analyze_with_learner_and_source(
+                                    &mut self.memory,
+                                    lang,
+                                    txt,
+                                    &workspace_summary,
+                                    None,
+                                    None,
+                                    self.epoch,
+                                    RelationSource::InnerVoice,
+                                )?;
+                                for (cid, w) in syn.active_concepts {
+                                    let scaled = (w * 0.45).clamp(0.10, 0.55);
+                                    direct_active.push((cid, scaled));
+                                }
+                                if l2_norm(&syn.syntactic_vec) > 1e-6 {
+                                    syn_vecs.push(
+                                        syn.syntactic_vec.iter().map(|&v| v * 0.45).collect(),
+                                    );
+                                }
+                                unk_sum += syn.unknown_ratio;
+                                text_cnt += 1;
+                            }
+                            continue;
+                        }
                         if f.modality != ModalityId::text() {
                             has_visual = true;
                             epoch_modalities.push(f.modality.clone());
@@ -1497,7 +1534,12 @@ impl CognitiveEngine {
                         syntactic_vec = blend_unit_vecs(&parts, dim);
                         unknown_ratio = unk_sum / (text_cnt.max(1) as f32);
                     }
-                    input_summary = mod_labels.join(" + ");
+                    if frames.iter().all(|f| f.modality == ModalityId::inner_voice()) {
+                        is_inner_voice_tick = true;
+                        input_summary = format!("InnerVoice({})", mod_labels.join(" + "));
+                    } else {
+                        input_summary = mod_labels.join(" + ");
+                    }
                 }
             }
         }
@@ -1519,7 +1561,7 @@ impl CognitiveEngine {
         }
 
         // Cross-modal identity accumulation & quarantine sighting updates during wakefulness.
-        if !is_idle && !direct_active.is_empty() {
+        if !is_idle && !is_inner_voice_tick && !direct_active.is_empty() {
             for (i, &(ci, ai)) in direct_active.iter().enumerate() {
                 if ai > 0.20 {
                     self.memory.touch_concept_sighting(ci, self.epoch);
@@ -1753,10 +1795,10 @@ impl CognitiveEngine {
         );
 
         // 4. Online Hebbian consolidation & timestamped episodic trace storage (CPU + VRAM).
-        if direct_active.len() >= 2 {
+        if !is_inner_voice_tick && direct_active.len() >= 2 {
             self.memory.strengthen_hebbian(&direct_active, 0.08, 0.01);
         }
-        if !is_idle && qa_answer.is_none() && l2_norm(&sensory_vec) > 1e-4 {
+        if !is_idle && !is_inner_voice_tick && qa_answer.is_none() && l2_norm(&sensory_vec) > 1e-4 {
             self.memory.store_episodic_trace_with_modalities_and_timestamp(
                 sensory_vec.clone(),
                 direct_active.clone(),
@@ -2324,7 +2366,7 @@ impl CognitiveEngine {
                 .unwrap_or(false)
         });
 
-        if !is_idle && l2_norm(&sensory_vec) > 1e-4 {
+        if !is_idle && !is_inner_voice_tick && l2_norm(&sensory_vec) > 1e-4 {
             let mut label_hint = direct_active.iter().find_map(|&(cid, _)| {
                 let is_closed = self
                     .memory
@@ -2387,20 +2429,22 @@ impl CognitiveEngine {
             self.slots = next_slots;
             self.rim_states = next_rim_states;
         }
-        self.plasticity.observe_step_with_slots_and_action(
-            &sensory_vec,
-            &memory_vec,
-            &next_summary,
-            &next_context_vec,
-            policy_cues,
-            policy_probs[0].0,
-            is_idle,
-            is_novel_step,
-            prediction_surprise,
-            self.epoch,
-            Some(&slots_before),
-            live_action_cond,
-        );
+        if !is_inner_voice_tick {
+            self.plasticity.observe_step_with_slots_and_action(
+                &sensory_vec,
+                &memory_vec,
+                &next_summary,
+                &next_context_vec,
+                policy_cues,
+                policy_probs[0].0,
+                is_idle,
+                is_novel_step,
+                prediction_surprise,
+                self.epoch,
+                Some(&slots_before),
+                live_action_cond,
+            );
+        }
         self.cached_slots_flat = combined_vals
             .get(..slots_len)
             .map(ToOwned::to_owned)
@@ -2446,6 +2490,7 @@ impl CognitiveEngine {
         }
 
         if !is_idle
+            && !is_inner_voice_tick
             && !direct_active.is_empty()
             && (top_policy == PolicyActionKind::StoreEpisode
                 || prob_of(PolicyActionKind::StoreEpisode) >= 0.28)
@@ -2459,7 +2504,7 @@ impl CognitiveEngine {
             });
         }
 
-        if !is_idle && qa_answer.is_none() && negation_summary.is_none() {
+        if !is_idle && !is_inner_voice_tick && qa_answer.is_none() && negation_summary.is_none() {
             let newly_defined: Vec<ConceptId> = actions
                 .iter()
                 .filter_map(|a| match a {
@@ -2534,6 +2579,7 @@ impl CognitiveEngine {
         }
 
         if has_text
+            && !is_inner_voice_tick
             && !direct_active.is_empty()
             && qa_answer.as_ref().is_none_or(|q| q.grounded)
         {
@@ -2618,7 +2664,7 @@ impl CognitiveEngine {
         let density_alpha = (1.0 - exponential_decay_factor(dt_secs, 5.0)).clamp(0.15, 0.75);
         self.subjective_time_density =
             (1.0 - density_alpha) * self.subjective_time_density + density_alpha * inst_density;
-        if !is_idle && source == RelationSource::HumanDirect {
+        if !is_idle && !is_inner_voice_tick && source == RelationSource::HumanDirect {
             self.last_user_unix_secs = now_unix_secs;
         }
         if novel_events > 0.0 {
@@ -2660,6 +2706,7 @@ impl CognitiveEngine {
             subjective_time_density: self.subjective_time_density,
             timestamp_unix_secs: now_unix_secs,
             router_gates,
+            is_inner_voice: is_inner_voice_tick,
             actions,
         })
     }

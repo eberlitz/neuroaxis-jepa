@@ -149,6 +149,11 @@ impl ModalityId {
         Self("time".to_string())
     }
 
+    /// Source-tagged guarded inner-voice phonological feedback modality (`M24`, `ADR-029`).
+    pub fn inner_voice() -> Self {
+        Self("inner_voice".to_string())
+    }
+
     /// Returns the modality tag string slice.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -574,6 +579,8 @@ pub struct EpochTelemetry {
     pub timestamp_unix_secs: u64,
     #[serde(default)]
     pub router_gates: Vec<(DecoderChannelKind, f32)>,
+    #[serde(default)]
+    pub is_inner_voice: bool,
     pub actions: Vec<CognitiveAction>,
 }
 
