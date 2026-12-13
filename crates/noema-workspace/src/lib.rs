@@ -35,6 +35,7 @@ pub mod qa;
 pub mod reasoning;
 pub mod retention_gate;
 pub mod rim;
+pub mod robotics_train;
 pub mod runtime;
 pub mod session;
 pub mod soak;
@@ -244,6 +245,9 @@ pub use rim::{
     RimTrainingEpisode, build_rim_training_episodes, evaluate_rim_counterfactual,
     evaluate_rim_specialists, neutral_rim_cue, rim_routing_slot_bias_tensor,
     rim_routing_slot_bias_with_mat, rim_slot_gate_matrix, train_rim_specialists,
+};
+pub use robotics_train::{
+    RoboticsTrainConfig, RoboticsTrainReport, train_robotics_world_model,
 };
 pub use session::{
     IncrementalSaveReport, SessionNeuralLoadReport, SessionPaths, load_dynamic_rims_into_engine,

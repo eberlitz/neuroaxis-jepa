@@ -655,6 +655,22 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
   - **Post-M50 `soak-live --epochs 2000 --items-per-source 80`:** `2,035` epochs in `36.95s`, `steady=7.20ms`, `34` sleeps, `s1_ticks=1,752`, `cockpit_sse=2,000` (`0.0 MiB` extra VRAM), `rollbacks=0`, `nan_inf=0`, `VRAM=20.82 MiB`, cold WAL reload `0.18s` PASS.
 - **Verification:** `0` clippy warnings, `337/337` workspace tests PASS, `eval --compare /tmp/noema_eval_baseline0.json` `Composite 100.0 / 100.0` (`0` regressions).
 
+### 2026-12-13 — Milestone 51: Multimodal Robotics, Tactile Modality, Temporal Vision (`V-JEPA`) & Twin-Q Actor Locomotion (`D-038`)
+- **Built:**
+  - **M51a (`crates/noema-mujoco/src/{scenes,world_planner,bench}.rs`):** Added missing torso pitch angular velocity `qvel[2]` to `WalkerWalk`, per-task deterministic `device.seed(seed)`, overload-only `pain_effort_penalty` (`overload_pain > 0.45`, capped `0.015`), high-DoF (`state_dim >= 12`) Twin-Q critics + delayed Actor Proposal network + `ExIt` CEM-to-Actor distillation + 35% upright/high-reward replay sampling.
+  - **M51b (`noema-core`, `perceptual.rs`, `neural_encoders.rs`, `playground.rs`):** Added `ModalityId::tactile()`, `TactileSnapshot`, pure-Rust `64d` `TactilePipeline` (6-axis force-torque + 4×4 spatial pressure/delta/gradient + slip/compliance), order-sensitive `T=4` `TemporalVisionEncoder` (`V-JEPA` clip encoder + action-conditioned next-frame predictor, `3.3 MiB`, optionally loaded by `NeuralPerceptualEncoders`), and live sight+touch+motion wiring in `noema-mujoco playground-demo`.
+  - **M51c (`scripts/download_robotics_datasets.sh`, `crates/noema-ingest/src/robotics.rs`, `crates/noema-workspace/src/robotics_train.rs`, `noema-cli train-robotics`):** Zero-`pyarrow` offline staging of `HuggingFaceVLA/libero` + `physical-intelligence/libero` (`10` eps / `693` `128×128` RGB+action+language frames) and `WT-MM/lerobot_tactile` (`7` eps / `1,000` real `12×32` tactile+state+action frames) with strict disjoint `episode_index % 5 == 0` eval split; anchored GPU co-training of `TemporalVisionEncoder`, `tactile_adapter_512d.bpk`, and `workspace_jepa_512d.bpk` (`core_anchor_cos >= 0.95` guard + backup).
+- **Measured (Before vs. After):**
+  - **Suite H DMControl (`20k` online steps, `noema-cli --features mujoco eval --mujoco-only`):** Mean return **`549.3 -> 648.5 / 1000` (`+99.2`)** — `point_mass = 894.6 (100% SR)`, `reacher = 949.7 (100% SR, best 968.0 — beats DreamerV3 & TD-MPC2 @ 100k)`, `cartpole = 664.6`, **`walker-walk = 36.7 -> 85.1 (best 100.2, 2.3×)`**, `sleep_cutoff_zero = true`, `all_finite = true`.
+  - **Held-Out Robotics Eval (`train-robotics`, `37.9s` on Radeon 8060S Vulkan, `13` train / `4` disjoint eval eps):**
+    - Action-conditioned JEPA prediction: **`dt1 0.0419 -> 0.1788`**, **`dt2 -0.0031 -> 0.5499`**, **`dt4 -0.0039 -> 0.5457`**
+    - Temporal Vision (`V-JEPA`, `3.3 MiB`): **`video_order_acc 64.7% -> 88.2%`**, **`video_lang_cos 0.0380 -> 0.3386`**
+    - Tactile (`292 KiB` adapter): **`tactile_lang_cos 0.0146 -> 0.6527`**
+    - Asymmetric quasimetric ordering: **`37.5% -> 41.7%`**
+    - Core WordNet anchor preservation: **`core_anchor_cos = 0.9944`** (`>= 0.95`, `saved=(temp=true, tac=true, jepa=true)`).
+  - **`noema-mujoco playground-demo`:** `5/5` scenarios, `qa=6/6`, `tactile_frames=21`, `tac_sep=-0.2087`, `vid_order_sep=0.8952`, `max_sleep_abs_torque=0.0`, `all_finite=true`.
+- **Verification:** `0` clippy warnings (default + `--features mujoco`), `342/342` workspace tests + `18/18` MuJoCo tests PASS, `noema-cli eval --compare /tmp/noema_eval_baseline0.json` **`Composite 100.0 / 100.0` (`0` regressions)**, `noema-inspector --smoke-test` PASS (`526.0 ms`, `step_ms=6.20ms`).
+
 ---
 
 ## 2. Decisions
@@ -778,6 +794,9 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 
 ### D-037 — Suite J Frontier Diagnostic Split, Bias-Free Unsupervised Abstention & Post-M50 Prototype Refresh (`M52` + Step 0)
 - **Why:** Evaluating pure non-LLM `noema` on `Suite J` (`8,374` items) exposed a sharp capability split: `noema` beats frontier-scale baselines on multi-session episodic retrieval (`LongMemEval R@5 = 80.0%` vs `Llama-3.1-8B 52.4%` and `GPT-4o+FactMem 70.6%`), while zero-shot MCQ commonsense/science (`PIQA 52.3%`, `CSQA 23.8%`, `ARC-E 32.7%`) remains near chance because `ContextualTextEncoder` lacks a premise-to-consequence plausibility objective. Stripping ranking tie-breakers (`temporal_bias`, `role_bias`) from `LongMemEval` abstention + adding background-median contrast lifted unsupervised abstention cleanly (`ABS 36.7% -> 50.0%`, `bal 60.6% -> 63.2%`), while tightening SimpleWiki calibration (`jaccard <= 0.15`, polysemous preference, `bal_acc` penalty `0.20`) lifted `WiC pred_T` (`25.7% -> 35.4%`) with zero eval peeking. Finally, `refresh-prototypes` migrated `data/sessions/live` prototypes (`vision_direct=100`, `vision_sdc=106`, `audio_direct=25`) onto the M50 encoder manifold and cleared stale pre-M50 residual adapters without touching ConceptNet-specialized `512d` primary embeddings.
+
+### D-038 — High-DoF ExIt/Twin-Q Locomotion, Additive Tactile & V-JEPA Temporal Vision, and Anchored Robotics Co-Training (`M51`)
+- **Why:** On 6-DoF bipedal `walker-walk`, omitting torso pitch velocity `qvel[2]` and penalizing torques during impact pain (`aff.pain > 0.65`) kept blind Gaussian CEM at `36.7/1000`. Restoring `qvel[2]`, restricting `pain_effort_penalty` to allostatic overload, seeding `Device::flex()` per task, and gating Twin-Q + `ExIt` CEM-to-Actor distillation + 35% upright replay to high-DoF tasks (`state_dim >= 12`) lifted Suite H mean return to **`648.5/1000`** (`reacher=949.7`, `walker=85.1`). Adding `ModalityId::tactile()` (`64d` `TactilePipeline`), antisymmetric `T=4` `TemporalVisionEncoder` (`3.3 MiB` `V-JEPA`), and anchored `train-robotics` on disjoint `LIBERO` + `WT-MM/lerobot_tactile` splits achieved strong held-out multi-horizon, video-order (`88.2%`), and tactile-language (`0.6527`) gains while holding `core_anchor_cos = 0.9944` with `0` regressions on `noema eval --compare`.
 
 ---
 

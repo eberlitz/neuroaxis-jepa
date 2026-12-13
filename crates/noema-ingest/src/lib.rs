@@ -7,6 +7,7 @@ pub mod conceptnet;
 pub mod curriculum;
 pub mod download;
 pub mod openwordnet_pt;
+pub mod robotics;
 pub mod wordnet;
 
 use std::path::PathBuf;
@@ -26,6 +27,9 @@ pub use curriculum::{
 };
 pub use download::{DatasetPaths, ensure_datasets};
 pub use openwordnet_pt::OpenWordNetPt;
+pub use robotics::{
+    RoboticsDatasetIndex, RoboticsEpisodeMeta, RoboticsFrameRecord, RoboticsSplit,
+};
 pub use wordnet::{
     SynsetKey, WordNetCorpus, WordNetPointer, WordNetSynset, extended_pointer_to_relation,
     pointer_to_relation,

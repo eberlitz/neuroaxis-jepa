@@ -82,6 +82,7 @@ fn main() -> ExitCode {
         "train-router" => run_train_router(&args[2..]),
         "train-encoders" => run_train_encoders(&args[2..]),
         "train-text-encoder" => run_train_text_encoder(&args[2..]),
+        "train-robotics" => run_train_robotics(&args[2..]),
         "encoders-demo" => run_encoders_demo(&args[2..]),
         "router-demo" => run_router_demo(&args[2..]),
         "decoders-demo" => run_decoders_demo(&args[2..]),
@@ -157,6 +158,7 @@ fn print_usage() {
     println!("  noema train-router [--epochs N] [--concepts M]     Train Sparse Multi-Decoder OutputRouter (M22)");
     println!("  noema train-encoders [--vision-epochs N] [--audio-epochs M] [--coalign-epochs K] [--max-coco C] Train {DEFAULT_CONCEPT_DIM}d neural Vision+Audio + co-align");
     println!("  noema train-text-encoder [--stage1-epochs N] [--stage2-epochs M] [--max-jepa K] [--max-flickr F] Train M41 {DEFAULT_CONCEPT_DIM}d Plane-1 ContextualTextEncoder");
+    println!("  noema train-robotics [--epochs N] [--data-root DIR] M51 anchored robotics V-JEPA + tactile + WorkspaceModel co-training");
     println!("  noema refresh-prototypes [--session DIR] [--backup] Refresh live vision/audio prototypes with M50 encoders");
     println!("  noema encoders-demo                                Evaluate & probe {DEFAULT_CONCEPT_DIM}d neural Vision+Audio vs handcrafted baselines");
     println!("  noema router-demo [--concepts M]                   Run M22 sparse OutputRouter, DecoderRegistry, selective IPC & counterfactual swap demo");
@@ -15748,6 +15750,115 @@ fn run_refresh_prototypes(args: &[String]) -> Result<(), String> {
         audio_direct,
         audio_sdc,
         adapters_reset
+    );
+    Ok(())
+}
+
+fn run_train_robotics(args: &[String]) -> Result<(), String> {
+    use noema_workspace::{RoboticsTrainConfig, train_robotics_world_model};
+
+    let mut cfg = RoboticsTrainConfig::default();
+    let mut data_root = default_data_root();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--epochs" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let n: usize = v
+                        .parse()
+                        .map_err(|_| format!("invalid --epochs '{v}'"))?;
+                    cfg.temporal_epochs = n.max(1);
+                    cfg.tactile_epochs = n.max(1);
+                    cfg.jepa_epochs = (n / 2).max(2);
+                }
+            }
+            "--data-root" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    data_root = PathBuf::from(v);
+                }
+            }
+            other => return Err(format!("unknown option for train-robotics: '{other}'")),
+        }
+        i += 1;
+    }
+
+    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let infer_device = device.clone().without_autodiff();
+    let ckpt_dir = data_root.join("checkpoints");
+    let robotics_root = data_root.join("cache").join("robotics");
+    let session_dir = data_root.join("sessions").join("live");
+
+    let memory = if let Some((mem, _)) = load_live_session(&session_dir)
+        .map_err(|e| format!("failed loading live session '{}': {e}", session_dir.display()))?
+    {
+        println!(
+            "Loaded specialized live session memory ({} concepts) for M51 robotics co-training.",
+            mem.concept_count()
+        );
+        mem
+    } else {
+        let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", cfg.dim));
+        let (mem, _) = load_or_hydrate_cached_memory(
+            &data_root.join("cache"),
+            &grounding_ckpt,
+            DEFAULT_INTERACTIVE_CONCEPTS,
+            &infer_device,
+        )
+        .map_err(|e| format!("failed hydrating cached memory: {e}"))?;
+        mem
+    };
+
+    println!(
+        "=== Milestone 51: Anchored Multimodal Robotics Co-Training ({}d, temporal={}ep, tactile={}ep, jepa={}ep) ===",
+        cfg.dim, cfg.temporal_epochs, cfg.tactile_epochs, cfg.jepa_epochs
+    );
+    let rep = train_robotics_world_model(&memory, &robotics_root, &ckpt_dir, &cfg, &device)
+        .map_err(|e| format!("train-robotics failed: {e}"))?;
+
+    println!("\n=== Milestone 51 Held-Out Eval Scorecard ({:.1}s) ===", rep.elapsed_secs);
+    println!(
+        "  Episodes:   train={} ({} frames) | eval={} ({} frames) | tactile train={} eval={}",
+        rep.train_episodes,
+        rep.train_frames,
+        rep.eval_episodes,
+        rep.eval_frames,
+        rep.tactile_train_samples,
+        rep.tactile_eval_samples
+    );
+    println!(
+        "  JEPA Pred:  dt1 {:.4} -> {:.4} | dt2 {:.4} -> {:.4} | dt4 {:.4} -> {:.4}",
+        rep.eval_dt1_cos_before,
+        rep.eval_dt1_cos_after,
+        rep.eval_dt2_cos_before,
+        rep.eval_dt2_cos_after,
+        rep.eval_dt4_cos_before,
+        rep.eval_dt4_cos_after
+    );
+    println!(
+        "  Temporal:   video_order_acc {:.1}% -> {:.1}% | video_lang_cos {:.4} -> {:.4}",
+        rep.eval_video_order_acc_before * 100.0,
+        rep.eval_video_order_acc_after * 100.0,
+        rep.eval_video_lang_cos_before,
+        rep.eval_video_lang_cos_after
+    );
+    println!(
+        "  Tactile:    tactile_lang_cos {:.4} -> {:.4} | quasimetric_acc {:.1}% -> {:.1}%",
+        rep.eval_tactile_lang_cos_before,
+        rep.eval_tactile_lang_cos_after,
+        rep.eval_quasimetric_acc_before * 100.0,
+        rep.eval_quasimetric_acc_after * 100.0
+    );
+    println!(
+        "  Anchors:    core_anchor_cos {:.4} -> {:.4} (min {:.2}) | saved=(temp={}, tac={}, jepa={})",
+        rep.core_anchor_cos_before,
+        rep.core_anchor_cos_after,
+        cfg.min_core_anchor_cos,
+        rep.saved_temporal_vision,
+        rep.saved_tactile_adapter,
+        rep.saved_workspace_jepa
     );
     Ok(())
 }
