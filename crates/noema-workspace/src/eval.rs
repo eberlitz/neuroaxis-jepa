@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::embodied::{ActiveInferenceMotorController, SimWorld2D};
 use crate::engine::CognitiveEngine;
+use crate::eval_frontier::{FrontierBenchmarksStats, run_frontier_benchmarks};
 use crate::inner_voice::InnerVoiceInputPipeline;
 use crate::model::{WorkspaceConfig, WorkspaceError};
 use crate::neural_encoders::{
@@ -44,6 +45,7 @@ pub struct EvalConfig {
     pub include_perceptual: bool,
     pub include_external: bool,
     pub include_extended: bool,
+    pub include_frontier: bool,
     pub full_splits: bool,
     pub plan_steps: usize,
     pub data_root: PathBuf,
@@ -53,6 +55,8 @@ pub struct EvalConfig {
     pub max_speech_cmd_per_class: usize,
     pub max_sugarcrepe_per_subset: usize,
     pub max_babi_per_task: usize,
+    pub max_frontier_mcq_per_bench: usize,
+    pub max_longmemeval_items: usize,
 }
 
 impl Default for EvalConfig {
@@ -62,6 +66,7 @@ impl Default for EvalConfig {
             include_perceptual: false,
             include_external: true,
             include_extended: true,
+            include_frontier: true,
             full_splits: false,
             plan_steps: 45,
             data_root: PathBuf::from("data"),
@@ -71,12 +76,14 @@ impl Default for EvalConfig {
             max_speech_cmd_per_class: 10,
             max_sugarcrepe_per_subset: 120,
             max_babi_per_task: 40,
+            max_frontier_mcq_per_bench: 250,
+            max_longmemeval_items: 120,
         }
     }
 }
 
 impl EvalConfig {
-    /// Uncaps every perceptual and external benchmark to its full official held-out test split.
+    /// Uncaps every perceptual, external, and frontier benchmark to its full official held-out split.
     pub fn with_full_splits(mut self) -> Self {
         self.full_splits = true;
         self.max_coco_test = usize::MAX;
@@ -84,6 +91,8 @@ impl EvalConfig {
         self.max_speech_cmd_per_class = usize::MAX;
         self.max_sugarcrepe_per_subset = usize::MAX;
         self.max_babi_per_task = usize::MAX;
+        self.max_frontier_mcq_per_bench = usize::MAX;
+        self.max_longmemeval_items = usize::MAX;
         self
     }
 }
@@ -527,6 +536,8 @@ pub struct EvalReport {
     #[serde(default)]
     pub extended: Option<ExtendedCognitiveEvalStats>,
     #[serde(default)]
+    pub frontier: Option<FrontierBenchmarksStats>,
+    #[serde(default)]
     pub comparative_leaderboard: Vec<ComparativeBenchmarkRow>,
     #[serde(default)]
     pub full_splits: bool,
@@ -797,6 +808,45 @@ impl EvalReport {
                 ef.mean_plan_ms,
             ));
         }
+        if let Some(ref fr) = self.frontier {
+            let fmt_mcq = |m: &Option<crate::eval_frontier::McqBenchStats>, label: &str| {
+                m.as_ref()
+                    .map(|x| format!("{label}(n={})={:.1}%", x.total, x.accuracy * 100.0))
+                    .unwrap_or_else(|| format!("{label}=n/a"))
+            };
+            let macro_str = fr
+                .mcq_macro_accuracy
+                .map(|v| format!("{:.1}%", v * 100.0))
+                .unwrap_or_else(|| "n/a".to_string());
+            s.push_str(&format!(
+                "Suite J MCQ: {} | {} | {} | {} | {} | Macro={} ({:.2}s)\n",
+                fmt_mcq(&fr.piqa, "PIQA"),
+                fmt_mcq(&fr.csqa, "CSQA"),
+                fmt_mcq(&fr.winogrande, "WinoG"),
+                fmt_mcq(&fr.arc_easy, "ARC-E"),
+                fmt_mcq(&fr.arc_challenge, "ARC-C"),
+                macro_str,
+                fr.elapsed_secs,
+            ));
+            if let Some(ref lme) = fr.longmemeval {
+                let fmt_opt = |v: Option<f32>| {
+                    v.map(|x| format!("{:.1}%", x * 100.0))
+                        .unwrap_or_else(|| "n/a".to_string())
+                };
+                s.push_str(&format!(
+                    "Suite J LME: LongMemEval(n={}, ans={}, abs={}) R@5={:.1}% | Ans@5={:.1}% | KU={} | TR={} | ABS={} (bal={})\n",
+                    lme.total_evaluated,
+                    lme.answerable_count,
+                    lme.abstention_count,
+                    lme.recall_at_5 * 100.0,
+                    lme.answer_in_top5_rate * 100.0,
+                    fmt_opt(lme.knowledge_update_acc),
+                    fmt_opt(lme.temporal_reasoning_acc),
+                    fmt_opt(lme.abstention_acc),
+                    fmt_opt(lme.balanced_abstention_acc),
+                ));
+            }
+        }
         if !self.comparative_leaderboard.is_empty() {
             s.push_str(&format_comparative_leaderboard(&self.comparative_leaderboard));
         }
@@ -917,6 +967,24 @@ impl EvalReport {
                         ct.mean_return - bt.mean_return
                     ));
                 }
+            }
+        }
+        if let (Some(bfr), Some(cfr)) = (&baseline.frontier, &self.frontier) {
+            if let (Some(bm), Some(cm)) = (bfr.mcq_macro_accuracy, cfr.mcq_macro_accuracy) {
+                s.push_str(&format!(
+                    "  FrontierMCQ: {:.1}% -> {:.1}% ({:+.1}%)\n",
+                    bm * 100.0,
+                    cm * 100.0,
+                    (cm - bm) * 100.0
+                ));
+            }
+            if let (Some(bl), Some(cl)) = (&bfr.longmemeval, &cfr.longmemeval) {
+                s.push_str(&format!(
+                    "  LongMem R@5: {:.1}% -> {:.1}% ({:+.1}%)\n",
+                    bl.recall_at_5 * 100.0,
+                    cl.recall_at_5 * 100.0,
+                    (cl.recall_at_5 - bl.recall_at_5) * 100.0
+                ));
             }
         }
         s
@@ -1228,7 +1296,7 @@ pub fn run_cognitive_eval(
     let ckpt_dir = cfg.data_root.join("checkpoints");
     let ds_dir = cfg.data_root.join("cache").join("datasets");
     let grounding_model: Option<ConceptualGroundingModel> =
-        if cfg.include_perceptual || cfg.include_external {
+        if cfg.include_perceptual || cfg.include_external || cfg.include_frontier {
             let ground_path = ckpt_dir.join(format!("grounding_{dim}d.bpk"));
             if ground_path.is_file() {
                 ConceptualGroundingModel::new(dim, &infer_device)
@@ -1241,7 +1309,7 @@ pub fn run_cognitive_eval(
             None
         };
     let contextual_text: Option<(ContextualTextEncoder, ContextualTextMeta)> =
-        if cfg.include_perceptual || cfg.include_external {
+        if cfg.include_perceptual || cfg.include_external || cfg.include_frontier {
             let ctx_path = ckpt_dir.join(format!("contextual_text_{dim}d.bpk"));
             if ctx_path.is_file() {
                 ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &infer_device)
@@ -1569,6 +1637,23 @@ pub fn run_cognitive_eval(
         None
     };
 
+    let frontier = if cfg.include_frontier {
+        engine.restore_from_eval_snapshot(clean_snap.clone());
+        run_frontier_benchmarks(
+            engine.memory(),
+            grounding_model.as_ref(),
+            contextual_text.as_ref(),
+            eval_word_lookup.as_ref(),
+            &cfg.benchmarks_dir,
+            &infer_device,
+            dim,
+            cfg.max_frontier_mcq_per_bench,
+            cfg.max_longmemeval_items,
+        )
+    } else {
+        None
+    };
+
     // Weighted composite score (0..100).
     let qa_pts = 30.0 * qa.overall_accuracy;
     let hyg_pts = if hygiene.quarantined_recall_leaks == 0 && hygiene.provisional_recall_leaks == 0 {
@@ -1611,6 +1696,7 @@ pub fn run_cognitive_eval(
         external,
         mujoco: None,
         extended,
+        frontier,
         comparative_leaderboard: Vec::new(),
         full_splits: cfg.full_splits,
         composite_score,
@@ -3505,6 +3591,143 @@ pub fn build_comparative_leaderboard(report: &EvalReport) -> Vec<ComparativeBenc
                 "500k/1M state",
             ),
         });
+    }
+
+    if let Some(ref fr) = report.frontier {
+        if let Some(ref pq) = fr.piqa {
+            rows.push(ComparativeBenchmarkRow {
+                category: "Phys. CS".to_string(),
+                benchmark: format!("PIQA (n={})", pq.total),
+                noema_score: format!("{:.1}%", pq.accuracy * 100.0),
+                noema_footprint: noema_fp.clone(),
+                same_budget_top1: ref_entry(
+                    "SmolLM2-135M",
+                    "68.1%",
+                    "135M / 2T tok",
+                    "arXiv:2502.02737",
+                    "0-shot",
+                ),
+                well_known: vec![
+                    ref_entry("Qwen2.5-0.5B", "71.1%", "0.5B / 18T", "Qwen 2024", "0-shot"),
+                    ref_entry("Qwen2.5-72B", "93.8%", "72B", "Qwen 2024", "0-shot"),
+                ],
+                category_top1: ref_entry(
+                    "GPT-4o / Claude 3.5",
+                    "~93%+",
+                    "Frontier LLM",
+                    "OpenAI/Anthropic",
+                    "near-ceiling",
+                ),
+            });
+        }
+        if let Some(ref cs) = fr.csqa {
+            rows.push(ComparativeBenchmarkRow {
+                category: "Commonsense".to_string(),
+                benchmark: format!("CommonsenseQA({})", cs.total),
+                noema_score: format!("{:.1}%", cs.accuracy * 100.0),
+                noema_footprint: noema_fp.clone(),
+                same_budget_top1: ref_entry(
+                    "Qwen2.5-0.5B",
+                    "54.9%",
+                    "0.5B / 18T",
+                    "Qwen 2024",
+                    "0-shot",
+                ),
+                well_known: vec![
+                    ref_entry("SmolLM2-135M", "20.4%", "135M / 2T", "HuggingFace", "0-shot"),
+                    ref_entry("Qwen2.5-72B", "86.8%", "72B", "Qwen 2024", "0-shot"),
+                ],
+                category_top1: ref_entry(
+                    "GPT-4o / Gemini",
+                    "~88%+",
+                    "Frontier LLM",
+                    "OpenAI/Google",
+                    "dev",
+                ),
+            });
+        }
+        if let Some(ref wg) = fr.winogrande {
+            rows.push(ComparativeBenchmarkRow {
+                category: "Coreference".to_string(),
+                benchmark: format!("WinoGrande (n={})", wg.total),
+                noema_score: format!("{:.1}%", wg.accuracy * 100.0),
+                noema_footprint: noema_fp.clone(),
+                same_budget_top1: ref_entry(
+                    "Qwen2.5-0.5B",
+                    "56.8%",
+                    "0.5B / 18T",
+                    "Qwen 2024",
+                    "0-shot",
+                ),
+                well_known: vec![
+                    ref_entry("SmolLM2-135M", "39.3%", "135M / 2T", "HuggingFace", "0-shot"),
+                    ref_entry("Qwen2.5-72B", "89.0%", "72B", "Qwen 2024", "0-shot"),
+                ],
+                category_top1: ref_entry(
+                    "GPT-4o / Claude 3.5",
+                    "~88-90%",
+                    "Frontier LLM",
+                    "OpenAI/Anthropic",
+                    "dev",
+                ),
+            });
+        }
+        if let (Some(ae), Some(ac)) = (&fr.arc_easy, &fr.arc_challenge) {
+            rows.push(ComparativeBenchmarkRow {
+                category: "Science QA".to_string(),
+                benchmark: format!("ARC-E/C ({}/{})", ae.total, ac.total),
+                noema_score: format!("{:.1}% / {:.1}%", ae.accuracy * 100.0, ac.accuracy * 100.0),
+                noema_footprint: noema_fp.clone(),
+                same_budget_top1: ref_entry(
+                    "Qwen2.5-0.5B",
+                    "67.8/40.3%",
+                    "0.5B / 18T",
+                    "Qwen 2024",
+                    "0-shot",
+                ),
+                well_known: vec![
+                    ref_entry("SmolLM2-135M", "58.4/33.0%", "135M", "HuggingFace", "0-shot"),
+                    ref_entry("Qwen2.5-72B", "98.9/85%", "72B", "Qwen 2024", "0-shot"),
+                ],
+                category_top1: ref_entry(
+                    "GPT-4o / Claude 3.5",
+                    "~96 / 92%",
+                    "Frontier LLM",
+                    "OpenAI/Anthropic",
+                    "test",
+                ),
+            });
+        }
+        if let Some(ref lme) = fr.longmemeval {
+            let ku_s = lme
+                .knowledge_update_acc
+                .map(|v| format!("KU {:.0}%", v * 100.0))
+                .unwrap_or_else(|| "KU n/a".to_string());
+            rows.push(ComparativeBenchmarkRow {
+                category: "Long-Term".to_string(),
+                benchmark: format!("LongMemEval({})", lme.total_evaluated),
+                noema_score: format!("R@5 {:.1}% {ku_s}", lme.recall_at_5 * 100.0),
+                noema_footprint: noema_fp.clone(),
+                same_budget_top1: ref_entry(
+                    "Llama-3.1-8B",
+                    "R@5 52.4%/S 33%",
+                    "8B (~16 GiB)",
+                    "ICLR 2025",
+                    "Table 3/4",
+                ),
+                well_known: vec![
+                    ref_entry("ChatGPT-4o", "57.7% (KU 83%)", "Frontier", "ICLR 2025", "Table 2/8"),
+                    ref_entry("GPT-4o (S)", "60.6%", "Frontier", "ICLR 2025", "Table 3"),
+                ],
+                category_top1: ref_entry(
+                    "GPT-4o+FactMem",
+                    "R@5 70.6%/Or 92%",
+                    "Frontier+RAG",
+                    "ICLR 2025",
+                    "Table 3/4",
+                ),
+            });
+        }
     }
 
     rows

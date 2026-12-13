@@ -11,6 +11,7 @@ pub mod embodied;
 pub mod encoder_alignment;
 pub mod engine;
 pub mod eval;
+pub mod eval_frontier;
 pub mod frame_learner;
 pub mod generator;
 pub mod grammar_rules;
@@ -80,6 +81,10 @@ pub use encoder_alignment::{
     semantic_drift_compensation,
 };
 pub use engine::{CognitiveEngine, LatentReasoningTrace};
+pub use eval_frontier::{
+    FrontierBenchmarksStats, LongMemEvalStats, LongMemEvalTrackStats, McqBenchStats,
+    run_frontier_benchmarks,
+};
 pub use eval::{
     BabiEvalStats, BabiTaskStats, ComparativeBenchmarkRow, ContinualRetentionEvalStats,
     CoreV2HealthStats, EfficiencyEvalStats, EvalConfig, EvalReport, ExtendedCognitiveEvalStats,

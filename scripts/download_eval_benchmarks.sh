@@ -8,9 +8,15 @@ SIMLEX_DIR="${BENCH_DIR}/simlex999"
 WIC_DIR="${BENCH_DIR}/wic"
 SUGAR_DIR="${BENCH_DIR}/sugarcrepe"
 BABI_DIR="${BENCH_DIR}/babi"
+PIQA_DIR="${BENCH_DIR}/piqa"
+CSQA_DIR="${BENCH_DIR}/csqa"
+WINO_DIR="${BENCH_DIR}/winogrande"
+ARC_DIR="${BENCH_DIR}/arc"
+LME_DIR="${BENCH_DIR}/longmemeval"
 MANIFEST_FILE="${BENCH_DIR}/MANIFEST.json"
 
-mkdir -p "${ARCHIVE_DIR}" "${SIMLEX_DIR}" "${WIC_DIR}" "${SUGAR_DIR}" "${BABI_DIR}"
+mkdir -p "${ARCHIVE_DIR}" "${SIMLEX_DIR}" "${WIC_DIR}" "${SUGAR_DIR}" "${BABI_DIR}" \
+         "${PIQA_DIR}" "${CSQA_DIR}" "${WINO_DIR}" "${ARC_DIR}" "${LME_DIR}"
 
 download_atomic() {
     local url="$1"
@@ -91,7 +97,122 @@ else
     echo "[ok] Extracted bAbI test tasks (qa1, qa2, qa11, qa14)"
 fi
 
-# 6. Write MANIFEST.json
+# 6. Suite J — PIQA (Physical Interaction QA, valid split)
+if [[ -f "${PIQA_DIR}/valid.jsonl" && -f "${PIQA_DIR}/valid-labels.lst" ]]; then
+    echo "[skip] PIQA valid split already extracted"
+else
+    PIQA_ZIP="${ARCHIVE_DIR}/physicaliqa-train-dev.zip"
+    download_atomic "https://storage.googleapis.com/ai2-mosaic/public/physicaliqa/physicaliqa-train-dev.zip" "${PIQA_ZIP}"
+    TMP_PIQA="${BENCH_DIR}/.tmp_piqa"
+    rm -rf "${TMP_PIQA}"
+    mkdir -p "${TMP_PIQA}"
+    unzip -q -o "${PIQA_ZIP}" -d "${TMP_PIQA}"
+    PIQA_VALID="$(find "${TMP_PIQA}" -name 'dev.jsonl' -o -name 'valid.jsonl' | head -n 1)"
+    PIQA_LABELS="$(find "${TMP_PIQA}" -name 'dev-labels.lst' -o -name 'valid-labels.lst' | head -n 1)"
+    if [[ -z "${PIQA_VALID}" || -z "${PIQA_LABELS}" ]]; then
+        echo "[err] Could not locate PIQA dev/valid files inside ${PIQA_ZIP}" >&2
+        exit 1
+    fi
+    cp -f "${PIQA_VALID}" "${PIQA_DIR}/valid.jsonl"
+    cp -f "${PIQA_LABELS}" "${PIQA_DIR}/valid-labels.lst"
+    rm -rf "${TMP_PIQA}"
+    echo "[ok] Extracted PIQA valid ($(wc -l < "${PIQA_DIR}/valid.jsonl") items)"
+fi
+
+# 7. Suite J — CommonsenseQA (dev_rand_split.jsonl, ConceptNet-derived)
+download_atomic \
+    "https://s3.amazonaws.com/commensenseqa/dev_rand_split.jsonl" \
+    "${CSQA_DIR}/dev_rand_split.jsonl"
+
+# 8. Suite J — WinoGrande (dev.jsonl)
+if [[ -f "${WINO_DIR}/dev.jsonl" && -s "${WINO_DIR}/dev.jsonl" ]]; then
+    echo "[skip] WinoGrande dev.jsonl already extracted"
+else
+    WINO_ZIP="${ARCHIVE_DIR}/winogrande_1.1.zip"
+    download_atomic "https://storage.googleapis.com/ai2-mosaic/public/winogrande/winogrande_1.1.zip" "${WINO_ZIP}"
+    TMP_WINO="${BENCH_DIR}/.tmp_wino"
+    rm -rf "${TMP_WINO}"
+    mkdir -p "${TMP_WINO}"
+    unzip -q -o "${WINO_ZIP}" -d "${TMP_WINO}"
+    WINO_DEV="$(find "${TMP_WINO}" -name 'dev.jsonl' | head -n 1)"
+    if [[ -z "${WINO_DEV}" ]]; then
+        echo "[err] Could not locate dev.jsonl inside ${WINO_ZIP}" >&2
+        exit 1
+    fi
+    cp -f "${WINO_DEV}" "${WINO_DIR}/dev.jsonl"
+    rm -rf "${TMP_WINO}"
+    echo "[ok] Extracted WinoGrande dev ($(wc -l < "${WINO_DIR}/dev.jsonl") items)"
+fi
+
+# 9. Suite J — AI2 ARC-Easy & ARC-Challenge (test splits via lightweight HuggingFace JSON API)
+fetch_arc_split() {
+    local cfg="$1"
+    local out_file="$2"
+    if [[ -f "${out_file}" && -s "${out_file}" ]]; then
+        echo "[skip] ARC ${cfg} already downloaded: ${out_file}"
+        return 0
+    fi
+    echo "[dl] Fetching allenai/ai2_arc ${cfg} test -> ${out_file}"
+    python3 - "${cfg}" "${out_file}" <<'PYEOF'
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+cfg, out_file = sys.argv[1], sys.argv[2]
+part = out_file + ".part"
+offset = 0
+length = 100
+rows_written = 0
+
+with open(part, "w", encoding="utf-8") as out:
+    while True:
+        url = f"https://datasets-server.huggingface.co/rows?dataset=allenai/ai2_arc&config={cfg}&split=test&offset={offset}&length={length}"
+        data = None
+        for attempt in range(6):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                break
+            except urllib.error.HTTPError as e:
+                if e.code in (429, 500, 502, 503, 504) and attempt < 5:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise
+            except Exception:
+                if attempt < 5:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise
+        batch = data.get("rows", []) if data else []
+        if not batch:
+            break
+        for entry in batch:
+            row = entry.get("row", entry)
+            out.write(json.dumps(row, ensure_ascii=False) + "\n")
+            rows_written += 1
+        total = data.get("num_rows_total", 0)
+        offset += len(batch)
+        if offset >= total:
+            break
+
+os.replace(part, out_file)
+print(f"[ok] Saved {out_file} ({rows_written} rows)")
+PYEOF
+}
+
+fetch_arc_split "ARC-Easy" "${ARC_DIR}/arc_easy_test.jsonl"
+fetch_arc_split "ARC-Challenge" "${ARC_DIR}/arc_challenge_test.jsonl"
+
+# 10. Suite J — LongMemEval (ICLR 2025, oracle cleaned 500-question multi-track benchmark)
+download_atomic \
+    "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_oracle.json" \
+    "${LME_DIR}/longmemeval_oracle.json"
+
+# 11. Write MANIFEST.json
 python3 - "${BENCH_DIR}" "${MANIFEST_FILE}" <<'PYEOF'
 import json
 import os
@@ -106,6 +227,13 @@ def line_count(rel):
         return 0
     with open(p, "rb") as f:
         return sum(1 for _ in f)
+
+def json_len(rel):
+    p = os.path.join(bench_dir, rel)
+    if not os.path.isfile(p):
+        return 0
+    with open(p, "r", encoding="utf-8") as f:
+        return len(json.load(f))
 
 sugar_counts = {}
 for subset in ["replace_obj", "replace_att", "replace_rel", "swap_obj", "swap_att", "add_obj", "add_att"]:
@@ -125,6 +253,14 @@ manifest = {
         "qa2": line_count("babi/qa2_two-supporting-facts_test.txt"),
         "qa11": line_count("babi/qa11_basic-coreference_test.txt"),
         "qa14": line_count("babi/qa14_time-reasoning_test.txt"),
+    },
+    "frontier": {
+        "piqa_valid": line_count("piqa/valid.jsonl"),
+        "csqa_dev": line_count("csqa/dev_rand_split.jsonl"),
+        "winogrande_dev": line_count("winogrande/dev.jsonl"),
+        "arc_easy_test": line_count("arc/arc_easy_test.jsonl"),
+        "arc_challenge_test": line_count("arc/arc_challenge_test.jsonl"),
+        "longmemeval_oracle": json_len("longmemeval/longmemeval_oracle.json"),
     },
 }
 with open(manifest_path, "w", encoding="utf-8") as f:
