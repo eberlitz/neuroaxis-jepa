@@ -266,6 +266,16 @@ pub fn pointer_to_relation(symbol: &str) -> Option<SemanticRelationKind> {
     }
 }
 
+/// Maps extended WordNet semantic pointers (`*` entailment, `>` cause, `+` derivational form,
+/// `;c` topic domain) onto `noema_core::SemanticRelationKind` for richer WSD & commonsense graphs.
+pub fn extended_pointer_to_relation(symbol: &str) -> Option<SemanticRelationKind> {
+    match symbol {
+        "*" | ">" => Some(SemanticRelationKind::Causes),
+        "+" | ";c" => Some(SemanticRelationKind::Associated),
+        _ => None,
+    }
+}
+
 fn map_lex_to_pos_cat(ss_type: char, lex_filenum: u8) -> (PartOfSpeech, SemanticCategory) {
     match ss_type {
         'n' => {

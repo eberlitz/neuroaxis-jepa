@@ -4,6 +4,7 @@
 //! - Dual InfoNCE contrastive alignment over WordNet 3.0 + CIFAR-100
 //! - Hydration of `AssociativeMemory(256)` with real concepts, relations, and visual prototypes
 
+pub mod conceptnet_hydrate;
 pub mod eval;
 pub mod features;
 pub mod hydrate;
@@ -13,15 +14,20 @@ pub mod train;
 
 use thiserror::Error;
 
+pub use conceptnet_hydrate::{
+    ConceptNetHydrationConfig, ConceptNetHydrationReport, hydrate_conceptnet_and_collect_features,
+};
 pub use eval::{GroundingMetrics, encode_raw_glosses_matrix, evaluate_grounding, top_k_cosine};
 pub use features::{
     MAX_SEQ_TOKENS, MAX_TEXT_FEATURES, VOCAB_BUCKETS, build_concept_text_batch, build_image_batch,
     build_raw_gloss_batch, cat_to_id, encode_ordered_seq_tokens, pos_to_id,
 };
 pub use hydrate::{
-    DEFAULT_INTERACTIVE_CONCEPTS, OpenWordNetPtHydrationReport, WordNetLexicalRelationsReport,
-    hydrate_grounded_memory, hydrate_openwordnet_pt, hydrate_wordnet_lexical_relations,
-    load_or_hydrate_cached_memory, load_or_hydrate_cached_memory_for_dim,
+    DEFAULT_INTERACTIVE_CONCEPTS, MultiSenseExpansionReport, OpenWordNetPtHydrationReport,
+    WordNetLexicalRelationsReport, compute_wordnet_anchor_embeddings,
+    expand_wordnet_multisense_coverage, hydrate_grounded_memory, hydrate_openwordnet_pt,
+    hydrate_wordnet_lexical_relations, load_or_hydrate_cached_memory,
+    load_or_hydrate_cached_memory_for_dim,
 };
 pub use lexicon::SelectedLexicon;
 pub use model::{ConceptualGroundingModel, DefinitionProjector, VisionBackbone};

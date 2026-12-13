@@ -2,11 +2,22 @@
 set -euo pipefail
 
 REPARSE_WIKI=0
+ONLY_CONCEPTNET=0
+ONLY_M28=0
+INCLUDE_CONCEPTNET=0
+INCLUDE_M28=0
 for arg in "$@"; do
-    if [[ "${arg}" == "--reparse-wiki" ]]; then
-        REPARSE_WIKI=1
-    fi
+    case "${arg}" in
+        --reparse-wiki) REPARSE_WIKI=1 ;;
+        --conceptnet) ONLY_CONCEPTNET=1; INCLUDE_CONCEPTNET=1 ;;
+        --m28) ONLY_M28=1; INCLUDE_M28=1 ;;
+        --all) INCLUDE_CONCEPTNET=1; INCLUDE_M28=1 ;;
+    esac
 done
+RUN_BASE=1
+if [[ "${ONLY_CONCEPTNET}" == "1" || "${ONLY_M28}" == "1" ]]; then
+    RUN_BASE=0
+fi
 SIMPLEWIKI_MAX_ARTICLES="${SIMPLEWIKI_MAX_ARTICLES:-60000}"
 PTWIKI_MAX_ARTICLES="${PTWIKI_MAX_ARTICLES:-40000}"
 
@@ -17,10 +28,13 @@ TEXT_DIR="${DATASETS_DIR}/text"
 ESC50_DIR="${DATASETS_DIR}/esc50"
 COCO_DIR="${DATASETS_DIR}/coco2017"
 WN_PT_DIR="${DATASETS_DIR}/wordnet_pt"
+CONCEPTNET_DIR="${DATASETS_DIR}/conceptnet"
+FLICKR30K_DIR="${DATASETS_DIR}/flickr30k"
+SPEECH_CMD_DIR="${DATASETS_DIR}/speech_commands_v2"
 LOG_FILE="${DATASETS_DIR}/download.log"
 MANIFEST_FILE="${DATASETS_DIR}/MANIFEST.json"
 
-mkdir -p "${ARCHIVE_DIR}" "${TEXT_DIR}" "${ESC50_DIR}" "${COCO_DIR}" "${WN_PT_DIR}"
+mkdir -p "${ARCHIVE_DIR}" "${TEXT_DIR}" "${ESC50_DIR}" "${COCO_DIR}" "${WN_PT_DIR}" "${CONCEPTNET_DIR}" "${FLICKR30K_DIR}" "${SPEECH_CMD_DIR}"
 
 # Tee stdout/stderr to download.log
 exec > >(tee -a "${LOG_FILE}") 2>&1
@@ -48,6 +62,7 @@ download_atomic() {
     echo "[ok] Saved ${dest} ($(du -h "${dest}" | cut -f1))"
 }
 
+if [[ "${RUN_BASE}" == "1" ]]; then
 # 1. TinyStories V2 Valid (English narrative text - ~22 MiB)
 download_atomic \
     "https://huggingface.co/datasets/roneneldan/TinyStories/resolve/main/TinyStoriesV2-GPT4-valid.txt" \
@@ -247,6 +262,49 @@ download_atomic \
     "https://raw.githubusercontent.com/omwn/omw-data/main/wns/por/wn-data-por.tab" \
     "${WN_PT_DIR}/wn-data-por.tab" \
     0
+fi
+
+# 7b. ConceptNet 5.7.0 Assertions (~475 MiB .csv.gz, CC BY-SA 4.0, streamed directly by Rust)
+if [[ "${INCLUDE_CONCEPTNET}" == "1" ]]; then
+    download_atomic \
+        "https://s3.amazonaws.com/conceptnet/downloads/2019/edges/conceptnet-assertions-5.7.0.csv.gz" \
+        "${CONCEPTNET_DIR}/conceptnet-assertions-5.7.0.csv.gz" \
+        0
+fi
+
+# 7c. M28 Multimodal Scale-Up: Flickr30k (~4.1 GiB) + Google Speech Commands v2 (~2.3 GiB)
+if [[ "${INCLUDE_M28}" == "1" ]]; then
+    download_atomic \
+        "https://huggingface.co/datasets/nlphuji/flickr30k/resolve/main/flickr_annotations_30k.csv" \
+        "${FLICKR30K_DIR}/flickr_annotations_30k.csv" \
+        0
+    FLICKR_ZIP="${ARCHIVE_DIR}/flickr30k-images.zip"
+    if [[ -d "${FLICKR30K_DIR}/images" ]] && [[ $(find "${FLICKR30K_DIR}/images" -maxdepth 2 -name '*.jpg' 2>/dev/null | wc -l) -ge 30000 ]]; then
+        echo "[skip] Flickr30k images already extracted at ${FLICKR30K_DIR}/images"
+    else
+        download_atomic \
+            "https://huggingface.co/datasets/nlphuji/flickr30k/resolve/main/flickr30k-images.zip" \
+            "${FLICKR_ZIP}" \
+            0
+        echo "[extract] Unpacking Flickr30k images into ${FLICKR30K_DIR}/images..."
+        mkdir -p "${FLICKR30K_DIR}/images"
+        unzip -q -j -o "${FLICKR_ZIP}" "*.jpg" -d "${FLICKR30K_DIR}/images"
+        echo "[ok] Flickr30k ready ($(find "${FLICKR30K_DIR}/images" -maxdepth 1 -name '*.jpg' | wc -l) JPG files)"
+    fi
+
+    SPEECH_TGZ="${ARCHIVE_DIR}/speech_commands_v0.02.tar.gz"
+    if [[ -f "${SPEECH_CMD_DIR}/validation_list.txt" && -f "${SPEECH_CMD_DIR}/testing_list.txt" ]]; then
+        echo "[skip] Google Speech Commands v2 already extracted at ${SPEECH_CMD_DIR}"
+    else
+        download_atomic \
+            "https://storage.googleapis.com/download.tensorflow.org/data/speech_commands_v0.02.tar.gz" \
+            "${SPEECH_TGZ}" \
+            0
+        echo "[extract] Unpacking Google Speech Commands v2 into ${SPEECH_CMD_DIR}..."
+        tar -xzf "${SPEECH_TGZ}" -C "${SPEECH_CMD_DIR}"
+        echo "[ok] Speech Commands v2 ready ($(find "${SPEECH_CMD_DIR}" -name '*.wav' | wc -l) WAV files)"
+    fi
+fi
 
 # 8. Write MANIFEST.json
 python3 - "${DATASETS_DIR}" "${MANIFEST_FILE}" <<'PYEOF'

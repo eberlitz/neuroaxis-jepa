@@ -3,6 +3,7 @@
 //! - CIFAR-100 Binary (`cifar-100-binary.tar.gz`)
 
 pub mod cifar100;
+pub mod conceptnet;
 pub mod curriculum;
 pub mod download;
 pub mod openwordnet_pt;
@@ -13,6 +14,10 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 pub use cifar100::{Cifar100Dataset, Cifar100Split, align_cifar100_to_wordnet};
+pub use conceptnet::{
+    ConceptNetEdge, ConceptNetNode, ConceptNetRel, ConceptNetStreamStats,
+    extract_conceptnet_weight, parse_conceptnet_node, stream_conceptnet_edges,
+};
 pub use curriculum::{
     AudioFolderCurriculumIndex, CocoCurriculumIndex, CurriculumChunk, CurriculumItem,
     CurriculumSourceKind, CurriculumSourceSpec, Esc50CurriculumIndex, clean_markdown_paragraphs,
@@ -21,7 +26,10 @@ pub use curriculum::{
 };
 pub use download::{DatasetPaths, ensure_datasets};
 pub use openwordnet_pt::OpenWordNetPt;
-pub use wordnet::{SynsetKey, WordNetCorpus, WordNetPointer, WordNetSynset, pointer_to_relation};
+pub use wordnet::{
+    SynsetKey, WordNetCorpus, WordNetPointer, WordNetSynset, extended_pointer_to_relation,
+    pointer_to_relation,
+};
 
 /// Errors produced during dataset acquisition, parsing, or alignment.
 #[derive(Debug, Error)]

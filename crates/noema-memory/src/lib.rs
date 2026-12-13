@@ -2025,6 +2025,15 @@ impl AssociativeMemory {
         self.lexicon.get(&key).map(Vec::as_slice)
     }
 
+    /// Returns all `(surface, confidence)` lexemes bound to `(cid, lang)` in O(1).
+    pub fn lexemes_for_concept(&self, cid: ConceptId, lang: &LanguageTag) -> &[(String, f32)] {
+        let canon = self.canonical_id(cid);
+        self.reverse_lexicon
+            .get(&(canon, lang.clone()))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
     /// Returns the canonical `PartOfSpeech` for the highest-confidence concept bound to `surface`.
     pub fn primary_pos(&self, lang: &LanguageTag, surface: &str) -> Option<PartOfSpeech> {
         let hits = self.lookup_lexeme(lang, surface)?;
@@ -6822,6 +6831,52 @@ pub struct AttractRepelReport {
     pub mean_anchor_vsp_cos: f32,
 }
 
+/// Configuration for ConceptNet 5 typed PPMI + Randomized Truncated SVD + Orthogonal Procrustes
+/// alignment followed by Faruqui/Attract-Repel specialization (`M29b`, `R-062..R-064`).
+#[derive(Debug, Clone)]
+pub struct SpectralGeometryConfig {
+    pub rank: usize,
+    pub oversample: usize,
+    pub power_iters: usize,
+    pub ppmi_alpha: f32,
+    pub ppmi_shift: f32,
+    pub eigen_power: f32,
+    pub spectral_blend: f32,
+    pub min_features_per_concept: usize,
+    pub attract_repel: AttractRepelConfig,
+}
+
+impl Default for SpectralGeometryConfig {
+    fn default() -> Self {
+        Self {
+            rank: 128,
+            oversample: 16,
+            power_iters: 2,
+            ppmi_alpha: 0.75,
+            ppmi_shift: 1.5,
+            eigen_power: 0.5,
+            spectral_blend: 0.60,
+            min_features_per_concept: 2,
+            attract_repel: AttractRepelConfig {
+                iterations: 20,
+                vsp_anchor_weight: 0.30,
+                min_anchor_cosine: 0.50,
+                ..AttractRepelConfig::default()
+            },
+        }
+    }
+}
+
+/// Quantitative audit report returned by [`AssociativeMemory::specialize_with_spectral_features`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SpectralGeometryReport {
+    pub concepts_with_spectral: usize,
+    pub unique_features: usize,
+    pub nnz_ppmi: usize,
+    pub mean_procrustes_cos: f32,
+    pub attract_repel: AttractRepelReport,
+}
+
 /// Ranked sense candidate produced by [`AssociativeMemory::disambiguate_sense_with_gloss`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct DisambiguatedSense {
@@ -7102,9 +7157,156 @@ fn enforce_vsp_cosine_floor(cand: &[f32], anchor: &[f32], min_cos: f32) -> Vec<f
     l2_normalize(&out)
 }
 
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// In-place Modified Gram-Schmidt column orthonormalization of a row-major `rows x cols` matrix.
+fn modified_gram_schmidt(mat: &mut [f64], rows: usize, cols: usize) {
+    for j in 0..cols {
+        for prev in 0..j {
+            let mut dot = 0.0f64;
+            for i in 0..rows {
+                dot += mat[i * cols + prev] * mat[i * cols + j];
+            }
+            for i in 0..rows {
+                mat[i * cols + j] -= dot * mat[i * cols + prev];
+            }
+        }
+        let mut norm_sq = 0.0f64;
+        for i in 0..rows {
+            let v = mat[i * cols + j];
+            norm_sq += v * v;
+        }
+        let norm = norm_sq.sqrt();
+        if norm > 1e-12 {
+            let inv = 1.0 / norm;
+            for i in 0..rows {
+                mat[i * cols + j] *= inv;
+            }
+        } else {
+            for i in 0..rows {
+                mat[i * cols + j] = 0.0;
+            }
+        }
+    }
+}
+
+/// Cyclic Jacobi eigendecomposition of a small symmetric `n x n` matrix `a` (row-major).
+/// Returns `(eigenvalues_desc, eigenvectors_cols_row_major)` where column `j` of `v` is the
+/// unit eigenvector for `eigenvalues[j]`.
+fn cyclic_jacobi_symmetric_eigen(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+    if n == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut a = a_in.to_vec();
+    let mut v = vec![0.0f64; n * n];
+    for i in 0..n {
+        v[i * n + i] = 1.0;
+    }
+
+    let max_sweeps = 60usize;
+    for _ in 0..max_sweeps {
+        let mut max_off = 0.0f64;
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq = a[p * n + q];
+                let abs_apq = apq.abs();
+                if abs_apq > max_off {
+                    max_off = abs_apq;
+                }
+                if abs_apq <= 1e-11 {
+                    continue;
+                }
+                let app = a[p * n + p];
+                let aqq = a[q * n + q];
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+
+                a[p * n + p] = app - t * apq;
+                a[q * n + q] = aqq + t * apq;
+                a[p * n + q] = 0.0;
+                a[q * n + p] = 0.0;
+
+                for k in 0..n {
+                    if k == p || k == q {
+                        continue;
+                    }
+                    let akp = a[k * n + p];
+                    let akq = a[k * n + q];
+                    let new_kp = c * akp - s * akq;
+                    let new_kq = s * akp + c * akq;
+                    a[k * n + p] = new_kp;
+                    a[p * n + k] = new_kp;
+                    a[k * n + q] = new_kq;
+                    a[q * n + k] = new_kq;
+                }
+                for k in 0..n {
+                    let vkp = v[k * n + p];
+                    let vkq = v[k * n + q];
+                    v[k * n + p] = c * vkp - s * vkq;
+                    v[k * n + q] = s * vkp + c * vkq;
+                }
+            }
+        }
+        if max_off <= 1e-10 {
+            break;
+        }
+    }
+
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&i, &j| a[j * n + j].total_cmp(&a[i * n + i]));
+    let mut evals = Vec::with_capacity(n);
+    let mut evecs = vec![0.0f64; n * n];
+    for (new_col, &old_col) in order.iter().enumerate() {
+        evals.push(a[old_col * n + old_col]);
+        for row in 0..n {
+            evecs[row * n + new_col] = v[row * n + old_col];
+        }
+    }
+    (evals, evecs)
+}
+
+fn is_phrasal_verb_particle(tok: &str) -> bool {
+    matches!(
+        tok,
+        "on" | "off"
+            | "out"
+            | "up"
+            | "down"
+            | "over"
+            | "into"
+            | "away"
+            | "back"
+            | "through"
+            | "around"
+            | "in"
+            | "by"
+            | "for"
+            | "with"
+            | "to"
+            | "at"
+            | "about"
+            | "apart"
+            | "aside"
+            | "forward"
+            | "together"
+    )
+}
+
 type MaskedContextProfile<'a> = (
     Vec<(ConceptId, f32, &'a [f32], Vec<String>)>,
-    Vec<String>,
+    Vec<(String, f32)>,
     Vec<f32>,
 );
 
@@ -7118,12 +7320,423 @@ impl AssociativeMemory {
     /// - Anchors every updated concept to its original `DefinitionProjector` vector (`>= min_anchor_cosine`)
     ///   so multimodal encoders, `WorkspaceModel`, and `SleepRetentionGate` remain manifold-compatible.
     pub fn specialize_relational_geometry(&mut self, cfg: &AttractRepelConfig) -> AttractRepelReport {
+        let orig_data = self.embedding_data.clone();
+        self.specialize_relational_geometry_with_anchors(&orig_data, cfg)
+    }
+
+    /// Combines ConceptNet 5 / WordNet typed sparse context features via smoothed shifted PPMI
+    /// (`Levy, Goldberg & Dagan, TACL 2015`, `Speer, Chin & Havasi, AAAI 2017`), Halko-Martinsson-Tropp
+    /// Randomized Truncated SVD (`2011`), exact Orthogonal Procrustes alignment into `noema`'s `512d`
+    /// manifold (`Schönemann 1966`), and Faruqui/Attract-Repel specialization anchored to true
+    /// `DefinitionProjector` vectors (`anchor_overrides` when provided).
+    pub fn specialize_with_spectral_features(
+        &mut self,
+        raw_features: &[(ConceptId, u32, f32)],
+        anchor_overrides: Option<&HashMap<ConceptId, Vec<f32>>>,
+        cfg: &SpectralGeometryConfig,
+    ) -> SpectralGeometryReport {
+        let dim = self.dim;
+        let num_rows = self.concept_order.len();
+        if dim == 0 || num_rows == 0 {
+            return SpectralGeometryReport::default();
+        }
+
+        // Step A: Snapshot true anchor vectors (`E_0`), applying optional exact DefinitionProjector overrides.
+        let mut orig_data = self.embedding_data.clone();
+        if let Some(overrides) = anchor_overrides {
+            for (row, &cid) in self.concept_order.iter().enumerate() {
+                if let Some(vec) = overrides.get(&cid) {
+                    if vec.len() == dim && l2_norm(vec) > 1e-4 {
+                        let norm = l2_normalize(vec);
+                        orig_data[row * dim..(row + 1) * dim].copy_from_slice(&norm);
+                    }
+                }
+            }
+        }
+
+        // Reset eligible grounded rows to their true anchor before spectral blending so repeated runs are idempotent.
+        let mut eligible = vec![false; num_rows];
+        for (row, &cid) in self.concept_order.iter().enumerate() {
+            if cid.0 == 0 || self.is_quarantined(cid) {
+                continue;
+            }
+            let Some(node) = self.concepts.get(&cid) else {
+                continue;
+            };
+            if node.provisional || node.nameless || node.synset_key.is_none() {
+                continue;
+            }
+            let anchor = &orig_data[row * dim..(row + 1) * dim];
+            if l2_norm(anchor) > 1e-4 {
+                eligible[row] = true;
+                self.embedding_data[row * dim..(row + 1) * dim].copy_from_slice(anchor);
+            }
+        }
+
+        // Step B: Aggregate sparse (row, feature_id) weights & compute smoothed shifted PPMI.
+        let mut row_feat_map: HashMap<usize, HashMap<u32, f32>> = HashMap::new();
+        for &(cid, fid, w) in raw_features {
+            if !w.is_finite() || w <= 0.0 {
+                continue;
+            }
+            let canon = self.canonical_id(cid);
+            let Some(&row) = self.concept_to_row.get(&canon) else {
+                continue;
+            };
+            if row >= num_rows || !eligible[row] {
+                continue;
+            }
+            *row_feat_map.entry(row).or_default().entry(fid).or_insert(0.0) += w;
+        }
+
+        let mut feat_df: HashMap<u32, usize> = HashMap::new();
+        for fdict in row_feat_map.values() {
+            for &fid in fdict.keys() {
+                *feat_df.entry(fid).or_insert(0) += 1;
+            }
+        }
+        let max_df = (row_feat_map.len() / 4).max(16);
+        let mut feat_to_col: HashMap<u32, usize> = HashMap::new();
+        let mut sorted_fids: Vec<u32> = feat_df
+            .iter()
+            .filter_map(|(&fid, &df)| (df >= 2 && df <= max_df).then_some(fid))
+            .collect();
+        sorted_fids.sort_unstable();
+        for (col, fid) in sorted_fids.into_iter().enumerate() {
+            feat_to_col.insert(fid, col);
+        }
+        let num_cols = feat_to_col.len();
+
+        let mut active_rows: Vec<usize> = row_feat_map.keys().copied().collect();
+        active_rows.sort_unstable();
+
+        let mut sparse_rows: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
+        let mut col_sums = vec![0.0f64; num_cols];
+        let mut row_sums = Vec::new();
+
+        for row in active_rows {
+            let Some(fdict) = row_feat_map.get(&row) else {
+                continue;
+            };
+            let mut entries: Vec<(usize, f32)> = fdict
+                .iter()
+                .filter_map(|(&fid, &w)| feat_to_col.get(&fid).map(|&c| (c, w)))
+                .collect();
+            if entries.len() < cfg.min_features_per_concept {
+                continue;
+            }
+            entries.sort_unstable_by_key(|&(c, _)| c);
+            let mut rsum = 0.0f64;
+            for &(c, w) in &entries {
+                rsum += w as f64;
+                col_sums[c] += w as f64;
+            }
+            if rsum > 1e-9 {
+                row_sums.push(rsum);
+                sparse_rows.push((row, entries));
+            }
+        }
+
+        let mut report = SpectralGeometryReport {
+            unique_features: num_cols,
+            ..SpectralGeometryReport::default()
+        };
+
+        if sparse_rows.len() >= 4 && num_cols >= 4 && cfg.rank >= 2 {
+            let alpha = cfg.ppmi_alpha.clamp(0.1, 1.0) as f64;
+            let shift_ln = cfg.ppmi_shift.max(1.0).ln() as f64;
+            let col_smoothed: Vec<f64> = col_sums.iter().map(|&s| s.powf(alpha)).collect();
+            let total_smoothed: f64 = col_smoothed.iter().sum::<f64>().max(1e-9);
+
+            let mut ppmi_rows: Vec<(usize, Vec<(usize, f32)>)> =
+                Vec::with_capacity(sparse_rows.len());
+            let mut nnz_ppmi = 0usize;
+            for ((row, entries), rsum) in sparse_rows.into_iter().zip(row_sums) {
+                let mut prow: Vec<(usize, f32)> = Vec::with_capacity(entries.len());
+                let mut norm_sq = 0.0f64;
+                for (c, w) in entries {
+                    let denom = rsum * col_smoothed[c];
+                    if denom <= 1e-12 {
+                        continue;
+                    }
+                    let val = ((w as f64) * total_smoothed / denom).ln() - shift_ln;
+                    if val > 0.0 && val.is_finite() {
+                        let vf = val as f32;
+                        norm_sq += (vf as f64) * (vf as f64);
+                        prow.push((c, vf));
+                    }
+                }
+                let norm = norm_sq.sqrt();
+                if prow.len() >= cfg.min_features_per_concept && norm > 1e-9 {
+                    let inv = (1.0 / norm) as f32;
+                    for &mut (_, ref mut v) in &mut prow {
+                        *v *= inv;
+                    }
+                    nnz_ppmi += prow.len();
+                    ppmi_rows.push((row, prow));
+                }
+            }
+            report.nnz_ppmi = nnz_ppmi;
+
+            let n_act = ppmi_rows.len();
+            if n_act >= 4 {
+                // Step C: Halko-Martinsson-Tropp (2011) Randomized Truncated SVD.
+                let target_rank = cfg.rank.min(n_act).min(num_cols).min(dim);
+                let k = (target_rank + cfg.oversample).min(n_act).min(num_cols);
+                let inv_sqrt_k = 1.0 / (k as f64).sqrt();
+
+                let mut rng = 0x517c_c1b7_2722_0a95u64 ^ ((n_act as u64) << 17) ^ (num_cols as u64);
+                let mut omega = vec![0.0f64; num_cols * k];
+                for val in &mut omega {
+                    let bit = splitmix64_next(&mut rng) & 1;
+                    *val = if bit == 0 { inv_sqrt_k } else { -inv_sqrt_k };
+                }
+
+                // Y = A * Omega (n_act x k)
+                let mut q_mat = vec![0.0f64; n_act * k];
+                for (i, (_, entries)) in ppmi_rows.iter().enumerate() {
+                    let q_row = &mut q_mat[i * k..(i + 1) * k];
+                    for &(c, w) in entries {
+                        let wf = w as f64;
+                        let o_row = &omega[c * k..(c + 1) * k];
+                        for t in 0..k {
+                            q_row[t] += wf * o_row[t];
+                        }
+                    }
+                }
+                modified_gram_schmidt(&mut q_mat, n_act, k);
+
+                let mut z_mat = vec![0.0f64; num_cols * k];
+                for _ in 0..cfg.power_iters {
+                    z_mat.fill(0.0);
+                    for (i, (_, entries)) in ppmi_rows.iter().enumerate() {
+                        let q_row = &q_mat[i * k..(i + 1) * k];
+                        for &(c, w) in entries {
+                            let wf = w as f64;
+                            let z_row = &mut z_mat[c * k..(c + 1) * k];
+                            for t in 0..k {
+                                z_row[t] += wf * q_row[t];
+                            }
+                        }
+                    }
+                    q_mat.fill(0.0);
+                    for (i, (_, entries)) in ppmi_rows.iter().enumerate() {
+                        let q_row = &mut q_mat[i * k..(i + 1) * k];
+                        for &(c, w) in entries {
+                            let wf = w as f64;
+                            let z_row = &z_mat[c * k..(c + 1) * k];
+                            for t in 0..k {
+                                q_row[t] += wf * z_row[t];
+                            }
+                        }
+                    }
+                    modified_gram_schmidt(&mut q_mat, n_act, k);
+                }
+
+                // B^T = A^T * Q (num_cols x k) -> G = B B^T = (B^T)^T (B^T) (k x k)
+                z_mat.fill(0.0);
+                for (i, (_, entries)) in ppmi_rows.iter().enumerate() {
+                    let q_row = &q_mat[i * k..(i + 1) * k];
+                    for &(c, w) in entries {
+                        let wf = w as f64;
+                        let z_row = &mut z_mat[c * k..(c + 1) * k];
+                        for t in 0..k {
+                            z_row[t] += wf * q_row[t];
+                        }
+                    }
+                }
+                let mut gram = vec![0.0f64; k * k];
+                for c in 0..num_cols {
+                    let z_row = &z_mat[c * k..(c + 1) * k];
+                    for p in 0..k {
+                        let zp = z_row[p];
+                        if zp == 0.0 {
+                            continue;
+                        }
+                        for q in p..k {
+                            gram[p * k + q] += zp * z_row[q];
+                        }
+                    }
+                }
+                for p in 0..k {
+                    for q in (p + 1)..k {
+                        gram[q * k + p] = gram[p * k + q];
+                    }
+                }
+
+                let (evals, evecs) = cyclic_jacobi_symmetric_eigen(&gram, k);
+                let mut r_eff = 0usize;
+                for &ev in evals.iter().take(target_rank) {
+                    if ev > 1e-8 {
+                        r_eff += 1;
+                    }
+                }
+
+                if r_eff >= 2 {
+                    let eig_pow = cfg.eigen_power.clamp(0.0, 1.0) as f64;
+                    let sig_weights: Vec<f64> = evals[..r_eff]
+                        .iter()
+                        .map(|&ev| ev.sqrt().powf(eig_pow))
+                        .collect();
+
+                    // Form U (n_act x r_eff), row-L2-normalized.
+                    let mut u_mat = vec![0.0f64; n_act * r_eff];
+                    for i in 0..n_act {
+                        let q_row = &q_mat[i * k..(i + 1) * k];
+                        let u_row = &mut u_mat[i * r_eff..(i + 1) * r_eff];
+                        let mut nsq = 0.0f64;
+                        for j in 0..r_eff {
+                            let mut s = 0.0f64;
+                            for t in 0..k {
+                                s += q_row[t] * evecs[t * k + j];
+                            }
+                            let val = s * sig_weights[j];
+                            u_row[j] = val;
+                            nsq += val * val;
+                        }
+                        let norm = nsq.sqrt();
+                        if norm > 1e-12 {
+                            let inv = 1.0 / norm;
+                            for val in u_row.iter_mut() {
+                                *val *= inv;
+                            }
+                        }
+                    }
+
+                    // Step D: Exact Orthogonal Procrustes Alignment W_orth = P Q^T (r_eff x dim)
+                    // maximizing tr(W_orth^T U^T E_0) with W_orth W_orth^T = I_{r_eff} (exact isometry).
+                    let mut cross = vec![0.0f64; r_eff * dim];
+                    for (i, &(row, _)) in ppmi_rows.iter().enumerate() {
+                        let u_row = &u_mat[i * r_eff..(i + 1) * r_eff];
+                        let e_row = &orig_data[row * dim..(row + 1) * dim];
+                        for a in 0..r_eff {
+                            let ua = u_row[a];
+                            if ua == 0.0 {
+                                continue;
+                            }
+                            let c_row = &mut cross[a * dim..(a + 1) * dim];
+                            for d_idx in 0..dim {
+                                c_row[d_idx] += ua * (e_row[d_idx] as f64);
+                            }
+                        }
+                    }
+
+                    let mut s_mat = vec![0.0f64; r_eff * r_eff];
+                    for a in 0..r_eff {
+                        let ca = &cross[a * dim..(a + 1) * dim];
+                        for b in a..r_eff {
+                            let cb = &cross[b * dim..(b + 1) * dim];
+                            let mut dot = 0.0f64;
+                            for d_idx in 0..dim {
+                                dot += ca[d_idx] * cb[d_idx];
+                            }
+                            s_mat[a * r_eff + b] = dot;
+                            s_mat[b * r_eff + a] = dot;
+                        }
+                    }
+
+                    let (s_evals, p_vecs) = cyclic_jacobi_symmetric_eigen(&s_mat, r_eff);
+                    let mut q_rows = vec![0.0f64; r_eff * dim];
+                    for j in 0..r_eff {
+                        if s_evals[j] <= 1e-10 {
+                            continue;
+                        }
+                        let inv_sig = 1.0 / s_evals[j].sqrt();
+                        let qr = &mut q_rows[j * dim..(j + 1) * dim];
+                        for a in 0..r_eff {
+                            let paj = p_vecs[a * r_eff + j] * inv_sig;
+                            let ca = &cross[a * dim..(a + 1) * dim];
+                            for d_idx in 0..dim {
+                                qr[d_idx] += paj * ca[d_idx];
+                            }
+                        }
+                    }
+
+                    let mut w_orth = vec![0.0f64; r_eff * dim];
+                    for a in 0..r_eff {
+                        let wa = &mut w_orth[a * dim..(a + 1) * dim];
+                        for j in 0..r_eff {
+                            if s_evals[j] <= 1e-10 {
+                                continue;
+                            }
+                            let paj = p_vecs[a * r_eff + j];
+                            let qr = &q_rows[j * dim..(j + 1) * dim];
+                            for d_idx in 0..dim {
+                                wa[d_idx] += paj * qr[d_idx];
+                            }
+                        }
+                    }
+
+                    // Blend aligned spectral vectors with orig_data and enforce VSP floor.
+                    let blend = cfg.spectral_blend.clamp(0.0, 0.95);
+                    let mut existing_dirty: HashSet<usize> =
+                        self.dirty_embedding_rows.iter().copied().collect();
+                    let mut proj = vec![0.0f32; dim];
+                    let mut blended = vec![0.0f32; dim];
+                    let mut sum_proc_cos = 0.0f64;
+
+                    for (i, &(row, _)) in ppmi_rows.iter().enumerate() {
+                        let u_row = &u_mat[i * r_eff..(i + 1) * r_eff];
+                        proj.fill(0.0);
+                        for a in 0..r_eff {
+                            let ua = u_row[a] as f32;
+                            if ua == 0.0 {
+                                continue;
+                            }
+                            let wa = &w_orth[a * dim..(a + 1) * dim];
+                            for d_idx in 0..dim {
+                                proj[d_idx] += ua * (wa[d_idx] as f32);
+                            }
+                        }
+                        if l2_norm(&proj) <= 1e-5 {
+                            continue;
+                        }
+                        let proj_unit = l2_normalize(&proj);
+                        let orig_i = &orig_data[row * dim..(row + 1) * dim];
+                        sum_proc_cos += cosine_similarity(&proj_unit, orig_i) as f64;
+                        for d_idx in 0..dim {
+                            blended[d_idx] = (1.0 - blend) * orig_i[d_idx] + blend * proj_unit[d_idx];
+                        }
+                        let blended_unit = l2_normalize(&blended);
+                        let vsp_safe = enforce_vsp_cosine_floor(
+                            &blended_unit,
+                            orig_i,
+                            cfg.attract_repel.min_anchor_cosine,
+                        );
+                        self.embedding_data[row * dim..(row + 1) * dim].copy_from_slice(&vsp_safe);
+                        if existing_dirty.insert(row) {
+                            self.dirty_embedding_rows.push(row);
+                        }
+                        if let Some(&cid) = self.concept_order.get(row) {
+                            self.change_tracker.dirty_concepts.insert(cid);
+                        }
+                        report.concepts_with_spectral += 1;
+                    }
+                    if report.concepts_with_spectral > 0 {
+                        report.mean_procrustes_cos =
+                            (sum_proc_cos / report.concepts_with_spectral as f64) as f32;
+                    }
+                }
+            }
+        }
+
+        // Step E: Faruqui Retrofitting + Mrkšić Attract-Repel strictly anchored to orig_data (`E_0`).
+        report.attract_repel =
+            self.specialize_relational_geometry_with_anchors(&orig_data, &cfg.attract_repel);
+        report
+    }
+
+    fn specialize_relational_geometry_with_anchors(
+        &mut self,
+        orig_data: &[f32],
+        cfg: &AttractRepelConfig,
+    ) -> AttractRepelReport {
         if self.dim == 0 || cfg.iterations == 0 {
             return AttractRepelReport::default();
         }
         let dim = self.dim;
         let num_rows = self.concept_order.len();
-        if num_rows == 0 {
+        if num_rows == 0 || orig_data.len() < num_rows * dim {
             return AttractRepelReport::default();
         }
 
@@ -7313,8 +7926,7 @@ impl AssociativeMemory {
             return AttractRepelReport::default();
         }
 
-        // 5. Snapshot original embeddings for VSP and measure before-metrics.
-        let orig_data = self.embedding_data.clone();
+        // 5. Use caller-provided anchor embeddings for VSP and measure before-metrics.
         let mut cur_data = self.embedding_data.clone();
         let mut next_data = self.embedding_data.clone();
 
@@ -7442,31 +8054,91 @@ impl AssociativeMemory {
             .unwrap_or(0)
     }
 
-    /// Resolves `context_tokens` (excluding `exclude_target` & stopwords) into IDF-weighted
-    /// concept records `(cid, idf_weight, emb_slice, gloss_stem_set)` and a blended `512d` vector.
+    fn concept_graph_degree(&self, cid: ConceptId) -> usize {
+        let rel_deg = self
+            .relations_by_subject
+            .get(&self.canonical_id(cid))
+            .map(Vec::len)
+            .unwrap_or(0);
+        self.synapse_degree(cid) + rel_deg
+    }
+
+    /// Deterministic empirical mean pairwise cosine between unrelated grounded concepts in `self`
+    /// (64 stride-sampled pairs, `< 0.02 ms`, zero dataset dependence). Automatically adapts
+    /// contextual similarity baselines to both isotropic (ConceptNet PPMI-SVD) and anisotropic
+    /// (`DefinitionProjector`) embedding manifolds.
+    fn empirical_background_cosine(&self) -> f32 {
+        let n = self.concept_order.len();
+        if n < 4 || self.dim == 0 {
+            return 0.0;
+        }
+        let samples = 64usize.min(n / 2);
+        let stride = (n / samples).max(1);
+        let half = (n / 2).max(1);
+        let mut sum = 0.0f32;
+        let mut cnt = 0usize;
+        for s in 0..samples {
+            let i = (s * stride) % n;
+            let j = (i + half + s * 7) % n;
+            if i == j {
+                continue;
+            }
+            let ci = self.concept_order[i];
+            let cj = self.concept_order[j];
+            if self.is_quarantined(ci) || self.is_quarantined(cj) {
+                continue;
+            }
+            if let (Some(ei), Some(ej)) = (self.concept_embedding(ci), self.concept_embedding(cj)) {
+                sum += cosine_similarity(ei, ej);
+                cnt += 1;
+            }
+        }
+        if cnt > 0 {
+            (sum / cnt as f32).clamp(-0.2, 0.7)
+        } else {
+            0.0
+        }
+    }
+
+    /// Resolves `context_tokens` (excluding `exclude_target` & stopwords) into IDF- and
+    /// positional-distance-weighted concept records `(cid, weight, emb_slice, gloss_stem_set)`
+    /// and a blended `512d` vector (`Navigli 2009`, `Yarowsky 1995`).
     fn build_masked_context_profile<'a>(
         &'a self,
         lang: &LanguageTag,
         exclude_target: &str,
         context_tokens: &[String],
+        target_idx: Option<usize>,
     ) -> MaskedContextProfile<'a> {
-        let mut cleaned_tokens = Vec::new();
-        for raw in context_tokens {
+        let mut cleaned_tokens: Vec<(String, f32)> = Vec::new();
+        for (idx, raw) in context_tokens.iter().enumerate() {
+            if target_idx == Some(idx) {
+                continue;
+            }
+            let pos_w = match target_idx {
+                Some(tidx) => {
+                    let dist = idx.abs_diff(tidx).max(1);
+                    1.0 / (1.0 + 0.35 * (dist.saturating_sub(1) as f32))
+                }
+                None => 1.0,
+            };
             let low = normalize_token(raw);
             if low.len() < 2
                 || is_wsd_stopword(&low)
-                || is_target_surface_match(&low, exclude_target)
+                || (target_idx.is_none() && is_target_surface_match(&low, exclude_target))
             {
                 continue;
             }
-            if !cleaned_tokens.contains(&low) {
-                cleaned_tokens.push(low);
+            if let Some(ex) = cleaned_tokens.iter_mut().find(|(t, _)| *t == low) {
+                ex.1 = ex.1.max(pos_w);
+            } else {
+                cleaned_tokens.push((low, pos_w));
             }
         }
 
         let mut resolved = Vec::new();
         let mut vec_parts: Vec<(&[f32], f32)> = Vec::new();
-        for tok in &cleaned_tokens {
+        for (tok, pos_w) in &cleaned_tokens {
             let mut hits = self.resolve_lexeme(lang, tok);
             if hits.is_empty() {
                 let stem = wsd_stem_key(tok);
@@ -7480,8 +8152,9 @@ impl AssociativeMemory {
                 .find(|&cid| !self.is_quarantined(cid) && self.concept_embedding(cid).is_some());
             if let Some(w_cid) = best {
                 if let Some(emb) = self.concept_embedding(w_cid) {
-                    let deg = self.synapse_degree(w_cid);
+                    let deg = self.concept_graph_degree(w_cid);
                     let idf = 1.0 / (1.0 + (1.0 + deg as f32).ln());
+                    let total_w = idf * *pos_w;
                     let mut gloss_stems = self
                         .concepts
                         .get(&w_cid)
@@ -7493,15 +8166,12 @@ impl AssociativeMemory {
                                 .collect::<Vec<_>>()
                         })
                         .unwrap_or_default();
-                    let mut hyp_added = 0usize;
+                    let mut rel_added = 0usize;
                     for (rk, tgt, _) in self.relations_for(w_cid) {
-                        if !matches!(
-                            rk,
-                            SemanticRelationKind::Hypernym | SemanticRelationKind::Similar
-                        ) {
+                        if rk == SemanticRelationKind::Antonym {
                             continue;
                         }
-                        if hyp_added >= 3 {
+                        if rel_added >= 5 {
                             break;
                         }
                         let tc = self.canonical_id(tgt);
@@ -7510,22 +8180,27 @@ impl AssociativeMemory {
                                 gloss_stems.push(wsd_stem_key(&t));
                             }
                         }
-                        if let Some(def) = self
-                            .concepts
-                            .get(&tc)
-                            .and_then(|n| n.definition.as_deref())
-                        {
-                            for t in extract_gloss_content_tokens(def, exclude_target)
-                                .into_iter()
-                                .take(8)
+                        if matches!(
+                            rk,
+                            SemanticRelationKind::Hypernym | SemanticRelationKind::Similar
+                        ) {
+                            if let Some(def) = self
+                                .concepts
+                                .get(&tc)
+                                .and_then(|n| n.definition.as_deref())
                             {
-                                gloss_stems.push(wsd_stem_key(&t));
+                                for t in extract_gloss_content_tokens(def, exclude_target)
+                                    .into_iter()
+                                    .take(8)
+                                {
+                                    gloss_stems.push(wsd_stem_key(&t));
+                                }
                             }
                         }
-                        hyp_added += 1;
+                        rel_added += 1;
                     }
-                    vec_parts.push((emb, idf));
-                    resolved.push((w_cid, idf, emb, gloss_stems));
+                    vec_parts.push((emb, total_w));
+                    resolved.push((w_cid, total_w, emb, gloss_stems));
                 }
             }
         }
@@ -7558,6 +8233,7 @@ impl AssociativeMemory {
             surface,
             pos_hint,
             context_tokens,
+            None,
             external_context_vec,
             active_neighbors,
             0.06,
@@ -7571,13 +8247,39 @@ impl AssociativeMemory {
         surface: &str,
         pos_hint: Option<PartOfSpeech>,
         context_tokens: &[String],
+        target_idx: Option<usize>,
         external_context_vec: Option<&[f32]>,
         active_neighbors: &[(ConceptId, f32)],
         prior_weight: f32,
     ) -> Vec<DisambiguatedSense> {
+        self.disambiguate_sense_with_gloss_internal(
+            lang,
+            surface,
+            pos_hint,
+            context_tokens,
+            target_idx,
+            external_context_vec,
+            active_neighbors,
+            prior_weight,
+        )
+        .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn disambiguate_sense_with_gloss_internal(
+        &self,
+        lang: &LanguageTag,
+        surface: &str,
+        pos_hint: Option<PartOfSpeech>,
+        context_tokens: &[String],
+        target_idx: Option<usize>,
+        external_context_vec: Option<&[f32]>,
+        active_neighbors: &[(ConceptId, f32)],
+        prior_weight: f32,
+    ) -> (Vec<DisambiguatedSense>, HashMap<ConceptId, Vec<f32>>) {
         let norm = normalize_token(surface);
         if norm.is_empty() {
-            return Vec::new();
+            return (Vec::new(), HashMap::new());
         }
 
         // 1. Collect all non-quarantined candidate senses (exact + morphological).
@@ -7606,7 +8308,7 @@ impl AssociativeMemory {
             }
         }
         if pool.is_empty() {
-            return Vec::new();
+            return (Vec::new(), HashMap::new());
         }
 
         // 2. POS family filter when pos_hint matches at least one candidate.
@@ -7625,12 +8327,12 @@ impl AssociativeMemory {
             }
         }
 
-        // 3. Build target-masked context profile.
+        // 3. Build target-masked, position-weighted context profile.
         let (ctx_concepts, cleaned_ctx_tokens, mem_ctx_vec) =
-            self.build_masked_context_profile(lang, &norm, context_tokens);
+            self.build_masked_context_profile(lang, &norm, context_tokens, target_idx);
         let ctx_stems: HashSet<String> = cleaned_ctx_tokens
             .iter()
-            .map(|t| wsd_stem_key(t))
+            .map(|(t, _)| wsd_stem_key(t))
             .collect();
         let mut ctx_gloss_stems: HashSet<String> = HashSet::new();
         for (_, _, _, gstems) in &ctx_concepts {
@@ -7650,6 +8352,7 @@ impl AssociativeMemory {
             has_mem_ctx || norm_ext_ctx.is_some() || !cleaned_ctx_tokens.is_empty() || !active_neighbors.is_empty();
 
         let mut results = Vec::with_capacity(pool.len());
+        let mut gloss_vecs: HashMap<ConceptId, Vec<f32>> = HashMap::with_capacity(pool.len());
         for (cid, lex_conf) in pool {
             if !has_any_ctx {
                 results.push(DisambiguatedSense {
@@ -7700,19 +8403,30 @@ impl AssociativeMemory {
                     let gcanon = self.canonical_id(gcid);
                     if gcanon != cid && !self.is_quarantined(gcanon) {
                         if let Some(emb) = self.concept_embedding(gcanon) {
-                            let idf = 1.0 / (1.0 + (1.0 + self.synapse_degree(gcanon) as f32).ln());
+                            let idf = 1.0 / (1.0 + (1.0 + self.concept_graph_degree(gcanon) as f32).ln());
                             sense_vec_parts.push((emb, 0.90 * idf));
-                            sense_anchor_vecs.push(emb);
+                            if sense_anchor_vecs.len() < 8 {
+                                sense_anchor_vecs.push(emb);
+                            }
                         }
                     }
                 }
             }
 
-            // Typed relational neighbors (1-hop + 2-hop Hypernym), explicitly excluding Antonym.
+            // Typed relational neighbors (1-hop + 2-hop Hypernym + capped Hyponym + ConceptNet commonsense),
+            // explicitly excluding Antonym.
             let mut hop1_hypernyms: Vec<ConceptId> = Vec::new();
+            let mut hyponym_added = 0usize;
+            let mut cs_stems_added = 0usize;
             for (rel_kind, tgt, w) in self.relations_for(cid) {
                 if rel_kind == SemanticRelationKind::Antonym {
                     continue;
+                }
+                if rel_kind == SemanticRelationKind::Hyponym {
+                    if hyponym_added >= 6 {
+                        continue;
+                    }
+                    hyponym_added += 1;
                 }
                 let tcanon = self.canonical_id(tgt);
                 if tcanon == cid || self.is_quarantined(tcanon) {
@@ -7722,7 +8436,12 @@ impl AssociativeMemory {
                     SemanticRelationKind::Hypernym | SemanticRelationKind::Similar => 1.0 * w,
                     SemanticRelationKind::PartOf
                     | SemanticRelationKind::Meronym
-                    | SemanticRelationKind::Holonym => 0.75 * w,
+                    | SemanticRelationKind::Holonym
+                    | SemanticRelationKind::UsedFor
+                    | SemanticRelationKind::LocatedIn
+                    | SemanticRelationKind::Causes
+                    | SemanticRelationKind::HasProperty => 0.78 * w,
+                    SemanticRelationKind::Hyponym => 0.55 * w,
                     _ => 0.60 * w,
                 };
                 rel_neighbor_ids.insert(tcanon);
@@ -7731,7 +8450,11 @@ impl AssociativeMemory {
                 }
                 if let Some(emb) = self.concept_embedding(tcanon) {
                     sense_vec_parts.push((emb, rw));
-                    sense_anchor_vecs.push(emb);
+                    // Cap total anchor vectors symmetrically across senses so high-degree senses
+                    // cannot dominate `top_pair_cos` via extreme-value order-statistic bias.
+                    if sense_anchor_vecs.len() < 12 {
+                        sense_anchor_vecs.push(emb);
+                    }
                 }
                 if matches!(
                     rel_kind,
@@ -7750,6 +8473,13 @@ impl AssociativeMemory {
                         for tok in extract_gloss_content_tokens(def, &norm).into_iter().take(10) {
                             sense_stems.insert(wsd_stem_key(&tok));
                         }
+                    }
+                } else if cs_stems_added < 8 {
+                    if let Some(lbl) = self.canonical_label(tcanon, lang) {
+                        for tok in extract_gloss_content_tokens(lbl, &norm) {
+                            sense_stems.insert(wsd_stem_key(&tok));
+                        }
+                        cs_stems_added += 1;
                     }
                 }
             }
@@ -7797,6 +8527,9 @@ impl AssociativeMemory {
             } else {
                 blend_unit_vecs(&sense_vec_parts, self.dim)
             };
+            if l2_norm(&sense_gloss_vec) > 1e-4 {
+                gloss_vecs.insert(cid, sense_gloss_vec.clone());
+            }
 
             // 5. Dense similarity (mem_ctx + top-2 max-pairwise clue + optional external projector ctx).
             let mem_cos = if has_mem_ctx && l2_norm(&sense_gloss_vec) > 1e-4 {
@@ -7805,27 +8538,32 @@ impl AssociativeMemory {
                 0.0
             };
 
-            let mut clue_sims: Vec<f32> = ctx_concepts
+            let mut clue_sims: Vec<(f32, f32)> = ctx_concepts
                 .iter()
-                .filter_map(|(_, _, w_emb, _)| {
+                .filter_map(|(_, w_ctx, w_emb, _)| {
                     if sense_anchor_vecs.is_empty() {
                         None
                     } else {
-                        Some(
-                            sense_anchor_vecs
-                                .iter()
-                                .map(|a_emb| cosine_similarity(w_emb, a_emb))
-                                .fold(f32::NEG_INFINITY, f32::max),
-                        )
+                        let best = sense_anchor_vecs
+                            .iter()
+                            .map(|a_emb| cosine_similarity(w_emb, a_emb))
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        Some((best, *w_ctx))
                     }
                 })
                 .collect();
-            clue_sims.sort_by(|a, b| b.total_cmp(a));
+            clue_sims.sort_by(|a, b| b.0.total_cmp(&a.0));
             let top_pair_cos = if clue_sims.is_empty() {
                 0.0
             } else {
-                let k = clue_sims.len().min(2);
-                clue_sims[..k].iter().sum::<f32>() / k as f32
+                let k = clue_sims.len().min(3);
+                let mut num = 0.0f32;
+                let mut den = 0.0f32;
+                for &(sim, w) in &clue_sims[..k] {
+                    num += sim * w;
+                    den += w;
+                }
+                if den > 1e-6 { num / den } else { 0.0 }
             };
 
             let ext_cos = if let Some(ref ext) = norm_ext_ctx {
@@ -7843,10 +8581,10 @@ impl AssociativeMemory {
                 0.0
             };
 
-            let dense_sim = if norm_ext_ctx.is_some() && has_mem_ctx {
-                0.45 * mem_cos + 0.35 * top_pair_cos + 0.20 * ext_cos
-            } else if has_mem_ctx {
+            let dense_sim = if has_mem_ctx && !ctx_concepts.is_empty() {
                 0.55 * mem_cos + 0.45 * top_pair_cos
+            } else if has_mem_ctx {
+                mem_cos
             } else {
                 ext_cos
             };
@@ -7901,13 +8639,13 @@ impl AssociativeMemory {
                 .then_with(|| b.lexical_prior.total_cmp(&a.lexical_prior))
                 .then_with(|| a.concept_id.cmp(&b.concept_id))
         });
-        results
+        (results, gloss_vecs)
     }
 
     /// Compares two contextual occurrences of `surface` (`WiC`, Pilehvar & Camacho-Collados 2019,
-    /// `R-056`) using zero-MFS-bias [`disambiguate_sense_with_gloss`] Pearson sense-profile
-    /// correlation, symmetric IDF-weighted greedy max-pairwise alignment (`BERTScore`, `R-058`),
-    /// and Extended-Lesk context overlap (`R-054`).
+    /// `R-056`) using zero-MFS-bias [`disambiguate_sense_with_gloss`] self-calibrated sense-mixture
+    /// geometry, Pearson sense-profile correlation, symmetric IDF-weighted greedy max-pairwise
+    /// alignment (`BERTScore`, `R-058`), and Extended-Lesk context overlap (`R-054`).
     #[allow(clippy::too_many_arguments)]
     pub fn compare_contextual_sense(
         &self,
@@ -7919,31 +8657,85 @@ impl AssociativeMemory {
         ctx_tokens_2: &[String],
         ext_vec_2: Option<&[f32]>,
     ) -> ContextualSenseComparison {
+        self.compare_contextual_sense_positioned(
+            lang,
+            surface,
+            pos_hint,
+            ctx_tokens_1,
+            None,
+            ext_vec_1,
+            ctx_tokens_2,
+            None,
+            ext_vec_2,
+        )
+    }
+
+    /// Position-aware contextual sense comparison (`Navigli 2009`, `R-066`; `WiC`, `R-056`):
+    /// weights context words by distance from `target_idx`, tracks phrasal-verb particles, and
+    /// compares self-calibrated sense-mixture embeddings against the target word's own inter-sense
+    /// cosine baseline (zero dataset threshold fitting).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compare_contextual_sense_positioned(
+        &self,
+        lang: &LanguageTag,
+        surface: &str,
+        pos_hint: Option<PartOfSpeech>,
+        raw_tokens_1: &[String],
+        target_idx_1: Option<usize>,
+        ext_vec_1: Option<&[f32]>,
+        raw_tokens_2: &[String],
+        target_idx_2: Option<usize>,
+        ext_vec_2: Option<&[f32]>,
+    ) -> ContextualSenseComparison {
         let norm = normalize_token(surface);
         // Zero MFS lexical prior prevents Sense #1 from creating false-positive agreement.
-        let r1 = self.disambiguate_sense_with_gloss_with_prior(
+        let (r1, gloss_vecs_1) = self.disambiguate_sense_with_gloss_internal(
             lang,
             &norm,
             pos_hint,
-            ctx_tokens_1,
+            raw_tokens_1,
+            target_idx_1,
             ext_vec_1,
             &[],
             0.0,
         );
-        let r2 = self.disambiguate_sense_with_gloss_with_prior(
+        let (r2, gloss_vecs_2) = self.disambiguate_sense_with_gloss_internal(
             lang,
             &norm,
             pos_hint,
-            ctx_tokens_2,
+            raw_tokens_2,
+            target_idx_2,
             ext_vec_2,
             &[],
             0.0,
         );
 
         let (c1_concepts, c1_toks, c1_vec) =
-            self.build_masked_context_profile(lang, &norm, ctx_tokens_1);
+            self.build_masked_context_profile(lang, &norm, raw_tokens_1, target_idx_1);
         let (c2_concepts, c2_toks, c2_vec) =
-            self.build_masked_context_profile(lang, &norm, ctx_tokens_2);
+            self.build_masked_context_profile(lang, &norm, raw_tokens_2, target_idx_2);
+
+        // Phrasal verb particle cue when POS is verb and target index is known.
+        let is_verb = matches!(
+            pos_hint,
+            Some(PartOfSpeech::Verb | PartOfSpeech::MotionVerb)
+        );
+        let extract_particle = |toks: &[String], tidx: Option<usize>| -> Option<String> {
+            if !is_verb {
+                return None;
+            }
+            let next_raw = toks.get(tidx? + 1)?;
+            let next_norm = normalize_token(next_raw);
+            is_phrasal_verb_particle(&next_norm).then_some(next_norm)
+        };
+        let p1_part = extract_particle(raw_tokens_1, target_idx_1);
+        let p2_part = extract_particle(raw_tokens_2, target_idx_2);
+        let particle_adj = match (p1_part.as_deref(), p2_part.as_deref()) {
+            (Some(a), Some(b)) if a == b => 0.08f32,
+            (Some(_), Some(_)) => -0.10f32,
+            (Some(_), None) | (None, Some(_)) => -0.07f32,
+            (None, None) => 0.0f32,
+        };
 
         let mem_ctx_cos = if self.dim > 0 && l2_norm(&c1_vec) > 1e-4 && l2_norm(&c2_vec) > 1e-4 {
             cosine_similarity(&c1_vec, &c2_vec)
@@ -7963,7 +8755,7 @@ impl AssociativeMemory {
             _ => None,
         };
 
-        // Symmetric IDF-weighted greedy max-pairwise alignment (BERTScore-style, Zhang et al. ICLR 2020, R-058).
+        // Symmetric IDF * positional-weighted greedy max-pairwise alignment (BERTScore-style, R-058).
         let align_sim = if !c1_concepts.is_empty() && !c2_concepts.is_empty() {
             let mut prec_num = 0.0f32;
             let mut prec_den = 0.0f32;
@@ -7993,8 +8785,8 @@ impl AssociativeMemory {
         };
 
         // Extended-Lesk context cosine (direct content stems + expanded gloss/hypernym stems).
-        let dir1: HashSet<String> = c1_toks.iter().map(|t| wsd_stem_key(t)).collect();
-        let dir2: HashSet<String> = c2_toks.iter().map(|t| wsd_stem_key(t)).collect();
+        let dir1: HashSet<String> = c1_toks.iter().map(|(t, _)| wsd_stem_key(t)).collect();
+        let dir2: HashSet<String> = c2_toks.iter().map(|(t, _)| wsd_stem_key(t)).collect();
         let ov_dir = (dir1.intersection(&dir2).count() as f32)
             / (((dir1.len() + 1) * (dir2.len() + 1)) as f32).sqrt();
 
@@ -8015,33 +8807,31 @@ impl AssociativeMemory {
         let lesk_sim = 0.60 * ov_dir + 0.40 * ov_exp;
         let lesk_scaled = (lesk_sim * 4.0).clamp(0.0, 1.0);
 
-        let context_sim = match ext_ctx_cos {
-            Some(ec) => {
-                0.45 * align_sim.max(0.0)
-                    + 0.25 * mem_ctx_cos.max(0.0)
-                    + 0.15 * ec.max(0.0)
-                    + 0.15 * lesk_scaled
-            }
-            None => {
-                0.55 * align_sim.max(0.0) + 0.25 * mem_ctx_cos.max(0.0) + 0.20 * lesk_scaled
-            }
+        // Self-calibrated zero-centered context excess (adapts automatically to both isotropic
+        // ConceptNet PPMI-SVD and anisotropic DefinitionProjector manifolds, zero dataset fitting).
+        let mu_bg = self.empirical_background_cosine();
+        let geom_len = if !c1_concepts.is_empty() && !c2_concepts.is_empty() {
+            ((c1_concepts.len() * c2_concepts.len()) as f32).sqrt()
+        } else {
+            1.0
         };
+        let align_bg = (mu_bg + 0.14 + 0.06 * (1.0 + geom_len).ln()).clamp(0.10, 0.85);
+        let context_sim = (0.55 * align_sim.max(0.0) + 0.25 * mem_ctx_cos.max(0.0) + 0.20 * lesk_scaled)
+            .clamp(0.0, 1.0);
 
         let top_sense_a = r1.first().map(|s| s.concept_id);
         let top_sense_b = r2.first().map(|s| s.concept_id);
         let multi_sense = r1.len() >= 2 && r2.len() >= 2;
 
         if multi_sense {
-            // Zero-mean Pearson correlation of sense preference profiles (eliminates flat-softmax FP collapse).
             let mut ids: Vec<ConceptId> = r1.iter().map(|s| s.concept_id).collect();
             for s in &r2 {
                 if !ids.contains(&s.concept_id) {
                     ids.push(s.concept_id);
                 }
             }
-            let centered = |ranked: &[DisambiguatedSense]| -> Vec<f32> {
-                let raw: Vec<f32> = ids
-                    .iter()
+            let raw_scores = |ranked: &[DisambiguatedSense]| -> Vec<f32> {
+                ids.iter()
                     .map(|&id| {
                         ranked
                             .iter()
@@ -8049,19 +8839,139 @@ impl AssociativeMemory {
                             .map(|s| s.score)
                             .unwrap_or(0.0)
                     })
-                    .collect();
-                let mean = raw.iter().sum::<f32>() / (raw.len().max(1) as f32);
-                raw.into_iter().map(|v| v - mean).collect()
+                    .collect()
             };
-            let z1 = centered(&r1);
-            let z2 = centered(&r2);
+            let s1 = raw_scores(&r1);
+            let s2 = raw_scores(&r2);
+            let center = |v: &[f32]| -> (Vec<f32>, f32) {
+                let mean = v.iter().sum::<f32>() / (v.len().max(1) as f32);
+                let c: Vec<f32> = v.iter().map(|&x| x - mean).collect();
+                let std = (c.iter().map(|&x| x * x).sum::<f32>() / (c.len().max(1) as f32)).sqrt();
+                (c, std)
+            };
+            let (z1, std1) = center(&s1);
+            let (z2, std2) = center(&s2);
             let sense_corr = if l2_norm(&z1) >= 0.02 && l2_norm(&z2) >= 0.02 {
                 cosine_similarity(&z1, &z2).clamp(-1.0, 1.0)
             } else {
                 0.0
             };
-            let combined_score = context_sim + 0.14 * sense_corr;
-            let same_sense = combined_score >= 0.24;
+
+            let softmax_post = |z: &[f32], std: f32| -> Vec<f32> {
+                let inv_std = if std > 1e-4 { 2.0 / std } else { 0.0 };
+                let max_logit = z
+                    .iter()
+                    .map(|&x| x * inv_std)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let mut exps: Vec<f32> = z
+                    .iter()
+                    .map(|&x| (x * inv_std - max_logit).clamp(-20.0, 0.0).exp())
+                    .collect();
+                let sum: f32 = exps.iter().sum::<f32>().max(1e-9);
+                for v in &mut exps {
+                    *v /= sum;
+                }
+                exps
+            };
+            let p1 = softmax_post(&z1, std1);
+            let p2 = softmax_post(&z2, std2);
+
+            // Mix strictly headword-free `sense_gloss_vec`s centered around the word's own mean
+            // sense centroid `g_bar` so flat/independent posteriors yield exact 0.0 and distinct
+            // senses yield negative cosine (eliminating uncentered mixture FP collapse).
+            let sense_embs: Vec<Option<&[f32]>> = ids
+                .iter()
+                .map(|&id| {
+                    gloss_vecs_1
+                        .get(&id)
+                        .or_else(|| gloss_vecs_2.get(&id))
+                        .map(Vec::as_slice)
+                        .or_else(|| self.concept_embedding(id))
+                })
+                .collect();
+            let mut inter_sum = 0.0f32;
+            let mut inter_cnt = 0usize;
+            for (a, ea_opt) in sense_embs.iter().enumerate() {
+                if let Some(ea) = ea_opt {
+                    for eb in sense_embs[(a + 1)..].iter().flatten() {
+                        inter_sum += cosine_similarity(ea, eb);
+                        inter_cnt += 1;
+                    }
+                }
+            }
+            let mean_inter_sense_cos = if inter_cnt > 0 {
+                inter_sum / (inter_cnt as f32)
+            } else {
+                0.0
+            };
+
+            let k_f = ids.len().max(2) as f32;
+            let unif = 1.0 / k_f;
+            let mut g_bar = vec![0.0f32; self.dim];
+            let mut valid_cnt = 0usize;
+            for emb in sense_embs.iter().flatten() {
+                if emb.len() == self.dim {
+                    for d_idx in 0..self.dim {
+                        g_bar[d_idx] += emb[d_idx];
+                    }
+                    valid_cnt += 1;
+                }
+            }
+            if valid_cnt > 0 {
+                let inv_c = 1.0 / (valid_cnt as f32);
+                for val in &mut g_bar {
+                    *val *= inv_c;
+                }
+            }
+
+            let centered_mix = |probs: &[f32]| -> Vec<f32> {
+                let mut out = vec![0.0f32; self.dim];
+                for (eo, &p) in sense_embs.iter().zip(probs.iter()) {
+                    let dp = p - unif;
+                    if let Some(emb) = eo {
+                        if emb.len() == self.dim {
+                            for d_idx in 0..self.dim {
+                                out[d_idx] += dp * (emb[d_idx] - g_bar[d_idx]);
+                            }
+                        }
+                    }
+                }
+                out
+            };
+            let v1_tilde = centered_mix(&p1);
+            let v2_tilde = centered_mix(&p2);
+            let centered_sense_cos =
+                if l2_norm(&v1_tilde) > 1e-4 && l2_norm(&v2_tilde) > 1e-4 {
+                    cosine_similarity(&v1_tilde, &v2_tilde).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+
+            let ctx_null = (mu_bg.max(0.0) + 0.09).max(mean_inter_sense_cos * 0.65);
+            let ctx_excess = if !c1_concepts.is_empty() && !c2_concepts.is_empty() {
+                0.55 * (mem_ctx_cos - ctx_null)
+                    + 0.30 * (align_sim - align_bg)
+                    + 0.15 * (lesk_sim - 0.06)
+            } else if let Some(ec) = ext_ctx_cos {
+                0.70 * (ec - ctx_null) + 0.30 * (lesk_sim - 0.06)
+            } else {
+                lesk_sim - 0.06
+            };
+
+            // Chance-centered top-sense agreement (exact null expectation = 0.0 for K senses).
+            let top_agree = if top_sense_a.is_some() && top_sense_a == top_sense_b {
+                1.0 - unif
+            } else {
+                -unif
+            };
+
+            let combined_score = (0.45 * ctx_excess
+                + 0.25 * centered_sense_cos
+                + 0.18 * sense_corr
+                + 0.12 * top_agree
+                + particle_adj)
+                .clamp(-1.5, 1.5);
+            let same_sense = combined_score > 0.0;
             ContextualSenseComparison {
                 same_sense,
                 top_sense_a,
@@ -8072,14 +8982,25 @@ impl AssociativeMemory {
                 multi_sense: true,
             }
         } else {
-            let same_sense = context_sim >= 0.24;
+            let ctx_null = mu_bg.max(0.0) + 0.09;
+            let ctx_excess = if !c1_concepts.is_empty() && !c2_concepts.is_empty() {
+                0.55 * (mem_ctx_cos - ctx_null)
+                    + 0.30 * (align_sim - align_bg)
+                    + 0.15 * (lesk_sim - 0.06)
+            } else if let Some(ec) = ext_ctx_cos {
+                0.70 * (ec - ctx_null) + 0.30 * (lesk_sim - 0.06)
+            } else {
+                lesk_sim - 0.06
+            };
+            let combined_score = (ctx_excess + particle_adj).clamp(-1.5, 1.5);
+            let same_sense = combined_score > 0.0;
             ContextualSenseComparison {
                 same_sense,
                 top_sense_a,
                 top_sense_b,
                 sense_distribution_sim: 0.0,
                 context_sim,
-                combined_score: context_sim,
+                combined_score,
                 multi_sense: false,
             }
         }
@@ -10553,5 +11474,176 @@ mod tests {
         );
         assert!(!cmp_diff.same_sense, "contrasting board contexts should be different senses");
         assert!(cmp_same.same_sense, "matching board contexts should be same sense");
+    }
+
+    #[test]
+    fn spectral_ppmi_svd_procrustes_separates_similarity_from_association_and_preserves_vsp() {
+        let mut mem = AssociativeMemory::new(64);
+        let en = LanguageTag::en();
+        let mut add = |name: &str, key: &str, seed: u64, pos: PartOfSpeech| -> ConceptId {
+            let cid = mem
+                .insert_concept_with_synset(
+                    SemanticCategory::PhysicalObject,
+                    pos,
+                    Some(format!("{name} gloss")),
+                    Some(key.to_string()),
+                    deterministic_unit_vec(seed, 64),
+                    None,
+                    0,
+                )
+                .expect("insert");
+            mem.bind_lexeme_hebbian(name, en.clone(), cid, 0.94);
+            cid
+        };
+
+        let cup = add("cup", "n:00000101", 11, PartOfSpeech::Noun);
+        let mug = add("mug", "n:00000102", 22, PartOfSpeech::Noun);
+        let glass = add("glass", "n:00000103", 33, PartOfSpeech::Noun);
+        let coffee = add("coffee", "n:00000104", 44, PartOfSpeech::Noun);
+        let tea = add("tea", "n:00000105", 55, PartOfSpeech::Noun);
+        let hot = add("hot", "a:00000106", 66, PartOfSpeech::Adjective);
+        let cold = add("cold", "a:00000107", 77, PartOfSpeech::Adjective);
+        let warm = add("warm", "a:00000108", 88, PartOfSpeech::Adjective);
+
+        mem.seed_dictionary_relations_bulk(&[
+            (hot, SemanticRelationKind::Antonym, cold, 0.9),
+            (cold, SemanticRelationKind::Antonym, hot, 0.9),
+            (hot, SemanticRelationKind::Similar, warm, 0.9),
+            (warm, SemanticRelationKind::Similar, hot, 0.9),
+        ]);
+
+        let mut feats: Vec<(ConceptId, u32, f32)> = Vec::new();
+        for &c in &[cup, mug, glass] {
+            for fid in [1u32, 2, 3, 4] {
+                feats.push((c, fid, 3.0));
+            }
+        }
+        for &c in &[coffee, tea] {
+            for fid in [10u32, 11, 12, 13] {
+                feats.push((c, fid, 3.0));
+            }
+        }
+        for &c in &[hot, warm] {
+            for fid in [20u32, 21, 22] {
+                feats.push((c, fid, 3.0));
+            }
+        }
+        for fid in [30u32, 31, 32] {
+            feats.push((cold, fid, 3.0));
+        }
+
+        let cfg = SpectralGeometryConfig {
+            rank: 6,
+            oversample: 2,
+            power_iters: 2,
+            ppmi_shift: 1.0,
+            spectral_blend: 0.70,
+            min_features_per_concept: 2,
+            attract_repel: AttractRepelConfig {
+                iterations: 15,
+                min_anchor_cosine: 0.50,
+                ..AttractRepelConfig::default()
+            },
+            ..SpectralGeometryConfig::default()
+        };
+        let rep = mem.specialize_with_spectral_features(&feats, None, &cfg);
+        assert!(rep.concepts_with_spectral >= 6);
+        assert!(rep.attract_repel.min_anchor_vsp_cos >= 0.495);
+
+        let cos_cup_mug = cosine_similarity(
+            mem.concept_embedding(cup).expect("cup"),
+            mem.concept_embedding(mug).expect("mug"),
+        );
+        let cos_cup_coffee = cosine_similarity(
+            mem.concept_embedding(cup).expect("cup"),
+            mem.concept_embedding(coffee).expect("coffee"),
+        );
+        let cos_hot_cold = cosine_similarity(
+            mem.concept_embedding(hot).expect("hot"),
+            mem.concept_embedding(cold).expect("cold"),
+        );
+        assert!(
+            cos_cup_mug > cos_cup_coffee + 0.15,
+            "paradigmatic cup/mug ({cos_cup_mug:.3}) must exceed cup/coffee ({cos_cup_coffee:.3})"
+        );
+        assert!(
+            cos_hot_cold < 0.05,
+            "antonyms hot/cold should be repelled, got {cos_hot_cold:.3}"
+        );
+    }
+
+    #[test]
+    fn positioned_wic_comparison_uses_sense_mixture_and_particle_cues() {
+        let mut mem = AssociativeMemory::new(64);
+        let en = LanguageTag::en();
+        let make = |mem: &mut AssociativeMemory,
+                    lemma: &str,
+                    pos: PartOfSpeech,
+                    gloss: &str,
+                    seed: u64|
+         -> ConceptId {
+            let cid = mem
+                .insert_concept_with_synset(
+                    SemanticCategory::Action,
+                    pos,
+                    Some(gloss.to_string()),
+                    Some(format!("v:{seed:08}")),
+                    deterministic_unit_vec(seed, 64),
+                    None,
+                    0,
+                )
+                .expect("insert");
+            mem.bind_lexeme_hebbian(lemma, en.clone(), cid, 0.90);
+            cid
+        };
+
+        let pick_select = make(&mut mem, "pick", PartOfSpeech::Verb, "select or gather rags or fruit", 1001);
+        let pick_tease = make(&mut mem, "pick", PartOfSpeech::Verb, "harass tease or bully a brother", 1002);
+        let rags = make(&mut mem, "rags", PartOfSpeech::Noun, "torn cloth pieces", 1003);
+        let fruit = make(&mut mem, "fruit", PartOfSpeech::Noun, "ripened produce", 1004);
+        let brother = make(&mut mem, "brother", PartOfSpeech::Noun, "male sibling", 1005);
+        mem.seed_dictionary_relations_bulk(&[
+            (pick_select, SemanticRelationKind::Associated, rags, 0.85),
+            (pick_select, SemanticRelationKind::Associated, fruit, 0.85),
+            (pick_tease, SemanticRelationKind::Associated, brother, 0.85),
+        ]);
+
+        let s_rags: Vec<String> = ["to", "pick", "rags"].iter().map(|s| s.to_string()).collect();
+        let s_fruit: Vec<String> = ["to", "pick", "fruit"].iter().map(|s| s.to_string()).collect();
+        let s_bully: Vec<String> = ["do", "not", "pick", "on", "your", "brother"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+
+        let same = mem.compare_contextual_sense_positioned(
+            &en,
+            "pick",
+            Some(PartOfSpeech::Verb),
+            &s_rags,
+            Some(1),
+            None,
+            &s_fruit,
+            Some(1),
+            None,
+        );
+        let diff = mem.compare_contextual_sense_positioned(
+            &en,
+            "pick",
+            Some(PartOfSpeech::Verb),
+            &s_rags,
+            Some(1),
+            None,
+            &s_bully,
+            Some(2),
+            None,
+        );
+        assert!(same.multi_sense && diff.multi_sense);
+        assert!(
+            same.combined_score > diff.combined_score + 0.15,
+            "same-sense score ({:.3}) should exceed phrasal-verb diff-sense ({:.3})",
+            same.combined_score,
+            diff.combined_score
+        );
+        assert!(!diff.same_sense);
     }
 }

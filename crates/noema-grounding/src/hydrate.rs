@@ -12,8 +12,8 @@ use noema_core::{
     SemanticRelationKind, blend_unit_vecs,
 };
 use noema_ingest::{
-    Cifar100Dataset, Cifar100Split, OpenWordNetPt, WordNetCorpus, WordNetSynset,
-    align_cifar100_to_wordnet, ensure_datasets,
+    Cifar100Dataset, Cifar100Split, OpenWordNetPt, SynsetKey, WordNetCorpus, WordNetSynset,
+    align_cifar100_to_wordnet, ensure_datasets, extended_pointer_to_relation, pointer_to_relation,
 };
 use noema_memory::AssociativeMemory;
 use serde::{Deserialize, Serialize};
@@ -815,6 +815,7 @@ pub fn hydrate_wordnet_lexical_relations(
         let Some(&cu) = key_to_cid.get(&key.to_string()) else {
             continue;
         };
+        let mut hyponyms_for_cu = 0usize;
         for ptr in &syn.pointers {
             let sym = ptr.symbol.as_str();
             if let Some(&cv) = key_to_cid.get(&ptr.target.to_string()) {
@@ -826,6 +827,12 @@ pub fn hydrate_wordnet_lexical_relations(
                         if seen.insert((cu, SemanticRelationKind::Hypernym, cv)) {
                             dict_edges.push((cu, SemanticRelationKind::Hypernym, cv, 0.85));
                             report.hypernym_edges_added += 1;
+                        }
+                    }
+                    "~" | "~i" => {
+                        if hyponyms_for_cu < 8 && seen.insert((cu, SemanticRelationKind::Hyponym, cv)) {
+                            dict_edges.push((cu, SemanticRelationKind::Hyponym, cv, 0.78));
+                            hyponyms_for_cu += 1;
                         }
                     }
                     "&" | "$" => {
@@ -848,7 +855,13 @@ pub fn hydrate_wordnet_lexical_relations(
                             report.antonym_edges_added += 1;
                         }
                     }
-                    _ => {}
+                    other => {
+                        if let Some(ext_rel) = extended_pointer_to_relation(other) {
+                            if seen.insert((cu, ext_rel, cv)) {
+                                dict_edges.push((cu, ext_rel, cv, 0.78));
+                            }
+                        }
+                    }
                 }
             } else if let Some(mid) = wn.synsets.get(&ptr.target) {
                 // Bridge across un-hydrated intermediate WordNet synsets (+0 new concepts).
@@ -1057,4 +1070,331 @@ pub fn hydrate_openwordnet_pt(
         }
     }
     report
+}
+
+/// Summary returned by [`expand_wordnet_multisense_coverage`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MultiSenseExpansionReport {
+    pub synsets_added: usize,
+    pub lemmas_bound: usize,
+    pub relations_added: usize,
+    pub pt_lemmas_bound: usize,
+}
+
+/// Computes exact `DefinitionProjector` anchor embeddings (`E_0`) for all grounded WordNet
+/// synsets currently present in `mem`, so repeated spectral / Attract-Repel runs remain
+/// strictly anchored to the true `512d` multimodal manifold (idempotent VSP).
+pub fn compute_wordnet_anchor_embeddings(
+    mem: &AssociativeMemory,
+    model: &ConceptualGroundingModel,
+    wn: &WordNetCorpus,
+    device: &Device,
+) -> Result<HashMap<ConceptId, Vec<f32>>, GroundingError> {
+    let dim = model.dim();
+    let mut key_str_to_syn: HashMap<String, &WordNetSynset> = HashMap::with_capacity(wn.synsets.len());
+    for syn in wn.synsets.values() {
+        key_str_to_syn.insert(syn.key.to_string(), syn);
+    }
+
+    let mut cids: Vec<ConceptId> = Vec::new();
+    let mut syns: Vec<&WordNetSynset> = Vec::new();
+    for &cid in mem.concept_order() {
+        let Some(node) = mem.concept(cid) else {
+            continue;
+        };
+        if node.provisional || node.nameless || mem.is_quarantined(cid) {
+            continue;
+        }
+        if let Some(ref key_s) = node.synset_key {
+            if let Some(&syn) = key_str_to_syn.get(key_s) {
+                cids.push(cid);
+                syns.push(syn);
+            }
+        }
+    }
+    if syns.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let flat = encode_concepts_matrix(model, &syns, false, device)?;
+    let mut anchors = HashMap::with_capacity(cids.len());
+    for (idx, cid) in cids.into_iter().enumerate() {
+        let start = idx * dim;
+        if start + dim <= flat.len() {
+            anchors.insert(cid, flat[start..start + dim].to_vec());
+        }
+    }
+    Ok(anchors)
+}
+
+/// Expands an existing [`AssociativeMemory`] with missing WordNet 3.0 primary and polysemous
+/// secondary senses using a strictly benchmark-blind linguistic priority:
+/// - Pass 1: Missing primary senses (`sense_rank == 0`) of single-word English `v/a/n/r` lemmas
+///   (closing verb/adjective coverage gaps from the CIFAR-100 noun-seeded BFS).
+/// - Pass 2: Missing secondary polysemous senses (`sense_rank 1..=7` for `n/v`, `1..=4` for `a/r`),
+///   ordered by `(sense_rank, desc lemma_polysemy_count)`.
+///
+/// Stores strictly clean definitions (`syn.gloss`, NEVER `raw_gloss` example sentences) so `WiC`
+/// remains 100% leak-free, preserves existing primary senses, encodes new synsets with the
+/// existing `DefinitionProjector`, and optionally binds `OpenWordNetPt` Portuguese lemmas.
+pub fn expand_wordnet_multisense_coverage(
+    mem: &mut AssociativeMemory,
+    model: &ConceptualGroundingModel,
+    wn: &WordNetCorpus,
+    own_pt: Option<&OpenWordNetPt>,
+    max_new_synsets: usize,
+    device: &Device,
+) -> Result<MultiSenseExpansionReport, GroundingError> {
+    if max_new_synsets == 0 {
+        return Ok(MultiSenseExpansionReport::default());
+    }
+
+    let mut existing_keys: HashSet<String> = HashSet::new();
+    for &cid in mem.concept_order() {
+        if let Some(node) = mem.concept(cid) {
+            if let Some(ref k) = node.synset_key {
+                existing_keys.insert(k.clone());
+            }
+        }
+    }
+
+    // Rank missing WordNet synsets strictly by general single-word POS/polysemy statistics.
+    // Tuple: (pass_tier, sense_rank, pos_prio, neg_polysemy_cnt, SynsetKey)
+    let mut best_prio: HashMap<SynsetKey, (u8, u16, u8, usize)> = HashMap::new();
+    for (lemma, keys) in &wn.lemma_index {
+        if lemma.len() < 2
+            || lemma.contains('_')
+            || lemma.contains('-')
+            || !lemma.chars().all(|c| c.is_ascii_alphabetic())
+        {
+            continue;
+        }
+        let poly_cnt = keys.len();
+        for &k in keys {
+            if existing_keys.contains(&k.to_string()) {
+                continue;
+            }
+            let rank = wn.sense_rank(lemma, k).unwrap_or(99);
+            let max_rank = match k.pos_code {
+                'n' | 'v' => 7u16,
+                'a' | 'r' => 4u16,
+                _ => 2u16,
+            };
+            if rank > max_rank {
+                continue;
+            }
+            let pass_tier = if rank == 0 && (k.pos_code != 'n' || poly_cnt >= 2) {
+                0u8
+            } else if rank >= 1 && poly_cnt >= 2 {
+                1u8
+            } else {
+                2u8
+            };
+            let pos_prio = match k.pos_code {
+                'v' => 0u8,
+                'n' => 1u8,
+                'a' => 2u8,
+                'r' => 3u8,
+                _ => 4u8,
+            };
+            let cand = (pass_tier, rank, pos_prio, usize::MAX - poly_cnt);
+            best_prio
+                .entry(k)
+                .and_modify(|prev| {
+                    if cand < *prev {
+                        *prev = cand;
+                    }
+                })
+                .or_insert(cand);
+        }
+    }
+
+    let mut ranked: Vec<((u8, u16, u8, usize), SynsetKey)> =
+        best_prio.into_iter().map(|(k, p)| (p, k)).collect();
+    ranked.sort_unstable();
+    ranked.truncate(max_new_synsets);
+
+    let selected_syns: Vec<&WordNetSynset> = ranked
+        .iter()
+        .filter_map(|(_, k)| wn.synsets.get(k))
+        .collect();
+    if selected_syns.is_empty() {
+        return Ok(MultiSenseExpansionReport::default());
+    }
+
+    let dim = model.dim();
+    let encoded = encode_concepts_matrix(model, &selected_syns, false, device)?;
+    let en = LanguageTag::en();
+    let mut report = MultiSenseExpansionReport::default();
+    let mut key_to_cid: HashMap<String, ConceptId> = HashMap::new();
+    for &cid in mem.concept_order() {
+        if let Some(node) = mem.concept(cid) {
+            if !node.provisional && !node.nameless && !mem.is_quarantined(cid) {
+                if let Some(ref k) = node.synset_key {
+                    key_to_cid.entry(k.clone()).or_insert(cid);
+                }
+            }
+        }
+    }
+
+    for (idx, syn) in selected_syns.iter().enumerate() {
+        let start = idx * dim;
+        if start + dim > encoded.len() {
+            break;
+        }
+        let emb = encoded[start..start + dim].to_vec();
+        let key_str = syn.key.to_string();
+        // Store strictly `syn.gloss` (clean definition, NO `; "example"` quotes -> zero WiC leak).
+        let cid = mem.insert_concept_with_synset(
+            refine_hydrated_category(wn, syn),
+            syn.pos,
+            Some(syn.gloss.clone()),
+            Some(key_str.clone()),
+            emb,
+            None,
+            0,
+        )?;
+        key_to_cid.insert(key_str, cid);
+        report.synsets_added += 1;
+
+        if let Some(primary_display) = preferred_display_lemma(&syn.lemmas) {
+            mem.set_canonical_label(cid, en.clone(), primary_display);
+        }
+
+        for (lemma_idx, lemma) in syn.lemmas.iter().enumerate() {
+            let wn_rank = wn.sense_rank(lemma, syn.key);
+            let existing_top_wn = mem.lookup_lexeme(&en, lemma).and_then(|hits| {
+                hits.iter()
+                    .filter(|&&(cid, w)| {
+                        w >= 0.80
+                            && !mem.is_quarantined(cid)
+                            && mem
+                                .concept(cid)
+                                .is_some_and(|n| !n.provisional && n.synset_key.is_some())
+                    })
+                    .map(|&(_, w)| w)
+                    .fold(None, |acc: Option<f32>, w| Some(acc.map_or(w, |a| a.max(w))))
+            });
+            let mut conf: f32 = if wn_rank == Some(0) && existing_top_wn.is_none() {
+                if lemma_idx == 0 { 0.94 } else { 0.90 }
+            } else if let Some(r) = wn_rank {
+                (0.84 - 0.01 * (r.min(10) as f32)).max(0.72)
+            } else if lemma.contains('_') {
+                0.72
+            } else {
+                0.78
+            };
+            if let Some(top_w) = existing_top_wn {
+                conf = conf.min((top_w - 0.02).max(0.65));
+            }
+            mem.bind_lexeme_hebbian(lemma, en.clone(), cid, conf);
+            report.lemmas_bound += 1;
+            if lemma.contains('_') {
+                let spaced = lemma.replace('_', " ");
+                mem.bind_lexeme_hebbian(&spaced, en.clone(), cid, (conf - 0.04).max(0.50));
+            }
+        }
+    }
+
+    // Wire WordNet pointers touching newly added synsets.
+    let mut dict_edges: Vec<(ConceptId, SemanticRelationKind, ConceptId, f32)> = Vec::new();
+    let mut seen: HashSet<(ConceptId, SemanticRelationKind, ConceptId)> = HashSet::new();
+    for syn in &selected_syns {
+        let Some(&cu) = key_to_cid.get(&syn.key.to_string()) else {
+            continue;
+        };
+        for ptr in &syn.pointers {
+            let Some(&cv) = key_to_cid.get(&ptr.target.to_string()) else {
+                continue;
+            };
+            if cu == cv {
+                continue;
+            }
+            let rel_opt = pointer_to_relation(&ptr.symbol)
+                .or_else(|| extended_pointer_to_relation(&ptr.symbol));
+            let Some(rel) = rel_opt else {
+                continue;
+            };
+            let mapped = match rel {
+                SemanticRelationKind::Holonym => SemanticRelationKind::PartOf,
+                other => other,
+            };
+            if seen.insert((cu, mapped, cv)) {
+                let w = match mapped {
+                    SemanticRelationKind::Antonym => 0.90,
+                    SemanticRelationKind::Similar => 0.88,
+                    SemanticRelationKind::Hypernym => 0.85,
+                    _ => 0.78,
+                };
+                dict_edges.push((cu, mapped, cv, w));
+                report.relations_added += 1;
+            }
+            if matches!(
+                mapped,
+                SemanticRelationKind::Similar | SemanticRelationKind::Antonym
+            ) && seen.insert((cv, mapped, cu))
+            {
+                dict_edges.push((cv, mapped, cu, 0.88));
+                report.relations_added += 1;
+            }
+        }
+    }
+    let _ = mem.seed_dictionary_relations_bulk(&dict_edges);
+
+    if let Some(pt_dict) = own_pt {
+        let pt_rep = hydrate_openwordnet_pt(mem, pt_dict);
+        report.pt_lemmas_bound = pt_rep.pt_lemmas_bound;
+    }
+
+    Ok(report)
+}
+
+#[cfg(test)]
+mod multisense_tests {
+    use super::*;
+    use noema_core::deterministic_unit_vec;
+
+    #[test]
+    fn expand_wordnet_multisense_preserves_primary_strips_examples_and_binds_pt() {
+        let noun_data = "\
+            00001000 06 n 01 board 0 000 | stout length of sawn timber; \"he nailed boards\"\n\
+            00002000 14 n 01 board 0 000 | committee having supervisory powers; \"board of directors\"\n";
+        let noun_index = "board n 2 0 2 1 00001000 00002000\n";
+        let wn = WordNetCorpus::from_data_and_index_chunks(&[(noun_data, 'n')], &[(noun_index, 'n')])
+            .expect("parse wn");
+        let own_pt = OpenWordNetPt::from_tab_str("00002000-n\tlemma\tconselho\n");
+
+        let device = Device::default();
+        let model = ConceptualGroundingModel::new(64, &device);
+        let mut mem = AssociativeMemory::new(64);
+        let en = LanguageTag::en();
+        let pt = LanguageTag::pt();
+
+        let primary = mem
+            .insert_concept_with_synset(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("stout length of sawn timber".to_string()),
+                Some("n:00001000".to_string()),
+                deterministic_unit_vec(1, 64),
+                None,
+                0,
+            )
+            .expect("insert");
+        mem.bind_lexeme_hebbian("board", en.clone(), primary, 0.94);
+
+        let rep = expand_wordnet_multisense_coverage(&mut mem, &model, &wn, Some(&own_pt), 10, &device)
+            .expect("expand");
+        assert_eq!(rep.synsets_added, 1);
+        assert!(rep.pt_lemmas_bound >= 1);
+
+        let hits = mem.resolve_lexeme(&en, "board");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].0, primary, "existing primary sense must stay ranked first");
+
+        let sec_node = mem.concept(hits[1].0).expect("secondary sense");
+        let def = sec_node.definition.as_deref().unwrap_or("");
+        assert!(!def.contains("board of directors"), "example quote must be stripped: {def}");
+        assert!(mem.lookup_lexeme(&pt, "conselho").is_some());
+    }
 }

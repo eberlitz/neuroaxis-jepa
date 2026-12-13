@@ -149,6 +149,8 @@ pub struct WicEvalStats {
     pub accuracy: f32,
     pub multi_sense_pairs: usize,
     pub multi_sense_accuracy: Option<f32>,
+    #[serde(default)]
+    pub predicted_true_rate: f32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -345,9 +347,10 @@ impl EvalReport {
             }
             if let Some(ref w) = ext.wic {
                 s.push_str(&format!(
-                    "Suite G WiC: dev(n={}) acc={:.2}% | multi-sense(n={}) acc={}\n",
+                    "Suite G WiC: dev(n={}) acc={:.2}% (pred_T={:.1}%) | multi-sense(n={}) acc={}\n",
                     w.total,
                     w.accuracy * 100.0,
+                    w.predicted_true_rate * 100.0,
                     w.multi_sense_pairs,
                     w.multi_sense_accuracy
                         .map(|x| format!("{:.2}%", x * 100.0))
@@ -1302,8 +1305,10 @@ fn eval_wic_benchmark(
         pos_hint: Option<PartOfSpeech>,
         masked_s1: String,
         masked_s2: String,
-        toks1: Vec<String>,
-        toks2: Vec<String>,
+        raw_toks1: Vec<String>,
+        raw_toks2: Vec<String>,
+        idx1: Option<usize>,
+        idx2: Option<usize>,
         gold_same: bool,
     }
 
@@ -1325,15 +1330,25 @@ fn eval_wic_benchmark(
             .split_once('-')
             .map(|(a, b)| (a.parse::<usize>().ok(), b.parse::<usize>().ok()))
             .unwrap_or((None, None));
-        let (masked_s1, toks1) = mask_target_sentence(cols[3].trim(), &target, idx1);
-        let (masked_s2, toks2) = mask_target_sentence(cols[4].trim(), &target, idx2);
+        let raw_toks1: Vec<String> = cols[3]
+            .split_whitespace()
+            .map(|s| s.to_string())
+            .collect();
+        let raw_toks2: Vec<String> = cols[4]
+            .split_whitespace()
+            .map(|s| s.to_string())
+            .collect();
+        let (masked_s1, _toks1) = mask_target_sentence(cols[3].trim(), &target, idx1);
+        let (masked_s2, _toks2) = mask_target_sentence(cols[4].trim(), &target, idx2);
         rows.push(WicRow {
             target,
             pos_hint,
             masked_s1,
             masked_s2,
-            toks1,
-            toks2,
+            raw_toks1,
+            raw_toks2,
+            idx1,
+            idx2,
             gold_same: g == "T",
         });
     }
@@ -1376,18 +1391,24 @@ fn eval_wic_benchmark(
     };
 
     let mut correct = 0usize;
+    let mut pred_true = 0usize;
     let mut multi_total = 0usize;
     let mut multi_correct = 0usize;
     for (row, (c1, c2)) in rows.iter().zip(ctx_embs.iter()) {
-        let cmp = memory.compare_contextual_sense(
+        let cmp = memory.compare_contextual_sense_positioned(
             &en,
             &row.target,
             row.pos_hint,
-            &row.toks1,
+            &row.raw_toks1,
+            row.idx1,
             Some(c1),
-            &row.toks2,
+            &row.raw_toks2,
+            row.idx2,
             Some(c2),
         );
+        if cmp.same_sense {
+            pred_true += 1;
+        }
         if cmp.multi_sense {
             multi_total += 1;
             if cmp.same_sense == row.gold_same {
@@ -1404,6 +1425,7 @@ fn eval_wic_benchmark(
         accuracy: correct as f32 / rows.len() as f32,
         multi_sense_pairs: multi_total,
         multi_sense_accuracy: (multi_total > 0).then(|| multi_correct as f32 / multi_total as f32),
+        predicted_true_rate: pred_true as f32 / rows.len() as f32,
     })
 }
 

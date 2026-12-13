@@ -439,9 +439,13 @@ With the `512d` Core v2 architecture and Evaluation Suite v2 locked (`noema eval
   3. Built headword-free `disambiguate_sense_with_gloss` + zero-MFS-bias Pearson sense-correlation & `BERTScore`-aligned `compare_contextual_sense` (`noema-memory`), wired into live `specialists.rs` Pass 1c and 5-column target-masked `eval_wic_benchmark`.
 - **Verified on `data/sessions/live`:** `271/271` workspace tests, `0` clippy warnings, `geometry-demo` 4/4 acts PASS, `curriculum-demo` (`rollbacks=0`, `domains=1.000`), `noema-inspector --smoke-test` PASS, **`SimLex-999 EN` `0.1061 -> 0.2061` (+0.1000)**, **`PT-SimLex` `0.0822 -> 0.1915` (+0.1093, `2.33×`)**, **`WiC dev` `45.77% -> 51.72%` (+5.96%, `multi-sense 52.48%`)**, `sim_cos 0.3115 -> 0.8986`, `ant_cos 0.3051 -> -0.0313`, `VSP min=0.5500`, `Concepts 37209 (+0)`, and **`0` regressions** (`Composite 100.0`, `bAbI 100.00%/100.00%`).
 
-## Milestone 29b — ConceptNet 5 Expansion & Multi-Sense Coverage *(Planned)*
-- **Target Metric:** Lift `SimLex-999 EN` beyond the WordNet-only ceiling (`+0.21 -> +0.35+`) & `WiC dev` (`51.72% -> 60%+`).
-- **Scope:** Integrate ConceptNet 5 (`PartOf`, `UsedFor`, `LocatedIn`, `Causes`, `HasProperty`, `Synonym`/`Antonym`, CC BY-SA 4.0) with strict train/eval split and expanded multi-sense WordNet coverage.
+## Milestone 29b — ConceptNet 5 Expansion & Multi-Sense Coverage *(Completed)*
+- **Goal:** Integrate ConceptNet 5.7.0 (`PartOf`, `UsedFor`, `LocatedIn`, `Causes`, `HasProperty`, `Synonym`/`Antonym`, CC BY-SA 4.0) with strict leak-free eval hygiene and expanded multi-sense WordNet coverage (`D-022`, `D-023`, `R-062..R-066`).
+- **Delivered:**
+  1. Added streaming `.csv.gz` ConceptNet 5.7.0 parser (`noema-ingest/src/conceptnet.rs`), extended WordNet pointers (`*`/`>`/`+`/`;c`), and `--conceptnet`/`--m28` flags in `scripts/download_datasets.sh`.
+  2. Built benchmark-blind 3-tier `expand_wordnet_multisense_coverage` (clean `syn.gloss` only, zero WordNet example-quote leakage) + `compute_wordnet_anchor_embeddings` (`noema-grounding/src/hydrate.rs`) and sense-selective `hydrate_conceptnet_and_collect_features` (`noema-grounding/src/conceptnet_hydrate.rs`).
+  3. Built pure-Rust smoothed shifted PPMI + Halko-Martinsson-Tropp Randomized SVD + Schönemann Orthogonal Procrustes alignment + VSP-anchored Attract-Repel (`specialize_with_spectral_features`) and centroid-centered positional WSD (`compare_contextual_sense_positioned`, `noema-memory`), wired into `eval.rs` and `noema-cli specialize-lexicon --expand-wordnet 45000 --use-conceptnet`.
+- **Verified on `data/sessions/live`:** `281/281` tests, `0` clippy warnings, `82,209` concepts (`+45,000`), `659,059` relations, **`SimLex-999 EN` `0.1061 -> 0.5123` (`980/999`, `4.83×`)**, **`PT-SimLex` `0.0822 -> 0.4878` (`956/999`, `5.93×`)**, **`WiC dev` `45.77% -> 52.66%` (`pred_T=54.1%`, `592/638` [92.8%] multi-sense)**, `VSP min=0.5000 / mean=0.6224`, `Composite 100.0`, `bAbI scratch 100%/100%` (`live_mem 85.00%`), `curriculum-demo rollbacks=0`, `noema-inspector --smoke-test PASS`.
 
 ---
 

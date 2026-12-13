@@ -11741,9 +11741,13 @@ fn run_belief_demo() -> Result<(), String> {
 }
 
 fn run_specialize_lexicon(args: &[String]) -> Result<(), String> {
-    use noema_grounding::hydrate_wordnet_lexical_relations;
-    use noema_ingest::WordNetCorpus;
-    use noema_memory::AttractRepelConfig;
+    use noema_grounding::{
+        ConceptNetHydrationConfig, compute_wordnet_anchor_embeddings,
+        expand_wordnet_multisense_coverage, hydrate_conceptnet_and_collect_features,
+        hydrate_wordnet_lexical_relations,
+    };
+    use noema_ingest::{OpenWordNetPt, WordNetCorpus};
+    use noema_memory::{AttractRepelConfig, SpectralGeometryConfig};
 
     let data_root = default_data_root();
     let session_dir = parse_string_flag(args, "--session")?
@@ -11754,6 +11758,22 @@ fn run_specialize_lexicon(args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| data_root.join("cache").join("wordnet30"));
     let iterations = parse_usize_flag(args, "--iterations", 20)?;
     let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
+    let expand_wordnet = parse_usize_flag(args, "--expand-wordnet", 0)?;
+    let rank = parse_usize_flag(args, "--rank", 128)?;
+    let spectral_blend = parse_f32_flag(args, "--spectral-blend", 0.60)?;
+    let min_vsp = parse_f32_flag(args, "--min-vsp", 0.50)?;
+    let use_conceptnet = args.iter().any(|a| a == "--use-conceptnet");
+    let conceptnet_path = match parse_string_flag(args, "--conceptnet")? {
+        Some(p) => Some(PathBuf::from(p)),
+        None if use_conceptnet => Some(
+            data_root
+                .join("cache")
+                .join("datasets")
+                .join("conceptnet")
+                .join("conceptnet-assertions-5.7.0.csv.gz"),
+        ),
+        None => None,
+    };
     let starter = args.iter().any(|a| a == "--starter");
     let dry_run = args.iter().any(|a| a == "--dry-run");
 
@@ -11763,6 +11783,14 @@ fn run_specialize_lexicon(args: &[String]) -> Result<(), String> {
             wordnet_dir.display()
         ));
     }
+    if let Some(ref cn_path) = conceptnet_path {
+        if !cn_path.is_file() {
+            return Err(format!(
+                "missing ConceptNet archive '{}'. Run `bash scripts/download_datasets.sh --conceptnet` first.",
+                cn_path.display()
+            ));
+        }
+    }
 
     let t0 = Instant::now();
     let wn = WordNetCorpus::load_from_dir(&wordnet_dir)
@@ -11770,15 +11798,123 @@ fn run_specialize_lexicon(args: &[String]) -> Result<(), String> {
     let (device, adapter_desc) = init_strix_halo_gpu()?;
     print_hardware_report(&adapter_desc);
     let (mut engine, resumed) =
-        load_engine_for_session(&session_dir, starter, max_concepts, device)?;
+        load_engine_for_session(&session_dir, starter, max_concepts, device.clone())?;
+
+    let dim = engine.memory().dim();
+    let infer_device = device.without_autodiff();
+    let grounding_ckpt = data_root
+        .join("checkpoints")
+        .join(format!("grounding_{dim}d.bpk"));
+    let grounding_model = if (expand_wordnet > 0 || conceptnet_path.is_some())
+        && grounding_ckpt.is_file()
+    {
+        Some(
+            ConceptualGroundingModel::new(dim, &infer_device)
+                .load_checkpoint(&grounding_ckpt)
+                .map_err(|e| format!("failed loading grounding checkpoint: {e}"))?,
+        )
+    } else {
+        None
+    };
 
     let before_concepts = engine.memory().concept_count();
+    if expand_wordnet > 0 {
+        let gm = grounding_model.as_ref().ok_or_else(|| {
+            format!(
+                "--expand-wordnet requires grounding checkpoint '{}'",
+                grounding_ckpt.display()
+            )
+        })?;
+        let pt_tab = data_root
+            .join("cache")
+            .join("datasets")
+            .join("wordnet_pt")
+            .join("wn-data-por.tab");
+        let own_pt = if pt_tab.is_file() {
+            OpenWordNetPt::load(&pt_tab).ok()
+        } else {
+            None
+        };
+        let exp_rep = expand_wordnet_multisense_coverage(
+            engine.memory_mut(),
+            gm,
+            &wn,
+            own_pt.as_ref(),
+            expand_wordnet,
+            &infer_device,
+        )
+        .map_err(|e| format!("multi-sense WordNet expansion failed: {e}"))?;
+        println!(
+            "  Multi-sense WordNet expansion: +{} synsets | {} EN lemmas | {} WN rels | {} PT lemmas",
+            exp_rep.synsets_added,
+            exp_rep.lemmas_bound,
+            exp_rep.relations_added,
+            exp_rep.pt_lemmas_bound
+        );
+    }
+
     let rel_rep = hydrate_wordnet_lexical_relations(engine.memory_mut(), &wn);
-    let cfg = AttractRepelConfig {
-        iterations,
-        ..AttractRepelConfig::default()
+
+    let ar_rep = if let Some(ref cn_path) = conceptnet_path {
+        let anchors = if let Some(ref gm) = grounding_model {
+            Some(
+                compute_wordnet_anchor_embeddings(engine.memory(), gm, &wn, &infer_device)
+                    .map_err(|e| format!("anchor embedding computation failed: {e}"))?,
+            )
+        } else {
+            None
+        };
+        let cn_cfg = ConceptNetHydrationConfig::default();
+        let (cn_rep, ppmi_triples) =
+            hydrate_conceptnet_and_collect_features(engine.memory_mut(), cn_path, &cn_cfg)
+                .map_err(|e| format!("ConceptNet hydration failed: {e}"))?;
+        println!(
+            "  ConceptNet 5.7: scanned={} | kept={} (en={}, pt={}, xling={}) | rels(sim={}, hyp={}, ant={}, cs={}) | pt_xling={} | disamb={} | ppmi_triples={}",
+            cn_rep.stream_stats.lines_scanned,
+            cn_rep.stream_stats.edges_kept,
+            cn_rep.stream_stats.en_en_edges,
+            cn_rep.stream_stats.pt_pt_edges,
+            cn_rep.stream_stats.cross_lingual_edges,
+            cn_rep.similar_edges_added,
+            cn_rep.hypernym_edges_added,
+            cn_rep.antonym_edges_added,
+            cn_rep.commonsense_edges_added,
+            cn_rep.pt_cross_lingual_bindings_added,
+            cn_rep.sense_disambiguated_edges,
+            cn_rep.ppmi_triples_collected
+        );
+        let spec_cfg = SpectralGeometryConfig {
+            rank,
+            spectral_blend,
+            attract_repel: AttractRepelConfig {
+                iterations,
+                min_anchor_cosine: min_vsp,
+                vsp_anchor_weight: 0.30,
+                ..AttractRepelConfig::default()
+            },
+            ..SpectralGeometryConfig::default()
+        };
+        let spec_rep = engine.memory_mut().specialize_with_spectral_features(
+            &ppmi_triples,
+            anchors.as_ref(),
+            &spec_cfg,
+        );
+        println!(
+            "  Spectral PPMI-SVD + Procrustes: concepts={} | features={} | nnz_ppmi={} | mean_proc_cos={:.4}",
+            spec_rep.concepts_with_spectral,
+            spec_rep.unique_features,
+            spec_rep.nnz_ppmi,
+            spec_rep.mean_procrustes_cos
+        );
+        spec_rep.attract_repel
+    } else {
+        let cfg = AttractRepelConfig {
+            iterations,
+            min_anchor_cosine: min_vsp,
+            ..AttractRepelConfig::default()
+        };
+        engine.memory_mut().specialize_relational_geometry(&cfg)
     };
-    let ar_rep = engine.memory_mut().specialize_relational_geometry(&cfg);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     println!(

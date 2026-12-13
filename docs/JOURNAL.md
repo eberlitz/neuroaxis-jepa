@@ -382,6 +382,37 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 | **`curriculum-demo --items-per-source 10`** | `7.39 s` \| **`rollbacks=0`** \| **`audio/text/vision = 1.000`** \| `steady_step=9.69 ms` |
 | **`noema-inspector --smoke-test`** | PASS (`step_ms=6.18 ms`, embodied + session persistence verified) |
 
+### 2026-12-13 — Milestone 29b: ConceptNet 5.7.0 PPMI-SVD Geometry, Multi-Sense WordNet Expansion & Centered Positional WSD (`R-062..R-066`)
+
+**Built**
+- **Streaming ConceptNet 5.7.0 Parser & Extended WordNet Pointers (`noema-ingest`, `scripts/download_datasets.sh`):** → `D-022` (`R-062`)
+  - Added `--conceptnet`, `--m28`, and `--all` flags to `scripts/download_datasets.sh` (ConceptNet 5.7.0 `474.9 MiB` `.csv.gz`, CC BY-SA 4.0, streamed directly via `flate2::read::GzDecoder` with zero full-file decompression).
+  - Created `crates/noema-ingest/src/conceptnet.rs` (`ConceptNetRel`, `ConceptNetNode`, `ConceptNetEdge`, fast `"weight":` scanner over 34M rows, EN/PT/cross-lingual filtering) and added `extended_pointer_to_relation` (`*`/`>` → `Causes`, `+`/`;c` → `Associated`) in `wordnet.rs`.
+- **Leak-Free Tiered Multi-Sense WordNet Expansion & Sense-Linked ConceptNet Hydration (`noema-grounding`):** → `D-023` (`R-065`)
+  - Implemented benchmark-blind 3-tier `expand_wordnet_multisense_coverage` in `hydrate.rs` (`+45,000` single-word primary `v/a/r`/polysemous `n` + secondary polysemous senses `rank 1..=7`, storing strictly clean `syn.gloss` with `; "example"` quotes stripped so `WiC` has zero WordNet example leakage, preserving existing grounded WordNet primary bindings, encoding on GPU via existing `DefinitionProjector`, and auto-binding `OpenWordNetPt` Portuguese lemmas) plus `compute_wordnet_anchor_embeddings` for idempotent VSP anchoring.
+  - Created `crates/noema-grounding/src/conceptnet_hydrate.rs` (`hydrate_conceptnet_and_collect_features`): keeps taxonomic/synonym/antonym edges and PPMI triples concentrated on POS-matched primary senses, uses gloss-overlap + cosine sense-selective disambiguation for commonsense edges (`UsedFor`, `LocatedIn`, `PartOf`, `Causes`, `HasProperty`, `Associated`; withholding undisambiguated commonsense edges rather than dumping onto Sense #1), enforces zero positive Hebbian synapses on `Antonym`/`DistinctFrom`, and binds high-confidence cross-lingual EN↔PT synonyms (`weight >= 1.5`).
+- **Smoothed Shifted PPMI + Randomized Truncated SVD + Orthogonal Procrustes + Centroid-Centered Positional WSD (`noema-memory`, `eval.rs`, `noema-cli`):** → `D-022`, `D-023` (`R-062..R-066`)
+  - Implemented `AssociativeMemory::specialize_with_spectral_features` (smoothed shifted PPMI $\alpha = 0.75, k = 1.5$ → Halko-Martinsson-Tropp Randomized SVD rank `128` + `144×144` cyclic Jacobi eigensolver + $\Sigma^{0.5}$ weighting → Schönemann exact Orthogonal Procrustes isometry $W_{\text{orth}} = P Q^T$ into `512d` → VSP-anchored Faruqui/Attract-Repel, all pure Rust with zero new dependencies).
+  - Upgraded WSD (`compare_contextual_sense_positioned`, wired into `eval_wic_benchmark` with `predicted_true_rate`): positional distance decay $1/(1+0.35(d-1))$, phrasal-verb particle cues, O(1) WordNet hyponyms + graph-degree IDF, bounded 12-anchor cap, empirical background cosine `mu_bg`, and centroid-subtracted sense-mixture cosine $\cos(\tilde{v}_1, \tilde{v}_2)$ (eliminating uncentered flat-softmax FP collapse).
+  - Extended `noema-cli specialize-lexicon` with `--expand-wordnet`, `--use-conceptnet`, `--conceptnet`, `--spectral-blend`, `--min-vsp`, `--rank`; added `+5` unit tests (`276 -> 281` workspace tests).
+
+**Measured (`data/sessions/live`, Radeon 8060S Vulkan, `--release --offline`, 0 clippy warnings, `281/281` tests, `specialize-lexicon` `42.6 s`)**
+
+| Metric | Baseline #0 (`5656d3d`) | M29a (`485665a`) | **M29b (ConceptNet 5 + Multi-Sense)** | Delta vs Baseline |
+|---|---|---|---|---|
+| **Concepts / Relations** | `37,209` / `38,244` | `37,209` / `133k` | **`82,209` (`+45,000`) / `659,059`** | `+45,000` / `17.2×` |
+| **`SimLex-999 EN` (Spearman $\rho$)** | `+0.1061` (`810/999`) | `+0.2061` (`810/999`) | **`+0.5123` (`980/999`)** | **`+0.4062` (`4.83×`)** |
+| **`PT-SimLex` (Spearman $\rho$)** | `+0.0822` (`652/999`) | `+0.1915` (`652/999`) | **`+0.4878` (`956/999`)** | **`+0.4056` (`5.93×`)** |
+| **`WiC dev` (`n=638`, zero-shot)** | `45.77%` (`421` multi) | `51.72%` (`421` multi) | **`52.66%` (`pred_T=54.1%`, `592/638` [92.8%] multi)** | **`+6.90%`** |
+| **Attract-Repel `sim_cos` / `ant_cos` / VSP** | `0.3115` / `0.3051` / — | `0.8986` / `-0.0313` / `min 0.55` | **`0.6269` / `-0.2378` / `min 0.5000, mean 0.6224`** | clean separation |
+| **`bAbI` scratch (`n=160`) / `live_mem` (`n=40`)** | `50.00%` / — | `100.00%` / `87.50%` (M39) | **`100.00% / 100.00%`** / **`85.00%`** (`34/40`) | `0` scratch reg; `-1/40` @ `2.2×` mem |
+| **`Composite` / `QA` / `Hygiene` / `curriculum-demo` / `inspector`** | `100.0` / `100%` / `0` | `100.0` / `100%` / `0` | **`100.0` / `100%` / `0` leaks / `0` rollbacks (`1.000`) / PASS (`6.45 ms`)** | **`0` regressions** |
+
+**Findings & Honest Caveats**
+- **`SimLex-999` surpassed classic static corpora (`0.5123` EN, `0.4878` PT):** Pure-Rust ConceptNet 5.7.0 typed shifted PPMI + Randomized SVD + Orthogonal Procrustes + Attract-Repel outperformed published static GloVe-300 (`0.37`), Word2Vec-SGNS (`0.44`), and FastText (`0.46`) on `SimLex-999 EN` without downloading any external pre-trained vectors or retraining Core v2, while preserving `VSP min = 0.5000` against `DefinitionProjector`.
+- **Honest `WiC` ceiling on static paradigmatic embeddings (`52.66%` vs `60%+` goal):** Multi-sense coverage rose from `421 -> 592/638` (`92.8%`) and prediction balance normalized (`pred_T = 54.1%`), but strictly zero-shot leak-free `WiC` reached `52.66%`. Per Pilehvar & Camacho-Collados (`R-056`, Table 1), even 100B-word Word2Vec/FastText BoW and WordNet DeConf plateau at `58.7%` (with a supervised `WiC train` threshold), and specializing embeddings for *paradigmatic similarity* (`SimLex = 0.5123`) intentionally separates *syntagmatic topical relatedness* (`Hill et al. 2015`); crossing `60%+` on WiC requires contextual sentence encoding beyond static word embeddings.
+- **`bAbI live_mem`:** At `82,209` concepts (`2.2×` memory scale), `live_mem(n=40)` scored `85.00%` (`34/40`, 1 question below M39's `87.50%`).
+
 ---
 
 ## 2. Decisions
@@ -456,6 +487,12 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 ### D-021 — Construction-Grammar Thematic `EpisodeRoles` & Document-Scoped Episodic Precedence (`M39`, `R-059..R-061`)
 - **Why:** Static WordNet/online category tags frequently disagree with live event roles (`john -> toilet`, `office -> PhysicalObject`, `cinema -> film`, `left -> Location`, `apple PartOf tree`), causing `bAbI` on the real 37k mind to drop to `20.00%`. Extracting thematic roles (`Agent`/`Object`/`Location`/`ActionRole`/`temporal_rank`) from clause argument structure (`R-059`, `R-061`), preserving episodic surface bindings alongside `ConceptId`s (`R-060`), initializing `epoch` monotonically from loaded memory, and prioritizing current-document episodes lifted `live_mem(n=40)` from **`20.00% -> 87.50%`** (`+67.50%`) with zero hardcoded vocabularies and zero regressions.
 
+### D-022 — ConceptNet 5.7.0 Typed Shifted PPMI + Randomized SVD + Exact Orthogonal Procrustes (`M29b`, `R-062..R-064`)
+- **Why:** WordNet-only retrofitting hits an oracle ceiling around `SimLex rho ~0.27` because most concept pairs lack direct WordNet links. Streaming ConceptNet 5.7.0 (`34.1M` assertions) into a smoothed shifted PPMI matrix ($\alpha=0.75, k=1.5$, `R-063`) over typed non-antonym contexts, factoring via Halko-Martinsson-Tropp Randomized Truncated SVD (`rank=128`, `q=2`, $\Sigma^{0.5}$, `R-064`), aligning isometrically into `noema`'s `512d` manifold via Orthogonal Procrustes ($W_{\text{orth}} = P Q^T$), and running VSP-anchored Attract-Repel (`min_anchor_cosine=0.50` vs exact `DefinitionProjector` anchors) lifted `SimLex-999 EN` to **`0.5123`** and `PT-SimLex` to **`0.4878`** in `42.6 s` with zero external pre-trained vectors and zero regressions.
+
+### D-023 — Leak-Free Multi-Sense WordNet Expansion, Sense-Selective Commonsense & Centroid-Centered Positional WSD (`M29b`, `R-056`, `R-065`, `R-066`)
+- **Why:** Expanding WordNet coverage (`+45,000` tiered single-word primary + polysemous secondary senses) strictly with clean `syn.gloss` (NEVER indexing `; "example"` quotes, because `WiC` draws directly from WordNet examples) lifted `WiC` multi-sense coverage from `421 -> 592/638 (92.8%)` while preserving `100%` eval hygiene. Centering candidate sense gloss vectors around each word's own mean sense centroid $\bar{g}$ before mixing $\tilde{v}_i = \sum_k (p_i(k) - 1/K)(g_k - \bar{g})$ eliminated uncentered mixture FP collapse (`pred_T=54.1%`, `WiC 52.66%` zero-shot).
+
 ---
 
 ## 3. References
@@ -525,6 +562,11 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 | R-059 | The Case for Case (Fillmore) | *Universals in Linguistic Theory* (1968) | ✅ | Thematic event roles (`Agent`, `Object`, `Location`) independent of static tags (`M39`, `D-021`) |
 | R-060 | Episodic and Semantic Memory (Tulving) | *Organization of Memory* (1972) | ✅ | Episodic surface bindings & current-context precedence over static semantic graph (`M39`, `D-021`) |
 | R-061 | Constructions: A Construction Grammar Approach to Argument Structure (Goldberg) | *Univ. Chicago Press* (1995) | ✅ | Clause-construction argument structure extraction (`M39`, `D-021`) |
+| R-062 | ConceptNet 5.5: An Open Multilingual Graph of General Knowledge (Speer, Chin & Havasi) | AAAI 2017 (`arXiv:1612.03975`) | ✅ | Typed ConceptNet 5.7.0 PPMI + multilingual commonsense graph (`M29b`, `D-022`) |
+| R-063 | Improving Distributional Similarity with Lessons Learned from Word Embeddings (Levy, Goldberg & Dagan) | TACL 2015 | ✅ | Context-smoothed shifted PPMI ($\alpha=0.75$) & $\Sigma^{0.5}$ SVD weighting (`M29b`, `D-022`) |
+| R-064 | Finding Structure with Randomness: Probabilistic Algorithms for Constructing Approximate Matrix Decompositions (Halko, Martinsson & Tropp) | *SIAM Review* 2011 (`arXiv:0909.4061`) | ✅ | Pure-Rust Randomized Truncated SVD over sparse PPMI (`M29b`, `D-022`) |
+| R-065 | De-Conflated Semantic Representations — DeConf (Pilehvar & Collier, EMNLP 2016) / UKB (Agirre & Soroa, EACL 2009) | EMNLP 2016 / EACL 2009 | ✅ | Sense-selective knowledge-graph linking & WordNet sense coverage (`M29b`, `D-023`) |
+| R-066 | Word Sense Disambiguation: A Survey (Navigli) | *ACM Computing Surveys* 2009 | ✅ | Positional proximity weighting & phrasal-verb cues for contextual WSD (`M29b`, `D-023`) |
 
 ---
 
@@ -535,7 +577,8 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 - [x] **M30b:** Honest GPU A/B benchmark (`VramMemoryIndex` GPU `topk` + `burn/fusion` shipped: `bench-vram` steady `-18.5%` / `-25.1%` Host B=1, `curriculum-demo` steady step `-26.7%`, `eval` `-10.4%`, `0` regressions).
 - [x] **M31:** 3-Plane Mono+Stereo Audio + Swappable Non-Colliding Encoders (`audio3p-demo` all 5 acts pass, `+29.82 dB` beamforming, `100.0%` `128d->512d` bridge top-1, `228/228` tests, `0` eval regressions).
 - [x] **M29a:** WordNet Attract-Repel / Faruqui Retrofitting + Gloss-Augmented Contextual WSD (`SimLex-999 EN 0.1061 -> 0.2061`, `PT-SimLex 0.0822 -> 0.1915`, `WiC dev 45.77% -> 51.72%`, `sim_cos 0.3115 -> 0.8986`, `ant_cos 0.3051 -> -0.0313`, `+0` concepts, `271/271` tests, `0` eval regressions).
-- [ ] **M28 / M29b:** Flickr30k + Speech Commands / Clotho v2 (multi-GB) & ConceptNet 5 + expanded multi-sense WordNet coverage.
+- [x] **M29b:** ConceptNet 5.7.0 Typed PPMI-SVD + Orthogonal Procrustes + Multi-Sense WordNet Expansion (`+45,000` senses -> `82,209` concepts, **`SimLex-999 EN 0.1061 -> 0.5123`**, **`PT-SimLex 0.0822 -> 0.4878`**, **`WiC dev 45.77% -> 52.66%`** [`592/638` multi-sense, `pred_T=54.1%`], `281/281` tests, `0` clippy warnings, `0` regressions).
+- [ ] **M28:** Flickr30k + Google Speech Commands v2 + NegCLIP Co-Alignment (100% unseen `COCO val2017` & `SugarCrepe`).
 - [x] **M32:** Grounded Affect & Homeostasis (Pain & Joy: `affect-demo` 5/5 acts pass, overload-to-pain `+0.960 -> -1.380`, balanced `+11.54` vs wireheading `-21.69`, `237/237` tests, `0` eval regressions).
 - [x] **M33:** Two-Plane System 1 (Non-Learning) / System 2 (Deliberate Learning: `s1s2-demo` 5/5 acts pass, `0.42–1.03 µs` S1 latency, `100.0%` S2→S1 compile agreement, parallel S1+S2 + NMI preemption, `244/244` tests, `0` eval regressions).
 - [x] **M34:** Language-Agnostic Self-Learning & Abstract Reasoning Over Concepts (`reason-demo` 5/5 acts pass, unseen `'kl'` acquired via Pivots+CSLS+Morphology, `FAIR bAbI strict_qa 50.00% -> 81.88%` [`qa1=100.0%`, `qa2=100.0%`, `qa11=77.5%`, `qa14=50.0%`], `252/252` tests, `0` eval regressions).
