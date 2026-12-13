@@ -159,8 +159,9 @@ scargo run --release -p noema-cli -- plan-demo --concepts 4000
 # Attach a live local OpenAI-compatible LLM Talker (llama-server / ollama) + guarded inner voice to chat, daemon, or inspector
 scargo run --release -p noema-cli -- chat --talker-url http://127.0.0.1:8080/v1/chat/completions --talker-model local --inner-voice
 
-# Run the repeatable 6-suite cognitive benchmark scorecard (with optional JSON export & `--compare` diffing)
-scargo run --release -p noema-cli -- eval --session data/sessions/live --json /tmp/noema_eval.json
+# Download published external benchmarks (SimLex-999 EN/PT, WiC, SugarCrepe, FAIR bAbI) & run the 7-suite cognitive eval scorecard
+bash scripts/download_eval_benchmarks.sh
+scargo run --release -p noema-cli -- eval --session data/sessions/live --json /tmp/noema_eval_v2.json
 
 # Or start the always-on daemon on all downloaded multimodal curriculum streams (3-level parallel prefetch + host fast-path enabled by default; optional `--study-audio-dir <DIR>`)
 scargo run --release -p noema-cli -- daemon --curriculum --session data/sessions/live --socket data/sessions/live/noema.sock --prefetch-workers 4

@@ -9944,6 +9944,12 @@ fn run_eval(args: &[String]) -> Result<(), String> {
     let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
     let starter = args.iter().any(|a| a == "--starter");
     let skip_perceptual = args.iter().any(|a| a == "--skip-perceptual");
+    let skip_external = args.iter().any(|a| a == "--skip-external");
+    let benchmarks_dir = parse_string_flag(args, "--benchmarks-dir")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_root.join("cache").join("benchmarks"));
+    let max_sugarcrepe = parse_usize_flag(args, "--max-sugarcrepe", 120)?;
+    let max_babi = parse_usize_flag(args, "--max-babi", 40)?;
     let json_out = parse_string_flag(args, "--json")?.map(PathBuf::from);
     let compare_path = parse_string_flag(args, "--compare")?.map(PathBuf::from);
     let plan_steps = parse_usize_flag(args, "--plan-steps", 55)?;
@@ -9962,8 +9968,12 @@ fn run_eval(args: &[String]) -> Result<(), String> {
         &EvalConfig {
             session_label: label,
             include_perceptual: !skip_perceptual,
+            include_external: !skip_external,
             plan_steps,
             data_root,
+            benchmarks_dir,
+            max_sugarcrepe_per_subset: max_sugarcrepe,
+            max_babi_per_task: max_babi,
         },
     )
     .map_err(|e| format!("cognitive eval failed: {e}"))?;

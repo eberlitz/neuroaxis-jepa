@@ -4,24 +4,30 @@
 //!
 //! Strictly in-memory: never writes to the evaluated session directory on disk.
 
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use burn::prelude::*;
 use noema_core::{
-    ConceptId, LanguageTag, ModalityId, PolicyActionKind, RuntimeMemoryStats, SensoryInput,
-    ThoughtState, deterministic_unit_vec, stable_hash,
+    ConceptId, LanguageTag, ModalityId, PartOfSpeech, PolicyActionKind, RuntimeMemoryStats,
+    SemanticCategory, SensoryInput, ThoughtState, cosine_similarity, deterministic_unit_vec,
+    l2_normalize, stable_hash, tokenize_words,
 };
+use noema_grounding::{ConceptualGroundingModel, encode_raw_glosses_matrix};
+use noema_memory::{AssociativeMemory, seed_english_lexicon};
 use serde::{Deserialize, Serialize};
 
 use crate::embodied::{ActiveInferenceMotorController, SimWorld2D};
 use crate::engine::CognitiveEngine;
 use crate::inner_voice::InnerVoiceInputPipeline;
-use crate::model::WorkspaceError;
-use crate::neural_encoders::{CocoValDataset, Esc50Dataset, NeuralPerceptualEncoders};
+use crate::model::{WorkspaceConfig, WorkspaceError};
+use crate::neural_encoders::{
+    CocoValDataset, Esc50Dataset, NeuralPerceptualEncoders, rgb_frame_to_chw,
+};
 use crate::output_router::{build_router_training_dataset, evaluate_router_counterfactual};
-use crate::perceptual::{extract_vision_descriptor_96, project_perceptual_base};
+use crate::perceptual::{RgbImageFrame, extract_vision_descriptor_96, project_perceptual_base};
 use crate::planner::PlannerConfig;
 use crate::qa::try_answer_memory_query_at;
 
@@ -30,8 +36,12 @@ use crate::qa::try_answer_memory_query_at;
 pub struct EvalConfig {
     pub session_label: String,
     pub include_perceptual: bool,
+    pub include_external: bool,
     pub plan_steps: usize,
     pub data_root: PathBuf,
+    pub benchmarks_dir: PathBuf,
+    pub max_sugarcrepe_per_subset: usize,
+    pub max_babi_per_task: usize,
 }
 
 impl Default for EvalConfig {
@@ -39,8 +49,12 @@ impl Default for EvalConfig {
         Self {
             session_label: "in-memory".to_string(),
             include_perceptual: false,
+            include_external: true,
             plan_steps: 45,
             data_root: PathBuf::from("data"),
+            benchmarks_dir: PathBuf::from("data/cache/benchmarks"),
+            max_sugarcrepe_per_subset: 120,
+            max_babi_per_task: 40,
         }
     }
 }
@@ -104,9 +118,77 @@ pub struct PlanningEvalStats {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PerceptualEvalStats {
     pub coco_samples: usize,
+    #[serde(default)]
+    pub coco_r1: Option<f32>,
+    #[serde(default)]
+    pub coco_r5: Option<f32>,
     pub coco_r10: Option<f32>,
     pub esc50_samples: usize,
     pub esc50_top1: Option<f32>,
+    #[serde(default)]
+    pub esc50_top5: Option<f32>,
+    #[serde(default)]
+    pub used_grounding_projector: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SimLexEvalStats {
+    pub en_pairs_matched: usize,
+    pub en_pairs_total: usize,
+    pub en_spearman_rho: Option<f32>,
+    #[serde(default)]
+    pub en_projector_spearman_rho: Option<f32>,
+    pub pt_pairs_matched: usize,
+    pub pt_pairs_total: usize,
+    pub pt_spearman_rho: Option<f32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WicEvalStats {
+    pub total: usize,
+    pub accuracy: f32,
+    pub multi_sense_pairs: usize,
+    pub multi_sense_accuracy: Option<f32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SugarCrepeEvalStats {
+    pub total_pairs: usize,
+    pub overall_accuracy: f32,
+    pub swap_accuracy: Option<f32>,
+    pub replace_accuracy: Option<f32>,
+    pub add_accuracy: Option<f32>,
+    #[serde(default)]
+    pub subset_accuracies: BTreeMap<String, f32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BabiTaskStats {
+    pub task_name: String,
+    pub questions: usize,
+    pub strict_qa_accuracy: f32,
+    pub recall_top5_accuracy: f32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BabiEvalStats {
+    pub total_questions: usize,
+    pub overall_strict_qa_accuracy: f32,
+    pub overall_recall_top5_accuracy: f32,
+    #[serde(default)]
+    pub tasks: Vec<BabiTaskStats>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExternalBenchmarksStats {
+    #[serde(default)]
+    pub simlex: Option<SimLexEvalStats>,
+    #[serde(default)]
+    pub wic: Option<WicEvalStats>,
+    #[serde(default)]
+    pub sugarcrepe: Option<SugarCrepeEvalStats>,
+    #[serde(default)]
+    pub babi: Option<BabiEvalStats>,
 }
 
 /// Complete serializable cognitive benchmark scorecard emitted by `noema eval`.
@@ -126,6 +208,8 @@ pub struct EvalReport {
     pub router_inner_voice: RouterAndInnerVoiceStats,
     pub planning: PlanningEvalStats,
     pub perceptual: Option<PerceptualEvalStats>,
+    #[serde(default)]
+    pub external: Option<ExternalBenchmarksStats>,
     pub composite_score: f32,
     pub elapsed_secs: f32,
 }
@@ -220,17 +304,91 @@ impl EvalReport {
             self.planning.mean_plan_ms
         ));
         if let Some(ref p) = self.perceptual {
-            s.push_str(&format!(
-                "Suite F Prc: COCO(n={}) R@10={} | ESC-50(n={}) Top-1={}\n",
-                p.coco_samples,
-                p.coco_r10
-                    .map(|v| format!("{:.2}%", v * 100.0))
-                    .unwrap_or_else(|| "n/a".to_string()),
-                p.esc50_samples,
-                p.esc50_top1
-                    .map(|v| format!("{:.2}%", v * 100.0))
+            let fmt_pct = |v: Option<f32>| {
+                v.map(|x| format!("{:.2}%", x * 100.0))
                     .unwrap_or_else(|| "n/a".to_string())
+            };
+            s.push_str(&format!(
+                "Suite F Prc: COCO(n={}) R@1={} R@5={} R@10={} | ESC-50(n={}) Top-1={} Top-5={} (proj={})\n",
+                p.coco_samples,
+                fmt_pct(p.coco_r1),
+                fmt_pct(p.coco_r5),
+                fmt_pct(p.coco_r10),
+                p.esc50_samples,
+                fmt_pct(p.esc50_top1),
+                fmt_pct(p.esc50_top5),
+                p.used_grounding_projector
             ));
+        }
+        if let Some(ref ext) = self.external {
+            if let Some(ref sl) = ext.simlex {
+                let fmt_rho = |v: Option<f32>| {
+                    v.map(|x| format!("{x:.4}"))
+                        .unwrap_or_else(|| "n/a".to_string())
+                };
+                s.push_str(&format!(
+                    "Suite G Sim: SimLex-999 EN({}/{}) rho={} (proj={}) | PT-SimLex({}/{}) rho={}\n",
+                    sl.en_pairs_matched,
+                    sl.en_pairs_total,
+                    fmt_rho(sl.en_spearman_rho),
+                    fmt_rho(sl.en_projector_spearman_rho),
+                    sl.pt_pairs_matched,
+                    sl.pt_pairs_total,
+                    fmt_rho(sl.pt_spearman_rho)
+                ));
+            }
+            if let Some(ref w) = ext.wic {
+                s.push_str(&format!(
+                    "Suite G WiC: dev(n={}) acc={:.2}% | multi-sense(n={}) acc={}\n",
+                    w.total,
+                    w.accuracy * 100.0,
+                    w.multi_sense_pairs,
+                    w.multi_sense_accuracy
+                        .map(|x| format!("{:.2}%", x * 100.0))
+                        .unwrap_or_else(|| "n/a".to_string())
+                ));
+            }
+            if let Some(ref sc) = ext.sugarcrepe {
+                let fmt_pct = |v: Option<f32>| {
+                    v.map(|x| format!("{:.2}%", x * 100.0))
+                        .unwrap_or_else(|| "n/a".to_string())
+                };
+                let parts: Vec<String> = sc
+                    .subset_accuracies
+                    .iter()
+                    .map(|(k, v)| format!("{k}={:.1}%", v * 100.0))
+                    .collect();
+                s.push_str(&format!(
+                    "Suite G SGC: SugarCrepe(n={}) overall={:.2}% [replace={}, swap={}, add={}] ({})\n",
+                    sc.total_pairs,
+                    sc.overall_accuracy * 100.0,
+                    fmt_pct(sc.replace_accuracy),
+                    fmt_pct(sc.swap_accuracy),
+                    fmt_pct(sc.add_accuracy),
+                    parts.join(", ")
+                ));
+            }
+            if let Some(ref b) = ext.babi {
+                let parts: Vec<String> = b
+                    .tasks
+                    .iter()
+                    .map(|t| {
+                        format!(
+                            "{}(qa={:.1}%,rec5={:.1}%)",
+                            t.task_name,
+                            t.strict_qa_accuracy * 100.0,
+                            t.recall_top5_accuracy * 100.0
+                        )
+                    })
+                    .collect();
+                s.push_str(&format!(
+                    "Suite G bAbI: (n={}) strict_qa={:.2}% | recall@5={:.2}% [{}]\n",
+                    b.total_questions,
+                    b.overall_strict_qa_accuracy * 100.0,
+                    b.overall_recall_top5_accuracy * 100.0,
+                    parts.join(", ")
+                ));
+            }
         }
         s.push_str(&format!(
             "Composite Score: {:.1} / 100.0 (elapsed {:.2}s)\n",
@@ -273,6 +431,65 @@ impl EvalReport {
             self.planning.mean_plan_ms,
             self.planning.mean_plan_ms - baseline.planning.mean_plan_ms
         ));
+        if let (Some(bp), Some(cp)) = (&baseline.perceptual, &self.perceptual) {
+            if let (Some(br), Some(cr)) = (bp.coco_r10, cp.coco_r10) {
+                s.push_str(&format!(
+                    "  COCO R@10:   {:.2}% -> {:.2}% ({:+.2}%)\n",
+                    br * 100.0,
+                    cr * 100.0,
+                    (cr - br) * 100.0
+                ));
+            }
+            if let (Some(be), Some(ce)) = (bp.esc50_top1, cp.esc50_top1) {
+                s.push_str(&format!(
+                    "  ESC-50 Top1: {:.2}% -> {:.2}% ({:+.2}%)\n",
+                    be * 100.0,
+                    ce * 100.0,
+                    (ce - be) * 100.0
+                ));
+            }
+        }
+        if let (Some(bext), Some(cext)) = (&baseline.external, &self.external) {
+            if let (Some(bs), Some(cs)) = (&bext.simlex, &cext.simlex) {
+                if let (Some(br), Some(cr)) = (bs.en_spearman_rho, cs.en_spearman_rho) {
+                    s.push_str(&format!(
+                        "  SimLex EN:   {br:.4} -> {cr:.4} ({:+.4})\n",
+                        cr - br
+                    ));
+                }
+                if let (Some(br), Some(cr)) = (bs.pt_spearman_rho, cs.pt_spearman_rho) {
+                    s.push_str(&format!(
+                        "  SimLex PT:   {br:.4} -> {cr:.4} ({:+.4})\n",
+                        cr - br
+                    ));
+                }
+            }
+            if let (Some(bw), Some(cw)) = (&bext.wic, &cext.wic) {
+                s.push_str(&format!(
+                    "  WiC dev:     {:.2}% -> {:.2}% ({:+.2}%)\n",
+                    bw.accuracy * 100.0,
+                    cw.accuracy * 100.0,
+                    (cw.accuracy - bw.accuracy) * 100.0
+                ));
+            }
+            if let (Some(bg), Some(cg)) = (&bext.sugarcrepe, &cext.sugarcrepe) {
+                s.push_str(&format!(
+                    "  SugarCrepe:  {:.2}% -> {:.2}% ({:+.2}%)\n",
+                    bg.overall_accuracy * 100.0,
+                    cg.overall_accuracy * 100.0,
+                    (cg.overall_accuracy - bg.overall_accuracy) * 100.0
+                ));
+            }
+            if let (Some(bb), Some(cb)) = (&bext.babi, &cext.babi) {
+                s.push_str(&format!(
+                    "  bAbI QA/R@5: {:.2}%/{:.2}% -> {:.2}%/{:.2}%\n",
+                    bb.overall_strict_qa_accuracy * 100.0,
+                    bb.overall_recall_top5_accuracy * 100.0,
+                    cb.overall_strict_qa_accuracy * 100.0,
+                    cb.overall_recall_top5_accuracy * 100.0
+                ));
+            }
+        }
         s
     }
 }
@@ -569,109 +786,196 @@ pub fn run_cognitive_eval(
         mean_plan_ms: plan_ms_sum / (steps_taken.max(1) as f32),
     };
 
-    // Suite F: Optional fast perceptual retrieval subsample (COCO 128x128 + ESC-50).
+    let infer_device = engine.device().clone().without_autodiff();
+    let ckpt_dir = cfg.data_root.join("checkpoints");
+    let ds_dir = cfg.data_root.join("cache").join("datasets");
+    let grounding_model: Option<ConceptualGroundingModel> =
+        if cfg.include_perceptual || cfg.include_external {
+            let ground_path = ckpt_dir.join(format!("grounding_{dim}d.bpk"));
+            if ground_path.is_file() {
+                ConceptualGroundingModel::new(dim, &infer_device)
+                    .load_checkpoint(&ground_path)
+                    .ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    let encs: Option<NeuralPerceptualEncoders> = if cfg.include_perceptual || cfg.include_external {
+        Some(NeuralPerceptualEncoders::load_from_checkpoint_dir(
+            &ckpt_dir,
+            dim,
+            &infer_device,
+        ))
+    } else {
+        None
+    };
+
+    // Suite F: Perceptual retrieval (COCO 128x128 unseen test + ESC-50 Fold-5 unseen test),
+    // scored against DefinitionProjector prompts when grounding_{dim}d.bpk is loaded.
     let perceptual = if cfg.include_perceptual {
-        let ckpt_dir = cfg.data_root.join("checkpoints");
-        let ds_dir = cfg.data_root.join("cache").join("datasets");
-        let encs = NeuralPerceptualEncoders::load_from_checkpoint_dir(&ckpt_dir, dim, engine.device());
-        let mut stats = PerceptualEvalStats::default();
-        if encs.has_vision() {
-            if let Ok(ds) = CocoValDataset::load(&ds_dir, 48) {
-                let mut vis_embs: Vec<Vec<f32>> = Vec::new();
-                let mut cap_embs: Vec<Vec<f32>> = Vec::new();
-                for rec in ds.test.iter().chain(ds.train.iter()).take(48) {
-                    let Ok(rgb) = crate::perceptual::RgbImageFrame::from_file(&rec.image_path) else {
-                        continue;
-                    };
-                    let Ok(Some(v_emb)) = encs.encode_rgb_frame(&rgb) else {
-                        continue;
-                    };
-                    let mut parts: Vec<(&[f32], f32)> = Vec::new();
-                    if let Some(cap) = rec.captions.first() {
-                        for tok in noema_core::tokenize_words(cap) {
-                            if let Some(hits) = engine.memory().lookup_lexeme(&en, &tok) {
-                                if let Some((cid, _)) = hits.first() {
-                                    if let Some(e) = engine.memory().concept_embedding(*cid) {
-                                        parts.push((e, 1.0));
+        let mut stats = PerceptualEvalStats {
+            used_grounding_projector: grounding_model.is_some(),
+            ..PerceptualEvalStats::default()
+        };
+        if let Some(ref enc_ref) = encs {
+            if enc_ref.has_vision() {
+                if let Ok(ds) = CocoValDataset::load(&ds_dir, 500) {
+                    let test_recs: Vec<_> = ds.test.iter().take(100).collect();
+                    let chws: Vec<Vec<f32>> = test_recs.iter().map(|r| r.chw.clone()).collect();
+                    let caps: Vec<String> = test_recs
+                        .iter()
+                        .map(|r| r.captions.first().cloned().unwrap_or_default())
+                        .collect();
+                    if let Ok(Some(vis_embs)) = enc_ref.encode_chw_batch(&chws) {
+                        let cap_embs_opt: Option<Vec<Vec<f32>>> =
+                            if let Some(ref gm) = grounding_model {
+                                encode_raw_glosses_matrix(gm, &caps, &infer_device)
+                                    .ok()
+                                    .map(|flat| {
+                                        flat.chunks_exact(dim).map(l2_normalize).collect()
+                                    })
+                            } else {
+                                Some(
+                                    caps.iter()
+                                        .map(|cap| blend_text_embedding(engine.memory(), &en, cap, dim))
+                                        .collect(),
+                                )
+                            };
+                        if let Some(cap_embs) = cap_embs_opt {
+                            let n = vis_embs.len().min(cap_embs.len());
+                            stats.coco_samples = n;
+                            if n >= 10 {
+                                let (mut h1, mut h5, mut h10) = (0usize, 0usize, 0usize);
+                                for i in 0..n {
+                                    let ve = &vis_embs[i];
+                                    let tgt = cosine_similarity(ve, &cap_embs[i]);
+                                    let higher = cap_embs[..n]
+                                        .iter()
+                                        .filter(|ce| cosine_similarity(ve, ce) > tgt + 1e-6)
+                                        .count();
+                                    if higher == 0 {
+                                        h1 += 1;
+                                    }
+                                    if higher < 5 {
+                                        h5 += 1;
+                                    }
+                                    if higher < 10 {
+                                        h10 += 1;
                                     }
                                 }
+                                let nf = n as f32;
+                                stats.coco_r1 = Some(h1 as f32 / nf);
+                                stats.coco_r5 = Some(h5 as f32 / nf);
+                                stats.coco_r10 = Some(h10 as f32 / nf);
                             }
                         }
                     }
-                    if parts.is_empty() {
-                        continue;
-                    }
-                    let c_emb = noema_core::blend_unit_vecs(&parts, dim);
-                    vis_embs.push(v_emb);
-                    cap_embs.push(c_emb);
-                }
-                stats.coco_samples = vis_embs.len();
-                if vis_embs.len() >= 10 {
-                    let mut hit10 = 0usize;
-                    for (i, ve) in vis_embs.iter().enumerate() {
-                        let tgt = noema_core::cosine_similarity(ve, &cap_embs[i]);
-                        let higher = cap_embs
-                            .iter()
-                            .filter(|ce| noema_core::cosine_similarity(ve, ce) > tgt + 1e-6)
-                            .count();
-                        if higher < 10 {
-                            hit10 += 1;
-                        }
-                    }
-                    stats.coco_r10 = Some(hit10 as f32 / vis_embs.len() as f32);
                 }
             }
-        }
-        if encs.has_audio() {
-            if let Ok(ds) = Esc50Dataset::load(&ds_dir) {
-                let class_embs: Vec<Vec<f32>> = ds
-                    .categories
-                    .iter()
-                    .map(|c| {
-                        let norm = c.replace('_', " ");
-                        let mut parts: Vec<(&[f32], f32)> = Vec::new();
-                        for tok in noema_core::tokenize_words(&norm) {
-                            if let Some(hits) = engine.memory().lookup_lexeme(&en, &tok) {
-                                if let Some((cid, _)) = hits.first() {
-                                    if let Some(e) = engine.memory().concept_embedding(*cid) {
-                                        parts.push((e, 1.0));
-                                    }
+            if enc_ref.has_audio() {
+                if let Ok(ds) = Esc50Dataset::load(&ds_dir) {
+                    let cat_glosses: Vec<String> = ds
+                        .categories
+                        .iter()
+                        .map(|c| format!("{c} sound acoustic audio"))
+                        .collect();
+                    let class_embs: Vec<Vec<f32>> = if let Some(ref gm) = grounding_model {
+                        encode_raw_glosses_matrix(gm, &cat_glosses, &infer_device)
+                            .ok()
+                            .map(|flat| flat.chunks_exact(dim).map(l2_normalize).collect())
+                            .unwrap_or_default()
+                    } else {
+                        ds.categories
+                            .iter()
+                            .map(|c| blend_text_embedding(engine.memory(), &en, c, dim))
+                            .collect()
+                    };
+                    let test_clips: Vec<_> = ds.test.iter().take(100).collect();
+                    let mels: Vec<Vec<f32>> =
+                        test_clips.iter().map(|r| r.mel_40x64.clone()).collect();
+                    if !class_embs.is_empty() {
+                        if let Ok(Some(aud_embs)) = enc_ref.encode_mels_batch(&mels) {
+                            let mut total = 0usize;
+                            let mut top1 = 0usize;
+                            let mut top5 = 0usize;
+                            for (rec, a_emb) in test_clips.iter().zip(aud_embs.iter()) {
+                                if rec.target >= class_embs.len() {
+                                    continue;
+                                }
+                                let tgt = cosine_similarity(a_emb, &class_embs[rec.target]);
+                                let higher = class_embs
+                                    .iter()
+                                    .filter(|ce| cosine_similarity(a_emb, ce) > tgt + 1e-6)
+                                    .count();
+                                total += 1;
+                                if higher == 0 {
+                                    top1 += 1;
+                                }
+                                if higher < 5 {
+                                    top5 += 1;
                                 }
                             }
+                            stats.esc50_samples = total;
+                            if total > 0 {
+                                stats.esc50_top1 = Some(top1 as f32 / total as f32);
+                                stats.esc50_top5 = Some(top5 as f32 / total as f32);
+                            }
                         }
-                        if parts.is_empty() {
-                            deterministic_unit_vec(stable_hash(c.as_bytes()), dim)
-                        } else {
-                            noema_core::blend_unit_vecs(&parts, dim)
-                        }
-                    })
-                    .collect();
-                let mut total = 0usize;
-                let mut top1 = 0usize;
-                for rec in ds.test.iter().take(48) {
-                    let Ok((wav, sr)) = crate::perceptual::read_wav_mono(&rec.audio_path) else {
-                        continue;
-                    };
-                    let Ok(Some(a_emb)) = encs.encode_waveform(&wav, sr) else {
-                        continue;
-                    };
-                    let tgt = noema_core::cosine_similarity(&a_emb, &class_embs[rec.target]);
-                    let higher = class_embs
-                        .iter()
-                        .filter(|ce| noema_core::cosine_similarity(&a_emb, ce) > tgt + 1e-6)
-                        .count();
-                    total += 1;
-                    if higher == 0 {
-                        top1 += 1;
                     }
-                }
-                stats.esc50_samples = total;
-                if total > 0 {
-                    stats.esc50_top1 = Some(top1 as f32 / total as f32);
                 }
             }
         }
         Some(stats)
+    } else {
+        None
+    };
+
+    // Suite G: External published benchmarks (SimLex-999 EN/PT, WiC, SugarCrepe, FAIR bAbI).
+    let external = if cfg.include_external && cfg.benchmarks_dir.is_dir() {
+        let simlex = eval_simlex_benchmarks(
+            engine.memory(),
+            grounding_model.as_ref(),
+            &cfg.benchmarks_dir,
+            &infer_device,
+            dim,
+        );
+        let wic = eval_wic_benchmark(
+            engine.memory(),
+            grounding_model.as_ref(),
+            &cfg.benchmarks_dir,
+            &infer_device,
+            dim,
+        );
+        let sugarcrepe = match (encs.as_ref(), grounding_model.as_ref()) {
+            (Some(e), Some(gm)) if e.has_vision() => eval_sugarcrepe_benchmark(
+                e,
+                gm,
+                &cfg.benchmarks_dir,
+                &ds_dir.join("coco2017").join("val2017"),
+                &infer_device,
+                dim,
+                cfg.max_sugarcrepe_per_subset,
+            ),
+            _ => None,
+        };
+        let babi = eval_babi_benchmark(
+            engine,
+            &cfg.benchmarks_dir,
+            cfg.max_babi_per_task,
+            now_unix,
+        );
+        if simlex.is_some() || wic.is_some() || sugarcrepe.is_some() || babi.is_some() {
+            Some(ExternalBenchmarksStats {
+                simlex,
+                wic,
+                sugarcrepe,
+                babi,
+            })
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -715,8 +1019,688 @@ pub fn run_cognitive_eval(
         router_inner_voice,
         planning,
         perceptual,
+        external,
         composite_score,
         elapsed_secs: t0.elapsed().as_secs_f32(),
+    })
+}
+
+fn blend_text_embedding(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    text: &str,
+    dim: usize,
+) -> Vec<f32> {
+    let mut parts: Vec<(&[f32], f32)> = Vec::new();
+    for tok in tokenize_words(text) {
+        if let Some(hits) = memory.lookup_lexeme(lang, &tok) {
+            if let Some((cid, _)) = hits.first() {
+                if let Some(e) = memory.concept_embedding(*cid) {
+                    parts.push((e, 1.0));
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        deterministic_unit_vec(stable_hash(text.as_bytes()), dim)
+    } else {
+        noema_core::blend_unit_vecs(&parts, dim)
+    }
+}
+
+fn primary_concept_embedding<'a>(
+    memory: &'a AssociativeMemory,
+    lang: &LanguageTag,
+    surface: &str,
+) -> Option<&'a [f32]> {
+    let lower = surface.trim().to_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    for (cid, _) in memory.resolve_lexeme(lang, &lower) {
+        if memory.is_quarantined(cid) {
+            continue;
+        }
+        if let Some(emb) = memory.concept_embedding(cid) {
+            return Some(emb);
+        }
+    }
+    None
+}
+
+/// Computes Spearman rank correlation with exact average-rank tie handling.
+pub fn spearman_rho(xs: &[f32], ys: &[f32]) -> Option<f32> {
+    let n = xs.len().min(ys.len());
+    if n < 3 {
+        return None;
+    }
+    let rank_vec = |vals: &[f32]| -> Vec<f64> {
+        let mut idx: Vec<usize> = (0..n).collect();
+        idx.sort_by(|&a, &b| vals[a].total_cmp(&vals[b]));
+        let mut ranks = vec![0.0f64; n];
+        let mut i = 0usize;
+        while i < n {
+            let mut j = i + 1;
+            while j < n && (vals[idx[j]] - vals[idx[i]]).abs() <= 1e-12 {
+                j += 1;
+            }
+            let avg_rank = 0.5 * ((i + 1) as f64 + (j as f64));
+            for &pos in &idx[i..j] {
+                ranks[pos] = avg_rank;
+            }
+            i = j;
+        }
+        ranks
+    };
+    let rx = rank_vec(xs);
+    let ry = rank_vec(ys);
+    let mean_x = rx.iter().sum::<f64>() / n as f64;
+    let mean_y = ry.iter().sum::<f64>() / n as f64;
+    let mut num = 0.0f64;
+    let mut dx2 = 0.0f64;
+    let mut dy2 = 0.0f64;
+    for i in 0..n {
+        let a = rx[i] - mean_x;
+        let b = ry[i] - mean_y;
+        num += a * b;
+        dx2 += a * a;
+        dy2 += b * b;
+    }
+    let denom = (dx2 * dy2).sqrt();
+    if denom <= 1e-12 {
+        None
+    } else {
+        Some((num / denom) as f32)
+    }
+}
+
+fn eval_simlex_benchmarks(
+    memory: &AssociativeMemory,
+    grounding: Option<&ConceptualGroundingModel>,
+    bench_dir: &Path,
+    device: &Device,
+    dim: usize,
+) -> Option<SimLexEvalStats> {
+    let sl_dir = bench_dir.join("simlex999");
+    let en_path = sl_dir.join("SimLex-999.txt");
+    let pt_path = sl_dir.join("pt-simlex.dataset");
+    if !en_path.is_file() && !pt_path.is_file() {
+        return None;
+    }
+
+    let en = LanguageTag::en();
+    let pt = LanguageTag::pt();
+    let mut stats = SimLexEvalStats::default();
+
+    if let Ok(raw) = fs::read_to_string(&en_path) {
+        let mut pairs: Vec<(String, String, f32)> = Vec::new();
+        for (line_idx, line) in raw.lines().enumerate() {
+            if line_idx == 0 || line.trim().is_empty() {
+                continue;
+            }
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() >= 4 {
+                if let Ok(score) = cols[3].trim().parse::<f32>() {
+                    pairs.push((cols[0].trim().to_string(), cols[1].trim().to_string(), score));
+                }
+            }
+        }
+        stats.en_pairs_total = pairs.len();
+        let mut model_s = Vec::with_capacity(pairs.len());
+        let mut human_s = Vec::with_capacity(pairs.len());
+        for (w1, w2, gold) in &pairs {
+            if let (Some(e1), Some(e2)) = (
+                primary_concept_embedding(memory, &en, w1),
+                primary_concept_embedding(memory, &en, w2),
+            ) {
+                model_s.push(cosine_similarity(e1, e2));
+                human_s.push(*gold);
+            }
+        }
+        stats.en_pairs_matched = model_s.len();
+        stats.en_spearman_rho = spearman_rho(&model_s, &human_s);
+
+        if let Some(gm) = grounding {
+            let mut uniq: HashMap<String, usize> = HashMap::new();
+            let mut words: Vec<String> = Vec::new();
+            for (w1, w2, _) in &pairs {
+                for w in [w1, w2] {
+                    let low = w.to_lowercase();
+                    if !uniq.contains_key(&low) {
+                        uniq.insert(low.clone(), words.len());
+                        words.push(low);
+                    }
+                }
+            }
+            if let Ok(flat) = encode_raw_glosses_matrix(gm, &words, device) {
+                let embs: Vec<Vec<f32>> = flat.chunks_exact(dim).map(l2_normalize).collect();
+                let mut pm = Vec::with_capacity(pairs.len());
+                let mut ph = Vec::with_capacity(pairs.len());
+                for (w1, w2, gold) in &pairs {
+                    if let (Some(&i1), Some(&i2)) = (
+                        uniq.get(&w1.to_lowercase()),
+                        uniq.get(&w2.to_lowercase()),
+                    ) {
+                        if i1 < embs.len() && i2 < embs.len() {
+                            pm.push(cosine_similarity(&embs[i1], &embs[i2]));
+                            ph.push(*gold);
+                        }
+                    }
+                }
+                stats.en_projector_spearman_rho = spearman_rho(&pm, &ph);
+            }
+        }
+    }
+
+    if let Ok(raw) = fs::read_to_string(&pt_path) {
+        let mut pairs: Vec<(String, String, f32)> = Vec::new();
+        for line in raw.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = t.split(';').collect();
+            if cols.len() >= 4 {
+                if let Ok(score) = cols[3].trim().parse::<f32>() {
+                    pairs.push((cols[1].trim().to_string(), cols[2].trim().to_string(), score));
+                }
+            }
+        }
+        stats.pt_pairs_total = pairs.len();
+        let mut model_s = Vec::with_capacity(pairs.len());
+        let mut human_s = Vec::with_capacity(pairs.len());
+        for (w1, w2, gold) in &pairs {
+            if let (Some(e1), Some(e2)) = (
+                primary_concept_embedding(memory, &pt, w1),
+                primary_concept_embedding(memory, &pt, w2),
+            ) {
+                model_s.push(cosine_similarity(e1, e2));
+                human_s.push(*gold);
+            }
+        }
+        stats.pt_pairs_matched = model_s.len();
+        stats.pt_spearman_rho = spearman_rho(&model_s, &human_s);
+    }
+
+    Some(stats)
+}
+
+fn eval_wic_benchmark(
+    memory: &AssociativeMemory,
+    grounding: Option<&ConceptualGroundingModel>,
+    bench_dir: &Path,
+    device: &Device,
+    dim: usize,
+) -> Option<WicEvalStats> {
+    let wic_dir = bench_dir.join("wic");
+    let data_raw = fs::read_to_string(wic_dir.join("dev.data.txt")).ok()?;
+    let gold_raw = fs::read_to_string(wic_dir.join("dev.gold.txt")).ok()?;
+
+    let en = LanguageTag::en();
+    let mut rows: Vec<(String, String, String, bool)> = Vec::new();
+    for (dline, gline) in data_raw.lines().zip(gold_raw.lines()) {
+        let cols: Vec<&str> = dline.split('\t').collect();
+        let g = gline.trim();
+        if cols.len() < 5 || (g != "T" && g != "F") {
+            continue;
+        }
+        rows.push((
+            cols[0].trim().to_lowercase(),
+            cols[3].trim().to_string(),
+            cols[4].trim().to_string(),
+            g == "T",
+        ));
+    }
+    if rows.is_empty() {
+        return None;
+    }
+
+    let ctx_embs: Vec<(Vec<f32>, Vec<f32>)> = if let Some(gm) = grounding {
+        let mut all_sents = Vec::with_capacity(rows.len() * 2);
+        for (_, s1, s2, _) in &rows {
+            all_sents.push(s1.clone());
+            all_sents.push(s2.clone());
+        }
+        if let Ok(flat) = encode_raw_glosses_matrix(gm, &all_sents, device) {
+            let vecs: Vec<Vec<f32>> = flat.chunks_exact(dim).map(l2_normalize).collect();
+            vecs.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| (pair[0].clone(), pair[1].clone()))
+                .collect()
+        } else {
+            rows.iter()
+                .map(|(_, s1, s2, _)| {
+                    (
+                        blend_text_embedding(memory, &en, s1, dim),
+                        blend_text_embedding(memory, &en, s2, dim),
+                    )
+                })
+                .collect()
+        }
+    } else {
+        rows.iter()
+            .map(|(_, s1, s2, _)| {
+                (
+                    blend_text_embedding(memory, &en, s1, dim),
+                    blend_text_embedding(memory, &en, s2, dim),
+                )
+            })
+            .collect()
+    };
+
+    let mut correct = 0usize;
+    let mut multi_total = 0usize;
+    let mut multi_correct = 0usize;
+    for ((target, _, _, gold_same), (c1, c2)) in rows.iter().zip(ctx_embs.iter()) {
+        let senses = memory.all_senses_for(&en, target);
+        let pred_same = if senses.len() >= 2 {
+            let r1 = memory.resolve_lexeme_in_context(&en, target, None, c1, &[]);
+            let r2 = memory.resolve_lexeme_in_context(&en, target, None, c2, &[]);
+            if let (Some(&(cid1, _, _)), Some(&(cid2, _, _))) = (r1.first(), r2.first()) {
+                let p = cid1 == cid2;
+                multi_total += 1;
+                if p == *gold_same {
+                    multi_correct += 1;
+                }
+                p
+            } else {
+                cosine_similarity(c1, c2) >= 0.42
+            }
+        } else {
+            cosine_similarity(c1, c2) >= 0.42
+        };
+        if pred_same == *gold_same {
+            correct += 1;
+        }
+    }
+
+    Some(WicEvalStats {
+        total: rows.len(),
+        accuracy: correct as f32 / rows.len() as f32,
+        multi_sense_pairs: multi_total,
+        multi_sense_accuracy: (multi_total > 0).then(|| multi_correct as f32 / multi_total as f32),
+    })
+}
+
+#[derive(Deserialize)]
+struct SugarCrepeEntry {
+    filename: String,
+    caption: String,
+    negative_caption: String,
+}
+
+fn eval_sugarcrepe_benchmark(
+    encs: &NeuralPerceptualEncoders,
+    grounding: &ConceptualGroundingModel,
+    bench_dir: &Path,
+    coco_val_dir: &Path,
+    device: &Device,
+    dim: usize,
+    max_per_subset: usize,
+) -> Option<SugarCrepeEvalStats> {
+    let sc_dir = bench_dir.join("sugarcrepe");
+    if !sc_dir.is_dir() || !coco_val_dir.is_dir() {
+        return None;
+    }
+
+    let subsets = [
+        "replace_obj",
+        "replace_att",
+        "replace_rel",
+        "swap_obj",
+        "swap_att",
+        "add_obj",
+        "add_att",
+    ];
+    let cap = max_per_subset.max(1);
+    let mut items: Vec<(String, PathBuf, String, String)> = Vec::new();
+    let mut uniq_paths: HashMap<PathBuf, usize> = HashMap::new();
+    let mut ordered_paths: Vec<PathBuf> = Vec::new();
+
+    for &subset in &subsets {
+        let p = sc_dir.join(format!("{subset}.json"));
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(map) = serde_json::from_str::<HashMap<String, SugarCrepeEntry>>(&raw) else {
+            continue;
+        };
+        let mut keyed: Vec<(usize, SugarCrepeEntry)> = map
+            .into_iter()
+            .filter_map(|(k, v)| k.parse::<usize>().ok().map(|n| (n, v)))
+            .collect();
+        keyed.sort_by_key(|(n, _)| *n);
+        let mut taken = 0usize;
+        for (_, entry) in keyed {
+            if taken >= cap {
+                break;
+            }
+            let img_path = coco_val_dir.join(&entry.filename);
+            if !img_path.is_file() {
+                continue;
+            }
+            if !uniq_paths.contains_key(&img_path) {
+                uniq_paths.insert(img_path.clone(), ordered_paths.len());
+                ordered_paths.push(img_path.clone());
+            }
+            items.push((
+                subset.to_string(),
+                img_path,
+                entry.caption,
+                entry.negative_caption,
+            ));
+            taken += 1;
+        }
+    }
+    if items.is_empty() || ordered_paths.is_empty() {
+        return None;
+    }
+
+    // Parallel CPU decode -> 128x128 CHW (capped at 4 workers for Strix Halo RAM safety).
+    let num_workers = 4usize.min(ordered_paths.len()).max(1);
+    let chunk_size = ordered_paths.len().div_ceil(num_workers);
+    let decoded: Vec<Option<Vec<f32>>> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for chunk in ordered_paths.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                chunk
+                    .iter()
+                    .map(|p| RgbImageFrame::from_file(p).ok().map(|rgb| rgb_frame_to_chw(&rgb)))
+                    .collect::<Vec<_>>()
+            }));
+        }
+        let mut all = Vec::with_capacity(ordered_paths.len());
+        for h in handles {
+            if let Ok(local) = h.join() {
+                all.extend(local);
+            }
+        }
+        all
+    });
+
+    let mut img_embs: Vec<Option<Vec<f32>>> = vec![None; ordered_paths.len()];
+    let mut batch_chws: Vec<Vec<f32>> = Vec::with_capacity(64);
+    let mut batch_idxs: Vec<usize> = Vec::with_capacity(64);
+    let flush_img_batch = |chws: &mut Vec<Vec<f32>>,
+                           idxs: &mut Vec<usize>,
+                           out: &mut [Option<Vec<f32>>]| {
+        if chws.is_empty() {
+            return;
+        }
+        if let Ok(Some(embs)) = encs.encode_chw_batch(chws) {
+            for (idx, emb) in idxs.iter().copied().zip(embs) {
+                if let Some(slot) = out.get_mut(idx) {
+                    *slot = Some(l2_normalize(&emb));
+                }
+            }
+        }
+        chws.clear();
+        idxs.clear();
+    };
+    for (idx, opt_chw) in decoded.into_iter().enumerate() {
+        if let Some(chw) = opt_chw {
+            batch_chws.push(chw);
+            batch_idxs.push(idx);
+            if batch_chws.len() >= 64 {
+                flush_img_batch(&mut batch_chws, &mut batch_idxs, &mut img_embs);
+            }
+        }
+    }
+    flush_img_batch(&mut batch_chws, &mut batch_idxs, &mut img_embs);
+
+    let mut all_caps = Vec::with_capacity(items.len() * 2);
+    for (_, _, pos, neg) in &items {
+        all_caps.push(pos.clone());
+        all_caps.push(neg.clone());
+    }
+    let cap_flat = encode_raw_glosses_matrix(grounding, &all_caps, device).ok()?;
+    let cap_vecs: Vec<Vec<f32>> = cap_flat.chunks_exact(dim).map(l2_normalize).collect();
+
+    let mut sub_hits: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut total_hits = 0usize;
+    let mut total_pairs = 0usize;
+    let mut swap_h = (0usize, 0usize);
+    let mut rep_h = (0usize, 0usize);
+    let mut add_h = (0usize, 0usize);
+
+    for (i, (subset, img_path, _, _)) in items.iter().enumerate() {
+        let Some(&p_idx) = uniq_paths.get(img_path) else {
+            continue;
+        };
+        let Some(Some(z_img)) = img_embs.get(p_idx) else {
+            continue;
+        };
+        let Some(z_pos) = cap_vecs.get(i * 2) else {
+            continue;
+        };
+        let Some(z_neg) = cap_vecs.get(i * 2 + 1) else {
+            continue;
+        };
+        let ok = cosine_similarity(z_img, z_pos) > cosine_similarity(z_img, z_neg);
+        total_pairs += 1;
+        if ok {
+            total_hits += 1;
+        }
+        let e = sub_hits.entry(subset.clone()).or_insert((0, 0));
+        e.1 += 1;
+        if ok {
+            e.0 += 1;
+        }
+        if subset.starts_with("swap_") {
+            swap_h.1 += 1;
+            if ok {
+                swap_h.0 += 1;
+            }
+        } else if subset.starts_with("replace_") {
+            rep_h.1 += 1;
+            if ok {
+                rep_h.0 += 1;
+            }
+        } else if subset.starts_with("add_") {
+            add_h.1 += 1;
+            if ok {
+                add_h.0 += 1;
+            }
+        }
+    }
+    if total_pairs == 0 {
+        return None;
+    }
+
+    let subset_accuracies: BTreeMap<String, f32> = sub_hits
+        .into_iter()
+        .filter(|(_, (_, tot))| *tot > 0)
+        .map(|(k, (h, tot))| (k, h as f32 / tot as f32))
+        .collect();
+
+    Some(SugarCrepeEvalStats {
+        total_pairs,
+        overall_accuracy: total_hits as f32 / total_pairs as f32,
+        swap_accuracy: (swap_h.1 > 0).then(|| swap_h.0 as f32 / swap_h.1 as f32),
+        replace_accuracy: (rep_h.1 > 0).then(|| rep_h.0 as f32 / rep_h.1 as f32),
+        add_accuracy: (add_h.1 > 0).then(|| add_h.0 as f32 / add_h.1 as f32),
+        subset_accuracies,
+    })
+}
+
+fn build_babi_scratch_memory(dim: usize) -> AssociativeMemory {
+    let mut mem = seed_english_lexicon(dim);
+    let en = LanguageTag::en();
+    let vocab = [
+        ("mary", SemanticCategory::LivingBeing, PartOfSpeech::Noun),
+        ("john", SemanticCategory::LivingBeing, PartOfSpeech::Noun),
+        ("sandra", SemanticCategory::LivingBeing, PartOfSpeech::Noun),
+        ("daniel", SemanticCategory::LivingBeing, PartOfSpeech::Noun),
+        ("bill", SemanticCategory::LivingBeing, PartOfSpeech::Noun),
+        ("fred", SemanticCategory::LivingBeing, PartOfSpeech::Noun),
+        ("julie", SemanticCategory::LivingBeing, PartOfSpeech::Noun),
+        ("kitchen", SemanticCategory::Location, PartOfSpeech::Noun),
+        ("garden", SemanticCategory::Location, PartOfSpeech::Noun),
+        ("bathroom", SemanticCategory::Location, PartOfSpeech::Noun),
+        ("hallway", SemanticCategory::Location, PartOfSpeech::Noun),
+        ("bedroom", SemanticCategory::Location, PartOfSpeech::Noun),
+        ("office", SemanticCategory::Location, PartOfSpeech::Noun),
+        ("cinema", SemanticCategory::Location, PartOfSpeech::Noun),
+        ("park", SemanticCategory::Location, PartOfSpeech::Noun),
+        ("school", SemanticCategory::Location, PartOfSpeech::Noun),
+        ("football", SemanticCategory::PhysicalObject, PartOfSpeech::Noun),
+        ("milk", SemanticCategory::PhysicalObject, PartOfSpeech::Noun),
+        ("apple", SemanticCategory::PhysicalObject, PartOfSpeech::Noun),
+        ("morning", SemanticCategory::Abstract, PartOfSpeech::Noun),
+        ("afternoon", SemanticCategory::Abstract, PartOfSpeech::Noun),
+        ("evening", SemanticCategory::Abstract, PartOfSpeech::Noun),
+        ("yesterday", SemanticCategory::Abstract, PartOfSpeech::Noun),
+    ];
+    for (w, cat, pos) in vocab {
+        if mem.resolve_lexeme(&en, w).is_empty() {
+            let emb = deterministic_unit_vec(stable_hash(format!("babi:{w}").as_bytes()), dim);
+            if let Ok(cid) = mem.insert_concept(cat, pos, Some(format!("babi {w}")), emb, None, 0) {
+                mem.bind_lexeme_hebbian(w, en.clone(), cid, 0.95);
+            }
+        }
+    }
+    mem
+}
+
+fn answer_contains_word(answer: &str, gold: &str) -> bool {
+    let g = gold.trim().to_lowercase();
+    if g.is_empty() {
+        return false;
+    }
+    tokenize_words(answer).iter().any(|t| t == &g)
+}
+
+fn eval_babi_benchmark(
+    live_engine: &CognitiveEngine,
+    bench_dir: &Path,
+    max_per_task: usize,
+    now_unix: u64,
+) -> Option<BabiEvalStats> {
+    let babi_dir = bench_dir.join("babi");
+    if !babi_dir.is_dir() {
+        return None;
+    }
+    let task_files = [
+        ("qa1", "qa1_single-supporting-fact_test.txt"),
+        ("qa2", "qa2_two-supporting-facts_test.txt"),
+        ("qa11", "qa11_basic-coreference_test.txt"),
+        ("qa14", "qa14_time-reasoning_test.txt"),
+    ];
+
+    let dim = live_engine.memory().dim();
+    let ws_cfg = WorkspaceConfig {
+        dim,
+        ..live_engine.workspace_config().clone()
+    };
+    let dev = Device::flex();
+    let base_model = live_engine.model().clone().valid().to_device(&dev);
+    let en = LanguageTag::en();
+    let cap = max_per_task.max(1);
+
+    let mut tasks_out = Vec::new();
+    let mut total_q = 0usize;
+    let mut total_strict = 0usize;
+    let mut total_rec5 = 0usize;
+
+    for &(task_name, fname) in &task_files {
+        let Ok(raw) = fs::read_to_string(babi_dir.join(fname)) else {
+            continue;
+        };
+        let mut scratch = CognitiveEngine::new(
+            base_model.clone(),
+            build_babi_scratch_memory(dim),
+            ws_cfg.clone(),
+            dev.clone(),
+        );
+        scratch.set_host_fast_path(true);
+
+        let mut q_count = 0usize;
+        let mut strict_hits = 0usize;
+        let mut rec5_hits = 0usize;
+
+        for line in raw.lines() {
+            if q_count >= cap {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((num_str, rest)) = trimmed.split_once(' ') else {
+                continue;
+            };
+            let Ok(line_num) = num_str.parse::<usize>() else {
+                continue;
+            };
+            if line_num == 1 {
+                scratch = CognitiveEngine::new(
+                    base_model.clone(),
+                    build_babi_scratch_memory(dim),
+                    ws_cfg.clone(),
+                    dev.clone(),
+                );
+                scratch.set_host_fast_path(true);
+            }
+            if let Some((q_part, tail)) = rest.split_once('\t') {
+                let gold = tail.split('\t').next().unwrap_or("").trim().to_lowercase();
+                if gold.is_empty() {
+                    continue;
+                }
+                q_count += 1;
+                if let Some(res) = try_answer_memory_query_at(
+                    scratch.memory(),
+                    &en,
+                    q_part.trim(),
+                    now_unix + q_count as u64,
+                ) {
+                    if res.grounded && answer_contains_word(&res.answer, &gold) {
+                        strict_hits += 1;
+                    }
+                }
+                if let Ok(tel) = scratch.step(SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: q_part.trim().to_string(),
+                }) {
+                    let hit_rec5 = tel
+                        .active_concepts
+                        .iter()
+                        .take(5)
+                        .chain(tel.recalled_associations.iter().take(5))
+                        .any(|(_, lbl, _)| answer_contains_word(lbl, &gold));
+                    if hit_rec5 {
+                        rec5_hits += 1;
+                    }
+                }
+            } else {
+                let _ = scratch.step(SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: rest.trim().to_string(),
+                });
+            }
+        }
+
+        if q_count > 0 {
+            total_q += q_count;
+            total_strict += strict_hits;
+            total_rec5 += rec5_hits;
+            tasks_out.push(BabiTaskStats {
+                task_name: task_name.to_string(),
+                questions: q_count,
+                strict_qa_accuracy: strict_hits as f32 / q_count as f32,
+                recall_top5_accuracy: rec5_hits as f32 / q_count as f32,
+            });
+        }
+    }
+
+    if total_q == 0 {
+        return None;
+    }
+    Some(BabiEvalStats {
+        total_questions: total_q,
+        overall_strict_qa_accuracy: total_strict as f32 / total_q as f32,
+        overall_recall_top5_accuracy: total_rec5 as f32 / total_q as f32,
+        tasks: tasks_out,
     })
 }
 
@@ -757,8 +1741,9 @@ mod tests {
         let eval_cfg = EvalConfig {
             session_label: "unit_test".to_string(),
             include_perceptual: false,
+            include_external: false,
             plan_steps: 20,
-            data_root: PathBuf::from("data"),
+            ..EvalConfig::default()
         };
         let rep = run_cognitive_eval(&mut engine, &eval_cfg).expect("eval report");
         assert!(rep.world_model.idle_finite_bounded);
@@ -771,5 +1756,102 @@ mod tests {
         let diff = rep.format_diff(&rep);
         assert!(diff.contains("Composite:"));
         assert!(rep.format_summary().contains("Noema Cognitive Eval Scorecard"));
+    }
+
+    #[test]
+    fn spearman_rank_correlation_handles_ties_and_monotonic_orders() {
+        let xs = [1.0f32, 2.0, 2.0, 4.0, 5.0];
+        let ys = [10.0f32, 20.0, 20.0, 40.0, 50.0];
+        let rho_pos = spearman_rho(&xs, &ys).expect("pos rho");
+        assert!((rho_pos - 1.0).abs() < 1e-5, "expected +1.0, got {rho_pos}");
+
+        let rev = [-10.0f32, -20.0, -20.0, -40.0, -50.0];
+        let rho_neg = spearman_rho(&xs, &rev).expect("neg rho");
+        assert!((rho_neg + 1.0).abs() < 1e-5, "expected -1.0, got {rho_neg}");
+    }
+
+    #[test]
+    fn external_eval_parsers_score_synthetic_simlex_wic_and_babi_cleanly() {
+        let tmp = std::env::temp_dir().join(format!(
+            "noema_eval_v2_external_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("simlex999")).expect("mkdir simlex");
+        fs::create_dir_all(tmp.join("wic")).expect("mkdir wic");
+        fs::create_dir_all(tmp.join("babi")).expect("mkdir babi");
+
+        fs::write(
+            tmp.join("simlex999/SimLex-999.txt"),
+            "word1\tword2\tPOS\tSimLex999\ndog\tforest\tN\t1.0\ndog\tsun\tN\t2.0\nforest\triver\tN\t8.5\ndog\triver\tN\t4.0\n",
+        )
+        .expect("write en simlex");
+        fs::write(
+            tmp.join("simlex999/pt-simlex.dataset"),
+            "#id;word1;word2;score;\n0;cão;floresta;2.0;\n1;cão;rio;3.5;\n2;floresta;rio;8.0;\n",
+        )
+        .expect("write pt simlex");
+        fs::write(
+            tmp.join("wic/dev.data.txt"),
+            "dog\tN\t0-0\tdog near forest\tdog near river\nforest\tN\t0-0\tforest river\tsun dog\n",
+        )
+        .expect("write wic data");
+        fs::write(tmp.join("wic/dev.gold.txt"), "T\nF\n").expect("write wic gold");
+        fs::write(
+            tmp.join("babi/qa1_single-supporting-fact_test.txt"),
+            "1 Mary moved to the kitchen.\n2 John went to the garden.\n3 Where is Mary?\tkitchen\t1\n",
+        )
+        .expect("write babi qa1");
+
+        let dim = 32;
+        let device = Device::flex();
+        let cfg = WorkspaceConfig {
+            dim,
+            ..WorkspaceConfig::default()
+        };
+        let model = WorkspaceModel::new(&cfg, &device);
+        let mut mem = AssociativeMemory::new(dim);
+        for (w, lang, cat, def) in [
+            ("dog", LanguageTag::en(), SemanticCategory::PhysicalObject, "a domestic mammal"),
+            ("cão", LanguageTag::pt(), SemanticCategory::PhysicalObject, "um mamífero doméstico"),
+            ("forest", LanguageTag::en(), SemanticCategory::Location, "a dense wood of trees"),
+            ("floresta", LanguageTag::pt(), SemanticCategory::Location, "uma mata densa"),
+            ("river", LanguageTag::en(), SemanticCategory::Location, "a flowing stream of water"),
+            ("rio", LanguageTag::pt(), SemanticCategory::Location, "um curso de água"),
+            ("sun", LanguageTag::en(), SemanticCategory::PhysicalObject, "a bright star"),
+            ("rain", LanguageTag::en(), SemanticCategory::Abstract, "water falling from clouds"),
+        ] {
+            let emb = deterministic_unit_vec(stable_hash(w.as_bytes()), dim);
+            let cid = mem
+                .insert_concept(cat, PartOfSpeech::Noun, Some(def.to_string()), emb, None, 0)
+                .expect("insert");
+            mem.bind_lexeme_hebbian(w, lang, cid, 0.95);
+        }
+        let mut engine = CognitiveEngine::new(model, mem, cfg, device);
+        let eval_cfg = EvalConfig {
+            session_label: "ext_unit".to_string(),
+            include_perceptual: false,
+            include_external: true,
+            plan_steps: 10,
+            data_root: tmp.clone(),
+            benchmarks_dir: tmp.clone(),
+            max_sugarcrepe_per_subset: 5,
+            max_babi_per_task: 5,
+        };
+        let rep = run_cognitive_eval(&mut engine, &eval_cfg).expect("eval ext");
+        let ext = rep.external.as_ref().expect("external stats present");
+        let sl = ext.simlex.as_ref().expect("simlex");
+        assert_eq!(sl.en_pairs_matched, 4);
+        assert_eq!(sl.pt_pairs_matched, 3);
+        assert!(sl.en_spearman_rho.is_some());
+        assert!(sl.pt_spearman_rho.is_some());
+        let wic = ext.wic.as_ref().expect("wic");
+        assert_eq!(wic.total, 2);
+        let babi = ext.babi.as_ref().expect("babi");
+        assert_eq!(babi.total_questions, 1);
+        assert!(rep.format_summary().contains("Suite G Sim:"));
+        assert!(rep.format_summary().contains("Suite G WiC:"));
+        assert!(rep.format_summary().contains("Suite G bAbI:"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

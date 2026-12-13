@@ -54,8 +54,10 @@ pub use embodied::{
 };
 pub use engine::{CognitiveEngine, LatentReasoningTrace};
 pub use eval::{
-    CoreV2HealthStats, EvalConfig, EvalReport, PerceptualEvalStats, PlanningEvalStats,
-    QaEvalStats, RecallHygieneStats, RouterAndInnerVoiceStats, run_cognitive_eval,
+    BabiEvalStats, BabiTaskStats, CoreV2HealthStats, EvalConfig, EvalReport,
+    ExternalBenchmarksStats, PerceptualEvalStats, PlanningEvalStats, QaEvalStats,
+    RecallHygieneStats, RouterAndInnerVoiceStats, SimLexEvalStats, SugarCrepeEvalStats,
+    WicEvalStats, run_cognitive_eval, spearman_rho,
 };
 pub use frame_learner::{
     FrameTrainReport, LanguageFrameModel, SyntacticFrameLearner, TARGET_CATEGORIES,
