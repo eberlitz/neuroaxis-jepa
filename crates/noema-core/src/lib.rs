@@ -402,7 +402,7 @@ impl fmt::Display for PolicyActionKind {
 }
 
 /// Metadata for a conceptual node stored in `noema-memory`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConceptNode {
     pub id: ConceptId,
     pub category: SemanticCategory,
@@ -419,6 +419,34 @@ pub struct ConceptNode {
     pub origin_modality: Option<ModalityId>,
     #[serde(default)]
     pub nameless: bool,
+    /// Number of spaced retrieval/activation exercises accumulated across distinct epochs (`R-051`).
+    #[serde(default)]
+    pub exercise_count: u32,
+    /// Last epoch at which this concept was exercised (`R-051`).
+    #[serde(default)]
+    pub last_exercised_epoch: u64,
+    /// Long-term memory stability / storage strength (`>= 1.0`, growing with spaced exercise).
+    #[serde(default = "default_one_f32")]
+    pub stability: f32,
+}
+
+impl ConceptNode {
+    /// Returns this concept's epistemic entrenchment score (`R-049`, Gärdenfors & Makinson 1988):
+    /// foundational dictionary anchors and frequently spaced-exercised concepts carry high
+    /// entrenchment, while provisional / newly induced concepts remain easy to revise.
+    pub fn epistemic_entrenchment(&self) -> f32 {
+        let base = self.stability.max(1.0) + 0.6 * (1.0 + self.exercise_count as f32).ln();
+        let with_anchor = if self.synset_key.is_some() {
+            base + 4.0
+        } else {
+            base
+        };
+        if self.provisional {
+            with_anchor * 0.4
+        } else {
+            with_anchor
+        }
+    }
 }
 
 /// External or empty sensory input received at the start of an epoch.
@@ -569,6 +597,15 @@ pub enum CognitiveAction {
     EmitConceptualResponse {
         active_concepts: Vec<ConceptId>,
         summary: String,
+    },
+    /// Revise a stored concept's belief (category/POS) after trusted teaching or corroborated
+    /// spaced counter-evidence overcomes its epistemic entrenchment (`M36`, `R-049`, `R-050`).
+    ReviseBelief {
+        concept: ConceptId,
+        surface: String,
+        old_category: SemanticCategory,
+        new_category: SemanticCategory,
+        reason: String,
     },
 }
 

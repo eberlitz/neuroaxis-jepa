@@ -75,6 +75,12 @@ pub struct ConceptInspection {
     pub neighbors: Vec<(ConceptId, String, f32)>,
     #[serde(default)]
     pub alternate_senses: Vec<(ConceptId, String, String)>,
+    #[serde(default)]
+    pub exercise_count: u32,
+    #[serde(default)]
+    pub stability: f32,
+    #[serde(default)]
+    pub entrenchment: f32,
 }
 
 /// Serializable snapshot of `CognitiveEngine` memory, plasticity, and per-domain retention state.
@@ -583,6 +589,7 @@ impl RuntimeWorkerState {
                     | CognitiveAction::AskQuestion { .. }
                     | CognitiveAction::PruneQuarantine { .. }
                     | CognitiveAction::SleepRetentionCheck { .. }
+                    | CognitiveAction::ReviseBelief { .. }
             )
         });
         if mem.concept_count() <= 16_384 || self.total_ticks <= 1 || structural_change {
@@ -1020,6 +1027,10 @@ impl RuntimeWorkerState {
                             }
                         }
                     }
+                    let (exercise_count, stability, entrenchment) = mem
+                        .concept(cid)
+                        .map(|n| (n.exercise_count, n.stability, n.epistemic_entrenchment()))
+                        .unwrap_or((0, 1.0, 1.0));
                     ConceptInspection {
                         concept_id: cid,
                         label: mem.label_for(cid, &cur_lang),
@@ -1031,6 +1042,9 @@ impl RuntimeWorkerState {
                         relations,
                         neighbors,
                         alternate_senses,
+                        exercise_count,
+                        stability,
+                        entrenchment,
                     }
                 });
                 let _ = reply.send(res);

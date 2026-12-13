@@ -261,6 +261,27 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 | **`noema-cli eval --compare baseline0`** | **`100.0 -> 100.0` (`0` regressions**, `10.95 s`, `H=3 Plan 1.095 ms`, `bAbI strict_qa 50.00% -> 81.88%`) |
 | **`noema-inspector --smoke-test`** | PASS (`step_ms=7.15 ms`, embodied + session persistence verified) |
 
+### 2026-12-13 — Milestone 36: AGM Belief Revision, Memory Reconsolidation & Spaced-Repetition Stability
+
+**Built**
+- **Epistemic Entrenchment, Spaced Exercise & Reconsolidation (`noema-core`, `noema-memory`):** → `D-017` (`R-049`, `R-050`, `R-051`)
+  - Extended `ConceptNode` (`exercise_count`, `last_exercised_epoch`, `stability`, `epistemic_entrenchment()`) and `ConceptRelation` (`stability`, `epistemic_entrenchment()`) with `#[serde(default)]` for 100% CBOR-v4 / WAL backwards-compatibility, plus `CognitiveAction::ReviseBelief`.
+  - **Spaced Retrieval Practice (`R-051`):** `touch_concept_sighting` and `learn_relation_with_source_status` grow long-term `stability` sublinearly only across spaced epochs (`gap >= 2`), modulating sleep decay in `prune_relations_in_sleep` so exercised knowledge persists longer while unexercised weak claims decay away.
+  - **Direct & Contextual Reconsolidation (`R-049`, `R-050`):** Trusted `HumanDirect` `Hypernym` teaching (`"eduardo is a person"`) reconsolidates non-foundational runtime-induced concepts' `category`/`pos` in place (`Action/Verb -> LivingBeing/Noun`) and weakens competing low-entrenchment `Corpus` hypernyms; `record_category_evidence` (wired into `SyntacticRelationalSpecialist` Pass 1d) accumulates spaced contextual counter-evidence to revise mis-induced concepts even without explicit `"is a"` teaching, while protecting grounded WordNet synsets (`is_grounded_lexicon_concept`).
+  - **Fake-News Contraction vs. Foundational Protection (`R-049`):** `contradict_relation_with_source` protects `Dictionary` and high-entrenchment (`>= 4.0`) relations from single noisy `Corpus` contradictions while retracting low-entrenchment fake-news claims cleanly.
+- **UI/Inspector/CLI & Tests:** Exposed `exercise_count`/`stability`/`entrenchment` in `ConceptInspection`, wired `ReviseBelief` telemetry into `web_cockpit.rs` / `noema-inspector` / `noema-cli`, added 4-act `noema-cli belief-demo`, and added `+5` unit tests (`258 -> 263` total workspace tests).
+
+**Measured (Radeon 8060S Vulkan, `--release --offline`, 0 clippy warnings, `263/263` tests)**
+
+| Verification | Result |
+|---|---|
+| **`belief-demo` Act 1 (Definitional Reconsolidation)** | `'eduardo'` `Action -> LivingBeing (Noun)`, `revised=true` on `"eduardo is a person"` |
+| **`belief-demo` Act 2 (Spaced Contextual Revision)** | `'kestrelin'` Sighting #1 (`epoch 4`): `None` → Sighting #2 (`epoch 9`): `Action -> PhysicalObject (Noun)` |
+| **`belief-demo` Act 3 (Fake News vs Foundational)** | `Dictionary` survived 1 `Corpus` contradiction=`true` \| Fake-news `Corpus` claim retracted=`true` |
+| **`belief-demo` Act 4 (Spaced vs Massed Stability)** | Spaced (6 epochs): `stability=3.757, entrenchment=4.925` vs Massed (1 epoch): `1.568 / 1.984` |
+| **`noema-cli eval --compare baseline0`** | **`100.0 -> 100.0` (`0` regressions**, `11.29 s`, `data/sessions/live/memory.cbor` loaded in `0.23 s`, `bAbI strict_qa=81.88%`) |
+| **`noema-inspector --smoke-test`** | PASS (`step_ms=6.32 ms`, embodied + session persistence verified) |
+
 ---
 
 ## 2. Decisions
@@ -320,6 +341,9 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 ### D-016 — Post-Hoc Menon Logit Adjustment (`R-047`) & Selective Copular Abstention (`R-048`) in `SyntacticFrameLearner`
 - **Why:** Long online curriculum streams accumulate severe class-count skew in `frame_learner.json` (`en`: `Action` `303k` vs `Property` `28k`, `bias[Action]=+1.556`; `pt`: `Location` `158k` vs `Property` `359`, `bias[Location]=+2.420`), causing bare copular proper names like `"my name is eduardo"` to be misclassified as `Action`. Applying post-hoc Menon et al. (ICLR 2021) prior logit adjustment (`-clamp(log_pi - mean_log_pi, -2.2, 2.2)`) on skewed online models (`obs >= 500`, `max >= 3 * min`) immediately debiases existing checkpoints without retraining, while Geifman & El-Yaniv (NeurIPS 2017) selective abstention on bare copular predicates (`best_prob >= 0.62`, `margin >= 0.25`, `H_norm <= 0.68`, plus participle guard for `Action`) leaves ambiguous names provisional (`Unknown`) while preserving `Property` adjectives (`"pluvish"`, `0.989`).
 
+### D-017 — AGM Epistemic Entrenchment, Memory Reconsolidation & Spaced-Repetition Stability (`R-049..R-051`)
+- **Why:** Previously, a mis-induced concept kept its wrong `category`/`pos` forever and all corpus relations decayed at the same rate regardless of rehearsal. Grounding belief revision in AGM epistemic entrenchment (`R-049`), reconsolidation under reactivation + prediction error (`R-050`), and spaced retrieval-practice stability (`R-051`) lets `noema` revise mistakes (both via teaching like `"eduardo is a person"` and via repeated spaced contextual evidence) and retract fake news, while foundational dictionary anchors and heavily exercised knowledge resist single-shot noise and persist longer across sleep.
+
 ---
 
 ## 3. References
@@ -376,6 +400,9 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 | R-046 | DreamCoder (Ellis et al., PLDI 2021) / GFlowNets (Bengio et al., JMLR 2023) / Concept Leakage (Mahinpei et al., 2021) | PLDI 2021 / JMLR 2023 | ✅ | Wake-sleep abstraction compression & `[counterpoint]` discrete concept gating (M34) |
 | R-047 | Long-Tail Learning via Logit Adjustment (Menon et al.) | ICLR 2021 (`arXiv:2007.07314`) | ✅ | Post-hoc prior logit adjustment for skewed online `SyntacticFrameLearner` (`D-016`) |
 | R-048 | Selective Classification for Deep Neural Networks (Geifman & El-Yaniv) | NeurIPS 2017 (`arXiv:1705.08500`) | ✅ | Epistemic abstention (reject option) on ambiguous bare copular predicates (`D-016`) |
+| R-049 | On the Logic of Theory Change (Alchourrón, Gärdenfors & Makinson) / Epistemic Entrenchment (Gärdenfors & Makinson) | *J. Symbolic Logic* 1985 / *TARK* 1988 | ✅ | AGM belief contraction/revision & epistemic entrenchment (`M36`, `D-017`) |
+| R-050 | An Update on Memory Reconsolidation Updating (Lee, Nader & Schiller; cf. Nader et al., *Nature* 2000) | *Trends in Cognitive Sciences* 2017 | ✅ | Reactivation + prediction-error belief reconsolidation in place (`M36`, `D-017`) |
+| R-051 | Test-Enhanced Learning (Roediger & Karpicke) / Distributed Practice (Cepeda et al.) / New Theory of Disuse (Bjork & Bjork) | *Psych. Science* 2006 / *Psych. Bull.* 2006 / 1992 | ✅ | Spaced retrieval-practice stability & slower forgetting for exercised knowledge (`M36`, `D-017`) |
 
 ---
 
@@ -390,3 +417,4 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 - [x] **M33:** Two-Plane System 1 (Non-Learning) / System 2 (Deliberate Learning: `s1s2-demo` 5/5 acts pass, `0.42–1.03 µs` S1 latency, `100.0%` S2→S1 compile agreement, parallel S1+S2 + NMI preemption, `244/244` tests, `0` eval regressions).
 - [x] **M34:** Language-Agnostic Self-Learning & Abstract Reasoning Over Concepts (`reason-demo` 5/5 acts pass, unseen `'kl'` acquired via Pivots+CSLS+Morphology, `FAIR bAbI strict_qa 50.00% -> 81.88%` [`qa1=100.0%`, `qa2=100.0%`, `qa11=77.5%`, `qa14=50.0%`], `252/252` tests, `0` eval regressions).
 - [x] **M35:** Zero-GPU Web Thinking-Flow Cockpit (`noema ui` + `ui-demo` 5/5 acts pass, pure-Rust HTTP/SSE over Unix IPC at `0.0 MiB` extra VRAM, `257/257` tests, `0` eval regressions).
+- [x] **M36:** AGM Belief Revision, Memory Reconsolidation & Spaced-Repetition Stability (`belief-demo` 4/4 acts pass, `'eduardo'` `Action -> LivingBeing`, spaced contextual revision, fake-news retraction vs foundational protection, spaced stability `3.757` vs massed `1.568`, `263/263` tests, `0` eval regressions).

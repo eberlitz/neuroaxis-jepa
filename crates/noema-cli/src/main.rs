@@ -96,6 +96,7 @@ fn main() -> ExitCode {
         "affect-demo" => run_affect_demo(),
         "s1s2-demo" => run_s1s2_demo(),
         "reason-demo" => run_reason_demo(),
+        "belief-demo" => run_belief_demo(),
         "stream-demo" => run_stream_demo(&args[2..]),
         "speech-demo" => run_speech_demo(&args[2..]),
         "discourse-demo" => run_discourse_demo(&args[2..]),
@@ -163,6 +164,7 @@ fn print_usage() {
     println!("  noema affect-demo                              Run M32 grounded pain/joy homeostasis, overload-to-pain inversion, anti-wireheading & drive demo");
     println!("  noema s1s2-demo                                Run M33 two-plane System 1 (read-only autonomic) / System 2 (deliberate) & NMI arbitrator demo");
     println!("  noema reason-demo                              Run M34 language-agnostic self-learning (3rd lang), abstract reasoning & sandboxed commands demo");
+    println!("  noema belief-demo                              Run M36 AGM belief revision, reconsolidation & spaced-repetition stability demo");
     println!("  noema stream-demo [--hz F]                     Run endless background loop w/ decoupled Language, Motor & EEG outputs");
     println!("  noema speech-demo [--concepts M]               Run Broca speech decoder, AskQuestion, Q&A & cached 30k lexicon showcase");
     println!("  noema discourse-demo [--concepts M]            Run M18 continuous discourse, coreference, multi-hop reasoning & Broca v2");
@@ -1223,6 +1225,17 @@ fn print_telemetry(t: &EpochTelemetry) {
             }
             CognitiveAction::EmitConceptualResponse { summary, .. } => {
                 println!("           action=EmitConceptualResponse(\"{summary}\")");
+            }
+            CognitiveAction::ReviseBelief {
+                concept,
+                surface,
+                old_category,
+                new_category,
+                reason,
+            } => {
+                println!(
+                    "           action=ReviseBelief({concept} '{surface}': {old_category:?} -> {new_category:?}, reason={reason})"
+                );
             }
         }
     }
@@ -11549,5 +11562,172 @@ fn run_ui_demo() -> Result<(), String> {
     cockpit.stop();
     let _ = fs::remove_dir_all(&root);
     println!("Status: OK (Milestone 35 Zero-GPU Web Thinking-Flow Cockpit verified)");
+    Ok(())
+}
+
+fn run_belief_demo() -> Result<(), String> {
+    use noema_core::SemanticCategory;
+    use noema_memory::RelationSource;
+
+    println!("=== Milestone 36: AGM Belief Revision, Reconsolidation & Spaced Stability (D-017) ===\n");
+    let mut mem = seed_english_lexicon(64);
+    let en = LanguageTag::en();
+
+    // Act 1: Correcting a mis-induced concept via direct teaching ("eduardo is a person")
+    println!("--- Act 1: Direct Definitional Reconsolidation ('eduardo' Action -> LivingBeing) ---");
+    let eduardo = mem
+        .induce_concept(
+            "eduardo",
+            en.clone(),
+            PartOfSpeech::Verb,
+            SemanticCategory::Action,
+            &deterministic_unit_vec(801, 64),
+            &[],
+            1,
+        )
+        .map_err(|e| e.to_string())?;
+    let person = mem
+        .resolve_lexeme(&en, "person")
+        .first()
+        .map(|&(c, _)| c)
+        .ok_or_else(|| "missing person".to_string())?;
+    let before_cat = mem.concept(eduardo).map(|n| n.category);
+    let revised = mem.learn_definitional_relation(
+        eduardo,
+        SemanticRelationKind::Hypernym,
+        person,
+        0.45,
+        5,
+    );
+    let after_node = mem.concept(eduardo).ok_or_else(|| "missing eduardo".to_string())?;
+    println!(
+        "  Before: {before_cat:?} -> After 'eduardo is a person': {:?} ({:?}), revised={revised}\n",
+        after_node.category, after_node.canonical_pos
+    );
+    if !revised || after_node.category != SemanticCategory::LivingBeing {
+        return Err("Act 1 definitional reconsolidation failed".to_string());
+    }
+
+    // Act 2: Gradual spaced contextual reconsolidation without explicit "is a" teaching
+    println!("--- Act 2: Spaced Contextual Reconsolidation (No Explicit Definition) ---");
+    let kestrel = mem
+        .induce_concept(
+            "kestrelin",
+            en.clone(),
+            PartOfSpeech::Verb,
+            SemanticCategory::Action,
+            &deterministic_unit_vec(802, 64),
+            &[],
+            1,
+        )
+        .map_err(|e| e.to_string())?;
+    let s1 = mem.record_category_evidence(
+        kestrel,
+        SemanticCategory::PhysicalObject,
+        PartOfSpeech::Noun,
+        0.85,
+        RelationSource::Corpus,
+        4,
+    );
+    let s2 = mem.record_category_evidence(
+        kestrel,
+        SemanticCategory::PhysicalObject,
+        PartOfSpeech::Noun,
+        0.85,
+        RelationSource::Corpus,
+        9,
+    );
+    let k_after = mem.concept(kestrel).map(|n| (n.category, n.canonical_pos));
+    println!("  Sighting #1 (epoch 4): {s1:?} | Sighting #2 (epoch 9): {s2:?} | Final: {k_after:?}\n");
+    if s1.is_some() || s2 != Some((SemanticCategory::Action, SemanticCategory::PhysicalObject)) {
+        return Err("Act 2 spaced contextual reconsolidation failed".to_string());
+    }
+
+    // Act 3: Fake News Contraction vs Foundational Entrenchment Protection (AGM R-049)
+    println!("--- Act 3: Fake News Retraction vs Foundational Entrenchment (AGM R-049) ---");
+    let dog = mem.resolve_lexeme(&en, "dog")[0].0;
+    let bird = mem.resolve_lexeme(&en, "bird")[0].0;
+    let tree = mem.resolve_lexeme(&en, "tree")[0].0;
+    mem.seed_dictionary_relations_bulk(&[(dog, SemanticRelationKind::Hypernym, bird, 0.90)]);
+    let _ = mem.contradict_relation_with_source(
+        dog,
+        Some(SemanticRelationKind::Hypernym),
+        bird,
+        12,
+        RelationSource::Corpus,
+    );
+    let dict_survived = mem
+        .relations_for(dog)
+        .iter()
+        .any(|&(k, t, _)| k == SemanticRelationKind::Hypernym && t == bird);
+
+    mem.learn_relation_with_source_status(
+        dog,
+        SemanticRelationKind::Hypernym,
+        tree,
+        0.3,
+        14,
+        RelationSource::Corpus,
+    );
+    mem.learn_relation_with_source_status(
+        dog,
+        SemanticRelationKind::Hypernym,
+        tree,
+        0.3,
+        16,
+        RelationSource::Corpus,
+    );
+    let fake_retracted = mem.contradict_relation(dog, Some(SemanticRelationKind::Hypernym), tree, 18)
+        && !mem
+            .relations_for(dog)
+            .iter()
+            .any(|&(k, t, _)| k == SemanticRelationKind::Hypernym && t == tree);
+    println!(
+        "  Foundational Dictionary survived 1 Corpus contradiction={dict_survived} | Fake-news Corpus claim retracted={fake_retracted}\n"
+    );
+    if !dict_survived || !fake_retracted {
+        return Err("Act 3 entrenchment/fake-news check failed".to_string());
+    }
+
+    // Act 4: Spaced Repetition Stability (Roediger & Karpicke 2006, R-051)
+    println!("--- Act 4: Spaced Retrieval Practice vs Massed Repetition (R-051) ---");
+    let spaced = mem
+        .insert_concept(
+            SemanticCategory::PhysicalObject,
+            PartOfSpeech::Noun,
+            Some("spaced_concept".to_string()),
+            deterministic_unit_vec(803, 64),
+            None,
+            1,
+        )
+        .map_err(|e| e.to_string())?;
+    let massed = mem
+        .insert_concept(
+            SemanticCategory::PhysicalObject,
+            PartOfSpeech::Noun,
+            Some("massed_concept".to_string()),
+            deterministic_unit_vec(804, 64),
+            None,
+            1,
+        )
+        .map_err(|e| e.to_string())?;
+    for _ in 0..6 {
+        mem.touch_concept_sighting(massed, 10);
+    }
+    for k in 1..=6 {
+        mem.touch_concept_sighting(spaced, 10 + k * 6);
+    }
+    let s_stab = mem.concept(spaced).map(|n| n.stability).unwrap_or(0.0);
+    let m_stab = mem.concept(massed).map(|n| n.stability).unwrap_or(0.0);
+    let s_ent = mem.concept_entrenchment(spaced);
+    let m_ent = mem.concept_entrenchment(massed);
+    println!(
+        "  Spaced (6 epochs): stability={s_stab:.3}, entrenchment={s_ent:.3} | Massed (1 epoch): stability={m_stab:.3}, entrenchment={m_ent:.3}\n"
+    );
+    if s_stab <= m_stab + 0.5 || s_ent <= m_ent {
+        return Err("Act 4 spaced repetition stability check failed".to_string());
+    }
+
+    println!("Status: OK (Milestone 36 AGM Belief Revision, Reconsolidation & Spaced Stability verified)");
     Ok(())
 }

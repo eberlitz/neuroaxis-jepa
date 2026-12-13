@@ -678,6 +678,13 @@ fn summarize_action(a: &CognitiveAction) -> String {
         CognitiveAction::EmitConceptualResponse { summary, .. } => {
             format!("EmitConceptualResponse(\"{summary}\")")
         }
+        CognitiveAction::ReviseBelief {
+            surface,
+            old_category,
+            new_category,
+            reason,
+            ..
+        } => format!("ReviseBelief('{surface}': {old_category:?} -> {new_category:?} via {reason})"),
         CognitiveAction::AskQuestion { question, .. } => format!("AskQuestion(\"{question}\")"),
         other => format!("{other:?}"),
     }

@@ -144,6 +144,10 @@ pub enum RelationLearnStatus {
 }
 
 /// Typed semantic relationship stored between two grounded concepts.
+fn default_relation_stability() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConceptRelation {
     pub subject: ConceptId,
@@ -159,16 +163,37 @@ pub struct ConceptRelation {
     pub contradictions: u32,
     #[serde(default)]
     pub last_seen_epoch: u64,
+    /// Long-term memory stability grown by spaced reactivation across epochs (`R-051`).
+    #[serde(default = "default_relation_stability")]
+    pub stability: f32,
 }
 
 impl ConceptRelation {
+    /// Returns this relation's epistemic entrenchment score (`R-049`, Gärdenfors & Makinson 1988).
+    pub fn epistemic_entrenchment(&self) -> f32 {
+        let src_base = match self.source {
+            RelationSource::Dictionary => 5.0,
+            RelationSource::HumanDirect => 2.2,
+            RelationSource::Corpus => 0.8,
+            RelationSource::InnerVoice => 0.0,
+        };
+        src_base
+            + 0.7 * (self.evidence_count.max(1) as f32).ln()
+            + 0.5 * self.stability.max(1.0)
+            - 0.9 * (self.contradictions as f32)
+    }
+
     /// Returns `true` when this relation is grounded or corroborated enough for semantic recall/Q&A.
     pub fn is_confirmed(&self) -> bool {
-        if self.contradictions > 0 && self.contradictions >= self.evidence_count {
+        if self.source != RelationSource::Dictionary
+            && self.contradictions > 0
+            && self.contradictions >= self.evidence_count
+        {
             return false;
         }
         match self.source {
-            RelationSource::Dictionary | RelationSource::HumanDirect => self.weight >= 0.20,
+            RelationSource::Dictionary => self.weight >= 0.20 && self.contradictions < 3,
+            RelationSource::HumanDirect => self.weight >= 0.20,
             RelationSource::Corpus => self.evidence_count >= 2 && self.weight >= 0.55,
             RelationSource::InnerVoice => false,
         }
@@ -819,6 +844,9 @@ pub struct AssociativeMemory {
     dirty_vram_modality_removals: HashSet<ModalityId>,
     /// Runtime-only monotonically increasing document counter used for cross-document corroboration.
     document_seq: u64,
+    /// Runtime-only spaced counter-evidence accumulator for gradual category reconsolidation (`R-050`).
+    /// Maps `concept_id -> { observed_category -> (weighted_evidence, spaced_count, last_epoch) }`.
+    category_counter_evidence: HashMap<ConceptId, HashMap<SemanticCategory, (f32, u32, u64)>>,
 }
 
 impl AssociativeMemory {
@@ -860,6 +888,7 @@ impl AssociativeMemory {
             dirty_vram_modality_prototypes: HashSet::new(),
             dirty_vram_modality_removals: HashSet::new(),
             document_seq: 0,
+            category_counter_evidence: HashMap::new(),
         }
     }
 
@@ -895,11 +924,26 @@ impl AssociativeMemory {
         self.change_tracker.needs_compaction
     }
 
-    /// Updates sighting metadata for a quarantined concept so recurring valid concepts earn promotion.
+    /// Updates sighting metadata for a quarantined concept and applies spaced-repetition exercise
+    /// stability growth (`R-051`, Roediger & Karpicke 2006 / Bjork & Bjork 1992) when retrieved
+    /// across spaced epochs (`gap >= 2`).
     pub fn touch_concept_sighting(&mut self, id: ConceptId, epoch: u64) {
         self.last_observed_epoch = self.last_observed_epoch.max(epoch);
         let cid = self.canonical_id(id);
         let doc_seq = self.document_seq;
+        if let Some(node) = self.concepts.get_mut(&cid) {
+            if node.last_exercised_epoch == 0 {
+                node.last_exercised_epoch = epoch;
+            } else if epoch >= node.last_exercised_epoch.saturating_add(2) {
+                let gap = (epoch - node.last_exercised_epoch) as f32;
+                let cur_stab = node.stability.max(1.0);
+                let delta = 0.30 * (1.0 + (gap / 4.0).ln_1p()) / (1.0 + 0.15 * cur_stab);
+                node.stability = (cur_stab + delta).min(30.0);
+                node.exercise_count = node.exercise_count.saturating_add(1);
+                node.last_exercised_epoch = epoch;
+                self.change_tracker.dirty_concepts.insert(cid);
+            }
+        }
         if let Some(entry) = self.quarantine.get_mut(&cid) {
             if entry.last_document_seq != doc_seq {
                 entry.last_document_seq = doc_seq;
@@ -918,6 +962,100 @@ impl AssociativeMemory {
             };
             self.change_tracker.dirty_quarantine.insert(cid);
         }
+    }
+
+    /// Returns the epistemic entrenchment score (`R-049`) for canonical concept `id`.
+    pub fn concept_entrenchment(&self, id: ConceptId) -> f32 {
+        let cid = self.canonical_id(id);
+        self.concepts
+            .get(&cid)
+            .map(ConceptNode::epistemic_entrenchment)
+            .unwrap_or(0.0)
+    }
+
+    /// Records new contextual/perceptual category evidence for an existing non-foundational concept
+    /// and reconsolidates its stored `(category, canonical_pos)` in place once spaced counter-evidence
+    /// overcomes its epistemic entrenchment (`R-049`, `R-050`, Lee, Nader & Schiller 2017).
+    /// Returns `Some((old_category, new_category))` when a belief revision occurs.
+    pub fn record_category_evidence(
+        &mut self,
+        id: ConceptId,
+        observed_cat: SemanticCategory,
+        observed_pos: PartOfSpeech,
+        confidence: f32,
+        source: RelationSource,
+        epoch: u64,
+    ) -> Option<(SemanticCategory, SemanticCategory)> {
+        if source == RelationSource::InnerVoice || observed_cat == SemanticCategory::Unknown {
+            return None;
+        }
+        let cid = self.canonical_id(id);
+        if self.is_grounded_lexicon_concept(cid) {
+            return None;
+        }
+        let (old_cat, is_prov, entrenchment) = {
+            let node = self.concepts.get(&cid)?;
+            (node.category, node.provisional, node.epistemic_entrenchment())
+        };
+
+        if observed_cat == old_cat {
+            self.category_counter_evidence.remove(&cid);
+            self.touch_concept_sighting(cid, epoch);
+            return None;
+        }
+
+        let src_w = match source {
+            RelationSource::Dictionary => 2.0,
+            RelationSource::HumanDirect => 1.25,
+            RelationSource::Corpus => 0.70,
+            RelationSource::InnerVoice => 0.0,
+        };
+        let base_w = src_w * confidence.clamp(0.3, 1.0);
+        let entry = self
+            .category_counter_evidence
+            .entry(cid)
+            .or_default()
+            .entry(observed_cat)
+            .or_insert((0.0, 0, 0));
+        let is_spaced = entry.2 == 0 || epoch >= entry.2.saturating_add(1);
+        if is_spaced {
+            entry.0 += base_w;
+            entry.1 = entry.1.saturating_add(1);
+            entry.2 = epoch;
+        } else {
+            entry.0 += base_w * 0.15;
+        }
+        let (sum_w, spaced_cnt) = (entry.0, entry.1);
+
+        let should_revise = sum_w >= entrenchment * 0.95
+            && (spaced_cnt >= 2
+                || is_prov
+                || (source == RelationSource::HumanDirect && entrenchment <= 1.6));
+        if !should_revise {
+            return None;
+        }
+
+        if let Some(node) = self.concepts.get_mut(&cid) {
+            node.category = observed_cat;
+            if observed_pos != PartOfSpeech::Unknown {
+                node.canonical_pos = observed_pos;
+            }
+            node.provisional = false;
+            node.stability = 1.2;
+            node.last_exercised_epoch = epoch;
+        }
+        self.quarantine.remove(&cid);
+        self.category_counter_evidence.remove(&cid);
+        self.change_tracker.dirty_concepts.insert(cid);
+
+        let cat_proto = self.category_prototype(observed_cat);
+        if let Some(cur_emb) = self.concept_embedding(cid).map(ToOwned::to_owned) {
+            if l2_norm(&cat_proto) > 1e-4 {
+                let blended = blend_unit_vecs(&[(&cur_emb, 0.75), (&cat_proto, 0.25)], self.dim);
+                self.set_concept_embedding(cid, blended);
+            }
+        }
+        Some((old_cat, observed_cat))
     }
 
     /// Removes `id` from quarantine (marking it grounded).
@@ -1216,6 +1354,9 @@ impl AssociativeMemory {
             emergent_category: None,
             origin_modality: None,
             nameless: false,
+            exercise_count: 0,
+            last_exercised_epoch: origin_epoch,
+            stability: 1.0,
         };
 
         let norm_emb = l2_normalize(&embedding);
@@ -3942,6 +4083,7 @@ impl AssociativeMemory {
                     evidence_count: 1,
                     contradictions: 0,
                     last_seen_epoch: 0,
+                    stability: 2.0,
                 });
                 inserted += 1;
             }
@@ -4505,6 +4647,7 @@ impl AssociativeMemory {
             evidence_count: 1,
             contradictions: 0,
             last_seen_epoch: epoch,
+            stability: 1.0,
         });
         let pushed_idx = self.relations.len().saturating_sub(1);
         self.index_pushed_relation(pushed_idx);
@@ -4554,7 +4697,7 @@ impl AssociativeMemory {
         Ok(id)
     }
 
-    fn is_grounded_lexicon_concept(&self, cid: ConceptId) -> bool {
+    pub fn is_grounded_lexicon_concept(&self, cid: ConceptId) -> bool {
         self.concepts
             .get(&cid)
             .is_some_and(|n| !n.provisional && !n.nameless && n.synset_key.is_some())
@@ -4632,6 +4775,13 @@ impl AssociativeMemory {
                 && self.canonical_id(r.target) == target
         });
         let confirmed = if let Some(existing) = existing_pos.and_then(|idx| self.relations.get_mut(idx)) {
+            let prev_seen = existing.last_seen_epoch.max(existing.origin_epoch);
+            if epoch >= prev_seen.saturating_add(2) {
+                let gap = (epoch - prev_seen) as f32;
+                let cur_stab = existing.stability.max(1.0);
+                let delta = 0.45 * (1.0 + (gap / 4.0).ln_1p()) / (1.0 + 0.15 * cur_stab);
+                existing.stability = (cur_stab + delta).min(25.0);
+            }
             existing.evidence_count = existing.evidence_count.saturating_add(1);
             existing.last_seen_epoch = existing.last_seen_epoch.max(epoch);
             existing.origin_epoch = epoch;
@@ -4672,6 +4822,7 @@ impl AssociativeMemory {
                 evidence_count: 1,
                 contradictions: 0,
                 last_seen_epoch: epoch,
+                stability: 1.0,
             };
             let ok = rel.is_confirmed();
             self.relations.push(rel);
@@ -4721,6 +4872,40 @@ impl AssociativeMemory {
             None
         };
         let target_label = self.label_for(target, &LanguageTag::en());
+        let target_cat_pos = self
+            .concepts
+            .get(&target)
+            .map(|c| (c.category, c.canonical_pos));
+
+        // AGM belief revision (`R-049`): when trusted HumanDirect teaching defines `subject is a target`,
+        // gently weaken competing low-entrenchment Corpus hypernyms on `subject`.
+        if relation == SemanticRelationKind::Hypernym && source == RelationSource::HumanDirect {
+            let merged_into = &self.merged_into;
+            let resolve_canon = |mut id: ConceptId| -> ConceptId {
+                for _ in 0..8 {
+                    match merged_into.get(&id) {
+                        Some(&next) if next != id => id = next,
+                        _ => break,
+                    }
+                }
+                id
+            };
+            let mut weakened = false;
+            for r in &mut self.relations {
+                if resolve_canon(r.subject) == subject
+                    && r.relation == SemanticRelationKind::Hypernym
+                    && resolve_canon(r.target) != target
+                    && r.source == RelationSource::Corpus
+                    && r.evidence_count <= 2
+                {
+                    r.weight *= 0.55;
+                    weakened = true;
+                }
+            }
+            if weakened {
+                self.change_tracker.relations_override_needed = true;
+            }
+        }
 
         let mut revised_provisional = false;
         if let Some(node) = self.concepts.get_mut(&subject) {
@@ -4730,6 +4915,38 @@ impl AssociativeMemory {
                 .map(|d| d.starts_with("Induced "))
                 .unwrap_or(false);
             revised_provisional = node.provisional || is_induced_def;
+
+            // Reconsolidate non-foundational runtime-induced concept's category/POS on trusted
+            // Hypernym teaching (`"eduardo is a person"` revises `Action/Verb -> LivingBeing/Noun`).
+            if relation == SemanticRelationKind::Hypernym
+                && !is_grounded
+                && matches!(
+                    source,
+                    RelationSource::HumanDirect | RelationSource::Dictionary
+                )
+            {
+                if let Some((t_cat, t_pos)) = target_cat_pos {
+                    if t_cat != SemanticCategory::Unknown && node.category != t_cat {
+                        node.category = t_cat;
+                        node.canonical_pos = if matches!(
+                            t_pos,
+                            PartOfSpeech::Noun
+                                | PartOfSpeech::ProperNoun
+                                | PartOfSpeech::Verb
+                                | PartOfSpeech::MotionVerb
+                                | PartOfSpeech::Adjective
+                        ) {
+                            t_pos
+                        } else {
+                            PartOfSpeech::Noun
+                        };
+                        node.provisional = false;
+                        node.stability = node.stability.max(1.2);
+                        node.last_exercised_epoch = epoch;
+                        revised_provisional = true;
+                    }
+                }
+            }
 
             let is_placeholder = node.provisional
                 || node
@@ -4822,7 +5039,7 @@ impl AssociativeMemory {
 
     /// Contradicts and demotes or removes matching relation(s) `(subject, relation?, target)`,
     /// gently weakening the corresponding synapse and cleaning any appended definition clause.
-    /// Returns `true` when at least one relation was updated or removed.
+    /// Defaults to [`RelationSource::HumanDirect`]; returns `true` when at least one relation was updated or removed.
     pub fn contradict_relation(
         &mut self,
         subject: ConceptId,
@@ -4830,6 +5047,29 @@ impl AssociativeMemory {
         target: ConceptId,
         epoch: u64,
     ) -> bool {
+        self.contradict_relation_with_source(
+            subject,
+            relation,
+            target,
+            epoch,
+            RelationSource::HumanDirect,
+        )
+    }
+
+    /// Entrenchment-aware AGM contraction (`R-049`): low-entrenchment beliefs (fake news / weak
+    /// corpus claims) contract cleanly on trusted contradiction, while foundational `Dictionary`
+    /// or heavily exercised beliefs resist single noisy `Corpus` contradictions.
+    pub fn contradict_relation_with_source(
+        &mut self,
+        subject: ConceptId,
+        relation: Option<SemanticRelationKind>,
+        target: ConceptId,
+        epoch: u64,
+        source: RelationSource,
+    ) -> bool {
+        if source == RelationSource::InnerVoice {
+            return false;
+        }
         let subj = self.canonical_id(subject);
         let tgt = self.canonical_id(target);
         if subj == tgt {
@@ -4851,8 +5091,15 @@ impl AssociativeMemory {
                 && resolve_canon(r.target) == tgt
                 && relation.is_none_or(|k| r.relation == k)
             {
+                let entrenched =
+                    r.source == RelationSource::Dictionary || r.epistemic_entrenchment() >= 4.0;
                 r.contradictions = r.contradictions.saturating_add(1);
-                r.weight *= 0.25;
+                if source == RelationSource::Corpus && entrenched {
+                    // Protect foundational / well-exercised knowledge from single-shot noisy corpus contradiction.
+                    r.weight *= 0.85;
+                } else {
+                    r.weight *= 0.25;
+                }
                 r.last_seen_epoch = epoch;
                 if !matched_kinds.contains(&r.relation) {
                     matched_kinds.push(r.relation);
@@ -4868,10 +5115,13 @@ impl AssociativeMemory {
         while i > 0 {
             i -= 1;
             let drop_it = self.relations.get(i).is_some_and(|r| {
+                let entrenched =
+                    r.source == RelationSource::Dictionary || r.epistemic_entrenchment() >= 4.0;
                 self.canonical_id(r.subject) == subj
                     && self.canonical_id(r.target) == tgt
                     && relation.is_none_or(|k| r.relation == k)
                     && r.source != RelationSource::Dictionary
+                    && !(source == RelationSource::Corpus && entrenched)
                     && (r.weight < 0.20 || r.contradictions >= r.evidence_count)
             });
             if drop_it {
@@ -4974,9 +5224,12 @@ impl AssociativeMemory {
                 continue;
             }
             let age = effective_epoch.saturating_sub(r.last_seen_epoch.max(r.origin_epoch));
+            let stab = r.stability.max(1.0);
+            let eff_age_threshold = (48.0 * stab) as u64;
+            let stab_decay = (0.85 + 0.10 * (1.0 - 1.0 / stab)).min(0.96);
             if r.source == RelationSource::Corpus && !r.is_confirmed() {
-                if age >= 48 {
-                    r.weight *= 0.85;
+                if age >= eff_age_threshold {
+                    r.weight *= stab_decay;
                     modified = true;
                 }
                 if r.weight < 0.20 {
@@ -4986,7 +5239,7 @@ impl AssociativeMemory {
             } else if r.relation == SemanticRelationKind::Hypernym
                 && r.source == RelationSource::Corpus
                 && r.evidence_count == 1
-                && age >= 24
+                && age >= (24.0 * stab) as u64
                 && strong_hypernym_subjects.contains(&resolve_canon(r.subject))
             {
                 r.weight *= 0.70;
@@ -5466,6 +5719,7 @@ impl AssociativeMemory {
             dirty_vram_modality_prototypes: HashSet::new(),
             dirty_vram_modality_removals: HashSet::new(),
             document_seq: 0,
+            category_counter_evidence: HashMap::new(),
         };
         mem.rebuild_relations_index();
         mem.rebuild_any_label_index();
@@ -8502,5 +8756,229 @@ mod tests {
         assert!((eps[2].affect_pain - 1.35).abs() < 1e-5);
         assert!((eps[2].affect_valence - (-1.25)).abs() < 1e-5);
         assert_eq!(reloaded.select_sleep_replay_indices(3), vec![2, 1, 0]);
+    }
+
+    #[test]
+    fn spaced_exercise_grows_stability_and_entrenchment_over_massed_repetition() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let emb = deterministic_unit_vec(701, 32);
+        let spaced = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("spaced_item".to_string()),
+                emb.clone(),
+                None,
+                1,
+            )
+            .expect("spaced");
+        let massed = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("massed_item".to_string()),
+                emb,
+                None,
+                1,
+            )
+            .expect("massed");
+        mem.bind_lexeme_hebbian("spaced_item", en.clone(), spaced, 0.9);
+        mem.bind_lexeme_hebbian("massed_item", en, massed, 0.9);
+
+        // 5 massed sightings at the exact same epoch vs 5 spaced sightings across epochs
+        for _ in 0..5 {
+            mem.touch_concept_sighting(massed, 10);
+        }
+        for k in 1..=5 {
+            mem.touch_concept_sighting(spaced, 10 + k * 6);
+        }
+
+        let s_node = mem.concept(spaced).expect("spaced node");
+        let m_node = mem.concept(massed).expect("massed node");
+        assert!(
+            s_node.stability > m_node.stability + 0.5,
+            "spaced stability ({}) should exceed massed ({})",
+            s_node.stability,
+            m_node.stability
+        );
+        assert!(s_node.exercise_count > m_node.exercise_count);
+        assert!(mem.concept_entrenchment(spaced) > mem.concept_entrenchment(massed));
+    }
+
+    #[test]
+    fn definitional_teaching_reconsolidates_misinduced_concept_category_while_protecting_wordnet() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let person = mem.resolve_lexeme(&en, "person")[0].0;
+        let forest = mem.resolve_lexeme(&en, "forest")[0].0;
+
+        // Simulate "eduardo" previously mis-induced as Action/Verb
+        let eduardo = mem
+            .induce_concept(
+                "eduardo",
+                en.clone(),
+                PartOfSpeech::Verb,
+                SemanticCategory::Action,
+                &deterministic_unit_vec(702, 32),
+                &[],
+                5,
+            )
+            .expect("induce eduardo");
+        assert_eq!(mem.concept(eduardo).unwrap().category, SemanticCategory::Action);
+
+        // Teaching "eduardo is a person" reconsolidates Action -> LivingBeing
+        let revised = mem.learn_definitional_relation(
+            eduardo,
+            SemanticRelationKind::Hypernym,
+            person,
+            0.45,
+            12,
+        );
+        assert!(revised);
+        let node = mem.concept(eduardo).expect("eduardo node");
+        assert_eq!(node.category, SemanticCategory::LivingBeing);
+        assert_eq!(node.canonical_pos, PartOfSpeech::Noun);
+
+        // Foundational WordNet synset concept must NOT have its category overwritten
+        let wn_cid = mem
+            .insert_concept_with_synset(
+                SemanticCategory::Location,
+                PartOfSpeech::Noun,
+                Some("wn forest".to_string()),
+                Some("08438533-n".to_string()),
+                deterministic_unit_vec(703, 32),
+                None,
+                0,
+            )
+            .expect("wn concept");
+        mem.learn_definitional_relation(wn_cid, SemanticRelationKind::Hypernym, person, 0.45, 20);
+        assert_eq!(
+            mem.concept(wn_cid).unwrap().category,
+            SemanticCategory::Location,
+            "foundational WordNet synset category must stay protected"
+        );
+        assert_eq!(mem.concept(forest).unwrap().category, SemanticCategory::Location);
+    }
+
+    #[test]
+    fn spaced_counter_evidence_reconsolidates_wrong_category_without_explicit_definition() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let kestrel = mem
+            .induce_concept(
+                "kestrelin",
+                en,
+                PartOfSpeech::Verb,
+                SemanticCategory::Action,
+                &deterministic_unit_vec(704, 32),
+                &[],
+                1,
+            )
+            .expect("induce kestrelin");
+
+        // Single corpus sighting shouldn't immediately flip a non-provisional concept
+        let r1 = mem.record_category_evidence(
+            kestrel,
+            SemanticCategory::PhysicalObject,
+            PartOfSpeech::Noun,
+            0.85,
+            RelationSource::Corpus,
+            5,
+        );
+        assert!(r1.is_none(), "single corpus sighting should accumulate, not flip immediately");
+
+        // Second spaced high-confidence sighting overcomes entrenchment and reconsolidates
+        let r2 = mem.record_category_evidence(
+            kestrel,
+            SemanticCategory::PhysicalObject,
+            PartOfSpeech::Noun,
+            0.85,
+            RelationSource::Corpus,
+            10,
+        );
+        assert_eq!(
+            r2,
+            Some((SemanticCategory::Action, SemanticCategory::PhysicalObject))
+        );
+        assert_eq!(
+            mem.concept(kestrel).unwrap().category,
+            SemanticCategory::PhysicalObject
+        );
+        assert_eq!(mem.concept(kestrel).unwrap().canonical_pos, PartOfSpeech::Noun);
+    }
+
+    #[test]
+    fn entrenchment_resists_single_corpus_fake_news_but_retracts_low_entrenchment_claims() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let dog = mem.resolve_lexeme(&en, "dog")[0].0;
+        let bird = mem.resolve_lexeme(&en, "bird")[0].0;
+        let tree = mem.resolve_lexeme(&en, "tree")[0].0;
+
+        // 1. Foundational Dictionary relation resists a single noisy Corpus contradiction
+        mem.seed_dictionary_relations_bulk(&[(dog, SemanticRelationKind::Hypernym, bird, 0.90)]);
+        assert!(mem.contradict_relation_with_source(
+            dog,
+            Some(SemanticRelationKind::Hypernym),
+            bird,
+            10,
+            RelationSource::Corpus,
+        ));
+        assert!(
+            mem.relations_for(dog)
+                .iter()
+                .any(|&(k, t, _)| k == SemanticRelationKind::Hypernym && t == bird),
+            "Dictionary relation should resist single Corpus contradiction"
+        );
+
+        // 2. Low-entrenchment fake-news Corpus claim is immediately retracted by HumanDirect contradiction
+        mem.learn_relation_with_source_status(
+            dog,
+            SemanticRelationKind::Hypernym,
+            tree,
+            0.3,
+            12,
+            RelationSource::Corpus,
+        );
+        mem.learn_relation_with_source_status(
+            dog,
+            SemanticRelationKind::Hypernym,
+            tree,
+            0.3,
+            14,
+            RelationSource::Corpus,
+        );
+        assert!(
+            mem.relations_for(dog)
+                .iter()
+                .any(|&(k, t, _)| k == SemanticRelationKind::Hypernym && t == tree)
+        );
+        assert!(mem.contradict_relation(dog, Some(SemanticRelationKind::Hypernym), tree, 16));
+        assert!(
+            !mem.relations_for(dog)
+                .iter()
+                .any(|&(k, t, _)| k == SemanticRelationKind::Hypernym && t == tree),
+            "fake-news corpus claim should be retracted cleanly"
+        );
+    }
+
+    #[test]
+    fn cbor_v4_backwards_compat_loads_nodes_with_stability_and_exercise_fields() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let forest = mem.resolve_lexeme(&en, "forest")[0].0;
+        mem.touch_concept_sighting(forest, 5);
+        mem.touch_concept_sighting(forest, 12);
+        mem.touch_concept_sighting(forest, 20);
+
+        let tmp = std::env::temp_dir().join(format!("noema_m36_cbor_{}.cbor", std::process::id()));
+        mem.save_cbor(&tmp).expect("save cbor");
+        let reloaded = AssociativeMemory::load_cbor(&tmp).expect("load cbor");
+        let _ = std::fs::remove_file(&tmp);
+
+        let n = reloaded.concept(forest).expect("forest node");
+        assert!(n.exercise_count >= 2);
+        assert!(n.stability > 1.2);
     }
 }

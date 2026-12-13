@@ -710,6 +710,14 @@ impl InspectorApp {
                     recall_retention * 100.0,
                     worst_domain_retention * 100.0
                 )),
+                CognitiveAction::ReviseBelief {
+                    surface,
+                    old_category,
+                    new_category,
+                    ..
+                } => notes.push(format!(
+                    "+ReviseBelief('{surface}': {old_category:?}->{new_category:?})"
+                )),
                 _ => {}
             }
         }

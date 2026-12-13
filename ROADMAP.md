@@ -486,5 +486,12 @@ Every Phase 6 milestone is additive or strictly bug-fixing, preserves `noema`'s 
   2. Added `noema-cli ui [--bind ADDR] [--socket PATH] [--session DIR]` and 5-act `noema-cli ui-demo` (`crates/noema-cli/src/main.rs`).
 - **Verified:** `257/257` workspace tests, `0` clippy warnings, `ui-demo` (5/5 acts pass: live IPC attach, HTML + `/api/status`, live SSE `/events` + `POST /api/chat`, S1 `PainSpike` NMI + stereo `+38.0°` + `/api/inspect`, graceful offline fallback at `0.0 MiB` extra VRAM), `noema-inspector --smoke-test`, and `noema eval --compare` (`100.0 -> 100.0`, `0` regressions).
 
+## Milestone 36 — AGM Belief Revision, Memory Reconsolidation & Spaced-Repetition Stability *(Completed)*
+- **Goal:** Enable `noema` to learn from mistakes and revise false beliefs (fake news, mis-induced concepts) through new data or trusted instruction while protecting foundational/frequently exercised knowledge (`R-049..R-051`).
+- **Delivered:**
+  1. Added CBOR-v4-compatible `exercise_count`, `last_exercised_epoch`, `stability`, `epistemic_entrenchment()` (`ConceptNode`, `ConceptRelation`), and `CognitiveAction::ReviseBelief` (`noema-core`, `noema-memory`).
+  2. Implemented spaced-repetition stability growth (`gap >= 2`) & stability-modulated sleep decay, trusted `Hypernym` category/POS reconsolidation (`"eduardo is a person"` → `Action -> LivingBeing`), spaced contextual counter-evidence reconsolidation (`record_category_evidence`, wired in `specialists.rs` Pass 1d), entrenchment-aware `contradict_relation_with_source` (protecting `Dictionary` & high-entrenchment facts against single noisy `Corpus` contradictions), `ConceptInspection` entrenchment telemetry, and 4-act `noema-cli belief-demo`.
+- **Verified:** `263/263` workspace tests, `0` clippy warnings, `belief-demo` (4/4 acts pass), `noema-inspector --smoke-test` (`6.32 ms`), and `noema eval --compare` (`100.0 -> 100.0`, `0` regressions, `bAbI strict_qa=81.88%`).
+
 ## Optional Interactive Track — Live Local LLM Talker (`llama-server` / `ollama`) + Guarded Inner Voice
 - Connect a local `7B–14B` OpenAI-compatible server alongside `data/sessions/live` (`~85 MiB` VRAM) via `--talker-url` + `--inner-voice` across `chat`, `daemon`, `noema-inspector`, and MCP for fluent EN/PT verbalization and live reflective inner-voice priming.

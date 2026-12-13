@@ -769,6 +769,10 @@ fn try_learn_definitional_relation_with_source(
         .unwrap_or(true);
     let pull_alpha = if is_generic_or_prov { 0.55 } else { 0.40 };
 
+    let old_x_cat = memory
+        .concept(x_id)
+        .map(|c| c.category)
+        .unwrap_or(SemanticCategory::Unknown);
     let status = memory.learn_relation_with_source_status(
         x_id,
         SemanticRelationKind::Hypernym,
@@ -803,6 +807,20 @@ fn try_learn_definitional_relation_with_source(
             };
             upsert_active(active_concepts, x_id, 1.0);
             upsert_active(active_concepts, y_id, 0.95);
+
+            let new_x_cat = memory
+                .concept(x_id)
+                .map(|c| c.category)
+                .unwrap_or(old_x_cat);
+            if new_x_cat != old_x_cat && new_x_cat != SemanticCategory::Unknown {
+                actions.push(CognitiveAction::ReviseBelief {
+                    concept: x_id,
+                    surface: x_word.to_string(),
+                    old_category: old_x_cat,
+                    new_category: new_x_cat,
+                    reason: format!("definitional_correction('{y_word}')"),
+                });
+            }
 
             actions.push(CognitiveAction::LearnRelation {
                 subject: x_id,
@@ -1362,6 +1380,57 @@ impl SyntacticRelationalSpecialist {
             .as_deref()
             .map(|l| l.is_ready(lang))
             .unwrap_or(false);
+
+        // Pass 1d: Spaced contextual belief reconsolidation (`M36`, `R-049`, `R-050`) for already-known
+        // non-foundational concepts when strong contextual/perceptual evidence disagrees with their stored category.
+        if source != RelationSource::InnerVoice && def_handled_pair.is_none() && learner_ready {
+            if let Some(l) = learner.as_deref() {
+                for i in 0..n {
+                    if resolved.is_unknown[i] {
+                        continue;
+                    }
+                    let Some((cid, _)) = resolved.resolved_ids[i] else {
+                        continue;
+                    };
+                    if is_closed_class_pos(resolved.resolved_pos[i])
+                        || memory.is_grounded_lexicon_concept(cid)
+                    {
+                        continue;
+                    }
+                    if let Some(pred) = l.predict_unknown(
+                        lang,
+                        &resolved.tokens,
+                        &resolved.resolved_pos,
+                        &resolved.resolved_cat,
+                        &resolved.is_unknown,
+                        i,
+                        visual_cat_scores,
+                    ) {
+                        if pred.confidence >= 0.72
+                            && pred.category != SemanticCategory::Unknown
+                            && pred.emergent_category.is_none()
+                        {
+                            if let Some((old_cat, new_cat)) = memory.record_category_evidence(
+                                cid,
+                                pred.category,
+                                pred.pos,
+                                pred.confidence,
+                                source,
+                                epoch,
+                            ) {
+                                actions.push(CognitiveAction::ReviseBelief {
+                                    concept: cid,
+                                    surface: resolved.tokens[i].clone(),
+                                    old_category: old_cat,
+                                    new_category: new_cat,
+                                    reason: "spaced_contextual_reconsolidation".to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // Pass 2: multi-category zero-shot concept induction (disabled for `InnerVoice` to prevent hallucination writes).
         let mut predictions: Vec<InductionPrediction> = Vec::new();
