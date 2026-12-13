@@ -532,7 +532,7 @@ Every Phase 6 milestone is additive or strictly bug-fixing, preserves `noema`'s 
 
 ---
 
-# Phase 7: Unified Autonomous Mind, 3-Plane Text, Deep-Sleep Distillation & Full Goal Realization (`Milestones 40–46`)
+# Phase 7: Unified Autonomous Mind, 3-Plane Text, Deep-Sleep Distillation & Full Goal Realization (`Milestones 40–47`)
 
 Every Phase 7 milestone builds additively on Core v2 `512d` (`AssociativeMemory`, `WorkspaceModel`, `noema eval --compare`), validates architectural choices against peer-reviewed papers in [`docs/JOURNAL.md`](docs/JOURNAL.md) (`R-070..R-078`), and closes every remaining gap to the full cognitive vision.
 
@@ -582,14 +582,7 @@ Every Phase 7 milestone builds additively on Core v2 `512d` (`AssociativeMemory`
   1. Add `DecoderChannelKind::AudioSpeech` pure-Rust formant/diphone prosody synthesizer conditioned on Plane-3 `AcousticDetailBank`, Broca discourse intent, and affect state, emitting PCM/`.wav` and optional live `pw-play` playback.
 - **Done when:** `noema-cli voice-demo` passes all acts with **zero new Cargo dependencies** (`DecoderChannelKind::AudioSpeech` emits non-clipped finite `16 kHz` PCM/`.wav` with `peak <= 0.98`, measurable pitch/tempo modulation across `affect` and Broca `DiscourseIntent`, Plane-3 `AcousticDetailBank` conditioning, `0` audio leaks during `Idle`/sleep, clean roundtrip through `AudioSpectrogramPipeline`, and optional non-blocking `pw-play`); `0` clippy warnings; full `cargo test` green; `noema-cli eval --compare` shows `0` regressions; and `docs/JOURNAL.md` updated.
 
-## Milestone 46 — Small-LLM Cognitive Amplification Benchmark (Lemonade `http://localhost:13305`) & End-to-End Autonomous Soak Certification *(Planned)*
-- **Goal:** Quantitatively validate whether `Noema + lightweight local LLM` outperforms a larger standalone LLM while certifying the complete autonomous daemon end-to-end.
-- **Scope:**
-  1. Build a grounded Noema context/reasoning/episodic/entrenchment bridge for lightweight models on Lemonade (`http://localhost:13305`) and run an honest A/B benchmark (`Small LLM solo` vs `Small LLM + Noema` vs `Large LLM solo`) on episodic state tracking, fake-news belief revision, multi-hop Q&A, factual refusal, and EN/PT grounding.
-  2. Run full unattended live `daemon + cockpit + S1 + mic + curriculum` soak certification.
-- **Done when:** `noema-cli lemonade-bench --url http://localhost:13305` completes a strictly leak-free A/B/C benchmark (`Small LLM solo` vs. `Small LLM + Noema` vs. `Larger LLM solo`) across episodic state, belief revision/fake news, multi-hop reasoning, refusal, and EN/PT grounding demonstrating **`>= +15%` absolute accuracy lift** for `Small LLM + Noema` over `Small LLM solo` on state/revision/refusal while keeping `noema` core 100% LLM-free; plus an unattended `>= 2,000`-epoch live `daemon + cockpit + S1 + mic + curriculum` soak completes with `0` panics, `0` NaN/Inf, `0` retention rollbacks, bounded RAM/VRAM, and full A/B scorecard logged in `docs/JOURNAL.md`.
-
-## Milestone 47 — 3D MuJoCo Physics Embodiment & DMControl World-Model Benchmark (`crates/noema-mujoco`) *(In Progress)*
+## Milestone 46 — 3D MuJoCo Physics Embodiment & DMControl World-Model Benchmark (`crates/noema-mujoco`) *(In Progress)*
 - **Goal:** Give `noema` a real 3D rigid-body physics body via `mujoco-rs` (`7.2.0` + MuJoCo `3.17.0`) in an isolated optional workspace crate (`crates/noema-mujoco`) — keeping `noema-core`, `noema-memory`, `noema-ingest`, `noema-grounding`, and `noema-workspace` 100% free of C/FFI dependencies — and benchmark `noema`'s online Active Inference & JEPA world model against published DeepMind Control Suite (`DMControl`) visual/proprioceptive baselines (`DreamerV3`, `TD-MPC2`, `DINO-WM`, `LeWorldModel`).
 - **Scope:**
   1. **Step 1 — Isolated `noema-mujoco` Crate & Closed-Loop Embodiment MVP:**
@@ -601,3 +594,10 @@ Every Phase 7 milestone builds additively on Core v2 `512d` (`AssociativeMemory`
   3. **Step 3 — Multi-DOF Robot Arm & Quadruped (`MuJoCo Menagerie`):**
      - Load standard `MuJoCo Menagerie` MJCF robots (e.g. Franka Panda / Unitree Go2), wire System 1 compiled reflex skills (`M37`) + causally isolated `AffectModule` pain/overload cutoffs, and validate safe online adaptation under physical perturbations.
 - **Done when:** Step 1 (`crates/noema-mujoco` + `scripts/download_mujoco.sh`) passes default workspace `cargo clippy --offline --workspace --all-targets -- -D warnings` (`0` warnings) without MuJoCo installed AND passes `--features mujoco` clippy, unit + real-physics + EGL camera integration tests, and `noema-mujoco demo --task point_mass` / `--task reacher` with finite `128×128` RGB frames, `0.0` sleep actuator cutoffs, and measurable Act-2 target approach; Step 2 logs DMControl benchmark numbers in `docs/JOURNAL.md`; Step 3 passes Menagerie perturbation tests.
+
+## Milestone 47 — Small-LLM Cognitive Amplification Benchmark (Lemonade `http://localhost:13305`) & End-to-End Autonomous Soak Certification *(Planned)*
+- **Goal:** Quantitatively validate whether `Noema + lightweight local LLM` outperforms a larger standalone LLM while certifying the complete autonomous daemon end-to-end.
+- **Scope:**
+  1. Build a grounded Noema context/reasoning/episodic/entrenchment bridge for lightweight models on Lemonade (`http://localhost:13305`) and run an honest A/B benchmark (`Small LLM solo` vs `Small LLM + Noema` vs `Large LLM solo`) on episodic state tracking, fake-news belief revision, multi-hop Q&A, factual refusal, and EN/PT grounding.
+  2. Run full unattended live `daemon + cockpit + S1 + mic + curriculum` soak certification.
+- **Done when:** `noema-cli lemonade-bench --url http://localhost:13305` completes a strictly leak-free A/B/C benchmark (`Small LLM solo` vs. `Small LLM + Noema` vs. `Larger LLM solo`) across episodic state, belief revision/fake news, multi-hop reasoning, refusal, and EN/PT grounding demonstrating **`>= +15%` absolute accuracy lift** for `Small LLM + Noema` over `Small LLM solo` on state/revision/refusal while keeping `noema` core 100% LLM-free; plus an unattended `>= 2,000`-epoch live `daemon + cockpit + S1 + mic + curriculum` soak completes with `0` panics, `0` NaN/Inf, `0` retention rollbacks, bounded RAM/VRAM, and full A/B scorecard logged in `docs/JOURNAL.md`.
