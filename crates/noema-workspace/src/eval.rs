@@ -4,7 +4,7 @@
 //!
 //! Strictly in-memory: never writes to the evaluated session directory on disk.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -160,6 +160,8 @@ pub struct SugarCrepeEvalStats {
     pub add_accuracy: Option<f32>,
     #[serde(default)]
     pub subset_accuracies: BTreeMap<String, f32>,
+    #[serde(default)]
+    pub unseen_only: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -177,6 +179,10 @@ pub struct BabiEvalStats {
     pub overall_recall_top5_accuracy: f32,
     #[serde(default)]
     pub tasks: Vec<BabiTaskStats>,
+    #[serde(default)]
+    pub live_memory_questions: usize,
+    #[serde(default)]
+    pub live_memory_strict_qa_accuracy: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -359,8 +365,9 @@ impl EvalReport {
                     .map(|(k, v)| format!("{k}={:.1}%", v * 100.0))
                     .collect();
                 s.push_str(&format!(
-                    "Suite G SGC: SugarCrepe(n={}) overall={:.2}% [replace={}, swap={}, add={}] ({})\n",
+                    "Suite G SGC: SugarCrepe(n={}, unseen={}) overall={:.2}% [replace={}, swap={}, add={}] ({})\n",
                     sc.total_pairs,
+                    sc.unseen_only,
                     sc.overall_accuracy * 100.0,
                     fmt_pct(sc.replace_accuracy),
                     fmt_pct(sc.swap_accuracy),
@@ -381,12 +388,23 @@ impl EvalReport {
                         )
                     })
                     .collect();
+                let live_suffix = b
+                    .live_memory_strict_qa_accuracy
+                    .map(|acc| {
+                        format!(
+                            " | live_mem(n={})={:.2}%",
+                            b.live_memory_questions,
+                            acc * 100.0
+                        )
+                    })
+                    .unwrap_or_default();
                 s.push_str(&format!(
-                    "Suite G bAbI: (n={}) strict_qa={:.2}% | recall@5={:.2}% [{}]\n",
+                    "Suite G bAbI: (n={}) strict_qa={:.2}% | recall@5={:.2}% [{}]{}\n",
                     b.total_questions,
                     b.overall_strict_qa_accuracy * 100.0,
                     b.overall_recall_top5_accuracy * 100.0,
-                    parts.join(", ")
+                    parts.join(", "),
+                    live_suffix
                 ));
             }
         }
@@ -512,6 +530,10 @@ pub fn run_cognitive_eval(
         .map(|d| d.as_secs())
         .unwrap_or(1_700_000_000);
 
+    // Snapshot pristine engine state so every mutable suite starts clean and `engine` is rolled
+    // back cleanly before returning (`M38`).
+    let clean_snap = engine.snapshot_for_eval();
+
     // Suite A: EN & PT Grounded Q&A, Unknown Refusal & Temporal Q&A.
     let en = LanguageTag::en();
     let pt = LanguageTag::pt();
@@ -569,6 +591,7 @@ pub fn run_cognitive_eval(
     } else {
         0.0
     };
+    engine.restore_from_eval_snapshot(clean_snap.clone());
 
     // Suite B: Memory Hygiene, Recall Cleanliness & Polysemy.
     let probes = [
@@ -602,6 +625,7 @@ pub fn run_cognitive_eval(
     let bank_senses = engine.memory().all_senses_for(&en, "bank").len();
     let banco_senses = engine.memory().all_senses_for(&pt, "banco").len();
     hygiene.polysemy_senses_bank_or_banco = bank_senses.max(banco_senses);
+    engine.restore_from_eval_snapshot(clean_snap.clone());
 
     // Suite C: Core v2 World Model, Quasimetric Parity & Idle Boundedness.
     let progress_cache = engine.progress_cache()?;
@@ -650,6 +674,7 @@ pub fn run_cognitive_eval(
         disp_100s,
         idle_finite_bounded: idle_ok,
     };
+    engine.restore_from_eval_snapshot(clean_snap.clone());
 
     // Suite D: OutputRouter Counterfactuals & Guarded InnerVoice Containment.
     let (router_cue_swap_flip, router_semantic_swap_change) = if let Some(router) = engine.output_router() {
@@ -689,6 +714,7 @@ pub fn run_cognitive_eval(
         iv_new_synapses,
         iv_primed_recalls: iv_tel.recalled_associations.len(),
     };
+    engine.restore_from_eval_snapshot(clean_snap);
 
     // Suite E: Embodied H=3 Hierarchical Planning (SimWorld2D::detour_arena()).
     let mut world = SimWorld2D::detour_arena();
@@ -954,7 +980,7 @@ pub fn run_cognitive_eval(
                 e,
                 gm,
                 &cfg.benchmarks_dir,
-                &ds_dir.join("coco2017").join("val2017"),
+                &ds_dir.join("coco2017"),
                 &infer_device,
                 dim,
                 cfg.max_sugarcrepe_per_subset,
@@ -1388,19 +1414,74 @@ struct SugarCrepeEntry {
     negative_caption: String,
 }
 
+#[derive(Deserialize)]
+struct CocoValImageMeta {
+    id: u64,
+    file_name: String,
+}
+
+#[derive(Deserialize)]
+struct CocoValAnnMeta {
+    image_id: u64,
+    caption: String,
+}
+
+#[derive(Deserialize)]
+struct CocoValCaptionsFile {
+    images: Vec<CocoValImageMeta>,
+    annotations: Vec<CocoValAnnMeta>,
+}
+
+/// Returns the deterministic 20% held-out `coco2017/val2017` test filenames
+/// (`sorted_valid_idx % 5 == 0`, matching `CocoValDataset::load` and strictly disjoint from
+/// `CocoCurriculumIndex::load`) so `SugarCrepe` evaluates strictly on unseen images (`M38`).
+pub(crate) fn load_coco_val_unseen_test_filenames(coco_dir: &Path) -> Option<HashSet<String>> {
+    let ann_path = coco_dir.join("annotations").join("captions_val2017.json");
+    let img_dir = coco_dir.join("val2017");
+    let raw = fs::read_to_string(&ann_path).ok()?;
+    let mut parsed: CocoValCaptionsFile = serde_json::from_str(&raw).ok()?;
+    parsed.images.sort_by_key(|m| m.id);
+
+    let mut captioned_ids: HashSet<u64> = HashSet::new();
+    for ann in parsed.annotations {
+        if !ann.caption.trim().is_empty() {
+            captioned_ids.insert(ann.image_id);
+        }
+    }
+
+    let mut test_files = HashSet::new();
+    let mut valid_idx = 0usize;
+    for meta in parsed.images {
+        if !captioned_ids.contains(&meta.id) {
+            continue;
+        }
+        if !img_dir.join(&meta.file_name).is_file() {
+            continue;
+        }
+        if noema_ingest::curriculum::is_coco_val_test_index(valid_idx) {
+            test_files.insert(meta.file_name);
+        }
+        valid_idx += 1;
+    }
+    (!test_files.is_empty()).then_some(test_files)
+}
+
 fn eval_sugarcrepe_benchmark(
     encs: &NeuralPerceptualEncoders,
     grounding: &ConceptualGroundingModel,
     bench_dir: &Path,
-    coco_val_dir: &Path,
+    coco_dir: &Path,
     device: &Device,
     dim: usize,
     max_per_subset: usize,
 ) -> Option<SugarCrepeEvalStats> {
     let sc_dir = bench_dir.join("sugarcrepe");
+    let coco_val_dir = coco_dir.join("val2017");
     if !sc_dir.is_dir() || !coco_val_dir.is_dir() {
         return None;
     }
+    let unseen_test_files = load_coco_val_unseen_test_filenames(coco_dir);
+    let unseen_only = unseen_test_files.is_some();
 
     let subsets = [
         "replace_obj",
@@ -1433,6 +1514,11 @@ fn eval_sugarcrepe_benchmark(
         for (_, entry) in keyed {
             if taken >= cap {
                 break;
+            }
+            if let Some(ref allowed) = unseen_test_files {
+                if !allowed.contains(&entry.filename) {
+                    continue;
+                }
             }
             let img_path = coco_val_dir.join(&entry.filename);
             if !img_path.is_file() {
@@ -1579,6 +1665,7 @@ fn eval_sugarcrepe_benchmark(
         replace_accuracy: (rep_h.1 > 0).then(|| rep_h.0 as f32 / rep_h.1 as f32),
         add_accuracy: (add_h.1 > 0).then(|| add_h.0 as f32 / add_h.1 as f32),
         subset_accuracies,
+        unseen_only,
     })
 }
 
@@ -1754,11 +1841,86 @@ fn eval_babi_benchmark(
     if total_q == 0 {
         return None;
     }
+
+    // Per-story rolled-back probe on the real cloned live mind (all 37k+ concepts/synapses/episodes
+    // intact, zero 23-word cheat seeding) to verify episodic reasoning under full-mind interference.
+    let (live_memory_questions, live_memory_strict_qa_accuracy) =
+        if live_engine.memory().concept_count() >= 1000 {
+            let mut live_probe = CognitiveEngine::new(
+                base_model.clone(),
+                live_engine.memory().clone(),
+                ws_cfg.clone(),
+                dev.clone(),
+            );
+            live_probe.set_host_fast_path(true);
+            let live_snap = live_probe.snapshot_for_eval();
+            let live_cap = 10usize.min(cap);
+            let mut lq_total = 0usize;
+            let mut lq_hits = 0usize;
+
+            for &(_, fname) in &task_files {
+                let Ok(raw) = fs::read_to_string(babi_dir.join(fname)) else {
+                    continue;
+                };
+                live_probe.restore_from_eval_snapshot(live_snap.clone());
+                let mut lq = 0usize;
+                for line in raw.lines() {
+                    if lq >= live_cap {
+                        break;
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Some((num_str, rest)) = trimmed.split_once(' ') else {
+                        continue;
+                    };
+                    let Ok(line_num) = num_str.parse::<usize>() else {
+                        continue;
+                    };
+                    if line_num == 1 {
+                        live_probe.restore_from_eval_snapshot(live_snap.clone());
+                    }
+                    if let Some((q_part, tail)) = rest.split_once('\t') {
+                        let gold = tail.split('\t').next().unwrap_or("").trim().to_lowercase();
+                        if gold.is_empty() {
+                            continue;
+                        }
+                        lq += 1;
+                        lq_total += 1;
+                        if let Some(res) = try_answer_memory_query_at(
+                            live_probe.memory(),
+                            &en,
+                            q_part.trim(),
+                            now_unix + lq_total as u64,
+                        ) {
+                            if res.grounded && answer_contains_word(&res.answer, &gold) {
+                                lq_hits += 1;
+                            }
+                        }
+                    } else {
+                        let _ = live_probe.step(SensoryInput::Utterance {
+                            lang: en.clone(),
+                            text: rest.trim().to_string(),
+                        });
+                    }
+                }
+            }
+            (
+                lq_total,
+                (lq_total > 0).then(|| lq_hits as f32 / lq_total as f32),
+            )
+        } else {
+            (0, None)
+        };
+
     Some(BabiEvalStats {
         total_questions: total_q,
         overall_strict_qa_accuracy: total_strict as f32 / total_q as f32,
         overall_recall_top5_accuracy: total_rec5 as f32 / total_q as f32,
         tasks: tasks_out,
+        live_memory_questions,
+        live_memory_strict_qa_accuracy,
     })
 }
 
@@ -1910,6 +2072,113 @@ mod tests {
         assert!(rep.format_summary().contains("Suite G Sim:"));
         assert!(rep.format_summary().contains("Suite G WiC:"));
         assert!(rep.format_summary().contains("Suite G bAbI:"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn eval_rolls_back_in_memory_state_cleanly() {
+        let dim = 32;
+        let device = Device::flex();
+        let cfg = WorkspaceConfig {
+            dim,
+            ..WorkspaceConfig::default()
+        };
+        let model = WorkspaceModel::new(&cfg, &device);
+        let mut mem = AssociativeMemory::new(dim);
+        for (w, lang, cat, def) in [
+            ("dog", LanguageTag::en(), SemanticCategory::PhysicalObject, "a domestic mammal"),
+            ("cão", LanguageTag::pt(), SemanticCategory::PhysicalObject, "um mamífero doméstico"),
+            ("forest", LanguageTag::en(), SemanticCategory::Location, "a dense wood of trees"),
+            ("floresta", LanguageTag::pt(), SemanticCategory::Location, "uma mata densa"),
+            ("river", LanguageTag::en(), SemanticCategory::Location, "a flowing stream of water"),
+            ("sun", LanguageTag::en(), SemanticCategory::PhysicalObject, "a bright star"),
+            ("rain", LanguageTag::en(), SemanticCategory::Abstract, "water falling from clouds"),
+        ] {
+            let emb = deterministic_unit_vec(stable_hash(w.as_bytes()), dim);
+            let cid = mem
+                .insert_concept(cat, PartOfSpeech::Noun, Some(def.to_string()), emb, None, 0)
+                .expect("insert");
+            mem.bind_lexeme_hebbian(w, lang, cid, 0.95);
+        }
+        let mut engine = CognitiveEngine::new(model, mem, cfg, device);
+
+        let before_epoch = engine.epoch();
+        let before_concepts = engine.memory().concept_count();
+        let before_synapses = engine.memory().total_synapse_count();
+        let before_relations = engine.memory().relations().len();
+        let before_episodes = engine.memory().episode_count();
+
+        let eval_cfg = EvalConfig {
+            session_label: "rollback_unit".to_string(),
+            include_perceptual: false,
+            include_external: false,
+            plan_steps: 10,
+            ..EvalConfig::default()
+        };
+        let _rep = run_cognitive_eval(&mut engine, &eval_cfg).expect("eval");
+
+        assert_eq!(engine.epoch(), before_epoch);
+        assert_eq!(engine.memory().concept_count(), before_concepts);
+        assert_eq!(engine.memory().total_synapse_count(), before_synapses);
+        assert_eq!(engine.memory().relations().len(), before_relations);
+        assert_eq!(engine.memory().episode_count(), before_episodes);
+    }
+
+    #[test]
+    fn coco_curriculum_and_sugarcrepe_unseen_test_are_strictly_disjoint() {
+        let tmp = std::env::temp_dir().join(format!(
+            "noema_m38_coco_split_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let val_dir = tmp.join("val2017");
+        let ann_dir = tmp.join("annotations");
+        fs::create_dir_all(&val_dir).expect("mkdir val2017");
+        fs::create_dir_all(&ann_dir).expect("mkdir annotations");
+
+        let mut imgs_json = Vec::new();
+        let mut anns_json = Vec::new();
+        for i in 1u64..=10 {
+            let fname = format!("{i:06}.jpg");
+            fs::write(val_dir.join(&fname), b"stub").expect("write img");
+            imgs_json.push(format!(r#"{{"id": {i}, "file_name": "{fname}"}}"#));
+            anns_json.push(format!(
+                r#"{{"image_id": {i}, "caption": "A clear natural photograph number {i} in daylight."}}"#
+            ));
+        }
+        let ann_path = ann_dir.join("captions_val2017.json");
+        fs::write(
+            &ann_path,
+            format!(
+                r#"{{"images": [{}], "annotations": [{}]}}"#,
+                imgs_json.join(","),
+                anns_json.join(",")
+            ),
+        )
+        .expect("write captions json");
+
+        let unseen = load_coco_val_unseen_test_filenames(&tmp).expect("unseen set");
+        let curr = noema_ingest::curriculum::CocoCurriculumIndex::load(&val_dir, &ann_path)
+            .expect("curriculum index");
+        let chunk = curr.slice(0, 20, &LanguageTag::en());
+        let train_files: HashSet<String> = chunk
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                noema_ingest::curriculum::CurriculumItem::CaptionedImage { image_path, .. } => {
+                    image_path.file_name().and_then(|s| s.to_str()).map(String::from)
+                }
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(unseen.len(), 2, "20% of 10 images should be held-out test");
+        assert_eq!(train_files.len(), 8, "80% of 10 images should be online curriculum train");
+        assert!(
+            unseen.is_disjoint(&train_files),
+            "unseen eval and online curriculum must be strictly disjoint"
+        );
+        assert_eq!(unseen.len() + train_files.len(), 10);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

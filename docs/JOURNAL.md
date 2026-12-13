@@ -330,6 +330,33 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 **Findings**
 - **Honest WordNet-30k ceiling:** An oracle Wu-Palmer + `&` + `!` diagnostic over all `117,659` Princeton WordNet 3.0 synsets scores `rho = 0.2729` on `SimLex-999` (`A=0.4843, N=0.4260, V=0.1636`). Reaching `+0.2061` EN / `+0.1915` PT over the `29,996`-synset `512d` manifold with `+0` new concepts and zero neural retraining captures ~76% of the full WordNet ceiling while keeping zero regressions; pushing `SimLex-999 EN` to `+0.35+` and `WiC` to `60%+` is cleanly scoped to **M29b** (ConceptNet 5 + expanded multi-sense WordNet coverage).
 
+### 2026-12-13 — Milestone 38: Eval Hygiene Hardening (Strict Split Isolation, In-Memory Rollback, Unseen-Only `SugarCrepe` & Live-Memory `bAbI`)
+
+**Built**
+- **Leak-Free Online Curriculum Splits ([`curriculum.rs`](../crates/noema-ingest/src/curriculum.rs)):** → `D-020`
+  - Exported `ESC50_EVAL_FOLD = 5` and `is_coco_val_test_index(sorted_valid_idx)` (`idx % 5 == 0`, matching `CocoValDataset::load` 1-to-1).
+  - Updated `CocoCurriculumIndex::load` to exclude the 20% held-out test split and `Esc50CurriculumIndex::load` to exclude Fold `5`, guaranteeing online curriculum learning never sees held-out eval items.
+- **Exact In-Memory Eval Rollback ([`engine.rs`](../crates/noema-workspace/src/engine.rs), [`eval.rs`](../crates/noema-workspace/src/eval.rs)):**
+  - Added `EngineEvalSnapshot` (`snapshot_for_eval` / `restore_from_eval_snapshot`) capturing & restoring `AssociativeMemory`, `epoch`, `idle_streak`, `affect`, `frame_learner`, and `last_step_clock_secs` cleanly between and after mutable Suites A, B, C, and D.
+- **Unseen-Only `SugarCrepe` & Full Live-Memory `bAbI` Probe ([`eval.rs`](../crates/noema-workspace/src/eval.rs)):**
+  - Added `load_coco_val_unseen_test_filenames` restricting `eval_sugarcrepe_benchmark` strictly to the 1,000 held-out `coco.test` images (`unseen_only = true`, `0.0%` overlap with `VisionEncoder512` training or online curriculum).
+  - Added a per-story rolled-back `FAIR bAbI` probe (`live_mem(n=40)`) directly on a cloned snapshot of the full 37,209-concept live mind (with zero 23-word cheat seeding) alongside the backwards-compatible scratch metric.
+- **Tests:** Updated `coco_and_esc50_indices_load_sort_and_resume_without_duplicates` and added `+2` unit tests (`eval_rolls_back_in_memory_state_cleanly`, `coco_curriculum_and_sugarcrepe_unseen_test_are_strictly_disjoint`; `271 -> 273` total workspace tests).
+
+**Measured (Radeon 8060S Vulkan, `--release --offline`, 0 clippy warnings, `273/273` tests)**
+
+| Verification | Result |
+|---|---|
+| **Unseen-Only `SugarCrepe` (`n=740, unseen=true`)** | **`57.03%`** (`replace=55.00%`, `swap=57.24%`, `add=60.09%`, every subset `> 50%` vs `57.74%` pre-filter; `-0.71%` delta confirms real unseen generalization) |
+| **`FAIR bAbI` (`scratch n=160` + `live_mem n=40`)** | Scratch: **`100.00% / 100.00%`** \| Full 37k cloned live mind (`live_mem`, per-story rollback): **`20.00%`** *(exposed real live-mind episodic/epoch gap!)* |
+| **`noema-cli eval --compare baseline0`** | **`100.0 -> 100.0` (`13.15 s`)**, `QA 100.0%`, `Quar Leaks 0`, `SimLex EN 0.2061`, `PT-SimLex 0.1915`, `WiC 51.72%`, `COCO R@10 34%`, `ESC-50 Top-1 47%` |
+| **`curriculum-demo --items-per-source 10`** | `7.71 s` \| **`rollbacks=0`** \| **`audio/text/vision = 1.000`** \| `steady_step=10.19 ms` |
+| **`noema-inspector --smoke-test`** | PASS (`step_ms=7.14 ms`, embodied + session persistence verified) |
+
+**Findings**
+- **Strict unseen `SugarCrepe` (`57.03%` on `n=740` unseen images)** confirmed `VisionEncoder512` genuinely generalizes beyond its 80% COCO training split (`-0.71%` vs unfiltered `57.74%`).
+- **Adding `live_mem(n=40)` immediately surfaced a real gap (`20.00%` on 37k live mind vs `100.00%` on 23-word scratch):** `live_probe` starts at `epoch = 0` while `data/sessions/live` holds `2,048` older curriculum episodes at `epoch > 0` (plus real WordNet/live-session polysemy on names/locations), proving why evaluating directly on a rolled-back live mind is far more honest than a toy sandbox.
+
 ---
 
 ## 2. Decisions
@@ -397,6 +424,9 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 
 ### D-019 — Faruqui/Attract-Repel VSP Geometry Specialization & Zero-MFS-Bias Gloss WSD (`R-052..R-058`)
 - **Why:** Raw `DefinitionProjector` embeddings place antonyms close together (`ant_cos=0.3051`) and share dominant headword buckets across homonym senses. Combining depth-filtered Faruqui normalized retrofitting (`R-057`, `alpha=0.35`) with Mrkšić Attract-Repel antonym repulsion (`R-052`, `R-053`) and an exact geodesic VSP floor (`min_anchor_cosine=0.55`) nearly doubled `SimLex-999 EN` (`0.1061 -> 0.2061`) and lifted `PT-SimLex` `2.33×` (`0.0822 -> 0.1915`) with `+0` new concepts and zero neural retraining, while zero-MFS-bias Pearson sense-profile correlation + symmetric IDF-weighted `BERTScore` alignment (`R-058`) + Extended-Lesk gloss overlap (`R-054`, `R-055`) lifted `WiC dev` `45.77% -> 51.72%` with zero label-fitting and zero regressions.
+
+### D-020 — Strict Train/Eval Split Isolation, In-Memory Eval Rollback & Live-Mind `bAbI` Probing (`M38`)
+- **Why:** Online learning (`curriculum.rs`) and multi-suite `noema-cli eval` must never contaminate each other. Excluding `COCO` test (`valid_idx % 5 == 0`) and `ESC-50` Fold `5` from online curriculum ingestion, restricting `SugarCrepe` strictly to unseen `coco.test` images (`unseen=true`), rolling back `CognitiveEngine` via `EngineEvalSnapshot` between and after Suites A–D, and probing `bAbI` on a per-story rolled-back clone of the full 37k live mind guarantees every benchmark number is leak-free and immediately surfaces real full-mind interference gaps (`live_mem(n=40)=20.00%`).
 
 ---
 
@@ -481,3 +511,4 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 - [x] **M35:** Zero-GPU Web Thinking-Flow Cockpit (`noema ui` + `ui-demo` 5/5 acts pass, pure-Rust HTTP/SSE over Unix IPC at `0.0 MiB` extra VRAM, `257/257` tests, `0` eval regressions).
 - [x] **M36:** AGM Belief Revision, Memory Reconsolidation & Spaced-Repetition Stability (`belief-demo` 4/4 acts pass, `'eduardo'` `Action -> LivingBeing`, spaced contextual revision, fake-news retraction vs foundational protection, spaced stability `3.757` vs massed `1.568`, `263/263` tests, `0` eval regressions).
 - [x] **M37:** Live System 1 / Mic / S2-Goals Daemon & Cockpit Wiring, `bAbI` 100.0% Lift & Live Abstract Reasoning Q&A (`FAIR bAbI strict_qa 81.88% -> 100.00%` [`qa1=100%`, `qa2=100%`, `qa11=100%`, `qa14=100%`], `recall@5=100.00%`, `ConnectConcepts`/`SolveAnalogy` live Q&A, live `50 Hz` S1 + `--mic` + `active_goals` in daemon/cockpit, `266/266` tests, `0` eval regressions).
+- [x] **M38:** Eval Hygiene Hardening (`curriculum.rs` excludes `COCO` test `idx % 5 == 0` & `ESC-50` Fold `5`, `EngineEvalSnapshot` in-memory rollback between/after Suites A–D, unseen-only `SugarCrepe(n=740, unseen=true) = 57.03%`, per-story rolled-back `bAbI live_mem(n=40) = 20.00%`, `273/273` tests, `0` clippy warnings).

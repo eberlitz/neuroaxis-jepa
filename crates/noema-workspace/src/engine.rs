@@ -57,6 +57,18 @@ struct HostStepFastPath {
     rim_states: Tensor<2>,
 }
 
+/// In-memory snapshot of mutable cognitive state used to roll back [`CognitiveEngine`] cleanly
+/// between evaluation suites or benchmark stories so eval probes never contaminate memory (`M38`).
+#[derive(Clone)]
+pub struct EngineEvalSnapshot {
+    memory: AssociativeMemory,
+    epoch: u64,
+    idle_streak: u64,
+    affect: noema_core::AffectModule,
+    frame_learner: SyntacticFrameLearner,
+    last_step_clock_secs: f64,
+}
+
 /// Output of an adaptive multi-hop internal JEPA reasoning rollout (`StepJEPA` / `Metro-WM`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LatentReasoningTrace {
@@ -849,6 +861,31 @@ impl CognitiveEngine {
     /// Per-slot L2 energies observed at the end of the latest epoch.
     pub fn last_slot_energies(&self) -> &[f32] {
         &self.last_slot_energies
+    }
+
+    /// Captures a clean in-memory snapshot of mutable memory, epoch, affect, and frame learner
+    /// state so benchmark suites or stories can be rolled back with zero cross-contamination (`M38`).
+    pub fn snapshot_for_eval(&self) -> EngineEvalSnapshot {
+        EngineEvalSnapshot {
+            memory: self.memory.clone(),
+            epoch: self.epoch,
+            idle_streak: self.idle_streak,
+            affect: self.affect.clone(),
+            frame_learner: self.frame_learner.clone(),
+            last_step_clock_secs: self.last_step_clock_secs,
+        }
+    }
+
+    /// Restores [`CognitiveEngine`] to a prior [`EngineEvalSnapshot`], resetting transient slots,
+    /// discourse memory, working activations, and VRAM indices back to the exact snapshot state.
+    pub fn restore_from_eval_snapshot(&mut self, snap: EngineEvalSnapshot) {
+        self.isolate_context_boundary();
+        self.replace_memory_and_resync(snap.memory);
+        self.epoch = snap.epoch;
+        self.idle_streak = snap.idle_streak;
+        self.affect = snap.affect;
+        self.frame_learner = snap.frame_learner;
+        self.last_step_clock_secs = snap.last_step_clock_secs;
     }
 
     /// Replaces `memory` (e.g. from a saved session) and rebuilds the GPU VRAM index cleanly.

@@ -607,7 +607,19 @@ struct IndexedCocoItem {
     caption: String,
 }
 
-/// Deterministic searchable index over COCO captioned images for resumable streaming.
+/// Held-out ESC-50 evaluation fold excluded from online curriculum ingestion so online
+/// learning never contaminates Suite F (`AudioEncoder512` Fold-5 evaluation).
+pub const ESC50_EVAL_FOLD: u8 = 5;
+
+/// Returns `true` for the deterministic 20% held-out `coco2017/val2017` test indices
+/// (`sorted_valid_idx % 5 == 0`, matching `CocoValDataset::load` 1-to-1) so online curriculum
+/// ingestion never touches held-out Suite F / `SugarCrepe` evaluation images.
+pub const fn is_coco_val_test_index(sorted_valid_idx: usize) -> bool {
+    sorted_valid_idx.is_multiple_of(5)
+}
+
+/// Deterministic searchable index over COCO captioned images for resumable streaming
+/// (strictly restricted to the 80% training split, excluding `is_coco_val_test_index`).
 #[derive(Debug, Clone)]
 pub struct CocoCurriculumIndex {
     entries: Vec<IndexedCocoItem>,
@@ -638,6 +650,7 @@ impl CocoCurriculumIndex {
         }
 
         let mut entries = Vec::with_capacity(parsed.images.len());
+        let mut valid_idx = 0usize;
         for img in parsed.images {
             let Some(caps) = caps_by_id.remove(&img.id) else {
                 continue;
@@ -652,6 +665,11 @@ impl CocoCurriculumIndex {
             };
             let image_path = images_dir.join(&img.file_name);
             if !image_path.is_file() {
+                continue;
+            }
+            let cur_idx = valid_idx;
+            valid_idx += 1;
+            if is_coco_val_test_index(cur_idx) {
                 continue;
             }
             entries.push(IndexedCocoItem {
@@ -739,6 +757,9 @@ impl Esc50CurriculumIndex {
             }
             let wav_path = wav_dir.join(filename);
             if !wav_path.is_file() {
+                continue;
+            }
+            if fold == ESC50_EVAL_FOLD {
                 continue;
             }
             let label = category_raw.replace('_', " ");
@@ -1152,34 +1173,42 @@ mod tests {
         fs::create_dir_all(&coco_imgs).expect("mkdir coco");
         fs::create_dir_all(&esc_wavs).expect("mkdir esc");
 
-        fs::write(coco_imgs.join("002.jpg"), b"stub").expect("jpg 2");
-        fs::write(coco_imgs.join("001.jpg"), b"stub").expect("jpg 1");
+        for name in ["001.jpg", "002.jpg", "003.jpg", "004.jpg", "005.jpg"] {
+            fs::write(coco_imgs.join(name), b"stub").expect("jpg");
+        }
         let captions_json = dir.join("captions.json");
         fs::write(
             &captions_json,
             r#"{
                 "images": [
+                    {"id": 50, "file_name": "005.jpg"},
                     {"id": 20, "file_name": "002.jpg"},
-                    {"id": 10, "file_name": "001.jpg"}
+                    {"id": 10, "file_name": "001.jpg"},
+                    {"id": 40, "file_name": "004.jpg"},
+                    {"id": 30, "file_name": "003.jpg"}
                 ],
                 "annotations": [
-                    {"image_id": 10, "caption": "A bright yellow bus parked near trees."},
-                    {"image_id": 20, "caption": "A wooden sailboat docked in calm blue harbor water."}
+                    {"image_id": 10, "caption": "Held out test image zero should be excluded."},
+                    {"image_id": 20, "caption": "A bright yellow bus parked near trees."},
+                    {"image_id": 30, "caption": "A wooden sailboat docked in calm blue harbor water."},
+                    {"image_id": 40, "caption": "A red bicycle leaning beside a brick wall."},
+                    {"image_id": 50, "caption": "A small white dog resting on green grass."}
                 ]
             }"#,
         )
         .expect("write captions");
 
         let coco_idx = CocoCurriculumIndex::load(&coco_imgs, &captions_json).expect("coco index");
-        assert_eq!(coco_idx.len(), 2);
+        // Image id=10 (sorted valid_idx=0) is held-out test (`0 % 5 == 0`) and excluded.
+        assert_eq!(coco_idx.len(), 4);
         let en = LanguageTag::en();
-        let vc1 = coco_idx.slice(0, 1, &en);
+        let vc1 = coco_idx.slice(0, 2, &en);
         let vc2 = coco_idx.slice(vc1.next_record_index, 4, &en);
-        assert_eq!(vc1.items.len(), 1);
+        assert_eq!(vc1.items.len(), 2);
         assert!(!vc1.exhausted);
-        assert_eq!(vc2.items.len(), 1);
+        assert_eq!(vc2.items.len(), 2);
         assert!(vc2.exhausted);
-        match (&vc1.items[0], &vc2.items[0]) {
+        match (&vc1.items[0], &vc1.items[1]) {
             (
                 CurriculumItem::CaptionedImage { caption: c1, .. },
                 CurriculumItem::CaptionedImage { caption: c2, .. },
@@ -1192,14 +1221,16 @@ mod tests {
 
         fs::write(esc_wavs.join("a.wav"), b"RIFF").expect("wav a");
         fs::write(esc_wavs.join("b.wav"), b"RIFF").expect("wav b");
+        fs::write(esc_wavs.join("c.wav"), b"RIFF").expect("wav c");
         let csv_path = dir.join("esc50.csv");
         fs::write(
             &csv_path,
-            "filename,fold,target,category,esc10,src_file,take\na.wav,1,14,chirping_birds,False,1,A\nb.wav,5,0,dog,True,2,A\n",
+            "filename,fold,target,category,esc10,src_file,take\na.wav,1,14,chirping_birds,False,1,A\nb.wav,5,0,dog,True,2,A\nc.wav,2,10,rain,True,3,A\n",
         )
         .expect("write csv");
 
         let esc_idx = Esc50CurriculumIndex::load(&esc_wavs, &csv_path).expect("esc index");
+        // Fold 5 (b.wav) is held-out eval and must be excluded from online curriculum.
         assert_eq!(esc_idx.len(), 2);
         let ac1 = esc_idx.slice(0, 1, &en);
         let ac2 = esc_idx.slice(ac1.next_record_index, 4, &en);
@@ -1213,8 +1244,8 @@ mod tests {
             ) => {
                 assert_eq!(l1, "chirping birds");
                 assert_eq!(*f1, 1);
-                assert_eq!(l2, "dog");
-                assert_eq!(*f2, 5);
+                assert_eq!(l2, "rain");
+                assert_eq!(*f2, 2);
             }
             other => panic!("unexpected esc slices {other:?}"),
         }

@@ -507,5 +507,13 @@ Every Phase 6 milestone is additive or strictly bug-fixing, preserves `noema`'s 
   3. Moved `AudioSpatialTelemetry` to `noema-core`, wired default `50 Hz` `"autonomic_guard"` `System1Runtime` (`--no-system1` to disable), optional `PipewireMicSource` (`--mic`), and `S2GoalStack::active_goals` into `NoemaDaemon` + `DaemonStatus` IPC + `web_cockpit.rs` (with live **Active System 2 Goals** strip).
 - **Verified:** `266/266` workspace tests, `0` clippy warnings, **`FAIR bAbI` `strict_qa=100.00%` / `recall@5=100.00%` (`qa1=100.0%`, `qa2=100.0%`, `qa11=100.0%`, `qa14=100.0%`)**, `ui-demo` (5/5 acts pass), `noema-inspector --smoke-test` (`6.13 ms`), and `noema eval --compare` (`100.0 -> 100.0`, `0` regressions).
 
+## Milestone 38 — Eval Hygiene Hardening: Strict Split Isolation, In-Memory Rollback & Live-Memory `bAbI` *(Completed)*
+- **Goal:** Guarantee online learning and benchmark evaluation are 100% leak-free, roll back in-memory state cleanly between and after eval suites, and measure `SugarCrepe` strictly on unseen images and `bAbI` on a per-story rolled-back clone of the real 37k live mind (`D-020`).
+- **Delivered:**
+  1. Excluded held-out `COCO` test (`is_coco_val_test_index`, `idx % 5 == 0`) and `ESC-50` Fold `5` (`ESC50_EVAL_FOLD`) from online curriculum ingestion (`curriculum.rs`).
+  2. Added `EngineEvalSnapshot` (`snapshot_for_eval` / `restore_from_eval_snapshot` in `engine.rs`) and rolled back `CognitiveEngine` between and after mutable Suites A–D in `eval.rs`.
+  3. Restricted `eval_sugarcrepe_benchmark` strictly to unseen `coco.test` images (`unseen_only = true`) and added a per-story rolled-back `live_mem(n=40)` `bAbI` probe directly on the cloned 37,209-concept live mind.
+- **Verified:** `273/273` workspace tests, `0` clippy warnings, **`SugarCrepe(n=740, unseen=true) = 57.03%`** (all 7 subsets `> 50%`), `bAbI scratch = 100.00%/100.00%` & `live_mem(n=40) = 20.00%` (surfacing a real live-mind episodic/epoch gap), `curriculum-demo` (`rollbacks=0`, `domains=1.000`), `noema-inspector --smoke-test` PASS, `Composite 100.0`.
+
 ## Optional Interactive Track — Live Local LLM Talker (`llama-server` / `ollama`) + Guarded Inner Voice
 - Connect a local `7B–14B` OpenAI-compatible server alongside `data/sessions/live` (`~85 MiB` VRAM) via `--talker-url` + `--inner-voice` across `chat`, `daemon`, `noema-inspector`, and MCP for fluent EN/PT verbalization and live reflective inner-voice priming.
