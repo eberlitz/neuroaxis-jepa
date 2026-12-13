@@ -176,6 +176,10 @@ pub struct DaemonStatus {
     pub connected_subscribers: usize,
     pub session_dir: String,
     pub socket_path: String,
+    #[serde(default)]
+    pub enable_inner_voice: bool,
+    #[serde(default)]
+    pub talker_endpoint: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -355,6 +359,8 @@ pub fn build_daemon_status(
         connected_subscribers: subscriber_count.load(Ordering::Relaxed),
         session_dir: guard.cfg.session_dir.display().to_string(),
         socket_path: guard.cfg.socket_path.display().to_string(),
+        enable_inner_voice: guard.cfg.enable_inner_voice,
+        talker_endpoint: guard.cfg.talker_endpoint.as_ref().map(|e| e.describe()),
     })
 }
 

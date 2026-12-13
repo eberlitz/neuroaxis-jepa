@@ -6669,7 +6669,25 @@ fn run_mcp(args: &[String]) -> Result<(), String> {
         })
         .unwrap_or_else(|| session_dir.join("noema.sock"));
 
+    let talker_endpoint = match parse_talker_endpoint_flags(args)? {
+        Some(ep) => Some(ep),
+        None => std::env::var("NOEMA_TALKER_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|url| {
+                let model = std::env::var("NOEMA_TALKER_MODEL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "local-talker".to_string());
+                noema_workspace::LlmTalkerEndpoint::parse_spec(&url, &model)
+            })
+            .transpose()?,
+    };
+
     let mut proxy = NoemaMcpProxy::new(socket_path, session_dir);
+    if let Some(ep) = talker_endpoint {
+        proxy = proxy.with_talker_endpoint(ep);
+    }
     proxy.serve_stdio()
 }
 

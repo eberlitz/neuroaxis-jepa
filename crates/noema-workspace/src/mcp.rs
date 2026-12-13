@@ -18,6 +18,7 @@ use crate::daemon::{
     DaemonMetricSample, DaemonStatus, StudyJobKind, StudyJobSpec, StudyQueueState,
     read_metrics_history,
 };
+use crate::decoders::{LlmTalkerBridge, LlmTalkerConfig, LlmTalkerEndpoint};
 use crate::discourse;
 use crate::ipc::IpcClient;
 use crate::model::WorkspaceError;
@@ -328,6 +329,7 @@ pub struct NoemaMcpProxy {
     socket_path: PathBuf,
     session_dir: PathBuf,
     client: Option<IpcClient>,
+    talker: Option<LlmTalkerBridge>,
 }
 
 impl NoemaMcpProxy {
@@ -336,7 +338,18 @@ impl NoemaMcpProxy {
             socket_path,
             session_dir,
             client: None,
+            talker: None,
         }
+    }
+
+    /// Attaches an optional external [`LlmTalkerEndpoint`] so MCP `chat` returns both native
+    /// Broca v2 output and Talker verbalization (with automatic Broca v2 failover).
+    pub fn with_talker_endpoint(mut self, endpoint: LlmTalkerEndpoint) -> Self {
+        self.talker = Some(LlmTalkerBridge::new(LlmTalkerConfig {
+            endpoint,
+            ..LlmTalkerConfig::default()
+        }));
+        self
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -737,9 +750,23 @@ impl NoemaMcpProxy {
             self.with_client(|c| c.step_and_wait(input.clone()))?
         };
 
+        let talker_json = self
+            .talker
+            .as_mut()
+            .and_then(|tb| tb.verbalize_thought(&thought))
+            .map(|out| {
+                json!({
+                    "source": format!("{:?}", out.source),
+                    "text": out.text,
+                    "latency_ms": out.latency_ms,
+                    "fallback_reason": out.fallback_reason
+                })
+            });
+
         Ok(json!({
             "mode": if use_paragraph { "paragraph" } else { "utterance" },
             "input": { "lang": lang.as_str(), "text": trimmed },
+            "talker": talker_json,
             "thought": format_thought_summary(&thought)
         }))
     }
@@ -1120,12 +1147,20 @@ fn format_thought_summary(thought: &ThoughtState) -> Value {
         .map(|a| serde_json::to_value(a).unwrap_or(Value::Null))
         .collect();
 
+    let router_gates: Vec<Value> = tel
+        .router_gates
+        .iter()
+        .take(4)
+        .map(|(ch, prob)| json!({ "channel": ch.label(), "prob": prob }))
+        .collect();
+
     json!({
         "epoch": thought.epoch,
         "elapsed_ms": thought.elapsed_ms,
         "step_latency_ms": thought.step_latency_ms,
         "preferred_lang": thought.preferred_lang.as_str(),
         "is_idle": thought.is_idle,
+        "is_inner_voice": tel.is_inner_voice,
         "idle_streak": thought.idle_streak,
         "sleep_cycles": thought.sleep_cycles,
         "input_summary": tel.input_summary,
@@ -1139,6 +1174,7 @@ fn format_thought_summary(thought: &ThoughtState) -> Value {
         "active_specialists": active_specialists,
         "active_dynamic_specialists": active_dynamic_specialists,
         "policy_probs": policy_probs,
+        "router_gates": router_gates,
         "sleep_events": sleep_events,
         "actions": actions,
         "memory_stats": thought.memory_stats
@@ -1632,6 +1668,45 @@ mod tests {
         ));
         assert_eq!(st_after["daemon_running"], false);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_chat_surfaces_router_gates_and_talker_fallback_cleanly() {
+        let root = std::env::temp_dir().join(format!(
+            "noema_mcp_talker_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let session_dir = root.join("sess");
+        let sock_path = root.join("noema.sock");
+
+        let engine = make_test_engine(64);
+        let mut cfg = DaemonConfig::for_paths(session_dir.clone(), sock_path.clone());
+        cfg.tick_hz = 40.0;
+        cfg.enable_inner_voice = true;
+        cfg.inter_item_yield_ms = 0;
+
+        let daemon = NoemaDaemon::start(engine, cfg, Vec::new()).expect("start daemon");
+        let mut proxy = NoemaMcpProxy::new(sock_path.clone(), session_dir.clone())
+            .with_talker_endpoint(LlmTalkerEndpoint::Disconnected);
+
+        let st = parse_tool_payload(&parse_reply(
+            &mut proxy,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "status", "arguments": {}}}),
+        ));
+        assert_eq!(st["daemon_running"], true);
+        assert_eq!(st["status"]["enable_inner_voice"], true);
+
+        let chat = parse_tool_payload(&parse_reply(
+            &mut proxy,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "chat", "arguments": {"text": "forest river", "lang": "en"}}}),
+        ));
+        assert_eq!(chat["talker"]["source"], "BrocaFallback");
+        assert!(chat["thought"]["is_inner_voice"].is_boolean());
+        assert!(chat["thought"]["router_gates"].is_array());
+
+        let _ = daemon.shutdown();
         let _ = fs::remove_dir_all(&root);
     }
 }
