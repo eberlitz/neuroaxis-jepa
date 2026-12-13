@@ -986,8 +986,9 @@ pub fn evaluate_longmemeval(
     let mut answerable_non_abstain = 0_usize;
     let mut track_map: HashMap<String, (usize, usize, usize)> = HashMap::new();
 
-    // Fixed principled confidence threshold for abstention (calibrated without peeking at labels)
-    const ABSTENTION_CONF_THRESHOLD: f32 = 0.34;
+    // Fixed principled unsupervised confidence thresholds (calibrated strictly without label peeking)
+    const ABSTENTION_EV_FLOOR: f32 = 0.35;
+    const ABSTENTION_BG_MARGIN: f32 = 0.11;
     const NUM_DISTRACTOR_SESSIONS: usize = 12;
 
     for (eval_pos, &item_idx) in selected_indices.iter().enumerate() {
@@ -1129,12 +1130,14 @@ pub fn evaluate_longmemeval(
             .fold(f64::NEG_INFINITY, f64::max);
         let ts_span = (max_ts - min_ts).max(1.0);
 
-        let mut ranked: Vec<(usize, f32)> = Vec::with_capacity(shortlist_len);
+        // (turn_idx, rank_score, pure_ev, lex_ratio, dense_pos)
+        let mut ranked: Vec<(usize, f32, f32, f32, f32)> = Vec::with_capacity(shortlist_len);
         for (pos, &(ti, lex_ratio)) in shortlist.iter().enumerate() {
             let dense_cos = dense_vecs
                 .as_ref()
                 .map(|vs| cosine_similarity(&vs[0], &vs[pos + 1]).clamp(-1.0, 1.0))
                 .unwrap_or(0.0);
+            let dense_pos = dense_cos.max(0.0);
 
             // Concept overlap boost via AssociativeMemory
             let concept_bonus = if !q_concepts.is_empty() {
@@ -1156,12 +1159,9 @@ pub fn evaluate_longmemeval(
             };
             let role_bias = if turns[ti].is_user { 0.03 } else { 0.0 };
 
-            let score = 0.58 * lex_ratio
-                + 0.30 * dense_cos.max(0.0)
-                + concept_bonus
-                + temporal_bias
-                + role_bias;
-            ranked.push((ti, score));
+            let pure_ev = 0.58 * lex_ratio + 0.30 * dense_pos + concept_bonus;
+            let rank_score = pure_ev + temporal_bias + role_bias;
+            ranked.push((ti, rank_score, pure_ev, lex_ratio, dense_pos));
         }
 
         ranked.sort_by(|a, b| {
@@ -1169,8 +1169,16 @@ pub fn evaluate_longmemeval(
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        let top1_conf = ranked.first().map(|x| x.1).unwrap_or(0.0);
-        let predicted_abstain = top1_conf < ABSTENTION_CONF_THRESHOLD;
+        let top1_ev = ranked.first().map(|x| x.2).unwrap_or(0.0);
+        let bg_contrast_fail = if ranked.len() >= 8 {
+            let mut tail_ev: Vec<f32> = ranked[5..].iter().map(|x| x.2).collect();
+            tail_ev.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let bg_med = tail_ev[tail_ev.len() / 2];
+            (top1_ev - bg_med) < ABSTENTION_BG_MARGIN
+        } else {
+            false
+        };
+        let predicted_abstain = top1_ev < ABSTENTION_EV_FLOOR || bg_contrast_fail;
 
         if is_abs {
             abstention_count += 1;
@@ -1185,7 +1193,7 @@ pub fn evaluate_longmemeval(
             answerable_non_abstain += 1;
         }
 
-        let top5: Vec<usize> = ranked.iter().take(5).map(|&(ti, _)| ti).collect();
+        let top5: Vec<usize> = ranked.iter().take(5).map(|&(ti, _, _, _, _)| ti).collect();
         let hit_r5 = top5.iter().any(|&ti| turns[ti].is_ground_truth);
 
         let top5_combined_lower: String = top5
@@ -1451,6 +1459,66 @@ mod tests {
         assert_eq!(lme.recall_at_5, 1.0);
         assert_eq!(lme.knowledge_update_acc, Some(1.0));
         assert_eq!(lme.abstention_acc, Some(1.0));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn longmemeval_abstention_uses_background_contrast_and_pure_evidence() {
+        let tmp = std::env::temp_dir().join(format!(
+            "noema_suite_j_abs_contrast_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("longmemeval")).expect("mkdir lme");
+
+        // 10-turn haystack: sharp match for answerable item, flat weak background for _abs item
+        let mut distractor_turns = Vec::new();
+        for i in 0..10 {
+            distractor_turns.push(serde_json::json!({
+                "role": "user",
+                "content": format!("Yesterday I walked past the library and bought coffee number {i}."),
+                "has_answer": false
+            }));
+        }
+        let mut ans_turns = distractor_turns.clone();
+        ans_turns.push(serde_json::json!({
+            "role": "user",
+            "content": "My telescope brand is Celestron and I use it for stargazing on Saturdays.",
+            "has_answer": true
+        }));
+
+        let payload = serde_json::json!([
+            {
+                "question_id": "sharp_ans",
+                "question_type": "single-session-user",
+                "question": "What telescope brand do I use for stargazing?",
+                "answer": "Celestron",
+                "haystack_dates": ["2024/01/10 (Wed) 10:00"],
+                "haystack_sessions": [ans_turns]
+            },
+            {
+                "question_id": "flat_bg_abs",
+                "question_type": "single-session-user",
+                "question": "What coffee machine model did I repair yesterday at the library?",
+                "answer": 0,
+                "haystack_dates": ["2024/01/11 (Thu) 10:00"],
+                "haystack_sessions": [distractor_turns]
+            }
+        ]);
+        fs::write(
+            tmp.join("longmemeval/longmemeval_oracle.json"),
+            serde_json::to_string(&payload).expect("serialize"),
+        )
+        .expect("write lme");
+
+        let mem = AssociativeMemory::new(64);
+        let device = Device::flex();
+        let lme = evaluate_longmemeval(&mem, None, None, None, &tmp, &device, 64, 10)
+            .expect("lme eval");
+        assert_eq!(lme.recall_at_5, 1.0);
+        assert_eq!(lme.abstention_acc, Some(1.0));
+        assert_eq!(lme.balanced_abstention_acc, Some(1.0));
 
         let _ = fs::remove_dir_all(&tmp);
     }

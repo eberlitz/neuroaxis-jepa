@@ -381,10 +381,36 @@ struct OccRec {
 /// Loads strictly leak-free local-window (`±5` tokens) Yarowsky One-Sense-Per-Discourse triplets
 /// (`art_idx % 10 != 0` SimpleWiki + TinyStories), held-out local-window SimpleWiki WSD calibration
 /// pairs (`art_idx % 10 == 0`), and masked-token Text-JEPA samples.
+fn collect_polysemous_words(memory: &AssociativeMemory) -> HashSet<String> {
+    let en = LanguageTag::en();
+    let mut out = HashSet::new();
+    for &cid in memory.concept_order() {
+        for (surf, _) in memory.lexemes_for_concept(cid, &en) {
+            let low = surf.to_ascii_lowercase();
+            if low.len() < 3 || low.contains(' ') || low.contains('_') || out.contains(&low) {
+                continue;
+            }
+            let mut senses: Vec<ConceptId> = memory
+                .all_senses_for(&en, &low)
+                .into_iter()
+                .map(|id| memory.canonical_id(id))
+                .filter(|&id| !memory.is_quarantined(id))
+                .collect();
+            senses.sort_unstable();
+            senses.dedup();
+            if senses.len() >= 2 {
+                out.insert(low);
+            }
+        }
+    }
+    out
+}
+
 fn load_yarowsky_and_jepa(
     wiki_path: &Path,
     stories_path: &Path,
     word_lookup: &HashMap<String, Vec<f32>>,
+    polysemous: Option<&HashSet<String>>,
     dim: usize,
     max_wiki_sents: usize,
     max_story_sents: usize,
@@ -581,57 +607,79 @@ fn load_yarowsky_and_jepa(
     }
 
     // Build balanced held-out local-window SimpleWiki calibration pairs (`art_idx % 10 == 0`).
-    let mut same_pairs = Vec::new();
-    let mut diff_pairs = Vec::new();
-    let mut calib_keys: Vec<String> = calib_occ.keys().cloned().collect();
-    calib_keys.sort();
-    for word in &calib_keys {
-        let Some(occ) = calib_occ.get(word) else {
-            continue;
-        };
-        if occ.len() < 2 {
-            continue;
-        }
-        let mut s_added = 0usize;
-        let mut d_added = 0usize;
-        for i in 0..occ.len() {
-            for j in (i + 1)..occ.len() {
-                if occ[i].art_idx == occ[j].art_idx
-                    && same_pairs.len() < 600
-                    && s_added < 2
-                    && content_token_jaccard(&occ[i].tokens, &occ[j].tokens, word) <= 0.35
-                {
-                    same_pairs.push(WsdCalibPair {
-                        word: word.clone(),
-                        tokens_a: occ[i].tokens.clone(),
-                        pos_a: occ[i].pos,
-                        tokens_b: occ[j].tokens.clone(),
-                        pos_b: occ[j].pos,
-                        same_article: true,
-                    });
-                    s_added += 1;
-                } else if occ[i].art_idx != occ[j].art_idx
-                    && diff_pairs.len() < 600
-                    && d_added < 2
-                    && cosine_similarity(&occ[i].ctx_vec, &occ[j].ctx_vec) < 0.22
-                {
-                    diff_pairs.push(WsdCalibPair {
-                        word: word.clone(),
-                        tokens_a: occ[i].tokens.clone(),
-                        pos_a: occ[i].pos,
-                        tokens_b: occ[j].tokens.clone(),
-                        pos_b: occ[j].pos,
-                        same_article: false,
-                    });
-                    d_added += 1;
+    // Prefer genuinely polysemous words and tighten lexical overlap (`<= 0.15`) so same-article
+    // topical keywords do not artificially inflate `same_mean`.
+    let build_calib = |filter_poly: bool| -> Vec<WsdCalibPair> {
+        let mut same_pairs = Vec::new();
+        let mut diff_pairs = Vec::new();
+        let mut calib_keys: Vec<String> = calib_occ.keys().cloned().collect();
+        calib_keys.sort();
+        for word in &calib_keys {
+            if filter_poly {
+                if let Some(pset) = polysemous {
+                    if !pset.contains(word) {
+                        continue;
+                    }
+                }
+            }
+            let Some(occ) = calib_occ.get(word) else {
+                continue;
+            };
+            if occ.len() < 2 {
+                continue;
+            }
+            let mut s_added = 0usize;
+            let mut d_added = 0usize;
+            for i in 0..occ.len() {
+                for j in (i + 1)..occ.len() {
+                    if occ[i].art_idx == occ[j].art_idx
+                        && same_pairs.len() < 600
+                        && s_added < 2
+                        && content_token_jaccard(&occ[i].tokens, &occ[j].tokens, word) <= 0.15
+                    {
+                        same_pairs.push(WsdCalibPair {
+                            word: word.clone(),
+                            tokens_a: occ[i].tokens.clone(),
+                            pos_a: occ[i].pos,
+                            tokens_b: occ[j].tokens.clone(),
+                            pos_b: occ[j].pos,
+                            same_article: true,
+                        });
+                        s_added += 1;
+                    } else if occ[i].art_idx != occ[j].art_idx
+                        && diff_pairs.len() < 600
+                        && d_added < 2
+                        && cosine_similarity(&occ[i].ctx_vec, &occ[j].ctx_vec) < 0.22
+                    {
+                        diff_pairs.push(WsdCalibPair {
+                            word: word.clone(),
+                            tokens_a: occ[i].tokens.clone(),
+                            pos_a: occ[i].pos,
+                            tokens_b: occ[j].tokens.clone(),
+                            pos_b: occ[j].pos,
+                            same_article: false,
+                        });
+                        d_added += 1;
+                    }
                 }
             }
         }
-    }
-    let cap = same_pairs.len().min(diff_pairs.len());
-    let mut calib_pairs = Vec::with_capacity(cap * 2);
-    calib_pairs.extend(same_pairs.into_iter().take(cap));
-    calib_pairs.extend(diff_pairs.into_iter().take(cap));
+        let cap = same_pairs.len().min(diff_pairs.len());
+        let mut out = Vec::with_capacity(cap * 2);
+        out.extend(same_pairs.into_iter().take(cap));
+        out.extend(diff_pairs.into_iter().take(cap));
+        out
+    };
+    let calib_pairs = if polysemous.is_some_and(|p| !p.is_empty()) {
+        let poly_pairs = build_calib(true);
+        if poly_pairs.len() >= 100 {
+            poly_pairs
+        } else {
+            build_calib(false)
+        }
+    } else {
+        build_calib(false)
+    };
 
     (jepa_samples, triplets, calib_pairs)
 }
@@ -1083,10 +1131,12 @@ pub fn train_contextual_text_encoder(
     let wiki_path = datasets_root.join("text").join("simplewiki_en.jsonl");
     let stories_path = datasets_root.join("text").join("tinystories_valid.txt");
 
+    let polysemous = collect_polysemous_words(memory);
     let (mut jepa_samples, mut yarowsky_triplets, calib_pairs) = load_yarowsky_and_jepa(
         &wiki_path,
         &stories_path,
         &word_lookup,
+        (!polysemous.is_empty()).then_some(&polysemous),
         cfg.dim,
         cfg.max_wiki_sents,
         cfg.max_story_sents,
@@ -1752,8 +1802,16 @@ pub fn calibrate_contextual_text_encoder(
     let word_pos = build_word_pos_map(memory);
     let wiki_path = datasets_root.join("text").join("simplewiki_en.jsonl");
     let stories_path = datasets_root.join("text").join("tinystories_valid.txt");
-    let (_, _, calib_pairs) =
-        load_yarowsky_and_jepa(&wiki_path, &stories_path, &word_lookup, dim, 1000, 0);
+    let polysemous = collect_polysemous_words(memory);
+    let (_, _, calib_pairs) = load_yarowsky_and_jepa(
+        &wiki_path,
+        &stories_path,
+        &word_lookup,
+        (!polysemous.is_empty()).then_some(&polysemous),
+        dim,
+        1000,
+        0,
+    );
     let gloss_samples = load_synset_gloss_samples(memory, 1000);
     let flickr = Flickr30kDataset::load(datasets_root, 16, 256, 16)?;
 
@@ -1812,7 +1870,9 @@ fn calibrate_loaded_models(
     };
 
     // 1. Strictly balanced equal-prior WiC calibration on held-out local-window SimpleWiki.
-    let mut best_wic = (0.35f32, 0.50f32, 0.30f32, 0.20f32, 0.55f32, 0.20f32, 0.0f32, 0.50f32);
+    let mut best_wic = (
+        0.35f32, 0.50f32, 0.30f32, 0.20f32, 0.55f32, 0.20f32, f32::NEG_INFINITY, 0.50f32, 0.50f32,
+    );
     if !calib_pairs.is_empty() {
         let mut pairs_a = Vec::with_capacity(calib_pairs.len());
         let mut pairs_b = Vec::with_capacity(calib_pairs.len());
@@ -1874,16 +1934,29 @@ fn calibrate_loaded_models(
             };
             let lo = dm.min(sm) - 0.10;
             let hi = dm.max(sm) + 0.10;
-            for step in 0..=40 {
-                let thr = lo + (hi - lo) * (step as f32 / 40.0);
-                let hits = scores.iter().filter(|&&(sc, y)| (sc >= thr) == y).count();
-                let acc = hits as f32 / scores.len() as f32;
+            let pos_n = scores.iter().filter(|x| x.1).count().max(1) as f32;
+            let neg_n = scores.iter().filter(|x| !x.1).count().max(1) as f32;
+            for step in 0..=80 {
+                let thr = lo + (hi - lo) * (step as f32 / 80.0);
+                let tp = scores.iter().filter(|&&(sc, y)| y && sc >= thr).count() as f32;
+                let tn = scores.iter().filter(|&&(sc, y)| !y && sc < thr).count() as f32;
+                let bal_acc = 0.5 * (tp / pos_n + tn / neg_n);
                 let pred_t = scores.iter().filter(|&&(sc, _)| sc >= thr).count() as f32
                     / scores.len() as f32;
-                let bal_penalty = (pred_t - 0.5).abs() * 0.02;
-                let obj = acc - bal_penalty;
+                let bal_penalty = (pred_t - 0.5).abs() * 0.20;
+                let obj = bal_acc - bal_penalty;
                 if obj > best_wic.6 {
-                    best_wic = (thr.clamp(0.05, 0.90), wc, ws, wa, sm, dm, obj, pred_t);
+                    best_wic = (
+                        thr.clamp(0.05, 0.90),
+                        wc,
+                        ws,
+                        wa,
+                        sm,
+                        dm,
+                        obj,
+                        pred_t,
+                        bal_acc,
+                    );
                 }
             }
         }
@@ -2022,7 +2095,7 @@ fn calibrate_loaded_models(
         wic_ctx_weight: best_wic.1,
         wic_sense_weight: best_wic.2,
         wic_align_weight: best_wic.3,
-        wiki_calib_acc: best_wic.6,
+        wiki_calib_acc: best_wic.8,
         sugarcrepe_ground_blend: best_ground_blend,
         sugarcrepe_jepa_weight: best_jepa_weight,
         flickr_val_negclip_acc: best_flickr_val_acc,

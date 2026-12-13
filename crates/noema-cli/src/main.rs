@@ -104,6 +104,7 @@ fn main() -> ExitCode {
         "belief-demo" => run_belief_demo(),
         "geometry-demo" => run_geometry_demo(),
         "swap-encoder" => run_swap_encoder(&args[2..]),
+        "refresh-prototypes" => run_refresh_prototypes(&args[2..]),
         "unify-demo" => run_unify_demo(&args[2..]),
         "text3p-demo" => run_text3p_demo(),
         "grammar-sleep-demo" => run_grammar_sleep_demo(),
@@ -156,6 +157,7 @@ fn print_usage() {
     println!("  noema train-router [--epochs N] [--concepts M]     Train Sparse Multi-Decoder OutputRouter (M22)");
     println!("  noema train-encoders [--vision-epochs N] [--audio-epochs M] [--coalign-epochs K] [--max-coco C] Train {DEFAULT_CONCEPT_DIM}d neural Vision+Audio + co-align");
     println!("  noema train-text-encoder [--stage1-epochs N] [--stage2-epochs M] [--max-jepa K] [--max-flickr F] Train M41 {DEFAULT_CONCEPT_DIM}d Plane-1 ContextualTextEncoder");
+    println!("  noema refresh-prototypes [--session DIR] [--backup] Refresh live vision/audio prototypes with M50 encoders");
     println!("  noema encoders-demo                                Evaluate & probe {DEFAULT_CONCEPT_DIM}d neural Vision+Audio vs handcrafted baselines");
     println!("  noema router-demo [--concepts M]                   Run M22 sparse OutputRouter, DecoderRegistry, selective IPC & counterfactual swap demo");
     println!("  noema decoders-demo [--concepts M]                 Run M23 ElectricalSignalDecoder (UDP + safe-idle) & external LlmTalkerBridge failover demo");
@@ -15353,5 +15355,399 @@ fn run_soak_live(args: &[String]) -> Result<(), String> {
     }
 
     println!("\nStatus: OK (Milestone 46 End-to-End Autonomous Live Soak Certification passed)");
+    Ok(())
+}
+
+fn copy_dir_recursive_simple(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("mkdir '{}': {e}", dst.display()))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("readdir '{}': {e}", src.display()))? {
+        let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
+        let path = entry.path();
+        let file_name = entry.file_name();
+        if file_name == "noema.sock" {
+            continue;
+        }
+        let target = dst.join(file_name);
+        if path.is_dir() {
+            copy_dir_recursive_simple(&path, &target)?;
+        } else if path.is_file() {
+            fs::copy(&path, &target)
+                .map_err(|e| format!("copy '{}' -> '{}': {e}", path.display(), target.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn resize_cifar32_chw_to_128(src_chw: &[u8], out_chw: &mut Vec<f32>) {
+    let dst_size = VISION_INPUT_SIZE;
+    let src_size = 32usize;
+    let plane = src_size * src_size;
+    let scale = (src_size as f32) / (dst_size as f32);
+    for c in 0..3usize {
+        let ch = &src_chw[c * plane..(c + 1) * plane];
+        for y in 0..dst_size {
+            let sy = ((y as f32 + 0.5) * scale - 0.5).clamp(0.0, (src_size - 1) as f32);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(src_size - 1);
+            let wy = sy - (y0 as f32);
+            for x in 0..dst_size {
+                let sx = ((x as f32 + 0.5) * scale - 0.5).clamp(0.0, (src_size - 1) as f32);
+                let x0 = sx.floor() as usize;
+                let x1 = (x0 + 1).min(src_size - 1);
+                let wx = sx - (x0 as f32);
+                let v00 = f32::from(ch[y0 * src_size + x0]);
+                let v01 = f32::from(ch[y0 * src_size + x1]);
+                let v10 = f32::from(ch[y1 * src_size + x0]);
+                let v11 = f32::from(ch[y1 * src_size + x1]);
+                let top = v00 * (1.0 - wx) + v01 * wx;
+                let bot = v10 * (1.0 - wx) + v11 * wx;
+                let val = (top * (1.0 - wy) + bot * wy) / 255.0;
+                out_chw.push(val);
+            }
+        }
+    }
+}
+
+fn resolve_ground_concept_for_label(
+    memory: &noema_memory::AssociativeMemory,
+    label: &str,
+) -> Option<noema_core::ConceptId> {
+    let en = LanguageTag::en();
+    let clean = label.trim().to_ascii_lowercase();
+    let candidates = [
+        clean.clone(),
+        clean.replace('_', " "),
+        clean.split('_').next().unwrap_or("").to_string(),
+        clean.split('_').next_back().unwrap_or("").to_string(),
+    ];
+    for cand in candidates {
+        if cand.is_empty() {
+            continue;
+        }
+        if let Some(hits) = memory.lookup_lexeme(&en, &cand) {
+            if let Some(&(cid, _)) = hits.first() {
+                return Some(memory.canonical_id(cid));
+            }
+        }
+    }
+    None
+}
+
+fn run_refresh_prototypes(args: &[String]) -> Result<(), String> {
+    use noema_workspace::{Esc50Dataset, SpeechCommandsDataset, semantic_drift_compensation};
+
+    let data_root = default_data_root();
+    let session_dir = parse_string_flag(args, "--session")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_root.join("sessions").join("live"));
+    let do_backup = args.iter().any(|a| a == "--backup");
+    let max_cifar_per_class = parse_usize_flag(args, "--max-cifar-per-class", 64)?.max(8);
+    let max_speech_per_class = parse_usize_flag(args, "--max-speech-per-class", 64)?.max(8);
+
+    if do_backup && session_dir.is_dir() {
+        let backup_name = format!(
+            "{}_pre_m50_refresh_backup",
+            session_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("live")
+        );
+        let backup_dir = session_dir
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(backup_name);
+        if backup_dir.exists() {
+            println!("[skip] Backup already exists: {}", backup_dir.display());
+        } else {
+            println!("Backing up '{}' -> '{}'...", session_dir.display(), backup_dir.display());
+            copy_dir_recursive_simple(&session_dir, &backup_dir)?;
+        }
+    }
+
+    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let infer_dev = device.clone().without_autodiff();
+    let ckpt_dir = data_root.join("checkpoints");
+    let cache_dir = data_root.join("cache");
+    let datasets_dir = cache_dir.join("datasets");
+
+    let (mut engine, resumed) =
+        load_engine_for_session(&session_dir, false, DEFAULT_INTERACTIVE_CONCEPTS, device)?;
+    if !resumed {
+        return Err(format!(
+            "no saved live session found at '{}'",
+            session_dir.display()
+        ));
+    }
+    let dim = engine.workspace_config().dim;
+    let concepts_before = engine.memory().concept_count();
+
+    // Build synset_key -> ConceptId index for exact CIFAR-100 -> WordNet alignment.
+    let mut synset_to_cid: std::collections::HashMap<String, noema_core::ConceptId> =
+        std::collections::HashMap::new();
+    for &cid in engine.memory().concept_order() {
+        if let Some(node) = engine.memory().concept(cid) {
+            if let Some(ref sk) = node.synset_key {
+                synset_to_cid.entry(sk.clone()).or_insert(cid);
+            }
+        }
+    }
+
+    // 1. Refresh Vision prototypes strictly from CIFAR-100 TRAIN split (0% COCO).
+    let vis_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", dim));
+    let mut vision_direct = 0usize;
+    let mut vision_sdc = 0usize;
+    if vis_ckpt.is_file() {
+        let vis_enc = NeuralVisionEncoder::new(dim, &infer_dev)
+            .load_checkpoint(&vis_ckpt)
+            .map_err(|e| format!("failed loading M50 vision checkpoint: {e}"))?
+            .valid()
+            .to_device(&infer_dev);
+        let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset check failed: {e}"))?;
+        let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
+            .map_err(|e| format!("WordNet load failed: {e}"))?;
+        let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
+            .map_err(|e| format!("CIFAR-100 load failed: {e}"))?;
+        let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
+            .map_err(|e| format!("CIFAR-WordNet alignment failed: {e}"))?;
+
+        let num_classes = cifar.fine_names.len();
+        let mut class_sums = vec![vec![0.0_f32; dim]; num_classes];
+        let mut class_counts = vec![0usize; num_classes];
+        let mut batch_chw = Vec::with_capacity(64 * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE);
+        let mut batch_labels = Vec::with_capacity(64);
+        let img_bytes = 3 * 32 * 32;
+
+        for idx in 0..cifar.train.num_images {
+            let cls = usize::from(cifar.train.fine_labels[idx]);
+            if cls >= num_classes || class_counts[cls] >= max_cifar_per_class {
+                continue;
+            }
+            let src = &cifar.train.pixels_chw[idx * img_bytes..(idx + 1) * img_bytes];
+            resize_cifar32_chw_to_128(src, &mut batch_chw);
+            batch_labels.push(cls);
+            class_counts[cls] += 1;
+
+            if batch_labels.len() == 64 {
+                let embs = vis_enc
+                    .forward_chw_valid(&batch_chw, batch_labels.len(), &infer_dev)
+                    .map_err(|e| format!("vision batch encode failed: {e}"))?;
+                for (bi, &c) in batch_labels.iter().enumerate() {
+                    let row = &embs[bi * dim..(bi + 1) * dim];
+                    for (dst, &val) in class_sums[c].iter_mut().zip(row.iter()) {
+                        *dst += val;
+                    }
+                }
+                batch_chw.clear();
+                batch_labels.clear();
+            }
+        }
+        if !batch_labels.is_empty() {
+            let embs = vis_enc
+                .forward_chw_valid(&batch_chw, batch_labels.len(), &infer_dev)
+                .map_err(|e| format!("vision tail batch encode failed: {e}"))?;
+            for (bi, &c) in batch_labels.iter().enumerate() {
+                let row = &embs[bi * dim..(bi + 1) * dim];
+                for (dst, &val) in class_sums[c].iter_mut().zip(row.iter()) {
+                    *dst += val;
+                }
+            }
+        }
+
+        let existing_vis: std::collections::HashMap<noema_core::ConceptId, Vec<f32>> = engine
+            .memory()
+            .modality_prototypes_for(&ModalityId::vision())
+            .into_iter()
+            .collect();
+        let mut direct_updates: Vec<(noema_core::ConceptId, Vec<f32>)> = Vec::new();
+        let mut sdc_anchors: Vec<(Vec<f32>, Vec<f32>)> = Vec::new();
+
+        for cls in 0..num_classes {
+            if class_counts[cls] == 0 {
+                continue;
+            }
+            let proto = noema_core::l2_normalize(&class_sums[cls]);
+            if proto.iter().any(|v| !v.is_finite()) || noema_core::l2_norm(&proto) <= 1e-4 {
+                continue;
+            }
+            let cid_opt = cifar_keys
+                .get(cls)
+                .and_then(|sk| synset_to_cid.get(&sk.to_string()).copied())
+                .or_else(|| resolve_ground_concept_for_label(engine.memory(), &cifar.fine_names[cls]));
+            if let Some(cid) = cid_opt {
+                if let Some(old_p) = existing_vis.get(&cid) {
+                    if old_p.len() == dim {
+                        sdc_anchors.push((old_p.clone(), proto.clone()));
+                    }
+                }
+                direct_updates.push((cid, proto));
+            }
+        }
+
+        if sdc_anchors.len() >= 4 {
+            let sdc_rep = semantic_drift_compensation(
+                engine.memory_mut(),
+                &ModalityId::vision(),
+                &sdc_anchors,
+                0.35,
+            )
+            .map_err(|e| format!("vision SDC failed: {e}"))?;
+            vision_sdc = sdc_rep.prototypes_updated;
+        }
+        for (cid, proto) in direct_updates {
+            engine
+                .memory_mut()
+                .update_perceptual_embedding(cid, ModalityId::vision(), proto, false)
+                .map_err(|e| format!("vision prototype update failed: {e}"))?;
+            vision_direct += 1;
+        }
+    }
+
+    // 2. Refresh Audio prototypes strictly from ESC-50 Folds 1..4 + SpeechCmd v2 TRAIN (0% eval).
+    let aud_ckpt = ckpt_dir.join(ckpt_name("audio_encoder", dim));
+    let mut audio_direct = 0usize;
+    let mut audio_sdc = 0usize;
+    if aud_ckpt.is_file() {
+        let aud_enc = NeuralAudioEncoder::new(dim, &infer_dev)
+            .load_checkpoint(&aud_ckpt)
+            .map_err(|e| format!("failed loading M50 audio checkpoint: {e}"))?
+            .valid()
+            .to_device(&infer_dev);
+        let esc = Esc50Dataset::load(&datasets_dir).ok();
+        let sc = SpeechCommandsDataset::load(&datasets_dir, max_speech_per_class, 0).ok();
+
+        let existing_aud: std::collections::HashMap<noema_core::ConceptId, Vec<f32>> = engine
+            .memory()
+            .modality_prototypes_for(&ModalityId::audio())
+            .into_iter()
+            .collect();
+        let mut direct_updates: Vec<(noema_core::ConceptId, Vec<f32>)> = Vec::new();
+        let mut sdc_anchors: Vec<(Vec<f32>, Vec<f32>)> = Vec::new();
+
+        let mut encode_audio_groups =
+            |labels: &[String], samples: &[(usize, &[f32])]| -> Result<(), String> {
+                let mut sums = vec![vec![0.0_f32; dim]; labels.len()];
+                let mut counts = vec![0usize; labels.len()];
+                let mel_len = noema_workspace::AUDIO_MEL_BANDS * noema_workspace::AUDIO_TIME_FRAMES;
+                let mut batch_mel = Vec::with_capacity(128 * mel_len);
+                let mut batch_cls = Vec::with_capacity(128);
+                for &(cls, mel) in samples {
+                    if cls >= labels.len() || mel.len() != mel_len {
+                        continue;
+                    }
+                    batch_mel.extend_from_slice(mel);
+                    batch_cls.push(cls);
+                    counts[cls] += 1;
+                    if batch_cls.len() == 128 {
+                        let embs = aud_enc
+                            .forward_mel_valid(&batch_mel, batch_cls.len(), &infer_dev)
+                            .map_err(|e| format!("audio batch encode failed: {e}"))?;
+                        for (bi, &c) in batch_cls.iter().enumerate() {
+                            let row = &embs[bi * dim..(bi + 1) * dim];
+                            for (dst, &val) in sums[c].iter_mut().zip(row.iter()) {
+                                *dst += val;
+                            }
+                        }
+                        batch_mel.clear();
+                        batch_cls.clear();
+                    }
+                }
+                if !batch_cls.is_empty() {
+                    let embs = aud_enc
+                        .forward_mel_valid(&batch_mel, batch_cls.len(), &infer_dev)
+                        .map_err(|e| format!("audio tail encode failed: {e}"))?;
+                    for (bi, &c) in batch_cls.iter().enumerate() {
+                        let row = &embs[bi * dim..(bi + 1) * dim];
+                        for (dst, &val) in sums[c].iter_mut().zip(row.iter()) {
+                            *dst += val;
+                        }
+                    }
+                }
+                for (cls, label) in labels.iter().enumerate() {
+                    if counts[cls] == 0 {
+                        continue;
+                    }
+                    let proto = noema_core::l2_normalize(&sums[cls]);
+                    if proto.iter().any(|v| !v.is_finite()) || noema_core::l2_norm(&proto) <= 1e-4 {
+                        continue;
+                    }
+                    if let Some(cid) = resolve_ground_concept_for_label(engine.memory(), label) {
+                        if let Some(old_p) = existing_aud.get(&cid) {
+                            if old_p.len() == dim {
+                                sdc_anchors.push((old_p.clone(), proto.clone()));
+                            }
+                        }
+                        direct_updates.push((cid, proto));
+                    }
+                }
+                Ok(())
+            };
+
+        if let Some(ref esc_ds) = esc {
+            let refs: Vec<(usize, &[f32])> = esc_ds
+                .train
+                .iter()
+                .map(|r| (r.target, r.mel_40x64.as_slice()))
+                .collect();
+            encode_audio_groups(&esc_ds.categories, &refs)?;
+        }
+        if let Some(ref sc_ds) = sc {
+            let refs: Vec<(usize, &[f32])> = sc_ds
+                .train
+                .iter()
+                .map(|r| (r.target, r.mel_40x64.as_slice()))
+                .collect();
+            encode_audio_groups(&sc_ds.categories, &refs)?;
+        }
+
+        if sdc_anchors.len() >= 4 {
+            let sdc_rep = semantic_drift_compensation(
+                engine.memory_mut(),
+                &ModalityId::audio(),
+                &sdc_anchors,
+                0.35,
+            )
+            .map_err(|e| format!("audio SDC failed: {e}"))?;
+            audio_sdc = sdc_rep.prototypes_updated;
+        }
+        for (cid, proto) in direct_updates {
+            engine
+                .memory_mut()
+                .update_perceptual_embedding(cid, ModalityId::audio(), proto, false)
+                .map_err(|e| format!("audio prototype update failed: {e}"))?;
+            audio_direct += 1;
+        }
+    }
+
+    // 3. Reset stale pre-M50 vision/audio residual adapters so M50 encoders pass cleanly.
+    let mut adapters_reset = 0usize;
+    for (mod_id, fname) in [
+        (ModalityId::vision(), "perceptual_adapter_vision.bpk"),
+        (ModalityId::audio(), "perceptual_adapter_audio.bpk"),
+    ] {
+        if engine.perceptual_adapters_mut().remove_modality(&mod_id) {
+            adapters_reset += 1;
+        }
+        let stale_path = session_dir.join(fname);
+        if stale_path.is_file() {
+            let _ = fs::remove_file(&stale_path);
+        }
+    }
+
+    engine.sync_vram_modified_rows();
+    save_live_session(&engine, &session_dir)
+        .map_err(|e| format!("failed saving refreshed session '{}': {e}", session_dir.display()))?;
+    let concepts_after = engine.memory().concept_count();
+    println!(
+        "Refreshed live session '{}' ({} -> {} concepts): vision_direct={} vision_sdc={} | audio_direct={} audio_sdc={} | adapters_reset={}",
+        session_dir.display(),
+        concepts_before,
+        concepts_after,
+        vision_direct,
+        vision_sdc,
+        audio_direct,
+        audio_sdc,
+        adapters_reset
+    );
     Ok(())
 }

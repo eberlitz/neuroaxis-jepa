@@ -970,6 +970,11 @@ impl PerceptualAdapterBank {
         Ok(true)
     }
 
+    /// Removes the modal adapter registered for `modality` (if any), returning whether one existed.
+    pub fn remove_modality(&mut self, modality: &ModalityId) -> bool {
+        self.adapters.remove(modality).is_some()
+    }
+
     /// Persists adapted modal adapters (with `updates > 0`) into `dir`.
     pub fn save_to_dir(&self, dir: &Path) -> Result<(), WorkspaceError> {
         let mut records: Vec<AdapterRecordMeta> = Vec::new();
@@ -977,7 +982,23 @@ impl PerceptualAdapterBank {
             self.adapters.iter().filter(|(_, a)| a.updates > 0).collect();
         sorted.sort_by(|a, b| a.0.cmp(b.0));
 
+        let manifest_path = dir.join("perceptual_adapters.json");
         if sorted.is_empty() {
+            if manifest_path.is_file() {
+                let empty = AdapterManifest {
+                    adapters: Vec::new(),
+                };
+                let payload = serde_json::to_string_pretty(&empty).map_err(|e| {
+                    WorkspaceError::Store(format!("failed serializing empty adapter manifest: {e}"))
+                })?;
+                let tmp_path = dir.join("perceptual_adapters.json.tmp");
+                fs::write(&tmp_path, payload).map_err(|e| {
+                    WorkspaceError::Store(format!("failed writing empty adapter manifest: {e}"))
+                })?;
+                fs::rename(&tmp_path, &manifest_path).map_err(|e| {
+                    WorkspaceError::Store(format!("failed renaming empty adapter manifest: {e}"))
+                })?;
+            }
             return Ok(());
         }
         fs::create_dir_all(dir)
