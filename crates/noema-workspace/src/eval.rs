@@ -230,6 +230,169 @@ pub struct ExternalBenchmarksStats {
     pub babi: Option<BabiEvalStats>,
 }
 
+/// Published peer-reviewed world-model reference score for a DMControl benchmark task.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublishedDmControlBaseline {
+    pub model: String,
+    pub paper_ref: String,
+    pub modality: String,
+    /// Either `"return_1000"` (official 1,000-step DMControl return) or `"goal_success_pct"`.
+    pub metric_kind: String,
+    pub budget_label: String,
+    pub score: f32,
+    pub notes: String,
+}
+
+/// Per-task 1,000-step DMControl benchmark stats produced by `noema-mujoco` (Suite H).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MujocoTaskBenchStats {
+    pub task_key: String,
+    pub dmcontrol_name: String,
+    pub train_env_steps: usize,
+    pub eval_episodes: usize,
+    pub episode_steps: usize,
+    pub mean_return: f32,
+    pub std_return: f32,
+    pub best_return: f32,
+    pub pre_sleep_return: f32,
+    pub post_sleep_return: f32,
+    pub post_sleep_retention: f32,
+    pub goal_success_rate: Option<f32>,
+    pub mean_step_ms: f32,
+    pub mean_plan_ms: f32,
+    pub camera_active: bool,
+    pub frames_rendered: usize,
+    pub sleep_cycles: u64,
+    pub max_sleep_abs_torque: f32,
+    pub all_finite: bool,
+    #[serde(default)]
+    pub baselines: Vec<PublishedDmControlBaseline>,
+}
+
+/// Suite H aggregate 3D MuJoCo / DMControl embodiment scorecard (data-only DTO, zero FFI).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MujocoEvalStats {
+    pub tasks: Vec<MujocoTaskBenchStats>,
+    pub mean_dmcontrol_return: f32,
+    pub all_sleep_cutoffs_zero: bool,
+    pub all_finite: bool,
+    pub elapsed_secs: f32,
+}
+
+impl MujocoEvalStats {
+    /// Formats Suite H summary and the published world-model comparison table
+    /// (`DreamerV3`, `TD-MPC2`, `DINO-WM`, `LeWorldModel`).
+    pub fn format_table(&self) -> String {
+        let mut s = String::new();
+        s.push_str(&format!(
+            "Suite H MJ:  DMControl(tasks={}) mean_return={:.1}/1000 | sleep_cutoff_zero={} | all_finite={} (elapsed {:.2}s)\n",
+            self.tasks.len(),
+            self.mean_dmcontrol_return,
+            self.all_sleep_cutoffs_zero,
+            self.all_finite,
+            self.elapsed_secs
+        ));
+        if self.tasks.is_empty() {
+            return s;
+        }
+        s.push_str("  +------------------+-----------------+---------------+---------------+---------------+------------------+----------+\n");
+        s.push_str("  | DMControl Task   | Noema (online)  | DreamerV3     | TD-MPC2       | DINO-WM       | LeWorldModel     | Safety   |\n");
+        s.push_str("  |                  | Return / SR%    | 100k / 500k   | 100k / 500k   | (offline SR%) | (offline SR%)    | Sleep 0  |\n");
+        s.push_str("  +------------------+-----------------+---------------+---------------+---------------+------------------+----------+\n");
+        for t in &self.tasks {
+            let noema_col = match t.goal_success_rate {
+                Some(sr) => format!("{:5.1} ({:3.0}%)", t.mean_return, sr * 100.0),
+                None => format!("{:5.1} ({}k)", t.mean_return, t.train_env_steps / 1000),
+            };
+            let dv3_100 = find_baseline(&t.baselines, "DreamerV3", "proprio", "100k");
+            let dv3_500 = find_baseline(&t.baselines, "DreamerV3", "proprio", "500k");
+            let dv3_col = match (dv3_100, dv3_500) {
+                (Some(a), Some(b)) => format!("{a:5.1} / {b:5.1}"),
+                _ => "n/a".to_string(),
+            };
+            let td_100 = find_baseline(&t.baselines, "TD-MPC2", "state", "100k");
+            let td_500 = find_baseline(&t.baselines, "TD-MPC2", "state", "500k");
+            let td_col = match (td_100, td_500) {
+                (Some(a), Some(b)) => format!("{a:5.1} / {b:5.1}"),
+                _ => "n/a".to_string(),
+            };
+            let dino_col = find_baseline_any_modality(&t.baselines, "DINO-WM")
+                .map(|b| format!("{:.1}% {}", b.score, b.notes))
+                .unwrap_or_else(|| "n/a".to_string());
+            let lewm_col = find_baseline_any_modality(&t.baselines, "LeWorldModel")
+                .map(|b| format!("{:.1}% {}", b.score, b.notes))
+                .unwrap_or_else(|| "n/a".to_string());
+            let safe_col = if t.max_sleep_abs_torque == 0.0 && t.all_finite {
+                format!("OK (c={})", t.sleep_cycles)
+            } else {
+                format!("ERR({:.2})", t.max_sleep_abs_torque)
+            };
+            s.push_str(&format!(
+                "  | {:<16} | {:<15} | {:<13} | {:<13} | {:<13} | {:<16} | {:<8} |\n",
+                t.dmcontrol_name,
+                truncate_col(&noema_col, 15),
+                truncate_col(&dv3_col, 13),
+                truncate_col(&td_col, 13),
+                truncate_col(&dino_col, 13),
+                truncate_col(&lewm_col, 16),
+                truncate_col(&safe_col, 8),
+            ));
+        }
+        s.push_str("  +------------------+-----------------+---------------+---------------+---------------+------------------+----------+\n");
+        for t in &self.tasks {
+            let sr_str = t
+                .goal_success_rate
+                .map(|v| format!(" | goal_sr={:.1}%", v * 100.0))
+                .unwrap_or_default();
+            s.push_str(&format!(
+                "  - {}: return={:.1}+/-{:.1} (best={:.1}) @ {}k online steps | pre/post_sleep={:.1}/{:.1} (ret={:.2}x){} | step={:.2}ms plan={:.2}ms | cam={} ({}f)\n",
+                t.dmcontrol_name,
+                t.mean_return,
+                t.std_return,
+                t.best_return,
+                t.train_env_steps / 1000,
+                t.pre_sleep_return,
+                t.post_sleep_return,
+                t.post_sleep_retention,
+                sr_str,
+                t.mean_step_ms,
+                t.mean_plan_ms,
+                t.camera_active,
+                t.frames_rendered
+            ));
+        }
+        s.push_str("  Baselines: DreamerV3 (arXiv:2301.04104, danijar/dreamerv3 proprio @100k/500k), TD-MPC2 (arXiv:2310.16828, nicklashansen/tdmpc2 state @100k/500k), DINO-WM (arXiv:2411.04983, offline pixel goal SR%), LeWorldModel (arXiv:2603.19312, SIGReg offline pixel goal SR%).\n");
+        s
+    }
+}
+
+fn find_baseline(
+    baselines: &[PublishedDmControlBaseline],
+    model: &str,
+    modality: &str,
+    budget: &str,
+) -> Option<f32> {
+    baselines
+        .iter()
+        .find(|b| b.model == model && b.modality == modality && b.budget_label == budget)
+        .map(|b| b.score)
+}
+
+fn find_baseline_any_modality<'a>(
+    baselines: &'a [PublishedDmControlBaseline],
+    model: &str,
+) -> Option<&'a PublishedDmControlBaseline> {
+    baselines.iter().find(|b| b.model == model)
+}
+
+fn truncate_col(s: &str, max_len: usize) -> String {
+    if s.len() <= max_len {
+        s.to_string()
+    } else {
+        s.chars().take(max_len).collect()
+    }
+}
+
 /// Complete serializable cognitive benchmark scorecard emitted by `noema eval`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalReport {
@@ -249,6 +412,8 @@ pub struct EvalReport {
     pub perceptual: Option<PerceptualEvalStats>,
     #[serde(default)]
     pub external: Option<ExternalBenchmarksStats>,
+    #[serde(default)]
+    pub mujoco: Option<MujocoEvalStats>,
     #[serde(default)]
     pub full_splits: bool,
     pub composite_score: f32,
@@ -456,6 +621,9 @@ impl EvalReport {
                 ));
             }
         }
+        if let Some(ref mj) = self.mujoco {
+            s.push_str(&mj.format_table());
+        }
         s.push_str(&format!(
             "Composite Score: {:.1} / 100.0 (elapsed {:.2}s)\n",
             self.composite_score, self.elapsed_secs
@@ -554,6 +722,25 @@ impl EvalReport {
                     cb.overall_strict_qa_accuracy * 100.0,
                     cb.overall_recall_top5_accuracy * 100.0
                 ));
+            }
+        }
+        if let (Some(bmj), Some(cmj)) = (&baseline.mujoco, &self.mujoco) {
+            s.push_str(&format!(
+                "  DMControl:   {:.1} -> {:.1} ({:+.1})\n",
+                bmj.mean_dmcontrol_return,
+                cmj.mean_dmcontrol_return,
+                cmj.mean_dmcontrol_return - bmj.mean_dmcontrol_return
+            ));
+            for ct in &cmj.tasks {
+                if let Some(bt) = bmj.tasks.iter().find(|x| x.task_key == ct.task_key) {
+                    s.push_str(&format!(
+                        "    {:<16} {:.1} -> {:.1} ({:+.1})\n",
+                        ct.dmcontrol_name,
+                        bt.mean_return,
+                        ct.mean_return,
+                        ct.mean_return - bt.mean_return
+                    ));
+                }
             }
         }
         s
@@ -1232,6 +1419,7 @@ pub fn run_cognitive_eval(
         planning,
         perceptual,
         external,
+        mujoco: None,
         full_splits: cfg.full_splits,
         composite_score,
         elapsed_secs: t0.elapsed().as_secs_f32(),

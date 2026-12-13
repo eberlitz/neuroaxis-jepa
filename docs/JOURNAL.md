@@ -570,6 +570,20 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 
 - **Verification:** `git diff Cargo.toml Cargo.lock` empty (`0` new deps), `cargo clippy --offline --workspace --all-targets -- -D warnings` (`0` warnings), `cargo test --offline --workspace -- --test-threads=1` (`314/314` passed across `12` suites), `noema-cli soak-live --epochs 2000 --items-per-source 80` (`Status: OK`), `noema-cli eval --compare /tmp/noema_eval_baseline0.json` (**`Composite 100.0 / 100.0`, `0` regressions**, `bAbI live_mem(n=40)=95.00%`), `curriculum-demo --items-per-source 10` (`7.80s`, `rollbacks=0`, `domains=1.000`, `vram=19.79MiB`), `noema-inspector --smoke-test` (`522.5ms`, `step_ms=7.42ms`, PASS).
 
+### 2026-12-13 — Milestone 47 (Steps 1–2 Merged): 3D MuJoCo Physics Embodiment & Suite H DMControl Audit (`D-032`)
+- **Clean Branch Merge (`feat/mujoco-embodiment` -> `main`):**
+  - Merged isolated `crates/noema-mujoco` (`default = []`, `mujoco = ["dep:mujoco-rs"]`, `viewer`), `scripts/download_mujoco.sh` (MuJoCo `3.17.0`), and Suite H (`noema eval --mujoco` / `--mujoco-only`) cleanly onto `main` while preserving 100% pure-Rust zero-FFI core crates (`noema-core`, `noema-memory`, `noema-ingest`, `noema-grounding`, `noema-workspace`).
+  - Staged cached `libmujoco.so.3.17.0` in gitignored `data/cache/mujoco/mujoco-3.17.0/lib`.
+
+| Suite H DMControl Task (`20k` online steps, `128×128` EGL `ego_cam`) | Noema Online Return (Best) | DreamerV3 `100k / 500k` | TD-MPC2 `100k / 500k` | Sleep Torque Cutoff |
+|---|---|---|---|---|
+| **`point_mass-easy`** | **`894.3 ± 22.3`** (`best 922.6`, `100%` SR) | n/a | n/a | `0.000000` ✅ |
+| **`reacher-easy`** | `345.3 ± 431.0` (`best 953.0`, `33%` SR) | `763.8 / 961.8` | `936.9 / 919.4` | `0.000000` ✅ |
+| **`cartpole-swingup`** | **`798.4 ± 8.1`** (`best 809.9`) | `560.7 / 856.0` | `839.4 / 876.1` | `0.000000` ✅ |
+| **`walker-walk`** | `57.4 ± 6.1` (`best 65.5`) | `606.9 / 881.0` | `961.9 / 978.7` | `0.000000` ✅ |
+
+- **Verification:** Default workspace `clippy` (`0` warnings) + `cargo test` (`321/321` passed), `--features mujoco` `clippy` (`0` warnings) + `cargo test` (`11/11` passed), `noema-mujoco demo --task point_mass --steps 50` (`camera_active=true`, `frames_rendered=76`, `dist 0.2843 -> 0.0124`, `max_sleep_abs_torque=0.000000`, `all_finite=true`), `noema-cli eval --mujoco-only --mujoco-episodes 20 --mujoco-eval-episodes 3` (`mean_return=523.9/1000`, `sleep_cutoff_zero=true`, `all_finite=true`), `noema-cli eval --compare /tmp/noema_eval_baseline0.json` (`Composite 100.0`, `0` regressions), `noema-inspector --smoke-test` (`530.5ms`, PASS).
+
 ---
 
 ## 2. Decisions
@@ -673,6 +687,10 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 
 ### D-031 — Unified Multi-Subsystem Live Soak Certification (`soak-live`, `M46`)
 - **Why:** Synthetic single-loop soaks (`soak-test`) cannot catch cross-thread interactions between `NoemaDaemon`, zero-GPU `WebCockpitHandle` SSE streaming, `50 Hz` `System1Runtime` NMI sync, `PipewireMicSource` / stereo 3-plane audio, `AudioSpeechDecoder`, and multi-sleep WAL checkpoints. Certifying all subsystems concurrently across `2,011` live epochs (`33` sleeps, `480` multimodal items, `1,385` S1 ticks, `2,002` SSE frames) verified `0` rollbacks, `0` NaN/Inf, flat `20.80 MiB` VRAM (`+1.33 MiB` over `+2,102` concepts), and `0.18 s` cold WAL reload.
+
+### D-032 — Isolated `crates/noema-mujoco` Merge & Physics-to-Language Audit (`M47 Steps 1–2`)
+- **Why:** Merging `feat/mujoco-embodiment` adds real 3D rigid-body MuJoCo `3.17.0` physics, headless EGL `128×128` `"ego_cam"`, continuous multi-DOF torque control through `ElectricalSignalDecoder` (`0.0` sleep cutoff), UDP `bridge` sidecar, and Suite H DMControl benchmarks (`mean=523.9/1000` @ `20k` steps) with zero FFI in core crates.
+- **Honest Audit Gaps (Scoped for M47 Steps 3–4):** (1) `world_planner.rs` (`OnlineWorldModel`) is a standalone CPU MLP + CEM planner decoupled from `CognitiveEngine`'s JEPA world model; (2) `System1Runtime` (`50 Hz`) and `AffectModule` (real contact-force/fall pain & LP joy) are not yet wired into `noema-mujoco`; (3) the 4 tasks are classic DMControl locomotion/control benchmarks rather than an object-centric 3D physics-to-language playground co-grounding spatial/causal concepts into `AssociativeMemory` & M43 AMIE+ schemas.
 
 ---
 
@@ -787,3 +805,4 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 - [x] **M44:** Memory Sparsity, Quantized VRAM & GPU Scaling (`SharedQuantizedSlab` `Arc<RwLock<i8>>` + `K=256` Coarse-Centroid IVF + `as_chunks::<8>()` `dot_i16_i8` + batched dirty-row sync: `bench-vram --concepts 250000 --epochs 50` **`127.84 MiB < 200 MiB`** [`4.82 MiB` GPU tensors], **`8.32×`** embedding drop [`1,024 -> 123.02 MiB`], **`100.00%`** Top-5 parity, **`5.95 ms` mean / `14.35 ms` p95**, `cbor_ok=true`, `curriculum-demo` VRAM `65.24 -> 19.79 MiB`, `307/307` tests, `0` clippy warnings, `Composite 100.0`, `0` regressions, `D-029`).
 - [x] **M45:** Native Spoken Audio Output Pipeline (Plane-3 Acoustic Synthesis, `DecoderChannelKind::AudioSpeech`, pure-Rust `16 kHz` formant/diphone prosody synthesizer, `0` new Cargo deps: `voice-demo` 5/5 acts PASS, finite `peak=0.8075<=0.98`, Affect Joy `161.3 Hz / 1.13x` vs Pain `102.3 Hz / 0.79x`, Question terminal `159.9 Hz` vs Answer `121.9 Hz`, Plane-3 timbre shift `1161.6 -> 1502.4 Hz`, `0` Idle/sleep leaks, clean Voice-to-Ear `512d` roundtrip, `313/313` tests, `0` clippy warnings, `Composite 100.0`, `0` regressions, `D-030`).
 - [x] **M46:** End-to-End Autonomous Soak Certification (`noema-cli soak-live --epochs 2000 --items-per-source 80`: **`2,011` epochs in `28.66 s`**, `steady=6.22 ms`, `33` sleep cycles, `480` multimodal items, `s1_ticks=1,385`, `cockpit_sse=2,002` at `0.0 MiB` extra VRAM, `VRAM 19.47 -> 20.80 MiB`, `RSS` plateau `660.4 MiB`, `0` rollbacks, `0` NaN/Inf across `76` metrics rows, `0.18 s` cold WAL reload, `314/314` tests, `0` clippy warnings, `Composite 100.0`, `0` regressions, `D-031`; *Lemonade Small-LLM Cognitive Amplification Benchmark deferred per user request*).
+- [ ] **M47:** 3D MuJoCo Physics Embodiment, DMControl Benchmark & Grounded Physics-to-Language Playground (`Steps 1–2` merged & verified: `321/321` default + `11/11` `--features mujoco` tests, Suite H `mean=523.9/1000` @ `20k` steps, `0.0` sleep cutoff, `D-032`; `Steps 3–4` planned: S1/Affect/JEPA coupling & object-centric 3D physics-to-language playground).

@@ -161,7 +161,7 @@ fn print_usage() {
     println!("  noema decoders-demo [--concepts M]                 Run M23 ElectricalSignalDecoder (UDP + safe-idle) & external LlmTalkerBridge failover demo");
     println!("  noema inner-voice-demo [--concepts M]              Run M24 source-tagged guarded ModalityId(\"inner_voice\") recall priming & containment demo");
     println!("  noema plan-demo [--steps N] [--concepts M] [--talker-url URL|--talker-sock PATH] Run M25a hierarchical H>1 quasimetric planner & stall-breaker demo");
-    println!("  noema eval [--session DIR] [--concepts M] [--full] [--json PATH] [--compare BASE.json] [--skip-perceptual] [--skip-external] Run repeatable cognitive eval scorecard");
+    println!("  noema eval [--session DIR] [--concepts M] [--full] [--mujoco] [--mujoco-only] [--mujoco-episodes N] [--mujoco-tasks LIST] [--json PATH] [--compare BASE.json] [--skip-perceptual] [--skip-external] Run repeatable cognitive & DMControl eval scorecard");
     println!("  noema chat [--lang en|pt] [--concepts M] [--session DIR] [--starter] [--attach SOCK] [--talker-url URL|--talker-sock PATH] [--talker-model M] [--inner-voice] Interactive REPL / daemon attach");
     println!("  noema daemon [--session DIR] [--socket PATH] [--hz F] [--curriculum] [--voice] [--mic] [--talker-url URL|--talker-sock PATH] [--inner-voice] ... Always-on multimodal service");
     println!("  noema mcp [--socket PATH] [--session DIR]      Run zero-GPU JSON-RPC 2.0 MCP proxy over stdio");
@@ -10645,6 +10645,13 @@ fn run_eval(args: &[String]) -> Result<(), String> {
     let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
     let starter = args.iter().any(|a| a == "--starter");
     let full = args.iter().any(|a| a == "--full");
+    let mujoco_only = args.iter().any(|a| a == "--mujoco-only");
+    let include_mujoco = mujoco_only || args.iter().any(|a| a == "--mujoco");
+    let mujoco_episodes = parse_usize_flag(args, "--mujoco-episodes", if full { 50 } else { 20 })?;
+    let mujoco_eval_episodes =
+        parse_usize_flag(args, "--mujoco-eval-episodes", if full { 5 } else { 3 })?;
+    let mujoco_tasks_raw = parse_string_flag(args, "--mujoco-tasks")?;
+    let mujoco_camera = !args.iter().any(|a| a == "--mujoco-no-camera");
     let skip_perceptual = args.iter().any(|a| a == "--skip-perceptual");
     let skip_external = args.iter().any(|a| a == "--skip-external");
     let benchmarks_dir = parse_string_flag(args, "--benchmarks-dir")?
@@ -10666,6 +10673,31 @@ fn run_eval(args: &[String]) -> Result<(), String> {
     let compare_path = parse_string_flag(args, "--compare")?.map(PathBuf::from);
     let plan_steps = parse_usize_flag(args, "--plan-steps", 55)?;
 
+    if mujoco_only {
+        let mj = run_mujoco_eval_suite(
+            &data_root,
+            mujoco_tasks_raw.as_deref(),
+            mujoco_episodes,
+            mujoco_eval_episodes,
+            mujoco_camera,
+        )?;
+        print!("{}", mj.format_table());
+        if let Some(ref out_path) = json_out {
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("failed creating '{}': {e}", parent.display()))?;
+                }
+            }
+            let bytes = serde_json::to_vec_pretty(&mj)
+                .map_err(|e| format!("failed serializing MuJoCo eval JSON: {e}"))?;
+            fs::write(out_path, bytes)
+                .map_err(|e| format!("failed writing '{}': {e}", out_path.display()))?;
+            println!("Saved MuJoCo DMControl scorecard JSON -> {}", out_path.display());
+        }
+        return Ok(());
+    }
+
     let (device, adapter_desc) = init_strix_halo_gpu()?;
     print_hardware_report(&adapter_desc);
     let (mut engine, resumed) = load_engine_for_session(&session_dir, starter, max_concepts, device)?;
@@ -10680,7 +10712,7 @@ fn run_eval(args: &[String]) -> Result<(), String> {
         include_perceptual: !skip_perceptual,
         include_external: !skip_external,
         plan_steps,
-        data_root,
+        data_root: data_root.clone(),
         benchmarks_dir,
         ..EvalConfig::default()
     };
@@ -10694,8 +10726,19 @@ fn run_eval(args: &[String]) -> Result<(), String> {
         eval_cfg.max_babi_per_task = n;
     }
 
-    let report = run_cognitive_eval(&mut engine, &eval_cfg)
-    .map_err(|e| format!("cognitive eval failed: {e}"))?;
+    let mut report = run_cognitive_eval(&mut engine, &eval_cfg)
+        .map_err(|e| format!("cognitive eval failed: {e}"))?;
+
+    if include_mujoco {
+        let mj = run_mujoco_eval_suite(
+            &data_root,
+            mujoco_tasks_raw.as_deref(),
+            mujoco_episodes,
+            mujoco_eval_episodes,
+            mujoco_camera,
+        )?;
+        report.mujoco = Some(mj);
+    }
 
     print!("{}", report.format_summary());
     if let Some(ref base_path) = compare_path {
@@ -10710,6 +10753,126 @@ fn run_eval(args: &[String]) -> Result<(), String> {
         println!("Saved eval scorecard JSON -> {}", out_path.display());
     }
     Ok(())
+}
+
+fn run_mujoco_eval_suite(
+    data_root: &Path,
+    tasks_raw: Option<&str>,
+    train_episodes: usize,
+    eval_episodes: usize,
+    enable_camera: bool,
+) -> Result<noema_workspace::MujocoEvalStats, String> {
+    use noema_mujoco::{DmControlBenchConfig, MujocoTaskKind};
+
+    let tasks = if let Some(raw) = tasks_raw {
+        let mut parsed = Vec::new();
+        for part in raw.split(',').filter(|s| !s.trim().is_empty()) {
+            parsed.push(
+                MujocoTaskKind::from_str_name(part)
+                    .map_err(|e| format!("invalid --mujoco-tasks entry '{part}': {e}"))?,
+            );
+        }
+        if parsed.is_empty() {
+            return Err("--mujoco-tasks cannot be empty".to_string());
+        }
+        parsed
+    } else {
+        MujocoTaskKind::all_dmcontrol().to_vec()
+    };
+
+    #[cfg(feature = "mujoco")]
+    {
+        let _ = data_root;
+        let cfg = DmControlBenchConfig {
+            tasks,
+            train_episodes,
+            eval_episodes,
+            episode_steps: 1000,
+            enable_eval_camera: enable_camera,
+            seed: 42,
+        };
+        noema_mujoco::run_dmcontrol_benchmark(&cfg)
+            .map_err(|e| format!("MuJoCo DMControl benchmark failed: {e}"))
+    }
+
+    #[cfg(not(feature = "mujoco"))]
+    {
+        use std::process::Command;
+
+        let _ = DmControlBenchConfig::default();
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("noema-mujoco"));
+            }
+        }
+        candidates.push(PathBuf::from("target/release/noema-mujoco"));
+        candidates.push(PathBuf::from("target/debug/noema-mujoco"));
+
+        let bin_path = candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| {
+            "noema-cli was built without `--features mujoco` and no sibling `noema-mujoco` binary was found. \
+             Build either `cargo build --release --offline -p noema-cli --features mujoco` or \
+             `cargo build --release --offline -p noema-mujoco --features mujoco` with `MUJOCO_DYNAMIC_LINK_DIR` set."
+                .to_string()
+        })?;
+
+        let tmp_json = std::env::temp_dir().join(format!(
+            "noema_mujoco_eval_{}.json",
+            std::process::id()
+        ));
+        let task_csv: Vec<&str> = tasks.iter().map(|t| t.as_str()).collect();
+        let mut cmd = Command::new(&bin_path);
+        cmd.arg("bench")
+            .arg("--tasks")
+            .arg(task_csv.join(","))
+            .arg("--train-episodes")
+            .arg(train_episodes.to_string())
+            .arg("--eval-episodes")
+            .arg(eval_episodes.to_string())
+            .arg("--steps")
+            .arg("1000")
+            .arg("--json")
+            .arg(&tmp_json);
+        if !enable_camera {
+            cmd.arg("--no-camera");
+        }
+
+        // Auto-populate LD_LIBRARY_PATH with local MuJoCo 3.17.0 lib if present
+        let mj_lib = data_root
+            .join("cache")
+            .join("mujoco")
+            .join("mujoco-3.17.0")
+            .join("lib");
+        if mj_lib.is_dir() {
+            let existing = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+            let combined = if existing.is_empty() {
+                mj_lib.display().to_string()
+            } else {
+                format!("{}:{existing}", mj_lib.display())
+            };
+            cmd.env("LD_LIBRARY_PATH", combined);
+        }
+
+        let output = cmd
+            .output()
+            .map_err(|e| format!("failed spawning '{}': {e}", bin_path.display()))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let _ = fs::remove_file(&tmp_json);
+            return Err(format!(
+                "`{}` failed ({}): {}",
+                bin_path.display(),
+                output.status,
+                stderr.trim()
+            ));
+        }
+
+        let bytes = fs::read(&tmp_json)
+            .map_err(|e| format!("failed reading '{}': {e}", tmp_json.display()))?;
+        let _ = fs::remove_file(&tmp_json);
+        serde_json::from_slice::<noema_workspace::MujocoEvalStats>(&bytes)
+            .map_err(|e| format!("failed parsing MujocoEvalStats JSON: {e}"))
+    }
 }
 
 fn run_hydrate_pt(args: &[String]) -> Result<(), String> {

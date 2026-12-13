@@ -1,0 +1,21 @@
+[package]
+name = "noema-mujoco"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Isolated 3D MuJoCo physics embodiment and DMControl bridge for noema"
+
+[features]
+default = []
+mujoco = ["dep:mujoco-rs"]
+viewer = ["mujoco", "mujoco-rs/viewer"]
+
+[dependencies]
+noema-core = { path = "../noema-core" }
+noema-memory = { path = "../noema-memory" }
+noema-workspace = { path = "../noema-workspace" }
+burn = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+mujoco-rs = { version = "7.2.0", features = ["renderer"], optional = true }
