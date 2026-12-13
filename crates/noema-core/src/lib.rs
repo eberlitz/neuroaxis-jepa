@@ -850,6 +850,70 @@ pub struct RoutedOutputPacket {
     pub thought: ThoughtState,
 }
 
+/// Signal encoding mode for a physical electrical output channel (`M23`, `ADR-029`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ElectricalChannelMode {
+    /// Bounded continuous analog/DAC control signal in `[min_bound, max_bound]`.
+    Continuous,
+    /// Pulse-width modulation duty cycle strictly in `[0.0, 1.0]`.
+    Pwm,
+    /// Binary GPIO logic pin strictly `{0.0, 1.0}`.
+    Gpio,
+}
+
+/// Single bounded electrical channel value emitted by `ElectricalSignalDecoder` (`M23`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElectricalChannelValue {
+    pub name: String,
+    pub mode: ElectricalChannelMode,
+    pub value: f32,
+    pub min_bound: f32,
+    pub max_bound: f32,
+}
+
+/// Multi-channel bounded electrical actuator frame with explicit safe-idle cutoff flag (`M23`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElectricalSignalFrame {
+    pub epoch: u64,
+    pub safe_idle_cutoff: bool,
+    pub channels: Vec<ElectricalChannelValue>,
+    pub source_decoder: DecoderId,
+}
+
+/// Structured language-agnostic conceptual brief handed to an external LLM "Talker" (`M23`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConceptBrief {
+    pub epoch: u64,
+    pub language: LanguageTag,
+    pub active_concepts: Vec<(ConceptId, String, f32)>,
+    pub recalled_associations: Vec<(ConceptId, String, f32)>,
+    pub broca_draft: String,
+    pub epistemic_dispersion: f32,
+    pub free_energy: f32,
+    #[serde(default)]
+    pub soft_prompt: Option<Vec<f32>>,
+}
+
+/// Origin of a verbalized utterance produced by `LlmTalkerBridge` (`M23`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TalkerSource {
+    /// Verbalized by an external attached LLM Talker service.
+    ExternalLlm,
+    /// Automatically failed over to `noema`'s native LLM-free Broca v2 speech decoder.
+    BrocaFallback,
+}
+
+/// Output produced by `LlmTalkerBridge` with source attribution and failover diagnostics (`M23`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TalkerOutput {
+    pub epoch: u64,
+    pub language: LanguageTag,
+    pub text: String,
+    pub source: TalkerSource,
+    pub latency_ms: f32,
+    pub fallback_reason: Option<String>,
+}
+
 /// Normalizes a surface token by trimming edge punctuation and lowercasing (UTF-8 aware).
 pub fn normalize_token(raw: &str) -> String {
     raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-')

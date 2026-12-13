@@ -6,7 +6,8 @@ use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 
 use noema_core::{
-    ConceptId, LanguageTag, MotorActionKind, SensoryFrame, SensoryInput,
+    ConceptId, DecoderId, ElectricalChannelValue, ElectricalSignalFrame, LanguageTag,
+    MotorActionKind, SensoryFrame, SensoryInput,
 };
 use serde::{Deserialize, Serialize};
 
@@ -60,6 +61,26 @@ pub struct HardwareMotorPacket {
     pub target_concept: Option<ConceptId>,
     pub target_label: Option<String>,
     pub reason: String,
+}
+
+/// JSON electrical signal frame emitted over UDP to hardware actuators/PWM/GPIO controllers (`M23`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HardwareElectricalPacket {
+    pub epoch: u64,
+    pub safe_idle_cutoff: bool,
+    pub channels: Vec<ElectricalChannelValue>,
+    pub source_decoder: DecoderId,
+}
+
+impl From<&ElectricalSignalFrame> for HardwareElectricalPacket {
+    fn from(frame: &ElectricalSignalFrame) -> Self {
+        Self {
+            epoch: frame.epoch,
+            safe_idle_cutoff: frame.safe_idle_cutoff,
+            channels: frame.channels.clone(),
+            source_decoder: frame.source_decoder.clone(),
+        }
+    }
 }
 
 /// Non-blocking UDP/JSON bidirectional sensor-motor bridge (`bind_addr <-> remote_addr`).
@@ -153,6 +174,39 @@ impl UdpSensorMotorBridge {
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(None),
             Err(e) => Err(WorkspaceError::Store(format!("UDP motor recv error: {e}"))),
+        }
+    }
+
+    /// Sends a [`HardwareElectricalPacket`] JSON datagram to `remote` (`M23`).
+    pub fn send_electrical_packet(
+        &self,
+        pkt: &HardwareElectricalPacket,
+    ) -> Result<usize, WorkspaceError> {
+        let bytes = serde_json::to_vec(pkt).map_err(|e| {
+            WorkspaceError::Store(format!("failed serializing HardwareElectricalPacket: {e}"))
+        })?;
+        self.socket
+            .send_to(&bytes, self.remote)
+            .map_err(|e| WorkspaceError::Store(format!("UDP send electrical error: {e}")))
+    }
+
+    /// Polls once for a queued [`HardwareElectricalPacket`] without blocking (`Ok(None)` if empty).
+    pub fn try_recv_electrical_packet(
+        &self,
+    ) -> Result<Option<HardwareElectricalPacket>, WorkspaceError> {
+        let mut buf = vec![0u8; UDP_RECV_BUF_BYTES];
+        match self.socket.recv_from(&mut buf) {
+            Ok((len, _peer)) => {
+                let slice = buf.get(..len).ok_or_else(|| {
+                    WorkspaceError::Store("truncated UDP electrical packet".to_string())
+                })?;
+                let pkt: HardwareElectricalPacket = serde_json::from_slice(slice).map_err(|e| {
+                    WorkspaceError::Store(format!("invalid HardwareElectricalPacket JSON: {e}"))
+                })?;
+                Ok(Some(pkt))
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(None),
+            Err(e) => Err(WorkspaceError::Store(format!("UDP electrical recv error: {e}"))),
         }
     }
 }
@@ -387,5 +441,36 @@ mod tests {
             outcome.moved_dist > 0.01 || (recv_motor.axes[1].abs() > 0.05),
             "expected agent to move or turn via UDP motor packet: {recv_motor:?}"
         );
+    }
+
+    #[test]
+    fn udp_bridge_roundtrips_electrical_signal_packet() {
+        use crate::decoders::ElectricalSignalDecoder;
+
+        let rx_bridge =
+            UdpSensorMotorBridge::bind("127.0.0.1:0", "127.0.0.1:9999").expect("rx bind");
+        let rx_addr = rx_bridge.local_addr().expect("rx addr");
+        let tx_bridge =
+            UdpSensorMotorBridge::bind("127.0.0.1:0", &rx_addr.to_string()).expect("tx bind");
+
+        let mut dec = ElectricalSignalDecoder::default();
+        let frame = dec.decode_latent(7, &vec![0.4f32; 64], &vec![0.2f32; 64], false);
+        let pkt = HardwareElectricalPacket::from(&frame);
+        tx_bridge
+            .send_electrical_packet(&pkt)
+            .expect("send electrical");
+
+        let recv = rx_bridge
+            .try_recv_electrical_packet()
+            .expect("recv electrical")
+            .expect("expected electrical datagram");
+        assert_eq!(recv.epoch, 7);
+        assert!(!recv.safe_idle_cutoff);
+        assert_eq!(recv.channels.len(), frame.channels.len());
+        for (a, b) in recv.channels.iter().zip(frame.channels.iter()) {
+            assert_eq!(a.name, b.name);
+            assert_eq!(a.mode, b.mode);
+            assert!((a.value - b.value).abs() < 1e-6);
+        }
     }
 }

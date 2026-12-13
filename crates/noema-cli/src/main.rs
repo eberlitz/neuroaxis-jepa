@@ -76,6 +76,7 @@ fn main() -> ExitCode {
         "train-encoders" => run_train_encoders(&args[2..]),
         "encoders-demo" => run_encoders_demo(&args[2..]),
         "router-demo" => run_router_demo(&args[2..]),
+        "decoders-demo" => run_decoders_demo(&args[2..]),
         "chat" => run_chat(&args[2..]),
         "grounded-demo" => run_grounded_demo(&args[2..]),
         "neurogenesis-demo" => run_neurogenesis_demo(),
@@ -127,6 +128,7 @@ fn print_usage() {
     println!("  noema train-encoders [--vision-epochs N] [--audio-epochs M] [--coalign-epochs K] [--max-coco C] Train {DEFAULT_CONCEPT_DIM}d neural Vision+Audio + co-align");
     println!("  noema encoders-demo                                Evaluate & probe {DEFAULT_CONCEPT_DIM}d neural Vision+Audio vs handcrafted baselines");
     println!("  noema router-demo [--concepts M]                   Run M22 sparse OutputRouter, DecoderRegistry, selective IPC & counterfactual swap demo");
+    println!("  noema decoders-demo [--concepts M]                 Run M23 ElectricalSignalDecoder (UDP + safe-idle) & external LlmTalkerBridge failover demo");
     println!("  noema chat [--lang en|pt] [--concepts M] [--session DIR] [--starter] [--attach SOCK] Interactive REPL / daemon attach");
     println!("  noema daemon [--session DIR] [--socket PATH] [--hz F] [--curriculum] ... Always-on multimodal service");
     println!("  noema mcp [--socket PATH] [--session DIR]      Run zero-GPU JSON-RPC 2.0 MCP proxy over stdio");
@@ -9012,5 +9014,242 @@ fn run_router_demo(args: &[String]) -> Result<(), String> {
     }
     let _ = daemon.shutdown();
     let _ = fs::remove_dir_all(&tmp_root);
+    Ok(())
+}
+
+fn run_decoders_demo(args: &[String]) -> Result<(), String> {
+    use noema_core::{ElectricalChannelMode, RuntimeMemoryStats, TalkerSource, ThoughtState};
+    use noema_workspace::{
+        ElectricalSignalDecoder, HardwareElectricalPacket, LanguageOutputPipeline, LlmTalkerBridge,
+        LlmTalkerConfig, LlmTalkerEndpoint, OutputPipeline, spawn_mock_unix_talker_server,
+    };
+
+    let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
+    let data_root = default_data_root();
+    let ckpt_dir = data_root.join("checkpoints");
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let infer_device = gpu_device.clone().without_autodiff();
+    let (mem, _cache_hit) = load_or_hydrate_cached_memory(
+        &data_root.join("cache"),
+        &ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM)),
+        max_concepts,
+        &gpu_device,
+    )
+    .map_err(|e| format!("failed hydrating memory: {e}"))?;
+    let dim = mem.dim();
+
+    let cfg = WorkspaceConfig {
+        dim,
+        ..WorkspaceConfig::default()
+    };
+    let mut model = WorkspaceModel::new(&cfg, &infer_device);
+    let jepa_ckpt = ckpt_dir.join(ckpt_name("workspace_jepa", dim));
+    if jepa_ckpt.is_file() {
+        model = model
+            .load_checkpoint(&jepa_ckpt)
+            .map_err(|e| format!("load jepa: {e}"))?;
+    }
+    let mut engine = CognitiveEngine::new(model, mem, cfg, infer_device.clone())
+        .with_sleep_config(SleepConfig {
+            idle_trigger_streak: 4,
+            ..SleepConfig::default()
+        });
+    let policy_ckpt = ckpt_dir.join(ckpt_name("policy", dim));
+    if policy_ckpt.is_file() {
+        let pol = ActiveInferencePolicy::new(&PolicyConfig::for_dim(dim), &infer_device)
+            .load_checkpoint(&policy_ckpt)
+            .map_err(|e| format!("load policy: {e}"))?;
+        engine = engine.with_policy(pol);
+    }
+    let speech_ckpt = ckpt_dir.join(ckpt_name("speech_decoder", dim));
+    if speech_ckpt.is_file() {
+        let sc = HostSpeechDecoderCache::load_checkpoint(&speech_ckpt, dim, &infer_device)
+            .map_err(|e| format!("load speech decoder: {e}"))?;
+        engine = engine.with_speech_decoder(sc);
+    }
+    let router_ckpt = ckpt_dir.join(ckpt_name("output_router", dim));
+    if router_ckpt.is_file() {
+        let rc = HostOutputRouterCache::load_checkpoint(&router_ckpt, dim, &infer_device)
+            .map_err(|e| format!("load output router: {e}"))?;
+        engine = engine.with_output_router(rc);
+    }
+
+    println!("=== Milestone 23: ElectricalSignalDecoder & External LLM Talker Bridge ===");
+
+    let tmp_dir = std::env::temp_dir().join(format!("noema_decoders_demo_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp_dir);
+    let talker_sock = tmp_dir.join("mock_talker.sock");
+    let mock_server = spawn_mock_unix_talker_server(&talker_sock)
+        .map_err(|e| format!("spawn mock talker: {e}"))?;
+
+    let mut broca_pipe = LanguageOutputPipeline::new();
+    let mut elec_dec = ElectricalSignalDecoder::default();
+    let mut talker = LlmTalkerBridge::new(LlmTalkerConfig {
+        endpoint: LlmTalkerEndpoint::UnixSocket(talker_sock.clone()),
+        include_soft_prompt: true,
+        soft_prompt_tokens: 2,
+        soft_prompt_dim: 8,
+        ..LlmTalkerConfig::default()
+    });
+
+    // Loopback UDP bridge for ElectricalSignalFrame hardware transport verification.
+    let udp_rx = UdpSensorMotorBridge::bind("127.0.0.1:0", "127.0.0.1:9999")
+        .map_err(|e| format!("udp rx bind: {e}"))?;
+    let rx_addr = udp_rx.local_addr().map_err(|e| format!("udp rx addr: {e}"))?;
+    let udp_tx = UdpSensorMotorBridge::bind("127.0.0.1:0", &rx_addr.to_string())
+        .map_err(|e| format!("udp tx bind: {e}"))?;
+
+    // Act 1: Simultaneous Broca v2 + Electrical (UDP loopback) + External LLM Talker.
+    let tel1 = engine
+        .step(SensoryInput::Utterance {
+            lang: LanguageTag::en(),
+            text: "the traveler walked toward the bright forest near the river".to_string(),
+        })
+        .map_err(|e| format!("act1 step: {e}"))?;
+    let thought1 = ThoughtState {
+        epoch: tel1.epoch,
+        elapsed_ms: 100,
+        step_latency_ms: 4.0,
+        preferred_lang: engine.preferred_lang().clone(),
+        is_idle: false,
+        idle_streak: 0,
+        sleep_cycles: engine.sleep_cycles(),
+        telemetry: tel1,
+        context_state: engine.context_state().to_vec(),
+        memory_stats: RuntimeMemoryStats::default(),
+    };
+    let broca_out = broca_pipe.process_thought(&thought1);
+    let elec_frame = elec_dec
+        .decode_latent(
+            thought1.epoch,
+            engine.workspace_summary(),
+            &thought1.context_state,
+            false,
+        );
+    let mut spikes = 0usize;
+    for ch in &elec_frame.channels {
+        let in_range = ch.value.is_finite()
+            && ch.value >= ch.min_bound
+            && ch.value <= ch.max_bound
+            && match ch.mode {
+                ElectricalChannelMode::Gpio => ch.value == 0.0 || ch.value == 1.0,
+                ElectricalChannelMode::Pwm => (0.0..=1.0).contains(&ch.value),
+                ElectricalChannelMode::Continuous => true,
+            };
+        if !in_range {
+            spikes += 1;
+        }
+    }
+    let udp_pkt = HardwareElectricalPacket::from(&elec_frame);
+    udp_tx
+        .send_electrical_packet(&udp_pkt)
+        .map_err(|e| format!("udp send electrical: {e}"))?;
+    let udp_recv = udp_rx
+        .try_recv_electrical_packet()
+        .map_err(|e| format!("udp recv electrical: {e}"))?
+        .ok_or_else(|| "missing UDP electrical loopback packet".to_string())?;
+    let ext_out = talker
+        .verbalize_thought_with_latent(&thought1, engine.workspace_summary())
+        .ok_or_else(|| "expected external talker output".to_string())?;
+    println!(
+        "Act 1 [Simultaneous Decoders]: broca='{}' | electrical_udp_channels={} (spikes={}, cutoff={}) | talker({:?})='{}'",
+        broca_out.as_ref().map(|s| s.text.as_str()).unwrap_or("<silent>"),
+        udp_recv.channels.len(),
+        spikes,
+        udp_recv.safe_idle_cutoff,
+        ext_out.source,
+        ext_out.text
+    );
+    if spikes != 0 || ext_out.source != TalkerSource::ExternalLlm {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(format!(
+            "Act 1 invariant failed: spikes={spikes}, talker_source={:?}",
+            ext_out.source
+        ));
+    }
+
+    // Act 2: Idle -> ConsolidateSleep forces hard 0.0 safe_idle_cutoff on all electrical channels.
+    let mut saw_sleep = false;
+    let mut sleep_cutoff_all_zero = false;
+    for step_i in 0..6u64 {
+        let tel = engine
+            .step(SensoryInput::Idle)
+            .map_err(|e| format!("act2 idle step: {e}"))?;
+        let has_sleep = tel
+            .actions
+            .iter()
+            .any(|a| matches!(a, CognitiveAction::ConsolidateSleep { .. }));
+        let thought = ThoughtState {
+            epoch: tel.epoch,
+            elapsed_ms: 200 + step_i * 100,
+            step_latency_ms: 3.0,
+            preferred_lang: engine.preferred_lang().clone(),
+            is_idle: true,
+            idle_streak: step_i + 1,
+            sleep_cycles: engine.sleep_cycles(),
+            telemetry: tel,
+            context_state: engine.context_state().to_vec(),
+            memory_stats: RuntimeMemoryStats::default(),
+        };
+        let frame = elec_dec
+            .process_thought(&thought)
+            .ok_or_else(|| "expected safe-idle electrical frame".to_string())?;
+        if has_sleep {
+            saw_sleep = true;
+            sleep_cutoff_all_zero =
+                frame.safe_idle_cutoff && frame.channels.iter().all(|c| c.value == 0.0);
+            println!(
+                "Act 2 [Sleep Safe-Idle Cutoff]: epoch={} | safe_idle_cutoff={} | all_channels_zero={}",
+                frame.epoch, frame.safe_idle_cutoff, sleep_cutoff_all_zero
+            );
+            break;
+        }
+    }
+    if !saw_sleep || !sleep_cutoff_all_zero {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(format!(
+            "Act 2 invariant failed: saw_sleep={saw_sleep}, all_zero={sleep_cutoff_all_zero}"
+        ));
+    }
+
+    // Act 3: Disconnect external LLM Talker -> clean automatic failover to Broca v2 (0 panics).
+    mock_server.shutdown();
+    let tel3 = engine
+        .step(SensoryInput::Utterance {
+            lang: LanguageTag::en(),
+            text: "the bird flew over the quiet beach".to_string(),
+        })
+        .map_err(|e| format!("act3 step: {e}"))?;
+    let thought3 = ThoughtState {
+        epoch: tel3.epoch,
+        elapsed_ms: 900,
+        step_latency_ms: 4.0,
+        preferred_lang: engine.preferred_lang().clone(),
+        is_idle: false,
+        idle_streak: 0,
+        sleep_cycles: engine.sleep_cycles(),
+        telemetry: tel3,
+        context_state: engine.context_state().to_vec(),
+        memory_stats: RuntimeMemoryStats::default(),
+    };
+    let fb_out = talker
+        .verbalize_thought_with_latent(&thought3, engine.workspace_summary())
+        .ok_or_else(|| "expected Broca failover output".to_string())?;
+    println!(
+        "Act 3 [Disconnect Failover]: source={:?} | failovers={} | text='{}' | reason={}",
+        fb_out.source,
+        talker.stats().failover_count,
+        fb_out.text,
+        fb_out.fallback_reason.as_deref().unwrap_or("none")
+    );
+    let _ = fs::remove_dir_all(&tmp_dir);
+    if fb_out.source != TalkerSource::BrocaFallback || talker.stats().failover_count == 0 {
+        return Err(format!(
+            "Act 3 failover invariant failed: source={:?}, failovers={}",
+            fb_out.source,
+            talker.stats().failover_count
+        ));
+    }
     Ok(())
 }

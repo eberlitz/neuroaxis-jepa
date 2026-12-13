@@ -3,6 +3,7 @@
 
 pub mod curriculum_pt;
 pub mod daemon;
+pub mod decoders;
 pub mod discourse;
 pub mod embodied;
 pub mod engine;
@@ -37,6 +38,12 @@ pub use curriculum_pt::{
     capture_english_baseline, evaluate_bilingual_transfer, portuguese_zero_shot_unseen_test_frames,
     run_portuguese_curriculum,
 };
+pub use decoders::{
+    ElectricalChannelSpec, ElectricalDecoderStats, ElectricalSignalConfig, ElectricalSignalDecoder,
+    LatentSoftPromptProjector, LlmTalkerBridge, LlmTalkerConfig, LlmTalkerEndpoint,
+    LlmTalkerRequest, LlmTalkerResponse, LlmTalkerStats, MockUnixTalkerHandle,
+    spawn_mock_unix_talker_server,
+};
 pub use embodied::{
     ActiveInferenceMotorController, AgentBody, EmbodiedGoal, EmbodiedObservation, MotorDecision,
     MotorPrimitive, ObjectPattern, SensorimotorForwardModel, SimWorld2D, WorldConfig, WorldObject,
@@ -49,8 +56,9 @@ pub use frame_learner::{
 };
 pub use generator::generate_conceptual_response;
 pub use hardware_bridge::{
-    HardwareMotorPacket, HardwareSensorPacket, UdpSensorMotorBridge, encode_sensor_packet,
-    motor_packet_from_decision, rgb_frame_from_packet, sensor_packet_from_observation,
+    HardwareElectricalPacket, HardwareMotorPacket, HardwareSensorPacket, UdpSensorMotorBridge,
+    encode_sensor_packet, motor_packet_from_decision, rgb_frame_from_packet,
+    sensor_packet_from_observation,
 };
 pub use input_pipeline::{
     AudioInputPipeline, InputPipeline, PerceptualFrameOutcome, SensorInputPipeline,

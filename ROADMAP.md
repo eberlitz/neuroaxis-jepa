@@ -341,16 +341,15 @@ This roadmap organizes the development of `noema` into **four phases** of verifi
 
 ---
 
-## Milestone 23 — Electrical Signal Decoders & External Fine-Tuned LLM "Talker" Bridge *(Additive Downstream Decoders · Planned)*
+## Milestone 23 — Electrical Signal Decoders & External Fine-Tuned LLM "Talker" Bridge *(Additive Downstream Decoders · Completed)*
 - **Problem / Why:** Bridging `noema`'s language-agnostic `512d` thought stream to both physical electrical/hardware actuators (PWM/GPIO/continuous signals) and fluent natural language (an external fine-tuned LLM "Talker") requires swappable, crash-safe downstream decoders that keep `noema`'s core 100% LLM-free and degrade gracefully when external services disconnect. Delegating messy surface language to the decoupled `LlmTalkerBridge` directly enforces Phase 4 Principle 6 (**Freeze Symbolic-NLP Rule Creep**).
 - **Paper References:**
   - **JEPA-Reasoner** ([arXiv:2512.19171](https://arxiv.org/abs/2512.19171)) — separate Talker module reconstructing fluent language from frozen latent JEPA thoughts without polluting latent reasoning.
   - **VL-JEPA** ([arXiv:2512.10942](https://arxiv.org/abs/2512.10942)) — lightweight on-demand decoding from continuous JEPA embeddings instead of continuous autoregressive generation.
-- **Tasks:**
-  1. Implement a pure-Rust `ElectricalSignalDecoder` (`512d -> N` bounded continuous/PWM/GPIO signal channels with explicit safety clamping, slew-rate limiting, and safe-idle `0.0` cutoff during sleep/rumination) routable over [`UdpSensorMotorBridge`](crates/noema-workspace/src/hardware_bridge.rs) and Unix IPC.
-  2. Build an external `LlmTalkerBridge` (`OutputPipeline` / Unix IPC client adapter) supporting both structured concept-brief verbalization and an optional lightweight latent soft-prompt projector (`512d -> LLM_embed_dim`) for a local fine-tuned LLM running alongside `noema` on Strix Halo, falling back automatically to native Broca v2 (`SpeechDecoderModule`) whenever no external LLM is attached.
-  3. Add an end-to-end `noema decoders-demo` showcasing simultaneous isolated routing across Broca v2, electrical signal channels, and the external LLM Talker bridge.
-- **Success criteria:** `noema decoders-demo` routes distinct `ThoughtState` contexts cleanly to `ElectricalSignalDecoder` (bounded outputs, `0` out-of-range spikes, `0.0` safe-idle during sleep) and `LlmTalkerBridge`, while cleanly failing over to Broca v2 when the external LLM endpoint is disconnected (`0` panics, `noema` core remains 100% LLM-free).
+- **Delivered:**
+  1. **Domain Contracts (`noema-core`):** Added `ElectricalChannelMode::{Continuous, Pwm, Gpio}`, `ElectricalChannelValue`, `ElectricalSignalFrame`, `ConceptBrief`, `TalkerSource::{ExternalLlm, BrocaFallback}`, and `TalkerOutput`.
+  2. **Pure-Rust `ElectricalSignalDecoder` + UDP/IPC Transport (`decoders.rs`, `hardware_bridge.rs`, `ipc.rs`):** Maps `512d` latent states to bounded Continuous/PWM/GPIO channels with NaN/Inf sanitization, hard `[min, max]` clamping, per-tick slew-rate limiting, immediate `0.0` `safe_idle_cutoff` during idle/sleep/dormant ticks, `HardwareElectricalPacket` UDP transport, and `IpcEvent::Electrical` streaming.
+  3. **Crash-Safe External `LlmTalkerBridge` & `noema decoders-demo` (`decoders.rs`, `noema-cli`):** Supports `UnixSocket` NDJSON and OpenAI-compatible HTTP/1.1 endpoints plus optional `LatentSoftPromptProjector` (`512d -> K×E`), failing over cleanly to native Broca v2 on disconnect (`decoders-demo`: Act 1 simultaneous Broca + 4-channel UDP electrical w/ `0` spikes + `ExternalLlm` `[soft=16f]`; Act 2 sleep `safe_idle_cutoff=true`, `all_channels_zero=true`; Act 3 disconnect -> `BrocaFallback`, `failovers=1`, `0` panics; `194/194` workspace tests, `0` Clippy warnings).
 - **Retraining Policy:** **Zero core scratch retraining** — additive downstream decoders on `512d`.
 
 ---

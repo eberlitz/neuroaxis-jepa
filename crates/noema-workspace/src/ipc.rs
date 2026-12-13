@@ -12,8 +12,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use noema_core::{
-    ConceptId, DecoderChannelKind, EegPacket, LanguageTag, ModalityId, MotorCommand, PartOfSpeech,
-    PolicyActionKind, RoutedOutputPacket, SensoryInput, SpeechOutput, ThoughtState,
+    ConceptId, DecoderChannelKind, EegPacket, ElectricalSignalFrame, LanguageTag, ModalityId,
+    MotorCommand, PartOfSpeech, PolicyActionKind, RoutedOutputPacket, SensoryInput, SpeechOutput,
+    ThoughtState,
 };
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +22,7 @@ use crate::daemon::{
     DaemonMetricSample, DaemonSharedState, DaemonStatus, StudyJobSpec, build_daemon_status,
     read_metrics_history,
 };
+use crate::decoders::ElectricalSignalDecoder;
 use crate::engine::CognitiveEngine;
 use crate::model::WorkspaceError;
 use crate::output_pipeline::{
@@ -37,6 +39,8 @@ pub enum IpcRequest {
         eeg: bool,
         speech: bool,
         motor: bool,
+        #[serde(default)]
+        electrical: bool,
         #[serde(default)]
         routed_channels: Vec<DecoderChannelKind>,
     },
@@ -130,6 +134,7 @@ pub enum IpcEvent {
     Eeg(Box<EegPacket>),
     Speech(SpeechOutput),
     Motor(MotorCommand),
+    Electrical(ElectricalSignalFrame),
     Routed(Box<RoutedOutputPacket>),
 }
 
@@ -138,6 +143,7 @@ struct SubClient {
     send_eeg: bool,
     send_speech: bool,
     send_motor: bool,
+    send_electrical: bool,
     routed_channels: Vec<DecoderChannelKind>,
     tx: mpsc::SyncSender<IpcEvent>,
 }
@@ -147,6 +153,7 @@ struct IpcFanoutSubscriber {
     client_count: Arc<AtomicUsize>,
     lang_pipe: LanguageOutputPipeline,
     motor_pipe: MotorActuatorOutputPipeline,
+    elec_pipe: ElectricalSignalDecoder,
 }
 
 impl OutputSubscriber for IpcFanoutSubscriber {
@@ -169,6 +176,13 @@ impl OutputSubscriber for IpcFanoutSubscriber {
 
         let need_eeg = guard.iter().any(|c| c.send_eeg);
         let eeg_opt = need_eeg.then(|| build_eeg_packet(thought, engine));
+
+        let need_elec = guard.iter().any(|c| c.send_electrical);
+        let elec_opt = if need_elec {
+            self.elec_pipe.process_thought(thought)
+        } else {
+            None
+        };
 
         let need_routed = guard.iter().any(|c| !c.routed_channels.is_empty());
         let routed_pkts: Vec<RoutedOutputPacket> = if need_routed
@@ -228,6 +242,15 @@ impl OutputSubscriber for IpcFanoutSubscriber {
                 if let Some(ref mc) = motor_opt {
                     if let Err(mpsc::TrySendError::Disconnected(_)) =
                         client.tx.try_send(IpcEvent::Motor(mc.clone()))
+                    {
+                        keep = false;
+                    }
+                }
+            }
+            if keep && client.send_electrical {
+                if let Some(ref ef) = elec_opt {
+                    if let Err(mpsc::TrySendError::Disconnected(_)) =
+                        client.tx.try_send(IpcEvent::Electrical(ef.clone()))
                     {
                         keep = false;
                     }
@@ -299,6 +322,7 @@ impl IpcServer {
             client_count: Arc::clone(&subscriber_count),
             lang_pipe: LanguageOutputPipeline::new(),
             motor_pipe: MotorActuatorOutputPipeline::new(),
+            elec_pipe: ElectricalSignalDecoder::default(),
         };
         handle.attach_subscriber(Box::new(fanout))?;
 
@@ -435,6 +459,7 @@ fn serve_client_connection(
                     eeg,
                     speech,
                     motor,
+                    electrical,
                     routed_channels,
                 } = req
                 {
@@ -445,6 +470,7 @@ fn serve_client_connection(
                             send_eeg: eeg,
                             send_speech: speech,
                             send_motor: motor,
+                            send_electrical: electrical,
                             routed_channels,
                             tx,
                         });
@@ -712,6 +738,7 @@ pub struct IpcSubscription {
     pub eeg_rx: mpsc::Receiver<EegPacket>,
     pub speech_rx: mpsc::Receiver<SpeechOutput>,
     pub motor_rx: mpsc::Receiver<MotorCommand>,
+    pub electrical_rx: mpsc::Receiver<ElectricalSignalFrame>,
     pub routed_rx: mpsc::Receiver<RoutedOutputPacket>,
     stop: Arc<AtomicBool>,
     reader_thread: Option<JoinHandle<()>>,
@@ -796,6 +823,17 @@ impl IpcClient {
         motor: bool,
         routed_channels: Vec<DecoderChannelKind>,
     ) -> Result<IpcSubscription, WorkspaceError> {
+        self.subscribe_with_options(eeg, speech, motor, false, routed_channels)
+    }
+
+    pub fn subscribe_with_options(
+        &self,
+        eeg: bool,
+        speech: bool,
+        motor: bool,
+        electrical: bool,
+        routed_channels: Vec<DecoderChannelKind>,
+    ) -> Result<IpcSubscription, WorkspaceError> {
         let stream = UnixStream::connect(&self.socket_path).map_err(|e| {
             WorkspaceError::Store(format!(
                 "failed opening subscription to '{}': {e}",
@@ -813,6 +851,7 @@ impl IpcClient {
                 eeg,
                 speech,
                 motor,
+                electrical,
                 routed_channels,
             },
         )?;
@@ -848,6 +887,7 @@ impl IpcClient {
         let (eeg_tx, eeg_rx) = mpsc::channel();
         let (speech_tx, speech_rx) = mpsc::channel();
         let (motor_tx, motor_rx) = mpsc::channel();
+        let (elec_tx, electrical_rx) = mpsc::channel();
         let (routed_tx, routed_rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
@@ -876,6 +916,9 @@ impl IpcClient {
                                     IpcEvent::Motor(mc) => {
                                         let _ = motor_tx.send(mc);
                                     }
+                                    IpcEvent::Electrical(ef) => {
+                                        let _ = elec_tx.send(ef);
+                                    }
                                     IpcEvent::Routed(pkt) => {
                                         let _ = routed_tx.send(*pkt);
                                     }
@@ -900,6 +943,7 @@ impl IpcClient {
             eeg_rx,
             speech_rx,
             motor_rx,
+            electrical_rx,
             routed_rx,
             stop,
             reader_thread: Some(reader_thread),
