@@ -15829,9 +15829,11 @@ fn run_train_robotics(args: &[String]) -> Result<(), String> {
         rep.tactile_eval_samples
     );
     println!(
-        "  JEPA Pred:  dt1 {:.4} -> {:.4} | dt2 {:.4} -> {:.4} | dt4 {:.4} -> {:.4}",
+        "  JEPA Pred:  dt1 {:.4} -> {:.4} (best-branch {:.4} -> {:.4}) | dt2 {:.4} -> {:.4} | dt4 {:.4} -> {:.4}",
         rep.eval_dt1_cos_before,
         rep.eval_dt1_cos_after,
+        rep.eval_dt1_best_branch_cos_before,
+        rep.eval_dt1_best_branch_cos_after,
         rep.eval_dt2_cos_before,
         rep.eval_dt2_cos_after,
         rep.eval_dt4_cos_before,
