@@ -448,6 +448,67 @@ impl LanguageFrameModel {
     }
 }
 
+/// Applies Menon et al. (ICLR 2021, `arXiv:2007.07314`, `R-047`) post-hoc prior logit adjustment
+/// $\ell'_c = \ell_c - (\log \pi_c - \overline{\log \pi})$ on the 4 core ontological categories
+/// whenever an online-trained model exhibits strong long-tail class imbalance (`observations >= 500`
+/// and `max_count >= 3 * min_count`), leaving balanced offline checkpoints and emergent classes untouched.
+fn apply_menon_logit_adjustment(logits: &mut [f32], model: &LanguageFrameModel) {
+    if model.observations < 500 || model.class_counts.len() < 4 || logits.len() < 4 {
+        return;
+    }
+    let counts = &model.class_counts[..4];
+    let min_cnt = counts.iter().copied().min().unwrap_or(0).max(1);
+    let max_cnt = counts.iter().copied().max().unwrap_or(0);
+    if max_cnt < min_cnt.saturating_mul(3) {
+        return;
+    }
+    let total = counts.iter().copied().sum::<usize>().max(1) as f32;
+    let mut log_pi = [0.0f32; 4];
+    for (c, &cnt) in counts.iter().enumerate() {
+        log_pi[c] = (cnt.max(1) as f32 / total).ln();
+    }
+    let mean_lp = log_pi.iter().sum::<f32>() / 4.0;
+    for c in 0..4 {
+        let delta = (log_pi[c] - mean_lp).clamp(-2.2, 2.2);
+        logits[c] -= delta;
+    }
+}
+
+/// Returns `true` when `word` is an EN/PT copular verb (`is`/`was`/`é`/`era`/`está`/...)
+/// as distinct from a modal auxiliary (`can`/`could`/`pode`/`deve`) which takes a verb complement.
+fn is_copula_verb_surface(word: &str) -> bool {
+    matches!(
+        word.trim().to_ascii_lowercase().as_str(),
+        "is" | "was"
+            | "were"
+            | "are"
+            | "am"
+            | "be"
+            | "é"
+            | "e"
+            | "era"
+            | "eram"
+            | "são"
+            | "sao"
+            | "foi"
+            | "está"
+            | "esta"
+            | "estava"
+            | "estão"
+            | "estao"
+    )
+}
+
+/// Returns `true` when `surface` carries EN/PT progressive or participial verb morphology
+/// compatible with a bare copular action frame (e.g., `"is running"`, `"is called"`, `"está correndo"`).
+fn has_copular_participle_morphology(surface: &str) -> bool {
+    let s = surface.trim().to_lowercase();
+    s.chars().count() >= 5
+        && ["ing", "ed", "ado", "ada", "ido", "ida", "ndo"]
+            .iter()
+            .any(|suf| s.ends_with(suf))
+}
+
 /// Self-supervised multilingual frame learner mapping `(LanguageTag -> LanguageFrameModel)`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SyntacticFrameLearner {
@@ -780,6 +841,7 @@ impl SyntacticFrameLearner {
         let num_classes = self.num_classes();
         let feats = extract_frame_features(tokens, resolved_pos, resolved_cat, is_unknown, idx);
         let mut logits = model.score_logits(&feats, num_classes);
+        apply_menon_logit_adjustment(&mut logits, model);
 
         if let Some(vis_scores) = visual_cat_scores {
             let loc_vis = vis_scores
@@ -886,7 +948,42 @@ impl SyntacticFrameLearner {
             return None;
         }
 
+        // Selective classification / epistemic humility on clause-final bare copular predicates
+        // (`<Noun> is <UNK> END`, Geifman & El-Yaniv, NeurIPS 2017, `R-048`): excludes modal
+        // auxiliaries (`can`/`pode`) which take verb complements; when a clause-final copular slot
+        // is ambiguous between an out-of-set proper name (`"my name is eduardo"`), an adjective, or
+        // a verb, abstain into provisional `Unknown` instead of forcing an incompatible class.
+        let prev1_is_copula = idx
+            .checked_sub(1)
+            .map(|j| {
+                !is_unknown[j]
+                    && resolved_pos[j] == PartOfSpeech::Verb
+                    && resolved_cat[j] == SemanticCategory::Abstract
+                    && is_copula_verb_surface(&tokens[j])
+            })
+            .unwrap_or(false);
+        let at_clause_end = idx + 1 == tokens.len();
+        let is_bare_copula_pred =
+            prev1_is_copula && at_clause_end && !det_noun_slot && !next_is_noun && !next1_is_det;
+
         let mut best_cat = TARGET_CATEGORIES.get(best_idx).copied()?;
+        if is_bare_copula_pred && !has_strong_visual {
+            if best_cat == SemanticCategory::Action && !has_copular_participle_morphology(surface) {
+                return None;
+            }
+            let max_ent = (probs.len().max(2) as f32).ln();
+            let h_norm = -probs
+                .iter()
+                .map(|&p| {
+                    let q = p.max(1e-9);
+                    q * q.ln()
+                })
+                .sum::<f32>()
+                / max_ent;
+            if best_prob < 0.62 || margin < 0.25 || h_norm > 0.68 {
+                return None;
+            }
+        }
         if !has_strong_visual {
             if !next_is_noun
                 && !next_is_unknown
@@ -1227,5 +1324,70 @@ mod tests {
         let p_obj = pred_abs(&en, "he opened a glorb", 3);
         assert_eq!(p_obj.category, SemanticCategory::PhysicalObject);
         assert_eq!(p_obj.pos, PartOfSpeech::Noun);
+    }
+
+    #[test]
+    fn menon_logit_adjustment_and_selective_abstention_prevent_copular_name_action_bias() {
+        let mut model = LanguageFrameModel {
+            weights: HashMap::new(),
+            bias: vec![-0.675, 0.188, 1.556, -1.069],
+            observations: 526_598,
+            class_counts: vec![94_813, 99_888, 303_862, 28_035],
+            replay_samples: Vec::new(),
+        };
+        // Representative online weights observed in skewed `data/sessions/live/frame_learner.json`
+        model.weights.insert("l1:Verb:Abstract".to_string(), vec![-0.14, -0.17, 0.17, 0.13]);
+        model.weights.insert("a1:Verb:Abstract".to_string(), vec![-0.21, -0.19, 0.19, 0.22]);
+        model.weights.insert("l1c_r1:Verb:Abstract_END".to_string(), vec![-0.05, 0.19, -0.13, 0.0]);
+        model.weights.insert("l2_l1_r1:Noun_Verb_END".to_string(), vec![-0.01, 0.29, -0.24, -0.04]);
+        model.weights.insert("clause:has_prior_copula".to_string(), vec![-0.09, 0.17, 0.12, -0.20]);
+        model.weights.insert("suf3:ish".to_string(), vec![-1.0, -1.0, -1.0, 6.0]);
+        model.weights.insert("suf2:sh".to_string(), vec![-0.5, -0.5, -0.5, 4.0]);
+
+        let mut learner = SyntacticFrameLearner::new();
+        learner.models.insert("en".to_string(), model);
+        let en = LanguageTag::en();
+
+        // "my name is eduardo" -> must NOT be forced into Action; abstains (None -> provisional Unknown)
+        let tokens_name: Vec<String> = ["my", "name", "is", "eduardo"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let pos_name = vec![
+            PartOfSpeech::Determiner,
+            PartOfSpeech::Noun,
+            PartOfSpeech::Verb,
+            PartOfSpeech::Unknown,
+        ];
+        let cat_name = vec![
+            SemanticCategory::Abstract,
+            SemanticCategory::Abstract,
+            SemanticCategory::Abstract,
+            SemanticCategory::Unknown,
+        ];
+        let unk_name = vec![false, false, false, true];
+        let pred_name = learner.predict_unknown(
+            &en,
+            &tokens_name,
+            &pos_name,
+            &cat_name,
+            &unk_name,
+            3,
+            None,
+        );
+        assert!(
+            pred_name.is_none(),
+            "expected selective abstention on 'my name is eduardo', got {pred_name:?}"
+        );
+
+        // "the ocean was pluvish" -> strong adjective suffix still predicts Property cleanly
+        let tokens_adj: Vec<String> = ["the", "ocean", "was", "pluvish"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let pred_adj = learner
+            .predict_unknown(&en, &tokens_adj, &pos_name, &cat_name, &unk_name, 3, None)
+            .expect("expected Property prediction for 'pluvish'");
+        assert_eq!(pred_adj.category, SemanticCategory::Property);
     }
 }

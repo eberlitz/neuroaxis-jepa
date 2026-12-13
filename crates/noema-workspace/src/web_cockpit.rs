@@ -27,6 +27,7 @@ use serde_json::json;
 use crate::daemon::{DaemonMetricSample, DaemonStatus, read_metrics_history};
 use crate::ipc::IpcClient;
 use crate::model::WorkspaceError;
+use crate::soak::read_process_rss_mib;
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
@@ -119,6 +120,18 @@ pub struct ThinkingFlowEvent {
     pub memory_stats: RuntimeMemoryStats,
 }
 
+/// Live GPU VRAM and CPU RAM telemetry surfaced in the cockpit header & memory card.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResourceMemoryTelemetry {
+    pub daemon_vram_mib: Option<f64>,
+    pub daemon_rss_mib: Option<f64>,
+    pub cockpit_rss_mib: f64,
+    pub gpu_vram_used_mib: Option<f64>,
+    pub gpu_vram_total_mib: Option<f64>,
+    pub sys_ram_used_mib: Option<f64>,
+    pub sys_ram_total_mib: Option<f64>,
+}
+
 /// JSON response payload for `GET /api/status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CockpitSnapshot {
@@ -127,6 +140,8 @@ pub struct CockpitSnapshot {
     pub session_dir: String,
     pub sse_clients: usize,
     pub extra_gpu_vram_mib: f32,
+    #[serde(default)]
+    pub resources: ResourceMemoryTelemetry,
     pub daemon_status: Option<DaemonStatus>,
     pub latest_event: Option<ThinkingFlowEvent>,
     pub recent_history: Vec<ThinkingFlowEvent>,
@@ -365,6 +380,83 @@ fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn read_sysfs_gpu_vram_mib() -> Option<(f64, f64)> {
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    let mut cards: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("card") && !n.contains('-'))
+        })
+        .collect();
+    cards.sort();
+    for card in cards {
+        let dev = card.join("device");
+        let used_raw = std::fs::read_to_string(dev.join("mem_info_vram_used")).ok();
+        let total_raw = std::fs::read_to_string(dev.join("mem_info_vram_total")).ok();
+        if let (Some(u), Some(t)) = (used_raw, total_raw) {
+            if let (Ok(ub), Ok(tb)) = (u.trim().parse::<u64>(), t.trim().parse::<u64>()) {
+                if tb > 0 {
+                    let mib = 1024.0 * 1024.0;
+                    return Some((ub as f64 / mib, tb as f64 / mib));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_proc_meminfo_mib() -> Option<(f64, f64)> {
+    let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut total_kb: Option<u64> = None;
+    let mut avail_kb: Option<u64> = None;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+        }
+        if total_kb.is_some() && avail_kb.is_some() {
+            break;
+        }
+    }
+    let total = total_kb?;
+    let avail = avail_kb?;
+    let used = total.saturating_sub(avail);
+    Some((used as f64 / 1024.0, total as f64 / 1024.0))
+}
+
+fn collect_resource_telemetry(
+    daemon_status: Option<&DaemonStatus>,
+    offline_tail: &[DaemonMetricSample],
+) -> ResourceMemoryTelemetry {
+    let daemon_vram_mib = daemon_status
+        .map(|s| s.engine.vram_mib)
+        .or_else(|| offline_tail.last().map(|m| m.vram_mib));
+    let daemon_rss_mib = daemon_status
+        .map(|s| s.rss_mib)
+        .or_else(|| offline_tail.last().map(|m| m.rss_mib));
+    let (gpu_vram_used_mib, gpu_vram_total_mib) = match read_sysfs_gpu_vram_mib() {
+        Some((u, t)) => (Some(u), Some(t)),
+        None => (None, None),
+    };
+    let (sys_ram_used_mib, sys_ram_total_mib) = match read_proc_meminfo_mib() {
+        Some((u, t)) => (Some(u), Some(t)),
+        None => (None, None),
+    };
+    ResourceMemoryTelemetry {
+        daemon_vram_mib,
+        daemon_rss_mib,
+        cockpit_rss_mib: read_process_rss_mib(),
+        gpu_vram_used_mib,
+        gpu_vram_total_mib,
+        sys_ram_used_mib,
+        sys_ram_total_mib,
+    }
 }
 
 /// Formats one Server-Sent Events (`text/event-stream`) message, prefixing every line with `data:`.
@@ -861,12 +953,14 @@ fn handle_http_connection(
             } else {
                 Vec::new()
             };
+            let resources = collect_resource_telemetry(daemon_status.as_ref(), &offline_metrics_tail);
             let snap = CockpitSnapshot {
                 daemon_connected: connected_live,
                 socket_path: cfg.socket_path.display().to_string(),
                 session_dir: cfg.session_dir.display().to_string(),
                 sse_clients: shared.sse_client_count(),
                 extra_gpu_vram_mib: 0.0,
+                resources,
                 daemon_status,
                 latest_event: shared.latest_event(),
                 recent_history: shared.recent_history(60),
@@ -1197,6 +1291,8 @@ pub const COCKPIT_HTML: &str = r##"<!DOCTYPE html>
     <span>Synapses <b id="h-synapses">0</b></span>
     <span>Episodes <b id="h-episodes">0</b></span>
     <span>Quar <b id="h-quar">0</b></span>
+    <span>VRAM <b id="h-vram">--</b></span>
+    <span>RAM <b id="h-ram">--</b></span>
   </div>
   <div class="controls">
     <button onclick="sendControl('pause')">Pause</button>
@@ -1269,6 +1365,17 @@ pub const COCKPIT_HTML: &str = r##"<!DOCTYPE html>
       <button onclick="inspectWord()">Inspect</button>
     </div>
     <div id="inspect-out" class="log" style="margin-top:8px;max-height:110px;">Concept inspection output appears here.</div>
+  </section>
+
+  <section>
+    <h2><span>GPU VRAM &amp; System RAM</span><span id="res-cockpit" class="badge vram">Cockpit -- MiB</span></h2>
+    <div class="grid2">
+      <div class="kv"><span>Daemon VRAM</span><b id="res-dvram">--</b></div>
+      <div class="kv"><span>Daemon CPU RAM</span><b id="res-dram">--</b></div>
+      <div class="kv"><span>GPU VRAM (Host)</span><b id="res-gvram">--</b></div>
+      <div class="kv"><span>System RAM (Host)</span><b id="res-sram">--</b></div>
+    </div>
+    <div id="res-bars" style="margin-top:8px;"></div>
   </section>
 
   <section>
@@ -1443,6 +1550,40 @@ function renderEvent(ev) {
   }
 }
 
+function renderResources(res) {
+  if (!res) return;
+  const fmtMiB = v => v == null ? '--' : (v >= 1024 ? `${(v/1024).toFixed(2)} GiB` : `${v.toFixed(1)} MiB`);
+  const dVram = fmtMiB(res.daemon_vram_mib);
+  const dRam = fmtMiB(res.daemon_rss_mib);
+  const gVram = (res.gpu_vram_used_mib != null && res.gpu_vram_total_mib != null)
+    ? `${(res.gpu_vram_used_mib/1024).toFixed(2)} / ${(res.gpu_vram_total_mib/1024).toFixed(1)} GiB`
+    : '--';
+  const sRam = (res.sys_ram_used_mib != null && res.sys_ram_total_mib != null)
+    ? `${(res.sys_ram_used_mib/1024).toFixed(2)} / ${(res.sys_ram_total_mib/1024).toFixed(1)} GiB`
+    : '--';
+  document.getElementById('h-vram').textContent = dVram;
+  document.getElementById('h-ram').textContent = dRam;
+  document.getElementById('res-dvram').textContent = dVram;
+  document.getElementById('res-dram').textContent = dRam;
+  document.getElementById('res-gvram').textContent = gVram;
+  document.getElementById('res-sram').textContent = sRam;
+  document.getElementById('res-cockpit').textContent = `Cockpit ${fmtMiB(res.cockpit_rss_mib)}`;
+  let bars = '';
+  if (res.gpu_vram_used_mib != null && res.gpu_vram_total_mib > 0) {
+    bars += barRow('GPU VRAM GiB', res.gpu_vram_used_mib / 1024, res.gpu_vram_total_mib / 1024, 'violet');
+  }
+  if (res.sys_ram_used_mib != null && res.sys_ram_total_mib > 0) {
+    bars += barRow('Sys RAM GiB', res.sys_ram_used_mib / 1024, res.sys_ram_total_mib / 1024, '');
+  }
+  if (res.daemon_vram_mib != null && res.gpu_vram_total_mib > 0) {
+    bars += barRow('Daemon VRAM', res.daemon_vram_mib / 1024, res.gpu_vram_total_mib / 1024, 'joy');
+  }
+  if (res.daemon_rss_mib != null && res.sys_ram_total_mib > 0) {
+    bars += barRow('Daemon RAM', res.daemon_rss_mib / 1024, res.sys_ram_total_mib / 1024, 'joy');
+  }
+  document.getElementById('res-bars').innerHTML = bars;
+}
+
 async function refreshStatus() {
   try {
     const r = await fetch('/api/status');
@@ -1450,6 +1591,7 @@ async function refreshStatus() {
     const badge = document.getElementById('conn-badge');
     badge.textContent = st.daemon_connected ? 'DAEMON LIVE' : 'OFFLINE FALLBACK';
     badge.className = 'badge ' + (st.daemon_connected ? 'live' : 'off');
+    if (st.resources) renderResources(st.resources);
     if (st.latest_event) renderEvent(st.latest_event);
   } catch (e) {}
 }
@@ -1610,6 +1752,8 @@ mod tests {
         let snap: CockpitSnapshot = serde_json::from_str(st_body).expect("parse status json");
         assert!(!snap.daemon_connected);
         assert_eq!(snap.extra_gpu_vram_mib, 0.0);
+        assert!(snap.resources.cockpit_rss_mib > 0.0);
+        assert!(snap.resources.sys_ram_total_mib.is_some());
 
         // 3. Unknown route returns 404
         let nf_resp = http_exchange(addr, "GET /does-not-exist HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -1764,6 +1908,13 @@ mod tests {
         assert!(chat_hdr.starts_with("HTTP/1.1 200 OK"), "chat_hdr={chat_hdr}");
         let chat_val: serde_json::Value = serde_json::from_str(chat_body).expect("chat json");
         assert_eq!(chat_val["ok"], serde_json::Value::Bool(true));
+
+        // GET /api/status reports live daemon RSS & VRAM telemetry
+        let st_resp = http_exchange(addr, "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let (_, st_body) = split_http_body(&st_resp);
+        let live_snap: CockpitSnapshot = serde_json::from_str(st_body).expect("live status json");
+        assert!(live_snap.resources.daemon_rss_mib.is_some_and(|v| v > 0.0));
+        assert!(live_snap.resources.daemon_vram_mib.is_some());
 
         // GET /api/inspect?word=forest
         let insp_resp =

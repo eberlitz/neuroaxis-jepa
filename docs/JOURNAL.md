@@ -317,6 +317,9 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 ### D-015 — Pure-Rust Zero-GPU HTTP/SSE Cockpit Over Existing Unix IPC (`noema ui`)
 - **Why:** Running `eframe`/`wgpu` (`noema-inspector`) consumes an extra GPU context and requires a local display, whereas a pure-Rust `std::net` HTTP/1.1 + SSE server (`web_cockpit.rs`) over `noema`'s existing Unix domain socket IPC uses **`0.0 MiB` extra GPU VRAM**, adds zero Cargo dependencies, works locally or over SSH port-forwarding, never stalls the daemon actor loop (`try_send` on bounded `sync_channel(64)`), and degrades cleanly to disk-backed `metrics.jsonl` fallback when the daemon is offline.
 
+### D-016 — Post-Hoc Menon Logit Adjustment (`R-047`) & Selective Copular Abstention (`R-048`) in `SyntacticFrameLearner`
+- **Why:** Long online curriculum streams accumulate severe class-count skew in `frame_learner.json` (`en`: `Action` `303k` vs `Property` `28k`, `bias[Action]=+1.556`; `pt`: `Location` `158k` vs `Property` `359`, `bias[Location]=+2.420`), causing bare copular proper names like `"my name is eduardo"` to be misclassified as `Action`. Applying post-hoc Menon et al. (ICLR 2021) prior logit adjustment (`-clamp(log_pi - mean_log_pi, -2.2, 2.2)`) on skewed online models (`obs >= 500`, `max >= 3 * min`) immediately debiases existing checkpoints without retraining, while Geifman & El-Yaniv (NeurIPS 2017) selective abstention on bare copular predicates (`best_prob >= 0.62`, `margin >= 0.25`, `H_norm <= 0.68`, plus participle guard for `Action`) leaves ambiguous names provisional (`Unknown`) while preserving `Property` adjectives (`"pluvish"`, `0.989`).
+
 ---
 
 ## 3. References
@@ -371,6 +374,8 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 | R-044 | MUSE (Conneau et al., ICLR 2018) / Limitations of Unsupervised BDI (Søgaard et al., ACL 2018) / BLISS (Patra et al., ACL 2019) | ICLR 2018 / ACL 2018–2019 | ✅ | `[counterpoint]` Non-isometric alignment + CSLS for distant languages (M34) |
 | R-045 | Grounded Language Acquisition Through the Eyes and Ears of a Single Child — CVCL (Vong et al.) | *Science* 2024 | ✅ | Multimodal perceptual pivots for language self-learning (M34) |
 | R-046 | DreamCoder (Ellis et al., PLDI 2021) / GFlowNets (Bengio et al., JMLR 2023) / Concept Leakage (Mahinpei et al., 2021) | PLDI 2021 / JMLR 2023 | ✅ | Wake-sleep abstraction compression & `[counterpoint]` discrete concept gating (M34) |
+| R-047 | Long-Tail Learning via Logit Adjustment (Menon et al.) | ICLR 2021 (`arXiv:2007.07314`) | ✅ | Post-hoc prior logit adjustment for skewed online `SyntacticFrameLearner` (`D-016`) |
+| R-048 | Selective Classification for Deep Neural Networks (Geifman & El-Yaniv) | NeurIPS 2017 (`arXiv:1705.08500`) | ✅ | Epistemic abstention (reject option) on ambiguous bare copular predicates (`D-016`) |
 
 ---
 

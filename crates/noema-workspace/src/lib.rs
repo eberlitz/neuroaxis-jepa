@@ -221,8 +221,9 @@ pub use specialists::{
 pub use vram_memory::VramMemoryIndex;
 pub use web_cockpit::{
     AudioSpatialTelemetry, COCKPIT_HTML, CockpitGraphEdge, CockpitGraphNode, CockpitSnapshot,
-    ParsedHttpRequest, ThinkingFlowEvent, WebCockpitConfig, WebCockpitHandle, format_sse_frame,
-    parse_http_request, percent_decode, thinking_flow_event_from_eeg,
+    ParsedHttpRequest, ResourceMemoryTelemetry, ThinkingFlowEvent, WebCockpitConfig,
+    WebCockpitHandle, format_sse_frame, parse_http_request, percent_decode,
+    thinking_flow_event_from_eeg,
 };
 pub use world_model::{
     JepaDiagnostics, JepaTrainConfig, PersistenceProbe, WorldEpisode, WorldModelEpochReport,
