@@ -39,6 +39,7 @@ pub mod specialists;
 pub mod speech_decoder;
 pub mod system1;
 pub mod vram_memory;
+pub mod web_cockpit;
 pub mod world_model;
 
 pub use audio_spatial::{
@@ -218,6 +219,11 @@ pub use specialists::{
     zero_shot_unseen_test_frames,
 };
 pub use vram_memory::VramMemoryIndex;
+pub use web_cockpit::{
+    AudioSpatialTelemetry, COCKPIT_HTML, CockpitGraphEdge, CockpitGraphNode, CockpitSnapshot,
+    ParsedHttpRequest, ThinkingFlowEvent, WebCockpitConfig, WebCockpitHandle, format_sse_frame,
+    parse_http_request, percent_decode, thinking_flow_event_from_eeg,
+};
 pub use world_model::{
     JepaDiagnostics, JepaTrainConfig, PersistenceProbe, WorldEpisode, WorldModelEpochReport,
     build_narrative_episodes, compute_branch_energy_score_loss, compute_correlated_sigreg_loss,

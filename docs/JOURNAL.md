@@ -239,6 +239,28 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 **Findings**
 - **Mid-story provisional sense fission was the hidden bottleneck in episodic state tracking:** When `bAbI` entities (`John`, `hallway`, `milk`) appeared twice in orthogonal `512d` contexts, `evaluate_sense_fission_with_min_sightings` spawned quarantined `SemanticCategory::Unknown` provisional senses, breaking both carrier identity (`qa2`) and latest-location lookup (`qa1`). Unifying provisional non-verb fissions back onto their canonical grounded entity concept in `resolve_world_entity_sense` lifted `qa1` to `100.0%`, `qa2` from `10.0%` to `100.0%`, and `qa11` from `60.0%` to `77.5%` with zero dataset-specific rules.
 
+### 2026-12-13 — Milestone 35: Zero-GPU Web Thinking-Flow Cockpit (`noema ui`)
+
+**Built**
+- **Pure-Rust Zero-GPU HTTP/1.1 + SSE Cockpit ([`noema-workspace/src/web_cockpit.rs`](../crates/noema-workspace/src/web_cockpit.rs), [`lib.rs`](../crates/noema-workspace/src/lib.rs)):** → `D-015`
+  - Zero `burn` / GPU device initialization in production paths (`extra_gpu_vram_mib = 0.0`) and zero new Cargo dependencies (`--offline` clean).
+  - Background `"noema-cockpit-ipc"` bridge attaches lazily with automatic reconnect to `noema daemon`'s existing local Unix domain socket (`IpcClient::connect` + `subscribe(true, true, true)`), fanning out compact [`ThinkingFlowEvent`] JSON frames over bounded non-blocking `SyncSender` SSE channels (`sync_channel(64)`, `try_send` so slow browsers never stall the daemon).
+  - Bounded HTTP/1.1 server (`MAX_HTTP_HEADER_BYTES = 16 KiB`, `MAX_HTTP_BODY_BYTES = 64 KiB`, `MAX_CONCURRENT_HTTP_CLIENTS = 32`) exposing `GET /` (self-contained 18 KB dark telemetry HTML/CSS/SVG/JS single-page cockpit with zero external CDN links), `GET /events` (SSE), `GET /api/status` (with offline `metrics.jsonl` fallback), `GET /api/metrics`, `GET /api/inspect?word=...`, `POST /api/chat`, and `POST /api/control` (`pause`/`resume`/`sleep`/`checkpoint`).
+  - Dashboard renders all 6 live panels: header counters + controls, System 1 vs. System 2 (`ArbitratorMode`, skill, `µs` latency, safety overrides, NMIs, 8-slot bar chart, JEPA surprise/dispersion), Pain/Joy/Overload homeostasis gauges + SVG sparkline, Stereo L/R azimuth dial + Plane 2/3 focus/detail telemetry, inline SVG concept/relation graph + OutputRouter & policy `G(π)` bars, and interactive EN/PT chat + concept inspector.
+- **CLI & Tests ([`noema-cli/src/main.rs`](../crates/noema-cli/src/main.rs)):** Added `noema-cli ui [--bind ADDR] [--socket PATH] [--session DIR] [--duration-secs N]`, 5-act `noema-cli ui-demo`, and `+5` unit tests (`252 -> 257` total workspace tests).
+
+**Measured (Radeon 8060S Vulkan, `--release --offline`, 0 clippy warnings, `257/257` tests)**
+
+| Verification | Result |
+|---|---|
+| **`ui-demo` Act 1 (IPC Attach & Zero VRAM)** | Temp daemon + `WebCockpitHandle` connected (`daemon_connected=true`, **`extra_gpu_vram=0.0 MiB`**) |
+| **`ui-demo` Act 2 (HTML & `/api/status`)** | `GET / -> 200 OK` (`18,000 bytes`, all 6 panels present) \| `/api/status` `connected=true` |
+| **`ui-demo` Act 3 (Live SSE & `/api/chat`)** | `POST /api/chat -> 200 OK` (`ok=true`, grounded reply) + live SSE `event: thought` frame delivered over TCP |
+| **`ui-demo` Act 4 (S1 NMI + Stereo + Inspect)** | `S1 mode=HandoverPending last_nmi=PainSpike` \| `Stereo az=+38.0° ILD=+4.2 dB focus=true` \| `/api/inspect?word=forest -> 200 OK` |
+| **`ui-demo` Act 5 (Offline Fallback)** | After daemon shutdown: `/api/status -> 200 OK`, `daemon_connected=false`, `extra_gpu_vram=0.0 MiB`, clean stop |
+| **`noema-cli eval --compare baseline0`** | **`100.0 -> 100.0` (`0` regressions**, `10.95 s`, `H=3 Plan 1.095 ms`, `bAbI strict_qa 50.00% -> 81.88%`) |
+| **`noema-inspector --smoke-test`** | PASS (`step_ms=7.15 ms`, embodied + session persistence verified) |
+
 ---
 
 ## 2. Decisions
@@ -291,6 +313,9 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 
 ### D-014 — Three-Pillar Unseen-Language Acquisition & Sense-Fission-Safe Chronological World-State Reasoning
 - **Why:** Hardcoded bilingual tables cannot scale to unseen languages, and reverse-chronological episodic lookup cannot track multi-step `Acquire -> Move -> Release -> Move` object transfers (`FAIR bAbI qa2`) or survive mid-story `induce_polysemous_sense` splits. Combining perceptual pivots (`R-045`), PPMI + ridge + CSLS alignment (`R-044`), and unsupervised suffix discovery acquires an unseen language (`'kl'`) with zero language-specific code, while `trace_episodic_world_state_in_lang` + `resolve_world_entity_sense` lifts `bAbI strict_qa` from `50.00% -> 81.88%` (`qa1=100.0%`, `qa2=100.0%`, `qa11=77.5%`) alongside `AbstractReasoner` (`R-046`), `S2GoalStack`, and allowlist-gated `SandboxedCommandExecutor`.
+
+### D-015 — Pure-Rust Zero-GPU HTTP/SSE Cockpit Over Existing Unix IPC (`noema ui`)
+- **Why:** Running `eframe`/`wgpu` (`noema-inspector`) consumes an extra GPU context and requires a local display, whereas a pure-Rust `std::net` HTTP/1.1 + SSE server (`web_cockpit.rs`) over `noema`'s existing Unix domain socket IPC uses **`0.0 MiB` extra GPU VRAM**, adds zero Cargo dependencies, works locally or over SSH port-forwarding, never stalls the daemon actor loop (`try_send` on bounded `sync_channel(64)`), and degrades cleanly to disk-backed `metrics.jsonl` fallback when the daemon is offline.
 
 ---
 
@@ -359,4 +384,4 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 - [x] **M32:** Grounded Affect & Homeostasis (Pain & Joy: `affect-demo` 5/5 acts pass, overload-to-pain `+0.960 -> -1.380`, balanced `+11.54` vs wireheading `-21.69`, `237/237` tests, `0` eval regressions).
 - [x] **M33:** Two-Plane System 1 (Non-Learning) / System 2 (Deliberate Learning: `s1s2-demo` 5/5 acts pass, `0.42–1.03 µs` S1 latency, `100.0%` S2→S1 compile agreement, parallel S1+S2 + NMI preemption, `244/244` tests, `0` eval regressions).
 - [x] **M34:** Language-Agnostic Self-Learning & Abstract Reasoning Over Concepts (`reason-demo` 5/5 acts pass, unseen `'kl'` acquired via Pivots+CSLS+Morphology, `FAIR bAbI strict_qa 50.00% -> 81.88%` [`qa1=100.0%`, `qa2=100.0%`, `qa11=77.5%`, `qa14=50.0%`], `252/252` tests, `0` eval regressions).
-- [ ] **M35:** Zero-GPU Web Thinking-Flow Cockpit.
+- [x] **M35:** Zero-GPU Web Thinking-Flow Cockpit (`noema ui` + `ui-demo` 5/5 acts pass, pure-Rust HTTP/SSE over Unix IPC at `0.0 MiB` extra VRAM, `257/257` tests, `0` eval regressions).

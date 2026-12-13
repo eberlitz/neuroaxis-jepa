@@ -105,6 +105,8 @@ fn main() -> ExitCode {
         "daemon" => run_daemon(&args[2..]),
         "daemon-demo" => run_daemon_demo(&args[2..]),
         "mcp" => run_mcp(&args[2..]),
+        "ui" => run_ui(&args[2..]),
+        "ui-demo" => run_ui_demo(),
         "curriculum-demo" => run_curriculum_demo(&args[2..]),
         "soak-test" => run_soak_test(&args[2..]),
         "bench-vram" => run_bench_vram(&args[2..]),
@@ -148,6 +150,8 @@ fn print_usage() {
     println!("  noema chat [--lang en|pt] [--concepts M] [--session DIR] [--starter] [--attach SOCK] [--talker-url URL|--talker-sock PATH] [--talker-model M] [--inner-voice] Interactive REPL / daemon attach");
     println!("  noema daemon [--session DIR] [--socket PATH] [--hz F] [--curriculum] [--talker-url URL|--talker-sock PATH] [--inner-voice] ... Always-on multimodal service");
     println!("  noema mcp [--socket PATH] [--session DIR]      Run zero-GPU JSON-RPC 2.0 MCP proxy over stdio");
+    println!("  noema ui [--bind ADDR] [--socket PATH] [--session DIR] [--duration-secs N] Run M35 zero-GPU web thinking-flow cockpit (0 MiB VRAM)");
+    println!("  noema ui-demo                                  Run M35 5-act zero-GPU web cockpit HTTP/SSE/IPC verification demo");
     println!("  noema daemon-demo [--concepts M]               Verify GPU daemon, IPC attach/detach, cursor resume & domain gate");
     println!("  noema curriculum-demo [--items-per-source N] [--concepts M] Run M19 interleaved EN+PT+Stories+Docs+COCO+ESC50 curriculum");
     println!("  noema grounded-demo                            Run 5-act 256d demo with real WordNet + sleep");
@@ -11258,5 +11262,292 @@ fn run_reason_demo() -> Result<(), String> {
     }
 
     println!("Status: OK (Milestone 34 Language-Agnostic Self-Learning & Abstract Reasoning verified)");
+    Ok(())
+}
+
+fn run_ui(args: &[String]) -> Result<(), String> {
+    use noema_workspace::{WebCockpitConfig, WebCockpitHandle};
+
+    let bind_addr = parse_string_flag(args, "--bind")?
+        .unwrap_or_else(|| "127.0.0.1:7878".to_string());
+    let session_dir = parse_string_flag(args, "--session")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("data/sessions/live"));
+    let socket_path = parse_string_flag(args, "--socket")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| session_dir.join("noema.sock"));
+    let duration_secs = parse_usize_flag(args, "--duration-secs", 0)?;
+
+    let cfg = WebCockpitConfig {
+        bind_addr,
+        socket_path: socket_path.clone(),
+        session_dir: session_dir.clone(),
+        history_capacity: 120,
+    };
+    let cockpit = WebCockpitHandle::start(cfg).map_err(|e| e.to_string())?;
+    println!("=== Noema Zero-GPU Web Thinking-Flow Cockpit (M35, D-015) ===");
+    println!("  URL:            {}", cockpit.url());
+    println!("  Unix IPC sock:  {}", socket_path.display());
+    println!("  Session dir:    {}", session_dir.display());
+    println!("  Extra GPU VRAM: 0.0 MiB (zero Burn/Vulkan device initialized)");
+    println!("  Endpoints:      GET / | GET /events (SSE) | GET /api/status | POST /api/chat | GET /api/inspect?word=...");
+
+    if duration_secs > 0 {
+        std::thread::sleep(Duration::from_secs(duration_secs as u64));
+    } else {
+        println!("  Press Enter (or Ctrl-C) to stop the web cockpit.");
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    }
+
+    cockpit.stop();
+    Ok(())
+}
+
+fn run_ui_demo() -> Result<(), String> {
+    use std::io::{BufReader, Read};
+    use std::net::TcpStream;
+
+    use noema_core::{ArbitratorMode, NmiReason, S1TelemetrySnapshot};
+    use noema_workspace::{
+        AudioSpatialTelemetry, CockpitSnapshot, WebCockpitConfig, WebCockpitHandle,
+    };
+
+    fn http_req(addr: std::net::SocketAddr, raw: &str) -> Result<String, String> {
+        let mut s = TcpStream::connect(addr).map_err(|e| format!("tcp connect: {e}"))?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+        s.write_all(raw.as_bytes())
+            .map_err(|e| format!("tcp write: {e}"))?;
+        let _ = s.flush();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        Ok(out)
+    }
+
+    println!("=== Milestone 35: Zero-GPU Web Thinking-Flow Cockpit Demo (D-015) ===\n");
+
+    let root = std::env::temp_dir().join(format!("noema_ui_demo_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let session_dir = root.join("session");
+    let sock_path = root.join("noema.sock");
+    fs::create_dir_all(&session_dir).map_err(|e| format!("mkdir session: {e}"))?;
+
+    // Act 1: Start lightweight temp daemon (CPU flex) + attach zero-GPU WebCockpitHandle
+    println!("--- Act 1: Start Temp Daemon + Attach Zero-GPU Web Cockpit ---");
+    let dev = Device::flex();
+    let ws_cfg = WorkspaceConfig {
+        dim: 32,
+        ..Default::default()
+    };
+    let model = WorkspaceModel::new(&ws_cfg, &dev);
+    let mem = seed_english_lexicon(ws_cfg.dim);
+    let engine = CognitiveEngine::new(model, mem, ws_cfg, dev).with_sleep_config(SleepConfig {
+        idle_trigger_streak: 60,
+        sleep_interval_ticks: 60,
+        ..Default::default()
+    });
+    let mut dcfg = DaemonConfig::for_paths(session_dir.clone(), sock_path.clone());
+    dcfg.tick_hz = 20.0;
+    dcfg.exit_when_queue_empty = false;
+    let daemon = NoemaDaemon::start(engine, dcfg, Vec::new()).map_err(|e| e.to_string())?;
+
+    let cockpit = WebCockpitHandle::start(WebCockpitConfig {
+        bind_addr: "127.0.0.1:0".to_string(),
+        socket_path: sock_path.clone(),
+        session_dir: session_dir.clone(),
+        history_capacity: 64,
+    })
+    .map_err(|e| e.to_string())?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !cockpit.daemon_connected() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if !cockpit.daemon_connected() {
+        return Err("Act 1 failed: cockpit did not connect to temp daemon".to_string());
+    }
+    let addr = cockpit.local_addr();
+    println!(
+        "  Cockpit live at {} | socket={} | daemon_connected=true | extra_gpu_vram=0.0 MiB\n",
+        cockpit.url(),
+        sock_path.display()
+    );
+
+    // Act 2: GET / HTML dashboard & GET /api/status JSON
+    println!("--- Act 2: Verify HTML Dashboard & /api/status JSON ---");
+    let html_resp = http_req(addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+    let (html_hdr, html_body) = html_resp
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "malformed HTML response".to_string())?;
+    let html_ok = html_hdr.starts_with("HTTP/1.1 200 OK")
+        && html_body.contains("NOEMA THINKING-FLOW COCKPIT")
+        && html_body.contains("System 1 (Autonomic)")
+        && html_body.contains("Affect &amp; Homeostasis")
+        && html_body.contains("Stereo L/R Spatial Audio")
+        && html_body.contains("EventSource('/events')");
+
+    let st_resp = http_req(addr, "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+    let (_, st_body) = st_resp
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "malformed status response".to_string())?;
+    let snap: CockpitSnapshot =
+        serde_json::from_str(st_body).map_err(|e| format!("parse status: {e}"))?;
+    println!(
+        "  GET / -> 200 OK ({} bytes, all 6 panels present={}) | /api/status connected={} extra_vram={:.1} MiB\n",
+        html_body.len(),
+        html_ok,
+        snap.daemon_connected,
+        snap.extra_gpu_vram_mib
+    );
+    if !html_ok || !snap.daemon_connected || snap.extra_gpu_vram_mib != 0.0 {
+        return Err("Act 2 HTML/status verification failed".to_string());
+    }
+
+    // Act 3: Live SSE /events + POST /api/chat over Unix IPC
+    println!("--- Act 3: Live SSE /events Stream + POST /api/chat ---");
+    let mut sse_stream = TcpStream::connect(addr).map_err(|e| format!("sse connect: {e}"))?;
+    let _ = sse_stream.set_read_timeout(Some(Duration::from_secs(5)));
+    sse_stream
+        .write_all(b"GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .map_err(|e| format!("sse req: {e}"))?;
+    let _ = sse_stream.flush();
+    let mut sse_reader = BufReader::new(sse_stream);
+    let mut sse_line = String::new();
+    loop {
+        sse_line.clear();
+        let n = sse_reader
+            .read_line(&mut sse_line)
+            .map_err(|e| format!("sse hdr read: {e}"))?;
+        if n == 0 {
+            return Err("SSE stream closed prematurely".to_string());
+        }
+        if sse_line == ": connected\n" {
+            break;
+        }
+    }
+
+    let chat_body_in = r#"{"text":"the traveler walked toward forest","lang":"en"}"#;
+    let chat_raw = format!(
+        "POST /api/chat HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+        chat_body_in.len(),
+        chat_body_in
+    );
+    let chat_resp = http_req(addr, &chat_raw)?;
+    let (chat_hdr, chat_body) = chat_resp
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "malformed chat response".to_string())?;
+    let chat_json: serde_json::Value =
+        serde_json::from_str(chat_body).map_err(|e| format!("parse chat json: {e}"))?;
+
+    let mut sse_epoch: Option<u64> = None;
+    for _ in 0..40 {
+        sse_line.clear();
+        if sse_reader.read_line(&mut sse_line).unwrap_or(0) == 0 {
+            break;
+        }
+        if let Some(payload) = sse_line.strip_prefix("data: ") {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload.trim()) {
+                if let Some(ep) = v.get("epoch").and_then(|e| e.as_u64()) {
+                    sse_epoch = Some(ep);
+                    break;
+                }
+            }
+        }
+    }
+    println!(
+        "  POST /api/chat -> {} | ok={} | epoch={} | answer='{}' | SSE thought received epoch={:?}\n",
+        chat_hdr.lines().next().unwrap_or(""),
+        chat_json["ok"],
+        chat_json["epoch"],
+        chat_json["answer"].as_str().unwrap_or(""),
+        sse_epoch
+    );
+    if chat_json["ok"] != serde_json::Value::Bool(true) || sse_epoch.is_none() {
+        return Err("Act 3 chat/SSE verification failed".to_string());
+    }
+    drop(sse_reader);
+
+    // Act 4: Push S1 Telemetry + Stereo Spatial Audio & GET /api/inspect?word=forest
+    println!("--- Act 4: S1 NMI + Stereo Spatial Audio + Concept Inspection ---");
+    cockpit.push_s1_snapshot(S1TelemetrySnapshot {
+        active_skill: Some("drive_corridor".to_string()),
+        mode: ArbitratorMode::HandoverPending,
+        s1_ticks: 180,
+        s1_mean_latency_us: 0.9,
+        s1_max_latency_us: 2,
+        safety_interventions: 1,
+        nmi_count: 1,
+        last_nmi: Some(NmiReason::PainSpike),
+        compiled_skills: 1,
+    });
+    cockpit.push_audio_spatial(AudioSpatialTelemetry {
+        is_stereo: true,
+        azimuth_deg: 38.0,
+        ild_db: 4.2,
+        focus_active: true,
+        detail_entries: 6,
+    });
+    let st2_resp = http_req(addr, "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+    let (_, st2_body) = st2_resp
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "malformed status2 response".to_string())?;
+    let snap2: CockpitSnapshot =
+        serde_json::from_str(st2_body).map_err(|e| format!("parse status2: {e}"))?;
+    let latest2 = snap2
+        .latest_event
+        .ok_or_else(|| "Act 4 missing latest_event".to_string())?;
+
+    let insp_resp =
+        http_req(addr, "GET /api/inspect?word=forest HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+    let (insp_hdr, insp_body) = insp_resp
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "malformed inspect response".to_string())?;
+    println!(
+        "  S1 mode={:?} last_nmi={:?} | Stereo az={:+.1} deg ILD={:+.1} dB focus={} | /api/inspect?word=forest -> {} (matched={})\n",
+        latest2.s1_snapshot.mode,
+        latest2.s1_snapshot.last_nmi,
+        latest2.audio_spatial.azimuth_deg,
+        latest2.audio_spatial.ild_db,
+        latest2.audio_spatial.focus_active,
+        insp_hdr.lines().next().unwrap_or(""),
+        insp_body.contains("forest")
+    );
+    if latest2.s1_snapshot.last_nmi != Some(NmiReason::PainSpike)
+        || !latest2.audio_spatial.is_stereo
+        || !insp_body.contains("forest")
+    {
+        return Err("Act 4 S1/stereo/inspect verification failed".to_string());
+    }
+
+    // Act 5: Graceful offline fallback when daemon stops
+    println!("--- Act 5: Graceful Offline Fallback After Daemon Shutdown ---");
+    if let Ok(c) = IpcClient::connect(&sock_path) {
+        let _ = c.shutdown_daemon();
+    }
+    let _ = daemon.wait_until_stopped();
+    let off_deadline = Instant::now() + Duration::from_secs(3);
+    while cockpit.daemon_connected() && Instant::now() < off_deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let off_resp = http_req(addr, "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+    let (off_hdr, off_body) = off_resp
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "malformed offline status response".to_string())?;
+    let off_snap: CockpitSnapshot =
+        serde_json::from_str(off_body).map_err(|e| format!("parse offline status: {e}"))?;
+    println!(
+        "  After daemon shutdown -> {} | daemon_connected={} | extra_gpu_vram={:.1} MiB\n",
+        off_hdr.lines().next().unwrap_or(""),
+        off_snap.daemon_connected,
+        off_snap.extra_gpu_vram_mib
+    );
+    if !off_hdr.starts_with("HTTP/1.1 200 OK") || off_snap.daemon_connected {
+        return Err("Act 5 offline fallback check failed".to_string());
+    }
+
+    cockpit.stop();
+    let _ = fs::remove_dir_all(&root);
+    println!("Status: OK (Milestone 35 Zero-GPU Web Thinking-Flow Cockpit verified)");
     Ok(())
 }
