@@ -268,6 +268,8 @@ struct InspectorApp {
     body_last_collided: bool,
     body_goal_name: String,
     body_tick_count: u64,
+    body_hierarchical_h3: bool,
+    body_last_plan: Option<noema_workspace::HorizonPlan>,
     latest_eeg: Option<EegPacket>,
     speech_log: VecDeque<SpeechOutput>,
     motor_log: VecDeque<MotorCommand>,
@@ -396,6 +398,8 @@ impl InspectorApp {
             body_last_collided: false,
             body_goal_name: "Explore (curious)".to_string(),
             body_tick_count: 0,
+            body_hierarchical_h3: false,
+            body_last_plan: None,
             dirty: false,
             metrics_history: Vec::new(),
             latest_daemon_status: None,
@@ -522,6 +526,8 @@ impl InspectorApp {
             body_last_collided: false,
             body_goal_name: "Explore (curious)".to_string(),
             body_tick_count: 0,
+            body_hierarchical_h3: false,
+            body_last_plan: None,
             dirty: false,
             metrics_history: Vec::new(),
             latest_daemon_status: Some(status),
@@ -1247,16 +1253,35 @@ impl InspectorApp {
             .query_host_adapter_cache(ModalityId::vision())
             .ok()
             .flatten();
-        let decision = self
-            .motor_controller
-            .decide(
-                &thought,
-                &obs.rgb_frame,
-                &obs.sensor_channels,
-                self.body_last_valence,
-                adapter.as_ref(),
-            )
-            .map_err(|e| format!("failed computing embodied G(pi) decision: {e}"))?;
+        let decision = if self.body_hierarchical_h3 {
+            let cfg = noema_workspace::PlannerConfig::default();
+            let (dec, plan) = self
+                .motor_controller
+                .decide_hierarchical(
+                    &thought,
+                    &obs.rgb_frame,
+                    &obs.sensor_channels,
+                    self.body_last_valence,
+                    adapter.as_ref(),
+                    None,
+                    None,
+                    &cfg,
+                )
+                .map_err(|e| format!("failed computing hierarchical H=3 decision: {e}"))?;
+            self.body_last_plan = Some(plan);
+            dec
+        } else {
+            self.body_last_plan = None;
+            self.motor_controller
+                .decide(
+                    &thought,
+                    &obs.rgb_frame,
+                    &obs.sensor_channels,
+                    self.body_last_valence,
+                    adapter.as_ref(),
+                )
+                .map_err(|e| format!("failed computing embodied G(pi) decision: {e}"))?
+        };
         let outcome = self.sim_world.apply_motor_command(&decision.command);
         self.body_last_rgb = Some(obs.rgb_frame);
         self.body_last_surprise = thought.telemetry.prediction_surprise;
@@ -1372,6 +1397,17 @@ impl InspectorApp {
             if ui.button("Reset World").clicked() {
                 self.reset_body_world();
             }
+            if ui.button("Detour Arena (M25a)").clicked() {
+                self.body_running = false;
+                self.sim_world = SimWorld2D::detour_arena();
+                self.motor_controller.reset_episode_state();
+                self.body_last_rgb = None;
+                self.body_last_decision = None;
+                self.body_last_plan = None;
+                self.body_hierarchical_h3 = true;
+                self.status_banner = "Loaded M25a Detour Arena with Hierarchical H=3 Planner.".to_string();
+            }
+            ui.checkbox(&mut self.body_hierarchical_h3, "Hierarchical H=3");
             ui.separator();
             ui.label("Goal:");
             if ui
@@ -1401,6 +1437,24 @@ impl InspectorApp {
                 self.body_last_valence,
                 self.body_goal_name
             ));
+            if let Some(ref plan) = self.body_last_plan {
+                let seq: Vec<&str> = plan.action_sequence.iter().map(|p| p.label()).collect();
+                ui.colored_label(
+                    egui::Color32::from_rgb(138, 214, 255),
+                    format!(
+                        "H={} Plan: [{}] | d={:.2} | {:.2}ms | stall_escapes={}{}",
+                        plan.horizon,
+                        seq.join(" -> "),
+                        plan.directed_cost_to_go,
+                        plan.plan_ms,
+                        self.motor_controller.stall_breaker().total_escapes(),
+                        plan.stall_reason
+                            .as_deref()
+                            .map(|r| format!(" ({r})"))
+                            .unwrap_or_default()
+                    ),
+                );
+            }
         });
         ui.separator();
 

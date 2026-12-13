@@ -21,6 +21,7 @@ pub mod output_pipeline;
 pub mod output_router;
 pub mod perceptual;
 pub mod perceptual_adapter;
+pub mod planner;
 pub mod plasticity;
 pub mod policy;
 pub mod qa;
@@ -72,8 +73,8 @@ pub use input_pipeline::{
     project_numeric_bands,
 };
 pub use model::{
-    WorkspaceConfig, WorkspaceError, WorkspaceModel, WorkspaceStepOutput, quasimetric_from_coords,
-    train_jepa_steps,
+    HostProgressHeadCache, WorkspaceConfig, WorkspaceError, WorkspaceModel, WorkspaceStepOutput,
+    quasimetric_from_coords, train_jepa_steps,
 };
 pub use neural_encoders::{
     AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES, AudioClassSample, AudioEvalReport, CoAlignConfig,
@@ -109,6 +110,10 @@ pub use perceptual::{
     read_wav_mono, write_wav_pcm16,
 };
 pub use perceptual_adapter::{HostAdapterCache, ModalAdapterModule, PerceptualAdapterBank};
+pub use planner::{
+    HorizonPlan, PlannerConfig, StallBreaker, StallStatus, SubGoalCandidate, SubGoalSource,
+    plan_motor_horizon, propose_graph_subgoals,
+};
 pub use plasticity::{NeuralPlasticityStats, SleepPlasticityConfig, SleepPlasticityEngine};
 pub use policy::{
     ActiveInferencePolicy, NUM_POLICY_ACTIONS, POLICY_CUE_DIM, PolicyConfig, PolicyCueFeatures,

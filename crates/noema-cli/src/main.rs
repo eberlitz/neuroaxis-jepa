@@ -78,6 +78,7 @@ fn main() -> ExitCode {
         "router-demo" => run_router_demo(&args[2..]),
         "decoders-demo" => run_decoders_demo(&args[2..]),
         "inner-voice-demo" => run_inner_voice_demo(&args[2..]),
+        "plan-demo" => run_plan_demo(&args[2..]),
         "chat" => run_chat(&args[2..]),
         "grounded-demo" => run_grounded_demo(&args[2..]),
         "neurogenesis-demo" => run_neurogenesis_demo(),
@@ -131,6 +132,7 @@ fn print_usage() {
     println!("  noema router-demo [--concepts M]                   Run M22 sparse OutputRouter, DecoderRegistry, selective IPC & counterfactual swap demo");
     println!("  noema decoders-demo [--concepts M]                 Run M23 ElectricalSignalDecoder (UDP + safe-idle) & external LlmTalkerBridge failover demo");
     println!("  noema inner-voice-demo [--concepts M]              Run M24 source-tagged guarded ModalityId(\"inner_voice\") recall priming & containment demo");
+    println!("  noema plan-demo [--steps N] [--concepts M] [--talker-url URL|--talker-sock PATH] Run M25a hierarchical H>1 quasimetric planner & stall-breaker demo");
     println!("  noema chat [--lang en|pt] [--concepts M] [--session DIR] [--starter] [--attach SOCK] [--talker-url URL|--talker-sock PATH] [--talker-model M] [--inner-voice] Interactive REPL / daemon attach");
     println!("  noema daemon [--session DIR] [--socket PATH] [--hz F] [--curriculum] [--talker-url URL|--talker-sock PATH] [--inner-voice] ... Always-on multimodal service");
     println!("  noema mcp [--socket PATH] [--session DIR]      Run zero-GPU JSON-RPC 2.0 MCP proxy over stdio");
@@ -9661,6 +9663,232 @@ fn run_inner_voice_demo(args: &[String]) -> Result<(), String> {
     let _ = fs::remove_dir_all(&tmp_dir);
     if !cd_blocked || !echo_blocked || idle_chatter != 0 || !saw_sleep || rollbacks != 0 {
         return Err("Act 3 guardrail/sleep invariant failed".to_string());
+    }
+    Ok(())
+}
+
+fn run_plan_demo(args: &[String]) -> Result<(), String> {
+    use burn::prelude::*;
+    use noema_core::{
+        ConceptId, RuntimeMemoryStats, ThoughtState, deterministic_unit_vec, stable_hash,
+    };
+    use noema_workspace::{
+        ActiveInferenceMotorController, LlmTalkerBridge, LlmTalkerConfig, LlmTalkerEndpoint,
+        PlannerConfig, SimWorld2D, extract_vision_descriptor_96, project_perceptual_base,
+        propose_graph_subgoals,
+    };
+
+    let max_steps = parse_usize_flag(args, "--steps", 40)?;
+    let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
+    let talker_endpoint = parse_talker_endpoint_flags(args)?;
+    let data_root = default_data_root();
+    let ckpt_dir = data_root.join("checkpoints");
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let infer_device = gpu_device.clone().without_autodiff();
+    let (mem, _cache_hit) = load_or_hydrate_cached_memory(
+        &data_root.join("cache"),
+        &ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM)),
+        max_concepts,
+        &gpu_device,
+    )
+    .map_err(|e| format!("failed hydrating memory: {e}"))?;
+    let dim = mem.dim();
+
+    let cfg = WorkspaceConfig {
+        dim,
+        ..WorkspaceConfig::default()
+    };
+    let mut model = WorkspaceModel::new(&cfg, &infer_device);
+    let jepa_ckpt = ckpt_dir.join(ckpt_name("workspace_jepa", dim));
+    if jepa_ckpt.is_file() {
+        model = model
+            .load_checkpoint(&jepa_ckpt)
+            .map_err(|e| format!("load jepa: {e}"))?;
+    }
+    let progress_cache = model
+        .host_progress_cache()
+        .map_err(|e| format!("host progress cache: {e}"))?;
+
+    // Act 1: Verify < 1e-4 HostProgressHeadCache parity vs Burn GPU + graph sub-goal ranking.
+    let u = deterministic_unit_vec(stable_hash(b"plan_demo_start"), dim);
+    let v = deterministic_unit_vec(stable_hash(b"plan_demo_goal"), dim);
+    let u_t = Tensor::<2>::from_data(TensorData::new(u.clone(), [1, dim]), &infer_device);
+    let v_t = Tensor::<2>::from_data(TensorData::new(v.clone(), [1, dim]), &infer_device);
+    let burn_uv = model
+        .quasimetric_distance(u_t.clone(), v_t.clone())
+        .into_data()
+        .try_to_vec::<f32>()
+        .map_err(|e| format!("burn uv readback: {e:?}"))?[0];
+    let burn_vu = model
+        .quasimetric_distance(v_t, u_t)
+        .into_data()
+        .try_to_vec::<f32>()
+        .map_err(|e| format!("burn vu readback: {e:?}"))?[0];
+    let host_uv = progress_cache.quasimetric_distance(&u, &v);
+    let host_vu = progress_cache.quasimetric_distance(&v, &u);
+    let max_parity_diff = (burn_uv - host_uv).abs().max((burn_vu - host_vu).abs());
+
+    let mut engine = CognitiveEngine::new(model, mem, cfg, infer_device.clone());
+    let policy_ckpt = ckpt_dir.join(ckpt_name("policy", dim));
+    if policy_ckpt.is_file() {
+        let pol = ActiveInferencePolicy::new(&PolicyConfig::for_dim(dim), &infer_device)
+            .load_checkpoint(&policy_ckpt)
+            .map_err(|e| format!("load policy: {e}"))?;
+        engine = engine.with_policy(pol);
+    }
+
+    let en = LanguageTag::en();
+    let forest_id = engine
+        .memory()
+        .lookup_lexeme(&en, "forest")
+        .and_then(|v| v.first().map(|(c, _)| *c));
+    let river_id = engine
+        .memory()
+        .lookup_lexeme(&en, "river")
+        .and_then(|v| v.first().map(|(c, _)| *c));
+    let subgoals = if let (Some(f_cid), Some(r_cid)) = (forest_id, river_id) {
+        let f_emb = engine
+            .memory()
+            .concept_embedding(f_cid)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| u.clone());
+        let r_emb = engine
+            .memory()
+            .concept_embedding(r_cid)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| v.clone());
+        propose_graph_subgoals(
+            engine.memory(),
+            &[f_cid],
+            &f_emb,
+            Some(r_cid),
+            &r_emb,
+            Some(&progress_cache),
+            3,
+        )
+    } else {
+        Vec::new()
+    };
+    let sg_labels: Vec<String> = subgoals
+        .iter()
+        .map(|s| format!("{} (d={:.3})", s.label, s.directed_cost))
+        .collect();
+    println!("=== Milestone 25a: Pure Cognitive Hierarchical H=3 Goal Planner & Stall Breaker ===");
+    println!(
+        "Act 1 [Quasimetric & Graph Sub-Goals]: d(u->v)={host_uv:.4} vs d(v->u)={host_vu:.4} | parity_diff={max_parity_diff:.6} | subgoals={sg_labels:?}"
+    );
+    if max_parity_diff >= 1e-4 {
+        return Err(format!(
+            "HostProgressHeadCache parity exceeded 1e-4: {max_parity_diff}"
+        ));
+    }
+
+    // Act 2: Hierarchical H=3 detour navigation in SimWorld2D::detour_arena() (strictly egocentric).
+    let mut world = SimWorld2D::detour_arena();
+    let mut ctrl = ActiveInferenceMotorController::new(dim);
+    let planner_cfg = PlannerConfig::default();
+
+    let mut peek = world.clone();
+    peek.reset_pose(8.0, 6.0, 0.0);
+    let goal_rgb = peek
+        .render_egocentric_rgb()
+        .map_err(|e| format!("goal rgb: {e}"))?;
+    let goal_desc = extract_vision_descriptor_96(&goal_rgb);
+    let goal_emb = project_perceptual_base(&ModalityId::vision(), &goal_desc, dim)
+        .map_err(|e| format!("goal emb: {e}"))?;
+    ctrl.set_goal(ConceptId(1), "amber_beacon".to_string(), goal_emb);
+
+    let goal_obj = world
+        .objects()
+        .iter()
+        .find(|o| o.id == 1)
+        .cloned()
+        .ok_or_else(|| "missing amber_beacon in detour_arena".to_string())?;
+    let start_dist =
+        ((world.agent().x - goal_obj.x).powi(2) + (world.agent().y - goal_obj.y).powi(2)).sqrt();
+    let mut min_dist = start_dist;
+    let mut final_dist = start_dist;
+    let mut hazard_hits = 0usize;
+    let mut prev_val = 0.0f32;
+    let mut total_plan_ms = 0.0f32;
+    let mut steps_taken = 0usize;
+    let mut last_thought: Option<ThoughtState> = None;
+
+    for step in 0..max_steps {
+        let obs = world
+            .build_sensory_input(dim)
+            .map_err(|e| format!("obs: {e}"))?;
+        let tel = engine
+            .step(obs.sensory_input)
+            .map_err(|e| format!("engine step: {e}"))?;
+        let thought = ThoughtState {
+            epoch: tel.epoch,
+            elapsed_ms: (step as u64 + 1) * 480,
+            step_latency_ms: 4.0,
+            preferred_lang: engine.preferred_lang().clone(),
+            is_idle: false,
+            idle_streak: 0,
+            sleep_cycles: engine.sleep_cycles(),
+            telemetry: tel,
+            context_state: engine.context_state().to_vec(),
+            memory_stats: RuntimeMemoryStats::default(),
+        };
+        let (dec, plan) = ctrl
+            .decide_hierarchical(
+                &thought,
+                &obs.rgb_frame,
+                &obs.sensor_channels,
+                prev_val,
+                None,
+                Some(&progress_cache),
+                Some(engine.memory()),
+                &planner_cfg,
+            )
+            .map_err(|e| format!("decide_hierarchical: {e}"))?;
+        engine.record_motor_command(&dec.command);
+        total_plan_ms += plan.plan_ms;
+        steps_taken += 1;
+
+        let outcome = world.apply_motor_command(&dec.command);
+        prev_val = outcome.valence;
+        if outcome.valence < -0.5 {
+            hazard_hits += 1;
+        }
+        final_dist =
+            ((outcome.x - goal_obj.x).powi(2) + (outcome.y - goal_obj.y).powi(2)).sqrt();
+        if final_dist < min_dist {
+            min_dist = final_dist;
+        }
+        last_thought = Some(thought);
+        if final_dist < 1.65 {
+            break;
+        }
+    }
+    let mean_plan_ms = total_plan_ms / (steps_taken.max(1) as f32);
+    println!(
+        "Act 2 [Detour Arena H=3]: steps={steps_taken} | start_dist={start_dist:.2}m -> min_dist={min_dist:.2}m (final={final_dist:.2}m) | hazard_hits={hazard_hits} | stall_escapes={} | mean_plan_ms={mean_plan_ms:.3}ms",
+        ctrl.stall_breaker().total_escapes()
+    );
+    if mean_plan_ms >= 12.0 || min_dist >= start_dist - 1.0 {
+        return Err(format!(
+            "Act 2 hierarchical planning invariant failed: mean_plan_ms={mean_plan_ms:.3}, start={start_dist:.2}, min={min_dist:.2}"
+        ));
+    }
+
+    // Act 3: Summarize via LlmTalkerBridge (attached local LLM or clean Broca v2 fallback).
+    let mut talker = LlmTalkerBridge::new(LlmTalkerConfig {
+        endpoint: talker_endpoint.unwrap_or(LlmTalkerEndpoint::Disconnected),
+        ..LlmTalkerConfig::default()
+    });
+    if let Some(ref thought) = last_thought {
+        if let Some(out) = talker.verbalize_thought_with_latent(thought, engine.workspace_summary())
+        {
+            println!(
+                "Act 3 [Talker Summary]: source={:?} ({:.1}ms) | '{}'",
+                out.source, out.latency_ms, out.text
+            );
+        }
     }
     Ok(())
 }

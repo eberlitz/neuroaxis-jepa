@@ -368,17 +368,28 @@ This roadmap organizes the development of `noema` into **four phases** of verifi
 
 ---
 
-## Milestone 25 — Hierarchical Multi-Step Goal Planning & External Coding Agent Bridge ("Big Brain + Hands") *(Final Milestone · Online Adaptation · Planned)*
-- **Problem / Why:** Current Active Inference control (`SimWorld2D` / `policy.rs`) is myopic 1-step $G(\pi)$ optimization over symmetric cosine similarity, and purely statistical world models accumulate drift over long discrete/symbolic engineering tasks. Putting "Big Brain + Hands" last lets it stand directly on M20's interactive slots, asymmetric quasimetric cost-to-go head, `dt_proj`, `128×128` screenshot vision, and live `action_cond`, plus M21's wall-clock stall awareness and M22's `AgentBridge` router channel.
+## Milestone 24.5 — Live Local LLM Talker & Async Guarded Inner Voice Wiring *(Live Integration · Completed `82925c8`)*
+- **Delivered:**
+  1. **Talker URL Parser & Chunked HTTP/1.1 (`decoders.rs`):** Added `LlmTalkerEndpoint::parse_spec` (`http://host:port/v1/chat/completions`, `unix://...`), pure-Rust chunked HTTP/1.1 decoding (`decode_http_response_body`), and TCP request coalescing (`parse_talker_spec_and_http_openai_roundtrip_with_chunked_and_failover`).
+  2. **Non-Blocking Async Inner-Voice Worker (`daemon.rs`, `noema-inspector`):** Added `DaemonConfig::{talker_endpoint, enable_inner_voice, inner_voice_config}` and `spawn_async_inner_voice_worker` (bounded `try_send` subscriber + dedicated `noema-inner-voice` thread so external LLM latency never blocks the neural loop).
+  3. **Live CLI & GUI Controls (`noema-cli`, `noema-inspector`):** Wired `--talker-url`, `--talker-sock`, `--talker-model`, `--inner-voice`, and `/talker` across `noema chat` (standalone + `--attach`), `noema daemon`, and `noema-inspector`.
+
+---
+
+## Milestone 25a — Pure Cognitive Hierarchical Multi-Step Goal Planning ($H > 1$), Host Quasimetric Cache & Stall Breaker *(Additive on Core v2 · Completed)*
+- **Problem / Why:** Active Inference motor control (`SimWorld2D` / `policy.rs`) previously used myopic 1-step $G(\pi)$ optimization over symmetric cosine similarity without exploiting Core v2's trained asymmetric quasimetric `progress_head[32]`, symbolic `AssociativeMemory` graph waypoints, or an automated stall breaker for blocked/oscillating retry loops.
 - **Paper References:**
   - **Intrinsic-Energy JEPA** ([arXiv:2602.12245](https://arxiv.org/abs/2602.12245)) — asymmetric quasimetric cost-to-go for directed multi-step control.
-  - **Value-Guided Action Planning with JEPA** ([arXiv:2601.00844](https://arxiv.org/abs/2601.00844)) — amortized value critic + candidate proposer over frozen JEPA rollouts.
+  - **Value-Guided Action Planning with JEPA** ([arXiv:2601.00844](https://arxiv.org/abs/2601.00844)) — multi-step rollouts scored over frozen world-model predictions.
   - **SD-JEPA** ([arXiv:2605.31111](https://arxiv.org/abs/2605.31111)) — directed task-progress coordinates for sub-goal ranking.
-  - **Identifiability Without Gaussianity** ([arXiv:2606.12471](https://arxiv.org/abs/2606.12471)) — grounding long-horizon discrete/symbolic transitions in `AssociativeMemory`'s symbolic `ConceptRelation` graph to prevent statistical rollout drift.
-  - **Sparse-TD-JEPA** ([arXiv:2610.14400](https://arxiv.org/abs/2610.14400)) & **LpWM** ([arXiv:2608.22764](https://arxiv.org/abs/2608.22764)) — optional sparse goal/task control head for sharper goal-vs-background contrast.
-- **Tasks:**
-  1. Extend Active Inference control and workspace slot persistence from 1-step $G(\pi)$ decisions to hierarchical multi-step goal & sub-goal planning ($H > 1$): retrieve realizable candidate sub-goals from the [`AssociativeMemory`](crates/noema-memory/src/lib.rs) / `EpisodicTrace` graph, score directed reachability using M20's **asymmetric quasimetric / progression head** and an **amortized value/skill proposer** over frozen JEPA rollouts (`< 12 ms/epoch`, with optional L1-sparse task head), and guard against failing retry loops with a **residual prediction-error + elapsed-time stall breaker**.
-  2. Build a decoupled bridge (`AgentBridgeOutputPipeline` routed via M22's `OutputRouter` `AgentBridge` channel + `AgentBridgeInputPipeline` over `noema daemon`'s local IPC / JSON-RPC): `noema` formulates conceptual briefs/questions/constraints, dispatches coding/execution steps to an external LLM coding agent ("hands"), ingests diffs, compiler/test logs, and `128×128` UI screenshots back through standard text & vision pipelines, and learns root-cause lessons permanently during sleep.
-  3. *(Optional training accelerator)* Allow an optional pluggable AST `InputPipeline` emitting `PartOf` / `DependsOn` `SensoryFrame`s to accelerate codebase structure learning when desired, without ever making `noema` depend on AST parsing to understand technical text or diffs.
-- **Success criteria:** On a sandboxed multi-step engineering task, `noema` proposes graph-grounded sub-goals ranked by directed quasimetric progress to an external coding agent, detects a simulated or real test failure in the returned text log or screenshot, escapes failing retry loops via the residual-error + time stall breaker, diagnoses the conceptual blocker, requests a targeted follow-up fix until tests pass, and persists the root-cause lesson across a sleep cycle while coexisting within Strix Halo's `32 GiB` VRAM and keeping `noema`'s core 100% free of embedded LLMs.
-- **Retraining Policy:** **Continuous online adaptation on Core v2 `512d`** — adds hierarchical planning + bridge pipelines on top of Milestones 20–24 with zero core scratch retraining.
+  - **Identifiability Without Gaussianity** ([arXiv:2606.12471](https://arxiv.org/abs/2606.12471)) — grounding long-horizon sub-goals in `AssociativeMemory`'s symbolic graph.
+- **Delivered:**
+  1. **Zero-Stall `HostProgressHeadCache` (`model.rs`, `engine.rs`):** Extracts Core v2's `progress_head[32]` weights once onto CPU for microsecond directed quasimetric cost-to-go evaluation (`parity_diff = 0.000002` vs Vulkan Burn GPU; `d(u->v) = 0.0061` vs `d(v->u) = 0.7452`).
+  2. **Hierarchical $H > 1$ Beam Planner & `StallBreaker` (`planner.rs`, `embodied.rs`):** Added `propose_graph_subgoals` (ranking non-quarantined Hebbian, typed-relation, and episodic waypoints by directed quasimetric cost), `StallBreaker` (residual prediction-error + elapsed-time + bumper escape), `plan_motor_horizon` ($H=3$ egocentric beam search with corridor clearance and detour arc reversal), `SimWorld2D::detour_arena()`, and `ActiveInferenceMotorController::decide_hierarchical`.
+  3. **`noema plan-demo` & Inspector Controls (`noema-cli`, `noema-inspector`):** Verified `plan-demo` (`mean_plan_ms = 1.137 ms << 12 ms`, `hazard_hits = 0`, `stall_escapes = 10`, clean Broca v2 Talker summary), `body-demo` (`5.46m -> 1.13m`, `avoided_hazard=true`), `noema-inspector --smoke-test`, and `202/202` workspace tests (`0` Clippy warnings). Added `"Hierarchical H=3"` toggle & `"Detour Arena (M25a)"` button in Inspector.
+- **Retraining Policy:** **Zero core scratch retraining** — 100% additive on Core v2 `512d`.
+
+---
+
+## Milestone 25b — External Coding Agent Bridge ("Big Brain + Hands") *(Deferred)*
+- **Status:** Postponed by user decision (`2026-12-13`). `noema` already has the `DecoderChannelKind::AgentBridge` router slot (`M22`), Unix IPC (`M16`), `128×128` vision (`M20`), and hierarchical $H > 1$ quasimetric sub-goal planning + stall breaker (`M25a`), so an external coding-agent bridge (`AgentBridgeOutputPipeline` / `AgentBridgeInputPipeline` + optional AST accelerator) can be attached additively whenever desired without modifying the core.

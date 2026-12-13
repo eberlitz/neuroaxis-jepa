@@ -17,12 +17,16 @@ use noema_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::input_pipeline::InputPipeline;
-use crate::model::WorkspaceError;
+use crate::model::{HostProgressHeadCache, WorkspaceError};
 use crate::perceptual::{
     AudioRawInput, AudioSpectrogramPipeline, RgbImageFrame, SensorRawInput, SensorTelemetryPipeline,
     VisionFileOrFramePipeline, extract_vision_descriptor_96, project_perceptual_base,
 };
 use crate::perceptual_adapter::HostAdapterCache;
+use crate::planner::{
+    HorizonPlan, PlannerConfig, StallBreaker, plan_motor_horizon, propose_graph_subgoals,
+};
+use noema_memory::AssociativeMemory;
 
 /// Surface visual texture pattern distinguishing simulated 2.5D cylindrical objects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +212,60 @@ impl SimWorld2D {
                 pattern: ObjectPattern::DiagonalHazard,
                 acoustic_hz: 145.0,
                 contact_valence: -1.0,
+            },
+        ];
+        world
+    }
+
+    /// Challenging 12x12 detour arena (`M25a`): central crimson hazard + southern blocker lie
+    /// directly between the agent `(2.4, 6.0)` and the amber beacon `(9.6, 6.0)`, leaving a clear
+    /// northern detour corridor past a cyan waypoint pillar `(6.0, 9.2)`.
+    pub fn detour_arena() -> Self {
+        let mut world = Self::new(WorldConfig::default(), 2.4, 6.0, 0.0);
+        world.objects = vec![
+            WorldObject {
+                id: 1,
+                ui_label: "amber_beacon".to_string(),
+                x: 9.6,
+                y: 6.0,
+                radius: 0.65,
+                rgb: [255, 185, 20],
+                pattern: ObjectPattern::VerticalStripes,
+                acoustic_hz: 440.0,
+                contact_valence: 1.0,
+            },
+            WorldObject {
+                id: 2,
+                ui_label: "cyan_waypoint".to_string(),
+                x: 6.0,
+                y: 9.2,
+                radius: 0.58,
+                rgb: [20, 215, 245],
+                pattern: ObjectPattern::HorizontalRings,
+                acoustic_hz: 880.0,
+                contact_valence: 0.25,
+            },
+            WorldObject {
+                id: 3,
+                ui_label: "crimson_barrier".to_string(),
+                x: 5.8,
+                y: 6.0,
+                radius: 0.85,
+                rgb: [245, 28, 52],
+                pattern: ObjectPattern::DiagonalHazard,
+                acoustic_hz: 145.0,
+                contact_valence: -1.0,
+            },
+            WorldObject {
+                id: 4,
+                ui_label: "south_blocker".to_string(),
+                x: 5.8,
+                y: 4.1,
+                radius: 0.70,
+                rgb: [215, 45, 70],
+                pattern: ObjectPattern::DiagonalHazard,
+                acoustic_hz: 165.0,
+                contact_valence: -0.8,
             },
         ];
         world
@@ -1160,6 +1218,16 @@ impl SensorimotorForwardModel {
             .fold(0.0f32, f32::max)
     }
 
+    /// Public read-only novelty similarity lookup for hierarchical rollout planners (`M25a`).
+    pub fn max_visited_similarity_public(&self, z: &[f32]) -> f32 {
+        self.max_visited_similarity(z)
+    }
+
+    /// Learned visual hazard prototypes for multi-step rollout risk scoring (`M25a`).
+    pub fn hazard_prototypes(&self) -> &[Vec<f32>] {
+        &self.hazard_prototypes
+    }
+
     fn push_hazard_prototype(&mut self, z: &[f32]) {
         let unit = l2_normalize(z);
         if l2_norm(&unit) <= 1e-6 {
@@ -1193,6 +1261,7 @@ pub struct ActiveInferenceMotorController {
     recent_actions: VecDeque<MotorPrimitive>,
     action_counts: [u64; 5],
     precision_gamma: f32,
+    stall_breaker: StallBreaker,
 }
 
 impl ActiveInferenceMotorController {
@@ -1208,6 +1277,7 @@ impl ActiveInferenceMotorController {
             recent_actions: VecDeque::with_capacity(8),
             action_counts: [0; 5],
             precision_gamma: 4.0,
+            stall_breaker: StallBreaker::new(),
         }
     }
 
@@ -1242,6 +1312,11 @@ impl ActiveInferenceMotorController {
         self.prev_sensor = None;
         self.prev_action = None;
         self.recent_actions.clear();
+        self.stall_breaker.reset();
+    }
+
+    pub fn stall_breaker(&self) -> &StallBreaker {
+        &self.stall_breaker
     }
 
     /// Runs sleep replay consolidation on the learned forward model.
@@ -1552,6 +1627,255 @@ impl ActiveInferenceMotorController {
             predicted_next_z,
             last_action_pred_error,
         })
+    }
+
+    /// Selects the next [`MotorCommand`] via hierarchical $H > 1$ multi-step beam rollouts
+    /// scored by Core v2's asymmetric quasimetric `progress_head` ([`HostProgressHeadCache`]),
+    /// graph-grounded [`AssociativeMemory`] sub-goals, and [`StallBreaker`] detour escape (`M25a`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_hierarchical(
+        &mut self,
+        thought: &ThoughtState,
+        rgb: &RgbImageFrame,
+        sensor_channels: &[f32],
+        prev_valence: f32,
+        adapter: Option<&HostAdapterCache>,
+        progress_cache: Option<&HostProgressHeadCache>,
+        memory: Option<&AssociativeMemory>,
+        planner_cfg: &PlannerConfig,
+    ) -> Result<(MotorDecision, HorizonPlan), WorkspaceError> {
+        let [v_left, v_center, v_right] = extract_hemifield_embeddings(rgb, self.dim, adapter)?;
+        let raw_full = extract_vision_descriptor_96(rgb);
+        let z_curr = match adapter {
+            Some(cache) => cache
+                .project_single_fast(&raw_full)
+                .or_else(|_| project_perceptual_base(&ModalityId::vision(), &raw_full, self.dim))?,
+            None => project_perceptual_base(&ModalityId::vision(), &raw_full, self.dim)?,
+        };
+        let fields = [v_left, v_center, v_right, z_curr];
+
+        let last_action_pred_error = match (
+            self.prev_action,
+            self.prev_fields.as_ref(),
+            self.prev_sensor.as_ref(),
+        ) {
+            (Some(act), Some(pf), Some(ps)) => Some(self.forward_model.observe_transition(
+                act,
+                pf,
+                ps,
+                &fields[3],
+                sensor_channels,
+                prev_valence,
+            )),
+            _ => {
+                self.forward_model.record_visited(&fields[3]);
+                None
+            }
+        };
+
+        let p_ruminate = policy_prob(thought, PolicyActionKind::InternalRuminate);
+        let p_focus = policy_prob(thought, PolicyActionKind::FocusAssociation);
+        let p_store = policy_prob(thought, PolicyActionKind::StoreEpisode);
+        let is_sleeping = thought
+            .telemetry
+            .actions
+            .iter()
+            .any(|a| matches!(a, CognitiveAction::ConsolidateSleep { .. }));
+
+        if is_sleeping || (thought.is_idle && p_ruminate >= 0.40) {
+            self.prev_action = None;
+            let rest_g = [
+                (MotorPrimitive::MoveForward, 1.0),
+                (MotorPrimitive::TurnLeft, 1.0),
+                (MotorPrimitive::TurnRight, 1.0),
+                (MotorPrimitive::ExploreArc, 1.0),
+                (MotorPrimitive::BackTurn, 1.0),
+            ];
+            let dec = MotorDecision {
+                command: MotorCommand {
+                    epoch: thought.epoch,
+                    kind: MotorActionKind::Rest,
+                    target_concept: None,
+                    target_label: None,
+                    axes: [0.0, 0.0, 0.0],
+                    intensity: 0.15,
+                    reason: "sleep_or_idle_inhibition".to_string(),
+                },
+                chosen_primitive: MotorPrimitive::MoveForward,
+                candidate_g: rest_g,
+                chosen_g: 1.0,
+                predicted_next_z: fields[3].clone(),
+                last_action_pred_error,
+            };
+            let plan = HorizonPlan {
+                chosen_primitive: MotorPrimitive::MoveForward,
+                action_sequence: vec![MotorPrimitive::MoveForward; planner_cfg.horizon.clamp(1, 5)],
+                horizon: planner_cfg.horizon.clamp(1, 5),
+                expected_g: 1.0,
+                directed_cost_to_go: 0.0,
+                active_subgoal: None,
+                stall_triggered: false,
+                stall_reason: None,
+                plan_ms: 0.0,
+            };
+            return Ok((dec, plan));
+        }
+
+        let left_prox = sensor_channels
+            .get(5..8)
+            .map(|s| s.iter().copied().fold(0.0f32, f32::max))
+            .unwrap_or(0.0);
+        let right_prox = sensor_channels
+            .get(0..3)
+            .map(|s| s.iter().copied().fold(0.0f32, f32::max))
+            .unwrap_or(0.0);
+        let bumped = sensor_channels.get(8).copied().unwrap_or(0.0) > 0.4
+            || sensor_channels.get(9).copied().unwrap_or(0.0) > 0.4;
+
+        let goal_sim = self
+            .goal
+            .as_ref()
+            .map(|g| cosine_similarity(&fields[3], &g.embedding))
+            .unwrap_or(0.0);
+        let goal_cost = self
+            .goal
+            .as_ref()
+            .map(|g| match progress_cache {
+                Some(pc) if fields[3].len() == pc.in_dim() && g.embedding.len() == pc.in_dim() => {
+                    pc.quasimetric_distance(&fields[3], &g.embedding)
+                }
+                _ => (1.0 - goal_sim).max(0.0),
+            })
+            .unwrap_or(0.0);
+
+        let stall_status = self.stall_breaker.observe(
+            goal_sim,
+            goal_cost,
+            last_action_pred_error.unwrap_or(0.0),
+            thought.telemetry.elapsed_dt_secs.max(0.1),
+            left_prox,
+            right_prox,
+            bumped,
+            planner_cfg,
+        );
+
+        let active_subgoal = if let (Some(mem), Some(goal)) = (memory, self.goal.as_ref()) {
+            let cur_ids: Vec<ConceptId> = thought
+                .telemetry
+                .active_concepts
+                .iter()
+                .map(|(cid, _, _)| *cid)
+                .collect();
+            let cands = propose_graph_subgoals(
+                mem,
+                &cur_ids,
+                &fields[3],
+                Some(goal.concept_id),
+                &goal.embedding,
+                progress_cache,
+                3,
+            );
+            // Promote a graph waypoint when stalled or when goal is not directly visible ahead.
+            if stall_status.detour_active || goal_sim < 0.42 {
+                cands.into_iter().next()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if stall_status.stalled {
+            self.arc_sign = stall_status.detour_turn_sign;
+        }
+        let epist_drive = 0.65 + 0.55 * (p_store + p_focus);
+        let plan = plan_motor_horizon(
+            &self.forward_model,
+            &fields,
+            sensor_channels,
+            self.goal.as_ref().map(|g| g.embedding.as_slice()),
+            active_subgoal,
+            progress_cache,
+            &stall_status,
+            self.prev_action,
+            epist_drive,
+            self.arc_sign,
+            planner_cfg,
+        );
+
+        let chosen_primitive = plan.chosen_primitive;
+        let (predicted_next_z, _) =
+            self.forward_model
+                .predict_next(chosen_primitive, &fields, sensor_channels);
+
+        let mut g_scores = [(MotorPrimitive::MoveForward, 0.0f32); 5];
+        for (i, prim) in MotorPrimitive::ALL.iter().copied().enumerate() {
+            g_scores[i] = (
+                prim,
+                if prim == chosen_primitive {
+                    plan.expected_g
+                } else {
+                    plan.expected_g + 0.5
+                },
+            );
+        }
+
+        let arc_sign = if stall_status.detour_active {
+            -stall_status.detour_turn_sign
+        } else {
+            self.arc_sign
+        };
+        if self.recent_actions.len() >= 8 {
+            self.recent_actions.pop_front();
+        }
+        self.recent_actions.push_back(chosen_primitive);
+        self.action_counts[chosen_primitive.index()] =
+            self.action_counts[chosen_primitive.index()].saturating_add(1);
+        self.prev_fields = Some(fields);
+        self.prev_sensor = Some(sensor_channels.to_vec());
+        self.prev_action = Some(chosen_primitive);
+
+        let (target_concept, target_label) = match &self.goal {
+            Some(g) => (Some(g.concept_id), Some(g.label.clone())),
+            None => (None, None),
+        };
+        let stall_tag = if plan.stall_triggered {
+            " [STALL-ESCAPE]"
+        } else if stall_status.detour_active {
+            " [DETOUR]"
+        } else {
+            ""
+        };
+        let sg_tag = plan
+            .active_subgoal
+            .as_ref()
+            .map(|s| format!(" sg={}", s.label))
+            .unwrap_or_default();
+
+        let command = MotorCommand {
+            epoch: thought.epoch,
+            kind: chosen_primitive.action_kind(),
+            target_concept,
+            target_label,
+            axes: chosen_primitive.axes(arc_sign),
+            intensity: 0.78,
+            reason: format!(
+                "hierarchical_H{}({}, G={:.2}, d={:.2}{sg_tag}{stall_tag})",
+                plan.horizon,
+                chosen_primitive.label(),
+                plan.expected_g,
+                plan.directed_cost_to_go
+            ),
+        };
+        let dec = MotorDecision {
+            command,
+            chosen_primitive,
+            candidate_g: g_scores,
+            chosen_g: plan.expected_g,
+            predicted_next_z,
+            last_action_pred_error,
+        };
+        Ok((dec, plan))
     }
 }
 

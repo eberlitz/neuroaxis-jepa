@@ -54,6 +54,75 @@ pub fn quasimetric_from_coords(fu: Tensor<2>, fv: Tensor<2>) -> Tensor<1> {
         .reshape([b])
 }
 
+/// Zero-stall CPU mirror of [`WorkspaceModel`]'s trained asymmetric `progress_head` linear layer
+/// for sub-millisecond directed cost-to-go evaluation during hierarchical $H > 1$ planning (`M25a`).
+#[derive(Debug, Clone)]
+pub struct HostProgressHeadCache {
+    in_dim: usize,
+    out_dim: usize,
+    weight_row_major: Vec<f32>,
+    bias: Vec<f32>,
+}
+
+impl HostProgressHeadCache {
+    pub fn in_dim(&self) -> usize {
+        self.in_dim
+    }
+
+    pub fn out_dim(&self) -> usize {
+        self.out_dim
+    }
+
+    /// Projects a single `dim`-dimensional latent state into `PROGRESS_DIM` progression coordinates,
+    /// matching [`WorkspaceModel::project_progress_coords`] within `< 1e-4`.
+    pub fn project(&self, latent: &[f32]) -> Vec<f32> {
+        let mut norm_sq = 0.0f32;
+        for &v in latent.iter().take(self.in_dim) {
+            if v.is_finite() {
+                norm_sq += v * v;
+            }
+        }
+        let inv_norm = 1.0 / (norm_sq + 1e-8).sqrt();
+        let mut out = vec![0.0f32; self.out_dim];
+        for (j, dst) in out.iter_mut().enumerate() {
+            let row_start = j * self.in_dim;
+            let mut acc = self.bias.get(j).copied().unwrap_or(0.0);
+            for i in 0..self.in_dim {
+                let x = latent
+                    .get(i)
+                    .copied()
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0)
+                    * inv_norm;
+                acc += x * self.weight_row_major[row_start + i];
+            }
+            *dst = if acc.is_finite() { acc } else { 0.0 };
+        }
+        out
+    }
+
+    /// Computes asymmetric quasimetric cost-to-go $d(u \to v) = \|\mathrm{ReLU}(f_v - f_u)\|_2$
+    /// from pre-projected host coordinates.
+    pub fn quasimetric_from_host_coords(fu: &[f32], fv: &[f32]) -> f32 {
+        let sum_sq: f32 = fu
+            .iter()
+            .zip(fv.iter())
+            .map(|(&a, &b)| {
+                let diff = (b - a).max(0.0);
+                diff * diff
+            })
+            .sum();
+        (sum_sq + 1e-8).sqrt()
+    }
+
+    /// Computes asymmetric quasimetric cost-to-go $d(u \to v)$ directly from two latent vectors.
+    pub fn quasimetric_distance(&self, u: &[f32], v: &[f32]) -> f32 {
+        let fu = self.project(u);
+        let fv = self.project(v);
+        Self::quasimetric_from_host_coords(&fu, &fv)
+    }
+}
+
 /// Configuration for the recurrent multi-slot Global Workspace.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceConfig {
@@ -216,6 +285,45 @@ impl WorkspaceModel {
     /// Computes asymmetric quasimetric cost-to-go $d(u \to v) = \|\mathrm{ReLU}(f(v) - f(u))\|_2$.
     pub fn quasimetric_distance(&self, u: Tensor<2>, v: Tensor<2>) -> Tensor<1> {
         quasimetric_from_coords(self.progress_coords(u), self.progress_coords(v))
+    }
+
+    /// Extracts the trained `progress_head` linear weights once onto CPU for zero-stall
+    /// asymmetric quasimetric planning (`M25a`).
+    pub fn host_progress_cache(&self) -> Result<HostProgressHeadCache, WorkspaceError> {
+        let in_dim = self.dim;
+        let out_dim = self.progress_dim.max(1);
+        let dev = self.progress_head.weight.val().device();
+        let w_flat = self.progress_head.weight.val().reshape([in_dim * out_dim]);
+        let b_flat = self
+            .progress_head
+            .bias
+            .as_ref()
+            .map(|p| p.val().reshape([out_dim]))
+            .unwrap_or_else(|| Tensor::<1>::zeros([out_dim], &dev));
+        let packed = Tensor::cat(vec![w_flat, b_flat], 0);
+        let vals = packed
+            .into_data()
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(format!("{e:?}")))?;
+        if vals.len() < in_dim * out_dim + out_dim {
+            return Err(WorkspaceError::TensorRead(
+                "truncated progress_head weight readback".to_string(),
+            ));
+        }
+        // Transpose Burn's [in_dim, out_dim] into row-major [out_dim, in_dim] for fast dot products.
+        let mut weight_row_major = vec![0.0f32; out_dim * in_dim];
+        for i in 0..in_dim {
+            for j in 0..out_dim {
+                weight_row_major[j * in_dim + i] = vals[i * out_dim + j];
+            }
+        }
+        let bias = vals[in_dim * out_dim..in_dim * out_dim + out_dim].to_vec();
+        Ok(HostProgressHeadCache {
+            in_dim,
+            out_dim,
+            weight_row_major,
+            bias,
+        })
     }
 
     fn predict_branches_from_dt_embed(

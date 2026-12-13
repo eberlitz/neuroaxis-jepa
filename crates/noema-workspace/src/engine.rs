@@ -695,6 +695,16 @@ impl CognitiveEngine {
         self.last_time_frame.as_ref()
     }
 
+    /// Returns a zero-stall CPU cache of `WorkspaceModel`'s trained asymmetric `progress_head` (`M25a`).
+    pub fn progress_cache(&self) -> Result<crate::model::HostProgressHeadCache, WorkspaceError> {
+        let model = self
+            .host_fast_path
+            .as_ref()
+            .map(|h| &h.model)
+            .unwrap_or(&self.model);
+        model.host_progress_cache()
+    }
+
     /// Forecasts latent state `[dim]` and K-branch epistemic dispersion at `horizon_secs` seconds
     /// ahead using Core v2's `dt_proj` horizon conditioning without mutating live workspace slots.
     pub fn predict_at_horizon_secs(
