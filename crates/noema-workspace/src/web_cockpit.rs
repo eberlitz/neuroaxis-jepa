@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub use noema_core::AudioSpatialTelemetry;
 use noema_core::{
     AffectSnapshot, CognitiveAction, EegPacket, LanguageTag, RuntimeMemoryStats,
     S1TelemetrySnapshot, SensoryInput,
@@ -27,6 +28,7 @@ use serde_json::json;
 use crate::daemon::{DaemonMetricSample, DaemonStatus, read_metrics_history};
 use crate::ipc::IpcClient;
 use crate::model::WorkspaceError;
+use crate::reasoning::CognitiveGoal;
 use crate::soak::read_process_rss_mib;
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
@@ -58,16 +60,6 @@ impl Default for WebCockpitConfig {
             history_capacity: 120,
         }
     }
-}
-
-/// Stereo/mono spatial audio & Plane 2/3 focus telemetry surfaced in the cockpit.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct AudioSpatialTelemetry {
-    pub is_stereo: bool,
-    pub azimuth_deg: f32,
-    pub ild_db: f32,
-    pub focus_active: bool,
-    pub detail_entries: usize,
 }
 
 /// Compact concept node for inline SVG graph rendering in the cockpit.
@@ -142,6 +134,8 @@ pub struct CockpitSnapshot {
     pub extra_gpu_vram_mib: f32,
     #[serde(default)]
     pub resources: ResourceMemoryTelemetry,
+    #[serde(default)]
+    pub active_goals: Vec<CognitiveGoal>,
     pub daemon_status: Option<DaemonStatus>,
     pub latest_event: Option<ThinkingFlowEvent>,
     pub recent_history: Vec<ThinkingFlowEvent>,
@@ -187,6 +181,7 @@ struct CockpitSharedState {
     history: Mutex<VecDeque<ThinkingFlowEvent>>,
     s1_snapshot: Mutex<S1TelemetrySnapshot>,
     audio_spatial: Mutex<AudioSpatialTelemetry>,
+    active_goals: Mutex<Vec<CognitiveGoal>>,
     sse_subs: Mutex<Vec<SseSubscriber>>,
 }
 
@@ -201,6 +196,7 @@ impl CockpitSharedState {
             history: Mutex::new(VecDeque::with_capacity(history_capacity.max(16))),
             s1_snapshot: Mutex::new(S1TelemetrySnapshot::default()),
             audio_spatial: Mutex::new(AudioSpatialTelemetry::default()),
+            active_goals: Mutex::new(Vec::new()),
             sse_subs: Mutex::new(Vec::new()),
         }
     }
@@ -804,7 +800,26 @@ fn run_ipc_bridge_loop(
         shared.daemon_connected.store(true, Ordering::Relaxed);
 
         let mut last_speech: Option<String> = None;
+        let mut last_status_sync = Instant::now() - Duration::from_secs(2);
         while !stop.load(Ordering::Relaxed) {
+            if last_status_sync.elapsed() >= Duration::from_secs(1) {
+                if let Ok(st) = client.status() {
+                    if st.s1_snapshot.s1_ticks > 0 {
+                        if let Ok(mut g) = shared.s1_snapshot.lock() {
+                            *g = st.s1_snapshot;
+                        }
+                    }
+                    if st.audio_spatial.is_stereo || st.audio_spatial.focus_active {
+                        if let Ok(mut g) = shared.audio_spatial.lock() {
+                            *g = st.audio_spatial;
+                        }
+                    }
+                    if let Ok(mut g) = shared.active_goals.lock() {
+                        *g = st.active_goals;
+                    }
+                }
+                last_status_sync = Instant::now();
+            }
             while let Ok(sp) = sub.speech_rx.try_recv() {
                 last_speech = Some(sp.text);
             }
@@ -946,6 +961,21 @@ fn handle_http_connection(
             {
                 Ok(st) => {
                     shared.daemon_connected.store(true, Ordering::Relaxed);
+                    if st.s1_snapshot.s1_ticks > 0 {
+                        if let Ok(mut g) = shared.s1_snapshot.lock() {
+                            if g.s1_ticks == 0 || g.active_skill == st.s1_snapshot.active_skill {
+                                *g = st.s1_snapshot.clone();
+                            }
+                        }
+                    }
+                    if st.audio_spatial.is_stereo || st.audio_spatial.focus_active {
+                        if let Ok(mut g) = shared.audio_spatial.lock() {
+                            *g = st.audio_spatial.clone();
+                        }
+                    }
+                    if let Ok(mut g) = shared.active_goals.lock() {
+                        *g = st.active_goals.clone();
+                    }
                     (Some(st), true)
                 }
                 Err(_) => {
@@ -961,6 +991,11 @@ fn handle_http_connection(
                 Vec::new()
             };
             let resources = collect_resource_telemetry(daemon_status.as_ref(), &offline_metrics_tail);
+            let active_goals = shared
+                .active_goals
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
             let snap = CockpitSnapshot {
                 daemon_connected: connected_live,
                 socket_path: cfg.socket_path.display().to_string(),
@@ -968,6 +1003,7 @@ fn handle_http_connection(
                 sse_clients: shared.sse_client_count(),
                 extra_gpu_vram_mib: 0.0,
                 resources,
+                active_goals,
                 daemon_status,
                 latest_event: shared.latest_event(),
                 recent_history: shared.recent_history(60),
@@ -1329,6 +1365,8 @@ pub const COCKPIT_HTML: &str = r##"<!DOCTYPE html>
       </div>
     </div>
     <div id="slot-bars" style="margin-top:8px;"></div>
+    <div style="font-size:11px;color:var(--muted);margin-top:8px;">Active System 2 Goals</div>
+    <div id="goal-pills" class="pills"></div>
   </section>
 
   <section>
@@ -1599,6 +1637,11 @@ async function refreshStatus() {
     badge.textContent = st.daemon_connected ? 'DAEMON LIVE' : 'OFFLINE FALLBACK';
     badge.className = 'badge ' + (st.daemon_connected ? 'live' : 'off');
     if (st.resources) renderResources(st.resources);
+    if (st.active_goals) {
+      document.getElementById('goal-pills').innerHTML = st.active_goals.length
+        ? st.active_goals.map(g => `<span class="pill">#${g.id} ${esc(g.description)}</span>`).join('')
+        : '<span class="pill">idle</span>';
+    }
     if (st.latest_event) renderEvent(st.latest_event);
   } catch (e) {}
 }
@@ -1922,6 +1965,14 @@ mod tests {
         let live_snap: CockpitSnapshot = serde_json::from_str(st_body).expect("live status json");
         assert!(live_snap.resources.daemon_rss_mib.is_some_and(|v| v > 0.0));
         assert!(live_snap.resources.daemon_vram_mib.is_some());
+        assert!(!live_snap.active_goals.is_empty(), "expected live S2 goal stack");
+        assert!(
+            live_snap
+                .daemon_status
+                .as_ref()
+                .is_some_and(|ds| ds.s1_snapshot.compiled_skills >= 1),
+            "expected live System 1 autonomic skill active in daemon"
+        );
 
         // GET /api/inspect?word=forest
         let insp_resp =

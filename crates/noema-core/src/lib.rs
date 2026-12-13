@@ -662,6 +662,16 @@ pub struct RuntimeMemoryStats {
     pub retention_rollbacks: u64,
 }
 
+/// Stereo/mono spatial audio & Plane 2/3 focus telemetry shared across daemon IPC and cockpit UI (`M35`/`M37`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AudioSpatialTelemetry {
+    pub is_stereo: bool,
+    pub azimuth_deg: f32,
+    pub ild_db: f32,
+    pub focus_active: bool,
+    pub detail_entries: usize,
+}
+
 /// Complete internal state snapshot emitted at the end of each epoch in the continuous loop,
 /// consumed downstream by decoupled `OutputPipeline`s.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

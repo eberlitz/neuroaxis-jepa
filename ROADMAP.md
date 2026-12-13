@@ -493,5 +493,13 @@ Every Phase 6 milestone is additive or strictly bug-fixing, preserves `noema`'s 
   2. Implemented spaced-repetition stability growth (`gap >= 2`) & stability-modulated sleep decay, trusted `Hypernym` category/POS reconsolidation (`"eduardo is a person"` → `Action -> LivingBeing`), spaced contextual counter-evidence reconsolidation (`record_category_evidence`, wired in `specialists.rs` Pass 1d), entrenchment-aware `contradict_relation_with_source` (protecting `Dictionary` & high-entrenchment facts against single noisy `Corpus` contradictions), `ConceptInspection` entrenchment telemetry, and 4-act `noema-cli belief-demo`.
 - **Verified:** `263/263` workspace tests, `0` clippy warnings, `belief-demo` (4/4 acts pass), `noema-inspector --smoke-test` (`6.32 ms`), and `noema eval --compare` (`100.0 -> 100.0`, `0` regressions, `bAbI strict_qa=81.88%`).
 
+## Milestone 37 — Live System 1 / Mic / S2-Goals Daemon & Cockpit Wiring, `bAbI` 100.0% Lift & Abstract Reasoning Q&A *(Completed)*
+- **Goal:** Unify mid-story sense fissions across coreference and temporal-anchor episodic Q&A, expose `AbstractReasoner` directly in interactive EN/PT chat, and stream live System 1, optional stereo PipeWire mic, and active System 2 goals from `noema daemon` into `noema ui`.
+- **Delivered:**
+  1. Wired `resolve_world_entity_sense` into `DiscourseMemory::observe_active` (`discourse.rs`) and added temporal-anchor ordering (`yesterday < morning < afternoon < evening` + PT) + fission-safe resolution in `answer_episodic_location_before` (`qa.rs`).
+  2. Added live `MemoryQueryKind::ConnectConcepts` (`"how are X and Y connected?"`) and `MemoryQueryKind::SolveAnalogy` (`"A is to B as C is to what?"`) wired to `AbstractReasoner` (`qa.rs`).
+  3. Moved `AudioSpatialTelemetry` to `noema-core`, wired default `50 Hz` `"autonomic_guard"` `System1Runtime` (`--no-system1` to disable), optional `PipewireMicSource` (`--mic`), and `S2GoalStack::active_goals` into `NoemaDaemon` + `DaemonStatus` IPC + `web_cockpit.rs` (with live **Active System 2 Goals** strip).
+- **Verified:** `266/266` workspace tests, `0` clippy warnings, **`FAIR bAbI` `strict_qa=100.00%` / `recall@5=100.00%` (`qa1=100.0%`, `qa2=100.0%`, `qa11=100.0%`, `qa14=100.0%`)**, `ui-demo` (5/5 acts pass), `noema-inspector --smoke-test` (`6.13 ms`), and `noema eval --compare` (`100.0 -> 100.0`, `0` regressions).
+
 ## Optional Interactive Track — Live Local LLM Talker (`llama-server` / `ollama`) + Guarded Inner Voice
 - Connect a local `7B–14B` OpenAI-compatible server alongside `data/sessions/live` (`~85 MiB` VRAM) via `--talker-url` + `--inner-voice` across `chat`, `daemon`, `noema-inspector`, and MCP for fluent EN/PT verbalization and live reflective inner-voice priming.

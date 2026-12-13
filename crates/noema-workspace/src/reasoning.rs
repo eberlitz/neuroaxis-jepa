@@ -108,7 +108,7 @@ fn is_world_entity_category(c: SemanticCategory) -> bool {
 /// Resolves a concept inside an episodic trace to its canonical grounded world-entity identity
 /// `(entity_cid, category)`, unifying provisional mid-story sense fissions (`induce_polysemous_sense`)
 /// back onto their canonical grounded entity concept across any surface language.
-fn resolve_world_entity_sense(
+pub(crate) fn resolve_world_entity_sense(
     memory: &AssociativeMemory,
     lang: &LanguageTag,
     raw_cid: ConceptId,
@@ -469,6 +469,10 @@ impl S2GoalStack {
 
     pub fn active_goal(&self) -> Option<&CognitiveGoal> {
         self.stack.last()
+    }
+
+    pub fn active_goals(&self) -> &[CognitiveGoal] {
+        &self.stack
     }
 
     pub fn depth(&self) -> usize {

@@ -6352,6 +6352,8 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
     let talker_endpoint = parse_talker_endpoint_flags(args)?;
     let enable_inner_voice = args.iter().any(|a| a == "--inner-voice");
     let use_host_fast_path = !args.iter().any(|a| a == "--no-host-fast-path");
+    let enable_system1 = !args.iter().any(|a| a == "--no-system1");
+    let enable_mic = args.iter().any(|a| a == "--mic");
     let prefetch_workers = parse_usize_flag(args, "--prefetch-workers", 4)?.clamp(1, 4);
 
     let mut initial_jobs = Vec::new();
@@ -6441,6 +6443,8 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
     cfg.talker_endpoint = talker_endpoint.clone();
     cfg.enable_inner_voice = enable_inner_voice;
     cfg.use_host_fast_path = use_host_fast_path;
+    cfg.enable_system1 = enable_system1;
+    cfg.enable_mic = enable_mic;
     cfg.prefetch_workers = prefetch_workers;
 
     println!(

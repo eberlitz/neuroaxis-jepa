@@ -282,6 +282,27 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 | **`noema-cli eval --compare baseline0`** | **`100.0 -> 100.0` (`0` regressions**, `11.29 s`, `data/sessions/live/memory.cbor` loaded in `0.23 s`, `bAbI strict_qa=81.88%`) |
 | **`noema-inspector --smoke-test`** | PASS (`step_ms=6.32 ms`, embodied + session persistence verified) |
 
+### 2026-12-13 — Milestone 37: Live System 1 / Mic / S2-Goals Daemon & Cockpit Wiring, `bAbI` 100.0% Lift & Live Abstract Reasoning Q&A
+
+**Built**
+- **Sense-Fission-Safe Coreference & Temporal-Anchor Ordering ([`discourse.rs`](../crates/noema-workspace/src/discourse.rs), [`qa.rs`](../crates/noema-workspace/src/qa.rs), [`reasoning.rs`](../crates/noema-workspace/src/reasoning.rs)):** → `D-018`
+  - Exposed `resolve_world_entity_sense` in `reasoning.rs` and wired it into `DiscourseMemory::observe_active` (`discourse.rs`) so mid-story provisional sense fissions unify back onto their canonical grounded entity concept instead of breaking pronoun coreference (`bAbI qa11`: `77.5% -> 100.0%`).
+  - Upgraded `answer_episodic_location_before` (`qa.rs`) with explicit temporal-anchor rank ordering (`yesterday < morning < afternoon < evening` + PT equivalents) and fission-safe entity resolution so out-of-sequence narrative sentences (`bAbI qa14`: `50.0% -> 100.0%`) reconstruct the true chronological timeline.
+- **Live Abstract Reasoning Q&A (`qa.rs`):** Added `MemoryQueryKind::ConnectConcepts` (`"how are X and Y connected?"` / `"como X e Y se conectam?"`) and `MemoryQueryKind::SolveAnalogy` (`"A is to B as C is to what?"` / `"A está para B assim como C está para o quê?"`) wired directly to `AbstractReasoner::infer_transitive_path` and `AbstractReasoner::infer_analogy`.
+- **Live Daemon & Web Cockpit Wiring (`noema-core`, `daemon.rs`, `web_cockpit.rs`, `noema-cli`):**
+  - Moved `AudioSpatialTelemetry` into `noema-core` so `DaemonStatus` and `WebCockpit` share a single type.
+  - Wired `enable_system1` (default `true`, `--no-system1` to disable) and `enable_mic` (default `false`, `--mic` to enable) into `DaemonConfig` and `NoemaDaemon`: spawns the live `50 Hz` `"autonomic_guard"` `System1Runtime` thread and optional `PipewireMicSource` thread with clean shutdown in `finalize_and_cleanup`, publishing live `s1_snapshot`, `audio_spatial`, and `active_goals` (`S2GoalStack::active_goals`) over `DaemonStatus` IPC into `web_cockpit.rs` (including the new **Active System 2 Goals** strip in `COCKPIT_HTML`).
+- **Tests:** Added `+3` unit tests (`discourse_coreference_survives_mid_story_provisional_sense_fission`, `qa_temporal_before_orders_out_of_sequence_time_anchors_and_fission`, `qa_connects_multihop_concepts_and_solves_analogies_in_chat`, plus live IPC assertions for `active_goals` & `s1_snapshot.compiled_skills >= 1`; `263 -> 266` total workspace tests).
+
+**Measured (Radeon 8060S Vulkan, `--release --offline`, 0 clippy warnings, `266/266` tests)**
+
+| Verification | Result |
+|---|---|
+| **`FAIR bAbI` (`noema-cli eval`, `n=160`)** | **`strict_qa`: `81.88% -> 100.00%` (+18.12%, +50.00% vs Baseline #0)**, **`recall@5`: `90.00% -> 100.00%`** — **`qa1=100.0%`, `qa2=100.0%`, `qa11=100.0%`, `qa14=100.0%`** |
+| **`noema-cli ui-demo`** | 5/5 acts PASS (`21,562 B` HTML, live daemon S1 + SSE + `/api/chat` + offline fallback at `0.0 MiB` extra VRAM) |
+| **`noema-cli eval --compare baseline0`** | **`100.0 -> 100.0` (`0` regressions**, `11.20 s`, `H=3 Plan 1.080 ms`, exact Suite A–F + SimLex/WiC/SugarCrepe parity) |
+| **`noema-inspector --smoke-test`** | PASS (`step_ms=6.13 ms`, embodied + session persistence verified) |
+
 ---
 
 ## 2. Decisions
@@ -343,6 +364,9 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 
 ### D-017 — AGM Epistemic Entrenchment, Memory Reconsolidation & Spaced-Repetition Stability (`R-049..R-051`)
 - **Why:** Previously, a mis-induced concept kept its wrong `category`/`pos` forever and all corpus relations decayed at the same rate regardless of rehearsal. Grounding belief revision in AGM epistemic entrenchment (`R-049`), reconsolidation under reactivation + prediction error (`R-050`), and spaced retrieval-practice stability (`R-051`) lets `noema` revise mistakes (both via teaching like `"eduardo is a person"` and via repeated spaced contextual evidence) and retract fake news, while foundational dictionary anchors and heavily exercised knowledge resist single-shot noise and persist longer across sleep.
+
+### D-018 — Fission-Safe Coreference, Temporal-Anchor Ordering & Live Daemon S1/Mic/Goals Telemetry
+- **Why:** After M34 solved `bAbI qa1`/`qa2` (`100%/100%`), the remaining `qa11` (`77.5%`) and `qa14` (`50.0%`) misses stemmed from (a) `DiscourseMemory::observe_active` binding pronouns to mid-story provisional sense fissions instead of canonical grounded entities, and (b) `answer_episodic_location_before` sorting solely by episode insertion order rather than explicit temporal anchors (`yesterday < morning < afternoon < evening`). Fixing both with zero dataset-specific rules lifted `FAIR bAbI` to `100.00%` across all 4 tasks (`qa1`, `qa2`, `qa11`, `qa14`), while wiring `System1Runtime`, optional `PipewireMicSource`, and `S2GoalStack` live into `NoemaDaemon` + `web_cockpit.rs` makes all Phase 6 subsystems observable in real time.
 
 ---
 
@@ -418,3 +442,4 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 - [x] **M34:** Language-Agnostic Self-Learning & Abstract Reasoning Over Concepts (`reason-demo` 5/5 acts pass, unseen `'kl'` acquired via Pivots+CSLS+Morphology, `FAIR bAbI strict_qa 50.00% -> 81.88%` [`qa1=100.0%`, `qa2=100.0%`, `qa11=77.5%`, `qa14=50.0%`], `252/252` tests, `0` eval regressions).
 - [x] **M35:** Zero-GPU Web Thinking-Flow Cockpit (`noema ui` + `ui-demo` 5/5 acts pass, pure-Rust HTTP/SSE over Unix IPC at `0.0 MiB` extra VRAM, `257/257` tests, `0` eval regressions).
 - [x] **M36:** AGM Belief Revision, Memory Reconsolidation & Spaced-Repetition Stability (`belief-demo` 4/4 acts pass, `'eduardo'` `Action -> LivingBeing`, spaced contextual revision, fake-news retraction vs foundational protection, spaced stability `3.757` vs massed `1.568`, `263/263` tests, `0` eval regressions).
+- [x] **M37:** Live System 1 / Mic / S2-Goals Daemon & Cockpit Wiring, `bAbI` 100.0% Lift & Live Abstract Reasoning Q&A (`FAIR bAbI strict_qa 81.88% -> 100.00%` [`qa1=100%`, `qa2=100%`, `qa11=100%`, `qa14=100%`], `recall@5=100.00%`, `ConnectConcepts`/`SolveAnalogy` live Q&A, live `50 Hz` S1 + `--mic` + `active_goals` in daemon/cockpit, `266/266` tests, `0` eval regressions).

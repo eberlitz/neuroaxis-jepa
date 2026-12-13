@@ -13,8 +13,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use noema_core::{
-    ConceptId, EpochTelemetry, LanguageTag, ModalityId, SemanticRelationKind, SensoryFrame,
-    SensoryInput, ThoughtState, l2_normalize, stable_hash, tokenize_words,
+    ArbitratorConfig, AudioSpatialTelemetry, ConceptId, EpochTelemetry, LanguageTag, ModalityId,
+    S1Observation, S1TelemetrySnapshot, SemanticRelationKind, SensoryFrame, SensoryInput, SkillId,
+    ThoughtState, l2_normalize, stable_hash, tokenize_words,
 };
 use noema_ingest::curriculum::{
     AudioFolderCurriculumIndex, CocoCurriculumIndex, CurriculumItem, CurriculumSourceKind,
@@ -26,6 +27,7 @@ use noema_memory::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::audio_spatial::{PipewireMicSource, extract_spatial_audio_cue};
 use crate::decoders::{LlmTalkerBridge, LlmTalkerConfig, LlmTalkerEndpoint};
 use crate::discourse::{normalize_discourse_text, segment_clauses};
 use crate::engine::CognitiveEngine;
@@ -41,10 +43,14 @@ use crate::perceptual::{
     VisionFileOrFramePipeline, compute_audio_window_ranges, extract_audio_descriptor_from_waveform,
     extract_vision_descriptor_96, project_perceptual_base, read_wav_mono,
 };
+use crate::reasoning::{CognitiveGoal, S2GoalStack};
 use crate::runtime::{
     CognitiveRuntime, RuntimeConfig, RuntimeEngineSnapshot, RuntimeHandle, RuntimeLoopStats,
 };
 use crate::soak::read_process_rss_mib;
+use crate::system1::{
+    S1SkillBank, S2Demonstration, S2ToS1Compiler, SafetyConfig, System1Handle, System1Runtime,
+};
 
 /// Input specification for one queued autonomous study source in `NoemaDaemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,6 +241,12 @@ pub struct DaemonStatus {
     pub enable_inner_voice: bool,
     #[serde(default)]
     pub talker_endpoint: Option<String>,
+    #[serde(default)]
+    pub s1_snapshot: S1TelemetrySnapshot,
+    #[serde(default)]
+    pub audio_spatial: AudioSpatialTelemetry,
+    #[serde(default)]
+    pub active_goals: Vec<CognitiveGoal>,
 }
 
 fn default_true() -> bool {
@@ -280,6 +292,10 @@ pub struct DaemonConfig {
     pub use_host_fast_path: bool,
     #[serde(default = "default_prefetch_workers")]
     pub prefetch_workers: usize,
+    #[serde(default = "default_true")]
+    pub enable_system1: bool,
+    #[serde(default)]
+    pub enable_mic: bool,
 }
 
 impl DaemonConfig {
@@ -305,6 +321,8 @@ impl DaemonConfig {
             inner_voice_config: InnerVoiceConfig::default(),
             use_host_fast_path: true,
             prefetch_workers: default_prefetch_workers(),
+            enable_system1: true,
+            enable_mic: false,
         }
     }
 }
@@ -333,6 +351,10 @@ pub struct DaemonSharedState {
     pub queue: StudyQueueState,
     pub cursors: IngestionCursorStore,
     pub active_job: Option<String>,
+    pub s1_handle: Option<System1Handle>,
+    pub s1_snapshot: S1TelemetrySnapshot,
+    pub audio_spatial: AudioSpatialTelemetry,
+    pub goal_stack: S2GoalStack,
 }
 
 fn unix_secs_now() -> u64 {
@@ -411,6 +433,11 @@ pub fn build_daemon_status(
     let guard = shared
         .lock()
         .map_err(|_| WorkspaceError::Store("daemon shared state lock poisoned".to_string()))?;
+    let s1_snapshot = guard
+        .s1_handle
+        .as_ref()
+        .map(System1Handle::telemetry)
+        .unwrap_or_else(|| guard.s1_snapshot.clone());
     Ok(DaemonStatus {
         engine,
         loop_stats,
@@ -426,6 +453,9 @@ pub fn build_daemon_status(
         socket_path: guard.cfg.socket_path.display().to_string(),
         enable_inner_voice: guard.cfg.enable_inner_voice,
         talker_endpoint: guard.cfg.talker_endpoint.as_ref().map(|e| e.describe()),
+        s1_snapshot,
+        audio_spatial: guard.audio_spatial.clone(),
+        active_goals: guard.goal_stack.active_goals().to_vec(),
     })
 }
 
@@ -585,6 +615,69 @@ pub fn spawn_async_inner_voice_worker(
         })
 }
 
+fn spawn_default_daemon_system1() -> Result<System1Handle, WorkspaceError> {
+    let mut demos = Vec::with_capacity(8);
+    for i in 0..8 {
+        let mut obs = S1Observation::default();
+        obs.sensor_channels[0] = if i % 2 == 0 { 0.8 } else { 0.2 };
+        let (prim_idx, axes) = if i % 2 == 0 {
+            (0usize, [0.0, 0.0, 0.0])
+        } else {
+            (1usize, [0.0, 0.2, 0.0])
+        };
+        demos.push(S2Demonstration {
+            obs,
+            primitive_idx: prim_idx,
+            axes,
+        });
+    }
+    let (skill_opt, _) = S2ToS1Compiler::compile_skill(
+        SkillId::new("autonomic_guard"),
+        &demos,
+        0.75,
+        24,
+        0.04,
+        0,
+    )?;
+    let mut bank = S1SkillBank::new();
+    if let Some(skill) = skill_opt {
+        bank.insert_compiled(skill, true);
+    }
+    let handle = System1Runtime::spawn(
+        bank,
+        SafetyConfig::default(),
+        ArbitratorConfig::default(),
+        50.0,
+    )?;
+    handle.update_observation(S1Observation::default());
+    Ok(handle)
+}
+
+fn run_daemon_mic_loop(shared: Arc<Mutex<DaemonSharedState>>, shutdown_flag: Arc<AtomicBool>) {
+    let Ok(mut mic) = PipewireMicSource::spawn(16_000, 1024) else {
+        return;
+    };
+    while !shutdown_flag.load(Ordering::Relaxed) {
+        if let Some(buf) = mic.recv_timeout(Duration::from_millis(120)) {
+            if let Ok(cue) = extract_spatial_audio_cue(&buf, 64) {
+                let az_deg = (cue.azimuth_est * 90.0).clamp(-90.0, 90.0);
+                let ild_db = cue.wideband_ild_db;
+                let focus_active = ild_db.abs() > 1.5 || az_deg.abs() > 8.0;
+                if let Ok(mut g) = shared.lock() {
+                    g.audio_spatial = AudioSpatialTelemetry {
+                        is_stereo: cue.is_stereo,
+                        azimuth_deg: az_deg,
+                        ild_db,
+                        focus_active,
+                        detail_entries: g.audio_spatial.detail_entries,
+                    };
+                }
+            }
+        }
+    }
+    mic.stop();
+}
+
 /// Persistent always-on cognitive service managing study queues, sleep consolidation,
 /// per-domain safety verification, incremental checkpoints, and local IPC.
 pub struct NoemaDaemon {
@@ -593,6 +686,7 @@ pub struct NoemaDaemon {
     ipc_server: Option<IpcServer>,
     scheduler_handle: Option<JoinHandle<()>>,
     inner_voice_handle: Option<JoinHandle<()>>,
+    mic_handle: Option<JoinHandle<()>>,
     shared: Arc<Mutex<DaemonSharedState>>,
     shutdown_flag: Arc<AtomicBool>,
     subscriber_count: Arc<AtomicUsize>,
@@ -656,14 +750,37 @@ impl NoemaDaemon {
         let session_dir = cfg.session_dir.clone();
         let socket_path = cfg.socket_path.clone();
 
+        let s1_handle = if cfg.enable_system1 {
+            spawn_default_daemon_system1().ok()
+        } else {
+            None
+        };
+        let mut goal_stack = S2GoalStack::new();
+        goal_stack.push_goal("continuous autonomous learning & reasoning", None);
+
         let shared = Arc::new(Mutex::new(DaemonSharedState {
             cfg: cfg.clone(),
             queue,
             cursors,
             active_job: None,
+            s1_handle,
+            s1_snapshot: S1TelemetrySnapshot::default(),
+            audio_spatial: AudioSpatialTelemetry::default(),
+            goal_stack,
         }));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let subscriber_count = Arc::new(AtomicUsize::new(0));
+
+        let mic_handle = if cfg.enable_mic {
+            let mic_shared = Arc::clone(&shared);
+            let mic_stop = Arc::clone(&shutdown_flag);
+            std::thread::Builder::new()
+                .name("noema-daemon-mic".to_string())
+                .spawn(move || run_daemon_mic_loop(mic_shared, mic_stop))
+                .ok()
+        } else {
+            None
+        };
 
         let ipc_server = IpcServer::start(
             socket_path,
@@ -717,6 +834,7 @@ impl NoemaDaemon {
             ipc_server: Some(ipc_server),
             scheduler_handle: Some(scheduler_handle),
             inner_voice_handle,
+            mic_handle,
             shared,
             shutdown_flag,
             subscriber_count,
@@ -806,6 +924,15 @@ impl NoemaDaemon {
 
         if let Some(ipc) = self.ipc_server.take() {
             ipc.stop();
+        }
+        if let Ok(mut guard) = self.shared.lock() {
+            if let Some(mut s1) = guard.s1_handle.take() {
+                guard.s1_snapshot = s1.telemetry();
+                s1.stop();
+            }
+        }
+        if let Some(mic_jh) = self.mic_handle.take() {
+            let _ = mic_jh.join();
         }
         let returned_engine = self.runtime.take().and_then(|rt| rt.shutdown());
         if let Some(iv_jh) = self.inner_voice_handle.take() {

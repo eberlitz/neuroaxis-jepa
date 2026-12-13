@@ -387,13 +387,62 @@ impl DiscourseMemory {
             if lbl.is_empty() || lbl.starts_with('#') {
                 continue;
             }
-            let is_grounded_person = node.category == SemanticCategory::LivingBeing
-                && !node.provisional
-                && !node.definition.as_deref().is_some_and(|d| {
-                    d.starts_with("Induced ") || d.starts_with("Provisional ")
-                });
-            let entry = (cid, lbl);
-            match node.category {
+            // Unify mid-story provisional sense fissions (`category=Unknown`, `provisional=true`)
+            // back onto their canonical grounded entity category so anaphoric pronouns ("he"/"she")
+            // never lose track of the latest person/location/object (`M37`).
+            let (eff_cid, eff_cat, is_grounded_person) = if node.provisional
+                && node.category == SemanticCategory::Unknown
+                && !matches!(
+                    node.canonical_pos,
+                    PartOfSpeech::Verb | PartOfSpeech::MotionVerb
+                ) {
+                let mut anchor: Option<(ConceptId, SemanticCategory, bool, f32)> = None;
+                let en = LanguageTag::en();
+                let langs: [&LanguageTag; 2] = [lang, &en];
+                for scan_lang in langs {
+                    for (cand_raw, conf) in memory.resolve_lexeme(scan_lang, &lbl) {
+                        let cand = memory.canonical_id(cand_raw);
+                        if cand == cid || memory.is_quarantined(cand) {
+                            continue;
+                        }
+                        if let Some(cn) = memory.concept(cand) {
+                            if cn.provisional || cn.canonical_pos == PartOfSpeech::Pronoun {
+                                continue;
+                            }
+                            if matches!(
+                                cn.category,
+                                SemanticCategory::LivingBeing
+                                    | SemanticCategory::Location
+                                    | SemanticCategory::PhysicalObject
+                            ) && anchor.is_none_or(|(_, _, _, bc)| conf > bc)
+                            {
+                                let gp = cn.category == SemanticCategory::LivingBeing
+                                    && !cn.definition.as_deref().is_some_and(|d| {
+                                        d.starts_with("Induced ") || d.starts_with("Provisional ")
+                                    });
+                                anchor = Some((cand, cn.category, gp, conf));
+                            }
+                        }
+                    }
+                    if anchor.is_some() || lang.as_str() == "en" {
+                        break;
+                    }
+                }
+                if let Some((a_cid, a_cat, gp, _)) = anchor {
+                    (a_cid, a_cat, gp)
+                } else {
+                    (cid, node.category, false)
+                }
+            } else {
+                let gp = node.category == SemanticCategory::LivingBeing
+                    && !node.provisional
+                    && !node.definition.as_deref().is_some_and(|d| {
+                        d.starts_with("Induced ") || d.starts_with("Provisional ")
+                    });
+                (cid, node.category, gp)
+            };
+            let entry = (eff_cid, lbl);
+            match eff_cat {
                 SemanticCategory::LivingBeing => {
                     self.last_person = Some(entry.clone());
                     self.last_entity = Some(entry);
@@ -1112,5 +1161,56 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn discourse_coreference_survives_mid_story_provisional_sense_fission() {
+        use noema_core::deterministic_unit_vec;
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let mary = mem
+            .insert_concept(
+                SemanticCategory::LivingBeing,
+                PartOfSpeech::Noun,
+                Some("babi mary".to_string()),
+                deterministic_unit_vec(901, 32),
+                None,
+                0,
+            )
+            .unwrap();
+        mem.bind_lexeme_hebbian("mary", en.clone(), mary, 0.95);
+        let john = mem
+            .insert_concept(
+                SemanticCategory::LivingBeing,
+                PartOfSpeech::Noun,
+                Some("babi john".to_string()),
+                deterministic_unit_vec(902, 32),
+                None,
+                0,
+            )
+            .unwrap();
+        mem.bind_lexeme_hebbian("john", en.clone(), john, 0.95);
+
+        let john_fiss = mem
+            .induce_polysemous_sense(
+                "john",
+                en.clone(),
+                PartOfSpeech::Unknown,
+                SemanticCategory::Unknown,
+                &deterministic_unit_vec(903, 32),
+                &[],
+                5,
+            )
+            .unwrap();
+
+        let mut dm = DiscourseMemory::default();
+        dm.observe_active(&mem, &[(mary, 0.95)], &en);
+        dm.observe_active(&mem, &[(john_fiss, 0.85)], &en);
+        let (rewritten, binds) = dm.resolve_pronouns_in_clause("After that he went to garden.", &en);
+        assert!(
+            rewritten.to_lowercase().contains("john"),
+            "expected 'he' to resolve to 'john' across sense fission, got: {rewritten}"
+        );
+        assert!(binds.iter().any(|(c, _, _)| *c == john));
     }
 }

@@ -67,6 +67,20 @@ pub enum MemoryQueryKind {
         surface: String,
         target: Option<ConceptId>,
     },
+    ConnectConcepts {
+        a_surface: String,
+        a: Option<ConceptId>,
+        b_surface: String,
+        b: Option<ConceptId>,
+    },
+    SolveAnalogy {
+        a_surface: String,
+        a: Option<ConceptId>,
+        b_surface: String,
+        b: Option<ConceptId>,
+        c_surface: String,
+        c: Option<ConceptId>,
+    },
 }
 
 /// Answer and activated concepts returned when a query hits relational or episodic memory.
@@ -562,6 +576,75 @@ pub fn parse_memory_query(
                         },
                         query_lang,
                     ));
+                }
+            }
+        }
+    }
+
+    // 3b. Abstract reasoning & analogical queries (`M37`, backed by `AbstractReasoner`).
+    for (prefix, sep, suffix_opt) in [
+        ("how are ", " and ", Some(" connected")),
+        ("how are ", " and ", Some(" related")),
+        ("how is ", " related to ", None),
+        ("how is ", " connected to ", None),
+        ("como ", " e ", Some(" estão ligados")),
+        ("como ", " e ", Some(" estao ligados")),
+    ] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            let trimmed_rest = match suffix_opt {
+                Some(suf) => rest.strip_suffix(suf),
+                None => Some(rest),
+            };
+            if let Some(body) = trimmed_rest {
+                if let Some((raw_a, raw_b)) = body.split_once(sep) {
+                    let a_surface = strip_leading_article(raw_a.trim(), detect_pt).to_string();
+                    let b_surface = strip_leading_article(raw_b.trim(), detect_pt).to_string();
+                    if !a_surface.is_empty() && !b_surface.is_empty() {
+                        let a = resolve_query_target(memory, &query_lang, &a_surface);
+                        let b = resolve_query_target(memory, &query_lang, &b_surface);
+                        return Some((
+                            MemoryQueryKind::ConnectConcepts {
+                                a_surface,
+                                a,
+                                b_surface,
+                                b,
+                            },
+                            query_lang,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    for (sep1, sep2, sep3) in [
+        (" is to ", " as ", " is to "),
+        (" está para ", " assim como ", " está para "),
+        (" esta para ", " assim como ", " esta para "),
+        (" : ", " :: ", " : "),
+    ] {
+        if let Some((raw_a, after_a)) = cleaned.split_once(sep1) {
+            if let Some((raw_b, after_b)) = after_a.split_once(sep2) {
+                if let Some((raw_c, _)) = after_b.split_once(sep3) {
+                    let a_surface = strip_leading_article(raw_a.trim(), detect_pt).to_string();
+                    let b_surface = strip_leading_article(raw_b.trim(), detect_pt).to_string();
+                    let c_surface = strip_leading_article(raw_c.trim(), detect_pt).to_string();
+                    if !a_surface.is_empty() && !b_surface.is_empty() && !c_surface.is_empty() {
+                        let a = resolve_query_target(memory, &query_lang, &a_surface);
+                        let b = resolve_query_target(memory, &query_lang, &b_surface);
+                        let c = resolve_query_target(memory, &query_lang, &c_surface);
+                        return Some((
+                            MemoryQueryKind::SolveAnalogy {
+                                a_surface,
+                                a,
+                                b_surface,
+                                b,
+                                c_surface,
+                                c,
+                            },
+                            query_lang,
+                        ));
+                    }
                 }
             }
         }
@@ -1507,6 +1590,29 @@ pub fn try_answer_memory_query_at(
         MemoryQueryKind::HappenedAfter { surface, target } => {
             answer_happened_relative(memory, &query_lang, surface, *target, false)
         }
+        MemoryQueryKind::ConnectConcepts {
+            a_surface,
+            a,
+            b_surface,
+            b,
+        } => answer_connect_concepts(memory, &query_lang, a_surface, *a, b_surface, *b),
+        MemoryQueryKind::SolveAnalogy {
+            a_surface,
+            a,
+            b_surface,
+            b,
+            c_surface,
+            c,
+        } => answer_solve_analogy(
+            memory,
+            &query_lang,
+            a_surface,
+            *a,
+            b_surface,
+            *b,
+            c_surface,
+            *c,
+        ),
     };
     Some(res)
 }
@@ -1640,8 +1746,173 @@ fn answer_episodic_location(
     })
 }
 
-/// Resolves `"where was <entity> before <ref_loc>?"` purely from reverse-chronological
-/// `EpisodicTrace` sequences.
+fn episode_temporal_order_rank(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    ep: &noema_memory::EpisodicTrace,
+) -> Option<i32> {
+    let en = LanguageTag::en();
+    let check_en = lang.as_str() != "en";
+    for &(raw_cid, _) in &ep.active_concepts {
+        let cid = memory.canonical_id(raw_cid);
+        let check_lbl = |lbl: &str| -> Option<i32> {
+            match lbl.trim().to_ascii_lowercase().as_str() {
+                "yesterday" | "ontem" => Some(1),
+                "morning" | "manhã" | "manha" => Some(2),
+                "afternoon" | "tarde" => Some(3),
+                "evening" | "night" | "noite" => Some(4),
+                _ => None,
+            }
+        };
+        if let Some(rank) = check_lbl(&memory.label_for(cid, lang)) {
+            return Some(rank);
+        }
+        if check_en {
+            if let Some(rank) = check_lbl(&memory.label_for(cid, &en)) {
+                return Some(rank);
+            }
+        }
+    }
+    None
+}
+
+fn answer_connect_concepts(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    a_surface: &str,
+    a: Option<ConceptId>,
+    b_surface: &str,
+    b: Option<ConceptId>,
+) -> MemoryQaResult {
+    let is_pt = lang.as_str() == "pt";
+    let kind = MemoryQueryKind::ConnectConcepts {
+        a_surface: a_surface.to_string(),
+        a,
+        b_surface: b_surface.to_string(),
+        b,
+    };
+    let (Some(raw_a), Some(raw_b)) = (a, b) else {
+        let answer = if is_pt {
+            format!("ainda não conheço '{a_surface}' e '{b_surface}' o suficiente para conectá-los.")
+        } else {
+            format!("I do not know both '{a_surface}' and '{b_surface}' well enough to connect them yet.")
+        };
+        return MemoryQaResult {
+            kind,
+            answer,
+            active_concepts: Vec::new(),
+            target_concept: a.or(b),
+            grounded: false,
+        };
+    };
+    let ca = memory.canonical_id(raw_a);
+    let cb = memory.canonical_id(raw_b);
+    let chain = crate::reasoning::AbstractReasoner::infer_transitive_path(memory, ca, cb, 4, lang)
+        .or_else(|| {
+            crate::reasoning::AbstractReasoner::infer_transitive_path(memory, cb, ca, 4, lang)
+        });
+    if let Some(ch) = chain {
+        let mut active = vec![(ca, 0.95), (cb, 0.90)];
+        for step in &ch.steps {
+            if !active.iter().any(|(c, _)| *c == step.to) {
+                active.push((step.to, 0.78));
+            }
+        }
+        let answer = if is_pt {
+            format!("{} (confiança {:.2}).", ch.explanation, ch.confidence)
+        } else {
+            format!("{} (confidence {:.2}).", ch.explanation, ch.confidence)
+        };
+        return MemoryQaResult {
+            kind,
+            answer,
+            active_concepts: active,
+            target_concept: Some(ca),
+            grounded: true,
+        };
+    }
+    let answer = if is_pt {
+        format!("não encontrei caminho relacional entre '{a_surface}' e '{b_surface}'.")
+    } else {
+        format!("I found no stored relational path connecting '{a_surface}' and '{b_surface}'.")
+    };
+    MemoryQaResult {
+        kind,
+        answer,
+        active_concepts: vec![(ca, 0.8), (cb, 0.8)],
+        target_concept: Some(ca),
+        grounded: false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn answer_solve_analogy(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    a_surface: &str,
+    a: Option<ConceptId>,
+    b_surface: &str,
+    b: Option<ConceptId>,
+    c_surface: &str,
+    c: Option<ConceptId>,
+) -> MemoryQaResult {
+    let is_pt = lang.as_str() == "pt";
+    let kind = MemoryQueryKind::SolveAnalogy {
+        a_surface: a_surface.to_string(),
+        a,
+        b_surface: b_surface.to_string(),
+        b,
+        c_surface: c_surface.to_string(),
+        c,
+    };
+    let (Some(ra), Some(rb), Some(rc)) = (a, b, c) else {
+        let answer = if is_pt {
+            format!("não reconheço todos os conceitos da analogia '{a_surface}:{b_surface} :: {c_surface}:?'.")
+        } else {
+            format!("I do not recognize all concepts in '{a_surface} : {b_surface} :: {c_surface} : ?'.")
+        };
+        return MemoryQaResult {
+            kind,
+            answer,
+            active_concepts: Vec::new(),
+            target_concept: c.or(a),
+            grounded: false,
+        };
+    };
+    let ca = memory.canonical_id(ra);
+    let cb = memory.canonical_id(rb);
+    let cc = memory.canonical_id(rc);
+    if let Some(res) = crate::reasoning::AbstractReasoner::infer_analogy(memory, ca, cb, cc, lang) {
+        let answer = if is_pt {
+            format!("{} (escore {:.2}).", res.explanation, res.score)
+        } else {
+            format!("{} (score {:.2}).", res.explanation, res.score)
+        };
+        return MemoryQaResult {
+            kind,
+            answer,
+            active_concepts: vec![(cc, 0.95), (res.target, 0.92), (ca, 0.70), (cb, 0.70)],
+            target_concept: Some(res.target),
+            grounded: true,
+        };
+    }
+    let answer = if is_pt {
+        format!("não encontrei analogia fundamentada para '{a_surface}:{b_surface} :: {c_surface}:?'.")
+    } else {
+        format!("I could not find a grounded analogy for '{a_surface} : {b_surface} :: {c_surface} : ?'.")
+    };
+    MemoryQaResult {
+        kind,
+        answer,
+        active_concepts: vec![(ca, 0.75), (cb, 0.75), (cc, 0.85)],
+        target_concept: Some(cc),
+        grounded: false,
+    }
+}
+
+/// Resolves `"where was <entity> before <ref_loc>?"` from chronologically ordered
+/// `EpisodicTrace` sequences (honoring explicit temporal anchors like `yesterday < morning < afternoon < evening`
+/// and unifying mid-story provisional sense fissions).
 fn answer_episodic_location_before(
     memory: &AssociativeMemory,
     lang: &LanguageTag,
@@ -1673,8 +1944,12 @@ fn answer_episodic_location_before(
         };
     };
 
-    let ent_cid = memory.canonical_id(raw_ent);
-    let ref_cid = memory.canonical_id(raw_ref);
+    let ent_cid = crate::reasoning::resolve_world_entity_sense(memory, lang, raw_ent)
+        .map(|(c, _)| c)
+        .unwrap_or_else(|| memory.canonical_id(raw_ent));
+    let ref_cid = crate::reasoning::resolve_world_entity_sense(memory, lang, raw_ref)
+        .map(|(c, _)| c)
+        .unwrap_or_else(|| memory.canonical_id(raw_ref));
     let mut ent_targets = resolve_all_query_targets(memory, lang, entity_surface);
     if !ent_targets.contains(&ent_cid) {
         ent_targets.insert(0, ent_cid);
@@ -1686,26 +1961,53 @@ fn answer_episodic_location_before(
     let mut exclude = ent_targets.clone();
     exclude.extend_from_slice(&ref_targets);
 
-    let ref_epoch = memory.episodes().iter().rev().find_map(|ep| {
-        if episode_contains_any(memory, ep, &ent_targets)
-            && episode_contains_any(memory, ep, &ref_targets)
-        {
-            Some(ep.origin_epoch)
-        } else {
-            None
+    // Collect every episodic location observation of `ent_targets`, unifying fissioned senses.
+    let mut obs: Vec<(Option<i32>, u64, ConceptId, f32)> = Vec::new();
+    for ep in memory.episodes() {
+        let has_ent = episode_contains_any(memory, ep, &ent_targets)
+            || ep.active_concepts.iter().any(|&(rc, _)| {
+                crate::reasoning::resolve_world_entity_sense(memory, lang, rc)
+                    .is_some_and(|(c, _)| ent_targets.contains(&c))
+            });
+        if !has_ent {
+            continue;
         }
-    });
-
-    if let Some(r_epoch) = ref_epoch {
-        let prior = memory.episodes().iter().rev().find_map(|ep| {
-            if ep.origin_epoch >= r_epoch || !episode_contains_any(memory, ep, &ent_targets) {
-                return None;
+        let mut best_loc: Option<(ConceptId, f32)> = None;
+        for &(rc, w) in &ep.active_concepts {
+            if let Some((lc, cat)) = crate::reasoning::resolve_world_entity_sense(memory, lang, rc)
+            {
+                if cat == SemanticCategory::Location
+                    && !ent_targets.contains(&lc)
+                    && best_loc.is_none_or(|(_, bw)| w > bw)
+                {
+                    best_loc = Some((lc, w));
+                }
             }
-            let (loc_cid, loc_w) =
-                episode_top_category_concept(memory, ep, SemanticCategory::Location, &exclude)?;
-            Some((ep.origin_epoch, loc_cid, loc_w))
-        });
-        if let Some((prev_epoch, prev_loc_cid, prev_w)) = prior {
+        }
+        let Some((loc_cid, loc_w)) = best_loc.or_else(|| {
+            episode_top_category_concept(memory, ep, SemanticCategory::Location, &ent_targets)
+        }) else {
+            continue;
+        };
+        let t_rank = episode_temporal_order_rank(memory, lang, ep);
+        obs.push((t_rank, ep.origin_epoch, loc_cid, loc_w));
+    }
+
+    let any_temporal = obs.iter().any(|(r, _, _, _)| r.is_some());
+    if any_temporal {
+        obs.sort_by_key(|&(r, ep_num, _, _)| (r.unwrap_or(i32::MAX), ep_num));
+    }
+
+    let ref_pos = obs
+        .iter()
+        .rposition(|&(_, _, loc_cid, _)| loc_cid == ref_cid || ref_targets.contains(&loc_cid));
+
+    if let Some(rp) = ref_pos {
+        if let Some(&(_, prev_epoch, prev_loc_cid, prev_w)) = obs[..rp]
+            .iter()
+            .rev()
+            .find(|&&(_, _, lc, _)| lc != ref_cid && !exclude.contains(&lc))
+        {
             let ent_lbl = clean_label(&memory.label_for(ent_cid, lang));
             let ref_lbl = clean_label(&memory.label_for(ref_cid, lang));
             let prev_lbl = clean_label(&memory.label_for(prev_loc_cid, lang));
@@ -2171,5 +2473,54 @@ mod tests {
         let missing = try_answer_memory_query(&mem, &en, "Where was Mary before the garden?")
             .expect("qa before first");
         assert!(!missing.grounded, "expected refusal when no prior location exists");
+    }
+
+    #[test]
+    fn qa_temporal_before_orders_out_of_sequence_time_anchors_and_fission() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let mk = |m: &mut AssociativeMemory, w: &str, cat: SemanticCategory, seed: u64| {
+            let cid = m
+                .insert_concept(cat, PartOfSpeech::Noun, Some(w.to_string()), deterministic_unit_vec(seed, 32), None, 0)
+                .expect(w);
+            m.bind_lexeme_hebbian(w, en.clone(), cid, 0.95);
+            cid
+        };
+        let mary = mk(&mut mem, "mary", SemanticCategory::LivingBeing, 301);
+        let cinema = mk(&mut mem, "cinema", SemanticCategory::Location, 302);
+        let office = mk(&mut mem, "office", SemanticCategory::Location, 303);
+        let morning = mk(&mut mem, "morning", SemanticCategory::Abstract, 304);
+        let yesterday = mk(&mut mem, "yesterday", SemanticCategory::Abstract, 305);
+
+        let v = deterministic_unit_vec(306, 32);
+        // Arrives OUT of chronological order: morning (epoch 1) before yesterday (epoch 2)!
+        mem.store_episodic_trace(v.clone(), vec![(mary, 1.0), (cinema, 0.95), (morning, 0.9)], 0.2, 1);
+        mem.store_episodic_trace(v, vec![(mary, 1.0), (office, 0.95), (yesterday, 0.9)], 0.2, 2);
+
+        let res = try_answer_memory_query(&mem, &en, "Where was Mary before the cinema?")
+            .expect("qa temporal before");
+        assert!(res.grounded && res.answer.contains("office"), "got: {}", res.answer);
+    }
+
+    #[test]
+    fn qa_connects_multihop_concepts_and_solves_analogies_in_chat() {
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let tree = mem.resolve_lexeme(&en, "tree")[0].0;
+        let forest = mem.resolve_lexeme(&en, "forest")[0].0;
+        let water = mem.resolve_lexeme(&en, "water")[0].0;
+        let river = mem.resolve_lexeme(&en, "river")[0].0;
+
+        mem.learn_relation_with_source(tree, SemanticRelationKind::PartOf, forest, 0.9, 1, RelationSource::HumanDirect);
+        mem.learn_relation_with_source(forest, SemanticRelationKind::DependsOn, water, 0.9, 1, RelationSource::HumanDirect);
+        mem.learn_relation_with_source(water, SemanticRelationKind::PartOf, river, 0.9, 1, RelationSource::HumanDirect);
+
+        let conn = try_answer_memory_query(&mem, &en, "How are tree and water connected?")
+            .expect("connect query");
+        assert!(conn.grounded && conn.answer.contains("forest"), "got: {}", conn.answer);
+
+        let ana = try_answer_memory_query(&mem, &en, "tree is to forest as water is to what?")
+            .expect("analogy query");
+        assert!(ana.grounded && ana.answer.contains("river"), "got: {}", ana.answer);
     }
 }
