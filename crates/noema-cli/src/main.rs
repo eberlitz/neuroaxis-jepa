@@ -79,6 +79,7 @@ fn main() -> ExitCode {
         "decoders-demo" => run_decoders_demo(&args[2..]),
         "inner-voice-demo" => run_inner_voice_demo(&args[2..]),
         "plan-demo" => run_plan_demo(&args[2..]),
+        "eval" => run_eval(&args[2..]),
         "chat" => run_chat(&args[2..]),
         "grounded-demo" => run_grounded_demo(&args[2..]),
         "neurogenesis-demo" => run_neurogenesis_demo(),
@@ -133,6 +134,7 @@ fn print_usage() {
     println!("  noema decoders-demo [--concepts M]                 Run M23 ElectricalSignalDecoder (UDP + safe-idle) & external LlmTalkerBridge failover demo");
     println!("  noema inner-voice-demo [--concepts M]              Run M24 source-tagged guarded ModalityId(\"inner_voice\") recall priming & containment demo");
     println!("  noema plan-demo [--steps N] [--concepts M] [--talker-url URL|--talker-sock PATH] Run M25a hierarchical H>1 quasimetric planner & stall-breaker demo");
+    println!("  noema eval [--session DIR] [--concepts M] [--json PATH] [--compare BASE.json] [--skip-perceptual] Run repeatable cognitive eval scorecard");
     println!("  noema chat [--lang en|pt] [--concepts M] [--session DIR] [--starter] [--attach SOCK] [--talker-url URL|--talker-sock PATH] [--talker-model M] [--inner-voice] Interactive REPL / daemon attach");
     println!("  noema daemon [--session DIR] [--socket PATH] [--hz F] [--curriculum] [--talker-url URL|--talker-sock PATH] [--inner-voice] ... Always-on multimodal service");
     println!("  noema mcp [--socket PATH] [--session DIR]      Run zero-GPU JSON-RPC 2.0 MCP proxy over stdio");
@@ -9889,6 +9891,55 @@ fn run_plan_demo(args: &[String]) -> Result<(), String> {
                 out.source, out.latency_ms, out.text
             );
         }
+    }
+    Ok(())
+}
+
+fn run_eval(args: &[String]) -> Result<(), String> {
+    use noema_workspace::{EvalConfig, EvalReport, run_cognitive_eval};
+
+    let data_root = default_data_root();
+    let session_dir = parse_string_flag(args, "--session")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_root.join("sessions").join("live"));
+    let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
+    let starter = args.iter().any(|a| a == "--starter");
+    let skip_perceptual = args.iter().any(|a| a == "--skip-perceptual");
+    let json_out = parse_string_flag(args, "--json")?.map(PathBuf::from);
+    let compare_path = parse_string_flag(args, "--compare")?.map(PathBuf::from);
+    let plan_steps = parse_usize_flag(args, "--plan-steps", 55)?;
+
+    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let (mut engine, resumed) = load_engine_for_session(&session_dir, starter, max_concepts, device)?;
+    let label = if resumed {
+        format!("{}", session_dir.display())
+    } else {
+        format!("fresh({max_concepts})")
+    };
+
+    let report = run_cognitive_eval(
+        &mut engine,
+        &EvalConfig {
+            session_label: label,
+            include_perceptual: !skip_perceptual,
+            plan_steps,
+            data_root,
+        },
+    )
+    .map_err(|e| format!("cognitive eval failed: {e}"))?;
+
+    print!("{}", report.format_summary());
+    if let Some(ref base_path) = compare_path {
+        let base = EvalReport::load_json(base_path)
+            .map_err(|e| format!("failed loading baseline '{}': {e}", base_path.display()))?;
+        print!("{}", report.format_diff(&base));
+    }
+    if let Some(ref out_path) = json_out {
+        report
+            .save_json(out_path)
+            .map_err(|e| format!("failed saving eval JSON '{}': {e}", out_path.display()))?;
+        println!("Saved eval scorecard JSON -> {}", out_path.display());
     }
     Ok(())
 }

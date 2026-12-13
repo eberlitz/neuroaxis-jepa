@@ -7,6 +7,7 @@ pub mod decoders;
 pub mod discourse;
 pub mod embodied;
 pub mod engine;
+pub mod eval;
 pub mod frame_learner;
 pub mod generator;
 pub mod hardware_bridge;
@@ -52,6 +53,10 @@ pub use embodied::{
     WorldStepOutcome, extract_hemifield_embeddings,
 };
 pub use engine::{CognitiveEngine, LatentReasoningTrace};
+pub use eval::{
+    CoreV2HealthStats, EvalConfig, EvalReport, PerceptualEvalStats, PlanningEvalStats,
+    QaEvalStats, RecallHygieneStats, RouterAndInnerVoiceStats, run_cognitive_eval,
+};
 pub use frame_learner::{
     FrameTrainReport, LanguageFrameModel, SyntacticFrameLearner, TARGET_CATEGORIES,
     extract_frame_features,
