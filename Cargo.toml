@@ -8,6 +8,7 @@ members = [
     "crates/noema-workspace",
     "crates/noema-cli",
     "crates/noema-inspector",
+    "crates/noema-mujoco",
 ]
 
 [workspace.package]
