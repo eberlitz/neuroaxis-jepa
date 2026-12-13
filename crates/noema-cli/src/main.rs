@@ -311,8 +311,8 @@ fn build_warmup_sequences(mem: &noema_memory::AssociativeMemory) -> Vec<Vec<Vec<
         for word in chain {
             let hits = mem.resolve_lexeme(&en, word);
             if let Some(&(cid, _)) = hits.first() {
-                if let Some(emb) = mem.concept_embedding(cid) {
-                    seq.push(emb.to_vec());
+                if let Some(emb) = mem.concept_embedding_vec(cid) {
+                    seq.push(emb);
                 }
             }
         }
@@ -766,7 +766,7 @@ fn run_grounded_demo(args: &[String]) -> Result<(), String> {
 fn run_bench_vram(args: &[String]) -> Result<(), String> {
     let max_concepts = parse_usize_flag(args, "--concepts", 100_000)?;
     let epochs = parse_usize_flag(args, "--epochs", 100)?;
-    let host_fast_path = args.iter().any(|a| a == "--host-fast-path");
+    let host_fast_path = !args.iter().any(|a| a == "--no-host-fast-path");
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
     let ckpt_path = data_root.join("checkpoints").join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
@@ -781,25 +781,166 @@ fn run_bench_vram(args: &[String]) -> Result<(), String> {
     let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
     print_hardware_report(&adapter_desc);
 
-    let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset error: {e}"))?;
-    let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
-        .map_err(|e| format!("WordNet parse failed: {e}"))?;
-    let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
-        .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
-    let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
-        .map_err(|e| format!("alignment failed: {e}"))?;
-    let lexicon = SelectedLexicon::build(&wn, &cifar_keys, max_concepts);
+    let read_proc_rss_mib = || -> f64 {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines().find_map(|l| {
+                    l.strip_prefix("VmRSS:")
+                        .and_then(|v| v.split_whitespace().next())
+                        .and_then(|k| k.parse::<f64>().ok())
+                })
+            })
+            .map_or(0.0, |kb| kb / 1024.0)
+    };
 
-    let infer_device = gpu_device.clone().without_autodiff();
-    let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
-        .load_checkpoint(&ckpt_path)
-        .map_err(|e| format!("failed to load checkpoint: {e}"))?;
-
-    println!("=== Hydrating High-Capacity AssociativeMemory({DEFAULT_CONCEPT_DIM}d) into VRAM ===");
     let t_hydrate = Instant::now();
-    let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
-        .map_err(|e| format!("hydration failed: {e}"))?;
+    // Scope temporary WordNet / CIFAR-100 / grounding loaders so they are dropped before measuring
+    // runtime CognitiveEngine CPU RSS (`M44`).
+    let (mut mem, sample_photos, parity_queries, exact_top5_refs, _dense_emb_mib, dense_total_emb_mib) = {
+        let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset error: {e}"))?;
+        let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
+            .map_err(|e| format!("WordNet parse failed: {e}"))?;
+        let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
+            .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
+        let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
+            .map_err(|e| format!("alignment failed: {e}"))?;
+        let lexicon = SelectedLexicon::build(&wn, &cifar_keys, max_concepts);
+
+        let infer_device = gpu_device.clone().without_autodiff();
+        let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
+            .load_checkpoint(&ckpt_path)
+            .map_err(|e| format!("failed to load checkpoint: {e}"))?;
+
+        println!("=== Hydrating High-Capacity AssociativeMemory({DEFAULT_CONCEPT_DIM}d) into VRAM ===");
+        let mut mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
+            .map_err(|e| format!("hydration failed: {e}"))?;
+
+        // Top up past WordNet's ~117k ceiling with clustered semantic perturbations when benchmarking
+        // `150k–500k` concept scale (`M44`).
+        let base_n = mem.concept_count();
+        if max_concepts > base_n && base_n > 0 {
+            let anchor_count = base_n.min(256);
+            let stride = (base_n / anchor_count).max(1);
+            let mut anchors: Vec<Vec<f32>> = Vec::with_capacity(anchor_count);
+            for a in 0..anchor_count {
+                let row = (a * stride).min(base_n - 1);
+                if let Some(cid) = mem.concept_id_at_row(row) {
+                    if let Some(emb) = mem.concept_embedding(cid) {
+                        anchors.push(emb.to_vec());
+                    }
+                }
+            }
+            let extra = max_concepts - base_n;
+            let mut scratch = vec![0.0f32; DEFAULT_CONCEPT_DIM];
+            for i in 0..extra {
+                let a_vec = &anchors[i % anchors.len()];
+                let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ ((i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+                let mut norm_sq = 0.0f32;
+                for d in 0..DEFAULT_CONCEPT_DIM {
+                    state ^= state >> 30;
+                    state = state.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    state ^= state >> 27;
+                    let u = ((state >> 40) as f32) * (1.0 / ((1u64 << 24) as f32)) * 2.0 - 1.0;
+                    let v = a_vec[d] + 0.065 * u;
+                    scratch[d] = v;
+                    norm_sq += v * v;
+                }
+                let inv = if norm_sq > 1e-12 { norm_sq.sqrt().recip() } else { 1.0 };
+                for v in &mut scratch {
+                    *v *= inv;
+                }
+                let _ = mem.insert_concept(
+                    noema_core::SemanticCategory::PhysicalObject,
+                    noema_core::PartOfSpeech::Noun,
+                    None,
+                    scratch.clone(),
+                    None,
+                    0,
+                );
+            }
+        }
+
+        // Prepare 5 unseen CIFAR-100 visual embeddings ahead of timed ticks.
+        let mut sample_photos: Vec<Vec<f32>> = Vec::new();
+        for fine_name in ["sea", "forest", "tiger", "bicycle", "castle"] {
+            if let Some(fine_idx) = cifar.fine_names.iter().position(|n| n == fine_name) {
+                if let Some(&test_idx) = cifar.test.indices_for_fine_class(fine_idx).first() {
+                    if let Some(slice) = cifar.test.image_slice(test_idx) {
+                        let img_t = build_image_batch(&[slice], None, &infer_device);
+                        let emb = grounding_model
+                            .vision
+                            .forward(img_t)
+                            .try_into_data()
+                            .map_err(|e| e.to_string())?
+                            .try_to_vec::<f32>()
+                            .map_err(|e| e.to_string())?;
+                        sample_photos.push(emb);
+                    }
+                }
+            }
+        }
+
+        // Compute exact `f32` Top-5 cosine reference results across 20 queries BEFORE compacting to `i8`.
+        let n_rows = mem.embedding_row_count();
+        let probe_n = 20usize.min(n_rows);
+        let probe_stride = (n_rows / probe_n.max(1)).max(1);
+        let mut parity_queries: Vec<Vec<f32>> = Vec::with_capacity(probe_n);
+        for p in 0..probe_n {
+            let r = (p * probe_stride).min(n_rows - 1);
+            if let Some(cid) = mem.concept_id_at_row(r) {
+                if let Some(emb) = mem.concept_embedding(cid) {
+                    parity_queries.push(emb.to_vec());
+                }
+            }
+        }
+        let all_f32 = mem.embedding_slice_range(0, n_rows);
+        let mut exact_top5_refs: Vec<Vec<ConceptId>> = Vec::with_capacity(parity_queries.len());
+        for q in &parity_queries {
+            let mut top: Vec<(ConceptId, f32)> = Vec::with_capacity(6);
+            for (row, emb) in all_f32.as_chunks::<DEFAULT_CONCEPT_DIM>().0.iter().enumerate() {
+                let mut dot = 0.0f32;
+                for d in 0..DEFAULT_CONCEPT_DIM {
+                    dot += q[d] * emb[d];
+                }
+                if top.len() < 5 {
+                    if let Some(cid) = mem.concept_id_at_row(row) {
+                        top.push((cid, dot));
+                        if top.len() == 5 {
+                            top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                        }
+                    }
+                } else if dot > top[4].1 {
+                    if let Some(cid) = mem.concept_id_at_row(row) {
+                        top[4] = (cid, dot);
+                        top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    }
+                }
+            }
+            exact_top5_refs.push(top.into_iter().map(|(c, _)| c).collect());
+        }
+
+        let dense_emb_mib = (mem.embedding_ram_bytes() as f64) / (1024.0 * 1024.0);
+        // Dense duplicated `f32` baseline = CPU `embedding_data` + GPU dense `concept_matrix`.
+        let dense_total_emb_mib = dense_emb_mib * 2.0;
+
+        (
+            mem,
+            sample_photos,
+            parity_queries,
+            exact_top5_refs,
+            dense_emb_mib,
+            dense_total_emb_mib,
+        )
+    };
     let hydrate_secs = t_hydrate.elapsed().as_secs_f64();
+
+    // Compact to symmetric `i8` storage at scale (`M44`) before creating `VramMemoryIndex`
+    // so CPU & VRAM share one single `Arc` quantized slab with zero dense `f32` duplication!
+    if mem.concept_count() > 16_384 {
+        mem.compact_to_quantized_i8();
+    }
+    let quant_emb_mib = (mem.embedding_ram_bytes() as f64) / (1024.0 * 1024.0);
 
     let syn_initial = mem.total_synapse_count();
     let deg_initial = mem.mean_synapse_degree();
@@ -824,43 +965,62 @@ fn run_bench_vram(args: &[String]) -> Result<(), String> {
         println!("Host B=1 fast-path:  enabled (Device::flex() CPU mirror + GPU VramMemoryIndex)");
     }
     let vram_mib = engine.vram_index().vram_bytes_estimate() as f64 / (1024.0 * 1024.0);
+    let gpu_only_mib = engine.vram_index().gpu_tensor_bytes_estimate() as f64 / (1024.0 * 1024.0);
+    let rss_mib = read_proc_rss_mib();
+    let emb_reduction = if quant_emb_mib > 0.01 {
+        dense_total_emb_mib / quant_emb_mib
+    } else {
+        1.0
+    };
     println!(
-        "Hydrated concepts:   {} ({} synced to VRAM, {:.2} MiB tensor buffers) in {:.2}s",
+        "Hydrated concepts:   {} ({} synced, quantized_ivf={} [K={}], total_index={:.2} MiB, gpu_tensors={:.2} MiB) in {:.2}s",
         engine.memory().concept_count(),
         engine.vram_index().synced_concepts(),
+        engine.vram_index().is_quantized_ivf(),
+        engine.vram_index().ivf_cluster_count(),
         vram_mib,
+        gpu_only_mib,
         hydrate_secs
+    );
+    println!(
+        "Memory sparsity:     dense_dup_f32={:.2} MiB -> shared_i8={:.2} MiB ({:.2}x embedding drop) | proc_rss={:.1} MiB",
+        dense_total_emb_mib, quant_emb_mib, emb_reduction, rss_mib
     );
     println!(
         "Initial synapses:    {} edges (mean_deg={:.3}, max_deg={})\n",
         syn_initial, deg_initial, max_deg_initial
     );
 
-    // Prepare 5 unseen CIFAR-100 visual embeddings ahead of timed ticks.
-    let mut sample_photos: Vec<Vec<f32>> = Vec::new();
-    for fine_name in ["sea", "forest", "tiger", "bicycle", "castle"] {
-        if let Some(fine_idx) = cifar.fine_names.iter().position(|n| n == fine_name) {
-            if let Some(&test_idx) = cifar.test.indices_for_fine_class(fine_idx).first() {
-                if let Some(slice) = cifar.test.image_slice(test_idx) {
-                    let img_t = build_image_batch(&[slice], None, &infer_device);
-                    let emb = grounding_model
-                        .vision
-                        .forward(img_t)
-                        .try_into_data()
-                        .map_err(|e| e.to_string())?
-                        .try_to_vec::<f32>()
-                        .map_err(|e| e.to_string())?;
-                    sample_photos.push(emb);
-                }
+    // Measure Top-5 cosine recall parity vs exact `f32` across the 20 probe queries.
+    let quant_top5_hits = engine
+        .vram_index()
+        .search_semantic_batch_topk(&parity_queries, 5, -1.0)
+        .map_err(|e| format!("parity batch failed: {e}"))?;
+    let mut overlap_hits = 0usize;
+    let mut overlap_total = 0usize;
+    for (ref_ids, got) in exact_top5_refs.iter().zip(quant_top5_hits.iter()) {
+        overlap_total += ref_ids.len();
+        for &(cid, _) in got {
+            if ref_ids.contains(&cid) {
+                overlap_hits += 1;
             }
         }
     }
+    let top5_parity = if overlap_total > 0 {
+        overlap_hits as f64 / overlap_total as f64
+    } else {
+        1.0
+    };
+    println!(
+        "Top-5 Recall Parity: {overlap_hits}/{overlap_total} ({:.2}% vs exact f32, target >= 99.0%)",
+        top5_parity * 100.0
+    );
 
     // Prepare 8 concept query vectors for batched GPU recall benchmark.
     let mut batch_queries: Vec<Vec<f32>> = Vec::new();
     for &cid in engine.memory().concept_order().iter().take(8) {
-        if let Some(emb) = engine.memory().concept_embedding(cid) {
-            batch_queries.push(emb.to_vec());
+        if let Some(emb) = engine.memory().concept_embedding_vec(cid) {
+            batch_queries.push(emb);
         }
     }
 
@@ -959,7 +1119,8 @@ fn run_bench_vram(args: &[String]) -> Result<(), String> {
         if telemetry.actions.iter().any(|a| {
             matches!(
                 a,
-                CognitiveAction::ConsolidateNeuralWeights { .. }
+                CognitiveAction::ConsolidateSleep { .. }
+                    | CognitiveAction::ConsolidateNeuralWeights { .. }
                     | CognitiveAction::ConsolidatePerceptualAdapter { .. }
                     | CognitiveAction::SpawnSpecialist { .. }
             )
@@ -1009,6 +1170,56 @@ fn run_bench_vram(args: &[String]) -> Result<(), String> {
         engine.memory().mean_synapse_degree(),
         engine.memory().max_synapse_degree()
     );
+
+    if max_concepts >= 250_000 {
+        // Quick CBOR backwards-compat roundtrip check on a quantized memory slice.
+        let mut cbor_check = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
+        for (idx, q) in parity_queries.iter().take(16).enumerate() {
+            let _ = cbor_check.insert_concept(
+                noema_core::SemanticCategory::PhysicalObject,
+                noema_core::PartOfSpeech::Noun,
+                Some(format!("q_{idx}")),
+                q.clone(),
+                None,
+                0,
+            );
+        }
+        cbor_check.compact_to_quantized_i8();
+        let tmp_cbor = std::env::temp_dir().join(format!("noema_m44_bench_{}.cbor", std::process::id()));
+        cbor_check
+            .save_cbor(&tmp_cbor)
+            .map_err(|e| format!("M44 CBOR save failed: {e}"))?;
+        let reloaded = AssociativeMemory::load_cbor(&tmp_cbor)
+            .map_err(|e| format!("M44 CBOR load failed: {e}"))?;
+        let _ = std::fs::remove_file(&tmp_cbor);
+        if reloaded.concept_count() != cbor_check.concept_count() {
+            return Err("M44 CBOR roundtrip concept_count mismatch".to_string());
+        }
+
+        if vram_mib >= 200.0 {
+            return Err(format!("M44 VRAM gate failed: {vram_mib:.2} MiB >= 200 MiB"));
+        }
+        if top5_parity < 0.99 {
+            return Err(format!(
+                "M44 Top-5 parity gate failed: {:.2}% < 99.0%",
+                top5_parity * 100.0
+            ));
+        }
+        if emb_reduction < 2.5 {
+            return Err(format!(
+                "M44 memory reduction gate failed: {emb_reduction:.2}x < 2.5x"
+            ));
+        }
+        if steady_mean >= 12.0 || steady_p95 >= 15.0 {
+            return Err(format!(
+                "M44 steady latency gate failed: mean={steady_mean:.2}ms (target <12ms), p95={steady_p95:.2}ms (target <15ms)"
+            ));
+        }
+        println!(
+            "Status: OK (M44 250k scale gates passed: vram={vram_mib:.2}MiB<200MiB, parity={:.2}%>=99%, reduction={emb_reduction:.2}x>=2.5x, steady={steady_mean:.2}ms<12ms, p95={steady_p95:.2}ms<15ms, cbor_ok=true)",
+            top5_parity * 100.0
+        );
+    }
 
     Ok(())
 }

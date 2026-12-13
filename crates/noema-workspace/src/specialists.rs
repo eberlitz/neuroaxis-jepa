@@ -1586,12 +1586,16 @@ impl SyntacticRelationalSpecialist {
         }
         }
 
-        let mut vec_parts: Vec<(&[f32], f32)> = Vec::new();
+        let mut owned_parts: Vec<(Vec<f32>, f32)> = Vec::new();
         for &(cid, w) in &active_concepts {
-            if let Some(emb) = memory.concept_embedding(cid) {
-                vec_parts.push((emb, w));
+            if let Some(emb) = memory.concept_embedding_vec(cid) {
+                owned_parts.push((emb, w));
             }
         }
+        let vec_parts: Vec<(&[f32], f32)> = owned_parts
+            .iter()
+            .map(|(v, w)| (v.as_slice(), *w))
+            .collect();
         let syntactic_vec = blend_unit_vecs(&vec_parts, dim);
         let episode_roles = extract_episode_roles(
             memory,
@@ -1668,16 +1672,19 @@ impl SpatialVisualSpecialist {
 
         let mut active_concepts = Vec::new();
         let mut actions = Vec::new();
+        let mut owned_parts: Vec<(Vec<f32>, f32)> = Vec::new();
+        for &(cid, sim) in matches.iter().take(3) {
+            active_concepts.push((cid, sim));
+            if let Some(emb) = memory.concept_embedding_vec(cid) {
+                owned_parts.push((emb, 0.45 * sim));
+            }
+        }
         let mut parts: Vec<(&[f32], f32)> = Vec::new();
         if vis_norm.len() == dim && l2_norm(&vis_norm) > 1e-4 {
             parts.push((&vis_norm, 0.75));
         }
-
-        for &(cid, sim) in matches.iter().take(3) {
-            active_concepts.push((cid, sim));
-            if let Some(emb) = memory.concept_embedding(cid) {
-                parts.push((emb, 0.45 * sim));
-            }
+        for (emb, w) in &owned_parts {
+            parts.push((emb.as_slice(), *w));
         }
         let visual_vec = blend_unit_vecs(&parts, dim);
 

@@ -2454,12 +2454,16 @@ impl CognitiveEngine {
         let sensory_vec = if is_idle {
             vec![0.0; dim]
         } else {
-            let mut vec_parts: Vec<(&[f32], f32)> = Vec::new();
+            let mut owned_parts: Vec<(Vec<f32>, f32)> = Vec::new();
             for &(cid, w) in &direct_active {
-                if let Some(emb) = self.memory.concept_embedding(cid) {
-                    vec_parts.push((emb, w));
+                if let Some(emb) = self.memory.concept_embedding_vec(cid) {
+                    owned_parts.push((emb, w));
                 }
             }
+            let mut vec_parts: Vec<(&[f32], f32)> = owned_parts
+                .iter()
+                .map(|(v, w)| (v.as_slice(), *w))
+                .collect();
             if let Some(ref vis) = visual_part {
                 if vis.len() == dim {
                     vec_parts.push((vis.as_slice(), 1.0));
@@ -2502,7 +2506,7 @@ impl CognitiveEngine {
                 if seen_ids.contains(&cid) {
                     continue;
                 }
-                if let Some(emb) = self.memory.concept_embedding(cid) {
+                if let Some(emb) = self.memory.concept_embedding_vec(cid) {
                     let scale = w.clamp(0.4, 1.0);
                     let scaled: Vec<f32> = emb.iter().map(|&v| v * scale).collect();
                     entities.push(scaled);
