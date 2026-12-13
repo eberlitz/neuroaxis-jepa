@@ -535,6 +535,25 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 
 - **Verification:** `cargo clippy --offline --workspace --all-targets -- -D warnings` (`0` warnings), `cargo test --offline --workspace -- --test-threads=1` (`307/307` passed), `noema-cli bench-vram --concepts 250000 --epochs 50` (`Status: OK`, `vram=127.84MiB<200MiB`, `parity=100.00%>=99%`, `reduction=8.32x>=2.5x`, `steady=5.95ms<12ms`, `p95=14.35ms<15ms`, `cbor_ok=true`, `proc_rss=786.0 MiB`), `noema-cli eval --compare /tmp/noema_eval_baseline0.json` (**`Composite 100.0 / 100.0`, `0` regressions**, `bAbI live_mem(n=40)=95.00%`, `H=3 Plan 1.104ms`), `curriculum-demo --items-per-source 10` (`7.98s`, `rollbacks=0`, `domains=1.000`, `vram=19.79MiB`), `noema-inspector --smoke-test` (`5.50ms`, PASS).
 
+### 2026-12-13 — Milestone 45: Native Spoken Audio Output Pipeline (`DecoderChannelKind::AudioSpeech`, `D-030`)
+- **Pure-Rust Zero-Dependency `16 kHz` Formant/Diphone Prosody Synthesizer (`crates/noema-core/src/lib.rs`, `crates/noema-workspace/src/voice_synth.rs`, `crates/noema-cli/src/main.rs`):**
+  - Added `DecoderChannelKind::AudioSpeech` (`index() = 7`, `label() = "audio_speech"`) while keeping `NUM_DECODER_CHANNELS = 8` unchanged so existing `output_router_512d.bpk` checkpoints remain 100% compatible.
+  - Built `FormantVoiceSynthesizer` + `AudioSpeechDecoder` (`RoutedDecoder` for `DecoderChannelKind::AudioSpeech`) + `play_wav_nonblocking` (`pw-play`) with **zero new Cargo dependencies** (`Cargo.toml` and `Cargo.lock` untouched):
+    - Unicode-safe EN/PT/DE grapheme-to-phoneme diphone parser (`.chars()` only) driving a Klatt-style 3-formant 2nd-order IIR resonator bank with Rosenberg glottal pulse + deterministic xorshift noise and `tanh` soft limiter guaranteeing finite `16 kHz` mono PCM with `peak_abs <= 0.98`.
+    - Prosody conditioned on live `AffectSnapshot` (pitch, speaking rate, energy, overload micro-tremor) and Broca `DiscourseIntent` (rising interrogative terminal `F0` normalized over active spoken span so trailing punctuation silence never clips the terminal rise, declarative falling `F0`, strictly silent on `SleepConsolidation`).
+    - Plane-3 `AcousticDetailBank` `24×16` fine log-mel spectral centroid conditioning (`formant_shift_ratio ∈ [0.75, 1.28]`).
+    - Strict zero-leak guard inside `AudioSpeechDecoder` (`0` audio emissions on `Idle`, `ConsolidateSleep`/`ConsolidateNeuralWeights`/`ConsolidatePerceptualAdapter`, or dormant ticks).
+
+| `noema-cli voice-demo` Act | Measured Result | Gate |
+|---|---|---|
+| **Act 1: `16 kHz` EN/PT/DE PCM & WAV** | EN `29,994` (`1.87s`, `60,032 B`), PT `35,850` (`2.24s`, `71,744 B`), DE `29,494` (`1.84s`, `59,032 B`), all finite `peak = 0.8075` | `<= 0.98` & valid WAV ✅ |
+| **Act 2: Affect & Broca Prosody** | Joy `161.3 Hz / 1.13x / 1.52s` vs Pain `102.3 Hz / 0.79x / 2.18s`; Question terminal `159.9 Hz` (`mean 139.3 Hz`) vs Answer `121.9 Hz` (`mean 133.7 Hz`); Sleep `0` samples | Measurable shift & `0` sleep ✅ |
+| **Act 3: Plane-3 Timbre Anchor** | Dark `formant_shift=0.871` (`centroid=1161.6 Hz`) vs Bright `formant_shift=1.145` (`centroid=1502.4 Hz`) | Measurable timbre shift ✅ |
+| **Act 4: `DecoderRegistry` Zero-Leak** | `idle_sleep_audio_leaks = 0`, `active_emitted = 1` (`27,035` samples, `peak = 0.8075`) | `0` leaks on Idle/sleep ✅ |
+| **Act 5: Voice-to-Ear Roundtrip** | `AudioSpectrogramPipeline::encode_3plane` `512d`, `norm = 1.0000`, `cos(a,b) = -0.1165`, `is_stereo = false`, `pw_play_guard_ok = true` | Clean roundtrip ✅ |
+
+- **Verification:** `git diff Cargo.toml Cargo.lock` empty (`0` new Cargo deps), `cargo clippy --offline --workspace --all-targets -- -D warnings` (`0` warnings), `cargo test --offline --workspace -- --test-threads=1` (`313/313` passed across `12` suites), `noema-cli voice-demo` (`5/5` acts PASS), `noema-cli eval --compare /tmp/noema_eval_baseline0.json` (**`Composite 100.0 / 100.0`, `0` regressions**, `bAbI live_mem(n=40)=95.00%`, `COCO R@10=38.00%`, `SugarCrepe=60.81%`, `SimLex EN=0.5123`), `curriculum-demo --items-per-source 10` (`8.13s`, `rollbacks=0`, `domains=1.000`, `vram=19.79MiB`), `noema-inspector --smoke-test` (`648.0ms`, `step_ms=6.92ms`, PASS).
+
 ---
 
 ## 2. Decisions
@@ -632,6 +651,9 @@ Before starting Phase 6 (`M30–M35`), we captured a clean read-only baseline on
 
 ### D-029 — Zero-Copy `SharedQuantizedSlab` (`Arc<RwLock<i8>>`) & Host-Centroid Coarse IVF (`M44`)
 - **Why:** Naive `Arc<Vec<i8>>` sharing between `AssociativeMemory` and `VramMemoryIndex` caused `Arc::make_mut` to clone the entire `123 MiB` slab on live concept inductions (`46–101 ms` p95 spikes), while running `[1, 512] × [512, 256]` centroid routing on Vulkan added `~5 ms` readback latency per `B=1` tick. Wrapping the quantized slab in `SharedQuantizedSlab(Arc<RwLock<QuantizedEmbeddingSlab>>)` (deep-cloned only on `AssociativeMemory::clone()` for `EngineEvalSnapshot` isolation), mirroring `K=256` centroids (`0.5 MiB`) on host, and using bounds-check-free `as_chunks::<8>()` `dot_i16_i8` with `nprobe=64` across 12 threads achieved **`8.32×` embedding drop**, **`127.84 MiB` total index (`4.82 MiB` GPU tensors)**, **`100.00%` Top-5 parity**, and **`5.95 ms` steady mean / `14.35 ms` p95** at `250,000` concepts with `0` eval regressions.
+
+### D-030 — Zero-Dependency `DecoderChannelKind::AudioSpeech` & Active-Span Intonation Normalization (`M45`)
+- **Why:** Adding native spoken output via a pure-Rust `16 kHz` Klatt formant/diphone synthesizer avoids external TTS/audio-crate bloat (`0` new Cargo deps) while keeping `NUM_DECODER_CHANNELS = 8` intact (`AudioSpeech` maps to router slot `7`, preserving `output_router_512d.bpk` compatibility while `DecoderRegistry` dispatches on exact enum identity). Normalizing the pitch contour over the active spoken sample span (excluding trailing `?`/`.` punctuation silence) prevents terminal pauses from dampening interrogative rising `F0` (`+14.8%` terminal rise vs utterance mean).
 
 ---
 
@@ -744,5 +766,5 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 - [x] **M42:** System-2 Explicit Grammar Rule Learning & Extensive-Sleep Encoder/Decoder Distillation (`GrammarRuleStore`, `DeepSleepDistiller`, `3/4 (75%)` EN/PT surface tables retired, `grammar-sleep-demo` 6/6 acts PASS: S2 unseen German `20/20 (100.0%)`, Plane-1 zero-S2 `40.0% -> 100.0%`, `SpeechDecoder` `0.0% -> 100.0%`, `replay=0.50`, `anchor_cos=0.9979`, belief-revision unlearning + synthetic-drift rollback verified, `299/299` tests, `0` clippy warnings, `Composite 100.0`, `0` regressions, `D-027`).
 - [x] **M43:** Autonomous Curiosity, Abstract Schema/Variable Reasoning & Causal Counterfactuals (`S2GoalStack::decompose_goal` + local `AskQuestion` gap-filling, AMIE+ variable schema induction `100.0%` held-out precision, causal `Supported`/`Refuted`/`Unknown` + `do(mediator=absent)` counterfactuals, Active Inference `CognitiveAction::InvokeTool`, **`bAbI live_mem(n=40) 85.00% -> 95.00%`** on 82k live mind, `autonomy-demo` 5/5 acts PASS, `305/305` tests, `0` clippy warnings, `Composite 100.0`, `0` regressions, `D-028`).
 - [x] **M44:** Memory Sparsity, Quantized VRAM & GPU Scaling (`SharedQuantizedSlab` `Arc<RwLock<i8>>` + `K=256` Coarse-Centroid IVF + `as_chunks::<8>()` `dot_i16_i8` + batched dirty-row sync: `bench-vram --concepts 250000 --epochs 50` **`127.84 MiB < 200 MiB`** [`4.82 MiB` GPU tensors], **`8.32×`** embedding drop [`1,024 -> 123.02 MiB`], **`100.00%`** Top-5 parity, **`5.95 ms` mean / `14.35 ms` p95**, `cbor_ok=true`, `curriculum-demo` VRAM `65.24 -> 19.79 MiB`, `307/307` tests, `0` clippy warnings, `Composite 100.0`, `0` regressions, `D-029`).
-- [ ] **M45:** Native Spoken Audio Output Pipeline (Plane-3 Acoustic Synthesis, `DecoderChannelKind::AudioSpeech`).
-- [ ] **M46:** Small-LLM Cognitive Amplification Benchmark (Lemonade `http://localhost:13305`) & End-to-End Autonomous Soak Certification.
+- [x] **M45:** Native Spoken Audio Output Pipeline (Plane-3 Acoustic Synthesis, `DecoderChannelKind::AudioSpeech`, pure-Rust `16 kHz` formant/diphone prosody synthesizer, `0` new Cargo deps: `voice-demo` 5/5 acts PASS, finite `peak=0.8075<=0.98`, Affect Joy `161.3 Hz / 1.13x` vs Pain `102.3 Hz / 0.79x`, Question terminal `159.9 Hz` vs Answer `121.9 Hz`, Plane-3 timbre shift `1161.6 -> 1502.4 Hz`, `0` Idle/sleep leaks, clean Voice-to-Ear `512d` roundtrip, `313/313` tests, `0` clippy warnings, `Composite 100.0`, `0` regressions, `D-030`).
+- [ ] **M46:** End-to-End Autonomous Soak Certification *(Small-LLM Cognitive Amplification Benchmark on Lemonade `http://localhost:13305` deferred per user request)*.

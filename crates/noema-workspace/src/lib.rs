@@ -43,6 +43,7 @@ pub mod system1;
 pub mod text_planes;
 pub mod text_train;
 pub mod vram_memory;
+pub mod voice_synth;
 pub mod web_cockpit;
 pub mod world_model;
 
@@ -249,6 +250,10 @@ pub use specialists::{
     zero_shot_unseen_test_frames,
 };
 pub use vram_memory::VramMemoryIndex;
+pub use voice_synth::{
+    AudioSpeechDecoder, FormantVoiceSynthesizer, SynthesizedSpeech, VOICE_SAMPLE_RATE,
+    VoiceProsodyConfig, VoiceSynthesisRequest, play_wav_nonblocking,
+};
 pub use web_cockpit::{
     AudioSpatialTelemetry, COCKPIT_HTML, CockpitGraphEdge, CockpitGraphNode, CockpitSnapshot,
     ParsedHttpRequest, ResourceMemoryTelemetry, ThinkingFlowEvent, WebCockpitConfig,

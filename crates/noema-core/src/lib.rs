@@ -891,6 +891,8 @@ pub enum DecoderChannelKind {
     ElectricalSignal,
     MotorActuator,
     AgentBridge,
+    /// Native pure-Rust spoken audio output channel (`M45`, shares extensible router slot 7).
+    AudioSpeech,
     Custom(String),
 }
 
@@ -905,7 +907,7 @@ impl DecoderChannelKind {
             Self::ElectricalSignal => 4,
             Self::MotorActuator => 5,
             Self::AgentBridge => 6,
-            Self::Custom(_) => 7,
+            Self::AudioSpeech | Self::Custom(_) => 7,
         }
     }
 
@@ -947,6 +949,7 @@ impl DecoderChannelKind {
             Self::ElectricalSignal => "electrical_signal",
             Self::MotorActuator => "motor_actuator",
             Self::AgentBridge => "agent_bridge",
+            Self::AudioSpeech => "audio_speech",
             Self::Custom(name) => name.as_str(),
         }
     }
@@ -1691,6 +1694,17 @@ mod tests {
         let decoded: CognitiveAction =
             serde_json::from_str(&encoded).expect("deserialize InvokeTool");
         assert_eq!(decoded, action);
+    }
+
+    #[test]
+    fn audio_speech_channel_roundtrips_json() {
+        let ch = DecoderChannelKind::AudioSpeech;
+        assert_eq!(ch.label(), "audio_speech");
+        assert!(ch.index() < NUM_DECODER_CHANNELS);
+        let encoded = serde_json::to_string(&ch).expect("serialize AudioSpeech");
+        let decoded: DecoderChannelKind =
+            serde_json::from_str(&encoded).expect("deserialize AudioSpeech");
+        assert_eq!(decoded, ch);
     }
 
     #[test]

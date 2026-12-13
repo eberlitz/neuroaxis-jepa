@@ -108,6 +108,7 @@ fn main() -> ExitCode {
         "text3p-demo" => run_text3p_demo(),
         "grammar-sleep-demo" => run_grammar_sleep_demo(),
         "autonomy-demo" => run_autonomy_demo(),
+        "voice-demo" => run_voice_demo(),
         "stream-demo" => run_stream_demo(&args[2..]),
         "speech-demo" => run_speech_demo(&args[2..]),
         "discourse-demo" => run_discourse_demo(&args[2..]),
@@ -183,6 +184,7 @@ fn print_usage() {
     println!("  noema text3p-demo                              Run M41 5-act 3-plane text architecture verification demo");
     println!("  noema grammar-sleep-demo                       Run M42 6-act System-2 grammar & deep-sleep distillation demo (zero hardcoded German)");
     println!("  noema autonomy-demo                            Run M43 5-act autonomous curiosity, variable schema induction, counterfactuals & tool action demo");
+    println!("  noema voice-demo                               Run M45 5-act native 16 kHz formant/diphone spoken audio output & voice-to-ear roundtrip demo");
     println!("  noema specialize-lexicon [--session DIR] [--wordnet DIR] [--iterations N] [--dry-run] Hydrate WordNet !/&/$ edges & run Attract-Repel VSP");
     println!("  noema stream-demo [--hz F]                     Run endless background loop w/ decoupled Language, Motor & EEG outputs");
     println!("  noema speech-demo [--concepts M]               Run Broca speech decoder, AskQuestion, Q&A & cached 30k lexicon showcase");
@@ -14294,5 +14296,368 @@ fn run_autonomy_demo() -> Result<(), String> {
     }
 
     println!("\nStatus: OK (Milestone 43 Autonomous Curiosity, Variable Schemas & Counterfactuals — all 5 acts passed)");
+    Ok(())
+}
+
+/// Milestone 45: Native Spoken Audio Output Pipeline (`DecoderChannelKind::AudioSpeech`) 5-act showcase.
+fn run_voice_demo() -> Result<(), String> {
+    use noema_core::{AffectSnapshot, RuntimeMemoryStats, ThoughtState};
+    use noema_workspace::{
+        AcousticDetailEntry, AudioSpeechDecoder, DiscourseIntent, FormantVoiceSynthesizer,
+        SynthesizedSpeech, VOICE_SAMPLE_RATE, VoiceProsodyConfig, VoiceSynthesisRequest,
+        play_wav_nonblocking,
+    };
+
+    println!("=== Milestone 45: Native Spoken Audio Output Pipeline (voice-demo) ===");
+
+    let synth = FormantVoiceSynthesizer::new(VoiceProsodyConfig::default());
+    let calm_affect = AffectSnapshot::default();
+
+    // Act 1: 16 kHz EN / PT / DE finite PCM synthesis & canonical .wav write/read roundtrip.
+    println!("\n--- Act 1: 16 kHz EN/PT/DE Finite PCM Synthesis & WAV Roundtrip ---");
+    let phrases = [
+        ("en", LanguageTag::en(), "The red apple is on the kitchen table."),
+        ("pt", LanguageTag::pt(), "A maçã vermelha está na mesa da cozinha."),
+        ("de", LanguageTag::new("de"), "Der rote Apfel liegt auf dem Tisch."),
+    ];
+    let tmp_dir = std::env::temp_dir().join("noema_m45_voice_demo");
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("create tmp dir: {e}"))?;
+    let mut act1_wavs: Vec<PathBuf> = Vec::new();
+    for (tag, lang, text) in &phrases {
+        let speech = synth.synthesize(&VoiceSynthesisRequest {
+            text: (*text).to_string(),
+            lang: lang.clone(),
+            intent: DiscourseIntent::GroundedQaAnswer,
+            affect: calm_affect,
+            detail_anchor: None,
+        });
+        let all_finite = speech.pcm_f32.iter().all(|s| s.is_finite());
+        let wav_path = tmp_dir.join(format!("m45_{tag}.wav"));
+        speech
+            .write_wav(&wav_path)
+            .map_err(|e| format!("write {tag} wav: {e}"))?;
+        let wav_bytes = fs::metadata(&wav_path)
+            .map_err(|e| format!("stat {tag} wav: {e}"))?
+            .len();
+        println!(
+            "  [{tag}] sr={}Hz | samples={} ({:.2}s) | phonemes={} | peak={:.4} | finite={} | wav={}B",
+            speech.sample_rate,
+            speech.pcm_f32.len(),
+            speech.duration_secs,
+            speech.phoneme_count,
+            speech.peak_abs,
+            all_finite,
+            wav_bytes
+        );
+        if speech.sample_rate != VOICE_SAMPLE_RATE
+            || speech.pcm_f32.is_empty()
+            || !all_finite
+            || speech.peak_abs <= 0.05
+            || speech.peak_abs > 0.98
+            || wav_bytes <= 44
+        {
+            return Err(format!("Act 1 failed for lang={tag}"));
+        }
+        act1_wavs.push(wav_path);
+    }
+
+    // Act 2: AffectSnapshot + Broca DiscourseIntent prosody modulation (pitch, tempo, rising vs falling F0).
+    println!("\n--- Act 2: AffectSnapshot & Broca DiscourseIntent Prosody Modulation ---");
+    let joy_affect = AffectSnapshot {
+        pain: 0.0,
+        joy: 0.95,
+        overload_pain: 0.0,
+        valence: 0.90,
+        ..AffectSnapshot::default()
+    };
+    let pain_affect = AffectSnapshot {
+        pain: 0.85,
+        joy: 0.0,
+        overload_pain: 0.45,
+        valence: -0.90,
+        ..AffectSnapshot::default()
+    };
+    let joy_speech = synth.synthesize(&VoiceSynthesisRequest {
+        text: "The bright bird sings in the garden.".to_string(),
+        lang: LanguageTag::en(),
+        intent: DiscourseIntent::GroundedQaAnswer,
+        affect: joy_affect,
+        detail_anchor: None,
+    });
+    let pain_speech = synth.synthesize(&VoiceSynthesisRequest {
+        text: "The bright bird sings in the garden.".to_string(),
+        lang: LanguageTag::en(),
+        intent: DiscourseIntent::GroundedQaAnswer,
+        affect: pain_affect,
+        detail_anchor: None,
+    });
+    let question_speech = synth.synthesize(&VoiceSynthesisRequest {
+        text: "Where is the apple?".to_string(),
+        lang: LanguageTag::en(),
+        intent: DiscourseIntent::CuriosityQuestion,
+        affect: calm_affect,
+        detail_anchor: None,
+    });
+    let answer_speech = synth.synthesize(&VoiceSynthesisRequest {
+        text: "Where is the apple.".to_string(),
+        lang: LanguageTag::en(),
+        intent: DiscourseIntent::GroundedQaAnswer,
+        affect: calm_affect,
+        detail_anchor: None,
+    });
+    let sleep_speech = synth.synthesize(&VoiceSynthesisRequest {
+        text: "Consolidating memory traces.".to_string(),
+        lang: LanguageTag::en(),
+        intent: DiscourseIntent::SleepConsolidation,
+        affect: calm_affect,
+        detail_anchor: None,
+    });
+    println!(
+        "  Joy:  mean_f0={:.1}Hz | rate={:.2}x | dur={:.2}s",
+        joy_speech.mean_f0_hz, joy_speech.speaking_rate_scale, joy_speech.duration_secs
+    );
+    println!(
+        "  Pain: mean_f0={:.1}Hz | rate={:.2}x | dur={:.2}s",
+        pain_speech.mean_f0_hz, pain_speech.speaking_rate_scale, pain_speech.duration_secs
+    );
+    println!(
+        "  Question: terminal_f0={:.1}Hz (mean={:.1}Hz) | Answer: terminal_f0={:.1}Hz (mean={:.1}Hz) | Sleep samples={}",
+        question_speech.terminal_f0_hz,
+        question_speech.mean_f0_hz,
+        answer_speech.terminal_f0_hz,
+        answer_speech.mean_f0_hz,
+        sleep_speech.pcm_f32.len()
+    );
+    if joy_speech.mean_f0_hz <= pain_speech.mean_f0_hz + 15.0
+        || joy_speech.speaking_rate_scale <= pain_speech.speaking_rate_scale + 0.15
+        || question_speech.terminal_f0_hz <= answer_speech.terminal_f0_hz + 15.0
+        || !sleep_speech.pcm_f32.is_empty()
+    {
+        return Err("Act 2 failed: Affect/DiscourseIntent prosody modulation check failed".to_string());
+    }
+
+    // Act 3: Plane-3 AcousticDetailBank timbre conditioning (formant_shift_ratio & spectral centroid).
+    println!("\n--- Act 3: Plane-3 AcousticDetailBank Timbre Conditioning ---");
+    let mut low_mel = vec![-6.0f32; 24 * 16];
+    let mut high_mel = vec![-6.0f32; 24 * 16];
+    for f in 0..24 {
+        low_mel[f * 16 + 1] = 2.0;
+        low_mel[f * 16 + 2] = 1.5;
+        high_mel[f * 16 + 13] = 2.0;
+        high_mel[f * 16 + 14] = 1.8;
+    }
+    let make_anchor = |seed: u64, mel: Vec<f32>| AcousticDetailEntry {
+        semantic_key: deterministic_unit_vec(seed, DEFAULT_CONCEPT_DIM),
+        concept_id: None,
+        sample_rate: VOICE_SAMPLE_RATE,
+        is_stereo: false,
+        azimuth_est: 0.0,
+        fine_log_mel: mel,
+        pcm_snippet: Vec::new(),
+        epoch: 1,
+    };
+    let dark_voice = synth.synthesize(&VoiceSynthesisRequest {
+        text: "A quiet ocean wave rolls slowly.".to_string(),
+        lang: LanguageTag::en(),
+        intent: DiscourseIntent::GroundedQaAnswer,
+        affect: calm_affect,
+        detail_anchor: Some(make_anchor(4501, low_mel)),
+    });
+    let bright_voice = synth.synthesize(&VoiceSynthesisRequest {
+        text: "A quiet ocean wave rolls slowly.".to_string(),
+        lang: LanguageTag::en(),
+        intent: DiscourseIntent::GroundedQaAnswer,
+        affect: calm_affect,
+        detail_anchor: Some(make_anchor(4502, high_mel)),
+    });
+    let dark_centroid = dark_voice.spectral_centroid_hz();
+    let bright_centroid = bright_voice.spectral_centroid_hz();
+    println!(
+        "  Dark anchor:   formant_shift={:.3} | spectral_centroid={:.1}Hz",
+        dark_voice.formant_shift_ratio, dark_centroid
+    );
+    println!(
+        "  Bright anchor: formant_shift={:.3} | spectral_centroid={:.1}Hz",
+        bright_voice.formant_shift_ratio, bright_centroid
+    );
+    if bright_voice.formant_shift_ratio <= dark_voice.formant_shift_ratio + 0.15
+        || bright_centroid <= dark_centroid + 60.0
+    {
+        return Err("Act 3 failed: Plane-3 timbre shift not measurable".to_string());
+    }
+
+    // Act 4: DecoderRegistry zero-leak guard on Idle / ConsolidateSleep + active AudioSpeech emission.
+    println!("\n--- Act 4: DecoderRegistry Zero-Leak Guard (Idle/Sleep vs Active AudioSpeech) ---");
+    let dev = Device::flex();
+    let dim = DEFAULT_CONCEPT_DIM;
+    let ws_cfg = WorkspaceConfig {
+        num_slots: 8,
+        dim,
+        memory_decay: 0.05,
+    };
+    let ws = WorkspaceModel::new(&ws_cfg, &dev);
+    let engine = CognitiveEngine::new(ws, seed_english_lexicon(dim), ws_cfg, dev);
+    let (tx, rx) = std::sync::mpsc::channel::<SynthesizedSpeech>();
+    let mut registry = DecoderRegistry::new(None);
+    registry.register(Box::new(
+        AudioSpeechDecoder::new(VoiceProsodyConfig::default()).with_sender(tx),
+    ));
+
+    let make_thought = |epoch: u64, is_idle: bool, actions: Vec<CognitiveAction>, gates: Vec<(DecoderChannelKind, f32)>| {
+        ThoughtState {
+            epoch,
+            elapsed_ms: epoch * 100,
+            step_latency_ms: 1.0,
+            preferred_lang: LanguageTag::en(),
+            is_idle,
+            idle_streak: if is_idle { 5 } else { 0 },
+            sleep_cycles: 0,
+            context_state: deterministic_unit_vec(4500 + epoch, dim),
+            memory_stats: RuntimeMemoryStats::default(),
+            telemetry: EpochTelemetry {
+                epoch,
+                input_summary: if is_idle { "Idle".to_string() } else { "Utterance".to_string() },
+                active_concepts: Vec::new(),
+                recalled_associations: Vec::new(),
+                workspace_energy: 0.1,
+                slot_energies: vec![0.1; 8],
+                prediction_surprise: 0.05,
+                active_specialists: Vec::new(),
+                active_dynamic_specialists: Vec::new(),
+                policy_probs: [
+                    (PolicyActionKind::InternalRuminate, if is_idle { 0.90 } else { 0.10 }),
+                    (PolicyActionKind::FocusAssociation, 0.05),
+                    (PolicyActionKind::StoreEpisode, 0.05),
+                    (PolicyActionKind::EmitConceptualResponse, if is_idle { 0.0 } else { 0.80 }),
+                ],
+                free_energy: -0.5,
+                epistemic_dispersion: 0.05,
+                elapsed_dt_secs: 0.1,
+                subjective_time_density: 0.1,
+                timestamp_unix_secs: 1,
+                router_gates: gates,
+                is_inner_voice: false,
+                affect: calm_affect,
+                actions,
+            },
+        }
+    };
+
+    // Idle tick + ConsolidateSleep tick must produce 0 audio leaks even if AudioSpeech gate is high.
+    registry.on_epoch(
+        &make_thought(
+            1,
+            true,
+            vec![CognitiveAction::InternalRuminate],
+            vec![(DecoderChannelKind::AudioSpeech, 0.95)],
+        ),
+        &engine,
+    );
+    registry.on_epoch(
+        &make_thought(
+            2,
+            false,
+            vec![CognitiveAction::ConsolidateSleep {
+                replayed_episodes: 4,
+                synapses_strengthened: 2,
+                synapses_pruned: 1,
+                mean_degree: 2.0,
+            }],
+            vec![(DecoderChannelKind::AudioSpeech, 0.95)],
+        ),
+        &engine,
+    );
+    let leaks_during_idle_sleep = rx.try_iter().count();
+
+    // Active spoken response must emit cleanly.
+    registry.on_epoch(
+        &make_thought(
+            3,
+            false,
+            vec![CognitiveAction::EmitConceptualResponse {
+                summary: "I see the red apple on the table.".to_string(),
+                active_concepts: Vec::new(),
+            }],
+            vec![(DecoderChannelKind::AudioSpeech, 0.92)],
+        ),
+        &engine,
+    );
+    let active_emitted: Vec<SynthesizedSpeech> = rx.try_iter().collect();
+    println!(
+        "  idle_sleep_audio_leaks={} | active_emitted={} | active_samples={} | active_peak={:.4}",
+        leaks_during_idle_sleep,
+        active_emitted.len(),
+        active_emitted.first().map_or(0, |s| s.pcm_f32.len()),
+        active_emitted.first().map_or(0.0, |s| s.peak_abs)
+    );
+    if leaks_during_idle_sleep != 0
+        || active_emitted.len() != 1
+        || active_emitted[0].pcm_f32.is_empty()
+        || active_emitted[0].peak_abs > 0.98
+    {
+        return Err("Act 4 failed: DecoderRegistry zero-leak / active emission check failed".to_string());
+    }
+
+    // Act 5: Voice-to-Ear roundtrip through AudioSpectrogramPipeline::encode_3plane + pw-play probe.
+    println!("\n--- Act 5: Voice-to-Ear Roundtrip (AudioSpectrogramPipeline::encode_3plane) ---");
+    let ear = AudioSpectrogramPipeline::default();
+    let phrase_a = synth.synthesize(&VoiceSynthesisRequest {
+        text: "shhh silent snow falls softly".to_string(),
+        lang: LanguageTag::en(),
+        intent: DiscourseIntent::GroundedQaAnswer,
+        affect: calm_affect,
+        detail_anchor: None,
+    });
+    let phrase_b = synth.synthesize(&VoiceSynthesisRequest {
+        text: "boom drum roar loud thunder".to_string(),
+        lang: LanguageTag::en(),
+        intent: DiscourseIntent::CuriosityQuestion,
+        affect: AffectSnapshot {
+            joy: 0.9,
+            valence: 0.8,
+            ..AffectSnapshot::default()
+        },
+        detail_anchor: None,
+    });
+    let ear_a = ear
+        .encode_3plane(&AudioBuffer::mono(phrase_a.pcm_f32, phrase_a.sample_rate), None, 1, dim)
+        .map_err(|e| format!("ear encode phrase_a: {e}"))?;
+    let ear_b = ear
+        .encode_3plane(&AudioBuffer::mono(phrase_b.pcm_f32, phrase_b.sample_rate), None, 2, dim)
+        .map_err(|e| format!("ear encode phrase_b: {e}"))?;
+    let emb_a = &ear_a.semantic_frame.embedding;
+    let emb_b = &ear_b.semantic_frame.embedding;
+    let norm_a = l2_norm(emb_a);
+    let norm_b = l2_norm(emb_b);
+    let cos_ab = cosine_similarity(emb_a, emb_b);
+    let missing_probe_err = play_wav_nonblocking(&tmp_dir.join("nonexistent_m45.wav")).is_err();
+    println!(
+        "  ear_dim={} | norm_a={:.4} | norm_b={:.4} | cos(a,b)={:.4} | is_stereo={} | pw_play_guard_ok={}",
+        emb_a.len(),
+        norm_a,
+        norm_b,
+        cos_ab,
+        ear_a.spatial_cue.is_stereo,
+        missing_probe_err
+    );
+    if emb_a.len() != dim
+        || !emb_a.iter().all(|x| x.is_finite())
+        || !emb_b.iter().all(|x| x.is_finite())
+        || norm_a < 0.95
+        || norm_b < 0.95
+        || cos_ab >= 0.995
+        || ear_a.spatial_cue.is_stereo
+        || !missing_probe_err
+    {
+        return Err("Act 5 failed: Voice-to-Ear roundtrip check failed".to_string());
+    }
+
+    // Clean up temporary demo wav files.
+    for path in act1_wavs {
+        let _ = fs::remove_file(path);
+    }
+    let _ = fs::remove_dir(&tmp_dir);
+
+    println!("\nStatus: OK (Milestone 45 Native Spoken Audio Output Pipeline — all 5 acts passed)");
     Ok(())
 }
