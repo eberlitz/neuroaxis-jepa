@@ -131,8 +131,8 @@ fn print_usage() {
     println!("  noema router-demo [--concepts M]                   Run M22 sparse OutputRouter, DecoderRegistry, selective IPC & counterfactual swap demo");
     println!("  noema decoders-demo [--concepts M]                 Run M23 ElectricalSignalDecoder (UDP + safe-idle) & external LlmTalkerBridge failover demo");
     println!("  noema inner-voice-demo [--concepts M]              Run M24 source-tagged guarded ModalityId(\"inner_voice\") recall priming & containment demo");
-    println!("  noema chat [--lang en|pt] [--concepts M] [--session DIR] [--starter] [--attach SOCK] Interactive REPL / daemon attach");
-    println!("  noema daemon [--session DIR] [--socket PATH] [--hz F] [--curriculum] ... Always-on multimodal service");
+    println!("  noema chat [--lang en|pt] [--concepts M] [--session DIR] [--starter] [--attach SOCK] [--talker-url URL|--talker-sock PATH] [--talker-model M] [--inner-voice] Interactive REPL / daemon attach");
+    println!("  noema daemon [--session DIR] [--socket PATH] [--hz F] [--curriculum] [--talker-url URL|--talker-sock PATH] [--inner-voice] ... Always-on multimodal service");
     println!("  noema mcp [--socket PATH] [--session DIR]      Run zero-GPU JSON-RPC 2.0 MCP proxy over stdio");
     println!("  noema daemon-demo [--concepts M]               Verify GPU daemon, IPC attach/detach, cursor resume & domain gate");
     println!("  noema curriculum-demo [--items-per-source N] [--concepts M] Run M19 interleaved EN+PT+Stories+Docs+COCO+ESC50 curriculum");
@@ -6269,6 +6269,20 @@ fn default_repo_docs_dir() -> Option<PathBuf> {
         .filter(|d| d.is_dir())
 }
 
+fn parse_talker_endpoint_flags(args: &[String]) -> Result<Option<noema_workspace::LlmTalkerEndpoint>, String> {
+    let model = parse_string_flag(args, "--talker-model")?
+        .unwrap_or_else(|| "local-talker".to_string());
+    if let Some(sock) = parse_string_flag(args, "--talker-sock")? {
+        return Ok(Some(noema_workspace::LlmTalkerEndpoint::UnixSocket(
+            PathBuf::from(sock),
+        )));
+    }
+    if let Some(url) = parse_string_flag(args, "--talker-url")? {
+        return noema_workspace::LlmTalkerEndpoint::parse_spec(&url, &model).map(Some);
+    }
+    Ok(None)
+}
+
 fn run_daemon(args: &[String]) -> Result<(), String> {
     let data_root = default_data_root();
     let session_dir = parse_string_flag(args, "--session")?
@@ -6300,6 +6314,8 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
         })
         .transpose()?;
     let exit_when_queue_empty = args.iter().any(|a| a == "--exit-when-idle");
+    let talker_endpoint = parse_talker_endpoint_flags(args)?;
+    let enable_inner_voice = args.iter().any(|a| a == "--inner-voice");
 
     let mut initial_jobs = Vec::new();
     let mut curriculum_sources = Vec::new();
@@ -6370,13 +6386,20 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
     cfg.checkpoint_dir = Some(ckpt_dir);
     cfg.interleave_jobs = !no_interleave;
     cfg.modality_dropout_prob = modality_dropout;
+    cfg.talker_endpoint = talker_endpoint.clone();
+    cfg.enable_inner_voice = enable_inner_voice;
 
     println!(
-        "Starting `noema daemon` (resumed={resumed}, concepts={}, dim={dim}, tick_hz={:.1}, neural_encoders=[vision:{has_vis_enc}, audio:{has_aud_enc}], interleave={}, dropout={:.2})",
+        "Starting `noema daemon` (resumed={resumed}, concepts={}, dim={dim}, tick_hz={:.1}, neural_encoders=[vision:{has_vis_enc}, audio:{has_aud_enc}], interleave={}, dropout={:.2}, inner_voice={}, talker={})",
         engine.memory().concept_count(),
         cfg.tick_hz,
         cfg.interleave_jobs,
-        cfg.modality_dropout_prob
+        cfg.modality_dropout_prob,
+        cfg.enable_inner_voice,
+        cfg.talker_endpoint
+            .as_ref()
+            .map(|e| e.describe())
+            .unwrap_or_else(|| "none (Broca v2)".to_string())
     );
     if !curriculum_sources.is_empty() {
         let names: Vec<String> = curriculum_sources
@@ -6839,8 +6862,10 @@ fn run_daemon_demo(args: &[String]) -> Result<(), String> {
 
 fn run_chat(args: &[String]) -> Result<(), String> {
     let lang_arg = parse_string_flag(args, "--lang")?.unwrap_or_else(|| "en".to_string());
+    let talker_endpoint = parse_talker_endpoint_flags(args)?;
+    let enable_inner_voice = args.iter().any(|a| a == "--inner-voice");
     if let Some(socket_arg) = parse_string_flag(args, "--attach")? {
-        return run_chat_attached(Path::new(&socket_arg), &lang_arg);
+        return run_chat_attached(Path::new(&socket_arg), &lang_arg, talker_endpoint);
     }
     let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
     let starter = args.iter().any(|a| a == "--starter");
@@ -6859,10 +6884,35 @@ fn run_chat(args: &[String]) -> Result<(), String> {
         engine.workspace_config().dim,
         engine.device(),
     );
+    let mut talker_bridge = talker_endpoint.clone().map(|ep| {
+        noema_workspace::LlmTalkerBridge::new(noema_workspace::LlmTalkerConfig {
+            endpoint: ep,
+            ..noema_workspace::LlmTalkerConfig::default()
+        })
+    });
+    let mut inner_voice_loop = if enable_inner_voice {
+        let iv_talker = noema_workspace::LlmTalkerBridge::new(noema_workspace::LlmTalkerConfig {
+            endpoint: talker_endpoint
+                .clone()
+                .unwrap_or(noema_workspace::LlmTalkerEndpoint::Disconnected),
+            ..noema_workspace::LlmTalkerConfig::default()
+        });
+        Some(noema_workspace::InnerVoiceLoop::new(
+            noema_workspace::InnerVoiceConfig::default(),
+            iv_talker,
+        ))
+    } else {
+        None
+    };
     println!(
-        "Active language: '{}' | SpeechDecoder: {} | NeuralEncoders(vision={}, audio={}) | Session dir: {}",
+        "Active language: '{}' | SpeechDecoder: {} | Talker: {} | InnerVoice: {} | NeuralEncoders(vision={}, audio={}) | Session dir: {}",
         engine.preferred_lang(),
         engine.has_speech_decoder(),
+        talker_endpoint
+            .as_ref()
+            .map(|e| e.describe())
+            .unwrap_or_else(|| "none (Broca v2)".to_string()),
+        enable_inner_voice,
         perceptual_encoders.has_vision(),
         perceptual_encoders.has_audio(),
         session_dir.display()
@@ -6890,6 +6940,23 @@ fn run_chat(args: &[String]) -> Result<(), String> {
         }
         if trimmed == "/help" {
             print_chat_help();
+            continue;
+        }
+        if trimmed == "/talker" {
+            match &talker_bridge {
+                Some(tb) => println!(
+                    "Talker: {} | external_ok={} | failovers={}",
+                    tb.endpoint().describe(),
+                    tb.stats().external_success_count,
+                    tb.stats().failover_count
+                ),
+                None => println!("Talker: disconnected (using native Broca v2). Pass --talker-url or --talker-sock."),
+            }
+            if let Some(ref iv) = inner_voice_loop {
+                println!("InnerVoice stats: {:?}", iv.output().stats());
+            } else {
+                println!("InnerVoice: disabled (pass --inner-voice to enable guarded reflection).");
+            }
             continue;
         }
         if trimmed == "/save" {
@@ -7299,13 +7366,14 @@ fn run_chat(args: &[String]) -> Result<(), String> {
         let cur_lang = engine.preferred_lang().clone();
         let norm = normalize_utterance_for_engine(trimmed, &cur_lang);
         let clauses = segment_clauses(&norm.normalized);
-        if clauses.len() > 1 {
+        let last_tel = if clauses.len() > 1 {
             let traces = engine
                 .step_paragraph(&cur_lang, trimmed)
                 .map_err(|e| format!("paragraph step failed: {e}"))?;
             for t in &traces {
                 print_telemetry(t);
             }
+            traces.into_iter().last()
         } else {
             let t = engine
                 .step(SensoryInput::Utterance {
@@ -7314,6 +7382,53 @@ fn run_chat(args: &[String]) -> Result<(), String> {
                 })
                 .map_err(|e| format!("step failed: {e}"))?;
             print_telemetry(&t);
+            Some(t)
+        };
+        if let Some(tel) = last_tel {
+            let thought = noema_core::ThoughtState {
+                epoch: tel.epoch,
+                elapsed_ms: 0,
+                step_latency_ms: 0.0,
+                preferred_lang: engine.preferred_lang().clone(),
+                is_idle: false,
+                idle_streak: 0,
+                sleep_cycles: engine.sleep_cycles(),
+                telemetry: tel,
+                context_state: engine.context_state().to_vec(),
+                memory_stats: noema_core::RuntimeMemoryStats::default(),
+            };
+            if let Some(ref mut tb) = talker_bridge {
+                if let Some(out) =
+                    tb.verbalize_thought_with_latent(&thought, engine.workspace_summary())
+                {
+                    let fb = out
+                        .fallback_reason
+                        .as_deref()
+                        .map(|r| format!(" [fallback: {r}]"))
+                        .unwrap_or_default();
+                    println!(
+                        "  [Talker/{:?} {:.0}ms]{fb}: {}",
+                        out.source, out.latency_ms, out.text
+                    );
+                }
+            }
+            if let Some(ref mut iv) = inner_voice_loop {
+                iv.output_mut().observe_external_stimulus();
+                if let Ok(Some((utt, iv_tel))) = iv.maybe_reflect(&mut engine, &thought) {
+                    let recalls: Vec<&str> = iv_tel
+                        .recalled_associations
+                        .iter()
+                        .take(4)
+                        .map(|(_, l, _)| l.as_str())
+                        .collect();
+                    println!(
+                        "  [InnerVoice/{:?}] \"{}\" -> recalls=[{}]",
+                        utt.source,
+                        utt.text,
+                        recalls.join(", ")
+                    );
+                }
+            }
         }
         dirty = true;
     }
@@ -7326,7 +7441,11 @@ fn run_chat(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_chat_attached(socket_path: &Path, lang_arg: &str) -> Result<(), String> {
+fn run_chat_attached(
+    socket_path: &Path,
+    lang_arg: &str,
+    talker_endpoint: Option<noema_workspace::LlmTalkerEndpoint>,
+) -> Result<(), String> {
     let client = IpcClient::connect(socket_path)
         .map_err(|e| format!("failed attaching to daemon '{}': {e}", socket_path.display()))?;
     client.ping().map_err(|e| format!("IPC ping failed: {e}"))?;
@@ -7342,15 +7461,25 @@ fn run_chat_attached(socket_path: &Path, lang_arg: &str) -> Result<(), String> {
         dim,
         &Device::flex(),
     );
+    let mut talker_bridge = talker_endpoint.clone().map(|ep| {
+        noema_workspace::LlmTalkerBridge::new(noema_workspace::LlmTalkerConfig {
+            endpoint: ep,
+            ..noema_workspace::LlmTalkerConfig::default()
+        })
+    });
 
     println!(
-        "Attached to `noema daemon` at {} | session={} | epoch={} | concepts={} | sleep_cycles={} | pending_jobs={} | neural_encoders(vision={}, audio={}) | rss={:.1}MiB | vram={:.2}MiB",
+        "Attached to `noema daemon` at {} | session={} | epoch={} | concepts={} | sleep_cycles={} | pending_jobs={} | talker={} | neural_encoders(vision={}, audio={}) | rss={:.1}MiB | vram={:.2}MiB",
         socket_path.display(),
         status.session_dir,
         status.engine.epoch,
         status.engine.concepts,
         status.engine.sleep_cycles,
         status.pending_jobs,
+        talker_endpoint
+            .as_ref()
+            .map(|e| e.describe())
+            .unwrap_or_else(|| "none (Broca v2)".to_string()),
         perceptual_encoders.has_vision(),
         perceptual_encoders.has_audio(),
         status.rss_mib,
@@ -7378,6 +7507,19 @@ fn run_chat_attached(socket_path: &Path, lang_arg: &str) -> Result<(), String> {
         }
         if trimmed == "/help" {
             print_chat_help();
+            continue;
+        }
+        if trimmed == "/talker" {
+            match &talker_bridge {
+                Some(tb) => println!(
+                    "Talker: {} | external_ok={} | failovers={}",
+                    tb.endpoint().describe(),
+                    tb.stats().external_success_count,
+                    tb.stats().failover_count
+                ),
+                None => println!("Talker: disconnected (using native Broca v2). Pass --talker-url or --talker-sock."),
+            }
+            println!("InnerVoice: daemon-managed (start daemon with --inner-voice).");
             continue;
         }
         if trimmed == "/shutdown-daemon" {
@@ -7775,6 +7917,19 @@ fn run_chat_attached(socket_path: &Path, lang_arg: &str) -> Result<(), String> {
             })
             .map_err(|e| format!("step failed: {e}"))?;
         print_telemetry(&t.telemetry);
+        if let Some(ref mut tb) = talker_bridge {
+            if let Some(out) = tb.verbalize_thought(&t) {
+                let fb = out
+                    .fallback_reason
+                    .as_deref()
+                    .map(|r| format!(" [fallback: {r}]"))
+                    .unwrap_or_default();
+                println!(
+                    "  [Talker/{:?} {:.0}ms]{fb}: {}",
+                    out.source, out.latency_ms, out.text
+                );
+            }
+        }
     }
 
     println!("Detached from noema daemon (background service continues running).");

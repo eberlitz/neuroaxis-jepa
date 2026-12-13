@@ -121,7 +121,8 @@ pub use qa::{
 };
 pub use daemon::{
     DaemonConfig, DaemonMetricSample, DaemonStatus, DaemonStopSummary, NoemaDaemon, StudyJobKind,
-    StudyJobSpec, StudyQueueState, read_metrics_history, study_jobs_from_curriculum,
+    StudyJobSpec, StudyQueueState, read_metrics_history, spawn_async_inner_voice_worker,
+    study_jobs_from_curriculum,
 };
 pub use discourse::{
     DiscourseMemory, DiscourseNormalized, TechnicalCue, TypedRelationInduction,

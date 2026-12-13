@@ -8,7 +8,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,10 +20,13 @@ use noema_ingest::curriculum::{
 use noema_memory::{IngestionCursorStore, StudyCursor, WalConfig};
 use serde::{Deserialize, Serialize};
 
+use crate::decoders::{LlmTalkerBridge, LlmTalkerConfig, LlmTalkerEndpoint};
 use crate::engine::CognitiveEngine;
+use crate::inner_voice::{InnerVoiceConfig, InnerVoiceInputPipeline, InnerVoiceOutputPipeline};
 use crate::ipc::IpcServer;
 use crate::model::WorkspaceError;
 use crate::neural_encoders::NeuralPerceptualEncoders;
+use crate::output_pipeline::OutputSubscriber;
 use crate::perceptual::{
     AudioSpectrogramPipeline, SensorRawInput, SensorTelemetryPipeline, VisionFileOrFramePipeline,
 };
@@ -204,6 +207,12 @@ pub struct DaemonConfig {
     pub interleave_jobs: bool,
     #[serde(default = "default_modality_dropout_prob")]
     pub modality_dropout_prob: f32,
+    #[serde(default)]
+    pub talker_endpoint: Option<LlmTalkerEndpoint>,
+    #[serde(default)]
+    pub enable_inner_voice: bool,
+    #[serde(default)]
+    pub inner_voice_config: InnerVoiceConfig,
 }
 
 impl DaemonConfig {
@@ -224,6 +233,9 @@ impl DaemonConfig {
             checkpoint_dir: None,
             interleave_jobs: true,
             modality_dropout_prob: default_modality_dropout_prob(),
+            talker_endpoint: None,
+            enable_inner_voice: false,
+            inner_voice_config: InnerVoiceConfig::default(),
         }
     }
 }
@@ -439,6 +451,65 @@ fn initial_cursor_for_job(job: &StudyJobSpec) -> StudyCursor {
     }
 }
 
+struct DaemonInnerVoiceSubscriber {
+    tx: mpsc::SyncSender<(ThoughtState, Vec<f32>)>,
+}
+
+impl OutputSubscriber for DaemonInnerVoiceSubscriber {
+    fn name(&self) -> &'static str {
+        "daemon_inner_voice_async"
+    }
+
+    fn on_epoch(&mut self, thought: &ThoughtState, engine: &CognitiveEngine) {
+        if thought.is_idle || thought.telemetry.is_inner_voice {
+            return;
+        }
+        // Strictly non-blocking so external LLM latency can never stall the neural thread.
+        let _ = self
+            .tx
+            .try_send((thought.clone(), engine.workspace_summary().to_vec()));
+    }
+}
+
+/// Spawns a non-blocking async [`InnerVoiceOutputPipeline`] worker attached to `handle`.
+pub fn spawn_async_inner_voice_worker(
+    handle: RuntimeHandle,
+    concept_dim: usize,
+    talker_endpoint: Option<LlmTalkerEndpoint>,
+    inner_voice_config: InnerVoiceConfig,
+    shutdown_flag: Arc<AtomicBool>,
+) -> Result<JoinHandle<()>, WorkspaceError> {
+    let (tx, rx) = mpsc::sync_channel::<(ThoughtState, Vec<f32>)>(4);
+    handle.attach_subscriber(Box::new(DaemonInnerVoiceSubscriber { tx }))?;
+    let talker_cfg = LlmTalkerConfig {
+        endpoint: talker_endpoint.unwrap_or(LlmTalkerEndpoint::Disconnected),
+        ..LlmTalkerConfig::default()
+    };
+    let mut output = InnerVoiceOutputPipeline::new(inner_voice_config, LlmTalkerBridge::new(talker_cfg));
+    let input = InnerVoiceInputPipeline::new();
+
+    std::thread::Builder::new()
+        .name("noema-inner-voice".to_string())
+        .spawn(move || {
+            while !shutdown_flag.load(Ordering::Relaxed) {
+                match rx.recv_timeout(Duration::from_millis(80)) {
+                    Ok((thought, ws)) => {
+                        output.observe_external_stimulus();
+                        if let Some(utt) = output.evaluate_thought(&thought, &ws) {
+                            let frame = input.encode_utterance(&utt, concept_dim);
+                            let _ = handle.send_input(frame);
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })
+        .map_err(|e| {
+            WorkspaceError::InvalidConfig(format!("failed spawning inner-voice worker: {e}"))
+        })
+}
+
 /// Persistent always-on cognitive service managing study queues, sleep consolidation,
 /// per-domain safety verification, incremental checkpoints, and local IPC.
 pub struct NoemaDaemon {
@@ -446,6 +517,7 @@ pub struct NoemaDaemon {
     runtime: Option<CognitiveRuntime>,
     ipc_server: Option<IpcServer>,
     scheduler_handle: Option<JoinHandle<()>>,
+    inner_voice_handle: Option<JoinHandle<()>>,
     shared: Arc<Mutex<DaemonSharedState>>,
     shutdown_flag: Arc<AtomicBool>,
     subscriber_count: Arc<AtomicUsize>,
@@ -525,6 +597,18 @@ impl NoemaDaemon {
             Arc::clone(&subscriber_count),
         )?;
 
+        let inner_voice_handle = if cfg.enable_inner_voice {
+            Some(spawn_async_inner_voice_worker(
+                handle.clone(),
+                concept_dim,
+                cfg.talker_endpoint.clone(),
+                cfg.inner_voice_config.clone(),
+                Arc::clone(&shutdown_flag),
+            )?)
+        } else {
+            None
+        };
+
         append_metric_sample(&handle, &shared, &subscriber_count);
 
         let sched_handle = handle.clone();
@@ -556,6 +640,7 @@ impl NoemaDaemon {
             runtime: Some(runtime),
             ipc_server: Some(ipc_server),
             scheduler_handle: Some(scheduler_handle),
+            inner_voice_handle,
             shared,
             shutdown_flag,
             subscriber_count,
@@ -647,6 +732,9 @@ impl NoemaDaemon {
             ipc.stop();
         }
         let returned_engine = self.runtime.take().and_then(|rt| rt.shutdown());
+        if let Some(iv_jh) = self.inner_voice_handle.take() {
+            let _ = iv_jh.join();
+        }
 
         let (final_epoch, sleep_cycles, retention_rollbacks, worst_domain_retention, worst_domain) =
             if let Some(eng) = returned_engine {
@@ -1839,5 +1927,84 @@ mod tests {
             Some(18)
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn daemon_async_inner_voice_worker_primes_without_blocking_or_polluting_memory() {
+        use crate::decoders::spawn_mock_unix_talker_server;
+        use crate::ipc::IpcClient;
+        use crate::model::{WorkspaceConfig, WorkspaceModel};
+        use burn::prelude::*;
+        use noema_core::{PartOfSpeech, SemanticCategory, deterministic_unit_vec};
+        use noema_memory::AssociativeMemory;
+
+        let root = std::env::temp_dir().join(format!(
+            "noema_m24_5_daemon_iv_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let session_dir = root.join("sess");
+        let sock_path = root.join("daemon.sock");
+        let talker_sock = root.join("talker.sock");
+        let mock_talker = spawn_mock_unix_talker_server(&talker_sock).expect("spawn talker");
+
+        let dim = 64;
+        let device = Device::flex();
+        let ws_cfg = WorkspaceConfig {
+            num_slots: 4,
+            dim,
+            memory_decay: 0.05,
+        };
+        let mut mem = AssociativeMemory::new(dim);
+        for w in ["forest", "river", "water", "traveler", "walk"] {
+            let emb = deterministic_unit_vec(stable_hash(w.as_bytes()), dim);
+            let cid = mem
+                .insert_concept(
+                    SemanticCategory::Location,
+                    PartOfSpeech::Noun,
+                    Some(w.to_string()),
+                    emb,
+                    None,
+                    0,
+                )
+                .expect("insert");
+            mem.bind_lexeme_hebbian(w, LanguageTag::en(), cid, 0.95);
+        }
+        let eng = CognitiveEngine::new(WorkspaceModel::new(&ws_cfg, &device), mem, ws_cfg, device);
+        let mut cfg = DaemonConfig::for_paths(session_dir, sock_path.clone());
+        cfg.tick_hz = 40.0;
+        cfg.enable_inner_voice = true;
+        cfg.talker_endpoint = Some(LlmTalkerEndpoint::UnixSocket(talker_sock));
+        cfg.inner_voice_config.min_epistemic_dispersion = 0.0;
+        cfg.inner_voice_config.min_router_gate = 0.0;
+
+        let daemon = NoemaDaemon::start(eng, cfg, Vec::new()).expect("start daemon");
+        let client = IpcClient::connect(&sock_path).expect("connect ipc");
+        let sub = client.subscribe(true, false, false).expect("subscribe eeg");
+        let _ = client
+            .step_and_wait(SensoryInput::Utterance {
+                lang: LanguageTag::en(),
+                text: "traveler walk forest river".to_string(),
+            })
+            .expect("step utterance");
+
+        let mut saw_inner_voice = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Ok(pkt) = sub.eeg_rx.recv_timeout(Duration::from_millis(50)) {
+                if pkt.thought.telemetry.is_inner_voice {
+                    saw_inner_voice = true;
+                    break;
+                }
+            }
+        }
+        drop(sub);
+        drop(client);
+        let summary = daemon.shutdown().expect("shutdown");
+        mock_talker.shutdown();
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(saw_inner_voice, "expected async daemon inner-voice worker to inject a guarded inner_voice tick");
+        assert_eq!(summary.retention_rollbacks, 0);
     }
 }

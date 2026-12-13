@@ -475,6 +475,80 @@ pub enum LlmTalkerEndpoint {
     },
 }
 
+impl LlmTalkerEndpoint {
+    /// Parses a CLI/config talker specification into a [`LlmTalkerEndpoint`].
+    ///
+    /// Supported forms:
+    /// - `unix:///path/to/talker.sock`, `unix:/path/to/talker.sock`, or `/path/to/foo.sock`
+    /// - `http://127.0.0.1:8080/v1/chat/completions` (default path `/v1/chat/completions`)
+    /// - bare `127.0.0.1:8080` (shorthand for `http://127.0.0.1:8080/v1/chat/completions`)
+    pub fn parse_spec(spec: &str, model: &str) -> Result<Self, String> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Err("empty talker endpoint specification".to_string());
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("unix://")
+            .or_else(|| trimmed.strip_prefix("unix:"))
+        {
+            if rest.trim().is_empty() {
+                return Err("empty unix socket path in talker spec".to_string());
+            }
+            return Ok(Self::UnixSocket(PathBuf::from(rest.trim())));
+        }
+        if trimmed.ends_with(".sock") || trimmed.starts_with('/') {
+            return Ok(Self::UnixSocket(PathBuf::from(trimmed)));
+        }
+        if trimmed.starts_with("https://") {
+            return Err(
+                "https:// is not supported in offline stdlib mode; point --talker-url at a local http://127.0.0.1:<port>/v1/chat/completions (llama-server / ollama) or a local unix socket"
+                    .to_string(),
+            );
+        }
+        let without_scheme = trimmed.strip_prefix("http://").unwrap_or(trimmed);
+        let (addr, path) = match without_scheme.find('/') {
+            Some(idx) => {
+                let a = &without_scheme[..idx];
+                let p = &without_scheme[idx..];
+                let p = if p.is_empty() || p == "/" {
+                    "/v1/chat/completions"
+                } else {
+                    p
+                };
+                (a.to_string(), p.to_string())
+            }
+            None => (
+                without_scheme.to_string(),
+                "/v1/chat/completions".to_string(),
+            ),
+        };
+        if addr.trim().is_empty() {
+            return Err(format!("missing host:port in talker spec '{spec}'"));
+        }
+        let model_name = if model.trim().is_empty() {
+            "local-talker".to_string()
+        } else {
+            model.trim().to_string()
+        };
+        Ok(Self::HttpOpenAiCompat {
+            addr,
+            path,
+            model: model_name,
+        })
+    }
+
+    /// Concise human-readable description of this endpoint.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Disconnected => "disconnected (Broca v2 native)".to_string(),
+            Self::UnixSocket(p) => format!("unix://{}", p.display()),
+            Self::HttpOpenAiCompat { addr, path, model } => {
+                format!("http://{addr}{path} (model={model})")
+            }
+        }
+    }
+}
+
 /// Configuration for [`LlmTalkerBridge`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlmTalkerConfig {
@@ -805,9 +879,11 @@ fn call_http_openai_talker(
         "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body_bytes.len()
     );
+    let mut full_req = Vec::with_capacity(req_head.len() + body_bytes.len());
+    full_req.extend_from_slice(req_head.as_bytes());
+    full_req.extend_from_slice(&body_bytes);
     stream
-        .write_all(req_head.as_bytes())
-        .and_then(|_| stream.write_all(&body_bytes))
+        .write_all(&full_req)
         .map_err(|e| format!("http write failed: {e}"))?;
     stream
         .flush()
@@ -818,9 +894,10 @@ fn call_http_openai_talker(
         .read_to_end(&mut raw_resp)
         .map_err(|e| format!("http read failed: {e}"))?;
     let resp_str = String::from_utf8_lossy(&raw_resp);
-    let (_headers, json_body) = resp_str
+    let (headers, raw_body) = resp_str
         .split_once("\r\n\r\n")
         .ok_or_else(|| "malformed HTTP response (missing header separator)".to_string())?;
+    let json_body = decode_http_response_body(headers, raw_body)?;
     let parsed: serde_json::Value = serde_json::from_str(json_body.trim())
         .map_err(|e| format!("invalid HTTP JSON response: {e}"))?;
     let text = parsed
@@ -828,6 +905,44 @@ fn call_http_openai_talker(
         .and_then(|v| v.as_str())
         .ok_or_else(|| "HTTP response missing choices[0].message.content".to_string())?;
     Ok(text.to_string())
+}
+
+fn decode_http_response_body(headers: &str, raw_body: &str) -> Result<String, String> {
+    let status_line = headers.lines().next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status_code) {
+        return Err(format!("HTTP talker returned status '{status_line}'"));
+    }
+    let is_chunked = headers.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    if !is_chunked {
+        return Ok(raw_body.to_string());
+    }
+    let mut out = String::new();
+    let mut rest = raw_body;
+    while let Some((size_line, after_size)) = rest.split_once("\r\n") {
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
+            return Err(format!("invalid HTTP chunk size '{hex_part}'"));
+        };
+        if chunk_len == 0 {
+            break;
+        }
+        if after_size.len() < chunk_len {
+            out.push_str(after_size);
+            break;
+        }
+        out.push_str(&after_size[..chunk_len]);
+        let next = &after_size[chunk_len..];
+        rest = next.strip_prefix("\r\n").unwrap_or(next);
+    }
+    Ok(out)
 }
 
 impl OutputPipeline for LlmTalkerBridge {
@@ -1138,6 +1253,76 @@ mod tests {
         assert_eq!(out_fb.source, TalkerSource::BrocaFallback);
         assert_eq!(out_fb.text, "forest near river");
         assert!(out_fb.fallback_reason.is_some());
+        assert_eq!(bridge.stats().failover_count, 1);
+    }
+
+    #[test]
+    fn parse_talker_spec_and_http_openai_roundtrip_with_chunked_and_failover() {
+        use std::net::TcpListener;
+
+        let u = LlmTalkerEndpoint::parse_spec("unix:///tmp/t.sock", "m").expect("unix");
+        assert_eq!(u, LlmTalkerEndpoint::UnixSocket(PathBuf::from("/tmp/t.sock")));
+        let h = LlmTalkerEndpoint::parse_spec("http://127.0.0.1:11434", "qwen2.5:3b")
+            .expect("http default path");
+        assert_eq!(
+            h,
+            LlmTalkerEndpoint::HttpOpenAiCompat {
+                addr: "127.0.0.1:11434".to_string(),
+                path: "/v1/chat/completions".to_string(),
+                model: "qwen2.5:3b".to_string(),
+            }
+        );
+        assert!(LlmTalkerEndpoint::parse_spec("https://example.com/v1", "m").is_err());
+
+        // Spawn ephemeral local HTTP/1.1 mock returning a chunked OpenAI chat completion.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind tcp mock");
+        let addr = listener.local_addr().expect("local addr");
+        let server_jh = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let mut req_buf = [0u8; 4096];
+                let _ = stream.read(&mut req_buf);
+                let payload = r#"{"choices":[{"message":{"content":"The traveler walks near the quiet forest river."}}]}"#;
+                let mid = payload.len() / 2;
+                let c1 = &payload[..mid];
+                let c2 = &payload[mid..];
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                    c1.len(),
+                    c1,
+                    c2.len(),
+                    c2
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        });
+
+        let endpoint = LlmTalkerEndpoint::parse_spec(
+            &format!("http://{addr}/v1/chat/completions"),
+            "test-llm",
+        )
+        .expect("parse mock url");
+        let mut bridge = LlmTalkerBridge::new(LlmTalkerConfig {
+            endpoint,
+            timeout_ms: 1_000,
+            ..LlmTalkerConfig::default()
+        });
+        let thought = sample_thought(20, false, vec![0.2f32; 64], "forest river draft");
+        let out = bridge
+            .process_thought(&thought)
+            .expect("chunked http talker output");
+        assert_eq!(out.source, TalkerSource::ExternalLlm);
+        assert_eq!(out.text, "The traveler walks near the quiet forest river.");
+        let _ = server_jh.join();
+
+        // Server exited -> next call fails over cleanly to Broca v2 with 0 panics.
+        let fb = bridge
+            .process_thought(&thought)
+            .expect("broca fallback after tcp close");
+        assert_eq!(fb.source, TalkerSource::BrocaFallback);
+        assert_eq!(fb.text, "forest river draft");
         assert_eq!(bridge.stats().failover_count, 1);
     }
 }

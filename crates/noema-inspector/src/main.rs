@@ -302,6 +302,10 @@ struct InspectorApp {
     topic_probe_input: String,
     topic_probe_result: Option<ConceptInspection>,
     topic_probe_status: String,
+    talker_status_label: String,
+    inner_voice_ticks: u64,
+    inner_voice_shutdown: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    inner_voice_worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl InspectorApp {
@@ -399,8 +403,53 @@ impl InspectorApp {
             topic_probe_input: "forest".to_string(),
             topic_probe_result: None,
             topic_probe_status: String::new(),
+            talker_status_label: "none (Broca v2)".to_string(),
+            inner_voice_ticks: 0,
+            inner_voice_shutdown: None,
+            inner_voice_worker: None,
         })
     }
+
+    fn enable_local_inner_voice(
+        &mut self,
+        talker_endpoint: Option<noema_workspace::LlmTalkerEndpoint>,
+    ) -> Result<(), String> {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let label = talker_endpoint
+            .as_ref()
+            .map(|e| e.describe())
+            .unwrap_or_else(|| "Broca v2 native".to_string());
+        if let InspectorBackend::Local { handle: ref h, .. } = self.handle {
+            let jh = noema_workspace::spawn_async_inner_voice_worker(
+                h.clone(),
+                self.concept_dim.max(1),
+                talker_endpoint,
+                noema_workspace::InnerVoiceConfig::default(),
+                std::sync::Arc::clone(&stop),
+            )
+            .map_err(|e| format!("failed starting inspector inner-voice worker: {e}"))?;
+            self.inner_voice_shutdown = Some(stop);
+            self.inner_voice_worker = Some(jh);
+            self.talker_status_label = format!("InnerVoice ON · {label}");
+        } else {
+            self.talker_status_label = format!("Attached · {label}");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for InspectorApp {
+    fn drop(&mut self) {
+        if let Some(ref stop) = self.inner_voice_shutdown {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if let Some(jh) = self.inner_voice_worker.take() {
+            let _ = jh.join();
+        }
+    }
+}
+
+impl InspectorApp {
 
     fn new_attached(socket_path: &Path) -> Result<Self, String> {
         let client = IpcClient::connect(socket_path)
@@ -480,6 +529,10 @@ impl InspectorApp {
             topic_probe_input: "forest".to_string(),
             topic_probe_result: None,
             topic_probe_status: String::new(),
+            talker_status_label: "daemon-managed".to_string(),
+            inner_voice_ticks: 0,
+            inner_voice_shutdown: None,
+            inner_voice_worker: None,
         })
     }
 
@@ -653,6 +706,9 @@ impl InspectorApp {
                 )),
                 _ => {}
             }
+        }
+        if t.is_inner_voice {
+            self.inner_voice_ticks = self.inner_voice_ticks.saturating_add(1);
         }
         if self.log_entries.len() >= HISTORY_CAPACITY {
             self.log_entries.pop_front();
@@ -2013,6 +2069,10 @@ impl eframe::App for InspectorApp {
                     let fe_val = latest.map(|t| t.free_energy).unwrap_or(0.0);
                     ui.strong(format!("Active Inference Policy (F = {fe_val:.3})"));
                     if let Some(tel) = latest {
+                        ui.small(format!(
+                            "Talker/InnerVoice: {} (iv_ticks={})",
+                            self.talker_status_label, self.inner_voice_ticks
+                        ));
                         if tel.is_inner_voice {
                             ui.colored_label(
                                 egui::Color32::from_rgb(196, 154, 255),
@@ -2906,6 +2966,38 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let enable_inner_voice = args.iter().any(|a| a == "--inner-voice");
+    let talker_model = match parse_string_flag(&args[1..], "--talker-model") {
+        Ok(s) => s.unwrap_or_else(|| "local-talker".to_string()),
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let talker_endpoint = match parse_string_flag(&args[1..], "--talker-sock") {
+        Ok(Some(sock)) => Some(noema_workspace::LlmTalkerEndpoint::UnixSocket(PathBuf::from(
+            sock,
+        ))),
+        Ok(None) => match parse_string_flag(&args[1..], "--talker-url") {
+            Ok(Some(url)) => match noema_workspace::LlmTalkerEndpoint::parse_spec(&url, &talker_model)
+            {
+                Ok(ep) => Some(ep),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            Ok(None) => None,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     if smoke {
         if let Some(ref sock) = attach_arg {
@@ -2952,13 +3044,22 @@ fn main() -> ExitCode {
             }
         };
 
-        match InspectorApp::new(engine, session_dir, format!("{adapter} | {banner}"), false) {
+        let mut app = match InspectorApp::new(engine, session_dir, format!("{adapter} | {banner}"), false) {
             Ok(a) => a,
             Err(err) => {
                 eprintln!("Runtime init error: {err}");
                 return ExitCode::FAILURE;
             }
+        };
+        if enable_inner_voice {
+            if let Err(err) = app.enable_local_inner_voice(talker_endpoint) {
+                eprintln!("InnerVoice init error: {err}");
+                return ExitCode::FAILURE;
+            }
+        } else if let Some(ref ep) = talker_endpoint {
+            app.talker_status_label = ep.describe();
         }
+        app
     };
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
