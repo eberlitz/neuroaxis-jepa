@@ -130,5 +130,5 @@ LD_LIBRARY_PATH=$PWD/data/cache/mujoco/mujoco-3.17.0/lib \
 
 - [docs/ORIGIN_2016.md](docs/ORIGIN_2016.md) — Original January 2016 design notes.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Living Phase 11 (`M61`) technical architecture, checkpoint inventory, and ADR index.
-- [docs/JOURNAL.md](docs/JOURNAL.md) — Lab notebook, ablations, decisions (`D-001`–`D-053`), and paper references (`R-001`–`R-100`).
+- [docs/JOURNAL.md](docs/JOURNAL.md) — Lab notebook, ablations, decisions (`D-001`–`D-054`), and paper references (`R-001`–`R-113`).
 - [ROADMAP.md](ROADMAP.md) — Completed milestones (`M0`–`M61`) and Phase 12–13 planned tracks.
