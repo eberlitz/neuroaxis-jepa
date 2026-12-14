@@ -4,6 +4,7 @@
 //! - Dual InfoNCE contrastive alignment over WordNet 3.0 + CIFAR-100
 //! - Hydration of `AssociativeMemory(256)` with real concepts, relations, and visual prototypes
 
+pub mod bpe;
 pub mod conceptnet_hydrate;
 pub mod contextual_text;
 pub mod eval;
@@ -12,10 +13,16 @@ pub mod hydrate;
 pub mod lexicon;
 pub mod model;
 pub mod plausibility;
+pub mod text_vocoder;
 pub mod train;
 
 use thiserror::Error;
 
+pub use bpe::{
+    BPE_BOS_ID, BPE_BYTE_BASE_ID, BPE_COPY_BASE_ID, BPE_DEFAULT_VOCAB_SIZE, BPE_EOB_ID, BPE_EOS_ID,
+    BPE_LANG_CODE_ID, BPE_LANG_EN_ID, BPE_LANG_PT_ID, BPE_MASK_ID, BPE_MAX_COPY_SLOTS,
+    BPE_MERGES_BASE_ID, BPE_PAD_ID, ByteBpeTokenizer,
+};
 pub use conceptnet_hydrate::{
     ConceptNetHydrationConfig, ConceptNetHydrationReport, hydrate_conceptnet_and_collect_features,
 };
@@ -41,6 +48,15 @@ pub use hydrate::{
 pub use lexicon::SelectedLexicon;
 pub use model::{ConceptualGroundingModel, DefinitionProjector, VisionBackbone};
 pub use plausibility::{PlausibilityConfig, PlausibilityScorer};
+pub use text_vocoder::{
+    TextVocoder, TextVocoderConfig, VOCODER_BLOCK_SIZE, VOCODER_COND_DIM,
+    VOCODER_INTENT_ANSWER, VOCODER_INTENT_ASK_CLARIFICATION, VOCODER_INTENT_CODE,
+    VOCODER_INTENT_EXPRESS_JOY, VOCODER_INTENT_EXPRESS_PAIN, VOCODER_INTENT_REFUSAL,
+    VOCODER_INTENT_REPORT_FACT, VOCODER_INTENT_STATEMENT, VOCODER_LANG_CODE, VOCODER_LANG_EN,
+    VOCODER_LANG_OTHER, VOCODER_LANG_PT, VOCODER_MAX_COPY_SLOTS, VOCODER_MAX_PREFIX_BLOCKS,
+    VOCODER_MAX_SEQ_LEN, VOCODER_MAX_SLOTS, VocoderDecodeConfig, VocoderDecodeResult,
+    build_vocoder_cond_vec,
+};
 pub use train::{GroundingEpochReport, GroundingTrainConfig, train_grounding};
 
 /// Errors raised during grounding model training, evaluation, checkpointing, or hydration.

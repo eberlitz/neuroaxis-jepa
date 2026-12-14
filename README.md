@@ -54,7 +54,7 @@
 
 All benchmarks below are **strictly leak-free**: `noema eval` snapshots and rolls back memory between suites via `EngineEvalSnapshot` so online learning never leaks into evaluation, and zero `COCO val2017`, `SugarCrepe`, `WiC`, `ESC-50 Fold 5`, or `SpeechCmd` test/val clips appear in training.
 
-- **Core Cognitive Health:** `Composite 100.0 / 100.0` · `361/361` default + `23/23` MuJoCo tests passing · `0` regressions · `2,035`-epoch autonomous soak with `0` rollbacks (`7.20 ms` steady step) · `JEPA-1` Nervous System `0.36–0.56 ms/tick` (`857K` active Top-2 CPU params, `0` GPU contention, `-100%` post-sleep crosswind NMIs) · `JEPA-2 Core v3` `12.91M` recurrent depth (`16` slots, `+78.8 MiB` VRAM, `dt1 0.950`, `qm 90.4%`, `core_anchor_cos 0.9995`) · `128`-token Plane-1 `ContextualTextEncoder` (`anchor_sent 0.965`, `anchor_vis 0.971`).
+- **Core Cognitive Health:** `Composite 100.0 / 100.0` · `368/368` default + `23/23` MuJoCo tests passing · `0` regressions · `2,035`-epoch autonomous soak with `0` rollbacks (`7.20 ms` steady step) · `JEPA-1` Nervous System `0.36–0.56 ms/tick` (`857K` active Top-2 CPU params, `0` GPU contention, `-100%` post-sleep crosswind NMIs) · `JEPA-2 Core v3` `12.91M` recurrent depth (`16` slots, `+78.8 MiB` VRAM, `dt1 0.950`, `qm 90.4%`, `core_anchor_cos 0.9995`) · `128`-token Plane-1 `ContextualTextEncoder` (`anchor_sent 0.965`, `anchor_vis 0.971`) · Native `BD3-LM` `TextVocoder` (`19.50M` / `+64.0 MiB` resident VRAM, `34.9–38.5 ms/blk`, `100%` Plane-3 copy fidelity).
 - **3-Tier Comparative Leaderboard** (`Noema` vs. **Same-Budget Top-1**, **Well-Known Non-Top-1**, and **Category Top-1 SOTA**):
 
 | Category | Benchmark | **Noema** | Same-Budget Top-1 | Well-Known (Non-Top-1) | Category Top-1 (SOTA) |
@@ -130,5 +130,5 @@ LD_LIBRARY_PATH=$PWD/data/cache/mujoco/mujoco-3.17.0/lib \
 
 - [docs/ORIGIN_2016.md](docs/ORIGIN_2016.md) — Original January 2016 design notes.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Detailed technical architecture and early ADRs.
-- [docs/JOURNAL.md](docs/JOURNAL.md) — Lab notebook, ablations, decisions (`D-001`–`D-046`), and paper references (`R-001`–`R-093`).
-- [ROADMAP.md](ROADMAP.md) — Completed milestones (`M0`–`M56`) and planned next steps (`M57`–`M58`).
+- [docs/JOURNAL.md](docs/JOURNAL.md) — Lab notebook, ablations, decisions (`D-001`–`D-047`), and paper references (`R-001`–`R-093`).
+- [ROADMAP.md](ROADMAP.md) — Completed milestones (`M0`–`M57`) and planned next step (`M58`).

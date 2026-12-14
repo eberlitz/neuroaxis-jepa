@@ -1034,6 +1034,8 @@ pub enum DecoderChannelKind {
     AgentBridge,
     /// Native pure-Rust spoken audio output channel (`M45`, shares extensible router slot 7).
     AudioSpeech,
+    /// Native pure-Rust Block-Masked-Diffusion text synthesizer (`M57`, shares talker slot 2).
+    TextVocoder,
     Custom(String),
 }
 
@@ -1043,7 +1045,7 @@ impl DecoderChannelKind {
         match self {
             Self::Silent => 0,
             Self::BrocaSpeech => 1,
-            Self::LlmTalker => 2,
+            Self::LlmTalker | Self::TextVocoder => 2,
             Self::InnerVoice => 3,
             Self::ElectricalSignal => 4,
             Self::MotorActuator => 5,
@@ -1091,6 +1093,7 @@ impl DecoderChannelKind {
             Self::MotorActuator => "motor_actuator",
             Self::AgentBridge => "agent_bridge",
             Self::AudioSpeech => "audio_speech",
+            Self::TextVocoder => "text_vocoder",
             Self::Custom(name) => name.as_str(),
         }
     }
@@ -1171,6 +1174,8 @@ pub struct ConceptBrief {
 pub enum TalkerSource {
     /// Verbalized by an external attached LLM Talker service.
     ExternalLlm,
+    /// Synthesized natively by `noema`'s non-autoregressive Block-Masked-Diffusion `TextVocoder` (`M57`).
+    NativeVocoder,
     /// Automatically failed over to `noema`'s native LLM-free Broca v2 speech decoder.
     BrocaFallback,
 }
@@ -2046,5 +2051,17 @@ mod tests {
         assert_eq!(singularize_en_lemma("grass"), "grass");
         assert_eq!(singularize_en_lemma("valdris"), "valdris");
         assert_eq!(singularize_en_lemma("is"), "is");
+    }
+
+    #[test]
+    fn text_vocoder_channel_and_source_contracts_roundtrip() {
+        let ch = DecoderChannelKind::TextVocoder;
+        assert_eq!(ch.index(), DecoderChannelKind::LlmTalker.index());
+        assert_eq!(ch.index(), 2);
+        assert_eq!(ch.label(), "text_vocoder");
+        let src = TalkerSource::NativeVocoder;
+        let json = serde_json::to_string(&src).expect("serialize NativeVocoder");
+        let back: TalkerSource = serde_json::from_str(&json).expect("deserialize NativeVocoder");
+        assert_eq!(back, TalkerSource::NativeVocoder);
     }
 }

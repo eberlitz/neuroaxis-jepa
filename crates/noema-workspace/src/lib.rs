@@ -47,6 +47,8 @@ pub mod speech_decoder;
 pub mod system1;
 pub mod text_planes;
 pub mod text_train;
+pub mod vocoder_pipeline;
+pub mod vocoder_train;
 pub mod vram_memory;
 pub mod voice_synth;
 pub mod web_cockpit;
@@ -250,6 +252,10 @@ pub use text_train::{
     calibrate_contextual_text_encoder, score_wic_pair_components, synthesize_negclip_5way_m41,
     train_contextual_text_encoder, train_contextual_text_long_context,
 };
+pub use vocoder_pipeline::{
+    TextVocoderPipeline, TextVocoderPipelineConfig, TextVocoderPipelineStats,
+};
+pub use vocoder_train::{TextVocoderTrainConfig, TextVocoderTrainReport, train_text_vocoder};
 pub use runtime::{
     CognitiveRuntime, ConceptInspection, RuntimeCommand, RuntimeConfig, RuntimeEngineSnapshot,
     RuntimeHandle, RuntimeLoopStats,
