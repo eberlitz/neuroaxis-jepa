@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -14,11 +14,12 @@ use noema_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AssociativeMemory, ConceptRelation, EpisodicTrace, MemoryError, QuarantineEntry,
-    SavedFrameContext,
+    AssociativeMemory, ConceptRelation, EpisodicChapter, EpisodicTrace, MemoryError,
+    QuarantineEntry, SavedFrameContext,
 };
 
 const WAL_FRAME_MAGIC: &[u8; 4] = b"NMW1";
+const COLD_ARCHIVE_MAGIC: &[u8; 4] = b"NMC1";
 
 /// Pure-Rust IEEE 802.3 CRC-32 checksum used to detect torn WAL writes or corrupt tails.
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
@@ -63,6 +64,12 @@ pub struct MemoryDeltaFrame {
     pub upserted_quarantine: Vec<(ConceptId, QuarantineEntry)>,
     pub appended_saved_frames: Vec<SavedFrameContext>,
     pub exceptions_override: Option<Vec<(LanguageTag, String, String)>>,
+    #[serde(default)]
+    pub appended_chapters: Vec<EpisodicChapter>,
+    #[serde(default)]
+    pub chapters_override: Option<Vec<EpisodicChapter>>,
+    #[serde(default)]
+    pub total_evicted_episodes: u64,
 }
 
 /// Bounds controlling when `memory_delta.wal` automatically compacts back into `memory.cbor`.
@@ -175,6 +182,8 @@ impl IncrementalMemoryStore {
             message: e.to_string(),
         })?;
         let base = Self::base_path(dir);
+        memory.set_cold_archive_path(Some(ColdEpisodeArchive::archive_path(dir)));
+        let _ = memory.flush_evicted_staging_to_chapters();
         memory.save_cbor(&base)?;
         let wal = Self::wal_path(dir);
         if wal.is_file() {
@@ -206,6 +215,7 @@ impl IncrementalMemoryStore {
         cfg: &WalConfig,
     ) -> Result<DeltaWriteStats, MemoryError> {
         let base = Self::base_path(dir);
+        memory.set_cold_archive_path(Some(ColdEpisodeArchive::archive_path(dir)));
         if !base.is_file() {
             return Self::save_base(dir, memory);
         }
@@ -297,6 +307,7 @@ impl IncrementalMemoryStore {
     pub fn load_with_wal(dir: &Path) -> Result<(AssociativeMemory, WalLoadReport), MemoryError> {
         let base = Self::base_path(dir);
         let mut memory = AssociativeMemory::load_cbor(&base)?;
+        memory.set_cold_archive_path(Some(ColdEpisodeArchive::archive_path(dir)));
         memory.reset_change_tracker();
 
         let wal = Self::wal_path(dir);
@@ -380,6 +391,126 @@ impl IncrementalMemoryStore {
                 truncated_tail_recovered,
             },
         ))
+    }
+}
+
+/// Append-only CRC32-framed disk archive (`cold_episodes.cborlog`) storing raw evicted
+/// [`EpisodicTrace`] clusters indexed by byte offset from [`EpisodicChapter`] nodes (`M61`).
+///
+/// Frame layout: `[magic: b"NMC1" (4B)][payload_len: u32 LE (4B)][crc32_ieee: u32 LE (4B)][cbor(Vec<EpisodicTrace>)]`.
+pub struct ColdEpisodeArchive;
+
+impl ColdEpisodeArchive {
+    /// Canonical cold episodic archive path inside a session directory.
+    pub fn archive_path(dir: &Path) -> PathBuf {
+        dir.join("cold_episodes.cborlog")
+    }
+
+    /// Appends one chapter's raw `episodes` cluster to `path` and returns `(byte_offset, payload_len)`.
+    pub fn append_chapter_episodes(
+        path: &Path,
+        episodes: &[EpisodicTrace],
+    ) -> Result<(u64, u32), MemoryError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| MemoryError::Io {
+                    path: parent.display().to_string(),
+                    message: e.to_string(),
+                })?;
+            }
+        }
+        let mut payload = Vec::new();
+        ciborium::into_writer(episodes, &mut payload)
+            .map_err(|e| MemoryError::Serialization(e.to_string()))?;
+        let payload_len = u32::try_from(payload.len()).map_err(|_| {
+            MemoryError::Serialization("cold episode chapter payload exceeded 4 GiB".to_string())
+        })?;
+        let crc = crc32_ieee(&payload);
+
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| MemoryError::Io {
+                path: path.display().to_string(),
+                message: e.to_string(),
+            })?;
+        let offset = f.seek(SeekFrom::End(0)).map_err(|e| MemoryError::Io {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+        f.write_all(COLD_ARCHIVE_MAGIC).map_err(|e| MemoryError::Io {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+        f.write_all(&payload_len.to_le_bytes())
+            .map_err(|e| MemoryError::Io {
+                path: path.display().to_string(),
+                message: e.to_string(),
+            })?;
+        f.write_all(&crc.to_le_bytes())
+            .map_err(|e| MemoryError::Io {
+                path: path.display().to_string(),
+                message: e.to_string(),
+            })?;
+        f.write_all(&payload).map_err(|e| MemoryError::Io {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+        f.flush().map_err(|e| MemoryError::Io {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+        f.sync_data().map_err(|e| MemoryError::Io {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+        Ok((offset, payload_len))
+    }
+
+    /// Reads and CRC32-verifies one chapter's raw `Vec<EpisodicTrace>` from `path` at `offset`.
+    pub fn read_chapter_episodes(
+        path: &Path,
+        offset: u64,
+        expected_payload_len: u32,
+    ) -> Result<Vec<EpisodicTrace>, MemoryError> {
+        let mut f = fs::File::open(path).map_err(|e| MemoryError::Io {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+        f.seek(SeekFrom::Start(offset)).map_err(|e| MemoryError::Io {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+        let mut header = [0u8; 12];
+        f.read_exact(&mut header).map_err(|e| MemoryError::Io {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+        if &header[0..4] != COLD_ARCHIVE_MAGIC {
+            return Err(MemoryError::Serialization(format!(
+                "invalid cold episode archive magic at offset {offset}"
+            )));
+        }
+        let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+        let stored_crc = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+        if len != expected_payload_len {
+            return Err(MemoryError::Serialization(format!(
+                "cold episode archive length mismatch at offset {offset}: expected {expected_payload_len}, found {len}"
+            )));
+        }
+        let mut payload = vec![0u8; len as usize];
+        f.read_exact(&mut payload).map_err(|e| MemoryError::Io {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+        if crc32_ieee(&payload) != stored_crc {
+            return Err(MemoryError::Serialization(format!(
+                "cold episode archive CRC32 mismatch at offset {offset}"
+            )));
+        }
+        ciborium::from_reader(payload.as_slice())
+            .map_err(|e| MemoryError::Serialization(e.to_string()))
     }
 }
 

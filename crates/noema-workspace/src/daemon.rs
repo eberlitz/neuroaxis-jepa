@@ -321,6 +321,8 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub enable_code_vocoder: bool,
     #[serde(default)]
+    pub activate_jepa1_immediately: bool,
+    #[serde(default)]
     pub execution_mode: noema_core::ExecutionMode,
 }
 
@@ -354,6 +356,7 @@ impl DaemonConfig {
             enable_voice_output: false,
             enable_text_vocoder: false,
             enable_code_vocoder: false,
+            activate_jepa1_immediately: false,
             execution_mode: noema_core::ExecutionMode::EmbodiedRealtime,
         }
     }
@@ -866,6 +869,9 @@ impl NoemaDaemon {
         cursors.save_json(&cursors_path(&cfg.session_dir))?;
 
         let engine_device = engine.device().clone();
+        engine.memory_mut().set_cold_archive_path(Some(
+            noema_memory::ColdEpisodeArchive::archive_path(&cfg.session_dir),
+        ));
         engine.set_host_fast_path(cfg.use_host_fast_path);
         engine.set_execution_mode(cfg.execution_mode);
         let runtime_cfg = RuntimeConfig {
@@ -953,10 +959,14 @@ impl NoemaDaemon {
         } else {
             None
         };
-        // M54: JEPA-1 starts dormant (0% CPU / 0 ticks) until an embodied stream activates it.
+        // M54: JEPA-1 starts dormant (0% CPU / 0 ticks) until an embodied stream activates it,
+        // unless `activate_jepa1_immediately` is requested (e.g. extended live soak certification).
         let jepa1_handle = if cfg.enable_jepa1 {
-            Jepa1Runtime::spawn(Arc::new(MosaicExpertBank::new(Jepa1Config::default())), false)
-                .ok()
+            Jepa1Runtime::spawn(
+                Arc::new(MosaicExpertBank::new(Jepa1Config::default())),
+                cfg.activate_jepa1_immediately,
+            )
+            .ok()
         } else {
             None
         };
@@ -1319,6 +1329,7 @@ fn run_scheduler_loop(
     let mut items_since_sleep = 0u64;
     let mut items_since_metrics = 0u64;
     let mut sleeps_since_ckpt = 0u64;
+    let mut last_idle_ckpt_sleep = handle.stats().map(|s| s.sleep_cycles).unwrap_or(0);
     let mut last_idle_metric = Instant::now();
     let mut caches = CurriculumCaches::default();
     let mut job_lp: HashMap<String, f32> = HashMap::new();
@@ -1379,6 +1390,24 @@ fn run_scheduler_loop(
                 }
                 shutdown_flag.store(true, Ordering::SeqCst);
                 break;
+            }
+            if let Ok(st) = handle.stats() {
+                let ckpt_every = cfg.checkpoint_every_sleeps.max(1);
+                if st.sleep_cycles >= last_idle_ckpt_sleep.saturating_add(ckpt_every) {
+                    let cursors_snap = shared
+                        .lock()
+                        .map(|g| g.cursors.clone())
+                        .unwrap_or_default();
+                    let _ = handle.save_incremental_checkpoint_with_cursors(
+                        cfg.session_dir.clone(),
+                        cursors_snap,
+                        cfg.wal_config,
+                    );
+                    persist_queue_and_cursors(&shared);
+                    append_metric_sample(&handle, &shared, &subs);
+                    last_idle_ckpt_sleep = st.sleep_cycles;
+                    last_idle_metric = Instant::now();
+                }
             }
             if last_idle_metric.elapsed() >= Duration::from_secs(5) {
                 append_metric_sample(&handle, &shared, &subs);

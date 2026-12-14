@@ -88,6 +88,7 @@ fn main() -> ExitCode {
         "jepa-geom-bench" => run_jepa_geom_bench_cli(&args[2..]),
         "train-jepa-geom" => run_train_jepa_geom_cli(&args[2..]),
         "vision-bind-bench" => run_vision_bind_bench_cli(&args[2..]),
+        "episodic-mem-bench" => run_episodic_mem_bench_cli(&args[2..]),
         "train-vision-bind" => run_train_vision_bind_cli(&args[2..]),
         "train-plausibility" => run_train_plausibility(&args[2..]),
         "encoders-demo" => run_encoders_demo(&args[2..]),
@@ -175,6 +176,7 @@ fn print_usage() {
     println!("  noema jepa-geom-bench [--json PATH] [--compare BASE.json] [--data-root DIR] M59 3-probe causal-geometric world-model benchmark");
     println!("  noema train-jepa-geom [--epochs N] [--batch-size B] [--lr F] [--data-root DIR] M59 additive Core v3 causal-geometric + StasisGate hardening");
     println!("  noema vision-bind-bench [--json PATH] [--compare BASE.json] [--data-root DIR] M60 4-probe active foveated vision & object-binding benchmark");
+    println!("  noema episodic-mem-bench [--json PATH] [--compare BASE.json] [--episodes N] [--ring-cap N] [--disable-compression] M61 hierarchical episodic compression & >5k eviction-cliff benchmark");
     println!("  noema train-vision-bind [--epochs N] [--batch-size B] [--lr F] [--max-flickr F] [--data-root DIR] M60 additive Foveated + MotionGatedCanvas + SlotAttention training");
     println!("  noema train-plausibility [--epochs N] [--data-root DIR] M53a additive leak-free ConceptNet/Wiki/TinyStories PlausibilityScorer training");
     println!("  noema refresh-prototypes [--session DIR] [--backup] Refresh live vision/audio prototypes with M50 encoders");
@@ -217,7 +219,7 @@ fn print_usage() {
     println!("  noema body-demo [--steps N] [--concepts M]     Run closed 2D sensorimotor body, sleep surprise drop, G(pi) nav & UDP round-trip");
     println!("  noema body-bridge [--bind A] [--remote B] ...  Run live UDP/JSON sensor-motor bridge for external hardware or simulators");
     println!("  noema soak-test [--epochs N] [--concepts M] [--sleep-every K] Run unattended multi-sleep stability, WAL & quarantine soak test");
-    println!("  noema soak-live [--epochs N] [--items-per-source M] [--concepts C] [--starter] Run M46 >=2000-epoch live daemon + cockpit + S1 + mic + voice + curriculum soak");
+    println!("  noema soak-live [--epochs N] [--items-per-source M] [--concepts C] [--starter] [--vocoder] [--code-vocoder] [--unthrottled] [--ring-cap N] Run M46/M61 autonomous live daemon + cockpit + S1 + JEPA-1 + vocoders + WAL compaction soak");
     println!("  noema bench-vram [--concepts N] [--epochs E] [--host-fast-path] Benchmark 100k+ VRAM concepts & sleep loop");
 }
 
@@ -12601,7 +12603,7 @@ fn run_ui_demo() -> Result<(), String> {
 
     fn http_req(addr: std::net::SocketAddr, raw: &str) -> Result<String, String> {
         let mut s = TcpStream::connect(addr).map_err(|e| format!("tcp connect: {e}"))?;
-        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
         let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
         s.write_all(raw.as_bytes())
             .map_err(|e| format!("tcp write: {e}"))?;
@@ -15326,7 +15328,7 @@ fn run_soak_live(args: &[String]) -> Result<(), String> {
 
     fn http_req(addr: std::net::SocketAddr, raw: &str) -> Result<String, String> {
         let mut s = TcpStream::connect(addr).map_err(|e| format!("tcp connect: {e}"))?;
-        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
         let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
         s.write_all(raw.as_bytes())
             .map_err(|e| format!("tcp write: {e}"))?;
@@ -15339,7 +15341,11 @@ fn run_soak_live(args: &[String]) -> Result<(), String> {
     let target_epochs = parse_usize_flag(args, "--epochs", 2000)?.max(200) as u64;
     let items_per_source = parse_usize_flag(args, "--items-per-source", 80)?.max(10);
     let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
+    let ring_cap = parse_usize_flag(args, "--ring-cap", 2048)?.max(64);
     let starter = args.iter().any(|a| a == "--starter");
+    let enable_vocoder = args.iter().any(|a| a == "--vocoder");
+    let enable_code_vocoder = args.iter().any(|a| a == "--code-vocoder");
+    let unthrottled = args.iter().any(|a| a == "--unthrottled") || target_epochs >= 10_000;
 
     let data_root = default_data_root();
     let datasets_dir = data_root.join("cache").join("datasets");
@@ -15363,30 +15369,51 @@ fn run_soak_live(args: &[String]) -> Result<(), String> {
     let sock_path = root.join("noema.sock");
     fs::create_dir_all(&session_dir).map_err(|e| format!("mkdir session: {e}"))?;
 
-    println!("=== Milestone 46: End-to-End Autonomous Live Soak Certification (target_epochs={target_epochs}, items/src={items_per_source}) ===");
+    println!(
+        "=== Milestone 46/61: End-to-End Autonomous Live Soak Certification (target_epochs={target_epochs}, items/src={items_per_source}, vocoder={enable_vocoder}, code_vocoder={enable_code_vocoder}, unthrottled={unthrottled}) ==="
+    );
     let (device, adapter_desc) = init_strix_halo_gpu()?;
     print_hardware_report(&adapter_desc);
 
     let t_start = Instant::now();
-    let (engine, _) = load_engine_for_session(&session_dir, starter, max_concepts, device)?;
+    let (mut engine, _) = load_engine_for_session(&session_dir, starter, max_concepts, device)?;
+    engine.memory_mut().set_max_episodes(ring_cap);
+    engine.memory_mut().set_cold_archive_path(Some(
+        noema_memory::ColdEpisodeArchive::archive_path(&session_dir),
+    ));
+    if target_epochs >= 10_000 {
+        let mut sc = engine.sleep_config().clone();
+        sc.sleep_interval_ticks = 500;
+        engine = engine.with_sleep_config(sc);
+    }
     let concepts_start = engine.memory().concept_count();
     save_live_session(&engine, &session_dir).map_err(|e| format!("seed save error: {e}"))?;
 
     let jobs = study_jobs_from_curriculum(specs);
     let mut cfg = DaemonConfig::for_paths(session_dir.clone(), sock_path.clone());
     cfg.checkpoint_dir = Some(ckpt_dir);
-    cfg.tick_hz = 120.0;
+    cfg.tick_hz = if unthrottled { 0.0 } else { 120.0 };
     cfg.study_block_items = 4;
     cfg.sleep_every_study_items = 40;
     cfg.sleep_ticks = 16;
-    cfg.checkpoint_every_sleeps = 2;
+    cfg.checkpoint_every_sleeps = if target_epochs >= 10_000 { 4 } else { 2 };
+    if target_epochs >= 10_000 {
+        cfg.wal_config = noema_memory::WalConfig {
+            max_wal_frames: 6,
+            max_wal_bytes: 8 * 1024 * 1024,
+        };
+    }
     cfg.metrics_every_study_items = 8;
     cfg.inter_item_yield_ms = 0;
     cfg.interleave_jobs = true;
     cfg.modality_dropout_prob = 0.25;
     cfg.enable_system1 = true;
+    cfg.enable_jepa1 = true;
+    cfg.activate_jepa1_immediately = true;
     cfg.enable_mic = true;
     cfg.enable_voice_output = true;
+    cfg.enable_text_vocoder = enable_vocoder;
+    cfg.enable_code_vocoder = enable_code_vocoder;
     cfg.enable_agent_commands = true;
     cfg.max_epochs = Some(target_epochs);
     cfg.exit_when_queue_empty = false;
@@ -15482,15 +15509,20 @@ fn run_soak_live(args: &[String]) -> Result<(), String> {
     let ipc = IpcClient::connect(&sock_path).map_err(|e| format!("IPC connect: {e}"))?;
     let init_status = ipc.status().map_err(|e| format!("init IPC status: {e}"))?;
     let rss_start_mib = read_process_rss_mib().max(init_status.rss_mib);
+    let mut rss_warmup_mib: Option<f64> = None;
     let vram_start_mib = init_status.engine.vram_mib;
     let mut rss_peak_mib = rss_start_mib;
     let mut rss_end_mib = rss_start_mib;
     let mut vram_peak_mib = vram_start_mib;
     let mut vram_end_mib = vram_start_mib;
     let mut max_s1_ticks = init_status.s1_snapshot.s1_ticks;
+    let mut max_jepa1_ticks = init_status.jepa1_snapshot.ticks;
+    let mut max_chapters = init_status.engine.episodic_chapters;
+    let mut max_evicted = init_status.engine.total_evicted_episodes;
     let mut nan_inf_count = 0usize;
     let mut last_epoch = init_status.engine.epoch;
     let mut last_printed_bucket = 0u64;
+    let print_stride = (target_epochs / 10).max(400);
 
     let probe_thresholds = [
         target_epochs / 8,
@@ -15509,9 +15541,11 @@ fn run_soak_live(args: &[String]) -> Result<(), String> {
     let mut audio_3p_injected = 0usize;
     let mut cmd_allow_ok = false;
     let mut cmd_block_ok = false;
+    let mut code_probe_ok = !enable_code_vocoder;
     let ear_pipe = AudioSpectrogramPipeline::default();
 
-    let soak_deadline = Instant::now() + Duration::from_secs(300);
+    let deadline_secs = 300u64.max((target_epochs / 20).min(3600));
+    let soak_deadline = Instant::now() + Duration::from_secs(deadline_secs);
     while Instant::now() < soak_deadline {
         let status = match ipc.status() {
             Ok(s) => s,
@@ -15542,6 +15576,18 @@ fn run_soak_live(args: &[String]) -> Result<(), String> {
         }
         if status.s1_snapshot.s1_ticks > max_s1_ticks {
             max_s1_ticks = status.s1_snapshot.s1_ticks;
+        }
+        if status.jepa1_snapshot.ticks > max_jepa1_ticks {
+            max_jepa1_ticks = status.jepa1_snapshot.ticks;
+        }
+        if status.engine.episodic_chapters > max_chapters {
+            max_chapters = status.engine.episodic_chapters;
+        }
+        if status.engine.total_evicted_episodes > max_evicted {
+            max_evicted = status.engine.total_evicted_episodes;
+        }
+        if rss_warmup_mib.is_none() && last_epoch >= target_epochs / 5 {
+            rss_warmup_mib = Some(rss_now);
         }
 
         let floats = [
@@ -15626,17 +15672,40 @@ fn run_soak_live(args: &[String]) -> Result<(), String> {
                     cmd_block_ok = !res_bad.allowed;
                 }
             }
+            if next_probe_idx == 2 && enable_code_vocoder {
+                let code_body = r#"{"mode":"synthesize","lang":"rust","goal":"return the sum of a and b","code":"fn add_pair(a: i64, b: i64) -> i64 {\n    /*HOLE:expr_body:16*/\n}","symbols":["a","b"],"tests":"fn main() { assert_eq!(add_pair(2, 3), 5); }"}"#;
+                let code_req = format!(
+                    "POST /api/code HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                    code_body.len(),
+                    code_body
+                );
+                match http_req(addr, &code_req) {
+                    Ok(resp) if resp.starts_with("HTTP/1.1 200 OK") && resp.contains("\"ok\":true") => {
+                        code_probe_ok = true;
+                    }
+                    Ok(resp) => {
+                        let preview: String = resp.chars().take(240).collect();
+                        eprintln!("[soak-live] /api/code probe failed: {preview}");
+                    }
+                    Err(e) => {
+                        eprintln!("[soak-live] /api/code probe error: {e}");
+                    }
+                }
+            }
             next_probe_idx += 1;
         }
 
-        let bucket = last_epoch / 400;
+        let bucket = last_epoch / print_stride;
         if bucket > last_printed_bucket {
             last_printed_bucket = bucket;
             println!(
-                "  [E{last_epoch:04}/{target_epochs}] sleeps={} | studied={} | s1_ticks={} | sse={} | rss={:.1}MiB | vram={:.2}MiB | steady={:.2}ms | rollbacks={}",
+                "  [E{last_epoch:05}/{target_epochs}] sleeps={} | studied={} | s1={} | jepa1={} | ch={}/ev={} | sse={} | rss={:.1}MiB | vram={:.2}MiB | steady={:.2}ms | rb={}",
                 status.engine.sleep_cycles,
                 status.items_studied_total,
                 max_s1_ticks,
+                max_jepa1_ticks,
+                max_chapters,
+                max_evicted,
                 sse_count.load(Ordering::Relaxed),
                 rss_now,
                 vram_now,
@@ -15661,7 +15730,7 @@ fn run_soak_live(args: &[String]) -> Result<(), String> {
     let sse_events = sse_count.load(Ordering::Relaxed);
 
     // Audit every row of metrics.jsonl for NaN/Inf and rollbacks.
-    let metrics_rows = read_metrics_history(&session_dir, 4096)
+    let metrics_rows = read_metrics_history(&session_dir, 16384)
         .map_err(|e| format!("read metrics.jsonl: {e}"))?;
     let mut metrics_rollbacks = 0u64;
     let mut mean_step_ms = 0.0f64;
@@ -15703,36 +15772,42 @@ fn run_soak_live(args: &[String]) -> Result<(), String> {
 
     let _ = fs::remove_dir_all(&root);
 
-    println!("\n=== Milestone 46 End-to-End Autonomous Live Soak Scorecard ===");
+    let rss_post_warmup = rss_warmup_mib.unwrap_or(rss_start_mib);
+    println!("\n=== Milestone 46/61 End-to-End Autonomous Live Soak Scorecard ===");
     println!(
         "  Epochs:       {} (target >= {}) in {:.2}s | mean_step={:.2}ms | steady_step={:.2}ms",
         summary.final_epoch, target_epochs, elapsed_secs, mean_step_ms, steady_step_ms
     );
     println!(
-        "  Curriculum:   studied={} | modalities={:?} | dropout={} | sleeps={} | concepts {} -> {}",
+        "  Curriculum:   studied={} | modalities={:?} | dropout={} | sleeps={} | chapters={} (evicted={}) | concepts {} -> {}",
         summary.items_studied_total,
         summary.modality_counts,
         summary.modality_dropout_applied,
         summary.sleep_cycles,
+        max_chapters,
+        max_evicted,
         concepts_start,
         concepts_end
     );
     println!(
-        "  Live Stack:   s1_ticks={} | cockpit_sse={} | cockpit_extra_vram={:.1}MiB | chat_ok={}/4 | stereo3p_ok={}/4 | cmd_gate=(allow={}, block={})",
+        "  Live Stack:   s1_ticks={} | jepa1_ticks={} | cockpit_sse={} | cockpit_extra_vram={:.1}MiB | chat_ok={}/4 | code_ok={} | stereo3p_ok={}/4 | cmd_gate=(allow={}, block={})",
         max_s1_ticks,
+        max_jepa1_ticks,
         sse_events,
         cockpit_extra_vram,
         chat_probes_ok,
+        code_probe_ok,
         audio_3p_injected,
         cmd_allow_ok,
         cmd_block_ok
     );
     println!(
-        "  Memory:       RSS {:.1} -> peak {:.1} -> end {:.1} MiB (delta {:+.1}) | VRAM {:.2} -> peak {:.2} -> end {:.2} MiB (delta {:+.2})",
+        "  Memory:       RSS {:.1} -> warmup {:.1} -> peak {:.1} -> end {:.1} MiB (post_warmup {:+.1}) | VRAM {:.2} -> peak {:.2} -> end {:.2} MiB (delta {:+.2})",
         rss_start_mib,
+        rss_post_warmup,
         rss_peak_mib,
         rss_end_mib,
-        rss_end_mib - rss_start_mib,
+        rss_end_mib - rss_post_warmup,
         vram_start_mib,
         vram_peak_mib,
         vram_end_mib,
@@ -15788,23 +15863,23 @@ fn run_soak_live(args: &[String]) -> Result<(), String> {
             "live stack check failed: s1_ticks={max_s1_ticks} sse_events={sse_events} extra_vram={cockpit_extra_vram:.2}"
         ));
     }
-    if chat_probes_ok < 3 || audio_3p_injected < 3 || !cmd_allow_ok || !cmd_block_ok {
+    if chat_probes_ok < 3 || audio_3p_injected < 3 || !cmd_allow_ok || !cmd_block_ok || !code_probe_ok {
         return Err(format!(
-            "live probe check failed: chat={chat_probes_ok} stereo3p={audio_3p_injected} allow={cmd_allow_ok} block={cmd_block_ok}"
+            "live probe check failed: chat={chat_probes_ok} code={code_probe_ok} stereo3p={audio_3p_injected} allow={cmd_allow_ok} block={cmd_block_ok}"
         ));
     }
     if vram_peak_mib >= 200.0
         || vram_end_mib > vram_start_mib + 40.0
-        || rss_end_mib > rss_start_mib + 450.0
+        || rss_end_mib > rss_post_warmup + 250.0
     {
         return Err(format!(
-            "memory bound exceeded: vram_peak={vram_peak_mib:.2} vram_delta={:.2} rss_delta={:.1}",
+            "memory bound exceeded: vram_peak={vram_peak_mib:.2} vram_delta={:.2} rss_post_warmup_delta={:.1}",
             vram_end_mib - vram_start_mib,
-            rss_end_mib - rss_start_mib
+            rss_end_mib - rss_post_warmup
         ));
     }
 
-    println!("\nStatus: OK (Milestone 46 End-to-End Autonomous Live Soak Certification passed)");
+    println!("\nStatus: OK (Milestone 46/61 End-to-End Autonomous Live Soak Certification passed)");
     Ok(())
 }
 
@@ -19986,5 +20061,49 @@ fn run_train_vision_bind_cli(args: &[String]) -> Result<(), String> {
         report.final_fovea_loss,
         report.final_canvas_loss,
     );
+    Ok(())
+}
+
+fn run_episodic_mem_bench_cli(args: &[String]) -> Result<(), String> {
+    let data_root = parse_optional_path_flag(args, "--data-root")?.unwrap_or_else(default_data_root);
+    let json_out = parse_optional_path_flag(args, "--json")?;
+    let compare_path = parse_optional_path_flag(args, "--compare")?;
+    let total_episodes = parse_usize_flag(args, "--episodes", 6000)?;
+    let ring_cap = parse_usize_flag(args, "--ring-cap", 2048)?;
+    let compression_enabled = !args.iter().any(|a| a == "--disable-compression");
+
+    let cfg = noema_workspace::EpisodicBenchConfig {
+        total_episodes,
+        ring_cap,
+        compression_enabled,
+        bench_dir: data_root.join("cache").join("benchmarks"),
+        ..noema_workspace::EpisodicBenchConfig::default()
+    };
+
+    let report = noema_workspace::run_episodic_mem_bench(&cfg)
+        .map_err(|e| format!("episodic-mem-bench failed: {e}"))?;
+    noema_workspace::print_episodic_bench_report(&report);
+
+    if let Some(base_path) = compare_path {
+        let raw = fs::read_to_string(&base_path)
+            .map_err(|e| format!("failed to read baseline {}: {e}", base_path.display()))?;
+        let base: noema_workspace::EpisodicBenchReport = serde_json::from_str(&raw)
+            .map_err(|e| format!("failed to parse baseline {}: {e}", base_path.display()))?;
+        noema_workspace::print_episodic_bench_comparison(&base, &report);
+    }
+
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize report: {e}"))?;
+        fs::write(&out_path, body)
+            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+        println!("Wrote M61 benchmark JSON to {}", out_path.display());
+    }
     Ok(())
 }

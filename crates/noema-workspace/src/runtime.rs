@@ -154,6 +154,10 @@ pub struct RuntimeEngineSnapshot {
     pub has_code_vocoder: bool,
     #[serde(default)]
     pub code_vocoder_stats: CodeVocoderPipelineStats,
+    #[serde(default)]
+    pub episodic_chapters: usize,
+    #[serde(default)]
+    pub total_evicted_episodes: u64,
 }
 
 type ThoughtReplyTx = mpsc::Sender<Result<ThoughtState, WorkspaceError>>;
@@ -1291,6 +1295,8 @@ impl RuntimeWorkerState {
                         .as_ref()
                         .map(CodeVocoderPipeline::stats)
                         .unwrap_or_default(),
+                    episodic_chapters: m.episodic_chapter_count(),
+                    total_evicted_episodes: m.total_evicted_episodes(),
                 };
                 let _ = reply.send(snap);
             }

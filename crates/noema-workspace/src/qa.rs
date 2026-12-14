@@ -1766,7 +1766,7 @@ fn answer_how_long_ago(
     if !all_targets.contains(&cid) {
         all_targets.insert(0, cid);
     }
-    let Some(ep) = memory.latest_episode_for_any_concept(&all_targets) else {
+    let Some(ep) = memory.latest_episode_hierarchical(&all_targets) else {
         let answer = if is_pt {
             format!("conheço '{lbl}', mas ainda não o observei em nenhum episódio recente.")
         } else {
@@ -1855,9 +1855,9 @@ fn answer_happened_relative(
         all_targets.insert(0, cid);
     }
     let neighbors = if is_before {
-        memory.episodes_before_any_concept(&all_targets, 3)
+        memory.episodes_before_hierarchical(&all_targets, 3)
     } else {
-        memory.episodes_after_any_concept(&all_targets, 3)
+        memory.episodes_after_hierarchical(&all_targets, 3)
     };
 
     let mut seen: HashSet<ConceptId> = all_targets.iter().copied().collect();

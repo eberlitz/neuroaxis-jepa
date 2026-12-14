@@ -13,6 +13,7 @@ pub mod discourse;
 pub mod embodied;
 pub mod encoder_alignment;
 pub mod engine;
+pub mod episodic_bench;
 pub mod eval;
 pub mod eval_frontier;
 pub mod frame_learner;
@@ -92,6 +93,10 @@ pub use encoder_alignment::{
     semantic_drift_compensation,
 };
 pub use engine::{CognitiveEngine, LatentReasoningTrace};
+pub use episodic_bench::{
+    EpisodicBenchConfig, EpisodicBenchReport, print_episodic_bench_comparison,
+    print_episodic_bench_report, run_episodic_mem_bench,
+};
 pub use eval_frontier::{
     DeliberationDepthAblation, FrontierBenchmarksStats, LongMemEvalStats, LongMemEvalTrackStats,
     McqBenchStats, evaluate_mcq_deliberation_depth_ablation, run_frontier_benchmarks,

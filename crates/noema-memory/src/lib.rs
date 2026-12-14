@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{BufReader, BufWriter};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 pub mod journal;
@@ -60,6 +60,55 @@ pub struct EpisodicTrace {
     pub document_seq: u64,
     #[serde(default)]
     pub roles: EpisodeRoles,
+}
+
+/// Durable autobiographical chapter compressed from a contiguous cluster of evicted
+/// [`EpisodicTrace`]s (`M61`), keeping a compact RAM summary while raw episodes live on disk
+/// in `cold_episodes.cborlog` indexed by `(cold_archive_offset, cold_archive_len)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpisodicChapter {
+    pub chapter_id: u64,
+    pub start_epoch: u64,
+    pub end_epoch: u64,
+    pub start_unix_secs: u64,
+    pub end_unix_secs: u64,
+    pub centroid_vec: Vec<f32>,
+    pub key_concepts: Vec<(ConceptId, f32)>,
+    #[serde(default)]
+    pub all_concept_ids: Vec<ConceptId>,
+    #[serde(default)]
+    pub roles_summary: Vec<EpisodeRoles>,
+    #[serde(default)]
+    pub modalities: Vec<ModalityId>,
+    pub episode_count: usize,
+    pub mean_surprise: f32,
+    pub mean_valence: f32,
+    #[serde(default)]
+    pub cold_archive_offset: Option<u64>,
+    #[serde(default)]
+    pub cold_archive_len: u32,
+}
+
+/// Configuration for sleep-time autobiographical chapter compression and cold episodic archiving (`M61`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpisodicCompressionConfig {
+    pub enabled: bool,
+    pub chapter_cluster_size: usize,
+    pub min_cohesion_cos: f32,
+    pub max_chapters_in_ram: usize,
+    pub max_key_concepts: usize,
+}
+
+impl Default for EpisodicCompressionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            chapter_cluster_size: 16,
+            min_cohesion_cos: 0.18,
+            max_chapters_in_ram: 4096,
+            max_key_concepts: 24,
+        }
+    }
 }
 
 fn default_consolidated_floor() -> f32 {
@@ -760,6 +809,14 @@ struct AssociativeMemorySnapshot {
     quarantine: Vec<(ConceptId, QuarantineEntry)>,
     #[serde(default)]
     last_observed_unix_secs: u64,
+    #[serde(default)]
+    episodic_chapters: Vec<EpisodicChapter>,
+    #[serde(default)]
+    evicted_staging: Vec<EpisodicTrace>,
+    #[serde(default)]
+    next_chapter_id: u64,
+    #[serde(default)]
+    total_evicted_episodes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -781,6 +838,8 @@ struct MemoryChangeTracker {
     emergent_dirty: bool,
     exceptions_dirty: bool,
     dirty_quarantine: HashSet<ConceptId>,
+    chapters_cursor: usize,
+    chapters_override_needed: bool,
     needs_compaction: bool,
 }
 
@@ -804,6 +863,8 @@ impl Default for MemoryChangeTracker {
             emergent_dirty: false,
             exceptions_dirty: false,
             dirty_quarantine: HashSet::new(),
+            chapters_cursor: 0,
+            chapters_override_needed: false,
             needs_compaction: false,
         }
     }
@@ -1063,6 +1124,15 @@ pub struct AssociativeMemory {
     /// Runtime-only spaced counter-evidence accumulator for gradual category reconsolidation (`R-050`).
     /// Maps `concept_id -> { observed_category -> (weighted_evidence, spaced_count, last_epoch) }`.
     category_counter_evidence: HashMap<ConceptId, HashMap<SemanticCategory, (f32, u32, u64)>>,
+    /// Durable autobiographical chapters compressed from evicted episodes (`M61`).
+    episodic_chapters: Vec<EpisodicChapter>,
+    /// Bounded wake-time staging buffer of recently evicted episodes awaiting chapter compression.
+    evicted_staging: Vec<EpisodicTrace>,
+    next_chapter_id: u64,
+    total_evicted_episodes: u64,
+    episodic_compression_cfg: EpisodicCompressionConfig,
+    /// Transient runtime path to `cold_episodes.cborlog` (rebound automatically on session load/save).
+    cold_archive_path: Option<PathBuf>,
 }
 
 impl AssociativeMemory {
@@ -1107,6 +1177,12 @@ impl AssociativeMemory {
             dirty_vram_modality_removals: HashSet::new(),
             document_seq: 0,
             category_counter_evidence: HashMap::new(),
+            episodic_chapters: Vec::new(),
+            evicted_staging: Vec::new(),
+            next_chapter_id: 1,
+            total_evicted_episodes: 0,
+            episodic_compression_cfg: EpisodicCompressionConfig::default(),
+            cold_archive_path: None,
         }
     }
 
@@ -1405,8 +1481,240 @@ impl AssociativeMemory {
     pub fn set_max_episodes(&mut self, max_episodes: usize) {
         self.max_episodes = max_episodes.max(1);
         while self.episodes.len() > self.max_episodes {
-            self.episodes.pop_front();
+            self.evict_oldest_episode();
         }
+    }
+
+    /// Number of durable autobiographical [`EpisodicChapter`] nodes currently indexed in memory (`M61`).
+    pub fn episodic_chapter_count(&self) -> usize {
+        self.episodic_chapters.len()
+    }
+
+    /// Read-only access to durable autobiographical [`EpisodicChapter`] nodes (`M61`).
+    pub fn episodic_chapters(&self) -> &[EpisodicChapter] {
+        &self.episodic_chapters
+    }
+
+    /// Cumulative count of episodes evicted from the fast Modern Hopfield ring buffer (`M61`).
+    pub fn total_evicted_episodes(&self) -> u64 {
+        self.total_evicted_episodes
+    }
+
+    /// Attaches (or detaches) the disk-backed `cold_episodes.cborlog` archive path (`M61`).
+    pub fn set_cold_archive_path(&mut self, path: Option<PathBuf>) {
+        self.cold_archive_path = path;
+    }
+
+    /// Current cold episodic archive path, if attached.
+    pub fn cold_archive_path(&self) -> Option<&Path> {
+        self.cold_archive_path.as_deref()
+    }
+
+    /// Enables or disables sleep-time autobiographical chapter compression on eviction (`M61`).
+    pub fn set_episodic_compression_enabled(&mut self, enabled: bool) {
+        self.episodic_compression_cfg.enabled = enabled;
+    }
+
+    /// Overrides the episodic chapter compression configuration (`M61`).
+    pub fn set_episodic_compression_config(&mut self, cfg: EpisodicCompressionConfig) {
+        self.episodic_compression_cfg = cfg;
+    }
+
+    /// Estimates resident CPU RAM (bytes) occupied by the in-memory `episodic_chapters` index.
+    pub fn estimated_episodic_chapter_ram_bytes(&self) -> usize {
+        self.episodic_chapters
+            .iter()
+            .map(|ch| {
+                std::mem::size_of::<EpisodicChapter>()
+                    + ch.centroid_vec.len() * std::mem::size_of::<f32>()
+                    + ch.key_concepts.len() * std::mem::size_of::<(ConceptId, f32)>()
+                    + ch.all_concept_ids.len() * std::mem::size_of::<ConceptId>()
+                    + ch.roles_summary.len() * std::mem::size_of::<EpisodeRoles>()
+                    + ch.modalities.len() * std::mem::size_of::<ModalityId>()
+            })
+            .sum()
+    }
+
+    fn evict_oldest_episode(&mut self) {
+        let Some(oldest) = self.episodes.pop_front() else {
+            return;
+        };
+        self.total_evicted_episodes = self.total_evicted_episodes.saturating_add(1);
+        if !self.episodic_compression_cfg.enabled {
+            return;
+        }
+        self.evicted_staging.push(oldest);
+        let auto_flush_threshold = self
+            .episodic_compression_cfg
+            .chapter_cluster_size
+            .max(1)
+            .saturating_mul(2);
+        if self.evicted_staging.len() >= auto_flush_threshold {
+            let _ = self.flush_one_staging_cluster();
+        }
+    }
+
+    fn build_chapter_from_cluster(&mut self, cluster: Vec<EpisodicTrace>) -> Option<EpisodicChapter> {
+        if cluster.is_empty() {
+            return None;
+        }
+        let start_epoch = cluster.iter().map(|e| e.origin_epoch).min().unwrap_or(0);
+        let end_epoch = cluster.iter().map(|e| e.origin_epoch).max().unwrap_or(0);
+        let start_unix_secs = cluster
+            .iter()
+            .filter(|e| e.timestamp_unix_secs > 0)
+            .map(|e| e.timestamp_unix_secs)
+            .min()
+            .unwrap_or(0);
+        let end_unix_secs = cluster
+            .iter()
+            .map(|e| e.timestamp_unix_secs)
+            .max()
+            .unwrap_or(0);
+
+        let mut centroid = vec![0.0f32; self.dim];
+        let mut concept_weights: HashMap<ConceptId, f32> = HashMap::new();
+        let mut all_concept_set: HashSet<ConceptId> = HashSet::new();
+        let mut roles_summary: Vec<EpisodeRoles> = Vec::new();
+        let mut mods_set: HashSet<ModalityId> = HashSet::new();
+        let mut surprise_sum = 0.0f32;
+        let mut valence_sum = 0.0f32;
+
+        for ep in &cluster {
+            if ep.context_vec.len() == self.dim {
+                for (dst, &src) in centroid.iter_mut().zip(ep.context_vec.iter()) {
+                    *dst += src;
+                }
+            }
+            for &(raw_c, w) in &ep.active_concepts {
+                if w > 0.0 && w.is_finite() {
+                    let canon = self.canonical_id(raw_c);
+                    all_concept_set.insert(canon);
+                    let entry = concept_weights.entry(canon).or_insert(0.0);
+                    *entry = entry.max(w);
+                }
+            }
+            if !ep.roles.is_empty() && roles_summary.len() < 16 {
+                roles_summary.push(ep.roles.clone());
+            }
+            for m in &ep.modalities {
+                mods_set.insert(m.clone());
+            }
+            surprise_sum += ep.prediction_surprise;
+            valence_sum += ep.affect_valence;
+        }
+
+        let centroid_vec = l2_normalize(&centroid);
+        let mut key_concepts: Vec<(ConceptId, f32)> = concept_weights.into_iter().collect();
+        key_concepts.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        key_concepts.truncate(self.episodic_compression_cfg.max_key_concepts.max(1));
+
+        let mut all_concept_ids: Vec<ConceptId> = all_concept_set.into_iter().collect();
+        all_concept_ids.sort_unstable();
+
+        let mut modalities: Vec<ModalityId> = mods_set.into_iter().collect();
+        modalities.sort();
+
+        let episode_count = cluster.len();
+        let denom = episode_count as f32;
+        let mean_surprise = if denom > 0.0 { surprise_sum / denom } else { 0.0 };
+        let mean_valence = if denom > 0.0 { valence_sum / denom } else { 0.0 };
+
+        let (cold_archive_offset, cold_archive_len) = match self.cold_archive_path.as_deref() {
+            Some(path) => match ColdEpisodeArchive::append_chapter_episodes(path, &cluster) {
+                Ok((off, len)) => (Some(off), len),
+                Err(_) => (None, 0),
+            },
+            None => (None, 0),
+        };
+
+        let chapter_id = self.next_chapter_id.max(1);
+        self.next_chapter_id = chapter_id.saturating_add(1);
+
+        Some(EpisodicChapter {
+            chapter_id,
+            start_epoch,
+            end_epoch,
+            start_unix_secs,
+            end_unix_secs,
+            centroid_vec,
+            key_concepts,
+            all_concept_ids,
+            roles_summary,
+            modalities,
+            episode_count,
+            mean_surprise,
+            mean_valence,
+            cold_archive_offset,
+            cold_archive_len,
+        })
+    }
+
+    fn flush_one_staging_cluster(&mut self) -> bool {
+        if self.evicted_staging.is_empty() {
+            return false;
+        }
+        let max_size = self.episodic_compression_cfg.chapter_cluster_size.max(1);
+        let min_cos = self.episodic_compression_cfg.min_cohesion_cos;
+        let mut take_n = 1usize;
+        let mut running = if self.evicted_staging[0].context_vec.len() == self.dim {
+            self.evicted_staging[0].context_vec.clone()
+        } else {
+            vec![0.0f32; self.dim]
+        };
+        while take_n < self.evicted_staging.len() && take_n < max_size {
+            if take_n >= 4 && self.evicted_staging[take_n].context_vec.len() == self.dim {
+                let norm_run = l2_normalize(&running);
+                let sim = cosine_similarity(&norm_run, &self.evicted_staging[take_n].context_vec);
+                if sim < min_cos {
+                    break;
+                }
+            }
+            if self.evicted_staging[take_n].context_vec.len() == self.dim {
+                for (dst, &src) in running
+                    .iter_mut()
+                    .zip(self.evicted_staging[take_n].context_vec.iter())
+                {
+                    *dst += src;
+                }
+            }
+            take_n += 1;
+        }
+        let cluster: Vec<EpisodicTrace> = self.evicted_staging.drain(0..take_n).collect();
+        if let Some(chapter) = self.build_chapter_from_cluster(cluster) {
+            self.episodic_chapters.push(chapter);
+            let max_ch = self.episodic_compression_cfg.max_chapters_in_ram.max(1);
+            if self.episodic_chapters.len() > max_ch {
+                let excess = self.episodic_chapters.len() - max_ch;
+                self.episodic_chapters.drain(0..excess);
+                self.change_tracker.chapters_override_needed = true;
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Flushes all staged evicted episodes into durable [`EpisodicChapter`] nodes (and appends
+    /// raw clusters to `cold_episodes.cborlog` when a cold archive path is attached).
+    pub fn flush_evicted_staging_to_chapters(&mut self) -> usize {
+        if !self.episodic_compression_cfg.enabled || self.evicted_staging.is_empty() {
+            return 0;
+        }
+        let mut created = 0usize;
+        while !self.evicted_staging.is_empty() {
+            if self.flush_one_staging_cluster() {
+                created += 1;
+            } else {
+                break;
+            }
+        }
+        created
+    }
+
+    /// Sleep-time autobiographical chapter compression (`M61`): compresses all staged evicted
+    /// episodes into timestamped [`EpisodicChapter`] nodes without mutating Hebbian synapses.
+    pub fn compress_evicted_episodes_in_sleep(&mut self) -> usize {
+        self.flush_evicted_staging_to_chapters()
     }
 
     /// Returns the dense slice of L2-normalized embeddings for rows `[start_row..end_row]`.
@@ -2655,7 +2963,7 @@ impl AssociativeMemory {
         }
         let normalized = l2_normalize(&context_vec);
         while self.episodes.len() >= self.max_episodes {
-            self.episodes.pop_front();
+            self.evict_oldest_episode();
         }
         let clean_surprise = if prediction_surprise.is_finite() {
             prediction_surprise.max(0.0)
@@ -2892,6 +3200,536 @@ impl AssociativeMemory {
             .take(limit)
             .filter_map(|i| self.episodes.get(i))
             .collect()
+    }
+
+    fn chapter_matches_any_concept(&self, ch: &EpisodicChapter, canons: &[ConceptId]) -> bool {
+        if canons.is_empty() {
+            return false;
+        }
+        if self.merged_into.is_empty() {
+            canons
+                .iter()
+                .any(|c| ch.all_concept_ids.binary_search(c).is_ok())
+        } else {
+            ch.all_concept_ids.iter().any(|&raw| {
+                let canon = self.canonical_id(raw);
+                canons.contains(&canon)
+            })
+        }
+    }
+
+    fn hydrate_chapter_episodes(&self, ch: &EpisodicChapter) -> Vec<EpisodicTrace> {
+        if let (Some(path), Some(offset)) = (self.cold_archive_path.as_deref(), ch.cold_archive_offset) {
+            if ch.cold_archive_len > 0 {
+                if let Ok(eps) =
+                    ColdEpisodeArchive::read_chapter_episodes(path, offset, ch.cold_archive_len)
+                {
+                    if !eps.is_empty() {
+                        return eps;
+                    }
+                }
+            }
+        }
+        vec![EpisodicTrace {
+            context_vec: ch.centroid_vec.clone(),
+            active_concepts: ch.key_concepts.clone(),
+            prediction_surprise: ch.mean_surprise,
+            origin_epoch: ch.end_epoch,
+            replay_count: 1,
+            consolidated: true,
+            modalities: ch.modalities.clone(),
+            timestamp_unix_secs: ch.end_unix_secs,
+            affect_valence: ch.mean_valence,
+            affect_pain: 0.0,
+            document_seq: 0,
+            roles: ch.roles_summary.last().cloned().unwrap_or_default(),
+        }]
+    }
+
+    /// Two-tier hierarchical episodic lookup (`M61`): searches the fast Modern Hopfield ring first
+    /// (zero disk I/O), then staging, then compressed [`EpisodicChapter`]s newest-first with
+    /// on-demand hydration from `cold_episodes.cborlog`.
+    pub fn latest_episode_hierarchical(&self, targets: &[ConceptId]) -> Option<EpisodicTrace> {
+        if targets.is_empty() {
+            return None;
+        }
+        let canons: Vec<ConceptId> = targets.iter().map(|&c| self.canonical_id(c)).collect();
+        if let Some(ep) = self
+            .episodes
+            .iter()
+            .rev()
+            .find(|ep| self.episode_matches_any_concept(ep, &canons))
+        {
+            return Some(ep.clone());
+        }
+        if !self.episodic_compression_cfg.enabled {
+            return None;
+        }
+        if let Some(ep) = self
+            .evicted_staging
+            .iter()
+            .rev()
+            .find(|ep| self.episode_matches_any_concept(ep, &canons))
+        {
+            return Some(ep.clone());
+        }
+        for ch in self.episodic_chapters.iter().rev() {
+            if self.chapter_matches_any_concept(ch, &canons) {
+                let hydrated = self.hydrate_chapter_episodes(ch);
+                if let Some(ep) = hydrated
+                    .into_iter()
+                    .rev()
+                    .find(|ep| self.episode_matches_any_concept(ep, &canons))
+                {
+                    return Some(ep);
+                }
+            }
+        }
+        None
+    }
+
+    /// Two-tier hierarchical predecessor lookup (`M61`): returns up to `limit` immediately preceding
+    /// episodes (newest-first) before the latest occurrence of any concept in `targets`, crossing
+    /// seamlessly from the fast ring into staging and archived [`EpisodicChapter`]s.
+    pub fn episodes_before_hierarchical(
+        &self,
+        targets: &[ConceptId],
+        limit: usize,
+    ) -> Vec<EpisodicTrace> {
+        if limit == 0 || targets.is_empty() {
+            return Vec::new();
+        }
+        let canons: Vec<ConceptId> = targets.iter().map(|&c| self.canonical_id(c)).collect();
+        // Tier 1: fast ring
+        if let Some(idx) = self
+            .episodes
+            .iter()
+            .rposition(|ep| self.episode_matches_any_concept(ep, &canons))
+        {
+            let mut out: Vec<EpisodicTrace> = self
+                .episodes
+                .range(0..idx)
+                .rev()
+                .take(limit)
+                .cloned()
+                .collect();
+            if out.len() < limit && self.episodic_compression_cfg.enabled {
+                for ep in self.evicted_staging.iter().rev() {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    out.push(ep.clone());
+                }
+                for ch in self.episodic_chapters.iter().rev() {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    for ep in self.hydrate_chapter_episodes(ch).into_iter().rev() {
+                        if out.len() >= limit {
+                            break;
+                        }
+                        out.push(ep);
+                    }
+                }
+            }
+            return out;
+        }
+        if !self.episodic_compression_cfg.enabled {
+            return Vec::new();
+        }
+        // Staging buffer
+        if let Some(idx) = self
+            .evicted_staging
+            .iter()
+            .rposition(|ep| self.episode_matches_any_concept(ep, &canons))
+        {
+            let mut out: Vec<EpisodicTrace> = self.evicted_staging[0..idx]
+                .iter()
+                .rev()
+                .take(limit)
+                .cloned()
+                .collect();
+            for ch in self.episodic_chapters.iter().rev() {
+                if out.len() >= limit {
+                    break;
+                }
+                for ep in self.hydrate_chapter_episodes(ch).into_iter().rev() {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    out.push(ep);
+                }
+            }
+            return out;
+        }
+        // Tier 2: archived chapters newest-first
+        for ch_idx in (0..self.episodic_chapters.len()).rev() {
+            if !self.chapter_matches_any_concept(&self.episodic_chapters[ch_idx], &canons) {
+                continue;
+            }
+            let hydrated = self.hydrate_chapter_episodes(&self.episodic_chapters[ch_idx]);
+            if let Some(pos) = hydrated
+                .iter()
+                .rposition(|ep| self.episode_matches_any_concept(ep, &canons))
+            {
+                let mut out: Vec<EpisodicTrace> = hydrated[0..pos]
+                    .iter()
+                    .rev()
+                    .take(limit)
+                    .cloned()
+                    .collect();
+                let mut prev_ch = ch_idx;
+                while out.len() < limit && prev_ch > 0 {
+                    prev_ch -= 1;
+                    for ep in self
+                        .hydrate_chapter_episodes(&self.episodic_chapters[prev_ch])
+                        .into_iter()
+                        .rev()
+                    {
+                        if out.len() >= limit {
+                            break;
+                        }
+                        out.push(ep);
+                    }
+                }
+                return out;
+            }
+        }
+        Vec::new()
+    }
+
+    /// Two-tier hierarchical successor lookup (`M61`): returns up to `limit` immediately following
+    /// episodes (chronological order) after the latest occurrence of any concept in `targets`,
+    /// crossing seamlessly from archived [`EpisodicChapter`]s into subsequent chapters, staging,
+    /// and the fast ring.
+    pub fn episodes_after_hierarchical(
+        &self,
+        targets: &[ConceptId],
+        limit: usize,
+    ) -> Vec<EpisodicTrace> {
+        if limit == 0 || targets.is_empty() {
+            return Vec::new();
+        }
+        let canons: Vec<ConceptId> = targets.iter().map(|&c| self.canonical_id(c)).collect();
+        // Tier 1: fast ring
+        let fast = self.episodes_after_any_concept(&canons, limit);
+        if !fast.is_empty() {
+            return fast.into_iter().cloned().collect();
+        }
+        if !self.episodic_compression_cfg.enabled {
+            return Vec::new();
+        }
+        // Staging buffer
+        if let Some(idx) = self
+            .evicted_staging
+            .iter()
+            .rposition(|ep| self.episode_matches_any_concept(ep, &canons))
+        {
+            let mut out: Vec<EpisodicTrace> = self.evicted_staging[(idx + 1)..]
+                .iter()
+                .take(limit)
+                .cloned()
+                .collect();
+            for ep in &self.episodes {
+                if out.len() >= limit {
+                    break;
+                }
+                out.push(ep.clone());
+            }
+            return out;
+        }
+        // Tier 2: archived chapters newest-first
+        for ch_idx in (0..self.episodic_chapters.len()).rev() {
+            if !self.chapter_matches_any_concept(&self.episodic_chapters[ch_idx], &canons) {
+                continue;
+            }
+            let hydrated = self.hydrate_chapter_episodes(&self.episodic_chapters[ch_idx]);
+            if let Some(pos) = hydrated
+                .iter()
+                .rposition(|ep| self.episode_matches_any_concept(ep, &canons))
+            {
+                let mut out: Vec<EpisodicTrace> = hydrated[(pos + 1)..]
+                    .iter()
+                    .take(limit)
+                    .cloned()
+                    .collect();
+                let mut next_ch = ch_idx + 1;
+                while out.len() < limit && next_ch < self.episodic_chapters.len() {
+                    for ep in self.hydrate_chapter_episodes(&self.episodic_chapters[next_ch]) {
+                        if out.len() >= limit {
+                            break;
+                        }
+                        out.push(ep);
+                    }
+                    next_ch += 1;
+                }
+                for ep in &self.evicted_staging {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    out.push(ep.clone());
+                }
+                for ep in &self.episodes {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    out.push(ep.clone());
+                }
+                return out;
+            }
+        }
+        Vec::new()
+    }
+
+    fn score_episode_for_query_idf(
+        &self,
+        ep: &EpisodicTrace,
+        q_norm: &[f32],
+        q_canons: &[(ConceptId, f32)],
+        q_idf_denom: f32,
+    ) -> f32 {
+        let vec_sim = if q_norm.len() == self.dim && ep.context_vec.len() == self.dim {
+            cosine_similarity(q_norm, &ep.context_vec).max(0.0)
+        } else {
+            0.0
+        };
+        if q_canons.is_empty() || q_idf_denom <= 0.0 {
+            return vec_sim;
+        }
+        let mut hit_idf = 0.0f32;
+        for &(qc, idf) in q_canons {
+            if ep
+                .active_concepts
+                .iter()
+                .any(|&(c, w)| w > 0.0 && self.canonical_id(c) == qc)
+            {
+                hit_idf += idf;
+            }
+        }
+        let overlap = (hit_idf / q_idf_denom).clamp(0.0, 1.0);
+        0.38 * vec_sim + 0.62 * overlap
+    }
+
+    /// Two-tier hierarchical episodic search (`M61`) combining fast-ring episodes with on-demand
+    /// disk-hydrated candidates from top-matching [`EpisodicChapter`]s using IDF-weighted concept
+    /// overlap + semantic vector cosine.
+    pub fn search_episodes_hierarchical(
+        &self,
+        query: &[f32],
+        query_concepts: &[ConceptId],
+        top_k: usize,
+        top_chapters: usize,
+    ) -> Vec<(EpisodicTrace, f32)> {
+        if top_k == 0 {
+            return Vec::new();
+        }
+        let q_norm = if query.len() == self.dim {
+            l2_normalize(query)
+        } else {
+            Vec::new()
+        };
+        let mut raw_canons: Vec<ConceptId> = query_concepts
+            .iter()
+            .map(|&c| self.canonical_id(c))
+            .collect();
+        raw_canons.sort_unstable();
+        raw_canons.dedup();
+
+        // Compute exact unsupervised IDF weights over archived chapters + fast ring so rare entity
+        // concepts dominate over frequent generic words in large multi-thousand-episode timelines.
+        let n_docs = (self.episodic_chapters.len() + (self.episodes.len() / 16).max(1)) as f32;
+        let mut q_canons: Vec<(ConceptId, f32)> = Vec::with_capacity(raw_canons.len());
+        let mut q_idf_denom = 0.0f32;
+        for qc in raw_canons {
+            let mut df = 0usize;
+            if self.episodic_compression_cfg.enabled {
+                for ch in &self.episodic_chapters {
+                    let present = if self.merged_into.is_empty() {
+                        ch.all_concept_ids.binary_search(&qc).is_ok()
+                    } else {
+                        ch.all_concept_ids
+                            .iter()
+                            .any(|&raw| self.canonical_id(raw) == qc)
+                    };
+                    if present {
+                        df += 1;
+                    }
+                }
+            }
+            let idf = ((n_docs + 1.0) / (df as f32 + 1.0)).ln().max(0.25);
+            q_idf_denom += idf;
+            q_canons.push((qc, idf));
+        }
+
+        let mut scored: Vec<(EpisodicTrace, f32)> = Vec::new();
+        for ep in &self.episodes {
+            let s = self.score_episode_for_query_idf(ep, &q_norm, &q_canons, q_idf_denom);
+            if s > 0.0 {
+                scored.push((ep.clone(), s));
+            }
+        }
+        if self.episodic_compression_cfg.enabled {
+            for ep in &self.evicted_staging {
+                let s = self.score_episode_for_query_idf(ep, &q_norm, &q_canons, q_idf_denom);
+                if s > 0.0 {
+                    scored.push((ep.clone(), s));
+                }
+            }
+            if top_chapters > 0 && !self.episodic_chapters.is_empty() {
+                let mut ch_scores: Vec<(usize, f32)> = self
+                    .episodic_chapters
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, ch)| {
+                        let c_sim = if q_norm.len() == self.dim && ch.centroid_vec.len() == self.dim
+                        {
+                            cosine_similarity(&q_norm, &ch.centroid_vec).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        let c_ov = if q_canons.is_empty() || q_idf_denom <= 0.0 {
+                            0.0
+                        } else {
+                            let mut hit_idf = 0.0f32;
+                            for &(qc, idf) in &q_canons {
+                                let present = if self.merged_into.is_empty() {
+                                    ch.all_concept_ids.binary_search(&qc).is_ok()
+                                } else {
+                                    ch.all_concept_ids
+                                        .iter()
+                                        .any(|&raw| self.canonical_id(raw) == qc)
+                                };
+                                if present {
+                                    hit_idf += idf;
+                                }
+                            }
+                            (hit_idf / q_idf_denom).clamp(0.0, 1.0)
+                        };
+                        let sc = if q_canons.is_empty() {
+                            c_sim
+                        } else {
+                            0.25 * c_sim + 0.75 * c_ov
+                        };
+                        (idx, sc)
+                    })
+                    .filter(|&(_, s)| s > 0.0)
+                    .collect();
+                ch_scores.sort_by(|a, b| {
+                    b.1.total_cmp(&a.1).then_with(|| {
+                        self.episodic_chapters[b.0]
+                            .end_epoch
+                            .cmp(&self.episodic_chapters[a.0].end_epoch)
+                    })
+                });
+                ch_scores.truncate(top_chapters);
+                for (ch_idx, _) in ch_scores {
+                    let hydrated = self.hydrate_chapter_episodes(&self.episodic_chapters[ch_idx]);
+                    for ep in hydrated {
+                        let s =
+                            self.score_episode_for_query_idf(&ep, &q_norm, &q_canons, q_idf_denom);
+                        if s > 0.0 {
+                            scored.push((ep, s));
+                        }
+                    }
+                }
+            }
+        }
+
+        scored.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| b.0.timestamp_unix_secs.cmp(&a.0.timestamp_unix_secs))
+                .then_with(|| b.0.origin_epoch.cmp(&a.0.origin_epoch))
+        });
+        let mut deduped: Vec<(EpisodicTrace, f32)> = Vec::with_capacity(top_k.min(scored.len()));
+        let mut seen_keys: HashSet<(u64, u64)> = HashSet::new();
+        for (ep, sc) in scored {
+            if seen_keys.insert((ep.origin_epoch, ep.timestamp_unix_secs)) {
+                deduped.push((ep, sc));
+                if deduped.len() >= top_k {
+                    break;
+                }
+            }
+        }
+        deduped
+    }
+
+    /// Two-tier Modern Hopfield retrieval (`M61`) blending the fast episodic ring with hydrated
+    /// episodes from top-matching [`EpisodicChapter`]s so long-range associations survive eviction.
+    pub fn hopfield_retrieve_hierarchical(
+        &self,
+        query: &[f32],
+        beta: f32,
+        top_chapters: usize,
+    ) -> Vec<f32> {
+        if query.len() != self.dim {
+            return vec![0.0; self.dim];
+        }
+        if !self.episodic_compression_cfg.enabled
+            || (self.episodic_chapters.is_empty() && self.evicted_staging.is_empty())
+        {
+            return self.hopfield_retrieve(query, beta);
+        }
+        let q = l2_normalize(query);
+        let mut vecs: Vec<Vec<f32>> = self
+            .episodes
+            .iter()
+            .filter(|e| e.context_vec.len() == self.dim)
+            .map(|e| e.context_vec.clone())
+            .collect();
+        for ep in &self.evicted_staging {
+            if ep.context_vec.len() == self.dim {
+                vecs.push(ep.context_vec.clone());
+            }
+        }
+        if top_chapters > 0 && !self.episodic_chapters.is_empty() {
+            let mut ch_rank: Vec<(usize, f32)> = self
+                .episodic_chapters
+                .iter()
+                .enumerate()
+                .filter(|(_, ch)| ch.centroid_vec.len() == self.dim)
+                .map(|(i, ch)| (i, cosine_similarity(&q, &ch.centroid_vec)))
+                .collect();
+            ch_rank.sort_by(|a, b| b.1.total_cmp(&a.1));
+            ch_rank.truncate(top_chapters);
+            for (idx, _) in ch_rank {
+                for ep in self.hydrate_chapter_episodes(&self.episodic_chapters[idx]) {
+                    if ep.context_vec.len() == self.dim {
+                        vecs.push(ep.context_vec);
+                    }
+                }
+            }
+        }
+        if vecs.is_empty() {
+            return vec![0.0; self.dim];
+        }
+        let mut logits = Vec::with_capacity(vecs.len());
+        let mut max_logit = f32::NEG_INFINITY;
+        for v in &vecs {
+            let dot: f32 = q.iter().zip(v.iter()).map(|(&a, &b)| a * b).sum();
+            let l = beta * dot;
+            if l > max_logit {
+                max_logit = l;
+            }
+            logits.push(l);
+        }
+        let mut weights = Vec::with_capacity(logits.len());
+        let mut sum_w = 0.0f32;
+        for l in logits {
+            let w = (l - max_logit).exp();
+            sum_w += w;
+            weights.push(w);
+        }
+        if sum_w <= 1e-8 || !sum_w.is_finite() {
+            return vec![0.0; self.dim];
+        }
+        let mut out = vec![0.0f32; self.dim];
+        for (v, w) in vecs.iter().zip(weights.iter()) {
+            let p = *w / sum_w;
+            for (dst, &src) in out.iter_mut().zip(v.iter()) {
+                *dst += p * src;
+            }
+        }
+        l2_normalize(&out)
     }
 
     /// Collects ordered multi-scale episode index pairs `(i, j, dt_secs)` with `i < j` and `dt_secs > 0`.
@@ -3475,6 +4313,7 @@ impl AssociativeMemory {
         }
         self.reconcile_converged_senses_in_sleep(effective_epoch);
         self.align_cross_lingual_abstract_concepts_in_sleep(effective_epoch);
+        let _ = self.compress_evicted_episodes_in_sleep();
         let materialized_categories = self.discover_emergent_categories(cfg, sleep_cycle);
         let unified_concepts = self.unify_concepts_in_sleep(cfg);
         let quarantine = self.sweep_quarantine_in_sleep(&cfg.quarantine, effective_epoch);
@@ -5964,6 +6803,10 @@ impl AssociativeMemory {
             canonical_labels,
             quarantine,
             last_observed_unix_secs: self.last_observed_unix_secs,
+            episodic_chapters: self.episodic_chapters.clone(),
+            evicted_staging: self.evicted_staging.clone(),
+            next_chapter_id: self.next_chapter_id,
+            total_evicted_episodes: self.total_evicted_episodes,
         };
 
         let tmp_path = path.with_extension("cbor.part");
@@ -6126,6 +6969,18 @@ impl AssociativeMemory {
             .unwrap_or(0);
         let last_observed_unix_secs = snap.last_observed_unix_secs.max(max_ep_ts);
 
+        let max_ch_id = snap
+            .episodic_chapters
+            .iter()
+            .map(|c| c.chapter_id)
+            .max()
+            .unwrap_or(0);
+        let next_chapter_id = snap
+            .next_chapter_id
+            .max(max_ch_id.saturating_add(1))
+            .max(1);
+        let chapters_len = snap.episodic_chapters.len();
+
         let mut mem = Self {
             dim: snap.dim,
             next_id: snap.next_id.max(1),
@@ -6164,10 +7019,17 @@ impl AssociativeMemory {
             dirty_vram_modality_removals: HashSet::new(),
             document_seq: 0,
             category_counter_evidence: HashMap::new(),
+            episodic_chapters: snap.episodic_chapters,
+            evicted_staging: snap.evicted_staging,
+            next_chapter_id,
+            total_evicted_episodes: snap.total_evicted_episodes,
+            episodic_compression_cfg: EpisodicCompressionConfig::default(),
+            cold_archive_path: None,
         };
         mem.rebuild_relations_index();
         mem.rebuild_any_label_index();
         mem.change_tracker.relations_cursor = relations_len;
+        mem.change_tracker.chapters_cursor = chapters_len;
         Ok(mem)
     }
 
@@ -6525,6 +7387,7 @@ impl AssociativeMemory {
     pub fn reset_change_tracker(&mut self) {
         self.change_tracker = MemoryChangeTracker {
             relations_cursor: self.relations.len(),
+            chapters_cursor: self.episodic_chapters.len(),
             ..Default::default()
         };
     }
@@ -6634,6 +7497,16 @@ impl AssociativeMemory {
             None
         };
 
+        let (chapters_override, appended_chapters) = if self.change_tracker.chapters_override_needed {
+            (Some(self.episodic_chapters.clone()), Vec::new())
+        } else {
+            let start = self
+                .change_tracker
+                .chapters_cursor
+                .min(self.episodic_chapters.len());
+            (None, self.episodic_chapters[start..].to_vec())
+        };
+
         MemoryDeltaFrame {
             seq,
             epoch,
@@ -6657,6 +7530,9 @@ impl AssociativeMemory {
             upserted_quarantine,
             appended_saved_frames: self.change_tracker.saved_frames_written.clone(),
             exceptions_override,
+            appended_chapters,
+            chapters_override,
+            total_evicted_episodes: self.total_evicted_episodes,
         }
     }
 
@@ -6847,6 +7723,19 @@ impl AssociativeMemory {
                 .map(|(l, i, b)| ((l.clone(), i.clone()), b.clone()))
                 .collect();
         }
+
+        if let Some(ref all_ch) = frame.chapters_override {
+            self.episodic_chapters = all_ch.clone();
+        } else if !frame.appended_chapters.is_empty() {
+            self.episodic_chapters
+                .extend(frame.appended_chapters.iter().cloned());
+        }
+        if let Some(max_cid) = self.episodic_chapters.iter().map(|c| c.chapter_id).max() {
+            self.next_chapter_id = self.next_chapter_id.max(max_cid.saturating_add(1));
+        }
+        self.total_evicted_episodes = self
+            .total_evicted_episodes
+            .max(frame.total_evicted_episodes);
 
         if frame.relations_override.is_some()
             || !frame.appended_relations.is_empty()
@@ -12102,5 +12991,146 @@ mod tests {
         assert_eq!(reloaded.concept_count(), mem.concept_count());
         let rel_emb = reloaded.concept_embedding(cids[7]).expect("reloaded emb");
         assert!(cosine_similarity(&probe, rel_emb) > 0.999);
+    }
+
+    #[test]
+    fn episodic_eviction_compresses_into_chapters_and_recalls_past_ring_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "noema_m61_episodic_chapters_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut mem = seed_english_lexicon(64);
+        mem.set_max_episodes(128);
+        mem.set_cold_archive_path(Some(ColdEpisodeArchive::archive_path(&dir)));
+
+        let en = LanguageTag::en();
+        let prev_cid = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("prev landmark".to_string()),
+                deterministic_unit_vec(stable_hash(b"m61:prev"), 64),
+                None,
+                1,
+            )
+            .expect("prev");
+        let target_cid = mem
+            .insert_concept(
+                SemanticCategory::Location,
+                PartOfSpeech::Noun,
+                Some("early landmark".to_string()),
+                deterministic_unit_vec(stable_hash(b"m61:target"), 64),
+                None,
+                1,
+            )
+            .expect("target");
+        let next_cid = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("next landmark".to_string()),
+                deterministic_unit_vec(stable_hash(b"m61:next"), 64),
+                None,
+                1,
+            )
+            .expect("next");
+        mem.bind_lexeme_hebbian("earlyland", en, target_cid, 0.95);
+
+        let target_vec = deterministic_unit_vec(stable_hash(b"m61:ep_target"), 64);
+        let base_ts = 1_700_000_000u64;
+        for ep in 1u64..=600 {
+            let (vec, concepts) = if ep == 49 {
+                (
+                    deterministic_unit_vec(stable_hash(b"m61:ep_49"), 64),
+                    vec![(prev_cid, 0.95)],
+                )
+            } else if ep == 50 {
+                (target_vec.clone(), vec![(target_cid, 0.98)])
+            } else if ep == 51 {
+                (
+                    deterministic_unit_vec(stable_hash(b"m61:ep_51"), 64),
+                    vec![(next_cid, 0.95)],
+                )
+            } else {
+                (
+                    deterministic_unit_vec(stable_hash(&ep.to_le_bytes()), 64),
+                    vec![(ConceptId(1), 0.7)],
+                )
+            };
+            mem.store_episodic_trace_with_modalities_and_timestamp(
+                vec,
+                concepts,
+                0.35,
+                ep,
+                vec![ModalityId::text()],
+                base_ts + ep * 10,
+            );
+            if ep.is_multiple_of(150) {
+                let _ = mem.consolidate_sleep_at_cycle_and_epoch(
+                    &SleepConfig::default(),
+                    &[],
+                    ep / 150,
+                    ep,
+                );
+            }
+        }
+
+        // Fast ring has strictly evicted epoch 50!
+        assert!(mem.latest_episode_for_concept(target_cid).is_none());
+        assert!(mem.episodic_chapter_count() > 0);
+        assert!(mem.total_evicted_episodes() >= 472);
+
+        // Hierarchical retrieval recovers exact evicted episode, before/after neighbors, and semantic search!
+        let found = mem
+            .latest_episode_hierarchical(&[target_cid])
+            .expect("hierarchical recall must find evicted episode");
+        assert_eq!(found.origin_epoch, 50);
+
+        let before = mem.episodes_before_hierarchical(&[target_cid], 2);
+        assert!(
+            before.iter().any(|e| e.origin_epoch == 49),
+            "expected ep 49 before target, got {:?}",
+            before.iter().map(|e| e.origin_epoch).collect::<Vec<_>>()
+        );
+        let after = mem.episodes_after_hierarchical(&[target_cid], 2);
+        assert!(
+            after.iter().any(|e| e.origin_epoch == 51),
+            "expected ep 51 after target, got {:?}",
+            after.iter().map(|e| e.origin_epoch).collect::<Vec<_>>()
+        );
+
+        let hits = mem.search_episodes_hierarchical(&target_vec, &[target_cid], 5, 8);
+        assert!(
+            hits.iter().any(|(e, _)| e.origin_epoch == 50),
+            "semantic hierarchical search must retrieve evicted episode 50"
+        );
+        let hop = mem.hopfield_retrieve_hierarchical(&target_vec, 6.0, 4);
+        assert!(cosine_similarity(&hop, &target_vec) > 0.5);
+
+        // Full IncrementalMemoryStore save + WAL delta + cold disk reload preserves archived recall!
+        IncrementalMemoryStore::save_base(&dir, &mut mem).expect("save base");
+        for ep in 601u64..=660 {
+            mem.store_episodic_trace_with_modalities_and_timestamp(
+                deterministic_unit_vec(stable_hash(&ep.to_le_bytes()), 64),
+                vec![(ConceptId(1), 0.6)],
+                0.2,
+                ep,
+                vec![ModalityId::text()],
+                base_ts + ep * 10,
+            );
+        }
+        let _ = mem.compress_evicted_episodes_in_sleep();
+        IncrementalMemoryStore::append_delta(&dir, &mut mem, 660, &WalConfig::default())
+            .expect("append delta");
+
+        let (reloaded, wal_rep) =
+            IncrementalMemoryStore::load_with_wal(&dir).expect("cold reload with wal");
+        assert_eq!(wal_rep.replayed_frames, 1);
+        let found_reloaded = reloaded
+            .latest_episode_hierarchical(&[target_cid])
+            .expect("cold-reloaded memory must hydrate evicted episode from disk");
+        assert_eq!(found_reloaded.origin_epoch, 50);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
