@@ -440,6 +440,21 @@ fn eval_temporal_vision(
     (acc, lang_cos)
 }
 
+fn shuffle_with_seed<T>(slice: &mut [T], seed: u64) {
+    let n = slice.len();
+    if n < 2 {
+        return;
+    }
+    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    for i in (1..n).rev() {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let j = ((state >> 33) as usize) % (i + 1);
+        slice.swap(i, j);
+    }
+}
+
 fn eval_tactile_adapter(
     adapter: &ModalAdapterModule,
     base_mat: &[f32],
@@ -447,14 +462,14 @@ fn eval_tactile_adapter(
     dim: usize,
     infer_dev: &Device,
 ) -> (f32, usize) {
-    let mut xs = Vec::new();
-    let mut ys = Vec::new();
+    let mut xs: Vec<&[f32]> = Vec::new();
+    let mut ys: Vec<&[f32]> = Vec::new();
     for ep in eval_eps {
         for (raw_opt, lang_z) in ep.tactile_raw64.iter().zip(ep.lang_vecs.iter()) {
             if let Some(raw) = raw_opt {
                 if raw.len() == TACTILE_RAW_DIM {
-                    xs.extend_from_slice(raw);
-                    ys.push(lang_z);
+                    xs.push(raw.as_slice());
+                    ys.push(lang_z.as_slice());
                 }
             }
         }
@@ -464,23 +479,34 @@ fn eval_tactile_adapter(
         return (0.0, 0);
     }
     let valid = adapter.clone().valid().to_device(infer_dev);
-    let x_t = Tensor::<2>::from_data(TensorData::new(xs, [n, TACTILE_RAW_DIM]), infer_dev);
     let b_t = Tensor::<2>::from_data(
         TensorData::new(base_mat.to_vec(), [TACTILE_RAW_DIM, dim]),
         infer_dev,
     );
-    let out = valid.forward_with_base(x_t, b_t);
-    let Ok(vals) = out.into_data().try_to_vec::<f32>() else {
-        return (0.0, n);
-    };
     let mut sum = 0.0_f32;
-    for (i, y) in ys.iter().enumerate() {
-        let c = cosine_similarity(&vals[i * dim..(i + 1) * dim], y);
-        if c.is_finite() {
-            sum += c;
+    let mut cnt = 0usize;
+    for chunk_start in (0..n).step_by(512) {
+        let chunk_end = (chunk_start + 512).min(n);
+        let cn = chunk_end - chunk_start;
+        let mut flat = Vec::with_capacity(cn * TACTILE_RAW_DIM);
+        for x in &xs[chunk_start..chunk_end] {
+            flat.extend_from_slice(x);
+        }
+        let x_t = Tensor::<2>::from_data(TensorData::new(flat, [cn, TACTILE_RAW_DIM]), infer_dev);
+        let out = valid.forward_with_base(x_t, b_t.clone());
+        let Ok(vals) = out.into_data().try_to_vec::<f32>() else {
+            continue;
+        };
+        for (i, y) in ys[chunk_start..chunk_end].iter().enumerate() {
+            let c = cosine_similarity(&vals[i * dim..(i + 1) * dim], y);
+            if c.is_finite() {
+                sum += c;
+                cnt += 1;
+            }
         }
     }
-    (sum / (n as f32), n)
+    let mean = if cnt > 0 { sum / (cnt as f32) } else { 0.0 };
+    (mean, n)
 }
 
 fn eval_workspace_on_robotics(
@@ -822,6 +848,9 @@ pub fn train_robotics_world_model(
         }
     }
 
+    shuffle_with_seed(&mut temp_samples, cfg.seed ^ 0x1001);
+    temp_samples.truncate(6000);
+
     let mut temp_enc = TemporalVisionEncoder::new(dim, &train_dev);
     let (eval_video_order_acc_before, eval_video_lang_cos_before) =
         eval_temporal_vision(&temp_enc, &eval_eps, dim, &infer_dev);
@@ -918,6 +947,8 @@ pub fn train_robotics_world_model(
             }
         }
     }
+    shuffle_with_seed(&mut tac_train, cfg.seed ^ 0x2002);
+    tac_train.truncate(6000);
     let tactile_train_samples = tac_train.len();
     let tac_base_cpu = base_projection_matrix(&ModalityId::tactile(), TACTILE_RAW_DIM, dim);
     let mut tac_adapter = ModalAdapterModule::new_zero_residual(TACTILE_RAW_DIM, dim, &train_dev);
@@ -999,7 +1030,8 @@ pub fn train_robotics_world_model(
         eval_quasimetric_acc_before,
     ) = eval_workspace_on_robotics(&ws_model, &ws_cfg, &eval_eps, &infer_dev);
 
-    // Build multi-horizon (dt in {1, 2, 4}) action-conditioned robotics transitions with M=2 [frame_z, state_z]
+    // Build balanced multi-horizon (dt in {1, 2, 4}) action-conditioned robotics transitions
+    // with M=2 [frame_z, state_z], keeping vision (LIBERO) and tactile (~50/50) balanced.
     type RoboTransition = (
         Vec<f32>,
         Vec<f32>,
@@ -1007,14 +1039,20 @@ pub fn train_robotics_world_model(
         usize,
         Vec<f32>,
     );
-    let mut robo_trans: Vec<RoboTransition> = Vec::new();
+    let mut vis_trans: Vec<RoboTransition> = Vec::new();
+    let mut tac_trans: Vec<RoboTransition> = Vec::new();
     for ep in &train_eps {
+        let dst = if ep.has_vision {
+            &mut vis_trans
+        } else {
+            &mut tac_trans
+        };
         for &dt in &[1usize, 2, 4] {
             if ep.frame_vecs.len() <= dt {
                 continue;
             }
             for t in 0..(ep.frame_vecs.len() - dt) {
-                robo_trans.push((
+                dst.push((
                     ep.frame_vecs[t].clone(),
                     ep.state_vecs[t].clone(),
                     ep.actions[t],
@@ -1024,6 +1062,19 @@ pub fn train_robotics_world_model(
             }
         }
     }
+    shuffle_with_seed(&mut vis_trans, cfg.seed ^ 0x3003);
+    shuffle_with_seed(&mut tac_trans, cfg.seed ^ 0x4004);
+    vis_trans.truncate(6000);
+    let tac_cap = if vis_trans.is_empty() {
+        6000
+    } else {
+        vis_trans.len().clamp(2000, 6000)
+    };
+    tac_trans.truncate(tac_cap);
+    let mut robo_trans: Vec<RoboTransition> = Vec::with_capacity(vis_trans.len() + tac_trans.len());
+    robo_trans.append(&mut vis_trans);
+    robo_trans.append(&mut tac_trans);
+    shuffle_with_seed(&mut robo_trans, cfg.seed ^ 0x5005);
 
     // Build task-conditioned long-horizon quasimetric pairs on goal-directed LIBERO episodes
     // (fallback to all train episodes if no vision episodes are present, e.g. unit tests).
@@ -1062,6 +1113,8 @@ pub fn train_robotics_world_model(
             }
         }
     }
+    shuffle_with_seed(&mut qm_pairs, cfg.seed ^ 0x6006);
+    qm_pairs.truncate(6000);
 
     let mut saved_workspace_jepa = false;
     if !robo_trans.is_empty() && cfg.jepa_epochs > 0 {
