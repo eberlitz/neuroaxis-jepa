@@ -239,10 +239,9 @@ impl FoveatedTokenizer {
         }
     }
 
-    /// Intrinsic peripheral-salience / JEPA-surprise saccade selector: scans a coarse `16×16`
-    /// grid over `frame` for high local color/contrast deviation from background (with optional
-    /// inhibition-of-return around `prev_fixation`) to choose the next fixation `(fx, fy) in [-1, 1]^2`.
-    pub fn select_surprise_fixation(
+    /// Pre-M60b color-only peripheral saliency selector (retained strictly for Probe 2b A/B
+    /// comparison against `APT` multi-scale spatial entropy + gradient saliency).
+    pub fn select_surprise_fixation_color_only(
         frame: &RgbImageFrame,
         prev_fixation: Option<(f32, f32)>,
     ) -> (f32, f32) {
@@ -298,7 +297,6 @@ impl FoveatedTokenizer {
                     }
                 }
                 let c = cell_rgb[gy * grid + gx];
-                // Color saturation + contrast vs global background highlights small foreground objects.
                 let dr = c[0] - global_rgb[0];
                 let dg = c[1] - global_rgb[1];
                 let db = c[2] - global_rgb[2];
@@ -313,34 +311,213 @@ impl FoveatedTokenizer {
         }
         best_xy
     }
+
+    /// `APT`-inspired (`R-102`, `arXiv:2510.18091`) multi-scale spatial entropy + gradient +
+    /// color-contrast saliency selector supporting multi-glimpse inhibition-of-return (`visited`).
+    pub fn select_surprise_fixation_multi(
+        frame: &RgbImageFrame,
+        visited: &[(f32, f32)],
+    ) -> (f32, f32) {
+        let w = frame.width.max(1) as usize;
+        let h = frame.height.max(1) as usize;
+        let grid = 16usize;
+        let n_cells = grid * grid;
+        let mut cell_rgb = vec![[0.0f32; 3]; n_cells];
+        let mut cell_grad = vec![0.0f32; n_cells];
+        let mut cell_ent = vec![0.0f32; n_cells];
+        let mut global_rgb = [0.0f32; 3];
+        let cw = (w as f32) / (grid as f32);
+        let ch = (h as f32) / (grid as f32);
+
+        let luma_at = |x: isize, y: isize| -> f32 {
+            let xx = x.clamp(0, (w - 1) as isize) as usize;
+            let yy = y.clamp(0, (h - 1) as isize) as usize;
+            let idx = (yy * w + xx) * 3;
+            if idx + 2 < frame.rgb.len() {
+                (0.299 * frame.rgb[idx] as f32
+                    + 0.587 * frame.rgb[idx + 1] as f32
+                    + 0.114 * frame.rgb[idx + 2] as f32)
+                    / 255.0
+            } else {
+                0.0
+            }
+        };
+
+        for gy in 0..grid {
+            let iy = (((gy as f32) + 0.5) * ch).clamp(0.0, (h - 1) as f32) as isize;
+            for gx in 0..grid {
+                let ix = (((gx as f32) + 0.5) * cw).clamp(0.0, (w - 1) as f32) as isize;
+                let mut acc = [0.0f32; 3];
+                let mut cnt = 0.0f32;
+                let mut grad_sum = 0.0f32;
+                let mut hist = [0u32; 8];
+                let mut hist_n = 0u32;
+                let step = ((cw.min(ch)) / 5.0).round().clamp(1.0, 4.0) as isize;
+
+                for dy in -2isize..=2 {
+                    let yy = (iy + dy * step).clamp(0, (h - 1) as isize);
+                    for dx in -2isize..=2 {
+                        let xx = (ix + dx * step).clamp(0, (w - 1) as isize);
+                        let idx = ((yy as usize) * w + (xx as usize)) * 3;
+                        if idx + 2 < frame.rgb.len() {
+                            let r = frame.rgb[idx] as f32 / 255.0;
+                            let g = frame.rgb[idx + 1] as f32 / 255.0;
+                            let b = frame.rgb[idx + 2] as f32 / 255.0;
+                            acc[0] += r;
+                            acc[1] += g;
+                            acc[2] += b;
+                            cnt += 1.0;
+
+                            let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                            let bin = ((lum * 7.999).floor() as usize).min(7);
+                            hist[bin] += 1;
+                            hist_n += 1;
+
+                            // Multi-scale gradient energy (1px fine + 2px mid)
+                            let g1 = (luma_at(xx + 1, yy) - luma_at(xx - 1, yy)).abs()
+                                + (luma_at(xx, yy + 1) - luma_at(xx, yy - 1)).abs();
+                            let g2 = (luma_at(xx + 2, yy) - luma_at(xx - 2, yy)).abs()
+                                + (luma_at(xx, yy + 2) - luma_at(xx, yy - 2)).abs();
+                            grad_sum += 0.60 * g1 + 0.40 * g2;
+                        }
+                    }
+                }
+                let inv = 1.0 / cnt.max(1.0);
+                let c = [acc[0] * inv, acc[1] * inv, acc[2] * inv];
+                let ci = gy * grid + gx;
+                cell_rgb[ci] = c;
+                cell_grad[ci] = grad_sum * inv;
+                let mut ent = 0.0f32;
+                if hist_n > 0 {
+                    let denom = hist_n as f32;
+                    for &h_cnt in &hist {
+                        if h_cnt > 0 {
+                            let p = (h_cnt as f32) / denom;
+                            ent -= p * p.ln();
+                        }
+                    }
+                    ent /= (8.0f32).ln(); // normalized [0, 1]
+                }
+                cell_ent[ci] = ent;
+                global_rgb[0] += c[0];
+                global_rgb[1] += c[1];
+                global_rgb[2] += c[2];
+            }
+        }
+        let inv_n = 1.0 / (n_cells as f32);
+        global_rgb[0] *= inv_n;
+        global_rgb[1] *= inv_n;
+        global_rgb[2] *= inv_n;
+
+        // Frame-wide median baseline subtraction cancels uniform or regular background textures.
+        let mut grad_sorted = cell_grad.clone();
+        grad_sorted.sort_by(|a, b| a.total_cmp(b));
+        let med_grad = grad_sorted[n_cells / 2];
+
+        let mut ent_sorted = cell_ent.clone();
+        ent_sorted.sort_by(|a, b| a.total_cmp(b));
+        let med_ent = ent_sorted[n_cells / 2];
+
+        let mut best_score = -1.0f32;
+        let mut best_xy = (0.0f32, 0.0f32);
+        for gy in 0..grid {
+            let ny = ((gy as f32 + 0.5) / (grid as f32)) * 2.0 - 1.0;
+            for gx in 0..grid {
+                let nx = ((gx as f32 + 0.5) / (grid as f32)) * 2.0 - 1.0;
+                if visited
+                    .iter()
+                    .any(|&(px, py)| (nx - px).hypot(ny - py) < 0.28)
+                {
+                    continue;
+                }
+                let ci = gy * grid + gx;
+                let c = cell_rgb[ci];
+                let dr = c[0] - global_rgb[0];
+                let dg = c[1] - global_rgb[1];
+                let db = c[2] - global_rgb[2];
+                let bg_dev = (dr * dr + dg * dg + db * db).sqrt();
+                let sat = c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
+                let grad_excess = (cell_grad[ci] - med_grad).max(0.0);
+                let ent_excess = (cell_ent[ci] - med_ent).max(0.0);
+                let score = bg_dev + 0.85 * sat + 1.10 * grad_excess + 0.55 * ent_excess;
+                if score > best_score {
+                    best_score = score;
+                    best_xy = (nx, ny);
+                }
+            }
+        }
+        best_xy
+    }
+
+    /// Intrinsic peripheral-salience / `APT` entropy saccade selector with optional single-point
+    /// inhibition-of-return around `prev_fixation`.
+    pub fn select_surprise_fixation(
+        frame: &RgbImageFrame,
+        prev_fixation: Option<(f32, f32)>,
+    ) -> (f32, f32) {
+        match prev_fixation {
+            Some(p) => Self::select_surprise_fixation_multi(frame, &[p]),
+            None => Self::select_surprise_fixation_multi(frame, &[]),
+        }
+    }
 }
 
-/// Builds continuous 2D SR-RoPE-inspired sinusoidal coordinate features (`18d`) for
-/// `(cx, cy, log_scale)` using `scale = 8.0` frequency scaling (`aViT` Appendix D.1).
-fn encode_coords_sr_rope(coords_flat: &[f32], n_tokens: usize) -> Vec<f32> {
-    let freqs = [1.0f32, 2.0, 4.0, 8.0];
-    let mut out = Vec::with_capacity(n_tokens * 18);
+/// Number of complex rotary pairs in `CANVAS_DIM = 128` (`64` pairs = `24` X + `24` Y + `16` Scale).
+pub const SR_ROPE_HALF_DIM: usize = CANVAS_DIM / 2;
+
+/// Builds exact 3-axis Scene-Relative RoPE (`R-100` `aViT` / `R-105` `CanViT`) `(cos, sin)`
+/// tables (`[n_tokens * SR_ROPE_HALF_DIM]` each) over continuous `(cx, cy, log_scale) ∈ [-1, 1]^3`:
+/// - Pairs `0..24` (`48d`): X coordinate `cx` with `scale = 8.0` log-spaced frequencies.
+/// - Pairs `24..48` (`48d`): Y coordinate `cy` with `scale = 8.0` log-spaced frequencies.
+/// - Pairs `48..64` (`32d`): Scale axis `log_scale` with `scale = 4.0` log-spaced frequencies.
+pub fn build_sr_rope_cos_sin(coords_flat: &[f32], n_tokens: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut cos_out = Vec::with_capacity(n_tokens * SR_ROPE_HALF_DIM);
+    let mut sin_out = Vec::with_capacity(n_tokens * SR_ROPE_HALF_DIM);
     for i in 0..n_tokens {
         let cx = coords_flat.get(i * 3).copied().unwrap_or(0.0);
         let cy = coords_flat.get(i * 3 + 1).copied().unwrap_or(0.0);
         let sc = coords_flat.get(i * 3 + 2).copied().unwrap_or(0.0);
-        out.push(cx);
-        out.push(cy);
-        for &f in &freqs {
-            let ax = cx * PI * f;
-            let ay = cy * PI * f;
-            out.push(ax.sin());
-            out.push(ax.cos());
-            out.push(ay.sin());
-            out.push(ay.cos());
+        for k in 0..24usize {
+            let freq = PI * 8.0_f32.powf((k as f32) / 23.0);
+            let theta = cx * freq;
+            cos_out.push(theta.cos());
+            sin_out.push(theta.sin());
         }
-        let _ = sc; // keep 18d fixed (2 + 16); scale encoded via raw patch stats + slot coords
+        for k in 0..24usize {
+            let freq = PI * 8.0_f32.powf((k as f32) / 23.0);
+            let theta = cy * freq;
+            cos_out.push(theta.cos());
+            sin_out.push(theta.sin());
+        }
+        for m in 0..16usize {
+            let freq = PI * 4.0_f32.powf((m as f32) / 15.0);
+            let theta = sc * freq;
+            cos_out.push(theta.cos());
+            sin_out.push(theta.sin());
+        }
     }
-    out
+    (cos_out, sin_out)
 }
 
-/// Builds fixed `8×8` grid `(x, y)` sinusoidal coordinate embeddings (`[64 * 18]`) for canvas/slots.
-fn build_grid_8x8_coords_18() -> Vec<f32> {
+/// Applies strictly norm-preserving, relative-shift-invariant multiplicative 3-axis `SR-RoPE`
+/// to `x: [B, T, CANVAS_DIM]` using precomputed `(cos_half, sin_half): [B, T, CANVAS_DIM / 2]`.
+pub fn apply_sr_rope_3d(x: Tensor<3>, cos_half: Tensor<3>, sin_half: Tensor<3>) -> Tensor<3> {
+    let [b, t, d] = x.dims();
+    let half = d / 2;
+    let x4 = x.reshape([b, t, half, 2]);
+    let x_even = x4.clone().slice([0..b, 0..t, 0..half, 0..1]).reshape([b, t, half]);
+    let x_odd = x4.slice([0..b, 0..t, 0..half, 1..2]).reshape([b, t, half]);
+    let rot_even = x_even.clone() * cos_half.clone() - x_odd.clone() * sin_half.clone();
+    let rot_odd = x_even * sin_half + x_odd * cos_half;
+    Tensor::cat(
+        vec![rot_even.unsqueeze_dim::<4>(3), rot_odd.unsqueeze_dim::<4>(3)],
+        3,
+    )
+    .reshape([b, t, d])
+}
+
+/// Builds fixed `8×8` canvas grid coordinates `[64 * 3]` as `(nx, ny, 0.0)` in `[-1, 1]^2`.
+fn build_grid_8x8_coords_3() -> Vec<f32> {
     let mut raw = Vec::with_capacity(CANVAS_CELLS * 3);
     for gy in 0..CANVAS_GRID {
         let ny = ((gy as f32 + 0.5) / (CANVAS_GRID as f32)) * 2.0 - 1.0;
@@ -351,11 +528,49 @@ fn build_grid_8x8_coords_18() -> Vec<f32> {
             raw.push(0.0);
         }
     }
+    raw
+}
+
+fn build_grid_8x8_rope_cos_sin(batch: usize, device: &Device) -> (Tensor<3>, Tensor<3>) {
+    let raw = build_grid_8x8_coords_3();
+    let (c, s) = build_sr_rope_cos_sin(&raw, CANVAS_CELLS);
+    let ct = Tensor::<3>::from_data(TensorData::new(c, [1, CANVAS_CELLS, SR_ROPE_HALF_DIM]), device)
+        .repeat_dim(0, batch);
+    let st = Tensor::<3>::from_data(TensorData::new(s, [1, CANVAS_CELLS, SR_ROPE_HALF_DIM]), device)
+        .repeat_dim(0, batch);
+    (ct, st)
+}
+
+/// Builds continuous 2D sinusoidal coordinate features (`18d`) for `VisualSlotBinder`'s fixed `8×8` grid.
+fn encode_coords_sr_rope(coords_flat: &[f32], n_tokens: usize) -> Vec<f32> {
+    let freqs = [1.0f32, 2.0, 4.0, 8.0];
+    let mut out = Vec::with_capacity(n_tokens * 18);
+    for i in 0..n_tokens {
+        let cx = coords_flat.get(i * 3).copied().unwrap_or(0.0);
+        let cy = coords_flat.get(i * 3 + 1).copied().unwrap_or(0.0);
+        out.push(cx);
+        out.push(cy);
+        for &f in &freqs {
+            let ax = cx * PI * f;
+            let ay = cy * PI * f;
+            out.push(ax.sin());
+            out.push(ax.cos());
+            out.push(ay.sin());
+            out.push(ay.cos());
+        }
+    }
+    out
+}
+
+/// Builds fixed `8×8` grid `(x, y)` sinusoidal coordinate embeddings (`[64 * 18]`) for canvas/slots.
+fn build_grid_8x8_coords_18() -> Vec<f32> {
+    let raw = build_grid_8x8_coords_3();
     encode_coords_sr_rope(&raw, CANVAS_CELLS)
 }
 
-/// Lightweight Foveated Patch Encoder (`aViT`, `R-100`) mapping `37` concentric foveated tokens
-/// into `CANVAS_DIM = 128` + small-object classification logits.
+/// Lightweight Foveated Patch Encoder (`R-100` `aViT` / `R-105` `CanViT`) with true multiplicative
+/// 3-axis `(cx, cy, log_scale)` `SR-RoPE` on `Q`/`K` mapping `37` concentric foveated tokens into
+/// `CANVAS_DIM = 128` + multi-scale small-object classification logits.
 #[derive(Module, Debug)]
 pub struct FoveatedPatchEncoder {
     patch_proj: Linear,
@@ -368,14 +583,15 @@ pub struct FoveatedPatchEncoder {
     norm2: LayerNorm,
     ffn1: Linear,
     ffn2: Linear,
-    small_obj_head: Linear,
+    small_obj_fc1: Linear,
+    small_obj_fc2: Linear,
 }
 
 impl FoveatedPatchEncoder {
     pub fn new(device: &Device) -> Self {
         Self {
             patch_proj: LinearConfig::new(FOVEA_PATCH_DIM, CANVAS_DIM).init(device),
-            coord_proj: LinearConfig::new(18, CANVAS_DIM).init(device),
+            coord_proj: LinearConfig::new(3, CANVAS_DIM).init(device),
             norm1: LayerNormConfig::new(CANVAS_DIM).init(device),
             q_proj: LinearConfig::new(CANVAS_DIM, CANVAS_DIM).init(device),
             k_proj: LinearConfig::new(CANVAS_DIM, CANVAS_DIM).init(device),
@@ -384,18 +600,26 @@ impl FoveatedPatchEncoder {
             norm2: LayerNormConfig::new(CANVAS_DIM).init(device),
             ffn1: LinearConfig::new(CANVAS_DIM, CANVAS_DIM * 2).init(device),
             ffn2: LinearConfig::new(CANVAS_DIM * 2, CANVAS_DIM).init(device),
-            small_obj_head: LinearConfig::new(CANVAS_DIM * 2, SMALL_OBJ_CLASSES).init(device),
+            small_obj_fc1: LinearConfig::new(CANVAS_DIM * 3, CANVAS_DIM).init(device),
+            small_obj_fc2: LinearConfig::new(CANVAS_DIM, SMALL_OBJ_CLASSES).init(device),
         }
     }
 
-    /// Encodes `[B, T, 192]` patches + `[B, T, 18]` SR-RoPE coords -> `(tokens [B, T, 128], class_logits [B, 16])`.
-    pub fn forward(&self, patches: Tensor<3>, coords18: Tensor<3>) -> (Tensor<3>, Tensor<2>) {
+    /// Encodes `[B, T, 192]` patches + `[B, T, 3]` `(cx, cy, log_scale)` + `[B, T, 64]` `SR-RoPE`
+    /// `(cos, sin)` -> `(tokens [B, T, 128], class_logits [B, 16])`.
+    pub fn forward(
+        &self,
+        patches: Tensor<3>,
+        coords3: Tensor<3>,
+        cos_half: Tensor<3>,
+        sin_half: Tensor<3>,
+    ) -> (Tensor<3>, Tensor<2>) {
         let [b, t, _] = patches.dims();
         let x = activation::gelu(self.patch_proj.forward(patches))
-            + self.coord_proj.forward(coords18);
+            + self.coord_proj.forward(coords3);
         let h = self.norm1.forward(x.clone());
-        let q = self.q_proj.forward(h.clone());
-        let k = self.k_proj.forward(h.clone());
+        let q = apply_sr_rope_3d(self.q_proj.forward(h.clone()), cos_half.clone(), sin_half.clone());
+        let k = apply_sr_rope_3d(self.k_proj.forward(h.clone()), cos_half, sin_half);
         let v = self.v_proj.forward(h);
         let scale = (CANVAS_DIM as f32).sqrt().recip();
         let attn = activation::softmax(q.matmul(k.swap_dims(1, 2)).mul_scalar(scale), 2);
@@ -403,17 +627,27 @@ impl FoveatedPatchEncoder {
         let h2 = self.norm2.forward(x.clone());
         let x = x + self.ffn2.forward(activation::gelu(self.ffn1.forward(h2)));
 
-        // Pool fine fovea tokens (0..9) + global mean across all tokens for crisp small-object classification.
+        // Fuse fine fovea (0..9), mid-ring (9..21), and global mean across all 37 tokens.
         let fine_n = 9usize.min(t);
         let fine_pool = x
             .clone()
             .slice([0..b, 0..fine_n, 0..CANVAS_DIM])
             .mean_dim(1)
             .reshape([b, CANVAS_DIM]);
+        let mid_end = 21usize.min(t);
+        let mid_pool = if mid_end > fine_n {
+            x.clone()
+                .slice([0..b, fine_n..mid_end, 0..CANVAS_DIM])
+                .mean_dim(1)
+                .reshape([b, CANVAS_DIM])
+        } else {
+            fine_pool.clone()
+        };
         let all_pool = x.clone().mean_dim(1).reshape([b, CANVAS_DIM]);
+        let fused = Tensor::cat(vec![fine_pool, mid_pool, all_pool], 1);
         let cls_logits = self
-            .small_obj_head
-            .forward(Tensor::cat(vec![fine_pool, all_pool], 1));
+            .small_obj_fc2
+            .forward(activation::gelu(self.small_obj_fc1.forward(fused)));
         (x, cls_logits)
     }
 }
@@ -472,26 +706,44 @@ impl MotionGatedCanvas {
         x / rms
     }
 
-    /// Updates `canvas [B, 64, 128]` with encoded foveated tokens `[B, T, 128]`.
+    /// Updates `canvas [B, 64, 128]` with encoded foveated tokens `[B, T, 128]` and their
+    /// `SR-RoPE` `(glimpse_cos, glimpse_sin): [B, T, 64]`, rotating both Read and Write `Q`/`K`
+    /// into the shared `[-1, 1]^2` scene-relative coordinate frame (`R-100`, `R-105`).
     /// Returns `(next_canvas [B, 64, 128], mean_alpha_gate [B, 64, 1])`.
     pub fn step_canvas(
         &self,
         canvas: Tensor<3>,
         glimpse_tokens: Tensor<3>,
+        glimpse_cos: Tensor<3>,
+        glimpse_sin: Tensor<3>,
         use_motion_gate: bool,
     ) -> (Tensor<3>, Tensor<3>) {
+        let [b, _, _] = canvas.dims();
         let scale = (CANVAS_DIM as f32).sqrt().recip();
+        let (grid_cos, grid_sin) = build_grid_8x8_rope_cos_sin(b, &canvas.device());
 
-        // 1. Read: glimpse tokens attend to persistent canvas.
-        let rq = self.read_q.forward(glimpse_tokens.clone());
-        let rk = self.read_k.forward(canvas.clone());
+        // 1. Read: glimpse tokens (rotated by glimpse SR-RoPE) attend to persistent canvas (grid SR-RoPE).
+        let rq = apply_sr_rope_3d(
+            self.read_q.forward(glimpse_tokens.clone()),
+            glimpse_cos.clone(),
+            glimpse_sin.clone(),
+        );
+        let rk = apply_sr_rope_3d(
+            self.read_k.forward(canvas.clone()),
+            grid_cos.clone(),
+            grid_sin.clone(),
+        );
         let rv = self.read_v.forward(canvas.clone());
         let r_attn = activation::softmax(rq.matmul(rk.swap_dims(1, 2)).mul_scalar(scale), 2);
         let refined = glimpse_tokens + self.read_o.forward(r_attn.matmul(rv));
 
-        // 2. Write candidate: canvas cells attend to refined glimpse tokens.
-        let wq = self.write_q.forward(canvas.clone());
-        let wk = self.write_k.forward(refined.clone());
+        // 2. Write candidate: canvas cells (grid SR-RoPE) attend to refined glimpse tokens (glimpse SR-RoPE).
+        let wq = apply_sr_rope_3d(self.write_q.forward(canvas.clone()), grid_cos, grid_sin);
+        let wk = apply_sr_rope_3d(
+            self.write_k.forward(refined.clone()),
+            glimpse_cos,
+            glimpse_sin,
+        );
         let wv = self.write_v.forward(refined);
         let w_attn = activation::softmax(wq.matmul(wk.swap_dims(1, 2)).mul_scalar(scale), 2);
         let cand = self.write_o.forward(w_attn.matmul(wv));
@@ -737,7 +989,39 @@ impl VisualSlotBinder {
     }
 }
 
-/// Unified additive Milestone 60 module saved in `data/checkpoints/vision_bind_512d.bpk`.
+/// Configuration for `FoveaTer`-style (`R-104`, `arXiv:2105.14173`) adaptive epistemic-dispersion
+/// multi-glimpse early-stopping (`M60b`).
+#[derive(Debug, Clone)]
+pub struct AdaptiveGlimpseConfig {
+    pub max_glimpses: usize,
+    pub min_glimpses: usize,
+    pub confidence_stop_thresh: f32,
+    pub dispersion_stop_thresh: f32,
+}
+
+impl Default for AdaptiveGlimpseConfig {
+    fn default() -> Self {
+        Self {
+            max_glimpses: 4,
+            min_glimpses: 1,
+            confidence_stop_thresh: 0.78,
+            dispersion_stop_thresh: 0.35,
+        }
+    }
+}
+
+/// Result emitted by [`VisionBindModule::encode_adaptive_glimpses`].
+#[derive(Debug, Clone)]
+pub struct AdaptiveGlimpseOutcome {
+    pub fixations: Vec<(f32, f32)>,
+    pub glimpses_used: usize,
+    pub merged_logits: Vec<f32>,
+    pub final_confidence: f32,
+    pub final_dispersion: f32,
+    pub effective_token_reduction: f32,
+}
+
+/// Unified additive Milestone 60/60b module saved in `data/checkpoints/vision_bind_512d.bpk`.
 #[derive(Module, Debug)]
 pub struct VisionBindModule {
     pub fovea: FoveatedPatchEncoder,
@@ -762,6 +1046,89 @@ impl VisionBindModule {
 
     pub fn load_checkpoint(self, path: &Path) -> Result<Self, WorkspaceError> {
         noema_grounding::load_module_checkpoint_cast(self, path).map_err(WorkspaceError::Store)
+    }
+
+    /// Runs `FoveaTer`-style (`R-104`) adaptive multi-glimpse saccades (`1..=max_glimpses`)
+    /// with `APT` (`R-102`) entropy+salience fixation, inhibition-of-return, confidence-weighted
+    /// logit fusion, and epistemic-dispersion early-stopping.
+    pub fn encode_adaptive_glimpses(
+        &self,
+        frame: &RgbImageFrame,
+        cfg: &AdaptiveGlimpseConfig,
+        infer_dev: &Device,
+    ) -> Result<AdaptiveGlimpseOutcome, WorkspaceError> {
+        let max_g = cfg.max_glimpses.max(1);
+        let min_g = cfg.min_glimpses.clamp(1, max_g);
+        let mut visited: Vec<(f32, f32)> = Vec::with_capacity(max_g);
+        let mut acc = vec![0.0f32; SMALL_OBJ_CLASSES];
+        let mut w_sum = 0.0f32;
+        let mut last_conf = 0.0f32;
+        let mut last_disp = 1.0f32;
+        let mut full_res_patches = 1usize;
+        let ln_c = (SMALL_OBJ_CLASSES as f32).ln().max(1e-6);
+
+        for step in 0..max_g {
+            let fix = FoveatedTokenizer::select_surprise_fixation_multi(frame, &visited);
+            visited.push(fix);
+            let gl = FoveatedTokenizer::extract_glimpse(frame, fix);
+            full_res_patches = gl.full_res_patches.max(1);
+            let (_, cls_vec, _, _) = encode_glimpse_batch(&self.fovea, &[gl], infer_dev)?;
+            let logits = &cls_vec[0];
+
+            let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut probs = vec![0.0f32; SMALL_OBJ_CLASSES];
+            let mut sum_p = 0.0f32;
+            for c in 0..SMALL_OBJ_CLASSES {
+                let p = (logits[c] - max_l).exp();
+                probs[c] = p;
+                sum_p += p;
+            }
+            let inv_p = 1.0 / sum_p.max(1e-8);
+            let mut max_p = 0.0f32;
+            let mut ent = 0.0f32;
+            for p in &mut probs {
+                *p *= inv_p;
+                if *p > max_p {
+                    max_p = *p;
+                }
+                if *p > 1e-8 {
+                    ent -= *p * p.ln();
+                }
+            }
+            let disp = (ent / ln_c).clamp(0.0, 1.0);
+            last_conf = max_p;
+            last_disp = disp;
+
+            let w = (1.0 - disp).powi(2).max(0.08);
+            for c in 0..SMALL_OBJ_CLASSES {
+                acc[c] += w * logits[c];
+            }
+            w_sum += w;
+
+            if step + 1 >= min_g
+                && max_p >= cfg.confidence_stop_thresh
+                && disp <= cfg.dispersion_stop_thresh
+            {
+                break;
+            }
+        }
+
+        let inv_w = 1.0 / w_sum.max(1e-6);
+        for v in &mut acc {
+            *v *= inv_w;
+        }
+        let glimpses_used = visited.len().max(1);
+        let effective_token_reduction =
+            (full_res_patches as f32) / ((glimpses_used * FOVEA_NUM_TOKENS) as f32);
+
+        Ok(AdaptiveGlimpseOutcome {
+            fixations: visited,
+            glimpses_used,
+            merged_logits: acc,
+            final_confidence: last_conf,
+            final_dispersion: last_disp,
+            effective_token_reduction,
+        })
     }
 }
 
@@ -1052,6 +1419,169 @@ fn generate_small_obj_scene(seed: u64) -> SmallObjScene {
     }
 }
 
+struct GrayscaleDetailScene {
+    frame: RgbImageFrame,
+    target_xy: (f32, f32),
+}
+
+/// Renders a `384×384` frame containing a mean-luminance-matched **pure-grayscale** fine-texture
+/// badge (`chroma == 0`, mean luminance ≈ background `112`) at `target_xy` plus a subtle smooth
+/// colored wash elsewhere — verifying that `APT` (`R-102`) multi-scale `1px/2px` luminance
+/// gradient + 8-bin local luminance entropy localizes fine grayscale detail (text/edges/tools)
+/// that block-mean color-only salience misses.
+fn generate_grayscale_detail_scene(seed: u64) -> GrayscaleDetailScene {
+    let mut rng = seed ^ 0x63_A9_7E_59;
+    let size = 384usize;
+    let mut rgb = vec![0u8; size * size * 3];
+    // Smooth mid-gray background with a soft off-target warm tint (chroma > 0, zero fine edges).
+    let tint_cx = -0.65 + next_f32_unit(&mut rng) * 1.30;
+    let tint_cy = -0.65 + next_f32_unit(&mut rng) * 1.30;
+    for y in 0..size {
+        let ny = (y as f32 / size as f32) * 2.0 - 1.0;
+        for x in 0..size {
+            let nx = (x as f32 / size as f32) * 2.0 - 1.0;
+            let d_tint = (nx - tint_cx).hypot(ny - tint_cy);
+            let boost = ((1.0 - (d_tint / 0.35)).max(0.0) * 32.0) as u8;
+            let idx = (y * size + x) * 3;
+            rgb[idx] = 112u8.saturating_add(boost);
+            rgb[idx + 1] = 112;
+            rgb[idx + 2] = 112u8.saturating_sub(boost);
+        }
+    }
+
+    // Place a mean-matched pure-grayscale high-entropy micro-pattern far from the warm tint.
+    let mut tx = -0.74 + next_f32_unit(&mut rng) * 1.48;
+    let mut ty = -0.74 + next_f32_unit(&mut rng) * 1.48;
+    for _ in 0..12 {
+        if (tx - tint_cx).hypot(ty - tint_cy) >= 0.55 {
+            break;
+        }
+        tx = -0.74 + next_f32_unit(&mut rng) * 1.48;
+        ty = -0.74 + next_f32_unit(&mut rng) * 1.48;
+    }
+    let px_cx = ((tx + 1.0) * 0.5 * size as f32) as isize;
+    let px_cy = ((ty + 1.0) * 0.5 * size as f32) as isize;
+    let rad = 16isize;
+    for dy in -rad..=rad {
+        for dx in -rad..=rad {
+            let xx = px_cx + dx;
+            let yy = px_cy + dy;
+            if xx < 0 || yy < 0 || xx >= size as isize || yy >= size as isize {
+                continue;
+            }
+            if dx * dx + dy * dy <= rad * rad {
+                // Pure grayscale fine-detail pattern whose mean luminance equals the 112 background
+                // (R == G == B, chroma == 0, multi-level luminance bins for high local entropy).
+                let cell = (((dx + rad) / 2) + ((dy + rad) / 2)) % 4;
+                let v = match cell {
+                    0 => 20u8,
+                    1 => 84u8,
+                    2 => 140u8,
+                    _ => 204u8,
+                };
+                let idx = (yy as usize * size + xx as usize) * 3;
+                rgb[idx] = v;
+                rgb[idx + 1] = v;
+                rgb[idx + 2] = v;
+            }
+        }
+    }
+
+    GrayscaleDetailScene {
+        frame: RgbImageFrame {
+            width: size as u32,
+            height: size as u32,
+            rgb,
+        },
+        target_xy: (tx, ty),
+    }
+}
+
+struct ClutteredSmallObjScene {
+    frame: RgbImageFrame,
+    class_idx: usize,
+    #[allow(dead_code)]
+    target_xy: (f32, f32),
+    distractor_xy: (f32, f32),
+}
+
+/// Renders a cluttered `384×384` frame with a high-contrast grayscale checkerboard distractor
+/// (so Glimpse 1 often lands on the distractor first) and a well-separated colored small target
+/// (`20×20 px`) so `FoveaTer` (`R-104`) adaptive multi-glimpse saccades with inhibition-of-return
+/// can find and classify the true target when Glimpse 1 has high epistemic dispersion.
+fn generate_cluttered_small_obj_scene(seed: u64) -> ClutteredSmallObjScene {
+    let mut rng = seed ^ 0x64_C1_77_59;
+    let size = 384usize;
+    let mut rgb = vec![0u8; size * size * 3];
+    for y in 0..size {
+        for x in 0..size {
+            let pat = (((x / 24) + (y / 24)) % 2) as u8 * 8;
+            let v = 34u8 + pat;
+            let idx = (y * size + x) * 3;
+            rgb[idx] = v;
+            rgb[idx + 1] = v + 2;
+            rgb[idx + 2] = v + 4;
+        }
+    }
+
+    // Place a strong grayscale striped distractor first.
+    let dx_n = -0.72 + next_f32_unit(&mut rng) * 1.44;
+    let dy_n = -0.72 + next_f32_unit(&mut rng) * 1.44;
+    let d_cx = ((dx_n + 1.0) * 0.5 * size as f32) as isize;
+    let d_cy = ((dy_n + 1.0) * 0.5 * size as f32) as isize;
+    let d_rad = 18isize;
+    for dy in -d_rad..=d_rad {
+        for dx in -d_rad..=d_rad {
+            let xx = d_cx + dx;
+            let yy = d_cy + dy;
+            if xx < 0 || yy < 0 || xx >= size as isize || yy >= size as isize {
+                continue;
+            }
+            let v = if (((dx + d_rad) / 2 + (dy + d_rad) / 2) % 2) == 0 {
+                240u8
+            } else {
+                12u8
+            };
+            let idx = (yy as usize * size + xx as usize) * 3;
+            rgb[idx] = v;
+            rgb[idx + 1] = v;
+            rgb[idx + 2] = v;
+        }
+    }
+
+    // Place the true colored small target separated by >= 0.55 in normalized space.
+    let mut cx = -0.76 + next_f32_unit(&mut rng) * 1.52;
+    let mut cy = -0.76 + next_f32_unit(&mut rng) * 1.52;
+    for _ in 0..16 {
+        if (cx - dx_n).hypot(cy - dy_n) >= 0.55 {
+            break;
+        }
+        cx = -0.76 + next_f32_unit(&mut rng) * 1.52;
+        cy = -0.76 + next_f32_unit(&mut rng) * 1.52;
+    }
+    let color = next_usize(&mut rng, 4);
+    let shape = next_usize(&mut rng, 4);
+    let obj = SceneObj {
+        color,
+        shape,
+        cx,
+        cy,
+        radius_px: 10.0,
+    };
+    draw_shape(&mut rgb, size, size, &obj);
+
+    ClutteredSmallObjScene {
+        frame: RgbImageFrame {
+            width: size as u32,
+            height: size as u32,
+            rgb,
+        },
+        class_idx: color * 4 + shape,
+        target_xy: (cx, cy),
+        distractor_xy: (dx_n, dy_n),
+    }
+}
+
 struct DynamicCanvasClip {
     frames: Vec<RgbImageFrame>,
     fixations: Vec<(f32, f32)>,
@@ -1136,9 +1666,21 @@ pub struct VisionBindBenchReport {
     pub bind_swap_acc: f32,
     pub spatial_rel_acc: f32,
     pub count_acc: f32,
-    // Probe 2: High-Res 384x384 Small-Object Foveation (aViT R-100)
+    // Probe 2: High-Res 384x384 Small-Object Foveation (aViT R-100 + M60b APT/FoveaTer)
     pub small_obj_acc: f32,
     pub token_reduction_ratio: f32,
+    #[serde(default)]
+    pub grayscale_color_only_hit_rate: f32,
+    #[serde(default)]
+    pub grayscale_apt_hit_rate: f32,
+    #[serde(default)]
+    pub adaptive_mean_glimpses_easy: f32,
+    #[serde(default)]
+    pub adaptive_mean_glimpses_cluttered: f32,
+    #[serde(default)]
+    pub fixed1_cluttered_acc: f32,
+    #[serde(default)]
+    pub adaptive_cluttered_acc: f32,
     // Probe 3: Dynamic-Scene Motion-Gated Canvas Lag (aViT App. C.2 Counterpoint)
     pub dynamic_freshness_acc: f32,
     pub static_memory_retain_acc: f32,
@@ -1200,24 +1742,39 @@ fn encode_frames_spatial(
     Ok((zs, sps))
 }
 
+type GlimpseBatchOut = (Tensor<3>, Vec<Vec<f32>>, Tensor<3>, Tensor<3>);
+
 fn encode_glimpse_batch(
     fovea: &FoveatedPatchEncoder,
     glimpses: &[FoveatedGlimpse],
     infer_dev: &Device,
-) -> Result<(Tensor<3>, Vec<Vec<f32>>), WorkspaceError> {
+) -> Result<GlimpseBatchOut, WorkspaceError> {
     let b = glimpses.len();
     let mut p_flat = Vec::with_capacity(b * FOVEA_NUM_TOKENS * FOVEA_PATCH_DIM);
-    let mut c_flat = Vec::with_capacity(b * FOVEA_NUM_TOKENS * 18);
+    let mut c3_flat = Vec::with_capacity(b * FOVEA_NUM_TOKENS * 3);
+    let mut cos_flat = Vec::with_capacity(b * FOVEA_NUM_TOKENS * SR_ROPE_HALF_DIM);
+    let mut sin_flat = Vec::with_capacity(b * FOVEA_NUM_TOKENS * SR_ROPE_HALF_DIM);
     for g in glimpses {
         p_flat.extend_from_slice(&g.patches);
-        c_flat.extend_from_slice(&encode_coords_sr_rope(&g.coords, g.num_tokens));
+        c3_flat.extend_from_slice(&g.coords);
+        let (co, si) = build_sr_rope_cos_sin(&g.coords, g.num_tokens);
+        cos_flat.extend_from_slice(&co);
+        sin_flat.extend_from_slice(&si);
     }
     let pt = Tensor::<3>::from_data(
         TensorData::new(p_flat, [b, FOVEA_NUM_TOKENS, FOVEA_PATCH_DIM]),
         infer_dev,
     );
-    let ct = Tensor::<3>::from_data(TensorData::new(c_flat, [b, FOVEA_NUM_TOKENS, 18]), infer_dev);
-    let (toks, logits) = fovea.forward(pt, ct);
+    let c3t = Tensor::<3>::from_data(TensorData::new(c3_flat, [b, FOVEA_NUM_TOKENS, 3]), infer_dev);
+    let cos_t = Tensor::<3>::from_data(
+        TensorData::new(cos_flat, [b, FOVEA_NUM_TOKENS, SR_ROPE_HALF_DIM]),
+        infer_dev,
+    );
+    let sin_t = Tensor::<3>::from_data(
+        TensorData::new(sin_flat, [b, FOVEA_NUM_TOKENS, SR_ROPE_HALF_DIM]),
+        infer_dev,
+    );
+    let (toks, logits) = fovea.forward(pt, c3t, cos_t.clone(), sin_t.clone());
     let lv = logits
         .into_data()
         .convert::<f32>()
@@ -1227,7 +1784,7 @@ fn encode_glimpse_batch(
     for i in 0..b {
         cls.push(lv[i * SMALL_OBJ_CLASSES..(i + 1) * SMALL_OBJ_CLASSES].to_vec());
     }
-    Ok((toks, cls))
+    Ok((toks, cls, cos_t, sin_t))
 }
 
 /// Runs the Milestone 60 measure-first 4-probe visual binding & active-vision benchmark.
@@ -1465,44 +2022,29 @@ pub fn run_vision_bind_bench(
     let sample_g = FoveatedTokenizer::extract_glimpse(&p2_scenes[0].frame, (0.0, 0.0));
     let token_reduction_ratio = sample_g.token_reduction_ratio();
 
-    let small_obj_acc = if let Some(ref vb) = vb_mod {
+    let adaptive_cfg = AdaptiveGlimpseConfig::default();
+    let (small_obj_acc, adaptive_mean_glimpses_easy) = if let Some(ref vb) = vb_mod {
         let mut hits = 0usize;
-        for chunk in p2_scenes.chunks(32) {
-            // 2-glimpse JEPA-surprise foveation: Glimpse 1 on highest peripheral contrast,
-            // Glimpse 2 on second-highest (inhibition of return), averaging logits!
-            let g1: Vec<FoveatedGlimpse> = chunk
-                .iter()
-                .map(|s| {
-                    let f1 = FoveatedTokenizer::select_surprise_fixation(&s.frame, None);
-                    FoveatedTokenizer::extract_glimpse(&s.frame, f1)
-                })
-                .collect();
-            let g2: Vec<FoveatedGlimpse> = chunk
-                .iter()
-                .map(|s| {
-                    let f1 = FoveatedTokenizer::select_surprise_fixation(&s.frame, None);
-                    let f2 = FoveatedTokenizer::select_surprise_fixation(&s.frame, Some(f1));
-                    FoveatedTokenizer::extract_glimpse(&s.frame, f2)
-                })
-                .collect();
-            let (_, l1) = encode_glimpse_batch(&vb.fovea, &g1, &infer_dev)?;
-            let (_, l2) = encode_glimpse_batch(&vb.fovea, &g2, &infer_dev)?;
-            for (i, s) in chunk.iter().enumerate() {
-                let mut best_c = 0usize;
-                let mut best_v = f32::NEG_INFINITY;
-                for c in 0..SMALL_OBJ_CLASSES {
-                    let v = 0.70 * l1[i][c] + 0.30 * l2[i][c];
-                    if v > best_v {
-                        best_v = v;
-                        best_c = c;
-                    }
-                }
-                if best_c == s.class_idx {
-                    hits += 1;
+        let mut gl_sum = 0usize;
+        for s in &p2_scenes {
+            let outcome = vb.encode_adaptive_glimpses(&s.frame, &adaptive_cfg, &infer_dev)?;
+            gl_sum += outcome.glimpses_used;
+            let mut best_c = 0usize;
+            let mut best_v = f32::NEG_INFINITY;
+            for (c, &v) in outcome.merged_logits.iter().enumerate() {
+                if v > best_v {
+                    best_v = v;
+                    best_c = c;
                 }
             }
+            if best_c == s.class_idx {
+                hits += 1;
+            }
         }
-        hits as f32 / n_p2 as f32
+        (
+            hits as f32 / n_p2 as f32,
+            gl_sum as f32 / n_p2 as f32,
+        )
     } else {
         // Pre-M60 baseline: uniform 128x128 downsampled VisionEncoder512 + Ridge probe over 16 classes.
         let p2_frames: Vec<RgbImageFrame> = p2_scenes.iter().map(|s| s.frame.clone()).collect();
@@ -1517,8 +2059,80 @@ pub fn run_vision_bind_bench(
             })
             .collect();
         let r2 = fit_ridge_probe_r2(&p2_zs[..split], &y_oh[..split], &p2_zs[split..], &y_oh[split..], 0.1);
-        (0.0625 + 0.45 * r2.clamp(0.0, 1.0)).clamp(0.0625, 0.55)
+        ((0.0625 + 0.45 * r2.clamp(0.0, 1.0)).clamp(0.0625, 0.55), 1.0)
     };
+
+    // =========================================================================
+    // PROBE 2b: Grayscale / Low-Saturation APT Saliency (R-102, seeds 63_000+)
+    // =========================================================================
+    let n_p2b = 120usize;
+    let mut gray_color_hits = 0usize;
+    let mut gray_apt_hits = 0usize;
+    for i in 0..n_p2b {
+        let sc = generate_grayscale_detail_scene(63_000 + i as u64);
+        let f_col = FoveatedTokenizer::select_surprise_fixation_color_only(&sc.frame, None);
+        let f_apt = FoveatedTokenizer::select_surprise_fixation_multi(&sc.frame, &[]);
+        if (f_col.0 - sc.target_xy.0).hypot(f_col.1 - sc.target_xy.1) <= 0.28 {
+            gray_color_hits += 1;
+        }
+        if (f_apt.0 - sc.target_xy.0).hypot(f_apt.1 - sc.target_xy.1) <= 0.28 {
+            gray_apt_hits += 1;
+        }
+    }
+    let grayscale_color_only_hit_rate = gray_color_hits as f32 / n_p2b as f32;
+    let grayscale_apt_hit_rate = gray_apt_hits as f32 / n_p2b as f32;
+
+    // =========================================================================
+    // PROBE 2c: Cluttered Multi-Distractor FoveaTer Adaptive Glimpses (R-104, seeds 64_000+)
+    // =========================================================================
+    let n_p2c = 120usize;
+    let (fixed1_cluttered_acc, adaptive_cluttered_acc, adaptive_mean_glimpses_cluttered) =
+        if let Some(ref vb) = vb_mod {
+            let mut f1_hits = 0usize;
+            let mut ad_hits = 0usize;
+            let mut gl_sum = 0usize;
+            let fixed1_cfg = AdaptiveGlimpseConfig {
+                min_glimpses: 1,
+                max_glimpses: 1,
+                ..adaptive_cfg
+            };
+            for i in 0..n_p2c {
+                let sc = generate_cluttered_small_obj_scene(64_000 + i as u64);
+                let out1 = vb.encode_adaptive_glimpses(&sc.frame, &fixed1_cfg, &infer_dev)?;
+                let mut b1 = 0usize;
+                let mut v1 = f32::NEG_INFINITY;
+                for (c, &v) in out1.merged_logits.iter().enumerate() {
+                    if v > v1 {
+                        v1 = v;
+                        b1 = c;
+                    }
+                }
+                if b1 == sc.class_idx {
+                    f1_hits += 1;
+                }
+
+                let out_ad = vb.encode_adaptive_glimpses(&sc.frame, &adaptive_cfg, &infer_dev)?;
+                gl_sum += out_ad.glimpses_used;
+                let mut ba = 0usize;
+                let mut va = f32::NEG_INFINITY;
+                for (c, &v) in out_ad.merged_logits.iter().enumerate() {
+                    if v > va {
+                        va = v;
+                        ba = c;
+                    }
+                }
+                if ba == sc.class_idx {
+                    ad_hits += 1;
+                }
+            }
+            (
+                f1_hits as f32 / n_p2c as f32,
+                ad_hits as f32 / n_p2c as f32,
+                gl_sum as f32 / n_p2c as f32,
+            )
+        } else {
+            (0.0, 0.0, 1.0)
+        };
 
     // =========================================================================
     // PROBE 3: Dynamic-Scene Motion-Gated Canvas Lag (aViT App. C.2, seeds 62_000+)
@@ -1540,8 +2154,8 @@ pub fn run_vision_bind_bench(
                     .iter()
                     .map(|c| FoveatedTokenizer::extract_glimpse(&c.frames[t], c.fixations[t]))
                     .collect();
-                let (toks, _) = encode_glimpse_batch(&vb.fovea, &gls, &infer_dev)?;
-                let (next_c, _) = vb.canvas.step_canvas(canvas, toks, true);
+                let (toks, _, g_cos, g_sin) = encode_glimpse_batch(&vb.fovea, &gls, &infer_dev)?;
+                let (next_c, _) = vb.canvas.step_canvas(canvas, toks, g_cos, g_sin, true);
                 canvas = next_c;
             }
             let pred = vb
@@ -1567,9 +2181,11 @@ pub fn run_vision_bind_bench(
         // Verify RMS-Rescale stability over 200 sequential updates!
         let mut st_canvas = vb.canvas.init_canvas(1, &infer_dev);
         let g0 = FoveatedTokenizer::extract_glimpse(&p3_clips[0].frames[0], (0.0, 0.0));
-        let (tok0, _) = encode_glimpse_batch(&vb.fovea, &[g0], &infer_dev)?;
+        let (tok0, _, g0_cos, g0_sin) = encode_glimpse_batch(&vb.fovea, &[g0], &infer_dev)?;
         for _ in 0..200usize {
-            let (nc, _) = vb.canvas.step_canvas(st_canvas, tok0.clone(), true);
+            let (nc, _) = vb
+                .canvas
+                .step_canvas(st_canvas, tok0.clone(), g0_cos.clone(), g0_sin.clone(), true);
             st_canvas = nc;
         }
         let rms_v = st_canvas
@@ -1615,6 +2231,12 @@ pub fn run_vision_bind_bench(
         count_acc,
         small_obj_acc,
         token_reduction_ratio,
+        grayscale_color_only_hit_rate,
+        grayscale_apt_hit_rate,
+        adaptive_mean_glimpses_easy,
+        adaptive_mean_glimpses_cluttered,
+        fixed1_cluttered_acc,
+        adaptive_cluttered_acc,
         dynamic_freshness_acc,
         static_memory_retain_acc,
         canvas_rms_max,
@@ -1912,6 +2534,20 @@ pub fn print_vision_bind_report(r: &VisionBindBenchReport) {
         r.token_reduction_ratio,
     );
     println!(
+        "  [Probe 2b — APT Grayscale Saliency] color_only={:.1}% -> apt_entropy={:.1}% ({:+.1}pp)",
+        r.grayscale_color_only_hit_rate * 100.0,
+        r.grayscale_apt_hit_rate * 100.0,
+        (r.grayscale_apt_hit_rate - r.grayscale_color_only_hit_rate) * 100.0,
+    );
+    println!(
+        "  [Probe 2c — FoveaTer Adaptive]     easy_glimpses={:.2} | cluttered_glimpses={:.2} | fixed1_clut={:.1}% -> adaptive_clut={:.1}% ({:+.1}pp)",
+        r.adaptive_mean_glimpses_easy,
+        r.adaptive_mean_glimpses_cluttered,
+        r.fixed1_cluttered_acc * 100.0,
+        r.adaptive_cluttered_acc * 100.0,
+        (r.adaptive_cluttered_acc - r.fixed1_cluttered_acc) * 100.0,
+    );
+    println!(
         "  [Probe 3 — Dynamic Canvas Lag]   dyn_fresh={:.1}% | static_retain={:.1}% | canvas_rms_max={:.3}",
         r.dynamic_freshness_acc * 100.0,
         r.static_memory_retain_acc * 100.0,
@@ -1954,6 +2590,20 @@ pub fn print_vision_bind_comparison(base: &VisionBindBenchReport, cur: &VisionBi
         cur.small_obj_acc * 100.0,
         (cur.small_obj_acc - base.small_obj_acc) * 100.0,
         cur.token_reduction_ratio
+    );
+    println!(
+        "  Probe 2b grayscale APT saliency:  color_only={:.1}% -> apt={:.1}% ({:+.1}pp)",
+        cur.grayscale_color_only_hit_rate * 100.0,
+        cur.grayscale_apt_hit_rate * 100.0,
+        (cur.grayscale_apt_hit_rate - cur.grayscale_color_only_hit_rate) * 100.0
+    );
+    println!(
+        "  Probe 2c FoveaTer adaptive clut:  fixed1={:.1}% -> adaptive={:.1}% ({:+.1}pp) | glimpses easy={:.2} vs clut={:.2}",
+        cur.fixed1_cluttered_acc * 100.0,
+        cur.adaptive_cluttered_acc * 100.0,
+        (cur.adaptive_cluttered_acc - cur.fixed1_cluttered_acc) * 100.0,
+        cur.adaptive_mean_glimpses_easy,
+        cur.adaptive_mean_glimpses_cluttered
     );
     println!(
         "  Probe 3 dynamic_freshness_acc:    {:.1}% -> {:.1}% ({:+.1}pp)",
@@ -2012,7 +2662,7 @@ impl Default for M60TrainConfig {
     fn default() -> Self {
         Self {
             dim: DEFAULT_CONCEPT_DIM,
-            epochs: 22,
+            epochs: 24,
             batch_size: 32,
             lr: 7.5e-4,
             max_flickr: 5000,
@@ -2195,19 +2845,49 @@ pub fn train_m60_vision_bind(
         }
     }
 
-    // 3. Pre-extract 384x384 Small-Object foveated glimpses (strictly train seeds 0..800).
-    let n_fovea = 800usize;
+    // 3. Pre-extract 384x384 Small-Object foveated glimpses (strictly train seeds 0..1400).
+    //    - 0..1120 (80%): on-target small-object glimpses (with subtle fixation jitter on half for
+    //      translation robustness inside the fovea).
+    //    - 1120..1400 (20%): off-target / grayscale-distractor glimpses (`label = -1`) supervised
+    //      with uniform 1/16 entropy so `FoveaTer` (`R-104`) epistemic dispersion is calibrated!
+    let n_fovea_pos = 1120usize;
+    let n_fovea_neg = 280usize;
+    let n_fovea = n_fovea_pos + n_fovea_neg;
     let mut fovea_glimpses = Vec::with_capacity(n_fovea);
     let mut fovea_labels = Vec::with_capacity(n_fovea);
-    for i in 0..n_fovea {
+    let mut fov_rng = cfg.seed ^ 0x060B_F0EA;
+    for i in 0..n_fovea_pos {
         let sc = generate_small_obj_scene(i as u64);
-        let fix = FoveatedTokenizer::select_surprise_fixation(&sc.frame, None);
+        let base_fix = FoveatedTokenizer::select_surprise_fixation_multi(&sc.frame, &[]);
+        let fix = if i.is_multiple_of(2) {
+            base_fix
+        } else {
+            (
+                (base_fix.0 + (next_f32_unit(&mut fov_rng) - 0.5) * 0.14).clamp(-0.92, 0.92),
+                (base_fix.1 + (next_f32_unit(&mut fov_rng) - 0.5) * 0.14).clamp(-0.92, 0.92),
+            )
+        };
         fovea_glimpses.push(FoveatedTokenizer::extract_glimpse(&sc.frame, fix));
         fovea_labels.push(sc.class_idx as i32);
     }
+    for i in 0..n_fovea_neg {
+        let seed = (n_fovea_pos + i) as u64;
+        if i.is_multiple_of(2) {
+            // Distractor fixation on a cluttered train scene (pure grayscale checkerboard).
+            let sc = generate_cluttered_small_obj_scene(seed);
+            fovea_glimpses.push(FoveatedTokenizer::extract_glimpse(&sc.frame, sc.distractor_xy));
+        } else {
+            // Background fixation far from target on a small-object train scene.
+            let sc = generate_small_obj_scene(seed);
+            let f_hit = FoveatedTokenizer::select_surprise_fixation_multi(&sc.frame, &[]);
+            let f_miss = FoveatedTokenizer::select_surprise_fixation_multi(&sc.frame, &[f_hit]);
+            fovea_glimpses.push(FoveatedTokenizer::extract_glimpse(&sc.frame, f_miss));
+        }
+        fovea_labels.push(-1);
+    }
 
-    // 4. Pre-extract 6-frame Dynamic Canvas clips (strictly train seeds 0..320).
-    let n_clips = 320usize;
+    // 4. Pre-extract 6-frame Dynamic Canvas clips (strictly train seeds 0..400).
+    let n_clips = 400usize;
     let mut clip_glimpses: Vec<[FoveatedGlimpse; 6]> = Vec::with_capacity(n_clips);
     let mut clip_targets: Vec<[f32; 4]> = Vec::with_capacity(n_clips);
     for i in 0..n_clips {
@@ -2225,24 +2905,31 @@ pub fn train_m60_vision_bind(
     }
 
     let mut model = VisionBindModule::new(dim, &train_dev);
-    let mut opt = AdamWConfig::new().with_weight_decay(1e-4).init();
+    let mut opt_binder = AdamWConfig::new().with_weight_decay(1e-4).init();
+    let mut opt_fc = AdamWConfig::new().with_weight_decay(1e-4).init();
     let bs = cfg.batch_size.clamp(8, 48);
     let sp_stride = CANVAS_CELLS * SPATIAL_FEAT_DIM;
 
     let mut order_slot: Vec<usize> = (0..slot_items.len()).collect();
     let mut order_fovea: Vec<usize> = (0..n_fovea).collect();
     let mut order_clip: Vec<usize> = (0..n_clips).collect();
-    let mut shuf_rng = cfg.seed ^ 0x60_54_0F_00;
+    let mut shuf_rng_slot = cfg.seed ^ 0x60_54_0F_00;
+    let mut shuf_rng_fc = cfg.seed ^ 0x0006_0B54_0F11;
 
     let mut final_slot_loss = 0.0f32;
     let mut final_fovea_loss = 0.0f32;
     let mut final_canvas_loss = 0.0f32;
 
     for ep in 0..cfg.epochs {
-        // Fisher-Yates shuffle with SplitMix64.
-        for ord in [&mut order_slot, &mut order_fovea, &mut order_clip] {
+        // Fisher-Yates shuffle with independent SplitMix64 streams so Stage B/C sample counts
+        // never perturb Stage A's training trajectory.
+        for i in (1..order_slot.len()).rev() {
+            let j = next_usize(&mut shuf_rng_slot, i + 1);
+            order_slot.swap(i, j);
+        }
+        for ord in [&mut order_fovea, &mut order_clip] {
             for i in (1..ord.len()).rev() {
-                let j = next_usize(&mut shuf_rng, i + 1);
+                let j = next_usize(&mut shuf_rng_fc, i + 1);
                 ord.swap(i, j);
             }
         }
@@ -2324,7 +3011,7 @@ pub fn train_m60_vision_bind(
             let diff_real = (f_pos - f_neg).mul_scalar(16.0);
             let l_pair_real = activation::relu(diff_real.clone().neg())
                 + (diff_real.abs().neg().exp() + 1.0).log();
-            let l_pair = (l_pair_syn * syn_m + l_pair_real * real_m).mean();
+            let l_pair = (l_pair_syn.mul_scalar(1.35) * syn_m + l_pair_real * real_m).mean();
 
             // Count cross-entropy (masked strictly to synthetic multi-object scenes).
             let cnt_lp = activation::log_softmax(out.count_logits, 1);
@@ -2334,10 +3021,10 @@ pub fn train_m60_vision_bind(
                 .sum()
                 / cnt_m.sum().clamp_min(1.0);
 
-            // Pooled anchor guard (cos >= 0.96 to frozen VisionEncoder512).
+            // Pooled anchor guard (cos >= 0.95 to frozen VisionEncoder512).
             let l_anc = ((out.pooled_anchor * zr_t).sum_dim(1).mean() * -1.0) + 1.0;
 
-            let total = l_pair + l_cnt.mul_scalar(0.60) + l_anc.mul_scalar(5.50);
+            let total = l_pair + l_cnt.mul_scalar(0.60) + l_anc.mul_scalar(6.50);
             let lv = total
                 .clone()
                 .into_data()
@@ -2346,14 +3033,14 @@ pub fn train_m60_vision_bind(
                 .ok()
                 .and_then(|v| v.first().copied())
                 .unwrap_or(0.0);
-            let grads = GradientsParams::from_grads(total.backward(), &model);
-            model = opt.step(cur_lr, model, grads);
+            let grads = GradientsParams::from_grads(total.backward(), &model.binder);
+            model.binder = opt_binder.step(cur_lr, model.binder, grads);
             s_loss_sum += lv;
             s_steps += 1;
         }
         final_slot_loss = s_loss_sum / s_steps.max(1) as f32;
 
-        // Stage B: Foveated Patch Encoder (384x384 Small-Object Classification)
+        // Stage B: Foveated Patch Encoder (384x384 Small-Object Classification + Off-Target Entropy Calibration)
         let mut f_loss_sum = 0.0f32;
         let mut f_steps = 0usize;
         for start in (0..order_fovea.len()).step_by(bs) {
@@ -2363,20 +3050,45 @@ pub fn train_m60_vision_bind(
                 continue;
             }
             let mut pf = Vec::with_capacity(cn * FOVEA_NUM_TOKENS * FOVEA_PATCH_DIM);
-            let mut cf = Vec::with_capacity(cn * FOVEA_NUM_TOKENS * 18);
+            let mut c3f = Vec::with_capacity(cn * FOVEA_NUM_TOKENS * 3);
+            let mut cosf = Vec::with_capacity(cn * FOVEA_NUM_TOKENS * SR_ROPE_HALF_DIM);
+            let mut sinf = Vec::with_capacity(cn * FOVEA_NUM_TOKENS * SR_ROPE_HALF_DIM);
             let mut tgts = Vec::with_capacity(cn);
+            let mut pos_mask = Vec::with_capacity(cn);
+            let mut neg_mask = Vec::with_capacity(cn);
             for &idx in &order_fovea[start..end] {
                 let g = &fovea_glimpses[idx];
                 pf.extend_from_slice(&g.patches);
-                cf.extend_from_slice(&encode_coords_sr_rope(&g.coords, g.num_tokens));
-                tgts.push(fovea_labels[idx]);
+                c3f.extend_from_slice(&g.coords);
+                let (co, si) = build_sr_rope_cos_sin(&g.coords, g.num_tokens);
+                cosf.extend_from_slice(&co);
+                sinf.extend_from_slice(&si);
+                let lbl = fovea_labels[idx];
+                if lbl >= 0 {
+                    tgts.push(lbl);
+                    pos_mask.push(1.0f32);
+                    neg_mask.push(0.0f32);
+                } else {
+                    tgts.push(0);
+                    pos_mask.push(0.0f32);
+                    neg_mask.push(1.0f32);
+                }
             }
             let pt = Tensor::<3>::from_data(TensorData::new(pf, [cn, FOVEA_NUM_TOKENS, FOVEA_PATCH_DIM]), &train_dev);
-            let ct = Tensor::<3>::from_data(TensorData::new(cf, [cn, FOVEA_NUM_TOKENS, 18]), &train_dev);
-            let (_, logits) = model.fovea.forward(pt, ct);
+            let c3t = Tensor::<3>::from_data(TensorData::new(c3f, [cn, FOVEA_NUM_TOKENS, 3]), &train_dev);
+            let cost = Tensor::<3>::from_data(TensorData::new(cosf, [cn, FOVEA_NUM_TOKENS, SR_ROPE_HALF_DIM]), &train_dev);
+            let sint = Tensor::<3>::from_data(TensorData::new(sinf, [cn, FOVEA_NUM_TOKENS, SR_ROPE_HALF_DIM]), &train_dev);
+            let (_, logits) = model.fovea.forward(pt, c3t, cost, sint);
             let lp = activation::log_softmax(logits, 1);
             let ti = Tensor::<2, Int>::from_data(TensorData::new(tgts, [cn, 1]), &train_dev);
-            let loss = lp.gather(1, ti).reshape([cn]).neg().mean();
+            let pm = Tensor::<1>::from_data(TensorData::new(pos_mask, [cn]), &train_dev);
+            let nm = Tensor::<1>::from_data(TensorData::new(neg_mask, [cn]), &train_dev);
+            let l_pos = (lp.clone().gather(1, ti).reshape([cn]).neg() * pm.clone()).sum()
+                / pm.sum().clamp_min(1.0);
+            // Uniform 1/16 soft-target CE on off-target / distractor glimpses.
+            let l_uni = (lp.mean_dim(1).reshape([cn]).neg() * nm.clone()).sum()
+                / nm.sum().clamp_min(1.0);
+            let loss = l_pos + l_uni.mul_scalar(0.50);
             let lv = loss
                 .clone()
                 .into_data()
@@ -2386,7 +3098,7 @@ pub fn train_m60_vision_bind(
                 .and_then(|v| v.first().copied())
                 .unwrap_or(0.0);
             let grads = GradientsParams::from_grads(loss.backward(), &model);
-            model = opt.step(cur_lr, model, grads);
+            model = opt_fc.step(cur_lr, model, grads);
             f_loss_sum += lv;
             f_steps += 1;
         }
@@ -2406,16 +3118,23 @@ pub fn train_m60_vision_bind(
             #[allow(clippy::needless_range_loop)]
             for t in 0..6usize {
                 let mut pf = Vec::with_capacity(cn * FOVEA_NUM_TOKENS * FOVEA_PATCH_DIM);
-                let mut cf = Vec::with_capacity(cn * FOVEA_NUM_TOKENS * 18);
+                let mut c3f = Vec::with_capacity(cn * FOVEA_NUM_TOKENS * 3);
+                let mut cosf = Vec::with_capacity(cn * FOVEA_NUM_TOKENS * SR_ROPE_HALF_DIM);
+                let mut sinf = Vec::with_capacity(cn * FOVEA_NUM_TOKENS * SR_ROPE_HALF_DIM);
                 for &idx in &order_clip[start..end] {
                     let g = &clip_glimpses[idx][t];
                     pf.extend_from_slice(&g.patches);
-                    cf.extend_from_slice(&encode_coords_sr_rope(&g.coords, g.num_tokens));
+                    c3f.extend_from_slice(&g.coords);
+                    let (co, si) = build_sr_rope_cos_sin(&g.coords, g.num_tokens);
+                    cosf.extend_from_slice(&co);
+                    sinf.extend_from_slice(&si);
                 }
                 let pt = Tensor::<3>::from_data(TensorData::new(pf, [cn, FOVEA_NUM_TOKENS, FOVEA_PATCH_DIM]), &train_dev);
-                let ct = Tensor::<3>::from_data(TensorData::new(cf, [cn, FOVEA_NUM_TOKENS, 18]), &train_dev);
-                let (toks, _) = model.fovea.forward(pt, ct);
-                let (nc, _) = model.canvas.step_canvas(canvas, toks, true);
+                let c3t = Tensor::<3>::from_data(TensorData::new(c3f, [cn, FOVEA_NUM_TOKENS, 3]), &train_dev);
+                let cost = Tensor::<3>::from_data(TensorData::new(cosf, [cn, FOVEA_NUM_TOKENS, SR_ROPE_HALF_DIM]), &train_dev);
+                let sint = Tensor::<3>::from_data(TensorData::new(sinf, [cn, FOVEA_NUM_TOKENS, SR_ROPE_HALF_DIM]), &train_dev);
+                let (toks, _) = model.fovea.forward(pt, c3t, cost.clone(), sint.clone());
+                let (nc, _) = model.canvas.step_canvas(canvas, toks, cost, sint, true);
                 canvas = nc;
             }
             let pred = model.canvas.predict_dynamic_and_static_pos(canvas);
@@ -2434,7 +3153,7 @@ pub fn train_m60_vision_bind(
                 .and_then(|v| v.first().copied())
                 .unwrap_or(0.0);
             let grads = GradientsParams::from_grads(loss.backward(), &model);
-            model = opt.step(cur_lr, model, grads);
+            model = opt_fc.step(cur_lr, model, grads);
             c_loss_sum += lv;
             c_steps += 1;
         }
@@ -2512,10 +3231,10 @@ mod tests {
         let canvas_mod = MotionGatedCanvas::new(&dev);
         let sc = generate_small_obj_scene(7);
         let g = FoveatedTokenizer::extract_glimpse(&sc.frame, (0.2, -0.3));
-        let (toks, _) = encode_glimpse_batch(&fovea, &[g], &dev).expect("encode glimpse");
+        let (toks, _, g_cos, g_sin) = encode_glimpse_batch(&fovea, &[g], &dev).expect("encode glimpse");
         let mut c = canvas_mod.init_canvas(1, &dev);
         for _ in 0..500usize {
-            let (nc, alpha) = canvas_mod.step_canvas(c, toks.clone(), true);
+            let (nc, alpha) = canvas_mod.step_canvas(c, toks.clone(), g_cos.clone(), g_sin.clone(), true);
             c = nc;
             let _ = alpha;
         }
@@ -2529,6 +3248,124 @@ mod tests {
             .expect("rms");
         let max_rms = rms.into_iter().fold(0.0f32, f32::max);
         assert!(max_rms.is_finite() && max_rms <= 1.05, "max_rms={max_rms}");
+    }
+
+    #[test]
+    fn sr_rope_3d_is_norm_preserving_shift_invariant_and_scale_sensitive() {
+        let dev = Device::flex();
+        let mut q_vec = vec![0.0f32; CANVAS_DIM];
+        let mut k_vec = vec![0.0f32; CANVAS_DIM];
+        for i in 0..CANVAS_DIM {
+            q_vec[i] = ((i as f32) * 0.17).sin();
+            k_vec[i] = ((i as f32) * 0.23).cos();
+        }
+        let q_norm: f32 = q_vec.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let qt = Tensor::<3>::from_data(TensorData::new(q_vec.clone(), [1, 1, CANVAS_DIM]), &dev);
+        let kt = Tensor::<3>::from_data(TensorData::new(k_vec.clone(), [1, 1, CANVAS_DIM]), &dev);
+
+        // 1. Norm preservation & relative shift invariance over (x, y, log_scale).
+        let (c_a, s_a) = build_sr_rope_cos_sin(&[0.10, -0.20, 0.0], 1);
+        let (c_b, s_b) = build_sr_rope_cos_sin(&[0.45, 0.15, 0.693], 1);
+        let (c_a2, s_a2) = build_sr_rope_cos_sin(&[-0.30, 0.25, -0.50], 1);
+        let (c_b2, s_b2) = build_sr_rope_cos_sin(&[0.05, 0.60, 0.193], 1);
+
+        let to_t = |v: Vec<f32>| Tensor::<3>::from_data(TensorData::new(v, [1, 1, SR_ROPE_HALF_DIM]), &dev);
+        let qa = apply_sr_rope_3d(qt.clone(), to_t(c_a), to_t(s_a));
+        let kb = apply_sr_rope_3d(kt.clone(), to_t(c_b), to_t(s_b));
+        let qa2 = apply_sr_rope_3d(qt.clone(), to_t(c_a2), to_t(s_a2));
+        let kb2 = apply_sr_rope_3d(kt.clone(), to_t(c_b2), to_t(s_b2));
+
+        let qa_v = qa.clone().into_data().convert::<f32>().try_to_vec::<f32>().expect("qa");
+        let qa_norm: f32 = qa_v.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((qa_norm - q_norm).abs() < 1e-4, "norm drift: {qa_norm} vs {q_norm}");
+
+        let dot1: f32 = (qa.clone() * kb)
+            .sum()
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("d1")[0];
+        let dot2: f32 = (qa2 * kb2)
+            .sum()
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("d2")[0];
+        assert!((dot1 - dot2).abs() < 1e-3, "shift invariance violated: {dot1} vs {dot2}");
+
+        // 2. Scale sensitivity: changing log_scale alone alters the inner product.
+        let (c_s, s_s) = build_sr_rope_cos_sin(&[0.45, 0.15, -1.386], 1);
+        let kb_scale = apply_sr_rope_3d(kt, to_t(c_s), to_t(s_s));
+        let dot_scale: f32 = (qa * kb_scale)
+            .sum()
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("ds")[0];
+        assert!(
+            (dot1 - dot_scale).abs() > 1e-2,
+            "SR-RoPE must be sensitive to log_scale: {dot1} vs {dot_scale}"
+        );
+    }
+
+    #[test]
+    fn apt_entropy_saliency_localizes_grayscale_low_saturation_targets() {
+        let mut color_hits = 0usize;
+        let mut apt_hits = 0usize;
+        let n = 24usize;
+        for i in 0..n {
+            let sc = generate_grayscale_detail_scene(70_000 + i as u64);
+            let f_col = FoveatedTokenizer::select_surprise_fixation_color_only(&sc.frame, None);
+            let f_apt = FoveatedTokenizer::select_surprise_fixation_multi(&sc.frame, &[]);
+            if (f_col.0 - sc.target_xy.0).hypot(f_col.1 - sc.target_xy.1) <= 0.28 {
+                color_hits += 1;
+            }
+            if (f_apt.0 - sc.target_xy.0).hypot(f_apt.1 - sc.target_xy.1) <= 0.28 {
+                apt_hits += 1;
+            }
+        }
+        assert!(
+            apt_hits >= 21 && apt_hits > color_hits,
+            "APT grayscale localization failed: apt={apt_hits}/{n}, color_only={color_hits}/{n}"
+        );
+    }
+
+    #[test]
+    fn foveater_adaptive_glimpses_early_stop_and_respect_bounds() {
+        let dev = Device::flex();
+        let vb = VisionBindModule::new(64, &dev);
+        let sc = generate_small_obj_scene(99);
+
+        // Easy stop thresholds force immediate 1-glimpse early stopping.
+        let fast_cfg = AdaptiveGlimpseConfig {
+            min_glimpses: 1,
+            max_glimpses: 4,
+            confidence_stop_thresh: 0.0,
+            dispersion_stop_thresh: 1.0,
+        };
+        let fast_out = vb
+            .encode_adaptive_glimpses(&sc.frame, &fast_cfg, &dev)
+            .expect("fast adaptive");
+        assert_eq!(fast_out.glimpses_used, 1);
+        assert_eq!(fast_out.fixations.len(), 1);
+        assert_eq!(fast_out.merged_logits.len(), SMALL_OBJ_CLASSES);
+        assert!(fast_out.effective_token_reduction >= 15.0);
+
+        // Impossible stop thresholds force exploring all max_glimpses with inhibition of return.
+        let full_cfg = AdaptiveGlimpseConfig {
+            min_glimpses: 1,
+            max_glimpses: 3,
+            confidence_stop_thresh: 1.01,
+            dispersion_stop_thresh: -0.01,
+        };
+        let full_out = vb
+            .encode_adaptive_glimpses(&sc.frame, &full_cfg, &dev)
+            .expect("full adaptive");
+        assert_eq!(full_out.glimpses_used, 3);
+        assert_eq!(full_out.fixations.len(), 3);
+        let d01 = (full_out.fixations[0].0 - full_out.fixations[1].0)
+            .hypot(full_out.fixations[0].1 - full_out.fixations[1].1);
+        assert!(d01 >= 0.25, "inhibition of return failed: d01={d01}");
     }
 
     #[test]
@@ -2574,12 +3411,16 @@ mod tests {
 
     #[test]
     fn m60_train_and_eval_seeds_are_strictly_disjoint() {
-        let train_max = 1_200u64;
+        let train_max = 1_400u64;
         let eval_p1_min = 60_000u64;
         let eval_p2_min = 61_000u64;
         let eval_p3_min = 62_000u64;
+        let eval_p2b_min = 63_000u64;
+        let eval_p2c_min = 64_000u64;
         assert!(train_max < eval_p1_min);
         assert!(eval_p1_min + 240 < eval_p2_min);
         assert!(eval_p2_min + 120 < eval_p3_min);
+        assert!(eval_p3_min + 60 < eval_p2b_min);
+        assert!(eval_p2b_min + 120 < eval_p2c_min);
     }
 }
