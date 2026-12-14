@@ -1122,6 +1122,7 @@ impl VramMemoryIndex {
         let vals = vals_t
             .try_into_data()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .convert::<f32>()
             .try_to_vec::<f32>()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
         let idxs = idxs_t
@@ -1179,6 +1180,7 @@ impl VramMemoryIndex {
         let vals = vals_t
             .try_into_data()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .convert::<f32>()
             .try_to_vec::<f32>()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
         let idxs = idxs_t

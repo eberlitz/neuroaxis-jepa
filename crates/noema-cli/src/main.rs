@@ -16837,6 +16837,12 @@ fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
                 }
             }
             "--bf16" => use_bf16 = true,
+            "--optim" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.optimizer = noema_grounding::VocoderOptimizerKind::parse_name(v)?;
+                }
+            }
             other => return Err(format!("unknown option for train-text-vocoder: '{other}'")),
         }
         i += 1;
@@ -16869,8 +16875,11 @@ fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
     };
 
     println!(
-        "=== M57: Training Native BD3-LM TextVocoder ({}d, dtype={dtype_label}, epochs={}) on {:?} ===",
-        cfg.dim, cfg.epochs, device
+        "=== M57: Training Native BD3-LM TextVocoder ({}d, dtype={dtype_label}, optim={}, epochs={}) on {:?} ===",
+        cfg.dim,
+        cfg.optimizer.as_str(),
+        cfg.epochs,
+        device
     );
     let rep = noema_workspace::train_text_vocoder(&memory, &datasets_root, &ckpt_dir, &cfg, &device)
         .map_err(|e| format!("train-text-vocoder failed: {e}"))?;
@@ -17588,6 +17597,12 @@ fn run_train_code_vocoder(args: &[String]) -> Result<(), String> {
             }
             "--bf16" => use_bf16 = true,
             "--warm-start" => cfg.warm_start = true,
+            "--optim" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.optimizer = noema_grounding::VocoderOptimizerKind::parse_name(v)?;
+                }
+            }
             other => return Err(format!("unknown option for train-code-vocoder: '{other}'")),
         }
         i += 1;
@@ -17620,8 +17635,11 @@ fn run_train_code_vocoder(args: &[String]) -> Result<(), String> {
     };
 
     println!(
-        "=== M58: Training Native Grammar-Masked BD3-LM CodeVocoder ({}d, dtype={dtype_label}, epochs={}) on {:?} ===",
-        cfg.dim, cfg.epochs, device
+        "=== M58: Training Native Grammar-Masked BD3-LM CodeVocoder ({}d, dtype={dtype_label}, optim={}, epochs={}) on {:?} ===",
+        cfg.dim,
+        cfg.optimizer.as_str(),
+        cfg.epochs,
+        device
     );
     let rep =
         noema_workspace::train_code_vocoder(&memory, &workspace_root, &ckpt_dir, &cfg, &device)
@@ -18046,8 +18064,13 @@ fn run_bench_backend(args: &[String]) -> Result<(), String> {
     let mut masked_only_lm = false;
     let mut forward_only = false;
     let mut parity_bf16 = false;
+    let mut live_inference = false;
+    let mut optim_ab = false;
     let mut dtype_str = "f32".to_string();
     let mut clip_str = "norm".to_string();
+    let mut optim_str = "adamw".to_string();
+    let mut lr: f64 = 6.0e-4;
+    let mut data_root = default_data_root();
     let mut save_ckpt: Option<PathBuf> = None;
     let mut load_ckpt: Option<PathBuf> = None;
     let mut i = 0usize;
@@ -18093,6 +18116,26 @@ fn run_bench_backend(args: &[String]) -> Result<(), String> {
             "--masked-only-lm" => masked_only_lm = true,
             "--forward-only" => forward_only = true,
             "--parity-bf16" => parity_bf16 = true,
+            "--live-inference" => live_inference = true,
+            "--optim-ab" => optim_ab = true,
+            "--optim" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    optim_str = v.to_ascii_lowercase();
+                }
+            }
+            "--lr" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    lr = v.parse().map_err(|_| format!("invalid --lr '{v}'"))?;
+                }
+            }
+            "--data-root" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    data_root = PathBuf::from(v);
+                }
+            }
             "--save-ckpt" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -18136,6 +18179,12 @@ fn run_bench_backend(args: &[String]) -> Result<(), String> {
     }
     if parity_bf16 {
         return run_bench_backend_parity(&base_dev, &dtype_str);
+    }
+    if live_inference {
+        return run_bench_live_inference(&base_dev, &dtype_str, &data_root, warmup, steps);
+    }
+    if optim_ab {
+        return run_bench_optim_ab(&base_dev, &dtype_str, &optim_str, lr, steps);
     }
     let voc_cfg = noema_grounding::TextVocoderConfig::for_dim(dim);
     let v_size = voc_cfg.vocab_size;
@@ -18365,10 +18414,22 @@ fn run_bench_backend(args: &[String]) -> Result<(), String> {
         "none" => None,
         other => return Err(format!("invalid --clip '{other}' (use norm|value|none)")),
     };
-    let mut opt = noema_grounding::init_fp32_master_adamw(1.0e-2, clip_cfg);
+    let mut opt = match optim_str.as_str() {
+        "adamw" => noema_grounding::init_fp32_master_adamw(1.0e-2, clip_cfg),
+        "adamw-cwd" => noema_grounding::init_fp32_master_adamw_with_cwd(1.0e-2, true, clip_cfg),
+        "muon" => noema_grounding::init_hybrid_normuon(1.0e-2, false, false, clip_cfg),
+        "muon-cwd" => noema_grounding::init_hybrid_normuon(1.0e-2, false, true, clip_cfg),
+        "normuon" => noema_grounding::init_hybrid_normuon(1.0e-2, true, false, clip_cfg),
+        "normuon-cwd" => noema_grounding::init_hybrid_normuon(1.0e-2, true, true, clip_cfg),
+        other => {
+            return Err(format!(
+                "invalid --optim '{other}' (use adamw|adamw-cwd|muon|muon-cwd|normuon|normuon-cwd)"
+            ));
+        }
+    };
 
     println!(
-        "=== Backend Training Micro-Benchmark (TextVocoder 19.5M, dtype={dtype_str}, clip={clip_str}, bs={batch_size}, seq={seq_len}, warmup={warmup}, steps={steps}, profile_stages={profile_stages}, masked_only_lm={masked_only_lm}) ==="
+        "=== Backend Training Micro-Benchmark (TextVocoder 19.5M, optim={optim_str}, lr={lr:.1e}, dtype={dtype_str}, clip={clip_str}, bs={batch_size}, seq={seq_len}, warmup={warmup}, steps={steps}, profile_stages={profile_stages}, masked_only_lm={masked_only_lm}) ==="
     );
     println!("  Device: {base_dev:?} | Params: {param_count} | n_tok={n_tok} (n_masked={n_masked})");
 
@@ -18511,7 +18572,7 @@ fn run_bench_backend(args: &[String]) -> Result<(), String> {
         let dt_backward = t_g0.elapsed().as_secs_f64() * 1000.0;
 
         let t_o0 = std::time::Instant::now();
-        vocoder = opt.step(6.0e-4, vocoder, gp);
+        vocoder = opt.step(lr, vocoder, gp);
         let l_val = if profile_stages {
             let sync_t = burn::tensor::Tensor::<1>::zeros([1], &train_dev);
             let _ = sync_t.detach().into_data();
@@ -18928,5 +18989,563 @@ fn run_bench_backend_parity(base_dev: &Device, dtype_str: &str) -> Result<(), St
         }
         let _ = std::fs::remove_file(&tmp_ckpt);
     }
+    Ok(())
+}
+
+/// Benchmarks all 5 live awake-runtime `B=1` inference hotspots on the active backend (`wgpu f32`,
+/// `rocm f32`, or `rocm bf16`), measuring synced `mean / p50 / p95` latency, VRAM, and exact
+/// cosine similarity against CPU `flex F32` ground truth.
+fn run_bench_live_inference(
+    base_dev: &Device,
+    dtype_str: &str,
+    data_root: &Path,
+    warmup: usize,
+    iters: usize,
+) -> Result<(), String> {
+    let gpu = base_dev.clone().without_autodiff();
+    let cpu = Device::flex();
+    let dim = DEFAULT_CONCEPT_DIM;
+    let ckpt_dir = data_root.join("checkpoints");
+    let session_dir = data_root.join("sessions").join("live");
+    let n_warm = warmup.max(3);
+    let n_it = iters.max(15);
+
+    let summarize = |times: &[f64]| -> (f64, f64, f64) {
+        if times.is_empty() {
+            return (0.0, 0.0, 0.0);
+        }
+        let mean = times.iter().sum::<f64>() / (times.len() as f64);
+        let mut s = times.to_vec();
+        s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p50 = s[s.len() / 2];
+        let p95 = s[((s.len() * 95) / 100).min(s.len() - 1)];
+        (mean, p50, p95)
+    };
+
+    println!(
+        "=== Live Awake-Runtime B=1 Inference Benchmark (dev={gpu:?} | dtype={dtype_str} | warmup={n_warm} | iters={n_it}) ==="
+    );
+    let vram_start = read_sysfs_gib("/sys/class/drm/card1/device/mem_info_vram_used").unwrap_or(0.0);
+
+    // 1. WorkspaceModel Core v3 (`B=1`, T=1, T=4, T=6 adaptive think steps)
+    {
+        let ws_path = ckpt_dir.join(format!("workspace_jepa_v3_{dim}d.bpk"));
+        let ws_g = WorkspaceModel::new(&WorkspaceConfig::core_v3(dim), &gpu)
+            .load_checkpoint(&ws_path)
+            .map_err(|e| format!("ws gpu load: {e}"))?;
+        let ws_c = WorkspaceModel::new(&WorkspaceConfig::core_v3(dim), &cpu)
+            .load_checkpoint(&ws_path)
+            .map_err(|e| format!("ws cpu load: {e}"))?;
+        let n_slots = ws_g.num_slots();
+        let ent_v = det_vec(4 * dim, 101, 0.05);
+        let mask_v = vec![1.0f32; 4];
+        let mem_v = noema_core::deterministic_unit_vec(102, dim);
+
+        for &think_t in &[1usize, 4, 6] {
+            let mut times = Vec::with_capacity(n_it);
+            let mut last_g = Vec::new();
+            for it in 0..(n_warm + n_it) {
+                let t0 = std::time::Instant::now();
+                let s0 = burn::tensor::Tensor::<3>::zeros([1, n_slots, dim], &gpu);
+                let et = burn::tensor::Tensor::<3>::from_data(
+                    burn::tensor::TensorData::new(ent_v.clone(), [1, 4, dim]),
+                    &gpu,
+                );
+                let mt = burn::tensor::Tensor::<2>::from_data(
+                    burn::tensor::TensorData::new(mask_v.clone(), [1, 4]),
+                    &gpu,
+                );
+                let memt = burn::tensor::Tensor::<2>::from_data(
+                    burn::tensor::TensorData::new(mem_v.clone(), [1, dim]),
+                    &gpu,
+                );
+                let out = ws_g.forward_step_batched_entities_with_think_steps(
+                    s0, et, Some(mt), memt, None, None, None, think_t, 0,
+                );
+                let v = out
+                    .next_slots
+                    .into_data()
+                    .convert::<f32>()
+                    .try_to_vec::<f32>()
+                    .map_err(|e| e.to_string())?;
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                if it >= n_warm {
+                    times.push(dt);
+                }
+                last_g = v;
+            }
+            let s0c = burn::tensor::Tensor::<3>::zeros([1, n_slots, dim], &cpu);
+            let etc = burn::tensor::Tensor::<3>::from_data(
+                burn::tensor::TensorData::new(ent_v.clone(), [1, 4, dim]),
+                &cpu,
+            );
+            let mtc = burn::tensor::Tensor::<2>::from_data(
+                burn::tensor::TensorData::new(mask_v.clone(), [1, 4]),
+                &cpu,
+            );
+            let memtc = burn::tensor::Tensor::<2>::from_data(
+                burn::tensor::TensorData::new(mem_v.clone(), [1, dim]),
+                &cpu,
+            );
+            let c_out = ws_c
+                .forward_step_batched_entities_with_think_steps(
+                    s0c, etc, Some(mtc), memtc, None, None, None, think_t, 0,
+                )
+                .next_slots
+                .into_data()
+                .try_to_vec::<f32>()
+                .map_err(|e| e.to_string())?;
+            let (cos, err, fin) = vec_parity(&last_g, &c_out);
+            let (mean, p50, p95) = summarize(&times);
+            println!(
+                "  CoreV3 B=1 (T={think_t}):        mean={mean:6.2}ms | p50={p50:6.2} | p95={p95:6.2} | cos={cos:.6} max_err={err:.5} finite={fin}"
+            );
+        }
+    }
+
+    // 2. ContextualTextEncoder (`B=1` single live chat utterance)
+    {
+        let ctx_path = ckpt_dir.join(ckpt_name("contextual_text", dim));
+        let ctx_g = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &gpu)
+            .load_checkpoint(&ctx_path)
+            .map_err(|e| format!("ctx gpu load: {e}"))?;
+        let ctx_c = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &cpu)
+            .load_checkpoint(&ctx_path)
+            .map_err(|e| format!("ctx cpu load: {e}"))?;
+        let sent = vec!["What happens when warm moist air rises over a cold mountain?".to_string()];
+        let no_lex = |_w: &str| -> Option<&[f32]> { None };
+        let mut times = Vec::with_capacity(n_it);
+        let mut last_g = Vec::new();
+        for it in 0..(n_warm + n_it) {
+            let t0 = std::time::Instant::now();
+            let v = ctx_g
+                .encode_sentences_with_lookup(&sent, no_lex, &gpu)
+                .map_err(|e| e.to_string())?;
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+            if it >= n_warm {
+                times.push(dt);
+            }
+            last_g = v.into_iter().next().unwrap_or_default();
+        }
+        let c_vec = ctx_c
+            .encode_sentences_with_lookup(&sent, no_lex, &cpu)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        let (cos, err, fin) = vec_parity(&last_g, &c_vec);
+        let (mean, p50, p95) = summarize(&times);
+        println!(
+            "  ContextualText B=1:      mean={mean:6.2}ms | p50={p50:6.2} | p95={p95:6.2} | cos={cos:.6} max_err={err:.5} finite={fin}"
+        );
+    }
+
+    // 3. VisionEncoder512 (`B=1`, `128x128` RGB frame)
+    {
+        let vis_path = ckpt_dir.join(format!("vision_encoder_{dim}d.bpk"));
+        let vis_g = noema_workspace::NeuralVisionEncoder::new(dim, &gpu)
+            .load_checkpoint(&vis_path)
+            .map_err(|e| format!("vis gpu load: {e}"))?;
+        let vis_c = noema_workspace::NeuralVisionEncoder::new(dim, &cpu)
+            .load_checkpoint(&vis_path)
+            .map_err(|e| format!("vis cpu load: {e}"))?;
+        let chw = det_vec(3 * 128 * 128, 202, 0.5);
+        let mut times = Vec::with_capacity(n_it);
+        let mut last_g = Vec::new();
+        for it in 0..(n_warm + n_it) {
+            let t0 = std::time::Instant::now();
+            let v = vis_g
+                .encode_chw_batch(&chw, 1, &gpu)
+                .map_err(|e| e.to_string())?;
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+            if it >= n_warm {
+                times.push(dt);
+            }
+            last_g = v;
+        }
+        let c_vec = vis_c
+            .encode_chw_batch(&chw, 1, &cpu)
+            .map_err(|e| e.to_string())?;
+        let (cos, err, fin) = vec_parity(&last_g, &c_vec);
+        let (mean, p50, p95) = summarize(&times);
+        println!(
+            "  VisionEncoder512 B=1:    mean={mean:6.2}ms | p50={p50:6.2} | p95={p95:6.2} | cos={cos:.6} max_err={err:.5} finite={fin}"
+        );
+    }
+
+    // 4. VramMemoryIndex (`82k` live concepts: live IVF mode + dense GPU matmul/topk mode)
+    if let Some((mem, _)) = load_live_session(&session_dir)
+        .map_err(|e| format!("failed loading live session '{}': {e}", session_dir.display()))?
+    {
+        let n_concepts = mem.embedding_row_count();
+        let q = mem
+            .concept_order()
+            .iter()
+            .find_map(|&cid| mem.concept_embedding(cid).map(|s| s.to_vec()))
+            .unwrap_or_else(|| noema_core::deterministic_unit_vec(303, dim));
+
+        let idx_ivf = noema_workspace::VramMemoryIndex::new_from_memory_with_mode(&mem, 256, gpu.clone(), true);
+        let mut t_ivf = Vec::with_capacity(n_it);
+        let mut ivf_top = Vec::new();
+        for it in 0..(n_warm + n_it) {
+            let t0 = std::time::Instant::now();
+            let res = idx_ivf
+                .search_semantic_topk(&q, 16, -1.0)
+                .map_err(|e| e.to_string())?;
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+            if it >= n_warm {
+                t_ivf.push(dt);
+            }
+            ivf_top = res;
+        }
+        let (m_ivf, p50_ivf, p95_ivf) = summarize(&t_ivf);
+        println!(
+            "  VramMem IVF ({n_concepts}k):   mean={m_ivf:6.2}ms | p50={p50_ivf:6.2} | p95={p95_ivf:6.2} | top1={:?}",
+            ivf_top.first().map(|(c, s)| (c.0, format!("{s:.4}")))
+        );
+
+        let idx_dense = noema_workspace::VramMemoryIndex::new_from_memory_with_mode(&mem, 256, gpu.clone(), false);
+        let idx_cpu = noema_workspace::VramMemoryIndex::new_from_memory_with_mode(&mem, 256, cpu.clone(), false);
+        let cpu_top = idx_cpu
+            .search_semantic_topk(&q, 16, -1.0)
+            .map_err(|e| e.to_string())?;
+        let mut t_dense = Vec::with_capacity(n_it);
+        let mut dense_top = Vec::new();
+        for it in 0..(n_warm + n_it) {
+            let t0 = std::time::Instant::now();
+            let res = idx_dense
+                .search_semantic_topk(&q, 16, -1.0)
+                .map_err(|e| e.to_string())?;
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+            if it >= n_warm {
+                t_dense.push(dt);
+            }
+            dense_top = res;
+        }
+        let overlap = dense_top
+            .iter()
+            .filter(|(cid, _)| cpu_top.iter().any(|(cc, _)| cc == cid))
+            .count();
+        let (m_d, p50_d, p95_d) = summarize(&t_dense);
+        println!(
+            "  VramMem Dense ({n_concepts}k): mean={m_d:6.2}ms | p50={p50_d:6.2} | p95={p95_d:6.2} | top16_overlap={overlap}/16"
+        );
+    }
+
+    // 5. TextVocoder (`B=1`, 8-step `BD3-LM` block decode using real `text_vocoder_512d.bpk`)
+    {
+        let bpe_path = ckpt_dir.join("text_vocoder_bpe.json");
+        let voc_path = ckpt_dir.join(format!("text_vocoder_{dim}d.bpk"));
+        let bpe = noema_grounding::ByteBpeTokenizer::load_json(&bpe_path)
+            .map_err(|e| format!("bpe load: {e}"))?;
+        let mut voc_cfg = noema_grounding::TextVocoderConfig::for_dim(dim);
+        voc_cfg.vocab_size = bpe.vocab_size();
+        let voc_g = noema_grounding::TextVocoder::new(&voc_cfg, &gpu)
+            .load_checkpoint(&voc_path)
+            .map_err(|e| format!("voc gpu load: {e}"))?;
+        let voc_c = noema_grounding::TextVocoder::new(&voc_cfg, &cpu)
+            .load_checkpoint(&voc_path)
+            .map_err(|e| format!("voc cpu load: {e}"))?;
+        let slots_b1: Vec<Vec<f32>> = (0..16)
+            .map(|k| noema_core::deterministic_unit_vec(700 + k as u64, dim))
+            .collect();
+        let cond = noema_grounding::build_vocoder_cond_vec(
+            noema_grounding::VOCODER_LANG_EN,
+            noema_grounding::VOCODER_INTENT_ANSWER,
+            0.1, 0.2, 0.0, 0.2, 0.2, 0.0, 0.1,
+        );
+        let dec_cfg = noema_grounding::VocoderDecodeConfig {
+            max_blocks: 1,
+            min_blocks: 1,
+            denoise_steps: 8,
+            ..Default::default()
+        };
+        let mut times = Vec::with_capacity(n_it);
+        let mut last_res = None;
+        for it in 0..(n_warm + n_it) {
+            let res = voc_g
+                .generate_blocks(&bpe, &slots_b1, &cond, &[], &[], &dec_cfg, &gpu)
+                .map_err(|e| format!("voc decode: {e}"))?;
+            if it >= n_warm {
+                times.push(res.mean_block_ms as f64);
+            }
+            last_res = Some(res);
+        }
+        let cpu_res = voc_c
+            .generate_blocks(&bpe, &slots_b1, &cond, &[], &[], &dec_cfg, &cpu)
+            .map_err(|e| format!("voc cpu decode: {e}"))?;
+        let gpu_res = last_res.ok_or("missing gpu decode result")?;
+        let tok_match = gpu_res
+            .token_ids
+            .iter()
+            .zip(cpu_res.token_ids.iter())
+            .filter(|(a, b)| a == b)
+            .count();
+        let tok_tot = gpu_res.token_ids.len().max(cpu_res.token_ids.len()).max(1);
+        let (mean, p50, p95) = summarize(&times);
+        println!(
+            "  TextVocoder B=1 (8-stp): mean={mean:6.2}ms | p50={p50:6.2} | p95={p95:6.2} | tok_match={tok_match}/{tok_tot} finite={}",
+            gpu_res.all_finite
+        );
+    }
+
+    let vram_end = read_sysfs_gib("/sys/class/drm/card1/device/mem_info_vram_used").unwrap_or(0.0);
+    println!("  VRAM: start={vram_start:.2}GiB -> peak/end={vram_end:.2}GiB (delta={:+.2}GiB)", vram_end - vram_start);
+    Ok(())
+}
+
+/// Apples-to-apples multi-batch generalization + wall-clock A/B comparing optimizers
+/// (`adamw`, `adamw-cwd`, `muon`, `normuon`) on a structured slot-conditioned `TextVocoder 19.5M`
+/// `l_mdlm + l_copy_slot` task with a strictly held-out validation batch.
+fn run_bench_optim_ab(
+    base_dev: &Device,
+    dtype_str: &str,
+    optim_str: &str,
+    lr: f64,
+    steps: usize,
+) -> Result<(), String> {
+    let train_dev = base_dev.clone().autodiff();
+    let infer_dev = base_dev.clone().without_autodiff();
+    let dim = DEFAULT_CONCEPT_DIM;
+    let voc_cfg = noema_grounding::TextVocoderConfig::for_dim(dim);
+    let blk = noema_grounding::VOCODER_BLOCK_SIZE;
+    let pref_len = 16usize;
+    let total_len = pref_len + blk;
+    let bs = 64usize;
+    let n_train_batches = 8usize;
+    let n_families = 12usize;
+    let n_steps = steps.max(40);
+
+    // Deterministic prototypes per family (12 distinct slot clusters + 4 copy key prototypes)
+    let fam_vecs: Vec<Vec<f32>> = (0..n_families)
+        .map(|f| noema_core::deterministic_unit_vec(1000 + f as u64, dim))
+        .collect();
+    let key_vecs: Vec<Vec<f32>> = (0..4)
+        .map(|k| noema_core::deterministic_unit_vec(2000 + k as u64, dim))
+        .collect();
+
+    struct MiniBatch {
+        seq_i32: Vec<i32>,
+        tgt_i32: Vec<i32>,
+        mask_w: Vec<f32>,
+        copy_tgt: Vec<i32>,
+        copy_w: Vec<f32>,
+        s_flat: Vec<f32>,
+        s_mask: Vec<f32>,
+        c_flat: Vec<f32>,
+        ck_flat: Vec<f32>,
+        ck_mask: Vec<f32>,
+        noise_t: Vec<f32>,
+        tot_mw: f32,
+        tot_cw: f32,
+    }
+
+    let make_batch = |seed: u64| -> MiniBatch {
+        let mut rng = seed ^ 0xA1B2_C3D4;
+        let mut next = || -> u64 {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            rng
+        };
+        let mut seq_i32 = Vec::with_capacity(bs * total_len);
+        let mut tgt_i32 = Vec::with_capacity(bs * blk);
+        let mut mask_w = vec![0.0f32; bs * blk];
+        let mut copy_tgt = vec![0i32; bs * blk];
+        let mut copy_w = vec![0.0f32; bs * blk];
+        let mut s_flat = vec![0.0f32; bs * noema_grounding::VOCODER_MAX_SLOTS * dim];
+        let s_mask = vec![1.0f32; bs * noema_grounding::VOCODER_MAX_SLOTS];
+        let mut c_flat = Vec::with_capacity(bs * noema_grounding::VOCODER_COND_DIM);
+        let mut ck_flat = vec![0.0f32; bs * noema_grounding::VOCODER_MAX_COPY_SLOTS * dim];
+        let mut ck_mask = vec![0.0f32; bs * noema_grounding::VOCODER_MAX_COPY_SLOTS];
+        let noise_t = vec![0.5f32; bs];
+        let base_cond = noema_grounding::build_vocoder_cond_vec(
+            noema_grounding::VOCODER_LANG_CODE,
+            noema_grounding::VOCODER_INTENT_CODE,
+            0.05, 0.2, 0.0, 0.15, 0.3, 0.0, 0.05,
+        );
+        let mut tot_mw = 0.0f32;
+        let mut tot_cw = 0.0f32;
+        for row in 0..bs {
+            let fam = (next() as usize) % n_families;
+            let shift = (next() as usize) % 4;
+            for p in 0..pref_len {
+                seq_i32.push(64 + ((fam * 5 + p) % 48) as i32);
+            }
+            for pos in 0..blk {
+                let is_copy_pos = (pos % 6) == 2;
+                let cslot = (fam + shift + pos / 6) % 4;
+                let tok = if is_copy_pos {
+                    (noema_grounding::BPE_COPY_BASE_ID as i32) + cslot as i32
+                } else {
+                    128 + ((fam * 17 + pos * 3 + shift) % 192) as i32
+                };
+                tgt_i32.push(tok);
+                let is_m = (pos % 2) == 0;
+                if is_m {
+                    seq_i32.push(noema_grounding::BPE_MASK_ID as i32);
+                    mask_w[row * blk + pos] = 1.0;
+                    tot_mw += 1.0;
+                    if is_copy_pos {
+                        copy_tgt[row * blk + pos] = cslot as i32;
+                        copy_w[row * blk + pos] = 1.0;
+                        tot_cw += 1.0;
+                    }
+                } else {
+                    seq_i32.push(tok);
+                }
+            }
+            // Family prototype + slight instance shift in slots (generalizable across unseen batches!)
+            for si in 0..noema_grounding::VOCODER_MAX_SLOTS {
+                let off = (row * noema_grounding::VOCODER_MAX_SLOTS + si) * dim;
+                let src = if si == 0 {
+                    &fam_vecs[fam]
+                } else if si == 1 {
+                    &key_vecs[shift]
+                } else {
+                    &fam_vecs[(fam + si) % n_families]
+                };
+                s_flat[off..off + dim].copy_from_slice(src);
+            }
+            c_flat.extend_from_slice(&base_cond);
+            for k in 0..4 {
+                let off = (row * noema_grounding::VOCODER_MAX_COPY_SLOTS + k) * dim;
+                ck_flat[off..off + dim].copy_from_slice(&key_vecs[(k + shift) % 4]);
+                ck_mask[row * noema_grounding::VOCODER_MAX_COPY_SLOTS + k] = 1.0;
+            }
+        }
+        MiniBatch {
+            seq_i32, tgt_i32, mask_w, copy_tgt, copy_w,
+            s_flat, s_mask, c_flat, ck_flat, ck_mask, noise_t, tot_mw, tot_cw,
+        }
+    };
+
+    let train_batches: Vec<MiniBatch> = (0..n_train_batches).map(|k| make_batch(500 + k as u64)).collect();
+    let val_batch = make_batch(9999);
+
+    train_dev.seed(57);
+    let mut vocoder = noema_grounding::TextVocoder::new(&voc_cfg, &train_dev);
+    let clip_cfg = Some(burn::grad_clipping::GradientClippingConfig::Norm(1.0));
+    let mut opt = match optim_str {
+        "adamw" => noema_grounding::init_fp32_master_adamw(1.0e-2, clip_cfg),
+        "adamw-cwd" => noema_grounding::init_fp32_master_adamw_with_cwd(1.0e-2, true, clip_cfg),
+        "muon" => noema_grounding::init_hybrid_normuon(1.0e-2, false, false, clip_cfg),
+        "muon-cwd" => noema_grounding::init_hybrid_normuon(1.0e-2, false, true, clip_cfg),
+        "normuon" => noema_grounding::init_hybrid_normuon(1.0e-2, true, false, clip_cfg),
+        "normuon-cwd" => noema_grounding::init_hybrid_normuon(1.0e-2, true, true, clip_cfg),
+        other => return Err(format!("invalid --optim '{other}'")),
+    };
+
+    let n_tok = bs * blk;
+    let d_model = voc_cfg.d_model;
+    let eval_val = |voc: &noema_grounding::TextVocoder| -> (f32, f32) {
+        let b = &val_batch;
+        let seq_t = burn::tensor::Tensor::<2, burn::tensor::Int>::from_data(burn::tensor::TensorData::new(b.seq_i32.clone(), [bs, total_len]), &infer_dev);
+        let slots_t = burn::tensor::Tensor::<3>::from_data(burn::tensor::TensorData::new(b.s_flat.clone(), [bs, noema_grounding::VOCODER_MAX_SLOTS, dim]), &infer_dev);
+        let smask_t = burn::tensor::Tensor::<2>::from_data(burn::tensor::TensorData::new(b.s_mask.clone(), [bs, noema_grounding::VOCODER_MAX_SLOTS]), &infer_dev);
+        let cond_t = burn::tensor::Tensor::<2>::from_data(burn::tensor::TensorData::new(b.c_flat.clone(), [bs, noema_grounding::VOCODER_COND_DIM]), &infer_dev);
+        let ck_t = burn::tensor::Tensor::<3>::from_data(burn::tensor::TensorData::new(b.ck_flat.clone(), [bs, noema_grounding::VOCODER_MAX_COPY_SLOTS, dim]), &infer_dev);
+        let cmask_t = burn::tensor::Tensor::<2>::from_data(burn::tensor::TensorData::new(b.ck_mask.clone(), [bs, noema_grounding::VOCODER_MAX_COPY_SLOTS]), &infer_dev);
+        let (h_blk, _, cs) = voc.forward_block_backbone(seq_t, pref_len, slots_t, smask_t, cond_t, ck_t, cmask_t, &b.noise_t);
+        let mut m_idx = Vec::with_capacity(n_tok / 2);
+        let mut m_tgt = Vec::with_capacity(n_tok / 2);
+        for (idx, &w) in b.mask_w.iter().enumerate() {
+            if w > 0.0 {
+                m_idx.push(idx as i32);
+                m_tgt.push(b.tgt_i32[idx]);
+            }
+        }
+        let nm = m_idx.len();
+        let idx_t = burn::tensor::Tensor::<1, burn::tensor::Int>::from_data(burn::tensor::TensorData::new(m_idx, [nm]), &infer_dev);
+        let v_sel = voc.forward_lm_head_2d(h_blk.reshape([n_tok, d_model]).select(0, idx_t)).cast(burn::tensor::FloatDType::F32);
+        let lp = burn::tensor::activation::log_softmax(v_sel, 1);
+        let tgt_t = burn::tensor::Tensor::<2, burn::tensor::Int>::from_data(burn::tensor::TensorData::new(m_tgt, [nm, 1]), &infer_dev);
+        let vm = (-lp.gather(1, tgt_t).reshape([nm])).mean().into_data().convert::<f32>().try_to_vec::<f32>().ok().and_then(|v| v.first().copied()).unwrap_or(f32::NAN);
+
+        let cs_lp = burn::tensor::activation::log_softmax(cs.reshape([n_tok, noema_grounding::VOCODER_MAX_COPY_SLOTS]).cast(burn::tensor::FloatDType::F32), 1);
+        let cs_tgt = burn::tensor::Tensor::<2, burn::tensor::Int>::from_data(burn::tensor::TensorData::new(b.copy_tgt.clone(), [n_tok, 1]), &infer_dev);
+        let csw = burn::tensor::Tensor::<1>::from_data(burn::tensor::TensorData::new(b.copy_w.clone(), [n_tok]), &infer_dev).cast(burn::tensor::FloatDType::F32);
+        let vc = (-cs_lp.gather(1, cs_tgt).reshape([n_tok]) * csw).sum().div_scalar(b.tot_cw.max(1.0)).into_data().convert::<f32>().try_to_vec::<f32>().ok().and_then(|v| v.first().copied()).unwrap_or(f32::NAN);
+        (vm, vc)
+    };
+
+    println!("=== Optimizer A/B (optim={optim_str} | dtype={dtype_str} | lr={lr:.1e} | steps={n_steps} | bs={bs} | seq={total_len}) ===");
+    let t_run = std::time::Instant::now();
+    let mut step_ms_list = Vec::with_capacity(n_steps);
+    let mut warmup_ms = 0.0f64;
+    let mut train_elapsed_s = 0.0f64;
+    let mut all_finite = true;
+    let warmup_steps = 10usize;
+
+    for step in 0..n_steps {
+        let cur_lr = if step < warmup_steps {
+            lr * ((step + 1) as f64 / warmup_steps as f64)
+        } else {
+            let prog = (step - warmup_steps) as f64 / (n_steps.saturating_sub(warmup_steps).max(1)) as f64;
+            let min_lr = lr * 0.05;
+            min_lr + 0.5 * (lr - min_lr) * (1.0 + (std::f64::consts::PI * prog).cos())
+        };
+        let b = &train_batches[step % n_train_batches];
+        let ts = std::time::Instant::now();
+        let seq_t = burn::tensor::Tensor::<2, burn::tensor::Int>::from_data(burn::tensor::TensorData::new(b.seq_i32.clone(), [bs, total_len]), &train_dev);
+        let slots_t = burn::tensor::Tensor::<3>::from_data(burn::tensor::TensorData::new(b.s_flat.clone(), [bs, noema_grounding::VOCODER_MAX_SLOTS, dim]), &train_dev);
+        let smask_t = burn::tensor::Tensor::<2>::from_data(burn::tensor::TensorData::new(b.s_mask.clone(), [bs, noema_grounding::VOCODER_MAX_SLOTS]), &train_dev);
+        let cond_t = burn::tensor::Tensor::<2>::from_data(burn::tensor::TensorData::new(b.c_flat.clone(), [bs, noema_grounding::VOCODER_COND_DIM]), &train_dev);
+        let ck_t = burn::tensor::Tensor::<3>::from_data(burn::tensor::TensorData::new(b.ck_flat.clone(), [bs, noema_grounding::VOCODER_MAX_COPY_SLOTS, dim]), &train_dev);
+        let cmask_t = burn::tensor::Tensor::<2>::from_data(burn::tensor::TensorData::new(b.ck_mask.clone(), [bs, noema_grounding::VOCODER_MAX_COPY_SLOTS]), &train_dev);
+        let (h_blk, _, cs) = vocoder.forward_block_backbone(seq_t, pref_len, slots_t, smask_t, cond_t, ck_t, cmask_t, &b.noise_t);
+        let mut m_idx = Vec::with_capacity(n_tok / 2);
+        let mut m_tgt = Vec::with_capacity(n_tok / 2);
+        for (idx, &w) in b.mask_w.iter().enumerate() {
+            if w > 0.0 {
+                m_idx.push(idx as i32);
+                m_tgt.push(b.tgt_i32[idx]);
+            }
+        }
+        let nm = m_idx.len();
+        let idx_t = burn::tensor::Tensor::<1, burn::tensor::Int>::from_data(burn::tensor::TensorData::new(m_idx, [nm]), &train_dev);
+        let v_sel = vocoder.forward_lm_head_2d(h_blk.reshape([n_tok, d_model]).select(0, idx_t)).cast(burn::tensor::FloatDType::F32);
+        let lp = burn::tensor::activation::log_softmax(v_sel, 1);
+        let tgt_t = burn::tensor::Tensor::<2, burn::tensor::Int>::from_data(burn::tensor::TensorData::new(m_tgt, [nm, 1]), &train_dev);
+        let l_mdlm = (-lp.gather(1, tgt_t).reshape([nm])).sum().div_scalar(b.tot_mw.max(1.0));
+
+        let cs_lp = burn::tensor::activation::log_softmax(cs.reshape([n_tok, noema_grounding::VOCODER_MAX_COPY_SLOTS]).cast(burn::tensor::FloatDType::F32), 1);
+        let cs_tgt = burn::tensor::Tensor::<2, burn::tensor::Int>::from_data(burn::tensor::TensorData::new(b.copy_tgt.clone(), [n_tok, 1]), &train_dev);
+        let csw = burn::tensor::Tensor::<1>::from_data(burn::tensor::TensorData::new(b.copy_w.clone(), [n_tok]), &train_dev).cast(burn::tensor::FloatDType::F32);
+        let l_cs = (-cs_lp.gather(1, cs_tgt).reshape([n_tok]) * csw).sum().div_scalar(b.tot_cw.max(1.0));
+        let loss = l_mdlm + l_cs.mul_scalar(0.55);
+
+        let mut grads = loss.backward();
+        let gp = burn::optim::GradientsParams::from_module(&mut grads, &vocoder);
+        vocoder = opt.step(cur_lr, vocoder, gp);
+        let l_val = loss.detach().into_data().convert::<f32>().try_to_vec::<f32>().ok().and_then(|v| v.first().copied()).unwrap_or(f32::NAN);
+        let dt_ms = ts.elapsed().as_secs_f64() * 1000.0;
+        if !l_val.is_finite() {
+            all_finite = false;
+        }
+        if step < 3 {
+            warmup_ms += dt_ms;
+        } else {
+            step_ms_list.push(dt_ms);
+            train_elapsed_s += dt_ms / 1000.0;
+        }
+        if step == 0 || step == 24 || step == 49 || step == 79 || step + 1 == n_steps {
+            let valid_v = vocoder.valid().to_device(&infer_dev);
+            let (vm, vc) = eval_val(&valid_v);
+            println!(
+                "  step {:3}/{n_steps} (t_trn={train_elapsed_s:5.2}s): train={l_val:.4} | val_mdlm={vm:.4} | val_copy={vc:.4}",
+                step + 1
+            );
+        }
+    }
+    let mean_ms = if step_ms_list.is_empty() {
+        0.0
+    } else {
+        step_ms_list.iter().sum::<f64>() / (step_ms_list.len() as f64)
+    };
+    let vram_gib = read_sysfs_gib("/sys/class/drm/card1/device/mem_info_vram_used").unwrap_or(0.0);
+    println!(
+        "  Summary [{optim_str}]: warmup={warmup_ms:.0}ms | mean={mean_ms:.2}ms/step ({:.2} steps/s) | total={:.1}s | finite={all_finite} | vram={vram_gib:.2}GiB",
+        if mean_ms > 0.0 { 1000.0 / mean_ms } else { 0.0 },
+        t_run.elapsed().as_secs_f64()
+    );
     Ok(())
 }

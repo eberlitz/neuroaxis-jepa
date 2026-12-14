@@ -27,7 +27,7 @@ use noema_grounding::{
     BPE_PAD_ID, ByteBpeTokenizer, CodeLang, ContextualTextConfig, ContextualTextEncoder,
     TextVocoder, TextVocoderConfig, VOCODER_BLOCK_SIZE, VOCODER_COND_DIM, VOCODER_INTENT_CODE,
     VOCODER_LANG_CODE, VOCODER_MAX_COPY_SLOTS, VOCODER_MAX_SEQ_LEN, VOCODER_MAX_SLOTS,
-    build_vocoder_cond_vec, canonicalize_code_goal, init_fp32_master_adamw,
+    VocoderOptimizerKind, build_vocoder_cond_vec, canonicalize_code_goal,
 };
 use noema_memory::AssociativeMemory;
 
@@ -49,6 +49,7 @@ pub struct CodeVocoderTrainConfig {
     pub num_procedural_samples: usize,
     pub seed: u64,
     pub warm_start: bool,
+    pub optimizer: VocoderOptimizerKind,
 }
 
 impl Default for CodeVocoderTrainConfig {
@@ -62,6 +63,7 @@ impl Default for CodeVocoderTrainConfig {
             num_procedural_samples: 24_000,
             seed: 58,
             warm_start: false,
+            optimizer: VocoderOptimizerKind::default(),
         }
     }
 }
@@ -1257,16 +1259,19 @@ pub fn train_code_vocoder(
     };
     let param_count = vocoder.param_count();
     println!(
-        "[M58b Model] CodeVocoder params={} ({:.2} MiB FP32) | warm_start={} epochs={} bs={} lr={:.1e}",
+        "[M58b Model] CodeVocoder params={} ({:.2} MiB FP32) | warm_start={} epochs={} bs={} lr={:.1e} optim={}",
         param_count,
         (param_count as f64) * 4.0 / (1024.0 * 1024.0),
         can_warm_start,
         cfg.epochs,
         cfg.batch_size,
-        cfg.lr
+        cfg.lr,
+        cfg.optimizer.as_str()
     );
 
-    let mut opt = init_fp32_master_adamw(1.0e-2, Some(GradientClippingConfig::Norm(1.0)));
+    let mut opt = cfg
+        .optimizer
+        .init_optimizer(1.0e-2, Some(GradientClippingConfig::Norm(1.0)));
 
     let bs = cfg.batch_size.max(8);
     let steps_per_epoch: usize = train_buckets

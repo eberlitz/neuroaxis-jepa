@@ -54,7 +54,11 @@ pub use hydrate::{
     load_or_hydrate_cached_memory_for_dim,
 };
 pub use lexicon::SelectedLexicon;
-pub use mixed_precision::{Fp32MasterAdamW, Fp32MasterAdamWState, init_fp32_master_adamw};
+pub use mixed_precision::{
+    Fp32MasterAdamW, Fp32MasterAdamWState, Fp32MasterNorMuon, Fp32MasterNorMuonState,
+    VocoderOptimizerKind, init_fp32_master_adamw, init_fp32_master_adamw_with_cwd,
+    init_hybrid_normuon,
+};
 pub use model::{ConceptualGroundingModel, DefinitionProjector, VisionBackbone};
 pub use plausibility::{PlausibilityConfig, PlausibilityScorer};
 pub use text_vocoder::{

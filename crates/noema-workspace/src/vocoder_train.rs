@@ -30,7 +30,7 @@ use noema_grounding::{
     VOCODER_INTENT_ASK_CLARIFICATION, VOCODER_INTENT_EXPRESS_JOY, VOCODER_INTENT_EXPRESS_PAIN,
     VOCODER_INTENT_NARRATIVE, VOCODER_INTENT_REFUSAL, VOCODER_INTENT_REPORT_FACT,
     VOCODER_INTENT_STATEMENT, VOCODER_LANG_EN, VOCODER_LANG_PT, VOCODER_MAX_COPY_SLOTS,
-    VOCODER_MAX_SEQ_LEN, VOCODER_MAX_SLOTS, build_vocoder_cond_vec, init_fp32_master_adamw,
+    VOCODER_MAX_SEQ_LEN, VOCODER_MAX_SLOTS, VocoderOptimizerKind, build_vocoder_cond_vec,
 };
 use noema_memory::AssociativeMemory;
 
@@ -52,6 +52,7 @@ pub struct TextVocoderTrainConfig {
     pub max_stories: usize,
     pub max_grounded_pairs: usize,
     pub warm_start: bool,
+    pub optimizer: VocoderOptimizerKind,
     pub seed: u64,
 }
 
@@ -68,6 +69,7 @@ impl Default for TextVocoderTrainConfig {
             max_stories: 800,
             max_grounded_pairs: 16_000,
             warm_start: false,
+            optimizer: VocoderOptimizerKind::default(),
             seed: 57,
         }
     }
@@ -876,15 +878,18 @@ pub fn train_text_vocoder(
     }
     let param_count = vocoder.param_count();
     println!(
-        "[M57 Model] TextVocoder params={} ({:.2} MiB FP32) | epochs={} bs={} lr={:.1e}",
+        "[M57 Model] TextVocoder params={} ({:.2} MiB FP32) | epochs={} bs={} lr={:.1e} optim={}",
         param_count,
         (param_count as f64) * 4.0 / (1024.0 * 1024.0),
         cfg.epochs,
         cfg.batch_size,
-        cfg.lr
+        cfg.lr,
+        cfg.optimizer.as_str()
     );
 
-    let mut opt = init_fp32_master_adamw(1.0e-2, Some(GradientClippingConfig::Norm(1.0)));
+    let mut opt = cfg
+        .optimizer
+        .init_optimizer(1.0e-2, Some(GradientClippingConfig::Norm(1.0)));
 
     let bs = cfg.batch_size.max(8);
     let steps_per_epoch: usize = buckets.iter().map(|b| b.len() / bs).sum();

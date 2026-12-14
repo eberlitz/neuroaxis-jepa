@@ -408,6 +408,7 @@ impl NeuralVisionEncoder {
         self.forward(t)
             .try_into_data()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .convert::<f32>()
             .try_to_vec::<f32>()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))
     }
@@ -632,6 +633,7 @@ impl NeuralAudioEncoder {
         self.forward(t)
             .try_into_data()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .convert::<f32>()
             .try_to_vec::<f32>()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))
     }
