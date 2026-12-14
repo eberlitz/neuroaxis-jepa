@@ -27,6 +27,8 @@ use crate::cognitive_bridge::{
 #[cfg(feature = "mujoco")]
 use crate::scenes::{MujocoObservation, build_electrical_config, obs_to_world_state};
 #[cfg(feature = "mujoco")]
+use crate::gpu_sac::{BurnDistributionalSac, SAC_HIDDEN, select_gpu_or_flex_device};
+#[cfg(feature = "mujoco")]
 use crate::sim::MujocoEnv;
 #[cfg(feature = "mujoco")]
 use crate::world_planner::{OnlineWorldModel, Transition, lcg_uniform_signed};
@@ -181,6 +183,17 @@ fn run_single_dmcontrol_task(
         MujocoTaskKind::CartPole | MujocoTaskKind::WalkerWalk => None,
     };
     let mut wm = OnlineWorldModel::new(state_dim, actuator_dim, goal_err_slice, seed);
+    let mut gpu_sac = if matches!(task, MujocoTaskKind::WalkerWalk) {
+        Some(BurnDistributionalSac::new(
+            state_dim,
+            actuator_dim,
+            SAC_HIDDEN,
+            select_gpu_or_flex_device(),
+            seed,
+        )?)
+    } else {
+        None
+    };
     let mut rng = seed ^ 0x517C_C1B7_2722_0A95;
 
     // Unified CognitiveEngine (dim=64 fast control loop) + JEPA progress head + causally isolated AffectModule
@@ -241,9 +254,8 @@ fn run_single_dmcontrol_task(
             let aff_now = engine.affect_snapshot();
             let planned = if ep < 2 {
                 // Smooth correlated exploration for the first 2 episodes to populate replay.
-                // Gentler scale on bipedal WalkerWalk keeps more early steps upright.
                 let act_lim = if matches!(task, MujocoTaskKind::WalkerWalk) {
-                    0.55
+                    0.85
                 } else {
                     1.0
                 };
@@ -252,6 +264,8 @@ fn run_single_dmcontrol_task(
                     *slot = (0.72 * *slot + 0.55 * noise).clamp(-act_lim, act_lim);
                 }
                 smooth_act.clone()
+            } else if let Some(ref mut sac) = gpu_sac {
+                sac.sample_action(&z, false, &mut rng)
             } else {
                 let jepa_arg = if jepa_bridge.has_goal() {
                     Some((&jepa_bridge, &progress_cache, 0.12_f32))
@@ -317,21 +331,21 @@ fn run_single_dmcontrol_task(
                 }
             }
 
-            wm.push_transition(Transition {
+            let tr = Transition {
                 state: z,
                 action: bounded,
                 next_state: next_z.clone(),
                 reward_norm,
                 episode_id: ep as u64,
-            });
-
-            if ep >= 1 {
-                if matches!(task, MujocoTaskKind::WalkerWalk) {
-                    if step % 2 == 1 {
-                        let _ = wm.train_batch(32, &mut rng);
-                        let _ = wm.train_batch(32, &mut rng);
-                    }
-                } else if step % 4 == 3 {
+            };
+            if let Some(ref mut sac) = gpu_sac {
+                sac.push_transition(tr);
+                if ep >= 1 && step % 25 == 24 {
+                    let _ = sac.train_burst(25, 128, &mut rng)?;
+                }
+            } else {
+                wm.push_transition(tr);
+                if ep >= 1 && step % 4 == 3 {
                     let _ = wm.train_batch(32, &mut rng);
                 }
             }
@@ -342,8 +356,14 @@ fn run_single_dmcontrol_task(
         }
 
         // End-of-episode offline replay consolidation
-        for _ in 0..80 {
-            let _ = wm.train_batch(32, &mut rng);
+        if let Some(ref mut sac) = gpu_sac {
+            if ep >= 1 {
+                let _ = sac.train_burst(50, 128, &mut rng)?;
+            }
+        } else {
+            for _ in 0..80 {
+                let _ = wm.train_batch(32, &mut rng);
+            }
         }
     }
 
@@ -353,6 +373,7 @@ fn run_single_dmcontrol_task(
     let pre_sleep_eval = eval_one_episode(
         &mut env,
         &mut wm,
+        gpu_sac.as_mut(),
         &mut decoder,
         seed + 5_000,
         decision_steps,
@@ -390,21 +411,25 @@ fn run_single_dmcontrol_task(
         jepa_steps = jepa_steps.saturating_add(1);
         let z_cur = obs_to_world_state(&obs_cam);
         jepa_bridge.update(&z_cur, engine.workspace_summary(), obs_cam.dmcontrol_reward);
-        let planned = wm.plan_cem_action_coupled(
-            &z_cur,
-            horizon,
-            24,
-            6,
-            2,
-            0.0,
-            if jepa_bridge.has_goal() {
-                Some((&jepa_bridge, &progress_cache, 0.10))
-            } else {
-                None
-            },
-            None,
-            &mut rng,
-        );
+        let planned = if let Some(ref mut sac) = gpu_sac {
+            sac.sample_action(&z_cur, true, &mut rng)
+        } else {
+            wm.plan_cem_action_coupled(
+                &z_cur,
+                horizon,
+                24,
+                6,
+                2,
+                0.0,
+                if jepa_bridge.has_goal() {
+                    Some((&jepa_bridge, &progress_cache, 0.10))
+                } else {
+                    None
+                },
+                None,
+                &mut rng,
+            )
+        };
         let bounded = clamp_through_decoder(&mut decoder, step as u64, &planned, false);
         let _ = env.step_dmcontrol_action(&bounded, action_repeat, false)?;
     }
@@ -471,6 +496,7 @@ fn run_single_dmcontrol_task(
         let res = eval_one_episode(
             &mut env,
             &mut wm,
+            gpu_sac.as_mut(),
             &mut decoder,
             seed + 7_000 + (ev as u64),
             decision_steps,
@@ -581,6 +607,7 @@ struct SingleEvalEpisode {
 fn eval_one_episode(
     env: &mut MujocoEnv,
     wm: &mut OnlineWorldModel,
+    mut gpu_sac: Option<&mut BurnDistributionalSac>,
     decoder: &mut ElectricalSignalDecoder,
     seed: u64,
     decision_steps: usize,
@@ -617,17 +644,21 @@ fn eval_one_episode(
             }
         }
         let t_p = Instant::now();
-        let planned = wm.plan_cem_action_coupled(
-            &z,
-            horizon,
-            pop_size,
-            elites,
-            cem_iters,
-            0.0,
-            jepa_coupling,
-            None,
-            rng,
-        );
+        let planned = if let Some(sac) = gpu_sac.as_deref_mut() {
+            sac.sample_action(&z, true, rng)
+        } else {
+            wm.plan_cem_action_coupled(
+                &z,
+                horizon,
+                pop_size,
+                elites,
+                cem_iters,
+                0.0,
+                jepa_coupling,
+                None,
+                rng,
+            )
+        };
         plan_secs += t_p.elapsed().as_secs_f64();
 
         let bounded = clamp_through_decoder(decoder, step as u64, &planned, false);

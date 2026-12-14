@@ -7,6 +7,7 @@
 pub mod bench;
 pub mod cognitive_bridge;
 pub mod controller;
+pub mod gpu_sac;
 pub mod playground;
 pub mod rewards;
 pub mod scenes;
@@ -38,6 +39,7 @@ pub use scenes::{
 };
 #[cfg(feature = "mujoco")]
 pub use sim::MujocoEnv;
+pub use gpu_sac::{BurnDistributionalSac, HostActorCache, SAC_HIDDEN, select_gpu_or_flex_device};
 pub use world_planner::{Mlp2, OnlineWorldModel, Transition};
 
 #[cfg(all(test, feature = "mujoco"))]

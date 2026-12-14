@@ -69,9 +69,9 @@ All benchmarks below are **strictly leak-free**: `noema eval` snapshots and roll
 | **Belief Rev.** | Ripple-Revision (edit/rip/loc/prot) | **100% / 100% / 100% / 100%** | MEMIT GPT-2 XL (`39.1%`) | ROME (`37.7%` / `26.5%`) | ICE (`74%+`) |
 | **Continual** | Seq-Domain Retention / BWT | **100% (BWT +0.0%)** | ER-ACE / CLS-ER (`~60–72%`) | Online SGD (`~15%`); EWC (`~25–35%`) | DualPrompt (`86%+`) |
 | **Rel. Schema** | Unseen 2-hop / 3-hop / `do()` | **100% / 100% / 100%** | Edge-Transf / GNN (`~78–85%`) | BERT-base (`~45–62%`) | Neuro-Sym CTP / GPT-4 (`~95%+`) |
-| **3D Physics** | DMControl Suite H (`20k` / `100k` walker) | **645.9 / 1000** (`reacher 949.7`, `walker 74.7 @20k / 96.4 @100k`) | TD-MPC2 / LeWorldModel | DreamerV3 / DINO-WM | TD-MPC2 (`~850+` @ 100k–1M) |
+| **3D Physics** | DMControl Suite H (`20k` / `100k` walker) | **662.1 / 1000** (`reacher 949.7`, **`walker 784.6 @100k`**) | TD-MPC2 / LeWorldModel | DreamerV3 (`walker 606.9 @100k`) | TD-MPC2 (`961.9` @ 100k) |
 | **Long-Term** | LongMemEval (`n=500` full / `n=120`) | **R@5 80.0%** (`KU 75%`, `TR 79%`, `ABS 50%`) | Llama-3.1-8B (`R@5 52.4%`) | ChatGPT-4o (`57.7%`) | GPT-4o+FactMem (`R@5 70.6%`) |
-| **Robotics** | Held-Out `LIBERO` + `lerobot_tactile` | **`dt1 0.334 (best 0.592)` / `qm 66.7%` / `vid_ord 88.2%` / `tac 0.653`** | `core_anchor_cos = 0.9968` | `3.3 MiB` V-JEPA + `292 KiB` tactile | OpenVLA / $\pi_0$ |
+| **Robotics** | Held-Out `LIBERO` + `lerobot_tactile` (`36` eval eps) | **`dt1 0.846 (best 0.869)` / `qm 86.4%` / `vid_ord 89.8%` / `tac 0.995`** | `core_anchor_cos = 0.9993` | `3.3 MiB` V-JEPA + `292 KiB` tactile | OpenVLA / $\pi_0$ |
 
 **Footprint & Honest Ceiling:** Total neural encoder footprint is **`54.3 MiB`** (`11.3 MiB` audio + `10.1 MiB` vision + `32.9 MiB` text), and `82,209` concepts occupy **`45.82 MiB`** quantized VRAM (`127.84 MiB` at `250k` concepts, `5.95 ms` mean step). Remaining perceptual gaps vs. Same-Budget Top-1 reflect compact pre-training scale (`29k` Flickr30k, `1.6k` ESC-50, `60k` SimpleWiki vs. 13M DataCompDR / 2M AudioSet / 160 GB text) rather than architecture.
 
@@ -129,5 +129,5 @@ LD_LIBRARY_PATH=$PWD/data/cache/mujoco/mujoco-3.17.0/lib \
 
 - [docs/ORIGIN_2016.md](docs/ORIGIN_2016.md) — Original January 2016 design notes.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Detailed technical architecture and early ADRs.
-- [docs/JOURNAL.md](docs/JOURNAL.md) — Lab notebook, ablations, decisions (`D-001`–`D-039`), and paper references (`R-001`–`R-081`).
+- [docs/JOURNAL.md](docs/JOURNAL.md) — Lab notebook, ablations, decisions (`D-001`–`D-040`), and paper references (`R-001`–`R-081`).
 - [ROADMAP.md](ROADMAP.md) — Completed milestones (`M0`–`M52`) and planned next steps.
