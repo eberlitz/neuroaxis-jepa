@@ -85,6 +85,8 @@ fn main() -> ExitCode {
         "train-text-vocoder" => run_train_text_vocoder(&args[2..]),
         "train-code-vocoder" => run_train_code_vocoder(&args[2..]),
         "train-robotics" => run_train_robotics(&args[2..]),
+        "jepa-geom-bench" => run_jepa_geom_bench_cli(&args[2..]),
+        "train-jepa-geom" => run_train_jepa_geom_cli(&args[2..]),
         "train-plausibility" => run_train_plausibility(&args[2..]),
         "encoders-demo" => run_encoders_demo(&args[2..]),
         "router-demo" => run_router_demo(&args[2..]),
@@ -168,6 +170,8 @@ fn print_usage() {
     println!("  noema train-encoders [--vision-epochs N] [--audio-epochs M] [--coalign-epochs K] [--max-coco C] Train {DEFAULT_CONCEPT_DIM}d neural Vision+Audio + co-align");
     println!("  noema train-text-encoder [--stage1-epochs N] [--stage2-epochs M] [--max-jepa K] [--max-flickr F] Train M41 {DEFAULT_CONCEPT_DIM}d Plane-1 ContextualTextEncoder");
     println!("  noema train-robotics [--epochs N] [--data-root DIR] M51 anchored robotics V-JEPA + tactile + WorkspaceModel co-training");
+    println!("  noema jepa-geom-bench [--json PATH] [--compare BASE.json] [--data-root DIR] M59 3-probe causal-geometric world-model benchmark");
+    println!("  noema train-jepa-geom [--epochs N] [--batch-size B] [--lr F] [--data-root DIR] M59 additive Core v3 causal-geometric + StasisGate hardening");
     println!("  noema train-plausibility [--epochs N] [--data-root DIR] M53a additive leak-free ConceptNet/Wiki/TinyStories PlausibilityScorer training");
     println!("  noema refresh-prototypes [--session DIR] [--backup] Refresh live vision/audio prototypes with M50 encoders");
     println!("  noema encoders-demo                                Evaluate & probe {DEFAULT_CONCEPT_DIM}d neural Vision+Audio vs handcrafted baselines");
@@ -19772,6 +19776,134 @@ fn run_bench_optim_ab(
         "  Summary [{optim_str}]: warmup={warmup_ms:.0}ms | mean={mean_ms:.2}ms/step ({:.2} steps/s) | total={:.1}s | finite={all_finite} | vram={vram_gib:.2}GiB",
         if mean_ms > 0.0 { 1000.0 / mean_ms } else { 0.0 },
         t_run.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+fn parse_optional_path_flag(args: &[String], flag: &str) -> Result<Option<PathBuf>, String> {
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == flag {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| format!("missing path after {flag}"))?;
+            return Ok(Some(PathBuf::from(val)));
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+fn run_jepa_geom_bench_cli(args: &[String]) -> Result<(), String> {
+    let data_root = parse_optional_path_flag(args, "--data-root")?.unwrap_or_else(default_data_root);
+    let json_out = parse_optional_path_flag(args, "--json")?;
+    let compare_path = parse_optional_path_flag(args, "--compare")?;
+    let ckpt_dir = data_root.join("checkpoints");
+    let robotics_root = data_root.join("cache").join("robotics");
+
+    let (device, desc) = init_strix_halo_gpu()?;
+    println!("=== M59 Causal-Geometric JEPA Benchmark (jepa-geom-bench) ===");
+    println!("Active Device:   {desc}");
+    println!("Data Root:       {}", data_root.display());
+
+    let report = noema_workspace::run_jepa_geom_bench(
+        &ckpt_dir,
+        &robotics_root,
+        DEFAULT_CONCEPT_DIM,
+        &device,
+    )
+    .map_err(|e| format!("jepa-geom-bench failed: {e}"))?;
+    noema_workspace::print_jepa_geom_report(&report);
+
+    if let Some(base_path) = compare_path {
+        let raw = fs::read_to_string(&base_path)
+            .map_err(|e| format!("failed to read baseline {}: {e}", base_path.display()))?;
+        let base: noema_workspace::JepaGeomBenchReport = serde_json::from_str(&raw)
+            .map_err(|e| format!("failed to parse baseline {}: {e}", base_path.display()))?;
+        noema_workspace::print_jepa_geom_comparison(&base, &report);
+    }
+
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize report: {e}"))?;
+        fs::write(&out_path, body)
+            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+        println!("Wrote M59 benchmark JSON to {}", out_path.display());
+    }
+    Ok(())
+}
+
+fn run_train_jepa_geom_cli(args: &[String]) -> Result<(), String> {
+    let data_root = parse_optional_path_flag(args, "--data-root")?.unwrap_or_else(default_data_root);
+    let epochs = parse_usize_flag(args, "--epochs", 12)?;
+    let batch_size = parse_usize_flag(args, "--batch-size", 32)?;
+    let lr = parse_f32_flag(args, "--lr", 1.2e-4)? as f64;
+    let seed = parse_usize_flag(args, "--seed", 59)? as u64;
+    let ckpt_dir = data_root.join("checkpoints");
+    let robotics_root = data_root.join("cache").join("robotics");
+    let session_dir = data_root.join("sessions").join("live");
+
+    let (device, desc) = init_strix_halo_gpu()?;
+    let infer_device = device.clone().without_autodiff();
+    let memory = if let Some((mem, _)) = load_live_session(&session_dir)
+        .map_err(|e| format!("failed loading live session '{}': {e}", session_dir.display()))?
+    {
+        println!(
+            "Loaded specialized live session memory ({} concepts) for M59 core anchoring.",
+            mem.concept_count()
+        );
+        mem
+    } else {
+        let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+        let (mem, _) = load_or_hydrate_cached_memory(
+            &data_root.join("cache"),
+            &grounding_ckpt,
+            DEFAULT_INTERACTIVE_CONCEPTS,
+            &infer_device,
+        )
+        .map_err(|e| format!("failed hydrating cached memory: {e}"))?;
+        mem
+    };
+
+    println!("=== M59 Causal-Geometric Core v3 + StasisGate Training (train-jepa-geom) ===");
+    println!("Active Device:   {desc}");
+    println!(
+        "Config:          epochs={epochs} | batch_size={batch_size} | lr={lr:.1e} | seed={seed} | data_root={}",
+        data_root.display()
+    );
+
+    let cfg = noema_workspace::M59TrainConfig {
+        epochs,
+        batch_size,
+        lr,
+        seed,
+        ..noema_workspace::M59TrainConfig::default()
+    };
+    let report = noema_workspace::train_m59_causal_geometric(
+        &memory,
+        &robotics_root,
+        &ckpt_dir,
+        &cfg,
+        &device,
+    )
+    .map_err(|e| format!("train-jepa-geom failed: {e}"))?;
+    println!(
+        "=== M59 Training Summary ===\n  epochs={} | elapsed={:.1}s | core_anchor_cos={:.4} (gate >= {:.2}) | saved_core_v3={} | saved_stasis_gate={} | rolled_back={}\n  final_loss={:.4} | final_stasis_loss={:.4}",
+        report.epochs,
+        report.elapsed_secs,
+        report.core_anchor_cos,
+        cfg.min_core_anchor_cos,
+        report.saved_core_v3,
+        report.saved_stasis_gate,
+        report.rolled_back,
+        report.final_loss,
+        report.final_stasis_loss,
     );
     Ok(())
 }

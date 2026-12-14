@@ -520,6 +520,33 @@ impl WorkspaceModel {
         self.progress_head.forward(state)
     }
 
+    /// Computes L2-normalized mean readout of the controllable / fast slot partition (`0..k/2`,
+    /// `M59` causal-geometric slot factorization — zero checkpoint schema change).
+    pub fn controllable_slot_summary(slots: &Tensor<3>) -> Tensor<2> {
+        let [b, k, d] = slots.dims();
+        let ctrl_end = (k / 2).max(1).min(k);
+        let pooled = slots
+            .clone()
+            .slice([0..b, 0..ctrl_end, 0..d])
+            .mean_dim(1)
+            .reshape([b, d]);
+        l2_normalize_rows(pooled, d)
+    }
+
+    /// Computes L2-normalized mean readout of the exogenous / slow context slot partition
+    /// (`k/2..k`, `M59` causal-geometric slot factorization — preserves external cues such as
+    /// traffic lights, speech, and hazards).
+    pub fn exogenous_slot_summary(slots: &Tensor<3>) -> Tensor<2> {
+        let [b, k, d] = slots.dims();
+        let exo_start = (k / 2).min(k.saturating_sub(1));
+        let pooled = slots
+            .clone()
+            .slice([0..b, exo_start..k, 0..d])
+            .mean_dim(1)
+            .reshape([b, d]);
+        l2_normalize_rows(pooled, d)
+    }
+
     /// Computes asymmetric quasimetric cost-to-go $d(u \to v) = \|\mathrm{ReLU}(f(v) - f(u))\|_2$.
     pub fn quasimetric_distance(&self, u: Tensor<2>, v: Tensor<2>) -> Tensor<1> {
         quasimetric_from_coords(self.progress_coords(u), self.progress_coords(v))

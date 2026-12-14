@@ -283,6 +283,15 @@ impl SimWorld2D {
         &self.objects
     }
 
+    pub fn objects_mut(&mut self) -> &mut Vec<WorldObject> {
+        &mut self.objects
+    }
+
+    /// Repositions the agent inside arena bounds without altering world objects.
+    pub fn set_agent_pose(&mut self, x: f32, y: f32, heading_rad: f32) {
+        self.reset_pose(x, y, heading_rad);
+    }
+
     pub fn trail(&self) -> &VecDeque<(f32, f32)> {
         &self.trail
     }
@@ -421,8 +430,18 @@ impl SimWorld2D {
 
     /// Renders a 2.5D raycast egocentric RGB view (`width x height`) from the agent's pose.
     pub fn render_egocentric_rgb(&self) -> Result<RgbImageFrame, WorkspaceError> {
-        let w = self.config.camera_width.max(16) as usize;
-        let h = self.config.camera_height.max(16) as usize;
+        Ok(self.render_rgb_frame())
+    }
+
+    /// Renders a 2.5D raycast egocentric RGB view at the configured camera resolution.
+    pub fn render_rgb_frame(&self) -> RgbImageFrame {
+        self.render_rgb_frame_sized(self.config.camera_width, self.config.camera_height)
+    }
+
+    /// Renders a 2.5D raycast egocentric RGB view at an explicit `(width, height)`.
+    pub fn render_rgb_frame_sized(&self, width: u32, height: u32) -> RgbImageFrame {
+        let w = width.max(16) as usize;
+        let h = height.max(16) as usize;
         let mut rgb = vec![0u8; w * h * 3];
         let horizon = (h as f32) * 0.5 + self.agent.gaze_pitch * ((h as f32) * 0.18);
 
@@ -481,7 +500,11 @@ impl SimWorld2D {
             }
         }
 
-        RgbImageFrame::new(w as u32, h as u32, rgb)
+        RgbImageFrame {
+            width: w as u32,
+            height: h as u32,
+            rgb,
+        }
     }
 
     /// Samples the 16 proprioceptive/exteroceptive sensor channels:
@@ -602,6 +625,20 @@ impl SimWorld2D {
             audio_waveform,
             valence: self.agent.last_valence,
         })
+    }
+
+    /// Convenience helper to advance physics with `[linear_vel, angular_yaw, gaze_pitch]`.
+    pub fn step_axes(&mut self, linear_vel: f32, angular_yaw: f32, gaze_pitch: f32) -> WorldStepOutcome {
+        let cmd = MotorCommand {
+            epoch: self.agent.step_count,
+            kind: noema_core::MotorActionKind::Approach,
+            target_concept: None,
+            target_label: None,
+            axes: [linear_vel, angular_yaw, gaze_pitch],
+            intensity: 1.0,
+            reason: String::new(),
+        };
+        self.apply_motor_command(&cmd)
     }
 
     /// Advances physics and collisions for one tick using `cmd.axes = [linear_vel, angular_yaw, gaze_pitch]`.

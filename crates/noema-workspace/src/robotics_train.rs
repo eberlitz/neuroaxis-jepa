@@ -122,6 +122,7 @@ fn quasimetric_from_coords(p_u: Tensor<2>, p_v: Tensor<2>) -> Tensor<1> {
         .squeeze_dim::<1>(1)
 }
 
+#[allow(dead_code)]
 fn k_branch_wta_loss(
     pred_branches: Tensor<3>,
     pred_next: Tensor<2>,
@@ -1062,17 +1063,20 @@ pub fn train_robotics_world_model(
     ) = eval_workspace_on_robotics(&ws_model, &ws_cfg, &eval_eps, &infer_dev);
 
     // Build balanced multi-horizon (dt in {1, 2, 4}) action-conditioned robotics transitions
-    // with M=2 [frame_z, state_z], keeping vision (LIBERO) and tactile (~50/50) balanced.
+    // with M=2 [frame_z, state_z] + M59 innovation-kurtosis weight, keeping vision (LIBERO)
+    // and tactile (~50/50) balanced.
     type RoboTransition = (
         Vec<f32>,
         Vec<f32>,
         [f32; TEMPORAL_VISION_ACTION_DIM],
         usize,
         Vec<f32>,
+        f32,
     );
     let mut vis_trans: Vec<RoboTransition> = Vec::new();
     let mut tac_trans: Vec<RoboTransition> = Vec::new();
     for ep in &train_eps {
+        let ep_weights = crate::jepa_geom::compute_episode_kurtosis_weights(&ep.frame_vecs, None);
         let dst = if ep.has_vision {
             &mut vis_trans
         } else {
@@ -1083,12 +1087,14 @@ pub fn train_robotics_world_model(
                 continue;
             }
             for t in 0..(ep.frame_vecs.len() - dt) {
+                let w = ep_weights.get(t).copied().unwrap_or(1.0);
                 dst.push((
                     ep.frame_vecs[t].clone(),
                     ep.state_vecs[t].clone(),
                     ep.actions[t],
                     dt,
                     ep.frame_vecs[t + dt].clone(),
+                    w,
                 ));
             }
         }
@@ -1169,12 +1175,14 @@ pub fn train_robotics_world_model(
                 let mut a_flat = Vec::with_capacity(n * TEMPORAL_VISION_ACTION_DIM);
                 let mut dt_flat = Vec::with_capacity(n * DT_COND_DIM);
                 let mut y_flat = Vec::with_capacity(n * dim);
-                for (u_frame, u_state, act, dt, v) in &robo_trans[start..end] {
+                let mut w_flat = Vec::with_capacity(n);
+                for (u_frame, u_state, act, dt, v, w) in &robo_trans[start..end] {
                     s_flat.extend_from_slice(u_frame);
                     s_flat.extend_from_slice(u_state);
                     a_flat.extend_from_slice(act);
                     dt_flat.extend_from_slice(&encode_dt_features(*dt as f32));
                     y_flat.extend_from_slice(v);
+                    w_flat.push(*w);
                 }
                 let slots = Tensor::<3>::zeros([n, ws_cfg.num_slots, dim], &train_dev);
                 let sens =
@@ -1187,6 +1195,7 @@ pub fn train_robotics_world_model(
                 let dt_t =
                     Tensor::<2>::from_data(TensorData::new(dt_flat, [n, DT_COND_DIM]), &train_dev);
                 let y_t = Tensor::<2>::from_data(TensorData::new(y_flat, [n, dim]), &train_dev);
+                let w_t = Tensor::<1>::from_data(TensorData::new(w_flat, [n]), &train_dev);
 
                 let out = ws_model.forward_step_batched_entities(
                     slots,
@@ -1197,7 +1206,12 @@ pub fn train_robotics_world_model(
                     Some(dt_t),
                     None,
                 );
-                let pred_loss = k_branch_wta_loss(out.pred_branches, out.pred_next, y_t);
+                let pred_loss = crate::jepa_geom::weighted_k_branch_wta_loss(
+                    out.pred_branches,
+                    out.pred_next,
+                    y_t,
+                    w_t,
+                );
                 let sigreg = compute_sigreg_loss(out.pred_raw, 16, step_seed);
                 step_seed = step_seed.wrapping_add(11);
                 let total = pred_loss + sigreg * 0.02;
@@ -1226,12 +1240,14 @@ pub fn train_robotics_world_model(
                 let mut a_flat = Vec::with_capacity(n * TEMPORAL_VISION_ACTION_DIM);
                 let mut dt_flat = Vec::with_capacity(n * DT_COND_DIM);
                 let mut y_flat = Vec::with_capacity(n * dim);
-                for (u_frame, u_state, act, dt, v) in &robo_trans[start..end] {
+                let mut w_flat = Vec::with_capacity(n);
+                for (u_frame, u_state, act, dt, v, w) in &robo_trans[start..end] {
                     s_flat.extend_from_slice(u_frame);
                     s_flat.extend_from_slice(u_state);
                     a_flat.extend_from_slice(act);
                     dt_flat.extend_from_slice(&encode_dt_features(*dt as f32));
                     y_flat.extend_from_slice(v);
+                    w_flat.push(*w);
                 }
 
                 let slots = Tensor::<3>::zeros([n, ws_cfg.num_slots, dim], &train_dev);
@@ -1245,6 +1261,7 @@ pub fn train_robotics_world_model(
                 let dt_t =
                     Tensor::<2>::from_data(TensorData::new(dt_flat, [n, DT_COND_DIM]), &train_dev);
                 let y_t = Tensor::<2>::from_data(TensorData::new(y_flat, [n, dim]), &train_dev);
+                let w_t = Tensor::<1>::from_data(TensorData::new(w_flat, [n]), &train_dev);
 
                 let out = ws_model.forward_step_batched_entities(
                     slots,
@@ -1255,7 +1272,12 @@ pub fn train_robotics_world_model(
                     Some(dt_t),
                     None,
                 );
-                let pred_loss = k_branch_wta_loss(out.pred_branches, out.pred_next, y_t);
+                let pred_loss = crate::jepa_geom::weighted_k_branch_wta_loss(
+                    out.pred_branches,
+                    out.pred_next,
+                    y_t,
+                    w_t,
+                );
                 let sigreg = compute_sigreg_loss(out.pred_raw, 16, step_seed);
                 step_seed = step_seed.wrapping_add(19);
 

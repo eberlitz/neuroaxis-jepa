@@ -23,6 +23,7 @@ pub mod inner_voice;
 pub mod input_pipeline;
 pub mod ipc;
 pub mod jepa1;
+pub mod jepa_geom;
 pub mod language_learner;
 pub mod mcp;
 pub mod model;
@@ -133,6 +134,13 @@ pub use jepa1::{
     Jepa1SleepBuffer, Jepa1SleepCompiler, Jepa1SleepDistillReport, Jepa1Transition,
     Jepa1WorkerState, MosaicExpertBank, MosaicMicroExpert, TemporalEnsembleBuffer,
     encode_features_to_latent, encode_obs_to_latent,
+};
+pub use jepa_geom::{
+    DistractorOverlaySpec, JepaGeomBenchReport, M59TrainConfig, M59TrainReport, PushBlockSim,
+    STASIS_GATE_CKPT_BASENAME, StasisGateModule, UMazeSim, apply_distractor_and_exogenous_overlay,
+    compute_episode_kurtosis_weights, fit_ridge_probe_r2, print_jepa_geom_comparison,
+    print_jepa_geom_report, run_jepa_geom_bench, train_m59_causal_geometric,
+    weighted_k_branch_wta_loss,
 };
 pub use model::{
     CoreV3RecurrentCore, HostProgressHeadCache, RecurrentSlotBlock, WorkspaceConfig,
