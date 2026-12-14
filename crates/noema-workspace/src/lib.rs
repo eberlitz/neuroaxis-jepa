@@ -50,6 +50,7 @@ pub mod speech_decoder;
 pub mod system1;
 pub mod text_planes;
 pub mod text_train;
+pub mod vision_bind;
 pub mod vocoder_pipeline;
 pub mod vocoder_train;
 pub mod vram_memory;
@@ -302,6 +303,14 @@ pub use specialists::{
     SyntacticRelationalSpecialist, UtteranceAnalysis, ZeroShotBenchmarkReport, ZeroShotTestCase,
     evaluate_zero_shot_generalization, evaluate_zero_shot_with_learner,
     zero_shot_unseen_test_frames,
+};
+pub use vision_bind::{
+    CANVAS_CELLS, CANVAS_DIM, CANVAS_GRID, FOVEA_NUM_TOKENS, FOVEA_PATCH_DIM, FOVEA_PATCH_PX,
+    FoveatedGlimpse, FoveatedPatchEncoder, FoveatedTokenizer, M60TrainConfig, M60TrainReport,
+    MotionGatedCanvas, SMALL_OBJ_CLASSES, SPATIAL_FEAT_DIM, VISION_BIND_CKPT_BASENAME,
+    VISION_NUM_SLOTS, VisionBindBenchReport, VisionBindModule, VisualSlotBinder, VisualSlotOutput,
+    print_vision_bind_comparison, print_vision_bind_report, run_vision_bind_bench,
+    split_caption_compositional, train_m60_vision_bind,
 };
 pub use vram_memory::VramMemoryIndex;
 pub use voice_synth::{

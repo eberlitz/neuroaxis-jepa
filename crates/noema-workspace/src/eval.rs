@@ -1627,6 +1627,7 @@ pub fn run_cognitive_eval(
                     grounding_model.as_ref(),
                     contextual_text.as_ref(),
                     eval_word_lookup.as_ref(),
+                    &cfg.data_root.join("checkpoints"),
                     &cfg.benchmarks_dir,
                     &ds_dir.join("coco2017"),
                     &infer_device,
@@ -2354,6 +2355,7 @@ fn eval_sugarcrepe_benchmark(
     grounding: Option<&ConceptualGroundingModel>,
     contextual_text: Option<&(ContextualTextEncoder, ContextualTextMeta)>,
     word_lookup: Option<&HashMap<String, Vec<f32>>>,
+    ckpt_dir: &Path,
     bench_dir: &Path,
     coco_dir: &Path,
     device: &Device,
@@ -2448,14 +2450,61 @@ fn eval_sugarcrepe_benchmark(
         all
     });
 
+    // Optional M60 additive VisualSlotBinder compositional residual (zero overhead when absent).
+    let vb_path = ckpt_dir.join(format!(
+        "{}_{dim}d.bpk",
+        crate::vision_bind::VISION_BIND_CKPT_BASENAME
+    ));
+    let mut img_sp: Vec<Option<Vec<f32>>> = Vec::new();
+    let vb_mod = if vb_path.is_file() && encs.vision_encoder().is_some() && contextual_text.is_some()
+    {
+        crate::vision_bind::VisionBindModule::new(dim, device)
+            .load_checkpoint(&vb_path)
+            .ok()
+            .map(|m| m.valid().to_device(device))
+    } else {
+        None
+    };
+
     let mut img_embs: Vec<Option<Vec<f32>>> = vec![None; ordered_paths.len()];
+    if vb_mod.is_some() {
+        img_sp = vec![None; ordered_paths.len()];
+    }
     let mut batch_chws: Vec<Vec<f32>> = Vec::with_capacity(64);
     let mut batch_idxs: Vec<usize> = Vec::with_capacity(64);
+    let sp_stride = crate::vision_bind::CANVAS_CELLS * crate::vision_bind::SPATIAL_FEAT_DIM;
     let flush_img_batch = |chws: &mut Vec<Vec<f32>>,
                            idxs: &mut Vec<usize>,
-                           out: &mut [Option<Vec<f32>>]| {
+                           out: &mut [Option<Vec<f32>>],
+                           out_sp: &mut [Option<Vec<f32>>]| {
         if chws.is_empty() {
             return;
+        }
+        if !out_sp.is_empty() {
+            if let Some(ve) = encs.vision_encoder() {
+                let mut flat = Vec::with_capacity(
+                    chws.len()
+                        * 3
+                        * crate::neural_encoders::VISION_INPUT_SIZE
+                        * crate::neural_encoders::VISION_INPUT_SIZE,
+                );
+                for c in chws.iter() {
+                    flat.extend_from_slice(c);
+                }
+                if let Ok((zf, sf)) = ve.encode_chw_batch_with_spatial(&flat, chws.len(), device) {
+                    for (k, &idx) in idxs.iter().enumerate() {
+                        if let Some(slot) = out.get_mut(idx) {
+                            *slot = Some(l2_normalize(&zf[k * dim..(k + 1) * dim]));
+                        }
+                        if let Some(sp_slot) = out_sp.get_mut(idx) {
+                            *sp_slot = Some(sf[k * sp_stride..(k + 1) * sp_stride].to_vec());
+                        }
+                    }
+                }
+                chws.clear();
+                idxs.clear();
+                return;
+            }
         }
         if let Ok(Some(embs)) = encs.encode_chw_batch(chws) {
             for (idx, emb) in idxs.iter().copied().zip(embs) {
@@ -2472,11 +2521,11 @@ fn eval_sugarcrepe_benchmark(
             batch_chws.push(chw);
             batch_idxs.push(idx);
             if batch_chws.len() >= 64 {
-                flush_img_batch(&mut batch_chws, &mut batch_idxs, &mut img_embs);
+                flush_img_batch(&mut batch_chws, &mut batch_idxs, &mut img_embs, &mut img_sp);
             }
         }
     }
-    flush_img_batch(&mut batch_chws, &mut batch_idxs, &mut img_embs);
+    flush_img_batch(&mut batch_chws, &mut batch_idxs, &mut img_embs, &mut img_sp);
 
     let mut all_caps = Vec::with_capacity(items.len() * 2);
     for (_, _, pos, neg) in &items {
@@ -2538,6 +2587,99 @@ fn eval_sugarcrepe_benchmark(
         cap_flat.chunks_exact(dim).map(l2_normalize).collect()
     };
 
+    // Compute optional M60 slot-binding compositional scores for SugarCrepe.
+    let mut slot_pos_scores: Option<Vec<f32>> = None;
+    let mut slot_neg_scores: Option<Vec<f32>> = None;
+    if let (Some(vb), Some((ctx_enc, _))) = (vb_mod.as_ref(), contextual_text) {
+        let mut h_caps = Vec::with_capacity(items.len() * 4);
+        let mut rds = Vec::with_capacity(items.len() * 2);
+        for (_, _, pos, neg) in &items {
+            for c in [pos, neg] {
+                let (h1, h2, rd) = crate::vision_bind::split_caption_compositional(c);
+                h_caps.push(h1);
+                h_caps.push(h2);
+                rds.push(rd);
+            }
+        }
+        let mut h_vecs = Vec::with_capacity(h_caps.len());
+        let mut h_ok = true;
+        for chunk in h_caps.chunks(256) {
+            match ctx_enc.encode_vis_sentences_with_lookup(
+                chunk,
+                |w| word_lookup.and_then(|m| m.get(w).map(Vec::as_slice)),
+                device,
+            ) {
+                Ok(v) => h_vecs.extend(v.into_iter().map(|r| l2_normalize(&r))),
+                Err(_) => {
+                    h_ok = false;
+                    break;
+                }
+            }
+        }
+        if h_ok && h_vecs.len() == items.len() * 4 {
+            let mut sp_pos = vec![0.0f32; items.len()];
+            let mut sp_neg = vec![0.0f32; items.len()];
+            for start in (0..items.len()).step_by(32) {
+                let end = (start + 32).min(items.len());
+                let mut valid_i = Vec::new();
+                let mut sp_b = Vec::new();
+                for (off, it) in items[start..end].iter().enumerate() {
+                    if let Some(&pid) = uniq_paths.get(&it.1) {
+                        if let Some(Some(spv)) = img_sp.get(pid) {
+                            valid_i.push(start + off);
+                            sp_b.extend_from_slice(spv);
+                        }
+                    }
+                }
+                if valid_i.is_empty() {
+                    continue;
+                }
+                let cn = valid_i.len();
+                let sp_t = Tensor::<3>::from_data(
+                    TensorData::new(
+                        sp_b,
+                        [
+                            cn,
+                            crate::vision_bind::CANVAS_CELLS,
+                            crate::vision_bind::SPATIAL_FEAT_DIM,
+                        ],
+                    ),
+                    device,
+                );
+                let slot_out = vb.binder.bind_slots(sp_t);
+                for (is_neg, dst) in [(0usize, &mut sp_pos), (1usize, &mut sp_neg)] {
+                    let mut cf = Vec::with_capacity(cn * dim);
+                    let mut h1f = Vec::with_capacity(cn * dim);
+                    let mut h2f = Vec::with_capacity(cn * dim);
+                    let mut rf = Vec::with_capacity(cn * 4);
+                    for &g in &valid_i {
+                        cf.extend_from_slice(&cap_vecs[g * 2 + is_neg]);
+                        h1f.extend_from_slice(&h_vecs[(g * 2 + is_neg) * 2]);
+                        h2f.extend_from_slice(&h_vecs[(g * 2 + is_neg) * 2 + 1]);
+                        rf.extend_from_slice(&rds[g * 2 + is_neg]);
+                    }
+                    let ct = Tensor::<2>::from_data(TensorData::new(cf, [cn, dim]), device);
+                    let h1t = Tensor::<2>::from_data(TensorData::new(h1f, [cn, dim]), device);
+                    let h2t = Tensor::<2>::from_data(TensorData::new(h2f, [cn, dim]), device);
+                    let rt = Tensor::<2>::from_data(TensorData::new(rf, [cn, 4]), device);
+                    if let Ok(sc) = vb
+                        .binder
+                        .score_slots_and_caption(&slot_out, ct, h1t, h2t, rt)
+                        .into_data()
+                        .convert::<f32>()
+                        .try_to_vec::<f32>()
+                    {
+                        for (k, &g) in valid_i.iter().enumerate() {
+                            dst[g] = sc[k];
+                        }
+                    }
+                }
+            }
+            slot_pos_scores = Some(sp_pos);
+            slot_neg_scores = Some(sp_neg);
+        }
+    }
+
     let mut sub_hits: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut total_hits = 0usize;
     let mut total_pairs = 0usize;
@@ -2575,6 +2717,10 @@ fn eval_sugarcrepe_benchmark(
                     s_neg += jepa_weight * cn;
                 }
             }
+        }
+        if let (Some(ref sp), Some(ref sn)) = (&slot_pos_scores, &slot_neg_scores) {
+            s_pos += 0.05 * sp[i].tanh();
+            s_neg += 0.05 * sn[i].tanh();
         }
         let ok = s_pos > s_neg;
         total_pairs += 1;

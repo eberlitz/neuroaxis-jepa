@@ -301,7 +301,7 @@ impl SpatialResSeVisionTower {
         }
     }
 
-    fn forward_all(&self, input: Tensor<4>) -> (Tensor<2>, Tensor<2>, Tensor<2>) {
+    fn forward_spatial_map(&self, input: Tensor<4>) -> Tensor<4> {
         let x = activation::gelu(self.gn1.forward(self.conv1.forward(input)));
         let x = activation::gelu(self.gn2.forward(self.conv2.forward(x)));
         let r2 = activation::gelu(self.gn2_res.forward(self.conv2_res.forward(x.clone())));
@@ -309,8 +309,10 @@ impl SpatialResSeVisionTower {
         let x = activation::gelu(self.gn3.forward(self.conv3.forward(x)));
         let x = activation::gelu(self.gn4.forward(self.conv4.forward(x)));
         let r4 = activation::gelu(self.gn4_res.forward(self.conv4_res.forward(x.clone())));
-        let x = self.se4.forward(x + r4);
+        self.se4.forward(x + r4)
+    }
 
+    fn forward_from_spatial_map(&self, x: Tensor<4>) -> (Tensor<2>, Tensor<2>, Tensor<2>) {
         let [b, c, hh, ww] = x.dims();
         let avg = x.clone().mean_dims(&[2, 3]).reshape([b, c]);
         let max = x.clone().reshape([b, c, hh * ww]).max_dim(2).reshape([b, c]);
@@ -342,14 +344,25 @@ impl SpatialResSeVisionTower {
             (z0.clone(), z0)
         };
 
-        let pooled = Tensor::cat(vec![avg, max], 1); // [B, 512]
-        let spatial = Tensor::cat(vec![horiz, vert], 1); // [B, 512]
+        let pooled = Tensor::cat(vec![avg, max], 1); // [B, 640]
+        let spatial = Tensor::cat(vec![horiz, vert], 1); // [B, 640]
         let hidden = activation::gelu(self.fc_hidden.forward(pooled))
             + activation::gelu(self.spatial_fc.forward(spatial)).mul_scalar(0.25);
         let raw_z = self.proj.forward(hidden);
         let z = l2_normalize_rows(raw_z.clone(), self.dim);
         let pred_txt = l2_normalize_rows(self.pred_text.forward(z.clone()), self.dim);
         (z, raw_z, pred_txt)
+    }
+
+    fn forward_all(&self, input: Tensor<4>) -> (Tensor<2>, Tensor<2>, Tensor<2>) {
+        let x = self.forward_spatial_map(input);
+        self.forward_from_spatial_map(x)
+    }
+
+    fn forward_spatial_and_z(&self, input: Tensor<4>) -> (Tensor<2>, Tensor<4>) {
+        let feat = self.forward_spatial_map(input);
+        let (z, _, _) = self.forward_from_spatial_map(feat.clone());
+        (z, feat)
     }
 }
 
@@ -378,6 +391,55 @@ impl NeuralVisionEncoder {
 
     pub fn forward(&self, images: Tensor<4>) -> Tensor<2> {
         self.forward_all(images).0
+    }
+
+    /// Returns `(z_unit [B, dim], spatial_map [B, 320, 8, 8])` without altering any weights (`M60`).
+    pub fn forward_with_spatial_map(&self, images: Tensor<4>) -> (Tensor<2>, Tensor<4>) {
+        self.tower.forward_spatial_and_z(images)
+    }
+
+    /// Encodes a flat `[batch_n, 3, 128, 128]` CHW batch on an already-validated inference model,
+    /// returning `(z_flat [batch_n * dim], spatial_tokens_flat [batch_n * 64 * 320])` (`M60`).
+    pub fn encode_chw_batch_with_spatial(
+        &self,
+        flat_chw: &[f32],
+        batch_n: usize,
+        infer_device: &Device,
+    ) -> Result<(Vec<f32>, Vec<f32>), WorkspaceError> {
+        if batch_n == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let expected_len = batch_n * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        if flat_chw.len() != expected_len {
+            return Err(WorkspaceError::InvalidConfig(format!(
+                "expected {expected_len} CHW floats for batch_n={batch_n}, got {}",
+                flat_chw.len()
+            )));
+        }
+        let t = Tensor::<4>::from_data(
+            TensorData::new(
+                flat_chw.to_vec(),
+                [batch_n, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE],
+            ),
+            infer_device,
+        );
+        let (z, feat) = self.forward_with_spatial_map(t);
+        let [b, c, hh, ww] = feat.dims();
+        // Permute [B, C, H, W] -> [B, H*W, C] so each of the 64 spatial cells is a contiguous 320d token.
+        let tokens = feat.reshape([b, c, hh * ww]).swap_dims(1, 2);
+        let z_vec = z
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        let tok_vec = tokens
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        Ok((z_vec, tok_vec))
     }
 
     /// Encodes a flat `[batch_n, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE]` tensor on an
@@ -839,6 +901,11 @@ pub struct NeuralPerceptualEncoders {
 }
 
 impl NeuralPerceptualEncoders {
+    /// Returns the loaded neural vision encoder, if available.
+    pub fn vision_encoder(&self) -> Option<&NeuralVisionEncoder> {
+        self.vision.as_deref()
+    }
+
     /// Creates an empty holder that triggers handcrafted descriptor fallbacks.
     pub fn empty(dim: usize, device: Device) -> Self {
         Self {

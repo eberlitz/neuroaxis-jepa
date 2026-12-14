@@ -87,6 +87,8 @@ fn main() -> ExitCode {
         "train-robotics" => run_train_robotics(&args[2..]),
         "jepa-geom-bench" => run_jepa_geom_bench_cli(&args[2..]),
         "train-jepa-geom" => run_train_jepa_geom_cli(&args[2..]),
+        "vision-bind-bench" => run_vision_bind_bench_cli(&args[2..]),
+        "train-vision-bind" => run_train_vision_bind_cli(&args[2..]),
         "train-plausibility" => run_train_plausibility(&args[2..]),
         "encoders-demo" => run_encoders_demo(&args[2..]),
         "router-demo" => run_router_demo(&args[2..]),
@@ -172,6 +174,8 @@ fn print_usage() {
     println!("  noema train-robotics [--epochs N] [--data-root DIR] M51 anchored robotics V-JEPA + tactile + WorkspaceModel co-training");
     println!("  noema jepa-geom-bench [--json PATH] [--compare BASE.json] [--data-root DIR] M59 3-probe causal-geometric world-model benchmark");
     println!("  noema train-jepa-geom [--epochs N] [--batch-size B] [--lr F] [--data-root DIR] M59 additive Core v3 causal-geometric + StasisGate hardening");
+    println!("  noema vision-bind-bench [--json PATH] [--compare BASE.json] [--data-root DIR] M60 4-probe active foveated vision & object-binding benchmark");
+    println!("  noema train-vision-bind [--epochs N] [--batch-size B] [--lr F] [--max-flickr F] [--data-root DIR] M60 additive Foveated + MotionGatedCanvas + SlotAttention training");
     println!("  noema train-plausibility [--epochs N] [--data-root DIR] M53a additive leak-free ConceptNet/Wiki/TinyStories PlausibilityScorer training");
     println!("  noema refresh-prototypes [--session DIR] [--backup] Refresh live vision/audio prototypes with M50 encoders");
     println!("  noema encoders-demo                                Evaluate & probe {DEFAULT_CONCEPT_DIM}d neural Vision+Audio vs handcrafted baselines");
@@ -19904,6 +19908,83 @@ fn run_train_jepa_geom_cli(args: &[String]) -> Result<(), String> {
         report.rolled_back,
         report.final_loss,
         report.final_stasis_loss,
+    );
+    Ok(())
+}
+
+fn run_vision_bind_bench_cli(args: &[String]) -> Result<(), String> {
+    let data_root = parse_optional_path_flag(args, "--data-root")?.unwrap_or_else(default_data_root);
+    let json_out = parse_optional_path_flag(args, "--json")?;
+    let compare_path = parse_optional_path_flag(args, "--compare")?;
+
+    let (device, desc) = init_strix_halo_gpu()?;
+    println!("=== M60 Active Foveated Vision & Object-Binding Benchmark (vision-bind-bench) ===");
+    println!("Active Device:   {desc}");
+    println!("Data Root:       {}", data_root.display());
+
+    let report = noema_workspace::run_vision_bind_bench(&data_root, DEFAULT_CONCEPT_DIM, &device)
+        .map_err(|e| format!("vision-bind-bench failed: {e}"))?;
+    noema_workspace::print_vision_bind_report(&report);
+
+    if let Some(base_path) = compare_path {
+        let raw = fs::read_to_string(&base_path)
+            .map_err(|e| format!("failed to read baseline {}: {e}", base_path.display()))?;
+        let base: noema_workspace::VisionBindBenchReport = serde_json::from_str(&raw)
+            .map_err(|e| format!("failed to parse baseline {}: {e}", base_path.display()))?;
+        noema_workspace::print_vision_bind_comparison(&base, &report);
+    }
+
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize report: {e}"))?;
+        fs::write(&out_path, body)
+            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+        println!("Wrote M60 benchmark JSON to {}", out_path.display());
+    }
+    Ok(())
+}
+
+fn run_train_vision_bind_cli(args: &[String]) -> Result<(), String> {
+    let data_root = parse_optional_path_flag(args, "--data-root")?.unwrap_or_else(default_data_root);
+    let epochs = parse_usize_flag(args, "--epochs", 22)?;
+    let batch_size = parse_usize_flag(args, "--batch-size", 32)?;
+    let lr = parse_f32_flag(args, "--lr", 7.5e-4)? as f64;
+    let max_flickr = parse_usize_flag(args, "--max-flickr", 5000)?;
+    let seed = parse_usize_flag(args, "--seed", 60)? as u64;
+
+    let (device, desc) = init_strix_halo_gpu()?;
+    println!("=== M60 Active Foveated Vision + MotionGatedCanvas + SlotAttention Training (train-vision-bind) ===");
+    println!("Active Device:   {desc}");
+    println!(
+        "Config:          epochs={epochs} | batch_size={batch_size} | lr={lr:.1e} | max_flickr={max_flickr} | seed={seed} | data_root={}",
+        data_root.display()
+    );
+
+    let cfg = noema_workspace::M60TrainConfig {
+        epochs,
+        batch_size,
+        lr,
+        max_flickr,
+        seed,
+        ..noema_workspace::M60TrainConfig::default()
+    };
+    let report = noema_workspace::train_m60_vision_bind(&data_root, &cfg, &device)
+        .map_err(|e| format!("train-vision-bind failed: {e}"))?;
+    println!(
+        "=== M60 Training Summary ===\n  epochs={} | elapsed={:.1}s | pooled_anchor_cos={:.4} (gate >= 0.95) | saved_vision_bind={}\n  final_slot_loss={:.4} | final_fovea_loss={:.4} | final_canvas_loss={:.4}",
+        report.epochs,
+        report.elapsed_secs,
+        report.pooled_anchor_cos,
+        report.saved_vision_bind,
+        report.final_slot_loss,
+        report.final_fovea_loss,
+        report.final_canvas_loss,
     );
     Ok(())
 }
