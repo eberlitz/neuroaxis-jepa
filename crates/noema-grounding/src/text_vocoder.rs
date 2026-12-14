@@ -16,7 +16,9 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use burn::nn::{Embedding, EmbeddingConfig, LayerNorm, LayerNormConfig, Linear, LinearConfig};
+use burn::nn::{
+    Embedding, EmbeddingConfig, Initializer, LayerNorm, LayerNormConfig, Linear, LinearConfig,
+};
 use burn::prelude::*;
 use burn::store::ModuleRecord;
 use burn::tensor::{Int, TensorData, activation};
@@ -50,6 +52,7 @@ pub const VOCODER_INTENT_EXPRESS_PAIN: usize = 4;
 pub const VOCODER_INTENT_REPORT_FACT: usize = 5;
 pub const VOCODER_INTENT_REFUSAL: usize = 6;
 pub const VOCODER_INTENT_CODE: usize = 7;
+pub const VOCODER_INTENT_NARRATIVE: usize = 8;
 
 /// Builds the fixed `[VOCODER_COND_DIM]` conditioning vector from language, discourse intent,
 /// homeostatic Affect scalars, and epistemic dispersion.
@@ -68,8 +71,13 @@ pub fn build_vocoder_cond_vec(
     let mut out = [0.0f32; VOCODER_COND_DIM];
     let l = lang_id.min(3);
     out[l] = 1.0;
-    let it = intent_id.min(7);
-    out[4 + it] = 1.0;
+    if intent_id <= 7 {
+        out[4 + intent_id] = 1.0;
+    } else if intent_id == VOCODER_INTENT_NARRATIVE {
+        out[19] = 1.0;
+    } else {
+        out[4 + 7] = 1.0;
+    }
     let clamp_s = |v: f32| if v.is_finite() { v.clamp(-2.0, 2.0) } else { 0.0 };
     out[12] = clamp_s(affect_valence);
     out[13] = clamp_s(affect_arousal);
@@ -161,10 +169,10 @@ impl Default for VocoderDecodeConfig {
         Self {
             max_blocks: 3,
             denoise_steps: 8,
-            early_exit_conf: 0.88,
+            early_exit_conf: 0.82,
             repetition_penalty: 1.15,
             min_blocks: 1,
-            copy_gate_boost: 1.5,
+            copy_gate_boost: 1.25,
         }
     }
 }
@@ -441,6 +449,7 @@ pub struct TextVocoder {
     slot_proj: Linear,
     slot_norm: LayerNorm,
     cond_proj: Linear,
+    cond_norm: LayerNorm,
     copy_key_proj: Linear,
     copy_key_norm: LayerNorm,
     layers: Vec<BlockDiffusionLayer>,
@@ -495,13 +504,24 @@ impl TextVocoder {
             layers.push(BlockDiffusionLayer::new(d, cfg.n_heads, cfg.d_ff, device));
         }
         Self {
-            token_embed: EmbeddingConfig::new(cfg.vocab_size, d).init(device),
-            pos_embed: EmbeddingConfig::new(cfg.max_seq_len, d).init(device),
+            token_embed: EmbeddingConfig::new(cfg.vocab_size, d)
+                .with_initializer(Initializer::Normal {
+                    mean: 0.0,
+                    std: 0.02,
+                })
+                .init(device),
+            pos_embed: EmbeddingConfig::new(cfg.max_seq_len, d)
+                .with_initializer(Initializer::Normal {
+                    mean: 0.0,
+                    std: 0.02,
+                })
+                .init(device),
             time_fc1: LinearConfig::new(64, d).init(device),
             time_fc2: LinearConfig::new(d, d).init(device),
             slot_proj: LinearConfig::new(cfg.slot_dim, d).init(device),
             slot_norm: LayerNormConfig::new(d).init(device),
             cond_proj: LinearConfig::new(cfg.cond_dim, d).init(device),
+            cond_norm: LayerNormConfig::new(d).init(device),
             copy_key_proj: LinearConfig::new(cfg.slot_dim, d).init(device),
             copy_key_norm: LayerNormConfig::new(d).init(device),
             layers,
@@ -548,7 +568,7 @@ impl TextVocoder {
         let emb = v * d + self.max_seq_len * d;
         let time = 64 * d + d + d * d + d;
         let proj = self.slot_dim * d + d + 2 * d
-            + VOCODER_COND_DIM * d + d
+            + VOCODER_COND_DIM * d + d + 2 * d
             + self.slot_dim * d + d + 2 * d;
         let per_layer = (d * 3 * d + 3 * d)
             + (d * d + d)
@@ -570,18 +590,18 @@ impl TextVocoder {
         cond: Tensor<2>,
         copy_keys: Tensor<3>,
         copy_mask: Tensor<2>,
-    ) -> (Tensor<3>, Tensor<3>, Tensor<4>, Tensor<3>) {
+    ) -> (Tensor<3>, Tensor<3>, Tensor<3>, Tensor<4>, Tensor<3>) {
         let b = slots.dims()[0];
         let device = slots.device();
         let s_mem = self.slot_norm.forward(self.slot_proj.forward(slots));
         let c_mem = self
-            .cond_proj
-            .forward(cond)
+            .cond_norm
+            .forward(self.cond_proj.forward(cond))
             .reshape([b, 1, self.d_model]);
         let cp_mem = self
             .copy_key_norm
             .forward(self.copy_key_proj.forward(copy_keys));
-        let memory = Tensor::cat(vec![s_mem, c_mem, cp_mem.clone()], 1);
+        let memory = Tensor::cat(vec![s_mem, c_mem.clone(), cp_mem.clone()], 1);
 
         let ones_cond = Tensor::<2>::ones([b, 1], &device);
         let full_mem_mask = Tensor::cat(vec![slot_mask, ones_cond, copy_mask.clone()], 1);
@@ -592,7 +612,7 @@ impl TextVocoder {
         let copy_bias = (Tensor::<2>::ones([b, self.max_copy_slots], &device) - copy_mask)
             .mul_scalar(-1.0e4)
             .reshape([b, 1, self.max_copy_slots]);
-        (memory, cp_mem, mem_bias_4d, copy_bias)
+        (memory, c_mem, cp_mem, mem_bias_4d, copy_bias)
     }
 
     fn append_block_to_prefix_kvs(
@@ -699,6 +719,7 @@ impl TextVocoder {
         &self,
         active_ids: Tensor<2, Int>,
         pos_blk: &Tensor<3>,
+        c_mem: &Tensor<3>,
         prefix_kvs: Option<&[CachedPrefixKv]>,
         layer_kvs: &[PreparedLayerCrossKv],
         cp_mem_t: Option<&Tensor<3>>,
@@ -716,7 +737,7 @@ impl TextVocoder {
             .time_fc2
             .forward(activation::gelu(self.time_fc1.forward(t_in)))
             .reshape([b, 1, self.d_model]);
-        let mut h = tok_e + pos_blk.clone() + t_emb;
+        let mut h = tok_e + pos_blk.clone() + t_emb + c_mem.clone();
 
         for (li, (layer, ckv)) in self.layers.iter().zip(layer_kvs.iter()).enumerate() {
             let pkv = prefix_kvs.and_then(|v| v.get(li));
@@ -746,6 +767,7 @@ impl TextVocoder {
         blk_mask_t: &Tensor<3>,
         self_bias_4d: &Tensor<4>,
         memory: &Tensor<3>,
+        c_mem: &Tensor<3>,
         cp_mem: &Tensor<3>,
         mem_bias_4d: &Tensor<4>,
         copy_bias: &Tensor<3>,
@@ -761,7 +783,7 @@ impl TextVocoder {
             .time_fc2
             .forward(activation::gelu(self.time_fc1.forward(t_in)))
             .reshape([b, 1, self.d_model]);
-        let mut h = tok_e + pos_e.clone() + t_emb * blk_mask_t.clone();
+        let mut h = tok_e + pos_e.clone() + (t_emb + c_mem.clone()) * blk_mask_t.clone();
 
         for layer in &self.layers {
             h = layer.forward(h, self_bias_4d, memory, mem_bias_4d);
@@ -807,7 +829,7 @@ impl TextVocoder {
         let blk_mask_t =
             Tensor::<3>::from_data(TensorData::new(blk_mask_v, [1, total_len, 1]), &device);
         let self_bias_4d = build_bd3_self_attn_bias(total_len, prefix_len, &device);
-        let (memory, cp_mem, mem_bias_4d, copy_bias) =
+        let (memory, c_mem, cp_mem, mem_bias_4d, copy_bias) =
             self.prepare_memory(slots, slot_mask, cond, copy_keys, copy_mask);
         self.forward_block_prepared(
             seq_ids,
@@ -816,6 +838,7 @@ impl TextVocoder {
             &blk_mask_t,
             &self_bias_4d,
             &memory,
+            &c_mem,
             &cp_mem,
             &mem_bias_4d,
             &copy_bias,
@@ -887,7 +910,7 @@ impl TextVocoder {
             Tensor::<2>::from_data(TensorData::new(cm_vec.clone(), [1, c_slots]), &infer_dev);
 
         // Precompute cross-attention memory AND per-layer Cross-KV ONCE for all blocks & steps.
-        let (memory, cp_mem, mem_bias_4d, copy_bias) =
+        let (memory, c_mem, cp_mem, mem_bias_4d, copy_bias) =
             self.prepare_memory(slots_t, slot_mask_t, cond_t, copy_keys_t, copy_mask_t);
         let layer_kvs: Vec<PreparedLayerCrossKv> = self
             .layers
@@ -916,6 +939,9 @@ impl TextVocoder {
         let mut all_finite = true;
         let mut cached_prefix_kvs: Option<Vec<CachedPrefixKv>> = None;
         let mut cached_prefix_len = 0usize;
+        let mut used_copy_slots = [false; VOCODER_MAX_COPY_SLOTS];
+
+        let is_dup_exempt = |tid: u16| -> bool { tid < BPE_COPY_BASE_ID };
 
         for blk_idx in 0..max_blocks {
             let blk_t0 = Instant::now();
@@ -954,21 +980,35 @@ impl TextVocoder {
                 Tensor::<2, Int>::from_data(TensorData::new(pos_blk_idx, [1, blk]), &infer_dev);
             let pos_blk = self.pos_embed.forward(pos_blk_t);
 
-            // Static logit bias for this block (masks specials & inactive copy slots).
+            // Static logit bias for this block (masks specials, inactive & already-emitted copy slots).
+            // Allow `BPE_PAD_ID` once `min_blocks` is satisfied so short replies terminate crisply
+            // instead of stretching across all 32 positions (`LLaDA` / `BD3-LM` masked-PAD).
             let mut base_bias = vec![0.0f32; v_size];
-            base_bias[BPE_PAD_ID as usize] = -1.0e4;
+            if (blk_idx + 1) < min_blocks {
+                base_bias[BPE_PAD_ID as usize] = -1.0e4;
+                base_bias[BPE_EOS_ID as usize] = -1.0e4;
+                base_bias[BPE_EOB_ID as usize] = -1.0e4;
+            }
             base_bias[BPE_MASK_ID as usize] = -1.0e4;
             base_bias[BPE_BOS_ID as usize] = -1.0e4;
             for slot in &mut base_bias[5..=7] {
                 *slot = -1.0e4;
             }
-            if (blk_idx + 1) < min_blocks {
-                base_bias[BPE_EOS_ID as usize] = -1.0e4;
-                base_bias[BPE_EOB_ID as usize] = -1.0e4;
-            }
             for (slot, &active_f) in cm_vec.iter().enumerate() {
                 if active_f < 0.5 {
                     base_bias[BPE_COPY_BASE_ID as usize + slot] = -1.0e4;
+                } else if used_copy_slots[slot] {
+                    base_bias[BPE_COPY_BASE_ID as usize + slot] = -14.0;
+                }
+            }
+            // Cross-block trailing repetition damping on content tokens.
+            if cfg.repetition_penalty > 1.0 && !all_tokens.is_empty() {
+                let tail_start = all_tokens.len().saturating_sub(16);
+                for &prev_tok in &all_tokens[tail_start..] {
+                    let tid = prev_tok as usize;
+                    if tid < v_size && !is_dup_exempt(prev_tok) && prev_tok >= 272 {
+                        base_bias[tid] -= 1.0;
+                    }
                 }
             }
             let base_bias_t = Tensor::<3>::from_data(
@@ -992,6 +1032,7 @@ impl TextVocoder {
                 let (v_logits_t, copy_out) = self.forward_active_block_cached(
                     act_t,
                     &pos_blk,
+                    &c_mem,
                     cached_prefix_kvs.as_deref(),
                     &layer_kvs,
                     cp_mem_t.as_ref(),
@@ -1000,19 +1041,28 @@ impl TextVocoder {
                     &[noise_t],
                 );
 
-                // Reuse base_bias_t on step 0; apply dynamic repetition & copy dedup on subsequent steps.
+                // Reuse base_bias_t on step 0; apply dynamic copy-once & repetition damping on subsequent steps.
                 let bias_t = if step == 0 {
                     base_bias_t.clone()
                 } else {
                     let mut step_bias = base_bias.clone();
+                    for (slot, &used) in used_copy_slots.iter().enumerate() {
+                        if used {
+                            step_bias[BPE_COPY_BASE_ID as usize + slot] = -14.0;
+                        }
+                    }
                     for (p, &tok) in active.iter().enumerate() {
                         if !is_masked[p] {
                             let tid = tok as usize;
                             if tid >= BPE_COPY_BASE_ID as usize
                                 && tid < (BPE_COPY_BASE_ID as usize + c_slots)
                             {
-                                step_bias[tid] -= 8.0;
-                            } else if cfg.repetition_penalty > 1.0 && tid >= 16 && tid < v_size {
+                                step_bias[tid] = -14.0;
+                            } else if cfg.repetition_penalty > 1.0
+                                && tid >= 16
+                                && tid < v_size
+                                && !is_dup_exempt(tok)
+                            {
                                 step_bias[tid] -= 1.8;
                             }
                         }
@@ -1032,56 +1082,181 @@ impl TextVocoder {
                     v_logits_t + bias_t
                 };
                 let probs = activation::softmax(adj_logits, 2);
-                let (max_probs_t, best_ids_t) = probs.max_dim_with_indices(2);
+                let (max_probs_t, best_ids_t) = probs.clone().max_dim_with_indices(2);
+                // 100% GPU top-2 margin computation (`margin = p1 - p2`) with zero host upload.
+                let top1_mask = probs.clone().equal(max_probs_t.clone()).float();
+                let probs2 = probs - top1_mask.mul_scalar(2.0);
+                let (second_probs_t, second_ids_t) = probs2.max_dim_with_indices(2);
 
-                let max_probs = max_probs_t
+                let top2_probs = Tensor::cat(vec![max_probs_t, second_probs_t], 2)
                     .try_into_data()
                     .map_err(|e| GroundingError::TensorRead(e.to_string()))?
                     .try_to_vec::<f32>()
                     .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
-                let best_ids = best_ids_t
+                let top2_ids = Tensor::cat(vec![best_ids_t, second_ids_t], 2)
                     .try_into_data()
                     .map_err(|e| GroundingError::TensorRead(e.to_string()))?
                     .try_to_vec::<i32>()
                     .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
 
-                if !max_probs.iter().all(|x| x.is_finite()) {
+                if !top2_probs.iter().all(|x| x.is_finite()) {
                     all_finite = false;
                     break;
                 }
 
-                let mut cands: Vec<(usize, u16, f32)> = Vec::with_capacity(remaining);
+                // (pos, tid1, p1, margin, tid2, p2)
+                let mut cands: Vec<(usize, u16, f32, f32, u16, f32)> =
+                    Vec::with_capacity(remaining);
                 for pos in 0..blk {
                     if !is_masked[pos] {
                         continue;
                     }
-                    let tid = best_ids[pos].clamp(0, (v_size - 1) as i32) as u16;
-                    let conf = max_probs[pos].clamp(0.0, 1.0);
-                    cands.push((pos, tid, conf));
+                    let tid1 = top2_ids[pos * 2].clamp(0, (v_size - 1) as i32) as u16;
+                    let p1 = top2_probs[pos * 2].clamp(0.0, 1.0);
+                    let tid2 = top2_ids[pos * 2 + 1].clamp(0, (v_size - 1) as i32) as u16;
+                    let p2 = top2_probs[pos * 2 + 1].clamp(0.0, 1.0);
+                    let margin = (p1 - p2).max(0.0);
+                    cands.push((pos, tid1, p1, margin, tid2, p2));
                 }
 
-                // Confidence-based early exit: if all remaining masked positions are >= early_exit_conf,
-                // commit them all immediately!
                 let all_confident = !cands.is_empty()
-                    && cands.iter().all(|&(_, _, c)| c >= cfg.early_exit_conf);
+                    && cands.iter().all(|&(_, _, c, _, _, _)| c >= cfg.early_exit_conf);
                 let steps_left = max_steps - step;
                 let commit_n = if all_confident || steps_left <= 1 {
                     cands.len()
+                } else if step == 0 {
+                    2.min(remaining)
+                } else if step == 1 {
+                    3.min(remaining)
                 } else {
                     remaining.div_ceil(steps_left).max(1)
                 };
 
+                // Sort by top-2 margin descending, tie-breaking by p1 descending, then pos ascending.
                 cands.sort_by(|a, b| {
-                    b.2.partial_cmp(&a.2)
+                    b.3.partial_cmp(&a.3)
                         .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| {
+                            b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal)
+                        })
                         .then_with(|| a.0.cmp(&b.0))
                 });
-                for &(pos, tid, conf) in cands.iter().take(commit_n) {
-                    active[pos] = tid;
+
+                let mut step_used_copy = used_copy_slots;
+                let mut committed_this_step = 0usize;
+                let mut eos_committed_at: Option<usize> = None;
+
+                for &(pos, tid1, p1, _, tid2, p2) in &cands {
+                    if committed_this_step >= commit_n {
+                        break;
+                    }
+                    if !is_masked[pos] {
+                        continue;
+                    }
+                    let mut chosen = tid1;
+                    let mut chosen_p = p1;
+
+                    let is_copy_tok = |t: u16| -> Option<usize> {
+                        if t >= BPE_COPY_BASE_ID && t < BPE_COPY_BASE_ID + (c_slots as u16) {
+                            Some((t - BPE_COPY_BASE_ID) as usize)
+                        } else {
+                            None
+                        }
+                    };
+                    let has_adj_dup = |t: u16, active_buf: &[u16], masked_buf: &[bool]| -> bool {
+                        if is_dup_exempt(t) {
+                            return false;
+                        }
+                        let left_dup = pos > 0 && !masked_buf[pos - 1] && active_buf[pos - 1] == t;
+                        let right_dup =
+                            pos + 1 < blk && !masked_buf[pos + 1] && active_buf[pos + 1] == t;
+                        left_dup || right_dup
+                    };
+
+                    // Guard 1: Prevent duplicate Plane-3 [COPY_k] within the same step or utterance.
+                    if let Some(cslot) = is_copy_tok(chosen) {
+                        if step_used_copy[cslot] {
+                            if steps_left <= 1 {
+                                chosen = tid2;
+                                chosen_p = p2;
+                            } else {
+                                continue;
+                            }
+                        }
+                    }
+                    // Guard 2: Prevent adjacent identical token stutter.
+                    if has_adj_dup(chosen, &active, &is_masked) {
+                        if steps_left <= 1 {
+                            if !has_adj_dup(tid2, &active, &is_masked)
+                                && is_copy_tok(tid2).is_none_or(|cs| !step_used_copy[cs])
+                            {
+                                chosen = tid2;
+                                chosen_p = p2;
+                            }
+                        } else {
+                            continue;
+                        }
+                    }
+
+                    active[pos] = chosen;
                     is_masked[pos] = false;
                     remaining = remaining.saturating_sub(1);
-                    conf_sum += conf;
+                    conf_sum += chosen_p;
                     conf_cnt += 1;
+                    committed_this_step += 1;
+                    if let Some(cslot) = is_copy_tok(chosen) {
+                        step_used_copy[cslot] = true;
+                        used_copy_slots[cslot] = true;
+                    }
+                    if (chosen == BPE_EOS_ID || chosen == BPE_EOB_ID)
+                        && (blk_idx + 1) >= min_blocks
+                    {
+                        eos_committed_at = Some(match eos_committed_at {
+                            Some(prev) => prev.min(pos),
+                            None => pos,
+                        });
+                    }
+                }
+
+                // Guarantee forward progress if every candidate was skipped by duplicate guards.
+                if committed_this_step == 0 {
+                    if let Some(&(pos, tid1, p1, _, tid2, p2)) = cands.first() {
+                        let use_alt = (tid1 >= BPE_COPY_BASE_ID
+                            && tid1 < BPE_COPY_BASE_ID + (c_slots as u16)
+                            && used_copy_slots[(tid1 - BPE_COPY_BASE_ID) as usize])
+                            || (!is_dup_exempt(tid1)
+                                && ((pos > 0 && !is_masked[pos - 1] && active[pos - 1] == tid1)
+                                    || (pos + 1 < blk
+                                        && !is_masked[pos + 1]
+                                        && active[pos + 1] == tid1)));
+                        let (chosen, chosen_p) = if use_alt { (tid2, p2) } else { (tid1, p1) };
+                        active[pos] = chosen;
+                        is_masked[pos] = false;
+                        remaining = remaining.saturating_sub(1);
+                        conf_sum += chosen_p;
+                        conf_cnt += 1;
+                        if chosen >= BPE_COPY_BASE_ID
+                            && chosen < BPE_COPY_BASE_ID + (c_slots as u16)
+                        {
+                            used_copy_slots[(chosen - BPE_COPY_BASE_ID) as usize] = true;
+                        }
+                        if (chosen == BPE_EOS_ID || chosen == BPE_EOB_ID)
+                            && (blk_idx + 1) >= min_blocks
+                        {
+                            eos_committed_at = Some(pos);
+                        }
+                    }
+                }
+
+                // Immediate EOS truncation: freeze all positions after committed EOS as PAD.
+                if let Some(eos_pos) = eos_committed_at {
+                    for p in (eos_pos + 1)..blk {
+                        if is_masked[p] {
+                            active[p] = BPE_PAD_ID;
+                            is_masked[p] = false;
+                            remaining = remaining.saturating_sub(1);
+                        }
+                    }
                 }
                 if all_confident {
                     break;
@@ -1093,7 +1268,7 @@ impl TextVocoder {
 
             let mut hit_stop = false;
             for &tok in &active {
-                if tok == BPE_EOS_ID || tok == BPE_EOB_ID {
+                if tok == BPE_EOS_ID || tok == BPE_EOB_ID || tok == BPE_PAD_ID {
                     hit_stop = true;
                     break;
                 }
@@ -1209,7 +1384,7 @@ impl TextVocoder {
         let copy_mask_t =
             Tensor::<2>::from_data(TensorData::new(cm_vec.clone(), [1, c_slots]), &infer_dev);
 
-        let (memory, cp_mem, mem_bias_4d, copy_bias) =
+        let (memory, c_mem, cp_mem, mem_bias_4d, copy_bias) =
             self.prepare_memory(slots_t, slot_mask_t, cond_t, copy_keys_t, copy_mask_t);
         let layer_kvs: Vec<PreparedLayerCrossKv> = self
             .layers
@@ -1293,6 +1468,7 @@ impl TextVocoder {
             let (v_logits_t, copy_out) = self.forward_active_block_cached(
                 act_t,
                 &pos_blk,
+                &c_mem,
                 cached_prefix_kvs.as_deref(),
                 &layer_kvs,
                 cp_mem_t.as_ref(),
@@ -1590,7 +1766,7 @@ mod tests {
             &[0.45],
         );
 
-        let (memory, cp_mem, mem_bias_4d, copy_bias) =
+        let (memory, c_mem, cp_mem, mem_bias_4d, copy_bias) =
             voc.prepare_memory(s_t, sm_t, c_t, ck_t, cm_t);
         let layer_kvs: Vec<PreparedLayerCrossKv> = voc
             .layers
@@ -1611,6 +1787,7 @@ mod tests {
         let (cached_logits_t, _) = voc.forward_active_block_cached(
             act_t,
             &pos_blk,
+            &c_mem,
             Some(&pref_kvs),
             &layer_kvs,
             Some(&cp_t),
@@ -1728,5 +1905,60 @@ mod tests {
             first_choice, second_choice,
             "banned tuple should force next-best grammatically valid candidate"
         );
+    }
+
+    #[test]
+    fn narrative_intent_uses_spare_cond_dim_and_copy_once_prevents_spam() {
+        let cond_nar = build_vocoder_cond_vec(
+            VOCODER_LANG_EN,
+            VOCODER_INTENT_NARRATIVE,
+            0.2,
+            0.3,
+            0.0,
+            0.5,
+            0.2,
+            0.0,
+            0.1,
+        );
+        assert_eq!(cond_nar[19], 1.0);
+        for &v in &cond_nar[4..12] {
+            assert_eq!(v, 0.0);
+        }
+
+        let device = Device::flex();
+        device.seed(5709);
+        let cfg = TextVocoderConfig::tiny_for_test();
+        let voc = TextVocoder::new(&cfg, &device);
+        let bpe = ByteBpeTokenizer::byte_only();
+        let slots = vec![deterministic_unit_vec(77, cfg.slot_dim)];
+        let copy_keys = vec![
+            deterministic_unit_vec(78, cfg.slot_dim),
+            deterministic_unit_vec(79, cfg.slot_dim),
+        ];
+        let copy_spans = vec!["Alpha-99".to_string(), "Beta-42".to_string()];
+        let dec = VocoderDecodeConfig {
+            max_blocks: 2,
+            min_blocks: 2,
+            denoise_steps: 6,
+            copy_gate_boost: 6.0,
+            ..Default::default()
+        };
+        let res = voc
+            .generate_blocks(&bpe, &slots, &cond_nar, &copy_keys, &copy_spans, &dec, &device)
+            .expect("generate blocks with copy-once");
+        assert!(res.all_finite);
+        // Each copy slot must appear at most once across the entire utterance (zero spam!).
+        let c0 = res
+            .token_ids
+            .iter()
+            .filter(|&&id| id == BPE_COPY_BASE_ID)
+            .count();
+        let c1 = res
+            .token_ids
+            .iter()
+            .filter(|&&id| id == BPE_COPY_BASE_ID + 1)
+            .count();
+        assert!(c0 <= 1, "COPY_0 spammed {c0} times");
+        assert!(c1 <= 1, "COPY_1 spammed {c1} times");
     }
 }

@@ -21,23 +21,23 @@ use burn::optim::{AdamWConfig, GradientsParams};
 use burn::prelude::*;
 use burn::tensor::{Int, TensorData, activation};
 use noema_core::{
-    DEFAULT_CONCEPT_DIM, LanguageTag, SemanticRelationKind, deterministic_unit_vec, l2_norm,
-    l2_normalize, stable_hash,
+    DEFAULT_CONCEPT_DIM, LanguageTag, SemanticRelationKind, l2_norm, l2_normalize,
 };
 use noema_grounding::{
     BPE_COPY_BASE_ID, BPE_DEFAULT_VOCAB_SIZE, BPE_EOS_ID, BPE_MASK_ID, BPE_MAX_COPY_SLOTS,
     BPE_PAD_ID, ByteBpeTokenizer, ContextualTextConfig, ContextualTextEncoder, TextVocoder,
     TextVocoderConfig, VOCODER_BLOCK_SIZE, VOCODER_COND_DIM, VOCODER_INTENT_ANSWER,
     VOCODER_INTENT_ASK_CLARIFICATION, VOCODER_INTENT_EXPRESS_JOY, VOCODER_INTENT_EXPRESS_PAIN,
-    VOCODER_INTENT_REFUSAL, VOCODER_INTENT_REPORT_FACT, VOCODER_INTENT_STATEMENT, VOCODER_LANG_EN,
-    VOCODER_LANG_PT, VOCODER_MAX_COPY_SLOTS, VOCODER_MAX_SEQ_LEN, VOCODER_MAX_SLOTS,
-    build_vocoder_cond_vec,
+    VOCODER_INTENT_NARRATIVE, VOCODER_INTENT_REFUSAL, VOCODER_INTENT_REPORT_FACT,
+    VOCODER_INTENT_STATEMENT, VOCODER_LANG_EN, VOCODER_LANG_PT, VOCODER_MAX_COPY_SLOTS,
+    VOCODER_MAX_SEQ_LEN, VOCODER_MAX_SLOTS, build_vocoder_cond_vec,
 };
 use noema_memory::AssociativeMemory;
 
 use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel};
 use crate::text_planes::extract_verbatim_spans;
 use crate::text_train::build_word_embedding_lookup;
+use crate::vocoder_pipeline::build_vocoder_slots_batch;
 
 /// Training hyperparameters for [`train_text_vocoder`].
 #[derive(Debug, Clone)]
@@ -51,6 +51,7 @@ pub struct TextVocoderTrainConfig {
     pub max_wiki_pt: usize,
     pub max_stories: usize,
     pub max_grounded_pairs: usize,
+    pub warm_start: bool,
     pub seed: u64,
 }
 
@@ -60,12 +61,13 @@ impl Default for TextVocoderTrainConfig {
             dim: DEFAULT_CONCEPT_DIM,
             vocab_size: BPE_DEFAULT_VOCAB_SIZE,
             epochs: 8,
-            batch_size: 32,
-            lr: 4.0e-4,
-            max_wiki_en: 3_600,
-            max_wiki_pt: 3_600,
-            max_stories: 2_400,
-            max_grounded_pairs: 4_800,
+            batch_size: 64,
+            lr: 8.0e-4,
+            max_wiki_en: 2_000,
+            max_wiki_pt: 2_000,
+            max_stories: 800,
+            max_grounded_pairs: 16_000,
+            warm_start: false,
             seed: 57,
         }
     }
@@ -82,6 +84,8 @@ pub struct TextVocoderTrainReport {
     pub final_loss: f32,
     pub final_mdlm_loss: f32,
     pub final_copy_loss: f32,
+    pub best_val_mdlm_loss: f32,
+    pub best_val_ppl: f32,
     pub elapsed_secs: f64,
 }
 
@@ -140,6 +144,7 @@ struct RawVocoderDoc {
     copy_spans: Vec<String>,
     /// Optional explicit concept vectors (for grounded bilingual pairs sharing identical slots).
     explicit_slots: Option<Vec<Vec<f32>>>,
+    is_grounded: bool,
 }
 
 struct VocoderBlockSample {
@@ -149,6 +154,7 @@ struct VocoderBlockSample {
     cond: [f32; VOCODER_COND_DIM],
     copy_keys_idx: Option<usize>,
     n_copy: u8,
+    is_grounded: bool,
 }
 
 fn deterministic_shuffle<T>(items: &mut [T], seed: u64) {
@@ -245,6 +251,7 @@ fn load_wiki_docs(
             cond,
             copy_spans: spans,
             explicit_slots: None,
+            is_grounded: false,
         });
     }
     out
@@ -259,7 +266,7 @@ fn load_tinystories_docs(path: &Path, max_docs: usize) -> Vec<RawVocoderDoc> {
     let mut buf = String::new();
     let cond = build_vocoder_cond_vec(
         VOCODER_LANG_EN,
-        VOCODER_INTENT_STATEMENT,
+        VOCODER_INTENT_NARRATIVE,
         0.15,
         0.20,
         0.0,
@@ -283,6 +290,7 @@ fn load_tinystories_docs(path: &Path, max_docs: usize) -> Vec<RawVocoderDoc> {
                         cond,
                         copy_spans: Vec::new(),
                         explicit_slots: None,
+                        is_grounded: false,
                     });
                 }
             }
@@ -331,9 +339,15 @@ fn build_grounded_bilingual_and_copy_docs(
             bilingual_cids.push(cid);
         }
     }
-    deterministic_shuffle(&mut bilingual_cids, seed ^ 0xB111_0057);
+    // Prioritize the highest-connectivity everyday bilingual concepts (by semantic graph degree)
+    // instead of diluting across 10k+ rare one-shot WordNet synsets.
+    bilingual_cids.sort_by(|&a, &b| {
+        let deg_a = memory.relations_for(a).len();
+        let deg_b = memory.relations_for(b).len();
+        deg_b.cmp(&deg_a).then_with(|| a.0.cmp(&b.0))
+    });
 
-    let max_bi = (max_pairs * 2 / 3).min(bilingual_cids.len());
+    let max_bi = 2_400usize.min(bilingual_cids.len());
     for (idx, &cid) in bilingual_cids.iter().take(max_bi).enumerate() {
         let Some(en_lbl) = memory.canonical_label(cid, &en) else {
             continue;
@@ -349,12 +363,24 @@ fn build_grounded_bilingual_and_copy_docs(
         let clean_def = memory
             .concept(cid)
             .and_then(|n| n.definition.as_deref())
-            .map(|d| d.split(';').next().unwrap_or("").trim().to_string())
+            .map(|d| {
+                d.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .take(10)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
             .filter(|d| d.len() >= 8);
 
         let mut rel_slots: Vec<Vec<f32>> = vec![l2_normalize(emb)];
         let mut en_rel_text: Option<String> = None;
         let mut pt_rel_text: Option<String> = None;
+        let mut en_rel_targets: Vec<String> = Vec::new();
+        let mut pt_rel_targets: Vec<String> = Vec::new();
+        let mut en_multi_clauses: Vec<String> = Vec::new();
+        let mut pt_multi_clauses: Vec<String> = Vec::new();
         for (rk, tgt, _) in memory.relations_for(cid).iter().take(6) {
             let tcanon = memory.canonical_id(*tgt);
             if let Some(temb) = memory.concept_embedding(tcanon) {
@@ -362,108 +388,203 @@ fn build_grounded_bilingual_and_copy_docs(
                     rel_slots.push(l2_normalize(temb));
                 }
             }
-            if en_rel_text.is_none() {
-                if let (Some(te), Some(tp)) = (
-                    memory.canonical_label(tcanon, &en),
-                    memory.canonical_label(tcanon, &pt),
-                ) {
-                    let te_c = te.replace('_', " ");
-                    let tp_c = tp.replace('_', " ");
-                    match rk {
-                        SemanticRelationKind::Hypernym => {
-                            en_rel_text = Some(format!("{clean_en} is a kind of {te_c}."));
-                            pt_rel_text = Some(format!("{clean_pt} é um tipo de {tp_c}."));
-                        }
-                        SemanticRelationKind::LocatedIn => {
-                            en_rel_text = Some(format!("{clean_en} is located in {te_c}."));
-                            pt_rel_text = Some(format!("{clean_pt} está localizado em {tp_c}."));
-                        }
-                        SemanticRelationKind::UsedFor => {
-                            en_rel_text = Some(format!("{clean_en} is used for {te_c}."));
-                            pt_rel_text = Some(format!("{clean_pt} é usado para {tp_c}."));
-                        }
-                        SemanticRelationKind::HasProperty => {
-                            en_rel_text = Some(format!("{clean_en} has the property {te_c}."));
-                            pt_rel_text = Some(format!("{clean_pt} tem a propriedade {tp_c}."));
-                        }
-                        _ => {}
+            if let (Some(te), Some(tp)) = (
+                memory.canonical_label(tcanon, &en),
+                memory.canonical_label(tcanon, &pt),
+            ) {
+                let te_c = te.replace('_', " ");
+                let tp_c = tp.replace('_', " ");
+                let clause_pair = match rk {
+                    SemanticRelationKind::Hypernym => Some((
+                        format!("{clean_en} is a kind of {te_c}."),
+                        format!("{clean_pt} é um tipo de {tp_c}."),
+                    )),
+                    SemanticRelationKind::LocatedIn => Some((
+                        format!("{clean_en} is located in {te_c}."),
+                        format!("{clean_pt} está localizado em {tp_c}."),
+                    )),
+                    SemanticRelationKind::UsedFor => Some((
+                        format!("{clean_en} is used for {te_c}."),
+                        format!("{clean_pt} é usado para {tp_c}."),
+                    )),
+                    SemanticRelationKind::HasProperty => Some((
+                        format!("{clean_en} has the property {te_c}."),
+                        format!("{clean_pt} tem a propriedade {tp_c}."),
+                    )),
+                    SemanticRelationKind::PartOf => Some((
+                        format!("{clean_en} is part of {te_c}."),
+                        format!("{clean_pt} faz parte de {tp_c}."),
+                    )),
+                    _ => None,
+                };
+                if let Some((ec, pc)) = clause_pair {
+                    if en_rel_text.is_none() {
+                        en_rel_text = Some(ec.clone());
+                        pt_rel_text = Some(pc.clone());
+                    }
+                    if en_rel_targets.len() < 5 && !en_rel_targets.contains(&te_c) && te_c != clean_en {
+                        en_rel_targets.push(te_c);
+                        pt_rel_targets.push(tp_c);
+                        en_multi_clauses.push(ec);
+                        pt_multi_clauses.push(pc);
                     }
                 }
             }
         }
 
-        // Rotate across intents & Affect states (Statement, Question, Joy, Pain, ReportFact, Refusal)
-        let mode = idx % 6;
-        let (en_text, pt_text, en_cond, pt_cond) = match mode {
-            0 => {
-                let et = if let Some(ref d) = clean_def {
-                    format!("{clean_en} means {d}.")
-                } else if let Some(ref r) = en_rel_text {
-                    r.clone()
-                } else {
-                    format!("The concept {clean_en} is active in memory.")
-                };
-                let pt_t = if let Some(ref r) = pt_rel_text {
-                    r.clone()
-                } else {
-                    format!("O conceito {clean_pt} está ativo na memória.")
-                };
-                (
-                    et,
-                    pt_t,
-                    build_vocoder_cond_vec(VOCODER_LANG_EN, VOCODER_INTENT_ANSWER, 0.1, 0.2, 0.0, 0.2, 0.3, 0.0, 0.1),
-                    build_vocoder_cond_vec(VOCODER_LANG_PT, VOCODER_INTENT_ANSWER, 0.1, 0.2, 0.0, 0.2, 0.3, 0.0, 0.1),
-                )
+        // Plane-3 target-language lexical binding tables for this concept cluster (`[COPY_0..7]`).
+        let mut en_spans = vec![clean_en.clone()];
+        for t in &en_rel_targets {
+            if en_spans.len() < BPE_MAX_COPY_SLOTS && !en_spans.contains(t) {
+                en_spans.push(t.clone());
             }
-            1 => (
-                format!("What is the relation of {clean_en} in this context?"),
-                format!("Qual é a relação de {clean_pt} neste contexto?"),
-                build_vocoder_cond_vec(VOCODER_LANG_EN, VOCODER_INTENT_ASK_CLARIFICATION, 0.0, 0.4, 0.0, 0.1, 0.85, 0.0, 0.65),
-                build_vocoder_cond_vec(VOCODER_LANG_PT, VOCODER_INTENT_ASK_CLARIFICATION, 0.0, 0.4, 0.0, 0.1, 0.85, 0.0, 0.65),
-            ),
-            2 => (
-                format!("I am glad to learn clearly about {clean_en}!"),
-                format!("Fico feliz em aprender claramente sobre {clean_pt}!"),
-                build_vocoder_cond_vec(VOCODER_LANG_EN, VOCODER_INTENT_EXPRESS_JOY, 0.85, 0.65, 0.0, 0.90, 0.60, 0.0, 0.10),
-                build_vocoder_cond_vec(VOCODER_LANG_PT, VOCODER_INTENT_EXPRESS_JOY, 0.85, 0.65, 0.0, 0.90, 0.60, 0.0, 0.10),
-            ),
-            3 => (
-                format!("Warning: high friction and pain detected around {clean_en}."),
-                format!("Alerta: alto atrito e dor detectados em torno de {clean_pt}."),
-                build_vocoder_cond_vec(VOCODER_LANG_EN, VOCODER_INTENT_EXPRESS_PAIN, -0.85, 0.80, 0.90, 0.0, 0.10, 0.65, 0.55),
-                build_vocoder_cond_vec(VOCODER_LANG_PT, VOCODER_INTENT_EXPRESS_PAIN, -0.85, 0.80, 0.90, 0.0, 0.10, 0.65, 0.55),
-            ),
-            4 => (
-                en_rel_text.unwrap_or_else(|| format!("Observed fact: {clean_en} is grounded.")),
-                pt_rel_text.unwrap_or_else(|| format!("Fato observado: {clean_pt} está aterrado.")),
-                build_vocoder_cond_vec(VOCODER_LANG_EN, VOCODER_INTENT_REPORT_FACT, 0.05, 0.20, 0.0, 0.15, 0.25, 0.0, 0.05),
-                build_vocoder_cond_vec(VOCODER_LANG_PT, VOCODER_INTENT_REPORT_FACT, 0.05, 0.20, 0.0, 0.15, 0.25, 0.0, 0.05),
-            ),
-            _ => (
-                format!("I do not have enough grounded evidence about {clean_en} yet."),
-                format!("Ainda não tenho evidências suficientes sobre {clean_pt}."),
-                build_vocoder_cond_vec(VOCODER_LANG_EN, VOCODER_INTENT_REFUSAL, -0.10, 0.20, 0.05, 0.0, 0.50, 0.0, 0.80),
-                build_vocoder_cond_vec(VOCODER_LANG_PT, VOCODER_INTENT_REFUSAL, -0.10, 0.20, 0.05, 0.0, 0.50, 0.0, 0.80),
-            ),
-        };
+        }
+        let mut pt_spans = vec![clean_pt.clone()];
+        for t in &pt_rel_targets {
+            if pt_spans.len() < BPE_MAX_COPY_SLOTS && !pt_spans.contains(t) {
+                pt_spans.push(t.clone());
+            }
+        }
 
-        out.push(RawVocoderDoc {
-            text: en_text,
-            cond: en_cond,
-            copy_spans: Vec::new(),
-            explicit_slots: Some(rel_slots.clone()),
-        });
-        out.push(RawVocoderDoc {
-            text: pt_text,
-            cond: pt_cond,
-            copy_spans: Vec::new(),
-            explicit_slots: Some(rel_slots),
-        });
+        // Emit 3 distinct modes per core concept (covering all 6 intents evenly across both languages),
+        // routing target-language lexical surface labels via Plane-3 `[COPY_0..7]`.
+        for m in 0..3usize {
+            let mode = (idx * 3 + m) % 6;
+            let (en_text, pt_text, en_cond, pt_cond) = match mode {
+                0 => {
+                    let et = if let Some(ref r) = en_rel_text {
+                        if let Some(ref d) = clean_def {
+                            format!("{r} Specifically, {clean_en} means {d}.")
+                        } else {
+                            r.clone()
+                        }
+                    } else if let Some(ref d) = clean_def {
+                        format!("{clean_en} means {d}.")
+                    } else {
+                        format!("The concept {clean_en} is active in memory.")
+                    };
+                    let pt_t = if let Some(ref r) = pt_rel_text {
+                        r.clone()
+                    } else {
+                        format!("O conceito {clean_pt} está ativo na memória.")
+                    };
+                    (
+                        et,
+                        pt_t,
+                        build_vocoder_cond_vec(VOCODER_LANG_EN, VOCODER_INTENT_ANSWER, 0.1, 0.2, 0.0, 0.2, 0.3, 0.0, 0.1),
+                        build_vocoder_cond_vec(VOCODER_LANG_PT, VOCODER_INTENT_ANSWER, 0.1, 0.2, 0.0, 0.2, 0.3, 0.0, 0.1),
+                    )
+                }
+                1 => (
+                    format!("What is the relation of {clean_en} in this context?"),
+                    format!("Qual é a relação de {clean_pt} neste contexto?"),
+                    build_vocoder_cond_vec(VOCODER_LANG_EN, VOCODER_INTENT_ASK_CLARIFICATION, 0.0, 0.4, 0.0, 0.1, 0.85, 0.0, 0.65),
+                    build_vocoder_cond_vec(VOCODER_LANG_PT, VOCODER_INTENT_ASK_CLARIFICATION, 0.0, 0.4, 0.0, 0.1, 0.85, 0.0, 0.65),
+                ),
+                2 => (
+                    format!("I am glad to learn clearly about {clean_en}!"),
+                    format!("Fico feliz em aprender claramente sobre {clean_pt}!"),
+                    build_vocoder_cond_vec(VOCODER_LANG_EN, VOCODER_INTENT_EXPRESS_JOY, 0.85, 0.65, 0.0, 0.90, 0.60, 0.0, 0.10),
+                    build_vocoder_cond_vec(VOCODER_LANG_PT, VOCODER_INTENT_EXPRESS_JOY, 0.85, 0.65, 0.0, 0.90, 0.60, 0.0, 0.10),
+                ),
+                3 => (
+                    format!("Warning: high friction and pain detected around {clean_en}."),
+                    format!("Alerta: alto atrito e dor detectados em torno de {clean_pt}."),
+                    build_vocoder_cond_vec(VOCODER_LANG_EN, VOCODER_INTENT_EXPRESS_PAIN, -0.85, 0.80, 0.90, 0.0, 0.10, 0.65, 0.55),
+                    build_vocoder_cond_vec(VOCODER_LANG_PT, VOCODER_INTENT_EXPRESS_PAIN, -0.85, 0.80, 0.90, 0.0, 0.10, 0.65, 0.55),
+                ),
+                4 => (
+                    en_rel_text
+                        .clone()
+                        .unwrap_or_else(|| format!("Observed fact: {clean_en} is grounded.")),
+                    pt_rel_text
+                        .clone()
+                        .unwrap_or_else(|| format!("Fato observado: {clean_pt} está aterrado.")),
+                    build_vocoder_cond_vec(VOCODER_LANG_EN, VOCODER_INTENT_REPORT_FACT, 0.05, 0.20, 0.0, 0.15, 0.25, 0.0, 0.05),
+                    build_vocoder_cond_vec(VOCODER_LANG_PT, VOCODER_INTENT_REPORT_FACT, 0.05, 0.20, 0.0, 0.15, 0.25, 0.0, 0.05),
+                ),
+                _ => (
+                    format!("I do not have enough grounded evidence about {clean_en} yet."),
+                    format!("Ainda não tenho evidências suficientes sobre {clean_pt}."),
+                    build_vocoder_cond_vec(VOCODER_LANG_EN, VOCODER_INTENT_REFUSAL, -0.10, 0.20, 0.05, 0.0, 0.50, 0.0, 0.80),
+                    build_vocoder_cond_vec(VOCODER_LANG_PT, VOCODER_INTENT_REFUSAL, -0.10, 0.20, 0.05, 0.0, 0.50, 0.0, 0.80),
+                ),
+            };
+
+            out.push(RawVocoderDoc {
+                text: en_text,
+                cond: en_cond,
+                copy_spans: en_spans.clone(),
+                explicit_slots: Some(rel_slots.clone()),
+                is_grounded: true,
+            });
+            out.push(RawVocoderDoc {
+                text: pt_text,
+                cond: pt_cond,
+                copy_spans: pt_spans.clone(),
+                explicit_slots: Some(rel_slots.clone()),
+                is_grounded: true,
+            });
+        }
+
+        // Emit grounded multi-block (3-4 blocks, >= 96 tokens) EN/PT knowledge paragraphs for
+        // the first 800 multi-relation concepts so multi-block continuation stays fluent & grounded!
+        if idx < 800 && en_multi_clauses.len() >= 2 {
+            let def_en = clean_def
+                .as_deref()
+                .map(|d| format!("In semantic memory, {clean_en} is defined as {d}. "))
+                .unwrap_or_else(|| format!("In semantic memory, {clean_en} is a grounded concept with verified relations. "));
+            let en_para = format!(
+                "{def_en}{} These verified relations connect {clean_en} across active working memory slots without relying on an external language model. When queried in new contexts, {clean_en} retains consistent links to its category, properties, and usage while keeping low epistemic dispersion across blocks.",
+                en_multi_clauses.join(" ")
+            );
+            let pt_para = format!(
+                "Na memória semântica, {clean_pt} é um conceito aterrado com relações verificadas. {} Essas relações verificadas conectam {clean_pt} nos espaços ativos da memória de trabalho sem depender de um modelo de linguagem externo. Em novos contextos, {clean_pt} mantém vínculos consistentes com sua categoria, propriedades e uso.",
+                pt_multi_clauses.join(" ")
+            );
+            let cond_en_stmt = build_vocoder_cond_vec(
+                VOCODER_LANG_EN,
+                VOCODER_INTENT_STATEMENT,
+                0.05,
+                0.15,
+                0.0,
+                0.10,
+                0.20,
+                0.0,
+                0.10,
+            );
+            let cond_pt_stmt = build_vocoder_cond_vec(
+                VOCODER_LANG_PT,
+                VOCODER_INTENT_STATEMENT,
+                0.05,
+                0.15,
+                0.0,
+                0.10,
+                0.20,
+                0.0,
+                0.10,
+            );
+            out.push(RawVocoderDoc {
+                text: en_para,
+                cond: cond_en_stmt,
+                copy_spans: en_spans,
+                explicit_slots: Some(rel_slots.clone()),
+                is_grounded: true,
+            });
+            out.push(RawVocoderDoc {
+                text: pt_para,
+                cond: cond_pt_stmt,
+                copy_spans: pt_spans,
+                explicit_slots: Some(rel_slots),
+                is_grounded: true,
+            });
+        }
     }
 
     // 2. Diverse synthetic Plane-3 Pointer-Copy supervision (teaching 100% zero-shot verbatim copy
-    //    for arbitrary novel proper names, numbers, dates, versions, and code identifiers).
-    let n_copy_docs = max_pairs.saturating_sub(out.len()).max(800);
+    //    for arbitrary novel proper names, numbers, dates, versions, and code identifiers, with
+    //    `explicit_slots: None` so `build_vocoder_slots_batch` encodes real semantic + Core v3 slots).
+    let n_copy_docs = max_pairs.saturating_sub(out.len()).max(3_600);
     let mut rng = seed ^ 0xC091_5757;
     let prefixes_name = ["Ael", "Kor", "Vel", "Zor", "Tyn", "Mar", "Sol", "Dra", "Nyx", "Cal"];
     let suffixes_name = ["en", "os", "ra", "ix", "on", "is", "um", "ar", "el", "or"];
@@ -487,20 +608,34 @@ fn build_grounded_bilingual_and_copy_docs(
             prefixes_id[((rng >> 36) as usize) % prefixes_id.len()],
             1 + ((rng >> 48) % 9)
         );
-        let is_pt = (i & 1) == 1;
-        let (text, lang_id) = if is_pt {
-            (
-                format!("O registro de {name} mediu {num} em {date} no módulo {ident}."),
-                VOCODER_LANG_PT,
-            )
-        } else {
-            (
+        let variant = i % 6;
+        let (text, lang_id) = match variant {
+            0 => (
                 format!("Report from {name} measured {num} on {date} for {ident}."),
                 VOCODER_LANG_EN,
-            )
+            ),
+            1 => (
+                format!("O registro de {name} mediu {num} em {date} no módulo {ident}."),
+                VOCODER_LANG_PT,
+            ),
+            2 => (
+                format!("On {date}, {name} logged value {num} from component {ident}."),
+                VOCODER_LANG_EN,
+            ),
+            3 => (
+                format!("Em {date}, {name} registrou o valor {num} no componente {ident}."),
+                VOCODER_LANG_PT,
+            ),
+            4 => (
+                format!("Verified reading {num} for {ident} by {name} on {date}."),
+                VOCODER_LANG_EN,
+            ),
+            _ => (
+                format!("Leitura verificada {num} para {ident} por {name} em {date}."),
+                VOCODER_LANG_PT,
+            ),
         };
         let spans = vec![name, num, date, ident];
-        let base_slot = deterministic_unit_vec(stable_hash(text.as_bytes()), dim);
         let cond = build_vocoder_cond_vec(
             lang_id,
             VOCODER_INTENT_REPORT_FACT,
@@ -516,7 +651,8 @@ fn build_grounded_bilingual_and_copy_docs(
             text,
             cond,
             copy_spans: spans,
-            explicit_slots: Some(vec![base_slot]),
+            explicit_slots: None,
+            is_grounded: true,
         });
     }
     out
@@ -580,114 +716,61 @@ pub fn train_text_vocoder(
         )));
     }
 
-    // 3. Train pure-Rust invertible byte-level BPE tokenizer (`vocab_size = 8_192`).
+    // 3. Load existing or train pure-Rust invertible byte-level BPE tokenizer (`vocab_size = 8_192`).
     let bpe_t0 = Instant::now();
-    let bpe_texts: Vec<String> = docs.iter().map(|d| d.text.clone()).collect();
-    let bpe = ByteBpeTokenizer::train_from_texts(&bpe_texts, cfg.vocab_size);
     let bpe_path = ckpt_dir.join("text_vocoder_bpe.json");
-    bpe.save_json(&bpe_path)
-        .map_err(|e| WorkspaceError::Store(e.to_string()))?;
-    println!(
-        "[M57 BPE] trained vocab={} (merges={}) -> {} ({:.1}s)",
-        bpe.vocab_size(),
-        bpe.num_merges(),
-        bpe_path.display(),
-        bpe_t0.elapsed().as_secs_f64()
-    );
+    let ckpt_path = ckpt_dir.join(format!("text_vocoder_{}d.bpk", cfg.dim));
+    let bpe = if cfg.warm_start && bpe_path.is_file() {
+        let loaded = ByteBpeTokenizer::load_json(&bpe_path)
+            .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        println!(
+            "[M57 BPE] reused existing vocab={} (merges={}) from {} ({:.1}s)",
+            loaded.vocab_size(),
+            loaded.num_merges(),
+            bpe_path.display(),
+            bpe_t0.elapsed().as_secs_f64()
+        );
+        loaded
+    } else {
+        let bpe_texts: Vec<String> = docs.iter().map(|d| d.text.clone()).collect();
+        let trained = ByteBpeTokenizer::train_from_texts(&bpe_texts, cfg.vocab_size);
+        trained
+            .save_json(&bpe_path)
+            .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        println!(
+            "[M57 BPE] trained vocab={} (merges={}) -> {} ({:.1}s)",
+            trained.vocab_size(),
+            trained.num_merges(),
+            bpe_path.display(),
+            bpe_t0.elapsed().as_secs_f64()
+        );
+        trained
+    };
 
-    // 4. Pre-encode conditioning `16 × 512d` slots & Plane-3 copy keys via FROZEN encoders.
+    // 4. Pre-encode unified lossless `16 × 512d` slots (direct semantic anchors + frozen Core v3)
+    //    & Plane-3 copy keys via FROZEN encoders — identical to inference!
     let enc_t0 = Instant::now();
     let word_lookup = build_word_embedding_lookup(memory);
     let lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
 
-    let need_ctx_indices: Vec<usize> = docs
+    let slot_inputs: Vec<(&str, Option<&[Vec<f32>]>)> = docs
         .iter()
-        .enumerate()
-        .filter(|(_, d)| d.explicit_slots.is_none())
-        .map(|(i, _)| i)
+        .map(|d| (d.text.as_str(), d.explicit_slots.as_deref()))
         .collect();
-    let need_ctx_texts: Vec<String> = need_ctx_indices
+    let raw_slot_vecs = build_vocoder_slots_batch(
+        &slot_inputs,
+        &ctx_enc,
+        lookup_fn,
+        &ws_model,
+        cfg.dim,
+        &infer_dev,
+    )?;
+    let slot_bank: Vec<QuantizedSlots> = raw_slot_vecs
         .iter()
-        .map(|&i| docs[i].text.clone())
+        .map(|row| QuantizedSlots::from_vecs(row, VOCODER_MAX_SLOTS, cfg.dim))
         .collect();
-    let ctx_vecs = ctx_enc
-        .encode_sentences_with_lookup(&need_ctx_texts, lookup_fn, &infer_dev)
-        .map_err(|e| WorkspaceError::Store(e.to_string()))?;
-
-    let mut doc_sent_vecs: Vec<Vec<f32>> = vec![Vec::new(); docs.len()];
-    for (&doc_i, vec) in need_ctx_indices.iter().zip(ctx_vecs) {
-        doc_sent_vecs[doc_i] = l2_normalize(&vec);
-    }
-    for (doc_i, doc) in docs.iter().enumerate() {
-        if let Some(ref exp) = doc.explicit_slots {
-            if let Some(first) = exp.first() {
-                doc_sent_vecs[doc_i] = first.clone();
-            }
-        }
-    }
-
-    // Run frozen `WorkspaceModel Core v3` in batches of 128 to produce real `16 × 512d` slots.
-    let mut slot_bank: Vec<QuantizedSlots> = Vec::with_capacity(docs.len());
-    for chunk_start in (0..docs.len()).step_by(128) {
-        let chunk_end = (chunk_start + 128).min(docs.len());
-        let b = chunk_end - chunk_start;
-        let mut max_m = 1usize;
-        let mut per_row: Vec<Vec<Vec<f32>>> = Vec::with_capacity(b);
-        for di in chunk_start..chunk_end {
-            let mut ents = if let Some(ref exp) = docs[di].explicit_slots {
-                exp.iter().take(ws_slots).cloned().collect::<Vec<_>>()
-            } else {
-                vec![doc_sent_vecs[di].clone()]
-            };
-            if ents.is_empty() {
-                ents.push(vec![0.0f32; cfg.dim]);
-            }
-            max_m = max_m.max(ents.len());
-            per_row.push(ents);
-        }
-        let mut ent_flat = Vec::with_capacity(b * max_m * cfg.dim);
-        let mut mask_flat = Vec::with_capacity(b * max_m);
-        let mut mem_flat = Vec::with_capacity(b * cfg.dim);
-        for (bi, ents) in per_row.iter().enumerate() {
-            for e in ents {
-                ent_flat.extend_from_slice(e);
-                mask_flat.push(1.0f32);
-            }
-            let pad = max_m.saturating_sub(ents.len());
-            if pad > 0 {
-                ent_flat.extend(std::iter::repeat_n(0.0f32, pad * cfg.dim));
-                mask_flat.extend(std::iter::repeat_n(0.0f32, pad));
-            }
-            let sv = &doc_sent_vecs[chunk_start + bi];
-            if sv.len() == cfg.dim {
-                mem_flat.extend_from_slice(sv);
-            } else {
-                mem_flat.extend(std::iter::repeat_n(0.0f32, cfg.dim));
-            }
-        }
-        let slots0 = Tensor::<3>::zeros([b, ws_model.num_slots(), cfg.dim], &infer_dev);
-        let ent_t = Tensor::<3>::from_data(TensorData::new(ent_flat, [b, max_m, cfg.dim]), &infer_dev);
-        let mask_t = Tensor::<2>::from_data(TensorData::new(mask_flat, [b, max_m]), &infer_dev);
-        let mem_t = Tensor::<2>::from_data(TensorData::new(mem_flat, [b, cfg.dim]), &infer_dev);
-        let out = ws_model.forward_step_batched_entities_with_think_steps(
-            slots0, ent_t, Some(mask_t), mem_t, None, None, None, 1, 0,
-        );
-        let flat_slots = out
-            .next_slots
-            .try_into_data()
-            .map_err(|e| WorkspaceError::Store(e.to_string()))?
-            .try_to_vec::<f32>()
-            .map_err(|e| WorkspaceError::Store(e.to_string()))?;
-        let stride = ws_model.num_slots() * cfg.dim;
-        for bi in 0..b {
-            let mut row_vecs = Vec::with_capacity(ws_slots);
-            for si in 0..ws_slots {
-                let off = bi * stride + si * cfg.dim;
-                row_vecs.push(l2_normalize(&flat_slots[off..off + cfg.dim]));
-            }
-            slot_bank.push(QuantizedSlots::from_vecs(&row_vecs, VOCODER_MAX_SLOTS, cfg.dim));
-        }
-    }
+    drop(raw_slot_vecs);
+    let _ = ws_slots;
 
     // Encode Plane-3 copy span keys (quantized) for docs that have verbatim spans.
     let mut copy_bank: Vec<QuantizedSlots> = Vec::new();
@@ -718,15 +801,19 @@ pub fn train_text_vocoder(
         }
     }
 
-    // 5. Slice documents into `BD3-LM` `(prefix, active_block [32])` samples bucketed by `prefix_len`.
+    // 5. Slice documents into strict 95% train / 5% held-out validation `BD3-LM` buckets.
     let mut buckets: [Vec<VocoderBlockSample>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut val_buckets: [Vec<VocoderBlockSample>; 4] =
+        [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     let mut copy_annotated_blocks = 0usize;
     for (di, doc) in docs.iter().enumerate() {
+        let is_val = (di % 20) == 0;
         let mut ids = bpe.encode_with_copy_spans(&doc.text, &doc.copy_spans);
         ids.push(BPE_EOS_ID);
         ids.truncate(VOCODER_MAX_SEQ_LEN);
         let n_blocks = ids.len().div_ceil(VOCODER_BLOCK_SIZE).min(4);
-        for (bi, bucket) in buckets.iter_mut().enumerate().take(n_blocks) {
+        let target_buckets = if is_val { &mut val_buckets } else { &mut buckets };
+        for (bi, bucket) in target_buckets.iter_mut().enumerate().take(n_blocks) {
             let pref_len = bi * VOCODER_BLOCK_SIZE;
             let prefix = ids[..pref_len].to_vec();
             let mut target_block = [BPE_PAD_ID; VOCODER_BLOCK_SIZE];
@@ -740,7 +827,7 @@ pub fn train_text_vocoder(
                     has_copy = true;
                 }
             }
-            if has_copy {
+            if has_copy && !is_val {
                 copy_annotated_blocks += 1;
             }
             bucket.push(VocoderBlockSample {
@@ -750,26 +837,43 @@ pub fn train_text_vocoder(
                 cond: doc.cond,
                 copy_keys_idx: doc_copy_idx[di],
                 n_copy: doc.copy_spans.len().min(BPE_MAX_COPY_SLOTS) as u8,
+                is_grounded: doc.is_grounded,
             });
         }
     }
+    for (bi, vbkt) in val_buckets.iter_mut().enumerate() {
+        deterministic_shuffle(vbkt, cfg.seed ^ (0x5A1E + bi as u64));
+    }
     let total_blocks: usize = buckets.iter().map(Vec::len).sum();
+    let total_val_blocks: usize = val_buckets.iter().map(Vec::len).sum();
     println!(
-        "[M57 Data] pre-encoded {} docs -> {} BD3-LM blocks [b0={}, b1={}, b2={}, b3={}] (copy_blocks={}) ({:.1}s)",
+        "[M57 Data] pre-encoded {} docs -> train={} [b0={}, b1={}, b2={}, b3={}] | val={} (copy_blocks={}) ({:.1}s)",
         docs.len(),
         total_blocks,
         buckets[0].len(),
         buckets[1].len(),
         buckets[2].len(),
         buckets[3].len(),
+        total_val_blocks,
         copy_annotated_blocks,
         enc_t0.elapsed().as_secs_f64()
     );
 
-    // 6. Initialize `TextVocoder` (`~19.3M` params) and train with Rao-Blackwellized `BD3-LM` + Pointer-Copy.
+    // 6. Initialize (or warm-start) `TextVocoder` and train with Rao-Blackwellized `BD3-LM` + masked-PAD.
     let mut voc_cfg = TextVocoderConfig::for_dim(cfg.dim);
     voc_cfg.vocab_size = bpe.vocab_size();
     let mut vocoder = TextVocoder::new(&voc_cfg, &train_dev);
+    if cfg.warm_start && ckpt_path.is_file() {
+        match vocoder.clone().load_checkpoint(&ckpt_path) {
+            Ok(loaded) => {
+                vocoder = loaded;
+                println!("[M57 Model] warm-started from {}", ckpt_path.display());
+            }
+            Err(e) => {
+                println!("[M57 Model] warm-start skipped ({e}); training from fresh init");
+            }
+        }
+    }
     let param_count = vocoder.param_count();
     println!(
         "[M57 Model] TextVocoder params={} ({:.2} MiB FP32) | epochs={} bs={} lr={:.1e}",
@@ -793,12 +897,14 @@ pub fn train_text_vocoder(
         ));
     }
     let total_steps = (cfg.epochs * steps_per_epoch).max(1);
-    let warmup_steps = (total_steps / 10).max(1);
+    let warmup_steps = ((total_steps * 5) / 100).max(1);
     let mut global_step = 0usize;
     let mut rng = cfg.seed ^ 0xD1FF_0057;
     let mut final_loss = 0.0f32;
     let mut final_mdlm_loss = 0.0f32;
     let mut final_copy_loss = 0.0f32;
+    let mut best_val_score = f32::INFINITY;
+    let mut best_val_mdlm_loss = f32::INFINITY;
     let v_size = voc_cfg.vocab_size;
     let blk = VOCODER_BLOCK_SIZE;
 
@@ -830,7 +936,7 @@ pub fn train_text_vocoder(
             } else {
                 let prog = (global_step - warmup_steps) as f64
                     / (total_steps.saturating_sub(warmup_steps).max(1)) as f64;
-                let min_lr = cfg.lr * 0.08;
+                let min_lr = cfg.lr * 0.05;
                 min_lr + 0.5 * (cfg.lr - min_lr) * (1.0 + (std::f64::consts::PI * prog).cos())
             };
 
@@ -855,10 +961,11 @@ pub fn train_text_vocoder(
             let mut total_copy_pos = 0.0f32;
 
             for (row, samp) in slice.iter().enumerate() {
-                // Sample diffusion noise level `t in [0.08, 1.0]`
+                // Sample diffusion noise level `t in [0.08, 1.0]`, with 15% full-block `t = 1.0`
+                // cold-start supervision matching inference step 0.
                 rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
                 let u = ((rng >> 33) as f32) / (u32::MAX as f32);
-                let t = 0.08 + 0.92 * u;
+                let t = if u < 0.15 { 1.0 } else { 0.08 + 0.92 * u };
                 noise_t_vals.push(t);
                 // Rao-Blackwellized MDLM ELBO weight `1 / t` (clamped for low variance).
                 let rb_w = (1.0 / t.clamp(0.18, 1.0)).min(5.5);
@@ -885,11 +992,21 @@ pub fn train_text_vocoder(
                     tgt_i32.push(tok as i32);
                     rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
                     let p_draw = ((rng >> 33) as f32) / (u32::MAX as f32);
-                    let is_m = (tok != BPE_PAD_ID && p_draw < t) || pos == force_pos;
+                    // Textbook LLaDA/BD3-LM masked-PAD: mask ALL 32 positions including BPE_PAD_ID
+                    // so the model learns exact length termination from (slots, cond) instead of
+                    // reading unmasked PAD boundaries.
+                    let is_m = (t >= 0.999 || p_draw < t) || pos == force_pos;
                     if is_m {
                         seq_i32.push(BPE_MASK_ID as i32);
-                        mask_w[row * blk + pos] = rb_w;
-                        total_masked_w += rb_w;
+                        let tok_w = if tok == BPE_PAD_ID {
+                            rb_w * 0.25
+                        } else if tok == BPE_EOS_ID {
+                            rb_w * 2.0
+                        } else {
+                            rb_w
+                        };
+                        mask_w[row * blk + pos] = tok_w;
+                        total_masked_w += tok_w;
                         if tok >= BPE_COPY_BASE_ID
                             && tok < BPE_COPY_BASE_ID + (BPE_MAX_COPY_SLOTS as u16)
                         {
@@ -1044,27 +1161,236 @@ pub fn train_text_vocoder(
         final_loss = loss_sum / denom;
         final_mdlm_loss = mdlm_sum / denom;
         final_copy_loss = copy_sum / denom;
+
+        // Strict held-out 5% validation pass split into grounded (`val_gnd`) vs open-domain prose (`val_prose`).
+        let eval_voc = vocoder.valid();
+        let mut gnd_loss_sum = 0.0f32;
+        let mut gnd_w_sum = 0.0f32;
+        let mut prose_loss_sum = 0.0f32;
+        let mut prose_w_sum = 0.0f32;
+        let mut val_copy_sum = 0.0f32;
+        let mut val_batches = 0usize;
+        let mut vrng = cfg.seed ^ 0x5A1E_5757;
+        for (vbi, vbkt) in val_buckets.iter().enumerate() {
+            let v_nb = (vbkt.len() / bs).min(16);
+            for k in 0..v_nb {
+                if val_batches >= 64 {
+                    break;
+                }
+                let vslice = &vbkt[k * bs..(k + 1) * bs];
+                let vpref_len = vbi * blk;
+                let vtotal_len = vpref_len + blk;
+                let mut vseq_i32 = Vec::with_capacity(bs * vtotal_len);
+                let mut vtgt_i32 = Vec::with_capacity(bs * blk);
+                let mut vmask_w = vec![0.0f32; bs * blk];
+                let mut vgnd_w = vec![0.0f32; bs * blk];
+                let mut vprose_w = vec![0.0f32; bs * blk];
+                let mut vcg_tgt = vec![0.0f32; bs * blk];
+                let mut vnoise_t = Vec::with_capacity(bs);
+                let mut vs_flat = Vec::with_capacity(bs * VOCODER_MAX_SLOTS * cfg.dim);
+                let mut vs_mask = Vec::with_capacity(bs * VOCODER_MAX_SLOTS);
+                let mut vc_flat = Vec::with_capacity(bs * VOCODER_COND_DIM);
+                let mut vck_flat = Vec::with_capacity(bs * VOCODER_MAX_COPY_SLOTS * cfg.dim);
+                let mut vck_mask = Vec::with_capacity(bs * VOCODER_MAX_COPY_SLOTS);
+                let mut vtot_w = 0.0f32;
+                let mut batch_gnd_w = 0.0f32;
+                let mut batch_prose_w = 0.0f32;
+
+                for (row, samp) in vslice.iter().enumerate() {
+                    vrng = vrng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    let u = ((vrng >> 33) as f32) / (u32::MAX as f32);
+                    let t = 0.15 + 0.85 * u;
+                    vnoise_t.push(t);
+                    for &pid in &samp.prefix {
+                        vseq_i32.push(pid as i32);
+                    }
+                    for (pos, &tok) in samp.target_block.iter().enumerate() {
+                        vtgt_i32.push(tok as i32);
+                        vrng = vrng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        let p_draw = ((vrng >> 33) as f32) / (u32::MAX as f32);
+                        let is_m = p_draw < t;
+                        if is_m {
+                            vseq_i32.push(BPE_MASK_ID as i32);
+                            if tok != BPE_PAD_ID {
+                                vmask_w[row * blk + pos] = 1.0;
+                                vtot_w += 1.0;
+                                if samp.is_grounded {
+                                    vgnd_w[row * blk + pos] = 1.0;
+                                    batch_gnd_w += 1.0;
+                                } else {
+                                    vprose_w[row * blk + pos] = 1.0;
+                                    batch_prose_w += 1.0;
+                                }
+                                if tok >= BPE_COPY_BASE_ID
+                                    && tok < BPE_COPY_BASE_ID + (BPE_MAX_COPY_SLOTS as u16)
+                                {
+                                    vcg_tgt[row * blk + pos] = 1.0;
+                                }
+                            }
+                        } else {
+                            vseq_i32.push(tok as i32);
+                        }
+                    }
+                    slot_bank[samp.slots_idx].dequantize_into(
+                        VOCODER_MAX_SLOTS,
+                        cfg.dim,
+                        &mut vs_flat,
+                        &mut vs_mask,
+                    );
+                    vc_flat.extend_from_slice(&samp.cond);
+                    if let Some(cidx) = samp.copy_keys_idx {
+                        copy_bank[cidx].dequantize_into(
+                            VOCODER_MAX_COPY_SLOTS,
+                            cfg.dim,
+                            &mut vck_flat,
+                            &mut vck_mask,
+                        );
+                    } else {
+                        vck_flat.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_COPY_SLOTS * cfg.dim));
+                        vck_mask.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_COPY_SLOTS));
+                    }
+                }
+                if vtot_w < 1.0 {
+                    continue;
+                }
+                let seq_t = Tensor::<2, Int>::from_data(
+                    TensorData::new(vseq_i32, [bs, vtotal_len]),
+                    &infer_dev,
+                );
+                let slots_t = Tensor::<3>::from_data(
+                    TensorData::new(vs_flat, [bs, VOCODER_MAX_SLOTS, cfg.dim]),
+                    &infer_dev,
+                );
+                let smask_t = Tensor::<2>::from_data(
+                    TensorData::new(vs_mask, [bs, VOCODER_MAX_SLOTS]),
+                    &infer_dev,
+                );
+                let cond_t = Tensor::<2>::from_data(
+                    TensorData::new(vc_flat, [bs, VOCODER_COND_DIM]),
+                    &infer_dev,
+                );
+                let ck_t = Tensor::<3>::from_data(
+                    TensorData::new(vck_flat, [bs, VOCODER_MAX_COPY_SLOTS, cfg.dim]),
+                    &infer_dev,
+                );
+                let cmask_t = Tensor::<2>::from_data(
+                    TensorData::new(vck_mask, [bs, VOCODER_MAX_COPY_SLOTS]),
+                    &infer_dev,
+                );
+                let (v_logits, cg_logits, _) = eval_voc.forward_block(
+                    seq_t,
+                    vpref_len,
+                    slots_t,
+                    smask_t,
+                    cond_t,
+                    ck_t,
+                    cmask_t,
+                    &vnoise_t,
+                );
+                let n_tok = bs * blk;
+                let log_probs = activation::log_softmax(v_logits.reshape([n_tok, v_size]), 1);
+                let tgt_t =
+                    Tensor::<2, Int>::from_data(TensorData::new(vtgt_i32, [n_tok, 1]), &infer_dev);
+                let nll = -log_probs.gather(1, tgt_t).reshape([n_tok]);
+                if batch_gnd_w > 0.5 {
+                    let gw_t = Tensor::<1>::from_data(TensorData::new(vgnd_w, [n_tok]), &infer_dev);
+                    let gl = (nll.clone() * gw_t)
+                        .sum()
+                        .into_data()
+                        .try_to_vec::<f32>()
+                        .ok()
+                        .and_then(|v| v.first().copied())
+                        .unwrap_or(0.0);
+                    gnd_loss_sum += gl;
+                    gnd_w_sum += batch_gnd_w;
+                }
+                if batch_prose_w > 0.5 {
+                    let pw_t = Tensor::<1>::from_data(TensorData::new(vprose_w, [n_tok]), &infer_dev);
+                    let pl = (nll * pw_t)
+                        .sum()
+                        .into_data()
+                        .try_to_vec::<f32>()
+                        .ok()
+                        .and_then(|v| v.first().copied())
+                        .unwrap_or(0.0);
+                    prose_loss_sum += pl;
+                    prose_w_sum += batch_prose_w;
+                }
+                let mw_t = Tensor::<1>::from_data(TensorData::new(vmask_w, [n_tok]), &infer_dev);
+                let cg_flat = cg_logits.reshape([n_tok]);
+                let cg_tgt_t = Tensor::<1>::from_data(TensorData::new(vcg_tgt, [n_tok]), &infer_dev);
+                let bce = activation::relu(cg_flat.clone())
+                    - cg_flat.clone() * cg_tgt_t
+                    + (cg_flat.abs().neg().exp() + 1.0).log();
+                let vc_loss = (bce * mw_t)
+                    .sum()
+                    .div_scalar(vtot_w)
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .ok()
+                    .and_then(|v| v.first().copied())
+                    .unwrap_or(0.0);
+                val_copy_sum += vc_loss;
+                val_batches += 1;
+            }
+        }
+        let val_gnd = if gnd_w_sum > 0.5 {
+            gnd_loss_sum / gnd_w_sum
+        } else {
+            final_mdlm_loss
+        };
+        let val_prose = if prose_w_sum > 0.5 {
+            prose_loss_sum / prose_w_sum
+        } else {
+            final_mdlm_loss
+        };
+        let val_copy = if val_batches > 0 {
+            val_copy_sum / (val_batches as f32)
+        } else {
+            final_copy_loss
+        };
+        let val_score = 0.6 * val_gnd + 0.4 * val_prose;
+        let mut saved_mark = "";
+        if val_score < best_val_score {
+            best_val_score = val_score;
+            best_val_mdlm_loss = val_gnd;
+            eval_voc
+                .to_device(&infer_dev)
+                .save_checkpoint(&ckpt_path)
+                .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+            saved_mark = " *best*";
+        }
         println!(
-            "  [M57 ep {}/{}] steps={} loss={:.4} (mdlm={:.4}, copy={:.4}) ({:.1}s)",
+            "  [M57 ep {}/{}] steps={} train={:.4} (mdlm={:.4}, copy={:.4}) | val_gnd={:.4} (ppl={:.2}) | val_prose={:.4} (ppl={:.2}) | vcopy={:.4}{saved_mark} ({:.1}s)",
             ep + 1,
             cfg.epochs,
             step_cnt,
             final_loss,
             final_mdlm_loss,
             final_copy_loss,
+            val_gnd,
+            val_gnd.min(12.0).exp(),
+            val_prose,
+            val_prose.min(12.0).exp(),
+            val_copy,
             ep_t0.elapsed().as_secs_f64()
         );
     }
 
-    let ckpt_path = ckpt_dir.join(format!("text_vocoder_{}d.bpk", cfg.dim));
-    vocoder
-        .valid()
-        .to_device(&infer_dev)
-        .save_checkpoint(&ckpt_path)
-        .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+    if !best_val_mdlm_loss.is_finite() {
+        best_val_mdlm_loss = final_mdlm_loss;
+        vocoder
+            .valid()
+            .to_device(&infer_dev)
+            .save_checkpoint(&ckpt_path)
+            .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+    }
+    let best_val_ppl = best_val_mdlm_loss.min(12.0).exp();
     println!(
-        "[M57] saved {} ({:.1}s total)",
+        "[M57] saved best {} (best_val_mdlm={:.4}, ppl={:.2}) ({:.1}s total)",
         ckpt_path.display(),
+        best_val_mdlm_loss,
+        best_val_ppl,
         t0.elapsed().as_secs_f64()
     );
 
@@ -1077,6 +1403,8 @@ pub fn train_text_vocoder(
         final_loss,
         final_mdlm_loss,
         final_copy_loss,
+        best_val_mdlm_loss,
+        best_val_ppl,
         elapsed_secs: t0.elapsed().as_secs_f64(),
     })
 }

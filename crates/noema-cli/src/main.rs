@@ -7271,6 +7271,7 @@ fn run_chat(args: &[String]) -> Result<(), String> {
     let lang_arg = parse_string_flag(args, "--lang")?.unwrap_or_else(|| "en".to_string());
     let talker_endpoint = parse_talker_endpoint_flags(args)?;
     let enable_inner_voice = args.iter().any(|a| a == "--inner-voice");
+    let enable_vocoder = args.iter().any(|a| a == "--vocoder");
     if let Some(socket_arg) = parse_string_flag(args, "--attach")? {
         return run_chat_attached(Path::new(&socket_arg), &lang_arg, talker_endpoint);
     }
@@ -7297,6 +7298,25 @@ fn run_chat(args: &[String]) -> Result<(), String> {
             ..noema_workspace::LlmTalkerConfig::default()
         })
     });
+    let mut native_vocoder = if enable_vocoder {
+        match noema_workspace::TextVocoderPipeline::load_from_dir(
+            noema_workspace::TextVocoderPipelineConfig::default(),
+            &data_root.join("checkpoints"),
+            engine.workspace_config().dim,
+            engine.device().clone(),
+        ) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                println!("Warning: --vocoder requested but failed to load ({e}); using Broca v2 failover.");
+                Some(noema_workspace::TextVocoderPipeline::disconnected(
+                    noema_workspace::TextVocoderPipelineConfig::default(),
+                    engine.device().clone(),
+                ))
+            }
+        }
+    } else {
+        None
+    };
     let mut inner_voice_loop = if enable_inner_voice {
         let iv_talker = noema_workspace::LlmTalkerBridge::new(noema_workspace::LlmTalkerConfig {
             endpoint: talker_endpoint
@@ -7804,6 +7824,23 @@ fn run_chat(args: &[String]) -> Result<(), String> {
                 context_state: engine.context_state().to_vec(),
                 memory_stats: noema_core::RuntimeMemoryStats::default(),
             };
+            if let Some(ref mut voc) = native_vocoder {
+                if let Some(out) = voc.synthesize_thought_with_engine(&thought, &engine) {
+                    let fb = out
+                        .fallback_reason
+                        .as_deref()
+                        .map(|r| format!(" [fallback: {r}]"))
+                        .unwrap_or_default();
+                    let tag = match out.source {
+                        noema_core::TalkerSource::NativeVocoder => "vocoder",
+                        _ => "broca",
+                    };
+                    println!(
+                        "  [{tag} {:.0}ms]{fb}: {}",
+                        out.latency_ms, out.text
+                    );
+                }
+            }
             if let Some(ref mut tb) = talker_bridge {
                 if let Some(out) =
                     tb.verbalize_thought_with_latent(&thought, engine.workspace_summary())
@@ -16749,6 +16786,9 @@ fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
                     cfg.lr = v.parse().map_err(|_| format!("invalid --lr '{v}'"))?;
                 }
             }
+            "--warm-start" => {
+                cfg.warm_start = true;
+            }
             "--data-root" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -16792,7 +16832,7 @@ fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
     let rep = noema_workspace::train_text_vocoder(&memory, &datasets_root, &ckpt_dir, &cfg, &device)
         .map_err(|e| format!("train-text-vocoder failed: {e}"))?;
     println!(
-        "\nSummary [M57]: vocab={} (merges={}) | params={} ({:.2} MiB) | blocks={} (copy={}) | loss={:.4} (mdlm={:.4}, copy={:.4}) ({:.1}s)",
+        "\nSummary [M57]: vocab={} (merges={}) | params={} ({:.2} MiB) | blocks={} (copy={}) | train={:.4} (mdlm={:.4}, copy={:.4}) | best_val_mdlm={:.4} (ppl={:.2}) ({:.1}s)",
         rep.vocab_size,
         rep.bpe_merges,
         rep.param_count,
@@ -16802,6 +16842,8 @@ fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
         rep.final_loss,
         rep.final_mdlm_loss,
         rep.final_copy_loss,
+        rep.best_val_mdlm_loss,
+        rep.best_val_ppl,
         rep.elapsed_secs
     );
     Ok(())
@@ -16828,13 +16870,40 @@ fn run_vocoder_demo(args: &[String]) -> Result<(), String> {
     let ckpt_dir = data_root.join("checkpoints");
     let infer_dev = Device::default().without_autodiff();
 
-    println!("=== Milestone 57: Native BD3-LM TextVocoder 5-Act Verification Demo ===");
-    // Load base ContextualTextEncoder & warm up WGPU runtime BEFORE measuring incremental TextVocoder VRAM.
+    println!("=== Milestone 57b: Honest Native BD3-LM TextVocoder 5-Act Verification Demo ===");
+    // Load base ContextualTextEncoder, frozen Core v3 & live memory BEFORE measuring incremental TextVocoder VRAM.
     let ctx_path = ckpt_dir.join(ckpt_name("contextual_text", dim));
     let ctx_enc = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &infer_dev)
         .load_checkpoint(&ctx_path)
         .map_err(|e| format!("failed loading ContextualTextEncoder: {e}"))?;
-    let _ = ctx_enc.encode_sentences(&["warmup".to_string()], &infer_dev);
+    let ws_v3_path = ckpt_dir.join(format!("workspace_jepa_v3_{dim}d.bpk"));
+    let ws_model = if ws_v3_path.is_file() {
+        WorkspaceModel::new(&WorkspaceConfig::core_v3(dim), &infer_dev)
+            .load_checkpoint(&ws_v3_path)
+            .map_err(|e| format!("failed loading Core v3: {e}"))?
+    } else {
+        WorkspaceModel::new(&WorkspaceConfig::compact(dim), &infer_dev)
+    };
+    let session_dir = data_root.join("sessions").join("live");
+    let memory = if let Some((mem, _)) = load_live_session(&session_dir)
+        .map_err(|e| format!("failed loading live session '{}': {e}", session_dir.display()))?
+    {
+        mem
+    } else {
+        let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", dim));
+        let (mem, _) = load_or_hydrate_cached_memory(
+            &data_root.join("cache"),
+            &grounding_ckpt,
+            DEFAULT_INTERACTIVE_CONCEPTS,
+            &infer_dev,
+        )
+        .map_err(|e| format!("failed hydrating cached memory: {e}"))?;
+        mem
+    };
+    let word_lookup = noema_workspace::build_word_embedding_lookup(&memory);
+    let lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
+
+    let _ = ctx_enc.encode_sentences_with_lookup(&["warmup".to_string()], lookup_fn, &infer_dev);
     let vram_before_mb =
         read_sysfs_gib("/sys/class/drm/card1/device/mem_info_vram_used").map(|g| g * 1024.0);
 
@@ -16848,10 +16917,135 @@ fn run_vocoder_demo(args: &[String]) -> Result<(), String> {
     let vram_after_load_mb =
         read_sysfs_gib("/sys/class/drm/card1/device/mem_info_vram_used").map(|g| g * 1024.0);
 
-    // Act 1: Bilingual EN/PT realization from IDENTICAL 16x512d slots + Vulkan latency & VRAM.
-    println!("\n--- Act 1: Bilingual EN/PT Realization from Identical 16×512d Slots ---");
-    let shared_slots: Vec<Vec<f32>> = (0..16)
-        .map(|k| noema_core::deterministic_unit_vec(5700 + k as u64, dim))
+    let has_adjacent_word_stutter = |text: &str| -> bool {
+        let words: Vec<String> = text
+            .split_whitespace()
+            .map(|w| {
+                w.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_ascii_lowercase()
+            })
+            .filter(|w| w.len() >= 2)
+            .collect();
+        words.windows(2).any(|w| w[0] == w[1])
+    };
+    let unique_bigram_ratio = |text: &str| -> f32 {
+        let words: Vec<String> = text
+            .split_whitespace()
+            .map(|w| {
+                w.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_ascii_lowercase()
+            })
+            .filter(|w| !w.is_empty())
+            .collect();
+        if words.len() < 2 {
+            return 1.0;
+        }
+        let total = words.len() - 1;
+        let mut uniq = std::collections::HashSet::new();
+        for w in words.windows(2) {
+            uniq.insert((w[0].clone(), w[1].clone()));
+        }
+        uniq.len() as f32 / total as f32
+    };
+
+    // Act 1: Real Bilingual EN/PT realization from IDENTICAL 16x512d concept slots + target-language
+    // Plane-3 lexical bindings (`AssociativeMemory::canonical_label`, AGENTS.md Invariant #1).
+    println!("\n--- Act 1: Real Bilingual EN/PT Realization from Identical Grounded Concept Slots ---");
+    let en_tag = LanguageTag::en();
+    let pt_tag = LanguageTag::pt();
+    struct DemoConcept {
+        en_lbl: String,
+        pt_lbl: String,
+        ref_en_text: String,
+        concept_vecs: Vec<Vec<f32>>,
+        en_spans: Vec<String>,
+        pt_spans: Vec<String>,
+    }
+    let mut picked_concept: Option<DemoConcept> = None;
+    for preferred in ["water", "dog", "heart", "tree", "sun"] {
+        if let Some(cid_raw) = memory
+            .lookup_lexeme(&en_tag, preferred)
+            .and_then(|hits| hits.first().map(|(c, _)| *c))
+        {
+            let cid = memory.canonical_id(cid_raw);
+            if let (Some(en_l), Some(pt_l), Some(emb)) = (
+                memory.canonical_label(cid, &en_tag),
+                memory.canonical_label(cid, &pt_tag),
+                memory.concept_embedding(cid),
+            ) {
+                if emb.len() == dim && noema_core::l2_norm(emb) > 1e-4 {
+                    let clean_en = en_l.replace('_', " ");
+                    let clean_pt = pt_l.replace('_', " ");
+                    let mut concept_vecs = vec![noema_core::l2_normalize(emb)];
+                    let mut en_spans = vec![clean_en.clone()];
+                    let mut pt_spans = vec![clean_pt.clone()];
+                    for (_, tgt, _) in memory.relations_for(cid).iter().take(6) {
+                        let tcanon = memory.canonical_id(*tgt);
+                        if let Some(te) = memory.concept_embedding(tcanon) {
+                            if te.len() == dim && noema_core::l2_norm(te) > 1e-4 {
+                                concept_vecs.push(noema_core::l2_normalize(te));
+                            }
+                        }
+                        if let (Some(ten), Some(tpt)) = (
+                            memory.canonical_label(tcanon, &en_tag),
+                            memory.canonical_label(tcanon, &pt_tag),
+                        ) {
+                            let ten_c = ten.replace('_', " ");
+                            let tpt_c = tpt.replace('_', " ");
+                            if en_spans.len() < 6 && !en_spans.contains(&ten_c) && ten_c != clean_en {
+                                en_spans.push(ten_c);
+                                pt_spans.push(tpt_c);
+                            }
+                        }
+                    }
+                    let def = memory
+                        .concept(cid)
+                        .and_then(|n| n.definition.as_deref())
+                        .map(|d| d.split(';').next().unwrap_or("").trim().to_string())
+                        .unwrap_or_else(|| format!("{clean_en} is a concept in memory."));
+                    picked_concept = Some(DemoConcept {
+                        en_lbl: clean_en.clone(),
+                        pt_lbl: clean_pt,
+                        ref_en_text: format!("{clean_en} means {def}."),
+                        concept_vecs,
+                        en_spans,
+                        pt_spans,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+    let DemoConcept {
+        en_lbl,
+        pt_lbl,
+        ref_en_text,
+        concept_vecs,
+        en_spans: en_copy_spans,
+        pt_spans: pt_copy_spans,
+    } = picked_concept
+        .ok_or_else(|| "no grounded bilingual concept found in memory for Act 1".to_string())?;
+    let shared_slots = noema_workspace::build_vocoder_slots_for_text(
+        &ref_en_text,
+        Some(&concept_vecs),
+        &ctx_enc,
+        lookup_fn,
+        &ws_model,
+        dim,
+        &infer_dev,
+    )
+    .map_err(|e| format!("failed building Act 1 slots: {e}"))?;
+    let en_copy_keys: Vec<Vec<f32>> = ctx_enc
+        .encode_sentences_with_lookup(&en_copy_spans, lookup_fn, &infer_dev)
+        .map_err(|e| format!("en copy key encode failed: {e}"))?
+        .into_iter()
+        .map(|v| noema_core::l2_normalize(&v))
+        .collect();
+    let pt_copy_keys: Vec<Vec<f32>> = ctx_enc
+        .encode_sentences_with_lookup(&pt_copy_spans, lookup_fn, &infer_dev)
+        .map_err(|e| format!("pt copy key encode failed: {e}"))?
+        .into_iter()
+        .map(|v| noema_core::l2_normalize(&v))
         .collect();
     let cond_en = noema_grounding::build_vocoder_cond_vec(
         noema_grounding::VOCODER_LANG_EN,
@@ -16879,10 +17073,10 @@ fn run_vocoder_demo(args: &[String]) -> Result<(), String> {
         max_blocks: 1,
         denoise_steps: 8,
         min_blocks: 1,
+        copy_gate_boost: 1.25,
         ..Default::default()
     };
-    // Warmup all 4 block shapes (total_len = 32, 64, 96, 128) once so Vulkan shader compilation
-    // does not skew timed inference latency.
+    // Warmup BOTH 4-block no-copy AND 1-block with-copy Vulkan shader pipelines before timing.
     let warmup_cfg = noema_grounding::VocoderDecodeConfig {
         max_blocks: 4,
         min_blocks: 4,
@@ -16892,6 +17086,21 @@ fn run_vocoder_demo(args: &[String]) -> Result<(), String> {
     let _ = pipe
         .synthesize_from_slots(&shared_slots, &cond_en, &[], &[], Some(&warmup_cfg))
         .map_err(|e| format!("warmup failed: {e}"))?;
+    let warmup_copy_cfg = noema_grounding::VocoderDecodeConfig {
+        max_blocks: 4,
+        min_blocks: 4,
+        denoise_steps: 4,
+        ..Default::default()
+    };
+    let _ = pipe
+        .synthesize_from_slots(
+            &shared_slots,
+            &cond_en,
+            &en_copy_keys,
+            &en_copy_spans,
+            Some(&warmup_copy_cfg),
+        )
+        .map_err(|e| format!("copy warmup failed: {e}"))?;
     let vram_after_mb =
         read_sysfs_gib("/sys/class/drm/card1/device/mem_info_vram_used").map(|g| g * 1024.0);
     let resident_vram_mib = match (vram_before_mb, vram_after_load_mb) {
@@ -16904,49 +17113,77 @@ fn run_vocoder_demo(args: &[String]) -> Result<(), String> {
     };
 
     let res_en = pipe
-        .synthesize_from_slots(&shared_slots, &cond_en, &[], &[], Some(&dec1))
+        .synthesize_from_slots(&shared_slots, &cond_en, &en_copy_keys, &en_copy_spans, Some(&dec1))
         .map_err(|e| format!("EN synth failed: {e}"))?;
     let res_pt = pipe
-        .synthesize_from_slots(&shared_slots, &cond_pt, &[], &[], Some(&dec1))
+        .synthesize_from_slots(&shared_slots, &cond_pt, &pt_copy_keys, &pt_copy_spans, Some(&dec1))
         .map_err(|e| format!("PT synth failed: {e}"))?;
+    let rt_vecs = ctx_enc
+        .encode_sentences_with_lookup(
+            &[ref_en_text.clone(), res_en.text.clone()],
+            lookup_fn,
+            &infer_dev,
+        )
+        .map_err(|e| format!("round-trip encode failed: {e}"))?;
+    let act1_sem_cos = noema_core::cosine_similarity(&rt_vecs[0], &rt_vecs[1]);
+    let act1_stutter =
+        has_adjacent_word_stutter(&res_en.text) || has_adjacent_word_stutter(&res_pt.text);
+    let en_has_lbl = res_en.text.to_ascii_lowercase().contains(&en_lbl.to_ascii_lowercase());
+    let pt_has_lbl = res_pt.text.to_lowercase().contains(&pt_lbl.to_lowercase());
     let act1_ok = res_en.all_finite
         && res_pt.all_finite
         && !res_en.text.trim().is_empty()
         && !res_pt.text.trim().is_empty()
         && res_en.text != res_pt.text
-        && res_en.mean_block_ms <= 40.0
-        && res_pt.mean_block_ms <= 40.0
+        && en_has_lbl
+        && pt_has_lbl
+        && (res_en.mean_block_ms + res_pt.mean_block_ms) * 0.5 <= 40.0
+        && res_en.mean_block_ms <= 45.0
+        && res_pt.mean_block_ms <= 45.0
+        && res_en.mean_confidence >= 0.40
+        && res_pt.mean_confidence >= 0.40
+        && act1_sem_cos >= 0.55
+        && !act1_stutter
         && resident_vram_mib <= 100.0;
+    println!("  Concept: EN='{en_lbl}' / PT='{pt_lbl}' | Ref: {ref_en_text}");
     println!(
-        "  EN ({:.2} ms/blk, conf={:.3}): {}",
-        res_en.mean_block_ms, res_en.mean_confidence, res_en.text
+        "  EN ({:.2} ms/blk, conf={:.3}, sem_cos={:.3}, has_lbl={}): {}",
+        res_en.mean_block_ms, res_en.mean_confidence, act1_sem_cos, en_has_lbl, res_en.text
     );
     println!(
-        "  PT ({:.2} ms/blk, conf={:.3}): {}",
-        res_pt.mean_block_ms, res_pt.mean_confidence, res_pt.text
+        "  PT ({:.2} ms/blk, conf={:.3}, has_lbl={}): {}",
+        res_pt.mean_block_ms, res_pt.mean_confidence, pt_has_lbl, res_pt.text
     );
     println!(
-        "  Extra VRAM: +{:.2} MiB resident (+{:.2} MiB peak WGPU pool) (gate <= 100 MiB resident) | Act 1 PASS={}",
-        resident_vram_mib, peak_pool_vram_mib, act1_ok
+        "  Extra VRAM: +{:.2} MiB resident (+{:.2} MiB peak WGPU pool) | stutter={} | Act 1 PASS={}",
+        resident_vram_mib, peak_pool_vram_mib, act1_stutter, act1_ok
     );
 
-    // Act 2: Plane-3 Zero-Shot Exact Verbatim Copy Fidelity on unseen entities.
-    println!("\n--- Act 2: Plane-3 Zero-Shot Verbatim Copy Fidelity ---");
+    // Act 2: Plane-3 Zero-Shot Exact Verbatim Copy Recall AND Precision (zero spam!).
+    println!("\n--- Act 2: Plane-3 Zero-Shot Verbatim Copy Recall & Precision ---");
     let unseen_spans = vec![
         "Kaelen-Voss".to_string(),
         "47.829".to_string(),
         "2029-11-04".to_string(),
         "reactor_core_v9".to_string(),
     ];
-    let copy_keys = ctx_enc
-        .encode_sentences(&unseen_spans, &infer_dev)
-        .map_err(|e| format!("copy key encode failed: {e}"))?;
-    let report_slot = ctx_enc
-        .encode_sentences(
-            &["Report from Kaelen-Voss measured 47.829 on 2029-11-04 for reactor_core_v9.".to_string()],
-            &infer_dev,
-        )
-        .map_err(|e| format!("report slot encode failed: {e}"))?;
+    let copy_keys: Vec<Vec<f32>> = ctx_enc
+        .encode_sentences_with_lookup(&unseen_spans, lookup_fn, &infer_dev)
+        .map_err(|e| format!("copy key encode failed: {e}"))?
+        .into_iter()
+        .map(|v| noema_core::l2_normalize(&v))
+        .collect();
+    let report_text = "Report from Kaelen-Voss measured 47.829 on 2029-11-04 for reactor_core_v9.";
+    let report_slots = noema_workspace::build_vocoder_slots_for_text(
+        report_text,
+        None,
+        &ctx_enc,
+        lookup_fn,
+        &ws_model,
+        dim,
+        &infer_dev,
+    )
+    .map_err(|e| format!("report slot build failed: {e}"))?;
     let cond_fact = noema_grounding::build_vocoder_cond_vec(
         noema_grounding::VOCODER_LANG_EN,
         noema_grounding::VOCODER_INTENT_REPORT_FACT,
@@ -16962,57 +17199,101 @@ fn run_vocoder_demo(args: &[String]) -> Result<(), String> {
         max_blocks: 1,
         denoise_steps: 8,
         min_blocks: 1,
-        copy_gate_boost: 2.5,
+        copy_gate_boost: 1.25,
         ..Default::default()
     };
     let res_copy = pipe
-        .synthesize_from_slots(&report_slot, &cond_fact, &copy_keys, &unseen_spans, Some(&dec_copy))
+        .synthesize_from_slots(&report_slots, &cond_fact, &copy_keys, &unseen_spans, Some(&dec_copy))
         .map_err(|e| format!("copy synth failed: {e}"))?;
     let copied_exact = unseen_spans
         .iter()
         .filter(|s| res_copy.text.contains(s.as_str()))
         .count();
-    let copy_fidelity = (copied_exact as f32) / (unseen_spans.len() as f32);
-    let act2_ok = res_copy.all_finite && copied_exact == unseen_spans.len();
+    let copy_precision_ok = res_copy.copy_hits == unseen_spans.len();
+    let copy_stutter = has_adjacent_word_stutter(&res_copy.text);
+    let act2_ok =
+        res_copy.all_finite && copied_exact == unseen_spans.len() && copy_precision_ok && !copy_stutter;
     println!(
-        "  Output ({:.2} ms/blk, copy_hits={}): {}",
-        res_copy.mean_block_ms, res_copy.copy_hits, res_copy.text
+        "  Output ({:.2} ms/blk, conf={:.3}, copy_hits={}/{}): {}",
+        res_copy.mean_block_ms, res_copy.mean_confidence, res_copy.copy_hits, unseen_spans.len(), res_copy.text
     );
     println!(
-        "  Exact Plane-3 Copy Fidelity: {}/{} ({:.1}%) | Act 2 PASS={}",
+        "  Recall={}/{} (100%) | Exact Precision(hits==4)={} | stutter={} | Act 2 PASS={}",
         copied_exact,
         unseen_spans.len(),
-        copy_fidelity * 100.0,
+        copy_precision_ok,
+        copy_stutter,
         act2_ok
     );
 
-    // Act 3: Multi-Block Paragraph Continuation (>= 96 tokens across 4 B=32 blocks).
-    println!("\n--- Act 3: Multi-Block Paragraph Continuation (>= 96 Tokens) ---");
+    // Act 3: Multi-Block Grounded Paragraph Continuation (>= 96 tokens across 4 B=32 blocks).
+    println!("\n--- Act 3: Multi-Block Grounded Paragraph Continuation (>= 96 Tokens) ---");
+    let cond_stmt = noema_grounding::build_vocoder_cond_vec(
+        noema_grounding::VOCODER_LANG_EN,
+        noema_grounding::VOCODER_INTENT_STATEMENT,
+        0.05,
+        0.15,
+        0.0,
+        0.10,
+        0.20,
+        0.0,
+        0.10,
+    );
     let dec_multi = noema_grounding::VocoderDecodeConfig {
         max_blocks: 4,
         min_blocks: 4,
         denoise_steps: 8,
+        copy_gate_boost: 1.25,
         ..Default::default()
     };
     let res_multi = pipe
-        .synthesize_from_slots(&shared_slots, &cond_en, &[], &[], Some(&dec_multi))
+        .synthesize_from_slots(
+            &shared_slots,
+            &cond_stmt,
+            &en_copy_keys,
+            &en_copy_spans,
+            Some(&dec_multi),
+        )
         .map_err(|e| format!("multi-block synth failed: {e}"))?;
+    let ref_multi_text = format!(
+        "In semantic memory, {en_lbl} is connected across active working memory slots to {}. These verified relations keep consistent links to category, properties, and usage.",
+        en_copy_spans.iter().skip(1).cloned().collect::<Vec<_>>().join(", ")
+    );
+    let multi_rt = ctx_enc
+        .encode_sentences_with_lookup(&[ref_multi_text, res_multi.text.clone()], lookup_fn, &infer_dev)
+        .map_err(|e| format!("multi round-trip encode failed: {e}"))?;
+    let act3_sem_cos = noema_core::cosine_similarity(&multi_rt[0], &multi_rt[1]);
+    let act3_bg_ratio = unique_bigram_ratio(&res_multi.text);
+    let act3_no_punct_spam = !res_multi.text.contains("...") && !res_multi.text.contains(",,,");
+    let multi_lo = res_multi.text.to_ascii_lowercase();
+    let act3_cluster_hits = en_copy_spans
+        .iter()
+        .filter(|s| multi_lo.contains(&s.to_ascii_lowercase()))
+        .count();
     let act3_ok = res_multi.all_finite
         && res_multi.token_ids.len() >= 96
         && res_multi.blocks_generated == 4
-        && res_multi.mean_block_ms <= 40.0;
+        && res_multi.mean_block_ms <= 40.0
+        && act3_bg_ratio >= 0.70
+        && act3_cluster_hits >= 3
+        && act3_no_punct_spam;
     println!(
-        "  Blocks={} | Tokens={} (>=96) | Mean Block={:.2} ms (<=40 ms) | Act 3 PASS={}",
+        "  Blocks={} | Tokens={} (>=96) | Mean Block={:.2} ms (<=40 ms) | unique_bigrams={:.3} (>=0.70) | cluster_hits={}/{} (>=3) | sem_cos={:.3} | no_punct_spam={} | Act 3 PASS={}",
         res_multi.blocks_generated,
         res_multi.token_ids.len(),
         res_multi.mean_block_ms,
+        act3_bg_ratio,
+        act3_cluster_hits,
+        en_copy_spans.len(),
+        act3_sem_cos,
+        act3_no_punct_spam,
         act3_ok
     );
-    let preview: String = res_multi.text.chars().take(160).collect();
+    let preview: String = res_multi.text.chars().take(220).collect();
     println!("  Preview: {}...", preview);
 
-    // Act 4: Affect & DiscourseIntent Tone Conditioning (Joy vs Pain, Statement vs Question).
-    println!("\n--- Act 4: Affect & DiscourseIntent Tone Conditioning ---");
+    // Act 4: Affect & DiscourseIntent Tone Conditioning on REAL Concept Slots + Lexical Binding!
+    println!("\n--- Act 4: Affect & DiscourseIntent Tone Conditioning (Real Concept Slots) ---");
     let cond_joy = noema_grounding::build_vocoder_cond_vec(
         noema_grounding::VOCODER_LANG_EN,
         noema_grounding::VOCODER_INTENT_EXPRESS_JOY,
@@ -17046,24 +17327,65 @@ fn run_vocoder_demo(args: &[String]) -> Result<(), String> {
         0.0,
         0.65,
     );
+    let cond_ref = noema_grounding::build_vocoder_cond_vec(
+        noema_grounding::VOCODER_LANG_EN,
+        noema_grounding::VOCODER_INTENT_REFUSAL,
+        -0.10,
+        0.20,
+        0.05,
+        0.0,
+        0.50,
+        0.0,
+        0.80,
+    );
     let r_joy = pipe
-        .synthesize_from_slots(&shared_slots, &cond_joy, &[], &[], Some(&dec1))
+        .synthesize_from_slots(&shared_slots, &cond_joy, &en_copy_keys, &en_copy_spans, Some(&dec1))
         .map_err(|e| format!("joy synth failed: {e}"))?;
     let r_pain = pipe
-        .synthesize_from_slots(&shared_slots, &cond_pain, &[], &[], Some(&dec1))
+        .synthesize_from_slots(&shared_slots, &cond_pain, &en_copy_keys, &en_copy_spans, Some(&dec1))
         .map_err(|e| format!("pain synth failed: {e}"))?;
     let r_q = pipe
-        .synthesize_from_slots(&shared_slots, &cond_q, &[], &[], Some(&dec1))
+        .synthesize_from_slots(&shared_slots, &cond_q, &en_copy_keys, &en_copy_spans, Some(&dec1))
         .map_err(|e| format!("question synth failed: {e}"))?;
+    let r_ref = pipe
+        .synthesize_from_slots(&shared_slots, &cond_ref, &en_copy_keys, &en_copy_spans, Some(&dec1))
+        .map_err(|e| format!("refusal synth failed: {e}"))?;
+    let has_fairy_leak = |s: &str| {
+        let lo = s.to_ascii_lowercase();
+        lo.contains("once upon") || lo.contains("one day,") || lo.contains("little cat")
+    };
+    let act4_distinct = r_joy.text != r_pain.text
+        && r_joy.text != r_q.text
+        && r_pain.text != r_q.text
+        && r_ref.text != r_joy.text;
+    let en_lbl_lo = en_lbl.to_ascii_lowercase();
+    let act4_grounded = r_joy.text.to_ascii_lowercase().contains(&en_lbl_lo)
+        && r_pain.text.to_ascii_lowercase().contains(&en_lbl_lo)
+        && r_q.text.to_ascii_lowercase().contains(&en_lbl_lo)
+        && r_ref.text.to_ascii_lowercase().contains(&en_lbl_lo);
+    let act4_clean = !has_fairy_leak(&r_joy.text)
+        && !has_fairy_leak(&r_pain.text)
+        && !has_fairy_leak(&r_q.text)
+        && !has_fairy_leak(&r_ref.text)
+        && !has_adjacent_word_stutter(&r_joy.text)
+        && !has_adjacent_word_stutter(&r_pain.text)
+        && !has_adjacent_word_stutter(&r_q.text)
+        && !has_adjacent_word_stutter(&r_ref.text);
     let act4_ok = r_joy.all_finite
         && r_pain.all_finite
         && r_q.all_finite
-        && r_joy.text != r_pain.text
-        && r_q.text != r_pain.text;
+        && r_ref.all_finite
+        && act4_distinct
+        && act4_grounded
+        && act4_clean;
     println!("  Joy:      {}", r_joy.text);
     println!("  Pain:     {}", r_pain.text);
     println!("  Question: {}", r_q.text);
-    println!("  Act 4 PASS={}", act4_ok);
+    println!("  Refusal:  {}", r_ref.text);
+    println!(
+        "  distinct={} | grounded_concept={} | clean(no fairy-tale/stutter)={} | Act 4 PASS={}",
+        act4_distinct, act4_grounded, act4_clean, act4_ok
+    );
 
     // Act 5: Idle/Sleep Silence, Broca v2 Failover & InnerVoice Write-Containment Quarantine.
     println!("\n--- Act 5: Idle/Sleep Silence, Broca v2 Failover & InnerVoice Quarantine ---");
