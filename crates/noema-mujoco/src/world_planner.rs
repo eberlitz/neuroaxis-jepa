@@ -11,13 +11,88 @@ use crate::cognitive_bridge::StateToJepaBridge;
 /// (`point_mass`) have `O(1)` regression targets for the `tanh` MLP.
 pub const DELTA_SCALE: f32 = 0.25;
 
+/// Caller-owned LayerNorm activation cache for exact analytic backward passes through [`Mlp2`].
+#[derive(Debug, Clone)]
+pub struct MlpLnCache {
+    pub z1_hat: Vec<f32>,
+    pub inv_std1: f32,
+    pub z2_hat: Vec<f32>,
+    pub inv_std2: f32,
+}
+
+impl MlpLnCache {
+    pub fn new(hidden: usize) -> Self {
+        Self {
+            z1_hat: vec![0.0; hidden],
+            inv_std1: 1.0,
+            z2_hat: vec![0.0; hidden],
+            inv_std2: 1.0,
+        }
+    }
+}
+
+/// Dampened LayerNorm floor variance (`0.25`): preserves input scale `||a||` and linear-regime
+/// `tanh` gradients at small pre-activation variance while capping variance to `O(1)` under
+/// long-horizon off-policy TD bootstrapping. Exact analytic Jacobian holds for any `LN_EPS > 0`.
+const LN_EPS: f32 = 0.25_f32;
+
+#[inline]
+fn apply_layernorm_tanh_inplace(h_buf: &mut [f32], z_hat_out: Option<&mut [f32]>) -> f32 {
+    let n = h_buf.len();
+    let inv_n = 1.0 / (n.max(1) as f32);
+    let mut mean = 0.0_f32;
+    for &v in h_buf.iter() {
+        mean += v;
+    }
+    mean *= inv_n;
+    let mut var = 0.0_f32;
+    for &v in h_buf.iter() {
+        let d = v - mean;
+        var += d * d;
+    }
+    let inv_std = 1.0 / (var * inv_n + LN_EPS).sqrt();
+    if let Some(zh) = z_hat_out {
+        for r in 0..n {
+            let norm = (h_buf[r] - mean) * inv_std;
+            zh[r] = norm;
+            h_buf[r] = norm.tanh();
+        }
+    } else {
+        for v in h_buf.iter_mut() {
+            let norm = (*v - mean) * inv_std;
+            *v = norm.tanh();
+        }
+    }
+    inv_std
+}
+
+#[inline]
+fn layernorm_tanh_bwd_inplace(d_h: &mut [f32], h_act: &[f32], z_hat: &[f32], inv_std: f32) {
+    let n = d_h.len();
+    let inv_n = 1.0 / (n.max(1) as f32);
+    let mut sum_g = 0.0_f32;
+    let mut sum_g_zhat = 0.0_f32;
+    for r in 0..n {
+        let g = d_h[r] * (1.0 - h_act[r] * h_act[r]);
+        d_h[r] = g;
+        sum_g += g;
+        sum_g_zhat += g * z_hat[r];
+    }
+    let m1 = sum_g * inv_n;
+    let m2 = sum_g_zhat * inv_n;
+    for r in 0..n {
+        d_h[r] = inv_std * (d_h[r] - m1 - z_hat[r] * m2);
+    }
+}
+
 /// Fast pure-Rust 2-layer MLP (`in_dim -> hidden -> hidden -> out_dim`) with `tanh` hidden
-/// activations and built-in Adam optimizer.
+/// activations (optional parameter-free LayerNorm before `tanh`) and built-in Adam optimizer.
 #[derive(Debug, Clone)]
 pub struct Mlp2 {
     pub in_dim: usize,
     pub hidden: usize,
     pub out_dim: usize,
+    pub use_layernorm: bool,
     w1: Vec<f32>,
     b1: Vec<f32>,
     w2: Vec<f32>,
@@ -47,6 +122,27 @@ pub struct Mlp2 {
 
 impl Mlp2 {
     pub fn new(in_dim: usize, hidden: usize, out_dim: usize, out_scale: f32, seed: u64) -> Self {
+        Self::new_with_layernorm(in_dim, hidden, out_dim, out_scale, seed, false)
+    }
+
+    pub fn new_layernorm(
+        in_dim: usize,
+        hidden: usize,
+        out_dim: usize,
+        out_scale: f32,
+        seed: u64,
+    ) -> Self {
+        Self::new_with_layernorm(in_dim, hidden, out_dim, out_scale, seed, true)
+    }
+
+    fn new_with_layernorm(
+        in_dim: usize,
+        hidden: usize,
+        out_dim: usize,
+        out_scale: f32,
+        seed: u64,
+        use_layernorm: bool,
+    ) -> Self {
         let i = in_dim.max(1);
         let h = hidden.max(8);
         let o = out_dim.max(1);
@@ -76,6 +172,7 @@ impl Mlp2 {
             in_dim: i,
             hidden: h,
             out_dim: o,
+            use_layernorm,
             m_w1: vec![0.0; h * i],
             v_w1: vec![0.0; h * i],
             m_b1: vec![0.0; h],
@@ -106,26 +203,82 @@ impl Mlp2 {
 
     /// Zero-allocation forward pass writing into caller-provided `h1`, `h2`, `out` buffers.
     pub fn forward_into(&self, x: &[f32], h1: &mut [f32], h2: &mut [f32], out: &mut [f32]) {
+        self.forward_into_opt_ln(x, h1, h2, out, None);
+    }
+
+    /// Zero-allocation forward pass that also populates `ln_cache` for exact LayerNorm backprop.
+    pub fn forward_into_ln(
+        &self,
+        x: &[f32],
+        h1: &mut [f32],
+        h2: &mut [f32],
+        out: &mut [f32],
+        ln_cache: &mut MlpLnCache,
+    ) {
+        self.forward_into_opt_ln(x, h1, h2, out, Some(ln_cache));
+    }
+
+    fn forward_into_opt_ln(
+        &self,
+        x: &[f32],
+        h1: &mut [f32],
+        h2: &mut [f32],
+        out: &mut [f32],
+        mut ln_cache: Option<&mut MlpLnCache>,
+    ) {
         let i = self.in_dim;
         let h = self.hidden;
         let o = self.out_dim;
 
-        for r in 0..h {
-            let mut sum = self.b1[r];
-            let row = &self.w1[r * i..(r + 1) * i];
-            for (c, &w) in row.iter().enumerate().take(i) {
-                sum += w * x.get(c).copied().unwrap_or(0.0);
+        if self.use_layernorm {
+            for r in 0..h {
+                let mut sum = self.b1[r];
+                let row = &self.w1[r * i..(r + 1) * i];
+                for (c, &w) in row.iter().enumerate().take(i) {
+                    sum += w * x.get(c).copied().unwrap_or(0.0);
+                }
+                h1[r] = sum;
             }
-            h1[r] = sum.tanh();
-        }
-        for r in 0..h {
-            let mut sum = self.b2[r];
-            let row = &self.w2[r * h..(r + 1) * h];
-            for c in 0..h {
-                sum += row[c] * h1[c];
+            if let Some(cache) = ln_cache.as_deref_mut() {
+                cache.inv_std1 =
+                    apply_layernorm_tanh_inplace(&mut h1[..h], Some(&mut cache.z1_hat[..h]));
+            } else {
+                let _ = apply_layernorm_tanh_inplace(&mut h1[..h], None);
             }
-            h2[r] = sum.tanh();
+
+            for r in 0..h {
+                let mut sum = self.b2[r];
+                let row = &self.w2[r * h..(r + 1) * h];
+                for c in 0..h {
+                    sum += row[c] * h1[c];
+                }
+                h2[r] = sum;
+            }
+            if let Some(cache) = ln_cache {
+                cache.inv_std2 =
+                    apply_layernorm_tanh_inplace(&mut h2[..h], Some(&mut cache.z2_hat[..h]));
+            } else {
+                let _ = apply_layernorm_tanh_inplace(&mut h2[..h], None);
+            }
+        } else {
+            for r in 0..h {
+                let mut sum = self.b1[r];
+                let row = &self.w1[r * i..(r + 1) * i];
+                for (c, &w) in row.iter().enumerate().take(i) {
+                    sum += w * x.get(c).copied().unwrap_or(0.0);
+                }
+                h1[r] = sum.tanh();
+            }
+            for r in 0..h {
+                let mut sum = self.b2[r];
+                let row = &self.w2[r * h..(r + 1) * h];
+                for c in 0..h {
+                    sum += row[c] * h1[c];
+                }
+                h2[r] = sum.tanh();
+            }
         }
+
         for r in 0..o {
             let mut sum = self.b3[r];
             let row = &self.w3[r * h..(r + 1) * h];
@@ -155,6 +308,35 @@ impl Mlp2 {
         d_h1: &mut [f32],
         d_h2: &mut [f32],
     ) {
+        self.backward_accum_opt_ln(x, h1, h2, d_out, d_h1, d_h2, None);
+    }
+
+    /// Zero-allocation gradient accumulation with exact LayerNorm Jacobian when `use_layernorm` is enabled.
+    #[allow(clippy::too_many_arguments)]
+    pub fn backward_accum_ln(
+        &mut self,
+        x: &[f32],
+        h1: &[f32],
+        h2: &[f32],
+        d_out: &[f32],
+        d_h1: &mut [f32],
+        d_h2: &mut [f32],
+        ln_cache: &MlpLnCache,
+    ) {
+        self.backward_accum_opt_ln(x, h1, h2, d_out, d_h1, d_h2, Some(ln_cache));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn backward_accum_opt_ln(
+        &mut self,
+        x: &[f32],
+        h1: &[f32],
+        h2: &[f32],
+        d_out: &[f32],
+        d_h1: &mut [f32],
+        d_h2: &mut [f32],
+        ln_cache: Option<&MlpLnCache>,
+    ) {
         let i = self.in_dim;
         let h = self.hidden;
         let o = self.out_dim;
@@ -172,6 +354,42 @@ impl Mlp2 {
                 g_row[c] += go * h2[c];
                 d_h2[c] += go * w_row[c];
             }
+        }
+
+        if let (true, Some(cache)) = (self.use_layernorm, ln_cache) {
+            // Convert d_h2 -> d_pre2 in-place via exact LayerNorm + tanh Jacobian (zero alloc)
+            layernorm_tanh_bwd_inplace(
+                &mut d_h2[..h],
+                &h2[..h],
+                &cache.z2_hat[..h],
+                cache.inv_std2,
+            );
+            d_h1[..h].fill(0.0);
+            for r in 0..h {
+                let dz2 = d_h2[r];
+                self.g_b2[r] += dz2;
+                let w_row = &self.w2[r * h..(r + 1) * h];
+                let g_row = &mut self.g_w2[r * h..(r + 1) * h];
+                for c in 0..h {
+                    g_row[c] += dz2 * h1[c];
+                    d_h1[c] += dz2 * w_row[c];
+                }
+            }
+            layernorm_tanh_bwd_inplace(
+                &mut d_h1[..h],
+                &h1[..h],
+                &cache.z1_hat[..h],
+                cache.inv_std1,
+            );
+            for r in 0..h {
+                let dz1 = d_h1[r];
+                self.g_b1[r] += dz1;
+                let g_row = &mut self.g_w1[r * i..(r + 1) * i];
+                for (c, dst) in g_row.iter_mut().enumerate().take(i) {
+                    *dst += dz1 * x.get(c).copied().unwrap_or(0.0);
+                }
+            }
+            return;
         }
 
         d_h1[..h].fill(0.0);
@@ -231,6 +449,35 @@ impl Mlp2 {
         d_h2: &mut [f32],
         d_x: &mut [f32],
     ) {
+        self.input_grad_opt_ln(h1, h2, d_out, d_h1, d_h2, d_x, None);
+    }
+
+    /// Read-only exact input gradient `dL/dx` with exact LayerNorm Jacobian when `use_layernorm` is enabled.
+    #[allow(clippy::too_many_arguments)]
+    pub fn input_grad_ln(
+        &self,
+        h1: &[f32],
+        h2: &[f32],
+        d_out: &[f32],
+        d_h1: &mut [f32],
+        d_h2: &mut [f32],
+        d_x: &mut [f32],
+        ln_cache: &MlpLnCache,
+    ) {
+        self.input_grad_opt_ln(h1, h2, d_out, d_h1, d_h2, d_x, Some(ln_cache));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn input_grad_opt_ln(
+        &self,
+        h1: &[f32],
+        h2: &[f32],
+        d_out: &[f32],
+        d_h1: &mut [f32],
+        d_h2: &mut [f32],
+        d_x: &mut [f32],
+        ln_cache: Option<&MlpLnCache>,
+    ) {
         let i = self.in_dim;
         let h = self.hidden;
         let o = self.out_dim;
@@ -245,6 +492,38 @@ impl Mlp2 {
             for c in 0..h {
                 d_h2[c] += go * w_row[c];
             }
+        }
+
+        if let (true, Some(cache)) = (self.use_layernorm, ln_cache) {
+            layernorm_tanh_bwd_inplace(
+                &mut d_h2[..h],
+                &h2[..h],
+                &cache.z2_hat[..h],
+                cache.inv_std2,
+            );
+            d_h1[..h].fill(0.0);
+            for r in 0..h {
+                let dz2 = d_h2[r];
+                let w_row = &self.w2[r * h..(r + 1) * h];
+                for c in 0..h {
+                    d_h1[c] += dz2 * w_row[c];
+                }
+            }
+            layernorm_tanh_bwd_inplace(
+                &mut d_h1[..h],
+                &h1[..h],
+                &cache.z1_hat[..h],
+                cache.inv_std1,
+            );
+            d_x[..i].fill(0.0);
+            for r in 0..h {
+                let dz1 = d_h1[r];
+                let w_row = &self.w1[r * i..(r + 1) * i];
+                for c in 0..i {
+                    d_x[c] += dz1 * w_row[c];
+                }
+            }
+            return;
         }
 
         d_h1[..h].fill(0.0);
@@ -408,6 +687,8 @@ pub struct Transition {
     pub next_state: Vec<f32>,
     /// Official DMControl reward normalized to `[0, 1]` (per control step).
     pub reward_norm: f32,
+    /// Monotonic episode identifier so n-step TD returns never cross episode boundaries.
+    pub episode_id: u64,
 }
 
 /// Online ensemble world model (`K=2` dynamics+reward MLPs) + zero-bias TD Value Critic + CEM planner.
@@ -458,13 +739,24 @@ impl OnlineWorldModel {
         let dyn_in = s + a;
         let dyn_out = s + 1; // [scaled_delta_state(s), reward_logit(1)]
 
+        let use_ln = goal_err_slice.is_none() && s >= 12;
+        let mk_critic = |in_d: usize, out_d: usize, scale: f32, sd: u64| -> Mlp2 {
+            if use_ln {
+                Mlp2::new_layernorm(in_d, hidden, out_d, scale, sd)
+            } else {
+                Mlp2::new(in_d, hidden, out_d, scale, sd)
+            }
+        };
+
+        // Keep dynamics & actor scale-preserving (parameter-free LN distorts small-norm ||z||=0
+        // states), while applying LayerNorm to the TD-bootstrapped V/Q critics (RLPD / TD-MPC2).
         let d0 = Mlp2::new(dyn_in, hidden, dyn_out, 0.35, seed ^ 0x1111_2222);
         let d1 = Mlp2::new(dyn_in, hidden, dyn_out, 0.35, seed ^ 0x3333_4444);
         // Zero-centered tiny output weights so V_init(z) / Q_init(z,a) ~= 0.0 (no positive init bias)
-        let critic = Mlp2::new(s, hidden, 1, 0.05, seed ^ 0x5555_6666);
+        let critic = mk_critic(s, 1, 0.05, seed ^ 0x5555_6666);
         let critic_target = critic.clone();
-        let q0 = Mlp2::new(dyn_in, hidden, 1, 0.05, seed ^ 0x7777_8888);
-        let q1 = Mlp2::new(dyn_in, hidden, 1, 0.05, seed ^ 0x9999_AAAA);
+        let q0 = mk_critic(dyn_in, 1, 0.05, seed ^ 0x7777_8888);
+        let q1 = mk_critic(dyn_in, 1, 0.05, seed ^ 0x9999_AAAA);
         let q_targets = [q0.clone(), q1.clone()];
         let actor = Mlp2::new(s, hidden, a, 0.15, seed ^ 0xBBBB_CCCC);
 
@@ -571,6 +863,39 @@ impl OnlineWorldModel {
         q0.min(q1).clamp(0.0, 35.0)
     }
 
+    /// Computes an episode-safe `n_steps`-step discounted return starting at `start_idx`,
+    /// returning `(discounted_reward_sum, bootstrap_gamma_pow, last_step_idx)`.
+    fn n_step_return_and_boot_idx(&self, start_idx: usize, n_steps: usize) -> (f32, f32, usize) {
+        let len = self.replay.len();
+        let full = len >= self.replay_cap;
+        let ep_id = self.replay[start_idx].episode_id;
+        let mut ret = 0.0_f32;
+        let mut disc = 1.0_f32;
+        let mut last_idx = start_idx;
+        for k in 0..n_steps.max(1) {
+            let cur_idx = if !full {
+                let idx = start_idx + k;
+                if idx >= len {
+                    break;
+                }
+                idx
+            } else {
+                let idx = (start_idx + k) % self.replay_cap;
+                if k > 0 && idx == self.replay_head {
+                    break;
+                }
+                idx
+            };
+            if self.replay[cur_idx].episode_id != ep_id {
+                break;
+            }
+            ret += disc * self.replay[cur_idx].reward_norm;
+            disc *= self.gamma;
+            last_idx = cur_idx;
+        }
+        (ret, disc, last_idx)
+    }
+
     /// Computes smooth latent goal-reaching proximity from the predicted `goal_err_slice`.
     #[inline]
     fn goal_proximity_bonus(&self, z: &[f32]) -> f32 {
@@ -623,6 +948,10 @@ impl OnlineWorldModel {
         let mut pi_next_act = vec![0.0_f32; a];
         let mut d_x_q = vec![0.0_f32; s + a];
         let mut d_actor_out = vec![0.0_f32; a];
+        let mut ln_dyn = MlpLnCache::new(h);
+        let mut ln_critic = MlpLnCache::new(h);
+        let mut ln_q = MlpLnCache::new(h);
+        let mut ln_actor = MlpLnCache::new(h);
 
         let use_actor_critic = self.goal_err_slice.is_none() && self.state_dim >= 12;
         self.dynamics[0].zero_grads();
@@ -681,7 +1010,7 @@ impl OnlineWorldModel {
 
             // Update both ensemble dynamics+reward models
             for dyn_model in &mut self.dynamics {
-                dyn_model.forward_into(&x_dyn, &mut h1, &mut h2, &mut out_d);
+                dyn_model.forward_into_ln(&x_dyn, &mut h1, &mut h2, &mut out_d, &mut ln_dyn);
                 for k in 0..s {
                     let raw_dz = tr.next_state.get(k).copied().unwrap_or(0.0)
                         - tr.state.get(k).copied().unwrap_or(0.0);
@@ -695,50 +1024,76 @@ impl OnlineWorldModel {
                 loss_sum += r_err * r_err;
                 d_out_d[s] = 2.0 * r_err * inv_bs;
 
-                dyn_model.backward_accum(&x_dyn, &h1, &h2, &d_out_d, &mut d_h1, &mut d_h2);
+                dyn_model.backward_accum_ln(
+                    &x_dyn,
+                    &h1,
+                    &h2,
+                    &d_out_d,
+                    &mut d_h1,
+                    &mut d_h2,
+                    &ln_dyn,
+                );
             }
 
-            // 1-step TD critic update with EMA target (starts at 0.0 -> zero init bias)
-            let next_v = self.eval_target_value(&tr.next_state, &mut t_h1, &mut t_h2, &mut t_out);
-            let prox_bonus = self.goal_proximity_bonus(&tr.next_state);
-            let step_signal = tr.reward_norm + prox_bonus;
-            let td_target = (step_signal + self.gamma * next_v).clamp(0.0, 35.0);
+            // TD critic update: 5-step episode-safe return for high-DoF locomotion (`use_actor_critic`),
+            // exact 1-step TD preserved for low-DoF tasks (`point_mass`, `reacher`, `cartpole`).
+            let (td_ret, td_disc, boot_state) = if use_actor_critic {
+                let (r_n, g_n, last_idx) = self.n_step_return_and_boot_idx(idx, 5);
+                (r_n, g_n, &self.replay[last_idx].next_state)
+            } else {
+                let prox_bonus = self.goal_proximity_bonus(&tr.next_state);
+                (tr.reward_norm + prox_bonus, self.gamma, &tr.next_state)
+            };
+            let next_v = self.eval_target_value(boot_state, &mut t_h1, &mut t_h2, &mut t_out);
+            let td_target = (td_ret + td_disc * next_v).clamp(0.0, 35.0);
 
             self.critic
-                .forward_into(&tr.state, &mut c_h1, &mut c_h2, &mut c_out);
+                .forward_into_ln(&tr.state, &mut c_h1, &mut c_h2, &mut c_out, &mut ln_critic);
             let v_pred = c_out[0];
             let v_err = (v_pred - td_target).clamp(-5.0, 5.0);
             let d_critic = [2.0 * v_err * inv_bs];
-            self.critic
-                .backward_accum(&tr.state, &c_h1, &c_h2, &d_critic, &mut d_h1, &mut d_h2);
+            self.critic.backward_accum_ln(
+                &tr.state,
+                &c_h1,
+                &c_h2,
+                &d_critic,
+                &mut d_h1,
+                &mut d_h2,
+                &ln_critic,
+            );
 
-            // Twin Q-critic update with clipped actor-target smoothing (TD-MPC2 / TD3 style)
+            // Twin Q-critic update with clipped actor-target smoothing & 5-step TD return
             if use_actor_critic {
-                self.eval_actor(&tr.next_state, &mut pi_h1, &mut pi_h2, &mut pi_next_act);
+                self.eval_actor(boot_state, &mut pi_h1, &mut pi_h2, &mut pi_next_act);
                 for slot in &mut pi_next_act {
                     *slot = (*slot + 0.05 * lcg_uniform_signed(rng)).clamp(-1.0, 1.0);
                 }
                 let next_q = self.eval_target_min_q(
-                    &tr.next_state,
+                    boot_state,
                     &pi_next_act,
                     &mut x_q_next,
                     &mut t_h1,
                     &mut t_h2,
                     &mut t_out,
                 );
-                let q_td_target = (step_signal + self.gamma * next_q).clamp(0.0, 35.0);
+                let q_td_target = (td_ret + td_disc * next_q).clamp(0.0, 35.0);
                 for qc in &mut self.q_critics {
-                    qc.forward_into(&x_dyn, &mut q_h1, &mut q_h2, &mut q_out);
+                    qc.forward_into_ln(&x_dyn, &mut q_h1, &mut q_h2, &mut q_out, &mut ln_q);
                     let q_err = (q_out[0] - q_td_target).clamp(-5.0, 5.0);
                     let d_q = [2.0 * q_err * inv_bs];
-                    qc.backward_accum(&x_dyn, &q_h1, &q_h2, &d_q, &mut d_h1, &mut d_h2);
+                    qc.backward_accum_ln(&x_dyn, &q_h1, &q_h2, &d_q, &mut d_h1, &mut d_h2, &ln_q);
                 }
             }
 
             // Delayed deterministic policy gradient + relative-reward behavior-cloning anchor
             if update_actor {
-                self.actor
-                    .forward_into(&tr.state, &mut pi_h1, &mut pi_h2, &mut pi_act);
+                self.actor.forward_into_ln(
+                    &tr.state,
+                    &mut pi_h1,
+                    &mut pi_h2,
+                    &mut pi_act,
+                    &mut ln_actor,
+                );
                 for slot in &mut pi_act {
                     *slot = if slot.is_finite() { slot.tanh() } else { 0.0 };
                 }
@@ -746,15 +1101,22 @@ impl OnlineWorldModel {
                     *dst = tr.state.get(k).copied().unwrap_or(0.0);
                 }
                 x_q_pi[s..(s + a)].copy_from_slice(&pi_act);
-                self.q_critics[0].forward_into(&x_q_pi, &mut q_h1, &mut q_h2, &mut q_out);
+                self.q_critics[0].forward_into_ln(
+                    &x_q_pi,
+                    &mut q_h1,
+                    &mut q_h2,
+                    &mut q_out,
+                    &mut ln_q,
+                );
                 let d_neg_q = [-inv_bs];
-                self.q_critics[0].input_grad(
+                self.q_critics[0].input_grad_ln(
                     &q_h1,
                     &q_h2,
                     &d_neg_q,
                     &mut d_h1,
                     &mut d_h2,
                     &mut d_x_q,
+                    &ln_q,
                 );
                 let bc_w = if tr.reward_norm > bc_reward_thr {
                     0.20 * inv_bs
@@ -770,13 +1132,14 @@ impl OnlineWorldModel {
                     };
                     d_actor_out[k] = ((d_x_q[s + k] + bc_grad) * tanh_deriv).clamp(-2.0, 2.0);
                 }
-                self.actor.backward_accum(
+                self.actor.backward_accum_ln(
                     &tr.state,
                     &pi_h1,
                     &pi_h2,
                     &d_actor_out,
                     &mut d_h1,
                     &mut d_h2,
+                    &ln_actor,
                 );
             }
         }
@@ -802,8 +1165,13 @@ impl OnlineWorldModel {
                 for _ in 0..e_bs {
                     let e_idx = (lcg_next(rng) as usize) % e_len;
                     let (ref z_e, ref a_e) = self.elite_demos[e_idx];
-                    self.actor
-                        .forward_into(z_e, &mut pi_h1, &mut pi_h2, &mut pi_act);
+                    self.actor.forward_into_ln(
+                        z_e,
+                        &mut pi_h1,
+                        &mut pi_h2,
+                        &mut pi_act,
+                        &mut ln_actor,
+                    );
                     for k in 0..a {
                         let a_pi = if pi_act[k].is_finite() {
                             pi_act[k].tanh()
@@ -814,13 +1182,14 @@ impl OnlineWorldModel {
                         let tanh_deriv = (1.0 - a_pi * a_pi).max(0.0);
                         d_actor_out[k] = (dist_scale * (a_pi - tgt) * tanh_deriv).clamp(-2.0, 2.0);
                     }
-                    self.actor.backward_accum(
+                    self.actor.backward_accum_ln(
                         z_e,
                         &pi_h1,
                         &pi_h2,
                         &d_actor_out,
                         &mut d_h1,
                         &mut d_h2,
+                        &ln_actor,
                     );
                 }
             }
@@ -1143,7 +1512,7 @@ mod tests {
         let mut wm = OnlineWorldModel::new(2, 1, None, 7);
         let mut rng = 12345_u64;
 
-        for _ in 0..300 {
+        for step in 0..300u64 {
             let z0 = lcg_uniform_signed(&mut rng);
             let a = lcg_uniform_signed(&mut rng);
             let nz0 = (z0 + 0.15 * a).clamp(-1.0, 1.0);
@@ -1154,6 +1523,7 @@ mod tests {
                 action: vec![a],
                 next_state: vec![nz0, nz1],
                 reward_norm: r,
+                episode_id: step,
             });
         }
 
@@ -1211,10 +1581,45 @@ mod tests {
     }
 
     #[test]
+    fn mlp2_layernorm_input_grad_matches_finite_differences() {
+        let net = Mlp2::new_layernorm(6, 16, 1, 0.5, 101);
+        let x = [0.25_f32, -0.4, 0.7, -0.1, 0.55, -0.8];
+        let mut h1 = vec![0.0; 16];
+        let mut h2 = vec![0.0; 16];
+        let mut out = vec![0.0; 1];
+        let mut ln = MlpLnCache::new(16);
+        net.forward_into_ln(&x, &mut h1, &mut h2, &mut out, &mut ln);
+
+        let mut d_h1 = vec![0.0; 16];
+        let mut d_h2 = vec![0.0; 16];
+        let mut d_x = vec![0.0; 6];
+        net.input_grad_ln(&h1, &h2, &[1.0], &mut d_h1, &mut d_h2, &mut d_x, &ln);
+
+        let eps = 1e-3_f32;
+        for j in 0..6 {
+            let mut xp = x;
+            let mut xm = x;
+            xp[j] += eps;
+            xm[j] -= eps;
+            let mut out_p = vec![0.0; 1];
+            let mut out_m = vec![0.0; 1];
+            net.forward_into(&xp, &mut h1, &mut h2, &mut out_p);
+            net.forward_into(&xm, &mut h1, &mut h2, &mut out_m);
+            let fd = (out_p[0] - out_m[0]) / (2.0 * eps);
+            assert!(
+                (d_x[j] - fd).abs() < 1e-3,
+                "LN dim {j}: analytic={} vs fd={}",
+                d_x[j],
+                fd
+            );
+        }
+    }
+
+    #[test]
     fn twin_q_actor_cem_learns_6dof_continuous_control() {
         let mut wm = OnlineWorldModel::new(16, 6, None, 42);
         let mut rng = 777_u64;
-        for _ in 0..600 {
+        for step in 0..600u64 {
             let z: Vec<f32> = (0..16).map(|_| lcg_uniform_signed(&mut rng) * 0.5).collect();
             let a: Vec<f32> = (0..6).map(|_| lcg_uniform_signed(&mut rng)).collect();
             let mut nz = z.clone();
@@ -1231,6 +1636,7 @@ mod tests {
                 action: a,
                 next_state: nz,
                 reward_norm: r,
+                episode_id: step,
             });
         }
         for _ in 0..160 {

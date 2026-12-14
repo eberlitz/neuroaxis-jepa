@@ -322,6 +322,7 @@ fn run_single_dmcontrol_task(
                 action: bounded,
                 next_state: next_z.clone(),
                 reward_norm,
+                episode_id: ep as u64,
             });
 
             if ep >= 1 {

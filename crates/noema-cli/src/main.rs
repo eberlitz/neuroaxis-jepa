@@ -165,7 +165,7 @@ fn print_usage() {
     println!("  noema decoders-demo [--concepts M]                 Run M23 ElectricalSignalDecoder (UDP + safe-idle) & external LlmTalkerBridge failover demo");
     println!("  noema inner-voice-demo [--concepts M]              Run M24 source-tagged guarded ModalityId(\"inner_voice\") recall priming & containment demo");
     println!("  noema plan-demo [--steps N] [--concepts M] [--talker-url URL|--talker-sock PATH] Run M25a hierarchical H>1 quasimetric planner & stall-breaker demo");
-    println!("  noema eval [--session DIR] [--concepts M] [--full] [--mujoco] [--mujoco-only] [--mujoco-episodes N] [--mujoco-tasks LIST] [--json PATH] [--compare BASE.json] [--skip-perceptual] [--skip-external] [--skip-extended] [--skip-frontier] Run repeatable cognitive, Suite I/J & 3-tier comparative eval scorecard");
+    println!("  noema eval [--session DIR] [--concepts M] [--full] [--mujoco] [--mujoco-only] [--mujoco-100k] [--mujoco-episodes N] [--mujoco-tasks LIST] [--json PATH] [--compare BASE.json] [--skip-perceptual] [--skip-external] [--skip-extended] [--skip-frontier] Run repeatable cognitive, Suite I/J & 3-tier comparative eval scorecard");
     println!("  noema chat [--lang en|pt] [--concepts M] [--session DIR] [--starter] [--attach SOCK] [--talker-url URL|--talker-sock PATH] [--talker-model M] [--inner-voice] Interactive REPL / daemon attach");
     println!("  noema daemon [--session DIR] [--socket PATH] [--hz F] [--curriculum] [--voice] [--mic] [--talker-url URL|--talker-sock PATH] [--inner-voice] ... Always-on multimodal service");
     println!("  noema mcp [--socket PATH] [--session DIR]      Run zero-GPU JSON-RPC 2.0 MCP proxy over stdio");
@@ -10676,7 +10676,18 @@ fn run_eval(args: &[String]) -> Result<(), String> {
     let full = args.iter().any(|a| a == "--full");
     let mujoco_only = args.iter().any(|a| a == "--mujoco-only");
     let include_mujoco = mujoco_only || args.iter().any(|a| a == "--mujoco");
-    let mujoco_episodes = parse_usize_flag(args, "--mujoco-episodes", if full { 50 } else { 20 })?;
+    let mujoco_100k = args.iter().any(|a| a == "--mujoco-100k");
+    let mujoco_episodes = parse_usize_flag(
+        args,
+        "--mujoco-episodes",
+        if mujoco_100k {
+            100
+        } else if full {
+            50
+        } else {
+            20
+        },
+    )?;
     let mujoco_eval_episodes =
         parse_usize_flag(args, "--mujoco-eval-episodes", if full { 5 } else { 3 })?;
     let mujoco_tasks_raw = parse_string_flag(args, "--mujoco-tasks")?;
