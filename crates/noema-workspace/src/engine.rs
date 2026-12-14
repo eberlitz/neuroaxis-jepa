@@ -183,6 +183,11 @@ pub struct CognitiveEngine {
     grammar_rules: GrammarRuleStore,
     deep_sleep_cycles: u64,
     distilled_rules_count: usize,
+    execution_mode: noema_core::ExecutionMode,
+    deliberative_max_think_steps: usize,
+    deliberative_dispersion_threshold: f32,
+    last_think_steps: usize,
+    rim_write_residual_scale: f32,
     host_fast_path: Option<HostStepFastPath>,
     epoch: u64,
     device: Device,
@@ -301,6 +306,11 @@ impl CognitiveEngine {
             grammar_rules: GrammarRuleStore::with_seeded_en_pt_defaults(),
             deep_sleep_cycles: 0,
             distilled_rules_count: 0,
+            execution_mode: noema_core::ExecutionMode::EmbodiedRealtime,
+            deliberative_max_think_steps: 4,
+            deliberative_dispersion_threshold: 0.18,
+            last_think_steps: 1,
+            rim_write_residual_scale: 0.0,
             host_fast_path: None,
             epoch: initial_epoch,
             device: infer_device,
@@ -1016,11 +1026,50 @@ impl CognitiveEngine {
         &self.model
     }
 
-    /// Replaces the live Global Workspace + JEPA world model cleanly (converted to inference mode).
+    /// Replaces the live Global Workspace + JEPA world model cleanly (converted to inference mode),
+    /// dynamically resizing workspace slot buffers and RIM slot-gate matrices if `num_slots` changed
+    /// (e.g. `Compact 8 slots <-> CoreV3 16 slots`, `M55`).
     pub fn replace_workspace_model(&mut self, model: WorkspaceModel) {
         self.sync_host_state_back_to_device();
+        let new_slots = model.num_slots().max(1);
+        let new_profile = model.profile();
         self.model = model.valid().to_device(&self.device);
+        if new_slots != self.config.num_slots || new_profile != self.config.profile {
+            self.config.num_slots = new_slots;
+            self.config.profile = new_profile;
+            self.slots = Tensor::<2>::zeros([new_slots, self.config.dim], &self.device);
+            self.cached_slots_flat = vec![0.0f32; new_slots * self.config.dim];
+            self.rim_slot_gate_mat = Tensor::<2>::from_data(
+                TensorData::new(rim_slot_gate_matrix(new_slots), [RIM_GATE_DIM, new_slots]),
+                &self.device,
+            );
+        }
         self.refresh_host_fast_path_if_enabled();
+    }
+
+    /// Sets the `JEPA-2` execution mode (`EmbodiedRealtime` `T=1` vs `Deliberative` adaptive `T=1..6`).
+    pub fn set_execution_mode(&mut self, mode: noema_core::ExecutionMode) {
+        self.execution_mode = mode;
+    }
+
+    /// Active `JEPA-2` execution mode.
+    pub fn execution_mode(&self) -> noema_core::ExecutionMode {
+        self.execution_mode
+    }
+
+    /// Number of recurrent thinking iterations executed on the most recent `JEPA-2` step.
+    pub fn last_think_steps(&self) -> usize {
+        self.last_think_steps
+    }
+
+    /// Sets the residual injection scale for dynamic RIM `workspace_write` (`D-003` ablation).
+    pub fn set_rim_write_residual_scale(&mut self, scale: f32) {
+        self.rim_write_residual_scale = scale.clamp(0.0, 1.0);
+    }
+
+    /// Current residual injection scale for dynamic RIM `workspace_write`.
+    pub fn rim_write_residual_scale(&self) -> f32 {
+        self.rim_write_residual_scale
     }
 
     /// Active Global Workspace dimension & slot configuration.
@@ -3054,7 +3103,7 @@ impl CognitiveEngine {
             ];
             let sensory_entities_t = packed.slice([7..total_rows, 0..dim]).unsqueeze_dim::<3>(0);
 
-            let (next_rim_states, _workspace_write, sparse_weights) =
+            let (next_rim_states, workspace_write, sparse_weights) =
                 step_rim_pool.forward_step_single(
                     step_rim_states.clone(),
                     sensory_t,
@@ -3063,6 +3112,15 @@ impl CognitiveEngine {
                     &sp_inputs,
                     cues,
                 );
+
+            let effective_memory_t = if self.rim_write_residual_scale > 1e-6 {
+                crate::model::l2_normalize_rows(
+                    memory_t + workspace_write.mul_scalar(self.rim_write_residual_scale),
+                    dim,
+                )
+            } else {
+                memory_t
+            };
 
             let slot_bias_delta = if rim_scale <= 1e-6 {
                 None
@@ -3090,16 +3148,43 @@ impl CognitiveEngine {
                 None
             };
 
-            let (next_slots, next_pred, next_pred_branches, next_context, epistemic_disp_t) =
-                step_model.forward_step_single_entities_with_branches(
-                    step_slots.clone(),
-                    sensory_entities_t,
-                    None,
-                    memory_t,
-                    action_cond_t,
-                    dt_cond_t,
-                    slot_bias_delta,
-                );
+            let (next_slots, next_pred, next_pred_branches, next_context, epistemic_disp_t, think_used) =
+                if self.execution_mode == noema_core::ExecutionMode::Deliberative
+                    && step_model.profile() == crate::model::WorkspaceProfile::CoreV3
+                {
+                    let (out, steps_used) = step_model.forward_step_adaptive_think(
+                        step_slots.clone().unsqueeze_dim::<3>(0),
+                        sensory_entities_t,
+                        None,
+                        effective_memory_t,
+                        action_cond_t,
+                        dt_cond_t,
+                        slot_bias_delta,
+                        1,
+                        self.deliberative_max_think_steps,
+                        self.deliberative_dispersion_threshold,
+                    );
+                    (
+                        out.next_slots.squeeze_dim::<2>(0),
+                        out.pred_next,
+                        out.pred_branches,
+                        out.context_state,
+                        out.epistemic_dispersion,
+                        steps_used,
+                    )
+                } else {
+                    let (ns, np, npb, nc, ed) = step_model.forward_step_single_entities_with_branches(
+                        step_slots.clone(),
+                        sensory_entities_t,
+                        None,
+                        effective_memory_t,
+                        action_cond_t,
+                        dt_cond_t,
+                        slot_bias_delta,
+                    );
+                    (ns, np, npb, nc, ed, 1usize)
+                };
+            self.last_think_steps = think_used;
 
             let cue_t = Tensor::<2>::from_data(
                 TensorData::new(policy_cues.to_vec().to_vec(), [1, POLICY_CUE_DIM]),
@@ -4846,6 +4931,7 @@ mod tests {
             num_slots: 6,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let mem = seed_english_lexicon(config.dim);
         let model = WorkspaceModel::new(&config, &device);
@@ -4940,6 +5026,7 @@ mod tests {
             num_slots: 4,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let en = LanguageTag::en();
         let sess_dir = std::env::temp_dir().join(format!(
@@ -5057,6 +5144,7 @@ mod tests {
             num_slots: 4,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let mut mem = seed_english_lexicon(config.dim);
         let en = LanguageTag::en();
@@ -6308,6 +6396,7 @@ mod tests {
             num_slots: 4,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let model = WorkspaceModel::new(&config, &device);
         let mem = seed_english_lexicon(config.dim);
@@ -6378,6 +6467,7 @@ mod tests {
             num_slots: 4,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let model = WorkspaceModel::new(&config, &device);
         let mut mem = seed_english_lexicon(config.dim);
@@ -6439,6 +6529,7 @@ mod tests {
             num_slots: 4,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let model = WorkspaceModel::new(&config, &device);
         let mem = seed_english_lexicon(config.dim);
@@ -6513,6 +6604,7 @@ mod tests {
             num_slots: 4,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let model = WorkspaceModel::new(&config, &device);
         let mem = seed_english_lexicon(config.dim);
@@ -6547,6 +6639,7 @@ mod tests {
             num_slots: 4,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let model = WorkspaceModel::new(&config, &device);
         let mut mem = seed_english_lexicon(config.dim);
@@ -6671,6 +6764,7 @@ mod tests {
             num_slots: 4,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let model = WorkspaceModel::new(&config, &device);
         let rim = RimSpecialistBank::new(&RimConfig::for_dim(config.dim), &device);

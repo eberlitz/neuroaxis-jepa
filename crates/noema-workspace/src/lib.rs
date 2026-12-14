@@ -87,8 +87,8 @@ pub use encoder_alignment::{
 };
 pub use engine::{CognitiveEngine, LatentReasoningTrace};
 pub use eval_frontier::{
-    FrontierBenchmarksStats, LongMemEvalStats, LongMemEvalTrackStats, McqBenchStats,
-    run_frontier_benchmarks,
+    DeliberationDepthAblation, FrontierBenchmarksStats, LongMemEvalStats, LongMemEvalTrackStats,
+    McqBenchStats, evaluate_mcq_deliberation_depth_ablation, run_frontier_benchmarks,
 };
 pub use eval::{
     BabiEvalStats, BabiTaskStats, ComparativeBenchmarkRow, ContinualRetentionEvalStats,
@@ -131,7 +131,8 @@ pub use jepa1::{
     encode_features_to_latent, encode_obs_to_latent,
 };
 pub use model::{
-    HostProgressHeadCache, WorkspaceConfig, WorkspaceError, WorkspaceModel, WorkspaceStepOutput,
+    CoreV3RecurrentCore, HostProgressHeadCache, RecurrentSlotBlock, WorkspaceConfig,
+    WorkspaceError, WorkspaceModel, WorkspaceProfile, WorkspaceStepOutput, load_workspace_auto,
     quasimetric_from_coords, train_jepa_steps,
 };
 pub use neural_encoders::{
@@ -255,12 +256,14 @@ pub use runtime::{
 pub use rim::{
     NUM_SPECIALISTS, RIM_CUE_DIM, RIM_GATE_DIM, RimConfig, RimCounterfactualReport,
     RimCueFeatures, RimEpochReport, RimSpecialistBank, RimStepOutput, RimTrainConfig,
-    RimTrainingEpisode, build_rim_training_episodes, evaluate_rim_counterfactual,
-    evaluate_rim_specialists, neutral_rim_cue, rim_routing_slot_bias_tensor,
-    rim_routing_slot_bias_with_mat, rim_slot_gate_matrix, train_rim_specialists,
+    RimTrainingEpisode, RimWriteAblationRow, build_rim_training_episodes,
+    evaluate_rim_counterfactual, evaluate_rim_specialists, neutral_rim_cue,
+    rim_routing_slot_bias_tensor, rim_routing_slot_bias_with_mat, rim_slot_gate_matrix,
+    run_d003_rim_write_ablation, train_rim_specialists,
 };
 pub use robotics_train::{
-    RoboticsTrainConfig, RoboticsTrainReport, train_robotics_world_model,
+    RoboticsTrainConfig, RoboticsTrainReport, evaluate_robotics_models_ab,
+    train_robotics_world_model,
 };
 pub use session::{
     IncrementalSaveReport, SessionNeuralLoadReport, SessionPaths, load_dynamic_rims_into_engine,
@@ -288,7 +291,8 @@ pub use web_cockpit::{
 };
 pub use world_model::{
     JepaDiagnostics, JepaTrainConfig, PersistenceProbe, WorldEpisode, WorldModelEpochReport,
-    build_narrative_episodes, compute_branch_energy_score_loss, compute_correlated_sigreg_loss,
-    compute_sigreg_loss, compute_slot_diversity_loss, compute_subspace_sigreg_loss,
-    evaluate_persistence_probe, evaluate_world_model, train_jepa_bptt,
+    build_core_v3_episodes, build_narrative_episodes, compute_branch_energy_score_loss,
+    compute_correlated_sigreg_loss, compute_sigreg_loss, compute_slot_diversity_loss,
+    compute_subspace_sigreg_loss, evaluate_multitopic_slot_retention, evaluate_persistence_probe,
+    evaluate_world_model, train_jepa_bptt,
 };

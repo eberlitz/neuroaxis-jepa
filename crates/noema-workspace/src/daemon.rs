@@ -308,6 +308,8 @@ pub struct DaemonConfig {
     pub enable_agent_commands: bool,
     #[serde(default)]
     pub enable_voice_output: bool,
+    #[serde(default)]
+    pub execution_mode: noema_core::ExecutionMode,
 }
 
 impl DaemonConfig {
@@ -338,6 +340,7 @@ impl DaemonConfig {
             enable_mic: false,
             enable_agent_commands: false,
             enable_voice_output: false,
+            execution_mode: noema_core::ExecutionMode::EmbodiedRealtime,
         }
     }
 }
@@ -840,6 +843,7 @@ impl NoemaDaemon {
 
         let engine_device = engine.device().clone();
         engine.set_host_fast_path(cfg.use_host_fast_path);
+        engine.set_execution_mode(cfg.execution_mode);
         let runtime_cfg = RuntimeConfig {
             tick_hz: cfg.tick_hz,
             start_paused: false,
@@ -2805,6 +2809,7 @@ mod tests {
             num_slots: 4,
             dim,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let model = WorkspaceModel::new(&cfg_ws, &device);
         let mem = seed_english_lexicon(dim);
@@ -2965,6 +2970,7 @@ mod tests {
             num_slots: 4,
             dim,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let model = WorkspaceModel::new(&cfg_ws, &device);
         let mem = seed_english_lexicon(dim);
@@ -3005,6 +3011,7 @@ mod tests {
             num_slots: 4,
             dim,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let model2 = WorkspaceModel::new(&cfg_ws2, &device);
         let mut eng2 = CognitiveEngine::new(model2, mem2, cfg_ws2, device)
@@ -3075,6 +3082,7 @@ mod tests {
             num_slots: 4,
             dim,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let mut mem = AssociativeMemory::new(dim);
         for w in ["forest", "river", "water", "traveler", "walk"] {
@@ -3224,6 +3232,7 @@ mod tests {
             num_slots: 8,
             dim,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let mem = seed_english_lexicon(dim);
         let eng = CognitiveEngine::new(WorkspaceModel::new(&ws_cfg, &device), mem, ws_cfg, device);
@@ -3266,6 +3275,7 @@ mod tests {
             num_slots: 8,
             dim,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let mem = seed_english_lexicon(dim);
         let mut eng = CognitiveEngine::new(WorkspaceModel::new(&ws_cfg, &device), mem, ws_cfg, device)

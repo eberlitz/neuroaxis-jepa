@@ -2474,6 +2474,7 @@ mod tests {
             num_slots: 4,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let mut model = WorkspaceModel::new(&ws_cfg, &device);
         let mut policy = ActiveInferencePolicy::new(&crate::policy::PolicyConfig::for_dim(32), &device);
@@ -2742,6 +2743,7 @@ mod tests {
             num_slots: 4,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let mut model = WorkspaceModel::new(&ws_cfg, &device);
         let mut policy = ActiveInferencePolicy::new(&crate::policy::PolicyConfig::for_dim(32), &device);
@@ -2804,6 +2806,7 @@ mod tests {
             num_slots: 4,
             dim,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let mut model = WorkspaceModel::new(&ws_cfg, &device);
         let mut policy = ActiveInferencePolicy::new(&crate::policy::PolicyConfig::for_dim(dim), &device);
@@ -2928,6 +2931,7 @@ mod tests {
             num_slots: 4,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let mut model = WorkspaceModel::new(&ws_cfg, &device);
         let mut policy = ActiveInferencePolicy::new(&crate::policy::PolicyConfig::for_dim(32), &device);

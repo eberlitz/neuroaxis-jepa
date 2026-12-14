@@ -1283,6 +1283,7 @@ mod tests {
             num_slots: 4,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let mem = seed_english_lexicon(32);
         let mut s2_engine = CognitiveEngine::new(WorkspaceModel::new(&ws_cfg, &device), mem, ws_cfg, device);

@@ -54,7 +54,7 @@
 
 All benchmarks below are **strictly leak-free**: `noema eval` snapshots and rolls back memory between suites via `EngineEvalSnapshot` so online learning never leaks into evaluation, and zero `COCO val2017`, `SugarCrepe`, `WiC`, `ESC-50 Fold 5`, or `SpeechCmd` test/val clips appear in training.
 
-- **Core Cognitive Health:** `Composite 100.0 / 100.0` · `359/359` default + `23/23` MuJoCo tests passing · `0` regressions · `2,035`-epoch autonomous soak with `0` rollbacks (`7.20 ms` steady step) · `JEPA-1` Nervous System `0.36–0.56 ms/tick` (`857K` active Top-2 CPU params, `0` GPU contention, `-100%` post-sleep crosswind NMIs).
+- **Core Cognitive Health:** `Composite 100.0 / 100.0` · `360/360` default + `23/23` MuJoCo tests passing · `0` regressions · `2,035`-epoch autonomous soak with `0` rollbacks (`7.20 ms` steady step) · `JEPA-1` Nervous System `0.36–0.56 ms/tick` (`857K` active Top-2 CPU params, `0` GPU contention, `-100%` post-sleep crosswind NMIs) · `JEPA-2 Core v3` `12.91M` recurrent depth (`16` slots, `+78.8 MiB` VRAM, `dt1 0.950`, `qm 90.4%`, `core_anchor_cos 0.9995`).
 - **3-Tier Comparative Leaderboard** (`Noema` vs. **Same-Budget Top-1**, **Well-Known Non-Top-1**, and **Category Top-1 SOTA**):
 
 | Category | Benchmark | **Noema** | Same-Budget Top-1 | Well-Known (Non-Top-1) | Category Top-1 (SOTA) |
@@ -72,7 +72,7 @@ All benchmarks below are **strictly leak-free**: `noema eval` snapshots and roll
 | **3D Physics** | DMControl Suite H (`20k` / `100k` walker) | **662.1 / 1000** (`reacher 949.7`, **`walker 784.6 @100k`**) | TD-MPC2 / LeWorldModel | DreamerV3 (`walker 606.9 @100k`) | TD-MPC2 (`961.9` @ 100k) |
 | **Frontier MCQ** | PIQA / CSQA / WinoG / ARC-E (`--full`, `n=7,874`) | **54.0% / 26.9% / 51.5% / 42.2%** (`Macro 38.8%`) | Qwen2.5-0.5B (`71.1 / 54.9 / 56.8 / 67.8%`) | SmolLM2-135M (`68.1 / 20.4 / 39.3 / 58.4%`) | GPT-4o / Gemini (`~88–95%`) |
 | **Long-Term** | LongMemEval (`n=500` full) | **R@5 80.0%** (`KU 75%`, `TR 79%`, `ABS 53%`) | Llama-3.1-8B (`R@5 52.4%`) | ChatGPT-4o (`57.7%`) | GPT-4o+FactMem (`R@5 70.6%`) |
-| **Robotics** | Held-Out `LIBERO` + `lerobot_tactile` (`36` eval eps) | **`dt1 0.846 (best 0.869)` / `qm 86.4%` / `vid_ord 89.8%` / `tac 0.995`** | `core_anchor_cos = 0.9993` | `3.3 MiB` V-JEPA + `292 KiB` tactile | OpenVLA / $\pi_0$ |
+| **Robotics** | Held-Out `LIBERO` + `lerobot_tactile` (`36` eval eps) | **`dt1 0.950 (best 0.954)` / `qm 90.4%` / `vid_ord 89.8%` / `tac 0.995`** (`Core v3`) | `core_anchor_cos = 0.9995` | `12.9M` Core v3 + `3.3 MiB` V-JEPA + `292 KiB` tactile | OpenVLA / $\pi_0$ |
 
 **Footprint & Honest Ceiling:** Total neural encoder footprint is **`54.3 MiB`** (`11.3 MiB` audio + `10.1 MiB` vision + `32.9 MiB` text), and `82,209` concepts occupy **`45.82 MiB`** quantized VRAM (`127.84 MiB` at `250k` concepts, `5.95 ms` mean step). Remaining perceptual gaps vs. Same-Budget Top-1 reflect compact pre-training scale (`29k` Flickr30k, `1.6k` ESC-50, `60k` SimpleWiki vs. 13M DataCompDR / 2M AudioSet / 160 GB text) rather than architecture.
 
@@ -130,5 +130,5 @@ LD_LIBRARY_PATH=$PWD/data/cache/mujoco/mujoco-3.17.0/lib \
 
 - [docs/ORIGIN_2016.md](docs/ORIGIN_2016.md) — Original January 2016 design notes.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Detailed technical architecture and early ADRs.
-- [docs/JOURNAL.md](docs/JOURNAL.md) — Lab notebook, ablations, decisions (`D-001`–`D-043`), and paper references (`R-001`–`R-089`).
-- [ROADMAP.md](ROADMAP.md) — Completed milestones (`M0`–`M54`) and planned next steps (`M55`–`M56`).
+- [docs/JOURNAL.md](docs/JOURNAL.md) — Lab notebook, ablations, decisions (`D-001`–`D-045`), and paper references (`R-001`–`R-093`).
+- [ROADMAP.md](ROADMAP.md) — Completed milestones (`M0`–`M55`) and planned next steps (`M56`–`M58`).

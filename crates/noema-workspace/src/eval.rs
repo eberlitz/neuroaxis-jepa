@@ -1696,6 +1696,17 @@ pub fn run_cognitive_eval(
         )
         .ok()
         .filter(|d| !d.is_empty());
+        let v3_path = ckpt_dir.join(format!("workspace_jepa_v3_{dim}d.bpk"));
+        let workspace_v3_model = if v3_path.is_file() {
+            crate::model::WorkspaceModel::new(
+                &crate::model::WorkspaceConfig::core_v3(dim),
+                &infer_device,
+            )
+            .load_checkpoint(&v3_path)
+            .ok()
+        } else {
+            None
+        };
         run_frontier_benchmarks(
             engine.memory(),
             grounding_model.as_ref(),
@@ -1703,6 +1714,8 @@ pub fn run_cognitive_eval(
             plausibility_model.as_ref(),
             declarative_idx.as_ref(),
             eval_word_lookup.as_ref(),
+            workspace_v3_model.as_ref(),
+            4,
             &cfg.benchmarks_dir,
             &infer_device,
             dim,

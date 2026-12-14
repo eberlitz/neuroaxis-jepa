@@ -1315,6 +1315,7 @@ mod tests {
             num_slots: 4,
             dim,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let model = WorkspaceModel::new(&cfg, &device);
         let mem = seed_english_lexicon(cfg.dim);

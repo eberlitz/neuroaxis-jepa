@@ -1025,6 +1025,7 @@ mod tests {
             num_slots: 8,
             dim,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let ws = WorkspaceModel::new(&ws_cfg, &dev);
         let engine = CognitiveEngine::new(ws, seed_english_lexicon(dim), ws_cfg, dev);

@@ -1465,6 +1465,7 @@ mod tests {
             num_slots: 4,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let model = WorkspaceModel::new(&config, &device);
         let mem = seed_english_lexicon(config.dim);
@@ -1752,6 +1753,7 @@ mod tests {
             num_slots: 4,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let model = WorkspaceModel::new(&config, &device);
         let mem = seed_english_lexicon(config.dim);

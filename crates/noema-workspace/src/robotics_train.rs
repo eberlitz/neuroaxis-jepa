@@ -51,6 +51,10 @@ pub struct RoboticsTrainConfig {
     pub batch_size: usize,
     pub min_core_anchor_cos: f32,
     pub seed: u64,
+    /// When `true`, trains/saves `CoreV3` (`workspace_jepa_v3_{dim}d.bpk`, `16` slots, `M55`).
+    pub core_v3: bool,
+    /// When `true`, keeps `TemporalVisionEncoder` & `TactileAdapter` frozen (zero encoder retraining).
+    pub jepa_only: bool,
 }
 
 impl Default for RoboticsTrainConfig {
@@ -63,6 +67,8 @@ impl Default for RoboticsTrainConfig {
             batch_size: 32,
             min_core_anchor_cos: 0.95,
             seed: 51,
+            core_v3: false,
+            jepa_only: false,
         }
     }
 }
@@ -852,10 +858,18 @@ pub fn train_robotics_world_model(
     temp_samples.truncate(6000);
 
     let mut temp_enc = TemporalVisionEncoder::new(dim, &train_dev);
+    if cfg.jepa_only {
+        let temp_ckpt = ckpt_dir.join(format!("temporal_vision_{dim}d.bpk"));
+        if temp_ckpt.is_file() {
+            if let Ok(loaded) = TemporalVisionEncoder::new(dim, &infer_dev).load_checkpoint(&temp_ckpt) {
+                temp_enc = loaded;
+            }
+        }
+    }
     let (eval_video_order_acc_before, eval_video_lang_cos_before) =
         eval_temporal_vision(&temp_enc, &eval_eps, dim, &infer_dev);
     let mut saved_temporal_vision = false;
-    if !temp_samples.is_empty() && cfg.temporal_epochs > 0 {
+    if !cfg.jepa_only && !temp_samples.is_empty() && cfg.temporal_epochs > 0 {
         let mut optim = AdamWConfig::new().with_weight_decay(1e-4).init();
         let bs = cfg.batch_size.clamp(4, 64).min(temp_samples.len());
         let mut step_seed = cfg.seed;
@@ -952,10 +966,20 @@ pub fn train_robotics_world_model(
     let tactile_train_samples = tac_train.len();
     let tac_base_cpu = base_projection_matrix(&ModalityId::tactile(), TACTILE_RAW_DIM, dim);
     let mut tac_adapter = ModalAdapterModule::new_zero_residual(TACTILE_RAW_DIM, dim, &train_dev);
+    if cfg.jepa_only {
+        let tac_ckpt = ckpt_dir.join(format!("tactile_adapter_{dim}d.bpk"));
+        if tac_ckpt.is_file() {
+            if let Ok(loaded) = ModalAdapterModule::new_zero_residual(TACTILE_RAW_DIM, dim, &infer_dev)
+                .load_checkpoint(&tac_ckpt)
+            {
+                tac_adapter = loaded;
+            }
+        }
+    }
     let (eval_tactile_lang_cos_before, tactile_eval_samples) =
         eval_tactile_adapter(&tac_adapter, &tac_base_cpu, &eval_eps, dim, &infer_dev);
     let mut saved_tactile_adapter = false;
-    if tactile_train_samples >= 4 && cfg.tactile_epochs > 0 {
+    if !cfg.jepa_only && tactile_train_samples >= 4 && cfg.tactile_epochs > 0 {
         let mut optim = AdamWConfig::new().with_weight_decay(1e-4).init();
         let b_t = Tensor::<2>::from_data(
             TensorData::new(tac_base_cpu.clone(), [TACTILE_RAW_DIM, dim]),
@@ -999,19 +1023,26 @@ pub fn train_robotics_world_model(
     // ------------------------------------------------------------------
     // Stage 3: Anchored Action-Conditioned WorkspaceModel Co-Training
     // ------------------------------------------------------------------
-    let ws_cfg = WorkspaceConfig {
-        num_slots: 8,
-        dim,
-        memory_decay: 0.05,
+    let ws_cfg = if cfg.core_v3 {
+        WorkspaceConfig::core_v3(dim)
+    } else {
+        WorkspaceConfig::compact(dim)
     };
-    let ws_ckpt = ckpt_dir.join(format!("workspace_jepa_{dim}d.bpk"));
+    let ckpt_stem = if cfg.core_v3 {
+        format!("workspace_jepa_v3_{dim}d")
+    } else {
+        format!("workspace_jepa_{dim}d")
+    };
+    let ws_ckpt = ckpt_dir.join(format!("{ckpt_stem}.bpk"));
     let backup_dir = ckpt_dir.join("backups");
-    let backup_path = backup_dir.join(format!("workspace_jepa_{dim}d.pre_m51.bpk"));
-    let mut ws_model = if backup_path.is_file() {
+    let backup_path = backup_dir.join(format!("{ckpt_stem}.pre_m51.bpk"));
+    let mut ws_model = if !cfg.core_v3 && backup_path.is_file() {
         WorkspaceModel::new(&ws_cfg, &train_dev).load_checkpoint(&backup_path)?
     } else if ws_ckpt.is_file() {
         let _ = fs::create_dir_all(&backup_dir);
-        let _ = fs::copy(&ws_ckpt, &backup_path);
+        if !backup_path.is_file() {
+            let _ = fs::copy(&ws_ckpt, &backup_path);
+        }
         WorkspaceModel::new(&ws_cfg, &train_dev).load_checkpoint(&ws_ckpt)?
     } else {
         WorkspaceModel::new(&ws_cfg, &train_dev)
@@ -1413,6 +1444,70 @@ pub fn train_robotics_world_model(
     })
 }
 
+/// Evaluates two [`WorkspaceModel`] checkpoints (`Core v2 Compact` vs `Core v3`) side-by-side
+/// on the exact same held-out disjoint robotics eval split (`dt1`, `dt1_best`, `dt2`, `dt4`, `quasimetric_acc`).
+#[allow(clippy::type_complexity)]
+pub fn evaluate_robotics_models_ab(
+    memory: &AssociativeMemory,
+    robotics_root: &Path,
+    ckpt_dir: &Path,
+    dim: usize,
+    v2_model: &WorkspaceModel,
+    v3_model: &WorkspaceModel,
+    device: &Device,
+) -> Result<(usize, (f32, f32, f32, f32, f32), (f32, f32, f32, f32, f32)), WorkspaceError> {
+    let infer_dev = device.clone().without_autodiff();
+    let eval_idx = RoboticsDatasetIndex::discover(robotics_root, RoboticsSplit::Eval)
+        .map_err(|e| WorkspaceError::Store(format!("failed discovering robotics eval split: {e}")))?;
+    if eval_idx.episodes.is_empty() {
+        return Err(WorkspaceError::InvalidConfig(format!(
+            "no held-out robotics eval episodes under '{}'",
+            robotics_root.display()
+        )));
+    }
+    let vis_path = ckpt_dir.join(format!("vision_encoder_{dim}d.bpk"));
+    let vis_enc = if vis_path.is_file() {
+        NeuralVisionEncoder::new(dim, &infer_dev)
+            .load_checkpoint(&vis_path)
+            .ok()
+    } else {
+        None
+    };
+    let ctx_path = ckpt_dir.join(format!("contextual_text_{dim}d.bpk"));
+    let ctx_text = if ctx_path.is_file() {
+        ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &infer_dev)
+            .load_checkpoint(&ctx_path)
+            .ok()
+    } else {
+        None
+    };
+    let gnd_path = ckpt_dir.join(format!("grounding_{dim}d.bpk"));
+    let grounding = if gnd_path.is_file() {
+        ConceptualGroundingModel::new(dim, &infer_dev)
+            .load_checkpoint(&gnd_path)
+            .ok()
+    } else {
+        None
+    };
+    let word_lookup = build_word_embedding_lookup(memory);
+    let (eval_eps, _) = encode_episodes(
+        &eval_idx,
+        memory,
+        vis_enc.as_ref(),
+        ctx_text.as_ref(),
+        grounding.as_ref(),
+        &word_lookup,
+        dim,
+        &infer_dev,
+    )?;
+
+    let v2_cfg = WorkspaceConfig::compact(dim);
+    let v3_cfg = WorkspaceConfig::core_v3(dim);
+    let v2_scores = eval_workspace_on_robotics(v2_model, &v2_cfg, &eval_eps, &infer_dev);
+    let v3_scores = eval_workspace_on_robotics(v3_model, &v3_cfg, &eval_eps, &infer_dev);
+    Ok((eval_eps.len(), v2_scores, v3_scores))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1463,6 +1558,7 @@ mod tests {
             batch_size: 8,
             min_core_anchor_cos: 0.95,
             seed: 51,
+            ..Default::default()
         };
         let rep = train_robotics_world_model(&mem, &robo_dir, &ckpt_dir, &cfg, &device)
             .expect("train_robotics succeeds");

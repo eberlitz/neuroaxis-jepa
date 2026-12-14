@@ -12,7 +12,8 @@ use burn::prelude::*;
 use burn::store::ModuleRecord;
 use burn::tensor::{Int, TensorData, activation};
 use noema_core::{
-    ACTION_COND_DIM, DT_COND_DIM, MAX_SENSORY_ENTITIES, NUM_FUTURE_BRANCHES, PROGRESS_DIM,
+    ACTION_COND_DIM, DT_COND_DIM, MAX_CORE_V3_ENTITIES, MAX_SENSORY_ENTITIES, NUM_FUTURE_BRANCHES,
+    PROGRESS_DIM,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -123,12 +124,28 @@ impl HostProgressHeadCache {
     }
 }
 
+/// Architectural capacity profile for [`WorkspaceModel`] (`M55`).
+///
+/// - `Compact`: `8` slots, `attn_dim = 128`, `4` heads (`4.7M` params @ `512d`, 100% compatible
+///   with existing Core v2 `workspace_jepa_512d.bpk` checkpoints and CPU/edge runs).
+/// - `CoreV3`: `16` slots, `attn_dim = 512`, `8` heads, `Prelude -> Shared Recurrent Core × T
+///   (with input re-injection) -> Coda` (`3` shared pre-norm Transformer blocks, `~14.45M` params
+///   @ `512d`, delivering `~40–56M`-equivalent test-time compute at `T = 4..6`, `R-089`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WorkspaceProfile {
+    #[default]
+    Compact,
+    CoreV3,
+}
+
 /// Configuration for the recurrent multi-slot Global Workspace.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceConfig {
     pub num_slots: usize,
     pub dim: usize,
     pub memory_decay: f32,
+    #[serde(default)]
+    pub profile: WorkspaceProfile,
 }
 
 impl Default for WorkspaceConfig {
@@ -137,7 +154,189 @@ impl Default for WorkspaceConfig {
             num_slots: 8,
             dim: 64,
             memory_decay: 0.05,
+            profile: WorkspaceProfile::Compact,
         }
+    }
+}
+
+impl WorkspaceConfig {
+    /// Standard Core v2 / Compact profile (`8` slots, `4.7M` @ `512d`).
+    pub fn compact(dim: usize) -> Self {
+        Self {
+            num_slots: 8,
+            dim,
+            memory_decay: 0.05,
+            profile: WorkspaceProfile::Compact,
+        }
+    }
+
+    /// Milestone 55 `JEPA-2 Core v3` recurrent-depth profile (`16` slots, `~14.45M` @ `512d`).
+    pub fn core_v3(dim: usize) -> Self {
+        Self {
+            num_slots: 16,
+            dim,
+            memory_decay: 0.05,
+            profile: WorkspaceProfile::CoreV3,
+        }
+    }
+}
+
+/// One pre-norm Multi-Head Self-Attention + GELU FFN Transformer block operating over the
+/// `K = 16` working-memory slots inside [`CoreV3RecurrentCore`] (`M55`, `R-089`).
+#[derive(Module, Debug)]
+pub struct RecurrentSlotBlock {
+    norm1: LayerNorm,
+    q_proj: Linear,
+    k_proj: Linear,
+    v_proj: Linear,
+    o_proj: Linear,
+    norm2: LayerNorm,
+    ffn_up: Linear,
+    ffn_down: Linear,
+    num_heads: usize,
+    dim: usize,
+}
+
+impl RecurrentSlotBlock {
+    pub fn new(dim: usize, num_heads: usize, device: &Device) -> Self {
+        let heads = num_heads.max(1);
+        let ffn_dim = (dim * 4).max(64);
+        Self {
+            norm1: LayerNormConfig::new(dim).init(device),
+            q_proj: LinearConfig::new(dim, dim).init(device),
+            k_proj: LinearConfig::new(dim, dim).init(device),
+            v_proj: LinearConfig::new(dim, dim).init(device),
+            o_proj: LinearConfig::new(dim, dim).init(device),
+            norm2: LayerNormConfig::new(dim).init(device),
+            ffn_up: LinearConfig::new(dim, ffn_dim).init(device),
+            ffn_down: LinearConfig::new(ffn_dim, dim).init(device),
+            num_heads: heads,
+            dim,
+        }
+    }
+
+    /// Runs one pre-norm slot self-attention + FFN residual step on `[B, K, D]`.
+    pub fn forward(&self, x: Tensor<3>) -> Tensor<3> {
+        let [b, k, d] = x.dims();
+        let h_cnt = self.num_heads.max(1).min(d);
+        let h_dim = (d / h_cnt).max(1);
+        let eff_d = h_cnt * h_dim;
+
+        let x_n1 = self.norm1.forward(x.clone().reshape([b * k, d]));
+        let q = self
+            .q_proj
+            .forward(x_n1.clone())
+            .slice([0..(b * k), 0..eff_d])
+            .reshape([b, k, h_cnt, h_dim])
+            .swap_dims(1, 2);
+        let k_t = self
+            .k_proj
+            .forward(x_n1.clone())
+            .slice([0..(b * k), 0..eff_d])
+            .reshape([b, k, h_cnt, h_dim])
+            .swap_dims(1, 2);
+        let v = self
+            .v_proj
+            .forward(x_n1)
+            .slice([0..(b * k), 0..eff_d])
+            .reshape([b, k, h_cnt, h_dim])
+            .swap_dims(1, 2);
+
+        let scores = q
+            .matmul(k_t.swap_dims(2, 3))
+            .div_scalar((h_dim as f32).sqrt());
+        let attn = activation::softmax(scores, 3);
+        let ctx = attn.matmul(v).swap_dims(1, 2).reshape([b * k, eff_d]);
+        let ctx_full = if eff_d == d {
+            ctx
+        } else {
+            let pad = Tensor::<2>::zeros([b * k, d - eff_d], &x.device());
+            Tensor::cat(vec![ctx, pad], 1)
+        };
+        let attn_out = self.o_proj.forward(ctx_full).reshape([b, k, d]);
+        let after_attn = x + attn_out.mul_scalar(0.15);
+
+        let x_n2 = self.norm2.forward(after_attn.clone().reshape([b * k, d]));
+        let ffn_h = activation::gelu(self.ffn_up.forward(x_n2));
+        let ffn_out = self.ffn_down.forward(ffn_h).reshape([b, k, d]);
+        after_attn + ffn_out.mul_scalar(0.15)
+    }
+}
+
+/// Shared recurrent-depth Transformer core (`Prelude -> Core × T (input re-injection) -> Coda`)
+/// modeled after Geiping et al. `Huginn` (`M55`, `R-089`).
+#[derive(Module, Debug)]
+pub struct CoreV3RecurrentCore {
+    inject_proj: Linear,
+    inject_norm: LayerNorm,
+    blocks: Vec<RecurrentSlotBlock>,
+    coda_norm: LayerNorm,
+    dim: usize,
+}
+
+impl CoreV3RecurrentCore {
+    pub fn new(dim: usize, num_heads: usize, num_blocks: usize, device: &Device) -> Self {
+        let mut blocks = Vec::with_capacity(num_blocks.max(1));
+        for _ in 0..num_blocks.max(1) {
+            blocks.push(RecurrentSlotBlock::new(dim, num_heads, device));
+        }
+        Self {
+            inject_proj: LinearConfig::new(dim * 2, dim).init(device),
+            inject_norm: LayerNormConfig::new(dim).init(device),
+            blocks,
+            coda_norm: LayerNormConfig::new(dim).init(device),
+            dim,
+        }
+    }
+
+    /// Executes one recurrent thinking iteration with identity-anchored `prelude_slots`
+    /// input re-injection (`R-089`), preserving slot diversity across deep thinking loops.
+    pub fn forward_one_step(&self, state: Tensor<3>, prelude_slots: &Tensor<3>) -> Tensor<3> {
+        let [b, k, d] = state.dims();
+        let cat = Tensor::cat(vec![state.clone(), prelude_slots.clone()], 2);
+        let inj = self
+            .inject_proj
+            .forward(cat.reshape([b * k, d * 2]))
+            .reshape([b, k, d]);
+        let mixed = state.mul_scalar(0.65)
+            + prelude_slots.clone().mul_scalar(0.35)
+            + inj.mul_scalar(0.15);
+        let mut h = self
+            .inject_norm
+            .forward(mixed.reshape([b * k, d]))
+            .reshape([b, k, d]);
+        for blk in &self.blocks {
+            h = blk.forward(h);
+        }
+        h
+    }
+
+    /// Applies smooth residual Coda normalization anchored around `prelude_slots`.
+    pub fn apply_coda_norm(&self, state: Tensor<3>, prelude_slots: &Tensor<3>) -> Tensor<3> {
+        let [b, k, d] = state.dims();
+        let refined = prelude_slots.clone() + (state - prelude_slots.clone()).mul_scalar(0.5);
+        self.coda_norm
+            .forward(refined.reshape([b * k, d]))
+            .reshape([b, k, d])
+    }
+
+    /// Runs `think_steps` (`T in 1..=12`) recurrent iterations with input re-injection and
+    /// optional truncated BPTT (`truncate_grad_last_k > 0` detaches earlier iterations).
+    pub fn forward_recurrent(
+        &self,
+        prelude_slots: Tensor<3>,
+        think_steps: usize,
+        truncate_grad_last_k: usize,
+    ) -> Tensor<3> {
+        let t_steps = think_steps.clamp(1, 12);
+        let mut h = prelude_slots.clone();
+        for step in 0..t_steps {
+            if truncate_grad_last_k > 0 && step + truncate_grad_last_k < t_steps {
+                h = h.detach();
+            }
+            h = self.forward_one_step(h, &prelude_slots);
+        }
+        self.apply_coda_norm(h, &prelude_slots)
     }
 }
 
@@ -188,6 +387,7 @@ pub struct WorkspaceModel {
     context_hidden: Linear,
     context_out: Linear,
     pub(crate) progress_head: Linear,
+    core_v3: Option<CoreV3RecurrentCore>,
     num_slots: usize,
     dim: usize,
     num_branches: usize,
@@ -196,23 +396,44 @@ pub struct WorkspaceModel {
     num_heads: usize,
     dt_dim: usize,
     progress_dim: usize,
+    max_entities: usize,
+    #[module(skip)]
+    profile: WorkspaceProfile,
 }
 
 impl WorkspaceModel {
-    /// Initializes a fresh Core v2 schema-locked workspace model on `device`.
+    /// Initializes a fresh workspace model on `device` (`Compact` Core v2 or `CoreV3` M55).
     pub fn new(config: &WorkspaceConfig, device: &Device) -> Self {
-        let num_slots = config.num_slots.max(1);
+        let is_v3 = config.profile == WorkspaceProfile::CoreV3;
+        let num_slots = if is_v3 {
+            config.num_slots.max(16)
+        } else {
+            config.num_slots.max(1)
+        };
+        let max_entities = if is_v3 {
+            MAX_CORE_V3_ENTITIES
+        } else {
+            MAX_SENSORY_ENTITIES.max(1)
+        };
         let in_dim = config.dim * 4;
         let num_branches = NUM_FUTURE_BRANCHES.max(1);
         let action_dim = ACTION_COND_DIM.max(1);
         let dt_dim = DT_COND_DIM.max(1);
         let progress_dim = PROGRESS_DIM.max(1);
-        let num_heads = 4usize;
-        let attn_dim = (((config.dim / 4).clamp(16, 128) / num_heads) * num_heads).max(num_heads);
+        let num_heads = if is_v3 { 8usize } else { 4usize };
+        let attn_dim = if is_v3 {
+            ((config.dim / num_heads).max(1)) * num_heads
+        } else {
+            (((config.dim / 4).clamp(16, 128) / num_heads) * num_heads).max(num_heads)
+        };
+        let core_v3 = if is_v3 {
+            Some(CoreV3RecurrentCore::new(config.dim, num_heads, 2, device))
+        } else {
+            None
+        };
         Self {
             slot_embed: EmbeddingConfig::new(num_slots, config.dim).init(device),
-            entity_pos_embed: EmbeddingConfig::new(MAX_SENSORY_ENTITIES.max(1), config.dim)
-                .init(device),
+            entity_pos_embed: EmbeddingConfig::new(max_entities, config.dim).init(device),
             cross_q: LinearConfig::new(config.dim, attn_dim).init(device),
             cross_k: LinearConfig::new(config.dim, attn_dim).init(device),
             cross_v: LinearConfig::new(config.dim, config.dim).init(device),
@@ -236,6 +457,7 @@ impl WorkspaceModel {
             context_hidden: LinearConfig::new(config.dim, config.dim).init(device),
             context_out: LinearConfig::new(config.dim, config.dim).init(device),
             progress_head: LinearConfig::new(config.dim, progress_dim).init(device),
+            core_v3,
             num_slots,
             dim: config.dim,
             num_branches,
@@ -244,7 +466,24 @@ impl WorkspaceModel {
             num_heads,
             dt_dim,
             progress_dim,
+            max_entities,
+            profile: config.profile,
         }
+    }
+
+    /// Total trainable parameter count across all active layers (`~4.7M` Compact, `~14.45M` CoreV3 @ `512d`).
+    pub fn param_count(&self) -> usize {
+        self.num_params()
+    }
+
+    /// Active architectural capacity profile (`Compact` vs `CoreV3`).
+    pub fn profile(&self) -> WorkspaceProfile {
+        self.profile
+    }
+
+    /// Maximum ordered entity tokens accepted per step (`8` Compact, `16` CoreV3).
+    pub fn max_entities(&self) -> usize {
+        self.max_entities
     }
 
     /// Embedding dimension per slot.
@@ -382,10 +621,8 @@ impl WorkspaceModel {
         self.predict_branches_from_dt_embed(slots, dt_embed)
     }
 
-    /// Advances a batch of Core v2 multi-slot Global Workspaces with ordered/role-tagged sensory
-    /// entities `[B, M <= MAX_SENSORY_ENTITIES, D]`, optional entity presence mask `[B, M]`,
-    /// associative memory hint `[B, D]`, optional `action_cond`, optional `dt_cond`, and optional
-    /// per-slot `keep_bias` modulation (`[B, K, 1]`).
+    /// Advances a batch of Global Workspaces with ordered/role-tagged sensory entities
+    /// `[B, M <= max_entities, D]`, running `think_steps = 1` (standard single-pass step).
     #[allow(clippy::too_many_arguments)]
     pub fn forward_step_batched_entities(
         &self,
@@ -397,9 +634,32 @@ impl WorkspaceModel {
         dt_cond: Option<Tensor<2>>,
         slot_keep_bias_delta: Option<Tensor<3>>,
     ) -> WorkspaceStepOutput {
+        self.forward_step_batched_entities_with_think_steps(
+            slots,
+            sensory_entities,
+            entity_mask,
+            memory,
+            action_cond,
+            dt_cond,
+            slot_keep_bias_delta,
+            1,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_prelude(
+        &self,
+        slots: Tensor<3>,
+        sensory_entities: Tensor<3>,
+        entity_mask: Option<Tensor<2>>,
+        memory: Tensor<2>,
+        action_cond: Option<Tensor<2>>,
+        slot_keep_bias_delta: Option<Tensor<3>>,
+    ) -> Tensor<3> {
         let [b, k, d] = slots.dims();
         let [_, m_raw, _] = sensory_entities.dims();
-        let m = m_raw.clamp(1, MAX_SENSORY_ENTITIES);
+        let m = m_raw.clamp(1, self.max_entities.max(1));
         let sensory_entities = if m_raw > m {
             sensory_entities.slice([0..b, 0..m, 0..d])
         } else {
@@ -524,13 +784,14 @@ impl WorkspaceModel {
             .swap_dims(1, 2)
             .reshape([b * k, self.attn_dim]);
         let s_delta = self.self_out.forward(s_ctx).reshape([b, k, d]);
-        let next_slots = self
-            .self_norm
+        self.self_norm
             .forward((post_gate_slots + s_delta.mul_scalar(0.35)).reshape([b * k, d]))
-            .reshape([b, k, d]);
+            .reshape([b, k, d])
+    }
 
+    fn run_coda(&self, next_slots: Tensor<3>, dt_embed: Option<Tensor<2>>) -> WorkspaceStepOutput {
+        let [b, k, d] = next_slots.dims();
         // Per-slot residual next-state predictor (`Slot-JEPA`).
-        let dt_embed = dt_cond.map(|dt| self.dt_proj.forward(dt));
         let slot_pred_in = match &dt_embed {
             Some(dt_e) => next_slots.clone() + dt_e.clone().unsqueeze_dim::<3>(1),
             None => next_slots.clone(),
@@ -572,6 +833,91 @@ impl WorkspaceModel {
             context_raw,
             progress_coords,
         }
+    }
+
+    /// Advances a batch of Global Workspaces with explicit `JEPA-2 Core v3` recurrent depth
+    /// `think_steps` (`T in 1..=12`, `R-089`) and optional truncated BPTT (`truncate_grad_last_k`).
+    /// On `Compact` (`core_v3 = None`), behaves identically to single-step Core v2.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_step_batched_entities_with_think_steps(
+        &self,
+        slots: Tensor<3>,
+        sensory_entities: Tensor<3>,
+        entity_mask: Option<Tensor<2>>,
+        memory: Tensor<2>,
+        action_cond: Option<Tensor<2>>,
+        dt_cond: Option<Tensor<2>>,
+        slot_keep_bias_delta: Option<Tensor<3>>,
+        think_steps: usize,
+        truncate_grad_last_k: usize,
+    ) -> WorkspaceStepOutput {
+        let prelude_slots = self.run_prelude(
+            slots,
+            sensory_entities,
+            entity_mask,
+            memory,
+            action_cond,
+            slot_keep_bias_delta,
+        );
+        let next_slots = match &self.core_v3 {
+            Some(core) => core.forward_recurrent(prelude_slots, think_steps, truncate_grad_last_k),
+            None => prelude_slots,
+        };
+        let dt_embed = dt_cond.map(|dt| self.dt_proj.forward(dt));
+        self.run_coda(next_slots, dt_embed)
+    }
+
+    /// Adaptive epistemic-dispersion-gated `Deliberative` step (`M55`, `R-089`): runs Prelude
+    /// once, then iterates `CoreV3RecurrentCore` from `1..=max_steps`, stopping early once
+    /// `step >= min_steps` and mean `epistemic_dispersion <= dispersion_threshold`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_step_adaptive_think(
+        &self,
+        slots: Tensor<3>,
+        sensory_entities: Tensor<3>,
+        entity_mask: Option<Tensor<2>>,
+        memory: Tensor<2>,
+        action_cond: Option<Tensor<2>>,
+        dt_cond: Option<Tensor<2>>,
+        slot_keep_bias_delta: Option<Tensor<3>>,
+        min_steps: usize,
+        max_steps: usize,
+        dispersion_threshold: f32,
+    ) -> (WorkspaceStepOutput, usize) {
+        let prelude_slots = self.run_prelude(
+            slots,
+            sensory_entities,
+            entity_mask,
+            memory,
+            action_cond,
+            slot_keep_bias_delta,
+        );
+        let dt_embed = dt_cond.map(|dt| self.dt_proj.forward(dt));
+        let Some(ref core) = self.core_v3 else {
+            return (self.run_coda(prelude_slots, dt_embed), 1);
+        };
+        let min_s = min_steps.clamp(1, 12);
+        let max_s = max_steps.clamp(min_s, 12);
+        let mut h = prelude_slots.clone();
+        let mut steps_used = 1usize;
+        for step in 1..=max_s {
+            h = core.forward_one_step(h, &prelude_slots);
+            steps_used = step;
+            if step >= min_s && step < max_s {
+                let normed = core.apply_coda_norm(h.clone(), &prelude_slots);
+                let (_, _, _, _, disp_t) =
+                    self.predict_branches_from_dt_embed(&normed, dt_embed.clone());
+                let mean_disp = disp_t
+                    .mean()
+                    .try_into_scalar::<f32>()
+                    .unwrap_or(dispersion_threshold + 1.0);
+                if mean_disp.is_finite() && mean_disp <= dispersion_threshold {
+                    return (self.run_coda(normed, dt_embed), steps_used);
+                }
+            }
+        }
+        let final_slots = core.apply_coda_norm(h, &prelude_slots);
+        (self.run_coda(final_slots, dt_embed), steps_used)
     }
 
     /// Advances a batch of multi-slot Global Workspaces by one epoch with optional action
@@ -777,6 +1123,34 @@ impl WorkspaceModel {
     }
 }
 
+/// Automatically loads `workspace_jepa_v3_{dim}d.bpk` (`CoreV3`) when `prefer_v3` is true and
+/// the checkpoint exists; otherwise falls back cleanly to `workspace_jepa_{dim}d.bpk` (`Compact`)
+/// or a fresh initialized model.
+pub fn load_workspace_auto(
+    ckpt_dir: &Path,
+    dim: usize,
+    prefer_v3: bool,
+    device: &Device,
+) -> (WorkspaceModel, WorkspaceConfig) {
+    if prefer_v3 {
+        let v3_path = ckpt_dir.join(format!("workspace_jepa_v3_{dim}d.bpk"));
+        if v3_path.is_file() {
+            let v3_cfg = WorkspaceConfig::core_v3(dim);
+            if let Ok(mdl) = WorkspaceModel::new(&v3_cfg, device).load_checkpoint(&v3_path) {
+                return (mdl, v3_cfg);
+            }
+        }
+    }
+    let v2_cfg = WorkspaceConfig::compact(dim);
+    let v2_path = ckpt_dir.join(format!("workspace_jepa_{dim}d.bpk"));
+    if v2_path.is_file() {
+        if let Ok(mdl) = WorkspaceModel::new(&v2_cfg, device).load_checkpoint(&v2_path) {
+            return (mdl, v2_cfg);
+        }
+    }
+    (WorkspaceModel::new(&v2_cfg, device), v2_cfg)
+}
+
 /// Trains the workspace JEPA predictor on sequences of conceptual latent vectors `[T, dim]`.
 ///
 /// Uses latent predictive loss (MSE between predicted $\hat{z}_{t+1}$ and observed $z_{t+1}$)
@@ -880,6 +1254,7 @@ mod tests {
             num_slots: 4,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let model = WorkspaceModel::new(&config, &device);
 
@@ -908,6 +1283,7 @@ mod tests {
             num_slots: 4,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let model = WorkspaceModel::new(&config, &device);
 
@@ -963,6 +1339,7 @@ mod tests {
             num_slots: 4,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let model = WorkspaceModel::new(&config, &device);
         let slots = Tensor::<3>::zeros([1, 4, 32], &device);
@@ -1024,6 +1401,7 @@ mod tests {
             num_slots: 8,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let model = WorkspaceModel::new(&config, &device);
         let slots = Tensor::<3>::zeros([1, 8, 32], &device);
@@ -1170,5 +1548,89 @@ mod tests {
             l2 > 1.0 && cos < 0.998 && fast_l2 > 0.4 && fast_cos < 0.995,
             "expected slot cross-attention to separate [cat,chased,bird] vs [bird,chased,cat]: l2={l2}, cos={cos}, fast_l2={fast_l2}, fast_cos={fast_cos}"
         );
+    }
+
+    #[test]
+    fn core_v3_param_budget_recurrent_depth_and_compact_checkpoint_compat() {
+        let device = Device::flex();
+
+        // 1. CoreV3 at 512d must fall cleanly inside the 12M..20M budget (~14.45M).
+        let v3_cfg_512 = WorkspaceConfig::core_v3(512);
+        let v3_512 = WorkspaceModel::new(&v3_cfg_512, &device);
+        let params_512 = v3_512.param_count();
+        assert!(
+            (12_000_000..=20_000_000).contains(&params_512),
+            "expected CoreV3 512d params in 12M..20M, got {params_512}"
+        );
+        assert_eq!(v3_512.num_slots(), 16);
+        assert_eq!(v3_512.max_entities(), 16);
+        assert_eq!(v3_512.profile(), WorkspaceProfile::CoreV3);
+
+        // 2. Verify legacy Core v2 checkpoint (`workspace_jepa_512d.bpk`) still loads into Compact!
+        let legacy_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/checkpoints/workspace_jepa_512d.bpk");
+        if legacy_path.is_file() {
+            let compact_cfg = WorkspaceConfig::compact(512);
+            let loaded = WorkspaceModel::new(&compact_cfg, &device)
+                .load_checkpoint(&legacy_path)
+                .expect("Compact profile must stay 100% compatible with legacy Core v2 .bpk");
+            assert_eq!(loaded.num_slots(), 8);
+            assert_eq!(loaded.profile(), WorkspaceProfile::Compact);
+        }
+
+        // 3. CoreV3 small-dim recurrent depth T=1..6 stability on [B=2, M=16, D=32] + adaptive think.
+        let v3_small_cfg = WorkspaceConfig::core_v3(32);
+        let v3_small = WorkspaceModel::new(&v3_small_cfg, &device);
+        let slots = Tensor::<3>::zeros([2, 16, 32], &device);
+        let mut ents_data = Vec::with_capacity(2 * 16 * 32);
+        for i in 0..32u64 {
+            ents_data.extend_from_slice(&deterministic_unit_vec(stable_hash(&i.to_le_bytes()), 32));
+        }
+        let ents = Tensor::<3>::from_data(TensorData::new(ents_data, [2, 16, 32]), &device);
+        let mem = Tensor::<2>::zeros([2, 32], &device);
+
+        for t in [1usize, 3, 6] {
+            let out = v3_small.forward_step_batched_entities_with_think_steps(
+                slots.clone(),
+                ents.clone(),
+                None,
+                mem.clone(),
+                None,
+                None,
+                None,
+                t,
+                2,
+            );
+            let vals = out
+                .next_slots
+                .into_data()
+                .try_to_vec::<f32>()
+                .expect("slot readback");
+            assert_eq!(vals.len(), 2 * 16 * 32);
+            assert!(
+                vals.iter().all(|v| v.is_finite() && v.abs() < 20.0),
+                "CoreV3 slots must remain finite & bounded at think_steps={t}"
+            );
+        }
+
+        let (adapt_out, steps_used) = v3_small.forward_step_adaptive_think(
+            slots,
+            ents,
+            None,
+            mem,
+            None,
+            None,
+            None,
+            1,
+            4,
+            0.0, // force max_steps=4
+        );
+        assert_eq!(steps_used, 4);
+        let pred = adapt_out
+            .pred_next
+            .into_data()
+            .try_to_vec::<f32>()
+            .expect("pred readback");
+        assert!(pred.iter().all(|v| v.is_finite()));
     }
 }

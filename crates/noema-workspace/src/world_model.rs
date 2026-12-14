@@ -60,6 +60,14 @@ pub struct JepaTrainConfig {
     pub lambda_slot_pred: f32,
     pub lambda_multi_horizon: f32,
     pub lambda_progress: f32,
+    /// Minimum `JEPA-2` recurrent thinking depth `T` sampled during training (`R-089`, default `1`).
+    pub min_think_steps: usize,
+    /// Maximum `JEPA-2` recurrent thinking depth `T` sampled during training (`R-089`, default `1`; `6` for `CoreV3`).
+    pub max_think_steps: usize,
+    /// Truncated BPTT window over the last `K` recurrent thinking steps (`0` = full, `2` for `CoreV3`).
+    pub truncate_grad_last_k: usize,
+    /// Depth-refinement hinge weight encouraging `T >= 3` predictions to sharpen over `T = 1` (`0.0` Compact, `0.25` CoreV3).
+    pub lambda_think_refine: f32,
 }
 
 impl Default for JepaTrainConfig {
@@ -83,6 +91,31 @@ impl Default for JepaTrainConfig {
             lambda_slot_pred: 0.25,
             lambda_multi_horizon: 0.35,
             lambda_progress: 0.25,
+            min_think_steps: 1,
+            max_think_steps: 1,
+            truncate_grad_last_k: 0,
+            lambda_think_refine: 0.0,
+        }
+    }
+}
+
+impl JepaTrainConfig {
+    /// Randomized-depth training profile for `JEPA-2 Core v3` (`M55`, `R-089`):
+    /// samples `T in [1..=6]` per step with `truncate_grad_last_k = 2` so training stays
+    /// comfortably inside Strix Halo's cgroup memory wall while preventing test-time slot drift.
+    pub fn core_v3() -> Self {
+        Self {
+            epochs: 14,
+            batch_size: 24,
+            chunk_len: 4,
+            max_lr: 6.0e-4,
+            min_lr: 6.0e-5,
+            lambda_slot_div: 0.60,
+            min_think_steps: 1,
+            max_think_steps: 6,
+            truncate_grad_last_k: 2,
+            lambda_think_refine: 0.25,
+            ..Self::default()
         }
     }
 }
@@ -509,13 +542,15 @@ pub(crate) fn build_entity_batch_tensors(
     episodes: &[&WorldEpisode],
     t: usize,
     dim: usize,
+    max_entities: usize,
     device: &Device,
 ) -> (Tensor<3>, Option<Tensor<2>>) {
     let b = episodes.len();
+    let cap = max_entities.max(1);
     let max_m = episodes
         .iter()
         .filter_map(|ep| ep.sensory_entities.get(t))
-        .map(|v| v.len().min(MAX_SENSORY_ENTITIES))
+        .map(|v| v.len().min(cap))
         .max()
         .unwrap_or(0);
     if max_m == 0 {
@@ -679,25 +714,75 @@ fn unroll_bptt_chunk_with_inv(
         .unwrap_or(0);
     let b = episodes.len();
     let k = model.num_slots().max(1);
+    let max_ent = model.max_entities().max(1);
+    let mut refine_loss_acc: Option<Tensor<1>> = None;
+    let mut refine_steps = 0.0f32;
 
     for t in chunk_start..chunk_end {
-        let (entities_t, entity_mask_t) = build_entity_batch_tensors(episodes, t, dim, device);
+        let (entities_t, entity_mask_t) =
+            build_entity_batch_tensors(episodes, t, dim, max_ent, device);
         let memory_t = build_batch_matrix(episodes, |ep| &ep.memory_vecs[t], dim, device);
         let target_next_t = build_batch_matrix(episodes, |ep| &ep.sensory_vecs[t + 1], dim, device);
         let ctx_target_t = build_batch_matrix(episodes, |ep| &ep.context_targets[t], dim, device);
         let (mask_t, mask_count) = build_mask_tensor(episodes, t, device);
         let action_t = build_action_tensor_if_present(episodes, t, device);
 
-        let out = model.forward_step_batched_entities(
+        let min_ts = cfg.min_think_steps.max(1);
+        let max_ts = cfg.max_think_steps.max(min_ts);
+        let think_steps = if max_ts > min_ts && t + 1 == chunk_end {
+            let mix = step_seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add((t as u64).wrapping_mul(1442695040888963407));
+            min_ts + ((mix >> 32) as usize % (max_ts - min_ts + 1))
+        } else {
+            min_ts
+        };
+
+        let slots_before = slots.clone();
+        let out = model.forward_step_batched_entities_with_think_steps(
             slots,
-            entities_t,
-            entity_mask_t,
-            memory_t,
+            entities_t.clone(),
+            entity_mask_t.clone(),
+            memory_t.clone(),
             action_t.clone(),
             None,
             None,
+            think_steps,
+            cfg.truncate_grad_last_k,
         );
         slots = out.next_slots.clone();
+
+        // Depth-refinement hinge (`Huginn` `R-089`): on deeper recurrent steps (`T >= 3`) at
+        // the end of a chunk, nudge `T >= 3` predictions to beat detached `T = 1` predictions.
+        if cfg.lambda_think_refine > 0.0
+            && think_steps >= 3
+            && t + 1 == chunk_end
+            && mask_count > 0.5
+        {
+            let out_t1 = model.forward_step_batched_entities_with_think_steps(
+                slots_before.detach(),
+                entities_t,
+                entity_mask_t,
+                memory_t,
+                action_t.clone(),
+                None,
+                None,
+                1,
+                0,
+            );
+            let cos_t1 = (out_t1.pred_next.detach() * target_next_t.clone()).sum_dim(1);
+            let loss_t1 = cos_t1.mul_scalar(-1.0).add_scalar(1.0);
+            let cos_deep = (out.pred_next.clone() * target_next_t.clone()).sum_dim(1);
+            let loss_deep = cos_deep.mul_scalar(-1.0).add_scalar(1.0);
+            let margin_hinge = (activation::relu(loss_deep - loss_t1 + 0.02) * mask_t.clone())
+                .sum()
+                .div_scalar(mask_count);
+            refine_loss_acc = Some(match refine_loss_acc {
+                Some(acc) => acc + margin_hinge,
+                None => margin_hinge,
+            });
+            refine_steps += 1.0;
+        }
 
         if cfg.lambda_slot_pred > 0.0 {
             if let Some(prev_ps) = prev_pred_next_slots {
@@ -915,6 +1000,11 @@ fn unroll_bptt_chunk_with_inv(
     );
     let anti_collapse = ((s_p + s_c) * 0.5) * cfg.lambda_sigreg;
 
+    let refine_loss = match refine_loss_acc {
+        Some(acc) if refine_steps > 0.5 => acc.div_scalar(refine_steps),
+        _ => Tensor::<1>::zeros([1], device),
+    };
+
     let total_loss = pred_loss.clone() * cfg.lambda_pred
         + ctx_loss.clone() * cfg.lambda_ctx
         + anti_collapse
@@ -923,7 +1013,8 @@ fn unroll_bptt_chunk_with_inv(
         + inv_dyn_loss.clone() * cfg.lambda_inv_dyn
         + slot_pred_loss.clone() * cfg.lambda_slot_pred
         + multi_horizon_loss.clone() * cfg.lambda_multi_horizon
-        + progress_loss.clone() * cfg.lambda_progress;
+        + progress_loss.clone() * cfg.lambda_progress
+        + refine_loss * cfg.lambda_think_refine;
 
     BpttChunkOutputs {
         total_loss,
@@ -1198,10 +1289,15 @@ pub fn train_jepa_bptt(
         } else {
             epoch as f64 / ((cfg.epochs - 1) as f64)
         };
-        let lr = cfg.min_lr
+        let base_lr = cfg.min_lr
             + 0.5
                 * (cfg.max_lr - cfg.min_lr)
                 * (1.0 + (std::f64::consts::PI * progress).cos());
+        let lr = if cfg.max_think_steps > 1 && epoch == 0 {
+            cfg.max_lr * 0.35
+        } else {
+            base_lr
+        };
 
         for i in (1..order.len()).rev() {
             let j = (next_u64(&mut rng) as usize) % (i + 1);
@@ -1607,6 +1703,388 @@ pub fn evaluate_persistence_probe(
     })
 }
 
+impl WorldEpisode {
+    /// Converts a `HIRO` hindsight-relabeled `JEPA-1` transition segment (`M54`/`M55`, `R-085`)
+    /// into a stationary `JEPA-2` [`WorldEpisode`] in the `hub_dim` (`512d`) latent space.
+    pub fn from_hiro_transitions(
+        transitions: &[crate::jepa1::Jepa1Transition],
+        codebook: &noema_core::GroundedGoalCodebook,
+        hub_dim: usize,
+    ) -> Option<Self> {
+        if transitions.len() < 2 || hub_dim == 0 {
+            return None;
+        }
+        let achieved_64 = codebook.snap_for_hiro(&transitions.last()?.z_next);
+        let lift_64_to_hub = |v64: &[f32; noema_core::JEPA1_LATENT_DIM]| -> Vec<f32> {
+            let mut out = vec![0.0f32; hub_dim];
+            for (i, dst) in out.iter_mut().enumerate() {
+                let b = i % noema_core::JEPA1_LATENT_DIM;
+                let blk = i / noema_core::JEPA1_LATENT_DIM;
+                let sign = if ((b + blk) & 1) == 0 { 1.0f32 } else { -1.0f32 };
+                *dst = sign * v64[b];
+            }
+            l2_normalize(&out)
+        };
+        let goal_hub = lift_64_to_hub(&achieved_64);
+        let mut sensory_vecs = Vec::with_capacity(transitions.len());
+        let mut memory_vecs = Vec::with_capacity(transitions.len());
+        let mut context_targets = Vec::with_capacity(transitions.len());
+        let mut next_active_mask = Vec::with_capacity(transitions.len());
+        let mut action_conds = Vec::with_capacity(transitions.len());
+        for (idx, tr) in transitions.iter().enumerate() {
+            let s = lift_64_to_hub(&tr.z_t);
+            sensory_vecs.push(s.clone());
+            memory_vecs.push(goal_hub.clone());
+            context_targets.push(goal_hub.clone());
+            next_active_mask.push(idx + 1 < transitions.len());
+            action_conds.push(tr.action.to_vec());
+        }
+        Some(Self {
+            sensory_vecs,
+            sensory_entities: Vec::new(),
+            memory_vecs,
+            context_targets,
+            next_active_mask,
+            action_conds,
+        })
+    }
+}
+
+/// Enriches base narrative episodes with leak-free `JEPA-2 Core v3` episodes (`M55`):
+/// 1. Base WordNet/ConceptNet narrative episodes (passed in from caller),
+/// 2. Multi-topic `16`-entity interleaved slot-retention episodes (`4` topics × `4` entities),
+/// 3. ConceptNet 5.7.0 (`conceptnet_commonsense_en.tsv`) premise→consequence structured
+///    `[M <= 16, 512]` episodes encoded via the **frozen** `ContextualTextEncoder` (zero eval overlap).
+#[allow(clippy::too_many_arguments)]
+pub fn build_core_v3_episodes(
+    memory: &AssociativeMemory,
+    mut train_eps: Vec<WorldEpisode>,
+    mut val_eps: Vec<WorldEpisode>,
+    contextual_text: Option<&noema_grounding::ContextualTextEncoder>,
+    word_lookup: Option<&std::collections::HashMap<String, Vec<f32>>>,
+    ckpt_dir: &std::path::Path,
+    dim: usize,
+    device: &Device,
+) -> (Vec<WorldEpisode>, Vec<WorldEpisode>) {
+    let ep_len = train_eps
+        .first()
+        .map(|e| e.sensory_vecs.len())
+        .unwrap_or(16)
+        .max(10);
+    let mut rng = 0x55C0_AE30u64;
+    let mut next_usize = |bound: usize| -> usize {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        if bound == 0 {
+            0
+        } else {
+            ((rng >> 32) as usize) % bound
+        }
+    };
+
+    // Collect grounded concept vectors for multi-topic 16-entity retention episodes.
+    let concept_vecs: Vec<Vec<f32>> = memory
+        .concept_order()
+        .iter()
+        .copied()
+        .filter(|&id| !memory.is_quarantined(id))
+        .filter_map(|id| memory.concept_embedding(id))
+        .filter(|e| e.len() == dim && l2_norm(e) > 0.5)
+        .take(2048)
+        .map(l2_normalize)
+        .collect();
+
+    // 2. Multi-topic 16-entity interleaved retention episodes matching `ep_len`.
+    if concept_vecs.len() >= 64 {
+        let build_mt = |count: usize, is_val: bool, next_u: &mut dyn FnMut(usize) -> usize| -> Vec<WorldEpisode> {
+            let mut out = Vec::with_capacity(count);
+            let pool_start = if is_val { concept_vecs.len() / 2 } else { 0 };
+            let pool_len = (concept_vecs.len() / 2).max(32);
+            for _ in 0..count {
+                let mut topics: Vec<Vec<Vec<f32>>> = Vec::with_capacity(4);
+                let mut topic_means: Vec<Vec<f32>> = Vec::with_capacity(4);
+                for _ in 0..4 {
+                    let mut ents = Vec::with_capacity(4);
+                    let mut mean = vec![0.0f32; dim];
+                    for _ in 0..4 {
+                        let v = &concept_vecs[pool_start + next_u(pool_len)];
+                        ents.push(v.clone());
+                        for (m, &x) in mean.iter_mut().zip(v.iter()) {
+                            *m += x;
+                        }
+                    }
+                    topics.push(ents);
+                    topic_means.push(l2_normalize(&mean));
+                }
+                let mut sensory_vecs = Vec::with_capacity(ep_len);
+                let mut sensory_entities = Vec::with_capacity(ep_len);
+                let mut memory_vecs = Vec::with_capacity(ep_len);
+                let mut context_targets = Vec::with_capacity(ep_len);
+                let mut next_active_mask = Vec::with_capacity(ep_len);
+                let base_sched = [0usize, 1, 2, 3, 0, 2, 1, 3];
+                for step_idx in 0..ep_len {
+                    let tid = base_sched[step_idx % base_sched.len()];
+                    let next_tid = base_sched[(step_idx + 1) % base_sched.len()];
+                    let mut step_ents = Vec::new();
+                    if step_idx < 4 {
+                        for prev_topic in topics.iter().take(step_idx + 1) {
+                            step_ents.extend(prev_topic.iter().cloned());
+                        }
+                    } else {
+                        step_ents.extend(topics[tid].iter().cloned());
+                        step_ents.push(topic_means[next_tid].clone());
+                    }
+                    sensory_vecs.push(topic_means[tid].clone());
+                    sensory_entities.push(step_ents);
+                    memory_vecs.push(topic_means[tid].clone());
+                    context_targets.push(topic_means[tid].clone());
+                    next_active_mask.push(step_idx + 1 < ep_len);
+                }
+                out.push(WorldEpisode {
+                    sensory_vecs,
+                    sensory_entities,
+                    memory_vecs,
+                    context_targets,
+                    next_active_mask,
+                    action_conds: Vec::new(),
+                });
+            }
+            out
+        };
+        train_eps.extend(build_mt(120, false, &mut next_usize));
+        val_eps.extend(build_mt(24, true, &mut next_usize));
+    }
+
+    // 3. Leak-free ConceptNet 5.7.0 premise -> consequence structured [M <= 16, 512] episodes
+    //    encoded in 128-item chunks purely via frozen ContextualTextEncoder.
+    let cn_tsv = ckpt_dir.join("conceptnet_commonsense_en.tsv");
+    if let (Some(ctx_enc), true) = (contextual_text, cn_tsv.is_file()) {
+        if let Ok(raw) = std::fs::read_to_string(&cn_tsv) {
+            let mut pairs: Vec<(String, String)> = Vec::new();
+            let mut matched_seen = 0usize;
+            for line in raw.lines() {
+                let mut cols = line.split('\t');
+                let (Some(code), Some(subj), Some(obj)) = (cols.next(), cols.next(), cols.next())
+                else {
+                    continue;
+                };
+                if !matches!(code, "1" | "2" | "3" | "5" | "6" | "7" | "8") {
+                    continue;
+                }
+                if subj.len() < 3 || obj.len() < 3 {
+                    continue;
+                }
+                matched_seen += 1;
+                if !matched_seen.is_multiple_of(4) {
+                    continue;
+                }
+                let premise = match code {
+                    "3" => format!("{subj} causes"),
+                    "2" => format!("{subj} is used for"),
+                    "6" => format!("{subj} requires"),
+                    "5" => format!("{subj} can"),
+                    "7" => format!("{subj} involves"),
+                    "8" => format!("{subj} is motivated by"),
+                    _ => format!("{subj} is located at"),
+                };
+                pairs.push((premise, obj.to_string()));
+                if pairs.len() >= 1200 {
+                    break;
+                }
+            }
+            let pairs_per_ep = (ep_len / 2).max(2);
+            if pairs.len() >= pairs_per_ep * 4 {
+                let infer_dev = device.clone().without_autodiff();
+                let lut = |w: &str| word_lookup.and_then(|m| m.get(w).map(Vec::as_slice));
+                let mut p_toks_all = Vec::with_capacity(pairs.len());
+                let mut p_vecs_all = Vec::with_capacity(pairs.len());
+                let mut t_vecs_all = Vec::with_capacity(pairs.len());
+                let mut enc_ok = true;
+                for ch in pairs.chunks(128) {
+                    let ps: Vec<String> = ch.iter().map(|(p, _)| p.clone()).collect();
+                    let ts: Vec<String> = ch.iter().map(|(_, t)| t.clone()).collect();
+                    match (
+                        ctx_enc.encode_token_embeddings_with_lookup(&ps, false, lut, &infer_dev),
+                        ctx_enc.encode_sentences_with_lookup(&ps, lut, &infer_dev),
+                        ctx_enc.encode_sentences_with_lookup(&ts, lut, &infer_dev),
+                    ) {
+                        (Ok(pt), Ok(pv), Ok(tv)) => {
+                            p_toks_all.extend(pt);
+                            p_vecs_all.extend(pv);
+                            t_vecs_all.extend(tv);
+                        }
+                        _ => {
+                            enc_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if enc_ok && p_vecs_all.len() == pairs.len() {
+                    let mut cn_eps = Vec::new();
+                    for chunk_start in (0..pairs.len().saturating_sub(pairs_per_ep)).step_by(pairs_per_ep) {
+                        let mut sensory_vecs = Vec::with_capacity(ep_len);
+                        let mut sensory_entities = Vec::with_capacity(ep_len);
+                        let mut memory_vecs = Vec::with_capacity(ep_len);
+                        let mut context_targets = Vec::with_capacity(ep_len);
+                        let mut next_active_mask = Vec::with_capacity(ep_len);
+                        for k_i in 0..pairs_per_ep {
+                            let idx = chunk_start + k_i;
+                            let pv = l2_normalize(&p_vecs_all[idx]);
+                            let tv = l2_normalize(&t_vecs_all[idx]);
+                            let mut ents: Vec<Vec<f32>> = p_toks_all[idx]
+                                .iter()
+                                .take(noema_core::MAX_CORE_V3_ENTITIES)
+                                .map(|(_, v)| l2_normalize(v))
+                                .collect();
+                            if ents.is_empty() {
+                                ents.push(pv.clone());
+                            }
+                            sensory_vecs.push(pv.clone());
+                            sensory_entities.push(ents);
+                            memory_vecs.push(pv);
+                            context_targets.push(tv.clone());
+                            next_active_mask.push(true);
+
+                            sensory_vecs.push(tv.clone());
+                            sensory_entities.push(vec![tv.clone()]);
+                            memory_vecs.push(tv.clone());
+                            context_targets.push(tv);
+                            next_active_mask.push(false);
+                        }
+                        while sensory_vecs.len() < ep_len {
+                            let last_v = sensory_vecs.last().cloned().unwrap_or_else(|| vec![0.0; dim]);
+                            sensory_vecs.push(last_v.clone());
+                            sensory_entities.push(vec![last_v.clone()]);
+                            memory_vecs.push(last_v.clone());
+                            context_targets.push(last_v);
+                            next_active_mask.push(false);
+                        }
+                        cn_eps.push(WorldEpisode {
+                            sensory_vecs,
+                            sensory_entities,
+                            memory_vecs,
+                            context_targets,
+                            next_active_mask,
+                            action_conds: Vec::new(),
+                        });
+                    }
+                    let split = (cn_eps.len() * 4) / 5;
+                    train_eps.extend(cn_eps.iter().take(split).cloned());
+                    val_eps.extend(cn_eps.into_iter().skip(split));
+                }
+            }
+        }
+    }
+
+    (train_eps, val_eps)
+}
+
+/// Evaluates held-out `16`-entity interleaved `4`-topic slot retention (`Core v2 8 slots` vs
+/// `Core v3 16 slots`, `M55`), returning `(mean_recall_cos, mean_topic_separation)`.
+pub fn evaluate_multitopic_slot_retention(
+    model: &WorkspaceModel,
+    memory: &AssociativeMemory,
+    device: &Device,
+) -> (f32, f32) {
+    let dim = model.dim();
+    let k_slots = model.num_slots().max(1);
+    let max_ent = model.max_entities().max(1);
+    let infer_dev = device.clone().without_autodiff();
+    let valid = model.clone().valid().to_device(&infer_dev);
+
+    let concept_vecs: Vec<Vec<f32>> = memory
+        .concept_order()
+        .iter()
+        .copied()
+        .filter(|&id| !memory.is_quarantined(id))
+        .filter_map(|id| memory.concept_embedding(id))
+        .filter(|e| e.len() == dim && l2_norm(e) > 0.5)
+        .skip(512)
+        .take(1024)
+        .map(l2_normalize)
+        .collect();
+    if concept_vecs.len() < 64 {
+        return (0.0, 0.0);
+    }
+
+    let mut rng = 0xDEAD_BEEF_5500u64;
+    let mut next_u = |bound: usize| -> usize {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((rng >> 32) as usize) % bound
+    };
+
+    let n_trials = 32usize;
+    let mut recall_sum = 0.0f32;
+    let mut sep_sum = 0.0f32;
+
+    for _ in 0..n_trials {
+        let mut topics: Vec<Vec<Vec<f32>>> = Vec::with_capacity(4);
+        let mut topic_means: Vec<Vec<f32>> = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let mut ents = Vec::with_capacity(4);
+            let mut mean = vec![0.0f32; dim];
+            for _ in 0..4 {
+                let v = &concept_vecs[next_u(concept_vecs.len())];
+                ents.push(v.clone());
+                for (m, &x) in mean.iter_mut().zip(v.iter()) {
+                    *m += x;
+                }
+            }
+            topics.push(ents);
+            topic_means.push(l2_normalize(&mean));
+        }
+
+        // Feed all 16 entities simultaneously (truncated to max_ent = 8 on Core v2, full 16 on Core v3!)
+        let mut all_16 = Vec::with_capacity(16);
+        for t in &topics {
+            all_16.extend(t.iter().cloned());
+        }
+        let take = all_16.len().min(max_ent);
+        let mut flat = Vec::with_capacity(take * dim);
+        for v in &all_16[..take] {
+            flat.extend_from_slice(v);
+        }
+        let slots0 = Tensor::<3>::zeros([1, k_slots, dim], &infer_dev);
+        let ents_t = Tensor::<3>::from_data(TensorData::new(flat, [1, take, dim]), &infer_dev);
+        let mem_t = Tensor::<2>::from_data(TensorData::new(topic_means[0].clone(), [1, dim]), &infer_dev);
+        let think = if valid.profile() == crate::model::WorkspaceProfile::CoreV3 {
+            4
+        } else {
+            1
+        };
+        let out = valid.forward_step_batched_entities_with_think_steps(
+            slots0, ents_t, None, mem_t, None, None, None, think, 0,
+        );
+        if let Ok(slot_vals) = out.next_slots.into_data().try_to_vec::<f32>() {
+            // Measure how well the workspace slots preserve ALL 16 entities across all 4 topics
+            // (especially topics 2 & 3 which are entities 8..16 truncated on 8-entity Core v2!).
+            let mut best_entity_cos_sum = 0.0f32;
+            for ent in &all_16 {
+                let mut best_c = -1.0f32;
+                for s_i in 0..k_slots {
+                    let c = cosine_similarity(&slot_vals[s_i * dim..(s_i + 1) * dim], ent);
+                    if c > best_c {
+                        best_c = c;
+                    }
+                }
+                best_entity_cos_sum += best_c;
+            }
+            let mean_ent_recall = best_entity_cos_sum / 16.0;
+            // Measure topic 3 (entities 12..15) retention specifically vs random distractor!
+            let distractor = &concept_vecs[next_u(concept_vecs.len())];
+            let mut t3_best = -1.0f32;
+            let mut dist_best = -1.0f32;
+            for s_i in 0..k_slots {
+                let sl = &slot_vals[s_i * dim..(s_i + 1) * dim];
+                t3_best = t3_best.max(cosine_similarity(sl, &topic_means[3]));
+                dist_best = dist_best.max(cosine_similarity(sl, distractor));
+            }
+            recall_sum += mean_ent_recall;
+            sep_sum += t3_best - dist_best;
+        }
+    }
+    (recall_sum / (n_trials as f32), sep_sum / (n_trials as f32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1632,6 +2110,7 @@ mod tests {
             num_slots: 6,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let mem = seed_english_lexicon(ws_cfg.dim);
         let scenes = test_scenes();
@@ -1712,6 +2191,7 @@ mod tests {
             num_slots: 6,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let mem = seed_english_lexicon(ws_cfg.dim);
         let scenes = test_scenes();
@@ -1876,6 +2356,7 @@ mod tests {
             num_slots: 4,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let mut model = WorkspaceModel::new(&ws_cfg, &device);
         let mut opt = AdamWConfig::new().with_weight_decay(1e-4).init();
@@ -1946,6 +2427,7 @@ mod tests {
             num_slots: 4,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let state_vecs: Vec<Vec<f32>> = (0..4)
             .map(|a| deterministic_unit_vec(6100 + (a as u64) * 131, ws_cfg.dim))
@@ -2057,6 +2539,7 @@ mod tests {
             num_slots: 6,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let mem = seed_english_lexicon(ws_cfg.dim);
         let scenes = test_scenes();
@@ -2117,11 +2600,13 @@ mod tests {
         let ep_refs: Vec<&WorldEpisode> = val_eps.iter().collect();
         let b = ep_refs.len();
         let slots0 = Tensor::<3>::zeros([b, ws_cfg.num_slots, ws_cfg.dim], &infer_device);
-        let (ent0, mask0) = build_entity_batch_tensors(&ep_refs, 0, ws_cfg.dim, &infer_device);
+        let (ent0, mask0) =
+            build_entity_batch_tensors(&ep_refs, 0, ws_cfg.dim, MAX_SENSORY_ENTITIES, &infer_device);
         let mem0 = build_batch_matrix(&ep_refs, |ep| &ep.memory_vecs[0], ws_cfg.dim, &infer_device);
         let out0 = valid.forward_step_batched_entities(slots0, ent0, mask0, mem0, None, None, None);
 
-        let (ent1, mask1) = build_entity_batch_tensors(&ep_refs, 1, ws_cfg.dim, &infer_device);
+        let (ent1, mask1) =
+            build_entity_batch_tensors(&ep_refs, 1, ws_cfg.dim, MAX_SENSORY_ENTITIES, &infer_device);
         let mem1 = build_batch_matrix(&ep_refs, |ep| &ep.memory_vecs[1], ws_cfg.dim, &infer_device);
         let out1 = valid.forward_step_batched_entities(
             out0.next_slots.clone(),

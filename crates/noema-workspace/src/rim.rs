@@ -1685,6 +1685,154 @@ pub fn train_rim_specialists(
     Ok((bank, reports))
 }
 
+/// Measured A/B row for open decision `D-003` (Dynamic RIM `_workspace_write` residual injection
+/// vs routing slot-bias only, `M55`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RimWriteAblationRow {
+    pub scale: f32,
+    pub pred_cos: f32,
+    pub mod_swap_delta: f32,
+    pub novel_surprise: f32,
+}
+
+/// Runs the controlled `D-003` ablation over `rim_write_residual_scale in [0.0, 0.15, 0.35]`
+/// pairing [`RimSpecialistBank`] with [`crate::model::WorkspaceModel`] across deterministic
+/// grounded concept transitions and counterfactual modality swaps.
+pub fn run_d003_rim_write_ablation(
+    model: &crate::model::WorkspaceModel,
+    rim_bank: &RimSpecialistBank,
+    memory: &AssociativeMemory,
+    device: &Device,
+) -> Vec<RimWriteAblationRow> {
+    let dim = model.dim();
+    let k_slots = model.num_slots().max(1);
+    let infer_dev = device.clone().without_autodiff();
+    let valid_model = model.clone().valid().to_device(&infer_dev);
+    let valid_rim = rim_bank.clone().valid().to_device(&infer_dev);
+    let gate_mat = Tensor::<2>::from_data(
+        TensorData::new(rim_slot_gate_matrix(k_slots), [RIM_GATE_DIM, k_slots]),
+        &infer_dev,
+    );
+
+    let vecs: Vec<Vec<f32>> = memory
+        .concept_order()
+        .iter()
+        .copied()
+        .filter(|&id| !memory.is_quarantined(id))
+        .filter_map(|id| memory.concept_embedding(id))
+        .filter(|e| e.len() == dim && noema_core::l2_norm(e) > 0.5)
+        .take(64)
+        .map(noema_core::l2_normalize)
+        .collect();
+    if vecs.len() < 16 {
+        return Vec::new();
+    }
+
+    let mut rows = Vec::new();
+    for &scale in &[0.0f32, 0.15f32, 0.35f32] {
+        let mut pred_cos_sum = 0.0f32;
+        let mut swap_delta_sum = 0.0f32;
+        let mut novel_surp_sum = 0.0f32;
+        let mut count = 0usize;
+
+        for idx in 0..16usize {
+            let s_vec = &vecs[idx];
+            let next_vec = &vecs[(idx + 1) % 16];
+            let novel_vec = &vecs[32 + (idx % 16)];
+            let s_t = Tensor::<2>::from_data(TensorData::new(s_vec.clone(), [1, dim]), &infer_dev);
+            let m_t = Tensor::<2>::from_data(TensorData::new(next_vec.clone(), [1, dim]), &infer_dev);
+            let c_t = s_t.clone();
+            let sp = [s_t.clone(), s_t.clone(), s_t.clone(), s_t.clone()];
+            let rim_st = Tensor::<2>::zeros([NUM_SPECIALISTS, dim], &infer_dev);
+            let cue_a = RimCueFeatures {
+                has_text: 1.0,
+                has_visual: 0.0,
+                is_multimodal: 0.0,
+                is_idle: 0.0,
+                unknown_ratio: 0.1,
+                surprise_norm: 0.3,
+                memory_activity: 0.6,
+                context_persistence: 0.5,
+            };
+            let cue_b = RimCueFeatures {
+                has_text: 0.0,
+                has_visual: 1.0,
+                ..cue_a
+            };
+
+            let (_, w_a, sw_a) = valid_rim.forward_step_single(
+                rim_st.clone(),
+                s_t.clone(),
+                m_t.clone(),
+                c_t.clone(),
+                &sp,
+                cue_a,
+            );
+            let (_, w_b, sw_b) = valid_rim.forward_step_single(
+                rim_st,
+                s_t.clone(),
+                m_t.clone(),
+                c_t,
+                &sp,
+                cue_b,
+            );
+            let eff_m_a = if scale > 1e-6 {
+                crate::model::l2_normalize_rows(m_t.clone() + w_a.mul_scalar(scale), dim)
+            } else {
+                m_t.clone()
+            };
+            let eff_m_b = if scale > 1e-6 {
+                crate::model::l2_normalize_rows(m_t + w_b.mul_scalar(scale), dim)
+            } else {
+                eff_m_a.clone()
+            };
+
+            let slots0 = Tensor::<2>::zeros([k_slots, dim], &infer_dev);
+            let ents_t = s_t.unsqueeze_dim::<3>(0);
+            let sb_a = Some(rim_routing_slot_bias_with_mat(&sw_a, &gate_mat, 1.0));
+            let sb_b = Some(rim_routing_slot_bias_with_mat(&sw_b, &gate_mat, 1.0));
+
+            let (_, pred_a, _, _) = valid_model.forward_step_single_entities(
+                slots0.clone(),
+                ents_t.clone(),
+                None,
+                eff_m_a,
+                None,
+                None,
+                sb_a,
+            );
+            let (_, pred_b, _, _) = valid_model.forward_step_single_entities(
+                slots0,
+                ents_t,
+                None,
+                eff_m_b,
+                None,
+                None,
+                sb_b,
+            );
+
+            if let (Ok(pa), Ok(pb)) = (
+                pred_a.into_data().try_to_vec::<f32>(),
+                pred_b.into_data().try_to_vec::<f32>(),
+            ) {
+                pred_cos_sum += noema_core::cosine_similarity(&pa, next_vec);
+                swap_delta_sum += 1.0 - noema_core::cosine_similarity(&pa, &pb);
+                novel_surp_sum += 1.0 - noema_core::cosine_similarity(&pa, novel_vec);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            rows.push(RimWriteAblationRow {
+                scale,
+                pred_cos: pred_cos_sum / (count as f32),
+                mod_swap_delta: swap_delta_sum / (count as f32),
+                novel_surprise: novel_surp_sum / (count as f32),
+            });
+        }
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

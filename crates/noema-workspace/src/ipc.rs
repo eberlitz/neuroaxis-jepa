@@ -1248,6 +1248,7 @@ mod tests {
             num_slots: 4,
             dim,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let model = WorkspaceModel::new(&cfg, &device);
         let mem = seed_english_lexicon(cfg.dim);
@@ -1328,6 +1329,7 @@ mod tests {
             num_slots: 4,
             dim: 32,
             memory_decay: 0.05,
+            ..Default::default()
         };
         let model2 = WorkspaceModel::new(&ws_cfg2, &device2);
         let engine2 = CognitiveEngine::new(model2, reloaded_mem, ws_cfg2, device2)

@@ -2619,6 +2619,7 @@ fn build_engine(
         num_slots: 8,
         dim,
         memory_decay: 0.05,
+        ..Default::default()
     };
     let ws_model = if dim == DEFAULT_CONCEPT_DIM {
         let p = data_root

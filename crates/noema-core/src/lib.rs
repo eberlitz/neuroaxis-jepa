@@ -34,8 +34,24 @@ pub const NUM_FUTURE_BRANCHES: usize = 4;
 pub const ACTION_COND_DIM: usize = 8;
 
 /// Maximum number of ordered/role-tagged sensory entities fed per epoch into `WorkspaceModel`'s
-/// slot cross-attention (`[B, M <= 8, D]`).
+/// slot cross-attention (`[B, M <= 8, D]` in `Compact` profile).
 pub const MAX_SENSORY_ENTITIES: usize = 8;
+
+/// Maximum number of ordered/role-tagged sensory entities fed per epoch into `JEPA-2 Core v3`
+/// (`[B, M <= 16, D]` in `CoreV3` profile, `M55`).
+pub const MAX_CORE_V3_ENTITIES: usize = 16;
+
+/// Dual execution mode controlling `JEPA-2` recurrent test-time thinking depth (`M55`, `R-089`).
+///
+/// - `EmbodiedRealtime`: low-latency `think_steps = 1` paired with `50–200 Hz` CPU `JEPA-1`.
+/// - `Deliberative`: epistemic-dispersion-gated `think_steps = 1..6` over `CoreV3`'s shared
+///   recurrent Transformer core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ExecutionMode {
+    #[default]
+    EmbodiedRealtime,
+    Deliberative,
+}
 
 /// Multi-scale horizon conditioning width accepted by `WorkspaceModel::dt_proj` (`HEPA`).
 pub const DT_COND_DIM: usize = 8;

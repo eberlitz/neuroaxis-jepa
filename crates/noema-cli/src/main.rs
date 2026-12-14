@@ -103,6 +103,7 @@ fn main() -> ExitCode {
         "affect-demo" => run_affect_demo(),
         "s1s2-demo" => run_s1s2_demo(),
         "jepa1-demo" => run_jepa1_demo(&args[2..]),
+        "core-v3-bench" => run_core_v3_bench(&args[2..]),
         "reason-demo" => run_reason_demo(),
         "belief-demo" => run_belief_demo(),
         "geometry-demo" => run_geometry_demo(),
@@ -151,7 +152,8 @@ fn print_usage() {
     println!("  noema doctor                                   Verify Strix Halo Vulkan GPU & autodiff");
     println!("  noema demo                                     Run the Milestone 0 64d cognitive demo");
     println!("  noema train-grounding [--epochs N] [--concepts M]  Download WordNet+CIFAR100 & train {DEFAULT_CONCEPT_DIM}d model");
-    println!("  noema train-jepa [--epochs N] [--concepts M]       Self-supervised SIGReg+BPTT JEPA world model");
+    println!("  noema train-jepa [--epochs N] [--concepts M] [--core-v3] Self-supervised SIGReg+BPTT JEPA world model (Compact or M55 CoreV3)");
+    println!("  noema core-v3-bench                            Run M55 honest A/B benchmark (Core v2 4.7M vs Core v3 14.5M, T=1..6, D-003)");
     println!("  noema train-rim [--epochs N] [--concepts M]        Train 4 competitive RIM specialists + zero-shot benchmark");
     println!("  noema rim-ablation [--concepts M]                  Run controlled RIM counterfactual swap & workspace_write=0 ablation");
     println!("  noema train-pt [--concepts M]                      Portuguese 2nd-language curriculum & bilingual frame learner");
@@ -575,6 +577,7 @@ fn run_grounded_demo(args: &[String]) -> Result<(), String> {
         num_slots: 8,
         dim: DEFAULT_CONCEPT_DIM,
         memory_decay: 0.05,
+        ..Default::default()
     };
     let ws_ckpt_path = data_root.join("checkpoints").join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM));
     let trained_ws = if ws_ckpt_path.is_file() {
@@ -962,6 +965,7 @@ fn run_bench_vram(args: &[String]) -> Result<(), String> {
         num_slots: 8,
         dim: DEFAULT_CONCEPT_DIM,
         memory_decay: 0.05,
+        ..Default::default()
     };
     let train_device = gpu_device.clone().autodiff();
     train_device.seed(42);
@@ -1740,12 +1744,19 @@ fn resolve_noun_id(mem: &noema_memory::AssociativeMemory, word: &str) -> Result<
 }
 
 fn run_train_jepa(args: &[String]) -> Result<(), String> {
-    let epochs = parse_usize_flag(args, "--epochs", 18)?;
+    let core_v3 = args.iter().any(|a| a == "--core-v3");
+    let default_epochs = if core_v3 { 14 } else { 18 };
+    let epochs = parse_usize_flag(args, "--epochs", default_epochs)?;
     let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
-    let grounding_ckpt = data_root.join("checkpoints").join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
-    let ws_ckpt_path = data_root.join("checkpoints").join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM));
+    let ckpt_dir = data_root.join("checkpoints");
+    let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let ws_ckpt_path = if core_v3 {
+        ckpt_dir.join(ckpt_name("workspace_jepa_v3", DEFAULT_CONCEPT_DIM))
+    } else {
+        ckpt_dir.join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM))
+    };
 
     if !grounding_ckpt.is_file() {
         return Err(format!(
@@ -1791,7 +1802,7 @@ fn run_train_jepa(args: &[String]) -> Result<(), String> {
         ("house", &["kitchen", "fridge"]),
     ];
 
-    let episode_len = 32usize;
+    let episode_len = if core_v3 { 24usize } else { 32usize };
     let train_narratives = build_narrative_episodes(
         &mem,
         &scenes,
@@ -1841,33 +1852,71 @@ fn run_train_jepa(args: &[String]) -> Result<(), String> {
         }
     }
 
+    let (train_episodes, val_episodes) = if core_v3 {
+        let ctx_path = ckpt_dir.join(ckpt_name("contextual_text", DEFAULT_CONCEPT_DIM));
+        let frozen_ctx = if ctx_path.is_file() {
+            ContextualTextEncoder::new(
+                &ContextualTextConfig::for_dim(DEFAULT_CONCEPT_DIM),
+                &infer_device,
+            )
+            .load_checkpoint(&ctx_path)
+            .ok()
+        } else {
+            None
+        };
+        let word_lookup = noema_workspace::build_word_embedding_lookup(&mem);
+        noema_workspace::build_core_v3_episodes(
+            &mem,
+            train_episodes,
+            val_episodes,
+            frozen_ctx.as_ref(),
+            Some(&word_lookup),
+            &ckpt_dir,
+            DEFAULT_CONCEPT_DIM,
+            &infer_device,
+        )
+    } else {
+        (train_episodes, val_episodes)
+    };
+
     println!(
-        "Constructed {} Train episodes ({} narrative + {} visual) and {} Held-Out Validation episodes ({} narrative + {} unseen CIFAR test).",
+        "Constructed {} Train episodes and {} Held-Out Validation episodes (profile={}).",
         train_episodes.len(),
-        train_narratives.len(),
-        train_visual.len(),
         val_episodes.len(),
-        val_narratives.len(),
-        val_visual.len()
+        if core_v3 { "CoreV3 (16 slots, T=1..6)" } else { "Compact (8 slots, T=1)" }
     );
 
-    let ws_cfg = WorkspaceConfig {
-        num_slots: 8,
-        dim: DEFAULT_CONCEPT_DIM,
-        memory_decay: 0.05,
+    let ws_cfg = if core_v3 {
+        WorkspaceConfig::core_v3(DEFAULT_CONCEPT_DIM)
+    } else {
+        WorkspaceConfig::compact(DEFAULT_CONCEPT_DIM)
     };
-    let train_cfg = JepaTrainConfig {
-        epochs,
-        batch_size: 16,
-        chunk_len: 8,
-        max_lr: 4.0e-3,
-        min_lr: 4.0e-4,
-        ..JepaTrainConfig::default()
+    let train_cfg = if core_v3 {
+        JepaTrainConfig {
+            epochs,
+            ..JepaTrainConfig::core_v3()
+        }
+    } else {
+        JepaTrainConfig {
+            epochs,
+            batch_size: 16,
+            chunk_len: 8,
+            max_lr: 4.0e-3,
+            min_lr: 4.0e-4,
+            ..JepaTrainConfig::default()
+        }
     };
 
     let train_device = gpu_device.clone().autodiff();
     train_device.seed(42);
     let raw_ws = WorkspaceModel::new(&ws_cfg, &train_device);
+    println!(
+        "Initialized WorkspaceModel: profile={:?} | slots={} | max_entities={} | params={}",
+        raw_ws.profile(),
+        raw_ws.num_slots(),
+        raw_ws.max_entities(),
+        raw_ws.param_count()
+    );
 
     let (init_vp, init_vc, init_diag) =
         evaluate_world_model(&raw_ws, &ws_cfg, &val_episodes, &train_cfg, &gpu_device)
@@ -2376,6 +2425,7 @@ fn run_rim_ablation(args: &[String]) -> Result<(), String> {
         num_slots: 8,
         dim: DEFAULT_CONCEPT_DIM,
         memory_decay: 0.05,
+        ..Default::default()
     };
     let ws_model = WorkspaceModel::new(&ws_cfg, &infer_device)
         .load_checkpoint(&ws_ckpt)
@@ -2909,6 +2959,7 @@ fn run_train_pt(args: &[String]) -> Result<(), String> {
         num_slots: 8,
         dim: DEFAULT_CONCEPT_DIM,
         memory_decay: 0.05,
+        ..Default::default()
     };
     let ws_model = if ws_ckpt.is_file() {
         WorkspaceModel::new(&ws_cfg, &infer_device)
@@ -3216,6 +3267,7 @@ fn load_engine_for_session(
         num_slots: 8,
         dim,
         memory_decay: 0.05,
+        ..Default::default()
     };
     let ws_model = if dim == DEFAULT_CONCEPT_DIM {
         let p = data_root.join("checkpoints").join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM));
@@ -3336,6 +3388,7 @@ fn run_neurogenesis_demo() -> Result<(), String> {
         num_slots: 8,
         dim: DEFAULT_CONCEPT_DIM,
         memory_decay: 0.05,
+        ..Default::default()
     };
     let ws_model = {
         let p = ckpt_dir.join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM));
@@ -3546,6 +3599,7 @@ fn run_plasticity_demo() -> Result<(), String> {
         num_slots: 8,
         dim: DEFAULT_CONCEPT_DIM,
         memory_decay: 0.05,
+        ..Default::default()
     };
     let ws_model = if ckpt_dir.join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM)).is_file() {
         WorkspaceModel::new(&ws_cfg, &infer_device)
@@ -3828,6 +3882,7 @@ fn build_grounded_default_engine(
         num_slots: 8,
         dim: DEFAULT_CONCEPT_DIM,
         memory_decay: 0.05,
+        ..Default::default()
     };
     let ws_model = if ckpt_dir.join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM)).is_file() {
         WorkspaceModel::new(&ws_cfg, &infer_device)
@@ -5055,6 +5110,7 @@ fn run_speech_demo(args: &[String]) -> Result<(), String> {
         num_slots: 8,
         dim,
         memory_decay: 0.05,
+        ..Default::default()
     };
     let ws_p = ckpt_dir.join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM));
     let ws_model = if ws_p.is_file() {
@@ -5394,6 +5450,7 @@ fn load_pretrained_discourse_engine(
         num_slots: 8,
         dim,
         memory_decay: 0.05,
+        ..Default::default()
     };
     let ws_p = ckpt_dir.join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM));
     let ws_model = if ws_p.is_file() {
@@ -5671,6 +5728,7 @@ fn build_embodied_engine(
         num_slots: 8,
         dim,
         memory_decay: 0.05,
+        ..Default::default()
     };
     let ws_p = ckpt_dir.join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM));
     let ws_model = if ws_p.is_file() {
@@ -13660,6 +13718,7 @@ fn run_text3p_demo() -> Result<(), String> {
         num_slots: 8,
         dim,
         memory_decay: 0.05,
+        ..Default::default()
     };
     let ws = WorkspaceModel::new(&ws_cfg, &device);
     let mut engine = CognitiveEngine::new(ws, mem, ws_cfg.clone(), device.clone())
@@ -14189,6 +14248,7 @@ fn run_grammar_sleep_demo() -> Result<(), String> {
         num_slots: 8,
         dim,
         memory_decay: 0.05,
+        ..Default::default()
     };
     let ws = WorkspaceModel::new(&ws_cfg, &device);
     let mut engine = CognitiveEngine::new(ws, seed_english_lexicon(dim), ws_cfg, device);
@@ -14261,6 +14321,7 @@ fn run_autonomy_demo() -> Result<(), String> {
         num_slots: 8,
         dim,
         memory_decay: 0.05,
+        ..Default::default()
     };
     let ws = WorkspaceModel::new(&ws_cfg, &device);
     let mut engine = CognitiveEngine::new(ws, mem, ws_cfg, device.clone());
@@ -14710,6 +14771,7 @@ fn run_voice_demo() -> Result<(), String> {
         num_slots: 8,
         dim,
         memory_decay: 0.05,
+        ..Default::default()
     };
     let ws = WorkspaceModel::new(&ws_cfg, &dev);
     let engine = CognitiveEngine::new(ws, seed_english_lexicon(dim), ws_cfg, dev);
@@ -15794,9 +15856,20 @@ fn run_train_robotics(args: &[String]) -> Result<(), String> {
                     data_root = PathBuf::from(v);
                 }
             }
+            "--core-v3" => {
+                cfg.core_v3 = true;
+            }
+            "--jepa-only" => {
+                cfg.jepa_only = true;
+                cfg.temporal_epochs = 0;
+                cfg.tactile_epochs = 0;
+            }
             other => return Err(format!("unknown option for train-robotics: '{other}'")),
         }
         i += 1;
+    }
+    if cfg.jepa_only {
+        cfg.jepa_epochs = cfg.jepa_epochs.max(8);
     }
 
     let (device, adapter_desc) = init_strix_halo_gpu()?;
@@ -16376,5 +16449,217 @@ fn run_jepa1_demo(_args: &[String]) -> Result<(), String> {
     }
 
     println!("\nMilestone 54 JEPA-1 Nervous System demo PASSED all 5 acts!");
+    Ok(())
+}
+
+fn run_core_v3_bench(_args: &[String]) -> Result<(), String> {
+    use noema_workspace::{
+        WorkspaceProfile, build_word_embedding_lookup, evaluate_mcq_deliberation_depth_ablation,
+        evaluate_multitopic_slot_retention, evaluate_robotics_models_ab, run_d003_rim_write_ablation,
+    };
+
+    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let infer_dev = device.clone().without_autodiff();
+    let dim = DEFAULT_CONCEPT_DIM;
+    let data_root = default_data_root();
+    let ckpt_dir = data_root.join("checkpoints");
+    let session_dir = data_root.join("sessions").join("live");
+    let robotics_root = data_root.join("cache").join("robotics");
+    let bench_dir = data_root.join("cache").join("benchmarks");
+
+    let v2_path = ckpt_dir.join(ckpt_name("workspace_jepa", dim));
+    let v3_path = ckpt_dir.join(ckpt_name("workspace_jepa_v3", dim));
+    if !v2_path.is_file() || !v3_path.is_file() {
+        return Err(format!(
+            "missing checkpoints: v2='{}' (exists={}), v3='{}' (exists={})",
+            v2_path.display(),
+            v2_path.is_file(),
+            v3_path.display(),
+            v3_path.is_file()
+        ));
+    }
+
+    let memory = if let Some((mem, _)) = load_live_session(&session_dir)
+        .map_err(|e| format!("failed loading live session: {e}"))?
+    {
+        mem
+    } else {
+        seed_english_lexicon(dim)
+    };
+
+    println!("=== Milestone 55: Honest A/B Benchmark (Core v2 Compact vs JEPA-2 Core v3) ===");
+    let vram_before_mib = read_sysfs_gib("/sys/class/drm/card1/device/mem_info_vram_used")
+        .map(|g| g * 1024.0)
+        .unwrap_or(0.0);
+    let v2_model = WorkspaceModel::new(&WorkspaceConfig::compact(dim), &infer_dev)
+        .load_checkpoint(&v2_path)
+        .map_err(|e| format!("failed loading Core v2: {e}"))?;
+    let vram_after_v2_mib = read_sysfs_gib("/sys/class/drm/card1/device/mem_info_vram_used")
+        .map(|g| g * 1024.0)
+        .unwrap_or(0.0);
+    let v3_model = WorkspaceModel::new(&WorkspaceConfig::core_v3(dim), &infer_dev)
+        .load_checkpoint(&v3_path)
+        .map_err(|e| format!("failed loading Core v3: {e}"))?;
+    let vram_after_v3_mib = read_sysfs_gib("/sys/class/drm/card1/device/mem_info_vram_used")
+        .map(|g| g * 1024.0)
+        .unwrap_or(0.0);
+    let extra_vram_mib = (vram_after_v3_mib - vram_after_v2_mib).max(0.0);
+    let weight_mib_v2 = (v2_model.param_count() as f64 * 4.0) / (1024.0 * 1024.0);
+    let weight_mib_v3 = (v3_model.param_count() as f64 * 4.0) / (1024.0 * 1024.0);
+
+    println!(
+        "\n[1] Model Scale & VRAM:\n  Core v2 (Compact): params={} ({:.2} MiB weights) | slots={} | max_ent={}\n  Core v3 (Recurrent): params={} ({:.2} MiB weights) | slots={} | max_ent={}\n  VRAM delta (v2->v3): +{:.2} MiB (before={:.1}, after_v2={:.1}, after_v3={:.1}, gate <= 250 MiB)",
+        v2_model.param_count(),
+        weight_mib_v2,
+        v2_model.num_slots(),
+        v2_model.max_entities(),
+        v3_model.param_count(),
+        weight_mib_v3,
+        v3_model.num_slots(),
+        v3_model.max_entities(),
+        extra_vram_mib,
+        vram_before_mib,
+        vram_after_v2_mib,
+        vram_after_v3_mib
+    );
+
+    // [2] Multi-topic 16-entity slot retention A/B
+    let (v2_rec, v2_sep) = evaluate_multitopic_slot_retention(&v2_model, &memory, &infer_dev);
+    let (v3_rec, v3_sep) = evaluate_multitopic_slot_retention(&v3_model, &memory, &infer_dev);
+    println!(
+        "\n[2] 16-Entity Interleaved Multi-Topic Slot Retention (32 held-out trials):\n  Core v2 (8 slots / 8 ent cap): recall_cos={:.4} | topic3_sep={:+.4}\n  Core v3 (16 slots / 16 ent):   recall_cos={:.4} ({:+.4}) | topic3_sep={:+.4} ({:+.4})",
+        v2_rec,
+        v2_sep,
+        v3_rec,
+        v3_rec - v2_rec,
+        v3_sep,
+        v3_sep - v2_sep
+    );
+
+    // [3] M51 Held-Out Disjoint Robotics Multi-Step & Quasimetric A/B
+    if robotics_root.is_dir() {
+        match evaluate_robotics_models_ab(
+            &memory,
+            &robotics_root,
+            &ckpt_dir,
+            dim,
+            &v2_model,
+            &v3_model,
+            &infer_dev,
+        ) {
+            Ok((n_eps, (v2_d1, v2_d1b, v2_d2, v2_d4, v2_qm), (v3_d1, v3_d1b, v3_d2, v3_d4, v3_qm))) => {
+                println!(
+                    "\n[3] Held-Out Robotics Multi-Step & Quasimetric ({n_eps} disjoint eval eps):\n  Core v2: dt1={:.4} (best={:.4}) | dt2={:.4} | dt4={:.4} | qm_acc={:.1}%\n  Core v3: dt1={:.4} (best={:.4}) | dt2={:.4} | dt4={:.4} | qm_acc={:.1}%",
+                    v2_d1, v2_d1b, v2_d2, v2_d4, v2_qm * 100.0,
+                    v3_d1, v3_d1b, v3_d2, v3_d4, v3_qm * 100.0
+                );
+            }
+            Err(e) => println!("\n[3] Robotics eval skipped: {e}"),
+        }
+    }
+
+    // [4] Suite J Deliberation Depth Ablation (T=1 vs T=4 vs T=6)
+    let ctx_path = ckpt_dir.join(ckpt_name("contextual_text", dim));
+    let ctx_meta_path = ckpt_dir.join(format!("contextual_text_{dim}d.meta.json"));
+    if ctx_path.is_file() && bench_dir.is_dir() {
+        if let Ok(ctx_enc) = ContextualTextEncoder::new(
+            &ContextualTextConfig::for_dim(dim),
+            &infer_dev,
+        )
+        .load_checkpoint(&ctx_path)
+        {
+            let meta = fs::read_to_string(&ctx_meta_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<noema_grounding::ContextualTextMeta>(&s).ok())
+                .unwrap_or_default();
+            let ctx_pair = (ctx_enc, meta);
+            let wl = build_word_embedding_lookup(&memory);
+            let ab = evaluate_mcq_deliberation_depth_ablation(
+                &bench_dir,
+                Some(&ctx_pair),
+                Some(&wl),
+                &v3_model,
+                &infer_dev,
+                dim,
+                200,
+            );
+            println!(
+                "\n[4] Suite J Deliberation Depth Ablation (n={}, Core v3 pure JEPA-2 scoring):\n  All items:       T=1 {:.2}% -> T=4 {:.2}% -> T=6 {:.2}%\n  High-dispersion (n={}): T=1 {:.2}% -> T=4 {:.2}% -> T=6 {:.2}%\n  Mean slot-norm drift (T=1 -> T=6): {:.4}",
+                ab.items_evaluated,
+                ab.pure_jepa2_t1 * 100.0,
+                ab.pure_jepa2_t4 * 100.0,
+                ab.pure_jepa2_t6 * 100.0,
+                ab.high_disp_count,
+                ab.high_disp_t1 * 100.0,
+                ab.high_disp_t4 * 100.0,
+                ab.high_disp_t6 * 100.0,
+                ab.mean_slot_drift_t1_t6
+            );
+        }
+    }
+
+    // [5] D-003 Dynamic RIM _workspace_write Ablation
+    let rim_path = ckpt_dir.join(ckpt_name("rim_specialists", dim));
+    let rim_bank = if rim_path.is_file() {
+        RimSpecialistBank::new(&RimConfig::for_dim(dim), &infer_dev)
+            .load_checkpoint(&rim_path)
+            .unwrap_or_else(|_| RimSpecialistBank::new(&RimConfig::for_dim(dim), &infer_dev))
+    } else {
+        RimSpecialistBank::new(&RimConfig::for_dim(dim), &infer_dev)
+    };
+    let d003_rows = run_d003_rim_write_ablation(&v3_model, &rim_bank, &memory, &infer_dev);
+    println!("\n[5] D-003 Dynamic RIM `_workspace_write` Residual Ablation (Core v3):");
+    for row in &d003_rows {
+        println!(
+            "  scale={:.2} | pred_cos={:.4} | mod_swap_delta={:.4} | novel_surprise={:.4}",
+            row.scale, row.pred_cos, row.mod_swap_delta, row.novel_surprise
+        );
+    }
+
+    // [6] Dual Execution Mode Latency (EmbodiedRealtime T=1 vs Deliberative T=4 & T=6)
+    let slots_v3 = Tensor::<3>::zeros([1, v3_model.num_slots(), dim], &infer_dev);
+    let ents_v3 = Tensor::<3>::ones([1, 8, dim], &infer_dev).div_scalar((dim as f32).sqrt());
+    let mem_v3 = Tensor::<2>::ones([1, dim], &infer_dev).div_scalar((dim as f32).sqrt());
+    // Warmup
+    let _ = v3_model.forward_step_batched_entities_with_think_steps(
+        slots_v3.clone(),
+        ents_v3.clone(),
+        None,
+        mem_v3.clone(),
+        None,
+        None,
+        None,
+        1,
+        0,
+    );
+    let bench_mode = |t_steps: usize| -> f64 {
+        let t0 = Instant::now();
+        for _ in 0..20 {
+            let out = v3_model.forward_step_batched_entities_with_think_steps(
+                slots_v3.clone(),
+                ents_v3.clone(),
+                None,
+                mem_v3.clone(),
+                None,
+                None,
+                None,
+                t_steps,
+                0,
+            );
+            let _ = out.epistemic_dispersion.try_into_scalar::<f32>();
+        }
+        (t0.elapsed().as_secs_f64() * 1000.0) / 20.0
+    };
+    let ms_t1 = bench_mode(1);
+    let ms_t4 = bench_mode(4);
+    let ms_t6 = bench_mode(6);
+    println!(
+        "\n[6] Dual Execution Mode Step Latency (B=1 GPU Vulkan, Core v3 {:?}):\n  EmbodiedRealtime (T=1): {:.3} ms/step\n  Deliberative     (T=4): {:.3} ms/step\n  Deliberative     (T=6): {:.3} ms/step",
+        WorkspaceProfile::CoreV3,
+        ms_t1,
+        ms_t4,
+        ms_t6
+    );
     Ok(())
 }

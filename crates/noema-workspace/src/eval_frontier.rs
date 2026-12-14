@@ -12,10 +12,11 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use burn::prelude::Device;
+use burn::prelude::{Device, Module, Tensor};
+use burn::tensor::TensorData;
 use noema_core::{
-    ConceptId, LanguageTag, SemanticRelationKind, cosine_similarity, l2_normalize,
-    singularize_en_lemma,
+    ConceptId, LanguageTag, NUM_FUTURE_BRANCHES, SemanticRelationKind, cosine_similarity,
+    l2_normalize, singularize_en_lemma,
 };
 use noema_grounding::{
     ConceptualGroundingModel, ContextualTextEncoder, ContextualTextMeta, PlausibilityScorer,
@@ -25,6 +26,7 @@ use noema_memory::{AssociativeMemory, is_non_inducible_function_word};
 use serde::{Deserialize, Serialize};
 
 use crate::declarative_index::DeclarativeMemoryIndex;
+use crate::model::{WorkspaceModel, WorkspaceProfile};
 
 /// Per-benchmark multiple-choice accuracy stats (`PIQA`, `CommonsenseQA`, `WinoGrande`, `ARC`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +40,22 @@ pub struct McqBenchStats {
     pub used_grounding_projector: bool,
     #[serde(default)]
     pub used_plausibility_head: bool,
+    #[serde(default)]
+    pub used_jepa2_deliberation: bool,
+}
+
+/// Honest A/B deliberation-depth ablation stats for `JEPA-2 Core v3` (`M55`, `R-089`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeliberationDepthAblation {
+    pub items_evaluated: usize,
+    pub pure_jepa2_t1: f32,
+    pub pure_jepa2_t4: f32,
+    pub pure_jepa2_t6: f32,
+    pub high_disp_count: usize,
+    pub high_disp_t1: f32,
+    pub high_disp_t4: f32,
+    pub high_disp_t6: f32,
+    pub mean_slot_drift_t1_t6: f32,
 }
 
 /// Per-track breakdown for `LongMemEval` (`single-session-user`, `knowledge-update`, etc.).
@@ -96,6 +114,8 @@ pub fn run_frontier_benchmarks(
     plausibility: Option<&PlausibilityScorer>,
     declarative_index: Option<&DeclarativeMemoryIndex>,
     word_lookup: Option<&HashMap<String, Vec<f32>>>,
+    workspace_model: Option<&WorkspaceModel>,
+    deliberation_think_steps: usize,
     bench_dir: &Path,
     device: &Device,
     dim: usize,
@@ -116,6 +136,8 @@ pub fn run_frontier_benchmarks(
             plausibility,
             declarative_index,
             word_lookup,
+            workspace_model,
+            deliberation_think_steps,
             device,
             dim,
         )
@@ -131,6 +153,8 @@ pub fn run_frontier_benchmarks(
             plausibility,
             declarative_index,
             word_lookup,
+            workspace_model,
+            deliberation_think_steps,
             device,
             dim,
         )
@@ -146,6 +170,8 @@ pub fn run_frontier_benchmarks(
             plausibility,
             declarative_index,
             word_lookup,
+            workspace_model,
+            deliberation_think_steps,
             device,
             dim,
         )
@@ -161,6 +187,8 @@ pub fn run_frontier_benchmarks(
             plausibility,
             declarative_index,
             word_lookup,
+            workspace_model,
+            deliberation_think_steps,
             device,
             dim,
         )
@@ -177,6 +205,8 @@ pub fn run_frontier_benchmarks(
                 plausibility,
                 declarative_index,
                 word_lookup,
+                workspace_model,
+                deliberation_think_steps,
                 device,
                 dim,
             )
@@ -940,6 +970,8 @@ pub fn evaluate_mcq_items(
     plausibility: Option<&PlausibilityScorer>,
     declarative_index: Option<&DeclarativeMemoryIndex>,
     word_lookup: Option<&HashMap<String, Vec<f32>>>,
+    workspace_model: Option<&WorkspaceModel>,
+    deliberation_think_steps: usize,
     device: &Device,
     dim: usize,
 ) -> McqBenchStats {
@@ -954,9 +986,312 @@ pub fn evaluate_mcq_items(
         plausibility,
         declarative_index,
         word_lookup,
+        workspace_model,
+        deliberation_think_steps,
         device,
         dim,
     )
+}
+
+struct Jepa2DelibBatch {
+    pred_next: Vec<Vec<f32>>,
+    pred_branches: Vec<Vec<Vec<f32>>>,
+    context_state: Vec<Vec<f32>>,
+    dispersion: Vec<f32>,
+    slot_norms: Vec<f32>,
+}
+
+/// Runs batched `JEPA-2` recurrent deliberation over structured clause/entity token sets
+/// `[B, M <= max_entities, D]` (`M55`).
+#[allow(clippy::type_complexity)]
+fn run_jepa2_deliberation_on_prompts(
+    ws_model: &WorkspaceModel,
+    tok_prompts: Option<&Vec<Vec<(String, Vec<f32>)>>>,
+    ctx_prompts: Option<&Vec<Vec<f32>>>,
+    prompt_count: usize,
+    dim: usize,
+    think_steps: usize,
+    device: &Device,
+) -> Option<Jepa2DelibBatch> {
+    if ws_model.dim() != dim || prompt_count == 0 {
+        return None;
+    }
+    let infer_dev = device.clone().without_autodiff();
+    let valid = ws_model.clone().valid().to_device(&infer_dev);
+    let k_slots = valid.num_slots().max(1);
+    let max_ent = valid.max_entities().max(1);
+    let nb = NUM_FUTURE_BRANCHES.max(1);
+
+    let mut pred_next = Vec::with_capacity(prompt_count);
+    let mut pred_branches = Vec::with_capacity(prompt_count);
+    let mut context_state = Vec::with_capacity(prompt_count);
+    let mut dispersion = Vec::with_capacity(prompt_count);
+    let mut slot_norms = Vec::with_capacity(prompt_count);
+
+    for start in (0..prompt_count).step_by(64) {
+        let end = (start + 64).min(prompt_count);
+        let b = end - start;
+        let mut entity_sets: Vec<Vec<Vec<f32>>> = Vec::with_capacity(b);
+        let mut max_m = 1usize;
+        for qi in start..end {
+            let mut ents = Vec::new();
+            if let Some(tp) = tok_prompts {
+                if let Some(toks) = tp.get(qi) {
+                    for (w, v) in toks {
+                        if w.len() >= 2 && !is_non_inducible_function_word(w) && v.len() == dim {
+                            ents.push(l2_normalize(v));
+                            if ents.len() >= max_ent {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if ents.is_empty() {
+                if let Some(cp) = ctx_prompts {
+                    if let Some(v) = cp.get(qi) {
+                        if v.len() == dim {
+                            ents.push(l2_normalize(v));
+                        }
+                    }
+                }
+            }
+            if ents.is_empty() {
+                ents.push(vec![0.0f32; dim]);
+            }
+            max_m = max_m.max(ents.len());
+            entity_sets.push(ents);
+        }
+
+        let mut ent_flat = Vec::with_capacity(b * max_m * dim);
+        let mut mask_flat = Vec::with_capacity(b * max_m);
+        let mut mem_flat = Vec::with_capacity(b * dim);
+        for (bi, ents) in entity_sets.iter().enumerate() {
+            let qi = start + bi;
+            for e in ents {
+                ent_flat.extend_from_slice(e);
+                mask_flat.push(1.0f32);
+            }
+            let pad = max_m.saturating_sub(ents.len());
+            if pad > 0 {
+                ent_flat.extend(std::iter::repeat_n(0.0f32, pad * dim));
+                mask_flat.extend(std::iter::repeat_n(0.0f32, pad));
+            }
+            if let Some(cp) = ctx_prompts.and_then(|c| c.get(qi)) {
+                if cp.len() == dim {
+                    mem_flat.extend_from_slice(cp);
+                } else {
+                    mem_flat.extend_from_slice(&ents[0]);
+                }
+            } else {
+                mem_flat.extend_from_slice(&ents[0]);
+            }
+        }
+
+        let slots0 = Tensor::<3>::zeros([b, k_slots, dim], &infer_dev);
+        let ent_t = Tensor::<3>::from_data(TensorData::new(ent_flat, [b, max_m, dim]), &infer_dev);
+        let mask_t = Tensor::<2>::from_data(TensorData::new(mask_flat, [b, max_m]), &infer_dev);
+        let mem_t = Tensor::<2>::from_data(TensorData::new(mem_flat, [b, dim]), &infer_dev);
+
+        let out = valid.forward_step_batched_entities_with_think_steps(
+            slots0,
+            ent_t,
+            Some(mask_t),
+            mem_t,
+            None,
+            None,
+            None,
+            think_steps.max(1),
+            0,
+        );
+
+        let p_vec = out.pred_next.into_data().try_to_vec::<f32>().ok()?;
+        let br_vec = out.pred_branches.into_data().try_to_vec::<f32>().ok()?;
+        let c_vec = out.context_state.into_data().try_to_vec::<f32>().ok()?;
+        let d_vec = out.epistemic_dispersion.into_data().try_to_vec::<f32>().ok()?;
+        let s_vec = out.next_slots.into_data().try_to_vec::<f32>().ok()?;
+
+        for bi in 0..b {
+            pred_next.push(p_vec[bi * dim..(bi + 1) * dim].to_vec());
+            context_state.push(c_vec[bi * dim..(bi + 1) * dim].to_vec());
+            dispersion.push(d_vec.get(bi).copied().unwrap_or(0.0));
+            let mut brs = Vec::with_capacity(nb);
+            for br in 0..nb {
+                let off = (bi * nb + br) * dim;
+                brs.push(br_vec[off..off + dim].to_vec());
+            }
+            pred_branches.push(brs);
+            let s_off = bi * k_slots * dim;
+            let s_sq: f32 = s_vec[s_off..s_off + k_slots * dim]
+                .iter()
+                .map(|x| x * x)
+                .sum();
+            slot_norms.push((s_sq / (k_slots as f32)).sqrt());
+        }
+    }
+
+    Some(Jepa2DelibBatch {
+        pred_next,
+        pred_branches,
+        context_state,
+        dispersion,
+        slot_norms,
+    })
+}
+
+/// Evaluates `JEPA-2 Core v3` recurrent deliberation depth (`T = 1`, `T = 4`, `T = 6`) on
+/// Suite J MCQ items, measuring pure `JEPA-2` accuracy, high-dispersion-subset lift, and slot-norm drift.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_mcq_deliberation_depth_ablation(
+    bench_dir: &Path,
+    contextual_text: Option<&(ContextualTextEncoder, ContextualTextMeta)>,
+    word_lookup: Option<&HashMap<String, Vec<f32>>>,
+    ws_model: &WorkspaceModel,
+    device: &Device,
+    dim: usize,
+    max_per_bench: usize,
+) -> DeliberationDepthAblation {
+    let mut all_items: Vec<McqItem> = Vec::new();
+    if let Some(v) = load_piqa(bench_dir, max_per_bench) {
+        all_items.extend(v);
+    }
+    if let Some(v) = load_csqa(bench_dir, max_per_bench) {
+        all_items.extend(v);
+    }
+    if let Some(v) = load_arc(bench_dir, "arc_easy_test.jsonl", max_per_bench) {
+        all_items.extend(v);
+    }
+    if all_items.is_empty() {
+        return DeliberationDepthAblation::default();
+    }
+
+    let prompt_texts: Vec<String> = all_items.iter().map(|i| i.prompt.clone()).collect();
+    let mut diff_choices = Vec::new();
+    let mut offsets = Vec::with_capacity(all_items.len());
+    for item in &all_items {
+        let start = diff_choices.len();
+        for ci in 0..item.choices.len() {
+            diff_choices.push(contrastive_choice_span(&item.choices, ci));
+        }
+        offsets.push((start, item.choices.len()));
+    }
+
+    let ctx_prompts = encode_texts_contextual(&prompt_texts, contextual_text, word_lookup, device);
+    let ctx_diff = encode_texts_contextual(&diff_choices, contextual_text, word_lookup, device);
+    let tok_prompts = contextual_text.and_then(|(ctx_enc, _)| {
+        let lut = |w: &str| word_lookup.and_then(|m| m.get(w).map(Vec::as_slice));
+        ctx_enc
+            .encode_token_embeddings_with_lookup(&prompt_texts, true, lut, device)
+            .ok()
+    });
+    let Some(ref cd) = ctx_diff else {
+        return DeliberationDepthAblation::default();
+    };
+
+    let Some(b1) = run_jepa2_deliberation_on_prompts(
+        ws_model,
+        tok_prompts.as_ref(),
+        ctx_prompts.as_ref(),
+        all_items.len(),
+        dim,
+        1,
+        device,
+    ) else {
+        return DeliberationDepthAblation::default();
+    };
+    let Some(b4) = run_jepa2_deliberation_on_prompts(
+        ws_model,
+        tok_prompts.as_ref(),
+        ctx_prompts.as_ref(),
+        all_items.len(),
+        dim,
+        4,
+        device,
+    ) else {
+        return DeliberationDepthAblation::default();
+    };
+    let Some(b6) = run_jepa2_deliberation_on_prompts(
+        ws_model,
+        tok_prompts.as_ref(),
+        ctx_prompts.as_ref(),
+        all_items.len(),
+        dim,
+        6,
+        device,
+    ) else {
+        return DeliberationDepthAblation::default();
+    };
+
+    let score_batch = |batch: &Jepa2DelibBatch| -> Vec<bool> {
+        let mut hits = Vec::with_capacity(all_items.len());
+        for (qi, item) in all_items.iter().enumerate() {
+            let (start, k) = offsets[qi];
+            let mut best_ci = 0usize;
+            let mut best_sc = f32::NEG_INFINITY;
+            for ci in 0..k {
+                let cv = &cd[start + ci];
+                let mut max_br = -1.0f32;
+                for br in &batch.pred_branches[qi] {
+                    max_br = max_br.max(cosine_similarity(br, cv));
+                }
+                let sc = 0.50 * max_br
+                    + 0.30 * cosine_similarity(&batch.pred_next[qi], cv)
+                    + 0.20 * cosine_similarity(&batch.context_state[qi], cv);
+                if sc > best_sc {
+                    best_sc = sc;
+                    best_ci = ci;
+                }
+            }
+            hits.push(best_ci == item.gold_idx);
+        }
+        hits
+    };
+
+    let h1 = score_batch(&b1);
+    let h4 = score_batch(&b4);
+    let h6 = score_batch(&b6);
+    let n = all_items.len();
+
+    // Top 25% highest epistemic dispersion items at T=1.
+    let mut disp_sorted = b1.dispersion.clone();
+    disp_sorted.sort_by(|a, b| a.total_cmp(b));
+    let q75 = disp_sorted
+        .get((disp_sorted.len() * 3) / 4)
+        .copied()
+        .unwrap_or(0.0);
+
+    let mut hd_cnt = 0usize;
+    let mut hd_1 = 0usize;
+    let mut hd_4 = 0usize;
+    let mut hd_6 = 0usize;
+    let mut drift_sum = 0.0f32;
+    for qi in 0..n {
+        drift_sum += (b6.slot_norms[qi] - b1.slot_norms[qi]).abs();
+        if b1.dispersion[qi] >= q75 {
+            hd_cnt += 1;
+            if h1[qi] {
+                hd_1 += 1;
+            }
+            if h4[qi] {
+                hd_4 += 1;
+            }
+            if h6[qi] {
+                hd_6 += 1;
+            }
+        }
+    }
+
+    DeliberationDepthAblation {
+        items_evaluated: n,
+        pure_jepa2_t1: h1.iter().filter(|&&x| x).count() as f32 / (n as f32),
+        pure_jepa2_t4: h4.iter().filter(|&&x| x).count() as f32 / (n as f32),
+        pure_jepa2_t6: h6.iter().filter(|&&x| x).count() as f32 / (n as f32),
+        high_disp_count: hd_cnt,
+        high_disp_t1: if hd_cnt > 0 { hd_1 as f32 / hd_cnt as f32 } else { 0.0 },
+        high_disp_t4: if hd_cnt > 0 { hd_4 as f32 / hd_cnt as f32 } else { 0.0 },
+        high_disp_t6: if hd_cnt > 0 { hd_6 as f32 / hd_cnt as f32 } else { 0.0 },
+        mean_slot_drift_t1_t6: drift_sum / (n as f32),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -970,6 +1305,8 @@ fn evaluate_mcq_items_with_graph(
     plausibility: Option<&PlausibilityScorer>,
     declarative_index: Option<&DeclarativeMemoryIndex>,
     word_lookup: Option<&HashMap<String, Vec<f32>>>,
+    workspace_model: Option<&WorkspaceModel>,
+    deliberation_think_steps: usize,
     device: &Device,
     dim: usize,
 ) -> McqBenchStats {
@@ -983,6 +1320,7 @@ fn evaluate_mcq_items_with_graph(
             used_contextual_text: contextual_text.is_some(),
             used_grounding_projector: grounding.is_some(),
             used_plausibility_head: plausibility.is_some(),
+            used_jepa2_deliberation: workspace_model.is_some(),
         };
     }
 
@@ -1102,6 +1440,20 @@ fn evaluate_mcq_items_with_graph(
     let gnd_prompts = encode_texts_grounding(&prompt_texts, grounding, device, dim);
     let gnd_diff = encode_texts_grounding(&diff_choice_texts, grounding, device, dim);
 
+    let jepa2_delib = workspace_model
+        .filter(|m| m.profile() == WorkspaceProfile::CoreV3 && m.dim() == dim)
+        .and_then(|m| {
+            run_jepa2_deliberation_on_prompts(
+                m,
+                tok_prompts.as_ref(),
+                ctx_prompts.as_ref(),
+                items.len(),
+                dim,
+                deliberation_think_steps.max(1),
+                device,
+            )
+        });
+
     let mut correct = 0_usize;
     let mut chance_sum = 0.0_f32;
 
@@ -1127,6 +1479,7 @@ fn evaluate_mcq_items_with_graph(
         let mut raw_plaus = vec![0.0_f32; k];
         let mut raw_ctx_full = vec![0.0_f32; k];
         let mut raw_gnd_diff = vec![0.0_f32; k];
+        let mut raw_jepa2 = vec![0.0_f32; k];
 
         for ci in 0..k {
             let flat_i = start + ci;
@@ -1180,6 +1533,17 @@ fn evaluate_mcq_items_with_graph(
                 .as_ref()
                 .and_then(|v| v.get(flat_i).copied())
                 .unwrap_or(0.0);
+
+            if let (Some(ref delib), Some(ref cd)) = (&jepa2_delib, &ctx_diff) {
+                let cv = &cd[flat_i];
+                let mut max_br = -1.0_f32;
+                for br in &delib.pred_branches[qi] {
+                    max_br = max_br.max(cosine_similarity(br, cv));
+                }
+                raw_jepa2[ci] = 0.50 * max_br
+                    + 0.30 * cosine_similarity(&delib.pred_next[qi], cv)
+                    + 0.20 * cosine_similarity(&delib.context_state[qi], cv);
+            }
         }
 
         let z_wiki = damped_zscore(&raw_wiki, 0.40);
@@ -1188,6 +1552,7 @@ fn evaluate_mcq_items_with_graph(
         let z_cloze = damped_zscore(&raw_cloze, 0.05);
         let z_late = damped_zscore(&raw_late, 0.05);
         let z_plaus = damped_zscore(&raw_plaus, 0.15);
+        let z_jepa2 = damped_zscore(&raw_jepa2, 0.12);
 
         let mut best_idx = 0_usize;
         let mut best_score = f32::NEG_INFINITY;
@@ -1203,7 +1568,8 @@ fn evaluate_mcq_items_with_graph(
                     + 0.28 * z_cn[ci]
                     + 0.22 * z_graph[ci]
                     + 0.16 * z_late[ci]
-                    + 0.06 * z_plaus[ci])
+                    + 0.06 * z_plaus[ci]
+                    + if jepa2_delib.is_some() { 0.10 * z_jepa2[ci] } else { 0.0 })
                     + 0.10 * z_cloze[ci]
             };
             if score.is_finite() && score > best_score {
@@ -1227,6 +1593,7 @@ fn evaluate_mcq_items_with_graph(
         used_contextual_text: ctx_prompts.is_some(),
         used_grounding_projector: gnd_prompts.is_some(),
         used_plausibility_head: plaus_scores.is_some(),
+        used_jepa2_deliberation: jepa2_delib.is_some(),
     }
 }
 
@@ -1821,6 +2188,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            1,
             &device,
             dim,
         );
