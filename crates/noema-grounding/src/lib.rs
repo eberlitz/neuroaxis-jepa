@@ -5,6 +5,7 @@
 //! - Hydration of `AssociativeMemory(256)` with real concepts, relations, and visual prototypes
 
 pub mod bpe;
+pub mod code_grammar;
 pub mod conceptnet_hydrate;
 pub mod contextual_text;
 pub mod eval;
@@ -22,6 +23,10 @@ pub use bpe::{
     BPE_BOS_ID, BPE_BYTE_BASE_ID, BPE_COPY_BASE_ID, BPE_DEFAULT_VOCAB_SIZE, BPE_EOB_ID, BPE_EOS_ID,
     BPE_LANG_CODE_ID, BPE_LANG_EN_ID, BPE_LANG_PT_ID, BPE_MASK_ID, BPE_MAX_COPY_SLOTS,
     BPE_MERGES_BASE_ID, BPE_PAD_ID, ByteBpeTokenizer,
+};
+pub use code_grammar::{
+    AstHoleKind, CodeLang, CompiledAstTemplate, allowed_token_ids_for_hole, compile_ast_template,
+    locate_failing_line_span, materialize_full_code, validate_scoped_syntax,
 };
 pub use conceptnet_hydrate::{
     ConceptNetHydrationConfig, ConceptNetHydrationReport, hydrate_conceptnet_and_collect_features,

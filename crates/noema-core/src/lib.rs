@@ -1036,6 +1036,8 @@ pub enum DecoderChannelKind {
     AudioSpeech,
     /// Native pure-Rust Block-Masked-Diffusion text synthesizer (`M57`, shares talker slot 2).
     TextVocoder,
+    /// Native grammar-masked AST-hole code synthesizer (`M58`, shares agent slot 6).
+    CodeSynth,
     Custom(String),
 }
 
@@ -1049,7 +1051,7 @@ impl DecoderChannelKind {
             Self::InnerVoice => 3,
             Self::ElectricalSignal => 4,
             Self::MotorActuator => 5,
-            Self::AgentBridge => 6,
+            Self::AgentBridge | Self::CodeSynth => 6,
             Self::AudioSpeech | Self::Custom(_) => 7,
         }
     }
@@ -1094,6 +1096,7 @@ impl DecoderChannelKind {
             Self::AgentBridge => "agent_bridge",
             Self::AudioSpeech => "audio_speech",
             Self::TextVocoder => "text_vocoder",
+            Self::CodeSynth => "code_synth",
             Self::Custom(name) => name.as_str(),
         }
     }
@@ -1176,6 +1179,8 @@ pub enum TalkerSource {
     ExternalLlm,
     /// Synthesized natively by `noema`'s non-autoregressive Block-Masked-Diffusion `TextVocoder` (`M57`).
     NativeVocoder,
+    /// Synthesized natively by `noema`'s grammar-masked AST-hole `CodeVocoder` (`M58`).
+    NativeCodeVocoder,
     /// Automatically failed over to `noema`'s native LLM-free Broca v2 speech decoder.
     BrocaFallback,
 }
@@ -2063,5 +2068,14 @@ mod tests {
         let json = serde_json::to_string(&src).expect("serialize NativeVocoder");
         let back: TalkerSource = serde_json::from_str(&json).expect("deserialize NativeVocoder");
         assert_eq!(back, TalkerSource::NativeVocoder);
+
+        let cch = DecoderChannelKind::CodeSynth;
+        assert_eq!(cch.index(), DecoderChannelKind::AgentBridge.index());
+        assert_eq!(cch.index(), 6);
+        assert_eq!(cch.label(), "code_synth");
+        let csrc = TalkerSource::NativeCodeVocoder;
+        let cjson = serde_json::to_string(&csrc).expect("serialize NativeCodeVocoder");
+        let cback: TalkerSource = serde_json::from_str(&cjson).expect("deserialize NativeCodeVocoder");
+        assert_eq!(cback, TalkerSource::NativeCodeVocoder);
     }
 }

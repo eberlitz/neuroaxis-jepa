@@ -1138,6 +1138,308 @@ impl TextVocoder {
         })
     }
 
+    /// Grammar-masked parallel `BD3-LM` AST-hole inpainting (`M58`, `R-092`):
+    /// - Positions where `!hole_mask[pos]` stay **100% locked** to `template_block[pos]`
+    ///   (valid surrounding code is never modified or regenerated).
+    /// - Positions where `hole_mask[pos]` start as `[MASK]` and denoise in parallel with
+    ///   per-position formal grammar masking (`allowed_per_pos`) and `banned_tuples` avoidance
+    ///   for Active Inference compiler-guided repair.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inpaint_block_with_grammar_mask(
+        &self,
+        bpe: &ByteBpeTokenizer,
+        prefix_ids: &[u16],
+        template_block: &[u16],
+        hole_mask: &[bool],
+        allowed_per_pos: &[Option<Vec<u16>>],
+        banned_tuples: &[Vec<u16>],
+        slots: &[Vec<f32>],
+        cond: &[f32; VOCODER_COND_DIM],
+        copy_keys: &[Vec<f32>],
+        copy_spans: &[String],
+        cfg: &VocoderDecodeConfig,
+        device: &Device,
+    ) -> Result<VocoderDecodeResult, GroundingError> {
+        let t_total = Instant::now();
+        let infer_dev = device.clone().without_autodiff();
+        let k_slots = self.max_slots;
+        let c_slots = self.max_copy_slots;
+        let blk = self.block_size;
+        let v_size = self.vocab_size;
+
+        // Pack slots, cond, copy_keys, and precompute per-layer Cross-KV once.
+        let mut s_flat = vec![0.0f32; k_slots * self.slot_dim];
+        let mut s_mask = vec![0.0f32; k_slots];
+        for (i, sv) in slots.iter().take(k_slots).enumerate() {
+            if sv.len() == self.slot_dim {
+                s_flat[i * self.slot_dim..(i + 1) * self.slot_dim].copy_from_slice(sv);
+                s_mask[i] = 1.0;
+            }
+        }
+        if s_mask.iter().all(|&m| m == 0.0) {
+            s_mask[0] = 1.0;
+        }
+        let slots_t = Tensor::<3>::from_data(
+            TensorData::new(s_flat, [1, k_slots, self.slot_dim]),
+            &infer_dev,
+        );
+        let slot_mask_t = Tensor::<2>::from_data(TensorData::new(s_mask, [1, k_slots]), &infer_dev);
+        let cond_t = Tensor::<2>::from_data(
+            TensorData::new(cond.to_vec(), [1, VOCODER_COND_DIM]),
+            &infer_dev,
+        );
+
+        let n_copy = copy_spans.len().min(c_slots);
+        let mut ck_flat = vec![0.0f32; c_slots * self.slot_dim];
+        let mut cm_vec = vec![0.0f32; c_slots];
+        for i in 0..n_copy {
+            if !copy_spans[i].is_empty() {
+                cm_vec[i] = 1.0;
+                if let Some(kv) = copy_keys.get(i) {
+                    if kv.len() == self.slot_dim {
+                        ck_flat[i * self.slot_dim..(i + 1) * self.slot_dim].copy_from_slice(kv);
+                    }
+                }
+            }
+        }
+        let copy_keys_t = Tensor::<3>::from_data(
+            TensorData::new(ck_flat, [1, c_slots, self.slot_dim]),
+            &infer_dev,
+        );
+        let copy_mask_t =
+            Tensor::<2>::from_data(TensorData::new(cm_vec.clone(), [1, c_slots]), &infer_dev);
+
+        let (memory, cp_mem, mem_bias_4d, copy_bias) =
+            self.prepare_memory(slots_t, slot_mask_t, cond_t, copy_keys_t, copy_mask_t);
+        let layer_kvs: Vec<PreparedLayerCrossKv> = self
+            .layers
+            .iter()
+            .map(|l| l.prepare_cross_kv(&memory))
+            .collect();
+        let has_copy = cm_vec.iter().any(|&v| v > 0.5);
+        let cp_mem_t = has_copy.then(|| cp_mem.swap_dims(1, 2));
+        let zeros_pre_copy = has_copy
+            .then(|| Tensor::<3>::zeros([1, blk, BPE_COPY_BASE_ID as usize], &infer_dev));
+        let post_copy_len = v_size.saturating_sub(BPE_COPY_BASE_ID as usize + c_slots);
+        let zeros_post_copy =
+            has_copy.then(|| Tensor::<3>::zeros([1, blk, post_copy_len], &infer_dev));
+
+        // Cache causal prefix (if any) once.
+        let max_prefix = self.max_seq_len.saturating_sub(blk);
+        let pref_start = prefix_ids.len().saturating_sub(max_prefix);
+        let prefix_slice = &prefix_ids[pref_start..];
+        let prefix_len = prefix_slice.len();
+        let total_len = prefix_len + blk;
+        let cached_prefix_kvs = if prefix_len > 0 {
+            Some(self.cache_prefix_kvs(prefix_slice, &layer_kvs, &mem_bias_4d, &infer_dev))
+        } else {
+            None
+        };
+        let pos_blk_idx: Vec<i32> = (prefix_len as i32..total_len as i32).collect();
+        let pos_blk_t =
+            Tensor::<2, Int>::from_data(TensorData::new(pos_blk_idx, [1, blk]), &infer_dev);
+        let pos_blk = self.pos_embed.forward(pos_blk_t);
+
+        // Initialize locked template + masked AST holes.
+        let mut active = vec![BPE_PAD_ID; blk];
+        let mut is_masked = vec![false; blk];
+        let mut hole_positions = Vec::new();
+        for pos in 0..blk {
+            let locked_tok = template_block.get(pos).copied().unwrap_or(BPE_PAD_ID);
+            let is_h = hole_mask.get(pos).copied().unwrap_or(false);
+            if is_h {
+                active[pos] = BPE_MASK_ID;
+                is_masked[pos] = true;
+                hole_positions.push(pos);
+            } else {
+                active[pos] = locked_tok;
+            }
+        }
+        let mut remaining = hole_positions.len();
+
+        // Build per-position grammar mask `[1, blk, v_size]` ONCE (`-1e4` for every illegal token!).
+        let mut gram_bias = vec![0.0f32; blk * v_size];
+        for pos in 0..blk {
+            let row = &mut gram_bias[pos * v_size..(pos + 1) * v_size];
+            if let Some(Some(allowed)) = allowed_per_pos.get(pos) {
+                row.fill(-1.0e4);
+                for &tid in allowed {
+                    if (tid as usize) < v_size {
+                        row[tid as usize] = 0.0;
+                    }
+                }
+            } else {
+                row[BPE_PAD_ID as usize] = -1.0e4;
+                row[BPE_MASK_ID as usize] = -1.0e4;
+                row[BPE_BOS_ID as usize] = -1.0e4;
+            }
+        }
+
+        let max_steps = cfg.denoise_steps.max(1).min(remaining.max(1));
+        let mut total_denoise_steps = 0usize;
+        let mut conf_sum = 0.0f32;
+        let mut conf_cnt = 0usize;
+        let mut all_finite = true;
+
+        for step in 0..max_steps {
+            if remaining == 0 {
+                break;
+            }
+            total_denoise_steps += 1;
+            let noise_t = ((max_steps - step) as f32 / (max_steps as f32)).clamp(0.05, 1.0);
+            let act_i32: Vec<i32> = active.iter().map(|&id| id as i32).collect();
+            let act_t =
+                Tensor::<2, Int>::from_data(TensorData::new(act_i32, [1, blk]), &infer_dev);
+            let (v_logits_t, copy_out) = self.forward_active_block_cached(
+                act_t,
+                &pos_blk,
+                cached_prefix_kvs.as_deref(),
+                &layer_kvs,
+                cp_mem_t.as_ref(),
+                &mem_bias_4d,
+                has_copy.then_some(&copy_bias),
+                &[noise_t],
+            );
+
+            // Apply per-position grammar mask + banned-tuple avoidance for Active Inference repair.
+            let mut step_bias = gram_bias.clone();
+            if !banned_tuples.is_empty() && !hole_positions.is_empty() {
+                for banned in banned_tuples {
+                    if banned.len() != hole_positions.len() {
+                        continue;
+                    }
+                    // Find how many hole positions are still unmasked and whether all already-filled
+                    // hole positions match this banned tuple.
+                    let mut all_filled_match = true;
+                    let mut unfilled_indices = Vec::new();
+                    for (hi, &pos) in hole_positions.iter().enumerate() {
+                        if is_masked[pos] {
+                            unfilled_indices.push((hi, pos));
+                        } else if active[pos] != banned[hi] {
+                            all_filled_match = false;
+                            break;
+                        }
+                    }
+                    // If only 1 hole remains (or on single-hole templates), ban the exact offending token!
+                    // On multi-hole templates with all holes still open, softly penalize the first
+                    // banned hole token so exploration deterministically diverges from prior failures.
+                    if all_filled_match && !unfilled_indices.is_empty() {
+                        if unfilled_indices.len() == 1 {
+                            let (hi, pos) = unfilled_indices[0];
+                            let tid = banned[hi] as usize;
+                            if tid < v_size {
+                                step_bias[pos * v_size + tid] -= 50.0;
+                            }
+                        } else {
+                            let (hi, pos) = unfilled_indices[0];
+                            let tid = banned[hi] as usize;
+                            if tid < v_size {
+                                step_bias[pos * v_size + tid] -= 12.0;
+                            }
+                        }
+                    }
+                }
+            }
+            let bias_t =
+                Tensor::<3>::from_data(TensorData::new(step_bias, [1, blk, v_size]), &infer_dev);
+            let adj_logits = if let (Some((cg_logits_t, cs_logits_t)), Some(z_pre), Some(z_post)) =
+                (copy_out, zeros_pre_copy.as_ref(), zeros_post_copy.as_ref())
+            {
+                let copy_boost = activation::sigmoid(cg_logits_t)
+                    * cs_logits_t.clamp(-6.0, 6.0).mul_scalar(cfg.copy_gate_boost);
+                let copy_boost_full =
+                    Tensor::cat(vec![z_pre.clone(), copy_boost, z_post.clone()], 2);
+                v_logits_t + bias_t + copy_boost_full
+            } else {
+                v_logits_t + bias_t
+            };
+
+            let probs = activation::softmax(adj_logits, 2);
+            let (max_probs_t, best_ids_t) = probs.max_dim_with_indices(2);
+            let max_probs = max_probs_t
+                .try_into_data()
+                .map_err(|e| GroundingError::TensorRead(e.to_string()))?
+                .try_to_vec::<f32>()
+                .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
+            let best_ids = best_ids_t
+                .try_into_data()
+                .map_err(|e| GroundingError::TensorRead(e.to_string()))?
+                .try_to_vec::<i32>()
+                .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
+
+            if !max_probs.iter().all(|x| x.is_finite()) {
+                all_finite = false;
+                break;
+            }
+
+            let mut cands: Vec<(usize, u16, f32)> = Vec::with_capacity(remaining);
+            for &pos in &hole_positions {
+                if !is_masked[pos] {
+                    continue;
+                }
+                let mut tid = best_ids[pos].clamp(0, (v_size - 1) as i32) as u16;
+                // Hard safety invariant: guarantee returned token strictly lies in `allowed_per_pos[pos]`.
+                if let Some(Some(allowed)) = allowed_per_pos.get(pos) {
+                    if !allowed.contains(&tid) {
+                        if let Some(&fallback) = allowed.first() {
+                            tid = fallback;
+                        }
+                    }
+                }
+                let conf = max_probs[pos].clamp(0.0, 1.0);
+                cands.push((pos, tid, conf));
+            }
+            cands.sort_by(|a, b| {
+                b.2.partial_cmp(&a.2)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            let steps_left = max_steps - step;
+            let commit_n = if steps_left <= 1 {
+                cands.len()
+            } else {
+                remaining.div_ceil(steps_left).max(1)
+            };
+            for &(pos, tid, conf) in cands.iter().take(commit_n) {
+                active[pos] = tid;
+                is_masked[pos] = false;
+                remaining = remaining.saturating_sub(1);
+                conf_sum += conf;
+                conf_cnt += 1;
+            }
+        }
+
+        // Trim trailing PAD tokens from the template block.
+        let mut out_ids = active;
+        while out_ids.last() == Some(&BPE_PAD_ID) {
+            out_ids.pop();
+        }
+        let copy_hits = out_ids
+            .iter()
+            .filter(|&&id| {
+                id >= BPE_COPY_BASE_ID && id < BPE_COPY_BASE_ID + (c_slots as u16)
+            })
+            .count();
+        let text = bpe.decode_with_copy_spans(&out_ids, copy_spans);
+        let elapsed_ms = t_total.elapsed().as_secs_f32() * 1000.0;
+        let mean_confidence = if conf_cnt > 0 {
+            conf_sum / (conf_cnt as f32)
+        } else {
+            1.0
+        };
+        Ok(VocoderDecodeResult {
+            text,
+            token_ids: out_ids,
+            blocks_generated: 1,
+            total_denoise_steps,
+            mean_block_ms: elapsed_ms,
+            total_ms: elapsed_ms,
+            mean_confidence,
+            copy_hits,
+            all_finite,
+        })
+    }
+
     pub fn save_checkpoint(&self, path: &Path) -> Result<(), GroundingError> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -1330,6 +1632,101 @@ mod tests {
         assert!(
             max_diff < 1e-4,
             "expected BD3-LM prefix KV cache parity < 1e-4, got max_diff={max_diff}"
+        );
+    }
+
+    #[test]
+    fn grammar_masked_inpainting_locks_surrounding_code_and_avoids_banned_tuples() {
+        let device = Device::flex();
+        device.seed(5801);
+        let cfg = TextVocoderConfig::tiny_for_test();
+        let voc = TextVocoder::new(&cfg, &device);
+        let bpe = ByteBpeTokenizer::byte_only();
+        let syms = vec!["val_a".to_string(), "val_b".to_string()];
+
+        let tmpl = crate::code_grammar::compile_ast_template(
+            &bpe,
+            crate::code_grammar::CodeLang::Rust,
+            "fn f(val_a:i32,val_b:i32)->i32{val_a/*HOLE:binop*/val_b}",
+            &syms,
+            cfg.block_size,
+        )
+        .expect("compile template");
+        assert_eq!(tmpl.hole_positions.len(), 1);
+        let hpos = tmpl.hole_positions[0];
+        let allowed = tmpl.allowed_per_pos[hpos].clone().expect("allowed ops");
+        assert!(allowed.len() >= 3);
+
+        let slots = vec![deterministic_unit_vec(88, cfg.slot_dim)];
+        let cond = build_vocoder_cond_vec(
+            VOCODER_LANG_CODE,
+            VOCODER_INTENT_CODE,
+            0.0,
+            0.2,
+            0.0,
+            0.1,
+            0.3,
+            0.0,
+            0.1,
+        );
+        let copy_keys = vec![
+            deterministic_unit_vec(89, cfg.slot_dim),
+            deterministic_unit_vec(90, cfg.slot_dim),
+        ];
+        let dec = VocoderDecodeConfig {
+            denoise_steps: 4,
+            ..Default::default()
+        };
+
+        let r1 = voc
+            .inpaint_block_with_grammar_mask(
+                &bpe,
+                &tmpl.prefix_ids,
+                &tmpl.template_block,
+                &tmpl.hole_mask,
+                &tmpl.allowed_per_pos,
+                &[],
+                &slots,
+                &cond,
+                &copy_keys,
+                &syms,
+                &dec,
+                &device,
+            )
+            .expect("inpaint round 1");
+        assert!(r1.all_finite);
+        let first_choice = r1.token_ids[hpos];
+        assert!(allowed.contains(&first_choice));
+        // Locked tokens must remain 100% identical to template_block.
+        for (pos, &is_h) in tmpl.hole_mask.iter().enumerate() {
+            if !is_h && pos < r1.token_ids.len() {
+                assert_eq!(r1.token_ids[pos], tmpl.template_block[pos]);
+            }
+        }
+
+        // Round 2 banning `first_choice` must deterministically select a different allowed token.
+        let r2 = voc
+            .inpaint_block_with_grammar_mask(
+                &bpe,
+                &tmpl.prefix_ids,
+                &tmpl.template_block,
+                &tmpl.hole_mask,
+                &tmpl.allowed_per_pos,
+                &[vec![first_choice]],
+                &slots,
+                &cond,
+                &copy_keys,
+                &syms,
+                &dec,
+                &device,
+            )
+            .expect("inpaint round 2");
+        assert!(r2.all_finite);
+        let second_choice = r2.token_ids[hpos];
+        assert!(allowed.contains(&second_choice));
+        assert_ne!(
+            first_choice, second_choice,
+            "banned tuple should force next-best grammatically valid candidate"
         );
     }
 }

@@ -2,6 +2,8 @@
 //! competitive RIM specialists, and VRAM associative index.
 
 pub mod audio_spatial;
+pub mod code_vocoder_pipeline;
+pub mod code_vocoder_train;
 pub mod curriculum_pt;
 pub mod daemon;
 pub mod decoders;
@@ -256,6 +258,13 @@ pub use vocoder_pipeline::{
     TextVocoderPipeline, TextVocoderPipelineConfig, TextVocoderPipelineStats,
 };
 pub use vocoder_train::{TextVocoderTrainConfig, TextVocoderTrainReport, train_text_vocoder};
+pub use code_vocoder_pipeline::{
+    CodeSynthesisOutcome, CodeVocoderPipeline, CodeVocoderPipelineConfig,
+    CodeVocoderPipelineStats, SandboxedCodeVerifier, SandboxedVerifyResult,
+};
+pub use code_vocoder_train::{
+    CodeVocoderTrainConfig, CodeVocoderTrainReport, train_code_vocoder,
+};
 pub use runtime::{
     CognitiveRuntime, ConceptInspection, RuntimeCommand, RuntimeConfig, RuntimeEngineSnapshot,
     RuntimeHandle, RuntimeLoopStats,

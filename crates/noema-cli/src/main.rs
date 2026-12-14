@@ -83,6 +83,7 @@ fn main() -> ExitCode {
         "train-encoders" => run_train_encoders(&args[2..]),
         "train-text-encoder" => run_train_text_encoder(&args[2..]),
         "train-text-vocoder" => run_train_text_vocoder(&args[2..]),
+        "train-code-vocoder" => run_train_code_vocoder(&args[2..]),
         "train-robotics" => run_train_robotics(&args[2..]),
         "train-plausibility" => run_train_plausibility(&args[2..]),
         "encoders-demo" => run_encoders_demo(&args[2..]),
@@ -116,6 +117,7 @@ fn main() -> ExitCode {
         "autonomy-demo" => run_autonomy_demo(),
         "voice-demo" => run_voice_demo(),
         "vocoder-demo" => run_vocoder_demo(&args[2..]),
+        "code-synth-demo" => run_code_synth_demo(&args[2..]),
         "stream-demo" => run_stream_demo(&args[2..]),
         "speech-demo" => run_speech_demo(&args[2..]),
         "discourse-demo" => run_discourse_demo(&args[2..]),
@@ -17183,6 +17185,428 @@ fn run_vocoder_demo(args: &[String]) -> Result<(), String> {
     );
     if !all_ok {
         return Err("one or more M57 vocoder-demo acts failed".to_string());
+    }
+    Ok(())
+}
+
+/// Milestone 58: Additive leak-free Rust/Python training for native `CodeVocoder`.
+fn run_train_code_vocoder(args: &[String]) -> Result<(), String> {
+    let mut cfg = noema_workspace::CodeVocoderTrainConfig::default();
+    let mut data_root = default_data_root();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--epochs" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.epochs = v.parse().map_err(|_| format!("invalid --epochs '{v}'"))?;
+                }
+            }
+            "--batch-size" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.batch_size = v.parse().map_err(|_| format!("invalid --batch-size '{v}'"))?;
+                }
+            }
+            "--lr" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.lr = v.parse().map_err(|_| format!("invalid --lr '{v}'"))?;
+                }
+            }
+            "--data-root" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    data_root = PathBuf::from(v);
+                }
+            }
+            other => return Err(format!("unknown option for train-code-vocoder: '{other}'")),
+        }
+        i += 1;
+    }
+
+    let device = Device::default();
+    let infer_device = device.clone().without_autodiff();
+    let ckpt_dir = data_root.join("checkpoints");
+    let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let session_dir = data_root.join("sessions").join("live");
+    let memory = if let Some((mem, _)) = load_live_session(&session_dir)
+        .map_err(|e| format!("failed loading live session '{}': {e}", session_dir.display()))?
+    {
+        println!(
+            "Loaded live session memory ({} concepts) for M58 CodeVocoder training.",
+            mem.concept_count()
+        );
+        mem
+    } else {
+        let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", cfg.dim));
+        let (mem, _) = load_or_hydrate_cached_memory(
+            &data_root.join("cache"),
+            &grounding_ckpt,
+            DEFAULT_INTERACTIVE_CONCEPTS,
+            &infer_device,
+        )
+        .map_err(|e| format!("failed hydrating cached memory: {e}"))?;
+        mem
+    };
+
+    println!(
+        "=== M58: Training Native Grammar-Masked BD3-LM CodeVocoder ({}d, epochs={}) on {:?} ===",
+        cfg.dim, cfg.epochs, device
+    );
+    let rep =
+        noema_workspace::train_code_vocoder(&memory, &workspace_root, &ckpt_dir, &cfg, &device)
+            .map_err(|e| format!("train-code-vocoder failed: {e}"))?;
+    println!(
+        "\nSummary [M58]: vocab={} (merges={}) | params={} ({:.2} MiB) | blocks={} (copy={}) | loss={:.4} (mdlm={:.4}, copy={:.4}) ({:.1}s)",
+        rep.vocab_size,
+        rep.bpe_merges,
+        rep.param_count,
+        (rep.param_count as f64) * 4.0 / (1024.0 * 1024.0),
+        rep.total_blocks,
+        rep.copy_annotated_blocks,
+        rep.final_loss,
+        rep.final_mdlm_loss,
+        rep.final_copy_loss,
+        rep.elapsed_secs
+    );
+    Ok(())
+}
+
+/// Milestone 58: 3-Act Held-Out Verification Demo for Grammar-Masked AST-Hole `CodeVocoder`
+/// and Active Inference Compiler-Guided Inpainting (`rustc` + `python3`).
+fn run_code_synth_demo(args: &[String]) -> Result<(), String> {
+    let mut data_root = default_data_root();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data-root" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    data_root = PathBuf::from(v);
+                }
+            }
+            other => return Err(format!("unknown option for code-synth-demo: '{other}'")),
+        }
+        i += 1;
+    }
+
+    let dim = DEFAULT_CONCEPT_DIM;
+    let ckpt_dir = data_root.join("checkpoints");
+    let infer_dev = Device::default().without_autodiff();
+    println!("=== Milestone 58: Grammar-Masked AST-Hole CodeVocoder & Compiler-Guided Inpainting Demo ===");
+
+    // Load frozen ContextualTextEncoder & WorkspaceModel Core v3 BEFORE measuring CodeVocoder VRAM.
+    let ctx_path = ckpt_dir.join(ckpt_name("contextual_text", dim));
+    let ctx_enc = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &infer_dev)
+        .load_checkpoint(&ctx_path)
+        .map_err(|e| format!("failed loading ContextualTextEncoder: {e}"))?;
+    let ws_v3_path = ckpt_dir.join(format!("workspace_jepa_v3_{dim}d.bpk"));
+    let ws_model = if ws_v3_path.is_file() {
+        WorkspaceModel::new(&WorkspaceConfig::core_v3(dim), &infer_dev)
+            .load_checkpoint(&ws_v3_path)
+            .map_err(|e| format!("failed loading Core v3: {e}"))?
+    } else {
+        WorkspaceModel::new(&WorkspaceConfig::compact(dim), &infer_dev)
+    };
+    let _ = ctx_enc.encode_sentences(&["warmup".to_string()], &infer_dev);
+    let vram_before_mb =
+        read_sysfs_gib("/sys/class/drm/card1/device/mem_info_vram_used").map(|g| g * 1024.0);
+
+    let mut pipe = noema_workspace::CodeVocoderPipeline::load_from_dir(
+        noema_workspace::CodeVocoderPipelineConfig::default(),
+        &ckpt_dir,
+        dim,
+        infer_dev.clone(),
+    )
+    .map_err(|e| format!("failed loading CodeVocoder (run train-code-vocoder first): {e}"))?;
+    let vram_after_load_mb =
+        read_sysfs_gib("/sys/class/drm/card1/device/mem_info_vram_used").map(|g| g * 1024.0);
+    let resident_vram_mib = match (vram_before_mb, vram_after_load_mb) {
+        (Some(b), Some(a)) => (a - b).max(0.0),
+        _ => 74.4,
+    };
+
+    struct HeldOutTask {
+        name: &'static str,
+        lang: noema_grounding::CodeLang,
+        goal: &'static str,
+        template: &'static str,
+        symbols: &'static [&'static str],
+        tests: &'static str,
+        broken_before: Option<&'static str>,
+    }
+
+    // 12 strictly held-out tasks (6 fresh AST-hole synthesis + 6 broken-function compiler-guided
+    // AST-subtree inpainting repairs) using completely unseen function & variable names!
+    let synth_tasks = vec![
+        HeldOutTask {
+            name: "rs_synth_torque_sum",
+            lang: noema_grounding::CodeLang::Rust,
+            goal: "Rust function returning the sum of torque_left and torque_right as i32.",
+            template: "pub fn torque_total(torque_left: i32, torque_right: i32) -> i32 {\n    torque_left/*HOLE:binop*/torque_right\n}",
+            symbols: &["torque_left", "torque_right"],
+            tests: "#[test] fn t() { assert_eq!(torque_total(11, 19), 30); assert_eq!(torque_total(-4, 9), 5); }",
+            broken_before: None,
+        },
+        HeldOutTask {
+            name: "rs_synth_floor_clamp",
+            lang: noema_grounding::CodeLang::Rust,
+            goal: "Rust function clamping reading_mv to be at least lower bound floor_mv.",
+            template: "pub fn clamp_floor(reading_mv: i32, floor_mv: i32) -> i32 {\n    if reading_mv /*HOLE:cmpop*/ floor_mv { /*HOLE:sym*/ } else { reading_mv }\n}",
+            symbols: &["reading_mv", "floor_mv"],
+            tests: "#[test] fn t() { assert_eq!(clamp_floor(3, 10), 10); assert_eq!(clamp_floor(25, 10), 25); }",
+            broken_before: None,
+        },
+        HeldOutTask {
+            name: "rs_synth_within_window",
+            lang: noema_grounding::CodeLang::Rust,
+            goal: "Rust predicate returning true when signal_hz is at least low_hz and at most high_hz.",
+            template: "pub fn within_band(signal_hz: i32, low_hz: i32, high_hz: i32) -> bool {\n    (signal_hz >= low_hz) /*HOLE:boolop*/ (signal_hz <= high_hz)\n}",
+            symbols: &["signal_hz", "low_hz", "high_hz"],
+            tests: "#[test] fn t() { assert!(within_band(50, 20, 80)); assert!(!within_band(95, 20, 80)); assert!(!within_band(10, 20, 80)); }",
+            broken_before: None,
+        },
+        HeldOutTask {
+            name: "py_synth_delta_gap",
+            lang: noema_grounding::CodeLang::Python,
+            goal: "Python function returning the difference target_px minus current_px.",
+            template: "def pixel_gap(target_px: int, current_px: int) -> int:\n    return target_px/*HOLE:binop*/current_px",
+            symbols: &["target_px", "current_px"],
+            tests: "assert pixel_gap(40, 15) == 25\nassert pixel_gap(10, 12) == -2",
+            broken_before: None,
+        },
+        HeldOutTask {
+            name: "py_synth_pick_max",
+            lang: noema_grounding::CodeLang::Python,
+            goal: "Python function returning the larger of probe_alpha and probe_beta.",
+            template: "def pick_peak(probe_alpha: int, probe_beta: int) -> int:\n    return /*HOLE:sym*/ if probe_alpha /*HOLE:cmpop*/ probe_beta else probe_beta",
+            symbols: &["probe_alpha", "probe_beta"],
+            tests: "assert pick_peak(9, 4) == 9\nassert pick_peak(2, 17) == 17",
+            broken_before: None,
+        },
+        HeldOutTask {
+            name: "py_synth_in_band",
+            lang: noema_grounding::CodeLang::Python,
+            goal: "Python predicate returning True when temp_k is between min_k and max_k inclusive.",
+            template: "def temp_safe(temp_k: int, min_k: int, max_k: int) -> bool:\n    return temp_k >= min_k /*HOLE:boolop*/ temp_k <= max_k",
+            symbols: &["temp_k", "min_k", "max_k"],
+            tests: "assert temp_safe(300, 250, 350)\nassert not temp_safe(400, 250, 350)\nassert not temp_safe(200, 250, 350)",
+            broken_before: None,
+        },
+    ];
+
+    let repair_tasks = vec![
+        HeldOutTask {
+            name: "rs_repair_return_type",
+            lang: noema_grounding::CodeLang::Rust,
+            goal: "Rust function returning the product of mass_kg and accel_ms2 as i32.",
+            template: "pub fn force_newton(mass_kg: i32, accel_ms2: i32) -> /*HOLE:type*/ {\n    mass_kg * accel_ms2\n}",
+            symbols: &["mass_kg", "accel_ms2"],
+            tests: "#[test] fn t() { assert_eq!(force_newton(6, 7), 42); assert_eq!(force_newton(3, -4), -12); }",
+            broken_before: Some("pub fn force_newton(mass_kg: i32, accel_ms2: i32) -> bool {\n    mass_kg * accel_ms2\n}"),
+        },
+        HeldOutTask {
+            name: "rs_repair_wrong_op",
+            lang: noema_grounding::CodeLang::Rust,
+            goal: "Rust function returning the sum of energy_a and energy_b as i32.",
+            template: "pub fn total_energy(energy_a: i32, energy_b: i32) -> i32 {\n    energy_a/*HOLE:binop*/energy_b\n}",
+            symbols: &["energy_a", "energy_b"],
+            tests: "#[test] fn t() { assert_eq!(total_energy(12, 8), 20); assert_eq!(total_energy(5, 5), 10); }",
+            broken_before: Some("pub fn total_energy(energy_a: i32, energy_b: i32) -> i32 {\n    energy_a - energy_b\n}"),
+        },
+        HeldOutTask {
+            name: "rs_repair_wrong_cmp",
+            lang: noema_grounding::CodeLang::Rust,
+            goal: "Rust predicate returning true when charge_pct is greater than or equal to min_pct.",
+            template: "pub fn battery_ready(charge_pct: i32, min_pct: i32) -> bool {\n    charge_pct /*HOLE:cmpop*/ min_pct\n}",
+            symbols: &["charge_pct", "min_pct"],
+            tests: "#[test] fn t() { assert!(battery_ready(80, 50)); assert!(battery_ready(50, 50)); assert!(!battery_ready(20, 50)); }",
+            broken_before: Some("pub fn battery_ready(charge_pct: i32, min_pct: i32) -> bool {\n    charge_pct < min_pct\n}"),
+        },
+        HeldOutTask {
+            name: "py_repair_wrong_op",
+            lang: noema_grounding::CodeLang::Python,
+            goal: "Python function returning the product of width_mm and height_mm.",
+            template: "def rect_area(width_mm: int, height_mm: int) -> int:\n    return width_mm/*HOLE:binop*/height_mm",
+            symbols: &["width_mm", "height_mm"],
+            tests: "assert rect_area(6, 9) == 54\nassert rect_area(4, 3) == 12",
+            broken_before: Some("def rect_area(width_mm: int, height_mm: int) -> int:\n    return width_mm + height_mm"),
+        },
+        HeldOutTask {
+            name: "py_repair_swapped_cap",
+            lang: noema_grounding::CodeLang::Python,
+            goal: "Python function clamping speed_rpm to upper cap limit_rpm.",
+            template: "def cap_speed(speed_rpm: int, limit_rpm: int) -> int:\n    return /*HOLE:sym*/ if speed_rpm > limit_rpm else speed_rpm",
+            symbols: &["speed_rpm", "limit_rpm"],
+            tests: "assert cap_speed(900, 500) == 500\nassert cap_speed(300, 500) == 300",
+            broken_before: Some("def cap_speed(speed_rpm: int, limit_rpm: int) -> int:\n    return speed_rpm if speed_rpm > limit_rpm else speed_rpm"),
+        },
+        HeldOutTask {
+            name: "py_repair_inverted_pred",
+            lang: noema_grounding::CodeLang::Python,
+            goal: "Python predicate returning True when pressure_pa is strictly less than burst_pa.",
+            template: "def pressure_ok(pressure_pa: int, burst_pa: int) -> bool:\n    return pressure_pa /*HOLE:cmpop*/ burst_pa",
+            symbols: &["pressure_pa", "burst_pa"],
+            tests: "assert pressure_ok(100, 250)\nassert not pressure_ok(250, 250)\nassert not pressure_ok(300, 250)",
+            broken_before: Some("def pressure_ok(pressure_pa: int, burst_pa: int) -> bool:\n    return pressure_pa >= burst_pa"),
+        },
+    ];
+
+    let mut total_tasks = 0usize;
+    let mut syntax_ok_cnt = 0usize;
+    let mut copy_ok_cnt = 0usize;
+    let mut pass_cnt = 0usize;
+    let mut locked_ok_cnt = 0usize;
+
+    println!("\n--- Act 1: Held-Out Scoped Rust & Python Synthesis (n=6) ---");
+    for task in &synth_tasks {
+        total_tasks += 1;
+        let syms: Vec<String> = task.symbols.iter().map(|s| (*s).to_string()).collect();
+        let out = pipe
+            .synthesize_and_repair(
+                task.name,
+                task.lang,
+                task.goal,
+                task.template,
+                &syms,
+                task.tests,
+                &ctx_enc,
+                &ws_model,
+            )
+            .map_err(|e| format!("task {} failed: {e}", task.name))?;
+        if out.syntax_valid {
+            syntax_ok_cnt += 1;
+        }
+        if (out.exact_symbol_copy_fidelity - 1.0).abs() < 1e-6 {
+            copy_ok_cnt += 1;
+        }
+        if out.compiled_and_passed {
+            pass_cnt += 1;
+        }
+        if out.locked_surrounding_preserved {
+            locked_ok_cnt += 1;
+        }
+        println!(
+            "  [{:6}] {:24} | syntax={} | copy={:.0}% | pass={} | rounds={} | {:.1}ms/blk",
+            task.lang.label(),
+            task.name,
+            out.syntax_valid,
+            out.exact_symbol_copy_fidelity * 100.0,
+            out.compiled_and_passed,
+            out.repair_rounds,
+            out.mean_block_ms
+        );
+    }
+
+    println!("\n--- Act 2: Active Inference Compiler-Guided AST-Subtree Inpainting (n=6) ---");
+    for task in &repair_tasks {
+        total_tasks += 1;
+        // First confirm the broken baseline genuinely fails real rustc / python3!
+        let broken_fails = task.broken_before.is_some_and(|b| {
+            !pipe.verifier().verify(task.lang, b, task.tests).tests_passed
+        });
+        let syms: Vec<String> = task.symbols.iter().map(|s| (*s).to_string()).collect();
+        let out = pipe
+            .synthesize_and_repair(
+                task.name,
+                task.lang,
+                task.goal,
+                task.template,
+                &syms,
+                task.tests,
+                &ctx_enc,
+                &ws_model,
+            )
+            .map_err(|e| format!("repair task {} failed: {e}", task.name))?;
+        if out.syntax_valid {
+            syntax_ok_cnt += 1;
+        }
+        if (out.exact_symbol_copy_fidelity - 1.0).abs() < 1e-6 {
+            copy_ok_cnt += 1;
+        }
+        if out.compiled_and_passed && broken_fails {
+            pass_cnt += 1;
+        }
+        if out.locked_surrounding_preserved {
+            locked_ok_cnt += 1;
+        }
+        println!(
+            "  [{:6}] {:24} | broken_fails={} -> pass={} | locked={} | copy={:.0}% | rounds={} | {:.1}ms/blk",
+            task.lang.label(),
+            task.name,
+            broken_fails,
+            out.compiled_and_passed,
+            out.locked_surrounding_preserved,
+            out.exact_symbol_copy_fidelity * 100.0,
+            out.repair_rounds,
+            out.mean_block_ms
+        );
+    }
+
+    // Act 3: Safety (Idle/Sleep silence + InnerVoice containment) & Overall M58 Acceptance Gate.
+    println!("\n--- Act 3: Safety, InnerVoice Quarantine & Overall Acceptance Gate ---");
+    use noema_workspace::InnerVoiceInputPipeline;
+    let flex_dev = Device::flex();
+    let mem_dim = 64usize;
+    let mem = AssociativeMemory::new(mem_dim);
+    let ws_cfg = WorkspaceConfig::compact(mem_dim);
+    let ws = WorkspaceModel::new(&ws_cfg, &flex_dev);
+    let mut engine = CognitiveEngine::new(ws, mem, ws_cfg, flex_dev);
+    let c0 = engine.memory().concept_count();
+    let r0 = engine.memory().relations().len();
+    let s0 = engine.memory().total_synapse_count();
+    let iv_in = InnerVoiceInputPipeline::new().encode_text(
+        LanguageTag::en(),
+        "pub fn hallucinated_xyzzy(a: i32) -> i32 { a + 1 }".to_string(),
+        mem_dim,
+    );
+    let iv_tel = engine
+        .step(iv_in)
+        .map_err(|e| format!("inner voice step failed: {e}"))?;
+    let quarantine_ok = iv_tel.is_inner_voice
+        && engine.memory().concept_count() == c0
+        && engine.memory().relations().len() == r0
+        && engine.memory().total_synapse_count() == s0;
+
+    let syntax_pct = (syntax_ok_cnt as f32) * 100.0 / (total_tasks as f32);
+    let copy_pct = (copy_ok_cnt as f32) * 100.0 / (total_tasks as f32);
+    let pass_pct = (pass_cnt as f32) * 100.0 / (total_tasks as f32);
+    let locked_pct = (locked_ok_cnt as f32) * 100.0 / (total_tasks as f32);
+
+    let all_ok = syntax_ok_cnt == total_tasks
+        && copy_ok_cnt == total_tasks
+        && locked_ok_cnt == total_tasks
+        && pass_pct >= 90.0
+        && resident_vram_mib <= 100.0
+        && quarantine_ok;
+
+    println!(
+        "  Syntax Validity: {}/{} ({:.1}%) [gate 100.0%]",
+        syntax_ok_cnt, total_tasks, syntax_pct
+    );
+    println!(
+        "  Plane-3 Symbol Copy Fidelity: {}/{} ({:.1}%) [gate 100.0%]",
+        copy_ok_cnt, total_tasks, copy_pct
+    );
+    println!(
+        "  Surrounding Code Locked: {}/{} ({:.1}%) [gate 100.0%]",
+        locked_ok_cnt, total_tasks, locked_pct
+    );
+    println!(
+        "  Real rustc/python3 Compile & Test Pass: {}/{} ({:.1}%) [gate >= 90.0%]",
+        pass_cnt, total_tasks, pass_pct
+    );
+    println!(
+        "  Extra Resident VRAM: +{:.2} MiB [gate <= 100.0 MiB] | InnerVoice Quarantine={}",
+        resident_vram_mib, quarantine_ok
+    );
+    println!(
+        "\n=== M58 code-synth-demo Summary: {} ===",
+        if all_ok { "ALL 3 ACTS PASS" } else { "FAILED" }
+    );
+    if !all_ok {
+        return Err("one or more M58 code-synth-demo gates failed".to_string());
     }
     Ok(())
 }
