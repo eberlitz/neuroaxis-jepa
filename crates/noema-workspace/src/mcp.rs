@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use noema_core::{
     CognitiveAction, LanguageTag, PolicyActionKind, SensoryInput, ThoughtState,
 };
+use noema_grounding::CodeLang;
 use noema_memory::IngestionCursorStore;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -309,6 +310,40 @@ fn tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }),
         },
+        ToolDef {
+            name: "synthesize_code",
+            description: "Synthesize a scoped Rust or Python AST-hole template using Noema's native BD3-LM CodeVocoder + sandboxed rustc/python3 verification (requires daemon started with --code-vocoder).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "lang": { "type": "string", "enum": ["rust", "python"], "description": "Target language (`rust` or `python`)." },
+                    "goal": { "type": "string", "description": "Natural-language specification of the function body to synthesize." },
+                    "template_src": { "type": "string", "description": "Source template containing a scoped AST hole (e.g. `/*HOLE:expr_body:16*/`)." },
+                    "symbol_table": { "type": "array", "items": { "type": "string" }, "description": "In-scope variable identifiers for Plane-3 verbatim copy." },
+                    "test_harness": { "type": "string", "description": "Optional Rust `#[test]` or Python assertions to verify synthesis." },
+                    "task_name": { "type": "string", "description": "Optional label for telemetry." }
+                },
+                "required": ["lang", "goal", "template_src"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDef {
+            name: "repair_code",
+            description: "Auto-localize and repair a failing scoped Rust or Python function using Noema's native BD3-LM CodeVocoder + sandboxed compiler diagnostics (requires daemon started with --code-vocoder).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "lang": { "type": "string", "enum": ["rust", "python"], "description": "Target language (`rust` or `python`)." },
+                    "goal": { "type": "string", "description": "Intended specification of the function." },
+                    "broken_code": { "type": "string", "description": "Raw broken function source (no manual holes required)." },
+                    "symbol_table": { "type": "array", "items": { "type": "string" }, "description": "In-scope variable identifiers for Plane-3 verbatim copy." },
+                    "test_harness": { "type": "string", "description": "Optional Rust `#[test]` or Python assertions that trigger failure diagnostics." },
+                    "task_name": { "type": "string", "description": "Optional label for telemetry." }
+                },
+                "required": ["lang", "goal", "broken_code"],
+                "additionalProperties": false
+            }),
+        },
     ];
 
     defs.into_iter()
@@ -595,6 +630,8 @@ impl NoemaMcpProxy {
             "trigger_sleep" => self.tool_trigger_sleep(args),
             "save_checkpoint" => self.tool_save_checkpoint(),
             "daemon_control" => self.tool_daemon_control(args),
+            "synthesize_code" => self.tool_synthesize_code(args),
+            "repair_code" => self.tool_repair_code(args),
             other => Err(format!("unknown tool `{other}`")),
         }
     }
@@ -914,6 +951,70 @@ impl NoemaMcpProxy {
         }))
     }
 
+    fn tool_synthesize_code(&mut self, args: Value) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        struct SynthArgs {
+            lang: String,
+            goal: String,
+            template_src: String,
+            #[serde(default)]
+            symbol_table: Vec<String>,
+            #[serde(default)]
+            test_harness: String,
+            #[serde(default)]
+            task_name: Option<String>,
+        }
+        let parsed: SynthArgs =
+            serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+        let lang = parse_code_lang(&parsed.lang)?;
+        let task_name = parsed
+            .task_name
+            .unwrap_or_else(|| "mcp_synthesize".to_string());
+        let outcome = self.with_client(|c| {
+            c.synthesize_code(
+                task_name.clone(),
+                lang,
+                parsed.goal.clone(),
+                parsed.template_src.clone(),
+                parsed.symbol_table.clone(),
+                parsed.test_harness.clone(),
+            )
+        })?;
+        Ok(json!({ "outcome": outcome }))
+    }
+
+    fn tool_repair_code(&mut self, args: Value) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        struct RepairArgs {
+            lang: String,
+            goal: String,
+            broken_code: String,
+            #[serde(default)]
+            symbol_table: Vec<String>,
+            #[serde(default)]
+            test_harness: String,
+            #[serde(default)]
+            task_name: Option<String>,
+        }
+        let parsed: RepairArgs =
+            serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+        let lang = parse_code_lang(&parsed.lang)?;
+        let task_name = parsed
+            .task_name
+            .unwrap_or_else(|| "mcp_repair".to_string());
+        let outcome = self.with_client(|c| {
+            c.repair_code(
+                task_name.clone(),
+                lang,
+                parsed.goal.clone(),
+                parsed.broken_code.clone(),
+                parsed.symbol_table.clone(),
+                parsed.test_harness.clone(),
+            )
+        })?;
+        Ok(json!({ "outcome": outcome }))
+    }
+
     fn tool_daemon_control(&mut self, args: Value) -> Result<Value, String> {
         let parsed: DaemonControlArgs =
             serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
@@ -1038,10 +1139,29 @@ fn format_status_line(st: &DaemonStatus) -> String {
         .worst_domain_retention
         .map(|v| format!("{v:.3}"))
         .unwrap_or_else(|| "-".to_string());
+    let j1_state = if st.jepa1_snapshot.dormant {
+        "dormant"
+    } else {
+        "active"
+    };
+    let tv_state = if st.enable_text_vocoder { "on" } else { "off" };
+    let cv_state = if st.enable_code_vocoder || e.has_code_vocoder {
+        "on"
+    } else {
+        "off"
+    };
     format!(
-        "epoch={} | sleeps={} | concepts={} (nameless={}, merged={}, quar={}) | rb={} worst_dom={:?}:{} | active={:?} | pending={} done={} items={} | step={:.2}ms | rss={:.1}MiB vram={:.2}MiB",
+        "epoch={} | sleeps={} | core={}({}s,{:?},T={}) | jepa1={}(ticks={}) | vocoders=text:{},code:{} | concepts={} (nameless={}, merged={}, quar={}) | rb={} worst_dom={:?}:{} | active={:?} | pending={} done={} items={} | step={:.2}ms | rss={:.1}MiB vram={:.2}MiB",
         e.epoch,
         e.sleep_cycles,
+        e.workspace_profile,
+        e.num_slots,
+        e.execution_mode,
+        e.last_think_steps,
+        j1_state,
+        st.jepa1_snapshot.ticks,
+        tv_state,
+        cv_state,
         e.concepts,
         e.nameless,
         e.merged,
@@ -1057,6 +1177,14 @@ fn format_status_line(st: &DaemonStatus) -> String {
         st.rss_mib,
         e.vram_mib,
     )
+}
+
+fn parse_code_lang(raw: &str) -> Result<CodeLang, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "rust" | "rs" => Ok(CodeLang::Rust),
+        "python" | "py" => Ok(CodeLang::Python),
+        other => Err(format!("unsupported lang '{other}' (expected rust|python)")),
+    }
 }
 
 fn format_thought_summary(thought: &ThoughtState) -> Value {
@@ -1392,6 +1520,8 @@ mod tests {
             "trigger_sleep",
             "save_checkpoint",
             "daemon_control",
+            "synthesize_code",
+            "repair_code",
         ] {
             assert!(
                 tool_names.contains(&expected),
@@ -1657,6 +1787,31 @@ mod tests {
             .expect("resource text");
         let res_json: Value = serde_json::from_str(res_text).expect("valid resource JSON");
         assert_eq!(res_json["daemon_running"], true);
+
+        // Calling synthesize_code without --code-vocoder returns a clean tool error without panicking.
+        let code_err = parse_reply(
+            &mut proxy,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 15,
+                "method": "tools/call",
+                "params": {
+                    "name": "synthesize_code",
+                    "arguments": {
+                        "lang": "rust",
+                        "goal": "return sum of a and b",
+                        "template_src": "fn add(a: i32, b: i32) -> i32 { /*HOLE:expr_body:16*/ }",
+                        "symbol_table": ["a", "b"]
+                    }
+                }
+            }),
+        );
+        assert_eq!(code_err["result"]["isError"], true);
+        assert!(
+            code_err["result"]["content"][0]["text"]
+                .as_str()
+                .is_some_and(|m| m.contains("CodeVocoder"))
+        );
 
         // Clean shutdown via MCP control tool, wait for daemon thread exit, verify offline fallback.
         let sd = parse_tool_payload(&parse_reply(

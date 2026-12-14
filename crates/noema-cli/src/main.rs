@@ -176,8 +176,8 @@ fn print_usage() {
     println!("  noema inner-voice-demo [--concepts M]              Run M24 source-tagged guarded ModalityId(\"inner_voice\") recall priming & containment demo");
     println!("  noema plan-demo [--steps N] [--concepts M] [--talker-url URL|--talker-sock PATH] Run M25a hierarchical H>1 quasimetric planner & stall-breaker demo");
     println!("  noema eval [--session DIR] [--concepts M] [--full] [--mujoco] [--mujoco-only] [--mujoco-100k] [--mujoco-episodes N] [--mujoco-tasks LIST] [--json PATH] [--compare BASE.json] [--skip-perceptual] [--skip-external] [--skip-extended] [--skip-frontier] Run repeatable cognitive, Suite I/J & 3-tier comparative eval scorecard");
-    println!("  noema chat [--lang en|pt] [--concepts M] [--session DIR] [--starter] [--attach SOCK] [--talker-url URL|--talker-sock PATH] [--talker-model M] [--inner-voice] Interactive REPL / daemon attach");
-    println!("  noema daemon [--session DIR] [--socket PATH] [--hz F] [--curriculum] [--voice] [--mic] [--talker-url URL|--talker-sock PATH] [--inner-voice] ... Always-on multimodal service");
+    println!("  noema chat [--lang en|pt] [--concepts M] [--session DIR] [--starter] [--attach SOCK] [--vocoder] [--code-vocoder] [--talker-url URL|--talker-sock PATH] [--talker-model M] [--inner-voice] Interactive REPL / daemon attach");
+    println!("  noema daemon [--session DIR] [--socket PATH] [--hz F] [--curriculum] [--voice] [--mic] [--vocoder] [--code-vocoder] [--talker-url URL|--talker-sock PATH] [--inner-voice] ... Always-on multimodal service");
     println!("  noema mcp [--socket PATH] [--session DIR]      Run zero-GPU JSON-RPC 2.0 MCP proxy over stdio");
     println!("  noema ui [--bind ADDR] [--socket PATH] [--session DIR] [--duration-secs N] Run M35 zero-GPU web thinking-flow cockpit (0 MiB VRAM)");
     println!("  noema ui-demo                                  Run M35 5-act zero-GPU web cockpit HTTP/SSE/IPC verification demo");
@@ -5007,6 +5007,9 @@ fn print_chat_help() {
     println!("  /good | /bad                   Reinforce (+) or penalize (-) last policy choice for next sleep");
     println!("  /prefer <ruminate|focus|store|respond>  Teach preferred action on the previous context");
     println!("  /stats                         Show memory graph, plasticity & engine stats");
+    println!("  /vocoder                       Show native TextVocoder & CodeVocoder status/stats");
+    println!("  /code <rust|python> <goal> | <sym1,sym2> | <template> [| <tests>]  Synthesize AST hole");
+    println!("  /repair <rust|python> <goal> | <sym1,sym2> | <code_or_path> [| <tests>]  Auto-repair code");
     println!("  /save                          Persist live session (memory.cbor + frame_learner.json)");
     println!("  /help                          Show this help");
     println!("  noema chat [--lang en|pt] [--concepts M]       (default 30,000 cached WordNet concepts)");
@@ -6722,6 +6725,8 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
     let enable_system1 = !args.iter().any(|a| a == "--no-system1");
     let enable_mic = args.iter().any(|a| a == "--mic");
     let enable_voice = args.iter().any(|a| a == "--voice");
+    let enable_vocoder = args.iter().any(|a| a == "--vocoder");
+    let enable_code_vocoder = args.iter().any(|a| a == "--code-vocoder");
     let prefetch_workers = parse_usize_flag(args, "--prefetch-workers", 4)?.clamp(1, 4);
 
     let mut initial_jobs = Vec::new();
@@ -6814,12 +6819,16 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
     cfg.enable_system1 = enable_system1;
     cfg.enable_mic = enable_mic;
     cfg.enable_voice_output = enable_voice;
+    cfg.enable_text_vocoder = enable_vocoder;
+    cfg.enable_code_vocoder = enable_code_vocoder;
     cfg.prefetch_workers = prefetch_workers;
 
     println!(
-        "Starting `noema daemon` (resumed={resumed}, concepts={}, dim={dim}, tick_hz={:.1}, neural_encoders=[vision:{has_vis_enc}, audio:{has_aud_enc}], interleave={}, dropout={:.2}, host_fast_path={}, prefetch_workers={}, inner_voice={}, talker={})",
+        "Starting `noema daemon` (resumed={resumed}, concepts={}, dim={dim}, tick_hz={:.1}, neural_encoders=[vision:{has_vis_enc}, audio:{has_aud_enc}], vocoders=[text:{}, code:{}], interleave={}, dropout={:.2}, host_fast_path={}, prefetch_workers={}, inner_voice={}, talker={})",
         engine.memory().concept_count(),
         cfg.tick_hz,
+        cfg.enable_text_vocoder,
+        cfg.enable_code_vocoder,
         cfg.interleave_jobs,
         cfg.modality_dropout_prob,
         cfg.use_host_fast_path,
@@ -7307,11 +7316,71 @@ fn run_daemon_demo(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_chat_code_command(
+    rest: &str,
+    allow_file_path: bool,
+) -> Result<(noema_grounding::CodeLang, String, Vec<String>, String, String), String> {
+    let mut parts = rest.splitn(4, '|').map(str::trim);
+    let head = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "usage: /code <rust|python> <goal> | <sym1,sym2> | <code_or_template> [| <tests>]".to_string())?;
+    let mut head_iter = head.splitn(2, char::is_whitespace);
+    let lang_tok = head_iter.next().unwrap_or("");
+    let goal = head_iter.next().unwrap_or("").trim().to_string();
+    if goal.is_empty() {
+        return Err("missing goal after language (`rust` or `python`)".to_string());
+    }
+    let lang = match lang_tok.to_ascii_lowercase().as_str() {
+        "rust" | "rs" => noema_grounding::CodeLang::Rust,
+        "python" | "py" => noema_grounding::CodeLang::Python,
+        other => return Err(format!("unsupported language '{other}' (use rust|python)")),
+    };
+    let syms_raw = parts.next().unwrap_or("");
+    let symbols: Vec<String> = syms_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    let code_raw = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing code/template section after second `|`".to_string())?;
+    let code = if allow_file_path && Path::new(code_raw).is_file() {
+        fs::read_to_string(code_raw)
+            .map_err(|e| format!("failed reading code file '{code_raw}': {e}"))?
+    } else {
+        code_raw.replace("\\n", "\n")
+    };
+    let tests = parts.next().unwrap_or("").replace("\\n", "\n");
+    Ok((lang, goal, symbols, code, tests))
+}
+
+fn print_code_outcome(out: &noema_workspace::CodeSynthesisOutcome) {
+    println!(
+        "  [CodeVocoder/{:?}] pass={} (r1={}) | syntax={} | copy_fid={:.2} | locked={} | rounds={} | {:.1} ms/blk",
+        out.lang,
+        out.compiled_and_passed,
+        out.round1_passed,
+        out.syntax_valid,
+        out.exact_symbol_copy_fidelity,
+        out.locked_surrounding_preserved,
+        out.repair_rounds,
+        out.mean_block_ms,
+    );
+    println!("{}", out.final_code);
+    if !out.last_diagnostic.is_empty() && !out.compiled_and_passed {
+        println!("  [diag] {}", out.last_diagnostic);
+    }
+}
+
 fn run_chat(args: &[String]) -> Result<(), String> {
     let lang_arg = parse_string_flag(args, "--lang")?.unwrap_or_else(|| "en".to_string());
     let talker_endpoint = parse_talker_endpoint_flags(args)?;
     let enable_inner_voice = args.iter().any(|a| a == "--inner-voice");
     let enable_vocoder = args.iter().any(|a| a == "--vocoder");
+    let enable_code_vocoder = args.iter().any(|a| a == "--code-vocoder");
     if let Some(socket_arg) = parse_string_flag(args, "--attach")? {
         return run_chat_attached(Path::new(&socket_arg), &lang_arg, talker_endpoint);
     }
@@ -7371,10 +7440,28 @@ fn run_chat(args: &[String]) -> Result<(), String> {
     } else {
         None
     };
+    let mut native_code_vocoder = if enable_code_vocoder {
+        match noema_workspace::CodeVocoderPipeline::load_from_dir(
+            noema_workspace::CodeVocoderPipelineConfig::default(),
+            &data_root.join("checkpoints"),
+            engine.workspace_config().dim,
+            engine.device().clone(),
+        ) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                println!("Warning: --code-vocoder requested but failed to load ({e}); /code and /repair unavailable.");
+                None
+            }
+        }
+    } else {
+        None
+    };
     println!(
-        "Active language: '{}' | SpeechDecoder: {} | Talker: {} | InnerVoice: {} | NeuralEncoders(vision={}, audio={}) | Session dir: {}",
+        "Active language: '{}' | SpeechDecoder: {} | Vocoders(text={}, code={}) | Talker: {} | InnerVoice: {} | NeuralEncoders(vision={}, audio={}) | Session dir: {}",
         engine.preferred_lang(),
         engine.has_speech_decoder(),
+        native_vocoder.as_ref().is_some_and(|v| v.is_loaded()),
+        native_code_vocoder.is_some(),
         talker_endpoint
             .as_ref()
             .map(|e| e.describe())
@@ -7423,6 +7510,83 @@ fn run_chat(args: &[String]) -> Result<(), String> {
                 println!("InnerVoice stats: {:?}", iv.output().stats());
             } else {
                 println!("InnerVoice: disabled (pass --inner-voice to enable guarded reflection).");
+            }
+            continue;
+        }
+        if trimmed == "/vocoder" {
+            let tv_loaded = native_vocoder.as_ref().is_some_and(|v| v.is_loaded());
+            println!(
+                "TextVocoder: {} | CodeVocoder: {} | Core: {:?} ({} slots, {:?})",
+                if tv_loaded { "loaded (BD3-LM)" } else { "off (pass --vocoder)" },
+                if let Some(ref cv) = native_code_vocoder {
+                    let s = cv.stats();
+                    format!("loaded (pass={}/{}, repairs={})", s.syntheses_passed, s.syntheses_attempted, s.total_repair_rounds)
+                } else {
+                    "off (pass --code-vocoder)".to_string()
+                },
+                engine.workspace_config().profile,
+                engine.workspace_config().num_slots,
+                engine.execution_mode(),
+            );
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/code ") {
+            let Some(ref mut cv) = native_code_vocoder else {
+                println!("CodeVocoder is disabled. Start with `noema chat --code-vocoder`.");
+                continue;
+            };
+            let Some(ctx_enc) = engine.contextual_text_encoder() else {
+                println!("ContextualTextEncoder is not loaded on this engine.");
+                continue;
+            };
+            match parse_chat_code_command(rest, false) {
+                Ok((lang, goal, syms, tmpl, tests)) => {
+                    match cv.synthesize_and_repair(
+                        "chat_code",
+                        lang,
+                        &goal,
+                        &tmpl,
+                        &syms,
+                        &tests,
+                        engine.memory(),
+                        ctx_enc,
+                        engine.model(),
+                    ) {
+                        Ok(out) => print_code_outcome(&out),
+                        Err(e) => println!("Code synthesis failed: {e}"),
+                    }
+                }
+                Err(e) => println!("{e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/repair ") {
+            let Some(ref mut cv) = native_code_vocoder else {
+                println!("CodeVocoder is disabled. Start with `noema chat --code-vocoder`.");
+                continue;
+            };
+            let Some(ctx_enc) = engine.contextual_text_encoder() else {
+                println!("ContextualTextEncoder is not loaded on this engine.");
+                continue;
+            };
+            match parse_chat_code_command(rest, true) {
+                Ok((lang, goal, syms, broken, tests)) => {
+                    match cv.repair_broken_code(
+                        "chat_repair",
+                        lang,
+                        &goal,
+                        &broken,
+                        &syms,
+                        &tests,
+                        engine.memory(),
+                        ctx_enc,
+                        engine.model(),
+                    ) {
+                        Ok(out) => print_code_outcome(&out),
+                        Err(e) => println!("Code repair failed: {e}"),
+                    }
+                }
+                Err(e) => println!("{e}"),
             }
             continue;
         }
@@ -8004,6 +8168,68 @@ fn run_chat_attached(
                 None => println!("Talker: disconnected (using native Broca v2). Pass --talker-url or --talker-sock."),
             }
             println!("InnerVoice: daemon-managed (start daemon with --inner-voice).");
+            continue;
+        }
+        if trimmed == "/vocoder" {
+            match client.status() {
+                Ok(st) => {
+                    let e = &st.engine;
+                    let cs = e.code_vocoder_stats;
+                    println!(
+                        "Daemon Vocoders: text={} | code={} (pass={}/{}, repairs={}) | Core={}({}s,{:?},T={}) | JEPA-1={} (ticks={})",
+                        st.enable_text_vocoder,
+                        st.enable_code_vocoder || e.has_code_vocoder,
+                        cs.syntheses_passed,
+                        cs.syntheses_attempted,
+                        cs.total_repair_rounds,
+                        e.workspace_profile,
+                        e.num_slots,
+                        e.execution_mode,
+                        e.last_think_steps,
+                        if st.jepa1_snapshot.dormant { "dormant" } else { "active" },
+                        st.jepa1_snapshot.ticks,
+                    );
+                }
+                Err(e) => println!("Status error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/code ") {
+            match parse_chat_code_command(rest, false) {
+                Ok((lang, goal, syms, tmpl, tests)) => {
+                    match client.synthesize_code(
+                        "chat_attach_code".to_string(),
+                        lang,
+                        goal,
+                        tmpl,
+                        syms,
+                        tests,
+                    ) {
+                        Ok(out) => print_code_outcome(&out),
+                        Err(e) => println!("Daemon code synthesis failed: {e}"),
+                    }
+                }
+                Err(e) => println!("{e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/repair ") {
+            match parse_chat_code_command(rest, true) {
+                Ok((lang, goal, syms, broken, tests)) => {
+                    match client.repair_code(
+                        "chat_attach_repair".to_string(),
+                        lang,
+                        goal,
+                        broken,
+                        syms,
+                        tests,
+                    ) {
+                        Ok(out) => print_code_outcome(&out),
+                        Err(e) => println!("Daemon code repair failed: {e}"),
+                    }
+                }
+                Err(e) => println!("{e}"),
+            }
             continue;
         }
         if trimmed == "/shutdown-daemon" {

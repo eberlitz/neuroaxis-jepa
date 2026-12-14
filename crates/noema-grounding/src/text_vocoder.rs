@@ -984,6 +984,13 @@ impl TextVocoder {
 
         for blk_idx in 0..max_blocks {
             let blk_t0 = Instant::now();
+            // For multi-block continuations (`max_blocks > 1`), reset copy-slot tracking at each
+            // new block boundary so Blocks 1..N can keep referencing grounded concepts instead of
+            // being permanently banned (`-14.0`). Single-block (`max_blocks == 1`) retains strict
+            // copy-once precision (`Act 2` 4/4 recall & precision).
+            if max_blocks > 1 {
+                used_copy_slots = [false; VOCODER_MAX_COPY_SLOTS];
+            }
             // Sliding causal prefix up to `max_prefix` (`96` tokens = 3 prior blocks).
             let pref_start = all_tokens.len().saturating_sub(max_prefix);
             let prefix_slice = &all_tokens[pref_start..];
@@ -1033,20 +1040,22 @@ impl TextVocoder {
             for slot in &mut base_bias[5..=7] {
                 *slot = -1.0e4;
             }
+            let copy_repeat_penalty = if max_blocks == 1 { -14.0f32 } else { -4.0f32 };
             for (slot, &active_f) in cm_vec.iter().enumerate() {
                 if active_f < 0.5 {
                     base_bias[BPE_COPY_BASE_ID as usize + slot] = -1.0e4;
                 } else if used_copy_slots[slot] {
-                    base_bias[BPE_COPY_BASE_ID as usize + slot] = -14.0;
+                    base_bias[BPE_COPY_BASE_ID as usize + slot] = copy_repeat_penalty;
                 }
             }
-            // Cross-block trailing repetition damping on content tokens.
-            if cfg.repetition_penalty > 1.0 && !all_tokens.is_empty() {
-                let tail_start = all_tokens.len().saturating_sub(16);
+            // Cross-block trailing repetition damping on non-special content tokens to prevent
+            // multi-block filler loops (`blk_idx > 0`).
+            if cfg.repetition_penalty > 1.0 && blk_idx > 0 && !all_tokens.is_empty() {
+                let tail_start = all_tokens.len().saturating_sub(10);
                 for &prev_tok in &all_tokens[tail_start..] {
                     let tid = prev_tok as usize;
-                    if tid < v_size && !is_dup_exempt(prev_tok) && prev_tok >= 272 {
-                        base_bias[tid] -= 1.0;
+                    if tid < v_size && !is_dup_exempt(prev_tok) && prev_tok >= 256 {
+                        base_bias[tid] -= 1.5;
                     }
                 }
             }
@@ -1064,7 +1073,7 @@ impl TextVocoder {
                     break;
                 }
                 total_denoise_steps += 1;
-                let noise_t = ((max_steps - step) as f32 / (max_steps as f32)).clamp(0.05, 1.0);
+                let noise_t = (remaining as f32 / blk as f32).clamp(0.05, 1.0);
                 let act_i32: Vec<i32> = active.iter().map(|&id| id as i32).collect();
                 let act_t =
                     Tensor::<2, Int>::from_data(TensorData::new(act_i32, [1, blk]), &infer_dev);
@@ -1087,7 +1096,7 @@ impl TextVocoder {
                     let mut step_bias = base_bias.clone();
                     for (slot, &used) in used_copy_slots.iter().enumerate() {
                         if used {
-                            step_bias[BPE_COPY_BASE_ID as usize + slot] = -14.0;
+                            step_bias[BPE_COPY_BASE_ID as usize + slot] = copy_repeat_penalty;
                         }
                     }
                     for (p, &tok) in active.iter().enumerate() {
@@ -1096,7 +1105,7 @@ impl TextVocoder {
                             if tid >= BPE_COPY_BASE_ID as usize
                                 && tid < (BPE_COPY_BASE_ID as usize + c_slots)
                             {
-                                step_bias[tid] = -14.0;
+                                step_bias[tid] = copy_repeat_penalty;
                             } else if cfg.repetition_penalty > 1.0
                                 && tid >= 16
                                 && tid < v_size
@@ -1113,7 +1122,7 @@ impl TextVocoder {
                     (copy_out, zeros_pre_copy.as_ref(), zeros_post_copy.as_ref())
                 {
                     let copy_boost = activation::sigmoid(cg_logits_t)
-                        * cs_logits_t.clamp(-6.0, 6.0).mul_scalar(cfg.copy_gate_boost);
+                        * activation::softmax(cs_logits_t, 2).mul_scalar(cfg.copy_gate_boost);
                     let copy_boost_full =
                         Tensor::cat(vec![z_pre.clone(), copy_boost, z_post.clone()], 2);
                     v_logits_t + bias_t + copy_boost_full
@@ -2289,5 +2298,40 @@ mod tests {
             .expect("reload checkpoint");
         assert_eq!(voc.param_count(), reloaded.param_count());
         let _ = std::fs::remove_file(&ckpt);
+    }
+
+    #[test]
+    fn generate_blocks_multi_block_resets_copy_slots_and_stays_finite() {
+        let device = Device::flex();
+        device.seed(5804);
+        let cfg = TextVocoderConfig::tiny_for_test();
+        let voc = TextVocoder::new(&cfg, &device);
+        let bpe = ByteBpeTokenizer::byte_only();
+        let slots = vec![vec![0.1f32; cfg.slot_dim]; 4];
+        let cond = build_vocoder_cond_vec(
+            VOCODER_LANG_EN,
+            VOCODER_INTENT_STATEMENT,
+            0.1,
+            0.2,
+            0.0,
+            0.2,
+            0.2,
+            0.0,
+            0.1,
+        );
+        let copy_keys = vec![vec![0.2f32; cfg.slot_dim], vec![-0.2f32; cfg.slot_dim]];
+        let copy_spans = vec!["water".to_string(), "liquid".to_string()];
+        let dec_cfg = VocoderDecodeConfig {
+            max_blocks: 3,
+            min_blocks: 2,
+            denoise_steps: 4,
+            ..Default::default()
+        };
+        let res = voc
+            .generate_blocks(&bpe, &slots, &cond, &copy_keys, &copy_spans, &dec_cfg, &device)
+            .expect("multi-block generate_blocks");
+        assert!(res.all_finite);
+        assert!(res.blocks_generated >= 2);
+        assert!(res.blocks_generated <= 3);
     }
 }

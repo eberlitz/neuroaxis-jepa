@@ -159,13 +159,21 @@ struct VocoderBlockSample {
     is_grounded: bool,
 }
 
+/// Full-avalanche 64-bit SplitMix64 PRNG (eliminates low-bit Knuth LCG periodicity).
+#[inline]
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 fn deterministic_shuffle<T>(items: &mut [T], seed: u64) {
     let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
     for i in (1..items.len()).rev() {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        let j = (state as usize) % (i + 1);
+        let r = splitmix64_next(&mut state);
+        let j = (r as usize) % (i + 1);
         items.swap(i, j);
     }
 }
@@ -530,20 +538,45 @@ fn build_grounded_bilingual_and_copy_docs(
         }
 
         // Emit grounded multi-block (3-4 blocks, >= 96 tokens) EN/PT knowledge paragraphs for
-        // the first 800 multi-relation concepts so multi-block continuation stays fluent & grounded!
-        if idx < 800 && en_multi_clauses.len() >= 2 {
+        // the first 2,400 multi-relation concepts across 4 varied EN & 4 varied PT narrative
+        // templates (SplitMix64 selection) so multi-block continuations stay fluent & grounded!
+        if idx < 2_400 && en_multi_clauses.len() >= 2 {
+            let mut para_rng = seed ^ ((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let tpl = (splitmix64_next(&mut para_rng) as usize) % 4;
             let def_en = clean_def
                 .as_deref()
-                .map(|d| format!("In semantic memory, {clean_en} is defined as {d}. "))
-                .unwrap_or_else(|| format!("In semantic memory, {clean_en} is a grounded concept with verified relations. "));
-            let en_para = format!(
-                "{def_en}{} These verified relations connect {clean_en} across active working memory slots without relying on an external language model. When queried in new contexts, {clean_en} retains consistent links to its category, properties, and usage while keeping low epistemic dispersion across blocks.",
-                en_multi_clauses.join(" ")
-            );
-            let pt_para = format!(
-                "Na memória semântica, {clean_pt} é um conceito aterrado com relações verificadas. {} Essas relações verificadas conectam {clean_pt} nos espaços ativos da memória de trabalho sem depender de um modelo de linguagem externo. Em novos contextos, {clean_pt} mantém vínculos consistentes com sua categoria, propriedades e uso.",
-                pt_multi_clauses.join(" ")
-            );
+                .map(|d| format!("{clean_en} is defined as {d}."))
+                .unwrap_or_else(|| format!("{clean_en} is a grounded concept with verified relations."));
+            let joined_en = en_multi_clauses.join(" ");
+            let joined_pt = pt_multi_clauses.join(" ");
+            let en_para = match tpl {
+                0 => format!(
+                    "In semantic memory, {def_en} {joined_en} These verified relations connect {clean_en} across active working memory slots without relying on an external language model. When queried in new contexts, {clean_en} retains consistent links to its category, properties, and usage while keeping low epistemic dispersion across blocks."
+                ),
+                1 => format!(
+                    "Concept overview for {clean_en}: {def_en} Looking at its structural neighborhood, {joined_en} Across multi-step reasoning, {clean_en} remains anchored to its semantic neighbors and lexical bindings so every continuation preserves factual consistency."
+                ),
+                2 => format!(
+                    "What we know about {clean_en} starts with its core meaning: {def_en} Beyond its definition, {joined_en} In associative recall, {clean_en} links directly to these related concepts and stays coherent across longer explanations."
+                ),
+                _ => format!(
+                    "Grounded entry for {clean_en}. {def_en} Its primary relations in memory include the following: {joined_en} Together, these facts keep {clean_en} well-situated within its conceptual cluster across multiple sentences."
+                ),
+            };
+            let pt_para = match tpl {
+                0 => format!(
+                    "Na memória semântica, {clean_pt} é um conceito aterrado com relações verificadas. {joined_pt} Essas relações verificadas conectam {clean_pt} nos espaços ativos da memória de trabalho sem depender de um modelo de linguagem externo. Em novos contextos, {clean_pt} mantém vínculos consistentes com sua categoria, propriedades e uso."
+                ),
+                1 => format!(
+                    "Resumo conceitual de {clean_pt}: trata-se de um conceito ligado à sua rede associativa. {joined_pt} Ao longo de raciocínios em vários passos, {clean_pt} permanece ancorado aos seus vizinhos semânticos e rótulos lexicais com coerência."
+                ),
+                2 => format!(
+                    "O que sabemos sobre {clean_pt} envolve sua posição na memória associativa. {joined_pt} Na evocação contextual, {clean_pt} se conecta diretamente a esses conceitos relacionados e preserva consistência em explicações mais longas."
+                ),
+                _ => format!(
+                    "Registro aterrado para {clean_pt}. Suas relações principais na memória incluem: {joined_pt} Em conjunto, esses fatos mantêm {clean_pt} bem situado em seu agrupamento conceitual ao longo de múltiplas frases."
+                ),
+            };
             let cond_en_stmt = build_vocoder_cond_vec(
                 VOCODER_LANG_EN,
                 VOCODER_INTENT_STATEMENT,
@@ -592,23 +625,23 @@ fn build_grounded_bilingual_and_copy_docs(
     let suffixes_name = ["en", "os", "ra", "ix", "on", "is", "um", "ar", "el", "or"];
     let prefixes_id = ["sensor", "module", "node", "kernel", "buffer", "valve", "motor", "relay"];
     for i in 0..n_copy_docs {
-        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-        let p1 = prefixes_name[(rng as usize) % prefixes_name.len()];
-        let s1 = suffixes_name[((rng >> 8) as usize) % suffixes_name.len()];
-        let p2 = prefixes_name[((rng >> 16) as usize) % prefixes_name.len()];
-        let s2 = suffixes_name[((rng >> 24) as usize) % suffixes_name.len()];
+        let r = splitmix64_next(&mut rng);
+        let p1 = prefixes_name[(r as usize) % prefixes_name.len()];
+        let s1 = suffixes_name[((r >> 8) as usize) % suffixes_name.len()];
+        let p2 = prefixes_name[((r >> 16) as usize) % prefixes_name.len()];
+        let s2 = suffixes_name[((r >> 24) as usize) % suffixes_name.len()];
         let name = format!("{p1}{s1}-{p2}{s2}");
-        let num = format!("{}.{:03}", 10 + ((rng >> 32) % 890), (rng >> 42) % 1000);
+        let num = format!("{}.{:03}", 10 + ((r >> 32) % 890), (r >> 42) % 1000);
         let date = format!(
             "20{:02}-{:02}-{:02}",
-            24 + ((rng >> 12) % 15),
-            1 + ((rng >> 20) % 12),
-            1 + ((rng >> 28) % 28)
+            24 + ((r >> 12) % 15),
+            1 + ((r >> 20) % 12),
+            1 + ((r >> 28) % 28)
         );
         let ident = format!(
             "{}_unit_v{}",
-            prefixes_id[((rng >> 36) as usize) % prefixes_id.len()],
-            1 + ((rng >> 48) % 9)
+            prefixes_id[((r >> 36) as usize) % prefixes_id.len()],
+            1 + ((r >> 48) % 9)
         );
         let variant = i % 6;
         let (text, lang_id) = match variant {
@@ -965,8 +998,8 @@ pub fn train_text_vocoder(
             for (row, samp) in slice.iter().enumerate() {
                 // Sample diffusion noise level `t in [0.08, 1.0]`, with 15% full-block `t = 1.0`
                 // cold-start supervision matching inference step 0.
-                rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                let u = ((rng >> 33) as f32) / (u32::MAX as f32);
+                let r_t = splitmix64_next(&mut rng);
+                let u = ((r_t >> 33) as f32) / (u32::MAX as f32);
                 let t = if u < 0.15 { 1.0 } else { 0.08 + 0.92 * u };
                 noise_t_vals.push(t);
                 // Rao-Blackwellized MDLM ELBO weight `1 / t` (clamped for low variance).
@@ -986,14 +1019,14 @@ pub fn train_text_vocoder(
                 let force_pos = if valid_positions.is_empty() {
                     0
                 } else {
-                    rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                    valid_positions[(rng as usize) % valid_positions.len()]
+                    let r_fp = splitmix64_next(&mut rng);
+                    valid_positions[(r_fp as usize) % valid_positions.len()]
                 };
 
                 for (pos, &tok) in samp.target_block.iter().enumerate() {
                     tgt_i32.push(tok as i32);
-                    rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                    let p_draw = ((rng >> 33) as f32) / (u32::MAX as f32);
+                    let r_p = splitmix64_next(&mut rng);
+                    let p_draw = ((r_p >> 33) as f32) / (u32::MAX as f32);
                     // Textbook LLaDA/BD3-LM masked-PAD: mask ALL 32 positions including BPE_PAD_ID
                     // so the model learns exact length termination from (slots, cond) instead of
                     // reading unmasked PAD boundaries.
@@ -1244,8 +1277,8 @@ pub fn train_text_vocoder(
                 let mut batch_prose_w = 0.0f32;
 
                 for (row, samp) in vslice.iter().enumerate() {
-                    vrng = vrng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                    let u = ((vrng >> 33) as f32) / (u32::MAX as f32);
+                    let rv_t = splitmix64_next(&mut vrng);
+                    let u = ((rv_t >> 33) as f32) / (u32::MAX as f32);
                     let t = 0.15 + 0.85 * u;
                     vnoise_t.push(t);
                     for &pid in &samp.prefix {
@@ -1253,8 +1286,8 @@ pub fn train_text_vocoder(
                     }
                     for (pos, &tok) in samp.target_block.iter().enumerate() {
                         vtgt_i32.push(tok as i32);
-                        vrng = vrng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                        let p_draw = ((vrng >> 33) as f32) / (u32::MAX as f32);
+                        let rv_p = splitmix64_next(&mut vrng);
+                        let p_draw = ((rv_p >> 33) as f32) / (u32::MAX as f32);
                         let is_m = p_draw < t;
                         if is_m {
                             vseq_i32.push(BPE_MASK_ID as i32);
@@ -1489,4 +1522,32 @@ pub fn train_text_vocoder(
         best_val_ppl,
         elapsed_secs: t0.elapsed().as_secs_f64(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splitmix64_and_shuffle_avoid_low_bit_periodicity() {
+        let mut state = 0x5757_1234u64;
+        let mut counts = [0usize; 8];
+        for _ in 0..800 {
+            let v = splitmix64_next(&mut state);
+            counts[(v as usize) % 8] += 1;
+        }
+        for (bucket, &c) in counts.iter().enumerate() {
+            assert!(
+                (65..=135).contains(&c),
+                "bucket {bucket} skewed: {c}/800 (counts={counts:?})"
+            );
+        }
+
+        let mut items: Vec<usize> = (0..64).collect();
+        deterministic_shuffle(&mut items, 57);
+        assert_ne!(items, (0..64).collect::<Vec<_>>());
+        let mut sorted = items.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..64).collect::<Vec<_>>());
+    }
 }

@@ -29,7 +29,9 @@ use crate::output_pipeline::{
     LanguageOutputPipeline, MotorActuatorOutputPipeline, OutputPipeline, OutputSubscriber,
     build_eeg_packet,
 };
+use crate::code_vocoder_pipeline::CodeSynthesisOutcome;
 use crate::runtime::{ConceptInspection, RuntimeHandle, RuntimeLoopStats};
+use noema_grounding::CodeLang;
 
 /// Single request frame serialized as one JSON line over a Unix domain socket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,6 +111,26 @@ pub enum IpcRequest {
         #[serde(default)]
         args: Vec<String>,
     },
+    SynthesizeCode {
+        task_name: String,
+        lang: CodeLang,
+        goal: String,
+        template_src: String,
+        #[serde(default)]
+        symbol_table: Vec<String>,
+        #[serde(default)]
+        test_harness: String,
+    },
+    RepairCode {
+        task_name: String,
+        lang: CodeLang,
+        goal: String,
+        broken_code: String,
+        #[serde(default)]
+        symbol_table: Vec<String>,
+        #[serde(default)]
+        test_harness: String,
+    },
     Shutdown,
 }
 
@@ -137,6 +159,7 @@ pub enum IpcResponse {
         stderr: String,
         rejection_reason: Option<String>,
     },
+    CodeSynthesis(Box<CodeSynthesisOutcome>),
     Error { message: String },
 }
 
@@ -753,6 +776,46 @@ fn handle_rpc_request(
                 rejection_reason: res.rejection_reason,
             }
         }
+        IpcRequest::SynthesizeCode {
+            task_name,
+            lang,
+            goal,
+            template_src,
+            symbol_table,
+            test_harness,
+        } => match handle.synthesize_code(
+            task_name,
+            lang,
+            goal,
+            template_src,
+            symbol_table,
+            test_harness,
+        ) {
+            Ok(outcome) => IpcResponse::CodeSynthesis(Box::new(outcome)),
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::RepairCode {
+            task_name,
+            lang,
+            goal,
+            broken_code,
+            symbol_table,
+            test_harness,
+        } => match handle.repair_code(
+            task_name,
+            lang,
+            goal,
+            broken_code,
+            symbol_table,
+            test_harness,
+        ) {
+            Ok(outcome) => IpcResponse::CodeSynthesis(Box::new(outcome)),
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
         IpcRequest::Shutdown => IpcResponse::Ok,
     }
 }
@@ -1217,6 +1280,56 @@ impl IpcClient {
             }),
             other => Err(WorkspaceError::Store(format!(
                 "unexpected run_sandboxed_command reply: {other:?}"
+            ))),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_code(
+        &self,
+        task_name: String,
+        lang: CodeLang,
+        goal: String,
+        template_src: String,
+        symbol_table: Vec<String>,
+        test_harness: String,
+    ) -> Result<CodeSynthesisOutcome, WorkspaceError> {
+        match self.request(&IpcRequest::SynthesizeCode {
+            task_name,
+            lang,
+            goal,
+            template_src,
+            symbol_table,
+            test_harness,
+        })? {
+            IpcResponse::CodeSynthesis(out) => Ok(*out),
+            other => Err(WorkspaceError::Store(format!(
+                "unexpected synthesize_code reply: {other:?}"
+            ))),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn repair_code(
+        &self,
+        task_name: String,
+        lang: CodeLang,
+        goal: String,
+        broken_code: String,
+        symbol_table: Vec<String>,
+        test_harness: String,
+    ) -> Result<CodeSynthesisOutcome, WorkspaceError> {
+        match self.request(&IpcRequest::RepairCode {
+            task_name,
+            lang,
+            goal,
+            broken_code,
+            symbol_table,
+            test_harness,
+        })? {
+            IpcResponse::CodeSynthesis(out) => Ok(*out),
+            other => Err(WorkspaceError::Store(format!(
+                "unexpected repair_code reply: {other:?}"
             ))),
         }
     }

@@ -22,6 +22,7 @@ use noema_core::{
     AffectSnapshot, CognitiveAction, EegPacket, LanguageTag, RuntimeMemoryStats,
     S1TelemetrySnapshot, SensoryInput,
 };
+use noema_grounding::CodeLang;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -1205,6 +1206,102 @@ fn handle_http_connection(
                 }
             }
         }
+        ("POST", "/api/code") => {
+            #[derive(Deserialize)]
+            struct CodeApiRequest {
+                #[serde(default)]
+                mode: Option<String>,
+                #[serde(default)]
+                lang: Option<String>,
+                goal: String,
+                code: String,
+                #[serde(default)]
+                symbols: Vec<String>,
+                #[serde(default)]
+                tests: String,
+                #[serde(default)]
+                task_name: Option<String>,
+            }
+            let parsed: CodeApiRequest = match serde_json::from_str(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    let body = json!({ "ok": false, "error": format!("invalid_code_json: {e}") }).to_string();
+                    let _ = write_http_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        "application/json",
+                        &body,
+                    );
+                    return;
+                }
+            };
+            let lang = match parsed
+                .lang
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("python") | Some("py") => CodeLang::Python,
+                Some("rust") | Some("rs") | None | Some("") => CodeLang::Rust,
+                Some(other) => {
+                    let body = json!({ "ok": false, "error": format!("unsupported lang '{other}' (use rust|python)") }).to_string();
+                    let _ = write_http_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        "application/json",
+                        &body,
+                    );
+                    return;
+                }
+            };
+            let mode = parsed
+                .mode
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "synthesize".to_string());
+            let task_name = parsed
+                .task_name
+                .unwrap_or_else(|| format!("cockpit_{mode}"));
+            let res = IpcClient::connect(&cfg.socket_path).and_then(|c| {
+                if mode == "repair" {
+                    c.repair_code(
+                        task_name,
+                        lang,
+                        parsed.goal,
+                        parsed.code,
+                        parsed.symbols,
+                        parsed.tests,
+                    )
+                } else {
+                    c.synthesize_code(
+                        task_name,
+                        lang,
+                        parsed.goal,
+                        parsed.code,
+                        parsed.symbols,
+                        parsed.tests,
+                    )
+                }
+            });
+            match res {
+                Ok(outcome) => {
+                    let body = json!({ "ok": true, "outcome": outcome }).to_string();
+                    let _ = write_http_response(&mut stream, 200, "OK", "application/json", &body);
+                }
+                Err(e) => {
+                    let body = json!({ "ok": false, "error": e.to_string() }).to_string();
+                    let _ = write_http_response(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "application/json",
+                        &body,
+                    );
+                }
+            }
+        }
         ("GET", "/events") => {
             handle_sse_stream(stream, shared, stop);
         }
@@ -1353,7 +1450,7 @@ pub const COCKPIT_HTML: &str = r##"<!DOCTYPE html>
 
 <main>
   <section>
-    <h2><span>System 1 (Autonomic) vs System 2 (Deliberate)</span><span id="s1-mode" class="badge">System1Autonomic</span></h2>
+    <h2><span>System 1 (Autonomic) vs System 2 (Core v3)</span><span id="core-badge" class="badge">CoreV3 · 16s</span> <span id="s1-mode" class="badge">System1Autonomic</span></h2>
     <div class="grid2">
       <div>
         <div class="kv"><span>S1 Active Skill</span><b id="s1-skill">none</b></div>
@@ -1373,6 +1470,50 @@ pub const COCKPIT_HTML: &str = r##"<!DOCTYPE html>
     <div id="slot-bars" style="margin-top:8px;"></div>
     <div style="font-size:11px;color:var(--muted);margin-top:8px;">Active System 2 Goals</div>
     <div id="goal-pills" class="pills"></div>
+  </section>
+
+  <section>
+    <h2><span>JEPA-1 Nervous System (MOSAIC) &amp; Grammar Distillation</span><span id="jepa1-state" class="badge">DORMANT</span></h2>
+    <div class="grid2">
+      <div>
+        <div class="kv"><span>JEPA-1 Ticks</span><b id="jepa1-ticks">0</b></div>
+        <div class="kv"><span>JEPA-1 Latency</span><b id="jepa1-lat">0.0 us</b></div>
+        <div class="kv"><span>Active Expert</span><b id="jepa1-expert">0</b></div>
+        <div class="kv"><span>NMI Escalations</span><b id="jepa1-nmi">0</b></div>
+        <div class="kv"><span>Immutable Awake</span><b id="jepa1-imm">true</b></div>
+      </div>
+      <div>
+        <div class="kv"><span>Core Profile / Mode</span><b id="core-mode">CoreV3 / Embodied</b></div>
+        <div class="kv"><span>Grammar Rules (S2)</span><b id="core-grammar">0</b></div>
+        <div class="kv"><span>Distilled Rules (P1)</span><b id="core-distilled">0</b></div>
+        <div class="kv"><span>Deep Sleep Cycles</span><b id="core-deepsleep">0</b></div>
+        <div class="kv"><span>Text Detail / Focus</span><b id="core-textdet">0 / 0</b></div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2><span>Phase 10 Native Vocoders (BD3-LM)</span><span id="voc-badge" class="badge">text:off · code:off</span></h2>
+    <div class="grid2">
+      <div class="kv"><span>TextVocoder</span><b id="voc-text">off</b></div>
+      <div class="kv"><span>CodeVocoder</span><b id="voc-code">off</b></div>
+      <div class="kv"><span>Code Pass / Attempt</span><b id="voc-stats">0 / 0</b></div>
+      <div class="kv"><span>Repair Rounds</span><b id="voc-repairs">0</b></div>
+    </div>
+    <div class="chat-row" style="margin-top:8px;">
+      <select id="code-mode"><option value="synthesize">Synthesize</option><option value="repair">Repair</option></select>
+      <select id="code-lang"><option value="rust">Rust</option><option value="python">Python</option></select>
+      <input id="code-goal" type="text" placeholder="Goal (e.g. Rust function returning sum of a and b)..." />
+      <button onclick="runCodeVocoder()">Run</button>
+    </div>
+    <div class="chat-row">
+      <input id="code-syms" type="text" placeholder="Symbols CSV (e.g. a,b)" />
+      <input id="code-src" type="text" placeholder="Template with /*HOLE:expr_body:16*/ or broken code..." />
+    </div>
+    <div class="chat-row">
+      <input id="code-tests" type="text" placeholder="Optional test harness..." />
+    </div>
+    <div id="code-out" class="log" style="margin-top:6px;max-height:110px;">Start daemon with --code-vocoder to run scoped Rust/Python synthesis or repair.</div>
   </section>
 
   <section>
@@ -1543,7 +1684,7 @@ function renderEvent(ev) {
   document.getElementById('s2-fe').textContent = (ev.free_energy || 0).toFixed(3);
   document.getElementById('s2-disp').textContent = (ev.epistemic_dispersion || 0).toFixed(3);
   document.getElementById('s2-iv').textContent = `${ev.is_inner_voice} / ${ev.sleep_cycles}`;
-  document.getElementById('slot-bars').innerHTML = (ev.slot_energies || []).slice(0, 8)
+  document.getElementById('slot-bars').innerHTML = (ev.slot_energies || [])
     .map((v, i) => barRow(`Slot ${i}`, v, 2.0, '')).join('');
 
   const aff = ev.affect || {};
@@ -1648,6 +1789,37 @@ async function refreshStatus() {
         ? st.active_goals.map(g => `<span class="pill">#${g.id} ${esc(g.description)}</span>`).join('')
         : '<span class="pill">idle</span>';
     }
+    if (st.daemon_status) {
+      const ds = st.daemon_status;
+      const eng = ds.engine || {};
+      const prof = eng.workspace_profile || 'CoreV3';
+      const slots = eng.num_slots || 16;
+      const emode = eng.execution_mode || 'EmbodiedRealtime';
+      const tsteps = eng.last_think_steps || 1;
+      document.getElementById('core-badge').textContent = `${prof} · ${slots}s · T=${tsteps}`;
+      document.getElementById('core-mode').textContent = `${prof} / ${emode}`;
+      document.getElementById('core-grammar').textContent = eng.grammar_rule_count || 0;
+      document.getElementById('core-distilled').textContent = eng.distilled_rules_count || 0;
+      document.getElementById('core-deepsleep').textContent = eng.deep_sleep_cycles || 0;
+      document.getElementById('core-textdet').textContent = `${eng.text_detail_entries || 0} / ${eng.text_focus_activations || 0}`;
+      const j1 = ds.jepa1_snapshot || {};
+      const j1Badge = document.getElementById('jepa1-state');
+      j1Badge.textContent = j1.dormant === false ? 'ACTIVE' : 'DORMANT';
+      j1Badge.className = 'badge ' + (j1.dormant === false ? 'live' : '');
+      document.getElementById('jepa1-ticks').textContent = j1.ticks || 0;
+      document.getElementById('jepa1-lat').textContent = `${(j1.mean_latency_us || 0).toFixed(1)} us`;
+      document.getElementById('jepa1-expert').textContent = j1.active_expert || 0;
+      document.getElementById('jepa1-nmi').textContent = j1.nmi_escalations || 0;
+      document.getElementById('jepa1-imm').textContent = String(j1.weights_immutable_awake !== false);
+      const tv = !!ds.enable_text_vocoder;
+      const cv = !!ds.enable_code_vocoder || !!eng.has_code_vocoder;
+      document.getElementById('voc-badge').textContent = `text:${tv ? 'on' : 'off'} · code:${cv ? 'on' : 'off'}`;
+      document.getElementById('voc-text').textContent = tv ? 'loaded (BD3-LM)' : 'off';
+      document.getElementById('voc-code').textContent = cv ? 'loaded (BD3-LM)' : 'off';
+      const cs = eng.code_vocoder_stats || {};
+      document.getElementById('voc-stats').textContent = `${cs.syntheses_passed || 0} / ${cs.syntheses_attempted || 0}`;
+      document.getElementById('voc-repairs').textContent = cs.total_repair_rounds || 0;
+    }
     if (st.latest_event) renderEvent(st.latest_event);
   } catch (e) {}
 }
@@ -1681,6 +1853,37 @@ async function inspectWord() {
     const r = await fetch('/api/inspect?word=' + encodeURIComponent(word));
     const res = await r.json();
     out.textContent = JSON.stringify(res, null, 2);
+  } catch (e) {
+    out.textContent = `Error: ${e}`;
+  }
+}
+
+async function runCodeVocoder() {
+  const mode = document.getElementById('code-mode').value;
+  const lang = document.getElementById('code-lang').value;
+  const goal = document.getElementById('code-goal').value.trim();
+  const code = document.getElementById('code-src').value;
+  const symsRaw = document.getElementById('code-syms').value.trim();
+  const symbols = symsRaw ? symsRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
+  const tests = document.getElementById('code-tests').value;
+  const out = document.getElementById('code-out');
+  if (!goal || !code) {
+    out.textContent = 'Enter both a goal and a template/broken code snippet.';
+    return;
+  }
+  out.textContent = `Running ${mode} (${lang})...`;
+  try {
+    const r = await fetch('/api/code', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode, lang, goal, code, symbols, tests })
+    });
+    const res = await r.json();
+    if (res.ok && res.outcome) {
+      const o = res.outcome;
+      out.textContent = `pass=${o.compiled_and_passed} syntax=${o.syntax_valid} rounds=${o.repair_rounds} ${o.mean_block_ms.toFixed(1)}ms/blk\n${o.final_code}` + (o.last_diagnostic ? `\n--- diag ---\n${o.last_diagnostic}` : '');
+    } else {
+      out.textContent = `Error: ${res.error || 'unknown error'}`;
+    }
   } catch (e) {
     out.textContent = `Error: ${e}`;
   }
@@ -2004,6 +2207,30 @@ mod tests {
         assert!(
             COCKPIT_HTML.contains("aff.arousal_load"),
             "cockpit HTML must bind AffectSnapshot::arousal_load"
+        );
+        assert!(
+            COCKPIT_HTML.contains("jepa1-ticks") && COCKPIT_HTML.contains("'/api/code'"),
+            "cockpit HTML must expose JEPA-1 MOSAIC telemetry and /api/code panel"
+        );
+
+        // POST /api/code when daemon was started without --code-vocoder returns clean JSON error
+        // with 0.0 MiB extra GPU VRAM.
+        let code_payload = r#"{"mode":"synthesize","lang":"rust","goal":"return sum","code":"fn f(a: i32, b: i32) -> i32 { /*HOLE:expr_body:16*/ }","symbols":["a","b"],"tests":""}"#;
+        let code_req = format!(
+            "POST /api/code HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            code_payload.len(),
+            code_payload
+        );
+        let code_resp = http_exchange(addr, &code_req);
+        let (code_hdr, code_body) = split_http_body(&code_resp);
+        assert!(code_hdr.starts_with("HTTP/1.1 503"), "code_hdr={code_hdr}");
+        let code_val: serde_json::Value = serde_json::from_str(code_body).expect("code json");
+        assert_eq!(code_val["ok"], serde_json::Value::Bool(false));
+        assert!(
+            code_val["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("CodeVocoder")),
+            "unexpected /api/code error: {code_val}"
         );
         if let Ok(c) = IpcClient::connect(&sock_path) {
             let _ = c.shutdown_daemon();

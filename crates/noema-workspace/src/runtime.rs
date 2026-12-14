@@ -18,7 +18,11 @@ use noema_core::{
 };
 
 use crate::audio_spatial::AcousticDetailEntry;
+use crate::code_vocoder_pipeline::{
+    CodeSynthesisOutcome, CodeVocoderPipeline, CodeVocoderPipelineStats,
+};
 use crate::encoder_alignment::AnchorPair;
+use noema_grounding::CodeLang;
 use crate::engine::CognitiveEngine;
 use crate::model::WorkspaceError;
 use crate::output_pipeline::{
@@ -138,6 +142,18 @@ pub struct RuntimeEngineSnapshot {
     pub deep_sleep_cycles: u64,
     #[serde(default)]
     pub distilled_rules_count: usize,
+    #[serde(default)]
+    pub workspace_profile: String,
+    #[serde(default)]
+    pub num_slots: usize,
+    #[serde(default)]
+    pub execution_mode: noema_core::ExecutionMode,
+    #[serde(default)]
+    pub last_think_steps: usize,
+    #[serde(default)]
+    pub has_code_vocoder: bool,
+    #[serde(default)]
+    pub code_vocoder_stats: CodeVocoderPipelineStats,
 }
 
 type ThoughtReplyTx = mpsc::Sender<Result<ThoughtState, WorkspaceError>>;
@@ -250,6 +266,25 @@ pub enum RuntimeCommand {
         reply: mpsc::Sender<RuntimeEngineSnapshot>,
     },
     AttachSubscriber(Box<dyn OutputSubscriber>),
+    AttachCodeVocoder(Box<CodeVocoderPipeline>),
+    SynthesizeCode {
+        task_name: String,
+        lang: CodeLang,
+        goal: String,
+        template_src: String,
+        symbol_table: Vec<String>,
+        test_harness: String,
+        reply: mpsc::Sender<Result<CodeSynthesisOutcome, WorkspaceError>>,
+    },
+    RepairCode {
+        task_name: String,
+        lang: CodeLang,
+        goal: String,
+        broken_code: String,
+        symbol_table: Vec<String>,
+        test_harness: String,
+        reply: mpsc::Sender<Result<CodeSynthesisOutcome, WorkspaceError>>,
+    },
     SetPaused(bool),
     SetTickHz(f32),
     SetHostFastPath(bool),
@@ -613,6 +648,60 @@ impl RuntimeHandle {
         rx.recv().map_err(|_| stopped_err())?
     }
 
+    /// Attaches an optional native `BD3-LM` [`CodeVocoderPipeline`] (`M58b`) onto the runtime.
+    pub fn attach_code_vocoder(&self, pipe: CodeVocoderPipeline) -> Result<(), WorkspaceError> {
+        self.send_cmd(RuntimeCommand::AttachCodeVocoder(Box::new(pipe)))
+    }
+
+    /// Runs scoped Rust/Python AST-hole synthesis & compiler-guided repair on the attached
+    /// [`CodeVocoderPipeline`] (`M58b`, returns a clean error if `--code-vocoder` is disabled).
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_code(
+        &self,
+        task_name: String,
+        lang: CodeLang,
+        goal: String,
+        template_src: String,
+        symbol_table: Vec<String>,
+        test_harness: String,
+    ) -> Result<CodeSynthesisOutcome, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::SynthesizeCode {
+            task_name,
+            lang,
+            goal,
+            template_src,
+            symbol_table,
+            test_harness,
+            reply,
+        })?;
+        rx.recv().map_err(|_| stopped_err())?
+    }
+
+    /// Runs zero-hint raw broken-code repair on the attached [`CodeVocoderPipeline`] (`M58b`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn repair_code(
+        &self,
+        task_name: String,
+        lang: CodeLang,
+        goal: String,
+        broken_code: String,
+        symbol_table: Vec<String>,
+        test_harness: String,
+    ) -> Result<CodeSynthesisOutcome, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::RepairCode {
+            task_name,
+            lang,
+            goal,
+            broken_code,
+            symbol_table,
+            test_harness,
+            reply,
+        })?;
+        rx.recv().map_err(|_| stopped_err())?
+    }
+
     /// Signals the background loop to exit gracefully.
     pub fn shutdown_signal(&self) {
         let _ = self.tx.send(RuntimeCommand::Shutdown);
@@ -643,6 +732,7 @@ struct RuntimeWorkerState {
     cached_synapses: usize,
     cached_max_deg: usize,
     subscribers: Vec<Box<dyn OutputSubscriber>>,
+    code_vocoder: Option<CodeVocoderPipeline>,
     queued_inputs: VecDeque<QueuedInput>,
     queued_frames: VecDeque<SensoryFrame>,
 }
@@ -1191,11 +1281,92 @@ impl RuntimeWorkerState {
                     grammar_rule_count: engine.grammar_rules().active_rule_count(),
                     deep_sleep_cycles: engine.deep_sleep_cycles(),
                     distilled_rules_count: engine.distilled_rules_count(),
+                    workspace_profile: format!("{:?}", engine.workspace_config().profile),
+                    num_slots: engine.workspace_config().num_slots,
+                    execution_mode: engine.execution_mode(),
+                    last_think_steps: engine.last_think_steps(),
+                    has_code_vocoder: self.code_vocoder.is_some(),
+                    code_vocoder_stats: self
+                        .code_vocoder
+                        .as_ref()
+                        .map(CodeVocoderPipeline::stats)
+                        .unwrap_or_default(),
                 };
                 let _ = reply.send(snap);
             }
             RuntimeCommand::AttachSubscriber(sub) => {
                 self.subscribers.push(sub);
+            }
+            RuntimeCommand::AttachCodeVocoder(pipe) => {
+                self.code_vocoder = Some(*pipe);
+            }
+            RuntimeCommand::SynthesizeCode {
+                task_name,
+                lang,
+                goal,
+                template_src,
+                symbol_table,
+                test_harness,
+                reply,
+            } => {
+                let res = match (
+                    self.code_vocoder.as_mut(),
+                    engine.contextual_text_encoder(),
+                ) {
+                    (None, _) => Err(WorkspaceError::InvalidConfig(
+                        "CodeVocoder is not enabled on this daemon (start with --code-vocoder)"
+                            .to_string(),
+                    )),
+                    (_, None) => Err(WorkspaceError::InvalidConfig(
+                        "ContextualTextEncoder is not attached to daemon engine".to_string(),
+                    )),
+                    (Some(pipe), Some(ctx_enc)) => pipe.synthesize_and_repair(
+                        &task_name,
+                        lang,
+                        &goal,
+                        &template_src,
+                        &symbol_table,
+                        &test_harness,
+                        engine.memory(),
+                        ctx_enc,
+                        engine.model(),
+                    ),
+                };
+                let _ = reply.send(res);
+            }
+            RuntimeCommand::RepairCode {
+                task_name,
+                lang,
+                goal,
+                broken_code,
+                symbol_table,
+                test_harness,
+                reply,
+            } => {
+                let res = match (
+                    self.code_vocoder.as_mut(),
+                    engine.contextual_text_encoder(),
+                ) {
+                    (None, _) => Err(WorkspaceError::InvalidConfig(
+                        "CodeVocoder is not enabled on this daemon (start with --code-vocoder)"
+                            .to_string(),
+                    )),
+                    (_, None) => Err(WorkspaceError::InvalidConfig(
+                        "ContextualTextEncoder is not attached to daemon engine".to_string(),
+                    )),
+                    (Some(pipe), Some(ctx_enc)) => pipe.repair_broken_code(
+                        &task_name,
+                        lang,
+                        &goal,
+                        &broken_code,
+                        &symbol_table,
+                        &test_harness,
+                        engine.memory(),
+                        ctx_enc,
+                        engine.model(),
+                    ),
+                };
+                let _ = reply.send(res);
             }
             RuntimeCommand::RecordAcousticDetail(entry) => {
                 engine.record_acoustic_detail(entry);
@@ -1315,6 +1486,7 @@ impl CognitiveRuntime {
                     cached_synapses: engine.memory().total_synapse_count(),
                     cached_max_deg: engine.memory().max_synapse_degree(),
                     subscribers,
+                    code_vocoder: None,
                     queued_inputs: VecDeque::new(),
                     queued_frames: VecDeque::new(),
                 };

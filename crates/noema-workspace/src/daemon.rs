@@ -32,6 +32,7 @@ use crate::audio_spatial::{
     ACOUSTIC_DETAIL_MAX_PCM, AcousticDetailEntry, Audio3PlaneBurstAccumulator, AudioFocusTarget,
     PipewireMicSource, extract_fine_log_mel_24x16, extract_spatial_audio_cue,
 };
+use crate::code_vocoder_pipeline::{CodeVocoderPipeline, CodeVocoderPipelineConfig};
 use crate::decoders::{LlmTalkerBridge, LlmTalkerConfig, LlmTalkerEndpoint};
 use crate::discourse::{normalize_discourse_text, segment_clauses};
 use crate::engine::CognitiveEngine;
@@ -57,6 +58,7 @@ use crate::system1::{
     S1SkillBank, S2Demonstration, S2ToS1Compiler, SafetyConfig, System1Handle, System1Runtime,
 };
 use crate::voice_synth::{AudioSpeechDecoder, VoiceProsodyConfig};
+use crate::vocoder_pipeline::{TextVocoderPipeline, TextVocoderPipelineConfig};
 
 /// Input specification for one queued autonomous study source in `NoemaDaemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,9 +252,15 @@ pub struct DaemonStatus {
     #[serde(default)]
     pub s1_snapshot: S1TelemetrySnapshot,
     #[serde(default)]
+    pub jepa1_snapshot: Jepa1TelemetrySnapshot,
+    #[serde(default)]
     pub audio_spatial: AudioSpatialTelemetry,
     #[serde(default)]
     pub active_goals: Vec<CognitiveGoal>,
+    #[serde(default)]
+    pub enable_text_vocoder: bool,
+    #[serde(default)]
+    pub enable_code_vocoder: bool,
 }
 
 fn default_true() -> bool {
@@ -309,6 +317,10 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub enable_voice_output: bool,
     #[serde(default)]
+    pub enable_text_vocoder: bool,
+    #[serde(default)]
+    pub enable_code_vocoder: bool,
+    #[serde(default)]
     pub execution_mode: noema_core::ExecutionMode,
 }
 
@@ -340,6 +352,8 @@ impl DaemonConfig {
             enable_mic: false,
             enable_agent_commands: false,
             enable_voice_output: false,
+            enable_text_vocoder: false,
+            enable_code_vocoder: false,
             execution_mode: noema_core::ExecutionMode::EmbodiedRealtime,
         }
     }
@@ -375,6 +389,8 @@ pub struct DaemonSharedState {
     pub jepa1_snapshot: Jepa1TelemetrySnapshot,
     pub audio_spatial: AudioSpatialTelemetry,
     pub goal_stack: S2GoalStack,
+    pub text_vocoder_loaded: bool,
+    pub code_vocoder_loaded: bool,
 }
 
 fn unix_secs_now() -> u64 {
@@ -458,6 +474,11 @@ pub fn build_daemon_status(
         .as_ref()
         .map(System1Handle::telemetry)
         .unwrap_or_else(|| guard.s1_snapshot.clone());
+    let jepa1_snapshot = guard
+        .jepa1_handle
+        .as_ref()
+        .map(Jepa1Handle::telemetry)
+        .unwrap_or_else(|| guard.jepa1_snapshot.clone());
     Ok(DaemonStatus {
         engine,
         loop_stats,
@@ -474,8 +495,11 @@ pub fn build_daemon_status(
         enable_inner_voice: guard.cfg.enable_inner_voice,
         talker_endpoint: guard.cfg.talker_endpoint.as_ref().map(|e| e.describe()),
         s1_snapshot,
+        jepa1_snapshot,
         audio_spatial: guard.audio_spatial.clone(),
         active_goals: guard.goal_stack.active_goals().to_vec(),
+        enable_text_vocoder: guard.text_vocoder_loaded,
+        enable_code_vocoder: guard.code_vocoder_loaded,
     })
 }
 
@@ -858,9 +882,59 @@ impl NoemaDaemon {
                 VoiceProsodyConfig::default(),
             )));
         }
+        let concept_dim_pre = engine.workspace_config().dim.max(1);
+        let mut text_vocoder_loaded = false;
+        if cfg.enable_text_vocoder {
+            if let Some(dir) = cfg.checkpoint_dir.as_deref() {
+                match TextVocoderPipeline::load_from_dir(
+                    TextVocoderPipelineConfig::default(),
+                    dir,
+                    concept_dim_pre,
+                    engine_device.clone(),
+                ) {
+                    Ok(pipe) => {
+                        reg.register(Box::new(pipe));
+                        text_vocoder_loaded = true;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[daemon] --vocoder requested but TextVocoder load failed ({e}); continuing with Broca v2"
+                        );
+                    }
+                }
+            } else {
+                eprintln!("[daemon] --vocoder requested but checkpoint_dir is None; skipping");
+            }
+        }
         let runtime = CognitiveRuntime::spawn(engine, runtime_cfg, vec![Box::new(reg)])?;
         let handle = runtime.handle();
         let concept_dim = handle.engine_snapshot()?.concept_dim.max(1);
+        let mut code_vocoder_loaded = false;
+        if cfg.enable_code_vocoder {
+            if let Some(dir) = cfg.checkpoint_dir.as_deref() {
+                match CodeVocoderPipeline::load_from_dir(
+                    CodeVocoderPipelineConfig::default(),
+                    dir,
+                    concept_dim,
+                    engine_device.clone(),
+                ) {
+                    Ok(pipe) => {
+                        if let Err(e) = handle.attach_code_vocoder(pipe) {
+                            eprintln!("[daemon] failed attaching CodeVocoder to runtime: {e}");
+                        } else {
+                            code_vocoder_loaded = true;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[daemon] --code-vocoder requested but CodeVocoder load failed ({e}); continuing without CodeVocoder"
+                        );
+                    }
+                }
+            } else {
+                eprintln!("[daemon] --code-vocoder requested but checkpoint_dir is None; skipping");
+            }
+        }
         let neural_encoders = match cfg.checkpoint_dir.as_deref() {
             Some(dir) => NeuralPerceptualEncoders::load_from_checkpoint_dir(
                 dir,
@@ -900,6 +974,8 @@ impl NoemaDaemon {
             jepa1_snapshot: Jepa1TelemetrySnapshot::default(),
             audio_spatial: AudioSpatialTelemetry::default(),
             goal_stack,
+            text_vocoder_loaded,
+            code_vocoder_loaded,
         }));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let subscriber_count = Arc::new(AtomicUsize::new(0));
