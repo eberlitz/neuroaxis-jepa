@@ -26,8 +26,9 @@ use noema_core::{
 };
 use noema_grounding::{
     CTX_MAX_SEQ_LEN, CTX_SEQ_WITH_CLS, ConceptualGroundingModel, ContextualTextConfig,
-    ContextualTextEncoder, ContextualTextMeta, build_contextual_text_batch_with_lex,
-    contextual_text_meta_path, encode_raw_glosses_matrix, lookup_with_morph,
+    ContextualTextEncoder, ContextualTextMeta, build_contextual_text_batch_trimmed_with_lex,
+    build_contextual_text_batch_with_lex, contextual_text_meta_path, encode_raw_glosses_matrix,
+    lookup_with_morph,
 };
 use noema_memory::AssociativeMemory;
 
@@ -2124,4 +2125,941 @@ fn calibrate_loaded_models(
         t0.elapsed().as_secs_f64()
     );
     Ok(meta)
+}
+
+/// Configuration for additive `M56` `128`-token long-context fine-tuning of [`ContextualTextEncoder`].
+///
+/// Strictly additive: warm-starts from the existing `contextual_text_{dim}d.bpk` (auto-upgrading
+/// legacy `32`-token `pos_embed` to `128`), keeps `VisionEncoder512`, `AudioEncoder512`,
+/// `TemporalVisionEncoder`, `TactileAdapter`, and `AssociativeMemory` 100% frozen, and enforces
+/// `anchor_cos >= min_anchor_cos` (`0.95`) against a frozen teacher snapshot.
+#[derive(Debug, Clone)]
+pub struct LongContextTextTrainConfig {
+    pub dim: usize,
+    pub epochs: usize,
+    pub batch_size: usize,
+    pub lr: f64,
+    pub lambda_anchor: f32,
+    pub min_anchor_cos: f32,
+    pub max_long_wiki: usize,
+    pub max_long_stories: usize,
+    pub max_cn_chains: usize,
+    pub seed: u64,
+}
+
+impl Default for LongContextTextTrainConfig {
+    fn default() -> Self {
+        Self {
+            dim: noema_core::DEFAULT_CONCEPT_DIM,
+            epochs: 6,
+            batch_size: 48,
+            lr: 2.5e-4,
+            lambda_anchor: 2.0,
+            min_anchor_cos: 0.95,
+            max_long_wiki: 36_000,
+            max_long_stories: 16_000,
+            max_cn_chains: 16_000,
+            seed: 56,
+        }
+    }
+}
+
+/// Summary report emitted by [`train_contextual_text_long_context`].
+#[derive(Debug, Clone)]
+pub struct LongContextTextTrainReport {
+    pub long_jepa_samples: usize,
+    pub long_yarowsky_triplets: usize,
+    pub cn_chain_samples: usize,
+    pub anchor_samples: usize,
+    pub final_loss: f32,
+    pub anchor_sent_cos: f32,
+    pub anchor_vis_cos: f32,
+    pub anchor_tok_cos: f32,
+    pub meta: ContextualTextMeta,
+    pub elapsed_secs: f64,
+}
+
+struct AnchorReplaySample {
+    tokens: Vec<String>,
+    mask_pos: usize,
+    teacher_sent: Vec<f32>,
+    teacher_vis: Vec<f32>,
+    teacher_tok: Vec<f32>,
+}
+
+fn load_flickr_train_captions_only(datasets_root: &Path, max_captions: usize) -> Vec<Vec<String>> {
+    let csv_path = datasets_root
+        .join("flickr30k")
+        .join("flickr_annotations_30k.csv");
+    let Ok(file) = File::open(&csv_path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::new(file);
+    let mut out = Vec::with_capacity(max_captions.min(8_000));
+    for (line_idx, line) in reader.lines().enumerate() {
+        if out.len() >= max_captions {
+            break;
+        }
+        if line_idx == 0 {
+            continue;
+        }
+        let Ok(raw) = line else {
+            continue;
+        };
+        if !raw.contains(",train,") {
+            continue;
+        }
+        let Some(start) = raw.find("[\"\"") else {
+            continue;
+        };
+        let rest = &raw[start + 3..];
+        let Some(end) = rest.find("\"\"") else {
+            continue;
+        };
+        let cap = &rest[..end];
+        let toks = noema_grounding::features::tokenize_ordered_words(cap);
+        if toks.len() >= 4 && toks.len() <= 32 {
+            out.push(toks);
+        }
+    }
+    out
+}
+
+fn pick_long_context_mask_pos(
+    toks: &[String],
+    word_lookup: &HashMap<String, Vec<f32>>,
+    dim: usize,
+    seed: u64,
+) -> Option<(usize, Vec<f32>)> {
+    let lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
+    let mut tail_cands: Vec<(usize, Vec<f32>)> = Vec::new();
+    let mut head_cands: Vec<(usize, Vec<f32>)> = Vec::new();
+    for (pos, tok) in toks.iter().take(CTX_MAX_SEQ_LEN).enumerate() {
+        if tok.len() < 3 || is_stopword_en(tok) {
+            continue;
+        }
+        if let Some(v) = lookup_with_morph(tok, &lookup_fn) {
+            if v.len() == dim {
+                if pos >= 32 {
+                    tail_cands.push((pos, v.to_vec()));
+                } else {
+                    head_cands.push((pos, v.to_vec()));
+                }
+            }
+        }
+    }
+    // Bias 65% of long-passage masks to positions >= 32 so `pos_embed[33..129]` and long-range
+    // attention receive strong self-supervised gradient signal.
+    let use_tail = !tail_cands.is_empty() && ((seed % 100) < 65 || head_cands.is_empty());
+    let pool = if use_tail { &tail_cands } else { &head_cands };
+    if pool.is_empty() {
+        return None;
+    }
+    let idx = (seed as usize) % pool.len();
+    Some(pool[idx].clone())
+}
+
+type LongWordOcc = (u32, Vec<String>, usize, Vec<f32>);
+
+#[allow(clippy::too_many_arguments)]
+fn load_long_context_wiki_and_stories(
+    wiki_path: &Path,
+    stories_path: &Path,
+    word_lookup: &HashMap<String, Vec<f32>>,
+    polysemous: Option<&HashSet<String>>,
+    dim: usize,
+    max_long_wiki: usize,
+    max_long_stories: usize,
+    seed: u64,
+) -> (Vec<MaskedTokenSample>, Vec<YarowskyTriplet>) {
+    let mut jepa_samples: Vec<MaskedTokenSample> =
+        Vec::with_capacity(max_long_wiki + max_long_stories);
+    // word -> Vec<(art_id, tokens, target_pos, ctx_centroid)>
+    let mut by_word: HashMap<String, Vec<LongWordOcc>> = HashMap::new();
+    let mut rng_ctr = seed ^ 0x517C_C1B7_2722_0A95;
+
+    // 1. SimpleWiki EN train split (`art_idx % 10 != 0`): multi-sentence `24..=120`-tok paragraphs.
+    if let Ok(file) = File::open(wiki_path) {
+        let reader = BufReader::new(file);
+        for (art_idx, line) in reader.lines().enumerate() {
+            if jepa_samples.len() >= max_long_wiki {
+                break;
+            }
+            if art_idx % 10 == 0 {
+                // Strictly held out for leak-free WSD calibration!
+                continue;
+            }
+            let Ok(raw) = line else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            let Some(text) = val.get("text").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let all_toks = noema_grounding::features::tokenize_ordered_words(text);
+            if all_toks.len() < 24 {
+                continue;
+            }
+            // Emit up to 3 overlapping/sliding multi-sentence windows (`24..=120` tokens) per article.
+            let mut cursor = 0usize;
+            let mut emitted = 0usize;
+            while cursor + 24 <= all_toks.len() && emitted < 3 && jepa_samples.len() < max_long_wiki
+            {
+                rng_ctr = rng_ctr.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let win_len = (48 + (rng_ctr as usize % 73)).min(CTX_MAX_SEQ_LEN - 8); // 48..=120
+                let end = (cursor + win_len).min(all_toks.len());
+                let slice = all_toks[cursor..end].to_vec();
+                if slice.len() >= 24 {
+                    if let Some((pos, tgt)) =
+                        pick_long_context_mask_pos(&slice, word_lookup, dim, rng_ctr)
+                    {
+                        // Also collect multi-scale Yarowsky occurrences for polysemous words.
+                        let tok = &slice[pos];
+                        if polysemous.is_none_or(|p| p.contains(tok)) {
+                            let entry = by_word.entry(tok.clone()).or_default();
+                            if entry.len() < 24 {
+                                let (win_toks, win_pos) = if (rng_ctr & 1) == 0 {
+                                    // Local 11-token clause window
+                                    crop_local_window(&slice, pos, 5)
+                                } else {
+                                    // Long 32..=96-token paragraph window
+                                    crop_local_window(&slice, pos, 40)
+                                };
+                                if let Some(cent) =
+                                    compute_context_centroid(&win_toks, win_pos, word_lookup, dim)
+                                {
+                                    entry.push((art_idx as u32, win_toks, win_pos, cent));
+                                }
+                            }
+                        }
+                        jepa_samples.push(MaskedTokenSample {
+                            tokens: slice,
+                            target_pos: pos,
+                            target_vec: tgt,
+                        });
+                        emitted += 1;
+                    }
+                }
+                cursor += 64;
+            }
+        }
+    }
+
+    // 2. TinyStories multi-sentence `24..=120`-tok narrative paragraphs.
+    let story_start = jepa_samples.len();
+    if let Ok(file) = File::open(stories_path) {
+        let reader = BufReader::new(file);
+        let mut buf: Vec<String> = Vec::with_capacity(160);
+        for line in reader.lines() {
+            if jepa_samples.len() - story_start >= max_long_stories {
+                break;
+            }
+            let Ok(raw) = line else {
+                continue;
+            };
+            if raw.contains("<|endoftext|>") {
+                buf.clear();
+                continue;
+            }
+            let toks = noema_grounding::features::tokenize_ordered_words(&raw);
+            buf.extend(toks);
+            if buf.len() >= 56 {
+                rng_ctr = rng_ctr.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let take = (56 + (rng_ctr as usize % 65)).min(buf.len()).min(120);
+                let slice = buf[..take].to_vec();
+                if let Some((pos, tgt)) =
+                    pick_long_context_mask_pos(&slice, word_lookup, dim, rng_ctr)
+                {
+                    jepa_samples.push(MaskedTokenSample {
+                        tokens: slice,
+                        target_pos: pos,
+                        target_vec: tgt,
+                    });
+                }
+                let drain_n = (take / 2).min(buf.len());
+                buf.drain(0..drain_n);
+            }
+        }
+    }
+
+    // 3. Build multi-scale Yarowsky WSD triplets (local + long-context).
+    let mut triplets: Vec<YarowskyTriplet> = Vec::new();
+    for (_w, occs) in by_word {
+        if occs.len() < 3 {
+            continue;
+        }
+        let mut per_word = 0usize;
+        for i in 0..occs.len() {
+            if per_word >= 4 || triplets.len() >= 12_000 {
+                break;
+            }
+            let (art_a, ref toks_a, pos_a, ref cent_a) = occs[i];
+            let mut best_pos: Option<(usize, f32)> = None;
+            let mut best_neg: Option<(usize, f32)> = None;
+            for (j, (art_b, _, _, cent_b)) in occs.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let sim = cosine_similarity(cent_a, cent_b);
+                if *art_b == art_a {
+                    if best_pos.is_none_or(|(_, s)| sim > s) {
+                        best_pos = Some((j, sim));
+                    }
+                } else if sim < 0.28 && best_neg.is_none_or(|(_, s)| sim < s) {
+                    best_neg = Some((j, sim));
+                }
+            }
+            if let (Some((pi, _)), Some((ni, _))) = (best_pos, best_neg) {
+                triplets.push(YarowskyTriplet {
+                    anc_tokens: toks_a.clone(),
+                    anc_pos: pos_a,
+                    pos_tokens: occs[pi].1.clone(),
+                    pos_pos: occs[pi].2,
+                    neg_tokens: occs[ni].1.clone(),
+                    neg_pos: occs[ni].2,
+                });
+                per_word += 1;
+            }
+        }
+    }
+
+    (jepa_samples, triplets)
+}
+
+fn load_conceptnet_multiclause_chains(
+    ckpt_dir: &Path,
+    word_lookup: &HashMap<String, Vec<f32>>,
+    dim: usize,
+    max_chains: usize,
+    seed: u64,
+) -> Vec<MaskedTokenSample> {
+    let tsv_path = ckpt_dir.join("conceptnet_commonsense_en.tsv");
+    let Ok(file) = File::open(&tsv_path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::new(file);
+    let mut by_subj: HashMap<String, Vec<(&'static str, String)>> = HashMap::new();
+    let mut total_loaded = 0usize;
+    for line in reader.lines() {
+        if total_loaded >= 250_000 {
+            break;
+        }
+        let Ok(raw) = line else {
+            continue;
+        };
+        let mut parts = raw.split('\t');
+        let Some(code) = parts.next() else {
+            continue;
+        };
+        let Some(subj) = parts.next() else {
+            continue;
+        };
+        let Some(obj) = parts.next() else {
+            continue;
+        };
+        let rel_phrase: &'static str = match code {
+            "1" => "is located at",
+            "2" => "is used for",
+            "3" => "causes",
+            "5" => "is capable of",
+            "6" => "requires",
+            "7" => "includes",
+            "8" => "is motivated by",
+            "9" => "has the property",
+            "13" => "is made of",
+            "14" => "is a kind of",
+            _ => continue,
+        };
+        let s_clean = subj.replace('_', " ").trim().to_ascii_lowercase();
+        let o_clean = obj.replace('_', " ").trim().to_ascii_lowercase();
+        if s_clean.len() < 3 || o_clean.len() < 3 {
+            continue;
+        }
+        let e = by_subj.entry(s_clean).or_default();
+        if e.len() < 8 {
+            e.push((rel_phrase, o_clean));
+            total_loaded += 1;
+        }
+    }
+
+    let mut subjects: Vec<String> = by_subj
+        .iter()
+        .filter(|(_, v)| v.len() >= 2)
+        .map(|(k, _)| k.clone())
+        .collect();
+    subjects.sort();
+    deterministic_shuffle(&mut subjects, seed ^ 0xC0CE_7E75);
+
+    let mut out = Vec::with_capacity(max_chains);
+    let mut rng = seed ^ 0x9E37_79B9;
+    for subj in &subjects {
+        if out.len() >= max_chains {
+            break;
+        }
+        let Some(facts) = by_subj.get(subj) else {
+            continue;
+        };
+        // Compose 3..=6 related assertions (including 2-hop chains when an object is also a subject)
+        // into a rich `20..=96`-token physical/causal paragraph.
+        let mut clauses: Vec<String> = Vec::with_capacity(6);
+        let mut hop_obj: Option<String> = None;
+        for (rel, obj) in facts.iter().take(4) {
+            clauses.push(format!("{subj} {rel} {obj}"));
+            if hop_obj.is_none() && by_subj.contains_key(obj) {
+                hop_obj = Some(obj.clone());
+            }
+        }
+        if let Some(ref ho) = hop_obj {
+            if let Some(hfacts) = by_subj.get(ho) {
+                for (rel, obj) in hfacts.iter().take(3) {
+                    clauses.push(format!("therefore {ho} {rel} {obj}"));
+                }
+            }
+        }
+        let joined = clauses.join(" and ");
+        let toks = noema_grounding::features::tokenize_ordered_words(&joined);
+        if toks.len() < 16 || toks.len() > CTX_MAX_SEQ_LEN {
+            continue;
+        }
+        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        if let Some((pos, tgt)) = pick_long_context_mask_pos(&toks, word_lookup, dim, rng) {
+            out.push(MaskedTokenSample {
+                tokens: toks,
+                target_pos: pos,
+                target_vec: tgt,
+            });
+        }
+    }
+    out
+}
+
+/// Additive `M56` long-context (`128`-token) fine-tuning of [`ContextualTextEncoder`].
+///
+/// Warm-starts from `contextual_text_{dim}d.bpk` (auto-upgrading legacy `32`-token checkpoints
+/// bit-for-bit on positions `0..33`), trains strictly on leak-free long-context corpora
+/// (`SimpleWiki EN` train split, `TinyStories`, `ConceptNet 5.7.0` causal/physical chains,
+/// multi-scale Yarowsky WSD), and anchors `sent_proj`, `vis_proj`, and `tok_proj` to a frozen
+/// teacher snapshot (`anchor_cos >= min_anchor_cos`) so `VisionEncoder512`, `AudioEncoder512`,
+/// `TemporalVisionEncoder`, `TactileAdapter`, and `AssociativeMemory` require ZERO retraining.
+pub fn train_contextual_text_long_context(
+    memory: &AssociativeMemory,
+    datasets_root: &Path,
+    ckpt_dir: &Path,
+    cfg: &LongContextTextTrainConfig,
+    device: &Device,
+) -> Result<LongContextTextTrainReport, WorkspaceError> {
+    let t0 = Instant::now();
+    let train_dev = device.clone().autodiff();
+    let infer_dev = device.clone().without_autodiff();
+    let ctx_ckpt_path = ckpt_dir.join(format!("contextual_text_{}d.bpk", cfg.dim));
+    let ctx_meta_path = contextual_text_meta_path(&ctx_ckpt_path);
+
+    if !ctx_ckpt_path.is_file() {
+        return Err(WorkspaceError::Store(format!(
+            "cannot run M56 long-context additive training: missing '{}'",
+            ctx_ckpt_path.display()
+        )));
+    }
+
+    // 1. Safe pre-M56 backup (only created once, never overwritten if already present).
+    let backup_dir = ckpt_dir.join("backups");
+    let backup_ckpt = backup_dir.join(format!("contextual_text_{}d.pre_m56.bpk", cfg.dim));
+    let backup_meta = backup_dir.join(format!("contextual_text_{}d.pre_m56.meta.json", cfg.dim));
+    if !backup_ckpt.is_file() {
+        fs::create_dir_all(&backup_dir).map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        fs::copy(&ctx_ckpt_path, &backup_ckpt).map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        if ctx_meta_path.is_file() {
+            let _ = fs::copy(&ctx_meta_path, &backup_meta);
+        }
+        println!(
+            "[M56] backed up pre-M56 checkpoint -> {}",
+            backup_ckpt.display()
+        );
+    }
+
+    let prev_meta = ContextualTextEncoder::load_meta(&ctx_meta_path).unwrap_or_default();
+
+    // 2. Load & auto-upgrade `32 -> 128` checkpoint and snapshot frozen anchor teacher.
+    let mut text_enc =
+        ContextualTextEncoder::new(&ContextualTextConfig::for_dim(cfg.dim), &train_dev)
+            .load_checkpoint(&ctx_ckpt_path)
+            .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+    let anchor_teacher = text_enc.valid().to_device(&infer_dev);
+
+    // 3. Build leak-free long-context datasets + anchor replay pool.
+    let word_lookup = build_word_embedding_lookup(memory);
+    let lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
+    let polysemous = collect_polysemous_words(memory);
+
+    let wiki_path = datasets_root.join("text").join("simplewiki_en.jsonl");
+    let stories_path = datasets_root.join("text").join("tinystories_valid.txt");
+
+    let (mut long_jepa, mut long_yar) = load_long_context_wiki_and_stories(
+        &wiki_path,
+        &stories_path,
+        &word_lookup,
+        (!polysemous.is_empty()).then_some(&polysemous),
+        cfg.dim,
+        cfg.max_long_wiki,
+        cfg.max_long_stories,
+        cfg.seed,
+    );
+    let cn_chains = load_conceptnet_multiclause_chains(
+        ckpt_dir,
+        &word_lookup,
+        cfg.dim,
+        cfg.max_cn_chains,
+        cfg.seed ^ 0xA5A5,
+    );
+    let cn_chain_samples = cn_chains.len();
+    long_jepa.extend(cn_chains);
+
+    // Held-out SimpleWiki (`art_idx % 10 == 0`) calibration pairs (strictly leak-free).
+    let (_, _, calib_pairs) = load_yarowsky_and_jepa(
+        &wiki_path,
+        &stories_path,
+        &word_lookup,
+        (!polysemous.is_empty()).then_some(&polysemous),
+        cfg.dim,
+        1000,
+        0,
+    );
+
+    // Anchor replay pool: WordNet clean glosses + Flickr30k train captions (pre-encoded by teacher).
+    let gloss_samples = load_synset_gloss_samples(memory, 4_000);
+    let flickr_caps = load_flickr_train_captions_only(datasets_root, 4_000);
+    let mut raw_anchors: Vec<(Vec<String>, usize)> =
+        Vec::with_capacity(gloss_samples.len() + flickr_caps.len());
+    for g in &gloss_samples {
+        if g.tokens.len() >= 3 {
+            let mp = (g.tokens.len() / 2).min(g.tokens.len() - 1);
+            raw_anchors.push((g.tokens.clone(), mp));
+        }
+    }
+    for cap in flickr_caps {
+        let mp = (cap.len() / 2).min(cap.len().saturating_sub(1));
+        raw_anchors.push((cap, mp));
+    }
+    deterministic_shuffle(&mut raw_anchors, cfg.seed ^ 0x4A43_0001);
+
+    let anchor_texts: Vec<String> = raw_anchors.iter().map(|(t, _)| t.join(" ")).collect();
+    let t_sents = anchor_teacher
+        .encode_sentences_with_lookup(&anchor_texts, lookup_fn, &infer_dev)
+        .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+    let t_vis = anchor_teacher
+        .encode_vis_sentences_with_lookup(&anchor_texts, lookup_fn, &infer_dev)
+        .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+    let t_toks = anchor_teacher
+        .encode_target_positions_with_lookup(&raw_anchors, true, lookup_fn, &infer_dev)
+        .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+
+    let mut anchors: Vec<AnchorReplaySample> = Vec::with_capacity(raw_anchors.len());
+    for ((((toks, mp), ts), tv), tt) in raw_anchors
+        .into_iter()
+        .zip(t_sents)
+        .zip(t_vis)
+        .zip(t_toks)
+    {
+        anchors.push(AnchorReplaySample {
+            tokens: toks,
+            mask_pos: mp,
+            teacher_sent: ts,
+            teacher_vis: tv,
+            teacher_tok: tt,
+        });
+    }
+
+    // Reserve 500 anchor samples strictly for post-training anchor cosine verification.
+    let eval_anchor_n = anchors.len().min(500);
+    let eval_anchors = anchors.split_off(anchors.len().saturating_sub(eval_anchor_n));
+
+    let long_jepa_samples = long_jepa.len();
+    let long_yarowsky_triplets = long_yar.len();
+    let anchor_samples = anchors.len();
+    println!(
+        "[M56 Long-Context 128-tok] loaded jepa={} (cn_chains={}) | yarowsky={} | anchor_train={} | anchor_eval={} | calib_pairs={}",
+        long_jepa_samples,
+        cn_chain_samples,
+        long_yarowsky_triplets,
+        anchor_samples,
+        eval_anchors.len(),
+        calib_pairs.len()
+    );
+    if long_jepa_samples < cfg.batch_size || anchor_samples < 16 {
+        return Err(WorkspaceError::Store(format!(
+            "insufficient M56 long-context data (jepa={long_jepa_samples}, anchors={anchor_samples})"
+        )));
+    }
+
+    let mut opt = AdamWConfig::new()
+        .with_weight_decay(1.0e-4)
+        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
+        .init();
+    let ce = CrossEntropyLossConfig::new().init(&train_dev);
+    let tau = 14.0f32;
+    let bs = cfg.batch_size.max(8);
+    let bs_anc = (bs / 2).max(8);
+    let bs_yar = (bs / 3).max(8);
+    let n_steps = long_jepa_samples / bs;
+    let total_steps = (cfg.epochs * n_steps).max(1);
+    let warmup_steps = (total_steps / 10).max(1);
+    let mut global_step = 0usize;
+    let mut final_loss = 0.0f32;
+
+    for ep in 0..cfg.epochs {
+        let ep_t0 = Instant::now();
+        deterministic_shuffle(&mut long_jepa, cfg.seed.wrapping_add((ep as u64) * 7919));
+        deterministic_shuffle(&mut long_yar, cfg.seed.wrapping_add((ep as u64) * 6151));
+        deterministic_shuffle(&mut anchors, cfg.seed.wrapping_add((ep as u64) * 4099));
+
+        let mut loss_acc = Tensor::<1>::zeros([1], &train_dev);
+        let mut step_cnt = 0usize;
+        let n_anc_b = (anchors.len() / bs_anc).max(1);
+        let n_yar_b = (long_yar.len() / bs_yar).max(1);
+
+        for s in 0..n_steps {
+            global_step += 1;
+            let lr = if global_step <= warmup_steps {
+                cfg.lr * (global_step as f64 / warmup_steps as f64)
+            } else {
+                let prog = (global_step - warmup_steps) as f64
+                    / (total_steps.saturating_sub(warmup_steps).max(1)) as f64;
+                let min_lr = cfg.lr * 0.12;
+                min_lr + 0.5 * (cfg.lr - min_lr) * (1.0 + (std::f64::consts::PI * prog).cos())
+            };
+
+            // 1. Long-context masked Text-JEPA step (`24..=120` tokens, trimmed batch).
+            let slice = &long_jepa[s * bs..(s + 1) * bs];
+            let items: Vec<(Vec<String>, Option<usize>)> = slice
+                .iter()
+                .map(|m| (m.tokens.clone(), Some(m.target_pos)))
+                .collect();
+            let batch =
+                build_contextual_text_batch_trimmed_with_lex(&items, cfg.dim, lookup_fn, &train_dev);
+            let actual_seq = batch.word_ids.dims()[1];
+            let (_, _, tok_unit, _) = text_enc.forward_full(&batch);
+
+            let mut gather = vec![0.0f32; bs * actual_seq];
+            let mut tgt_flat = Vec::with_capacity(bs * cfg.dim);
+            let max_pos = actual_seq.saturating_sub(2);
+            for (row, m) in slice.iter().enumerate() {
+                let p = m.target_pos.min(max_pos) + 1;
+                gather[row * actual_seq + p] = 1.0;
+                tgt_flat.extend_from_slice(&m.target_vec);
+            }
+            let g_t = Tensor::<3>::from_data(TensorData::new(gather, [bs, actual_seq, 1]), &train_dev);
+            let pred = (tok_unit * g_t).sum_dim(1).reshape([bs, cfg.dim]);
+            let tgt = Tensor::<2>::from_data(TensorData::new(tgt_flat, [bs, cfg.dim]), &train_dev);
+
+            let logits = pred.clone().matmul(tgt.clone().transpose()).mul_scalar(tau);
+            let labels = Tensor::<1, Int>::from_data(
+                TensorData::new((0..bs as i32).collect::<Vec<_>>(), [bs]),
+                &train_dev,
+            );
+            let l_nce = ce.forward(logits, labels);
+            let l_cos = Tensor::<1>::ones([1], &train_dev) - (pred * tgt).sum_dim(1).mean();
+            let mut total_loss = l_nce.mul_scalar(0.65) + l_cos.mul_scalar(0.35);
+
+            // 2. Multi-scale Yarowsky WSD triplet step (every 2 steps).
+            if s % 2 == 0 && long_yar.len() >= bs_yar {
+                let yi = (ep * n_steps + s) % n_yar_b;
+                let y_slice = &long_yar[yi * bs_yar..(yi + 1) * bs_yar];
+                let yb = y_slice.len();
+                let mut y_items: Vec<(Vec<String>, Option<usize>)> = Vec::with_capacity(yb * 3);
+                let mut y_pos: Vec<usize> = Vec::with_capacity(yb * 3);
+                for t in y_slice {
+                    y_items.push((t.anc_tokens.clone(), Some(t.anc_pos)));
+                    y_pos.push(t.anc_pos);
+                }
+                for t in y_slice {
+                    y_items.push((t.pos_tokens.clone(), Some(t.pos_pos)));
+                    y_pos.push(t.pos_pos);
+                }
+                for t in y_slice {
+                    y_items.push((t.neg_tokens.clone(), Some(t.neg_pos)));
+                    y_pos.push(t.neg_pos);
+                }
+                let y_batch = build_contextual_text_batch_trimmed_with_lex(
+                    &y_items,
+                    cfg.dim,
+                    lookup_fn,
+                    &train_dev,
+                );
+                let y_seq = y_batch.word_ids.dims()[1];
+                let (_, _, y_tok, _) = text_enc.forward_full(&y_batch);
+                let mut y_gm = vec![0.0f32; (yb * 3) * y_seq];
+                let y_max_p = y_seq.saturating_sub(2);
+                for (row, &p) in y_pos.iter().enumerate() {
+                    y_gm[row * y_seq + (p.min(y_max_p) + 1)] = 1.0;
+                }
+                let y_gm_t = Tensor::<3>::from_data(
+                    TensorData::new(y_gm, [yb * 3, y_seq, 1]),
+                    &train_dev,
+                );
+                let y_vecs = (y_tok * y_gm_t).sum_dim(1).reshape([yb * 3, cfg.dim]);
+                let y_anc = y_vecs.clone().slice([0..yb, 0..cfg.dim]);
+                let y_p = y_vecs.clone().slice([yb..(2 * yb), 0..cfg.dim]);
+                let y_n = y_vecs.slice([(2 * yb)..(3 * yb), 0..cfg.dim]);
+                let sim_p = (y_anc.clone() * y_p).sum_dim(1); // [yb, 1]
+                let sim_n = (y_anc * y_n).sum_dim(1); // [yb, 1]
+                let l_yar = activation::relu(sim_n - sim_p + 0.25).mean();
+                total_loss = total_loss + l_yar.mul_scalar(0.55);
+            }
+
+            // 3. Frozen-teacher anchor replay (`sent_proj` + `vis_proj` + `tok_proj`) every step.
+            let ai = (ep * n_steps + s) % n_anc_b;
+            let a_slice = &anchors[ai * bs_anc..(ai + 1) * bs_anc];
+            let ab = a_slice.len();
+            let a_unmasked: Vec<(Vec<String>, Option<usize>)> =
+                a_slice.iter().map(|a| (a.tokens.clone(), None)).collect();
+            let a_masked: Vec<(Vec<String>, Option<usize>)> = a_slice
+                .iter()
+                .map(|a| (a.tokens.clone(), Some(a.mask_pos)))
+                .collect();
+            let a_batch = build_contextual_text_batch_trimmed_with_lex(
+                &a_unmasked,
+                cfg.dim,
+                lookup_fn,
+                &train_dev,
+            );
+            let (s_sent, s_vis) = text_enc.forward_sent_and_vis(&a_batch);
+
+            let am_batch = build_contextual_text_batch_trimmed_with_lex(
+                &a_masked,
+                cfg.dim,
+                lookup_fn,
+                &train_dev,
+            );
+            let am_seq = am_batch.word_ids.dims()[1];
+            let (_, _, s_tok_all, _) = text_enc.forward_full(&am_batch);
+            let mut am_gm = vec![0.0f32; ab * am_seq];
+            let am_max_p = am_seq.saturating_sub(2);
+            let mut ts_flat = Vec::with_capacity(ab * cfg.dim);
+            let mut tv_flat = Vec::with_capacity(ab * cfg.dim);
+            let mut tt_flat = Vec::with_capacity(ab * cfg.dim);
+            for (row, a) in a_slice.iter().enumerate() {
+                am_gm[row * am_seq + (a.mask_pos.min(am_max_p) + 1)] = 1.0;
+                ts_flat.extend_from_slice(&a.teacher_sent);
+                tv_flat.extend_from_slice(&a.teacher_vis);
+                tt_flat.extend_from_slice(&a.teacher_tok);
+            }
+            let am_gm_t =
+                Tensor::<3>::from_data(TensorData::new(am_gm, [ab, am_seq, 1]), &train_dev);
+            let s_tok = (s_tok_all * am_gm_t).sum_dim(1).reshape([ab, cfg.dim]);
+
+            let ts_t = Tensor::<2>::from_data(TensorData::new(ts_flat, [ab, cfg.dim]), &train_dev);
+            let tv_t = Tensor::<2>::from_data(TensorData::new(tv_flat, [ab, cfg.dim]), &train_dev);
+            let tt_t = Tensor::<2>::from_data(TensorData::new(tt_flat, [ab, cfg.dim]), &train_dev);
+            let ones = Tensor::<1>::ones([1], &train_dev);
+            let l_anc_sent = ones.clone() - (s_sent * ts_t).sum_dim(1).mean();
+            let l_anc_vis = ones.clone() - (s_vis * tv_t).sum_dim(1).mean();
+            let l_anc_tok = ones - (s_tok * tt_t).sum_dim(1).mean();
+            let l_anchor = l_anc_sent + l_anc_vis + l_anc_tok.mul_scalar(0.5);
+
+            total_loss = total_loss + l_anchor.mul_scalar(cfg.lambda_anchor);
+
+            loss_acc = loss_acc + total_loss.clone().detach();
+            step_cnt += 1;
+
+            let mut grads = total_loss.backward();
+            let gp = GradientsParams::from_module(&mut grads, &text_enc);
+            text_enc = opt.step(lr, text_enc, gp);
+        }
+
+        let mean_l = if step_cnt > 0 {
+            loss_acc
+                .into_data()
+                .try_to_vec::<f32>()
+                .ok()
+                .and_then(|v| v.first().copied())
+                .unwrap_or(0.0)
+                / (step_cnt as f32)
+        } else {
+            0.0
+        };
+        if !mean_l.is_finite() {
+            return Err(WorkspaceError::Store(format!(
+                "non-finite loss ({mean_l}) in M56 long-context epoch {}",
+                ep + 1
+            )));
+        }
+        final_loss = mean_l;
+        println!(
+            "  [M56 ep {}/{}] steps={} mean_loss={:.4} ({:.1}s)",
+            ep + 1,
+            cfg.epochs,
+            step_cnt,
+            mean_l,
+            ep_t0.elapsed().as_secs_f64()
+        );
+    }
+
+    // 4. Verify frozen-teacher anchor preservation (`>= cfg.min_anchor_cos`) across all 3 heads.
+    let eval_text = text_enc.valid().to_device(&infer_dev);
+    let eval_texts: Vec<String> = eval_anchors.iter().map(|a| a.tokens.join(" ")).collect();
+    let eval_pairs: Vec<(Vec<String>, usize)> = eval_anchors
+        .iter()
+        .map(|a| (a.tokens.clone(), a.mask_pos))
+        .collect();
+    let new_sents = eval_text
+        .encode_sentences_with_lookup(&eval_texts, lookup_fn, &infer_dev)
+        .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+    let new_vis = eval_text
+        .encode_vis_sentences_with_lookup(&eval_texts, lookup_fn, &infer_dev)
+        .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+    let new_toks = eval_text
+        .encode_target_positions_with_lookup(&eval_pairs, true, lookup_fn, &infer_dev)
+        .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+
+    let en = eval_anchors.len().max(1) as f32;
+    let anchor_sent_cos = new_sents
+        .iter()
+        .zip(eval_anchors.iter())
+        .map(|(p, a)| cosine_similarity(p, &a.teacher_sent))
+        .sum::<f32>()
+        / en;
+    let anchor_vis_cos = new_vis
+        .iter()
+        .zip(eval_anchors.iter())
+        .map(|(p, a)| cosine_similarity(p, &a.teacher_vis))
+        .sum::<f32>()
+        / en;
+    let anchor_tok_cos = new_toks
+        .iter()
+        .zip(eval_anchors.iter())
+        .map(|(p, a)| cosine_similarity(p, &a.teacher_tok))
+        .sum::<f32>()
+        / en;
+
+    println!(
+        "[M56 anchor check] sent_cos={:.4} | vis_cos={:.4} | tok_cos={:.4} (gate >= {:.2})",
+        anchor_sent_cos, anchor_vis_cos, anchor_tok_cos, cfg.min_anchor_cos
+    );
+    if anchor_sent_cos < cfg.min_anchor_cos || anchor_vis_cos < cfg.min_anchor_cos {
+        return Err(WorkspaceError::Store(format!(
+            "M56 anchor gate failed (sent_cos={anchor_sent_cos:.4}, vis_cos={anchor_vis_cos:.4} < {:.2}); checkpoint NOT overwritten",
+            cfg.min_anchor_cos
+        )));
+    }
+
+    // 5. Save upgraded 128-token checkpoint + leak-free SimpleWiki WSD recalibration
+    //    (preserving Vision/SugarCrepe calibration fields from pre-M56 meta since Vision is frozen).
+    eval_text
+        .save_checkpoint(&ctx_ckpt_path)
+        .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+
+    let mut meta = prev_meta;
+    meta.dim = cfg.dim;
+    meta.anchor_cos = anchor_sent_cos.min(anchor_vis_cos);
+    if !calib_pairs.is_empty() {
+        let mut pairs_a = Vec::with_capacity(calib_pairs.len());
+        let mut pairs_b = Vec::with_capacity(calib_pairs.len());
+        for p in &calib_pairs {
+            pairs_a.push((p.tokens_a.clone(), p.pos_a));
+            pairs_b.push((p.tokens_b.clone(), p.pos_b));
+        }
+        let ma = eval_text
+            .encode_target_positions_with_lookup(&pairs_a, true, lookup_fn, &infer_dev)
+            .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        let mb = eval_text
+            .encode_target_positions_with_lookup(&pairs_b, true, lookup_fn, &infer_dev)
+            .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        let mut gloss_cache: HashMap<ConceptId, Vec<f32>> = HashMap::new();
+        let mut comps: Vec<(f32, f32, f32, bool)> = Vec::with_capacity(calib_pairs.len());
+        for (i, p) in calib_pairs.iter().enumerate() {
+            let (c_s, s_s, a_s, _) = score_wic_pair_components(
+                memory,
+                &eval_text,
+                &word_lookup,
+                &p.word,
+                None,
+                &p.tokens_a,
+                Some(p.pos_a),
+                &p.tokens_b,
+                Some(p.pos_b),
+                &ma[i],
+                &mb[i],
+                &mut gloss_cache,
+                &infer_dev,
+            );
+            comps.push((c_s, s_s, a_s, p.same_article));
+        }
+        let mut best_wic = (
+            meta.wic_same_threshold,
+            meta.wic_ctx_weight,
+            meta.wic_sense_weight,
+            meta.wic_align_weight,
+            meta.calibration_same_mean,
+            meta.calibration_diff_mean,
+            f32::NEG_INFINITY,
+            meta.wiki_calib_acc,
+        );
+        let weight_grid = [
+            (0.55f32, 0.25f32, 0.20f32),
+            (0.50, 0.30, 0.20),
+            (0.45, 0.35, 0.20),
+            (0.60, 0.20, 0.20),
+            (0.40, 0.30, 0.30),
+        ];
+        for &(wc, ws, wa) in &weight_grid {
+            let scores: Vec<(f32, bool)> = comps
+                .iter()
+                .map(|&(c, s, a, y)| (wc * c + ws * s + wa * a, y))
+                .collect();
+            let same_s: Vec<f32> = scores.iter().filter(|x| x.1).map(|x| x.0).collect();
+            let diff_s: Vec<f32> = scores.iter().filter(|x| !x.1).map(|x| x.0).collect();
+            let sm = if same_s.is_empty() {
+                0.55
+            } else {
+                same_s.iter().sum::<f32>() / same_s.len() as f32
+            };
+            let dm = if diff_s.is_empty() {
+                0.20
+            } else {
+                diff_s.iter().sum::<f32>() / diff_s.len() as f32
+            };
+            let lo = dm.min(sm) - 0.10;
+            let hi = dm.max(sm) + 0.10;
+            let pos_n = scores.iter().filter(|x| x.1).count().max(1) as f32;
+            let neg_n = scores.iter().filter(|x| !x.1).count().max(1) as f32;
+            for step in 0..=80 {
+                let thr = lo + (hi - lo) * (step as f32 / 80.0);
+                let tp = scores.iter().filter(|&&(sc, y)| y && sc >= thr).count() as f32;
+                let tn = scores.iter().filter(|&&(sc, y)| !y && sc < thr).count() as f32;
+                let bal_acc = 0.5 * (tp / pos_n + tn / neg_n);
+                let pred_t = scores.iter().filter(|&&(sc, _)| sc >= thr).count() as f32
+                    / scores.len() as f32;
+                let obj = bal_acc - (pred_t - 0.5).abs() * 0.20;
+                if obj > best_wic.6 {
+                    best_wic = (thr.clamp(0.05, 0.90), wc, ws, wa, sm, dm, obj, bal_acc);
+                }
+            }
+        }
+        meta.wic_same_threshold = best_wic.0;
+        meta.wic_ctx_weight = best_wic.1;
+        meta.wic_sense_weight = best_wic.2;
+        meta.wic_align_weight = best_wic.3;
+        meta.wic_gloss_weight = best_wic.2;
+        meta.calibration_same_mean = best_wic.4;
+        meta.calibration_diff_mean = best_wic.5;
+        meta.wiki_calib_acc = best_wic.7;
+    }
+
+    ContextualTextEncoder::save_meta(&ctx_meta_path, &meta)
+        .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+
+    Ok(LongContextTextTrainReport {
+        long_jepa_samples,
+        long_yarowsky_triplets,
+        cn_chain_samples,
+        anchor_samples,
+        final_loss,
+        anchor_sent_cos,
+        anchor_vis_cos,
+        anchor_tok_cos,
+        meta,
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+    })
 }

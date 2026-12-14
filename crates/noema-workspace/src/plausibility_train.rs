@@ -247,7 +247,7 @@ fn split_sentences_clean(text: &str) -> Vec<String> {
     for raw in text.split(['.', '!', '?', '\n']) {
         let s = raw.trim();
         let wc = s.split_whitespace().count();
-        if (5..=32).contains(&wc) && s.len() <= 220 {
+        if (5..=96).contains(&wc) && s.len() <= 640 {
             out.push(s.to_string());
         }
     }

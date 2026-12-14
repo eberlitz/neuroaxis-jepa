@@ -245,9 +245,10 @@ pub use text_planes::{
     try_parse_clarification_reply,
 };
 pub use text_train::{
-    ContextualTextTrainConfig, ContextualTextTrainReport, build_clean_sense_profile,
-    build_word_embedding_lookup, calibrate_contextual_text_encoder, score_wic_pair_components,
-    synthesize_negclip_5way_m41, train_contextual_text_encoder,
+    ContextualTextTrainConfig, ContextualTextTrainReport, LongContextTextTrainConfig,
+    LongContextTextTrainReport, build_clean_sense_profile, build_word_embedding_lookup,
+    calibrate_contextual_text_encoder, score_wic_pair_components, synthesize_negclip_5way_m41,
+    train_contextual_text_encoder, train_contextual_text_long_context,
 };
 pub use runtime::{
     CognitiveRuntime, ConceptInspection, RuntimeCommand, RuntimeConfig, RuntimeEngineSnapshot,

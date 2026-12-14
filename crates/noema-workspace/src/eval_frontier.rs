@@ -867,12 +867,13 @@ fn damped_zscore(vals: &[f32], scale_floor: f32) -> Vec<f32> {
 }
 
 /// Builds a `<= 30`-word windowed completion string keeping the tail of `prompt` + `choice`
-/// so `ContextualTextEncoder` (`CTX_MAX_SEQ_LEN = 32`) never truncates the contrastive choice.
+/// Packs prompt + choice into `<= 124` tokens so `ContextualTextEncoder` (`CTX_MAX_SEQ_LEN = 128`)
+/// preserves long multi-sentence passages without truncating the contrastive choice (`M56`).
 fn build_windowed_completion(prompt: &str, choice: &str) -> String {
     let p_toks = tokenize_ordered_words(prompt);
     let c_toks = tokenize_ordered_words(choice);
-    let c_take = c_toks.len().min(12);
-    let p_take = p_toks.len().min(30usize.saturating_sub(c_take));
+    let c_take = c_toks.len().min(32);
+    let p_take = p_toks.len().min(124usize.saturating_sub(c_take));
     let mut out = Vec::with_capacity(p_take + c_take);
     out.extend_from_slice(&p_toks[p_toks.len().saturating_sub(p_take)..]);
     out.extend_from_slice(&c_toks[..c_take]);
@@ -1002,12 +1003,14 @@ struct Jepa2DelibBatch {
 }
 
 /// Runs batched `JEPA-2` recurrent deliberation over structured clause/entity token sets
-/// `[B, M <= max_entities, D]` (`M55`).
-#[allow(clippy::type_complexity)]
+/// `[B, M <= max_entities, D]` (`M55`/`M56`), selecting the top-`max_entities` highest-IDF
+/// content tokens across the full `128`-token passage and restoring reading order.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn run_jepa2_deliberation_on_prompts(
     ws_model: &WorkspaceModel,
     tok_prompts: Option<&Vec<Vec<(String, Vec<f32>)>>>,
     ctx_prompts: Option<&Vec<Vec<f32>>>,
+    graph_idx: Option<&MemoryGraphIndex>,
     prompt_count: usize,
     dim: usize,
     think_steps: usize,
@@ -1037,13 +1040,36 @@ fn run_jepa2_deliberation_on_prompts(
             let mut ents = Vec::new();
             if let Some(tp) = tok_prompts {
                 if let Some(toks) = tp.get(qi) {
-                    for (w, v) in toks {
+                    let mut scored: Vec<(usize, f32, &[f32])> = Vec::new();
+                    for (pos_idx, (w, v)) in toks.iter().enumerate() {
                         if w.len() >= 2 && !is_non_inducible_function_word(w) && v.len() == dim {
-                            ents.push(l2_normalize(v));
-                            if ents.len() >= max_ent {
-                                break;
-                            }
+                            let idf = if let Some(g) = graph_idx {
+                                let s = singularize_en_lemma(w);
+                                g.gloss_idf(&s)
+                            } else {
+                                (w.len().min(12) as f32) * 0.25
+                            };
+                            scored.push((pos_idx, idf, v.as_slice()));
                         }
+                    }
+                    if scored.len() > max_ent {
+                        if graph_idx.is_some() {
+                            scored.sort_by(|a, b| {
+                                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                            });
+                            scored.truncate(max_ent);
+                            scored.sort_by_key(|x| x.0);
+                        } else {
+                            // Evenly span the full passage when no IDF index is provided.
+                            let n = scored.len();
+                            let picked: Vec<(usize, f32, &[f32])> = (0..max_ent)
+                                .map(|k| scored[(k * n) / max_ent])
+                                .collect();
+                            scored = picked;
+                        }
+                    }
+                    for (_, _, v) in scored {
+                        ents.push(l2_normalize(v));
                     }
                 }
             }
@@ -1192,6 +1218,7 @@ pub fn evaluate_mcq_deliberation_depth_ablation(
         ws_model,
         tok_prompts.as_ref(),
         ctx_prompts.as_ref(),
+        None,
         all_items.len(),
         dim,
         1,
@@ -1203,6 +1230,7 @@ pub fn evaluate_mcq_deliberation_depth_ablation(
         ws_model,
         tok_prompts.as_ref(),
         ctx_prompts.as_ref(),
+        None,
         all_items.len(),
         dim,
         4,
@@ -1214,6 +1242,7 @@ pub fn evaluate_mcq_deliberation_depth_ablation(
         ws_model,
         tok_prompts.as_ref(),
         ctx_prompts.as_ref(),
+        None,
         all_items.len(),
         dim,
         6,
@@ -1447,6 +1476,7 @@ fn evaluate_mcq_items_with_graph(
                 m,
                 tok_prompts.as_ref(),
                 ctx_prompts.as_ref(),
+                Some(graph_idx),
                 items.len(),
                 dim,
                 deliberation_think_steps.max(1),

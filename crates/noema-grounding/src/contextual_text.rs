@@ -24,7 +24,7 @@ use crate::model::l2_normalize_rows;
 /// Vocabulary hash table size (`0=PAD`, `1=CLS`, `2=MASK`, `3..16384=hashed word/stem/suffix`).
 pub const CTX_VOCAB_BUCKETS: usize = 16_384;
 /// Maximum real word tokens encoded per clause/sentence (excluding leading `[CLS]`).
-pub const CTX_MAX_SEQ_LEN: usize = 32;
+pub const CTX_MAX_SEQ_LEN: usize = 128;
 /// Total sequence length including leading `[CLS]` token at position `0`.
 pub const CTX_SEQ_WITH_CLS: usize = CTX_MAX_SEQ_LEN + 1;
 
@@ -222,6 +222,43 @@ pub fn build_contextual_text_batch(
     }
 }
 
+/// Builds a trimmed-length [`ContextualTextBatch`] whose sequence dimension is
+/// `max_tokens_in_batch.clamp(1, CTX_MAX_SEQ_LEN) + 1`, avoiding quadratic `128×128` attention
+/// overhead on short clauses while supporting full `128`-token passages (`M56`).
+pub fn build_contextual_text_batch_trimmed(
+    items: &[(Vec<String>, Option<usize>)],
+    device: &Device,
+) -> ContextualTextBatch {
+    let b = items.len();
+    let max_toks = items
+        .iter()
+        .map(|(toks, mpos)| toks.len().max(mpos.map_or(0, |p| p + 1)))
+        .max()
+        .unwrap_or(1)
+        .clamp(1, CTX_MAX_SEQ_LEN);
+    let seq = max_toks + 1;
+    let mut flat_w = Vec::with_capacity(b * seq);
+    let mut flat_s = Vec::with_capacity(b * seq);
+    let mut flat_f = Vec::with_capacity(b * seq);
+    let mut flat_m = Vec::with_capacity(b * seq);
+
+    for (toks, mpos) in items {
+        let (w, s, f, m) = encode_contextual_tokens(toks, *mpos);
+        flat_w.extend_from_slice(&w[..seq]);
+        flat_s.extend_from_slice(&s[..seq]);
+        flat_f.extend_from_slice(&f[..seq]);
+        flat_m.extend_from_slice(&m[..seq]);
+    }
+
+    ContextualTextBatch {
+        word_ids: Tensor::<2, Int>::from_data(TensorData::new(flat_w, [b, seq]), device),
+        stem_ids: Tensor::<2, Int>::from_data(TensorData::new(flat_s, [b, seq]), device),
+        suf_ids: Tensor::<2, Int>::from_data(TensorData::new(flat_f, [b, seq]), device),
+        mask: Tensor::<2>::from_data(TensorData::new(flat_m, [b, seq]), device),
+        lex_vecs: None,
+    }
+}
+
 /// Morphological fallback helper for grounded lexical lookup (`exact -> -ies/-ied -> -ing/-ed/-es/-s`).
 pub fn lookup_with_morph<'a, F>(low: &str, lookup: &F) -> Option<&'a [f32]>
 where
@@ -304,6 +341,68 @@ where
         flat_m.extend_from_slice(&m);
 
         for (i, tok) in toks.iter().take(CTX_MAX_SEQ_LEN).enumerate() {
+            if *mpos == Some(i) {
+                continue;
+            }
+            let low = tok.trim().to_ascii_lowercase();
+            if low.is_empty() {
+                continue;
+            }
+            if let Some(v) = lookup_with_morph(&low, &lookup) {
+                if v.len() == dim {
+                    let pos = i + 1;
+                    let off = (row_idx * seq + pos) * dim;
+                    flat_lex[off..off + dim].copy_from_slice(v);
+                }
+            }
+        }
+    }
+
+    ContextualTextBatch {
+        word_ids: Tensor::<2, Int>::from_data(TensorData::new(flat_w, [b, seq]), device),
+        stem_ids: Tensor::<2, Int>::from_data(TensorData::new(flat_s, [b, seq]), device),
+        suf_ids: Tensor::<2, Int>::from_data(TensorData::new(flat_f, [b, seq]), device),
+        mask: Tensor::<2>::from_data(TensorData::new(flat_m, [b, seq]), device),
+        lex_vecs: Some(Tensor::<3>::from_data(
+            TensorData::new(flat_lex, [b, seq, dim]),
+            device,
+        )),
+    }
+}
+
+/// Builds a trimmed-length [`ContextualTextBatch`] with ConceptNet-grounded `dim`-d lexical token
+/// embeddings (`seq = max_tokens_in_batch.clamp(1, CTX_MAX_SEQ_LEN) + 1`, `M56`).
+pub fn build_contextual_text_batch_trimmed_with_lex<'a, F>(
+    items: &[(Vec<String>, Option<usize>)],
+    dim: usize,
+    lookup: F,
+    device: &Device,
+) -> ContextualTextBatch
+where
+    F: Fn(&str) -> Option<&'a [f32]>,
+{
+    let b = items.len();
+    let max_toks = items
+        .iter()
+        .map(|(toks, mpos)| toks.len().max(mpos.map_or(0, |p| p + 1)))
+        .max()
+        .unwrap_or(1)
+        .clamp(1, CTX_MAX_SEQ_LEN);
+    let seq = max_toks + 1;
+    let mut flat_w = Vec::with_capacity(b * seq);
+    let mut flat_s = Vec::with_capacity(b * seq);
+    let mut flat_f = Vec::with_capacity(b * seq);
+    let mut flat_m = Vec::with_capacity(b * seq);
+    let mut flat_lex = vec![0.0f32; b * seq * dim];
+
+    for (row_idx, (toks, mpos)) in items.iter().enumerate() {
+        let (w, s, f, m) = encode_contextual_tokens(toks, *mpos);
+        flat_w.extend_from_slice(&w[..seq]);
+        flat_s.extend_from_slice(&s[..seq]);
+        flat_f.extend_from_slice(&f[..seq]);
+        flat_m.extend_from_slice(&m[..seq]);
+
+        for (i, tok) in toks.iter().take(max_toks).enumerate() {
             if *mpos == Some(i) {
                 continue;
             }
@@ -530,6 +629,18 @@ impl ContextualTextEncoder {
         (vis_unit, vis_raw)
     }
 
+    /// Single-backbone forward pass returning both unit-normalized `(sent_unit, vis_unit)` (`M56`),
+    /// avoiding duplicate Transformer backbone evaluation during anchor replay.
+    pub fn forward_sent_and_vis(&self, batch: &ContextualTextBatch) -> (Tensor<2>, Tensor<2>) {
+        let (sent_h, _) = self.encode_backbone(batch);
+        let sent_raw = self.sent_proj.forward(sent_h.clone());
+        let vis_raw = self.vis_proj.forward(sent_h);
+        (
+            l2_normalize_rows(sent_raw, self.dim),
+            l2_normalize_rows(vis_raw, self.dim),
+        )
+    }
+
     /// Encodes captions in chunks into unit-normalized `dim`-d vision-aligned vectors via `vis_proj`
     /// using ConceptNet-grounded lexical token vectors from `lookup`.
     pub fn encode_vis_sentences_with_lookup<'a, F>(
@@ -551,7 +662,12 @@ impl ContextualTextEncoder {
                 .iter()
                 .map(|s| (tokenize_ordered_words(s), None))
                 .collect();
-            let batch = build_contextual_text_batch_with_lex(&items, self.dim, &lookup, &infer_dev);
+            let batch = build_contextual_text_batch_trimmed_with_lex(
+                &items,
+                self.dim,
+                &lookup,
+                &infer_dev,
+            );
             let (vis_unit, _) = self.forward_vis_sentence(&batch);
             let flat = vis_unit
                 .try_into_data()
@@ -581,7 +697,7 @@ impl ContextualTextEncoder {
                 .iter()
                 .map(|s| (tokenize_ordered_words(s), None))
                 .collect();
-            let batch = build_contextual_text_batch(&items, &infer_dev);
+            let batch = build_contextual_text_batch_trimmed(&items, &infer_dev);
             let (sent_unit, _, _, _) = self.forward_full(&batch);
             let flat = sent_unit
                 .try_into_data()
@@ -616,16 +732,18 @@ impl ContextualTextEncoder {
                     (toks.clone(), mask_target.then_some(clamped))
                 })
                 .collect();
-            let batch = build_contextual_text_batch(&items, &infer_dev);
+            let batch = build_contextual_text_batch_trimmed(&items, &infer_dev);
+            let actual_seq = batch.word_ids.dims()[1];
             let (_, _, tok_unit, _) = self.forward_full(&batch);
             let flat = tok_unit
                 .try_into_data()
                 .map_err(|e| GroundingError::TensorRead(e.to_string()))?
                 .try_to_vec::<f32>()
                 .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
-            let stride = CTX_SEQ_WITH_CLS * self.dim;
+            let stride = actual_seq * self.dim;
+            let max_pos = actual_seq.saturating_sub(2);
             for (row_idx, (_, tgt_idx)) in chunk.iter().enumerate() {
-                let pos = ((*tgt_idx).min(CTX_MAX_SEQ_LEN.saturating_sub(1))) + 1;
+                let pos = (*tgt_idx).min(max_pos) + 1;
                 let off = row_idx * stride + pos * self.dim;
                 out.push(flat[off..off + self.dim].to_vec());
             }
@@ -654,7 +772,12 @@ impl ContextualTextEncoder {
                 .iter()
                 .map(|s| (tokenize_ordered_words(s), None))
                 .collect();
-            let batch = build_contextual_text_batch_with_lex(&items, self.dim, &lookup, &infer_dev);
+            let batch = build_contextual_text_batch_trimmed_with_lex(
+                &items,
+                self.dim,
+                &lookup,
+                &infer_dev,
+            );
             let (sent_unit, _, _, _) = self.forward_full(&batch);
             let flat = sent_unit
                 .try_into_data()
@@ -694,16 +817,23 @@ impl ContextualTextEncoder {
                     (toks.clone(), mask_target.then_some(clamped))
                 })
                 .collect();
-            let batch = build_contextual_text_batch_with_lex(&items, self.dim, &lookup, &infer_dev);
+            let batch = build_contextual_text_batch_trimmed_with_lex(
+                &items,
+                self.dim,
+                &lookup,
+                &infer_dev,
+            );
+            let actual_seq = batch.word_ids.dims()[1];
             let (_, _, tok_unit, _) = self.forward_full(&batch);
             let flat = tok_unit
                 .try_into_data()
                 .map_err(|e| GroundingError::TensorRead(e.to_string()))?
                 .try_to_vec::<f32>()
                 .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
-            let stride = CTX_SEQ_WITH_CLS * self.dim;
+            let stride = actual_seq * self.dim;
+            let max_pos = actual_seq.saturating_sub(2);
             for (row_idx, (_, tgt_idx)) in chunk.iter().enumerate() {
-                let pos = ((*tgt_idx).min(CTX_MAX_SEQ_LEN.saturating_sub(1))) + 1;
+                let pos = (*tgt_idx).min(max_pos) + 1;
                 let off = row_idx * stride + pos * self.dim;
                 out.push(flat[off..off + self.dim].to_vec());
             }
@@ -793,7 +923,7 @@ impl ContextualTextEncoder {
         let mut meta: Vec<(usize, Vec<f32>)> = Vec::new();
 
         for (item_idx, (prefix, target, suffix)) in items.iter().enumerate() {
-            let tgt_len = target.len().min(10);
+            let tgt_len = target.len().min(24);
             if tgt_len == 0 {
                 continue;
             }
@@ -898,13 +1028,18 @@ impl ContextualTextEncoder {
             pre_slices.push(pre_slice);
         }
 
-        let stride = CTX_SEQ_WITH_CLS * self.dim;
         for (chunk_idx, chunk) in masked_windows.chunks(128).enumerate() {
             let base = chunk_idx * 128;
             let batch_items: Vec<(Vec<String>, Option<usize>)> =
                 chunk.iter().map(|(w, m, _)| (w.clone(), *m)).collect();
-            let batch =
-                build_contextual_text_batch_with_lex(&batch_items, self.dim, &lookup, &infer_dev);
+            let batch = build_contextual_text_batch_trimmed_with_lex(
+                &batch_items,
+                self.dim,
+                &lookup,
+                &infer_dev,
+            );
+            let actual_seq = batch.word_ids.dims()[1];
+            let stride = actual_seq * self.dim;
             let (_, _, tok_unit, _) = self.forward_full(&batch);
             let flat = tok_unit
                 .try_into_data()
@@ -995,7 +1130,6 @@ impl ContextualTextEncoder {
         }
         let infer_dev = device.clone().without_autodiff();
         let mut out = Vec::with_capacity(texts.len());
-        let stride = CTX_SEQ_WITH_CLS * self.dim;
 
         for chunk in texts.chunks(128) {
             let items: Vec<(Vec<String>, Option<usize>)> = chunk
@@ -1013,7 +1147,14 @@ impl ContextualTextEncoder {
                     (toks, None)
                 })
                 .collect();
-            let batch = build_contextual_text_batch_with_lex(&items, self.dim, &lookup, &infer_dev);
+            let batch = build_contextual_text_batch_trimmed_with_lex(
+                &items,
+                self.dim,
+                &lookup,
+                &infer_dev,
+            );
+            let actual_seq = batch.word_ids.dims()[1];
+            let stride = actual_seq * self.dim;
             let (_, _, tok_unit, _) = self.forward_full(&batch);
             let flat = tok_unit
                 .try_into_data()
@@ -1046,8 +1187,85 @@ impl ContextualTextEncoder {
 
     pub fn load_checkpoint(self, path: &Path) -> Result<Self, GroundingError> {
         let record = ModuleRecord::load(path).map_err(|e| GroundingError::Store(e.to_string()))?;
-        self.try_load_record(record)
-            .map_err(|e| GroundingError::Store(e.to_string()))
+        let target_pos_dims = self.pos_embed.weight.dims();
+        let target_seq = target_pos_dims[0];
+        let d_model = target_pos_dims[1];
+        let vocab_buckets = self.token_embed.weight.dims()[0];
+        let n_heads = self.block1.n_heads;
+        let d_ff = self.block1.ff1.weight.dims()[1];
+        let dim = self.dim;
+        let device = self.pos_embed.weight.device();
+
+        match self.clone().try_load_record(record) {
+            Ok(loaded) => Ok(loaded),
+            Err(first_err) if target_seq > 33 => {
+                // Backwards-compatible auto-upgrade from legacy 32-token M50 checkpoints (`M56`):
+                // copy all Transformer/head weights bit-for-bit and extend `pos_embed[33..]`
+                // with a smooth decayed sinusoidal continuation anchored to `pos_embed[32]`.
+                let legacy_cfg = ContextualTextConfig {
+                    dim,
+                    d_model,
+                    n_heads,
+                    d_ff,
+                    max_seq_len: 32,
+                    vocab_buckets,
+                };
+                let legacy_record =
+                    ModuleRecord::load(path).map_err(|e| GroundingError::Store(e.to_string()))?;
+                let legacy = ContextualTextEncoder::new(&legacy_cfg, &device)
+                    .try_load_record(legacy_record)
+                    .map_err(|_| GroundingError::Store(first_err.to_string()))?;
+
+                let legacy_pos = legacy
+                    .pos_embed
+                    .weight
+                    .val()
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
+                let legacy_seq = 33usize;
+                if legacy_pos.len() != legacy_seq * d_model {
+                    return Err(GroundingError::Store(first_err.to_string()));
+                }
+
+                let row32 = &legacy_pos[(legacy_seq - 1) * d_model..legacy_seq * d_model];
+                let row32_rms = (row32.iter().map(|v| v * v).sum::<f32>()
+                    / (d_model.max(1) as f32))
+                    .sqrt()
+                    .max(0.02);
+
+                let mut new_pos = vec![0.0f32; target_seq * d_model];
+                new_pos[..legacy_pos.len()].copy_from_slice(&legacy_pos);
+                for pos in legacy_seq..target_seq {
+                    let rel = (pos - legacy_seq + 1) as f32;
+                    let off = pos * d_model;
+                    for j in 0..d_model {
+                        let pair = (j / 2) as f32;
+                        let freq = 1.0f32 / (10000.0f32).powf((2.0 * pair) / (d_model as f32));
+                        let angle = rel * freq;
+                        let wave = if j % 2 == 0 { angle.sin() } else { angle.cos() };
+                        new_pos[off + j] = 0.80 * row32[j] + 0.20 * row32_rms * wave;
+                    }
+                }
+
+                let mut upgraded = self;
+                upgraded.token_embed = legacy.token_embed;
+                upgraded.lex_proj = legacy.lex_proj;
+                upgraded.lex_norm = legacy.lex_norm;
+                upgraded.block1 = legacy.block1;
+                upgraded.block2 = legacy.block2;
+                upgraded.block3 = legacy.block3;
+                upgraded.final_norm = legacy.final_norm;
+                upgraded.sent_proj = legacy.sent_proj;
+                upgraded.tok_proj = legacy.tok_proj;
+                upgraded.vis_proj = legacy.vis_proj;
+                upgraded.pos_embed.weight = burn::module::Param::from_tensor(
+                    Tensor::<2>::from_data(TensorData::new(new_pos, [target_seq, d_model]), &device),
+                );
+                Ok(upgraded)
+            }
+            Err(first_err) => Err(GroundingError::Store(first_err.to_string())),
+        }
     }
 
     pub fn save_meta(path: &Path, meta: &ContextualTextMeta) -> Result<(), GroundingError> {
@@ -1225,5 +1443,88 @@ mod tests {
             .expect("tok embs");
         assert_eq!(tok_embs.len(), 1);
         assert_eq!(tok_embs[0].last().map(|(t, _)| t.as_str()), Some("strips"));
+    }
+
+    #[test]
+    fn legacy_32_to_128_checkpoint_upgrade_preserves_short_parity_and_handles_long_sequences() {
+        let device = Device::flex();
+        device.seed(56);
+        let mut legacy_cfg = ContextualTextConfig::for_dim(64);
+        legacy_cfg.max_seq_len = 32;
+        let legacy = ContextualTextEncoder::new(&legacy_cfg, &device);
+
+        let short_sents = vec![
+            "a red dog next to a blue car".to_string(),
+            "the river flows through the green valley".to_string(),
+        ];
+        let legacy_vecs = legacy
+            .encode_sentences(&short_sents, &device)
+            .expect("legacy encode");
+
+        let ckpt = std::env::temp_dir().join(format!(
+            "noema_ctx_legacy32_to_128_{}.bpk",
+            std::process::id()
+        ));
+        legacy.save_checkpoint(&ckpt).expect("save legacy");
+
+        let v128_cfg = ContextualTextConfig::for_dim(64);
+        assert_eq!(v128_cfg.max_seq_len, 128);
+        let upgraded = ContextualTextEncoder::new(&v128_cfg, &device)
+            .load_checkpoint(&ckpt)
+            .expect("auto-upgrade legacy 32 -> 128");
+
+        let upgraded_vecs = upgraded
+            .encode_sentences(&short_sents, &device)
+            .expect("upgraded short encode");
+        for (a, b) in legacy_vecs.iter().zip(upgraded_vecs.iter()) {
+            let cos = cosine_similarity(a, b);
+            assert!(
+                cos > 0.9999,
+                "expected >0.9999 parity on <=32 tokens after 32->128 upgrade, got {cos}"
+            );
+        }
+
+        // 96-token passages differing only around token 80 must be finite, non-truncated,
+        // and order-sensitive at tail positions (>32).
+        let prefix: Vec<String> = (0..75).map(|i| format!("token{i}")).collect();
+        let long_a = format!(
+            "{} the red fox chased the blue bird swiftly across the valley",
+            prefix.join(" ")
+        );
+        let long_b = format!(
+            "{} a heavy metal anchor sank deeply into the cold dark ocean",
+            prefix.join(" ")
+        );
+        let long_vecs = upgraded
+            .encode_sentences(&[long_a.clone(), long_b], &device)
+            .expect("encode 96-token sentences");
+        assert_eq!(long_vecs.len(), 2);
+        assert!(long_vecs[0].iter().all(|v| v.is_finite()));
+        assert!(long_vecs[1].iter().all(|v| v.is_finite()));
+        let long_cos = cosine_similarity(&long_vecs[0], &long_vecs[1]);
+        assert!(
+            long_cos < 0.999,
+            "expected 96-token passages differing past token 75 to be distinguishable (got cos={long_cos})"
+        );
+        let long_swap = format!(
+            "{} the blue fox chased the red bird swiftly across the valley",
+            prefix.join(" ")
+        );
+        let tail_toks = upgraded
+            .encode_target_positions(
+                &[
+                    (tokenize_ordered_words(&long_a), 76),
+                    (tokenize_ordered_words(&long_swap), 76),
+                ],
+                false,
+                &device,
+            )
+            .expect("encode tail target positions");
+        let tail_cos = cosine_similarity(&tail_toks[0], &tail_toks[1]);
+        assert!(
+            tail_cos < 0.999,
+            "expected tail token position 76 to reflect local swap past token 32 (got cos={tail_cos})"
+        );
+        let _ = fs::remove_file(&ckpt);
     }
 }

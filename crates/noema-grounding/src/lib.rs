@@ -22,8 +22,9 @@ pub use conceptnet_hydrate::{
 pub use contextual_text::{
     CTX_CLS_ID, CTX_MASK_ID, CTX_MAX_SEQ_LEN, CTX_PAD_ID, CTX_SEQ_WITH_CLS, CTX_VOCAB_BUCKETS,
     ContextualTextBatch, ContextualTextConfig, ContextualTextEncoder, ContextualTextMeta,
-    build_contextual_text_batch, build_contextual_text_batch_with_lex, contextual_text_meta_path,
-    encode_contextual_tokens, lookup_with_morph,
+    build_contextual_text_batch, build_contextual_text_batch_trimmed,
+    build_contextual_text_batch_trimmed_with_lex, build_contextual_text_batch_with_lex,
+    contextual_text_meta_path, encode_contextual_tokens, lookup_with_morph,
 };
 pub use eval::{GroundingMetrics, encode_raw_glosses_matrix, evaluate_grounding, top_k_cosine};
 pub use features::{

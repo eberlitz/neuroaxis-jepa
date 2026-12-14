@@ -54,24 +54,24 @@
 
 All benchmarks below are **strictly leak-free**: `noema eval` snapshots and rolls back memory between suites via `EngineEvalSnapshot` so online learning never leaks into evaluation, and zero `COCO val2017`, `SugarCrepe`, `WiC`, `ESC-50 Fold 5`, or `SpeechCmd` test/val clips appear in training.
 
-- **Core Cognitive Health:** `Composite 100.0 / 100.0` · `360/360` default + `23/23` MuJoCo tests passing · `0` regressions · `2,035`-epoch autonomous soak with `0` rollbacks (`7.20 ms` steady step) · `JEPA-1` Nervous System `0.36–0.56 ms/tick` (`857K` active Top-2 CPU params, `0` GPU contention, `-100%` post-sleep crosswind NMIs) · `JEPA-2 Core v3` `12.91M` recurrent depth (`16` slots, `+78.8 MiB` VRAM, `dt1 0.950`, `qm 90.4%`, `core_anchor_cos 0.9995`).
+- **Core Cognitive Health:** `Composite 100.0 / 100.0` · `361/361` default + `23/23` MuJoCo tests passing · `0` regressions · `2,035`-epoch autonomous soak with `0` rollbacks (`7.20 ms` steady step) · `JEPA-1` Nervous System `0.36–0.56 ms/tick` (`857K` active Top-2 CPU params, `0` GPU contention, `-100%` post-sleep crosswind NMIs) · `JEPA-2 Core v3` `12.91M` recurrent depth (`16` slots, `+78.8 MiB` VRAM, `dt1 0.950`, `qm 90.4%`, `core_anchor_cos 0.9995`) · `128`-token Plane-1 `ContextualTextEncoder` (`anchor_sent 0.965`, `anchor_vis 0.971`).
 - **3-Tier Comparative Leaderboard** (`Noema` vs. **Same-Budget Top-1**, **Well-Known Non-Top-1**, and **Category Top-1 SOTA**):
 
 | Category | Benchmark | **Noema** | Same-Budget Top-1 | Well-Known (Non-Top-1) | Category Top-1 (SOTA) |
 |---|---|---|---|---|---|
-| **Vision-Text** | COCO R@10 (`n=100`, unseen) | **48.0%** | MobileCLIP-S0 (`78.4%`) | CLIP ViT-B/32 (`66.9%` / `83.6%`) | EVA02-CLIP-bigE-14+ (`~92%+`) |
+| **Vision-Text** | COCO R@10 (`n=100`, unseen) | **47.0%** | MobileCLIP-S0 (`78.4%`) | CLIP ViT-B/32 (`66.9%` / `83.6%`) | EVA02-CLIP-bigE-14+ (`~92%+`) |
 | **Env. Audio** | ESC-50 Top-1 (eval / full Fold-5) | **56.0% / 64.5%** | EfficientAT mn05/10 (`~92.0%`) | PANNs CNN14 (`83.3–93.0%`); AST (`95.6%`) | BEATs Iter3+ (`98.1%`) |
 | **Spoken Cmd** | SpeechCmd v2 (eval / full test) | **91.1% / 93.1%** | BC-ResNet-1 (`96.9%`) | MatchboxNet (`97.6%`); AST (`98.1%`) | BC-ResNet-8 (`98.7%`) |
-| **V-L Compos.** | SugarCrepe (`n=740` / `1,424` unseen) | **59.9% / 61.0%** | OpenCLIP ViT-B/32 (`81.4%`) | CLIP ViT-B/32 (`~73.0%`) | EVA02-CLIP-bigE-14+ (`86%+`) |
+| **V-L Compos.** | SugarCrepe (`n=740` / `1,424` unseen) | **61.0% / 61.2%** | OpenCLIP ViT-B/32 (`81.4%`) | CLIP ViT-B/32 (`~73.0%`) | EVA02-CLIP-bigE-14+ (`86%+`) |
 | **Lexical Sim** | SimLex-999 EN / PT $\rho$ | **0.512 / 0.488** | Attract-Repel (`0.710–0.730`) | Word2Vec (`0.410`); GloVe (`0.410`) | Lexicon-Hybrid (`0.760`) |
-| **Context WSD** | WiC dev (`n=638`) | **53.1%** (`pred_T 35.4%`) | DeBERTa-v3-xsmall (`~68.0%`) | BERT-base (`65.5%`) | T5-11B / DeBERTa-1.5B (`~77%`) |
+| **Context WSD** | WiC dev (`n=638`) | **55.5%** (`pred_T 39.0%`) | DeBERTa-v3-xsmall (`~68.0%`) | BERT-base (`65.5%`) | T5-11B / DeBERTa-1.5B (`~77%`) |
 | **Episodic QA** | FAIR bAbI All-20 (`n=20,000` full) | **99.65%** (`17/20` at `100%`, Core-4 `100%`, `live 95%`) | MemN2N (`92.5%`) | DNC (`87.2%`); EntNet (`90.3%`) | WMN / RRN (`99.7%` / `99.5%`) |
 | **Belief Rev.** | Ripple-Revision (edit/rip/loc/prot) | **100% / 100% / 100% / 100%** | MEMIT GPT-2 XL (`39.1%`) | ROME (`37.7%` / `26.5%`) | ICE (`74%+`) |
 | **Continual** | Seq-Domain Retention / BWT | **100% (BWT +0.0%)** | ER-ACE / CLS-ER (`~60–72%`) | Online SGD (`~15%`); EWC (`~25–35%`) | DualPrompt (`86%+`) |
 | **Rel. Schema** | Unseen 2-hop / 3-hop / `do()` | **100% / 100% / 100%** | Edge-Transf / GNN (`~78–85%`) | BERT-base (`~45–62%`) | Neuro-Sym CTP / GPT-4 (`~95%+`) |
 | **3D Physics** | DMControl Suite H (`20k` / `100k` walker) | **662.1 / 1000** (`reacher 949.7`, **`walker 784.6 @100k`**) | TD-MPC2 / LeWorldModel | DreamerV3 (`walker 606.9 @100k`) | TD-MPC2 (`961.9` @ 100k) |
-| **Frontier MCQ** | PIQA / CSQA / WinoG / ARC-E (`--full`, `n=7,874`) | **54.0% / 26.9% / 51.5% / 42.2%** (`Macro 38.8%`) | Qwen2.5-0.5B (`71.1 / 54.9 / 56.8 / 67.8%`) | SmolLM2-135M (`68.1 / 20.4 / 39.3 / 58.4%`) | GPT-4o / Gemini (`~88–95%`) |
-| **Long-Term** | LongMemEval (`n=500` full) | **R@5 80.0%** (`KU 75%`, `TR 79%`, `ABS 53%`) | Llama-3.1-8B (`R@5 52.4%`) | ChatGPT-4o (`57.7%`) | GPT-4o+FactMem (`R@5 70.6%`) |
+| **Frontier MCQ** | PIQA / CSQA / WinoG / ARC-E / ARC-C (`--full`, `n=7,874`) | **54.0% / 26.8% / 51.4% / 41.0% / 20.0%** (`Macro 38.6%`) | Qwen2.5-0.5B (`71.1 / 54.9 / 56.8 / 67.8%`) | SmolLM2-135M (`68.1 / 20.4 / 39.3 / 58.4%`) | GPT-4o / Gemini (`~88–95%`) |
+| **Long-Term** | LongMemEval (`n=500` full) | **R@5 81.7%** (`KU 76%`, `TR 79%`, `ABS 57%`) | Llama-3.1-8B (`R@5 52.4%`) | ChatGPT-4o (`57.7%`) | GPT-4o+FactMem (`R@5 70.6%`) |
 | **Robotics** | Held-Out `LIBERO` + `lerobot_tactile` (`36` eval eps) | **`dt1 0.950 (best 0.954)` / `qm 90.4%` / `vid_ord 89.8%` / `tac 0.995`** (`Core v3`) | `core_anchor_cos = 0.9995` | `12.9M` Core v3 + `3.3 MiB` V-JEPA + `292 KiB` tactile | OpenVLA / $\pi_0$ |
 
 **Footprint & Honest Ceiling:** Total neural encoder footprint is **`54.3 MiB`** (`11.3 MiB` audio + `10.1 MiB` vision + `32.9 MiB` text), and `82,209` concepts occupy **`45.82 MiB`** quantized VRAM (`127.84 MiB` at `250k` concepts, `5.95 ms` mean step). Remaining perceptual gaps vs. Same-Budget Top-1 reflect compact pre-training scale (`29k` Flickr30k, `1.6k` ESC-50, `60k` SimpleWiki vs. 13M DataCompDR / 2M AudioSet / 160 GB text) rather than architecture.
@@ -130,5 +130,5 @@ LD_LIBRARY_PATH=$PWD/data/cache/mujoco/mujoco-3.17.0/lib \
 
 - [docs/ORIGIN_2016.md](docs/ORIGIN_2016.md) — Original January 2016 design notes.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Detailed technical architecture and early ADRs.
-- [docs/JOURNAL.md](docs/JOURNAL.md) — Lab notebook, ablations, decisions (`D-001`–`D-045`), and paper references (`R-001`–`R-093`).
-- [ROADMAP.md](ROADMAP.md) — Completed milestones (`M0`–`M55`) and planned next steps (`M56`–`M58`).
+- [docs/JOURNAL.md](docs/JOURNAL.md) — Lab notebook, ablations, decisions (`D-001`–`D-046`), and paper references (`R-001`–`R-093`).
+- [ROADMAP.md](ROADMAP.md) — Completed milestones (`M0`–`M56`) and planned next steps (`M57`–`M58`).

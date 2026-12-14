@@ -60,7 +60,7 @@ use noema_workspace::{
     run_portuguese_curriculum, run_soak_campaign, save_live_session, segment_clauses,
     semantic_drift_compensation, sensor_packet_from_observation, study_jobs_from_curriculum,
     train_active_inference_policy, train_audio_encoder, train_contextual_text_encoder,
-    train_jepa_bptt, train_jepa_steps,
+    train_contextual_text_long_context, train_jepa_bptt, train_jepa_steps,
     train_output_router, train_rim_specialists, train_speech_decoder, train_vision_encoder,
     write_wav_pcm16, zero_shot_unseen_test_frames,
 };
@@ -13530,12 +13530,40 @@ fn run_unify_demo(args: &[String]) -> Result<(), String> {
 
 fn run_train_text_encoder(args: &[String]) -> Result<(), String> {
     let mut cfg = ContextualTextTrainConfig::default();
+    let mut long_cfg = noema_workspace::LongContextTextTrainConfig::default();
+    let mut long_context = false;
     let mut data_root = default_data_root();
     let mut calibrate_only = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
             "--calibrate-only" => calibrate_only = true,
+            "--long-context" => long_context = true,
+            "--epochs" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    long_cfg.epochs = v.parse().map_err(|_| format!("invalid --epochs '{v}'"))?;
+                }
+            }
+            "--batch-size" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    long_cfg.batch_size = v.parse().map_err(|_| format!("invalid --batch-size '{v}'"))?;
+                }
+            }
+            "--lr" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    long_cfg.lr = v.parse().map_err(|_| format!("invalid --lr '{v}'"))?;
+                }
+            }
+            "--lambda-anchor" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    long_cfg.lambda_anchor =
+                        v.parse().map_err(|_| format!("invalid --lambda-anchor '{v}'"))?;
+                }
+            }
             "--stage1-epochs" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -13616,6 +13644,34 @@ fn run_train_text_encoder(args: &[String]) -> Result<(), String> {
             meta.flickr_val_negclip_acc * 100.0,
             meta.sugarcrepe_ground_blend,
             meta.sugarcrepe_jepa_weight
+        );
+        return Ok(());
+    }
+    if long_context {
+        println!(
+            "=== M56: Additive Long-Context (128-token) ContextualTextEncoder ({}d) on {:?} ===",
+            long_cfg.dim, device
+        );
+        let report = train_contextual_text_long_context(
+            &memory,
+            &datasets_root,
+            &ckpt_dir,
+            &long_cfg,
+            &device,
+        )
+        .map_err(|e| format!("train-text-encoder --long-context failed: {e}"))?;
+        println!(
+            "\nSummary [M56]: jepa={} (cn_chains={}) | yarowsky={} | anchors={} | loss={:.4} | anchor_cos(sent={:.4}, vis={:.4}, tok={:.4}) | wic_thr={:.4} ({:.1}s)",
+            report.long_jepa_samples,
+            report.cn_chain_samples,
+            report.long_yarowsky_triplets,
+            report.anchor_samples,
+            report.final_loss,
+            report.anchor_sent_cos,
+            report.anchor_vis_cos,
+            report.anchor_tok_cos,
+            report.meta.wic_same_threshold,
+            report.elapsed_secs
         );
         return Ok(());
     }
