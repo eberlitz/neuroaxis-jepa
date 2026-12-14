@@ -224,4 +224,178 @@ mod integration_tests {
             assert!(r_sum.is_finite());
         }
     }
+
+    #[test]
+    fn mujoco_jepa1_concurrent_control_and_sleep_cutoff() {
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::Duration;
+
+        use noema_core::{
+            JEPA1_CHUNK_LEN, Jepa1ActionChunk, Jepa1Config, Jepa1ExpertId, Jepa1Observation,
+            LanguageTag, NmiReason,
+        };
+        use noema_workspace::{
+            CognitiveEngine, DaggerRecoveryRecord, Jepa1Runtime, Jepa1SleepCompiler,
+            MosaicExpertBank, encode_obs_to_latent,
+        };
+
+        let mut env = MujocoEnv::new(MujocoTaskKind::PointMass, false).expect("point_mass");
+        env.reset_dmcontrol(17);
+
+        let mut cfg = Jepa1Config::compact_test();
+        cfg.action_dim = 2;
+        cfg.tick_hz = 50.0;
+
+        // Collect 24 short teacher trajectories toward the target for offline sleep compilation.
+        let mut samples = Vec::new();
+        let mut obs = env.observe().expect("obs0");
+        let mut proto_z = [0.0f32; noema_core::JEPA1_LATENT_DIM];
+        let default_affect = noema_core::AffectSnapshot::default();
+        for step in 0..24 {
+            let s1_obs = obs_to_s1_observation(&obs, &default_affect, 0.0, step * 20);
+            let j_obs = Jepa1Observation::from_s1(s1_obs);
+            let z_t = encode_obs_to_latent(&j_obs);
+            if step == 0 {
+                proto_z = z_t;
+            }
+            // Simple proportional teacher pulling toward origin target (0, 0).
+            let ax = (-obs.qpos.first().copied().unwrap_or(0.0) * 2.5).clamp(-1.0, 1.0);
+            let ay = (-obs.qpos.get(1).copied().unwrap_or(0.0) * 2.5).clamp(-1.0, 1.0);
+            let (next_obs, _) = env
+                .step_dmcontrol_action(&[ax, ay], MujocoTaskKind::PointMass.dmcontrol_action_repeat(), false)
+                .expect("step");
+            let next_s1 = obs_to_s1_observation(&next_obs, &default_affect, 0.0, (step + 1) * 20);
+            let next_j = Jepa1Observation::from_s1(next_s1);
+            let next_z = encode_obs_to_latent(&next_j);
+            let mut chunk = Jepa1ActionChunk {
+                horizon: JEPA1_CHUNK_LEN,
+                action_dim: 2,
+                ..Default::default()
+            };
+            for step_slot in &mut chunk.steps {
+                step_slot[0] = ax;
+                step_slot[1] = ay;
+            }
+            samples.push(DaggerRecoveryRecord {
+                obs_features: j_obs.sanitized_features(),
+                z_t,
+                goal_z: next_z,
+                target_chunk: chunk,
+                next_z,
+                expert_id: Jepa1ExpertId::new("point_mass_seek"),
+                nmi_reason: NmiReason::Jepa1ForwardErrorSpike,
+            });
+            obs = next_obs;
+        }
+
+        let compiler = Jepa1SleepCompiler::default();
+        let goal_z = samples.last().map(|s| s.next_z).unwrap_or(proto_z);
+        let expert = compiler.compile_micro_expert(
+            Jepa1ExpertId::new("point_mass_seek"),
+            &cfg,
+            &samples,
+            proto_z,
+            goal_z,
+            1,
+            54,
+        );
+        let mut bank = MosaicExpertBank::new(cfg);
+        bank.goal_codebook
+            .register_entry("point_mass_target", None, goal_z);
+        bank.add_or_replace_expert(expert);
+
+        let handle = Jepa1Runtime::spawn(Arc::new(bank), true).expect("spawn jepa1");
+
+        // Concurrent JEPA-2 deliberation thread answering Q&A while JEPA-1 drives MuJoCo at 50 Hz.
+        let qa_thread = thread::spawn(|| {
+            use burn::prelude::Device;
+            use noema_core::SensoryInput;
+            use noema_memory::seed_english_lexicon;
+            use noema_workspace::{WorkspaceConfig, WorkspaceModel};
+
+            let dev = Device::flex();
+            let ws_cfg = WorkspaceConfig::default();
+            let mem = seed_english_lexicon(ws_cfg.dim);
+            let mut engine =
+                CognitiveEngine::new(WorkspaceModel::new(&ws_cfg, &dev), mem, ws_cfg, dev);
+            let en = LanguageTag::en();
+            let _ = engine.step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "the cat is in the garden".to_string(),
+            });
+            let _ = engine.step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "the dog is in the kitchen".to_string(),
+            });
+            let _ = engine
+                .step(SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "where is the cat?".to_string(),
+                })
+                .expect("q1");
+            let _ = engine
+                .step(SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: "where is the dog?".to_string(),
+                })
+                .expect("q2");
+            let ok1 = noema_workspace::qa::try_answer_memory_query(
+                engine.memory(),
+                &en,
+                "where is the cat?",
+            )
+            .map(|r| r.answer.to_ascii_lowercase().contains("garden"))
+            .unwrap_or(false);
+            let ok2 = noema_workspace::qa::try_answer_memory_query(
+                engine.memory(),
+                &en,
+                "where is the dog?",
+            )
+            .map(|r| r.answer.to_ascii_lowercase().contains("kitchen"))
+            .unwrap_or(false);
+            (ok1, ok2)
+        });
+
+        env.reset_dmcontrol(17);
+        let mut cur = env.observe().expect("reset obs");
+        for step in 0..40 {
+            let s1 = obs_to_s1_observation(&cur, &default_affect, 0.0, step * 20);
+            handle.push_observation(Jepa1Observation::from_s1(s1));
+            thread::sleep(Duration::from_millis(5));
+            let act = handle
+                .latest_output()
+                .map(|o| [o.action[0], o.action[1]])
+                .unwrap_or([0.0, 0.0]);
+            let (next_o, _) = env
+                .step_dmcontrol_action(&act, MujocoTaskKind::PointMass.dmcontrol_action_repeat(), false)
+                .expect("step");
+            cur = next_o;
+        }
+
+        let (ok1, ok2) = qa_thread.join().expect("qa join");
+        assert!(ok1 && ok2, "JEPA-2 concurrent Q&A failed: ok1={ok1}, ok2={ok2}");
+
+        let tel = handle.telemetry();
+        assert!(tel.ticks >= 5, "expected JEPA-1 ticks >= 5, got {}", tel.ticks);
+        assert!(tel.weights_immutable_awake, "JEPA-1 weights must stay immutable awake");
+        assert!(
+            tel.mean_tick_ms <= 1.0,
+            "JEPA-1 mean_tick_ms must be <= 1.0 ms, got {:.4} ms",
+            tel.mean_tick_ms
+        );
+
+        // Enforce 0.0 sleep actuator torque cutoff.
+        handle.set_sleeping(true);
+        thread::sleep(Duration::from_millis(35));
+        let mut max_sleep_abs = 0.0f32;
+        if let Some(out) = handle.latest_output() {
+            assert!(out.sleep_cutoff_zero);
+            for a in out.action {
+                max_sleep_abs = max_sleep_abs.max(a.abs());
+            }
+        }
+        assert_eq!(max_sleep_abs, 0.0, "sleep torque cutoff must be exact 0.0");
+        handle.shutdown();
+    }
 }

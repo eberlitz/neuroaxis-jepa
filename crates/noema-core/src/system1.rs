@@ -96,6 +96,7 @@ pub enum NmiReason {
     PredictionSurpriseSpike,
     SafetyOverrideSustained,
     CaptureErrorGuard,
+    Jepa1ForwardErrorSpike,
 }
 
 /// High-priority interrupt packet pushed from System 1's Arbitrator into System 2.

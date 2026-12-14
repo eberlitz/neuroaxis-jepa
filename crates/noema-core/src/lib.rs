@@ -10,8 +10,15 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub mod affect;
+pub mod jepa1;
 pub mod system1;
 pub use affect::{AffectConfig, AffectModule, AffectSignals, AffectSnapshot, AffectState};
+pub use jepa1::{
+    GroundedGoalCodebook, GroundedGoalEntry, JEPA1_CHUNK_LEN, JEPA1_LATENT_DIM,
+    JEPA1_MAX_ACTION_DIM, JEPA1_OBS_DIM, Jepa1ActionChunk, Jepa1Config, Jepa1EventSummary,
+    Jepa1ExpertId, Jepa1GoalCommand, Jepa1GoalSource, Jepa1Observation, Jepa1TelemetrySnapshot,
+    Jepa1TickOutput,
+};
 pub use system1::{
     ArbitratorConfig, ArbitratorMode, NmiReason, NmiSignal, S1_OBS_DIM, S1ActionOutput,
     S1Observation, S1TelemetrySnapshot, SkillId,

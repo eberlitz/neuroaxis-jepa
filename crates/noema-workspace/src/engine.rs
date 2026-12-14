@@ -430,7 +430,8 @@ impl CognitiveEngine {
             }
             NmiReason::HighPolicyEntropy
             | NmiReason::PredictionSurpriseSpike
-            | NmiReason::CaptureErrorGuard => {
+            | NmiReason::CaptureErrorGuard
+            | NmiReason::Jepa1ForwardErrorSpike => {
                 self.report_affect_external(0.10, 0.0, 0.45);
             }
         }

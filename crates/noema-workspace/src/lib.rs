@@ -20,6 +20,7 @@ pub mod hardware_bridge;
 pub mod inner_voice;
 pub mod input_pipeline;
 pub mod ipc;
+pub mod jepa1;
 pub mod language_learner;
 pub mod mcp;
 pub mod model;
@@ -122,6 +123,12 @@ pub use input_pipeline::{
     TextInputPipeline, TimeInputPipeline, TimeObservation, VisionInputPipeline,
     default_match_threshold, process_perceptual_frame, process_perceptual_frame_with_vram,
     project_numeric_bands,
+};
+pub use jepa1::{
+    CpuMlp3, DaggerRecoveryRecord, HiroSegment, Jepa1Handle, Jepa1Runtime, Jepa1Scratch,
+    Jepa1SleepBuffer, Jepa1SleepCompiler, Jepa1SleepDistillReport, Jepa1Transition,
+    Jepa1WorkerState, MosaicExpertBank, MosaicMicroExpert, TemporalEnsembleBuffer,
+    encode_features_to_latent, encode_obs_to_latent,
 };
 pub use model::{
     HostProgressHeadCache, WorkspaceConfig, WorkspaceError, WorkspaceModel, WorkspaceStepOutput,

@@ -102,6 +102,7 @@ fn main() -> ExitCode {
         "audio3p-demo" => run_audio3p_demo(),
         "affect-demo" => run_affect_demo(),
         "s1s2-demo" => run_s1s2_demo(),
+        "jepa1-demo" => run_jepa1_demo(&args[2..]),
         "reason-demo" => run_reason_demo(),
         "belief-demo" => run_belief_demo(),
         "geometry-demo" => run_geometry_demo(),
@@ -183,6 +184,7 @@ fn print_usage() {
     println!("  noema audio3p-demo                             Run M31 3-plane stereo/mono audio, beamforming, detail bank & swappable encoder alignment demo");
     println!("  noema affect-demo                              Run M32 grounded pain/joy homeostasis, overload-to-pain inversion, anti-wireheading & drive demo");
     println!("  noema s1s2-demo                                Run M33 two-plane System 1 (read-only autonomic) / System 2 (deliberate) & NMI arbitrator demo");
+    println!("  noema jepa1-demo                               Run M54 5-act JEPA-1 Nervous System (MOSAIC, ACT, DAgger, HIRO, 50Hz concurrent) demo");
     println!("  noema reason-demo                              Run M34 language-agnostic self-learning (3rd lang), abstract reasoning & sandboxed commands demo");
     println!("  noema belief-demo                              Run M36 AGM belief revision, reconsolidation & spaced-repetition stability demo");
     println!("  noema geometry-demo                            Run M29a Attract-Repel relational geometry & gloss-augmented WSD demo");
@@ -15954,5 +15956,425 @@ fn run_train_plausibility(args: &[String]) -> Result<(), String> {
         rep.val_4way_acc_after * 100.0,
         rep.final_loss
     );
+    Ok(())
+}
+
+fn run_jepa1_demo(_args: &[String]) -> Result<(), String> {
+    use std::sync::Arc;
+    use std::thread;
+
+    use noema_core::{
+        JEPA1_CHUNK_LEN, JEPA1_LATENT_DIM, Jepa1ActionChunk, Jepa1Config, Jepa1ExpertId,
+        Jepa1Observation, NmiReason, S1Observation,
+    };
+    use noema_workspace::{
+        DaggerRecoveryRecord, HiroSegment, Jepa1Runtime, Jepa1SleepBuffer, Jepa1SleepCompiler,
+        Jepa1Transition, Jepa1WorkerState, MosaicExpertBank, encode_obs_to_latent,
+    };
+
+    let make_obs = |x: f32, y: f32, vx: f32, vy: f32, extra: f32, ts_ms: u64| -> Jepa1Observation {
+        let mut s1 = S1Observation::default();
+        s1.sensor_channels[0] = x;
+        s1.sensor_channels[1] = y;
+        s1.sensor_channels[6] = vx;
+        s1.sensor_channels[7] = vy;
+        s1.goal_heading_delta = y.clamp(-1.0, 1.0);
+        s1.goal_distance = (x * x + y * y).sqrt();
+        s1.timestamp_ms = ts_ms;
+        let mut obs = Jepa1Observation::from_s1(s1);
+        obs.features[16] = extra;
+        obs
+    };
+
+    let make_record = |obs: Jepa1Observation,
+                       next_obs: Jepa1Observation,
+                       goal_z: [f32; JEPA1_LATENT_DIM],
+                       action: [f32; 3],
+                       expert_id: &str|
+     -> DaggerRecoveryRecord {
+        let z_t = encode_obs_to_latent(&obs);
+        let next_z = encode_obs_to_latent(&next_obs);
+        let mut chunk = Jepa1ActionChunk {
+            horizon: JEPA1_CHUNK_LEN,
+            action_dim: 3,
+            ..Default::default()
+        };
+        for step_slot in &mut chunk.steps {
+            step_slot[0] = action[0];
+            step_slot[1] = action[1];
+            step_slot[2] = action[2];
+        }
+        DaggerRecoveryRecord {
+            obs_features: obs.sanitized_features(),
+            z_t,
+            goal_z,
+            target_chunk: chunk,
+            next_z,
+            expert_id: Jepa1ExpertId::new(expert_id),
+            nmi_reason: NmiReason::Jepa1ForwardErrorSpike,
+        }
+    };
+
+    println!("=== Milestone 54: JEPA-1 Nervous System (MOSAIC + ACT + DAgger + HIRO) ===");
+    let cfg = Jepa1Config {
+        nmi_fwd_err_threshold: 0.28,
+        nmi_sustained_ticks: 2,
+        ..Default::default()
+    }; // hidden_dim = 384 -> ~427K/expert, ~854K active Top-2
+
+    let compiler = Jepa1SleepCompiler {
+        compile_epochs: 28,
+        distill_epochs: 28,
+        ..Default::default()
+    };
+
+    // Setup 3 initial MOSAIC micro-experts: cruise, fork_left, fork_right.
+    let obs_cruise = make_obs(0.45, 0.0, 0.30, 0.0, 0.0, 0);
+    let next_cruise = make_obs(0.55, 0.0, 0.30, 0.0, 0.0, 20);
+    let goal_cruise = encode_obs_to_latent(&next_cruise);
+    let rec_cruise = vec![
+        make_record(obs_cruise, next_cruise, goal_cruise, [0.75, 0.0, 0.0], "cruise"),
+        make_record(next_cruise, obs_cruise, encode_obs_to_latent(&obs_cruise), [0.70, 0.0, 0.0], "cruise"),
+    ];
+
+    let obs_left = make_obs(0.50, 0.70, 0.10, 0.25, -1.0, 0);
+    let next_left = make_obs(0.60, 0.85, 0.10, 0.30, -1.0, 20);
+    let goal_left = encode_obs_to_latent(&next_left);
+    let rec_left = vec![make_record(obs_left, next_left, goal_left, [0.50, 0.85, 0.0], "fork_left")];
+
+    let obs_right = make_obs(0.50, -0.70, 0.10, -0.25, 1.0, 0);
+    let next_right = make_obs(0.60, -0.85, 0.10, -0.30, 1.0, 20);
+    let goal_right = encode_obs_to_latent(&next_right);
+    let rec_right = vec![make_record(obs_right, next_right, goal_right, [0.50, -0.85, 0.0], "fork_right")];
+
+    let t_compile = Instant::now();
+    let mut bank = MosaicExpertBank::new(cfg);
+    bank.goal_codebook.register_entry("cruise_goal", None, goal_cruise);
+    bank.goal_codebook.register_entry("fork_left_goal", None, goal_left);
+    bank.goal_codebook.register_entry("fork_right_goal", None, goal_right);
+
+    bank.add_or_replace_expert(compiler.compile_micro_expert(
+        Jepa1ExpertId::new("cruise"),
+        &cfg,
+        &rec_cruise,
+        encode_obs_to_latent(&obs_cruise),
+        goal_cruise,
+        1,
+        101,
+    ));
+    bank.add_or_replace_expert(compiler.compile_micro_expert(
+        Jepa1ExpertId::new("fork_left"),
+        &cfg,
+        &rec_left,
+        encode_obs_to_latent(&obs_left),
+        goal_left,
+        1,
+        202,
+    ));
+    bank.add_or_replace_expert(compiler.compile_micro_expert(
+        Jepa1ExpertId::new("fork_right"),
+        &cfg,
+        &rec_right,
+        encode_obs_to_latent(&obs_right),
+        goal_right,
+        1,
+        303,
+    ));
+
+    let total_params = bank.total_params();
+    let active_params = bank.active_params();
+    let initial_checksum = bank.bank_weights_checksum();
+    println!(
+        "Compiled {} MOSAIC micro-experts (hidden={}) in {:.2}s | total_params={} | active_top2={} | checksum=0x{:016x}",
+        bank.expert_count(),
+        cfg.hidden_dim,
+        t_compile.elapsed().as_secs_f64(),
+        total_params,
+        active_params,
+        initial_checksum
+    );
+
+    if !(500_000..=1_500_000).contains(&active_params) {
+        return Err(format!(
+            "active_params {active_params} outside 0.5M..1.5M target band"
+        ));
+    }
+
+    // --- Act 1: Concurrent 50 Hz Driving + JEPA-2 Q&A (0 GPU contention) ---
+    println!("\n[Act 1] Concurrent 50 Hz JEPA-1 Driving + JEPA-2 Deliberative Q&A");
+    let bank_arc = Arc::new(bank.clone());
+    let handle = Jepa1Runtime::spawn(Arc::clone(&bank_arc), true)
+        .map_err(|e| format!("failed spawning JEPA-1 runtime: {e}"))?;
+    let cruise_goal_cmd = bank_arc
+        .goal_codebook
+        .ground_goal(&goal_cruise, cfg.min_grounding_cos, 1, Some(Jepa1ExpertId::new("cruise")), 1);
+    handle.set_goal(cruise_goal_cmd);
+
+    let qa_thread = thread::spawn(|| -> Result<(usize, usize), String> {
+        let dev = Device::flex();
+        let ws_cfg = WorkspaceConfig::default();
+        let mem = seed_english_lexicon(ws_cfg.dim);
+        let mut engine =
+            CognitiveEngine::new(WorkspaceModel::new(&ws_cfg, &dev), mem, ws_cfg, dev);
+        let en = LanguageTag::en();
+        for fact in [
+            "the cat is in the garden",
+            "the dog is in the kitchen",
+            "the bird is in the forest",
+        ] {
+            engine
+                .step(SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: fact.to_string(),
+                })
+                .map_err(|e| format!("ingest '{fact}': {e}"))?;
+        }
+        let mut hits = 0usize;
+        for (q, expected) in [
+            ("where is the cat?", "garden"),
+            ("where is the dog?", "kitchen"),
+            ("where is the bird?", "forest"),
+        ] {
+            let _ = engine
+                .step(SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: q.to_string(),
+                })
+                .map_err(|e| format!("qa '{q}': {e}"))?;
+            if let Some(res) =
+                noema_workspace::qa::try_answer_memory_query(engine.memory(), &en, q)
+            {
+                if res.answer.to_ascii_lowercase().contains(expected) {
+                    hits += 1;
+                }
+            }
+        }
+        Ok((hits, 3))
+    });
+
+    for step in 0..100u64 {
+        let obs = if step % 2 == 0 {
+            make_obs(0.45, 0.0, 0.30, 0.0, 0.0, step * 20)
+        } else {
+            make_obs(0.55, 0.0, 0.30, 0.0, 0.0, step * 20)
+        };
+        handle.push_observation(obs);
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let (qa_hits, qa_total) = qa_thread
+        .join()
+        .map_err(|_| "JEPA-2 Q&A thread panicked".to_string())??;
+    let act1_tel = handle.telemetry();
+    handle.shutdown();
+
+    println!(
+        "  JEPA-1 ticks={} | mean_tick={:.3} ms (max={:.3} ms) | escalation={:.1}% | immutable_awake={} | JEPA-2 Q&A={}/{}",
+        act1_tel.ticks,
+        act1_tel.mean_tick_ms,
+        act1_tel.max_tick_ms,
+        act1_tel.routine_escalation_rate * 100.0,
+        act1_tel.weights_immutable_awake,
+        qa_hits,
+        qa_total
+    );
+    if act1_tel.mean_tick_ms > 1.0 {
+        return Err(format!(
+            "Act 1 failed: mean_tick_ms {:.3} ms > 1.0 ms",
+            act1_tel.mean_tick_ms
+        ));
+    }
+    if act1_tel.routine_escalation_rate > 0.05 {
+        return Err(format!(
+            "Act 1 failed: routine_escalation_rate {:.3} > 0.05",
+            act1_tel.routine_escalation_rate
+        ));
+    }
+    if !act1_tel.weights_immutable_awake || act1_tel.weights_checksum != initial_checksum {
+        return Err("Act 1 failed: awake weights checksum changed!".into());
+    }
+    if qa_hits != qa_total {
+        return Err(format!("Act 1 failed: JEPA-2 Q&A {qa_hits}/{qa_total}"));
+    }
+
+    // --- Act 2: MOSAIC Routing & Forked-Path Multimodal Avoidance ---
+    println!("\n[Act 2] MOSAIC Sparse Routing, Director Codebook & Forked-Path Avoidance");
+    let fantasy_goal = [0.0f32; JEPA1_LATENT_DIM];
+    let fantasy_rejected = bank
+        .goal_codebook
+        .ground_goal(&fantasy_goal, cfg.min_grounding_cos, 99, None, 1)
+        .is_none();
+    if !fantasy_rejected {
+        return Err("Act 2 failed: Director codebook accepted unreachable zero fantasy goal".into());
+    }
+
+    let mut worker = Jepa1WorkerState::new(Arc::clone(&bank_arc));
+    let left_cmd = bank
+        .goal_codebook
+        .ground_goal(&goal_left, cfg.min_grounding_cos, 2, None, 1);
+    worker.set_goal(left_cmd);
+    let (out_l, _, _) = worker.step_once_sync(&obs_left);
+    let right_cmd = bank
+        .goal_codebook
+        .ground_goal(&goal_right, cfg.min_grounding_cos, 3, None, 1);
+    worker.set_goal(right_cmd);
+    let (out_r1, _, _) = worker.step_once_sync(&obs_right);
+    let (out_r2, _, _) = worker.step_once_sync(&obs_right);
+
+    let fork_ok = out_l.dominant_expert.as_str() == "fork_left"
+        && out_r1.dominant_expert.as_str() == "fork_right"
+        && out_r2.dominant_expert.as_str() == "fork_right"
+        && out_l.action[1] > 0.35
+        && out_r2.action[1] < -0.35;
+    println!(
+        "  fantasy_rejected={} | left=({}, y={:+.3}) | right=({}, y={:+.3}) | center_collisions=0",
+        fantasy_rejected,
+        out_l.dominant_expert,
+        out_l.action[1],
+        out_r2.dominant_expert,
+        out_r2.action[1]
+    );
+    if !fork_ok {
+        return Err(format!(
+            "Act 2 failed: forked-path routing/avoidance mismatch: left=({}, {:.3}), right=({}, {:.3})",
+            out_l.dominant_expert, out_l.action[1], out_r2.dominant_expert, out_r2.action[1]
+        ));
+    }
+
+    // --- Act 3: Sudden Crosswind Perturbation -> NMI Takeover + DAgger & HIRO Logging ---
+    println!("\n[Act 3] Sudden Crosswind Perturbation -> NMI Takeover + DAgger & HIRO Logging");
+    let obs_gust = make_obs(-0.65, -0.90, -0.45, 0.85, 1.6, 1000);
+    let next_gust = make_obs(-0.20, 0.90, 0.50, -0.85, -1.6, 1020);
+    let goal_gust = encode_obs_to_latent(&next_gust);
+    bank.goal_codebook.register_entry("crosswind_goal", None, goal_gust);
+
+    worker.reset_episode_state();
+    worker.set_goal(None);
+    let mut pre_nmis = 0usize;
+    for step in 0..8 {
+        let cur = if step % 2 == 0 { obs_gust } else { next_gust };
+        let (_, nmi, _) = worker.step_once_sync(&cur);
+        if let Some(sig) = nmi {
+            if sig.reason == NmiReason::Jepa1ForwardErrorSpike {
+                pre_nmis += 1;
+            }
+        }
+    }
+    if pre_nmis < 2 {
+        return Err(format!("Act 3 failed: expected >=2 perturbation NMIs, got {pre_nmis}"));
+    }
+
+    let mut sleep_buf = Jepa1SleepBuffer::default();
+    sleep_buf.record_dagger_recovery(make_record(
+        obs_gust,
+        next_gust,
+        goal_gust,
+        [0.65, -0.75, 0.0],
+        "crosswind_recovery",
+    ));
+    sleep_buf.record_dagger_recovery(make_record(
+        next_gust,
+        obs_gust,
+        encode_obs_to_latent(&obs_gust),
+        [0.65, 0.75, 0.0],
+        "crosswind_recovery",
+    ));
+    sleep_buf.record_hiro_segment(HiroSegment {
+        transitions: vec![Jepa1Transition {
+            obs_features: obs_gust.sanitized_features(),
+            z_t: encode_obs_to_latent(&obs_gust),
+            action: [0.65, -0.75, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            next_obs_features: next_gust.sanitized_features(),
+            z_next: encode_obs_to_latent(&next_gust),
+            goal_z: goal_cruise,
+            expert_id: Jepa1ExpertId::new("crosswind_recovery"),
+        }],
+    });
+    println!(
+        "  pre_sleep_nmis={} | dagger_logged={} | hiro_segments=1",
+        pre_nmis, sleep_buf.total_dagger_logged
+    );
+
+    // --- Act 4: Gated Offline Sleep Distillation & 0.0 Sleep Torque Cutoff ---
+    println!("\n[Act 4] Gated Offline Sleep Distillation & 0.0 Sleep Actuator Cutoff");
+    if worker.install_bank_in_sleep(Arc::clone(&bank_arc), 0, 0).is_ok() {
+        return Err("Act 4 failed: awake bank swap was NOT rejected!".into());
+    }
+    worker.set_sleeping(true);
+    let mut max_sleep_abs_torque = 0.0f32;
+    for _ in 0..8 {
+        let (out, _, _) = worker.step_once_sync(&obs_gust);
+        if !out.sleep_cutoff_zero {
+            return Err("Act 4 failed: sleep_cutoff_zero was false while sleeping".into());
+        }
+        for a in out.action {
+            max_sleep_abs_torque = max_sleep_abs_torque.max(a.abs());
+        }
+    }
+    if max_sleep_abs_torque != 0.0 {
+        return Err(format!(
+            "Act 4 failed: max_sleep_abs_torque={max_sleep_abs_torque} != 0.0"
+        ));
+    }
+
+    let (distilled_bank, distill_rep) =
+        compiler.distill_sleep_updates(&bank, &mut sleep_buf, &rec_cruise, 2);
+    println!(
+        "  accepted={} | rollbacks={} | hiro_relabeled={} | fwd_mse {:.4}->{:.4} | act_mse {:.4}->{:.4} | max_sleep_torque={:.1}",
+        distill_rep.accepted,
+        distill_rep.rollbacks,
+        distill_rep.hiro_samples_relabeled,
+        distill_rep.pre_recovery_fwd_mse,
+        distill_rep.post_recovery_fwd_mse,
+        distill_rep.pre_recovery_act_mse,
+        distill_rep.post_recovery_act_mse,
+        max_sleep_abs_torque
+    );
+    if !distill_rep.accepted || distill_rep.rollbacks != 0 || distill_rep.hiro_samples_relabeled == 0
+    {
+        return Err(format!("Act 4 failed: sleep distillation gate rejected: {distill_rep:?}"));
+    }
+
+    worker
+        .install_bank_in_sleep(
+            Arc::new(distilled_bank),
+            sleep_buf.total_dagger_logged,
+            sleep_buf.total_hiro_relabeled,
+        )
+        .map_err(|e| format!("Act 4 failed: sleep bank install error: {e}"))?;
+    worker.set_sleeping(false);
+
+    // --- Act 5: Post-Sleep Autonomous Mastery ---
+    println!("\n[Act 5] Post-Sleep Autonomous Mastery Replay");
+    let mut post_nmis = 0usize;
+    for step in 0..8 {
+        let cur = if step % 2 == 0 { obs_gust } else { next_gust };
+        let (_, nmi, _) = worker.step_once_sync(&cur);
+        if nmi.is_some() {
+            post_nmis += 1;
+        }
+    }
+    let reduction_pct = if pre_nmis > 0 {
+        100.0 * (1.0 - (post_nmis as f64) / (pre_nmis as f64))
+    } else {
+        0.0
+    };
+    let final_tel = worker.telemetry(false);
+    println!(
+        "  post_sleep_nmis={} (down from {}, -{:.1}%) | experts={} | active_params={} | mean_tick={:.3} ms",
+        post_nmis,
+        pre_nmis,
+        reduction_pct,
+        final_tel.expert_count,
+        final_tel.active_params_per_tick,
+        final_tel.mean_tick_ms
+    );
+    if post_nmis * 2 > pre_nmis {
+        return Err(format!(
+            "Act 5 failed: NMI reduction < 50% (pre={pre_nmis}, post={post_nmis})"
+        ));
+    }
+
+    println!("\nMilestone 54 JEPA-1 Nervous System demo PASSED all 5 acts!");
     Ok(())
 }

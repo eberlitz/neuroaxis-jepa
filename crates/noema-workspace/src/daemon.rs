@@ -13,9 +13,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use noema_core::{
-    ArbitratorConfig, AudioSpatialTelemetry, ConceptId, EpochTelemetry, LanguageTag, ModalityId,
-    S1Observation, S1TelemetrySnapshot, SemanticRelationKind, SensoryFrame, SensoryInput, SkillId,
-    ThoughtState, l2_normalize, stable_hash, tokenize_words,
+    ArbitratorConfig, AudioSpatialTelemetry, ConceptId, EpochTelemetry, Jepa1Config,
+    Jepa1Observation, Jepa1TelemetrySnapshot, LanguageTag, ModalityId, S1Observation,
+    S1TelemetrySnapshot, SemanticRelationKind, SensoryFrame, SensoryInput, SkillId, ThoughtState,
+    l2_normalize, stable_hash, tokenize_words,
 };
 use noema_ingest::curriculum::{
     AudioFolderCurriculumIndex, CocoCurriculumIndex, CurriculumItem, CurriculumSourceKind,
@@ -36,6 +37,7 @@ use crate::discourse::{normalize_discourse_text, segment_clauses};
 use crate::engine::CognitiveEngine;
 use crate::inner_voice::{InnerVoiceConfig, InnerVoiceInputPipeline, InnerVoiceOutputPipeline};
 use crate::ipc::IpcServer;
+use crate::jepa1::{Jepa1Handle, Jepa1Runtime, MosaicExpertBank};
 use crate::model::WorkspaceError;
 use crate::neural_encoders::{
     NeuralPerceptualEncoders, rgb_frame_to_chw, waveform_to_log_mel_40x64,
@@ -298,6 +300,8 @@ pub struct DaemonConfig {
     pub prefetch_workers: usize,
     #[serde(default = "default_true")]
     pub enable_system1: bool,
+    #[serde(default = "default_true")]
+    pub enable_jepa1: bool,
     #[serde(default)]
     pub enable_mic: bool,
     #[serde(default)]
@@ -330,6 +334,7 @@ impl DaemonConfig {
             use_host_fast_path: true,
             prefetch_workers: default_prefetch_workers(),
             enable_system1: true,
+            enable_jepa1: true,
             enable_mic: false,
             enable_agent_commands: false,
             enable_voice_output: false,
@@ -363,6 +368,8 @@ pub struct DaemonSharedState {
     pub active_job: Option<String>,
     pub s1_handle: Option<System1Handle>,
     pub s1_snapshot: S1TelemetrySnapshot,
+    pub jepa1_handle: Option<Jepa1Handle>,
+    pub jepa1_snapshot: Jepa1TelemetrySnapshot,
     pub audio_spatial: AudioSpatialTelemetry,
     pub goal_stack: S2GoalStack,
 }
@@ -756,6 +763,13 @@ fn sync_daemon_system1_and_nmis(
                 nmis.push(nmi);
             }
         }
+        if let Some(ref jepa1) = g.jepa1_handle {
+            if !jepa1.is_dormant() {
+                jepa1.push_observation(Jepa1Observation::from_s1(obs));
+                nmis.extend(jepa1.drain_nmis());
+            }
+            g.jepa1_snapshot = jepa1.telemetry();
+        }
     }
     for nmi in nmis {
         let reason_label = format!("resolve S1 NMI: {:?}", nmi.reason);
@@ -861,6 +875,13 @@ impl NoemaDaemon {
         } else {
             None
         };
+        // M54: JEPA-1 starts dormant (0% CPU / 0 ticks) until an embodied stream activates it.
+        let jepa1_handle = if cfg.enable_jepa1 {
+            Jepa1Runtime::spawn(Arc::new(MosaicExpertBank::new(Jepa1Config::default())), false)
+                .ok()
+        } else {
+            None
+        };
         let mut goal_stack = S2GoalStack::new();
         goal_stack.push_goal("continuous autonomous learning & reasoning", None);
 
@@ -871,6 +892,8 @@ impl NoemaDaemon {
             active_job: None,
             s1_handle,
             s1_snapshot: S1TelemetrySnapshot::default(),
+            jepa1_handle,
+            jepa1_snapshot: Jepa1TelemetrySnapshot::default(),
             audio_spatial: AudioSpatialTelemetry::default(),
             goal_stack,
         }));
@@ -1037,6 +1060,10 @@ impl NoemaDaemon {
                 guard.s1_snapshot = s1.telemetry();
                 s1.stop();
             }
+            if let Some(jepa1) = guard.jepa1_handle.take() {
+                guard.jepa1_snapshot = jepa1.telemetry();
+                jepa1.shutdown();
+            }
         }
         if let Some(mic_jh) = self.mic_handle.take() {
             let _ = mic_jh.join();
@@ -1132,7 +1159,19 @@ fn sleep_checkpoint_and_verify(
     sleeps_since_ckpt: &mut u64,
     items_since_sleep: &mut u64,
 ) {
-    if let Ok(_thought) = handle.trigger_sleep(cfg.sleep_ticks.max(1)) {
+    // M54: Enforce strict 0.0 sleep actuator torque cutoff on JEPA-1 while JEPA-2 sleeps.
+    if let Ok(g) = shared.lock() {
+        if let Some(ref jepa1) = g.jepa1_handle {
+            jepa1.set_sleeping(true);
+        }
+    }
+    let sleep_res = handle.trigger_sleep(cfg.sleep_ticks.max(1));
+    if let Ok(g) = shared.lock() {
+        if let Some(ref jepa1) = g.jepa1_handle {
+            jepa1.set_sleeping(false);
+        }
+    }
+    if let Ok(_thought) = sleep_res {
         *items_since_sleep = 0;
         *sleeps_since_ckpt = sleeps_since_ckpt.saturating_add(1);
         if *sleeps_since_ckpt >= cfg.checkpoint_every_sleeps.max(1) {

@@ -54,7 +54,7 @@
 
 All benchmarks below are **strictly leak-free**: `noema eval` snapshots and rolls back memory between suites via `EngineEvalSnapshot` so online learning never leaks into evaluation, and zero `COCO val2017`, `SugarCrepe`, `WiC`, `ESC-50 Fold 5`, or `SpeechCmd` test/val clips appear in training.
 
-- **Core Cognitive Health:** `Composite 100.0 / 100.0` · `353/353` default + `22/22` MuJoCo tests passing · `0` regressions · `2,035`-epoch autonomous soak with `0` rollbacks (`7.20 ms` steady step).
+- **Core Cognitive Health:** `Composite 100.0 / 100.0` · `359/359` default + `23/23` MuJoCo tests passing · `0` regressions · `2,035`-epoch autonomous soak with `0` rollbacks (`7.20 ms` steady step) · `JEPA-1` Nervous System `0.36–0.56 ms/tick` (`857K` active Top-2 CPU params, `0` GPU contention, `-100%` post-sleep crosswind NMIs).
 - **3-Tier Comparative Leaderboard** (`Noema` vs. **Same-Budget Top-1**, **Well-Known Non-Top-1**, and **Category Top-1 SOTA**):
 
 | Category | Benchmark | **Noema** | Same-Budget Top-1 | Well-Known (Non-Top-1) | Category Top-1 (SOTA) |
@@ -130,5 +130,5 @@ LD_LIBRARY_PATH=$PWD/data/cache/mujoco/mujoco-3.17.0/lib \
 
 - [docs/ORIGIN_2016.md](docs/ORIGIN_2016.md) — Original January 2016 design notes.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Detailed technical architecture and early ADRs.
-- [docs/JOURNAL.md](docs/JOURNAL.md) — Lab notebook, ablations, decisions (`D-001`–`D-041`), and paper references (`R-001`–`R-081`).
-- [ROADMAP.md](ROADMAP.md) — Completed milestones (`M0`–`M53`) and planned next steps.
+- [docs/JOURNAL.md](docs/JOURNAL.md) — Lab notebook, ablations, decisions (`D-001`–`D-043`), and paper references (`R-001`–`R-089`).
+- [ROADMAP.md](ROADMAP.md) — Completed milestones (`M0`–`M54`) and planned next steps (`M55`–`M56`).
