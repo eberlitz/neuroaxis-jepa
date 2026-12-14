@@ -6,7 +6,6 @@
 //! Includes counterfactual modality-swap verification (`arXiv:2607.27530`) proving routing is
 //! driven by semantic content rather than surface modality cue channelization.
 
-use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
@@ -14,7 +13,6 @@ use burn::grad_clipping::GradientClippingConfig;
 use burn::nn::{LayerNorm, LayerNormConfig, Linear, LinearConfig};
 use burn::optim::{AdamWConfig, GradientsParams};
 use burn::prelude::*;
-use burn::store::ModuleRecord;
 use burn::tensor::{TensorData, activation};
 use noema_core::{
     DEFAULT_CONCEPT_DIM, DecoderChannelKind, NUM_DECODER_CHANNELS, PolicyActionKind,
@@ -109,24 +107,14 @@ impl OutputRouterModule {
         self.channel_head.forward(h2)
     }
 
-    /// Saves weights to a Burn `.bpk` checkpoint (`output_router_512d.bpk`).
+    /// Saves weights to a canonical FP32 Burn `.bpk` checkpoint (`output_router_512d.bpk`).
     pub fn save_checkpoint(&self, path: &Path) -> Result<(), WorkspaceError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| WorkspaceError::Store(e.to_string()))?;
-            }
-        }
-        self.clone()
-            .into_record()
-            .save(path)
-            .map_err(|e| WorkspaceError::Store(e.to_string()))
+        noema_grounding::save_module_checkpoint_fp32(self, path).map_err(WorkspaceError::Store)
     }
 
     /// Loads weights from a Burn `.bpk` checkpoint.
     pub fn load_checkpoint(self, path: &Path) -> Result<Self, WorkspaceError> {
-        let record = ModuleRecord::load(path).map_err(|e| WorkspaceError::Store(e.to_string()))?;
-        self.try_load_record(record)
-            .map_err(|e| WorkspaceError::Store(e.to_string()))
+        noema_grounding::load_module_checkpoint_cast(self, path).map_err(WorkspaceError::Store)
     }
 }
 

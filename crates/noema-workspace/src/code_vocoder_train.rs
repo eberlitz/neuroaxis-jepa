@@ -501,6 +501,7 @@ pub fn train_code_vocoder(
             .next_slots
             .try_into_data()
             .map_err(|e| WorkspaceError::Store(e.to_string()))?
+            .convert::<f32>()
             .try_to_vec::<f32>()
             .map_err(|e| WorkspaceError::Store(e.to_string()))?;
         let stride = ws_model.num_slots() * cfg.dim;
@@ -777,7 +778,7 @@ pub fn train_code_vocoder(
                 &train_dev,
             );
 
-            let (v_logits, cg_logits, cs_logits) = vocoder.forward_block(
+            let (h_blk, cg_logits, cs_logits) = vocoder.forward_block_backbone(
                 seq_t,
                 pref_len,
                 slots_t,
@@ -789,13 +790,44 @@ pub fn train_code_vocoder(
             );
 
             let n_tok = bs * blk;
-            let v_flat = v_logits.reshape([n_tok, v_size]);
-            let log_probs = activation::log_softmax(v_flat, 1);
-            let tgt_t =
-                Tensor::<2, Int>::from_data(TensorData::new(tgt_i32, [n_tok, 1]), &train_dev);
-            let nll = -log_probs.gather(1, tgt_t).reshape([n_tok]);
-            let mw_t = Tensor::<1>::from_data(TensorData::new(mask_w.clone(), [n_tok]), &train_dev);
-            let l_mdlm = (nll * mw_t).sum().div_scalar(total_masked_w.max(1.0));
+            let mut masked_idx: Vec<i32> = Vec::with_capacity(n_tok);
+            let mut masked_tgt: Vec<i32> = Vec::with_capacity(n_tok);
+            let mut masked_w: Vec<f32> = Vec::with_capacity(n_tok);
+            for (idx, &w) in mask_w.iter().enumerate() {
+                if w > 0.0 {
+                    masked_idx.push(idx as i32);
+                    masked_tgt.push(tgt_i32[idx]);
+                    masked_w.push(w);
+                }
+            }
+            let n_masked = masked_idx.len();
+            let l_mdlm = if n_masked > 0 {
+                let d_model = voc_cfg.d_model;
+                let idx_t = Tensor::<1, Int>::from_data(
+                    TensorData::new(masked_idx, [n_masked]),
+                    &train_dev,
+                );
+                let h_sel = h_blk.reshape([n_tok, d_model]).select(0, idx_t);
+                let v_sel = vocoder.forward_lm_head_2d(h_sel);
+                let log_probs = activation::log_softmax(v_sel, 1);
+                let tgt_t = Tensor::<2, Int>::from_data(
+                    TensorData::new(masked_tgt, [n_masked, 1]),
+                    &train_dev,
+                );
+                let nll = -log_probs.gather(1, tgt_t).reshape([n_masked]);
+                let mw_t =
+                    Tensor::<1>::from_data(TensorData::new(masked_w, [n_masked]), &train_dev);
+                (nll * mw_t).sum().div_scalar(total_masked_w.max(1.0))
+            } else {
+                let v_flat = vocoder.forward_lm_head(h_blk).reshape([n_tok, v_size]);
+                let log_probs = activation::log_softmax(v_flat, 1);
+                let tgt_t =
+                    Tensor::<2, Int>::from_data(TensorData::new(tgt_i32, [n_tok, 1]), &train_dev);
+                let nll = -log_probs.gather(1, tgt_t).reshape([n_tok]);
+                let mw_t =
+                    Tensor::<1>::from_data(TensorData::new(mask_w.clone(), [n_tok]), &train_dev);
+                (nll * mw_t).sum().div_scalar(total_masked_w.max(1.0))
+            };
 
             let cg_flat = cg_logits.reshape([n_tok]);
             let cg_tgt_t =
@@ -831,6 +863,7 @@ pub fn train_code_vocoder(
                 .clone()
                 .detach()
                 .into_data()
+                .convert::<f32>()
                 .try_to_vec::<f32>()
                 .ok()
                 .and_then(|v| v.first().copied())
@@ -838,6 +871,7 @@ pub fn train_code_vocoder(
             let m_val = l_mdlm
                 .detach()
                 .into_data()
+                .convert::<f32>()
                 .try_to_vec::<f32>()
                 .ok()
                 .and_then(|v| v.first().copied())
@@ -845,6 +879,7 @@ pub fn train_code_vocoder(
             let c_val = l_copy
                 .detach()
                 .into_data()
+                .convert::<f32>()
                 .try_to_vec::<f32>()
                 .ok()
                 .and_then(|v| v.first().copied())

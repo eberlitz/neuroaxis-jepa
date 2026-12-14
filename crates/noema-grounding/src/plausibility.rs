@@ -8,12 +8,10 @@
 //!    trained with hard negatives (same-relation, same-document, antonym/in-batch) strictly on
 //!    leak-free `ConceptNet 5.7.0`, `SimpleWiki`, `TinyStories`, and `WordNet 3.0`.
 
-use std::fs;
 use std::path::Path;
 
 use burn::nn::{LayerNorm, LayerNormConfig, Linear, LinearConfig};
 use burn::prelude::*;
-use burn::store::ModuleRecord;
 use burn::tensor::{TensorData, activation};
 
 use crate::GroundingError;
@@ -158,20 +156,11 @@ impl PlausibilityScorer {
     }
 
     pub fn save_checkpoint(&self, path: &Path) -> Result<(), GroundingError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| GroundingError::Store(format!("failed creating dir: {e}")))?;
-        }
-        self.clone()
-            .into_record()
-            .save(path)
-            .map_err(|e| GroundingError::Store(e.to_string()))
+        crate::save_module_checkpoint_fp32(self, path).map_err(GroundingError::Store)
     }
 
     pub fn load_checkpoint(self, path: &Path) -> Result<Self, GroundingError> {
-        let record = ModuleRecord::load(path).map_err(|e| GroundingError::Store(e.to_string()))?;
-        self.try_load_record(record)
-            .map_err(|e| GroundingError::Store(e.to_string()))
+        crate::load_module_checkpoint_cast(self, path).map_err(GroundingError::Store)
     }
 }
 
@@ -200,7 +189,7 @@ mod tests {
         let pc = vec![deterministic_unit_vec(33, 64)];
         let s1 = model.score_pairs_batch(&p, &c, &pc, &dev).expect("s1");
         let s2 = loaded.score_pairs_batch(&p, &c, &pc, &dev).expect("s2");
-        let _ = fs::remove_file(&path);
+        let _ = std::fs::remove_file(&path);
         assert!((s1[0] - s2[0]).abs() < 1e-5, "s1={} vs s2={}", s1[0], s2[0]);
     }
 

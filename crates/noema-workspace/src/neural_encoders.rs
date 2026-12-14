@@ -17,7 +17,6 @@ use burn::nn::{
 };
 use burn::optim::{AdamWConfig, GradientsParams};
 use burn::prelude::*;
-use burn::store::ModuleRecord;
 use burn::tensor::{Int, TensorData, activation};
 use noema_core::{cosine_similarity, l2_normalize};
 use noema_grounding::{DefinitionProjector, build_raw_gloss_batch};
@@ -437,22 +436,11 @@ impl NeuralVisionEncoder {
     }
 
     pub fn save_checkpoint(&self, path: &Path) -> Result<(), WorkspaceError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| WorkspaceError::Store(format!("failed creating dir: {e}")))?;
-            }
-        }
-        self.clone()
-            .into_record()
-            .save(path)
-            .map_err(|e| WorkspaceError::Store(e.to_string()))
+        noema_grounding::save_module_checkpoint_fp32(self, path).map_err(WorkspaceError::Store)
     }
 
     pub fn load_checkpoint(self, path: &Path) -> Result<Self, WorkspaceError> {
-        let record = ModuleRecord::load(path).map_err(|e| WorkspaceError::Store(e.to_string()))?;
-        self.try_load_record(record)
-            .map_err(|e| WorkspaceError::Store(e.to_string()))
+        noema_grounding::load_module_checkpoint_cast(self, path).map_err(WorkspaceError::Store)
     }
 }
 
@@ -673,22 +661,11 @@ impl NeuralAudioEncoder {
     }
 
     pub fn save_checkpoint(&self, path: &Path) -> Result<(), WorkspaceError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| WorkspaceError::Store(format!("failed creating dir: {e}")))?;
-            }
-        }
-        self.clone()
-            .into_record()
-            .save(path)
-            .map_err(|e| WorkspaceError::Store(e.to_string()))
+        noema_grounding::save_module_checkpoint_fp32(self, path).map_err(WorkspaceError::Store)
     }
 
     pub fn load_checkpoint(self, path: &Path) -> Result<Self, WorkspaceError> {
-        let record = ModuleRecord::load(path).map_err(|e| WorkspaceError::Store(e.to_string()))?;
-        self.try_load_record(record)
-            .map_err(|e| WorkspaceError::Store(e.to_string()))
+        noema_grounding::load_module_checkpoint_cast(self, path).map_err(WorkspaceError::Store)
     }
 }
 
@@ -838,22 +815,11 @@ impl TemporalVisionEncoder {
     }
 
     pub fn save_checkpoint(&self, path: &Path) -> Result<(), WorkspaceError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| WorkspaceError::Store(format!("failed creating dir: {e}")))?;
-            }
-        }
-        self.clone()
-            .into_record()
-            .save(path)
-            .map_err(|e| WorkspaceError::Store(e.to_string()))
+        noema_grounding::save_module_checkpoint_fp32(self, path).map_err(WorkspaceError::Store)
     }
 
     pub fn load_checkpoint(self, path: &Path) -> Result<Self, WorkspaceError> {
-        let record = ModuleRecord::load(path).map_err(|e| WorkspaceError::Store(e.to_string()))?;
-        self.try_load_record(record)
-            .map_err(|e| WorkspaceError::Store(e.to_string()))
+        noema_grounding::load_module_checkpoint_cast(self, path).map_err(WorkspaceError::Store)
     }
 }
 

@@ -198,6 +198,7 @@ where
             .next_slots
             .try_into_data()
             .map_err(|e| WorkspaceError::Store(e.to_string()))?
+            .convert::<f32>()
             .try_to_vec::<f32>()
             .map_err(|e| WorkspaceError::Store(e.to_string()))?;
         let stride = ws_model.num_slots() * dim;

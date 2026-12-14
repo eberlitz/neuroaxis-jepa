@@ -10,7 +10,6 @@ use burn::grad_clipping::GradientClippingConfig;
 use burn::nn::{LayerNorm, LayerNormConfig, Linear, LinearConfig};
 use burn::optim::{AdamWConfig, GradientsParams};
 use burn::prelude::*;
-use burn::store::ModuleRecord;
 use burn::tensor::{TensorData, activation};
 use noema_core::{
     CognitiveAction, ConceptId, LanguageTag, PartOfSpeech, SemanticCategory, blend_unit_vecs,
@@ -246,25 +245,14 @@ impl SpeechDecoderModule {
         (intent_logits, slot_logits, style_logits, concept_query)
     }
 
-    /// Persists decoder weights in Burn `.bpk` format via [`ModuleRecord`].
+    /// Persists decoder weights in canonical FP32 Burn `.bpk` format via `ModuleRecord`.
     pub fn save_checkpoint(&self, path: &Path) -> Result<(), WorkspaceError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| WorkspaceError::Store(format!("failed creating dir: {e}")))?;
-            }
-        }
-        self.clone()
-            .into_record()
-            .save(path)
-            .map_err(|e| WorkspaceError::Store(e.to_string()))
+        noema_grounding::save_module_checkpoint_fp32(self, path).map_err(WorkspaceError::Store)
     }
 
     /// Loads decoder weights from a Burn `.bpk` checkpoint.
     pub fn load_checkpoint(self, path: &Path) -> Result<Self, WorkspaceError> {
-        let record = ModuleRecord::load(path).map_err(|e| WorkspaceError::Store(e.to_string()))?;
-        self.try_load_record(record)
-            .map_err(|e| WorkspaceError::Store(e.to_string()))
+        noema_grounding::load_module_checkpoint_cast(self, path).map_err(WorkspaceError::Store)
     }
 }
 

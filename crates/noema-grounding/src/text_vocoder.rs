@@ -12,7 +12,6 @@
 //!   supports arbitrary multi-paragraph continuation (`>= 96` tokens) with `8–12` parallel
 //!   unmasking steps and confidence early exit (`<= 40 ms` per `32`-token block on Vulkan).
 
-use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
@@ -20,7 +19,6 @@ use burn::nn::{
     Embedding, EmbeddingConfig, Initializer, LayerNorm, LayerNormConfig, Linear, LinearConfig,
 };
 use burn::prelude::*;
-use burn::store::ModuleRecord;
 use burn::tensor::{Int, TensorData, activation};
 use serde::{Deserialize, Serialize};
 
@@ -759,7 +757,7 @@ impl TextVocoder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn forward_block_prepared(
+    fn forward_block_backbone_prepared(
         &self,
         seq_ids: Tensor<2, Int>,
         prefix_len: usize,
@@ -792,21 +790,18 @@ impl TextVocoder {
             .final_norm
             .forward(h.slice([0..b, prefix_len..total_len, 0..self.d_model]));
 
-        let vocab_logits = self.lm_head.forward(h_blk.clone());
         let copy_gate_logits = self.copy_gate.forward(h_blk.clone());
-        let q_copy = self.copy_q.forward(h_blk);
+        let q_copy = self.copy_q.forward(h_blk.clone());
         let scale = 1.0f32 / (self.d_model as f32).sqrt();
         let copy_slot_logits =
             q_copy.matmul(cp_mem.clone().swap_dims(1, 2)).mul_scalar(scale) + copy_bias.clone();
-        (vocab_logits, copy_gate_logits, copy_slot_logits)
+        (h_blk, copy_gate_logits, copy_slot_logits)
     }
 
-    /// Forward pass over `[prefix (prefix_len) | active_block (block_size)]`, returning:
-    /// - `vocab_logits: [B, block_size, vocab_size]`
-    /// - `copy_gate_logits: [B, block_size, 1]`
-    /// - `copy_slot_logits: [B, block_size, max_copy_slots]`
+    /// Runs the 6-layer `BD3-LM` backbone and copy heads, returning `(h_blk [B, blk, d], copy_gate, copy_slot)`.
+    /// Callers can apply [`Self::forward_lm_head`] or [`Self::forward_lm_head_2d`] on only masked positions.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_block(
+    pub fn forward_block_backbone(
         &self,
         seq_ids: Tensor<2, Int>,
         prefix_len: usize,
@@ -831,7 +826,7 @@ impl TextVocoder {
         let self_bias_4d = build_bd3_self_attn_bias(total_len, prefix_len, &device);
         let (memory, c_mem, cp_mem, mem_bias_4d, copy_bias) =
             self.prepare_memory(slots, slot_mask, cond, copy_keys, copy_mask);
-        self.forward_block_prepared(
+        self.forward_block_backbone_prepared(
             seq_ids,
             prefix_len,
             &pos_e,
@@ -844,6 +839,46 @@ impl TextVocoder {
             &copy_bias,
             noise_t_vals,
         )
+    }
+
+    /// Projects `[B, blk, d]` backbone hidden states to `[B, blk, vocab_size]` logits.
+    pub fn forward_lm_head(&self, h_blk: Tensor<3>) -> Tensor<3> {
+        self.lm_head.forward(h_blk)
+    }
+
+    /// Projects `[N_masked, d]` selected hidden states to `[N_masked, vocab_size]` logits.
+    pub fn forward_lm_head_2d(&self, h_2d: Tensor<2>) -> Tensor<2> {
+        self.lm_head.forward(h_2d)
+    }
+
+    /// Forward pass over `[prefix (prefix_len) | active_block (block_size)]`, returning:
+    /// - `vocab_logits: [B, block_size, vocab_size]`
+    /// - `copy_gate_logits: [B, block_size, 1]`
+    /// - `copy_slot_logits: [B, block_size, max_copy_slots]`
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_block(
+        &self,
+        seq_ids: Tensor<2, Int>,
+        prefix_len: usize,
+        slots: Tensor<3>,
+        slot_mask: Tensor<2>,
+        cond: Tensor<2>,
+        copy_keys: Tensor<3>,
+        copy_mask: Tensor<2>,
+        noise_t_vals: &[f32],
+    ) -> (Tensor<3>, Tensor<3>, Tensor<3>) {
+        let (h_blk, copy_gate_logits, copy_slot_logits) = self.forward_block_backbone(
+            seq_ids,
+            prefix_len,
+            slots,
+            slot_mask,
+            cond,
+            copy_keys,
+            copy_mask,
+            noise_t_vals,
+        );
+        let vocab_logits = self.forward_lm_head(h_blk);
+        (vocab_logits, copy_gate_logits, copy_slot_logits)
     }
 
     /// Parallel `BD3-LM` block unmasking with confidence early exit, GPU-side argmax/softmax
@@ -1091,6 +1126,7 @@ impl TextVocoder {
                 let top2_probs = Tensor::cat(vec![max_probs_t, second_probs_t], 2)
                     .try_into_data()
                     .map_err(|e| GroundingError::TensorRead(e.to_string()))?
+                    .convert::<f32>()
                     .try_to_vec::<f32>()
                     .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
                 let top2_ids = Tensor::cat(vec![best_ids_t, second_ids_t], 2)
@@ -1535,6 +1571,7 @@ impl TextVocoder {
             let max_probs = max_probs_t
                 .try_into_data()
                 .map_err(|e| GroundingError::TensorRead(e.to_string()))?
+                .convert::<f32>()
                 .try_to_vec::<f32>()
                 .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
             let best_ids = best_ids_t
@@ -1617,22 +1654,11 @@ impl TextVocoder {
     }
 
     pub fn save_checkpoint(&self, path: &Path) -> Result<(), GroundingError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| GroundingError::Store(format!("vocoder mkdir failed: {e}")))?;
-            }
-        }
-        self.clone()
-            .into_record()
-            .save(path)
-            .map_err(|e| GroundingError::Store(e.to_string()))
+        crate::save_module_checkpoint_fp32(self, path).map_err(GroundingError::Store)
     }
 
     pub fn load_checkpoint(self, path: &Path) -> Result<Self, GroundingError> {
-        let record = ModuleRecord::load(path).map_err(|e| GroundingError::Store(e.to_string()))?;
-        self.try_load_record(record)
-            .map_err(|e| GroundingError::Store(e.to_string()))
+        crate::load_module_checkpoint_cast(self, path).map_err(GroundingError::Store)
     }
 }
 
@@ -1706,7 +1732,7 @@ mod tests {
             .generate_blocks(&bpe, &slots, &cond, &copy_keys, &copy_spans, &dec_cfg, &device)
             .expect("reloaded generate");
         assert_eq!(res.token_ids, res2.token_ids);
-        let _ = fs::remove_file(&ckpt);
+        let _ = std::fs::remove_file(&ckpt);
     }
 
     #[test]
@@ -1960,5 +1986,132 @@ mod tests {
             .count();
         assert!(c0 <= 1, "COPY_0 spammed {c0} times");
         assert!(c1 <= 1, "COPY_1 spammed {c1} times");
+    }
+
+    #[test]
+    fn masked_only_lm_head_matches_full_forward_block_loss_within_1e4() {
+        let device = Device::flex();
+        device.seed(5802);
+        let cfg = TextVocoderConfig::tiny_for_test();
+        let voc = TextVocoder::new(&cfg, &device);
+        let bs = 2usize;
+        let p = 8usize;
+        let blk = cfg.block_size;
+        let seq_ids = Tensor::<2, Int>::from_data(
+            TensorData::new(vec![BPE_MASK_ID as i32; bs * (p + blk)], [bs, p + blk]),
+            &device,
+        );
+        let s_t = Tensor::<3>::ones([bs, cfg.max_slots, cfg.slot_dim], &device).mul_scalar(0.05);
+        let sm_t = Tensor::<2>::ones([bs, cfg.max_slots], &device);
+        let cond = build_vocoder_cond_vec(
+            VOCODER_LANG_EN,
+            VOCODER_INTENT_STATEMENT,
+            0.1,
+            0.2,
+            0.0,
+            0.2,
+            0.2,
+            0.0,
+            0.1,
+        );
+        let mut c_flat = Vec::with_capacity(bs * VOCODER_COND_DIM);
+        for _ in 0..bs {
+            c_flat.extend_from_slice(&cond);
+        }
+        let c_t = Tensor::<2>::from_data(TensorData::new(c_flat, [bs, VOCODER_COND_DIM]), &device);
+        let ck_t =
+            Tensor::<3>::ones([bs, cfg.max_copy_slots, cfg.slot_dim], &device).mul_scalar(0.02);
+        let cm_t = Tensor::<2>::ones([bs, cfg.max_copy_slots], &device);
+
+        let n_tok = bs * blk;
+        let mut tgt_i32 = Vec::with_capacity(n_tok);
+        let mut mask_w = Vec::with_capacity(n_tok);
+        let mut masked_idx = Vec::new();
+        let mut masked_tgt = Vec::new();
+        let mut masked_w = Vec::new();
+        let mut tot_w = 0.0f32;
+        for idx in 0..n_tok {
+            let tok = 20 + ((idx * 7) % 120) as i32;
+            tgt_i32.push(tok);
+            if idx % 3 == 0 {
+                mask_w.push(1.5);
+                masked_idx.push(idx as i32);
+                masked_tgt.push(tok);
+                masked_w.push(1.5);
+                tot_w += 1.5;
+            } else {
+                mask_w.push(0.0);
+            }
+        }
+
+        let (v_full, _, _) = voc.forward_block(
+            seq_ids.clone(),
+            p,
+            s_t.clone(),
+            sm_t.clone(),
+            c_t.clone(),
+            ck_t.clone(),
+            cm_t.clone(),
+            &[0.5, 0.5],
+        );
+        let lp_full = activation::log_softmax(v_full.reshape([n_tok, cfg.vocab_size]), 1);
+        let tgt_full =
+            Tensor::<2, Int>::from_data(TensorData::new(tgt_i32, [n_tok, 1]), &device);
+        let mw_full = Tensor::<1>::from_data(TensorData::new(mask_w, [n_tok]), &device);
+        let loss_full = (-lp_full.gather(1, tgt_full).reshape([n_tok]) * mw_full)
+            .sum()
+            .div_scalar(tot_w)
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("full loss")[0];
+
+        let (h_blk, _, _) = voc.forward_block_backbone(
+            seq_ids,
+            p,
+            s_t,
+            sm_t,
+            c_t,
+            ck_t,
+            cm_t,
+            &[0.5, 0.5],
+        );
+        let n_m = masked_idx.len();
+        let idx_t = Tensor::<1, Int>::from_data(TensorData::new(masked_idx, [n_m]), &device);
+        let h_sel = h_blk.reshape([n_tok, cfg.d_model]).select(0, idx_t);
+        let v_sel = voc.forward_lm_head_2d(h_sel);
+        let lp_sel = activation::log_softmax(v_sel, 1);
+        let tgt_sel = Tensor::<2, Int>::from_data(TensorData::new(masked_tgt, [n_m, 1]), &device);
+        let mw_sel = Tensor::<1>::from_data(TensorData::new(masked_w, [n_m]), &device);
+        let loss_sel = (-lp_sel.gather(1, tgt_sel).reshape([n_m]) * mw_sel)
+            .sum()
+            .div_scalar(tot_w)
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("sel loss")[0];
+
+        assert!(
+            (loss_full - loss_sel).abs() < 1e-4,
+            "masked-only lm_head loss diverged: full={loss_full} sel={loss_sel}"
+        );
+    }
+
+    #[test]
+    fn save_module_checkpoint_fp32_writes_canonical_f32_and_loads_cleanly() {
+        let device = Device::flex();
+        device.seed(5803);
+        let cfg = TextVocoderConfig::tiny_for_test();
+        let voc = TextVocoder::new(&cfg, &device);
+        let ckpt = std::env::temp_dir().join(format!(
+            "noema_voc_fp32_cast_{}.bpk",
+            std::process::id()
+        ));
+        voc.save_checkpoint(&ckpt).expect("save fp32 checkpoint");
+        let reloaded = TextVocoder::new(&cfg, &device)
+            .load_checkpoint(&ckpt)
+            .expect("reload checkpoint");
+        assert_eq!(voc.param_count(), reloaded.param_count());
+        let _ = std::fs::remove_file(&ckpt);
     }
 }

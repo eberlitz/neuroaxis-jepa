@@ -112,6 +112,7 @@ pub fn compute_visual_prototypes(
         let vecs = emb
             .try_into_data()
             .map_err(|e| GroundingError::TensorRead(e.to_string()))?
+            .convert::<f32>()
             .try_to_vec::<f32>()
             .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
 

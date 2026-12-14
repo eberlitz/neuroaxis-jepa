@@ -8,7 +8,6 @@ use burn::nn::{
     LinearConfig, PaddingConfig2d,
 };
 use burn::prelude::*;
-use burn::store::ModuleRecord;
 use burn::tensor::activation;
 
 use crate::GroundingError;
@@ -258,20 +257,11 @@ impl ConceptualGroundingModel {
     }
 
     pub fn save_checkpoint(&self, path: &Path) -> Result<(), GroundingError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| GroundingError::Store(format!("failed creating dir: {e}")))?;
-        }
-        self.clone()
-            .into_record()
-            .save(path)
-            .map_err(|e| GroundingError::Store(e.to_string()))
+        crate::save_module_checkpoint_fp32(self, path).map_err(GroundingError::Store)
     }
 
     pub fn load_checkpoint(self, path: &Path) -> Result<Self, GroundingError> {
-        let record = ModuleRecord::load(path).map_err(|e| GroundingError::Store(e.to_string()))?;
-        self.try_load_record(record)
-            .map_err(|e| GroundingError::Store(e.to_string()))
+        crate::load_module_checkpoint_cast(self, path).map_err(GroundingError::Store)
     }
 }
 

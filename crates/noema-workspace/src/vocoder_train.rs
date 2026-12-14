@@ -1061,7 +1061,7 @@ pub fn train_text_vocoder(
                 &train_dev,
             );
 
-            let (v_logits, cg_logits, cs_logits) = vocoder.forward_block(
+            let (h_blk, cg_logits, cs_logits) = vocoder.forward_block_backbone(
                 seq_t,
                 pref_len,
                 slots_t,
@@ -1072,15 +1072,47 @@ pub fn train_text_vocoder(
                 &noise_t_vals,
             );
 
-            // 1. Rao-Blackwellized masked-token cross-entropy (`l_mdlm`)
+            // 1. Rao-Blackwellized masked-token cross-entropy (`l_mdlm`), restricting the expensive
+            //    `[n_tok, d_model] -> [n_tok, vocab_size]` projection strictly to masked positions.
             let n_tok = bs * blk;
-            let v_flat = v_logits.reshape([n_tok, v_size]);
-            let log_probs = activation::log_softmax(v_flat, 1);
-            let tgt_t =
-                Tensor::<2, Int>::from_data(TensorData::new(tgt_i32, [n_tok, 1]), &train_dev);
-            let nll = -log_probs.gather(1, tgt_t).reshape([n_tok]);
-            let mw_t = Tensor::<1>::from_data(TensorData::new(mask_w.clone(), [n_tok]), &train_dev);
-            let l_mdlm = (nll * mw_t).sum().div_scalar(total_masked_w.max(1.0));
+            let mut masked_idx: Vec<i32> = Vec::with_capacity(n_tok);
+            let mut masked_tgt: Vec<i32> = Vec::with_capacity(n_tok);
+            let mut masked_w: Vec<f32> = Vec::with_capacity(n_tok);
+            for (idx, &w) in mask_w.iter().enumerate() {
+                if w > 0.0 {
+                    masked_idx.push(idx as i32);
+                    masked_tgt.push(tgt_i32[idx]);
+                    masked_w.push(w);
+                }
+            }
+            let n_masked = masked_idx.len();
+            let l_mdlm = if n_masked > 0 {
+                let d_model = voc_cfg.d_model;
+                let idx_t = Tensor::<1, Int>::from_data(
+                    TensorData::new(masked_idx, [n_masked]),
+                    &train_dev,
+                );
+                let h_sel = h_blk.reshape([n_tok, d_model]).select(0, idx_t);
+                let v_sel = vocoder.forward_lm_head_2d(h_sel);
+                let log_probs = activation::log_softmax(v_sel, 1);
+                let tgt_t = Tensor::<2, Int>::from_data(
+                    TensorData::new(masked_tgt, [n_masked, 1]),
+                    &train_dev,
+                );
+                let nll = -log_probs.gather(1, tgt_t).reshape([n_masked]);
+                let mw_t =
+                    Tensor::<1>::from_data(TensorData::new(masked_w, [n_masked]), &train_dev);
+                (nll * mw_t).sum().div_scalar(total_masked_w.max(1.0))
+            } else {
+                let v_flat = vocoder.forward_lm_head(h_blk).reshape([n_tok, v_size]);
+                let log_probs = activation::log_softmax(v_flat, 1);
+                let tgt_t =
+                    Tensor::<2, Int>::from_data(TensorData::new(tgt_i32, [n_tok, 1]), &train_dev);
+                let nll = -log_probs.gather(1, tgt_t).reshape([n_tok]);
+                let mw_t =
+                    Tensor::<1>::from_data(TensorData::new(mask_w.clone(), [n_tok]), &train_dev);
+                (nll * mw_t).sum().div_scalar(total_masked_w.max(1.0))
+            };
 
             // 2. Plane-3 Pointer-Copy gate BCE + slot CE (`l_copy`)
             let cg_flat = cg_logits.reshape([n_tok]);
@@ -1122,6 +1154,7 @@ pub fn train_text_vocoder(
                 .clone()
                 .detach()
                 .into_data()
+                .convert::<f32>()
                 .try_to_vec::<f32>()
                 .ok()
                 .and_then(|v| v.first().copied())
@@ -1129,6 +1162,7 @@ pub fn train_text_vocoder(
             let m_val = l_mdlm
                 .detach()
                 .into_data()
+                .convert::<f32>()
                 .try_to_vec::<f32>()
                 .ok()
                 .and_then(|v| v.first().copied())
@@ -1136,6 +1170,7 @@ pub fn train_text_vocoder(
             let c_val = l_copy
                 .detach()
                 .into_data()
+                .convert::<f32>()
                 .try_to_vec::<f32>()
                 .ok()
                 .and_then(|v| v.first().copied())
@@ -1277,7 +1312,7 @@ pub fn train_text_vocoder(
                     TensorData::new(vck_mask, [bs, VOCODER_MAX_COPY_SLOTS]),
                     &infer_dev,
                 );
-                let (v_logits, cg_logits, _) = eval_voc.forward_block(
+                let (h_blk, cg_logits, _) = eval_voc.forward_block_backbone(
                     seq_t,
                     vpref_len,
                     slots_t,
@@ -1288,15 +1323,41 @@ pub fn train_text_vocoder(
                     &vnoise_t,
                 );
                 let n_tok = bs * blk;
-                let log_probs = activation::log_softmax(v_logits.reshape([n_tok, v_size]), 1);
-                let tgt_t =
-                    Tensor::<2, Int>::from_data(TensorData::new(vtgt_i32, [n_tok, 1]), &infer_dev);
-                let nll = -log_probs.gather(1, tgt_t).reshape([n_tok]);
+                let mut vmasked_idx: Vec<i32> = Vec::with_capacity(n_tok);
+                let mut vmasked_tgt: Vec<i32> = Vec::with_capacity(n_tok);
+                let mut vmasked_gnd_w: Vec<f32> = Vec::with_capacity(n_tok);
+                let mut vmasked_prose_w: Vec<f32> = Vec::with_capacity(n_tok);
+                for (idx, &w) in vmask_w.iter().enumerate() {
+                    if w > 0.0 {
+                        vmasked_idx.push(idx as i32);
+                        vmasked_tgt.push(vtgt_i32[idx]);
+                        vmasked_gnd_w.push(vgnd_w[idx]);
+                        vmasked_prose_w.push(vprose_w[idx]);
+                    }
+                }
+                let vn_masked = vmasked_idx.len();
+                let d_model = voc_cfg.d_model;
+                let idx_t = Tensor::<1, Int>::from_data(
+                    TensorData::new(vmasked_idx, [vn_masked]),
+                    &infer_dev,
+                );
+                let h_sel = h_blk.reshape([n_tok, d_model]).select(0, idx_t);
+                let v_sel = eval_voc.forward_lm_head_2d(h_sel);
+                let log_probs = activation::log_softmax(v_sel, 1);
+                let tgt_t = Tensor::<2, Int>::from_data(
+                    TensorData::new(vmasked_tgt, [vn_masked, 1]),
+                    &infer_dev,
+                );
+                let nll = -log_probs.gather(1, tgt_t).reshape([vn_masked]);
                 if batch_gnd_w > 0.5 {
-                    let gw_t = Tensor::<1>::from_data(TensorData::new(vgnd_w, [n_tok]), &infer_dev);
+                    let gw_t = Tensor::<1>::from_data(
+                        TensorData::new(vmasked_gnd_w, [vn_masked]),
+                        &infer_dev,
+                    );
                     let gl = (nll.clone() * gw_t)
                         .sum()
                         .into_data()
+                        .convert::<f32>()
                         .try_to_vec::<f32>()
                         .ok()
                         .and_then(|v| v.first().copied())
@@ -1305,10 +1366,14 @@ pub fn train_text_vocoder(
                     gnd_w_sum += batch_gnd_w;
                 }
                 if batch_prose_w > 0.5 {
-                    let pw_t = Tensor::<1>::from_data(TensorData::new(vprose_w, [n_tok]), &infer_dev);
+                    let pw_t = Tensor::<1>::from_data(
+                        TensorData::new(vmasked_prose_w, [vn_masked]),
+                        &infer_dev,
+                    );
                     let pl = (nll * pw_t)
                         .sum()
                         .into_data()
+                        .convert::<f32>()
                         .try_to_vec::<f32>()
                         .ok()
                         .and_then(|v| v.first().copied())
@@ -1326,6 +1391,7 @@ pub fn train_text_vocoder(
                     .sum()
                     .div_scalar(vtot_w)
                     .into_data()
+                    .convert::<f32>()
                     .try_to_vec::<f32>()
                     .ok()
                     .and_then(|v| v.first().copied())

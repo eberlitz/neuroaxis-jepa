@@ -79,3 +79,46 @@ pub enum GroundingError {
     #[error("ingest error: {0}")]
     Ingest(#[from] noema_ingest::IngestError),
 }
+
+/// Casts all float parameters of a Burn `Module` to canonical `FP32` before saving its `.bpk`
+/// `ModuleRecord`, ensuring checkpoints trained in `BF16` (`ROCm + rocWMMA`) remain 100%
+/// backwards-compatible with host `wgpu` (`FP32`) and CPU `flex` loaders.
+pub fn save_module_checkpoint_fp32<M: burn::module::Module>(
+    module: &M,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    struct CastFloatToF32;
+    impl burn::module::ModuleMapper for CastFloatToF32 {
+        fn map_float<const D: usize>(
+            &mut self,
+            param: burn::module::Param<burn::tensor::Tensor<D>>,
+        ) -> burn::module::Param<burn::tensor::Tensor<D>> {
+            param.map(|t| t.cast(burn::tensor::FloatDType::F32))
+        }
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("checkpoint mkdir failed: {e}"))?;
+        }
+    }
+    let mut mapper = CastFloatToF32;
+    module
+        .clone()
+        .map(&mut mapper)
+        .into_record()
+        .save(path)
+        .map_err(|e| e.to_string())
+}
+
+/// Loads a `.bpk` `ModuleRecord` and casts stored parameter dtypes to the target module's active
+/// device dtype (`FP32` on host `wgpu`/`flex`, `BF16` on `--bf16` `ROCm` devices).
+pub fn load_module_checkpoint_cast<M: burn::module::Module>(
+    module: M,
+    path: &std::path::Path,
+) -> Result<M, String> {
+    let record = burn::store::ModuleRecord::load(path)
+        .map_err(|e| e.to_string())?
+        .cast_to_module_dtype();
+    module.try_load_record(record).map_err(|e| e.to_string())
+}

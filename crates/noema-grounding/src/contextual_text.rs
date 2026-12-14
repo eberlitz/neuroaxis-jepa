@@ -672,6 +672,7 @@ impl ContextualTextEncoder {
             let flat = vis_unit
                 .try_into_data()
                 .map_err(|e| GroundingError::TensorRead(e.to_string()))?
+                .convert::<f32>()
                 .try_to_vec::<f32>()
                 .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
             for row in flat.chunks_exact(self.dim) {
@@ -702,6 +703,7 @@ impl ContextualTextEncoder {
             let flat = sent_unit
                 .try_into_data()
                 .map_err(|e| GroundingError::TensorRead(e.to_string()))?
+                .convert::<f32>()
                 .try_to_vec::<f32>()
                 .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
             for row in flat.chunks_exact(self.dim) {
@@ -738,6 +740,7 @@ impl ContextualTextEncoder {
             let flat = tok_unit
                 .try_into_data()
                 .map_err(|e| GroundingError::TensorRead(e.to_string()))?
+                .convert::<f32>()
                 .try_to_vec::<f32>()
                 .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
             let stride = actual_seq * self.dim;
@@ -782,6 +785,7 @@ impl ContextualTextEncoder {
             let flat = sent_unit
                 .try_into_data()
                 .map_err(|e| GroundingError::TensorRead(e.to_string()))?
+                .convert::<f32>()
                 .try_to_vec::<f32>()
                 .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
             for row in flat.chunks_exact(self.dim) {
@@ -828,6 +832,7 @@ impl ContextualTextEncoder {
             let flat = tok_unit
                 .try_into_data()
                 .map_err(|e| GroundingError::TensorRead(e.to_string()))?
+                .convert::<f32>()
                 .try_to_vec::<f32>()
                 .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
             let stride = actual_seq * self.dim;
@@ -1044,6 +1049,7 @@ impl ContextualTextEncoder {
             let flat = tok_unit
                 .try_into_data()
                 .map_err(|e| GroundingError::TensorRead(e.to_string()))?
+                .convert::<f32>()
                 .try_to_vec::<f32>()
                 .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
 
@@ -1159,6 +1165,7 @@ impl ContextualTextEncoder {
             let flat = tok_unit
                 .try_into_data()
                 .map_err(|e| GroundingError::TensorRead(e.to_string()))?
+                .convert::<f32>()
                 .try_to_vec::<f32>()
                 .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
 
@@ -1175,18 +1182,13 @@ impl ContextualTextEncoder {
     }
 
     pub fn save_checkpoint(&self, path: &Path) -> Result<(), GroundingError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| GroundingError::Store(format!("failed creating dir: {e}")))?;
-        }
-        self.clone()
-            .into_record()
-            .save(path)
-            .map_err(|e| GroundingError::Store(e.to_string()))
+        crate::save_module_checkpoint_fp32(self, path).map_err(GroundingError::Store)
     }
 
     pub fn load_checkpoint(self, path: &Path) -> Result<Self, GroundingError> {
-        let record = ModuleRecord::load(path).map_err(|e| GroundingError::Store(e.to_string()))?;
+        let record = ModuleRecord::load(path)
+            .map_err(|e| GroundingError::Store(e.to_string()))?
+            .cast_to_module_dtype();
         let target_pos_dims = self.pos_embed.weight.dims();
         let target_seq = target_pos_dims[0];
         let d_model = target_pos_dims[1];
@@ -1210,8 +1212,9 @@ impl ContextualTextEncoder {
                     max_seq_len: 32,
                     vocab_buckets,
                 };
-                let legacy_record =
-                    ModuleRecord::load(path).map_err(|e| GroundingError::Store(e.to_string()))?;
+                let legacy_record = ModuleRecord::load(path)
+                    .map_err(|e| GroundingError::Store(e.to_string()))?
+                    .cast_to_module_dtype();
                 let legacy = ContextualTextEncoder::new(&legacy_cfg, &device)
                     .try_load_record(legacy_record)
                     .map_err(|_| GroundingError::Store(first_err.to_string()))?;
@@ -1221,6 +1224,7 @@ impl ContextualTextEncoder {
                     .weight
                     .val()
                     .into_data()
+                    .convert::<f32>()
                     .try_to_vec::<f32>()
                     .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
                 let legacy_seq = 33usize;

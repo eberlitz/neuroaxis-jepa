@@ -9,7 +9,6 @@ use burn::nn::{
 };
 use burn::optim::{AdamWConfig, GradientsParams};
 use burn::prelude::*;
-use burn::store::ModuleRecord;
 use burn::tensor::{Int, TensorData, activation};
 use noema_core::{
     ACTION_COND_DIM, DT_COND_DIM, MAX_CORE_V3_ENTITIES, MAX_SENSORY_ENTITIES, NUM_FUTURE_BRANCHES,
@@ -1103,23 +1102,14 @@ impl WorkspaceModel {
         self.progress_head.forward(normed)
     }
 
-    /// Saves workspace weights in Burn `.bpk` format via [`ModuleRecord`].
+    /// Saves workspace weights in canonical FP32 Burn `.bpk` format via `ModuleRecord`.
     pub fn save_checkpoint(&self, path: &Path) -> Result<(), WorkspaceError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| WorkspaceError::Store(format!("failed creating dir: {e}")))?;
-        }
-        self.clone()
-            .into_record()
-            .save(path)
-            .map_err(|e| WorkspaceError::Store(e.to_string()))
+        noema_grounding::save_module_checkpoint_fp32(self, path).map_err(WorkspaceError::Store)
     }
 
-    /// Loads workspace weights from a Burn `.bpk` checkpoint.
+    /// Loads workspace weights from a Burn `.bpk` checkpoint, casting to the active device dtype.
     pub fn load_checkpoint(self, path: &Path) -> Result<Self, WorkspaceError> {
-        let record = ModuleRecord::load(path).map_err(|e| WorkspaceError::Store(e.to_string()))?;
-        self.try_load_record(record)
-            .map_err(|e| WorkspaceError::Store(e.to_string()))
+        noema_grounding::load_module_checkpoint_cast(self, path).map_err(WorkspaceError::Store)
     }
 }
 

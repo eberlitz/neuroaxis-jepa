@@ -7,6 +7,8 @@ license.workspace = true
 [features]
 default = []
 mujoco = ["noema-mujoco/mujoco"]
+vulkan = ["burn/vulkan"]
+rocm = ["burn/rocm"]
 
 [dependencies]
 noema-core = { path = "../noema-core" }
