@@ -43,7 +43,7 @@
 6. **Non-Verbal Induction & Additive `512d` Compatibility:** Unfamiliar non-verbal stimuli mint nameless `ConceptId`s (merged only via sleep unification). Preserve `512d` `.bpk` checkpoints and backwards-compatible CBOR/WAL/JSON schemas rather than retraining from scratch.
 7. **Strict Eval Hygiene:** Never ingest held-out eval splits (`COCO` test split, `ESC-50` Fold 5, unseen `SugarCrepe`) into online curricula. Stateful benchmarks must snapshot and roll back engine state in memory so eval never contaminates subsequent suites or persisted sessions.
 8. **No Panics in Production:** Avoid `.unwrap()`, `.expect()`, and `panic!()` outside `#[cfg(test)]`; propagate structured errors via `thiserror`.
-9. **Paper-Backed Research & Living Docs:** Ground design choices in verified peer-reviewed papers (logging both supporting and counterpoint papers in `docs/JOURNAL.md`) and measure against explicit baselines. Update `docs/JOURNAL.md`, `docs/ARCHITECTURE.md`, and `ROADMAP.md` on completed milestones; do **not** churn `AGENTS.md` on routine milestones (editing it invalidates prompt prefix caching).
+9. **Paper-Backed Research & Living Docs:** Ground design choices in verified peer-reviewed papers (logging both supporting and counterpoint papers in `docs/JOURNAL.md`) and measure against explicit baselines. Always keep the latest evaluation results updated in `README.md` before committing, and update `docs/JOURNAL.md`, `docs/ARCHITECTURE.md`, and `ROADMAP.md` on completed milestones; do **not** churn `AGENTS.md` on routine milestones (editing it invalidates prompt prefix caching).
 
 ## Standard Verification Shortcuts
 
