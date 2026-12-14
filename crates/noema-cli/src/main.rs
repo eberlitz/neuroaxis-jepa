@@ -83,6 +83,7 @@ fn main() -> ExitCode {
         "train-encoders" => run_train_encoders(&args[2..]),
         "train-text-encoder" => run_train_text_encoder(&args[2..]),
         "train-robotics" => run_train_robotics(&args[2..]),
+        "train-plausibility" => run_train_plausibility(&args[2..]),
         "encoders-demo" => run_encoders_demo(&args[2..]),
         "router-demo" => run_router_demo(&args[2..]),
         "decoders-demo" => run_decoders_demo(&args[2..]),
@@ -159,6 +160,7 @@ fn print_usage() {
     println!("  noema train-encoders [--vision-epochs N] [--audio-epochs M] [--coalign-epochs K] [--max-coco C] Train {DEFAULT_CONCEPT_DIM}d neural Vision+Audio + co-align");
     println!("  noema train-text-encoder [--stage1-epochs N] [--stage2-epochs M] [--max-jepa K] [--max-flickr F] Train M41 {DEFAULT_CONCEPT_DIM}d Plane-1 ContextualTextEncoder");
     println!("  noema train-robotics [--epochs N] [--data-root DIR] M51 anchored robotics V-JEPA + tactile + WorkspaceModel co-training");
+    println!("  noema train-plausibility [--epochs N] [--data-root DIR] M53a additive leak-free ConceptNet/Wiki/TinyStories PlausibilityScorer training");
     println!("  noema refresh-prototypes [--session DIR] [--backup] Refresh live vision/audio prototypes with M50 encoders");
     println!("  noema encoders-demo                                Evaluate & probe {DEFAULT_CONCEPT_DIM}d neural Vision+Audio vs handcrafted baselines");
     println!("  noema router-demo [--concepts M]                   Run M22 sparse OutputRouter, DecoderRegistry, selective IPC & counterfactual swap demo");
@@ -15872,6 +15874,85 @@ fn run_train_robotics(args: &[String]) -> Result<(), String> {
         rep.saved_temporal_vision,
         rep.saved_tactile_adapter,
         rep.saved_workspace_jepa
+    );
+    Ok(())
+}
+
+fn run_train_plausibility(args: &[String]) -> Result<(), String> {
+    use noema_workspace::{PlausibilityTrainConfig, train_plausibility_scorer};
+
+    let mut cfg = PlausibilityTrainConfig::default();
+    let mut data_root = default_data_root();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--epochs" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --epochs".to_string())?;
+                cfg.epochs = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --epochs '{v}': {e}"))?;
+            }
+            "--data-root" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --data-root".to_string())?;
+                data_root = PathBuf::from(v);
+            }
+            other => return Err(format!("unknown option for train-plausibility: '{other}'")),
+        }
+        i += 1;
+    }
+
+    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+
+    let live_session_dir = data_root.join("sessions").join("live");
+    let ckpt_dir = data_root.join("checkpoints");
+    let datasets_root = data_root.join("cache").join("datasets");
+    let memory = if let Some((mem, _)) = load_live_session(&live_session_dir)
+        .map_err(|e| format!("failed loading live session '{}': {e}", live_session_dir.display()))?
+    {
+        println!(
+            "Loaded specialized live session memory ({} concepts) for M53a plausibility training.",
+            mem.concept_count()
+        );
+        mem
+    } else {
+        seed_english_lexicon(cfg.dim)
+    };
+
+    println!(
+        "=== Milestone 53a: Leak-Free PlausibilityScorer Training ({}d, epochs={}) ===",
+        cfg.dim, cfg.epochs
+    );
+    let rep = train_plausibility_scorer(&memory, &datasets_root, &ckpt_dir, &cfg, &device)
+        .map_err(|e| format!("train-plausibility failed: {e}"))?;
+    println!(
+        "\n=== Milestone 53a PlausibilityScorer Report ({:.1}s) ===",
+        rep.elapsed_secs
+    );
+    println!(
+        "  Triplets:   total={} (train={}, val={}) [cn={}, wiki={}, stories={}, wn={}] | unique_texts={}",
+        rep.total_triplets,
+        rep.train_triplets,
+        rep.val_triplets,
+        rep.conceptnet_triplets,
+        rep.wiki_triplets,
+        rep.stories_triplets,
+        rep.wordnet_triplets,
+        rep.unique_texts_encoded
+    );
+    println!(
+        "  Internal:   val_2way {:.1}% -> {:.1}% | val_4way {:.1}% -> {:.1}% | final_loss={:.4}",
+        rep.val_2way_acc_before * 100.0,
+        rep.val_2way_acc_after * 100.0,
+        rep.val_4way_acc_before * 100.0,
+        rep.val_4way_acc_after * 100.0,
+        rep.final_loss
     );
     Ok(())
 }

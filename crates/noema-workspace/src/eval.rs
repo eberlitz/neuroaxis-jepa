@@ -1639,10 +1639,36 @@ pub fn run_cognitive_eval(
 
     let frontier = if cfg.include_frontier {
         engine.restore_from_eval_snapshot(clean_snap.clone());
+        let plaus_path = ckpt_dir.join(format!("plausibility_{dim}d.bpk"));
+        let plausibility_model = if plaus_path.is_file() {
+            noema_grounding::PlausibilityScorer::new(
+                &noema_grounding::PlausibilityConfig::for_dim(dim),
+                &infer_device,
+            )
+            .load_checkpoint(&plaus_path)
+            .ok()
+        } else {
+            None
+        };
+        let datasets_dir = cfg.data_root.join("cache").join("datasets");
+        let cn_cache_tsv = ckpt_dir.join("conceptnet_commonsense_en.tsv");
+        let cn_gz = datasets_dir
+            .join("conceptnet")
+            .join("conceptnet-assertions-5.7.0.csv.gz");
+        let _ = crate::declarative_index::ensure_conceptnet_commonsense_cache(&cn_gz, &cn_cache_tsv);
+        let wiki_jsonl = datasets_dir.join("text").join("simplewiki_en.jsonl");
+        let declarative_idx = crate::declarative_index::DeclarativeMemoryIndex::load_from_paths(
+            cn_cache_tsv.is_file().then_some(cn_cache_tsv.as_path()),
+            wiki_jsonl.is_file().then_some(wiki_jsonl.as_path()),
+        )
+        .ok()
+        .filter(|d| !d.is_empty());
         run_frontier_benchmarks(
             engine.memory(),
             grounding_model.as_ref(),
             contextual_text.as_ref(),
+            plausibility_model.as_ref(),
+            declarative_idx.as_ref(),
             eval_word_lookup.as_ref(),
             &cfg.benchmarks_dir,
             &infer_device,

@@ -32,6 +32,9 @@ pub const CTX_PAD_ID: i32 = 0;
 pub const CTX_CLS_ID: i32 = 1;
 pub const CTX_MASK_ID: i32 = 2;
 
+/// Per-sentence contextualized token-embedding sequence `(token, dim-d unit vec)` (`M53a`).
+pub type TokenEmbeddingSeq = Vec<(String, Vec<f32>)>;
+
 /// Architecture configuration for [`ContextualTextEncoder`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextualTextConfig {
@@ -770,6 +773,266 @@ impl ContextualTextEncoder {
             .collect())
     }
 
+    /// Computes contrastive choice-span Text-JEPA cloze coherence (`M53a`): packs a
+    /// `<= CTX_MAX_SEQ_LEN` window guaranteed to keep `target_span_tokens` intact (surrounded by
+    /// the tail of `prefix_tokens` and head of `suffix_tokens`), masks up to `5` content tokens
+    /// strictly inside `target_span_tokens`, and returns mean `cos(tok_pred, lex_vec)` per item.
+    pub fn compute_span_cloze_coherence_batch<'a, F>(
+        &self,
+        items: &[(Vec<String>, Vec<String>, Vec<String>)],
+        lookup: F,
+        device: &Device,
+    ) -> Result<Vec<f32>, GroundingError>
+    where
+        F: Fn(&str) -> Option<&'a [f32]>,
+    {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut pairs: Vec<(Vec<String>, usize)> = Vec::new();
+        let mut meta: Vec<(usize, Vec<f32>)> = Vec::new();
+
+        for (item_idx, (prefix, target, suffix)) in items.iter().enumerate() {
+            let tgt_len = target.len().min(10);
+            if tgt_len == 0 {
+                continue;
+            }
+            let rem = CTX_MAX_SEQ_LEN.saturating_sub(tgt_len);
+            let suf_take = suffix.len().min(rem / 2);
+            let pre_take = prefix.len().min(rem.saturating_sub(suf_take));
+            let pre_slice = &prefix[prefix.len().saturating_sub(pre_take)..];
+            let tgt_slice = &target[..tgt_len];
+            let suf_slice = &suffix[..suf_take];
+
+            let mut win = Vec::with_capacity(pre_slice.len() + tgt_slice.len() + suf_slice.len());
+            win.extend(pre_slice.iter().cloned());
+            let tgt_start = win.len();
+            win.extend(tgt_slice.iter().cloned());
+            let tgt_end = win.len();
+            win.extend(suf_slice.iter().cloned());
+
+            let mut added = 0usize;
+            for pos in tgt_start..tgt_end {
+                if added >= 5 {
+                    break;
+                }
+                let tok = &win[pos];
+                if tok.len() < 3
+                    || matches!(
+                        tok.as_str(),
+                        "the" | "and" | "for" | "with" | "that" | "this" | "from" | "are" | "was"
+                            | "were" | "have" | "has" | "had" | "not" | "but" | "his" | "her"
+                            | "their" | "they" | "she" | "him" | "you" | "your" | "our" | "its"
+                    )
+                {
+                    continue;
+                }
+                if let Some(v) = lookup_with_morph(tok, &lookup) {
+                    if v.len() == self.dim {
+                        pairs.push((win.clone(), pos));
+                        meta.push((item_idx, v.to_vec()));
+                        added += 1;
+                    }
+                }
+            }
+        }
+
+        let mut sums = vec![0.0f32; items.len()];
+        let mut cnts = vec![0usize; items.len()];
+        if !pairs.is_empty() {
+            let preds = self.encode_target_positions_with_lookup(&pairs, true, &lookup, device)?;
+            for (pred, (item_idx, tgt)) in preds.iter().zip(meta.iter()) {
+                sums[*item_idx] += noema_core::cosine_similarity(pred, tgt);
+                cnts[*item_idx] += 1;
+            }
+        }
+        Ok(sums
+            .into_iter()
+            .zip(cnts)
+            .map(|(s, c)| if c > 0 { s / (c as f32) } else { 0.0 })
+            .collect())
+    }
+
+    /// Fill-in-the-blank contextual coreference + lexical cloze + post-blank predicate cloze
+    /// (`M53a`, e.g. WinoGrande). Operates strictly via `ContextualTextEncoder` self-attention
+    /// without any proper-name dictionary.
+    pub fn compute_fill_in_blank_coref_batch<'a, F>(
+        &self,
+        items: &[(Vec<String>, Vec<String>, Vec<String>)],
+        lookup: F,
+        device: &Device,
+    ) -> Result<Vec<f32>, GroundingError>
+    where
+        F: Fn(&str) -> Option<&'a [f32]>,
+    {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let infer_dev = device.clone().without_autodiff();
+        let mut ant_scores: Vec<Option<f32>> = vec![None; items.len()];
+        let mut lex_scores: Vec<Option<f32>> = vec![None; items.len()];
+        let mut post_items: Vec<(Vec<String>, Vec<String>, Vec<String>)> =
+            Vec::with_capacity(items.len());
+
+        // Prepare centered [MASK]-at-blank windows and post-blank predicate cloze items.
+        let mut masked_windows: Vec<(Vec<String>, Option<usize>, usize)> =
+            Vec::with_capacity(items.len());
+        let mut pre_slices: Vec<Vec<String>> = Vec::with_capacity(items.len());
+        let rem = CTX_MAX_SEQ_LEN.saturating_sub(1);
+        for (prefix, choice, suffix) in items {
+            let suf_take = suffix.len().min(rem / 2);
+            let pre_take = prefix.len().min(rem.saturating_sub(suf_take));
+            let pre_slice = prefix[prefix.len().saturating_sub(pre_take)..].to_vec();
+            let suf_slice = &suffix[..suf_take];
+            let blank_pos = pre_slice.len();
+            let mut win = Vec::with_capacity(pre_slice.len() + 1 + suf_slice.len());
+            win.extend(pre_slice.iter().cloned());
+            win.push("_".to_string());
+            win.extend(suf_slice.iter().cloned());
+            masked_windows.push((win, Some(blank_pos), blank_pos));
+
+            let mut sub_pre = pre_slice.clone();
+            sub_pre.extend(choice.iter().take(4).cloned());
+            let suf_target: Vec<String> = suf_slice.iter().take(6).cloned().collect();
+            post_items.push((sub_pre, suf_target, Vec::new()));
+            pre_slices.push(pre_slice);
+        }
+
+        let stride = CTX_SEQ_WITH_CLS * self.dim;
+        for (chunk_idx, chunk) in masked_windows.chunks(128).enumerate() {
+            let base = chunk_idx * 128;
+            let batch_items: Vec<(Vec<String>, Option<usize>)> =
+                chunk.iter().map(|(w, m, _)| (w.clone(), *m)).collect();
+            let batch =
+                build_contextual_text_batch_with_lex(&batch_items, self.dim, &lookup, &infer_dev);
+            let (_, _, tok_unit, _) = self.forward_full(&batch);
+            let flat = tok_unit
+                .try_into_data()
+                .map_err(|e| GroundingError::TensorRead(e.to_string()))?
+                .try_to_vec::<f32>()
+                .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
+
+            for (row_i, (_, _, blank_pos)) in chunk.iter().enumerate() {
+                let global_i = base + row_i;
+                let choice = &items[global_i].1;
+                let pre = &pre_slices[global_i];
+                let b_off = row_i * stride + (*blank_pos + 1) * self.dim;
+                let h_blank = &flat[b_off..b_off + self.dim];
+
+                // 1. Antecedent-to-blank contextual self-attention cosine
+                let mut best_ant: Option<f32> = None;
+                for (p_idx, p_tok) in pre.iter().enumerate() {
+                    if choice.iter().any(|ct| ct.eq_ignore_ascii_case(p_tok)) {
+                        let a_off = row_i * stride + (p_idx + 1) * self.dim;
+                        let cos =
+                            noema_core::cosine_similarity(h_blank, &flat[a_off..a_off + self.dim]);
+                        if best_ant.is_none_or(|b| cos > b) {
+                            best_ant = Some(cos);
+                        }
+                    }
+                }
+                ant_scores[global_i] = best_ant;
+
+                // 2. Blank lexical cloze cosine (for common nouns grounded in ConceptNet)
+                let mut l_sum = 0.0_f32;
+                let mut l_cnt = 0usize;
+                for c_tok in choice {
+                    if c_tok.len() < 3 {
+                        continue;
+                    }
+                    if let Some(v) = lookup_with_morph(c_tok, &lookup) {
+                        if v.len() == self.dim {
+                            l_sum += noema_core::cosine_similarity(h_blank, v);
+                            l_cnt += 1;
+                        }
+                    }
+                }
+                if l_cnt > 0 {
+                    lex_scores[global_i] = Some(l_sum / (l_cnt as f32));
+                }
+            }
+        }
+
+        // 3. Post-blank predicate predictability when substituting choice into blank
+        let post_scores = self.compute_span_cloze_coherence_batch(&post_items, &lookup, device)?;
+
+        let mut out = Vec::with_capacity(items.len());
+        for i in 0..items.len() {
+            let mut w_sum = 0.0_f32;
+            let mut acc = 0.0_f32;
+            if let Some(a) = ant_scores[i] {
+                acc += 0.45 * a;
+                w_sum += 0.45;
+            }
+            if let Some(l) = lex_scores[i] {
+                acc += 0.30 * l;
+                w_sum += 0.30;
+            }
+            if post_scores[i].abs() > 1e-6 {
+                acc += 0.25 * post_scores[i];
+                w_sum += 0.25;
+            }
+            out.push(if w_sum > 0.0 { acc / w_sum } else { 0.0 });
+        }
+        Ok(out)
+    }
+
+    /// Encodes contextualized per-token `tok_unit` (`dim`-d) vectors for each sentence (`M53a`),
+    /// optionally keeping the tail `CTX_MAX_SEQ_LEN` tokens (`keep_tail = true`) so long question
+    /// tails are preserved for late-interaction MaxSim alignment.
+    pub fn encode_token_embeddings_with_lookup<'a, F>(
+        &self,
+        texts: &[String],
+        keep_tail: bool,
+        lookup: F,
+        device: &Device,
+    ) -> Result<Vec<TokenEmbeddingSeq>, GroundingError>
+    where
+        F: Fn(&str) -> Option<&'a [f32]>,
+    {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let infer_dev = device.clone().without_autodiff();
+        let mut out = Vec::with_capacity(texts.len());
+        let stride = CTX_SEQ_WITH_CLS * self.dim;
+
+        for chunk in texts.chunks(128) {
+            let items: Vec<(Vec<String>, Option<usize>)> = chunk
+                .iter()
+                .map(|s| {
+                    let mut toks = tokenize_ordered_words(s);
+                    if toks.len() > CTX_MAX_SEQ_LEN {
+                        if keep_tail {
+                            let drop = toks.len() - CTX_MAX_SEQ_LEN;
+                            toks.drain(0..drop);
+                        } else {
+                            toks.truncate(CTX_MAX_SEQ_LEN);
+                        }
+                    }
+                    (toks, None)
+                })
+                .collect();
+            let batch = build_contextual_text_batch_with_lex(&items, self.dim, &lookup, &infer_dev);
+            let (_, _, tok_unit, _) = self.forward_full(&batch);
+            let flat = tok_unit
+                .try_into_data()
+                .map_err(|e| GroundingError::TensorRead(e.to_string()))?
+                .try_to_vec::<f32>()
+                .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
+
+            for (row_idx, (toks, _)) in items.iter().enumerate() {
+                let mut seq_out = Vec::with_capacity(toks.len());
+                for (pos, tok) in toks.iter().enumerate() {
+                    let off = row_idx * stride + (pos + 1) * self.dim;
+                    seq_out.push((tok.clone(), flat[off..off + self.dim].to_vec()));
+                }
+                out.push(seq_out);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn save_checkpoint(&self, path: &Path) -> Result<(), GroundingError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
@@ -892,5 +1155,75 @@ mod tests {
         }
         let _ = fs::remove_file(&ckpt);
         let _ = fs::remove_file(&meta_p);
+    }
+
+    #[test]
+    fn span_cloze_fill_in_blank_and_token_embeddings_preserve_long_prompt_tails() {
+        use std::collections::HashMap;
+        use noema_core::deterministic_unit_vec;
+
+        let device = Device::flex();
+        device.seed(53);
+        let cfg = ContextualTextConfig::for_dim(64);
+        let enc = ContextualTextEncoder::new(&cfg, &device);
+
+        let mut lut: HashMap<String, Vec<f32>> = HashMap::new();
+        for (i, w) in ["paper", "strips", "jeans", "material", "easier", "cases", "bedding"]
+            .iter()
+            .enumerate()
+        {
+            lut.insert((*w).to_string(), deterministic_unit_vec(700 + i as u64, 64));
+        }
+        let lookup = |w: &str| lut.get(w).map(Vec::as_slice);
+
+        // Prefix > 32 tokens: target span must NOT be truncated
+        let long_prefix: Vec<String> = (0..40).map(|i| format!("word{i}")).collect();
+        let items = vec![
+            (
+                long_prefix.clone(),
+                vec!["paper".to_string(), "strips".to_string()],
+                vec!["bedding".to_string()],
+            ),
+            (
+                long_prefix,
+                vec!["jeans".to_string(), "material".to_string()],
+                vec!["bedding".to_string()],
+            ),
+        ];
+        let cloze = enc
+            .compute_span_cloze_coherence_batch(&items, lookup, &device)
+            .expect("span cloze");
+        assert_eq!(cloze.len(), 2);
+        assert!(cloze.iter().all(|v| v.is_finite()));
+        assert!((cloze[0] - cloze[1]).abs() > 1e-6);
+
+        let fib_items = vec![
+            (
+                tokenize_ordered_words("sarah was a much better surgeon than maria so"),
+                vec!["sarah".to_string()],
+                tokenize_ordered_words("always got the easier cases"),
+            ),
+            (
+                tokenize_ordered_words("sarah was a much better surgeon than maria so"),
+                vec!["maria".to_string()],
+                tokenize_ordered_words("always got the easier cases"),
+            ),
+        ];
+        let fib = enc
+            .compute_fill_in_blank_coref_batch(&fib_items, lookup, &device)
+            .expect("fill in blank coref");
+        assert_eq!(fib.len(), 2);
+        assert!(fib.iter().all(|v| v.is_finite()));
+
+        let tok_embs = enc
+            .encode_token_embeddings_with_lookup(
+                &["a very long prompt ending with paper strips".to_string()],
+                true,
+                lookup,
+                &device,
+            )
+            .expect("tok embs");
+        assert_eq!(tok_embs.len(), 1);
+        assert_eq!(tok_embs[0].last().map(|(t, _)| t.as_str()), Some("strips"));
     }
 }

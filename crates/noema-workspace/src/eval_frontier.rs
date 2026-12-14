@@ -18,10 +18,13 @@ use noema_core::{
     singularize_en_lemma,
 };
 use noema_grounding::{
-    ConceptualGroundingModel, ContextualTextEncoder, ContextualTextMeta, encode_raw_glosses_matrix,
+    ConceptualGroundingModel, ContextualTextEncoder, ContextualTextMeta, PlausibilityScorer,
+    encode_raw_glosses_matrix, features::tokenize_ordered_words,
 };
 use noema_memory::{AssociativeMemory, is_non_inducible_function_word};
 use serde::{Deserialize, Serialize};
+
+use crate::declarative_index::DeclarativeMemoryIndex;
 
 /// Per-benchmark multiple-choice accuracy stats (`PIQA`, `CommonsenseQA`, `WinoGrande`, `ARC`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +36,8 @@ pub struct McqBenchStats {
     pub chance_baseline: f32,
     pub used_contextual_text: bool,
     pub used_grounding_projector: bool,
+    #[serde(default)]
+    pub used_plausibility_head: bool,
 }
 
 /// Per-track breakdown for `LongMemEval` (`single-session-user`, `knowledge-update`, etc.).
@@ -88,6 +93,8 @@ pub fn run_frontier_benchmarks(
     memory: &AssociativeMemory,
     grounding: Option<&ConceptualGroundingModel>,
     contextual_text: Option<&(ContextualTextEncoder, ContextualTextMeta)>,
+    plausibility: Option<&PlausibilityScorer>,
+    declarative_index: Option<&DeclarativeMemoryIndex>,
     word_lookup: Option<&HashMap<String, Vec<f32>>>,
     bench_dir: &Path,
     device: &Device,
@@ -96,50 +103,63 @@ pub fn run_frontier_benchmarks(
     max_longmemeval_items: usize,
 ) -> Option<FrontierBenchmarksStats> {
     let t0 = Instant::now();
+    let graph_idx = MemoryGraphIndex::build(memory);
 
     let piqa = load_piqa(bench_dir, max_mcq_per_bench).map(|items| {
-        evaluate_mcq_items(
+        evaluate_mcq_items_with_graph(
             "PIQA",
             &items,
             memory,
+            &graph_idx,
             grounding,
             contextual_text,
+            plausibility,
+            declarative_index,
             word_lookup,
             device,
             dim,
         )
     });
     let csqa = load_csqa(bench_dir, max_mcq_per_bench).map(|items| {
-        evaluate_mcq_items(
+        evaluate_mcq_items_with_graph(
             "CommonsenseQA",
             &items,
             memory,
+            &graph_idx,
             grounding,
             contextual_text,
+            plausibility,
+            declarative_index,
             word_lookup,
             device,
             dim,
         )
     });
     let winogrande = load_winogrande(bench_dir, max_mcq_per_bench).map(|items| {
-        evaluate_mcq_items(
+        evaluate_mcq_items_with_graph(
             "WinoGrande",
             &items,
             memory,
+            &graph_idx,
             grounding,
             contextual_text,
+            plausibility,
+            declarative_index,
             word_lookup,
             device,
             dim,
         )
     });
     let arc_easy = load_arc(bench_dir, "arc_easy_test.jsonl", max_mcq_per_bench).map(|items| {
-        evaluate_mcq_items(
+        evaluate_mcq_items_with_graph(
             "ARC-Easy",
             &items,
             memory,
+            &graph_idx,
             grounding,
             contextual_text,
+            plausibility,
+            declarative_index,
             word_lookup,
             device,
             dim,
@@ -147,12 +167,15 @@ pub fn run_frontier_benchmarks(
     });
     let arc_challenge =
         load_arc(bench_dir, "arc_challenge_test.jsonl", max_mcq_per_bench).map(|items| {
-            evaluate_mcq_items(
+            evaluate_mcq_items_with_graph(
                 "ARC-Challenge",
                 &items,
                 memory,
+                &graph_idx,
                 grounding,
                 contextual_text,
+                plausibility,
+                declarative_index,
                 word_lookup,
                 device,
                 dim,
@@ -466,65 +489,225 @@ fn winogrande_predicate_context(sentence: &str, choices: &[String]) -> String {
     }
 }
 
-/// Resolves content tokens to up to `max_per_word` canonical `ConceptId`s in `AssociativeMemory`.
-fn resolve_concepts(memory: &AssociativeMemory, text: &str, max_per_word: usize) -> Vec<ConceptId> {
-    let en = LanguageTag::en();
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for tok in extract_content_tokens(text) {
-        let mut found = false;
-        if let Some(entries) = memory.lookup_lexeme(&en, &tok) {
-            for &(cid, _) in entries.iter().take(max_per_word) {
-                if seen.insert(cid) {
-                    out.push(cid);
+/// Precomputed read-only reverse adjacency & IDF weights over `AssociativeMemory` (`M53a`).
+struct MemoryGraphIndex {
+    incoming_rels: HashMap<ConceptId, Vec<(SemanticRelationKind, ConceptId, f32)>>,
+    concept_idf: HashMap<ConceptId, f32>,
+    gloss_tok_idf: HashMap<String, f32>,
+}
+
+impl MemoryGraphIndex {
+    fn build(memory: &AssociativeMemory) -> Self {
+        let mut incoming_rels: HashMap<ConceptId, Vec<(SemanticRelationKind, ConceptId, f32)>> =
+            HashMap::new();
+        let mut deg: HashMap<ConceptId, usize> = HashMap::new();
+        let mut gloss_df: HashMap<String, usize> = HashMap::new();
+        let mut n_gloss_docs = 0usize;
+
+        for &raw_cid in memory.concept_order() {
+            let cid = memory.canonical_id(raw_cid);
+            if memory.is_quarantined(cid) {
+                continue;
+            }
+            let rels = memory.relations_for(cid);
+            if !rels.is_empty() {
+                *deg.entry(cid).or_insert(0) += rels.len();
+                for (kind, target, weight) in rels {
+                    *deg.entry(target).or_insert(0) += 1;
+                    incoming_rels
+                        .entry(target)
+                        .or_default()
+                        .push((kind, cid, weight));
                 }
             }
-            found = !entries.is_empty();
-        }
-        if !found {
-            let sing = singularize_en_lemma(&tok);
-            if sing != tok {
-                if let Some(entries) = memory.lookup_lexeme(&en, &sing) {
-                    for &(cid, _) in entries.iter().take(max_per_word) {
-                        if seen.insert(cid) {
-                            out.push(cid);
-                        }
+            if let Some(def) = memory.concept(cid).and_then(|n| n.definition.as_deref()) {
+                let clean = def.split(';').next().unwrap_or(def);
+                let mut seen = HashSet::new();
+                for t in extract_content_tokens(clean).into_iter().take(12) {
+                    let s = singularize_en_lemma(&t);
+                    if seen.insert(s.clone()) {
+                        *gloss_df.entry(s).or_insert(0) += 1;
                     }
+                }
+                n_gloss_docs += 1;
+            }
+        }
+
+        let n_concepts = (memory.concept_count().max(1)) as f32;
+        let mut concept_idf = HashMap::with_capacity(deg.len());
+        for (cid, d) in deg {
+            concept_idf.insert(cid, (1.0 + n_concepts / (1.0 + d as f32)).ln());
+        }
+
+        let n_g = (n_gloss_docs.max(1)) as f32;
+        let mut gloss_tok_idf = HashMap::with_capacity(gloss_df.len());
+        for (tok, df) in gloss_df {
+            gloss_tok_idf.insert(tok, (1.0 + n_g / (1.0 + df as f32)).ln());
+        }
+
+        Self {
+            incoming_rels,
+            concept_idf,
+            gloss_tok_idf,
+        }
+    }
+
+    fn cid_idf(&self, cid: ConceptId) -> f32 {
+        self.concept_idf.get(&cid).copied().unwrap_or(2.5)
+    }
+
+    fn gloss_idf(&self, tok: &str) -> f32 {
+        self.gloss_tok_idf.get(tok).copied().unwrap_or(1.5)
+    }
+}
+
+/// Resolves content tokens (matching trigrams and bigrams before unigrams) to up to
+/// `max_per_word` canonical `ConceptId`s with rank-decay weights (`1.0 / (1.0 + 0.35 * rank)`).
+fn resolve_concepts_weighted(
+    memory: &AssociativeMemory,
+    text: &str,
+    max_per_word: usize,
+) -> Vec<(ConceptId, f32)> {
+    let en = LanguageTag::en();
+    let mut best_w: HashMap<ConceptId, f32> = HashMap::new();
+    let mut order: Vec<ConceptId> = Vec::new();
+    let mut push_key = |key: &str, boost: f32| -> bool {
+        if let Some(entries) = memory.lookup_lexeme(&en, key) {
+            for (rank, &(cid, _)) in entries.iter().take(max_per_word).enumerate() {
+                let w = boost / (1.0 + 0.35 * (rank as f32));
+                if let Some(prev) = best_w.get_mut(&cid) {
+                    if w > *prev {
+                        *prev = w;
+                    }
+                } else {
+                    best_w.insert(cid, w);
+                    order.push(cid);
+                }
+            }
+            return !entries.is_empty();
+        }
+        false
+    };
+
+    // First scan raw ordered words for multi-word WordNet/ConceptNet compounds (trigrams & bigrams)
+    let raw_words: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .map(|w| w.trim_matches('\'').to_ascii_lowercase())
+        .filter(|w| w.len() >= 2)
+        .collect();
+    for win in [3usize, 2] {
+        if raw_words.len() >= win {
+            for w in raw_words.windows(win) {
+                let spaced = w.join(" ");
+                if !push_key(&spaced, 1.25) {
+                    let underscored = w.join("_");
+                    let _ = push_key(&underscored, 1.25);
                 }
             }
         }
     }
-    out
+
+    for tok in extract_content_tokens(text) {
+        if !push_key(&tok, 1.0) {
+            let sing = singularize_en_lemma(&tok);
+            if sing != tok {
+                let _ = push_key(&sing, 0.95);
+            }
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|cid| best_w.get(&cid).map(|&w| (cid, w)))
+        .collect()
 }
 
-/// Computes read-only ConceptNet 5 + WordNet semantic graph & concept-embedding support
-/// between prompt concepts `q_ids` and choice concepts `c_ids`.
+fn resolve_concepts(memory: &AssociativeMemory, text: &str, max_per_word: usize) -> Vec<ConceptId> {
+    resolve_concepts_weighted(memory, text, max_per_word)
+        .into_iter()
+        .map(|(cid, _)| cid)
+        .collect()
+}
+
+/// General linguistic wh-word -> semantic relation affinity multiplier (zero dataset hardcoding).
+fn question_relation_affinity(prompt_lower: &str, kind: SemanticRelationKind) -> f32 {
+    let padded = format!(" {prompt_lower} ");
+    let is_where = padded.contains(" where ") || padded.contains(" location ") || padded.contains(" place ");
+    let is_why = padded.contains(" why ") || padded.contains(" cause") || padded.contains(" result") || padded.contains(" explain");
+    let is_used = padded.contains(" used ") || padded.contains(" tool ") || padded.contains(" equipment ") || padded.contains(" for ");
+    let is_kind = padded.contains(" kind ") || padded.contains(" type ") || padded.contains(" example ");
+    let is_part = padded.contains(" made ") || padded.contains(" part ") || padded.contains(" consist");
+
+    match kind {
+        SemanticRelationKind::LocatedIn if is_where => 1.6,
+        SemanticRelationKind::PartOf | SemanticRelationKind::Meronym if is_where || is_part => 1.5,
+        SemanticRelationKind::Causes | SemanticRelationKind::DependsOn if is_why => 1.6,
+        SemanticRelationKind::UsedFor if is_used => 1.6,
+        SemanticRelationKind::Hypernym | SemanticRelationKind::Hyponym if is_kind => 1.5,
+        SemanticRelationKind::HasProperty if is_part => 1.4,
+        _ => 1.0,
+    }
+}
+
+fn collect_concept_gloss_tokens(
+    memory: &AssociativeMemory,
+    ids: &[(ConceptId, f32)],
+    max_per_concept: usize,
+) -> HashSet<String> {
+    let en = LanguageTag::en();
+    let mut toks = HashSet::new();
+    for &(cid, _) in ids {
+        let lbl = memory.label_for(cid, &en);
+        for t in extract_content_tokens(&lbl.replace('_', " ")) {
+            toks.insert(singularize_en_lemma(&t));
+        }
+        if let Some(def) = memory.concept(cid).and_then(|n| n.definition.as_deref()) {
+            let clean = def.split(';').next().unwrap_or(def);
+            for t in extract_content_tokens(clean).into_iter().take(max_per_concept) {
+                toks.insert(singularize_en_lemma(&t));
+            }
+        }
+    }
+    toks
+}
+
+/// Computes read-only bidirectional ConceptNet 5 + WordNet semantic graph, IDF-weighted WordNet
+/// definition-gloss overlap, and IDF-weighted concept-embedding support between `q_ids` and `c_ids`.
 fn compute_graph_and_concept_support(
     memory: &AssociativeMemory,
-    q_ids: &[ConceptId],
-    c_ids: &[ConceptId],
+    graph_idx: &MemoryGraphIndex,
+    prompt_lower: &str,
+    q_ids: &[(ConceptId, f32)],
+    c_ids: &[(ConceptId, f32)],
 ) -> f32 {
     if q_ids.is_empty() || c_ids.is_empty() {
         return 0.0;
     }
 
-    let c_set: HashSet<ConceptId> = c_ids.iter().copied().collect();
+    let c_map: HashMap<ConceptId, f32> = c_ids.iter().copied().collect();
+    let q_map: HashMap<ConceptId, f32> = q_ids.iter().copied().collect();
     let mut q_neighbors: HashMap<ConceptId, f32> = HashMap::new();
     let mut direct_rel_score = 0.0_f32;
     let mut direct_syn_score = 0.0_f32;
 
-    for &q in q_ids {
-        let rels = memory.relations_for(q);
-        let deg_damp = 1.0 / (2.0 + rels.len() as f32).ln();
-        for (kind, target, weight) in rels {
+    for &(q, qw_rank) in q_ids {
+        let q_idf = graph_idx.cid_idf(q) * qw_rank;
+        let out_rels = memory.relations_for(q);
+        let in_rels = graph_idx
+            .incoming_rels
+            .get(&q)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let deg_damp = 1.0 / (2.0 + (out_rels.len() + in_rels.len()) as f32).ln();
+        for &(kind, target, weight) in out_rels.iter().chain(in_rels.iter()) {
             let polarity = if kind == SemanticRelationKind::Antonym {
                 -0.85
             } else {
                 1.0
             };
-            let w = weight.clamp(0.05, 2.0) * polarity * deg_damp;
-            if c_set.contains(&target) {
-                direct_rel_score += w * 1.4;
+            let aff = question_relation_affinity(prompt_lower, kind);
+            let w = weight.clamp(0.05, 2.0) * polarity * deg_damp * aff * q_idf * 0.25;
+            if let Some(&cw_rank) = c_map.get(&target) {
+                direct_rel_score += w * cw_rank * 1.4;
             }
             if polarity > 0.0 {
                 let entry = q_neighbors.entry(target).or_insert(0.0);
@@ -533,67 +716,178 @@ fn compute_graph_and_concept_support(
                 }
             }
         }
-        for &c in c_ids {
+        for &(c, cw_rank) in c_ids {
             let syn = memory.synapse_weight(q, c);
             if syn > 0.01 {
-                direct_syn_score += syn.min(1.5) * 0.45;
+                direct_syn_score += syn.min(1.5) * 0.45 * qw_rank * cw_rank;
             }
         }
     }
 
-    // Check reverse 1-hop (c -> q) and 2-hop shared bridge (q -> m <- c)
-    let q_set: HashSet<ConceptId> = q_ids.iter().copied().collect();
+    // Check reverse 1-hop and bidirectional 2-hop shared bridges (q <-> m <-> c)
     let mut bridge_score = 0.0_f32;
-    for &c in c_ids {
-        let rels = memory.relations_for(c);
-        let deg_damp = 1.0 / (2.0 + rels.len() as f32).ln();
-        for (kind, target, weight) in rels {
+    for &(c, cw_rank) in c_ids {
+        let c_idf = graph_idx.cid_idf(c) * cw_rank;
+        let out_rels = memory.relations_for(c);
+        let in_rels = graph_idx
+            .incoming_rels
+            .get(&c)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let deg_damp = 1.0 / (2.0 + (out_rels.len() + in_rels.len()) as f32).ln();
+        for &(kind, target, weight) in out_rels.iter().chain(in_rels.iter()) {
             let polarity = if kind == SemanticRelationKind::Antonym {
                 -0.85
             } else {
                 1.0
             };
-            let w = weight.clamp(0.05, 2.0) * polarity * deg_damp;
-            if q_set.contains(&target) {
-                direct_rel_score += w * 1.4;
+            let aff = question_relation_affinity(prompt_lower, kind);
+            let w = weight.clamp(0.05, 2.0) * polarity * deg_damp * aff * c_idf * 0.25;
+            if let Some(&qw_rank) = q_map.get(&target) {
+                direct_rel_score += w * qw_rank * 1.4;
             } else if polarity > 0.0 {
                 if let Some(&qw) = q_neighbors.get(&target) {
-                    bridge_score += (qw * w).sqrt() * 0.55;
+                    let mid_idf = graph_idx.cid_idf(target) * 0.22;
+                    bridge_score += (qw * w).sqrt() * mid_idf * 0.65;
                 }
             }
         }
     }
 
-    // Concept-embedding pairwise max-alignment (C -> Q)
-    let q_embs: Vec<Vec<f32>> = q_ids
+    // IDF-weighted WordNet definition-gloss conceptual overlap
+    let q_gloss = collect_concept_gloss_tokens(memory, q_ids, 12);
+    let c_gloss = collect_concept_gloss_tokens(memory, c_ids, 12);
+    let gloss_overlap = if !q_gloss.is_empty() && !c_gloss.is_empty() {
+        let shared_idf: f32 = c_gloss
+            .iter()
+            .filter(|t| q_gloss.contains(*t))
+            .map(|t| graph_idx.gloss_idf(t))
+            .sum();
+        let c_idf_norm: f32 = c_gloss
+            .iter()
+            .map(|t| graph_idx.gloss_idf(t))
+            .sum::<f32>()
+            .sqrt()
+            .max(1.0);
+        (shared_idf / c_idf_norm).min(2.0) * 0.30
+    } else {
+        0.0
+    };
+
+    // IDF-weighted concept-embedding pairwise max-alignment (C -> Q)
+    let q_embs: Vec<(Vec<f32>, f32)> = q_ids
         .iter()
-        .filter_map(|&id| memory.concept_embedding_vec(id))
+        .filter_map(|&(id, rw)| {
+            memory
+                .concept_embedding_vec(id)
+                .map(|e| (e, graph_idx.cid_idf(id) * rw))
+        })
         .collect();
-    let c_embs: Vec<Vec<f32>> = c_ids
+    let c_embs: Vec<(Vec<f32>, f32)> = c_ids
         .iter()
-        .filter_map(|&id| memory.concept_embedding_vec(id))
+        .filter_map(|&(id, rw)| {
+            memory
+                .concept_embedding_vec(id)
+                .map(|e| (e, graph_idx.cid_idf(id) * rw))
+        })
         .collect();
 
     let emb_align = if !q_embs.is_empty() && !c_embs.is_empty() {
-        let mut sum = 0.0_f32;
-        for ce in &c_embs {
+        let mut w_sum = 0.0_f32;
+        let mut acc = 0.0_f32;
+        for (ce, cw) in &c_embs {
             let mut best = -1.0_f32;
-            for qe in &q_embs {
-                let cos = cosine_similarity(ce, qe);
+            for (qe, qw) in &q_embs {
+                let cos = cosine_similarity(ce, qe) * (0.7 + 0.06 * qw.min(5.0));
                 if cos > best {
                     best = cos;
                 }
             }
-            sum += best;
+            acc += best * *cw;
+            w_sum += *cw;
         }
-        sum / (c_embs.len() as f32)
+        if w_sum > 0.0 { acc / w_sum } else { 0.0 }
     } else {
         0.0
     };
 
     let norm_denom = (c_ids.len() as f32).sqrt().max(1.0);
     let graph_part = (direct_rel_score + direct_syn_score + bridge_score) / norm_denom;
-    (graph_part.tanh() * 0.65) + (emb_align * 0.55)
+    (graph_part.tanh() * 0.60) + (emb_align * 0.45) + gloss_overlap
+}
+
+/// Confidence-preserving damped z-score across `k` candidate choices (`M53a`).
+/// Divides by `(std + scale_floor)` so tiny noise gaps (especially on binary `k = 2` tasks)
+/// shrink toward `0.0` while genuine high-confidence margins carry full weight.
+fn damped_zscore(vals: &[f32], scale_floor: f32) -> Vec<f32> {
+    let k = vals.len();
+    if k < 2 {
+        return vec![0.0; k];
+    }
+    let mean = vals.iter().sum::<f32>() / (k as f32);
+    let var = vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / (k as f32);
+    let std = var.sqrt();
+    if !std.is_finite() || std < 1e-6 {
+        return vec![0.0; k];
+    }
+    let denom = std + scale_floor.max(0.0);
+    vals.iter()
+        .map(|v| ((v - mean) / denom).clamp(-3.0, 3.0))
+        .collect()
+}
+
+/// Builds a `<= 30`-word windowed completion string keeping the tail of `prompt` + `choice`
+/// so `ContextualTextEncoder` (`CTX_MAX_SEQ_LEN = 32`) never truncates the contrastive choice.
+fn build_windowed_completion(prompt: &str, choice: &str) -> String {
+    let p_toks = tokenize_ordered_words(prompt);
+    let c_toks = tokenize_ordered_words(choice);
+    let c_take = c_toks.len().min(12);
+    let p_take = p_toks.len().min(30usize.saturating_sub(c_take));
+    let mut out = Vec::with_capacity(p_take + c_take);
+    out.extend_from_slice(&p_toks[p_toks.len().saturating_sub(p_take)..]);
+    out.extend_from_slice(&c_toks[..c_take]);
+    out.join(" ")
+}
+
+/// IDF-weighted late-interaction (`ColBERT`-style) MaxSim between contextual token matrices.
+fn late_interaction_maxsim(
+    p_toks: &[(String, Vec<f32>)],
+    c_toks: &[(String, Vec<f32>)],
+    graph_idx: &MemoryGraphIndex,
+) -> f32 {
+    let p_filt: Vec<(&str, &[f32], f32)> = p_toks
+        .iter()
+        .filter(|(t, _)| t.len() >= 2 && !is_non_inducible_function_word(t))
+        .map(|(t, v)| {
+            let s = singularize_en_lemma(t);
+            (t.as_str(), v.as_slice(), graph_idx.gloss_idf(&s))
+        })
+        .collect();
+    let c_filt: Vec<(&str, &[f32], f32)> = c_toks
+        .iter()
+        .filter(|(t, _)| t.len() >= 2 && !is_non_inducible_function_word(t))
+        .map(|(t, v)| {
+            let s = singularize_en_lemma(t);
+            (t.as_str(), v.as_slice(), graph_idx.gloss_idf(&s))
+        })
+        .collect();
+    if p_filt.is_empty() || c_filt.is_empty() {
+        return 0.0;
+    }
+    let mut w_sum = 0.0_f32;
+    let mut acc = 0.0_f32;
+    for &(_, cv, cw) in &c_filt {
+        let mut best = -1.0_f32;
+        for &(_, pv, _) in &p_filt {
+            let cos = cosine_similarity(cv, pv);
+            if cos > best {
+                best = cos;
+            }
+        }
+        acc += best * cw;
+        w_sum += cw;
+    }
+    if w_sum > 0.0 { acc / w_sum } else { 0.0 }
 }
 
 /// Encodes a slice of texts in batches of 256 via `ContextualTextEncoder` (when loaded).
@@ -635,29 +929,6 @@ fn encode_texts_grounding(
     Some(out)
 }
 
-/// Computes batched JEPA sentence coherence scores via `ContextualTextEncoder`.
-fn compute_jepa_coherence(
-    texts: &[String],
-    contextual_text: Option<&(ContextualTextEncoder, ContextualTextMeta)>,
-    word_lookup: Option<&HashMap<String, Vec<f32>>>,
-    device: &Device,
-) -> Option<Vec<f32>> {
-    let (ctx_enc, _) = contextual_text?;
-    let mut out = Vec::with_capacity(texts.len());
-    for chunk in texts.chunks(256) {
-        let chunk_vec = chunk.to_vec();
-        let scores = ctx_enc
-            .compute_jepa_coherence_batch(
-                &chunk_vec,
-                |w| word_lookup.and_then(|m| m.get(w).map(Vec::as_slice)),
-                device,
-            )
-            .ok()?;
-        out.extend(scores);
-    }
-    Some(out)
-}
-
 /// Evaluates a multiple-choice dataset purely via `noema`'s non-LLM cognitive stack.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_mcq_items(
@@ -666,6 +937,38 @@ pub fn evaluate_mcq_items(
     memory: &AssociativeMemory,
     grounding: Option<&ConceptualGroundingModel>,
     contextual_text: Option<&(ContextualTextEncoder, ContextualTextMeta)>,
+    plausibility: Option<&PlausibilityScorer>,
+    declarative_index: Option<&DeclarativeMemoryIndex>,
+    word_lookup: Option<&HashMap<String, Vec<f32>>>,
+    device: &Device,
+    dim: usize,
+) -> McqBenchStats {
+    let graph_idx = MemoryGraphIndex::build(memory);
+    evaluate_mcq_items_with_graph(
+        name,
+        items,
+        memory,
+        &graph_idx,
+        grounding,
+        contextual_text,
+        plausibility,
+        declarative_index,
+        word_lookup,
+        device,
+        dim,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_mcq_items_with_graph(
+    name: &str,
+    items: &[McqItem],
+    memory: &AssociativeMemory,
+    graph_idx: &MemoryGraphIndex,
+    grounding: Option<&ConceptualGroundingModel>,
+    contextual_text: Option<&(ContextualTextEncoder, ContextualTextMeta)>,
+    plausibility: Option<&PlausibilityScorer>,
+    declarative_index: Option<&DeclarativeMemoryIndex>,
     word_lookup: Option<&HashMap<String, Vec<f32>>>,
     device: &Device,
     dim: usize,
@@ -679,14 +982,18 @@ pub fn evaluate_mcq_items(
             chance_baseline: 0.0,
             used_contextual_text: contextual_text.is_some(),
             used_grounding_projector: grounding.is_some(),
+            used_plausibility_head: plausibility.is_some(),
         };
     }
+
+    let is_fib_bench = items.iter().all(|it| it.is_fill_in_blank);
 
     // Build flat text lists for efficient batched GPU encoding
     let mut prompt_texts = Vec::with_capacity(items.len());
     let mut full_choice_texts = Vec::new();
     let mut diff_choice_texts = Vec::new();
-    let mut completed_texts = Vec::new();
+    let mut windowed_completed_texts = Vec::new();
+    let mut span_cloze_items: Vec<(Vec<String>, Vec<String>, Vec<String>)> = Vec::new();
     let mut offsets = Vec::with_capacity(items.len());
 
     for item in items {
@@ -697,15 +1004,37 @@ pub fn evaluate_mcq_items(
         };
         prompt_texts.push(p_text);
         let start = full_choice_texts.len();
+        let (fib_pre, fib_suf) = if item.is_fill_in_blank {
+            item.prompt
+                .split_once('_')
+                .map(|(l, r)| (tokenize_ordered_words(l), tokenize_ordered_words(r)))
+                .unwrap_or_else(|| (tokenize_ordered_words(&item.prompt), Vec::new()))
+        } else {
+            (tokenize_ordered_words(&item.prompt), Vec::new())
+        };
         for (ci, ch) in item.choices.iter().enumerate() {
+            let diff = contrastive_choice_span(&item.choices, ci);
             full_choice_texts.push(ch.clone());
-            diff_choice_texts.push(contrastive_choice_span(&item.choices, ci));
+            diff_choice_texts.push(diff.clone());
             let completed = if item.is_fill_in_blank {
                 item.prompt.replacen('_', ch, 1)
             } else {
-                format!("{} {}", item.prompt, ch)
+                build_windowed_completion(&item.prompt, &diff)
             };
-            completed_texts.push(completed);
+            windowed_completed_texts.push(completed);
+            if item.is_fill_in_blank {
+                span_cloze_items.push((
+                    fib_pre.clone(),
+                    tokenize_ordered_words(ch),
+                    fib_suf.clone(),
+                ));
+            } else {
+                span_cloze_items.push((
+                    fib_pre.clone(),
+                    tokenize_ordered_words(&diff),
+                    Vec::new(),
+                ));
+            }
         }
         offsets.push((start, item.choices.len()));
     }
@@ -715,7 +1044,60 @@ pub fn evaluate_mcq_items(
         encode_texts_contextual(&full_choice_texts, contextual_text, word_lookup, device);
     let ctx_diff =
         encode_texts_contextual(&diff_choice_texts, contextual_text, word_lookup, device);
-    let jepa_coh = compute_jepa_coherence(&completed_texts, contextual_text, word_lookup, device);
+    let ctx_completed = if plausibility.is_some() {
+        encode_texts_contextual(&windowed_completed_texts, contextual_text, word_lookup, device)
+    } else {
+        None
+    };
+
+    // Token-level contrastive choice-span Text-JEPA cloze (standard MCQ) or full-sentence
+    // coherence on substituted blanks (fill-in-the-blank, avoiding positional-recency bias).
+    let jepa_cloze: Option<Vec<f32>> = contextual_text.and_then(|(ctx_enc, _)| {
+        let lut = |w: &str| word_lookup.and_then(|m| m.get(w).map(Vec::as_slice));
+        if is_fib_bench {
+            let mut out = Vec::with_capacity(windowed_completed_texts.len());
+            for chunk in windowed_completed_texts.chunks(256) {
+                let chunk_vec = chunk.to_vec();
+                let scores = ctx_enc
+                    .compute_jepa_coherence_batch(&chunk_vec, lut, device)
+                    .ok()?;
+                out.extend(scores);
+            }
+            Some(out)
+        } else {
+            ctx_enc
+                .compute_span_cloze_coherence_batch(&span_cloze_items, lut, device)
+                .ok()
+        }
+    });
+
+    // Late-interaction contextual token matrices (`tok_unit`) for ColBERT-style MaxSim
+    let tok_prompts = contextual_text.and_then(|(ctx_enc, _)| {
+        let lut = |w: &str| word_lookup.and_then(|m| m.get(w).map(Vec::as_slice));
+        ctx_enc
+            .encode_token_embeddings_with_lookup(&prompt_texts, true, lut, device)
+            .ok()
+    });
+    let tok_diff = contextual_text.and_then(|(ctx_enc, _)| {
+        let lut = |w: &str| word_lookup.and_then(|m| m.get(w).map(Vec::as_slice));
+        ctx_enc
+            .encode_token_embeddings_with_lookup(&diff_choice_texts, false, lut, device)
+            .ok()
+    });
+
+    let plaus_scores: Option<Vec<f32>> = match (plausibility, &ctx_prompts, &ctx_diff, &ctx_completed)
+    {
+        (Some(pl), Some(qp), Some(cd), Some(cpc)) => {
+            let mut hp_all = Vec::with_capacity(cd.len());
+            for (qi, &(_, k)) in offsets.iter().enumerate() {
+                for _ in 0..k {
+                    hp_all.push(qp[qi].clone());
+                }
+            }
+            pl.score_pairs_batch(&hp_all, cd, cpc, device).ok()
+        }
+        _ => None,
+    };
 
     let gnd_prompts = encode_texts_grounding(&prompt_texts, grounding, device, dim);
     let gnd_diff = encode_texts_grounding(&diff_choice_texts, grounding, device, dim);
@@ -729,18 +1111,51 @@ pub fn evaluate_mcq_items(
             continue;
         }
         chance_sum += 1.0 / (k as f32);
-        let q_ids = resolve_concepts(memory, &prompt_texts[qi], 2);
+        let prompt_lower = prompt_texts[qi].to_ascii_lowercase();
+        let q_ids = resolve_concepts_weighted(memory, &prompt_texts[qi], 4);
         let sign = if !item.is_fill_in_blank && has_negation_polarity(&item.prompt) {
             -1.0_f32
         } else {
             1.0_f32
         };
 
-        let mut best_idx = 0_usize;
-        let mut best_score = f32::NEG_INFINITY;
+        let mut raw_wiki = vec![0.0_f32; k];
+        let mut raw_cn = vec![0.0_f32; k];
+        let mut raw_graph = vec![0.0_f32; k];
+        let mut raw_cloze = vec![0.0_f32; k];
+        let mut raw_late = vec![0.0_f32; k];
+        let mut raw_plaus = vec![0.0_f32; k];
+        let mut raw_ctx_full = vec![0.0_f32; k];
+        let mut raw_gnd_diff = vec![0.0_f32; k];
 
         for ci in 0..k {
             let flat_i = start + ci;
+            let choice_span = if item.is_fill_in_blank {
+                &full_choice_texts[flat_i]
+            } else {
+                &diff_choice_texts[flat_i]
+            };
+
+            if let Some(didx) = declarative_index {
+                if !item.is_fill_in_blank {
+                    raw_wiki[ci] = didx.score_wiki_coevidence(&prompt_texts[qi], choice_span);
+                }
+                raw_cn[ci] = didx.score_conceptnet_support(
+                    &prompt_texts[qi],
+                    &prompt_lower,
+                    choice_span,
+                );
+            }
+
+            let c_ids = resolve_concepts_weighted(memory, choice_span, 4);
+            raw_graph[ci] =
+                compute_graph_and_concept_support(memory, graph_idx, &prompt_lower, &q_ids, &c_ids);
+
+            raw_cloze[ci] = jepa_cloze
+                .as_ref()
+                .and_then(|v| v.get(flat_i).copied())
+                .unwrap_or(0.0);
+
             let ctx_full_cos = match (&ctx_prompts, &ctx_full) {
                 (Some(qp), Some(cf)) => cosine_similarity(&qp[qi], &cf[flat_i]),
                 _ => 0.0,
@@ -753,25 +1168,46 @@ pub fn evaluate_mcq_items(
                 (Some(qp), Some(gd)) => cosine_similarity(&qp[qi], &gd[flat_i]),
                 _ => 0.0,
             };
-            let coh = jepa_coh
+            raw_ctx_full[ci] = ctx_full_cos;
+            raw_gnd_diff[ci] = gnd_diff_cos;
+            let maxsim = match (&tok_prompts, &tok_diff) {
+                (Some(tp), Some(td)) => late_interaction_maxsim(&tp[qi], &td[flat_i], graph_idx),
+                _ => 0.0,
+            };
+            raw_late[ci] = 0.45 * maxsim + 0.25 * ctx_full_cos + 0.15 * ctx_diff_cos + 0.15 * gnd_diff_cos;
+
+            raw_plaus[ci] = plaus_scores
                 .as_ref()
                 .and_then(|v| v.get(flat_i).copied())
                 .unwrap_or(0.0);
-            let c_ids = resolve_concepts(memory, &diff_choice_texts[flat_i], 2);
-            let graph_score = compute_graph_and_concept_support(memory, &q_ids, &c_ids);
+        }
 
-            let raw_score = if item.is_fill_in_blank {
-                0.35 * coh + 0.30 * ctx_full_cos + 0.20 * gnd_diff_cos + 0.35 * graph_score
+        let z_wiki = damped_zscore(&raw_wiki, 0.40);
+        let z_cn = damped_zscore(&raw_cn, 0.25);
+        let z_graph = damped_zscore(&raw_graph, 0.12);
+        let z_cloze = damped_zscore(&raw_cloze, 0.05);
+        let z_late = damped_zscore(&raw_late, 0.05);
+        let z_plaus = damped_zscore(&raw_plaus, 0.15);
+
+        let mut best_idx = 0_usize;
+        let mut best_score = f32::NEG_INFINITY;
+        for ci in 0..k {
+            let score = if item.is_fill_in_blank {
+                0.32 * raw_cloze[ci]
+                    + 0.28 * raw_ctx_full[ci]
+                    + 0.18 * raw_gnd_diff[ci]
+                    + 0.32 * raw_graph[ci]
+                    + 0.08 * z_cn[ci]
             } else {
-                sign * (0.32 * ctx_full_cos
-                    + 0.22 * ctx_diff_cos
-                    + 0.16 * gnd_diff_cos
-                    + 0.35 * graph_score)
-                    + 0.15 * coh
+                sign * (0.18 * z_wiki[ci]
+                    + 0.28 * z_cn[ci]
+                    + 0.22 * z_graph[ci]
+                    + 0.16 * z_late[ci]
+                    + 0.06 * z_plaus[ci])
+                    + 0.10 * z_cloze[ci]
             };
-
-            if raw_score.is_finite() && raw_score > best_score {
-                best_score = raw_score;
+            if score.is_finite() && score > best_score {
+                best_score = score;
                 best_idx = ci;
             }
         }
@@ -790,6 +1226,7 @@ pub fn evaluate_mcq_items(
         chance_baseline: chance_sum / (total as f32),
         used_contextual_text: ctx_prompts.is_some(),
         used_grounding_projector: gnd_prompts.is_some(),
+        used_plausibility_head: plaus_scores.is_some(),
     }
 }
 
@@ -1375,7 +1812,18 @@ mod tests {
             is_fill_in_blank: false,
         }];
         let device = Device::flex();
-        let stats = evaluate_mcq_items("synthetic", &items, &mem, None, None, None, &device, dim);
+        let stats = evaluate_mcq_items(
+            "synthetic",
+            &items,
+            &mem,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &device,
+            dim,
+        );
         assert_eq!(stats.correct, 1);
         assert_eq!(stats.total, 1);
         assert_eq!(mem.concept_count(), concepts_before);

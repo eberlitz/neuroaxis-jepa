@@ -11,6 +11,7 @@ pub mod features;
 pub mod hydrate;
 pub mod lexicon;
 pub mod model;
+pub mod plausibility;
 pub mod train;
 
 use thiserror::Error;
@@ -38,6 +39,7 @@ pub use hydrate::{
 };
 pub use lexicon::SelectedLexicon;
 pub use model::{ConceptualGroundingModel, DefinitionProjector, VisionBackbone};
+pub use plausibility::{PlausibilityConfig, PlausibilityScorer};
 pub use train::{GroundingEpochReport, GroundingTrainConfig, train_grounding};
 
 /// Errors raised during grounding model training, evaluation, checkpointing, or hydration.

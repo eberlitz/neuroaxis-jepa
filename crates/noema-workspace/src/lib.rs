@@ -5,6 +5,7 @@ pub mod audio_spatial;
 pub mod curriculum_pt;
 pub mod daemon;
 pub mod decoders;
+pub mod declarative_index;
 pub mod deep_sleep;
 pub mod discourse;
 pub mod embodied;
@@ -30,6 +31,7 @@ pub mod perceptual;
 pub mod perceptual_adapter;
 pub mod planner;
 pub mod plasticity;
+pub mod plausibility_train;
 pub mod policy;
 pub mod qa;
 pub mod reasoning;
@@ -68,6 +70,7 @@ pub use decoders::{
     LlmTalkerRequest, LlmTalkerResponse, LlmTalkerStats, MockUnixTalkerHandle,
     spawn_mock_unix_talker_server,
 };
+pub use declarative_index::{DeclarativeMemoryIndex, ensure_conceptnet_commonsense_cache};
 pub use deep_sleep::{
     DeepSleepConfig, DeepSleepDistiller, DeepSleepReport, GroundedAnchorSample, RoleDistillExample,
     SpeechDistillSample, role_prototype_vec,
@@ -199,6 +202,9 @@ pub use language_learner::{
     build_ppmi_embeddings, csls_score,
 };
 pub use mcp::NoemaMcpProxy;
+pub use plausibility_train::{
+    PlausibilityTrainConfig, PlausibilityTrainReport, train_plausibility_scorer,
+};
 pub use reasoning::{
     AbstractReasoner, ActionRole, ActiveInferenceToolSelector, AgentCommandRequest,
     AgentCommandResult, AnalogyResult, AutonomousGapResolution, CognitiveGoal, CommandPolicy,
