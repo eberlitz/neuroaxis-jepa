@@ -720,6 +720,8 @@ Replaces Broca v2's template-based realization with a pure-Rust, **non-autoregre
 
 ---
 
+# Phase 11: Embodied World-Model Geometry, Object Binding & Lifelong Memory (`Milestones 59–61`)
+
 ## Milestone 59 — Causal-Geometric Embodied World-Model Hardening (`Distractor Factorization`, `Rare-Contact Upweighting`, & `Stasis-Aware Rollouts`) *(Planned — Measure-First)*
 - **Why / Audit Context (`FCG-JEPA` `R-094`, `Stuck in Place` `R-095`):** `noema` already avoids pure pixel-SSL representation collapse (via semantic anchoring + GroupNorm + frozen-partition `Sub-JEPA SIGReg` + `K=4` branches) and mitigates basic planning stalls (via asymmetric `progress_head` `90.4%`, `H=3` `StallBreaker`, and MuJoCo's TD value critic). However, three concrete embodied visual world-model gaps remain once moving from clean/proprioceptive sims into cluttered real cameras or visual manipulation: (1) **distractor capture** (uncontrollable moving background clutter hijacking latent planning cost), (2) **rare-contact resting manipulandum erasure** (stationary target objects drowned out by uniform free-space transition loss), and (3) **world-model wall-push stasis hallucination** when planning without test-time `StallBreaker`. Crucially, because `noema` is a general cognitive agent (not a reward-free tabletop pusher), we **factorize** controllable vs. exogenous slots rather than deleting exogenous cues (traffic lights, speech, oncoming hazards).
 - **Step 0 — Measure-First Baseline Diagnostic Suite (`noema-cli jepa-geom-bench` — Reproduce All 3 Problems Before Changing Any Weight):**
@@ -739,8 +741,66 @@ Replaces Broca v2's template-based realization with a pure-Rust, **non-autoregre
   3. **Learned Stasis-Gate Branch (`DualBranchResidualPredictor` + Calibrated Stasis Overshoot):** Add a lightweight movement/stasis gate $g_{\text{move}}(s_t, a_t) \in [0, 1]$ on action-conditioned rollouts calibrated on blocked/contact transitions so wall pushes predict exact stasis ($\Delta z = 0$) instead of hallucinated micro-progress.
 - **Step 4 — Same-Seed A/B Verification Gate (`jepa-geom-bench --compare`):** Require verified improvements across all 3 probes (`distractor_leak_r2 ↓` with `exogenous_retain_r2 >= 0.70`, `contact_dt1_cos ↑` & `resting_obj_probe_r2 ↑`, `wall_hallucinated_progress ↓` & `raw_wm_stall_rate ↓`) AND strict zero-regression across `core_anchor_cos >= 0.95`, `eval --compare` (`Composite 100.0 / 100.0`), `vocoder-demo`, `code-synth-demo` (`12/12` R1), Clippy (`0` warnings), and all workspace tests.
 
+## Milestone 60 — Object-Centric Visual Binding (Multi-Slot Vision → `Core v3`) *(Planned — Measure-First)*
+- **Why:** `JEPA-2 Core v3` supports `16` entity slots, yet `SpatialResSeVisionTower` still collapses an entire `128×128` image into a single `512d` vector — causing attribute/object binding confusion (`SugarCrepe swap_att`/`swap_obj`) and limiting multi-object spatial reasoning.
+- **Step 0 — Measure-First Binding Baseline (`noema-cli vision-bind-bench`):** Measure pre-fix `SugarCrepe` (`swap_att`, `swap_obj`, `replace_att`, `replace_rel`) + a synthetic multi-object spatial relation & counting probe (`left-of`, `above`, `color-shape binding`, `count 1..4`) on frozen `SpatialResSeVisionTower` + `Core v3`.
+- **Scope:** Attach lightweight **Slot Attention (`R-096`)** over `SpatialResSeVisionTower`'s `8×8` spatial feature map to emit `M <= 8` object-centric `512d` visual tokens directly into `Core v3`'s `16` entity slots (preserving backward-compatible pooled `512d` prototype projection & `anchor_cos >= 0.95`).
+- **Verification Gate:** Verified lift on `SugarCrepe swap_att`/`swap_obj` and multi-object spatial/counting accuracy via `vision-bind-bench --compare`, zero `COCO R@10` regression, `Composite 100.0`, `0` Clippy warnings, all tests green.
+
+## Milestone 61 — Hierarchical Episodic Compression, `ARCHITECTURE.md` Sync & Multi-Hour Lifelong Soak *(Planned — Measure-First)*
+- **Why:** The fast `Modern Hopfield` episodic ring buffer caps at `2,048` episodes; over days/months of 24/7 daemon life, older memories silently evict without consolidation. In parallel, `docs/ARCHITECTURE.md` has drifted 31 milestones behind live `M58b` / `D-050` code.
+- **Step 0 — Measure-First Eviction-Cliff Probe:** Measure recall on a scaled `> 5,000`-episode `LongMemEval` / episodic benchmark before compression (reproducing the `2,048`-ring eviction cliff explicitly).
+- **Scope:**
+  1. **Sleep-Time Episodic Chapter Compression:** Before evicting old episodes from the `2,048` fast Hopfield ring, compress contiguous clusters into durable timestamped **autobiographical chapter nodes** in `AssociativeMemory` with disk-backed cold episodic retrieval.
+  2. **Living Architecture Sync:** Update `docs/ARCHITECTURE.md` completely to live Phase 10+ (`2-JEPA`, `16`-slot `Core v3`, `i8` IVF VRAM, `3`-plane perception, `BD3-LM` vocoders, zero-GPU Web Cockpit, `14`-tool MCP).
+  3. **Multi-Hour / `50,000+`-Epoch Live Soak:** Run an extended unattended `soak-live` with live `TextVocoder`, `CodeVocoder`, `JEPA-1`, `noema ui`, and WAL compaction.
+- **Verification Gate:** High recall across `> 5,000` evicted episodes (beating pre-fix eviction cliff), flat RSS/VRAM across `50,000+` epochs, `0` rollbacks, `0` NaN/Inf, `Composite 100.0`.
+
 ---
 
-### Deferred & Final Future Tracks *(Explicitly Parked)*
-- **Final Track (Last Feature — Visual & Video "Imagination Renderer"):** Detached **`~8–15M` Conditional Flow-Matching Pixel/Video Decoder** (`D-JEPA` `R-009`: `512d` slots + Focus Plane → `64×64`/`128×128` RGB frames, strictly detached from `JEPA-2`'s autodiff graph) to visually render `JEPA-2`'s multi-step physics rollouts (`LIBERO`, `MuJoCo`, `COCO`) inside `noema-inspector`. Saved for last after core cognition, text, and code synthesis are complete.
-- **Optional Heavy Plug-In (Deferred):** External open-weights 7B–8B non-AR Masked Diffusion renderer (`DiffuCoder-7B` `R-092` / `LLaDA-8B` `R-093`) or **Lemonade Small-LLM Cognitive Amplification** (`http://localhost:13305`) strictly behind `LlmTalkerBridge` / `AgentBridge` for heavy multi-file software engineering when `~20M` native capacity is exceeded — keeping `noema`'s core 100% LLM-free.
+# Phase 12: Social Cognition, Active Science & Reusable Skills (`Milestones 62–63`)
+
+## Milestone 62 — Theory of Mind, Multi-Agent Belief Attribution & Explicit Self-Model *(Planned — Measure-First)*
+- **Why:** Flat `RelationSource::HumanDirect` facts collapse conflicting statements from different speakers into AGM contradictions rather than modeling **who believes what** (`Believes(agent, fact)`), and the engine lacks an explicit metacognitive **Self-Model** (sensor/tool liveness, belief staleness, capability boundaries).
+- **Step 0 — Measure-First ToM Baseline (`noema-cli tom-bench`):** Build a pure-Rust held-out Sally-Anne / `ToMi`-style (`R-097`) false-belief, nested-perspective, and conflicting-speaker provenance benchmark plus staleness-calibration checks.
+- **Scope:** Add speaker-attributed belief scopes (`Believes(agent, fact)`), source-trust epistemic weighting, and a structured `SelfModel` tracking active sensors/decoders, per-belief observation staleness, and verified capability limits.
+- **Verification Gate:** Strong verified lift on `tom-bench --compare` (false-belief + conflicting-source attribution + honest stale-belief abstention) with zero regression on `Ripple-Revision 100%`, `bAbI-20`, or `Composite 100.0`.
+
+## Milestone 63 — Active Causal Experimentation ("Scientist Mode") & Reusable Procedural Skill Library *(Planned — Measure-First)*
+- **Why:** `noema` can evaluate `do()` counterfactual queries over its graph (`M43`), but does not yet actively design and run experiments to resolve causal ambiguity — nor compile successful multi-step plans into reusable parameterized procedures between fast `JEPA-1` reflexes (`H=6`) and slow `S2GoalStack` heuristics.
+- **Step 0 — Measure-First Causal-Intervention & Skill-Transfer Baseline (`noema-cli scientist-bench`):** Benchmark (1) confounded vs. true-causal pairs where passive observation cannot disambiguate `A -> B` from `C -> {A, B}`, and (2) multi-step `SimWorld2D` / `MuJoCo` / sandboxed-tool task families requiring compositional sub-task reuse.
+- **Scope:**
+  1. **Active Causal Experimentation:** Trigger competing causal hypotheses on high `epistemic_dispersion`, execute sandboxed physical/tool `do(A)` interventions, and update the causal graph via AGM belief revision from observed outcomes.
+  2. **Procedural Option / Skill Library (`R-098`, `R-046`):** Compile successful multi-step trajectories into reusable parameterized skills `(preconditions, sub-goal steps, postconditions)` stored in memory and invoked by `S2GoalStack`.
+- **Verification Gate:** Verified causal-disambiguation accuracy lift via active `do()` interventions + multi-step skill transfer speedup on unseen task combinations (`scientist-bench --compare`), `0` regressions on `Composite 100.0`.
+
+---
+
+# Phase 13: Natural Human Interface, Real L3 Immersion & Visual Imagination (`Milestones 64–66`)
+
+## Milestone 64 — Conversational `TextVocoder` Fluency, Continuous Speech I/O, Natural Neural Voice & Live Camera *(Planned — Measure-First)*
+- **Why:** Make daily multimodal interaction with `noema` genuinely natural: remove residual BPE roughness in conversational `TextVocoder` prose, move beyond 35 isolated spoken keywords (`SpeechCmd`) and robotic Klatt formants (`M45`), and add live camera vision (`--cam`).
+- **Step 0 — Measure-First Interaction Baseline:** Measure multi-turn grounded dialogue fluency/coherence (`TextVocoder` perplexity + human/automated rubric), open-vocabulary speech-to-concept recall (beyond 35 words), voice naturalness/roundtrip acoustic parity, and live camera frame throughput.
+- **Scope:**
+  1. Curated multi-turn EN/PT grounded dialogue & Q&A realization polish for `TextVocoder` (`ROCm + BF16 + NorMuon`).
+  2. Streaming non-LLM open-vocabulary speech-to-concept encoder (`512d` concept stream + Plane-3 verbatim spans).
+  3. Compact `~10M` neural Flow-Matching acoustic voice vocoder (keeping pure-Rust Klatt `M45` as zero-VRAM failover).
+  4. Live `--cam` (`V4L2`/PipeWire video) stream in `noema daemon` surfaced in zero-GPU `noema ui`.
+- **Verification Gate:** Verified fluency/recall/roundtrip gains, `vocoder-demo` ALL 5 ACTS PASS, `voice-demo` PASS, `ui-demo` `0.0 MiB` extra VRAM, `Composite 100.0`.
+
+## Milestone 65 — Unsupervised Real-World L3 Immersion & Full Legacy Table Retirement *(Planned — Measure-First)*
+- **Why:** `M42` proved language acquisition on synthetic `kl` and 20 German sentences, leaving `25%` (`1/4`) of legacy EN/PT surface grammar tables intact. True language-agnostic emergence (`AGENTS.md` Invariant #1) must be proven on a full real third language at scale.
+- **Step 0 — Measure-First L3 Immersion Baseline:** Establish held-out L3 (e.g., Spanish or German) comprehension, translation, and production benchmarks with zero L3 rules seeded.
+- **Scope:** Immerse `noema` autonomously in real L3 Wikipedia + audio streams using `GrammarRuleStore` + `DeepSleepDistiller` + multimodal perceptual pivots (`R-045`) with zero handcrafted L3 rules, and retire the final `25%` of legacy EN/PT surface tables.
+- **Verification Gate:** Verified L3 comprehension/production lift from zero-rule immersion, `4/4 (100%)` legacy surface tables retired, and zero EN/PT forgetting (`eval --compare` `Composite 100.0`).
+
+## Milestone 66 — Detached Visual & Video "Imagination Renderer" (`D-JEPA` Conditional Flow-Matching Decoder) *(Planned — Measure-First)*
+- **Why:** Complete the final native multimodal output channel (`Text` + `Code` + `Voice` + `Motor` + **`Vision/Video`**) so `JEPA-2`'s latent concept imagery and multi-step physics rollouts (`LIBERO`, `MuJoCo`, `SimWorld2D`, `COCO`) can be visually rendered and inspected live.
+- **Step 0 — Measure-First Reconstruction & Semantic-Cycle Baseline:** Measure latent-to-pixel cycle consistency (`cos(VisionEncoder512(render(z)), z)`), PSNR/SSIM on held-out `COCO`/`LIBERO`/`SimWorld2D` frames, and per-frame latency/VRAM budget (`<= 100 MiB` resident VRAM).
+- **Scope:** Build a detached `~10–15M` Conditional Flow-Matching decoder (`R-009`, `R-099`: `512d` slots + Focus Plane → `64×64`/`128×128` RGB frames/clips, strictly outside `JEPA-2`'s autodiff graph), trained on `ROCm + BF16 + NorMuon`, behind `DecoderRegistry` with live streaming into `noema ui` / `noema-inspector`.
+- **Verification Gate:** High semantic cycle consistency on held-out concepts & physics rollouts, `0` frozen-checkpoint writes, `0` Idle/Sleep leaks, `Composite 100.0`.
+
+---
+
+### Deferred Optional Heavy Plug-Ins *(Explicitly Parked)*
+- **Optional External Bridges (Deferred):** External open-weights 7B–8B non-AR Masked Diffusion renderer (`DiffuCoder-7B` `R-092` / `LLaDA-8B` `R-093`) or **Lemonade Small-LLM Cognitive Amplification Benchmark** (`http://localhost:13305`) strictly behind `LlmTalkerBridge` / `AgentBridge` for heavy multi-file software engineering or small-LLM amplification studies — keeping `noema`'s core 100% LLM-free.
