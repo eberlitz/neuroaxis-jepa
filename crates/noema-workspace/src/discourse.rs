@@ -305,6 +305,7 @@ pub struct DiscourseMemory {
     last_object: Option<(ConceptId, String)>,
     last_entity: Option<(ConceptId, String)>,
     last_entity_is_grounded_person: bool,
+    last_plural_agents: Vec<(ConceptId, String)>,
 }
 
 impl DiscourseMemory {
@@ -314,6 +315,7 @@ impl DiscourseMemory {
         self.last_object = None;
         self.last_entity = None;
         self.last_entity_is_grounded_person = false;
+        self.last_plural_agents.clear();
     }
 
     /// Updates salient entity antecedents from the highest-weighted resolved concepts of a clause.
@@ -469,6 +471,15 @@ impl DiscourseMemory {
                     .clone()
                     .unwrap_or_else(|| memory.label_for(c, lang));
                 if !lbl.is_empty() && !lbl.starts_with('#') {
+                    if !r.extra_agents.is_empty() {
+                        let mut group: Vec<(ConceptId, String)> = r
+                            .extra_agents
+                            .iter()
+                            .map(|(ec, es)| (memory.canonical_id(*ec), es.clone()))
+                            .collect();
+                        group.push((c, lbl.clone()));
+                        self.last_plural_agents = group;
+                    }
                     let entry = (c, lbl);
                     self.last_person = Some(entry.clone());
                     self.last_entity = Some(entry);
@@ -550,6 +561,21 @@ impl DiscourseMemory {
                     && matches!(next2.as_deref(), Some("um" | "uma")));
 
             if !is_question_copula && !is_dummy_intro_copula {
+                if matches!(lower.as_str(), "they" | "them" | "eles" | "elas")
+                    && !self.last_plural_agents.is_empty()
+                {
+                    let sep = if lang.as_str() == "pt" { " e " } else { " and " };
+                    let labels: Vec<String> = self
+                        .last_plural_agents
+                        .iter()
+                        .map(|(_, l)| l.clone())
+                        .collect();
+                    for (cid, l) in &self.last_plural_agents {
+                        resolved.push((*cid, lower.clone(), l.clone()));
+                    }
+                    out_tokens.push(format!("{}{trail}", labels.join(sep)));
+                    continue;
+                }
                 if let Some((cid, label)) = self.referent_for_pronoun(&lower, lang) {
                     if !label.is_empty() && *label != lower {
                         resolved.push((*cid, lower, label.clone()));

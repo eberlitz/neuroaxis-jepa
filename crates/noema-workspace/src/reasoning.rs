@@ -18,7 +18,8 @@ use std::process::Command;
 
 use noema_core::{
     CognitiveAction, ConceptId, EpisodeActionRole, LanguageTag, PartOfSpeech, SemanticCategory,
-    SemanticRelationKind, cosine_similarity, l2_norm, l2_normalize, tokenize_words,
+    SemanticRelationKind, SpatialRelationCue, cosine_similarity, l2_norm, l2_normalize,
+    tokenize_words,
 };
 use noema_memory::{AssociativeMemory, EpisodicTrace, RelationSource};
 use serde::{Deserialize, Serialize};
@@ -243,6 +244,165 @@ pub fn classify_episode_action_role(memory: &AssociativeMemory, ep: &EpisodicTra
 /// One chronological location visit `(loc_cid, epoch, weight, surface)` recorded in [`EpisodicWorldState`].
 pub type EntityLocationVisit = (ConceptId, u64, f32, Option<String>);
 
+/// One ditransitive object transfer event recorded in [`EpisodicWorldState`] (`M53b`, `qa5`/`qa7`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferEvent {
+    pub agent: Option<ConceptId>,
+    pub agent_surface: String,
+    pub object: Option<ConceptId>,
+    pub object_surface: String,
+    pub recipient: Option<ConceptId>,
+    pub recipient_surface: String,
+    pub epoch: u64,
+}
+
+/// 2D spatial offset graph & transitive size-order DAG reconstructed from episodic statements (`M53b`).
+#[derive(Debug, Clone, Default)]
+pub struct SpatialMentalModel {
+    /// Bidirectional 2D edges: `from_surface -> Vec<(to_surface, dx, dy, compass_char)>`.
+    pub edges_2d: HashMap<String, Vec<(String, i32, i32, char)>>,
+    /// Directed transitive size-order DAG: `bigger_than[A]` contains `B` iff `A > B`.
+    pub bigger_than: HashMap<String, HashSet<String>>,
+}
+
+impl SpatialMentalModel {
+    /// Records `subject <cue> reference` (e.g. `"hallway" EastOf "bathroom"`, `"box" BiggerThan "chocolate"`).
+    pub fn record(&mut self, subject: &str, cue: SpatialRelationCue, reference: &str) {
+        let s = subject.trim().to_ascii_lowercase();
+        let r = reference.trim().to_ascii_lowercase();
+        if s.is_empty() || r.is_empty() || s == r {
+            return;
+        }
+        match cue {
+            SpatialRelationCue::BiggerThan => {
+                self.bigger_than.entry(s).or_default().insert(r);
+            }
+            SpatialRelationCue::FitsInside => {
+                self.bigger_than.entry(r).or_default().insert(s);
+            }
+            other => {
+                if let (Some((dx, dy, c_fwd)), Some((rdx, rdy, c_rev))) =
+                    (other.delta_2d(), other.opposite().delta_2d())
+                {
+                    // `subject` is at `reference + (dx, dy)` -> from `reference` step `c_fwd` to `subject`
+                    let fwd = self.edges_2d.entry(r.clone()).or_default();
+                    if !fwd.iter().any(|(to, x, y, _)| to == &s && *x == dx && *y == dy) {
+                        fwd.push((s.clone(), dx, dy, c_fwd));
+                    }
+                    let rev = self.edges_2d.entry(s).or_default();
+                    if !rev.iter().any(|(to, x, y, _)| to == &r && *x == rdx && *y == rdy) {
+                        rev.push((r, rdx, rdy, c_rev));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Direct 2D neighbor of `reference` in direction `(dx, dy)` (answers `qa4`).
+    pub fn direct_neighbor(&self, reference: &str, cue: SpatialRelationCue) -> Option<String> {
+        let (dx, dy, _) = cue.delta_2d()?;
+        let r = reference.trim().to_ascii_lowercase();
+        self.edges_2d
+            .get(&r)?
+            .iter()
+            .find(|(_, x, y, _)| *x == dx && *y == dy)
+            .map(|(to, _, _, _)| to.clone())
+    }
+
+    /// Computes relative `(dx, dy)` of `subject` with respect to `reference` via BFS (`qa17`).
+    pub fn relative_coords(&self, subject: &str, reference: &str) -> Option<(i32, i32)> {
+        let s = subject.trim().to_ascii_lowercase();
+        let r = reference.trim().to_ascii_lowercase();
+        if s == r {
+            return Some((0, 0));
+        }
+        let mut visited: HashMap<String, (i32, i32)> = HashMap::new();
+        let mut q = VecDeque::new();
+        visited.insert(r.clone(), (0, 0));
+        q.push_back((r, 0i32, 0i32));
+        while let Some((cur, cx, cy)) = q.pop_front() {
+            if let Some(nbrs) = self.edges_2d.get(&cur) {
+                for (nxt, dx, dy, _) in nbrs {
+                    let nx = cx + dx;
+                    let ny = cy + dy;
+                    if nxt == &s {
+                        return Some((nx, ny));
+                    }
+                    if !visited.contains_key(nxt) {
+                        visited.insert(nxt.clone(), (nx, ny));
+                        q.push_back((nxt.clone(), nx, ny));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Checks whether `a` is strictly bigger than `b` (`Some(true)`), smaller (`Some(false)`),
+    /// or incomparable (`None`) via BFS reachability on the transitive size DAG (`qa18`).
+    pub fn is_bigger_than(&self, a: &str, b: &str) -> Option<bool> {
+        let a_low = a.trim().to_ascii_lowercase();
+        let b_low = b.trim().to_ascii_lowercase();
+        if a_low == b_low {
+            return Some(false);
+        }
+        let reachable = |src: &str, dst: &str| -> bool {
+            let mut visited: HashSet<&str> = HashSet::new();
+            let mut q: VecDeque<&str> = VecDeque::new();
+            visited.insert(src);
+            q.push_back(src);
+            while let Some(cur) = q.pop_front() {
+                if let Some(nbrs) = self.bigger_than.get(cur) {
+                    for nxt in nbrs {
+                        if nxt == dst {
+                            return true;
+                        }
+                        if visited.insert(nxt.as_str()) {
+                            q.push_back(nxt.as_str());
+                        }
+                    }
+                }
+            }
+            false
+        };
+        if reachable(&a_low, &b_low) {
+            Some(true)
+        } else if reachable(&b_low, &a_low) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// Shortest compass path (`'n'`, `'s'`, `'e'`, `'w'`) from `from` to `to` via BFS (`qa19`).
+    pub fn shortest_compass_path(&self, from: &str, to: &str) -> Option<Vec<char>> {
+        let start = from.trim().to_ascii_lowercase();
+        let goal = to.trim().to_ascii_lowercase();
+        if start == goal {
+            return Some(Vec::new());
+        }
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut q: VecDeque<(String, Vec<char>)> = VecDeque::new();
+        visited.insert(start.clone());
+        q.push_back((start, Vec::new()));
+        while let Some((cur, path)) = q.pop_front() {
+            if let Some(nbrs) = self.edges_2d.get(&cur) {
+                for (nxt, _, _, dir) in nbrs {
+                    let mut next_path = path.clone();
+                    next_path.push(*dir);
+                    if nxt == &goal {
+                        return Some(next_path);
+                    }
+                    if visited.insert(nxt.clone()) {
+                        q.push_back((nxt.clone(), next_path));
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct EpisodicWorldState {
     /// Latest known `(location_cid, epoch, weight)` per tracked entity (`LivingBeing` or `PhysicalObject`).
@@ -255,11 +415,35 @@ pub struct EpisodicWorldState {
     pub entity_location_surfaces: HashMap<ConceptId, String>,
     /// Episodic surface form heard for each agent (`e.g. "john"` vs `"toilet"`).
     pub agent_surfaces: HashMap<ConceptId, String>,
+    /// Episodic surface form heard for each physical object (`e.g. "milk"`, `"football"`).
+    pub object_surfaces: HashMap<ConceptId, String>,
     /// Maps lowercase episodic surface (`"john"`, `"sandra"`, `"apple"`) -> latest canonical `ConceptId`.
     pub surface_to_entity: HashMap<String, ConceptId>,
     /// Chronological deduplicated location history `(loc_cid, epoch, weight, surface)` per entity
     /// (including locations visited while carried by an agent, `M49`).
     pub entity_location_history: HashMap<ConceptId, Vec<EntityLocationVisit>>,
+    /// Chronological ditransitive transfer log (`M53b`, `qa5`).
+    pub transfers: Vec<TransferEvent>,
+    /// Explicitly negated locations per entity (`M53b`, `qa9`).
+    pub excluded_locations: HashMap<ConceptId, HashSet<ConceptId>>,
+    /// Lowercased negated location surfaces per entity (`M53b`, `qa9`).
+    pub excluded_location_surfaces: HashMap<ConceptId, HashSet<String>>,
+    /// Disjunctive / indefinite candidate locations per entity (`M53b`, `qa10`).
+    pub disjunctive_locations: HashMap<ConceptId, Vec<(ConceptId, Option<String>)>>,
+    /// 2D spatial offset graph & transitive size-order DAG (`M53b`, `qa4`/`qa17`/`qa18`/`qa19`).
+    pub spatial: SpatialMentalModel,
+    /// Observed taxonomic class membership `entity_surface -> class_surface` (`M53b`, `qa16`).
+    pub entity_classes: HashMap<String, String>,
+    /// Observed attributes/properties `entity_surface -> Vec<attribute_surface>` (`M53b`, `qa16`).
+    pub entity_attributes: HashMap<String, Vec<String>>,
+    /// Latest bodily/mental state per agent `agent_surface -> state_surface` (`M53b`, `qa20`).
+    pub agent_states: HashMap<String, String>,
+    /// Learned episodic habit `state_surface -> destination_surface` (`M53b`, `qa20`).
+    pub state_to_destination: HashMap<String, String>,
+    /// Causal reason for agent moving to location `(agent_low, loc_low) -> state_surface` (`M53b`, `qa20`).
+    pub last_move_reason: HashMap<(String, String), String>,
+    /// Causal reason for agent acquiring object `(agent_low, obj_low) -> state_surface` (`M53b`, `qa20`).
+    pub last_acquire_reason: HashMap<(String, String), String>,
 }
 
 fn record_entity_location(
@@ -386,9 +570,168 @@ pub fn trace_episodic_world_state_with_doc_filter(
             }
         }
         if let (Some((obj_cid, _)), Some(ref surf)) = (object, &ep.roles.object_surface) {
+            state.object_surfaces.insert(obj_cid, surf.clone());
             state
                 .surface_to_entity
                 .insert(surf.to_ascii_lowercase(), obj_cid);
+        }
+
+        // M53b explicit epistemic, spatial, taxonomic, motivation, and ditransitive transfer roles
+        // handled BEFORE the standard location/acquire guard so they never get skipped or alias locations.
+        match ep.roles.action_role {
+            EpisodeActionRole::SpatialRelation => {
+                if let (Some(cue), Some(ref subj_s), Some(ref ref_s)) = (
+                    ep.roles.spatial_rel,
+                    &ep.roles.agent_surface,
+                    &ep.roles.location_surface,
+                ) {
+                    state.spatial.record(subj_s, cue, ref_s);
+                }
+                continue;
+            }
+            EpisodeActionRole::AssignClass => {
+                if let (Some(ref subj_s), Some(ref cls_s)) =
+                    (&ep.roles.agent_surface, &ep.roles.attribute_surface)
+                {
+                    state
+                        .entity_classes
+                        .insert(subj_s.to_ascii_lowercase(), cls_s.to_ascii_lowercase());
+                }
+                continue;
+            }
+            EpisodeActionRole::AssignAttribute => {
+                if let (Some(ref subj_s), Some(ref attr_s)) =
+                    (&ep.roles.agent_surface, &ep.roles.attribute_surface)
+                {
+                    let s_low = subj_s.to_ascii_lowercase();
+                    let a_low = attr_s.to_ascii_lowercase();
+                    state
+                        .entity_attributes
+                        .entry(s_low.clone())
+                        .or_default()
+                        .push(a_low.clone());
+                    state.agent_states.insert(s_low, a_low);
+                }
+                continue;
+            }
+            EpisodeActionRole::NegateLocation => {
+                if let Some((loc_cid, _)) = location {
+                    let loc_low = ep
+                        .roles
+                        .location_surface
+                        .as_deref()
+                        .map(str::to_ascii_lowercase);
+                    for &agent_cid in &all_agents {
+                        state
+                            .excluded_locations
+                            .entry(agent_cid)
+                            .or_default()
+                            .insert(loc_cid);
+                        if let Some(ref ll) = loc_low {
+                            state
+                                .excluded_location_surfaces
+                                .entry(agent_cid)
+                                .or_default()
+                                .insert(ll.clone());
+                        }
+                        if state
+                            .entity_locations
+                            .get(&agent_cid)
+                            .is_some_and(|&(cur_loc, _, _)| cur_loc == loc_cid)
+                        {
+                            state.entity_locations.remove(&agent_cid);
+                            state.entity_location_surfaces.remove(&agent_cid);
+                        }
+                        if let Some(disj) = state.disjunctive_locations.get_mut(&agent_cid) {
+                            disj.retain(|(c, s)| {
+                                *c != loc_cid
+                                    && loc_low
+                                        .as_deref()
+                                        .is_none_or(|ll| !s.as_deref().is_some_and(|ss| ss.eq_ignore_ascii_case(ll)))
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+            EpisodeActionRole::UncertainLocation => {
+                if let (Some((l1_cid, _)), Some(raw_l2)) = (location, ep.roles.alt_location) {
+                    let l2_cid = canonical_role_cid(raw_l2);
+                    for &agent_cid in &all_agents {
+                        state.entity_locations.remove(&agent_cid);
+                        state.entity_location_surfaces.remove(&agent_cid);
+                        state.excluded_locations.remove(&agent_cid);
+                        state.excluded_location_surfaces.remove(&agent_cid);
+                        state.disjunctive_locations.insert(
+                            agent_cid,
+                            vec![
+                                (l1_cid, ep.roles.location_surface.clone()),
+                                (l2_cid, ep.roles.alt_location_surface.clone()),
+                            ],
+                        );
+                    }
+                }
+                continue;
+            }
+            EpisodeActionRole::Transfer => {
+                let rec_cid_opt = ep.roles.recipient.map(&canonical_role_cid);
+                if let (Some(rec_cid), Some(ref rec_surf)) = (rec_cid_opt, &ep.roles.recipient_surface) {
+                    state.agent_surfaces.insert(rec_cid, rec_surf.clone());
+                    state
+                        .surface_to_entity
+                        .insert(rec_surf.to_ascii_lowercase(), rec_cid);
+                }
+                let a_surf = ep
+                    .roles
+                    .agent_surface
+                    .clone()
+                    .or_else(|| agent.map(|(c, _)| memory.label_for(c, lang)))
+                    .unwrap_or_default();
+                let o_surf = ep
+                    .roles
+                    .object_surface
+                    .clone()
+                    .or_else(|| object.map(|(c, _)| memory.label_for(c, lang)))
+                    .unwrap_or_default();
+                let r_surf = ep
+                    .roles
+                    .recipient_surface
+                    .clone()
+                    .or_else(|| rec_cid_opt.map(|c| memory.label_for(c, lang)))
+                    .unwrap_or_default();
+                if !a_surf.is_empty() && !o_surf.is_empty() && !r_surf.is_empty() {
+                    state.transfers.push(TransferEvent {
+                        agent: agent.map(|(c, _)| c),
+                        agent_surface: a_surf,
+                        object: object.map(|(c, _)| c),
+                        object_surface: o_surf.clone(),
+                        recipient: rec_cid_opt,
+                        recipient_surface: r_surf,
+                        epoch: ep.origin_epoch,
+                    });
+                }
+                if let (Some((obj_cid, _)), Some(rec_cid)) = (object, rec_cid_opt) {
+                    state.held_by.insert(obj_cid, rec_cid);
+                    state.last_carrier.insert(obj_cid, rec_cid);
+                    state.object_surfaces.insert(obj_cid, o_surf);
+                    if let Some(&(rec_loc, _, rec_w)) = state.entity_locations.get(&rec_cid) {
+                        let lsurf = state.entity_location_surfaces.get(&rec_cid).cloned();
+                        record_entity_location(
+                            &mut state,
+                            obj_cid,
+                            rec_loc,
+                            ep.origin_epoch,
+                            rec_w,
+                            lsurf,
+                        );
+                    }
+                }
+                continue;
+            }
+            EpisodeActionRole::Neutral
+            | EpisodeActionRole::Move
+            | EpisodeActionRole::Acquire
+            | EpisodeActionRole::Release => {}
         }
 
         // Skip episodes with neither a Location nor an (Agent, Object) interaction (e.g. questions).
@@ -400,12 +743,15 @@ pub fn trace_episodic_world_state_with_doc_filter(
             EpisodeActionRole::Acquire => ActionRole::Acquire,
             EpisodeActionRole::Release => ActionRole::Release,
             EpisodeActionRole::Move => ActionRole::Neutral,
-            EpisodeActionRole::Neutral => classify_episode_action_role_in_lang(memory, lang, ep),
+            _ => classify_episode_action_role_in_lang(memory, lang, ep),
         };
 
         // 1. Agent(s) movement to a Location carries all currently held objects along.
         if let Some((loc_cid, loc_w)) = location {
             for &agent_cid in &all_agents {
+                state.excluded_locations.remove(&agent_cid);
+                state.excluded_location_surfaces.remove(&agent_cid);
+                state.disjunctive_locations.remove(&agent_cid);
                 record_entity_location(
                     &mut state,
                     agent_cid,
@@ -414,6 +760,19 @@ pub fn trace_episodic_world_state_with_doc_filter(
                     loc_w,
                     ep.roles.location_surface.clone(),
                 );
+                if let Some(a_surf) = state.agent_surfaces.get(&agent_cid).cloned() {
+                    let a_low = a_surf.to_ascii_lowercase();
+                    if let Some(st) = state.agent_states.get(&a_low).cloned() {
+                        let l_low = ep
+                            .roles
+                            .location_surface
+                            .clone()
+                            .unwrap_or_else(|| memory.label_for(loc_cid, lang))
+                            .to_ascii_lowercase();
+                        state.last_move_reason.insert((a_low, l_low.clone()), st.clone());
+                        state.state_to_destination.insert(st, l_low);
+                    }
+                }
                 let carried: Vec<ConceptId> = state
                     .held_by
                     .iter()
@@ -461,6 +820,19 @@ pub fn trace_episodic_world_state_with_doc_filter(
             } else {
                 // Acquire / carry: attach object to agent and inherit agent's current location.
                 state.held_by.insert(obj_cid, agent_cid);
+                if let Some(a_surf) = state.agent_surfaces.get(&agent_cid).cloned() {
+                    let a_low = a_surf.to_ascii_lowercase();
+                    if let Some(st) = state.agent_states.get(&a_low).cloned() {
+                        let o_low = ep
+                            .roles
+                            .object_surface
+                            .clone()
+                            .or_else(|| state.object_surfaces.get(&obj_cid).cloned())
+                            .unwrap_or_else(|| memory.label_for(obj_cid, lang))
+                            .to_ascii_lowercase();
+                        state.last_acquire_reason.insert((a_low, o_low), st);
+                    }
+                }
                 if let Some(&(agent_loc, _, agent_w)) = state.entity_locations.get(&agent_cid) {
                     let lsurf = state.entity_location_surfaces.get(&agent_cid).cloned();
                     record_entity_location(

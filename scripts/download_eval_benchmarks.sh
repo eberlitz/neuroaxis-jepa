@@ -75,26 +75,20 @@ for subset in replace_obj replace_att replace_rel swap_obj swap_att add_obj add_
         "${SUGAR_DIR}/${subset}.json"
 done
 
-# 5. FAIR bAbI (tasks_1-20_v1-2 EN test files for Tasks 1, 2, 11, 14)
+# 5. FAIR bAbI (all 20 tasks_1-20_v1-2 EN test files qa1..qa20)
 if [[ -f "${BABI_DIR}/qa1_single-supporting-fact_test.txt" \
-   && -f "${BABI_DIR}/qa2_two-supporting-facts_test.txt" \
-   && -f "${BABI_DIR}/qa11_basic-coreference_test.txt" \
-   && -f "${BABI_DIR}/qa14_time-reasoning_test.txt" ]]; then
-    echo "[skip] bAbI test tasks already extracted"
+   && -f "${BABI_DIR}/qa20_agents-motivations_test.txt" ]]; then
+    echo "[skip] bAbI 20 test tasks already extracted"
 else
     BABI_TGZ="${ARCHIVE_DIR}/babi_tasks_1-20_v1-2.tar.gz"
     download_atomic "https://s3.amazonaws.com/text-datasets/babi_tasks_1-20_v1-2.tar.gz" "${BABI_TGZ}"
     TMP_BABI="${BENCH_DIR}/.tmp_babi"
     rm -rf "${TMP_BABI}"
     mkdir -p "${TMP_BABI}"
-    tar -xzf "${BABI_TGZ}" -C "${TMP_BABI}" \
-        "tasks_1-20_v1-2/en/qa1_single-supporting-fact_test.txt" \
-        "tasks_1-20_v1-2/en/qa2_two-supporting-facts_test.txt" \
-        "tasks_1-20_v1-2/en/qa11_basic-coreference_test.txt" \
-        "tasks_1-20_v1-2/en/qa14_time-reasoning_test.txt"
+    tar -xzf "${BABI_TGZ}" -C "${TMP_BABI}" --wildcards "tasks_1-20_v1-2/en/qa*_test.txt"
     cp -f "${TMP_BABI}/tasks_1-20_v1-2/en/"qa*_test.txt "${BABI_DIR}/"
     rm -rf "${TMP_BABI}"
-    echo "[ok] Extracted bAbI test tasks (qa1, qa2, qa11, qa14)"
+    echo "[ok] Extracted all 20 bAbI test tasks (qa1..qa20)"
 fi
 
 # 6. Suite J — PIQA (Physical Interaction QA, valid split)

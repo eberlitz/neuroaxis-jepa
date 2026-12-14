@@ -274,7 +274,7 @@ pub enum SemanticCategory {
     Unknown,
 }
 
-/// Thematic event action role extracted from an utterance's construction grammar (`M39`, `R-059`, `R-061`).
+/// Thematic event action role extracted from an utterance's construction grammar (`M39`, `M53b`, `R-059`, `R-061`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EpisodeActionRole {
     #[default]
@@ -282,10 +282,61 @@ pub enum EpisodeActionRole {
     Move,
     Acquire,
     Release,
+    Transfer,
+    NegateLocation,
+    UncertainLocation,
+    SpatialRelation,
+    AssignClass,
+    AssignAttribute,
+}
+
+/// Spatial, directional, or size-order cue between two entities (`M53b`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SpatialRelationCue {
+    NorthOf,
+    SouthOf,
+    EastOf,
+    WestOf,
+    Above,
+    Below,
+    LeftOf,
+    RightOf,
+    BiggerThan,
+    FitsInside,
+}
+
+impl SpatialRelationCue {
+    /// Returns the inverse spatial/size relation (`NorthOf <-> SouthOf`, `BiggerThan <-> FitsInside`, etc.).
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::NorthOf => Self::SouthOf,
+            Self::SouthOf => Self::NorthOf,
+            Self::EastOf => Self::WestOf,
+            Self::WestOf => Self::EastOf,
+            Self::Above => Self::Below,
+            Self::Below => Self::Above,
+            Self::LeftOf => Self::RightOf,
+            Self::RightOf => Self::LeftOf,
+            Self::BiggerThan => Self::FitsInside,
+            Self::FitsInside => Self::BiggerThan,
+        }
+    }
+
+    /// Returns `(dx, dy, compass_char)` offset of `subject` relative to `reference` for 2D cues.
+    /// E.g., `"A is north of B"` -> `A = B + (0, +1)` with compass step `'n'` from `B` to `A`.
+    pub const fn delta_2d(self) -> Option<(i32, i32, char)> {
+        match self {
+            Self::NorthOf | Self::Above => Some((0, 1, 'n')),
+            Self::SouthOf | Self::Below => Some((0, -1, 's')),
+            Self::EastOf | Self::RightOf => Some((1, 0, 'e')),
+            Self::WestOf | Self::LeftOf => Some((-1, 0, 'w')),
+            Self::BiggerThan | Self::FitsInside => None,
+        }
+    }
 }
 
 /// Construction-grammar thematic roles & episodic surface bindings attached to an `EpisodicTrace`
-/// (`Fillmore 1968`, `Tulving 1972`, `Goldberg 1995`, `M39`).
+/// (`Fillmore 1968`, `Tulving 1972`, `Goldberg 1995`, `M39`, `M53b`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpisodeRoles {
     #[serde(default)]
@@ -306,6 +357,20 @@ pub struct EpisodeRoles {
     pub temporal_rank: Option<i8>,
     #[serde(default)]
     pub extra_agents: Vec<(ConceptId, String)>,
+    #[serde(default)]
+    pub recipient: Option<ConceptId>,
+    #[serde(default)]
+    pub recipient_surface: Option<String>,
+    #[serde(default)]
+    pub alt_location: Option<ConceptId>,
+    #[serde(default)]
+    pub alt_location_surface: Option<String>,
+    #[serde(default)]
+    pub spatial_rel: Option<SpatialRelationCue>,
+    #[serde(default)]
+    pub attribute: Option<ConceptId>,
+    #[serde(default)]
+    pub attribute_surface: Option<String>,
 }
 
 impl EpisodeRoles {
@@ -317,6 +382,11 @@ impl EpisodeRoles {
             && self.action_role == EpisodeActionRole::Neutral
             && self.temporal_rank.is_none()
             && self.extra_agents.is_empty()
+            && self.recipient.is_none()
+            && self.alt_location.is_none()
+            && self.spatial_rel.is_none()
+            && self.attribute.is_none()
+            && self.attribute_surface.is_none()
     }
 }
 

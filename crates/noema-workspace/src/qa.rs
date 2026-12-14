@@ -1,11 +1,12 @@
 //! Grounded relational, categorical, and episodic Question & Answering over
 //! [`AssociativeMemory`] without hallucinating outside stored relations and episodes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use noema_core::{
     ConceptId, LanguageTag, ModalityId, PartOfSpeech, SemanticCategory, SemanticRelationKind,
-    current_unix_secs, format_relative_duration, normalize_token, singularize_en_lemma,
+    SpatialRelationCue, current_unix_secs, format_relative_duration, normalize_token,
+    singularize_en_lemma,
 };
 use noema_memory::{AssociativeMemory, RelationSource};
 
@@ -18,6 +19,14 @@ fn clean_label(raw: &str) -> String {
 
 fn is_placeholder_definition(def: &str) -> bool {
     def.starts_with("Provisional ") || def.starts_with("Induced ") || def.starts_with("English ")
+}
+
+/// Which slot of a ditransitive transfer event is being queried (`M53b`, `qa5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferAsk {
+    Agent,
+    Object,
+    Recipient,
 }
 
 /// Parsed intent of a natural-language memory query in English or Portuguese.
@@ -98,6 +107,47 @@ pub enum MemoryQueryKind {
         subject_surface: String,
         subject: Option<ConceptId>,
         predicate_cue: String,
+    },
+    HowManyCarrying {
+        agent_surface: String,
+        agent: Option<ConceptId>,
+    },
+    WhatCarrying {
+        agent_surface: String,
+        agent: Option<ConceptId>,
+    },
+    TransferQuery {
+        ask: TransferAsk,
+        agent_surface: Option<String>,
+        object_surface: Option<String>,
+        recipient_surface: Option<String>,
+    },
+    SpatialLookup {
+        reference_surface: String,
+        dir: SpatialRelationCue,
+        subject_is_reference: bool,
+    },
+    VerifySpatialRelation {
+        subject_surface: String,
+        target_surface: String,
+        cue: SpatialRelationCue,
+    },
+    FindPath {
+        from_surface: String,
+        to_surface: String,
+    },
+    AttributeQuery {
+        entity_surface: String,
+        entity: Option<ConceptId>,
+    },
+    WhereWillGo {
+        agent_surface: String,
+        agent: Option<ConceptId>,
+    },
+    WhyDidAction {
+        agent_surface: String,
+        target_surface: String,
+        is_acquire: bool,
     },
 }
 
@@ -347,6 +397,290 @@ pub fn parse_memory_query(
     }
 
     // 1. Episodic recall queries (vision / audio / general).
+    // 1b. M53b General cognitive queries (inventory, ditransitive transfer, spatial/size mental
+    // model, path finding, attribute induction, agent motivation) parsed BEFORE generic handlers.
+    if let Some(rest) = cleaned.strip_prefix("how many objects is ") {
+        if let Some(agent_raw) = rest.strip_suffix(" carrying") {
+            let surf = strip_leading_article(agent_raw.trim(), detect_pt).to_string();
+            if !surf.is_empty() {
+                let agent = resolve_query_target(memory, &query_lang, &surf);
+                return Some((
+                    MemoryQueryKind::HowManyCarrying {
+                        agent_surface: surf,
+                        agent,
+                    },
+                    query_lang,
+                ));
+            }
+        }
+    }
+    if let Some(rest) = cleaned.strip_prefix("what is ") {
+        if let Some(agent_raw) = rest.strip_suffix(" carrying") {
+            let surf = strip_leading_article(agent_raw.trim(), detect_pt).to_string();
+            if !surf.is_empty() {
+                let agent = resolve_query_target(memory, &query_lang, &surf);
+                return Some((
+                    MemoryQueryKind::WhatCarrying {
+                        agent_surface: surf,
+                        agent,
+                    },
+                    query_lang,
+                ));
+            }
+        }
+    }
+    for prefix in ["how do you go from ", "how to go from "] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            if let Some((raw_from, raw_to)) = rest.split_once(" to ") {
+                let from_surface = strip_leading_article(raw_from.trim(), detect_pt).to_string();
+                let to_surface = strip_leading_article(raw_to.trim(), detect_pt).to_string();
+                if !from_surface.is_empty() && !to_surface.is_empty() {
+                    return Some((
+                        MemoryQueryKind::FindPath {
+                            from_surface,
+                            to_surface,
+                        },
+                        query_lang,
+                    ));
+                }
+            }
+        }
+    }
+    // Ditransitive transfer queries (`qa5`): What did X give to Y? / Who did X give O to? / Who gave O (to Y)? / Who received O?
+    if let Some(rest) = cleaned.strip_prefix("what did ") {
+        for sep in [" give to ", " hand to ", " pass to "] {
+            if let Some((raw_a, raw_r)) = rest.split_once(sep) {
+                let a = strip_leading_article(raw_a.trim(), detect_pt).to_string();
+                let r = strip_leading_article(raw_r.trim(), detect_pt).to_string();
+                if !a.is_empty() && !r.is_empty() {
+                    return Some((
+                        MemoryQueryKind::TransferQuery {
+                            ask: TransferAsk::Object,
+                            agent_surface: Some(a),
+                            object_surface: None,
+                            recipient_surface: Some(r),
+                        },
+                        query_lang,
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(rest) = cleaned.strip_prefix("who did ") {
+        if let Some(body) = rest.strip_suffix(" to") {
+            for sep in [" give ", " hand ", " pass "] {
+                if let Some((raw_a, raw_o)) = body.split_once(sep) {
+                    let a = strip_leading_article(raw_a.trim(), detect_pt).to_string();
+                    let o = strip_leading_article(raw_o.trim(), detect_pt).to_string();
+                    if !a.is_empty() && !o.is_empty() {
+                        return Some((
+                            MemoryQueryKind::TransferQuery {
+                                ask: TransferAsk::Recipient,
+                                agent_surface: Some(a),
+                                object_surface: Some(o),
+                                recipient_surface: None,
+                            },
+                            query_lang,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for prefix in ["who gave ", "who handed ", "who passed "] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            if let Some((raw_o, raw_r)) = rest.split_once(" to ") {
+                let o = strip_leading_article(raw_o.trim(), detect_pt).to_string();
+                let r = strip_leading_article(raw_r.trim(), detect_pt).to_string();
+                if !o.is_empty() && !r.is_empty() {
+                    return Some((
+                        MemoryQueryKind::TransferQuery {
+                            ask: TransferAsk::Agent,
+                            agent_surface: None,
+                            object_surface: Some(o),
+                            recipient_surface: Some(r),
+                        },
+                        query_lang,
+                    ));
+                }
+            } else {
+                let o = strip_leading_article(rest.trim(), detect_pt).to_string();
+                if !o.is_empty() {
+                    return Some((
+                        MemoryQueryKind::TransferQuery {
+                            ask: TransferAsk::Agent,
+                            agent_surface: None,
+                            object_surface: Some(o),
+                            recipient_surface: None,
+                        },
+                        query_lang,
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(rest) = cleaned.strip_prefix("who received ") {
+        let o = strip_leading_article(rest.trim(), detect_pt).to_string();
+        if !o.is_empty() {
+            return Some((
+                MemoryQueryKind::TransferQuery {
+                    ask: TransferAsk::Recipient,
+                    agent_surface: None,
+                    object_surface: Some(o),
+                    recipient_surface: None,
+                },
+                query_lang,
+            ));
+        }
+    }
+    // Spatial 2-arg directional lookups (`qa4`: `"What is west of the kitchen?"` / `"What is the bathroom east of?"`)
+    if let Some(rest) = cleaned.strip_prefix("what is ") {
+        for (dir_str, cue) in [
+            ("north", SpatialRelationCue::NorthOf),
+            ("south", SpatialRelationCue::SouthOf),
+            ("east", SpatialRelationCue::EastOf),
+            ("west", SpatialRelationCue::WestOf),
+        ] {
+            let prefix_pat = format!("{dir_str} of ");
+            if let Some(raw_ref) = rest.strip_prefix(&prefix_pat) {
+                let reference_surface = strip_leading_article(raw_ref.trim(), detect_pt).to_string();
+                if !reference_surface.is_empty() {
+                    return Some((
+                        MemoryQueryKind::SpatialLookup {
+                            reference_surface,
+                            dir: cue,
+                            subject_is_reference: false,
+                        },
+                        query_lang,
+                    ));
+                }
+            }
+            let suffix_pat = format!(" {dir_str} of");
+            if let Some(raw_ref) = rest.strip_suffix(&suffix_pat) {
+                let reference_surface = strip_leading_article(raw_ref.trim(), detect_pt).to_string();
+                if !reference_surface.is_empty() {
+                    return Some((
+                        MemoryQueryKind::SpatialLookup {
+                            reference_surface,
+                            dir: cue,
+                            subject_is_reference: true,
+                        },
+                        query_lang,
+                    ));
+                }
+            }
+        }
+    }
+    // Spatial & size polar verification (`qa17`, `qa18`) checked BEFORE generic `VerifyYesNoLocation`
+    if let Some(rest) = cleaned.strip_prefix("does ") {
+        for sep in [" fit in ", " fit inside "] {
+            if let Some((raw_x, raw_y)) = rest.split_once(sep) {
+                let subject_surface = strip_leading_article(raw_x.trim(), detect_pt).to_string();
+                let target_surface = strip_leading_article(raw_y.trim(), detect_pt).to_string();
+                if !subject_surface.is_empty() && !target_surface.is_empty() {
+                    return Some((
+                        MemoryQueryKind::VerifySpatialRelation {
+                            subject_surface,
+                            target_surface,
+                            cue: SpatialRelationCue::FitsInside,
+                        },
+                        query_lang,
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(rest) = cleaned.strip_prefix("is ") {
+        for (sep, cue) in [
+            (" to the left of ", SpatialRelationCue::LeftOf),
+            (" to the right of ", SpatialRelationCue::RightOf),
+            (" left of ", SpatialRelationCue::LeftOf),
+            (" right of ", SpatialRelationCue::RightOf),
+            (" above ", SpatialRelationCue::Above),
+            (" below ", SpatialRelationCue::Below),
+            (" bigger than ", SpatialRelationCue::BiggerThan),
+            (" larger than ", SpatialRelationCue::BiggerThan),
+        ] {
+            if let Some((raw_x, raw_y)) = rest.split_once(sep) {
+                let subject_surface = strip_leading_article(raw_x.trim(), detect_pt).to_string();
+                let target_surface = strip_leading_article(raw_y.trim(), detect_pt).to_string();
+                if !subject_surface.is_empty() && !target_surface.is_empty() {
+                    return Some((
+                        MemoryQueryKind::VerifySpatialRelation {
+                            subject_surface,
+                            target_surface,
+                            cue,
+                        },
+                        query_lang,
+                    ));
+                }
+            }
+        }
+    }
+    // Taxonomic exemplar attribute query (`qa16`: `"What color is Brian?"`)
+    for prefix in ["what color is ", "what colour is "] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            let surf = strip_leading_article(rest.trim(), detect_pt).to_string();
+            if !surf.is_empty() {
+                let entity = resolve_query_target(memory, &query_lang, &surf);
+                return Some((
+                    MemoryQueryKind::AttributeQuery {
+                        entity_surface: surf,
+                        entity,
+                    },
+                    query_lang,
+                ));
+            }
+        }
+    }
+    // Agent motivation queries (`qa20`: `"Where will X go?"`, `"Why did X go to Y?"`, `"Why did X get O?"`)
+    if let Some(rest) = cleaned.strip_prefix("where will ") {
+        if let Some(raw_a) = rest.strip_suffix(" go") {
+            let surf = strip_leading_article(raw_a.trim(), detect_pt).to_string();
+            if !surf.is_empty() {
+                let agent = resolve_query_target(memory, &query_lang, &surf);
+                return Some((
+                    MemoryQueryKind::WhereWillGo {
+                        agent_surface: surf,
+                        agent,
+                    },
+                    query_lang,
+                ));
+            }
+        }
+    }
+    if let Some(rest) = cleaned.strip_prefix("why did ") {
+        if let Some((raw_a, raw_loc)) = rest.split_once(" go to ") {
+            let agent_surface = strip_leading_article(raw_a.trim(), detect_pt).to_string();
+            let target_surface = strip_leading_article(raw_loc.trim(), detect_pt).to_string();
+            if !agent_surface.is_empty() && !target_surface.is_empty() {
+                return Some((
+                    MemoryQueryKind::WhyDidAction {
+                        agent_surface,
+                        target_surface,
+                        is_acquire: false,
+                    },
+                    query_lang,
+                ));
+            }
+        }
+        for sep in [" get ", " grab ", " take ", " pick up "] {
+            if let Some((raw_a, raw_obj)) = rest.split_once(sep) {
+                let agent_surface = strip_leading_article(raw_a.trim(), detect_pt).to_string();
+                let target_surface = strip_leading_article(raw_obj.trim(), detect_pt).to_string();
+                if !agent_surface.is_empty() && !target_surface.is_empty() {
+                    return Some((
+                        MemoryQueryKind::WhyDidAction {
+                            agent_surface,
+                            target_surface,
+                            is_acquire: true,
+                        },
+                        query_lang,
+                    ));
+                }
+            }
+        }
+    }
     for prefix in [
         "what did you see",
         "what have you seen",
@@ -1788,6 +2122,54 @@ pub fn try_answer_memory_query_at(
             *subject,
             predicate_cue,
         ),
+        MemoryQueryKind::HowManyCarrying {
+            agent_surface,
+            agent,
+        } => answer_how_many_carrying(memory, &query_lang, agent_surface, *agent),
+        MemoryQueryKind::WhatCarrying {
+            agent_surface,
+            agent,
+        } => answer_what_carrying(memory, &query_lang, agent_surface, *agent),
+        MemoryQueryKind::TransferQuery {
+            ask,
+            agent_surface,
+            object_surface,
+            recipient_surface,
+        } => answer_transfer_query(
+            memory,
+            &query_lang,
+            *ask,
+            agent_surface.as_deref(),
+            object_surface.as_deref(),
+            recipient_surface.as_deref(),
+        ),
+        MemoryQueryKind::SpatialLookup {
+            reference_surface,
+            dir,
+            subject_is_reference,
+        } => answer_spatial_lookup(memory, &query_lang, reference_surface, *dir, *subject_is_reference),
+        MemoryQueryKind::VerifySpatialRelation {
+            subject_surface,
+            target_surface,
+            cue,
+        } => answer_verify_spatial_relation(memory, &query_lang, subject_surface, target_surface, *cue),
+        MemoryQueryKind::FindPath {
+            from_surface,
+            to_surface,
+        } => answer_find_path(memory, &query_lang, from_surface, to_surface),
+        MemoryQueryKind::AttributeQuery {
+            entity_surface,
+            entity,
+        } => answer_attribute_query(memory, &query_lang, entity_surface, *entity),
+        MemoryQueryKind::WhereWillGo {
+            agent_surface,
+            agent,
+        } => answer_where_will_go(memory, &query_lang, agent_surface, *agent),
+        MemoryQueryKind::WhyDidAction {
+            agent_surface,
+            target_surface,
+            is_acquire,
+        } => answer_why_did_action(memory, &query_lang, agent_surface, target_surface, *is_acquire),
     };
     Some(res)
 }
@@ -2492,6 +2874,68 @@ fn answer_verify_yes_no_location(
         };
     }
 
+    // M53b Epistemic negation & disjunctive uncertainty check (`qa9`, `qa10`)
+    let cur_doc = memory.current_document_seq();
+    let ep_state = if cur_doc > 0 {
+        crate::reasoning::trace_episodic_world_state_with_doc_filter(memory, lang, Some(cur_doc))
+    } else {
+        crate::reasoning::trace_episodic_world_state_in_lang(memory, lang)
+    };
+    let mut ent_cands = ent_targets.clone();
+    if let Some(&scid) = ep_state
+        .surface_to_entity
+        .get(&entity_surface.trim().to_ascii_lowercase())
+    {
+        if !ent_cands.contains(&scid) {
+            ent_cands.push(scid);
+        }
+    }
+    for &ec in &ent_cands {
+        if let Some(disj) = ep_state.disjunctive_locations.get(&ec) {
+            if !disj.is_empty() {
+                let in_disj = disj.iter().any(|(dc, ds)| {
+                    loc.is_some_and(|l| memory.canonical_id(l) == *dc)
+                        || loc_targets.contains(dc)
+                        || ds
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(&loc_low))
+                });
+                let answer = if in_disj {
+                    format!("maybe, {ent_lbl} could be in {loc_lbl}.")
+                } else {
+                    format!("no, {ent_lbl} is not in {loc_lbl}.")
+                };
+                return MemoryQaResult {
+                    kind,
+                    answer,
+                    active_concepts: vec![(ent_cid, 1.0)],
+                    target_concept: Some(ent_cid),
+                    grounded: true,
+                };
+            }
+        }
+        let is_excluded = ep_state
+            .excluded_locations
+            .get(&ec)
+            .is_some_and(|set| {
+                loc.is_some_and(|l| set.contains(&memory.canonical_id(l)))
+                    || loc_targets.iter().any(|lt| set.contains(lt))
+            })
+            || ep_state
+                .excluded_location_surfaces
+                .get(&ec)
+                .is_some_and(|sset| sset.contains(&loc_low));
+        if is_excluded {
+            return MemoryQaResult {
+                kind,
+                answer: format!("no, {ent_lbl} is not in {loc_lbl}."),
+                active_concepts: vec![(ent_cid, 1.0)],
+                target_concept: Some(ent_cid),
+                grounded: true,
+            };
+        }
+    }
+
     // Static LocatedIn fallback when no episodic trace exists.
     let static_locs: Vec<ConceptId> = memory
         .all_relations_for(ent_cid)
@@ -2715,11 +3159,525 @@ fn answer_predicative_query(
     }
 }
 
+fn current_doc_or_full_state(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+) -> crate::reasoning::EpisodicWorldState {
+    let cur_doc = memory.current_document_seq();
+    if cur_doc > 0 {
+        crate::reasoning::trace_episodic_world_state_with_doc_filter(memory, lang, Some(cur_doc))
+    } else {
+        crate::reasoning::trace_episodic_world_state_in_lang(memory, lang)
+    }
+}
+
+fn resolve_agent_cids_in_state(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    state: &crate::reasoning::EpisodicWorldState,
+    agent_surface: &str,
+    agent: Option<ConceptId>,
+) -> Vec<ConceptId> {
+    let mut cands = resolve_all_query_targets(memory, lang, agent_surface);
+    if let Some(a) = agent {
+        let c = memory.canonical_id(a);
+        if !cands.contains(&c) {
+            cands.insert(0, c);
+        }
+    }
+    if let Some(&scid) = state
+        .surface_to_entity
+        .get(&agent_surface.trim().to_ascii_lowercase())
+    {
+        if !cands.contains(&scid) {
+            cands.insert(0, scid);
+        }
+    }
+    cands
+}
+
+fn answer_how_many_carrying(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    agent_surface: &str,
+    agent: Option<ConceptId>,
+) -> MemoryQaResult {
+    let kind = MemoryQueryKind::HowManyCarrying {
+        agent_surface: agent_surface.to_string(),
+        agent,
+    };
+    let state = current_doc_or_full_state(memory, lang);
+    let cands = resolve_agent_cids_in_state(memory, lang, &state, agent_surface, agent);
+    let count = state
+        .held_by
+        .values()
+        .filter(|holder| cands.contains(holder))
+        .count();
+    let word = match count {
+        0 => "none",
+        1 => "one",
+        2 => "two",
+        3 => "three",
+        4 => "four",
+        5 => "five",
+        _ => "many",
+    };
+    MemoryQaResult {
+        kind,
+        answer: format!("{agent_surface} is carrying {word}."),
+        active_concepts: cands.into_iter().take(2).map(|c| (c, 1.0)).collect(),
+        target_concept: agent,
+        grounded: true,
+    }
+}
+
+fn answer_what_carrying(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    agent_surface: &str,
+    agent: Option<ConceptId>,
+) -> MemoryQaResult {
+    let kind = MemoryQueryKind::WhatCarrying {
+        agent_surface: agent_surface.to_string(),
+        agent,
+    };
+    let state = current_doc_or_full_state(memory, lang);
+    let cands = resolve_agent_cids_in_state(memory, lang, &state, agent_surface, agent);
+    let mut held: Vec<String> = state
+        .held_by
+        .iter()
+        .filter(|(_, holder)| cands.contains(holder))
+        .map(|(&obj_cid, _)| {
+            state
+                .object_surfaces
+                .get(&obj_cid)
+                .cloned()
+                .unwrap_or_else(|| clean_label(&memory.label_for(obj_cid, lang)))
+        })
+        .collect();
+    held.sort();
+    held.dedup();
+    let answer = if held.is_empty() {
+        format!("{agent_surface} is carrying nothing.")
+    } else {
+        format!("{agent_surface} is carrying {}.", held.join(", "))
+    };
+    MemoryQaResult {
+        kind,
+        answer,
+        active_concepts: cands.into_iter().take(2).map(|c| (c, 1.0)).collect(),
+        target_concept: agent,
+        grounded: true,
+    }
+}
+
+fn answer_transfer_query(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    ask: TransferAsk,
+    agent_surface: Option<&str>,
+    object_surface: Option<&str>,
+    recipient_surface: Option<&str>,
+) -> MemoryQaResult {
+    let kind = MemoryQueryKind::TransferQuery {
+        ask,
+        agent_surface: agent_surface.map(str::to_string),
+        object_surface: object_surface.map(str::to_string),
+        recipient_surface: recipient_surface.map(str::to_string),
+    };
+    let state = current_doc_or_full_state(memory, lang);
+    let hit = state.transfers.iter().rev().find(|ev| {
+        agent_surface.is_none_or(|a| ev.agent_surface.eq_ignore_ascii_case(a))
+            && object_surface.is_none_or(|o| ev.object_surface.eq_ignore_ascii_case(o))
+            && recipient_surface.is_none_or(|r| ev.recipient_surface.eq_ignore_ascii_case(r))
+    });
+    if let Some(ev) = hit {
+        let (val, cid_opt) = match ask {
+            TransferAsk::Agent => (ev.agent_surface.clone(), ev.agent),
+            TransferAsk::Object => (ev.object_surface.clone(), ev.object),
+            TransferAsk::Recipient => (ev.recipient_surface.clone(), ev.recipient),
+        };
+        return MemoryQaResult {
+            kind,
+            answer: val,
+            active_concepts: cid_opt.into_iter().map(|c| (c, 1.0)).collect(),
+            target_concept: cid_opt,
+            grounded: true,
+        };
+    }
+    MemoryQaResult {
+        kind,
+        answer: "I have no grounded record of that transfer.".to_string(),
+        active_concepts: Vec::new(),
+        target_concept: None,
+        grounded: false,
+    }
+}
+
+fn answer_spatial_lookup(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    reference_surface: &str,
+    dir: SpatialRelationCue,
+    subject_is_reference: bool,
+) -> MemoryQaResult {
+    let kind = MemoryQueryKind::SpatialLookup {
+        reference_surface: reference_surface.to_string(),
+        dir,
+        subject_is_reference,
+    };
+    let state = current_doc_or_full_state(memory, lang);
+    // "What is the bathroom east of?" -> bathroom is East of X <=> X is West of bathroom
+    let lookup_dir = if subject_is_reference {
+        dir.opposite()
+    } else {
+        dir
+    };
+    if let Some(ans) = state.spatial.direct_neighbor(reference_surface, lookup_dir) {
+        let target = resolve_query_target(memory, lang, &ans);
+        return MemoryQaResult {
+            kind,
+            answer: ans,
+            active_concepts: target.into_iter().map(|c| (c, 1.0)).collect(),
+            target_concept: target,
+            grounded: true,
+        };
+    }
+    MemoryQaResult {
+        kind,
+        answer: format!("I have no grounded spatial record for {reference_surface}."),
+        active_concepts: Vec::new(),
+        target_concept: None,
+        grounded: false,
+    }
+}
+
+fn answer_verify_spatial_relation(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    subject_surface: &str,
+    target_surface: &str,
+    cue: SpatialRelationCue,
+) -> MemoryQaResult {
+    let kind = MemoryQueryKind::VerifySpatialRelation {
+        subject_surface: subject_surface.to_string(),
+        target_surface: target_surface.to_string(),
+        cue,
+    };
+    let state = current_doc_or_full_state(memory, lang);
+    let verdict: Option<bool> = match cue {
+        SpatialRelationCue::BiggerThan => {
+            state.spatial.is_bigger_than(subject_surface, target_surface)
+        }
+        SpatialRelationCue::FitsInside => {
+            state.spatial.is_bigger_than(target_surface, subject_surface)
+        }
+        other => state
+            .spatial
+            .relative_coords(subject_surface, target_surface)
+            .map(|(dx, dy)| match other {
+                SpatialRelationCue::LeftOf | SpatialRelationCue::WestOf => dx < 0,
+                SpatialRelationCue::RightOf | SpatialRelationCue::EastOf => dx > 0,
+                SpatialRelationCue::Above | SpatialRelationCue::NorthOf => dy > 0,
+                SpatialRelationCue::Below | SpatialRelationCue::SouthOf => dy < 0,
+                SpatialRelationCue::BiggerThan | SpatialRelationCue::FitsInside => false,
+            }),
+    };
+    if let Some(is_true) = verdict {
+        return MemoryQaResult {
+            kind,
+            answer: if is_true {
+                "yes.".to_string()
+            } else {
+                "no.".to_string()
+            },
+            active_concepts: Vec::new(),
+            target_concept: None,
+            grounded: true,
+        };
+    }
+    MemoryQaResult {
+        kind,
+        answer: "I do not have grounded spatial evidence for that relation.".to_string(),
+        active_concepts: Vec::new(),
+        target_concept: None,
+        grounded: false,
+    }
+}
+
+fn answer_find_path(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    from_surface: &str,
+    to_surface: &str,
+) -> MemoryQaResult {
+    let kind = MemoryQueryKind::FindPath {
+        from_surface: from_surface.to_string(),
+        to_surface: to_surface.to_string(),
+    };
+    let state = current_doc_or_full_state(memory, lang);
+    if let Some(steps) = state.spatial.shortest_compass_path(from_surface, to_surface) {
+        let path_str: String = steps
+            .iter()
+            .map(char::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        return MemoryQaResult {
+            kind,
+            answer: path_str,
+            active_concepts: Vec::new(),
+            target_concept: None,
+            grounded: true,
+        };
+    }
+    MemoryQaResult {
+        kind,
+        answer: format!("I do not know a path from {from_surface} to {to_surface}."),
+        active_concepts: Vec::new(),
+        target_concept: None,
+        grounded: false,
+    }
+}
+
+fn answer_attribute_query(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    entity_surface: &str,
+    entity: Option<ConceptId>,
+) -> MemoryQaResult {
+    let kind = MemoryQueryKind::AttributeQuery {
+        entity_surface: entity_surface.to_string(),
+        entity,
+    };
+    let state = current_doc_or_full_state(memory, lang);
+    let key = entity_surface.trim().to_ascii_lowercase();
+    // 1. Direct observed attribute
+    if let Some(attrs) = state.entity_attributes.get(&key) {
+        if let Some(latest) = attrs.last() {
+            return MemoryQaResult {
+                kind,
+                answer: format!("{entity_surface} is {latest}."),
+                active_concepts: entity.into_iter().map(|c| (c, 1.0)).collect(),
+                target_concept: entity,
+                grounded: true,
+            };
+        }
+    }
+    // 2. Taxonomic exemplar induction across peers of the same class (`Osherson et al. 1990`, `qa16`)
+    if let Some(cls) = state.entity_classes.get(&key) {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for (peer, peer_cls) in &state.entity_classes {
+            if peer != &key && peer_cls == cls {
+                if let Some(attrs) = state.entity_attributes.get(peer) {
+                    for a in attrs {
+                        *counts.entry(a.as_str()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        if let Some((&best_attr, _)) = counts
+            .iter()
+            .max_by(|(a1, c1), (a2, c2)| c1.cmp(c2).then_with(|| a2.cmp(a1)))
+        {
+            return MemoryQaResult {
+                kind,
+                answer: format!("{entity_surface} is {best_attr}."),
+                active_concepts: entity.into_iter().map(|c| (c, 1.0)).collect(),
+                target_concept: entity,
+                grounded: true,
+            };
+        }
+    }
+    MemoryQaResult {
+        kind,
+        answer: format!("I do not know the attribute of {entity_surface}."),
+        active_concepts: entity.into_iter().map(|c| (c, 0.8)).collect(),
+        target_concept: entity,
+        grounded: false,
+    }
+}
+
+fn answer_where_will_go(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    agent_surface: &str,
+    agent: Option<ConceptId>,
+) -> MemoryQaResult {
+    let kind = MemoryQueryKind::WhereWillGo {
+        agent_surface: agent_surface.to_string(),
+        agent,
+    };
+    let state = current_doc_or_full_state(memory, lang);
+    let key = agent_surface.trim().to_ascii_lowercase();
+    if let Some(st) = state.agent_states.get(&key) {
+        // 1. Episodic learned habit `state -> destination`
+        if let Some(dest) = state.state_to_destination.get(st) {
+            return MemoryQaResult {
+                kind,
+                answer: format!("{agent_surface} will go to the {dest}."),
+                active_concepts: agent.into_iter().map(|c| (c, 1.0)).collect(),
+                target_concept: agent,
+                grounded: true,
+            };
+        }
+        // 2. General semantic memory graph traversal (`state --[Causes / LocatedIn / UsedFor]--> Location`)
+        if let Some(st_cid) = resolve_query_target(memory, lang, st) {
+            for (rel_kind, tgt, _) in memory.relations_for(st_cid) {
+                if matches!(
+                    rel_kind,
+                    SemanticRelationKind::Causes
+                        | SemanticRelationKind::LocatedIn
+                        | SemanticRelationKind::UsedFor
+                ) && memory
+                    .concept(tgt)
+                    .is_some_and(|n| n.category == SemanticCategory::Location)
+                {
+                    let dest = clean_label(&memory.label_for(tgt, lang));
+                    return MemoryQaResult {
+                        kind,
+                        answer: format!("{agent_surface} will go to the {dest}."),
+                        active_concepts: vec![(st_cid, 1.0), (tgt, 0.9)],
+                        target_concept: Some(tgt),
+                        grounded: true,
+                    };
+                }
+            }
+        }
+    }
+    MemoryQaResult {
+        kind,
+        answer: format!("I do not know where {agent_surface} will go."),
+        active_concepts: agent.into_iter().map(|c| (c, 0.8)).collect(),
+        target_concept: agent,
+        grounded: false,
+    }
+}
+
+fn answer_why_did_action(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    agent_surface: &str,
+    target_surface: &str,
+    is_acquire: bool,
+) -> MemoryQaResult {
+    let kind = MemoryQueryKind::WhyDidAction {
+        agent_surface: agent_surface.to_string(),
+        target_surface: target_surface.to_string(),
+        is_acquire,
+    };
+    let state = current_doc_or_full_state(memory, lang);
+    let a_low = agent_surface.trim().to_ascii_lowercase();
+    let t_low = target_surface.trim().to_ascii_lowercase();
+    let reason = if is_acquire {
+        state
+            .last_acquire_reason
+            .get(&(a_low.clone(), t_low))
+            .or_else(|| state.agent_states.get(&a_low))
+    } else {
+        state
+            .last_move_reason
+            .get(&(a_low.clone(), t_low))
+            .or_else(|| state.agent_states.get(&a_low))
+    };
+    if let Some(st) = reason {
+        return MemoryQaResult {
+            kind,
+            answer: format!("because {agent_surface} is {st}."),
+            active_concepts: Vec::new(),
+            target_concept: None,
+            grounded: true,
+        };
+    }
+    MemoryQaResult {
+        kind,
+        answer: format!("I do not know why {agent_surface} did that."),
+        active_concepts: Vec::new(),
+        target_concept: None,
+        grounded: false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use noema_core::{SemanticRelationKind, deterministic_unit_vec, stable_hash};
     use noema_memory::{SleepConfig, seed_english_lexicon};
+
+    #[test]
+    fn m53b_babi20_cognitive_primitives_and_episode_roles_serde_compat() {
+        use noema_core::{EpisodeActionRole, EpisodeRoles, SpatialRelationCue};
+
+        // 1. Backwards-compatible JSON deserialization of legacy EpisodeRoles without M53b fields
+        let legacy_json = r#"{"agent":1,"agent_surface":"john","action_role":"Move"}"#;
+        let parsed: EpisodeRoles = serde_json::from_str(legacy_json).expect("legacy roles serde");
+        assert_eq!(parsed.agent, Some(ConceptId(1)));
+        assert_eq!(parsed.action_role, EpisodeActionRole::Move);
+        assert!(parsed.recipient.is_none());
+        assert!(parsed.spatial_rel.is_none());
+        assert!(parsed.attribute.is_none());
+
+        // 2. SpatialMentalModel 2D offsets, path-finding BFS, and transitive size DAG
+        let mut sm = crate::reasoning::SpatialMentalModel::default();
+        sm.record("bedroom", SpatialRelationCue::NorthOf, "hallway");
+        sm.record("bathroom", SpatialRelationCue::NorthOf, "bedroom");
+        assert_eq!(
+            sm.direct_neighbor("hallway", SpatialRelationCue::NorthOf).as_deref(),
+            Some("bedroom")
+        );
+        assert_eq!(
+            sm.shortest_compass_path("bathroom", "hallway"),
+            Some(vec!['s', 's'])
+        );
+        sm.record("red square", SpatialRelationCue::Below, "blue square");
+        sm.record("red square", SpatialRelationCue::LeftOf, "pink rectangle");
+        let (dx, dy) = sm
+            .relative_coords("blue square", "pink rectangle")
+            .expect("2d coords");
+        assert!(dx < 0 && dy > 0, "expected dx<0, dy>0 got ({dx},{dy})");
+
+        sm.record("suitcase", SpatialRelationCue::FitsInside, "box");
+        sm.record("chocolate", SpatialRelationCue::FitsInside, "suitcase");
+        assert_eq!(sm.is_bigger_than("box", "chocolate"), Some(true));
+        assert_eq!(sm.is_bigger_than("chocolate", "box"), Some(false));
+
+        // 3. Plural anaphora in DiscourseMemory (`qa13`)
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let john = mem
+            .insert_concept(
+                SemanticCategory::LivingBeing,
+                PartOfSpeech::Noun,
+                Some("john".into()),
+                deterministic_unit_vec(901, 32),
+                None,
+                0,
+            )
+            .expect("john");
+        mem.bind_lexeme_hebbian("john", en.clone(), john, 0.95);
+        let mary = mem
+            .insert_concept(
+                SemanticCategory::LivingBeing,
+                PartOfSpeech::Noun,
+                Some("mary".into()),
+                deterministic_unit_vec(902, 32),
+                None,
+                0,
+            )
+            .expect("mary");
+        mem.bind_lexeme_hebbian("mary", en.clone(), mary, 0.95);
+        let mut dm = crate::discourse::DiscourseMemory::default();
+        let group_roles = EpisodeRoles {
+            agent: Some(mary),
+            agent_surface: Some("mary".into()),
+            extra_agents: vec![(john, "john".into())],
+            action_role: EpisodeActionRole::Move,
+            ..EpisodeRoles::default()
+        };
+        dm.observe_active_with_roles(&mem, &[(john, 1.0), (mary, 1.0)], Some(&group_roles), &en);
+        let (rewritten, binds) = dm.resolve_pronouns_in_clause("Then they went to the bathroom.", &en);
+        assert_eq!(rewritten, "Then john and mary went to the bathroom.");
+        assert_eq!(binds.len(), 2);
+    }
 
     #[test]
     fn relational_qa_walks_multi_hop_in_en_and_pt_without_hallucinating_unknown() {

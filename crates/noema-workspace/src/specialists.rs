@@ -3,8 +3,8 @@
 
 use noema_core::{
     CategoryId, CognitiveAction, ConceptId, EpisodeActionRole, EpisodeRoles, LanguageTag,
-    PartOfSpeech, SemanticCategory, SemanticRelationKind, SensoryInput, blend_unit_vecs,
-    cosine_similarity, l2_norm, l2_normalize, tokenize_words,
+    PartOfSpeech, SemanticCategory, SemanticRelationKind, SensoryInput, SpatialRelationCue,
+    blend_unit_vecs, cosine_similarity, l2_norm, l2_normalize, tokenize_words,
 };
 use crate::frame_learner::{SyntacticFrameLearner, extract_frame_features};
 
@@ -2155,6 +2155,20 @@ fn classify_construction_verb(
 ) -> EpisodeActionRole {
     if matches!(
         tok,
+        "give"
+            | "gave"
+            | "hand"
+            | "handed"
+            | "pass"
+            | "passed"
+            | "deu"
+            | "entregou"
+            | "passou"
+    ) {
+        return EpisodeActionRole::Transfer;
+    }
+    if matches!(
+        tok,
         "drop"
             | "dropped"
             | "discard"
@@ -2297,7 +2311,55 @@ pub(crate) fn extract_episode_roles(
         }
     }
 
-    // Negated clauses (`no longer`, `not`, `never`, `não`) do not assert positive movement/possession.
+    let cid_at = |idx: usize| -> Option<ConceptId> {
+        resolved_ids
+            .get(idx)
+            .copied()
+            .flatten()
+            .map(|(c, _)| memory.canonical_id(c))
+            .or_else(|| {
+                tokens.get(idx).and_then(|t| {
+                    memory
+                        .resolve_lexeme(lang, t)
+                        .first()
+                        .map(|&(c, _)| memory.canonical_id(c))
+                })
+            })
+    };
+
+    let clean_np_surface = |slice: &[String]| -> (String, Option<ConceptId>) {
+        let mut start = 0usize;
+        while start < slice.len()
+            && matches!(
+                slice[start].as_str(),
+                "the" | "a" | "an" | "o" | "os" | "as" | "um" | "uma"
+            )
+        {
+            start += 1;
+        }
+        let mut end = slice.len();
+        while end > start && is_role_discourse_or_temporal_skip(&slice[end - 1]) {
+            end -= 1;
+        }
+        if start >= end {
+            return (String::new(), None);
+        }
+        let surf = slice[start..end].join(" ");
+        let head_cid = memory
+            .resolve_lexeme(lang, &surf)
+            .first()
+            .map(|&(c, _)| memory.canonical_id(c))
+            .or_else(|| {
+                memory
+                    .resolve_lexeme(lang, &slice[end - 1])
+                    .first()
+                    .map(|&(c, _)| memory.canonical_id(c))
+            });
+        (surf, head_cid)
+    };
+
+    // Negated clauses (`no longer`, `not`, `never`, `não`) either assert a negated location (`qa9`)
+    // or do not assert positive movement/possession.
     let is_negated = tokens.iter().any(|t| {
         matches!(
             t.as_str(),
@@ -2307,7 +2369,158 @@ pub(crate) fn extract_episode_roles(
         .windows(2)
         .any(|w| w[0] == "no" && w[1] == "longer");
     if is_negated {
+        if let Some(cop_idx) = tokens.iter().position(|t| {
+            matches!(
+                t.as_str(),
+                "is" | "was" | "are" | "were" | "está" | "esta" | "estava"
+            )
+        }) {
+            if cop_idx >= 1 {
+                if let Some(prep_rel) = tokens[cop_idx + 1..]
+                    .iter()
+                    .position(|t| matches!(t.as_str(), "in" | "at" | "inside" | "em" | "no" | "na"))
+                {
+                    let prep_idx = cop_idx + 1 + prep_rel;
+                    let (subj_surf, subj_cid) = clean_np_surface(&tokens[..cop_idx]);
+                    let (loc_surf, loc_cid) = clean_np_surface(&tokens[prep_idx + 1..]);
+                    if !subj_surf.is_empty() && !loc_surf.is_empty() {
+                        roles.action_role = EpisodeActionRole::NegateLocation;
+                        roles.agent = subj_cid.or_else(|| cid_at(cop_idx - 1));
+                        roles.agent_surface = Some(subj_surf);
+                        roles.location = loc_cid.or_else(|| cid_at(tokens.len() - 1));
+                        roles.location_surface = Some(loc_surf);
+                        return roles;
+                    }
+                }
+            }
+        }
         return roles;
+    }
+
+    // 1. Spatial / directional / size-order relations (`qa4`, `qa17`, `qa18`, `qa19`),
+    // preserving full multi-word noun phrases (`"pink rectangle"`, `"box of chocolates"`).
+    if let Some(fits_idx) = tokens.iter().position(|t| t == "fits" || t == "fit") {
+        if fits_idx >= 1
+            && fits_idx + 2 < tokens.len()
+            && matches!(tokens[fits_idx + 1].as_str(), "inside" | "in")
+        {
+            let (x_surf, x_cid) = clean_np_surface(&tokens[..fits_idx]);
+            let (y_surf, y_cid) = clean_np_surface(&tokens[fits_idx + 2..]);
+            if !x_surf.is_empty() && !y_surf.is_empty() {
+                roles.action_role = EpisodeActionRole::SpatialRelation;
+                roles.spatial_rel = Some(SpatialRelationCue::FitsInside);
+                roles.agent = x_cid;
+                roles.agent_surface = Some(x_surf);
+                roles.location = y_cid;
+                roles.location_surface = Some(y_surf);
+                return roles;
+            }
+        }
+    }
+    if let Some(cop_idx) = tokens
+        .iter()
+        .position(|t| matches!(t.as_str(), "is" | "was" | "are" | "were"))
+    {
+        if cop_idx >= 1 && cop_idx + 2 < tokens.len() {
+            let rhs = &tokens[cop_idx + 1..];
+            let spatial_match: Option<(SpatialRelationCue, usize)> = if rhs.len() >= 3
+                && rhs[1] == "of"
+                && matches!(rhs[0].as_str(), "north" | "south" | "east" | "west")
+            {
+                let cue = match rhs[0].as_str() {
+                    "north" => SpatialRelationCue::NorthOf,
+                    "south" => SpatialRelationCue::SouthOf,
+                    "east" => SpatialRelationCue::EastOf,
+                    _ => SpatialRelationCue::WestOf,
+                };
+                Some((cue, 2))
+            } else if rhs.len() >= 5
+                && rhs[0] == "to"
+                && rhs[1] == "the"
+                && matches!(rhs[2].as_str(), "left" | "right")
+                && rhs[3] == "of"
+            {
+                let cue = if rhs[2] == "left" {
+                    SpatialRelationCue::LeftOf
+                } else {
+                    SpatialRelationCue::RightOf
+                };
+                Some((cue, 4))
+            } else if rhs.len() >= 3
+                && matches!(rhs[0].as_str(), "left" | "right")
+                && rhs[1] == "of"
+            {
+                let cue = if rhs[0] == "left" {
+                    SpatialRelationCue::LeftOf
+                } else {
+                    SpatialRelationCue::RightOf
+                };
+                Some((cue, 2))
+            } else if rhs.len() >= 2 && matches!(rhs[0].as_str(), "above" | "below") {
+                let cue = if rhs[0] == "above" {
+                    SpatialRelationCue::Above
+                } else {
+                    SpatialRelationCue::Below
+                };
+                Some((cue, 1))
+            } else if rhs.len() >= 3
+                && matches!(rhs[0].as_str(), "bigger" | "larger")
+                && rhs[1] == "than"
+            {
+                Some((SpatialRelationCue::BiggerThan, 2))
+            } else {
+                None
+            };
+
+            if let Some((cue, y_offset)) = spatial_match {
+                let (x_surf, x_cid) = clean_np_surface(&tokens[..cop_idx]);
+                let (y_surf, y_cid) = clean_np_surface(&rhs[y_offset..]);
+                if !x_surf.is_empty() && !y_surf.is_empty() {
+                    roles.action_role = EpisodeActionRole::SpatialRelation;
+                    roles.spatial_rel = Some(cue);
+                    roles.agent = x_cid;
+                    roles.agent_surface = Some(x_surf);
+                    roles.location = y_cid;
+                    roles.location_surface = Some(y_surf);
+                    return roles;
+                }
+            }
+
+            // 2. Disjunctive / uncertain location (`qa10`: `"Bill is either in the school or the office"`).
+            if rhs.first().is_some_and(|t| t == "either") {
+                if let Some(or_pos) = rhs.iter().position(|t| t == "or") {
+                    if or_pos >= 2 && or_pos + 1 < rhs.len() {
+                        let mut l1_slice = &rhs[1..or_pos];
+                        if l1_slice
+                            .first()
+                            .is_some_and(|t| matches!(t.as_str(), "in" | "at" | "inside"))
+                        {
+                            l1_slice = &l1_slice[1..];
+                        }
+                        let mut l2_slice = &rhs[or_pos + 1..];
+                        if l2_slice
+                            .first()
+                            .is_some_and(|t| matches!(t.as_str(), "in" | "at" | "inside"))
+                        {
+                            l2_slice = &l2_slice[1..];
+                        }
+                        let (subj_surf, subj_cid) = clean_np_surface(&tokens[..cop_idx]);
+                        let (l1_surf, l1_cid) = clean_np_surface(l1_slice);
+                        let (l2_surf, l2_cid) = clean_np_surface(l2_slice);
+                        if !subj_surf.is_empty() && !l1_surf.is_empty() && !l2_surf.is_empty() {
+                            roles.action_role = EpisodeActionRole::UncertainLocation;
+                            roles.agent = subj_cid.or_else(|| cid_at(cop_idx - 1));
+                            roles.agent_surface = Some(subj_surf);
+                            roles.location = l1_cid;
+                            roles.location_surface = Some(l1_surf);
+                            roles.alt_location = l2_cid;
+                            roles.alt_location_surface = Some(l2_surf);
+                            return roles;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Locate main predicate verb (must follow at least one non-skip subject token).
@@ -2328,25 +2541,42 @@ pub(crate) fn extract_episode_roles(
     }
 
     let Some((verb_idx, action_role)) = verb_match else {
+        // 6. Copular class membership (`"Lily is a swan"`, `qa16`) or bare 1-word attribute/state
+        // (`"Bernhard is white"`, `"Jason is thirsty"`, `qa16`/`qa20`) — leaves `"afraid of ..."` (`qa15`) untouched.
+        if let Some(cop_idx) = tokens
+            .iter()
+            .position(|t| matches!(t.as_str(), "is" | "was" | "é" | "era"))
+        {
+            if cop_idx >= 1 && cop_idx + 1 < tokens.len() {
+                let rhs = &tokens[cop_idx + 1..];
+                let (subj_surf, subj_cid) = clean_np_surface(&tokens[..cop_idx]);
+                if !subj_surf.is_empty() {
+                    if rhs.len() >= 2
+                        && rhs.len() <= 3
+                        && matches!(rhs[0].as_str(), "a" | "an" | "um" | "uma")
+                    {
+                        let (cls_surf, cls_cid) = clean_np_surface(&rhs[1..]);
+                        if !cls_surf.is_empty() {
+                            roles.action_role = EpisodeActionRole::AssignClass;
+                            roles.agent = subj_cid.or_else(|| cid_at(cop_idx - 1));
+                            roles.agent_surface = Some(subj_surf);
+                            roles.attribute = cls_cid;
+                            roles.attribute_surface = Some(cls_surf);
+                        }
+                    } else if rhs.len() == 1 && !is_role_discourse_or_temporal_skip(&rhs[0]) {
+                        let attr_surf = rhs[0].clone();
+                        roles.action_role = EpisodeActionRole::AssignAttribute;
+                        roles.agent = subj_cid.or_else(|| cid_at(cop_idx - 1));
+                        roles.agent_surface = Some(subj_surf);
+                        roles.attribute = cid_at(cop_idx + 1);
+                        roles.attribute_surface = Some(attr_surf);
+                    }
+                }
+            }
+        }
         return roles;
     };
     roles.action_role = action_role;
-
-    let cid_at = |idx: usize| -> Option<ConceptId> {
-        resolved_ids
-            .get(idx)
-            .copied()
-            .flatten()
-            .map(|(c, _)| memory.canonical_id(c))
-            .or_else(|| {
-                tokens.get(idx).and_then(|t| {
-                    memory
-                        .resolve_lexeme(lang, t)
-                        .first()
-                        .map(|&(c, _)| memory.canonical_id(c))
-                })
-            })
-    };
 
     // Agent(s): handle coordinated compound subjects (`"John and Mary travelled..."`,
     // `"João e Maria foram..."`) by splitting `0..verb_idx` on coordinating conjunctions and
@@ -2397,6 +2627,41 @@ pub(crate) fn extract_episode_roles(
                 break;
             }
         }
+    }
+
+    // Ditransitive Transfer (`"Fred gave the football to Jeff"`, `qa5`, `qa7`):
+    // Extract object (between verb and `"to"`/`"para"`) and recipient (after `"to"`/`"para"`),
+    // and SKIP the `Location` loop so `"to Jeff"` is never parsed as a location.
+    if action_role == EpisodeActionRole::Transfer {
+        if let Some(to_rel) = tokens[verb_idx + 1..]
+            .iter()
+            .position(|t| matches!(t.as_str(), "to" | "para"))
+        {
+            let to_idx = verb_idx + 1 + to_rel;
+            let (obj_surf, obj_cid) = clean_np_surface(&tokens[verb_idx + 1..to_idx]);
+            // Take the immediate recipient head noun after `"to"`/`"para"` (skipping articles),
+            // avoiding any trailing discourse cues appended after sentence punctuation (e.g. `"passed"` -> `"success"`).
+            let mut rec_idx = to_idx + 1;
+            while rec_idx < tokens.len()
+                && matches!(
+                    tokens[rec_idx].as_str(),
+                    "the" | "a" | "an" | "o" | "os" | "as" | "um" | "uma"
+                )
+            {
+                rec_idx += 1;
+            }
+            if !obj_surf.is_empty() {
+                roles.object = obj_cid.or_else(|| {
+                    (verb_idx + 1..to_idx).rev().find_map(cid_at)
+                });
+                roles.object_surface = Some(obj_surf);
+            }
+            if rec_idx < tokens.len() && !is_role_discourse_or_temporal_skip(&tokens[rec_idx]) {
+                roles.recipient = cid_at(rec_idx);
+                roles.recipient_surface = Some(tokens[rec_idx].clone());
+            }
+        }
+        return roles;
     }
 
     // Location: head noun after spatial goal/locative preposition following `verb_idx`.
