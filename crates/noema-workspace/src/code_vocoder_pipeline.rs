@@ -1,13 +1,15 @@
 //! Downstream `OutputRouter` pipeline & Active Inference compiler-guided AST-hole repair loop
-//! for native `BD3-LM` `CodeVocoder` (`M58`, `D-044`, `R-092`).
+//! for native `BD3-LM` `CodeVocoder` (`M58b`, `D-044`, `D-049`, `R-092`).
 //!
 //! - Implements `RoutedDecoder` on `DecoderChannelKind::CodeSynth` (slot 6) with strict
-//!   `Idle` / `ConsolidateSleep` silence (`0` emissions).
-//! - Verifies synthesized Rust & Python code via shell-free allowlist-gated
-//!   [`SandboxedCommandExecutor`] (`rustc --test` + `python3`).
-//! - Routes real compiler/test diagnostics back into `JEPA-2 Core v3` as prediction error /
-//!   surprise, locks 100% of valid surrounding code byte-for-byte, and re-denoises ONLY the
-//!   failing AST hole in parallel until unit tests pass (`DiffuCoder` `R-092`).
+//!   `Idle` / `ConsolidateSleep` silence (`0` emissions) and live `PendingCodeTask` execution.
+//! - Uses unified lossless `16 × 512d` [`build_vocoder_slots_for_text`] (exact train/inference
+//!   parity with [`crate::code_vocoder_train`]).
+//! - Supports BOTH whole-body `/*HOLE:expr_body:16*/` synthesis AND zero-hint raw
+//!   [`CodeVocoderPipeline::repair_broken_code`] via automatic `rustc` / `python3` diagnostic
+//!   localization (`auto_mask_failing_line`).
+//! - Caps repair rounds strictly at `default = 3` (`pass@1` & `pass@3`, zero exhaustive search)
+//!   and measures symbol copy fidelity strictly over synthesized hole tokens.
 
 use std::fs;
 use std::path::Path;
@@ -17,21 +19,38 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use burn::prelude::*;
 use burn::tensor::TensorData;
 use noema_core::{
-    CognitiveAction, DecoderChannelKind, DecoderId, RoutedOutputPacket, ThoughtState, l2_normalize,
+    CognitiveAction, DecoderChannelKind, DecoderId, RoutedOutputPacket, ThoughtState, l2_norm,
+    l2_normalize,
 };
 use noema_grounding::{
-    ByteBpeTokenizer, CodeLang, ContextualTextEncoder, TextVocoder, TextVocoderConfig,
-    VOCODER_INTENT_CODE, VOCODER_LANG_CODE, VocoderDecodeConfig, build_vocoder_cond_vec,
-    compile_ast_template, materialize_full_code, validate_scoped_syntax,
+    BPE_COPY_BASE_ID, BPE_MAX_COPY_SLOTS, ByteBpeTokenizer, CodeLang, CompiledAstTemplate,
+    ContextualTextEncoder, TextVocoder, TextVocoderConfig, VOCODER_INTENT_CODE, VOCODER_LANG_CODE,
+    VOCODER_MAX_SLOTS, VocoderDecodeConfig, auto_mask_failing_line, build_vocoder_cond_vec,
+    canonicalize_code_goal, compile_ast_template, materialize_full_code, validate_scoped_syntax,
 };
+use noema_memory::AssociativeMemory;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::CognitiveEngine;
 use crate::model::{WorkspaceError, WorkspaceModel};
 use crate::output_pipeline::RoutedDecoder;
 use crate::reasoning::{AgentCommandRequest, CommandPolicy, SandboxedCommandExecutor};
+use crate::text_train::build_word_embedding_lookup;
+use crate::vocoder_pipeline::build_vocoder_slots_for_text;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Queued code synthesis task executed when `OutputRouterModule` routes a non-idle thought
+/// packet to [`DecoderChannelKind::CodeSynth`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingCodeTask {
+    pub task_name: String,
+    pub lang: CodeLang,
+    pub goal: String,
+    pub template_src: String,
+    pub symbol_table: Vec<String>,
+    pub test_harness: String,
+}
 
 /// Configuration for [`CodeVocoderPipeline`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -45,12 +64,13 @@ impl Default for CodeVocoderPipelineConfig {
     fn default() -> Self {
         Self {
             decoder_id: DecoderChannelKind::CodeSynth.default_decoder_id(),
-            max_repair_rounds: 8,
+            max_repair_rounds: 3,
             decode: VocoderDecodeConfig {
                 max_blocks: 1,
                 min_blocks: 1,
-                denoise_steps: 8,
-                copy_gate_boost: 2.0,
+                denoise_steps: 16,
+                early_exit_conf: 0.92,
+                copy_gate_boost: 0.25,
                 ..Default::default()
             },
         }
@@ -140,7 +160,6 @@ impl SandboxedCodeVerifier {
                         stdout: comp.stdout,
                     };
                 }
-                // Run the freshly compiled, shell-free local unit-test binary.
                 let run_res = Command::new(&bin_path).output();
                 let _ = fs::remove_file(&bin_path);
                 match run_res {
@@ -178,7 +197,8 @@ impl SandboxedCodeVerifier {
                 let res = self.executor.execute(&req);
                 let _ = fs::remove_file(&src_path);
                 let ok = res.allowed && res.exit_code == Some(0);
-                let compiled = !res.stderr.contains("SyntaxError") && !res.stderr.contains("IndentationError");
+                let compiled =
+                    !res.stderr.contains("SyntaxError") && !res.stderr.contains("IndentationError");
                 SandboxedVerifyResult {
                     syntax_valid: syntax_valid && compiled,
                     compiled,
@@ -197,11 +217,16 @@ pub struct CodeSynthesisOutcome {
     pub task_name: String,
     pub lang: CodeLang,
     pub final_code: String,
+    pub synthesized_hole: String,
+    pub round1_hole: String,
     pub syntax_valid: bool,
     pub compiled_and_passed: bool,
+    pub round1_passed: bool,
     pub exact_symbol_copy_fidelity: f32,
+    pub hole_copy_tokens_emitted: usize,
     pub locked_surrounding_preserved: bool,
     pub repair_rounds: usize,
+    pub localized_line: Option<usize>,
     pub mean_block_ms: f32,
     pub jepa_surprise_delta: f32,
     pub last_diagnostic: String,
@@ -216,6 +241,108 @@ fn is_idle_or_sleep(thought: &ThoughtState) -> bool {
             .any(|a| matches!(a, CognitiveAction::ConsolidateSleep { .. }))
 }
 
+fn is_scoped_keyword_or_type(word: &str) -> bool {
+    matches!(
+        word,
+        "if" | "else"
+            | "return"
+            | "true"
+            | "false"
+            | "True"
+            | "False"
+            | "and"
+            | "or"
+            | "not"
+            | "abs"
+            | "min"
+            | "max"
+            | "i32"
+            | "i64"
+            | "usize"
+            | "f32"
+            | "f64"
+            | "bool"
+            | "int"
+            | "float"
+            | "str"
+    )
+}
+
+/// Computes strict hole-only Plane-3 symbol copy fidelity:
+/// - Counts `[COPY_0..n_syms]` tokens emitted inside `tmpl.hole_positions`.
+/// - Extracts all identifier words in the synthesized hole text and checks that ZERO out-of-scope
+///   identifiers were hallucinated (never credits locked function signatures!).
+fn compute_hole_symbol_fidelity(
+    bpe: &ByteBpeTokenizer,
+    tmpl: &CompiledAstTemplate,
+    block_ids: &[u16],
+    symbol_table: &[String],
+) -> (f32, usize, String) {
+    let n_syms = symbol_table.len().min(BPE_MAX_COPY_SLOTS) as u16;
+    let mut hole_ids = Vec::with_capacity(tmpl.hole_positions.len());
+    let mut copy_emitted = 0usize;
+    let mut any_hole_allows_copy = false;
+
+    for &pos in &tmpl.hole_positions {
+        if let Some(Some(allowed)) = tmpl.allowed_per_pos.get(pos) {
+            if allowed
+                .iter()
+                .any(|&id| id >= BPE_COPY_BASE_ID && id < BPE_COPY_BASE_ID + n_syms)
+            {
+                any_hole_allows_copy = true;
+            }
+        }
+        if let Some(&tid) = block_ids.get(pos) {
+            hole_ids.push(tid);
+            if tid >= BPE_COPY_BASE_ID && tid < BPE_COPY_BASE_ID + n_syms {
+                copy_emitted += 1;
+            }
+        }
+    }
+
+    let hole_text = bpe.decode_with_copy_spans(&hole_ids, symbol_table);
+
+    // Extract identifier runs from `hole_text` to verify 0 hallucinated out-of-scope identifiers.
+    let mut idents = Vec::new();
+    let mut cur = String::new();
+    for ch in hole_text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            cur.push(ch);
+        } else {
+            if !cur.is_empty() {
+                if cur.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && !is_scoped_keyword_or_type(&cur)
+                {
+                    idents.push(cur.clone());
+                }
+                cur.clear();
+            }
+        }
+    }
+    if !cur.is_empty()
+        && cur.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && !is_scoped_keyword_or_type(&cur)
+    {
+        idents.push(cur);
+    }
+
+    if !any_hole_allows_copy {
+        // Pure type-only or operator-only hole (e.g. `E0308` return type): 1.0 iff zero hallucinated idents.
+        let fidelity = if idents.is_empty() { 1.0 } else { 0.0 };
+        return (fidelity, copy_emitted, hole_text.trim().to_string());
+    }
+
+    if copy_emitted == 0 || idents.is_empty() {
+        return (0.0, copy_emitted, hole_text.trim().to_string());
+    }
+    let valid_idents = idents
+        .iter()
+        .filter(|w| symbol_table.iter().any(|s| s == *w))
+        .count();
+    let fidelity = valid_idents as f32 / idents.len() as f32;
+    (fidelity, copy_emitted, hole_text.trim().to_string())
+}
+
 /// Native grammar-masked AST-hole `CodeVocoder` pipeline (`DecoderChannelKind::CodeSynth`).
 pub struct CodeVocoderPipeline {
     config: CodeVocoderPipelineConfig,
@@ -224,6 +351,8 @@ pub struct CodeVocoderPipeline {
     verifier: SandboxedCodeVerifier,
     device: Device,
     stats: CodeVocoderPipelineStats,
+    pending_task: Option<PendingCodeTask>,
+    last_outcome: Option<CodeSynthesisOutcome>,
 }
 
 impl CodeVocoderPipeline {
@@ -240,6 +369,8 @@ impl CodeVocoderPipeline {
             verifier: SandboxedCodeVerifier::new(),
             device: device.without_autodiff(),
             stats: CodeVocoderPipelineStats::default(),
+            pending_task: None,
+            last_outcome: None,
         }
     }
 
@@ -274,9 +405,20 @@ impl CodeVocoderPipeline {
         &self.verifier
     }
 
+    /// Queues a code synthesis task to be executed when `OutputRouterModule` routes a non-idle
+    /// thought packet to [`DecoderChannelKind::CodeSynth`].
+    pub fn queue_routed_task(&mut self, task: PendingCodeTask) {
+        self.pending_task = Some(task);
+    }
+
+    /// Returns the most recent outcome produced by routed or direct synthesis.
+    pub fn last_outcome(&self) -> Option<&CodeSynthesisOutcome> {
+        self.last_outcome.as_ref()
+    }
+
     /// Synthesizes or repairs a scoped Rust/Python AST-hole template using grammar-masked parallel
     /// `BD3-LM` diffusion + Plane-3 verbatim symbol copy + Active Inference compiler-guided
-    /// inpainting (`rustc` / `python3` diagnostics fed back into `JEPA-2 Core v3` as surprise).
+    /// inpainting (`<= max_repair_rounds`, default `3`).
     #[allow(clippy::too_many_arguments)]
     pub fn synthesize_and_repair(
         &mut self,
@@ -286,11 +428,10 @@ impl CodeVocoderPipeline {
         template_src: &str,
         symbol_table: &[String],
         test_harness: &str,
+        memory: &AssociativeMemory,
         ctx_enc: &ContextualTextEncoder,
         ws_model: &WorkspaceModel,
     ) -> Result<CodeSynthesisOutcome, WorkspaceError> {
-        self.stats.syntheses_attempted = self.stats.syntheses_attempted.saturating_add(1);
-        let dim = self.vocoder.slot_dim();
         let tmpl = compile_ast_template(
             &self.bpe,
             lang,
@@ -299,16 +440,132 @@ impl CodeVocoderPipeline {
             self.vocoder.block_size(),
         )
         .map_err(WorkspaceError::Store)?;
+        self.run_compiled_template(
+            task_name,
+            lang,
+            goal,
+            &tmpl,
+            symbol_table,
+            test_harness,
+            None,
+            None,
+            memory,
+            ctx_enc,
+            ws_model,
+        )
+    }
 
-        // Encode goal + Plane-3 symbol table keys via frozen ContextualTextEncoder + frozen Core v3.
-        let goal_vec = ctx_enc
-            .encode_sentences(&[goal.to_string()], &self.device)
-            .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+    /// Zero-hint raw broken-code repair (`M58b`):
+    /// 1. Runs `SandboxedCodeVerifier` on `broken_code` (with ZERO human-placed holes) to capture
+    ///    the real `rustc` / `python3` diagnostic.
+    /// 2. Automatically localizes and masks ONLY the failing line via [`auto_mask_failing_line`],
+    ///    locking every surrounding line byte-for-byte.
+    /// 3. Feeds the real diagnostic + goal into `JEPA-2 Core v3` and repairs in `<= max_repair_rounds`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn repair_broken_code(
+        &mut self,
+        task_name: &str,
+        lang: CodeLang,
+        goal: &str,
+        broken_code: &str,
+        symbol_table: &[String],
+        test_harness: &str,
+        memory: &AssociativeMemory,
+        ctx_enc: &ContextualTextEncoder,
+        ws_model: &WorkspaceModel,
+    ) -> Result<CodeSynthesisOutcome, WorkspaceError> {
+        let initial_ver = self.verifier.verify(lang, broken_code, test_harness);
+        if initial_ver.tests_passed {
+            let outcome = CodeSynthesisOutcome {
+                task_name: task_name.to_string(),
+                lang,
+                final_code: broken_code.to_string(),
+                synthesized_hole: String::new(),
+                round1_hole: String::new(),
+                syntax_valid: initial_ver.syntax_valid,
+                compiled_and_passed: true,
+                round1_passed: true,
+                exact_symbol_copy_fidelity: 1.0,
+                hole_copy_tokens_emitted: 0,
+                locked_surrounding_preserved: true,
+                repair_rounds: 0,
+                localized_line: None,
+                mean_block_ms: 0.0,
+                jepa_surprise_delta: 0.0,
+                last_diagnostic: String::new(),
+            };
+            self.last_outcome = Some(outcome.clone());
+            return Ok(outcome);
+        }
+
+        let initial_diag = if !initial_ver.stderr.trim().is_empty() {
+            initial_ver.stderr.trim().to_string()
+        } else {
+            initial_ver.stdout.trim().to_string()
+        };
+        let auto = auto_mask_failing_line(
+            broken_code,
+            lang,
+            &initial_diag,
+            symbol_table,
+            &self.bpe,
+            self.vocoder.block_size(),
+            16,
+        )
+        .map_err(WorkspaceError::Store)?;
+
+        self.run_compiled_template(
+            task_name,
+            lang,
+            goal,
+            &auto.template,
+            symbol_table,
+            test_harness,
+            Some(auto.failing_line),
+            Some(&initial_diag),
+            memory,
+            ctx_enc,
+            ws_model,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_compiled_template(
+        &mut self,
+        task_name: &str,
+        lang: CodeLang,
+        goal: &str,
+        tmpl: &CompiledAstTemplate,
+        symbol_table: &[String],
+        test_harness: &str,
+        localized_line: Option<usize>,
+        initial_diag: Option<&str>,
+        memory: &AssociativeMemory,
+        ctx_enc: &ContextualTextEncoder,
+        ws_model: &WorkspaceModel,
+    ) -> Result<CodeSynthesisOutcome, WorkspaceError> {
+        self.stats.syntheses_attempted = self.stats.syntheses_attempted.saturating_add(1);
+        let dim = self.vocoder.slot_dim();
+        let word_lookup = build_word_embedding_lookup(memory);
+        let lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
+
+        // Unified lossless `16 × 512d` conditioning slots over α-canonicalized goal
+        // (100% parity with `code_vocoder_train.rs`; Plane-3 owns exact symbol bindings!).
+        let canon_goal = canonicalize_code_goal(lang, goal, symbol_table);
+        let cur_slots = build_vocoder_slots_for_text(
+            &canon_goal,
+            None,
+            ctx_enc,
+            lookup_fn,
+            ws_model,
+            dim,
+            &self.device,
+        )?;
         let copy_keys = if symbol_table.is_empty() {
             Vec::new()
         } else {
             ctx_enc
-                .encode_sentences(symbol_table, &self.device)
+                .encode_sentences_with_lookup(symbol_table, lookup_fn, &self.device)
                 .map_err(|e| WorkspaceError::Store(e.to_string()))?
                 .into_iter()
                 .map(|v| l2_normalize(&v))
@@ -317,58 +574,79 @@ impl CodeVocoderPipeline {
 
         let ws_slots = ws_model.num_slots();
         let mut cur_slots_t = Tensor::<3>::zeros([1, ws_slots, dim], &self.device);
-        let goal_unit = l2_normalize(&goal_vec[0]);
-        let ent_t = Tensor::<3>::from_data(TensorData::new(goal_unit.clone(), [1, 1, dim]), &self.device);
-        let mask_t = Tensor::<2>::ones([1, 1], &self.device);
-        let mem_t = Tensor::<2>::from_data(TensorData::new(goal_unit, [1, dim]), &self.device);
-        let init_out = ws_model.forward_step_batched_entities_with_think_steps(
-            cur_slots_t,
-            ent_t,
-            Some(mask_t),
-            mem_t,
-            None,
-            None,
-            None,
-            1,
-            0,
-        );
-        cur_slots_t = init_out.next_slots;
-        let mut cur_slots = extract_slots_vecs(&cur_slots_t, ws_slots, dim)?;
-
-        let mut cond = build_vocoder_cond_vec(
+        let mut surprise_delta = 0.0f32;
+        let cond = build_vocoder_cond_vec(
             VOCODER_LANG_CODE,
             VOCODER_INTENT_CODE,
             0.05,
             0.20,
             0.0,
             0.15,
-            0.35,
+            0.30,
             0.0,
-            0.10,
+            0.05,
         );
+
+        // If repairing raw broken code, record initial real compiler diagnostic surprise in Core v3.
+        if let Some(diag) = initial_diag {
+            let diag_brief: String = diag.chars().take(180).collect();
+            if let Ok(diag_vecs) =
+                ctx_enc.encode_sentences_with_lookup(&[diag_brief], lookup_fn, &self.device)
+            {
+                let d_unit = l2_normalize(&diag_vecs[0]);
+                let d_ent = Tensor::<3>::from_data(
+                    TensorData::new(d_unit.clone(), [1, 1, dim]),
+                    &self.device,
+                );
+                let d_mask = Tensor::<2>::ones([1, 1], &self.device);
+                let d_mem = Tensor::<2>::from_data(TensorData::new(d_unit, [1, dim]), &self.device);
+                let err_out = ws_model.forward_step_batched_entities_with_think_steps(
+                    cur_slots_t,
+                    d_ent,
+                    Some(d_mask),
+                    d_mem,
+                    None,
+                    None,
+                    None,
+                    1,
+                    0,
+                );
+                surprise_delta = err_out
+                    .epistemic_dispersion
+                    .try_into_scalar::<f32>()
+                    .unwrap_or(0.20);
+                cur_slots_t = err_out.next_slots;
+            }
+        }
 
         let max_rounds = self.config.max_repair_rounds.max(1);
         let mut banned_tuples: Vec<Vec<u16>> = Vec::new();
+        let mut banned_focus: Vec<Option<usize>> = Vec::new();
         let mut total_ms = 0.0f32;
         let mut rounds_used = 0usize;
+        let mut round1_passed = false;
         let mut final_code = String::new();
+        let mut final_hole_text = String::new();
+        let mut round1_hole_text = String::new();
         let mut final_syntax = false;
         let mut final_passed = false;
         let mut final_locked_ok = true;
+        let mut final_copy_fidelity = 0.0f32;
+        let mut final_copy_emitted = 0usize;
         let mut last_diag = String::new();
-        let mut surprise_delta = 0.0f32;
 
         for round in 0..max_rounds {
             rounds_used = round + 1;
             let res = self
                 .vocoder
-                .inpaint_block_with_grammar_mask(
+                .inpaint_block_with_grammar_mask_guided(
                     &self.bpe,
                     &tmpl.prefix_ids,
                     &tmpl.template_block,
                     &tmpl.hole_mask,
                     &tmpl.allowed_per_pos,
                     &banned_tuples,
+                    &banned_focus,
                     &cur_slots,
                     &cond,
                     &copy_keys,
@@ -390,7 +668,16 @@ impl CodeVocoderPipeline {
             }
             final_locked_ok = locked_ok;
 
-            let code = materialize_full_code(&self.bpe, &tmpl, &res.token_ids);
+            let (copy_fid, copy_cnt, hole_txt) =
+                compute_hole_symbol_fidelity(&self.bpe, tmpl, &res.token_ids, symbol_table);
+            final_copy_fidelity = copy_fid;
+            final_copy_emitted = copy_cnt;
+            final_hole_text = hole_txt;
+            if round == 0 {
+                round1_hole_text = final_hole_text.clone();
+            }
+
+            let code = materialize_full_code(&self.bpe, tmpl, &res.token_ids);
             let ver = self.verifier.verify(lang, &code, test_harness);
             final_code = code;
             final_syntax = ver.syntax_valid;
@@ -402,6 +689,9 @@ impl CodeVocoderPipeline {
             };
 
             if ver.tests_passed {
+                if round == 0 {
+                    round1_passed = true;
+                }
                 self.stats.syntheses_passed = self.stats.syntheses_passed.saturating_add(1);
                 break;
             }
@@ -414,6 +704,7 @@ impl CodeVocoderPipeline {
                 .collect();
             if !banned_tuples.contains(&failed_tuple) {
                 banned_tuples.push(failed_tuple);
+                banned_focus.push(res.weakest_hole_idx);
             }
             self.stats.total_repair_rounds = self.stats.total_repair_rounds.saturating_add(1);
 
@@ -422,7 +713,9 @@ impl CodeVocoderPipeline {
             } else {
                 last_diag.chars().take(180).collect()
             };
-            if let Ok(diag_vecs) = ctx_enc.encode_sentences(&[diag_brief], &self.device) {
+            if let Ok(diag_vecs) =
+                ctx_enc.encode_sentences_with_lookup(&[diag_brief], lookup_fn, &self.device)
+            {
                 let d_unit = l2_normalize(&diag_vecs[0]);
                 let d_ent = Tensor::<3>::from_data(
                     TensorData::new(d_unit.clone(), [1, 1, dim]),
@@ -447,68 +740,30 @@ impl CodeVocoderPipeline {
                     .unwrap_or(0.25);
                 surprise_delta = disp;
                 cur_slots_t = err_out.next_slots;
-                cur_slots = extract_slots_vecs(&cur_slots_t, ws_slots, dim)?;
-                // Update conditioning with elevated pain/dispersion surprise signal.
-                cond = build_vocoder_cond_vec(
-                    VOCODER_LANG_CODE,
-                    VOCODER_INTENT_CODE,
-                    -0.30,
-                    0.55,
-                    0.45,
-                    0.0,
-                    0.75,
-                    0.0,
-                    disp.clamp(0.15, 1.5),
-                );
             }
         }
 
-        // Exact Plane-3 symbol-table copy fidelity: every expected in-scope identifier appears verbatim.
-        let exact_symbol_copy_fidelity = if symbol_table.is_empty() {
-            1.0
-        } else {
-            let hits = symbol_table
-                .iter()
-                .filter(|s| final_code.contains(s.as_str()))
-                .count();
-            hits as f32 / symbol_table.len() as f32
-        };
-
-        Ok(CodeSynthesisOutcome {
+        let outcome = CodeSynthesisOutcome {
             task_name: task_name.to_string(),
             lang,
             final_code,
+            synthesized_hole: final_hole_text,
+            round1_hole: round1_hole_text,
             syntax_valid: final_syntax,
             compiled_and_passed: final_passed,
-            exact_symbol_copy_fidelity,
+            round1_passed,
+            exact_symbol_copy_fidelity: final_copy_fidelity,
+            hole_copy_tokens_emitted: final_copy_emitted,
             locked_surrounding_preserved: final_locked_ok,
             repair_rounds: rounds_used,
+            localized_line,
             mean_block_ms: total_ms / (rounds_used.max(1) as f32),
             jepa_surprise_delta: surprise_delta,
             last_diagnostic: last_diag,
-        })
+        };
+        self.last_outcome = Some(outcome.clone());
+        Ok(outcome)
     }
-}
-
-fn extract_slots_vecs(
-    slots_t: &Tensor<3>,
-    ws_slots: usize,
-    dim: usize,
-) -> Result<Vec<Vec<f32>>, WorkspaceError> {
-    let flat = slots_t
-        .clone()
-        .try_into_data()
-        .map_err(|e| WorkspaceError::Store(e.to_string()))?
-        .try_to_vec::<f32>()
-        .map_err(|e| WorkspaceError::Store(e.to_string()))?;
-    let mut out = Vec::with_capacity(ws_slots);
-    for i in 0..ws_slots {
-        let off = i * dim;
-        if off + dim <= flat.len() {
-            out.push(l2_normalize(&flat[off..off + dim]));
-        }
-    }
-    Ok(out)
 }
 
 impl RoutedDecoder for CodeVocoderPipeline {
@@ -520,10 +775,176 @@ impl RoutedDecoder for CodeVocoderPipeline {
         DecoderChannelKind::CodeSynth
     }
 
-    fn on_routed(&mut self, packet: &RoutedOutputPacket, _engine: &CognitiveEngine) {
+    fn on_routed(&mut self, packet: &RoutedOutputPacket, engine: &CognitiveEngine) {
         if is_idle_or_sleep(&packet.thought) {
             self.stats.silent_skips = self.stats.silent_skips.saturating_add(1);
+            return;
         }
+        let Some(task) = self.pending_task.take() else {
+            return;
+        };
+
+        let dim = self.vocoder.slot_dim();
+        let Ok(tmpl) = compile_ast_template(
+            &self.bpe,
+            task.lang,
+            &task.template_src,
+            &task.symbol_table,
+            self.vocoder.block_size(),
+        ) else {
+            return;
+        };
+
+        self.stats.syntheses_attempted = self.stats.syntheses_attempted.saturating_add(1);
+
+        // Gather live workspace & active concept slots from `RoutedOutputPacket` + `AssociativeMemory`.
+        let mut slots: Vec<Vec<f32>> = Vec::with_capacity(VOCODER_MAX_SLOTS);
+        if packet.workspace_summary.len() == dim && l2_norm(&packet.workspace_summary) > 1e-6 {
+            slots.push(l2_normalize(&packet.workspace_summary));
+        }
+        if packet.context_state.len() == dim && l2_norm(&packet.context_state) > 1e-6 {
+            slots.push(l2_normalize(&packet.context_state));
+        }
+        for (cid, _, _) in &packet.active_concepts {
+            if slots.len() >= VOCODER_MAX_SLOTS {
+                break;
+            }
+            if let Some(emb) = engine.memory().concept_embedding(*cid) {
+                if emb.len() == dim && l2_norm(emb) > 1e-6 {
+                    slots.push(l2_normalize(emb));
+                }
+            }
+        }
+        if slots.is_empty() {
+            slots.push(vec![0.0f32; dim]);
+        }
+
+        // Plane-3 symbol keys from `AssociativeMemory` lexical bindings (with deterministic unit fallback).
+        let mut copy_keys: Vec<Vec<f32>> = Vec::with_capacity(task.symbol_table.len());
+        for (idx, sym) in task.symbol_table.iter().enumerate() {
+            let mem_vec = engine
+                .memory()
+                .lookup_lexeme(&packet.thought.preferred_lang, &sym.to_ascii_lowercase())
+                .and_then(|hits| hits.first())
+                .and_then(|(cid, _)| engine.memory().concept_embedding(*cid))
+                .filter(|emb| emb.len() == dim && l2_norm(emb) > 1e-6)
+                .map(l2_normalize);
+            if let Some(v) = mem_vec {
+                copy_keys.push(v);
+            } else {
+                let mut fb = vec![0.0f32; dim];
+                fb[idx % dim] = 1.0;
+                copy_keys.push(fb);
+            }
+        }
+
+        let cond = build_vocoder_cond_vec(
+            VOCODER_LANG_CODE,
+            VOCODER_INTENT_CODE,
+            packet.thought.telemetry.affect.valence,
+            0.20,
+            packet.thought.telemetry.affect.pain,
+            packet.thought.telemetry.affect.joy,
+            packet.thought.telemetry.prediction_surprise,
+            0.0,
+            packet.thought.telemetry.epistemic_dispersion,
+        );
+
+        let max_rounds = self.config.max_repair_rounds.max(1);
+        let mut banned_tuples: Vec<Vec<u16>> = Vec::new();
+        let mut banned_focus: Vec<Option<usize>> = Vec::new();
+        let mut total_ms = 0.0f32;
+        let mut rounds_used = 0usize;
+        let mut round1_passed = false;
+        let mut final_code = String::new();
+        let mut final_hole_text = String::new();
+        let mut round1_hole_text = String::new();
+        let mut final_syntax = false;
+        let mut final_passed = false;
+        let mut final_locked_ok = true;
+        let mut final_copy_fid = 0.0f32;
+        let mut final_copy_cnt = 0usize;
+        let mut last_diag = String::new();
+
+        for round in 0..max_rounds {
+            rounds_used = round + 1;
+            let Ok(res) = self.vocoder.inpaint_block_with_grammar_mask_guided(
+                &self.bpe,
+                &tmpl.prefix_ids,
+                &tmpl.template_block,
+                &tmpl.hole_mask,
+                &tmpl.allowed_per_pos,
+                &banned_tuples,
+                &banned_focus,
+                &slots,
+                &cond,
+                &copy_keys,
+                &task.symbol_table,
+                &self.config.decode,
+                &self.device,
+            ) else {
+                break;
+            };
+            total_ms += res.mean_block_ms;
+            final_locked_ok = tmpl.hole_mask.iter().enumerate().all(|(pos, &is_h)| {
+                is_h
+                    || res.token_ids.get(pos).copied().unwrap_or(0) == tmpl.template_block[pos]
+            });
+            let (fid, cnt, htxt) =
+                compute_hole_symbol_fidelity(&self.bpe, &tmpl, &res.token_ids, &task.symbol_table);
+            final_copy_fid = fid;
+            final_copy_cnt = cnt;
+            final_hole_text = htxt;
+            if round == 0 {
+                round1_hole_text = final_hole_text.clone();
+            }
+            let code = materialize_full_code(&self.bpe, &tmpl, &res.token_ids);
+            let ver = self.verifier.verify(task.lang, &code, &task.test_harness);
+            final_code = code;
+            final_syntax = ver.syntax_valid;
+            final_passed = ver.tests_passed;
+            last_diag = if ver.stderr.trim().is_empty() {
+                ver.stdout.trim().to_string()
+            } else {
+                ver.stderr.trim().to_string()
+            };
+            if ver.tests_passed {
+                if round == 0 {
+                    round1_passed = true;
+                }
+                self.stats.syntheses_passed = self.stats.syntheses_passed.saturating_add(1);
+                break;
+            }
+            let failed_tuple: Vec<u16> = tmpl
+                .hole_positions
+                .iter()
+                .map(|&p| res.token_ids.get(p).copied().unwrap_or(0))
+                .collect();
+            if !banned_tuples.contains(&failed_tuple) {
+                banned_tuples.push(failed_tuple);
+                banned_focus.push(res.weakest_hole_idx);
+            }
+            self.stats.total_repair_rounds = self.stats.total_repair_rounds.saturating_add(1);
+        }
+
+        self.last_outcome = Some(CodeSynthesisOutcome {
+            task_name: task.task_name,
+            lang: task.lang,
+            final_code,
+            synthesized_hole: final_hole_text,
+            round1_hole: round1_hole_text,
+            syntax_valid: final_syntax,
+            compiled_and_passed: final_passed,
+            round1_passed,
+            exact_symbol_copy_fidelity: final_copy_fid,
+            hole_copy_tokens_emitted: final_copy_cnt,
+            locked_surrounding_preserved: final_locked_ok,
+            repair_rounds: rounds_used,
+            localized_line: None,
+            mean_block_ms: total_ms / (rounds_used.max(1) as f32),
+            jepa_surprise_delta: packet.thought.telemetry.epistemic_dispersion,
+            last_diagnostic: last_diag,
+        });
     }
 }
 
@@ -567,12 +988,13 @@ mod tests {
     }
 
     #[test]
-    fn code_vocoder_pipeline_enforces_idle_and_sleep_silence() {
+    fn code_vocoder_pipeline_enforces_idle_silence_and_executes_routed_task() {
         let dev = Device::flex();
         let cfg = TextVocoderConfig::tiny_for_test();
         let voc = TextVocoder::new(&cfg, &dev);
         let bpe = ByteBpeTokenizer::byte_only();
-        let mut pipe = CodeVocoderPipeline::new(CodeVocoderPipelineConfig::default(), voc, bpe, dev.clone());
+        let mut pipe =
+            CodeVocoderPipeline::new(CodeVocoderPipelineConfig::default(), voc, bpe, dev.clone());
 
         let mem = noema_memory::AssociativeMemory::new(64);
         let ws_cfg = crate::model::WorkspaceConfig::compact(64);
@@ -608,7 +1030,7 @@ mod tests {
                     sleep_cycles: 0,
                     telemetry: EpochTelemetry {
                         epoch: 1,
-                        input_summary: "idle".to_string(),
+                        input_summary: "code".to_string(),
                         active_concepts: Vec::new(),
                         recalled_associations: Vec::new(),
                         workspace_energy: 0.1,
@@ -638,9 +1060,28 @@ mod tests {
             }
         };
 
+        pipe.queue_routed_task(PendingCodeTask {
+            task_name: "routed_add".to_string(),
+            lang: CodeLang::Python,
+            goal: "Python sum of a and b".to_string(),
+            template_src: "def add_r(a: int, b: int) -> int:\n    return a /*HOLE:binop*/ b"
+                .to_string(),
+            symbol_table: vec!["a".to_string(), "b".to_string()],
+            test_harness: "assert add_r(2, 3) == 5".to_string(),
+        });
+
+        // Idle & Sleep must stay 100% silent and NOT consume the queued task.
         pipe.on_routed(&mk_pkt(true, false), &engine);
         pipe.on_routed(&mk_pkt(false, true), &engine);
         assert_eq!(pipe.stats().silent_skips, 2);
         assert_eq!(pipe.stats().syntheses_attempted, 0);
+        assert!(pipe.last_outcome().is_none());
+
+        // Active routed packet executes the queued task and records an outcome.
+        pipe.on_routed(&mk_pkt(false, false), &engine);
+        assert_eq!(pipe.stats().syntheses_attempted, 1);
+        let out = pipe.last_outcome().expect("routed outcome recorded");
+        assert_eq!(out.task_name, "routed_add");
+        assert!(out.locked_surrounding_preserved);
     }
 }

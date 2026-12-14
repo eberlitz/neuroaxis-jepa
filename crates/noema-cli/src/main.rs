@@ -17587,6 +17587,7 @@ fn run_train_code_vocoder(args: &[String]) -> Result<(), String> {
                 }
             }
             "--bf16" => use_bf16 = true,
+            "--warm-start" => cfg.warm_start = true,
             other => return Err(format!("unknown option for train-code-vocoder: '{other}'")),
         }
         i += 1;
@@ -17626,7 +17627,7 @@ fn run_train_code_vocoder(args: &[String]) -> Result<(), String> {
         noema_workspace::train_code_vocoder(&memory, &workspace_root, &ckpt_dir, &cfg, &device)
             .map_err(|e| format!("train-code-vocoder failed: {e}"))?;
     println!(
-        "\nSummary [M58]: vocab={} (merges={}) | params={} ({:.2} MiB) | blocks={} (copy={}) | loss={:.4} (mdlm={:.4}, copy={:.4}) ({:.1}s)",
+        "\nSummary [M58b]: vocab={} (merges={}) | params={} ({:.2} MiB) | blocks={} (copy={}) | train={:.4} (mdlm={:.4}, copy={:.4}) | best_val_mdlm={:.4} (ppl={:.2}) val_body_acc={:.1}% val_copy={:.4} ({:.1}s)",
         rep.vocab_size,
         rep.bpe_merges,
         rep.param_count,
@@ -17636,6 +17637,10 @@ fn run_train_code_vocoder(args: &[String]) -> Result<(), String> {
         rep.final_loss,
         rep.final_mdlm_loss,
         rep.final_copy_loss,
+        rep.best_val_mdlm,
+        rep.best_val_mdlm.exp().min(9999.0),
+        rep.val_body_tok_acc * 100.0,
+        rep.val_copy_loss,
         rep.elapsed_secs
     );
     Ok(())
@@ -17662,7 +17667,25 @@ fn run_code_synth_demo(args: &[String]) -> Result<(), String> {
     let dim = DEFAULT_CONCEPT_DIM;
     let ckpt_dir = data_root.join("checkpoints");
     let infer_dev = Device::default().without_autodiff();
-    println!("=== Milestone 58: Grammar-Masked AST-Hole CodeVocoder & Compiler-Guided Inpainting Demo ===");
+    println!("=== Milestone 58b: Whole-Body ExprBody CodeVocoder & Zero-Hint Auto-Localized Repair Demo ===");
+
+    // Load AssociativeMemory (for exact train/inference word-embedding lookup parity).
+    let session_dir = data_root.join("sessions").join("live");
+    let memory = if let Some((mem, _)) = load_live_session(&session_dir)
+        .map_err(|e| format!("failed loading live session '{}': {e}", session_dir.display()))?
+    {
+        mem
+    } else {
+        let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", dim));
+        let (mem, _) = load_or_hydrate_cached_memory(
+            &data_root.join("cache"),
+            &grounding_ckpt,
+            DEFAULT_INTERACTIVE_CONCEPTS,
+            &infer_dev,
+        )
+        .map_err(|e| format!("failed hydrating cached memory: {e}"))?;
+        mem
+    };
 
     // Load frozen ContextualTextEncoder & WorkspaceModel Core v3 BEFORE measuring CodeVocoder VRAM.
     let ctx_path = ckpt_dir.join(ckpt_name("contextual_text", dim));
@@ -17695,139 +17718,136 @@ fn run_code_synth_demo(args: &[String]) -> Result<(), String> {
         _ => 74.4,
     };
 
-    struct HeldOutTask {
+    struct HeldOutSynthTask {
         name: &'static str,
         lang: noema_grounding::CodeLang,
         goal: &'static str,
         template: &'static str,
         symbols: &'static [&'static str],
         tests: &'static str,
-        broken_before: Option<&'static str>,
     }
 
-    // 12 strictly held-out tasks (6 fresh AST-hole synthesis + 6 broken-function compiler-guided
-    // AST-subtree inpainting repairs) using completely unseen function & variable names!
+    struct HeldOutRepairTask {
+        name: &'static str,
+        lang: noema_grounding::CodeLang,
+        goal: &'static str,
+        broken_code: &'static str,
+        symbols: &'static [&'static str],
+        tests: &'static str,
+    }
+
+    // Act 1: 6 strictly held-out WHOLE-BODY `/*HOLE:expr_body:16*/` syntheses (zero 1-token shortcuts!).
     let synth_tasks = vec![
-        HeldOutTask {
-            name: "rs_synth_torque_sum",
+        HeldOutSynthTask {
+            name: "rs_body_torque_sum",
             lang: noema_grounding::CodeLang::Rust,
-            goal: "Rust function returning the sum of torque_left and torque_right as i32.",
-            template: "pub fn torque_total(torque_left: i32, torque_right: i32) -> i32 {\n    torque_left/*HOLE:binop*/torque_right\n}",
+            goal: "Compute total torque by summing torque_left with torque_right.",
+            template: "pub fn torque_total(torque_left: i32, torque_right: i32) -> i32 {\n    /*HOLE:expr_body:16*/\n}",
             symbols: &["torque_left", "torque_right"],
             tests: "#[test] fn t() { assert_eq!(torque_total(11, 19), 30); assert_eq!(torque_total(-4, 9), 5); }",
-            broken_before: None,
         },
-        HeldOutTask {
-            name: "rs_synth_floor_clamp",
+        HeldOutSynthTask {
+            name: "rs_body_floor_clamp",
             lang: noema_grounding::CodeLang::Rust,
-            goal: "Rust function clamping reading_mv to be at least lower bound floor_mv.",
-            template: "pub fn clamp_floor(reading_mv: i32, floor_mv: i32) -> i32 {\n    if reading_mv /*HOLE:cmpop*/ floor_mv { /*HOLE:sym*/ } else { reading_mv }\n}",
+            goal: "Ensure reading_mv never drops below minimum floor_mv.",
+            template: "pub fn clamp_floor(reading_mv: i32, floor_mv: i32) -> i32 {\n    /*HOLE:expr_body:16*/\n}",
             symbols: &["reading_mv", "floor_mv"],
             tests: "#[test] fn t() { assert_eq!(clamp_floor(3, 10), 10); assert_eq!(clamp_floor(25, 10), 25); }",
-            broken_before: None,
         },
-        HeldOutTask {
-            name: "rs_synth_within_window",
+        HeldOutSynthTask {
+            name: "rs_body_within_band",
             lang: noema_grounding::CodeLang::Rust,
-            goal: "Rust predicate returning true when signal_hz is at least low_hz and at most high_hz.",
-            template: "pub fn within_band(signal_hz: i32, low_hz: i32, high_hz: i32) -> bool {\n    (signal_hz >= low_hz) /*HOLE:boolop*/ (signal_hz <= high_hz)\n}",
+            goal: "Determine whether signal_hz falls inside closed bounds low_hz through high_hz.",
+            template: "pub fn within_band(signal_hz: i32, low_hz: i32, high_hz: i32) -> bool {\n    /*HOLE:expr_body:16*/\n}",
             symbols: &["signal_hz", "low_hz", "high_hz"],
             tests: "#[test] fn t() { assert!(within_band(50, 20, 80)); assert!(!within_band(95, 20, 80)); assert!(!within_band(10, 20, 80)); }",
-            broken_before: None,
         },
-        HeldOutTask {
-            name: "py_synth_delta_gap",
+        HeldOutSynthTask {
+            name: "py_body_pixel_gap",
             lang: noema_grounding::CodeLang::Python,
-            goal: "Python function returning the difference target_px minus current_px.",
-            template: "def pixel_gap(target_px: int, current_px: int) -> int:\n    return target_px/*HOLE:binop*/current_px",
+            goal: "Find the signed gap target_px minus current_px.",
+            template: "def pixel_gap(target_px: int, current_px: int) -> int:\n    return /*HOLE:expr_body:16*/",
             symbols: &["target_px", "current_px"],
             tests: "assert pixel_gap(40, 15) == 25\nassert pixel_gap(10, 12) == -2",
-            broken_before: None,
         },
-        HeldOutTask {
-            name: "py_synth_pick_max",
+        HeldOutSynthTask {
+            name: "py_body_pick_peak",
             lang: noema_grounding::CodeLang::Python,
-            goal: "Python function returning the larger of probe_alpha and probe_beta.",
-            template: "def pick_peak(probe_alpha: int, probe_beta: int) -> int:\n    return /*HOLE:sym*/ if probe_alpha /*HOLE:cmpop*/ probe_beta else probe_beta",
+            goal: "Choose whichever of probe_alpha or probe_beta is larger.",
+            template: "def pick_peak(probe_alpha: int, probe_beta: int) -> int:\n    return /*HOLE:expr_body:16*/",
             symbols: &["probe_alpha", "probe_beta"],
             tests: "assert pick_peak(9, 4) == 9\nassert pick_peak(2, 17) == 17",
-            broken_before: None,
         },
-        HeldOutTask {
-            name: "py_synth_in_band",
+        HeldOutSynthTask {
+            name: "py_body_temp_safe",
             lang: noema_grounding::CodeLang::Python,
-            goal: "Python predicate returning True when temp_k is between min_k and max_k inclusive.",
-            template: "def temp_safe(temp_k: int, min_k: int, max_k: int) -> bool:\n    return temp_k >= min_k /*HOLE:boolop*/ temp_k <= max_k",
+            goal: "Check if temp_k stays inside the inclusive safe interval min_k to max_k.",
+            template: "def temp_safe(temp_k: int, min_k: int, max_k: int) -> bool:\n    return /*HOLE:expr_body:16*/",
             symbols: &["temp_k", "min_k", "max_k"],
             tests: "assert temp_safe(300, 250, 350)\nassert not temp_safe(400, 250, 350)\nassert not temp_safe(200, 250, 350)",
-            broken_before: None,
         },
     ];
 
+    // Act 2: 6 ZERO-HINT raw broken functions (NO human-placed holes — localized automatically from real rustc/python3 stderr!).
     let repair_tasks = vec![
-        HeldOutTask {
-            name: "rs_repair_return_type",
+        HeldOutRepairTask {
+            name: "rs_auto_return_type",
             lang: noema_grounding::CodeLang::Rust,
-            goal: "Rust function returning the product of mass_kg and accel_ms2 as i32.",
-            template: "pub fn force_newton(mass_kg: i32, accel_ms2: i32) -> /*HOLE:type*/ {\n    mass_kg * accel_ms2\n}",
+            goal: "Product of mass_kg multiplied by accel_ms2.",
+            broken_code: "pub fn force_newton(mass_kg: i32, accel_ms2: i32) -> bool {\n    mass_kg * accel_ms2\n}",
             symbols: &["mass_kg", "accel_ms2"],
             tests: "#[test] fn t() { assert_eq!(force_newton(6, 7), 42); assert_eq!(force_newton(3, -4), -12); }",
-            broken_before: Some("pub fn force_newton(mass_kg: i32, accel_ms2: i32) -> bool {\n    mass_kg * accel_ms2\n}"),
         },
-        HeldOutTask {
-            name: "rs_repair_wrong_op",
+        HeldOutRepairTask {
+            name: "rs_auto_wrong_op",
             lang: noema_grounding::CodeLang::Rust,
-            goal: "Rust function returning the sum of energy_a and energy_b as i32.",
-            template: "pub fn total_energy(energy_a: i32, energy_b: i32) -> i32 {\n    energy_a/*HOLE:binop*/energy_b\n}",
+            goal: "Combined total energy of energy_a plus energy_b.",
+            broken_code: "pub fn total_energy(energy_a: i32, energy_b: i32) -> i32 {\n    energy_a - energy_b\n}",
             symbols: &["energy_a", "energy_b"],
             tests: "#[test] fn t() { assert_eq!(total_energy(12, 8), 20); assert_eq!(total_energy(5, 5), 10); }",
-            broken_before: Some("pub fn total_energy(energy_a: i32, energy_b: i32) -> i32 {\n    energy_a - energy_b\n}"),
         },
-        HeldOutTask {
-            name: "rs_repair_wrong_cmp",
+        HeldOutRepairTask {
+            name: "rs_auto_wrong_cmp",
             lang: noema_grounding::CodeLang::Rust,
-            goal: "Rust predicate returning true when charge_pct is greater than or equal to min_pct.",
-            template: "pub fn battery_ready(charge_pct: i32, min_pct: i32) -> bool {\n    charge_pct /*HOLE:cmpop*/ min_pct\n}",
+            goal: "True when charge_pct reaches or exceeds min_pct.",
+            broken_code: "pub fn battery_ready(charge_pct: i32, min_pct: i32) -> bool {\n    charge_pct < min_pct\n}",
             symbols: &["charge_pct", "min_pct"],
             tests: "#[test] fn t() { assert!(battery_ready(80, 50)); assert!(battery_ready(50, 50)); assert!(!battery_ready(20, 50)); }",
-            broken_before: Some("pub fn battery_ready(charge_pct: i32, min_pct: i32) -> bool {\n    charge_pct < min_pct\n}"),
         },
-        HeldOutTask {
-            name: "py_repair_wrong_op",
+        HeldOutRepairTask {
+            name: "py_auto_wrong_op",
             lang: noema_grounding::CodeLang::Python,
-            goal: "Python function returning the product of width_mm and height_mm.",
-            template: "def rect_area(width_mm: int, height_mm: int) -> int:\n    return width_mm/*HOLE:binop*/height_mm",
+            goal: "Compute rectangular area from width_mm times height_mm.",
+            broken_code: "def rect_area(width_mm: int, height_mm: int) -> int:\n    return width_mm + height_mm",
             symbols: &["width_mm", "height_mm"],
             tests: "assert rect_area(6, 9) == 54\nassert rect_area(4, 3) == 12",
-            broken_before: Some("def rect_area(width_mm: int, height_mm: int) -> int:\n    return width_mm + height_mm"),
         },
-        HeldOutTask {
-            name: "py_repair_swapped_cap",
+        HeldOutRepairTask {
+            name: "py_auto_swapped_cap",
             lang: noema_grounding::CodeLang::Python,
-            goal: "Python function clamping speed_rpm to upper cap limit_rpm.",
-            template: "def cap_speed(speed_rpm: int, limit_rpm: int) -> int:\n    return /*HOLE:sym*/ if speed_rpm > limit_rpm else speed_rpm",
+            goal: "Limit speed_rpm so it never exceeds ceiling limit_rpm.",
+            broken_code: "def cap_speed(speed_rpm: int, limit_rpm: int) -> int:\n    return speed_rpm if speed_rpm > limit_rpm else speed_rpm",
             symbols: &["speed_rpm", "limit_rpm"],
             tests: "assert cap_speed(900, 500) == 500\nassert cap_speed(300, 500) == 300",
-            broken_before: Some("def cap_speed(speed_rpm: int, limit_rpm: int) -> int:\n    return speed_rpm if speed_rpm > limit_rpm else speed_rpm"),
         },
-        HeldOutTask {
-            name: "py_repair_inverted_pred",
+        HeldOutRepairTask {
+            name: "py_auto_inverted_pred",
             lang: noema_grounding::CodeLang::Python,
-            goal: "Python predicate returning True when pressure_pa is strictly less than burst_pa.",
-            template: "def pressure_ok(pressure_pa: int, burst_pa: int) -> bool:\n    return pressure_pa /*HOLE:cmpop*/ burst_pa",
+            goal: "True only when pressure_pa remains strictly below burst_pa.",
+            broken_code: "def pressure_ok(pressure_pa: int, burst_pa: int) -> bool:\n    return pressure_pa >= burst_pa",
             symbols: &["pressure_pa", "burst_pa"],
             tests: "assert pressure_ok(100, 250)\nassert not pressure_ok(250, 250)\nassert not pressure_ok(300, 250)",
-            broken_before: Some("def pressure_ok(pressure_pa: int, burst_pa: int) -> bool:\n    return pressure_pa >= burst_pa"),
         },
     ];
 
     let mut total_tasks = 0usize;
     let mut syntax_ok_cnt = 0usize;
     let mut copy_ok_cnt = 0usize;
-    let mut pass_cnt = 0usize;
+    let mut pass_r1_cnt = 0usize;
+    let mut pass_r3_cnt = 0usize;
     let mut locked_ok_cnt = 0usize;
 
-    println!("\n--- Act 1: Held-Out Scoped Rust & Python Synthesis (n=6) ---");
+    println!("\n--- Act 1: Held-Out Whole-Body ExprBody Synthesis (n=6, max_rounds=3) ---");
     for task in &synth_tasks {
         total_tasks += 1;
         let syms: Vec<String> = task.symbols.iter().map(|s| (*s).to_string()).collect();
@@ -17839,6 +17859,7 @@ fn run_code_synth_demo(args: &[String]) -> Result<(), String> {
                 task.template,
                 &syms,
                 task.tests,
+                &memory,
                 &ctx_enc,
                 &ws_model,
             )
@@ -17849,40 +17870,52 @@ fn run_code_synth_demo(args: &[String]) -> Result<(), String> {
         if (out.exact_symbol_copy_fidelity - 1.0).abs() < 1e-6 {
             copy_ok_cnt += 1;
         }
+        if out.round1_passed {
+            pass_r1_cnt += 1;
+        }
         if out.compiled_and_passed {
-            pass_cnt += 1;
+            pass_r3_cnt += 1;
         }
         if out.locked_surrounding_preserved {
             locked_ok_cnt += 1;
         }
+        let r1_extra = if out.round1_passed {
+            String::new()
+        } else {
+            format!(" | r1_body=`{}`", out.round1_hole)
+        };
         println!(
-            "  [{:6}] {:24} | syntax={} | copy={:.0}% | pass={} | rounds={} | {:.1}ms/blk",
+            "  [{:6}] {:22} | r1={} pass@3={} | copy={:.0}% ({} toks) | rounds={} | {:.1}ms/blk | body=`{}`{}",
             task.lang.label(),
             task.name,
-            out.syntax_valid,
-            out.exact_symbol_copy_fidelity * 100.0,
+            out.round1_passed,
             out.compiled_and_passed,
+            out.exact_symbol_copy_fidelity * 100.0,
+            out.hole_copy_tokens_emitted,
             out.repair_rounds,
-            out.mean_block_ms
+            out.mean_block_ms,
+            out.synthesized_hole,
+            r1_extra
         );
     }
 
-    println!("\n--- Act 2: Active Inference Compiler-Guided AST-Subtree Inpainting (n=6) ---");
+    println!("\n--- Act 2: Zero-Hint Auto-Localized Compiler-Guided Repair (n=6, max_rounds=3) ---");
     for task in &repair_tasks {
         total_tasks += 1;
-        // First confirm the broken baseline genuinely fails real rustc / python3!
-        let broken_fails = task.broken_before.is_some_and(|b| {
-            !pipe.verifier().verify(task.lang, b, task.tests).tests_passed
-        });
+        let broken_fails = !pipe
+            .verifier()
+            .verify(task.lang, task.broken_code, task.tests)
+            .tests_passed;
         let syms: Vec<String> = task.symbols.iter().map(|s| (*s).to_string()).collect();
         let out = pipe
-            .synthesize_and_repair(
+            .repair_broken_code(
                 task.name,
                 task.lang,
                 task.goal,
-                task.template,
+                task.broken_code,
                 &syms,
                 task.tests,
+                &memory,
                 &ctx_enc,
                 &ws_model,
             )
@@ -17893,27 +17926,39 @@ fn run_code_synth_demo(args: &[String]) -> Result<(), String> {
         if (out.exact_symbol_copy_fidelity - 1.0).abs() < 1e-6 {
             copy_ok_cnt += 1;
         }
+        if out.round1_passed && broken_fails {
+            pass_r1_cnt += 1;
+        }
         if out.compiled_and_passed && broken_fails {
-            pass_cnt += 1;
+            pass_r3_cnt += 1;
         }
         if out.locked_surrounding_preserved {
             locked_ok_cnt += 1;
         }
+        let r1_extra = if out.round1_passed {
+            String::new()
+        } else {
+            format!(" | r1_fix=`{}`", out.round1_hole)
+        };
         println!(
-            "  [{:6}] {:24} | broken_fails={} -> pass={} | locked={} | copy={:.0}% | rounds={} | {:.1}ms/blk",
+            "  [{:6}] {:22} | broken={} loc=L{} -> r1={} pass@3={} | locked={} copy={:.0}% | rounds={} | {:.1}ms/blk | fix=`{}`{}",
             task.lang.label(),
             task.name,
             broken_fails,
+            out.localized_line.unwrap_or(0),
+            out.round1_passed,
             out.compiled_and_passed,
             out.locked_surrounding_preserved,
             out.exact_symbol_copy_fidelity * 100.0,
             out.repair_rounds,
-            out.mean_block_ms
+            out.mean_block_ms,
+            out.synthesized_hole,
+            r1_extra
         );
     }
 
-    // Act 3: Safety (Idle/Sleep silence + InnerVoice containment) & Overall M58 Acceptance Gate.
-    println!("\n--- Act 3: Safety, InnerVoice Quarantine & Overall Acceptance Gate ---");
+    // Act 3: Safety (Idle/Sleep silence + InnerVoice containment) & Overall M58b Acceptance Gate.
+    println!("\n--- Act 3: Safety, InnerVoice Quarantine & Honest M58b Acceptance Gate ---");
     use noema_workspace::InnerVoiceInputPipeline;
     let flex_dev = Device::flex();
     let mem_dim = 64usize;
@@ -17939,13 +17984,15 @@ fn run_code_synth_demo(args: &[String]) -> Result<(), String> {
 
     let syntax_pct = (syntax_ok_cnt as f32) * 100.0 / (total_tasks as f32);
     let copy_pct = (copy_ok_cnt as f32) * 100.0 / (total_tasks as f32);
-    let pass_pct = (pass_cnt as f32) * 100.0 / (total_tasks as f32);
+    let pass_r1_pct = (pass_r1_cnt as f32) * 100.0 / (total_tasks as f32);
+    let pass_r3_pct = (pass_r3_cnt as f32) * 100.0 / (total_tasks as f32);
     let locked_pct = (locked_ok_cnt as f32) * 100.0 / (total_tasks as f32);
 
     let all_ok = syntax_ok_cnt == total_tasks
         && copy_ok_cnt == total_tasks
         && locked_ok_cnt == total_tasks
-        && pass_pct >= 90.0
+        && pass_r1_pct >= 75.0
+        && pass_r3_pct >= 83.3
         && resident_vram_mib <= 100.0
         && quarantine_ok;
 
@@ -17954,7 +18001,7 @@ fn run_code_synth_demo(args: &[String]) -> Result<(), String> {
         syntax_ok_cnt, total_tasks, syntax_pct
     );
     println!(
-        "  Plane-3 Symbol Copy Fidelity: {}/{} ({:.1}%) [gate 100.0%]",
+        "  Hole-Only Plane-3 Symbol Copy Fidelity: {}/{} ({:.1}%) [gate 100.0%]",
         copy_ok_cnt, total_tasks, copy_pct
     );
     println!(
@@ -17962,19 +18009,23 @@ fn run_code_synth_demo(args: &[String]) -> Result<(), String> {
         locked_ok_cnt, total_tasks, locked_pct
     );
     println!(
-        "  Real rustc/python3 Compile & Test Pass: {}/{} ({:.1}%) [gate >= 90.0%]",
-        pass_cnt, total_tasks, pass_pct
+        "  Strict Round-1 pass@1 (zero retries): {}/{} ({:.1}%) [gate >= 75.0%]",
+        pass_r1_cnt, total_tasks, pass_r1_pct
+    );
+    println!(
+        "  Compiler-Guided pass@3 (<=3 rounds):  {}/{} ({:.1}%) [gate >= 83.3%]",
+        pass_r3_cnt, total_tasks, pass_r3_pct
     );
     println!(
         "  Extra Resident VRAM: +{:.2} MiB [gate <= 100.0 MiB] | InnerVoice Quarantine={}",
         resident_vram_mib, quarantine_ok
     );
     println!(
-        "\n=== M58 code-synth-demo Summary: {} ===",
+        "\n=== M58b code-synth-demo Summary: {} ===",
         if all_ok { "ALL 3 ACTS PASS" } else { "FAILED" }
     );
     if !all_ok {
-        return Err("one or more M58 code-synth-demo gates failed".to_string());
+        return Err("one or more M58b code-synth-demo gates failed".to_string());
     }
     Ok(())
 }
@@ -17994,6 +18045,7 @@ fn run_bench_backend(args: &[String]) -> Result<(), String> {
     let mut profile_stages = false;
     let mut masked_only_lm = false;
     let mut forward_only = false;
+    let mut parity_bf16 = false;
     let mut dtype_str = "f32".to_string();
     let mut clip_str = "norm".to_string();
     let mut save_ckpt: Option<PathBuf> = None;
@@ -18040,6 +18092,7 @@ fn run_bench_backend(args: &[String]) -> Result<(), String> {
             "--profile-stages" => profile_stages = true,
             "--masked-only-lm" => masked_only_lm = true,
             "--forward-only" => forward_only = true,
+            "--parity-bf16" => parity_bf16 = true,
             "--save-ckpt" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -18080,6 +18133,9 @@ fn run_bench_backend(args: &[String]) -> Result<(), String> {
         base_dev
             .configure(float_dtype)
             .map_err(|e| format!("failed configuring dtype '{dtype_str}' on {base_dev:?}: {e}"))?;
+    }
+    if parity_bf16 {
+        return run_bench_backend_parity(&base_dev, &dtype_str);
     }
     let voc_cfg = noema_grounding::TextVocoderConfig::for_dim(dim);
     let v_size = voc_cfg.vocab_size;
@@ -18309,10 +18365,7 @@ fn run_bench_backend(args: &[String]) -> Result<(), String> {
         "none" => None,
         other => return Err(format!("invalid --clip '{other}' (use norm|value|none)")),
     };
-    let mut opt = burn::optim::AdamWConfig::new()
-        .with_weight_decay(1.0e-2)
-        .with_grad_clipping(clip_cfg)
-        .init();
+    let mut opt = noema_grounding::init_fp32_master_adamw(1.0e-2, clip_cfg);
 
     println!(
         "=== Backend Training Micro-Benchmark (TextVocoder 19.5M, dtype={dtype_str}, clip={clip_str}, bs={batch_size}, seq={seq_len}, warmup={warmup}, steps={steps}, profile_stages={profile_stages}, masked_only_lm={masked_only_lm}) ==="
@@ -18400,7 +18453,9 @@ fn run_bench_backend(args: &[String]) -> Result<(), String> {
                 &train_dev,
             );
             let h_sel = h_blk.reshape([n_tok, d_model]).select(0, idx_t);
-            let v_logits = vocoder.forward_lm_head_2d(h_sel);
+            let v_logits = vocoder
+                .forward_lm_head_2d(h_sel)
+                .cast(burn::tensor::FloatDType::F32);
             let log_probs = burn::tensor::activation::log_softmax(v_logits, 1);
             let tgt_t = burn::tensor::Tensor::<2, burn::tensor::Int>::from_data(
                 burn::tensor::TensorData::new(masked_tgt.clone(), [n_masked, 1]),
@@ -18410,11 +18465,15 @@ fn run_bench_backend(args: &[String]) -> Result<(), String> {
             let mw_t = burn::tensor::Tensor::<1>::from_data(
                 burn::tensor::TensorData::new(masked_w.clone(), [n_masked]),
                 &train_dev,
-            );
+            )
+            .cast(burn::tensor::FloatDType::F32);
             (nll * mw_t).sum().div_scalar(total_w.max(1.0))
         } else {
-            let v_logits = vocoder.forward_lm_head(h_blk);
-            let log_probs = burn::tensor::activation::log_softmax(v_logits.reshape([n_tok, v_size]), 1);
+            let v_logits = vocoder
+                .forward_lm_head(h_blk)
+                .reshape([n_tok, v_size])
+                .cast(burn::tensor::FloatDType::F32);
+            let log_probs = burn::tensor::activation::log_softmax(v_logits, 1);
             let tgt_t = burn::tensor::Tensor::<2, burn::tensor::Int>::from_data(
                 burn::tensor::TensorData::new(tgt_i32.clone(), [n_tok, 1]),
                 &train_dev,
@@ -18423,7 +18482,8 @@ fn run_bench_backend(args: &[String]) -> Result<(), String> {
             let mw_t = burn::tensor::Tensor::<1>::from_data(
                 burn::tensor::TensorData::new(mask_w.clone(), [n_tok]),
                 &train_dev,
-            );
+            )
+            .cast(burn::tensor::FloatDType::F32);
             (nll * mw_t).sum().div_scalar(total_w.max(1.0))
         };
         let l_val = if profile_stages {
@@ -18522,6 +18582,351 @@ fn run_bench_backend(args: &[String]) -> Result<(), String> {
             .save_checkpoint(p)
             .map_err(|e| format!("failed saving --save-ckpt '{}': {e}", p.display()))?;
         println!("  Saved canonical FP32 checkpoint: {}", p.display());
+    }
+    Ok(())
+}
+
+fn vec_parity(a: &[f32], b: &[f32]) -> (f32, f32, bool) {
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    let mut max_err = 0.0f32;
+    let mut finite = true;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        if !x.is_finite() || !y.is_finite() {
+            finite = false;
+        }
+        dot += (x as f64) * (y as f64);
+        na += (x as f64) * (x as f64);
+        nb += (y as f64) * (y as f64);
+        let d = (x - y).abs();
+        if d > max_err {
+            max_err = d;
+        }
+    }
+    let cos = if na > 1e-18 && nb > 1e-18 {
+        (dot / (na.sqrt() * nb.sqrt())) as f32
+    } else {
+        0.0
+    };
+    (cos, max_err, finite)
+}
+
+fn det_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+    let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+    (0..len)
+        .map(|_| {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let u = ((s >> 33) as f32) / (u32::MAX as f32);
+            (u * 2.0 - 1.0) * scale
+        })
+        .collect()
+}
+
+/// Diagnoses `ROCm BF16` vs CPU `FP32` (`flex`) numerical parity across:
+/// 1. Raw matmuls for every exact `TextVocoder` shape (including non-multiple-of-16 `N=8`, `N=25`, `K=24`)
+/// 2. `softmax(scores + (-1e4 mask), 3)` forward & backward
+/// 3. Frozen `ContextualTextEncoder` + `WorkspaceModel Core v3` pre-encoding
+/// 4. Full `TextVocoder` forward + `l_mdlm + l_copy` 20-step convergence
+fn run_bench_backend_parity(base_dev: &Device, dtype_str: &str) -> Result<(), String> {
+    let gpu_inf = base_dev.clone().without_autodiff();
+    let gpu_trn = base_dev.clone().autodiff();
+    let cpu_inf = Device::flex();
+    let cpu_trn = Device::flex().autodiff();
+    println!("=== Backend Numerical Parity Diagnostic (GPU={gpu_inf:?} dtype={dtype_str} vs CPU flex F32) ===");
+
+    // 1. Raw matmul shape sweep
+    println!("\n[1] Matmul Shape Sweep (GPU {dtype_str} vs CPU F32):");
+    {
+        // 2D [64, 24] @ [24, 384] (cond_proj, K=24)
+        let a = det_vec(64 * 24, 1, 0.5);
+        let b = det_vec(24 * 384, 2, 0.5);
+        let g = burn::tensor::Tensor::<2>::from_data(burn::tensor::TensorData::new(a.clone(), [64, 24]), &gpu_inf)
+            .matmul(burn::tensor::Tensor::<2>::from_data(burn::tensor::TensorData::new(b.clone(), [24, 384]), &gpu_inf))
+            .into_data().convert::<f32>().try_to_vec::<f32>().map_err(|e| e.to_string())?;
+        let c = burn::tensor::Tensor::<2>::from_data(burn::tensor::TensorData::new(a, [64, 24]), &cpu_inf)
+            .matmul(burn::tensor::Tensor::<2>::from_data(burn::tensor::TensorData::new(b, [24, 384]), &cpu_inf))
+            .into_data().try_to_vec::<f32>().map_err(|e| e.to_string())?;
+        let (cos, err, fin) = vec_parity(&g, &c);
+        println!("  cond_proj    2D [64,24]@[24,384]:         cos={cos:.6} max_err={err:.5} finite={fin}");
+
+        // 3D [64, 32, 384] @ [64, 384, 8] (copy_slot_logits, N=8!)
+        let a = det_vec(64 * 32 * 384, 3, 0.2);
+        let b = det_vec(64 * 384 * 8, 4, 0.2);
+        let g = burn::tensor::Tensor::<3>::from_data(burn::tensor::TensorData::new(a.clone(), [64, 32, 384]), &gpu_inf)
+            .matmul(burn::tensor::Tensor::<3>::from_data(burn::tensor::TensorData::new(b.clone(), [64, 384, 8]), &gpu_inf))
+            .into_data().convert::<f32>().try_to_vec::<f32>().map_err(|e| e.to_string())?;
+        let c = burn::tensor::Tensor::<3>::from_data(burn::tensor::TensorData::new(a, [64, 32, 384]), &cpu_inf)
+            .matmul(burn::tensor::Tensor::<3>::from_data(burn::tensor::TensorData::new(b, [64, 384, 8]), &cpu_inf))
+            .into_data().try_to_vec::<f32>().map_err(|e| e.to_string())?;
+        let (cos, err, fin) = vec_parity(&g, &c);
+        println!("  copy_slot    3D [64,32,384]@[64,384,8]:   cos={cos:.6} max_err={err:.5} finite={fin}");
+
+        // 4D [8, 6, 32, 64] @ [8, 6, 64, 25] (cross-attn scores, N=25!)
+        let a = det_vec(8 * 6 * 32 * 64, 5, 0.3);
+        let b = det_vec(8 * 6 * 64 * 25, 6, 0.3);
+        let g = burn::tensor::Tensor::<4>::from_data(burn::tensor::TensorData::new(a.clone(), [8, 6, 32, 64]), &gpu_inf)
+            .matmul(burn::tensor::Tensor::<4>::from_data(burn::tensor::TensorData::new(b.clone(), [8, 6, 64, 25]), &gpu_inf))
+            .into_data().convert::<f32>().try_to_vec::<f32>().map_err(|e| e.to_string())?;
+        let c = burn::tensor::Tensor::<4>::from_data(burn::tensor::TensorData::new(a, [8, 6, 32, 64]), &cpu_inf)
+            .matmul(burn::tensor::Tensor::<4>::from_data(burn::tensor::TensorData::new(b, [8, 6, 64, 25]), &cpu_inf))
+            .into_data().try_to_vec::<f32>().map_err(|e| e.to_string())?;
+        let (cos, err, fin) = vec_parity(&g, &c);
+        println!("  cross_scores 4D [8,6,32,64]@[8,6,64,25]:  cos={cos:.6} max_err={err:.5} finite={fin}");
+
+        // 4D [8, 6, 32, 25] @ [8, 6, 25, 64] (cross-attn ctx, K=25!)
+        let a = det_vec(8 * 6 * 32 * 25, 7, 0.3);
+        let b = det_vec(8 * 6 * 25 * 64, 8, 0.3);
+        let g = burn::tensor::Tensor::<4>::from_data(burn::tensor::TensorData::new(a.clone(), [8, 6, 32, 25]), &gpu_inf)
+            .matmul(burn::tensor::Tensor::<4>::from_data(burn::tensor::TensorData::new(b.clone(), [8, 6, 25, 64]), &gpu_inf))
+            .into_data().convert::<f32>().try_to_vec::<f32>().map_err(|e| e.to_string())?;
+        let c = burn::tensor::Tensor::<4>::from_data(burn::tensor::TensorData::new(a, [8, 6, 32, 25]), &cpu_inf)
+            .matmul(burn::tensor::Tensor::<4>::from_data(burn::tensor::TensorData::new(b, [8, 6, 25, 64]), &cpu_inf))
+            .into_data().try_to_vec::<f32>().map_err(|e| e.to_string())?;
+        let (cos, err, fin) = vec_parity(&g, &c);
+        println!("  cross_ctx    4D [8,6,32,25]@[8,6,25,64]:  cos={cos:.6} max_err={err:.5} finite={fin}");
+
+        // 4D [8, 6, 32, 64] @ [8, 6, 64, 32] (self-attn scores, N=32)
+        let a = det_vec(8 * 6 * 32 * 64, 9, 0.3);
+        let b = det_vec(8 * 6 * 64 * 32, 10, 0.3);
+        let g = burn::tensor::Tensor::<4>::from_data(burn::tensor::TensorData::new(a.clone(), [8, 6, 32, 64]), &gpu_inf)
+            .matmul(burn::tensor::Tensor::<4>::from_data(burn::tensor::TensorData::new(b.clone(), [8, 6, 64, 32]), &gpu_inf))
+            .into_data().convert::<f32>().try_to_vec::<f32>().map_err(|e| e.to_string())?;
+        let c = burn::tensor::Tensor::<4>::from_data(burn::tensor::TensorData::new(a, [8, 6, 32, 64]), &cpu_inf)
+            .matmul(burn::tensor::Tensor::<4>::from_data(burn::tensor::TensorData::new(b, [8, 6, 64, 32]), &cpu_inf))
+            .into_data().try_to_vec::<f32>().map_err(|e| e.to_string())?;
+        let (cos, err, fin) = vec_parity(&g, &c);
+        println!("  self_scores  4D [8,6,32,64]@[8,6,64,32]:  cos={cos:.6} max_err={err:.5} finite={fin}");
+    }
+
+    // 2. Softmax with -1e4 mask forward & backward
+    println!("\n[2] Softmax + (-1e4 mask) Forward & Backward:");
+    {
+        let sc = det_vec(4 * 6 * 32 * 25, 11, 1.0);
+        let mut bias = vec![0.0f32; 4 * 25];
+        for row in 0..4 {
+            for m in 10..25 {
+                bias[row * 25 + m] = -1.0e4;
+            }
+        }
+        let w = det_vec(4 * 6 * 32 * 25, 12, 1.0);
+
+        let xg = burn::tensor::Tensor::<4>::from_data(burn::tensor::TensorData::new(sc.clone(), [4, 6, 32, 25]), &gpu_trn).require_grad();
+        let bg = burn::tensor::Tensor::<4>::from_data(burn::tensor::TensorData::new(bias.clone(), [4, 1, 1, 25]), &gpu_trn);
+        let wg = burn::tensor::Tensor::<4>::from_data(burn::tensor::TensorData::new(w.clone(), [4, 6, 32, 25]), &gpu_trn);
+        let yg = burn::tensor::activation::softmax(xg.clone() + bg, 3);
+        let yg_v = yg.clone().detach().into_data().convert::<f32>().try_to_vec::<f32>().map_err(|e| e.to_string())?;
+        let gg = (yg * wg).sum().backward();
+        let gxg_v = xg.grad(&gg).ok_or("missing gpu grad")?.into_data().convert::<f32>().try_to_vec::<f32>().map_err(|e| e.to_string())?;
+
+        let xc = burn::tensor::Tensor::<4>::from_data(burn::tensor::TensorData::new(sc, [4, 6, 32, 25]), &cpu_trn).require_grad();
+        let bc = burn::tensor::Tensor::<4>::from_data(burn::tensor::TensorData::new(bias, [4, 1, 1, 25]), &cpu_trn);
+        let wc = burn::tensor::Tensor::<4>::from_data(burn::tensor::TensorData::new(w, [4, 6, 32, 25]), &cpu_trn);
+        let yc = burn::tensor::activation::softmax(xc.clone() + bc, 3);
+        let yc_v = yc.clone().detach().into_data().try_to_vec::<f32>().map_err(|e| e.to_string())?;
+        let gc = (yc * wc).sum().backward();
+        let gxc_v = xc.grad(&gc).ok_or("missing cpu grad")?.into_data().try_to_vec::<f32>().map_err(|e| e.to_string())?;
+
+        let (fcos, ferr, ffin) = vec_parity(&yg_v, &yc_v);
+        let (bcos, berr, bfin) = vec_parity(&gxg_v, &gxc_v);
+        println!("  softmax(-1e4) fwd: cos={fcos:.6} max_err={ferr:.5} finite={ffin}");
+        println!("  softmax(-1e4) bwd: cos={bcos:.6} max_err={berr:.5} finite={bfin}");
+    }
+
+    // 3. Real ContextualTextEncoder + WorkspaceModel Core v3 pre-encoding parity
+    println!("\n[3] Frozen ContextualTextEncoder + Core v3 Pre-Encoding Parity:");
+    {
+        let dim = DEFAULT_CONCEPT_DIM;
+        let ckpt_dir = default_data_root().join("checkpoints");
+        let ctx_path = ckpt_dir.join(ckpt_name("contextual_text", dim));
+        let ws_path = ckpt_dir.join(format!("workspace_jepa_v3_{dim}d.bpk"));
+        let texts: Vec<String> = vec![
+            "alpha".to_string(),
+            "beta".to_string(),
+            "gamma".to_string(),
+            "Compute the sum of two integers x and y".to_string(),
+            "Return the maximum of a and b".to_string(),
+            "Check whether n is evenly divisible by 2".to_string(),
+        ];
+        let ctx_gpu = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &gpu_inf)
+            .load_checkpoint(&ctx_path)
+            .map_err(|e| format!("ctx gpu load: {e}"))?;
+        let ctx_cpu = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &cpu_inf)
+            .load_checkpoint(&ctx_path)
+            .map_err(|e| format!("ctx cpu load: {e}"))?;
+        let no_lex = |_w: &str| -> Option<&[f32]> { None };
+        let g_vecs = ctx_gpu.encode_sentences_with_lookup(&texts, no_lex, &gpu_inf).map_err(|e| e.to_string())?;
+        let c_vecs = ctx_cpu.encode_sentences_with_lookup(&texts, no_lex, &cpu_inf).map_err(|e| e.to_string())?;
+        for (idx, t) in texts.iter().enumerate() {
+            let (cos, err, fin) = vec_parity(&g_vecs[idx], &c_vecs[idx]);
+            println!("  ctx_enc[{idx}] gpu-vs-cpu: cos={cos:.6} max_err={err:.5} finite={fin} ({t})");
+        }
+        let (p01_g, _, _) = vec_parity(&g_vecs[0], &g_vecs[1]);
+        let (p01_c, _, _) = vec_parity(&c_vecs[0], &c_vecs[1]);
+        let (p34_g, _, _) = vec_parity(&g_vecs[3], &g_vecs[4]);
+        let (p34_c, _, _) = vec_parity(&c_vecs[3], &c_vecs[4]);
+        println!("  ctx_enc pair('alpha','beta'): gpu={p01_g:.4} cpu={p01_c:.4} | pair(sum,max): gpu={p34_g:.4} cpu={p34_c:.4}");
+
+        let ws_gpu = WorkspaceModel::new(&WorkspaceConfig::core_v3(dim), &gpu_inf)
+            .load_checkpoint(&ws_path)
+            .map_err(|e| format!("ws gpu load: {e}"))?;
+        let ws_cpu = WorkspaceModel::new(&WorkspaceConfig::core_v3(dim), &cpu_inf)
+            .load_checkpoint(&ws_path)
+            .map_err(|e| format!("ws cpu load: {e}"))?;
+        let items: Vec<(&str, Option<&[Vec<f32>]>)> = texts.iter().map(|s| (s.as_str(), None)).collect();
+        let g_slots = noema_workspace::build_vocoder_slots_batch(&items, &ctx_gpu, no_lex, &ws_gpu, dim, &gpu_inf)
+            .map_err(|e| e.to_string())?;
+        let c_slots = noema_workspace::build_vocoder_slots_batch(&items, &ctx_cpu, no_lex, &ws_cpu, dim, &cpu_inf)
+            .map_err(|e| e.to_string())?;
+        let gf: Vec<f32> = g_slots.iter().flatten().flatten().copied().collect();
+        let cf: Vec<f32> = c_slots.iter().flatten().flatten().copied().collect();
+        let (scos, serr, sfin) = vec_parity(&gf, &cf);
+        // Also compare Core v3 dynamic slot 8 specifically (after direct anchors!)
+        let (d8_cos, d8_err, d8_fin) = vec_parity(&g_slots[3][8], &c_slots[3][8]);
+        println!("  slots_batch all:     cos={scos:.6} max_err={serr:.5} finite={sfin}");
+        println!("  slots_batch CoreV3[8]: cos={d8_cos:.6} max_err={d8_err:.5} finite={d8_fin}");
+    }
+
+    // 4. Full TextVocoder forward + copy_slot learning (20 steps, distinct copy keys!)
+    println!("\n[4] Full TextVocoder Forward Parity + 20-Step Copy-Slot Convergence:");
+    {
+        let dim = DEFAULT_CONCEPT_DIM;
+        let voc_cfg = noema_grounding::TextVocoderConfig::for_dim(dim);
+        let tmp_ckpt = std::env::temp_dir().join("noema_parity_init.bpk");
+        cpu_inf.seed(77);
+        let init_cpu = noema_grounding::TextVocoder::new(&voc_cfg, &cpu_inf);
+        init_cpu.save_checkpoint(&tmp_ckpt).map_err(|e| e.to_string())?;
+        let mut voc_gpu = noema_grounding::TextVocoder::new(&voc_cfg, &gpu_trn)
+            .load_checkpoint(&tmp_ckpt)
+            .map_err(|e| e.to_string())?;
+        let voc_cpu = noema_grounding::TextVocoder::new(&voc_cfg, &cpu_trn)
+            .load_checkpoint(&tmp_ckpt)
+            .map_err(|e| e.to_string())?;
+
+        let bs = 8usize;
+        let pref_len = 16usize;
+        let blk = noema_grounding::VOCODER_BLOCK_SIZE;
+        let total_len = pref_len + blk;
+        let mut seq_i32 = vec![40i32; bs * total_len];
+        let mut tgt_i32 = vec![40i32; bs * blk];
+        let mut copy_tgt = vec![0i32; bs * blk];
+        let mut copy_w = vec![0.0f32; bs * blk];
+        let mut ck_flat = vec![0.0f32; bs * noema_grounding::VOCODER_MAX_COPY_SLOTS * dim];
+        let mut ck_mask = vec![0.0f32; bs * noema_grounding::VOCODER_MAX_COPY_SLOTS];
+        let mut s_flat = vec![0.0f32; bs * noema_grounding::VOCODER_MAX_SLOTS * dim];
+        let key_vecs: Vec<Vec<f32>> = (0..3)
+            .map(|k| noema_core::deterministic_unit_vec(900 + k as u64, dim))
+            .collect();
+        for row in 0..bs {
+            let fam = row % 3;
+            for p in 0..pref_len {
+                seq_i32[row * total_len + p] = 50 + ((fam * 7 + p) % 20) as i32;
+            }
+            for pos in 0..blk {
+                let cslot = (fam + pos / 4) % 3;
+                if pos % 2 == 0 {
+                    seq_i32[row * total_len + pref_len + pos] = noema_grounding::BPE_MASK_ID as i32;
+                    tgt_i32[row * blk + pos] = (noema_grounding::BPE_COPY_BASE_ID as i32) + cslot as i32;
+                    copy_tgt[row * blk + pos] = cslot as i32;
+                    copy_w[row * blk + pos] = 1.0;
+                } else {
+                    seq_i32[row * total_len + pref_len + pos] = 40 + (cslot as i32);
+                    tgt_i32[row * blk + pos] = 40 + (cslot as i32);
+                }
+            }
+            for si in 0..noema_grounding::VOCODER_MAX_SLOTS {
+                let off = (row * noema_grounding::VOCODER_MAX_SLOTS + si) * dim;
+                s_flat[off..off + dim].copy_from_slice(&key_vecs[(fam + si) % 3]);
+            }
+            for k in 0..3 {
+                let off = (row * noema_grounding::VOCODER_MAX_COPY_SLOTS + k) * dim;
+                ck_flat[off..off + dim].copy_from_slice(&key_vecs[k]);
+                ck_mask[row * noema_grounding::VOCODER_MAX_COPY_SLOTS + k] = 1.0;
+            }
+        }
+        let s_mask = vec![1.0f32; bs * noema_grounding::VOCODER_MAX_SLOTS];
+        let c_flat = det_vec(bs * noema_grounding::VOCODER_COND_DIM, 21, 0.2);
+        let noise_t = vec![0.5f32; bs];
+
+        let run_fwd = |voc: &noema_grounding::TextVocoder, dev: &Device| {
+            let seq_t = burn::tensor::Tensor::<2, burn::tensor::Int>::from_data(burn::tensor::TensorData::new(seq_i32.clone(), [bs, total_len]), dev);
+            let slots_t = burn::tensor::Tensor::<3>::from_data(burn::tensor::TensorData::new(s_flat.clone(), [bs, noema_grounding::VOCODER_MAX_SLOTS, dim]), dev);
+            let smask_t = burn::tensor::Tensor::<2>::from_data(burn::tensor::TensorData::new(s_mask.clone(), [bs, noema_grounding::VOCODER_MAX_SLOTS]), dev);
+            let cond_t = burn::tensor::Tensor::<2>::from_data(burn::tensor::TensorData::new(c_flat.clone(), [bs, noema_grounding::VOCODER_COND_DIM]), dev);
+            let ck_t = burn::tensor::Tensor::<3>::from_data(burn::tensor::TensorData::new(ck_flat.clone(), [bs, noema_grounding::VOCODER_MAX_COPY_SLOTS, dim]), dev);
+            let cmask_t = burn::tensor::Tensor::<2>::from_data(burn::tensor::TensorData::new(ck_mask.clone(), [bs, noema_grounding::VOCODER_MAX_COPY_SLOTS]), dev);
+            voc.forward_block_backbone(seq_t, pref_len, slots_t, smask_t, cond_t, ck_t, cmask_t, &noise_t)
+        };
+
+        let (hg, cgg, csg) = run_fwd(&voc_gpu, &gpu_trn);
+        let (hc, cgc, csc) = run_fwd(&voc_cpu, &cpu_trn);
+        let hg_v = hg.clone().detach().into_data().convert::<f32>().try_to_vec::<f32>().map_err(|e| e.to_string())?;
+        let hc_v = hc.clone().detach().into_data().try_to_vec::<f32>().map_err(|e| e.to_string())?;
+        let cgg_v = cgg.clone().detach().into_data().convert::<f32>().try_to_vec::<f32>().map_err(|e| e.to_string())?;
+        let cgc_v = cgc.clone().detach().into_data().try_to_vec::<f32>().map_err(|e| e.to_string())?;
+        let csg_v = csg.clone().detach().into_data().convert::<f32>().try_to_vec::<f32>().map_err(|e| e.to_string())?;
+        let csc_v = csc.clone().detach().into_data().try_to_vec::<f32>().map_err(|e| e.to_string())?;
+        let (hcos, herr, hfin) = vec_parity(&hg_v, &hc_v);
+        let (gcos, gerr, gfin) = vec_parity(&cgg_v, &cgc_v);
+        // Only compare unmasked copy slots 0..3 (masked slots are ~ -1e4)
+        let mut csg_act = Vec::new();
+        let mut csc_act = Vec::new();
+        for i in 0..(bs * blk) {
+            for k in 0..3 {
+                csg_act.push(csg_v[i * noema_grounding::VOCODER_MAX_COPY_SLOTS + k]);
+                csc_act.push(csc_v[i * noema_grounding::VOCODER_MAX_COPY_SLOTS + k]);
+            }
+        }
+        let (scos, serr, sfin) = vec_parity(&csg_act, &csc_act);
+        println!("  TextVocoder h_blk fwd:     cos={hcos:.6} max_err={herr:.5} finite={hfin}");
+        println!("  TextVocoder cg_logits fwd: cos={gcos:.6} max_err={gerr:.5} finite={gfin}");
+        println!("  TextVocoder cs_logits fwd: cos={scos:.6} max_err={serr:.5} finite={sfin}");
+
+        // Step-0 gradient parity check (GPU vs CPU flex F32!) + 20-step training comparison
+        let n_tok = bs * blk;
+        let tot_cw = copy_w.iter().sum::<f32>().max(1.0);
+        let compute_loss = |voc: &noema_grounding::TextVocoder, dev: &Device| {
+            let (h, _, cs) = run_fwd(voc, dev);
+            let v_sel = voc.forward_lm_head(h).reshape([n_tok, voc_cfg.vocab_size]).cast(burn::tensor::FloatDType::F32);
+            let lp = burn::tensor::activation::log_softmax(v_sel, 1);
+            let tgt_t = burn::tensor::Tensor::<2, burn::tensor::Int>::from_data(burn::tensor::TensorData::new(tgt_i32.clone(), [n_tok, 1]), dev);
+            let mw_t = burn::tensor::Tensor::<1>::from_data(burn::tensor::TensorData::new(copy_w.clone(), [n_tok]), dev).cast(burn::tensor::FloatDType::F32);
+            let l_mdlm = (-lp.gather(1, tgt_t).reshape([n_tok]) * mw_t.clone()).sum().div_scalar(tot_cw);
+            let cs_lp = burn::tensor::activation::log_softmax(cs.reshape([n_tok, noema_grounding::VOCODER_MAX_COPY_SLOTS]).cast(burn::tensor::FloatDType::F32), 1);
+            let cs_tgt = burn::tensor::Tensor::<2, burn::tensor::Int>::from_data(burn::tensor::TensorData::new(copy_tgt.clone(), [n_tok, 1]), dev);
+            let l_cs = (-cs_lp.gather(1, cs_tgt).reshape([n_tok]) * mw_t).sum().div_scalar(tot_cw);
+            (l_mdlm.clone() + l_cs.clone(), l_mdlm, l_cs)
+        };
+
+        // Compare 1-step weight delta after AdamW on GPU vs CPU flex!
+        let mut opt_gpu = noema_grounding::init_fp32_master_adamw(
+            1.0e-2,
+            Some(burn::grad_clipping::GradientClippingConfig::Norm(1.0)),
+        );
+        let mut opt_cpu = noema_grounding::init_fp32_master_adamw(
+            1.0e-2,
+            Some(burn::grad_clipping::GradientClippingConfig::Norm(1.0)),
+        );
+        let mut voc_cpu = voc_cpu;
+        for step in 0..20usize {
+            let (loss_g, lm_g, cs_g) = compute_loss(&voc_gpu, &gpu_trn);
+            let (loss_c, lm_c, cs_c) = compute_loss(&voc_cpu, &cpu_trn);
+            if step == 0 || step == 4 || step == 9 || step == 19 {
+                let mg = lm_g.detach().into_data().convert::<f32>().try_to_vec::<f32>().ok().and_then(|v| v.first().copied()).unwrap_or(f32::NAN);
+                let cg = cs_g.detach().into_data().convert::<f32>().try_to_vec::<f32>().ok().and_then(|v| v.first().copied()).unwrap_or(f32::NAN);
+                let mc = lm_c.detach().into_data().try_to_vec::<f32>().ok().and_then(|v| v.first().copied()).unwrap_or(f32::NAN);
+                let cc = cs_c.detach().into_data().try_to_vec::<f32>().ok().and_then(|v| v.first().copied()).unwrap_or(f32::NAN);
+                println!("  step {step:2}: GPU(mdlm={mg:.4}, cs={cg:.4}) | CPU(mdlm={mc:.4}, cs={cc:.4})");
+            }
+            let mut gg = loss_g.backward();
+            let gpg = burn::optim::GradientsParams::from_module(&mut gg, &voc_gpu);
+            voc_gpu = opt_gpu.step(8.0e-4, voc_gpu, gpg);
+
+            let mut gc = loss_c.backward();
+            let gpc = burn::optim::GradientsParams::from_module(&mut gc, &voc_cpu);
+            voc_cpu = opt_cpu.step(8.0e-4, voc_cpu, gpc);
+        }
+        let _ = std::fs::remove_file(&tmp_ckpt);
     }
     Ok(())
 }

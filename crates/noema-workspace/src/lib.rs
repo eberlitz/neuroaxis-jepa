@@ -261,7 +261,7 @@ pub use vocoder_pipeline::{
 pub use vocoder_train::{TextVocoderTrainConfig, TextVocoderTrainReport, train_text_vocoder};
 pub use code_vocoder_pipeline::{
     CodeSynthesisOutcome, CodeVocoderPipeline, CodeVocoderPipelineConfig,
-    CodeVocoderPipelineStats, SandboxedCodeVerifier, SandboxedVerifyResult,
+    CodeVocoderPipelineStats, PendingCodeTask, SandboxedCodeVerifier, SandboxedVerifyResult,
 };
 pub use code_vocoder_train::{
     CodeVocoderTrainConfig, CodeVocoderTrainReport, train_code_vocoder,

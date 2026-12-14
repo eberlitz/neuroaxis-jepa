@@ -17,9 +17,9 @@ use std::path::Path;
 use std::time::Instant;
 
 use burn::grad_clipping::GradientClippingConfig;
-use burn::optim::{AdamWConfig, GradientsParams};
+use burn::optim::GradientsParams;
 use burn::prelude::*;
-use burn::tensor::{Int, TensorData, activation};
+use burn::tensor::{FloatDType, Int, TensorData, activation};
 use noema_core::{
     DEFAULT_CONCEPT_DIM, LanguageTag, SemanticRelationKind, l2_norm, l2_normalize,
 };
@@ -30,7 +30,7 @@ use noema_grounding::{
     VOCODER_INTENT_ASK_CLARIFICATION, VOCODER_INTENT_EXPRESS_JOY, VOCODER_INTENT_EXPRESS_PAIN,
     VOCODER_INTENT_NARRATIVE, VOCODER_INTENT_REFUSAL, VOCODER_INTENT_REPORT_FACT,
     VOCODER_INTENT_STATEMENT, VOCODER_LANG_EN, VOCODER_LANG_PT, VOCODER_MAX_COPY_SLOTS,
-    VOCODER_MAX_SEQ_LEN, VOCODER_MAX_SLOTS, build_vocoder_cond_vec,
+    VOCODER_MAX_SEQ_LEN, VOCODER_MAX_SLOTS, build_vocoder_cond_vec, init_fp32_master_adamw,
 };
 use noema_memory::AssociativeMemory;
 
@@ -884,10 +884,7 @@ pub fn train_text_vocoder(
         cfg.lr
     );
 
-    let mut opt = AdamWConfig::new()
-        .with_weight_decay(1.0e-2)
-        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-        .init();
+    let mut opt = init_fp32_master_adamw(1.0e-2, Some(GradientClippingConfig::Norm(1.0)));
 
     let bs = cfg.batch_size.max(8);
     let steps_per_epoch: usize = buckets.iter().map(|b| b.len() / bs).sum();
@@ -1093,7 +1090,7 @@ pub fn train_text_vocoder(
                     &train_dev,
                 );
                 let h_sel = h_blk.reshape([n_tok, d_model]).select(0, idx_t);
-                let v_sel = vocoder.forward_lm_head_2d(h_sel);
+                let v_sel = vocoder.forward_lm_head_2d(h_sel).cast(FloatDType::F32);
                 let log_probs = activation::log_softmax(v_sel, 1);
                 let tgt_t = Tensor::<2, Int>::from_data(
                     TensorData::new(masked_tgt, [n_masked, 1]),
@@ -1101,25 +1098,31 @@ pub fn train_text_vocoder(
                 );
                 let nll = -log_probs.gather(1, tgt_t).reshape([n_masked]);
                 let mw_t =
-                    Tensor::<1>::from_data(TensorData::new(masked_w, [n_masked]), &train_dev);
+                    Tensor::<1>::from_data(TensorData::new(masked_w, [n_masked]), &train_dev)
+                        .cast(FloatDType::F32);
                 (nll * mw_t).sum().div_scalar(total_masked_w.max(1.0))
             } else {
-                let v_flat = vocoder.forward_lm_head(h_blk).reshape([n_tok, v_size]);
+                let v_flat = vocoder
+                    .forward_lm_head(h_blk)
+                    .reshape([n_tok, v_size])
+                    .cast(FloatDType::F32);
                 let log_probs = activation::log_softmax(v_flat, 1);
                 let tgt_t =
                     Tensor::<2, Int>::from_data(TensorData::new(tgt_i32, [n_tok, 1]), &train_dev);
                 let nll = -log_probs.gather(1, tgt_t).reshape([n_tok]);
                 let mw_t =
-                    Tensor::<1>::from_data(TensorData::new(mask_w.clone(), [n_tok]), &train_dev);
+                    Tensor::<1>::from_data(TensorData::new(mask_w.clone(), [n_tok]), &train_dev)
+                        .cast(FloatDType::F32);
                 (nll * mw_t).sum().div_scalar(total_masked_w.max(1.0))
             };
 
-            // 2. Plane-3 Pointer-Copy gate BCE + slot CE (`l_copy`)
-            let cg_flat = cg_logits.reshape([n_tok]);
+            // 2. Plane-3 Pointer-Copy gate BCE + slot CE (`l_copy`, computed in FP32 for BF16 parity)
+            let cg_flat = cg_logits.reshape([n_tok]).cast(FloatDType::F32);
             let cg_tgt_t = Tensor::<1>::from_data(
                 TensorData::new(copy_gate_tgt, [n_tok]),
                 &train_dev,
-            );
+            )
+            .cast(FloatDType::F32);
             // Numerically stable BCE: max(x, 0) - x*y + log(1 + exp(-|x|))
             let bce = activation::relu(cg_flat.clone())
                 - cg_flat.clone() * cg_tgt_t
@@ -1129,11 +1132,14 @@ pub fn train_text_vocoder(
                 .map(|&w| if w > 0.0 { 1.0 } else { 0.0 })
                 .collect();
             let valid_cnt = valid_mask_f.iter().sum::<f32>().max(1.0);
-            let vm_t = Tensor::<1>::from_data(TensorData::new(valid_mask_f, [n_tok]), &train_dev);
+            let vm_t = Tensor::<1>::from_data(TensorData::new(valid_mask_f, [n_tok]), &train_dev)
+                .cast(FloatDType::F32);
             let l_copy_gate = (bce * vm_t).sum().div_scalar(valid_cnt);
 
             let l_copy = if total_copy_pos > 0.5 {
-                let cs_flat = cs_logits.reshape([n_tok, VOCODER_MAX_COPY_SLOTS]);
+                let cs_flat = cs_logits
+                    .reshape([n_tok, VOCODER_MAX_COPY_SLOTS])
+                    .cast(FloatDType::F32);
                 let cs_lp = activation::log_softmax(cs_flat, 1);
                 let cs_tgt_t = Tensor::<2, Int>::from_data(
                     TensorData::new(copy_slot_tgt, [n_tok, 1]),
@@ -1141,7 +1147,8 @@ pub fn train_text_vocoder(
                 );
                 let cs_nll = -cs_lp.gather(1, cs_tgt_t).reshape([n_tok]);
                 let csw_t =
-                    Tensor::<1>::from_data(TensorData::new(copy_slot_w, [n_tok]), &train_dev);
+                    Tensor::<1>::from_data(TensorData::new(copy_slot_w, [n_tok]), &train_dev)
+                        .cast(FloatDType::F32);
                 let l_copy_slot = (cs_nll * csw_t).sum().div_scalar(total_copy_pos);
                 l_copy_gate.mul_scalar(0.35) + l_copy_slot.mul_scalar(0.50)
             } else {
@@ -1342,7 +1349,7 @@ pub fn train_text_vocoder(
                     &infer_dev,
                 );
                 let h_sel = h_blk.reshape([n_tok, d_model]).select(0, idx_t);
-                let v_sel = eval_voc.forward_lm_head_2d(h_sel);
+                let v_sel = eval_voc.forward_lm_head_2d(h_sel).cast(FloatDType::F32);
                 let log_probs = activation::log_softmax(v_sel, 1);
                 let tgt_t = Tensor::<2, Int>::from_data(
                     TensorData::new(vmasked_tgt, [vn_masked, 1]),
@@ -1353,7 +1360,8 @@ pub fn train_text_vocoder(
                     let gw_t = Tensor::<1>::from_data(
                         TensorData::new(vmasked_gnd_w, [vn_masked]),
                         &infer_dev,
-                    );
+                    )
+                    .cast(FloatDType::F32);
                     let gl = (nll.clone() * gw_t)
                         .sum()
                         .into_data()
@@ -1369,7 +1377,8 @@ pub fn train_text_vocoder(
                     let pw_t = Tensor::<1>::from_data(
                         TensorData::new(vmasked_prose_w, [vn_masked]),
                         &infer_dev,
-                    );
+                    )
+                    .cast(FloatDType::F32);
                     let pl = (nll * pw_t)
                         .sum()
                         .into_data()
@@ -1381,9 +1390,11 @@ pub fn train_text_vocoder(
                     prose_loss_sum += pl;
                     prose_w_sum += batch_prose_w;
                 }
-                let mw_t = Tensor::<1>::from_data(TensorData::new(vmask_w, [n_tok]), &infer_dev);
-                let cg_flat = cg_logits.reshape([n_tok]);
-                let cg_tgt_t = Tensor::<1>::from_data(TensorData::new(vcg_tgt, [n_tok]), &infer_dev);
+                let mw_t = Tensor::<1>::from_data(TensorData::new(vmask_w, [n_tok]), &infer_dev)
+                    .cast(FloatDType::F32);
+                let cg_flat = cg_logits.reshape([n_tok]).cast(FloatDType::F32);
+                let cg_tgt_t = Tensor::<1>::from_data(TensorData::new(vcg_tgt, [n_tok]), &infer_dev)
+                    .cast(FloatDType::F32);
                 let bce = activation::relu(cg_flat.clone())
                     - cg_flat.clone() * cg_tgt_t
                     + (cg_flat.abs().neg().exp() + 1.0).log();

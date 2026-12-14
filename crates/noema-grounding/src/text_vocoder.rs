@@ -187,6 +187,10 @@ pub struct VocoderDecodeResult {
     pub mean_confidence: f32,
     pub copy_hits: usize,
     pub all_finite: bool,
+    /// For AST-hole inpainting: index inside `hole_positions` with lowest commit confidence
+    /// (used to focus Active Inference compiler-guided repair on the model's most uncertain token).
+    #[serde(default)]
+    pub weakest_hole_idx: Option<usize>,
 }
 
 /// Pre-LN Block-Diffusion Transformer layer:
@@ -1346,6 +1350,7 @@ impl TextVocoder {
             mean_confidence,
             copy_hits,
             all_finite,
+            weakest_hole_idx: None,
         })
     }
 
@@ -1364,6 +1369,42 @@ impl TextVocoder {
         hole_mask: &[bool],
         allowed_per_pos: &[Option<Vec<u16>>],
         banned_tuples: &[Vec<u16>],
+        slots: &[Vec<f32>],
+        cond: &[f32; VOCODER_COND_DIM],
+        copy_keys: &[Vec<f32>],
+        copy_spans: &[String],
+        cfg: &VocoderDecodeConfig,
+        device: &Device,
+    ) -> Result<VocoderDecodeResult, GroundingError> {
+        self.inpaint_block_with_grammar_mask_guided(
+            bpe,
+            prefix_ids,
+            template_block,
+            hole_mask,
+            allowed_per_pos,
+            banned_tuples,
+            &[],
+            slots,
+            cond,
+            copy_keys,
+            copy_spans,
+            cfg,
+            device,
+        )
+    }
+
+    /// Confidence-guided variant of [`Self::inpaint_block_with_grammar_mask`] accepting per-tuple
+    /// `banned_focus` hints (`weakest_hole_idx` from prior failed repair rounds).
+    #[allow(clippy::too_many_arguments)]
+    pub fn inpaint_block_with_grammar_mask_guided(
+        &self,
+        bpe: &ByteBpeTokenizer,
+        prefix_ids: &[u16],
+        template_block: &[u16],
+        hole_mask: &[bool],
+        allowed_per_pos: &[Option<Vec<u16>>],
+        banned_tuples: &[Vec<u16>],
+        banned_focus: &[Option<usize>],
         slots: &[Vec<f32>],
         cond: &[f32; VOCODER_COND_DIM],
         copy_keys: &[Vec<f32>],
@@ -1491,13 +1532,19 @@ impl TextVocoder {
         let mut conf_sum = 0.0f32;
         let mut conf_cnt = 0usize;
         let mut all_finite = true;
+        let mut hole_confs = vec![1.0f32; hole_positions.len()];
+        let sp_enc = bpe.encode(" ");
+        let space_tid = (sp_enc.len() == 1).then(|| sp_enc[0]);
+        let is_copy_tid = |tid: u16| -> bool {
+            tid >= BPE_COPY_BASE_ID && tid < BPE_COPY_BASE_ID + (c_slots as u16)
+        };
 
         for step in 0..max_steps {
             if remaining == 0 {
                 break;
             }
             total_denoise_steps += 1;
-            let noise_t = ((max_steps - step) as f32 / (max_steps as f32)).clamp(0.05, 1.0);
+            let noise_t = (remaining as f32 / blk as f32).clamp(0.05, 1.0);
             let act_i32: Vec<i32> = active.iter().map(|&id| id as i32).collect();
             let act_t =
                 Tensor::<2, Int>::from_data(TensorData::new(act_i32, [1, blk]), &infer_dev);
@@ -1516,12 +1563,10 @@ impl TextVocoder {
             // Apply per-position grammar mask + banned-tuple avoidance for Active Inference repair.
             let mut step_bias = gram_bias.clone();
             if !banned_tuples.is_empty() && !hole_positions.is_empty() {
-                for banned in banned_tuples {
+                for (bi, banned) in banned_tuples.iter().enumerate() {
                     if banned.len() != hole_positions.len() {
                         continue;
                     }
-                    // Find how many hole positions are still unmasked and whether all already-filled
-                    // hole positions match this banned tuple.
                     let mut all_filled_match = true;
                     let mut unfilled_indices = Vec::new();
                     for (hi, &pos) in hole_positions.iter().enumerate() {
@@ -1532,9 +1577,6 @@ impl TextVocoder {
                             break;
                         }
                     }
-                    // If only 1 hole remains (or on single-hole templates), ban the exact offending token!
-                    // On multi-hole templates with all holes still open, softly penalize the first
-                    // banned hole token so exploration deterministically diverges from prior failures.
                     if all_filled_match && !unfilled_indices.is_empty() {
                         if unfilled_indices.len() == 1 {
                             let (hi, pos) = unfilled_indices[0];
@@ -1543,12 +1585,75 @@ impl TextVocoder {
                                 step_bias[pos * v_size + tid] -= 50.0;
                             }
                         } else {
-                            let (hi, pos) = unfilled_indices[0];
+                            // Prefer targeting the lowest-confidence hole from the failed round
+                            // (`banned_focus[bi]`) so retries flip the exact uncertain token rather
+                            // than penalizing a high-confidence leading keyword/operator.
+                            let focus_target = banned_focus
+                                .get(bi)
+                                .copied()
+                                .flatten()
+                                .and_then(|fhi| {
+                                    unfilled_indices.iter().copied().find(|&(hi, _)| hi == fhi)
+                                });
+                            let target = focus_target.unwrap_or_else(|| {
+                                unfilled_indices
+                                    .iter()
+                                    .copied()
+                                    .find(|&(hi, _)| {
+                                        let t = banned[hi];
+                                        t >= 16 && bpe.decode(&[t]) != " "
+                                    })
+                                    .unwrap_or(unfilled_indices[0])
+                            });
+                            let (hi, pos) = target;
                             let tid = banned[hi] as usize;
                             if tid < v_size {
-                                step_bias[pos * v_size + tid] -= 12.0;
+                                step_bias[pos * v_size + tid] -= 14.0;
                             }
                         }
+                    }
+                }
+            }
+            // Formal Rust/Python ExprBody canvas invariants (multi-token holes only):
+            // 1. No two `[COPY_*]` identifiers adjacent with 0 or 1 space between them.
+            // 2. No PAD gap before an already-committed non-PAD expression token.
+            if hole_positions.len() > 1 {
+                for &pos in &hole_positions {
+                    if !is_masked[pos] {
+                        continue;
+                    }
+                    let adj_left_copy = (pos > 0 && !is_masked[pos - 1] && is_copy_tid(active[pos - 1]))
+                        || (pos >= 2
+                            && space_tid.is_some_and(|sp| !is_masked[pos - 1] && active[pos - 1] == sp)
+                            && !is_masked[pos - 2]
+                            && is_copy_tid(active[pos - 2]));
+                    let adj_right_copy = (pos + 1 < blk
+                        && !is_masked[pos + 1]
+                        && is_copy_tid(active[pos + 1]))
+                        || (pos + 2 < blk
+                            && space_tid.is_some_and(|sp| !is_masked[pos + 1] && active[pos + 1] == sp)
+                            && !is_masked[pos + 2]
+                            && is_copy_tid(active[pos + 2]));
+                    if adj_left_copy || adj_right_copy {
+                        let has_non_copy = match allowed_per_pos.get(pos) {
+                            Some(Some(allowed)) => allowed.iter().any(|&t| !is_copy_tid(t)),
+                            _ => true,
+                        };
+                        if has_non_copy {
+                            for cs in 0..c_slots {
+                                let cid = BPE_COPY_BASE_ID as usize + cs;
+                                if cid < v_size {
+                                    step_bias[pos * v_size + cid] -= 1.0e4;
+                                }
+                            }
+                        }
+                    }
+
+                    let has_right_nonpad = hole_positions
+                        .iter()
+                        .any(|&q| q > pos && !is_masked[q] && active[q] != BPE_PAD_ID);
+                    if has_right_nonpad {
+                        step_bias[pos * v_size + BPE_PAD_ID as usize] = -1.0e4;
                     }
                 }
             }
@@ -1558,7 +1663,7 @@ impl TextVocoder {
                 (copy_out, zeros_pre_copy.as_ref(), zeros_post_copy.as_ref())
             {
                 let copy_boost = activation::sigmoid(cg_logits_t)
-                    * cs_logits_t.clamp(-6.0, 6.0).mul_scalar(cfg.copy_gate_boost);
+                    * activation::softmax(cs_logits_t, 2).mul_scalar(cfg.copy_gate_boost);
                 let copy_boost_full =
                     Tensor::cat(vec![z_pre.clone(), copy_boost, z_post.clone()], 2);
                 v_logits_t + bias_t + copy_boost_full
@@ -1567,60 +1672,130 @@ impl TextVocoder {
             };
 
             let probs = activation::softmax(adj_logits, 2);
-            let (max_probs_t, best_ids_t) = probs.max_dim_with_indices(2);
-            let max_probs = max_probs_t
+            let (max_probs_t, best_ids_t) = probs.clone().max_dim_with_indices(2);
+            let top1_mask = probs.clone().equal(max_probs_t.clone()).float();
+            let probs2 = probs - top1_mask.mul_scalar(2.0);
+            let (second_probs_t, second_ids_t) = probs2.max_dim_with_indices(2);
+
+            let top2_probs = Tensor::cat(vec![max_probs_t, second_probs_t], 2)
                 .try_into_data()
                 .map_err(|e| GroundingError::TensorRead(e.to_string()))?
                 .convert::<f32>()
                 .try_to_vec::<f32>()
                 .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
-            let best_ids = best_ids_t
+            let top2_ids = Tensor::cat(vec![best_ids_t, second_ids_t], 2)
                 .try_into_data()
                 .map_err(|e| GroundingError::TensorRead(e.to_string()))?
                 .try_to_vec::<i32>()
                 .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
 
-            if !max_probs.iter().all(|x| x.is_finite()) {
+            if !top2_probs.iter().all(|x| x.is_finite()) {
                 all_finite = false;
                 break;
             }
 
-            let mut cands: Vec<(usize, u16, f32)> = Vec::with_capacity(remaining);
+            // (pos, tid, p1, margin)
+            let mut cands: Vec<(usize, u16, f32, f32)> = Vec::with_capacity(remaining);
             for &pos in &hole_positions {
                 if !is_masked[pos] {
                     continue;
                 }
-                let mut tid = best_ids[pos].clamp(0, (v_size - 1) as i32) as u16;
+                let mut tid = top2_ids[pos * 2].clamp(0, (v_size - 1) as i32) as u16;
+                let p1 = top2_probs[pos * 2].clamp(0.0, 1.0);
+                let p2 = top2_probs[pos * 2 + 1].clamp(0.0, 1.0);
+                let margin = (p1 - p2).max(0.0);
                 // Hard safety invariant: guarantee returned token strictly lies in `allowed_per_pos[pos]`.
                 if let Some(Some(allowed)) = allowed_per_pos.get(pos) {
                     if !allowed.contains(&tid) {
-                        if let Some(&fallback) = allowed.first() {
+                        let tid2 = top2_ids[pos * 2 + 1].clamp(0, (v_size - 1) as i32) as u16;
+                        if allowed.contains(&tid2) {
+                            tid = tid2;
+                        } else if let Some(&fallback) = allowed.first() {
                             tid = fallback;
                         }
                     }
                 }
-                let conf = max_probs[pos].clamp(0.0, 1.0);
-                cands.push((pos, tid, conf));
+                cands.push((pos, tid, p1, margin));
             }
+            // Fast-dLLM confidence-threshold parallel unmasking + 1-by-1 uncertain refinement:
+            // commit ALL positions >= `early_exit_conf` in one parallel pass (clearing certain
+            // trailing PADs & anchored tokens together), else commit exactly 1 highest-margin token.
             cands.sort_by(|a, b| {
-                b.2.partial_cmp(&a.2)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                (b.2 >= cfg.early_exit_conf)
+                    .cmp(&(a.2 >= cfg.early_exit_conf))
+                    .then_with(|| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal))
+                    .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
                     .then_with(|| a.0.cmp(&b.0))
             });
+            let hi_conf_n = cands
+                .iter()
+                .filter(|&&(_, _, c, _)| c >= cfg.early_exit_conf)
+                .count();
+            let all_confident = !cands.is_empty() && hi_conf_n == cands.len();
             let steps_left = max_steps - step;
-            let commit_n = if steps_left <= 1 {
+            let commit_n = if all_confident || steps_left <= 1 {
                 cands.len()
+            } else if hi_conf_n > 0 {
+                hi_conf_n
             } else {
-                remaining.div_ceil(steps_left).max(1)
+                1
             };
-            for &(pos, tid, conf) in cands.iter().take(commit_n) {
+            let mut committed_this_step = 0usize;
+            for &(pos, tid, conf, _) in cands.iter().take(commit_n) {
+                if hole_positions.len() > 1 && is_copy_tid(tid) && steps_left > 1 {
+                    let adj_copy = (pos > 0 && !is_masked[pos - 1] && is_copy_tid(active[pos - 1]))
+                        || (pos + 1 < blk && !is_masked[pos + 1] && is_copy_tid(active[pos + 1]))
+                        || (pos >= 2
+                            && space_tid.is_some_and(|sp| !is_masked[pos - 1] && active[pos - 1] == sp)
+                            && !is_masked[pos - 2]
+                            && is_copy_tid(active[pos - 2]))
+                        || (pos + 2 < blk
+                            && space_tid.is_some_and(|sp| !is_masked[pos + 1] && active[pos + 1] == sp)
+                            && !is_masked[pos + 2]
+                            && is_copy_tid(active[pos + 2]));
+                    if adj_copy {
+                        continue;
+                    }
+                }
                 active[pos] = tid;
                 is_masked[pos] = false;
                 remaining = remaining.saturating_sub(1);
                 conf_sum += conf;
                 conf_cnt += 1;
+                committed_this_step += 1;
+                if let Some(hi) = hole_positions.iter().position(|&p| p == pos) {
+                    hole_confs[hi] = conf;
+                }
+            }
+            if committed_this_step == 0 {
+                if let Some(&(pos, tid, conf, _)) = cands.first() {
+                    active[pos] = tid;
+                    is_masked[pos] = false;
+                    remaining = remaining.saturating_sub(1);
+                    conf_sum += conf;
+                    conf_cnt += 1;
+                    if let Some(hi) = hole_positions.iter().position(|&p| p == pos) {
+                        hole_confs[hi] = conf;
+                    }
+                }
             }
         }
+
+        let weakest_hole_idx = hole_positions
+            .iter()
+            .enumerate()
+            .filter(|&(hi, &pos)| {
+                let tok = active[pos];
+                tok != BPE_PAD_ID
+                    || hi == 0
+                    || active[hole_positions[hi - 1]] != BPE_PAD_ID
+            })
+            .min_by(|&(hi_a, _), &(hi_b, _)| {
+                hole_confs[hi_a]
+                    .partial_cmp(&hole_confs[hi_b])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(hi, _)| hi);
 
         // Trim trailing PAD tokens from the template block.
         let mut out_ids = active;
@@ -1650,6 +1825,7 @@ impl TextVocoder {
             mean_confidence,
             copy_hits,
             all_finite,
+            weakest_hole_idx,
         })
     }
 

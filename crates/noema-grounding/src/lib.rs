@@ -12,6 +12,7 @@ pub mod eval;
 pub mod features;
 pub mod hydrate;
 pub mod lexicon;
+pub mod mixed_precision;
 pub mod model;
 pub mod plausibility;
 pub mod text_vocoder;
@@ -25,8 +26,10 @@ pub use bpe::{
     BPE_MERGES_BASE_ID, BPE_PAD_ID, ByteBpeTokenizer,
 };
 pub use code_grammar::{
-    AstHoleKind, CodeLang, CompiledAstTemplate, allowed_token_ids_for_hole, compile_ast_template,
-    locate_failing_line_span, materialize_full_code, validate_scoped_syntax,
+    AstHoleKind, AutoLocalizedHole, CodeLang, CompiledAstTemplate,
+    allowed_token_ids_for_expr_body, allowed_token_ids_for_hole, auto_mask_failing_line,
+    canonicalize_code_goal, compile_ast_template, locate_failing_line_span, materialize_full_code,
+    validate_scoped_syntax,
 };
 pub use conceptnet_hydrate::{
     ConceptNetHydrationConfig, ConceptNetHydrationReport, hydrate_conceptnet_and_collect_features,
@@ -51,6 +54,7 @@ pub use hydrate::{
     load_or_hydrate_cached_memory_for_dim,
 };
 pub use lexicon::SelectedLexicon;
+pub use mixed_precision::{Fp32MasterAdamW, Fp32MasterAdamWState, init_fp32_master_adamw};
 pub use model::{ConceptualGroundingModel, DefinitionProjector, VisionBackbone};
 pub use plausibility::{PlausibilityConfig, PlausibilityScorer};
 pub use text_vocoder::{
