@@ -71,6 +71,7 @@ impl Default for CodeVocoderPipelineConfig {
                 denoise_steps: 16,
                 early_exit_conf: 0.92,
                 copy_gate_boost: 0.25,
+                remask_passes: 0,
                 ..Default::default()
             },
         }

@@ -2,6 +2,7 @@
 //! competitive RIM specialists, and VRAM associative index.
 
 pub mod audio_spatial;
+pub mod camera;
 pub mod code_vocoder_pipeline;
 pub mod code_vocoder_train;
 pub mod curriculum_pt;
@@ -26,9 +27,11 @@ pub mod ipc;
 pub mod jepa1;
 pub mod jepa_geom;
 pub mod language_learner;
+pub mod m64_bench;
 pub mod mcp;
 pub mod model;
 pub mod neural_encoders;
+pub mod neural_voice;
 pub mod neurogenesis;
 pub mod output_pipeline;
 pub mod output_router;
@@ -50,6 +53,7 @@ pub mod session;
 pub mod soak;
 pub mod specialists;
 pub mod speech_decoder;
+pub mod speech_stream;
 pub mod system1;
 pub mod text_planes;
 pub mod text_train;
@@ -348,6 +352,23 @@ pub use web_cockpit::{
     ParsedHttpRequest, ResourceMemoryTelemetry, ThinkingFlowEvent, WebCockpitConfig,
     WebCockpitHandle, format_sse_frame, parse_http_request, percent_decode,
     thinking_flow_event_from_eeg,
+};
+pub use camera::{
+    CAMERA_DEFAULT_SIZE, CAMERA_THUMB_SIZE, CameraPose, CameraTelemetrySnapshot, LiveCameraSource,
+    PoseQueriedCanvas, SyntheticPoseCamera, apply_merope_pose_embedding, apply_merope_pose_inverse,
+    encode_base64_standard, encode_rgb_frame_png_base64,
+};
+pub use m64_bench::{M64BenchReport, print_m64_bench_report, run_m64_bench};
+pub use neural_voice::{
+    NeuralVoiceSynthesizer, NeuralVoiceTrainConfig, NeuralVoiceTrainReport, VoiceCfmConfig,
+    VoiceCfmModel, VoiceVocosConfig, VoiceVocosModel, compute_voice_acoustic_metrics, istft_16khz,
+    stft_features_16khz, train_neural_voice,
+};
+pub use speech_stream::{
+    M64_SPEECH_HOLDOUT_PHRASES, SpeechStreamTrainConfig, SpeechStreamTrainReport,
+    StreamingSpeechConfig, StreamingSpeechEmission, StreamingSpeechEncoder, StreamingSpeechSession,
+    char_error_rate, ctc_greedy_decode, ctc_loss_and_grad_single, encode_speech_chars,
+    load_speechcmd_split_files, train_streaming_speech_encoder, waveform_to_log_mel_varlen,
 };
 pub use world_model::{
     JepaDiagnostics, JepaTrainConfig, PersistenceProbe, WorldEpisode, WorldModelEpochReport,

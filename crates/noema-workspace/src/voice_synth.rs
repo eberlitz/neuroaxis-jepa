@@ -675,6 +675,7 @@ impl FormantVoiceSynthesizer {
 pub struct AudioSpeechDecoder {
     decoder_id: DecoderId,
     synth: FormantVoiceSynthesizer,
+    neural: Option<crate::neural_voice::NeuralVoiceSynthesizer>,
     history: VecDeque<SynthesizedSpeech>,
     max_history: usize,
     emitted_count: u64,
@@ -687,12 +688,31 @@ impl AudioSpeechDecoder {
         Self {
             decoder_id: DecoderChannelKind::AudioSpeech.default_decoder_id(),
             synth: FormantVoiceSynthesizer::new(config),
+            neural: None,
             history: VecDeque::with_capacity(16),
             max_history: 16,
             emitted_count: 0,
             inhibited_idle_count: 0,
             tx: None,
         }
+    }
+
+    /// Opt-in neural Flow-Matching (`Matcha-TTS OT-CFM + Vocos`) voice synthesizer (`M64`),
+    /// seamlessly falling back to zero-VRAM Klatt `M45` if checkpoints are absent.
+    pub fn with_neural_checkpoints(mut self, ckpt_dir: &Path, device: burn::prelude::Device) -> Self {
+        let loaded = crate::neural_voice::NeuralVoiceSynthesizer::load_or_fallback(
+            self.synth.config().clone(),
+            ckpt_dir,
+            device,
+        );
+        if loaded.is_neural_loaded() {
+            self.neural = Some(loaded);
+        }
+        self
+    }
+
+    pub fn is_neural_active(&self) -> bool {
+        self.neural.as_ref().is_some_and(|n| n.is_neural_loaded())
     }
 
     pub fn with_sender(mut self, tx: mpsc::Sender<SynthesizedSpeech>) -> Self {
@@ -799,7 +819,11 @@ impl RoutedDecoder for AudioSpeechDecoder {
             affect: packet.thought.telemetry.affect,
             detail_anchor,
         };
-        let speech = self.synth.synthesize(&req);
+        let speech = if let Some(ref neural) = self.neural {
+            neural.synthesize(&req)
+        } else {
+            self.synth.synthesize(&req)
+        };
         if speech.pcm_f32.is_empty() {
             self.inhibited_idle_count = self.inhibited_idle_count.saturating_add(1);
             return;

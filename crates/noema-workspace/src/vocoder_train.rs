@@ -24,13 +24,13 @@ use noema_core::{
     DEFAULT_CONCEPT_DIM, LanguageTag, SemanticRelationKind, l2_norm, l2_normalize,
 };
 use noema_grounding::{
-    BPE_COPY_BASE_ID, BPE_DEFAULT_VOCAB_SIZE, BPE_EOS_ID, BPE_MASK_ID, BPE_MAX_COPY_SLOTS,
-    BPE_PAD_ID, ByteBpeTokenizer, ContextualTextConfig, ContextualTextEncoder, TextVocoder,
-    TextVocoderConfig, VOCODER_BLOCK_SIZE, VOCODER_COND_DIM, VOCODER_INTENT_ANSWER,
+    BPE_COPY_BASE_ID, BPE_EOS_ID, BPE_MASK_ID, BPE_MAX_COPY_SLOTS, BPE_PAD_ID, ByteBpeTokenizer,
+    ContextualTextConfig, ContextualTextEncoder, TextVocoder, TextVocoderProfile,
+    VOCODER_BLOCK_SIZE, VOCODER_COND_DIM, VOCODER_INTENT_ANSWER,
     VOCODER_INTENT_ASK_CLARIFICATION, VOCODER_INTENT_EXPRESS_JOY, VOCODER_INTENT_EXPRESS_PAIN,
     VOCODER_INTENT_NARRATIVE, VOCODER_INTENT_REFUSAL, VOCODER_INTENT_REPORT_FACT,
     VOCODER_INTENT_STATEMENT, VOCODER_LANG_EN, VOCODER_LANG_PT, VOCODER_MAX_COPY_SLOTS,
-    VOCODER_MAX_SEQ_LEN, VOCODER_MAX_SLOTS, VocoderOptimizerKind, build_vocoder_cond_vec,
+    VOCODER_MAX_SLOTS, VocoderOptimizerKind, build_vocoder_cond_vec,
 };
 use noema_memory::AssociativeMemory;
 
@@ -43,6 +43,7 @@ use crate::vocoder_pipeline::build_vocoder_slots_batch;
 #[derive(Debug, Clone)]
 pub struct TextVocoderTrainConfig {
     pub dim: usize,
+    pub profile: TextVocoderProfile,
     pub vocab_size: usize,
     pub epochs: usize,
     pub batch_size: usize,
@@ -51,6 +52,7 @@ pub struct TextVocoderTrainConfig {
     pub max_wiki_pt: usize,
     pub max_stories: usize,
     pub max_grounded_pairs: usize,
+    pub max_dialogue_pairs: usize,
     pub warm_start: bool,
     pub optimizer: VocoderOptimizerKind,
     pub seed: u64,
@@ -58,19 +60,23 @@ pub struct TextVocoderTrainConfig {
 
 impl Default for TextVocoderTrainConfig {
     fn default() -> Self {
+        let profile = TextVocoderProfile::Desktop60M;
+        let p_cfg = profile.config_for_dim(DEFAULT_CONCEPT_DIM);
         Self {
             dim: DEFAULT_CONCEPT_DIM,
-            vocab_size: BPE_DEFAULT_VOCAB_SIZE,
-            epochs: 8,
+            profile,
+            vocab_size: p_cfg.vocab_size,
+            epochs: 10,
             batch_size: 64,
-            lr: 8.0e-4,
-            max_wiki_en: 2_000,
-            max_wiki_pt: 2_000,
-            max_stories: 800,
-            max_grounded_pairs: 16_000,
+            lr: 6.0e-4,
+            max_wiki_en: 6_000,
+            max_wiki_pt: 6_000,
+            max_stories: 2_000,
+            max_grounded_pairs: 20_000,
+            max_dialogue_pairs: 6_000,
             warm_start: false,
             optimizer: VocoderOptimizerKind::default(),
-            seed: 57,
+            seed: 64,
         }
     }
 }
@@ -693,8 +699,188 @@ fn build_grounded_bilingual_and_copy_docs(
     out
 }
 
+/// Concepts strictly withheld from `build_conversational_dialogue_docs` so `m64-bench` Probe 1
+/// evaluates genuine zero-overlap conversational generalization (`AGENTS.md` Invariant #7).
+pub const M64_DIALOGUE_HOLDOUT_EN: &[&str] = &[
+    "river", "mountain", "bridge", "magnet", "shadow", "lantern", "compass", "glacier", "orchard",
+    "harbor",
+];
+
+fn build_conversational_dialogue_docs(
+    memory: &AssociativeMemory,
+    dim: usize,
+    max_docs: usize,
+    seed: u64,
+) -> Vec<RawVocoderDoc> {
+    if max_docs == 0 {
+        return Vec::new();
+    }
+    let en_tag = LanguageTag::en();
+    let pt_tag = LanguageTag::pt();
+    let mut out = Vec::with_capacity(max_docs);
+    let mut rng = seed ^ 0xD1A1_0664;
+
+    let mut cids = memory.concept_order().to_vec();
+    cids.sort_by_key(|c| c.0);
+    for cid in cids {
+        if out.len() >= max_docs {
+            break;
+        }
+        let canon = memory.canonical_id(cid);
+        let (Some(en_l), Some(pt_l), Some(emb)) = (
+            memory.canonical_label(canon, &en_tag),
+            memory.canonical_label(canon, &pt_tag),
+            memory.concept_embedding(canon),
+        ) else {
+            continue;
+        };
+        if emb.len() != dim || l2_norm(emb) <= 1e-4 {
+            continue;
+        }
+        let clean_en = en_l.replace('_', " ");
+        let clean_pt = pt_l.replace('_', " ");
+        let en_lo = clean_en.to_ascii_lowercase();
+        if M64_DIALOGUE_HOLDOUT_EN.contains(&en_lo.as_str()) {
+            continue;
+        }
+        let rels = memory.relations_for(canon);
+        if rels.is_empty() {
+            continue;
+        }
+        let mut slots = vec![l2_normalize(emb)];
+        let mut en_spans = vec![clean_en.clone()];
+        let mut pt_spans = vec![clean_pt.clone()];
+        let mut en_rel_desc: Option<String> = None;
+        let mut pt_rel_desc: Option<String> = None;
+        for (kind, tgt, _) in rels.iter().take(5) {
+            let tcanon = memory.canonical_id(*tgt);
+            if let Some(te) = memory.concept_embedding(tcanon) {
+                if te.len() == dim && l2_norm(te) > 1e-4 && slots.len() < 8 {
+                    slots.push(l2_normalize(te));
+                }
+            }
+            if let (Some(ten), Some(tpt)) = (
+                memory.canonical_label(tcanon, &en_tag),
+                memory.canonical_label(tcanon, &pt_tag),
+            ) {
+                let ten_c = ten.replace('_', " ");
+                let tpt_c = tpt.replace('_', " ");
+                if en_spans.len() < BPE_MAX_COPY_SLOTS && !en_spans.contains(&ten_c) {
+                    en_spans.push(ten_c.clone());
+                }
+                if pt_spans.len() < BPE_MAX_COPY_SLOTS && !pt_spans.contains(&tpt_c) {
+                    pt_spans.push(tpt_c.clone());
+                }
+                if en_rel_desc.is_none() {
+                    let (ek, pk) = match kind {
+                        SemanticRelationKind::Hypernym => ("is a type of", "é um tipo de"),
+                        SemanticRelationKind::PartOf => ("is part of", "faz parte de"),
+                        SemanticRelationKind::LocatedIn => ("is found near", "é encontrado em"),
+                        SemanticRelationKind::UsedFor => ("is used for", "é usado para"),
+                        SemanticRelationKind::Causes => ("can cause", "pode causar"),
+                        SemanticRelationKind::HasProperty => ("has the property", "tem a propriedade"),
+                        _ => ("is linked to", "está ligado a"),
+                    };
+                    en_rel_desc = Some(format!("{clean_en} {ek} {ten_c}"));
+                    pt_rel_desc = Some(format!("{clean_pt} {pk} {tpt_c}"));
+                }
+            }
+        }
+        let Some(erel) = en_rel_desc else {
+            continue;
+        };
+        let Some(prel) = pt_rel_desc else {
+            continue;
+        };
+        let def_snip = memory
+            .concept(canon)
+            .and_then(|n| n.definition.as_deref())
+            .map(|d| d.split(';').next().unwrap_or("").trim().to_string())
+            .filter(|d| d.len() >= 8 && d.len() <= 110);
+
+        let style = (splitmix64_next(&mut rng) as usize) % 6;
+        let (en_dlg, pt_dlg, intent_id) = match style {
+            0 => {
+                let extra = def_snip
+                    .as_deref()
+                    .map(|d| format!(" More concretely, it refers to {d}."))
+                    .unwrap_or_default();
+                (
+                    format!("Sure, let me explain {clean_en} clearly: {erel}.{extra} Let me know if you want to explore its related concepts."),
+                    format!("Claro, posso explicar {clean_pt} de forma direta: {prel}. Posso detalhar as relações ligadas a esse conceito se quiser."),
+                    VOCODER_INTENT_ANSWER,
+                )
+            }
+            1 => (
+                format!("Based on what I have observed so far, {erel}. Does that match the context you are thinking about, or should we check another angle?"),
+                format!("Com base no que observei até agora, {prel}. Isso combina com o contexto que você tem em mente ou prefere verificar outro aspecto?"),
+                VOCODER_INTENT_ASK_CLARIFICATION,
+            ),
+            2 => (
+                format!("Good question about {clean_en}. From my grounded memory, {erel}, which helps connect this topic to neighboring facts without guessing."),
+                format!("Boa pergunta sobre {clean_pt}. Na minha memória aterrada, {prel}, o que ajuda a conectar esse tema aos fatos vizinhos sem inventar."),
+                VOCODER_INTENT_ANSWER,
+            ),
+            3 => (
+                format!("If we update our view on {clean_en}, the grounded link to keep in mind is that {erel}. I will revise this immediately if new evidence contradicts it."),
+                format!("Se atualizarmos nossa visão sobre {clean_pt}, o vínculo aterrado mais importante é que {prel}. Posso revisar isso imediatamente se surgir nova evidência."),
+                VOCODER_INTENT_REPORT_FACT,
+            ),
+            4 => (
+                format!("I am happy to walk through {clean_en} with you! The key grounded connection is that {erel}, and it fits cleanly into the current conversation."),
+                format!("Fico feliz em conversar sobre {clean_pt} com você! A conexão aterrada principal é que {prel}, e ela se encaixa bem no diálogo atual."),
+                VOCODER_INTENT_EXPRESS_JOY,
+            ),
+            _ => (
+                format!("I know that {erel}, though I do not have enough direct observations to claim more about {clean_en} beyond that verified link."),
+                format!("Eu sei que {prel}, mas ainda não tenho observações diretas suficientes para afirmar mais sobre {clean_pt} além desse vínculo verificado."),
+                VOCODER_INTENT_REFUSAL,
+            ),
+        };
+        let cond_en = build_vocoder_cond_vec(
+            VOCODER_LANG_EN,
+            intent_id,
+            0.15,
+            0.25,
+            0.0,
+            if intent_id == VOCODER_INTENT_EXPRESS_JOY { 0.85 } else { 0.25 },
+            0.40,
+            0.0,
+            if intent_id == VOCODER_INTENT_REFUSAL { 0.70 } else { 0.12 },
+        );
+        let cond_pt = build_vocoder_cond_vec(
+            VOCODER_LANG_PT,
+            intent_id,
+            0.15,
+            0.25,
+            0.0,
+            if intent_id == VOCODER_INTENT_EXPRESS_JOY { 0.85 } else { 0.25 },
+            0.40,
+            0.0,
+            if intent_id == VOCODER_INTENT_REFUSAL { 0.70 } else { 0.12 },
+        );
+        out.push(RawVocoderDoc {
+            text: en_dlg,
+            cond: cond_en,
+            copy_spans: en_spans,
+            explicit_slots: Some(slots.clone()),
+            is_grounded: true,
+        });
+        if out.len() < max_docs {
+            out.push(RawVocoderDoc {
+                text: pt_dlg,
+                cond: cond_pt,
+                copy_spans: pt_spans,
+                explicit_slots: Some(slots),
+                is_grounded: true,
+            });
+        }
+    }
+    out
+}
+
 /// Trains `ByteBpeTokenizer` (`text_vocoder_bpe.json`) and `TextVocoder` (`text_vocoder_512d.bpk`)
-/// additively on Vulkan against 100% frozen `512d` encoders and `WorkspaceModel Core v3`.
+/// additively on Vulkan/ROCm against 100% frozen `512d` encoders and `WorkspaceModel Core v3`.
 pub fn train_text_vocoder(
     memory: &AssociativeMemory,
     datasets_root: &Path,
@@ -743,6 +929,12 @@ pub fn train_text_vocoder(
         cfg.dim,
         cfg.max_grounded_pairs,
         cfg.seed,
+    ));
+    docs.extend(build_conversational_dialogue_docs(
+        memory,
+        cfg.dim,
+        cfg.max_dialogue_pairs,
+        cfg.seed ^ 0x6400,
     ));
     if docs.len() < cfg.batch_size {
         return Err(WorkspaceError::Store(format!(
@@ -837,16 +1029,20 @@ pub fn train_text_vocoder(
     }
 
     // 5. Slice documents into strict 95% train / 5% held-out validation `BD3-LM` buckets.
-    let mut buckets: [Vec<VocoderBlockSample>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    let mut val_buckets: [Vec<VocoderBlockSample>; 4] =
-        [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut voc_cfg = cfg.profile.config_for_dim(cfg.dim);
+    voc_cfg.vocab_size = bpe.vocab_size();
+    let n_buckets = (voc_cfg.max_seq_len / VOCODER_BLOCK_SIZE).clamp(4, 6);
+    let train_max_seq_len = n_buckets * VOCODER_BLOCK_SIZE;
+    let mut buckets: Vec<Vec<VocoderBlockSample>> = (0..n_buckets).map(|_| Vec::new()).collect();
+    let mut val_buckets: Vec<Vec<VocoderBlockSample>> =
+        (0..n_buckets).map(|_| Vec::new()).collect();
     let mut copy_annotated_blocks = 0usize;
     for (di, doc) in docs.iter().enumerate() {
         let is_val = (di % 20) == 0;
         let mut ids = bpe.encode_with_copy_spans(&doc.text, &doc.copy_spans);
         ids.push(BPE_EOS_ID);
-        ids.truncate(VOCODER_MAX_SEQ_LEN);
-        let n_blocks = ids.len().div_ceil(VOCODER_BLOCK_SIZE).min(4);
+        ids.truncate(train_max_seq_len);
+        let n_blocks = ids.len().div_ceil(VOCODER_BLOCK_SIZE).min(n_buckets);
         let target_buckets = if is_val { &mut val_buckets } else { &mut buckets };
         for (bi, bucket) in target_buckets.iter_mut().enumerate().take(n_blocks) {
             let pref_len = bi * VOCODER_BLOCK_SIZE;
@@ -881,39 +1077,45 @@ pub fn train_text_vocoder(
     }
     let total_blocks: usize = buckets.iter().map(Vec::len).sum();
     let total_val_blocks: usize = val_buckets.iter().map(Vec::len).sum();
+    let bkt_summary: Vec<String> = buckets
+        .iter()
+        .enumerate()
+        .map(|(i, b)| format!("b{i}={}", b.len()))
+        .collect();
     println!(
-        "[M57 Data] pre-encoded {} docs -> train={} [b0={}, b1={}, b2={}, b3={}] | val={} (copy_blocks={}) ({:.1}s)",
+        "[M64 Data] pre-encoded {} docs -> train={} [{}] | val={} (copy_blocks={}) ({:.1}s)",
         docs.len(),
         total_blocks,
-        buckets[0].len(),
-        buckets[1].len(),
-        buckets[2].len(),
-        buckets[3].len(),
+        bkt_summary.join(", "),
         total_val_blocks,
         copy_annotated_blocks,
         enc_t0.elapsed().as_secs_f64()
     );
 
     // 6. Initialize (or warm-start) `TextVocoder` and train with Rao-Blackwellized `BD3-LM` + masked-PAD.
-    let mut voc_cfg = TextVocoderConfig::for_dim(cfg.dim);
-    voc_cfg.vocab_size = bpe.vocab_size();
     let mut vocoder = TextVocoder::new(&voc_cfg, &train_dev);
     if cfg.warm_start && ckpt_path.is_file() {
         match vocoder.clone().load_checkpoint(&ckpt_path) {
             Ok(loaded) => {
                 vocoder = loaded;
-                println!("[M57 Model] warm-started from {}", ckpt_path.display());
+                println!("[M64 Model] warm-started from {}", ckpt_path.display());
             }
             Err(e) => {
-                println!("[M57 Model] warm-start skipped ({e}); training from fresh init");
+                println!("[M64 Model] warm-start skipped ({e}); training from fresh init");
             }
         }
     }
     let param_count = vocoder.param_count();
     println!(
-        "[M57 Model] TextVocoder params={} ({:.2} MiB FP32) | epochs={} bs={} lr={:.1e} optim={}",
+        "[M64 Model] TextVocoder profile={} params={} ({:.2} MiB FP32) d={} L={} ff={} V={} seq={} | epochs={} bs={} lr={:.1e} optim={}",
+        cfg.profile.as_str(),
         param_count,
         (param_count as f64) * 4.0 / (1024.0 * 1024.0),
+        voc_cfg.d_model,
+        voc_cfg.n_layers,
+        voc_cfg.d_ff,
+        voc_cfg.vocab_size,
+        voc_cfg.max_seq_len,
         cfg.epochs,
         cfg.batch_size,
         cfg.lr,
@@ -1473,6 +1675,9 @@ pub fn train_text_vocoder(
                 .to_device(&infer_dev)
                 .save_checkpoint(&ckpt_path)
                 .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+            voc_cfg
+                .save_meta_for_ckpt(&ckpt_path)
+                .map_err(|e| WorkspaceError::Store(e.to_string()))?;
             saved_mark = " *best*";
         }
         println!(
@@ -1498,6 +1703,9 @@ pub fn train_text_vocoder(
             .valid()
             .to_device(&infer_dev)
             .save_checkpoint(&ckpt_path)
+            .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        voc_cfg
+            .save_meta_for_ckpt(&ckpt_path)
             .map_err(|e| WorkspaceError::Store(e.to_string()))?;
     }
     let best_val_ppl = best_val_mdlm_loss.min(12.0).exp();

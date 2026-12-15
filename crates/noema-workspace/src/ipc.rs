@@ -29,6 +29,7 @@ use crate::output_pipeline::{
     LanguageOutputPipeline, MotorActuatorOutputPipeline, OutputPipeline, OutputSubscriber,
     build_eeg_packet,
 };
+use crate::camera::CameraTelemetrySnapshot;
 use crate::code_vocoder_pipeline::CodeSynthesisOutcome;
 use crate::runtime::{ConceptInspection, RuntimeHandle, RuntimeLoopStats};
 use noema_grounding::CodeLang;
@@ -131,6 +132,7 @@ pub enum IpcRequest {
         #[serde(default)]
         test_harness: String,
     },
+    GetLatestCameraFrame,
     Shutdown,
 }
 
@@ -160,6 +162,10 @@ pub enum IpcResponse {
         rejection_reason: Option<String>,
     },
     CodeSynthesis(Box<CodeSynthesisOutcome>),
+    CameraFrame {
+        telemetry: CameraTelemetrySnapshot,
+        png_base64: Option<String>,
+    },
     Error { message: String },
 }
 
@@ -816,6 +822,15 @@ fn handle_rpc_request(
                 message: e.to_string(),
             },
         },
+        IpcRequest::GetLatestCameraFrame => match shared.lock() {
+            Ok(guard) => IpcResponse::CameraFrame {
+                telemetry: guard.camera_telemetry.clone(),
+                png_base64: guard.latest_camera_png_b64.clone(),
+            },
+            Err(_) => IpcResponse::Error {
+                message: "daemon shared state lock poisoned".to_string(),
+            },
+        },
         IpcRequest::Shutdown => IpcResponse::Ok,
     }
 }
@@ -1330,6 +1345,20 @@ impl IpcClient {
             IpcResponse::CodeSynthesis(out) => Ok(*out),
             other => Err(WorkspaceError::Store(format!(
                 "unexpected repair_code reply: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn latest_camera_frame(
+        &self,
+    ) -> Result<(CameraTelemetrySnapshot, Option<String>), WorkspaceError> {
+        match self.request(&IpcRequest::GetLatestCameraFrame)? {
+            IpcResponse::CameraFrame {
+                telemetry,
+                png_base64,
+            } => Ok((telemetry, png_base64)),
+            other => Err(WorkspaceError::Store(format!(
+                "unexpected latest_camera_frame reply: {other:?}"
             ))),
         }
     }

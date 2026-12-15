@@ -44,15 +44,15 @@
 
 # Phase 13: Natural Human Interface, Real L3 Immersion & Visual Imagination (`Milestones 64–66`)
 
-## Milestone 64 — Conversational `TextVocoder` Fluency, Continuous Speech I/O, Natural Neural Voice & Live Camera *(Planned — Measure-First)*
-- **Why:** Make daily multimodal interaction with `noema` genuinely natural: remove residual BPE roughness in conversational `TextVocoder` prose, move beyond 35 isolated spoken keywords (`SpeechCmd`) and robotic Klatt formants (`M45`), and add live camera vision (`--cam`).
-- **Step 0 — Measure-First Interaction Baseline:** Measure multi-turn grounded dialogue fluency/coherence (`TextVocoder` perplexity + human/automated rubric), open-vocabulary speech-to-concept recall (beyond 35 words), voice naturalness/roundtrip acoustic parity, and live camera frame throughput.
-- **Scope:**
-  1. Curated multi-turn EN/PT grounded dialogue & Q&A realization polish for `TextVocoder` (`ROCm + BF16 + NorMuon`).
-  2. Streaming non-LLM open-vocabulary speech-to-concept encoder (`512d` concept stream + Plane-3 verbatim spans).
-  3. Compact `~10M` neural Flow-Matching acoustic voice vocoder (keeping pure-Rust Klatt `M45` as zero-VRAM failover).
-  4. Live `--cam` (`V4L2`/PipeWire video) stream in `noema daemon` surfaced in zero-GPU `noema ui`, with optional `MeRoPE`-style (`R-109`) norm-preserving camera-pose conditioning & `WorldCrafter`-style (`R-112`) pose-queried canvas readout for moving cameras.
-- **Verification Gate:** Verified fluency/recall/roundtrip gains, `vocoder-demo` ALL 5 ACTS PASS, `voice-demo` PASS, `ui-demo` `0.0 MiB` extra VRAM, `Composite 100.0`.
+## Milestone 64 — Conversational `TextVocoder` Fluency, Continuous Speech I/O, Natural Neural Voice & Live Camera *(Completed & Verified — `D-058`, `R-109`, `R-112`, `R-132`–`R-141`)*
+- **Desktop Sizing Decision:** Kept the `512d` cognitive hub (`DEFAULT_CONCEPT_DIM = 512`) and all 12 upstream `.bpk` checkpoints 100% frozen (preserving `Compact19M` for `CodeVocoder` `12/12` R1), while scaling desktop `TextVocoder` to **`Desktop60M`** (`60.07M` params, `229.13 MiB` FP32, pure power-of-2 `d=512, L=10, H=8, ff=2048, V=16_384, seq=256`, `.meta.json` auto-detection, optional `DesktopLarge140M` profile) for MacBook M-series & AMD Strix Halo MS-S1 Max.
+- **Verified Results (`noema-cli m64-bench --compare /tmp/noema_m64_baseline.json`, `5.90 s` on host pure-`wgpu`, all 12 frozen `.bpk` checkpoints untouched):**
+  - **Probe 1 (`Desktop60M` `BD3-LM + Fast-dLLM + ReMDM` `TextVocoder`):** `val_ppl 3.27 -> 2.11 (-35.5% on 2× vocab)`, `chars/tok 3.73 -> 4.25 (+13.9%)`, `copy = 100.0%`, `vocoder-demo` **ALL 5 ACTS PASS** (`EN sem_cos 0.676 -> 0.805`, `PT conf 0.997` @ `8.86 ms/blk`, `4`-block `unique_bigrams 0.901`, `6/6` cluster hits; held-out conversational `75.4%` / `78.1%` w/ `remask=0`).
+  - **Probe 2 (`FastConformer-CTC` `StreamingSpeechEncoder`, `~4.5M`, `speech_stream_512d.bpk`):** **`8.0% -> 66.6% (+58.6 pp)`** (`R@5 23.3% -> 73.3%`, `sem_cos 0.108 -> 0.495`, **`1-CER 0.0% -> 76.4%`**, **`oov_span 0.0% -> 61.7%`**).
+  - **Probe 3 (`Matcha-TTS OT-CFM + F5-TTS Sway + Vocos iSTFT` `NeuralVoice`, `~8.2M`, Klatt failover):** **`27.1% -> 50.3% (+23.2 pp)`** (**`MCD 37.95 -> 16.93 dB [-21.02 dB]`**, `SC 2.000 -> 1.508`, **`rt_cos 0.485 -> 0.659`**, `prosody 100%`, **`RTF 0.066` [`15×` real time]**, `0` Sleep leaks).
+  - **Probe 4 (`LiveCamera --cam` + `MeRoPE` + `WorldCrafter` `PoseQueriedCanvas` + `noema ui` `/api/camera/frame`):** **`61.1% -> 100.0% (+38.9 pp)`** (`MeRoPE_err = 4.77e-7`, **`revisit 2.7% -> 100.0%`**, `freshness 100%`, `FPS = 12,607`).
+  - **Overall M64 Natural Interface Score:** **`42.9% -> 73.1% (+30.1 pp)`**.
+- **Regression Gate:** `419/419` default + `425/425` `--features mujoco` tests PASS, `0` Clippy warnings, `vocoder-demo` / `code-synth-demo (12/12)` / `voice-demo` / `ui-demo (0.0 MiB VRAM)` PASS, `eval --compare` `Composite 100.0 / 100.0` (`0` regressions).
 
 ## Milestone 65 — Unsupervised Real-World L3 Immersion & Full Legacy Table Retirement *(Planned — Measure-First)*
 - **Why:** `M42` proved language acquisition on synthetic `kl` and 20 German sentences, leaving `25%` (`1/4`) of legacy EN/PT surface grammar tables intact. True language-agnostic emergence (`AGENTS.md` Invariant #1) must be proven on a full real third language at scale.

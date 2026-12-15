@@ -87,6 +87,50 @@ pub fn build_vocoder_cond_vec(
     out
 }
 
+/// Named sizing profiles for [`TextVocoder`] (`M57`–`M64`, `R-134`):
+/// - `Compact19M`: `19.5M` (`74.4 MiB` FP32), preserved for `CodeVocoder` (`12/12` R1) & edge fallback.
+/// - `Desktop60M`: `~59.95M` (`~228.7 MiB` FP32), pure power-of-2 `d=512, L=10, H=8, ff=2048, V=16384, seq=256`
+///   for developer desktops (MacBook M-series & AMD Strix Halo MS-S1 Max).
+/// - `DesktopLarge140M`: `~141.7M` (`~540 MiB` FP32), optional workstation scale-up (`d=768, L=12, H=12, ff=2560`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TextVocoderProfile {
+    Compact19M,
+    #[default]
+    Desktop60M,
+    DesktopLarge140M,
+}
+
+impl TextVocoderProfile {
+    pub fn parse_name(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "compact" | "compact19m" | "19m" => Ok(Self::Compact19M),
+            "desktop" | "desktop60m" | "60m" | "default" => Ok(Self::Desktop60M),
+            "desktop-large" | "desktop_large" | "desktop140m" | "140m" | "large" => {
+                Ok(Self::DesktopLarge140M)
+            }
+            other => Err(format!(
+                "unknown TextVocoder profile '{other}' (expected compact|desktop|desktop-large)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact19M => "compact19m",
+            Self::Desktop60M => "desktop60m",
+            Self::DesktopLarge140M => "desktop140m",
+        }
+    }
+
+    pub fn config_for_dim(self, slot_dim: usize) -> TextVocoderConfig {
+        match self {
+            Self::Compact19M => TextVocoderConfig::for_dim(slot_dim),
+            Self::Desktop60M => TextVocoderConfig::desktop_60m(slot_dim),
+            Self::DesktopLarge140M => TextVocoderConfig::desktop_large_140m(slot_dim),
+        }
+    }
+}
+
 /// Architecture configuration for [`TextVocoder`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextVocoderConfig {
@@ -104,7 +148,8 @@ pub struct TextVocoderConfig {
 }
 
 impl TextVocoderConfig {
-    /// Production `512d` `TextVocoder` (`~19.3M` params, `~73.8 MiB` FP32 weights).
+    /// Compact `512d` `TextVocoder` (`~19.5M` params, `~74.4 MiB` FP32 weights) — preserved for
+    /// `CodeVocoder` (`M58b` `12/12` R1 `pass@1`) and legacy M57b checkpoints.
     pub fn for_dim(slot_dim: usize) -> Self {
         Self {
             vocab_size: BPE_DEFAULT_VOCAB_SIZE,
@@ -119,6 +164,97 @@ impl TextVocoderConfig {
             cond_dim: VOCODER_COND_DIM,
             max_copy_slots: VOCODER_MAX_COPY_SLOTS,
         }
+    }
+
+    /// Desktop-scale `512d` `TextVocoder` (`~59.95M` params, `~228.7 MiB` FP32, `M64`):
+    /// pure power-of-2 tensor dimensions (`d=512, L=10, H=8, ff=2048, V=16_384, seq=256`) for
+    /// peak `AMD rocWMMA` (MS-S1 Max) and `Apple Silicon Metal` (MacBook) throughput while
+    /// keeping the `512d` cognitive hub 100% frozen.
+    pub fn desktop_60m(slot_dim: usize) -> Self {
+        Self {
+            vocab_size: 16_384,
+            d_model: 512,
+            n_heads: 8,
+            d_ff: 2_048,
+            n_layers: 10,
+            block_size: VOCODER_BLOCK_SIZE,
+            max_seq_len: VOCODER_BLOCK_SIZE * 8, // 256 tokens (8 blocks)
+            slot_dim,
+            max_slots: VOCODER_MAX_SLOTS,
+            cond_dim: VOCODER_COND_DIM,
+            max_copy_slots: VOCODER_MAX_COPY_SLOTS,
+        }
+    }
+
+    /// Workstation-scale `512d` `TextVocoder` (`~141.7M` params, `~540 MiB` FP32, `M64`):
+    /// optional scale-up profile (`d=768, L=12, H=12, ff=2560, V=16_384, seq=256`).
+    pub fn desktop_large_140m(slot_dim: usize) -> Self {
+        Self {
+            vocab_size: 16_384,
+            d_model: 768,
+            n_heads: 12,
+            d_ff: 2_560,
+            n_layers: 12,
+            block_size: VOCODER_BLOCK_SIZE,
+            max_seq_len: VOCODER_BLOCK_SIZE * 8, // 256 tokens (8 blocks)
+            slot_dim,
+            max_slots: VOCODER_MAX_SLOTS,
+            cond_dim: VOCODER_COND_DIM,
+            max_copy_slots: VOCODER_MAX_COPY_SLOTS,
+        }
+    }
+
+    /// Sidecar metadata path (`<ckpt_stem>.meta.json`) recording exact architecture dimensions.
+    pub fn meta_path_for_ckpt(ckpt_path: &Path) -> std::path::PathBuf {
+        let mut os = ckpt_path.as_os_str().to_os_string();
+        if let Some(stem) = ckpt_path.file_stem() {
+            let mut p = ckpt_path.to_path_buf();
+            p.set_file_name(format!("{}.meta.json", stem.to_string_lossy()));
+            return p;
+        }
+        os.push(".meta.json");
+        std::path::PathBuf::from(os)
+    }
+
+    /// Saves this `TextVocoderConfig` atomically alongside `ckpt_path` as `<stem>.meta.json`.
+    pub fn save_meta_for_ckpt(&self, ckpt_path: &Path) -> Result<(), GroundingError> {
+        let meta_path = Self::meta_path_for_ckpt(ckpt_path);
+        if let Some(parent) = meta_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| GroundingError::Store(format!("meta mkdir failed: {e}")))?;
+            }
+        }
+        let json = serde_json::to_vec_pretty(self)
+            .map_err(|e| GroundingError::Store(format!("meta serialize failed: {e}")))?;
+        let tmp = meta_path.with_extension("json.part");
+        std::fs::write(&tmp, json)
+            .map_err(|e| GroundingError::Store(format!("meta write failed: {e}")))?;
+        std::fs::rename(&tmp, &meta_path)
+            .map_err(|e| GroundingError::Store(format!("meta rename failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Loads `<stem>.meta.json` if present, otherwise falls back to legacy `Compact19M`
+    /// (`for_dim(slot_dim)`) with `vocab_size` applied — guaranteeing 100% backwards compatibility
+    /// with `code_vocoder_512d.bpk` and legacy M57b checkpoints.
+    pub fn load_or_default_for_ckpt(ckpt_path: &Path, slot_dim: usize, vocab_size: usize) -> Self {
+        let meta_path = Self::meta_path_for_ckpt(ckpt_path);
+        if meta_path.is_file() {
+            if let Ok(bytes) = std::fs::read(&meta_path) {
+                if let Ok(mut cfg) = serde_json::from_slice::<Self>(&bytes) {
+                    if vocab_size > 0 {
+                        cfg.vocab_size = vocab_size;
+                    }
+                    return cfg;
+                }
+            }
+        }
+        let mut cfg = Self::for_dim(slot_dim);
+        if vocab_size > 0 {
+            cfg.vocab_size = vocab_size;
+        }
+        cfg
     }
 
     /// Tiny configuration for fast CPU unit tests.
@@ -145,10 +281,22 @@ impl Default for TextVocoderConfig {
     }
 }
 
-/// Inference decoding configuration for parallel block unmasking (`BD3-LM`).
+fn default_parallel_conf_threshold() -> f32 {
+    0.94
+}
+
+fn default_remask_passes() -> usize {
+    1
+}
+
+fn default_remask_conf_threshold() -> f32 {
+    0.30
+}
+
+/// Inference decoding configuration for parallel block unmasking (`BD3-LM` + `Fast-dLLM` + `ReMDM`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VocoderDecodeConfig {
-    /// Maximum number of `block_size`-token blocks to emit (`3`–`4` -> `96`–`128` tokens).
+    /// Maximum number of `block_size`-token blocks to emit (`3`–`8` -> `96`–`256` tokens).
     pub max_blocks: usize,
     /// Parallel unmasking steps per block (`8`–`12`).
     pub denoise_steps: usize,
@@ -160,6 +308,19 @@ pub struct VocoderDecodeConfig {
     pub min_blocks: usize,
     /// Optional boost added to active Plane-3 `[COPY_k]` tokens when the copy gate fires.
     pub copy_gate_boost: f32,
+    /// `Fast-dLLM` (`R-133`/`R-134`) confidence-threshold parallel commit: when `> 0.0`, commit
+    /// all masked positions with `p1 >= parallel_conf_threshold` in parallel, falling back to
+    /// conservative top-margin sequential commit (`1`–`2` tokens) to suppress product-of-marginals
+    /// independence errors.
+    #[serde(default = "default_parallel_conf_threshold")]
+    pub parallel_conf_threshold: f32,
+    /// `ReMDM` (`R-132`) low-confidence remasking refinement passes after initial block unmasking
+    /// (`0` disables remasking).
+    #[serde(default = "default_remask_passes")]
+    pub remask_passes: usize,
+    /// Positions with commit confidence below this threshold are eligible for `ReMDM` remasking.
+    #[serde(default = "default_remask_conf_threshold")]
+    pub remask_conf_threshold: f32,
 }
 
 impl Default for VocoderDecodeConfig {
@@ -171,6 +332,9 @@ impl Default for VocoderDecodeConfig {
             repetition_penalty: 1.15,
             min_blocks: 1,
             copy_gate_boost: 1.25,
+            parallel_conf_threshold: default_parallel_conf_threshold(),
+            remask_passes: default_remask_passes(),
+            remask_conf_threshold: default_remask_conf_threshold(),
         }
     }
 }
@@ -191,6 +355,9 @@ pub struct VocoderDecodeResult {
     /// (used to focus Active Inference compiler-guided repair on the model's most uncertain token).
     #[serde(default)]
     pub weakest_hole_idx: Option<usize>,
+    /// Number of token revisions accepted during `ReMDM` (`R-132`) low-confidence remasking passes.
+    #[serde(default)]
+    pub remask_revisions: usize,
 }
 
 /// Pre-LN Block-Diffusion Transformer layer:
@@ -979,6 +1146,7 @@ impl TextVocoder {
         let mut cached_prefix_kvs: Option<Vec<CachedPrefixKv>> = None;
         let mut cached_prefix_len = 0usize;
         let mut used_copy_slots = [false; VOCODER_MAX_COPY_SLOTS];
+        let mut remask_revisions = 0usize;
 
         let is_dup_exempt = |tid: u16| -> bool { tid < BPE_COPY_BASE_ID };
 
@@ -1066,6 +1234,7 @@ impl TextVocoder {
 
             let mut active = vec![BPE_MASK_ID; blk];
             let mut is_masked = vec![true; blk];
+            let mut pos_conf = vec![0.0f32; blk];
             let mut remaining = blk;
 
             for step in 0..max_steps {
@@ -1171,10 +1340,23 @@ impl TextVocoder {
                 let all_confident = !cands.is_empty()
                     && cands.iter().all(|&(_, _, c, _, _, _)| c >= cfg.early_exit_conf);
                 let steps_left = max_steps - step;
+                let high_conf_count = if cfg.parallel_conf_threshold > 0.0 {
+                    cands
+                        .iter()
+                        .filter(|&&(_, _, p1, _, _, _)| p1 >= cfg.parallel_conf_threshold)
+                        .count()
+                } else {
+                    0
+                };
+                // `Fast-dLLM` (`R-133`/`R-134`): keep step 0 anchored to top-2 margin tokens, then
+                // bulk-commit positions exceeding the strict parallel confidence threshold (`>= 0.94`)
+                // on `step >= 1` to suppress product-of-marginals independence errors.
                 let commit_n = if all_confident || steps_left <= 1 {
                     cands.len()
                 } else if step == 0 {
                     2.min(remaining)
+                } else if high_conf_count > 0 {
+                    high_conf_count.min(remaining)
                 } else if step == 1 {
                     3.min(remaining)
                 } else {
@@ -1249,6 +1431,7 @@ impl TextVocoder {
 
                     active[pos] = chosen;
                     is_masked[pos] = false;
+                    pos_conf[pos] = chosen_p;
                     remaining = remaining.saturating_sub(1);
                     conf_sum += chosen_p;
                     conf_cnt += 1;
@@ -1281,6 +1464,7 @@ impl TextVocoder {
                         let (chosen, chosen_p) = if use_alt { (tid2, p2) } else { (tid1, p1) };
                         active[pos] = chosen;
                         is_masked[pos] = false;
+                        pos_conf[pos] = chosen_p;
                         remaining = remaining.saturating_sub(1);
                         conf_sum += chosen_p;
                         conf_cnt += 1;
@@ -1303,12 +1487,149 @@ impl TextVocoder {
                         if is_masked[p] {
                             active[p] = BPE_PAD_ID;
                             is_masked[p] = false;
+                            pos_conf[p] = 1.0;
                             remaining = remaining.saturating_sub(1);
                         }
                     }
                 }
                 if all_confident {
                     break;
+                }
+            }
+
+            // `ReMDM` (`R-132`, Wang et al. NeurIPS 2025): principled post-block low-confidence
+            // remasking refinement — revises early-step unmasking mistakes conditioned on the
+            // complete surrounding block with zero training-objective change.
+            if all_finite && cfg.remask_passes > 0 && cfg.remask_conf_threshold > 0.0 {
+                let stop_pos = active
+                    .iter()
+                    .position(|&t| t == BPE_EOS_ID || t == BPE_EOB_ID || t == BPE_PAD_ID)
+                    .unwrap_or(blk);
+                for _rpass in 0..cfg.remask_passes {
+                    let mut low_pos: Vec<(usize, f32)> = (0..stop_pos)
+                        .filter(|&p| {
+                            let tok = active[p];
+                            let is_copy = tok >= BPE_COPY_BASE_ID
+                                && tok < BPE_COPY_BASE_ID + (c_slots as u16);
+                            !is_copy && pos_conf[p] < cfg.remask_conf_threshold
+                        })
+                        .map(|p| (p, pos_conf[p]))
+                        .collect();
+                    if low_pos.is_empty() {
+                        break;
+                    }
+                    low_pos.sort_by(|a, b| {
+                        a.1.partial_cmp(&b.1)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| a.0.cmp(&b.0))
+                    });
+                    // Select up to 2 strictly non-adjacent positions to prevent product-of-marginals
+                    // stutter collisions during parallel ReMDM refinement (`R-132`/`R-134`).
+                    let mut picked: Vec<(usize, f32)> = Vec::with_capacity(2);
+                    for (p, c) in low_pos {
+                        if picked.iter().all(|&(q, _)| p.abs_diff(q) > 1) {
+                            picked.push((p, c));
+                            if picked.len() >= 2 {
+                                break;
+                            }
+                        }
+                    }
+                    let low_pos = picked;
+
+                    let mut remasked_seq = active.clone();
+                    for &(p, _) in &low_pos {
+                        remasked_seq[p] = BPE_MASK_ID;
+                    }
+                    let remask_t = (low_pos.len() as f32 / blk as f32).clamp(0.08, 1.0);
+                    let act_i32: Vec<i32> = remasked_seq.iter().map(|&id| id as i32).collect();
+                    let act_t = Tensor::<2, Int>::from_data(
+                        TensorData::new(act_i32, [1, blk]),
+                        &infer_dev,
+                    );
+                    total_denoise_steps += 1;
+                    let (v_logits_t, _) = self.forward_active_block_cached(
+                        act_t,
+                        &pos_blk,
+                        &c_mem,
+                        cached_prefix_kvs.as_deref(),
+                        &layer_kvs,
+                        cp_mem_t.as_ref(),
+                        &mem_bias_4d,
+                        None,
+                        &[remask_t],
+                    );
+                    let mut r_bias = base_bias.clone();
+                    // Keep EOS/PAD/COPY out of interior remask revisions to preserve length & copy precision.
+                    r_bias[BPE_PAD_ID as usize] = -1.0e4;
+                    r_bias[BPE_EOS_ID as usize] = -1.0e4;
+                    r_bias[BPE_EOB_ID as usize] = -1.0e4;
+                    for s in 0..c_slots {
+                        r_bias[BPE_COPY_BASE_ID as usize + s] = -1.0e4;
+                    }
+                    let r_bias_t = Tensor::<3>::from_data(
+                        TensorData::new(r_bias, [1, 1, v_size]),
+                        &infer_dev,
+                    );
+                    let probs = activation::softmax(v_logits_t + r_bias_t, 2);
+                    let (max_p_t, best_id_t) = probs.max_dim_with_indices(2);
+                    let Some(max_p_vec) = max_p_t
+                        .try_into_data()
+                        .ok()
+                        .and_then(|d| d.convert::<f32>().try_to_vec::<f32>().ok())
+                    else {
+                        break;
+                    };
+                    let Some(best_id_vec) = best_id_t
+                        .try_into_data()
+                        .ok()
+                        .and_then(|d| d.try_to_vec::<i32>().ok())
+                    else {
+                        break;
+                    };
+                    if !max_p_vec.iter().all(|x| x.is_finite()) {
+                        all_finite = false;
+                        break;
+                    }
+                    let mut any_changed = false;
+                    for &(p, old_c) in &low_pos {
+                        let new_tid = best_id_vec[p].clamp(0, (v_size - 1) as i32) as u16;
+                        let new_p = max_p_vec[p].clamp(0.0, 1.0);
+                        let adj_dup = !is_dup_exempt(new_tid)
+                            && ((p > 0 && active[p - 1] == new_tid)
+                                || (p + 1 < stop_pos && active[p + 1] == new_tid));
+                        let word_stutter = if !adj_dup && new_tid != active[p] {
+                            let new_w = bpe
+                                .decode_with_copy_spans(&[new_tid], copy_spans)
+                                .trim()
+                                .to_ascii_lowercase();
+                            let prev_w = if p > 0 {
+                                bpe.decode_with_copy_spans(&[active[p - 1]], copy_spans)
+                                    .trim()
+                                    .to_ascii_lowercase()
+                            } else {
+                                String::new()
+                            };
+                            let next_w = if p + 1 < stop_pos {
+                                bpe.decode_with_copy_spans(&[active[p + 1]], copy_spans)
+                                    .trim()
+                                    .to_ascii_lowercase()
+                            } else {
+                                String::new()
+                            };
+                            new_w.len() >= 2 && (new_w == prev_w || new_w == next_w)
+                        } else {
+                            false
+                        };
+                        if !adj_dup && !word_stutter && new_tid != active[p] && new_p > old_c + 0.08 {
+                            active[p] = new_tid;
+                            pos_conf[p] = new_p;
+                            remask_revisions += 1;
+                            any_changed = true;
+                        }
+                    }
+                    if !any_changed {
+                        break;
+                    }
                 }
             }
 
@@ -1360,6 +1681,7 @@ impl TextVocoder {
             copy_hits,
             all_finite,
             weakest_hole_idx: None,
+            remask_revisions,
         })
     }
 
@@ -1835,6 +2157,7 @@ impl TextVocoder {
             copy_hits,
             all_finite,
             weakest_hole_idx,
+            remask_revisions: 0,
         })
     }
 
@@ -1905,7 +2228,7 @@ mod tests {
             .expect("generate blocks");
         assert!(res.all_finite);
         assert_eq!(res.blocks_generated, 2);
-        assert!(res.total_denoise_steps <= 8);
+        assert!(res.total_denoise_steps <= 2 * (4 + dec_cfg.remask_passes));
 
         // Checkpoint roundtrip
         let ckpt = std::env::temp_dir().join(format!("noema_voc_tiny_{}.bpk", std::process::id()));
@@ -2333,5 +2656,76 @@ mod tests {
         assert!(res.all_finite);
         assert!(res.blocks_generated >= 2);
         assert!(res.blocks_generated <= 3);
+    }
+
+    #[test]
+    fn desktop_60m_config_param_count_meta_roundtrip_and_remdm_decode() {
+        let cfg60 = TextVocoderConfig::desktop_60m(512);
+        let device = Device::flex();
+        let d = cfg60.d_model;
+        let v = cfg60.vocab_size;
+        let ff = cfg60.d_ff;
+        let n_l = cfg60.n_layers;
+        let expected_params = (v * d + cfg60.max_seq_len * d)
+            + (64 * d + d + d * d + d)
+            + (cfg60.slot_dim * d + d + 2 * d
+                + VOCODER_COND_DIM * d + d + 2 * d
+                + cfg60.slot_dim * d + d + 2 * d)
+            + n_l
+                * ((d * 3 * d + 3 * d)
+                    + (d * d + d)
+                    + (d * d + d)
+                    + (d * 2 * d + 2 * d)
+                    + (d * d + d)
+                    + (d * ff + ff)
+                    + (ff * d + d)
+                    + 6 * d)
+            + (2 * d + (d * v + v) + (d + 1) + (d * d + d));
+        assert!(
+            (55_000_000..=65_000_000).contains(&expected_params),
+            "Desktop60M expected ~60M params, got {expected_params}"
+        );
+        assert_eq!(cfg60.max_seq_len, 256);
+
+        let fake_ckpt = std::env::temp_dir().join(format!(
+            "noema_m64_meta_test_{}.bpk",
+            std::process::id()
+        ));
+        cfg60.save_meta_for_ckpt(&fake_ckpt).expect("save meta");
+        let loaded = TextVocoderConfig::load_or_default_for_ckpt(&fake_ckpt, 512, 16_384);
+        assert_eq!(loaded, cfg60);
+        let _ = std::fs::remove_file(TextVocoderConfig::meta_path_for_ckpt(&fake_ckpt));
+
+        // Verify Fast-dLLM + ReMDM decode stays finite on tiny model across sliding prefix windows.
+        device.seed(6401);
+        let tiny = TextVocoderConfig::tiny_for_test();
+        let voc = TextVocoder::new(&tiny, &device);
+        let bpe = ByteBpeTokenizer::byte_only();
+        let slots = vec![vec![0.1f32; tiny.slot_dim]; 4];
+        let cond = build_vocoder_cond_vec(
+            VOCODER_LANG_EN,
+            VOCODER_INTENT_ANSWER,
+            0.2,
+            0.2,
+            0.0,
+            0.3,
+            0.2,
+            0.0,
+            0.1,
+        );
+        let dec = VocoderDecodeConfig {
+            max_blocks: 5,
+            min_blocks: 4,
+            denoise_steps: 4,
+            parallel_conf_threshold: 0.90,
+            remask_passes: 2,
+            remask_conf_threshold: 0.95,
+            ..Default::default()
+        };
+        let res = voc
+            .generate_blocks(&bpe, &slots, &cond, &[], &[], &dec, &device)
+            .expect("remdm sliding prefix decode");
+        assert!(res.all_finite);
+        assert!(res.blocks_generated >= 4);
     }
 }

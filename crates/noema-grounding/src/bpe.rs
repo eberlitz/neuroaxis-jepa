@@ -8,7 +8,8 @@
 //!   zero `[UNK]` tokens ever.
 //! - IDs `272..vocab_size`: greedy BPE merges (`default = 8,192`).
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
@@ -168,28 +169,46 @@ impl ByteBpeTokenizer {
         vocab_words.truncate(40_000);
 
         let mut pair_counts: HashMap<(u16, u16), usize> = HashMap::new();
-        for (seq, freq) in &vocab_words {
+        let mut pair_to_words: HashMap<(u16, u16), HashSet<usize>> = HashMap::new();
+        for (wi, (seq, freq)) in vocab_words.iter().enumerate() {
             for w in seq.windows(2) {
-                *pair_counts.entry((w[0], w[1])).or_insert(0) += *freq;
+                let p = (w[0], w[1]);
+                *pair_counts.entry(p).or_insert(0) += *freq;
+                pair_to_words.entry(p).or_default().insert(wi);
+            }
+        }
+
+        // Lazy max-heap ordered by `(count desc, pair asc)` matching exact deterministic tie-breaking.
+        let mut heap: BinaryHeap<(usize, Reverse<(u16, u16)>)> = BinaryHeap::with_capacity(pair_counts.len());
+        for (&pair, &cnt) in &pair_counts {
+            if cnt >= 2 {
+                heap.push((cnt, Reverse(pair)));
             }
         }
 
         let mut merges: Vec<(u16, u16)> = Vec::with_capacity(max_merges);
         for step in 0..max_merges {
-            let best = pair_counts
-                .iter()
-                .filter(|&(_, &c)| c >= 2)
-                .max_by(|(p1, c1), (p2, c2)| c1.cmp(c2).then_with(|| p2.cmp(p1)))
-                .map(|(&pair, _)| pair);
-            let Some((a, b)) = best else {
+            let mut chosen: Option<(u16, u16)> = None;
+            while let Some((cnt, Reverse(pair))) = heap.pop() {
+                let cur = pair_counts.get(&pair).copied().unwrap_or(0);
+                if cur == cnt && cur >= 2 {
+                    chosen = Some(pair);
+                    break;
+                }
+            }
+            let Some((a, b)) = chosen else {
                 break;
             };
             let new_id = BPE_MERGES_BASE_ID + (step as u16);
             merges.push((a, b));
             pair_counts.remove(&(a, b));
+            let Some(affected_words) = pair_to_words.remove(&(a, b)) else {
+                continue;
+            };
 
-            // Apply merge `(a, b) -> new_id` incrementally and update affected pair counts.
-            for (seq, freq) in &mut vocab_words {
+            let mut touched_pairs: HashSet<(u16, u16)> = HashSet::new();
+            for wi in affected_words {
+                let (ref mut seq, freq) = vocab_words[wi];
                 if seq.len() < 2 {
                     continue;
                 }
@@ -203,10 +222,11 @@ impl ByteBpeTokenizer {
                 if !has_pair {
                     continue;
                 }
-                let f = *freq;
                 for w in seq.windows(2) {
-                    if let Some(c) = pair_counts.get_mut(&(w[0], w[1])) {
-                        *c = c.saturating_sub(f);
+                    let p = (w[0], w[1]);
+                    if let Some(c) = pair_counts.get_mut(&p) {
+                        *c = c.saturating_sub(freq);
+                        touched_pairs.insert(p);
                     }
                 }
                 let mut next = Vec::with_capacity(seq.len());
@@ -222,7 +242,17 @@ impl ByteBpeTokenizer {
                 }
                 *seq = next;
                 for w in seq.windows(2) {
-                    *pair_counts.entry((w[0], w[1])).or_insert(0) += f;
+                    let p = (w[0], w[1]);
+                    *pair_counts.entry(p).or_insert(0) += freq;
+                    pair_to_words.entry(p).or_default().insert(wi);
+                    touched_pairs.insert(p);
+                }
+            }
+            for p in touched_pairs {
+                if let Some(&cnt) = pair_counts.get(&p) {
+                    if cnt >= 2 {
+                        heap.push((cnt, Reverse(p)));
+                    }
                 }
             }
         }
@@ -461,5 +491,23 @@ mod tests {
         assert!(ids.contains(&(BPE_COPY_BASE_ID + 2)));
         let decoded = tok.decode_with_copy_spans(&ids, &spans);
         assert_eq!(decoded, text);
+    }
+
+    #[test]
+    fn byte_bpe_16k_target_handles_accented_portuguese_and_english_losslessly() {
+        let mut corpus = Vec::new();
+        for i in 0..40 {
+            corpus.push(format!(
+                "Conversação natural #{i}: A água flui pela montanha com precisão científica e atenção."
+            ));
+            corpus.push(format!(
+                "Natural conversation #{i}: Clear explanations connect concepts, memory, and evidence."
+            ));
+        }
+        let tok = ByteBpeTokenizer::train_from_texts(&corpus, 16_384);
+        let sample = "A atenção científica explica a relação entre água, memória e evidência!";
+        let ids = tok.encode(sample);
+        assert_eq!(tok.decode(&ids), sample);
+        assert!(ids.len() < sample.len(), "BPE should compress repeated EN/PT prose");
     }
 }

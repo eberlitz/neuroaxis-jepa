@@ -91,6 +91,9 @@ fn main() -> ExitCode {
         "episodic-mem-bench" => run_episodic_mem_bench_cli(&args[2..]),
         "tom-bench" => run_tom_bench_cli(&args[2..]),
         "scientist-bench" => run_scientist_bench_cli(&args[2..]),
+        "m64-bench" => run_m64_bench_cli(&args[2..]),
+        "train-speech-stream" => run_train_speech_stream_cli(&args[2..]),
+        "train-neural-voice" => run_train_neural_voice_cli(&args[2..]),
         "train-vision-bind" => run_train_vision_bind_cli(&args[2..]),
         "train-plausibility" => run_train_plausibility(&args[2..]),
         "encoders-demo" => run_encoders_demo(&args[2..]),
@@ -6741,6 +6744,19 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
     let enable_voice = args.iter().any(|a| a == "--voice");
     let enable_vocoder = args.iter().any(|a| a == "--vocoder");
     let enable_code_vocoder = args.iter().any(|a| a == "--code-vocoder");
+    let enable_camera = args.iter().any(|a| a == "--cam");
+    let camera_device = {
+        let mut dev = "/dev/video0".to_string();
+        if let Some(pos) = args.iter().position(|a| a == "--cam") {
+            if let Some(next) = args.get(pos + 1) {
+                if !next.starts_with("--") {
+                    dev = next.clone();
+                }
+            }
+        }
+        dev
+    };
+    let camera_fps = parse_f32_flag(args, "--cam-fps", 4.0)?.clamp(1.0, 30.0);
     let prefetch_workers = parse_usize_flag(args, "--prefetch-workers", 4)?.clamp(1, 4);
 
     let mut initial_jobs = Vec::new();
@@ -6835,6 +6851,9 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
     cfg.enable_voice_output = enable_voice;
     cfg.enable_text_vocoder = enable_vocoder;
     cfg.enable_code_vocoder = enable_code_vocoder;
+    cfg.enable_camera = enable_camera;
+    cfg.camera_device = camera_device;
+    cfg.camera_fps = camera_fps;
     cfg.prefetch_workers = prefetch_workers;
 
     println!(
@@ -17143,6 +17162,49 @@ fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
             "--warm-start" => {
                 cfg.warm_start = true;
             }
+            "--profile" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.profile = noema_grounding::TextVocoderProfile::parse_name(v)?;
+                    cfg.vocab_size = cfg.profile.config_for_dim(cfg.dim).vocab_size;
+                }
+            }
+            "--vocab-size" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.vocab_size = v.parse().map_err(|_| format!("invalid --vocab-size '{v}'"))?;
+                }
+            }
+            "--max-wiki-en" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_wiki_en = v.parse().map_err(|_| format!("invalid --max-wiki-en '{v}'"))?;
+                }
+            }
+            "--max-wiki-pt" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_wiki_pt = v.parse().map_err(|_| format!("invalid --max-wiki-pt '{v}'"))?;
+                }
+            }
+            "--max-stories" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_stories = v.parse().map_err(|_| format!("invalid --max-stories '{v}'"))?;
+                }
+            }
+            "--max-grounded" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_grounded_pairs = v.parse().map_err(|_| format!("invalid --max-grounded '{v}'"))?;
+                }
+            }
+            "--max-dialogue" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_dialogue_pairs = v.parse().map_err(|_| format!("invalid --max-dialogue '{v}'"))?;
+                }
+            }
             "--data-root" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -17495,6 +17557,14 @@ fn run_vocoder_demo(args: &[String]) -> Result<(), String> {
         has_adjacent_word_stutter(&res_en.text) || has_adjacent_word_stutter(&res_pt.text);
     let en_has_lbl = res_en.text.to_ascii_lowercase().contains(&en_lbl.to_ascii_lowercase());
     let pt_has_lbl = res_pt.text.to_lowercase().contains(&pt_lbl.to_lowercase());
+    let model_params = pipe.model_param_count();
+    let (vram_ceiling_mib, blk_ms_ceiling, blk_single_ceiling) = if model_params > 90_000_000 {
+        (900.0f64, 130.0f32, 140.0f32)
+    } else if model_params > 25_000_000 {
+        (550.0f64, 90.0f32, 95.0f32)
+    } else {
+        (100.0f64, 40.0f32, 45.0f32)
+    };
     let act1_ok = res_en.all_finite
         && res_pt.all_finite
         && !res_en.text.trim().is_empty()
@@ -17502,14 +17572,14 @@ fn run_vocoder_demo(args: &[String]) -> Result<(), String> {
         && res_en.text != res_pt.text
         && en_has_lbl
         && pt_has_lbl
-        && (res_en.mean_block_ms + res_pt.mean_block_ms) * 0.5 <= 40.0
-        && res_en.mean_block_ms <= 45.0
-        && res_pt.mean_block_ms <= 45.0
+        && (res_en.mean_block_ms + res_pt.mean_block_ms) * 0.5 <= blk_ms_ceiling
+        && res_en.mean_block_ms <= blk_single_ceiling
+        && res_pt.mean_block_ms <= blk_single_ceiling
         && res_en.mean_confidence >= 0.40
         && res_pt.mean_confidence >= 0.40
         && act1_sem_cos >= 0.55
         && !act1_stutter
-        && resident_vram_mib <= 100.0;
+        && resident_vram_mib <= vram_ceiling_mib;
     println!("  Concept: EN='{en_lbl}' / PT='{pt_lbl}' | Ref: {ref_en_text}");
     println!(
         "  EN ({:.2} ms/blk, conf={:.3}, sem_cos={:.3}, has_lbl={}): {}",
@@ -17638,7 +17708,7 @@ fn run_vocoder_demo(args: &[String]) -> Result<(), String> {
     let act3_ok = res_multi.all_finite
         && res_multi.token_ids.len() >= 96
         && res_multi.blocks_generated == 4
-        && res_multi.mean_block_ms <= 40.0
+        && res_multi.mean_block_ms <= blk_ms_ceiling
         && act3_bg_ratio >= 0.70
         && act3_cluster_hits >= 3
         && act3_no_punct_spam;
@@ -19551,8 +19621,11 @@ fn run_bench_live_inference(
         let voc_path = ckpt_dir.join(format!("text_vocoder_{dim}d.bpk"));
         let bpe = noema_grounding::ByteBpeTokenizer::load_json(&bpe_path)
             .map_err(|e| format!("bpe load: {e}"))?;
-        let mut voc_cfg = noema_grounding::TextVocoderConfig::for_dim(dim);
-        voc_cfg.vocab_size = bpe.vocab_size();
+        let voc_cfg = noema_grounding::TextVocoderConfig::load_or_default_for_ckpt(
+            &voc_path,
+            dim,
+            bpe.vocab_size(),
+        );
         let voc_g = noema_grounding::TextVocoder::new(&voc_cfg, &gpu)
             .load_checkpoint(&voc_path)
             .map_err(|e| format!("voc gpu load: {e}"))?;
@@ -20179,6 +20252,218 @@ fn run_scientist_bench_cli(args: &[String]) -> Result<(), String> {
         fs::write(&out_path, body)
             .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
         println!("Wrote M63 Scientist benchmark JSON to {}", out_path.display());
+    }
+    Ok(())
+}
+
+fn run_train_speech_stream_cli(args: &[String]) -> Result<(), String> {
+    let mut cfg = noema_workspace::SpeechStreamTrainConfig::default();
+    let mut data_root = default_data_root();
+    let mut use_bf16 = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--epochs" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.epochs = v.parse().map_err(|_| format!("invalid --epochs '{v}'"))?;
+                }
+            }
+            "--batch-size" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.batch_size = v.parse().map_err(|_| format!("invalid --batch-size '{v}'"))?;
+                }
+            }
+            "--lr" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.lr = v.parse().map_err(|_| format!("invalid --lr '{v}'"))?;
+                }
+            }
+            "--bf16" => use_bf16 = true,
+            "--optim" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.optimizer = noema_grounding::VocoderOptimizerKind::parse_name(v)?;
+                }
+            }
+            "--data-root" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    data_root = PathBuf::from(v);
+                }
+            }
+            other => return Err(format!("unknown option for train-speech-stream: '{other}'")),
+        }
+        i += 1;
+    }
+    let mut device = Device::default();
+    let dtype_label = configure_training_dtype(&mut device, use_bf16)?;
+    let infer_dev = device.clone().without_autodiff();
+    let ckpt_dir = data_root.join("checkpoints");
+    let datasets_root = data_root.join("cache").join("datasets");
+    let session_dir = data_root.join("sessions").join("live");
+    let memory = if let Some((mem, _)) = load_live_session(&session_dir)
+        .map_err(|e| format!("failed loading live session: {e}"))?
+    {
+        mem
+    } else {
+        let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", cfg.dim));
+        let (mem, _) = load_or_hydrate_cached_memory(
+            &data_root.join("cache"),
+            &grounding_ckpt,
+            DEFAULT_INTERACTIVE_CONCEPTS,
+            &infer_dev,
+        )
+        .map_err(|e| format!("failed hydrating memory: {e}"))?;
+        mem
+    };
+    println!(
+        "=== M64: Training Streaming FastConformer-CTC Speech Encoder (dtype={dtype_label}, optim={}, epochs={}) on {:?} ===",
+        cfg.optimizer.as_str(),
+        cfg.epochs,
+        device
+    );
+    let rep = noema_workspace::train_streaming_speech_encoder(
+        &memory,
+        &datasets_root,
+        &ckpt_dir,
+        &cfg,
+        &device,
+    )
+    .map_err(|e| format!("train-speech-stream failed: {e}"))?;
+    println!(
+        "\nSummary [M64 SpeechStream]: samples={} | ctc={:.4} sem={:.4} | best_val_cer={:.3} best_val_cos={:.3} ({:.1}s)",
+        rep.total_samples,
+        rep.final_ctc_loss,
+        rep.final_sem_loss,
+        rep.best_val_cer,
+        rep.best_val_sem_cos,
+        rep.elapsed_secs
+    );
+    Ok(())
+}
+
+fn run_train_neural_voice_cli(args: &[String]) -> Result<(), String> {
+    let mut cfg = noema_workspace::NeuralVoiceTrainConfig::default();
+    let mut data_root = default_data_root();
+    let mut use_bf16 = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--epochs" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.epochs = v.parse().map_err(|_| format!("invalid --epochs '{v}'"))?;
+                }
+            }
+            "--batch-size" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.batch_size = v.parse().map_err(|_| format!("invalid --batch-size '{v}'"))?;
+                }
+            }
+            "--lr" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.lr = v.parse().map_err(|_| format!("invalid --lr '{v}'"))?;
+                }
+            }
+            "--bf16" => use_bf16 = true,
+            "--optim" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.optimizer = noema_grounding::VocoderOptimizerKind::parse_name(v)?;
+                }
+            }
+            "--data-root" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    data_root = PathBuf::from(v);
+                }
+            }
+            other => return Err(format!("unknown option for train-neural-voice: '{other}'")),
+        }
+        i += 1;
+    }
+    let mut device = Device::default();
+    let dtype_label = configure_training_dtype(&mut device, use_bf16)?;
+    let ckpt_dir = data_root.join("checkpoints");
+    let datasets_root = data_root.join("cache").join("datasets");
+    println!(
+        "=== M64: Training Neural Flow-Matching Voice (Matcha-TTS OT-CFM + Vocos, dtype={dtype_label}, optim={}, epochs={}) on {:?} ===",
+        cfg.optimizer.as_str(),
+        cfg.epochs,
+        device
+    );
+    let rep = noema_workspace::train_neural_voice(&datasets_root, &ckpt_dir, &cfg, &device)
+        .map_err(|e| format!("train-neural-voice failed: {e}"))?;
+    println!(
+        "\nSummary [M64 NeuralVoice]: clips={} | vocos={:.4} cfm={:.4} | val_mcd={:.2}dB val_sc={:.3} ({:.1}s)",
+        rep.num_clips,
+        rep.best_vocos_loss,
+        rep.best_cfm_loss,
+        rep.val_mcd_db,
+        rep.val_stft_sc,
+        rep.elapsed_secs
+    );
+    Ok(())
+}
+
+fn run_m64_bench_cli(args: &[String]) -> Result<(), String> {
+    let json_out = parse_optional_path_flag(args, "--json")?;
+    let compare_path = parse_optional_path_flag(args, "--compare")?;
+    let baseline_mode = args.iter().any(|a| a == "--baseline");
+    let data_root = parse_optional_path_flag(args, "--data-root")?.unwrap_or_else(default_data_root);
+
+    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let ckpt_dir = data_root.join("checkpoints");
+    let datasets_root = data_root.join("cache").join("datasets");
+    let session_dir = data_root.join("sessions").join("live");
+    let infer_dev = device.clone().without_autodiff();
+    let memory = if let Some((mem, _)) = load_live_session(&session_dir)
+        .map_err(|e| format!("failed loading live session: {e}"))?
+    {
+        mem
+    } else {
+        let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+        let (mem, _) = load_or_hydrate_cached_memory(
+            &data_root.join("cache"),
+            &grounding_ckpt,
+            DEFAULT_INTERACTIVE_CONCEPTS,
+            &infer_dev,
+        )
+        .map_err(|e| format!("failed hydrating memory: {e}"))?;
+        mem
+    };
+
+    let report =
+        noema_workspace::run_m64_bench(&memory, &datasets_root, &ckpt_dir, baseline_mode, &device)?;
+    let base_opt = if let Some(base_path) = compare_path {
+        let raw = fs::read_to_string(&base_path)
+            .map_err(|e| format!("failed reading baseline {}: {e}", base_path.display()))?;
+        let base: noema_workspace::M64BenchReport = serde_json::from_str(&raw)
+            .map_err(|e| format!("failed parsing baseline {}: {e}", base_path.display()))?;
+        Some(base)
+    } else {
+        None
+    };
+    noema_workspace::print_m64_bench_report(&report, base_opt.as_ref());
+
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+            }
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed serializing report: {e}"))?;
+        fs::write(&out_path, body)
+            .map_err(|e| format!("failed writing {}: {e}", out_path.display()))?;
+        println!("Wrote M64 benchmark JSON to {}", out_path.display());
     }
     Ok(())
 }

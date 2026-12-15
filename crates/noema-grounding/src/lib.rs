@@ -62,7 +62,7 @@ pub use mixed_precision::{
 pub use model::{ConceptualGroundingModel, DefinitionProjector, VisionBackbone};
 pub use plausibility::{PlausibilityConfig, PlausibilityScorer};
 pub use text_vocoder::{
-    TextVocoder, TextVocoderConfig, VOCODER_BLOCK_SIZE, VOCODER_COND_DIM,
+    TextVocoder, TextVocoderConfig, TextVocoderProfile, VOCODER_BLOCK_SIZE, VOCODER_COND_DIM,
     VOCODER_INTENT_ANSWER, VOCODER_INTENT_ASK_CLARIFICATION, VOCODER_INTENT_CODE,
     VOCODER_INTENT_EXPRESS_JOY, VOCODER_INTENT_EXPRESS_PAIN, VOCODER_INTENT_NARRATIVE,
     VOCODER_INTENT_REFUSAL, VOCODER_INTENT_REPORT_FACT, VOCODER_INTENT_STATEMENT,

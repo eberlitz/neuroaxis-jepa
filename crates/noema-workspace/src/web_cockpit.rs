@@ -1302,6 +1302,28 @@ fn handle_http_connection(
                 }
             }
         }
+        ("GET", "/api/camera/frame") => {
+            match IpcClient::connect(&cfg.socket_path).and_then(|c| c.latest_camera_frame()) {
+                Ok((telemetry, png_base64)) => {
+                    let body = json!({
+                        "ok": true,
+                        "telemetry": telemetry,
+                        "png_base64": png_base64,
+                    })
+                    .to_string();
+                    let _ = write_http_response(&mut stream, 200, "OK", "application/json", &body);
+                }
+                Err(_) => {
+                    let body = json!({
+                        "ok": false,
+                        "telemetry": { "active": false, "device": "/dev/video0", "frames_captured": 0, "fps": 0.0 },
+                        "png_base64": null,
+                    })
+                    .to_string();
+                    let _ = write_http_response(&mut stream, 200, "OK", "application/json", &body);
+                }
+            }
+        }
         ("GET", "/events") => {
             handle_sse_stream(stream, shared, stop);
         }
@@ -1571,6 +1593,19 @@ pub const COCKPIT_HTML: &str = r##"<!DOCTYPE html>
   </section>
 
   <section>
+    <h2><span>Live Camera (--cam · MeRoPE + Pose Canvas)</span><span id="cam-status" class="badge">Inactive</span></h2>
+    <div style="display:flex;gap:12px;align-items:center;">
+      <img id="cam-img" alt="Live camera preview" style="width:96px;height:96px;border-radius:6px;background:#0f172a;border:1px solid #1e293b;object-fit:cover;display:none;" />
+      <div class="grid2" style="flex:1;">
+        <div class="kv"><span>Device</span><b id="cam-dev">/dev/video0</b></div>
+        <div class="kv"><span>Frames / FPS</span><b id="cam-fps">0 / 0.0</b></div>
+        <div class="kv"><span>Stored Poses</span><b id="cam-poses">0</b></div>
+        <div class="kv"><span>Revisit Hits</span><b id="cam-revisit">0</b></div>
+      </div>
+    </div>
+  </section>
+
+  <section>
     <h2><span>Recent Reasoning &amp; Action Trace</span></h2>
     <div id="action-log" class="log" style="max-height:260px;">Waiting for live epochs via SSE (/events)...</div>
   </section>
@@ -1798,6 +1833,27 @@ async function refreshStatus() {
       const tsteps = eng.last_think_steps || 1;
       document.getElementById('core-badge').textContent = `${prof} · ${slots}s · T=${tsteps}`;
       document.getElementById('core-mode').textContent = `${prof} / ${emode}`;
+      if (ds.camera_telemetry) {
+        const ct = ds.camera_telemetry;
+        const cb = document.getElementById('cam-status');
+        if (cb) {
+          cb.textContent = ct.active ? 'LIVE' : 'Inactive';
+          cb.className = 'badge ' + (ct.active ? 'live' : 'off');
+          document.getElementById('cam-dev').textContent = ct.device || '/dev/video0';
+          document.getElementById('cam-fps').textContent = `${ct.frames_captured || 0} / ${(ct.fps || 0).toFixed(1)}`;
+          document.getElementById('cam-poses').textContent = String(ct.stored_poses || 0);
+          document.getElementById('cam-revisit').textContent = String(ct.revisit_hits || 0);
+        }
+        if (ct.active) {
+          fetch('/api/camera/frame').then(r => r.json()).then(cf => {
+            const img = document.getElementById('cam-img');
+            if (img && cf.png_base64) {
+              img.src = 'data:image/png;base64,' + cf.png_base64;
+              img.style.display = 'block';
+            }
+          }).catch(() => {});
+        }
+      }
       document.getElementById('core-grammar').textContent = eng.grammar_rule_count || 0;
       document.getElementById('core-distilled').textContent = eng.distilled_rules_count || 0;
       document.getElementById('core-deepsleep').textContent = eng.deep_sleep_cycles || 0;

@@ -32,6 +32,10 @@ use crate::audio_spatial::{
     ACOUSTIC_DETAIL_MAX_PCM, AcousticDetailEntry, Audio3PlaneBurstAccumulator, AudioFocusTarget,
     PipewireMicSource, extract_fine_log_mel_24x16, extract_spatial_audio_cue,
 };
+use crate::camera::{
+    CAMERA_DEFAULT_SIZE, CAMERA_THUMB_SIZE, CameraPose, CameraTelemetrySnapshot, LiveCameraSource,
+    PoseQueriedCanvas, encode_rgb_frame_png_base64,
+};
 use crate::code_vocoder_pipeline::{CodeVocoderPipeline, CodeVocoderPipelineConfig};
 use crate::decoders::{LlmTalkerBridge, LlmTalkerConfig, LlmTalkerEndpoint};
 use crate::discourse::{normalize_discourse_text, segment_clauses};
@@ -261,10 +265,22 @@ pub struct DaemonStatus {
     pub enable_text_vocoder: bool,
     #[serde(default)]
     pub enable_code_vocoder: bool,
+    #[serde(default)]
+    pub enable_camera: bool,
+    #[serde(default)]
+    pub camera_telemetry: CameraTelemetrySnapshot,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_camera_device() -> String {
+    "/dev/video0".to_string()
+}
+
+fn default_camera_fps() -> f32 {
+    4.0
 }
 
 fn default_prefetch_workers() -> usize {
@@ -321,6 +337,12 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub enable_code_vocoder: bool,
     #[serde(default)]
+    pub enable_camera: bool,
+    #[serde(default = "default_camera_device")]
+    pub camera_device: String,
+    #[serde(default = "default_camera_fps")]
+    pub camera_fps: f32,
+    #[serde(default)]
     pub activate_jepa1_immediately: bool,
     #[serde(default)]
     pub execution_mode: noema_core::ExecutionMode,
@@ -356,6 +378,9 @@ impl DaemonConfig {
             enable_voice_output: false,
             enable_text_vocoder: false,
             enable_code_vocoder: false,
+            enable_camera: false,
+            camera_device: default_camera_device(),
+            camera_fps: default_camera_fps(),
             activate_jepa1_immediately: false,
             execution_mode: noema_core::ExecutionMode::EmbodiedRealtime,
         }
@@ -394,6 +419,8 @@ pub struct DaemonSharedState {
     pub goal_stack: S2GoalStack,
     pub text_vocoder_loaded: bool,
     pub code_vocoder_loaded: bool,
+    pub camera_telemetry: CameraTelemetrySnapshot,
+    pub latest_camera_png_b64: Option<String>,
 }
 
 fn unix_secs_now() -> u64 {
@@ -503,6 +530,8 @@ pub fn build_daemon_status(
         active_goals: guard.goal_stack.active_goals().to_vec(),
         enable_text_vocoder: guard.text_vocoder_loaded,
         enable_code_vocoder: guard.code_vocoder_loaded,
+        enable_camera: guard.cfg.enable_camera,
+        camera_telemetry: guard.camera_telemetry.clone(),
     })
 }
 
@@ -764,6 +793,83 @@ fn run_daemon_mic_loop(
     mic.stop();
 }
 
+/// Live `--cam` V4L2/PipeWire camera ingestion loop (`M64`, `R-109` `MeRoPE`, `R-112` `WorldCrafter`).
+fn run_daemon_camera_loop(
+    handle: RuntimeHandle,
+    dim: usize,
+    device_path: String,
+    fps: f32,
+    shared: Arc<Mutex<DaemonSharedState>>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let Ok(mut cam) = LiveCameraSource::spawn_v4l2(&device_path, fps, CAMERA_DEFAULT_SIZE) else {
+        if let Ok(mut g) = shared.lock() {
+            g.camera_telemetry.active = false;
+            g.camera_telemetry.device = device_path;
+        }
+        return;
+    };
+    let mut pose_canvas = PoseQueriedCanvas::new(dim, 64);
+    let t_start = Instant::now();
+    let mut frames_captured = 0u64;
+    let mut alpha_sum = 0.0f32;
+    let poll_ms = ((1000.0 / fps.clamp(1.0, 30.0)) * 0.5).round() as u64;
+
+    if let Ok(mut g) = shared.lock() {
+        g.camera_telemetry.active = true;
+        g.camera_telemetry.device = device_path.clone();
+    }
+
+    while !shutdown.load(Ordering::Relaxed) {
+        let Some(frame) = cam.try_next_frame() else {
+            std::thread::sleep(Duration::from_millis(poll_ms.clamp(20, 250)));
+            continue;
+        };
+        frames_captured = frames_captured.saturating_add(1);
+        let desc = extract_vision_descriptor_96(&frame);
+        let Ok(raw_emb) = project_perceptual_base(&ModalityId::vision(), &desc, dim) else {
+            continue;
+        };
+        let pose = CameraPose::default();
+        let (canonical_emb, _revisit, alpha) = pose_canvas.observe(&raw_emb, &pose);
+        alpha_sum += alpha;
+        let thumb_b64 = encode_rgb_frame_png_base64(&frame, CAMERA_THUMB_SIZE).ok();
+
+        let frame_in = SensoryFrame {
+            modality: ModalityId::vision(),
+            embedding: canonical_emb,
+            raw_features: Some(desc),
+            text: None,
+            salience: 1.0,
+            source_summary: Some(format!("LiveCam({device_path})")),
+        };
+        let _ = handle.send_input(SensoryInput::PerceptualFrame(frame_in));
+
+        let elapsed = t_start.elapsed().as_secs_f32().max(0.1);
+        let cur_epoch = handle.engine_snapshot().map(|s| s.epoch).unwrap_or(0);
+        if let Ok(mut g) = shared.lock() {
+            g.camera_telemetry = CameraTelemetrySnapshot {
+                active: true,
+                device: device_path.clone(),
+                frames_captured,
+                fps: frames_captured as f32 / elapsed,
+                last_pose: pose,
+                stored_poses: pose_canvas.num_stored_poses(),
+                revisit_hits: pose_canvas.revisit_hits,
+                mean_motion_alpha: alpha_sum / (frames_captured as f32),
+                last_frame_epoch: cur_epoch,
+            };
+            if thumb_b64.is_some() {
+                g.latest_camera_png_b64 = thumb_b64;
+            }
+        }
+    }
+    cam.shutdown();
+    if let Ok(mut g) = shared.lock() {
+        g.camera_telemetry.active = false;
+    }
+}
+
 /// Synchronizes live System-2 telemetry into `System1Runtime` and forwards any System-1
 /// Non-Maskable Interrupts (`NmiSignal`) back into System 2 (`M33`/`M40`).
 fn sync_daemon_system1_and_nmis(
@@ -828,6 +934,7 @@ pub struct NoemaDaemon {
     scheduler_handle: Option<JoinHandle<()>>,
     inner_voice_handle: Option<JoinHandle<()>>,
     mic_handle: Option<JoinHandle<()>>,
+    cam_handle: Option<JoinHandle<()>>,
     shared: Arc<Mutex<DaemonSharedState>>,
     shutdown_flag: Arc<AtomicBool>,
     subscriber_count: Arc<AtomicUsize>,
@@ -884,9 +991,11 @@ impl NoemaDaemon {
             cfg.enable_agent_commands,
         )));
         if cfg.enable_voice_output {
-            reg.register(Box::new(AudioSpeechDecoder::new(
-                VoiceProsodyConfig::default(),
-            )));
+            let mut voice_dec = AudioSpeechDecoder::new(VoiceProsodyConfig::default());
+            if let Some(dir) = cfg.checkpoint_dir.as_deref() {
+                voice_dec = voice_dec.with_neural_checkpoints(dir, engine_device.clone());
+            }
+            reg.register(Box::new(voice_dec));
         }
         let concept_dim_pre = engine.workspace_config().dim.max(1);
         let mut text_vocoder_loaded = false;
@@ -986,6 +1095,12 @@ impl NoemaDaemon {
             goal_stack,
             text_vocoder_loaded,
             code_vocoder_loaded,
+            camera_telemetry: CameraTelemetrySnapshot {
+                active: false,
+                device: cfg.camera_device.clone(),
+                ..CameraTelemetrySnapshot::default()
+            },
+            latest_camera_png_b64: None,
         }));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let subscriber_count = Arc::new(AtomicUsize::new(0));
@@ -997,6 +1112,22 @@ impl NoemaDaemon {
             std::thread::Builder::new()
                 .name("noema-daemon-mic".to_string())
                 .spawn(move || run_daemon_mic_loop(mic_rt, concept_dim, mic_shared, mic_stop))
+                .ok()
+        } else {
+            None
+        };
+
+        let cam_handle = if cfg.enable_camera {
+            let cam_rt = handle.clone();
+            let cam_shared = Arc::clone(&shared);
+            let cam_stop = Arc::clone(&shutdown_flag);
+            let cam_dev = cfg.camera_device.clone();
+            let cam_fps = cfg.camera_fps;
+            std::thread::Builder::new()
+                .name("noema-daemon-cam".to_string())
+                .spawn(move || {
+                    run_daemon_camera_loop(cam_rt, concept_dim, cam_dev, cam_fps, cam_shared, cam_stop)
+                })
                 .ok()
         } else {
             None
@@ -1055,6 +1186,7 @@ impl NoemaDaemon {
             scheduler_handle: Some(scheduler_handle),
             inner_voice_handle,
             mic_handle,
+            cam_handle,
             shared,
             shutdown_flag,
             subscriber_count,
@@ -1157,6 +1289,9 @@ impl NoemaDaemon {
         }
         if let Some(mic_jh) = self.mic_handle.take() {
             let _ = mic_jh.join();
+        }
+        if let Some(cam_jh) = self.cam_handle.take() {
+            let _ = cam_jh.join();
         }
         let returned_engine = self.runtime.take().and_then(|rt| rt.shutdown());
         if let Some(iv_jh) = self.inner_voice_handle.take() {

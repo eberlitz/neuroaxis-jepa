@@ -381,7 +381,8 @@ impl TextVocoderPipeline {
         }
     }
 
-    /// Loads `text_vocoder_bpe.json` and `text_vocoder_{dim}d.bpk` from `ckpt_dir`.
+    /// Loads `text_vocoder_bpe.json` and `text_vocoder_{dim}d.bpk` (auto-detecting profile via
+    /// `text_vocoder_{dim}d.meta.json`, falling back to `Compact19M`) from `ckpt_dir`.
     pub fn load_from_dir(
         config: TextVocoderPipelineConfig,
         ckpt_dir: &Path,
@@ -393,12 +394,23 @@ impl TextVocoderPipeline {
         let ckpt_path = ckpt_dir.join(format!("text_vocoder_{dim}d.bpk"));
         let bpe = ByteBpeTokenizer::load_json(&bpe_path)
             .map_err(|e| WorkspaceError::Store(e.to_string()))?;
-        let mut voc_cfg = TextVocoderConfig::for_dim(dim);
-        voc_cfg.vocab_size = bpe.vocab_size();
+        let voc_cfg = TextVocoderConfig::load_or_default_for_ckpt(&ckpt_path, dim, bpe.vocab_size());
         let vocoder = TextVocoder::new(&voc_cfg, &infer_dev)
             .load_checkpoint(&ckpt_path)
             .map_err(|e| WorkspaceError::Store(e.to_string()))?;
         Ok(Self::new(config, vocoder, bpe, infer_dev))
+    }
+
+    pub fn model_param_count(&self) -> usize {
+        self.vocoder.as_ref().map_or(0, TextVocoder::param_count)
+    }
+
+    pub fn tokenizer(&self) -> Option<&ByteBpeTokenizer> {
+        self.bpe.as_ref()
+    }
+
+    pub fn vocoder_ref(&self) -> Option<&TextVocoder> {
+        self.vocoder.as_ref()
     }
 
     pub fn with_sink(mut self, tx: mpsc::Sender<TalkerOutput>) -> Self {
