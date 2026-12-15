@@ -23,7 +23,7 @@ use crate::deep_sleep::{
     SpeechDistillSample,
 };
 use crate::discourse::{
-    DiscourseMemory, normalize_discourse_text_with_grammar, segment_clauses,
+    DiscourseMemory, normalize_discourse_text_with_grammar, segment_clauses_with_grammar,
     try_contradict_typed_relation_with_grammar, try_induce_typed_relations_with_grammar,
 };
 use crate::encoder_alignment::{AlignedEncoderBridge, AnchorPair, semantic_drift_compensation};
@@ -43,7 +43,7 @@ use crate::policy::{
     ActiveInferencePolicy, NUM_POLICY_ACTIONS, POLICY_CUE_DIM, PolicyConfig, PolicyCueFeatures,
     ranked_policy_probs,
 };
-use crate::qa::{MemoryQaResult, try_answer_memory_query_at};
+use crate::qa::{MemoryQaResult, try_answer_memory_query_with_grammar};
 use crate::retention_gate::{SleepRetentionConfig, SleepRetentionGate, SleepRetentionReport};
 use crate::rim::{
     NUM_SPECIALISTS, RIM_GATE_DIM, RimConfig, RimCueFeatures, RimSpecialistBank,
@@ -1803,7 +1803,11 @@ impl CognitiveEngine {
                     normalize_discourse_text_with_grammar(text, lang, false, &self.grammar_rules);
                 let (resolved_text, coref_binds) = self
                     .discourse_memory
-                    .resolve_pronouns_in_clause(&norm.normalized, lang);
+                    .resolve_pronouns_in_clause_with_grammar(
+                        &norm.normalized,
+                        lang,
+                        &self.grammar_rules,
+                    );
                 if taught_grammar_msg.is_none()
                     && self.grammar_rules.has_morphosyntactic_rules_for(lang)
                 {
@@ -1944,9 +1948,13 @@ impl CognitiveEngine {
                     syntactic_vec = blend_unit_vecs(&vec_parts, dim);
                     unknown_ratio = 0.0;
                     qa_answer = Some(vqa);
-                } else if let Some(qa) =
-                    try_answer_memory_query_at(&self.memory, lang, &resolved_text, now_unix_secs)
-                {
+                } else if let Some(qa) = try_answer_memory_query_with_grammar(
+                    &self.memory,
+                    lang,
+                    &resolved_text,
+                    now_unix_secs,
+                    &self.grammar_rules,
+                ) {
                     direct_active.extend(qa.active_concepts.clone());
                     let mut vec_parts: Vec<(&[f32], f32)> = Vec::new();
                     for &(cid, w) in &qa.active_concepts {
@@ -2388,11 +2396,12 @@ impl CognitiveEngine {
                             epoch_modalities.push(ModalityId::text());
                             self.preferred_lang = lang.clone();
                             if frames.len() == 1 && f.modality == ModalityId::text() {
-                                if let Some(qa) = try_answer_memory_query_at(
+                                if let Some(qa) = try_answer_memory_query_with_grammar(
                                     &self.memory,
                                     lang,
                                     txt,
                                     now_unix_secs,
+                                    &self.grammar_rules,
                                 ) {
                                     direct_active.extend(qa.active_concepts.clone());
                                     let mut vec_parts: Vec<(&[f32], f32)> = Vec::new();
@@ -3801,7 +3810,7 @@ impl CognitiveEngine {
         source: RelationSource,
     ) -> Result<Vec<EpochTelemetry>, WorkspaceError> {
         let norm = normalize_discourse_text_with_grammar(paragraph, lang, false, &self.grammar_rules);
-        let mut clauses = segment_clauses(&norm.normalized);
+        let mut clauses = segment_clauses_with_grammar(&norm.normalized, lang, &self.grammar_rules);
         if clauses.is_empty() {
             let trimmed = norm.normalized.trim();
             if !trimmed.is_empty() {

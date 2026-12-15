@@ -124,6 +124,7 @@ fn main() -> ExitCode {
         "unify-demo" => run_unify_demo(&args[2..]),
         "text3p-demo" => run_text3p_demo(),
         "grammar-sleep-demo" => run_grammar_sleep_demo(),
+        "l3-immersion-bench" => run_l3_immersion_bench_cli(&args[2..]),
         "autonomy-demo" => run_autonomy_demo(),
         "voice-demo" => run_voice_demo(),
         "vocoder-demo" => run_vocoder_demo(&args[2..]),
@@ -216,6 +217,7 @@ fn print_usage() {
     println!("  noema unify-demo [--concepts M]                Run M40 7-act live cognitive unification verification demo");
     println!("  noema text3p-demo                              Run M41 5-act 3-plane text architecture verification demo");
     println!("  noema grammar-sleep-demo                       Run M42 6-act System-2 grammar & deep-sleep distillation demo (zero hardcoded German)");
+    println!("  noema l3-immersion-bench [--disable-l3] [--lang es|de|both] [--json P] [--compare B] Run M65 6-probe unsupervised real-world L3 immersion & 4/4 table retirement benchmark");
     println!("  noema autonomy-demo                            Run M43 5-act autonomous curiosity, variable schema induction, counterfactuals & tool action demo");
     println!("  noema voice-demo                               Run M45 5-act native 16 kHz formant/diphone spoken audio output & voice-to-ear roundtrip demo");
     println!("  noema specialize-lexicon [--session DIR] [--wordnet DIR] [--iterations N] [--dry-run] Hydrate WordNet !/&/$ edges & run Attract-Repel VSP");
@@ -20464,6 +20466,52 @@ fn run_m64_bench_cli(args: &[String]) -> Result<(), String> {
         fs::write(&out_path, body)
             .map_err(|e| format!("failed writing {}: {e}", out_path.display()))?;
         println!("Wrote M64 benchmark JSON to {}", out_path.display());
+    }
+    Ok(())
+}
+
+fn run_l3_immersion_bench_cli(args: &[String]) -> Result<(), String> {
+    let disable_l3 = args.iter().any(|a| a == "--disable-l3");
+    let json_out = parse_optional_path_flag(args, "--json")?;
+    let compare_path = parse_optional_path_flag(args, "--compare")?;
+    let mut lang_filter = "both".to_string();
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "--lang" {
+            if let Some(v) = args.get(i + 1) {
+                lang_filter = v.to_lowercase();
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    let device = Device::flex();
+    let report = noema_workspace::run_m65_l3_immersion_bench(disable_l3, &lang_filter, &device)
+        .map_err(|e| format!("M65 l3-immersion-bench failed: {e}"))?;
+    noema_workspace::print_m65_bench_report(&report);
+
+    if let Some(base_path) = compare_path {
+        let raw = fs::read_to_string(&base_path)
+            .map_err(|e| format!("failed reading baseline {}: {e}", base_path.display()))?;
+        let base: noema_workspace::M65BenchReport = serde_json::from_str(&raw)
+            .map_err(|e| format!("failed parsing baseline {}: {e}", base_path.display()))?;
+        noema_workspace::print_m65_bench_comparison(&base, &report);
+    }
+
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+            }
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed serializing M65 report: {e}"))?;
+        fs::write(&out_path, body)
+            .map_err(|e| format!("failed writing {}: {e}", out_path.display()))?;
+        println!("Wrote M65 benchmark JSON to {}", out_path.display());
     }
     Ok(())
 }

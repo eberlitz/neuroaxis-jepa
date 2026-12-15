@@ -54,11 +54,17 @@
   - **Overall M64 Natural Interface Score:** **`42.9% -> 73.1% (+30.1 pp)`**.
 - **Regression Gate:** `419/419` default + `425/425` `--features mujoco` tests PASS, `0` Clippy warnings, `vocoder-demo` / `code-synth-demo (12/12)` / `voice-demo` / `ui-demo (0.0 MiB VRAM)` PASS, `eval --compare` `Composite 100.0 / 100.0` (`0` regressions).
 
-## Milestone 65 — Unsupervised Real-World L3 Immersion & Full Legacy Table Retirement *(Planned — Measure-First)*
-- **Why:** `M42` proved language acquisition on synthetic `kl` and 20 German sentences, leaving `25%` (`1/4`) of legacy EN/PT surface grammar tables intact. True language-agnostic emergence (`AGENTS.md` Invariant #1) must be proven on a full real third language at scale.
-- **Step 0 — Measure-First L3 Immersion Baseline:** Establish held-out L3 (e.g., Spanish or German) comprehension, translation, and production benchmarks with zero L3 rules seeded.
-- **Scope:** Immerse `noema` autonomously in real L3 Wikipedia + audio streams using `GrammarRuleStore` + `DeepSleepDistiller` + multimodal perceptual pivots (`R-045`) with zero handcrafted L3 rules, and retire the final `25%` of legacy EN/PT surface tables.
-- **Verification Gate:** Verified L3 comprehension/production lift from zero-rule immersion, `4/4 (100%)` legacy surface tables retired, and zero EN/PT forgetting (`eval --compare` `Composite 100.0`).
+## Milestone 65 — Unsupervised Real-World L3 Immersion & Full Legacy Table Retirement *(Completed & Verified — `D-059`, `ADR-041`, `R-044`, `R-045`, `R-070`–`R-075`, `R-142`–`R-150`)*
+- **Zero-Hardcoded-L3 Guarantee:** Audited all production modules (`grammar_rules.rs`, `discourse.rs`, `language_learner.rs`, `l3_immersion.rs`, `qa.rs`, `engine.rs`) for zero hardcoded Spanish/German rules or vocabularies. Retired the final `25%` (`4/4 = 100%`) of legacy EN/PT surface tables in `discourse.rs` (`ClauseConnectiveRule`, `PronounRule`, `ConjunctionRule`, `DummyCopulaRule`, `DeterminerRule`, `NegationCueRule`, `QuestionSchemaRule`, `MorphologySuffixRule`) into `GrammarRuleStore` (verified empty-store returns `0` hardcoded matches).
+- **Verified Results (`noema-cli l3-immersion-bench --compare /tmp/noema_m65_baseline.json`, `37.93 s`, real `eswiki_es.jsonl` `27,201` train / `6,747` eval + `dewiki_de.jsonl` `29,024` train / `7,232` eval + `20` real `ESC-50` Folds `1–4` audio pivots, zero `.bpk` writes):**
+  - **Probe 1 (`CVCL`/`MUVE` Perceptual Pivots + Iterative `VecMap` Symmetric-CSLS BLI):** **`0.0% -> 90.0% (+90.0 pp)`** (`ES`: `pivot=100.0%`, `unseen_BLI=83.3%`, `10` real audio pivots; `DE`: `pivot=100.0%`, `unseen_BLI=83.3%`, `10` real audio pivots).
+  - **Probe 2 (`Morfessor` MDL Statistical Morphology `R-146`):** **`0.0% -> 95.0% (+95.0 pp)`** (`ES=90.0%`, `DE=100.0%`, `16` MDL suffixes synced to `GrammarRuleStore`).
+  - **Probe 3 (`FCG` Distributional + `Mintz`/`Riedel`-Gated L3 Comprehension `R-147`–`R-149`):** **`8.3% -> 95.8% (+87.5 pp)`** (`ES=100.0%` [rel/neg/coref/seg `100%`, `riedel_rej=4`]; `DE=91.7%` [rel/coref/seg `100%`, neg `66.7%`, `riedel_rej=3`]).
+  - **Probe 4 (Emergent L3 Q&A & Pure L3 Production):** **`0.0% -> 75.0% (+75.0 pp)`** (`ES=100.0%`, `DE=50.0%`, zero hardcoded ES/DE templates).
+  - **Probe 5 (`DeepSleepDistiller` Plane-1 Proceduralization `R-070`–`R-075`, `R-150`):** **`40.0% -> 85.0% (+45.0 pp)`** (`ES`: `enc=100%`, `dec=100%`, `replay=60%`, `anchor_cos=0.9957`; `DE`: `dec=100%`, `replay=55%`, `anchor_cos=0.9939`; `0` rollbacks).
+  - **Probe 6 (`4/4 = 100%` Legacy Table Retirement & Zero EN/PT Forgetting):** **`100.0%`** (`retired=4/4 [100%]`, `empty_zero_hardcoded=true`, `en_pt_retention=100.0%`).
+  - **Overall M65 L3 Immersion Score:** **`24.7% -> 90.1% (+65.4 pp)`**.
+- **Regression Gate:** `423/423` default + `429/429` `--features mujoco` tests PASS, `0` Clippy warnings (default + `mujoco`), `grammar-sleep-demo` 6/6 acts PASS (`retired=4/4 [100%]`), `eval --session data/sessions/live` **`Composite 100.0 / 100.0`** (`0` regressions, all 12 frozen `.bpk` checkpoints untouched).
 
 ## Milestone 66 — Detached Visual & Video "Imagination Renderer" (`D-JEPA` Conditional Flow-Matching Decoder) *(Planned — Measure-First)*
 - **Why:** Complete the final native multimodal output channel (`Text` + `Code` + `Voice` + `Motor` + **`Vision/Video`**) so `JEPA-2`'s latent concept imagery and multi-step physics rollouts (`LIBERO`, `MuJoCo`, `SimWorld2D`, `COCO`) can be visually rendered and inspected live.

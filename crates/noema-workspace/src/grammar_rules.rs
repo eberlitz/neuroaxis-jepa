@@ -95,6 +95,31 @@ impl ThematicRole {
     }
 }
 
+/// Antecedent category class for declarative anaphoric [`GrammarRuleKind::PronounRule`] (`M65`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PronounReferentClass {
+    /// Prefers `last_person`, falling back to `last_entity` (e.g. EN `he`/`she`).
+    Person,
+    /// Prefers non-person `last_entity` or `last_object`/`last_location` (e.g. EN `it`, PT `isso`).
+    EntityOrObject,
+    /// Prefers `last_entity`, then `last_person`, then `last_object` (e.g. PT `ele`/`ela`).
+    PersonOrEntity,
+    /// Resolves to `last_plural_agents` when populated, else `last_entity` (e.g. EN `they`, PT `eles`).
+    PluralAgents,
+}
+
+impl PronounReferentClass {
+    pub fn parse_label(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "person" | "animate" | "living" => Some(Self::Person),
+            "object" | "thing" | "entity_or_object" | "neuter" => Some(Self::EntityOrObject),
+            "entity" | "person_or_entity" | "any" => Some(Self::PersonOrEntity),
+            "plural" | "plural_agents" | "group" => Some(Self::PluralAgents),
+            _ => None,
+        }
+    }
+}
+
 /// Kind of explicit System-2 declarative grammar rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GrammarRuleKind {
@@ -125,6 +150,39 @@ pub enum GrammarRuleKind {
     QuestionSchemaRule {
         cue_tokens: Vec<String>,
         intent: String,
+    },
+    /// Declarative clause-splitting connective (e.g. `", because "`, `", porque "`; `M65`).
+    ClauseConnectiveRule {
+        connective: String,
+    },
+    /// Declarative anaphoric pronoun resolution rule (`M65`).
+    PronounRule {
+        surface: String,
+        referent_class: PronounReferentClass,
+        plural: bool,
+    },
+    /// Declarative coordinating conjunction used when joining plural antecedents (`M65`).
+    ConjunctionRule {
+        surface: String,
+    },
+    /// Declarative dummy/expletive copula guard preventing non-anaphoric pronoun rewrites (`M65`).
+    DummyCopulaRule {
+        pronoun: String,
+        copula: String,
+        determiner: Option<String>,
+        inverted_question: bool,
+    },
+    /// Declarative leading determiner / article stripped before nominal head lookup (`M65`).
+    DeterminerRule {
+        surface: String,
+    },
+    /// Declarative negation cue blocking positive relation induction (`M65`).
+    NegationCueRule {
+        surface: String,
+    },
+    /// Statistically discovered productive morphological suffix synced from `LanguageSelfLearner` (`M65`).
+    MorphologySuffixRule {
+        suffix: String,
     },
 }
 
@@ -285,11 +343,11 @@ impl BeliefRevisionTask {
     }
 }
 
-/// Explicit System-2 Declarative Grammar Rule Store (`M42`).
+/// Explicit System-2 Declarative Grammar Rule Store (`M42`, `M65`).
 ///
-/// Contains ZERO hardcoded German rules; EN/PT defaults are loaded strictly as declarative data
-/// via [`GrammarRuleStore::with_seeded_en_pt_defaults`], retiring `3/4` (`75%`) of the former
-/// hardcoded surface tables in `discourse.rs`.
+/// Contains ZERO hardcoded L3 (German/Spanish/etc.) rules; EN/PT defaults are loaded strictly as
+/// declarative data via [`GrammarRuleStore::with_seeded_en_pt_defaults`], retiring `4/4` (`100%`)
+/// of the former hardcoded surface tables in `discourse.rs`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GrammarRuleStore {
     rules: Vec<DeclarativeGrammarRule>,
@@ -299,19 +357,20 @@ pub struct GrammarRuleStore {
 }
 
 impl GrammarRuleStore {
-    /// Creates a completely empty rule store (0 rules — used to verify zero hardcoded German).
+    /// Creates a completely empty rule store (0 rules — used to verify zero hardcoded EN/PT/L3 rules).
     pub fn new_empty() -> Self {
         Self {
             rules: Vec::new(),
             belief_revisions: Vec::new(),
-            retired_surface_tables: 3,
+            retired_surface_tables: 4,
             total_surface_tables: 4,
         }
     }
 
-    /// Creates a store seeded with declarative EN/PT contractions, negated relation patterns,
-    /// positive typed relation patterns, and question schemas (retiring 3/4 = 75% of former
-    /// hardcoded surface tables in `discourse.rs`). Contains ZERO German rules.
+    /// Creates a store seeded with declarative EN/PT contractions, positive & negated relation
+    /// patterns, clause connectives, pronouns, conjunctions, dummy copulas, determiners, negation
+    /// cues, and question schemas (retiring 4/4 = 100% of former hardcoded surface tables in
+    /// `discourse.rs`). Contains ZERO German/Spanish/L3 rules.
     pub fn with_seeded_en_pt_defaults() -> Self {
         let mut store = Self::new_empty();
         let en = LanguageTag::en();
@@ -523,12 +582,154 @@ impl GrammarRuleStore {
             (&en, &["where", "is"][..], "locate"),
             (&pt, &["o", "que", "é"][..], "define"),
             (&pt, &["onde", "fica"][..], "locate"),
+            (&en, &["what"][..], "query"),
+            (&en, &["why"][..], "why"),
+            (&en, &["where"][..], "locate"),
+            (&en, &["who"][..], "query"),
+            (&en, &["when"][..], "query"),
+            (&en, &["how"][..], "query"),
+            (&en, &["which"][..], "query"),
+            (&pt, &["quais"][..], "query"),
+            (&pt, &["qual"][..], "query"),
+            (&pt, &["onde"][..], "locate"),
+            (&pt, &["porque"][..], "why"),
+            (&pt, &["por"][..], "why"),
         ] {
             store.add_seeded_rule(
                 lang.clone(),
                 GrammarRuleKind::QuestionSchemaRule {
                     cue_tokens: cues.iter().map(|s| s.to_string()).collect(),
                     intent: intent.to_string(),
+                },
+            );
+        }
+
+        // Table 4 (final 25% retired in M65): clause connectives, pronouns, conjunctions,
+        // dummy copulas, leading determiners, and negation cues.
+        for conn in [
+            ", because ",
+            ", so ",
+            ", but ",
+            ", which ",
+            ", while ",
+            ", therefore ",
+            ", and then ",
+        ] {
+            store.add_seeded_rule(
+                en.clone(),
+                GrammarRuleKind::ClauseConnectiveRule {
+                    connective: conn.to_string(),
+                },
+            );
+        }
+        for conn in [", porque ", ", mas ", ", pois ", ", portanto "] {
+            store.add_seeded_rule(
+                pt.clone(),
+                GrammarRuleKind::ClauseConnectiveRule {
+                    connective: conn.to_string(),
+                },
+            );
+        }
+
+        for &(lang, surf, class, plural) in &[
+            (&en, "he", PronounReferentClass::Person, false),
+            (&en, "him", PronounReferentClass::Person, false),
+            (&en, "she", PronounReferentClass::Person, false),
+            (&en, "her", PronounReferentClass::Person, false),
+            (&en, "it", PronounReferentClass::EntityOrObject, false),
+            (&en, "its", PronounReferentClass::EntityOrObject, false),
+            (&en, "they", PronounReferentClass::PluralAgents, true),
+            (&en, "them", PronounReferentClass::PluralAgents, true),
+            (&pt, "ele", PronounReferentClass::PersonOrEntity, false),
+            (&pt, "ela", PronounReferentClass::PersonOrEntity, false),
+            (&pt, "isso", PronounReferentClass::EntityOrObject, false),
+            (&pt, "isto", PronounReferentClass::EntityOrObject, false),
+            (&pt, "eles", PronounReferentClass::PluralAgents, true),
+            (&pt, "elas", PronounReferentClass::PluralAgents, true),
+        ] {
+            store.add_seeded_rule(
+                lang.clone(),
+                GrammarRuleKind::PronounRule {
+                    surface: surf.to_string(),
+                    referent_class: class,
+                    plural,
+                },
+            );
+        }
+
+        store.add_seeded_rule(
+            en.clone(),
+            GrammarRuleKind::ConjunctionRule {
+                surface: "and".to_string(),
+            },
+        );
+        store.add_seeded_rule(
+            pt.clone(),
+            GrammarRuleKind::ConjunctionRule {
+                surface: "e".to_string(),
+            },
+        );
+
+        for &(lang, pron, cop, det, inv) in &[
+            (&en, "it", "is", None, true),
+            (&en, "it", "is", Some("a"), false),
+            (&en, "it", "is", Some("an"), false),
+            (&en, "it", "was", Some("a"), false),
+            (&en, "it", "was", Some("an"), false),
+            (&pt, "isso", "é", Some("um"), false),
+            (&pt, "isso", "é", Some("uma"), false),
+            (&pt, "isso", "e", Some("um"), false),
+            (&pt, "isso", "e", Some("uma"), false),
+            (&pt, "isso", "era", Some("um"), false),
+            (&pt, "isso", "era", Some("uma"), false),
+            (&pt, "isto", "é", Some("um"), false),
+            (&pt, "isto", "é", Some("uma"), false),
+            (&pt, "isto", "e", Some("um"), false),
+            (&pt, "isto", "e", Some("uma"), false),
+            (&pt, "isto", "era", Some("um"), false),
+            (&pt, "isto", "era", Some("uma"), false),
+        ] {
+            store.add_seeded_rule(
+                lang.clone(),
+                GrammarRuleKind::DummyCopulaRule {
+                    pronoun: pron.to_string(),
+                    copula: cop.to_string(),
+                    determiner: det.map(String::from),
+                    inverted_question: inv,
+                },
+            );
+        }
+
+        for det in ["the", "a", "an"] {
+            store.add_seeded_rule(
+                en.clone(),
+                GrammarRuleKind::DeterminerRule {
+                    surface: det.to_string(),
+                },
+            );
+        }
+        for det in ["o", "a", "os", "as", "um", "uma"] {
+            store.add_seeded_rule(
+                pt.clone(),
+                GrammarRuleKind::DeterminerRule {
+                    surface: det.to_string(),
+                },
+            );
+        }
+
+        for neg in ["not", "never", "no"] {
+            store.add_seeded_rule(
+                en.clone(),
+                GrammarRuleKind::NegationCueRule {
+                    surface: neg.to_string(),
+                },
+            );
+        }
+        for neg in ["não", "nao", "nunca", "nem"] {
+            store.add_seeded_rule(
+                pt.clone(),
+                GrammarRuleKind::NegationCueRule {
+                    surface: neg.to_string(),
                 },
             );
         }
@@ -841,6 +1042,105 @@ impl GrammarRuleStore {
             ));
         }
 
+        // 6. determiner '<tok>' (`M65`)
+        if let Some(rest) = body.strip_prefix("determiner ") {
+            let (det, _) = extract_quoted_or_word(rest)?;
+            let id = self.add_rule(
+                lang.clone(),
+                GrammarRuleKind::DeterminerRule {
+                    surface: det.to_lowercase(),
+                },
+                epoch,
+            );
+            return Some(format!(
+                "learned determiner rule {id} ({}): '{det}'",
+                lang.as_str()
+            ));
+        }
+
+        // 7. negation '<tok>' (`M65`)
+        if let Some(rest) = body.strip_prefix("negation ") {
+            let (neg, _) = extract_quoted_or_word(rest)?;
+            let id = self.add_rule(
+                lang.clone(),
+                GrammarRuleKind::NegationCueRule {
+                    surface: neg.to_lowercase(),
+                },
+                epoch,
+            );
+            return Some(format!(
+                "learned negation rule {id} ({}): '{neg}'",
+                lang.as_str()
+            ));
+        }
+
+        // 8. pronoun '<tok>' <class> (`M65`)
+        if let Some(rest) = body.strip_prefix("pronoun ") {
+            let (pron, tail) = extract_quoted_or_word(rest)?;
+            let class = PronounReferentClass::parse_label(tail.trim())?;
+            let plural = class == PronounReferentClass::PluralAgents;
+            let id = self.add_rule(
+                lang.clone(),
+                GrammarRuleKind::PronounRule {
+                    surface: pron.to_lowercase(),
+                    referent_class: class,
+                    plural,
+                },
+                epoch,
+            );
+            return Some(format!(
+                "learned pronoun rule {id} ({}): '{pron}' -> {:?}",
+                lang.as_str(),
+                class
+            ));
+        }
+
+        // 9. connective '<phrase>' (`M65`)
+        if let Some(rest) = body.strip_prefix("connective ") {
+            let (conn, _) = extract_quoted_or_word(rest)?;
+            let formatted = if conn.starts_with(',') {
+                format!("{conn} ")
+            } else {
+                format!(", {conn} ")
+            };
+            let id = self.add_rule(
+                lang.clone(),
+                GrammarRuleKind::ClauseConnectiveRule {
+                    connective: formatted,
+                },
+                epoch,
+            );
+            return Some(format!(
+                "learned connective rule {id} ({}): '{conn}'",
+                lang.as_str()
+            ));
+        }
+
+        // 10. question '<phrase>' -> <intent> (`M65`)
+        if let Some(rest) = body.strip_prefix("question ") {
+            let (phrase, tail) = extract_quoted_or_word(rest)?;
+            let intent_raw = tail.trim().strip_prefix("->")?.trim();
+            let (intent, _) = extract_quoted_or_word(intent_raw)?;
+            let cue_tokens: Vec<String> = phrase
+                .split_whitespace()
+                .map(|s| s.to_lowercase())
+                .collect();
+            if !cue_tokens.is_empty() {
+                let id = self.add_rule(
+                    lang.clone(),
+                    GrammarRuleKind::QuestionSchemaRule {
+                        cue_tokens,
+                        intent: intent.to_lowercase(),
+                    },
+                    epoch,
+                );
+                return Some(format!(
+                    "learned question rule {id} ({}): '{phrase}' -> '{intent}'",
+                    lang.as_str()
+                ));
+            }
+        }
+
         None
     }
 
@@ -1126,6 +1426,307 @@ impl GrammarRuleStore {
         }
         None
     }
+
+    /// Returns active clause-splitting connectives for `lang` (plus seeded EN/PT fallbacks when
+    /// present in `self.rules`; returns empty on an empty store).
+    pub fn clause_connectives(&self, lang: &LanguageTag) -> Vec<&str> {
+        let mut exact = Vec::new();
+        let mut fallback = Vec::new();
+        for r in &self.rules {
+            if r.retracted {
+                continue;
+            }
+            if let GrammarRuleKind::ClauseConnectiveRule { connective } = &r.kind {
+                if r.lang == *lang {
+                    if !exact.contains(&connective.as_str()) {
+                        exact.push(connective.as_str());
+                    }
+                } else if (r.lang.as_str() == "en" || r.lang.as_str() == "pt")
+                    && !fallback.contains(&connective.as_str())
+                {
+                    fallback.push(connective.as_str());
+                }
+            }
+        }
+        for c in fallback {
+            if !exact.contains(&c) {
+                exact.push(c);
+            }
+        }
+        exact
+    }
+
+    /// Declarative anaphoric pronoun lookup (`M65`): exact `lang` match first, then EN/PT rules
+    /// ONLY if present in `self.rules` (returns `None` on an empty store).
+    pub fn lookup_pronoun(
+        &self,
+        lang: &LanguageTag,
+        tok_lower: &str,
+    ) -> Option<(PronounReferentClass, bool)> {
+        if let Some(hit) = self.rules.iter().find_map(|r| {
+            if r.retracted || r.lang != *lang {
+                return None;
+            }
+            match &r.kind {
+                GrammarRuleKind::PronounRule {
+                    surface,
+                    referent_class,
+                    plural,
+                } if surface == tok_lower => Some((*referent_class, *plural)),
+                _ => None,
+            }
+        }) {
+            return Some(hit);
+        }
+        self.rules.iter().find_map(|r| {
+            if r.retracted || (r.lang.as_str() != "en" && r.lang.as_str() != "pt") {
+                return None;
+            }
+            match &r.kind {
+                GrammarRuleKind::PronounRule {
+                    surface,
+                    referent_class,
+                    plural,
+                } if surface == tok_lower => Some((*referent_class, *plural)),
+                _ => None,
+            }
+        })
+    }
+
+    /// Declarative coordinating conjunction used when joining plural antecedents (`M65`).
+    pub fn plural_conjunction(&self, lang: &LanguageTag) -> Option<&str> {
+        if let Some(hit) = self.rules.iter().find_map(|r| {
+            if r.retracted || r.lang != *lang {
+                return None;
+            }
+            match &r.kind {
+                GrammarRuleKind::ConjunctionRule { surface } => Some(surface.as_str()),
+                _ => None,
+            }
+        }) {
+            return Some(hit);
+        }
+        self.rules.iter().find_map(|r| {
+            if r.retracted || r.lang.as_str() != "en" {
+                return None;
+            }
+            match &r.kind {
+                GrammarRuleKind::ConjunctionRule { surface } => Some(surface.as_str()),
+                _ => None,
+            }
+        })
+    }
+
+    /// Returns `true` if the token window matches a declarative [`GrammarRuleKind::DummyCopulaRule`].
+    pub fn is_dummy_copula(
+        &self,
+        lang: &LanguageTag,
+        prev: Option<&str>,
+        cur: &str,
+        next1: Option<&str>,
+        next2: Option<&str>,
+        idx: usize,
+    ) -> bool {
+        self.rules.iter().any(|r| {
+            if r.retracted {
+                return false;
+            }
+            let lang_ok = r.lang == *lang || r.lang.as_str() == "en" || r.lang.as_str() == "pt";
+            if !lang_ok {
+                return false;
+            }
+            match &r.kind {
+                GrammarRuleKind::DummyCopulaRule {
+                    pronoun,
+                    copula,
+                    determiner,
+                    inverted_question,
+                } => {
+                    if pronoun != cur {
+                        return false;
+                    }
+                    if *inverted_question {
+                        idx > 0 && idx <= 2 && prev == Some(copula.as_str())
+                    } else {
+                        next1 == Some(copula.as_str())
+                            && determiner.as_deref().is_none_or(|d| next2 == Some(d))
+                    }
+                }
+                _ => false,
+            }
+        })
+    }
+
+    /// Returns `true` if `tok_lower` is an active [`GrammarRuleKind::DeterminerRule`] for `lang`
+    /// (or seeded EN/PT when present in `self.rules`).
+    pub fn is_determiner(&self, lang: &LanguageTag, tok_lower: &str) -> bool {
+        self.rules.iter().any(|r| {
+            if r.retracted {
+                return false;
+            }
+            let lang_ok = r.lang == *lang || r.lang.as_str() == "en" || r.lang.as_str() == "pt";
+            lang_ok
+                && matches!(
+                    &r.kind,
+                    GrammarRuleKind::DeterminerRule { surface } if surface == tok_lower
+                )
+        })
+    }
+
+    /// Strips a single leading declarative determiner from `tokens` if present.
+    pub fn strip_leading_determiner<'a>(
+        &self,
+        lang: &LanguageTag,
+        tokens: &'a [String],
+    ) -> &'a [String] {
+        if let Some(first) = tokens.first() {
+            if self.is_determiner(lang, first.as_str()) {
+                return &tokens[1..];
+            }
+        }
+        tokens
+    }
+
+    /// Returns `true` if `tok_lower` is an active [`GrammarRuleKind::NegationCueRule`].
+    pub fn is_negation_cue(&self, lang: &LanguageTag, tok_lower: &str) -> bool {
+        self.rules.iter().any(|r| {
+            if r.retracted {
+                return false;
+            }
+            let lang_ok = r.lang == *lang || r.lang.as_str() == "en" || r.lang.as_str() == "pt";
+            lang_ok
+                && matches!(
+                    &r.kind,
+                    GrammarRuleKind::NegationCueRule { surface } if surface == tok_lower
+                )
+        })
+    }
+
+    /// Returns `true` if any token in `tokens` matches an active [`GrammarRuleKind::NegationCueRule`].
+    pub fn contains_negation_cue(&self, lang: &LanguageTag, tokens: &[String]) -> bool {
+        tokens.iter().any(|t| self.is_negation_cue(lang, t.as_str()))
+    }
+
+    /// Returns `true` if `tokens` starts with any active [`GrammarRuleKind::QuestionSchemaRule`] cue.
+    pub fn is_question_cue(&self, lang: &LanguageTag, tokens: &[String]) -> bool {
+        if tokens.is_empty() {
+            return false;
+        }
+        self.rules.iter().any(|r| {
+            if r.retracted {
+                return false;
+            }
+            let lang_ok = r.lang == *lang || r.lang.as_str() == "en" || r.lang.as_str() == "pt";
+            if !lang_ok {
+                return false;
+            }
+            match &r.kind {
+                GrammarRuleKind::QuestionSchemaRule { cue_tokens, .. }
+                    if !cue_tokens.is_empty() && tokens.len() >= cue_tokens.len() =>
+                {
+                    cue_tokens
+                        .iter()
+                        .enumerate()
+                        .all(|(i, c)| tokens[i] == *c)
+                }
+                _ => false,
+            }
+        })
+    }
+
+    /// Returns `true` if `tok_lower` is an active pronoun or single-token question cue for `lang`.
+    pub fn is_pronoun_or_interrogative(&self, lang: &LanguageTag, tok_lower: &str) -> bool {
+        if self.lookup_pronoun(lang, tok_lower).is_some() {
+            return true;
+        }
+        self.rules.iter().any(|r| {
+            if r.retracted {
+                return false;
+            }
+            let lang_ok = r.lang == *lang || r.lang.as_str() == "en" || r.lang.as_str() == "pt";
+            lang_ok
+                && matches!(
+                    &r.kind,
+                    GrammarRuleKind::QuestionSchemaRule { cue_tokens, .. }
+                        if cue_tokens.len() == 1 && cue_tokens[0] == tok_lower
+                )
+        })
+    }
+
+    /// Matches the longest specific [`GrammarRuleKind::QuestionSchemaRule`] prefix for `lang`,
+    /// returning `(prefix_len, intent)` for emergent L3 Q&A (`M65`).
+    pub fn match_question_schema<'a>(
+        &'a self,
+        lang: &LanguageTag,
+        tokens: &[String],
+    ) -> Option<(usize, &'a str)> {
+        let mut best: Option<(usize, &str)> = None;
+        for r in &self.rules {
+            if r.retracted || r.lang != *lang {
+                continue;
+            }
+            if let GrammarRuleKind::QuestionSchemaRule { cue_tokens, intent } = &r.kind {
+                if cue_tokens.is_empty() || intent == "query" || tokens.len() <= cue_tokens.len() {
+                    continue;
+                }
+                if cue_tokens
+                    .iter()
+                    .enumerate()
+                    .all(|(i, c)| tokens[i] == *c)
+                    && best.is_none_or(|(bl, _)| cue_tokens.len() > bl)
+                {
+                    best = Some((cue_tokens.len(), intent.as_str()));
+                }
+            }
+        }
+        best
+    }
+
+    /// Returns the highest-entrenchment active [`GrammarRuleKind::RelationPatternRule`] surface
+    /// phrase in `lang` for emergent verbalization (`M65`).
+    pub fn best_relation_pattern_for(
+        &self,
+        lang: &LanguageTag,
+        rel: SemanticRelationKind,
+        negated: bool,
+    ) -> Option<String> {
+        let mut best: Option<(&[String], f32)> = None;
+        for r in &self.rules {
+            if r.retracted || r.lang != *lang {
+                continue;
+            }
+            if let GrammarRuleKind::RelationPatternRule {
+                pattern_tokens,
+                relation,
+                negated: neg,
+            } = &r.kind
+            {
+                if *relation == rel && *neg == negated && !pattern_tokens.is_empty() {
+                    let score = r.entrenchment + 0.01 * (r.correct_applications as f32);
+                    if best.is_none_or(|(_, bs)| score > bs) {
+                        best = Some((pattern_tokens.as_slice(), score));
+                    }
+                }
+            }
+        }
+        best.map(|(toks, _)| toks.join(" "))
+    }
+
+    /// Returns all active statistically discovered morphological suffixes for `lang` (`M65`).
+    pub fn morphology_suffixes_for(&self, lang: &LanguageTag) -> Vec<&str> {
+        let mut out = Vec::new();
+        for r in &self.rules {
+            if r.retracted || r.lang != *lang {
+                continue;
+            }
+            if let GrammarRuleKind::MorphologySuffixRule { suffix } = &r.kind {
+                if !out.contains(&suffix.as_str()) {
+                    out.push(suffix.as_str());
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Process-wide default declarative EN/PT rule store for legacy `discourse.rs` helpers.
@@ -1265,12 +1866,37 @@ mod tests {
     #[test]
     fn seeded_en_pt_defaults_retire_majority_of_hardcoded_surface_tables() {
         let store = GrammarRuleStore::with_seeded_en_pt_defaults();
-        assert!(store.retired_surface_fraction() >= 0.50);
+        assert_eq!(store.retired_surface_table_count(), 4);
+        assert_eq!(store.total_surface_table_count(), 4);
+        assert!((store.retired_surface_fraction() - 1.0).abs() < 1e-6);
         assert_eq!(store.lookup_contraction(&LanguageTag::en(), "isn't"), Some("is not"));
         assert_eq!(store.lookup_contraction(&LanguageTag::pt(), "pra"), Some("para"));
         let toks = tokenize_words("dog is not located in kitchen");
         let m = store.match_relation_pattern(&LanguageTag::en(), &toks, true);
         assert_eq!(m, Some((1, 5, SemanticRelationKind::LocatedIn)));
+        assert!(store.is_determiner(&LanguageTag::en(), "the"));
+        assert!(store.is_negation_cue(&LanguageTag::pt(), "não"));
+        assert!(store.lookup_pronoun(&LanguageTag::en(), "he").is_some());
         assert!(store.rules_for_lang(&LanguageTag::new("de")).is_empty());
+        assert!(store.rules_for_lang(&LanguageTag::new("es")).is_empty());
+    }
+
+    #[test]
+    fn empty_store_has_zero_hardcoded_surface_fallbacks_for_any_language() {
+        let empty = GrammarRuleStore::new_empty();
+        let en = LanguageTag::en();
+        let pt = LanguageTag::pt();
+        let es = LanguageTag::new("es");
+        let de = LanguageTag::new("de");
+        assert_eq!(empty.active_rule_count(), 0);
+        assert!(empty.clause_connectives(&en).is_empty());
+        assert!(empty.lookup_pronoun(&en, "he").is_none());
+        assert!(empty.lookup_pronoun(&pt, "ele").is_none());
+        assert!(empty.plural_conjunction(&en).is_none());
+        assert!(!empty.is_determiner(&en, "the"));
+        assert!(!empty.is_negation_cue(&en, "not"));
+        assert!(!empty.is_question_cue(&en, &tokenize_words("what is dog")));
+        assert!(empty.rules_for_lang(&es).is_empty());
+        assert!(empty.rules_for_lang(&de).is_empty());
     }
 }

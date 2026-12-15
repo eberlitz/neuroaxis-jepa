@@ -10,7 +10,8 @@ use noema_core::{
 };
 use noema_memory::{AssociativeMemory, RelationSource};
 
-use crate::discourse::normalize_discourse_text;
+use crate::discourse::{normalize_discourse_text, normalize_discourse_text_with_grammar};
+use crate::grammar_rules::GrammarRuleStore;
 use crate::reasoning::{AbstractReasoner, HypothesisVerdict};
 
 fn clean_label(raw: &str) -> String {
@@ -2172,6 +2173,163 @@ pub fn try_answer_memory_query_at(
         } => answer_why_did_action(memory, &query_lang, agent_surface, target_surface, *is_acquire),
     };
     Some(res)
+}
+
+/// Attempts to answer `text` (in `lang`) against [`AssociativeMemory`] using both the standard
+/// EN/PT query parser and declarative [`GrammarRuleStore`] `QuestionSchemaRule`s for any
+/// immersed L3 language (`M65`, zero hardcoded L3 question templates).
+pub fn try_answer_memory_query_with_grammar(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    text: &str,
+    now_unix_secs: u64,
+    grammar: &GrammarRuleStore,
+) -> Option<MemoryQaResult> {
+    if let Some(res) = try_answer_memory_query_at(memory, lang, text, now_unix_secs) {
+        return Some(res);
+    }
+    let norm = normalize_discourse_text_with_grammar(text, lang, false, grammar);
+    let tokens = noema_core::tokenize_words(&norm.normalized);
+    let (prefix_len, intent) = grammar.match_question_schema(lang, &tokens)?;
+    let target_slice = grammar.strip_leading_determiner(lang, &tokens[prefix_len..]);
+    let head_tok = target_slice.last()?;
+
+    // Resolve target concept in `lang` (exact lookup, then MDL morphology suffixes).
+    let mut target_cid = memory
+        .resolve_lexeme(lang, head_tok)
+        .first()
+        .map(|&(c, _)| memory.canonical_id(c));
+    if target_cid.is_none() {
+        for suf in grammar.morphology_suffixes_for(lang) {
+            if let Some(stem) = head_tok.strip_suffix(suf) {
+                if stem.chars().count() >= 3 {
+                    if let Some(&(c, _)) = memory.resolve_lexeme(lang, stem).first() {
+                        target_cid = Some(memory.canonical_id(c));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let (rels, kind): (&[SemanticRelationKind], MemoryQueryKind) = match intent {
+        "define" => (
+            &[SemanticRelationKind::Hypernym, SemanticRelationKind::Similar],
+            MemoryQueryKind::DefineConcept {
+                surface: head_tok.clone(),
+                target: target_cid,
+            },
+        ),
+        "locate" => (
+            &[
+                SemanticRelationKind::LocatedIn,
+                SemanticRelationKind::PartOf,
+                SemanticRelationKind::Meronym,
+            ],
+            MemoryQueryKind::WhereLocated {
+                surface: head_tok.clone(),
+                target: target_cid,
+            },
+        ),
+        "why" => (
+            &[SemanticRelationKind::Causes, SemanticRelationKind::DependsOn],
+            MemoryQueryKind::WhyCauses {
+                surface: head_tok.clone(),
+                target: target_cid,
+            },
+        ),
+        "has" => (
+            &[
+                SemanticRelationKind::HasProperty,
+                SemanticRelationKind::PartOf,
+            ],
+            MemoryQueryKind::WhatHas {
+                surface: head_tok.clone(),
+                target: target_cid,
+            },
+        ),
+        "used_for" => (
+            &[SemanticRelationKind::UsedFor, SemanticRelationKind::Causes],
+            MemoryQueryKind::WhatUsedFor {
+                surface: head_tok.clone(),
+                target: target_cid,
+            },
+        ),
+        "part_of" => (
+            &[SemanticRelationKind::PartOf, SemanticRelationKind::LocatedIn],
+            MemoryQueryKind::WhereLocated {
+                surface: head_tok.clone(),
+                target: target_cid,
+            },
+        ),
+        _ => return None,
+    };
+
+    let Some(cid) = target_cid else {
+        return Some(MemoryQaResult {
+            kind,
+            answer: format!("? {head_tok}"),
+            active_concepts: Vec::new(),
+            target_concept: None,
+            grounded: false,
+        });
+    };
+
+    let subj_label = {
+        let l = memory.label_for(cid, lang);
+        if l.is_empty() || l.starts_with('#') {
+            head_tok.clone()
+        } else {
+            clean_label(&l)
+        }
+    };
+
+    // Prefer direct outgoing typed relations, falling back to incoming Causes for `"why"`.
+    let mut best_edge: Option<(SemanticRelationKind, ConceptId, f32)> = None;
+    for &(rel, tgt, w) in &memory.typed_relations_for(cid) {
+        if rels.contains(&rel) && best_edge.is_none_or(|(_, _, bw)| w > bw) {
+            best_edge = Some((rel, memory.canonical_id(tgt), w));
+        }
+    }
+    if best_edge.is_none() && intent == "why" {
+        for &(src, rel, w) in &memory.incoming_typed_relations_for(cid, rels) {
+            if best_edge.is_none_or(|(_, _, bw)| w > bw) {
+                best_edge = Some((rel, memory.canonical_id(src), w));
+            }
+        }
+    }
+
+    if let Some((rel_kind, obj_cid, _)) = best_edge {
+        let obj_label = clean_label(&memory.label_for(obj_cid, lang));
+        let rel_pat = grammar
+            .best_relation_pattern_for(lang, rel_kind, false)
+            .unwrap_or_else(|| "->".to_string());
+        let answer = if intent == "why"
+            && memory
+                .incoming_typed_relations_for(cid, rels)
+                .iter()
+                .any(|&(s, r, _)| r == rel_kind && memory.canonical_id(s) == obj_cid)
+        {
+            format!("{obj_label} {rel_pat} {subj_label}.")
+        } else {
+            format!("{subj_label} {rel_pat} {obj_label}.")
+        };
+        Some(MemoryQaResult {
+            kind,
+            answer,
+            active_concepts: vec![(cid, 1.0), (obj_cid, 0.90)],
+            target_concept: Some(cid),
+            grounded: true,
+        })
+    } else {
+        Some(MemoryQaResult {
+            kind,
+            answer: format!("? {subj_label}"),
+            active_concepts: vec![(cid, 0.7)],
+            target_concept: Some(cid),
+            grounded: false,
+        })
+    }
 }
 
 fn episode_contains_any(

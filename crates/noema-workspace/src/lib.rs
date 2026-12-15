@@ -26,6 +26,8 @@ pub mod input_pipeline;
 pub mod ipc;
 pub mod jepa1;
 pub mod jepa_geom;
+pub mod l3_immersion;
+pub mod l3_immersion_bench;
 pub mod language_learner;
 pub mod m64_bench;
 pub mod mcp;
@@ -125,8 +127,8 @@ pub use frame_learner::{
 pub use generator::generate_conceptual_response;
 pub use grammar_rules::{
     BeliefRevisionTask, DeclarativeGrammarRule, DeepSleepGateConfig, GrammarParseBinding,
-    GrammarParseResult, GrammarRuleKind, GrammarRuleStore, GrammaticalCase, ThematicRole,
-    default_grammar_rule_store,
+    GrammarParseResult, GrammarRuleKind, GrammarRuleStore, GrammaticalCase, PronounReferentClass,
+    ThematicRole, default_grammar_rule_store,
 };
 pub use hardware_bridge::{
     HardwareElectricalPacket, HardwareMotorPacket, HardwareSensorPacket, UdpSensorMotorBridge,
@@ -217,7 +219,7 @@ pub use policy::{
 };
 pub use qa::{
     MemoryQaResult, MemoryQueryKind, parse_memory_query, try_answer_memory_query,
-    try_answer_memory_query_at,
+    try_answer_memory_query_at, try_answer_memory_query_with_grammar,
 };
 pub use daemon::{
     DaemonConfig, DaemonMetricSample, DaemonStatus, DaemonStopSummary, NoemaDaemon,
@@ -228,12 +230,20 @@ pub use daemon::{
 pub use discourse::{
     DiscourseMemory, DiscourseNormalized, TechnicalCue, TypedRelationInduction,
     normalize_discourse_text, normalize_utterance_for_engine, segment_clauses,
-    try_induce_typed_relations,
+    segment_clauses_with_grammar, try_induce_typed_relations,
 };
 pub use ipc::{IpcClient, IpcEvent, IpcRequest, IpcResponse, IpcServer, IpcSubscription};
+pub use l3_immersion::{
+    L3GrammarInductionReport, L3ImmersionConfig, L3ImmersionReport, SituatedQaExample,
+    SituatedRoleExample, UnsupervisedL3Immersion, load_wiki_jsonl_split,
+};
+pub use l3_immersion_bench::{
+    L3LangBenchMetrics, M65BenchReport, print_m65_bench_comparison, print_m65_bench_report,
+    run_m65_l3_immersion_bench,
+};
 pub use language_learner::{
-    CslsAlignmentReport, DiscoveredSuffix, LanguageSelfLearner, PivotObservationReport,
-    build_ppmi_embeddings, csls_score,
+    CslsAlignmentReport, DiscoveredSuffix, LanguageSelfLearner, MdlSuffix, PivotObservationReport,
+    VecMapAlignmentReport, build_ppmi_embeddings, build_smoothed_ppmi_embeddings, csls_score,
 };
 pub use mcp::NoemaMcpProxy;
 pub use plausibility_train::{

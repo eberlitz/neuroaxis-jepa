@@ -8,7 +8,9 @@ use noema_core::{
 };
 use noema_memory::{AssociativeMemory, MemoryError, RelationLearnStatus, RelationSource};
 
-use crate::grammar_rules::{GrammarRuleStore, default_grammar_rule_store};
+use crate::grammar_rules::{
+    GrammarRuleStore, PronounReferentClass, default_grammar_rule_store,
+};
 
 /// Technical log/diff status cue extracted directly via standard text ingestion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -248,22 +250,15 @@ pub fn normalize_utterance_for_engine(raw: &str, lang: &LanguageTag) -> Discours
     normalize_discourse_text_with_options(raw, lang, false)
 }
 
-/// Splits multi-sentence / compound prose into ordered standalone clauses.
-pub fn segment_clauses(text: &str) -> Vec<String> {
+/// Splits multi-sentence / compound prose into ordered standalone clauses using declarative
+/// [`GrammarRuleStore`] clause-connective rules (`M65`, zero hardcoded surface tables).
+pub fn segment_clauses_with_grammar(
+    text: &str,
+    lang: &LanguageTag,
+    grammar: &GrammarRuleStore,
+) -> Vec<String> {
     let mut work = text.replace(['\r', '\n'], "\n");
-    for conn in [
-        ", because ",
-        ", so ",
-        ", but ",
-        ", which ",
-        ", while ",
-        ", therefore ",
-        ", and then ",
-        ", porque ",
-        ", mas ",
-        ", pois ",
-        ", portanto ",
-    ] {
+    for conn in grammar.clause_connectives(lang) {
         work = work.replace(conn, "\n");
     }
 
@@ -295,6 +290,12 @@ pub fn segment_clauses(text: &str) -> Vec<String> {
         clauses.push(tail);
     }
     clauses
+}
+
+/// Splits multi-sentence / compound prose into ordered standalone clauses using the default
+/// declarative [`GrammarRuleStore`].
+pub fn segment_clauses(text: &str) -> Vec<String> {
+    segment_clauses_with_grammar(text, &LanguageTag::en(), default_grammar_rule_store())
 }
 
 /// Rolling working-memory coreference state tracking salient referents across clauses.
@@ -489,12 +490,10 @@ impl DiscourseMemory {
         }
     }
 
-    fn referent_for_pronoun(&self, tok_lower: &str, lang: &LanguageTag) -> Option<&(ConceptId, String)> {
-        let is_pt = lang.as_str() == "pt";
-        match tok_lower {
-            "he" | "him" => self.last_person.as_ref().or(self.last_entity.as_ref()),
-            "she" | "her" => self.last_person.as_ref().or(self.last_entity.as_ref()),
-            "it" | "its" => {
+    fn referent_for_class(&self, class: PronounReferentClass) -> Option<&(ConceptId, String)> {
+        match class {
+            PronounReferentClass::Person => self.last_person.as_ref().or(self.last_entity.as_ref()),
+            PronounReferentClass::EntityOrObject => {
                 if self.last_entity.is_some() && !self.last_entity_is_grounded_person {
                     self.last_entity.as_ref()
                 } else {
@@ -504,83 +503,70 @@ impl DiscourseMemory {
                         .or(self.last_entity.as_ref())
                 }
             }
-            "they" | "them" => self.last_entity.as_ref(),
-            "ele" if is_pt || self.last_entity.is_some() => self
+            PronounReferentClass::PersonOrEntity => self
                 .last_entity
                 .as_ref()
                 .or(self.last_person.as_ref())
                 .or(self.last_object.as_ref()),
-            "ela" if is_pt || self.last_entity.is_some() => self
-                .last_entity
-                .as_ref()
-                .or(self.last_person.as_ref())
-                .or(self.last_object.as_ref()),
-            "isso" | "isto" => {
-                if self.last_entity.is_some() && !self.last_entity_is_grounded_person {
-                    self.last_entity.as_ref()
-                } else {
-                    self.last_object
-                        .as_ref()
-                        .or(self.last_location.as_ref())
-                        .or(self.last_entity.as_ref())
-                }
-            }
-            _ => None,
+            PronounReferentClass::PluralAgents => self.last_entity.as_ref(),
         }
     }
 
-    /// Rewrites anaphoric pronouns inside `clause` using tracked antecedents and returns
-    /// `(rewritten_clause, [(antecedent_id, pronoun_surface, antecedent_label)])`.
-    pub fn resolve_pronouns_in_clause(
+    /// Rewrites anaphoric pronouns inside `clause` using tracked antecedents and declarative
+    /// [`GrammarRuleStore`] pronoun, conjunction, and dummy-copula rules (`M65`).
+    pub fn resolve_pronouns_in_clause_with_grammar(
         &self,
         clause: &str,
         lang: &LanguageTag,
+        grammar: &GrammarRuleStore,
     ) -> (String, Vec<(ConceptId, String, String)>) {
         let mut resolved = Vec::new();
         let mut out_tokens = Vec::new();
         let pieces: Vec<&str> = clause.split_whitespace().collect();
 
         for (idx, &piece) in pieces.iter().enumerate() {
-            let trimmed = piece.trim_end_matches(['?', '!', '.', ',', ';']);
-            let trail = &piece[trimmed.len()..];
-            let lower = normalize_token(trimmed);
-            let is_question_copula = lower == "it"
-                && idx > 0
-                && pieces
-                    .get(idx - 1)
-                    .map(|p| normalize_token(p) == "is")
-                    .unwrap_or(false)
-                && idx <= 2;
+            let lead_stripped = piece.trim_start_matches(['¿', '¡', '"', '\'', '(']);
+            let lead = &piece[..piece.len() - lead_stripped.len()];
+            let core = lead_stripped.trim_end_matches(['?', '!', '.', ',', ';', '"', '\'', ')']);
+            let trail = &lead_stripped[core.len()..];
+            let lower = normalize_token(core);
+            let prev = idx
+                .checked_sub(1)
+                .and_then(|pi| pieces.get(pi))
+                .map(|p| normalize_token(p));
             let next1 = pieces.get(idx + 1).map(|p| normalize_token(p));
             let next2 = pieces.get(idx + 2).map(|p| normalize_token(p));
-            let is_dummy_intro_copula = (lower == "it"
-                && matches!(next1.as_deref(), Some("is" | "was"))
-                && matches!(next2.as_deref(), Some("a" | "an")))
-                || (matches!(lower.as_str(), "isso" | "isto")
-                    && matches!(next1.as_deref(), Some("é" | "e" | "era"))
-                    && matches!(next2.as_deref(), Some("um" | "uma")));
+            let is_dummy = grammar.is_dummy_copula(
+                lang,
+                prev.as_deref(),
+                &lower,
+                next1.as_deref(),
+                next2.as_deref(),
+                idx,
+            );
 
-            if !is_question_copula && !is_dummy_intro_copula {
-                if matches!(lower.as_str(), "they" | "them" | "eles" | "elas")
-                    && !self.last_plural_agents.is_empty()
-                {
-                    let sep = if lang.as_str() == "pt" { " e " } else { " and " };
-                    let labels: Vec<String> = self
-                        .last_plural_agents
-                        .iter()
-                        .map(|(_, l)| l.clone())
-                        .collect();
-                    for (cid, l) in &self.last_plural_agents {
-                        resolved.push((*cid, lower.clone(), l.clone()));
-                    }
-                    out_tokens.push(format!("{}{trail}", labels.join(sep)));
-                    continue;
-                }
-                if let Some((cid, label)) = self.referent_for_pronoun(&lower, lang) {
-                    if !label.is_empty() && *label != lower {
-                        resolved.push((*cid, lower, label.clone()));
-                        out_tokens.push(format!("{label}{trail}"));
+            if !is_dummy {
+                if let Some((class, is_plural)) = grammar.lookup_pronoun(lang, &lower) {
+                    if is_plural && !self.last_plural_agents.is_empty() {
+                        let conj = grammar.plural_conjunction(lang).unwrap_or("and");
+                        let sep = format!(" {conj} ");
+                        let labels: Vec<String> = self
+                            .last_plural_agents
+                            .iter()
+                            .map(|(_, l)| l.clone())
+                            .collect();
+                        for (cid, l) in &self.last_plural_agents {
+                            resolved.push((*cid, lower.clone(), l.clone()));
+                        }
+                        out_tokens.push(format!("{lead}{}{trail}", labels.join(&sep)));
                         continue;
+                    }
+                    if let Some((cid, label)) = self.referent_for_class(class) {
+                        if !label.is_empty() && *label != lower {
+                            resolved.push((*cid, lower, label.clone()));
+                            out_tokens.push(format!("{lead}{label}{trail}"));
+                            continue;
+                        }
                     }
                 }
             }
@@ -589,32 +575,38 @@ impl DiscourseMemory {
 
         (out_tokens.join(" "), resolved)
     }
-}
 
-// Hardcoded `TYPED_RELATION_PATTERNS` retired into `GrammarRuleStore::with_seeded_en_pt_defaults()` (`M42`).
-
-fn strip_leading_det(tokens: &[String]) -> &[String] {
-    if let Some(first) = tokens.first() {
-        if matches!(
-            first.as_str(),
-            "the" | "a" | "an" | "o" | "os" | "as" | "um" | "uma"
-        ) {
-            return &tokens[1..];
-        }
+    /// Rewrites anaphoric pronouns inside `clause` using tracked antecedents and the default
+    /// declarative [`GrammarRuleStore`].
+    pub fn resolve_pronouns_in_clause(
+        &self,
+        clause: &str,
+        lang: &LanguageTag,
+    ) -> (String, Vec<(ConceptId, String, String)>) {
+        self.resolve_pronouns_in_clause_with_grammar(clause, lang, default_grammar_rule_store())
     }
-    tokens
 }
 
-fn is_question_or_stop(tokens: &[String], raw: &str) -> bool {
+// All 4/4 (100%) legacy hardcoded EN/PT surface tables retired into `GrammarRuleStore` (`M42` + `M65`).
+
+fn strip_leading_det<'a>(
+    tokens: &'a [String],
+    lang: &LanguageTag,
+    grammar: &GrammarRuleStore,
+) -> &'a [String] {
+    grammar.strip_leading_determiner(lang, tokens)
+}
+
+fn is_question_or_stop(
+    tokens: &[String],
+    raw: &str,
+    lang: &LanguageTag,
+    grammar: &GrammarRuleStore,
+) -> bool {
     if raw.trim_end().ends_with('?') {
         return true;
     }
-    tokens.first().is_some_and(|t| {
-        matches!(
-            t.as_str(),
-            "what" | "why" | "where" | "who" | "when" | "how" | "quais" | "qual" | "onde" | "porque" | "por"
-        )
-    })
+    grammar.is_question_cue(lang, tokens)
 }
 
 fn resolve_or_induce_term(
@@ -624,16 +616,13 @@ fn resolve_or_induce_term(
     default_pos_cat: (PartOfSpeech, SemanticCategory),
     context_hint: &[f32],
     epoch: u64,
+    grammar: &GrammarRuleStore,
 ) -> Result<Option<(ConceptId, String)>, MemoryError> {
-    let trimmed = strip_leading_det(phrase_tokens);
+    let trimmed = strip_leading_det(phrase_tokens, lang, grammar);
     let Some(head_tok) = trimmed.last() else {
         return Ok(None);
     };
-    if head_tok.chars().count() < 2
-        || matches!(
-            head_tok.as_str(),
-            "it" | "he" | "she" | "they" | "ele" | "ela" | "isso" | "what" | "which" | "who"
-        )
+    if head_tok.chars().count() < 2 || grammar.is_pronoun_or_interrogative(lang, head_tok.as_str())
     {
         return Ok(None);
     }
@@ -702,6 +691,17 @@ fn resolve_or_induce_term(
         }
         return Ok(Some((canon, head_tok.clone())));
     }
+    for suf in grammar.morphology_suffixes_for(lang) {
+        if let Some(stem) = head_tok.strip_suffix(suf) {
+            if stem.chars().count() >= 3 {
+                if let Some(&(cid, _)) = memory.resolve_lexeme(lang, stem).first() {
+                    let canon = memory.canonical_id(cid);
+                    memory.bind_lexeme_hebbian(head_tok, lang.clone(), canon, 0.88);
+                    return Ok(Some((canon, stem.to_string())));
+                }
+            }
+        }
+    }
     if lang.as_str() != "en" {
         if let Some(&(cid, _)) = memory.resolve_lexeme(&LanguageTag::en(), head_tok).first() {
             return Ok(Some((memory.canonical_id(cid), head_tok.clone())));
@@ -716,27 +716,19 @@ fn resolve_or_induce_term(
     Ok(Some((cid, surface.replace('_', " "))))
 }
 
-fn contains_negation_cue(tokens: &[String]) -> bool {
-    tokens.iter().any(|t| {
-        matches!(
-            t.as_str(),
-            "not" | "never" | "no" | "não" | "nao" | "nunca" | "nem"
-        )
-    })
+fn contains_negation_cue(tokens: &[String], lang: &LanguageTag, grammar: &GrammarRuleStore) -> bool {
+    grammar.contains_negation_cue(lang, tokens)
 }
 
 fn resolve_existing_term_no_induce(
     memory: &AssociativeMemory,
     lang: &LanguageTag,
     phrase_tokens: &[String],
+    grammar: &GrammarRuleStore,
 ) -> Option<(ConceptId, String)> {
-    let trimmed = strip_leading_det(phrase_tokens);
+    let trimmed = strip_leading_det(phrase_tokens, lang, grammar);
     let head_tok = trimmed.last()?;
-    if head_tok.chars().count() < 2
-        || matches!(
-            head_tok.as_str(),
-            "it" | "he" | "she" | "they" | "ele" | "ela" | "isso" | "what" | "which" | "who"
-        )
+    if head_tok.chars().count() < 2 || grammar.is_pronoun_or_interrogative(lang, head_tok.as_str())
     {
         return None;
     }
@@ -755,6 +747,15 @@ fn resolve_existing_term_no_induce(
     }
     if let Some(&(cid, _)) = memory.resolve_lexeme(lang, head_tok).first() {
         return Some((memory.canonical_id(cid), head_tok.clone()));
+    }
+    for suf in grammar.morphology_suffixes_for(lang) {
+        if let Some(stem) = head_tok.strip_suffix(suf) {
+            if stem.chars().count() >= 3 {
+                if let Some(&(cid, _)) = memory.resolve_lexeme(lang, stem).first() {
+                    return Some((memory.canonical_id(cid), stem.to_string()));
+                }
+            }
+        }
     }
     if lang.as_str() == "en" {
         let lemma = singularize_en_lemma(head_tok);
@@ -791,19 +792,19 @@ pub fn try_contradict_typed_relation_with_grammar(
     grammar: &GrammarRuleStore,
 ) -> Option<TypedRelationContradiction> {
     let tokens = tokenize_words(clause_text);
-    if tokens.len() < 4 || tokens.len() > 14 || is_question_or_stop(&tokens, clause_text) {
+    if tokens.len() < 4 || tokens.len() > 14 || is_question_or_stop(&tokens, clause_text, lang, grammar) {
         return None;
     }
 
     let (rel_start, rel_end, rel_kind) = grammar.match_relation_pattern(lang, &tokens, true)?;
-    let subj_slice = strip_leading_det(&tokens[..rel_start]);
-    let obj_slice = strip_leading_det(&tokens[rel_end..]);
+    let subj_slice = strip_leading_det(&tokens[..rel_start], lang, grammar);
+    let obj_slice = strip_leading_det(&tokens[rel_end..], lang, grammar);
     if subj_slice.is_empty() || obj_slice.is_empty() || subj_slice.len() > 4 || obj_slice.len() > 4 {
         return None;
     }
 
-    let (subj_id, subj_surface) = resolve_existing_term_no_induce(memory, lang, subj_slice)?;
-    let (tgt_id, tgt_surface) = resolve_existing_term_no_induce(memory, lang, obj_slice)?;
+    let (subj_id, subj_surface) = resolve_existing_term_no_induce(memory, lang, subj_slice, grammar)?;
+    let (tgt_id, tgt_surface) = resolve_existing_term_no_induce(memory, lang, obj_slice, grammar)?;
     if subj_id == tgt_id {
         return None;
     }
@@ -813,15 +814,23 @@ pub fn try_contradict_typed_relation_with_grammar(
     }
 
     let is_pt = lang.as_str() == "pt";
-    let rel_phrase = if is_pt {
-        rel_kind.label_pt()
-    } else {
-        rel_kind.label_en()
-    };
+    let is_en = lang.as_str() == "en";
     let summary = if is_pt {
-        format!("memória atualizada: removida relação '{subj_surface} {rel_phrase} {tgt_surface}'.")
+        format!(
+            "memória atualizada: removida relação '{subj_surface} {} {tgt_surface}'.",
+            rel_kind.label_pt()
+        )
+    } else if is_en {
+        format!(
+            "updated memory: removed '{subj_surface} {} {tgt_surface}'.",
+            rel_kind.label_en()
+        )
     } else {
-        format!("updated memory: removed '{subj_surface} {rel_phrase} {tgt_surface}'.")
+        let pat = grammar
+            .best_relation_pattern_for(lang, rel_kind, true)
+            .or_else(|| grammar.best_relation_pattern_for(lang, rel_kind, false))
+            .unwrap_or_else(|| format!("{rel_kind:?}"));
+        format!("{subj_surface} {pat} {tgt_surface}")
     };
     Some(TypedRelationContradiction {
         active_concepts: vec![(subj_id, 1.0), (tgt_id, 0.85)],
@@ -866,8 +875,8 @@ pub fn try_induce_typed_relations_with_grammar(
     let tokens = tokenize_words(clause_text);
     if tokens.len() < 3
         || tokens.len() > 14
-        || is_question_or_stop(&tokens, clause_text)
-        || contains_negation_cue(&tokens)
+        || is_question_or_stop(&tokens, clause_text, lang, grammar)
+        || contains_negation_cue(&tokens, lang, grammar)
     {
         return Ok(None);
     }
@@ -876,8 +885,8 @@ pub fn try_induce_typed_relations_with_grammar(
     else {
         return Ok(None);
     };
-    let subj_slice = strip_leading_det(&tokens[..rel_start]);
-    let obj_slice = strip_leading_det(&tokens[rel_end..]);
+    let subj_slice = strip_leading_det(&tokens[..rel_start], lang, grammar);
+    let obj_slice = strip_leading_det(&tokens[rel_end..], lang, grammar);
     if subj_slice.is_empty() || obj_slice.is_empty() || subj_slice.len() > 4 || obj_slice.len() > 4 {
         return Ok(None);
     }
@@ -889,6 +898,7 @@ pub fn try_induce_typed_relations_with_grammar(
         (PartOfSpeech::Noun, SemanticCategory::PhysicalObject),
         context_hint,
         epoch,
+        grammar,
     )?
     else {
         return Ok(None);
@@ -907,6 +917,7 @@ pub fn try_induce_typed_relations_with_grammar(
         (PartOfSpeech::Noun, SemanticCategory::Abstract),
         context_hint,
         epoch,
+        grammar,
     )?
     else {
         return Ok(None);

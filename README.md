@@ -76,6 +76,7 @@ All benchmarks below are **strictly leak-free**: `noema eval` snapshots and roll
 | **Theory of Mind** | `tom-bench` (`ToMi`/`Ullman`/`ExploreToM`/Vigilance/`BToM`/`SelfModel`) | **100.0%** (`AUROC 0.872`, `ECE 0.058`) | SymbolicToM / SimToM (LLM-backed) | Frontier LLMs on ExploreToM (`5–9%`, `R-122`) | Human / DEL-Oracle (`100%`) |
 | **Active Science** | `scientist-bench` (Causal EIG / Skill Transfer / Minton Pruning) | **98.6%** (`disambig 95%`, `20.25×` node / `12.90×` match speedup) | ABCI / DreamCoder (`R-125`, `R-046`) | Observational-only (`50%`) | Exact SCM Oracle (`100%`) |
 | **Natural I/O** | `m64-bench` (`TextVocoder 60M` / `FastConformer-CTC` / `Matcha+Vocos` / `--cam`) | **73.1%** (`ppl 2.11`, `1-CER 76.4%`, `MCD 16.93 dB`, `revisit 100%`) | BD3-LM / FastConformer / Matcha-TTS + Vocos | Pre-M64 Baseline (`42.9%`: `19.5M`, Klatt `37.95 dB`) | AR LLM + Whisper + Cloud TTS |
+| **L3 Immersion** | `l3-immersion-bench` (Unsupervised `ES`+`DE` Wiki+Audio & `4/4` Table Retire) | **90.1%** (`BLI 90%`, `MDL 95%`, `Comp 95.8%`, `Q&A 75%`, `DS 85%`, `EN/PT 100%`) | VecMap + Morfessor + FCG/Riedel (`R-142`–`R-150`) | Zero-Rule Baseline (`24.7%`) | Supervised Multilingual LLM |
 
 **Footprint & Honest Ceiling:** Total neural encoder footprint is **`54.3 MiB`** (`11.3 MiB` audio + `10.1 MiB` vision + `32.9 MiB` text), and `82,209` concepts occupy **`45.82 MiB`** quantized VRAM (`127.84 MiB` at `250k` concepts, `5.95 ms` mean step). Remaining perceptual gaps vs. Same-Budget Top-1 reflect compact pre-training scale (`29k` Flickr30k, `1.6k` ESC-50, `60k` SimpleWiki vs. 13M DataCompDR / 2M AudioSet / 160 GB text) rather than architecture.
 
@@ -132,7 +133,7 @@ LD_LIBRARY_PATH=$PWD/data/cache/mujoco/mujoco-3.17.0/lib \
 ## Further Reading
 
 - [docs/ORIGIN_2016.md](docs/ORIGIN_2016.md) — Original January 2016 design notes.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Living Phase 13 (`M64`) technical architecture, checkpoint inventory, and ADR index.
-- [docs/JOURNAL.md](docs/JOURNAL.md) — Active Phase 12+ lab notebook (`D-056`–`D-058`; Phases 0–11 archived in [docs/archive/JOURNAL_PHASES_0_11.md](docs/archive/JOURNAL_PHASES_0_11.md)).
-- [docs/REFERENCES.md](docs/REFERENCES.md) — Verified paper reference registry (`R-001`–`R-141`, including counterpoints).
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Living Phase 13 (`M65`) technical architecture, checkpoint inventory, and ADR index.
+- [docs/JOURNAL.md](docs/JOURNAL.md) — Active Phase 12+ lab notebook (`D-056`–`D-059`; Phases 0–11 archived in [docs/archive/JOURNAL_PHASES_0_11.md](docs/archive/JOURNAL_PHASES_0_11.md)).
+- [docs/REFERENCES.md](docs/REFERENCES.md) — Verified paper reference registry (`R-001`–`R-150`, including counterpoints).
 - [ROADMAP.md](ROADMAP.md) — Active Phase 12–13 milestones (`M62`–`M66`; Phases 0–11 archived in [docs/archive/ROADMAP_PHASES_0_11.md](docs/archive/ROADMAP_PHASES_0_11.md)).
