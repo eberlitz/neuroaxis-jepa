@@ -122,22 +122,6 @@ fn quasimetric_from_coords(p_u: Tensor<2>, p_v: Tensor<2>) -> Tensor<1> {
         .squeeze_dim::<1>(1)
 }
 
-#[allow(dead_code)]
-fn k_branch_wta_loss(
-    pred_branches: Tensor<3>,
-    pred_next: Tensor<2>,
-    y_t: Tensor<2>,
-) -> Tensor<1> {
-    // pred_branches: [B, K, D] (L2-normalized), y_t: [B, D] (L2-normalized)
-    let cos_bk = (pred_branches * y_t.clone().unsqueeze_dim::<3>(1))
-        .sum_dim(2)
-        .squeeze_dim::<2>(2);
-    let best_cos = cos_bk.max_dim(1).squeeze_dim::<1>(1);
-    let wta_loss = (best_cos.mean() * -1.0) + 1.0;
-    let mean_loss = ((pred_next * y_t).sum_dim(1).mean() * -1.0) + 1.0;
-    wta_loss * 0.65 + mean_loss * 0.35
-}
-
 fn action_to_cond8(raw: &[f32]) -> [f32; TEMPORAL_VISION_ACTION_DIM] {
     let mut out = [0.0_f32; TEMPORAL_VISION_ACTION_DIM];
     for (i, dst) in out.iter_mut().enumerate() {

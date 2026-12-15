@@ -109,11 +109,12 @@ alias scargo='systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p C
 scargo test --workspace -- --test-threads=1
 scargo run --release -p noema-cli -- doctor
 
-# 2. Download eval benchmarks & run the leak-free comparative scorecard
-bash scripts/download_eval_benchmarks.sh
+# 2. Download held-out eval data & run the leak-free comparative scorecard
+bash scripts/download_eval_data.sh
 scargo run --release -p noema-cli -- eval --session data/sessions/live
 
-# 3. Interactive chat (EN/PT) or always-on daemon + zero-GPU web cockpit
+# 3. Interactive chat, daemon, zero-GPU web cockpit, or grouped CLI (`train` / `bench` / `memory` / `demo`)
+scargo run --release -p noema-cli -- --help
 scargo run --release -p noema-cli -- chat
 scargo run --release -p noema-cli -- daemon --curriculum --session data/sessions/live --socket data/sessions/live/noema.sock
 scargo run --release -p noema-cli -- ui --socket data/sessions/live/noema.sock --bind 127.0.0.1:7878

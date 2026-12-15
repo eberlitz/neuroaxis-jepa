@@ -1,0 +1,3027 @@
+//! `noema-cli` runtime commands.
+
+use std::fs;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use burn::prelude::*;
+use noema_core::{
+    CognitiveAction, ConceptId, DEFAULT_CONCEPT_DIM, EpochTelemetry,
+    LanguageTag, ModalityId, PolicyActionKind, SensoryInput,
+    blend_unit_vecs, deterministic_unit_vec, stable_hash,
+};
+use noema_grounding::DEFAULT_INTERACTIVE_CONCEPTS;
+use noema_ingest::curriculum::discover_curriculum_sources;
+use noema_memory::{WalConfig, seed_english_lexicon};
+use noema_workspace::{
+    ActiveInferenceMotorController, AudioBuffer, AudioInputPipeline,
+    AudioSpectrogramPipeline, CognitiveRuntime, DaemonConfig, HostAdapterCache,
+    InputPipeline, IpcClient,
+    MotorDecision, NeuralPerceptualEncoders,
+    NoemaDaemon, NoemaMcpProxy, RgbImageFrame, RuntimeConfig, SensorInputPipeline, SensorRawInput, SensorTelemetryPipeline, SoakConfig,
+    StudyJobKind, StudyJobSpec,
+    UdpSensorMotorBridge, VisionFileOrFramePipeline, VisionInputPipeline, WorkspaceConfig, WorkspaceModel, encode_sensor_packet,
+    motor_packet_from_decision, normalize_utterance_for_engine,
+    read_metrics_history, rgb_frame_from_packet,
+    run_soak_campaign, save_live_session, segment_clauses, study_jobs_from_curriculum, train_jepa_steps,
+};
+
+use crate::common::*;
+
+pub(crate) fn run_doctor() -> Result<(), String> {
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+
+    let config = WorkspaceConfig::default();
+    let mem = seed_english_lexicon(config.dim);
+    let sequences = build_warmup_sequences(&mem);
+
+    let train_device = gpu_device.clone().autodiff();
+    train_device.seed(42);
+    let model = WorkspaceModel::new(&config, &train_device);
+
+    println!(
+        "Running 25 JEPA GPU autodiff training steps (dim={}, slots={})...",
+        config.dim, config.num_slots
+    );
+    let start = Instant::now();
+    let (_trained, init_loss, final_loss) =
+        train_jepa_steps(model, &config, &sequences, 25, 0.025, &train_device)
+            .map_err(|e| format!("GPU training failed: {e}"))?;
+    train_device
+        .sync()
+        .map_err(|e| format!("GPU sync error: {e}"))?;
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+    println!("Initial JEPA MSE loss: {init_loss:.6}");
+    println!("Final   JEPA MSE loss: {final_loss:.6}");
+    println!("Elapsed GPU time:      {elapsed_ms:.2} ms");
+    if final_loss >= init_loss {
+        return Err(format!(
+            "expected GPU training loss to decrease (init={init_loss}, final={final_loss})"
+        ));
+    }
+    println!("Status: OK (Vulkan compute + Autodiff verified in GPU VRAM)");
+    Ok(())
+}
+
+
+fn print_telemetry(t: &EpochTelemetry) {
+    let active_str: Vec<String> = t
+        .active_concepts
+        .iter()
+        .map(|(id, label, w)| format!("{label}({id}:{w:.2})"))
+        .collect();
+    let recall_str: Vec<String> = t
+        .recalled_associations
+        .iter()
+        .map(|(id, label, w)| format!("{label}({id}:{w:.2})"))
+        .collect();
+
+    println!(
+        "[Epoch {:02}] {} | energy={:.3} | surprise={:.3} | F={:.3}",
+        t.epoch, t.input_summary, t.workspace_energy, t.prediction_surprise, t.free_energy
+    );
+    println!(
+        "           active=[{}]",
+        if active_str.is_empty() {
+            "-".to_string()
+        } else {
+            active_str.join(", ")
+        }
+    );
+    println!(
+        "           recall=[{}]",
+        if recall_str.is_empty() {
+            "-".to_string()
+        } else {
+            recall_str.join(", ")
+        }
+    );
+    if !t.active_specialists.is_empty() || !t.active_dynamic_specialists.is_empty() {
+        let mut rim_str: Vec<String> = t
+            .active_specialists
+            .iter()
+            .map(|(k, w)| format!("{}({w:.2})", k.label()))
+            .collect();
+        for (sid, sname, w) in &t.active_dynamic_specialists {
+            rim_str.push(format!("{sid}({sname}:{w:.2})"));
+        }
+        println!("           rim_top2=[{}]", rim_str.join(", "));
+    }
+    let pol_str: Vec<String> = t
+        .policy_probs
+        .iter()
+        .take(2)
+        .map(|(k, p)| format!("{}({p:.2})", k.label()))
+        .collect();
+    println!("           policy_top2=[{}]", pol_str.join(", "));
+    for act in &t.actions {
+        match act {
+            CognitiveAction::InternalRuminate => {
+                println!("           action=InternalRuminate");
+            }
+            CognitiveAction::FocusAssociation { target, strength } => {
+                println!(
+                    "           action=FocusAssociation(target={target}, strength={strength:.2})"
+                );
+            }
+            CognitiveAction::InduceConcept {
+                surface,
+                lang,
+                pos,
+                category,
+                assigned_id,
+            } => {
+                println!(
+                    "           action=InduceConcept(surface=\"{surface}\", lang={lang}, pos={pos:?}, category={category:?}, id={assigned_id})"
+                );
+            }
+            CognitiveAction::InducePerceptualConcept {
+                modality,
+                assigned_id,
+            } => {
+                println!(
+                    "           action=InducePerceptualConcept(modality={modality}, id={assigned_id} [nameless])"
+                );
+            }
+            CognitiveAction::UnifyConcepts {
+                keep,
+                absorbed,
+                keep_label,
+                modalities_merged,
+                evidence,
+            } => {
+                let mods = modalities_merged
+                    .iter()
+                    .map(|m| m.as_str())
+                    .collect::<Vec<_>>()
+                    .join("+");
+                println!(
+                    "           action=UnifyConcepts(keep={keep} '{keep_label}' <- absorbed={absorbed}, modalities=[{mods}], ev={evidence:.2})"
+                );
+            }
+            CognitiveAction::BindLexeme {
+                surface,
+                lang,
+                concept,
+                confidence,
+            } => {
+                println!(
+                    "           action=BindLexeme(surface=\"{surface}\", lang={lang}, concept={concept}, conf={confidence:.2})"
+                );
+            }
+            CognitiveAction::ConsolidateSleep {
+                replayed_episodes,
+                synapses_strengthened,
+                synapses_pruned,
+                mean_degree,
+            } => {
+                println!(
+                    "           action=ConsolidateSleep(replayed={replayed_episodes}, strengthened={synapses_strengthened}, pruned={synapses_pruned}, mean_deg={mean_degree:.3})"
+                );
+            }
+            CognitiveAction::LearnRelation {
+                subject,
+                subject_surface,
+                relation,
+                target,
+                target_surface,
+                revised_provisional,
+            } => {
+                println!(
+                    "           action=LearnRelation({subject_surface}({subject}) --{relation:?}--> {target_surface}({target}), revised_provisional={revised_provisional})"
+                );
+            }
+            CognitiveAction::MaterializeCategory {
+                category_id,
+                name,
+                anchor_concept,
+                member_count,
+            } => {
+                println!(
+                    "           action=MaterializeCategory(id={category_id}, name=\"{name}\", anchor={anchor_concept}, members={member_count})"
+                );
+            }
+            CognitiveAction::SpawnSpecialist {
+                specialist_id,
+                name,
+                cluster_size,
+                mean_surprise,
+            } => {
+                println!(
+                    "           action=SpawnSpecialist(id={specialist_id}, name=\"{name}\", cluster={cluster_size}, mean_surprise={mean_surprise:.2})"
+                );
+            }
+            CognitiveAction::PruneSpecialist {
+                specialist_id,
+                name,
+                reason,
+                merged_into,
+            } => {
+                println!(
+                    "           action=PruneSpecialist(id={specialist_id}, name=\"{name}\", reason=\"{reason}\", merged_into={merged_into:?})"
+                );
+            }
+            CognitiveAction::ConsolidateNeuralWeights {
+                jepa_windows,
+                jepa_loss_before,
+                jepa_loss_after,
+                policy_samples,
+                explicit_feedback_count,
+                policy_loss_before,
+                policy_loss_after,
+            } => {
+                println!(
+                    "           action=ConsolidateNeuralWeights(jepa_win={jepa_windows}: {jepa_loss_before:.3}->{jepa_loss_after:.3}, policy_n={policy_samples} [fb={explicit_feedback_count}]: {policy_loss_before:.3}->{policy_loss_after:.3})"
+                );
+            }
+            CognitiveAction::ConsolidatePerceptualAdapter {
+                modality,
+                samples,
+                loss_before,
+                loss_after,
+                anchor_retention,
+            } => {
+                println!(
+                    "           action=ConsolidatePerceptualAdapter(mod={modality}, n={samples}: loss {loss_before:.3}->{loss_after:.3}, retention={:.1}%)",
+                    anchor_retention * 100.0
+                );
+            }
+            CognitiveAction::StoreEpisode {
+                surprise,
+                active_count,
+            } => {
+                println!(
+                    "           action=StoreEpisode(surprise={surprise:.2}, active={active_count})"
+                );
+            }
+            CognitiveAction::AskQuestion {
+                target,
+                question,
+                uncertainty,
+            } => {
+                println!(
+                    "           action=AskQuestion(target={target}, u={uncertainty:.2}, \"{question}\")"
+                );
+            }
+            CognitiveAction::PruneQuarantine {
+                expired_count,
+                promoted_count,
+                remaining_quarantined,
+            } => {
+                println!(
+                    "           action=PruneQuarantine(expired={expired_count}, promoted={promoted_count}, remaining={remaining_quarantined})"
+                );
+            }
+            CognitiveAction::SleepRetentionCheck {
+                passed,
+                rolled_back,
+                recall_retention,
+                policy_agreement,
+                rim_agreement,
+                jepa_finite,
+                reason,
+                worst_domain_retention,
+                worst_domain,
+            } => {
+                println!(
+                    "           action=SleepRetentionCheck(passed={passed}, rolled_back={rolled_back}, recall={:.1}%, worst_dom={:?}:{:.1}%, policy={:.1}%, rim={:.1}%, jepa_finite={jepa_finite}, reason={:?})",
+                    recall_retention * 100.0,
+                    worst_domain,
+                    worst_domain_retention * 100.0,
+                    policy_agreement * 100.0,
+                    rim_agreement * 100.0,
+                    reason
+                );
+            }
+            CognitiveAction::EmitConceptualResponse { summary, .. } => {
+                println!("           action=EmitConceptualResponse(\"{summary}\")");
+            }
+            CognitiveAction::ReviseBelief {
+                concept,
+                surface,
+                old_category,
+                new_category,
+                reason,
+            } => {
+                println!(
+                    "           action=ReviseBelief({concept} '{surface}': {old_category:?} -> {new_category:?}, reason={reason})"
+                );
+            }
+            CognitiveAction::InvokeTool {
+                program,
+                args,
+                allowed,
+                output,
+                expected_free_energy,
+            } => {
+                println!(
+                    "           action=InvokeTool('{program}' {args:?}, allowed={allowed}, efe={expected_free_energy:.3}, out=\"{}\")",
+                    output.trim()
+                );
+            }
+        }
+    }
+}
+
+
+fn print_chat_help() {
+    println!("Interactive `noema chat` commands:");
+    println!("  <text>                         Send utterance in active language");
+    println!("  /lang en|pt                    Switch active language (recall & response)");
+    println!("  /idle [N]                      Advance N silent stream ticks (default 1)");
+    println!("  /see <concept> [caption...]    Feed visual prototype (and optional text binding in active lang)");
+    println!("  /teach <lang> <word> = <en>    Bind foreign word online onto existing English concept");
+    println!("  /sleep                         Run 12 Idle ticks to trigger sleep consolidation");
+    println!("  /inspect <word>                Inspect concept category, POS, relations & edges");
+    println!("  /sense <audio|sensor|vision> <f1 f2 ...>  Send perceptual frame via modality pipeline");
+    println!("  /see-file <path> [caption]     Decode .png/.jpg image via VisionFileOrFramePipeline");
+    println!("  /hear-file <path>              Decode .wav audio via AudioSpectrogramPipeline");
+    println!("  /telemetry <v1,v2,...>         Send motor/sensor telemetry snapshot/CSV");
+    println!("  /unify <C_id> = <word>         Link nameless/concept ID with word for next sleep unification");
+    println!("  /good | /bad                   Reinforce (+) or penalize (-) last policy choice for next sleep");
+    println!("  /prefer <ruminate|focus|store|respond>  Teach preferred action on the previous context");
+    println!("  /stats                         Show memory graph, plasticity & engine stats");
+    println!("  /vocoder                       Show native TextVocoder & CodeVocoder status/stats");
+    println!("  /code <rust|python> <goal> | <sym1,sym2> | <template> [| <tests>]  Synthesize AST hole");
+    println!("  /repair <rust|python> <goal> | <sym1,sym2> | <code_or_path> [| <tests>]  Auto-repair code");
+    println!("  /save                          Persist live session (memory.cbor + frame_learner.json)");
+    println!("  /help                          Show this help");
+    println!("  noema chat [--lang en|pt] [--concepts M]       (default 30,000 cached WordNet concepts)");
+    println!("  What is <word>? / O que é <palavra>?           Ask relational graph Q&A");
+    println!("  What did you see/hear earlier?                 Ask episodic memory recall Q&A");
+    println!("  /quit                          Save local session (or detach if --attach) and exit");
+    println!("  (when attached) /study <path> [en|pt]  Enqueue background study file on daemon");
+    println!("  (when attached) /shutdown-daemon       Request clean daemon checkpoint & shutdown");
+}
+
+
+pub(crate) fn run_body_bridge(args: &[String]) -> Result<(), String> {
+    let bind_addr = parse_string_flag(args, "--bind")?.unwrap_or_else(|| "127.0.0.1:9450".to_string());
+    let remote_addr =
+        parse_string_flag(args, "--remote")?.unwrap_or_else(|| "127.0.0.1:9451".to_string());
+    let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
+    let tick_hz = parse_f32_flag(args, "--hz", 10.0)?.clamp(0.5, 60.0);
+    let max_ticks = parse_usize_flag(args, "--max-ticks", 0)?;
+
+    let (engine, adapter_desc, cache_hit, boot_s) = build_embodied_engine(max_concepts)?;
+    print_hardware_report(&adapter_desc);
+    let dim = engine.workspace_config().dim;
+    let concepts = engine.memory().concept_count();
+    let bridge = UdpSensorMotorBridge::bind(&bind_addr, &remote_addr)
+        .map_err(|e| format!("UDP bridge init error: {e}"))?;
+    let bound = bridge
+        .local_addr()
+        .map_err(|e| format!("UDP local addr error: {e}"))?;
+    println!(
+        "noema body-bridge listening on {bound} -> remote {remote_addr} | concepts={concepts} (cache_hit={cache_hit}, {boot_s:.2}s) | tick_hz={tick_hz:.1}"
+    );
+
+    let runtime = CognitiveRuntime::spawn(
+        engine,
+        RuntimeConfig {
+            tick_hz,
+            start_paused: true,
+            max_batch_frames: 8,
+        },
+        Vec::new(),
+    )
+    .map_err(|e| format!("runtime spawn failed: {e}"))?;
+    let handle = runtime.handle();
+    let mut controller = ActiveInferenceMotorController::new(dim);
+    let fallback_rgb = RgbImageFrame::new(32, 24, vec![48u8; 32 * 24 * 3])
+        .map_err(|e| format!("fallback rgb failed: {e}"))?;
+    let mut vision_adapter: Option<HostAdapterCache> = handle
+        .query_host_adapter_cache(ModalityId::vision())
+        .unwrap_or(None);
+
+    let tick_period = Duration::from_secs_f32((1.0 / tick_hz).clamp(0.01, 2.0));
+    let mut tick = 0usize;
+
+    loop {
+        if max_ticks > 0 && tick >= max_ticks {
+            break;
+        }
+        tick += 1;
+
+        // Drain to most recent sensor packet if multiple queued during the interval.
+        let mut latest_pkt = None;
+        while let Some(pkt) = bridge
+            .try_recv_sensor_packet()
+            .map_err(|e| format!("UDP poll failed: {e}"))?
+        {
+            latest_pkt = Some(pkt);
+        }
+
+        if let Some(pkt) = latest_pkt {
+            let inp =
+                encode_sensor_packet(&pkt, dim).map_err(|e| format!("packet encode failed: {e}"))?;
+            let thought = handle
+                .step_and_wait(inp)
+                .map_err(|e| format!("engine step failed: {e}"))?;
+            let rgb = rgb_frame_from_packet(&pkt, &fallback_rgb)
+                .map_err(|e| format!("packet rgb failed: {e}"))?;
+            let decision: MotorDecision = controller
+                .decide(
+                    &thought,
+                    &rgb,
+                    &pkt.sensor_channels,
+                    pkt.valence,
+                    vision_adapter.as_ref(),
+                )
+                .map_err(|e| format!("motor decide failed: {e}"))?;
+            let out = motor_packet_from_decision(&decision);
+            bridge
+                .send_motor_packet(&out)
+                .map_err(|e| format!("UDP motor send failed: {e}"))?;
+            let _ = handle.record_motor_command(decision.command.clone());
+            println!(
+                "[Bridge tick={tick}] sensor seq={} -> epoch={} motor={} axes={:.2?} G={:.2}",
+                pkt.seq, thought.epoch, out.kind, out.axes, out.expected_free_energy
+            );
+        } else {
+            let thought = handle
+                .step_and_wait(SensoryInput::Idle)
+                .map_err(|e| format!("idle step failed: {e}"))?;
+            if thought
+                .telemetry
+                .actions
+                .iter()
+                .any(|a| matches!(a, CognitiveAction::ConsolidatePerceptualAdapter { .. }))
+            {
+                vision_adapter = handle
+                    .query_host_adapter_cache(ModalityId::vision())
+                    .unwrap_or(None);
+            }
+        }
+
+        std::thread::sleep(tick_period);
+    }
+
+    let _ = runtime.shutdown();
+    Ok(())
+}
+
+
+pub(crate) fn run_soak_test(args: &[String]) -> Result<(), String> {
+    let epochs = parse_usize_flag(args, "--epochs", 50_000)? as u64;
+    let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
+    let sleep_every = parse_usize_flag(args, "--sleep-every", 750)? as u64;
+
+    let (mut engine, adapter_desc, cache_hit, boot_secs) = build_embodied_engine(max_concepts)?;
+    print_hardware_report(&adapter_desc);
+    println!(
+        "Booted soak engine in {boot_secs:.3}s (cache_hit={cache_hit}, concepts={}, zero scratch retrain) | epochs={epochs}, sleep_every={sleep_every}",
+        engine.memory().concept_count()
+    );
+
+    let soak_dir = std::env::temp_dir().join(format!("noema_cli_soak_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&soak_dir);
+    let inject_sleep = if epochs >= sleep_every.saturating_mul(10) {
+        Some(10)
+    } else if epochs >= sleep_every.saturating_mul(2) {
+        Some(2)
+    } else {
+        None
+    };
+
+    let cfg = SoakConfig {
+        total_epochs: epochs,
+        sleep_every_epochs: sleep_every,
+        noise_every_epochs: 15,
+        perceptual_every_epochs: 40,
+        checkpoint_dir: soak_dir.clone(),
+        inject_drift_at_sleep: inject_sleep,
+        log_every_epochs: if epochs >= 10_000 { 5_000 } else { 1_000 },
+        wal_config: WalConfig::default(),
+    };
+
+    let rep = run_soak_campaign(&mut engine, &cfg).map_err(|e| format!("soak campaign failed: {e}"))?;
+    let _ = fs::remove_dir_all(&soak_dir);
+
+    println!("\n=== Milestone 15 Unattended Soak Stability Summary ===");
+    println!(
+        "Epochs: {} in {:.2}s ({:.1} epochs/s) | Sleep cycles: {} | Rollbacks: {} (synthetic_drift_verified={})",
+        rep.total_epochs_executed,
+        rep.elapsed_secs,
+        (rep.total_epochs_executed as f64) / rep.elapsed_secs.max(1e-6),
+        rep.sleep_cycles,
+        rep.rollbacks,
+        rep.synthetic_drift_rollback_verified
+    );
+    println!(
+        "Concepts: start={} peak={} end={} | Embedding rows: start={} peak={} end={} (free_reusable={})",
+        rep.concepts_start,
+        rep.concepts_peak,
+        rep.concepts_end,
+        rep.embedding_rows_start,
+        rep.embedding_rows_peak,
+        rep.embedding_rows_end,
+        rep.free_rows_end
+    );
+    println!(
+        "Quarantine: expired={} promoted={} remaining={} | Max synapse degree: {}",
+        rep.quarantine_expired_total,
+        rep.quarantine_promoted_total,
+        rep.quarantined_end,
+        rep.max_synapse_degree
+    );
+    println!(
+        "Memory & Energy: RSS start={:.1}MiB peak={:.1}MiB end={:.1}MiB | VRAM start={:.2}MiB end={:.2}MiB | Energy=[{:.3}, {:.3}] | zero_nan_or_inf={}",
+        rep.rss_start_mib,
+        rep.rss_peak_mib,
+        rep.rss_end_mib,
+        rep.vram_start_mib,
+        rep.vram_end_mib,
+        rep.energy_min,
+        rep.energy_max,
+        rep.zero_nan_or_inf
+    );
+    println!(
+        "Latency & Storage: step mean={:.3}ms p95={:.3}ms | WAL deltas={} (mean={:.2}ms max={:.2}ms) | compactions={} (mean={:.2}ms) | wal_replayed={} torn_tail_recovered={} reload_verified={}",
+        rep.mean_step_ms,
+        rep.p95_step_ms,
+        rep.delta_checkpoint_count,
+        rep.mean_delta_checkpoint_ms,
+        rep.max_delta_checkpoint_ms,
+        rep.compaction_count,
+        rep.mean_compaction_ms,
+        rep.wal_recovery_replayed_frames,
+        rep.wal_truncated_tail_recovered,
+        rep.reload_verified
+    );
+
+    if !rep.zero_nan_or_inf {
+        return Err("soak detected non-finite energy/surprise/JEPA values".to_string());
+    }
+    if inject_sleep.is_some() && !rep.synthetic_drift_rollback_verified {
+        return Err("expected synthetic drift rollback verification to trigger".to_string());
+    }
+    if !rep.wal_truncated_tail_recovered || !rep.reload_verified {
+        return Err("WAL torn-tail crash recovery or reload verification failed".to_string());
+    }
+    if rep.max_synapse_degree > 48 {
+        return Err(format!(
+            "max synapse degree exceeded homeostatic cap 48: {}",
+            rep.max_synapse_degree
+        ));
+    }
+    Ok(())
+}
+
+
+pub(crate) fn run_daemon(args: &[String]) -> Result<(), String> {
+    let data_root = default_data_root();
+    let session_dir = parse_string_flag(args, "--session")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_root.join("sessions").join("live"));
+    let socket_path = parse_string_flag(args, "--socket")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| session_dir.join("noema.sock"));
+    let tick_hz = parse_f32_flag(args, "--hz", 10.0)?;
+    let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
+    let starter = args.iter().any(|a| a == "--starter");
+    let sleep_every = parse_usize_flag(args, "--sleep-every", 24)? as u64;
+    let block_items = parse_usize_flag(args, "--block-items", 6)?;
+    let modality_dropout = parse_f32_flag(args, "--modality-dropout", 0.25)?;
+    let no_interleave = args.iter().any(|a| a == "--no-interleave");
+    let curriculum_dir_arg = parse_string_flag(args, "--curriculum-dir")?.map(PathBuf::from);
+    let enable_curriculum = args.iter().any(|a| a == "--curriculum") || curriculum_dir_arg.is_some();
+    let tech_docs_arg = parse_string_flag(args, "--tech-docs-dir")?.map(PathBuf::from);
+    let max_per_source = parse_string_flag(args, "--max-per-source")?
+        .map(|s| {
+            s.parse::<usize>()
+                .map_err(|e| format!("invalid integer for --max-per-source: {e}"))
+        })
+        .transpose()?;
+    let max_epochs = parse_string_flag(args, "--max-epochs")?
+        .map(|s| {
+            s.parse::<u64>()
+                .map_err(|e| format!("invalid integer for --max-epochs: {e}"))
+        })
+        .transpose()?;
+    let exit_when_queue_empty = args.iter().any(|a| a == "--exit-when-idle");
+    let talker_endpoint = parse_talker_endpoint_flags(args)?;
+    let enable_inner_voice = args.iter().any(|a| a == "--inner-voice");
+    let use_host_fast_path = !args.iter().any(|a| a == "--no-host-fast-path");
+    let enable_system1 = !args.iter().any(|a| a == "--no-system1");
+    let enable_mic = args.iter().any(|a| a == "--mic");
+    let enable_voice = args.iter().any(|a| a == "--voice");
+    let enable_vocoder = args.iter().any(|a| a == "--vocoder");
+    let enable_code_vocoder = args.iter().any(|a| a == "--code-vocoder");
+    let enable_camera = args.iter().any(|a| a == "--cam");
+    let camera_device = {
+        let mut dev = "/dev/video0".to_string();
+        if let Some(pos) = args.iter().position(|a| a == "--cam") {
+            if let Some(next) = args.get(pos + 1) {
+                if !next.starts_with("--") {
+                    dev = next.clone();
+                }
+            }
+        }
+        dev
+    };
+    let camera_fps = parse_f32_flag(args, "--cam-fps", 4.0)?.clamp(1.0, 30.0);
+    let prefetch_workers = parse_usize_flag(args, "--prefetch-workers", 4)?.clamp(1, 4);
+
+    let mut initial_jobs = Vec::new();
+    let mut curriculum_sources = Vec::new();
+    if enable_curriculum {
+        let datasets_dir = curriculum_dir_arg
+            .unwrap_or_else(|| noema_ingest::resolve_train_dir(&data_root));
+        let docs_dir = tech_docs_arg.or_else(default_repo_docs_dir);
+        curriculum_sources =
+            discover_curriculum_sources(&datasets_dir, docs_dir.as_deref(), max_per_source);
+        if curriculum_sources.is_empty() {
+            return Err(format!(
+                "no curriculum datasets found under '{}'",
+                datasets_dir.display()
+            ));
+        }
+        initial_jobs.extend(study_jobs_from_curriculum(curriculum_sources.clone()));
+    }
+    for spec in parse_multi_string_flag(args, "--study-file")? {
+        let (path, lang) = split_study_file_spec(&spec);
+        let id = format!("text:{}:{:08x}", lang.as_str(), stable_hash(path.to_string_lossy().as_bytes()) as u32);
+        initial_jobs.push(StudyJobSpec {
+            job_id: id,
+            kind: StudyJobKind::TextFile { path, lang },
+            max_items: None,
+        });
+    }
+    for spec in parse_multi_string_flag(args, "--study-image")? {
+        let (path, caption) = split_media_spec(&spec);
+        let id = format!("image:{:08x}", stable_hash(path.to_string_lossy().as_bytes()) as u32);
+        initial_jobs.push(StudyJobSpec {
+            job_id: id,
+            kind: StudyJobKind::ImageFile {
+                path,
+                caption,
+                lang: LanguageTag::en(),
+            },
+            max_items: None,
+        });
+    }
+    for spec in parse_multi_string_flag(args, "--study-audio")? {
+        let (path, label) = split_media_spec(&spec);
+        let id = format!("audio:{:08x}", stable_hash(path.to_string_lossy().as_bytes()) as u32);
+        initial_jobs.push(StudyJobSpec {
+            job_id: id,
+            kind: StudyJobKind::AudioFile {
+                path,
+                label,
+                lang: LanguageTag::en(),
+            },
+            max_items: None,
+        });
+    }
+    for spec in parse_multi_string_flag(args, "--study-audio-dir")? {
+        let (wav_dir, lang) = split_study_file_spec(&spec);
+        let id = format!(
+            "audio_dir:{}:{:08x}",
+            lang.as_str(),
+            stable_hash(wav_dir.to_string_lossy().as_bytes()) as u32
+        );
+        initial_jobs.push(StudyJobSpec {
+            job_id: id,
+            kind: StudyJobKind::CurriculumStream {
+                source: noema_ingest::CurriculumSourceKind::AudioFolder { wav_dir, lang },
+            },
+            max_items: max_per_source,
+        });
+    }
+
+    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let (engine, resumed) = load_engine_for_session(&session_dir, starter, max_concepts, device)?;
+
+    let ckpt_dir = data_root.join("checkpoints");
+    let dim = engine.workspace_config().dim;
+    let has_vis_enc = ckpt_dir.join(ckpt_name("vision_encoder", dim)).is_file();
+    let has_aud_enc = ckpt_dir.join(ckpt_name("audio_encoder", dim)).is_file();
+    let mut cfg = DaemonConfig::for_paths(session_dir.clone(), socket_path.clone());
+    cfg.tick_hz = tick_hz;
+    cfg.study_block_items = block_items;
+    cfg.sleep_every_study_items = sleep_every;
+    cfg.max_epochs = max_epochs;
+    cfg.exit_when_queue_empty = exit_when_queue_empty;
+    cfg.checkpoint_dir = Some(ckpt_dir);
+    cfg.interleave_jobs = !no_interleave;
+    cfg.modality_dropout_prob = modality_dropout;
+    cfg.talker_endpoint = talker_endpoint.clone();
+    cfg.enable_inner_voice = enable_inner_voice;
+    cfg.use_host_fast_path = use_host_fast_path;
+    cfg.enable_system1 = enable_system1;
+    cfg.enable_mic = enable_mic;
+    cfg.enable_voice_output = enable_voice;
+    cfg.enable_text_vocoder = enable_vocoder;
+    cfg.enable_code_vocoder = enable_code_vocoder;
+    cfg.enable_camera = enable_camera;
+    cfg.camera_device = camera_device;
+    cfg.camera_fps = camera_fps;
+    cfg.prefetch_workers = prefetch_workers;
+
+    println!(
+        "Starting `noema daemon` (resumed={resumed}, concepts={}, dim={dim}, tick_hz={:.1}, neural_encoders=[vision:{has_vis_enc}, audio:{has_aud_enc}], vocoders=[text:{}, code:{}], interleave={}, dropout={:.2}, host_fast_path={}, prefetch_workers={}, inner_voice={}, talker={})",
+        engine.memory().concept_count(),
+        cfg.tick_hz,
+        cfg.enable_text_vocoder,
+        cfg.enable_code_vocoder,
+        cfg.interleave_jobs,
+        cfg.modality_dropout_prob,
+        cfg.use_host_fast_path,
+        cfg.prefetch_workers,
+        cfg.enable_inner_voice,
+        cfg.talker_endpoint
+            .as_ref()
+            .map(|e| e.describe())
+            .unwrap_or_else(|| "none (Broca v2)".to_string())
+    );
+    if !curriculum_sources.is_empty() {
+        let names: Vec<String> = curriculum_sources
+            .iter()
+            .map(|s| format!("{}({})", s.source_id, s.modality))
+            .collect();
+        println!("  curriculum streams ({}): {}", names.len(), names.join(", "));
+    }
+    println!("  session dir: {}", session_dir.display());
+    println!("  IPC socket:  {}", socket_path.display());
+    println!("  metrics log: {}", session_dir.join("metrics.jsonl").display());
+    println!(
+        "  attach CLI:  noema chat --attach {}",
+        socket_path.display()
+    );
+    println!(
+        "  attach GUI:  cargo run --release --offline -p noema-inspector -- --attach {}",
+        socket_path.display()
+    );
+
+    let daemon = NoemaDaemon::start(engine, cfg, initial_jobs)
+        .map_err(|e| format!("failed starting noema daemon: {e}"))?;
+    let summary = daemon
+        .wait_until_stopped()
+        .map_err(|e| format!("daemon exited with error: {e}"))?;
+    println!(
+        "Daemon stopped cleanly: epoch={} | sleeps={} | studied={} | pending={} | completed={} | rollbacks={} | worst_dom={:?}:{:?} | saved_ckpt={}",
+        summary.final_epoch,
+        summary.sleep_cycles,
+        summary.items_studied_total,
+        summary.pending_jobs,
+        summary.completed_jobs,
+        summary.retention_rollbacks,
+        summary.worst_domain,
+        summary.worst_domain_retention,
+        summary.wrote_final_checkpoint
+    );
+    Ok(())
+}
+
+
+pub(crate) fn run_mcp(args: &[String]) -> Result<(), String> {
+    let data_root = default_data_root();
+    let session_dir = parse_string_flag(args, "--session")?
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("NOEMA_SESSION_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| data_root.join("sessions").join("live"));
+    let socket_path = parse_string_flag(args, "--socket")?
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("NOEMA_SOCKET")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| session_dir.join("noema.sock"));
+
+    let talker_endpoint = match parse_talker_endpoint_flags(args)? {
+        Some(ep) => Some(ep),
+        None => std::env::var("NOEMA_TALKER_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|url| {
+                let model = std::env::var("NOEMA_TALKER_MODEL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "local-talker".to_string());
+                noema_workspace::LlmTalkerEndpoint::parse_spec(&url, &model)
+            })
+            .transpose()?,
+    };
+
+    let mut proxy = NoemaMcpProxy::new(socket_path, session_dir);
+    if let Some(ep) = talker_endpoint {
+        proxy = proxy.with_talker_endpoint(ep);
+    }
+    proxy.serve_stdio()
+}
+
+
+fn parse_chat_code_command(
+    rest: &str,
+    allow_file_path: bool,
+) -> Result<(noema_grounding::CodeLang, String, Vec<String>, String, String), String> {
+    let mut parts = rest.splitn(4, '|').map(str::trim);
+    let head = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "usage: /code <rust|python> <goal> | <sym1,sym2> | <code_or_template> [| <tests>]".to_string())?;
+    let mut head_iter = head.splitn(2, char::is_whitespace);
+    let lang_tok = head_iter.next().unwrap_or("");
+    let goal = head_iter.next().unwrap_or("").trim().to_string();
+    if goal.is_empty() {
+        return Err("missing goal after language (`rust` or `python`)".to_string());
+    }
+    let lang = match lang_tok.to_ascii_lowercase().as_str() {
+        "rust" | "rs" => noema_grounding::CodeLang::Rust,
+        "python" | "py" => noema_grounding::CodeLang::Python,
+        other => return Err(format!("unsupported language '{other}' (use rust|python)")),
+    };
+    let syms_raw = parts.next().unwrap_or("");
+    let symbols: Vec<String> = syms_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    let code_raw = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing code/template section after second `|`".to_string())?;
+    let code = if allow_file_path && Path::new(code_raw).is_file() {
+        fs::read_to_string(code_raw)
+            .map_err(|e| format!("failed reading code file '{code_raw}': {e}"))?
+    } else {
+        code_raw.replace("\\n", "\n")
+    };
+    let tests = parts.next().unwrap_or("").replace("\\n", "\n");
+    Ok((lang, goal, symbols, code, tests))
+}
+
+
+fn print_code_outcome(out: &noema_workspace::CodeSynthesisOutcome) {
+    println!(
+        "  [CodeVocoder/{:?}] pass={} (r1={}) | syntax={} | copy_fid={:.2} | locked={} | rounds={} | {:.1} ms/blk",
+        out.lang,
+        out.compiled_and_passed,
+        out.round1_passed,
+        out.syntax_valid,
+        out.exact_symbol_copy_fidelity,
+        out.locked_surrounding_preserved,
+        out.repair_rounds,
+        out.mean_block_ms,
+    );
+    println!("{}", out.final_code);
+    if !out.last_diagnostic.is_empty() && !out.compiled_and_passed {
+        println!("  [diag] {}", out.last_diagnostic);
+    }
+}
+
+
+pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
+    let lang_arg = parse_string_flag(args, "--lang")?.unwrap_or_else(|| "en".to_string());
+    let talker_endpoint = parse_talker_endpoint_flags(args)?;
+    let enable_inner_voice = args.iter().any(|a| a == "--inner-voice");
+    let enable_vocoder = args.iter().any(|a| a == "--vocoder");
+    let enable_code_vocoder = args.iter().any(|a| a == "--code-vocoder");
+    if let Some(socket_arg) = parse_string_flag(args, "--attach")? {
+        return run_chat_attached(Path::new(&socket_arg), &lang_arg, talker_endpoint);
+    }
+    let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
+    let starter = args.iter().any(|a| a == "--starter");
+    let data_root = default_data_root();
+    let session_dir = parse_string_flag(args, "--session")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_root.join("sessions").join("live"));
+
+    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+
+    let (mut engine, _) = load_engine_for_session(&session_dir, starter, max_concepts, device)?;
+    engine.set_preferred_lang(LanguageTag::new(&lang_arg));
+    let perceptual_encoders = NeuralPerceptualEncoders::load_from_checkpoint_dir(
+        &data_root.join("checkpoints"),
+        engine.workspace_config().dim,
+        engine.device(),
+    );
+    let mut talker_bridge = talker_endpoint.clone().map(|ep| {
+        noema_workspace::LlmTalkerBridge::new(noema_workspace::LlmTalkerConfig {
+            endpoint: ep,
+            ..noema_workspace::LlmTalkerConfig::default()
+        })
+    });
+    let mut native_vocoder = if enable_vocoder {
+        match noema_workspace::TextVocoderPipeline::load_from_dir(
+            noema_workspace::TextVocoderPipelineConfig::default(),
+            &data_root.join("checkpoints"),
+            engine.workspace_config().dim,
+            engine.device().clone(),
+        ) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                println!("Warning: --vocoder requested but failed to load ({e}); using Broca v2 failover.");
+                Some(noema_workspace::TextVocoderPipeline::disconnected(
+                    noema_workspace::TextVocoderPipelineConfig::default(),
+                    engine.device().clone(),
+                ))
+            }
+        }
+    } else {
+        None
+    };
+    let mut inner_voice_loop = if enable_inner_voice {
+        let iv_talker = noema_workspace::LlmTalkerBridge::new(noema_workspace::LlmTalkerConfig {
+            endpoint: talker_endpoint
+                .clone()
+                .unwrap_or(noema_workspace::LlmTalkerEndpoint::Disconnected),
+            ..noema_workspace::LlmTalkerConfig::default()
+        });
+        Some(noema_workspace::InnerVoiceLoop::new(
+            noema_workspace::InnerVoiceConfig::default(),
+            iv_talker,
+        ))
+    } else {
+        None
+    };
+    let mut native_code_vocoder = if enable_code_vocoder {
+        match noema_workspace::CodeVocoderPipeline::load_from_dir(
+            noema_workspace::CodeVocoderPipelineConfig::default(),
+            &data_root.join("checkpoints"),
+            engine.workspace_config().dim,
+            engine.device().clone(),
+        ) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                println!("Warning: --code-vocoder requested but failed to load ({e}); /code and /repair unavailable.");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    println!(
+        "Active language: '{}' | SpeechDecoder: {} | Vocoders(text={}, code={}) | Talker: {} | InnerVoice: {} | NeuralEncoders(vision={}, audio={}) | Session dir: {}",
+        engine.preferred_lang(),
+        engine.has_speech_decoder(),
+        native_vocoder.as_ref().is_some_and(|v| v.is_loaded()),
+        native_code_vocoder.is_some(),
+        talker_endpoint
+            .as_ref()
+            .map(|e| e.describe())
+            .unwrap_or_else(|| "none (Broca v2)".to_string()),
+        enable_inner_voice,
+        perceptual_encoders.has_vision(),
+        perceptual_encoders.has_audio(),
+        session_dir.display()
+    );
+    print_chat_help();
+    println!();
+
+    let mut dirty = false;
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+
+    loop {
+        print!("noema[{}]> ", engine.preferred_lang());
+        let _ = std::io::stdout().flush();
+        let Some(next_line) = lines.next() else {
+            break;
+        };
+        let line = next_line.map_err(|e| format!("stdin read failed: {e}"))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "/quit" || trimmed == "/exit" {
+            break;
+        }
+        if trimmed == "/help" {
+            print_chat_help();
+            continue;
+        }
+        if trimmed == "/talker" {
+            match &talker_bridge {
+                Some(tb) => println!(
+                    "Talker: {} | external_ok={} | failovers={}",
+                    tb.endpoint().describe(),
+                    tb.stats().external_success_count,
+                    tb.stats().failover_count
+                ),
+                None => println!("Talker: disconnected (using native Broca v2). Pass --talker-url or --talker-sock."),
+            }
+            if let Some(ref iv) = inner_voice_loop {
+                println!("InnerVoice stats: {:?}", iv.output().stats());
+            } else {
+                println!("InnerVoice: disabled (pass --inner-voice to enable guarded reflection).");
+            }
+            continue;
+        }
+        if trimmed == "/vocoder" {
+            let tv_loaded = native_vocoder.as_ref().is_some_and(|v| v.is_loaded());
+            println!(
+                "TextVocoder: {} | CodeVocoder: {} | Core: {:?} ({} slots, {:?})",
+                if tv_loaded { "loaded (BD3-LM)" } else { "off (pass --vocoder)" },
+                if let Some(ref cv) = native_code_vocoder {
+                    let s = cv.stats();
+                    format!("loaded (pass={}/{}, repairs={})", s.syntheses_passed, s.syntheses_attempted, s.total_repair_rounds)
+                } else {
+                    "off (pass --code-vocoder)".to_string()
+                },
+                engine.workspace_config().profile,
+                engine.workspace_config().num_slots,
+                engine.execution_mode(),
+            );
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/code ") {
+            let Some(ref mut cv) = native_code_vocoder else {
+                println!("CodeVocoder is disabled. Start with `noema chat --code-vocoder`.");
+                continue;
+            };
+            let Some(ctx_enc) = engine.contextual_text_encoder() else {
+                println!("ContextualTextEncoder is not loaded on this engine.");
+                continue;
+            };
+            match parse_chat_code_command(rest, false) {
+                Ok((lang, goal, syms, tmpl, tests)) => {
+                    match cv.synthesize_and_repair(
+                        "chat_code",
+                        lang,
+                        &goal,
+                        &tmpl,
+                        &syms,
+                        &tests,
+                        engine.memory(),
+                        ctx_enc,
+                        engine.model(),
+                    ) {
+                        Ok(out) => print_code_outcome(&out),
+                        Err(e) => println!("Code synthesis failed: {e}"),
+                    }
+                }
+                Err(e) => println!("{e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/repair ") {
+            let Some(ref mut cv) = native_code_vocoder else {
+                println!("CodeVocoder is disabled. Start with `noema chat --code-vocoder`.");
+                continue;
+            };
+            let Some(ctx_enc) = engine.contextual_text_encoder() else {
+                println!("ContextualTextEncoder is not loaded on this engine.");
+                continue;
+            };
+            match parse_chat_code_command(rest, true) {
+                Ok((lang, goal, syms, broken, tests)) => {
+                    match cv.repair_broken_code(
+                        "chat_repair",
+                        lang,
+                        &goal,
+                        &broken,
+                        &syms,
+                        &tests,
+                        engine.memory(),
+                        ctx_enc,
+                        engine.model(),
+                    ) {
+                        Ok(out) => print_code_outcome(&out),
+                        Err(e) => println!("Code repair failed: {e}"),
+                    }
+                }
+                Err(e) => println!("{e}"),
+            }
+            continue;
+        }
+        if trimmed == "/save" {
+            let paths = save_live_session(&engine, &session_dir)
+                .map_err(|e| format!("save failed: {e}"))?;
+            dirty = false;
+            println!("Saved session -> {}", paths.memory_path.display());
+            continue;
+        }
+        if trimmed == "/stats" {
+            let m = engine.memory();
+            let ec_summary = if m.emergent_categories().is_empty() {
+                "none".to_string()
+            } else {
+                m.emergent_categories()
+                    .iter()
+                    .map(|ec| format!("{}:{}", ec.name, ec.members.len()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let ps = engine.plasticity_stats();
+            println!(
+                "epoch={} | lang={} | concepts={} (nameless={}, merged={}) | synapses={} (mean_deg={:.2}, max_deg={}) | episodes={} | sleep_cycles={} | emergent_cats={} ({}) | dyn_rims={} | plasticity(jepa_upd={}, pol_upd={}, pend_fb={})",
+                engine.epoch(),
+                engine.preferred_lang(),
+                m.concept_count(),
+                m.nameless_concept_count(),
+                m.merged_alias_count(),
+                m.total_synapse_count(),
+                m.mean_synapse_degree(),
+                m.max_synapse_degree(),
+                m.episode_count(),
+                engine.sleep_cycles(),
+                m.emergent_categories().len(),
+                ec_summary,
+                engine.dynamic_specialist_count(),
+                ps.jepa_updates,
+                ps.policy_updates,
+                ps.pending_explicit_feedback
+            );
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/see-file ") {
+            let mut toks = rest.splitn(2, char::is_whitespace);
+            let Some(path_str) = toks.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                println!("Usage: /see-file <path/to/image.png> [caption]");
+                continue;
+            };
+            let caption = toks
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|c| (engine.preferred_lang().clone(), c.to_string()));
+            let dim = engine.workspace_config().dim;
+            match VisionFileOrFramePipeline::with_neural(perceptual_encoders.clone())
+                .encode_file(Path::new(path_str), dim)
+            {
+                Ok(mut frame) => {
+                    frame.text = caption;
+                    let t = engine
+                        .step(SensoryInput::PerceptualFrame(frame))
+                        .map_err(|e| format!("see-file step failed: {e}"))?;
+                    dirty = true;
+                    print_telemetry(&t);
+                }
+                Err(e) => println!("Image decode error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/hear-file ") {
+            let path_str = rest.trim();
+            if path_str.is_empty() {
+                println!("Usage: /hear-file <path/to/clip.wav>");
+                continue;
+            }
+            let dim = engine.workspace_config().dim;
+            match AudioSpectrogramPipeline::with_neural(perceptual_encoders.clone())
+                .encode_wav_file(Path::new(path_str), dim)
+            {
+                Ok(frame) => {
+                    let t = engine
+                        .step(SensoryInput::PerceptualFrame(frame))
+                        .map_err(|e| format!("hear-file step failed: {e}"))?;
+                    dirty = true;
+                    print_telemetry(&t);
+                }
+                Err(e) => println!("Audio decode error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/telemetry ") {
+            let arg = rest.trim();
+            if arg.is_empty() {
+                println!("Usage: /telemetry <v1,v2,... | path/to/file.csv>");
+                continue;
+            }
+            let dim = engine.workspace_config().dim;
+            let pipe = SensorTelemetryPipeline::sensor();
+            let raw = if Path::new(arg).is_file() {
+                SensorRawInput::CsvFile(PathBuf::from(arg))
+            } else {
+                let vals: Result<Vec<f32>, _> = arg
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.parse::<f32>())
+                    .collect();
+                match vals {
+                    Ok(v) if !v.is_empty() => SensorRawInput::Snapshot(v),
+                    _ => {
+                        println!("Invalid numeric list or missing CSV file '{arg}'.");
+                        continue;
+                    }
+                }
+            };
+            match pipe.encode_frame(raw, dim) {
+                Ok(frame) => {
+                    let t = engine
+                        .step(SensoryInput::PerceptualFrame(frame))
+                        .map_err(|e| format!("telemetry step failed: {e}"))?;
+                    dirty = true;
+                    print_telemetry(&t);
+                }
+                Err(e) => println!("Telemetry encode error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/sense ") {
+            let mut toks = rest.split_whitespace();
+            let Some(kind) = toks.next() else {
+                println!("Usage: /sense <audio|sensor|vision> <f1 f2 ...>");
+                continue;
+            };
+            let vals: Vec<f32> = toks.filter_map(|s| s.parse::<f32>().ok()).collect();
+            if vals.is_empty() {
+                println!("Provide numeric feature values after modality name.");
+                continue;
+            }
+            let dim = engine.workspace_config().dim;
+            let frame_res = match kind.to_ascii_lowercase().as_str() {
+                "audio" => AudioInputPipeline::new().encode_frame(vals, dim),
+                "sensor" => SensorInputPipeline::sensor().encode_frame(vals, dim),
+                "motor" => SensorInputPipeline::motor().encode_frame(vals, dim),
+                "vision" => {
+                    let seed = vals.iter().fold(0u64, |acc, v| acc ^ v.to_bits() as u64);
+                    let mut dense = vec![0.0f32; dim];
+                    for (i, dst) in dense.iter_mut().enumerate() {
+                        *dst = vals[i % vals.len()];
+                    }
+                    let basis = deterministic_unit_vec(seed.wrapping_add(13), dim);
+                    let emb = blend_unit_vecs(&[(&dense, 0.65), (&basis, 0.35)], dim);
+                    VisionInputPipeline::new().encode_frame(emb, dim)
+                }
+                other => {
+                    println!("Unsupported modality '{other}'. Use audio, sensor, motor, or vision.");
+                    continue;
+                }
+            };
+            match frame_res {
+                Ok(frame) => {
+                    let t = engine
+                        .step(SensoryInput::PerceptualFrame(frame))
+                        .map_err(|e| format!("sense step failed: {e}"))?;
+                    dirty = true;
+                    print_telemetry(&t);
+                }
+                Err(e) => println!("Encode error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/unify ") {
+            let Some((left, right)) = rest.split_once('=') else {
+                println!("Usage: /unify <C_id> = <word>");
+                continue;
+            };
+            let id_num = left.trim().trim_start_matches('C').trim_start_matches('c').parse::<u32>();
+            let Ok(num) = id_num else {
+                println!("Invalid ConceptId '{}'. Example: /unify C4073 = falcon", left.trim());
+                continue;
+            };
+            let target_word = right.trim();
+            let cur_lang = engine.preferred_lang().clone();
+            let word_cid = engine
+                .memory()
+                .resolve_lexeme(&cur_lang, target_word)
+                .first()
+                .copied()
+                .or_else(|| engine.memory().resolve_lexeme(&LanguageTag::en(), target_word).first().copied())
+                .map(|(cid, _)| cid);
+            match word_cid {
+                Some(wc) if engine.teach_identity(ConceptId(num), wc) => {
+                    dirty = true;
+                    println!("Linked C{num} <-> '{target_word}' ({wc}) for sleep unification (/sleep).");
+                }
+                Some(_) => println!("Could not link C{num} to '{target_word}'."),
+                None => println!("Unknown word '{target_word}'."),
+            }
+            continue;
+        }
+        if trimmed == "/good" {
+            if engine.record_policy_feedback(None, 1.0) {
+                dirty = true;
+                println!("Recorded positive policy feedback (+1.0) for next sleep consolidation.");
+            } else {
+                println!("Send at least one utterance or visual step before giving feedback.");
+            }
+            continue;
+        }
+        if trimmed == "/bad" {
+            if engine.record_policy_feedback(None, -1.0) {
+                dirty = true;
+                println!("Recorded negative policy feedback (-1.0) for next sleep consolidation.");
+            } else {
+                println!("Send at least one utterance or visual step before giving feedback.");
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/prefer ") {
+            let target = match rest.trim().to_ascii_lowercase().as_str() {
+                "ruminate" | "internal_ruminate" => Some(PolicyActionKind::InternalRuminate),
+                "focus" | "focus_association" => Some(PolicyActionKind::FocusAssociation),
+                "store" | "store_episode" => Some(PolicyActionKind::StoreEpisode),
+                "respond" | "emit" | "emit_response" => Some(PolicyActionKind::EmitConceptualResponse),
+                _ => None,
+            };
+            match target {
+                Some(kind) => {
+                    if engine.record_policy_feedback(Some(kind), 1.0) {
+                        dirty = true;
+                        println!("Recorded preference for '{}' on latest context (consolidates on /sleep).", kind);
+                    } else {
+                        println!("Send at least one input before teaching an action preference.");
+                    }
+                }
+                None => println!("Usage: /prefer <ruminate|focus|store|respond>"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/inspect ") {
+            let word = rest.trim();
+            if word.is_empty() {
+                println!("Usage: /inspect <word>");
+                continue;
+            }
+            let cur_lang = engine.preferred_lang().clone();
+            let m = engine.memory();
+            let cid_opt = m
+                .resolve_lexeme(&cur_lang, word)
+                .first()
+                .copied()
+                .or_else(|| m.resolve_lexeme(&LanguageTag::en(), word).first().copied())
+                .map(|(cid, _)| cid);
+            let Some(cid) = cid_opt else {
+                println!("No concept found for '{word}'.");
+                continue;
+            };
+            let cat_disp = m.category_display_name(cid);
+            let node = m.concept(cid);
+            let pos = node
+                .map(|c| format!("{:?}", c.canonical_pos))
+                .unwrap_or_else(|| "Unknown".to_string());
+            let prov = node.map(|c| c.provisional).unwrap_or(false);
+            let def = node
+                .and_then(|c| c.definition.as_deref())
+                .unwrap_or("(none)");
+            println!(
+                "{} ({cid}) | category={cat_disp} | pos={pos} | provisional={prov}",
+                m.label_for(cid, &cur_lang)
+            );
+            println!("  definition: {def}");
+            let rels = m.relations_for(cid);
+            if !rels.is_empty() {
+                let rel_str: Vec<String> = rels
+                    .iter()
+                    .map(|(rk, tgt, w)| {
+                        format!("{rk:?} -> {} ({tgt}, w={w:.2})", m.label_for(*tgt, &cur_lang))
+                    })
+                    .collect();
+                println!("  relations:  {}", rel_str.join("; "));
+            }
+            let nbrs = m.top_neighbors(cid, &cur_lang, 5);
+            if !nbrs.is_empty() {
+                let nbr_str: Vec<String> = nbrs
+                    .iter()
+                    .map(|(nid, lbl, w)| format!("{lbl} ({nid}, w={w:.2})"))
+                    .collect();
+                println!("  neighbors:  {}", nbr_str.join(", "));
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/lang ") {
+            let tag = rest.trim();
+            if !tag.is_empty() {
+                engine.set_preferred_lang(LanguageTag::new(tag));
+                println!("Switched active language to '{}'.", engine.preferred_lang());
+            }
+            continue;
+        }
+        if trimmed == "/sleep" {
+            for _ in 0..12 {
+                let t = engine
+                    .step(SensoryInput::Idle)
+                    .map_err(|e| format!("sleep step failed: {e}"))?;
+                if t.actions
+                    .iter()
+                    .any(|a| matches!(a, CognitiveAction::ConsolidateSleep { .. }))
+                {
+                    print_telemetry(&t);
+                }
+            }
+            dirty = true;
+            continue;
+        }
+        if trimmed == "/idle" || trimmed.starts_with("/idle ") {
+            let n = trimmed
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1)
+                .max(1);
+            for _ in 0..n {
+                let t = engine
+                    .step(SensoryInput::Idle)
+                    .map_err(|e| format!("idle step failed: {e}"))?;
+                print_telemetry(&t);
+            }
+            dirty = true;
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/teach ") {
+            let Some((left, right)) = rest.split_once('=') else {
+                println!("Usage: /teach <lang> <foreign_word> = <english_word>");
+                continue;
+            };
+            let mut parts = left.split_whitespace();
+            let Some(tgt_lang) = parts.next() else {
+                println!("Usage: /teach <lang> <foreign_word> = <english_word>");
+                continue;
+            };
+            let target_word = parts.collect::<Vec<_>>().join(" ");
+            let source_word = right.trim();
+            if target_word.is_empty() || source_word.is_empty() {
+                println!("Usage: /teach <lang> <foreign_word> = <english_word>");
+                continue;
+            }
+            match engine.memory_mut().bind_translation_online(
+                &LanguageTag::en(),
+                source_word,
+                &LanguageTag::new(tgt_lang),
+                &target_word,
+                None,
+            ) {
+                Some(cid) => {
+                    dirty = true;
+                    println!("Bound ({tgt_lang}) '{target_word}' -> {cid} ('{source_word}').");
+                }
+                None => println!("Could not find English concept '{source_word}'."),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/see ") {
+            let mut toks = rest.split_whitespace();
+            let Some(query) = toks.next() else {
+                println!("Usage: /see <concept_name> [caption...]");
+                continue;
+            };
+            let caption = toks.collect::<Vec<_>>().join(" ");
+            let cur_lang = engine.preferred_lang().clone();
+            let cid_opt = engine
+                .memory()
+                .resolve_lexeme(&cur_lang, query)
+                .first()
+                .copied()
+                .or_else(|| {
+                    engine
+                        .memory()
+                        .resolve_lexeme(&LanguageTag::en(), query)
+                        .first()
+                        .copied()
+                })
+                .map(|(cid, _)| cid);
+            let Some(cid) = cid_opt else {
+                println!("No concept found matching '{query}'.");
+                continue;
+            };
+            let Some(vis) = engine.memory().visual_prototype(cid).map(ToOwned::to_owned) else {
+                println!("Concept '{query}' ({cid}) has no stored visual prototype.");
+                continue;
+            };
+            let input = if caption.is_empty() {
+                SensoryInput::VisualPrototype {
+                    embedding: vis,
+                    label_hint: None,
+                }
+            } else {
+                SensoryInput::MultimodalEpisode {
+                    lang: cur_lang,
+                    text: caption,
+                    visual_embedding: vis,
+                }
+            };
+            let t = engine.step(input).map_err(|e| format!("see failed: {e}"))?;
+            print_telemetry(&t);
+            dirty = true;
+            continue;
+        }
+
+        let cur_lang = engine.preferred_lang().clone();
+        let norm = normalize_utterance_for_engine(trimmed, &cur_lang);
+        let clauses = segment_clauses(&norm.normalized);
+        let last_tel = if clauses.len() > 1 {
+            let traces = engine
+                .step_paragraph(&cur_lang, trimmed)
+                .map_err(|e| format!("paragraph step failed: {e}"))?;
+            for t in &traces {
+                print_telemetry(t);
+            }
+            traces.into_iter().last()
+        } else {
+            let t = engine
+                .step(SensoryInput::Utterance {
+                    lang: cur_lang,
+                    text: trimmed.to_string(),
+                })
+                .map_err(|e| format!("step failed: {e}"))?;
+            print_telemetry(&t);
+            Some(t)
+        };
+        if let Some(tel) = last_tel {
+            let thought = noema_core::ThoughtState {
+                epoch: tel.epoch,
+                elapsed_ms: 0,
+                step_latency_ms: 0.0,
+                preferred_lang: engine.preferred_lang().clone(),
+                is_idle: false,
+                idle_streak: 0,
+                sleep_cycles: engine.sleep_cycles(),
+                telemetry: tel,
+                context_state: engine.context_state().to_vec(),
+                memory_stats: noema_core::RuntimeMemoryStats::default(),
+            };
+            if let Some(ref mut voc) = native_vocoder {
+                if let Some(out) = voc.synthesize_thought_with_engine(&thought, &engine) {
+                    let fb = out
+                        .fallback_reason
+                        .as_deref()
+                        .map(|r| format!(" [fallback: {r}]"))
+                        .unwrap_or_default();
+                    let tag = match out.source {
+                        noema_core::TalkerSource::NativeVocoder => "vocoder",
+                        _ => "broca",
+                    };
+                    println!(
+                        "  [{tag} {:.0}ms]{fb}: {}",
+                        out.latency_ms, out.text
+                    );
+                }
+            }
+            if let Some(ref mut tb) = talker_bridge {
+                if let Some(out) =
+                    tb.verbalize_thought_with_latent(&thought, engine.workspace_summary())
+                {
+                    let fb = out
+                        .fallback_reason
+                        .as_deref()
+                        .map(|r| format!(" [fallback: {r}]"))
+                        .unwrap_or_default();
+                    println!(
+                        "  [Talker/{:?} {:.0}ms]{fb}: {}",
+                        out.source, out.latency_ms, out.text
+                    );
+                }
+            }
+            if let Some(ref mut iv) = inner_voice_loop {
+                iv.output_mut().observe_external_stimulus();
+                if let Ok(Some((utt, iv_tel))) = iv.maybe_reflect(&mut engine, &thought) {
+                    let recalls: Vec<&str> = iv_tel
+                        .recalled_associations
+                        .iter()
+                        .take(4)
+                        .map(|(_, l, _)| l.as_str())
+                        .collect();
+                    println!(
+                        "  [InnerVoice/{:?}] \"{}\" -> recalls=[{}]",
+                        utt.source,
+                        utt.text,
+                        recalls.join(", ")
+                    );
+                }
+            }
+        }
+        dirty = true;
+    }
+
+    if dirty {
+        let paths =
+            save_live_session(&engine, &session_dir).map_err(|e| format!("auto-save failed: {e}"))?;
+        println!("Auto-saved session -> {}", paths.memory_path.display());
+    }
+    Ok(())
+}
+
+
+fn run_chat_attached(
+    socket_path: &Path,
+    lang_arg: &str,
+    talker_endpoint: Option<noema_workspace::LlmTalkerEndpoint>,
+) -> Result<(), String> {
+    let client = IpcClient::connect(socket_path)
+        .map_err(|e| format!("failed attaching to daemon '{}': {e}", socket_path.display()))?;
+    client.ping().map_err(|e| format!("IPC ping failed: {e}"))?;
+    client
+        .set_preferred_lang(LanguageTag::new(lang_arg))
+        .map_err(|e| format!("set_preferred_lang failed: {e}"))?;
+
+    let status = client.status().map_err(|e| format!("status failed: {e}"))?;
+    let dim = status.engine.concept_dim.max(1);
+    let mut cur_lang = LanguageTag::new(lang_arg);
+    let perceptual_encoders = NeuralPerceptualEncoders::load_from_checkpoint_dir(
+        &default_data_root().join("checkpoints"),
+        dim,
+        &Device::flex(),
+    );
+    let mut talker_bridge = talker_endpoint.clone().map(|ep| {
+        noema_workspace::LlmTalkerBridge::new(noema_workspace::LlmTalkerConfig {
+            endpoint: ep,
+            ..noema_workspace::LlmTalkerConfig::default()
+        })
+    });
+
+    println!(
+        "Attached to `noema daemon` at {} | session={} | epoch={} | concepts={} | sleep_cycles={} | pending_jobs={} | talker={} | neural_encoders(vision={}, audio={}) | rss={:.1}MiB | vram={:.2}MiB",
+        socket_path.display(),
+        status.session_dir,
+        status.engine.epoch,
+        status.engine.concepts,
+        status.engine.sleep_cycles,
+        status.pending_jobs,
+        talker_endpoint
+            .as_ref()
+            .map(|e| e.describe())
+            .unwrap_or_else(|| "none (Broca v2)".to_string()),
+        perceptual_encoders.has_vision(),
+        perceptual_encoders.has_audio(),
+        status.rss_mib,
+        status.engine.vram_mib,
+    );
+    print_chat_help();
+    println!();
+
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+
+    loop {
+        print!("noema@{socket}[{lang}]> ", socket = socket_path.file_name().and_then(|s| s.to_str()).unwrap_or("daemon"), lang = cur_lang);
+        let _ = std::io::stdout().flush();
+        let Some(next_line) = lines.next() else {
+            break;
+        };
+        let line = next_line.map_err(|e| format!("stdin read failed: {e}"))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "/quit" || trimmed == "/exit" {
+            break;
+        }
+        if trimmed == "/help" {
+            print_chat_help();
+            continue;
+        }
+        if trimmed == "/talker" {
+            match &talker_bridge {
+                Some(tb) => println!(
+                    "Talker: {} | external_ok={} | failovers={}",
+                    tb.endpoint().describe(),
+                    tb.stats().external_success_count,
+                    tb.stats().failover_count
+                ),
+                None => println!("Talker: disconnected (using native Broca v2). Pass --talker-url or --talker-sock."),
+            }
+            println!("InnerVoice: daemon-managed (start daemon with --inner-voice).");
+            continue;
+        }
+        if trimmed == "/vocoder" {
+            match client.status() {
+                Ok(st) => {
+                    let e = &st.engine;
+                    let cs = e.code_vocoder_stats;
+                    println!(
+                        "Daemon Vocoders: text={} | code={} (pass={}/{}, repairs={}) | Core={}({}s,{:?},T={}) | JEPA-1={} (ticks={})",
+                        st.enable_text_vocoder,
+                        st.enable_code_vocoder || e.has_code_vocoder,
+                        cs.syntheses_passed,
+                        cs.syntheses_attempted,
+                        cs.total_repair_rounds,
+                        e.workspace_profile,
+                        e.num_slots,
+                        e.execution_mode,
+                        e.last_think_steps,
+                        if st.jepa1_snapshot.dormant { "dormant" } else { "active" },
+                        st.jepa1_snapshot.ticks,
+                    );
+                }
+                Err(e) => println!("Status error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/code ") {
+            match parse_chat_code_command(rest, false) {
+                Ok((lang, goal, syms, tmpl, tests)) => {
+                    match client.synthesize_code(
+                        "chat_attach_code".to_string(),
+                        lang,
+                        goal,
+                        tmpl,
+                        syms,
+                        tests,
+                    ) {
+                        Ok(out) => print_code_outcome(&out),
+                        Err(e) => println!("Daemon code synthesis failed: {e}"),
+                    }
+                }
+                Err(e) => println!("{e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/repair ") {
+            match parse_chat_code_command(rest, true) {
+                Ok((lang, goal, syms, broken, tests)) => {
+                    match client.repair_code(
+                        "chat_attach_repair".to_string(),
+                        lang,
+                        goal,
+                        broken,
+                        syms,
+                        tests,
+                    ) {
+                        Ok(out) => print_code_outcome(&out),
+                        Err(e) => println!("Daemon code repair failed: {e}"),
+                    }
+                }
+                Err(e) => println!("{e}"),
+            }
+            continue;
+        }
+        if trimmed == "/shutdown-daemon" {
+            client
+                .shutdown_daemon()
+                .map_err(|e| format!("shutdown request failed: {e}"))?;
+            println!("Requested clean daemon shutdown.");
+            break;
+        }
+        if trimmed == "/save" {
+            match client.save_checkpoint() {
+                Ok(msg) => println!("Saved daemon incremental checkpoint ({msg})."),
+                Err(e) => println!("Save failed: {e}"),
+            }
+            continue;
+        }
+        if trimmed == "/stats" {
+            let st = client.status().map_err(|e| format!("status error: {e}"))?;
+            let e = &st.engine;
+            let ec_summary = if e.emergent_categories.is_empty() {
+                "none".to_string()
+            } else {
+                e.emergent_categories
+                    .iter()
+                    .map(|(n, c)| format!("{n}:{c}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            println!(
+                "epoch={} | lang={} | concepts={} (nameless={}, merged={}, quar={}) | synapses={} (mean_deg={:.2}, max_deg={}) | episodes={} | sleep={} (rb={}, worst_dom={:?}:{:?}) | emergent={} ({}) | dyn_rims={} | step_mean={:.2}ms | rss={:.1}MiB vram={:.2}MiB | study(active={:?}, pending={}, completed={}, total={})",
+                e.epoch,
+                e.preferred_lang,
+                e.concepts,
+                e.nameless,
+                e.merged,
+                e.quarantined,
+                e.synapses,
+                e.mean_degree,
+                e.max_degree,
+                e.episodes,
+                e.sleep_cycles,
+                e.retention_rollbacks,
+                e.worst_domain,
+                e.worst_domain_retention,
+                e.emergent_categories.len(),
+                ec_summary,
+                e.dynamic_specialists,
+                st.loop_stats.mean_step_ms,
+                st.rss_mib,
+                e.vram_mib,
+                st.active_job,
+                st.pending_jobs,
+                st.completed_jobs,
+                st.items_studied_total,
+            );
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/study ") {
+            let mut toks = rest.split_whitespace();
+            let Some(path_str) = toks.next() else {
+                println!("Usage: /study <path/to/file.txt|jsonl> [en|pt]");
+                continue;
+            };
+            let lang = toks.next().map(LanguageTag::new).unwrap_or_else(|| cur_lang.clone());
+            let path = PathBuf::from(path_str);
+            let job_id = format!(
+                "chat_study:{}:{:08x}",
+                lang.as_str(),
+                stable_hash(path.to_string_lossy().as_bytes()) as u32
+            );
+            match client.enqueue_study_job(StudyJobSpec {
+                job_id: job_id.clone(),
+                kind: StudyJobKind::TextFile { path, lang },
+                max_items: None,
+            }) {
+                Ok(qlen) => println!("Enqueued study job '{job_id}' (queue_len={qlen})."),
+                Err(e) => println!("Enqueue error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/inspect ") {
+            let word = rest.trim();
+            if word.is_empty() {
+                println!("Usage: /inspect <word>");
+                continue;
+            }
+            match client.inspect_word(word) {
+                Ok(Some(info)) => {
+                    println!(
+                        "{} ({}) | category={} | pos={} | provisional={} | nameless={}",
+                        info.label, info.concept_id, info.category, info.pos, info.provisional, info.nameless
+                    );
+                    println!(
+                        "  definition: {}",
+                        info.definition.as_deref().unwrap_or("(none)")
+                    );
+                    if !info.relations.is_empty() {
+                        let rels: Vec<String> = info
+                            .relations
+                            .iter()
+                            .map(|(rk, tgt, lbl, w)| format!("{rk} -> {lbl} ({tgt}, w={w:.2})"))
+                            .collect();
+                        println!("  relations:  {}", rels.join("; "));
+                    }
+                    if !info.neighbors.is_empty() {
+                        let nbrs: Vec<String> = info
+                            .neighbors
+                            .iter()
+                            .map(|(nid, lbl, w)| format!("{lbl} ({nid}, w={w:.2})"))
+                            .collect();
+                        println!("  neighbors:  {}", nbrs.join(", "));
+                    }
+                }
+                Ok(None) => println!("No concept found for '{word}'."),
+                Err(e) => println!("Inspect error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/lang ") {
+            let tag = rest.trim();
+            if !tag.is_empty() {
+                let next_lang = LanguageTag::new(tag);
+                client
+                    .set_preferred_lang(next_lang.clone())
+                    .map_err(|e| format!("lang error: {e}"))?;
+                cur_lang = next_lang;
+                println!("Switched active daemon language to '{cur_lang}'.");
+            }
+            continue;
+        }
+        if trimmed == "/sleep" {
+            let t = client
+                .trigger_sleep(12)
+                .map_err(|e| format!("sleep error: {e}"))?;
+            print_telemetry(&t.telemetry);
+            continue;
+        }
+        if trimmed == "/idle" || trimmed.starts_with("/idle ") {
+            let n = trimmed
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1)
+                .max(1);
+            for _ in 0..n {
+                let t = client
+                    .step_and_wait(SensoryInput::Idle)
+                    .map_err(|e| format!("idle step error: {e}"))?;
+                print_telemetry(&t.telemetry);
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/teach ") {
+            let Some((left, right)) = rest.split_once('=') else {
+                println!("Usage: /teach <lang> <foreign_word> = <english_word>");
+                continue;
+            };
+            let mut parts = left.split_whitespace();
+            let Some(tgt_lang) = parts.next() else {
+                println!("Usage: /teach <lang> <foreign_word> = <english_word>");
+                continue;
+            };
+            let target_word = parts.collect::<Vec<_>>().join(" ");
+            let source_word = right.trim();
+            if target_word.is_empty() || source_word.is_empty() {
+                println!("Usage: /teach <lang> <foreign_word> = <english_word>");
+                continue;
+            }
+            match client.bind_translation(
+                LanguageTag::en(),
+                source_word.to_string(),
+                LanguageTag::new(tgt_lang),
+                target_word.clone(),
+                None,
+            ) {
+                Ok(Some(cid)) => println!("Bound ({tgt_lang}) '{target_word}' -> {cid} ('{source_word}')."),
+                Ok(None) => println!("Could not find English concept '{source_word}'."),
+                Err(e) => println!("Bind error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/unify ") {
+            let Some((left, right)) = rest.split_once('=') else {
+                println!("Usage: /unify <C_id> = <word>");
+                continue;
+            };
+            let id_num = left
+                .trim()
+                .trim_start_matches('C')
+                .trim_start_matches('c')
+                .parse::<u32>();
+            let Ok(num) = id_num else {
+                println!("Invalid ConceptId '{}'.", left.trim());
+                continue;
+            };
+            let target_word = right.trim();
+            match client.resolve_concept_ref(target_word) {
+                Ok(Some(wc)) => match client.teach_identity(ConceptId(num), wc) {
+                    Ok(true) => println!("Linked C{num} <-> '{target_word}' ({wc}) for sleep unification (/sleep)."),
+                    Ok(false) => println!("Could not link C{num} to '{target_word}'."),
+                    Err(e) => println!("Teach identity error: {e}"),
+                },
+                Ok(None) => println!("Unknown word '{target_word}'."),
+                Err(e) => println!("Lookup error: {e}"),
+            }
+            continue;
+        }
+        if trimmed == "/good" {
+            match client.record_feedback(None, 1.0) {
+                Ok(true) => println!("Recorded positive policy feedback (+1.0) for next sleep."),
+                Ok(false) => println!("No prior policy context yet."),
+                Err(e) => println!("Feedback error: {e}"),
+            }
+            continue;
+        }
+        if trimmed == "/bad" {
+            match client.record_feedback(None, -1.0) {
+                Ok(true) => println!("Recorded negative policy feedback (-1.0) for next sleep."),
+                Ok(false) => println!("No prior policy context yet."),
+                Err(e) => println!("Feedback error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/prefer ") {
+            let target = match rest.trim().to_ascii_lowercase().as_str() {
+                "ruminate" | "internal_ruminate" => Some(PolicyActionKind::InternalRuminate),
+                "focus" | "focus_association" => Some(PolicyActionKind::FocusAssociation),
+                "store" | "store_episode" => Some(PolicyActionKind::StoreEpisode),
+                "respond" | "emit" | "emit_response" => Some(PolicyActionKind::EmitConceptualResponse),
+                _ => None,
+            };
+            if let Some(kind) = target {
+                match client.record_feedback(Some(kind), 1.0) {
+                    Ok(true) => println!("Recorded preference for '{kind}' (consolidates on /sleep)."),
+                    Ok(false) => println!("Send at least one input before teaching preference."),
+                    Err(e) => println!("Feedback error: {e}"),
+                }
+            } else {
+                println!("Usage: /prefer <ruminate|focus|store|respond>");
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/see-file ") {
+            let mut toks = rest.splitn(2, char::is_whitespace);
+            let Some(path_str) = toks.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                println!("Usage: /see-file <path/to/image.png> [caption]");
+                continue;
+            };
+            let caption = toks
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|c| (cur_lang.clone(), c.to_string()));
+            match VisionFileOrFramePipeline::with_neural(perceptual_encoders.clone())
+                .encode_file(Path::new(path_str), dim)
+            {
+                Ok(mut frame) => {
+                    frame.text = caption;
+                    let t = client
+                        .step_and_wait(SensoryInput::PerceptualFrame(frame))
+                        .map_err(|e| format!("see-file error: {e}"))?;
+                    print_telemetry(&t.telemetry);
+                }
+                Err(e) => println!("Image decode error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/hear-file ") {
+            let path_str = rest.trim();
+            if path_str.is_empty() {
+                println!("Usage: /hear-file <path/to/clip.wav>");
+                continue;
+            }
+            match AudioSpectrogramPipeline::with_neural(perceptual_encoders.clone())
+                .encode_wav_file(Path::new(path_str), dim)
+            {
+                Ok(frame) => {
+                    let t = client
+                        .step_and_wait(SensoryInput::PerceptualFrame(frame))
+                        .map_err(|e| format!("hear-file error: {e}"))?;
+                    print_telemetry(&t.telemetry);
+                }
+                Err(e) => println!("Audio decode error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/telemetry ") {
+            let arg = rest.trim();
+            let raw = if Path::new(arg).is_file() {
+                SensorRawInput::CsvFile(PathBuf::from(arg))
+            } else {
+                let vals: Result<Vec<f32>, _> = arg
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.parse::<f32>())
+                    .collect();
+                match vals {
+                    Ok(v) if !v.is_empty() => SensorRawInput::Snapshot(v),
+                    _ => {
+                        println!("Invalid numeric list or missing CSV file '{arg}'.");
+                        continue;
+                    }
+                }
+            };
+            match SensorTelemetryPipeline::sensor().encode_frame(raw, dim) {
+                Ok(frame) => {
+                    let t = client
+                        .step_and_wait(SensoryInput::PerceptualFrame(frame))
+                        .map_err(|e| format!("telemetry error: {e}"))?;
+                    print_telemetry(&t.telemetry);
+                }
+                Err(e) => println!("Telemetry encode error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/sense ") {
+            let mut toks = rest.split_whitespace();
+            let Some(kind) = toks.next() else {
+                println!("Usage: /sense <audio|sensor|vision> <f1 f2 ...>");
+                continue;
+            };
+            let vals: Vec<f32> = toks.filter_map(|s| s.parse::<f32>().ok()).collect();
+            if vals.is_empty() {
+                println!("Provide numeric feature values after modality name.");
+                continue;
+            }
+            let frame_res = match kind.to_ascii_lowercase().as_str() {
+                "audio" => AudioInputPipeline::new().encode_frame(vals, dim),
+                "sensor" => SensorInputPipeline::sensor().encode_frame(vals, dim),
+                "motor" => SensorInputPipeline::motor().encode_frame(vals, dim),
+                "vision" => {
+                    let seed = vals.iter().fold(0u64, |acc, v| acc ^ v.to_bits() as u64);
+                    let mut dense = vec![0.0f32; dim];
+                    for (i, dst) in dense.iter_mut().enumerate() {
+                        *dst = vals[i % vals.len()];
+                    }
+                    let basis = deterministic_unit_vec(seed.wrapping_add(13), dim);
+                    let emb = blend_unit_vecs(&[(&dense, 0.65), (&basis, 0.35)], dim);
+                    VisionInputPipeline::new().encode_frame(emb, dim)
+                }
+                other => {
+                    println!("Unsupported modality '{other}'.");
+                    continue;
+                }
+            };
+            match frame_res {
+                Ok(frame) => {
+                    let t = client
+                        .step_and_wait(SensoryInput::PerceptualFrame(frame))
+                        .map_err(|e| format!("sense error: {e}"))?;
+                    print_telemetry(&t.telemetry);
+                }
+                Err(e) => println!("Encode error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/see ") {
+            let mut toks = rest.split_whitespace();
+            let Some(query) = toks.next() else {
+                println!("Usage: /see <concept_name> [caption...]");
+                continue;
+            };
+            let caption = toks.collect::<Vec<_>>().join(" ");
+            let Some(cid) = client.resolve_concept_ref(query).ok().flatten() else {
+                println!("No concept found matching '{query}'.");
+                continue;
+            };
+            let Some(vis) = client.query_visual_prototype(cid).ok().flatten() else {
+                println!("Concept '{query}' ({cid}) has no stored visual prototype.");
+                continue;
+            };
+            let input = if caption.is_empty() {
+                SensoryInput::VisualPrototype {
+                    embedding: vis,
+                    label_hint: None,
+                }
+            } else {
+                SensoryInput::MultimodalEpisode {
+                    lang: cur_lang.clone(),
+                    text: caption,
+                    visual_embedding: vis,
+                }
+            };
+            let t = client
+                .step_and_wait(input)
+                .map_err(|e| format!("see error: {e}"))?;
+            print_telemetry(&t.telemetry);
+            continue;
+        }
+
+        let t = client
+            .step_and_wait(SensoryInput::Utterance {
+                lang: cur_lang.clone(),
+                text: trimmed.to_string(),
+            })
+            .map_err(|e| format!("step failed: {e}"))?;
+        print_telemetry(&t.telemetry);
+        if let Some(ref mut tb) = talker_bridge {
+            if let Some(out) = tb.verbalize_thought(&t) {
+                let fb = out
+                    .fallback_reason
+                    .as_deref()
+                    .map(|r| format!(" [fallback: {r}]"))
+                    .unwrap_or_default();
+                println!(
+                    "  [Talker/{:?} {:.0}ms]{fb}: {}",
+                    out.source, out.latency_ms, out.text
+                );
+            }
+        }
+    }
+
+    println!("Detached from noema daemon (background service continues running).");
+    Ok(())
+}
+
+
+pub(crate) fn run_eval(args: &[String]) -> Result<(), String> {
+    use noema_workspace::{EvalConfig, EvalReport, run_cognitive_eval};
+
+    let data_root = default_data_root();
+    let session_dir = parse_string_flag(args, "--session")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_root.join("sessions").join("live"));
+    let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
+    let starter = args.iter().any(|a| a == "--starter");
+    let full = args.iter().any(|a| a == "--full");
+    let mujoco_only = args.iter().any(|a| a == "--mujoco-only");
+    let include_mujoco = mujoco_only || args.iter().any(|a| a == "--mujoco");
+    let mujoco_100k = args.iter().any(|a| a == "--mujoco-100k");
+    let mujoco_episodes = parse_usize_flag(
+        args,
+        "--mujoco-episodes",
+        if mujoco_100k {
+            100
+        } else if full {
+            50
+        } else {
+            20
+        },
+    )?;
+    let mujoco_eval_episodes =
+        parse_usize_flag(args, "--mujoco-eval-episodes", if full { 5 } else { 3 })?;
+    let mujoco_tasks_raw = parse_string_flag(args, "--mujoco-tasks")?;
+    let mujoco_camera = !args.iter().any(|a| a == "--mujoco-no-camera");
+    let skip_perceptual = args.iter().any(|a| a == "--skip-perceptual");
+    let skip_external = args.iter().any(|a| a == "--skip-external");
+    let skip_extended = args.iter().any(|a| a == "--skip-extended");
+    let skip_frontier = args.iter().any(|a| a == "--skip-frontier");
+    let benchmarks_dir = parse_string_flag(args, "--benchmarks-dir")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| noema_ingest::resolve_eval_dir(&data_root));
+    let max_sugarcrepe_override = parse_string_flag(args, "--max-sugarcrepe")?
+        .map(|s| {
+            s.parse::<usize>()
+                .map_err(|e| format!("invalid integer for --max-sugarcrepe: {e}"))
+        })
+        .transpose()?;
+    let max_babi_override = parse_string_flag(args, "--max-babi")?
+        .map(|s| {
+            s.parse::<usize>()
+                .map_err(|e| format!("invalid integer for --max-babi: {e}"))
+        })
+        .transpose()?;
+    let json_out = parse_string_flag(args, "--json")?.map(PathBuf::from);
+    let compare_path = parse_string_flag(args, "--compare")?.map(PathBuf::from);
+    let plan_steps = parse_usize_flag(args, "--plan-steps", 55)?;
+
+    if mujoco_only {
+        let mj = run_mujoco_eval_suite(
+            &data_root,
+            mujoco_tasks_raw.as_deref(),
+            mujoco_episodes,
+            mujoco_eval_episodes,
+            mujoco_camera,
+        )?;
+        print!("{}", mj.format_table());
+        if let Some(ref out_path) = json_out {
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("failed creating '{}': {e}", parent.display()))?;
+                }
+            }
+            let bytes = serde_json::to_vec_pretty(&mj)
+                .map_err(|e| format!("failed serializing MuJoCo eval JSON: {e}"))?;
+            fs::write(out_path, bytes)
+                .map_err(|e| format!("failed writing '{}': {e}", out_path.display()))?;
+            println!("Saved MuJoCo DMControl scorecard JSON -> {}", out_path.display());
+        }
+        return Ok(());
+    }
+
+    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let (mut engine, resumed) = load_engine_for_session(&session_dir, starter, max_concepts, device)?;
+    let label = if resumed {
+        format!("{}", session_dir.display())
+    } else {
+        format!("fresh({max_concepts})")
+    };
+
+    let mut eval_cfg = EvalConfig {
+        session_label: label,
+        include_perceptual: !skip_perceptual,
+        include_external: !skip_external,
+        include_extended: !skip_extended,
+        include_frontier: !skip_frontier,
+        plan_steps,
+        data_root: data_root.clone(),
+        benchmarks_dir,
+        ..EvalConfig::default()
+    };
+    if full {
+        eval_cfg = eval_cfg.with_full_splits();
+    }
+    if let Some(n) = max_sugarcrepe_override {
+        eval_cfg.max_sugarcrepe_per_subset = n;
+    }
+    if let Some(n) = max_babi_override {
+        eval_cfg.max_babi_per_task = n;
+    }
+
+    let mut report = run_cognitive_eval(&mut engine, &eval_cfg)
+        .map_err(|e| format!("cognitive eval failed: {e}"))?;
+
+    if include_mujoco {
+        let mj = run_mujoco_eval_suite(
+            &data_root,
+            mujoco_tasks_raw.as_deref(),
+            mujoco_episodes,
+            mujoco_eval_episodes,
+            mujoco_camera,
+        )?;
+        report.mujoco = Some(mj);
+        report.comparative_leaderboard = noema_workspace::build_comparative_leaderboard(&report);
+    }
+
+    print!("{}", report.format_summary());
+    if let Some(ref base_path) = compare_path {
+        let base = EvalReport::load_json(base_path)
+            .map_err(|e| format!("failed loading baseline '{}': {e}", base_path.display()))?;
+        print!("{}", report.format_diff(&base));
+    }
+    if let Some(ref out_path) = json_out {
+        report
+            .save_json(out_path)
+            .map_err(|e| format!("failed saving eval JSON '{}': {e}", out_path.display()))?;
+        println!("Saved eval scorecard JSON -> {}", out_path.display());
+    }
+    Ok(())
+}
+
+
+fn run_mujoco_eval_suite(
+    data_root: &Path,
+    tasks_raw: Option<&str>,
+    train_episodes: usize,
+    eval_episodes: usize,
+    enable_camera: bool,
+) -> Result<noema_workspace::MujocoEvalStats, String> {
+    use noema_mujoco::{DmControlBenchConfig, MujocoTaskKind};
+
+    let tasks = if let Some(raw) = tasks_raw {
+        let mut parsed = Vec::new();
+        for part in raw.split(',').filter(|s| !s.trim().is_empty()) {
+            parsed.push(
+                MujocoTaskKind::from_str_name(part)
+                    .map_err(|e| format!("invalid --mujoco-tasks entry '{part}': {e}"))?,
+            );
+        }
+        if parsed.is_empty() {
+            return Err("--mujoco-tasks cannot be empty".to_string());
+        }
+        parsed
+    } else {
+        MujocoTaskKind::all_dmcontrol().to_vec()
+    };
+
+    #[cfg(feature = "mujoco")]
+    {
+        let _ = data_root;
+        let cfg = DmControlBenchConfig {
+            tasks,
+            train_episodes,
+            eval_episodes,
+            episode_steps: 1000,
+            enable_eval_camera: enable_camera,
+            seed: 42,
+        };
+        noema_mujoco::run_dmcontrol_benchmark(&cfg)
+            .map_err(|e| format!("MuJoCo DMControl benchmark failed: {e}"))
+    }
+
+    #[cfg(not(feature = "mujoco"))]
+    {
+        use std::process::Command;
+
+        let _ = DmControlBenchConfig::default();
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("noema-mujoco"));
+            }
+        }
+        candidates.push(PathBuf::from("target/release/noema-mujoco"));
+        candidates.push(PathBuf::from("target/debug/noema-mujoco"));
+
+        let bin_path = candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| {
+            "noema-cli was built without `--features mujoco` and no sibling `noema-mujoco` binary was found. \
+             Build either `cargo build --release --offline -p noema-cli --features mujoco` or \
+             `cargo build --release --offline -p noema-mujoco --features mujoco` with `MUJOCO_DYNAMIC_LINK_DIR` set."
+                .to_string()
+        })?;
+
+        let tmp_json = std::env::temp_dir().join(format!(
+            "noema_mujoco_eval_{}.json",
+            std::process::id()
+        ));
+        let task_csv: Vec<&str> = tasks.iter().map(|t| t.as_str()).collect();
+        let mut cmd = Command::new(&bin_path);
+        cmd.arg("bench")
+            .arg("--tasks")
+            .arg(task_csv.join(","))
+            .arg("--train-episodes")
+            .arg(train_episodes.to_string())
+            .arg("--eval-episodes")
+            .arg(eval_episodes.to_string())
+            .arg("--steps")
+            .arg("1000")
+            .arg("--json")
+            .arg(&tmp_json);
+        if !enable_camera {
+            cmd.arg("--no-camera");
+        }
+
+        // Auto-populate LD_LIBRARY_PATH with local MuJoCo 3.17.0 lib if present
+        let mj_lib = data_root
+            .join("cache")
+            .join("mujoco")
+            .join("mujoco-3.17.0")
+            .join("lib");
+        if mj_lib.is_dir() {
+            let existing = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+            let combined = if existing.is_empty() {
+                mj_lib.display().to_string()
+            } else {
+                format!("{}:{existing}", mj_lib.display())
+            };
+            cmd.env("LD_LIBRARY_PATH", combined);
+        }
+
+        let output = cmd
+            .output()
+            .map_err(|e| format!("failed spawning '{}': {e}", bin_path.display()))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let _ = fs::remove_file(&tmp_json);
+            return Err(format!(
+                "`{}` failed ({}): {}",
+                bin_path.display(),
+                output.status,
+                stderr.trim()
+            ));
+        }
+
+        let bytes = fs::read(&tmp_json)
+            .map_err(|e| format!("failed reading '{}': {e}", tmp_json.display()))?;
+        let _ = fs::remove_file(&tmp_json);
+        serde_json::from_slice::<noema_workspace::MujocoEvalStats>(&bytes)
+            .map_err(|e| format!("failed parsing MujocoEvalStats JSON: {e}"))
+    }
+}
+
+
+pub(crate) fn run_ui(args: &[String]) -> Result<(), String> {
+    use noema_workspace::{WebCockpitConfig, WebCockpitHandle};
+
+    let bind_addr = parse_string_flag(args, "--bind")?
+        .unwrap_or_else(|| "127.0.0.1:7878".to_string());
+    let session_dir = parse_string_flag(args, "--session")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("data/sessions/live"));
+    let socket_path = parse_string_flag(args, "--socket")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| session_dir.join("noema.sock"));
+    let duration_secs = parse_usize_flag(args, "--duration-secs", 0)?;
+
+    let cfg = WebCockpitConfig {
+        bind_addr,
+        socket_path: socket_path.clone(),
+        session_dir: session_dir.clone(),
+        history_capacity: 120,
+    };
+    let cockpit = WebCockpitHandle::start(cfg).map_err(|e| e.to_string())?;
+    println!("=== Noema Zero-GPU Web Thinking-Flow Cockpit (M35, D-015) ===");
+    println!("  URL:            {}", cockpit.url());
+    println!("  Unix IPC sock:  {}", socket_path.display());
+    println!("  Session dir:    {}", session_dir.display());
+    println!("  Extra GPU VRAM: 0.0 MiB (zero Burn/Vulkan device initialized)");
+    println!("  Endpoints:      GET / | GET /events (SSE) | GET /api/status | POST /api/chat | GET /api/inspect?word=...");
+
+    if duration_secs > 0 {
+        std::thread::sleep(Duration::from_secs(duration_secs as u64));
+    } else {
+        println!("  Press Enter (or Ctrl-C) to stop the web cockpit.");
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    }
+
+    cockpit.stop();
+    Ok(())
+}
+
+
+/// Milestone 46: End-to-End Autonomous Live Soak Certification (`>= 2,000` epochs exercising
+/// `NoemaDaemon` + zero-GPU `WebCockpit` HTTP/SSE + `50 Hz` `System1Runtime` + 3-plane audio/mic
+/// + `AudioSpeechDecoder` + interleaved multimodal curriculum + multi-sleep + WAL reload).
+pub(crate) fn run_soak_live(args: &[String]) -> Result<(), String> {
+    use std::io::{BufReader, Read};
+    use std::net::TcpStream;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    use noema_workspace::{
+        CockpitSnapshot, WebCockpitConfig, WebCockpitHandle, read_process_rss_mib,
+    };
+
+    fn http_req(addr: std::net::SocketAddr, raw: &str) -> Result<String, String> {
+        let mut s = TcpStream::connect(addr).map_err(|e| format!("tcp connect: {e}"))?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+        s.write_all(raw.as_bytes())
+            .map_err(|e| format!("tcp write: {e}"))?;
+        let _ = s.flush();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        Ok(out)
+    }
+
+    let target_epochs = parse_usize_flag(args, "--epochs", 2000)?.max(200) as u64;
+    let items_per_source = parse_usize_flag(args, "--items-per-source", 80)?.max(10);
+    let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
+    let ring_cap = parse_usize_flag(args, "--ring-cap", 2048)?.max(64);
+    let starter = args.iter().any(|a| a == "--starter");
+    let enable_vocoder = args.iter().any(|a| a == "--vocoder");
+    let enable_code_vocoder = args.iter().any(|a| a == "--code-vocoder");
+    let unthrottled = args.iter().any(|a| a == "--unthrottled") || target_epochs >= 10_000;
+
+    let data_root = default_data_root();
+    let datasets_dir = noema_ingest::resolve_train_dir(&data_root);
+    let ckpt_dir = data_root.join("checkpoints");
+    let arch_doc = default_repo_docs_dir()
+        .map(|d| d.join("ARCHITECTURE.md"))
+        .ok_or_else(|| "unable to locate docs/ARCHITECTURE.md".to_string())?;
+
+    let specs = discover_curriculum_sources(&datasets_dir, Some(&arch_doc), Some(items_per_source));
+    if specs.len() < 6 {
+        return Err(format!(
+            "soak-live requires all 6 curriculum datasets under '{}' (found {})",
+            datasets_dir.display(),
+            specs.len()
+        ));
+    }
+
+    let root = std::env::temp_dir().join(format!("noema_m46_soak_live_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let session_dir = root.join("session");
+    let sock_path = root.join("noema.sock");
+    fs::create_dir_all(&session_dir).map_err(|e| format!("mkdir session: {e}"))?;
+
+    println!(
+        "=== Milestone 46/61: End-to-End Autonomous Live Soak Certification (target_epochs={target_epochs}, items/src={items_per_source}, vocoder={enable_vocoder}, code_vocoder={enable_code_vocoder}, unthrottled={unthrottled}) ==="
+    );
+    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+
+    let t_start = Instant::now();
+    let (mut engine, _) = load_engine_for_session(&session_dir, starter, max_concepts, device)?;
+    engine.memory_mut().set_max_episodes(ring_cap);
+    engine.memory_mut().set_cold_archive_path(Some(
+        noema_memory::ColdEpisodeArchive::archive_path(&session_dir),
+    ));
+    if target_epochs >= 10_000 {
+        let mut sc = engine.sleep_config().clone();
+        sc.sleep_interval_ticks = 500;
+        engine = engine.with_sleep_config(sc);
+    }
+    let concepts_start = engine.memory().concept_count();
+    save_live_session(&engine, &session_dir).map_err(|e| format!("seed save error: {e}"))?;
+
+    let jobs = study_jobs_from_curriculum(specs);
+    let mut cfg = DaemonConfig::for_paths(session_dir.clone(), sock_path.clone());
+    cfg.checkpoint_dir = Some(ckpt_dir);
+    cfg.tick_hz = if unthrottled { 0.0 } else { 120.0 };
+    cfg.study_block_items = 4;
+    cfg.sleep_every_study_items = 40;
+    cfg.sleep_ticks = 16;
+    cfg.checkpoint_every_sleeps = if target_epochs >= 10_000 { 4 } else { 2 };
+    if target_epochs >= 10_000 {
+        cfg.wal_config = noema_memory::WalConfig {
+            max_wal_frames: 6,
+            max_wal_bytes: 8 * 1024 * 1024,
+        };
+    }
+    cfg.metrics_every_study_items = 8;
+    cfg.inter_item_yield_ms = 0;
+    cfg.interleave_jobs = true;
+    cfg.modality_dropout_prob = 0.25;
+    cfg.enable_system1 = true;
+    cfg.enable_jepa1 = true;
+    cfg.activate_jepa1_immediately = true;
+    cfg.enable_mic = true;
+    cfg.enable_voice_output = true;
+    cfg.enable_text_vocoder = enable_vocoder;
+    cfg.enable_code_vocoder = enable_code_vocoder;
+    cfg.enable_agent_commands = true;
+    cfg.max_epochs = Some(target_epochs);
+    cfg.exit_when_queue_empty = false;
+
+    let daemon = NoemaDaemon::start(engine, cfg, jobs)
+        .map_err(|e| format!("soak-live daemon start failed: {e}"))?;
+
+    let cockpit = WebCockpitHandle::start(WebCockpitConfig {
+        bind_addr: "127.0.0.1:0".to_string(),
+        socket_path: sock_path.clone(),
+        session_dir: session_dir.clone(),
+        history_capacity: 128,
+    })
+    .map_err(|e| format!("soak-live cockpit start failed: {e}"))?;
+
+    let connect_dl = Instant::now() + Duration::from_secs(5);
+    while !cockpit.daemon_connected() && Instant::now() < connect_dl {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if !cockpit.daemon_connected() {
+        cockpit.stop();
+        let _ = daemon.shutdown();
+        let _ = fs::remove_dir_all(&root);
+        return Err("cockpit failed to connect to live soak daemon".to_string());
+    }
+    let addr = cockpit.local_addr();
+
+    // Verify HTML dashboard & initial /api/status JSON (zero extra VRAM).
+    let html_resp = http_req(addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+    let (html_hdr, html_body) = html_resp
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "malformed cockpit HTML response".to_string())?;
+    if !html_hdr.starts_with("HTTP/1.1 200 OK") || !html_body.contains("NOEMA THINKING-FLOW COCKPIT")
+    {
+        return Err("cockpit HTML dashboard check failed".to_string());
+    }
+    let st_resp = http_req(addr, "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+    let (_, st_body) = st_resp
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "malformed cockpit status response".to_string())?;
+    let init_snap: CockpitSnapshot =
+        serde_json::from_str(st_body).map_err(|e| format!("parse init cockpit status: {e}"))?;
+    let cockpit_extra_vram = init_snap.extra_gpu_vram_mib;
+    if !init_snap.daemon_connected || cockpit_extra_vram != 0.0 {
+        return Err(format!(
+            "cockpit initial state invalid: connected={} extra_vram={:.2}",
+            init_snap.daemon_connected, cockpit_extra_vram
+        ));
+    }
+
+    // Spawn background SSE reader counting live ThinkingFlowEvent frames over /events.
+    let sse_stop = Arc::new(AtomicBool::new(false));
+    let sse_count = Arc::new(AtomicU64::new(0));
+    let sse_stop_bg = Arc::clone(&sse_stop);
+    let sse_count_bg = Arc::clone(&sse_count);
+    let sse_handle = std::thread::Builder::new()
+        .name("noema-m46-sse".to_string())
+        .spawn(move || {
+            if let Ok(mut stream) = TcpStream::connect(addr) {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                if stream
+                    .write_all(b"GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .is_ok()
+                {
+                    let _ = stream.flush();
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    while !sse_stop_bg.load(Ordering::Relaxed) {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                if line.starts_with("event: thought") {
+                                    sse_count_bg.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            Err(ref e)
+                                if e.kind() == std::io::ErrorKind::WouldBlock
+                                    || e.kind() == std::io::ErrorKind::TimedOut =>
+                            {
+                                continue;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        })
+        .map_err(|e| format!("spawn SSE thread: {e}"))?;
+
+    // Connect live IPC client for telemetry & active multimodal/command probing.
+    let ipc = IpcClient::connect(&sock_path).map_err(|e| format!("IPC connect: {e}"))?;
+    let init_status = ipc.status().map_err(|e| format!("init IPC status: {e}"))?;
+    let rss_start_mib = read_process_rss_mib().max(init_status.rss_mib);
+    let mut rss_warmup_mib: Option<f64> = None;
+    let vram_start_mib = init_status.engine.vram_mib;
+    let mut rss_peak_mib = rss_start_mib;
+    let mut rss_end_mib = rss_start_mib;
+    let mut vram_peak_mib = vram_start_mib;
+    let mut vram_end_mib = vram_start_mib;
+    let mut max_s1_ticks = init_status.s1_snapshot.s1_ticks;
+    let mut max_jepa1_ticks = init_status.jepa1_snapshot.ticks;
+    let mut max_chapters = init_status.engine.episodic_chapters;
+    let mut max_evicted = init_status.engine.total_evicted_episodes;
+    let mut nan_inf_count = 0usize;
+    let mut last_epoch = init_status.engine.epoch;
+    let mut last_printed_bucket = 0u64;
+    let print_stride = (target_epochs / 10).max(400);
+
+    let probe_thresholds = [
+        target_epochs / 8,
+        (target_epochs * 3) / 8,
+        (target_epochs * 5) / 8,
+        (target_epochs * 7) / 8,
+    ];
+    let probe_utterances = [
+        ("en", "what is forest?"),
+        ("pt", "a floresta tem arvores"),
+        ("en", "where is the river?"),
+        ("en", "the traveler walked toward mountain"),
+    ];
+    let mut next_probe_idx = 0usize;
+    let mut chat_probes_ok = 0usize;
+    let mut audio_3p_injected = 0usize;
+    let mut cmd_allow_ok = false;
+    let mut cmd_block_ok = false;
+    let mut code_probe_ok = !enable_code_vocoder;
+    let ear_pipe = AudioSpectrogramPipeline::default();
+
+    let deadline_secs = 300u64.max((target_epochs / 20).min(3600));
+    let soak_deadline = Instant::now() + Duration::from_secs(deadline_secs);
+    while Instant::now() < soak_deadline {
+        let status = match ipc.status() {
+            Ok(s) => s,
+            Err(_) => {
+                // Graceful shutdown in progress once daemon reached max_epochs.
+                if last_epoch + 100 >= target_epochs {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                if let Ok(s) = ipc.status() {
+                    s
+                } else {
+                    break;
+                }
+            }
+        };
+
+        last_epoch = status.engine.epoch;
+        let rss_now = read_process_rss_mib().max(status.rss_mib);
+        let vram_now = status.engine.vram_mib;
+        rss_end_mib = rss_now;
+        vram_end_mib = vram_now;
+        if rss_now > rss_peak_mib {
+            rss_peak_mib = rss_now;
+        }
+        if vram_now > vram_peak_mib {
+            vram_peak_mib = vram_now;
+        }
+        if status.s1_snapshot.s1_ticks > max_s1_ticks {
+            max_s1_ticks = status.s1_snapshot.s1_ticks;
+        }
+        if status.jepa1_snapshot.ticks > max_jepa1_ticks {
+            max_jepa1_ticks = status.jepa1_snapshot.ticks;
+        }
+        if status.engine.episodic_chapters > max_chapters {
+            max_chapters = status.engine.episodic_chapters;
+        }
+        if status.engine.total_evicted_episodes > max_evicted {
+            max_evicted = status.engine.total_evicted_episodes;
+        }
+        if rss_warmup_mib.is_none() && last_epoch >= target_epochs / 5 {
+            rss_warmup_mib = Some(rss_now);
+        }
+
+        let floats = [
+            status.rss_mib as f32,
+            status.engine.vram_mib as f32,
+            status.loop_stats.mean_step_ms as f32,
+            status.loop_stats.steady_step_ms as f32,
+            status.engine.affect.pain,
+            status.engine.affect.joy,
+            status.engine.affect.valence,
+            status.engine.affect.overload_pain,
+            status.engine.affect.boredom,
+            status.engine.affect.fatigue,
+            status.engine.affect.arousal_load,
+            status.audio_spatial.azimuth_deg,
+            status.audio_spatial.ild_db,
+            status.s1_snapshot.s1_mean_latency_us as f32,
+        ];
+        if floats.iter().any(|v| !v.is_finite()) {
+            nan_inf_count += 1;
+        }
+
+        // Periodic live multimodal + cockpit chat + stereo 3-plane audio + sandboxed command probes.
+        if next_probe_idx < probe_thresholds.len() && last_epoch >= probe_thresholds[next_probe_idx]
+        {
+            let (lang, text) = probe_utterances[next_probe_idx];
+            let body = format!(r#"{{"text":"{text}","lang":"{lang}"}}"#);
+            let req = format!(
+                "POST /api/chat HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            if let Ok(resp) = http_req(addr, &req) {
+                if resp.starts_with("HTTP/1.1 200 OK") {
+                    chat_probes_ok += 1;
+                }
+            }
+
+            // Inject deterministic stereo 3-plane audio burst (440 Hz tone, right-panned ILD+ITD).
+            let sr = 16_000u32;
+            let n = 4000usize;
+            let mut left = Vec::with_capacity(n);
+            let mut right = Vec::with_capacity(n);
+            for i in 0..n {
+                let t = i as f32 / sr as f32;
+                let base = (2.0 * std::f32::consts::PI * (440.0 + 40.0 * next_probe_idx as f32) * t)
+                    .sin();
+                left.push(0.28 * base);
+                let td = (i as f32 + 6.0) / sr as f32;
+                right.push(
+                    0.72 * (2.0
+                        * std::f32::consts::PI
+                        * (440.0 + 40.0 * next_probe_idx as f32)
+                        * td)
+                        .sin(),
+                );
+            }
+            let stereo = AudioBuffer::stereo(left, right, sr);
+            if let Ok(out) = ear_pipe.encode_3plane(&stereo, None, last_epoch, DEFAULT_CONCEPT_DIM)
+            {
+                let mut frames = vec![out.semantic_frame];
+                if let Some(sf) = out.spatial_cue.spatial_frame {
+                    frames.push(sf);
+                }
+                if let Some(ff) = out.focus_frame {
+                    frames.push(ff);
+                }
+                if ipc.send_input(SensoryInput::MultiFrame(frames)).is_ok() {
+                    audio_3p_injected += 1;
+                }
+            }
+
+            if next_probe_idx == 1 {
+                if let Ok(res_ok) =
+                    ipc.run_sandboxed_command("echo", &["noema_m46_soak".to_string()])
+                {
+                    cmd_allow_ok = res_ok.allowed && res_ok.stdout.trim() == "noema_m46_soak";
+                }
+                if let Ok(res_bad) =
+                    ipc.run_sandboxed_command("rm", &["-rf".to_string(), "/".to_string()])
+                {
+                    cmd_block_ok = !res_bad.allowed;
+                }
+            }
+            if next_probe_idx == 2 && enable_code_vocoder {
+                let code_body = r#"{"mode":"synthesize","lang":"rust","goal":"return the sum of a and b","code":"fn add_pair(a: i64, b: i64) -> i64 {\n    /*HOLE:expr_body:16*/\n}","symbols":["a","b"],"tests":"fn main() { assert_eq!(add_pair(2, 3), 5); }"}"#;
+                let code_req = format!(
+                    "POST /api/code HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                    code_body.len(),
+                    code_body
+                );
+                match http_req(addr, &code_req) {
+                    Ok(resp) if resp.starts_with("HTTP/1.1 200 OK") && resp.contains("\"ok\":true") => {
+                        code_probe_ok = true;
+                    }
+                    Ok(resp) => {
+                        let preview: String = resp.chars().take(240).collect();
+                        eprintln!("[soak-live] /api/code probe failed: {preview}");
+                    }
+                    Err(e) => {
+                        eprintln!("[soak-live] /api/code probe error: {e}");
+                    }
+                }
+            }
+            next_probe_idx += 1;
+        }
+
+        let bucket = last_epoch / print_stride;
+        if bucket > last_printed_bucket {
+            last_printed_bucket = bucket;
+            println!(
+                "  [E{last_epoch:05}/{target_epochs}] sleeps={} | studied={} | s1={} | jepa1={} | ch={}/ev={} | sse={} | rss={:.1}MiB | vram={:.2}MiB | steady={:.2}ms | rb={}",
+                status.engine.sleep_cycles,
+                status.items_studied_total,
+                max_s1_ticks,
+                max_jepa1_ticks,
+                max_chapters,
+                max_evicted,
+                sse_count.load(Ordering::Relaxed),
+                rss_now,
+                vram_now,
+                status.loop_stats.steady_step_ms,
+                status.engine.retention_rollbacks,
+            );
+        }
+
+        if last_epoch >= target_epochs {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    sse_stop.store(true, Ordering::SeqCst);
+    let _ = sse_handle.join();
+    let summary = daemon
+        .wait_until_stopped()
+        .map_err(|e| format!("soak-live daemon stop failed: {e}"))?;
+    cockpit.stop();
+    let elapsed_secs = t_start.elapsed().as_secs_f64();
+    let sse_events = sse_count.load(Ordering::Relaxed);
+
+    // Audit every row of metrics.jsonl for NaN/Inf and rollbacks.
+    let metrics_rows = read_metrics_history(&session_dir, 16384)
+        .map_err(|e| format!("read metrics.jsonl: {e}"))?;
+    let mut metrics_rollbacks = 0u64;
+    let mut mean_step_ms = 0.0f64;
+    let mut steady_step_ms = 0.0f64;
+    for row in &metrics_rows {
+        let mfloats = [
+            row.rss_mib as f32,
+            row.vram_mib as f32,
+            row.mean_step_ms as f32,
+            row.steady_step_ms as f32,
+            row.affect_valence,
+            row.affect_pain,
+            row.affect_joy,
+        ];
+        if mfloats.iter().any(|v| !v.is_finite()) {
+            nan_inf_count += 1;
+        }
+        metrics_rollbacks = metrics_rollbacks.max(row.retention_rollbacks);
+        mean_step_ms = row.mean_step_ms;
+        steady_step_ms = row.steady_step_ms;
+    }
+
+    // Post-soak cold WAL/CBOR reload verification on GPU.
+    let (dev2, _) = init_strix_halo_gpu()?;
+    let (mut reloaded_engine, resumed) =
+        load_engine_for_session(&session_dir, starter, max_concepts, dev2)?;
+    let concepts_end = reloaded_engine.memory().concept_count();
+    let qa_post = reloaded_engine
+        .step(SensoryInput::Utterance {
+            lang: LanguageTag::en(),
+            text: "what is forest?".to_string(),
+        })
+        .map_err(|e| format!("post-reload step failed: {e}"))?;
+    let qa_post_resp = extract_response(&qa_post);
+    let reload_verified = resumed
+        && concepts_end >= concepts_start
+        && qa_post.workspace_energy.is_finite()
+        && !qa_post_resp.trim().is_empty();
+
+    let _ = fs::remove_dir_all(&root);
+
+    let rss_post_warmup = rss_warmup_mib.unwrap_or(rss_start_mib);
+    println!("\n=== Milestone 46/61 End-to-End Autonomous Live Soak Scorecard ===");
+    println!(
+        "  Epochs:       {} (target >= {}) in {:.2}s | mean_step={:.2}ms | steady_step={:.2}ms",
+        summary.final_epoch, target_epochs, elapsed_secs, mean_step_ms, steady_step_ms
+    );
+    println!(
+        "  Curriculum:   studied={} | modalities={:?} | dropout={} | sleeps={} | chapters={} (evicted={}) | concepts {} -> {}",
+        summary.items_studied_total,
+        summary.modality_counts,
+        summary.modality_dropout_applied,
+        summary.sleep_cycles,
+        max_chapters,
+        max_evicted,
+        concepts_start,
+        concepts_end
+    );
+    println!(
+        "  Live Stack:   s1_ticks={} | jepa1_ticks={} | cockpit_sse={} | cockpit_extra_vram={:.1}MiB | chat_ok={}/4 | code_ok={} | stereo3p_ok={}/4 | cmd_gate=(allow={}, block={})",
+        max_s1_ticks,
+        max_jepa1_ticks,
+        sse_events,
+        cockpit_extra_vram,
+        chat_probes_ok,
+        code_probe_ok,
+        audio_3p_injected,
+        cmd_allow_ok,
+        cmd_block_ok
+    );
+    println!(
+        "  Memory:       RSS {:.1} -> warmup {:.1} -> peak {:.1} -> end {:.1} MiB (post_warmup {:+.1}) | VRAM {:.2} -> peak {:.2} -> end {:.2} MiB (delta {:+.2})",
+        rss_start_mib,
+        rss_post_warmup,
+        rss_peak_mib,
+        rss_end_mib,
+        rss_end_mib - rss_post_warmup,
+        vram_start_mib,
+        vram_peak_mib,
+        vram_end_mib,
+        vram_end_mib - vram_start_mib
+    );
+    println!(
+        "  Safety:       rollbacks={} (metrics_max={}) | worst_domain={:?}:{:.3} | nan_inf={} | metrics_rows={} | final_ckpt={} | reload_verified={}",
+        summary.retention_rollbacks,
+        metrics_rollbacks,
+        summary.worst_domain,
+        summary.worst_domain_retention.unwrap_or(1.0),
+        nan_inf_count,
+        metrics_rows.len(),
+        summary.wrote_final_checkpoint,
+        reload_verified
+    );
+
+    if summary.final_epoch < target_epochs {
+        return Err(format!(
+            "soak-live ended early at epoch {} < {}",
+            summary.final_epoch, target_epochs
+        ));
+    }
+    if summary.sleep_cycles < 3 {
+        return Err(format!("expected >= 3 sleep cycles, got {}", summary.sleep_cycles));
+    }
+    if summary.retention_rollbacks != 0 || metrics_rollbacks != 0 {
+        return Err(format!(
+            "non-zero retention rollbacks: summary={}, metrics={}",
+            summary.retention_rollbacks, metrics_rollbacks
+        ));
+    }
+    if summary.worst_domain_retention.unwrap_or(1.0) < 0.90 {
+        return Err(format!(
+            "worst domain retention below 0.90: {:?}",
+            summary.worst_domain_retention
+        ));
+    }
+    if !summary.wrote_final_checkpoint || !reload_verified {
+        return Err(format!(
+            "checkpoint/reload failed: wrote_final_checkpoint={} reload_verified={}",
+            summary.wrote_final_checkpoint, reload_verified
+        ));
+    }
+    if nan_inf_count != 0 || metrics_rows.len() < 10 {
+        return Err(format!(
+            "telemetry audit failed: nan_inf={nan_inf_count} metrics_rows={}",
+            metrics_rows.len()
+        ));
+    }
+    if max_s1_ticks == 0 || sse_events == 0 || cockpit_extra_vram != 0.0 {
+        return Err(format!(
+            "live stack check failed: s1_ticks={max_s1_ticks} sse_events={sse_events} extra_vram={cockpit_extra_vram:.2}"
+        ));
+    }
+    if chat_probes_ok < 3 || audio_3p_injected < 3 || !cmd_allow_ok || !cmd_block_ok || !code_probe_ok {
+        return Err(format!(
+            "live probe check failed: chat={chat_probes_ok} code={code_probe_ok} stereo3p={audio_3p_injected} allow={cmd_allow_ok} block={cmd_block_ok}"
+        ));
+    }
+    if vram_peak_mib >= 200.0
+        || vram_end_mib > vram_start_mib + 40.0
+        || rss_end_mib > rss_post_warmup + 250.0
+    {
+        return Err(format!(
+            "memory bound exceeded: vram_peak={vram_peak_mib:.2} vram_delta={:.2} rss_post_warmup_delta={:.1}",
+            vram_end_mib - vram_start_mib,
+            rss_end_mib - rss_post_warmup
+        ));
+    }
+
+    println!("\nStatus: OK (Milestone 46/61 End-to-End Autonomous Live Soak Certification passed)");
+    Ok(())
+}
+

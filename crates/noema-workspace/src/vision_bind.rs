@@ -1500,8 +1500,6 @@ fn generate_grayscale_detail_scene(seed: u64) -> GrayscaleDetailScene {
 struct ClutteredSmallObjScene {
     frame: RgbImageFrame,
     class_idx: usize,
-    #[allow(dead_code)]
-    target_xy: (f32, f32),
     distractor_xy: (f32, f32),
 }
 
@@ -1577,7 +1575,6 @@ fn generate_cluttered_small_obj_scene(seed: u64) -> ClutteredSmallObjScene {
             rgb,
         },
         class_idx: color * 4 + shape,
-        target_xy: (cx, cy),
         distractor_xy: (dx_n, dy_n),
     }
 }
@@ -2258,8 +2255,8 @@ fn eval_sugarcrepe_with_binder(
     dim: usize,
     infer_dev: &Device,
 ) -> Result<(f32, f32, f32), WorkspaceError> {
-    let sc_dir = data_root.join("cache").join("benchmarks").join("sugarcrepe");
-    let img_dir = data_root.join("cache").join("datasets").join("coco2017").join("val2017");
+    let sc_dir = noema_ingest::resolve_eval_dir(data_root).join("sugarcrepe");
+    let img_dir = noema_ingest::resolve_eval_coco_dir(data_root).join("val2017");
     if !sc_dir.is_dir() || !img_dir.is_dir() {
         return Ok((0.0, 0.0, 0.0));
     }
@@ -2455,8 +2452,8 @@ fn eval_coco_r10_guard(
     dim: usize,
     infer_dev: &Device,
 ) -> Result<f32, WorkspaceError> {
-    let ds_root = data_root.join("cache").join("datasets");
-    let Ok(coco) = CocoValDataset::load(&ds_root, 500) else {
+    let coco_dir = noema_ingest::resolve_eval_coco_dir(data_root);
+    let Ok(coco) = CocoValDataset::load_coco_dir(&coco_dir, 500) else {
         return Ok(0.0);
     };
     let n = coco.test.len().min(100);
@@ -2783,7 +2780,7 @@ pub fn train_m60_vision_bind(
     }
 
     // 2. Real Flickr30k compositional hard-negative pairs (ZERO COCO / ZERO SugarCrepe!).
-    let ds_root = data_root.join("cache").join("datasets");
+    let ds_root = noema_ingest::resolve_train_dir(data_root);
     if let Ok(flickr) = Flickr30kDataset::load(&ds_root, cfg.max_flickr, 0, 0) {
         let nf = flickr.train.len().min(cfg.max_flickr);
         if nf >= 8 {

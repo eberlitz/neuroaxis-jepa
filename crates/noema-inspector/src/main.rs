@@ -2679,7 +2679,7 @@ fn build_engine(
     } else {
         let frame_p = data_root
             .join("checkpoints")
-            .join("frame_learner_bilingual.json");
+            .join(format!("frame_learner_{dim}d.json"));
         if frame_p.is_file() {
             let fl = SyntacticFrameLearner::load_json(&frame_p)
                 .map_err(|e| format!("failed loading frame learner: {e}"))?;
