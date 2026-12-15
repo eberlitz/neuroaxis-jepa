@@ -180,7 +180,7 @@ Instead of predicting surface subword tokens in a stateless request/response pas
 
 ## 3. Architectural Decision Record (ADR) Index
 
-Detailed dated A/B measurements, counterpoints, and paper citations (`R-001`–`R-122`) live in [`docs/JOURNAL.md`](JOURNAL.md).
+Detailed dated A/B measurements and decisions live in [`docs/JOURNAL.md`](JOURNAL.md) (`D-056+`) and [`docs/archive/JOURNAL_PHASES_0_11.md`](archive/JOURNAL_PHASES_0_11.md) (`D-001`–`D-055`); verified paper citations (`R-001`–`R-122`) live in [`docs/REFERENCES.md`](REFERENCES.md).
 
 | ADR / Decision | Scope | Summary of Architectural Choice |
 |---|---|---|
