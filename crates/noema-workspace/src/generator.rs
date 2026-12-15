@@ -5,6 +5,8 @@
 use noema_core::{CognitiveAction, ConceptId, LanguageTag, PartOfSpeech, SemanticCategory};
 use noema_memory::AssociativeMemory;
 
+use crate::grammar_rules::{GrammarRuleStore, default_grammar_rule_store};
+
 fn clean_label(raw: &str) -> String {
     raw.replace('_', " ")
 }
@@ -26,6 +28,7 @@ fn build_recall_tail(
     lang: &LanguageTag,
     recalled: &[(ConceptId, String, f32)],
     excluded: &[ConceptId],
+    grammar: &GrammarRuleStore,
 ) -> String {
     let mut rec_words: Vec<String> = Vec::new();
     for &(cid, ref raw_label, _) in recalled {
@@ -50,17 +53,23 @@ fn build_recall_tail(
     if rec_words.is_empty() {
         return String::new();
     }
-    if lang.as_str() == "pt" {
-        format!("; lembrando {}", rec_words.join(", "))
+    let joined = rec_words.join(", ");
+    if let Some(tmpl) = grammar.status_phrase(lang, "recalling") {
+        tmpl.replace("{words}", &joined)
     } else {
-        format!("; recalling {}", rec_words.join(", "))
+        format!("; {joined}")
     }
 }
 
-fn compose_np(noun: Option<&str>, adj: Option<&str>, lang: &LanguageTag) -> Option<String> {
+fn compose_np(
+    noun: Option<&str>,
+    adj: Option<&str>,
+    lang: &LanguageTag,
+    grammar: &GrammarRuleStore,
+) -> Option<String> {
     match (noun, adj) {
         (Some(n), Some(a)) => {
-            if lang.as_str() == "pt" {
+            if grammar.is_post_nominal(lang) {
                 Some(format!("{n} {a}"))
             } else {
                 Some(format!("{a} {n}"))
@@ -81,7 +90,28 @@ pub fn generate_conceptual_response(
     active: &[(ConceptId, String, f32)],
     recalled: &[(ConceptId, String, f32)],
     epoch_actions: &[CognitiveAction],
+    surprise: f32,
+) -> String {
+    generate_conceptual_response_with_grammar(
+        memory,
+        lang,
+        active,
+        recalled,
+        epoch_actions,
+        surprise,
+        default_grammar_rule_store(),
+    )
+}
+
+/// Generates conceptual verbalizations parameterized by an explicit [`GrammarRuleStore`] (`M65b`).
+pub fn generate_conceptual_response_with_grammar(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    active: &[(ConceptId, String, f32)],
+    recalled: &[(ConceptId, String, f32)],
+    epoch_actions: &[CognitiveAction],
     _surprise: f32,
+    grammar: &GrammarRuleStore,
 ) -> String {
     let active_ids: Vec<ConceptId> = active.iter().map(|(id, _, _)| *id).collect();
     let is_pt = lang.as_str() == "pt";
@@ -252,7 +282,7 @@ pub fn generate_conceptual_response(
         .iter()
         .find(|a| matches!(a, CognitiveAction::InducePerceptualConcept { .. }))
     {
-        let tail = build_recall_tail(memory, lang, recalled, &[*assigned_id]);
+        let tail = build_recall_tail(memory, lang, recalled, &[*assigned_id], grammar);
         if is_pt {
             return format!(
                 "percebendo estímulo inédito de {} (conceito sem nome {}){}.",
@@ -294,7 +324,7 @@ pub fn generate_conceptual_response(
                 l
             }
         });
-        let tail = build_recall_tail(memory, lang, recalled, &[*subject, *target]);
+        let tail = build_recall_tail(memory, lang, recalled, &[*subject, *target], grammar);
         let rel_pred = if is_pt {
             relation.label_pt()
         } else {
@@ -346,7 +376,7 @@ pub fn generate_conceptual_response(
                     "context".to_string()
                 }
             });
-        let tail = build_recall_tail(memory, lang, recalled, &excl);
+        let tail = build_recall_tail(memory, lang, recalled, &excl, grammar);
         let node = memory.concept(*assigned_id);
         let is_provisional = node.map(|c| c.provisional).unwrap_or(false);
         let emergent_name = node
@@ -420,7 +450,7 @@ pub fn generate_conceptual_response(
         .find(|a| matches!(a, CognitiveAction::BindLexeme { .. }))
     {
         let concept_label = clean_label(&memory.label_for(*concept, lang));
-        let tail = build_recall_tail(memory, lang, recalled, &[*concept]);
+        let tail = build_recall_tail(memory, lang, recalled, &[*concept], grammar);
         if is_pt {
             return format!(
                 "vinculei '{}' ({}) ao conceito {}{}.",
@@ -540,7 +570,7 @@ pub fn generate_conceptual_response(
     }
 
     let chosen_verb = verb.or(fallback_verb);
-    let tail = build_recall_tail(memory, lang, recalled, &active_ids);
+    let tail = build_recall_tail(memory, lang, recalled, &active_ids, grammar);
 
     // 4. Narrative / relational compositional clause when a predicate or location relation exists.
     if let Some((_, ref v)) = chosen_verb {
@@ -553,6 +583,7 @@ pub fn generate_conceptual_response(
             direct_obj.as_ref().map(|(_, s)| s.as_str()),
             direct_obj_adj.as_deref(),
             lang,
+            grammar,
         ) {
             parts.push(obj_np);
         }
@@ -563,6 +594,7 @@ pub fn generate_conceptual_response(
             loc_or_obj.as_ref().map(|(_, s)| s.as_str()),
             adj.as_ref().map(|(_, s)| s.as_str()),
             lang,
+            grammar,
         ) {
             parts.push(np);
         }
@@ -576,12 +608,14 @@ pub fn generate_conceptual_response(
         loc_or_obj.as_ref().map(|(_, s)| s.as_str()),
         adj.as_ref().map(|(_, s)| s.as_str()),
         lang,
+        grammar,
     );
     if head_np.is_none() {
         head_np = compose_np(
             direct_obj.as_ref().map(|(_, s)| s.as_str()),
             direct_obj_adj.as_deref(),
             lang,
+            grammar,
         );
     }
     if head_np.is_none() {

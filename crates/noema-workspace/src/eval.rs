@@ -70,7 +70,7 @@ impl Default for EvalConfig {
             full_splits: false,
             plan_steps: 45,
             data_root: PathBuf::from("data"),
-            benchmarks_dir: PathBuf::from("data/cache/benchmarks"),
+            benchmarks_dir: noema_ingest::resolve_eval_dir(Path::new("data")),
             max_coco_test: 100,
             max_esc50_test: 100,
             max_speech_cmd_per_class: 10,
@@ -1327,7 +1327,9 @@ pub fn run_cognitive_eval(
 
     let infer_device = engine.device().clone().without_autodiff();
     let ckpt_dir = cfg.data_root.join("checkpoints");
-    let ds_dir = cfg.data_root.join("cache").join("datasets");
+    let eval_coco_dir = noema_ingest::resolve_eval_coco_dir(&cfg.data_root);
+    let eval_esc50_dir = noema_ingest::resolve_eval_esc50_dir(&cfg.data_root);
+    let eval_speechcmd_dir = noema_ingest::resolve_eval_speechcmd_dir(&cfg.data_root);
     let grounding_model: Option<ConceptualGroundingModel> =
         if cfg.include_perceptual || cfg.include_external || cfg.include_frontier {
             let ground_path = ckpt_dir.join(format!("grounding_{dim}d.bpk"));
@@ -1389,7 +1391,7 @@ pub fn run_cognitive_eval(
                 } else {
                     500
                 };
-                if let Ok(ds) = CocoValDataset::load(&ds_dir, coco_load_cap) {
+                if let Ok(ds) = CocoValDataset::load_coco_dir(&eval_coco_dir, coco_load_cap) {
                     let test_recs: Vec<_> = ds.test.iter().take(cfg.max_coco_test).collect();
                     let chws: Vec<Vec<f32>> = test_recs.iter().map(|r| r.chw.clone()).collect();
                     let caps: Vec<String> = test_recs
@@ -1490,7 +1492,7 @@ pub fn run_cognitive_eval(
                 }
             }
             if enc_ref.has_audio() {
-                if let Ok(ds) = Esc50Dataset::load(&ds_dir) {
+                if let Ok(ds) = Esc50Dataset::load_eval_only_dir(&eval_esc50_dir) {
                     let cat_glosses: Vec<String> = ds
                         .categories
                         .iter()
@@ -1540,10 +1542,9 @@ pub fn run_cognitive_eval(
                         }
                     }
                 }
-                if ds_dir.join("speech_commands_v2").is_dir() {
-                    if let Ok(sc) = crate::neural_encoders::SpeechCommandsDataset::load(
-                        &ds_dir,
-                        1,
+                if eval_speechcmd_dir.is_dir() {
+                    if let Ok(sc) = crate::neural_encoders::SpeechCommandsDataset::load_eval_only_dir(
+                        &eval_speechcmd_dir,
                         cfg.max_speech_cmd_per_class,
                     ) {
                         let sc_glosses: Vec<String> = sc
@@ -1629,7 +1630,7 @@ pub fn run_cognitive_eval(
                     eval_word_lookup.as_ref(),
                     &cfg.data_root.join("checkpoints"),
                     &cfg.benchmarks_dir,
-                    &ds_dir.join("coco2017"),
+                    &eval_coco_dir,
                     &infer_device,
                     dim,
                     cfg.max_sugarcrepe_per_subset,
@@ -1684,7 +1685,7 @@ pub fn run_cognitive_eval(
         } else {
             None
         };
-        let datasets_dir = cfg.data_root.join("cache").join("datasets");
+        let datasets_dir = noema_ingest::resolve_train_dir(&cfg.data_root);
         let cn_cache_tsv = ckpt_dir.join("conceptnet_commonsense_en.tsv");
         let cn_gz = datasets_dir
             .join("conceptnet")
@@ -4457,6 +4458,150 @@ mod tests {
         assert!(rendered.contains("3-Tier Comparative Benchmark Leaderboard"));
         assert!(rendered.contains("Same-Budget Top-1"));
         assert!(rendered.contains("Category Top-1"));
+    }
+
+    fn canonical_engine_state_hash(engine: &CognitiveEngine) -> u64 {
+        use noema_core::stable_hash;
+
+        let mut acc = stable_hash(&engine.epoch().to_le_bytes());
+        acc ^= stable_hash(&engine.sleep_cycles().to_le_bytes()).rotate_left(7);
+        acc ^= stable_hash(engine.preferred_lang().as_str().as_bytes()).rotate_left(13);
+
+        let mem = engine.memory();
+        acc ^= stable_hash(&(mem.concept_count() as u64).to_le_bytes()).rotate_left(19);
+        acc ^= stable_hash(&(mem.total_synapse_count() as u64).to_le_bytes()).rotate_left(23);
+        acc ^= stable_hash(&(mem.relations().len() as u64).to_le_bytes()).rotate_left(29);
+        acc ^= stable_hash(&(mem.episode_count() as u64).to_le_bytes()).rotate_left(31);
+
+        let mut cids = mem.concept_order().to_vec();
+        cids.sort_by_key(|c| c.0);
+        for cid in cids {
+            acc ^= stable_hash(&cid.0.to_le_bytes()).rotate_left(5);
+            if let Some(emb) = mem.concept_embedding(cid) {
+                for &v in emb.iter().take(16) {
+                    acc = acc.wrapping_mul(6364136223846793005).wrapping_add(v.to_bits() as u64);
+                }
+            }
+        }
+        let mut rel_sigs: Vec<(u32, u8, u32)> = mem
+            .relations()
+            .iter()
+            .map(|r| (r.subject.0, r.relation as u8, r.target.0))
+            .collect();
+        rel_sigs.sort();
+        for (s, k, t) in rel_sigs {
+            acc = acc
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(((s as u64) << 32) ^ ((t as u64) << 8) ^ (k as u64));
+        }
+
+        let gr_count = engine.grammar_rules().active_rule_count() as u64;
+        let ll_pivots = engine.language_learner().total_bound_pivots() as u64;
+        acc ^= stable_hash(&gr_count.to_le_bytes()).rotate_left(37);
+        acc ^= stable_hash(&ll_pivots.to_le_bytes()).rotate_left(41);
+        acc
+    }
+
+    #[test]
+    fn eval_snapshot_roundtrip_preserves_exact_session_hash() {
+        let device = Device::flex();
+        device.seed(19);
+        let cfg = WorkspaceConfig {
+            num_slots: 4,
+            ..Default::default()
+        };
+        let model = WorkspaceModel::new(&cfg, &device);
+        let mem = seed_english_lexicon(cfg.dim);
+        let mut engine = CognitiveEngine::new(model, mem, cfg, device);
+
+        let _ = engine
+            .step(SensoryInput::Utterance {
+                lang: LanguageTag::en(),
+                text: "the dog entered the forest".to_string(),
+            })
+            .expect("baseline step ok");
+
+        let tmp_dir = std::env::temp_dir().join(format!("noema_m65b_snap_{}", std::process::id()));
+        let pre_dir = tmp_dir.join("pre");
+        let post_dir = tmp_dir.join("post");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        crate::save_live_session(&engine, &pre_dir).expect("save pre-eval session");
+        let pre_hash = canonical_engine_state_hash(&engine);
+        let pre_grammar: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(pre_dir.join("grammar_rules.json")).expect("read pre grammar"),
+        )
+        .expect("parse pre grammar");
+        let pre_learner: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(pre_dir.join("language_learner.json")).expect("read pre learner"),
+        )
+        .expect("parse pre learner");
+
+        let eval_cfg = EvalConfig {
+            include_perceptual: false,
+            include_external: false,
+            include_extended: false,
+            include_frontier: false,
+            ..EvalConfig::default()
+        };
+        let report = run_cognitive_eval(&mut engine, &eval_cfg).expect("cognitive eval ok");
+        assert!(report.composite_score.is_finite());
+
+        crate::save_live_session(&engine, &post_dir).expect("save post-eval session");
+        let post_hash = canonical_engine_state_hash(&engine);
+        let post_grammar: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(post_dir.join("grammar_rules.json")).expect("read post grammar"),
+        )
+        .expect("parse post grammar");
+        let post_learner: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(post_dir.join("language_learner.json")).expect("read post learner"),
+        )
+        .expect("parse post learner");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert_eq!(
+            pre_hash, post_hash,
+            "canonical CognitiveEngine state hash must be identical after eval snapshot rollback"
+        );
+        assert_eq!(pre_grammar, post_grammar);
+        assert_eq!(pre_learner, post_learner);
+    }
+
+    #[test]
+    fn eval_runs_cleanly_without_train_dir() {
+        let device = Device::flex();
+        device.seed(23);
+        let cfg = WorkspaceConfig {
+            num_slots: 4,
+            ..Default::default()
+        };
+        let model = WorkspaceModel::new(&cfg, &device);
+        let mem = seed_english_lexicon(cfg.dim);
+        let mut engine = CognitiveEngine::new(model, mem, cfg, device);
+
+        let isolated_root =
+            std::env::temp_dir().join(format!("noema_m65b_no_train_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&isolated_root);
+        let eval_dir = isolated_root.join("eval");
+        std::fs::create_dir_all(&eval_dir).expect("create isolated eval dir");
+        // Deliberately DO NOT create `isolated_root/train` or `isolated_root/cache/datasets`.
+
+        let eval_cfg = EvalConfig {
+            data_root: isolated_root.clone(),
+            benchmarks_dir: eval_dir,
+            include_perceptual: true,
+            include_external: true,
+            include_extended: true,
+            include_frontier: true,
+            ..EvalConfig::default()
+        };
+        let report = run_cognitive_eval(&mut engine, &eval_cfg)
+            .expect("eval should run cleanly even when train/ is completely absent");
+        let _ = std::fs::remove_dir_all(&isolated_root);
+
+        assert!(report.composite_score.is_finite());
+        assert!(!isolated_root.join("train").exists());
     }
 }
 

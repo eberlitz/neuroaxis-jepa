@@ -818,23 +818,15 @@ pub fn try_contradict_typed_relation_with_grammar(
         return None;
     }
 
-    let is_pt = lang.as_str() == "pt";
-    let is_en = lang.as_str() == "en";
-    let summary = if is_pt {
-        format!(
-            "memória atualizada: removida relação '{subj_surface} {} {tgt_surface}'.",
-            rel_kind.label_pt()
-        )
-    } else if is_en {
-        format!(
-            "updated memory: removed '{subj_surface} {} {tgt_surface}'.",
-            rel_kind.label_en()
-        )
+    let pat = grammar
+        .best_relation_pattern_for(lang, rel_kind, false)
+        .or_else(|| grammar.best_relation_pattern_for(lang, rel_kind, true))
+        .unwrap_or_else(|| format!("{rel_kind:?}"));
+    let summary = if let Some(tmpl) = grammar.status_phrase(lang, "contradiction_updated") {
+        tmpl.replace("{subj}", &subj_surface)
+            .replace("{rel}", &pat)
+            .replace("{tgt}", &tgt_surface)
     } else {
-        let pat = grammar
-            .best_relation_pattern_for(lang, rel_kind, true)
-            .or_else(|| grammar.best_relation_pattern_for(lang, rel_kind, false))
-            .unwrap_or_else(|| format!("{rel_kind:?}"));
         format!("{subj_surface} {pat} {tgt_surface}")
     };
     Some(TypedRelationContradiction {

@@ -127,10 +127,26 @@ pub fn load_wiki_jsonl_split(
     max_articles: usize,
     holdout_mod: usize,
 ) -> Result<(Vec<String>, Vec<String>), WorkspaceError> {
+    load_wiki_jsonl_articles(path, max_articles, Some(holdout_mod))
+}
+
+/// Loads all sentences from an already-split Wikipedia JSONL shard (`train` OR `eval`)
+/// up to `max_articles` without further modulo holdout splitting.
+pub fn load_wiki_jsonl_all(
+    path: &Path,
+    max_articles: usize,
+) -> Result<Vec<String>, WorkspaceError> {
+    Ok(load_wiki_jsonl_articles(path, max_articles, None)?.0)
+}
+
+fn load_wiki_jsonl_articles(
+    path: &Path,
+    max_articles: usize,
+    holdout_mod: Option<usize>,
+) -> Result<(Vec<String>, Vec<String>), WorkspaceError> {
     let file = File::open(path)
         .map_err(|e| WorkspaceError::Store(format!("failed opening {}: {e}", path.display())))?;
     let reader = BufReader::new(file);
-    let mod_n = holdout_mod.max(2);
     let mut train_sents = Vec::new();
     let mut eval_sents = Vec::new();
     let mut articles = 0usize;
@@ -149,7 +165,7 @@ pub fn load_wiki_jsonl_split(
         let Some(text) = val.get("text").and_then(|v| v.as_str()) else {
             continue;
         };
-        let is_eval = articles.is_multiple_of(mod_n);
+        let is_eval = holdout_mod.is_some_and(|m| articles.is_multiple_of(m.max(2)));
         let dst = if is_eval {
             &mut eval_sents
         } else {
@@ -372,13 +388,25 @@ fn resolve_token_in_lang(
     lang: &LanguageTag,
     tok: &str,
 ) -> Option<ConceptId> {
-    if let Some(&(cid, _)) = memory.resolve_lexeme(lang, tok).first() {
-        return Some(memory.canonical_id(cid));
+    for &(cid, _) in &memory.resolve_lexeme(lang, tok) {
+        let canon = memory.canonical_id(cid);
+        if memory
+            .concept(canon)
+            .is_some_and(|n| !n.provisional && !n.nameless)
+        {
+            return Some(canon);
+        }
     }
-    learner
-        .resolve_with_discovered_morphology(memory, lang, tok)
-        .first()
-        .map(|&(cid, _)| memory.canonical_id(cid))
+    for (cid, _) in learner.resolve_with_discovered_morphology(memory, lang, tok) {
+        let canon = memory.canonical_id(cid);
+        if memory
+            .concept(canon)
+            .is_some_and(|n| !n.provisional && !n.nameless)
+        {
+            return Some(canon);
+        }
+    }
+    None
 }
 
 /// Language-agnostic unsupervised L3 immersion orchestrator (`M65`).

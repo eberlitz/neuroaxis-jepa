@@ -29,8 +29,8 @@ use noema_grounding::{
     VOCODER_BLOCK_SIZE, VOCODER_COND_DIM, VOCODER_INTENT_ANSWER,
     VOCODER_INTENT_ASK_CLARIFICATION, VOCODER_INTENT_EXPRESS_JOY, VOCODER_INTENT_EXPRESS_PAIN,
     VOCODER_INTENT_NARRATIVE, VOCODER_INTENT_REFUSAL, VOCODER_INTENT_REPORT_FACT,
-    VOCODER_INTENT_STATEMENT, VOCODER_LANG_EN, VOCODER_LANG_PT, VOCODER_MAX_COPY_SLOTS,
-    VOCODER_MAX_SLOTS, VocoderOptimizerKind, build_vocoder_cond_vec,
+    VOCODER_INTENT_STATEMENT, VOCODER_LANG_EN, VOCODER_LANG_OTHER, VOCODER_LANG_PT,
+    VOCODER_MAX_COPY_SLOTS, VOCODER_MAX_SLOTS, VocoderOptimizerKind, build_vocoder_cond_vec,
 };
 use noema_memory::AssociativeMemory;
 
@@ -911,18 +911,19 @@ pub fn train_text_vocoder(
     };
     let ws_slots = ws_model.num_slots().min(VOCODER_MAX_SLOTS);
 
-    // 2. Collect leak-free bilingual + multi-block + Plane-3 copy documents.
-    let wiki_en_path = datasets_root.join("text").join("simplewiki_en.jsonl");
-    let wiki_pt_path = datasets_root.join("text").join("ptwiki_pt.jsonl");
-    let stories_path = datasets_root.join("text").join("tinystories_valid.txt");
+    // 2. Collect leak-free multilingual + multi-block + Plane-3 copy documents dynamically.
+    let text_dir = datasets_root.join("text");
+    let stories_path = text_dir.join("tinystories_valid.txt");
 
-    let mut docs = load_wiki_docs(&wiki_en_path, VOCODER_LANG_EN, true, cfg.max_wiki_en);
-    docs.extend(load_wiki_docs(
-        &wiki_pt_path,
-        VOCODER_LANG_PT,
-        false,
-        cfg.max_wiki_pt,
-    ));
+    let mut docs = Vec::new();
+    for (lang_tag, wiki_path) in noema_ingest::discover_text_shards_in_dir(&text_dir) {
+        let (lang_id, skip_mod10_zero, limit) = match lang_tag.as_str() {
+            "en" => (VOCODER_LANG_EN, true, cfg.max_wiki_en),
+            "pt" => (VOCODER_LANG_PT, false, cfg.max_wiki_pt),
+            _ => (VOCODER_LANG_OTHER, false, cfg.max_wiki_pt),
+        };
+        docs.extend(load_wiki_docs(&wiki_path, lang_id, skip_mod10_zero, limit));
+    }
     docs.extend(load_tinystories_docs(&stories_path, cfg.max_stories));
     docs.extend(build_grounded_bilingual_and_copy_docs(
         memory,

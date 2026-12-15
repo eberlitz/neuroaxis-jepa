@@ -77,6 +77,7 @@ fn main() -> ExitCode {
         "train-rim" => run_train_rim(&args[2..]),
         "rim-ablation" => run_rim_ablation(&args[2..]),
         "train-pt" => run_train_pt(&args[2..]),
+        "train-language" => run_train_language(&args[2..]),
         "train-policy" => run_train_policy(&args[2..]),
         "train-speech" => run_train_speech(&args[2..]),
         "train-router" => run_train_router(&args[2..]),
@@ -173,6 +174,7 @@ fn print_usage() {
     println!("  noema train-rim [--epochs N] [--concepts M]        Train 4 competitive RIM specialists + zero-shot benchmark");
     println!("  noema rim-ablation [--concepts M]                  Run controlled RIM counterfactual swap & workspace_write=0 ablation");
     println!("  noema train-pt [--concepts M]                      Portuguese 2nd-language curriculum & bilingual frame learner");
+    println!("  noema train-language --lang <TAG> [--corpus PATH] [--wordnet PATH] [--session DIR] [--out-dir DIR] Train/induce modular language artifacts cleanly (zero .bpk writes)");
     println!("  noema train-policy [--epochs N] [--concepts M]     Train Active Inference Actor-Critic policy head");
     println!("  noema train-speech [--epochs N] [--concepts M]     Train Neural Speech Decoder (Broca's Area)");
     println!("  noema train-router [--epochs N] [--concepts M]     Train Sparse Multi-Decoder OutputRouter (M22)");
@@ -6765,7 +6767,7 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
     let mut curriculum_sources = Vec::new();
     if enable_curriculum {
         let datasets_dir = curriculum_dir_arg
-            .unwrap_or_else(|| data_root.join("cache").join("datasets"));
+            .unwrap_or_else(|| noema_ingest::resolve_train_dir(&data_root));
         let docs_dir = tech_docs_arg.or_else(default_repo_docs_dir);
         curriculum_sources =
             discover_curriculum_sources(&datasets_dir, docs_dir.as_deref(), max_per_source);
@@ -6918,7 +6920,7 @@ fn run_curriculum_demo(args: &[String]) -> Result<(), String> {
     let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
     let starter = args.iter().any(|a| a == "--starter");
     let data_root = default_data_root();
-    let datasets_dir = data_root.join("cache").join("datasets");
+    let datasets_dir = noema_ingest::resolve_train_dir(&data_root);
     let ckpt_dir = data_root.join("checkpoints");
     let arch_doc = default_repo_docs_dir()
         .map(|d| d.join("ARCHITECTURE.md"))
@@ -6936,7 +6938,7 @@ fn run_curriculum_demo(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("failed counting tech docs items: {e}"))?
         .items
         .len();
-    let expected_total = (5 * items_per_source + tech_items) as u64;
+    let expected_total = (specs.len().saturating_sub(1) * items_per_source + tech_items) as u64;
 
     let root = std::env::temp_dir().join(format!("noema_curriculum_demo_{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
@@ -7069,7 +7071,7 @@ fn run_curriculum_demo(args: &[String]) -> Result<(), String> {
 
     println!("\n=== Milestone 19 Continuous Multimodal Curriculum Summary ===");
     println!(
-        "2-phase interleaved study finished in {:.2}s | streams={} (SimpleWiki EN, COCO val2017, PtWiki PT, ESC-50 Audio, TinyStories, ARCHITECTURE.md)",
+        "2-phase interleaved study finished in {:.2}s | streams={} (Flickr30k train, ESC-50 Folds 1-4, TinyStories, ARCHITECTURE.md, discovered *_<lang>.jsonl)",
         t_boot.elapsed().as_secs_f64(),
         specs.len()
     );
@@ -8820,7 +8822,7 @@ fn run_train_encoders(args: &[String]) -> Result<(), String> {
 
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
-    let datasets_dir = cache_dir.join("datasets");
+    let datasets_dir = noema_ingest::resolve_train_dir(&data_root);
     let ckpt_dir = data_root.join("checkpoints");
     let ground_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
     let vision_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
@@ -9123,7 +9125,7 @@ fn run_train_encoders_m28(args: &[String]) -> Result<(), String> {
 
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
-    let datasets_dir = cache_dir.join("datasets");
+    let datasets_dir = noema_ingest::resolve_train_dir(&data_root);
     let ckpt_dir = data_root.join("checkpoints");
     let ground_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
     let vision_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
@@ -9504,7 +9506,7 @@ fn run_encoders_demo(args: &[String]) -> Result<(), String> {
     let max_coco = parse_usize_flag(args, "--max-coco", 1000)?;
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
-    let datasets_dir = cache_dir.join("datasets");
+    let datasets_dir = noema_ingest::resolve_train_dir(&data_root);
     let ckpt_dir = data_root.join("checkpoints");
     let ground_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
     let vision_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
@@ -11102,7 +11104,7 @@ fn run_eval(args: &[String]) -> Result<(), String> {
     let skip_frontier = args.iter().any(|a| a == "--skip-frontier");
     let benchmarks_dir = parse_string_flag(args, "--benchmarks-dir")?
         .map(PathBuf::from)
-        .unwrap_or_else(|| data_root.join("cache").join("benchmarks"));
+        .unwrap_or_else(|| noema_ingest::resolve_eval_dir(&data_root));
     let max_sugarcrepe_override = parse_string_flag(args, "--max-sugarcrepe")?
         .map(|s| {
             s.parse::<usize>()
@@ -11385,9 +11387,267 @@ fn run_hydrate_pt(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_train_language(args: &[String]) -> Result<(), String> {
+    use noema_grounding::hydrate_openwordnet_lang;
+    use noema_ingest::{OpenWordNetPt, discover_train_text_shards};
+    use noema_workspace::{
+        CognitiveEngine, GrammarRuleStore, L3ImmersionConfig, LanguageSelfLearner,
+        SyntacticFrameLearner, load_wiki_jsonl_all, save_live_session,
+    };
+
+    let raw_lang = parse_string_flag(args, "--lang")?
+        .ok_or_else(|| "missing required `--lang <TAG>` (e.g. `--lang en`, `--lang pt`, `--lang es`)".to_string())?;
+    let lang_clean = raw_lang.trim().to_lowercase();
+    if lang_clean.is_empty() || !lang_clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(format!("invalid language tag '{raw_lang}'"));
+    }
+    let lang = LanguageTag::new(lang_clean.clone());
+
+    let corpus_override = parse_string_flag(args, "--corpus")?.map(PathBuf::from);
+    let wordnet_override = parse_string_flag(args, "--wordnet")?.map(PathBuf::from);
+    let session_override = parse_string_flag(args, "--session")?.map(PathBuf::from);
+    let out_dir_override = parse_string_flag(args, "--out-dir")?.map(PathBuf::from);
+    let max_articles = parse_usize_flag(args, "--max-articles", 2000)?.max(1);
+    let starter = args.iter().any(|a| a == "--starter");
+
+    let data_root = default_data_root();
+    let out_dir = out_dir_override.unwrap_or_else(|| data_root.join("checkpoints"));
+    let read_session_dir = session_override
+        .clone()
+        .unwrap_or_else(|| data_root.join("sessions").join("live"));
+
+    let t0 = Instant::now();
+    let cpu_device = Device::flex();
+    let infer_device = cpu_device.clone().without_autodiff();
+
+    // Load grounded AssociativeMemory read-only (NEVER writes to `sessions/live` unless `--session` was explicit!).
+    let (mem, mem_origin) = if let Some((m, _)) = load_live_session(&read_session_dir)
+        .map_err(|e| format!("failed reading session '{}': {e}", read_session_dir.display()))?
+    {
+        (m, format!("session:{}", read_session_dir.display()))
+    } else if !starter {
+        let grounding_ckpt = data_root
+            .join("checkpoints")
+            .join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+        if grounding_ckpt.is_file() {
+            let (m, _) = load_or_hydrate_cached_memory(
+                &data_root.join("cache"),
+                &grounding_ckpt,
+                DEFAULT_INTERACTIVE_CONCEPTS,
+                &infer_device,
+            )
+            .map_err(|e| format!("cached memory hydration failed: {e}"))?;
+            (m, "cached_grounding".to_string())
+        } else {
+            (
+                seed_english_lexicon(DEFAULT_CONCEPT_DIM),
+                "starter_lexicon".to_string(),
+            )
+        }
+    } else {
+        (
+            seed_english_lexicon(DEFAULT_CONCEPT_DIM),
+            "starter_lexicon".to_string(),
+        )
+    };
+
+    let dim = mem.dim();
+    let grammar_out_path = out_dir.join(format!("grammar_rules_{dim}d.json"));
+    let learner_out_path = out_dir.join(format!("language_learner_{dim}d.json"));
+    let frame_out_path = out_dir.join(format!("frame_learner_{dim}d.json"));
+    let legacy_frame_path = out_dir.join("frame_learner_bilingual.json");
+
+    let grammar_store = GrammarRuleStore::load_checkpoint_or_bootstrap(&grammar_out_path);
+    let lang_learner = if learner_out_path.is_file() {
+        LanguageSelfLearner::load_json(&learner_out_path)
+            .unwrap_or_else(|_| LanguageSelfLearner::new(1.0))
+    } else {
+        LanguageSelfLearner::new(1.0)
+    };
+    let frame_learner = if frame_out_path.is_file() {
+        SyntacticFrameLearner::load_json(&frame_out_path).unwrap_or_default()
+    } else if legacy_frame_path.is_file() {
+        SyntacticFrameLearner::load_json(&legacy_frame_path).unwrap_or_default()
+    } else {
+        SyntacticFrameLearner::new()
+    };
+
+    let ws_cfg = WorkspaceConfig {
+        num_slots: 8,
+        dim,
+        memory_decay: 0.05,
+        ..Default::default()
+    };
+    // Fresh lightweight CPU workspace ONLY for language artifact training — NEVER saves `.bpk` files!
+    let ws_model = WorkspaceModel::new(&ws_cfg, &infer_device);
+    let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg, cpu_device)
+        .with_grammar_rules(grammar_store)
+        .with_frame_learner(frame_learner);
+    *engine.language_learner_mut() = lang_learner;
+
+    // Optional OMW `.tab` lexicon hydration for `lang`.
+    let mut wordnet_bound = 0usize;
+    if let Some(wn_path) = wordnet_override {
+        if !wn_path.is_file() {
+            return Err(format!("missing --wordnet file '{}'", wn_path.display()));
+        }
+        let omw = OpenWordNetPt::load(&wn_path)
+            .map_err(|e| format!("failed loading WordNet '{}': {e}", wn_path.display()))?;
+        let rep = hydrate_openwordnet_lang(engine.memory_mut(), &omw, &lang);
+        wordnet_bound = rep.pt_lemmas_bound;
+    }
+
+    // Collect training sentences from `--corpus` or automatic train-dir shard discovery (`data/train/text/*_<lang>.jsonl`).
+    let mut train_sentences: Vec<String> = Vec::new();
+    let mut corpus_sources: Vec<String> = Vec::new();
+    if let Some(ref cp) = corpus_override {
+        if !cp.is_file() {
+            return Err(format!("missing --corpus file '{}'", cp.display()));
+        }
+        if cp.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            let sents = load_wiki_jsonl_all(cp, max_articles)
+                .map_err(|e| format!("failed reading JSONL corpus '{}': {e}", cp.display()))?;
+            train_sentences.extend(sents);
+        } else {
+            let raw = fs::read_to_string(cp)
+                .map_err(|e| format!("failed reading text corpus '{}': {e}", cp.display()))?;
+            for seg in raw.split(['.', '!', '?', ';', '\n']) {
+                let s = seg.trim();
+                if s.len() >= 12 && s.len() <= 240 {
+                    train_sentences.push(s.to_string());
+                }
+            }
+        }
+        corpus_sources.push(cp.display().to_string());
+    } else {
+        for (shard_lang, shard_path) in discover_train_text_shards(&data_root) {
+            if shard_lang == lang {
+                if let Ok(sents) = load_wiki_jsonl_all(&shard_path, max_articles) {
+                    train_sentences.extend(sents);
+                    corpus_sources.push(shard_path.display().to_string());
+                }
+            }
+        }
+    }
+
+    let rules_before = engine.grammar_rules().rules_for_lang(&lang).len();
+    let candidates: Vec<_> = engine
+        .memory()
+        .concept_order()
+        .iter()
+        .copied()
+        .filter(|&cid| !engine.memory().is_nameless(cid))
+        .take(4000)
+        .collect();
+
+    let immersion_rep = if !train_sentences.is_empty() && !candidates.is_empty() {
+        let corpus_cap = train_sentences.len().min(6000);
+        let cfg = L3ImmersionConfig::for_lang(lang.clone());
+        Some(
+            engine
+                .immerse_l3_corpus(
+                    &lang,
+                    &train_sentences[..corpus_cap],
+                    &candidates,
+                    &[],
+                    &cfg,
+                )
+                .map_err(|e| format!("corpus immersion failed for '{}': {e}", lang.as_str()))?,
+        )
+    } else {
+        None
+    };
+
+    let frame_cap = train_sentences.len().min(1500);
+    let mut frame_examples = 0usize;
+    let mut frame_acc = 0.0f32;
+    if frame_cap > 0 {
+        let sample_slice = train_sentences[..frame_cap].to_vec();
+        let mut fl = engine.frame_learner().clone();
+        let frep = fl.train_from_corpus(&lang, engine.memory(), &sample_slice, 5);
+        frame_examples = frep.examples;
+        frame_acc = frep.train_accuracy;
+        engine = engine.with_frame_learner(fl);
+    }
+
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("failed creating out-dir '{}': {e}", out_dir.display()))?;
+    engine
+        .grammar_rules()
+        .save_json(&grammar_out_path)
+        .map_err(|e| format!("failed saving grammar rules '{}': {e}", grammar_out_path.display()))?;
+    engine
+        .language_learner()
+        .save_json(&learner_out_path)
+        .map_err(|e| format!("failed saving language learner '{}': {e}", learner_out_path.display()))?;
+    engine
+        .frame_learner()
+        .save_json(&frame_out_path)
+        .map_err(|e| format!("failed saving frame learner '{}': {e}", frame_out_path.display()))?;
+
+    if let Some(ref explicit_sess) = session_override {
+        if wordnet_bound > 0 {
+            save_live_session(&engine, explicit_sess)
+                .map_err(|e| format!("failed saving session '{}': {e}", explicit_sess.display()))?;
+        } else {
+            fs::create_dir_all(explicit_sess)
+                .map_err(|e| format!("failed creating session dir '{}': {e}", explicit_sess.display()))?;
+            engine
+                .grammar_rules()
+                .save_json(&explicit_sess.join("grammar_rules.json"))
+                .map_err(|e| format!("failed saving session grammar rules: {e}"))?;
+            engine
+                .language_learner()
+                .save_json(&explicit_sess.join("language_learner.json"))
+                .map_err(|e| format!("failed saving session language learner: {e}"))?;
+            engine
+                .frame_learner()
+                .save_json(&explicit_sess.join("frame_learner.json"))
+                .map_err(|e| format!("failed saving session frame learner: {e}"))?;
+        }
+    }
+
+    let rules_after = engine.grammar_rules().rules_for_lang(&lang).len();
+    let suffixes = engine.grammar_rules().morphology_suffixes_for(&lang);
+    println!("=== M65b Modular Language Training ('{}') ===", lang.as_str());
+    println!("  memory_source:      {mem_origin} ({} concepts)", engine.memory().concept_count());
+    println!("  corpus_sources:     {:?} ({} sentences)", corpus_sources, train_sentences.len());
+    if wordnet_bound > 0 {
+        println!("  wordnet_bound:      {wordnet_bound} lemmas");
+    }
+    if let Some(ref rep) = immersion_rep {
+        println!(
+            "  immersion:          cognate_pivots={} | vecmap_aligned={} | grammar=+{}/{} rules (dets={}, rels={}, neg={})",
+            rep.perceptual_pivots_bound,
+            rep.vecmap.total_newly_bound,
+            rules_after.saturating_sub(rules_before),
+            rules_after,
+            rep.grammar.determiners,
+            rep.grammar.positive_relation_patterns,
+            rep.grammar.negation_cues
+        );
+    } else {
+        println!("  grammar_rules:      {rules_after} rules (no matching corpus shards)");
+    }
+    println!(
+        "  frame_learner:      {} examples (train_acc={:.1}%)",
+        frame_examples,
+        frame_acc * 100.0
+    );
+    println!("  morphology_suffixes: {:?}", suffixes);
+    println!(
+        "  saved_artifacts:    {}, {}, {} (zero .bpk writes; {:.2}s)",
+        grammar_out_path.display(),
+        learner_out_path.display(),
+        frame_out_path.display(),
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
 fn run_shadow_read(args: &[String]) -> Result<(), String> {
     use noema_ingest::curriculum::{CurriculumItem, read_tinystories_chunk, read_wiki_jsonl_chunk};
-    use noema_workspace::{merge_shadow_summary_in_sleep, shadow_read_text_shards};
+    use noema_workspace::{merge_shadow_summary_in_sleep, shadow_read_text_shards_with_grammar};
 
     let data_root = default_data_root();
     let session_dir = parse_string_flag(args, "--session")?
@@ -11460,7 +11720,12 @@ fn run_shadow_read(args: &[String]) -> Result<(), String> {
     engine.set_host_fast_path(true);
 
     let t_shard = Instant::now();
-    let summary = shadow_read_text_shards(engine.memory(), &docs, workers);
+    let summary = shadow_read_text_shards_with_grammar(
+        engine.memory(),
+        &docs,
+        workers,
+        engine.grammar_rules(),
+    );
     let shard_secs = t_shard.elapsed().as_secs_f64();
 
     let rb_before = engine.retention_rollbacks();
@@ -13950,7 +14215,7 @@ fn run_train_text_encoder(args: &[String]) -> Result<(), String> {
     let device = Device::default();
     let infer_device = device.clone().without_autodiff();
     let ckpt_dir = data_root.join("checkpoints");
-    let datasets_root = data_root.join("cache").join("datasets");
+    let datasets_root = noema_ingest::resolve_train_dir(&data_root);
     let session_dir = data_root.join("sessions").join("live");
     let memory = if let Some((mem, _)) = load_live_session(&session_dir)
         .map_err(|e| format!("failed loading live session '{}': {e}", session_dir.display()))?
@@ -15373,7 +15638,7 @@ fn run_soak_live(args: &[String]) -> Result<(), String> {
     let unthrottled = args.iter().any(|a| a == "--unthrottled") || target_epochs >= 10_000;
 
     let data_root = default_data_root();
-    let datasets_dir = data_root.join("cache").join("datasets");
+    let datasets_dir = noema_ingest::resolve_train_dir(&data_root);
     let ckpt_dir = data_root.join("checkpoints");
     let arch_doc = default_repo_docs_dir()
         .map(|d| d.join("ARCHITECTURE.md"))
@@ -16458,7 +16723,7 @@ fn run_train_plausibility(args: &[String]) -> Result<(), String> {
 
     let live_session_dir = data_root.join("sessions").join("live");
     let ckpt_dir = data_root.join("checkpoints");
-    let datasets_root = data_root.join("cache").join("datasets");
+    let datasets_root = noema_ingest::resolve_train_dir(&data_root);
     let memory = if let Some((mem, _)) = load_live_session(&live_session_dir)
         .map_err(|e| format!("failed loading live session '{}': {e}", live_session_dir.display()))?
     {
@@ -16937,7 +17202,7 @@ fn run_core_v3_bench(_args: &[String]) -> Result<(), String> {
     let ckpt_dir = data_root.join("checkpoints");
     let session_dir = data_root.join("sessions").join("live");
     let robotics_root = data_root.join("cache").join("robotics");
-    let bench_dir = data_root.join("cache").join("benchmarks");
+    let bench_dir = noema_ingest::resolve_eval_dir(&data_root);
 
     let v2_path = ckpt_dir.join(ckpt_name("workspace_jepa", dim));
     let v3_path = ckpt_dir.join(ckpt_name("workspace_jepa_v3", dim));
@@ -17229,7 +17494,7 @@ fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
     let dtype_label = configure_training_dtype(&mut device, use_bf16)?;
     let infer_device = device.clone().without_autodiff();
     let ckpt_dir = data_root.join("checkpoints");
-    let datasets_root = data_root.join("cache").join("datasets");
+    let datasets_root = noema_ingest::resolve_train_dir(&data_root);
     let session_dir = data_root.join("sessions").join("live");
     let memory = if let Some((mem, _)) = load_live_session(&session_dir)
         .map_err(|e| format!("failed loading live session '{}': {e}", session_dir.display()))?
@@ -20155,7 +20420,7 @@ fn run_episodic_mem_bench_cli(args: &[String]) -> Result<(), String> {
         total_episodes,
         ring_cap,
         compression_enabled,
-        bench_dir: data_root.join("cache").join("benchmarks"),
+        bench_dir: noema_ingest::resolve_eval_dir(&data_root),
         ..noema_workspace::EpisodicBenchConfig::default()
     };
 
@@ -20304,7 +20569,7 @@ fn run_train_speech_stream_cli(args: &[String]) -> Result<(), String> {
     let dtype_label = configure_training_dtype(&mut device, use_bf16)?;
     let infer_dev = device.clone().without_autodiff();
     let ckpt_dir = data_root.join("checkpoints");
-    let datasets_root = data_root.join("cache").join("datasets");
+    let datasets_root = noema_ingest::resolve_train_dir(&data_root);
     let session_dir = data_root.join("sessions").join("live");
     let memory = if let Some((mem, _)) = load_live_session(&session_dir)
         .map_err(|e| format!("failed loading live session: {e}"))?
@@ -20392,7 +20657,7 @@ fn run_train_neural_voice_cli(args: &[String]) -> Result<(), String> {
     let mut device = Device::default();
     let dtype_label = configure_training_dtype(&mut device, use_bf16)?;
     let ckpt_dir = data_root.join("checkpoints");
-    let datasets_root = data_root.join("cache").join("datasets");
+    let datasets_root = noema_ingest::resolve_train_dir(&data_root);
     println!(
         "=== M64: Training Neural Flow-Matching Voice (Matcha-TTS OT-CFM + Vocos, dtype={dtype_label}, optim={}, epochs={}) on {:?} ===",
         cfg.optimizer.as_str(),
@@ -20422,7 +20687,7 @@ fn run_m64_bench_cli(args: &[String]) -> Result<(), String> {
     let (device, adapter_desc) = init_strix_halo_gpu()?;
     print_hardware_report(&adapter_desc);
     let ckpt_dir = data_root.join("checkpoints");
-    let datasets_root = data_root.join("cache").join("datasets");
+    let datasets_root = noema_ingest::resolve_train_dir(&data_root);
     let session_dir = data_root.join("sessions").join("live");
     let infer_dev = device.clone().without_autodiff();
     let memory = if let Some((mem, _)) = load_live_session(&session_dir)

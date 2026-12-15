@@ -124,7 +124,7 @@ pub use frame_learner::{
     FrameTrainReport, LanguageFrameModel, SyntacticFrameLearner, TARGET_CATEGORIES,
     extract_frame_features,
 };
-pub use generator::generate_conceptual_response;
+pub use generator::{generate_conceptual_response, generate_conceptual_response_with_grammar};
 pub use grammar_rules::{
     BeliefRevisionTask, DeclarativeGrammarRule, DeepSleepGateConfig, GrammarParseBinding,
     GrammarParseResult, GrammarRuleKind, GrammarRuleStore, GrammaticalCase, PronounReferentClass,
@@ -225,7 +225,8 @@ pub use daemon::{
     DaemonConfig, DaemonMetricSample, DaemonStatus, DaemonStopSummary, NoemaDaemon,
     ShadowShardSummary, StudyJobKind, StudyJobSpec, StudyQueueState,
     merge_shadow_summary_in_sleep, read_metrics_history, select_affective_study_job_index,
-    shadow_read_text_shards, spawn_async_inner_voice_worker, study_jobs_from_curriculum,
+    shadow_read_text_shards, shadow_read_text_shards_with_grammar, spawn_async_inner_voice_worker,
+    study_jobs_from_curriculum,
 };
 pub use discourse::{
     DiscourseMemory, DiscourseNormalized, TechnicalCue, TypedRelationInduction,
@@ -236,7 +237,7 @@ pub use ipc::{IpcClient, IpcEvent, IpcRequest, IpcResponse, IpcServer, IpcSubscr
 pub use l3_immersion::{
     L3GrammarInductionReport, L3ImmersionConfig, L3ImmersionReport, SituatedQaExample,
     SituatedRoleExample, UnsupervisedL3Immersion, load_esc50_train_audio_vectors,
-    load_flickr30k_train_vision_vectors, load_wiki_jsonl_split,
+    load_flickr30k_train_vision_vectors, load_wiki_jsonl_all, load_wiki_jsonl_split,
 };
 pub use l3_immersion_bench::{
     L3LangBenchMetrics, M65BenchReport, print_m65_bench_comparison, print_m65_bench_report,
@@ -267,7 +268,8 @@ pub use speech_decoder::{
     NUM_DISCOURSE_INTENTS, NUM_STYLE_VARIANTS, SPEECH_CUE_DIM, SpeechCueFeatures,
     SpeechDecoderConfig, SpeechDecoderModule, SpeechEpochReport, SpeechEvalReport, SpeechSample,
     SpeechTrainConfig, build_speech_training_dataset, compose_curiosity_question,
-    decode_thought_to_speech, decode_thought_to_speech_with_relations, evaluate_speech_decoder,
+    decode_thought_to_speech, decode_thought_to_speech_with_relations,
+    decode_thought_to_speech_with_relations_and_grammar, evaluate_speech_decoder,
     extract_speech_cues, train_speech_decoder,
 };
 pub use system1::{

@@ -18,6 +18,7 @@ use noema_core::{
 use noema_memory::AssociativeMemory;
 use serde::{Deserialize, Serialize};
 
+use crate::grammar_rules::{GrammarRuleStore, default_grammar_rule_store};
 use crate::model::{WorkspaceError, l2_normalize_rows};
 use crate::qa::MemoryQaResult;
 
@@ -770,6 +771,7 @@ fn build_neural_recall_tail(
     excluded: &[ConceptId],
     concept_query: &[f32],
     recall_gate: f32,
+    grammar: &GrammarRuleStore,
 ) -> String {
     if recalled.is_empty() || recall_gate < 0.35 {
         return String::new();
@@ -808,17 +810,23 @@ fn build_neural_recall_tail(
     if rec_words.is_empty() {
         return String::new();
     }
-    if lang.as_str() == "pt" {
-        format!("; lembrando {}", rec_words.join(", "))
+    let joined = rec_words.join(", ");
+    if let Some(tmpl) = grammar.status_phrase(lang, "recalling") {
+        tmpl.replace("{words}", &joined)
     } else {
-        format!("; recalling {}", rec_words.join(", "))
+        format!("; {joined}")
     }
 }
 
-fn compose_np(noun: Option<&str>, adj: Option<&str>, lang: &LanguageTag) -> Option<String> {
+fn compose_np(
+    noun: Option<&str>,
+    adj: Option<&str>,
+    lang: &LanguageTag,
+    grammar: &GrammarRuleStore,
+) -> Option<String> {
     match (noun, adj) {
         (Some(n), Some(a)) => {
-            if lang.as_str() == "pt" {
+            if grammar.is_post_nominal(lang) {
                 Some(format!("{n} {a}"))
             } else {
                 Some(format!("{a} {n}"))
@@ -940,6 +948,42 @@ pub fn decode_thought_to_speech_with_relations(
     free_energy: f32,
     is_idle: bool,
     reasoning_chain: &[(ConceptId, noema_core::SemanticRelationKind, ConceptId)],
+) -> (String, DecodedSpeechPlan) {
+    decode_thought_to_speech_with_relations_and_grammar(
+        decoder,
+        memory,
+        lang,
+        ws_summary,
+        ctx_state,
+        active,
+        recalled,
+        epoch_actions,
+        qa_answer,
+        surprise,
+        free_energy,
+        is_idle,
+        reasoning_chain,
+        default_grammar_rule_store(),
+    )
+}
+
+/// Decodes thought state into speech parameterized by an explicit [`GrammarRuleStore`] (`M65b`).
+#[allow(clippy::too_many_arguments)]
+pub fn decode_thought_to_speech_with_relations_and_grammar(
+    decoder: &HostSpeechDecoderCache,
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    ws_summary: &[f32],
+    ctx_state: &[f32],
+    active: &[(ConceptId, String, f32)],
+    recalled: &[(ConceptId, String, f32)],
+    epoch_actions: &[CognitiveAction],
+    qa_answer: Option<&MemoryQaResult>,
+    surprise: f32,
+    free_energy: f32,
+    is_idle: bool,
+    reasoning_chain: &[(ConceptId, noema_core::SemanticRelationKind, ConceptId)],
+    grammar: &GrammarRuleStore,
 ) -> (String, DecodedSpeechPlan) {
     let cues = extract_speech_cues(
         memory,
@@ -1175,6 +1219,7 @@ pub fn decode_thought_to_speech_with_relations(
                     &chain_ids,
                     &plan.concept_query,
                     recall_gate,
+                    grammar,
                 )
             } else {
                 String::new()
@@ -1217,6 +1262,7 @@ pub fn decode_thought_to_speech_with_relations(
             &[*subject, *target],
             &plan.concept_query,
             recall_gate,
+            grammar,
         );
         let rel_lbl = if is_pt {
             relation.label_pt()
@@ -1245,6 +1291,7 @@ pub fn decode_thought_to_speech_with_relations(
             &[*assigned_id],
             &plan.concept_query,
             recall_gate,
+            grammar,
         );
         let text = if is_pt {
             match plan.style_variant % 2 {
@@ -1285,6 +1332,7 @@ pub fn decode_thought_to_speech_with_relations(
             &[*concept],
             &plan.concept_query,
             recall_gate,
+            grammar,
         );
         let text = if is_pt {
             format!(
@@ -1351,6 +1399,7 @@ pub fn decode_thought_to_speech_with_relations(
             &excl,
             &plan.concept_query,
             recall_gate,
+            grammar,
         );
         let node = memory.concept(*assigned_id);
         let is_provisional = node.map(|c| c.provisional).unwrap_or(false);
@@ -1431,6 +1480,7 @@ pub fn decode_thought_to_speech_with_relations(
             &active_ids,
             &plan.concept_query,
             recall_gate,
+            grammar,
         );
         let text = if is_pt {
             format!(
@@ -1539,6 +1589,7 @@ pub fn decode_thought_to_speech_with_relations(
         &active_ids,
         &plan.concept_query,
         recall_gate,
+        grammar,
     );
     let include_adj = plan.slot_gates[2] >= 0.30;
     let rel_suffix = relation_hint
@@ -1567,7 +1618,12 @@ pub fn decode_thought_to_speech_with_relations(
             let adj_opt = include_adj
                 .then(|| adj.as_ref().map(|(_, s)| s.as_str()))
                 .flatten();
-            if let Some(np) = compose_np(loc_or_obj.as_ref().map(|(_, s)| s.as_str()), adj_opt, lang)
+            if let Some(np) = compose_np(
+                loc_or_obj.as_ref().map(|(_, s)| s.as_str()),
+                adj_opt,
+                lang,
+                grammar,
+            )
             {
                 parts.push(np);
             }
@@ -1580,7 +1636,12 @@ pub fn decode_thought_to_speech_with_relations(
     let adj_opt = include_adj
         .then(|| adj.as_ref().map(|(_, s)| s.as_str()))
         .flatten();
-    let head_np = compose_np(loc_or_obj.as_ref().map(|(_, s)| s.as_str()), adj_opt, lang)
+    let head_np = compose_np(
+        loc_or_obj.as_ref().map(|(_, s)| s.as_str()),
+        adj_opt,
+        lang,
+        grammar,
+    )
         .or_else(|| subj.map(|(_, s)| s));
 
     if let Some(np) = head_np {

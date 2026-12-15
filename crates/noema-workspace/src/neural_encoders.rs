@@ -1201,7 +1201,11 @@ pub struct CocoValDataset {
 impl CocoValDataset {
     /// Loads up to `max_images` decoded natural photos from `{dataset_root}/coco2017`.
     pub fn load(dataset_root: &Path, max_images: usize) -> Result<Self, WorkspaceError> {
-        let coco_dir = dataset_root.join("coco2017");
+        Self::load_coco_dir(&dataset_root.join("coco2017"), max_images)
+    }
+
+    /// Loads up to `max_images` decoded natural photos directly from a `coco2017` directory.
+    pub fn load_coco_dir(coco_dir: &Path, max_images: usize) -> Result<Self, WorkspaceError> {
         let ann_path = coco_dir.join("annotations").join("captions_val2017.json");
         let img_dir = coco_dir.join("val2017");
         let json_str = fs::read_to_string(&ann_path).map_err(|e| {
@@ -1287,9 +1291,17 @@ pub struct Esc50Dataset {
 }
 
 impl Esc50Dataset {
-    /// Loads ESC-50 clips from `{dataset_root}/esc50`.
+    /// Loads ESC-50 clips from `{dataset_root}/esc50` (both Folds 1-4 train and Fold 5 test).
     pub fn load(dataset_root: &Path) -> Result<Self, WorkspaceError> {
-        let esc_dir = dataset_root.join("esc50");
+        Self::load_esc50_dir(&dataset_root.join("esc50"), false)
+    }
+
+    /// Loads strictly held-out Fold 5 clips directly from `esc_dir` (zero dependency on Folds 1-4 WAVs).
+    pub fn load_eval_only_dir(esc_dir: &Path) -> Result<Self, WorkspaceError> {
+        Self::load_esc50_dir(esc_dir, true)
+    }
+
+    fn load_esc50_dir(esc_dir: &Path, eval_only: bool) -> Result<Self, WorkspaceError> {
         let csv_path = esc_dir.join("meta").join("esc50.csv");
         let audio_dir = esc_dir.join("audio");
         let raw_csv = fs::read_to_string(&csv_path).map_err(|e| {
@@ -1318,6 +1330,9 @@ impl Esc50Dataset {
             let category = cols[3].trim().replace('_', " ");
             cat_map.entry(target).or_insert_with(|| category.clone());
 
+            if eval_only && fold != 5 {
+                continue;
+            }
             let audio_path = audio_dir.join(&filename);
             let (samples, sr) = read_wav_mono(&audio_path)?;
             let mel_40x64 = waveform_to_log_mel_40x64(&samples, sr);
@@ -1346,7 +1361,12 @@ impl Esc50Dataset {
                 *slot = name;
             }
         }
-        if train.is_empty() || test.is_empty() || categories.iter().any(|c| c.is_empty()) {
+        let split_incomplete = if eval_only {
+            test.is_empty()
+        } else {
+            train.is_empty() || test.is_empty()
+        };
+        if split_incomplete || categories.iter().any(|c| c.is_empty()) {
             return Err(WorkspaceError::InvalidConfig(
                 "ESC-50 dataset produced incomplete splits or class labels".to_string(),
             ));
@@ -2846,7 +2866,23 @@ impl SpeechCommandsDataset {
         max_train_per_class: usize,
         max_test_per_class: usize,
     ) -> Result<Self, WorkspaceError> {
-        let sc_dir = dataset_root.join("speech_commands_v2");
+        Self::load_sc_dir(&dataset_root.join("speech_commands_v2"), max_train_per_class, max_test_per_class)
+    }
+
+    /// Loads strictly the official `testing_list.txt` held-out split directly from `sc_dir`
+    /// (`M65b`, zero dependency on train WAVs).
+    pub fn load_eval_only_dir(
+        sc_dir: &Path,
+        max_test_per_class: usize,
+    ) -> Result<Self, WorkspaceError> {
+        Self::load_sc_dir(sc_dir, 0, max_test_per_class)
+    }
+
+    fn load_sc_dir(
+        sc_dir: &Path,
+        max_train_per_class: usize,
+        max_test_per_class: usize,
+    ) -> Result<Self, WorkspaceError> {
         if !sc_dir.is_dir() {
             return Err(WorkspaceError::Store(format!(
                 "missing Speech Commands v2 directory '{}'",
@@ -2857,7 +2893,7 @@ impl SpeechCommandsDataset {
         let val_set = load_split_list_set(&sc_dir.join("validation_list.txt"));
 
         let mut categories: Vec<String> = Vec::new();
-        let entries = fs::read_dir(&sc_dir).map_err(|e| {
+        let entries = fs::read_dir(sc_dir).map_err(|e| {
             WorkspaceError::Store(format!("failed reading '{}': {e}", sc_dir.display()))
         })?;
         for entry in entries.flatten() {

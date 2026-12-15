@@ -1008,7 +1008,16 @@ pub fn hydrate_openwordnet_pt(
     mem: &mut AssociativeMemory,
     own_pt: &OpenWordNetPt,
 ) -> OpenWordNetPtHydrationReport {
-    let pt = LanguageTag::pt();
+    hydrate_openwordnet_lang(mem, own_pt, &LanguageTag::pt())
+}
+
+/// Binds any OMW-formatted `.tab` lexicon directly onto existing WordNet 3.0 `ConceptId`s
+/// under target `lang` without creating any duplicate concepts (`M65b`).
+pub fn hydrate_openwordnet_lang(
+    mem: &mut AssociativeMemory,
+    omw: &OpenWordNetPt,
+    lang: &LanguageTag,
+) -> OpenWordNetPtHydrationReport {
     let mut targets: Vec<(ConceptId, String)> = mem
         .concept_order()
         .iter()
@@ -1025,7 +1034,7 @@ pub fn hydrate_openwordnet_pt(
 
     let mut report = OpenWordNetPtHydrationReport::default();
     for (cid, key) in targets {
-        let Some(lemmas) = own_pt.lemmas_for_synset_key(&key) else {
+        let Some(lemmas) = omw.lemmas_for_synset_key(&key) else {
             continue;
         };
         if lemmas.is_empty() {
@@ -1033,13 +1042,13 @@ pub fn hydrate_openwordnet_pt(
         }
         report.concepts_matched += 1;
 
-        if mem.canonical_label(cid, &pt).is_none() {
+        if mem.canonical_label(cid, lang).is_none() {
             let preferred = lemmas
                 .iter()
                 .find(|l| !l.contains(' ') && l.chars().count() >= 2)
                 .or_else(|| lemmas.first());
             if let Some(pref) = preferred {
-                mem.set_canonical_label(cid, pt.clone(), pref);
+                mem.set_canonical_label(cid, lang.clone(), pref);
                 report.canonical_pt_labels_set += 1;
             }
         }
@@ -1049,7 +1058,7 @@ pub fn hydrate_openwordnet_pt(
             if trimmed.is_empty() || trimmed.chars().count() > 48 {
                 continue;
             }
-            let existing = mem.lookup_lexeme(&pt, trimmed);
+            let existing = mem.lookup_lexeme(lang, trimmed);
             let already_on_cid = existing
                 .map(|hits| hits.iter().any(|&(c, w)| c == cid && w >= 0.80))
                 .unwrap_or(false);
@@ -1066,7 +1075,7 @@ pub fn hydrate_openwordnet_pt(
             } else {
                 0.82
             };
-            mem.bind_lexeme_hebbian(trimmed, pt.clone(), cid, conf);
+            mem.bind_lexeme_hebbian(trimmed, lang.clone(), cid, conf);
             report.pt_lemmas_bound += 1;
         }
     }

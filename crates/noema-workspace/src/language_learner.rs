@@ -951,6 +951,11 @@ impl LanguageSelfLearner {
         self.bound_pivots.get(lang).map_or(0, HashMap::len)
     }
 
+    /// Returns total bound cross-lingual pivots across all languages (`M65b`).
+    pub fn total_bound_pivots(&self) -> usize {
+        self.bound_pivots.values().map(HashMap::len).sum()
+    }
+
     /// Saves `LanguageSelfLearner` state atomically as JSON (serializing tuple-keyed pivot
     /// evidence cleanly via vector encoding for strict JSON compatibility).
     pub fn save_json(&self, path: &Path) -> Result<(), WorkspaceError> {

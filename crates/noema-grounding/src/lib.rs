@@ -33,6 +33,7 @@ pub use code_grammar::{
 };
 pub use conceptnet_hydrate::{
     ConceptNetHydrationConfig, ConceptNetHydrationReport, hydrate_conceptnet_and_collect_features,
+    hydrate_conceptnet_en_pt, hydrate_conceptnet_for_langs,
 };
 pub use contextual_text::{
     CTX_CLS_ID, CTX_MASK_ID, CTX_MAX_SEQ_LEN, CTX_PAD_ID, CTX_SEQ_WITH_CLS, CTX_VOCAB_BUCKETS,
@@ -49,7 +50,8 @@ pub use features::{
 pub use hydrate::{
     DEFAULT_INTERACTIVE_CONCEPTS, MultiSenseExpansionReport, OpenWordNetPtHydrationReport,
     WordNetLexicalRelationsReport, compute_wordnet_anchor_embeddings,
-    expand_wordnet_multisense_coverage, hydrate_grounded_memory, hydrate_openwordnet_pt,
+    expand_wordnet_multisense_coverage, hydrate_grounded_memory, hydrate_openwordnet_lang,
+    hydrate_openwordnet_pt,
     hydrate_wordnet_lexical_relations, load_or_hydrate_cached_memory,
     load_or_hydrate_cached_memory_for_dim,
 };

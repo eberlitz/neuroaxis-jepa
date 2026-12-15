@@ -1,0 +1,233 @@
+#!/usr/bin/env bash
+# Materializes strict TRAINING-ONLY datasets under `<data_root>/train/`:
+#   - Flickr30k `train` split ONLY (`split == "train"`, zero val/test, ZERO coco2017)
+#   - ESC-50 Folds 1-4 ONLY (`fold != 5`, zero Fold 5)
+#   - Speech Commands v2 training WAVs ONLY (strictly excluding `testing_list.txt` & `validation_list.txt`)
+#   - ConceptNet 5.7, WordNet-PT, TinyStories valid
+#   - 80% (`idx % 5 != 0`) train-only Wikipedia JSONL shards (ZERO `*_eval.jsonl`)
+#
+# Usage:
+#   bash scripts/download_train_data.sh [--migrate-from-cache] [--data-root data] [--lang en|pt|es|de]
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+DATA_ROOT="${REPO_ROOT}/data"
+MIGRATE_FROM_CACHE=0
+LANG_FILTER=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --migrate-from-cache)
+            MIGRATE_FROM_CACHE=1
+            shift
+            ;;
+        --data-root)
+            DATA_ROOT="$2"
+            shift 2
+            ;;
+        --lang)
+            LANG_FILTER="$2"
+            shift 2
+            ;;
+        -h|--help)
+            sed -n '2,12p' "$0"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+CACHE_DS="${DATA_ROOT}/cache/datasets"
+TRAIN_DIR="${DATA_ROOT}/train"
+
+if [[ "${MIGRATE_FROM_CACHE}" -eq 0 ]] && [[ ! -d "${CACHE_DS}" ]]; then
+    echo "Cache datasets directory '${CACHE_DS}' not found; running scripts/download_datasets.sh..."
+    bash "${SCRIPT_DIR}/download_datasets.sh" --data-root "${DATA_ROOT}"
+fi
+
+if [[ ! -d "${CACHE_DS}" ]]; then
+    echo "ERROR: Missing source cache directory '${CACHE_DS}'" >&2
+    exit 1
+fi
+
+python3 - "${CACHE_DS}" "${TRAIN_DIR}" "${LANG_FILTER}" <<'PY'
+import csv
+import os
+import shutil
+import sys
+from pathlib import Path
+
+cache_ds = Path(sys.argv[1])
+train_dir = Path(sys.argv[2])
+lang_filter = sys.argv[3].strip().lower()
+
+train_dir.mkdir(parents=True, exist_ok=True)
+
+# Guardrail: training root must NEVER contain COCO or eval text shards.
+coco_leftover = train_dir / "coco2017"
+if coco_leftover.exists():
+    shutil.rmtree(coco_leftover)
+
+def link_or_copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+# 1. Flickr30k (train split ONLY)
+src_flickr = cache_ds / "flickr30k"
+if src_flickr.is_dir() and (src_flickr / "flickr_annotations_30k.csv").is_file():
+    dst_flickr = train_dir / "flickr30k"
+    dst_imgs = dst_flickr / "images"
+    dst_imgs.mkdir(parents=True, exist_ok=True)
+    kept_rows = 0
+    seen_imgs = set()
+    tmp_csv = dst_flickr / "flickr_annotations_30k.csv.tmp"
+    with (src_flickr / "flickr_annotations_30k.csv").open("r", encoding="utf-8", errors="replace", newline="") as fin, \
+         tmp_csv.open("w", encoding="utf-8", newline="") as fout:
+        reader = csv.reader(fin)
+        writer = csv.writer(fout)
+        header = next(reader, None)
+        if header is not None:
+            writer.writerow(header)
+        for row in reader:
+            if len(row) < 4:
+                continue
+            split = row[2].strip().lower()
+            fname = row[3].strip()
+            if split != "train":
+                continue
+            img_src = src_flickr / "images" / fname
+            if not img_src.is_file():
+                continue
+            writer.writerow(row)
+            kept_rows += 1
+            if fname not in seen_imgs:
+                seen_imgs.add(fname)
+                link_or_copy(img_src, dst_imgs / fname)
+    os.replace(tmp_csv, dst_flickr / "flickr_annotations_30k.csv")
+    print(f"[train] flickr30k: {kept_rows} train rows, {len(seen_imgs)} unique images")
+
+# 2. ESC-50 (Folds 1-4 ONLY, strictly zero Fold 5)
+src_esc = cache_ds / "esc50"
+src_esc_csv = src_esc / "meta" / "esc50.csv"
+if src_esc_csv.is_file():
+    dst_esc = train_dir / "esc50"
+    (dst_esc / "meta").mkdir(parents=True, exist_ok=True)
+    (dst_esc / "audio").mkdir(parents=True, exist_ok=True)
+    kept_esc = 0
+    tmp_esc = dst_esc / "meta" / "esc50.csv.tmp"
+    with src_esc_csv.open("r", encoding="utf-8", errors="replace") as fin, \
+         tmp_esc.open("w", encoding="utf-8") as fout:
+        header = fin.readline()
+        if header:
+            fout.write(header)
+        for line in fin:
+            cols = line.split(",")
+            if len(cols) < 4:
+                continue
+            fname = cols[0].strip()
+            try:
+                fold = int(cols[1].strip())
+            except ValueError:
+                continue
+            if fold == 5:
+                continue
+            wav_src = src_esc / "audio" / fname
+            if not wav_src.is_file():
+                continue
+            fout.write(line)
+            link_or_copy(wav_src, dst_esc / "audio" / fname)
+            kept_esc += 1
+    os.replace(tmp_esc, dst_esc / "meta" / "esc50.csv")
+    print(f"[train] esc50: {kept_esc} clips (Folds 1-4 only; Fold 5 excluded)")
+
+# 3. Speech Commands v2 (train split ONLY: exclude testing_list.txt & validation_list.txt)
+src_sc = cache_ds / "speech_commands_v2"
+if src_sc.is_dir():
+    dst_sc = train_dir / "speech_commands_v2"
+    dst_sc.mkdir(parents=True, exist_ok=True)
+    excluded = set()
+    for list_name in ("testing_list.txt", "validation_list.txt"):
+        lp = src_sc / list_name
+        if lp.is_file():
+            shutil.copy2(lp, dst_sc / list_name)
+            for raw in lp.read_text(encoding="utf-8", errors="replace").splitlines():
+                rel = raw.strip()
+                if rel:
+                    excluded.add(rel)
+    kept_sc = 0
+    for cat_dir in sorted(src_sc.iterdir()):
+        if not cat_dir.is_dir():
+            continue
+        cat_name = cat_dir.name
+        if cat_name == "_background_noise_":
+            for wav in cat_dir.iterdir():
+                if wav.is_file() and wav.suffix == ".wav":
+                    link_or_copy(wav, dst_sc / cat_name / wav.name)
+            continue
+        for wav in cat_dir.iterdir():
+            if not wav.is_file() or wav.suffix != ".wav":
+                continue
+            rel = f"{cat_name}/{wav.name}"
+            if rel in excluded:
+                continue
+            link_or_copy(wav, dst_sc / cat_name / wav.name)
+            kept_sc += 1
+    print(f"[train] speech_commands_v2: {kept_sc} train clips ({len(excluded)} val/test excluded)")
+
+# 4. ConceptNet & WordNet-PT
+cn_src = cache_ds / "conceptnet" / "conceptnet-assertions-5.7.0.csv.gz"
+if cn_src.is_file():
+    link_or_copy(cn_src, train_dir / "conceptnet" / cn_src.name)
+    print(f"[train] conceptnet: linked {cn_src.name}")
+
+wn_src = cache_ds / "wordnet_pt" / "wn-data-por.tab"
+if wn_src.is_file():
+    link_or_copy(wn_src, train_dir / "wordnet_pt" / wn_src.name)
+    print(f"[train] wordnet_pt: linked {wn_src.name}")
+
+# 5. Text corpora (TinyStories + 80% idx % 5 != 0 Wikipedia train shards)
+src_text = cache_ds / "text"
+if src_text.is_dir():
+    dst_text = train_dir / "text"
+    dst_text.mkdir(parents=True, exist_ok=True)
+    # Remove any accidental eval shard in train dir
+    for p in dst_text.glob("*_eval.jsonl"):
+        p.unlink()
+    ts_src = src_text / "tinystories_valid.txt"
+    if ts_src.is_file() and not lang_filter:
+        link_or_copy(ts_src, dst_text / ts_src.name)
+        print(f"[train] text: linked {ts_src.name}")
+    for jsonl in sorted(src_text.glob("*.jsonl")):
+        if jsonl.name.endswith("_eval.jsonl"):
+            continue
+        stem = jsonl.stem
+        lang_code = stem.rsplit("_", 1)[-1].lower()
+        if lang_filter and lang_code != lang_filter:
+            continue
+        dst_jsonl = dst_text / jsonl.name
+        tmp_jsonl = dst_text / f"{jsonl.name}.tmp"
+        kept_art = 0
+        dropped_eval = 0
+        with jsonl.open("r", encoding="utf-8", errors="replace") as fin, \
+             tmp_jsonl.open("w", encoding="utf-8") as fout:
+            for idx, line in enumerate(fin):
+                if idx % 5 == 0:
+                    dropped_eval += 1
+                    continue
+                fout.write(line)
+                kept_art += 1
+        os.replace(tmp_jsonl, dst_jsonl)
+        print(f"[train] text/{jsonl.name}: {kept_art} train articles ({dropped_eval} eval articles held out)")
+PY
+
+echo "=== Training data ready at ${TRAIN_DIR} ==="

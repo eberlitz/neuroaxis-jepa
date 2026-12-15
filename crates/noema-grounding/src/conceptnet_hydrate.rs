@@ -66,9 +66,11 @@ fn pos_matches_cn(pos: PartOfSpeech, cn_pos: Option<char>) -> bool {
 
 type LexEntry = (ConceptId, PartOfSpeech, f32);
 
-fn build_lexicon_lookup(mem: &AssociativeMemory) -> HashMap<(String, String), Vec<LexEntry>> {
+fn build_lexicon_lookup(
+    mem: &AssociativeMemory,
+    allowed_langs: &[LanguageTag],
+) -> HashMap<(String, String), Vec<LexEntry>> {
     let mut map: HashMap<(String, String), Vec<LexEntry>> = HashMap::new();
-    let langs = [LanguageTag::en(), LanguageTag::pt()];
     for &cid in mem.concept_order() {
         let Some(node) = mem.concept(cid) else {
             continue;
@@ -78,7 +80,7 @@ fn build_lexicon_lookup(mem: &AssociativeMemory) -> HashMap<(String, String), Ve
         }
         let canon = mem.canonical_id(cid);
         let pos = node.canonical_pos;
-        for lang in &langs {
+        for lang in allowed_langs {
             for (lemma, conf) in mem.lexemes_for_concept(canon, lang) {
                 let low = lemma.trim().replace('_', " ").to_lowercase();
                 if low.is_empty() {
@@ -204,14 +206,47 @@ pub fn hydrate_conceptnet_and_collect_features(
     conceptnet_path: &Path,
     cfg: &ConceptNetHydrationConfig,
 ) -> Result<(ConceptNetHydrationReport, Vec<PpmiFeatureTriple>), GroundingError> {
-    let lookup = build_lexicon_lookup(mem);
+    hydrate_conceptnet_for_langs(
+        mem,
+        conceptnet_path,
+        cfg,
+        &[LanguageTag::en(), LanguageTag::pt()],
+    )
+}
+
+/// Alias for [`hydrate_conceptnet_and_collect_features`] hydrating default `[en, pt]`.
+pub fn hydrate_conceptnet_en_pt(
+    mem: &mut AssociativeMemory,
+    conceptnet_path: &Path,
+    cfg: &ConceptNetHydrationConfig,
+) -> Result<(ConceptNetHydrationReport, Vec<PpmiFeatureTriple>), GroundingError> {
+    hydrate_conceptnet_for_langs(
+        mem,
+        conceptnet_path,
+        cfg,
+        &[LanguageTag::en(), LanguageTag::pt()],
+    )
+}
+
+/// Streams ConceptNet 5.7.0 assertions restricted to `allowed_langs`, hydrating sense-linked
+/// `Dictionary`-provenance typed relations and cross-lingual synonyms onto `mem` (`+0` concepts),
+/// and returns sparse typed [`PpmiFeatureTriple`]s.
+pub fn hydrate_conceptnet_for_langs(
+    mem: &mut AssociativeMemory,
+    conceptnet_path: &Path,
+    cfg: &ConceptNetHydrationConfig,
+    allowed_langs: &[LanguageTag],
+) -> Result<(ConceptNetHydrationReport, Vec<PpmiFeatureTriple>), GroundingError> {
+    let lookup = build_lexicon_lookup(mem, allowed_langs);
     let mut report = ConceptNetHydrationReport::default();
+    let lang_strs: Vec<&str> = allowed_langs.iter().map(|l| l.as_str()).collect();
+    let allowed_set: HashSet<&str> = lang_strs.iter().copied().collect();
 
     // Per (subject, relation_kind) -> Vec<(target, weight)> (capped after sorting by weight).
     let mut rel_buckets: HashMap<(ConceptId, SemanticRelationKind), Vec<(ConceptId, f32)>> =
         HashMap::new();
-    // Cross-lingual EN <-> PT synonym bindings: (cid, pt_lemma, weight).
-    let mut pt_bindings: Vec<(ConceptId, String, f32)> = Vec::new();
+    // Cross-lingual synonym bindings across allowed languages: (cid, target_lang, lemma, weight).
+    let mut cross_bindings: Vec<(ConceptId, LanguageTag, String, f32)> = Vec::new();
 
     // Feature interning for sparse typed PPMI triples: (rel_bucket, direction, neighbor_term_key) -> u32.
     let mut feat_intern: HashMap<(u8, u8, String), u32> = HashMap::new();
@@ -236,7 +271,7 @@ pub fn hydrate_conceptnet_and_collect_features(
     let stream_stats = stream_conceptnet_edges(
         conceptnet_path,
         cfg.min_weight,
-        &["en", "pt"],
+        &lang_strs,
         |edge: ConceptNetEdge| {
             let (sem_rel, invert) = edge.rel.to_semantic_relation();
             let is_ant = edge.rel.is_antonym_like();
@@ -283,17 +318,28 @@ pub fn hydrate_conceptnet_and_collect_features(
                 report.sense_disambiguated_edges += 1;
             }
 
-            // Cross-lingual EN <-> PT synonym binding when one side is already hydrated.
+            // Cross-lingual synonym binding across allowed languages when one side is grounded.
             if edge.rel == ConceptNetRel::Synonym
                 && edge.weight >= cfg.cross_lingual_pt_min_weight
+                && edge.start.lang != edge.end.lang
             {
-                if edge.start.lang == "en" && edge.end.lang == "pt" {
-                    if let Some(cs) = p_start {
-                        pt_bindings.push((cs, edge.end.lemma.clone(), edge.weight));
+                if let Some(cs) = p_start {
+                    if allowed_set.contains(edge.end.lang.as_str()) {
+                        cross_bindings.push((
+                            cs,
+                            LanguageTag::new(edge.end.lang.clone()),
+                            edge.end.lemma.clone(),
+                            edge.weight,
+                        ));
                     }
-                } else if edge.start.lang == "pt" && edge.end.lang == "en" {
-                    if let Some(ce) = p_end {
-                        pt_bindings.push((ce, edge.start.lemma.clone(), edge.weight));
+                } else if let Some(ce) = p_end {
+                    if allowed_set.contains(edge.start.lang.as_str()) {
+                        cross_bindings.push((
+                            ce,
+                            LanguageTag::new(edge.start.lang.clone()),
+                            edge.start.lemma.clone(),
+                            edge.weight,
+                        ));
                     }
                 }
             }
@@ -412,27 +458,26 @@ pub fn hydrate_conceptnet_and_collect_features(
     }
     let _ = mem.seed_dictionary_relations_bulk(&dict_edges);
 
-    // Apply cross-lingual PT synonym bindings without overriding stronger existing PT bindings.
-    let pt = LanguageTag::pt();
-    pt_bindings.sort_by(|a, b| b.2.total_cmp(&a.2));
-    let mut seen_pt: HashSet<(ConceptId, String)> = HashSet::new();
-    for (cid, pt_lemma, _w) in pt_bindings {
-        if !seen_pt.insert((cid, pt_lemma.clone())) {
+    // Apply cross-lingual synonym bindings without overriding stronger existing bindings.
+    cross_bindings.sort_by(|a, b| b.3.total_cmp(&a.3));
+    let mut seen_cross: HashSet<(ConceptId, LanguageTag, String)> = HashSet::new();
+    for (cid, tgt_lang, lemma, _w) in cross_bindings {
+        if !seen_cross.insert((cid, tgt_lang.clone(), lemma.clone())) {
             continue;
         }
         let already_bound = mem
-            .lookup_lexeme(&pt, &pt_lemma)
+            .lookup_lexeme(&tgt_lang, &lemma)
             .map(|hits| hits.iter().any(|&(c, conf)| c == cid && conf >= 0.78))
             .unwrap_or(false);
         if already_bound {
             continue;
         }
         let has_primary = mem
-            .lookup_lexeme(&pt, &pt_lemma)
+            .lookup_lexeme(&tgt_lang, &lemma)
             .map(|hits| hits.iter().any(|&(_, conf)| conf >= 0.90))
             .unwrap_or(false);
         let conf = if has_primary { 0.80 } else { 0.86 };
-        mem.bind_lexeme_hebbian(&pt_lemma, pt.clone(), cid, conf);
+        mem.bind_lexeme_hebbian(&lemma, tgt_lang, cid, conf);
         report.pt_cross_lingual_bindings_added += 1;
     }
 

@@ -188,6 +188,17 @@ pub enum GrammarRuleKind {
     MorphologySuffixRule {
         suffix: String,
     },
+    /// Noun-adjective linear order for compositional noun phrases (`true` e.g. Portuguese/Spanish,
+    /// `false` e.g. English/German).
+    NounModifierOrderRule {
+        post_nominal: bool,
+    },
+    /// Parameterized surface status/diagnostic template keyed by `key` (e.g. `"recalling"`,
+    /// `"contradiction_updated"`).
+    StatusPhraseRule {
+        key: String,
+        template: String,
+    },
 }
 
 /// Gate controlling when an explicit System-2 rule or belief revision is entrenched enough
@@ -734,6 +745,43 @@ impl GrammarRuleStore {
                 pt.clone(),
                 GrammarRuleKind::NegationCueRule {
                     surface: neg.to_string(),
+                },
+            );
+        }
+
+        let en_tag = LanguageTag::en();
+        let pt_tag = LanguageTag::pt();
+        store.add_seeded_rule(
+            en_tag.clone(),
+            GrammarRuleKind::NounModifierOrderRule {
+                post_nominal: false,
+            },
+        );
+        store.add_seeded_rule(
+            pt_tag.clone(),
+            GrammarRuleKind::NounModifierOrderRule {
+                post_nominal: true,
+            },
+        );
+        for (lang_tag, key, template) in [
+            (&en_tag, "recalling", "; recalling {words}"),
+            (&pt_tag, "recalling", "; lembrando {words}"),
+            (
+                &en_tag,
+                "contradiction_updated",
+                "updated memory: removed '{subj} {rel} {tgt}'.",
+            ),
+            (
+                &pt_tag,
+                "contradiction_updated",
+                "memória atualizada: removida relação '{subj} {rel} {tgt}'.",
+            ),
+        ] {
+            store.add_seeded_rule(
+                lang_tag.clone(),
+                GrammarRuleKind::StatusPhraseRule {
+                    key: key.to_string(),
+                    template: template.to_string(),
                 },
             );
         }
@@ -1750,6 +1798,62 @@ impl GrammarRuleStore {
         fs::rename(&tmp, path)
             .map_err(|e| WorkspaceError::Store(format!("failed renaming grammar rules: {e}")))?;
         Ok(())
+    }
+
+    /// Returns whether attributive modifiers follow the head noun in `lang`
+    /// (`true` when the highest-confidence active `NounModifierOrderRule` says so).
+    pub fn is_post_nominal(&self, lang: &LanguageTag) -> bool {
+        let mut best: Option<(bool, f32)> = None;
+        for r in &self.rules {
+            if r.retracted || r.lang != *lang {
+                continue;
+            }
+            if let GrammarRuleKind::NounModifierOrderRule { post_nominal } = &r.kind {
+                let score = r.confidence + r.entrenchment * 0.25;
+                if best.is_none_or(|(_, bs)| score > bs) {
+                    best = Some((*post_nominal, score));
+                }
+            }
+        }
+        best.map(|(v, _)| v).unwrap_or(false)
+    }
+
+    /// Returns the highest-confidence active `StatusPhraseRule` template matching `(lang, key)`.
+    pub fn status_phrase(&self, lang: &LanguageTag, key: &str) -> Option<&str> {
+        let mut best: Option<(&str, f32)> = None;
+        for r in &self.rules {
+            if r.retracted || r.lang != *lang {
+                continue;
+            }
+            if let GrammarRuleKind::StatusPhraseRule { key: rk, template } = &r.kind {
+                if rk == key {
+                    let score = r.confidence + r.entrenchment * 0.25;
+                    if best.is_none_or(|(_, bs)| score > bs) {
+                        best = Some((template.as_str(), score));
+                    }
+                }
+            }
+        }
+        best.map(|(s, _)| s)
+    }
+
+    /// Loads a saved [`GrammarRuleStore`] JSON checkpoint if present, or returns an empty store.
+    pub fn load_checkpoint_or_empty(path: &Path) -> Self {
+        if path.is_file() {
+            Self::load_json(path).unwrap_or_else(|_| Self::new_empty())
+        } else {
+            Self::new_empty()
+        }
+    }
+
+    /// Loads a saved [`GrammarRuleStore`] JSON checkpoint if present (preserving custom rules), or
+    /// initializes a fresh store with seeded EN/PT bootstrap defaults.
+    pub fn load_checkpoint_or_bootstrap(path: &Path) -> Self {
+        if path.is_file() {
+            Self::load_json(path).unwrap_or_else(|_| Self::with_seeded_en_pt_defaults())
+        } else {
+            Self::with_seeded_en_pt_defaults()
+        }
     }
 
     /// Loads a previously saved [`GrammarRuleStore`] JSON file.

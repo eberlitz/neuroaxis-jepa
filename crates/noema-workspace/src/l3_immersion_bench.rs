@@ -44,7 +44,8 @@ use crate::grammar_rules::{
 };
 use crate::l3_immersion::{
     L3ImmersionConfig, SituatedQaExample, SituatedRoleExample, UnsupervisedL3Immersion,
-    load_esc50_train_audio_vectors, load_flickr30k_train_vision_vectors, load_wiki_jsonl_split,
+    load_esc50_train_audio_vectors, load_flickr30k_train_vision_vectors, load_wiki_jsonl_all,
+    load_wiki_jsonl_split,
 };
 use crate::language_learner::LanguageSelfLearner;
 use crate::model::WorkspaceError;
@@ -106,7 +107,7 @@ pub struct M65BenchReport {
 
 struct LangEvalSpec {
     code: &'static str,
-    wiki_rel_path: &'static str,
+    wiki_filename: &'static str,
     /// `(en_concept, l3_word, esc50_category_opt)` for Pillar 1 perceptual pivots.
     pivots: &'static [(&'static str, &'static str, Option<&'static str>)],
     /// `(en_concept, l3_word, anchor_neighbor_1, anchor_neighbor_2)` — UNSEEN in Pillar 1,
@@ -134,7 +135,7 @@ struct LangEvalSpec {
 
 const ES_SPEC: LangEvalSpec = LangEvalSpec {
     code: "es",
-    wiki_rel_path: "data/cache/datasets/text/eswiki_es.jsonl",
+    wiki_filename: "eswiki_es.jsonl",
     pivots: &[
         ("dog", "perro", Some("dog")),
         ("cat", "gato", Some("cat")),
@@ -280,7 +281,7 @@ const ES_SPEC: LangEvalSpec = LangEvalSpec {
 
 const DE_SPEC: LangEvalSpec = LangEvalSpec {
     code: "de",
-    wiki_rel_path: "data/cache/datasets/text/dewiki_de.jsonl",
+    wiki_filename: "dewiki_de.jsonl",
     pivots: &[
         ("dog", "hund", Some("dog")),
         ("cat", "katze", Some("cat")),
@@ -571,10 +572,22 @@ fn evaluate_single_language(
         ..Default::default()
     };
 
-    // Load real Wikipedia shard if present on disk (80% train / 20% held-out eval).
-    let wiki_path = Path::new(spec.wiki_rel_path);
-    let (wiki_train, wiki_eval) = if wiki_path.is_file() {
-        load_wiki_jsonl_split(wiki_path, 2500, 5).unwrap_or_default()
+    // Load real Wikipedia shard from physically separated data/train + data/eval when present,
+    // falling back cleanly to 80%/20% modulo split on legacy single-file cache.
+    let train_wiki = noema_ingest::resolve_train_dir(Path::new("data"))
+        .join("text")
+        .join(spec.wiki_filename);
+    let eval_wiki_opt = noema_ingest::resolve_eval_wiki_path(Path::new("data"), spec.code);
+    let (wiki_train, wiki_eval) = if let Some(eval_wiki) = eval_wiki_opt {
+        let tr = if train_wiki.is_file() {
+            load_wiki_jsonl_all(&train_wiki, 2000).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let ev = load_wiki_jsonl_all(&eval_wiki, 500).unwrap_or_default();
+        (tr, ev)
+    } else if train_wiki.is_file() {
+        load_wiki_jsonl_split(&train_wiki, 2500, 5).unwrap_or_default()
     } else {
         (Vec::new(), Vec::new())
     };
@@ -1056,7 +1069,7 @@ pub fn run_m65_l3_immersion_bench(
     let dim = DEFAULT_CONCEPT_DIM;
     let (mut mem, concepts) = build_grounded_base_memory(dim);
     let mut grammar = GrammarRuleStore::with_seeded_en_pt_defaults();
-    let datasets_root = Path::new("data/cache/datasets");
+    let datasets_root = noema_ingest::resolve_train_dir(Path::new("data"));
     let ckpt_dir = Path::new("data/checkpoints");
     let wanted_audio: Vec<&str> = ES_SPEC.pivots.iter().filter_map(|p| p.2).collect();
     let wanted_vision: Vec<&str> = ES_SPEC
@@ -1066,9 +1079,9 @@ pub fn run_m65_l3_immersion_bench(
         .map(|p| p.0)
         .collect();
     let audio_vecs =
-        load_esc50_train_audio_vectors(&wanted_audio, datasets_root, ckpt_dir, device);
+        load_esc50_train_audio_vectors(&wanted_audio, &datasets_root, ckpt_dir, device);
     let vision_vecs =
-        load_flickr30k_train_vision_vectors(&wanted_vision, datasets_root, ckpt_dir, 3, device);
+        load_flickr30k_train_vision_vectors(&wanted_vision, &datasets_root, ckpt_dir, 3, device);
 
     let specs: Vec<&LangEvalSpec> = match lang_filter {
         "es" => vec![&ES_SPEC],

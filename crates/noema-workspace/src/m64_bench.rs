@@ -369,7 +369,11 @@ pub fn run_m64_bench(
         None
     };
 
-    let speech_root = datasets_root.join("speech_commands_v2");
+    let speech_root = datasets_root
+        .parent()
+        .map(noema_ingest::resolve_eval_speechcmd_dir)
+        .filter(|p| p.join("testing_list.txt").is_file() && p.is_dir())
+        .unwrap_or_else(|| datasets_root.join("speech_commands_v2"));
     let test_wavs = load_speechcmd_split_files(&speech_root, true, 1);
     let mut test_clips: Vec<(String, Vec<f32>)> = Vec::new();
     for (w, p) in test_wavs.iter().take(35) {

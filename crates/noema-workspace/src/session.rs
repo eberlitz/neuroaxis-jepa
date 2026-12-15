@@ -71,6 +71,10 @@ struct SessionMeta {
     last_neural_updates: u64,
     last_adapter_updates: u64,
     last_rim_count: usize,
+    #[serde(default)]
+    last_grammar_rules_count: usize,
+    #[serde(default)]
+    last_language_pivots_count: usize,
 }
 
 /// Saves the live `engine`'s [`AssociativeMemory`], [`SyntacticFrameLearner`], dynamic RIM
@@ -120,20 +124,27 @@ pub fn save_incremental_session(
     if delta_stats.compacted || !paths.frame_learner_path.is_file() {
         engine.frame_learner().save_json(&paths.frame_learner_path)?;
     }
-    if delta_stats.compacted || !paths.grammar_rules_path.is_file() {
-        engine.grammar_rules().save_json(&paths.grammar_rules_path)?;
-    }
-    if delta_stats.compacted || !paths.language_learner_path.is_file() {
-        engine
-            .language_learner()
-            .save_json(&paths.language_learner_path)?;
-    }
-
     let meta_path = dir.join("session_meta.json");
     let mut meta: SessionMeta = fs::read(&meta_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
+
+    let grammar_count = engine.grammar_rules().active_rule_count();
+    let pivots_count = engine.language_learner().total_bound_pivots();
+    let mut meta_changed = false;
+    if grammar_count != meta.last_grammar_rules_count || !paths.grammar_rules_path.is_file() {
+        engine.grammar_rules().save_json(&paths.grammar_rules_path)?;
+        meta.last_grammar_rules_count = grammar_count;
+        meta_changed = true;
+    }
+    if pivots_count != meta.last_language_pivots_count || !paths.language_learner_path.is_file() {
+        engine
+            .language_learner()
+            .save_json(&paths.language_learner_path)?;
+        meta.last_language_pivots_count = pivots_count;
+        meta_changed = true;
+    }
 
     let neural_updates = engine.neural_plasticity_updates();
     let adapter_updates = engine.perceptual_adapter_updates();
@@ -157,7 +168,7 @@ pub fn save_incremental_session(
         wrote_neural_weights = true;
     }
 
-    if wrote_neural_weights || delta_stats.compacted || !meta_path.is_file() {
+    if wrote_neural_weights || meta_changed || delta_stats.compacted || !meta_path.is_file() {
         let tmp = meta_path.with_extension("json.part");
         let bytes = serde_json::to_vec_pretty(&meta)
             .map_err(|e| WorkspaceError::Store(format!("failed serializing session meta: {e}")))?;

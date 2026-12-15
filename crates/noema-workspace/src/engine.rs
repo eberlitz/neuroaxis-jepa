@@ -28,7 +28,7 @@ use crate::discourse::{
 };
 use crate::encoder_alignment::{AlignedEncoderBridge, AnchorPair, semantic_drift_compensation};
 use crate::frame_learner::SyntacticFrameLearner;
-use crate::generator::generate_conceptual_response;
+use crate::generator::generate_conceptual_response_with_grammar;
 use crate::grammar_rules::GrammarRuleStore;
 use crate::input_pipeline::{
     InputPipeline, TimeInputPipeline, TimeObservation, process_perceptual_frame_with_vram,
@@ -55,7 +55,8 @@ use crate::specialists::{
     SyntacticRelationalSpecialist,
 };
 use crate::speech_decoder::{
-    HostSpeechDecoderCache, compose_curiosity_question, decode_thought_to_speech_with_relations,
+    HostSpeechDecoderCache, compose_curiosity_question,
+    decode_thought_to_speech_with_relations_and_grammar,
 };
 use crate::system1::{CompiledS1Skill, S2Demonstration, S2DemonstrationBuffer, S2ToS1Compiler};
 use crate::text_planes::{
@@ -99,6 +100,17 @@ pub struct EngineEvalSnapshot {
     deep_sleep_cycles: u64,
     distilled_rules_count: usize,
     self_model: noema_core::SelfModel,
+    sleep_cycles: u64,
+    preferred_lang: LanguageTag,
+    manual_clock_secs: Option<f64>,
+    last_user_unix_secs: u64,
+    last_novel_unix_secs: u64,
+    last_sleep_unix_secs: u64,
+    subjective_time_density: f32,
+    last_think_steps: usize,
+    last_retention_report: Option<SleepRetentionReport>,
+    rim_activation_counts: [u64; NUM_SPECIALISTS],
+    online_immersion_buffer: HashMap<LanguageTag, Vec<String>>,
 }
 
 /// Output of an adaptive multi-hop internal JEPA reasoning rollout (`StepJEPA` / `Metro-WM`).
@@ -191,6 +203,7 @@ pub struct CognitiveEngine {
     last_think_steps: usize,
     rim_write_residual_scale: f32,
     host_fast_path: Option<HostStepFastPath>,
+    online_immersion_buffer: HashMap<LanguageTag, Vec<String>>,
     self_model: noema_core::SelfModel,
     epoch: u64,
     device: Device,
@@ -316,6 +329,7 @@ impl CognitiveEngine {
             last_think_steps: 1,
             rim_write_residual_scale: 0.0,
             host_fast_path: None,
+            online_immersion_buffer: HashMap::new(),
             epoch: initial_epoch,
             device: infer_device,
         }
@@ -528,6 +542,22 @@ impl CognitiveEngine {
     /// Total selective Plane-2 syntactic focus activations (`M41`).
     pub fn text_focus_activations(&self) -> u64 {
         self.text_focus_activations
+    }
+
+    /// Replaces the live declarative [`GrammarRuleStore`] (`M65b`).
+    pub fn with_grammar_rules(mut self, grammar_rules: GrammarRuleStore) -> Self {
+        self.grammar_rules = grammar_rules;
+        self
+    }
+
+    /// Creates a blank-slate [`CognitiveEngine`] with zero hardcoded grammar rules (`GrammarRuleStore::new_empty`).
+    pub fn new_blank_grammar(
+        model: WorkspaceModel,
+        memory: AssociativeMemory,
+        config: WorkspaceConfig,
+        device: Device,
+    ) -> Self {
+        Self::new(model, memory, config, device).with_grammar_rules(GrammarRuleStore::new_empty())
     }
 
     /// Returns the live System-2 declarative [`GrammarRuleStore`] (`M42`).
@@ -1345,6 +1375,17 @@ impl CognitiveEngine {
             deep_sleep_cycles: self.deep_sleep_cycles,
             distilled_rules_count: self.distilled_rules_count,
             self_model: self.self_model.clone(),
+            sleep_cycles: self.sleep_cycles,
+            preferred_lang: self.preferred_lang.clone(),
+            manual_clock_secs: self.manual_clock_secs,
+            last_user_unix_secs: self.last_user_unix_secs,
+            last_novel_unix_secs: self.last_novel_unix_secs,
+            last_sleep_unix_secs: self.last_sleep_unix_secs,
+            subjective_time_density: self.subjective_time_density,
+            last_think_steps: self.last_think_steps,
+            last_retention_report: self.last_retention_report.clone(),
+            rim_activation_counts: self.rim_activation_counts,
+            online_immersion_buffer: self.online_immersion_buffer.clone(),
         }
     }
 
@@ -1420,6 +1461,17 @@ impl CognitiveEngine {
         self.deep_sleep_cycles = snap.deep_sleep_cycles;
         self.distilled_rules_count = snap.distilled_rules_count;
         self.self_model = snap.self_model;
+        self.sleep_cycles = snap.sleep_cycles;
+        self.preferred_lang = snap.preferred_lang;
+        self.manual_clock_secs = snap.manual_clock_secs;
+        self.last_user_unix_secs = snap.last_user_unix_secs;
+        self.last_novel_unix_secs = snap.last_novel_unix_secs;
+        self.last_sleep_unix_secs = snap.last_sleep_unix_secs;
+        self.subjective_time_density = snap.subjective_time_density;
+        self.last_think_steps = snap.last_think_steps;
+        self.last_retention_report = snap.last_retention_report;
+        self.rim_activation_counts = snap.rim_activation_counts;
+        self.online_immersion_buffer = snap.online_immersion_buffer;
         self.pending_micro_adapt_pairs.clear();
         self.last_micro_adapt_epoch.clear();
     }
@@ -1815,6 +1867,38 @@ impl CognitiveEngine {
                     let _ = self
                         .grammar_rules
                         .parse_clause_roles(lang, &resolved_text, self.epoch);
+                }
+                if taught_grammar_msg.is_none() && self.is_sparse_language_for_immersion(lang) {
+                    const ONLINE_IMMERSION_MAX_CLAUSES: usize = 512;
+                    let buf = self
+                        .online_immersion_buffer
+                        .entry(lang.clone())
+                        .or_default();
+                    let clauses =
+                        segment_clauses_with_grammar(&norm.normalized, lang, &self.grammar_rules);
+                    if clauses.is_empty() {
+                        let clean = norm.normalized.trim();
+                        if tokenize_words(clean).len() >= 2
+                            && buf.last().map(String::as_str) != Some(clean)
+                        {
+                            if buf.len() >= ONLINE_IMMERSION_MAX_CLAUSES {
+                                buf.remove(0);
+                            }
+                            buf.push(clean.to_string());
+                        }
+                    } else {
+                        for cl in clauses {
+                            let clean = cl.trim();
+                            if tokenize_words(clean).len() >= 2
+                                && buf.last().map(String::as_str) != Some(clean)
+                            {
+                                if buf.len() >= ONLINE_IMMERSION_MAX_CLAUSES {
+                                    buf.remove(0);
+                                }
+                                buf.push(clean.to_string());
+                            }
+                        }
+                    }
                 }
                 // Multi-turn clarification resolution (`M41`): concise reply right after AskQuestion.
                 let mut clarification_handled = false;
@@ -2784,6 +2868,10 @@ impl CognitiveEngine {
             && (self.idle_streak == trigger
                 || (self.idle_streak > trigger && (self.idle_streak - trigger).is_multiple_of(interval)));
         if should_sleep {
+            // Automatic online L3 immersion runs BEFORE quarantine promotion in sleep (`M65b`)
+            // so buffered sparse-language cognates & determiners map onto existing grounded
+            // concepts instead of waiting after provisional placeholder promotion.
+            let _immersed_langs = self.consolidate_online_language_immersion(12);
             let replay_indices = self
                 .memory
                 .select_sleep_replay_indices(self.sleep_config.max_replay_episodes);
@@ -3646,7 +3734,7 @@ impl CognitiveEngine {
             let summary = if let Some(ref neg_sum) = negation_summary {
                 neg_sum.clone()
             } else if let Some(ref dec) = self.speech_decoder {
-                decode_thought_to_speech_with_relations(
+                decode_thought_to_speech_with_relations_and_grammar(
                     dec,
                     &self.memory,
                     &self.preferred_lang,
@@ -3660,18 +3748,20 @@ impl CognitiveEngine {
                     free_energy,
                     is_idle,
                     &reasoning_chain,
+                    &self.grammar_rules,
                 )
                 .0
             } else if let Some(ref qa) = qa_answer {
                 qa.answer.clone()
             } else {
-                generate_conceptual_response(
+                generate_conceptual_response_with_grammar(
                     &self.memory,
                     &self.preferred_lang,
                     &active_concepts,
                     &recalled_associations,
                     &actions,
                     prediction_surprise,
+                    &self.grammar_rules,
                 )
             };
             let ids: Vec<ConceptId> = active_concepts.iter().map(|(id, _, _)| *id).collect();
@@ -3989,7 +4079,71 @@ impl CognitiveEngine {
         }
     }
 
-    /// Runs unsupervised Milestone 65 (`R-142`–`R-149`) L3 immersion for target language `lang`
+    /// Returns how many buffered utterances/clauses await automatic sleep immersion for `lang` (`M65b`).
+    pub fn online_immersion_buffered_clauses(&self, lang: &LanguageTag) -> usize {
+        self.online_immersion_buffer.get(lang).map_or(0, Vec::len)
+    }
+
+    fn is_sparse_language_for_immersion(&self, lang: &LanguageTag) -> bool {
+        self.grammar_rules
+            .rules_for_lang(lang)
+            .iter()
+            .filter(|r| !r.retracted)
+            .count()
+            < 6
+    }
+
+    /// Consolidates buffered sparse/unseen-language utterances automatically during sleep (`M65b`),
+    /// returning the number of languages immersed.
+    pub fn consolidate_online_language_immersion(&mut self, min_clauses: usize) -> usize {
+        let thresh = min_clauses.max(1);
+        let mut ready_langs: Vec<LanguageTag> = self
+            .online_immersion_buffer
+            .iter()
+            .filter(|(_, clauses)| clauses.len() >= thresh)
+            .map(|(lang, _)| lang.clone())
+            .collect();
+        if ready_langs.is_empty() {
+            return 0;
+        }
+        ready_langs.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+
+        let candidates: Vec<ConceptId> = self
+            .memory
+            .concept_order()
+            .iter()
+            .copied()
+            .filter(|&cid| {
+                self.memory
+                    .concept(cid)
+                    .is_some_and(|n| !n.provisional && !n.nameless)
+            })
+            .take(4000)
+            .collect();
+        if candidates.is_empty() {
+            return 0;
+        }
+
+        let mut consolidated = 0usize;
+        for lang in ready_langs {
+            let Some(clauses) = self.online_immersion_buffer.remove(&lang) else {
+                continue;
+            };
+            if clauses.is_empty() {
+                continue;
+            }
+            let cfg = L3ImmersionConfig::for_lang(lang.clone());
+            match self.immerse_l3_corpus(&lang, &clauses, &candidates, &[], &cfg) {
+                Ok(_) => consolidated += 1,
+                Err(_) => {
+                    self.online_immersion_buffer.insert(lang, clauses);
+                }
+            }
+        }
+        consolidated
+    }
+
+    /// Runs completely unsupervised Milestone 65 (`R-142`–`R-149`) L3 immersion for target language `lang`
     /// over held-out-free `train_sentences`, perceptual/cognate pivots, VecMap CSLS, Morfessor MDL
     /// morphology, and Riedel-gated grammar induction, syncing memory edits back to VRAM.
     /// Zero L3 words or rules are hardcoded.
@@ -4001,7 +4155,6 @@ impl CognitiveEngine {
         situated_pivots: &[(String, ConceptId)],
         cfg: &L3ImmersionConfig,
     ) -> Result<L3ImmersionReport, WorkspaceError> {
-        let en = LanguageTag::en();
         let mut pivots_bound = 0usize;
         for (surf, raw_cid) in situated_pivots {
             let cid = self.memory.canonical_id(*raw_cid);
@@ -4018,7 +4171,7 @@ impl CognitiveEngine {
 
         // Artetxe et al. (`R-142`) identical-orthography bootstrap if fewer than 4 anchors exist
         // for `lang`: match pure-alphabetic >= 4-char tokens appearing >= 3 times in `train_sentences`
-        // that uniquely name a single grounded candidate concept in `en`.
+        // that uniquely name a single grounded candidate concept across ANY grounded language in memory.
         if self.language_learner.bound_pivot_count(lang) < 4 && !train_sentences.is_empty() {
             let mut tok_freq: HashMap<String, usize> = HashMap::new();
             for s in train_sentences {
@@ -4028,24 +4181,40 @@ impl CognitiveEngine {
                     }
                 }
             }
-            let mut en_label_to_cid: HashMap<String, Option<ConceptId>> = HashMap::new();
+            let grounded_langs = self.memory.grounded_languages();
+            let mut label_to_cid: HashMap<String, Option<ConceptId>> = HashMap::new();
             for &raw_cid in candidate_concepts {
                 let cid = self.memory.canonical_id(raw_cid);
-                if let Some(lbl) = self.memory.canonical_label(cid, &en) {
-                    let clean = lbl.trim().to_lowercase();
-                    if clean.chars().count() >= 4 && clean.chars().all(|c| c.is_alphabetic()) {
-                        en_label_to_cid
-                            .entry(clean)
-                            .and_modify(|slot| {
-                                if slot.is_some_and(|prev| prev != cid) {
-                                    *slot = None;
-                                }
-                            })
-                            .or_insert(Some(cid));
+                for g_lang in &grounded_langs {
+                    if g_lang == lang {
+                        continue;
+                    }
+                    let lbl_opt = self
+                        .memory
+                        .canonical_label(cid, g_lang)
+                        .map(str::to_string)
+                        .or_else(|| {
+                            self.memory
+                                .lexemes_for_concept(cid, g_lang)
+                                .first()
+                                .map(|(s, _)| s.clone())
+                        });
+                    if let Some(lbl) = lbl_opt {
+                        let clean = lbl.trim().to_lowercase();
+                        if clean.chars().count() >= 4 && clean.chars().all(|c| c.is_alphabetic()) {
+                            label_to_cid
+                                .entry(clean)
+                                .and_modify(|slot| {
+                                    if slot.is_some_and(|prev| prev != cid) {
+                                        *slot = None;
+                                    }
+                                })
+                                .or_insert(Some(cid));
+                        }
                     }
                 }
             }
-            let mut cognates: Vec<(String, ConceptId, usize)> = en_label_to_cid
+            let mut cognates: Vec<(String, ConceptId, usize)> = label_to_cid
                 .into_iter()
                 .filter_map(|(tok, cid_opt)| {
                     let cid = cid_opt?;
@@ -4055,7 +4224,12 @@ impl CognitiveEngine {
                 .collect();
             cognates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
             for (tok, cid, _) in cognates.into_iter().take(64) {
-                if self.memory.resolve_lexeme(lang, &tok).is_empty() {
+                let has_grounded = self.memory.resolve_lexeme(lang, &tok).iter().any(|&(c, _)| {
+                    self.memory
+                        .concept(self.memory.canonical_id(c))
+                        .is_some_and(|n| !n.provisional && !n.nameless)
+                });
+                if !has_grounded {
                     let _ = self.language_learner.observe_perceptual_pivot(
                         &mut self.memory,
                         lang,
@@ -4099,6 +4273,16 @@ impl CognitiveEngine {
             cfg,
             self.epoch,
         );
+        let learned_suffixes: Vec<String> = self
+            .grammar_rules
+            .morphology_suffixes_for(lang)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        if !learned_suffixes.is_empty() {
+            self.memory
+                .register_morphology_suffixes(lang.clone(), &learned_suffixes);
+        }
         self.vram_index.sync_modified_rows(&mut self.memory);
 
         Ok(L3ImmersionReport {
@@ -7548,6 +7732,118 @@ mod tests {
         assert!(
             kl_hits.iter().any(|&(c, _)| c == beach_cid),
             "expected live LanguageSelfLearner pivot to bind kl:'zorbak' -> beach, got {kl_hits:?}"
+        );
+    }
+
+    #[test]
+    fn automatic_online_immersion_triggers_in_sleep_for_unseen_language() {
+        let device = Device::flex();
+        device.seed(41);
+        let config = WorkspaceConfig {
+            num_slots: 4,
+            ..Default::default()
+        };
+        let model = WorkspaceModel::new(&config, &device);
+        let mut mem = seed_english_lexicon(config.dim);
+        let en = LanguageTag::en();
+
+        let pairs = [
+            ("tiger", "animal"),
+            ("lion", "animal"),
+            ("river", "water"),
+            ("ocean", "water"),
+            ("castle", "house"),
+            ("forest", "nature"),
+        ];
+        for (subj, obj) in pairs {
+            let sc = mem
+                .resolve_lexeme(&en, subj)
+                .first()
+                .map(|&(c, _)| c)
+                .unwrap_or_else(|| mem.induce_anchor_noun(subj, en.clone(), &[], 1).unwrap());
+            let oc = mem
+                .resolve_lexeme(&en, obj)
+                .first()
+                .map(|&(c, _)| c)
+                .unwrap_or_else(|| mem.induce_anchor_noun(obj, en.clone(), &[], 1).unwrap());
+            mem.learn_relation_with_source(
+                sc,
+                SemanticRelationKind::Hypernym,
+                oc,
+                0.92,
+                1,
+                RelationSource::HumanDirect,
+            );
+        }
+
+        let mut engine = CognitiveEngine::new(model, mem, config, device).with_sleep_config(
+            noema_memory::SleepConfig {
+                idle_trigger_streak: 2,
+                sleep_interval_ticks: 1,
+                ..Default::default()
+            },
+        );
+        let zz = LanguageTag::new("zz");
+        assert!(engine.grammar_rules().rules_for_lang(&zz).is_empty());
+
+        let zz_utterances = [
+            "klo tiger za animal",
+            "klo lion za animal",
+            "klo river za water",
+            "klo ocean za water",
+            "klo castle za house",
+            "klo forest za nature",
+            "klo tiger vo klo forest",
+            "klo lion vo klo forest",
+            "klo river ka klo nature",
+            "klo ocean ka klo water",
+            "klo tiger ka klo nature",
+            "klo lion ka klo water",
+            "klo forest ka klo nature",
+            "klo animal vo klo river",
+            "klo tiger et klo river",
+            "klo animal et klo nature",
+        ];
+        for utt in zz_utterances {
+            let _ = engine
+                .step(SensoryInput::Utterance {
+                    lang: zz.clone(),
+                    text: utt.to_string(),
+                })
+                .expect("zz utterance step succeeds");
+        }
+        assert!(
+            engine.online_immersion_buffered_clauses(&zz) >= 12,
+            "expected >= 12 buffered zz clauses before sleep"
+        );
+
+        for _ in 0..4 {
+            let _ = engine.step(SensoryInput::Idle).expect("idle sleep step succeeds");
+        }
+        assert!(engine.sleep_cycles() >= 1);
+        assert_eq!(
+            engine.online_immersion_buffered_clauses(&zz),
+            0,
+            "expected sleep consolidation to drain buffered zz clauses"
+        );
+        assert!(
+            !engine.grammar_rules().rules_for_lang(&zz).is_empty(),
+            "expected automatic online immersion in sleep to induce zz grammar rules"
+        );
+        assert!(
+            engine.grammar_rules().is_determiner(&zz, "klo"),
+            "expected induced zz determiner 'klo'; zz_pivots={}, zz_rules={:?}",
+            engine.language_learner().bound_pivot_count(&zz),
+            engine
+                .grammar_rules()
+                .rules_for_lang(&zz)
+                .iter()
+                .map(|r| &r.kind)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            engine.grammar_rules().is_determiner(&en, "the"),
+            "expected EN seeded rules to remain intact"
         );
     }
 }

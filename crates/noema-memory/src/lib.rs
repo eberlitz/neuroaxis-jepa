@@ -823,6 +823,8 @@ struct AssociativeMemorySnapshot {
     epistemic_snapshot: Option<EpistemicWorldSnapshot>,
     #[serde(default)]
     procedural_skills: Option<ProceduralSkillLibrary>,
+    #[serde(default)]
+    learned_morphology_suffixes: Option<HashMap<LanguageTag, Vec<String>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1143,6 +1145,8 @@ pub struct AssociativeMemory {
     epistemic_state: EpistemicWorldState,
     /// Utility-pruned reusable procedural skill library (`M63`, CBOR/WAL backwards-compatible).
     procedural_skills: ProceduralSkillLibrary,
+    /// Data-driven per-language morphology suffixes registered by unsupervised immersion (`M65b`).
+    learned_morphology_suffixes: HashMap<LanguageTag, Vec<String>>,
 }
 
 impl AssociativeMemory {
@@ -1195,7 +1199,86 @@ impl AssociativeMemory {
             cold_archive_path: None,
             epistemic_state: EpistemicWorldState::default(),
             procedural_skills: ProceduralSkillLibrary::default(),
+            learned_morphology_suffixes: HashMap::new(),
         }
+    }
+
+    /// Registers data-driven morphology suffixes for `lang` (sorted longest-first, `M65b`).
+    pub fn register_morphology_suffixes(&mut self, lang: LanguageTag, suffixes: &[String]) {
+        let mut clean: Vec<String> = Vec::new();
+        for s in suffixes {
+            let trimmed = s.trim().to_lowercase();
+            if !trimmed.is_empty() && !clean.contains(&trimmed) {
+                clean.push(trimmed);
+            }
+        }
+        clean.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        if clean.is_empty() {
+            self.learned_morphology_suffixes.remove(&lang);
+        } else {
+            self.learned_morphology_suffixes.insert(lang, clean);
+        }
+    }
+
+    /// Returns registered data-driven morphology suffixes for `lang` (`M65b`).
+    pub fn learned_morphology_suffixes(&self, lang: &LanguageTag) -> &[String] {
+        self.learned_morphology_suffixes
+            .get(lang)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Returns all grounded languages present in canonical labels or non-provisional lexicon
+    /// entries (`"en"` first if present).
+    pub fn grounded_languages(&self) -> Vec<LanguageTag> {
+        let mut langs: Vec<LanguageTag> = Vec::new();
+        for (_, lang) in self.canonical_labels.keys() {
+            if !langs.contains(lang) {
+                langs.push(lang.clone());
+            }
+        }
+        for (cid, lang) in self.reverse_lexicon.keys() {
+            if !langs.contains(lang)
+                && self
+                    .concepts
+                    .get(cid)
+                    .is_some_and(|n| !n.provisional && !n.nameless)
+            {
+                langs.push(lang.clone());
+            }
+        }
+        langs.sort_by(|a, b| {
+            let a_en = a.as_str() == "en";
+            let b_en = b.as_str() == "en";
+            b_en.cmp(&a_en).then_with(|| a.as_str().cmp(b.as_str()))
+        });
+        langs
+    }
+
+    fn lemma_candidates_with_pos(
+        &self,
+        lang: &LanguageTag,
+        norm: &str,
+    ) -> Vec<(String, Option<PartOfSpeech>)> {
+        let mut candidates = if lang.as_str() == "en" {
+            english_lemma_candidates_with_pos(norm)
+        } else if lang.as_str() == "pt" {
+            portuguese_lemma_candidates_with_pos(norm)
+        } else {
+            Vec::new()
+        };
+        if let Some(suffixes) = self.learned_morphology_suffixes.get(lang) {
+            for suf in suffixes {
+                if let Some(stem) = norm.strip_suffix(suf.as_str()) {
+                    if stem.chars().count() >= 3
+                        && !candidates.iter().any(|(c, _)| c == stem)
+                    {
+                        candidates.push((stem.to_string(), None));
+                    }
+                }
+            }
+        }
+        candidates
     }
 
     /// Returns a read-only reference to the reusable [`ProceduralSkillLibrary`] (`M63`).
@@ -2190,13 +2273,7 @@ impl AssociativeMemory {
             }
         }
 
-        let candidates = if lang.as_str() == "en" {
-            english_lemma_candidates_with_pos(norm)
-        } else if lang.as_str() == "pt" {
-            portuguese_lemma_candidates_with_pos(norm)
-        } else {
-            Vec::new()
-        };
+        let candidates = self.lemma_candidates_with_pos(lang, norm);
 
         for (candidate, morph_hint) in candidates {
             if candidate == norm {
@@ -2261,13 +2338,7 @@ impl AssociativeMemory {
         if !morph_hits.is_empty() {
             let mut effective_hint = pos_hint;
             if effective_hint.is_none() {
-                let candidates = if lang.as_str() == "en" {
-                    english_lemma_candidates_with_pos(&norm)
-                } else if lang.as_str() == "pt" {
-                    portuguese_lemma_candidates_with_pos(&norm)
-                } else {
-                    Vec::new()
-                };
+                let candidates = self.lemma_candidates_with_pos(lang, &norm);
                 for (cand, mh) in candidates {
                     if cand != norm
                         && mh.is_some()
@@ -6871,6 +6942,11 @@ impl AssociativeMemory {
             } else {
                 Some(self.procedural_skills.clone())
             },
+            learned_morphology_suffixes: if self.learned_morphology_suffixes.is_empty() {
+                None
+            } else {
+                Some(self.learned_morphology_suffixes.clone())
+            },
         };
 
         let tmp_path = path.with_extension("cbor.part");
@@ -7094,6 +7170,7 @@ impl AssociativeMemory {
                 .map(EpistemicWorldState::from_snapshot)
                 .unwrap_or_default(),
             procedural_skills: snap.procedural_skills.unwrap_or_default(),
+            learned_morphology_suffixes: snap.learned_morphology_suffixes.unwrap_or_default(),
         };
         mem.rebuild_relations_index();
         mem.rebuild_any_label_index();

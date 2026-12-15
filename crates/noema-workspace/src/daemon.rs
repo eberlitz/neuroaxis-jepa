@@ -20,8 +20,8 @@ use noema_core::{
 };
 use noema_ingest::curriculum::{
     AudioFolderCurriculumIndex, CocoCurriculumIndex, CurriculumItem, CurriculumSourceKind,
-    CurriculumSourceSpec, Esc50CurriculumIndex, read_tech_docs_chunk, read_tinystories_chunk,
-    read_wiki_jsonl_chunk,
+    CurriculumSourceSpec, Esc50CurriculumIndex, Flickr30kCurriculumIndex, read_tech_docs_chunk,
+    read_tinystories_chunk, read_wiki_jsonl_chunk,
 };
 use noema_memory::{
     AssociativeMemory, IngestionCursorStore, RelationSource, StudyCursor, WalConfig,
@@ -38,7 +38,8 @@ use crate::camera::{
 };
 use crate::code_vocoder_pipeline::{CodeVocoderPipeline, CodeVocoderPipelineConfig};
 use crate::decoders::{LlmTalkerBridge, LlmTalkerConfig, LlmTalkerEndpoint};
-use crate::discourse::{normalize_discourse_text, segment_clauses};
+use crate::discourse::{normalize_discourse_text_with_grammar, segment_clauses_with_grammar};
+use crate::grammar_rules::{GrammarRuleStore, default_grammar_rule_store};
 use crate::engine::CognitiveEngine;
 use crate::inner_voice::{InnerVoiceConfig, InnerVoiceInputPipeline, InnerVoiceOutputPipeline};
 use crate::ipc::IpcServer;
@@ -616,7 +617,8 @@ fn initial_cursor_for_job(job: &StudyJobSpec) -> StudyCursor {
             CurriculumSourceKind::SimpleWikiJsonl { .. }
             | CurriculumSourceKind::TinyStoriesText { .. }
             | CurriculumSourceKind::TechMarkdownDocs { .. } => ModalityId::text(),
-            CurriculumSourceKind::CocoCaptions { .. } => ModalityId::vision(),
+            CurriculumSourceKind::CocoCaptions { .. }
+            | CurriculumSourceKind::Flickr30kCaptions { .. } => ModalityId::vision(),
             CurriculumSourceKind::Esc50Audio { .. }
             | CurriculumSourceKind::AudioFolder { .. } => ModalityId::audio(),
         },
@@ -1447,6 +1449,7 @@ fn should_drop_paired_text(job_id: &str, record_idx: u64, dropout_prob: f32) -> 
 #[derive(Default)]
 struct CurriculumCaches {
     coco: HashMap<PathBuf, CocoCurriculumIndex>,
+    flickr30k: HashMap<PathBuf, Flickr30kCurriculumIndex>,
     esc50: HashMap<PathBuf, Esc50CurriculumIndex>,
     audio_folders: HashMap<PathBuf, AudioFolderCurriculumIndex>,
     tech_docs: HashMap<(PathBuf, String), Vec<CurriculumItem>>,
@@ -1943,6 +1946,34 @@ fn run_scheduler_loop(
                                     Vec::new()
                                 }
                             }
+                            CurriculumSourceKind::Flickr30kCaptions {
+                                images_dir,
+                                captions_csv,
+                                lang,
+                            } => {
+                                if !caches.flickr30k.contains_key(captions_csv) {
+                                    match Flickr30kCurriculumIndex::load(images_dir, captions_csv) {
+                                        Ok(idx) => {
+                                            caches.flickr30k.insert(captions_csv.clone(), idx);
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "[daemon] Flickr30k index error '{}': {e}",
+                                                captions_csv.display()
+                                            );
+                                            job_done = true;
+                                        }
+                                    }
+                                }
+                                if let Some(idx_ref) = caches.flickr30k.get(captions_csv) {
+                                    let ch = idx_ref.slice(cursor.record_index, fetch_count, lang);
+                                    next_record_index = ch.next_record_index;
+                                    stream_exhausted = ch.exhausted;
+                                    ch.items
+                                } else {
+                                    Vec::new()
+                                }
+                            }
                             CurriculumSourceKind::Esc50Audio {
                                 wav_dir,
                                 meta_csv,
@@ -2264,6 +2295,9 @@ fn run_scheduler_loop(
                     }
                     CurriculumSourceKind::CocoCaptions { captions_json, .. } => {
                         caches.coco.remove(captions_json);
+                    }
+                    CurriculumSourceKind::Flickr30kCaptions { captions_csv, .. } => {
+                        caches.flickr30k.remove(captions_csv);
                     }
                     CurriculumSourceKind::Esc50Audio { meta_csv, .. } => {
                         caches.esc50.remove(meta_csv);
@@ -2829,13 +2863,28 @@ fn resolve_grounded_shadow_concept(
     None
 }
 
-/// Level 3 parallel offline "Shadow Reader": borrows `&AssociativeMemory` read-only across up to
-/// `max_workers.clamp(1, 4)` scoped threads (zero memory cloning) to extract corroborated
-/// co-activations and simple grounded `Hypernym` relations across bulk text shards.
+/// Level 3 parallel offline "Shadow Reader" using [`default_grammar_rule_store`] (`M46`/`M65b`).
 pub fn shadow_read_text_shards(
     memory: &AssociativeMemory,
     docs: &[(LanguageTag, String)],
     max_workers: usize,
+) -> ShadowShardSummary {
+    shadow_read_text_shards_with_grammar(
+        memory,
+        docs,
+        max_workers,
+        default_grammar_rule_store(),
+    )
+}
+
+/// Level 3 parallel offline "Shadow Reader": borrows `&AssociativeMemory` and `&GrammarRuleStore`
+/// read-only across up to `max_workers.clamp(1, 4)` scoped threads (zero memory cloning) to extract
+/// corroborated co-activations and data-driven typed semantic relations across bulk text shards (`M65b`).
+pub fn shadow_read_text_shards_with_grammar(
+    memory: &AssociativeMemory,
+    docs: &[(LanguageTag, String)],
+    max_workers: usize,
+    grammar: &GrammarRuleStore,
 ) -> ShadowShardSummary {
     if docs.is_empty() {
         return ShadowShardSummary::default();
@@ -2854,8 +2903,8 @@ pub fn shadow_read_text_shards(
                 let mut rels: HashMap<(ConceptId, SemanticRelationKind, ConceptId), u32> =
                     HashMap::new();
                 for (lang, raw_text) in chunk {
-                    let norm = normalize_discourse_text(raw_text, lang);
-                    for clause in segment_clauses(&norm.normalized) {
+                    let norm = normalize_discourse_text_with_grammar(raw_text, lang, false, grammar);
+                    for clause in segment_clauses_with_grammar(&norm.normalized, lang, grammar) {
                         let toks = tokenize_words(&clause);
                         if toks.len() < 2 {
                             continue;
@@ -2876,23 +2925,18 @@ pub fn shadow_read_text_shards(
                                 *pairs.entry(key).or_insert(0) += 1;
                             }
                         }
-                        // Simple grounded copular IsA extraction ("X is a Y" / "X é um(a) Y").
-                        for pos in 1..toks.len().saturating_sub(2) {
-                            let is_cop = (lang.as_str() == "en"
-                                && toks[pos] == "is"
-                                && matches!(toks[pos + 1].as_str(), "a" | "an"))
-                                || (lang.as_str() == "pt"
-                                    && toks[pos] == "é"
-                                    && matches!(toks[pos + 1].as_str(), "um" | "uma"));
-                            if is_cop {
+                        // Data-driven typed relation extraction via GrammarRuleStore (`M65b`).
+                        if let Some((start_idx, pat_len, rel_kind)) =
+                            grammar.match_relation_pattern(lang, &toks, false)
+                        {
+                            let end_idx = start_idx + pat_len;
+                            if start_idx > 0 && end_idx < toks.len() {
                                 if let (Some(subj), Some(obj)) = (
-                                    resolve_grounded_shadow_concept(memory, lang, &toks[pos - 1]),
-                                    resolve_grounded_shadow_concept(memory, lang, &toks[pos + 2]),
+                                    resolve_grounded_shadow_concept(memory, lang, &toks[start_idx - 1]),
+                                    resolve_grounded_shadow_concept(memory, lang, &toks[end_idx]),
                                 ) {
                                     if subj != obj {
-                                        *rels
-                                            .entry((subj, SemanticRelationKind::Hypernym, obj))
-                                            .or_insert(0) += 1;
+                                        *rels.entry((subj, rel_kind, obj)).or_insert(0) += 1;
                                     }
                                 }
                             }
@@ -3112,15 +3156,15 @@ mod tests {
         let ds_dir = root.join("datasets");
         let text_dir = ds_dir.join("text");
         let docs_dir = root.join("docs");
-        let coco_imgs = ds_dir.join("coco2017/val2017");
-        let coco_ann = ds_dir.join("coco2017/annotations");
+        let flickr_imgs = ds_dir.join("flickr30k/images");
+        let flickr_root = ds_dir.join("flickr30k");
         let esc_wavs = ds_dir.join("esc50/audio");
         let esc_meta = ds_dir.join("esc50/meta");
         let ckpt_dir = root.join("ckpts");
         let session_dir = root.join("session");
         let sock_path = root.join("noema.sock");
         for d in [
-            &text_dir, &docs_dir, &coco_imgs, &coco_ann, &esc_wavs, &esc_meta, &ckpt_dir,
+            &text_dir, &docs_dir, &flickr_imgs, &flickr_root, &esc_wavs, &esc_meta, &ckpt_dir,
             &session_dir,
         ] {
             fs::create_dir_all(d).expect("mkdir");
@@ -3150,7 +3194,7 @@ mod tests {
         )
         .expect("write doc");
 
-        // 2. Paired Vision (COCO) & Audio (ESC-50) with neural 32d encoders
+        // 2. Paired Vision (Flickr30k train) & Audio (ESC-50 Folds 1-4) with neural 32d encoders
         let device = Device::flex();
         device.seed(99);
         let dim = 32usize;
@@ -3161,8 +3205,7 @@ mod tests {
             .save_checkpoint(&ckpt_dir.join(format!("audio_encoder_{dim}d.bpk")))
             .expect("save audio");
 
-        let mut coco_images_json = Vec::new();
-        let mut coco_anns_json = Vec::new();
+        let mut flickr_rows = vec!["raw,sentids,split,filename,img_id".to_string()];
         let mut esc_csv = String::from("filename,fold,target,category,esc10,src_file,take\n");
         let sr = 16_000u32;
         for i in 0..4 {
@@ -3178,12 +3221,10 @@ mod tests {
             let fname = format!("img_{i}.png");
             RgbImageFrame::new(64, 64, rgb)
                 .expect("rgb")
-                .save_png(&coco_imgs.join(&fname))
+                .save_png(&flickr_imgs.join(&fname))
                 .expect("save png");
-            coco_images_json.push(format!("{{\"id\": {}, \"file_name\": \"{fname}\"}}", i + 1));
-            coco_anns_json.push(format!(
-                "{{\"image_id\": {}, \"caption\": \"A wooden boat beside coastal pine trees in scene {i}.\"}}",
-                i + 1
+            flickr_rows.push(format!(
+                "\"[\"\"A wooden boat beside coastal pine trees in scene {i}.\"\"]\",\"[{i}]\",train,{fname},{i}"
             ));
 
             let freq = 350.0 + (i as f32) * 180.0;
@@ -3196,14 +3237,10 @@ mod tests {
             esc_csv.push_str(&format!("{wname},1,{i},{cat},True,1,A\n"));
         }
         fs::write(
-            coco_ann.join("captions_val2017.json"),
-            format!(
-                "{{\"images\": [{}], \"annotations\": [{}]}}",
-                coco_images_json.join(","),
-                coco_anns_json.join(",")
-            ),
+            flickr_root.join("flickr_annotations_30k.csv"),
+            flickr_rows.join("\n"),
         )
-        .expect("write captions");
+        .expect("write flickr30k train captions");
         fs::write(esc_meta.join("esc50.csv"), esc_csv).expect("write esc50");
 
         let cfg_ws = WorkspaceConfig {

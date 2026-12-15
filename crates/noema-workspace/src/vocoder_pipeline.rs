@@ -297,10 +297,7 @@ fn broca_fallback_draft(thought: &ThoughtState) -> String {
         .filter(|s| !s.is_empty())
         .collect();
     if !labels.is_empty() {
-        if thought.preferred_lang.as_str().eq_ignore_ascii_case("pt") {
-            return format!("Conceitos ativos: {}.", labels.join(", "));
-        }
-        return format!("Active concepts: {}.", labels.join(", "));
+        return format!("{}.", labels.join(", "));
     }
     thought.telemetry.input_summary.trim().to_string()
 }

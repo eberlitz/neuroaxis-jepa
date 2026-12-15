@@ -26,6 +26,12 @@ pub enum CurriculumSourceKind {
         captions_json: PathBuf,
         lang: LanguageTag,
     },
+    /// Training-only Flickr30k (`split == "train"`) natural images + captions (`M65b`).
+    Flickr30kCaptions {
+        images_dir: PathBuf,
+        captions_csv: PathBuf,
+        lang: LanguageTag,
+    },
     Esc50Audio {
         wav_dir: PathBuf,
         meta_csv: PathBuf,
@@ -714,6 +720,124 @@ impl CocoCurriculumIndex {
     }
 }
 
+/// Deterministic searchable index over Flickr30k `split == "train"` captioned images
+/// (strictly zero held-out Flickr val/test or COCO images, `M65b`).
+#[derive(Debug, Clone)]
+pub struct Flickr30kCurriculumIndex {
+    entries: Vec<IndexedCocoItem>,
+}
+
+fn parse_flickr_csv_train_row(line: &str) -> Option<(String, String)> {
+    let mut fields: Vec<String> = Vec::with_capacity(5);
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.trim_end_matches(['\r', '\n']).chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == ',' {
+            fields.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    fields.push(cur);
+    if fields.len() < 4 {
+        return None;
+    }
+    let split = fields[2].trim();
+    if !split.eq_ignore_ascii_case("train") {
+        return None;
+    }
+    let filename = fields[3].trim().to_string();
+    if filename.is_empty() || filename.starts_with("._") {
+        return None;
+    }
+    let captions: Vec<String> = serde_json::from_str::<Vec<String>>(fields[0].trim()).ok()?;
+    let caption = captions
+        .iter()
+        .map(|s| s.trim())
+        .find(|s| (20..=140).contains(&s.len()))
+        .or_else(|| captions.first().map(|s| s.trim()))?
+        .to_string();
+    (!caption.is_empty()).then_some((filename, caption))
+}
+
+impl Flickr30kCurriculumIndex {
+    pub fn load(images_dir: &Path, captions_csv: &Path) -> Result<Self, IngestError> {
+        let file = File::open(captions_csv).map_err(|source| IngestError::Io {
+            path: captions_csv.to_path_buf(),
+            source,
+        })?;
+        let reader = BufReader::new(file);
+        let mut entries = Vec::new();
+        for (line_idx, line) in reader.lines().enumerate() {
+            if line_idx == 0 {
+                continue;
+            }
+            let Ok(raw) = line else {
+                continue;
+            };
+            let Some((fname, caption)) = parse_flickr_csv_train_row(&raw) else {
+                continue;
+            };
+            let image_path = images_dir.join(&fname);
+            if !image_path.is_file() {
+                continue;
+            }
+            entries.push(IndexedCocoItem {
+                image_path,
+                caption,
+            });
+        }
+        entries.sort_by(|a, b| a.image_path.cmp(&b.image_path));
+        Ok(Self { entries })
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn slice(
+        &self,
+        start_record_index: u64,
+        max_items: usize,
+        lang: &LanguageTag,
+    ) -> CurriculumChunk {
+        let start = (start_record_index as usize).min(self.entries.len());
+        let end = start.saturating_add(max_items).min(self.entries.len());
+        let items = self.entries[start..end]
+            .iter()
+            .map(|e| CurriculumItem::CaptionedImage {
+                image_path: e.image_path.clone(),
+                caption: e.caption.clone(),
+                lang: lang.clone(),
+            })
+            .collect();
+        CurriculumChunk {
+            items,
+            next_byte_offset: 0,
+            next_record_index: end as u64,
+            exhausted: end >= self.entries.len(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct IndexedEsc50Item {
     wav_path: PathBuf,
@@ -932,8 +1056,9 @@ impl AudioFolderCurriculumIndex {
     }
 }
 
-/// Discovers available multimodal datasets under `datasets_dir` (and optional `tech_docs_dir`),
-/// returning interleaved streams in `(Text EN -> Vision -> Text PT -> Audio -> Stories -> TechDocs)` order.
+/// Discovers available multimodal training datasets under `datasets_dir` (and optional
+/// `tech_docs_dir`), strictly excluding held-out `coco2017`, `ESC-50` Fold 5, and `*_eval.jsonl`,
+/// and dynamically discovering all `*_<lang>.jsonl` training shards (`M65b`).
 pub fn discover_curriculum_sources(
     datasets_dir: &Path,
     tech_docs_dir: Option<&Path>,
@@ -941,50 +1066,79 @@ pub fn discover_curriculum_sources(
 ) -> Vec<CurriculumSourceSpec> {
     let mut specs = Vec::new();
     let en = LanguageTag::en();
-    let pt = LanguageTag::pt();
 
-    let simplewiki = datasets_dir.join("text").join("simplewiki_en.jsonl");
-    if simplewiki.is_file() {
-        specs.push(CurriculumSourceSpec {
-            source_id: "curriculum:simplewiki_en".to_string(),
-            modality: ModalityId::text(),
-            kind: CurriculumSourceKind::SimpleWikiJsonl {
-                path: simplewiki,
-                lang: en.clone(),
-            },
-            max_items: max_per_source,
-        });
+    // Auto-discover all training-only `*_<lang>.jsonl` shards under `<train>/text/`.
+    let text_dir = datasets_dir.join("text");
+    let mut text_shards: Vec<(LanguageTag, String, PathBuf)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&text_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".jsonl") || name.ends_with("_eval.jsonl") {
+                continue;
+            }
+            let stem = name.trim_end_matches(".jsonl");
+            let lang_code = stem.rsplit('_').next().unwrap_or("").trim();
+            if (2..=8).contains(&lang_code.len())
+                && lang_code.chars().all(|c| c.is_ascii_alphabetic())
+            {
+                text_shards.push((
+                    LanguageTag::new(lang_code.to_lowercase()),
+                    stem.to_string(),
+                    path,
+                ));
+            }
+        }
     }
+    text_shards.sort_by(|a, b| {
+        let a_en = a.0.as_str() == "en";
+        let b_en = b.0.as_str() == "en";
+        b_en.cmp(&a_en)
+            .then_with(|| a.0.as_str().cmp(b.0.as_str()))
+            .then_with(|| a.1.cmp(&b.1))
+    });
 
-    let coco_images = datasets_dir.join("coco2017").join("val2017");
-    let coco_captions = datasets_dir
-        .join("coco2017")
-        .join("annotations")
-        .join("captions_val2017.json");
-    if coco_images.is_dir() && coco_captions.is_file() {
-        specs.push(CurriculumSourceSpec {
-            source_id: "curriculum:coco_val2017".to_string(),
-            modality: ModalityId::vision(),
-            kind: CurriculumSourceKind::CocoCaptions {
-                images_dir: coco_images,
-                captions_json: coco_captions,
-                lang: en.clone(),
-            },
-            max_items: max_per_source,
-        });
-    }
+    // Interleave primary EN wiki (if present) -> Flickr30k Train Vision -> additional langs -> Audio -> Stories -> Docs.
+    let mut pushed_flickr = false;
+    let push_flickr = |specs: &mut Vec<CurriculumSourceSpec>, datasets_dir: &Path, en: &LanguageTag| {
+        let f_imgs = datasets_dir.join("flickr30k").join("images");
+        let f_csv = datasets_dir
+            .join("flickr30k")
+            .join("flickr_annotations_30k.csv");
+        if f_imgs.is_dir() && f_csv.is_file() {
+            specs.push(CurriculumSourceSpec {
+                source_id: "curriculum:flickr30k_train".to_string(),
+                modality: ModalityId::vision(),
+                kind: CurriculumSourceKind::Flickr30kCaptions {
+                    images_dir: f_imgs,
+                    captions_csv: f_csv,
+                    lang: en.clone(),
+                },
+                max_items: max_per_source,
+            });
+        }
+    };
 
-    let ptwiki = datasets_dir.join("text").join("ptwiki_pt.jsonl");
-    if ptwiki.is_file() {
+    for (lang, stem, path) in text_shards {
+        let is_en = lang.as_str() == "en";
         specs.push(CurriculumSourceSpec {
-            source_id: "curriculum:ptwiki_pt".to_string(),
+            source_id: format!("curriculum:{stem}"),
             modality: ModalityId::text(),
-            kind: CurriculumSourceKind::SimpleWikiJsonl {
-                path: ptwiki,
-                lang: pt,
-            },
+            kind: CurriculumSourceKind::SimpleWikiJsonl { path, lang },
             max_items: max_per_source,
         });
+        if is_en && !pushed_flickr {
+            push_flickr(&mut specs, datasets_dir, &en);
+            pushed_flickr = true;
+        }
+    }
+    if !pushed_flickr {
+        push_flickr(&mut specs, datasets_dir, &en);
     }
 
     let esc_wav = datasets_dir.join("esc50").join("audio");
