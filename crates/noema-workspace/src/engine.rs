@@ -34,6 +34,7 @@ use crate::input_pipeline::{
     InputPipeline, TimeInputPipeline, TimeObservation, process_perceptual_frame_with_vram,
 };
 use crate::language_learner::LanguageSelfLearner;
+use crate::l3_immersion::{L3ImmersionConfig, L3ImmersionReport, UnsupervisedL3Immersion};
 use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel};
 use crate::neurogenesis::{DynamicRimPool, DynamicSpecialistSummary, NeurogenesisConfig};
 use crate::output_router::HostOutputRouterCache;
@@ -3986,6 +3987,126 @@ impl CognitiveEngine {
             hop_cosines,
             halted_early,
         }
+    }
+
+    /// Runs unsupervised Milestone 65 (`R-142`–`R-149`) L3 immersion for target language `lang`
+    /// over held-out-free `train_sentences`, perceptual/cognate pivots, VecMap CSLS, Morfessor MDL
+    /// morphology, and Riedel-gated grammar induction, syncing memory edits back to VRAM.
+    /// Zero L3 words or rules are hardcoded.
+    pub fn immerse_l3_corpus(
+        &mut self,
+        lang: &LanguageTag,
+        train_sentences: &[String],
+        candidate_concepts: &[ConceptId],
+        situated_pivots: &[(String, ConceptId)],
+        cfg: &L3ImmersionConfig,
+    ) -> Result<L3ImmersionReport, WorkspaceError> {
+        let en = LanguageTag::en();
+        let mut pivots_bound = 0usize;
+        for (surf, raw_cid) in situated_pivots {
+            let cid = self.memory.canonical_id(*raw_cid);
+            let _ = self
+                .language_learner
+                .observe_perceptual_pivot(&mut self.memory, lang, surf, cid, 1.0);
+            let r = self
+                .language_learner
+                .observe_perceptual_pivot(&mut self.memory, lang, surf, cid, 1.0);
+            if r.bound {
+                pivots_bound += 1;
+            }
+        }
+
+        // Artetxe et al. (`R-142`) identical-orthography bootstrap if fewer than 4 anchors exist
+        // for `lang`: match pure-alphabetic >= 4-char tokens appearing >= 3 times in `train_sentences`
+        // that uniquely name a single grounded candidate concept in `en`.
+        if self.language_learner.bound_pivot_count(lang) < 4 && !train_sentences.is_empty() {
+            let mut tok_freq: HashMap<String, usize> = HashMap::new();
+            for s in train_sentences {
+                for tok in tokenize_words(s) {
+                    if tok.chars().count() >= 4 && tok.chars().all(|c| c.is_alphabetic()) {
+                        *tok_freq.entry(tok).or_insert(0) += 1;
+                    }
+                }
+            }
+            let mut en_label_to_cid: HashMap<String, Option<ConceptId>> = HashMap::new();
+            for &raw_cid in candidate_concepts {
+                let cid = self.memory.canonical_id(raw_cid);
+                if let Some(lbl) = self.memory.canonical_label(cid, &en) {
+                    let clean = lbl.trim().to_lowercase();
+                    if clean.chars().count() >= 4 && clean.chars().all(|c| c.is_alphabetic()) {
+                        en_label_to_cid
+                            .entry(clean)
+                            .and_modify(|slot| {
+                                if slot.is_some_and(|prev| prev != cid) {
+                                    *slot = None;
+                                }
+                            })
+                            .or_insert(Some(cid));
+                    }
+                }
+            }
+            let mut cognates: Vec<(String, ConceptId, usize)> = en_label_to_cid
+                .into_iter()
+                .filter_map(|(tok, cid_opt)| {
+                    let cid = cid_opt?;
+                    let freq = tok_freq.get(&tok).copied().unwrap_or(0);
+                    (freq >= 3).then_some((tok, cid, freq))
+                })
+                .collect();
+            cognates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+            for (tok, cid, _) in cognates.into_iter().take(64) {
+                if self.memory.resolve_lexeme(lang, &tok).is_empty() {
+                    let _ = self.language_learner.observe_perceptual_pivot(
+                        &mut self.memory,
+                        lang,
+                        &tok,
+                        cid,
+                        0.9,
+                    );
+                    let r = self.language_learner.observe_perceptual_pivot(
+                        &mut self.memory,
+                        lang,
+                        &tok,
+                        cid,
+                        0.9,
+                    );
+                    if r.bound {
+                        pivots_bound += 1;
+                    }
+                }
+            }
+        }
+
+        let vecmap_cap = train_sentences.len().min(2000);
+        let vecmap = self.language_learner.learn_from_monolingual_corpus_vecmap(
+            &mut self.memory,
+            lang,
+            &train_sentences[..vecmap_cap],
+            candidate_concepts,
+            cfg.vecmap_rounds,
+            cfg.vecmap_min_csls,
+            cfg.vecmap_min_margin,
+        )?;
+        let grammar = UnsupervisedL3Immersion::induce_grammar_from_corpus(
+            &self.memory,
+            &mut self.language_learner,
+            &mut self.grammar_rules,
+            lang,
+            train_sentences,
+            &[],
+            &[],
+            &[],
+            cfg,
+            self.epoch,
+        );
+        self.vram_index.sync_modified_rows(&mut self.memory);
+
+        Ok(L3ImmersionReport {
+            lang: lang.as_str().to_string(),
+            perceptual_pivots_bound: pivots_bound,
+            vecmap,
+            grammar,
+        })
     }
 }
 

@@ -17,12 +17,14 @@
 //!    and `anchor_cos >= 0.95` zero-forgetting protection.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use burn::prelude::Device;
 use noema_core::{
-    ConceptId, LanguageTag, PartOfSpeech, SemanticCategory, SemanticRelationKind, tokenize_words,
+    ConceptId, DEFAULT_CONCEPT_DIM, LanguageTag, PartOfSpeech, SemanticCategory,
+    SemanticRelationKind, l2_normalize, tokenize_words,
 };
 use noema_memory::AssociativeMemory;
 use serde::{Deserialize, Serialize};
@@ -33,6 +35,11 @@ use crate::grammar_rules::{
 };
 use crate::language_learner::{LanguageSelfLearner, VecMapAlignmentReport};
 use crate::model::WorkspaceError;
+use crate::neural_encoders::{
+    NeuralAudioEncoder, NeuralVisionEncoder, VISION_INPUT_SIZE, parse_flickr30k_csv_row,
+    rgb_frame_to_chw, waveform_to_log_mel_40x64,
+};
+use crate::perceptual::{RgbImageFrame, read_wav_mono};
 
 /// Configuration for [`UnsupervisedL3Immersion`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,6 +116,8 @@ pub struct L3ImmersionReport {
 
 type RelationSpanBag =
     HashMap<(Vec<String>, SemanticRelationKind), HashSet<(ConceptId, ConceptId)>>;
+type QuestionParadigmBag =
+    HashMap<(Vec<String>, &'static str), (HashSet<ConceptId>, HashSet<String>)>;
 
 /// Streams a Wikimedia JSONL shard (`{"title": ..., "text": ...}`) and splits strictly into
 /// `(train_sentences, eval_sentences)` by `article_idx % holdout_mod != 0` vs `== 0` (`80/20` when
@@ -159,6 +168,202 @@ pub fn load_wiki_jsonl_split(
     }
 
     Ok((train_sents, eval_sents))
+}
+
+/// Loads real `ESC-50` Folds `1–4` ONLY (strictly excluding held-out Fold 5) `16 kHz` audio
+/// prototypes via the frozen `audio_encoder_512d.bpk` (`M65`, zero test-split leakage).
+pub fn load_esc50_train_audio_vectors(
+    wanted_categories: &[&str],
+    datasets_root: &Path,
+    ckpt_dir: &Path,
+    device: &Device,
+) -> HashMap<String, Vec<f32>> {
+    let mut out = HashMap::new();
+    let ckpt = ckpt_dir.join("audio_encoder_512d.bpk");
+    let meta = datasets_root.join("esc50").join("meta").join("esc50.csv");
+    let wav_dir = datasets_root.join("esc50").join("audio");
+    if !ckpt.is_file() || !meta.is_file() || !wav_dir.is_dir() || wanted_categories.is_empty() {
+        return out;
+    }
+    let infer_dev = device.clone().without_autodiff();
+    let Ok(enc) = NeuralAudioEncoder::new(DEFAULT_CONCEPT_DIM, &infer_dev).load_checkpoint(&ckpt)
+    else {
+        return out;
+    };
+    let Ok(csv_text) = fs::read_to_string(&meta) else {
+        return out;
+    };
+    for line in csv_text.lines().skip(1) {
+        let cols: Vec<&str> = line.split(',').collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let fname = cols[0].trim();
+        let fold: u32 = cols[1].trim().parse().unwrap_or(5);
+        let category = cols[3].trim();
+        // STRICT EVAL HYGIENE: NEVER touch ESC-50 Fold 5!
+        if fold == 5 || !wanted_categories.contains(&category) || out.contains_key(category) {
+            continue;
+        }
+        let wav_path = wav_dir.join(fname);
+        if let Ok((samples, sr)) = read_wav_mono(&wav_path) {
+            let mel = waveform_to_log_mel_40x64(&samples, sr);
+            if let Ok(vec) = enc.encode_mel_batch(&mel, 1, &infer_dev) {
+                out.insert(category.to_string(), l2_normalize(&vec));
+            }
+        }
+        if out.len() >= wanted_categories.len() {
+            break;
+        }
+    }
+    out
+}
+
+/// Loads real `Flickr30k` **train split ONLY** (strictly excluding Flickr val/test and all `COCO`
+/// images) visual concept centroids via the frozen `vision_encoder_512d.bpk` (`M65`, `CVCL`/`MUVE`).
+///
+/// Streams `flickr_annotations_30k.csv` and decodes only up to `max_imgs_per_word` matched JPGs
+/// per requested English concept word so loading stays `< 1s` and lightweight in RAM.
+pub fn load_flickr30k_train_vision_vectors(
+    wanted_en_words: &[&str],
+    datasets_root: &Path,
+    ckpt_dir: &Path,
+    max_imgs_per_word: usize,
+    device: &Device,
+) -> HashMap<String, Vec<f32>> {
+    let mut out = HashMap::new();
+    let ckpt = ckpt_dir.join("vision_encoder_512d.bpk");
+    let fdir = datasets_root.join("flickr30k");
+    let csv_path = fdir.join("flickr_annotations_30k.csv");
+    let img_dir = fdir.join("images");
+    if !ckpt.is_file() || !csv_path.is_file() || !img_dir.is_dir() || wanted_en_words.is_empty() {
+        return out;
+    }
+    let cap_per_word = max_imgs_per_word.clamp(1, 6);
+    let wanted_set: HashSet<&str> = wanted_en_words.iter().copied().collect();
+    let Ok(file) = File::open(&csv_path) else {
+        return out;
+    };
+    let reader = BufReader::new(file);
+
+    let mut per_word_paths: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut full_words = 0usize;
+    for (idx, line) in reader.lines().enumerate() {
+        if idx == 0 {
+            continue;
+        }
+        let Ok(raw) = line else {
+            continue;
+        };
+        let Some((caps, split, filename)) = parse_flickr30k_csv_row(&raw) else {
+            continue;
+        };
+        // STRICT EVAL HYGIENE: ONLY Karpathy `train` split!
+        if split != "train" {
+            continue;
+        }
+        let img_path = img_dir.join(&filename);
+        if !img_path.is_file() {
+            continue;
+        }
+        let mut matched_here = HashSet::new();
+        for cap in &caps {
+            for tok in tokenize_words(cap) {
+                if let Some(&w) = wanted_set.get(tok.as_str()) {
+                    matched_here.insert(w);
+                }
+            }
+        }
+        for w in matched_here {
+            let entry = per_word_paths.entry(w.to_string()).or_default();
+            if entry.len() < cap_per_word && !entry.contains(&img_path) {
+                entry.push(img_path.clone());
+                if entry.len() == cap_per_word {
+                    full_words += 1;
+                }
+            }
+        }
+        if full_words >= wanted_set.len() {
+            break;
+        }
+    }
+    if per_word_paths.is_empty() {
+        return out;
+    }
+
+    let infer_dev = device.clone().without_autodiff();
+    let Ok(enc) = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &infer_dev).load_checkpoint(&ckpt)
+    else {
+        return out;
+    };
+
+    // Deduplicate image decodes across words.
+    let mut unique_paths: Vec<PathBuf> = Vec::new();
+    let mut path_to_idx: HashMap<PathBuf, usize> = HashMap::new();
+    for paths in per_word_paths.values() {
+        for p in paths {
+            if !path_to_idx.contains_key(p) {
+                let id = unique_paths.len();
+                path_to_idx.insert(p.clone(), id);
+                unique_paths.push(p.clone());
+            }
+        }
+    }
+
+    let mut path_vecs: HashMap<usize, Vec<f32>> = HashMap::with_capacity(unique_paths.len());
+    let mut batch_chw = Vec::new();
+    let mut batch_idxs = Vec::new();
+    let area3 = 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+    let flush = |chw: &mut Vec<f32>,
+                 idxs: &mut Vec<usize>,
+                 dst: &mut HashMap<usize, Vec<f32>>| {
+        if idxs.is_empty() {
+            return;
+        }
+        if let Ok(embs) = enc.forward_chw_valid(chw, idxs.len(), &infer_dev) {
+            for (bi, &pid) in idxs.iter().enumerate() {
+                let slice = &embs[bi * DEFAULT_CONCEPT_DIM..(bi + 1) * DEFAULT_CONCEPT_DIM];
+                dst.insert(pid, l2_normalize(slice));
+            }
+        }
+        chw.clear();
+        idxs.clear();
+    };
+    for (pid, p) in unique_paths.iter().enumerate() {
+        if let Ok(frame) = RgbImageFrame::from_file(p) {
+            let chw = rgb_frame_to_chw(&frame);
+            if chw.len() == area3 {
+                batch_chw.extend_from_slice(&chw);
+                batch_idxs.push(pid);
+                if batch_idxs.len() >= 16 {
+                    flush(&mut batch_chw, &mut batch_idxs, &mut path_vecs);
+                }
+            }
+        }
+    }
+    flush(&mut batch_chw, &mut batch_idxs, &mut path_vecs);
+
+    for (w, paths) in per_word_paths {
+        let mut sum = vec![0.0f32; DEFAULT_CONCEPT_DIM];
+        let mut cnt = 0usize;
+        for p in paths {
+            if let Some(pid) = path_to_idx.get(&p) {
+                if let Some(v) = path_vecs.get(pid) {
+                    for (d, &x) in sum.iter_mut().zip(v.iter()) {
+                        *d += x;
+                    }
+                    cnt += 1;
+                }
+            }
+        }
+        if cnt > 0 {
+            let norm = l2_normalize(&sum);
+            if norm.iter().all(|x| x.is_finite()) {
+                out.insert(w, norm);
+            }
+        }
+    }
+    out
 }
 
 fn resolve_token_in_lang(
@@ -317,8 +522,7 @@ impl UnsupervisedL3Immersion {
                         continue;
                     }
                     // Strip a single trailing determiner from the span when the core pattern is
-                    // still non-empty (so `"está en el"` normalizes to `"está en"` while `"es un"`
-                    // keeps both `"es un"` and `"es"` when corroborated).
+                    // still non-empty (`<rel> <det>` -> `<rel>`).
                     let mut spans_to_record: Vec<Vec<String>> = vec![raw_span.to_vec()];
                     if raw_span.len() >= 2
                         && raw_span
@@ -382,6 +586,12 @@ impl UnsupervisedL3Immersion {
         // Stage C: Negation Cue & Negated Relation Pattern Induction (`R-148`/`R-149`).
         // Detect 1-token insertions or substitutions on already-induced positive patterns that
         // connect pairs (c_subj, c_obj) where `c_subj` does NOT hold `rel_kind` to `c_obj`.
+        let mut pos_pattern_tokens: HashSet<String> = HashSet::new();
+        for (pat, _) in &induced_pos_patterns {
+            for t in pat {
+                pos_pattern_tokens.insert(t.clone());
+            }
+        }
         let mut neg_cue_pairs: HashMap<String, HashSet<(ConceptId, ConceptId)>> = HashMap::new();
         let mut neg_pat_bags: RelationSpanBag = HashMap::new();
 
@@ -426,9 +636,12 @@ impl UnsupervisedL3Immersion {
                             continue;
                         }
                         for cand_span in [raw_span, trimmed_span] {
-                            if let Some(diff_tok) =
-                                single_token_insertion_or_sub(pos_span, cand_span, &induced_dets)
-                            {
+                            if let Some(diff_tok) = single_token_insertion_or_sub(
+                                pos_span,
+                                cand_span,
+                                &induced_dets,
+                                &pos_pattern_tokens,
+                            ) {
                                 if resolve_token_in_lang(memory, learner, lang, &diff_tok).is_some()
                                 {
                                     continue;
@@ -651,8 +864,9 @@ impl UnsupervisedL3Immersion {
             rep.pronouns += 1;
         }
 
-        // Stage E: Question Schema Induction (`R-147`) from grounded training-split Q&A pairs.
+        // Stage E: Question Schema Induction + Pre-Nominal Determiner Paradigm Abstraction (`R-147`).
         let mut q_bags: HashMap<(Vec<String>, &'static str), HashSet<ConceptId>> = HashMap::new();
+        let mut paradigm_bags: QuestionParadigmBag = HashMap::new();
         for ex in situated_qa_pairs {
             let toks = tokenize_words(&ex.question);
             if toks.len() < 2 {
@@ -669,15 +883,6 @@ impl UnsupervisedL3Immersion {
                 continue;
             };
             if topic_idx == 0 {
-                continue;
-            }
-            // Strip any trailing determiner immediately before the topic noun.
-            let mut cue_end = topic_idx;
-            while cue_end > 1 && induced_dets.contains(&toks[cue_end - 1]) {
-                cue_end -= 1;
-            }
-            let cue = toks[..cue_end].to_vec();
-            if cue.is_empty() || cue.len() > 3 {
                 continue;
             }
             // Infer semantic intent purely from the relation connecting `topic_cid` and `ans_cid`
@@ -702,8 +907,55 @@ impl UnsupervisedL3Immersion {
                     }
                 }
             }
-            if let Some(intent) = intent_opt {
+            let Some(intent) = intent_opt else {
+                continue;
+            };
+
+            // Strip any already-induced determiner immediately before the topic noun.
+            let mut cue_end = topic_idx;
+            while cue_end > 1 && induced_dets.contains(&toks[cue_end - 1]) {
+                cue_end -= 1;
+            }
+            let cue = toks[..cue_end].to_vec();
+            if !cue.is_empty() && cue.len() <= 3 {
                 q_bags.entry((cue, intent)).or_default().insert(topic_cid);
+            }
+            // Paradigm abstraction: if `toks[topic_idx - 1]` is an unbound short function slot
+            // (`1..=4` chars), also record under stem `toks[..topic_idx - 1]` so gendered/case
+            // determiner variants occurring before distinct topics unify naturally.
+            if topic_idx >= 2 {
+                let pre_tok = &toks[topic_idx - 1];
+                if !pre_tok.is_empty()
+                    && pre_tok.chars().count() <= 4
+                    && !induced_neg_cues.contains(pre_tok)
+                    && !induced_conjs.contains(pre_tok)
+                    && resolve_token_in_lang(memory, learner, lang, pre_tok).is_none()
+                {
+                    let stem_cue = toks[..topic_idx - 1].to_vec();
+                    if !stem_cue.is_empty() && stem_cue.len() <= 3 {
+                        let entry = paradigm_bags.entry((stem_cue, intent)).or_default();
+                        entry.0.insert(topic_cid);
+                        entry.1.insert(pre_tok.clone());
+                    }
+                }
+            }
+        }
+        // Promote paradigm determiner slots when >= 2 distinct topics share the stem AND either
+        // >= 2 distinct filler tokens exist or at least one filler is already an induced determiner.
+        for ((stem_cue, intent), (topics, fillers)) in paradigm_bags {
+            let has_known_det = fillers.iter().any(|f| induced_dets.contains(f));
+            if topics.len() >= 2 && (fillers.len() >= 2 || has_known_det) {
+                for slot_tok in fillers {
+                    if induced_dets.insert(slot_tok.clone()) {
+                        grammar.add_rule(
+                            lang.clone(),
+                            GrammarRuleKind::DeterminerRule { surface: slot_tok },
+                            base_epoch + 1,
+                        );
+                        rep.determiners += 1;
+                    }
+                }
+                q_bags.entry((stem_cue, intent)).or_default().extend(topics);
             }
         }
         for ((cue_tokens, intent), topics) in &q_bags {
@@ -812,11 +1064,12 @@ fn relation_to_question_intent(rel: SemanticRelationKind) -> Option<&'static str
 }
 
 /// Returns the single differing token if `cand` is a 1-token insertion into `base` OR a 1-token
-/// substitution of a determiner inside `base` (e.g. `"es un"` -> `"no es un"` or `"ist ein"` -> `"ist kein"`).
+/// substitution of a short pre-nominal/determiner slot inside `base`.
 fn single_token_insertion_or_sub(
     base: &[String],
     cand: &[String],
     determiners: &HashSet<String>,
+    positive_tokens: &HashSet<String>,
 ) -> Option<String> {
     if base.is_empty() || cand.is_empty() {
         return None;
@@ -853,7 +1106,12 @@ fn single_token_insertion_or_sub(
             }
         }
         if let Some(di) = diff_idx {
-            if determiners.contains(&base[di]) && !determiners.contains(&cand[di]) {
+            let is_short_slot =
+                determiners.contains(&base[di]) || (di + 1 == base.len() && base[di].chars().count() <= 4);
+            if is_short_slot
+                && !determiners.contains(&cand[di])
+                && !positive_tokens.contains(&cand[di])
+            {
                 return Some(cand[di].clone());
             }
         }

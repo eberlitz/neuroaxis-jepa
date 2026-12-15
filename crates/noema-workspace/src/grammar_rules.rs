@@ -11,10 +11,14 @@
 //! learned purely at runtime through explicit System-2 teaching or paired-example induction.
 
 use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
 use std::sync::OnceLock;
 
 use noema_core::{LanguageTag, SemanticRelationKind, stable_hash, tokenize_words};
 use serde::{Deserialize, Serialize};
+
+use crate::model::WorkspaceError;
 
 /// Grammatical case tag for morphosyntactic rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1726,6 +1730,42 @@ impl GrammarRuleStore {
             }
         }
         out
+    }
+
+    /// Saves this declarative grammar store atomically as JSON (`M65` session persistence).
+    pub fn save_json(&self, path: &Path) -> Result<(), WorkspaceError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    WorkspaceError::Store(format!("failed creating grammar dir: {e}"))
+                })?;
+            }
+        }
+        let tmp = path.with_extension("json.part");
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| {
+            WorkspaceError::Store(format!("failed serializing grammar rules: {e}"))
+        })?;
+        fs::write(&tmp, bytes)
+            .map_err(|e| WorkspaceError::Store(format!("failed writing grammar rules: {e}")))?;
+        fs::rename(&tmp, path)
+            .map_err(|e| WorkspaceError::Store(format!("failed renaming grammar rules: {e}")))?;
+        Ok(())
+    }
+
+    /// Loads a previously saved [`GrammarRuleStore`] JSON file.
+    pub fn load_json(path: &Path) -> Result<Self, WorkspaceError> {
+        let raw = fs::read_to_string(path).map_err(|e| {
+            WorkspaceError::Store(format!(
+                "failed reading grammar rules '{}': {e}",
+                path.display()
+            ))
+        })?;
+        serde_json::from_str(&raw).map_err(|e| {
+            WorkspaceError::Store(format!(
+                "failed parsing grammar rules '{}': {e}",
+                path.display()
+            ))
+        })
     }
 }
 

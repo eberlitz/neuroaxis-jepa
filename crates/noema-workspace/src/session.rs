@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::CognitiveEngine;
 use crate::frame_learner::SyntacticFrameLearner;
+use crate::grammar_rules::GrammarRuleStore;
+use crate::language_learner::LanguageSelfLearner;
 use crate::model::{WorkspaceError, WorkspaceModel};
 use crate::policy::{ActiveInferencePolicy, PolicyConfig};
 
@@ -19,16 +21,21 @@ use crate::policy::{ActiveInferencePolicy, PolicyConfig};
 pub struct SessionPaths {
     pub memory_path: PathBuf,
     pub frame_learner_path: PathBuf,
+    pub grammar_rules_path: PathBuf,
+    pub language_learner_path: PathBuf,
     pub workspace_jepa_path: PathBuf,
     pub policy_path: PathBuf,
 }
 
 impl SessionPaths {
-    /// Resolves `memory.cbor`, `frame_learner.json`, and adapted `.bpk` weights under `dir`.
+    /// Resolves `memory.cbor`, `frame_learner.json`, `grammar_rules.json`,
+    /// `language_learner.json`, and adapted `.bpk` weights under `dir`.
     pub fn in_dir(dir: &Path) -> Self {
         Self {
             memory_path: dir.join("memory.cbor"),
             frame_learner_path: dir.join("frame_learner.json"),
+            grammar_rules_path: dir.join("grammar_rules.json"),
+            language_learner_path: dir.join("language_learner.json"),
             workspace_jepa_path: dir.join("workspace_jepa.bpk"),
             policy_path: dir.join("policy.bpk"),
         }
@@ -47,6 +54,8 @@ pub struct SessionNeuralLoadReport {
     pub loaded_policy: bool,
     pub loaded_dynamic_rims: usize,
     pub loaded_perceptual_adapters: usize,
+    pub loaded_grammar_rules: bool,
+    pub loaded_language_learner: bool,
 }
 
 /// Telemetry returned after one non-blocking incremental session checkpoint.
@@ -77,6 +86,10 @@ pub fn save_live_session(
         let _ = fs::remove_file(&wal);
     }
     engine.frame_learner().save_json(&paths.frame_learner_path)?;
+    engine.grammar_rules().save_json(&paths.grammar_rules_path)?;
+    engine
+        .language_learner()
+        .save_json(&paths.language_learner_path)?;
     engine.rim_pool().save_to_dir(dir)?;
     if engine.perceptual_adapter_updates() > 0 {
         engine.perceptual_adapters().save_to_dir(dir)?;
@@ -106,6 +119,14 @@ pub fn save_incremental_session(
     let paths = SessionPaths::in_dir(dir);
     if delta_stats.compacted || !paths.frame_learner_path.is_file() {
         engine.frame_learner().save_json(&paths.frame_learner_path)?;
+    }
+    if delta_stats.compacted || !paths.grammar_rules_path.is_file() {
+        engine.grammar_rules().save_json(&paths.grammar_rules_path)?;
+    }
+    if delta_stats.compacted || !paths.language_learner_path.is_file() {
+        engine
+            .language_learner()
+            .save_json(&paths.language_learner_path)?;
     }
 
     let meta_path = dir.join("session_meta.json");
@@ -184,7 +205,35 @@ pub fn load_session_neural_state_into_engine(
     }
     report.loaded_dynamic_rims = load_dynamic_rims_into_engine(engine, dir)?;
     report.loaded_perceptual_adapters = engine.perceptual_adapters_mut().load_from_dir(dir, &device)?;
+    let (loaded_grammar, loaded_lang_learner) = load_session_grammar_and_learner(engine, dir)?;
+    report.loaded_grammar_rules = loaded_grammar;
+    report.loaded_language_learner = loaded_lang_learner;
     Ok(report)
+}
+
+/// Restores optional persisted [`GrammarRuleStore`] (`grammar_rules.json`) and
+/// [`LanguageSelfLearner`] (`language_learner.json`) sidecars from `dir` into `engine`,
+/// leaving seeded defaults untouched if absent (strict backwards compatibility).
+pub fn load_session_grammar_and_learner(
+    engine: &mut CognitiveEngine,
+    dir: &Path,
+) -> Result<(bool, bool), WorkspaceError> {
+    let paths = SessionPaths::in_dir(dir);
+    let loaded_grammar = if paths.grammar_rules_path.is_file() {
+        let store = GrammarRuleStore::load_json(&paths.grammar_rules_path)?;
+        *engine.grammar_rules_mut() = store;
+        true
+    } else {
+        false
+    };
+    let loaded_learner = if paths.language_learner_path.is_file() {
+        let learner = LanguageSelfLearner::load_json(&paths.language_learner_path)?;
+        *engine.language_learner_mut() = learner;
+        true
+    } else {
+        false
+    };
+    Ok((loaded_grammar, loaded_learner))
 }
 
 /// Loads previously persisted dynamic RIM specialists from `dir` into `engine` and resizes
@@ -321,5 +370,53 @@ mod tests {
             engine2.memory().resolve_lexeme(&en, "miravela")[0].0,
             miravela_id
         );
+    }
+
+    #[test]
+    fn live_session_preserves_l3_grammar_and_language_learner() {
+        use crate::grammar_rules::GrammarRuleKind;
+
+        let device = Device::flex();
+        device.seed(7);
+        let config = WorkspaceConfig::default();
+        let en = LanguageTag::en();
+        let zz = LanguageTag::new("zz");
+
+        let session_dir = std::env::temp_dir().join(format!(
+            "noema_live_l3_state_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&session_dir);
+
+        let dog_id;
+        {
+            let mem = seed_english_lexicon(config.dim);
+            dog_id = mem.lookup_lexeme(&en, "dog").unwrap()[0].0;
+            let model = WorkspaceModel::new(&config, &device);
+            let mut engine = CognitiveEngine::new(model, mem, config.clone(), device.clone());
+            engine
+                .grammar_rules_mut()
+                .add_rule(zz.clone(), GrammarRuleKind::DeterminerRule { surface: "zor".to_string() }, 5);
+            let mut lrn = LanguageSelfLearner::new(1.0);
+            lrn.observe_perceptual_pivot(engine.memory_mut(), &zz, "bork", dog_id, 1.0);
+            lrn.observe_perceptual_pivot(engine.memory_mut(), &zz, "bork", dog_id, 1.0);
+            *engine.language_learner_mut() = lrn;
+            save_live_session(&engine, &session_dir).expect("save succeeds");
+        }
+
+        let (mem2, fl2) = load_live_session(&session_dir)
+            .expect("load ok")
+            .expect("session exists");
+        let model2 = WorkspaceModel::new(&config, &device);
+        let mut engine2 =
+            CognitiveEngine::new(model2, mem2, config, device).with_frame_learner(fl2);
+        let rep = load_session_neural_state_into_engine(&mut engine2, &session_dir)
+            .expect("load neural+l3 state ok");
+        let _ = std::fs::remove_dir_all(&session_dir);
+
+        assert!(rep.loaded_grammar_rules);
+        assert!(rep.loaded_language_learner);
+        assert!(engine2.grammar_rules().is_determiner(&zz, "zor"));
+        assert_eq!(engine2.language_learner().bound_pivot_count(&zz), 1);
     }
 }

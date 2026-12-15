@@ -235,7 +235,8 @@ pub use discourse::{
 pub use ipc::{IpcClient, IpcEvent, IpcRequest, IpcResponse, IpcServer, IpcSubscription};
 pub use l3_immersion::{
     L3GrammarInductionReport, L3ImmersionConfig, L3ImmersionReport, SituatedQaExample,
-    SituatedRoleExample, UnsupervisedL3Immersion, load_wiki_jsonl_split,
+    SituatedRoleExample, UnsupervisedL3Immersion, load_esc50_train_audio_vectors,
+    load_flickr30k_train_vision_vectors, load_wiki_jsonl_split,
 };
 pub use l3_immersion_bench::{
     L3LangBenchMetrics, M65BenchReport, print_m65_bench_comparison, print_m65_bench_report,
@@ -324,8 +325,8 @@ pub use scientist_bench::{
 };
 pub use session::{
     IncrementalSaveReport, SessionNeuralLoadReport, SessionPaths, load_dynamic_rims_into_engine,
-    load_live_session, load_session_neural_state_into_engine, save_incremental_session,
-    save_live_session,
+    load_live_session, load_session_grammar_and_learner, load_session_neural_state_into_engine,
+    save_incremental_session, save_live_session,
 };
 pub use soak::{SoakConfig, SoakReport, read_process_rss_mib, run_soak_campaign};
 pub use specialists::{

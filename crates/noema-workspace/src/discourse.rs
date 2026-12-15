@@ -331,7 +331,8 @@ impl DiscourseMemory {
 
     /// Updates salient entity antecedents from both resolved concepts and construction-grammar
     /// [`EpisodeRoles`] (`M39`), ensuring proper names whose static dictionary tag is non-person
-    /// (e.g. `john -> toilet`, `mary -> Action`, or freshly induced names) still anchor `"he"`/`"she"`.
+    /// (e.g. `john -> toilet`, `mary -> Action`, or freshly induced names) still anchor `"he"`/`"she"`,
+    /// while non-person moving agents (`"The thermal_probe walked toward core_bay"`) still allow `"it"`.
     pub fn observe_active_with_roles(
         &mut self,
         memory: &AssociativeMemory,
@@ -339,6 +340,15 @@ impl DiscourseMemory {
         roles: Option<&EpisodeRoles>,
         lang: &LanguageTag,
     ) {
+        let is_grounded_person_cid = |cid: ConceptId| -> bool {
+            memory.concept(cid).is_some_and(|node| {
+                node.category == SemanticCategory::LivingBeing
+                    && !node.provisional
+                    && !node.definition.as_deref().is_some_and(|d| {
+                        d.starts_with("Induced ") || d.starts_with("Provisional ")
+                    })
+            })
+        };
         let mut sorted = active.to_vec();
         sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
         for &(raw_cid, w) in sorted.iter().take(6).rev() {
@@ -395,10 +405,7 @@ impl DiscourseMemory {
                                     | SemanticCategory::PhysicalObject
                             ) && anchor.is_none_or(|(_, _, _, bc)| conf > bc)
                             {
-                                let gp = cn.category == SemanticCategory::LivingBeing
-                                    && !cn.definition.as_deref().is_some_and(|d| {
-                                        d.starts_with("Induced ") || d.starts_with("Provisional ")
-                                    });
+                                let gp = is_grounded_person_cid(cand);
                                 anchor = Some((cand, cn.category, gp, conf));
                             }
                         }
@@ -413,12 +420,7 @@ impl DiscourseMemory {
                     (cid, node.category, false)
                 }
             } else {
-                let gp = node.category == SemanticCategory::LivingBeing
-                    && !node.provisional
-                    && !node.definition.as_deref().is_some_and(|d| {
-                        d.starts_with("Induced ") || d.starts_with("Provisional ")
-                    });
-                (cid, node.category, gp)
+                (cid, node.category, is_grounded_person_cid(cid))
             };
             let entry = (eff_cid, lbl);
             match eff_cat {
@@ -484,7 +486,10 @@ impl DiscourseMemory {
                     let entry = (c, lbl);
                     self.last_person = Some(entry.clone());
                     self.last_entity = Some(entry);
-                    self.last_entity_is_grounded_person = true;
+                    // Only suppress `"it"` -> `agent` when the agent is genuinely a grounded person
+                    // OR an explicit direct-object referent (`r.object`) accompanies the event.
+                    self.last_entity_is_grounded_person =
+                        is_grounded_person_cid(c) || r.object.is_some();
                 }
             }
         }
@@ -1238,5 +1243,41 @@ mod tests {
             "expected 'she' to resolve to 'mary' via EpisodeRoles::agent, got: {rewritten}"
         );
         assert!(binds.iter().any(|(c, _, _)| *c == mary_act));
+    }
+
+    #[test]
+    fn discourse_coreference_resolves_it_to_induced_non_person_moving_agent() {
+        use noema_core::{EpisodeActionRole, deterministic_unit_vec};
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let probe = mem.induce_anchor_noun("thermal_probe", en.clone(), &[], 1).unwrap();
+        let core_bay = mem
+            .insert_concept(
+                SemanticCategory::Location,
+                PartOfSpeech::Noun,
+                Some("Induced Location concept for 'core_bay'".to_string()),
+                deterministic_unit_vec(922, 32),
+                None,
+                1,
+            )
+            .unwrap();
+        mem.bind_lexeme_hebbian("core_bay", en.clone(), core_bay, 0.94);
+
+        let mut dm = DiscourseMemory::default();
+        let roles = EpisodeRoles {
+            agent: Some(probe),
+            agent_surface: Some("thermal_probe".to_string()),
+            location: Some(core_bay),
+            location_surface: Some("core_bay".to_string()),
+            action_role: EpisodeActionRole::Move,
+            ..EpisodeRoles::default()
+        };
+        dm.observe_active_with_roles(&mem, &[(probe, 1.0), (core_bay, 0.9)], Some(&roles), &en);
+        let (rewritten, binds) = dm.resolve_pronouns_in_clause("It has a backup_fan", &en);
+        assert!(
+            rewritten.to_lowercase().starts_with("thermal_probe has"),
+            "expected 'it' to resolve to moving non-person agent 'thermal_probe', got: {rewritten}"
+        );
+        assert_eq!(binds.first().map(|b| b.0), Some(probe));
     }
 }

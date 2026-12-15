@@ -44,12 +44,10 @@ use crate::grammar_rules::{
 };
 use crate::l3_immersion::{
     L3ImmersionConfig, SituatedQaExample, SituatedRoleExample, UnsupervisedL3Immersion,
-    load_wiki_jsonl_split,
+    load_esc50_train_audio_vectors, load_flickr30k_train_vision_vectors, load_wiki_jsonl_split,
 };
 use crate::language_learner::LanguageSelfLearner;
 use crate::model::WorkspaceError;
-use crate::neural_encoders::{NeuralAudioEncoder, waveform_to_log_mel_40x64};
-use crate::perceptual::read_wav_mono;
 use crate::qa::try_answer_memory_query_with_grammar;
 use crate::speech_decoder::{SPEECH_CUE_DIM, SpeechDecoderConfig, SpeechDecoderModule};
 use crate::text_planes::TextDetailBank;
@@ -61,6 +59,8 @@ pub struct L3LangBenchMetrics {
     pub wiki_train_sents: usize,
     pub wiki_eval_sents: usize,
     pub real_audio_pivots: usize,
+    #[serde(default)]
+    pub real_vision_pivots: usize,
     pub pivot_bind_acc: f32,
     pub vecmap_unseen_bli_acc: f32,
     pub vecmap_rounds: usize,
@@ -384,10 +384,15 @@ const DE_SPEC: LangEvalSpec = LangEvalSpec {
     ],
     train_roles: &[
         ("der hund jagt den frosch", "hund", GrammaticalCase::Nominative, ThematicRole::Agent, false),
+        ("den frosch jagt der hund", "hund", GrammaticalCase::Nominative, ThematicRole::Agent, false),
         ("der hund jagt den frosch", "frosch", GrammaticalCase::Accusative, ThematicRole::Patient, false),
+        ("den frosch jagt der hund", "frosch", GrammaticalCase::Accusative, ThematicRole::Patient, false),
         ("der hund gibt dem vogel das blatt", "vogel", GrammaticalCase::Dative, ThematicRole::Recipient, false),
+        ("dem frosch gibt der hund das blatt", "frosch", GrammaticalCase::Dative, ThematicRole::Recipient, false),
         ("der hund schneidet holz mit dem metall", "metall", GrammaticalCase::Dative, ThematicRole::Instrument, true),
+        ("mit dem metall schneidet der hund holz", "metall", GrammaticalCase::Dative, ThematicRole::Instrument, true),
         ("der hund läuft zu dem garten", "garten", GrammaticalCase::Dative, ThematicRole::Location, true),
+        ("zu dem garten läuft der hund", "garten", GrammaticalCase::Dative, ThematicRole::Location, true),
     ],
     eval_pos_rels: &[
         ("der frosch ist ein tier", SemanticRelationKind::Hypernym),
@@ -449,63 +454,6 @@ fn ensure_concept(
     mem.bind_lexeme_hebbian(en_word, en.clone(), cid, 0.98);
     mem.set_canonical_label(cid, en, en_word);
     cid
-}
-
-/// Loads real ESC-50 Folds `1–4` ONLY (strictly excluding held-out Fold 5!) audio embeddings
-/// through the frozen `audio_encoder_512d.bpk` when present on disk.
-fn load_real_esc50_train_vectors(
-    dim: usize,
-    device: &Device,
-) -> HashMap<String, Vec<f32>> {
-    let mut out = HashMap::new();
-    let ckpt = Path::new("data/checkpoints/audio_encoder_512d.bpk");
-    let meta = Path::new("data/cache/datasets/esc50/meta/esc50.csv");
-    let wav_dir = Path::new("data/cache/datasets/esc50/audio");
-    if dim != DEFAULT_CONCEPT_DIM || !ckpt.is_file() || !meta.is_file() || !wav_dir.is_dir() {
-        return out;
-    }
-    let Ok(enc) = NeuralAudioEncoder::new(dim, device).load_checkpoint(ckpt) else {
-        return out;
-    };
-    let Ok(csv_text) = std::fs::read_to_string(meta) else {
-        return out;
-    };
-    let wanted = [
-        "dog",
-        "cat",
-        "chirping_birds",
-        "rain",
-        "crackling_fire",
-        "pouring_water",
-        "wind",
-        "clock_tick",
-        "train",
-        "frog",
-    ];
-    for line in csv_text.lines().skip(1) {
-        let cols: Vec<&str> = line.split(',').collect();
-        if cols.len() < 4 {
-            continue;
-        }
-        let fname = cols[0].trim();
-        let fold: u32 = cols[1].trim().parse().unwrap_or(5);
-        let category = cols[3].trim();
-        // STRICT EVAL HYGIENE: NEVER touch ESC-50 Fold 5!
-        if fold == 5 || !wanted.contains(&category) || out.contains_key(category) {
-            continue;
-        }
-        let wav_path = wav_dir.join(fname);
-        if let Ok((samples, sr)) = read_wav_mono(&wav_path) {
-            let mel = waveform_to_log_mel_40x64(&samples, sr);
-            if let Ok(vec) = enc.encode_mel_batch(&mel, 1, device) {
-                out.insert(category.to_string(), l2_normalize(&vec));
-            }
-        }
-        if out.len() >= wanted.len() {
-            break;
-        }
-    }
-    out
 }
 
 fn build_grounded_base_memory(dim: usize) -> (AssociativeMemory, HashMap<&'static str, ConceptId>) {
@@ -601,15 +549,22 @@ fn build_grounded_base_memory(dim: usize) -> (AssociativeMemory, HashMap<&'stati
     (mem, map)
 }
 
+struct PerceptualPivotCache<'a> {
+    audio_vecs: &'a HashMap<String, Vec<f32>>,
+    vision_vecs: &'a HashMap<String, Vec<f32>>,
+}
+
 fn evaluate_single_language(
     spec: &LangEvalSpec,
     mem: &mut AssociativeMemory,
     concepts: &HashMap<&'static str, ConceptId>,
     grammar: &mut GrammarRuleStore,
-    audio_vecs: &HashMap<String, Vec<f32>>,
+    pivots_cache: &PerceptualPivotCache<'_>,
     disable_l3: bool,
     device: &Device,
 ) -> Result<L3LangBenchMetrics, WorkspaceError> {
+    let audio_vecs = pivots_cache.audio_vecs;
+    let vision_vecs = pivots_cache.vision_vecs;
     let lang = LanguageTag::new(spec.code);
     let mut m = L3LangBenchMetrics {
         lang: spec.code.to_string(),
@@ -629,12 +584,18 @@ fn evaluate_single_language(
     let all_candidates: Vec<ConceptId> = concepts.values().copied().collect();
     let mut learner = LanguageSelfLearner::new(1.0);
 
-    // Register real ESC-50 Folds 1-4 audio prototypes on grounded concepts (in-memory only!).
+    // Register real ESC-50 Folds 1-4 audio and Flickr30k train visual prototypes on grounded concepts (in-memory only!).
     let audio_mod = ModalityId::audio();
+    let vision_mod = ModalityId::vision();
     for &(en_w, _, esc_cat_opt) in spec.pivots {
-        if let (Some(esc_cat), Some(&cid)) = (esc_cat_opt, concepts.get(en_w)) {
-            if let Some(av) = audio_vecs.get(esc_cat) {
-                let _ = mem.set_modality_prototype(cid, audio_mod.clone(), av.clone());
+        if let Some(&cid) = concepts.get(en_w) {
+            if let Some(esc_cat) = esc_cat_opt {
+                if let Some(av) = audio_vecs.get(esc_cat) {
+                    let _ = mem.set_modality_prototype(cid, audio_mod.clone(), av.clone());
+                }
+            }
+            if let Some(vv) = vision_vecs.get(en_w) {
+                let _ = mem.set_modality_prototype(cid, vision_mod.clone(), vv.clone());
             }
         }
     }
@@ -650,12 +611,18 @@ fn evaluate_single_language(
                 if let Some(av) = audio_vecs.get(esc_cat) {
                     m.real_audio_pivots += 1;
                     (av.clone(), Some(&audio_mod))
+                } else if let Some(vv) = vision_vecs.get(en_w) {
+                    m.real_vision_pivots += 1;
+                    (vv.clone(), Some(&vision_mod))
                 } else {
                     (
                         mem.concept_embedding(cid).unwrap_or(&[]).to_vec(),
                         None,
                     )
                 }
+            } else if let Some(vv) = vision_vecs.get(en_w) {
+                m.real_vision_pivots += 1;
+                (vv.clone(), Some(&vision_mod))
             } else {
                 (
                     mem.concept_embedding(cid).unwrap_or(&[]).to_vec(),
@@ -1089,7 +1056,19 @@ pub fn run_m65_l3_immersion_bench(
     let dim = DEFAULT_CONCEPT_DIM;
     let (mut mem, concepts) = build_grounded_base_memory(dim);
     let mut grammar = GrammarRuleStore::with_seeded_en_pt_defaults();
-    let audio_vecs = load_real_esc50_train_vectors(dim, device);
+    let datasets_root = Path::new("data/cache/datasets");
+    let ckpt_dir = Path::new("data/checkpoints");
+    let wanted_audio: Vec<&str> = ES_SPEC.pivots.iter().filter_map(|p| p.2).collect();
+    let wanted_vision: Vec<&str> = ES_SPEC
+        .pivots
+        .iter()
+        .filter(|p| p.2.is_none())
+        .map(|p| p.0)
+        .collect();
+    let audio_vecs =
+        load_esc50_train_audio_vectors(&wanted_audio, datasets_root, ckpt_dir, device);
+    let vision_vecs =
+        load_flickr30k_train_vision_vectors(&wanted_vision, datasets_root, ckpt_dir, 3, device);
 
     let specs: Vec<&LangEvalSpec> = match lang_filter {
         "es" => vec![&ES_SPEC],
@@ -1097,6 +1076,10 @@ pub fn run_m65_l3_immersion_bench(
         _ => vec![&ES_SPEC, &DE_SPEC],
     };
 
+    let pivots_cache = PerceptualPivotCache {
+        audio_vecs: &audio_vecs,
+        vision_vecs: &vision_vecs,
+    };
     let mut languages = Vec::new();
     for spec in specs {
         let metrics = evaluate_single_language(
@@ -1104,7 +1087,7 @@ pub fn run_m65_l3_immersion_bench(
             &mut mem,
             &concepts,
             &mut grammar,
-            &audio_vecs,
+            &pivots_cache,
             disable_l3,
             device,
         )?;
@@ -1266,11 +1249,12 @@ pub fn print_m65_bench_report(rep: &M65BenchReport) {
     );
     for l in &rep.languages {
         println!(
-            "  [{}] wiki_train={} wiki_eval={} real_audio_pivots={}",
+            "  [{}] wiki_train={} wiki_eval={} real_audio_pivots={} real_vision_pivots={}",
             l.lang.to_uppercase(),
             l.wiki_train_sents,
             l.wiki_eval_sents,
-            l.real_audio_pivots
+            l.real_audio_pivots,
+            l.real_vision_pivots
         );
         println!(
             "       Probe 1 (Pivots+VecMap BLI):  {:5.1}%  (pivot={:5.1}%, unseen_BLI={:5.1}%, rounds={})",

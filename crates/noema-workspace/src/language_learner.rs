@@ -14,6 +14,8 @@
 //!   stems) and resolves unseen inflected tokens back to bound stems without hardcoded rules.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
 
 use noema_core::{
     ConceptId, LanguageTag, ModalityId, cosine_similarity, l2_norm, l2_normalize, tokenize_words,
@@ -947,6 +949,85 @@ impl LanguageSelfLearner {
     /// Returns currently bound pivot count for `lang`.
     pub fn bound_pivot_count(&self, lang: &LanguageTag) -> usize {
         self.bound_pivots.get(lang).map_or(0, HashMap::len)
+    }
+
+    /// Saves `LanguageSelfLearner` state atomically as JSON (serializing tuple-keyed pivot
+    /// evidence cleanly via vector encoding for strict JSON compatibility).
+    pub fn save_json(&self, path: &Path) -> Result<(), WorkspaceError> {
+        #[derive(Serialize)]
+        struct Snapshot<'a> {
+            min_pivot_evidence: f32,
+            pivot_evidence: Vec<(&'a LanguageTag, &'a str, ConceptId, f32)>,
+            bound_pivots: &'a HashMap<LanguageTag, HashMap<String, ConceptId>>,
+            discovered_suffixes: &'a HashMap<LanguageTag, Vec<DiscoveredSuffix>>,
+        }
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    WorkspaceError::Store(format!("failed creating language_learner dir: {e}"))
+                })?;
+            }
+        }
+        let pivot_evidence: Vec<(&LanguageTag, &str, ConceptId, f32)> = self
+            .pivot_evidence
+            .iter()
+            .map(|((l, s, c), &v)| (l, s.as_str(), *c, v))
+            .collect();
+        let snap = Snapshot {
+            min_pivot_evidence: self.min_pivot_evidence,
+            pivot_evidence,
+            bound_pivots: &self.bound_pivots,
+            discovered_suffixes: &self.discovered_suffixes,
+        };
+        let tmp = path.with_extension("json.part");
+        let bytes = serde_json::to_vec_pretty(&snap).map_err(|e| {
+            WorkspaceError::Store(format!("failed serializing LanguageSelfLearner: {e}"))
+        })?;
+        fs::write(&tmp, bytes).map_err(|e| {
+            WorkspaceError::Store(format!("failed writing LanguageSelfLearner: {e}"))
+        })?;
+        fs::rename(&tmp, path).map_err(|e| {
+            WorkspaceError::Store(format!("failed renaming LanguageSelfLearner: {e}"))
+        })?;
+        Ok(())
+    }
+
+    /// Loads a previously saved [`LanguageSelfLearner`] JSON snapshot.
+    pub fn load_json(path: &Path) -> Result<Self, WorkspaceError> {
+        #[derive(Deserialize)]
+        struct SnapshotOwned {
+            min_pivot_evidence: f32,
+            #[serde(default)]
+            pivot_evidence: Vec<(LanguageTag, String, ConceptId, f32)>,
+            #[serde(default)]
+            bound_pivots: HashMap<LanguageTag, HashMap<String, ConceptId>>,
+            #[serde(default)]
+            discovered_suffixes: HashMap<LanguageTag, Vec<DiscoveredSuffix>>,
+        }
+
+        let raw = fs::read_to_string(path).map_err(|e| {
+            WorkspaceError::Store(format!(
+                "failed reading LanguageSelfLearner '{}': {e}",
+                path.display()
+            ))
+        })?;
+        let snap: SnapshotOwned = serde_json::from_str(&raw).map_err(|e| {
+            WorkspaceError::Store(format!(
+                "failed parsing LanguageSelfLearner '{}': {e}",
+                path.display()
+            ))
+        })?;
+        let mut pivot_evidence = HashMap::with_capacity(snap.pivot_evidence.len());
+        for (l, s, c, v) in snap.pivot_evidence {
+            pivot_evidence.insert((l, s, c), v);
+        }
+        Ok(Self {
+            min_pivot_evidence: snap.min_pivot_evidence.max(0.5),
+            pivot_evidence,
+            bound_pivots: snap.bound_pivots,
+            discovered_suffixes: snap.discovered_suffixes,
+        })
     }
 
     /// Resolves `surface` in `lang` using exact lexeme lookup first, then stripping any
