@@ -1,0 +1,961 @@
+//! Pure-domain Active Causal Experimental Design ("Scientist Mode") and Reusable Procedural
+//! Skill Library contracts (`M63`, `R-046`, `R-098`, `R-123`–`R-131`).
+//!
+//! Strictly language-agnostic (`ConceptId`-keyed), zero `burn`, zero panics in production.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{ConceptId, SelfModel, stable_hash};
+
+// =============================================================================
+// Part 1: Active Bayesian Causal Experimental Design (R-123..R-127)
+// =============================================================================
+
+/// Candidate causal relationship structure between two variables `(A, B)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CausalHypothesis {
+    /// `A -> B` (`A` directly causes `B`).
+    Forward,
+    /// `B -> A` (`B` directly causes `A`).
+    Reverse,
+    /// `C -> {A, B}` (hidden common cause confounder; neither `A` nor `B` causes the other).
+    Confounded,
+    /// `A ⊥ B` (statistically independent).
+    Independent,
+}
+
+impl CausalHypothesis {
+    pub const ALL: [Self; 4] = [
+        Self::Forward,
+        Self::Reverse,
+        Self::Confounded,
+        Self::Independent,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Forward => 0,
+            Self::Reverse => 1,
+            Self::Confounded => 2,
+            Self::Independent => 3,
+        }
+    }
+}
+
+/// Normalized Bayesian posterior over the 4 candidate causal structures `[Forward, Reverse, Confounded, Independent]`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CausalPosterior {
+    pub probs: [f32; 4],
+}
+
+impl Default for CausalPosterior {
+    fn default() -> Self {
+        Self::uniform()
+    }
+}
+
+impl CausalPosterior {
+    pub const fn uniform() -> Self {
+        Self {
+            probs: [0.25, 0.25, 0.25, 0.25],
+        }
+    }
+
+    /// Normalizes raw non-negative weights into a valid probability simplex.
+    pub fn from_probs(raw: [f32; 4]) -> Self {
+        let mut p = [0.0f32; 4];
+        let mut sum = 0.0f32;
+        for i in 0..4 {
+            let v = if raw[i].is_finite() && raw[i] > 0.0 {
+                raw[i]
+            } else {
+                0.0
+            };
+            p[i] = v;
+            sum += v;
+        }
+        if sum <= 1e-12 {
+            Self::uniform()
+        } else {
+            let inv = 1.0 / sum;
+            for v in &mut p {
+                *v *= inv;
+            }
+            Self { probs: p }
+        }
+    }
+
+    /// Computes exact observational Bayesian posterior from 2×2 contingency counts
+    /// `(n00, n01, n10, n11)` for binary `(A, B)`.
+    ///
+    /// Because `Forward (A->B)`, `Reverse (B->A)`, and `Confounded (C->{A,B})` are
+    /// **Markov-equivalent** under passive observation, strongly correlated data cleanly produces
+    /// near-equal mass (~`0.33` each) on `{Forward, Reverse, Confounded}` and near-zero on
+    /// `Independent` (high entropy `H ≈ 1.10 nats`), while uncorrelated data favors `Independent`.
+    pub fn from_observational_counts(n00: u32, n01: u32, n10: u32, n11: u32) -> Self {
+        let agree = (n00 + n11) as f64;
+        let disagree = (n01 + n10) as f64;
+
+        // Coupled SCM observational probabilities: P(A=B) ≈ 0.84, P(A!=B) ≈ 0.16 (identical across
+        // Forward, Reverse, and Confounded Markov equivalence class!).
+        let p_agree_coupled = 0.42f64;
+        let p_disagree_coupled = 0.08f64;
+        // Independent SCM: P(A, B) = 0.25 for all 4 cells.
+        let p_indep = 0.25f64;
+
+        let ll_coupled = agree * p_agree_coupled.ln() + disagree * p_disagree_coupled.ln();
+        let ll_indep = (agree + disagree) * p_indep.ln();
+        let lls = [ll_coupled, ll_coupled, ll_coupled, ll_indep];
+        let max_ll = lls.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let mut raw = [0.0f32; 4];
+        for i in 0..4 {
+            raw[i] = (lls[i] - max_ll).exp() as f32;
+        }
+        Self::from_probs(raw)
+    }
+
+    pub fn prob(&self, h: CausalHypothesis) -> f32 {
+        self.probs[h.index()]
+    }
+
+    /// Shannon entropy `H(M) = -sum_i p_i ln(p_i)` in nats (`0.0` = certain, `ln(4) ≈ 1.386` = uniform).
+    pub fn shannon_entropy(&self) -> f32 {
+        let mut h = 0.0f32;
+        for &p in &self.probs {
+            if p > 1e-8 {
+                h -= p * p.ln();
+            }
+        }
+        h.max(0.0)
+    }
+
+    /// Returns the MAP hypothesis and its posterior probability.
+    pub fn map_hypothesis(&self) -> (CausalHypothesis, f32) {
+        let mut best_i = 0usize;
+        let mut best_p = self.probs[0];
+        for (i, &p) in self.probs.iter().enumerate().skip(1) {
+            if p > best_p {
+                best_p = p;
+                best_i = i;
+            }
+        }
+        (CausalHypothesis::ALL[best_i], best_p)
+    }
+}
+
+/// Candidate hard `do(X = val)` intervention action (`R-125`, `R-127`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InterventionAction {
+    /// `true` => `do(A = set_value)` observing `B`; `false` => `do(B = set_value)` observing `A`.
+    pub target_is_a: bool,
+    pub set_value: bool,
+    /// Resource/time cost of executing this intervention (`> 0`).
+    pub cost: f32,
+    /// `false` if this intervention triggers a known physical/safety hazard (`ACDB` `R-127`).
+    pub safe: bool,
+    /// `false` if the target variable cannot be directly manipulated (`Eberhardt` `R-124`).
+    pub manipulable: bool,
+    /// Optional [`SelfModel`] capability required to execute/observe this intervention.
+    #[serde(default)]
+    pub required_capability: Option<String>,
+}
+
+impl InterventionAction {
+    pub fn safe_do(target_is_a: bool, set_value: bool, cost: f32) -> Self {
+        Self {
+            target_is_a,
+            set_value,
+            cost: cost.max(0.1),
+            safe: true,
+            manipulable: true,
+            required_capability: Some("text_io".to_string()),
+        }
+    }
+}
+
+/// Exact interventional likelihood `P(other = observed_other | hypothesis, do(target = set_value))`.
+///
+/// Under a hard `do()` intervention, incoming edges into the intervened variable are severed:
+/// - `Forward (A -> B)` with `do(A = v)`: `B` follows `v` with high probability (`0.88`).
+/// - `Reverse (B -> A)` with `do(B = v)`: `A` follows `v` with high probability (`0.88`).
+/// - All other `(hypothesis, target)` pairs have no directed path from intervened target to `other`,
+///   so `other` remains at marginal `0.50`!
+pub fn interventional_outcome_prob(
+    h: CausalHypothesis,
+    action: &InterventionAction,
+    observed_other: bool,
+) -> f32 {
+    const P_EFFECT: f32 = 0.88;
+    const P_NOISE: f32 = 0.12;
+    let coupled = matches!(
+        (h, action.target_is_a),
+        (CausalHypothesis::Forward, true) | (CausalHypothesis::Reverse, false)
+    );
+    if coupled {
+        if observed_other == action.set_value {
+            P_EFFECT
+        } else {
+            P_NOISE
+        }
+    } else {
+        0.50
+    }
+}
+
+/// Exact Bayesian posterior update from observing `other == observed_other` after `action`.
+pub fn update_causal_posterior(
+    posterior: &CausalPosterior,
+    action: &InterventionAction,
+    observed_other: bool,
+) -> CausalPosterior {
+    let mut raw = [0.0f32; 4];
+    for h in CausalHypothesis::ALL {
+        let i = h.index();
+        raw[i] = posterior.probs[i] * interventional_outcome_prob(h, action, observed_other);
+    }
+    CausalPosterior::from_probs(raw)
+}
+
+/// Exact Expected Information Gain `EIG(do) = H(M) - E_{y}[H(M | y, do)]` (`R-123`, `R-125`).
+pub fn expected_information_gain(
+    posterior: &CausalPosterior,
+    action: &InterventionAction,
+) -> f32 {
+    let h_before = posterior.shannon_entropy();
+    let mut expected_h_after = 0.0f32;
+    for y in [false, true] {
+        let mut p_y = 0.0f32;
+        for h in CausalHypothesis::ALL {
+            p_y += posterior.prob(h) * interventional_outcome_prob(h, action, y);
+        }
+        if p_y > 1e-8 {
+            let post_y = update_causal_posterior(posterior, action, y);
+            expected_h_after += p_y * post_y.shannon_entropy();
+        }
+    }
+    (h_before - expected_h_after).max(0.0)
+}
+
+/// Selects the safe, manipulable, capability-available candidate intervention maximizing
+/// `EIG / cost` (`ABCI` `R-125` + `ACDB` `R-127` + `SelfModel` `R-120`).
+pub fn select_best_intervention(
+    posterior: &CausalPosterior,
+    candidates: &[InterventionAction],
+    self_model: &SelfModel,
+) -> Option<(usize, f32)> {
+    let mut best: Option<(usize, f32)> = None;
+    for (idx, act) in candidates.iter().enumerate() {
+        if !act.safe || !act.manipulable {
+            continue;
+        }
+        if let Some(ref cap) = act.required_capability {
+            if !self_model.is_capability_active(cap) {
+                continue;
+            }
+        }
+        let eig = expected_information_gain(posterior, act);
+        let cost = if act.cost.is_finite() {
+            act.cost.max(0.1)
+        } else {
+            1.0
+        };
+        let score = eig / cost;
+        match best {
+            Some((_, best_score)) if score <= best_score + 1e-7 => {}
+            _ => best = Some((idx, score)),
+        }
+    }
+    best
+}
+
+// =============================================================================
+// Part 2: Reusable Parameterized Procedural Skill Library (R-046, R-098, R-128..R-131)
+// =============================================================================
+
+/// Parameterized argument in a compiled symbolic skill (`Konidaris 2018` `R-128`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum SkillArg {
+    /// Free variable slot `?0, ?1, ...` bound at planning time to unseen concepts.
+    Var(u8),
+    /// Pinned constant concept (if any).
+    Const(ConceptId),
+}
+
+/// Parameterized symbolic predicate atom `(predicate, args...)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SymbolicAtom {
+    pub predicate: ConceptId,
+    pub args: Vec<SkillArg>,
+}
+
+/// Grounded symbolic state fact `(predicate, concrete_args...)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct GroundedAtom {
+    pub predicate: ConceptId,
+    pub args: Vec<ConceptId>,
+}
+
+/// Parameterized primitive step inside a compiled multi-step [`ProceduralSkill`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SkillStep {
+    pub action_kind: ConceptId,
+    pub args: Vec<SkillArg>,
+}
+
+/// Concrete executed primitive step recorded during Wake planning for skill compilation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroundedActionStep {
+    pub action_kind: ConceptId,
+    pub args: Vec<ConceptId>,
+    pub pre: Vec<GroundedAtom>,
+    pub add: Vec<GroundedAtom>,
+    pub del: Vec<GroundedAtom>,
+}
+
+/// Runtime utility tracking for `Minton (1990)` (`R-130`) Utility-Problem pruning.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SkillUtilityStats {
+    pub uses: u32,
+    pub successes: u32,
+    pub total_steps_saved: u64,
+    pub match_attempts: u64,
+    pub last_used_epoch: u64,
+}
+
+impl SkillUtilityStats {
+    pub fn success_rate(&self) -> f32 {
+        if self.uses == 0 {
+            1.0
+        } else {
+            (self.successes as f32) / (self.uses as f32)
+        }
+    }
+
+    /// Minton-style scale-invariant net utility score: positive when high success & real step
+    /// savings outweigh wasted match-attempt ratio; negative for failing or never-used junk skills.
+    pub fn net_utility_score(&self) -> f32 {
+        let sr = self.success_rate();
+        let mean_saved = if self.uses > 0 {
+            (self.total_steps_saved as f32) / (self.uses as f32)
+        } else {
+            0.0
+        };
+        let wasted_matches = self.match_attempts.saturating_sub(self.uses as u64) as f32;
+        let wasted_ratio = wasted_matches / (self.match_attempts.max(1) as f32);
+        if self.uses == 0 {
+            -0.50 * wasted_ratio
+        } else {
+            (sr * (1.0 + mean_saved)) - (1.0 - sr) * 2.5 - 0.40 * wasted_ratio
+        }
+    }
+}
+
+/// Compiled reusable parameterized procedural option (`R-098`, `R-128`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProceduralSkill {
+    pub id: u64,
+    pub name: String,
+    pub num_params: u8,
+    pub preconditions: Vec<SymbolicAtom>,
+    pub steps: Vec<SkillStep>,
+    pub add_effects: Vec<SymbolicAtom>,
+    pub del_effects: Vec<SymbolicAtom>,
+    #[serde(default)]
+    pub stats: SkillUtilityStats,
+    #[serde(default)]
+    pub created_epoch: u64,
+}
+
+impl ProceduralSkill {
+    /// Deterministic structural signature hash for deduplicating isomorphic skills.
+    pub fn structural_signature(&self) -> u64 {
+        let mut bytes = Vec::with_capacity(128);
+        bytes.push(self.num_params);
+        for a in &self.preconditions {
+            bytes.extend_from_slice(&a.predicate.0.to_le_bytes());
+            for arg in &a.args {
+                match arg {
+                    SkillArg::Var(v) => {
+                        bytes.push(1);
+                        bytes.push(*v);
+                    }
+                    SkillArg::Const(c) => {
+                        bytes.push(2);
+                        bytes.extend_from_slice(&c.0.to_le_bytes());
+                    }
+                }
+            }
+        }
+        bytes.push(0xFF);
+        for st in &self.steps {
+            bytes.extend_from_slice(&st.action_kind.0.to_le_bytes());
+            for arg in &st.args {
+                match arg {
+                    SkillArg::Var(v) => {
+                        bytes.push(1);
+                        bytes.push(*v);
+                    }
+                    SkillArg::Const(c) => {
+                        bytes.push(2);
+                        bytes.extend_from_slice(&c.0.to_le_bytes());
+                    }
+                }
+            }
+        }
+        stable_hash(&bytes)
+    }
+}
+
+/// Grounded instantiation of an applicable [`ProceduralSkill`] on a symbolic state.
+#[derive(Debug, Clone)]
+pub struct SkillInstantiation {
+    pub skill_id: u64,
+    pub bindings: Vec<ConceptId>,
+    pub next_state: BTreeSet<GroundedAtom>,
+    pub primitive_steps: usize,
+    pub grounded_steps: Vec<(ConceptId, Vec<ConceptId>)>,
+}
+
+/// Bounded, utility-pruned procedural skill library (`R-046`, `R-098`, `R-128`–`R-131`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProceduralSkillLibrary {
+    #[serde(default)]
+    pub skills: Vec<ProceduralSkill>,
+    #[serde(default = "default_next_skill_id")]
+    pub next_skill_id: u64,
+    #[serde(default = "default_max_skills")]
+    pub max_skills: usize,
+    /// Explicit deliberation cost `η > 0` per decision step (`Harb et al. 2018`, `R-131`).
+    #[serde(default = "default_deliberation_cost_eta")]
+    pub deliberation_cost_eta: f32,
+}
+
+fn default_next_skill_id() -> u64 {
+    1
+}
+
+fn default_max_skills() -> usize {
+    64
+}
+
+fn default_deliberation_cost_eta() -> f32 {
+    0.45
+}
+
+impl Default for ProceduralSkillLibrary {
+    fn default() -> Self {
+        Self {
+            skills: Vec::new(),
+            next_skill_id: default_next_skill_id(),
+            max_skills: default_max_skills(),
+            deliberation_cost_eta: default_deliberation_cost_eta(),
+        }
+    }
+}
+
+impl ProceduralSkillLibrary {
+    pub fn is_empty(&self) -> bool {
+        self.skills.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.skills.len()
+    }
+
+    /// Anti-unifies a verified concrete multi-step `trace` (`len >= 2`) into a reusable
+    /// parameterized [`ProceduralSkill`] with exact minimal preconditions and net add/del effects
+    /// (`Fikes et al. 1972`, `Konidaris et al. 2018` `R-128`).
+    ///
+    /// Deduplicates isomorphic skills by structural signature; returns `Some(skill_id)` if
+    /// compiled (or already present).
+    pub fn compile_trace_to_skill(
+        &mut self,
+        name: impl Into<String>,
+        trace: &[GroundedActionStep],
+        epoch: u64,
+    ) -> Option<u64> {
+        if trace.len() < 2 {
+            return None;
+        }
+
+        // Compute minimal net preconditions, net add_effects, and net del_effects across the trace.
+        let mut net_pre: BTreeSet<GroundedAtom> = BTreeSet::new();
+        let mut produced: BTreeSet<GroundedAtom> = BTreeSet::new();
+        let mut net_add: BTreeSet<GroundedAtom> = BTreeSet::new();
+        let mut net_del: BTreeSet<GroundedAtom> = BTreeSet::new();
+
+        for step in trace {
+            for p in &step.pre {
+                if !produced.contains(p) {
+                    net_pre.insert(p.clone());
+                }
+            }
+            for d in &step.del {
+                produced.remove(d);
+                net_add.remove(d);
+                if net_pre.contains(d) {
+                    net_del.insert(d.clone());
+                }
+            }
+            for a in &step.add {
+                produced.insert(a.clone());
+                net_del.remove(a);
+                net_add.insert(a.clone());
+            }
+        }
+
+        if net_pre.is_empty() || net_add.is_empty() {
+            return None;
+        }
+
+        // Anti-unify all concrete ConceptId arguments in deterministic order into Var(0..k).
+        let mut var_map: HashMap<ConceptId, u8> = HashMap::new();
+        let mut intern = |cid: ConceptId| -> SkillArg {
+            if let Some(&v) = var_map.get(&cid) {
+                SkillArg::Var(v)
+            } else {
+                let idx = var_map.len().min(u8::MAX as usize) as u8;
+                var_map.insert(cid, idx);
+                SkillArg::Var(idx)
+            }
+        };
+
+        let preconditions: Vec<SymbolicAtom> = net_pre
+            .iter()
+            .map(|g| SymbolicAtom {
+                predicate: g.predicate,
+                args: g.args.iter().map(|&c| intern(c)).collect(),
+            })
+            .collect();
+        let steps: Vec<SkillStep> = trace
+            .iter()
+            .map(|st| SkillStep {
+                action_kind: st.action_kind,
+                args: st.args.iter().map(|&c| intern(c)).collect(),
+            })
+            .collect();
+        let add_effects: Vec<SymbolicAtom> = net_add
+            .iter()
+            .map(|g| SymbolicAtom {
+                predicate: g.predicate,
+                args: g.args.iter().map(|&c| intern(c)).collect(),
+            })
+            .collect();
+        let del_effects: Vec<SymbolicAtom> = net_del
+            .iter()
+            .map(|g| SymbolicAtom {
+                predicate: g.predicate,
+                args: g.args.iter().map(|&c| intern(c)).collect(),
+            })
+            .collect();
+
+        let num_params = var_map.len().min(u8::MAX as usize) as u8;
+        let candidate = ProceduralSkill {
+            id: self.next_skill_id,
+            name: name.into(),
+            num_params,
+            preconditions,
+            steps,
+            add_effects,
+            del_effects,
+            stats: SkillUtilityStats {
+                uses: 1,
+                successes: 1,
+                total_steps_saved: trace.len().saturating_sub(1) as u64,
+                match_attempts: 1,
+                last_used_epoch: epoch,
+            },
+            created_epoch: epoch,
+        };
+        let sig = candidate.structural_signature();
+        if let Some(existing) = self.skills.iter_mut().find(|s| s.structural_signature() == sig) {
+            existing.stats.uses = existing.stats.uses.saturating_add(1);
+            existing.stats.successes = existing.stats.successes.saturating_add(1);
+            existing.stats.last_used_epoch = existing.stats.last_used_epoch.max(epoch);
+            return Some(existing.id);
+        }
+
+        let id = candidate.id;
+        self.next_skill_id = self.next_skill_id.saturating_add(1);
+        self.skills.push(candidate);
+        Some(id)
+    }
+
+    /// Wake-Sleep library compression (`DreamCoder` `R-046`, `LILO` `R-129`): scans recurring
+    /// 2..=3-step sub-traces occurring across `>= 2` traces and promotes them into reusable skills.
+    pub fn extract_common_subskills_in_sleep(
+        &mut self,
+        traces: &[Vec<GroundedActionStep>],
+        epoch: u64,
+    ) -> usize {
+        let mut freq: BTreeMap<u64, (usize, Vec<GroundedActionStep>)> = BTreeMap::new();
+        for tr in traces {
+            let mut seen_in_trace = HashSet::new();
+            for win_len in [2usize, 3usize] {
+                if tr.len() < win_len {
+                    continue;
+                }
+                for start in 0..=(tr.len() - win_len) {
+                    let sub = &tr[start..start + win_len];
+                    let mut tmp = ProceduralSkillLibrary::default();
+                    if tmp.compile_trace_to_skill("tmp", sub, epoch).is_some() {
+                        if let Some(sk) = tmp.skills.first() {
+                            let sig = sk.structural_signature();
+                            if seen_in_trace.insert(sig) {
+                                freq.entry(sig)
+                                    .and_modify(|e| e.0 += 1)
+                                    .or_insert_with(|| (1, sub.to_vec()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut added = 0usize;
+        let before_len = self.skills.len();
+        for (sig, (count, sub)) in freq {
+            if count >= 2 {
+                let name = format!("sleep_macro_{:04x}", sig & 0xFFFF);
+                let prev = self.skills.len();
+                let _ = self.compile_trace_to_skill(name, &sub, epoch);
+                if self.skills.len() > prev {
+                    added += 1;
+                }
+            }
+        }
+        let _ = before_len;
+        added
+    }
+
+    /// Sleep-time `Minton (1990)` (`R-130`) Utility-Problem pruning:
+    /// evicts failing skills (`uses >= 2 && success_rate < 0.50`), high-overhead zero-use junk
+    /// skills (`match_attempts >= 6 && uses == 0`), stale unused skills, duplicate signatures,
+    /// and trims beyond `max_skills` by lowest `net_utility_score()`.
+    pub fn prune_low_utility_in_sleep(&mut self, now_epoch: u64, stale_window_epochs: u64) -> usize {
+        let before = self.skills.len();
+        let mut seen_sigs: HashSet<u64> = HashSet::new();
+        self.skills.retain(|sk| {
+            let sig = sk.structural_signature();
+            if !seen_sigs.insert(sig) {
+                return false;
+            }
+            if sk.stats.uses >= 2 && sk.stats.success_rate() < 0.50 {
+                return false;
+            }
+            if sk.stats.uses == 0 && sk.stats.match_attempts >= 6 {
+                return false;
+            }
+            if sk.stats.uses == 0
+                && now_epoch.saturating_sub(sk.created_epoch) > stale_window_epochs
+            {
+                return false;
+            }
+            if sk.stats.net_utility_score() < -0.25 {
+                return false;
+            }
+            true
+        });
+
+        let cap = self.max_skills.max(4);
+        if self.skills.len() > cap {
+            self.skills.sort_by(|a, b| {
+                b.stats
+                    .net_utility_score()
+                    .partial_cmp(&a.stats.net_utility_score())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.stats.uses.cmp(&a.stats.uses))
+            });
+            self.skills.truncate(cap);
+        }
+        before.saturating_sub(self.skills.len())
+    }
+
+    /// Records a runtime outcome for `skill_id` to keep Minton utility statistics accurate.
+    pub fn record_skill_outcome(
+        &mut self,
+        skill_id: u64,
+        succeeded: bool,
+        steps_saved: usize,
+        epoch: u64,
+    ) {
+        if let Some(sk) = self.skills.iter_mut().find(|s| s.id == skill_id) {
+            sk.stats.uses = sk.stats.uses.saturating_add(1);
+            if succeeded {
+                sk.stats.successes = sk.stats.successes.saturating_add(1);
+                sk.stats.total_steps_saved =
+                    sk.stats.total_steps_saved.saturating_add(steps_saved as u64);
+            }
+            sk.stats.last_used_epoch = sk.stats.last_used_epoch.max(epoch);
+        }
+    }
+
+    /// Instantiates all applicable compiled skills whose preconditions unify with `state`,
+    /// returning `(instantiations, total_match_checks)` and updating `match_attempts`.
+    pub fn instantiate_applicable_skills(
+        &mut self,
+        state: &BTreeSet<GroundedAtom>,
+        max_bindings_per_skill: usize,
+    ) -> (Vec<SkillInstantiation>, usize) {
+        let mut out = Vec::new();
+        let mut total_checks = 0usize;
+        let state_vec: Vec<&GroundedAtom> = state.iter().collect();
+
+        for sk in &mut self.skills {
+            sk.stats.match_attempts = sk.stats.match_attempts.saturating_add(1);
+            let mut found_bindings: Vec<Vec<ConceptId>> = Vec::new();
+            let mut env = vec![None; sk.num_params as usize];
+            unify_preconditions(
+                &sk.preconditions,
+                0,
+                &state_vec,
+                &mut env,
+                &mut found_bindings,
+                max_bindings_per_skill.max(1),
+                &mut total_checks,
+            );
+
+            for binding in found_bindings {
+                let mut next = state.clone();
+                for d in &sk.del_effects {
+                    if let Some(gd) = ground_atom(d, &binding) {
+                        next.remove(&gd);
+                    }
+                }
+                for a in &sk.add_effects {
+                    if let Some(ga) = ground_atom(a, &binding) {
+                        next.insert(ga);
+                    }
+                }
+                let grounded_steps: Vec<(ConceptId, Vec<ConceptId>)> = sk
+                    .steps
+                    .iter()
+                    .map(|st| {
+                        let args = st
+                            .args
+                            .iter()
+                            .filter_map(|arg| match arg {
+                                SkillArg::Var(v) => binding.get(*v as usize).copied(),
+                                SkillArg::Const(c) => Some(*c),
+                            })
+                            .collect();
+                        (st.action_kind, args)
+                    })
+                    .collect();
+                out.push(SkillInstantiation {
+                    skill_id: sk.id,
+                    bindings: binding,
+                    next_state: next,
+                    primitive_steps: sk.steps.len(),
+                    grounded_steps,
+                });
+            }
+        }
+        (out, total_checks)
+    }
+}
+
+fn ground_atom(atom: &SymbolicAtom, bindings: &[ConceptId]) -> Option<GroundedAtom> {
+    let mut args = Vec::with_capacity(atom.args.len());
+    for arg in &atom.args {
+        match arg {
+            SkillArg::Var(v) => args.push(*bindings.get(*v as usize)?),
+            SkillArg::Const(c) => args.push(*c),
+        }
+    }
+    Some(GroundedAtom {
+        predicate: atom.predicate,
+        args,
+    })
+}
+
+fn unify_preconditions(
+    pre: &[SymbolicAtom],
+    idx: usize,
+    state: &[&GroundedAtom],
+    env: &mut [Option<ConceptId>],
+    out: &mut Vec<Vec<ConceptId>>,
+    max_results: usize,
+    checks: &mut usize,
+) {
+    if out.len() >= max_results {
+        return;
+    }
+    if idx >= pre.len() {
+        if env.iter().all(|v| v.is_some()) {
+            out.push(env.iter().filter_map(|v| *v).collect());
+        }
+        return;
+    }
+    let pat = &pre[idx];
+    for atom in state {
+        *checks += 1;
+        if atom.predicate != pat.predicate || atom.args.len() != pat.args.len() {
+            continue;
+        }
+        let mut assigned = Vec::new();
+        let mut ok = true;
+        for (p_arg, &g_cid) in pat.args.iter().zip(atom.args.iter()) {
+            match p_arg {
+                SkillArg::Const(c) => {
+                    if *c != g_cid {
+                        ok = false;
+                        break;
+                    }
+                }
+                SkillArg::Var(v) => {
+                    let vi = *v as usize;
+                    if vi >= env.len() {
+                        ok = false;
+                        break;
+                    }
+                    match env[vi] {
+                        Some(bound) if bound != g_cid => {
+                            ok = false;
+                            break;
+                        }
+                        None => {
+                            env[vi] = Some(g_cid);
+                            assigned.push(vi);
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        if ok {
+            unify_preconditions(pre, idx + 1, state, env, out, max_results, checks);
+        }
+        for vi in assigned {
+            env[vi] = None;
+        }
+        if out.len() >= max_results {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn causal_posterior_eig_breaks_markov_equivalence_and_respects_safety() {
+        // Correlated observational data: Forward, Reverse, Confounded are Markov-equivalent (~0.33 each).
+        let post = CausalPosterior::from_observational_counts(25, 3, 3, 25);
+        assert!((post.prob(CausalHypothesis::Forward) - post.prob(CausalHypothesis::Confounded)).abs() < 1e-4);
+        assert!(post.prob(CausalHypothesis::Independent) < 0.05);
+        assert!(post.shannon_entropy() > 1.0);
+
+        let sm = SelfModel::default();
+        let candidates = vec![
+            InterventionAction {
+                target_is_a: true,
+                set_value: true,
+                cost: 1.0,
+                safe: false, // unsafe! must be rejected
+                manipulable: true,
+                required_capability: Some("text_io".to_string()),
+            },
+            InterventionAction::safe_do(true, true, 1.0),
+            InterventionAction::safe_do(false, true, 1.0),
+        ];
+        let (best_idx, best_score) = select_best_intervention(&post, &candidates, &sm).expect("best");
+        assert_ne!(best_idx, 0, "unsafe intervention must be rejected");
+        assert!(best_score > 0.05);
+
+        // Observing B=0 under do(A=1) eliminates Forward, making do(B=1) strictly higher EIG than do(A=1)!
+        let post2 = update_causal_posterior(&post, &candidates[1], false);
+        assert!(post2.prob(CausalHypothesis::Forward) < 0.15);
+        let eig_a = expected_information_gain(&post2, &candidates[1]);
+        let eig_b = expected_information_gain(&post2, &candidates[2]);
+        assert!(eig_b > eig_a, "after refuting Forward, do(B) must have higher EIG ({eig_b} vs {eig_a})");
+    }
+
+    #[test]
+    fn procedural_skill_compiles_instantiates_unseen_entities_and_prunes_junk() {
+        let mut lib = ProceduralSkillLibrary::default();
+        let p_at = ConceptId(1);
+        let p_hold = ConceptId(2);
+        let p_unlocked = ConceptId(3);
+        let p_locked = ConceptId(4);
+        let a_pick = ConceptId(10);
+        let a_unlock = ConceptId(11);
+
+        let room = ConceptId(100);
+        let key1 = ConceptId(101);
+        let door1 = ConceptId(102);
+
+        let trace = vec![
+            GroundedActionStep {
+                action_kind: a_pick,
+                args: vec![key1, room],
+                pre: vec![
+                    GroundedAtom { predicate: p_at, args: vec![key1, room] },
+                ],
+                add: vec![
+                    GroundedAtom { predicate: p_hold, args: vec![key1] },
+                ],
+                del: vec![
+                    GroundedAtom { predicate: p_at, args: vec![key1, room] },
+                ],
+            },
+            GroundedActionStep {
+                action_kind: a_unlock,
+                args: vec![key1, door1],
+                pre: vec![
+                    GroundedAtom { predicate: p_hold, args: vec![key1] },
+                    GroundedAtom { predicate: p_locked, args: vec![door1] },
+                ],
+                add: vec![
+                    GroundedAtom { predicate: p_unlocked, args: vec![door1] },
+                ],
+                del: vec![
+                    GroundedAtom { predicate: p_locked, args: vec![door1] },
+                ],
+            },
+        ];
+
+        let sid = lib.compile_trace_to_skill("pick_and_unlock", &trace, 1).expect("compile");
+        assert_eq!(lib.len(), 1);
+
+        // Instantiate on completely UNSEEN concepts (room2, key2, door2)!
+        let room2 = ConceptId(200);
+        let key2 = ConceptId(201);
+        let door2 = ConceptId(202);
+        let mut st = BTreeSet::new();
+        st.insert(GroundedAtom { predicate: p_at, args: vec![key2, room2] });
+        st.insert(GroundedAtom { predicate: p_locked, args: vec![door2] });
+        let (insts, _) = lib.instantiate_applicable_skills(&st, 4);
+        assert_eq!(insts.len(), 1);
+        assert_eq!(insts[0].skill_id, sid);
+        assert!(insts[0].next_state.contains(&GroundedAtom {
+            predicate: p_unlocked,
+            args: vec![door2],
+        }));
+
+        // Inject a failing junk skill and verify Minton sleep pruning removes only the junk skill!
+        lib.skills.push(ProceduralSkill {
+            id: 999,
+            name: "junk_fail".to_string(),
+            num_params: 1,
+            preconditions: vec![SymbolicAtom { predicate: ConceptId(999), args: vec![SkillArg::Var(0)] }],
+            steps: vec![],
+            add_effects: vec![],
+            del_effects: vec![],
+            stats: SkillUtilityStats {
+                uses: 4,
+                successes: 0,
+                total_steps_saved: 0,
+                match_attempts: 20,
+                last_used_epoch: 1,
+            },
+            created_epoch: 1,
+        });
+        let pruned = lib.prune_low_utility_in_sleep(5, 100);
+        assert_eq!(pruned, 1);
+        assert_eq!(lib.len(), 1);
+        assert_eq!(lib.skills[0].id, sid);
+    }
+}

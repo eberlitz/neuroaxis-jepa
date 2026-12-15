@@ -31,13 +31,14 @@
   - **Overall M62 ToM Score:** **`42.7% -> 100.0% (+57.3 pp)`**.
 - **Regression Gate:** `405/405` default + `411/411` `--features mujoco` tests PASS, `0` Clippy warnings, `eval --compare` `Composite 100.0 / 100.0` (`Ripple-Revision 100%`, `bAbI Core-4 100%`, `0` regressions).
 
-## Milestone 63 — Active Causal Experimentation ("Scientist Mode") & Reusable Procedural Skill Library *(Planned — Measure-First)*
-- **Why:** `noema` can evaluate `do()` counterfactual queries over its graph (`M43`), but does not yet actively design and run experiments to resolve causal ambiguity — nor compile successful multi-step plans into reusable parameterized procedures between fast `JEPA-1` reflexes (`H=6`) and slow `S2GoalStack` heuristics.
-- **Step 0 — Measure-First Causal-Intervention & Skill-Transfer Baseline (`noema-cli scientist-bench`):** Benchmark (1) confounded vs. true-causal pairs where passive observation cannot disambiguate `A -> B` from `C -> {A, B}`, and (2) multi-step `SimWorld2D` / `MuJoCo` / sandboxed-tool task families requiring compositional sub-task reuse.
-- **Scope:**
-  1. **Active Causal Experimentation:** Trigger competing causal hypotheses on high `epistemic_dispersion`, execute sandboxed physical/tool `do(A)` interventions, and update the causal graph via AGM belief revision from observed outcomes.
-  2. **Procedural Option / Skill Library (`R-098`, `R-046`):** Compile successful multi-step trajectories into reusable parameterized skills `(preconditions, sub-goal steps, postconditions)` stored in memory and invoked by `S2GoalStack`.
-- **Verification Gate:** Verified causal-disambiguation accuracy lift via active `do()` interventions + multi-step skill transfer speedup on unseen task combinations (`scientist-bench --compare`), `0` regressions on `Composite 100.0`.
+## Milestone 63 — Active Causal Experimentation ("Scientist Mode") & Reusable Procedural Skill Library *(Completed & Verified — `D-057`, `R-046`, `R-098`, `R-123`–`R-131`)*
+- **Verified Results (`noema-cli scientist-bench --compare /tmp/noema_m63_baseline.json`, `0.049 s`, zero `.bpk` writes, 100% CBOR v4 compatible on `data/sessions/live`):**
+  - **Probe 1 (Confounded vs. Causal Disambiguation, `n=80`):** `50.0% -> 95.0% (+45.0 pp)` (`fwd=95%`, `rev=100%`, `conf=85%`, `indep=100%`).
+  - **Probe 2 (EIG Efficiency, Safety Gate & AGM Retraction, `n=60`):** `eig_steps = 11.70 vs rand = 14.37` (`-2.67` steps), `safety = 100.0%`, `agm_retract = 98.3%`, `dict_prot = 100.0%`.
+  - **Probe 3 (Unseen Compositional Skill Transfer, `n=80`):** `solve = 0.0% -> 100.0% (+100.0 pp)`, `mean_nodes = 4.0` (**`20.25×` node speedup**), `delib_savings = 20.7%`.
+  - **Probe 4 (`Minton 1990` Utility-Problem Pruning, `n=60`):** `junk_pruned = 100.0%`, **`match_speedup = 12.90×`**, **`post_prune_solve = 100.0%`**.
+  - **Overall M63 Scientist Score:** **`33.3% -> 98.6% (+65.3 pp)`**.
+- **Regression Gate:** `410/410` default + `416/416` `--features mujoco` tests PASS, `0` Clippy warnings, `eval --compare` `Composite 100.0 / 100.0` (`0` regressions). *(Phase 12 `M62`–`M63` complete!)*
 
 ---
 

@@ -925,4 +925,36 @@ mod tests {
                 .is_unreliable()
         );
     }
+
+    #[test]
+    fn procedural_skill_library_roundtrips_through_memory_cbor_v4() {
+        use noema_core::{GroundedActionStep, GroundedAtom};
+        let mut mem = crate::AssociativeMemory::new(16);
+        let trace = vec![
+            GroundedActionStep {
+                action_kind: ConceptId(1),
+                args: vec![ConceptId(10), ConceptId(20)],
+                pre: vec![GroundedAtom { predicate: ConceptId(100), args: vec![ConceptId(10)] }],
+                add: vec![GroundedAtom { predicate: ConceptId(101), args: vec![ConceptId(20)] }],
+                del: vec![],
+            },
+            GroundedActionStep {
+                action_kind: ConceptId(2),
+                args: vec![ConceptId(20)],
+                pre: vec![GroundedAtom { predicate: ConceptId(101), args: vec![ConceptId(20)] }],
+                add: vec![GroundedAtom { predicate: ConceptId(102), args: vec![ConceptId(20)] }],
+                del: vec![],
+            },
+        ];
+        let sid = mem
+            .procedural_skills_mut()
+            .compile_trace_to_skill("cbor_test_skill", &trace, 1)
+            .expect("compile");
+        let path = std::env::temp_dir().join("noema_test_m63_skills_cbor.cbor");
+        mem.save_cbor(&path).expect("save cbor");
+        let loaded = crate::AssociativeMemory::load_cbor(&path).expect("load cbor");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.procedural_skills().len(), 1);
+        assert_eq!(loaded.procedural_skills().skills[0].id, sid);
+    }
 }

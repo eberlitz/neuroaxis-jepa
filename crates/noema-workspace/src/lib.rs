@@ -44,6 +44,8 @@ pub mod retention_gate;
 pub mod rim;
 pub mod robotics_train;
 pub mod runtime;
+pub mod scientist;
+pub mod scientist_bench;
 pub mod session;
 pub mod soak;
 pub mod specialists;
@@ -297,6 +299,14 @@ pub use rim::{
 pub use robotics_train::{
     RoboticsTrainConfig, RoboticsTrainReport, evaluate_robotics_models_ab,
     train_robotics_world_model,
+};
+pub use scientist::{
+    CausalExperimentOutcome, CausalLabEnv, PrimitiveOp, SymbolicPlanOutcome, plan_symbolic_task,
+    run_active_causal_experiment,
+};
+pub use scientist_bench::{
+    ScientistBenchConfig, ScientistBenchReport, print_scientist_bench_comparison,
+    print_scientist_bench_report, run_scientist_bench,
 };
 pub use session::{
     IncrementalSaveReport, SessionNeuralLoadReport, SessionPaths, load_dynamic_rims_into_engine,

@@ -23,9 +23,9 @@ pub use tom::{AgentBeliefEntry, EpistemicWorldSnapshot, EpistemicWorldState, Wor
 
 use noema_core::{
     CategoryId, ConceptId, ConceptNode, EmergentCategory, EpisodeRoles, LanguageTag, ModalityId,
-    PartOfSpeech, SemanticCategory, SemanticRelationKind, blend_unit_vecs, cosine_similarity,
-    deterministic_unit_vec, english_lemma_candidates_with_pos, l2_norm, l2_normalize,
-    normalize_token, portuguese_lemma_candidates_with_pos, stable_hash,
+    PartOfSpeech, ProceduralSkillLibrary, SemanticCategory, SemanticRelationKind, blend_unit_vecs,
+    cosine_similarity, deterministic_unit_vec, english_lemma_candidates_with_pos, l2_norm,
+    l2_normalize, normalize_token, portuguese_lemma_candidates_with_pos, stable_hash,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -821,6 +821,8 @@ struct AssociativeMemorySnapshot {
     total_evicted_episodes: u64,
     #[serde(default)]
     epistemic_snapshot: Option<EpistemicWorldSnapshot>,
+    #[serde(default)]
+    procedural_skills: Option<ProceduralSkillLibrary>,
 }
 
 #[derive(Debug, Clone)]
@@ -1139,6 +1141,8 @@ pub struct AssociativeMemory {
     cold_archive_path: Option<PathBuf>,
     /// Multi-agent epistemic belief state & speaker trust vigilance (`M62`, CBOR/WAL backwards-compatible).
     epistemic_state: EpistemicWorldState,
+    /// Utility-pruned reusable procedural skill library (`M63`, CBOR/WAL backwards-compatible).
+    procedural_skills: ProceduralSkillLibrary,
 }
 
 impl AssociativeMemory {
@@ -1190,7 +1194,18 @@ impl AssociativeMemory {
             episodic_compression_cfg: EpisodicCompressionConfig::default(),
             cold_archive_path: None,
             epistemic_state: EpistemicWorldState::default(),
+            procedural_skills: ProceduralSkillLibrary::default(),
         }
+    }
+
+    /// Returns a read-only reference to the reusable [`ProceduralSkillLibrary`] (`M63`).
+    pub fn procedural_skills(&self) -> &ProceduralSkillLibrary {
+        &self.procedural_skills
+    }
+
+    /// Returns a mutable reference to the reusable [`ProceduralSkillLibrary`] (`M63`).
+    pub fn procedural_skills_mut(&mut self) -> &mut ProceduralSkillLibrary {
+        &mut self.procedural_skills
     }
 
     /// Returns a read-only reference to the multi-agent [`EpistemicWorldState`] (`M62`).
@@ -6851,6 +6866,11 @@ impl AssociativeMemory {
             } else {
                 Some(self.epistemic_state.to_snapshot())
             },
+            procedural_skills: if self.procedural_skills.is_empty() {
+                None
+            } else {
+                Some(self.procedural_skills.clone())
+            },
         };
 
         let tmp_path = path.with_extension("cbor.part");
@@ -7073,6 +7093,7 @@ impl AssociativeMemory {
                 .epistemic_snapshot
                 .map(EpistemicWorldState::from_snapshot)
                 .unwrap_or_default(),
+            procedural_skills: snap.procedural_skills.unwrap_or_default(),
         };
         mem.rebuild_relations_index();
         mem.rebuild_any_label_index();

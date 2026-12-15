@@ -1379,6 +1379,24 @@ impl CognitiveEngine {
         )
     }
 
+    /// Returns a read-only reference to the reusable [`noema_core::ProceduralSkillLibrary`] (`M63`).
+    pub fn procedural_skills(&self) -> &noema_core::ProceduralSkillLibrary {
+        self.memory.procedural_skills()
+    }
+
+    /// Returns a mutable reference to the reusable [`noema_core::ProceduralSkillLibrary`] (`M63`).
+    pub fn procedural_skills_mut(&mut self) -> &mut noema_core::ProceduralSkillLibrary {
+        self.memory.procedural_skills_mut()
+    }
+
+    /// Runs sleep-time `Minton (1990)` (`R-130`) low-utility pruning over the procedural skill library.
+    pub fn consolidate_procedural_skills_in_sleep(&mut self) -> usize {
+        let epoch = self.epoch;
+        self.memory
+            .procedural_skills_mut()
+            .prune_low_utility_in_sleep(epoch, 200)
+    }
+
     /// Restores [`CognitiveEngine`] to a prior [`EngineEvalSnapshot`], resetting transient slots,
     /// discourse memory, working activations, and VRAM indices back to the exact snapshot state.
     pub fn restore_from_eval_snapshot(&mut self, snap: EngineEvalSnapshot) {

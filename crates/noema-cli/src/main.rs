@@ -90,6 +90,7 @@ fn main() -> ExitCode {
         "vision-bind-bench" => run_vision_bind_bench_cli(&args[2..]),
         "episodic-mem-bench" => run_episodic_mem_bench_cli(&args[2..]),
         "tom-bench" => run_tom_bench_cli(&args[2..]),
+        "scientist-bench" => run_scientist_bench_cli(&args[2..]),
         "train-vision-bind" => run_train_vision_bind_cli(&args[2..]),
         "train-plausibility" => run_train_plausibility(&args[2..]),
         "encoders-demo" => run_encoders_demo(&args[2..]),
@@ -179,6 +180,7 @@ fn print_usage() {
     println!("  noema vision-bind-bench [--json PATH] [--compare BASE.json] [--data-root DIR] M60 4-probe active foveated vision & object-binding benchmark");
     println!("  noema episodic-mem-bench [--json PATH] [--compare BASE.json] [--episodes N] [--ring-cap N] [--disable-compression] M61 hierarchical episodic compression & >5k eviction-cliff benchmark");
     println!("  noema tom-bench [--json PATH] [--compare BASE.json] [--disable-tom]  M62 adversarial Theory of Mind, Epistemic Vigilance & SelfModel benchmark");
+    println!("  noema scientist-bench [--json PATH] [--compare BASE.json] [--disable-scientist] M63 active causal experimentation & procedural skill library benchmark");
     println!("  noema train-vision-bind [--epochs N] [--batch-size B] [--lr F] [--max-flickr F] [--data-root DIR] M60 additive Foveated + MotionGatedCanvas + SlotAttention training");
     println!("  noema train-plausibility [--epochs N] [--data-root DIR] M53a additive leak-free ConceptNet/Wiki/TinyStories PlausibilityScorer training");
     println!("  noema refresh-prototypes [--session DIR] [--backup] Refresh live vision/audio prototypes with M50 encoders");
@@ -20140,6 +20142,43 @@ fn run_tom_bench_cli(args: &[String]) -> Result<(), String> {
         fs::write(&out_path, body)
             .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
         println!("Wrote M62 ToM benchmark JSON to {}", out_path.display());
+    }
+    Ok(())
+}
+
+fn run_scientist_bench_cli(args: &[String]) -> Result<(), String> {
+    let json_out = parse_optional_path_flag(args, "--json")?;
+    let compare_path = parse_optional_path_flag(args, "--compare")?;
+    let disable_scientist = args.iter().any(|a| a == "--disable-scientist");
+    let seed = parse_usize_flag(args, "--seed", 63)? as u64;
+
+    let cfg = noema_workspace::ScientistBenchConfig {
+        disable_scientist,
+        seed,
+    };
+    let report = noema_workspace::run_scientist_bench(&cfg);
+    noema_workspace::print_scientist_bench_report(&report);
+
+    if let Some(base_path) = compare_path {
+        let raw = fs::read_to_string(&base_path)
+            .map_err(|e| format!("failed to read baseline {}: {e}", base_path.display()))?;
+        let base: noema_workspace::ScientistBenchReport = serde_json::from_str(&raw)
+            .map_err(|e| format!("failed to parse baseline {}: {e}", base_path.display()))?;
+        noema_workspace::print_scientist_bench_comparison(&base, &report);
+    }
+
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize report: {e}"))?;
+        fs::write(&out_path, body)
+            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+        println!("Wrote M63 Scientist benchmark JSON to {}", out_path.display());
     }
     Ok(())
 }
