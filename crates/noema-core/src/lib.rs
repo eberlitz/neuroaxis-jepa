@@ -10,9 +10,14 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub mod affect;
+pub mod epistemic;
 pub mod jepa1;
 pub mod system1;
 pub use affect::{AffectConfig, AffectModule, AffectSignals, AffectSnapshot, AffectState};
+pub use epistemic::{
+    AgentTrustProfile, BeliefScope, CalibrationMetrics, CapabilityEntry, KnowDoAbstain,
+    MetacognitiveDecision, SelfModel, SubjectiveOpinion,
+};
 pub use jepa1::{
     GroundedGoalCodebook, GroundedGoalEntry, JEPA1_CHUNK_LEN, JEPA1_LATENT_DIM,
     JEPA1_MAX_ACTION_DIM, JEPA1_OBS_DIM, Jepa1ActionChunk, Jepa1Config, Jepa1EventSummary,

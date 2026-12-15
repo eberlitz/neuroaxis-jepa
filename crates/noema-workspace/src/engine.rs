@@ -97,6 +97,7 @@ pub struct EngineEvalSnapshot {
     grammar_rules: GrammarRuleStore,
     deep_sleep_cycles: u64,
     distilled_rules_count: usize,
+    self_model: noema_core::SelfModel,
 }
 
 /// Output of an adaptive multi-hop internal JEPA reasoning rollout (`StepJEPA` / `Metro-WM`).
@@ -189,6 +190,7 @@ pub struct CognitiveEngine {
     last_think_steps: usize,
     rim_write_residual_scale: f32,
     host_fast_path: Option<HostStepFastPath>,
+    self_model: noema_core::SelfModel,
     epoch: u64,
     device: Device,
 }
@@ -288,6 +290,7 @@ impl CognitiveEngine {
             subjective_time_density: 0.0,
             last_time_frame: None,
             affect: noema_core::AffectModule::default(),
+            self_model: noema_core::SelfModel::default(),
             pending_hazard_contact: 0.0,
             pending_goal_progress: 0.0,
             pending_empowerment: 0.5,
@@ -1340,7 +1343,40 @@ impl CognitiveEngine {
             grammar_rules: self.grammar_rules.clone(),
             deep_sleep_cycles: self.deep_sleep_cycles,
             distilled_rules_count: self.distilled_rules_count,
+            self_model: self.self_model.clone(),
         }
+    }
+
+    /// Returns a read-only reference to the explicit metacognitive [`noema_core::SelfModel`] (`M62`).
+    pub fn self_model(&self) -> &noema_core::SelfModel {
+        &self.self_model
+    }
+
+    /// Returns a mutable reference to the explicit metacognitive [`noema_core::SelfModel`] (`M62`).
+    pub fn self_model_mut(&mut self) -> &mut noema_core::SelfModel {
+        &mut self.self_model
+    }
+
+    /// Ingests an epistemic/Theory-of-Mind utterance into `memory.epistemic_state_mut()` (`M62`).
+    pub fn ingest_epistemic_utterance(&mut self, lang: &LanguageTag, text: &str) -> bool {
+        crate::tom::ingest_epistemic_sentence(&mut self.memory, lang, text, self.epoch)
+    }
+
+    /// Attempts to answer an explicit Theory of Mind or metacognitive Self-Model query (`M62`).
+    pub fn answer_tom_query(
+        &self,
+        lang: &LanguageTag,
+        text: &str,
+    ) -> Option<crate::tom::TomQueryAnswer> {
+        let disp = self.affect.last_snapshot().instability_pain.clamp(0.0, 1.0);
+        crate::tom::try_answer_tom_query(
+            &self.memory,
+            &self.self_model,
+            lang,
+            text,
+            self.epoch,
+            disp,
+        )
     }
 
     /// Restores [`CognitiveEngine`] to a prior [`EngineEvalSnapshot`], resetting transient slots,
@@ -1364,6 +1400,7 @@ impl CognitiveEngine {
         self.grammar_rules = snap.grammar_rules;
         self.deep_sleep_cycles = snap.deep_sleep_cycles;
         self.distilled_rules_count = snap.distilled_rules_count;
+        self.self_model = snap.self_model;
         self.pending_micro_adapt_pairs.clear();
         self.last_micro_adapt_epoch.clear();
     }

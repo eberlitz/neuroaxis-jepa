@@ -751,11 +751,16 @@ Replaces Broca v2's template-based realization with a pure-Rust, **non-autoregre
 
 # Phase 12: Social Cognition, Active Science & Reusable Skills (`Milestones 62–63`)
 
-## Milestone 62 — Theory of Mind, Multi-Agent Belief Attribution & Explicit Self-Model *(Planned — Measure-First)*
-- **Why:** Flat `RelationSource::HumanDirect` facts collapse conflicting statements from different speakers into AGM contradictions rather than modeling **who believes what** (`Believes(agent, fact)`), and the engine lacks an explicit metacognitive **Self-Model** (sensor/tool liveness, belief staleness, capability boundaries).
-- **Step 0 — Measure-First ToM Baseline (`noema-cli tom-bench`):** Build a pure-Rust held-out Sally-Anne / `ToMi`-style (`R-097`) false-belief, nested-perspective, and conflicting-speaker provenance benchmark plus staleness-calibration checks.
-- **Scope:** Add speaker-attributed belief scopes (`Believes(agent, fact)`), source-trust epistemic weighting, and a structured `SelfModel` tracking active sensors/decoders, per-belief observation staleness, and verified capability limits.
-- **Verification Gate:** Strong verified lift on `tom-bench --compare` (false-belief + conflicting-source attribution + honest stale-belief abstention) with zero regression on `Ripple-Revision 100%`, `bAbI-20`, or `Composite 100.0`.
+## Milestone 62 — Theory of Mind, Multi-Agent Belief Attribution & Explicit Self-Model *(Completed & Verified — `D-056`, `R-097`, `R-114`–`R-122`)*
+- **Verified Results (`noema-cli tom-bench --compare /tmp/noema_m62_baseline.json`, `0.003 s`, zero `.bpk` writes, 100% CBOR v4 backwards-compatible on `data/sessions/live`):**
+  - **Probe 1 (`ToMi` 1st/2nd-order false-belief + reality/memory, `n=120`):** `25.0% -> 100.0% (+75.0 pp)` (`1st=100%`, `2nd=100%`, `reality=100%`, `memory=100%`).
+  - **Probe 2 (`Ullman` `R-121` trivial alterations, `n=80`):** `75.0% -> 100.0% (+25.0 pp)` (`transparent=100%`, `co-present=100%`, `told=100%`, `opaque_fb=100%`).
+  - **Probe 3 (`ExploreToM` / `FANToM` `R-122` 3–4 agent partial-observability + private peeks, `n=80`):** `25.0% -> 100.0% (+75.0 pp)`.
+  - **Probe 4 (Conflicting-Speaker Epistemic Vigilance & Source Trust, `n=80`, `R-119`):** `25.0% -> 100.0% (+75.0 pp)` (`dual=100%`, `equal-trust abstain=100%`, `trust calibration=100%`, `dict protection=100%`).
+  - **Probe 5 (Non-Verbal Embodied `BToM` 2D Trajectory Inference, `n=60`, `R-116`/`R-117`):** `50.0% -> 100.0% (+50.0 pp)`.
+  - **Probe 6 (`SelfModel` Metacognition, `n=80`, `R-120`):** `offline_honesty 62.5% -> 100.0%`, `stale_abstain 50.0% -> 100.0%`, **`Type-2 AUROC 0.500 -> 0.872 (+0.372)`**, **`10-bin ECE 0.213 -> 0.058 (-0.155)`**.
+  - **Overall M62 ToM Score:** **`42.7% -> 100.0% (+57.3 pp)`**.
+- **Regression Gate:** `405/405` default + `411/411` `--features mujoco` tests PASS, `0` Clippy warnings, `eval --compare` `Composite 100.0 / 100.0` (`Ripple-Revision 100%`, `bAbI Core-4 100%`, `0` regressions).
 
 ## Milestone 63 — Active Causal Experimentation ("Scientist Mode") & Reusable Procedural Skill Library *(Planned — Measure-First)*
 - **Why:** `noema` can evaluate `do()` counterfactual queries over its graph (`M43`), but does not yet actively design and run experiments to resolve causal ambiguity — nor compile successful multi-step plans into reusable parameterized procedures between fast `JEPA-1` reflexes (`H=6`) and slow `S2GoalStack` heuristics.

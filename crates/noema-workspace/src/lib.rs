@@ -51,6 +51,8 @@ pub mod speech_decoder;
 pub mod system1;
 pub mod text_planes;
 pub mod text_train;
+pub mod tom;
+pub mod tom_bench;
 pub mod vision_bind;
 pub mod vocoder_pipeline;
 pub mod vocoder_train;
@@ -308,6 +310,14 @@ pub use specialists::{
     SyntacticRelationalSpecialist, UtteranceAnalysis, ZeroShotBenchmarkReport, ZeroShotTestCase,
     evaluate_zero_shot_generalization, evaluate_zero_shot_with_learner,
     zero_shot_unseen_test_frames,
+};
+pub use tom::{
+    BtomInference, TomQueryAnswer, ensure_epistemic_concept, infer_agent_belief_from_trajectory,
+    ingest_epistemic_sentence, try_answer_tom_query,
+};
+pub use tom_bench::{
+    TomBenchConfig, TomBenchReport, print_tom_bench_comparison, print_tom_bench_report,
+    run_tom_bench,
 };
 pub use vision_bind::{
     AdaptiveGlimpseConfig, AdaptiveGlimpseOutcome, CANVAS_CELLS, CANVAS_DIM, CANVAS_GRID,

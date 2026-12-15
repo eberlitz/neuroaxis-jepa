@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 pub mod journal;
+pub mod tom;
 pub use journal::*;
+pub use tom::{AgentBeliefEntry, EpistemicWorldSnapshot, EpistemicWorldState, WorldTruthEntry};
 
 use noema_core::{
     CategoryId, ConceptId, ConceptNode, EmergentCategory, EpisodeRoles, LanguageTag, ModalityId,
@@ -817,6 +819,8 @@ struct AssociativeMemorySnapshot {
     next_chapter_id: u64,
     #[serde(default)]
     total_evicted_episodes: u64,
+    #[serde(default)]
+    epistemic_snapshot: Option<EpistemicWorldSnapshot>,
 }
 
 #[derive(Debug, Clone)]
@@ -1133,6 +1137,8 @@ pub struct AssociativeMemory {
     episodic_compression_cfg: EpisodicCompressionConfig,
     /// Transient runtime path to `cold_episodes.cborlog` (rebound automatically on session load/save).
     cold_archive_path: Option<PathBuf>,
+    /// Multi-agent epistemic belief state & speaker trust vigilance (`M62`, CBOR/WAL backwards-compatible).
+    epistemic_state: EpistemicWorldState,
 }
 
 impl AssociativeMemory {
@@ -1183,7 +1189,40 @@ impl AssociativeMemory {
             total_evicted_episodes: 0,
             episodic_compression_cfg: EpisodicCompressionConfig::default(),
             cold_archive_path: None,
+            epistemic_state: EpistemicWorldState::default(),
         }
+    }
+
+    /// Returns a read-only reference to the multi-agent [`EpistemicWorldState`] (`M62`).
+    pub fn epistemic_state(&self) -> &EpistemicWorldState {
+        &self.epistemic_state
+    }
+
+    /// Returns a mutable reference to the multi-agent [`EpistemicWorldState`] (`M62`).
+    pub fn epistemic_state_mut(&mut self) -> &mut EpistemicWorldState {
+        &mut self.epistemic_state
+    }
+
+    /// `SimToM` (`R-115`) perspective filter: returns recent episodic traces in which `agent`
+    /// participated (as primary agent, extra agent, recipient, or active concept).
+    pub fn filter_episodes_for_agent(&self, agent: ConceptId) -> Vec<&EpisodicTrace> {
+        let canon = self.canonical_id(agent);
+        self.episodes
+            .iter()
+            .filter(|ep| {
+                ep.roles.agent.map(|a| self.canonical_id(a)) == Some(canon)
+                    || ep.roles.recipient.map(|r| self.canonical_id(r)) == Some(canon)
+                    || ep
+                        .roles
+                        .extra_agents
+                        .iter()
+                        .any(|(a, _)| self.canonical_id(*a) == canon)
+                    || ep
+                        .active_concepts
+                        .iter()
+                        .any(|(c, _)| self.canonical_id(*c) == canon)
+            })
+            .collect()
     }
 
     /// Last observed wall-clock Unix timestamp (seconds) recorded in memory or episodes.
@@ -6807,6 +6846,11 @@ impl AssociativeMemory {
             evicted_staging: self.evicted_staging.clone(),
             next_chapter_id: self.next_chapter_id,
             total_evicted_episodes: self.total_evicted_episodes,
+            epistemic_snapshot: if self.epistemic_state.is_empty() {
+                None
+            } else {
+                Some(self.epistemic_state.to_snapshot())
+            },
         };
 
         let tmp_path = path.with_extension("cbor.part");
@@ -7025,6 +7069,10 @@ impl AssociativeMemory {
             total_evicted_episodes: snap.total_evicted_episodes,
             episodic_compression_cfg: EpisodicCompressionConfig::default(),
             cold_archive_path: None,
+            epistemic_state: snap
+                .epistemic_snapshot
+                .map(EpistemicWorldState::from_snapshot)
+                .unwrap_or_default(),
         };
         mem.rebuild_relations_index();
         mem.rebuild_any_label_index();
