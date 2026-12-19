@@ -21,6 +21,7 @@ pub mod frame_learner;
 pub mod generator;
 pub mod grammar_rules;
 pub mod hardware_bridge;
+pub mod imagination_renderer;
 pub mod inner_voice;
 pub mod input_pipeline;
 pub mod ipc;
@@ -135,6 +136,12 @@ pub use hardware_bridge::{
     HardwareElectricalPacket, HardwareMotorPacket, HardwareSensorPacket, UdpSensorMotorBridge,
     encode_sensor_packet, motor_packet_from_decision, rgb_frame_from_packet,
     sensor_packet_from_observation,
+};
+pub use imagination_renderer::{
+    DEFAULT_FLOW_STEPS, IMAGINATION_SPATIAL_CHANNELS, IMAGINATION_SPATIAL_SIZE,
+    ImaginationCondArm, ImaginationRenderer, ImaginationRoutedDecoder, M66BenchArmReport,
+    M66BenchReport, TrivialMeanRenderer, TrivialNearestNeighborRenderer, compute_psnr_db,
+    compute_ssim, sample_logit_normal_timesteps,
 };
 pub use inner_voice::{
     InnerVoiceConfig, InnerVoiceInputPipeline, InnerVoiceLoop, InnerVoiceOutputPipeline,

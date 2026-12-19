@@ -3201,3 +3201,261 @@ pub(crate) fn run_l3_immersion_bench_cli(args: &[String]) -> Result<(), String> 
     Ok(())
 }
 
+/// Runs the `M66` Imagination Renderer Step-0 trivial baseline & A/B benchmark (`--baseline`, `--json <path>`).
+pub(crate) fn run_m66_bench_cli(args: &[String]) -> Result<(), String> {
+    use neuroaxis_core::cosine_similarity;
+    use neuroaxis_workspace::{
+        CocoValDataset, DEFAULT_FLOW_STEPS, IMAGINATION_SPATIAL_CHANNELS,
+        IMAGINATION_SPATIAL_SIZE, ImaginationCondArm, ImaginationRenderer, M66BenchArmReport,
+        M66BenchReport, NeuralVisionEncoder, SimWorld2D, TrivialMeanRenderer, TrivialNearestNeighborRenderer,
+        VISION_INPUT_SIZE, compute_psnr_db, compute_ssim, rgb_frame_to_chw,
+    };
+
+    let json_out = parse_optional_path_flag(args, "--json")?;
+    let max_coco = parse_usize_flag(args, "--max-coco", 100)?;
+    let max_sim = parse_usize_flag(args, "--max-sim", 32)?;
+    let baseline_only = args.iter().any(|a| a == "--baseline");
+
+    let data_root = default_data_root();
+    let ckpt_dir = data_root.join("checkpoints");
+    let vis_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
+    if !vis_ckpt.is_file() {
+        return Err(format!(
+            "missing frozen vision checkpoint '{}'",
+            vis_ckpt.display()
+        ));
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let infer_device = gpu_device.clone().without_autodiff();
+    let vis_enc = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&vis_ckpt)
+        .map_err(|e| format!("failed loading vision_encoder: {e}"))?;
+    let vis_bytes_before = fs::read(&vis_ckpt).map_err(|e| format!("read vis ckpt: {e}"))?;
+
+    // Helper: encode a slice of `[0, 1]` CHW frames through the frozen encoder, returning
+    // `(z_512_rows, spatial_8x8_rows)`.
+    type EncodedBank = (Vec<Vec<f32>>, Vec<Vec<f32>>);
+    let encode_frames = |chws: &[Vec<f32>]| -> Result<EncodedBank, String> {
+        let mut zs = Vec::with_capacity(chws.len());
+        let mut sps = Vec::with_capacity(chws.len());
+        let sp_stride =
+            IMAGINATION_SPATIAL_CHANNELS * IMAGINATION_SPATIAL_SIZE * IMAGINATION_SPATIAL_SIZE;
+        for chunk in chws.chunks(32) {
+            let b = chunk.len();
+            let mut flat = Vec::with_capacity(b * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE);
+            for f in chunk {
+                flat.extend_from_slice(f);
+            }
+            let x = burn::tensor::Tensor::<4>::from_data(
+                burn::tensor::TensorData::new(flat, [b, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE]),
+                &infer_device,
+            );
+            let (z_t, sp_t) = vis_enc.forward_with_spatial_map(x);
+            let z_vec = z_t
+                .try_into_data()
+                .map_err(|e| format!("read z: {e}"))?
+                .try_to_vec::<f32>()
+                .map_err(|e| format!("vec z: {e}"))?;
+            let sp_vec = sp_t
+                .try_into_data()
+                .map_err(|e| format!("read sp: {e}"))?
+                .try_to_vec::<f32>()
+                .map_err(|e| format!("vec sp: {e}"))?;
+            for row in z_vec.as_chunks::<DEFAULT_CONCEPT_DIM>().0 {
+                zs.push(row.to_vec());
+            }
+            for row in sp_vec.chunks_exact(sp_stride) {
+                sps.push(row.to_vec());
+            }
+        }
+        Ok((zs, sps))
+    };
+
+    // Helper: evaluate trivial baselines + optional trained arms on one frame bank.
+    let eval_bank = |label: &str, chws: &[Vec<f32>]| -> Result<Vec<M66BenchArmReport>, String> {
+        if chws.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (zs, sps) = encode_frames(chws)?;
+        let mut reports = Vec::new();
+
+        // 1. Trivial MeanImage baseline
+        let mean_r = TrivialMeanRenderer::fit(chws);
+        let mean_chw = mean_r.render().to_vec();
+        let (mean_zs, _) = encode_frames(std::slice::from_ref(&mean_chw))?;
+        let mean_z = &mean_zs[0];
+        let mut cyc = 0.0_f32;
+        let mut psnr = 0.0_f32;
+        let mut ssim = 0.0_f32;
+        for (i, target) in chws.iter().enumerate() {
+            cyc += cosine_similarity(mean_z, &zs[i]);
+            psnr += compute_psnr_db(&mean_chw, target);
+            ssim += compute_ssim(&mean_chw, target, VISION_INPUT_SIZE, VISION_INPUT_SIZE);
+        }
+        let nf = chws.len() as f32;
+        reports.push(M66BenchArmReport {
+            arm_name: "trivial_mean".to_string(),
+            samples: chws.len(),
+            cycle_cos: cyc / nf,
+            psnr_db: psnr / nf,
+            ssim: ssim / nf,
+            orbia_revisit_cos: 1.0,
+            ms_per_frame: 0.0,
+            param_count: 0,
+        });
+
+        // 2. Trivial NearestNeighbor baseline (leave-one-out)
+        if chws.len() >= 2 {
+            let nn = TrivialNearestNeighborRenderer::new(zs.clone(), chws.to_vec());
+            let mut cyc = 0.0_f32;
+            let mut psnr = 0.0_f32;
+            let mut ssim = 0.0_f32;
+            let t0 = Instant::now();
+            for (i, target) in chws.iter().enumerate() {
+                let pred = nn.render(&zs[i], Some(i));
+                let (p_z, _) = encode_frames(&[pred.to_vec()])?;
+                cyc += cosine_similarity(&p_z[0], &zs[i]);
+                psnr += compute_psnr_db(pred, target);
+                ssim += compute_ssim(pred, target, VISION_INPUT_SIZE, VISION_INPUT_SIZE);
+            }
+            let ms = t0.elapsed().as_secs_f32() * 1000.0 / nf;
+            reports.push(M66BenchArmReport {
+                arm_name: "trivial_nn_loo".to_string(),
+                samples: chws.len(),
+                cycle_cos: cyc / nf,
+                psnr_db: psnr / nf,
+                ssim: ssim / nf,
+                orbia_revisit_cos: 1.0,
+                ms_per_frame: ms,
+                param_count: 0,
+            });
+        }
+
+        // 3. Optional trained arms (A and B) when not --baseline and checkpoints exist
+        if !baseline_only {
+            for arm in [
+                ImaginationCondArm::Plane1Only,
+                ImaginationCondArm::Plane1PlusSpatialTap,
+            ] {
+                let path = ckpt_dir.join(arm.checkpoint_filename(DEFAULT_CONCEPT_DIM));
+                if !path.is_file() {
+                    continue;
+                }
+                let model = ImaginationRenderer::new(DEFAULT_CONCEPT_DIM, arm, &infer_device)
+                    .load_checkpoint(&path)
+                    .map_err(|e| format!("load {}: {e}", path.display()))?;
+                let params = model.num_params();
+                let mut cyc = 0.0_f32;
+                let mut psnr = 0.0_f32;
+                let mut ssim = 0.0_f32;
+                let mut revisit = 0.0_f32;
+                let t0 = Instant::now();
+                for (i, target) in chws.iter().enumerate() {
+                    let sp_opt = matches!(arm, ImaginationCondArm::Plane1PlusSpatialTap)
+                        .then_some(sps[i].as_slice());
+                    let pred = model
+                        .sample_euler(&zs[i], sp_opt, VISION_INPUT_SIZE, DEFAULT_FLOW_STEPS, 66, &infer_device)
+                        .map_err(|e| format!("sample {label}: {e}"))?;
+                    let (p_z, _) = encode_frames(std::slice::from_ref(&pred))?;
+                    cyc += cosine_similarity(&p_z[0], &zs[i]);
+                    psnr += compute_psnr_db(&pred, target);
+                    ssim += compute_ssim(&pred, target, VISION_INPUT_SIZE, VISION_INPUT_SIZE);
+                    if i < 4 {
+                        let pred2 = model
+                            .sample_euler(&zs[i], sp_opt, VISION_INPUT_SIZE, DEFAULT_FLOW_STEPS, 99, &infer_device)
+                            .map_err(|e| format!("revisit sample {label}: {e}"))?;
+                        let (p2_z, _) = encode_frames(&[pred2])?;
+                        revisit += cosine_similarity(&p_z[0], &p2_z[0]);
+                    }
+                }
+                let ms = t0.elapsed().as_secs_f32() * 1000.0 / nf;
+                reports.push(M66BenchArmReport {
+                    arm_name: arm.as_str().to_string(),
+                    samples: chws.len(),
+                    cycle_cos: cyc / nf,
+                    psnr_db: psnr / nf,
+                    ssim: ssim / nf,
+                    orbia_revisit_cos: revisit / (chws.len().min(4) as f32),
+                    ms_per_frame: ms,
+                    param_count: params,
+                });
+            }
+        }
+        Ok(reports)
+    };
+
+    // Bank 1: held-out COCO val2017
+    let coco_dir = neuroaxis_ingest::resolve_eval_coco_dir(&data_root);
+    let coco_chws: Vec<Vec<f32>> = CocoValDataset::load_coco_dir(&coco_dir, max_coco.max(100))
+        .map(|ds| {
+            ds.test
+                .into_iter()
+                .take(max_coco)
+                .map(|r| r.chw)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Bank 2: deterministic SimWorld2D egocentric views resized/padded via rgb_frame_to_chw
+    let mut world = SimWorld2D::detour_arena();
+    let mut sim_chws = Vec::with_capacity(max_sim);
+    for step in 0..max_sim {
+        let angle = (step as f32) * (std::f32::consts::TAU / (max_sim.max(1) as f32));
+        world.reset_pose(4.0 + 1.5 * angle.cos(), 4.0 + 1.5 * angle.sin(), angle);
+        if let Ok(frame) = world.render_egocentric_rgb() {
+            sim_chws.push(rgb_frame_to_chw(&frame));
+        }
+    }
+
+    let coco_val = eval_bank("coco_val", &coco_chws)?;
+    let simworld2d = eval_bank("simworld2d", &sim_chws)?;
+    let vis_bytes_after = fs::read(&vis_ckpt).map_err(|e| format!("re-read vis ckpt: {e}"))?;
+    let frozen_hashes_unchanged = vis_bytes_before == vis_bytes_after;
+
+    let report = M66BenchReport {
+        vision_encoder_note:
+            "vision_encoder_512d.bpk (D-061 baseline; COCO R@1=1.70%, R@10=11.70% full n=1000)"
+                .to_string(),
+        frozen_hashes_unchanged,
+        coco_val,
+        simworld2d,
+    };
+
+    println!("=== M66 Imagination Renderer Benchmark ===");
+    println!("Encoder: {}", report.vision_encoder_note);
+    println!("Frozen vision checkpoint unchanged: {}", report.frozen_hashes_unchanged);
+    for (title, rows) in [("COCO val2017", &report.coco_val), ("SimWorld2D", &report.simworld2d)] {
+        println!("\n[{title}]");
+        for r in rows {
+            println!(
+                "  {:<28} n={:<3} | cycle_cos={:.4} | PSNR={:.2} dB | SSIM={:.4} | Orbia_revisit={:.4} | {:.2} ms/frame | params={}",
+                r.arm_name,
+                r.samples,
+                r.cycle_cos,
+                r.psnr_db,
+                r.ssim,
+                r.orbia_revisit_cos,
+                r.ms_per_frame,
+                r.param_count
+            );
+        }
+    }
+
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+            }
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed serializing M66 report: {e}"))?;
+        fs::write(&out_path, body)
+            .map_err(|e| format!("failed writing {}: {e}", out_path.display()))?;
+        println!("Wrote M66 benchmark JSON to {}", out_path.display());
+    }
+    Ok(())
+}
+

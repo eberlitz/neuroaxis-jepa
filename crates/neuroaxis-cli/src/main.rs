@@ -111,6 +111,7 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
     match target {
         "l3" => bench::run_l3_immersion_bench_cli(rest),
         "m64" => bench::run_m64_bench_cli(rest),
+        "m66" => bench::run_m66_bench_cli(rest),
         "scientist" => bench::run_scientist_bench_cli(rest),
         "tom" => bench::run_tom_bench_cli(rest),
         "episodic" => bench::run_episodic_mem_bench_cli(rest),
