@@ -4,7 +4,7 @@
 > **Living Experiment Log & Paper Registry:** See [`docs/JOURNAL.md`](JOURNAL.md) for dated A/B measurements, honest caveats, concise decisions (`D-001`–`D-053`), and verified peer-reviewed references (`R-001`–`R-100`).  
 > **Roadmap & Milestone Contracts:** See [`ROADMAP.md`](../ROADMAP.md) (`M0`–`M61` complete; Phase 12–13 planned).  
 > **Target Hardware:** Minisforum MS-S1 AI Pro — AMD Strix Halo (`AMD Radeon 8060S Graphics`, `RADV STRIX_HALO` / Mesa 26.2.7 Vulkan 1.4, **32 GiB dedicated VRAM** + **15.48 GiB GTT** / **30 GiB CPU System RAM** with zram; optional `rocm-dev` `BF16` training exporting canonical `FP32` `.bpk` checkpoints).  
-> **Origin:** Evolved directly from the January 2016 conceptual notes preserved in [`ORIGIN_2016.md`](ORIGIN_2016.md).
+> **Origin:** Evolved from ideas first sketched in 2015.
 
 ---
 

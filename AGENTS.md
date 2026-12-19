@@ -7,7 +7,6 @@
 - [`docs/JOURNAL.md`](docs/JOURNAL.md) — **Append-only** engineering & research log: dated A/B measurements, decisions (`D-xxx`), and verified paper registry (`R-xxx`, including counterpoints).
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Living system design, ADRs, benchmarks, and known quirks.
 - [`ROADMAP.md`](ROADMAP.md) — Milestone contracts and active next tracks.
-- [`docs/ORIGIN_2016.md`](docs/ORIGIN_2016.md) — Original 2016 conceptual blueprint.
 - **Data & Scripts:** `data/sessions/live/` (persistent live mind), `data/checkpoints/` (pre-trained `512d` `.bpk` weights), `scripts/` (dataset & eval benchmark downloaders).
 - **CLI Discovery:** Run `noema-cli --help` (or inspect `crates/noema-cli/src/main.rs`) for all trainers, demos, `eval`, `daemon`, `ui`, `chat`, and `mcp` subcommands.
 
