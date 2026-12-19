@@ -259,7 +259,7 @@ Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT l
 
 ## Further reading
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Living Phase 13 (`M65b`) technical architecture, checkpoint inventory, and ADR index.
-- [docs/JOURNAL.md](docs/JOURNAL.md) — Active Phase 12+ lab notebook (`D-056`–`D-061`; Phases 0–11 archived in [docs/archive/JOURNAL_PHASES_0_11.md](docs/archive/JOURNAL_PHASES_0_11.md)).
-- [docs/REFERENCES.md](docs/REFERENCES.md) — Verified paper reference registry (`R-001`–`R-150`, including counterpoints).
-- [ROADMAP.md](ROADMAP.md) — Active Phase 12–13 milestones (`M62`–`M66`; Phases 0–11 archived in [docs/archive/ROADMAP_PHASES_0_11.md](docs/archive/ROADMAP_PHASES_0_11.md)).
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Living Phase 13 (`M65c`) technical architecture, checkpoint inventory, and ADR index.
+- [docs/JOURNAL.md](docs/JOURNAL.md) — Active Phase 12+ lab notebook (`D-056`–`D-066`; Phases 0–11 archived in [docs/archive/JOURNAL_PHASES_0_11.md](docs/archive/JOURNAL_PHASES_0_11.md)).
+- [docs/REFERENCES.md](docs/REFERENCES.md) — Verified paper reference registry (`R-001`–`R-204`, including counterpoints).
+- [ROADMAP.md](ROADMAP.md) — Active milestones `M66`–`M96` (Phases 13–16) with a dependency DAG (Phases 0–11 archived in [docs/archive/ROADMAP_PHASES_0_11.md](docs/archive/ROADMAP_PHASES_0_11.md)).

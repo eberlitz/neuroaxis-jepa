@@ -1,8 +1,8 @@
 # `noema` — Living Architecture & Technical Decisions
 
-> **Status:** Phase 11 Complete (Milestone 61, 2026-12-14)  
-> **Living Experiment Log & Paper Registry:** See [`docs/JOURNAL.md`](JOURNAL.md) for dated A/B measurements, honest caveats, concise decisions (`D-001`–`D-053`), and verified peer-reviewed references (`R-001`–`R-100`).  
-> **Roadmap & Milestone Contracts:** See [`ROADMAP.md`](../ROADMAP.md) (`M0`–`M61` complete; Phase 12–13 planned).  
+> **Status:** Phase 13 in progress (`M0`–`M65c` complete, 2026-12-16; `M66` next)  
+> **Living Experiment Log & Paper Registry:** See [`docs/JOURNAL.md`](JOURNAL.md) for dated A/B measurements, honest caveats, concise decisions (`D-001`–`D-066`; Phases 0–11 in `docs/archive/`), and verified peer-reviewed references (`R-001`–`R-204`, in [`docs/REFERENCES.md`](REFERENCES.md)).  
+> **Roadmap & Milestone Contracts:** See [`ROADMAP.md`](../ROADMAP.md) (`M0`–`M65c` complete; `M66`–`M96` planned with a dependency DAG).  
 > **Target Hardware:** Minisforum MS-S1 AI Pro — AMD Strix Halo (`AMD Radeon 8060S Graphics`, `RADV STRIX_HALO` / Mesa 26.2.7 Vulkan 1.4, **32 GiB dedicated VRAM** + **15.48 GiB GTT** / **30 GiB CPU System RAM** with zram; optional `rocm-dev` `BF16` training exporting canonical `FP32` `.bpk` checkpoints).  
 > **Origin:** Evolved from ideas first sketched in 2015.
 
@@ -31,7 +31,7 @@ Instead of predicting surface subword tokens in a stateless request/response pas
 1. **Language-Agnostic Concepts & Zero Hardcoded Vocabularies (`ConceptId`):** Internal cognition uses `ConceptId(u32)`, never raw strings. Surface words (`"en"`, `"pt"`, unsupervised L3) live exclusively in lexical binding tables (`(LanguageTag, surface) -> Vec<(ConceptId, f32)>`).
 2. **No LLM / Next-Token Shortcut:** Never replace the associative loop, JEPA predictors, or specialists with external LLM APIs or an autoregressive token LM. (External local LLMs may only be evaluated behind decoupled downstream bridges such as `LlmTalkerBridge`.)
 3. **Two-Plane System 1 / System 2 Split:** System 2 owns all deliberation and online/sleep learning (GPU). System 1 (`50 Hz` `System1Runtime` + `JEPA-1` `MOSAIC`) runs structurally **read-only** compiled skills on CPU (zero online weight mutation) and preempts System 2 via Non-Maskable Interrupts (NMIs) on pain, overload, surprise, or safety triggers.
-4. **Causally Isolated Affect:** Homeostatic pain/joy/boredom/fatigue (`AffectModule`) lives in `noema-core` with private internal state so policies cannot reward-hack it; sustained excess joy inverts into allostatic overload pain (`R-023`–`R-030`).
+4. **Causally Isolated Affect:** Homeostatic pain/joy/boredom/fatigue (`AffectModule`) lives in `noema-core` with private internal state so policies cannot reward-hack it; sustained excess joy inverts into allostatic overload pain (`R-023`–`R-030`); affect may broadcast one-way into learning meta-parameters (plasticity, replay count, exploration temperature, planner horizon), never readable by policies (`M81`, `D-065`).
 5. **Swappable Lossy Encoders & Detached Detail:** Modalities project into the shared `512d` hub through swappable encoders/adapters without retraining core weights (`swap-encoder`, `R-011`–`R-012`); fine-grained detail (`TextDetailBank`, `AcousticDetailBank`, visual focus) stays detached from JEPA's autodiff graph (`R-009`).
 6. **Non-Verbal Induction & Additive `512d` Compatibility:** Unfamiliar non-verbal stimuli mint nameless `ConceptId`s (merged only via sleep unification). Preserve `512d` `.bpk` checkpoints and backwards-compatible CBOR v4 / WAL / JSON schemas (`#[serde(default)]`).
 7. **Strict Eval Hygiene:** Never ingest held-out eval splits (`COCO` test split, `ESC-50` Fold 5, unseen `SugarCrepe`) into online curricula. Stateful benchmarks snapshot and roll back engine state in memory (`EngineEvalSnapshot`).
