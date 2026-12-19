@@ -345,12 +345,15 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Verification gate:** merged agent retains both agents' skills with `0` regressions on the existing suites and `>=` the pre-registered fraction of the single-agent upper reference; a poisoned-peer test is rejected; `0` held-out eval material leaves any agent; frozen hashes unchanged; state snapshot/rollback intact.
 - **Depends on:** `M78` (transport), `M67` (provenance tagging pattern). **Cost:** ~2 weeks dev.
 
-### Milestone 91 — IntPhys 2 Surprise Probe *(Planned — `DATA-5`, Step-0 feasibility first)*
-- **Why:** Tests JEPA prediction-error surprise on a published benchmark (`R-182`; most models near chance).
-- **Step 0:** can `VisionBind`/`TemporalVisionEncoder` ingest IntPhys 2 clips at all? dataset size/licence (not verified). If not, the milestone becomes a design note.
+### Milestone 91 — IntPhys 2 Surprise Probe *(Step 0 Completed — Feasible; full probe deferred to `M66`/`M73`)*
+- **Why:** Tests JEPA prediction-error surprise on a published benchmark (`R-182`; most models near chance, V-JEPA 2 `~57.5%`, humans `~92–96%`).
+- **Step 0 (Completed 2026-12-20 — Feasible):**
+  - **Dataset & licence:** `facebook/IntPhys2` on Hugging Face (public, **ungated**), **`CC BY-NC 4.0`** (eval-only OK per `D-067`). `Main` split = `253` scenes / `1,012` MP4s (`~325 MB` total; `solidity=292`, `permanence=240`, `immutability=240`, `continuity=240`; `Easy=104`, `Medium=400`, `Hard=336`, `Unknown=172`), plus `Debug` (`60` videos, `~19 MB`).
+  - **Video format (`ffprobe`):** `h264`, `512×512`, `60 fps`, `12.0s` (`720` frames/clip).
+  - **Ingestion path (all present on host):** `ffmpeg`/`ffprobe` → subsample frames → `NeuralVisionEncoder` (`vision_encoder_512d.bpk`, `128×128`) or `VisionBindModule` (`vision_bind_512d.bpk`) → `TemporalVisionEncoder::forward_clip` (`temporal_vision_512d.bpk`, `4`-frame sliding windows → `pred_next_z` VoE surprise). Note: `128×128` may blur small/distant occluders; `VisionBind` + higher frame sampling should be compared when implementing.
 - **Scope:** zero-shot, eval-only possible-vs-impossible via the predictor's surprise score; no training on the benchmark; held-out dev/test respected.
-- **Verification gate:** per-principle accuracy vs chance and vs published numbers, reported honestly even if at chance; session hash unchanged.
-- **Depends on:** a video-encoding path; `M66` possibly. **Cost:** inference only.
+- **Verification gate:** per-principle accuracy vs chance (`50%`) and vs published numbers, reported honestly even if at chance; session hash unchanged.
+- **Depends on:** deferred until alongside `M66`/`M73`. **Cost:** inference only (`~325 MB` download).
 
 ### Milestone 92 — Plane-3 Detached Visual Detail Bypass + Reference Dropout *(Planned — `VISION-2`)*
 - **Why:** Frozen `512d` slots cannot carry exact faces/text (`R-154`); mirrors `TextDetailBank`/`AcousticDetailBank` (no visual bank exists).
