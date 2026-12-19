@@ -228,14 +228,14 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Status:** Completed via `docs/DATA_LICENSES.md` (18 datasets audited, checkpoint lineage mapped, replacement candidates verified). Remaining `unknown — determine in M76a Step 0` rows (`rim_specialists_512d`, `speech_decoder_512d`, `output_router_512d`, `vision_bind_512d`, `temporal_vision_512d` upstream, `WT-MM/lerobot_tactile`) are tracked as Step-0 leftovers before `M76c` packing.
 - **Verification gate:** every shipped checkpoint has a verified licence tier in `docs/DATA_LICENSES.md`.
 
-### Milestone 76b — Permissive-Only Retrains *(Planned — Measure-First, `D-067`)*
+### Milestone 76b — Permissive-Only Retrains *(Deferred Until Near Release — Measure-First, `D-067`)*
 - **Why:** Push the publishable permissive pack as far as possible before touching research-only data.
 - **Step 0:** record the current full `eval` scorecard (README numbers) as the baseline.
 - **Scope:** retrain each blocked checkpoint on permissive/distillable data in the dependency order from `docs/DATA_LICENSES.md` §4 (`grounding_512d` → `vision_encoder_512d` → `audio_encoder_512d` → `contextual_text_512d` / `text_vocoder_512d` → downstream re-alignment), one component at a time, A/B vs current checkpoint.
 - **Verification gate:** adopt each permissive retrain when within a pre-registered margin of the current checkpoint (or better). **Wall rule:** only if a component stays below margin after `>= 2` honest attempts (logged in `docs/JOURNAL.md`) may a research-tier comparison be run.
 - **Depends on:** `M76a`. **Cost:** per `docs/DATA_LICENSES.md` §4 (`~40 min/arm` measured for vision; others unmeasured).
 
-### Milestone 76c — Pack Builder + Lighter Bootstrap *(Planned — `D0`, `D-066`)*
+### Milestone 76c — Pack Builder + Lighter Bootstrap *(Deferred Until Near Release — `D0`, `D-066`)*
 - **Why:** README: "No data or weights are shipped"; a full bootstrap takes many GPU-hours, so others cannot run `neuroaxis`.
 - **Step 0:** measure bootstrap wall time, disk, GPU-h per `train` target (`data/checkpoints` is `566 MB`).
 - **Scope:** reproducible pack builder (`neuroaxis-cli pack`) exporting the frozen `512d` `.bpk` + JSON sidecars + a minimal seed session with checksums; a "light" bootstrap path skipping heavy corpora; per-checkpoint licence manifest. **Licence policy (`D-066`, two tiers):** default published pack contains only permissive/distillable checkpoints; optional clearly labelled research pack may carry NC/copyleft-derived weights.
@@ -413,9 +413,9 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 
 ## Recommended Next 3 Steps
 
-1. **`M76b` permissive retrains:** start with the first blocked foundational checkpoint in `docs/DATA_LICENSES.md` §4 order (`grounding_512d.bpk`, replacing CIFAR-100 with DOCCI or Open Images CC BY 2.0).
-2. **`M73` permissive variant:** vision-corpus A/B using permissive corpora, feeding `M76b`.
-3. **`M67` + `M68` (CPU-only) or `M70` (TypeScript on Node 26 `v26.12.0`):** zero install prerequisites, runnable in parallel with GPU retrains.
+1. **`M67` + `M68` (CPU-only) or `M70` (TypeScript on Node 26 `v26.12.0`):** zero install prerequisites, no GPU contention.
+2. **`M74` (Visual Genome triple ingestion):** uses the retained `region_descriptions.json` (CC BY 4.0) without raw images or retraining.
+3. **`M66` (detached imagination renderer) / `M73`–`M75` (vision quality):** after `M67` quarantine; full `M76b` permissive retrains + `M76c` starter pack run near the end before public release (swapping corpora opportunistically as milestones retrain components).
 
 ## Open Questions for the User
 
@@ -423,8 +423,8 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 2. **Priority:** do `M73` (encoder corpus re-run) before `M66`, or render on the current weak encoder (COCO `R@1 ≈ 1.7%`)? Is a PSNR/SSIM + Orbia gate enough, or do you want human review in `neuroaxis ui`?
 3. **Voice:** imitation policy (explicit-request only? consent flag per speaker? spoken watermark?) or a single persona only; stay at 16 kHz or add a 24 kHz path; is multilingual (ES/DE) voice quality in scope; is a decoupled eval harness with external models (UTMOS, independent speaker encoder, Lemonade) acceptable?
 4. **Eval/doc timings:** do you have logs for the unverified timings (`70.1 s`, `96.6 s`, `19m04`, `15.7 min`, `42.6 s`) or should they be re-measured in Step 0? Is a latent-collision metric a hard CI gate for online encoder learning? Is real-hardware babbling in scope (`M83`) or sim only?
-. **Share-alike (`CC BY-SA 4.0`) sources:** may ConceptNet 5 and Simple English Wikipedia enter the default publishable permissive pack (with attribution), or replace with Wikidata (`CC0`) + FineWeb-Edu / Project Gutenberg?
-7. **`Unclear` licences:** verify `lerobot_tactile` HF dataset IDs in `scripts/download_robotics_datasets.sh`, and confirm excluding CC3M and CIFAR-100 from the permissive pack.
+
+*(Resolved 2026-12-19 in `docs/DATA_LICENSES.md` §5: `CC BY-SA` excluded from permissive pack; Cosmopedia approved as a small disclosed slice; `WT-MM/lerobot_tactile` verified Apache-2.0 declared; CC3M and CIFAR-100 excluded; `M76b`/`M76c` deferred until near release.)*
 
 ---
 

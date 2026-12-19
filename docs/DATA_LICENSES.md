@@ -37,7 +37,7 @@
 | **CIFAR-100** | [No explicit licence / academic only](https://www.cs.toronto.edu/~kriz/cifar.html) | **Unclear** | `grounding_512d.bpk` (`docs/ARCHITECTURE.md:162`) | **Foundational blocker**; derived from withdrawn 80M Tiny Images. |
 | **CC3M** (`pixparse/cc3m-wds`) | [Google CC3M licence](https://github.com/google-research-datasets/conceptual-captions/blob/main/LICENSE) | **Unclear** | `scripts/download_train_data.sh:270` (opt-in `--max-cc3m`) | Underlying web images have varied copyrights. |
 | **Visual Genome** | [CC BY 4.0](https://homes.cs.washington.edu/~ranjay/visualgenome/about.html) (annotations/scene graphs) | **Permissive** (graphs) / **Unclear** (images) | `scripts/download_train_data.sh:280-282` (opt-in `--max-vg`) | Triple ingestion (`M74`) is Permissive; raw image pixels inherit mixed Flickr licences. |
-| **`WT-MM/lerobot_tactile`** | No explicit licence verified (`scripts/download_robotics_datasets.sh:302-414`) | **Unclear** | `tactile_adapter_512d.bpk` (`docs/ARCHITECTURE.md:167`) | Verify HF dataset card licence header before pack inclusion. |
+| **`WT-MM/lerobot_tactile`** | Apache-2.0 (declared on [HF card](https://huggingface.co/datasets/WT-MM/lerobot_tactile); verified 2026-12-19) | **Permissive (declared)** | `tactile_adapter_512d.bpk` (`docs/ARCHITECTURE.md:167`) | 86 episodes / ~104k frames (`so100_tactile_follower`); no third-party provenance notes on card. |
 
 ---
 
@@ -53,7 +53,7 @@
 | `code_vocoder_512d.bpk` | Procedural + repo Rust/Python (**Permissive**) | `grounding_512d.bpk` (cond alignment) | **Unclear** (via upstream) | Upstream `grounding_512d.bpk` only |
 | `vision_bind_512d.bpk` | `unknown — determine in M76a Step 0` | `vision_encoder_512d.bpk` | **Non-commercial** (via upstream) | Upstream `vision_encoder_512d.bpk` |
 | `temporal_vision_512d.bpk` | LIBERO (**Permissive**) | `unknown — determine in M76a Step 0` | **Unclear** | Verify upstream encoder link |
-| `tactile_adapter_512d.bpk` | `lerobot_tactile` (**Unclear**) | `unknown — determine in M76a Step 0` | **Unclear** | `lerobot_tactile` licence unverified |
+| `tactile_adapter_512d.bpk` | `WT-MM/lerobot_tactile` (**Permissive, declared**) | `unknown — determine in M76a Step 0` | **Unclear** | Verify upstream encoder link |
 | `workspace_jepa_512d.bpk` | MuJoCo / SimWorld2D (**Permissive**) | `grounding_512d.bpk` / `vision_encoder_512d.bpk` | **Non-commercial** (via upstream) | Upstream hub alignment |
 | `workspace_jepa_v3_512d.bpk` | MuJoCo / SimWorld2D / LIBERO (**Permissive**) | `grounding_512d.bpk` / `vision_encoder_512d.bpk` | **Non-commercial** (via upstream) | Upstream hub alignment |
 | `stasis_gate_512d.bpk` | SimWorld2D / LIBERO / MuJoCo (**Permissive**; `crates/neuroaxis-workspace/src/jepa_geom.rs:1836-1865`) | `workspace_jepa_v3_512d.bpk`, `vision_encoder_512d.bpk` | **Non-commercial** (via upstream) | Upstream `workspace_jepa_v3` & `vision_encoder_512d` |
@@ -102,7 +102,9 @@
 
 ---
 
-## 5. Open Decisions for the User
+## 5. Resolved Decisions (2026-12-19)
 
-1. **Share-alike (`CC BY-SA 4.0`) sources:** May **ConceptNet 5** and **Simple English Wikipedia** be included in the default publishable permissive pack (with attribution), or must they be replaced with **Wikidata (CC0)** + **FineWeb-Edu / Project Gutenberg**?
-2. **`Unclear` licences:** Verify `WT-MM/lerobot_tactile` dataset card (`scripts/download_robotics_datasets.sh:302-414`), verify **OpenBookQA** dataset vs code licence (HF card `unknown`, GitHub repo Apache 2.0), and confirm whether **CC3M** and **CIFAR-100** are excluded from the permissive pack (recommended: exclude both).
+1. **Share-alike (`CC BY-SA 4.0`) sources:** **ConceptNet 5** and **Simple English Wikipedia** are **excluded** from the default publishable permissive pack (replaced with **Wikidata `CC0`** + **GenericsKB / ATOMIC 2020 `CC BY 4.0`** + **Project Gutenberg / FineWeb-Edu**). They may remain in the local research tier (`D-066`).
+2. **Cosmopedia (Apache-2.0, Mixtral-8x7B outputs):** Approved for a small slice as a `Synthetic-distillable` TinyStories replacement, with provenance disclosure in the pack manifest (`D-066`) and 13-gram eval dedup.
+3. **`Unclear` licences:** `WT-MM/lerobot_tactile` verified as **Apache-2.0 (declared on HF card)** (2026-12-19). **CC3M** and **CIFAR-100** are excluded from the permissive pack. (Remaining open item: verify `OpenBookQA` dataset vs code licence if ever re-used.)
+4. **Sequencing:** Full `M76b` permissive retrains and `M76c` starter-pack release are **deferred until near the end** before public release; swap corpora opportunistically when a roadmap milestone naturally retrains that component. Safe cleanup completed 2026-12-19 (removed VG raw images/zips while keeping `region_descriptions.json` for `M74`, CC3M, TinyStories, SciQ, OpenBookQA, `cache/datasets`, and `cache/permissive_vision_dl`).
