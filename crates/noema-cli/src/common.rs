@@ -6,29 +6,31 @@ use std::time::Instant;
 
 use burn::prelude::*;
 use burn::tensor::DeviceKind;
-use noema_core::{CognitiveAction, DEFAULT_CONCEPT_DIM, EpochTelemetry, LanguageTag};
-use noema_grounding::{
-    ContextualTextConfig, ContextualTextEncoder, load_or_hydrate_cached_memory,
-};
+use noema_core::{CognitiveAction, DEFAULT_CONCEPT_DIM, EpochTelemetry, ExecutionMode, LanguageTag};
+use noema_grounding::load_or_hydrate_cached_memory;
 use noema_memory::seed_english_lexicon;
 use noema_workspace::{
-    ActiveInferencePolicy, CognitiveEngine, HostOutputRouterCache, HostSpeechDecoderCache,
-    PolicyConfig, RimConfig, RimSpecialistBank, SleepPlasticityConfig, SyntacticFrameLearner,
-    WorkspaceConfig, WorkspaceModel, load_live_session, load_session_neural_state_into_engine,
+    CognitiveEngine, SleepPlasticityConfig, build_configured_engine_from_dir, load_live_session,
+    load_session_neural_state_into_engine,
 };
-
-pub(crate) fn load_frame_learner_from_dir(ckpt_dir: &Path, dim: usize) -> Result<Option<SyntacticFrameLearner>, String> {
-    let canonical = ckpt_dir.join(format!("frame_learner_{dim}d.json"));
-    if canonical.is_file() {
-        let fl = SyntacticFrameLearner::load_json(&canonical)
-            .map_err(|e| format!("failed loading frame learner '{}': {e}", canonical.display()))?;
-        return Ok(Some(fl));
-    }
-    Ok(None)
-}
 
 pub(crate) fn ckpt_name(base: &str, dim: usize) -> String {
     format!("{base}_{dim}d.bpk")
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EngineLoadOptions {
+    pub prefer_core_v3: bool,
+    pub execution_mode: ExecutionMode,
+}
+
+impl Default for EngineLoadOptions {
+    fn default() -> Self {
+        Self {
+            prefer_core_v3: true,
+            execution_mode: ExecutionMode::EmbodiedRealtime,
+        }
+    }
 }
 
 
@@ -225,6 +227,22 @@ pub(crate) fn load_engine_for_session(
     max_concepts: usize,
     device: Device,
 ) -> Result<(CognitiveEngine, bool), String> {
+    load_engine_for_session_with_options(
+        session_dir,
+        use_starter,
+        max_concepts,
+        device,
+        EngineLoadOptions::default(),
+    )
+}
+
+pub(crate) fn load_engine_for_session_with_options(
+    session_dir: &Path,
+    use_starter: bool,
+    max_concepts: usize,
+    device: Device,
+    opts: EngineLoadOptions,
+) -> Result<(CognitiveEngine, bool), String> {
     let data_root = default_data_root();
     let infer_device = device.clone().without_autodiff();
     let t_start = Instant::now();
@@ -270,81 +288,22 @@ pub(crate) fn load_engine_for_session(
         } else {
             let mem = seed_english_lexicon(64);
             println!(
-            "No {}d checkpoints found; initialized 64d starter memory.",
-            DEFAULT_CONCEPT_DIM
-        );
+                "No {}d checkpoints found; initialized 64d starter memory.",
+                DEFAULT_CONCEPT_DIM
+            );
             (mem, None, false)
         }
     };
 
-    let dim = mem.dim();
-    let ws_cfg = WorkspaceConfig {
-        num_slots: 8,
-        dim,
-        memory_decay: 0.05,
-        ..Default::default()
-    };
-    let ws_model = if dim == DEFAULT_CONCEPT_DIM {
-        let p = data_root.join("checkpoints").join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM));
-        if p.is_file() {
-            WorkspaceModel::new(&ws_cfg, &infer_device)
-                .load_checkpoint(&p)
-                .map_err(|e| format!("failed loading workspace checkpoint: {e}"))?
-        } else {
-            WorkspaceModel::new(&ws_cfg, &infer_device)
-        }
-    } else {
-        WorkspaceModel::new(&ws_cfg, &infer_device)
-    };
-
-    let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg, device);
-    if dim == DEFAULT_CONCEPT_DIM {
-        let rim_p = data_root.join("checkpoints").join(ckpt_name("rim_specialists", DEFAULT_CONCEPT_DIM));
-        if rim_p.is_file() {
-            let rim = RimSpecialistBank::new(&RimConfig::for_dim(dim), &infer_device)
-                .load_checkpoint(&rim_p)
-                .map_err(|e| format!("failed loading RIM checkpoint: {e}"))?;
-            engine = engine.with_rim_bank(rim);
-        }
-        let pol_p = data_root.join("checkpoints").join(ckpt_name("policy", DEFAULT_CONCEPT_DIM));
-        if pol_p.is_file() {
-            let pol = ActiveInferencePolicy::new(&PolicyConfig::for_dim(dim), &infer_device)
-                .load_checkpoint(&pol_p)
-                .map_err(|e| format!("failed loading policy checkpoint: {e}"))?;
-            engine = engine.with_policy(pol);
-        }
-        let speech_p = data_root.join("checkpoints").join(ckpt_name("speech_decoder", DEFAULT_CONCEPT_DIM));
-        if speech_p.is_file() {
-            let dec = HostSpeechDecoderCache::load_checkpoint(&speech_p, dim, &infer_device)
-                .map_err(|e| format!("failed loading speech decoder checkpoint: {e}"))?;
-            engine = engine.with_speech_decoder(dec);
-        }
-        let router_p = data_root
-            .join("checkpoints")
-            .join(ckpt_name("output_router", DEFAULT_CONCEPT_DIM));
-        if router_p.is_file() {
-            let router = HostOutputRouterCache::load_checkpoint(&router_p, dim, &infer_device)
-                .map_err(|e| format!("failed loading output router checkpoint: {e}"))?;
-            engine = engine.with_output_router(router);
-        }
-        let ctx_text_p = data_root
-            .join("checkpoints")
-            .join(ckpt_name("contextual_text", DEFAULT_CONCEPT_DIM));
-        if ctx_text_p.is_file() {
-            if let Ok(ctx_enc) =
-                ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &infer_device)
-                    .load_checkpoint(&ctx_text_p)
-            {
-                engine = engine.with_contextual_text_encoder(ctx_enc);
-            }
-        }
-    }
-
-    if let Some(learner) = opt_learner {
-        engine = engine.with_frame_learner(learner);
-    } else if let Some(fl) = load_frame_learner_from_dir(&data_root.join("checkpoints"), dim)? {
-        engine = engine.with_frame_learner(fl);
-    }
+    let mut engine = build_configured_engine_from_dir(
+        mem,
+        &data_root.join("checkpoints"),
+        opt_learner,
+        opts.prefer_core_v3,
+        device,
+    )
+    .map_err(|e| format!("failed loading default engine checkpoints: {e}"))?;
+    engine.set_execution_mode(opts.execution_mode);
 
     if resumed {
         let neural_report = load_session_neural_state_into_engine(&mut engine, session_dir)
@@ -383,22 +342,8 @@ pub(crate) fn build_embodied_engine(
     let (mem, cache_hit) =
         load_or_hydrate_cached_memory(&cache_dir, &ground_ckpt, max_concepts, &infer_device)
             .map_err(|e| format!("cached lexicon hydration failed: {e}"))?;
-    let dim = mem.dim();
-    let ws_cfg = WorkspaceConfig {
-        num_slots: 8,
-        dim,
-        memory_decay: 0.05,
-        ..Default::default()
-    };
-    let ws_p = ckpt_dir.join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM));
-    let ws_model = if ws_p.is_file() {
-        WorkspaceModel::new(&ws_cfg, &infer_device)
-            .load_checkpoint(&ws_p)
-            .map_err(|e| format!("workspace ckpt error: {e}"))?
-    } else {
-        WorkspaceModel::new(&ws_cfg, &infer_device)
-    };
-    let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg, gpu_device)
+    let engine = build_configured_engine_from_dir(mem, &ckpt_dir, None, true, gpu_device)
+        .map_err(|e| format!("failed building embodied Core v3 engine: {e}"))?
         .with_sleep_config(noema_memory::SleepConfig {
             idle_trigger_streak: 4,
             sleep_interval_ticks: 12,
@@ -415,29 +360,6 @@ pub(crate) fn build_embodied_engine(
             jepa_lr: 3.0e-3,
             ..Default::default()
         });
-    let rim_p = ckpt_dir.join(ckpt_name("rim_specialists", DEFAULT_CONCEPT_DIM));
-    if rim_p.is_file() {
-        let rim = RimSpecialistBank::new(&RimConfig::for_dim(dim), &infer_device)
-            .load_checkpoint(&rim_p)
-            .map_err(|e| format!("RIM ckpt error: {e}"))?;
-        engine = engine.with_rim_bank(rim);
-    }
-    let pol_p = ckpt_dir.join(ckpt_name("policy", DEFAULT_CONCEPT_DIM));
-    if pol_p.is_file() {
-        let pol = ActiveInferencePolicy::new(&PolicyConfig::for_dim(dim), &infer_device)
-            .load_checkpoint(&pol_p)
-            .map_err(|e| format!("policy ckpt error: {e}"))?;
-        engine = engine.with_policy(pol);
-    }
-    if let Some(fl) = load_frame_learner_from_dir(&ckpt_dir, dim)? {
-        engine = engine.with_frame_learner(fl);
-    }
-    let speech_p = ckpt_dir.join(ckpt_name("speech_decoder", DEFAULT_CONCEPT_DIM));
-    if speech_p.is_file() {
-        let dec = HostSpeechDecoderCache::load_checkpoint(&speech_p, dim, &infer_device)
-            .map_err(|e| format!("speech decoder load failed: {e}"))?;
-        engine = engine.with_speech_decoder(dec);
-    }
     let boot_s = t_boot.elapsed().as_secs_f64();
     Ok((engine, adapter_desc, cache_hit, boot_s))
 }

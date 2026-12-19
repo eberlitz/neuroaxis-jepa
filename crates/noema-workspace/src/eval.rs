@@ -852,15 +852,61 @@ impl EvalReport {
                 .map(|v| format!("{:.1}%", v * 100.0))
                 .unwrap_or_else(|| "n/a".to_string());
             s.push_str(&format!(
-                "Suite J MCQ: {} | {} | {} | {} | {} | Macro={} ({:.2}s)\n",
+                "Suite J MCQ: {} | {} | {} | {} | {} | {} | Macro={} ({:.2}s)\n",
                 fmt_mcq(&fr.piqa, "PIQA"),
                 fmt_mcq(&fr.csqa, "CSQA"),
                 fmt_mcq(&fr.winogrande, "WinoG"),
                 fmt_mcq(&fr.arc_easy, "ARC-E"),
                 fmt_mcq(&fr.arc_challenge, "ARC-C"),
+                fmt_mcq(&fr.mmlu_pro, "MMLU-Pro"),
                 macro_str,
                 fr.elapsed_secs,
             ));
+            let ont_parts: Vec<String> = [
+                ("PIQA", &fr.piqa),
+                ("CSQA", &fr.csqa),
+                ("WinoG", &fr.winogrande),
+                ("ARC-E", &fr.arc_easy),
+                ("ARC-C", &fr.arc_challenge),
+                ("MMLU-Pro", &fr.mmlu_pro),
+            ]
+            .into_iter()
+            .filter_map(|(label, opt)| {
+                let x = opt.as_ref()?;
+                let denom = x.in_ontology_count + x.out_of_ontology_count;
+                if denom == 0 {
+                    return None;
+                }
+                let in_acc = if x.in_ontology_count > 0 {
+                    format!(
+                        "{:.1}%",
+                        (x.in_ontology_correct as f32 / x.in_ontology_count as f32) * 100.0
+                    )
+                } else {
+                    "n/a".to_string()
+                };
+                let out_acc = if x.out_of_ontology_count > 0 {
+                    format!(
+                        "{:.1}%",
+                        (x.out_of_ontology_correct as f32 / x.out_of_ontology_count as f32) * 100.0
+                    )
+                } else {
+                    "n/a".to_string()
+                };
+                Some(format!(
+                    "{label}: in={}/{}({}) out={}/{}({})",
+                    x.in_ontology_correct,
+                    x.in_ontology_count,
+                    in_acc,
+                    x.out_of_ontology_correct,
+                    x.out_of_ontology_count,
+                    out_acc
+                ))
+            })
+            .collect();
+            if !ont_parts.is_empty() {
+                s.push_str(&format!("Suite J Ont: {}\n", ont_parts.join(" | ")));
+            }
             if let Some(ref lme) = fr.longmemeval {
                 let fmt_opt = |v: Option<f32>| {
                     v.map(|x| format!("{:.1}%", x * 100.0))
@@ -4030,6 +4076,32 @@ pub fn build_comparative_leaderboard(report: &EvalReport) -> Vec<ComparativeBenc
                 ),
             });
         }
+        if let Some(ref mp) = fr.mmlu_pro {
+            rows.push(ComparativeBenchmarkRow {
+                category: "Multi-Task".to_string(),
+                benchmark: format!("MMLU-Pro ({})", mp.total),
+                noema_score: format!("{:.1}%", mp.accuracy * 100.0),
+                noema_footprint: noema_fp.clone(),
+                same_budget_top1: ref_entry(
+                    "Qwen2.5-0.5B",
+                    "~15.0%",
+                    "0.5B / 18T",
+                    "Qwen 2024",
+                    "5-shot (10-ch)",
+                ),
+                well_known: vec![
+                    ref_entry("Llama-3.1-8B", "~48.0%", "8B", "Meta 2024", "5-shot"),
+                    ref_entry("Qwen2.5-72B", "71.1%", "72B", "Qwen 2024", "5-shot"),
+                ],
+                category_top1: ref_entry(
+                    "Frontier Reasoning",
+                    "~80%+",
+                    "Frontier",
+                    "TIGER-Lab",
+                    "10-choice test",
+                ),
+            });
+        }
         if let Some(ref lme) = fr.longmemeval {
             let ku_s = lme
                 .knowledge_update_acc
@@ -4072,10 +4144,11 @@ pub fn format_comparative_leaderboard(rows: &[ComparativeBenchmarkRow]) -> Strin
     }
     let mut s = String::new();
     s.push_str("=== 3-Tier Comparative Benchmark Leaderboard (Noema vs Same-Budget Top-1 vs Well-Known vs Category Top-1) ===\n");
-    s.push_str("  +-------------+---------------------+------------------------+------------------------------+-----------------------------------+--------------------------+\n");
-    s.push_str("  | Category    | Benchmark           | Noema                  | Same-Budget Top-1            | Well-Known (Non-Top-1)            | Category Top-1 (SOTA)    |\n");
-    s.push_str("  +-------------+---------------------+------------------------+------------------------------+-----------------------------------+--------------------------+\n");
+    s.push_str("  +-------------+---------------------+------------------------+---------------------------+------------------------------+-----------------------------------+--------------------------+\n");
+    s.push_str("  | Category    | Benchmark           | Noema                  | Footprint (Noema vs Ref)  | Same-Budget Top-1            | Well-Known (Non-Top-1)            | Category Top-1 (SOTA)    |\n");
+    s.push_str("  +-------------+---------------------+------------------------+---------------------------+------------------------------+-----------------------------------+--------------------------+\n");
     for r in rows {
+        let fp_cmp = format!("{} / {}", r.noema_footprint, r.same_budget_top1.footprint);
         let sb = format!("{} ({})", r.same_budget_top1.model, r.same_budget_top1.score_display);
         let wk = r
             .well_known
@@ -4095,16 +4168,17 @@ pub fn format_comparative_leaderboard(rows: &[ComparativeBenchmarkRow]) -> Strin
             }
         };
         s.push_str(&format!(
-            "  | {:<11} | {:<19} | {:<22} | {:<28} | {:<33} | {:<24} |\n",
+            "  | {:<11} | {:<19} | {:<22} | {:<25} | {:<28} | {:<33} | {:<24} |\n",
             trunc(&r.category, 11),
             trunc(&r.benchmark, 19),
             trunc(&r.noema_score, 22),
+            trunc(&fp_cmp, 25),
             trunc(&sb, 28),
             trunc(&wk, 33),
             trunc(&t1, 24),
         ));
     }
-    s.push_str("  +-------------+---------------------+------------------------+------------------------------+-----------------------------------+--------------------------+\n");
+    s.push_str("  +-------------+---------------------+------------------------+---------------------------+------------------------------+-----------------------------------+--------------------------+\n");
     s
 }
 

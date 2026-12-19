@@ -230,4 +230,66 @@ if src_text.is_dir():
         print(f"[train] text/{jsonl.name}: {kept_art} train articles ({dropped_eval} eval articles held out)")
 PY
 
+# 6. Science QA training splits (SciQ + OpenBookQA, strictly train splits, zero ARC/CSQA overlap)
+if [[ -z "${LANG_FILTER}" || "${LANG_FILTER}" == "en" ]]; then
+    mkdir -p "${TRAIN_DIR}/text"
+    for spec in \
+        "sciq_train.jsonl|https://huggingface.co/datasets/allenai/sciq/resolve/main/data/train-00000-of-00001.parquet" \
+        "openbookqa_train.jsonl|https://huggingface.co/datasets/allenai/openbookqa/resolve/main/additional/train-00000-of-00001.parquet"
+    do
+        out_name="${spec%%|*}"
+        url="${spec#*|}"
+        out_path="${TRAIN_DIR}/text/${out_name}"
+        if [[ -s "${out_path}" ]]; then
+            echo "[train] text/${out_name}: already present"
+        else
+            tmp_pq="/tmp/${out_name}.parquet"
+            curl -fL "${url}" -o "${tmp_pq}"
+            uvx --from pyarrow python -c "
+import pyarrow.parquet as pq, json
+t = pq.read_table('${tmp_pq}').to_pylist()
+with open('${out_path}', 'w') as f:
+    for r in t:
+        f.write(json.dumps(r, ensure_ascii=False) + '\n')
+print(f'[train] text/${out_name}: {len(t)} rows')
+"
+            rm -f "${tmp_pq}"
+        fi
+    done
+fi
+
+# 7. Conceptual Captions 3M subset (`pixparse/cc3m-wds`, first 10 shards ~= 100k pairs)
+CC3M_DIR="${TRAIN_DIR}/cc3m"
+mkdir -p "${CC3M_DIR}"
+for i in $(seq -w 0 9); do
+    shard="cc3m-train-000${i}.tar"
+    shard_path="${CC3M_DIR}/${shard}"
+    if [[ -s "${shard_path}" ]]; then
+        echo "[train] cc3m/${shard}: already present"
+    else
+        curl -fL "https://huggingface.co/datasets/pixparse/cc3m-wds/resolve/main/${shard}" -o "${shard_path}.part" \
+            && mv "${shard_path}.part" "${shard_path}"
+        echo "[train] cc3m/${shard}: downloaded"
+    fi
+done
+
+# 8. Visual Genome (`VG_100K` images + `region_descriptions.json`)
+VG_DIR="${TRAIN_DIR}/visual_genome"
+mkdir -p "${VG_DIR}"
+for spec in \
+    "region_descriptions.json.zip|https://homes.cs.washington.edu/~ranjay/visualgenome/data/dataset/region_descriptions.json.zip" \
+    "images.zip|https://cs.stanford.edu/people/rak248/VG_100K_2/images.zip" \
+    "images2.zip|https://cs.stanford.edu/people/rak248/VG_100K_2/images2.zip"
+do
+    fname="${spec%%|*}"
+    url="${spec#*|}"
+    fpath="${VG_DIR}/${fname}"
+    if [[ -s "${fpath}" ]]; then
+        echo "[train] visual_genome/${fname}: already present"
+    else
+        curl -fL "${url}" -o "${fpath}.part" && mv "${fpath}.part" "${fpath}"
+        echo "[train] visual_genome/${fname}: downloaded"
+    fi
+done
+
 echo "=== Training data ready at ${TRAIN_DIR} ==="

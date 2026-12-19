@@ -915,7 +915,20 @@ impl OutputSubscriber for DecoderRegistry {
             let gate_opt = if entry.enabled {
                 selected
                     .iter()
-                    .find(|(k, _)| *k == ch)
+                    .find(|(k, _)| {
+                        *k == ch
+                            || (matches!(
+                                ch,
+                                DecoderChannelKind::TextVocoder
+                                    | DecoderChannelKind::AudioSpeech
+                                    | DecoderChannelKind::CodeSynth
+                            ) && (ch.index() == k.index()
+                                || (matches!(
+                                    ch,
+                                    DecoderChannelKind::TextVocoder
+                                        | DecoderChannelKind::AudioSpeech
+                                ) && *k == DecoderChannelKind::BrocaSpeech)))
+                    })
                     .map(|(_, p)| *p)
             } else {
                 None

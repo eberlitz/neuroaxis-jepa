@@ -122,6 +122,11 @@ pub fn published_baselines_for_task(task: MujocoTaskKind) -> Vec<PublishedDmCont
             b("TD-MPC2", "arXiv:2310.16828", "state", "return_1000", "1M", 979.7, "n=3 seeds"),
             b("TD-MPC2", "arXiv:2310.16828", "pixels", "return_1000", "500k", 949.0, "n=3 seeds"),
         ],
+        // No baselines are listed for the extended tasks: their scenes are simplified
+        // approximations, so returns are not comparable to published DMControl scores.
+        MujocoTaskKind::CheetahRun | MujocoTaskKind::HopperHop | MujocoTaskKind::QuadrupedWalk => {
+            Vec::new()
+        }
     }
 }
 
@@ -180,10 +185,20 @@ fn run_single_dmcontrol_task(
     let goal_err_slice = match task {
         MujocoTaskKind::PointMass => Some((4, 6)),
         MujocoTaskKind::Reacher => Some((6, 8)),
-        MujocoTaskKind::CartPole | MujocoTaskKind::WalkerWalk => None,
+        MujocoTaskKind::CartPole
+        | MujocoTaskKind::WalkerWalk
+        | MujocoTaskKind::CheetahRun
+        | MujocoTaskKind::HopperHop
+        | MujocoTaskKind::QuadrupedWalk => None,
     };
     let mut wm = OnlineWorldModel::new(state_dim, actuator_dim, goal_err_slice, seed);
-    let mut gpu_sac = if matches!(task, MujocoTaskKind::WalkerWalk) {
+    let mut gpu_sac = if matches!(
+        task,
+        MujocoTaskKind::WalkerWalk
+            | MujocoTaskKind::CheetahRun
+            | MujocoTaskKind::HopperHop
+            | MujocoTaskKind::QuadrupedWalk
+    ) {
         Some(BurnDistributionalSac::new(
             state_dim,
             actuator_dim,
@@ -223,14 +238,23 @@ fn run_single_dmcontrol_task(
         MujocoTaskKind::CartPole => 15,
         MujocoTaskKind::PointMass => 10,
         MujocoTaskKind::Reacher => 6,
-        MujocoTaskKind::WalkerWalk => 8,
+        MujocoTaskKind::WalkerWalk
+        | MujocoTaskKind::CheetahRun
+        | MujocoTaskKind::HopperHop
+        | MujocoTaskKind::QuadrupedWalk => 8,
     };
     let pop_size = match task {
-        MujocoTaskKind::WalkerWalk => 56,
+        MujocoTaskKind::WalkerWalk
+        | MujocoTaskKind::CheetahRun
+        | MujocoTaskKind::HopperHop
+        | MujocoTaskKind::QuadrupedWalk => 56,
         _ => 44,
     };
     let elites = match task {
-        MujocoTaskKind::WalkerWalk => 8,
+        MujocoTaskKind::WalkerWalk
+        | MujocoTaskKind::CheetahRun
+        | MujocoTaskKind::HopperHop
+        | MujocoTaskKind::QuadrupedWalk => 8,
         _ => 6,
     };
     let cem_iters = 3;

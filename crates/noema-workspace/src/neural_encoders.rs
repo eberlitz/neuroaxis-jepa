@@ -23,6 +23,10 @@ use noema_grounding::{DefinitionProjector, build_raw_gloss_batch};
 use serde::Deserialize;
 
 use crate::model::{WorkspaceError, l2_normalize_rows};
+use crate::speech_stream::{StreamingSpeechConfig, StreamingSpeechEncoder};
+use crate::vision_bind::{
+    CANVAS_CELLS, SPATIAL_FEAT_DIM, VISION_BIND_CKPT_BASENAME, VisionBindModule,
+};
 use crate::perceptual::{
     PERCEPTUAL_AUDIO_FEAT_DIM, PERCEPTUAL_VISION_FEAT_DIM, RgbImageFrame,
     extract_audio_descriptor_from_waveform, extract_vision_descriptor_96, fft_radix2_power_slice,
@@ -894,7 +898,9 @@ impl TemporalVisionEncoder {
 #[derive(Debug, Clone)]
 pub struct NeuralPerceptualEncoders {
     vision: Option<Arc<NeuralVisionEncoder>>,
+    vision_bind: Option<Arc<VisionBindModule>>,
     audio: Option<Arc<NeuralAudioEncoder>>,
+    speech_stream: Option<Arc<StreamingSpeechEncoder>>,
     temporal_vision: Option<Arc<TemporalVisionEncoder>>,
     device: Device,
     dim: usize,
@@ -910,7 +916,9 @@ impl NeuralPerceptualEncoders {
     pub fn empty(dim: usize, device: Device) -> Self {
         Self {
             vision: None,
+            vision_bind: None,
             audio: None,
+            speech_stream: None,
             temporal_vision: None,
             device: device.without_autodiff(),
             dim,
@@ -933,7 +941,9 @@ impl NeuralPerceptualEncoders {
             .map(|a| Arc::new(a.valid().to_device(&infer_device)));
         Self {
             vision,
+            vision_bind: None,
             audio,
+            speech_stream: None,
             temporal_vision: None,
             device: infer_device,
             dim,
@@ -996,9 +1006,45 @@ impl NeuralPerceptualEncoders {
             None
         };
 
+        let vb_path = ckpt_dir.join(format!("{VISION_BIND_CKPT_BASENAME}_{dim}d.bpk"));
+        let vision_bind = if vision.is_some() && vb_path.is_file() {
+            match VisionBindModule::new(dim, &infer_device).load_checkpoint(&vb_path) {
+                Ok(vb) => Some(Arc::new(vb.valid().to_device(&infer_device))),
+                Err(err) => {
+                    eprintln!(
+                        "[neural_encoders] warning: failed loading '{}': {err}; skipping VisionBind slot anchor",
+                        vb_path.display()
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let ss_path = ckpt_dir.join(format!("speech_stream_{dim}d.bpk"));
+        let speech_stream = if ss_path.is_file() {
+            match StreamingSpeechEncoder::new(&StreamingSpeechConfig::for_dim(dim), &infer_device)
+                .load_checkpoint(&ss_path)
+            {
+                Ok(ss) => Some(Arc::new(ss.valid().to_device(&infer_device))),
+                Err(err) => {
+                    eprintln!(
+                        "[neural_encoders] warning: failed loading '{}': {err}; skipping StreamingSpeechEncoder",
+                        ss_path.display()
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Self {
             vision,
+            vision_bind,
             audio,
+            speech_stream,
             temporal_vision,
             device: infer_device,
             dim,
@@ -1009,8 +1055,24 @@ impl NeuralPerceptualEncoders {
         self.vision.is_some()
     }
 
+    pub fn has_vision_bind(&self) -> bool {
+        self.vision_bind.is_some()
+    }
+
+    pub fn vision_binder(&self) -> Option<&VisionBindModule> {
+        self.vision_bind.as_deref()
+    }
+
     pub fn has_audio(&self) -> bool {
         self.audio.is_some()
+    }
+
+    pub fn has_speech_stream(&self) -> bool {
+        self.speech_stream.is_some()
+    }
+
+    pub fn speech_streamer(&self) -> Option<&StreamingSpeechEncoder> {
+        self.speech_stream.as_deref()
     }
 
     pub fn has_temporal_vision(&self) -> bool {
@@ -1037,7 +1099,8 @@ impl NeuralPerceptualEncoders {
         &self.device
     }
 
-    /// Encodes a single RGB frame via [`NeuralVisionEncoder`] when loaded, or `Ok(None)`.
+    /// Encodes a single RGB frame via [`NeuralVisionEncoder`] (+ optional M60 [`VisionBindModule`]
+    /// slot-bound anchor blend) when loaded, or `Ok(None)`.
     pub fn encode_rgb_frame(
         &self,
         frame: &RgbImageFrame,
@@ -1046,6 +1109,34 @@ impl NeuralPerceptualEncoders {
             return Ok(None);
         };
         let chw = rgb_frame_to_chw(frame);
+        if let Some(ref vb) = self.vision_bind {
+            if let Ok((z_vec, tok_vec)) = vision.encode_chw_batch_with_spatial(&chw, 1, &self.device)
+            {
+                if tok_vec.len() == CANVAS_CELLS * SPATIAL_FEAT_DIM {
+                    let sp_t = Tensor::<3>::from_data(
+                        TensorData::new(tok_vec, [1, CANVAS_CELLS, SPATIAL_FEAT_DIM]),
+                        &self.device,
+                    );
+                    let bound = vb.binder.bind_slots(sp_t);
+                    if let Ok(anchor_vec) = bound
+                        .pooled_anchor
+                        .into_data()
+                        .convert::<f32>()
+                        .try_to_vec::<f32>()
+                    {
+                        if anchor_vec.len() == z_vec.len() {
+                            let blended: Vec<f32> = z_vec
+                                .iter()
+                                .zip(anchor_vec.iter())
+                                .map(|(&z, &a)| 0.85 * z + 0.15 * a)
+                                .collect();
+                            return Ok(Some(l2_normalize(&blended)));
+                        }
+                    }
+                }
+                return Ok(Some(l2_normalize(&z_vec)));
+            }
+        }
         let out = vision.forward_chw_valid(&chw, 1, &self.device)?;
         Ok(Some(out))
     }
@@ -1125,6 +1216,33 @@ impl NeuralPerceptualEncoders {
         let mel = waveform_to_log_mel_40x64(samples, sample_rate);
         let out = audio.forward_mel_valid(&mel, 1, &self.device)?;
         Ok(Some(out))
+    }
+
+    /// Encodes AND transcribes a mono waveform when [`StreamingSpeechEncoder`] (`speech_stream`) is
+    /// loaded alongside [`NeuralAudioEncoder`], returning `(embedding_512d, transcript, confidence)`.
+    pub fn encode_and_transcribe_waveform(
+        &self,
+        samples: &[f32],
+        sample_rate: u32,
+    ) -> Result<Option<(Vec<f32>, String, f32)>, WorkspaceError> {
+        let base_emb = self.encode_waveform(samples, sample_rate)?;
+        let Some(ref ss) = self.speech_stream else {
+            return Ok(base_emb.map(|e| (e, String::new(), 0.0)));
+        };
+        let (ss_emb, text, conf) = ss.encode_waveform(samples, sample_rate, &self.device)?;
+        let merged = match base_emb {
+            Some(ae) if ae.len() == ss_emb.len() => {
+                let mix: Vec<f32> = ae
+                    .iter()
+                    .zip(ss_emb.iter())
+                    .map(|(&a, &s)| 0.85 * a + 0.15 * s)
+                    .collect();
+                l2_normalize(&mix)
+            }
+            Some(ae) => ae,
+            None => ss_emb,
+        };
+        Ok(Some((merged, text, conf)))
     }
 
     /// Encodes a batch of precomputed `40 × 64` log-Mel spectrograms in one GPU forward pass
@@ -2818,6 +2936,403 @@ impl Flickr30kDataset {
             )));
         }
         Ok(Self { train, val, test })
+    }
+}
+
+/// Computes a 64-bit 9x8 horizontal gradient perceptual dHash for fast duplicate/eval-leakage filtering.
+pub fn compute_rgb_dhash(frame: &RgbImageFrame) -> u64 {
+    let w = (frame.width as usize).max(1);
+    let h = (frame.height as usize).max(1);
+    let mut grid = [0.0f32; 9 * 8];
+    for gy in 0..8usize {
+        let sy = ((gy * h) / 8).min(h - 1);
+        for gx in 0..9usize {
+            let sx = ((gx * w) / 9).min(w - 1);
+            let idx = (sy * w + sx) * 3;
+            let r = frame.rgb.get(idx).copied().unwrap_or(0) as f32;
+            let g = frame.rgb.get(idx + 1).copied().unwrap_or(0) as f32;
+            let b = frame.rgb.get(idx + 2).copied().unwrap_or(0) as f32;
+            grid[gy * 9 + gx] = 0.299 * r + 0.587 * g + 0.114 * b;
+        }
+    }
+    let mut hash = 0u64;
+    let mut bit = 0u32;
+    for gy in 0..8 {
+        for gx in 0..8 {
+            if grid[gy * 9 + gx] > grid[gy * 9 + gx + 1] {
+                hash |= 1u64 << bit;
+            }
+            bit += 1;
+        }
+    }
+    hash
+}
+
+/// Computes perceptual dHashes for all held-out `coco2017/val2017` images so training corpora
+/// (e.g. Visual Genome / CC3M) never leak eval images.
+pub fn compute_coco_val_dhashes(coco_val_dir: &Path) -> HashSet<u64> {
+    if !coco_val_dir.is_dir() {
+        return HashSet::new();
+    }
+    let mut paths = Vec::new();
+    if let Ok(entries) = fs::read_dir(coco_val_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                paths.push(p);
+            }
+        }
+    }
+    if paths.is_empty() {
+        return HashSet::new();
+    }
+    let workers = 4usize.min(paths.len()).max(1);
+    let chunk_sz = paths.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for chunk in paths.chunks(chunk_sz) {
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::with_capacity(chunk.len());
+                for p in chunk {
+                    if let Ok(frame) = RgbImageFrame::from_file(p) {
+                        local.push(compute_rgb_dhash(&frame));
+                    }
+                }
+                local
+            }));
+        }
+        let mut set = HashSet::with_capacity(paths.len());
+        for h in handles {
+            if let Ok(local) = h.join() {
+                set.extend(local);
+            }
+        }
+        set
+    })
+}
+
+fn decode_rgb_frame_from_bytes(bytes: &[u8]) -> Option<RgbImageFrame> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let rgb_img = img.to_rgb8();
+    let width = rgb_img.width();
+    let height = rgb_img.height();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let rgb = rgb_img.into_raw();
+    Some(RgbImageFrame { width, height, rgb })
+}
+
+/// Streaming Conceptual Captions 3M (`cc3m-train-*.tar` WebDataset) loader (`rgb_u8` + caption).
+pub struct Cc3mTarDataset;
+
+impl Cc3mTarDataset {
+    pub fn load(
+        dataset_root: &Path,
+        max_train: usize,
+        coco_val_hashes: &HashSet<u64>,
+    ) -> Result<Vec<FlickrImageRecord>, WorkspaceError> {
+        if max_train == 0 {
+            return Ok(Vec::new());
+        }
+        let cc3m_dir = dataset_root.join("cc3m");
+        if !cc3m_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut tars: Vec<PathBuf> = fs::read_dir(&cc3m_dir)
+            .map_err(|e| WorkspaceError::Store(format!("read cc3m dir failed: {e}")))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension().and_then(|s| s.to_str()) == Some("tar")
+            })
+            .collect();
+        tars.sort();
+
+        let mut records = Vec::with_capacity(max_train.min(100_000));
+        for tar_path in tars {
+            if records.len() >= max_train {
+                break;
+            }
+            let file = fs::File::open(&tar_path).map_err(|e| {
+                WorkspaceError::Store(format!("open CC3M tar '{}': {e}", tar_path.display()))
+            })?;
+            let mut archive = tar::Archive::new(file);
+            let mut pending_imgs: HashMap<String, Vec<u8>> = HashMap::new();
+            let mut pending_txts: HashMap<String, String> = HashMap::new();
+            let entries = archive.entries().map_err(|e| {
+                WorkspaceError::Store(format!("read CC3M tar '{}': {e}", tar_path.display()))
+            })?;
+            for entry in entries {
+                if records.len() >= max_train {
+                    break;
+                }
+                let Ok(mut entry) = entry else {
+                    continue;
+                };
+                let Ok(path) = entry.path() else {
+                    continue;
+                };
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else {
+                    continue;
+                };
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ext == "jpg" || ext == "jpeg" || ext == "png" {
+                    let mut buf = Vec::new();
+                    if std::io::Read::read_to_end(&mut entry, &mut buf).is_ok() {
+                        pending_imgs.insert(stem.clone(), buf);
+                    }
+                } else if ext == "txt" {
+                    let mut txt = String::new();
+                    if std::io::Read::read_to_string(&mut entry, &mut txt).is_ok() {
+                        let cap = txt.trim().to_string();
+                        if !cap.is_empty() {
+                            pending_txts.insert(stem.clone(), cap);
+                        }
+                    }
+                }
+                if let (Some(img_bytes), Some(cap)) =
+                    (pending_imgs.get(&stem), pending_txts.get(&stem))
+                {
+                    let cap = cap.clone();
+                    let img_bytes = img_bytes.clone();
+                    pending_imgs.remove(&stem);
+                    pending_txts.remove(&stem);
+                    if let Some(frame) = decode_rgb_frame_from_bytes(&img_bytes) {
+                        if !coco_val_hashes.contains(&compute_rgb_dhash(&frame)) {
+                            records.push(FlickrImageRecord {
+                                filename: format!("cc3m:{stem}"),
+                                image_path: tar_path.clone(),
+                                rgb_u8: rgb_frame_to_u8_hwc(&frame),
+                                captions: vec![cap],
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(records)
+    }
+}
+
+#[derive(Deserialize)]
+struct VgImageEntry {
+    id: u64,
+    #[serde(default)]
+    regions: Vec<VgRegionEntry>,
+}
+
+#[derive(Deserialize)]
+struct VgRegionEntry {
+    phrase: String,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+fn crop_rgb_frame(
+    frame: &RgbImageFrame,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> Option<RgbImageFrame> {
+    if w < 48 || h < 48 {
+        return None;
+    }
+    let fw = frame.width as usize;
+    let fh = frame.height as usize;
+    let x0 = x.max(0) as usize;
+    let y0 = y.max(0) as usize;
+    let x1 = ((x + w) as usize).min(fw);
+    let y1 = ((y + h) as usize).min(fh);
+    if x1 <= x0 + 32 || y1 <= y0 + 32 {
+        return None;
+    }
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    let mut rgb = Vec::with_capacity(cw * ch * 3);
+    for row in y0..y1 {
+        let start = (row * fw + x0) * 3;
+        let end = (row * fw + x1) * 3;
+        rgb.extend_from_slice(&frame.rgb[start..end]);
+    }
+    Some(RgbImageFrame {
+        width: cw as u32,
+        height: ch as u32,
+        rgb,
+    })
+}
+
+/// Visual Genome (`region_descriptions.json` + `VG_100K*`) loader with COCO `val2017` deduplication
+/// and compositional region crops.
+pub struct VisualGenomeDataset;
+
+impl VisualGenomeDataset {
+    fn ensure_unpacked(vg_dir: &Path) -> Result<(), WorkspaceError> {
+        let json_path = vg_dir.join("region_descriptions.json");
+        let json_zip = vg_dir.join("region_descriptions.json.zip");
+        if !json_path.is_file() && json_zip.is_file() {
+            let status = std::process::Command::new("unzip")
+                .args(["-o", "-q"])
+                .arg(&json_zip)
+                .arg("-d")
+                .arg(vg_dir)
+                .status()
+                .map_err(|e| WorkspaceError::Store(format!("unzip VG regions failed: {e}")))?;
+            if !status.success() {
+                return Err(WorkspaceError::Store("unzip VG regions failed".to_string()));
+            }
+        }
+        let img1_dir = vg_dir.join("VG_100K");
+        let img1_zip = vg_dir.join("images.zip");
+        if !img1_dir.is_dir() && img1_zip.is_file() {
+            let status = std::process::Command::new("unzip")
+                .args(["-o", "-q"])
+                .arg(&img1_zip)
+                .arg("-d")
+                .arg(vg_dir)
+                .status()
+                .map_err(|e| WorkspaceError::Store(format!("unzip VG images.zip failed: {e}")))?;
+            if !status.success() {
+                return Err(WorkspaceError::Store("unzip VG images.zip failed".to_string()));
+            }
+        }
+        let img2_dir = vg_dir.join("VG_100K_2");
+        let img2_zip = vg_dir.join("images2.zip");
+        if !img2_dir.is_dir() && img2_zip.is_file() {
+            let status = std::process::Command::new("unzip")
+                .args(["-o", "-q"])
+                .arg(&img2_zip)
+                .arg("-d")
+                .arg(vg_dir)
+                .status()
+                .map_err(|e| WorkspaceError::Store(format!("unzip VG images2.zip failed: {e}")))?;
+            if !status.success() {
+                return Err(WorkspaceError::Store("unzip VG images2.zip failed".to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load(
+        dataset_root: &Path,
+        max_records: usize,
+        max_regions_per_image: usize,
+        coco_val_hashes: &HashSet<u64>,
+    ) -> Result<Vec<FlickrImageRecord>, WorkspaceError> {
+        if max_records == 0 {
+            return Ok(Vec::new());
+        }
+        let vg_dir = dataset_root.join("visual_genome");
+        if !vg_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        Self::ensure_unpacked(&vg_dir)?;
+        let json_path = vg_dir.join("region_descriptions.json");
+        if !json_path.is_file() {
+            return Ok(Vec::new());
+        }
+        let file = fs::File::open(&json_path)
+            .map_err(|e| WorkspaceError::Store(format!("open VG json failed: {e}")))?;
+        let reader = std::io::BufReader::new(file);
+        let entries: Vec<VgImageEntry> = serde_json::from_reader(reader)
+            .map_err(|e| WorkspaceError::Store(format!("parse VG json failed: {e}")))?;
+
+        let img1_dir = vg_dir.join("VG_100K");
+        let img2_dir = vg_dir.join("VG_100K_2");
+
+        let mut meta: Vec<(u64, PathBuf, Vec<VgRegionEntry>)> = Vec::new();
+        let mut approx_records = 0usize;
+        for entry in entries {
+            if approx_records >= max_records {
+                break;
+            }
+            if entry.regions.is_empty() {
+                continue;
+            }
+            let fname = format!("{}.jpg", entry.id);
+            let p1 = img1_dir.join(&fname);
+            let p2 = img2_dir.join(&fname);
+            let img_path = if p1.is_file() {
+                p1
+            } else if p2.is_file() {
+                p2
+            } else {
+                continue;
+            };
+            approx_records += 1 + entry.regions.len().min(max_regions_per_image);
+            meta.push((entry.id, img_path, entry.regions));
+        }
+        if meta.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let workers = 4usize.min(meta.len()).max(1);
+        let chunk_sz = meta.len().div_ceil(workers);
+        let mut records = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in meta.chunks(chunk_sz) {
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::with_capacity(chunk.len() * (1 + max_regions_per_image));
+                    for (id, img_path, regions) in chunk {
+                        let Ok(frame) = RgbImageFrame::from_file(img_path) else {
+                            continue;
+                        };
+                        if coco_val_hashes.contains(&compute_rgb_dhash(&frame)) {
+                            continue;
+                        }
+                        let mut whole_caps: Vec<String> = Vec::new();
+                        let mut seen = HashSet::new();
+                        let mut added_regions = 0usize;
+                        for r in regions {
+                            let phrase = r.phrase.trim();
+                            if phrase.len() < 4 {
+                                continue;
+                            }
+                            if whole_caps.len() < 3 && seen.insert(phrase.to_ascii_lowercase()) {
+                                whole_caps.push(phrase.to_string());
+                            }
+                            if added_regions < max_regions_per_image {
+                                if let Some(crop) = crop_rgb_frame(&frame, r.x, r.y, r.width, r.height) {
+                                    local.push(FlickrImageRecord {
+                                        filename: format!("vg:{id}:reg{added_regions}"),
+                                        image_path: img_path.clone(),
+                                        rgb_u8: rgb_frame_to_u8_hwc(&crop),
+                                        captions: vec![phrase.to_string()],
+                                    });
+                                    added_regions += 1;
+                                }
+                            }
+                        }
+                        if !whole_caps.is_empty() {
+                            local.push(FlickrImageRecord {
+                                filename: format!("vg:{id}:full"),
+                                image_path: img_path.clone(),
+                                rgb_u8: rgb_frame_to_u8_hwc(&frame),
+                                captions: whole_caps,
+                            });
+                        }
+                    }
+                    local
+                }));
+            }
+            let mut out = Vec::new();
+            for h in handles {
+                if let Ok(local) = h.join() {
+                    out.extend(local);
+                }
+            }
+            out
+        });
+        records.truncate(max_records);
+        Ok(records)
     }
 }
 

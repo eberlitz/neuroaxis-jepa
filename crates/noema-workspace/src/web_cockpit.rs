@@ -1091,19 +1091,21 @@ fn handle_http_connection(
             };
             let use_paragraph = parsed.paragraph.unwrap_or(true);
             let step_res = IpcClient::connect(&cfg.socket_path).and_then(|c| {
-                if use_paragraph {
-                    c.step_paragraph_and_wait(lang.clone(), text.clone())
+                let thought = if use_paragraph {
+                    c.step_paragraph_and_wait(lang.clone(), text.clone())?
                 } else {
                     c.step_and_wait(SensoryInput::Utterance {
                         lang: lang.clone(),
                         text: text.clone(),
-                    })
-                }
+                    })?
+                };
+                let voc = c.latest_vocoder_output().ok().flatten();
+                Ok((thought, voc))
             });
             match step_res {
-                Ok(thought) => {
+                Ok((thought, voc_opt)) => {
                     let tel = &thought.telemetry;
-                    let answer = tel
+                    let broca_answer = tel
                         .actions
                         .iter()
                         .find_map(|a| match a {
@@ -1125,12 +1127,20 @@ fn handle_http_connection(
                                 format!("active: {}", active_lbls.join(", "))
                             }
                         });
+                    let vocoder_out = voc_opt
+                        .filter(|v| v.epoch == thought.epoch && !v.text.trim().is_empty());
+                    let answer = vocoder_out
+                        .as_ref()
+                        .map(|v| v.text.clone())
+                        .unwrap_or_else(|| broca_answer.clone());
                     let body = json!({
                         "ok": true,
                         "epoch": thought.epoch,
                         "lang": thought.preferred_lang.as_str(),
                         "input_summary": tel.input_summary,
                         "answer": answer,
+                        "broca_answer": broca_answer,
+                        "vocoder_source": vocoder_out.as_ref().map(|v| format!("{:?}", v.source)),
                         "active_concepts": tel.active_concepts.iter().take(8).map(|(id, l, w)| (id.0, l, w)).collect::<Vec<_>>(),
                         "recalled_associations": tel.recalled_associations.iter().take(8).map(|(id, l, w)| (id.0, l, w)).collect::<Vec<_>>(),
                         "surprise": tel.prediction_surprise,
@@ -1323,6 +1333,128 @@ fn handle_http_connection(
                     let _ = write_http_response(&mut stream, 200, "OK", "application/json", &body);
                 }
             }
+        }
+        ("POST", "/v1/chat/completions") => {
+            let parsed: serde_json::Value = match serde_json::from_str(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    let body = json!({ "error": { "message": format!("invalid_json: {e}") } }).to_string();
+                    let _ = write_http_response(&mut stream, 400, "Bad Request", "application/json", &body);
+                    return;
+                }
+            };
+            let text = parsed["messages"]
+                .as_array()
+                .and_then(|msgs| {
+                    msgs.iter()
+                        .rev()
+                        .find(|m| m["role"].as_str() == Some("user"))
+                        .or_else(|| msgs.last())
+                        .and_then(|m| m["content"].as_str())
+                })
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            if text.is_empty() {
+                let body = json!({ "error": { "message": "empty_messages" } }).to_string();
+                let _ = write_http_response(&mut stream, 400, "Bad Request", "application/json", &body);
+                return;
+            }
+            let model_name = parsed["model"].as_str().unwrap_or("noema-core-v3");
+            let step_res = IpcClient::connect(&cfg.socket_path).and_then(|c| {
+                let thought = c.step_paragraph_and_wait(LanguageTag::en(), text.clone())?;
+                let voc = c.latest_vocoder_output().ok().flatten();
+                Ok((thought, voc))
+            });
+            match step_res {
+                Ok((thought, voc_opt)) => {
+                    let tel = &thought.telemetry;
+                    let broca_answer = tel
+                        .actions
+                        .iter()
+                        .find_map(|a| match a {
+                            CognitiveAction::EmitConceptualResponse { summary, .. } => Some(summary.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| tel.input_summary.clone());
+                    let answer = voc_opt
+                        .filter(|v| v.epoch == thought.epoch && !v.text.trim().is_empty())
+                        .map(|v| v.text)
+                        .unwrap_or(broca_answer);
+                    let body = json!({
+                        "id": format!("chatcmpl-noema-{}", thought.epoch),
+                        "object": "chat.completion",
+                        "model": model_name,
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": answer },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 }
+                    })
+                    .to_string();
+                    let _ = write_http_response(&mut stream, 200, "OK", "application/json", &body);
+                }
+                Err(e) => {
+                    let body = json!({ "error": { "message": format!("daemon_unavailable: {e}") } }).to_string();
+                    let _ = write_http_response(&mut stream, 503, "Service Unavailable", "application/json", &body);
+                }
+            }
+        }
+        ("POST", "/v1/embeddings") => {
+            let parsed: serde_json::Value = match serde_json::from_str(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    let body = json!({ "error": { "message": format!("invalid_json: {e}") } }).to_string();
+                    let _ = write_http_response(&mut stream, 400, "Bad Request", "application/json", &body);
+                    return;
+                }
+            };
+            let inputs: Vec<String> = if let Some(s) = parsed["input"].as_str() {
+                vec![s.to_string()]
+            } else if let Some(arr) = parsed["input"].as_array() {
+                arr.iter().filter_map(|v| v.as_str().map(ToOwned::to_owned)).collect()
+            } else {
+                Vec::new()
+            };
+            if inputs.is_empty() {
+                let body = json!({ "error": { "message": "empty_input" } }).to_string();
+                let _ = write_http_response(&mut stream, 400, "Bad Request", "application/json", &body);
+                return;
+            }
+            let client = match IpcClient::connect(&cfg.socket_path) {
+                Ok(c) => c,
+                Err(e) => {
+                    let body = json!({ "error": { "message": format!("daemon_unavailable: {e}") } }).to_string();
+                    let _ = write_http_response(&mut stream, 503, "Service Unavailable", "application/json", &body);
+                    return;
+                }
+            };
+            let dim = client.status().map(|s| s.engine.concept_dim.max(1)).unwrap_or(512);
+            let mut data = Vec::with_capacity(inputs.len());
+            for (idx, text) in inputs.iter().enumerate() {
+                let emb = client
+                    .resolve_concept_ref(text.trim())
+                    .ok()
+                    .flatten()
+                    .and_then(|cid| client.query_concept_embedding(cid, None).ok().flatten())
+                    .map(|(_, _, v)| v)
+                    .unwrap_or_else(|| {
+                        noema_core::deterministic_unit_vec(noema_core::stable_hash(text.as_bytes()), dim)
+                    });
+                data.push(json!({
+                    "object": "embedding",
+                    "index": idx,
+                    "embedding": emb
+                }));
+            }
+            let body = json!({
+                "object": "list",
+                "data": data,
+                "model": parsed["model"].as_str().unwrap_or("noema-512d")
+            })
+            .to_string();
+            let _ = write_http_response(&mut stream, 200, "OK", "application/json", &body);
         }
         ("GET", "/events") => {
             handle_sse_stream(stream, shared, stop);

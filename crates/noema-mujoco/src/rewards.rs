@@ -189,6 +189,62 @@ pub fn reward_walker_walk(torso_height: f64, torso_upright: f64, horiz_vel: f64)
     (stand_reward * (5.0 * move_reward + 1.0) / 6.0).clamp(0.0, 1.0)
 }
 
+/// Official `dm_control/suite/cheetah.py` (`cheetah-run`) per-step reward in `[0, 1]`.
+pub fn reward_cheetah_run(horiz_vel: f64) -> f64 {
+    const RUN_SPEED: f64 = 10.0;
+    tolerance(
+        horiz_vel,
+        (RUN_SPEED, f64::INFINITY),
+        RUN_SPEED,
+        SigmoidKind::Linear,
+        0.0,
+    )
+    .clamp(0.0, 1.0)
+}
+
+/// Official `dm_control/suite/hopper.py` (`hopper-hop`) per-step reward in `[0, 1]`.
+pub fn reward_hopper_hop(torso_height: f64, foot_height: f64, horiz_vel: f64) -> f64 {
+    const STAND_HEIGHT: f64 = 0.6;
+    const HOP_SPEED: f64 = 2.0;
+
+    let height = torso_height - foot_height;
+    let standing = tolerance(
+        height,
+        (STAND_HEIGHT, 2.0),
+        STAND_HEIGHT * 0.5,
+        SigmoidKind::Gaussian,
+        DEFAULT_VALUE_AT_MARGIN,
+    );
+    let hopping = tolerance(
+        horiz_vel,
+        (HOP_SPEED, f64::INFINITY),
+        HOP_SPEED * 0.5,
+        SigmoidKind::Linear,
+        0.5,
+    );
+    (standing * hopping).clamp(0.0, 1.0)
+}
+
+/// Official `dm_control/suite/quadruped.py` (`quadruped-walk`) per-step reward in `[0, 1]`.
+pub fn reward_quadruped_walk(torso_upright: f64, forward_vel: f64) -> f64 {
+    const WALK_SPEED: f64 = 0.5;
+    let upright = tolerance(
+        torso_upright,
+        (1.0, f64::INFINITY),
+        2.0,
+        SigmoidKind::Linear,
+        0.0,
+    );
+    let move_reward = tolerance(
+        forward_vel,
+        (WALK_SPEED, f64::INFINITY),
+        WALK_SPEED,
+        SigmoidKind::Linear,
+        0.5,
+    );
+    (upright * move_reward).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,5 +282,10 @@ mod tests {
         assert!((wk_walk - 1.0).abs() < 1e-9);
         assert!((wk_stand - (1.0 / 6.0)).abs() < 1e-6);
         assert!(wk_fallen < wk_stand);
+
+        assert!(reward_cheetah_run(8.0) > reward_cheetah_run(0.5));
+        assert!(reward_hopper_hop(1.2, 0.1, 2.0) > reward_hopper_hop(0.3, 0.1, 0.0));
+        assert!(reward_quadruped_walk(0.98, 0.6) > reward_quadruped_walk(0.1, 0.0));
+        assert!(reward_quadruped_walk(1.0, 0.6) > reward_quadruped_walk(1.0, -0.6));
     }
 }

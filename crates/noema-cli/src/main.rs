@@ -181,8 +181,8 @@ fn print_usage() {
     println!("  noema-cli <command> [args...]");
     println!();
     println!("RUNTIME & EVALUATION:");
-    println!("  chat         Interactive REPL or attach to live daemon (--attach SOCK)");
-    println!("  daemon       Always-on multimodal cognitive service (--curriculum, --socket, --cam)");
+    println!("  chat         Interactive Core v3 REPL (--lang, --exec-mode, --voice, --no-vocoder, --attach SOCK)");
+    println!("  daemon       Always-on Core v3 multimodal service (--curriculum, --socket, --cam, --mic, --voice)");
     println!("  ui           Zero-GPU web thinking-flow cockpit (--bind, --socket)");
     println!("  mcp          Zero-GPU JSON-RPC 2.0 MCP proxy over stdio");
     println!("  eval         Leak-free comparative cognitive scorecard (--session, --full, --mujoco, --compare)");
@@ -210,7 +210,7 @@ fn print_train_usage() {
     println!("  jepa-geom      M59 additive Core v3 causal-geometric + StasisGate hardening");
     println!("  rim            4 competitive RIM specialists");
     println!("  policy         Active Inference Actor-Critic policy head");
-    println!("  encoders       {DEFAULT_CONCEPT_DIM}d Vision (Flickr30k) + Audio (ESC-50/SpeechCmd) + co-align");
+    println!("  encoders       {DEFAULT_CONCEPT_DIM}d Vision (Flickr30k) + Audio (ESC-50/SpeechCmd) + co-align (opt-in --max-cc3m N --max-vg N)");
     println!("  vision-bind    M60 additive Foveated + MotionGatedCanvas + SlotAttention");
     println!("  robotics       M51 anchored V-JEPA + tactile + WorkspaceModel co-training");
     println!("  text-encoder   M41/M50 {DEFAULT_CONCEPT_DIM}d Plane-1 ContextualTextEncoder");

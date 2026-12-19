@@ -4,17 +4,25 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use burn::prelude::Device;
+use noema_core::DEFAULT_CONCEPT_DIM;
 use noema_memory::{
     AssociativeMemory, DeltaWriteStats, IncrementalMemoryStore, IngestionCursorStore, WalConfig,
 };
 use serde::{Deserialize, Serialize};
 
+use noema_grounding::{ContextualTextConfig, ContextualTextEncoder, PlausibilityConfig, PlausibilityScorer};
+
 use crate::engine::CognitiveEngine;
 use crate::frame_learner::SyntacticFrameLearner;
 use crate::grammar_rules::GrammarRuleStore;
+use crate::jepa_geom::{STASIS_GATE_CKPT_BASENAME, StasisGateModule};
 use crate::language_learner::LanguageSelfLearner;
-use crate::model::{WorkspaceError, WorkspaceModel};
+use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel, load_workspace_auto};
+use crate::output_router::HostOutputRouterCache;
 use crate::policy::{ActiveInferencePolicy, PolicyConfig};
+use crate::rim::{RimConfig, RimSpecialistBank};
+use crate::speech_decoder::HostSpeechDecoderCache;
 
 /// Canonical filenames inside a saved live `noema` session directory.
 #[derive(Debug, Clone)]
@@ -24,6 +32,7 @@ pub struct SessionPaths {
     pub grammar_rules_path: PathBuf,
     pub language_learner_path: PathBuf,
     pub workspace_jepa_path: PathBuf,
+    pub workspace_jepa_v3_path: PathBuf,
     pub policy_path: PathBuf,
 }
 
@@ -37,6 +46,7 @@ impl SessionPaths {
             grammar_rules_path: dir.join("grammar_rules.json"),
             language_learner_path: dir.join("language_learner.json"),
             workspace_jepa_path: dir.join("workspace_jepa.bpk"),
+            workspace_jepa_v3_path: dir.join("workspace_jepa_v3.bpk"),
             policy_path: dir.join("policy.bpk"),
         }
     }
@@ -77,6 +87,14 @@ struct SessionMeta {
     last_language_pivots_count: usize,
 }
 
+fn workspace_checkpoint_path<'a>(engine: &CognitiveEngine, paths: &'a SessionPaths) -> &'a Path {
+    if engine.workspace_config().profile == crate::model::WorkspaceProfile::CoreV3 {
+        &paths.workspace_jepa_v3_path
+    } else {
+        &paths.workspace_jepa_path
+    }
+}
+
 /// Saves the live `engine`'s [`AssociativeMemory`], [`SyntacticFrameLearner`], dynamic RIM
 /// specialists, adapted perceptual adapters, and adapted JEPA/policy checkpoints to `dir`.
 pub fn save_live_session(
@@ -99,7 +117,9 @@ pub fn save_live_session(
         engine.perceptual_adapters().save_to_dir(dir)?;
     }
     if engine.neural_plasticity_updates() > 0 {
-        engine.model().save_checkpoint(&paths.workspace_jepa_path)?;
+        engine
+            .model()
+            .save_checkpoint(workspace_checkpoint_path(engine, &paths))?;
         engine.policy().save_checkpoint(&paths.policy_path)?;
     }
     Ok(paths)
@@ -152,7 +172,9 @@ pub fn save_incremental_session(
     let mut wrote_neural_weights = false;
 
     if neural_updates > meta.last_neural_updates {
-        engine.model().save_checkpoint(&paths.workspace_jepa_path)?;
+        engine
+            .model()
+            .save_checkpoint(workspace_checkpoint_path(engine, &paths))?;
         engine.policy().save_checkpoint(&paths.policy_path)?;
         meta.last_neural_updates = neural_updates;
         wrote_neural_weights = true;
@@ -203,8 +225,16 @@ pub fn load_session_neural_state_into_engine(
     let cfg = engine.workspace_config().clone();
     let mut report = SessionNeuralLoadReport::default();
 
-    if paths.workspace_jepa_path.is_file() {
-        let model = WorkspaceModel::new(&cfg, &device).load_checkpoint(&paths.workspace_jepa_path)?;
+    if cfg.profile == crate::model::WorkspaceProfile::CoreV3 {
+        if paths.workspace_jepa_v3_path.is_file() {
+            let model =
+                WorkspaceModel::new(&cfg, &device).load_checkpoint(&paths.workspace_jepa_v3_path)?;
+            engine.replace_workspace_model(model);
+            report.loaded_jepa = true;
+        }
+    } else if paths.workspace_jepa_path.is_file() {
+        let model =
+            WorkspaceModel::new(&cfg, &device).load_checkpoint(&paths.workspace_jepa_path)?;
         engine.replace_workspace_model(model);
         report.loaded_jepa = true;
     }
@@ -245,6 +275,111 @@ pub fn load_session_grammar_and_learner(
         false
     };
     Ok((loaded_grammar, loaded_learner))
+}
+
+/// Builds a [`CognitiveEngine`] from pre-trained checkpoints in `ckpt_dir` (`JEPA-2 Core v3` by
+/// default via [`load_workspace_auto`], `RIM`, `Policy`, `SpeechDecoder`, `OutputRouter`,
+/// `ContextualTextEncoder`, `StasisGate`, `PlausibilityScorer`, `SyntacticFrameLearner`, and
+/// modular `M65b` language packs), registering core self-model capabilities.
+pub fn build_configured_engine_from_dir(
+    mem: AssociativeMemory,
+    ckpt_dir: &Path,
+    session_frame_learner: Option<SyntacticFrameLearner>,
+    prefer_core_v3: bool,
+    device: Device,
+) -> Result<CognitiveEngine, WorkspaceError> {
+    let dim = mem.dim();
+    let infer_device = device.clone().without_autodiff();
+    let (ws_model, ws_cfg) = if dim == DEFAULT_CONCEPT_DIM {
+        load_workspace_auto(ckpt_dir, dim, prefer_core_v3, &infer_device)
+    } else {
+        let cfg = if prefer_core_v3 {
+            WorkspaceConfig::core_v3(dim)
+        } else {
+            WorkspaceConfig::compact(dim)
+        };
+        (WorkspaceModel::new(&cfg, &infer_device), cfg)
+    };
+
+    let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg, device);
+    if dim == DEFAULT_CONCEPT_DIM {
+        let rim_p = ckpt_dir.join(format!("rim_specialists_{dim}d.bpk"));
+        if rim_p.is_file() {
+            let rim = RimSpecialistBank::new(&RimConfig::for_dim(dim), &infer_device)
+                .load_checkpoint(&rim_p)?;
+            engine = engine.with_rim_bank(rim);
+        }
+        let pol_p = ckpt_dir.join(format!("policy_{dim}d.bpk"));
+        if pol_p.is_file() {
+            let pol = ActiveInferencePolicy::new(&PolicyConfig::for_dim(dim), &infer_device)
+                .load_checkpoint(&pol_p)?;
+            engine = engine.with_policy(pol);
+        }
+        let speech_p = ckpt_dir.join(format!("speech_decoder_{dim}d.bpk"));
+        if speech_p.is_file() {
+            let dec = HostSpeechDecoderCache::load_checkpoint(&speech_p, dim, &infer_device)?;
+            engine = engine.with_speech_decoder(dec);
+        }
+        let router_p = ckpt_dir.join(format!("output_router_{dim}d.bpk"));
+        if router_p.is_file() {
+            let router = HostOutputRouterCache::load_checkpoint(&router_p, dim, &infer_device)?;
+            engine = engine.with_output_router(router);
+        }
+        let ctx_text_p = ckpt_dir.join(format!("contextual_text_{dim}d.bpk"));
+        if ctx_text_p.is_file() {
+            if let Ok(ctx_enc) =
+                ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &infer_device)
+                    .load_checkpoint(&ctx_text_p)
+            {
+                engine = engine.with_contextual_text_encoder(ctx_enc);
+            }
+        }
+        let stasis_p = ckpt_dir.join(format!("{STASIS_GATE_CKPT_BASENAME}_{dim}d.bpk"));
+        if stasis_p.is_file() {
+            if let Ok(sg) = StasisGateModule::new(dim, &infer_device).load_checkpoint(&stasis_p) {
+                engine = engine.with_stasis_gate(sg);
+            }
+        }
+        let plaus_p = ckpt_dir.join(format!("plausibility_{dim}d.bpk"));
+        if plaus_p.is_file() {
+            if let Ok(pl) =
+                PlausibilityScorer::new(&PlausibilityConfig::for_dim(dim), &infer_device)
+                    .load_checkpoint(&plaus_p)
+            {
+                engine = engine.with_plausibility_scorer(pl);
+            }
+        }
+    }
+
+    if let Some(fl) = session_frame_learner {
+        engine = engine.with_frame_learner(fl);
+    } else {
+        let frame_p = ckpt_dir.join(format!("frame_learner_{dim}d.json"));
+        if frame_p.is_file() {
+            let fl = SyntacticFrameLearner::load_json(&frame_p)?;
+            engine = engine.with_frame_learner(fl);
+        }
+    }
+
+    // Load modular M65b language packs as defaults before any session-local override.
+    let grammar_p = ckpt_dir.join(format!("grammar_rules_{dim}d.json"));
+    if grammar_p.is_file() {
+        if let Ok(store) = GrammarRuleStore::load_json(&grammar_p) {
+            *engine.grammar_rules_mut() = store;
+        }
+    }
+    let learner_p = ckpt_dir.join(format!("language_learner_{dim}d.json"));
+    if learner_p.is_file() {
+        if let Ok(ll) = LanguageSelfLearner::load_json(&learner_p) {
+            *engine.language_learner_mut() = ll;
+        }
+    }
+
+    let ep = engine.epoch();
+    engine
+        .self_model_mut()
+        .set_capability("text_io", true, ep, "active interactive text pipeline");
+    Ok(engine)
 }
 
 /// Loads previously persisted dynamic RIM specialists from `dir` into `engine` and resizes

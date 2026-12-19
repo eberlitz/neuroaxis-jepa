@@ -9,7 +9,7 @@
 //!   text never feeds back unchecked into `AssociativeMemory` (`R-075`).
 
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 use burn::prelude::*;
@@ -21,9 +21,9 @@ use noema_core::{
 use noema_grounding::{
     ByteBpeTokenizer, ContextualTextEncoder, TextVocoder, TextVocoderConfig, VOCODER_COND_DIM,
     VOCODER_INTENT_ANSWER, VOCODER_INTENT_ASK_CLARIFICATION, VOCODER_INTENT_EXPRESS_JOY,
-    VOCODER_INTENT_EXPRESS_PAIN, VOCODER_INTENT_STATEMENT, VOCODER_LANG_EN, VOCODER_LANG_OTHER,
-    VOCODER_LANG_PT, VOCODER_MAX_COPY_SLOTS, VOCODER_MAX_SLOTS, VocoderDecodeConfig,
-    VocoderDecodeResult, build_vocoder_cond_vec,
+    VOCODER_INTENT_EXPRESS_PAIN, VOCODER_INTENT_REPORT_FACT, VOCODER_INTENT_STATEMENT,
+    VOCODER_LANG_EN, VOCODER_LANG_OTHER, VOCODER_LANG_PT, VOCODER_MAX_COPY_SLOTS,
+    VOCODER_MAX_SLOTS, VocoderDecodeConfig, VocoderDecodeResult, build_vocoder_cond_vec,
 };
 use serde::{Deserialize, Serialize};
 
@@ -302,6 +302,23 @@ fn broca_fallback_draft(thought: &ThoughtState) -> String {
     thought.telemetry.input_summary.trim().to_string()
 }
 
+fn thought_is_question_or_explanation(thought: &ThoughtState) -> bool {
+    let raw = thought.telemetry.input_summary.trim();
+    let extracted = raw
+        .split_once(':')
+        .map(|(_, r)| r.trim().trim_matches('"'))
+        .unwrap_or(raw)
+        .to_ascii_lowercase();
+    if extracted.contains('?') {
+        return true;
+    }
+    const Q_PREFIXES: &[&str] = &[
+        "what ", "who ", "where ", "when ", "why ", "how ", "explain ", "define ", "o que ",
+        "qual ", "quem ", "onde ", "quando ", "como ", "por que ",
+    ];
+    Q_PREFIXES.iter().any(|p| extracted.starts_with(p))
+}
+
 fn cond_from_thought(thought: &ThoughtState) -> [f32; VOCODER_COND_DIM] {
     let lang_id = lang_tag_to_vocoder_id(&thought.preferred_lang);
     let aff = &thought.telemetry.affect;
@@ -316,8 +333,12 @@ fn cond_from_thought(thought: &ThoughtState) -> [f32; VOCODER_COND_DIM] {
         VOCODER_INTENT_EXPRESS_PAIN
     } else if aff.joy >= 0.45 && aff.valence > 0.25 {
         VOCODER_INTENT_EXPRESS_JOY
-    } else if !thought.telemetry.active_concepts.is_empty() {
+    } else if !thought.telemetry.active_concepts.is_empty()
+        && thought_is_question_or_explanation(thought)
+    {
         VOCODER_INTENT_ANSWER
+    } else if !thought.telemetry.active_concepts.is_empty() {
+        VOCODER_INTENT_REPORT_FACT
     } else {
         VOCODER_INTENT_STATEMENT
     };
@@ -334,6 +355,159 @@ fn cond_from_thought(thought: &ThoughtState) -> [f32; VOCODER_COND_DIM] {
     )
 }
 
+fn build_live_vocoder_inputs(
+    engine: &CognitiveEngine,
+    thought: &ThoughtState,
+    ws_summary: &[f32],
+) -> (Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<String>) {
+    let dim = engine.memory().dim().max(1);
+    let lang = &thought.preferred_lang;
+    let draft_opt = thought.telemetry.actions.iter().find_map(|a| match a {
+        CognitiveAction::EmitConceptualResponse { summary, .. } if !summary.trim().is_empty() => {
+            Some(summary.as_str())
+        }
+        CognitiveAction::AskQuestion { question, .. } if !question.trim().is_empty() => {
+            Some(question.as_str())
+        }
+        _ => None,
+    });
+
+    // 1. Direct semantic anchors (draft gist + active concepts + primary relation targets + recalls)
+    //    matching the front slots TextVocoder was trained on (`slots 0..k`), followed by live Core v3
+    //    working-memory slots (`engine.cached_slots_flat()`).
+    let mut slots: Vec<Vec<f32>> = Vec::with_capacity(VOCODER_MAX_SLOTS);
+    if let (Some(draft), Some(ctx_enc)) = (draft_opt, engine.contextual_text_encoder()) {
+        if let Ok(mut vecs) = ctx_enc.encode_sentences_with_lookup(
+            &[draft.to_string()],
+            |w| {
+                engine
+                    .memory()
+                    .resolve_lexeme(lang, w)
+                    .first()
+                    .and_then(|&(c, _)| {
+                        engine.memory().concept_embedding(engine.memory().canonical_id(c))
+                    })
+            },
+            engine.device(),
+        ) {
+            if let Some(dv) = vecs.pop() {
+                if dv.len() == dim && l2_norm(&dv) > 1e-6 {
+                    slots.push(l2_normalize(&dv));
+                }
+            }
+        }
+    }
+    if slots.is_empty() && !thought.context_state.is_empty() && l2_norm(&thought.context_state) > 1e-6
+    {
+        slots.push(l2_normalize(&thought.context_state));
+    }
+
+    let mut copy_spans: Vec<String> = Vec::new();
+    let mut fallback_embs: Vec<Vec<f32>> = Vec::new();
+    let mut push_span_and_slot = |lbl: &str, emb: &[f32], add_slot: bool| {
+        let clean = lbl.replace('_', " ").trim().to_string();
+        if clean.is_empty() || emb.len() != dim || l2_norm(emb) <= 1e-6 {
+            return;
+        }
+        let unit = l2_normalize(emb);
+        if add_slot && slots.len() < 8 {
+            slots.push(unit.clone());
+        }
+        if copy_spans.len() < VOCODER_MAX_COPY_SLOTS && !copy_spans.contains(&clean) {
+            copy_spans.push(clean);
+            fallback_embs.push(unit);
+        }
+    };
+
+    for (idx, &(cid, _, _)) in thought.telemetry.active_concepts.iter().take(4).enumerate() {
+        let canon = engine.memory().canonical_id(cid);
+        if let Some(emb) = engine.memory().concept_embedding(canon) {
+            let lbl = engine
+                .memory()
+                .canonical_label(canon, lang)
+                .unwrap_or_default();
+            push_span_and_slot(lbl, emb, true);
+            if idx == 0 {
+                for (_, tgt, _) in engine.memory().relations_for(canon).iter().take(3) {
+                    let tcanon = engine.memory().canonical_id(*tgt);
+                    if let (Some(tl), Some(te)) = (
+                        engine.memory().canonical_label(tcanon, lang),
+                        engine.memory().concept_embedding(tcanon),
+                    ) {
+                        push_span_and_slot(tl, te, true);
+                    }
+                }
+            }
+        }
+    }
+    for &(rcid, _, _) in thought.telemetry.recalled_associations.iter().take(3) {
+        let rcanon = engine.memory().canonical_id(rcid);
+        if let (Some(rl), Some(re)) = (
+            engine.memory().canonical_label(rcanon, lang),
+            engine.memory().concept_embedding(rcanon),
+        ) {
+            push_span_and_slot(rl, re, true);
+        }
+    }
+
+    if !thought.context_state.is_empty() && copy_spans.len() < VOCODER_MAX_COPY_SLOTS {
+        for (_, entry) in engine.text_detail_bank().retrieve(&thought.context_state, 4) {
+            for sp in &entry.exact_spans {
+                if copy_spans.len() >= VOCODER_MAX_COPY_SLOTS {
+                    break;
+                }
+                if !copy_spans.contains(&sp.text) {
+                    copy_spans.push(sp.text.clone());
+                    fallback_embs.push(l2_normalize(&entry.semantic_key));
+                }
+            }
+        }
+    }
+
+    // Fill remaining slots from live Core v3 workspace slots (`engine.cached_slots_flat()`)!
+    for ws_slot in engine.cached_slots_flat().chunks_exact(dim) {
+        if slots.len() >= VOCODER_MAX_SLOTS {
+            break;
+        }
+        if l2_norm(ws_slot) > 1e-6 {
+            slots.push(l2_normalize(ws_slot));
+        }
+    }
+    if !ws_summary.is_empty() && l2_norm(ws_summary) > 1e-6 && slots.len() < VOCODER_MAX_SLOTS {
+        slots.push(l2_normalize(ws_summary));
+    }
+
+    // Encode Plane-3 `copy_keys` in ContextualTextEncoder sentence space (matching training).
+    let copy_keys = if !copy_spans.is_empty() {
+        if let Some(ctx_enc) = engine.contextual_text_encoder() {
+            match ctx_enc.encode_sentences_with_lookup(
+                &copy_spans,
+                |w| {
+                    engine
+                        .memory()
+                        .resolve_lexeme(lang, w)
+                        .first()
+                        .and_then(|&(c, _)| {
+                            engine.memory().concept_embedding(engine.memory().canonical_id(c))
+                        })
+                },
+                engine.device(),
+            ) {
+                Ok(vecs) if vecs.len() == copy_spans.len() => {
+                    vecs.into_iter().map(|v| l2_normalize(&v)).collect()
+                }
+                _ => fallback_embs,
+            }
+        } else {
+            fallback_embs
+        }
+    } else {
+        Vec::new()
+    };
+
+    (slots, copy_keys, copy_spans)
+}
+
 /// Native Block-Masked-Diffusion `TextVocoder` output pipeline with strict `Idle`/`Sleep`
 /// silence and automatic failover to native Broca v2 (`M57`).
 pub struct TextVocoderPipeline {
@@ -344,6 +518,7 @@ pub struct TextVocoderPipeline {
     stats: TextVocoderPipelineStats,
     last_output: Option<TalkerOutput>,
     sink: Option<mpsc::Sender<TalkerOutput>>,
+    latest_slot: Option<Arc<Mutex<Option<TalkerOutput>>>>,
 }
 
 impl TextVocoderPipeline {
@@ -357,6 +532,7 @@ impl TextVocoderPipeline {
             stats: TextVocoderPipelineStats::default(),
             last_output: None,
             sink: None,
+            latest_slot: None,
         }
     }
 
@@ -375,6 +551,7 @@ impl TextVocoderPipeline {
             stats: TextVocoderPipelineStats::default(),
             last_output: None,
             sink: None,
+            latest_slot: None,
         }
     }
 
@@ -415,6 +592,25 @@ impl TextVocoderPipeline {
         self
     }
 
+    /// Attaches a shared synchronized slot updated immediately whenever this pipeline emits output.
+    pub fn with_latest_slot(mut self, slot: Arc<Mutex<Option<TalkerOutput>>>) -> Self {
+        self.latest_slot = Some(slot);
+        self
+    }
+
+    fn record_output(&mut self, out: TalkerOutput) -> Option<TalkerOutput> {
+        self.last_output = Some(out.clone());
+        if let Some(ref slot) = self.latest_slot {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(out.clone());
+            }
+        }
+        if let Some(tx) = &self.sink {
+            let _ = tx.send(out.clone());
+        }
+        Some(out)
+    }
+
     pub fn stats(&self) -> TextVocoderPipelineStats {
         self.stats
     }
@@ -425,6 +621,13 @@ impl TextVocoderPipeline {
 
     pub fn is_loaded(&self) -> bool {
         self.vocoder.is_some() && self.bpe.is_some()
+    }
+
+    /// Pre-warms WGPU/Vulkan compute shaders so Turn 1 achieves steady-state block latency.
+    pub fn warmup(&self) {
+        if let (Some(voc), Some(bpe)) = (&self.vocoder, &self.bpe) {
+            voc.warmup(bpe, &self.device);
+        }
     }
 
     /// Direct synthesis helper from explicit `16 × 512d` slots, conditioning vector, and
@@ -456,53 +659,8 @@ impl TextVocoderPipeline {
             self.stats.silent_skips = self.stats.silent_skips.saturating_add(1);
             return None;
         }
-        let mut slots: Vec<Vec<f32>> = Vec::with_capacity(VOCODER_MAX_SLOTS);
-        if !thought.context_state.is_empty() && l2_norm(&thought.context_state) > 1e-6 {
-            slots.push(l2_normalize(&thought.context_state));
-        }
-        for &(cid, _, _) in thought.telemetry.active_concepts.iter().take(7) {
-            if let Some(emb) = engine.memory().concept_embedding(cid) {
-                if l2_norm(emb) > 1e-6 {
-                    slots.push(l2_normalize(emb));
-                }
-            }
-        }
-        let ws_sum = engine.workspace_summary();
-        if !ws_sum.is_empty() && l2_norm(ws_sum) > 1e-6 && slots.len() < VOCODER_MAX_SLOTS {
-            slots.push(l2_normalize(ws_sum));
-        }
-        let mut copy_keys: Vec<Vec<f32>> = Vec::new();
-        let mut copy_spans: Vec<String> = Vec::new();
-        // Plane-3 lexical bindings for active concepts in target language FIRST (AGENTS.md Invariant #1).
-        for &(cid, _, _) in thought.telemetry.active_concepts.iter().take(6) {
-            if copy_spans.len() >= VOCODER_MAX_COPY_SLOTS {
-                break;
-            }
-            let canon = engine.memory().canonical_id(cid);
-            if let (Some(lbl), Some(emb)) = (
-                engine.memory().canonical_label(canon, &thought.preferred_lang),
-                engine.memory().concept_embedding(canon),
-            ) {
-                let clean = lbl.replace('_', " ");
-                if !clean.is_empty() && l2_norm(emb) > 1e-6 && !copy_spans.contains(&clean) {
-                    copy_keys.push(l2_normalize(emb));
-                    copy_spans.push(clean);
-                }
-            }
-        }
-        if !thought.context_state.is_empty() {
-            for (_, entry) in engine.text_detail_bank().retrieve(&thought.context_state, 4) {
-                for sp in &entry.exact_spans {
-                    if copy_spans.len() >= VOCODER_MAX_COPY_SLOTS {
-                        break;
-                    }
-                    if !copy_spans.contains(&sp.text) {
-                        copy_keys.push(entry.semantic_key.clone());
-                        copy_spans.push(sp.text.clone());
-                    }
-                }
-            }
-        }
+        let (slots, copy_keys, copy_spans) =
+            build_live_vocoder_inputs(engine, thought, engine.workspace_summary());
         self.synthesize_for_thought(thought, &slots, &copy_keys, &copy_spans)
     }
 
@@ -523,11 +681,7 @@ impl TextVocoderPipeline {
             latency_ms: t0.elapsed().as_secs_f32() * 1000.0,
             fallback_reason: Some(reason),
         };
-        self.last_output = Some(out.clone());
-        if let Some(tx) = &self.sink {
-            let _ = tx.send(out.clone());
-        }
-        Some(out)
+        self.record_output(out)
     }
 
     fn synthesize_for_thought(
@@ -573,11 +727,7 @@ impl TextVocoderPipeline {
                     latency_ms: t0.elapsed().as_secs_f32() * 1000.0,
                     fallback_reason: None,
                 };
-                self.last_output = Some(out.clone());
-                if let Some(tx) = &self.sink {
-                    let _ = tx.send(out.clone());
-                }
-                Some(out)
+                self.record_output(out)
             }
             Ok(res) => self.emit_broca_failover(
                 thought,
@@ -622,54 +772,8 @@ impl RoutedDecoder for TextVocoderPipeline {
             self.stats.silent_skips = self.stats.silent_skips.saturating_add(1);
             return;
         }
-        // Gather up to 16 active concept / workspace slots + up to 8 Plane-3 verbatim spans.
-        let mut slots: Vec<Vec<f32>> = Vec::with_capacity(VOCODER_MAX_SLOTS);
-        if !packet.workspace_summary.is_empty() && l2_norm(&packet.workspace_summary) > 1e-6 {
-            slots.push(l2_normalize(&packet.workspace_summary));
-        }
-        if !packet.context_state.is_empty() && l2_norm(&packet.context_state) > 1e-6 {
-            slots.push(l2_normalize(&packet.context_state));
-        }
-        for &(cid, _, _) in packet.active_concepts.iter().take(VOCODER_MAX_SLOTS - 2) {
-            if let Some(emb) = engine.memory().concept_embedding(cid) {
-                if l2_norm(emb) > 1e-6 {
-                    slots.push(l2_normalize(emb));
-                }
-            }
-        }
-        let mut copy_keys: Vec<Vec<f32>> = Vec::new();
-        let mut copy_spans: Vec<String> = Vec::new();
-        for &(cid, _, _) in packet.active_concepts.iter().take(6) {
-            if copy_spans.len() >= VOCODER_MAX_COPY_SLOTS {
-                break;
-            }
-            let canon = engine.memory().canonical_id(cid);
-            if let (Some(lbl), Some(emb)) = (
-                engine
-                    .memory()
-                    .canonical_label(canon, &packet.thought.preferred_lang),
-                engine.memory().concept_embedding(canon),
-            ) {
-                let clean = lbl.replace('_', " ");
-                if !clean.is_empty() && l2_norm(emb) > 1e-6 && !copy_spans.contains(&clean) {
-                    copy_keys.push(l2_normalize(emb));
-                    copy_spans.push(clean);
-                }
-            }
-        }
-        if !packet.context_state.is_empty() {
-            for (_, entry) in engine.text_detail_bank().retrieve(&packet.context_state, 4) {
-                for sp in &entry.exact_spans {
-                    if copy_spans.len() >= VOCODER_MAX_COPY_SLOTS {
-                        break;
-                    }
-                    if !copy_spans.contains(&sp.text) {
-                        copy_keys.push(entry.semantic_key.clone());
-                        copy_spans.push(sp.text.clone());
-                    }
-                }
-            }
-        }
+        let (slots, copy_keys, copy_spans) =
+            build_live_vocoder_inputs(engine, &packet.thought, &packet.workspace_summary);
         let _ = self.synthesize_for_thought(&packet.thought, &slots, &copy_keys, &copy_spans);
     }
 }

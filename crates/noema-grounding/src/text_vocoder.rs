@@ -286,7 +286,7 @@ fn default_parallel_conf_threshold() -> f32 {
 }
 
 fn default_remask_passes() -> usize {
-    1
+    0
 }
 
 fn default_remask_conf_threshold() -> f32 {
@@ -1052,6 +1052,43 @@ impl TextVocoder {
         (vocab_logits, copy_gate_logits, copy_slot_logits)
     }
 
+    /// Pre-warms WGPU/Vulkan compute shaders across single-block, multi-block prefix KV-cache,
+    /// and Plane-3 Pointer-Copy execution paths so Turn 1 incurs zero inline JIT compilation stall.
+    pub fn warmup(&self, bpe: &ByteBpeTokenizer, device: &Device) {
+        let slots = vec![vec![0.0f32; self.slot_dim]; self.max_slots.min(4)];
+        let cond = build_vocoder_cond_vec(
+            VOCODER_LANG_EN,
+            VOCODER_INTENT_STATEMENT,
+            0.0,
+            0.2,
+            0.0,
+            0.1,
+            0.2,
+            0.0,
+            0.1,
+        );
+        let copy_keys = vec![vec![0.0f32; self.slot_dim]];
+        let copy_spans = vec!["warmup".to_string()];
+        let w_nocopy = VocoderDecodeConfig {
+            max_blocks: 2,
+            min_blocks: 2,
+            denoise_steps: 2,
+            parallel_conf_threshold: 0.0,
+            remask_passes: 0,
+            ..Default::default()
+        };
+        let _ = self.generate_blocks(bpe, &slots, &cond, &[], &[], &w_nocopy, device);
+        let w_copy = VocoderDecodeConfig {
+            max_blocks: 2,
+            min_blocks: 2,
+            denoise_steps: 2,
+            parallel_conf_threshold: 0.0,
+            remask_passes: 0,
+            ..Default::default()
+        };
+        let _ = self.generate_blocks(bpe, &slots, &cond, &copy_keys, &copy_spans, &w_copy, device);
+    }
+
     /// Parallel `BD3-LM` block unmasking with confidence early exit, GPU-side argmax/softmax
     /// (precomputed cross-attention memory & `256`-byte readback per step), and Plane-3 Pointer-Copy.
     #[allow(clippy::too_many_arguments)]
@@ -1263,9 +1300,21 @@ impl TextVocoder {
                     base_bias_t.clone()
                 } else {
                     let mut step_bias = base_bias.clone();
+                    let has_sentence_break = (0..blk.saturating_sub(1)).any(|p| {
+                        !is_masked[p] && {
+                            let s = bpe.decode_with_copy_spans(&[active[p]], copy_spans);
+                            let st = s.trim();
+                            st.ends_with('.') || st.ends_with('!') || st.ends_with('?')
+                        }
+                    });
+                    let dyn_copy_pen = if max_blocks > 1 && has_sentence_break {
+                        -1.0f32
+                    } else {
+                        copy_repeat_penalty
+                    };
                     for (slot, &used) in used_copy_slots.iter().enumerate() {
                         if used {
-                            step_bias[BPE_COPY_BASE_ID as usize + slot] = copy_repeat_penalty;
+                            step_bias[BPE_COPY_BASE_ID as usize + slot] = dyn_copy_pen;
                         }
                     }
                     for (p, &tok) in active.iter().enumerate() {
@@ -1274,7 +1323,7 @@ impl TextVocoder {
                             if tid >= BPE_COPY_BASE_ID as usize
                                 && tid < (BPE_COPY_BASE_ID as usize + c_slots)
                             {
-                                step_bias[tid] = copy_repeat_penalty;
+                                step_bias[tid] = dyn_copy_pen;
                             } else if cfg.repetition_penalty > 1.0
                                 && tid >= 16
                                 && tid < v_size
@@ -1377,6 +1426,78 @@ impl TextVocoder {
                 let mut committed_this_step = 0usize;
                 let mut eos_committed_at: Option<usize> = None;
 
+                let is_copy_tok = |t: u16| -> Option<usize> {
+                    if t >= BPE_COPY_BASE_ID && t < BPE_COPY_BASE_ID + (c_slots as u16) {
+                        Some((t - BPE_COPY_BASE_ID) as usize)
+                    } else {
+                        None
+                    }
+                };
+                let tok_word = |t: u16| -> String {
+                    bpe.decode_with_copy_spans(&[t], copy_spans)
+                        .trim()
+                        .to_ascii_lowercase()
+                };
+                let is_sent_boundary = |t: u16| -> bool {
+                    let s = bpe.decode_with_copy_spans(&[t], copy_spans);
+                    let st = s.trim();
+                    st.ends_with('.') || st.ends_with('!') || st.ends_with('?')
+                };
+                let copy_used_in_clause = |p: usize,
+                                           cslot: usize,
+                                           active_buf: &[u16],
+                                           masked_buf: &[bool],
+                                           step_used_buf: &[bool]|
+                 -> bool {
+                    let target_tid = BPE_COPY_BASE_ID + (cslot as u16);
+                    if max_blocks == 1 {
+                        return step_used_buf[cslot];
+                    }
+                    let mut saw_boundary_left = false;
+                    for j in (0..p).rev() {
+                        if !masked_buf[j] {
+                            if is_sent_boundary(active_buf[j]) {
+                                saw_boundary_left = true;
+                                break;
+                            }
+                            if active_buf[j] == target_tid {
+                                return true;
+                            }
+                        }
+                    }
+                    for j in (p + 1)..blk {
+                        if !masked_buf[j] {
+                            if is_sent_boundary(active_buf[j]) {
+                                break;
+                            }
+                            if active_buf[j] == target_tid {
+                                return true;
+                            }
+                        }
+                    }
+                    if !saw_boundary_left && blk_idx == 0 {
+                        step_used_buf[cslot]
+                    } else {
+                        false
+                    }
+                };
+                let has_adj_word_dup =
+                    |p: usize, t: u16, active_buf: &[u16], masked_buf: &[bool]| -> bool {
+                        if is_dup_exempt(t) {
+                            return false;
+                        }
+                        let cur_w = tok_word(t);
+                        let left_dup = p > 0
+                            && !masked_buf[p - 1]
+                            && (active_buf[p - 1] == t
+                                || (cur_w.len() >= 2 && tok_word(active_buf[p - 1]) == cur_w));
+                        let right_dup = p + 1 < blk
+                            && !masked_buf[p + 1]
+                            && (active_buf[p + 1] == t
+                                || (cur_w.len() >= 2 && tok_word(active_buf[p + 1]) == cur_w));
+                        left_dup || right_dup
+                    };
+
                 for &(pos, tid1, p1, _, tid2, p2) in &cands {
                     if committed_this_step >= commit_n {
                         break;
@@ -1387,26 +1508,9 @@ impl TextVocoder {
                     let mut chosen = tid1;
                     let mut chosen_p = p1;
 
-                    let is_copy_tok = |t: u16| -> Option<usize> {
-                        if t >= BPE_COPY_BASE_ID && t < BPE_COPY_BASE_ID + (c_slots as u16) {
-                            Some((t - BPE_COPY_BASE_ID) as usize)
-                        } else {
-                            None
-                        }
-                    };
-                    let has_adj_dup = |t: u16, active_buf: &[u16], masked_buf: &[bool]| -> bool {
-                        if is_dup_exempt(t) {
-                            return false;
-                        }
-                        let left_dup = pos > 0 && !masked_buf[pos - 1] && active_buf[pos - 1] == t;
-                        let right_dup =
-                            pos + 1 < blk && !masked_buf[pos + 1] && active_buf[pos + 1] == t;
-                        left_dup || right_dup
-                    };
-
-                    // Guard 1: Prevent duplicate Plane-3 [COPY_k] within the same step or utterance.
+                    // Guard 1: Prevent duplicate Plane-3 [COPY_k] within the same sentence/clause.
                     if let Some(cslot) = is_copy_tok(chosen) {
-                        if step_used_copy[cslot] {
+                        if copy_used_in_clause(pos, cslot, &active, &is_masked, &step_used_copy) {
                             if steps_left <= 1 {
                                 chosen = tid2;
                                 chosen_p = p2;
@@ -1415,11 +1519,13 @@ impl TextVocoder {
                             }
                         }
                     }
-                    // Guard 2: Prevent adjacent identical token stutter.
-                    if has_adj_dup(chosen, &active, &is_masked) {
+                    // Guard 2: Prevent adjacent identical token OR normalized-word stutter.
+                    if has_adj_word_dup(pos, chosen, &active, &is_masked) {
                         if steps_left <= 1 {
-                            if !has_adj_dup(tid2, &active, &is_masked)
-                                && is_copy_tok(tid2).is_none_or(|cs| !step_used_copy[cs])
+                            if !has_adj_word_dup(pos, tid2, &active, &is_masked)
+                                && is_copy_tok(tid2).is_none_or(|cs| {
+                                    !copy_used_in_clause(pos, cs, &active, &is_masked, &step_used_copy)
+                                })
                             {
                                 chosen = tid2;
                                 chosen_p = p2;
@@ -1453,14 +1559,9 @@ impl TextVocoder {
                 // Guarantee forward progress if every candidate was skipped by duplicate guards.
                 if committed_this_step == 0 {
                     if let Some(&(pos, tid1, p1, _, tid2, p2)) = cands.first() {
-                        let use_alt = (tid1 >= BPE_COPY_BASE_ID
-                            && tid1 < BPE_COPY_BASE_ID + (c_slots as u16)
-                            && used_copy_slots[(tid1 - BPE_COPY_BASE_ID) as usize])
-                            || (!is_dup_exempt(tid1)
-                                && ((pos > 0 && !is_masked[pos - 1] && active[pos - 1] == tid1)
-                                    || (pos + 1 < blk
-                                        && !is_masked[pos + 1]
-                                        && active[pos + 1] == tid1)));
+                        let use_alt = is_copy_tok(tid1).is_some_and(|cs| {
+                            copy_used_in_clause(pos, cs, &active, &is_masked, &step_used_copy)
+                        }) || has_adj_word_dup(pos, tid1, &active, &is_masked);
                         let (chosen, chosen_p) = if use_alt { (tid2, p2) } else { (tid1, p1) };
                         active[pos] = chosen;
                         is_masked[pos] = false;

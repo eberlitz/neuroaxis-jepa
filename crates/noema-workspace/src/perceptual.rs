@@ -1275,14 +1275,16 @@ impl AudioSpectrogramPipeline {
         if let Some(enc) = self
             .neural
             .as_ref()
-            .filter(|e| e.has_audio() && e.dim() == dim)
+            .filter(|e| (e.has_audio() || e.has_speech_stream()) && e.dim() == dim)
         {
-            if let Some(raw_emb) = enc.encode_waveform(samples, sample_rate)? {
+            if let Some((raw_emb, text, conf)) = enc.encode_and_transcribe_waveform(samples, sample_rate)? {
+                let text_opt = (!text.trim().is_empty() && conf >= 0.35)
+                    .then(|| (LanguageTag::en(), text));
                 return Ok(SensoryFrame {
                     modality,
                     embedding: l2_normalize(&raw_emb),
                     raw_features: None,
-                    text: None,
+                    text: text_opt,
                     salience: 1.0,
                     source_summary: Some(format!("AudioNeural{kind}({meta})")),
                 });

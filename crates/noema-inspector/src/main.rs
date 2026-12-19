@@ -22,15 +22,13 @@ use noema_core::{
 use noema_grounding::{DEFAULT_INTERACTIVE_CONCEPTS, load_or_hydrate_cached_memory};
 use noema_memory::seed_english_lexicon;
 use noema_workspace::{
-    ActiveInferenceMotorController, ActiveInferencePolicy, AudioInputPipeline,
-    AudioSpectrogramPipeline, CognitiveEngine, CognitiveRuntime, ConceptInspection,
-    DaemonMetricSample, DaemonStatus, HostAdapterCache, HostOutputRouterCache,
-    HostSpeechDecoderCache, InputPipeline,
-    IpcClient, IpcSubscription, LanguageOutputPipeline, MotorActuatorOutputPipeline, MotorDecision,
-    NeuralPerceptualEncoders, PolicyConfig, RgbImageFrame, RimConfig, RimSpecialistBank,
-    RuntimeConfig, RuntimeHandle, RuntimeLoopStats, SensorInputPipeline, SensorTelemetryPipeline,
-    SimWorld2D, SyntacticFrameLearner, VisionFileOrFramePipeline, WorkspaceConfig, WorkspaceError,
-    WorkspaceModel, extract_vision_descriptor_96, load_live_session,
+    ActiveInferenceMotorController, AudioInputPipeline, AudioSpectrogramPipeline, CognitiveEngine,
+    CognitiveRuntime, ConceptInspection, DaemonMetricSample, DaemonStatus, HostAdapterCache,
+    InputPipeline, IpcClient, IpcSubscription, LanguageOutputPipeline, MotorActuatorOutputPipeline,
+    MotorDecision, NeuralPerceptualEncoders, RgbImageFrame, RuntimeConfig, RuntimeHandle,
+    RuntimeLoopStats, SensorInputPipeline, SensorTelemetryPipeline, SimWorld2D,
+    VisionFileOrFramePipeline, WorkspaceError,
+    build_configured_engine_from_dir, extract_vision_descriptor_96, load_live_session,
     load_session_neural_state_into_engine, project_perceptual_base, read_metrics_history,
 };
 
@@ -2614,78 +2612,14 @@ fn build_engine(
         }
     };
 
-    let dim = mem.dim();
-    let ws_cfg = WorkspaceConfig {
-        num_slots: 8,
-        dim,
-        memory_decay: 0.05,
-        ..Default::default()
-    };
-    let ws_model = if dim == DEFAULT_CONCEPT_DIM {
-        let p = data_root
-            .join("checkpoints")
-            .join(ckpt_name("workspace_jepa", dim));
-        if p.is_file() {
-            WorkspaceModel::new(&ws_cfg, &infer_device)
-                .load_checkpoint(&p)
-                .map_err(|e| format!("failed loading workspace checkpoint: {e}"))?
-        } else {
-            WorkspaceModel::new(&ws_cfg, &infer_device)
-        }
-    } else {
-        WorkspaceModel::new(&ws_cfg, &infer_device)
-    };
-
-    let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg, device);
-    if dim == DEFAULT_CONCEPT_DIM {
-        let rim_p = data_root
-            .join("checkpoints")
-            .join(ckpt_name("rim_specialists", dim));
-        if rim_p.is_file() {
-            let rim = RimSpecialistBank::new(&RimConfig::for_dim(dim), &infer_device)
-                .load_checkpoint(&rim_p)
-                .map_err(|e| format!("failed loading RIM checkpoint: {e}"))?;
-            engine = engine.with_rim_bank(rim);
-        }
-        let pol_p = data_root
-            .join("checkpoints")
-            .join(ckpt_name("policy", dim));
-        if pol_p.is_file() {
-            let pol = ActiveInferencePolicy::new(&PolicyConfig::for_dim(dim), &infer_device)
-                .load_checkpoint(&pol_p)
-                .map_err(|e| format!("failed loading policy checkpoint: {e}"))?;
-            engine = engine.with_policy(pol);
-        }
-        let speech_p = data_root
-            .join("checkpoints")
-            .join(ckpt_name("speech_decoder", dim));
-        if speech_p.is_file() {
-            let dec = HostSpeechDecoderCache::load_checkpoint(&speech_p, dim, &infer_device)
-                .map_err(|e| format!("failed loading speech decoder checkpoint: {e}"))?;
-            engine = engine.with_speech_decoder(dec);
-        }
-        let router_p = data_root
-            .join("checkpoints")
-            .join(ckpt_name("output_router", dim));
-        if router_p.is_file() {
-            let router = HostOutputRouterCache::load_checkpoint(&router_p, dim, &infer_device)
-                .map_err(|e| format!("failed loading output router checkpoint: {e}"))?;
-            engine = engine.with_output_router(router);
-        }
-    }
-
-    if let Some(learner) = opt_learner {
-        engine = engine.with_frame_learner(learner);
-    } else {
-        let frame_p = data_root
-            .join("checkpoints")
-            .join(format!("frame_learner_{dim}d.json"));
-        if frame_p.is_file() {
-            let fl = SyntacticFrameLearner::load_json(&frame_p)
-                .map_err(|e| format!("failed loading frame learner: {e}"))?;
-            engine = engine.with_frame_learner(fl);
-        }
-    }
+    let mut engine = build_configured_engine_from_dir(
+        mem,
+        &data_root.join("checkpoints"),
+        opt_learner,
+        true,
+        device,
+    )
+    .map_err(|e| format!("failed loading default checkpoints: {e}"))?;
 
     if resumed {
         let _ = load_session_neural_state_into_engine(&mut engine, session_dir)

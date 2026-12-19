@@ -173,4 +173,18 @@ if cache_bench.is_dir():
             link_or_copy(entry, dst)
 PY
 
+mkdir -p "${EVAL_DIR}/mmlu_pro"
+if [[ ! -s "${EVAL_DIR}/mmlu_pro/mmlu_pro_test.jsonl" ]]; then
+    curl -fL "https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro/resolve/main/data/test-00000-of-00001.parquet" -o /tmp/mmlu_pro_test.parquet
+    uvx --from pyarrow python -c "
+import pyarrow.parquet as pq, json
+t = pq.read_table('/tmp/mmlu_pro_test.parquet').to_pylist()
+with open('${EVAL_DIR}/mmlu_pro/mmlu_pro_test.jsonl', 'w') as f:
+    for r in t:
+        f.write(json.dumps(r, ensure_ascii=False) + '\n')
+print(f'[eval] mmlu_pro: {len(t)} test rows')
+"
+    rm -f /tmp/mmlu_pro_test.parquet
+fi
+
 echo "=== Evaluation data ready at ${EVAL_DIR} ==="

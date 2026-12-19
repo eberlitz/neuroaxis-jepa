@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use burn::prelude::*;
 use noema_core::{
     CognitiveAction, ConceptId, DEFAULT_CONCEPT_DIM, EpochTelemetry,
-    LanguageTag, ModalityId, PolicyActionKind, SensoryInput,
+    ExecutionMode, LanguageTag, ModalityId, PolicyActionKind, SensoryInput, TactileSnapshot,
     blend_unit_vecs, deterministic_unit_vec, stable_hash,
 };
 use noema_grounding::DEFAULT_INTERACTIVE_CONCEPTS;
@@ -16,13 +16,14 @@ use noema_ingest::curriculum::discover_curriculum_sources;
 use noema_memory::{WalConfig, seed_english_lexicon};
 use noema_workspace::{
     ActiveInferenceMotorController, AudioBuffer, AudioInputPipeline,
-    AudioSpectrogramPipeline, CognitiveRuntime, DaemonConfig, HostAdapterCache,
+    AudioSpectrogramPipeline, CognitiveRuntime, DaemonConfig, DiscourseIntent, HostAdapterCache,
     InputPipeline, IpcClient,
-    MotorDecision, NeuralPerceptualEncoders,
+    MotorDecision, NeuralPerceptualEncoders, NeuralVoiceSynthesizer,
     NoemaDaemon, NoemaMcpProxy, RgbImageFrame, RuntimeConfig, SensorInputPipeline, SensorRawInput, SensorTelemetryPipeline, SoakConfig,
-    StudyJobKind, StudyJobSpec,
-    UdpSensorMotorBridge, VisionFileOrFramePipeline, VisionInputPipeline, WorkspaceConfig, WorkspaceModel, encode_sensor_packet,
-    motor_packet_from_decision, normalize_utterance_for_engine,
+    StudyJobKind, StudyJobSpec, TactilePipeline,
+    UdpSensorMotorBridge, VisionFileOrFramePipeline, VisionInputPipeline, VoiceProsodyConfig,
+    VoiceSynthesisRequest, WorkspaceConfig, WorkspaceModel, encode_sensor_packet,
+    motor_packet_from_decision, normalize_utterance_for_engine, play_wav_nonblocking,
     read_metrics_history, rgb_frame_from_packet,
     run_soak_campaign, save_live_session, segment_clauses, study_jobs_from_curriculum, train_jepa_steps,
 };
@@ -327,29 +328,117 @@ fn print_telemetry(t: &EpochTelemetry) {
 }
 
 
+fn parse_execution_mode_flag(args: &[String], default_mode: ExecutionMode) -> Result<ExecutionMode, String> {
+    match parse_string_flag(args, "--exec-mode")?.as_deref() {
+        None => Ok(default_mode),
+        Some("realtime") | Some("embodied") | Some("fast") => Ok(ExecutionMode::EmbodiedRealtime),
+        Some("deliberative") | Some("think") => Ok(ExecutionMode::Deliberative),
+        Some(other) => Err(format!(
+            "unknown --exec-mode '{other}' (use realtime|deliberative)"
+        )),
+    }
+}
+
+fn encode_chat_sense_frame(kind: &str, vals: &[f32], dim: usize) -> Result<noema_core::SensoryFrame, String> {
+    match kind.to_ascii_lowercase().as_str() {
+        "audio" => AudioInputPipeline::new()
+            .encode_frame(vals.to_vec(), dim)
+            .map_err(|e| format!("Encode error: {e}")),
+        "sensor" => SensorInputPipeline::sensor()
+            .encode_frame(vals.to_vec(), dim)
+            .map_err(|e| format!("Encode error: {e}")),
+        "motor" => SensorInputPipeline::motor()
+            .encode_frame(vals.to_vec(), dim)
+            .map_err(|e| format!("Encode error: {e}")),
+        "tactile" => {
+            let mut ft = [0.0f32; 6];
+            for (i, &v) in vals.iter().take(6).enumerate() {
+                ft[i] = v;
+            }
+            let peak_f = vals.iter().take(3).fold(0.0f32, |m, v| m.max(v.abs()));
+            let snap = TactileSnapshot {
+                taxels: vec![peak_f; 16],
+                grid_rows: 4,
+                grid_cols: 4,
+                force_torque: ft,
+                slip_estimate: vals.get(6).copied().unwrap_or(0.0).clamp(0.0, 1.0),
+                compliance_estimate: vals.get(7).copied().unwrap_or(0.5).clamp(0.0, 1.0),
+                contact_active: peak_f > 0.05,
+            };
+            Ok(TactilePipeline.encode_snapshot(&snap, None, 0, dim))
+        }
+        "vision" => {
+            let seed = vals.iter().fold(0u64, |acc, v| acc ^ v.to_bits() as u64);
+            let mut dense = vec![0.0f32; dim];
+            for (i, dst) in dense.iter_mut().enumerate() {
+                *dst = vals[i % vals.len()];
+            }
+            let basis = deterministic_unit_vec(seed.wrapping_add(13), dim);
+            let emb = blend_unit_vecs(&[(&dense, 0.65), (&basis, 0.35)], dim);
+            VisionInputPipeline::new()
+                .encode_frame(emb, dim)
+                .map_err(|e| format!("Encode error: {e}"))
+        }
+        other => Err(format!(
+            "Unsupported modality '{other}'. Use audio, sensor, motor, tactile, or vision."
+        )),
+    }
+}
+
+fn speak_chat_reply(
+    voice_synth: Option<&NeuralVoiceSynthesizer>,
+    session_dir: &Path,
+    thought: &noema_core::ThoughtState,
+    spoken_text: &str,
+) {
+    let Some(vs) = voice_synth else {
+        return;
+    };
+    let clean = spoken_text.trim();
+    if clean.is_empty() || thought.is_idle {
+        return;
+    }
+    let speech = vs.synthesize(&VoiceSynthesisRequest {
+        text: clean.to_string(),
+        lang: thought.preferred_lang.clone(),
+        intent: DiscourseIntent::GroundedQaAnswer,
+        affect: thought.telemetry.affect,
+        detail_anchor: None,
+    });
+    if !speech.pcm_f32.is_empty() {
+        let dir = session_dir.join("voice");
+        let _ = fs::create_dir_all(&dir);
+        let wav_path = dir.join(format!("noema_chat_e{}.wav", thought.epoch));
+        if speech.write_wav(&wav_path).is_ok() {
+            let _ = play_wav_nonblocking(&wav_path);
+        }
+    }
+}
+
 fn print_chat_help() {
     println!("Interactive `noema chat` commands:");
-    println!("  <text>                         Send utterance in active language");
-    println!("  /lang en|pt                    Switch active language (recall & response)");
+    println!("  <text>                         Send utterance in active language (ToM/epistemic auto-active)");
+    println!("  /lang <tag>                    Switch active language (e.g. en, pt, es, de)");
     println!("  /idle [N]                      Advance N silent stream ticks (default 1)");
     println!("  /see <concept> [caption...]    Feed visual prototype (and optional text binding in active lang)");
     println!("  /teach <lang> <word> = <en>    Bind foreign word online onto existing English concept");
     println!("  /sleep                         Run 12 Idle ticks to trigger sleep consolidation");
     println!("  /inspect <word>                Inspect concept category, POS, relations & edges");
-    println!("  /sense <audio|sensor|vision> <f1 f2 ...>  Send perceptual frame via modality pipeline");
-    println!("  /see-file <path> [caption]     Decode .png/.jpg image via VisionFileOrFramePipeline");
-    println!("  /hear-file <path>              Decode .wav audio via AudioSpectrogramPipeline");
+    println!("  /sense <audio|sensor|motor|tactile|vision> <f1 f2 ...>  Send perceptual frame");
+    println!("  /see-file <path> [caption]     Decode .png/.jpg image via VisionFileOrFramePipeline + VisionBind");
+    println!("  /hear-file <path>              Decode .wav audio via AudioSpectrogramPipeline + SpeechStream");
     println!("  /telemetry <v1,v2,...>         Send motor/sensor telemetry snapshot/CSV");
+    println!("  /plausibility <premise> | <choice>  Score physical/narrative plausibility (M53a)");
     println!("  /unify <C_id> = <word>         Link nameless/concept ID with word for next sleep unification");
     println!("  /good | /bad                   Reinforce (+) or penalize (-) last policy choice for next sleep");
     println!("  /prefer <ruminate|focus|store|respond>  Teach preferred action on the previous context");
-    println!("  /stats                         Show memory graph, plasticity & engine stats");
-    println!("  /vocoder                       Show native TextVocoder & CodeVocoder status/stats");
+    println!("  /stats                         Show memory graph, Core v3, StasisGate, SelfModel & plasticity stats");
+    println!("  /vocoder                       Show native TextVocoder, CodeVocoder & Core v3 status/stats");
     println!("  /code <rust|python> <goal> | <sym1,sym2> | <template> [| <tests>]  Synthesize AST hole");
     println!("  /repair <rust|python> <goal> | <sym1,sym2> | <code_or_path> [| <tests>]  Auto-repair code");
-    println!("  /save                          Persist live session (memory.cbor + frame_learner.json)");
+    println!("  /save                          Persist live session (memory.cbor, WAL, neural state, learners)");
     println!("  /help                          Show this help");
-    println!("  noema chat [--lang en|pt] [--concepts M]       (default 30,000 cached WordNet concepts)");
+    println!("  Flags: [--lang TAG] [--exec-mode deliberative|realtime] [--no-vocoder] [--no-code-vocoder] [--voice] [--concepts M]");
     println!("  What is <word>? / O que é <palavra>?           Ask relational graph Q&A");
     println!("  What did you see/hear earlier?                 Ask episodic memory recall Q&A");
     println!("  /quit                          Save local session (or detach if --attach) and exit");
@@ -609,8 +698,9 @@ pub(crate) fn run_daemon(args: &[String]) -> Result<(), String> {
     let enable_system1 = !args.iter().any(|a| a == "--no-system1");
     let enable_mic = args.iter().any(|a| a == "--mic");
     let enable_voice = args.iter().any(|a| a == "--voice");
-    let enable_vocoder = args.iter().any(|a| a == "--vocoder");
-    let enable_code_vocoder = args.iter().any(|a| a == "--code-vocoder");
+    let disable_vocoder = args.iter().any(|a| a == "--no-vocoder");
+    let disable_code_vocoder = args.iter().any(|a| a == "--no-code-vocoder");
+    let exec_mode = parse_execution_mode_flag(args, ExecutionMode::EmbodiedRealtime)?;
     let enable_camera = args.iter().any(|a| a == "--cam");
     let camera_device = {
         let mut dev = "/dev/video0".to_string();
@@ -695,12 +785,24 @@ pub(crate) fn run_daemon(args: &[String]) -> Result<(), String> {
 
     let (device, adapter_desc) = init_strix_halo_gpu()?;
     print_hardware_report(&adapter_desc);
-    let (engine, resumed) = load_engine_for_session(&session_dir, starter, max_concepts, device)?;
+    let (engine, resumed) = load_engine_for_session_with_options(
+        &session_dir,
+        starter,
+        max_concepts,
+        device,
+        EngineLoadOptions {
+            prefer_core_v3: true,
+            execution_mode: exec_mode,
+        },
+    )?;
 
     let ckpt_dir = data_root.join("checkpoints");
     let dim = engine.workspace_config().dim;
     let has_vis_enc = ckpt_dir.join(ckpt_name("vision_encoder", dim)).is_file();
     let has_aud_enc = ckpt_dir.join(ckpt_name("audio_encoder", dim)).is_file();
+    let enable_vocoder = !disable_vocoder && ckpt_dir.join(ckpt_name("text_vocoder", dim)).is_file();
+    let enable_code_vocoder =
+        !disable_code_vocoder && ckpt_dir.join(ckpt_name("code_vocoder", dim)).is_file();
     let mut cfg = DaemonConfig::for_paths(session_dir.clone(), socket_path.clone());
     cfg.tick_hz = tick_hz;
     cfg.study_block_items = block_items;
@@ -716,23 +818,32 @@ pub(crate) fn run_daemon(args: &[String]) -> Result<(), String> {
     cfg.enable_system1 = enable_system1;
     cfg.enable_mic = enable_mic;
     cfg.enable_voice_output = enable_voice;
+    cfg.enable_voice_playback = enable_voice;
     cfg.enable_text_vocoder = enable_vocoder;
     cfg.enable_code_vocoder = enable_code_vocoder;
+    cfg.execution_mode = exec_mode;
     cfg.enable_camera = enable_camera;
     cfg.camera_device = camera_device;
     cfg.camera_fps = camera_fps;
     cfg.prefetch_workers = prefetch_workers;
 
     println!(
-        "Starting `noema daemon` (resumed={resumed}, concepts={}, dim={dim}, tick_hz={:.1}, neural_encoders=[vision:{has_vis_enc}, audio:{has_aud_enc}], vocoders=[text:{}, code:{}], interleave={}, dropout={:.2}, host_fast_path={}, prefetch_workers={}, inner_voice={}, talker={})",
+        "Starting `noema daemon` (resumed={resumed}, core={:?}[{}s,{:?}], concepts={}, dim={dim}, tick_hz={:.1}, stasis_gate={}, plausibility={}, encoders=[vis:{has_vis_enc}, aud:{has_aud_enc}], vocoders=[text:{}, code:{}], voice={}, cam={}, mic={}, interleave={}, dropout={:.2}, fast_path={}, inner_voice={}, talker={})",
+        engine.workspace_config().profile,
+        engine.workspace_config().num_slots,
+        engine.execution_mode(),
         engine.memory().concept_count(),
         cfg.tick_hz,
+        engine.has_stasis_gate(),
+        engine.plausibility_scorer().is_some(),
         cfg.enable_text_vocoder,
         cfg.enable_code_vocoder,
+        cfg.enable_voice_output,
+        cfg.enable_camera,
+        cfg.enable_mic,
         cfg.interleave_jobs,
         cfg.modality_dropout_prob,
         cfg.use_host_fast_path,
-        cfg.prefetch_workers,
         cfg.enable_inner_voice,
         cfg.talker_endpoint
             .as_ref()
@@ -888,14 +999,19 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
     let lang_arg = parse_string_flag(args, "--lang")?.unwrap_or_else(|| "en".to_string());
     let talker_endpoint = parse_talker_endpoint_flags(args)?;
     let enable_inner_voice = args.iter().any(|a| a == "--inner-voice");
-    let enable_vocoder = args.iter().any(|a| a == "--vocoder");
-    let enable_code_vocoder = args.iter().any(|a| a == "--code-vocoder");
+    let disable_vocoder = args.iter().any(|a| a == "--no-vocoder");
+    let disable_code_vocoder = args.iter().any(|a| a == "--no-code-vocoder");
+    let explicit_vocoder = args.iter().any(|a| a == "--vocoder");
+    let explicit_code_vocoder = args.iter().any(|a| a == "--code-vocoder");
+    let enable_voice = args.iter().any(|a| a == "--voice");
+    let exec_mode = parse_execution_mode_flag(args, ExecutionMode::Deliberative)?;
     if let Some(socket_arg) = parse_string_flag(args, "--attach")? {
         return run_chat_attached(Path::new(&socket_arg), &lang_arg, talker_endpoint);
     }
     let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
     let starter = args.iter().any(|a| a == "--starter");
     let data_root = default_data_root();
+    let ckpt_dir = data_root.join("checkpoints");
     let session_dir = parse_string_flag(args, "--session")?
         .map(PathBuf::from)
         .unwrap_or_else(|| data_root.join("sessions").join("live"));
@@ -903,11 +1019,21 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
     let (device, adapter_desc) = init_strix_halo_gpu()?;
     print_hardware_report(&adapter_desc);
 
-    let (mut engine, _) = load_engine_for_session(&session_dir, starter, max_concepts, device)?;
+    let (mut engine, _) = load_engine_for_session_with_options(
+        &session_dir,
+        starter,
+        max_concepts,
+        device,
+        EngineLoadOptions {
+            prefer_core_v3: true,
+            execution_mode: exec_mode,
+        },
+    )?;
     engine.set_preferred_lang(LanguageTag::new(&lang_arg));
+    let dim = engine.workspace_config().dim;
     let perceptual_encoders = NeuralPerceptualEncoders::load_from_checkpoint_dir(
-        &data_root.join("checkpoints"),
-        engine.workspace_config().dim,
+        &ckpt_dir,
+        dim,
         engine.device(),
     );
     let mut talker_bridge = talker_endpoint.clone().map(|ep| {
@@ -916,16 +1042,20 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
             ..noema_workspace::LlmTalkerConfig::default()
         })
     });
-    let mut native_vocoder = if enable_vocoder {
+    let text_voc_exists = ckpt_dir.join(ckpt_name("text_vocoder", dim)).is_file();
+    let mut native_vocoder = if !disable_vocoder && (text_voc_exists || explicit_vocoder) {
         match noema_workspace::TextVocoderPipeline::load_from_dir(
             noema_workspace::TextVocoderPipelineConfig::default(),
-            &data_root.join("checkpoints"),
-            engine.workspace_config().dim,
+            &ckpt_dir,
+            dim,
             engine.device().clone(),
         ) {
-            Ok(p) => Some(p),
+            Ok(p) => {
+                p.warmup();
+                Some(p)
+            }
             Err(e) => {
-                println!("Warning: --vocoder requested but failed to load ({e}); using Broca v2 failover.");
+                println!("Warning: TextVocoder failed to load ({e}); using Broca v2 failover.");
                 Some(noema_workspace::TextVocoderPipeline::disconnected(
                     noema_workspace::TextVocoderPipelineConfig::default(),
                     engine.device().clone(),
@@ -949,35 +1079,56 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
     } else {
         None
     };
-    let mut native_code_vocoder = if enable_code_vocoder {
+    let code_voc_exists = ckpt_dir.join(ckpt_name("code_vocoder", dim)).is_file();
+    let mut native_code_vocoder = if !disable_code_vocoder && (code_voc_exists || explicit_code_vocoder) {
         match noema_workspace::CodeVocoderPipeline::load_from_dir(
             noema_workspace::CodeVocoderPipelineConfig::default(),
-            &data_root.join("checkpoints"),
-            engine.workspace_config().dim,
+            &ckpt_dir,
+            dim,
             engine.device().clone(),
         ) {
             Ok(p) => Some(p),
             Err(e) => {
-                println!("Warning: --code-vocoder requested but failed to load ({e}); /code and /repair unavailable.");
+                println!("Warning: CodeVocoder failed to load ({e}); /code and /repair unavailable.");
                 None
             }
         }
     } else {
         None
     };
+    let voice_synth = if enable_voice {
+        Some(NeuralVoiceSynthesizer::load_or_fallback(
+            VoiceProsodyConfig {
+                enable_pw_play: true,
+                output_wav_dir: Some(session_dir.join("voice")),
+                ..VoiceProsodyConfig::default()
+            },
+            &ckpt_dir,
+            engine.device().clone(),
+        ))
+    } else {
+        None
+    };
     println!(
-        "Active language: '{}' | SpeechDecoder: {} | Vocoders(text={}, code={}) | Talker: {} | InnerVoice: {} | NeuralEncoders(vision={}, audio={}) | Session dir: {}",
+        "Active language: '{}' | Core={:?}({}s,{:?}) | Vocoders(text={}, code={}) | Voice={} | StasisGate={} | Plausibility={} | SpeechDecoder={} | Encoders(vision={}, audio={}, cam_bind={}, speech_stream={}) | Talker={} | Session dir: {}",
         engine.preferred_lang(),
-        engine.has_speech_decoder(),
+        engine.workspace_config().profile,
+        engine.workspace_config().num_slots,
+        engine.execution_mode(),
         native_vocoder.as_ref().is_some_and(|v| v.is_loaded()),
         native_code_vocoder.is_some(),
+        voice_synth.as_ref().map_or("off", |v| if v.is_neural_loaded() { "neural" } else { "klatt" }),
+        engine.has_stasis_gate(),
+        engine.plausibility_scorer().is_some(),
+        engine.has_speech_decoder(),
+        perceptual_encoders.has_vision(),
+        perceptual_encoders.has_audio(),
+        perceptual_encoders.has_vision_bind(),
+        perceptual_encoders.has_speech_stream(),
         talker_endpoint
             .as_ref()
             .map(|e| e.describe())
             .unwrap_or_else(|| "none (Broca v2)".to_string()),
-        enable_inner_voice,
-        perceptual_encoders.has_vision(),
-        perceptual_encoders.has_audio(),
         session_dir.display()
     );
     print_chat_help();
@@ -1025,23 +1176,24 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
         if trimmed == "/vocoder" {
             let tv_loaded = native_vocoder.as_ref().is_some_and(|v| v.is_loaded());
             println!(
-                "TextVocoder: {} | CodeVocoder: {} | Core: {:?} ({} slots, {:?})",
-                if tv_loaded { "loaded (BD3-LM)" } else { "off (pass --vocoder)" },
+                "TextVocoder: {} | CodeVocoder: {} | Core: {:?} ({} slots, {:?}, T={})",
+                if tv_loaded { "loaded (BD3-LM)" } else { "off (--no-vocoder or missing ckpt)" },
                 if let Some(ref cv) = native_code_vocoder {
                     let s = cv.stats();
                     format!("loaded (pass={}/{}, repairs={})", s.syntheses_passed, s.syntheses_attempted, s.total_repair_rounds)
                 } else {
-                    "off (pass --code-vocoder)".to_string()
+                    "off (--no-code-vocoder or missing ckpt)".to_string()
                 },
                 engine.workspace_config().profile,
                 engine.workspace_config().num_slots,
                 engine.execution_mode(),
+                engine.last_think_steps(),
             );
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("/code ") {
             let Some(ref mut cv) = native_code_vocoder else {
-                println!("CodeVocoder is disabled. Start with `noema chat --code-vocoder`.");
+                println!("CodeVocoder is disabled or missing checkpoint (remove --no-code-vocoder).");
                 continue;
             };
             let Some(ctx_enc) = engine.contextual_text_encoder() else {
@@ -1071,7 +1223,7 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
         }
         if let Some(rest) = trimmed.strip_prefix("/repair ") {
             let Some(ref mut cv) = native_code_vocoder else {
-                println!("CodeVocoder is disabled. Start with `noema chat --code-vocoder`.");
+                println!("CodeVocoder is disabled or missing checkpoint (remove --no-code-vocoder).");
                 continue;
             };
             let Some(ctx_enc) = engine.contextual_text_encoder() else {
@@ -1119,9 +1271,15 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
             };
             let ps = engine.plasticity_stats();
             println!(
-                "epoch={} | lang={} | concepts={} (nameless={}, merged={}) | synapses={} (mean_deg={:.2}, max_deg={}) | episodes={} | sleep_cycles={} | emergent_cats={} ({}) | dyn_rims={} | plasticity(jepa_upd={}, pol_upd={}, pend_fb={})",
+                "epoch={} | lang={} | core={:?}({}s,{:?},T={}) | stasis={} | plaus={} | concepts={} (nameless={}, merged={}) | synapses={} (mean_deg={:.2}, max_deg={}) | episodes={} (chapters={}) | sleep_cycles={} | emergent_cats={} ({}) | dyn_rims={} | self_calib={:.3} | plasticity(jepa_upd={}, pol_upd={}, pend_fb={})",
                 engine.epoch(),
                 engine.preferred_lang(),
+                engine.workspace_config().profile,
+                engine.workspace_config().num_slots,
+                engine.execution_mode(),
+                engine.last_think_steps(),
+                engine.has_stasis_gate(),
+                engine.plausibility_scorer().is_some(),
                 m.concept_count(),
                 m.nameless_concept_count(),
                 m.merged_alias_count(),
@@ -1129,14 +1287,31 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
                 m.mean_synapse_degree(),
                 m.max_synapse_degree(),
                 m.episode_count(),
+                m.episodic_chapters().len(),
                 engine.sleep_cycles(),
                 m.emergent_categories().len(),
                 ec_summary,
                 engine.dynamic_specialist_count(),
+                engine.self_model().calibration_metrics().ece,
                 ps.jepa_updates,
                 ps.policy_updates,
                 ps.pending_explicit_feedback
             );
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/plausibility ") {
+            let Some((premise, choice)) = rest.split_once('|').map(|(a, b)| (a.trim(), b.trim())) else {
+                println!("Usage: /plausibility <premise> | <choice>");
+                continue;
+            };
+            if premise.is_empty() || choice.is_empty() {
+                println!("Usage: /plausibility <premise> | <choice>");
+                continue;
+            }
+            match engine.score_plausibility(premise, choice) {
+                Some(score) => println!("Plausibility score: {score:+.4} ({})", if score >= 0.0 { "plausible" } else { "implausible" }),
+                None => println!("PlausibilityScorer or ContextualTextEncoder is not loaded."),
+            }
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("/see-file ") {
@@ -1226,7 +1401,7 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
         if let Some(rest) = trimmed.strip_prefix("/sense ") {
             let mut toks = rest.split_whitespace();
             let Some(kind) = toks.next() else {
-                println!("Usage: /sense <audio|sensor|vision> <f1 f2 ...>");
+                println!("Usage: /sense <audio|sensor|motor|tactile|vision> <f1 f2 ...>");
                 continue;
             };
             let vals: Vec<f32> = toks.filter_map(|s| s.parse::<f32>().ok()).collect();
@@ -1235,26 +1410,7 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
                 continue;
             }
             let dim = engine.workspace_config().dim;
-            let frame_res = match kind.to_ascii_lowercase().as_str() {
-                "audio" => AudioInputPipeline::new().encode_frame(vals, dim),
-                "sensor" => SensorInputPipeline::sensor().encode_frame(vals, dim),
-                "motor" => SensorInputPipeline::motor().encode_frame(vals, dim),
-                "vision" => {
-                    let seed = vals.iter().fold(0u64, |acc, v| acc ^ v.to_bits() as u64);
-                    let mut dense = vec![0.0f32; dim];
-                    for (i, dst) in dense.iter_mut().enumerate() {
-                        *dst = vals[i % vals.len()];
-                    }
-                    let basis = deterministic_unit_vec(seed.wrapping_add(13), dim);
-                    let emb = blend_unit_vecs(&[(&dense, 0.65), (&basis, 0.35)], dim);
-                    VisionInputPipeline::new().encode_frame(emb, dim)
-                }
-                other => {
-                    println!("Unsupported modality '{other}'. Use audio, sensor, motor, or vision.");
-                    continue;
-                }
-            };
-            match frame_res {
+            match encode_chat_sense_frame(kind, &vals, dim) {
                 Ok(frame) => {
                     let t = engine
                         .step(SensoryInput::PerceptualFrame(frame))
@@ -1262,7 +1418,7 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
                     dirty = true;
                     print_telemetry(&t);
                 }
-                Err(e) => println!("Encode error: {e}"),
+                Err(msg) => println!("{msg}"),
             }
             continue;
         }
@@ -1525,6 +1681,13 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
             Some(t)
         };
         if let Some(tel) = last_tel {
+            let mut spoken_reply = tel
+                .actions
+                .iter()
+                .find_map(|a| match a {
+                    CognitiveAction::EmitConceptualResponse { summary, .. } => Some(summary.clone()),
+                    _ => None,
+                });
             let thought = noema_core::ThoughtState {
                 epoch: tel.epoch,
                 elapsed_ms: 0,
@@ -1552,6 +1715,9 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
                         "  [{tag} {:.0}ms]{fb}: {}",
                         out.latency_ms, out.text
                     );
+                    if !out.text.trim().is_empty() {
+                        spoken_reply = Some(out.text.clone());
+                    }
                 }
             }
             if let Some(ref mut tb) = talker_bridge {
@@ -1567,7 +1733,13 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
                         "  [Talker/{:?} {:.0}ms]{fb}: {}",
                         out.source, out.latency_ms, out.text
                     );
+                    if !out.text.trim().is_empty() {
+                        spoken_reply = Some(out.text.clone());
+                    }
                 }
+            }
+            if let Some(ref reply_txt) = spoken_reply {
+                speak_chat_reply(voice_synth.as_ref(), &session_dir, &thought, reply_txt);
             }
             if let Some(ref mut iv) = inner_voice_loop {
                 iv.output_mut().observe_external_stimulus();
@@ -1627,8 +1799,17 @@ fn run_chat_attached(
     });
 
     println!(
-        "Attached to `noema daemon` at {} | session={} | epoch={} | concepts={} | sleep_cycles={} | pending_jobs={} | talker={} | neural_encoders(vision={}, audio={}) | rss={:.1}MiB | vram={:.2}MiB",
+        "Attached to `noema daemon` at {} | Core={:?}({}s,{:?}) | Vocoders(text={}, code={}) | Encoders(vision={}, audio={}, cam_bind={}, speech_stream={}) | session={} | epoch={} | concepts={} | sleep_cycles={} | pending_jobs={} | talker={} | rss={:.1}MiB | vram={:.2}MiB",
         socket_path.display(),
+        status.engine.workspace_profile,
+        status.engine.num_slots,
+        status.engine.execution_mode,
+        status.enable_text_vocoder,
+        status.enable_code_vocoder || status.engine.has_code_vocoder,
+        perceptual_encoders.has_vision(),
+        perceptual_encoders.has_audio(),
+        perceptual_encoders.has_vision_bind(),
+        perceptual_encoders.has_speech_stream(),
         status.session_dir,
         status.engine.epoch,
         status.engine.concepts,
@@ -1638,8 +1819,6 @@ fn run_chat_attached(
             .as_ref()
             .map(|e| e.describe())
             .unwrap_or_else(|| "none (Broca v2)".to_string()),
-        perceptual_encoders.has_vision(),
-        perceptual_encoders.has_audio(),
         status.rss_mib,
         status.engine.vram_mib,
     );
@@ -2058,7 +2237,7 @@ fn run_chat_attached(
         if let Some(rest) = trimmed.strip_prefix("/sense ") {
             let mut toks = rest.split_whitespace();
             let Some(kind) = toks.next() else {
-                println!("Usage: /sense <audio|sensor|vision> <f1 f2 ...>");
+                println!("Usage: /sense <audio|sensor|motor|tactile|vision> <f1 f2 ...>");
                 continue;
             };
             let vals: Vec<f32> = toks.filter_map(|s| s.parse::<f32>().ok()).collect();
@@ -2066,33 +2245,14 @@ fn run_chat_attached(
                 println!("Provide numeric feature values after modality name.");
                 continue;
             }
-            let frame_res = match kind.to_ascii_lowercase().as_str() {
-                "audio" => AudioInputPipeline::new().encode_frame(vals, dim),
-                "sensor" => SensorInputPipeline::sensor().encode_frame(vals, dim),
-                "motor" => SensorInputPipeline::motor().encode_frame(vals, dim),
-                "vision" => {
-                    let seed = vals.iter().fold(0u64, |acc, v| acc ^ v.to_bits() as u64);
-                    let mut dense = vec![0.0f32; dim];
-                    for (i, dst) in dense.iter_mut().enumerate() {
-                        *dst = vals[i % vals.len()];
-                    }
-                    let basis = deterministic_unit_vec(seed.wrapping_add(13), dim);
-                    let emb = blend_unit_vecs(&[(&dense, 0.65), (&basis, 0.35)], dim);
-                    VisionInputPipeline::new().encode_frame(emb, dim)
-                }
-                other => {
-                    println!("Unsupported modality '{other}'.");
-                    continue;
-                }
-            };
-            match frame_res {
+            match encode_chat_sense_frame(kind, &vals, dim) {
                 Ok(frame) => {
                     let t = client
                         .step_and_wait(SensoryInput::PerceptualFrame(frame))
                         .map_err(|e| format!("sense error: {e}"))?;
                     print_telemetry(&t.telemetry);
                 }
-                Err(e) => println!("Encode error: {e}"),
+                Err(msg) => println!("{msg}"),
             }
             continue;
         }
@@ -2130,13 +2290,35 @@ fn run_chat_attached(
             continue;
         }
 
-        let t = client
-            .step_and_wait(SensoryInput::Utterance {
-                lang: cur_lang.clone(),
-                text: trimmed.to_string(),
-            })
-            .map_err(|e| format!("step failed: {e}"))?;
+        let norm = normalize_utterance_for_engine(trimmed, &cur_lang);
+        let clauses = segment_clauses(&norm.normalized);
+        let t = if clauses.len() > 1 {
+            client
+                .step_paragraph_and_wait(cur_lang.clone(), trimmed.to_string())
+                .map_err(|e| format!("paragraph step failed: {e}"))?
+        } else {
+            client
+                .step_and_wait(SensoryInput::Utterance {
+                    lang: cur_lang.clone(),
+                    text: trimmed.to_string(),
+                })
+                .map_err(|e| format!("step failed: {e}"))?
+        };
         print_telemetry(&t.telemetry);
+        if let Ok(Some(voc)) = client.latest_vocoder_output() {
+            if voc.epoch == t.telemetry.epoch && !voc.text.trim().is_empty() {
+                let fb = voc
+                    .fallback_reason
+                    .as_deref()
+                    .map(|r| format!(" [fallback: {r}]"))
+                    .unwrap_or_default();
+                let tag = match voc.source {
+                    noema_core::TalkerSource::NativeVocoder => "vocoder",
+                    _ => "broca",
+                };
+                println!("  [{tag} {:.0}ms]{fb}: {}", voc.latency_ms, voc.text);
+            }
+        }
         if let Some(ref mut tb) = talker_bridge {
             if let Some(out) = tb.verbalize_thought(&t) {
                 let fb = out

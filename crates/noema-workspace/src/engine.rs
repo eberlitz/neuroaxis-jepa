@@ -5,14 +5,14 @@ use std::collections::HashMap;
 use burn::prelude::*;
 use burn::tensor::TensorData;
 use noema_core::{
-    ACTION_COND_DIM, CognitiveAction, ConceptId, DT_COND_DIM, EpochTelemetry, LanguageTag,
-    MAX_SENSORY_ENTITIES, ModalityId, MotorCommand, NUM_FUTURE_BRANCHES, NmiReason, NmiSignal,
-    PartOfSpeech, PolicyActionKind, S1Observation, SemanticRelationKind, SensoryFrame,
+    ACTION_COND_DIM, CognitiveAction, ConceptId, DT_COND_DIM, DecoderChannelKind, EpochTelemetry,
+    LanguageTag, MAX_SENSORY_ENTITIES, ModalityId, MotorCommand, NUM_FUTURE_BRANCHES, NmiReason,
+    NmiSignal, PartOfSpeech, PolicyActionKind, S1Observation, SemanticRelationKind, SensoryFrame,
     SensoryInput, SkillId, SpecialistKind, blend_unit_vecs, cosine_similarity, current_unix_secs,
     encode_dt_features, encode_motor_action_cond, exponential_decay_factor, l2_distance, l2_norm,
     l2_normalize, tokenize_words,
 };
-use noema_grounding::ContextualTextEncoder;
+use noema_grounding::{ContextualTextEncoder, PlausibilityScorer};
 use noema_memory::{AssociativeMemory, RelationSource, SleepConfig};
 
 use crate::audio_spatial::{
@@ -73,6 +73,7 @@ struct HostStepFastPath {
     model: WorkspaceModel,
     rim_pool: DynamicRimPool,
     policy: ActiveInferencePolicy,
+    stasis_gate: Option<crate::jepa_geom::StasisGateModule>,
     rim_slot_gate_mat: Tensor<2>,
     slots: Tensor<2>,
     rim_states: Tensor<2>,
@@ -191,6 +192,8 @@ pub struct CognitiveEngine {
     pending_micro_adapt_pairs: HashMap<ModalityId, Vec<MicroAdaptSample>>,
     s1_nmi_handled: u64,
     contextual_text: Option<ContextualTextEncoder>,
+    stasis_gate: Option<crate::jepa_geom::StasisGateModule>,
+    plausibility_scorer: Option<PlausibilityScorer>,
     text_detail_bank: TextDetailBank,
     text_focus_activations: u64,
     pending_clarification: Option<PendingClarification>,
@@ -317,6 +320,8 @@ impl CognitiveEngine {
             pending_micro_adapt_pairs: HashMap::new(),
             s1_nmi_handled: 0,
             contextual_text: None,
+            stasis_gate: None,
+            plausibility_scorer: None,
             text_detail_bank: TextDetailBank::new(DEFAULT_TEXT_DETAIL_CAPACITY),
             text_focus_activations: 0,
             pending_clarification: None,
@@ -346,6 +351,10 @@ impl CognitiveEngine {
             model: self.model.clone().valid().to_device(&cpu),
             rim_pool: self.rim_pool.clone_for_inference_device(&cpu),
             policy: self.policy.clone().valid().to_device(&cpu),
+            stasis_gate: self
+                .stasis_gate
+                .as_ref()
+                .map(|sg| sg.clone().valid().to_device(&cpu)),
             rim_slot_gate_mat,
             slots: self.slots.clone().to_device(&cpu),
             rim_states: self.rim_states.clone().to_device(&cpu),
@@ -527,6 +536,63 @@ impl CognitiveEngine {
 
     pub fn contextual_text_encoder(&self) -> Option<&ContextualTextEncoder> {
         self.contextual_text.as_ref()
+    }
+
+    /// Attaches an additive causal-geometric [`StasisGateModule`] (`M59`, `stasis_gate_512d.bpk`).
+    pub fn with_stasis_gate(mut self, gate: crate::jepa_geom::StasisGateModule) -> Self {
+        self.stasis_gate = Some(gate.valid().to_device(&self.device));
+        self.refresh_host_fast_path_if_enabled();
+        self
+    }
+
+    pub fn has_stasis_gate(&self) -> bool {
+        self.stasis_gate.is_some()
+    }
+
+    /// Attaches a trained commonsense [`PlausibilityScorer`] (`M53a`, `plausibility_512d.bpk`).
+    pub fn with_plausibility_scorer(mut self, scorer: PlausibilityScorer) -> Self {
+        self.plausibility_scorer = Some(scorer.valid().to_device(&self.device));
+        self
+    }
+
+    pub fn has_plausibility_scorer(&self) -> bool {
+        self.plausibility_scorer.is_some()
+    }
+
+    pub fn plausibility_scorer(&self) -> Option<&PlausibilityScorer> {
+        self.plausibility_scorer.as_ref()
+    }
+
+    /// Scores how plausible `choice` is as a consequence of `premise` in `[-1.0, 1.0]`.
+    pub fn score_plausibility(&self, premise: &str, choice: &str) -> Option<f32> {
+        let scorer = self.plausibility_scorer.as_ref()?;
+        let enc = self.contextual_text.as_ref()?;
+        let combined = format!("{} {}", premise.trim(), choice.trim());
+        let lang = &self.preferred_lang;
+        let vecs = enc
+            .encode_sentences_with_lookup(
+                &[premise.to_string(), choice.to_string(), combined],
+                |w| {
+                    self.memory
+                        .resolve_lexeme(lang, w)
+                        .first()
+                        .and_then(|&(c, _)| self.memory.concept_embedding(self.memory.canonical_id(c)))
+                },
+                &self.device,
+            )
+            .ok()?;
+        if vecs.len() < 3 {
+            return None;
+        }
+        scorer
+            .score_pairs_batch(
+                &vecs[0..1],
+                &vecs[1..2],
+                &vecs[2..3],
+                &self.device,
+            )
+            .ok()
+            .and_then(|v| v.into_iter().next())
     }
 
     /// Returns the detached Plane-3 verbatim [`TextDetailBank`] (`M41`).
@@ -2033,6 +2099,38 @@ impl CognitiveEngine {
                     syntactic_vec = blend_unit_vecs(&vec_parts, dim);
                     unknown_ratio = 0.0;
                     qa_answer = Some(vqa);
+                } else if let Some(tom_ans) = self.answer_tom_query(lang, &resolved_text) {
+                    let mut act = Vec::new();
+                    if let Some(c) = tom_ans.answer_concept {
+                        act.push((c, 1.0));
+                        direct_active.push((c, 1.0));
+                    }
+                    if let Some(emb) = tom_ans
+                        .answer_concept
+                        .and_then(|c| self.memory.concept_embedding(c))
+                    {
+                        syntactic_vec = l2_normalize(emb);
+                    }
+                    unknown_ratio = 0.0;
+                    qa_answer = Some(MemoryQaResult {
+                        kind: crate::qa::MemoryQueryKind::RecallEpisodic {
+                            modality_filter: Some(ModalityId::text()),
+                        },
+                        answer: match tom_ans.decision.action {
+                            noema_core::KnowDoAbstain::Answer => tom_ans.answer_surface,
+                            noema_core::KnowDoAbstain::ReCheck => format!(
+                                "uncertain ({}): {}",
+                                tom_ans.decision.reason, tom_ans.answer_surface
+                            ),
+                            noema_core::KnowDoAbstain::Abstain => format!(
+                                "I cannot confirm that reliably ({}).",
+                                tom_ans.decision.reason
+                            ),
+                        },
+                        active_concepts: act,
+                        target_concept: tom_ans.answer_concept,
+                        grounded: matches!(tom_ans.decision.action, noema_core::KnowDoAbstain::Answer),
+                    });
                 } else if let Some(qa) = try_answer_memory_query_with_grammar(
                     &self.memory,
                     lang,
@@ -2185,6 +2283,14 @@ impl CognitiveEngine {
                                 syntactic_vec = blend_unit_vecs(&vec_parts, dim);
                             }
                         }
+                    }
+                    if !self.corpus_study_mode && !is_inner_voice_tick {
+                        let _ = crate::tom::ingest_epistemic_sentence(
+                            &mut self.memory,
+                            lang,
+                            &resolved_text,
+                            self.epoch,
+                        );
                     }
                 }
             }
@@ -3216,6 +3322,7 @@ impl CognitiveEngine {
                 step_model,
                 step_rim_pool,
                 step_policy,
+                step_stasis_gate,
                 step_gate_mat,
                 step_slots,
                 step_rim_states,
@@ -3225,6 +3332,7 @@ impl CognitiveEngine {
                     &hfp.model,
                     &hfp.rim_pool,
                     &hfp.policy,
+                    hfp.stasis_gate.as_ref(),
                     &hfp.rim_slot_gate_mat,
                     &hfp.slots,
                     &hfp.rim_states,
@@ -3235,6 +3343,7 @@ impl CognitiveEngine {
                     &self.model,
                     &self.rim_pool,
                     &self.policy,
+                    self.stasis_gate.as_ref(),
                     &self.rim_slot_gate_mat,
                     &self.slots,
                     &self.rim_states,
@@ -3259,7 +3368,7 @@ impl CognitiveEngine {
             let (next_rim_states, workspace_write, sparse_weights) =
                 step_rim_pool.forward_step_single(
                     step_rim_states.clone(),
-                    sensory_t,
+                    sensory_t.clone(),
                     memory_t.clone(),
                     context_t,
                     &sp_inputs,
@@ -3310,8 +3419,8 @@ impl CognitiveEngine {
                         sensory_entities_t,
                         None,
                         effective_memory_t,
-                        action_cond_t,
-                        dt_cond_t,
+                        action_cond_t.clone(),
+                        dt_cond_t.clone(),
                         slot_bias_delta,
                         1,
                         self.deliberative_max_think_steps,
@@ -3331,13 +3440,35 @@ impl CognitiveEngine {
                         sensory_entities_t,
                         None,
                         effective_memory_t,
-                        action_cond_t,
-                        dt_cond_t,
+                        action_cond_t.clone(),
+                        dt_cond_t.clone(),
                         slot_bias_delta,
                     );
                     (ns, np, npb, nc, ed, 1usize)
                 };
             self.last_think_steps = think_used;
+            let next_pred = if let (Some(sg), Some(act_t)) = (step_stasis_gate, action_cond_t) {
+                if sg.dim() == dim {
+                    let s_ctrl = crate::model::l2_normalize_rows(
+                        WorkspaceModel::controllable_slot_summary(
+                            &next_slots.clone().unsqueeze_dim::<3>(0),
+                        ) + sensory_t.clone(),
+                        dim,
+                    );
+                    let sg_dt = dt_cond_t.unwrap_or_else(|| {
+                        Tensor::<2>::from_data(
+                            TensorData::new(encode_dt_features(1.0).to_vec(), [1, DT_COND_DIM]),
+                            step_device,
+                        )
+                    });
+                    sg.blend_prediction(sensory_t, s_ctrl, next_pred, act_t, sg_dt)
+                        .0
+                } else {
+                    next_pred
+                }
+            } else {
+                next_pred
+            };
 
             let cue_t = Tensor::<2>::from_data(
                 TensorData::new(policy_cues.to_vec().to_vec(), [1, POLICY_CUE_DIM]),
@@ -3802,7 +3933,25 @@ impl CognitiveEngine {
             self.last_sleep_unix_secs = now_unix_secs;
         }
 
-        let router_gates = if let Some(ref router) = self.output_router {
+        let did_sleep = actions.iter().any(|a| {
+            matches!(
+                a,
+                CognitiveAction::ConsolidateSleep { .. }
+                    | CognitiveAction::ConsolidateNeuralWeights { .. }
+                    | CognitiveAction::ConsolidatePerceptualAdapter { .. }
+            )
+        });
+        let has_spoken_action = !is_idle
+            && !did_sleep
+            && !is_inner_voice_tick
+            && actions.iter().any(|a| {
+                matches!(
+                    a,
+                    CognitiveAction::EmitConceptualResponse { .. }
+                        | CognitiveAction::AskQuestion { .. }
+                )
+            });
+        let mut router_gates = if let Some(ref router) = self.output_router {
             router
                 .infer(
                     &self.cached_workspace_summary,
@@ -3816,10 +3965,49 @@ impl CognitiveEngine {
         } else {
             Vec::new()
         };
-
-        let did_sleep = actions
-            .iter()
-            .any(|a| matches!(a, CognitiveAction::ConsolidateSleep { .. }));
+        if has_spoken_action {
+            let speech_in_top2 = router_gates
+                .iter()
+                .filter(|(k, _)| *k != DecoderChannelKind::Silent)
+                .take(2)
+                .any(|(k, p)| {
+                    *p >= 0.25
+                        && matches!(
+                            k,
+                            DecoderChannelKind::BrocaSpeech
+                                | DecoderChannelKind::LlmTalker
+                                | DecoderChannelKind::TextVocoder
+                                | DecoderChannelKind::AudioSpeech
+                        )
+                });
+            let silent_suppresses = router_gates
+                .first()
+                .is_some_and(|(k, p)| *k == DecoderChannelKind::Silent && *p >= 0.55);
+            if router_gates.is_empty() || silent_suppresses || !speech_in_top2 {
+                let target_prob = (prob_of(PolicyActionKind::EmitConceptualResponse) * 0.85)
+                    .clamp(0.45, 0.90);
+                router_gates.retain(|(k, _)| *k != DecoderChannelKind::BrocaSpeech);
+                if silent_suppresses {
+                    for (k, p) in &mut router_gates {
+                        if *k == DecoderChannelKind::Silent && *p >= 0.50 {
+                            *p = 0.20;
+                        }
+                    }
+                }
+                let other_sum: f32 = router_gates.iter().map(|(_, p)| (*p).max(0.0)).sum();
+                if other_sum > 1e-6 {
+                    let scale = (1.0 - target_prob) / other_sum;
+                    for (_, p) in &mut router_gates {
+                        *p = (*p).max(0.0) * scale;
+                    }
+                }
+                router_gates.push((DecoderChannelKind::BrocaSpeech, target_prob));
+                router_gates.sort_by(|a, b| {
+                    b.1.total_cmp(&a.1)
+                        .then_with(|| a.0.index().cmp(&b.0.index()))
+                });
+            }
+        }
         let ext_hazard = std::mem::take(&mut self.pending_hazard_contact);
         let ext_goal = std::mem::take(&mut self.pending_goal_progress);
         let ext_emp = self.pending_empowerment;

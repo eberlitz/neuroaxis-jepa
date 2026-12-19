@@ -133,6 +133,7 @@ pub enum IpcRequest {
         test_harness: String,
     },
     GetLatestCameraFrame,
+    GetLatestVocoderOutput,
     Shutdown,
 }
 
@@ -166,6 +167,7 @@ pub enum IpcResponse {
         telemetry: CameraTelemetrySnapshot,
         png_base64: Option<String>,
     },
+    VocoderOutput(Option<noema_core::TalkerOutput>),
     Error { message: String },
 }
 
@@ -831,6 +833,19 @@ fn handle_rpc_request(
                 message: "daemon shared state lock poisoned".to_string(),
             },
         },
+        IpcRequest::GetLatestVocoderOutput => match shared.lock() {
+            Ok(guard) => {
+                let out = guard
+                    .latest_vocoder_slot
+                    .lock()
+                    .ok()
+                    .and_then(|v| v.clone());
+                IpcResponse::VocoderOutput(out)
+            }
+            Err(_) => IpcResponse::Error {
+                message: "daemon shared state lock poisoned".to_string(),
+            },
+        },
         IpcRequest::Shutdown => IpcResponse::Ok,
     }
 }
@@ -1359,6 +1374,17 @@ impl IpcClient {
             } => Ok((telemetry, png_base64)),
             other => Err(WorkspaceError::Store(format!(
                 "unexpected latest_camera_frame reply: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn latest_vocoder_output(
+        &self,
+    ) -> Result<Option<noema_core::TalkerOutput>, WorkspaceError> {
+        match self.request(&IpcRequest::GetLatestVocoderOutput)? {
+            IpcResponse::VocoderOutput(out) => Ok(out),
+            other => Err(WorkspaceError::Store(format!(
+                "unexpected latest_vocoder_output reply: {other:?}"
             ))),
         }
     }

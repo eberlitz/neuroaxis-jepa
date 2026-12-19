@@ -1036,6 +1036,24 @@ fn encode_esc50_targets(
 }
 
 
+/// Copies an existing checkpoint into `<data_root>/checkpoints_prev/<unix_secs>_<filename>`
+/// before it is overwritten (best-effort; copy errors are ignored).
+fn backup_existing_checkpoint(data_root: &std::path::Path, ckpt: &std::path::Path) {
+    if !ckpt.is_file() {
+        return;
+    }
+    let Some(name) = ckpt.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let dir = data_root.join("checkpoints_prev");
+    let _ = fs::create_dir_all(&dir);
+    let _ = fs::copy(ckpt, dir.join(format!("{secs}_{name}")));
+}
+
 fn encode_flickr_u8_pairs(
     grounding_model: &ConceptualGroundingModel,
     recs: &[noema_workspace::FlickrImageRecord],
@@ -1073,14 +1091,17 @@ fn encode_flickr_u8_pairs(
 
 pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
     use noema_workspace::{
-        Flickr30kDataset, SpeechCommandsDataset, coalign_multimodal_encoders_m28,
-        evaluate_audio_subset, train_audio_encoder_joint, train_vision_encoder_u8,
+        Cc3mTarDataset, Flickr30kDataset, SpeechCommandsDataset, VisualGenomeDataset,
+        coalign_multimodal_encoders_m28, compute_coco_val_dhashes, evaluate_audio_subset,
+        train_audio_encoder_joint, train_vision_encoder_u8,
     };
 
     let vision_epochs = parse_usize_flag(args, "--vision-epochs", 16)?;
     let audio_epochs = parse_usize_flag(args, "--audio-epochs", 30)?;
     let coalign_epochs = parse_usize_flag(args, "--coalign-epochs", 8)?;
     let max_flickr = parse_usize_flag(args, "--max-flickr", 24_000)?;
+    let max_cc3m = parse_usize_flag(args, "--max-cc3m", 0)?;
+    let max_vg = parse_usize_flag(args, "--max-vg", 0)?;
     let max_speech_per_class = parse_usize_flag(args, "--max-speech-per-class", 250)?;
     let audio_only = args.iter().any(|a| a == "--audio-only");
     let vision_only = args.iter().any(|a| a == "--vision-only");
@@ -1117,11 +1138,41 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
         let t_fl = Instant::now();
         let flickr = Flickr30kDataset::load(&datasets_dir, max_flickr, 1014, 1000)
             .map_err(|e| format!("Flickr30k load failed: {e}"))?;
-        let flickr_train_pairs = encode_flickr_u8_pairs(&grounding_model, &flickr.train, &infer_device)?;
-        let flickr_val_pairs = encode_flickr_u8_pairs(&grounding_model, &flickr.val, &infer_device)?;
+        let mut flickr_train_pairs = encode_flickr_u8_pairs(&grounding_model, &flickr.train, &infer_device)?;
+        let mut flickr_val_pairs = encode_flickr_u8_pairs(&grounding_model, &flickr.val, &infer_device)?;
+
+        let coco_val_dir = data_root.join("eval").join("coco2017").join("val2017");
+        let coco_val_hashes = compute_coco_val_dhashes(&coco_val_dir);
+        if max_cc3m > 0 {
+            let cc3m_recs = Cc3mTarDataset::load(&datasets_dir, max_cc3m, &coco_val_hashes)
+                .map_err(|e| format!("CC3M load failed: {e}"))?;
+            if !cc3m_recs.is_empty() {
+                let cc3m_n = cc3m_recs.len();
+                let cc3m_pairs = encode_flickr_u8_pairs(&grounding_model, &cc3m_recs, &infer_device)?;
+                flickr_train_pairs.extend(cc3m_pairs);
+                println!("Added {cc3m_n} deduplicated CC3M pairs (coco_val_hashes={}).", coco_val_hashes.len());
+            }
+        }
+        if max_vg > 0 {
+            let vg_recs = VisualGenomeDataset::load(&datasets_dir, max_vg, 2, &coco_val_hashes)
+                .map_err(|e| format!("Visual Genome load failed: {e}"))?;
+            if !vg_recs.is_empty() {
+                let vg_n = vg_recs.len();
+                let vg_pairs = encode_flickr_u8_pairs(&grounding_model, &vg_recs, &infer_device)?;
+                flickr_train_pairs.extend(vg_pairs);
+                println!("Added {vg_n} deduplicated Visual Genome (whole + region crop) pairs.");
+            }
+        }
+        if flickr_val_pairs.is_empty() && flickr_train_pairs.len() > 100 {
+            let holdout = 1000.min(flickr_train_pairs.len() / 10);
+            let split_at = flickr_train_pairs.len() - holdout;
+            flickr_val_pairs = flickr_train_pairs.split_off(split_at);
+        }
+
         println!(
-            "Flickr30k ready in {:.2}s: {} train / {} val / {} test photos (ZERO COCO images in training).",
+            "Vision train ready in {:.2}s: {} total train pairs ({} Flickr + CC3M/VG) / {} val / {} test photos (ZERO COCO val images).",
             t_fl.elapsed().as_secs_f64(),
+            flickr_train_pairs.len(),
             flickr.train.len(),
             flickr.val.len(),
             flickr.test.len()
@@ -1165,6 +1216,7 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("M28 vision training failed: {e}"))?;
         drop(flickr_train_pairs);
         drop(flickr_val_pairs);
+        backup_existing_checkpoint(&data_root, &vision_ckpt);
         vis_trained
             .save_checkpoint(&vision_ckpt)
             .map_err(|e| format!("save vision encoder failed: {e}"))?;
@@ -1272,6 +1324,7 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
         },
     )
     .map_err(|e| format!("M28 joint audio training failed: {e}"))?;
+    backup_existing_checkpoint(&data_root, &audio_ckpt);
     aud_trained
         .save_checkpoint(&audio_ckpt)
         .map_err(|e| format!("save audio encoder failed: {e}"))?;
@@ -1391,6 +1444,9 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
             );
         } else {
             grounding_model.definition = co_def;
+            backup_existing_checkpoint(&data_root, &ground_ckpt);
+            backup_existing_checkpoint(&data_root, &vision_ckpt);
+            backup_existing_checkpoint(&data_root, &audio_ckpt);
             grounding_model
                 .save_checkpoint(&ground_ckpt)
                 .map_err(|e| format!("save co-aligned grounding checkpoint failed: {e}"))?;

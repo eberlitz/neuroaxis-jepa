@@ -42,6 +42,14 @@ pub struct McqBenchStats {
     pub used_plausibility_head: bool,
     #[serde(default)]
     pub used_jepa2_deliberation: bool,
+    #[serde(default)]
+    pub in_ontology_count: usize,
+    #[serde(default)]
+    pub in_ontology_correct: usize,
+    #[serde(default)]
+    pub out_of_ontology_count: usize,
+    #[serde(default)]
+    pub out_of_ontology_correct: usize,
 }
 
 /// Honest A/B deliberation-depth ablation stats for `JEPA-2 Core v3` (`M55`, `R-089`).
@@ -91,6 +99,8 @@ pub struct FrontierBenchmarksStats {
     pub winogrande: Option<McqBenchStats>,
     pub arc_easy: Option<McqBenchStats>,
     pub arc_challenge: Option<McqBenchStats>,
+    #[serde(default)]
+    pub mmlu_pro: Option<McqBenchStats>,
     pub longmemeval: Option<LongMemEvalStats>,
     pub mcq_macro_accuracy: Option<f32>,
     pub elapsed_secs: f32,
@@ -211,6 +221,23 @@ pub fn run_frontier_benchmarks(
                 dim,
             )
         });
+    let mmlu_pro = load_mmlu_pro(bench_dir, max_mcq_per_bench).map(|items| {
+        evaluate_mcq_items_with_graph(
+            "MMLU-Pro",
+            &items,
+            memory,
+            &graph_idx,
+            grounding,
+            contextual_text,
+            plausibility,
+            declarative_index,
+            word_lookup,
+            workspace_model,
+            deliberation_think_steps,
+            device,
+            dim,
+        )
+    });
     let longmemeval = evaluate_longmemeval(
         memory,
         grounding,
@@ -227,12 +254,13 @@ pub fn run_frontier_benchmarks(
         && winogrande.is_none()
         && arc_easy.is_none()
         && arc_challenge.is_none()
+        && mmlu_pro.is_none()
         && longmemeval.is_none()
     {
         return None;
     }
 
-    let mcq_accs: Vec<f32> = [&piqa, &csqa, &winogrande, &arc_easy, &arc_challenge]
+    let mcq_accs: Vec<f32> = [&piqa, &csqa, &winogrande, &arc_easy, &arc_challenge, &mmlu_pro]
         .into_iter()
         .flatten()
         .map(|m| m.accuracy)
@@ -249,6 +277,7 @@ pub fn run_frontier_benchmarks(
         winogrande,
         arc_easy,
         arc_challenge,
+        mmlu_pro,
         longmemeval,
         mcq_macro_accuracy,
         elapsed_secs: t0.elapsed().as_secs_f32(),
@@ -390,6 +419,36 @@ struct ArcRow {
     choices: ArcChoices,
     #[serde(rename = "answerKey")]
     answer_key: String,
+}
+
+#[derive(Deserialize)]
+struct MmluProRow {
+    question: String,
+    options: Vec<String>,
+    answer_index: usize,
+}
+
+pub fn load_mmlu_pro(bench_dir: &Path, max_items: usize) -> Option<Vec<McqItem>> {
+    let raw = fs::read_to_string(bench_dir.join("mmlu_pro").join("mmlu_pro_test.jsonl")).ok()?;
+    let mut items = Vec::new();
+    for line in raw.lines() {
+        if items.len() >= max_items {
+            break;
+        }
+        let Ok(row) = serde_json::from_str::<MmluProRow>(line) else {
+            continue;
+        };
+        if row.options.len() < 2 || row.answer_index >= row.options.len() {
+            continue;
+        }
+        items.push(McqItem {
+            prompt: row.question,
+            choices: row.options,
+            gold_idx: row.answer_index,
+            is_fill_in_blank: false,
+        });
+    }
+    (!items.is_empty()).then_some(items)
 }
 
 pub fn load_arc(bench_dir: &Path, filename: &str, max_items: usize) -> Option<Vec<McqItem>> {
@@ -698,6 +757,59 @@ fn collect_concept_gloss_tokens(
         }
     }
     toks
+}
+
+/// Returns `true` iff at least one 1-hop/2-hop typed relational path or strong Hebbian synapse
+/// connects the question's anchor concepts `q_ids` with the candidate's concepts `c_ids`.
+fn has_relational_path_or_schema(
+    memory: &AssociativeMemory,
+    graph_idx: &MemoryGraphIndex,
+    q_ids: &[(ConceptId, f32)],
+    c_ids: &[(ConceptId, f32)],
+) -> bool {
+    if q_ids.is_empty() || c_ids.is_empty() {
+        return false;
+    }
+    let c_set: HashSet<ConceptId> = c_ids.iter().map(|&(c, _)| c).collect();
+    let mut q_neighbors: HashSet<ConceptId> = HashSet::new();
+
+    for &(q, _) in q_ids {
+        let out_rels = memory.relations_for(q);
+        let in_rels = graph_idx
+            .incoming_rels
+            .get(&q)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for &(kind, target, _) in out_rels.iter().chain(in_rels.iter()) {
+            if kind == SemanticRelationKind::Antonym {
+                continue;
+            }
+            if c_set.contains(&target) {
+                return true;
+            }
+            q_neighbors.insert(target);
+        }
+        for &(c, _) in c_ids {
+            if memory.synapse_weight(q, c) > 0.05 {
+                return true;
+            }
+        }
+    }
+
+    for &(c, _) in c_ids {
+        let out_rels = memory.relations_for(c);
+        let in_rels = graph_idx
+            .incoming_rels
+            .get(&c)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for &(kind, target, _) in out_rels.iter().chain(in_rels.iter()) {
+            if kind != SemanticRelationKind::Antonym && q_neighbors.contains(&target) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Computes read-only bidirectional ConceptNet 5 + WordNet semantic graph, IDF-weighted WordNet
@@ -1350,6 +1462,10 @@ fn evaluate_mcq_items_with_graph(
             used_grounding_projector: grounding.is_some(),
             used_plausibility_head: plausibility.is_some(),
             used_jepa2_deliberation: workspace_model.is_some(),
+            in_ontology_count: 0,
+            in_ontology_correct: 0,
+            out_of_ontology_count: 0,
+            out_of_ontology_correct: 0,
         };
     }
 
@@ -1486,6 +1602,10 @@ fn evaluate_mcq_items_with_graph(
 
     let mut correct = 0_usize;
     let mut chance_sum = 0.0_f32;
+    let mut in_ontology_count = 0_usize;
+    let mut in_ontology_correct = 0_usize;
+    let mut out_of_ontology_count = 0_usize;
+    let mut out_of_ontology_correct = 0_usize;
 
     for (qi, item) in items.iter().enumerate() {
         let (start, k) = offsets[qi];
@@ -1510,6 +1630,7 @@ fn evaluate_mcq_items_with_graph(
         let mut raw_ctx_full = vec![0.0_f32; k];
         let mut raw_gnd_diff = vec![0.0_f32; k];
         let mut raw_jepa2 = vec![0.0_f32; k];
+        let mut has_rel_schema = false;
 
         for ci in 0..k {
             let flat_i = start + ci;
@@ -1531,6 +1652,12 @@ fn evaluate_mcq_items_with_graph(
             }
 
             let c_ids = resolve_concepts_weighted(memory, choice_span, 4);
+            if !has_rel_schema
+                && (raw_cn[ci] > 0.05
+                    || has_relational_path_or_schema(memory, graph_idx, &q_ids, &c_ids))
+            {
+                has_rel_schema = true;
+            }
             raw_graph[ci] =
                 compute_graph_and_concept_support(memory, graph_idx, &prompt_lower, &q_ids, &c_ids);
 
@@ -1608,8 +1735,20 @@ fn evaluate_mcq_items_with_graph(
             }
         }
 
-        if best_idx == item.gold_idx {
+        let is_correct = best_idx == item.gold_idx;
+        if is_correct {
             correct += 1;
+        }
+        if !q_ids.is_empty() && has_rel_schema {
+            in_ontology_count += 1;
+            if is_correct {
+                in_ontology_correct += 1;
+            }
+        } else {
+            out_of_ontology_count += 1;
+            if is_correct {
+                out_of_ontology_correct += 1;
+            }
         }
     }
 
@@ -1624,6 +1763,10 @@ fn evaluate_mcq_items_with_graph(
         used_grounding_projector: gnd_prompts.is_some(),
         used_plausibility_head: plaus_scores.is_some(),
         used_jepa2_deliberation: jepa2_delib.is_some(),
+        in_ontology_count,
+        in_ontology_correct,
+        out_of_ontology_count,
+        out_of_ontology_correct,
     }
 }
 

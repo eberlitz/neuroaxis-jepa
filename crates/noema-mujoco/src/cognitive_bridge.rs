@@ -75,14 +75,21 @@ pub fn compute_physical_affect_cues(
                 hazard = hazard.max(((cart_x - 1.65) / 0.15).clamp(0.3, 1.0));
             }
         }
-        MujocoTaskKind::WalkerWalk => {
+        MujocoTaskKind::WalkerWalk | MujocoTaskKind::HopperHop => {
             let h = clean_f32(obs.torso_height);
             let up = clean_f32(obs.torso_upright);
-            if h < 0.80 {
-                hazard = hazard.max(((0.80 - h) / 0.45).clamp(0.35, 1.0));
+            let min_h = if obs.task == MujocoTaskKind::WalkerWalk { 0.80 } else { 0.55 };
+            if h < min_h {
+                hazard = hazard.max(((min_h - h) / 0.45).clamp(0.35, 1.0));
             }
             if up < 0.45 {
                 hazard = hazard.max(((0.45 - up) / 0.70).clamp(0.30, 1.0));
+            }
+        }
+        MujocoTaskKind::CheetahRun | MujocoTaskKind::QuadrupedWalk => {
+            let up = clean_f32(obs.torso_upright);
+            if up < 0.25 {
+                hazard = hazard.max(((0.25 - up) / 0.75).clamp(0.30, 1.0));
             }
         }
     }
@@ -106,10 +113,15 @@ pub fn compute_physical_affect_cues(
 
     // 3. Controllability / upright mobility empowerment proxy
     let empowerment_proxy = match obs.task {
-        MujocoTaskKind::WalkerWalk => {
+        MujocoTaskKind::WalkerWalk | MujocoTaskKind::HopperHop => {
             let up = clean_f32(obs.torso_upright).clamp(0.0, 1.0);
-            let h = (clean_f32(obs.torso_height) / 1.2).clamp(0.0, 1.0);
+            let denom = if obs.task == MujocoTaskKind::WalkerWalk { 1.2 } else { 0.8 };
+            let h = (clean_f32(obs.torso_height) / denom).clamp(0.0, 1.0);
             (up * h).clamp(0.05, 1.0)
+        }
+        MujocoTaskKind::CheetahRun | MujocoTaskKind::QuadrupedWalk => {
+            let up = clean_f32(obs.torso_upright).clamp(0.0, 1.0);
+            (up * (1.0 - 0.25 * ctrl_rms)).clamp(0.10, 1.0)
         }
         _ => (1.0 - 0.35 * ctrl_rms).clamp(0.20, 1.0),
     };

@@ -46,8 +46,9 @@ use crate::ipc::IpcServer;
 use crate::jepa1::{Jepa1Handle, Jepa1Runtime, MosaicExpertBank};
 use crate::model::WorkspaceError;
 use crate::neural_encoders::{
-    NeuralPerceptualEncoders, rgb_frame_to_chw, waveform_to_log_mel_40x64,
+    NeuralPerceptualEncoders, VIDEO_CLIP_FRAMES, rgb_frame_to_chw, waveform_to_log_mel_40x64,
 };
+use crate::speech_stream::StreamingSpeechSession;
 use crate::output_pipeline::{AgentBridgeCommandDecoder, DecoderRegistry, OutputSubscriber};
 use crate::perceptual::{
     AudioSpectrogramPipeline, RgbImageFrame, SensorRawInput, SensorTelemetryPipeline,
@@ -270,6 +271,8 @@ pub struct DaemonStatus {
     pub enable_camera: bool,
     #[serde(default)]
     pub camera_telemetry: CameraTelemetrySnapshot,
+    #[serde(default)]
+    pub latest_vocoder_output: Option<noema_core::TalkerOutput>,
 }
 
 fn default_true() -> bool {
@@ -334,6 +337,8 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub enable_voice_output: bool,
     #[serde(default)]
+    pub enable_voice_playback: bool,
+    #[serde(default)]
     pub enable_text_vocoder: bool,
     #[serde(default)]
     pub enable_code_vocoder: bool,
@@ -377,6 +382,7 @@ impl DaemonConfig {
             enable_mic: false,
             enable_agent_commands: false,
             enable_voice_output: false,
+            enable_voice_playback: false,
             enable_text_vocoder: false,
             enable_code_vocoder: false,
             enable_camera: false,
@@ -422,6 +428,7 @@ pub struct DaemonSharedState {
     pub code_vocoder_loaded: bool,
     pub camera_telemetry: CameraTelemetrySnapshot,
     pub latest_camera_png_b64: Option<String>,
+    pub latest_vocoder_slot: Arc<Mutex<Option<noema_core::TalkerOutput>>>,
 }
 
 fn unix_secs_now() -> u64 {
@@ -533,6 +540,11 @@ pub fn build_daemon_status(
         enable_code_vocoder: guard.code_vocoder_loaded,
         enable_camera: guard.cfg.enable_camera,
         camera_telemetry: guard.camera_telemetry.clone(),
+        latest_vocoder_output: guard
+            .latest_vocoder_slot
+            .lock()
+            .ok()
+            .and_then(|v| v.clone()),
     })
 }
 
@@ -734,6 +746,7 @@ fn spawn_default_daemon_system1() -> Result<System1Handle, WorkspaceError> {
 fn run_daemon_mic_loop(
     handle: RuntimeHandle,
     concept_dim: usize,
+    neural_encoders: NeuralPerceptualEncoders,
     shared: Arc<Mutex<DaemonSharedState>>,
     shutdown_flag: Arc<AtomicBool>,
 ) {
@@ -741,9 +754,26 @@ fn run_daemon_mic_loop(
         return;
     };
     let mut burst_acc = Audio3PlaneBurstAccumulator::default();
-    let audio_pipe = AudioSpectrogramPipeline::new();
+    let audio_pipe = AudioSpectrogramPipeline::with_neural(neural_encoders.clone());
+    let mut speech_session = neural_encoders
+        .speech_streamer()
+        .map(|_| StreamingSpeechSession::new(16_000));
     while !shutdown_flag.load(Ordering::Relaxed) {
         if let Some(buf) = mic.recv_timeout(Duration::from_millis(120)) {
+            if let (Some(sess), Some(streamer)) =
+                (speech_session.as_mut(), neural_encoders.speech_streamer())
+            {
+                let mono = buf.to_mono();
+                if let Ok(Some(em)) = sess.push_pcm_chunk(&mono, streamer, neural_encoders.device()) {
+                    let clean = em.verbatim_text.trim().to_string();
+                    if !clean.is_empty() && em.confidence >= 0.45 {
+                        let _ = handle.send_input(SensoryInput::Utterance {
+                            lang: LanguageTag::en(),
+                            text: clean,
+                        });
+                    }
+                }
+            }
             let mut last_az_est = 0.0f32;
             let mut last_focus_active = false;
             if let Ok(cue) = extract_spatial_audio_cue(&buf, 64) {
@@ -799,6 +829,7 @@ fn run_daemon_mic_loop(
 fn run_daemon_camera_loop(
     handle: RuntimeHandle,
     dim: usize,
+    neural_encoders: NeuralPerceptualEncoders,
     device_path: String,
     fps: f32,
     shared: Arc<Mutex<DaemonSharedState>>,
@@ -812,6 +843,7 @@ fn run_daemon_camera_loop(
         return;
     };
     let mut pose_canvas = PoseQueriedCanvas::new(dim, 64);
+    let mut frame_window: VecDeque<Vec<f32>> = VecDeque::with_capacity(VIDEO_CLIP_FRAMES);
     let t_start = Instant::now();
     let mut frames_captured = 0u64;
     let mut alpha_sum = 0.0f32;
@@ -828,19 +860,47 @@ fn run_daemon_camera_loop(
             continue;
         };
         frames_captured = frames_captured.saturating_add(1);
-        let desc = extract_vision_descriptor_96(&frame);
-        let Ok(raw_emb) = project_perceptual_base(&ModalityId::vision(), &desc, dim) else {
-            continue;
+        let (raw_emb, raw_feat_opt) = match neural_encoders.encode_rgb_frame(&frame) {
+            Ok(Some(emb)) => (l2_normalize(&emb), None),
+            _ => {
+                let desc = extract_vision_descriptor_96(&frame);
+                let Ok(emb) = project_perceptual_base(&ModalityId::vision(), &desc, dim) else {
+                    continue;
+                };
+                (emb, Some(desc))
+            }
         };
         let pose = CameraPose::default();
         let (canonical_emb, _revisit, alpha) = pose_canvas.observe(&raw_emb, &pose);
         alpha_sum += alpha;
         let thumb_b64 = encode_rgb_frame_png_base64(&frame, CAMERA_THUMB_SIZE).ok();
 
+        if neural_encoders.has_temporal_vision() {
+            if frame_window.len() >= VIDEO_CLIP_FRAMES {
+                frame_window.pop_front();
+            }
+            frame_window.push_back(canonical_emb.clone());
+            if frame_window.len() == VIDEO_CLIP_FRAMES
+                && frames_captured.is_multiple_of(VIDEO_CLIP_FRAMES as u64)
+            {
+                let seq: Vec<Vec<f32>> = frame_window.iter().cloned().collect();
+                if let Ok(Some(video_emb)) = neural_encoders.encode_video_clip(&seq) {
+                    let _ = handle.send_input(SensoryInput::PerceptualFrame(SensoryFrame {
+                        modality: ModalityId::video(),
+                        embedding: l2_normalize(&video_emb),
+                        raw_features: None,
+                        text: None,
+                        salience: 0.9,
+                        source_summary: Some(format!("LiveCamVideo({device_path})")),
+                    }));
+                }
+            }
+        }
+
         let frame_in = SensoryFrame {
             modality: ModalityId::vision(),
             embedding: canonical_emb,
-            raw_features: Some(desc),
+            raw_features: raw_feat_opt,
             text: None,
             salience: 1.0,
             source_summary: Some(format!("LiveCam({device_path})")),
@@ -993,13 +1053,22 @@ impl NoemaDaemon {
             cfg.enable_agent_commands,
         )));
         if cfg.enable_voice_output {
-            let mut voice_dec = AudioSpeechDecoder::new(VoiceProsodyConfig::default());
+            let voice_cfg = VoiceProsodyConfig {
+                enable_pw_play: cfg.enable_voice_playback,
+                output_wav_dir: cfg
+                    .enable_voice_playback
+                    .then(|| cfg.session_dir.join("voice")),
+                ..VoiceProsodyConfig::default()
+            };
+            let mut voice_dec = AudioSpeechDecoder::new(voice_cfg);
             if let Some(dir) = cfg.checkpoint_dir.as_deref() {
                 voice_dec = voice_dec.with_neural_checkpoints(dir, engine_device.clone());
             }
             reg.register(Box::new(voice_dec));
         }
         let concept_dim_pre = engine.workspace_config().dim.max(1);
+        let latest_vocoder_slot: Arc<Mutex<Option<noema_core::TalkerOutput>>> =
+            Arc::new(Mutex::new(None));
         let mut text_vocoder_loaded = false;
         if cfg.enable_text_vocoder {
             if let Some(dir) = cfg.checkpoint_dir.as_deref() {
@@ -1010,7 +1079,10 @@ impl NoemaDaemon {
                     engine_device.clone(),
                 ) {
                     Ok(pipe) => {
-                        reg.register(Box::new(pipe));
+                        pipe.warmup();
+                        reg.register(Box::new(
+                            pipe.with_latest_slot(Arc::clone(&latest_vocoder_slot)),
+                        ));
                         text_vocoder_loaded = true;
                     }
                     Err(e) => {
@@ -1023,6 +1095,16 @@ impl NoemaDaemon {
                 eprintln!("[daemon] --vocoder requested but checkpoint_dir is None; skipping");
             }
         }
+        let ep = engine.epoch();
+        engine
+            .self_model_mut()
+            .set_capability("vision_cam", cfg.enable_camera, ep, "daemon camera stream");
+        engine
+            .self_model_mut()
+            .set_capability("mic_audio", cfg.enable_mic, ep, "daemon microphone stream");
+        engine
+            .self_model_mut()
+            .set_capability("tactile", true, ep, "tactile perceptual pipeline");
         let runtime = CognitiveRuntime::spawn(engine, runtime_cfg, vec![Box::new(reg)])?;
         let handle = runtime.handle();
         let concept_dim = handle.engine_snapshot()?.concept_dim.max(1);
@@ -1103,17 +1185,19 @@ impl NoemaDaemon {
                 ..CameraTelemetrySnapshot::default()
             },
             latest_camera_png_b64: None,
+            latest_vocoder_slot,
         }));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let subscriber_count = Arc::new(AtomicUsize::new(0));
 
         let mic_handle = if cfg.enable_mic {
             let mic_rt = handle.clone();
+            let mic_enc = neural_encoders.clone();
             let mic_shared = Arc::clone(&shared);
             let mic_stop = Arc::clone(&shutdown_flag);
             std::thread::Builder::new()
                 .name("noema-daemon-mic".to_string())
-                .spawn(move || run_daemon_mic_loop(mic_rt, concept_dim, mic_shared, mic_stop))
+                .spawn(move || run_daemon_mic_loop(mic_rt, concept_dim, mic_enc, mic_shared, mic_stop))
                 .ok()
         } else {
             None
@@ -1121,6 +1205,7 @@ impl NoemaDaemon {
 
         let cam_handle = if cfg.enable_camera {
             let cam_rt = handle.clone();
+            let cam_enc = neural_encoders.clone();
             let cam_shared = Arc::clone(&shared);
             let cam_stop = Arc::clone(&shutdown_flag);
             let cam_dev = cfg.camera_device.clone();
@@ -1128,7 +1213,7 @@ impl NoemaDaemon {
             std::thread::Builder::new()
                 .name("noema-daemon-cam".to_string())
                 .spawn(move || {
-                    run_daemon_camera_loop(cam_rt, concept_dim, cam_dev, cam_fps, cam_shared, cam_stop)
+                    run_daemon_camera_loop(cam_rt, concept_dim, cam_enc, cam_dev, cam_fps, cam_shared, cam_stop)
                 })
                 .ok()
         } else {

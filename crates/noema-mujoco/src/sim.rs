@@ -14,7 +14,8 @@ use noema_workspace::{
 };
 
 use crate::rewards::{
-    reward_cartpole_swingup, reward_point_mass_easy, reward_reacher_easy, reward_walker_walk,
+    reward_cartpole_swingup, reward_cheetah_run, reward_hopper_hop, reward_point_mass_easy,
+    reward_quadruped_walk, reward_reacher_easy, reward_walker_walk,
 };
 use crate::scenes::{
     DEFAULT_CAMERA_HEIGHT, DEFAULT_CAMERA_WIDTH, MujocoError, MujocoObservation, MujocoTaskKind,
@@ -176,6 +177,43 @@ impl MujocoEnv {
                     }
                 }
             }
+            MujocoTaskKind::CheetahRun => {
+                let qpos = self.data.qpos_mut();
+                if qpos.len() >= 9 {
+                    qpos[0] = 0.0;
+                    qpos[1] = 0.0;
+                    qpos[2] = next_range(&mut rng, -0.05, 0.05);
+                    for slot in qpos.iter_mut().take(9).skip(3) {
+                        *slot = next_range(&mut rng, -0.10, 0.10);
+                    }
+                }
+            }
+            MujocoTaskKind::HopperHop => {
+                let qpos = self.data.qpos_mut();
+                if qpos.len() >= 7 {
+                    qpos[0] = 0.0;
+                    qpos[1] = 0.0;
+                    qpos[2] = next_range(&mut rng, -0.05, 0.05);
+                    for slot in qpos.iter_mut().take(7).skip(3) {
+                        *slot = next_range(&mut rng, -0.10, 0.10);
+                    }
+                }
+            }
+            MujocoTaskKind::QuadrupedWalk => {
+                let qpos = self.data.qpos_mut();
+                if qpos.len() >= 19 {
+                    qpos[0] = 0.0;
+                    qpos[1] = 0.0;
+                    qpos[2] = 0.42;
+                    qpos[3] = 1.0;
+                    qpos[4] = 0.0;
+                    qpos[5] = 0.0;
+                    qpos[6] = 0.0;
+                    for slot in qpos.iter_mut().take(19).skip(7) {
+                        *slot = next_range(&mut rng, -0.10, 0.10);
+                    }
+                }
+            }
         }
         self.data.ctrl_mut().fill(0.0);
         self.data.forward();
@@ -315,16 +353,27 @@ impl MujocoEnv {
                         .unwrap_or_else(|| qpos.get(1).copied().unwrap_or(0.0).cos());
                     (eff, tgt, 0.0, p_cos, qvel.first().copied().unwrap_or(0.0), p_cos)
                 }
-                MujocoTaskKind::WalkerWalk => {
-                    // walker sensors: [subtreelinvel(3), torso_pos(3), torso_zaxis(3)]
+                MujocoTaskKind::WalkerWalk | MujocoTaskKind::CheetahRun | MujocoTaskKind::HopperHop => {
+                    // sensors: [subtreelinvel(3), torso_pos(3), torso_zaxis(3), ...]
                     let hvel = sensordata.first().copied().unwrap_or(0.0);
                     let tpos = [
                         sensordata.get(3).copied().unwrap_or(0.0),
                         sensordata.get(4).copied().unwrap_or(0.0),
-                        sensordata.get(5).copied().unwrap_or(1.3),
+                        sensordata.get(5).copied().unwrap_or(1.0),
                     ];
                     let upright = sensordata.get(8).copied().unwrap_or(1.0);
-                    let target = [tpos[0] + 1.0, 0.0, 1.25];
+                    let target = [tpos[0] + 1.0, 0.0, tpos[2]];
+                    (tpos, target, tpos[2], upright, hvel, upright)
+                }
+                MujocoTaskKind::QuadrupedWalk => {
+                    let hvel = sensordata.first().copied().unwrap_or(0.0);
+                    let tpos = [
+                        sensordata.get(3).copied().unwrap_or(0.0),
+                        sensordata.get(4).copied().unwrap_or(0.0),
+                        sensordata.get(5).copied().unwrap_or(0.42),
+                    ];
+                    let upright = sensordata.get(8).copied().unwrap_or(1.0);
+                    let target = [tpos[0] + 1.0, tpos[1], 0.42];
                     (tpos, target, tpos[2], upright, hvel, upright)
                 }
             };
@@ -334,9 +383,11 @@ impl MujocoEnv {
         let dz = target_pos[2] - effector_pos[2];
         let distance_to_target = match self.task {
             MujocoTaskKind::PointMass | MujocoTaskKind::Reacher => (dx * dx + dy * dy).sqrt(),
-            MujocoTaskKind::CartPole | MujocoTaskKind::WalkerWalk => {
-                (dx * dx + dy * dy + dz * dz).sqrt()
-            }
+            MujocoTaskKind::CartPole
+            | MujocoTaskKind::WalkerWalk
+            | MujocoTaskKind::CheetahRun
+            | MujocoTaskKind::HopperHop
+            | MujocoTaskKind::QuadrupedWalk => (dx * dx + dy * dy + dz * dz).sqrt(),
         };
 
         let dmcontrol_reward = self.compute_current_dmcontrol_reward() as f32;
@@ -406,6 +457,21 @@ impl MujocoEnv {
                 let torso_h = sd.get(5).copied().unwrap_or(0.0);
                 let torso_up = sd.get(8).copied().unwrap_or(0.0);
                 reward_walker_walk(torso_h, torso_up, horiz_vel)
+            }
+            MujocoTaskKind::CheetahRun => {
+                let horiz_vel = sd.first().copied().unwrap_or(0.0);
+                reward_cheetah_run(horiz_vel)
+            }
+            MujocoTaskKind::HopperHop => {
+                let horiz_vel = sd.first().copied().unwrap_or(0.0);
+                let torso_h = sd.get(5).copied().unwrap_or(0.0);
+                let foot_h = sd.get(11).copied().unwrap_or(0.0);
+                reward_hopper_hop(torso_h, foot_h, horiz_vel)
+            }
+            MujocoTaskKind::QuadrupedWalk => {
+                let vx = sd.first().copied().unwrap_or(0.0);
+                let torso_up = sd.get(8).copied().unwrap_or(0.0);
+                reward_quadruped_walk(torso_up, vx)
             }
         }
     }

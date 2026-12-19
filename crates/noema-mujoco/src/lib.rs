@@ -152,7 +152,7 @@ mod integration_tests {
 
     #[test]
     fn all_mujoco_tasks_step_render_ego_cam_and_handle_zero_motion_delta() {
-        for task in MujocoTaskKind::all_dmcontrol() {
+        for task in MujocoTaskKind::all_tasks() {
             let mut env = MujocoEnv::new(task, true).expect("load task");
             env.reset_dmcontrol(42);
             let obs0 = env.observe().expect("obs0");
@@ -184,7 +184,10 @@ mod integration_tests {
                         obs0.dmcontrol_reward
                     );
                 }
-                MujocoTaskKind::Reacher => {}
+                MujocoTaskKind::Reacher
+                | MujocoTaskKind::CheetahRun
+                | MujocoTaskKind::HopperHop
+                | MujocoTaskKind::QuadrupedWalk => {}
             }
             let ws = obs_to_world_state(&obs0);
             assert!(ws.iter().all(|v| v.is_finite()));

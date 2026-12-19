@@ -193,7 +193,7 @@ pub(crate) fn run_specialize_lexicon(args: &[String]) -> Result<(), String> {
     if let Some(ref cn_path) = conceptnet_path {
         if !cn_path.is_file() {
             return Err(format!(
-                "missing ConceptNet archive '{}'. Run `bash scripts/download_datasets.sh --conceptnet` first.",
+                "missing ConceptNet archive '{}'. Run `bash scripts/download_train_data.sh` first.",
                 cn_path.display()
             ));
         }

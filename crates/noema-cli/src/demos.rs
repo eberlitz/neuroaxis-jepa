@@ -22,11 +22,10 @@ use noema_grounding::{
 use noema_ingest::curriculum::{discover_curriculum_sources, read_tech_docs_chunk};
 use noema_memory::{AssociativeMemory, SleepConfig, seed_english_lexicon};
 use noema_workspace::{
-    ActiveInferenceMotorController, ActiveInferencePolicy, CognitiveEngine, CognitiveRuntime, DaemonConfig,
+    ActiveInferenceMotorController, CognitiveEngine, CognitiveRuntime, DaemonConfig,
     HardwareMotorPacket, HostAdapterCache, HostSpeechDecoderCache, IpcClient, LanguageOutputPipeline, MotorPrimitive,
     NoemaDaemon,
-    PolicyConfig,
-    RimConfig, RimSpecialistBank, RuntimeConfig, RuntimeHandle, SimWorld2D,
+    RuntimeConfig, RuntimeHandle, SimWorld2D,
     SpeechDecoderConfig, SpeechDecoderModule, TechnicalCue,
     UdpSensorMotorBridge, VisionFileOrFramePipeline, WorkspaceConfig, WorkspaceModel,
     decode_thought_to_speech_with_relations, encode_sensor_packet,
@@ -66,49 +65,17 @@ fn load_pretrained_discourse_engine(
         load_or_hydrate_cached_memory(&cache_dir, &ground_ckpt, max_concepts, &infer_device)
             .map_err(|e| format!("cached lexicon hydration failed: {e}"))?;
     let dim = mem.dim();
-    let ws_cfg = WorkspaceConfig {
-        num_slots: 8,
-        dim,
-        memory_decay: 0.05,
-        ..Default::default()
-    };
-    let ws_p = ckpt_dir.join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM));
-    let ws_model = if ws_p.is_file() {
-        WorkspaceModel::new(&ws_cfg, &infer_device)
-            .load_checkpoint(&ws_p)
-            .map_err(|e| format!("workspace ckpt error: {e}"))?
-    } else {
-        WorkspaceModel::new(&ws_cfg, &infer_device)
-    };
-    let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg, gpu_device).with_sleep_config(
-        noema_memory::SleepConfig {
+    let engine = noema_workspace::build_configured_engine_from_dir(mem, &ckpt_dir, None, true, gpu_device)
+        .map_err(|e| format!("failed building discourse Core v3 engine: {e}"))?
+        .with_sleep_config(noema_memory::SleepConfig {
             idle_trigger_streak: 4,
             sleep_interval_ticks: 12,
             min_unify_cooccurrences: 2,
             min_unify_strength: 0.90,
             ..Default::default()
-        },
-    );
-    let rim_p = ckpt_dir.join(ckpt_name("rim_specialists", DEFAULT_CONCEPT_DIM));
-    if rim_p.is_file() {
-        let rim = RimSpecialistBank::new(&RimConfig::for_dim(dim), &infer_device)
-            .load_checkpoint(&rim_p)
-            .map_err(|e| format!("RIM ckpt error: {e}"))?;
-        engine = engine.with_rim_bank(rim);
-    }
-    let pol_p = ckpt_dir.join(ckpt_name("policy", DEFAULT_CONCEPT_DIM));
-    if pol_p.is_file() {
-        let pol = ActiveInferencePolicy::new(&PolicyConfig::for_dim(dim), &infer_device)
-            .load_checkpoint(&pol_p)
-            .map_err(|e| format!("policy ckpt error: {e}"))?;
-        engine = engine.with_policy(pol);
-    }
-    if let Some(fl) = load_frame_learner_from_dir(&ckpt_dir, dim)? {
-        engine = engine.with_frame_learner(fl);
-    }
+        });
     let speech_cache = HostSpeechDecoderCache::load_checkpoint(&speech_ckpt, dim, &infer_device)
         .map_err(|e| format!("speech decoder load failed: {e}"))?;
-    engine = engine.with_speech_decoder(speech_cache.clone());
     Ok((
         engine,
         speech_cache,

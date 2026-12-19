@@ -45,6 +45,15 @@ pub enum MujocoTaskKind {
     CartPole,
     /// 6-DOF planar bipedal walker (`walker-walk`).
     WalkerWalk,
+    /// 6-DOF planar cheetah (`cheetah-run`); simplified approximation of the DMControl scene,
+    /// returns are not directly comparable to published DMControl scores.
+    CheetahRun,
+    /// 4-DOF planar hopper (`hopper-hop`); simplified approximation of the DMControl scene,
+    /// returns are not directly comparable to published DMControl scores.
+    HopperHop,
+    /// 12-DOF 3D quadruped (`quadruped-walk`); simplified approximation of the DMControl scene,
+    /// returns are not directly comparable to published DMControl scores.
+    QuadrupedWalk,
 }
 
 impl MujocoTaskKind {
@@ -56,10 +65,14 @@ impl MujocoTaskKind {
                 Ok(Self::CartPole)
             }
             "walker" | "walker_walk" | "walker-walk" => Ok(Self::WalkerWalk),
+            "cheetah" | "cheetah_run" | "cheetah-run" => Ok(Self::CheetahRun),
+            "hopper" | "hopper_hop" | "hopper-hop" => Ok(Self::HopperHop),
+            "quadruped" | "quadruped_walk" | "quadruped-walk" => Ok(Self::QuadrupedWalk),
             other => Err(MujocoError::UnknownTask(other.to_string())),
         }
     }
 
+    /// Canonical headline DMControl set (official scenes with published baselines).
     pub fn all_dmcontrol() -> [Self; 4] {
         [
             Self::PointMass,
@@ -69,12 +82,33 @@ impl MujocoTaskKind {
         ]
     }
 
+    /// Extended tasks backed by simplified approximate scenes (no published baselines).
+    pub fn extended_dmcontrol() -> [Self; 3] {
+        [Self::CheetahRun, Self::HopperHop, Self::QuadrupedWalk]
+    }
+
+    /// Every supported task (canonical + extended).
+    pub fn all_tasks() -> [Self; 7] {
+        [
+            Self::PointMass,
+            Self::Reacher,
+            Self::CartPole,
+            Self::WalkerWalk,
+            Self::CheetahRun,
+            Self::HopperHop,
+            Self::QuadrupedWalk,
+        ]
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::PointMass => "point_mass",
             Self::Reacher => "reacher",
             Self::CartPole => "cartpole",
             Self::WalkerWalk => "walker",
+            Self::CheetahRun => "cheetah",
+            Self::HopperHop => "hopper",
+            Self::QuadrupedWalk => "quadruped",
         }
     }
 
@@ -84,6 +118,9 @@ impl MujocoTaskKind {
             Self::Reacher => "reacher-easy",
             Self::CartPole => "cartpole-swingup",
             Self::WalkerWalk => "walker-walk",
+            Self::CheetahRun => "cheetah-run",
+            Self::HopperHop => "hopper-hop",
+            Self::QuadrupedWalk => "quadruped-walk",
         }
     }
 
@@ -100,6 +137,22 @@ impl MujocoTaskKind {
                 "left_knee",
                 "left_ankle",
             ],
+            Self::CheetahRun => &["bthigh", "bshin", "bfoot", "fthigh", "fshin", "ffoot"],
+            Self::HopperHop => &["waist", "hip", "knee", "ankle"],
+            Self::QuadrupedWalk => &[
+                "yaw_fl",
+                "lift_fl",
+                "extend_fl",
+                "yaw_fr",
+                "lift_fr",
+                "extend_fr",
+                "yaw_br",
+                "lift_br",
+                "extend_br",
+                "yaw_bl",
+                "lift_bl",
+                "extend_bl",
+            ],
         }
     }
 
@@ -112,18 +165,16 @@ impl MujocoTaskKind {
         match self {
             Self::PointMass => 0.65,
             Self::Reacher => 0.75,
-            Self::CartPole => 1.0,
-            Self::WalkerWalk => 1.0,
+            Self::CartPole | Self::WalkerWalk | Self::CheetahRun | Self::HopperHop | Self::QuadrupedWalk => 1.0,
         }
     }
 
     /// Number of physics integration substeps per cognitive demo epoch.
     pub fn default_substeps(self) -> usize {
         match self {
-            Self::PointMass => 4,
-            Self::Reacher => 4,
-            Self::CartPole => 4,
+            Self::PointMass | Self::Reacher | Self::CartPole => 4,
             Self::WalkerWalk => 10,
+            Self::CheetahRun | Self::HopperHop | Self::QuadrupedWalk => 4,
         }
     }
 
@@ -132,12 +183,14 @@ impl MujocoTaskKind {
     /// - `reacher` (`dt=0.02`, `control_dt=0.02`): `1`
     /// - `cartpole` (`dt=0.01`, `control_dt=0.01`): `1`
     /// - `walker` (`dt=0.0025`, `control_dt=0.025`): `10`
+    /// - `cheetah` (`dt=0.01`, `control_dt=0.01`): `1`
+    /// - `hopper` (`dt=0.005`, `control_dt=0.02`): `4`
+    /// - `quadruped` (`dt=0.005`, `control_dt=0.02`): `4`
     pub fn dmcontrol_control_substeps(self) -> usize {
         match self {
-            Self::PointMass => 1,
-            Self::Reacher => 1,
-            Self::CartPole => 1,
+            Self::PointMass | Self::Reacher | Self::CartPole | Self::CheetahRun => 1,
             Self::WalkerWalk => 10,
+            Self::HopperHop | Self::QuadrupedWalk => 4,
         }
     }
 
@@ -160,6 +213,9 @@ impl MujocoTaskKind {
             Self::Reacher => REACHER_MJCF,
             Self::CartPole => CARTPOLE_MJCF,
             Self::WalkerWalk => WALKER_WALK_MJCF,
+            Self::CheetahRun => CHEETAH_RUN_MJCF,
+            Self::HopperHop => HOPPER_HOP_MJCF,
+            Self::QuadrupedWalk => QUADRUPED_WALK_MJCF,
         }
     }
 
@@ -170,6 +226,12 @@ impl MujocoTaskKind {
             Self::Reacher => &[-0.95, 0.75],
             Self::CartPole => &[0.0, 0.14],
             Self::WalkerWalk => &[0.0, 0.0, 0.0, 0.1, -0.2, 0.05, -0.1, -0.2, 0.05],
+            Self::CheetahRun => &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            Self::HopperHop => &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            Self::QuadrupedWalk => &[
+                0.0, 0.0, 0.42, 1.0, 0.0, 0.0, 0.0,
+                0.0, 0.2, -0.4, 0.0, 0.2, -0.4, 0.0, 0.2, -0.4, 0.0, 0.2, -0.4,
+            ],
         }
     }
 }
@@ -308,6 +370,60 @@ pub fn obs_to_world_state(obs: &MujocoObservation) -> Vec<f32> {
             for idx in 3..9 {
                 let v = obs.qvel.get(idx).copied().unwrap_or(0.0);
                 s.push(sanitize_state(v * 0.15));
+            }
+            s
+        }
+        MujocoTaskKind::CheetahRun => {
+            let rooty = obs.qpos.get(2).copied().unwrap_or(0.0);
+            let mut s = Vec::with_capacity(19);
+            s.push(sanitize_state(obs.torso_height - 0.7));
+            s.push(sanitize_state(obs.torso_upright));
+            s.push(sanitize_state(obs.horizontal_vel * 0.1));
+            s.push(sanitize_state(obs.qvel.get(1).copied().unwrap_or(0.0) * 0.2));
+            s.push(sanitize_state(obs.qvel.get(2).copied().unwrap_or(0.0) * 0.15));
+            s.push(sanitize_state(rooty.sin()));
+            s.push(sanitize_state(rooty.cos()));
+            for idx in 3..9 {
+                s.push(sanitize_state(obs.qpos.get(idx).copied().unwrap_or(0.0)));
+            }
+            for idx in 3..9 {
+                s.push(sanitize_state(obs.qvel.get(idx).copied().unwrap_or(0.0) * 0.15));
+            }
+            s
+        }
+        MujocoTaskKind::HopperHop => {
+            let rooty = obs.qpos.get(2).copied().unwrap_or(0.0);
+            let mut s = Vec::with_capacity(15);
+            s.push(sanitize_state(obs.torso_height - 0.8));
+            s.push(sanitize_state(obs.torso_upright));
+            s.push(sanitize_state(obs.horizontal_vel * 0.35));
+            s.push(sanitize_state(obs.qvel.first().copied().unwrap_or(0.0) * 0.25));
+            s.push(sanitize_state(obs.qvel.get(2).copied().unwrap_or(0.0) * 0.15));
+            s.push(sanitize_state(rooty.sin()));
+            s.push(sanitize_state(rooty.cos()));
+            for idx in 3..7 {
+                s.push(sanitize_state(obs.qpos.get(idx).copied().unwrap_or(0.0)));
+            }
+            for idx in 3..7 {
+                s.push(sanitize_state(obs.qvel.get(idx).copied().unwrap_or(0.0) * 0.15));
+            }
+            s
+        }
+        MujocoTaskKind::QuadrupedWalk => {
+            let mut s = Vec::with_capacity(32);
+            s.push(sanitize_state(obs.torso_height - 0.35));
+            s.push(sanitize_state(obs.torso_upright));
+            s.push(sanitize_state(obs.sensordata.first().copied().unwrap_or(0.0) * 0.5));
+            s.push(sanitize_state(obs.sensordata.get(1).copied().unwrap_or(0.0) * 0.5));
+            s.push(sanitize_state(obs.qvel.get(2).copied().unwrap_or(0.0) * 0.3));
+            for idx in 3..6 {
+                s.push(sanitize_state(obs.qvel.get(idx).copied().unwrap_or(0.0) * 0.15));
+            }
+            for idx in 7..19 {
+                s.push(sanitize_state(obs.qpos.get(idx).copied().unwrap_or(0.0)));
+            }
+            for idx in 6..18 {
+                s.push(sanitize_state(obs.qvel.get(idx).copied().unwrap_or(0.0) * 0.15));
             }
             s
         }
@@ -535,13 +651,237 @@ const WALKER_WALK_MJCF: &str = r#"
 </mujoco>
 "#;
 
+// Self-contained simplified approximation of DMControl `cheetah.xml` (`cheetah-run`: dt=0.01, 6 actuators);
+// returns are not directly comparable to published DMControl scores.
+const CHEETAH_RUN_MJCF: &str = r#"
+<mujoco model="noema_dmc_cheetah">
+  <option timestep="0.01"/>
+  <visual>
+    <global offwidth="128" offheight="128"/>
+  </visual>
+  <asset>
+    <texture name="grid" type="2d" builtin="checker" width="64" height="64" rgb1="0.18 0.22 0.28" rgb2="0.25 0.30 0.37"/>
+    <material name="grid_mat" texture="grid" texrepeat="40 4" reflectance="0.1"/>
+  </asset>
+  <default>
+    <joint armature="0.1" damping="0.01" limited="true" solimplimit="0 0.8 0.03" stiffness="8"/>
+    <geom conaffinity="0" condim="3" contype="1" friction="0.4 0.1 0.1" rgba="0.30 0.62 0.92 1"/>
+    <motor ctrllimited="true" ctrlrange="-1 1"/>
+  </default>
+  <worldbody>
+    <geom name="floor" type="plane" conaffinity="1" pos="248 0 0" size="250 0.8 0.2" material="grid_mat" zaxis="0 0 1"/>
+    <body name="torso" pos="0 0 0.7">
+      <light name="light" pos="0 0 2" mode="trackcom"/>
+      <camera name="ego_cam" pos="0 -2.4 0.6" euler="70 0 0" mode="trackcom"/>
+      <joint name="rootx" axis="1 0 0" type="slide" limited="false" armature="0" damping="0" stiffness="0"/>
+      <joint name="rootz" axis="0 0 1" type="slide" limited="false" armature="0" damping="0" stiffness="0"/>
+      <joint name="rooty" axis="0 1 0" type="hinge" limited="false" armature="0" damping="0" stiffness="0"/>
+      <geom name="torso" type="capsule" fromto="-0.5 0 0 0.5 0 0" size="0.046" rgba="0.92 0.42 0.24 1"/>
+      <geom name="head" type="capsule" pos="0.6 0 0.1" euler="0 50 0" size="0.046 0.15"/>
+      <body name="bthigh" pos="-0.5 0 0">
+        <joint name="bthigh" axis="0 1 0" range="-30 60" stiffness="240" damping="6"/>
+        <geom name="bthigh" type="capsule" pos="0.1 0 -0.13" euler="0 -218 0" size="0.046 0.145"/>
+        <body name="bshin" pos="0.16 0 -0.25">
+          <joint name="bshin" axis="0 1 0" range="-50 50" stiffness="180" damping="4.5"/>
+          <geom name="bshin" type="capsule" pos="-0.14 0 -0.07" euler="0 -116 0" size="0.046 0.15"/>
+          <body name="bfoot" pos="-0.28 0 -0.14">
+            <joint name="bfoot" axis="0 1 0" range="-23 45" stiffness="120" damping="3"/>
+            <geom name="bfoot" type="capsule" pos="0.03 0 -0.097" euler="0 -15 0" size="0.046 0.094"/>
+          </body>
+        </body>
+      </body>
+      <body name="fthigh" pos="0.5 0 0">
+        <joint name="fthigh" axis="0 1 0" range="-57 40" stiffness="180" damping="4.5"/>
+        <geom name="fthigh" type="capsule" pos="-0.07 0 -0.12" euler="0 30 0" size="0.046 0.133"/>
+        <body name="fshin" pos="-0.14 0 -0.24">
+          <joint name="fshin" axis="0 1 0" range="-70 50" stiffness="120" damping="3"/>
+          <geom name="fshin" type="capsule" pos="0.065 0 -0.09" euler="0 -34 0" size="0.046 0.106"/>
+          <body name="ffoot" pos="0.13 0 -0.18">
+            <joint name="ffoot" axis="0 1 0" range="-28 28" stiffness="60" damping="1.5"/>
+            <geom name="ffoot" type="capsule" pos="0.045 0 -0.07" euler="0 -34 0" size="0.046 0.07"/>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <sensor>
+    <subtreelinvel name="torso_subtreelinvel" body="torso"/>
+    <framepos name="torso_pos" objtype="xbody" objname="torso"/>
+    <framezaxis name="torso_zaxis" objtype="xbody" objname="torso"/>
+  </sensor>
+  <actuator>
+    <motor name="bthigh" joint="bthigh" gear="120"/>
+    <motor name="bshin" joint="bshin" gear="90"/>
+    <motor name="bfoot" joint="bfoot" gear="60"/>
+    <motor name="fthigh" joint="fthigh" gear="120"/>
+    <motor name="fshin" joint="fshin" gear="60"/>
+    <motor name="ffoot" joint="ffoot" gear="30"/>
+  </actuator>
+</mujoco>
+"#;
+
+// Self-contained simplified approximation of DMControl `hopper.xml` (`hopper-hop`: dt=0.005, 4 actuators);
+// returns are not directly comparable to published DMControl scores.
+const HOPPER_HOP_MJCF: &str = r#"
+<mujoco model="noema_dmc_hopper">
+  <option timestep="0.005"/>
+  <visual>
+    <global offwidth="128" offheight="128"/>
+  </visual>
+  <asset>
+    <texture name="grid" type="2d" builtin="checker" width="64" height="64" rgb1="0.18 0.22 0.28" rgb2="0.25 0.30 0.37"/>
+    <material name="grid_mat" texture="grid" texrepeat="40 4" reflectance="0.1"/>
+  </asset>
+  <default>
+    <joint armature="2" damping="0.5" limited="true"/>
+    <geom contype="1" conaffinity="0" friction="0.9 0.1 0.1" rgba="0.30 0.62 0.92 1"/>
+    <motor ctrllimited="true" ctrlrange="-1 1"/>
+  </default>
+  <worldbody>
+    <geom name="floor" type="plane" conaffinity="1" pos="248 0 0" size="250 0.8 0.2" material="grid_mat" zaxis="0 0 1"/>
+    <body name="torso" pos="0 0 1.25">
+      <light name="light" pos="0 0 2" mode="trackcom"/>
+      <camera name="ego_cam" pos="0 -2.4 0.7" euler="70 0 0" mode="trackcom"/>
+      <joint name="rootz" axis="0 0 1" type="slide" limited="false" armature="0" damping="0"/>
+      <joint name="rootx" axis="1 0 0" type="slide" limited="false" armature="0" damping="0"/>
+      <joint name="rooty" axis="0 1 0" type="hinge" limited="false" armature="0" damping="0"/>
+      <geom name="torso" type="capsule" fromto="0 0 -0.2 0 0 0.2" size="0.05" rgba="0.92 0.42 0.24 1"/>
+      <body name="pelvis" pos="0 0 -0.2">
+        <joint name="waist" axis="0 1 0" range="-30 30"/>
+        <geom name="pelvis" type="capsule" fromto="0 0 0 0 0 -0.2" size="0.05"/>
+        <body name="thigh" pos="0 0 -0.2">
+          <joint name="hip" axis="0 1 0" range="-150 30"/>
+          <geom name="thigh" type="capsule" fromto="0 0 0 0 0 -0.45" size="0.045"/>
+          <body name="calf" pos="0 0 -0.45">
+            <joint name="knee" axis="0 1 0" range="-150 0"/>
+            <geom name="calf" type="capsule" fromto="0 0 0 0 0 -0.40" size="0.04"/>
+            <body name="foot" pos="0 0 -0.40">
+              <joint name="ankle" axis="0 1 0" range="-45 45"/>
+              <geom name="foot" type="capsule" fromto="-0.13 0 0 0.26 0 0" size="0.04"/>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <sensor>
+    <subtreelinvel name="torso_subtreelinvel" body="torso"/>
+    <framepos name="torso_pos" objtype="xbody" objname="torso"/>
+    <framezaxis name="torso_zaxis" objtype="xbody" objname="torso"/>
+    <framepos name="foot_pos" objtype="xbody" objname="foot"/>
+  </sensor>
+  <actuator>
+    <motor name="waist" joint="waist" gear="100"/>
+    <motor name="hip" joint="hip" gear="150"/>
+    <motor name="knee" joint="knee" gear="150"/>
+    <motor name="ankle" joint="ankle" gear="100"/>
+  </actuator>
+</mujoco>
+"#;
+
+// Self-contained simplified approximation of the DMControl quadruped (`quadruped-walk`: dt=0.005, 12 actuators);
+// returns are not directly comparable to published DMControl scores.
+const QUADRUPED_WALK_MJCF: &str = r#"
+<mujoco model="noema_dmc_quadruped">
+  <option timestep="0.005"/>
+  <visual>
+    <global offwidth="128" offheight="128"/>
+  </visual>
+  <asset>
+    <texture name="grid" type="2d" builtin="checker" width="64" height="64" rgb1="0.18 0.22 0.28" rgb2="0.25 0.30 0.37"/>
+    <material name="grid_mat" texture="grid" texrepeat="40 40" reflectance="0.1"/>
+  </asset>
+  <default>
+    <joint armature="0.05" damping="1.0" limited="true"/>
+    <geom contype="1" conaffinity="0" friction="0.8 0.1 0.1" rgba="0.30 0.62 0.92 1"/>
+    <motor ctrllimited="true" ctrlrange="-1 1"/>
+  </default>
+  <worldbody>
+    <geom name="floor" type="plane" conaffinity="1" pos="0 0 0" size="250 250 0.2" material="grid_mat" zaxis="0 0 1"/>
+    <body name="torso" pos="0 0 0.42">
+      <light name="light" pos="0 0 3" mode="trackcom"/>
+      <camera name="ego_cam" pos="-1.8 -1.8 1.1" euler="60 0 -45" mode="trackcom"/>
+      <freejoint name="root"/>
+      <geom name="torso" type="ellipsoid" size="0.28 0.18 0.10" rgba="0.92 0.42 0.24 1"/>
+      <body name="hip_fl" pos="0.20 0.16 0">
+        <joint name="yaw_fl" axis="0 0 1" range="-35 35"/>
+        <geom name="hip_fl" type="capsule" fromto="0 0 0 0 0.10 0" size="0.04"/>
+        <body name="thigh_fl" pos="0 0.10 0">
+          <joint name="lift_fl" axis="1 0 0" range="-45 45"/>
+          <geom name="thigh_fl" type="capsule" fromto="0 0 0 0 0.16 -0.14" size="0.04"/>
+          <body name="shin_fl" pos="0 0.16 -0.14">
+            <joint name="extend_fl" axis="1 0 0" range="-60 60"/>
+            <geom name="shin_fl" type="capsule" fromto="0 0 0 0 0.04 -0.26" size="0.035"/>
+          </body>
+        </body>
+      </body>
+      <body name="hip_fr" pos="0.20 -0.16 0">
+        <joint name="yaw_fr" axis="0 0 1" range="-35 35"/>
+        <geom name="hip_fr" type="capsule" fromto="0 0 0 0 -0.10 0" size="0.04"/>
+        <body name="thigh_fr" pos="0 -0.10 0">
+          <joint name="lift_fr" axis="1 0 0" range="-45 45"/>
+          <geom name="thigh_fr" type="capsule" fromto="0 0 0 0 -0.16 -0.14" size="0.04"/>
+          <body name="shin_fr" pos="0 -0.16 -0.14">
+            <joint name="extend_fr" axis="1 0 0" range="-60 60"/>
+            <geom name="shin_fr" type="capsule" fromto="0 0 0 0 -0.04 -0.26" size="0.035"/>
+          </body>
+        </body>
+      </body>
+      <body name="hip_br" pos="-0.20 -0.16 0">
+        <joint name="yaw_br" axis="0 0 1" range="-35 35"/>
+        <geom name="hip_br" type="capsule" fromto="0 0 0 0 -0.10 0" size="0.04"/>
+        <body name="thigh_br" pos="0 -0.10 0">
+          <joint name="lift_br" axis="1 0 0" range="-45 45"/>
+          <geom name="thigh_br" type="capsule" fromto="0 0 0 0 -0.16 -0.14" size="0.04"/>
+          <body name="shin_br" pos="0 -0.16 -0.14">
+            <joint name="extend_br" axis="1 0 0" range="-60 60"/>
+            <geom name="shin_br" type="capsule" fromto="0 0 0 0 -0.04 -0.26" size="0.035"/>
+          </body>
+        </body>
+      </body>
+      <body name="hip_bl" pos="-0.20 0.16 0">
+        <joint name="yaw_bl" axis="0 0 1" range="-35 35"/>
+        <geom name="hip_bl" type="capsule" fromto="0 0 0 0 0.10 0" size="0.04"/>
+        <body name="thigh_bl" pos="0 0.10 0">
+          <joint name="lift_bl" axis="1 0 0" range="-45 45"/>
+          <geom name="thigh_bl" type="capsule" fromto="0 0 0 0 0.16 -0.14" size="0.04"/>
+          <body name="shin_bl" pos="0 0.16 -0.14">
+            <joint name="extend_bl" axis="1 0 0" range="-60 60"/>
+            <geom name="shin_bl" type="capsule" fromto="0 0 0 0 0.04 -0.26" size="0.035"/>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <sensor>
+    <subtreelinvel name="torso_subtreelinvel" body="torso"/>
+    <framepos name="torso_pos" objtype="xbody" objname="torso"/>
+    <framezaxis name="torso_zaxis" objtype="xbody" objname="torso"/>
+  </sensor>
+  <actuator>
+    <motor name="yaw_fl" joint="yaw_fl" gear="60"/>
+    <motor name="lift_fl" joint="lift_fl" gear="80"/>
+    <motor name="extend_fl" joint="extend_fl" gear="80"/>
+    <motor name="yaw_fr" joint="yaw_fr" gear="60"/>
+    <motor name="lift_fr" joint="lift_fr" gear="80"/>
+    <motor name="extend_fr" joint="extend_fr" gear="80"/>
+    <motor name="yaw_br" joint="yaw_br" gear="60"/>
+    <motor name="lift_br" joint="lift_br" gear="80"/>
+    <motor name="extend_br" joint="extend_br" gear="80"/>
+    <motor name="yaw_bl" joint="yaw_bl" gear="60"/>
+    <motor name="lift_bl" joint="lift_bl" gear="80"/>
+    <motor name="extend_bl" joint="extend_bl" gear="80"/>
+  </actuator>
+</mujoco>
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn all_tasks_have_valid_mjcf_and_electrical_configs() {
-        for task in MujocoTaskKind::all_dmcontrol() {
+        for task in MujocoTaskKind::all_tasks() {
             let xml = task.mjcf_xml();
             assert!(xml.contains("offwidth=\"128\""));
             assert!(xml.contains("offheight=\"128\""));
