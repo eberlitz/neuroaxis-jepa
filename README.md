@@ -183,7 +183,9 @@ Perception benchmarks (COCO, ESC-50, SugarCrepe, frontier MCQ) are well below th
 
 ## Quickstart
 
-**Requirements:** a Rust toolchain and a Vulkan-capable GPU. `noema` runs on **Vulkan** via `burn` + `wgpu` (no CUDA or ROCm required). It was developed on AMD Strix Halo (Radeon 8060S). **Linux + Vulkan is the only tested configuration**; macOS and Windows are untested. On Linux, the optional `scargo` alias wraps Cargo in `systemd-run` so builds keep desktop memory bounded.
+**Requirements:** a Rust toolchain and a Vulkan (Linux) or Metal (macOS) GPU — no CUDA or ROCm required. It was developed on AMD Strix Halo (Radeon 8060S).
+- **Linux:** runs on **Vulkan** via `burn` + `wgpu`. The optional `scargo` alias wraps Cargo in `systemd-run` so builds keep desktop memory bounded.
+- **macOS (Apple Silicon):** runs on **Metal** automatically via `burn` + `wgpu`. Use plain `cargo` (no `scargo`/`systemd-run` or `--features rocm`); voice playback uses `afplay`; install `ffmpeg` (e.g. `brew install ffmpeg`) only if using `--mic` or `--cam`. (Windows remains untested.)
 
 > **No data or weights are shipped.** `data/` (datasets, `.bpk` checkpoints, sessions) is git-ignored. `eval`, `chat`, `daemon` and `ui` need trained checkpoints and a session under `data/`. See [Bootstrapping from scratch](#bootstrapping-from-scratch). Step 1 below needs no data.
 

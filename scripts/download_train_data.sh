@@ -55,7 +55,7 @@ if [[ ! -d "${CACHE_DS}" ]]; then
     exit 1
 fi
 
-python3 - "${CACHE_DS}" "${TRAIN_DIR}" "${LANG_FILTER}" <<'PY'
+uv run python - "${CACHE_DS}" "${TRAIN_DIR}" "${LANG_FILTER}" <<'PY'
 import csv
 import os
 import shutil

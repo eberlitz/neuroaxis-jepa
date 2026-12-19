@@ -703,6 +703,9 @@ pub(crate) fn run_daemon(args: &[String]) -> Result<(), String> {
     let exec_mode = parse_execution_mode_flag(args, ExecutionMode::EmbodiedRealtime)?;
     let enable_camera = args.iter().any(|a| a == "--cam");
     let camera_device = {
+        #[cfg(target_os = "macos")]
+        let mut dev = "0".to_string();
+        #[cfg(not(target_os = "macos"))]
         let mut dev = "/dev/video0".to_string();
         if let Some(pos) = args.iter().position(|a| a == "--cam") {
             if let Some(next) = args.get(pos + 1) {

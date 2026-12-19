@@ -50,7 +50,7 @@ if [[ "${MIGRATE_FROM_CACHE}" -eq 0 ]]; then
     fi
 fi
 
-python3 - "${CACHE_DS}" "${CACHE_BENCH}" "${EVAL_DIR}" <<'PY'
+uv run python - "${CACHE_DS}" "${CACHE_BENCH}" "${EVAL_DIR}" <<'PY'
 import os
 import shutil
 import sys

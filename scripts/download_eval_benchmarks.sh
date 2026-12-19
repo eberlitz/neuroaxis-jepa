@@ -85,7 +85,7 @@ else
     TMP_BABI="${BENCH_DIR}/.tmp_babi"
     rm -rf "${TMP_BABI}"
     mkdir -p "${TMP_BABI}"
-    tar -xzf "${BABI_TGZ}" -C "${TMP_BABI}" --wildcards "tasks_1-20_v1-2/en/qa*_test.txt"
+    tar -xzf "${BABI_TGZ}" -C "${TMP_BABI}"
     cp -f "${TMP_BABI}/tasks_1-20_v1-2/en/"qa*_test.txt "${BABI_DIR}/"
     rm -rf "${TMP_BABI}"
     echo "[ok] Extracted all 20 bAbI test tasks (qa1..qa20)"
@@ -147,7 +147,7 @@ fetch_arc_split() {
         return 0
     fi
     echo "[dl] Fetching allenai/ai2_arc ${cfg} test -> ${out_file}"
-    python3 - "${cfg}" "${out_file}" <<'PYEOF'
+    uv run python - "${cfg}" "${out_file}" <<'PYEOF'
 import json
 import os
 import sys
@@ -207,7 +207,7 @@ download_atomic \
     "${LME_DIR}/longmemeval_oracle.json"
 
 # 11. Write MANIFEST.json
-python3 - "${BENCH_DIR}" "${MANIFEST_FILE}" <<'PYEOF'
+uv run python - "${BENCH_DIR}" "${MANIFEST_FILE}" <<'PYEOF'
 import json
 import os
 import sys

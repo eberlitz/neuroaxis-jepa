@@ -279,25 +279,44 @@ impl LiveCameraSource {
         let sz = size.clamp(32, 256);
         let fps_str = format!("{:.1}", fps.clamp(1.0, 30.0));
         let scale_arg = format!("scale={sz}:{sz}");
+        let mut args: Vec<String> = vec![
+            "-hide_banner".to_string(),
+            "-loglevel".to_string(),
+            "error".to_string(),
+        ];
+        #[cfg(target_os = "macos")]
+        {
+            args.extend([
+                "-f".to_string(),
+                "avfoundation".to_string(),
+                "-framerate".to_string(),
+                fps_str.clone(),
+                "-i".to_string(),
+                device.to_string(),
+            ]);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            args.extend([
+                "-f".to_string(),
+                "v4l2".to_string(),
+                "-i".to_string(),
+                device.to_string(),
+            ]);
+        }
+        args.extend([
+            "-vf".to_string(),
+            scale_arg,
+            "-pix_fmt".to_string(),
+            "rgb24".to_string(),
+            "-r".to_string(),
+            fps_str,
+            "-f".to_string(),
+            "rawvideo".to_string(),
+            "pipe:1".to_string(),
+        ]);
         let mut child = Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "v4l2",
-                "-i",
-                device,
-                "-vf",
-                &scale_arg,
-                "-pix_fmt",
-                "rgb24",
-                "-r",
-                &fps_str,
-                "-f",
-                "rawvideo",
-                "pipe:1",
-            ])
+            .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

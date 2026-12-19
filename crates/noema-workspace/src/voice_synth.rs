@@ -160,7 +160,11 @@ pub fn play_wav_nonblocking(path: &Path) -> Result<Option<Child>, WorkspaceError
             path.display()
         )));
     }
-    match Command::new("pw-play")
+    #[cfg(target_os = "macos")]
+    let player = "afplay";
+    #[cfg(not(target_os = "macos"))]
+    let player = "pw-play";
+    match Command::new(player)
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -169,7 +173,7 @@ pub fn play_wav_nonblocking(path: &Path) -> Result<Option<Child>, WorkspaceError
     {
         Ok(child) => Ok(Some(child)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(WorkspaceError::Store(format!("pw-play spawn failed: {e}"))),
+        Err(e) => Err(WorkspaceError::Store(format!("{player} spawn failed: {e}"))),
     }
 }
 

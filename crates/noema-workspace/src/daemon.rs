@@ -280,7 +280,14 @@ fn default_true() -> bool {
 }
 
 fn default_camera_device() -> String {
-    "/dev/video0".to_string()
+    #[cfg(target_os = "macos")]
+    {
+        "0".to_string()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "/dev/video0".to_string()
+    }
 }
 
 fn default_camera_fps() -> f32 {

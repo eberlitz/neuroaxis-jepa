@@ -912,18 +912,48 @@ impl PipewireMicSource {
     }
 
     fn spawn_pw(sample_rate: u32, channels: u16) -> Result<Child, WorkspaceError> {
-        Command::new("pw-record")
-            .args([
-                "--format=f32",
-                &format!("--rate={sample_rate}"),
-                &format!("--channels={channels}"),
-                "-",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| WorkspaceError::Store(format!("failed spawning pw-record: {e}")))
+        #[cfg(target_os = "macos")]
+        {
+            Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "avfoundation",
+                    "-i",
+                    ":0",
+                    "-ar",
+                    &sample_rate.to_string(),
+                    "-ac",
+                    &channels.to_string(),
+                    "-f",
+                    "f32le",
+                    "pipe:1",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| {
+                    WorkspaceError::Store(format!("failed spawning ffmpeg avfoundation mic: {e}"))
+                })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Command::new("pw-record")
+                .args([
+                    "--format=f32",
+                    &format!("--rate={sample_rate}"),
+                    &format!("--channels={channels}"),
+                    "-",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| WorkspaceError::Store(format!("failed spawning pw-record: {e}")))
+        }
     }
 
     fn from_child(

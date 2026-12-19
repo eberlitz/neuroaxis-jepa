@@ -135,7 +135,7 @@ parse_wiki_bz2() {
     fi
     echo "[parse] Extracting up to ${max_articles} clean articles from ${bz2_path} -> ${out_jsonl}"
     local tmp_out="${out_jsonl}.part"
-    python3 - "${bz2_path}" "${tmp_out}" "${max_articles}" <<'PYEOF'
+    uv run python - "${bz2_path}" "${tmp_out}" "${max_articles}" <<'PYEOF'
 import bz2
 import json
 import re
@@ -324,7 +324,7 @@ if [[ "${INCLUDE_L3}" == "1" ]]; then
         fi
         echo "[dl+parse] Streaming up to ${max_n} clean articles from ${wiki} -> ${out_jsonl}"
         local tmp_out="${out_jsonl}.part"
-        python3 - "${wiki}" "${tmp_out}" "${max_n}" "${UA}" <<'PYEOF'
+        uv run python - "${wiki}" "${tmp_out}" "${max_n}" "${UA}" <<'PYEOF'
 import bz2
 import io
 import json
@@ -506,7 +506,7 @@ PYEOF
 fi
 
 # 8. Write MANIFEST.json
-python3 - "${DATASETS_DIR}" "${MANIFEST_FILE}" <<'PYEOF'
+uv run python - "${DATASETS_DIR}" "${MANIFEST_FILE}" <<'PYEOF'
 import json
 import os
 import sys
