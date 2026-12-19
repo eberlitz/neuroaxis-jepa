@@ -247,7 +247,7 @@ The repository contains code only. To reproduce the results:
 
 ## Data and third-party licenses
 
-No dataset is redistributed; everything is downloaded from upstream. Known terms: ConceptNet 5 (CC BY-SA 4.0), ESC-50 (CC BY-NC 3.0), Google Speech Commands (CC BY 4.0), Visual Genome (CC BY 4.0), MuJoCo (Apache-2.0), Flickr30k (non-commercial research terms). For every other corpus or benchmark used (WordNet, OpenWordNet-PT, SimpleWiki, TinyStories, CIFAR-100, COCO, CC3M, SciQ, OpenBookQA, PIQA, CommonsenseQA, WinoGrande, ARC, MMLU-Pro, LongMemEval, SugarCrepe, WiC, SimLex, bAbI) see the upstream terms. Model weights trained on non-commercial data inherit those restrictions.
+No dataset is redistributed; everything is downloaded from upstream. Known terms: ConceptNet 5 (CC BY-SA 4.0), ESC-50 (CC BY-NC 3.0), Google Speech Commands (CC BY 4.0), Visual Genome (CC BY 4.0), MuJoCo (Apache-2.0), Flickr30k (non-commercial research terms). For every other corpus or benchmark used (WordNet, OpenWordNet-PT, SimpleWiki, TinyStories, CIFAR-100, COCO, CC3M, SciQ, OpenBookQA, PIQA, CommonsenseQA, WinoGrande, ARC, MMLU-Pro, LongMemEval, SugarCrepe, WiC, SimLex, bAbI) see the upstream terms. Model weights trained on non-commercial data inherit those restrictions. A per-dataset licence and checkpoint-lineage audit is in [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md).
 
 ---
 

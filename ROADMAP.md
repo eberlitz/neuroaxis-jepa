@@ -38,7 +38,7 @@
 | `M73` | Full-recipe CC3M+VG re-run vs Flickr-only control | `VISION-0`, `D-061` follow-up A (`P1`) | Vision |
 | `M74` | Visual Genome triple ingestion | `VISION-0b`, `D-061` follow-up B (`P2`) | Vision |
 | `M75` | DOCCI compositional A/B | `DATA-2` | Data |
-| `M76` | Starter checkpoint pack + lighter bootstrap | `D0` | Deployment |
+| `M76a`/`M76b`/`M76c` | Licence audit, permissive retrains, starter pack | `D0` | Deployment |
 | `M77` | Reactive System-1-only CPU mode | Reactive (README *Planned*) | Deployment |
 | `M78` | S1↔S2 transport + split edge/PC demo | Split (README *Planned*) | Deployment |
 | `M79` | Speaker identity memory | `AUDIO-1` (+ efference-copy question) | Audio |
@@ -66,6 +66,11 @@ Numbering is a dependency order **except** that `M66` (pre-existing number) depe
 
 ```mermaid
 flowchart TD
+  subgraph PP["Permissive pack track (primary)"]
+    M76a["M76a licence and lineage audit"]
+    M76b["M76b permissive-only retrains"]
+    M76c["M76c pack builder + manifest"]
+  end
   subgraph V["Vision track"]
     M73["M73 full-recipe CC3M+VG vs control"]
     M74["M74 VG triple ingestion"]
@@ -103,15 +108,17 @@ flowchart TD
     M91["M91 IntPhys 2 probe"]
   end
   subgraph P["Deployment and bridges track"]
-    M76["M76 starter checkpoint pack"]
     M77["M77 Reactive S1-only"]
     M78["M78 S1-S2 transport + split demo"]
     M90["M90 distributed online learning"]
     M89["M89 LLM delegation + Lemonade benchmark"]
   end
+  M76a --> M76b
+  M76b --> M76c
+  M76a --> M73
   M73 --> M74
   M73 --> M75
-  M73 --> M76
+  M73 --> M76b
   M73 -.->|"encoder quality"| M66
   M67 --> M66
   M66 --> M92
@@ -135,7 +142,7 @@ flowchart TD
   M78 --> M90
   M67 --> M90
   M68 -.->|"optional"| M77
-  M76 -.->|"cheap onboarding"| M89
+  M76c -.->|"cheap onboarding"| M89
 ```
 
 ---
@@ -149,7 +156,9 @@ flowchart TD
 
 ---
 
-## Phase 14: Housekeeping Measurements, Vision Corpus & Provenance (`M67`–`M76`)
+## Phase 14: Housekeeping Measurements, Vision Corpus & Provenance (`M67`–`M76c`)
+
+Permissive-first (`D-067`): the publishable pack is the primary track.
 
 ### Milestone 67 — Imagination Provenance Quarantine *(Planned)*
 - **Why:** Rendered imagery re-encoded by the vision tower must not become "perception" (invariant 7; the `M66` gate "0 Idle/Sleep leaks").
@@ -175,8 +184,8 @@ flowchart TD
 ### Milestone 70 — Data-Driven Code-Language Registry + `ToolchainSpec` Verifier *(Planned)*
 - **Why:** `CodeLang` is a closed 2-variant enum (`code_grammar.rs:17`) and `SandboxedCodeVerifier` hardcodes `rustc`/`python3` (`code_vocoder_pipeline.rs:116-195`), against invariant 1. The `SandboxedCommandExecutor`/`CommandPolicy` allowlist already exists (`noema-core/src/lib.rs:809`).
 - **Step 0:** record `code-synth-demo` strict R1 `pass@1` (`12/12`) and the unit-test counts for `code_grammar.rs` / `code_vocoder_pipeline.rs` in the journal before changes.
-- **Scope:** `CodeLangSpec { id, file_ext, line_comment, block_delims, hole_marker_style, compile_cmd?, run_cmd, diag_regex_file_line_col, test_harness_template }` loaded from JSON with Rust/Python as bootstrap entries; `SandboxedCodeVerifier::new_from_specs` builds the allowlist from loaded specs (explicit per-toolchain opt-in, no shell); `auto_mask_failing_line` reads the diagnostic regex from the spec; keep `CodeLang` as a thin alias. After the Go gate passes, add JSON spec entries for the user's daily languages: TypeScript and JavaScript (run via `node`, which is installed; type-check TypeScript via `tsc --noEmit` if available), and HTML/CSS as **parse/validate-only** languages (no execution; validated by the `M86` validator). Python stays as a bootstrap entry.
-- **Verification gate:** all existing tests unchanged; `code-synth-demo` stays `12/12`; **Go (`go build`/`go test`) is the pinned third language** and must round-trip verify → locate failing line with **zero Rust source change** (JSON spec only; if `go` is not installed the user installs it, or the gate language is changed by an explicit journal decision *before* work starts); an unlisted toolchain is rejected by the allowlist. Note: `go` is not currently installed on the host (only `node` is); install it (host or the `fedora` toolbox) before starting.
+- **Scope:** `CodeLangSpec { id, file_ext, line_comment, block_delims, hole_marker_style, compile_cmd?, run_cmd, diag_regex_file_line_col, test_harness_template }` loaded from JSON with Rust/Python as bootstrap entries; `SandboxedCodeVerifier::new_from_specs` builds the allowlist from loaded specs (explicit per-toolchain opt-in, no shell); `auto_mask_failing_line` reads the diagnostic regex from the spec; keep `CodeLang` as a thin alias. After the TypeScript gate passes, add JSON spec entries for JavaScript (`node`), Go (once installed), and HTML/CSS as **parse/validate-only** languages (no execution; validated by the `M86` validator). Python stays as a bootstrap entry.
+- **Verification gate:** all existing tests unchanged; `code-synth-demo` stays `12/12`; **TypeScript (`node` v26.12.0 native type-stripping, already installed on host) is the pinned third language** (`D-068`) and must round-trip verify → locate failing line with **zero Rust source change** (JSON spec only; runtime/syntax check via `node`, with optional `tsc --noEmit` if installed later); an unlisted toolchain is rejected by the allowlist.
 - **Depends on:** none. **Cost:** ~0 GPU, ~1 dev-day.
 
 ### Milestone 71 — ATOMIC2020 Event-Causality Ingestion *(Planned)*
@@ -196,9 +205,9 @@ flowchart TD
 ### Milestone 73 — Full-Recipe CC3M+VG Re-run vs Flickr-Only Control *(Planned — `D-061` follow-up A)*
 - **Why:** The only large-corpus vision run was Stage-1-only, skipped M28 NegCLIP co-alignment, overwrote the old checkpoint, and is confounded (COCO `R@1 1.90 -> 1.70`, SugarCrepe `61.66 -> 61.17`). Encoder quality bounds `M66`'s cycle gate.
 - **Step 0:** back up (`data/checkpoints_prev/`); re-measure COCO `R@1/5/10` (full `n=1000`, README basis), SugarCrepe, ESC-50, SpeechCmd, PIQA, CSQA, `quar_leaks`, `BWT`.
-- **Scope:** `train encoders --max-cc3m 25000 --max-vg 25000` **with** co-alignment vs control `--max-cc3m 0 --max-vg 0` (Flickr-only, same epochs/seed/total steps), `>= 2` seeds per arm; COCO-val dHash dedup stays on.
+- **Scope:** `train encoders --max-cc3m 25000 --max-vg 25000` **with** co-alignment vs control `--max-cc3m 0 --max-vg 0` (Flickr-only, same epochs/seed/total steps), `>= 2` seeds per arm; COCO-val dHash dedup stays on. Corpus selection follows `D-067`: run the permissive variant (corpora tiered Permissive in `docs/DATA_LICENSES.md`) first; CC3M/VG arms only if their tier allows, otherwise they become a research-tier comparison under the `M76b` wall rule.
 - **Verification gate:** adopt only if COCO `R@5` and SugarCrepe do not regress vs control (`>= +0.5 pp`, or noise-equal with CI over the seeds; margin pre-registered in `docs/JOURNAL.md`) and guardrails clean (`quar_leaks=0`, rollbacks `0`); else keep control and log the negative result.
-- **Depends on:** none (loaders exist). **Cost:** ~2.7 GPU-h total (~40 min/arm/seed), `< 2.5 GiB`.
+- **Depends on:** `M76a`. **Cost:** ~2.7 GPU-h total (~40 min/arm/seed), `< 2.5 GiB`.
 
 ### Milestone 74 — Visual Genome Triple Ingestion *(Planned — `D-061` follow-up B)*
 - **Why:** Relational grounding for SugarCrepe/`spatial_rel` without new weights.
@@ -214,13 +223,24 @@ flowchart TD
 - **Verification gate:** COCO and SugarCrepe do not regress and at least one improves beyond run-to-run noise; else revert via backup.
 - **Depends on:** `M73`. **Cost:** ~7 GB download, a few GPU-min, `< 2 GiB`.
 
-### Milestone 76 — Starter Checkpoint Pack + Lighter Bootstrap *(Planned — `D0`)*
-- **Why:** README: "No data or weights are shipped"; a full bootstrap takes many GPU-hours, so others cannot run `noema`.
-- **Step 0:** measure the current bootstrap (wall time, disk, GPU-h) per `train` target; `data/checkpoints` is `566 MB`; list which current checkpoints depend on non-commercial data (permissive-pack retrain scope).
-- **Scope:** a reproducible pack builder (`noema-cli pack`) exporting the frozen `512d` `.bpk` + JSON sidecars + a minimal seed session with checksums; a "light" bootstrap path that skips heavy corpora (CC3M/VG/full wiki) and a documented licence manifest. **Licence policy (`D-066`, two tiers):** the default published pack is trained only on permissive data (retrain or swap any encoder whose current weights depend on Flickr30k/ESC-50 or other non-commercial sources); an optional, clearly labelled research pack may contain non-commercial/copyleft-derived weights with their inherited terms. Every pack ships a per-checkpoint licence manifest listing its training sources.
-- **Verification gate:** on a clean checkout, `doctor` + `eval` pass from the pack with a time/disk budget pre-registered after Step 0; pack `sha256` listed; `Composite` unchanged vs source mind; the permissive pack's manifest lists no non-commercial, request-only, copyleft or undisclosed synthetic source.
-- **Depends on:** `M73` (ship the final vision checkpoint). **Cost:** CPU/disk; no new training.
+### Milestone 76a — Licence & Lineage Audit *(Completed — `D-067`, `docs/DATA_LICENSES.md`)*
+- **Why:** Establish which checkpoints can enter the default publishable permissive pack.
+- **Status:** Completed via `docs/DATA_LICENSES.md` (18 datasets audited, checkpoint lineage mapped, replacement candidates verified). Remaining `unknown — determine in M76a Step 0` rows (`rim_specialists_512d`, `speech_decoder_512d`, `output_router_512d`, `vision_bind_512d`, `temporal_vision_512d` upstream, `WT-MM/lerobot_tactile`) are tracked as Step-0 leftovers before `M76c` packing.
+- **Verification gate:** every shipped checkpoint has a verified licence tier in `docs/DATA_LICENSES.md`.
 
+### Milestone 76b — Permissive-Only Retrains *(Planned — Measure-First, `D-067`)*
+- **Why:** Push the publishable permissive pack as far as possible before touching research-only data.
+- **Step 0:** record the current full `eval` scorecard (README numbers) as the baseline.
+- **Scope:** retrain each blocked checkpoint on permissive/distillable data in the dependency order from `docs/DATA_LICENSES.md` §4 (`grounding_512d` → `vision_encoder_512d` → `audio_encoder_512d` → `contextual_text_512d` / `text_vocoder_512d` → downstream re-alignment), one component at a time, A/B vs current checkpoint.
+- **Verification gate:** adopt each permissive retrain when within a pre-registered margin of the current checkpoint (or better). **Wall rule:** only if a component stays below margin after `>= 2` honest attempts (logged in `docs/JOURNAL.md`) may a research-tier comparison be run.
+- **Depends on:** `M76a`. **Cost:** per `docs/DATA_LICENSES.md` §4 (`~40 min/arm` measured for vision; others unmeasured).
+
+### Milestone 76c — Pack Builder + Lighter Bootstrap *(Planned — `D0`, `D-066`)*
+- **Why:** README: "No data or weights are shipped"; a full bootstrap takes many GPU-hours, so others cannot run `noema`.
+- **Step 0:** measure bootstrap wall time, disk, GPU-h per `train` target (`data/checkpoints` is `566 MB`).
+- **Scope:** reproducible pack builder (`noema-cli pack`) exporting the frozen `512d` `.bpk` + JSON sidecars + a minimal seed session with checksums; a "light" bootstrap path skipping heavy corpora; per-checkpoint licence manifest. **Licence policy (`D-066`, two tiers):** default published pack contains only permissive/distillable checkpoints; optional clearly labelled research pack may carry NC/copyleft-derived weights.
+- **Verification gate:** on a clean checkout, `doctor` + `eval` pass from the pack with time/disk budget pre-registered; pack `sha256` listed; `Composite` unchanged vs source mind; permissive pack manifest lists no NC, request-only, copyleft, or undisclosed synthetic source.
+- **Depends on:** `M76b`. **Cost:** CPU/disk; no new training.
 ---
 
 ## Phase 15: Deployment Modes, Brain Mechanisms & Audio (`M77`–`M88`)
@@ -318,7 +338,7 @@ flowchart TD
 - **Step 0:** `LlmTalkerBridge` does not exist in code (only the `AgentBridge` output-channel enum, `noema-core/src/lib.rs:1046`); verify the Lemonade endpoint (`http://localhost:13305`) and its model list; record `noema` alone vs the small LLM alone on Suite J / frontier MCQ and `LongMemEval`.
 - **Scope:** a decoupled bridge (separate crate/feature, off by default, local endpoint only) routing a query when `SelfModel` confidence `<` a threshold **pre-registered after Step 0**; delegated answers are provenance-tagged, never written to memory without corroboration/quarantine; benchmark arms: `noema`, LLM, `noema`+LLM (delegated), always-LLM, random-routing control. No LLM output enters the cognitive loop, JEPA predictor, or specialists.
 - **Verification gate:** reports amplification (accuracy vs cost/latency) per arm with CIs; routing beats random routing at equal delegation rate; `0` writes from delegated answers to concepts/memory; core builds and passes all gates with the feature disabled; eval hygiene (held-out items are never used to tune the threshold).
-- **Depends on:** `M62` `SelfModel` (done); `M76` helpful. **Cost:** CPU + external server; no VRAM in `noema`.
+- **Depends on:** `M62` `SelfModel` (done); `M76c` helpful. **Cost:** CPU + external server; no VRAM in `noema`.
 
 ### Milestone 90 — Distributed Online Learning (shared filtered discoveries) *(Planned)*
 - **Why:** Multiple agents/devices learn different things; sharing only *filtered discoveries* (nameless concepts, lexical bindings, grammar rules, schemas) via a coordinator and merging in sleep scales learning without sharing raw data or weights.
@@ -393,9 +413,9 @@ flowchart TD
 
 ## Recommended Next 3 Steps
 
-1. **`M67` + `M68` (CPU-only, no dependencies, ~2 dev-days together):** quarantine tagging unblocks the `M66` leak gate, and compute interoception is the cheapest verified gap.
-1. **`M73` Full-recipe CC3M+VG re-run vs Flickr-only control (~2.7 GPU-h):** resolves the confounded `D-061` result and fixes the encoder quality that bounds `M66`, `M74`, `M75`, `M76`.
-2. **`M70` Code-language registry (+ Go as third language; Go must be installed first), then `M66` Step 0 baseline:** `M70` is cheap and removes hardcoded Rust/Python (invariant 1); the `M66` Step 0 baseline needs no new training and sizes the imagination work. If you prefer deployment first, `M77` (Reactive S1-only) is the next independent item.
+1. **`M76b` permissive retrains:** start with the first blocked foundational checkpoint in `docs/DATA_LICENSES.md` §4 order (`grounding_512d.bpk`, replacing CIFAR-100 with DOCCI or Open Images CC BY 2.0).
+2. **`M73` permissive variant:** vision-corpus A/B using permissive corpora, feeding `M76b`.
+3. **`M67` + `M68` (CPU-only) or `M70` (TypeScript on Node 26 `v26.12.0`):** zero install prerequisites, runnable in parallel with GPU retrains.
 
 ## Open Questions for the User
 
@@ -403,7 +423,8 @@ flowchart TD
 2. **Priority:** do `M73` (encoder corpus re-run) before `M66`, or render on the current weak encoder (COCO `R@1 ≈ 1.7%`)? Is a PSNR/SSIM + Orbia gate enough, or do you want human review in `noema ui`?
 3. **Voice:** imitation policy (explicit-request only? consent flag per speaker? spoken watermark?) or a single persona only; stay at 16 kHz or add a 24 kHz path; is multilingual (ES/DE) voice quality in scope; is a decoupled eval harness with external models (UTMOS, independent speaker encoder, Lemonade) acceptable?
 4. **Eval/doc timings:** do you have logs for the unverified timings (`70.1 s`, `96.6 s`, `19m04`, `15.7 min`, `42.6 s`) or should they be re-measured in Step 0? Is a latent-collision metric a hard CI gate for online encoder learning? Is real-hardware babbling in scope (`M83`) or sim only?
-5. **Lemonade (`M89`):** is the local endpoint (`http://localhost:13305`) available, and which small models may be used? Any constraint on routing delegated answers into memory (default: never without corroboration)?
+. **Share-alike (`CC BY-SA 4.0`) sources:** may ConceptNet 5 and Simple English Wikipedia enter the default publishable permissive pack (with attribution), or replace with Wikidata (`CC0`) + FineWeb-Edu / Project Gutenberg?
+7. **`Unclear` licences:** verify `lerobot_tactile` HF dataset IDs in `scripts/download_robotics_datasets.sh`, and confirm excluding CC3M and CIFAR-100 from the permissive pack.
 
 ---
 

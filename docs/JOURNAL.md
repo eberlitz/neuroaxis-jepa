@@ -142,3 +142,13 @@
 - **Affected milestones:** `M76` (two packs + manifest; permissive-pack retrain scope for Flickr30k/ESC-50-dependent encoders), `M80`/`M87`/`M88` (ESD/Expresso local tier only; LibriSpeech/Common Voice permissive), `M85` (Rosetta Code with GFDL attribution, `tiny-codes` with dedup + disclosure, research pack only), deferred Cosmopedia/SSv2.
 - Request-only datasets (ESD) get documented manual acquisition, never auto-download. Not legal advice; re-check upstream terms before any publication.
 - Closes the `D-062` open questions on synthetic/copyleft and non-commercial data.
+
+### D-067 — Permissive-First Strategy for the Publishable Pack (`2026-12-19`)
+- **Decision (user):** focus first on the publishable pack trained only on permissive, distillation-allowed data and push its quality as far as possible; research-tier data is used only after a documented wall (`>= 2` honest permissive attempts below a pre-registered margin), as a comparison.
+- **Definitions:** permissive = PD/CC0/CC BY/ODC-By/MIT/Apache/BSD/WordNet-style terms (attribution in manifest); synthetic data only from generators whose licence allows training other models; share-alike (CC BY-SA) tracked as its own class pending a user decision; evaluation on non-commercial benchmarks is allowed (only training sources set the tier).
+- **Audit:** `docs/DATA_LICENSES.md` (`M76a`): 18 datasets audited; blocked checkpoints include `grounding_512d` (CIFAR-100 unclear), `vision_encoder_512d` (Flickr30k NC), `audio_encoder_512d` (ESC-50 NC), `contextual_text_512d` / `text_vocoder_512d` (TinyStories GPT-generated + SimpleWiki SA), `conceptnet_commonsense_en.tsv` (ConceptNet SA), and downstream aligned checkpoints.
+- **Roadmap:** `M76` split into `M76a` (audit) → `M76b` (permissive retrains) → `M76c` (pack builder); `M73` gated on `M76a`.
+
+### D-068 — M70 Third Gate Language Switched to TypeScript on Node 26 (`2026-12-19`)
+- **Decision (user):** pin **TypeScript (`node` v26.12.0 native type-stripping, already installed on host)** as the third gate language for `M70` instead of Go, removing the Go install prerequisite.
+- **Scope:** Go (once installed), JavaScript (`node`), and HTML/CSS (parse/validate-only via `M86`) follow after the TypeScript gate passes. Optional `tsc --noEmit` can be added if installed later.
