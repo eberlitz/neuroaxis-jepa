@@ -277,6 +277,18 @@ pub struct SensoryFrame {
     pub salience: f32,
     #[serde(default)]
     pub source_summary: Option<String>,
+    /// True when this frame was generated internally (e.g. `M66` imagination renderer or
+    /// latent rollout) rather than observed from external reality (`M67` provenance quarantine).
+    #[serde(default)]
+    pub is_imagination: bool,
+}
+
+impl SensoryFrame {
+    /// Marks whether this frame originates from internal imagination (`M67`).
+    pub fn with_imagination(mut self, is_imagination: bool) -> Self {
+        self.is_imagination = is_imagination;
+        self
+    }
 }
 
 /// Coarse grammatical role used by syntactic composition and zero-shot induction.
@@ -843,6 +855,9 @@ pub struct EpochTelemetry {
     pub router_gates: Vec<(DecoderChannelKind, f32)>,
     #[serde(default)]
     pub is_inner_voice: bool,
+    /// True when this epoch received internally imagined frames (`M67` provenance quarantine).
+    #[serde(default)]
+    pub is_imagination: bool,
     #[serde(default)]
     pub affect: AffectSnapshot,
     pub actions: Vec<CognitiveAction>,

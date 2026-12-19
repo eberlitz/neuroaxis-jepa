@@ -1289,6 +1289,7 @@ fn format_thought_summary(thought: &ThoughtState) -> Value {
         "preferred_lang": thought.preferred_lang.as_str(),
         "is_idle": thought.is_idle,
         "is_inner_voice": tel.is_inner_voice,
+        "is_imagination": tel.is_imagination,
         "idle_streak": thought.idle_streak,
         "sleep_cycles": thought.sleep_cycles,
         "input_summary": tel.input_summary,

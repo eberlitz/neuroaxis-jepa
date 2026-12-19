@@ -999,6 +999,7 @@ mod tests {
                     timestamp_unix_secs: 1_700_000_000 + step,
                     router_gates: Vec::new(),
                     is_inner_voice: false,
+                    is_imagination: false,
                     affect: neuroaxis_core::AffectSnapshot::default(),
                     actions: Vec::new(),
                 },

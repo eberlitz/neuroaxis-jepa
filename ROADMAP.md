@@ -160,12 +160,11 @@ flowchart TD
 
 Permissive-first (`D-067`): the publishable pack is the primary track.
 
-### Milestone 67 — Imagination Provenance Quarantine *(Planned)*
+### Milestone 67 — Imagination Provenance Quarantine *(Completed — `D-070`)*
 - **Why:** Rendered imagery re-encoded by the vision tower must not become "perception" (invariant 7; the `M66` gate "0 Idle/Sleep leaks").
-- **Step 0:** Synthetic test on the current engine: render → re-ingest; measure concept/Hopfield/Hebbian growth (expected: leak).
-- **Scope:** `is_imagination` flag on frames/packets (new; the existing `is_inner_voice` at `neuroaxis-core/src/lib.rs:845` and its gating at `engine.rs:2287,2701` is the template), Sleep replay exclusion, additive serde defaults.
-- **Verification gate:** `0` concept/Hopfield/Hebbian writes from imagination ticks across a `1,000`-epoch idle stream; 4 invariant tests pass; `eval --compare` no regression.
-- **Depends on:** none. **Cost:** CPU only, ~1 dev-day.
+- **Status:** Completed (`D-070`). Added `#[serde(default)] is_imagination: bool` to `SensoryFrame` (with `.with_imagination(bool)`) and `EpochTelemetry`, propagated to `mcp.rs`, `web_cockpit.rs`, and `neuroaxis-inspector` (`[IMAGINATION]` badge). Quarantined imagined frames strictly read-only in `engine.rs` (skip `process_perceptual_frame_with_vram`, adapter observations, and all Hebbian/Hopfield/episode/JEPA/plasticity/System-1 write sites; read-only `memory.recall`), and blocked echo loops in `daemon.rs`/`inner_voice.rs`.
+- **Verification gate:** `m67_imagination_provenance_quarantine_zero_leaks_1000_epochs` PASS (Step-0 leak proof + `0` concept/synapse/relation/episode leaks over 1,000 epochs w/ 50 imagined frames + serde default); 4 invariant tests PASS; `clippy` clean; `eval --compare` `Composite 100.0`, `0` regressions.
+- **Depends on:** none. **Cost:** CPU only, zero `.bpk` writes.
 
 ### Milestone 68 — Compute Interoception (resource state as affect input) *(Planned)*
 - **Why:** `AffectSignals` (`affect.rs:73-83`) has no compute/resource input; real overload (VRAM, latency, queue) is invisible to `AffectModule`. Cheapest gap in the biological audit.

@@ -663,7 +663,7 @@ impl OutputSubscriber for DaemonInnerVoiceSubscriber {
     }
 
     fn on_epoch(&mut self, thought: &ThoughtState, engine: &CognitiveEngine) {
-        if thought.is_idle || thought.telemetry.is_inner_voice {
+        if thought.is_idle || thought.telemetry.is_inner_voice || thought.telemetry.is_imagination {
             return;
         }
         // Strictly non-blocking so external LLM latency can never stall the neural thread.
@@ -899,6 +899,7 @@ fn run_daemon_camera_loop(
                         text: None,
                         salience: 0.9,
                         source_summary: Some(format!("LiveCamVideo({device_path})")),
+                        is_imagination: false,
                     }));
                 }
             }
@@ -911,6 +912,7 @@ fn run_daemon_camera_loop(
             text: None,
             salience: 1.0,
             source_summary: Some(format!("LiveCam({device_path})")),
+            is_imagination: false,
         };
         let _ = handle.send_input(SensoryInput::PerceptualFrame(frame_in));
 
@@ -2589,6 +2591,7 @@ fn encode_image_block_parallel(
                                     "VisionFile({}x{}, {fname})",
                                     rgb.width, rgb.height
                                 )),
+                                is_imagination: false,
                             }))
                         }
                     });
@@ -2671,6 +2674,7 @@ fn encode_image_block_parallel(
                             source_summary: Some(format!(
                                 "VisionNeuralFile({width}x{height}, {fname})"
                             )),
+                            is_imagination: false,
                         }));
                     }
                 }
@@ -2805,6 +2809,7 @@ fn encode_audio_block_parallel(
                                     text: if w_idx == 0 { label_text.clone() } else { None },
                                     salience: 1.0,
                                     source_summary: Some(summary),
+                                    is_imagination: false,
                                 });
                             }
                             Ok(PreppedAudio::Handcrafted(frames))
@@ -2889,6 +2894,7 @@ fn encode_audio_block_parallel(
                             text,
                             salience: 1.0,
                             source_summary: Some(summary),
+                            is_imagination: false,
                         });
                     }
                 }
@@ -3490,7 +3496,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             if let Ok(pkt) = sub.eeg_rx.recv_timeout(Duration::from_millis(50)) {
-                if pkt.thought.telemetry.is_inner_voice {
+                if pkt.thought.telemetry.is_inner_voice || pkt.thought.telemetry.is_imagination {
                     saw_inner_voice = true;
                     break;
                 }

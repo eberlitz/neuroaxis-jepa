@@ -191,7 +191,7 @@ impl InnerVoiceOutputPipeline {
                 self.stats.inhibited_idle_or_sleep.saturating_add(1);
             return None;
         }
-        if thought.telemetry.is_inner_voice {
+        if thought.telemetry.is_inner_voice || thought.telemetry.is_imagination {
             self.stats.inhibited_recursive_inner_voice =
                 self.stats.inhibited_recursive_inner_voice.saturating_add(1);
             return None;
@@ -318,6 +318,7 @@ impl InnerVoiceInputPipeline {
             text: Some((lang, text)),
             salience: 0.45,
             source_summary: Some(preview),
+            is_imagination: false,
         })
     }
 }
@@ -466,6 +467,7 @@ mod tests {
                 timestamp_unix_secs: 1_700_000_000,
                 router_gates: vec![(DecoderChannelKind::InnerVoice, gate)],
                 is_inner_voice,
+                is_imagination: false,
                 affect: neuroaxis_core::AffectSnapshot::default(),
                 actions,
             },

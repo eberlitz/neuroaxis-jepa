@@ -1097,6 +1097,7 @@ mod tests {
                     timestamp_unix_secs: 1,
                     router_gates: gates,
                     is_inner_voice: false,
+                    is_imagination: false,
                     affect: AffectSnapshot::default(),
                     actions,
                 },

@@ -42,6 +42,7 @@ struct EpochLogEntry {
     rim_summary: String,
     actions_note: String,
     is_inner_voice: bool,
+    is_imagination: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -736,6 +737,7 @@ impl InspectorApp {
             rim_summary,
             actions_note: notes.join(" "),
             is_inner_voice: t.is_inner_voice,
+            is_imagination: t.is_imagination,
         });
         if self.history.len() >= HISTORY_CAPACITY {
             self.history.pop_front();
@@ -2419,6 +2421,11 @@ impl eframe::App for InspectorApp {
                                     ui.colored_label(
                                         egui::Color32::from_rgb(196, 154, 255),
                                         format!("[INNER VOICE · Epoch {}] {}", entry.epoch, entry.input),
+                                    );
+                                } else if entry.is_imagination {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(130, 210, 255),
+                                        format!("[IMAGINATION · Epoch {}] {}", entry.epoch, entry.input),
                                     );
                                 } else {
                                     ui.small(format!("[Epoch {}] {}", entry.epoch, entry.input));

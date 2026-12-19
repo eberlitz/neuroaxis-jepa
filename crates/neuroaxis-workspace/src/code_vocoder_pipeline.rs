@@ -1052,6 +1052,7 @@ mod tests {
                         timestamp_unix_secs: 0,
                         router_gates: Vec::new(),
                         is_inner_voice: false,
+                        is_imagination: false,
                         affect: neuroaxis_core::AffectSnapshot::default(),
                         actions,
                     },

@@ -1150,6 +1150,7 @@ pub fn run_physics_playground_demo(
                     text: None,
                     salience: 0.88,
                     source_summary: Some("mujoco_video_clip".to_string()),
+                    is_imagination: false,
                 };
                 let _ = engine.step(SensoryInput::MultiFrame(vec![vid_frame]));
                 cosine_similarity(&zf, &zr)

@@ -1358,6 +1358,7 @@ pub fn run_cognitive_eval(
                 timestamp_unix_secs: now_unix + step as u64,
                 router_gates: Vec::new(),
                 is_inner_voice: false,
+                is_imagination: false,
                 affect: neuroaxis_core::AffectSnapshot::default(),
                 actions: Vec::new(),
             },

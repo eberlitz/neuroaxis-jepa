@@ -1860,7 +1860,13 @@ impl CognitiveEngine {
             _ => false,
         };
 
-        if !matches!(input, SensoryInput::Idle) && !is_pure_inner_voice {
+        let is_pure_imagination = match &input {
+            SensoryInput::PerceptualFrame(f) => f.is_imagination,
+            SensoryInput::MultiFrame(fs) => !fs.is_empty() && fs.iter().all(|f| f.is_imagination),
+            _ => false,
+        };
+
+        if !matches!(input, SensoryInput::Idle) && !is_pure_inner_voice && !is_pure_imagination {
             if let Some(prev_src) = self.last_stimulus_source {
                 if prev_src != source
                     && (prev_src == RelationSource::Corpus || source == RelationSource::Corpus)
@@ -1888,6 +1894,7 @@ impl CognitiveEngine {
         let mut direct_active: Vec<(ConceptId, f32)> = Vec::new();
         let mut is_idle = false;
         let mut is_inner_voice_tick = false;
+        let mut is_imagination_tick = false;
         let mut has_text = false;
         let mut has_visual = false;
         let mut is_multimodal = false;
@@ -2394,6 +2401,76 @@ impl CognitiveEngine {
                                 .clone()
                                 .unwrap_or_else(|| format!("{}Frame", f.modality)),
                         );
+                        if f.is_imagination {
+                            is_imagination_tick = true;
+                            epoch_modalities.push(f.modality.clone());
+                            // M67: strictly read-only imagination provenance quarantine.
+                            // Never call `process_perceptual_frame_with_vram`, never record
+                            // adapter observations, and never mint concepts/relations/episodes.
+                            if let Some((lang, txt)) = &f.text {
+                                has_text = true;
+                                let syn = SyntacticRelationalSpecialist::analyze_with_learner_and_source(
+                                    &mut self.memory,
+                                    lang,
+                                    txt,
+                                    &workspace_summary,
+                                    None,
+                                    None,
+                                    self.epoch,
+                                    RelationSource::InnerVoice,
+                                )?;
+                                for (cid, w) in syn.active_concepts {
+                                    let scaled = (w * 0.45).clamp(0.10, 0.55);
+                                    direct_active.push((cid, scaled));
+                                }
+                                if l2_norm(&syn.syntactic_vec) > 1e-6 {
+                                    syn_vecs.push(
+                                        syn.syntactic_vec.iter().map(|&v| v * 0.45).collect(),
+                                    );
+                                }
+                                unk_sum += syn.unknown_ratio;
+                                text_cnt += 1;
+                            }
+                            if f.modality != ModalityId::text() {
+                                has_visual = true;
+                                let emb = if let Some(raw) = &f.raw_features {
+                                    if !raw.is_empty() && l2_norm(raw) > 1e-6 {
+                                        self.perceptual_adapters.project_embedding(
+                                            &f.modality,
+                                            raw,
+                                            dim,
+                                            &self.device,
+                                        )?
+                                    } else {
+                                        l2_normalize(&f.embedding)
+                                    }
+                                } else if f.embedding.len() == dim
+                                    && l2_norm(&f.embedding) > 1e-6
+                                    && self.perceptual_adapters.get(&f.modality).is_some_and(|m| {
+                                        m.updates > 0 && m.in_dim == dim && m.out_dim == dim
+                                    })
+                                {
+                                    self.perceptual_adapters.project_embedding(
+                                        &f.modality,
+                                        &f.embedding,
+                                        dim,
+                                        &self.device,
+                                    )?
+                                } else {
+                                    l2_normalize(&f.embedding)
+                                };
+                                if emb.len() == dim && l2_norm(&emb) > 1e-6 {
+                                    let (_, hits) =
+                                        self.memory.recall(&emb, &[], &self.preferred_lang, 4);
+                                    for (cid, _, sim) in hits {
+                                        let scaled = (sim * 0.45).clamp(0.10, 0.55);
+                                        direct_active.push((cid, scaled));
+                                    }
+                                    perc_vecs.push(emb);
+                                }
+                            }
+                            continue;
+                        }
                         if f.modality == ModalityId::inner_voice() {
                             epoch_modalities.push(ModalityId::inner_voice());
                             if let Some((lang, txt)) = &f.text {
@@ -2674,6 +2751,8 @@ impl CognitiveEngine {
                     if frames.iter().all(|f| f.modality == ModalityId::inner_voice()) {
                         is_inner_voice_tick = true;
                         input_summary = format!("InnerVoice({})", mod_labels.join(" + "));
+                    } else if frames.iter().all(|f| f.is_imagination) {
+                        input_summary = format!("Imagination({})", mod_labels.join(" + "));
                     } else {
                         input_summary = mod_labels.join(" + ");
                     }
@@ -2698,7 +2777,8 @@ impl CognitiveEngine {
         }
 
         // Cross-modal identity accumulation & quarantine sighting updates during wakefulness.
-        if !is_idle && !is_inner_voice_tick && !direct_active.is_empty() {
+        let is_internal_provenance = is_inner_voice_tick || is_imagination_tick;
+        if !is_idle && !is_internal_provenance && !direct_active.is_empty() {
             for (i, &(ci, ai)) in direct_active.iter().enumerate() {
                 if ai > 0.20 {
                     self.memory.touch_concept_sighting(ci, self.epoch);
@@ -2944,11 +3024,11 @@ impl CognitiveEngine {
         );
 
         // 4. Online Hebbian consolidation & timestamped episodic trace storage (CPU + VRAM).
-        if !is_inner_voice_tick && direct_active.len() >= 2 {
+        if !is_internal_provenance && direct_active.len() >= 2 {
             self.memory.strengthen_hebbian(&direct_active, 0.08, 0.01);
         }
         let pre_affect_snap = self.affect.last_snapshot();
-        if !is_idle && !is_inner_voice_tick && qa_answer.is_none() && l2_norm(&sensory_vec) > 1e-4 {
+        if !is_idle && !is_internal_provenance && qa_answer.is_none() && l2_norm(&sensory_vec) > 1e-4 {
             self.memory.store_episodic_trace_with_affect(
                 sensory_vec.clone(),
                 direct_active.clone(),
@@ -3605,7 +3685,7 @@ impl CognitiveEngine {
                 .unwrap_or(false)
         });
 
-        if !is_idle && !is_inner_voice_tick && l2_norm(&sensory_vec) > 1e-4 {
+        if !is_idle && !is_internal_provenance && l2_norm(&sensory_vec) > 1e-4 {
             let mut label_hint = direct_active.iter().find_map(|&(cid, _)| {
                 let is_closed = self
                     .memory
@@ -3668,7 +3748,7 @@ impl CognitiveEngine {
             self.slots = next_slots;
             self.rim_states = next_rim_states;
         }
-        if !is_inner_voice_tick {
+        if !is_internal_provenance {
             self.plasticity.observe_step_with_slots_and_action(
                 &sensory_vec,
                 &memory_vec,
@@ -3736,7 +3816,7 @@ impl CognitiveEngine {
         }
 
         if !is_idle
-            && !is_inner_voice_tick
+            && !is_internal_provenance
             && !direct_active.is_empty()
             && (top_policy == PolicyActionKind::StoreEpisode
                 || prob_of(PolicyActionKind::StoreEpisode) >= 0.28)
@@ -3750,7 +3830,7 @@ impl CognitiveEngine {
             });
         }
 
-        if !is_idle && !is_inner_voice_tick && qa_answer.is_none() && negation_summary.is_none() {
+        if !is_idle && !is_internal_provenance && qa_answer.is_none() && negation_summary.is_none() {
             let newly_defined: Vec<ConceptId> = actions
                 .iter()
                 .filter_map(|a| match a {
@@ -3832,7 +3912,7 @@ impl CognitiveEngine {
         }
 
         if has_text
-            && !is_inner_voice_tick
+            && !is_internal_provenance
             && !direct_active.is_empty()
             && qa_answer.as_ref().is_none_or(|q| q.grounded)
         {
@@ -3923,7 +4003,7 @@ impl CognitiveEngine {
         let density_alpha = (1.0 - exponential_decay_factor(dt_secs, 5.0)).clamp(0.15, 0.75);
         self.subjective_time_density =
             (1.0 - density_alpha) * self.subjective_time_density + density_alpha * inst_density;
-        if !is_idle && !is_inner_voice_tick && source == RelationSource::HumanDirect {
+        if !is_idle && !is_internal_provenance && source == RelationSource::HumanDirect {
             self.last_user_unix_secs = now_unix_secs;
         }
         if novel_events > 0.0 {
@@ -3943,7 +4023,7 @@ impl CognitiveEngine {
         });
         let has_spoken_action = !is_idle
             && !did_sleep
-            && !is_inner_voice_tick
+            && !is_internal_provenance
             && actions.iter().any(|a| {
                 matches!(
                     a,
@@ -4025,7 +4105,7 @@ impl CognitiveEngine {
 
         // Record compact real System-2 demonstration on active non-inner-voice ticks so sleep
         // can compile/refine System 1 autonomic skills (`M33`/`M40`).
-        if !is_idle && !is_inner_voice_tick {
+        if !is_idle && !is_internal_provenance {
             let best_pol_idx = policy_probs
                 .first()
                 .map(|(k, _)| k.index())
@@ -4065,6 +4145,7 @@ impl CognitiveEngine {
             timestamp_unix_secs: now_unix_secs,
             router_gates,
             is_inner_voice: is_inner_voice_tick,
+            is_imagination: is_imagination_tick,
             affect: affect_snap,
             actions,
         })
@@ -7234,6 +7315,7 @@ mod tests {
                 text: None,
                 salience: 1.0,
                 source_summary: Some("vis_frame".to_string()),
+                is_imagination: false,
             }))
             .expect("vision frame succeeds");
         let cid_vis = tel_v.active_concepts[0].0;
@@ -7246,6 +7328,7 @@ mod tests {
                 text: None,
                 salience: 1.0,
                 source_summary: Some("aud_frame".to_string()),
+                is_imagination: false,
             }))
             .expect("audio frame succeeds");
         let cid_aud = tel_a.active_concepts[0].0;
@@ -7392,6 +7475,7 @@ mod tests {
             text: None,
             salience: 1.0,
             source_summary: Some("vis_test".to_string()),
+            is_imagination: false,
         };
         let r2 = eng_ref
             .step_with_dt(SensoryInput::PerceptualFrame(vis_frame.clone()), 1.0)
@@ -7912,6 +7996,7 @@ mod tests {
             text: Some((kl.clone(), "zorbak".to_string())),
             salience: 1.0,
             source_summary: Some("kl_pivot_frame".to_string()),
+            is_imagination: false,
         };
         for _ in 0..3 {
             let _ = engine.step(SensoryInput::PerceptualFrame(frame.clone())).expect("step");
@@ -8033,5 +8118,114 @@ mod tests {
             engine.grammar_rules().is_determiner(&en, "the"),
             "expected EN seeded rules to remain intact"
         );
+    }
+
+    #[test]
+    fn m67_imagination_provenance_quarantine_zero_leaks_1000_epochs() {
+        let device = Device::flex();
+        device.seed(67);
+        let cfg = WorkspaceConfig {
+            dim: 64,
+            num_slots: 4,
+            ..Default::default()
+        };
+
+        // Step-0 baseline proof: unquarantined novel visual frame DOES leak into memory.
+        let mut leak_engine = CognitiveEngine::new(
+            WorkspaceModel::new(&cfg, &device),
+            seed_english_lexicon(cfg.dim),
+            cfg.clone(),
+            device.clone(),
+        );
+        let c0 = leak_engine.memory().concept_count();
+        let e0 = leak_engine.memory().episode_count();
+        let novel_emb =
+            deterministic_unit_vec(neuroaxis_core::stable_hash(b"m67_novel_imagined_0"), cfg.dim);
+        let leak_tel = leak_engine
+            .step(SensoryInput::PerceptualFrame(SensoryFrame {
+                modality: ModalityId::vision(),
+                embedding: novel_emb,
+                raw_features: None,
+                text: None,
+                salience: 1.0,
+                source_summary: Some("unquarantined_render".to_string()),
+                is_imagination: false,
+            }))
+            .expect("unquarantined frame step succeeds");
+        assert!(!leak_tel.is_imagination);
+        assert!(
+            leak_engine.memory().concept_count() > c0 || leak_engine.memory().episode_count() > e0,
+            "Step-0 proof expected unquarantined render to mutate concepts or episodes"
+        );
+
+        // Verification gate: 1,000-epoch idle + imagination + sleep stream yields ZERO leaks.
+        let mut engine =
+            CognitiveEngine::new(WorkspaceModel::new(&cfg, &device), seed_english_lexicon(cfg.dim), cfg, device);
+        let rel_count = |m: &AssociativeMemory| -> usize {
+            m.concept_order()
+                .iter()
+                .map(|&c| m.relations_for(c).len())
+                .sum()
+        };
+        let base_concepts = engine.memory().concept_count();
+        let base_synapses = engine.memory().total_synapse_count();
+        let base_relations = rel_count(engine.memory());
+        let base_episodes = engine.memory().episode_count();
+
+        let mut imagination_ticks = 0usize;
+        for step in 0..1000usize {
+            let input = if step % 20 == 0 {
+                let emb = deterministic_unit_vec(
+                    neuroaxis_core::stable_hash(format!("m67_imagined_{step}").as_bytes()),
+                    64,
+                );
+                SensoryInput::PerceptualFrame(
+                    SensoryFrame {
+                        modality: ModalityId::vision(),
+                        embedding: emb,
+                        raw_features: None,
+                        text: None,
+                        salience: 0.9,
+                        source_summary: Some(format!("imagined_frame_{step}")),
+                        is_imagination: false,
+                    }
+                    .with_imagination(true),
+                )
+            } else {
+                SensoryInput::Idle
+            };
+            let tel = engine.step(input).expect("m67 step succeeds");
+            if step % 20 == 0 {
+                imagination_ticks += 1;
+                assert!(tel.is_imagination, "expected tel.is_imagination == true on imagined tick");
+                assert!(
+                    tel.actions.iter().all(|a| !matches!(
+                        a,
+                        CognitiveAction::InducePerceptualConcept { .. }
+                            | CognitiveAction::InduceConcept { .. }
+                            | CognitiveAction::LearnRelation { .. }
+                            | CognitiveAction::BindLexeme { .. }
+                    )),
+                    "imagined tick emitted a mutating action: {:?}",
+                    tel.actions
+                );
+            } else {
+                assert!(!tel.is_imagination);
+            }
+        }
+        assert_eq!(imagination_ticks, 50);
+        assert_eq!(engine.memory().concept_count(), base_concepts, "0 imagined concepts leaked");
+        assert_eq!(engine.memory().total_synapse_count(), base_synapses, "0 imagined synapses leaked");
+        assert_eq!(rel_count(engine.memory()), base_relations, "0 imagined relations leaked");
+        assert_eq!(engine.memory().episode_count(), base_episodes, "0 imagined episodes leaked");
+
+        // Additive serde backwards-compatibility: legacy JSON without `is_imagination` defaults false.
+        let legacy_frame_json = serde_json::json!({
+            "modality": ModalityId::vision(),
+            "embedding": vec![0.0_f32; 4]
+        });
+        let decoded: SensoryFrame =
+            serde_json::from_value(legacy_frame_json).expect("legacy SensoryFrame deserializes");
+        assert!(!decoded.is_imagination);
     }
 }

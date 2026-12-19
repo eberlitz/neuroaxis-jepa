@@ -531,6 +531,7 @@ impl MujocoEnv {
                         text: None,
                         salience: 0.75,
                         source_summary: None,
+                        is_imagination: false,
                     });
                 }
             }

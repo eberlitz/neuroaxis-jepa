@@ -123,6 +123,7 @@ impl InputPipeline for TextInputPipeline {
             text: Some((self.default_lang.clone(), trimmed.clone())),
             salience: 1.0,
             source_summary: Some(format!("TextFrame({}): \"{}\"", self.default_lang, trimmed)),
+            is_imagination: false,
         })
     }
 }
@@ -156,6 +157,7 @@ impl VisionInputPipeline {
             text: caption,
             salience: 1.0,
             source_summary: Some(format!("VisionFrame(dim={dim})")),
+            is_imagination: false,
         })
     }
 }
@@ -198,6 +200,7 @@ impl InputPipeline for AudioInputPipeline {
             text: None,
             salience: 1.0,
             source_summary: Some(format!("AudioFrame(bands={})", raw.len())),
+            is_imagination: false,
         })
     }
 }
@@ -238,6 +241,7 @@ impl InputPipeline for SensorInputPipeline {
             text: None,
             salience: 1.0,
             source_summary: Some(format!("{}Frame(channels={})", self.modality, raw.len())),
+            is_imagination: false,
         })
     }
 }
@@ -298,6 +302,7 @@ impl InputPipeline for TimeInputPipeline {
                 "TimeFrame(dt={:.2}s, density={:.2})",
                 raw.dt_secs, raw.event_density
             )),
+            is_imagination: false,
         })
     }
 }

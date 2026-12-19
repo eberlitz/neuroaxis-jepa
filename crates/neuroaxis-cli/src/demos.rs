@@ -2755,6 +2755,7 @@ pub(crate) fn run_vocoder_demo(args: &[String]) -> Result<(), String> {
             timestamp_unix_secs: 0,
             router_gates: Vec::new(),
             is_inner_voice: false,
+            is_imagination: false,
             affect: neuroaxis_core::AffectSnapshot::default(),
             actions,
         }

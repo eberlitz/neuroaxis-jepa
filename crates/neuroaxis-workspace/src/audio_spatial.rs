@@ -342,6 +342,7 @@ pub fn extract_spatial_audio_cue(
             "AudioSpatial(az={azimuth_est:+.2}, itd={:.2}ms, ild={wideband_ild_db:+.1}dB, coh={coherence:.2})",
             itd_seconds * 1000.0
         )),
+        is_imagination: false,
     };
 
     Ok(AudioSpatialCue {
@@ -588,6 +589,7 @@ pub fn extract_audio_focus_frame(
             target.pitch_band_hz,
             buf.is_stereo()
         )),
+        is_imagination: false,
     };
     Ok((frame, isolated))
 }
