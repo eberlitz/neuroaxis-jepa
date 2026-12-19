@@ -29,7 +29,7 @@ pub fn base_projection_matrix(modality: &ModalityId, in_dim: usize, out_dim: usi
     let mut matrix = Vec::with_capacity(in_dim.saturating_mul(out_dim));
     for idx in 0..in_dim {
         let mut key = Vec::with_capacity(modality.as_str().len() + 32);
-        key.extend_from_slice(b"neuroaxis:perceptual_base:v1:");
+        key.extend_from_slice(b"noema:perceptual_base:v1:");
         key.extend_from_slice(modality.as_str().as_bytes());
         key.push(b':');
         key.extend_from_slice(&(idx as u64).to_le_bytes());

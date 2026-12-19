@@ -272,9 +272,9 @@ impl MotorActuatorOutputPipeline {
             return [0.0; 3];
         }
         let seeds = [
-            stable_hash(b"neuroaxis:motor_axis:0"),
-            stable_hash(b"neuroaxis:motor_axis:1"),
-            stable_hash(b"neuroaxis:motor_axis:2"),
+            stable_hash(b"noema:motor_axis:0"),
+            stable_hash(b"noema:motor_axis:1"),
+            stable_hash(b"noema:motor_axis:2"),
         ];
         let mut axes = [0.0f32; 3];
         let scale = gain * 4.0;

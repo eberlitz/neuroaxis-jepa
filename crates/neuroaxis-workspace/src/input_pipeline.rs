@@ -71,7 +71,7 @@ pub fn project_numeric_bands(
             continue;
         }
         let mut key = Vec::with_capacity(modality.as_str().len() + 16);
-        key.extend_from_slice(b"neuroaxis:mod_proj:v1:");
+        key.extend_from_slice(b"noema:mod_proj:v1:");
         key.extend_from_slice(modality.as_str().as_bytes());
         key.push(b':');
         key.extend_from_slice(&(idx as u64).to_le_bytes());

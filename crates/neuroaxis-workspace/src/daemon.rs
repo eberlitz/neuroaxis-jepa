@@ -1529,7 +1529,7 @@ fn should_drop_paired_text(job_id: &str, record_idx: u64, dropout_prob: f32) -> 
         return true;
     }
     let mut key = Vec::with_capacity(job_id.len() + 32);
-    key.extend_from_slice(b"neuroaxis:modality_dropout:v1:");
+    key.extend_from_slice(b"noema:modality_dropout:v1:");
     key.extend_from_slice(job_id.as_bytes());
     key.push(b':');
     key.extend_from_slice(&record_idx.to_le_bytes());

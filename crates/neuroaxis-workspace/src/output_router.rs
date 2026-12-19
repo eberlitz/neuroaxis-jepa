@@ -511,7 +511,7 @@ fn rand_f32(state: &mut u64) -> f32 {
 /// Returns a deterministic semantic prototype direction in `dim` for channel index `0..8`.
 /// Used consistently during router training and `router-demo` / `decoders-demo` probes.
 pub fn channel_semantic_prototype(channel: &DecoderChannelKind, dim: usize) -> Vec<f32> {
-    let tag = format!("neuroaxis:output_router:semantic_proto:{}", channel.index());
+    let tag = format!("noema:output_router:semantic_proto:{}", channel.index());
     deterministic_unit_vec(stable_hash(tag.as_bytes()), dim)
 }
 

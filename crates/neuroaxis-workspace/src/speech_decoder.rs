@@ -1792,8 +1792,8 @@ pub fn build_speech_training_dataset(
         return (Vec::new(), Vec::new());
     }
 
-    let style_axis0 = deterministic_unit_vec(stable_hash(b"neuroaxis:speech_style:0"), dim);
-    let style_axis1 = deterministic_unit_vec(stable_hash(b"neuroaxis:speech_style:1"), dim);
+    let style_axis0 = deterministic_unit_vec(stable_hash(b"noema:speech_style:0"), dim);
+    let style_axis1 = deterministic_unit_vec(stable_hash(b"noema:speech_style:1"), dim);
     let mut rng = seed ^ 0x517c_c1b7_2722_0a95;
     let mut all = Vec::with_capacity(total);
     let n = order.len();

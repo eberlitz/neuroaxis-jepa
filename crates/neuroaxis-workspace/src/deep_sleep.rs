@@ -132,7 +132,7 @@ pub fn role_prototype_vec(role: ThematicRole, dim: usize) -> Vec<f32> {
     // Gram-Schmidt orthogonalized basis from deterministic seeds so all 5 roles have exact 0.0 cosine!
     let mut basis: Vec<Vec<f32>> = Vec::with_capacity(5);
     for k in 0..=idx {
-        let seed = stable_hash(format!("neuroaxis_m42_role_proto_v1_{k}").as_bytes());
+        let seed = stable_hash(format!("noema_m42_role_proto_v1_{k}").as_bytes());
         let mut v = deterministic_unit_vec(seed, dim);
         for prev in &basis {
             let dot: f32 = v.iter().zip(prev.iter()).map(|(a, b)| a * b).sum();
