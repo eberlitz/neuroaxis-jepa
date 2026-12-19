@@ -1,0 +1,22 @@
+[package]
+name = "neuroaxis-mujoco"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Isolated 3D MuJoCo physics embodiment and DMControl bridge for neuroaxis"
+
+[features]
+default = []
+mujoco = ["dep:mujoco-rs"]
+viewer = ["mujoco", "mujoco-rs/viewer"]
+
+[dependencies]
+neuroaxis-core = { path = "../neuroaxis-core" }
+neuroaxis-grounding = { path = "../neuroaxis-grounding" }
+neuroaxis-memory = { path = "../neuroaxis-memory" }
+neuroaxis-workspace = { path = "../neuroaxis-workspace" }
+burn = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+mujoco-rs = { version = "7.2.0", features = ["renderer"], optional = true }

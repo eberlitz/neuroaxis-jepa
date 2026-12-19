@@ -1,0 +1,15 @@
+[package]
+name = "neuroaxis-inspector"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+neuroaxis-core = { path = "../neuroaxis-core" }
+neuroaxis-memory = { path = "../neuroaxis-memory" }
+neuroaxis-ingest = { path = "../neuroaxis-ingest" }
+neuroaxis-grounding = { path = "../neuroaxis-grounding" }
+neuroaxis-workspace = { path = "../neuroaxis-workspace" }
+burn.workspace = true
+eframe.workspace = true
+egui.workspace = true

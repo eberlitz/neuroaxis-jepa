@@ -1,0 +1,262 @@
+//! CLI entrypoint for `neuroaxis`: runtime services, evaluation, training, benchmarks,
+//! memory tools, and active verification demos.
+
+mod bench;
+mod common;
+mod demos;
+mod memory;
+mod pack;
+mod runtime;
+mod train;
+
+use std::process::ExitCode;
+
+use neuroaxis_core::DEFAULT_CONCEPT_DIM;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let Some(cmd) = args.get(1).map(String::as_str) else {
+        print_usage();
+        return ExitCode::SUCCESS;
+    };
+
+    let rest = &args[2..];
+    let result = match cmd {
+        "chat" => runtime::run_chat(rest),
+        "daemon" => runtime::run_daemon(rest),
+        "ui" => runtime::run_ui(rest),
+        "mcp" => runtime::run_mcp(rest),
+        "eval" => runtime::run_eval(rest),
+        "soak" => dispatch_soak(rest),
+        "body-bridge" => runtime::run_body_bridge(rest),
+        "doctor" => runtime::run_doctor(),
+        "pack" => pack::run_pack(rest),
+        "train" => dispatch_train(rest),
+        "bench" => dispatch_bench(rest),
+        "memory" => dispatch_memory(rest),
+        "demo" => dispatch_demo(rest),
+        "help" | "--help" | "-h" => {
+            print_usage();
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown command '{other}'. Run `neuroaxis-cli --help` for usage."
+        )),
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn dispatch_soak(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("help" | "--help" | "-h") => {
+            print_soak_usage();
+            Ok(())
+        }
+        Some("live") => runtime::run_soak_live(&args[1..]),
+        Some("wal") => runtime::run_soak_test(&args[1..]),
+        Some(flag) if flag.starts_with('-') => runtime::run_soak_live(args),
+        None => runtime::run_soak_live(&[]),
+        Some(other) => Err(format!(
+            "unknown soak mode '{other}'. Run `neuroaxis-cli soak --help` for usage."
+        )),
+    }
+}
+
+fn dispatch_train(args: &[String]) -> Result<(), String> {
+    let Some(target) = args.first().map(String::as_str) else {
+        print_train_usage();
+        return Ok(());
+    };
+    let rest = &args[1..];
+    match target {
+        "grounding" => train::run_train_grounding(rest),
+        "jepa" => train::run_train_jepa(rest),
+        "jepa-geom" => train::run_train_jepa_geom_cli(rest),
+        "rim" => train::run_train_rim(rest),
+        "policy" => train::run_train_policy(rest),
+        "encoders" => train::run_train_encoders(rest),
+        "vision-bind" => train::run_train_vision_bind_cli(rest),
+        "robotics" => train::run_train_robotics(rest),
+        "text-encoder" => train::run_train_text_encoder(rest),
+        "text-vocoder" => train::run_train_text_vocoder(rest),
+        "code-vocoder" => train::run_train_code_vocoder(rest),
+        "speech-stream" => train::run_train_speech_stream_cli(rest),
+        "neural-voice" => train::run_train_neural_voice_cli(rest),
+        "router" => train::run_train_router(rest),
+        "plausibility" => train::run_train_plausibility(rest),
+        "language" => train::run_train_language(rest),
+        "help" | "--help" | "-h" => {
+            print_train_usage();
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown train target '{other}'. Run `neuroaxis-cli train --help` for usage."
+        )),
+    }
+}
+
+fn dispatch_bench(args: &[String]) -> Result<(), String> {
+    let Some(target) = args.first().map(String::as_str) else {
+        print_bench_usage();
+        return Ok(());
+    };
+    let rest = &args[1..];
+    match target {
+        "l3" => bench::run_l3_immersion_bench_cli(rest),
+        "m64" => bench::run_m64_bench_cli(rest),
+        "scientist" => bench::run_scientist_bench_cli(rest),
+        "tom" => bench::run_tom_bench_cli(rest),
+        "episodic" => bench::run_episodic_mem_bench_cli(rest),
+        "vision-bind" => bench::run_vision_bind_bench_cli(rest),
+        "jepa-geom" => bench::run_jepa_geom_bench_cli(rest),
+        "core-v3" => bench::run_core_v3_bench(rest),
+        "rim-ablation" => bench::run_rim_ablation(rest),
+        "vram" => bench::run_bench_vram(rest),
+        "backend" => bench::run_bench_backend(rest),
+        "help" | "--help" | "-h" => {
+            print_bench_usage();
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown benchmark '{other}'. Run `neuroaxis-cli bench --help` for usage."
+        )),
+    }
+}
+
+fn dispatch_memory(args: &[String]) -> Result<(), String> {
+    let Some(action) = args.first().map(String::as_str) else {
+        print_memory_usage();
+        return Ok(());
+    };
+    let rest = &args[1..];
+    match action {
+        "specialize" => memory::run_specialize_lexicon(rest),
+        "shadow-read" => memory::run_shadow_read(rest),
+        "refresh-prototypes" => memory::run_refresh_prototypes(rest),
+        "swap-encoder" => memory::run_swap_encoder(rest),
+        "help" | "--help" | "-h" => {
+            print_memory_usage();
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown memory action '{other}'. Run `neuroaxis-cli memory --help` for usage."
+        )),
+    }
+}
+
+fn dispatch_demo(args: &[String]) -> Result<(), String> {
+    let Some(name) = args.first().map(String::as_str) else {
+        print_demo_usage();
+        return Ok(());
+    };
+    let rest = &args[1..];
+    match name {
+        "vocoder" => demos::run_vocoder_demo(rest),
+        "code-synth" => demos::run_code_synth_demo(rest),
+        "curriculum" => demos::run_curriculum_demo(rest),
+        "discourse" => demos::run_discourse_demo(rest),
+        "grammar-sleep" => demos::run_grammar_sleep_demo(),
+        "jepa1" => demos::run_jepa1_demo(rest),
+        "ui" => demos::run_ui_demo(),
+        "body" => demos::run_body_demo(rest),
+        "help" | "--help" | "-h" => {
+            print_demo_usage();
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown demo '{other}'. Run `neuroaxis-cli demo --help` for usage."
+        )),
+    }
+}
+
+fn print_usage() {
+    println!("neuroaxis — grounded continuous-loop cognitive engine ({DEFAULT_CONCEPT_DIM}d hub)");
+    println!();
+    println!("USAGE:");
+    println!("  neuroaxis-cli <command> [args...]");
+    println!();
+    println!("RUNTIME & EVALUATION:");
+    println!("  chat         Interactive Core v3 REPL (--lang, --exec-mode, --voice, --no-vocoder, --attach SOCK)");
+    println!("  daemon       Always-on Core v3 multimodal service (--curriculum, --socket, --cam, --mic, --voice)");
+    println!("  ui           Zero-GPU web thinking-flow cockpit (--bind, --socket)");
+    println!("  mcp          Zero-GPU JSON-RPC 2.0 MCP proxy over stdio");
+    println!("  eval         Leak-free comparative cognitive scorecard (--session, --full, --mujoco, --compare)");
+    println!("  soak         Autonomous stability soak (`soak live` [default] | `soak wal`)");
+    println!("  body-bridge  Live UDP/JSON sensor-motor bridge for external hardware/simulators");
+    println!("  doctor       Verify Vulkan GPU (wgpu), autodiff, and device health");
+    println!("  pack         Create, inspect, or unpack checkpoints + session tarball (create|unpack|inspect)");
+    println!();
+    println!("COMMAND GROUPS (run `<group> --help` for targets):");
+    println!("  train <target>   Train modular {DEFAULT_CONCEPT_DIM}d models & language packs");
+    println!("  bench <target>   Run measure-first cognitive, perceptual & backend benchmarks");
+    println!("  memory <action>  Maintain session lexicon, prototypes & encoder alignment");
+    println!("  demo <name>      Run active subsystem verification demos");
+}
+
+fn print_soak_usage() {
+    println!("USAGE: neuroaxis-cli soak [live|wal] [flags...]");
+    println!("  live  Full autonomous daemon + cockpit + S1 + JEPA-1 + vocoders + WAL soak (default)");
+    println!("  wal   Unattended multi-sleep stability, WAL crash-recovery & quarantine soak");
+}
+
+fn print_train_usage() {
+    println!("USAGE: neuroaxis-cli train <target> [flags...]");
+    println!("  grounding      WordNet + CIFAR-100 {DEFAULT_CONCEPT_DIM}d grounding model");
+    println!("  jepa           Self-supervised SIGReg + BPTT WorkspaceModel (Core v3 default, --core-v2 opt-in)");
+    println!("  jepa-geom      M59 additive Core v3 causal-geometric + StasisGate hardening");
+    println!("  rim            4 competitive RIM specialists");
+    println!("  policy         Active Inference Actor-Critic policy head");
+    println!("  encoders       {DEFAULT_CONCEPT_DIM}d Vision (Flickr30k) + Audio (ESC-50/SpeechCmd) + co-align (opt-in --max-cc3m N --max-vg N)");
+    println!("  vision-bind    M60 additive Foveated + MotionGatedCanvas + SlotAttention");
+    println!("  robotics       M51 anchored V-JEPA + tactile + WorkspaceModel co-training");
+    println!("  text-encoder   M41/M50 {DEFAULT_CONCEPT_DIM}d Plane-1 ContextualTextEncoder");
+    println!("  text-vocoder   M57/M64 non-AR BD3-LM TextVocoder (--bf16, --optim normuon)");
+    println!("  code-vocoder   M58 non-AR grammar-masked CodeVocoder");
+    println!("  speech-stream  M64 FastConformer-CTC StreamingSpeechEncoder");
+    println!("  neural-voice   M64 Matcha-TTS OT-CFM + Vocos NeuralVoice");
+    println!("  router         M22 sparse multi-decoder OutputRouter");
+    println!("  plausibility   M53a ConceptNet/Wiki/TinyStories PlausibilityScorer");
+    println!("  language       M65b modular offline language pack (--lang <TAG>, zero .bpk writes)");
+}
+
+fn print_bench_usage() {
+    println!("USAGE: neuroaxis-cli bench <target> [flags...]");
+    println!("  l3            M65 6-probe unsupervised L3 immersion & legacy table retirement");
+    println!("  m64           M64 4-probe natural interface (TextVocoder, SpeechStream, NeuralVoice, Cam)");
+    println!("  scientist     M63 active causal EIG experimentation & procedural skill library");
+    println!("  tom           M62 Theory of Mind, epistemic vigilance & SelfModel calibration");
+    println!("  episodic      M61 hierarchical episodic compression & eviction-cliff recall");
+    println!("  vision-bind   M60 active foveated vision, SR-RoPE & slot binding");
+    println!("  jepa-geom     M59 causal-geometric world-model & StasisGate benchmark");
+    println!("  core-v3       M55 JEPA-2 Core v3 vs Core v2 A/B benchmark");
+    println!("  rim-ablation  RIM counterfactual swap & workspace_write=0 ablation");
+    println!("  vram          100k+ quantized VRAM concept & sleep loop benchmark");
+    println!("  backend       Backend compute, parity, live-inference & optimizer A/B");
+}
+
+fn print_memory_usage() {
+    println!("USAGE: neuroaxis-cli memory <action> [flags...]");
+    println!("  specialize          Hydrate WordNet !/&/$ + ConceptNet edges & run Attract-Repel VSP");
+    println!("  shadow-read         Offline parallel shard reading (--file PATH[:lang])");
+    println!("  refresh-prototypes  Re-embed live vision/audio prototypes with current encoders");
+    println!("  swap-encoder        Hot-swap external encoder via AlignedEncoderBridge + SDC");
+}
+
+fn print_demo_usage() {
+    println!("USAGE: neuroaxis-cli demo <name> [flags...]");
+    println!("  vocoder        BD3-LM TextVocoder 5-act generation & Plane-3 copy");
+    println!("  code-synth     Grammar-masked CodeVocoder synthesis & compile/test");
+    println!("  curriculum     Interleaved multilingual + multimodal curriculum");
+    println!("  discourse      Continuous discourse, coreference & multi-hop reasoning");
+    println!("  grammar-sleep  System-2 grammar induction & deep-sleep distillation");
+    println!("  jepa1          JEPA-1 Nervous System (MOSAIC, ACT, DAgger, HIRO, 50Hz)");
+    println!("  ui             Zero-GPU web cockpit HTTP/SSE/IPC 5-act verification");
+    println!("  body           Closed 2D sensorimotor body, sleep surprise drop & UDP roundtrip");
+}

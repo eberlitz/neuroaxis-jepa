@@ -1,0 +1,14 @@
+[package]
+name = "neuroaxis-grounding"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+neuroaxis-core = { path = "../neuroaxis-core" }
+neuroaxis-memory = { path = "../neuroaxis-memory" }
+neuroaxis-ingest = { path = "../neuroaxis-ingest" }
+burn.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

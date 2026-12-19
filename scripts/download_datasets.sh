@@ -46,7 +46,7 @@ exec > >(tee -a "${LOG_FILE}") 2>&1
 
 echo "[$(date -Is)] Starting M17-M19 dataset downloads into ${DATASETS_DIR}"
 
-UA="NoemaResearchBot/0.1 (local educational dataset mirror)"
+UA="NeuroaxisResearchBot/0.1 (local educational dataset mirror)"
 
 download_atomic() {
     local url="$1"

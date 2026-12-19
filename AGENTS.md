@@ -1,6 +1,6 @@
-# AGENTS.md — AI Agent Guide for `noema`
+# AGENTS.md — AI Agent Guide for `neuroaxis`
 
-`noema` is a pure-Rust experimental cognitive architecture built around a continuous Global Workspace loop, JEPA latent predictive learning (`512d` hub), dual-tier associative memory (Hebbian + Modern Hopfield), causally isolated Affect, and a two-plane System 1 / System 2 split — explicitly **not** a next-token LLM.
+`neuroaxis` is a pure-Rust experimental cognitive architecture built around a continuous Global Workspace loop, JEPA latent predictive learning (`512d` hub), dual-tier associative memory (Hebbian + Modern Hopfield), causally isolated Affect, and a two-plane System 1 / System 2 split — explicitly **not** a next-token LLM.
 
 ## Start Here (Durable Pointers)
 
@@ -8,7 +8,7 @@
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Living system design, ADRs, benchmarks, and known quirks.
 - [`ROADMAP.md`](ROADMAP.md) — Milestone contracts and active next tracks.
 - **Data & Scripts:** `data/sessions/live/` (persistent live mind), `data/checkpoints/` (pre-trained `512d` `.bpk` weights), `scripts/` (dataset & eval benchmark downloaders).
-- **CLI Discovery:** Run `noema-cli --help` (or inspect `crates/noema-cli/src/main.rs`) for all trainers, demos, `eval`, `daemon`, `ui`, `chat`, and `mcp` subcommands.
+- **CLI Discovery:** Run `neuroaxis-cli --help` (or inspect `crates/neuroaxis-cli/src/main.rs`) for all trainers, demos, `eval`, `daemon`, `ui`, `chat`, and `mcp` subcommands.
 
 ## Hardware & Build Guardrails (AMD Strix Halo)
 
@@ -25,19 +25,19 @@
 
 ## Workspace Boundaries
 
-- `noema-core`: Pure domain contracts (`ConceptId`, `DEFAULT_CONCEPT_DIM = 512`, modalities, actions, telemetry, causally isolated affect, math). **No `burn` or `image`.**
-- `noema-memory`: Dual-tier associative memory (Hebbian semantic graph, typed relations, Modern Hopfield episodic bank, multilingual lexicon, WAL + CBOR persistence). **No `burn` or `image`.**
-- `noema-ingest`: Streaming corpus & multimodal curriculum readers with held-out eval split isolation. **No `burn` or `image`.**
-- `noema-grounding`: Shared `512d` contrastive grounding (`burn`) and cached memory hydration.
-- `noema-workspace`: Neural Global Workspace / JEPA world model, System 2 engine, read-only CPU System 1 runtime, swappable encoders/decoders, reasoning/Q&A, daemon, IPC/MCP/zero-GPU Web cockpit, and eval harness.
-- `noema-cli` & `noema-inspector`: CLI entrypoints and native `egui` + `wgpu` live inspector.
+- `neuroaxis-core`: Pure domain contracts (`ConceptId`, `DEFAULT_CONCEPT_DIM = 512`, modalities, actions, telemetry, causally isolated affect, math). **No `burn` or `image`.**
+- `neuroaxis-memory`: Dual-tier associative memory (Hebbian semantic graph, typed relations, Modern Hopfield episodic bank, multilingual lexicon, WAL + CBOR persistence). **No `burn` or `image`.**
+- `neuroaxis-ingest`: Streaming corpus & multimodal curriculum readers with held-out eval split isolation. **No `burn` or `image`.**
+- `neuroaxis-grounding`: Shared `512d` contrastive grounding (`burn`) and cached memory hydration.
+- `neuroaxis-workspace`: Neural Global Workspace / JEPA world model, System 2 engine, read-only CPU System 1 runtime, swappable encoders/decoders, reasoning/Q&A, daemon, IPC/MCP/zero-GPU Web cockpit, and eval harness.
+- `neuroaxis-cli` & `neuroaxis-inspector`: CLI entrypoints and native `egui` + `wgpu` live inspector.
 
 ## Architectural & Research Invariants
 
 1. **Language-Agnostic Concepts & Zero Hardcoded Vocabularies:** Internal cognition uses `ConceptId`, never raw strings; surface forms live in lexical binding tables. Grammar/lexicon seeding is only a bootstrap accelerator — new languages, categories, and roles must be learnable online without dataset- or language-specific hardcoding.
 2. **No LLM / Next-Token Shortcut:** Never replace the associative loop, JEPA predictor, or specialists with external LLM APIs or an autoregressive LM. (External local LLMs may only be evaluated as decoupled downstream/bridge harnesses.)
 3. **Two-Plane System 1 / System 2 Split:** System 2 owns all deliberation and online learning (GPU). System 1 runs structurally **read-only** compiled skills on CPU (zero online weight mutation) and signals System 2 via NMIs on pain, overload, surprise, or safety triggers.
-4. **Causally Isolated Affect:** Pain/joy homeostasis lives in `noema-core` with private internal state so policies cannot reward-hack it; sustained excess joy must invert into allostatic overload pain. Affect may broadcast **one-way** into learning meta-parameters (plasticity, replay count, exploration temperature, planner horizon; `M81`, `D-065`), but policies, specialists and planners must never read those meta-parameters or affect internals (enforced by tests).
+4. **Causally Isolated Affect:** Pain/joy homeostasis lives in `neuroaxis-core` with private internal state so policies cannot reward-hack it; sustained excess joy must invert into allostatic overload pain. Affect may broadcast **one-way** into learning meta-parameters (plasticity, replay count, exploration temperature, planner horizon; `M81`, `D-065`), but policies, specialists and planners must never read those meta-parameters or affect internals (enforced by tests).
 5. **Swappable Lossy Encoders & Detached Detail:** Modalities project into the shared `512d` hub through swappable encoders/adapters without retraining core weights; fine-grained detail (visual/audio focus & acoustic detail banks) stays detached from JEPA's autodiff graph.
 6. **Non-Verbal Induction & Additive `512d` Compatibility:** Unfamiliar non-verbal stimuli mint nameless `ConceptId`s (merged only via sleep unification). Preserve `512d` `.bpk` checkpoints and backwards-compatible CBOR/WAL/JSON schemas rather than retraining from scratch.
 7. **Strict Eval Hygiene:** Never ingest held-out eval splits (`COCO` test split, `ESC-50` Fold 5, unseen `SugarCrepe`) into online curricula. Stateful benchmarks must snapshot and roll back engine state in memory so eval never contaminates subsequent suites or persisted sessions.
@@ -56,13 +56,13 @@ scargo clippy --offline --workspace --all-targets -- -D warnings
 scargo test --offline --workspace -- --test-threads=1
 
 # Full leak-free benchmark suite on the live mind (add --compare <baseline.json> for A/B deltas)
-scargo run --release --offline -p noema-cli -- eval --session data/sessions/live
+scargo run --release --offline -p neuroaxis-cli -- eval --session data/sessions/live
 
-# Common diagnostics & live entrypoints (see `noema-cli --help` for full list)
-scargo run --offline -p noema-cli -- doctor
-scargo run --release --offline -p noema-cli -- curriculum-demo --items-per-source 10
-scargo run --release --offline -p noema-cli -- ui          # zero-GPU web cockpit
-scargo run --release --offline -p noema-inspector -- --smoke-test
+# Common diagnostics & live entrypoints (see `neuroaxis-cli --help` for full list)
+scargo run --offline -p neuroaxis-cli -- doctor
+scargo run --release --offline -p neuroaxis-cli -- curriculum-demo --items-per-source 10
+scargo run --release --offline -p neuroaxis-cli -- ui          # zero-GPU web cockpit
+scargo run --release --offline -p neuroaxis-inspector -- --smoke-test
 ```
 
 Changes to the neural workspace or cognitive engine must continue passing the 4 end-to-end invariant tests in `cargo test`: `idle_stream_stability_1000_epochs`, `jepa_predictive_training_decreases_loss`, `zero_shot_location_induction_from_syntax`, and `cross_lingual_portuguese_binding`.

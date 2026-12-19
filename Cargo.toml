@@ -1,14 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/noema-core",
-    "crates/noema-memory",
-    "crates/noema-ingest",
-    "crates/noema-grounding",
-    "crates/noema-workspace",
-    "crates/noema-cli",
-    "crates/noema-inspector",
-    "crates/noema-mujoco",
+    "crates/neuroaxis-core",
+    "crates/neuroaxis-memory",
+    "crates/neuroaxis-ingest",
+    "crates/neuroaxis-grounding",
+    "crates/neuroaxis-workspace",
+    "crates/neuroaxis-cli",
+    "crates/neuroaxis-inspector",
+    "crates/neuroaxis-mujoco",
 ]
 
 [workspace.package]

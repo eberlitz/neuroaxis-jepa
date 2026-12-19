@@ -101,17 +101,17 @@ Beyond a single local agent, this lab investigates whether many lightweight agen
 - **Sleep consolidation & hierarchical memory (`M61`):** The read-only `50 Hz` System 1 reflex loop (`< 10 µs`) is compiled offline from deliberate System 2 reasoning. During idle sleep, memories replay, explicit System 2 grammar rules distill into neural encoders, evicted episodes compress into durable `EpisodicChapter` nodes backed by a CRC32 cold archive, and an automated retention gate rolls back any drift.
 - **Homeostatic affect, Theory of Mind & Scientist Mode (`M62`/`M63`):** Learning-progress joy and objective pain guide exploration and avoidance, with overload flipping to pain to prevent wireheading. Mistaken beliefs are revised in place via AGM reconsolidation, `ToM`/`SelfModel` track per-source trust and calibration, and Scientist Mode runs active causal experiments compiled into procedural skills.
 - **Sparse quantized memory and swappable I/O:** `82k+` concepts fit in `45.8 MiB` of quantized VRAM (`~584 B/concept`, scaling to `250k` concepts in `127.8 MiB`). Encoders swap without retraining via closed-form alignment.
-- **Optional 3D physics embodiment:** An isolated `crates/noema-mujoco` crate (keeping all core crates 100% C/FFI-free) bridges MuJoCo DMControl and a 3D physics-to-language playground directly into JEPA, System 1, and Affect.
+- **Optional 3D physics embodiment:** An isolated `crates/neuroaxis-mujoco` crate (keeping all core crates 100% C/FFI-free) bridges MuJoCo DMControl and a 3D physics-to-language playground directly into JEPA, System 1, and Affect.
 
 ---
 
 ## Results
 
-All benchmarks below are **strictly leak-free**: `noema eval` snapshots and rolls back memory between suites via `EngineEvalSnapshot`, so online learning never leaks into evaluation. Zero `COCO val2017`, `SugarCrepe`, `WiC`, `ESC-50 Fold 5`, or `SpeechCmd` test/val clips appear in training.
+All benchmarks below are **strictly leak-free**: `neuroaxis eval` snapshots and rolls back memory between suites via `EngineEvalSnapshot`, so online learning never leaks into evaluation. Zero `COCO val2017`, `SugarCrepe`, `WiC`, `ESC-50 Fold 5`, or `SpeechCmd` test/val clips appear in training.
 
 ### Highlights
 
-- **Health:** `Composite 100.0 / 100.0`, `428/428` default workspace tests passing (`23/23` for `noema-mujoco --features mujoco`), `0` regressions.
+- **Health:** `Composite 100.0 / 100.0`, `428/428` default workspace tests passing (`23/23` for `neuroaxis-mujoco --features mujoco`), `0` regressions.
 - **Stability:** `50,173`-epoch autonomous live soak with `0` rollbacks, `0` NaN/Inf, flat RSS/VRAM and a `0.20 s` cold reload.
 - **Episodic QA:** FAIR bAbI All-20 `99.67%`.
 - **Long-term memory:** LongMemEval `R@5 81.7%` (`n=500` full).
@@ -163,7 +163,7 @@ Perception benchmarks (COCO, ESC-50, SugarCrepe, frontier MCQ) are well below th
 <summary>Full system-health metrics</summary>
 
 - `Composite 100.0 / 100.0`
-- `428/428` default workspace tests passing (`23/23` for `noema-mujoco --features mujoco`)
+- `428/428` default workspace tests passing (`23/23` for `neuroaxis-mujoco --features mujoco`)
 - `0` regressions
 - **`50,173`-epoch autonomous live soak** (`222.75 s`, `3.51 ms` steady step, `109` sleeps, `67` episodic chapters, live `TextVocoder` + `CodeVocoder` + `JEPA-1` + `50 Hz` S1 + zero-GPU `ui` + WAL compaction, `0` rollbacks, `0` NaN/Inf, flat RSS/VRAM, `0.20 s` cold reload)
 - `JEPA-1` Nervous System `0.36–0.56 ms/tick` (`857K` active Top-2 CPU params, `0` GPU contention, `-100%` post-sleep crosswind NMIs)
@@ -185,7 +185,7 @@ Perception benchmarks (COCO, ESC-50, SugarCrepe, frontier MCQ) are well below th
 
 **Footprint & Honest Ceiling:** Total neural encoder footprint is **`54.3 MiB`** (`11.3 MiB` audio + `10.1 MiB` vision + `32.9 MiB` text), and `82,209` concepts occupy **`45.87 MiB`** quantized VRAM (`127.84 MiB` at `250k` concepts, `5.95 ms` mean step). Remaining perceptual gaps vs. Same-Budget Top-1 reflect compact pre-training scale (`29k` Flickr30k, `1.6k` ESC-50, `60k` SimpleWiki vs. 13M DataCompDR / 2M AudioSet / 160 GB text) rather than architecture. A Stage-1-only vision run on `73k` Flickr30k + CC3M + Visual Genome pairs did **not** improve COCO/SugarCrepe (confounded, see [`docs/JOURNAL.md`](docs/JOURNAL.md) `D-061`), so those corpora are opt-in.
 
-> The three extra `noema-mujoco` tasks (`cheetah-run`, `hopper-hop`, `quadruped-walk`) use simplified approximate scenes; their returns (`86.3` / `149.3` / `267.2` at `20k` steps) are **not** comparable to published DMControl scores.
+> The three extra `neuroaxis-mujoco` tasks (`cheetah-run`, `hopper-hop`, `quadruped-walk`) use simplified approximate scenes; their returns (`86.3` / `149.3` / `267.2` at `20k` steps) are **not** comparable to published DMControl scores.
 
 ---
 
@@ -216,27 +216,27 @@ alias scargo='systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p C
 
 # 1. Verify tests & GPU compute
 scargo test --workspace -- --test-threads=1
-scargo run --release -p noema-cli -- doctor
+scargo run --release -p neuroaxis-cli -- doctor
 
 # 2. Download held-out eval data & run the leak-free comparative scorecard
 bash scripts/download_eval_data.sh
-scargo run --release -p noema-cli -- eval --session data/sessions/live
+scargo run --release -p neuroaxis-cli -- eval --session data/sessions/live
 
 # 3. Interactive chat, daemon, zero-GPU web cockpit, or grouped CLI (`train` / `bench` / `memory` / `demo`)
-scargo run --release -p noema-cli -- --help
-scargo run --release -p noema-cli -- chat
-scargo run --release -p noema-cli -- daemon --curriculum --session data/sessions/live --socket data/sessions/live/noema.sock
-scargo run --release -p noema-cli -- ui --socket data/sessions/live/noema.sock --bind 127.0.0.1:7878
+scargo run --release -p neuroaxis-cli -- --help
+scargo run --release -p neuroaxis-cli -- chat
+scargo run --release -p neuroaxis-cli -- daemon --curriculum --session data/sessions/live --socket data/sessions/live/neuroaxis.sock
+scargo run --release -p neuroaxis-cli -- ui --socket data/sessions/live/neuroaxis.sock --bind 127.0.0.1:7878
 # (the `ui` endpoint also serves OpenAI-compatible POST /v1/chat/completions and POST /v1/embeddings)
 
 # 4. Visual EEG Inspector (standalone or attached to daemon)
-scargo run --release -p noema-inspector -- --attach data/sessions/live/noema.sock
+scargo run --release -p neuroaxis-inspector -- --attach data/sessions/live/neuroaxis.sock
 
 # 5. Optional 3D MuJoCo Physics-to-Language Playground
 bash scripts/download_mujoco.sh
 MUJOCO_DYNAMIC_LINK_DIR=$PWD/data/cache/mujoco/mujoco-3.17.0/lib \
 LD_LIBRARY_PATH=$PWD/data/cache/mujoco/mujoco-3.17.0/lib \
-  scargo run --release -p noema-mujoco --features mujoco -- playground-demo
+  scargo run --release -p neuroaxis-mujoco --features mujoco -- playground-demo
 ```
 
 ---
@@ -245,18 +245,18 @@ LD_LIBRARY_PATH=$PWD/data/cache/mujoco/mujoco-3.17.0/lib \
 
 The repository contains code only. To reproduce the results:
 
-1. Download data: `bash scripts/download_train_data.sh` and `bash scripts/download_eval_data.sh`. Datasets are fetched from their upstream sources into `data/train/` and `data/eval/`. Optional large extras such as Visual Genome `~15 GiB` and CC3M `~4.6 GiB` are only needed for the opt-in `--max-vg` / `--max-cc3m` flags of `train encoders`. `bash scripts/download_mujoco.sh` is only needed for the optional `noema-mujoco` crate.
-2. Train the `512d` checkpoints with `noema-cli train <target>`. Start with `grounding` (the `encoders` target requires it), then the remaining targets listed by `noema-cli train --help`. The checkpoint inventory is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §2.6. A full bootstrap takes many GPU-hours.
-3. Run `noema-cli eval --session data/sessions/live` (add `--full` for complete splits).
+1. Download data: `bash scripts/download_train_data.sh` and `bash scripts/download_eval_data.sh`. Datasets are fetched from their upstream sources into `data/train/` and `data/eval/`. Optional large extras such as Visual Genome `~15 GiB` and CC3M `~4.6 GiB` are only needed for the opt-in `--max-vg` / `--max-cc3m` flags of `train encoders`. `bash scripts/download_mujoco.sh` is only needed for the optional `neuroaxis-mujoco` crate.
+2. Train the `512d` checkpoints with `neuroaxis-cli train <target>`. Start with `grounding` (the `encoders` target requires it), then the remaining targets listed by `neuroaxis-cli train --help`. The checkpoint inventory is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §2.6. A full bootstrap takes many GPU-hours.
+3. Run `neuroaxis-cli eval --session data/sessions/live` (add `--full` for complete splits).
 
 `train encoders` copies any checkpoint it overwrites into `data/checkpoints_prev/`.
 
 To share trained checkpoints and a live session between machines without git:
 
 ```bash
-scargo run --release -p noema-cli -- pack                 # writes noema-pack.tar.gz + SHA-256 manifest
-scargo run --release -p noema-cli -- pack inspect noema-pack.tar.gz
-scargo run --release -p noema-cli -- pack unpack noema-pack.tar.gz
+scargo run --release -p neuroaxis-cli -- pack                 # writes neuroaxis-pack.tar.gz + SHA-256 manifest
+scargo run --release -p neuroaxis-cli -- pack inspect neuroaxis-pack.tar.gz
+scargo run --release -p neuroaxis-cli -- pack unpack neuroaxis-pack.tar.gz
 ```
 
 ---
@@ -265,14 +265,14 @@ scargo run --release -p noema-cli -- pack unpack noema-pack.tar.gz
 
 | Crate | Role |
 |---|---|
-| `crates/noema-core` | Language-agnostic `ConceptId`, modalities, telemetry, tokenization, and math primitives. |
-| `crates/noema-memory` | Dual-tier associative memory: Hebbian + typed relation graph, Modern Hopfield bank, AGM belief revision, quarantine, and CRC32 WAL/CBOR persistence. |
-| `crates/noema-ingest` | Streaming readers for WordNet 3.0, OpenWordNet-PT, ConceptNet 5, CIFAR-100, Wiki/TinyStories, COCO/Flickr30k, and ESC-50/SpeechCmd. |
-| `crates/noema-grounding` | `512d` contrastive grounding (`DefinitionProjector`, `VisionBackbone`) and 3-layer Plane-1 `ContextualTextEncoder`. |
-| `crates/noema-workspace` | Core `CognitiveEngine`, `WorkspaceModel` JEPA, quantized VRAM index, `BC-ResNet` audio & Haar-ResSE vision encoders, System 1/2, Affect, AMIE+ reasoning, `OutputRouter`, native voice synth, `NoemaDaemon`, Unix IPC, MCP proxy, zero-GPU Web Cockpit, and `eval`. |
-| `crates/noema-cli` | CLI for training, evaluation (`eval`), interactive `chat`, `daemon`, web cockpit (`ui`), MCP proxy, and demos. |
-| `crates/noema-inspector` | Live `egui` + `wgpu` visual EEG, Hebbian graph, embodied arena, and curriculum inspector (`--attach` or standalone). |
-| `crates/noema-mujoco` | Optional FFI-isolated MuJoCo 3D physics embodiment, DMControl benchmark, and 3D physics-to-language playground (`--features mujoco`). |
+| `crates/neuroaxis-core` | Language-agnostic `ConceptId`, modalities, telemetry, tokenization, and math primitives. |
+| `crates/neuroaxis-memory` | Dual-tier associative memory: Hebbian + typed relation graph, Modern Hopfield bank, AGM belief revision, quarantine, and CRC32 WAL/CBOR persistence. |
+| `crates/neuroaxis-ingest` | Streaming readers for WordNet 3.0, OpenWordNet-PT, ConceptNet 5, CIFAR-100, Wiki/TinyStories, COCO/Flickr30k, and ESC-50/SpeechCmd. |
+| `crates/neuroaxis-grounding` | `512d` contrastive grounding (`DefinitionProjector`, `VisionBackbone`) and 3-layer Plane-1 `ContextualTextEncoder`. |
+| `crates/neuroaxis-workspace` | Core `CognitiveEngine`, `WorkspaceModel` JEPA, quantized VRAM index, `BC-ResNet` audio & Haar-ResSE vision encoders, System 1/2, Affect, AMIE+ reasoning, `OutputRouter`, native voice synth, `NeuroaxisDaemon`, Unix IPC, MCP proxy, zero-GPU Web Cockpit, and `eval`. |
+| `crates/neuroaxis-cli` | CLI for training, evaluation (`eval`), interactive `chat`, `daemon`, web cockpit (`ui`), MCP proxy, and demos. |
+| `crates/neuroaxis-inspector` | Live `egui` + `wgpu` visual EEG, Hebbian graph, embodied arena, and curriculum inspector (`--attach` or standalone). |
+| `crates/neuroaxis-mujoco` | Optional FFI-isolated MuJoCo 3D physics embodiment, DMControl benchmark, and 3D physics-to-language playground (`--features mujoco`). |
 
 ---
 

@@ -1,0 +1,2754 @@
+//! `neuroaxis-cli` train commands.
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use burn::prelude::*;
+use neuroaxis_core::{
+    ConceptId, DEFAULT_CONCEPT_DIM,
+    LanguageTag, PartOfSpeech, SensoryInput,
+    blend_unit_vecs, l2_norm,
+};
+use neuroaxis_grounding::eval::{encode_concepts_matrix, query_free_text_top_k};
+use neuroaxis_grounding::{
+    ConceptualGroundingModel, ContextualTextConfig, ContextualTextEncoder,
+    DEFAULT_INTERACTIVE_CONCEPTS, GroundingTrainConfig, SelectedLexicon, build_image_batch,
+    encode_raw_glosses_matrix, evaluate_grounding, hydrate_grounded_memory,
+    load_or_hydrate_cached_memory, top_k_cosine, train_grounding,
+};
+use neuroaxis_ingest::{Cifar100Dataset, Cifar100Split, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
+use neuroaxis_memory::seed_english_lexicon;
+use neuroaxis_workspace::{
+    ActiveInferencePolicy, AudioClassSample,
+    CoAlignConfig, CocoValDataset, CognitiveEngine,
+    ContextualTextTrainConfig, EncoderTrainConfig,
+    Esc50Dataset, HostOutputRouterCache, JepaTrainConfig, NUM_SPECIALISTS,
+    NeuralAudioEncoder, NeuralVisionEncoder, OutputRouterConfig, OutputRouterModule,
+    PolicyConfig, PolicyTrainConfig,
+    RimConfig, RimSpecialistBank, RimTrainConfig,
+    RouterTrainConfig, VISION_INPUT_SIZE,
+    VisionTextPair, WorkspaceConfig, WorkspaceModel, WorldEpisode,
+    build_narrative_episodes, build_policy_training_dataset,
+    build_rim_training_episodes, build_router_training_dataset,
+    calibrate_contextual_text_encoder,
+    evaluate_active_inference_policy,
+    evaluate_output_router, evaluate_persistence_probe,
+    evaluate_router_counterfactual, evaluate_vision_encoder,
+    evaluate_world_model, evaluate_zero_shot_generalization,
+    load_live_session,
+    train_active_inference_policy, train_contextual_text_encoder,
+    train_contextual_text_long_context, train_jepa_bptt,
+    train_output_router, train_rim_specialists,
+    zero_shot_unseen_test_frames,
+};
+
+use crate::common::*;
+
+pub(crate) fn run_train_grounding(args: &[String]) -> Result<(), String> {
+    let epochs = parse_usize_flag(args, "--epochs", 12)?;
+    let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
+    let data_root = default_data_root();
+    let cache_dir = data_root.join("cache");
+    let ckpt_path = data_root.join("checkpoints").join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+
+    println!("=== Preparing Real Datasets (WordNet 3.0 + CIFAR-100) ===");
+    println!("Cache directory: {}", cache_dir.display());
+    let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset setup failed: {e}"))?;
+
+    let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
+        .map_err(|e| format!("WordNet parse failed: {e}"))?;
+    let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
+        .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
+    let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
+        .map_err(|e| format!("CIFAR-WordNet alignment failed: {e}"))?;
+    let lexicon = SelectedLexicon::build(&wn, &cifar_keys, max_concepts);
+
+    println!(
+        "WordNet 3.0 parsed:   {} synsets, {} unique lemmas, {} irregular exceptions",
+        wn.synsets.len(),
+        wn.lemma_index.len(),
+        wn.exceptions.len()
+    );
+    println!(
+        "CIFAR-100 loaded:     {} train + {} test images across {} fine classes",
+        cifar.train.num_images,
+        cifar.test.num_images,
+        cifar.fine_names.len()
+    );
+    println!(
+        "Aligned & Subgraph:   {}/100 CIFAR-WordNet links | {} curated concepts | {} relation edges",
+        cifar_keys.len(),
+        lexicon.concepts.len(),
+        lexicon.relation_edges.len()
+    );
+    println!();
+
+    let cfg = GroundingTrainConfig {
+        dim: DEFAULT_CONCEPT_DIM,
+        epochs,
+        ..GroundingTrainConfig::default()
+    };
+    let train_device = gpu_device.clone().autodiff();
+    train_device.seed(42);
+    let model = ConceptualGroundingModel::new(cfg.dim, &train_device);
+
+    println!(
+        "=== Training {DEFAULT_CONCEPT_DIM}d Shared Vision + Definition Projector on GPU ({epochs} epochs) ==="
+    );
+    let (trained_model, _reports) =
+        train_grounding(model, &lexicon, &cifar.train, &cfg, &train_device, |rep| {
+            println!(
+                "Epoch {:02}/{:02} | loss={:.4} (vis={:.4}, def={:.4}) | lr={:.5} | {:.2}s",
+                rep.epoch,
+                epochs,
+                rep.avg_loss,
+                rep.avg_vis_loss,
+                rep.avg_def_loss,
+                rep.learning_rate,
+                rep.elapsed_secs
+            );
+        })
+        .map_err(|e| format!("grounding training failed: {e}"))?;
+
+    trained_model
+        .save_checkpoint(&ckpt_path)
+        .map_err(|e| format!("checkpoint save failed: {e}"))?;
+    println!(
+        "\nSaved {DEFAULT_CONCEPT_DIM}d grounding checkpoint: {}",
+        ckpt_path.display()
+    );
+
+    println!("\n=== Held-Out Validation Evaluation ===");
+    let metrics = evaluate_grounding(&trained_model, &lexicon, &cifar.test, &gpu_device)
+        .map_err(|e| format!("evaluation failed: {e}"))?;
+    println!(
+        "Unseen CIFAR-100 Test Images ({}):  Top-1 = {:.2}% | Top-5 = {:.2}% (random = 1.0% / 5.0%)",
+        metrics.evaluated_images,
+        metrics.image_top1 * 100.0,
+        metrics.image_top5 * 100.0
+    );
+    println!(
+        "Masked-Headword Raw Gloss (100 vis): Top-1 = {:.2}% | Top-5 = {:.2}%",
+        metrics.masked_def_100_top1 * 100.0,
+        metrics.masked_def_100_top5 * 100.0
+    );
+    println!(
+        "Masked-Headword Raw Gloss ({} all): Top-1 = {:.2}% | Top-5 = {:.2}%",
+        metrics.evaluated_concepts,
+        metrics.masked_def_all_top1 * 100.0,
+        metrics.masked_def_all_top5 * 100.0
+    );
+
+    // Qualitative checks on unseen test images and free-form descriptions
+    let infer_device = gpu_device.without_autodiff();
+    let valid_model = trained_model.valid().to_device(&infer_device);
+    let vis_refs: Vec<&_> = lexicon
+        .cifar_indices
+        .iter()
+        .map(|&idx| &lexicon.concepts[idx])
+        .collect();
+    let vis_vecs = encode_concepts_matrix(&valid_model, &vis_refs, false, &infer_device)
+        .map_err(|e| format!("concept matrix failed: {e}"))?;
+    let all_refs: Vec<&_> = lexicon.concepts.iter().collect();
+    let all_vecs = encode_concepts_matrix(&valid_model, &all_refs, false, &infer_device)
+        .map_err(|e| format!("all concept matrix failed: {e}"))?;
+
+    println!("\n=== Qualitative Unseen Test Images -> Top-5 WordNet Concepts ===");
+    for target_name in ["sea", "forest", "tiger", "bicycle", "castle"] {
+        if let Some(fine_idx) = cifar.fine_names.iter().position(|n| n == target_name) {
+            if let Some(&test_img_idx) = cifar.test.indices_for_fine_class(fine_idx).first() {
+                if let Some(slice) = cifar.test.image_slice(test_img_idx) {
+                    let img_t = build_image_batch(&[slice], None, &infer_device);
+                    let emb = valid_model
+                        .vision
+                        .forward(img_t)
+                        .try_into_data()
+                        .map_err(|e| e.to_string())?
+                        .try_to_vec::<f32>()
+                        .map_err(|e| e.to_string())?;
+                    let top5 = top_k_cosine(&emb, &vis_vecs, DEFAULT_CONCEPT_DIM, 5);
+                    let labels: Vec<String> = top5
+                        .iter()
+                        .map(|&(idx, score)| {
+                            let syn = vis_refs[idx];
+                            format!("{}({:.2})", syn.lemmas[0], score)
+                        })
+                        .collect();
+                    println!("Test photo [true='{target_name}'] -> [{}]", labels.join(", "));
+                }
+            }
+        }
+    }
+
+    println!("\n=== Qualitative Free-Form Definitions -> Top-5 WordNet Concepts ===");
+    for query in [
+        "large body of salt water",
+        "dense woodland of tall trees",
+        "four-legged striped wild predator cat",
+        "tall fortified medieval residence with towers",
+    ] {
+        let top5 = query_free_text_top_k(&valid_model, query, &all_vecs, 5, &infer_device)
+            .map_err(|e| format!("text query failed: {e}"))?;
+        let labels: Vec<String> = top5
+            .iter()
+            .map(|&(idx, score)| {
+                let syn = &lexicon.concepts[idx];
+                format!("{}({:.2})", syn.lemmas[0], score)
+            })
+            .collect();
+        println!("Query \"{query}\" -> [{}]", labels.join(", "));
+    }
+
+    Ok(())
+}
+
+
+pub(crate) fn encode_cifar_pool(
+    grounding_model: &ConceptualGroundingModel,
+    split: &Cifar100Split,
+    num_classes: usize,
+    per_class: usize,
+    device: &Device,
+) -> Result<Vec<Vec<Vec<f32>>>, String> {
+    let dim = grounding_model.dim();
+    let mut flat_slices = Vec::new();
+    let mut class_counts = Vec::with_capacity(num_classes);
+
+    for c in 0..num_classes {
+        let mut indices = split.indices_for_fine_class(c);
+        indices.truncate(per_class);
+        let mut kept = 0usize;
+        for idx in indices {
+            if let Some(s) = split.image_slice(idx) {
+                flat_slices.push(s);
+                kept += 1;
+            }
+        }
+        class_counts.push(kept);
+    }
+
+    let mut all_vecs = Vec::with_capacity(flat_slices.len() * dim);
+    for chunk in flat_slices.chunks(128) {
+        let batch_t = build_image_batch(chunk, None, device);
+        let emb = grounding_model.vision.forward(batch_t);
+        let vecs = emb
+            .try_into_data()
+            .map_err(|e| e.to_string())?
+            .try_to_vec::<f32>()
+            .map_err(|e| e.to_string())?;
+        all_vecs.extend_from_slice(&vecs);
+    }
+
+    let mut per_class_vecs = Vec::with_capacity(num_classes);
+    let mut cursor = 0usize;
+    for cnt in class_counts {
+        let mut class_list = Vec::with_capacity(cnt);
+        for _ in 0..cnt {
+            if let Some(slice) = all_vecs.get(cursor * dim..(cursor + 1) * dim) {
+                class_list.push(slice.to_vec());
+            }
+            cursor += 1;
+        }
+        per_class_vecs.push(class_list);
+    }
+    Ok(per_class_vecs)
+}
+
+
+fn build_visual_episodes(
+    pool: &[Vec<Vec<f32>>],
+    memory: &neuroaxis_memory::AssociativeMemory,
+    lexicon: &SelectedLexicon,
+    episode_len: usize,
+    count: usize,
+    seed: u64,
+) -> Vec<WorldEpisode> {
+    let dim = memory.dim();
+    let num_classes = pool.len().min(lexicon.cifar_indices.len());
+    let mut rng = seed.max(1);
+    let mut step_rand = || -> usize {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (rng >> 32) as usize
+    };
+
+    let mut out = Vec::with_capacity(count);
+    if num_classes < 2 || episode_len < 4 {
+        return out;
+    }
+
+    for ep_idx in 0..count {
+        let c1 = ep_idx % num_classes;
+        let c2 = (c1 + 1 + (step_rand() % (num_classes - 1))) % num_classes;
+        if pool[c1].is_empty() || pool[c2].is_empty() {
+            continue;
+        }
+        let Some(cid1) = memory.concept_id_at_row(lexicon.cifar_indices[c1]) else {
+            continue;
+        };
+        let Some(cid2) = memory.concept_id_at_row(lexicon.cifar_indices[c2]) else {
+            continue;
+        };
+        let (Some(emb1), Some(emb2)) = (memory.concept_embedding(cid1), memory.concept_embedding(cid2))
+        else {
+            continue;
+        };
+
+        let switch_t = if ep_idx % 4 == 0 {
+            episode_len + 1
+        } else {
+            let min_sw = (episode_len / 3).max(4);
+            let max_sw = episode_len.saturating_sub(4).max(min_sw + 1);
+            min_sw + (step_rand() % (max_sw - min_sw).max(1))
+        };
+
+        let mut sensory_vecs = Vec::with_capacity(episode_len);
+        let mut memory_vecs = Vec::with_capacity(episode_len);
+        let mut context_targets = Vec::with_capacity(episode_len);
+        let mut next_active_mask = Vec::with_capacity(episode_len.saturating_sub(1));
+
+        for t in 0..episode_len {
+            let in_second = t >= switch_t;
+            let (cls, target_emb) = if in_second { (c2, emb2) } else { (c1, emb1) };
+            let local_t = if in_second { t - switch_t } else { t };
+
+            let (sensory, mem) = if local_t == 0 || local_t == 1 {
+                let imgs = &pool[cls];
+                let vis = imgs[step_rand() % imgs.len()].clone();
+                let mem_vec = if in_second && local_t == 0 {
+                    blend_unit_vecs(&[(emb1, 0.75)], dim)
+                } else {
+                    blend_unit_vecs(&[(target_emb, 0.5)], dim)
+                };
+                (vis, mem_vec)
+            } else {
+                (vec![0.0; dim], vec![0.0; dim])
+            };
+
+            sensory_vecs.push(sensory);
+            memory_vecs.push(mem);
+            context_targets.push(target_emb.to_vec());
+        }
+
+        for t in 0..(episode_len - 1) {
+            next_active_mask.push(l2_norm(&sensory_vecs[t + 1]) > 1e-4);
+        }
+
+        out.push(WorldEpisode {
+            sensory_vecs,
+            sensory_entities: Vec::new(),
+            memory_vecs,
+            context_targets,
+            next_active_mask,
+            action_conds: Vec::new(),
+        });
+    }
+
+    out
+}
+
+
+fn resolve_noun_id(mem: &neuroaxis_memory::AssociativeMemory, word: &str) -> Result<ConceptId, String> {
+    let en = LanguageTag::en();
+    mem.resolve_lexeme_with_hint(&en, word, Some(PartOfSpeech::Noun))
+        .first()
+        .map(|&(cid, _)| cid)
+        .ok_or_else(|| format!("missing grounded noun concept '{word}' in WordNet memory"))
+}
+
+
+pub(crate) fn run_train_jepa(args: &[String]) -> Result<(), String> {
+    let core_v3 = !args.iter().any(|a| a == "--core-v2");
+    let default_epochs = if core_v3 { 14 } else { 18 };
+    let epochs = parse_usize_flag(args, "--epochs", default_epochs)?;
+    let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
+    let data_root = default_data_root();
+    let cache_dir = data_root.join("cache");
+    let ckpt_dir = data_root.join("checkpoints");
+    let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let ws_ckpt_path = if core_v3 {
+        ckpt_dir.join(ckpt_name("workspace_jepa_v3", DEFAULT_CONCEPT_DIM))
+    } else {
+        ckpt_dir.join(ckpt_name("workspace_jepa", DEFAULT_CONCEPT_DIM))
+    };
+
+    if !grounding_ckpt.is_file() {
+        return Err(format!(
+            "missing grounding checkpoint '{}'. Run `neuroaxis-cli train grounding` first.",
+            grounding_ckpt.display()
+        ));
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+
+    let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset error: {e}"))?;
+    let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
+        .map_err(|e| format!("WordNet parse failed: {e}"))?;
+    let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
+        .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
+    let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
+        .map_err(|e| format!("alignment failed: {e}"))?;
+    let lexicon = SelectedLexicon::build(&wn, &cifar_keys, max_concepts);
+
+    let infer_device = gpu_device.clone().without_autodiff();
+    let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&grounding_ckpt)
+        .map_err(|e| format!("failed to load grounding checkpoint: {e}"))?;
+
+    println!("=== Hydrating {DEFAULT_CONCEPT_DIM}d WordNet + CIFAR-100 Semantic Space ===");
+    let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
+        .map_err(|e| format!("hydration failed: {e}"))?;
+    println!("Hydrated {} real WordNet concepts.\n", mem.concept_count());
+
+    let scenes: Vec<(&str, &[&str])> = vec![
+        ("kitchen", &["fridge", "water"]),
+        ("forest", &["tree", "river", "water"]),
+        ("beach", &["ocean", "sand", "wave", "water"]),
+        ("sea", &["ocean", "wave", "water"]),
+        ("hospital", &["city", "person"]),
+        ("city", &["hospital", "place"]),
+        ("river", &["water", "forest", "tree"]),
+        ("castle", &["city", "place"]),
+        ("mountain", &["forest", "tree"]),
+        ("plain", &["tree", "water"]),
+        ("bridge", &["river", "city"]),
+        ("house", &["kitchen", "fridge"]),
+    ];
+
+    let episode_len = if core_v3 { 24usize } else { 32usize };
+    let train_narratives = build_narrative_episodes(
+        &mem,
+        &scenes,
+        &["traveler", "he", "person"],
+        &["walked", "entered", "went"],
+        &["into", "toward", "to"],
+        episode_len,
+        160,
+        101,
+    );
+    let val_narratives = build_narrative_episodes(
+        &mem,
+        &scenes,
+        &["maria", "she"],
+        &["arrived", "traveled", "entered"],
+        &["at", "toward", "into"],
+        episode_len,
+        40,
+        202,
+    );
+
+    let train_vis_pool =
+        encode_cifar_pool(&grounding_model, &cifar.train, lexicon.cifar_indices.len(), 8, &infer_device)?;
+    let test_vis_pool =
+        encode_cifar_pool(&grounding_model, &cifar.test, lexicon.cifar_indices.len(), 4, &infer_device)?;
+
+    let train_visual = build_visual_episodes(&train_vis_pool, &mem, &lexicon, episode_len, 160, 303);
+    let val_visual = build_visual_episodes(&test_vis_pool, &mem, &lexicon, episode_len, 40, 404);
+
+    let mut train_episodes = Vec::with_capacity(train_narratives.len() + train_visual.len());
+    for i in 0..train_narratives.len().max(train_visual.len()) {
+        if let Some(ep) = train_narratives.get(i) {
+            train_episodes.push(ep.clone());
+        }
+        if let Some(ep) = train_visual.get(i) {
+            train_episodes.push(ep.clone());
+        }
+    }
+
+    let mut val_episodes = Vec::with_capacity(val_narratives.len() + val_visual.len());
+    for i in 0..val_narratives.len().max(val_visual.len()) {
+        if let Some(ep) = val_narratives.get(i) {
+            val_episodes.push(ep.clone());
+        }
+        if let Some(ep) = val_visual.get(i) {
+            val_episodes.push(ep.clone());
+        }
+    }
+
+    let (train_episodes, val_episodes) = if core_v3 {
+        let ctx_path = ckpt_dir.join(ckpt_name("contextual_text", DEFAULT_CONCEPT_DIM));
+        let frozen_ctx = if ctx_path.is_file() {
+            ContextualTextEncoder::new(
+                &ContextualTextConfig::for_dim(DEFAULT_CONCEPT_DIM),
+                &infer_device,
+            )
+            .load_checkpoint(&ctx_path)
+            .ok()
+        } else {
+            None
+        };
+        let word_lookup = neuroaxis_workspace::build_word_embedding_lookup(&mem);
+        neuroaxis_workspace::build_core_v3_episodes(
+            &mem,
+            train_episodes,
+            val_episodes,
+            frozen_ctx.as_ref(),
+            Some(&word_lookup),
+            &ckpt_dir,
+            DEFAULT_CONCEPT_DIM,
+            &infer_device,
+        )
+    } else {
+        (train_episodes, val_episodes)
+    };
+
+    println!(
+        "Constructed {} Train episodes and {} Held-Out Validation episodes (profile={}).",
+        train_episodes.len(),
+        val_episodes.len(),
+        if core_v3 { "CoreV3 (16 slots, T=1..6)" } else { "Compact (8 slots, T=1)" }
+    );
+
+    let ws_cfg = if core_v3 {
+        WorkspaceConfig::core_v3(DEFAULT_CONCEPT_DIM)
+    } else {
+        WorkspaceConfig::compact(DEFAULT_CONCEPT_DIM)
+    };
+    let train_cfg = if core_v3 {
+        JepaTrainConfig {
+            epochs,
+            ..JepaTrainConfig::core_v3()
+        }
+    } else {
+        JepaTrainConfig {
+            epochs,
+            batch_size: 16,
+            chunk_len: 8,
+            max_lr: 4.0e-3,
+            min_lr: 4.0e-4,
+            ..JepaTrainConfig::default()
+        }
+    };
+
+    let train_device = gpu_device.clone().autodiff();
+    train_device.seed(42);
+    let raw_ws = WorkspaceModel::new(&ws_cfg, &train_device);
+    println!(
+        "Initialized WorkspaceModel: profile={:?} | slots={} | max_entities={} | params={}",
+        raw_ws.profile(),
+        raw_ws.num_slots(),
+        raw_ws.max_entities(),
+        raw_ws.param_count()
+    );
+
+    let (init_vp, init_vc, init_diag) =
+        evaluate_world_model(&raw_ws, &ws_cfg, &val_episodes, &train_cfg, &gpu_device)
+            .map_err(|e| format!("initial world-model eval failed: {e}"))?;
+    println!(
+        "Epoch 00/{:02} | val=(pred={:.4}, ctx={:.4}) | sigreg={:.4} disp={:.3} ol={:.4} slot_p={:.4} mh={:.4} prog={:.4} ord={:.1}% min_std={:.3} mean_std={:.3} slot_cos={:.3}",
+        epochs,
+        init_vp,
+        init_vc,
+        init_diag.sigreg_loss,
+        init_diag.branch_dispersion,
+        init_diag.open_loop_loss,
+        init_diag.slot_pred_loss,
+        init_diag.multi_horizon_loss,
+        init_diag.progress_loss,
+        init_diag.progress_order_acc * 100.0,
+        init_diag.min_dim_std,
+        init_diag.mean_dim_std,
+        init_diag.mean_inter_slot_cos
+    );
+
+    println!("\n=== Training Multi-Timescale JEPA World Model (SIGReg + K-Branch + Open-Loop + Core v2 BPTT on GPU) ===");
+    let (trained_ws, _reports) = train_jepa_bptt(
+        raw_ws,
+        &ws_cfg,
+        &train_episodes,
+        &val_episodes,
+        &train_cfg,
+        &gpu_device,
+        |rep| {
+            println!(
+                "Epoch {:02}/{:02} | train={:.4} (pred={:.4}, ctx={:.4}) | val=(pred={:.4}, ctx={:.4}) | sig={:.4} disp={:.3} ol={:.4} slot_p={:.4} mh={:.4} prog={:.4} ord={:.1}% min_std={:.3} slot_cos={:.3} | lr={:.5} | {:.2}s",
+                rep.epoch,
+                epochs,
+                rep.train_loss,
+                rep.train_pred_loss,
+                rep.train_ctx_loss,
+                rep.val_pred_loss,
+                rep.val_ctx_loss,
+                rep.diag.sigreg_loss,
+                rep.diag.branch_dispersion,
+                rep.diag.open_loop_loss,
+                rep.diag.slot_pred_loss,
+                rep.diag.multi_horizon_loss,
+                rep.diag.progress_loss,
+                rep.diag.progress_order_acc * 100.0,
+                rep.diag.min_dim_std,
+                rep.diag.mean_inter_slot_cos,
+                rep.learning_rate,
+                rep.elapsed_secs
+            );
+        },
+    )
+    .map_err(|e| format!("JEPA BPTT training failed: {e}"))?;
+
+    trained_ws
+        .save_checkpoint(&ws_ckpt_path)
+        .map_err(|e| format!("workspace checkpoint save failed: {e}"))?;
+    println!(
+        "\nSaved {DEFAULT_CONCEPT_DIM}d JEPA World Model checkpoint: {}\n",
+        ws_ckpt_path.display()
+    );
+
+    // Run 30-Epoch Temporal Persistence Probes in live CognitiveEngine.
+    println!("=== 30-Epoch Temporal Persistence & Context-Switch Probes (Live CognitiveEngine) ===");
+    let en = LanguageTag::en();
+    let kitchen_id = resolve_noun_id(&mem, "kitchen")?;
+    let forest_id = resolve_noun_id(&mem, "forest")?;
+    let beach_id = resolve_noun_id(&mem, "beach")?;
+    let hospital_id = resolve_noun_id(&mem, "hospital")?;
+    let sea_idx = cifar
+        .fine_names
+        .iter()
+        .position(|n| n == "sea")
+        .ok_or_else(|| "missing CIFAR 'sea'".to_string())?;
+    let castle_idx = cifar
+        .fine_names
+        .iter()
+        .position(|n| n == "castle")
+        .ok_or_else(|| "missing CIFAR 'castle'".to_string())?;
+    let sea_cid = mem
+        .concept_id_at_row(lexicon.cifar_indices[sea_idx])
+        .ok_or_else(|| "missing sea cid".to_string())?;
+    let castle_cid = mem
+        .concept_id_at_row(lexicon.cifar_indices[castle_idx])
+        .ok_or_else(|| "missing castle cid".to_string())?;
+    let unseen_sea_vis = test_vis_pool[sea_idx][0].clone();
+    let unseen_castle_vis = test_vis_pool[castle_idx][0].clone();
+
+    let mut engine1 = CognitiveEngine::new(trained_ws.clone(), mem.clone(), ws_cfg.clone(), gpu_device.clone());
+    let mut follow1 = vec![
+        SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "she opened the fridge".to_string(),
+        },
+        SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "she saw water".to_string(),
+        },
+    ];
+    follow1.extend(std::iter::repeat_n(SensoryInput::Idle, 28));
+    let probe1 = evaluate_persistence_probe(
+        &mut engine1,
+        "Narrative 1: maria entered kitchen -> 30 ticks -> forest",
+        SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "maria entered the kitchen".to_string(),
+        },
+        kitchen_id,
+        "kitchen",
+        follow1,
+        Some((
+            SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "maria walked toward the forest".to_string(),
+            },
+            forest_id,
+            "forest".to_string(),
+        )),
+    )
+    .map_err(|e| format!("probe1 failed: {e}"))?;
+
+    let mut engine2 = CognitiveEngine::new(trained_ws.clone(), mem.clone(), ws_cfg.clone(), gpu_device.clone());
+    let mut follow2 = vec![
+        SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "she saw wave".to_string(),
+        },
+        SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "she saw ocean".to_string(),
+        },
+    ];
+    follow2.extend(std::iter::repeat_n(SensoryInput::Idle, 28));
+    let probe2 = evaluate_persistence_probe(
+        &mut engine2,
+        "Narrative 2: traveler arrived beach -> 30 ticks -> hospital",
+        SensoryInput::Utterance {
+            lang: en.clone(),
+            text: "the traveler arrived at the beach".to_string(),
+        },
+        beach_id,
+        "beach",
+        follow2,
+        Some((
+            SensoryInput::Utterance {
+                lang: en,
+                text: "the traveler arrived at the hospital".to_string(),
+            },
+            hospital_id,
+            "hospital".to_string(),
+        )),
+    )
+    .map_err(|e| format!("probe2 failed: {e}"))?;
+
+    let mut engine3 = CognitiveEngine::new(trained_ws, mem, ws_cfg, gpu_device);
+    let follow3 = vec![SensoryInput::Idle; 30];
+    let probe3 = evaluate_persistence_probe(
+        &mut engine3,
+        "Visual: unseen CIFAR sea -> 30 Idle ticks -> unseen CIFAR castle",
+        SensoryInput::VisualPrototype {
+            embedding: unseen_sea_vis,
+            label_hint: None,
+        },
+        sea_cid,
+        "sea",
+        follow3,
+        Some((
+            SensoryInput::VisualPrototype {
+                embedding: unseen_castle_vis,
+                label_hint: None,
+            },
+            castle_cid,
+            "castle".to_string(),
+        )),
+    )
+    .map_err(|e| format!("probe3 failed: {e}"))?;
+
+    for p in [&probe1, &probe2, &probe3] {
+        println!("[Probe] {} (target='{}')", p.name, p.target_label);
+        println!(
+            "        cos@1={:.3} | cos@10={:.3} (top5={}) | cos@20={:.3} (top5={}) | cos@30={:.3} (top5={})",
+            p.cos_at_1,
+            p.cos_at_10,
+            p.top5_at_10,
+            p.cos_at_20,
+            p.top5_at_20,
+            p.cos_at_30,
+            p.top5_at_30
+        );
+        if let (Some((_, ref sw_name)), Some(sw_cos), Some(sw_t5)) =
+            (&p.switch_concept, p.post_switch_cos, p.post_switch_top5)
+        {
+            println!("        switch->'{}': cos={:.3} (top5={})", sw_name, sw_cos, sw_t5);
+        }
+    }
+
+    Ok(())
+}
+
+
+pub(crate) fn run_train_rim(args: &[String]) -> Result<(), String> {
+    let epochs = parse_usize_flag(args, "--epochs", 20)?;
+    let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
+    let data_root = default_data_root();
+    let cache_dir = data_root.join("cache");
+    let grounding_ckpt = data_root.join("checkpoints").join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let rim_ckpt_path = data_root.join("checkpoints").join(ckpt_name("rim_specialists", DEFAULT_CONCEPT_DIM));
+
+    if !grounding_ckpt.is_file() {
+        return Err(format!(
+            "missing grounding checkpoint '{}'. Run `neuroaxis-cli train grounding` first.",
+            grounding_ckpt.display()
+        ));
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+
+    let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset error: {e}"))?;
+    let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
+        .map_err(|e| format!("WordNet parse failed: {e}"))?;
+    let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
+        .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
+    let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
+        .map_err(|e| format!("alignment failed: {e}"))?;
+    let lexicon = SelectedLexicon::build(&wn, &cifar_keys, max_concepts);
+
+    let infer_device = gpu_device.clone().without_autodiff();
+    let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&grounding_ckpt)
+        .map_err(|e| format!("failed to load grounding checkpoint: {e}"))?;
+
+    println!("=== Hydrating {DEFAULT_CONCEPT_DIM}d WordNet + CIFAR-100 Semantic Space ===");
+    let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
+        .map_err(|e| format!("hydration failed: {e}"))?;
+    println!("Hydrated {} real WordNet concepts.\n", mem.concept_count());
+
+    let train_pool =
+        encode_cifar_pool(&grounding_model, &cifar.train, lexicon.cifar_indices.len(), 6, &infer_device)?;
+    let val_pool =
+        encode_cifar_pool(&grounding_model, &cifar.test, lexicon.cifar_indices.len(), 4, &infer_device)?;
+    let train_vis_flat: Vec<Vec<f32>> = train_pool.into_iter().flatten().collect();
+    let val_vis_flat: Vec<Vec<f32>> = val_pool.into_iter().flatten().collect();
+
+    let train_eps = build_rim_training_episodes(&mem, Some(&train_vis_flat), 240, 16, 1101);
+    let val_eps = build_rim_training_episodes(&mem, Some(&val_vis_flat), 60, 16, 2202);
+    println!(
+        "Constructed {} Train episodes and {} Held-Out Validation episodes for RIM competition ({NUM_SPECIALISTS} specialists, Top-2 gating).\n",
+        train_eps.len(),
+        val_eps.len()
+    );
+
+    let rim_cfg = RimConfig::for_dim(DEFAULT_CONCEPT_DIM);
+    let train_cfg = RimTrainConfig {
+        epochs,
+        batch_size: 16,
+        ..RimTrainConfig::default()
+    };
+
+    let train_device = gpu_device.clone().autodiff();
+    train_device.seed(42);
+    let raw_bank = RimSpecialistBank::new(&rim_cfg, &train_device);
+
+    println!("=== Training 4 Competitive RIM Specialists on Strix Halo GPU ===");
+    let (trained_bank, _reports) = train_rim_specialists(
+        raw_bank,
+        &train_eps,
+        &val_eps,
+        &train_cfg,
+        &gpu_device,
+        |rep| {
+            println!(
+                "Epoch {:02}/{:02} | loss={:.4} | val=(route={:.4}, write={:.4}) | val_top2={:.1}% | usage=[syn={:.0}%, vis={:.0}%, cau={:.0}%, sur={:.0}%] | lr={:.5} | {:.2}s",
+                rep.epoch,
+                epochs,
+                rep.train_loss,
+                rep.val_route_loss,
+                rep.val_write_loss,
+                rep.val_topk_match_rate * 100.0,
+                rep.specialist_usage[0] * 100.0,
+                rep.specialist_usage[1] * 100.0,
+                rep.specialist_usage[2] * 100.0,
+                rep.specialist_usage[3] * 100.0,
+                rep.learning_rate,
+                rep.elapsed_secs
+            );
+        },
+    )
+    .map_err(|e| format!("RIM specialist training failed: {e}"))?;
+
+    trained_bank
+        .save_checkpoint(&rim_ckpt_path)
+        .map_err(|e| format!("RIM checkpoint save failed: {e}"))?;
+    println!("\nSaved {DEFAULT_CONCEPT_DIM}d RIM Specialists checkpoint: {}\n", rim_ckpt_path.display());
+
+    println!("=== Held-Out 4-Category Zero-Shot Concept Induction Benchmark ({DEFAULT_CONCEPT_DIM}d WordNet) ===");
+    let frames = zero_shot_unseen_test_frames();
+    let zs = evaluate_zero_shot_generalization(&mem, &frames)
+        .map_err(|e| format!("zero-shot eval failed: {e}"))?;
+    println!(
+        "Unseen syntactic frames ({}): {}/{} correct ({:.1}%) | mean prototype cosine = {:.3}",
+        zs.total_cases,
+        zs.correct,
+        zs.total_cases,
+        zs.overall_accuracy * 100.0,
+        zs.mean_prototype_cosine
+    );
+    for (cat, ok, tot) in zs.per_category {
+        println!(
+            "  - {:14?}: {}/{} ({:.1}%)",
+            cat,
+            ok,
+            tot,
+            (ok as f32 / tot.max(1) as f32) * 100.0
+        );
+    }
+    if !zs.misses.is_empty() {
+        println!("Misses:");
+        for (frame, exp, got) in &zs.misses {
+            println!("  * '{frame}': expected {exp:?}, got {got:?}");
+        }
+    }
+
+    Ok(())
+}
+
+
+pub(crate) fn run_train_policy(args: &[String]) -> Result<(), String> {
+    let epochs = parse_usize_flag(args, "--epochs", 25)?;
+    let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
+    let data_root = default_data_root();
+    let cache_dir = data_root.join("cache");
+    let grounding_ckpt = data_root.join("checkpoints").join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let policy_ckpt_path = data_root.join("checkpoints").join(ckpt_name("policy", DEFAULT_CONCEPT_DIM));
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+
+    let mem = if grounding_ckpt.is_file() {
+        let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset error: {e}"))?;
+        let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
+            .map_err(|e| format!("WordNet parse failed: {e}"))?;
+        let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
+            .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
+        let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
+            .map_err(|e| format!("alignment failed: {e}"))?;
+        let lexicon = SelectedLexicon::build(&wn, &cifar_keys, max_concepts);
+        let infer_device = gpu_device.clone().without_autodiff();
+        let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
+            .load_checkpoint(&grounding_ckpt)
+            .map_err(|e| format!("failed to load grounding checkpoint: {e}"))?;
+        hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
+            .map_err(|e| format!("hydration failed: {e}"))?
+    } else {
+        println!(
+            "grounding_{}d.bpk not found; falling back to {}d starter memory.",
+            DEFAULT_CONCEPT_DIM, DEFAULT_CONCEPT_DIM
+        );
+        seed_english_lexicon(DEFAULT_CONCEPT_DIM)
+    };
+
+    println!(
+        "Built policy training dataset atop {} concepts ({}d)...",
+        mem.concept_count(),
+        mem.dim()
+    );
+    let train_samples = build_policy_training_dataset(&mem, 1200, 101);
+    let val_samples = build_policy_training_dataset(&mem, 300, 307);
+
+    let cfg = PolicyConfig::for_dim(mem.dim());
+    let train_cfg = PolicyTrainConfig {
+        epochs,
+        ..PolicyTrainConfig::default()
+    };
+    let policy = ActiveInferencePolicy::new(&cfg, &gpu_device);
+    let (init_ce, init_v, init_acc) =
+        evaluate_active_inference_policy(&policy, &val_samples, train_cfg.batch_size, &gpu_device)
+            .map_err(|e| format!("initial policy eval failed: {e}"))?;
+    println!(
+        "Baseline Policy Val: ce_loss={init_ce:.4} | value_mse={init_v:.4} | acc={:.1}%\n",
+        init_acc * 100.0
+    );
+
+    println!("=== Training Active Inference Policy Head on Strix Halo GPU ({epochs} epochs) ===");
+    let (trained_policy, reports) = train_active_inference_policy(
+        policy,
+        &train_samples,
+        &val_samples,
+        &train_cfg,
+        &gpu_device,
+        |rep| {
+            if rep.epoch == 1 || rep.epoch.is_multiple_of(5) || rep.epoch == epochs {
+                println!(
+                    "  [Epoch {:02}/{:02}] train_loss={:.4} | val_ce={:.4} | val_v={:.4} | val_acc={:.1}% | {:.3}s",
+                    rep.epoch,
+                    epochs,
+                    rep.train_loss,
+                    rep.val_policy_loss,
+                    rep.val_value_loss,
+                    rep.val_accuracy * 100.0,
+                    rep.elapsed_secs
+                );
+            }
+        },
+    )
+    .map_err(|e| format!("policy training failed: {e}"))?;
+
+    trained_policy
+        .save_checkpoint(&policy_ckpt_path)
+        .map_err(|e| format!("failed saving policy checkpoint: {e}"))?;
+
+    if let Some(last) = reports.last() {
+        println!(
+            "\nFinal Val Metrics: val_ce {:.4} -> {:.4} | val_v {:.4} -> {:.4} | val_acc = {:.1}%",
+            init_ce,
+            last.val_policy_loss,
+            init_v,
+            last.val_value_loss,
+            last.val_accuracy * 100.0
+        );
+    }
+    println!(
+        "Saved trained Active Inference policy checkpoint: {}",
+        policy_ckpt_path.display()
+    );
+    Ok(())
+}
+
+
+fn encode_coco_split_pairs(
+    grounding_model: &ConceptualGroundingModel,
+    records: &[neuroaxis_workspace::CocoImageRecord],
+    device: &Device,
+) -> Result<Vec<VisionTextPair>, String> {
+    let dim = grounding_model.dim();
+    let mut all_caps = Vec::new();
+    let mut counts = Vec::with_capacity(records.len());
+    for rec in records {
+        counts.push(rec.captions.len());
+        all_caps.extend(rec.captions.iter().cloned());
+    }
+    let flat_embs = encode_raw_glosses_matrix(grounding_model, &all_caps, device)
+        .map_err(|e| format!("COCO caption text encoding failed: {e}"))?;
+    let mut pairs = Vec::with_capacity(records.len());
+    let mut cursor = 0usize;
+    for (rec, cnt) in records.iter().zip(counts) {
+        let mut text_embs = Vec::with_capacity(cnt);
+        for _ in 0..cnt {
+            text_embs.push(flat_embs[cursor * dim..(cursor + 1) * dim].to_vec());
+            cursor += 1;
+        }
+        pairs.push(VisionTextPair {
+            chw: rec.chw.clone(),
+            raw_96: rec.raw_96.clone(),
+            text_embs,
+        });
+    }
+    Ok(pairs)
+}
+
+
+struct Esc50Encoded {
+    train: Vec<AudioClassSample>,
+    test: Vec<AudioClassSample>,
+    class_glosses: Vec<String>,
+    class_embs: Vec<Vec<f32>>,
+}
+
+
+fn encode_esc50_targets(
+    grounding_model: &ConceptualGroundingModel,
+    esc: &Esc50Dataset,
+    device: &Device,
+) -> Result<Esc50Encoded, String> {
+    let dim = grounding_model.dim();
+    let cat_glosses: Vec<String> = esc
+        .categories
+        .iter()
+        .map(|c| format!("{c} sound acoustic audio"))
+        .collect();
+    let flat_cat = encode_raw_glosses_matrix(grounding_model, &cat_glosses, device)
+        .map_err(|e| format!("ESC-50 category encoding failed: {e}"))?;
+    let class_embs: Vec<Vec<f32>> = flat_cat.chunks_exact(dim).map(<[f32]>::to_vec).collect();
+    let map_clips = |recs: &[neuroaxis_workspace::Esc50ClipRecord]| -> Vec<AudioClassSample> {
+        recs.iter()
+            .map(|r| AudioClassSample {
+                mel_40x64: r.mel_40x64.clone(),
+                raw_64: r.raw_64.clone(),
+                class_idx: r.target,
+            })
+            .collect()
+    };
+    Ok(Esc50Encoded {
+        train: map_clips(&esc.train),
+        test: map_clips(&esc.test),
+        class_glosses: cat_glosses,
+        class_embs,
+    })
+}
+
+
+/// Copies an existing checkpoint into `<data_root>/checkpoints_prev/<unix_secs>_<filename>`
+/// before it is overwritten (best-effort; copy errors are ignored).
+fn backup_existing_checkpoint(data_root: &std::path::Path, ckpt: &std::path::Path) {
+    if !ckpt.is_file() {
+        return;
+    }
+    let Some(name) = ckpt.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let dir = data_root.join("checkpoints_prev");
+    let _ = fs::create_dir_all(&dir);
+    let _ = fs::copy(ckpt, dir.join(format!("{secs}_{name}")));
+}
+
+fn encode_flickr_u8_pairs(
+    grounding_model: &ConceptualGroundingModel,
+    recs: &[neuroaxis_workspace::FlickrImageRecord],
+    device: &Device,
+) -> Result<Vec<neuroaxis_workspace::VisionTextPairU8>, String> {
+    let dim = grounding_model.dim();
+    let mut all_caps: Vec<String> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(recs.len());
+    for rec in recs {
+        let start = all_caps.len();
+        all_caps.extend(rec.captions.iter().cloned());
+        spans.push((start, all_caps.len()));
+    }
+    let mut flat_embs: Vec<f32> = Vec::with_capacity(all_caps.len() * dim);
+    for chunk in all_caps.chunks(1024) {
+        let part = encode_raw_glosses_matrix(grounding_model, chunk, device)
+            .map_err(|e| format!("Flickr30k caption encoding failed: {e}"))?;
+        flat_embs.extend_from_slice(&part);
+    }
+    let mut out = Vec::with_capacity(recs.len());
+    for (rec, (s, e)) in recs.iter().zip(spans) {
+        let mut text_embs = Vec::with_capacity(e - s);
+        for idx in s..e {
+            let row = &flat_embs[idx * dim..(idx + 1) * dim];
+            text_embs.push(row.to_vec());
+        }
+        out.push(neuroaxis_workspace::VisionTextPairU8 {
+            rgb_u8: rec.rgb_u8.clone(),
+            text_embs,
+        });
+    }
+    Ok(out)
+}
+
+
+pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
+    use neuroaxis_workspace::{
+        Cc3mTarDataset, Flickr30kDataset, SpeechCommandsDataset, VisualGenomeDataset,
+        coalign_multimodal_encoders_m28, compute_coco_val_dhashes, evaluate_audio_subset,
+        train_audio_encoder_joint, train_vision_encoder_u8,
+    };
+
+    let vision_epochs = parse_usize_flag(args, "--vision-epochs", 16)?;
+    let audio_epochs = parse_usize_flag(args, "--audio-epochs", 30)?;
+    let coalign_epochs = parse_usize_flag(args, "--coalign-epochs", 8)?;
+    let max_flickr = parse_usize_flag(args, "--max-flickr", 24_000)?;
+    let max_cc3m = parse_usize_flag(args, "--max-cc3m", 0)?;
+    let max_vg = parse_usize_flag(args, "--max-vg", 0)?;
+    let max_speech_per_class = parse_usize_flag(args, "--max-speech-per-class", 250)?;
+    let audio_only = args.iter().any(|a| a == "--audio-only");
+    let vision_only = args.iter().any(|a| a == "--vision-only");
+
+    let data_root = default_data_root();
+    let cache_dir = data_root.join("cache");
+    let datasets_dir = neuroaxis_ingest::resolve_train_dir(&data_root);
+    let ckpt_dir = data_root.join("checkpoints");
+    let ground_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let vision_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
+    let audio_ckpt = ckpt_dir.join(ckpt_name("audio_encoder", DEFAULT_CONCEPT_DIM));
+
+    if !ground_ckpt.is_file() {
+        return Err(format!(
+            "missing grounding checkpoint '{}'. Run `neuroaxis-cli train grounding` first.",
+            ground_ckpt.display()
+        ));
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let infer_device = gpu_device.clone().without_autodiff();
+    let mut grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&ground_ckpt)
+        .map_err(|e| format!("failed to load grounding checkpoint: {e}"))?;
+
+    let train_device = gpu_device.clone().autodiff();
+
+    // 1. Load Flickr30k (compact u8 RGB) — ZERO COCO images used in training!
+    let (flickr_opt, vis_trained_opt) = if !audio_only {
+        println!(
+            "=== M28: Loading Flickr30k ({VISION_INPUT_SIZE}x{VISION_INPUT_SIZE} compact u8, max_train={max_flickr}) ==="
+        );
+        let t_fl = Instant::now();
+        let flickr = Flickr30kDataset::load(&datasets_dir, max_flickr, 1014, 1000)
+            .map_err(|e| format!("Flickr30k load failed: {e}"))?;
+        let mut flickr_train_pairs = encode_flickr_u8_pairs(&grounding_model, &flickr.train, &infer_device)?;
+        let mut flickr_val_pairs = encode_flickr_u8_pairs(&grounding_model, &flickr.val, &infer_device)?;
+
+        let coco_val_dir = data_root.join("eval").join("coco2017").join("val2017");
+        let coco_val_hashes = compute_coco_val_dhashes(&coco_val_dir);
+        if max_cc3m > 0 {
+            let cc3m_recs = Cc3mTarDataset::load(&datasets_dir, max_cc3m, &coco_val_hashes)
+                .map_err(|e| format!("CC3M load failed: {e}"))?;
+            if !cc3m_recs.is_empty() {
+                let cc3m_n = cc3m_recs.len();
+                let cc3m_pairs = encode_flickr_u8_pairs(&grounding_model, &cc3m_recs, &infer_device)?;
+                flickr_train_pairs.extend(cc3m_pairs);
+                println!("Added {cc3m_n} deduplicated CC3M pairs (coco_val_hashes={}).", coco_val_hashes.len());
+            }
+        }
+        if max_vg > 0 {
+            let vg_recs = VisualGenomeDataset::load(&datasets_dir, max_vg, 2, &coco_val_hashes)
+                .map_err(|e| format!("Visual Genome load failed: {e}"))?;
+            if !vg_recs.is_empty() {
+                let vg_n = vg_recs.len();
+                let vg_pairs = encode_flickr_u8_pairs(&grounding_model, &vg_recs, &infer_device)?;
+                flickr_train_pairs.extend(vg_pairs);
+                println!("Added {vg_n} deduplicated Visual Genome (whole + region crop) pairs.");
+            }
+        }
+        if flickr_val_pairs.is_empty() && flickr_train_pairs.len() > 100 {
+            let holdout = 1000.min(flickr_train_pairs.len() / 10);
+            let split_at = flickr_train_pairs.len() - holdout;
+            flickr_val_pairs = flickr_train_pairs.split_off(split_at);
+        }
+
+        println!(
+            "Vision train ready in {:.2}s: {} total train pairs ({} Flickr + CC3M/VG) / {} val / {} test photos (ZERO COCO val images).",
+            t_fl.elapsed().as_secs_f64(),
+            flickr_train_pairs.len(),
+            flickr.train.len(),
+            flickr.val.len(),
+            flickr.test.len()
+        );
+
+        let vis_cfg = EncoderTrainConfig {
+            epochs: vision_epochs,
+            batch_size: 128,
+            max_lr: 2.8e-3,
+            min_lr: 2.0e-4,
+            ..EncoderTrainConfig::default()
+        };
+        train_device.seed(42);
+        let vis_init = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &train_device);
+        println!(
+            "\n=== M28 Stage 1 VisionEncoder{DEFAULT_CONCEPT_DIM} on Flickr30k ({vision_epochs} epochs) ==="
+        );
+        let (vis_trained, _) = train_vision_encoder_u8(
+            vis_init,
+            &flickr_train_pairs,
+            &flickr_val_pairs,
+            &vis_cfg,
+            &gpu_device,
+            |r| {
+                if r.epoch == 1 || r.epoch % 4 == 0 || r.epoch == vision_epochs {
+                    println!(
+                        "Vision Ep {:02}/{:02} | loss={:.4} (nce={:.4}, pred={:.4}, sig={:.4}) | flickr_val_R@1={:.1}% cos={:.3} | {:.2}s",
+                        r.epoch,
+                        vision_epochs,
+                        r.train_loss,
+                        r.train_contrastive,
+                        r.train_pred_align,
+                        r.train_sigreg,
+                        r.val_metric_top1 * 100.0,
+                        r.val_mean_pos_cos,
+                        r.elapsed_secs
+                    );
+                }
+            },
+        )
+        .map_err(|e| format!("M28 vision training failed: {e}"))?;
+        drop(flickr_train_pairs);
+        drop(flickr_val_pairs);
+        backup_existing_checkpoint(&data_root, &vision_ckpt);
+        vis_trained
+            .save_checkpoint(&vision_ckpt)
+            .map_err(|e| format!("save vision encoder failed: {e}"))?;
+        let bak_dir = data_root.join("checkpoints_pre_m41_backup");
+        let _ = fs::create_dir_all(&bak_dir);
+        let _ = fs::copy(
+            &vision_ckpt,
+            bak_dir.join(format!("vision_encoder_{DEFAULT_CONCEPT_DIM}d.bpk")),
+        );
+        println!("Saved Stage 1 VisionEncoder{DEFAULT_CONCEPT_DIM}: {}", vision_ckpt.display());
+        if vision_only {
+            return Ok(());
+        }
+        (Some(flickr), Some(vis_trained))
+    } else {
+        (None, None)
+    };
+
+    // 2. Load ESC-50 (Folds 1..4 train / Fold 5 held-out) + Google Speech Commands v2 (35 words)
+    println!("\n=== M28: Loading ESC-50 + Google Speech Commands v2 (85 unified audio classes) ===");
+    let esc = Esc50Dataset::load(&datasets_dir).map_err(|e| format!("ESC-50 load failed: {e}"))?;
+    let esc_enc = encode_esc50_targets(&grounding_model, &esc, &infer_device)?;
+    let esc_num = esc.categories.len();
+    let sc = SpeechCommandsDataset::load(&datasets_dir, max_speech_per_class, 20)
+        .map_err(|e| format!("Speech Commands v2 load failed: {e}"))?;
+    let sc_glosses: Vec<String> = sc
+        .categories
+        .iter()
+        .map(|w| format!("spoken word {w} speech voice audio command"))
+        .collect();
+    let sc_flat = encode_raw_glosses_matrix(&grounding_model, &sc_glosses, &infer_device)
+        .map_err(|e| format!("Speech Commands prompt encoding failed: {e}"))?;
+    let sc_class_embs: Vec<Vec<f32>> = sc_flat
+        .as_chunks::<DEFAULT_CONCEPT_DIM>()
+        .0
+        .iter()
+        .map(|row| row.to_vec())
+        .collect();
+
+    let mut all_audio_glosses = esc_enc.class_glosses.clone();
+    all_audio_glosses.extend(sc_glosses.iter().cloned());
+    let mut all_audio_embs = esc_enc.class_embs.clone();
+    all_audio_embs.extend(sc_class_embs.iter().cloned());
+
+    let map_sc = |recs: &[neuroaxis_workspace::SpeechCommandRecord]| -> Vec<AudioClassSample> {
+        recs.iter()
+            .map(|r| AudioClassSample {
+                mel_40x64: r.mel_40x64.clone(),
+                raw_64: vec![0.0; 64],
+                class_idx: esc_num + r.target,
+            })
+            .collect()
+    };
+    let sc_train_samples = map_sc(&sc.train);
+    let sc_test_samples = map_sc(&sc.test);
+    println!(
+        "Joint Audio ready: ESC-50 ({} train / {} Fold-5 test, {} cls) + SpeechCmd ({} train / {} official test, {} cls) = {} total classes.",
+        esc_enc.train.len(),
+        esc_enc.test.len(),
+        esc_num,
+        sc_train_samples.len(),
+        sc_test_samples.len(),
+        sc.categories.len(),
+        all_audio_glosses.len()
+    );
+
+    let aud_cfg = EncoderTrainConfig {
+        epochs: audio_epochs,
+        batch_size: 128,
+        max_lr: 2.5e-3,
+        min_lr: 1.0e-4,
+        temperature_inv: 32.0,
+        ..EncoderTrainConfig::default()
+    };
+    train_device.seed(108);
+    let aud_init = NeuralAudioEncoder::new(DEFAULT_CONCEPT_DIM, &train_device);
+    println!(
+        "\n=== M50 Stage 1 Joint BC-ResNet AudioEncoder{DEFAULT_CONCEPT_DIM} ({audio_epochs} epochs, 25/75 Mixup ESC-50 + SpeechCmd) ==="
+    );
+    let (aud_trained, _) = train_audio_encoder_joint(
+        aud_init,
+        &esc_enc.train,
+        &sc_train_samples,
+        &esc_enc.test,
+        &sc_test_samples,
+        &all_audio_embs,
+        esc_num,
+        &aud_cfg,
+        &gpu_device,
+        |r| {
+            if r.epoch == 1 || r.epoch % 2 == 0 || r.epoch == audio_epochs {
+                println!(
+                    "Audio Ep {:02}/{:02} | loss={:.4} (ce={:.4}, pred={:.4}, sig={:.4}) | joint_val_Top1={:.1}% cos={:.3} | {:.2}s",
+                    r.epoch,
+                    audio_epochs,
+                    r.train_loss,
+                    r.train_contrastive,
+                    r.train_pred_align,
+                    r.train_sigreg,
+                    r.val_metric_top1 * 100.0,
+                    r.val_mean_pos_cos,
+                    r.elapsed_secs
+                );
+            }
+        },
+    )
+    .map_err(|e| format!("M28 joint audio training failed: {e}"))?;
+    backup_existing_checkpoint(&data_root, &audio_ckpt);
+    aud_trained
+        .save_checkpoint(&audio_ckpt)
+        .map_err(|e| format!("save audio encoder failed: {e}"))?;
+
+    let (e_t1, e_t5, e_cos) = evaluate_audio_subset(
+        &aud_trained,
+        &esc_enc.test,
+        &all_audio_embs[..esc_num],
+        0,
+        &gpu_device,
+    )
+    .map_err(|e| format!("ESC-50 eval failed: {e}"))?;
+    let (s_t1, s_t5, s_cos) = evaluate_audio_subset(
+        &aud_trained,
+        &sc_test_samples,
+        &all_audio_embs[esc_num..],
+        esc_num,
+        &gpu_device,
+    )
+    .map_err(|e| format!("SpeechCmd eval failed: {e}"))?;
+    println!(
+        "Stage 1 Audio Unseen: ESC-50 Fold-5 Top-1={:.2}% Top-5={:.2}% (cos={:.3}) | SpeechCmd Top-1={:.2}% Top-5={:.2}% (cos={:.3})",
+        e_t1 * 100.0,
+        e_t5 * 100.0,
+        e_cos,
+        s_t1 * 100.0,
+        s_t5 * 100.0,
+        s_cos
+    );
+    if audio_only {
+        println!("Saved BC-ResNet AudioEncoder{DEFAULT_CONCEPT_DIM}: {}", audio_ckpt.display());
+        return Ok(());
+    }
+    let (Some(flickr), Some(vis_trained)) = (flickr_opt, vis_trained_opt) else {
+        return Ok(());
+    };
+
+    // 3. Stage 2 Joint Multimodal Co-Alignment with NegCLIP Hard Negatives (ZERO COCO images!)
+    if coalign_epochs > 0 {
+        let mut anchor_glosses: Vec<String> = Vec::with_capacity(512);
+        let mut seen_anc = std::collections::HashSet::new();
+        let wordnet_dir = cache_dir.join("wordnet30");
+        if wordnet_dir.is_dir() {
+            if let Ok(wn) = neuroaxis_ingest::WordNetCorpus::load_from_dir(&wordnet_dir) {
+                let mut keys: Vec<_> = wn.synsets.keys().copied().collect();
+                keys.sort();
+                let stride = (keys.len() / 420).max(1);
+                for key in keys.into_iter().step_by(stride) {
+                    if anchor_glosses.len() >= 420 {
+                        break;
+                    }
+                    if let Some(syn) = wn.synsets.get(&key) {
+                        let g = syn.gloss.trim();
+                        if !g.is_empty() && seen_anc.insert(g.to_string()) {
+                            anchor_glosses.push(g.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        for g in &all_audio_glosses {
+            if anchor_glosses.len() >= 512 {
+                break;
+            }
+            if seen_anc.insert(g.clone()) {
+                anchor_glosses.push(g.clone());
+            }
+        }
+
+        let coalign_cfg = CoAlignConfig {
+            epochs: coalign_epochs,
+            batch_size: 96,
+            enc_lr: 7.5e-4,
+            text_lr: 2.0e-4,
+            temperature_inv: 18.0,
+            lambda_anchor: 1.8,
+            max_anchor_drift: 0.07,
+            ..CoAlignConfig::default()
+        };
+        println!(
+            "\n=== M28 Stage 2 NegCLIP Joint Co-Alignment ({coalign_epochs} epochs, {} WordNet+Audio anchors, ZERO COCO) ===",
+            anchor_glosses.len()
+        );
+        let (co_def, co_vis, co_aud, co_rep) = coalign_multimodal_encoders_m28(
+            grounding_model.definition.clone(),
+            vis_trained.clone(),
+            aud_trained.clone(),
+            &flickr.train,
+            &esc.train,
+            &sc.train,
+            &all_audio_glosses,
+            esc_num,
+            &anchor_glosses,
+            &coalign_cfg,
+            &gpu_device,
+            |r| {
+                println!(
+                    "CoAlign Ep {:02}/{:02} | loss={:.4} (vis_negclip={:.4}, aud_ce={:.4}, anc={:.4}, sig={:.4}) | anchor_cos={:.4} | {:.2}s",
+                    r.epoch,
+                    coalign_epochs,
+                    r.train_loss,
+                    r.vis_con_loss,
+                    r.aud_con_loss,
+                    r.anchor_loss,
+                    r.sigreg_loss,
+                    r.anchor_cos,
+                    r.elapsed_secs
+                );
+            },
+        )
+        .map_err(|e| format!("M28 NegCLIP co-alignment failed: {e}"))?;
+
+        if co_rep.rolled_back {
+            println!(
+                "Anchor guard triggered rollback (final_anchor_cos={:.4}); keeping Stage 1 checkpoints.",
+                co_rep.final_anchor_cos
+            );
+        } else {
+            grounding_model.definition = co_def;
+            backup_existing_checkpoint(&data_root, &ground_ckpt);
+            backup_existing_checkpoint(&data_root, &vision_ckpt);
+            backup_existing_checkpoint(&data_root, &audio_ckpt);
+            grounding_model
+                .save_checkpoint(&ground_ckpt)
+                .map_err(|e| format!("save co-aligned grounding checkpoint failed: {e}"))?;
+            co_vis
+                .save_checkpoint(&vision_ckpt)
+                .map_err(|e| format!("save co-aligned vision checkpoint failed: {e}"))?;
+            co_aud
+                .save_checkpoint(&audio_ckpt)
+                .map_err(|e| format!("save co-aligned audio checkpoint failed: {e}"))?;
+
+            let flat_all =
+                encode_raw_glosses_matrix(&grounding_model, &all_audio_glosses, &infer_device)
+                    .map_err(|e| format!("re-encode audio prompts failed: {e}"))?;
+            let reenc_audio: Vec<Vec<f32>> = flat_all
+                .as_chunks::<DEFAULT_CONCEPT_DIM>()
+                .0
+                .iter()
+                .map(|row| row.to_vec())
+                .collect();
+            let (pe_t1, pe_t5, pe_cos) = evaluate_audio_subset(
+                &co_aud,
+                &esc_enc.test,
+                &reenc_audio[..esc_num],
+                0,
+                &gpu_device,
+            )
+            .map_err(|e| format!("post-coalign ESC-50 eval failed: {e}"))?;
+            let (ps_t1, ps_t5, ps_cos) = evaluate_audio_subset(
+                &co_aud,
+                &sc_test_samples,
+                &reenc_audio[esc_num..],
+                esc_num,
+                &gpu_device,
+            )
+            .map_err(|e| format!("post-coalign SpeechCmd eval failed: {e}"))?;
+            println!(
+                "Post-CoAlign Anchor Cosine: {:.4} | Saved updated grounding + vision + audio checkpoints.",
+                co_rep.final_anchor_cos
+            );
+            println!(
+                "Post-CoAlign Unseen Audio: ESC-50 Fold-5 Top-1={:.2}% Top-5={:.2}% (cos={:.3}) | SpeechCmd Top-1={:.2}% Top-5={:.2}% (cos={:.3})",
+                pe_t1 * 100.0,
+                pe_t5 * 100.0,
+                pe_cos,
+                ps_t1 * 100.0,
+                ps_t5 * 100.0,
+                ps_cos
+            );
+        }
+    }
+
+    // 4. Strictly zero-shot unseen COCO val2017 probe (100% unseen!)
+    if let Ok(coco) = CocoValDataset::load_coco_dir(&neuroaxis_ingest::resolve_eval_coco_dir(&data_root), 500) {
+        let coco_test = encode_coco_split_pairs(&grounding_model, &coco.test, &infer_device)?;
+        let vis_final = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &infer_device)
+            .load_checkpoint(&vision_ckpt)
+            .map_err(|e| format!("reload vision ckpt failed: {e}"))?;
+        let coco_eval = evaluate_vision_encoder(&vis_final, &coco_test, &coco_test, &gpu_device)
+            .map_err(|e| format!("zero-shot COCO eval failed: {e}"))?;
+        println!(
+            "100% UNSEEN Zero-Shot COCO val2017 ({} imgs): R@1={:.2}% R@5={:.2}% R@10={:.2}% | cos={:.3}",
+            coco_eval.test_count,
+            coco_eval.neural_r1 * 100.0,
+            coco_eval.neural_r5 * 100.0,
+            coco_eval.neural_r10 * 100.0,
+            coco_eval.neural_mean_pos_cos
+        );
+    }
+
+    Ok(())
+}
+
+
+pub(crate) fn run_train_router(args: &[String]) -> Result<(), String> {
+    let epochs = parse_usize_flag(args, "--epochs", 30)?;
+    let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
+    let train_count = parse_usize_flag(args, "--train", 2400)?;
+    let val_count = parse_usize_flag(args, "--val", 480)?;
+
+    let data_root = default_data_root();
+    let cache_dir = data_root.join("cache");
+    let ground_ckpt = data_root
+        .join("checkpoints")
+        .join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    if !ground_ckpt.is_file() {
+        return Err(format!(
+            "missing grounding checkpoint '{}'; run `neuroaxis-cli train grounding` first",
+            ground_ckpt.display()
+        ));
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let (mem, _cache_hit) = load_or_hydrate_cached_memory(&cache_dir, &ground_ckpt, max_concepts, &gpu_device)
+        .map_err(|e| format!("failed hydrating memory: {e}"))?;
+    let dim = mem.dim();
+    println!(
+        "=== Training Sparse OutputRouterModule ({dim}d, train={train_count}, val={val_count}, epochs={epochs}) ==="
+    );
+    let (train, val) = build_router_training_dataset(&mem, train_count, val_count, 2026);
+    let train_device = gpu_device.clone().autodiff();
+    train_device.seed(42);
+
+    let cfg = OutputRouterConfig::for_dim(dim);
+    let module = OutputRouterModule::new(&cfg, &train_device);
+    let base_eval = evaluate_output_router(&module, &val, 32, &train_device)
+        .map_err(|e| format!("baseline router eval failed: {e}"))?;
+    println!(
+        "Baseline untrained val top-1 accuracy: {:.2}%",
+        base_eval.top1_acc * 100.0
+    );
+
+    let train_cfg = RouterTrainConfig {
+        epochs,
+        ..RouterTrainConfig::default()
+    };
+    let (trained, _reports) = train_output_router(
+        module,
+        &train,
+        &val,
+        &train_cfg,
+        &train_device,
+        |rep| {
+            if rep.epoch == 1 || rep.epoch % 5 == 0 || rep.epoch == epochs {
+                println!(
+                    "  [Router Epoch {:02}/{epochs:02}] loss={:.4} | val_acc={:.2}% | lr={:.2e} | {:.2}s",
+                    rep.epoch,
+                    rep.train_loss,
+                    rep.val_acc * 100.0,
+                    rep.lr,
+                    rep.elapsed_secs
+                );
+            }
+        },
+    )
+    .map_err(|e| format!("router training failed: {e}"))?;
+
+    let ckpt_path = data_root
+        .join("checkpoints")
+        .join(ckpt_name("output_router", dim));
+    trained
+        .save_checkpoint(&ckpt_path)
+        .map_err(|e| format!("failed saving router checkpoint: {e}"))?;
+    println!("Saved router checkpoint: {}", ckpt_path.display());
+
+    let final_eval = evaluate_output_router(&trained, &val, 32, &train_device)
+        .map_err(|e| format!("final router eval failed: {e}"))?;
+    let host_cache = HostOutputRouterCache::load_checkpoint(&ckpt_path, dim, &gpu_device)
+        .map_err(|e| format!("host cache reload failed: {e}"))?;
+    let cf = evaluate_router_counterfactual(&host_cache, &val)
+        .map_err(|e| format!("counterfactual router probe failed: {e}"))?;
+    println!(
+        "Final Val Top-1 = {:.2}% | cue_swap_flip={:.2}% (tv={:.4}, n={}) | semantic_swap_change={:.2}% (tv={:.4}, n={})",
+        final_eval.top1_acc * 100.0,
+        cf.cue_swap_top1_flip_rate * 100.0,
+        cf.cue_swap_tv_dist,
+        cf.cue_swap_samples,
+        cf.semantic_swap_top1_change_rate * 100.0,
+        cf.semantic_swap_tv_dist,
+        cf.semantic_swap_pairs
+    );
+    Ok(())
+}
+
+
+pub(crate) fn run_train_language(args: &[String]) -> Result<(), String> {
+    use neuroaxis_grounding::hydrate_openwordnet_lang;
+    use neuroaxis_ingest::{OpenWordNetPt, discover_train_text_shards};
+    use neuroaxis_workspace::{
+        CognitiveEngine, GrammarRuleStore, L3ImmersionConfig, LanguageSelfLearner,
+        SyntacticFrameLearner, load_wiki_jsonl_all, save_live_session,
+    };
+
+    let raw_lang = parse_string_flag(args, "--lang")?
+        .ok_or_else(|| "missing required `--lang <TAG>` (e.g. `--lang en`, `--lang pt`, `--lang es`)".to_string())?;
+    let lang_clean = raw_lang.trim().to_lowercase();
+    if lang_clean.is_empty() || !lang_clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(format!("invalid language tag '{raw_lang}'"));
+    }
+    let lang = LanguageTag::new(lang_clean.clone());
+
+    let corpus_override = parse_string_flag(args, "--corpus")?.map(PathBuf::from);
+    let wordnet_override = parse_string_flag(args, "--wordnet")?.map(PathBuf::from);
+    let session_override = parse_string_flag(args, "--session")?.map(PathBuf::from);
+    let out_dir_override = parse_string_flag(args, "--out-dir")?.map(PathBuf::from);
+    let max_articles = parse_usize_flag(args, "--max-articles", 2000)?.max(1);
+    let starter = args.iter().any(|a| a == "--starter");
+
+    let data_root = default_data_root();
+    let out_dir = out_dir_override.unwrap_or_else(|| data_root.join("checkpoints"));
+    let read_session_dir = session_override
+        .clone()
+        .unwrap_or_else(|| data_root.join("sessions").join("live"));
+
+    let t0 = Instant::now();
+    let cpu_device = Device::flex();
+    let infer_device = cpu_device.clone().without_autodiff();
+
+    // Load grounded AssociativeMemory read-only (NEVER writes to `sessions/live` unless `--session` was explicit!).
+    let (mem, mem_origin) = if let Some((m, _)) = load_live_session(&read_session_dir)
+        .map_err(|e| format!("failed reading session '{}': {e}", read_session_dir.display()))?
+    {
+        (m, format!("session:{}", read_session_dir.display()))
+    } else if !starter {
+        let grounding_ckpt = data_root
+            .join("checkpoints")
+            .join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+        if grounding_ckpt.is_file() {
+            let (m, _) = load_or_hydrate_cached_memory(
+                &data_root.join("cache"),
+                &grounding_ckpt,
+                DEFAULT_INTERACTIVE_CONCEPTS,
+                &infer_device,
+            )
+            .map_err(|e| format!("cached memory hydration failed: {e}"))?;
+            (m, "cached_grounding".to_string())
+        } else {
+            (
+                seed_english_lexicon(DEFAULT_CONCEPT_DIM),
+                "starter_lexicon".to_string(),
+            )
+        }
+    } else {
+        (
+            seed_english_lexicon(DEFAULT_CONCEPT_DIM),
+            "starter_lexicon".to_string(),
+        )
+    };
+
+    let dim = mem.dim();
+    let grammar_out_path = out_dir.join(format!("grammar_rules_{dim}d.json"));
+    let learner_out_path = out_dir.join(format!("language_learner_{dim}d.json"));
+    let frame_out_path = out_dir.join(format!("frame_learner_{dim}d.json"));
+
+    let grammar_store = GrammarRuleStore::load_checkpoint_or_bootstrap(&grammar_out_path);
+    let lang_learner = if learner_out_path.is_file() {
+        LanguageSelfLearner::load_json(&learner_out_path)
+            .unwrap_or_else(|_| LanguageSelfLearner::new(1.0))
+    } else {
+        LanguageSelfLearner::new(1.0)
+    };
+    let frame_learner = if frame_out_path.is_file() {
+        SyntacticFrameLearner::load_json(&frame_out_path).unwrap_or_default()
+    } else {
+        SyntacticFrameLearner::new()
+    };
+
+    let ws_cfg = WorkspaceConfig {
+        num_slots: 8,
+        dim,
+        memory_decay: 0.05,
+        ..Default::default()
+    };
+    // Fresh lightweight CPU workspace ONLY for language artifact training — NEVER saves `.bpk` files!
+    let ws_model = WorkspaceModel::new(&ws_cfg, &infer_device);
+    let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg, cpu_device)
+        .with_grammar_rules(grammar_store)
+        .with_frame_learner(frame_learner);
+    *engine.language_learner_mut() = lang_learner;
+
+    // Optional OMW `.tab` lexicon hydration for `lang`.
+    let mut wordnet_bound = 0usize;
+    if let Some(wn_path) = wordnet_override {
+        if !wn_path.is_file() {
+            return Err(format!("missing --wordnet file '{}'", wn_path.display()));
+        }
+        let omw = OpenWordNetPt::load(&wn_path)
+            .map_err(|e| format!("failed loading WordNet '{}': {e}", wn_path.display()))?;
+        let rep = hydrate_openwordnet_lang(engine.memory_mut(), &omw, &lang);
+        wordnet_bound = rep.pt_lemmas_bound;
+    }
+
+    // Collect training sentences from `--corpus` or automatic train-dir shard discovery (`data/train/text/*_<lang>.jsonl`).
+    let mut train_sentences: Vec<String> = Vec::new();
+    let mut corpus_sources: Vec<String> = Vec::new();
+    if let Some(ref cp) = corpus_override {
+        if !cp.is_file() {
+            return Err(format!("missing --corpus file '{}'", cp.display()));
+        }
+        if cp.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            let sents = load_wiki_jsonl_all(cp, max_articles)
+                .map_err(|e| format!("failed reading JSONL corpus '{}': {e}", cp.display()))?;
+            train_sentences.extend(sents);
+        } else {
+            let raw = fs::read_to_string(cp)
+                .map_err(|e| format!("failed reading text corpus '{}': {e}", cp.display()))?;
+            for seg in raw.split(['.', '!', '?', ';', '\n']) {
+                let s = seg.trim();
+                if s.len() >= 12 && s.len() <= 240 {
+                    train_sentences.push(s.to_string());
+                }
+            }
+        }
+        corpus_sources.push(cp.display().to_string());
+    } else {
+        for (shard_lang, shard_path) in discover_train_text_shards(&data_root) {
+            if shard_lang == lang {
+                if let Ok(sents) = load_wiki_jsonl_all(&shard_path, max_articles) {
+                    train_sentences.extend(sents);
+                    corpus_sources.push(shard_path.display().to_string());
+                }
+            }
+        }
+    }
+
+    let rules_before = engine.grammar_rules().rules_for_lang(&lang).len();
+    let candidates: Vec<_> = engine
+        .memory()
+        .concept_order()
+        .iter()
+        .copied()
+        .filter(|&cid| !engine.memory().is_nameless(cid))
+        .take(4000)
+        .collect();
+
+    let immersion_rep = if !train_sentences.is_empty() && !candidates.is_empty() {
+        let corpus_cap = train_sentences.len().min(6000);
+        let cfg = L3ImmersionConfig::for_lang(lang.clone());
+        Some(
+            engine
+                .immerse_l3_corpus(
+                    &lang,
+                    &train_sentences[..corpus_cap],
+                    &candidates,
+                    &[],
+                    &cfg,
+                )
+                .map_err(|e| format!("corpus immersion failed for '{}': {e}", lang.as_str()))?,
+        )
+    } else {
+        None
+    };
+
+    let frame_cap = train_sentences.len().min(1500);
+    let mut frame_examples = 0usize;
+    let mut frame_acc = 0.0f32;
+    if frame_cap > 0 {
+        let sample_slice = train_sentences[..frame_cap].to_vec();
+        let mut fl = engine.frame_learner().clone();
+        let frep = fl.train_from_corpus(&lang, engine.memory(), &sample_slice, 5);
+        frame_examples = frep.examples;
+        frame_acc = frep.train_accuracy;
+        engine = engine.with_frame_learner(fl);
+    }
+
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("failed creating out-dir '{}': {e}", out_dir.display()))?;
+    engine
+        .grammar_rules()
+        .save_json(&grammar_out_path)
+        .map_err(|e| format!("failed saving grammar rules '{}': {e}", grammar_out_path.display()))?;
+    engine
+        .language_learner()
+        .save_json(&learner_out_path)
+        .map_err(|e| format!("failed saving language learner '{}': {e}", learner_out_path.display()))?;
+    engine
+        .frame_learner()
+        .save_json(&frame_out_path)
+        .map_err(|e| format!("failed saving frame learner '{}': {e}", frame_out_path.display()))?;
+
+    if let Some(ref explicit_sess) = session_override {
+        if wordnet_bound > 0 {
+            save_live_session(&engine, explicit_sess)
+                .map_err(|e| format!("failed saving session '{}': {e}", explicit_sess.display()))?;
+        } else {
+            fs::create_dir_all(explicit_sess)
+                .map_err(|e| format!("failed creating session dir '{}': {e}", explicit_sess.display()))?;
+            engine
+                .grammar_rules()
+                .save_json(&explicit_sess.join("grammar_rules.json"))
+                .map_err(|e| format!("failed saving session grammar rules: {e}"))?;
+            engine
+                .language_learner()
+                .save_json(&explicit_sess.join("language_learner.json"))
+                .map_err(|e| format!("failed saving session language learner: {e}"))?;
+            engine
+                .frame_learner()
+                .save_json(&explicit_sess.join("frame_learner.json"))
+                .map_err(|e| format!("failed saving session frame learner: {e}"))?;
+        }
+    }
+
+    let rules_after = engine.grammar_rules().rules_for_lang(&lang).len();
+    let suffixes = engine.grammar_rules().morphology_suffixes_for(&lang);
+    println!("=== M65b Modular Language Training ('{}') ===", lang.as_str());
+    println!("  memory_source:      {mem_origin} ({} concepts)", engine.memory().concept_count());
+    println!("  corpus_sources:     {:?} ({} sentences)", corpus_sources, train_sentences.len());
+    if wordnet_bound > 0 {
+        println!("  wordnet_bound:      {wordnet_bound} lemmas");
+    }
+    if let Some(ref rep) = immersion_rep {
+        println!(
+            "  immersion:          cognate_pivots={} | vecmap_aligned={} | grammar=+{}/{} rules (dets={}, rels={}, neg={})",
+            rep.perceptual_pivots_bound,
+            rep.vecmap.total_newly_bound,
+            rules_after.saturating_sub(rules_before),
+            rules_after,
+            rep.grammar.determiners,
+            rep.grammar.positive_relation_patterns,
+            rep.grammar.negation_cues
+        );
+    } else {
+        println!("  grammar_rules:      {rules_after} rules (no matching corpus shards)");
+    }
+    println!(
+        "  frame_learner:      {} examples (train_acc={:.1}%)",
+        frame_examples,
+        frame_acc * 100.0
+    );
+    println!("  morphology_suffixes: {:?}", suffixes);
+    println!(
+        "  saved_artifacts:    {}, {}, {} (zero .bpk writes; {:.2}s)",
+        grammar_out_path.display(),
+        learner_out_path.display(),
+        frame_out_path.display(),
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+
+pub(crate) fn run_train_text_encoder(args: &[String]) -> Result<(), String> {
+    let mut cfg = ContextualTextTrainConfig::default();
+    let mut long_cfg = neuroaxis_workspace::LongContextTextTrainConfig::default();
+    let mut long_context = false;
+    let mut data_root = default_data_root();
+    let mut calibrate_only = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--calibrate-only" => calibrate_only = true,
+            "--long-context" => long_context = true,
+            "--epochs" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    long_cfg.epochs = v.parse().map_err(|_| format!("invalid --epochs '{v}'"))?;
+                }
+            }
+            "--batch-size" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    long_cfg.batch_size = v.parse().map_err(|_| format!("invalid --batch-size '{v}'"))?;
+                }
+            }
+            "--lr" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    long_cfg.lr = v.parse().map_err(|_| format!("invalid --lr '{v}'"))?;
+                }
+            }
+            "--lambda-anchor" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    long_cfg.lambda_anchor =
+                        v.parse().map_err(|_| format!("invalid --lambda-anchor '{v}'"))?;
+                }
+            }
+            "--stage1-epochs" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.stage1_epochs = v.parse().map_err(|_| format!("invalid --stage1-epochs '{v}'"))?;
+                }
+            }
+            "--stage2-epochs" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.stage2_epochs = v.parse().map_err(|_| format!("invalid --stage2-epochs '{v}'"))?;
+                }
+            }
+            "--max-jepa" | "--max-wiki" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_wiki_sents = v.parse().map_err(|_| format!("invalid --max-wiki '{v}'"))?;
+                }
+            }
+            "--max-flickr" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_flickr = v.parse().map_err(|_| format!("invalid --max-flickr '{v}'"))?;
+                }
+            }
+            "--max-gloss" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_glosses = v.parse().map_err(|_| format!("invalid --max-gloss '{v}'"))?;
+                }
+            }
+            "--data-root" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    data_root = PathBuf::from(v);
+                }
+            }
+            other => return Err(format!("unknown option for train-text-encoder: '{other}'")),
+        }
+        i += 1;
+    }
+
+    let device = Device::default();
+    let infer_device = device.clone().without_autodiff();
+    let ckpt_dir = data_root.join("checkpoints");
+    let datasets_root = neuroaxis_ingest::resolve_train_dir(&data_root);
+    let session_dir = data_root.join("sessions").join("live");
+    let memory = if let Some((mem, _)) = load_live_session(&session_dir)
+        .map_err(|e| format!("failed loading live session '{}': {e}", session_dir.display()))?
+    {
+        println!(
+            "Loaded specialized live session memory ({} concepts) for M41 text training.",
+            mem.concept_count()
+        );
+        mem
+    } else {
+        let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", cfg.dim));
+        let (mem, _) = load_or_hydrate_cached_memory(
+            &data_root.join("cache"),
+            &grounding_ckpt,
+            DEFAULT_INTERACTIVE_CONCEPTS,
+            &infer_device,
+        )
+        .map_err(|e| format!("failed hydrating cached memory: {e}"))?;
+        mem
+    };
+    if calibrate_only {
+        println!(
+            "=== M41: Calibrating Plane-1 ContextualTextEncoder ({}d) on {:?} ===",
+            cfg.dim, device
+        );
+        let meta = calibrate_contextual_text_encoder(&memory, &datasets_root, &ckpt_dir, cfg.dim, &device)
+            .map_err(|e| format!("calibrate-only failed: {e}"))?;
+        println!(
+            "Summary: anchor_cos={:.4} | wic_thr={:.4} | wiki_calib={:.1}% | flickr_val_5way={:.1}% | ground_blend={:.2} | jepa_w={:.2}",
+            meta.anchor_cos,
+            meta.wic_same_threshold,
+            meta.wiki_calib_acc * 100.0,
+            meta.flickr_val_negclip_acc * 100.0,
+            meta.sugarcrepe_ground_blend,
+            meta.sugarcrepe_jepa_weight
+        );
+        return Ok(());
+    }
+    if long_context {
+        println!(
+            "=== M56: Additive Long-Context (128-token) ContextualTextEncoder ({}d) on {:?} ===",
+            long_cfg.dim, device
+        );
+        let report = train_contextual_text_long_context(
+            &memory,
+            &datasets_root,
+            &ckpt_dir,
+            &long_cfg,
+            &device,
+        )
+        .map_err(|e| format!("train-text-encoder --long-context failed: {e}"))?;
+        println!(
+            "\nSummary [M56]: jepa={} (cn_chains={}) | yarowsky={} | anchors={} | loss={:.4} | anchor_cos(sent={:.4}, vis={:.4}, tok={:.4}) | wic_thr={:.4} ({:.1}s)",
+            report.long_jepa_samples,
+            report.cn_chain_samples,
+            report.long_yarowsky_triplets,
+            report.anchor_samples,
+            report.final_loss,
+            report.anchor_sent_cos,
+            report.anchor_vis_cos,
+            report.anchor_tok_cos,
+            report.meta.wic_same_threshold,
+            report.elapsed_secs
+        );
+        return Ok(());
+    }
+    println!(
+        "=== M41: Training Plane-1 ContextualTextEncoder ({}d) on {:?} ===",
+        cfg.dim, device
+    );
+    let report = train_contextual_text_encoder(&memory, &datasets_root, &ckpt_dir, &cfg, &device)
+        .map_err(|e| format!("train-text-encoder failed: {e}"))?;
+    println!(
+        "\nSummary: jepa_samples={} | gloss_samples={} | flickr_images={} | calib_pairs={} | s1_loss={:.4} | s2_loss={:.4} | anchor_cos={:.4} | wic_thr={:.4} ({:.1}s)",
+        report.text_jepa_samples,
+        report.gloss_samples,
+        report.flickr_images,
+        report.calib_pairs,
+        report.final_s1_loss,
+        report.final_s2_loss,
+        report.anchor_cos,
+        report.meta.wic_same_threshold,
+        report.elapsed_secs
+    );
+    Ok(())
+}
+
+
+pub(crate) fn run_train_robotics(args: &[String]) -> Result<(), String> {
+    use neuroaxis_workspace::{RoboticsTrainConfig, train_robotics_world_model};
+
+    let mut cfg = RoboticsTrainConfig::default();
+    let mut data_root = default_data_root();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--epochs" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let n: usize = v
+                        .parse()
+                        .map_err(|_| format!("invalid --epochs '{v}'"))?;
+                    cfg.temporal_epochs = n.max(1);
+                    cfg.tactile_epochs = n.max(1);
+                    cfg.jepa_epochs = (n / 2).max(2);
+                }
+            }
+            "--data-root" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    data_root = PathBuf::from(v);
+                }
+            }
+            "--core-v3" => {
+                cfg.core_v3 = true;
+            }
+            "--jepa-only" => {
+                cfg.jepa_only = true;
+                cfg.temporal_epochs = 0;
+                cfg.tactile_epochs = 0;
+            }
+            other => return Err(format!("unknown option for train-robotics: '{other}'")),
+        }
+        i += 1;
+    }
+    if cfg.jepa_only {
+        cfg.jepa_epochs = cfg.jepa_epochs.max(8);
+    }
+
+    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let infer_device = device.clone().without_autodiff();
+    let ckpt_dir = data_root.join("checkpoints");
+    let robotics_root = data_root.join("cache").join("robotics");
+    let session_dir = data_root.join("sessions").join("live");
+
+    let memory = if let Some((mem, _)) = load_live_session(&session_dir)
+        .map_err(|e| format!("failed loading live session '{}': {e}", session_dir.display()))?
+    {
+        println!(
+            "Loaded specialized live session memory ({} concepts) for M51 robotics co-training.",
+            mem.concept_count()
+        );
+        mem
+    } else {
+        let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", cfg.dim));
+        let (mem, _) = load_or_hydrate_cached_memory(
+            &data_root.join("cache"),
+            &grounding_ckpt,
+            DEFAULT_INTERACTIVE_CONCEPTS,
+            &infer_device,
+        )
+        .map_err(|e| format!("failed hydrating cached memory: {e}"))?;
+        mem
+    };
+
+    println!(
+        "=== Milestone 51: Anchored Multimodal Robotics Co-Training ({}d, temporal={}ep, tactile={}ep, jepa={}ep) ===",
+        cfg.dim, cfg.temporal_epochs, cfg.tactile_epochs, cfg.jepa_epochs
+    );
+    let rep = train_robotics_world_model(&memory, &robotics_root, &ckpt_dir, &cfg, &device)
+        .map_err(|e| format!("train-robotics failed: {e}"))?;
+
+    println!("\n=== Milestone 51 Held-Out Eval Scorecard ({:.1}s) ===", rep.elapsed_secs);
+    println!(
+        "  Episodes:   train={} ({} frames) | eval={} ({} frames) | tactile train={} eval={}",
+        rep.train_episodes,
+        rep.train_frames,
+        rep.eval_episodes,
+        rep.eval_frames,
+        rep.tactile_train_samples,
+        rep.tactile_eval_samples
+    );
+    println!(
+        "  JEPA Pred:  dt1 {:.4} -> {:.4} (best-branch {:.4} -> {:.4}) | dt2 {:.4} -> {:.4} | dt4 {:.4} -> {:.4}",
+        rep.eval_dt1_cos_before,
+        rep.eval_dt1_cos_after,
+        rep.eval_dt1_best_branch_cos_before,
+        rep.eval_dt1_best_branch_cos_after,
+        rep.eval_dt2_cos_before,
+        rep.eval_dt2_cos_after,
+        rep.eval_dt4_cos_before,
+        rep.eval_dt4_cos_after
+    );
+    println!(
+        "  Temporal:   video_order_acc {:.1}% -> {:.1}% | video_lang_cos {:.4} -> {:.4}",
+        rep.eval_video_order_acc_before * 100.0,
+        rep.eval_video_order_acc_after * 100.0,
+        rep.eval_video_lang_cos_before,
+        rep.eval_video_lang_cos_after
+    );
+    println!(
+        "  Tactile:    tactile_lang_cos {:.4} -> {:.4} | quasimetric_acc {:.1}% -> {:.1}%",
+        rep.eval_tactile_lang_cos_before,
+        rep.eval_tactile_lang_cos_after,
+        rep.eval_quasimetric_acc_before * 100.0,
+        rep.eval_quasimetric_acc_after * 100.0
+    );
+    println!(
+        "  Anchors:    core_anchor_cos {:.4} -> {:.4} (min {:.2}) | saved=(temp={}, tac={}, jepa={})",
+        rep.core_anchor_cos_before,
+        rep.core_anchor_cos_after,
+        cfg.min_core_anchor_cos,
+        rep.saved_temporal_vision,
+        rep.saved_tactile_adapter,
+        rep.saved_workspace_jepa
+    );
+    Ok(())
+}
+
+
+pub(crate) fn run_train_plausibility(args: &[String]) -> Result<(), String> {
+    use neuroaxis_workspace::{PlausibilityTrainConfig, train_plausibility_scorer};
+
+    let mut cfg = PlausibilityTrainConfig::default();
+    let mut data_root = default_data_root();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--epochs" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --epochs".to_string())?;
+                cfg.epochs = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --epochs '{v}': {e}"))?;
+            }
+            "--data-root" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --data-root".to_string())?;
+                data_root = PathBuf::from(v);
+            }
+            other => return Err(format!("unknown option for train-plausibility: '{other}'")),
+        }
+        i += 1;
+    }
+
+    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+
+    let live_session_dir = data_root.join("sessions").join("live");
+    let ckpt_dir = data_root.join("checkpoints");
+    let datasets_root = neuroaxis_ingest::resolve_train_dir(&data_root);
+    let memory = if let Some((mem, _)) = load_live_session(&live_session_dir)
+        .map_err(|e| format!("failed loading live session '{}': {e}", live_session_dir.display()))?
+    {
+        println!(
+            "Loaded specialized live session memory ({} concepts) for M53a plausibility training.",
+            mem.concept_count()
+        );
+        mem
+    } else {
+        seed_english_lexicon(cfg.dim)
+    };
+
+    println!(
+        "=== Milestone 53a: Leak-Free PlausibilityScorer Training ({}d, epochs={}) ===",
+        cfg.dim, cfg.epochs
+    );
+    let rep = train_plausibility_scorer(&memory, &datasets_root, &ckpt_dir, &cfg, &device)
+        .map_err(|e| format!("train-plausibility failed: {e}"))?;
+    println!(
+        "\n=== Milestone 53a PlausibilityScorer Report ({:.1}s) ===",
+        rep.elapsed_secs
+    );
+    println!(
+        "  Triplets:   total={} (train={}, val={}) [cn={}, wiki={}, stories={}, wn={}] | unique_texts={}",
+        rep.total_triplets,
+        rep.train_triplets,
+        rep.val_triplets,
+        rep.conceptnet_triplets,
+        rep.wiki_triplets,
+        rep.stories_triplets,
+        rep.wordnet_triplets,
+        rep.unique_texts_encoded
+    );
+    println!(
+        "  Internal:   val_2way {:.1}% -> {:.1}% | val_4way {:.1}% -> {:.1}% | final_loss={:.4}",
+        rep.val_2way_acc_before * 100.0,
+        rep.val_2way_acc_after * 100.0,
+        rep.val_4way_acc_before * 100.0,
+        rep.val_4way_acc_after * 100.0,
+        rep.final_loss
+    );
+    Ok(())
+}
+
+
+/// Milestone 57: Additive leak-free bilingual training for native `BD3-LM` `TextVocoder`.
+pub(crate) fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
+    let mut cfg = neuroaxis_workspace::TextVocoderTrainConfig::default();
+    let mut data_root = default_data_root();
+    let mut use_bf16 = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--epochs" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.epochs = v.parse().map_err(|_| format!("invalid --epochs '{v}'"))?;
+                }
+            }
+            "--batch-size" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.batch_size = v.parse().map_err(|_| format!("invalid --batch-size '{v}'"))?;
+                }
+            }
+            "--lr" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.lr = v.parse().map_err(|_| format!("invalid --lr '{v}'"))?;
+                }
+            }
+            "--warm-start" => {
+                cfg.warm_start = true;
+            }
+            "--profile" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.profile = neuroaxis_grounding::TextVocoderProfile::parse_name(v)?;
+                    cfg.vocab_size = cfg.profile.config_for_dim(cfg.dim).vocab_size;
+                }
+            }
+            "--vocab-size" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.vocab_size = v.parse().map_err(|_| format!("invalid --vocab-size '{v}'"))?;
+                }
+            }
+            "--max-wiki-en" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_wiki_en = v.parse().map_err(|_| format!("invalid --max-wiki-en '{v}'"))?;
+                }
+            }
+            "--max-wiki-pt" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_wiki_pt = v.parse().map_err(|_| format!("invalid --max-wiki-pt '{v}'"))?;
+                }
+            }
+            "--max-stories" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_stories = v.parse().map_err(|_| format!("invalid --max-stories '{v}'"))?;
+                }
+            }
+            "--max-grounded" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_grounded_pairs = v.parse().map_err(|_| format!("invalid --max-grounded '{v}'"))?;
+                }
+            }
+            "--max-dialogue" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_dialogue_pairs = v.parse().map_err(|_| format!("invalid --max-dialogue '{v}'"))?;
+                }
+            }
+            "--data-root" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    data_root = PathBuf::from(v);
+                }
+            }
+            "--bf16" => use_bf16 = true,
+            "--optim" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.optimizer = neuroaxis_grounding::VocoderOptimizerKind::parse_name(v)?;
+                }
+            }
+            other => return Err(format!("unknown option for train-text-vocoder: '{other}'")),
+        }
+        i += 1;
+    }
+
+    let mut device = Device::default();
+    let dtype_label = configure_training_dtype(&mut device, use_bf16)?;
+    let infer_device = device.clone().without_autodiff();
+    let ckpt_dir = data_root.join("checkpoints");
+    let datasets_root = neuroaxis_ingest::resolve_train_dir(&data_root);
+    let session_dir = data_root.join("sessions").join("live");
+    let memory = if let Some((mem, _)) = load_live_session(&session_dir)
+        .map_err(|e| format!("failed loading live session '{}': {e}", session_dir.display()))?
+    {
+        println!(
+            "Loaded live session memory ({} concepts) for M57 TextVocoder training.",
+            mem.concept_count()
+        );
+        mem
+    } else {
+        let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", cfg.dim));
+        let (mem, _) = load_or_hydrate_cached_memory(
+            &data_root.join("cache"),
+            &grounding_ckpt,
+            DEFAULT_INTERACTIVE_CONCEPTS,
+            &infer_device,
+        )
+        .map_err(|e| format!("failed hydrating cached memory: {e}"))?;
+        mem
+    };
+
+    println!(
+        "=== M57: Training Native BD3-LM TextVocoder ({}d, dtype={dtype_label}, optim={}, epochs={}) on {:?} ===",
+        cfg.dim,
+        cfg.optimizer.as_str(),
+        cfg.epochs,
+        device
+    );
+    let rep = neuroaxis_workspace::train_text_vocoder(&memory, &datasets_root, &ckpt_dir, &cfg, &device)
+        .map_err(|e| format!("train-text-vocoder failed: {e}"))?;
+    println!(
+        "\nSummary [M57]: vocab={} (merges={}) | params={} ({:.2} MiB) | blocks={} (copy={}) | train={:.4} (mdlm={:.4}, copy={:.4}) | best_val_mdlm={:.4} (ppl={:.2}) ({:.1}s)",
+        rep.vocab_size,
+        rep.bpe_merges,
+        rep.param_count,
+        (rep.param_count as f64) * 4.0 / (1024.0 * 1024.0),
+        rep.total_blocks,
+        rep.copy_annotated_blocks,
+        rep.final_loss,
+        rep.final_mdlm_loss,
+        rep.final_copy_loss,
+        rep.best_val_mdlm_loss,
+        rep.best_val_ppl,
+        rep.elapsed_secs
+    );
+    Ok(())
+}
+
+
+/// Milestone 58: Additive leak-free Rust/Python training for native `CodeVocoder`.
+pub(crate) fn run_train_code_vocoder(args: &[String]) -> Result<(), String> {
+    let mut cfg = neuroaxis_workspace::CodeVocoderTrainConfig::default();
+    let mut data_root = default_data_root();
+    let mut use_bf16 = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--epochs" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.epochs = v.parse().map_err(|_| format!("invalid --epochs '{v}'"))?;
+                }
+            }
+            "--batch-size" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.batch_size = v.parse().map_err(|_| format!("invalid --batch-size '{v}'"))?;
+                }
+            }
+            "--lr" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.lr = v.parse().map_err(|_| format!("invalid --lr '{v}'"))?;
+                }
+            }
+            "--data-root" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    data_root = PathBuf::from(v);
+                }
+            }
+            "--bf16" => use_bf16 = true,
+            "--warm-start" => cfg.warm_start = true,
+            "--optim" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.optimizer = neuroaxis_grounding::VocoderOptimizerKind::parse_name(v)?;
+                }
+            }
+            other => return Err(format!("unknown option for train-code-vocoder: '{other}'")),
+        }
+        i += 1;
+    }
+
+    let mut device = Device::default();
+    let dtype_label = configure_training_dtype(&mut device, use_bf16)?;
+    let infer_device = device.clone().without_autodiff();
+    let ckpt_dir = data_root.join("checkpoints");
+    let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let session_dir = data_root.join("sessions").join("live");
+    let memory = if let Some((mem, _)) = load_live_session(&session_dir)
+        .map_err(|e| format!("failed loading live session '{}': {e}", session_dir.display()))?
+    {
+        println!(
+            "Loaded live session memory ({} concepts) for M58 CodeVocoder training.",
+            mem.concept_count()
+        );
+        mem
+    } else {
+        let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", cfg.dim));
+        let (mem, _) = load_or_hydrate_cached_memory(
+            &data_root.join("cache"),
+            &grounding_ckpt,
+            DEFAULT_INTERACTIVE_CONCEPTS,
+            &infer_device,
+        )
+        .map_err(|e| format!("failed hydrating cached memory: {e}"))?;
+        mem
+    };
+
+    println!(
+        "=== M58: Training Native Grammar-Masked BD3-LM CodeVocoder ({}d, dtype={dtype_label}, optim={}, epochs={}) on {:?} ===",
+        cfg.dim,
+        cfg.optimizer.as_str(),
+        cfg.epochs,
+        device
+    );
+    let rep =
+        neuroaxis_workspace::train_code_vocoder(&memory, &workspace_root, &ckpt_dir, &cfg, &device)
+            .map_err(|e| format!("train-code-vocoder failed: {e}"))?;
+    println!(
+        "\nSummary [M58b]: vocab={} (merges={}) | params={} ({:.2} MiB) | blocks={} (copy={}) | train={:.4} (mdlm={:.4}, copy={:.4}) | best_val_mdlm={:.4} (ppl={:.2}) val_body_acc={:.1}% val_copy={:.4} ({:.1}s)",
+        rep.vocab_size,
+        rep.bpe_merges,
+        rep.param_count,
+        (rep.param_count as f64) * 4.0 / (1024.0 * 1024.0),
+        rep.total_blocks,
+        rep.copy_annotated_blocks,
+        rep.final_loss,
+        rep.final_mdlm_loss,
+        rep.final_copy_loss,
+        rep.best_val_mdlm,
+        rep.best_val_mdlm.exp().min(9999.0),
+        rep.val_body_tok_acc * 100.0,
+        rep.val_copy_loss,
+        rep.elapsed_secs
+    );
+    Ok(())
+}
+
+
+pub(crate) fn run_train_jepa_geom_cli(args: &[String]) -> Result<(), String> {
+    let data_root = parse_optional_path_flag(args, "--data-root")?.unwrap_or_else(default_data_root);
+    let epochs = parse_usize_flag(args, "--epochs", 12)?;
+    let batch_size = parse_usize_flag(args, "--batch-size", 32)?;
+    let lr = parse_f32_flag(args, "--lr", 1.2e-4)? as f64;
+    let seed = parse_usize_flag(args, "--seed", 59)? as u64;
+    let ckpt_dir = data_root.join("checkpoints");
+    let robotics_root = data_root.join("cache").join("robotics");
+    let session_dir = data_root.join("sessions").join("live");
+
+    let (device, desc) = init_strix_halo_gpu()?;
+    let infer_device = device.clone().without_autodiff();
+    let memory = if let Some((mem, _)) = load_live_session(&session_dir)
+        .map_err(|e| format!("failed loading live session '{}': {e}", session_dir.display()))?
+    {
+        println!(
+            "Loaded specialized live session memory ({} concepts) for M59 core anchoring.",
+            mem.concept_count()
+        );
+        mem
+    } else {
+        let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+        let (mem, _) = load_or_hydrate_cached_memory(
+            &data_root.join("cache"),
+            &grounding_ckpt,
+            DEFAULT_INTERACTIVE_CONCEPTS,
+            &infer_device,
+        )
+        .map_err(|e| format!("failed hydrating cached memory: {e}"))?;
+        mem
+    };
+
+    println!("=== M59 Causal-Geometric Core v3 + StasisGate Training (train-jepa-geom) ===");
+    println!("Active Device:   {desc}");
+    println!(
+        "Config:          epochs={epochs} | batch_size={batch_size} | lr={lr:.1e} | seed={seed} | data_root={}",
+        data_root.display()
+    );
+
+    let cfg = neuroaxis_workspace::M59TrainConfig {
+        epochs,
+        batch_size,
+        lr,
+        seed,
+        ..neuroaxis_workspace::M59TrainConfig::default()
+    };
+    let report = neuroaxis_workspace::train_m59_causal_geometric(
+        &memory,
+        &robotics_root,
+        &ckpt_dir,
+        &cfg,
+        &device,
+    )
+    .map_err(|e| format!("train-jepa-geom failed: {e}"))?;
+    println!(
+        "=== M59 Training Summary ===\n  epochs={} | elapsed={:.1}s | core_anchor_cos={:.4} (gate >= {:.2}) | saved_core_v3={} | saved_stasis_gate={} | rolled_back={}\n  final_loss={:.4} | final_stasis_loss={:.4}",
+        report.epochs,
+        report.elapsed_secs,
+        report.core_anchor_cos,
+        cfg.min_core_anchor_cos,
+        report.saved_core_v3,
+        report.saved_stasis_gate,
+        report.rolled_back,
+        report.final_loss,
+        report.final_stasis_loss,
+    );
+    Ok(())
+}
+
+
+pub(crate) fn run_train_vision_bind_cli(args: &[String]) -> Result<(), String> {
+    let data_root = parse_optional_path_flag(args, "--data-root")?.unwrap_or_else(default_data_root);
+    let epochs = parse_usize_flag(args, "--epochs", 22)?;
+    let batch_size = parse_usize_flag(args, "--batch-size", 32)?;
+    let lr = parse_f32_flag(args, "--lr", 7.5e-4)? as f64;
+    let max_flickr = parse_usize_flag(args, "--max-flickr", 5000)?;
+    let seed = parse_usize_flag(args, "--seed", 60)? as u64;
+
+    let (device, desc) = init_strix_halo_gpu()?;
+    println!("=== M60 Active Foveated Vision + MotionGatedCanvas + SlotAttention Training (train-vision-bind) ===");
+    println!("Active Device:   {desc}");
+    println!(
+        "Config:          epochs={epochs} | batch_size={batch_size} | lr={lr:.1e} | max_flickr={max_flickr} | seed={seed} | data_root={}",
+        data_root.display()
+    );
+
+    let cfg = neuroaxis_workspace::M60TrainConfig {
+        epochs,
+        batch_size,
+        lr,
+        max_flickr,
+        seed,
+        ..neuroaxis_workspace::M60TrainConfig::default()
+    };
+    let report = neuroaxis_workspace::train_m60_vision_bind(&data_root, &cfg, &device)
+        .map_err(|e| format!("train-vision-bind failed: {e}"))?;
+    println!(
+        "=== M60 Training Summary ===\n  epochs={} | elapsed={:.1}s | pooled_anchor_cos={:.4} (gate >= 0.95) | saved_vision_bind={}\n  final_slot_loss={:.4} | final_fovea_loss={:.4} | final_canvas_loss={:.4}",
+        report.epochs,
+        report.elapsed_secs,
+        report.pooled_anchor_cos,
+        report.saved_vision_bind,
+        report.final_slot_loss,
+        report.final_fovea_loss,
+        report.final_canvas_loss,
+    );
+    Ok(())
+}
+
+
+pub(crate) fn run_train_speech_stream_cli(args: &[String]) -> Result<(), String> {
+    let mut cfg = neuroaxis_workspace::SpeechStreamTrainConfig::default();
+    let mut data_root = default_data_root();
+    let mut use_bf16 = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--epochs" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.epochs = v.parse().map_err(|_| format!("invalid --epochs '{v}'"))?;
+                }
+            }
+            "--batch-size" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.batch_size = v.parse().map_err(|_| format!("invalid --batch-size '{v}'"))?;
+                }
+            }
+            "--lr" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.lr = v.parse().map_err(|_| format!("invalid --lr '{v}'"))?;
+                }
+            }
+            "--bf16" => use_bf16 = true,
+            "--optim" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.optimizer = neuroaxis_grounding::VocoderOptimizerKind::parse_name(v)?;
+                }
+            }
+            "--data-root" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    data_root = PathBuf::from(v);
+                }
+            }
+            other => return Err(format!("unknown option for `train speech-stream`: '{other}'")),
+        }
+        i += 1;
+    }
+    let mut device = Device::default();
+    let dtype_label = configure_training_dtype(&mut device, use_bf16)?;
+    let infer_dev = device.clone().without_autodiff();
+    let ckpt_dir = data_root.join("checkpoints");
+    let datasets_root = neuroaxis_ingest::resolve_train_dir(&data_root);
+    let session_dir = data_root.join("sessions").join("live");
+    let memory = if let Some((mem, _)) = load_live_session(&session_dir)
+        .map_err(|e| format!("failed loading live session: {e}"))?
+    {
+        mem
+    } else {
+        let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", cfg.dim));
+        let (mem, _) = load_or_hydrate_cached_memory(
+            &data_root.join("cache"),
+            &grounding_ckpt,
+            DEFAULT_INTERACTIVE_CONCEPTS,
+            &infer_dev,
+        )
+        .map_err(|e| format!("failed hydrating memory: {e}"))?;
+        mem
+    };
+    println!(
+        "=== M64: Training Streaming FastConformer-CTC Speech Encoder (dtype={dtype_label}, optim={}, epochs={}) on {:?} ===",
+        cfg.optimizer.as_str(),
+        cfg.epochs,
+        device
+    );
+    let rep = neuroaxis_workspace::train_streaming_speech_encoder(
+        &memory,
+        &datasets_root,
+        &ckpt_dir,
+        &cfg,
+        &device,
+    )
+    .map_err(|e| format!("train speech-stream failed: {e}"))?;
+    println!(
+        "\nSummary [M64 SpeechStream]: samples={} | ctc={:.4} sem={:.4} | best_val_cer={:.3} best_val_cos={:.3} ({:.1}s)",
+        rep.total_samples,
+        rep.final_ctc_loss,
+        rep.final_sem_loss,
+        rep.best_val_cer,
+        rep.best_val_sem_cos,
+        rep.elapsed_secs
+    );
+    Ok(())
+}
+
+
+pub(crate) fn run_train_neural_voice_cli(args: &[String]) -> Result<(), String> {
+    let mut cfg = neuroaxis_workspace::NeuralVoiceTrainConfig::default();
+    let mut data_root = default_data_root();
+    let mut use_bf16 = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--epochs" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.epochs = v.parse().map_err(|_| format!("invalid --epochs '{v}'"))?;
+                }
+            }
+            "--batch-size" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.batch_size = v.parse().map_err(|_| format!("invalid --batch-size '{v}'"))?;
+                }
+            }
+            "--lr" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.lr = v.parse().map_err(|_| format!("invalid --lr '{v}'"))?;
+                }
+            }
+            "--bf16" => use_bf16 = true,
+            "--optim" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.optimizer = neuroaxis_grounding::VocoderOptimizerKind::parse_name(v)?;
+                }
+            }
+            "--data-root" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    data_root = PathBuf::from(v);
+                }
+            }
+            other => return Err(format!("unknown option for train-neural-voice: '{other}'")),
+        }
+        i += 1;
+    }
+    let mut device = Device::default();
+    let dtype_label = configure_training_dtype(&mut device, use_bf16)?;
+    let ckpt_dir = data_root.join("checkpoints");
+    let datasets_root = neuroaxis_ingest::resolve_train_dir(&data_root);
+    println!(
+        "=== M64: Training Neural Flow-Matching Voice (Matcha-TTS OT-CFM + Vocos, dtype={dtype_label}, optim={}, epochs={}) on {:?} ===",
+        cfg.optimizer.as_str(),
+        cfg.epochs,
+        device
+    );
+    let rep = neuroaxis_workspace::train_neural_voice(&datasets_root, &ckpt_dir, &cfg, &device)
+        .map_err(|e| format!("train-neural-voice failed: {e}"))?;
+    println!(
+        "\nSummary [M64 NeuralVoice]: clips={} | vocos={:.4} cfm={:.4} | val_mcd={:.2}dB val_sc={:.3} ({:.1}s)",
+        rep.num_clips,
+        rep.best_vocos_loss,
+        rep.best_cfm_loss,
+        rep.val_mcd_db,
+        rep.val_stft_sc,
+        rep.elapsed_secs
+    );
+    Ok(())
+}
+

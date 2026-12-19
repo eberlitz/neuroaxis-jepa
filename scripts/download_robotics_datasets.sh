@@ -41,7 +41,7 @@ manifest_path = root / "MANIFEST.json"
 libero_dir.mkdir(parents=True, exist_ok=True)
 tactile_dir.mkdir(parents=True, exist_ok=True)
 
-HEADERS = {"User-Agent": "noema-m51f-robotics-downloader/2.0"}
+HEADERS = {"User-Agent": "neuroaxis-m51f-robotics-downloader/2.0"}
 
 
 def count_staged(ds_dir: Path) -> dict:
@@ -147,7 +147,7 @@ for line in fetch_bytes(tasks_url).decode("utf-8").splitlines():
     tasks_map[int(obj["task_index"])] = str(obj["task"])
 print(f"[ok] Loaded {len(tasks_map)} LIBERO task instructions")
 
-tmp_dl_dir = Path(tempfile.gettempdir()) / "noema_robotics_dl"
+tmp_dl_dir = Path(tempfile.gettempdir()) / "neuroaxis_robotics_dl"
 tmp_dl_dir.mkdir(parents=True, exist_ok=True)
 
 

@@ -1,0 +1,189 @@
+//! Dataset download, parsing, and alignment for `neuroaxis`:
+//! - Princeton WordNet 3.0 (`WNdb-3.0.tar.gz`)
+//! - CIFAR-100 Binary (`cifar-100-binary.tar.gz`)
+
+pub mod cifar100;
+pub mod conceptnet;
+pub mod curriculum;
+pub mod download;
+pub mod openwordnet_pt;
+pub mod robotics;
+pub mod wordnet;
+
+use std::path::{Path, PathBuf};
+
+use thiserror::Error;
+
+pub use cifar100::{Cifar100Dataset, Cifar100Split, align_cifar100_to_wordnet};
+pub use conceptnet::{
+    ConceptNetEdge, ConceptNetNode, ConceptNetRel, ConceptNetStreamStats,
+    extract_conceptnet_weight, parse_conceptnet_node, stream_conceptnet_edges,
+};
+pub use curriculum::{
+    AudioFolderCurriculumIndex, CocoCurriculumIndex, CurriculumChunk, CurriculumItem,
+    CurriculumSourceKind, CurriculumSourceSpec, Esc50CurriculumIndex, Flickr30kCurriculumIndex,
+    clean_markdown_paragraphs, clean_wiki_text, discover_curriculum_sources,
+    extract_lead_study_paragraph, read_tech_docs_chunk, read_tinystories_chunk,
+    read_wiki_jsonl_chunk,
+};
+pub use download::{DatasetPaths, ensure_datasets};
+
+/// Resolves the physical training-split root (`<data_root>/train` if present, else legacy
+/// `<data_root>/cache/datasets`). Held-out eval splits belong under `eval/`.
+pub fn resolve_train_dir(data_root: &Path) -> PathBuf {
+    let split = data_root.join("train");
+    if split.is_dir() {
+        split
+    } else {
+        data_root.join("cache").join("datasets")
+    }
+}
+
+/// Resolves the physical held-out evaluation root (`<data_root>/eval` if present, else legacy
+/// `<data_root>/cache/benchmarks`).
+pub fn resolve_eval_dir(data_root: &Path) -> PathBuf {
+    let split = data_root.join("eval");
+    if split.is_dir() {
+        split
+    } else {
+        data_root.join("cache").join("benchmarks")
+    }
+}
+
+/// Resolves held-out `coco2017` evaluation directory (`<data_root>/eval/coco2017`, else
+/// `<data_root>/cache/benchmarks/coco2017`, else legacy `<data_root>/cache/datasets/coco2017`).
+pub fn resolve_eval_coco_dir(data_root: &Path) -> PathBuf {
+    for cand in [
+        data_root.join("eval").join("coco2017"),
+        data_root.join("cache").join("benchmarks").join("coco2017"),
+        data_root.join("cache").join("datasets").join("coco2017"),
+    ] {
+        if cand.is_dir() {
+            return cand;
+        }
+    }
+    data_root.join("eval").join("coco2017")
+}
+
+/// Resolves held-out `esc50` evaluation directory (`<data_root>/eval/esc50`, else
+/// `<data_root>/cache/benchmarks/esc50`, else legacy `<data_root>/cache/datasets/esc50`).
+pub fn resolve_eval_esc50_dir(data_root: &Path) -> PathBuf {
+    for cand in [
+        data_root.join("eval").join("esc50"),
+        data_root.join("cache").join("benchmarks").join("esc50"),
+        data_root.join("cache").join("datasets").join("esc50"),
+    ] {
+        if cand.is_dir() {
+            return cand;
+        }
+    }
+    data_root.join("eval").join("esc50")
+}
+
+/// Resolves held-out `speech_commands_v2` evaluation directory (`<data_root>/eval/speech_commands_v2`,
+/// else `cache/benchmarks/speech_commands_v2`, else `cache/datasets/speech_commands_v2`).
+pub fn resolve_eval_speechcmd_dir(data_root: &Path) -> PathBuf {
+    for cand in [
+        data_root.join("eval").join("speech_commands_v2"),
+        data_root
+            .join("cache")
+            .join("benchmarks")
+            .join("speech_commands_v2"),
+        data_root
+            .join("cache")
+            .join("datasets")
+            .join("speech_commands_v2"),
+    ] {
+        if cand.is_dir() {
+            return cand;
+        }
+    }
+    data_root.join("eval").join("speech_commands_v2")
+}
+
+/// Resolves the held-out evaluation Wikipedia JSONL file for `lang` if present (`eval/text/wiki_<lang>_eval.jsonl`).
+pub fn resolve_eval_wiki_path(data_root: &Path, lang: &str) -> Option<PathBuf> {
+    let suffix = format!("wiki_{lang}_eval.jsonl");
+    [
+        data_root.join("eval").join("text").join(&suffix),
+        data_root
+            .join("cache")
+            .join("benchmarks")
+            .join("text")
+            .join(&suffix),
+    ]
+    .into_iter()
+    .find(|cand| cand.is_file())
+}
+
+/// Discovers training-only `*_<lang>.jsonl` text shards under `<train_dir>/text` (strictly
+/// skipping `*_eval.jsonl` and non-jsonl files), inferring the `LanguageTag` from `<stem>_<lang>`.
+pub fn discover_train_text_shards(data_root: &Path) -> Vec<(neuroaxis_core::LanguageTag, PathBuf)> {
+    discover_text_shards_in_dir(&resolve_train_dir(data_root).join("text"))
+}
+
+/// Discovers training-only `*_<lang>.jsonl` text shards directly inside `text_dir` (strictly
+/// skipping `*_eval.jsonl` and non-jsonl files), inferring `LanguageTag` from `<stem>_<lang>`.
+pub fn discover_text_shards_in_dir(text_dir: &Path) -> Vec<(neuroaxis_core::LanguageTag, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(text_dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".jsonl") || name.ends_with("_eval.jsonl") {
+            continue;
+        }
+        let stem = name.trim_end_matches(".jsonl");
+        let lang_code = stem.rsplit('_').next().unwrap_or("").trim();
+        if (2..=8).contains(&lang_code.len())
+            && lang_code.chars().all(|c| c.is_ascii_alphabetic())
+        {
+            found.push((neuroaxis_core::LanguageTag::new(lang_code.to_lowercase()), path));
+        }
+    }
+    found.sort_by(|a, b| {
+        let a_en = a.0.as_str() == "en";
+        let b_en = b.0.as_str() == "en";
+        b_en.cmp(&a_en)
+            .then_with(|| a.0.as_str().cmp(b.0.as_str()))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    found
+}
+pub use openwordnet_pt::OpenWordNetPt;
+pub use robotics::{
+    RoboticsDatasetIndex, RoboticsEpisodeMeta, RoboticsFrameRecord, RoboticsSplit,
+};
+pub use wordnet::{
+    SynsetKey, WordNetCorpus, WordNetPointer, WordNetSynset, extended_pointer_to_relation,
+    pointer_to_relation,
+};
+
+/// Errors produced during dataset acquisition, parsing, or alignment.
+#[derive(Debug, Error)]
+pub enum IngestError {
+    #[error("I/O error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("HTTP download failed for {url}: {message}")]
+    Http { url: String, message: String },
+    #[error("parse error in {context}: {message}")]
+    Parse { context: String, message: String },
+    #[error("missing expected archive entry '{name}'")]
+    MissingArchiveEntry { name: String },
+    #[error("failed to align CIFAR-100 class '{fine_name}' ({coarse_name}) to a WordNet noun synset")]
+    AlignmentFailed {
+        fine_name: String,
+        coarse_name: String,
+    },
+}

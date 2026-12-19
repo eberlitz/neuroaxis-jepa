@@ -5077,6 +5077,113 @@ dependencies = [
 ]
 
 [[package]]
+name = "neuroaxis-cli"
+version = "0.1.0"
+dependencies = [
+ "burn",
+ "flate2",
+ "neuroaxis-core",
+ "neuroaxis-grounding",
+ "neuroaxis-ingest",
+ "neuroaxis-memory",
+ "neuroaxis-mujoco",
+ "neuroaxis-workspace",
+ "serde",
+ "serde_json",
+ "tar",
+]
+
+[[package]]
+name = "neuroaxis-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "neuroaxis-grounding"
+version = "0.1.0"
+dependencies = [
+ "burn",
+ "neuroaxis-core",
+ "neuroaxis-ingest",
+ "neuroaxis-memory",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "neuroaxis-ingest"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "neuroaxis-core",
+ "serde",
+ "serde_json",
+ "tar",
+ "thiserror 2.0.21",
+ "ureq 3.6.0",
+]
+
+[[package]]
+name = "neuroaxis-inspector"
+version = "0.1.0"
+dependencies = [
+ "burn",
+ "eframe",
+ "egui",
+ "neuroaxis-core",
+ "neuroaxis-grounding",
+ "neuroaxis-ingest",
+ "neuroaxis-memory",
+ "neuroaxis-workspace",
+]
+
+[[package]]
+name = "neuroaxis-memory"
+version = "0.1.0"
+dependencies = [
+ "ciborium",
+ "neuroaxis-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "neuroaxis-mujoco"
+version = "0.1.0"
+dependencies = [
+ "burn",
+ "mujoco-rs",
+ "neuroaxis-core",
+ "neuroaxis-grounding",
+ "neuroaxis-memory",
+ "neuroaxis-workspace",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "neuroaxis-workspace"
+version = "0.1.0"
+dependencies = [
+ "burn",
+ "image",
+ "neuroaxis-core",
+ "neuroaxis-grounding",
+ "neuroaxis-ingest",
+ "neuroaxis-memory",
+ "serde",
+ "serde_json",
+ "tar",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5114,113 +5221,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "418abd1b6d34fbf6cae440dc874771b0525a604428704c76e48b29a5e67b8003"
 dependencies = [
  "memchr",
-]
-
-[[package]]
-name = "noema-cli"
-version = "0.1.0"
-dependencies = [
- "burn",
- "flate2",
- "noema-core",
- "noema-grounding",
- "noema-ingest",
- "noema-memory",
- "noema-mujoco",
- "noema-workspace",
- "serde",
- "serde_json",
- "tar",
-]
-
-[[package]]
-name = "noema-core"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "noema-grounding"
-version = "0.1.0"
-dependencies = [
- "burn",
- "noema-core",
- "noema-ingest",
- "noema-memory",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "noema-ingest"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "noema-core",
- "serde",
- "serde_json",
- "tar",
- "thiserror 2.0.21",
- "ureq 3.6.0",
-]
-
-[[package]]
-name = "noema-inspector"
-version = "0.1.0"
-dependencies = [
- "burn",
- "eframe",
- "egui",
- "noema-core",
- "noema-grounding",
- "noema-ingest",
- "noema-memory",
- "noema-workspace",
-]
-
-[[package]]
-name = "noema-memory"
-version = "0.1.0"
-dependencies = [
- "ciborium",
- "noema-core",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "noema-mujoco"
-version = "0.1.0"
-dependencies = [
- "burn",
- "mujoco-rs",
- "noema-core",
- "noema-grounding",
- "noema-memory",
- "noema-workspace",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "noema-workspace"
-version = "0.1.0"
-dependencies = [
- "burn",
- "image",
- "noema-core",
- "noema-grounding",
- "noema-ingest",
- "noema-memory",
- "serde",
- "serde_json",
- "tar",
- "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -1,4 +1,4 @@
-# `noema` — Dataset Licence & Checkpoint Lineage Audit (`M76a`)
+# `neuroaxis` — Dataset Licence & Checkpoint Lineage Audit (`M76a`)
 
 > **Disclaimer:** Not legal advice; verify upstream terms before publishing any weights or packs.
 > **Strategy (`D-067`):** Permissive-first. The default publishable pack (`M76c`) is trained only on **Permissive** or **Synthetic-distillable** data. Non-commercial, research-only, synthetic-restricted, and unclear sources are excluded from the permissive pack and used only in the local research tier after a documented wall (`M76b`).
@@ -23,7 +23,7 @@
 | **WordNet 3.0** | [WordNet Licence](https://wordnet.princeton.edu/license-and-commercial-use) (permissive BSD-like) | **Permissive** | `grounding_512d.bpk`, seed session, `conceptnet_commonsense_en.tsv` | Commercial redistribution allowed with copyright notice. |
 | **OpenWordNet-PT** | [CC BY 4.0](https://github.com/own-pt/openWordnet-pt) | **Permissive** | Seed session, `language_learner_512d.json`, `train grounding` | Permissive with attribution. |
 | **OpenBookQA** (`train`) | [GitHub Apache 2.0](https://github.com/allenai/OpenBookQA); [HF card `unknown`](https://huggingface.co/datasets/allenai/openbookqa) | **Unclear** | `scripts/download_train_data.sh:238` (`openbookqa_train.jsonl`) | Verify dataset vs code licence before including in permissive pack. |
-| **Speech Commands v2** (`train`) | [CC BY 4.0](https://arxiv.org/abs/1804.03209) | **Permissive** | `audio_encoder_512d.bpk`, `speech_stream_512d.bpk`, `voice_cfm_16k.bpk`, `voice_vocos_16k.bpk` (`crates/noema-cli/src/train.rs:102-145`) | Val/test splits strictly held out. |
+| **Speech Commands v2** (`train`) | [CC BY 4.0](https://arxiv.org/abs/1804.03209) | **Permissive** | `audio_encoder_512d.bpk`, `speech_stream_512d.bpk`, `voice_cfm_16k.bpk`, `voice_vocos_16k.bpk` (`crates/neuroaxis-cli/src/train.rs:102-145`) | Val/test splits strictly held out. |
 | **LIBERO** | [MIT](https://github.com/Lifelong-Robot-Learning/LIBERO) | **Permissive** | `temporal_vision_512d.bpk`, `workspace_jepa_v3_512d.bpk` | Simulated robotics trajectories. |
 | **MuJoCo / SimWorld2D** | [Apache 2.0](https://github.com/google-deepmind/mujoco) / repo MIT+Apache-2.0 | **Permissive** | `workspace_jepa_v3_512d.bpk`, `workspace_jepa_512d.bpk`, `policy_512d.bpk`, `stasis_gate_512d.bpk` | Self-generated simulation data. |
 | **Procedural / repo Rust & Python code** | MIT / Apache-2.0 (repo own code) | **Permissive** | `code_vocoder_512d.bpk` (`code_vocoder_train.rs:186,255,301`) | Clean permissive lineage. |
@@ -31,7 +31,7 @@
 | **Simple English Wikipedia** | [CC BY-SA 4.0](https://foundation.wikimedia.org/wiki/Policy:Terms_of_Use/en) | **Share-alike** | `contextual_text_512d.bpk`, `text_vocoder_512d.bpk`, `language_learner_512d.json`, seed session | **User decision required** on Share-alike in permissive pack. |
 | **TinyStories** | [CDLA-Sharing-1.0 / GPT-3.5 & GPT-4 generated](https://huggingface.co/datasets/roneneldan/TinyStories) ([paper](https://arxiv.org/abs/2305.07759)) | **Synthetic-restricted** | `contextual_text_512d.bpk`, `text_vocoder_512d.bpk`, `data/train/text/` | OpenAI ToU restricts training competing models. Excluded from permissive pack. |
 | **SciQ** (`train`) | [CC BY-NC 3.0](https://huggingface.co/datasets/allenai/sciq) | **Non-commercial** | `scripts/download_train_data.sh:237` (`sciq_train.jsonl`); usage in `plausibility_512d.bpk`: `unknown — determine in M76a Step 0` | Non-commercial; exclude from permissive pack. |
-| **ESC-50** (Folds 1–4) | [CC BY-NC 3.0](https://github.com/karolpiczak/ESC-50) | **Non-commercial** | `audio_encoder_512d.bpk` (`crates/noema-cli/src/train.rs:78-80, 102-112`) | Fold 5 is eval-only. Blocks `audio_encoder_512d.bpk`. |
+| **ESC-50** (Folds 1–4) | [CC BY-NC 3.0](https://github.com/karolpiczak/ESC-50) | **Non-commercial** | `audio_encoder_512d.bpk` (`crates/neuroaxis-cli/src/train.rs:78-80, 102-112`) | Fold 5 is eval-only. Blocks `audio_encoder_512d.bpk`. |
 | **Flickr30k** | [Non-commercial research terms](https://shannon.cs.illinois.edu/DenotationGraph/) | **Non-commercial** | `vision_encoder_512d.bpk` (`docs/JOURNAL.md:105`) | Blocks `vision_encoder_512d.bpk` and downstream aligned models. |
 | **COCO** (`train2017`) | [Mixed Flickr licences](https://cocodataset.org/#termsofuse) (annotations CC BY 4.0) | **Non-commercial / Mixed** | Eval-only (`COCO val2017` held out); not in `data/train/` | Only usable if filtered per-image to CC0/CC BY Flickr images. |
 | **CIFAR-100** | [No explicit licence / academic only](https://www.cs.toronto.edu/~kriz/cifar.html) | **Unclear** | `grounding_512d.bpk` (`docs/ARCHITECTURE.md:162`) | **Foundational blocker**; derived from withdrawn 80M Tiny Images. |
@@ -48,7 +48,7 @@
 | `grounding_512d.bpk` | WordNet 3.0 (**Permissive**) + CIFAR-100 (**Unclear**) | None | **Unclear** | CIFAR-100 (no explicit licence) |
 | `vision_encoder_512d.bpk` | Flickr30k (**Non-commercial**) (+ opt-in CC3M/VG) | `grounding_512d.bpk` | **Non-commercial** | Flickr30k + upstream `grounding_512d.bpk` |
 | `audio_encoder_512d.bpk` | ESC-50 Folds 1–4 (**Non-commercial**) + SpeechCmd v2 (**Permissive**) | `grounding_512d.bpk` | **Non-commercial** | ESC-50 + upstream `grounding_512d.bpk` |
-| `contextual_text_512d.bpk` | SimpleWiki (**Share-alike**) + TinyStories (**Synthetic-restricted**) + Flickr30k captions (`--max-flickr`, `crates/noema-cli/src/train.rs:1925-1930`) | `grounding_512d.bpk` | **Synthetic-restricted** | TinyStories + Flickr30k + SimpleWiki SA decision + upstream |
+| `contextual_text_512d.bpk` | SimpleWiki (**Share-alike**) + TinyStories (**Synthetic-restricted**) + Flickr30k captions (`--max-flickr`, `crates/neuroaxis-cli/src/train.rs:1925-1930`) | `grounding_512d.bpk` | **Synthetic-restricted** | TinyStories + Flickr30k + SimpleWiki SA decision + upstream |
 | `text_vocoder_512d.bpk` | SimpleWiki (**Share-alike**) + TinyStories (**Synthetic-restricted**) | `contextual_text_512d.bpk` / `grounding_512d.bpk` | **Synthetic-restricted** | TinyStories + SimpleWiki SA decision + upstream |
 | `code_vocoder_512d.bpk` | Procedural + repo Rust/Python (**Permissive**) | `grounding_512d.bpk` (cond alignment) | **Unclear** (via upstream) | Upstream `grounding_512d.bpk` only |
 | `vision_bind_512d.bpk` | `unknown — determine in M76a Step 0` | `vision_encoder_512d.bpk` | **Non-commercial** (via upstream) | Upstream `vision_encoder_512d.bpk` |
@@ -56,18 +56,18 @@
 | `tactile_adapter_512d.bpk` | `lerobot_tactile` (**Unclear**) | `unknown — determine in M76a Step 0` | **Unclear** | `lerobot_tactile` licence unverified |
 | `workspace_jepa_512d.bpk` | MuJoCo / SimWorld2D (**Permissive**) | `grounding_512d.bpk` / `vision_encoder_512d.bpk` | **Non-commercial** (via upstream) | Upstream hub alignment |
 | `workspace_jepa_v3_512d.bpk` | MuJoCo / SimWorld2D / LIBERO (**Permissive**) | `grounding_512d.bpk` / `vision_encoder_512d.bpk` | **Non-commercial** (via upstream) | Upstream hub alignment |
-| `stasis_gate_512d.bpk` | SimWorld2D / LIBERO / MuJoCo (**Permissive**; `crates/noema-workspace/src/jepa_geom.rs:1836-1865`) | `workspace_jepa_v3_512d.bpk`, `vision_encoder_512d.bpk` | **Non-commercial** (via upstream) | Upstream `workspace_jepa_v3` & `vision_encoder_512d` |
+| `stasis_gate_512d.bpk` | SimWorld2D / LIBERO / MuJoCo (**Permissive**; `crates/neuroaxis-workspace/src/jepa_geom.rs:1836-1865`) | `workspace_jepa_v3_512d.bpk`, `vision_encoder_512d.bpk` | **Non-commercial** (via upstream) | Upstream `workspace_jepa_v3` & `vision_encoder_512d` |
 | `policy_512d.bpk` | SimWorld2D / LIBERO / MuJoCo (**Permissive**) | `workspace_jepa_v3_512d.bpk` | **Non-commercial** (via upstream) | Upstream `workspace_jepa_v3` |
 | `rim_specialists_512d.bpk` | `unknown — determine in M76a Step 0` | `workspace_jepa_v3_512d.bpk` | **Non-commercial** (via upstream) | Verify direct sources + upstream |
-| `plausibility_512d.bpk` | ConceptNet 5 (**Share-alike**) + SimpleWiki (**Share-alike**) + TinyStories (**Synthetic-restricted**) + WordNet (**Permissive**) (`crates/noema-cli/src/train.rs:2195-2230`) | `grounding_512d.bpk` | **Synthetic-restricted** | TinyStories + ConceptNet/SimpleWiki SA + upstream |
+| `plausibility_512d.bpk` | ConceptNet 5 (**Share-alike**) + SimpleWiki (**Share-alike**) + TinyStories (**Synthetic-restricted**) + WordNet (**Permissive**) (`crates/neuroaxis-cli/src/train.rs:2195-2230`) | `grounding_512d.bpk` | **Synthetic-restricted** | TinyStories + ConceptNet/SimpleWiki SA + upstream |
 | `speech_decoder_512d.bpk` | `unknown — determine in M76a Step 0` (Broca v2 planner) | `grounding_512d.bpk` | **Unclear** | Verify direct sources |
 | `output_router_512d.bpk` | `unknown — determine in M76a Step 0` | `workspace_jepa_v3_512d.bpk` | **Non-commercial** (via upstream) | Verify direct sources |
-| `speech_stream_512d.bpk` | Speech Commands v2 train (**Permissive**) + internal Klatt synth (**Permissive**) | frozen `contextual_text_512d.bpk` (`crates/noema-workspace/src/speech_stream.rs:868-871`) | **Synthetic-restricted** (via upstream) | Upstream `contextual_text_512d.bpk` |
+| `speech_stream_512d.bpk` | Speech Commands v2 train (**Permissive**) + internal Klatt synth (**Permissive**) | frozen `contextual_text_512d.bpk` (`crates/neuroaxis-workspace/src/speech_stream.rs:868-871`) | **Synthetic-restricted** (via upstream) | Upstream `contextual_text_512d.bpk` |
 | `voice_cfm_16k.bpk` | Speech Commands v2 train (**Permissive**) | None | **Permissive** | None |
 | `voice_vocos_16k.bpk` | Speech Commands v2 train (**Permissive**) | None | **Permissive** | None |
-| `frame_learner_512d.json` | live session / `grounding_512d`, OpenWordNet-PT / WordNet, Wikipedia/SimpleWiki train shards (`crates/noema-cli/src/train.rs:1649-1753`) | `grounding_512d.bpk` | **Share-alike** (via SimpleWiki) | SimpleWiki SA decision + upstream |
-| `grammar_rules_512d.json` | live session / `grounding_512d`, OpenWordNet-PT / WordNet, Wikipedia/SimpleWiki train shards (`crates/noema-cli/src/train.rs:1649-1753`) | `grounding_512d.bpk` | **Share-alike** (via SimpleWiki) | SimpleWiki SA decision + upstream |
-| `language_learner_512d.json` | live session / `grounding_512d`, OpenWordNet-PT / WordNet, Wikipedia/SimpleWiki train shards (`crates/noema-cli/src/train.rs:1649-1753`) | `grounding_512d.bpk` | **Share-alike** (via SimpleWiki) | SimpleWiki SA decision + upstream |
+| `frame_learner_512d.json` | live session / `grounding_512d`, OpenWordNet-PT / WordNet, Wikipedia/SimpleWiki train shards (`crates/neuroaxis-cli/src/train.rs:1649-1753`) | `grounding_512d.bpk` | **Share-alike** (via SimpleWiki) | SimpleWiki SA decision + upstream |
+| `grammar_rules_512d.json` | live session / `grounding_512d`, OpenWordNet-PT / WordNet, Wikipedia/SimpleWiki train shards (`crates/neuroaxis-cli/src/train.rs:1649-1753`) | `grounding_512d.bpk` | **Share-alike** (via SimpleWiki) | SimpleWiki SA decision + upstream |
+| `language_learner_512d.json` | live session / `grounding_512d`, OpenWordNet-PT / WordNet, Wikipedia/SimpleWiki train shards (`crates/neuroaxis-cli/src/train.rs:1649-1753`) | `grounding_512d.bpk` | **Share-alike** (via SimpleWiki) | SimpleWiki SA decision + upstream |
 | `conceptnet_commonsense_en.tsv` | ConceptNet 5 (**Share-alike**) | None | **Share-alike** | ConceptNet CC BY-SA 4.0 decision |
 | **Seed session** (`data/sessions/live`) | WordNet 3.0, OpenWordNet-PT, ConceptNet 5, SimpleWiki, TinyStories (+ SciQ if ingested) | All active checkpoints | **Synthetic-restricted** | TinyStories (+ SciQ / SA decision) |
 
