@@ -77,6 +77,12 @@
   - Added `online_immersion_buffer` (`cap=512`) + `consolidate_online_language_immersion(12)` pre-quarantine inside `CognitiveEngine` sleep consolidation + `SessionMeta` delta tracking (`session.rs`), plus `EngineEvalSnapshot` completeness audit (`sleep_cycles`, `preferred_lang`, clocks, `last_retention_report`, `rim_activation_counts`, `online_immersion_buffer`).
 - **Verification Gate:** `0` Clippy warnings (default + `--features mujoco`), **`428/428` default + `434/434` `--features mujoco` tests PASS** (incl. `automatic_online_immersion_triggers_in_sleep_for_unseen_language`, `eval_snapshot_roundtrip_preserves_exact_session_hash`, `eval_runs_cleanly_without_train_dir`), `train-language --lang en` (`21.61 s`) & `--lang pt` (`44.40 s`, zero `.bpk` writes), `l3-immersion-bench --compare` (`23.1% -> 95.0%`), `grammar-sleep-demo` (`6/6`), `discourse-demo` (`5/5`), `curriculum-demo --items-per-source 10` (`8/8` sources), `eval --session data/sessions/live` **`Composite 100.0 / 100.0`** (`0` regressions, `data/sessions/live` + all 12 frozen `.bpk` `sha256` hashes identical).
 
+## Milestone 65c — Eval Diagnostics, DMControl Extension & Visual Corpus Scaling Attempt *(Completed — `D-061`)*
+- Suite J ontology diagnostic (relational-path / schema criterion) + leaderboard footprint column + MMLU-Pro (`--full` `10.7%`).
+- OpenAI-compatible `POST /v1/chat/completions` and `POST /v1/embeddings` on the zero-GPU `ui` endpoint.
+- Extended `noema-mujoco` tasks (`cheetah-run`, `hopper-hop`, `quadruped-walk`; simplified approximate scenes, no published baselines).
+- CC3M + Visual Genome loaders (COCO-val dHash de-dup) — Stage-1-only run did **not** improve COCO/SugarCrepe and is confounded; now opt-in with automatic checkpoint backups. Follow-ups logged in `D-061`.
+
 ## Milestone 66 — Detached Visual & Video "Imagination Renderer" (`D-JEPA` Conditional Flow-Matching Decoder) *(Planned — Measure-First)*
 - **Why:** Complete the final native multimodal output channel (`Text` + `Code` + `Voice` + `Motor` + **`Vision/Video`**) so `JEPA-2`'s latent concept imagery and multi-step physics rollouts (`LIBERO`, `MuJoCo`, `SimWorld2D`, `COCO`) can be visually rendered and inspected live.
 - **Step 0 — Measure-First Reconstruction, Semantic-Cycle & Revisit-Persistence Baseline:** Measure latent-to-pixel cycle consistency (`cos(VisionEncoder512(render(z)), z)`), PSNR/SSIM on held-out `COCO`/`LIBERO`/`SimWorld2D` frames, `Orbia`-style (`R-113`) 3-axis revisit-persistence & cross-view consistency, and per-frame latency/VRAM budget (`<= 100 MiB` resident VRAM).
