@@ -2,3 +2,6 @@
 *.bin
 /data/
 /target-rocm/
+
+# Local scratch notes and swarm reviews
+/docs/tmp/

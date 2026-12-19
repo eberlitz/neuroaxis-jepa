@@ -1,97 +1,421 @@
-# `noema` Roadmap — Active Milestones (Phase 12+)
+# `noema` Roadmap — Active Milestones (Phase 13+)
 
-> **Token-Hygiene Policy:** Completed Phases 0–11 (`M0`–`M61` + `M60b`) are archived verbatim in [`docs/archive/ROADMAP_PHASES_0_11.md`](docs/archive/ROADMAP_PHASES_0_11.md). Whenever a phase finishes, roll it into `docs/archive/` so this file stays compact.
+> **Token-Hygiene Policy:** Completed Phases 0–11 (`M0`–`M61` + `M60b`) are archived verbatim in [`docs/archive/ROADMAP_PHASES_0_11.md`](docs/archive/ROADMAP_PHASES_0_11.md). Phases 12–13 (`M62`–`M65c`) are summarised below; their full probe tables live in [`docs/JOURNAL.md`](docs/JOURNAL.md) (`D-056`–`D-061`). Roll finished phases into `docs/archive/` so this file stays compact.
+>
+> **Provenance of the M67+ plan:** `D-062` (2026-12-19) audited the notes in `docs/tmp/` and the five verified reviews in `docs/tmp/reviews/`. Placeholder IDs from those reviews (`AUDIO-n`, `VISION-n`, `CODE-n`, `IO-n`, `DATA-n`, `BRAIN-n`) are mapped to milestones in the table below. Milestone numbers in the raw notes (`M67`, `M69`, `M70`, `M71`) were **not authoritative** and are replaced.
+>
+> **Contract rules (all planned milestones):** every milestone has *Why / Step 0 (measure first) / Scope / Verification gate / Depends on*. A gate whose absolute target is "set after Step 0" means the target number is **pre-registered in `docs/JOURNAL.md` before any training run**; a gate may never be defined after seeing its result. Every gate also implies: `0` frozen `.bpk` writes (unless explicitly promoted), eval-split isolation (invariant 7), `0` Idle/Sleep leaks, `eval --session data/sessions/live` `Composite 100.0`, the 4 invariant tests, clippy `-D warnings`, no `unwrap`/`expect` in non-test code, additive `#[serde(default)]` schemas (invariant 6). Benchmark numbers quoted below are the **README leaderboard** values (e.g. COCO `R@10 11.7%`, `n=1000` full), not the different-`n` Core Health figure in `ARCHITECTURE.md:210` (`47.0%`).
 
-## Completed Phases Summary (`M0`–`M61` + `M60b`)
+## Completed Phases Summary (`M0`–`M65c`)
 
 | Phase | Milestones | Key Verified Outcomes |
 |---|---|---|
 | **0–1** | `M0`–`M9` | Pure-Rust `burn`+Vulkan loop, WordNet+CIFAR grounding, VRAM associative memory, Truncated BPTT JEPA, Top-2 RIMs, EN/PT `SyntacticFrameLearner`, `ActiveInferencePolicy`, open ontology, `DynamicRimPool`, sleep neural plasticity. |
 | **2** | `M10`–`M14` | Symmetric per-modality `InputPipeline`/`OutputPipeline`, nameless perceptual induction + sleep unification, endless `CognitiveRuntime`, real perceptual adapters, Broca v2 + Q&A + CBOR v4, `SimWorld2D` + UDP `body-bridge`. |
-| **3–4** | `M15`–`M25a` | IEEE CRC32 WAL (`NMW1`) + Quarantine + `SleepRetentionGate`, `NoemaDaemon` + Unix IPC + MCP, permanent `512d` hub + `Sub-JEPA SIGReg`, continuous discourse + multi-hop reasoning, interleaved curricula, physical `ModalityId("time")`, sparse `OutputRouter`, `ElectricalSignalDecoder`, guarded `InnerVoice`, $H=3$ quasimetric planner. |
+| **3–4** | `M15`–`M25a` | IEEE CRC32 WAL (`NMW1`) + Quarantine + `SleepRetentionGate`, `NoemaDaemon` + Unix IPC + MCP, permanent `512d` hub + `Sub-JEPA SIGReg`, continuous discourse + multi-hop reasoning, interleaved curricula, physical `ModalityId("time")`, sparse `OutputRouter`, `ElectricalSignalDecoder`, guarded `InnerVoice`, `H=3` quasimetric planner. |
 | **5** | `M30`–`M37` | GPU `topk` + `burn/fusion`, 3-plane mono+stereo audio + zero-retrain `swap-encoder`, causally isolated `AffectModule`, read-only `50 Hz` System 1 / System 2 + NMI, zero-GPU Web Cockpit (`noema ui`), AGM belief revision, `FAIR bAbI` Core-4 `100%`. |
 | **6–7** | `M28`–`M29`, `M38`–`M46` | Attract-Repel + ConceptNet 5.7.0 (`82k` concepts), Flickr30k/SpeechCmd NegCLIP, `EngineEvalSnapshot` rollback hygiene, `EpisodeRoles` (`bAbI 99.65%`), 3-plane Text, S2 grammar sleep distillation (`75%` tables retired), AMIE+ schemas + `do()`, `i8` IVF VRAM (`127.8 MiB` @ `250k`), pure-Rust `16 kHz` voice, live soak certification. |
 | **8** | `M47`–`M53` | Isolated `noema-mujoco` DMControl (`662.1/1000`, `walker 784.6 @ 100k`) + 3D physics playground, 3-tier comparative leaderboard (`Suite I`/`J`), `BcResNet` Audio + `Haar-ResSE` Vision + 3-layer Text (`M50`), `LIBERO` + tactile + `V-JEPA` (`M51`), Frontier MCQ + `LongMemEval` (`M52`–`M53`). |
 | **9** | `M54`–`M56` | `2-JEPA` split: `JEPA-1` `MOSAIC` CPU nervous system (`ACT` `H=6`, `Director`, `DAgger`, `HIRO`) + `JEPA-2 Core v3` (`12.91M`, `16` slots, recurrent depth `T∈[1..6]`) + `128`-token Plane-1 text scaling (`D-003` closed). |
-| **10** | `M57`–`M58b` | Native non-AR `BD3-LM` `TextVocoder` (`ROCm BF16 NorMuon`, `ppl 3.27`, `100%` Plane-3 copy) and Grammar-Masked `CodeVocoder` (`12/12 = 100.0%` strict R1 `pass@1`), wired live across `daemon`, `chat`, zero-GPU `ui`, and `14`-tool `mcp`. |
-| **11** | `M59`–`M61`, `M60b` | **M59:** Causal-geometric `Core v3` factorization + `StasisGate` (`-99.85%` wall-push hallucination). **M60/M60b:** Active foveated vision (`15.6×` token reduction, multiplicative 3-axis `SR-RoPE`, `APT` grayscale `100%`, `FoveaTer` adaptive glimpses, `MotionGatedCanvas` `100%` freshness/`100%` static retain, `small_obj 70.8%`, `SugarCrepe 61.7%` full). **M61:** `EpisodicChapter` + CRC32 `cold_episodes.cborlog` (`0% -> 100%` evicted recall, `50,173`-epoch live soak). |
+| **10** | `M57`–`M58b` | Native non-AR `BD3-LM` `TextVocoder` (`ROCm BF16 NorMuon`, `ppl 3.27`, `100%` Plane-3 copy) and Grammar-Masked `CodeVocoder` (`12/12 = 100.0%` strict R1 `pass@1`, Rust+Python only), wired live across `daemon`, `chat`, zero-GPU `ui`, and `14`-tool `mcp`. |
+| **11** | `M59`–`M61`, `M60b` | **M59:** Causal-geometric `Core v3` factorization + `StasisGate` (`-99.85%` wall-push hallucination). **M60/M60b:** Active foveated vision (`15.6×` token reduction, `SR-RoPE`, `APT`, `FoveaTer`, `MotionGatedCanvas` `100%`, `small_obj 70.8%`, `SugarCrepe 61.7%` full). **M61:** `EpisodicChapter` + CRC32 `cold_episodes.cborlog` (`0% -> 100%` evicted recall, `50,173`-epoch soak). |
+| **12** | `M62`–`M63` | **M62 (`D-056`, `R-097`, `R-114`–`R-122`):** Theory of Mind + `SelfModel` (`tom-bench` overall `42.7% -> 100.0%`; `Type-2 AUROC 0.500 -> 0.872`, `ECE 0.213 -> 0.058`). **M63 (`D-057`, `R-123`–`R-131`):** Scientist Mode + `ProceduralSkillLibrary` (`scientist-bench 33.3% -> 98.6%`, `20.25×` node speedup, Minton pruning `12.90×`). |
+| **13** | `M64`–`M65c` | **M64 (`D-058`, `R-132`–`R-141`):** `Desktop60M` `TextVocoder` (`val_ppl 3.27 -> 2.11`), `FastConformer-CTC` speech (`1-CER 76.4%` in `m64-bench` Probe 2; `91.9%` training-time val), Matcha-TTS+Vocos `NeuralVoice` (`MCD 37.95 -> 16.93 dB`, `RTF 0.066`), live camera + `MeRoPE` (`61.1% -> 100.0%`); score `42.9% -> 73.1%`. **M65 (`D-059`, `R-142`–`R-150`):** zero-hardcoded L3 (ES/DE) immersion `23.1% -> 95.0%`, legacy EN/PT tables retired `4/4`. **M65b (`D-060`, `ADR-042`):** physical `data/train/` vs `data/eval/` split, data-driven language stack, `train-language`, automatic online sleep immersion. **M65c (`D-061`):** Suite J ontology diagnostic, MMLU-Pro (`10.7%`), OpenAI-compatible `/v1/*` endpoints, extended DMControl tasks (approximate scenes), CC3M+VG loaders (Stage-1-only run **negative/confounded**, now opt-in; follow-ups become `M73`/`M74`). |
 
 ---
 
-# Phase 12: Social Cognition, Active Science & Reusable Skills (`Milestones 62–63`)
+## Plan Overview — Placeholder-ID → Milestone Map
 
-## Milestone 62 — Theory of Mind, Multi-Agent Belief Attribution & Explicit Self-Model *(Completed & Verified — `D-056`, `R-097`, `R-114`–`R-122`)*
-- **Verified Results (`noema-cli tom-bench --compare /tmp/noema_m62_baseline.json`, `0.003 s`, zero `.bpk` writes, 100% CBOR v4 backwards-compatible on `data/sessions/live`):**
-  - **Probe 1 (`ToMi` 1st/2nd-order false-belief + reality/memory, `n=120`):** `25.0% -> 100.0% (+75.0 pp)` (`1st=100%`, `2nd=100%`, `reality=100%`, `memory=100%`).
-  - **Probe 2 (`Ullman` `R-121` trivial alterations, `n=80`):** `75.0% -> 100.0% (+25.0 pp)` (`transparent=100%`, `co-present=100%`, `told=100%`, `opaque_fb=100%`).
-  - **Probe 3 (`ExploreToM` / `FANToM` `R-122` 3–4 agent partial-observability + private peeks, `n=80`):** `25.0% -> 100.0% (+75.0 pp)`.
-  - **Probe 4 (Conflicting-Speaker Epistemic Vigilance & Source Trust, `n=80`, `R-119`):** `25.0% -> 100.0% (+75.0 pp)` (`dual=100%`, `equal-trust abstain=100%`, `trust calibration=100%`, `dict protection=100%`).
-  - **Probe 5 (Non-Verbal Embodied `BToM` 2D Trajectory Inference, `n=60`, `R-116`/`R-117`):** `50.0% -> 100.0% (+50.0 pp)`.
-  - **Probe 6 (`SelfModel` Metacognition, `n=80`, `R-120`):** `offline_honesty 62.5% -> 100.0%`, `stale_abstain 50.0% -> 100.0%`, **`Type-2 AUROC 0.500 -> 0.872 (+0.372)`**, **`10-bin ECE 0.213 -> 0.058 (-0.155)`**.
-  - **Overall M62 ToM Score:** **`42.7% -> 100.0% (+57.3 pp)`**.
-- **Regression Gate:** `405/405` default + `411/411` `--features mujoco` tests PASS, `0` Clippy warnings, `eval --compare` `Composite 100.0 / 100.0` (`Ripple-Revision 100%`, `bAbI Core-4 100%`, `0` regressions).
+| Milestone | Title | Source IDs | Track |
+|---|---|---|---|
+| `M66` | Detached Visual & Video Imagination Renderer (spec updated) | `VISION-1` | Vision |
+| `M67` | Imagination provenance quarantine | `VISION-3` | Vision / Safety |
+| `M68` | Compute interoception | `BRAIN-2` | Brain |
+| `M69` | Developmental-order ablation | `BRAIN-5` | Brain |
+| `M70` | Data-driven code-language registry + `ToolchainSpec` | `CODE-1` | Code |
+| `M71` | ATOMIC2020 event-causality ingestion | `DATA-1` | Data |
+| `M72` | LoCoMo retrieval-recall eval harness | `DATA-4` | Eval |
+| `M73` | Full-recipe CC3M+VG re-run vs Flickr-only control | `VISION-0`, `D-061` follow-up A (`P1`) | Vision |
+| `M74` | Visual Genome triple ingestion | `VISION-0b`, `D-061` follow-up B (`P2`) | Vision |
+| `M75` | DOCCI compositional A/B | `DATA-2` | Data |
+| `M76` | Starter checkpoint pack + lighter bootstrap | `D0` | Deployment |
+| `M77` | Reactive System-1-only CPU mode | Reactive (README *Planned*) | Deployment |
+| `M78` | S1↔S2 transport + split edge/PC demo | Split (README *Planned*) | Deployment |
+| `M79` | Speaker identity memory | `AUDIO-1` (+ efference-copy question) | Audio |
+| `M80` | Heard-prosody tap (DSP-first, ToM only) | `AUDIO-2` | Audio |
+| `M81` | Affect-driven meta-parameter broadcast | `BRAIN-1` | Brain |
+| `M82` | Latent imagination replay ("dreaming") | `BRAIN-3` | Brain |
+| `M83` | Learning-progress exploration for embodied agents | `BRAIN-4` | Brain |
+| `M84` | ESC-50-safe FSD50K audio broadening | `DATA-3` | Data |
+| `M85` | Polyglot `CodeVocoder` data + language conditioning | `CODE-2` | Code |
+| `M86` | Localized remask from parsed proposal (CDC-style) | `CODE-3` | Code |
+| `M87` | Trained expressive prosody in `NeuralVoice` | `AUDIO-3` | Audio |
+| `M88` | Speaker-conditioned synthesis & consented imitation | `AUDIO-4` | Audio |
+| `M89` | LLM-delegation harness + Lemonade amplification benchmark | coordinator track | Bridges |
+| `M90` | Distributed online learning (filtered discovery sharing) | coordinator track | Deployment |
+| `M91` | IntPhys 2 surprise probe | `DATA-5` | Eval |
+| `M92` | Plane-3 visual detail bypass + reference dropout | `VISION-2` | Vision |
+| `M93` | Non-speech sound imagination | `AUDIO-5` | Audio |
+| `M94` | *(optional)* Motion-regime LoRA experts | `VISION-4` | Vision |
+| `M95` | *(optional)* Learned context-mask fixation head | `VISION-5` | Vision |
+| `M96` | *(optional)* CTC vs TDT head ablation | `IO-1` | Audio / I/O |
 
-## Milestone 63 — Active Causal Experimentation ("Scientist Mode") & Reusable Procedural Skill Library *(Completed & Verified — `D-057`, `R-046`, `R-098`, `R-123`–`R-131`)*
-- **Verified Results (`noema-cli scientist-bench --compare /tmp/noema_m63_baseline.json`, `0.049 s`, zero `.bpk` writes, 100% CBOR v4 compatible on `data/sessions/live`):**
-  - **Probe 1 (Confounded vs. Causal Disambiguation, `n=80`):** `50.0% -> 95.0% (+45.0 pp)` (`fwd=95%`, `rev=100%`, `conf=85%`, `indep=100%`).
-  - **Probe 2 (EIG Efficiency, Safety Gate & AGM Retraction, `n=60`):** `eig_steps = 11.70 vs rand = 14.37` (`-2.67` steps), `safety = 100.0%`, `agm_retract = 98.3%`, `dict_prot = 100.0%`.
-  - **Probe 3 (Unseen Compositional Skill Transfer, `n=80`):** `solve = 0.0% -> 100.0% (+100.0 pp)`, `mean_nodes = 4.0` (**`20.25×` node speedup**), `delib_savings = 20.7%`.
-  - **Probe 4 (`Minton 1990` Utility-Problem Pruning, `n=60`):** `junk_pruned = 100.0%`, **`match_speedup = 12.90×`**, **`post_prune_solve = 100.0%`**.
-  - **Overall M63 Scientist Score:** **`33.3% -> 98.6% (+65.3 pp)`**.
-- **Regression Gate:** `410/410` default + `416/416` `--features mujoco` tests PASS, `0` Clippy warnings, `eval --compare` `Composite 100.0 / 100.0` (`0` regressions). *(Phase 12 `M62`–`M63` complete!)*
+Numbering is a dependency order **except** that `M66` (pre-existing number) depends on `M67`, and `M91`/`M92`/`M93` depend on `M66`; see the DAG.
+
+## Dependency DAG
+
+```mermaid
+flowchart TD
+  subgraph V["Vision track"]
+    M73["M73 full-recipe CC3M+VG vs control"]
+    M74["M74 VG triple ingestion"]
+    M75["M75 DOCCI A/B"]
+    M67["M67 is_imagination quarantine"]
+    M66["M66 Imagination Renderer (P1 + P2 arms)"]
+    M92["M92 Plane-3 detail bypass"]
+    M94["M94 motion-regime LoRA (optional)"]
+    M95["M95 fixation mask head (optional)"]
+  end
+  subgraph B["Brain track"]
+    M68["M68 compute interoception"]
+    M69["M69 developmental-order ablation"]
+    M81["M81 affect meta-parameters"]
+    M82["M82 latent imagination replay"]
+    M83["M83 learning-progress exploration"]
+  end
+  subgraph C["Code and I/O track"]
+    M70["M70 CodeLang registry + ToolchainSpec"]
+    M85["M85 polyglot CodeVocoder data"]
+    M86["M86 localized remask (CDC-style)"]
+    M96["M96 CTC vs TDT (optional)"]
+  end
+  subgraph A["Audio track"]
+    M79["M79 speaker identity memory"]
+    M80["M80 heard-prosody tap"]
+    M87["M87 trained expressive prosody"]
+    M88["M88 speaker-conditioned synthesis and imitation"]
+    M93["M93 sound imagination"]
+  end
+  subgraph D["Data and eval track"]
+    M71["M71 ATOMIC2020"]
+    M72["M72 LoCoMo harness"]
+    M84["M84 FSD50K (ESC-50-safe)"]
+    M91["M91 IntPhys 2 probe"]
+  end
+  subgraph P["Deployment and bridges track"]
+    M76["M76 starter checkpoint pack"]
+    M77["M77 Reactive S1-only"]
+    M78["M78 S1-S2 transport + split demo"]
+    M90["M90 distributed online learning"]
+    M89["M89 LLM delegation + Lemonade benchmark"]
+  end
+  M73 --> M74
+  M73 --> M75
+  M73 --> M76
+  M73 -.->|"encoder quality"| M66
+  M67 --> M66
+  M66 --> M92
+  M67 --> M92
+  M92 --> M94
+  M73 --> M95
+  M66 --> M91
+  M66 --> M93
+  M68 --> M81
+  M81 -.->|"optional ratio"| M82
+  M67 --> M82
+  M70 --> M85
+  M70 --> M86
+  M85 --> M86
+  M85 -.->|"measure first"| M96
+  M79 --> M80
+  M79 --> M87
+  M79 --> M88
+  M87 --> M88
+  M77 --> M78
+  M78 --> M90
+  M67 --> M90
+  M68 -.->|"optional"| M77
+  M76 -.->|"cheap onboarding"| M89
+```
 
 ---
 
-# Phase 13: Natural Human Interface, Real L3 Immersion & Visual Imagination (`Milestones 64–66`)
-
-## Milestone 64 — Conversational `TextVocoder` Fluency, Continuous Speech I/O, Natural Neural Voice & Live Camera *(Completed & Verified — `D-058`, `R-109`, `R-112`, `R-132`–`R-141`)*
-- **Desktop Sizing Decision:** Kept the `512d` cognitive hub (`DEFAULT_CONCEPT_DIM = 512`) and all 12 upstream `.bpk` checkpoints 100% frozen (preserving `Compact19M` for `CodeVocoder` `12/12` R1), while scaling desktop `TextVocoder` to **`Desktop60M`** (`60.07M` params, `229.13 MiB` FP32, pure power-of-2 `d=512, L=10, H=8, ff=2048, V=16_384, seq=256`, `.meta.json` auto-detection, optional `DesktopLarge140M` profile) for MacBook M-series & AMD Strix Halo MS-S1 Max.
-- **Verified Results (`noema-cli m64-bench --compare /tmp/noema_m64_baseline.json`, `5.90 s` on host pure-`wgpu`, all 12 frozen `.bpk` checkpoints untouched):**
-  - **Probe 1 (`Desktop60M` `BD3-LM + Fast-dLLM + ReMDM` `TextVocoder`):** `val_ppl 3.27 -> 2.11 (-35.5% on 2× vocab)`, `chars/tok 3.73 -> 4.25 (+13.9%)`, `copy = 100.0%`, `vocoder-demo` **ALL 5 ACTS PASS** (`EN sem_cos 0.676 -> 0.805`, `PT conf 0.997` @ `8.86 ms/blk`, `4`-block `unique_bigrams 0.901`, `6/6` cluster hits; held-out conversational `75.4%` / `78.1%` w/ `remask=0`).
-  - **Probe 2 (`FastConformer-CTC` `StreamingSpeechEncoder`, `~4.5M`, `speech_stream_512d.bpk`):** **`8.0% -> 66.6% (+58.6 pp)`** (`R@5 23.3% -> 73.3%`, `sem_cos 0.108 -> 0.495`, **`1-CER 0.0% -> 76.4%`**, **`oov_span 0.0% -> 61.7%`**).
-  - **Probe 3 (`Matcha-TTS OT-CFM + F5-TTS Sway + Vocos iSTFT` `NeuralVoice`, `~8.2M`, Klatt failover):** **`27.1% -> 50.3% (+23.2 pp)`** (**`MCD 37.95 -> 16.93 dB [-21.02 dB]`**, `SC 2.000 -> 1.508`, **`rt_cos 0.485 -> 0.659`**, `prosody 100%`, **`RTF 0.066` [`15×` real time]**, `0` Sleep leaks).
-  - **Probe 4 (`LiveCamera --cam` + `MeRoPE` + `WorldCrafter` `PoseQueriedCanvas` + `noema ui` `/api/camera/frame`):** **`61.1% -> 100.0% (+38.9 pp)`** (`MeRoPE_err = 4.77e-7`, **`revisit 2.7% -> 100.0%`**, `freshness 100%`, `FPS = 12,607`).
-  - **Overall M64 Natural Interface Score:** **`42.9% -> 73.1% (+30.1 pp)`**.
-- **Regression Gate:** `419/419` default + `425/425` `--features mujoco` tests PASS, `0` Clippy warnings, `vocoder-demo` / `code-synth-demo (12/12)` / `voice-demo` / `ui-demo (0.0 MiB VRAM)` PASS, `eval --compare` `Composite 100.0 / 100.0` (`0` regressions).
-
-## Milestone 65 — Unsupervised Real-World L3 Immersion & Full Legacy Table Retirement *(Completed & Verified — `D-059`, `ADR-041`, `R-044`, `R-045`, `R-070`–`R-075`, `R-142`–`R-150`)*
-- **Zero-Hardcoded-L3 Guarantee:** Audited all production modules (`grammar_rules.rs`, `discourse.rs`, `language_learner.rs`, `l3_immersion.rs`, `qa.rs`, `engine.rs`) for zero hardcoded Spanish/German rules or vocabularies. Retired the final `25%` (`4/4 = 100%`) of legacy EN/PT surface tables in `discourse.rs` (`ClauseConnectiveRule`, `PronounRule`, `ConjunctionRule`, `DummyCopulaRule`, `DeterminerRule`, `NegationCueRule`, `QuestionSchemaRule`, `MorphologySuffixRule`) into `GrammarRuleStore` (verified empty-store returns `0` hardcoded matches) and persisted `grammar_rules.json` + `language_learner.json` sidecars in `session.rs` (`CognitiveEngine::immerse_l3_corpus`).
-- **Verified Results (`noema-cli l3-immersion-bench --compare /tmp/noema_m65p_base.json`, `48.92 s`, real `eswiki_es.jsonl` `27,201` train / `6,747` eval + `dewiki_de.jsonl` `29,024` train / `7,232` eval + `20` real `ESC-50` Folds `1–4` audio pivots + `30` real `Flickr30k` train vision pivots, zero `.bpk` writes):**
-  - **Probe 1 (`CVCL`/`MUVE` Perceptual Pivots + Iterative `VecMap` Symmetric-CSLS BLI):** **`0.0% -> 90.0% (+90.0 pp)`** (`ES` & `DE`: `pivot=100.0%`, `unseen_BLI=83.3%`, `10` real audio + `15` real vision pivots each).
-  - **Probe 2 (`Morfessor` MDL Statistical Morphology `R-146`):** **`0.0% -> 95.0% (+95.0 pp)`** (`ES=90.0%`, `DE=100.0%`, `16` MDL suffixes synced to `GrammarRuleStore`).
-  - **Probe 3 (`FCG` Distributional + `Mintz`/`Riedel`-Gated L3 Comprehension `R-147`–`R-149`):** **`8.3% -> 100.0% (+91.7 pp)`** (`ES=100.0%` [rel/neg/coref/seg `100%`, `riedel_rej=4`]; `DE=100.0%` [rel/neg/coref/seg `100%`, `riedel_rej=3`]).
-  - **Probe 4 (Emergent L3 Q&A & Pure L3 Production):** **`0.0% -> 100.0% (+100.0 pp)`** (`ES=100.0%`, `DE=100.0%`, zero hardcoded ES/DE templates).
-  - **Probe 5 (`DeepSleepDistiller` Plane-1 Proceduralization `R-070`–`R-075`, `R-150`):** **`30.0% -> 85.0% (+55.0 pp)`** (`ES`: `enc=100%`, `dec=100%`, `replay=60%`, `anchor_cos=0.9975`; `DE`: `dec=100%`, `replay=50%`, `anchor_cos=0.9952`; `0` rollbacks).
-  - **Probe 6 (`4/4 = 100%` Legacy Table Retirement & Zero EN/PT Forgetting):** **`100.0%`** (`retired=4/4 [100%]`, `empty_zero_hardcoded=true`, `en_pt_retention=100.0%`).
-  - **Overall M65 L3 Immersion Score:** **`23.1% -> 95.0% (+71.9 pp)`**.
-- **Regression Gate:** `423/423` default + `429/429` `--features mujoco` tests PASS, `0` Clippy warnings, `discourse-demo` **ALL 5 ACTS PASS**, `grammar-sleep-demo` **ALL 6 ACTS PASS** (`retired=4/4 [100%]`), `eval --session data/sessions/live` **`Composite 100.0 / 100.0`** (`0` regressions, all 12 frozen `.bpk` checkpoints untouched).
-
-## Milestone 65b — Physical Train/Eval Data Split, Data-Driven Language Stack & Modular Language Training *(Completed & Verified — `D-060`, `ADR-042`)*
-- **Physical `data/train/` vs. `data/eval/` Separation (`scripts/download_train_data.sh` & `download_eval_data.sh`):**
-  - Materialized strictly disjoint directories via `os.link` hardlinks and filtered metadata (`0` extra media bytes): `data/train/` holds ONLY `Flickr30k train` (`29,000` rows/images), `ESC-50 Folds 1–4` (`1,600` clips, zero Fold 5), `SpeechCmd v2` train clips (`84,843` clips, `20,986` val/test excluded), `ConceptNet`, `WordNet-PT`, `TinyStories`, and `80%` (`idx % 5 != 0`) Wikipedia train shards (`48k` EN, `32k` PT, `2.4k` ES, `2.4k` DE; **zero `coco2017`**, **zero Fold 5**, **zero `*_eval.jsonl`**). `data/eval/` holds ONLY `COCO val2017`, `ESC-50 Fold 5` (`400` clips), `SpeechCmd` `testing_list.txt` (`11,005` clips), `20%` held-out `wiki_<lang>_eval.jsonl` (`12k` EN, `8k` PT, `600` ES, `600` DE), and all Suite G/I/J benchmarks.
-  - Added `resolve_train_dir`, `resolve_eval_dir`, `resolve_eval_{coco,esc50,speechcmd}_dir`, `resolve_eval_wiki_path`, and `discover_train_text_shards` / `discover_text_shards_in_dir` (`noema-ingest`); retired `coco_val2017` from curriculum discovery in favor of `Flickr30k` train + automatic `*_<lang>.jsonl` discovery; added `eval_only` dataset loaders in `neural_encoders.rs`; and wired split resolution across `eval.rs`, `l3_immersion_bench.rs`, `m64_bench.rs`, and `noema-cli`.
-- **Data-Driven Language Stack Architecture (`0` hardcoded language logic outside bootstrap):**
-  - Extended `GrammarRuleStore` with `NounModifierOrderRule` + `StatusPhraseRule` (and `is_post_nominal`, `status_phrase`, `load_checkpoint_or_{empty,bootstrap}`); routed `generator.rs`, `speech_decoder.rs`, and `discourse.rs` contradiction summaries via `_with_grammar`; made `broca_fallback_draft` (`vocoder_pipeline.rs`) language-neutral; replaced `vocoder_train.rs` EN/PT shard paths with `discover_text_shards_in_dir`; generalized `conceptnet_hydrate.rs` to `hydrate_conceptnet_for_langs` & `hydrate.rs` to `hydrate_openwordnet_lang`; added CBOR-compatible `learned_morphology_suffixes` + `grounded_languages()` in `noema-memory`; generalized `immerse_l3_corpus` cognate bootstrap across all grounded languages + synced MDL suffixes; and upgraded `daemon::shadow_read_text_shards_with_grammar` to use `grammar.match_relation_pattern`.
-- **Modular Offline `noema-cli train-language` & Automatic Online Sleep Immersion:**
-  - Added `noema-cli train-language --lang <TAG> [--corpus PATH] [--wordnet PATH] [--session DIR] [--out-dir DIR]` updating ONLY modular language JSONs (`grammar_rules_512d.json`, `language_learner_512d.json`, `frame_learner_512d.json` with **zero `.bpk` writes** and read-only session reading unless `--session` is explicit).
-  - Added `online_immersion_buffer` (`cap=512`) + `consolidate_online_language_immersion(12)` pre-quarantine inside `CognitiveEngine` sleep consolidation + `SessionMeta` delta tracking (`session.rs`), plus `EngineEvalSnapshot` completeness audit (`sleep_cycles`, `preferred_lang`, clocks, `last_retention_report`, `rim_activation_counts`, `online_immersion_buffer`).
-- **Verification Gate:** `0` Clippy warnings (default + `--features mujoco`), **`428/428` default + `434/434` `--features mujoco` tests PASS** (incl. `automatic_online_immersion_triggers_in_sleep_for_unseen_language`, `eval_snapshot_roundtrip_preserves_exact_session_hash`, `eval_runs_cleanly_without_train_dir`), `train-language --lang en` (`21.61 s`) & `--lang pt` (`44.40 s`, zero `.bpk` writes), `l3-immersion-bench --compare` (`23.1% -> 95.0%`), `grammar-sleep-demo` (`6/6`), `discourse-demo` (`5/5`), `curriculum-demo --items-per-source 10` (`8/8` sources), `eval --session data/sessions/live` **`Composite 100.0 / 100.0`** (`0` regressions, `data/sessions/live` + all 12 frozen `.bpk` `sha256` hashes identical).
-
-## Milestone 65c — Eval Diagnostics, DMControl Extension & Visual Corpus Scaling Attempt *(Completed — `D-061`)*
-- Suite J ontology diagnostic (relational-path / schema criterion) + leaderboard footprint column + MMLU-Pro (`--full` `10.7%`).
-- OpenAI-compatible `POST /v1/chat/completions` and `POST /v1/embeddings` on the zero-GPU `ui` endpoint.
-- Extended `noema-mujoco` tasks (`cheetah-run`, `hopper-hop`, `quadruped-walk`; simplified approximate scenes, no published baselines).
-- CC3M + Visual Genome loaders (COCO-val dHash de-dup) — Stage-1-only run did **not** improve COCO/SugarCrepe and is confounded; now opt-in with automatic checkpoint backups. Follow-ups logged in `D-061`.
-
-## Milestone 66 — Detached Visual & Video "Imagination Renderer" (`D-JEPA` Conditional Flow-Matching Decoder) *(Planned — Measure-First)*
+## Milestone 66 — Detached Visual & Video "Imagination Renderer" (`D-JEPA` Conditional Flow-Matching Decoder) *(Planned — Measure-First; spec updated by `D-062`)*
 - **Why:** Complete the final native multimodal output channel (`Text` + `Code` + `Voice` + `Motor` + **`Vision/Video`**) so `JEPA-2`'s latent concept imagery and multi-step physics rollouts (`LIBERO`, `MuJoCo`, `SimWorld2D`, `COCO`) can be visually rendered and inspected live.
-- **Step 0 — Measure-First Reconstruction, Semantic-Cycle & Revisit-Persistence Baseline:** Measure latent-to-pixel cycle consistency (`cos(VisionEncoder512(render(z)), z)`), PSNR/SSIM on held-out `COCO`/`LIBERO`/`SimWorld2D` frames, `Orbia`-style (`R-113`) 3-axis revisit-persistence & cross-view consistency, and per-frame latency/VRAM budget (`<= 100 MiB` resident VRAM).
-- **Scope:** Build a detached `~10–15M` Conditional Flow-Matching decoder (`R-009`, `R-099`: `512d` slots + Focus Plane → `64×64`/`128×128` RGB frames/clips, strictly outside `JEPA-2`'s autodiff graph) incorporating `D-054` audit findings — `Atlas` Hierarchical Keyframe Rollouts (`R-106`), `Self Forcing` rolling-KV rollout stability (`R-107`), `MeRoPE` norm-preserving camera conditioning (`R-109`), `GenRec` observation-masked reconstruct-vs-generate split (`R-111`, Plane-3 detail vs. JEPA imagination), and `RoGe` direct implicit latent conditioning (`R-111`) — trained on `ROCm + BF16 + NorMuon`, behind `DecoderRegistry` with live streaming into `noema ui` / `noema-inspector`.
-- **Verification Gate:** High semantic cycle consistency on held-out concepts & physics rollouts, `0` frozen-checkpoint writes, `0` Idle/Sleep leaks, `Composite 100.0`.
+- **Step 0 — Measure-First Baseline (`m66-bench --baseline`, new CLI):** latent-to-pixel cycle consistency (`cos(VisionEncoder512(render(z)), z)`; **already in the spec**, not a new idea), PSNR/SSIM on held-out `COCO val`/`LIBERO`/`SimWorld2D` frames, `Orbia`-style (`R-113`) 3-axis revisit-persistence & cross-view consistency, per-frame latency/VRAM. Baselines must include **trivial renderers** (mean image, nearest-neighbour retrieval render) so "beats baseline" is meaningful. Record the vision-encoder quality at the time (COCO `R@1 ≈ 1.7%`) because the cycle gate is only as discriminative as the encoder (see `M73`).
+- **Scope:** Detached `~10–15M` Conditional Flow-Matching decoder (`R-009`, `R-099`) strictly outside `JEPA-2`'s autodiff graph (stop-gradient; assert `0` frozen `.bpk` writes), trained on `ROCm + BF16 + NorMuon`, behind `DecoderRegistry` (`RoutedDecoder`), live in `noema ui` / `noema-inspector`. Verified adaptations from the vision review: **two conditioning arms** — (A) Plane-1 `512d` slots only; (B) Plane-1 + a **read-only Plane-2 spatial tap** (`forward_with_spatial_map` → `[B,320,8,8]`, `neural_encoders.rs:400-412`; the `8×8` grid is coarse, so expect layout, not edges). Incorporates the `D-054` audit items: `Atlas` keyframe rollouts (`R-106`), `Self Forcing` (`R-107`), `MeRoPE` (`R-109`), `GenRec` reconstruct-vs-generate (`R-111`), `RoGe` implicit conditioning (`R-111`). RAE-style evidence (`R-153`) is for dense token grids, so do not promise RAE-level fidelity from 16 pooled slots at `128²`; DINO-SAE (`R-154`) is the counterpoint. **Out of scope here:** Plane-3 detail bypass and reference dropout (`M92`), LoRA regime experts (`M94`). Guardrail (`D-062`): never add information-bottleneck/KL penalties on `Core v3` slots or EMA targets (`R-151`). Training/eval data: Flickr30k train, `LIBERO`, `MuJoCo`, `SimWorld2D` only; `COCO val`/`LIBERO` held-out frames for eval; never `COCO test`, `SugarCrepe`, or `ESC-50` Fold 5. Rendered frames are tagged `is_imagination` (`M67`).
+- **Verification Gate:** Arm B > Arm A on cycle cosine **and** PSNR/SSIM, and both beat the trivial baselines (margins pre-registered in `docs/JOURNAL.md` after Step 0, before training); resident renderer VRAM `<= 100 MiB` (**incremental**, pending the open question on total-vs-incremental); `0` frozen-checkpoint writes; `0` imagination ticks writing to memory/replay; `Composite 100.0`.
+- **Depends on:** `M67` (provenance quarantine, required for the leak gate); `M73` recommended (encoder quality). **Cost:** ~3–6 GPU-h BF16 on `rocm-dev`, `<= 1 GiB` train VRAM.
+
+---
+
+## Phase 14: Housekeeping Measurements, Vision Corpus & Provenance (`M67`–`M76`)
+
+### Milestone 67 — Imagination Provenance Quarantine *(Planned)*
+- **Why:** Rendered imagery re-encoded by the vision tower must not become "perception" (invariant 7; the `M66` gate "0 Idle/Sleep leaks").
+- **Step 0:** Synthetic test on the current engine: render → re-ingest; measure concept/Hopfield/Hebbian growth (expected: leak).
+- **Scope:** `is_imagination` flag on frames/packets (new; the existing `is_inner_voice` at `noema-core/src/lib.rs:845` and its gating at `engine.rs:2287,2701` is the template), Sleep replay exclusion, additive serde defaults.
+- **Verification gate:** `0` concept/Hopfield/Hebbian writes from imagination ticks across a `1,000`-epoch idle stream; 4 invariant tests pass; `eval --compare` no regression.
+- **Depends on:** none. **Cost:** CPU only, ~1 dev-day.
+
+### Milestone 68 — Compute Interoception (resource state as affect input) *(Planned)*
+- **Why:** `AffectSignals` (`affect.rs:73-83`) has no compute/resource input; real overload (VRAM, latency, queue) is invisible to `AffectModule`. Cheapest gap in the biological audit.
+- **Step 0:** Over a 1-hour live run log `step_latency_ms`, VRAM resident bytes, `RuntimeMemoryStats`, and `fatigue`/`overload_pain`; compute their correlation. If already ~1 via `workspace_energy`, stop.
+- **Scope:** optional `resource_pressure: f32` (`#[serde(default)]`) in `AffectSignals`, fed from VRAM/latency EMAs into existing `fatigue`/`overload_pain` time constants; the daemon defers heavy study jobs (`daemon.rs:209`). No new `.bpk`.
+- **Verification gate:** `0` regressions; synthetic OOM-pressure test (fatigue rises, a study job is deferred); `5k`-epoch soak with no pain-loop starving System 2; affect causal-isolation tests green.
+- **Depends on:** none. **Cost:** ~1 dev-day, no GPU.
+
+### Milestone 69 — Developmental-Order Ablation *(Planned — measure only)*
+- **Why:** The literature disagrees on "starting small" (`R-195` vs `R-196`); measure instead of assuming.
+- **Step 0:** `train-language --lang pt|es|de` (CPU, zero `.bpk` writes) with the current order.
+- **Scope:** same data/budget under (a) simple-first and (b) shuffled order; no product code beyond an optional flag.
+- **Verification gate:** per-probe `l3-immersion-bench` deltas and a `D-xxx` journal entry; product change only if the effect is `>= 3 pp` on at least two languages (pre-stated).
+- **Depends on:** none. **Cost:** ~0.5 day CPU.
+
+### Milestone 70 — Data-Driven Code-Language Registry + `ToolchainSpec` Verifier *(Planned)*
+- **Why:** `CodeLang` is a closed 2-variant enum (`code_grammar.rs:17`) and `SandboxedCodeVerifier` hardcodes `rustc`/`python3` (`code_vocoder_pipeline.rs:116-195`), against invariant 1. The `SandboxedCommandExecutor`/`CommandPolicy` allowlist already exists (`noema-core/src/lib.rs:809`).
+- **Step 0:** record `code-synth-demo` strict R1 `pass@1` (`12/12`) and the unit-test counts for `code_grammar.rs` / `code_vocoder_pipeline.rs` in the journal before changes.
+- **Scope:** `CodeLangSpec { id, file_ext, line_comment, block_delims, hole_marker_style, compile_cmd?, run_cmd, diag_regex_file_line_col, test_harness_template }` loaded from JSON with Rust/Python as bootstrap entries; `SandboxedCodeVerifier::new_from_specs` builds the allowlist from loaded specs (explicit per-toolchain opt-in, no shell); `auto_mask_failing_line` reads the diagnostic regex from the spec; keep `CodeLang` as a thin alias.
+- **Verification gate:** all existing tests unchanged; `code-synth-demo` stays `12/12`; **Go (`go build`/`go test`) is the pinned third language** and must round-trip verify → locate failing line with **zero Rust source change** (JSON spec only; if `go` is not installed the user installs it, or the gate language is changed by an explicit journal decision *before* work starts); an unlisted toolchain is rejected by the allowlist.
+- **Depends on:** none. **Cost:** ~0 GPU, ~1 dev-day.
+
+### Milestone 71 — ATOMIC2020 Event-Causality Ingestion *(Planned)*
+- **Why:** Suite J weak spot (PIQA `55.4`, CSQA `26.9`, ARC-C `19.2`) may reflect taxonomic-only memory (`R-180` adds if-then event/social relations). Counterpoint: ATOMIC overlaps ConceptNet and is mostly social inference, so PIQA gain is uncertain.
+- **Step 0:** record Suite J and PlausibilityScorer time on `eval --session data/sessions/live`; relation overlap with hydrated ConceptNet; lexical n-gram overlap against `data/eval/{piqa,csqa,arc}`.
+- **Scope:** train-split-only loader in `scripts/download_train_data.sh`; ingest through lexical bindings into typed relations (dataset relation tags mapped at load time, no hardcoded vocabulary); refresh `PlausibilityScorer`.
+- **Verification gate:** dedup log shows `0` overlapping eval items; Suite J macro and PIQA do not regress and a measurable PIQA/CSQA gain is recorded (otherwise log a null result); `Composite 100.0`; `0` frozen hash changes; README leaderboard updated.
+- **Depends on:** none. **Cost:** minutes GPU, `< 1 GiB`, ~100 MB disk.
+
+### Milestone 72 — LoCoMo Retrieval-Recall Harness (eval only) *(Planned)*
+- **Why:** Second long-term-memory yardstick beside `LongMemEval` (`R@5 81.7%`); `R-183`.
+- **Step 0:** verify licence; prefer a corrected answer-key fork if one exists; define an **LLM-free** metric (evidence-turn recall@k); report raw and corrected sets. (Not a "10-minute" task: no LLM-judge F1.)
+- **Scope:** read-only harness in `eval_frontier.rs`, engine state snapshotted/rolled back, no training on LoCoMo.
+- **Verification gate:** deterministic score; session hash identical before/after; answer-key caveats documented in README.
+- **Depends on:** none. **Cost:** CPU, ~0.5–1 dev-day.
+
+### Milestone 73 — Full-Recipe CC3M+VG Re-run vs Flickr-Only Control *(Planned — `D-061` follow-up A)*
+- **Why:** The only large-corpus vision run was Stage-1-only, skipped M28 NegCLIP co-alignment, overwrote the old checkpoint, and is confounded (COCO `R@1 1.90 -> 1.70`, SugarCrepe `61.66 -> 61.17`). Encoder quality bounds `M66`'s cycle gate.
+- **Step 0:** back up (`data/checkpoints_prev/`); re-measure COCO `R@1/5/10` (full `n=1000`, README basis), SugarCrepe, ESC-50, SpeechCmd, PIQA, CSQA, `quar_leaks`, `BWT`.
+- **Scope:** `train encoders --max-cc3m 25000 --max-vg 25000` **with** co-alignment vs control `--max-cc3m 0 --max-vg 0` (Flickr-only, same epochs/seed/total steps), `>= 2` seeds per arm; COCO-val dHash dedup stays on.
+- **Verification gate:** adopt only if COCO `R@5` and SugarCrepe do not regress vs control (`>= +0.5 pp`, or noise-equal with CI over the seeds; margin pre-registered in `docs/JOURNAL.md`) and guardrails clean (`quar_leaks=0`, rollbacks `0`); else keep control and log the negative result.
+- **Depends on:** none (loaders exist). **Cost:** ~2.7 GPU-h total (~40 min/arm/seed), `< 2.5 GiB`.
+
+### Milestone 74 — Visual Genome Triple Ingestion *(Planned — `D-061` follow-up B)*
+- **Why:** Relational grounding for SugarCrepe/`spatial_rel` without new weights.
+- **Step 0:** baseline SugarCrepe/PIQA, `82,209` concepts, `VRAM_idx 45.87 MiB`.
+- **Scope:** ingest VG `(subject, predicate, object)` + attributes as typed relations under `StasisGate`/degree caps; predicates mapped by learned/bootstrapped binding (no hardcoded predicate vocabulary); dHash dedup vs COCO val.
+- **Verification gate:** no suite regresses; SugarCrepe/PIQA non-negative; growth bounded (`< +10%` `VRAM_idx`); `Composite 100.0`.
+- **Depends on:** `M73` (so the two effects are not confounded). **Cost:** CPU-mostly, `< 1` GPU-h.
+
+### Milestone 75 — DOCCI Compositional Vision A/B *(Planned)*
+- **Why:** SugarCrepe `61.2%` / COCO `R@10 11.7%` trail baselines; DOCCI (`R-158`) adds dense spatial/attribute captions with no COCO overlap. `M65c` is the null-result prior.
+- **Step 0:** re-run vision eval on the live checkpoint; check caption length (`~136` words) against the text-encoder context.
+- **Scope:** DOCCI **train split only** (9,647 images; test split never used), opt-in flag with automatic checkpoint backup; same-dataset vs mixed batching is a controlled A/B (no paper supports it); dHash dedup vs COCO val.
+- **Verification gate:** COCO and SugarCrepe do not regress and at least one improves beyond run-to-run noise; else revert via backup.
+- **Depends on:** `M73`. **Cost:** ~7 GB download, a few GPU-min, `< 2 GiB`.
+
+### Milestone 76 — Starter Checkpoint Pack + Lighter Bootstrap *(Planned — `D0`)*
+- **Why:** README: "No data or weights are shipped"; a full bootstrap takes many GPU-hours, so others cannot run `noema`.
+- **Step 0:** measure the current bootstrap (wall time, disk, GPU-h) per `train` target; `data/checkpoints` is `566 MB`.
+- **Scope:** a reproducible pack builder (`noema-cli pack`) exporting the frozen `512d` `.bpk` + JSON sidecars + a minimal seed session with checksums; a "light" bootstrap path that skips heavy corpora (CC3M/VG/full wiki) and a documented licence manifest. **Licence constraint:** weights trained on Flickr30k/ESC-50 (non-commercial) inherit those terms, so publishing is a user decision (open question).
+- **Verification gate:** on a clean checkout, `doctor` + `eval` pass from the pack with a time/disk budget pre-registered after Step 0; pack `sha256` listed; `Composite` unchanged vs source mind.
+- **Depends on:** `M73` (ship the final vision checkpoint). **Cost:** CPU/disk; no new training.
+
+---
+
+## Phase 15: Deployment Modes, Brain Mechanisms & Audio (`M77`–`M88`)
+
+### Milestone 77 — Reactive System-1-Only CPU Mode *(Planned — README "Reactive", currently *Planned*)*
+- **Why:** Rabbit/mouse-level autonomous agents need only the fast reflex loop. System 1 is already structurally read-only (`system1.rs:54,816`).
+- **Step 0:** measure whether `System1Runtime` runs without creating a GPU device (binary size, RSS, per-tick latency vs the recorded `0.36–0.56 ms`, `857K` active `JEPA-1` params).
+- **Scope:** `noema-cli reactive` loading only the compiled S1 skills + a stub NMI sink (no S2, no `wgpu`; CPU `flex`); no online weight mutation.
+- **Verification gate:** runs with no GPU present; per-tick latency no worse than the Step 0 baseline; RSS under a budget pre-registered after Step 0; NMIs emitted to the sink on pain/overload/surprise tests; `0` weight writes; README status updated to *Available*.
+- **Depends on:** none (`M68` optional for resource-aware NMIs). **Cost:** CPU, ~2–3 dev-days.
+
+### Milestone 78 — S1↔S2 Transport + Split Edge/PC Demo *(Planned — README "Split / embedded")*
+- **Why:** System 1 on a robot/phone, System 2 on a local PC over a bus.
+- **Step 0:** measure the current local IPC (Unix socket) round-trip and message sizes for NMIs, skill hand-off, and observation batches.
+- **Scope:** a transport trait with a network backend (length-prefixed CBOR, versioned, authenticated; additive schema) for NMI up-link and skill down-link; demo: `M77` reactive runtime on one process/host, S2 daemon on another, with a link-drop test (S1 stays safe, queues NMIs). No new C/FFI dependency without approval.
+- **Verification gate:** end-to-end NMI→S2 deliberation→skill update within a latency budget pre-registered after Step 0; S1 remains read-only; link loss for `N` seconds causes safe reactive-only behaviour and no data loss on reconnect; `eval` composite unchanged.
+- **Depends on:** `M77`. **Cost:** ~1 week dev, CPU.
+
+### Milestone 79 — Speaker Identity Memory *(Planned — `AUDIO-1`)*
+- **Why:** The system cannot tell who is speaking; ToM source-trust works only on text speakers (`tom.rs:469`); `ARCHITECTURE.md:230` lists multi-speaker identity as the honest ceiling. Also covers the proposed "efference copy": echo exclusion via a self-voice prototype is folded in here (no separate milestone).
+- **Step 0 (`speaker-bench --baseline`):** verify whether Speech Commands filenames carry speaker hashes (~2.6k speakers?); speaker-verification EER and closed-set top-1 on **speaker-disjoint** pairs for zero-training baselines (log-mel mean/std, pooled `BcResNet` embedding, pooled `StreamingSpeechEncoder`); online-diarization purity on synthetic multi-speaker streams.
+- **Scope:** only if baselines fail, a `<=1.5M`, `192d` `SpeakerEncoder` (`R-160`–`R-162`; margin softmax); `SpeakerMemory` in `noema-memory` (serde-default, EMA prototypes, **calibrated** threshold, **nameless** `ConceptId`s merged in sleep, no `Speaker_Unknown_N` strings); binding to ToM agents (`SpeakerClaim`) and `EpisodicChapter`; self-voice prototype. The vector lives outside the `512d` hub (Plane 3).
+- **Verification gate:** speaker-disjoint EER better than the best Step 0 baseline by a margin **pre-registered in `docs/JOURNAL.md` before training** (not a carried-over `3.5%`: `R-161`'s `3.07%` is a VoxCeleb-scale result); `0` frozen writes; CBOR v4 round-trip on `data/sessions/live`; `tom-bench` not regressed; a ToM probe where two voices make conflicting claims and trust is tracked per voice; state rolls back through `EngineEvalSnapshot`.
+- **Depends on:** none. **Cost:** minutes–1 GPU-h, `< 2 GiB`, resident `<~ 6 MiB`.
+
+### Milestone 80 — Heard-Prosody Tap (DSP-first, ToM only) *(Planned — `AUDIO-2`)*
+- **Why:** Tone ("calm vs panicked 'great'") is invisible to the CTC path (per-utterance normalisation, `speech_stream.rs:396`).
+- **Step 0 (`prosody-bench`):** F0/energy/rate extraction accuracy; speaker-normalised separability of {neutral, happy, angry, sad, surprise} on held-out ESD speakers; same on a natural-speech sample to expose the acted→natural gap (`R-164`).
+- **Scope:** pure-Rust F0/energy/rate extractor; speaker-relative normalisation (uses `M79` prototypes when available); outputs `[arousal, valence-proxy]` into ToM per-speaker observations and `EpisodicChapter` valence. **Heard emotion never writes to `AffectModule` (invariant 4).** Learned SER head and "sarcasm" claims are deferred (`R-175`). ESD is non-commercial / by request: acquisition is a user decision.
+- **Verification gate:** arousal ordering on held-out speakers beats the chance baseline by a target **pre-registered in `docs/JOURNAL.md` after Step 0 and before evaluation**; affect-isolation tests unchanged; `0` frozen writes; `0` extra VRAM.
+- **Depends on:** `M79` (soft). **Cost:** CPU only.
+
+### Milestone 81 — Affect-Driven Meta-Parameter Broadcast (neuromodulator analogue) *(Planned — `BRAIN-1`, opt-in)*
+- **Why:** Sleep/plasticity use fixed learning rates and replay counts; Doya (`R-186`) and Miconi (`R-187`) suggest modulating by volatility/surprise/fatigue. No verified evidence this helps artificial agents, so the ablation is the point.
+- **Step 0:** sensitivity sweep of the existing sleep `lr` and `max_replay_episodes` (`SleepConfig`) across `eval` retention suites; the current constants are the control.
+- **Scope:** `MetaParams` derived each cycle from `AffectSnapshot` + a rolling surprise statistic (plasticity gain, replay count, exploration temperature, planner horizon). **One-way only (affect → hyperparameters, never back); default OFF.** `MetaParams` must be unreadable by policies: **explicit test** that no policy/specialist/planner type can read `MetaParams` or the affect inputs it derives from (compile-time visibility via private module + a test asserting policy inputs are unchanged with the flag ON vs OFF). This touches invariant 4 and needs the user's decision (see open questions) **before** implementation.
+- **Verification gate:** flag ON: `SleepRetentionGate` rollbacks `0` and at least one probe (continual retention, `l3-immersion-bench`, or `scientist-bench`) improves in a control-vs-modulated A/B; `Composite 100/100`; the policy-cannot-read-`MetaParams` test passes; the wireheading/Noisy-TV tests stay green; else log a negative result and drop.
+- **Depends on:** `M68` (recommended), user decision on invariant 4. **Cost:** 2–3 dev-days, CPU.
+
+### Milestone 82 — Latent Imagination Replay ("dreaming") during Sleep *(Planned — `BRAIN-3`)*
+- **Why:** Replay uses stored real episodes only (`noema-memory/src/lib.rs:4255`); `JEPA-2` rollouts can add latent variation at zero storage cost (`R-188`, `R-189`) and target the weakest scorecard row (`replay 50–60%`).
+- **Step 0:** measure forgetting vs the number of retained real episodes (`max_replay_episodes` sweep) and the `l3-immersion-bench` `replay` sub-metric; if forgetting is already ≈0, stop.
+- **Scope:** in `consolidate_jepa`, mix imagined latent windows from Core v3 rollouts (prediction mode, detached, filtered by `epistemic_dispersion`) with real ones; imagined `<= 50%` (`R-075` real-data floor, asserted in a test); `M67` tagging applies.
+- **Verification gate:** `SleepRetentionGate` `0` rollbacks; `jepa_predictive_training_decreases_loss` passes; held-out forgetting no worse; positive delta on the replay metric.
+- **Depends on:** `M67`; `M81` optional. **Cost:** 3–5 dev-days, small GPU.
+
+### Milestone 83 — Learning-Progress Exploration for Embodied Agents *(Planned — `BRAIN-4`)*
+- **Why:** "Learn on its own" is strong at corpus level, thin at embodied level. Use the *decrease* in forward-model error (`R-027`, `R-193`), not raw surprise (`R-194`, `R-029`).
+- **Step 0:** measure `SimWorld2D` coverage and downstream success of current random-action exploration at a fixed step budget.
+- **Scope:** learning-progress intrinsic signal in `embodied.rs` (CPU) from the `JEPA-1` forward predictor + the existing empowerment term (`R-028`); simulation only, `HardwareBridge` disabled.
+- **Verification gate:** coverage or downstream success beats the random baseline at equal steps; the Noisy-TV scene does not capture the agent; no `.bpk` writes outside the eval snapshot.
+- **Depends on:** none (`M81` optional). **Cost:** ~3 dev-days.
+
+### Milestone 84 — ESC-50-Safe FSD50K Audio Broadening *(Planned — `DATA-3`)*
+- **Why:** ESC-50 `64.5%` vs `~92%` baselines on only `1,600` train clips. FSD50K (`R-181`) is uploader-split and ESC-50 keeps same-source clips in one fold, so sibling risk is lower than feared, but exact Freesound-ID overlap is not ruled out.
+- **Step 0:** compute the Freesound-ID intersection of FSD50K dev with **all 2,000** ESC-50 clips (`src_file`); baseline `BcResNet` on Fold 5.
+- **Scope:** train on FSD50K dev **minus** ESC-50 source IDs; nameless concepts (invariant 6), no label mapping to ESC-50 names; `~24 GB` disk, per-clip CC licences tracked.
+- **Verification gate:** intersection report committed to the journal (`0` shared IDs used); Fold 5 and SpeechCmd test not regressed; improvement vs baseline recorded.
+- **Depends on:** none. **Cost:** ~24 GB disk; training time unmeasured (the `19m04` figure in the notes is unverified); `< 2 GiB`.
+
+### Milestone 85 — Polyglot `CodeVocoder` Data + Language Conditioning *(Planned — `CODE-2`)*
+- **Why:** The model has only seen procedural + local Rust/Python code (`code_vocoder_train.rs:186,255,301`); "any language" is an untested hypothesis, and the curse of multilinguality (`R-150`) is the capacity risk at `Compact19M`.
+- **Step 0:** verify the cond-vector width / `.bpk` layout (`build_vocoder_cond_vec`; `VOCODER_LANG_CODE` is the code-domain channel, **not** a language tag); baseline `code-synth-demo` R1; build the **held-out multilingual eval first** (e.g. 30 tasks/language, task-name + body-hash dedup against train).
+- **Scope:** shell/Rust download script (no `.py`), capped Rosetta Code slice (GFDL 1.2; bodies `<= B=32` tokens; 3–5 languages with installed toolchains incl. Go) and optional `tiny-codes` slice — **both gated on open question 4** (the data review deferred them until the user accepts the licence/LLM-provenance terms); language as a **prefix token in the goal text** (zero `.bpk` change; a new cond channel only if additive); language-balanced sampler plus replay of the original Rust/Python data.
+- **Verification gate:** Rust/Python R1 stays `12/12`; held-out per-language `pass@1` beats a no-training baseline; Rust/Python-only vs polyglot ablation reports the capacity cost; HumanEval/MultiPL-E-style names deduped; GFDL attribution recorded.
+- **Depends on:** `M70`. **Cost:** ~1–3 GPU-h/run (estimate, unmeasured for code), `< 4 GiB`.
+
+### Milestone 86 — Localized Remask from Parsed Proposal (CDC-style) *(Planned — `CODE-3`)*
+- **Why:** Current masks are position-local (`code_grammar.rs:156,213`); a full-proposal validity check could remask only violating spans (`R-176`, reusing ReMDM `R-132`). `R-179` warns rigid masks distort the distribution; `R-134` bounds what 19.5M can gain.
+- **Step 0:** read the CDC paper (`arXiv:2605.16829`) to confirm what it parses; measure syntax-valid rate and `pass@1` with and without per-position masks on the `M85` held-out suite; if syntax-valid is already ≈100%, stop. The notes' `59.2%`, `15–30 µs`, `1.5–2×` figures are unverified.
+- **Scope:** a `ProposalValidator` trait (language id + block text → invalid spans) with a built-in delimiter/bracket-tree implementation driven by the `M70` spec; BD3 loop remasks only returned spans, bounded rounds. **`tree-sitter` is a new C dependency (one C crate per grammar) and conflicts with the pure-Rust/`--offline` posture: it is only an optional cargo feature and only if the user explicitly approves it.** Exact CFG∩NFA masks (`R-177`/`R-178`) and the `__HOLE__` sentinel are rejected.
+- **Verification gate:** on the held-out multilingual suite, syntax-valid rate and `pass@1` improve over the `M85` baseline within `+50%` wall time per block; R1 `12/12`; a no-validator control reported; parser failure returns a structured error, never a panic.
+- **Depends on:** `M70`; `M85` for meaningful measurement. **Cost:** inference-time CPU only.
+
+### Milestone 87 — Trained Expressive Prosody in `NeuralVoice` *(Planned — `AUDIO-3`)*
+- **Why:** `NeuralVoice` was trained on `2,800` single-word Speech Commands clips with `AffectSnapshot::default()` (`neural_voice.rs:862,896`), uses uniform char→frame alignment and takes rate/F0 from the Klatt fallback (`:720-730`): `cond[8..12]` affect is never trained to matter and there is no duration/F0/energy model.
+- **Step 0 (`voice-expressive-bench --baseline`):** does a different `AffectSnapshot` change mel/F0/rate in the neural path (expected: no)? MCD and `rt_cos` on held-out sentences, RTF, round-trip intelligibility through our own FastConformer.
+- **Scope:** add a multi-sentence 16 kHz read-speech source (`R-168` LibriSpeech; `R-169` Common Voice for PT/DE/ES) via a download script (user decision on data/licences); learn durations by monotonic alignment/small predictor on graphemes only (invariant 1); speaker-relative log-F0 and energy predictors (`R-171` as design reference); train with sampled affect/style tags (ESD/Expresso as speaker-disjoint style supervision, non-commercial); keep the Klatt failover. 48 kHz sources are resampled to 16 kHz.
+- **Verification gate:** affect controllability measurable and monotonic in the neural path (arousal up ⇒ F0 range/rate/energy up); MCD no worse than `16.93 dB` on the existing held-out set; round-trip CER not worse; `RTF <= 0.1`; speaker-disjoint splits; frozen hashes unchanged; `Composite 100.0`.
+- **Depends on:** user data decision; `M79` soft. **Cost (estimate):** ~4–12 GPU-h BF16, `< 3 GiB` (the note's `60–90 min` is unsupported).
+
+### Milestone 88 — Speaker-Conditioned Synthesis & Consented Imitation *(Planned — `AUDIO-4`)*
+- **Why:** A stable own voice and imitation on explicit request.
+- **Step 0:** after `M79`/`M87`, measure speaker similarity with an **independent frozen** encoder (SECS, `R-173`, circular if we reuse our own); naturalness via MCD + a small listening panel (UTMOS `R-172` needs an external wav2vec2 model, eval-only).
+- **Scope:** pooled speaker vector → FiLM on the CFM with `30–50%` dropout (default persona stays stable), via the existing `detail_anchor` hook (`cond[13..15]`) rather than a new plane; persona vector for the self voice; explicit imitation intent with a policy gate (consent record in ToM, disclosure/watermark option). No mel-prompt inpainting in v1.
+- **Verification gate:** same-speaker similarity above a different-speaker baseline on **unseen** speakers; persona stable across EN/PT/ES/DE and affect; **imitation refused without a recorded consent flag (unit test)**; emotion change keeps speaker similarity within the Step 0 tolerance; `0` frozen writes.
+- **Depends on:** `M79`, `M87`; user policy decision. **Cost:** a few GPU-h.
+
+---
+
+## Phase 16: Bridges, Distribution, Eval & Imagination Extensions (`M89`–`M96`)
+
+### Milestone 89 — LLM-Delegation Harness + Lemonade Small-LLM Amplification Benchmark *(Planned — decoupled)*
+- **Why:** Measure whether `noema` can *know when it does not know* and hand a query to a small local LLM, without the core ever depending on one (invariant 2). `SelfModel` already provides calibrated uncertainty (`Type-2 AUROC 0.872`, `ECE 0.058`, M62 Probe 6).
+- **Step 0:** `LlmTalkerBridge` does not exist in code (only the `AgentBridge` output-channel enum, `noema-core/src/lib.rs:1046`); verify the Lemonade endpoint (`http://localhost:13305`) and its model list; record `noema` alone vs the small LLM alone on Suite J / frontier MCQ and `LongMemEval`.
+- **Scope:** a decoupled bridge (separate crate/feature, off by default, local endpoint only) routing a query when `SelfModel` confidence `<` a threshold **pre-registered after Step 0**; delegated answers are provenance-tagged, never written to memory without corroboration/quarantine; benchmark arms: `noema`, LLM, `noema`+LLM (delegated), always-LLM, random-routing control. No LLM output enters the cognitive loop, JEPA predictor, or specialists.
+- **Verification gate:** reports amplification (accuracy vs cost/latency) per arm with CIs; routing beats random routing at equal delegation rate; `0` writes from delegated answers to concepts/memory; core builds and passes all gates with the feature disabled; eval hygiene (held-out items are never used to tune the threshold).
+- **Depends on:** `M62` `SelfModel` (done); `M76` helpful. **Cost:** CPU + external server; no VRAM in `noema`.
+
+### Milestone 90 — Distributed Online Learning (shared filtered discoveries) *(Planned)*
+- **Why:** Multiple agents/devices learn different things; sharing only *filtered discoveries* (nameless concepts, lexical bindings, grammar rules, schemas) via a coordinator and merging in sleep scales learning without sharing raw data or weights.
+- **Step 0:** with two agents on disjoint material (e.g., ES vs DE immersion, disjoint concept sets), measure the sequential single-agent result as the upper reference; define the discovery-record schema (CBOR, additive) and its provenance/trust fields.
+- **Scope:** agents emit filtered records (`>= K` corroborating grounded pairs, specificity ratio, entrenchment — the `R-149`/`R-148` gating pattern); coordinator dedups, assigns source trust (ToM source-trust machinery), and distributes; receivers place records in **quarantine** and merge during sleep under `SleepRetentionGate` (rollback on regression). Poisoned/low-trust peers are rejected.
+- **Verification gate:** merged agent retains both agents' skills with `0` regressions on the existing suites and `>=` the pre-registered fraction of the single-agent upper reference; a poisoned-peer test is rejected; `0` held-out eval material leaves any agent; frozen hashes unchanged; state snapshot/rollback intact.
+- **Depends on:** `M78` (transport), `M67` (provenance tagging pattern). **Cost:** ~2 weeks dev.
+
+### Milestone 91 — IntPhys 2 Surprise Probe *(Planned — `DATA-5`, Step-0 feasibility first)*
+- **Why:** Tests JEPA prediction-error surprise on a published benchmark (`R-182`; most models near chance).
+- **Step 0:** can `VisionBind`/`TemporalVisionEncoder` ingest IntPhys 2 clips at all? dataset size/licence (not verified). If not, the milestone becomes a design note.
+- **Scope:** zero-shot, eval-only possible-vs-impossible via the predictor's surprise score; no training on the benchmark; held-out dev/test respected.
+- **Verification gate:** per-principle accuracy vs chance and vs published numbers, reported honestly even if at chance; session hash unchanged.
+- **Depends on:** a video-encoding path; `M66` possibly. **Cost:** inference only.
+
+### Milestone 92 — Plane-3 Detached Visual Detail Bypass + Reference Dropout *(Planned — `VISION-2`)*
+- **Why:** Frozen `512d` slots cannot carry exact faces/text (`R-154`); mirrors `TextDetailBank`/`AcousticDetailBank` (no visual bank exists).
+- **Step 0:** from `M66`, measure the input-preservation axis (Orbia) and the reference-copy rate.
+- **Scope:** `~1–2M` conv reference encoder + `VisualDetailBank` (bounded, TTL, **never** in `AssociativeMemory`/Sleep; RAM-only default); reference dropout `p ∈ {0, 0.3, 0.5}` sweep; anti-shortcut probe: render with a **mismatched** reference and require the output to follow Plane-1 geometry/semantics; `M67` tagging.
+- **Verification gate:** input-preservation improves by **`>= +2.0 dB` PSNR and `>= +0.05` SSIM** over `M66` Arm B on reference-conditioned reconstruction (initial pre-registered margin; may be revised only in `docs/JOURNAL.md` before training); imagination quality (reference dropped) not worse than Arm B beyond noise; mismatched-reference probe passes; VRAM within budget.
+- **Depends on:** `M66`, `M67`; user decision on reference-frame storage. **Cost:** ~4–8 GPU-h, `+~10 MiB`.
+
+### Milestone 93 — Non-Speech Sound Imagination *(Planned — `AUDIO-5`, deferred)*
+- **Why:** Imagine environmental audio from Core v3 latents (footsteps, alarms), the audio twin of `M66`.
+- **Step 0:** audio cycle-consistency baseline `cos(AudioEncoder(render(z)), z)`; train on ESC-50 Folds 1–4 only (Fold 5 eval-only).
+- **Scope:** reuse `M66`'s detached CFM framework/`DecoderRegistry`, conditioned on Core v3 slots; spectrogram → existing Vocos; `M67` tagging.
+- **Verification gate:** cycle-consistency over a trivial baseline (margin pre-registered); `0` eval-fold ingestion; `0` idle leaks.
+- **Depends on:** `M66`. **Cost:** ~2–6 GPU-h, `<= 100 MiB` resident.
+
+### Milestone 94 — *(optional)* Motion-Regime LoRA Experts *(`VISION-4`)*
+- **Trigger:** only if `M66`/`M92` show motion/background artefacts on SimWorld2D/LIBERO rollouts. No LoRA code exists; slot→pixel-region routing is undefined (`R-152` is remote sensing with no action conditioning).
+- **Step 0:** artefact metric on dynamic vs static regions (mask from `M59` controllable/exogenous slot attention).
+- **Gate:** improvement on dynamic-region temporal consistency with `< 1 MiB` added and no regression elsewhere (margin pre-registered).
+- **Depends on:** `M66`, `M92`. **Cost:** ~2–4 GPU-h.
+
+### Milestone 95 — *(optional)* Learned Context-Mask Fixation Head *(`VISION-5`)*
+- **Trigger:** fixation misses predictive patches in `M60b` diagnostics. CIB-JEPA (`R-151`) is 3 days old, un-reviewed, toy-scale; the hand-crafted APT/FoveaTer fixation already gives large gains (`count 41.2 -> 99.6%`). Needs a new metric (not `distractor_leak_r2`, a slot-level probe).
+- **Gate:** no regression of `M60` numbers and a pre-registered gain at an equal token budget on `vision-bind-bench`. **Depends on:** `M73`. **Cost:** ~1–2 GPU-h, mask head `<< 1 MiB`.
+
+### Milestone 96 — *(optional)* CTC vs TDT Head Ablation *(`IO-1`)*
+- **Why:** TDT (`R-170`) is a speed method with no shown benefit over CTC at a `~4.5M` encoder; our weakness is data/accuracy, not decode latency.
+- **Step 0:** `m64-bench` Probe 2 baseline (`1-CER 76.4%`, `oov_span 61.7%`) on the held-out SpeechCmd split.
+- **Scope:** throw-away TDT head on the frozen encoder in a separate checkpoint; report RTF and memory.
+- **Gate:** `>= +3 pp` `1-CER` **and** no regression in `sem_cos`/`R@5`/RTF; else log a negative result. **Depends on:** none; do not start before `M70`/`M85`. **Cost:** ~1–2 GPU-h.
+
+---
+
+## Rejected / Deferred (with reasons)
+
+| Item | Decision | Reason |
+|---|---|---|
+| Re-adding the latent-shift cosine to `M66` Step 0 | Rejected | Already in `M66` Step 0. |
+| Mel-prompt CFM inpainting prefix for voice cloning | Rejected (for now) | Doubles sequence length; needs far more speakers than we have; pooled vector (`M88`) first. |
+| "ECAPA/AAM-softmax gives emotion invariance for free" | Rejected | Unsupported; `R-163` shows explicit disentangling is needed. |
+| CTC→TDT swap as a product change | Rejected (ablation only, `M96`) | No evidence at `~4.5M`; `R-170`. |
+| Learned sarcasm/emotion SER head (150K) | Deferred | Acted-corpus transfer failure (`R-164`); sarcasm needs context (`R-175`). |
+| External TTS weights (Kokoro/Supertonic) | Rejected | Conflicts with native from-scratch posture (eval-only ceiling at most). |
+| Exact CFG∩NFA masks (`R-177`/`R-178`), `__HOLE__` sentinel + tree-sitter masking | Rejected | Hand-written CFG per language (against invariant 1), CPU cost, distribution distortion (`R-179`); sentinel never existed in the repo. |
+| Mercury / Gemini Diffusion as evidence for BD3-LM | Rejected | Closed commercial systems; evidence is the BD3-LM paper itself. |
+| `tree-sitter` as a default dependency | Deferred pending approval | New C dependency, against the pure-Rust/`--offline` posture. |
+| `tiny-codes` / MultiPL-E now | Deferred | LLM-generated data, contamination risk; 0 of 18 languages supported (revisit after `M85`). |
+| DevDocs 1 GB into memory | Deferred | Resident-RAM budget; signature-only capped slice after `>= 3` languages work. |
+| Cosmopedia → TextVocoder | Deferred | Suite J scorer is not an LM; 13-gram dedup and LLM-synthesis disclosure needed first. |
+| Something-Something v2 | Deferred | Research-only licence, ~19 GB, manual registration; use MuJoCo/LIBERO first. |
+| Dropping MMLU-Pro from the README | Rejected | Would look like cherry-picking; demote to a diagnostic row instead (`R-185`). |
+| Dropping TinyStories / retiring code templates | Rejected for now | Conflicts with the `12/12` regression gate without an A/B. |
+| ACh down-weighting for degraded sensors (the note's "M67") | Rejected | Based on an unreproduced "frozen V-JEPA degradation audit"; folded into `M81` if ever needed. |
+| GridCellModule spectral rotation (the note's "M69") | Rejected | No paper; grid cells rejected (`R-200`/`R-201`). |
+| Oscillation/binding, attention schema, predictive-coding hierarchy, PFC–BG working-memory gating, NREM/REM staging | Rejected | No measured gap or conflicts with the GPU-autodiff design (`R-197`–`R-199`, `R-202`–`R-204`, `R-190`). |
+| `CIB-JEPA`-style IB on latents | Rejected | Guardrail (`D-062`); observation-level only (`M95`). |
+| Non-speech 24 kHz voice path | Deferred | Would change `VOICE_SAMPLE_RATE` and break frozen checkpoints. |
+
+## Recommended Next 3 Steps
+
+1. **`M67` + `M68` (CPU-only, no dependencies, ~2 dev-days together):** quarantine tagging unblocks the `M66` leak gate, and compute interoception is the cheapest verified gap.
+2. **`M73` Full-recipe CC3M+VG re-run vs Flickr-only control (~2.7 GPU-h):** resolves the confounded `D-061` result and fixes the encoder quality that bounds `M66`, `M74`, `M75`, `M76`.
+3. **`M70` Code-language registry (+ Go as third language), then `M66` Step 0 baseline:** `M70` is cheap and removes hardcoded Rust/Python (invariant 1); the `M66` Step 0 baseline needs no new training and sizes the imagination work. If you prefer deployment first, `M77` (Reactive S1-only) is the next independent item.
+
+## Open Questions for the User
+
+1. **Invariant 4 (affect isolation):** may affect broadcast *one-way* into learning hyperparameters (`M81`) provided policies can never read `MetaParams`? Or is any affect→learning-rate path off-limits?
+2. **`tree-sitter` (new C dependency):** approve as an optional cargo feature (`M86`), or stay with the pure-Rust data-driven validator only?
+3. **Third gate language for `M70`:** is Go acceptable (toolchain must be installed), or choose another installed toolchain?
+4. **Synthetic / copyleft data:** is LLM-generated training data (`tiny-codes`, Cosmopedia) acceptable as a corpus under invariant 2 (I read it as covering the core loop only)? Is Rosetta Code (GFDL 1.2) acceptable with local-only derived checkpoints and attribution?
+5. **Non-commercial datasets:** ESD (request-only), Expresso (CC BY-NC), SSv2, Flickr30k-derived weights: acceptable, and do you want download scripts? Is publishing weights (`M76`) in scope given inherited non-commercial terms?
+6. **`M66` budget:** is "`<= 100 MiB` resident VRAM" the total engine or the incremental renderer footprint (idle engine is already ~46 MiB index + 54 MiB encoders)?
+7. **Reference-frame storage (`M92`):** may user/camera reference frames be stored in a bounded, RAM-only, TTL'd detached bank (opt-in persistence)?
+8. **Priority:** do `M73` (encoder corpus re-run) before `M66`, or render on the current weak encoder (COCO `R@1 ≈ 1.7%`)? Is a PSNR/SSIM + Orbia gate enough, or do you want human review in `noema ui`?
+9. **Voice:** imitation policy (explicit-request only? consent flag per speaker? spoken watermark?) or a single persona only; stay at 16 kHz or add a 24 kHz path; is multilingual (ES/DE) voice quality in scope; is a decoupled eval harness with external models (UTMOS, independent speaker encoder, Lemonade) acceptable?
+10. **Eval/doc timings:** do you have logs for the unverified timings (`70.1 s`, `96.6 s`, `19m04`, `15.7 min`, `42.6 s`) or should they be re-measured in Step 0? Is a latent-collision metric a hard CI gate for online encoder learning? Is real-hardware babbling in scope (`M83`) or sim only?
+11. **Lemonade (`M89`):** is the local endpoint (`http://localhost:13305`) available, and which small models may be used? Any constraint on routing delegated answers into memory (default: never without corroboration)?
+12. **Docs drift:** fix the stale `R-0xx` range headers in `docs/ARCHITECTURE.md` / `README.md` in a separate docs-only pass (listed as follow-ups in `D-062`)?
 
 ---
 
 ### Deferred Optional Heavy Plug-Ins & Completed Research Audits
-- **Research Audit Queue — Atlas World Model, Camera Encoding, 3D Recon & Rollout Forcing *(Completed — `D-054`, `R-106`–`R-113`)*:** Audited all 24 papers (`Atlas` `arXiv:2612.12474`, `Teacher/Diffusion/Self Forcing`, `Transfusion`, `RoPE`/`Plücker`/`GTA`/`PRoPE`/`MeRoPE`/`UCPE`, `3DGS`/`Zip-NeRF`/`LaCT`/`VGGT-Ω`/`MoGe-2`, `Seva`/`CAT3D`/`GenRec`/`RoGe`/`MoVieS`, `Orbia`/`WorldCrafter`/`Genie 3`); actionable mechanisms folded into `M64` & `M66` above.
-- **Research Audit Queue — M60 Active Vision & Efficient-ViT Reading List *(Completed — `D-052`, `D-054`, `R-100`–`R-105`)*:** Audited all 13 papers (`aViT`, `ViT`, `DINOv3`, `PVT`, `Swin`, `DynamicViT`, `ToMe`, `Co-Me`, `APT`, `RAM`, `FoveaTer`, `STT`, `CanViT`) against live `vision_bind.rs`; 3 concrete optional `M60b` polish items logged above.
-- **Optional External Bridges (Deferred):** External open-weights 7B–8B non-AR Masked Diffusion renderer (`DiffuCoder-7B` `R-092` / `LLaDA-8B` `R-093`) or **Lemonade Small-LLM Cognitive Amplification Benchmark** (`http://localhost:13305`) strictly behind `LlmTalkerBridge` / `AgentBridge` for heavy multi-file software engineering or small-LLM amplification studies — keeping `noema`'s core 100% LLM-free.
+- **Research Audit Queue — Atlas World Model, Camera Encoding, 3D Recon & Rollout Forcing *(Completed — `D-054`, `R-106`–`R-113`)*:** 24 papers audited; actionable mechanisms folded into `M64` and `M66`.
+- **Research Audit Queue — M60 Active Vision & Efficient-ViT Reading List *(Completed — `D-052`, `D-054`, `R-100`–`R-105`)*:** 13 papers audited against `vision_bind.rs`; 3 optional `M60b` polish items logged.
+- **Research Audit — `docs/tmp` notes *(Completed — `D-062`, `R-151`–`R-204`)*:** feeds `M67`–`M96` above.
+- **Optional External Bridges (Deferred):** external open-weights non-AR masked-diffusion renderers (`DiffuCoder-7B` `R-092` / `LLaDA-8B` `R-093`) strictly behind a decoupled bridge; the small-LLM amplification study is now `M89`. `noema`'s core stays 100% LLM-free.
