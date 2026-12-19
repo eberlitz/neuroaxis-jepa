@@ -1,15 +1,15 @@
-# `noema`
+# `neuroaxis-jepa`
 
-> *νόημα* — conceptual content held in the stream of consciousness, distinct from the surface words used to express it.
+> A grounded, online-learning cognitive engine uniting fast System 1 reflexes, deliberate System 2 reasoning, and multimodal memory along one continuous axis.
 
-**`noema` is a small, local cognitive engine that keeps learning while it runs.** It is written in pure Rust (`burn` + `wgpu`/Vulkan), it is **not** a next-token LLM, and it grew out of ideas first sketched in 2015.
+**`neuroaxis-jepa` is a small, local cognitive engine that keeps learning while it runs.** It is written in pure Rust (`burn` + `wgpu`/Vulkan), it is **not** a next-token LLM, and it grew out of ideas first sketched in 2015.
 
 - **What it is:** a brain-inspired loop made of perception encoders, a shared 512-dimensional concept space, associative memory, a fast reflex system and a slower reasoning system. It learns online and consolidates what it learned during "sleep".
 - **What it is not:** a chatbot wrapped around a large pretrained language model, or a production library.
 - **Status:** research prototype. Linux + Vulkan is tested; macOS Apple Silicon (Metal) portability shims are wired (untested). No weights or data are shipped.
 
 > [!NOTE]
-> **Scope and expectations:** `noema` is a personal engineering exploration and a living lab, evolved from ideas first sketched in 2015 and built for fun. Pull requests, issues and ideas are welcome. There is no commitment to maintain an enterprise library, a stable public API or production SLAs.
+> **Scope and expectations:** `neuroaxis-jepa` is a personal engineering exploration and a living lab, evolved from ideas first sketched in 2015 and built for fun. Pull requests, issues and ideas are welcome. There is no commitment to maintain an enterprise library, a stable public API or production SLAs.
 
 ## Contents
 
@@ -28,9 +28,9 @@
 
 ## Project Goal
 
-The goal of `noema` is to **make capable AI local and efficient for everyone**. That means building something *intelligent* rather than *super-intelligent*: a cognitive engine inspired by how biological minds work, able to run continuously on ordinary hardware (desktops, laptops, phones and robots) without cloud subscriptions or datacenter GPUs.
+The goal of `neuroaxis-jepa` is to **make capable AI local and efficient for everyone**. That means building something *intelligent* rather than *super-intelligent*: a cognitive engine inspired by how biological minds work, able to run continuously on ordinary hardware (desktops, laptops, phones and robots) without cloud subscriptions or datacenter GPUs.
 
-Large autoregressive models (LLMs) are excellent at memorizing and interpolating complex patterns, but they use a lot of energy and are frozen at inference time. `noema` explores a different trade-off. It gives up brute-force verbatim memorization in exchange for **lightweight cognition that learns online**, centered on grounded concepts, memory and real-time action.
+Large autoregressive models (LLMs) are excellent at memorizing and interpolating complex patterns, but they use a lot of energy and are frozen at inference time. `neuroaxis-jepa` explores a different trade-off. It gives up brute-force verbatim memorization in exchange for **lightweight cognition that learns online**, centered on grounded concepts, memory and real-time action.
 
 ### Guiding principles
 
@@ -121,11 +121,11 @@ All benchmarks below are **strictly leak-free**: `noema eval` snapshots and roll
 
 ### Comparative leaderboard
 
-Each row compares `noema` against three reference points: the **same-budget top-1** (best model of similar size), a **well-known non-top-1** model, and the **category top-1 SOTA**.
+Each row compares `neuroaxis-jepa` against three reference points: the **same-budget top-1** (best model of similar size), a **well-known non-top-1** model, and the **category top-1 SOTA**.
 
-Perception benchmarks (COCO, ESC-50, SugarCrepe, frontier MCQ) are well below the compact baselines. The memory, reasoning and belief-revision suites are where `noema` is strong.
+Perception benchmarks (COCO, ESC-50, SugarCrepe, frontier MCQ) are well below the compact baselines. The memory, reasoning and belief-revision suites are where `neuroaxis-jepa` is strong.
 
-| Category | Benchmark | **Noema** | Same-Budget Top-1 | Well-Known (Non-Top-1) | Category Top-1 (SOTA) |
+| Category | Benchmark | **neuroaxis-jepa** | Same-Budget Top-1 | Well-Known (Non-Top-1) | Category Top-1 (SOTA) |
 |---|---|---|---|---|---|
 | **Vision-Text** | COCO R@10 (`n=1,000` full, unseen) | **11.7%** (`R@1 1.7%`, `R@5 7.4%`) | MobileCLIP-S0 (`78.4%`) | CLIP ViT-B/32 (`66.9%` / `83.6%`) | EVA02-CLIP-bigE-14+ (`~92%+`) |
 | **Env. Audio** | ESC-50 Top-1 (eval / full Fold-5) | **56.0% / 64.5%** | EfficientAT mn05/10 (`~92.0%`) | PANNs CNN14 (`83.3–93.0%`); AST (`95.6%`) | BEATs Iter3+ (`98.1%`) |
@@ -193,12 +193,12 @@ Perception benchmarks (COCO, ESC-50, SugarCrepe, frontier MCQ) are well below th
 
 Active work in [ROADMAP.md](ROADMAP.md) (`M66`–`M96`) follows six tracks:
 
-1. **Permissive starter pack (`M76a`–`M76c`):** Retrain blocked checkpoints on permissive/distillable data (see [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md)) and ship a reproducible, checksummed pack so others can run `noema` without multi-day GPU bootstrapping.
+1. **Permissive starter pack (`M76a`–`M76c`):** Retrain blocked checkpoints on permissive/distillable data (see [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md)) and ship a reproducible, checksummed pack so others can run `neuroaxis-jepa` without multi-day GPU bootstrapping.
 2. **Edge & distributed deployment (`M77`, `M78`, `M90`):** CPU-only Reactive System 1 mode, Split S1↔S2 over a transport bus, and eventually multi-agent filtered discovery sharing.
 3. **Visual & audio imagination with quarantine (`M66`, `M67`, `M92`, `M93`):** Detached visual/video and non-speech sound imagination tagged `is_imagination` so dreamed or imagined states never corrupt real memory.
 4. **Social, expressive & embodied cognition (`M68`, `M79`–`M83`, `M87`–`M88`):** Speaker identity memory, heard and expressive prosody, compute interoception, one-way affect-modulated meta-parameters, latent sleep "dreaming", and learning-progress exploration.
 5. **Polyglot non-AR code synthesis (`M70`, `M85`, `M86`):** Data-driven multi-language `CodeVocoder` (Rust, Python, Go, TypeScript/JS, HTML/CSS) with localized remasking.
-6. **LLM delegation harness (`M89`):** Measure `noema` as a lightweight front-end and amplifier for external local LLMs.
+6. **LLM delegation harness (`M89`):** Measure `neuroaxis-jepa` as a lightweight front-end and amplifier for external local LLMs.
 
 ---
 
