@@ -21,20 +21,20 @@ use neuroaxis_ingest::{Cifar100Dataset, Cifar100Split, WordNetCorpus, align_cifa
 use neuroaxis_memory::seed_english_lexicon;
 use neuroaxis_workspace::{
     ActiveInferencePolicy, AudioClassSample,
-    CoAlignConfig, CocoValDataset, CognitiveEngine,
+    CoAlignConfig, CognitiveEngine,
     ContextualTextTrainConfig, EncoderTrainConfig,
     Esc50Dataset, HostOutputRouterCache, JepaTrainConfig, NUM_SPECIALISTS,
     NeuralAudioEncoder, NeuralVisionEncoder, OutputRouterConfig, OutputRouterModule,
     PolicyConfig, PolicyTrainConfig,
     RimConfig, RimSpecialistBank, RimTrainConfig,
     RouterTrainConfig, VISION_INPUT_SIZE,
-    VisionTextPair, WorkspaceConfig, WorkspaceModel, WorldEpisode,
+    WorkspaceConfig, WorkspaceModel, WorldEpisode,
     build_narrative_episodes, build_policy_training_dataset,
     build_rim_training_episodes, build_router_training_dataset,
     calibrate_contextual_text_encoder,
     evaluate_active_inference_policy,
     evaluate_output_router, evaluate_persistence_probe,
-    evaluate_router_counterfactual, evaluate_vision_encoder,
+    evaluate_router_counterfactual,
     evaluate_world_model, evaluate_zero_shot_generalization,
     load_live_session,
     train_active_inference_policy, train_contextual_text_encoder,
@@ -964,38 +964,6 @@ pub(crate) fn run_train_policy(args: &[String]) -> Result<(), String> {
 }
 
 
-fn encode_coco_split_pairs(
-    grounding_model: &ConceptualGroundingModel,
-    records: &[neuroaxis_workspace::CocoImageRecord],
-    device: &Device,
-) -> Result<Vec<VisionTextPair>, String> {
-    let dim = grounding_model.dim();
-    let mut all_caps = Vec::new();
-    let mut counts = Vec::with_capacity(records.len());
-    for rec in records {
-        counts.push(rec.captions.len());
-        all_caps.extend(rec.captions.iter().cloned());
-    }
-    let flat_embs = encode_raw_glosses_matrix(grounding_model, &all_caps, device)
-        .map_err(|e| format!("COCO caption text encoding failed: {e}"))?;
-    let mut pairs = Vec::with_capacity(records.len());
-    let mut cursor = 0usize;
-    for (rec, cnt) in records.iter().zip(counts) {
-        let mut text_embs = Vec::with_capacity(cnt);
-        for _ in 0..cnt {
-            text_embs.push(flat_embs[cursor * dim..(cursor + 1) * dim].to_vec());
-            cursor += 1;
-        }
-        pairs.push(VisionTextPair {
-            chw: rec.chw.clone(),
-            raw_96: rec.raw_96.clone(),
-            text_embs,
-        });
-    }
-    Ok(pairs)
-}
-
-
 struct Esc50Encoded {
     train: Vec<AudioClassSample>,
     test: Vec<AudioClassSample>,
@@ -1091,7 +1059,8 @@ fn encode_flickr_u8_pairs(
 
 pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
     use neuroaxis_workspace::{
-        Cc3mTarDataset, Flickr30kDataset, SpeechCommandsDataset, VisualGenomeDataset,
+        Cc3mTarDataset, Flickr30kDataset, PermissiveVisionDataset, SpeechCommandsDataset,
+        VisualGenomeDataset,
         coalign_multimodal_encoders_m28, compute_coco_val_dhashes, evaluate_audio_subset,
         train_audio_encoder_joint, train_vision_encoder_u8,
     };
@@ -1136,13 +1105,40 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
             "=== M28: Loading Flickr30k ({VISION_INPUT_SIZE}x{VISION_INPUT_SIZE} compact u8, max_train={max_flickr}) ==="
         );
         let t_fl = Instant::now();
-        let flickr = Flickr30kDataset::load(&datasets_dir, max_flickr, 1014, 1000)
-            .map_err(|e| format!("Flickr30k load failed: {e}"))?;
-        let mut flickr_train_pairs = encode_flickr_u8_pairs(&grounding_model, &flickr.train, &infer_device)?;
-        let mut flickr_val_pairs = encode_flickr_u8_pairs(&grounding_model, &flickr.val, &infer_device)?;
-
         let coco_val_dir = data_root.join("eval").join("coco2017").join("val2017");
         let coco_val_hashes = compute_coco_val_dhashes(&coco_val_dir);
+
+        // Permissive-only corpus (`D-067`, `M76b`): when `data/train/permissive_vision/` exists it
+        // replaces the non-commercial Flickr30k data. Stage 1 trains on its breadth split
+        // (PD12M + Open Images); Stage 2 co-alignment reads DOCCI plus a Stage-1 sample.
+        let permissive = PermissiveVisionDataset::load(&datasets_dir, &coco_val_hashes)
+            .map_err(|e| format!("permissive vision load failed: {e}"))?;
+        let use_permissive = !permissive.stage1.is_empty();
+        let (flickr, stage1_recs) = if use_permissive {
+            println!(
+                "Permissive vision corpus: {} Stage-1 + {} Stage-2 (DOCCI) pairs; Flickr30k not used.",
+                permissive.stage1.len(),
+                permissive.stage2.len()
+            );
+            let mut stage2 = permissive.stage2.clone();
+            stage2.extend(permissive.stage1.iter().take(5000).cloned());
+            (
+                Flickr30kDataset { train: stage2, val: Vec::new(), test: Vec::new() },
+                permissive.stage1,
+            )
+        } else {
+            let fl = Flickr30kDataset::load(&datasets_dir, max_flickr, 1014, 1000)
+                .map_err(|e| format!("Flickr30k load failed: {e}"))?;
+            let recs = fl.train.clone();
+            (fl, recs)
+        };
+        let mut flickr_train_pairs = encode_flickr_u8_pairs(&grounding_model, &stage1_recs, &infer_device)?;
+        drop(stage1_recs);
+        let mut flickr_val_pairs = if use_permissive {
+            Vec::new()
+        } else {
+            encode_flickr_u8_pairs(&grounding_model, &flickr.val, &infer_device)?
+        };
         if max_cc3m > 0 {
             let cc3m_recs = Cc3mTarDataset::load(&datasets_dir, max_cc3m, &coco_val_hashes)
                 .map_err(|e| format!("CC3M load failed: {e}"))?;
@@ -1235,12 +1231,14 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
         (None, None)
     };
 
-    // 2. Load ESC-50 (Folds 1..4 train / Fold 5 held-out) + Google Speech Commands v2 (35 words)
+    // 2. Load ESC-50 (Folds 1..3 train / Fold 4 internal val; Fold 5 excluded)
+    //    + Google Speech Commands v2 (35 words, speaker-disjoint internal val; test excluded)
     println!("\n=== M28: Loading ESC-50 + Google Speech Commands v2 (85 unified audio classes) ===");
-    let esc = Esc50Dataset::load(&datasets_dir).map_err(|e| format!("ESC-50 load failed: {e}"))?;
+    let esc = Esc50Dataset::load_train_val(&datasets_dir)
+        .map_err(|e| format!("ESC-50 load failed: {e}"))?;
     let esc_enc = encode_esc50_targets(&grounding_model, &esc, &infer_device)?;
     let esc_num = esc.categories.len();
-    let sc = SpeechCommandsDataset::load(&datasets_dir, max_speech_per_class, 20)
+    let sc = SpeechCommandsDataset::load_train_val(&datasets_dir, max_speech_per_class, 20)
         .map_err(|e| format!("Speech Commands v2 load failed: {e}"))?;
     let sc_glosses: Vec<String> = sc
         .categories
@@ -1273,7 +1271,7 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
     let sc_train_samples = map_sc(&sc.train);
     let sc_test_samples = map_sc(&sc.test);
     println!(
-        "Joint Audio ready: ESC-50 ({} train / {} Fold-5 test, {} cls) + SpeechCmd ({} train / {} official test, {} cls) = {} total classes.",
+        "Joint Audio ready: ESC-50 ({} train / {} Fold-4 val, {} cls) + SpeechCmd ({} train / {} speaker-disjoint val, {} cls) = {} total classes.",
         esc_enc.train.len(),
         esc_enc.test.len(),
         esc_num,
@@ -1346,7 +1344,7 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
     )
     .map_err(|e| format!("SpeechCmd eval failed: {e}"))?;
     println!(
-        "Stage 1 Audio Unseen: ESC-50 Fold-5 Top-1={:.2}% Top-5={:.2}% (cos={:.3}) | SpeechCmd Top-1={:.2}% Top-5={:.2}% (cos={:.3})",
+        "Stage 1 Audio Internal Val: ESC-50 Fold-4 Top-1={:.2}% Top-5={:.2}% (cos={:.3}) | SpeechCmd val Top-1={:.2}% Top-5={:.2}% (cos={:.3})",
         e_t1 * 100.0,
         e_t5 * 100.0,
         e_cos,
@@ -1487,7 +1485,7 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
                 co_rep.final_anchor_cos
             );
             println!(
-                "Post-CoAlign Unseen Audio: ESC-50 Fold-5 Top-1={:.2}% Top-5={:.2}% (cos={:.3}) | SpeechCmd Top-1={:.2}% Top-5={:.2}% (cos={:.3})",
+                "Post-CoAlign Internal Val Audio: ESC-50 Fold-4 Top-1={:.2}% Top-5={:.2}% (cos={:.3}) | SpeechCmd val Top-1={:.2}% Top-5={:.2}% (cos={:.3})",
                 pe_t1 * 100.0,
                 pe_t5 * 100.0,
                 pe_cos,
@@ -1498,24 +1496,7 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
         }
     }
 
-    // 4. Strictly zero-shot unseen COCO val2017 probe (100% unseen!)
-    if let Ok(coco) = CocoValDataset::load_coco_dir(&neuroaxis_ingest::resolve_eval_coco_dir(&data_root), 500) {
-        let coco_test = encode_coco_split_pairs(&grounding_model, &coco.test, &infer_device)?;
-        let vis_final = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &infer_device)
-            .load_checkpoint(&vision_ckpt)
-            .map_err(|e| format!("reload vision ckpt failed: {e}"))?;
-        let coco_eval = evaluate_vision_encoder(&vis_final, &coco_test, &coco_test, &gpu_device)
-            .map_err(|e| format!("zero-shot COCO eval failed: {e}"))?;
-        println!(
-            "100% UNSEEN Zero-Shot COCO val2017 ({} imgs): R@1={:.2}% R@5={:.2}% R@10={:.2}% | cos={:.3}",
-            coco_eval.test_count,
-            coco_eval.neural_r1 * 100.0,
-            coco_eval.neural_r5 * 100.0,
-            coco_eval.neural_r10 * 100.0,
-            coco_eval.neural_mean_pos_cos
-        );
-    }
-
+    // Run `neuroaxis-cli eval --full` separately to score held-out eval splits (ADR-042).
     Ok(())
 }
 

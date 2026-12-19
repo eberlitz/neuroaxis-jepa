@@ -28,7 +28,7 @@ use crate::eval_frontier::{FrontierBenchmarksStats, run_frontier_benchmarks};
 use crate::inner_voice::InnerVoiceInputPipeline;
 use crate::model::{WorkspaceConfig, WorkspaceError};
 use crate::neural_encoders::{
-    CocoValDataset, Esc50Dataset, NeuralPerceptualEncoders, rgb_frame_to_chw,
+    CocoValDataset, Esc50ClipRecord, Esc50Dataset, NeuralPerceptualEncoders, rgb_frame_to_chw,
 };
 use crate::output_router::{build_router_training_dataset, evaluate_router_counterfactual};
 use crate::perceptual::{RgbImageFrame, extract_vision_descriptor_96, project_perceptual_base};
@@ -1555,7 +1555,7 @@ pub fn run_cognitive_eval(
                             .map(|c| blend_text_embedding(engine.memory(), &en, c, dim))
                             .collect()
                     };
-                    let test_clips: Vec<_> = ds.test.iter().take(cfg.max_esc50_test).collect();
+                    let test_clips = select_stratified_esc50(&ds.test, cfg.max_esc50_test);
                     let mels: Vec<Vec<f32>> =
                         test_clips.iter().map(|r| r.mel_40x64.clone()).collect();
                     if !class_embs.is_empty() {
@@ -4182,6 +4182,40 @@ pub fn format_comparative_leaderboard(rows: &[ComparativeBenchmarkRow]) -> Strin
     s
 }
 
+/// Selects up to `limit` ESC-50 clips round-robin across sorted class IDs so fast non-`--full`
+/// evaluations cover all 50 classes evenly instead of taking the first rows in CSV order.
+fn select_stratified_esc50<'a>(
+    clips: &'a [Esc50ClipRecord],
+    limit: usize,
+) -> Vec<&'a Esc50ClipRecord> {
+    if limit >= clips.len() {
+        return clips.iter().collect();
+    }
+    let mut by_class: BTreeMap<usize, Vec<&'a Esc50ClipRecord>> = BTreeMap::new();
+    for clip in clips {
+        by_class.entry(clip.target).or_default().push(clip);
+    }
+    let mut out = Vec::with_capacity(limit);
+    let mut round = 0usize;
+    while out.len() < limit {
+        let mut added = false;
+        for group in by_class.values() {
+            if out.len() >= limit {
+                break;
+            }
+            if let Some(clip) = group.get(round) {
+                out.push(*clip);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+        round += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4676,6 +4710,35 @@ mod tests {
 
         assert!(report.composite_score.is_finite());
         assert!(!isolated_root.join("train").exists());
+    }
+
+    #[test]
+    fn select_stratified_esc50_covers_all_50_classes_evenly() {
+        let mut clips = Vec::new();
+        for cls in 0..50usize {
+            for take in 0..8usize {
+                clips.push(Esc50ClipRecord {
+                    filename: format!("5-{cls}-{take}.wav"),
+                    fold: 5,
+                    target: cls,
+                    category: format!("cls_{cls}"),
+                    audio_path: PathBuf::from(format!("5-{cls}-{take}.wav")),
+                    mel_40x64: Vec::new(),
+                    raw_64: Vec::new(),
+                });
+            }
+        }
+        let picked = select_stratified_esc50(&clips, 100);
+        assert_eq!(picked.len(), 100);
+        let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
+        for c in picked {
+            *counts.entry(c.target).or_default() += 1;
+        }
+        assert_eq!(counts.len(), 50, "expected all 50 classes covered");
+        assert!(counts.values().all(|&n| n == 2), "expected 2 clips per class");
+
+        let all = select_stratified_esc50(&clips, usize::MAX);
+        assert_eq!(all.len(), 400);
     }
 }
 

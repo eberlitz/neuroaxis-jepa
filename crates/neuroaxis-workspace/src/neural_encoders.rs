@@ -1400,6 +1400,14 @@ pub struct Esc50ClipRecord {
     pub raw_64: Vec<f32>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Esc50Load {
+    Both,
+    TrainOnly,
+    TrainVal,
+    EvalOnly,
+}
+
 /// Parsed ESC-50 dataset: Folds `1..=4` train (`1600`) vs Fold `5` unseen test (`400`) across 50 classes.
 #[derive(Debug, Clone)]
 pub struct Esc50Dataset {
@@ -1411,15 +1419,22 @@ pub struct Esc50Dataset {
 impl Esc50Dataset {
     /// Loads ESC-50 clips from `{dataset_root}/esc50` (both Folds 1-4 train and Fold 5 test).
     pub fn load(dataset_root: &Path) -> Result<Self, WorkspaceError> {
-        Self::load_esc50_dir(&dataset_root.join("esc50"), false)
+        Self::load_esc50_dir(&dataset_root.join("esc50"), Esc50Load::Both)
+    }
+
+    /// Loads Folds `1..=3` into `train` and Fold `4` into `test` (internal validation) strictly
+    /// from `{train_root}/esc50`. Fold `5` is always skipped so training never touches eval data.
+    pub fn load_train_val(train_root: &Path) -> Result<Self, WorkspaceError> {
+        Self::load_esc50_dir(&train_root.join("esc50"), Esc50Load::TrainVal)
     }
 
     /// Loads strictly held-out Fold 5 clips directly from `esc_dir` (zero dependency on Folds 1-4 WAVs).
     pub fn load_eval_only_dir(esc_dir: &Path) -> Result<Self, WorkspaceError> {
-        Self::load_esc50_dir(esc_dir, true)
+        Self::load_esc50_dir(esc_dir, Esc50Load::EvalOnly)
     }
 
-    fn load_esc50_dir(esc_dir: &Path, eval_only: bool) -> Result<Self, WorkspaceError> {
+    fn load_esc50_dir(esc_dir: &Path, mode: Esc50Load) -> Result<Self, WorkspaceError> {
+        let eval_only = mode == Esc50Load::EvalOnly;
         let csv_path = esc_dir.join("meta").join("esc50.csv");
         let audio_dir = esc_dir.join("audio");
         let raw_csv = fs::read_to_string(&csv_path).map_err(|e| {
@@ -1448,7 +1463,9 @@ impl Esc50Dataset {
             let category = cols[3].trim().replace('_', " ");
             cat_map.entry(target).or_insert_with(|| category.clone());
 
-            if eval_only && fold != 5 {
+            if (eval_only && fold != 5)
+                || ((mode == Esc50Load::TrainOnly || mode == Esc50Load::TrainVal) && fold == 5)
+            {
                 continue;
             }
             let audio_path = audio_dir.join(&filename);
@@ -1465,7 +1482,13 @@ impl Esc50Dataset {
                 mel_40x64,
                 raw_64,
             };
-            if fold == 5 {
+            if mode == Esc50Load::TrainVal {
+                if fold == 4 {
+                    test.push(rec);
+                } else {
+                    train.push(rec);
+                }
+            } else if fold == 5 {
                 test.push(rec);
             } else {
                 train.push(rec);
@@ -1479,10 +1502,10 @@ impl Esc50Dataset {
                 *slot = name;
             }
         }
-        let split_incomplete = if eval_only {
-            test.is_empty()
-        } else {
-            train.is_empty() || test.is_empty()
+        let split_incomplete = match mode {
+            Esc50Load::EvalOnly => test.is_empty(),
+            Esc50Load::TrainOnly => train.is_empty(),
+            Esc50Load::TrainVal | Esc50Load::Both => train.is_empty() || test.is_empty(),
         };
         if split_incomplete || categories.iter().any(|c| c.is_empty()) {
             return Err(WorkspaceError::InvalidConfig(
@@ -3121,6 +3144,124 @@ impl Cc3mTarDataset {
 }
 
 #[derive(Deserialize)]
+struct PermissiveManifestRow {
+    image: String,
+    #[serde(default)]
+    captions: Vec<String>,
+    #[serde(default)]
+    source: String,
+}
+
+/// Permissive-only vision corpus (`D-067`, `M76b`), split by training stage.
+#[derive(Debug, Clone, Default)]
+pub struct PermissiveVisionCorpus {
+    /// Stage 1 breadth data (PD12M photo-like sources, Open Images + Localized Narratives).
+    pub stage1: Vec<FlickrImageRecord>,
+    /// Stage 2 dense-caption data (DOCCI `train` split) for NegCLIP co-alignment.
+    pub stage2: Vec<FlickrImageRecord>,
+}
+
+/// Permissive-only vision corpus loader: reads
+/// `{dataset_root}/permissive_vision/manifest.jsonl` (`{"image": rel_path, "captions": [...],
+/// "source": "pd12m"|"openimages"|"docci"}`) written by `scripts/download_permissive_vision.sh`.
+/// Rows with `source == "docci"` form stage 2; all others stage 1. Images are de-duplicated
+/// against `COCO val2017` by dHash.
+pub struct PermissiveVisionDataset;
+
+impl PermissiveVisionDataset {
+    /// Returns an empty corpus when the manifest is absent.
+    pub fn load(
+        dataset_root: &Path,
+        coco_val_hashes: &HashSet<u64>,
+    ) -> Result<PermissiveVisionCorpus, WorkspaceError> {
+        let dir = dataset_root.join("permissive_vision");
+        let manifest = dir.join("manifest.jsonl");
+        if !manifest.is_file() {
+            return Ok(PermissiveVisionCorpus::default());
+        }
+        let raw = fs::read_to_string(&manifest).map_err(|e| {
+            WorkspaceError::Store(format!(
+                "failed reading permissive vision manifest '{}': {e}",
+                manifest.display()
+            ))
+        })?;
+        // (is_stage2, filename, path, captions)
+        let mut meta: Vec<(bool, String, PathBuf, Vec<String>)> = Vec::new();
+        for line in raw.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(row) = serde_json::from_str::<PermissiveManifestRow>(line) else {
+                continue;
+            };
+            let captions: Vec<String> = row
+                .captions
+                .into_iter()
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .collect();
+            let path = dir.join(&row.image);
+            if captions.is_empty() || !path.is_file() {
+                continue;
+            }
+            meta.push((
+                row.source == "docci",
+                format!("{}:{}", row.source, row.image),
+                path,
+                captions,
+            ));
+        }
+        let mut corpus = PermissiveVisionCorpus::default();
+        if meta.is_empty() {
+            return Ok(corpus);
+        }
+        let workers = 4usize.min(meta.len()).max(1);
+        let chunk_sz = meta.len().div_ceil(workers);
+        let decoded: Vec<(bool, FlickrImageRecord)> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in meta.chunks(chunk_sz) {
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for (stage2, filename, image_path, captions) in chunk {
+                        let Ok(frame) = RgbImageFrame::from_file(image_path) else {
+                            continue;
+                        };
+                        if coco_val_hashes.contains(&compute_rgb_dhash(&frame)) {
+                            continue;
+                        }
+                        local.push((
+                            *stage2,
+                            FlickrImageRecord {
+                                filename: filename.clone(),
+                                image_path: image_path.clone(),
+                                rgb_u8: rgb_frame_to_u8_hwc(&frame),
+                                captions: captions.clone(),
+                            },
+                        ));
+                    }
+                    local
+                }));
+            }
+            let mut out = Vec::with_capacity(meta.len());
+            for h in handles {
+                if let Ok(local) = h.join() {
+                    out.extend(local);
+                }
+            }
+            out
+        });
+        for (stage2, rec) in decoded {
+            if stage2 {
+                corpus.stage2.push(rec);
+            } else {
+                corpus.stage1.push(rec);
+            }
+        }
+        Ok(corpus)
+    }
+}
+
+#[derive(Deserialize)]
 struct VgImageEntry {
     id: u64,
     #[serde(default)]
@@ -3384,6 +3525,145 @@ impl SpeechCommandsDataset {
         Self::load_sc_dir(&dataset_root.join("speech_commands_v2"), max_train_per_class, max_test_per_class)
     }
 
+    /// Loads training and internal validation splits strictly from
+    /// `{train_root}/speech_commands_v2`. Always excludes `testing_list.txt` entries.
+    ///
+    /// If any file listed in `validation_list.txt` exists on disk under `sc_dir`, uses the
+    /// official `validation_list.txt` split for `test` (validation). Otherwise (as materialized
+    /// by `scripts/download_train_data.sh`), partitions deterministically by speaker ID (the
+    /// prefix before `_nohash_`, using `stable_hash(speaker_id) % 10 == 0` for val) so train
+    /// and validation remain 100% speaker-disjoint without touching `data/eval/`.
+    pub fn load_train_val(
+        train_root: &Path,
+        max_train_per_class: usize,
+        max_val_per_class: usize,
+    ) -> Result<Self, WorkspaceError> {
+        let sc_dir = train_root.join("speech_commands_v2");
+        if !sc_dir.is_dir() {
+            return Err(WorkspaceError::Store(format!(
+                "missing Speech Commands v2 directory '{}'",
+                sc_dir.display()
+            )));
+        }
+        let test_set = load_split_list_set(&sc_dir.join("testing_list.txt"));
+        let val_set = load_split_list_set(&sc_dir.join("validation_list.txt"));
+        let has_val_files = val_set.iter().any(|rel| sc_dir.join(rel).is_file());
+
+        let mut categories: Vec<String> = Vec::new();
+        let entries = fs::read_dir(&sc_dir).map_err(|e| {
+            WorkspaceError::Store(format!("failed reading '{}': {e}", sc_dir.display()))
+        })?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if !name.starts_with('_') && !name.starts_with('.') {
+                    categories.push(name.to_string());
+                }
+            }
+        }
+        categories.sort();
+        if categories.is_empty() {
+            return Err(WorkspaceError::InvalidConfig(
+                "Speech Commands v2 found 0 class directories".to_string(),
+            ));
+        }
+
+        let mut train_jobs: Vec<(String, PathBuf, usize, String)> = Vec::new();
+        let mut val_jobs: Vec<(String, PathBuf, usize, String)> = Vec::new();
+
+        for (cls_idx, label) in categories.iter().enumerate() {
+            let cls_dir = sc_dir.join(label);
+            let Ok(files) = fs::read_dir(&cls_dir) else {
+                continue;
+            };
+            let mut wav_names: Vec<String> = files
+                .flatten()
+                .filter_map(|e| {
+                    let n = e.file_name().to_str()?.to_string();
+                    (n.ends_with(".wav") && !n.starts_with("._")).then_some(n)
+                })
+                .collect();
+            wav_names.sort();
+
+            let mut tr_taken = 0usize;
+            let mut va_taken = 0usize;
+            for fname in wav_names {
+                let rel = format!("{label}/{fname}");
+                if test_set.contains(&rel) {
+                    continue;
+                }
+                let is_val = if has_val_files {
+                    val_set.contains(&rel)
+                } else {
+                    let speaker_id = fname.split("_nohash_").next().unwrap_or(&fname);
+                    neuroaxis_core::stable_hash(speaker_id.as_bytes()).is_multiple_of(10)
+                };
+                let full = cls_dir.join(&fname);
+                if is_val {
+                    if va_taken < max_val_per_class {
+                        val_jobs.push((rel, full, cls_idx, label.clone()));
+                        va_taken += 1;
+                    }
+                } else if tr_taken < max_train_per_class {
+                    train_jobs.push((rel, full, cls_idx, label.clone()));
+                    tr_taken += 1;
+                }
+            }
+        }
+
+        let decode_jobs =
+            |jobs: Vec<(String, PathBuf, usize, String)>| -> Vec<SpeechCommandRecord> {
+                if jobs.is_empty() {
+                    return Vec::new();
+                }
+                let workers = 4usize.min(jobs.len()).max(1);
+                let chunk_sz = jobs.len().div_ceil(workers);
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for chunk in jobs.chunks(chunk_sz) {
+                        handles.push(scope.spawn(move || {
+                            let mut local = Vec::with_capacity(chunk.len());
+                            for (rel_path, path, target, label) in chunk {
+                                if let Ok((samples, sr)) = read_wav_mono(path) {
+                                    let mel_40x64 = waveform_to_log_mel_40x64(&samples, sr);
+                                    local.push(SpeechCommandRecord {
+                                        rel_path: rel_path.clone(),
+                                        target: *target,
+                                        label: label.clone(),
+                                        mel_40x64,
+                                    });
+                                }
+                            }
+                            local
+                        }));
+                    }
+                    let mut out = Vec::with_capacity(jobs.len());
+                    for h in handles {
+                        if let Ok(local) = h.join() {
+                            out.extend(local);
+                        }
+                    }
+                    out
+                })
+            };
+
+        let train = decode_jobs(train_jobs);
+        let test = decode_jobs(val_jobs);
+        if max_val_per_class > 0 && test.is_empty() {
+            return Err(WorkspaceError::InvalidConfig(
+                "Speech Commands v2 produced empty internal validation split".to_string(),
+            ));
+        }
+        Ok(Self {
+            train,
+            test,
+            categories,
+        })
+    }
+
     /// Loads strictly the official `testing_list.txt` held-out split directly from `sc_dir`
     /// (`M65b`, zero dependency on train WAVs).
     pub fn load_eval_only_dir(
@@ -3501,7 +3781,7 @@ impl SpeechCommandsDataset {
 
         let train = decode_jobs(train_jobs);
         let test = decode_jobs(test_jobs);
-        if test.is_empty() {
+        if max_test_per_class > 0 && test.is_empty() {
             return Err(WorkspaceError::InvalidConfig(
                 "Speech Commands v2 produced empty official test split".to_string(),
             ));
@@ -5056,5 +5336,116 @@ mod tests {
             last_loss < first_loss * 0.5,
             "expected V-JEPA future prediction loss drop: {first_loss:.4} -> {last_loss:.4}"
         );
+    }
+
+    fn write_test_wav(path: &Path, sample_rate: u32, samples: &[i16]) {
+        let data_bytes = (samples.len() * 2) as u32;
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        for s in samples {
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        fs::write(path, buf).expect("write test wav");
+    }
+
+    #[test]
+    fn esc50_load_train_val_routes_fold4_to_val_and_skips_fold5() {
+        let root = std::env::temp_dir().join(format!(
+            "neuroaxis_esc50_train_val_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let esc_dir = root.join("esc50");
+        let audio_dir = esc_dir.join("audio");
+        let meta_dir = esc_dir.join("meta");
+        fs::create_dir_all(&audio_dir).expect("mkdir audio");
+        fs::create_dir_all(&meta_dir).expect("mkdir meta");
+
+        let wav = vec![100i16; 1600];
+        let mut csv = String::from("filename,fold,target,category,esc10,src_file,take\n");
+        for fold in 1..=5u8 {
+            let fname = format!("{fold}-100-A-0.wav");
+            if fold != 5 {
+                write_test_wav(&audio_dir.join(&fname), 16_000, &wav);
+            }
+            csv.push_str(&format!("{fname},{fold},0,dog,True,100,A\n"));
+        }
+        fs::write(meta_dir.join("esc50.csv"), csv).expect("write csv");
+
+        let ds = Esc50Dataset::load_train_val(&root).expect("load_train_val");
+        assert_eq!(ds.train.len(), 3, "folds 1..=3 should be in train");
+        assert!(ds.train.iter().all(|r| (1..=3).contains(&r.fold)));
+        assert_eq!(ds.test.len(), 1, "fold 4 should be in val");
+        assert_eq!(ds.test[0].fold, 4);
+        assert!(
+            ds.train.iter().chain(ds.test.iter()).all(|r| r.fold != 5),
+            "fold 5 must never be loaded"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn speech_commands_load_train_val_speaker_disjoint_fallback() {
+        let root = std::env::temp_dir().join(format!(
+            "neuroaxis_sc_train_val_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let sc_dir = root.join("speech_commands_v2");
+        let cls_dir = sc_dir.join("yes");
+        fs::create_dir_all(&cls_dir).expect("mkdir yes");
+
+        let wav = vec![100i16; 1600];
+        let mut val_speakers = Vec::new();
+        let mut train_speakers = Vec::new();
+        for i in 0..40usize {
+            let spk = format!("spk{i:04}");
+            let fname = format!("{spk}_nohash_0.wav");
+            write_test_wav(&cls_dir.join(&fname), 16_000, &wav);
+            if neuroaxis_core::stable_hash(spk.as_bytes()).is_multiple_of(10) {
+                val_speakers.push(spk);
+            } else {
+                train_speakers.push(spk);
+            }
+        }
+        assert!(!val_speakers.is_empty() && !train_speakers.is_empty());
+
+        // Add a testing_list.txt entry that must always be excluded.
+        let test_fname = "testspk_nohash_0.wav";
+        write_test_wav(&cls_dir.join(test_fname), 16_000, &wav);
+        fs::write(sc_dir.join("testing_list.txt"), format!("yes/{test_fname}\n"))
+            .expect("write testing_list");
+        // Reference a missing file in validation_list.txt to trigger speaker-disjoint fallback.
+        fs::write(sc_dir.join("validation_list.txt"), "yes/missing_nohash_0.wav\n")
+            .expect("write validation_list");
+
+        let ds = SpeechCommandsDataset::load_train_val(&root, 100, 100).expect("load_train_val");
+        assert!(!ds.train.is_empty());
+        assert!(!ds.test.is_empty());
+
+        let speaker_of = |rel: &str| -> String {
+            let fname = rel.rsplit('/').next().unwrap_or(rel);
+            fname.split("_nohash_").next().unwrap_or(fname).to_string()
+        };
+        let tr_spks: HashSet<String> = ds.train.iter().map(|r| speaker_of(&r.rel_path)).collect();
+        let va_spks: HashSet<String> = ds.test.iter().map(|r| speaker_of(&r.rel_path)).collect();
+        assert!(
+            tr_spks.is_disjoint(&va_spks),
+            "train and val speakers must be disjoint"
+        );
+        assert!(!tr_spks.contains("testspk") && !va_spks.contains("testspk"));
+        let _ = fs::remove_dir_all(&root);
     }
 }

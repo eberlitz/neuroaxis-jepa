@@ -164,7 +164,7 @@ pub use model::{
     quasimetric_from_coords, train_jepa_steps,
 };
 pub use neural_encoders::{
-    AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES, AudioClassSample, AudioEvalReport, Cc3mTarDataset,
+    AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES, AudioClassSample, AudioEvalReport, Cc3mTarDataset, PermissiveVisionCorpus, PermissiveVisionDataset,
     CoAlignConfig, CoAlignEpochReport, CoAlignReport, CocoImageRecord, CocoValDataset,
     EncoderEpochReport, EncoderTrainConfig, Esc50ClipRecord, Esc50Dataset, Flickr30kDataset,
     FlickrImageRecord, NeuralAudioEncoder, NeuralPerceptualEncoders, NeuralVisionEncoder,
