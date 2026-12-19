@@ -5,6 +5,7 @@ mod bench;
 mod common;
 mod demos;
 mod memory;
+mod pack;
 mod runtime;
 mod train;
 
@@ -29,6 +30,7 @@ fn main() -> ExitCode {
         "soak" => dispatch_soak(rest),
         "body-bridge" => runtime::run_body_bridge(rest),
         "doctor" => runtime::run_doctor(),
+        "pack" => pack::run_pack(rest),
         "train" => dispatch_train(rest),
         "bench" => dispatch_bench(rest),
         "memory" => dispatch_memory(rest),
@@ -189,6 +191,7 @@ fn print_usage() {
     println!("  soak         Autonomous stability soak (`soak live` [default] | `soak wal`)");
     println!("  body-bridge  Live UDP/JSON sensor-motor bridge for external hardware/simulators");
     println!("  doctor       Verify Vulkan GPU (wgpu), autodiff, and device health");
+    println!("  pack         Create, inspect, or unpack checkpoints + session tarball (create|unpack|inspect)");
     println!();
     println!("COMMAND GROUPS (run `<group> --help` for targets):");
     println!("  train <target>   Train modular {DEFAULT_CONCEPT_DIM}d models & language packs");

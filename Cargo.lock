@@ -5121,13 +5121,16 @@ name = "noema-cli"
 version = "0.1.0"
 dependencies = [
  "burn",
+ "flate2",
  "noema-core",
  "noema-grounding",
  "noema-ingest",
  "noema-memory",
  "noema-mujoco",
  "noema-workspace",
+ "serde",
  "serde_json",
+ "tar",
 ]
 
 [[package]]

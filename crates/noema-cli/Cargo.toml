@@ -18,4 +18,7 @@ noema-grounding = { path = "../noema-grounding" }
 noema-workspace = { path = "../noema-workspace" }
 noema-mujoco = { path = "../noema-mujoco" }
 burn.workspace = true
+flate2.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+tar.workspace = true

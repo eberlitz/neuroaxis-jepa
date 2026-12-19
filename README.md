@@ -6,7 +6,7 @@
 
 - **What it is:** a brain-inspired loop made of perception encoders, a shared 512-dimensional concept space, associative memory, a fast reflex system and a slower reasoning system. It learns online and consolidates what it learned during "sleep".
 - **What it is not:** a chatbot wrapped around a large pretrained language model, or a production library.
-- **Status:** research prototype. Only Linux + Vulkan is tested. No weights or data are shipped.
+- **Status:** research prototype. Linux + Vulkan is tested; macOS Apple Silicon (Metal) portability shims are wired (untested). No weights or data are shipped.
 
 > [!NOTE]
 > **Scope and expectations:** `noema` is a personal engineering exploration and a living lab, evolved from ideas first sketched in 2015 and built for fun. Pull requests, issues and ideas are welcome. There is no commitment to maintain an enterprise library, a stable public API or production SLAs.
@@ -16,6 +16,7 @@
 - [Project Goal](#project-goal)
 - [How it works](#how-it-works)
 - [Results](#results)
+- [Roadmap at a glance](#roadmap-at-a-glance)
 - [Quickstart](#quickstart)
 - [Bootstrapping from scratch](#bootstrapping-from-scratch)
 - [Repository layout](#repository-layout)
@@ -61,12 +62,14 @@ Beyond a single local agent, this lab investigates whether many lightweight agen
 5. **Act and speak:** a sparse `OutputRouter` sends results to voice, text, motors or actuators, an optional external LLM, or an inner voice.
 
 ```text
-  Inputs (Text | Vision | Mono+Stereo Audio | Physical Time | Optional 3D MuJoCo)
+  Inputs (Text | Live Cam/Vision | FastConformer-CTC Speech & Audio | Time | Optional 3D MuJoCo)
                                      │
                                      ▼
   ┌────────────────────────────────────────────────────────────────────────────┐
-  │  3-Plane Perceptual Encoders + Specialists + Detached Verbatim Detail Bank │
-  │  (BC-ResNet Audio · Haar-ResSE Vision · 3-Layer ContextualText · Focus)    │
+  │  3-Plane Sensory Encoders + Specialists + Detached Verbatim Detail Bank │
+  │  • Plane 1: Semantic → 512d (BC-ResNet · Haar-ResSE · ContextualText)     │
+  │  • Plane 2: Active Focus (Foveated/Canvas · Beamforming · Span Focus)     │
+  │  • Plane 3: Detached Detail (names, numbers, timbre outside JEPA graph)   │
   └──────────────────────────────────┬─────────────────────────────────────────┘
                                      │ 512d concept latents
                                      ▼
@@ -74,7 +77,7 @@ Beyond a single local agent, this lab investigates whether many lightweight agen
   │  System 2 — Deliberate Learning & Sleep    │◄──►│  AssociativeMemory       │
   │  • WorkspaceModel JEPA (SIGReg, K=4, dt)   │    │  • Quantized VRAM Index  │
   │  • Affect (Pain/Joy) & AGM Belief Revision │    │  • Hebbian + Typed Graph │
-  │  • AMIE+ Schemas, Causal do(), H=3 Planner │    │  • Modern Hopfield Bank  │
+  │  • ToM/SelfModel, AMIE+, do(), Scientist   │    │  • Chapters + Cold Log   │
   └──────────────────────┬─────────────────────┘    └──────────────────────────┘
                          │ offline S2→S1 compile + NMI takeover
                          ▼
@@ -82,17 +85,22 @@ Beyond a single local agent, this lab investigates whether many lightweight agen
   │  System 1 — 50 Hz Read-Only Reflexes       │
   └──────────────────────┬─────────────────────┘
                          ▼
-  Sparse OutputRouter ──► Native Voice | Broca | Electrical/Motor | Optional LLM Talker
-                      ──► Guarded Inner Voice | Zero-GPU Web Cockpit | Visual EEG Inspector
+  Sparse OutputRouter ──► BD3-LM Text/Code Vocoders | Matcha-TTS+Vocos NeuralVoice
+                      ──► Electrical/Motor | Optional LLM Talker | Guarded Inner Voice
+                      ──► Zero-GPU Web Cockpit | Visual EEG Inspector
 ```
 
 ### Key mechanisms
 
-- **Language-agnostic `512d` concept hub:** Text, vision, mono/stereo audio, physical time and 3D physics project onto shared `ConceptId`s. English and Portuguese are learned online, plus unsupervised L3 language acquisition.
-- **Sleep consolidation:** The read-only `50 Hz` System 1 reflex loop (`< 10 µs`) is compiled offline from deliberate System 2 reasoning. During idle sleep, memories replay, explicit System 2 grammar rules distill into neural encoders, and an automated retention gate rolls back any drift.
-- **3-plane lossy JEPA, Focus and verbatim detail:** Compact semantic encoders (`BC-ResNet` audio, Haar-Pyramid ResSE vision, 3-layer `ContextualTextEncoder`) handle abstract prediction. Selective Focus planes and detached verbatim detail banks keep exact names, numbers, and acoustic or visual details.
-- **Homeostatic affect and AGM belief revision:** Learning-progress joy and objective pain guide exploration and avoidance. Prolonged pleasure overload flips into pain to prevent wireheading. Mistaken beliefs are revised in place via reconsolidation, while entrenched foundational knowledge stays protected.
-- **Sparse quantized memory and swappable I/O:** `82k+` concepts fit in `45.8 MiB` of quantized VRAM (`~584 B/concept`, scaling to `250k` concepts in `127.8 MiB`). Encoders swap without retraining via closed-form alignment. A sparse `OutputRouter` drives native speech synthesis, Broca text, electrical actuators, an optional external LLM Talker, or a write-contained inner voice.
+- **Language-agnostic `512d` concept hub:** Text, vision, mono/stereo audio, physical time and 3D physics project onto shared `ConceptId`s. English and Portuguese are learned online, plus unsupervised L3 language acquisition (`M65`/`M65b`).
+- **3-plane sensory perception (rich modalities):** Vision, audio and text split processing across three planes (lightweight signals like physical `time` and `tactile` only need Plane 1):
+  - **Plane 1 — Lossy semantic encoder:** compresses input into the shared `512d` hub (`Haar-ResSE` vision, `BC-ResNet` audio, 3-layer `ContextualTextEncoder`).
+  - **Plane 2 — Active focus / attention:** selective high-resolution inspection (`M60` foveated glimpses + `MotionGatedCanvas` for vision, beamforming `audio_focus` for audio, span `text_focus` for text).
+  - **Plane 3 — Detached verbatim detail:** keeps exact names, numbers and acoustic timbre outside JEPA's autodiff graph so the world model stays compact and abstract without losing exact facts.
+- **Native non-AR output decoders (`M57`/`M58`/`M64`):** `BD3-LM` `TextVocoder` and grammar-masked `CodeVocoder` generate text and code without next-token autoregression, while `FastConformer-CTC` streaming speech and `Matcha-TTS + Vocos` `NeuralVoice` handle live voice I/O.
+- **Sleep consolidation & hierarchical memory (`M61`):** The read-only `50 Hz` System 1 reflex loop (`< 10 µs`) is compiled offline from deliberate System 2 reasoning. During idle sleep, memories replay, explicit System 2 grammar rules distill into neural encoders, evicted episodes compress into durable `EpisodicChapter` nodes backed by a CRC32 cold archive, and an automated retention gate rolls back any drift.
+- **Homeostatic affect, Theory of Mind & Scientist Mode (`M62`/`M63`):** Learning-progress joy and objective pain guide exploration and avoidance, with overload flipping to pain to prevent wireheading. Mistaken beliefs are revised in place via AGM reconsolidation, `ToM`/`SelfModel` track per-source trust and calibration, and Scientist Mode runs active causal experiments compiled into procedural skills.
+- **Sparse quantized memory and swappable I/O:** `82k+` concepts fit in `45.8 MiB` of quantized VRAM (`~584 B/concept`, scaling to `250k` concepts in `127.8 MiB`). Encoders swap without retraining via closed-form alignment.
 - **Optional 3D physics embodiment:** An isolated `crates/noema-mujoco` crate (keeping all core crates 100% C/FFI-free) bridges MuJoCo DMControl and a 3D physics-to-language playground directly into JEPA, System 1, and Affect.
 
 ---
@@ -181,6 +189,19 @@ Perception benchmarks (COCO, ESC-50, SugarCrepe, frontier MCQ) are well below th
 
 ---
 
+## Roadmap at a glance
+
+Active work in [ROADMAP.md](ROADMAP.md) (`M66`–`M96`) follows six tracks:
+
+1. **Permissive starter pack (`M76a`–`M76c`):** Retrain blocked checkpoints on permissive/distillable data (see [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md)) and ship a reproducible, checksummed pack so others can run `noema` without multi-day GPU bootstrapping.
+2. **Edge & distributed deployment (`M77`, `M78`, `M90`):** CPU-only Reactive System 1 mode, Split S1↔S2 over a transport bus, and eventually multi-agent filtered discovery sharing.
+3. **Visual & audio imagination with quarantine (`M66`, `M67`, `M92`, `M93`):** Detached visual/video and non-speech sound imagination tagged `is_imagination` so dreamed or imagined states never corrupt real memory.
+4. **Social, expressive & embodied cognition (`M68`, `M79`–`M83`, `M87`–`M88`):** Speaker identity memory, heard and expressive prosody, compute interoception, one-way affect-modulated meta-parameters, latent sleep "dreaming", and learning-progress exploration.
+5. **Polyglot non-AR code synthesis (`M70`, `M85`, `M86`):** Data-driven multi-language `CodeVocoder` (Rust, Python, Go, TypeScript/JS, HTML/CSS) with localized remasking.
+6. **LLM delegation harness (`M89`):** Measure `noema` as a lightweight front-end and amplifier for external local LLMs.
+
+---
+
 ## Quickstart
 
 **Requirements:** a Rust toolchain and a Vulkan (Linux) or Metal (macOS) GPU — no CUDA or ROCm required. It was developed on AMD Strix Halo (Radeon 8060S).
@@ -230,6 +251,14 @@ The repository contains code only. To reproduce the results:
 
 `train encoders` copies any checkpoint it overwrites into `data/checkpoints_prev/`.
 
+To share trained checkpoints and a live session between machines without git:
+
+```bash
+scargo run --release -p noema-cli -- pack                 # writes noema-pack.tar.gz + SHA-256 manifest
+scargo run --release -p noema-cli -- pack inspect noema-pack.tar.gz
+scargo run --release -p noema-cli -- pack unpack noema-pack.tar.gz
+```
+
 ---
 
 ## Repository layout
@@ -262,6 +291,6 @@ Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT l
 ## Further reading
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Living Phase 13 (`M65c`) technical architecture, checkpoint inventory, and ADR index.
-- [docs/JOURNAL.md](docs/JOURNAL.md) — Active Phase 12+ lab notebook (`D-056`–`D-066`; Phases 0–11 archived in [docs/archive/JOURNAL_PHASES_0_11.md](docs/archive/JOURNAL_PHASES_0_11.md)).
+- [docs/JOURNAL.md](docs/JOURNAL.md) — Active Phase 12+ lab notebook (`D-056`–`D-068`; Phases 0–11 archived in [docs/archive/JOURNAL_PHASES_0_11.md](docs/archive/JOURNAL_PHASES_0_11.md)).
 - [docs/REFERENCES.md](docs/REFERENCES.md) — Verified paper reference registry (`R-001`–`R-204`, including counterpoints).
 - [ROADMAP.md](ROADMAP.md) — Active milestones `M66`–`M96` (Phases 13–16) with a dependency DAG (Phases 0–11 archived in [docs/archive/ROADMAP_PHASES_0_11.md](docs/archive/ROADMAP_PHASES_0_11.md)).
