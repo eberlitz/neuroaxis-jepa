@@ -152,3 +152,15 @@
 ### D-068 — M70 Third Gate Language Switched to TypeScript on Node 26 (`2026-12-19`)
 - **Decision (user):** pin **TypeScript (`node` v26.12.0 native type-stripping, already installed on host)** as the third gate language for `M70` instead of Go, removing the Go install prerequisite.
 - **Scope:** Go (once installed), JavaScript (`node`), and HTML/CSS (parse/validate-only via `M86`) follow after the TypeScript gate passes. Optional `tsc --noEmit` can be added if installed later.
+
+### D-069 — Milestone 72: LoCoMo LLM-Free Retrieval-Recall Harness & Parallel Suite J MCQ Speedup (`2026-12-20`)
+- **Suite J MCQ speedup (`eval_frontier.rs`):** parallelized the immutable per-question CPU scoring loop in `evaluate_mcq_items_with_graph` via `std::thread::scope` (up to `8` workers for `items.len() >= 32`), keeping all batched GPU encodings unchanged and summing deterministically in chunk order.
+  - Fast `eval` Suite J MCQ (`n=250`/bench): **`30.93s → 15.24s` (`2.03×`)**; total fast `eval` `101.53s → 71.71s` (now also including LoCoMo `n=200`).
+  - `--full` Suite J MCQ (`MMLU-Pro n=12,032` + 5 sets): **`909.33s → 439.22s` (`2.07×`)**; scores identical.
+- **LoCoMo retrieval-recall harness (`eval_frontier.rs`, `eval.rs`, `scripts/download_eval_benchmarks.sh`):**
+  - Dataset: `snap-research/locomo` `locomo10.json` (`CC BY-NC 4.0`, eval-only, `10` conversations / `1,986` QA items; `4` skipped with empty evidence/text). Note: community audits (GitHub Issue #30) report label errors in LoCoMo QA answer keys; we use an **LLM-free** evidence-turn `recall@k` metric (never LLM-judge F1).
+  - Read-only batched dense + IDF lexical + concept-overlap scorer mirroring `evaluate_longmemeval`, with semicolon-split evidence parsing and deterministic round-robin sampling (`max_locomo_items = 200` fast, `usize::MAX` on `--full`).
+  - **Fast (`n=200`):** `R@1 20.0%`, `R@5 45.5%`, `R@10 53.5%`, `Full@5 25.5%` (`1h 45.6%`, `temp 54.7%`, `open 22.6%`, `mh 25.0%`, `adv 0.0%`).
+  - **Full (`n=1,982`, `1,536` non-adv):** **`R@1 29.5%`, `R@5 51.4%`, `R@10 58.4%`, `Full@5 41.1%`** (`1h 42.2%`, `temp 57.9%`, `open 21.7%`, `mh 55.3%`, `adv 52.5%`).
+  - `LongMemEval` (`--full`, `n=500`): `R@5 81.3%` unchanged. Stratified fast `ESC-50` (`n=100`, 50 classes, D-061 baseline): `Top-1 61.00%`, `Top-5 84.00%`.
+- **Verification:** `cargo clippy --offline --workspace --all-targets -- -D warnings` clean; `5/5` targeted `eval_frontier`/`locomo` tests PASS; `memory.cbor` SHA-256 identical before/after (`a088c231f3a889af46d1514121fa299c5e6abb2bb2d52acbee1e84415f0bfdca`); `Composite 100.0 / 100.0`.

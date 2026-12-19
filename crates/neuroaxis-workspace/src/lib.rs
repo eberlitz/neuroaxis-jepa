@@ -108,8 +108,9 @@ pub use episodic_bench::{
     print_episodic_bench_report, run_episodic_mem_bench,
 };
 pub use eval_frontier::{
-    DeliberationDepthAblation, FrontierBenchmarksStats, LongMemEvalStats, LongMemEvalTrackStats,
-    McqBenchStats, evaluate_mcq_deliberation_depth_ablation, run_frontier_benchmarks,
+    DeliberationDepthAblation, FrontierBenchmarksStats, LoCoMoStats, LongMemEvalStats,
+    LongMemEvalTrackStats, McqBenchStats, evaluate_locomo, evaluate_mcq_deliberation_depth_ablation,
+    run_frontier_benchmarks,
 };
 pub use eval::{
     BabiEvalStats, BabiTaskStats, ComparativeBenchmarkRow, ContinualRetentionEvalStats,

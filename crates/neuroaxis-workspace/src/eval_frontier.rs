@@ -91,6 +91,27 @@ pub struct LongMemEvalStats {
     pub tracks: Vec<LongMemEvalTrackStats>,
 }
 
+/// Per-category & aggregate scorecard for LoCoMo LLM-free evidence-turn retrieval (`M72`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoCoMoStats {
+    pub conversations: usize,
+    pub total_items: usize,
+    pub non_adv_items: usize,
+    pub adv_items: usize,
+    pub recall_at_1: f32,
+    pub recall_at_5: f32,
+    pub recall_at_10: f32,
+    pub full_recall_at_5: f32,
+    pub cat1_single_hop_r5: f32,
+    pub cat2_temporal_r5: f32,
+    pub cat3_open_domain_r5: f32,
+    pub cat4_multi_hop_r5: f32,
+    pub cat5_adversarial_r5: f32,
+    pub used_contextual_text: bool,
+    pub used_grounding_projector: bool,
+}
+
 /// Aggregate Suite J frontier intelligence & long-term memory scorecard.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FrontierBenchmarksStats {
@@ -102,6 +123,8 @@ pub struct FrontierBenchmarksStats {
     #[serde(default)]
     pub mmlu_pro: Option<McqBenchStats>,
     pub longmemeval: Option<LongMemEvalStats>,
+    #[serde(default)]
+    pub locomo: Option<LoCoMoStats>,
     pub mcq_macro_accuracy: Option<f32>,
     pub elapsed_secs: f32,
 }
@@ -131,6 +154,7 @@ pub fn run_frontier_benchmarks(
     dim: usize,
     max_mcq_per_bench: usize,
     max_longmemeval_items: usize,
+    max_locomo_items: usize,
 ) -> Option<FrontierBenchmarksStats> {
     let t0 = Instant::now();
     let graph_idx = MemoryGraphIndex::build(memory);
@@ -248,6 +272,16 @@ pub fn run_frontier_benchmarks(
         dim,
         max_longmemeval_items,
     );
+    let locomo = evaluate_locomo(
+        memory,
+        grounding,
+        contextual_text,
+        word_lookup,
+        bench_dir,
+        device,
+        dim,
+        max_locomo_items,
+    );
 
     if piqa.is_none()
         && csqa.is_none()
@@ -256,6 +290,7 @@ pub fn run_frontier_benchmarks(
         && arc_challenge.is_none()
         && mmlu_pro.is_none()
         && longmemeval.is_none()
+        && locomo.is_none()
     {
         return None;
     }
@@ -279,6 +314,7 @@ pub fn run_frontier_benchmarks(
         arc_challenge,
         mmlu_pro,
         longmemeval,
+        locomo,
         mcq_macro_accuracy,
         elapsed_secs: t0.elapsed().as_secs_f32(),
     })
@@ -1600,157 +1636,211 @@ fn evaluate_mcq_items_with_graph(
             )
         });
 
-    let mut correct = 0_usize;
-    let mut chance_sum = 0.0_f32;
-    let mut in_ontology_count = 0_usize;
-    let mut in_ontology_correct = 0_usize;
-    let mut out_of_ontology_count = 0_usize;
-    let mut out_of_ontology_correct = 0_usize;
+    let score_chunk = |chunk: &[(usize, &McqItem)]| -> (usize, f32, usize, usize, usize, usize) {
+        let mut c_correct = 0_usize;
+        let mut c_chance_sum = 0.0_f32;
+        let mut c_in_count = 0_usize;
+        let mut c_in_correct = 0_usize;
+        let mut c_out_count = 0_usize;
+        let mut c_out_correct = 0_usize;
 
-    for (qi, item) in items.iter().enumerate() {
-        let (start, k) = offsets[qi];
-        if k == 0 {
-            continue;
-        }
-        chance_sum += 1.0 / (k as f32);
-        let prompt_lower = prompt_texts[qi].to_ascii_lowercase();
-        let q_ids = resolve_concepts_weighted(memory, &prompt_texts[qi], 4);
-        let sign = if !item.is_fill_in_blank && has_negation_polarity(&item.prompt) {
-            -1.0_f32
-        } else {
-            1.0_f32
-        };
-
-        let mut raw_wiki = vec![0.0_f32; k];
-        let mut raw_cn = vec![0.0_f32; k];
-        let mut raw_graph = vec![0.0_f32; k];
-        let mut raw_cloze = vec![0.0_f32; k];
-        let mut raw_late = vec![0.0_f32; k];
-        let mut raw_plaus = vec![0.0_f32; k];
-        let mut raw_ctx_full = vec![0.0_f32; k];
-        let mut raw_gnd_diff = vec![0.0_f32; k];
-        let mut raw_jepa2 = vec![0.0_f32; k];
-        let mut has_rel_schema = false;
-
-        for ci in 0..k {
-            let flat_i = start + ci;
-            let choice_span = if item.is_fill_in_blank {
-                &full_choice_texts[flat_i]
+        for &(qi, item) in chunk {
+            let (start, k) = offsets[qi];
+            if k == 0 {
+                continue;
+            }
+            c_chance_sum += 1.0 / (k as f32);
+            let prompt_lower = prompt_texts[qi].to_ascii_lowercase();
+            let q_ids = resolve_concepts_weighted(memory, &prompt_texts[qi], 4);
+            let sign = if !item.is_fill_in_blank && has_negation_polarity(&item.prompt) {
+                -1.0_f32
             } else {
-                &diff_choice_texts[flat_i]
+                1.0_f32
             };
 
-            if let Some(didx) = declarative_index {
-                if !item.is_fill_in_blank {
-                    raw_wiki[ci] = didx.score_wiki_coevidence(&prompt_texts[qi], choice_span);
+            let mut raw_wiki = vec![0.0_f32; k];
+            let mut raw_cn = vec![0.0_f32; k];
+            let mut raw_graph = vec![0.0_f32; k];
+            let mut raw_cloze = vec![0.0_f32; k];
+            let mut raw_late = vec![0.0_f32; k];
+            let mut raw_plaus = vec![0.0_f32; k];
+            let mut raw_ctx_full = vec![0.0_f32; k];
+            let mut raw_gnd_diff = vec![0.0_f32; k];
+            let mut raw_jepa2 = vec![0.0_f32; k];
+            let mut has_rel_schema = false;
+
+            for ci in 0..k {
+                let flat_i = start + ci;
+                let choice_span = if item.is_fill_in_blank {
+                    &full_choice_texts[flat_i]
+                } else {
+                    &diff_choice_texts[flat_i]
+                };
+
+                if let Some(didx) = declarative_index {
+                    if !item.is_fill_in_blank {
+                        raw_wiki[ci] = didx.score_wiki_coevidence(&prompt_texts[qi], choice_span);
+                    }
+                    raw_cn[ci] = didx.score_conceptnet_support(
+                        &prompt_texts[qi],
+                        &prompt_lower,
+                        choice_span,
+                    );
                 }
-                raw_cn[ci] = didx.score_conceptnet_support(
-                    &prompt_texts[qi],
-                    &prompt_lower,
-                    choice_span,
-                );
-            }
 
-            let c_ids = resolve_concepts_weighted(memory, choice_span, 4);
-            if !has_rel_schema
-                && (raw_cn[ci] > 0.05
-                    || has_relational_path_or_schema(memory, graph_idx, &q_ids, &c_ids))
-            {
-                has_rel_schema = true;
-            }
-            raw_graph[ci] =
-                compute_graph_and_concept_support(memory, graph_idx, &prompt_lower, &q_ids, &c_ids);
-
-            raw_cloze[ci] = jepa_cloze
-                .as_ref()
-                .and_then(|v| v.get(flat_i).copied())
-                .unwrap_or(0.0);
-
-            let ctx_full_cos = match (&ctx_prompts, &ctx_full) {
-                (Some(qp), Some(cf)) => cosine_similarity(&qp[qi], &cf[flat_i]),
-                _ => 0.0,
-            };
-            let ctx_diff_cos = match (&ctx_prompts, &ctx_diff) {
-                (Some(qp), Some(cd)) => cosine_similarity(&qp[qi], &cd[flat_i]),
-                _ => 0.0,
-            };
-            let gnd_diff_cos = match (&gnd_prompts, &gnd_diff) {
-                (Some(qp), Some(gd)) => cosine_similarity(&qp[qi], &gd[flat_i]),
-                _ => 0.0,
-            };
-            raw_ctx_full[ci] = ctx_full_cos;
-            raw_gnd_diff[ci] = gnd_diff_cos;
-            let maxsim = match (&tok_prompts, &tok_diff) {
-                (Some(tp), Some(td)) => late_interaction_maxsim(&tp[qi], &td[flat_i], graph_idx),
-                _ => 0.0,
-            };
-            raw_late[ci] = 0.45 * maxsim + 0.25 * ctx_full_cos + 0.15 * ctx_diff_cos + 0.15 * gnd_diff_cos;
-
-            raw_plaus[ci] = plaus_scores
-                .as_ref()
-                .and_then(|v| v.get(flat_i).copied())
-                .unwrap_or(0.0);
-
-            if let (Some(ref delib), Some(ref cd)) = (&jepa2_delib, &ctx_diff) {
-                let cv = &cd[flat_i];
-                let mut max_br = -1.0_f32;
-                for br in &delib.pred_branches[qi] {
-                    max_br = max_br.max(cosine_similarity(br, cv));
+                let c_ids = resolve_concepts_weighted(memory, choice_span, 4);
+                if !has_rel_schema
+                    && (raw_cn[ci] > 0.05
+                        || has_relational_path_or_schema(memory, graph_idx, &q_ids, &c_ids))
+                {
+                    has_rel_schema = true;
                 }
-                raw_jepa2[ci] = 0.50 * max_br
-                    + 0.30 * cosine_similarity(&delib.pred_next[qi], cv)
-                    + 0.20 * cosine_similarity(&delib.context_state[qi], cv);
+                raw_graph[ci] =
+                    compute_graph_and_concept_support(memory, graph_idx, &prompt_lower, &q_ids, &c_ids);
+
+                raw_cloze[ci] = jepa_cloze
+                    .as_ref()
+                    .and_then(|v| v.get(flat_i).copied())
+                    .unwrap_or(0.0);
+
+                let ctx_full_cos = match (&ctx_prompts, &ctx_full) {
+                    (Some(qp), Some(cf)) => cosine_similarity(&qp[qi], &cf[flat_i]),
+                    _ => 0.0,
+                };
+                let ctx_diff_cos = match (&ctx_prompts, &ctx_diff) {
+                    (Some(qp), Some(cd)) => cosine_similarity(&qp[qi], &cd[flat_i]),
+                    _ => 0.0,
+                };
+                let gnd_diff_cos = match (&gnd_prompts, &gnd_diff) {
+                    (Some(qp), Some(gd)) => cosine_similarity(&qp[qi], &gd[flat_i]),
+                    _ => 0.0,
+                };
+                raw_ctx_full[ci] = ctx_full_cos;
+                raw_gnd_diff[ci] = gnd_diff_cos;
+                let maxsim = match (&tok_prompts, &tok_diff) {
+                    (Some(tp), Some(td)) => late_interaction_maxsim(&tp[qi], &td[flat_i], graph_idx),
+                    _ => 0.0,
+                };
+                raw_late[ci] = 0.45 * maxsim + 0.25 * ctx_full_cos + 0.15 * ctx_diff_cos + 0.15 * gnd_diff_cos;
+
+                raw_plaus[ci] = plaus_scores
+                    .as_ref()
+                    .and_then(|v| v.get(flat_i).copied())
+                    .unwrap_or(0.0);
+
+                if let (Some(ref delib), Some(ref cd)) = (&jepa2_delib, &ctx_diff) {
+                    let cv = &cd[flat_i];
+                    let mut max_br = -1.0_f32;
+                    for br in &delib.pred_branches[qi] {
+                        max_br = max_br.max(cosine_similarity(br, cv));
+                    }
+                    raw_jepa2[ci] = 0.50 * max_br
+                        + 0.30 * cosine_similarity(&delib.pred_next[qi], cv)
+                        + 0.20 * cosine_similarity(&delib.context_state[qi], cv);
+                }
             }
-        }
 
-        let z_wiki = damped_zscore(&raw_wiki, 0.40);
-        let z_cn = damped_zscore(&raw_cn, 0.25);
-        let z_graph = damped_zscore(&raw_graph, 0.12);
-        let z_cloze = damped_zscore(&raw_cloze, 0.05);
-        let z_late = damped_zscore(&raw_late, 0.05);
-        let z_plaus = damped_zscore(&raw_plaus, 0.15);
-        let z_jepa2 = damped_zscore(&raw_jepa2, 0.12);
+            let z_wiki = damped_zscore(&raw_wiki, 0.40);
+            let z_cn = damped_zscore(&raw_cn, 0.25);
+            let z_graph = damped_zscore(&raw_graph, 0.12);
+            let z_cloze = damped_zscore(&raw_cloze, 0.05);
+            let z_late = damped_zscore(&raw_late, 0.05);
+            let z_plaus = damped_zscore(&raw_plaus, 0.15);
+            let z_jepa2 = damped_zscore(&raw_jepa2, 0.12);
 
-        let mut best_idx = 0_usize;
-        let mut best_score = f32::NEG_INFINITY;
-        for ci in 0..k {
-            let score = if item.is_fill_in_blank {
-                0.32 * raw_cloze[ci]
-                    + 0.28 * raw_ctx_full[ci]
-                    + 0.18 * raw_gnd_diff[ci]
-                    + 0.32 * raw_graph[ci]
-                    + 0.08 * z_cn[ci]
+            let mut best_idx = 0_usize;
+            let mut best_score = f32::NEG_INFINITY;
+            for ci in 0..k {
+                let score = if item.is_fill_in_blank {
+                    0.32 * raw_cloze[ci]
+                        + 0.28 * raw_ctx_full[ci]
+                        + 0.18 * raw_gnd_diff[ci]
+                        + 0.32 * raw_graph[ci]
+                        + 0.08 * z_cn[ci]
+                } else {
+                    sign * (0.18 * z_wiki[ci]
+                        + 0.28 * z_cn[ci]
+                        + 0.22 * z_graph[ci]
+                        + 0.16 * z_late[ci]
+                        + 0.06 * z_plaus[ci]
+                        + if jepa2_delib.is_some() { 0.10 * z_jepa2[ci] } else { 0.0 })
+                        + 0.10 * z_cloze[ci]
+                };
+                if score.is_finite() && score > best_score {
+                    best_score = score;
+                    best_idx = ci;
+                }
+            }
+
+            let is_correct = best_idx == item.gold_idx;
+            if is_correct {
+                c_correct += 1;
+            }
+            if !q_ids.is_empty() && has_rel_schema {
+                c_in_count += 1;
+                if is_correct {
+                    c_in_correct += 1;
+                }
             } else {
-                sign * (0.18 * z_wiki[ci]
-                    + 0.28 * z_cn[ci]
-                    + 0.22 * z_graph[ci]
-                    + 0.16 * z_late[ci]
-                    + 0.06 * z_plaus[ci]
-                    + if jepa2_delib.is_some() { 0.10 * z_jepa2[ci] } else { 0.0 })
-                    + 0.10 * z_cloze[ci]
-            };
-            if score.is_finite() && score > best_score {
-                best_score = score;
-                best_idx = ci;
+                c_out_count += 1;
+                if is_correct {
+                    c_out_correct += 1;
+                }
             }
         }
+        (
+            c_correct,
+            c_chance_sum,
+            c_in_count,
+            c_in_correct,
+            c_out_count,
+            c_out_correct,
+        )
+    };
 
-        let is_correct = best_idx == item.gold_idx;
-        if is_correct {
-            correct += 1;
+    let indexed: Vec<(usize, &McqItem)> = items.iter().enumerate().collect();
+    let workers = if items.len() >= 32 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8)
+            .min(items.len())
+            .max(1)
+    } else {
+        1
+    };
+    let (
+        correct,
+        chance_sum,
+        in_ontology_count,
+        in_ontology_correct,
+        out_of_ontology_count,
+        out_of_ontology_correct,
+    ) = if workers <= 1 {
+        score_chunk(&indexed)
+    } else {
+        let chunk_sz = indexed.len().div_ceil(workers);
+        let parts: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = indexed
+                .chunks(chunk_sz)
+                .map(|chunk| scope.spawn(move || score_chunk(chunk)))
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        });
+        let mut acc = (0_usize, 0.0_f32, 0_usize, 0_usize, 0_usize, 0_usize);
+        for p in parts {
+            acc.0 += p.0;
+            acc.1 += p.1;
+            acc.2 += p.2;
+            acc.3 += p.3;
+            acc.4 += p.4;
+            acc.5 += p.5;
         }
-        if !q_ids.is_empty() && has_rel_schema {
-            in_ontology_count += 1;
-            if is_correct {
-                in_ontology_correct += 1;
-            }
-        } else {
-            out_of_ontology_count += 1;
-            if is_correct {
-                out_of_ontology_correct += 1;
-            }
-        }
-    }
+        acc
+    };
 
     let total = items.len();
     McqBenchStats {
@@ -2281,6 +2371,382 @@ pub fn evaluate_longmemeval(
     })
 }
 
+// ============================================================================
+// LoCoMo LLM-Free Evidence-Turn Retrieval Harness (`M72`)
+// ============================================================================
+
+#[derive(Deserialize)]
+struct LoCoMoTurnRaw {
+    #[serde(default)]
+    speaker: String,
+    #[serde(default)]
+    dia_id: String,
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct LoCoMoQaRaw {
+    #[serde(default)]
+    question: String,
+    #[serde(default)]
+    evidence: Vec<String>,
+    #[serde(default)]
+    category: u8,
+}
+
+#[derive(Deserialize)]
+struct LoCoMoConvRaw {
+    #[serde(default)]
+    conversation: serde_json::Value,
+    #[serde(default)]
+    qa: Vec<LoCoMoQaRaw>,
+}
+
+/// Parses semicolon-joined or whitespace-padded LoCoMo evidence `dia_id` entries.
+fn parse_locomo_evidence(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in raw {
+        for part in entry.split(';') {
+            let id = part.trim();
+            if !id.is_empty() && !out.iter().any(|existing| existing == id) {
+                out.push(id.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Evaluates LoCoMo (`locomo10.json`) strictly read-only using LLM-free evidence-turn recall@k.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_locomo(
+    memory: &AssociativeMemory,
+    grounding: Option<&ConceptualGroundingModel>,
+    contextual_text: Option<&(ContextualTextEncoder, ContextualTextMeta)>,
+    word_lookup: Option<&HashMap<String, Vec<f32>>>,
+    bench_dir: &Path,
+    device: &Device,
+    dim: usize,
+    max_items: usize,
+) -> Option<LoCoMoStats> {
+    let path = bench_dir.join("locomo").join("locomo10.json");
+    let raw = fs::read_to_string(&path).ok()?;
+    let convs: Vec<LoCoMoConvRaw> = serde_json::from_str(&raw).ok()?;
+    if convs.is_empty() || max_items == 0 {
+        return None;
+    }
+
+    struct ParsedTurn {
+        dia_id: String,
+        full_text: String,
+        tokens: HashSet<String>,
+    }
+    struct ParsedQa {
+        question: String,
+        evidence: Vec<String>,
+        category: u8,
+    }
+    struct ParsedConv {
+        turns: Vec<ParsedTurn>,
+        qas: Vec<ParsedQa>,
+    }
+
+    let mut parsed_convs: Vec<ParsedConv> = Vec::with_capacity(convs.len());
+    for conv in convs {
+        let Some(obj) = conv.conversation.as_object() else {
+            continue;
+        };
+        let mut sessions: Vec<(usize, &Vec<serde_json::Value>)> = Vec::new();
+        for (k, v) in obj {
+            if let Some(rest) = k.strip_prefix("session_") {
+                if !rest.contains('_') {
+                    if let (Ok(idx), Some(arr)) = (rest.parse::<usize>(), v.as_array()) {
+                        sessions.push((idx, arr));
+                    }
+                }
+            }
+        }
+        sessions.sort_by_key(|&(idx, _)| idx);
+
+        let mut turns = Vec::new();
+        for (sess_idx, arr) in sessions {
+            let date_str = obj
+                .get(&format!("session_{sess_idx}_date_time"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            for item in arr {
+                let Ok(t) = serde_json::from_value::<LoCoMoTurnRaw>(item.clone()) else {
+                    continue;
+                };
+                if t.dia_id.trim().is_empty() || t.text.trim().is_empty() {
+                    continue;
+                }
+                let full_text = if date_str.is_empty() {
+                    format!("{}: {}", t.speaker, t.text)
+                } else {
+                    format!("[{date_str}] {}: {}", t.speaker, t.text)
+                };
+                let tokens: HashSet<String> = extract_content_tokens(&full_text)
+                    .into_iter()
+                    .collect();
+                turns.push(ParsedTurn {
+                    dia_id: t.dia_id.trim().to_string(),
+                    full_text,
+                    tokens,
+                });
+            }
+        }
+        if turns.is_empty() {
+            continue;
+        }
+        let qas: Vec<ParsedQa> = conv
+            .qa
+            .into_iter()
+            .filter_map(|q| {
+                let ev = parse_locomo_evidence(&q.evidence);
+                if q.question.trim().is_empty() || ev.is_empty() {
+                    return None;
+                }
+                Some(ParsedQa {
+                    question: q.question,
+                    evidence: ev,
+                    category: q.category,
+                })
+            })
+            .collect();
+        if !qas.is_empty() {
+            parsed_convs.push(ParsedConv { turns, qas });
+        }
+    }
+    if parsed_convs.is_empty() {
+        return None;
+    }
+
+    // Deterministic round-robin selection across conversations when `max_items < total`.
+    let total_avail: usize = parsed_convs.iter().map(|c| c.qas.len()).sum();
+    let mut selected_by_conv: Vec<Vec<usize>> = vec![Vec::new(); parsed_convs.len()];
+    if max_items >= total_avail {
+        for (ci, c) in parsed_convs.iter().enumerate() {
+            selected_by_conv[ci].extend(0..c.qas.len());
+        }
+    } else {
+        let mut taken = 0usize;
+        let mut round = 0usize;
+        while taken < max_items {
+            let mut added = false;
+            for (ci, c) in parsed_convs.iter().enumerate() {
+                if taken >= max_items {
+                    break;
+                }
+                if round < c.qas.len() {
+                    selected_by_conv[ci].push(round);
+                    taken += 1;
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+            round += 1;
+        }
+    }
+
+    let mut total_items = 0usize;
+    let mut non_adv_items = 0usize;
+    let mut adv_items = 0usize;
+    let mut r1_hits = 0usize;
+    let mut r5_hits = 0usize;
+    let mut r10_hits = 0usize;
+    let mut full5_hits = 0usize;
+    let mut cat_totals = [0usize; 6];
+    let mut cat_r5_hits = [0usize; 6];
+    let mut used_ctx = false;
+    let mut used_gnd = false;
+
+    for (ci, conv) in parsed_convs.iter().enumerate() {
+        let q_indices = &selected_by_conv[ci];
+        if q_indices.is_empty() {
+            continue;
+        }
+
+        // Per-conversation document frequency table for IDF-weighted lexical overlap.
+        let mut df: HashMap<&str, usize> = HashMap::new();
+        for t in &conv.turns {
+            for tok in &t.tokens {
+                *df.entry(tok.as_str()).or_insert(0) += 1;
+            }
+        }
+        let n_docs = conv.turns.len() as f32;
+
+        // Batch dense-encode all turns in the conversation once (reused across all questions).
+        let turn_texts: Vec<String> = conv
+            .turns
+            .iter()
+            .map(|t| truncate_chars(&t.full_text, 256))
+            .collect();
+        let q_texts: Vec<String> = q_indices
+            .iter()
+            .map(|&qi| truncate_chars(&conv.qas[qi].question, 256))
+            .collect();
+
+        let (turn_vecs, q_vecs) = if contextual_text.is_some() {
+            let tv = encode_texts_contextual(&turn_texts, contextual_text, word_lookup, device);
+            let qv = encode_texts_contextual(&q_texts, contextual_text, word_lookup, device);
+            if tv.is_some() && qv.is_some() {
+                used_ctx = true;
+            }
+            (tv, qv)
+        } else if grounding.is_some() {
+            let tv = encode_texts_grounding(&turn_texts, grounding, device, dim);
+            let qv = encode_texts_grounding(&q_texts, grounding, device, dim);
+            if tv.is_some() && qv.is_some() {
+                used_gnd = true;
+            }
+            (tv, qv)
+        } else {
+            (None, None)
+        };
+
+        let turn_concepts: Vec<HashSet<ConceptId>> = conv
+            .turns
+            .iter()
+            .map(|t| {
+                resolve_concepts(memory, &truncate_chars(&t.full_text, 240), 1)
+                    .into_iter()
+                    .collect()
+            })
+            .collect();
+
+        for (q_pos, &qi) in q_indices.iter().enumerate() {
+            let qa = &conv.qas[qi];
+            let q_tokens = extract_content_tokens(&qa.question);
+            let q_concepts: HashSet<ConceptId> =
+                resolve_concepts(memory, &qa.question, 1).into_iter().collect();
+
+            let mut q_idf_total = 0.0_f32;
+            for qt in &q_tokens {
+                let d = df.get(qt.as_str()).copied().unwrap_or(0) as f32;
+                q_idf_total += ((n_docs + 1.0) / (d + 1.0)).ln().max(0.2);
+            }
+            let q_idf_denom = q_idf_total.max(1.0);
+
+            let mut scored: Vec<(usize, f32)> = Vec::with_capacity(conv.turns.len());
+            for (ti, t) in conv.turns.iter().enumerate() {
+                let mut match_idf = 0.0_f32;
+                for qt in &q_tokens {
+                    if t.tokens.contains(qt) {
+                        let d = df.get(qt.as_str()).copied().unwrap_or(0) as f32;
+                        match_idf += ((n_docs + 1.0) / (d + 1.0)).ln().max(0.2);
+                    } else {
+                        let sing = singularize_en_lemma(qt);
+                        if sing != *qt && t.tokens.contains(&sing) {
+                            let d = df.get(sing.as_str()).copied().unwrap_or(0) as f32;
+                            match_idf += ((n_docs + 1.0) / (d + 1.0)).ln().max(0.2) * 0.85;
+                        }
+                    }
+                }
+                let lex_ratio = (match_idf / q_idf_denom).clamp(0.0, 1.0);
+                let dense_pos = match (&q_vecs, &turn_vecs) {
+                    (Some(qv), Some(tv)) => {
+                        cosine_similarity(&qv[q_pos], &tv[ti]).clamp(0.0, 1.0)
+                    }
+                    _ => 0.0,
+                };
+                let concept_bonus = if !q_concepts.is_empty() {
+                    let hits = q_concepts
+                        .iter()
+                        .filter(|cid| turn_concepts[ti].contains(cid))
+                        .count();
+                    ((hits as f32) / (q_concepts.len() as f32)).min(1.0) * 0.12
+                } else {
+                    0.0
+                };
+                let score = 0.65 * lex_ratio + 0.35 * dense_pos + concept_bonus;
+                scored.push((ti, score));
+            }
+            scored.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+
+            let top1: HashSet<&str> = scored
+                .iter()
+                .take(1)
+                .map(|&(ti, _)| conv.turns[ti].dia_id.as_str())
+                .collect();
+            let top5: HashSet<&str> = scored
+                .iter()
+                .take(5)
+                .map(|&(ti, _)| conv.turns[ti].dia_id.as_str())
+                .collect();
+            let top10: HashSet<&str> = scored
+                .iter()
+                .take(10)
+                .map(|&(ti, _)| conv.turns[ti].dia_id.as_str())
+                .collect();
+
+            let hit1 = qa.evidence.iter().any(|e| top1.contains(e.as_str()));
+            let hit5 = qa.evidence.iter().any(|e| top5.contains(e.as_str()));
+            let hit10 = qa.evidence.iter().any(|e| top10.contains(e.as_str()));
+            let full5 = qa.evidence.iter().all(|e| top5.contains(e.as_str()));
+
+            total_items += 1;
+            let cat = (qa.category as usize).min(5);
+            cat_totals[cat] += 1;
+            if hit5 {
+                cat_r5_hits[cat] += 1;
+            }
+            if qa.category == 5 {
+                adv_items += 1;
+            } else {
+                non_adv_items += 1;
+                if hit1 {
+                    r1_hits += 1;
+                }
+                if hit5 {
+                    r5_hits += 1;
+                }
+                if hit10 {
+                    r10_hits += 1;
+                }
+                if full5 {
+                    full5_hits += 1;
+                }
+            }
+        }
+    }
+
+    if total_items == 0 {
+        return None;
+    }
+    let ratio = |hits: usize, denom: usize| -> f32 {
+        if denom == 0 {
+            0.0
+        } else {
+            (hits as f32) / (denom as f32)
+        }
+    };
+
+    Some(LoCoMoStats {
+        conversations: parsed_convs.len(),
+        total_items,
+        non_adv_items,
+        adv_items,
+        recall_at_1: ratio(r1_hits, non_adv_items),
+        recall_at_5: ratio(r5_hits, non_adv_items),
+        recall_at_10: ratio(r10_hits, non_adv_items),
+        full_recall_at_5: ratio(full5_hits, non_adv_items),
+        cat1_single_hop_r5: ratio(cat_r5_hits[1], cat_totals[1]),
+        cat2_temporal_r5: ratio(cat_r5_hits[2], cat_totals[2]),
+        cat3_open_domain_r5: ratio(cat_r5_hits[3], cat_totals[3]),
+        cat4_multi_hop_r5: ratio(cat_r5_hits[4], cat_totals[4]),
+        cat5_adversarial_r5: ratio(cat_r5_hits[5], cat_totals[5]),
+        used_contextual_text: used_ctx,
+        used_grounding_projector: used_gnd,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2509,6 +2975,91 @@ mod tests {
         assert_eq!(lme.recall_at_5, 1.0);
         assert_eq!(lme.abstention_acc, Some(1.0));
         assert_eq!(lme.balanced_abstention_acc, Some(1.0));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn locomo_eval_parses_semicolon_evidence_and_is_read_only() {
+        let tmp = std::env::temp_dir().join(format!(
+            "neuroaxis_locomo_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("locomo")).expect("mkdir locomo");
+
+        let mut sess1 = Vec::new();
+        for i in 1..=10 {
+            sess1.push(serde_json::json!({
+                "speaker": "Alice",
+                "dia_id": format!("D1:{i}"),
+                "text": format!("Today I walked past the grocery store and bought tea number {i}.")
+            }));
+        }
+        sess1.push(serde_json::json!({
+            "speaker": "Alice",
+            "dia_id": "D1:11",
+            "text": "My favorite astronomy telescope is a Celestron reflector."
+        }));
+        sess1.push(serde_json::json!({
+            "speaker": "Bob",
+            "dia_id": "D1:12",
+            "text": "We went kayaking on the Danube river last Sunday."
+        }));
+
+        let payload = serde_json::json!([
+            {
+                "sample_id": "conv_0",
+                "conversation": {
+                    "speaker_a": "Alice",
+                    "speaker_b": "Bob",
+                    "session_1_date_time": "10:00 am on 1 May, 2023",
+                    "session_1": sess1
+                },
+                "qa": [
+                    {
+                        "question": "What astronomy telescope does Alice prefer?",
+                        "evidence": ["D1:11"],
+                        "category": 1
+                    },
+                    {
+                        "question": "Which telescope and river kayaking trip were mentioned?",
+                        "evidence": ["D1:11; D1:12"],
+                        "category": 4
+                    },
+                    {
+                        "question": "What motorcycle brand did Alice buy?",
+                        "evidence": ["D1:11"],
+                        "category": 5
+                    }
+                ]
+            }
+        ]);
+        fs::write(
+            tmp.join("locomo/locomo10.json"),
+            serde_json::to_string(&payload).expect("serialize"),
+        )
+        .expect("write locomo");
+
+        let mem = AssociativeMemory::new(64);
+        let concepts_before = mem.concept_count();
+        let synapses_before = mem.total_synapse_count();
+        let device = Device::flex();
+        let stats = evaluate_locomo(&mem, None, None, None, &tmp, &device, 64, 100)
+            .expect("locomo eval");
+
+        assert_eq!(stats.conversations, 1);
+        assert_eq!(stats.total_items, 3);
+        assert_eq!(stats.non_adv_items, 2);
+        assert_eq!(stats.adv_items, 1);
+        assert_eq!(stats.recall_at_1, 1.0);
+        assert_eq!(stats.recall_at_5, 1.0);
+        assert_eq!(stats.recall_at_10, 1.0);
+        assert_eq!(stats.full_recall_at_5, 1.0);
+        assert_eq!(stats.cat1_single_hop_r5, 1.0);
+        assert_eq!(stats.cat4_multi_hop_r5, 1.0);
+        assert_eq!(mem.concept_count(), concepts_before);
+        assert_eq!(mem.total_synapse_count(), synapses_before);
 
         let _ = fs::remove_dir_all(&tmp);
     }

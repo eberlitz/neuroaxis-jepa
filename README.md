@@ -140,11 +140,14 @@ Perception benchmarks (COCO, ESC-50, SugarCrepe, frontier MCQ) are well below th
 | **3D Physics** | DMControl Suite H (`point_mass`/`reacher`/`cartpole`/`walker` @ `500k`) | **914.6 / 1000** (`point_mass 893.7`, `reacher 948.0`, `cartpole 837.8`, `walker 978.9`) | TD-MPC2 / LeWorldModel | DreamerV3 (`walker 881.0` @ 500k) | TD-MPC2 (`walker 978.7` @ 500k) |
 | **Frontier MCQ** | PIQA / CSQA / WinoG / ARC-E / ARC-C / MMLU-Pro (`--full`, `n=19,906`) | **55.4% / 26.9% / 51.4% / 41.2% / 19.2% / 10.7%** (`Macro 34.2%`) | Qwen2.5-0.5B (`71.1 / 54.9 / 56.8 / 67.8%`; MMLU-Pro `~15%`) | SmolLM2-135M (`68.1 / 20.4 / 39.3 / 58.4%`) | GPT-4o / Gemini (`~88–95%`) |
 | **Long-Term** | LongMemEval (`n=500` full) | **R@5 81.7%** (`KU 76%`, `TR 79%`, `ABS 57%`) | Llama-3.1-8B (`R@5 52.4%`) | ChatGPT-4o (`57.7%`) | GPT-4o+FactMem (`R@5 70.6%`) |
+| **Long-Term** | LoCoMo (`n=1,536` non-adv full, LLM-free `R@k`*) | **R@5 51.4%** (`R@1 29.5%`, `R@10 58.4%`, `Full@5 41.1%`) | Turn-level BM25/dense (eval-only) | — | ACL 2024 QA (LLM-judge only; not comparable) |
 | **Robotics** | Held-Out `LIBERO` + `lerobot_tactile` (`36` eval eps) | **`dt1 0.950 (best 0.954)` / `qm 90.4%` / `vid_ord 89.8%` / `tac 0.995`** (`Core v3`) | `core_anchor_cos = 0.9995` | `12.9M` Core v3 + `3.3 MiB` V-JEPA + `292 KiB` tactile | OpenVLA / $\pi_0$ |
 | **Theory of Mind** | `tom-bench` (`ToMi`/`Ullman`/`ExploreToM`/Vigilance/`BToM`/`SelfModel`) | **100.0%** (`AUROC 0.872`, `ECE 0.058`) | SymbolicToM / SimToM (LLM-backed) | Frontier LLMs on ExploreToM (`5–9%`, `R-122`) | Human / DEL-Oracle (`100%`) |
 | **Active Science** | `scientist-bench` (Causal EIG / Skill Transfer / Minton Pruning) | **98.6%** (`disambig 95%`, `20.25×` node / `12.90×` match speedup) | ABCI / DreamCoder (`R-125`, `R-046`) | Observational-only (`50%`) | Exact SCM Oracle (`100%`) |
 | **Natural I/O** | `m64-bench` (`TextVocoder 60M` / `FastConformer-CTC` / `Matcha+Vocos` / `--cam`) | **73.1%** (`ppl 2.11`, `1-CER 76.4%`, `MCD 16.93 dB`, `revisit 100%`) | BD3-LM / FastConformer / Matcha-TTS + Vocos | Pre-M64 Baseline (`42.9%`: `19.5M`, Klatt `37.95 dB`) | AR LLM + Whisper + Cloud TTS |
 | **L3 Immersion** | `l3-immersion-bench` (Unsupervised `ES`+`DE` Wiki+Audio+Vision & `4/4` Retire) | **95.0%** (`BLI 90%`, `MDL 95%`, **`Comp 100%`**, **`Q&A 100%`**, `DS 85%`, `EN/PT 100%`) | VecMap + Morfessor + FCG/Riedel (`R-142`–`R-150`) | Zero-Rule Baseline (`23.1%`) | Supervised Multilingual LLM |
+
+*\*LoCoMo (`snap-research/locomo`, `CC BY-NC 4.0`, eval-only) uses LLM-free evidence-turn `recall@k` rather than LLM-judge QA F1; note community audits (GitHub Issue #30) flag label errors in `locomo10.json` QA answer keys.*
 
 ### Milestone results
 

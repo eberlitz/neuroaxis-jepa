@@ -57,6 +57,7 @@ pub struct EvalConfig {
     pub max_babi_per_task: usize,
     pub max_frontier_mcq_per_bench: usize,
     pub max_longmemeval_items: usize,
+    pub max_locomo_items: usize,
 }
 
 impl Default for EvalConfig {
@@ -78,6 +79,7 @@ impl Default for EvalConfig {
             max_babi_per_task: 40,
             max_frontier_mcq_per_bench: 250,
             max_longmemeval_items: 120,
+            max_locomo_items: 200,
         }
     }
 }
@@ -93,6 +95,7 @@ impl EvalConfig {
         self.max_babi_per_task = usize::MAX;
         self.max_frontier_mcq_per_bench = usize::MAX;
         self.max_longmemeval_items = usize::MAX;
+        self.max_locomo_items = usize::MAX;
         self
     }
 }
@@ -925,6 +928,22 @@ impl EvalReport {
                     fmt_opt(lme.balanced_abstention_acc),
                 ));
             }
+            if let Some(ref lcm) = fr.locomo {
+                s.push_str(&format!(
+                    "Suite J LCM: LoCoMo(n={}, convs={}) R@1={:.1}% | R@5={:.1}% | R@10={:.1}% | Full@5={:.1}% [1h={:.1}%, temp={:.1}%, open={:.1}%, mh={:.1}%, adv={:.1}%]\n",
+                    lcm.total_items,
+                    lcm.conversations,
+                    lcm.recall_at_1 * 100.0,
+                    lcm.recall_at_5 * 100.0,
+                    lcm.recall_at_10 * 100.0,
+                    lcm.full_recall_at_5 * 100.0,
+                    lcm.cat1_single_hop_r5 * 100.0,
+                    lcm.cat2_temporal_r5 * 100.0,
+                    lcm.cat3_open_domain_r5 * 100.0,
+                    lcm.cat4_multi_hop_r5 * 100.0,
+                    lcm.cat5_adversarial_r5 * 100.0,
+                ));
+            }
         }
         if !self.comparative_leaderboard.is_empty() {
             s.push_str(&format_comparative_leaderboard(&self.comparative_leaderboard));
@@ -1060,6 +1079,14 @@ impl EvalReport {
             if let (Some(bl), Some(cl)) = (&bfr.longmemeval, &cfr.longmemeval) {
                 s.push_str(&format!(
                     "  LongMem R@5: {:.1}% -> {:.1}% ({:+.1}%)\n",
+                    bl.recall_at_5 * 100.0,
+                    cl.recall_at_5 * 100.0,
+                    (cl.recall_at_5 - bl.recall_at_5) * 100.0
+                ));
+            }
+            if let (Some(bl), Some(cl)) = (&bfr.locomo, &cfr.locomo) {
+                s.push_str(&format!(
+                    "  LoCoMo R@5:  {:.1}% -> {:.1}% ({:+.1}%)\n",
                     bl.recall_at_5 * 100.0,
                     cl.recall_at_5 * 100.0,
                     (cl.recall_at_5 - bl.recall_at_5) * 100.0
@@ -1769,6 +1796,7 @@ pub fn run_cognitive_eval(
             dim,
             cfg.max_frontier_mcq_per_bench,
             cfg.max_longmemeval_items,
+            cfg.max_locomo_items,
         )
     } else {
         None
@@ -4129,6 +4157,33 @@ pub fn build_comparative_leaderboard(report: &EvalReport) -> Vec<ComparativeBenc
                     "Frontier+RAG",
                     "ICLR 2025",
                     "Table 3/4",
+                ),
+            });
+        }
+        if let Some(ref lcm) = fr.locomo {
+            rows.push(ComparativeBenchmarkRow {
+                category: "Long-Term".to_string(),
+                benchmark: format!("LoCoMo({})", lcm.non_adv_items),
+                neuroaxis_score: format!(
+                    "R@5 {:.1}% (F5 {:.0}%)",
+                    lcm.recall_at_5 * 100.0,
+                    lcm.full_recall_at_5 * 100.0
+                ),
+                neuroaxis_footprint: neuroaxis_fp.clone(),
+                same_budget_top1: ref_entry(
+                    "BM25 / turn-ret",
+                    "n/a (eval-only)",
+                    "CPU",
+                    "snap-research",
+                    "LLM-free R@k",
+                ),
+                well_known: vec![],
+                category_top1: ref_entry(
+                    "LoCoMo QA",
+                    "LLM-judge only",
+                    "Frontier",
+                    "ACL 2024",
+                    "not comparable",
                 ),
             });
         }

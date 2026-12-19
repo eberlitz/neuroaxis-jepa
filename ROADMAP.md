@@ -195,12 +195,10 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Verification gate:** dedup log shows `0` overlapping eval items; Suite J macro and PIQA do not regress and a measurable PIQA/CSQA gain is recorded (otherwise log a null result); `Composite 100.0`; `0` frozen hash changes; README leaderboard updated.
 - **Depends on:** none. **Cost:** minutes GPU, `< 1 GiB`, ~100 MB disk.
 
-### Milestone 72 — LoCoMo Retrieval-Recall Harness (eval only) *(Planned)*
-- **Why:** Second long-term-memory yardstick beside `LongMemEval` (`R@5 81.7%`); `R-183`.
-- **Step 0:** verify licence; prefer a corrected answer-key fork if one exists; define an **LLM-free** metric (evidence-turn recall@k); report raw and corrected sets. (Not a "10-minute" task: no LLM-judge F1.)
-- **Scope:** read-only harness in `eval_frontier.rs`, engine state snapshotted/rolled back, no training on LoCoMo.
-- **Verification gate:** deterministic score; session hash identical before/after; answer-key caveats documented in README.
-- **Depends on:** none. **Cost:** CPU, ~0.5–1 dev-day.
+### Milestone 72 — LoCoMo Retrieval-Recall Harness (eval only) *(Completed — `D-069`)*
+- **Why:** Second long-term-memory yardstick beside `LongMemEval` (`R@5 81.3%`); `R-183`.
+- **Status:** Completed (`D-069`). `data/eval/locomo/locomo10.json` (`CC BY-NC 4.0`, eval-only, `10` convs / `1,986` QA items; `4` skipped with empty evidence/text). Strictly read-only LLM-free evidence-turn recall@k: **`R@1 29.5%`, `R@5 51.4%`, `R@10 58.4%`, `Full@5 41.1%`** (`n=1,536` non-adv; `1h 42.2%`, `temp 57.9%`, `open 21.7%`, `mh 55.3%`, `adv 52.5%`). Session hash identical before/after (`a088c231…`). Answer-key label-error caveat noted in README (GitHub Issue #30).
+- **Depends on:** none. **Cost:** CPU, read-only.
 
 ### Milestone 73 — Full-Recipe CC3M+VG Re-run vs Flickr-Only Control *(Planned — `D-061` follow-up A)*
 - **Why:** The only large-corpus vision run was Stage-1-only, skipped M28 NegCLIP co-alignment, overwrote the old checkpoint, and is confounded (COCO `R@1 1.90 -> 1.70`, SugarCrepe `61.66 -> 61.17`). Encoder quality bounds `M66`'s cycle gate.

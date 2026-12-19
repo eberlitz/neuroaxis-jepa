@@ -13,10 +13,11 @@ CSQA_DIR="${BENCH_DIR}/csqa"
 WINO_DIR="${BENCH_DIR}/winogrande"
 ARC_DIR="${BENCH_DIR}/arc"
 LME_DIR="${BENCH_DIR}/longmemeval"
+LOCOMO_DIR="${BENCH_DIR}/locomo"
 MANIFEST_FILE="${BENCH_DIR}/MANIFEST.json"
 
 mkdir -p "${ARCHIVE_DIR}" "${SIMLEX_DIR}" "${WIC_DIR}" "${SUGAR_DIR}" "${BABI_DIR}" \
-         "${PIQA_DIR}" "${CSQA_DIR}" "${WINO_DIR}" "${ARC_DIR}" "${LME_DIR}"
+         "${PIQA_DIR}" "${CSQA_DIR}" "${WINO_DIR}" "${ARC_DIR}" "${LME_DIR}" "${LOCOMO_DIR}"
 
 download_atomic() {
     local url="$1"
@@ -206,6 +207,11 @@ download_atomic \
     "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_oracle.json" \
     "${LME_DIR}/longmemeval_oracle.json"
 
+# 10b. Suite J — LoCoMo (M72, CC BY-NC 4.0, eval-only 10 conversations / 1,986 QA items)
+download_atomic \
+    "https://raw.githubusercontent.com/snap-research/locomo/main/data/locomo10.json" \
+    "${LOCOMO_DIR}/locomo10.json"
+
 # 11. Write MANIFEST.json
 uv run python - "${BENCH_DIR}" "${MANIFEST_FILE}" <<'PYEOF'
 import json
@@ -255,6 +261,7 @@ manifest = {
         "arc_easy_test": line_count("arc/arc_easy_test.jsonl"),
         "arc_challenge_test": line_count("arc/arc_challenge_test.jsonl"),
         "longmemeval_oracle": json_len("longmemeval/longmemeval_oracle.json"),
+        "locomo10_convs": json_len("locomo/locomo10.json"),
     },
 }
 with open(manifest_path, "w", encoding="utf-8") as f:
