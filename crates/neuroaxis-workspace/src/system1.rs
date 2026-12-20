@@ -962,6 +962,16 @@ impl System1Handle {
             .and_then(|g| g.active().map(|s| s.weights_checksum()))
     }
 
+    /// Persists the live compiled-skill bank (what the `M77` reactive runtime loads).
+    pub fn save_bank_json(&self, path: &Path) -> Result<(), WorkspaceError> {
+        let bank = self
+            .bank
+            .read()
+            .map_err(|_| WorkspaceError::Store("System 1 skill bank lock poisoned".into()))?
+            .clone();
+        bank.save_json(path)
+    }
+
     pub fn acknowledge_s2_takeover(&self) {
         if let Ok(mut arb) = self.arbitrator.lock() {
             arb.acknowledge_s2_takeover();

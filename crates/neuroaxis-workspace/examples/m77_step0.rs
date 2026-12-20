@@ -4,7 +4,8 @@
 //! `System1Runtime` at 50 Hz on scripted observations, then prints tick latency, params and NMIs.
 //! RSS / binary size are measured outside: `/usr/bin/time -l target/release/examples/m77_step0`.
 //!
-//! `cargo run --release --offline -p neuroaxis-workspace --example m77_step0 -- [seconds]`
+//! `cargo run --release --offline -p neuroaxis-workspace --example m77_step0 -- [seconds] [save_dir]`
+//! With `save_dir`, both banks are also written there as a `neuroaxis-cli reactive --session` fixture.
 
 use std::sync::Arc;
 use std::thread;
@@ -12,11 +13,13 @@ use std::time::{Duration, Instant};
 
 use neuroaxis_core::{
     ArbitratorConfig, Jepa1ActionChunk, Jepa1Config, Jepa1ExpertId, Jepa1Observation, NmiReason,
-    S1Observation, SkillId, JEPA1_CHUNK_LEN,
+    S1Observation, JEPA1_CHUNK_LEN,
 };
+use neuroaxis_workspace::daemon::default_daemon_s1_bank;
+use neuroaxis_workspace::reactive::{JEPA1_BANK_FILE, S1_SKILLS_FILE};
 use neuroaxis_workspace::{
     encode_obs_to_latent, DaggerRecoveryRecord, Jepa1Runtime, Jepa1SleepCompiler, MosaicExpertBank,
-    S1SkillBank, S2Demonstration, S2ToS1Compiler, SafetyConfig, System1Runtime,
+    SafetyConfig, System1Runtime,
 };
 
 fn obs(x: f32, y: f32, vx: f32, vy: f32, ts_ms: u64) -> S1Observation {
@@ -94,31 +97,13 @@ fn main() -> Result<(), String> {
     }
     let compile_s = t_start.elapsed().as_secs_f64();
     let checksum_before = bank.bank_weights_checksum();
-    let bank = Arc::new(bank);
-
-    // Compiled-skill System 1: same 8-demo `autonomic_guard` recipe as the daemon.
-    let demos: Vec<S2Demonstration> = (0..8)
-        .map(|i| {
-            let mut o = S1Observation::default();
-            o.sensor_channels[0] = if i % 2 == 0 { 0.8 } else { 0.2 };
-            S2Demonstration {
-                obs: o,
-                primitive_idx: i % 2,
-                axes: if i % 2 == 0 {
-                    [0.0; 3]
-                } else {
-                    [0.0, 0.2, 0.0]
-                },
-            }
-        })
-        .collect();
-    let (skill, _) =
-        S2ToS1Compiler::compile_skill(SkillId::new("autonomic_guard"), &demos, 0.75, 24, 0.04, 0)
-            .map_err(|e| e.to_string())?;
-    let mut s1_bank = S1SkillBank::new();
-    if let Some(skill) = skill {
-        s1_bank.insert_compiled(skill, true);
+    let s1_bank = default_daemon_s1_bank().map_err(|e| e.to_string())?;
+    if let Some(dir) = std::env::args().nth(2).map(std::path::PathBuf::from) {
+        bank.save_json(&dir.join(JEPA1_BANK_FILE)).map_err(|e| e.to_string())?;
+        s1_bank.save_json(&dir.join(S1_SKILLS_FILE)).map_err(|e| e.to_string())?;
+        println!("saved {JEPA1_BANK_FILE} + {S1_SKILLS_FILE} to {}", dir.display());
     }
+    let bank = Arc::new(bank);
 
     let j1 = Jepa1Runtime::spawn(Arc::clone(&bank), true).map_err(|e| e.to_string())?;
     let goal = bank.goal_codebook.ground_goal(

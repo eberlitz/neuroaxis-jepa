@@ -469,13 +469,14 @@ impl MosaicExpertBank {
     }
 
     pub fn load_json(path: &Path) -> Result<Self, WorkspaceError> {
-        let raw = fs::read_to_string(path).map_err(|e| {
+        // Streamed: a full bank is ~30 MB of JSON, which would otherwise sit in RAM during parse (M77 RSS gate).
+        let file = File::open(path).map_err(|e| {
             WorkspaceError::Store(format!(
                 "failed to read JEPA-1 bank '{}': {e}",
                 path.display()
             ))
         })?;
-        serde_json::from_str(&raw).map_err(|e| {
+        serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| {
             WorkspaceError::Store(format!(
                 "failed to parse JEPA-1 bank '{}': {e}",
                 path.display()

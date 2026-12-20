@@ -55,6 +55,7 @@ use crate::perceptual::{
     VisionFileOrFramePipeline, compute_audio_window_ranges, extract_audio_descriptor_from_waveform,
     extract_vision_descriptor_96, project_perceptual_base, read_wav_mono,
 };
+use crate::reactive::{JEPA1_BANK_FILE, S1_SKILLS_FILE};
 use crate::reasoning::{CognitiveGoal, S2GoalStack};
 use crate::runtime::{
     CognitiveRuntime, RuntimeConfig, RuntimeEngineSnapshot, RuntimeHandle, RuntimeLoopStats,
@@ -712,7 +713,8 @@ pub fn spawn_async_inner_voice_worker(
         })
 }
 
-fn spawn_default_daemon_system1() -> Result<System1Handle, WorkspaceError> {
+/// Bootstrap `autonomic_guard` skill used until System 2 graduates a real one during sleep.
+pub fn default_daemon_s1_bank() -> Result<S1SkillBank, WorkspaceError> {
     let mut demos = Vec::with_capacity(8);
     for i in 0..8 {
         let mut obs = S1Observation::default();
@@ -740,6 +742,25 @@ fn spawn_default_daemon_system1() -> Result<System1Handle, WorkspaceError> {
     if let Some(skill) = skill_opt {
         bank.insert_compiled(skill, true);
     }
+    Ok(bank)
+}
+
+/// Spawns System 1 from the session's saved skill bank, saving the bootstrap bank when none exists
+/// so the session always holds what S1 runs (`M77`). A corrupt file is left untouched.
+fn spawn_daemon_system1(session_dir: &Path) -> Result<System1Handle, WorkspaceError> {
+    let path = session_dir.join(S1_SKILLS_FILE);
+    let bank = if path.exists() {
+        S1SkillBank::load_json(&path).or_else(|e| {
+            eprintln!("[daemon] {e}; using the bootstrap System 1 skill for this run");
+            default_daemon_s1_bank()
+        })?
+    } else {
+        let bank = default_daemon_s1_bank()?;
+        if let Err(e) = bank.save_json(&path) {
+            eprintln!("[daemon] failed saving bootstrap System 1 skills: {e}");
+        }
+        bank
+    };
     let handle = System1Runtime::spawn(
         bank,
         SafetyConfig::default(),
@@ -1176,15 +1197,26 @@ impl NeuroaxisDaemon {
         let socket_path = cfg.socket_path.clone();
 
         let s1_handle = if cfg.enable_system1 {
-            spawn_default_daemon_system1().ok()
+            spawn_daemon_system1(&cfg.session_dir)
+                .map_err(|e| eprintln!("[daemon] System 1 disabled: {e}"))
+                .ok()
         } else {
             None
         };
         // M54: JEPA-1 starts dormant (0% CPU / 0 ticks) until an embodied stream activates it,
         // unless `activate_jepa1_immediately` is requested (e.g. extended live soak certification).
         let jepa1_handle = if cfg.enable_jepa1 {
+            let bank_path = cfg.session_dir.join(JEPA1_BANK_FILE);
+            let bank = if bank_path.exists() {
+                MosaicExpertBank::load_json(&bank_path).unwrap_or_else(|e| {
+                    eprintln!("[daemon] {e}; starting JEPA-1 with an empty bank");
+                    MosaicExpertBank::new(Jepa1Config::default())
+                })
+            } else {
+                MosaicExpertBank::new(Jepa1Config::default())
+            };
             Jepa1Runtime::spawn(
-                Arc::new(MosaicExpertBank::new(Jepa1Config::default())),
+                Arc::new(bank),
                 cfg.activate_jepa1_immediately,
             )
             .ok()
@@ -1534,6 +1566,9 @@ fn sleep_checkpoint_and_verify(
             if let Ok(g) = shared.lock() {
                 if let Some(ref s1) = g.s1_handle {
                     s1.install_compiled_skill(compiled_skill, true);
+                    if let Err(e) = s1.save_bank_json(&cfg.session_dir.join(S1_SKILLS_FILE)) {
+                        eprintln!("[daemon] failed saving graduated System 1 skills: {e}");
+                    }
                 }
             }
         }

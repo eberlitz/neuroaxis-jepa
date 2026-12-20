@@ -675,3 +675,18 @@
   - `0` AGX/IOGPU mappings (macOS) / no `/dev/dri` render node opened (Linux) during a run.
   - `>= 1` NMI on each of pain, overload and surprise scripted cases; `0` NMIs on the clean cruise script.
   - `0` weight writes (bank checksums unchanged across the run).
+
+#### M77 Implementation & Gate Run *(2026-12-20)*
+- **Implementation:** `neuroaxis_workspace::reactive` (`run_reactive`, `ReactiveScript` = `clean|pain|overload|surprise`, the script drives its channel to 2× its `ArbitratorConfig` NMI threshold over the last 20% of the run) + `neuroaxis-cli reactive --session --seconds --hz --script`. Loads `<session>/s1_skills.json` (required) and `<session>/jepa1_bank.json` (optional); no `CognitiveEngine`, no `burn` `Device`; NMIs go to a local per-reason counter (no S2); exits non-zero if any weight checksum changes. The daemon now loads its S1 bank from `s1_skills.json` (saving the bootstrap skill there when absent; a corrupt file is left untouched) and re-saves it after each sleep graduation; it also loads `jepa1_bank.json` when present. `MosaicExpertBank::load_json` now streams (`from_reader`) because the full bank is ~30 MB of JSON. Tests: `reactive_scripts_raise_their_nmis_and_never_write_weights`, `reactive_requires_saved_skills`.
+- **Gate run** (Apple M1, release `neuroaxis-cli`, fixture session from `--example m77_step0 -- 1 <dir>`: 3-expert `857,312`-active JEPA-1 bank + bootstrap `autonomic_guard`; 10 s per run, 3× clean + 1× each script; `vmmap` GPU check in a separate run because inspecting a process stalls it):
+  | Criterion (pre-registered) | Result | Verdict |
+  |---|---|---|
+  | `JEPA-1` mean tick `<= 1.0 ms` | `0.66–0.72 ms` (max `9–27 ms`) | PASS |
+  | Compiled-skill mean `<= 5 µs` | clean/surprise `2.6–2.9 µs`; **pain `45.8 µs`, overload `13.5 µs`** | **FAIL (2/6 runs)** |
+  | Max RSS `<= 32 MiB` | `16.4–16.5 MiB` (`45.0 MiB` before the streamed bank load) | PASS |
+  | No GPU driver | `0` AGX/IOGPU mappings | PASS |
+  | NMIs: `>= 1` per script, `0` clean | pain `102` `PainSpike`, overload `102` `OverloadPain`, surprise `101` `PredictionSurpriseSpike`, clean `0` | PASS |
+  | `0` weight writes | checksums unchanged, all runs | PASS |
+- **Reading of the failure:** each failing run holds one multi-ms stall (`21.7 ms`, `5.5 ms` max) in a `~3 µs` computation over ~500 ticks; the timed span (`infer` + safety filter) holds no lock, so this is OS preemption of an unpinned, non-real-time thread, which a mean over 500 samples cannot absorb. Not re-run until it passes; the pre-registered criterion stands as failed. Proposed follow-up (to be pre-registered before measuring): report median/p99 over `>= 5,000` ticks, or pin a QoS class on macOS.
+- **Tests on this Mac:** `system1`/`jepa1`/`reactive`/`daemon` unit tests pass except two that fail identically with the change stashed (`curriculum_stream_interleaves_…` item-count timing, `daemon_ipc_supports_repeated_attach_detach_…`); daemon/MCP socket tests need a short `TMPDIR` on macOS (`SUN_LEN`).
+- **Verdict:** **Implemented; 5/6 gate criteria pass; compiled-skill mean-latency criterion failed.** README "Reactive" row left *Planned* pending that decision.

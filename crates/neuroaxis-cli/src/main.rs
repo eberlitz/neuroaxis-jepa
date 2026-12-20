@@ -32,6 +32,7 @@ fn main() -> ExitCode {
         "eval" => runtime::run_eval(rest),
         "soak" => dispatch_soak(rest),
         "body-bridge" => runtime::run_body_bridge(rest),
+        "reactive" => runtime::run_reactive(rest),
         "doctor" => runtime::run_doctor(),
         "pack" => pack::run_pack(rest),
         "train" => dispatch_train(rest),
@@ -204,6 +205,7 @@ fn print_usage() {
     println!("  eval         Leak-free comparative cognitive scorecard (--session, --full, --mujoco, --compare)");
     println!("  soak         Autonomous stability soak (`soak live` [default] | `soak wal`)");
     println!("  body-bridge  Live UDP/JSON sensor-motor bridge for external hardware/simulators");
+    println!("  reactive     M77 System-1-only CPU reflex loop, no S2/GPU (--session, --seconds, --hz, --script clean|pain|overload|surprise)");
     println!("  doctor       Verify Vulkan GPU (wgpu), autodiff, and device health");
     println!("  pack         Create, inspect, or unpack checkpoints + session tarball (create|unpack|inspect)");
     println!();
