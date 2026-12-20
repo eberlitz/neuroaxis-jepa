@@ -198,13 +198,16 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Status:** Completed (`D-069`). `data/eval/locomo/locomo10.json` (`CC BY-NC 4.0`, eval-only, `10` convs / `1,986` QA items; `4` skipped with empty evidence/text). Strictly read-only LLM-free evidence-turn recall@k: **`R@1 29.5%`, `R@5 51.4%`, `R@10 58.4%`, `Full@5 41.1%`** (`n=1,536` non-adv; `1h 42.2%`, `temp 57.9%`, `open 21.7%`, `mh 55.3%`, `adv 52.5%`). Session hash identical before/after (`a088c231…`). Answer-key label-error caveat noted in README (GitHub Issue #30).
 - **Depends on:** none. **Cost:** CPU, read-only.
 
-### Milestone 73 — Full-Recipe CC3M+VG Re-run vs Flickr-Only Control *(Planned — `D-061` follow-up A)*
+### Milestone 73 — Full-Recipe CC3M+VG Re-run vs Flickr-Only Control *(Completed — Negative / Null Result, Frozen Weights Kept — `D-087`)*
 - **Why:** The only large-corpus vision run was Stage-1-only, skipped M28 NegCLIP co-alignment, overwrote the old checkpoint, and is confounded (COCO `R@1 1.90 -> 1.70`, SugarCrepe `61.66 -> 61.17`). Encoder quality bounds `M66`'s cycle gate.
-- **Step 0:** back up (`data/checkpoints_prev/`); re-measure COCO `R@1/5/10` (full `n=1000`, README basis), SugarCrepe, ESC-50, SpeechCmd, PIQA, CSQA, `quar_leaks`, `BWT`.
-- **Scope:** `train encoders --max-cc3m 25000 --max-vg 25000` **with** co-alignment vs control `--max-cc3m 0 --max-vg 0` (Flickr-only, same epochs/seed/total steps), `>= 2` seeds per arm; COCO-val dHash dedup stays on. Corpus selection follows `D-067`: run the permissive variant (corpora tiered Permissive in `docs/DATA_LICENSES.md`) first; CC3M/VG arms only if their tier allows, otherwise they become a research-tier comparison under the `M76b` wall rule.
-- **Verification gate:** adopt only if COCO `R@5` and SugarCrepe do not regress vs control (`>= +0.5 pp`, or noise-equal with CI over the seeds; margin pre-registered in `docs/JOURNAL.md`) and guardrails clean (`quar_leaks=0`, rollbacks `0`); else keep control and log the negative result.
-- **Depends on:** `M76a`. **Cost:** ~2.7 GPU-h total (~40 min/arm/seed), `< 2.5 GiB`.
-- **Literature to check in Step 0:** `arXiv:2610.24681` (*MM-LeJEPA*: correlated Gaussian regularization for multimodal JEPAs, vs `Sub-JEPA SIGReg`).
+- **Status:** Completed (`D-087`). Verified `MM-LeJEPA` (`arXiv:2610.24681`, `R-253`). Added `--seed`, `--vision-corpus auto|permissive|flickr`, `--reuse-audio`, `--out-dir` (`train encoders`), and `--checkpoints-dir` (`eval`). Raw VG images were removed during `D-067` cleanup (`docs/DATA_LICENSES.md` §5.4), so VG image pairs = `0` (`region_descriptions.json` reserved for `M74`). Controlled 2-seed (`42`, `108`) full-recipe GPU A/B (`16` Stage-1 + `8` Stage-2 co-align epochs, `--reuse-audio`, `COCO val2017` dHash dedup, `rollbacks=0`, `quar_leaks=0`, `Composite 100.0`):
+  - **Step-0 Frozen:** COCO `R@1 1.80% / R@5 7.30% / R@10 11.70%`, SugarCrepe `60.88%`, ESC-50 `64.50%`, SpeechCmd `93.08%`.
+  - **Arm B (Permissive: `PD12M+Open Images` → `DOCCI+5k`, mean):** COCO `R@1 1.30% / R@5 4.90% / R@10 8.60%`, SugarCrepe `57.58%`, ESC-50 `60.63%`, SpeechCmd `91.97%` (*below margin on both seeds; triggers `M76b` wall rule*).
+  - **Arm A (Flickr30k Control, mean):** COCO `R@1 2.10% / R@5 6.90% / R@10 11.60%`, SugarCrepe `61.21%`, ESC-50 `59.88%`, SpeechCmd `92.35%`.
+  - **Arm C (Research-Tier: `Flickr30k+25k CC3M`, mean):** COCO `R@1 1.90% / R@5 6.30% / R@10 10.35%`, SugarCrepe `61.27%`, ESC-50 `59.88%`, SpeechCmd `92.27%` (*no gain over Arm A; `-0.60 pp` COCO `R@5`, `-1.25 pp` `R@10`, `-4.62 pp` ESC-50 vs Step-0*).
+  - All candidate checkpoints saved under `data/checkpoints_research/m73_arm_{a,b,c}_s{42,108}/`. Frozen `data/checkpoints/` SHA-256 hashes verified unchanged (`fada859f…`, `d3939c3f…`, `78d36da2…`); `README.md` leaderboard unchanged.
+- **Verification gate:** `clippy` clean; full workspace tests PASS (`+2` new `m73_` tests); `eval --session data/sessions/live` `Composite 100.0`.
+- **Depends on:** `M76a`. **Cost:** ~3.7 GPU-h total (6 runs across 3 arms × 2 seeds on `rocm-dev`).
 
 ### Milestone 74 — Visual Genome Triple Ingestion *(Planned — `D-061` follow-up B)*
 - **Why:** Relational grounding for SugarCrepe/`spatial_rel` without new weights.

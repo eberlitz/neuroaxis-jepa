@@ -1549,6 +1549,7 @@ pub struct EncoderTrainConfig {
     pub lambda_corr_sigreg: f32,
     pub target_rho: f32,
     pub sigreg_slices: usize,
+    pub seed: u64,
 }
 
 impl Default for EncoderTrainConfig {
@@ -1564,6 +1565,7 @@ impl Default for EncoderTrainConfig {
             lambda_corr_sigreg: 0.15,
             target_rho: 0.78,
             sigreg_slices: 32,
+            seed: 42,
         }
     }
 }
@@ -2399,6 +2401,7 @@ pub struct CoAlignConfig {
     pub target_rho: f32,
     pub sigreg_slices: usize,
     pub max_anchor_drift: f32,
+    pub seed: u64,
 }
 
 impl Default for CoAlignConfig {
@@ -2416,6 +2419,7 @@ impl Default for CoAlignConfig {
             target_rho: 0.78,
             sigreg_slices: 32,
             max_anchor_drift: 0.08,
+            seed: 42,
         }
     }
 }
@@ -3847,7 +3851,7 @@ pub fn train_vision_encoder_u8(
     let ce = CrossEntropyLossConfig::new().init(&train_device);
 
     let mut order: Vec<usize> = (0..train_samples.len()).collect();
-    let mut rng = 0x9e37_79b9_2828_5678u64;
+    let mut rng = cfg.seed ^ 0x9e37_79b9_2828_5678u64;
     let mut step_counter = 0u64;
     let mut reports = Vec::with_capacity(cfg.epochs);
     let scale_target = (dim as f32).sqrt();
@@ -4669,7 +4673,7 @@ pub fn coalign_multimodal_encoders_m28(
     let mut esc_order: Vec<usize> = (0..esc_train.len()).collect();
     let mut sp_order: Vec<usize> = (0..speech_train.len()).collect();
     let mut anc_order: Vec<usize> = (0..anchor_glosses.len().min(anchor_targets.len())).collect();
-    let mut rng = 0xc0a1_2828_2026_512du64;
+    let mut rng = cfg.seed ^ 0xc0a1_2828_2026_512du64;
     let mut step_counter = 0u64;
     let mut epoch_reports = Vec::with_capacity(cfg.epochs);
 
@@ -5672,5 +5676,32 @@ mod tests {
             .expect("vec f32");
         assert_eq!(out.len(), 64);
         assert!(out.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn m73_encoder_and_coalign_configs_support_custom_seeds() {
+        let enc_default = EncoderTrainConfig::default();
+        assert_eq!(enc_default.seed, 42);
+        let enc_custom = EncoderTrainConfig {
+            seed: 108,
+            ..enc_default
+        };
+        assert_eq!(enc_custom.seed, 108);
+
+        let co_default = CoAlignConfig::default();
+        assert_eq!(co_default.seed, 42);
+        let co_custom = CoAlignConfig {
+            seed: 108,
+            ..co_default
+        };
+        assert_eq!(co_custom.seed, 108);
+        assert_ne!(
+            enc_default.seed ^ 0x9e37_79b9_2828_5678u64,
+            enc_custom.seed ^ 0x9e37_79b9_2828_5678u64
+        );
+        assert_ne!(
+            co_default.seed ^ 0xc0a1_2828_2026_512du64,
+            co_custom.seed ^ 0xc0a1_2828_2026_512du64
+        );
     }
 }

@@ -50,6 +50,7 @@ pub struct EvalConfig {
     pub plan_steps: usize,
     pub data_root: PathBuf,
     pub benchmarks_dir: PathBuf,
+    pub checkpoints_dir: Option<PathBuf>,
     pub max_coco_test: usize,
     pub max_esc50_test: usize,
     pub max_speech_cmd_per_class: usize,
@@ -72,6 +73,7 @@ impl Default for EvalConfig {
             plan_steps: 45,
             data_root: PathBuf::from("data"),
             benchmarks_dir: neuroaxis_ingest::resolve_eval_dir(Path::new("data")),
+            checkpoints_dir: None,
             max_coco_test: 100,
             max_esc50_test: 100,
             max_speech_cmd_per_class: 10,
@@ -1386,7 +1388,10 @@ pub fn run_cognitive_eval(
     };
 
     let infer_device = engine.device().clone().without_autodiff();
-    let ckpt_dir = cfg.data_root.join("checkpoints");
+    let ckpt_dir = cfg
+        .checkpoints_dir
+        .clone()
+        .unwrap_or_else(|| cfg.data_root.join("checkpoints"));
     let eval_coco_dir = neuroaxis_ingest::resolve_eval_coco_dir(&cfg.data_root);
     let eval_esc50_dir = neuroaxis_ingest::resolve_eval_esc50_dir(&cfg.data_root);
     let eval_speechcmd_dir = neuroaxis_ingest::resolve_eval_speechcmd_dir(&cfg.data_root);
@@ -1688,7 +1693,7 @@ pub fn run_cognitive_eval(
                     grounding_model.as_ref(),
                     contextual_text.as_ref(),
                     eval_word_lookup.as_ref(),
-                    &cfg.data_root.join("checkpoints"),
+                    &ckpt_dir,
                     &cfg.benchmarks_dir,
                     &eval_coco_dir,
                     &infer_device,
@@ -4443,6 +4448,18 @@ mod tests {
 
         let all = select_stratified_esc50(&clips, usize::MAX);
         assert_eq!(all.len(), 400);
+    }
+
+    #[test]
+    fn m73_eval_config_checkpoints_dir_defaults_none_and_overrides() {
+        let def = EvalConfig::default();
+        assert!(def.checkpoints_dir.is_none());
+        let custom_dir = PathBuf::from("data/checkpoints_research/m73_test");
+        let ovr = EvalConfig {
+            checkpoints_dir: Some(custom_dir.clone()),
+            ..def
+        };
+        assert_eq!(ovr.checkpoints_dir, Some(custom_dir));
     }
 }
 

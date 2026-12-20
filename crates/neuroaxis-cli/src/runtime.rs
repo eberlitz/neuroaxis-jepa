@@ -2377,6 +2377,7 @@ pub(crate) fn run_eval(args: &[String]) -> Result<(), String> {
     let benchmarks_dir = parse_string_flag(args, "--benchmarks-dir")?
         .map(PathBuf::from)
         .unwrap_or_else(|| neuroaxis_ingest::resolve_eval_dir(&data_root));
+    let checkpoints_dir = parse_string_flag(args, "--checkpoints-dir")?.map(PathBuf::from);
     let max_sugarcrepe_override = parse_string_flag(args, "--max-sugarcrepe")?
         .map(|s| {
             s.parse::<usize>()
@@ -2436,6 +2437,7 @@ pub(crate) fn run_eval(args: &[String]) -> Result<(), String> {
         plan_steps,
         data_root: data_root.clone(),
         benchmarks_dir,
+        checkpoints_dir,
         ..EvalConfig::default()
     };
     if full {

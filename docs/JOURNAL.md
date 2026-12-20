@@ -578,3 +578,42 @@
 - **Licence audit (`D-067` rules, project `Apache-2.0 OR MIT`):** training-eligible permissive = **MASSIVE** (`CC BY 4.0`) and **oasst1** (`Apache-2.0`). Eval-only = **FaithDial**, **QuAC**, **FaQuAD** (permissive declared, but `CC BY-SA` Wikipedia-derived text), **CoQA** (mixed `CC BY-SA` + MSR-LA), **DailyDialog** (`CC BY-NC-SA 4.0`). Excluded entirely: SwDA (`CC BY-NC-SA 3.0`), PersonaChat (no data licence found), MKQA (`CC BY-SA 3.0`, pending SA decision), SQuAD-pt (conflicting translations of `CC BY-SA` SQuAD). Rows added to `docs/DATA_LICENSES.md`.
 - **Roadmap changes:** `M98` names MASSIVE as its permissive real-utterance source (corrections/follow-ups stay code-generated synthetic); `M99` drops `DailyDialog` from training in favour of short-turn `oasst1` (Invariant 2: decoder must verbalise slots, not answer from its weights); `M97` `bench dialogue` adds eval-only external sets; `M98` *Why* now also cites the literal `"o que é "` matchers in `qa.rs:859-860,1128-1129`.
 - **Open:** `oasst1` `PT` message count; Wizard of Wikipedia licence; no permissive corpus with conversational correction/complaint act labels (expect a documented wall before any research-tier `DailyDialog` comparison). Not legal advice.
+
+### D-087 — Milestone 73: Full-Recipe Vision Corpus Re-run vs Flickr Control (`VISION-0`, `D-061` follow-up A) *(2026-12-20)*
+- **Literature Check (`docs/REFERENCES.md`):**
+  - Added **`R-253`**: Bai et al., *MM-LeJEPA: Correlated Gaussian Regularization for Multimodal Joint-Embedding Predictive Architectures* (`arXiv:2610.24681`, Oct 2026) — extends unimodal isotropic `SIGReg` to correlated Gaussian regularization across separate modality encoders without contrastive negatives, decoders, or momentum teachers.
+- **Visual Genome Raw Images Disclosure:**
+  - `data/train/visual_genome/` contains only `region_descriptions.json` (`region_descriptions.json.zip`); raw VG images were intentionally removed during the `2026-12-19` `D-067` cleanup (`docs/DATA_LICENSES.md` §5.4). VG image pairs = **`0`** (`region_descriptions.json` reserved for `M74`).
+- **Code Infrastructure Added (zero breaking changes, `2` new `m73_` unit tests PASS):**
+  - `EncoderTrainConfig.seed` & `CoAlignConfig.seed` (`crates/neuroaxis-workspace/src/neural_encoders.rs`, default `42`).
+  - `EvalConfig.checkpoints_dir` (`crates/neuroaxis-workspace/src/eval.rs`, default `None`) + CLI `--checkpoints-dir <PATH>` (`crates/neuroaxis-cli/src/runtime.rs`).
+  - `train encoders` flags (`crates/neuroaxis-cli/src/train.rs`): `--vision-corpus auto|permissive|flickr`, `--seed <u64>`, `--reuse-audio`, `--out-dir <PATH>`.
+- **Frozen Step-0 Backup & SHA-256 (`data/checkpoints_prev/m73_step0_*.bpk`):**
+  - `grounding_512d.bpk`: `fada859fd689ad0e63c826ac6d8352d5cc78b0ba2edc9617e179523e1bde0b7b`
+  - `vision_encoder_512d.bpk`: `d3939c3f5c275bbaae8f8f37b317cb5b5379261129f1637376ff488b51367547`
+  - `audio_encoder_512d.bpk`: `78d36da2347416e90f38cefe44c0fa71f19b21cc8550775dadfdcf5c7473e5ee`
+- **Pre-Registered Adoption Gate (set BEFORE any training run; `D-067` permissive-first):**
+  - Mean COCO `R@5` (2 seeds) `>= Arm A + 0.5 pp` AND `>= Step0 - 0.5 pp` (`>= 6.80%`), AND
+  - Mean SugarCrepe overall (2 seeds) `>= Arm A - 0.5 pp` AND `>= Step0 - 0.5 pp` (`>= 60.38%`), AND
+  - ESC-50 Fold-5 and SpeechCmd regress `<= 2.0 pp` vs Step-0, `quar_leaks=0`, `rollbacks=0`, `BWT>=0.0%`, `Composite=100.0`.
+- **Controlled 2-Seed GPU A/B (`AMD Radeon 8060S` via `rocm-dev`, `16` Stage-1 + `8` Stage-2 co-align epochs, `--reuse-audio`, `COCO val2017` dHash dedup `5,000` hashes, `rollbacks=0` across all 6 runs):**
+  | Arm / Seed | Stage-1 / Stage-2 Pairs | Anchor Cos | Wall Time | COCO R@1 | COCO R@5 | COCO R@10 | SugarCrepe | ESC-50 (`n=400`) | SpeechCmd (`n=11005`) | `quar_leaks` |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+  | **Step-0 Frozen** | — | — | — | `1.80%` | `7.30%` | `11.70%` | `60.88%` | `64.50%` | `93.08%` | `0` |
+  | Arm B (Permissive) `s42` | `43,896 / 14,647` | `0.9727` | `~37m` | `1.10%` | `4.80%` | `8.90%` | `57.44%` | `61.25%` | `91.78%` | `0` |
+  | Arm B (Permissive) `s108` | `43,896 / 14,647` | `0.9712` | `~37m` | `1.50%` | `5.00%` | `8.30%` | `57.72%` | `60.00%` | `92.15%` | `0` |
+  | **Arm B Mean** | — | `0.9720` | — | **`1.30%`** | **`4.90%`** | **`8.60%`** | **`57.58%`** | **`60.63%`** | **`91.97%`** | **`0`** |
+  | Arm A (Flickr Ctrl) `s42` | `23,000 / 24,000` | `0.9798` | `30m31s` | `2.00%` | `6.80%` | `11.20%` | `61.38%` | `59.75%` | `92.29%` | `0` |
+  | Arm A (Flickr Ctrl) `s108` | `23,000 / 24,000` | `0.9799` | `30m31s` | `2.20%` | `7.00%` | `12.00%` | `61.03%` | `60.00%` | `92.41%` | `0` |
+  | **Arm A Mean** | — | `0.9799` | — | **`2.10%`** | **`6.90%`** | **`11.60%`** | **`61.21%`** | **`59.88%`** | **`92.35%`** | **`0`** |
+  | Arm C (Flickr+25k CC3M) `s42` | `48,000 / 24,000` | `0.9795` | `45m01s` | `2.10%` | `6.90%` | `10.40%` | `61.73%` | `60.00%` | `92.24%` | `0` |
+  | Arm C (Flickr+25k CC3M) `s108` | `48,000 / 24,000` | `0.9802` | `45m01s` | `1.70%` | `5.70%` | `10.30%` | `60.81%` | `59.75%` | `92.30%` | `0` |
+  | **Arm C Mean** | — | `0.9799` | — | **`1.90%`** | **`6.30%`** | **`10.35%`** | **`61.27%`** | **`59.88%`** | **`92.27%`** | **`0`** |
+- **Step-0 Full Baseline Extras (`1354.24s`):** `Suite J Macro=34.3%` (`PIQA=55.3%`, `CSQA=27.4%`, `WinoG=51.8%`, `ARC-E=41.1%`, `ARC-C=19.4%`, `MMLU-Pro=10.7%`), `BWT=+0.0%`, `prov_leaks=0`, `Composite=100.0 / 100.0`. All 6 candidate evals returned `Composite=100.0 / 100.0`, `quar_leaks=0`, `prov_leaks=0`.
+- **Note on ROCm Teardown:** `rocm-dev` runs hung inside ROCm destructor teardown after printing `Post-CoAlign Internal Val Audio:`; Arm B runs flushed all checkpoints cleanly before `timeout` (`RC=124`), and Arm A/C used a post-completion teardown wrapper (`RC=0`).
+- **Frozen SHA-256 Verified Unchanged:** `grounding_512d.bpk` (`fada859f…`), `vision_encoder_512d.bpk` (`d3939c3f…`), `audio_encoder_512d.bpk` (`78d36da2…`).
+- **Final Verdict:** **Completed — Negative / Null Result (Frozen Weights Kept).**
+  - **Arm B (Permissive: `PD12M + Open Images` → `DOCCI + 5k`)** fell below margin on both seeds (`-2.00 pp` COCO `R@5`, `-3.63 pp` SugarCrepe vs Arm A; `-3.87 pp` ESC-50 vs Step-0), triggering the `D-067` / `M76b` wall rule.
+  - **Arm C (Research-Tier: `Flickr30k + 25k CC3M`)** showed no gain over the matched Flickr control (`-0.60 pp` COCO `R@5`, `-1.25 pp` COCO `R@10`, `+0.06 pp` SugarCrepe flat; `-4.62 pp` ESC-50 vs Step-0).
+  - **Arm A (Flickr Control)** matched/slightly improved COCO `R@1` (`+0.30 pp`) and SugarCrepe (`+0.33 pp`) vs Step-0, but regressed ESC-50 (`-4.62 pp`) and COCO `R@5` (`-0.40 pp`) under `--reuse-audio` Stage-2 co-alignment.
+  - All candidate weights kept under `data/checkpoints_research/m73_arm_{a,b,c}_s{42,108}/`. `README.md` leaderboard unchanged.

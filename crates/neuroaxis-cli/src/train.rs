@@ -1074,14 +1074,37 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
     let max_speech_per_class = parse_usize_flag(args, "--max-speech-per-class", 250)?;
     let audio_only = args.iter().any(|a| a == "--audio-only");
     let vision_only = args.iter().any(|a| a == "--vision-only");
+    let reuse_audio = args.iter().any(|a| a == "--reuse-audio");
+    let seed = parse_string_flag(args, "--seed")?
+        .map(|s| {
+            s.parse::<u64>()
+                .map_err(|e| format!("invalid integer for --seed: {e}"))
+        })
+        .transpose()?
+        .unwrap_or(42);
+    let vision_corpus = parse_string_flag(args, "--vision-corpus")?
+        .unwrap_or_else(|| "auto".to_string());
+    if !matches!(vision_corpus.as_str(), "auto" | "permissive" | "flickr") {
+        return Err(format!(
+            "invalid --vision-corpus '{vision_corpus}': expected auto|permissive|flickr"
+        ));
+    }
+    let out_dir = parse_string_flag(args, "--out-dir")?.map(PathBuf::from);
 
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
     let datasets_dir = neuroaxis_ingest::resolve_train_dir(&data_root);
     let ckpt_dir = data_root.join("checkpoints");
     let ground_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
-    let vision_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
     let audio_ckpt = ckpt_dir.join(ckpt_name("audio_encoder", DEFAULT_CONCEPT_DIM));
+    let save_dir = out_dir.clone().unwrap_or_else(|| ckpt_dir.clone());
+    if out_dir.is_some() {
+        fs::create_dir_all(&save_dir)
+            .map_err(|e| format!("failed creating --out-dir '{}': {e}", save_dir.display()))?;
+    }
+    let save_ground_ckpt = save_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let save_vision_ckpt = save_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
+    let save_audio_ckpt = save_dir.join(ckpt_name("audio_encoder", DEFAULT_CONCEPT_DIM));
 
     if !ground_ckpt.is_file() {
         return Err(format!(
@@ -1108,29 +1131,49 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
         let coco_val_dir = data_root.join("eval").join("coco2017").join("val2017");
         let coco_val_hashes = compute_coco_val_dhashes(&coco_val_dir);
 
-        // Permissive-only corpus (`D-067`, `M76b`): when `data/train/permissive_vision/` exists it
-        // replaces the non-commercial Flickr30k data. Stage 1 trains on its breadth split
-        // (PD12M + Open Images); Stage 2 co-alignment reads DOCCI plus a Stage-1 sample.
-        let permissive = PermissiveVisionDataset::load(&datasets_dir, &coco_val_hashes)
-            .map_err(|e| format!("permissive vision load failed: {e}"))?;
-        let use_permissive = !permissive.stage1.is_empty();
-        let (flickr, stage1_recs) = if use_permissive {
-            println!(
-                "Permissive vision corpus: {} Stage-1 + {} Stage-2 (DOCCI) pairs; Flickr30k not used.",
-                permissive.stage1.len(),
-                permissive.stage2.len()
-            );
-            let mut stage2 = permissive.stage2.clone();
-            stage2.extend(permissive.stage1.iter().take(5000).cloned());
-            (
-                Flickr30kDataset { train: stage2, val: Vec::new(), test: Vec::new() },
-                permissive.stage1,
-            )
-        } else {
+        // Permissive-only corpus (`D-067`, `M76b`): when `--vision-corpus permissive` or
+        // `--vision-corpus auto` with `data/train/permissive_vision/` present, it replaces the
+        // non-commercial Flickr30k data. `--vision-corpus flickr` forces the Flickr30k control.
+        let (flickr, stage1_recs, use_permissive) = if vision_corpus == "flickr" {
             let fl = Flickr30kDataset::load(&datasets_dir, max_flickr, 1014, 1000)
                 .map_err(|e| format!("Flickr30k load failed: {e}"))?;
             let recs = fl.train.clone();
-            (fl, recs)
+            println!(
+                "Vision corpus mode=flickr (seed={seed}): {} train / {} val / {} test pairs.",
+                fl.train.len(),
+                fl.val.len(),
+                fl.test.len()
+            );
+            (fl, recs, false)
+        } else {
+            let permissive = PermissiveVisionDataset::load(&datasets_dir, &coco_val_hashes)
+                .map_err(|e| format!("permissive vision load failed: {e}"))?;
+            let use_perm = !permissive.stage1.is_empty();
+            if vision_corpus == "permissive" && !use_perm {
+                return Err(
+                    "--vision-corpus permissive requested, but data/train/permissive_vision/ yielded 0 Stage-1 pairs"
+                        .to_string(),
+                );
+            }
+            if use_perm {
+                println!(
+                    "Permissive vision corpus (mode={vision_corpus}, seed={seed}): {} Stage-1 + {} Stage-2 (DOCCI) pairs; Flickr30k not used.",
+                    permissive.stage1.len(),
+                    permissive.stage2.len()
+                );
+                let mut stage2 = permissive.stage2.clone();
+                stage2.extend(permissive.stage1.iter().take(5000).cloned());
+                (
+                    Flickr30kDataset { train: stage2, val: Vec::new(), test: Vec::new() },
+                    permissive.stage1,
+                    true,
+                )
+            } else {
+                let fl = Flickr30kDataset::load(&datasets_dir, max_flickr, 1014, 1000)
+                    .map_err(|e| format!("Flickr30k load failed: {e}"))?;
+                let recs = fl.train.clone();
+                (fl, recs, false)
+            }
         };
         let mut flickr_train_pairs = encode_flickr_u8_pairs(&grounding_model, &stage1_recs, &infer_device)?;
         drop(stage1_recs);
@@ -1166,12 +1209,11 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
         }
 
         println!(
-            "Vision train ready in {:.2}s: {} total train pairs ({} Flickr + CC3M/VG) / {} val / {} test photos (ZERO COCO val images).",
+            "Vision train ready in {:.2}s: corpus={vision_corpus} (permissive={use_permissive}) seed={seed} stage1_pairs={} stage2_pairs={} out_dir={} (ZERO COCO val images).",
             t_fl.elapsed().as_secs_f64(),
             flickr_train_pairs.len(),
             flickr.train.len(),
-            flickr.val.len(),
-            flickr.test.len()
+            save_dir.display()
         );
 
         let vis_cfg = EncoderTrainConfig {
@@ -1179,9 +1221,10 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
             batch_size: 128,
             max_lr: 2.8e-3,
             min_lr: 2.0e-4,
+            seed,
             ..EncoderTrainConfig::default()
         };
-        train_device.seed(42);
+        train_device.seed(seed);
         let vis_init = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &train_device);
         println!(
             "\n=== M28 Stage 1 VisionEncoder{DEFAULT_CONCEPT_DIM} on Flickr30k ({vision_epochs} epochs) ==="
@@ -1212,17 +1255,21 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("M28 vision training failed: {e}"))?;
         drop(flickr_train_pairs);
         drop(flickr_val_pairs);
-        backup_existing_checkpoint(&data_root, &vision_ckpt);
+        if out_dir.is_none() {
+            backup_existing_checkpoint(&data_root, &save_vision_ckpt);
+        }
         vis_trained
-            .save_checkpoint(&vision_ckpt)
+            .save_checkpoint(&save_vision_ckpt)
             .map_err(|e| format!("save vision encoder failed: {e}"))?;
-        let bak_dir = data_root.join("checkpoints_pre_m41_backup");
-        let _ = fs::create_dir_all(&bak_dir);
-        let _ = fs::copy(
-            &vision_ckpt,
-            bak_dir.join(format!("vision_encoder_{DEFAULT_CONCEPT_DIM}d.bpk")),
-        );
-        println!("Saved Stage 1 VisionEncoder{DEFAULT_CONCEPT_DIM}: {}", vision_ckpt.display());
+        if out_dir.is_none() {
+            let bak_dir = data_root.join("checkpoints_pre_m41_backup");
+            let _ = fs::create_dir_all(&bak_dir);
+            let _ = fs::copy(
+                &save_vision_ckpt,
+                bak_dir.join(format!("vision_encoder_{DEFAULT_CONCEPT_DIM}d.bpk")),
+            );
+        }
+        println!("Saved Stage 1 VisionEncoder{DEFAULT_CONCEPT_DIM}: {}", save_vision_ckpt.display());
         if vision_only {
             return Ok(());
         }
@@ -1281,51 +1328,68 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
         all_audio_glosses.len()
     );
 
-    let aud_cfg = EncoderTrainConfig {
-        epochs: audio_epochs,
-        batch_size: 128,
-        max_lr: 2.5e-3,
-        min_lr: 1.0e-4,
-        temperature_inv: 32.0,
-        ..EncoderTrainConfig::default()
+    let aud_trained = if reuse_audio && !audio_only {
+        if !audio_ckpt.is_file() {
+            return Err(format!(
+                "--reuse-audio requested, but missing audio checkpoint '{}'",
+                audio_ckpt.display()
+            ));
+        }
+        println!("Reusing frozen AudioEncoder{DEFAULT_CONCEPT_DIM}: {}", audio_ckpt.display());
+        NeuralAudioEncoder::new(DEFAULT_CONCEPT_DIM, &infer_device)
+            .load_checkpoint(&audio_ckpt)
+            .map_err(|e| format!("failed to load audio checkpoint: {e}"))?
+    } else {
+        let aud_cfg = EncoderTrainConfig {
+            epochs: audio_epochs,
+            batch_size: 128,
+            max_lr: 2.5e-3,
+            min_lr: 1.0e-4,
+            temperature_inv: 32.0,
+            seed,
+            ..EncoderTrainConfig::default()
+        };
+        train_device.seed(108);
+        let aud_init = NeuralAudioEncoder::new(DEFAULT_CONCEPT_DIM, &train_device);
+        println!(
+            "\n=== M50 Stage 1 Joint BC-ResNet AudioEncoder{DEFAULT_CONCEPT_DIM} ({audio_epochs} epochs, 25/75 Mixup ESC-50 + SpeechCmd) ==="
+        );
+        let (trained, _) = train_audio_encoder_joint(
+            aud_init,
+            &esc_enc.train,
+            &sc_train_samples,
+            &esc_enc.test,
+            &sc_test_samples,
+            &all_audio_embs,
+            esc_num,
+            &aud_cfg,
+            &gpu_device,
+            |r| {
+                if r.epoch == 1 || r.epoch % 2 == 0 || r.epoch == audio_epochs {
+                    println!(
+                        "Audio Ep {:02}/{:02} | loss={:.4} (ce={:.4}, pred={:.4}, sig={:.4}) | joint_val_Top1={:.1}% cos={:.3} | {:.2}s",
+                        r.epoch,
+                        audio_epochs,
+                        r.train_loss,
+                        r.train_contrastive,
+                        r.train_pred_align,
+                        r.train_sigreg,
+                        r.val_metric_top1 * 100.0,
+                        r.val_mean_pos_cos,
+                        r.elapsed_secs
+                    );
+                }
+            },
+        )
+        .map_err(|e| format!("M28 joint audio training failed: {e}"))?;
+        if out_dir.is_none() {
+            backup_existing_checkpoint(&data_root, &save_audio_ckpt);
+        }
+        trained
+            .save_checkpoint(&save_audio_ckpt)
+            .map_err(|e| format!("save audio encoder failed: {e}"))?;
+        trained
     };
-    train_device.seed(108);
-    let aud_init = NeuralAudioEncoder::new(DEFAULT_CONCEPT_DIM, &train_device);
-    println!(
-        "\n=== M50 Stage 1 Joint BC-ResNet AudioEncoder{DEFAULT_CONCEPT_DIM} ({audio_epochs} epochs, 25/75 Mixup ESC-50 + SpeechCmd) ==="
-    );
-    let (aud_trained, _) = train_audio_encoder_joint(
-        aud_init,
-        &esc_enc.train,
-        &sc_train_samples,
-        &esc_enc.test,
-        &sc_test_samples,
-        &all_audio_embs,
-        esc_num,
-        &aud_cfg,
-        &gpu_device,
-        |r| {
-            if r.epoch == 1 || r.epoch % 2 == 0 || r.epoch == audio_epochs {
-                println!(
-                    "Audio Ep {:02}/{:02} | loss={:.4} (ce={:.4}, pred={:.4}, sig={:.4}) | joint_val_Top1={:.1}% cos={:.3} | {:.2}s",
-                    r.epoch,
-                    audio_epochs,
-                    r.train_loss,
-                    r.train_contrastive,
-                    r.train_pred_align,
-                    r.train_sigreg,
-                    r.val_metric_top1 * 100.0,
-                    r.val_mean_pos_cos,
-                    r.elapsed_secs
-                );
-            }
-        },
-    )
-    .map_err(|e| format!("M28 joint audio training failed: {e}"))?;
-    backup_existing_checkpoint(&data_root, &audio_ckpt);
-    aud_trained
-        .save_checkpoint(&audio_ckpt)
-        .map_err(|e| format!("save audio encoder failed: {e}"))?;
 
     let (e_t1, e_t5, e_cos) = evaluate_audio_subset(
         &aud_trained,
@@ -1353,7 +1417,7 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
         s_cos
     );
     if audio_only {
-        println!("Saved BC-ResNet AudioEncoder{DEFAULT_CONCEPT_DIM}: {}", audio_ckpt.display());
+        println!("Saved BC-ResNet AudioEncoder{DEFAULT_CONCEPT_DIM}: {}", save_audio_ckpt.display());
         return Ok(());
     }
     let (Some(flickr), Some(vis_trained)) = (flickr_opt, vis_trained_opt) else {
@@ -1400,6 +1464,7 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
             temperature_inv: 18.0,
             lambda_anchor: 1.8,
             max_anchor_drift: 0.07,
+            seed,
             ..CoAlignConfig::default()
         };
         println!(
@@ -1442,17 +1507,19 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
             );
         } else {
             grounding_model.definition = co_def;
-            backup_existing_checkpoint(&data_root, &ground_ckpt);
-            backup_existing_checkpoint(&data_root, &vision_ckpt);
-            backup_existing_checkpoint(&data_root, &audio_ckpt);
+            if out_dir.is_none() {
+                backup_existing_checkpoint(&data_root, &save_ground_ckpt);
+                backup_existing_checkpoint(&data_root, &save_vision_ckpt);
+                backup_existing_checkpoint(&data_root, &save_audio_ckpt);
+            }
             grounding_model
-                .save_checkpoint(&ground_ckpt)
+                .save_checkpoint(&save_ground_ckpt)
                 .map_err(|e| format!("save co-aligned grounding checkpoint failed: {e}"))?;
             co_vis
-                .save_checkpoint(&vision_ckpt)
+                .save_checkpoint(&save_vision_ckpt)
                 .map_err(|e| format!("save co-aligned vision checkpoint failed: {e}"))?;
             co_aud
-                .save_checkpoint(&audio_ckpt)
+                .save_checkpoint(&save_audio_ckpt)
                 .map_err(|e| format!("save co-aligned audio checkpoint failed: {e}"))?;
 
             let flat_all =
