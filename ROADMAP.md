@@ -216,12 +216,17 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Verification gate:** `clippy` clean; full workspace tests PASS (`+2` new `m74_` tests); `eval --full` `Composite 100.0`.
 - **Depends on:** `M73` (done). **Cost:** CPU-only, `13.6s` ingest + `22m` full eval.
 
-### Milestone 75 — DOCCI Compositional Vision A/B *(Planned)*
+### Milestone 75 — DOCCI Compositional Vision A/B *(Completed — Negative / Mixed Result, Frozen Weights Kept — `D-089`)*
 - **Why:** SugarCrepe `61.2%` / COCO `R@10 11.7%` trail baselines; DOCCI (`R-158`) adds dense spatial/attribute captions with no COCO overlap. `M65c` is the null-result prior.
-- **Step 0:** re-run vision eval on the live checkpoint; check caption length (`~136` words) against the text-encoder context.
-- **Scope:** DOCCI **train split only** (9,647 images; test split never used), opt-in flag with automatic checkpoint backup; same-dataset vs mixed batching is a controlled A/B (no paper supports it); dHash dedup vs COCO val.
-- **Verification gate:** COCO and SugarCrepe do not regress and at least one improves beyond run-to-run noise; else revert via backup.
-- **Depends on:** `M73`. **Cost:** ~7 GB download, a few GPU-min, `< 2 GiB`.
+- **Status:** Completed (`D-089`). Verified `DefinitionProjector` limits (`MAX_TEXT_FEATURES=32`, `MAX_SEQ_TOKENS=24`) against `data/train/permissive_vision/manifest.jsonl` (`9,647` DOCCI **train-split-only** images, `0` non-`train_`, sentence-sliced `cap[0]` mean `19.8w` / `cap[1]` mean `39.3w`). Added `CoAlignBatching` (`Mixed` vs `SameDataset`), `PermissiveVisionDataset::load_docci_train` (hard train-only + `COCO val2017` dHash guard; `coco_val_dhash_excluded=0`), `build_coalign_batch_schedule`, and CLI flags `--reuse-vision`, `--docci`, `--docci-batching mixed|same-dataset`, `--coalign-enc-lr`, `--coalign-text-lr`.
+- **Outcome (seed `42`, `4` Stage-2 co-align epochs, `--reuse-vision --reuse-audio`, `enc_lr=3.0e-4`, `text_lr=8.0e-5`, `rollbacks=0`, `quar_leaks=0`, `Composite 100.0`):**
+  - **Step-0 Frozen:** COCO `R@1 1.80% / R@5 7.30% / R@10 11.70%`, SugarCrepe `60.88%`, ESC-50 `64.50%`, SpeechCmd `93.08%`.
+  - **Arm 0 (Flickr Ctrl, `505s`):** COCO `R@5 6.60% / R@10 12.20%`, SugarCrepe `61.03%`, ESC-50 `59.75%` (`-4.75 pp`).
+  - **Arm A (Flickr+DOCCI Mixed, `706s`):** COCO `R@5 7.70% / R@10 12.60%`, SugarCrepe `59.55%` (`-1.33 pp`), ESC-50 `61.00%` (`-3.50 pp`).
+  - **Arm B (Flickr+DOCCI Same-Dataset, `706s`):** COCO `R@5 7.40% / R@10 13.20%` (`+1.50 pp` vs Step-0, `+1.00 pp` vs Arm 0), SugarCrepe `59.97%` (`-0.91 pp`; `replace_att 54.4% -> 64.5%`, `add_att 50.9% -> 59.3%`, `swap 63.16% -> 54.61%`), ESC-50 `60.00%` (`-4.50 pp`).
+  - Neither Arm A nor Arm B cleared the pre-registered `D-089` gate (failed SugarCrepe `>= 60.58%` and ESC-50 `>= 62.50%`). Frozen `data/checkpoints/` unchanged (SHA-256 verified); candidates kept under `data/checkpoints_research/m75_*`; `README.md` unchanged.
+- **Verification gate:** `clippy` clean; full workspace tests PASS (`+2` new `m75_` tests); `eval --full` `Composite 100.0`.
+- **Depends on:** `M73` (done). **Cost:** ~32 GPU-min on `rocm-dev` (3 arms × `seed=42`).
 
 ### Milestone 76a — Licence & Lineage Audit *(Completed — `D-067`, `docs/DATA_LICENSES.md`)*
 - **Why:** Establish which checkpoints can enter the default publishable permissive pack.

@@ -1059,10 +1059,10 @@ fn encode_flickr_u8_pairs(
 
 pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
     use neuroaxis_workspace::{
-        Cc3mTarDataset, Flickr30kDataset, PermissiveVisionDataset, SpeechCommandsDataset,
-        VisualGenomeDataset,
-        coalign_multimodal_encoders_m28, compute_coco_val_dhashes, evaluate_audio_subset,
-        train_audio_encoder_joint, train_vision_encoder_u8,
+        Cc3mTarDataset, CoAlignBatching, Flickr30kDataset, PermissiveVisionDataset,
+        SpeechCommandsDataset, VisualGenomeDataset, coalign_multimodal_encoders_m28,
+        compute_coco_val_dhashes, evaluate_audio_subset, train_audio_encoder_joint,
+        train_vision_encoder_u8,
     };
 
     let vision_epochs = parse_usize_flag(args, "--vision-epochs", 16)?;
@@ -1075,6 +1075,31 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
     let audio_only = args.iter().any(|a| a == "--audio-only");
     let vision_only = args.iter().any(|a| a == "--vision-only");
     let reuse_audio = args.iter().any(|a| a == "--reuse-audio");
+    let reuse_vision = args.iter().any(|a| a == "--reuse-vision");
+    let use_docci = args.iter().any(|a| a == "--docci");
+    let docci_batching_raw = parse_string_flag(args, "--docci-batching")?
+        .unwrap_or_else(|| "same-dataset".to_string());
+    let docci_batching = match docci_batching_raw.as_str() {
+        "mixed" => CoAlignBatching::Mixed,
+        "same-dataset" => CoAlignBatching::SameDataset,
+        other => {
+            return Err(format!(
+                "invalid --docci-batching '{other}': expected mixed|same-dataset"
+            ));
+        }
+    };
+    let coalign_enc_lr_override = parse_string_flag(args, "--coalign-enc-lr")?
+        .map(|s| {
+            s.parse::<f64>()
+                .map_err(|e| format!("invalid float for --coalign-enc-lr: {e}"))
+        })
+        .transpose()?;
+    let coalign_text_lr_override = parse_string_flag(args, "--coalign-text-lr")?
+        .map(|s| {
+            s.parse::<f64>()
+                .map_err(|e| format!("invalid float for --coalign-text-lr: {e}"))
+        })
+        .transpose()?;
     let seed = parse_string_flag(args, "--seed")?
         .map(|s| {
             s.parse::<u64>()
@@ -1096,6 +1121,7 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
     let datasets_dir = neuroaxis_ingest::resolve_train_dir(&data_root);
     let ckpt_dir = data_root.join("checkpoints");
     let ground_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let vision_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
     let audio_ckpt = ckpt_dir.join(ckpt_name("audio_encoder", DEFAULT_CONCEPT_DIM));
     let save_dir = out_dir.clone().unwrap_or_else(|| ckpt_dir.clone());
     if out_dir.is_some() {
@@ -1123,6 +1149,7 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
     let train_device = gpu_device.clone().autodiff();
 
     // 1. Load Flickr30k (compact u8 RGB) — ZERO COCO images used in training!
+    let mut docci_train: Vec<neuroaxis_workspace::FlickrImageRecord> = Vec::new();
     let (flickr_opt, vis_trained_opt) = if !audio_only {
         println!(
             "=== M28: Loading Flickr30k ({VISION_INPUT_SIZE}x{VISION_INPUT_SIZE} compact u8, max_train={max_flickr}) ==="
@@ -1131,13 +1158,34 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
         let coco_val_dir = data_root.join("eval").join("coco2017").join("val2017");
         let coco_val_hashes = compute_coco_val_dhashes(&coco_val_dir);
 
+        if use_docci {
+            let (recs, excluded) =
+                PermissiveVisionDataset::load_docci_train(&datasets_dir, &coco_val_hashes)
+                    .map_err(|e| format!("DOCCI train load failed: {e}"))?;
+            if recs.is_empty() {
+                return Err(
+                    "--docci requested, but data/train/permissive_vision/ yielded 0 DOCCI train-split pairs"
+                        .to_string(),
+                );
+            }
+            println!(
+                "Loaded {} DOCCI train-split pairs (coco_val_dhash_excluded={excluded}).",
+                recs.len()
+            );
+            docci_train = recs;
+        }
+
         // Permissive-only corpus (`D-067`, `M76b`): when `--vision-corpus permissive` or
         // `--vision-corpus auto` with `data/train/permissive_vision/` present, it replaces the
         // non-commercial Flickr30k data. `--vision-corpus flickr` forces the Flickr30k control.
         let (flickr, stage1_recs, use_permissive) = if vision_corpus == "flickr" {
             let fl = Flickr30kDataset::load(&datasets_dir, max_flickr, 1014, 1000)
                 .map_err(|e| format!("Flickr30k load failed: {e}"))?;
-            let recs = fl.train.clone();
+            let recs = if reuse_vision {
+                Vec::new()
+            } else {
+                fl.train.clone()
+            };
             println!(
                 "Vision corpus mode=flickr (seed={seed}): {} train / {} val / {} test pairs.",
                 fl.train.len(),
@@ -1163,18 +1211,47 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
                 );
                 let mut stage2 = permissive.stage2.clone();
                 stage2.extend(permissive.stage1.iter().take(5000).cloned());
+                let recs = if reuse_vision {
+                    Vec::new()
+                } else {
+                    permissive.stage1
+                };
                 (
                     Flickr30kDataset { train: stage2, val: Vec::new(), test: Vec::new() },
-                    permissive.stage1,
+                    recs,
                     true,
                 )
             } else {
                 let fl = Flickr30kDataset::load(&datasets_dir, max_flickr, 1014, 1000)
                     .map_err(|e| format!("Flickr30k load failed: {e}"))?;
-                let recs = fl.train.clone();
+                let recs = if reuse_vision {
+                    Vec::new()
+                } else {
+                    fl.train.clone()
+                };
                 (fl, recs, false)
             }
         };
+
+        if reuse_vision {
+            if !vision_ckpt.is_file() {
+                return Err(format!(
+                    "--reuse-vision requested, but missing vision checkpoint '{}'",
+                    vision_ckpt.display()
+                ));
+            }
+            println!(
+                "Reusing frozen VisionEncoder{DEFAULT_CONCEPT_DIM}: {} (skipping Stage 1; loaded in {:.2}s, stage2_primary={}, docci={}).",
+                vision_ckpt.display(),
+                t_fl.elapsed().as_secs_f64(),
+                flickr.train.len(),
+                docci_train.len()
+            );
+            let vis_loaded = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &infer_device)
+                .load_checkpoint(&vision_ckpt)
+                .map_err(|e| format!("failed to load vision checkpoint: {e}"))?;
+            (Some(flickr), Some(vis_loaded))
+        } else {
         let mut flickr_train_pairs = encode_flickr_u8_pairs(&grounding_model, &stage1_recs, &infer_device)?;
         drop(stage1_recs);
         let mut flickr_val_pairs = if use_permissive {
@@ -1274,6 +1351,7 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
             return Ok(());
         }
         (Some(flickr), Some(vis_trained))
+        }
     } else {
         (None, None)
     };
@@ -1456,26 +1534,31 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
             }
         }
 
+        let enc_lr = coalign_enc_lr_override.unwrap_or(if reuse_vision { 3.0e-4 } else { 7.5e-4 });
+        let text_lr = coalign_text_lr_override.unwrap_or(if reuse_vision { 8.0e-5 } else { 2.0e-4 });
         let coalign_cfg = CoAlignConfig {
             epochs: coalign_epochs,
             batch_size: 96,
-            enc_lr: 7.5e-4,
-            text_lr: 2.0e-4,
+            enc_lr,
+            text_lr,
             temperature_inv: 18.0,
             lambda_anchor: 1.8,
             max_anchor_drift: 0.07,
             seed,
+            batching: docci_batching,
             ..CoAlignConfig::default()
         };
         println!(
-            "\n=== M28 Stage 2 NegCLIP Joint Co-Alignment ({coalign_epochs} epochs, {} WordNet+Audio anchors, ZERO COCO) ===",
-            anchor_glosses.len()
+            "\n=== M28 Stage 2 NegCLIP Joint Co-Alignment ({coalign_epochs} epochs, {} WordNet+Audio anchors, docci_pairs={}, batching={docci_batching_raw}, enc_lr={enc_lr:.2e}, text_lr={text_lr:.2e}, ZERO COCO) ===",
+            anchor_glosses.len(),
+            docci_train.len()
         );
         let (co_def, co_vis, co_aud, co_rep) = coalign_multimodal_encoders_m28(
             grounding_model.definition.clone(),
             vis_trained.clone(),
             aud_trained.clone(),
             &flickr.train,
+            &docci_train,
             &esc.train,
             &sc.train,
             &all_audio_glosses,

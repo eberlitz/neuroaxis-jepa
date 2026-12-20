@@ -178,12 +178,13 @@ pub use model::{
 };
 pub use neural_encoders::{
     AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES, AudioClassSample, AudioEvalReport, Cc3mTarDataset, PermissiveVisionCorpus, PermissiveVisionDataset,
-    CoAlignConfig, CoAlignEpochReport, CoAlignReport, CocoImageRecord, CocoValDataset,
+    CoAlignBatching, CoAlignConfig, CoAlignEpochReport, CoAlignReport, CocoImageRecord, CocoValDataset,
     EncoderEpochReport, EncoderTrainConfig, Esc50ClipRecord, Esc50Dataset, Flickr30kDataset,
     FlickrImageRecord, NeuralAudioEncoder, NeuralPerceptualEncoders, NeuralVisionEncoder,
     SpeechCommandRecord, SpeechCommandsDataset, TEMPORAL_VISION_ACTION_DIM, TemporalVisionEncoder,
     VIDEO_CLIP_FRAMES, VISION_INPUT_SIZE, VisionEvalReport, VisionTextPair, VisionTextPairU8,
-    VisualGenomeDataset, coalign_multimodal_encoders, coalign_multimodal_encoders_m28,
+    VisualGenomeDataset, build_coalign_batch_schedule, coalign_multimodal_encoders,
+    coalign_multimodal_encoders_m28,
     compute_coco_val_dhashes, compute_rgb_dhash, evaluate_audio_encoder, evaluate_audio_subset,
     evaluate_vision_encoder, parse_flickr30k_csv_row, rgb_frame_to_chw, rgb_frame_to_chw_64,
     rgb_frame_to_u8_hwc, rgb_u8_hwc_to_chw, synthesize_negclip_caption, train_audio_encoder,

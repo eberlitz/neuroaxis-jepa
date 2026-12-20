@@ -652,3 +652,44 @@
   - **Suite J Sub-Benchmarks & In-Ontology Coverage:** `CSQA=27.4% -> 27.3% (-0.1 pp)`, `WinoG=51.8% -> 51.6% (-0.2 pp)`, `ARC-E=41.1% -> 40.9% (-0.2 pp)`, `MMLU-Pro=10.7% -> 10.6% (-0.1 pp)`, `Macro=34.3% -> 34.2% (-0.0% diff summary)`. In-ontology coverage rose by **`+230` items** (`PIQA 1,762 -> 1,794`, `WinoG 532 -> 601`, `ARC-C 1,148 -> 1,151`, `MMLU-Pro 10,775 -> 10,901`).
   - **Backup / SHA-256:** `memory.cbor` `3f7ab6322fcc47bf8120883fa723630fd565fa446312c9eb56aeafa9fe7e448f` (backup `memory.cbor.pre_m74.bak` `a088c231f3a889af46d1514121fa299c5e6abb2bb2d52acbee1e84415f0bfdca`); frozen `.bpk` hashes unchanged.
 - **Verdict:** **PASS — Completed (Kept).** All pre-registered gate criteria met (`Composite 100.0`, no suite regresses, `SugarCrepe` `60.88%` non-negative, `PIQA` `55.4%` `+0.1 pp`, `VRAM_idx` `+0.0%` << `+10%`, `0` frozen `.bpk` writes). Note: `SugarCrepe` stayed flat because its evaluator does not yet consult symbolic graph relations; `README.md` leaderboard unchanged (rounded figures match).
+
+### D-089 — Milestone 75: DOCCI Compositional Vision A/B (`DATA-2`, `R-158`) — Step 0 & Pre-Registered Gate *(2026-12-20)*
+- **Step-0 Caption-Length Audit (`DefinitionProjector` vs DOCCI):**
+  - `DefinitionProjector` (`crates/neuroaxis-grounding/src/features.rs:9-10`) enforces `MAX_TEXT_FEATURES=32` and `MAX_SEQ_TOKENS=24` (ordered non-stopword tokens hard-truncated at `24`).
+  - Raw DOCCI (`R-158`, CC BY 4.0) descriptions average `~136` words (`~5.5×` `MAX_SEQ_TOKENS`), which would truncate `>80%` of ordered tokens if fed raw.
+  - `data/train/permissive_vision/manifest.jsonl` holds all `9,647` DOCCI **train-split-only** images (`0` non-`train_` rows; test split never used) with sentence-sliced captions: `cap[0]` (1st sentence, mean `19.8` words, `p50=18`, `p90=32`, `max=89`; `23.7%` `>24w`), `cap[1]` (1st+2nd sentences, mean `39.3` words, `p50=37`, `p90=58`, `max=132`). Fits `MAX_SEQ_TOKENS=24` / `MAX_TEXT_FEATURES=32` cleanly without modifying the text encoder.
+- **Frozen Step-0 Checkpoints & Live Baseline (`/tmp/m75_step0_eval.json`, `204.61s`):**
+  - `grounding_512d.bpk`: `fada859fd689ad0e63c826ac6d8352d5cc78b0ba2edc9617e179523e1bde0b7b`
+  - `vision_encoder_512d.bpk`: `d3939c3f5c275bbaae8f8f37b317cb5b5379261129f1637376ff488b51367547`
+  - `audio_encoder_512d.bpk`: `78d36da2347416e90f38cefe44c0fa71f19b21cc8550775dadfdcf5c7473e5ee`
+  - `COCO(n=1000)`: `R@1=1.80%`, `R@5=7.30%`, `R@10=11.70%`.
+  - `SugarCrepe(n=1424, unseen=true)`: `overall=60.88%` (`replace=59.18%`, `swap=63.16%`, `add=62.88%`; `add_att=50.9%`, `add_obj=66.2%`, `replace_att=54.4%`, `replace_obj=57.4%`, `replace_rel=64.3%`, `swap_att=66.4%`, `swap_obj=53.8%`).
+  - `ESC-50(n=400)`: `Top-1=64.50%`, `Top-5=85.50%`; `SpeechCmd(n=11005)`: `Top-1=93.08%`, `Top-5=98.42%`.
+  - `SimLex EN=0.4923 / PT=0.4708`, `WiC=57.21%`, `bAbI Core-4=100.00%` (`live=95.00%`), `Composite=100.0 / 100.0`, `quar_leaks=0`, `prov_leaks=0`.
+- **Pre-Registered Verification Gate (set BEFORE any GPU training; `M65c` null-result prior):**
+  - Neither COCO nor SugarCrepe regresses vs Step-0 (`COCO R@5 >= 7.00%`, `COCO R@10 >= 11.40%`, `SugarCrepe >= 60.58%`), AND
+  - At least one of COCO `R@10` or SugarCrepe overall improves beyond run-to-run noise (`>= +0.70 pp` vs Step-0 AND `>= +0.50 pp` vs Arm 0 Flickr-only control; confirmed across seeds `42` and `108` before promotion), AND
+  - `ESC-50` and `SpeechCmd` regress `<= 2.0 pp` vs Step-0, `quar_leaks=0`, `rollbacks=0`, `Composite=100.0 / 100.0`.
+  - Else: keep frozen `data/checkpoints/` untouched (verify SHA-256 unchanged), retain candidate weights under `data/checkpoints_research/m75_*`, and report the honest null/negative result.
+- **Controlled A/B Protocol (`--reuse-vision --reuse-audio --vision-corpus flickr --coalign-epochs 4`, default `enc_lr=3.0e-4`, `text_lr=8.0e-5`, `batch_size=96`, `COCO val2017` dHash dedup):**
+  - **Arm 0 (Control):** Flickr30k-only (`seed=42`).
+  - **Arm A (Mixed):** Flickr30k + DOCCI train-only, `CoAlignBatching::Mixed` (`seed=42`).
+  - **Arm B (Same-Dataset):** Flickr30k + DOCCI train-only, `CoAlignBatching::SameDataset` (`seed=42`).
+  - Seed `108` confirmation run only if Arm A or Arm B clears the seed-`42` gate.
+- **Measured Seed-`42` Results (`rocm-dev` GPU train, `rollbacks=0`, `coco_val_dhash_excluded=0` on `9,647` DOCCI train pairs; host full eval vs `/tmp/m75_step0_eval.json`):**
+  | Arm (`seed=42`) | Primary / DOCCI Pairs | Anchor Cos | Wall Time | COCO R@1 | COCO R@5 | COCO R@10 | SugarCrepe (`n=1424`) | ESC-50 (`n=400`) | SpeechCmd (`n=11005`) | `quar_leaks` | Composite |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+  | **Step-0 Frozen** | — | — | — | `1.80%` | `7.30%` | `11.70%` | `60.88%` | `64.50%` | `93.08%` | `0` | `100.0` |
+  | **Arm 0 (Flickr Ctrl)** | `24,000 / 0` | `0.9886` | `505s` | `1.80%` | `6.60%` | `12.20%` | `61.03%` | `59.75%` (`-4.75 pp`) | `92.16%` | `0` | `100.0` |
+  | **Arm A (Mixed)** | `24,000 / 9,647` | `0.9856` | `706s` | `1.50%` | `7.70%` | `12.60%` | `59.55%` (`-1.33 pp`) | `61.00%` (`-3.50 pp`) | `92.20%` | `0` | `100.0` |
+  | **Arm B (Same-Dataset)** | `24,000 / 9,647` | `0.9875` | `706s` | `1.10%` | `7.40%` | **`13.20%`** | `59.97%` (`-0.91 pp`) | `60.00%` (`-4.50 pp`) | `92.21%` | `0` | `100.0` |
+- **SugarCrepe Breakdown (notable tradeoff):**
+  - `Step-0`: `replace=59.18%`, `swap=63.16%`, `add=62.88%` (`add_att=50.9%`, `add_obj=66.2%`, `replace_att=54.4%`, `replace_obj=57.4%`, `replace_rel=64.3%`, `swap_att=66.4%`, `swap_obj=53.8%`).
+  - `Arm 0 (Flickr Ctrl)`: `replace=60.21%`, `swap=55.26%`, `add=64.10%` (`add_att=58.3%`, `add_obj=65.7%`, `replace_att=62.1%`, `replace_obj=59.2%`, `replace_rel=60.3%`, `swap_att=54.9%`, `swap_obj=56.4%`).
+  - `Arm A (Mixed)`: `replace=58.92%`, `swap=55.26%`, `add=61.87%` (`add_att=56.5%`, `add_obj=63.4%`, `replace_att=62.1%`, `replace_obj=57.4%`, `replace_rel=58.8%`, `swap_att=54.9%`, `swap_obj=56.4%`).
+  - `Arm B (Same-Dataset)`: `replace=60.08%`, `swap=54.61%`, `add=61.46%` (`add_att=59.3%`, `add_obj=62.1%`, `replace_att=64.5%`, `replace_obj=58.3%`, `replace_rel=59.6%`, `swap_att=55.8%`, `swap_obj=51.3%`).
+- **Diagnostic Observations:**
+  - Same-dataset batching beat mixed batching on both COCO `R@10` (`13.20%` vs `12.60%`, **`+1.50 pp` vs Step-0 / `+1.00 pp` vs Arm 0**) and SugarCrepe (`59.97%` vs `59.55%`), and strongly lifted attribute subsets (`replace_att 54.4% -> 64.5%`, `add_att 50.9% -> 59.3%`).
+  - However, **all three Stage-2 `--reuse-audio` re-alignment arms** regressed both `swap` (`63.16% -> 54.6–55.3%`, matching `M73`'s pattern) and `ESC-50 Fold-5` (`64.50% -> 59.75–61.00%`, `-3.50` to `-4.75 pp`), showing that continued Stage-2 co-alignment on the frozen Step-0 checkpoints trades away `swap` binding and audio alignment rather than monotonically improving compositionality.
+- **Frozen Checkpoints Verified Unchanged:** `grounding_512d.bpk` (`fada859f…`), `vision_encoder_512d.bpk` (`d3939c3f…`), `audio_encoder_512d.bpk` (`78d36da2…`). Candidate checkpoints retained under `data/checkpoints_research/m75_{arm0_flickr,arm_a_mixed,arm_b_sameds}_s42/`.
+- **Verdict:** **Completed — Negative / Mixed Result (Frozen Step-0 Weights Kept).** Neither Arm A nor Arm B cleared the pre-registered `D-089` gate on seed `42` (failed SugarCrepe non-regression `>= 60.58%` and ESC-50 non-regression `>= 62.50%`); seed `108` confirmation skipped per protocol. `README.md` leaderboard unchanged.
