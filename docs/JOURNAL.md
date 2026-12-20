@@ -505,3 +505,17 @@
   - `0` regression on ESC-50 Fold 5 (`>= 64.5%` README baseline) and SpeechCmd test (`>= 96.4%` baseline).
   - `0` writes to `data/checkpoints/audio_encoder_512d.bpk` unless explicitly promoted after clearing the gate.
   - `eval --session data/sessions/live` `Composite 100.0 / 100.0`.
+
+#### M84 Full GPU Training Result — Negative Result (Pure SSL Broadening Without Replay) *(2026-12-20)*
+- **Dataset Ready:** `scripts/download_fsd50k.sh --audio` downloaded & extracted all **`40,966`** mono 16-bit 44.1 kHz PCM WAV clips (`24G` in `data/train/fsd50k/FSD50K.dev_audio`). Hard filter dropped all `425` ESC-50 `src_file` overlaps (`shared_in_kept = 0`, `kept = 40,541`).
+- **Implementation:** Added `load_fsd50k_mel_clips` + `pretrain_audio_encoder_fsd50k_ssl` (view-invariance + `SIGReg`, nameless, Invariant 6) in `crates/neuroaxis-workspace/src/neural_encoders.rs` and `neuroaxis-cli train fsd50k` in `crates/neuroaxis-cli/src/train.rs` (writes to candidate path only; `0` frozen writes).
+- **GPU Run (`AMD Radeon 8060S Vulkan`, `--max-clips 8192 --epochs 6 --batch-size 64 --lr 2e-4`, `3m12s` total):**
+  - `Ep 01/06`: `inv=0.0230 sig=0.0893` (`37.74s`)
+  - `Ep 06/06`: `inv=0.0069 sig=0.0611` (`27.05s`)
+  - Candidate saved to `data/checkpoints_research/audio_encoder_m84_512d.bpk`.
+- **Measured Evaluation vs Frozen Step-0 Baseline (`data/checkpoints/audio_encoder_512d.bpk`, `78d36da2…`):**
+  | Metric | Frozen Step-0 Baseline | M84 SSL Candidate (`8,192` clips, no replay) | Delta |
+  |---|---:|---:|---:|
+  | ESC-50 Fold-5 `Top-1` | `61.00%` (`n=100`) | `16.75%` (`n=400`, `Top-5 47.00%`, `cos 0.193`) | **`-44.25 pp`** |
+  | SpeechCmd test `Top-1` | `91.14%` (`n=350`) | `3.71%` (`n=350`, `Top-5 19.43%`, `cos 0.142`) | **`-87.43 pp`** |
+- **Verdict:** **Completed — Negative Result (Rejected; Frozen Weights Kept).** Pure SSL view-invariance + `SIGReg` broadening without joint supervised ESC-50 + SpeechCmd replay in the loop catastrophically drifted the existing `512d` alignment. Frozen `data/checkpoints/audio_encoder_512d.bpk` (`78d36da2…`) is untouched; `README.md` leaderboard unchanged. Follow-up if revisiting: interleave SSL FSD50K pretraining **before** `train_audio_encoder_joint` or co-batch with supervised ESC-50 + SpeechCmd replay.

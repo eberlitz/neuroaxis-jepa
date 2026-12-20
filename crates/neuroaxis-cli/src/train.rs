@@ -3163,3 +3163,208 @@ pub fn run_train_speaker_cli(args: &[String]) -> Result<(), String> {
     );
     Ok(())
 }
+
+/// M84: Self-supervised ESC-50-safe FSD50K audio broadening into a candidate checkpoint
+/// (`data/checkpoints_research/audio_encoder_m84_512d.bpk`). Never overwrites frozen weights.
+pub fn run_train_fsd50k(args: &[String]) -> Result<(), String> {
+    use neuroaxis_ingest::{Esc50SourceFilter, Fsd50kManifest};
+    use neuroaxis_workspace::{
+        Esc50Dataset, NeuralAudioEncoder, SpeechCommandsDataset, evaluate_audio_subset,
+        load_fsd50k_mel_clips, pretrain_audio_encoder_fsd50k_ssl,
+    };
+
+    let mut max_clips = 4096usize;
+    let mut epochs = 4usize;
+    let mut batch_size = 64usize;
+    let mut lr = 3e-4f64;
+    let mut out_path = PathBuf::from("data/checkpoints_research/audio_encoder_m84_512d.bpk");
+    let mut permissive_only = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--max-clips" => {
+                i += 1;
+                max_clips = args
+                    .get(i)
+                    .ok_or("missing value for --max-clips")?
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --max-clips: {e}"))?;
+            }
+            "--epochs" => {
+                i += 1;
+                epochs = args
+                    .get(i)
+                    .ok_or("missing value for --epochs")?
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --epochs: {e}"))?;
+            }
+            "--batch-size" => {
+                i += 1;
+                batch_size = args
+                    .get(i)
+                    .ok_or("missing value for --batch-size")?
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --batch-size: {e}"))?;
+            }
+            "--lr" => {
+                i += 1;
+                lr = args
+                    .get(i)
+                    .ok_or("missing value for --lr")?
+                    .parse::<f64>()
+                    .map_err(|e| format!("invalid --lr: {e}"))?;
+            }
+            "--out" => {
+                i += 1;
+                out_path = PathBuf::from(args.get(i).ok_or("missing value for --out")?);
+            }
+            "--permissive-only" => {
+                permissive_only = true;
+            }
+            other => return Err(format!("unknown flag for `train fsd50k`: {other}")),
+        }
+        i += 1;
+    }
+
+    let esc_train_csv = PathBuf::from("data/train/esc50/meta/esc50.csv");
+    let esc_eval_csv = PathBuf::from("data/eval/esc50/meta/esc50.csv");
+    let fsd_dev_csv = PathBuf::from("data/train/fsd50k/FSD50K.ground_truth/dev.csv");
+    let fsd_info = PathBuf::from("data/train/fsd50k/FSD50K.metadata/dev_clips_info_FSD50K.json");
+    let fsd_audio_dir = PathBuf::from("data/train/fsd50k/FSD50K.dev_audio");
+
+    let filter = Esc50SourceFilter::from_csv_paths(&[esc_train_csv, esc_eval_csv])
+        .map_err(|e| format!("ESC-50 filter error: {e}"))?;
+    let manifest = Fsd50kManifest::load_safe(
+        &fsd_dev_csv,
+        if fsd_info.exists() {
+            Some(&fsd_info)
+        } else {
+            None
+        },
+        &filter,
+        permissive_only,
+    )
+    .map_err(|e| format!("FSD50K manifest error: {e}"))?;
+
+    if manifest.report.shared_ids_in_kept != 0 {
+        return Err("ESC-50 leakage guard failed: shared_ids_in_kept != 0".to_string());
+    }
+    println!(
+        "=== M84 FSD50K Safe Manifest ===\n  total_dev={} dropped_esc50={} kept={} excluded_ids={} shared_in_kept={} permissive_only={}",
+        manifest.report.total_dev_clips,
+        manifest.report.dropped_esc50_overlap,
+        manifest.report.kept_clips,
+        manifest.report.excluded_esc50_ids,
+        manifest.report.shared_ids_in_kept,
+        permissive_only
+    );
+
+    let ids: Vec<String> = manifest
+        .entries
+        .iter()
+        .map(|e| e.freesound_id.clone())
+        .collect();
+    let t0 = std::time::Instant::now();
+    let mels = load_fsd50k_mel_clips(&fsd_audio_dir, &ids, max_clips)
+        .map_err(|e| format!("failed loading FSD50K wav clips: {e}"))?;
+    println!(
+        "Loaded {} ESC-50-safe FSD50K log-mel clips in {:.2}s (max_clips={}).",
+        mels.len(),
+        t0.elapsed().as_secs_f64(),
+        max_clips
+    );
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let device = gpu_device.clone().without_autodiff();
+    let base_ckpt = PathBuf::from(format!(
+        "data/checkpoints/audio_encoder_{DEFAULT_CONCEPT_DIM}d.bpk"
+    ));
+    let init = NeuralAudioEncoder::new(DEFAULT_CONCEPT_DIM, &device)
+        .load_checkpoint(&base_ckpt)
+        .map_err(|e| format!("load base audio encoder failed: {e}"))?;
+
+    println!(
+        "Starting M84 SSL broadening: epochs={epochs} batch_size={batch_size} lr={lr:.2e} out={}",
+        out_path.display()
+    );
+    let broadened = pretrain_audio_encoder_fsd50k_ssl(
+        init,
+        &mels,
+        epochs,
+        batch_size,
+        lr,
+        &device,
+        |ep, inv, sig, secs| {
+            println!("FSD50K-SSL Ep {ep:02}/{epochs:02} | inv={inv:.4} sig={sig:.4} | {secs:.2}s");
+        },
+    )
+    .map_err(|e| format!("FSD50K SSL training failed: {e}"))?;
+
+    if let Some(parent) = out_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    broadened
+        .save_checkpoint(&out_path)
+        .map_err(|e| format!("save candidate audio encoder failed: {e}"))?;
+    println!("Saved candidate checkpoint: {}", out_path.display());
+
+    // Quick Fold-5 ESC-50 + SpeechCmd comparison (strictly read-only eval)
+    let data_root = PathBuf::from("data");
+    let eval_dir = data_root.join("eval");
+    let grounding_ckpt = data_root.join(format!("checkpoints/grounding_{DEFAULT_CONCEPT_DIM}d.bpk"));
+    if grounding_ckpt.exists() {
+        let grounding = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &device)
+            .load_checkpoint(&grounding_ckpt)
+            .map_err(|e| format!("load grounding failed: {e}"))?;
+        let esc_eval = Esc50Dataset::load_eval_only_dir(&eval_dir.join("esc50"))
+            .map_err(|e| format!("ESC-50 eval load failed: {e}"))?;
+        let esc_enc = encode_esc50_targets(&grounding, &esc_eval, &device)?;
+        let (esc_t1, esc_t5, esc_cos) =
+            evaluate_audio_subset(&broadened, &esc_enc.test, &esc_enc.class_embs, 0, &device)
+                .map_err(|e| format!("ESC-50 eval failed: {e}"))?;
+        println!(
+            "Candidate ESC-50 Fold-5 (n={}): Top-1={:.2}% Top-5={:.2}% cos={:.3}",
+            esc_enc.test.len(),
+            esc_t1 * 100.0,
+            esc_t5 * 100.0,
+            esc_cos
+        );
+        if let Ok(sc) = SpeechCommandsDataset::load_eval_only_dir(&eval_dir.join("speech_commands_v2"), 10) {
+            let sc_glosses: Vec<String> = sc
+                .categories
+                .iter()
+                .map(|w| format!("spoken word {w} speech voice audio command"))
+                .collect();
+            let sc_flat = encode_raw_glosses_matrix(&grounding, &sc_glosses, &device)
+                .map_err(|e| format!("SpeechCmd gloss encode failed: {e}"))?;
+            let sc_embs: Vec<Vec<f32>> = sc_flat
+                .as_chunks::<DEFAULT_CONCEPT_DIM>()
+                .0
+                .iter()
+                .map(|row| row.to_vec())
+                .collect();
+            let sc_samples: Vec<AudioClassSample> = sc
+                .test
+                .iter()
+                .map(|r| AudioClassSample {
+                    mel_40x64: r.mel_40x64.clone(),
+                    raw_64: vec![0.0; 64],
+                    class_idx: r.target,
+                })
+                .collect();
+            let (sc_t1, sc_t5, sc_cos) =
+                evaluate_audio_subset(&broadened, &sc_samples, &sc_embs, 0, &device)
+                    .map_err(|e| format!("SpeechCmd eval failed: {e}"))?;
+            println!(
+                "Candidate SpeechCmd test (n={}): Top-1={:.2}% Top-5={:.2}% cos={:.3}",
+                sc_samples.len(),
+                sc_t1 * 100.0,
+                sc_t5 * 100.0,
+                sc_cos
+            );
+        }
+    }
+    Ok(())
+}

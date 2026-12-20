@@ -4319,6 +4319,161 @@ pub fn train_audio_encoder_joint(
     ))
 }
 
+/// Loads up to `max_clips` (`0` = all) verified ESC-50-safe FSD50K WAV clips as `40x64` log-mel
+/// spectrograms. Strictly nameless (no label mapping to ESC-50 categories, Invariant 6).
+pub fn load_fsd50k_mel_clips(
+    audio_dir: &Path,
+    freesound_ids: &[String],
+    max_clips: usize,
+) -> Result<Vec<Vec<f32>>, WorkspaceError> {
+    let limit = if max_clips == 0 {
+        freesound_ids.len()
+    } else {
+        max_clips.min(freesound_ids.len())
+    };
+    let mut mels = Vec::with_capacity(limit);
+    for id in freesound_ids.iter().take(limit) {
+        let wav_path = audio_dir.join(format!("{id}.wav"));
+        if !wav_path.exists() {
+            continue;
+        }
+        let Ok((samples, sr)) = read_wav_mono(&wav_path) else {
+            continue;
+        };
+        if samples.is_empty() {
+            continue;
+        }
+        mels.push(waveform_to_log_mel_40x64(&samples, sr));
+    }
+    Ok(mels)
+}
+
+/// Applies lightweight random gain jitter + circular time shift + single-band SpecAugment mask
+/// for self-supervised FSD50K audio view-invariance pretraining (`M84`).
+fn augment_mel_view(src: &[f32], rng: &mut u64) -> Vec<f32> {
+    let n_mels = AUDIO_MEL_BANDS;
+    let n_frames = AUDIO_TIME_FRAMES;
+    let mut out = vec![0.0f32; n_mels * n_frames];
+    let shift = ((next_u64(rng) as usize) % 13) as isize - 6;
+    let gain = 0.85 + 0.30 * rand_f32(rng);
+    let bias = (rand_f32(rng) - 0.5) * 0.08;
+    for m in 0..n_mels {
+        for t in 0..n_frames {
+            let st = (t as isize - shift).rem_euclid(n_frames as isize) as usize;
+            out[m * n_frames + t] = src[m * n_frames + st] * gain + bias;
+        }
+    }
+    let f_w = 1 + (next_u64(rng) as usize) % 4;
+    let f_0 = (next_u64(rng) as usize) % n_mels.saturating_sub(f_w).max(1);
+    for m in f_0..(f_0 + f_w).min(n_mels) {
+        for t in 0..n_frames {
+            out[m * n_frames + t] = 0.0;
+        }
+    }
+    let t_w = 2 + (next_u64(rng) as usize) % 7;
+    let t_0 = (next_u64(rng) as usize) % n_frames.saturating_sub(t_w).max(1);
+    for m in 0..n_mels {
+        for t in t_0..(t_0 + t_w).min(n_frames) {
+            out[m * n_frames + t] = 0.0;
+        }
+    }
+    out
+}
+
+/// Self-supervised (view-invariance + `SIGReg`) audio broadening on ESC-50-safe FSD50K clips
+/// (`M84`). Keeps the encoder anchored near its existing `512d` manifold with a small LR.
+pub fn pretrain_audio_encoder_fsd50k_ssl(
+    model: NeuralAudioEncoder,
+    mels: &[Vec<f32>],
+    epochs: usize,
+    batch_size: usize,
+    lr: f64,
+    device: &Device,
+    mut on_epoch: impl FnMut(usize, f32, f32, f64),
+) -> Result<NeuralAudioEncoder, WorkspaceError> {
+    if mels.len() < 4 || epochs == 0 {
+        return Err(WorkspaceError::InvalidConfig(
+            "pretrain_audio_encoder_fsd50k_ssl requires >= 4 clips and epochs > 0".to_string(),
+        ));
+    }
+    let dim = model.dim();
+    let train_device = device.clone().autodiff();
+    let mut model = model.valid().to_device(&train_device).train();
+    let mut opt = AdamWConfig::new()
+        .with_weight_decay(5e-4)
+        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
+        .init();
+    let mut order: Vec<usize> = (0..mels.len()).collect();
+    let mut rng = 0x84f5_d50b_2026_1220u64;
+    let bs = batch_size.clamp(8, mels.len());
+    let steps_per_epoch = (mels.len() / bs).max(1);
+    let scale_target = (dim as f32).sqrt();
+    let mut step_counter = 0u64;
+
+    for epoch in 0..epochs {
+        let start = Instant::now();
+        shuffle_indices(&mut order, &mut rng);
+        let mut inv_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut sig_acc = Tensor::<1>::zeros([1], &train_device);
+
+        for step in 0..steps_per_epoch {
+            let base = step * bs;
+            let mut a_flat = Vec::with_capacity(bs * AUDIO_MEL_BANDS * AUDIO_TIME_FRAMES);
+            let mut b_flat = Vec::with_capacity(bs * AUDIO_MEL_BANDS * AUDIO_TIME_FRAMES);
+            for j in 0..bs {
+                let idx = order[(base + j) % order.len()];
+                let src = &mels[idx];
+                a_flat.extend_from_slice(&augment_mel_view(src, &mut rng));
+                b_flat.extend_from_slice(&augment_mel_view(src, &mut rng));
+            }
+            let a_t = Tensor::<4>::from_data(
+                TensorData::new(a_flat, [bs, 1, AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES]),
+                &train_device,
+            );
+            let b_t = Tensor::<4>::from_data(
+                TensorData::new(b_flat, [bs, 1, AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES]),
+                &train_device,
+            );
+            let (z_a, raw_a, _) = model.forward_all(a_t);
+            let (z_b, _raw_b, _) = model.forward_all(b_t);
+            let z_b_det = z_b.detach();
+            let loss_inv = (z_a * z_b_det.clone())
+                .sum_dim(1)
+                .mul_scalar(-1.0)
+                .add_scalar(1.0)
+                .mean();
+            let loss_sig = compute_correlated_sigreg_loss(
+                raw_a,
+                z_b_det.mul_scalar(scale_target),
+                0.20,
+                32,
+                8400u64.wrapping_add(step_counter.wrapping_mul(131)),
+            );
+            let total = loss_inv.clone() + loss_sig.clone() * 0.15;
+            inv_acc = inv_acc + loss_inv.detach();
+            sig_acc = sig_acc + loss_sig.detach();
+            step_counter += 1;
+            let grads = total.backward();
+            let gp = GradientsParams::from_grads(grads, &model);
+            model = opt.step(lr, model, gp);
+        }
+
+        let packed = Tensor::cat(vec![inv_acc, sig_acc], 0)
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        let denom = steps_per_epoch as f32;
+        on_epoch(
+            epoch + 1,
+            packed.first().copied().unwrap_or(0.0) / denom,
+            packed.get(1).copied().unwrap_or(0.0) / denom,
+            start.elapsed().as_secs_f64(),
+        );
+    }
+    Ok(model.valid().to_device(&device.clone().without_autodiff()))
+}
+
 fn is_negclip_stopword(w: &str) -> bool {
     matches!(
         w,

@@ -85,6 +85,7 @@ fn dispatch_train(args: &[String]) -> Result<(), String> {
         "rim" => train::run_train_rim(rest),
         "policy" => train::run_train_policy(rest),
         "encoders" => train::run_train_encoders(rest),
+        "fsd50k" => train::run_train_fsd50k(rest),
         "imagination" => train::run_train_imagination(rest),
         "vision-bind" => train::run_train_vision_bind_cli(rest),
         "robotics" => train::run_train_robotics(rest),

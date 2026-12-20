@@ -187,7 +187,7 @@ pub use neural_encoders::{
     compute_coco_val_dhashes, compute_rgb_dhash, evaluate_audio_encoder, evaluate_audio_subset,
     evaluate_vision_encoder, parse_flickr30k_csv_row, rgb_frame_to_chw, rgb_frame_to_chw_64,
     rgb_frame_to_u8_hwc, rgb_u8_hwc_to_chw, synthesize_negclip_caption, train_audio_encoder,
-    train_audio_encoder_joint, train_vision_encoder, train_vision_encoder_u8,
+    train_audio_encoder_joint, load_fsd50k_mel_clips, pretrain_audio_encoder_fsd50k_ssl, train_vision_encoder, train_vision_encoder_u8,
     waveform_to_log_mel_40x64,
 };
 pub use neurogenesis::{
