@@ -173,12 +173,11 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Verification gate:** `0` regressions; `m68_resource_pressure_raises_fatigue_and_overload_without_starving_sleep` (`5,000`-epoch soak PASS, no pain-loop starvation), `m68_affect_signals_serde_default_backwards_compatible` PASS, `m68_synthetic_oom_pressure_defers_study_job` PASS; affect causal-isolation tests green; `clippy` clean.
 - **Depends on:** none. **Cost:** CPU only, zero `.bpk` writes.
 
-### Milestone 69 — Developmental-Order Ablation *(Planned — measure only)*
+### Milestone 69 — Developmental-Order Ablation *(Completed — `D-077`)*
 - **Why:** The literature disagrees on "starting small" (`R-195` vs `R-196`); measure instead of assuming.
-- **Step 0:** `train-language --lang pt|es|de` (CPU, zero `.bpk` writes) with the current order.
-- **Scope:** same data/budget under (a) simple-first and (b) shuffled order; no product code beyond an optional flag.
-- **Verification gate:** per-probe `l3-immersion-bench` deltas and a `D-xxx` journal entry; product change only if the effect is `>= 3 pp` on at least two languages (pre-stated).
-- **Depends on:** none. **Cost:** ~0.5 day CPU.
+- **Status:** Completed (`D-077`). Added optional `--order default|simple-first|shuffled` and `--seed` flags to `train language` and `bench l3` (`SentenceOrder` + `reorder_sentences` in `neuroaxis-workspace`, zero `.bpk` writes, product default unchanged). Controlled A/B on identical sentence pools/budgets showed `simple-first` at `95.0%` overall on `bench l3` (`ES` `94.0%`, `DE` `94.0%`) vs `shuffled` 3-seed mean `96.1%` (`ES` `96.0%`, `DE` `94.7%`; `-1.1 pp` macro) and `default` `95.0%–95.8%`. Fails the pre-stated `>= +3 pp` on `>= 2` languages gate (corroborating `R-196` Rohde & Plaut 1999); product default stays `SentenceOrder::Default`.
+- **Verification gate:** per-probe `l3-immersion-bench` deltas and `train language --lang pt|es|de` metrics recorded in `D-077`; `m69_reorder_sentences_preserves_multiset_and_determinism` PASS; `clippy` and full workspace tests green.
+- **Depends on:** none. **Cost:** CPU only, zero `.bpk` writes.
 
 ### Milestone 70 — Data-Driven Code-Language Registry + `ToolchainSpec` Verifier *(Planned)*
 - **Why:** `CodeLang` is a closed 2-variant enum (`code_grammar.rs:17`) and `SandboxedCodeVerifier` hardcodes `rustc`/`python3` (`code_vocoder_pipeline.rs:116-195`), against invariant 1. The `SandboxedCommandExecutor`/`CommandPolicy` allowlist already exists (`neuroaxis-core/src/lib.rs:809`).

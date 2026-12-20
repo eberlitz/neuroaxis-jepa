@@ -3160,6 +3160,8 @@ pub(crate) fn run_l3_immersion_bench_cli(args: &[String]) -> Result<(), String> 
     let json_out = parse_optional_path_flag(args, "--json")?;
     let compare_path = parse_optional_path_flag(args, "--compare")?;
     let mut lang_filter = "both".to_string();
+    let mut order_raw = "default".to_string();
+    let mut seed = 42u64;
     let mut i = 0usize;
     while i < args.len() {
         if args[i] == "--lang" {
@@ -3167,14 +3169,44 @@ pub(crate) fn run_l3_immersion_bench_cli(args: &[String]) -> Result<(), String> 
                 lang_filter = v.to_lowercase();
             }
             i += 2;
+        } else if args[i] == "--order" {
+            let v = args
+                .get(i + 1)
+                .ok_or_else(|| "missing value after `--order` (default|simple-first|shuffled)".to_string())?;
+            order_raw = v.to_lowercase();
+            i += 2;
+        } else if args[i] == "--seed" {
+            let v = args
+                .get(i + 1)
+                .ok_or_else(|| "missing value after `--seed`".to_string())?;
+            seed = v
+                .parse::<u64>()
+                .map_err(|e| format!("invalid `--seed` value '{v}': {e}"))?;
+            i += 2;
         } else {
             i += 1;
         }
     }
 
+    let order = match order_raw.as_str() {
+        "default" => neuroaxis_workspace::SentenceOrder::Default,
+        "simple-first" => neuroaxis_workspace::SentenceOrder::SimpleFirst,
+        "shuffled" => neuroaxis_workspace::SentenceOrder::Shuffled { seed },
+        other => {
+            return Err(format!(
+                "invalid `--order` value '{other}' (expected default|simple-first|shuffled)"
+            ));
+        }
+    };
+
     let device = Device::flex();
-    let report = neuroaxis_workspace::run_m65_l3_immersion_bench(disable_l3, &lang_filter, &device)
-        .map_err(|e| format!("M65 l3-immersion-bench failed: {e}"))?;
+    let report = neuroaxis_workspace::run_m65_l3_immersion_bench_with_order(
+        disable_l3,
+        &lang_filter,
+        order,
+        &device,
+    )
+    .map_err(|e| format!("M65 l3-immersion-bench failed: {e}"))?;
     neuroaxis_workspace::print_m65_bench_report(&report);
 
     if let Some(base_path) = compare_path {

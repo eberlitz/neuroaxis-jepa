@@ -1597,8 +1597,8 @@ pub(crate) fn run_train_language(args: &[String]) -> Result<(), String> {
     use neuroaxis_grounding::hydrate_openwordnet_lang;
     use neuroaxis_ingest::{OpenWordNetPt, discover_train_text_shards};
     use neuroaxis_workspace::{
-        CognitiveEngine, GrammarRuleStore, L3ImmersionConfig, LanguageSelfLearner,
-        SyntacticFrameLearner, load_wiki_jsonl_all, save_live_session,
+        CognitiveEngine, GrammarRuleStore, L3ImmersionConfig, LanguageSelfLearner, SentenceOrder,
+        SyntacticFrameLearner, load_wiki_jsonl_all, reorder_sentences, save_live_session,
     };
 
     let raw_lang = parse_string_flag(args, "--lang")?
@@ -1615,6 +1615,24 @@ pub(crate) fn run_train_language(args: &[String]) -> Result<(), String> {
     let out_dir_override = parse_string_flag(args, "--out-dir")?.map(PathBuf::from);
     let max_articles = parse_usize_flag(args, "--max-articles", 2000)?.max(1);
     let starter = args.iter().any(|a| a == "--starter");
+    let order_raw = parse_string_flag(args, "--order")?.unwrap_or_else(|| "default".to_string());
+    let seed = parse_string_flag(args, "--seed")?
+        .map(|s| {
+            s.parse::<u64>()
+                .map_err(|e| format!("invalid `--seed` value '{s}': {e}"))
+        })
+        .transpose()?
+        .unwrap_or(42);
+    let order = match order_raw.trim().to_lowercase().as_str() {
+        "default" => SentenceOrder::Default,
+        "simple-first" => SentenceOrder::SimpleFirst,
+        "shuffled" => SentenceOrder::Shuffled { seed },
+        other => {
+            return Err(format!(
+                "invalid `--order` value '{other}' (expected default|simple-first|shuffled)"
+            ));
+        }
+    };
 
     let data_root = default_data_root();
     let out_dir = out_dir_override.unwrap_or_else(|| data_root.join("checkpoints"));
@@ -1733,6 +1751,12 @@ pub(crate) fn run_train_language(args: &[String]) -> Result<(), String> {
         }
     }
 
+    if order != SentenceOrder::Default {
+        let pool_cap = train_sentences.len().min(6000);
+        train_sentences.truncate(pool_cap);
+        reorder_sentences(&mut train_sentences, order);
+    }
+
     let rules_before = engine.grammar_rules().rules_for_lang(&lang).len();
     let candidates: Vec<_> = engine
         .memory()
@@ -1813,6 +1837,7 @@ pub(crate) fn run_train_language(args: &[String]) -> Result<(), String> {
     let rules_after = engine.grammar_rules().rules_for_lang(&lang).len();
     let suffixes = engine.grammar_rules().morphology_suffixes_for(&lang);
     println!("=== M65b Modular Language Training ('{}') ===", lang.as_str());
+    println!("  sentence_order:     {order:?}");
     println!("  memory_source:      {mem_origin} ({} concepts)", engine.memory().concept_count());
     println!("  corpus_sources:     {:?} ({} sentences)", corpus_sources, train_sentences.len());
     if wordnet_bound > 0 {

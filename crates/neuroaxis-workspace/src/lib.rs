@@ -251,8 +251,9 @@ pub use l3_immersion::{
     load_flickr30k_train_vision_vectors, load_wiki_jsonl_all, load_wiki_jsonl_split,
 };
 pub use l3_immersion_bench::{
-    L3LangBenchMetrics, M65BenchReport, print_m65_bench_comparison, print_m65_bench_report,
-    run_m65_l3_immersion_bench,
+    L3LangBenchMetrics, M65BenchReport, SentenceOrder, print_m65_bench_comparison,
+    print_m65_bench_report, reorder_sentences, run_m65_l3_immersion_bench,
+    run_m65_l3_immersion_bench_with_order,
 };
 pub use language_learner::{
     CslsAlignmentReport, DiscoveredSuffix, LanguageSelfLearner, MdlSuffix, PivotObservationReport,

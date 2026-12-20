@@ -253,3 +253,33 @@
   - Added `ExplorationPolicyMode` (`Random`, `RawSurprise`, `LearningProgress`), `LearningProgressConfig`, `LearningProgressMetrics`, `LearningProgressExplorer`, and `run_sim_exploration_episode(...)`.
   - Per-cell fast/slow error EMAs (`alpha_fast=0.35`, `alpha_slow=0.08`) collapse `(err_slow - err_fast).max(0.0)` to `~0` on both mastered cells and unpredictable Noisy-TV cells, paired with an empowerment proxy (`R-028`) and multi-step ray lookahead (`0.8 / 1.8 / 3.0 m`) so the agent smoothly steers toward high-LP frontiers.
 - **Verification:** `clippy --offline --workspace --all-targets -- -D warnings` clean; `m83_learning_progress_beats_random_exploration_coverage` PASS (`LearningProgress` > `Random` at equal `240` steps on `SimWorld2D::default_arena()`); `m83_learning_progress_immune_to_noisy_tv_trap` PASS (`LearningProgress` spends fewer steps in Noisy-TV zone `(5.0..7.0, 4.0..5.8)` and matches/beats `RawSurprise` coverage); full workspace suite verified.
+
+### `D-077` — `M69` Developmental-Order Ablation (Simple-First vs Shuffled, `R-195` vs `R-196`) (2026-12-20)
+- **Literature (`docs/REFERENCES.md` `R-195` vs `R-196`):**
+  - `R-195` (Elman, *Cognition* 1993) argues "starting small" helps sequential learning; counterpoint `R-196` (Rohde & Plaut, *Cognition* 1999) finds starting small unnecessary or harmful when semantic constraints exist. `M69` measures this directly on `neuroaxis` (CPU-only, zero `.bpk` writes, optional `--order default|simple-first|shuffled` + `--seed` flag added without changing product defaults).
+- **Controlled A/B design:** All arms truncate to the exact same sentence pool & budget before reordering (`6,000` sentences in `train language`, `1,500` Wikipedia + situated sentences in `bench l3`), isolating presentation order from corpus subset selection.
+- **Step 0 & `bench l3` (`l3-immersion-bench`) per-probe deltas (`ES` + `DE`):**
+  | Arm | Overall | P1 BLI (`ES`/`DE`) | P2 MDL (`ES`/`DE`) | P3 Comp (`ES`/`DE`) | P4 Q&A (`ES`/`DE`) | P5 DeepSleep (`ES`/`DE`) | P6 Retain |
+  |---|---:|---:|---:|---:|---:|---:|---:|
+  | Step 0 (`default`) | `95.0%` | `90.0%` (`90.0`/`90.0`) | `95.0%` (`90.0`/`100.0`) | `100.0%` (`100.0`/`100.0`) | `100.0%` (`100.0`/`100.0`) | `85.0%` (`100.0`/`70.0`) | `100.0%` |
+  | `--order default` | `95.8%` | `90.0%` (`90.0`/`90.0`) | `95.0%` (`90.0`/`100.0`) | `100.0%` (`100.0`/`100.0`) | `100.0%` (`100.0`/`100.0`) | `90.0%` (`100.0`/`80.0`) | `100.0%` |
+  | **Arm A (`simple-first`)** | **`95.0%`** | **`95.0%`** (`90.0`/`100.0`) | `95.0%` (`90.0`/`100.0`) | `100.0%` (`100.0`/`100.0`) | `100.0%` (`100.0`/`100.0`) | **`80.0%`** (`90.0`/`70.0`) | `100.0%` |
+  | Arm B1 (`shuffled`, seed 42) | `96.7%` | `90.0%` (`90.0`/`90.0`) | `95.0%` (`90.0`/`100.0`) | `100.0%` (`100.0`/`100.0`) | `100.0%` (`100.0`/`100.0`) | `95.0%` (`100.0`/`90.0`) | `100.0%` |
+  | Arm B2 (`shuffled`, seed 137) | `95.8%` | `90.0%` (`90.0`/`90.0`) | `95.0%` (`90.0`/`100.0`) | `100.0%` (`100.0`/`100.0`) | `100.0%` (`100.0`/`100.0`) | `90.0%` (`100.0`/`80.0`) | `100.0%` |
+  | Arm B3 (`shuffled`, seed 999) | `95.8%` | `90.0%` (`90.0`/`90.0`) | `95.0%` (`90.0`/`100.0`) | `100.0%` (`100.0`/`100.0`) | `100.0%` (`100.0`/`100.0`) | `90.0%` (`100.0`/`80.0`) | `100.0%` |
+  - **Delta (`simple-first` vs `shuffled` 3-seed mean `96.1%`):** Overall **`-1.1 pp`** (`ES` mean `94.0%` vs `96.0%` = `-2.0 pp`; `DE` mean `94.0%` vs `94.7%` = `-0.7 pp`). `simple-first` lifted `DE` Probe 1 (`+10.0 pp`, unseen BLI `83.3% -> 100.0%`), but regressed Probe 5 DeepSleep Plane-1 (`-10.0` to `-15.0 pp`, `ES enc 100% -> 75%`, `DE enc 50–75% -> 25%`) and left Probes 2/3/4/6 unchanged (`0.0 pp`).
+- **`train language --lang pt|es|de` controlled A/B (exact `6,000`-sentence pool, zero `.bpk` writes, isolated `--out-dir`):**
+  | Lang | Arm | VecMap Aligned | Grammar Rules (`dets`/`rels`/`neg`) | Frame Examples | Frame `train_acc` |
+  |---|---|---:|---|---:|---:|
+  | `pt` | Step 0 (`default`) | `689` | `+111/220` (`31`/`9`/`27`) | `17,169` | `56.8%` |
+  | `pt` | `simple-first` | `520` | `+118/227` (`30`/`9`/`30`) | `5,742` | `57.9%` |
+  | `pt` | `shuffled` (seed 42) | `676` | `+120/229` (`30`/`11`/`34`) | `16,713` | `51.5%` |
+  | `es` | Step 0 (`default`) | `2,750` | `+263/263` (`124`/`1`/`32`) | `6,065` | `54.7%` |
+  | `es` | `simple-first` | `1,516` | `+272/272` (`145`/`3`/`8`) | `2,719` | `52.7%` |
+  | `es` | `shuffled` (seed 42) | `2,716` | `+199/199` (`115`/`0`/`0`) | `9,296` | `48.4%` |
+  | `de` | Step 0 (`default`) | `2,561` | `+215/215` (`155`/`0`/`0`) | `7,558` | `62.8%` |
+  | `de` | `simple-first` | `1,669` | `+287/287` (`218`/`1`/`4`) | `2,808` | `56.4%` |
+  | `de` | `shuffled` (seed 42) | `2,734` | `+194/194` (`142`/`0`/`0`) | `6,002` | `53.4%` |
+  - Note: Under `simple-first`, slicing the first `2,000`/`1,500` sentences for VecMap/FrameLearner starves token volume (`-23%` to `-44%` VecMap alignments, `2–3x` fewer frame examples); the higher in-sample `frame_learner` `train_acc` reflects fitting fewer, shorter clauses rather than held-out generalization.
+- **Gate Verdict & Decision:** **No product default change.** `simple-first` fails the pre-stated `>= +3.0 pp` on `>= 2` languages gate (`-1.1 pp` overall vs `shuffled` mean; `-0.8 pp` vs `default`), corroborating `R-196` (Rohde & Plaut 1999) in our semantically grounded architecture. `SentenceOrder::Default` remains the default; `--order` / `--seed` flags are kept for reproducibility.
+- **Verification:** `m69_reorder_sentences_preserves_multiset_and_determinism` PASS; `clippy --offline --workspace --all-targets -- -D warnings` clean; full workspace test suite verified.

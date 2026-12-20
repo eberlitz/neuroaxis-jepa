@@ -53,6 +53,57 @@ use crate::qa::try_answer_memory_query_with_grammar;
 use crate::speech_decoder::{SPEECH_CUE_DIM, SpeechDecoderConfig, SpeechDecoderModule};
 use crate::text_planes::TextDetailBank;
 
+/// Presentation order for developmental-order ablation (`M69`, `R-195` vs `R-196`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SentenceOrder {
+    /// Current product default: corpus order as loaded from shards.
+    #[default]
+    Default,
+    /// Developmental "starting small" (`R-195`): sort ascending by token count, then char length.
+    SimpleFirst,
+    /// Deterministic Fisher-Yates shuffle with a fixed seed (`R-196` control).
+    Shuffled { seed: u64 },
+}
+
+fn reorder_slice_by_key<T, F>(items: &mut [T], order: SentenceOrder, complexity_key: F)
+where
+    F: Fn(&T) -> (usize, usize),
+{
+    match order {
+        SentenceOrder::Default => {}
+        SentenceOrder::SimpleFirst => {
+            items.sort_by_key(complexity_key);
+        }
+        SentenceOrder::Shuffled { seed } => {
+            let n = items.len();
+            if n <= 1 {
+                return;
+            }
+            let mut state = seed ^ 0x9e37_79b9_7f4a_7c15u64;
+            let mut next_u64 = || -> u64 {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            };
+            for i in (1..n).rev() {
+                let j = (next_u64() as usize) % (i + 1);
+                items.swap(i, j);
+            }
+        }
+    }
+}
+
+/// Reorder a fixed sentence pool in-place according to `SentenceOrder` (`M69`).
+pub fn reorder_sentences(sentences: &mut [String], order: SentenceOrder) {
+    reorder_slice_by_key(sentences, order, |s| {
+        (s.split_whitespace().count(), s.chars().count())
+    });
+}
+
 /// Per-language (`"es"` or `"de"`) M65 benchmark breakdown.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct L3LangBenchMetrics {
@@ -555,6 +606,7 @@ struct PerceptualPivotCache<'a> {
     vision_vecs: &'a HashMap<String, Vec<f32>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_single_language(
     spec: &LangEvalSpec,
     mem: &mut AssociativeMemory,
@@ -562,6 +614,7 @@ fn evaluate_single_language(
     grammar: &mut GrammarRuleStore,
     pivots_cache: &PerceptualPivotCache<'_>,
     disable_l3: bool,
+    order: SentenceOrder,
     device: &Device,
 ) -> Result<L3LangBenchMetrics, WorkspaceError> {
     let audio_vecs = pivots_cache.audio_vecs;
@@ -670,7 +723,13 @@ fn evaluate_single_language(
 
         // 2. Pillar 2: Iterative VecMap + Symmetric Bidirectional CSLS (`R-142`, `R-144`).
         // Combine real Wikipedia train split (capped for crisp runtime) + situated monolingual L3 co-occurrences.
-        let mut vecmap_sents: Vec<String> = wiki_train.iter().take(1200).cloned().collect();
+        // For M69 developmental-order ablation (`order != Default`), truncate to the exact same 1,500-sentence
+        // pool first so every arm sees the identical data/budget.
+        let mut wiki_pool: Vec<String> = wiki_train.iter().take(1500).cloned().collect();
+        if order != SentenceOrder::Default {
+            reorder_sentences(&mut wiki_pool, order);
+        }
+        let mut vecmap_sents: Vec<String> = wiki_pool.iter().take(1200).cloned().collect();
         for &(_, l3_w, n1, n2) in spec.vecmap_unseen {
             for _ in 0..8 {
                 vecmap_sents.push(format!("{l3_w} {n1} {n2} {l3_w} {n1}"));
@@ -679,6 +738,9 @@ fn evaluate_single_language(
         }
         for s in spec.train_rel_sents {
             vecmap_sents.push((*s).to_string());
+        }
+        if order != SentenceOrder::Default {
+            reorder_sentences(&mut vecmap_sents, order);
         }
         let vm_rep = learner.learn_from_monolingual_corpus_vecmap(
             mem,
@@ -692,9 +754,12 @@ fn evaluate_single_language(
         m.vecmap_rounds = vm_rep.rounds_run;
 
         // 3. Pillar 3 + Unsupervised L3 Grammar Induction (`R-146`–`R-149`).
-        let mut train_sents: Vec<String> = wiki_train.iter().take(1500).cloned().collect();
+        let mut train_sents: Vec<String> = wiki_pool;
         train_sents.extend(spec.train_rel_sents.iter().map(|s| (*s).to_string()));
         train_sents.push(spec.mdl_train_forms.join(" "));
+        if order != SentenceOrder::Default {
+            reorder_sentences(&mut train_sents, order);
+        }
         let train_paras: Vec<String> = spec.train_paragraphs.iter().map(|s| (*s).to_string()).collect();
         let qa_examples: Vec<SituatedQaExample> = spec
             .train_qa
@@ -706,7 +771,7 @@ fn evaluate_single_language(
                 })
             })
             .collect();
-        let role_examples: Vec<SituatedRoleExample> = spec
+        let mut role_examples: Vec<SituatedRoleExample> = spec
             .train_roles
             .iter()
             .map(|&(clause, noun, case_tag, role, is_preposition)| SituatedRoleExample {
@@ -717,6 +782,11 @@ fn evaluate_single_language(
                 is_preposition,
             })
             .collect();
+        if order != SentenceOrder::Default {
+            reorder_slice_by_key(&mut role_examples, order, |r| {
+                (r.clause.split_whitespace().count(), r.clause.chars().count())
+            });
+        }
 
         let cfg = L3ImmersionConfig::for_lang(lang.clone());
         let gram_rep = UnsupervisedL3Immersion::induce_grammar_from_corpus(
@@ -1065,6 +1135,15 @@ pub fn run_m65_l3_immersion_bench(
     lang_filter: &str,
     device: &Device,
 ) -> Result<M65BenchReport, WorkspaceError> {
+    run_m65_l3_immersion_bench_with_order(disable_l3, lang_filter, SentenceOrder::Default, device)
+}
+
+pub fn run_m65_l3_immersion_bench_with_order(
+    disable_l3: bool,
+    lang_filter: &str,
+    order: SentenceOrder,
+    device: &Device,
+) -> Result<M65BenchReport, WorkspaceError> {
     let t0 = Instant::now();
     let dim = DEFAULT_CONCEPT_DIM;
     let (mut mem, concepts) = build_grounded_base_memory(dim);
@@ -1102,6 +1181,7 @@ pub fn run_m65_l3_immersion_bench(
             &mut grammar,
             &pivots_cache,
             disable_l3,
+            order,
             device,
         )?;
         languages.push(metrics);
@@ -1365,5 +1445,46 @@ mod tests {
             base.overall_score,
             after.overall_score
         );
+    }
+
+    #[test]
+    fn m69_reorder_sentences_preserves_multiset_and_determinism() {
+        let base: Vec<String> = vec![
+            "this sentence has five words".to_string(),
+            "short one".to_string(),
+            "a".to_string(),
+            "three word clause".to_string(),
+            "two words".to_string(),
+            "another longer sentence with six words".to_string(),
+        ];
+        let mut expected_sorted = base.clone();
+        expected_sorted.sort();
+
+        // Default preserves exact order.
+        let mut def = base.clone();
+        reorder_sentences(&mut def, SentenceOrder::Default);
+        assert_eq!(def, base);
+
+        // SimpleFirst sorts non-decreasing by token count and preserves multiset.
+        let mut sf = base.clone();
+        reorder_sentences(&mut sf, SentenceOrder::SimpleFirst);
+        let tok_counts: Vec<usize> = sf.iter().map(|s| s.split_whitespace().count()).collect();
+        assert!(tok_counts.windows(2).all(|w| w[0] <= w[1]));
+        let mut sf_check = sf.clone();
+        sf_check.sort();
+        assert_eq!(sf_check, expected_sorted);
+
+        // Shuffled is deterministic for a given seed, differs across seeds, and preserves multiset.
+        let mut shuf_a = base.clone();
+        let mut shuf_b = base.clone();
+        let mut shuf_c = base.clone();
+        reorder_sentences(&mut shuf_a, SentenceOrder::Shuffled { seed: 42 });
+        reorder_sentences(&mut shuf_b, SentenceOrder::Shuffled { seed: 42 });
+        reorder_sentences(&mut shuf_c, SentenceOrder::Shuffled { seed: 137 });
+        assert_eq!(shuf_a, shuf_b);
+        assert_ne!(shuf_a, shuf_c);
+        let mut shuf_check = shuf_a.clone();
+        shuf_check.sort();
+        assert_eq!(shuf_check, expected_sorted);
     }
 }
