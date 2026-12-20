@@ -2233,7 +2233,7 @@ pub(crate) fn run_train_plausibility(args: &[String]) -> Result<(), String> {
         rep.elapsed_secs
     );
     println!(
-        "  Triplets:   total={} (train={}, val={}) [cn={}, wiki={}, stories={}, wn={}] | unique_texts={}",
+        "  Triplets:   total={} (train={}, val={}) [cn={}, wiki={}, stories={}, wn={}, atomic={} (eval_dropped={})] | unique_texts={}",
         rep.total_triplets,
         rep.train_triplets,
         rep.val_triplets,
@@ -2348,7 +2348,11 @@ pub(crate) fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
     }
 
     let mut device = Device::default();
-    let dtype_label = configure_training_dtype(&mut device, use_bf16)?;
+    let dtype_label = configure_training_dtype(
+        &mut device,
+        if use_bf16 { Some(true) } else { None },
+        false,
+    )?;
     let infer_device = device.clone().without_autodiff();
     let ckpt_dir = data_root.join("checkpoints");
     let datasets_root = neuroaxis_ingest::resolve_train_dir(&data_root);
@@ -2447,7 +2451,11 @@ pub(crate) fn run_train_code_vocoder(args: &[String]) -> Result<(), String> {
     }
 
     let mut device = Device::default();
-    let dtype_label = configure_training_dtype(&mut device, use_bf16)?;
+    let dtype_label = configure_training_dtype(
+        &mut device,
+        if use_bf16 { Some(true) } else { None },
+        false,
+    )?;
     let infer_device = device.clone().without_autodiff();
     let ckpt_dir = data_root.join("checkpoints");
     let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -2656,7 +2664,11 @@ pub(crate) fn run_train_speech_stream_cli(args: &[String]) -> Result<(), String>
         i += 1;
     }
     let mut device = Device::default();
-    let dtype_label = configure_training_dtype(&mut device, use_bf16)?;
+    let dtype_label = configure_training_dtype(
+        &mut device,
+        if use_bf16 { Some(true) } else { None },
+        false,
+    )?;
     let infer_dev = device.clone().without_autodiff();
     let ckpt_dir = data_root.join("checkpoints");
     let datasets_root = neuroaxis_ingest::resolve_train_dir(&data_root);
@@ -2746,7 +2758,11 @@ pub(crate) fn run_train_neural_voice_cli(args: &[String]) -> Result<(), String> 
         i += 1;
     }
     let mut device = Device::default();
-    let dtype_label = configure_training_dtype(&mut device, use_bf16)?;
+    let dtype_label = configure_training_dtype(
+        &mut device,
+        if use_bf16 { Some(true) } else { None },
+        false,
+    )?;
     let ckpt_dir = data_root.join("checkpoints");
     let datasets_root = neuroaxis_ingest::resolve_train_dir(&data_root);
     println!(

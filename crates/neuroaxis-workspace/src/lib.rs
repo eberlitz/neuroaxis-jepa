@@ -120,7 +120,7 @@ pub use eval::{
     CoreV2HealthStats, EfficiencyEvalStats, EvalConfig, EvalReport, ExtendedCognitiveEvalStats,
     ExternalBenchmarksStats, MujocoEvalStats, MujocoTaskBenchStats, PerceptualEvalStats,
     PlanningEvalStats, PublishedDmControlBaseline, QaEvalStats, RecallHygieneStats,
-    ReferenceModelEntry, RippleRevisionEvalStats, RouterAndInnerVoiceStats,
+    RippleRevisionEvalStats, RouterAndInnerVoiceStats,
     SchemaReasoningEvalStats, SimLexEvalStats, SugarCrepeEvalStats, WicEvalStats,
     build_comparative_leaderboard, format_comparative_leaderboard, run_cognitive_eval, spearman_rho,
 };

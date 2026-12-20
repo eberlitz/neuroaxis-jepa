@@ -321,6 +321,10 @@ pub struct VocoderDecodeConfig {
     /// Positions with commit confidence below this threshold are eligible for `ReMDM` remasking.
     #[serde(default = "default_remask_conf_threshold")]
     pub remask_conf_threshold: f32,
+    /// M86 (`R-176` CDC + `R-132` ReMDM): maximum localized proposal-validation remask rounds
+    /// after initial block unmasking (`0` disables proposal-guided remasking).
+    #[serde(default)]
+    pub proposal_remask_rounds: usize,
 }
 
 impl Default for VocoderDecodeConfig {
@@ -335,6 +339,7 @@ impl Default for VocoderDecodeConfig {
             parallel_conf_threshold: default_parallel_conf_threshold(),
             remask_passes: default_remask_passes(),
             remask_conf_threshold: default_remask_conf_threshold(),
+            proposal_remask_rounds: 0,
         }
     }
 }
@@ -358,6 +363,16 @@ pub struct VocoderDecodeResult {
     /// Number of token revisions accepted during `ReMDM` (`R-132`) low-confidence remasking passes.
     #[serde(default)]
     pub remask_revisions: usize,
+    /// Number of CDC-style localized proposal-validation remask rounds executed (`M86`).
+    #[serde(default)]
+    pub proposal_remask_rounds_used: usize,
+    /// Total hole token positions remasked due to `ProposalValidator` invalid spans (`M86`).
+    #[serde(default)]
+    pub proposal_remasked_tokens: usize,
+    /// Whether the final decoded proposal had `0` invalid spans under the active `ProposalValidator`
+    /// (always `true` when no validator is configured).
+    #[serde(default)]
+    pub proposal_valid: bool,
 }
 
 /// Pre-LN Block-Diffusion Transformer layer:
@@ -1783,6 +1798,9 @@ impl TextVocoder {
             all_finite,
             weakest_hole_idx: None,
             remask_revisions,
+            proposal_remask_rounds_used: 0,
+            proposal_remasked_tokens: 0,
+            proposal_valid: true,
         })
     }
 
@@ -1842,6 +1860,58 @@ impl TextVocoder {
         copy_keys: &[Vec<f32>],
         copy_spans: &[String],
         cfg: &VocoderDecodeConfig,
+        device: &Device,
+    ) -> Result<VocoderDecodeResult, GroundingError> {
+        self.inpaint_block_with_proposal_remask(
+            bpe,
+            prefix_ids,
+            template_block,
+            hole_mask,
+            allowed_per_pos,
+            banned_tuples,
+            banned_focus,
+            slots,
+            cond,
+            copy_keys,
+            copy_spans,
+            cfg,
+            "",
+            "",
+            "",
+            None,
+            device,
+        )
+    }
+
+    /// CDC-style (`R-176`) + ReMDM (`R-132`) localized proposal-validation remasking inside
+    /// the cached `BD3-LM` block inpainting loop (`M86`):
+    /// - Runs initial parallel unmasking over `hole_mask`.
+    /// - If `validator` is provided and `cfg.proposal_remask_rounds > 0`, validates the full
+    ///   materialized proposal (`locked_head + block_text + locked_tail`).
+    /// - On `0` invalid spans, exits immediately with zero extra forward passes.
+    /// - On invalid spans, maps byte ranges strictly onto `hole_mask` positions, applies a
+    ///   soft logit penalty to the violating token IDs (avoiding rigid hard lockouts, `R-179`),
+    ///   remasks ONLY those violating positions, and re-denoises them reusing cached prefix/slot KV.
+    /// - Parser failures return `Err(GroundingError::ProposalValidation(_))` and never panic.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inpaint_block_with_proposal_remask(
+        &self,
+        bpe: &ByteBpeTokenizer,
+        prefix_ids: &[u16],
+        template_block: &[u16],
+        hole_mask: &[bool],
+        allowed_per_pos: &[Option<Vec<u16>>],
+        banned_tuples: &[Vec<u16>],
+        banned_focus: &[Option<usize>],
+        slots: &[Vec<f32>],
+        cond: &[f32; VOCODER_COND_DIM],
+        copy_keys: &[Vec<f32>],
+        copy_spans: &[String],
+        cfg: &VocoderDecodeConfig,
+        lang_id: &str,
+        locked_head: &str,
+        locked_tail: &str,
+        validator: Option<&dyn crate::proposal_validator::ProposalValidator>,
         device: &Device,
     ) -> Result<VocoderDecodeResult, GroundingError> {
         let t_total = Instant::now();
@@ -2213,6 +2283,206 @@ impl TextVocoder {
             }
         }
 
+        // M86 (`R-176` CDC + `R-132` ReMDM): localized proposal-validation remasking rounds.
+        // Zero extra forward passes when the initial proposal is already syntactically valid.
+        let mut proposal_remask_rounds_used = 0usize;
+        let mut proposal_remasked_tokens = 0usize;
+        let mut proposal_valid = true;
+
+        if all_finite && cfg.proposal_remask_rounds > 0 {
+            if let Some(val) = validator {
+                let mut soft_penalties: Vec<(usize, u16)> = Vec::new();
+                for _round in 0..cfg.proposal_remask_rounds {
+                    let mut trim_active = active.clone();
+                    while trim_active.last() == Some(&BPE_PAD_ID) {
+                        trim_active.pop();
+                    }
+                    let (block_text, tok_offsets) =
+                        bpe.decode_with_copy_spans_and_offsets(&trim_active, copy_spans);
+                    let full_code = format!("{locked_head}{block_text}{locked_tail}");
+                    let invalid_spans = val.validate_proposal(lang_id, &full_code)?;
+                    if invalid_spans.is_empty() {
+                        proposal_valid = true;
+                        break;
+                    }
+                    proposal_valid = false;
+
+                    let mut remask_positions =
+                        crate::proposal_validator::map_invalid_spans_to_hole_positions(
+                            &tok_offsets,
+                            hole_mask,
+                            locked_head.len(),
+                            &invalid_spans,
+                        );
+                    if remask_positions.is_empty() && !hole_positions.is_empty() {
+                        // Fallback: remask the single lowest-confidence hole position.
+                        if let Some((hi, _)) = hole_positions
+                            .iter()
+                            .enumerate()
+                            .min_by(|&(a, _), &(b, _)| {
+                                hole_confs[a]
+                                    .partial_cmp(&hole_confs[b])
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                        {
+                            remask_positions.push(hole_positions[hi]);
+                        }
+                    }
+                    if remask_positions.is_empty() {
+                        break;
+                    }
+
+                    // Record soft penalties on the exact violating tokens (avoiding hard lockouts, R-179)
+                    // and revert ONLY `remask_positions` back to `[MASK]`.
+                    for &pos in &remask_positions {
+                        if pos < blk && hole_mask.get(pos).copied().unwrap_or(false) {
+                            soft_penalties.push((pos, active[pos]));
+                            active[pos] = BPE_MASK_ID;
+                            is_masked[pos] = true;
+                        }
+                    }
+                    let mut rem_left = is_masked.iter().filter(|&&m| m).count();
+                    if rem_left == 0 {
+                        break;
+                    }
+                    proposal_remask_rounds_used += 1;
+                    proposal_remasked_tokens += rem_left;
+
+                    let micro_steps = rem_left.min(max_steps).max(1);
+                    for mstep in 0..micro_steps {
+                        if rem_left == 0 {
+                            break;
+                        }
+                        total_denoise_steps += 1;
+                        let noise_t = (rem_left as f32 / blk as f32).clamp(0.05, 1.0);
+                        let act_i32: Vec<i32> = active.iter().map(|&id| id as i32).collect();
+                        let act_t = Tensor::<2, Int>::from_data(
+                            TensorData::new(act_i32, [1, blk]),
+                            &infer_dev,
+                        );
+                        let (v_logits_t, copy_out) = self.forward_active_block_cached(
+                            act_t,
+                            &pos_blk,
+                            &c_mem,
+                            cached_prefix_kvs.as_deref(),
+                            &layer_kvs,
+                            cp_mem_t.as_ref(),
+                            &mem_bias_4d,
+                            has_copy.then_some(&copy_bias),
+                            &[noise_t],
+                        );
+
+                        let mut step_bias = gram_bias.clone();
+                        for &(p_pos, p_tid) in &soft_penalties {
+                            let tid_idx = p_tid as usize;
+                            if p_pos < blk && tid_idx < v_size {
+                                step_bias[p_pos * v_size + tid_idx] -= 10.0;
+                            }
+                        }
+                        let bias_t = Tensor::<3>::from_data(
+                            TensorData::new(step_bias, [1, blk, v_size]),
+                            &infer_dev,
+                        );
+                        let adj_logits = if let (
+                            Some((cg_logits_t, cs_logits_t)),
+                            Some(z_pre),
+                            Some(z_post),
+                        ) = (copy_out, zeros_pre_copy.as_ref(), zeros_post_copy.as_ref())
+                        {
+                            let copy_boost = activation::sigmoid(cg_logits_t)
+                                * activation::softmax(cs_logits_t, 2).mul_scalar(cfg.copy_gate_boost);
+                            let copy_boost_full =
+                                Tensor::cat(vec![z_pre.clone(), copy_boost, z_post.clone()], 2);
+                            v_logits_t + bias_t + copy_boost_full
+                        } else {
+                            v_logits_t + bias_t
+                        };
+
+                        let probs = activation::softmax(adj_logits, 2);
+                        let (max_probs_t, best_ids_t) = probs.clone().max_dim_with_indices(2);
+                        let top1_mask = probs.clone().equal(max_probs_t.clone()).float();
+                        let probs2 = probs - top1_mask.mul_scalar(2.0);
+                        let (second_probs_t, second_ids_t) = probs2.max_dim_with_indices(2);
+
+                        let top2_probs = Tensor::cat(vec![max_probs_t, second_probs_t], 2)
+                            .try_into_data()
+                            .map_err(|e| GroundingError::TensorRead(e.to_string()))?
+                            .convert::<f32>()
+                            .try_to_vec::<f32>()
+                            .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
+                        let top2_ids = Tensor::cat(vec![best_ids_t, second_ids_t], 2)
+                            .try_into_data()
+                            .map_err(|e| GroundingError::TensorRead(e.to_string()))?
+                            .try_to_vec::<i32>()
+                            .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
+
+                        if !top2_probs.iter().all(|x| x.is_finite()) {
+                            all_finite = false;
+                            break;
+                        }
+
+                        let mut cands: Vec<(usize, u16, f32, f32)> = Vec::with_capacity(rem_left);
+                        for &pos in &hole_positions {
+                            if !is_masked[pos] {
+                                continue;
+                            }
+                            let mut tid = top2_ids[pos * 2].clamp(0, (v_size - 1) as i32) as u16;
+                            let p1 = top2_probs[pos * 2].clamp(0.0, 1.0);
+                            let p2 = top2_probs[pos * 2 + 1].clamp(0.0, 1.0);
+                            let margin = (p1 - p2).max(0.0);
+                            if let Some(Some(allowed)) = allowed_per_pos.get(pos) {
+                                if !allowed.contains(&tid) {
+                                    let tid2 =
+                                        top2_ids[pos * 2 + 1].clamp(0, (v_size - 1) as i32) as u16;
+                                    if allowed.contains(&tid2) {
+                                        tid = tid2;
+                                    } else if let Some(&fallback) = allowed.first() {
+                                        tid = fallback;
+                                    }
+                                }
+                            }
+                            cands.push((pos, tid, p1, margin));
+                        }
+                        cands.sort_by(|a, b| {
+                            b.3.partial_cmp(&a.3)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| {
+                                    b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                                .then_with(|| a.0.cmp(&b.0))
+                        });
+                        let steps_left = micro_steps - mstep;
+                        let commit_n = if steps_left <= 1 { cands.len() } else { 1 };
+                        for &(pos, tid, conf, _) in cands.iter().take(commit_n) {
+                            active[pos] = tid;
+                            is_masked[pos] = false;
+                            rem_left = rem_left.saturating_sub(1);
+                            conf_sum += conf;
+                            conf_cnt += 1;
+                            if let Some(hi) = hole_positions.iter().position(|&p| p == pos) {
+                                hole_confs[hi] = conf;
+                            }
+                        }
+                    }
+                    if !all_finite {
+                        break;
+                    }
+                }
+
+                // Final validity check if we executed at least one remask round.
+                if all_finite && !proposal_valid {
+                    let mut trim_active = active.clone();
+                    while trim_active.last() == Some(&BPE_PAD_ID) {
+                        trim_active.pop();
+                    }
+                    let (block_text, _) =
+                        bpe.decode_with_copy_spans_and_offsets(&trim_active, copy_spans);
+                    let full_code = format!("{locked_head}{block_text}{locked_tail}");
+                    proposal_valid = val.validate_proposal(lang_id, &full_code)?.is_empty();
+                }
+            }
+        }
+
         let weakest_hole_idx = hole_positions
             .iter()
             .enumerate()
@@ -2258,7 +2528,10 @@ impl TextVocoder {
             copy_hits,
             all_finite,
             weakest_hole_idx,
-            remask_revisions: 0,
+            remask_revisions: proposal_remasked_tokens,
+            proposal_remask_rounds_used,
+            proposal_remasked_tokens,
+            proposal_valid,
         })
     }
 
@@ -2828,5 +3101,154 @@ mod tests {
             .expect("remdm sliding prefix decode");
         assert!(res.all_finite);
         assert!(res.blocks_generated >= 4);
+    }
+
+    #[test]
+    fn m86_localized_proposal_remask_preserves_locked_tokens_and_propagates_parser_error() {
+        use crate::proposal_validator::{
+            InvalidSpan, ProposalValidationError, ProposalValidator,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FlagFirstProposalValidator {
+            calls: AtomicUsize,
+        }
+        impl ProposalValidator for FlagFirstProposalValidator {
+            fn name(&self) -> &'static str {
+                "mock_flag_first"
+            }
+            fn validate_proposal(
+                &self,
+                _lang_id: &str,
+                code: &str,
+            ) -> Result<Vec<InvalidSpan>, ProposalValidationError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Flag a byte inside the hole region (right after locked_head)
+                    Ok(vec![InvalidSpan {
+                        start_byte: 4,
+                        end_byte: 6.min(code.len()),
+                        reason: "mock_syntax_error".to_string(),
+                    }])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+        }
+
+        struct FailingValidator;
+        impl ProposalValidator for FailingValidator {
+            fn name(&self) -> &'static str {
+                "mock_failing"
+            }
+            fn validate_proposal(
+                &self,
+                lang_id: &str,
+                _code: &str,
+            ) -> Result<Vec<InvalidSpan>, ProposalValidationError> {
+                Err(ProposalValidationError::ParseFailed {
+                    lang: lang_id.to_string(),
+                    detail: "simulated parser error".to_string(),
+                })
+            }
+        }
+
+        let device = Device::default().without_autodiff();
+        let bpe = ByteBpeTokenizer::byte_only();
+        let cfg = TextVocoderConfig {
+            slot_dim: 16,
+            d_model: 32,
+            n_layers: 1,
+            n_heads: 2,
+            d_ff: 64,
+            cond_dim: VOCODER_COND_DIM,
+            vocab_size: bpe.vocab_size(),
+            block_size: 8,
+            max_seq_len: 16,
+            max_slots: 2,
+            max_copy_slots: 2,
+        };
+        let voc = TextVocoder::new(&cfg, &device);
+        let slots = vec![vec![0.1f32; 16]; 2];
+        let cond = build_vocoder_cond_vec(
+            VOCODER_LANG_CODE,
+            VOCODER_INTENT_CODE,
+            0.1,
+            0.1,
+            0.0,
+            0.1,
+            0.1,
+            0.0,
+            0.0,
+        );
+        let locked_tok = bpe.encode("x")[0];
+        let template_block = vec![locked_tok, locked_tok, BPE_MASK_ID, BPE_MASK_ID, locked_tok, BPE_PAD_ID, BPE_PAD_ID, BPE_PAD_ID];
+        let hole_mask = vec![false, false, true, true, false, false, false, false];
+        let allowed_per_pos = vec![None; 8];
+        let dec = VocoderDecodeConfig {
+            denoise_steps: 2,
+            proposal_remask_rounds: 2,
+            ..Default::default()
+        };
+
+        let mock_val = FlagFirstProposalValidator {
+            calls: AtomicUsize::new(0),
+        };
+        let res = voc
+            .inpaint_block_with_proposal_remask(
+                &bpe,
+                &[],
+                &template_block,
+                &hole_mask,
+                &allowed_per_pos,
+                &[],
+                &[],
+                &slots,
+                &cond,
+                &[],
+                &[],
+                &dec,
+                "rust",
+                "fn ",
+                " }",
+                Some(&mock_val),
+                &device,
+            )
+            .expect("localized proposal remask");
+        assert!(res.all_finite);
+        assert_eq!(res.proposal_remask_rounds_used, 1);
+        assert!(res.proposal_remasked_tokens >= 1);
+        assert!(res.proposal_valid);
+        // Locked tokens must remain 100% preserved
+        assert_eq!(res.token_ids[0], locked_tok);
+        assert_eq!(res.token_ids[1], locked_tok);
+        assert_eq!(res.token_ids[4], locked_tok);
+
+        // Parser failure must return structured Err, never panic
+        let err = voc.inpaint_block_with_proposal_remask(
+            &bpe,
+            &[],
+            &template_block,
+            &hole_mask,
+            &allowed_per_pos,
+            &[],
+            &[],
+            &slots,
+            &cond,
+            &[],
+            &[],
+            &dec,
+            "rust",
+            "fn ",
+            " }",
+            Some(&FailingValidator),
+            &device,
+        );
+        assert!(matches!(
+            err,
+            Err(GroundingError::ProposalValidation(
+                ProposalValidationError::ParseFailed { .. }
+            ))
+        ));
     }
 }

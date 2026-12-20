@@ -7,6 +7,7 @@ license.workspace = true
 [features]
 default = []
 mujoco = ["neuroaxis-mujoco/mujoco"]
+treesitter = ["neuroaxis-treesitter/treesitter"]
 vulkan = ["burn/vulkan"]
 rocm = ["burn/rocm"]
 
@@ -17,6 +18,7 @@ neuroaxis-ingest = { path = "../neuroaxis-ingest" }
 neuroaxis-grounding = { path = "../neuroaxis-grounding" }
 neuroaxis-workspace = { path = "../neuroaxis-workspace" }
 neuroaxis-mujoco = { path = "../neuroaxis-mujoco" }
+neuroaxis-treesitter = { path = "../neuroaxis-treesitter" }
 burn.workspace = true
 flate2.workspace = true
 serde.workspace = true

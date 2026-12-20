@@ -92,23 +92,48 @@ pub(crate) fn read_sysfs_gib(path: &str) -> Option<f64> {
 }
 
 
-pub(crate) fn configure_training_dtype(device: &mut Device, use_bf16: bool) -> Result<&'static str, String> {
-    let env_bf16 = std::env::var("NEUROAXIS_TRAIN_DTYPE")
+pub(crate) fn configure_training_dtype(
+    device: &mut Device,
+    requested_bf16: Option<bool>,
+    auto_bf16: bool,
+) -> Result<&'static str, String> {
+    let env_pref = std::env::var("NEUROAXIS_TRAIN_DTYPE")
         .ok()
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("bf16"));
-    if use_bf16 || env_bf16 {
-        if !device.supports_dtype(burn::tensor::FloatDType::BF16) {
-            return Err(format!(
-                "--bf16 requested, but active device {device:?} does not support BF16 (on AMD Strix Halo, build with `--features rocm` and run with `BURN_DEVICE=rocm` inside `rocm-dev` with `rocwmma-devel` installed)"
-            ));
+        .and_then(|v| {
+            let trimmed = v.trim();
+            if trimmed.eq_ignore_ascii_case("bf16") {
+                Some(true)
+            } else if trimmed.eq_ignore_ascii_case("f32") {
+                Some(false)
+            } else {
+                None
+            }
+        });
+    match requested_bf16.or(env_pref) {
+        Some(true) => {
+            if !device.supports_dtype(burn::tensor::FloatDType::BF16) {
+                return Err(format!(
+                    "--bf16 requested, but active device {device:?} does not support BF16 (on AMD Strix Halo, build with `--features rocm` and run with `BURN_DEVICE=rocm` inside `rocm-dev` with `rocwmma-devel` installed)"
+                ));
+            }
+            device
+                .configure(burn::tensor::FloatDType::BF16)
+                .map_err(|e| format!("failed configuring BF16 on {device:?}: {e}"))?;
+            println!("Active Training DType:   BF16 (rocWMMA tensor cores enabled)");
+            Ok("bf16")
         }
-        device
-            .configure(burn::tensor::FloatDType::BF16)
-            .map_err(|e| format!("failed configuring BF16 on {device:?}: {e}"))?;
-        println!("Active Training DType:   BF16 (rocWMMA tensor cores enabled)");
-        Ok("bf16")
-    } else {
-        Ok("f32")
+        Some(false) => Ok("f32"),
+        None => {
+            if auto_bf16 && device.supports_dtype(burn::tensor::FloatDType::BF16) {
+                device
+                    .configure(burn::tensor::FloatDType::BF16)
+                    .map_err(|e| format!("failed configuring BF16 on {device:?}: {e}"))?;
+                println!("Active Training DType:   BF16 (auto-enabled; rocWMMA tensor cores)");
+                Ok("bf16")
+            } else {
+                Ok("f32")
+            }
+        }
     }
 }
 
@@ -121,7 +146,7 @@ pub(crate) fn init_strix_halo_gpu() -> Result<(Device, String), String> {
         || (env_dev.is_none() && cfg!(feature = "rocm"));
     if use_rocm {
         let mut device = Device::default();
-        let dtype_label = configure_training_dtype(&mut device, false)?;
+        let dtype_label = configure_training_dtype(&mut device, None, false)?;
         let desc = format!("ROCm/HIP | dtype={dtype_label} | device={device:?}");
         return Ok((device, desc));
     }
@@ -129,7 +154,7 @@ pub(crate) fn init_strix_halo_gpu() -> Result<(Device, String), String> {
         || (env_dev.is_none() && cfg!(feature = "vulkan"));
     if use_vulkan_spirv {
         let mut device = Device::default();
-        let dtype_label = configure_training_dtype(&mut device, false)?;
+        let dtype_label = configure_training_dtype(&mut device, None, false)?;
         let desc = format!("Vulkan/SPIR-V (CubeCL) | dtype={dtype_label} | device={device:?}");
         return Ok((device, desc));
     }

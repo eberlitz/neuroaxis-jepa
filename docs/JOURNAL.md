@@ -344,3 +344,33 @@
   - While CSQA improved (`+0.8 pp`) and WiC nudged up (`+0.31 pp`), **PIQA regressed (`-1.2 pp`) and Suite J Macro regressed (`-0.8 pp`)**, failing the pre-registered non-regression gate and directly corroborating counterpoints `R-220` (Ma et al. AAAI 2021), `R-221` (PIQA), and `R-222` (ARC-C).
   - **Reverted** `data/sessions/live/memory.cbor` from `memory.cbor.pre_m71.bak` and `data/checkpoints/plausibility_512d.bpk` from `data/checkpoints_prev/1797759764_plausibility_512d.bpk` (`0` frozen hash changes, `README.md` leaderboard unchanged). Kept M71 ingestion/training tooling strictly **opt-in** (`max_atomic2020 = 0` default).
 - **Verification:** `scargo clippy --offline --workspace --all-targets -- -D warnings` clean (`0` warnings/errors); `scargo test --offline --workspace -- --test-threads=1` **`460/460` passed** (`15` suites, `252.78s`, incl. `+3` new M71 unit tests).
+
+### D-080 — Milestone 86: CDC-Style Localized Remask from Parsed Proposal & Optional `neuroaxis-treesitter` (`2026-12-20`)
+- **Literature Verification (Step 0, `docs/REFERENCES.md`):**
+  - `R-176` (*CDC*, Shao et al., NeurIPS 2026 `arXiv:2605.16829`): verified real; uses **MDFI** (incremental AST/Tree-sitter parsing + static analysis mapped onto PDGs for targeted remasking & mask insertion) + **GradGuide** (`Dream-Coder 7B` MBPP-C++ `27.7% -> 59.2%` vs rigid `CFG-CD` `25.7%`). The notes' `15–30 µs` / `1.5–2×` figures remained unverified; we measured host validation latency directly below (`10.74 µs` tree-sitter, `0.29 µs` pure-Rust delimiter-tree).
+  - `R-177` (ICLR 2026 `arXiv:2508.10111`) and `R-178` (`Dgrammar`, AACL-IJCNLP 2026 `2026.aacl-long.225`) remain rejected per M86 scope; `R-179` (NeurIPS 2024) warns rigid masks distort distribution; `R-223` (*TreeDiff*, SURGeLLM 2026 `arXiv:2508.01473`) and `R-224` (*Primal-Dual Guided Decoding*, NeurIPS 2026 `arXiv:2605.09749`) logged as counterpoints motivating soft logit penalties (`-10.0` on offending tokens) over hard vocabulary lockouts.
+- **Implementation (pure-Rust core + isolated optional `crates/neuroaxis-treesitter`, `D-064`, zero `.bpk` writes):**
+  - `crates/neuroaxis-grounding/src/proposal_validator.rs`: added `ProposalValidator` trait, `InvalidSpan`, `ProposalValidationError` (structured errors, zero panics), pure-Rust `DelimiterTreeValidator` driven by M70 `CodeLangRegistry`/`CodeLangSpec`, `merge_invalid_spans`, and `map_invalid_spans_to_hole_positions` (strictly restricted to `hole_mask[pos] == true`, never remasking locked surrounding template tokens).
+  - `crates/neuroaxis-grounding/src/bpe.rs`: added `ByteBpeTokenizer::decode_with_copy_spans_and_offsets` for exact token-to-UTF-8-byte span mapping.
+  - `crates/neuroaxis-grounding/src/text_vocoder.rs`: added additive `#[serde(default)]` `proposal_remask_rounds` to `VocoderDecodeConfig`, telemetry fields (`proposal_remask_rounds_used`, `proposal_remasked_tokens`, `proposal_valid`) to `VocoderDecodeResult`, and `TextVocoder::inpaint_block_with_proposal_remask` reusing cached prefix/slot KV with soft logit penalties and zero extra forward passes on already-valid proposals.
+  - `crates/neuroaxis-workspace/src/code_vocoder_pipeline.rs`: wired `ProposalValidator` (defaulting to `DelimiterTreeValidator`), `disable_position_masks`, and `synthesize_and_repair_with_spec` across all 7 M70 languages.
+  - `crates/neuroaxis-treesitter`: isolated optional crate (mirroring `neuroaxis-mujoco`) with `--features treesitter` (`tree-sitter 0.25.10` + 7 grammar crates: Rust, Python, Go, TypeScript, JavaScript, HTML, CSS), iterative `TreeCursor` `ERROR`/`MISSING` extraction, and `FallbackProposalValidator` delegating to `DelimiterTreeValidator` when built without `--features treesitter`. Core crates remain 100% C/FFI-free.
+  - `crates/neuroaxis-cli`: added `bench m86` and optional `--features treesitter`.
+- **Measured Results (`neuroaxis-cli demo code-synth` & `neuroaxis-cli bench m86`, release, `--offline`):**
+  - **`demo code-synth` (R1 acceptance gate):** **`12/12 (100.0%)`** syntax-valid, **`12/12 (100.0%)`** strict R1 `pass@1`, **`12/12 (100.0%)`** locked surrounding code, `+64.00 MiB` VRAM, `0` frozen `.bpk` writes.
+  - **7-Language Proposal Validation & Localization Microbench (`rust`, `python`, `go`, `typescript`, `javascript`, `html`, `css`):**
+    | Validator | TP | FP | Mean Latency | Unknown-Lang Err (0 panics) |
+    |---|---:|---:|---:|---|
+    | `delimiter_tree` (pure-Rust default) | `100.0%` | `0.0%` | `0.29 µs/proposal` | `true` |
+    | `tree_sitter` (`--features treesitter`) | `100.0%` | `0.0%` | `10.74 µs/proposal` | `true` |
+  - **Part A — 12-Task R1 Code-Synth Suite (Rust + Python, live `code_vocoder_512d.bpk`):**
+    | Arm | Syntax-Valid | Strict R1 `pass@1` | `pass@3` | Remask Rounds / Toks | Mean `ms/blk` | Wall-Time Delta |
+    |---|---:|---:|---:|---:|---:|---:|
+    | `masked_no_val` (control) | `11/12 (91.7%)` | `11/12 (91.7%)` | `11/12` | `0 / 0` | `7.50 ms` | `+0.0%` |
+    | `masked_delim_remask` | `11/12 (91.7%)` | `11/12 (91.7%)` | `11/12` | `0 / 0` | `6.97 ms` | `-7.0%` |
+    | `masked_ts_remask` (`tree-sitter`) | **`12/12 (100.0%)`** | `11/12 (91.7%)` | **`12/12`** | `1 / 1` | `7.70 ms` | **`+2.6%`** |
+    | `unmasked_no_val` (Step-0 control) | `5/12 (41.7%)` | `2/12 (16.7%)` | `3/12` | `0 / 0` | `32.25 ms` | `+0.0%` |
+    | `unmasked_delim_remask` | `5/12 (41.7%)` | `2/12 (16.7%)` | `2/12` | `29 / 47` | `36.42 ms` | `+12.9%` |
+    | `unmasked_ts_remask` (`tree-sitter`) | **`6/12 (50.0%)`** | **`3/12 (25.0%)`** | `3/12` | `45 / 301` | `63.18 ms` | `+95.9%` |
+  - **Honest Caveat (M85 Dependency):** `code_vocoder_512d.bpk` is the pre-M85 Rust/Python checkpoint (`Part B.2` 7-language unmasked probe stayed at `2/7` syntax-valid / `2/7` R1 because the 19.5M weights have not seen Go/TS/JS/HTML/CSS yet, corroborating `R-134`); full multilingual `pass@1` evaluation will re-run `bench m86` once `M85` polyglot weights land.
+- **Verification:** `scargo clippy --offline --workspace --all-targets -- -D warnings` clean; `scargo clippy --offline -p neuroaxis-treesitter -p neuroaxis-cli --features treesitter --all-targets -- -D warnings` clean; `scargo test --offline --workspace -- --test-threads=1` **`465/465 passed`** (`17` suites, `258.37s`); `scargo test --offline -p neuroaxis-treesitter --features treesitter -- --test-threads=1` **`2/2 passed`**; `0` frozen `.bpk` writes.

@@ -429,14 +429,14 @@ pub fn init_hybrid_normuon(
 /// bool-mask cautious weight decay (which breaks `burn-fusion` streams by `+36–53 ms/step`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum VocoderOptimizerKind {
-    /// Mixed-precision `FP32` master-weight `AdamW` (default for backwards compatibility).
-    #[default]
+    /// Mixed-precision `FP32` master-weight `AdamW`.
     AdamW,
     /// Hybrid Polar-Express `Muon` on 2D hidden Transformer layers + `Fp32MasterAdamW` elsewhere.
     Muon,
     /// Hybrid Polar-Express `NorMuon` (per-row `β₂` normalization) on 2D hidden Transformer
-    /// layers + `Fp32MasterAdamW` elsewhere (`~2.4×` lower held-out ppl at equal wall-clock time
-    /// and `-0.58 GiB` VRAM vs `AdamW` on `ROCm + BF16`).
+    /// layers + `Fp32MasterAdamW` elsewhere (default; `~2.4×` lower held-out ppl at equal
+    /// wall-clock time and `-0.58 GiB` VRAM vs `AdamW` on `ROCm + BF16`).
+    #[default]
     NorMuon,
 }
 
@@ -479,6 +479,11 @@ mod tests {
     use burn::nn::{Linear, LinearConfig};
     use burn::optim::GradientsParams;
     use burn::tensor::TensorData;
+
+    #[test]
+    fn vocoder_optimizer_kind_defaults_to_normuon() {
+        assert_eq!(VocoderOptimizerKind::default(), VocoderOptimizerKind::NorMuon);
+    }
 
     #[test]
     fn fp32_master_adamw_preserves_small_lr_updates_and_beta2_decay_in_bf16() {

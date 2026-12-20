@@ -1403,7 +1403,7 @@ pub(crate) fn run_bench_backend(args: &[String]) -> Result<(), String> {
     let mut optim_ab = false;
     let mut dtype_str = "f32".to_string();
     let mut clip_str = "norm".to_string();
-    let mut optim_str = "adamw".to_string();
+    let mut optim_str = "normuon".to_string();
     let mut lr: f64 = 6.0e-4;
     let mut data_root = default_data_root();
     let mut save_ckpt: Option<PathBuf> = None;
@@ -3518,3 +3518,551 @@ pub(crate) fn run_m66_bench_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+
+/// Milestone 86 (`CODE-3`): CDC-style localized proposal-validation remasking benchmark.
+///
+/// Runs:
+/// - **Part A (R1 Code-Synth Suite, n=12 Rust+Python):** compares `masked_no_val`,
+///   `unmasked_no_val` (Step-0 no-mask control), `unmasked_delim_remask`, `masked_delim_remask`,
+///   and (when built with `--features treesitter`) `unmasked_ts_remask` and `masked_ts_remask`.
+/// - **Part B (7-Language Multilingual Suite, `config/code_langs.json`):** runs live
+///   unmasked synthesis + localized remasking across Rust, Python, TypeScript, JavaScript, Go,
+///   HTML, and CSS, plus a deterministic 7-language corrupted-proposal localization microbench
+///   reporting true-positive rate, false-positive rate, latency (µs/proposal), and 0 panics.
+pub(crate) fn run_m86_bench_cli(args: &[String]) -> Result<(), String> {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let mut data_root = default_data_root();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data-root" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    data_root = PathBuf::from(v);
+                }
+            }
+            other => return Err(format!("unknown option for bench m86: '{other}'")),
+        }
+        i += 1;
+    }
+
+    let dim = DEFAULT_CONCEPT_DIM;
+    let ckpt_dir = data_root.join("checkpoints");
+    let infer_dev = Device::default().without_autodiff();
+    let ts_enabled = neuroaxis_treesitter::is_treesitter_enabled();
+    println!(
+        "=== Milestone 86 (CODE-3): CDC-Style Localized Proposal Remask Benchmark (treesitter={}) ===",
+        ts_enabled
+    );
+
+    // Load M70 multilingual registry from config/code_langs.json (fallback to bootstrap).
+    let cfg_path = PathBuf::from("config/code_langs.json");
+    let registry = if cfg_path.is_file() {
+        neuroaxis_grounding::CodeLangRegistry::from_json_file(&cfg_path)
+            .map_err(|e| format!("failed loading {}: {e}", cfg_path.display()))?
+    } else {
+        neuroaxis_grounding::CodeLangRegistry::bootstrap()
+    };
+
+    // Part B.1: Deterministic 7-language validator localization microbenchmark (CPU-only).
+    println!("\n--- Part B.1: 7-Language Proposal Validation & Span Localization Microbench ---");
+    let valid_fixtures: &[(&str, &str)] = &[
+        ("rust", "pub fn sum(a: i32, b: i32) -> i32 {\n    if a < b { b } else { a + b }\n}"),
+        ("python", "def gap(a: int, b: int) -> int:\n    return a - b\n"),
+        ("go", "package main\nfunc sum(a int, b int) int {\n    return a + b\n}\n"),
+        ("typescript", "export function add(a: number, b: number): number {\n  return a + b;\n}\n"),
+        ("javascript", "function add(a, b) {\n  return a + b;\n}\n"),
+        ("html", "<div class=\"card\"><span>ok</span><br></div>"),
+        ("css", ".card { color: red; padding: 8px; }"),
+    ];
+    let broken_fixtures: &[(&str, &str)] = &[
+        ("rust", "pub fn sum(a: i32, b: i32) -> i32 {\n    (a + b\n}"),
+        ("python", "def gap(a: int, b: int) -> int:\n    return a + )\n"),
+        ("go", "package main\nfunc sum(a int, b int) int {\n    return a + \n}\n"),
+        ("typescript", "export function f(x: number): number { return [x + 1); }"),
+        ("javascript", "function f(x) { return (x + ; }"),
+        ("html", "<div><span class=\"unterminated></div>"),
+        ("css", ".card { color: ;;; } }"),
+    ];
+
+    let delim_val: Arc<dyn neuroaxis_grounding::ProposalValidator> = Arc::new(
+        neuroaxis_grounding::DelimiterTreeValidator::new(registry.clone()),
+    );
+    let mut validators: Vec<(&str, Arc<dyn neuroaxis_grounding::ProposalValidator>)> =
+        vec![("delimiter_tree", Arc::clone(&delim_val))];
+    if ts_enabled {
+        validators.push((
+            "tree_sitter",
+            Arc::new(neuroaxis_treesitter::TreeSitterValidator::new()),
+        ));
+    }
+
+    for (vname, val) in &validators {
+        let mut fp = 0usize;
+        let mut tp = 0usize;
+        let t0 = Instant::now();
+        let reps = 20usize;
+        for _ in 0..reps {
+            for &(lang, code) in valid_fixtures {
+                let spans = val
+                    .validate_proposal(lang, code)
+                    .map_err(|e| format!("{vname} valid {lang} error: {e}"))?;
+                if !spans.is_empty() {
+                    fp += 1;
+                }
+            }
+            for &(lang, code) in broken_fixtures {
+                let spans = val
+                    .validate_proposal(lang, code)
+                    .map_err(|e| format!("{vname} broken {lang} error: {e}"))?;
+                if !spans.is_empty() {
+                    tp += 1;
+                }
+            }
+        }
+        let total_calls = reps * (valid_fixtures.len() + broken_fixtures.len());
+        let mean_us = (t0.elapsed().as_secs_f64() * 1e6) / (total_calls as f64);
+        let tp_rate = 100.0 * (tp as f64) / ((reps * broken_fixtures.len()) as f64);
+        let fp_rate = 100.0 * (fp as f64) / ((reps * valid_fixtures.len()) as f64);
+        let unknown_ok = matches!(
+            val.validate_proposal("nonexistent_lang_m86", "foo"),
+            Err(neuroaxis_grounding::ProposalValidationError::UnsupportedLanguage(_))
+        );
+        println!(
+            "  {:<16} | TP={:5.1}% | FP={:4.1}% | latency={:6.2} us/proposal | unknown_err={}",
+            vname, tp_rate, fp_rate, mean_us, unknown_ok
+        );
+    }
+
+    // Load live memory, ContextualTextEncoder, Core v3, and CodeVocoderPipeline.
+    let session_dir = data_root.join("sessions").join("live");
+    let memory = if let Some((mem, _)) = load_live_session(&session_dir)
+        .map_err(|e| format!("failed loading live session '{}': {e}", session_dir.display()))?
+    {
+        mem
+    } else {
+        let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", dim));
+        let (mem, _) = load_or_hydrate_cached_memory(
+            &data_root.join("cache"),
+            &grounding_ckpt,
+            DEFAULT_INTERACTIVE_CONCEPTS,
+            &infer_dev,
+        )
+        .map_err(|e| format!("failed hydrating cached memory: {e}"))?;
+        mem
+    };
+
+    let ctx_path = ckpt_dir.join(ckpt_name("contextual_text", dim));
+    let ctx_enc = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &infer_dev)
+        .load_checkpoint(&ctx_path)
+        .map_err(|e| format!("failed loading ContextualTextEncoder: {e}"))?;
+    let ws_v3_path = ckpt_dir.join(format!("workspace_jepa_v3_{dim}d.bpk"));
+    let ws_model = if ws_v3_path.is_file() {
+        WorkspaceModel::new(&WorkspaceConfig::core_v3(dim), &infer_dev)
+            .load_checkpoint(&ws_v3_path)
+            .map_err(|e| format!("failed loading Core v3: {e}"))?
+    } else {
+        WorkspaceModel::new(&WorkspaceConfig::compact(dim), &infer_dev)
+    };
+    let _ = ctx_enc.encode_sentences(&["warmup".to_string()], &infer_dev);
+
+    let verifier = if cfg_path.is_file() {
+        neuroaxis_workspace::SandboxedCodeVerifier::new_from_json_file(&cfg_path)
+            .map_err(|e| format!("failed building SandboxedCodeVerifier: {e}"))?
+    } else {
+        neuroaxis_workspace::SandboxedCodeVerifier::new()
+    };
+    let mut pipe = neuroaxis_workspace::CodeVocoderPipeline::load_from_dir(
+        neuroaxis_workspace::CodeVocoderPipelineConfig::default(),
+        &ckpt_dir,
+        dim,
+        infer_dev.clone(),
+    )
+    .map_err(|e| format!("failed loading CodeVocoder: {e}"))?
+    .with_verifier(verifier);
+
+    // Part A: 12-Task R1 Suite (6 whole-body synth + 6 auto-localized repair)
+    struct SynthTask {
+        name: &'static str,
+        lang: neuroaxis_grounding::CodeLang,
+        goal: &'static str,
+        template: &'static str,
+        symbols: &'static [&'static str],
+        tests: &'static str,
+    }
+    struct RepairTask {
+        name: &'static str,
+        lang: neuroaxis_grounding::CodeLang,
+        goal: &'static str,
+        broken: &'static str,
+        symbols: &'static [&'static str],
+        tests: &'static str,
+    }
+
+    let synth_tasks = [
+        SynthTask {
+            name: "rs_body_torque_sum",
+            lang: neuroaxis_grounding::CodeLang::Rust,
+            goal: "Compute total torque by summing torque_left with torque_right.",
+            template: "pub fn torque_total(torque_left: i32, torque_right: i32) -> i32 {\n    /*HOLE:expr_body:16*/\n}",
+            symbols: &["torque_left", "torque_right"],
+            tests: "#[test] fn t() { assert_eq!(torque_total(11, 19), 30); assert_eq!(torque_total(-4, 9), 5); }",
+        },
+        SynthTask {
+            name: "rs_body_floor_clamp",
+            lang: neuroaxis_grounding::CodeLang::Rust,
+            goal: "Ensure reading_mv never drops below minimum floor_mv.",
+            template: "pub fn clamp_floor(reading_mv: i32, floor_mv: i32) -> i32 {\n    /*HOLE:expr_body:16*/\n}",
+            symbols: &["reading_mv", "floor_mv"],
+            tests: "#[test] fn t() { assert_eq!(clamp_floor(3, 10), 10); assert_eq!(clamp_floor(25, 10), 25); }",
+        },
+        SynthTask {
+            name: "rs_body_within_band",
+            lang: neuroaxis_grounding::CodeLang::Rust,
+            goal: "Determine whether signal_hz falls inside closed bounds low_hz through high_hz.",
+            template: "pub fn within_band(signal_hz: i32, low_hz: i32, high_hz: i32) -> bool {\n    /*HOLE:expr_body:16*/\n}",
+            symbols: &["signal_hz", "low_hz", "high_hz"],
+            tests: "#[test] fn t() { assert!(within_band(50, 20, 80)); assert!(!within_band(95, 20, 80)); assert!(!within_band(10, 20, 80)); }",
+        },
+        SynthTask {
+            name: "py_body_pixel_gap",
+            lang: neuroaxis_grounding::CodeLang::Python,
+            goal: "Find the signed gap target_px minus current_px.",
+            template: "def pixel_gap(target_px: int, current_px: int) -> int:\n    return /*HOLE:expr_body:16*/",
+            symbols: &["target_px", "current_px"],
+            tests: "assert pixel_gap(42, 17) == 25\nassert pixel_gap(5, 9) == -4",
+        },
+        SynthTask {
+            name: "py_body_pick_peak",
+            lang: neuroaxis_grounding::CodeLang::Python,
+            goal: "Select the greater of probe_alpha and probe_beta.",
+            template: "def pick_peak(probe_alpha: int, probe_beta: int) -> int:\n    return /*HOLE:expr_body:16*/",
+            symbols: &["probe_alpha", "probe_beta"],
+            tests: "assert pick_peak(14, 9) == 14\nassert pick_peak(3, 22) == 22",
+        },
+        SynthTask {
+            name: "py_body_temp_safe",
+            lang: neuroaxis_grounding::CodeLang::Python,
+            goal: "Return true when temp_k is within inclusive limits min_k and max_k.",
+            template: "def temp_safe(temp_k: int, min_k: int, max_k: int) -> bool:\n    return /*HOLE:expr_body:16*/",
+            symbols: &["temp_k", "min_k", "max_k"],
+            tests: "assert temp_safe(300, 250, 350)\nassert not temp_safe(400, 250, 350)",
+        },
+    ];
+    let repair_tasks = [
+        RepairTask {
+            name: "rs_auto_return_type",
+            lang: neuroaxis_grounding::CodeLang::Rust,
+            goal: "Return the sum of left_v and right_v as an i32.",
+            broken: "pub fn sum_i32(left_v: i32, right_v: i32) -> bool {\n    left_v + right_v\n}",
+            symbols: &["left_v", "right_v"],
+            tests: "#[test] fn t() { assert_eq!(sum_i32(6, 7), 13); }",
+        },
+        RepairTask {
+            name: "rs_auto_wrong_op",
+            lang: neuroaxis_grounding::CodeLang::Rust,
+            goal: "Compute total energy by adding energy_a and energy_b.",
+            broken: "pub fn total_energy(energy_a: i32, energy_b: i32) -> i32 {\n    energy_a - energy_b\n}",
+            symbols: &["energy_a", "energy_b"],
+            tests: "#[test] fn t() { assert_eq!(total_energy(10, 4), 14); }",
+        },
+        RepairTask {
+            name: "rs_auto_wrong_cmp",
+            lang: neuroaxis_grounding::CodeLang::Rust,
+            goal: "Check whether charge_pct is at least min_pct.",
+            broken: "pub fn has_charge(charge_pct: i32, min_pct: i32) -> bool {\n    charge_pct < min_pct\n}",
+            symbols: &["charge_pct", "min_pct"],
+            tests: "#[test] fn t() { assert!(has_charge(80, 50)); assert!(has_charge(50, 50)); assert!(!has_charge(20, 50)); }",
+        },
+        RepairTask {
+            name: "py_auto_wrong_op",
+            lang: neuroaxis_grounding::CodeLang::Python,
+            goal: "Compute rectangular area width_mm multiplied by height_mm.",
+            broken: "def rect_area(width_mm: int, height_mm: int) -> int:\n    return width_mm + height_mm",
+            symbols: &["width_mm", "height_mm"],
+            tests: "assert rect_area(6, 7) == 42",
+        },
+        RepairTask {
+            name: "py_auto_swapped_cap",
+            lang: neuroaxis_grounding::CodeLang::Python,
+            goal: "Cap speed_rpm so it never exceeds limit_rpm.",
+            broken: "def cap_speed(speed_rpm: int, limit_rpm: int) -> int:\n    return speed_rpm if speed_rpm > limit_rpm else limit_rpm",
+            symbols: &["speed_rpm", "limit_rpm"],
+            tests: "assert cap_speed(120, 100) == 100\nassert cap_speed(60, 100) == 60",
+        },
+        RepairTask {
+            name: "py_auto_inverted_pred",
+            lang: neuroaxis_grounding::CodeLang::Python,
+            goal: "Return true when pressure_pa is strictly below burst_pa.",
+            broken: "def is_safe_pressure(pressure_pa: int, burst_pa: int) -> bool:\n    return pressure_pa >= burst_pa",
+            symbols: &["pressure_pa", "burst_pa"],
+            tests: "assert is_safe_pressure(50, 100)\nassert not is_safe_pressure(100, 100)",
+        },
+    ];
+
+    // Warmup one inference pass so GPU shader compilation doesn't skew the first arm's ms/block.
+    {
+        let t = &synth_tasks[0];
+        let syms: Vec<String> = t.symbols.iter().map(|s| (*s).to_string()).collect();
+        let _ = pipe.synthesize_and_repair(
+            "warmup",
+            t.lang,
+            t.goal,
+            t.template,
+            &syms,
+            t.tests,
+            &memory,
+            &ctx_enc,
+            &ws_model,
+        );
+    }
+
+    println!("\n--- Part A: 12-Task R1 Code-Synth Suite (Rust + Python, live code_vocoder_512d.bpk) ---");
+    type ArmSpec<'a> = (
+        &'a str,
+        bool,
+        usize,
+        Option<Arc<dyn neuroaxis_grounding::ProposalValidator>>,
+    );
+    let mut arms: Vec<ArmSpec<'_>> = vec![
+        ("masked_no_val", false, 0, None),
+        ("unmasked_no_val", true, 0, None),
+        ("unmasked_delim_remask", true, 2, Some(Arc::clone(&delim_val))),
+        ("masked_delim_remask", false, 2, Some(Arc::clone(&delim_val))),
+    ];
+    if ts_enabled {
+        let ts_val: Arc<dyn neuroaxis_grounding::ProposalValidator> =
+            Arc::new(neuroaxis_treesitter::TreeSitterValidator::new());
+        arms.push(("unmasked_ts_remask", true, 2, Some(Arc::clone(&ts_val))));
+        arms.push(("masked_ts_remask", false, 2, Some(ts_val)));
+    }
+
+    let mut baseline_masked_ms = 0.0f32;
+    let mut baseline_unmasked_ms = 0.0f32;
+    for (arm_name, disable_masks, remask_rounds, validator) in &arms {
+        pipe.config_mut().disable_position_masks = *disable_masks;
+        pipe.config_mut().decode.proposal_remask_rounds = *remask_rounds;
+        pipe.set_proposal_validator(validator.clone());
+
+        let mut syntax_ok = 0usize;
+        let mut r1_ok = 0usize;
+        let mut p3_ok = 0usize;
+        let mut remask_rnds = 0usize;
+        let mut remask_toks = 0usize;
+        let mut ms_sum = 0.0f32;
+
+        for t in &synth_tasks {
+            let syms: Vec<String> = t.symbols.iter().map(|s| (*s).to_string()).collect();
+            let out = pipe
+                .synthesize_and_repair(
+                    t.name, t.lang, t.goal, t.template, &syms, t.tests, &memory, &ctx_enc,
+                    &ws_model,
+                )
+                .map_err(|e| format!("{arm_name} {} failed: {e}", t.name))?;
+            if out.syntax_valid {
+                syntax_ok += 1;
+            }
+            if out.round1_passed {
+                r1_ok += 1;
+            }
+            if out.compiled_and_passed {
+                p3_ok += 1;
+            }
+            remask_rnds += out.proposal_remask_rounds_used;
+            remask_toks += out.proposal_remasked_tokens;
+            ms_sum += out.mean_block_ms;
+        }
+        for t in &repair_tasks {
+            let syms: Vec<String> = t.symbols.iter().map(|s| (*s).to_string()).collect();
+            let out = pipe
+                .repair_broken_code(
+                    t.name, t.lang, t.goal, t.broken, &syms, t.tests, &memory, &ctx_enc, &ws_model,
+                )
+                .map_err(|e| format!("{arm_name} {} failed: {e}", t.name))?;
+            if out.syntax_valid {
+                syntax_ok += 1;
+            }
+            if out.round1_passed {
+                r1_ok += 1;
+            }
+            if out.compiled_and_passed {
+                p3_ok += 1;
+            }
+            remask_rnds += out.proposal_remask_rounds_used;
+            remask_toks += out.proposal_remasked_tokens;
+            ms_sum += out.mean_block_ms;
+        }
+        let n = synth_tasks.len() + repair_tasks.len();
+        let mean_ms = ms_sum / (n as f32);
+        if *arm_name == "masked_no_val" {
+            baseline_masked_ms = mean_ms;
+        } else if *arm_name == "unmasked_no_val" {
+            baseline_unmasked_ms = mean_ms;
+        }
+        let ref_ms = if *disable_masks {
+            baseline_unmasked_ms
+        } else {
+            baseline_masked_ms
+        };
+        let overhead_pct = if ref_ms > 0.0 {
+            100.0 * (mean_ms - ref_ms) / ref_ms
+        } else {
+            0.0
+        };
+        println!(
+            "  {:<22} | syntax={:2}/{} ({:5.1}%) | R1={:2}/{} ({:5.1}%) | pass@3={:2}/{} | remask_r={} toks={} | {:5.2} ms/blk ({:+5.1}%)",
+            arm_name,
+            syntax_ok,
+            n,
+            100.0 * (syntax_ok as f32) / (n as f32),
+            r1_ok,
+            n,
+            100.0 * (r1_ok as f32) / (n as f32),
+            p3_ok,
+            n,
+            remask_rnds,
+            remask_toks,
+            mean_ms,
+            overhead_pct
+        );
+    }
+
+    // Part B.2: 7-Language Multilingual Live Probe (pre-M85 Rust/Python checkpoint)
+    println!("\n--- Part B.2: 7-Language Live Unmasked Synthesis Probe (pre-M85 weights) ---");
+    type MultiTask<'a> = (&'a str, &'a str, &'a str, &'a str, &'a [&'a str], &'a str);
+    let multi_tasks: &[MultiTask<'_>] = &[
+        (
+            "rs_mul",
+            "rust",
+            "Sum val_a and val_b.",
+            "pub fn add_v(val_a: i32, val_b: i32) -> i32 {\n    /*HOLE:expr_body:16*/\n}",
+            &["val_a", "val_b"],
+            "#[test] fn t() { assert_eq!(add_v(2, 3), 5); }",
+        ),
+        (
+            "py_mul",
+            "python",
+            "Sum val_a and val_b.",
+            "def add_v(val_a: int, val_b: int) -> int:\n    return /*HOLE:expr_body:16*/",
+            &["val_a", "val_b"],
+            "assert add_v(2, 3) == 5",
+        ),
+        (
+            "ts_mul",
+            "typescript",
+            "Sum val_a and val_b.",
+            "export function add_v(val_a: number, val_b: number): number {\n    return /*HOLE:expr_body:16*/;\n}",
+            &["val_a", "val_b"],
+            "if (add_v(2, 3) !== 5) throw new Error('fail');",
+        ),
+        (
+            "js_mul",
+            "javascript",
+            "Sum val_a and val_b.",
+            "function add_v(val_a, val_b) {\n    return /*HOLE:expr_body:16*/;\n}",
+            &["val_a", "val_b"],
+            "if (add_v(2, 3) !== 5) throw new Error('fail');",
+        ),
+        (
+            "go_mul",
+            "go",
+            "Sum val_a and val_b.",
+            "package main\nfunc add_v(val_a int, val_b int) int {\n    return /*HOLE:expr_body:16*/\n}",
+            &["val_a", "val_b"],
+            "func main() { if add_v(2, 3) != 5 { panic(\"fail\") } }",
+        ),
+        (
+            "html_mul",
+            "html",
+            "Render label text.",
+            "<div><span>/*HOLE:expr_body:8*/</span></div>",
+            &["title"],
+            "",
+        ),
+        (
+            "css_mul",
+            "css",
+            "Style card width.",
+            ".card { margin: /*HOLE:expr_body:8*/; }",
+            &["0"],
+            "",
+        ),
+    ];
+
+    let mut multi_arms: Vec<ArmSpec<'_>> = vec![
+        ("unmasked_no_val", true, 0, None),
+        ("unmasked_delim_remask", true, 2, Some(Arc::clone(&delim_val))),
+    ];
+    if ts_enabled {
+        multi_arms.push((
+            "unmasked_ts_remask",
+            true,
+            2,
+            Some(Arc::new(neuroaxis_treesitter::TreeSitterValidator::new())),
+        ));
+    }
+
+    let mut base_multi_ms = 0.0f32;
+    for (arm_name, disable_masks, remask_rounds, validator) in &multi_arms {
+        pipe.config_mut().disable_position_masks = *disable_masks;
+        pipe.config_mut().decode.proposal_remask_rounds = *remask_rounds;
+        pipe.set_proposal_validator(validator.clone());
+
+        let mut syntax_ok = 0usize;
+        let mut prop_ok = 0usize;
+        let mut r1_ok = 0usize;
+        let mut remask_rnds = 0usize;
+        let mut remask_toks = 0usize;
+        let mut ms_sum = 0.0f32;
+
+        for &(name, lang_id, goal, tmpl, syms_raw, tests) in multi_tasks {
+            let syms: Vec<String> = syms_raw.iter().map(|s| (*s).to_string()).collect();
+            let out = pipe
+                .synthesize_and_repair_with_spec(
+                    name, lang_id, goal, tmpl, &syms, tests, &memory, &ctx_enc, &ws_model,
+                )
+                .map_err(|e| format!("{arm_name} {name} failed: {e}"))?;
+            if out.syntax_valid {
+                syntax_ok += 1;
+            }
+            if out.proposal_valid {
+                prop_ok += 1;
+            }
+            if out.round1_passed {
+                r1_ok += 1;
+            }
+            remask_rnds += out.proposal_remask_rounds_used;
+            remask_toks += out.proposal_remasked_tokens;
+            ms_sum += out.mean_block_ms;
+        }
+        let n = multi_tasks.len();
+        let mean_ms = ms_sum / (n as f32);
+        if *arm_name == "unmasked_no_val" {
+            base_multi_ms = mean_ms;
+        }
+        let overhead_pct = if base_multi_ms > 0.0 {
+            100.0 * (mean_ms - base_multi_ms) / base_multi_ms
+        } else {
+            0.0
+        };
+        println!(
+            "  {:<22} | syntax={}/{} ({:5.1}%) | prop_valid={}/{} | R1={}/{} | remask_r={} toks={} | {:5.2} ms/blk ({:+5.1}%)",
+            arm_name,
+            syntax_ok,
+            n,
+            100.0 * (syntax_ok as f32) / (n as f32),
+            prop_ok,
+            n,
+            r1_ok,
+            n,
+            remask_rnds,
+            remask_toks,
+            mean_ms,
+            overhead_pct
+        );
+    }
+
+    Ok(())
+}

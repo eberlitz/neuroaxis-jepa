@@ -17,6 +17,7 @@ pub mod lexicon;
 pub mod mixed_precision;
 pub mod model;
 pub mod plausibility;
+pub mod proposal_validator;
 pub mod text_vocoder;
 pub mod train;
 
@@ -75,6 +76,10 @@ pub use mixed_precision::{
 };
 pub use model::{ConceptualGroundingModel, DefinitionProjector, VisionBackbone};
 pub use plausibility::{PlausibilityConfig, PlausibilityScorer};
+pub use proposal_validator::{
+    DelimiterTreeValidator, InvalidSpan, ProposalValidationError, ProposalValidator,
+    map_invalid_spans_to_hole_positions, merge_invalid_spans,
+};
 pub use text_vocoder::{
     TextVocoder, TextVocoderConfig, TextVocoderProfile, VOCODER_BLOCK_SIZE, VOCODER_COND_DIM,
     VOCODER_INTENT_ANSWER, VOCODER_INTENT_ASK_CLARIFICATION, VOCODER_INTENT_CODE,
@@ -98,6 +103,8 @@ pub enum GroundingError {
     InvalidConfig(String),
     #[error("memory error: {0}")]
     Memory(#[from] neuroaxis_memory::MemoryError),
+    #[error("proposal validation error: {0}")]
+    ProposalValidation(#[from] ProposalValidationError),
     #[error("ingest error: {0}")]
     Ingest(#[from] neuroaxis_ingest::IngestError),
 }

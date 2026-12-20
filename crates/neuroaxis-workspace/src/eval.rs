@@ -299,27 +299,13 @@ pub struct ExtendedCognitiveEvalStats {
     pub efficiency: EfficiencyEvalStats,
 }
 
-/// One published reference model entry inside the 3-tier comparative leaderboard (`M48`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ReferenceModelEntry {
-    pub model: String,
-    pub score_display: String,
-    pub footprint: String,
-    pub paper_ref: String,
-    pub protocol_note: String,
-}
-
-/// One category row comparing Neuroaxis against (1) Same-Budget Top-1, (2) 1–2 Well-Known non-Top-1
-/// models, and (3) Category Top-1 SOTA (`M48`).
+/// One benchmark summary row reporting Neuroaxis's own live score and footprint.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ComparativeBenchmarkRow {
     pub category: String,
     pub benchmark: String,
     pub neuroaxis_score: String,
     pub neuroaxis_footprint: String,
-    pub same_budget_top1: ReferenceModelEntry,
-    pub well_known: Vec<ReferenceModelEntry>,
-    pub category_top1: ReferenceModelEntry,
 }
 
 /// Published peer-reviewed world-model reference score for a DMControl benchmark task.
@@ -3659,19 +3645,8 @@ fn eval_schema_reasoning(dim: usize) -> SchemaReasoningEvalStats {
     }
 }
 
-/// Builds the 3-tier comparative benchmark leaderboard (`M48`):
-/// 1. Same-Budget Top-1 (comparable compute/VRAM footprint to Neuroaxis)
-/// 2. 1–2 Well-Known non-Top-1 reference models
-/// 3. Category Top-1 (SOTA)
+/// Builds the live self-measured benchmark summary rows for `EvalReport`.
 pub fn build_comparative_leaderboard(report: &EvalReport) -> Vec<ComparativeBenchmarkRow> {
-    let ref_entry = |model: &str, score: &str, fp: &str, paper: &str, note: &str| ReferenceModelEntry {
-        model: model.to_string(),
-        score_display: score.to_string(),
-        footprint: fp.to_string(),
-        paper_ref: paper.to_string(),
-        protocol_note: note.to_string(),
-    };
-
     let neuroaxis_fp = report
         .extended
         .as_ref()
@@ -3679,293 +3654,119 @@ pub fn build_comparative_leaderboard(report: &EvalReport) -> Vec<ComparativeBenc
         .unwrap_or_else(|| "~20-128 MiB".to_string());
 
     let mut rows = Vec::new();
+    let mut push_row = |cat: &str, bench: String, score: String, fp: String| {
+        rows.push(ComparativeBenchmarkRow {
+            category: cat.to_string(),
+            benchmark: bench,
+            neuroaxis_score: score,
+            neuroaxis_footprint: fp,
+        });
+    };
 
     if let Some(ref p) = report.perceptual {
         if let Some(r10) = p.coco_r10 {
-            rows.push(ComparativeBenchmarkRow {
-                category: "Vision-Text".to_string(),
-                benchmark: format!("COCO R@10 (n={})", p.coco_samples),
-                neuroaxis_score: format!("{:.1}%", r10 * 100.0),
-                neuroaxis_footprint: neuroaxis_fp.clone(),
-                same_budget_top1: ref_entry(
-                    "MobileCLIP-S0",
-                    "78.4% T2I / 90.8% I2T",
-                    "53.8M (~215 MiB)",
-                    "CVPR 2024",
-                    "5k Karpathy",
-                ),
-                well_known: vec![
-                    ref_entry("CLIP ViT-B/32", "66.9% / 83.6%", "151M (~604 MiB)", "ICML 2021", "5k"),
-                    ref_entry("SigLIP-B/16", "77.0% / 89.1%", "203M (~812 MiB)", "ICCV 2023", "5k"),
-                ],
-                category_top1: ref_entry(
-                    "EVA02-CLIP-bigE-14+",
-                    "~93%+ R@10",
-                    "5.0B (~10 GiB)",
-                    "arXiv:2303.15389",
-                    "5k",
-                ),
-            });
+            push_row(
+                "Vision-Text",
+                format!("COCO R@10 (n={})", p.coco_samples),
+                format!("{:.1}%", r10 * 100.0),
+                neuroaxis_fp.clone(),
+            );
         }
         if let Some(top1) = p.esc50_top1 {
-            rows.push(ComparativeBenchmarkRow {
-                category: "Env. Audio".to_string(),
-                benchmark: format!("ESC-50 Top-1 (n={})", p.esc50_samples),
-                neuroaxis_score: format!("{:.1}%", top1 * 100.0),
-                neuroaxis_footprint: neuroaxis_fp.clone(),
-                same_budget_top1: ref_entry(
-                    "EfficientAT mn05/10",
-                    "~92.0% FT",
-                    "1.4-4.9M (6-20 MiB)",
-                    "ICASSP 2023",
-                    "AudioSet PT",
-                ),
-                well_known: vec![
-                    ref_entry("PANNs CNN14", "83.3-93.0%", "81M (~324 MiB)", "TASLP 2020", "5-fold"),
-                    ref_entry("AST", "95.6%", "87M (~348 MiB)", "Interspeech 2021", "5-fold"),
-                ],
-                category_top1: ref_entry(
-                    "BEATs Iter3+",
-                    "98.1%",
-                    "90M (~360 MiB)",
-                    "ICML 2023",
-                    "AudioSet PT",
-                ),
-            });
+            push_row(
+                "Env. Audio",
+                format!("ESC-50 Top-1 (n={})", p.esc50_samples),
+                format!("{:.1}%", top1 * 100.0),
+                neuroaxis_fp.clone(),
+            );
         }
         if let Some(sc1) = p.speech_cmd_top1 {
-            rows.push(ComparativeBenchmarkRow {
-                category: "Spoken Cmd".to_string(),
-                benchmark: format!("SpeechCmd v2 (n={})", p.speech_cmd_samples),
-                neuroaxis_score: format!("{:.1}%", sc1 * 100.0),
-                neuroaxis_footprint: neuroaxis_fp.clone(),
-                same_budget_top1: ref_entry(
-                    "BC-ResNet-1",
-                    "96.9%",
-                    "9.2k (<1 MiB)",
-                    "Interspeech 2021",
-                    "35-class",
-                ),
-                well_known: vec![
-                    ref_entry("MatchboxNet", "97.6%", "93k (<1 MiB)", "Interspeech 2020", "35-class"),
-                    ref_entry("AST", "98.1%", "87M (~348 MiB)", "Interspeech 2021", "35-class"),
-                ],
-                category_top1: ref_entry(
-                    "BC-ResNet-8",
-                    "98.7%",
-                    "321k (<2 MiB)",
-                    "Interspeech 2021",
-                    "35-class",
-                ),
-            });
+            push_row(
+                "Spoken Cmd",
+                format!("SpeechCmd v2 (n={})", p.speech_cmd_samples),
+                format!("{:.1}%", sc1 * 100.0),
+                neuroaxis_fp.clone(),
+            );
         }
     }
 
     if let Some(ref ext) = report.external {
         if let Some(ref sc) = ext.sugarcrepe {
-            rows.push(ComparativeBenchmarkRow {
-                category: "V-L Compos.".to_string(),
-                benchmark: format!("SugarCrepe (n={})", sc.total_pairs),
-                neuroaxis_score: format!("{:.1}%", sc.overall_accuracy * 100.0),
-                neuroaxis_footprint: neuroaxis_fp.clone(),
-                same_budget_top1: ref_entry(
-                    "OpenCLIP ViT-B/32",
-                    "81.4%",
-                    "151M (~604 MiB)",
-                    "NeurIPS 2023",
-                    "LAION-2B",
-                ),
-                well_known: vec![
-                    ref_entry("CLIP ViT-B/32", "~73.0%", "151M (~604 MiB)", "OpenAI", "avg"),
-                    ref_entry("SigLIP-B/16", "83.8%", "203M (~812 MiB)", "MIEB", "full"),
-                ],
-                category_top1: ref_entry(
-                    "EVA02-CLIP-bigE-14+",
-                    "86.5%",
-                    "5.0B (~10 GiB)",
-                    "MIEB",
-                    "full",
-                ),
-            });
+            push_row(
+                "V-L Compos.",
+                format!("SugarCrepe (n={})", sc.total_pairs),
+                format!("{:.1}%", sc.overall_accuracy * 100.0),
+                neuroaxis_fp.clone(),
+            );
         }
         if let Some(ref sl) = ext.simlex {
             if let Some(rho) = sl.en_spearman_rho {
-                rows.push(ComparativeBenchmarkRow {
-                    category: "Lexical Sim".to_string(),
-                    benchmark: "SimLex-999 EN rho".to_string(),
-                    neuroaxis_score: format!("{rho:.3}"),
-                    neuroaxis_footprint: neuroaxis_fp.clone(),
-                    same_budget_top1: ref_entry(
-                        "Attract-Repel",
-                        "0.710-0.730",
-                        "~100 MiB static",
-                        "TACL 2017",
-                        "WordNet+PPDB",
-                    ),
-                    well_known: vec![
-                        ref_entry("Word2Vec", "0.410", "~1.5 GiB", "NeurIPS 2013", "GoogleNews"),
-                        ref_entry("GloVe 300d", "0.410", "~1.0 GiB", "EMNLP 2014", "CommonCrawl"),
-                    ],
-                    category_top1: ref_entry(
-                        "Lexicon-Hybrid",
-                        "0.760 (Hum 0.78)",
-                        "~200 MiB",
-                        "ACL 2015 / TACL 2017",
-                        "EN 999",
-                    ),
-                });
+                push_row(
+                    "Lexical Sim",
+                    "SimLex-999 EN rho".to_string(),
+                    format!("{rho:.3}"),
+                    neuroaxis_fp.clone(),
+                );
             }
         }
         if let Some(ref w) = ext.wic {
-            rows.push(ComparativeBenchmarkRow {
-                category: "Context WSD".to_string(),
-                benchmark: format!("WiC dev (n={})", w.total),
-                neuroaxis_score: format!("{:.1}%", w.accuracy * 100.0),
-                neuroaxis_footprint: neuroaxis_fp.clone(),
-                same_budget_top1: ref_entry(
-                    "DeBERTa-v3-xsmall",
-                    "~68.0%",
-                    "22M bb / 70M tot",
-                    "ICLR 2023",
-                    "FT",
-                ),
-                well_known: vec![
-                    ref_entry("BERT-base", "65.5%", "110M (~440 MiB)", "NAACL 2019", "FT"),
-                    ref_entry("RoBERTa-large", "69.9%", "355M (~1.4 GiB)", "SuperGLUE", "FT"),
-                ],
-                category_top1: ref_entry(
-                    "T5-11B / DeBERTa-1.5B",
-                    "77.9% / 77.5%",
-                    "1.5B-11B",
-                    "SuperGLUE",
-                    "Hum 80.0%",
-                ),
-            });
+            push_row(
+                "Context WSD",
+                format!("WiC dev (n={})", w.total),
+                format!("{:.1}%", w.accuracy * 100.0),
+                neuroaxis_fp.clone(),
+            );
         }
         if let Some(ref b) = ext.babi {
             let live_s = b
                 .live_memory_strict_qa_accuracy
                 .map(|a| format!(" / live {:.0}%", a * 100.0))
                 .unwrap_or_default();
-            rows.push(ComparativeBenchmarkRow {
-                category: "Episodic QA".to_string(),
-                benchmark: "FAIR bAbI (Core-4)".to_string(),
-                neuroaxis_score: format!("{:.1}%{live_s}", b.overall_strict_qa_accuracy * 100.0),
-                neuroaxis_footprint: neuroaxis_fp.clone(),
-                same_budget_top1: ref_entry(
-                    "MemN2N",
-                    "92.5% (10k)",
-                    "<5M (~20 MiB)",
-                    "NeurIPS 2015",
-                    "20-task joint",
-                ),
-                well_known: vec![
-                    ref_entry("DNC", "87.2%", "<20M (~80 MiB)", "Nature 2016", "20-task 10k"),
-                    ref_entry("EntNet", "90.3% joint", "<10M (~40 MiB)", "ICLR 2017", "20-task 10k"),
-                ],
-                category_top1: ref_entry(
-                    "WMN / RRN",
-                    "99.7% / 99.5%",
-                    "<50M (~200 MiB)",
-                    "NeurIPS 2018",
-                    "20-task 10k",
-                ),
-            });
+            push_row(
+                "Episodic QA",
+                "FAIR bAbI (Core-4)".to_string(),
+                format!("{:.1}%{live_s}", b.overall_strict_qa_accuracy * 100.0),
+                neuroaxis_fp.clone(),
+            );
         }
     }
 
     if let Some(ref ec) = report.extended {
         let rr = &ec.ripple_revision;
-        rows.push(ComparativeBenchmarkRow {
-            category: "Belief Rev.".to_string(),
-            benchmark: "Ripple-Revision".to_string(),
-            neuroaxis_score: format!(
+        push_row(
+            "Belief Rev.",
+            "Ripple-Revision".to_string(),
+            format!(
                 "ed {:.0}% / rip {:.0}% / loc {:.0}%",
                 rr.edit_reliability * 100.0,
                 rr.ripple_propagation * 100.0,
                 rr.locality_retention * 100.0,
             ),
-            neuroaxis_footprint: neuroaxis_fp.clone(),
-            same_budget_top1: ref_entry(
-                "MEMIT (GPT-2 XL)",
-                "39.1% Comp / 29% Log",
-                "1.5B (~6 GiB)",
-                "TACL 2024",
-                "RippleEdits T6",
-            ),
-            well_known: vec![
-                ref_entry("ROME (GPT-2)", "37.7% / 26.5%", "1.5B (~6 GiB)", "TACL 2024", "T6"),
-                ref_entry("MEND (GPT-2)", "13.6-39.1%", "1.5B (~6 GiB)", "TACL 2024", "T6"),
-            ],
-            category_top1: ref_entry(
-                "ICE (GPT-3 / Llama)",
-                "74-81% agg",
-                "7B-175B",
-                "TACL 2024",
-                "Popular split",
-            ),
-        });
-
+            neuroaxis_fp.clone(),
+        );
         let cr = &ec.continual_retention;
-        rows.push(ComparativeBenchmarkRow {
-            category: "Continual".to_string(),
-            benchmark: "Seq-Domain Ret/BWT".to_string(),
-            neuroaxis_score: format!(
+        push_row(
+            "Continual",
+            "Seq-Domain Ret/BWT".to_string(),
+            format!(
                 "{:.0}% (BWT {:+.0}%)",
                 cr.post_retention_acc * 100.0,
                 cr.backward_transfer_bwt * 100.0,
             ),
-            neuroaxis_footprint: neuroaxis_fp.clone(),
-            same_budget_top1: ref_entry(
-                "ER-ACE / CLS-ER",
-                "~60-72% Acc",
-                "11M (~45 MiB)",
-                "ICLR 2022",
-                "Seq-CIFAR100",
-            ),
-            well_known: vec![
-                ref_entry("Online SGD", "~15%", "11M", "CL baseline", "severe forget"),
-                ref_entry("EWC", "~25-35%", "11M", "PNAS 2017", "Seq-CIFAR100"),
-            ],
-            category_top1: ref_entry(
-                "DualPrompt / Oracle",
-                "86-92%",
-                "86M (~350 MiB)",
-                "ECCV 2022",
-                "Split-CIFAR100",
-            ),
-        });
-
+            neuroaxis_fp.clone(),
+        );
         let sr = &ec.schema_reasoning;
-        rows.push(ComparativeBenchmarkRow {
-            category: "Rel. Schema".to_string(),
-            benchmark: "Unseen 2/3-hop+do()".to_string(),
-            neuroaxis_score: format!(
+        push_row(
+            "Rel. Schema",
+            "Unseen 2/3-hop+do()".to_string(),
+            format!(
                 "2h {:.0}% / 3h {:.0}% / do {:.0}%",
                 sr.held_out_2hop_acc * 100.0,
                 sr.held_out_3hop_acc * 100.0,
                 sr.counterfactual_acc * 100.0,
             ),
-            neuroaxis_footprint: neuroaxis_fp.clone(),
-            same_budget_top1: ref_entry(
-                "Edge-Transf / GNN",
-                "~78-85%",
-                "<30M (~120 MiB)",
-                "EMNLP 2019",
-                "CLUTRR k=3..4",
-            ),
-            well_known: vec![
-                ref_entry("BERT-base", "~45-62%", "110M", "EMNLP 2019", "CLUTRR k>2"),
-                ref_entry("BiLSTM", "~35-50%", "<20M", "EMNLP 2019", "CLUTRR"),
-            ],
-            category_top1: ref_entry(
-                "Neuro-Sym CTP / GPT-4",
-                "95-99%",
-                "Sym / Frontier",
-                "ICML 2020",
-                "CLUTRR",
-            ),
-        });
+            neuroaxis_fp.clone(),
+        );
     }
 
     if let Some(ref mj) = report.mujoco {
@@ -3974,245 +3775,94 @@ pub fn build_comparative_leaderboard(report: &EvalReport) -> Vec<ComparativeBenc
             .first()
             .map(|t| t.train_env_steps / 1000)
             .unwrap_or(0);
-        rows.push(ComparativeBenchmarkRow {
-            category: "3D Physics".to_string(),
-            benchmark: format!("DMControl ({}t)", mj.tasks.len()),
-            neuroaxis_score: format!("{:.1}/1000 ({steps_k}k)", mj.mean_dmcontrol_return),
-            neuroaxis_footprint: "<20 MiB".to_string(),
-            same_budget_top1: ref_entry(
-                "SAC (state 100k)",
-                "~600-700",
-                "<5M (~20 MiB)",
-                "ICML 2018",
-                "100k-500k",
-            ),
-            well_known: vec![
-                ref_entry("PPO (1M)", "~280 mean", "<5M", "OpenAI 2017", "1M steps"),
-                ref_entry("DreamerV3", "644 / 900", "20-200M", "arXiv:2301.04104", "100k/500k"),
-            ],
-            category_top1: ref_entry(
-                "TD-MPC2",
-                "925 / 946",
-                "5-317M",
-                "ICLR 2024",
-                "500k/1M state",
-            ),
-        });
+        push_row(
+            "3D Physics",
+            format!("DMControl ({}t)", mj.tasks.len()),
+            format!("{:.1}/1000 ({steps_k}k)", mj.mean_dmcontrol_return),
+            "<20 MiB".to_string(),
+        );
     }
 
     if let Some(ref fr) = report.frontier {
         if let Some(ref pq) = fr.piqa {
-            rows.push(ComparativeBenchmarkRow {
-                category: "Phys. CS".to_string(),
-                benchmark: format!("PIQA (n={})", pq.total),
-                neuroaxis_score: format!("{:.1}%", pq.accuracy * 100.0),
-                neuroaxis_footprint: neuroaxis_fp.clone(),
-                same_budget_top1: ref_entry(
-                    "SmolLM2-135M",
-                    "68.1%",
-                    "135M / 2T tok",
-                    "arXiv:2502.02737",
-                    "0-shot",
-                ),
-                well_known: vec![
-                    ref_entry("Qwen2.5-0.5B", "71.1%", "0.5B / 18T", "Qwen 2024", "0-shot"),
-                    ref_entry("Qwen2.5-72B", "93.8%", "72B", "Qwen 2024", "0-shot"),
-                ],
-                category_top1: ref_entry(
-                    "GPT-4o / Claude 3.5",
-                    "~93%+",
-                    "Frontier LLM",
-                    "OpenAI/Anthropic",
-                    "near-ceiling",
-                ),
-            });
+            push_row(
+                "Phys. CS",
+                format!("PIQA (n={})", pq.total),
+                format!("{:.1}%", pq.accuracy * 100.0),
+                neuroaxis_fp.clone(),
+            );
         }
         if let Some(ref cs) = fr.csqa {
-            rows.push(ComparativeBenchmarkRow {
-                category: "Commonsense".to_string(),
-                benchmark: format!("CommonsenseQA({})", cs.total),
-                neuroaxis_score: format!("{:.1}%", cs.accuracy * 100.0),
-                neuroaxis_footprint: neuroaxis_fp.clone(),
-                same_budget_top1: ref_entry(
-                    "Qwen2.5-0.5B",
-                    "54.9%",
-                    "0.5B / 18T",
-                    "Qwen 2024",
-                    "0-shot",
-                ),
-                well_known: vec![
-                    ref_entry("SmolLM2-135M", "20.4%", "135M / 2T", "HuggingFace", "0-shot"),
-                    ref_entry("Qwen2.5-72B", "86.8%", "72B", "Qwen 2024", "0-shot"),
-                ],
-                category_top1: ref_entry(
-                    "GPT-4o / Gemini",
-                    "~88%+",
-                    "Frontier LLM",
-                    "OpenAI/Google",
-                    "dev",
-                ),
-            });
+            push_row(
+                "Commonsense",
+                format!("CommonsenseQA({})", cs.total),
+                format!("{:.1}%", cs.accuracy * 100.0),
+                neuroaxis_fp.clone(),
+            );
         }
         if let Some(ref wg) = fr.winogrande {
-            rows.push(ComparativeBenchmarkRow {
-                category: "Coreference".to_string(),
-                benchmark: format!("WinoGrande (n={})", wg.total),
-                neuroaxis_score: format!("{:.1}%", wg.accuracy * 100.0),
-                neuroaxis_footprint: neuroaxis_fp.clone(),
-                same_budget_top1: ref_entry(
-                    "Qwen2.5-0.5B",
-                    "56.8%",
-                    "0.5B / 18T",
-                    "Qwen 2024",
-                    "0-shot",
-                ),
-                well_known: vec![
-                    ref_entry("SmolLM2-135M", "39.3%", "135M / 2T", "HuggingFace", "0-shot"),
-                    ref_entry("Qwen2.5-72B", "89.0%", "72B", "Qwen 2024", "0-shot"),
-                ],
-                category_top1: ref_entry(
-                    "GPT-4o / Claude 3.5",
-                    "~88-90%",
-                    "Frontier LLM",
-                    "OpenAI/Anthropic",
-                    "dev",
-                ),
-            });
+            push_row(
+                "Coreference",
+                format!("WinoGrande (n={})", wg.total),
+                format!("{:.1}%", wg.accuracy * 100.0),
+                neuroaxis_fp.clone(),
+            );
         }
         if let (Some(ae), Some(ac)) = (&fr.arc_easy, &fr.arc_challenge) {
-            rows.push(ComparativeBenchmarkRow {
-                category: "Science QA".to_string(),
-                benchmark: format!("ARC-E/C ({}/{})", ae.total, ac.total),
-                neuroaxis_score: format!("{:.1}% / {:.1}%", ae.accuracy * 100.0, ac.accuracy * 100.0),
-                neuroaxis_footprint: neuroaxis_fp.clone(),
-                same_budget_top1: ref_entry(
-                    "Qwen2.5-0.5B",
-                    "67.8/40.3%",
-                    "0.5B / 18T",
-                    "Qwen 2024",
-                    "0-shot",
-                ),
-                well_known: vec![
-                    ref_entry("SmolLM2-135M", "58.4/33.0%", "135M", "HuggingFace", "0-shot"),
-                    ref_entry("Qwen2.5-72B", "98.9/85%", "72B", "Qwen 2024", "0-shot"),
-                ],
-                category_top1: ref_entry(
-                    "GPT-4o / Claude 3.5",
-                    "~96 / 92%",
-                    "Frontier LLM",
-                    "OpenAI/Anthropic",
-                    "test",
-                ),
-            });
+            push_row(
+                "Science QA",
+                format!("ARC-E/C ({}/{})", ae.total, ac.total),
+                format!("{:.1}% / {:.1}%", ae.accuracy * 100.0, ac.accuracy * 100.0),
+                neuroaxis_fp.clone(),
+            );
         }
         if let Some(ref mp) = fr.mmlu_pro {
-            rows.push(ComparativeBenchmarkRow {
-                category: "Multi-Task".to_string(),
-                benchmark: format!("MMLU-Pro ({})", mp.total),
-                neuroaxis_score: format!("{:.1}%", mp.accuracy * 100.0),
-                neuroaxis_footprint: neuroaxis_fp.clone(),
-                same_budget_top1: ref_entry(
-                    "Qwen2.5-0.5B",
-                    "~15.0%",
-                    "0.5B / 18T",
-                    "Qwen 2024",
-                    "5-shot (10-ch)",
-                ),
-                well_known: vec![
-                    ref_entry("Llama-3.1-8B", "~48.0%", "8B", "Meta 2024", "5-shot"),
-                    ref_entry("Qwen2.5-72B", "71.1%", "72B", "Qwen 2024", "5-shot"),
-                ],
-                category_top1: ref_entry(
-                    "Frontier Reasoning",
-                    "~80%+",
-                    "Frontier",
-                    "TIGER-Lab",
-                    "10-choice test",
-                ),
-            });
+            push_row(
+                "Multi-Task",
+                format!("MMLU-Pro ({})", mp.total),
+                format!("{:.1}%", mp.accuracy * 100.0),
+                neuroaxis_fp.clone(),
+            );
         }
         if let Some(ref lme) = fr.longmemeval {
             let ku_s = lme
                 .knowledge_update_acc
                 .map(|v| format!("KU {:.0}%", v * 100.0))
                 .unwrap_or_else(|| "KU n/a".to_string());
-            rows.push(ComparativeBenchmarkRow {
-                category: "Long-Term".to_string(),
-                benchmark: format!("LongMemEval({})", lme.total_evaluated),
-                neuroaxis_score: format!("R@5 {:.1}% {ku_s}", lme.recall_at_5 * 100.0),
-                neuroaxis_footprint: neuroaxis_fp.clone(),
-                same_budget_top1: ref_entry(
-                    "Llama-3.1-8B",
-                    "R@5 52.4%/S 33%",
-                    "8B (~16 GiB)",
-                    "ICLR 2025",
-                    "Table 3/4",
-                ),
-                well_known: vec![
-                    ref_entry("ChatGPT-4o", "57.7% (KU 83%)", "Frontier", "ICLR 2025", "Table 2/8"),
-                    ref_entry("GPT-4o (S)", "60.6%", "Frontier", "ICLR 2025", "Table 3"),
-                ],
-                category_top1: ref_entry(
-                    "GPT-4o+FactMem",
-                    "R@5 70.6%/Or 92%",
-                    "Frontier+RAG",
-                    "ICLR 2025",
-                    "Table 3/4",
-                ),
-            });
+            push_row(
+                "Long-Term",
+                format!("LongMemEval({})", lme.total_evaluated),
+                format!("R@5 {:.1}% {ku_s}", lme.recall_at_5 * 100.0),
+                neuroaxis_fp.clone(),
+            );
         }
         if let Some(ref lcm) = fr.locomo {
-            rows.push(ComparativeBenchmarkRow {
-                category: "Long-Term".to_string(),
-                benchmark: format!("LoCoMo({})", lcm.non_adv_items),
-                neuroaxis_score: format!(
+            push_row(
+                "Long-Term",
+                format!("LoCoMo({})", lcm.non_adv_items),
+                format!(
                     "R@5 {:.1}% (F5 {:.0}%)",
                     lcm.recall_at_5 * 100.0,
                     lcm.full_recall_at_5 * 100.0
                 ),
-                neuroaxis_footprint: neuroaxis_fp.clone(),
-                same_budget_top1: ref_entry(
-                    "BM25 / turn-ret",
-                    "n/a (eval-only)",
-                    "CPU",
-                    "snap-research",
-                    "LLM-free R@k",
-                ),
-                well_known: vec![],
-                category_top1: ref_entry(
-                    "LoCoMo QA",
-                    "LLM-judge only",
-                    "Frontier",
-                    "ACL 2024",
-                    "not comparable",
-                ),
-            });
+                neuroaxis_fp.clone(),
+            );
         }
     }
 
     rows
 }
 
-/// Formats the 3-tier comparative benchmark leaderboard as a compact ASCII table (`M48`).
 pub fn format_comparative_leaderboard(rows: &[ComparativeBenchmarkRow]) -> String {
     if rows.is_empty() {
         return String::new();
     }
     let mut s = String::new();
-    s.push_str("=== 3-Tier Comparative Benchmark Leaderboard (Neuroaxis vs Same-Budget Top-1 vs Well-Known vs Category Top-1) ===\n");
-    s.push_str("  +-------------+---------------------+------------------------+---------------------------+------------------------------+-----------------------------------+--------------------------+\n");
-    s.push_str("  | Category    | Benchmark           | Neuroaxis                  | Footprint (Neuroaxis vs Ref)  | Same-Budget Top-1            | Well-Known (Non-Top-1)            | Category Top-1 (SOTA)    |\n");
-    s.push_str("  +-------------+---------------------+------------------------+---------------------------+------------------------------+-----------------------------------+--------------------------+\n");
+    s.push_str("=== Benchmark Summary (Neuroaxis) ===\n");
+    s.push_str("  +-------------+---------------------+------------------------+--------------------+\n");
+    s.push_str("  | Category    | Benchmark           | Neuroaxis              | Footprint          |\n");
+    s.push_str("  +-------------+---------------------+------------------------+--------------------+\n");
     for r in rows {
-        let fp_cmp = format!("{} / {}", r.neuroaxis_footprint, r.same_budget_top1.footprint);
-        let sb = format!("{} ({})", r.same_budget_top1.model, r.same_budget_top1.score_display);
-        let wk = r
-            .well_known
-            .iter()
-            .map(|w| format!("{} {}", w.model, w.score_display))
-            .collect::<Vec<_>>()
-            .join("; ");
-        let t1 = format!("{} ({})", r.category_top1.model, r.category_top1.score_display);
         let trunc = |val: &str, max: usize| -> String {
             let chars: Vec<char> = val.chars().collect();
             if chars.len() <= max {
@@ -4224,17 +3874,14 @@ pub fn format_comparative_leaderboard(rows: &[ComparativeBenchmarkRow]) -> Strin
             }
         };
         s.push_str(&format!(
-            "  | {:<11} | {:<19} | {:<22} | {:<25} | {:<28} | {:<33} | {:<24} |\n",
+            "  | {:<11} | {:<19} | {:<22} | {:<18} |\n",
             trunc(&r.category, 11),
             trunc(&r.benchmark, 19),
             trunc(&r.neuroaxis_score, 22),
-            trunc(&fp_cmp, 25),
-            trunc(&sb, 28),
-            trunc(&wk, 33),
-            trunc(&t1, 24),
+            trunc(&r.neuroaxis_footprint, 18),
         ));
     }
-    s.push_str("  +-------------+---------------------+------------------------+---------------------------+------------------------------+-----------------------------------+--------------------------+\n");
+    s.push_str("  +-------------+---------------------+------------------------+--------------------+\n");
     s
 }
 
@@ -4587,7 +4234,7 @@ mod tests {
     }
 
     #[test]
-    fn comparative_leaderboard_populates_all_three_tiers() {
+    fn benchmark_summary_populates_live_rows_without_external_baselines() {
         let dev = Device::flex();
         let ws_cfg = WorkspaceConfig {
             dim: 32,
@@ -4606,22 +4253,23 @@ mod tests {
         let report = run_cognitive_eval(&mut engine, &cfg).expect("run eval");
         assert!(
             report.comparative_leaderboard.len() >= 3,
-            "expected at least 3 comparative rows even without external datasets"
+            "expected at least 3 summary rows even without external datasets"
         );
         for row in &report.comparative_leaderboard {
-            assert!(!row.same_budget_top1.model.is_empty());
-            assert!(!row.same_budget_top1.paper_ref.is_empty());
-            assert!(
-                !row.well_known.is_empty() && row.well_known.len() <= 2,
-                "expected 1-2 well-known models for {}",
-                row.category
-            );
-            assert!(!row.category_top1.model.is_empty());
+            assert!(!row.category.is_empty());
+            assert!(!row.benchmark.is_empty());
+            assert!(!row.neuroaxis_score.is_empty());
+            assert!(!row.neuroaxis_footprint.is_empty());
         }
         let rendered = report.format_summary();
-        assert!(rendered.contains("3-Tier Comparative Benchmark Leaderboard"));
-        assert!(rendered.contains("Same-Budget Top-1"));
-        assert!(rendered.contains("Category Top-1"));
+        assert!(rendered.contains("Benchmark Summary (Neuroaxis)"));
+        assert!(rendered.contains("| Category"));
+        assert!(rendered.contains("| Benchmark"));
+        assert!(rendered.contains("| Neuroaxis"));
+        assert!(rendered.contains("| Footprint"));
+        assert!(!rendered.contains("Same-Budget Top-1"));
+        assert!(!rendered.contains("Well-Known (Non-Top-1)"));
+        assert!(!rendered.contains("Category Top-1 (SOTA)"));
     }
 
     fn canonical_engine_state_hash(engine: &CognitiveEngine) -> u64 {

@@ -14,6 +14,7 @@
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use burn::prelude::*;
@@ -24,9 +25,10 @@ use neuroaxis_core::{
 };
 use neuroaxis_grounding::{
     BPE_COPY_BASE_ID, BPE_MAX_COPY_SLOTS, ByteBpeTokenizer, CodeLang, CodeLangRegistry,
-    CodeLangSpec, CompiledAstTemplate, ContextualTextEncoder, TextVocoder, TextVocoderConfig,
-    VOCODER_INTENT_CODE, VOCODER_LANG_CODE, VOCODER_MAX_SLOTS, VocoderDecodeConfig,
-    auto_mask_failing_line, build_vocoder_cond_vec, canonicalize_code_goal, compile_ast_template,
+    CodeLangSpec, CompiledAstTemplate, ContextualTextEncoder, DelimiterTreeValidator,
+    ProposalValidator, TextVocoder, TextVocoderConfig, VOCODER_INTENT_CODE, VOCODER_LANG_CODE,
+    VOCODER_MAX_SLOTS, VocoderDecodeConfig, auto_mask_failing_line, build_vocoder_cond_vec,
+    canonicalize_code_goal, compile_ast_template, compile_ast_template_with_spec,
     materialize_full_code, validate_scoped_syntax_with_spec,
 };
 use neuroaxis_memory::AssociativeMemory;
@@ -59,6 +61,10 @@ pub struct CodeVocoderPipelineConfig {
     pub decoder_id: DecoderId,
     pub max_repair_rounds: usize,
     pub decode: VocoderDecodeConfig,
+    /// M86 ablation flag: when `true`, disables per-position vocabulary masks (`allowed_per_pos`)
+    /// so BD3 decoding relies on unconstrained logits + optional `ProposalValidator` remasking.
+    #[serde(default)]
+    pub disable_position_masks: bool,
 }
 
 impl Default for CodeVocoderPipelineConfig {
@@ -73,8 +79,10 @@ impl Default for CodeVocoderPipelineConfig {
                 early_exit_conf: 0.92,
                 copy_gate_boost: 0.25,
                 remask_passes: 0,
+                proposal_remask_rounds: 2,
                 ..Default::default()
             },
+            disable_position_masks: false,
         }
     }
 }
@@ -391,6 +399,12 @@ pub struct CodeSynthesisOutcome {
     pub mean_block_ms: f32,
     pub jepa_surprise_delta: f32,
     pub last_diagnostic: String,
+    #[serde(default)]
+    pub proposal_remask_rounds_used: usize,
+    #[serde(default)]
+    pub proposal_remasked_tokens: usize,
+    #[serde(default)]
+    pub proposal_valid: bool,
 }
 
 fn is_idle_or_sleep(thought: &ThoughtState) -> bool {
@@ -510,6 +524,7 @@ pub struct CodeVocoderPipeline {
     vocoder: TextVocoder,
     bpe: ByteBpeTokenizer,
     verifier: SandboxedCodeVerifier,
+    proposal_validator: Option<Arc<dyn ProposalValidator>>,
     device: Device,
     stats: CodeVocoderPipelineStats,
     pending_task: Option<PendingCodeTask>,
@@ -523,16 +538,46 @@ impl CodeVocoderPipeline {
         bpe: ByteBpeTokenizer,
         device: Device,
     ) -> Self {
+        let verifier = SandboxedCodeVerifier::new();
+        let proposal_validator: Option<Arc<dyn ProposalValidator>> =
+            Some(Arc::new(DelimiterTreeValidator::new(
+                verifier.registry().clone(),
+            )));
         Self {
             config,
             vocoder,
             bpe,
-            verifier: SandboxedCodeVerifier::new(),
+            verifier,
+            proposal_validator,
             device: device.without_autodiff(),
             stats: CodeVocoderPipelineStats::default(),
             pending_task: None,
             last_outcome: None,
         }
+    }
+
+    pub fn with_verifier(mut self, verifier: SandboxedCodeVerifier) -> Self {
+        self.proposal_validator = Some(Arc::new(DelimiterTreeValidator::new(
+            verifier.registry().clone(),
+        )));
+        self.verifier = verifier;
+        self
+    }
+
+    pub fn with_proposal_validator(
+        mut self,
+        validator: Option<Arc<dyn ProposalValidator>>,
+    ) -> Self {
+        self.proposal_validator = validator;
+        self
+    }
+
+    pub fn set_proposal_validator(&mut self, validator: Option<Arc<dyn ProposalValidator>>) {
+        self.proposal_validator = validator;
+    }
+
+    pub fn config_mut(&mut self) -> &mut CodeVocoderPipelineConfig {
+        &mut self.config
     }
 
     pub fn load_from_dir(
@@ -616,6 +661,51 @@ impl CodeVocoderPipeline {
         )
     }
 
+    /// Data-driven multilingual synthesis & repair (`M70` + `M86`) for any language registered in
+    /// `self.verifier.registry()` (e.g. `rust`, `python`, `typescript`, `javascript`, `go`, `html`, `css`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_and_repair_with_spec(
+        &mut self,
+        task_name: &str,
+        lang_id: &str,
+        goal: &str,
+        template_src: &str,
+        symbol_table: &[String],
+        test_harness: &str,
+        memory: &AssociativeMemory,
+        ctx_enc: &ContextualTextEncoder,
+        ws_model: &WorkspaceModel,
+    ) -> Result<CodeSynthesisOutcome, WorkspaceError> {
+        let spec = self
+            .verifier
+            .registry()
+            .get(lang_id)
+            .cloned()
+            .ok_or_else(|| WorkspaceError::Store(format!("unknown language spec '{lang_id}'")))?;
+        let tmpl = compile_ast_template_with_spec(
+            &self.bpe,
+            &spec,
+            template_src,
+            symbol_table,
+            self.vocoder.block_size(),
+        )
+        .map_err(WorkspaceError::Store)?;
+        let lang_alias = CodeLang::from_id_lossy(&spec.id);
+        self.run_compiled_template(
+            task_name,
+            lang_alias,
+            goal,
+            &tmpl,
+            symbol_table,
+            test_harness,
+            None,
+            None,
+            memory,
+            ctx_enc,
+            ws_model,
+        )
+    }
+
     /// Zero-hint raw broken-code repair (`M58b`):
     /// 1. Runs `SandboxedCodeVerifier` on `broken_code` (with ZERO human-placed holes) to capture
     ///    the real `rustc` / `python3` diagnostic.
@@ -654,6 +744,9 @@ impl CodeVocoderPipeline {
                 mean_block_ms: 0.0,
                 jepa_surprise_delta: 0.0,
                 last_diagnostic: String::new(),
+                proposal_remask_rounds_used: 0,
+                proposal_remasked_tokens: 0,
+                proposal_valid: initial_ver.syntax_valid,
             };
             self.last_outcome = Some(outcome.clone());
             return Ok(outcome);
@@ -795,17 +888,30 @@ impl CodeVocoderPipeline {
         let mut final_copy_fidelity = 0.0f32;
         let mut final_copy_emitted = 0usize;
         let mut last_diag = String::new();
+        let mut total_proposal_remask_rounds = 0usize;
+        let mut total_proposal_remasked_tokens = 0usize;
+        let mut final_proposal_valid = true;
+        let empty_allowed: Vec<Option<Vec<u16>>> = if self.config.disable_position_masks {
+            vec![None; tmpl.allowed_per_pos.len()]
+        } else {
+            Vec::new()
+        };
+        let allowed_slice: &[Option<Vec<u16>>] = if self.config.disable_position_masks {
+            &empty_allowed
+        } else {
+            &tmpl.allowed_per_pos
+        };
 
         for round in 0..max_rounds {
             rounds_used = round + 1;
             let res = self
                 .vocoder
-                .inpaint_block_with_grammar_mask_guided(
+                .inpaint_block_with_proposal_remask(
                     &self.bpe,
                     &tmpl.prefix_ids,
                     &tmpl.template_block,
                     &tmpl.hole_mask,
-                    &tmpl.allowed_per_pos,
+                    allowed_slice,
                     &banned_tuples,
                     &banned_focus,
                     &cur_slots,
@@ -813,10 +919,17 @@ impl CodeVocoderPipeline {
                     &copy_keys,
                     symbol_table,
                     &self.config.decode,
+                    &tmpl.lang_id,
+                    &tmpl.locked_head,
+                    &tmpl.locked_tail,
+                    self.proposal_validator.as_deref(),
                     &self.device,
                 )
                 .map_err(|e| WorkspaceError::Store(e.to_string()))?;
             total_ms += res.mean_block_ms;
+            total_proposal_remask_rounds += res.proposal_remask_rounds_used;
+            total_proposal_remasked_tokens += res.proposal_remasked_tokens;
+            final_proposal_valid = res.proposal_valid;
 
             // Verify 100% byte-for-byte preservation of locked surrounding template tokens.
             let mut locked_ok = true;
@@ -839,7 +952,7 @@ impl CodeVocoderPipeline {
             }
 
             let code = materialize_full_code(&self.bpe, tmpl, &res.token_ids);
-            let ver = self.verifier.verify(lang, &code, test_harness);
+            let ver = self.verifier.verify_lang_id(&tmpl.lang_id, &code, test_harness);
             final_code = code;
             final_syntax = ver.syntax_valid;
             final_passed = ver.tests_passed;
@@ -921,6 +1034,9 @@ impl CodeVocoderPipeline {
             mean_block_ms: total_ms / (rounds_used.max(1) as f32),
             jepa_surprise_delta: surprise_delta,
             last_diagnostic: last_diag,
+            proposal_remask_rounds_used: total_proposal_remask_rounds,
+            proposal_remasked_tokens: total_proposal_remasked_tokens,
+            proposal_valid: final_proposal_valid,
         };
         self.last_outcome = Some(outcome.clone());
         Ok(outcome)
@@ -1105,6 +1221,9 @@ impl RoutedDecoder for CodeVocoderPipeline {
             mean_block_ms: total_ms / (rounds_used.max(1) as f32),
             jepa_surprise_delta: packet.thought.telemetry.epistemic_dispersion,
             last_diagnostic: last_diag,
+            proposal_remask_rounds_used: 0,
+            proposal_remasked_tokens: 0,
+            proposal_valid: final_syntax,
         });
     }
 }

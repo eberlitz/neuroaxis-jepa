@@ -9,6 +9,7 @@ members = [
     "crates/neuroaxis-cli",
     "crates/neuroaxis-inspector",
     "crates/neuroaxis-mujoco",
+    "crates/neuroaxis-treesitter",
 ]
 
 [workspace.package]

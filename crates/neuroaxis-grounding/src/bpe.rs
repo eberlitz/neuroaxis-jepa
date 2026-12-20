@@ -373,8 +373,20 @@ impl ByteBpeTokenizer {
     /// Decodes token IDs, substituting `[COPY_k]` sentinels (`8..16`) with exact verbatim
     /// `copy_spans[k]` strings (stopping at `[EOS]` or `[EOB]`).
     pub fn decode_with_copy_spans(&self, ids: &[u16], copy_spans: &[String]) -> String {
+        self.decode_with_copy_spans_and_offsets(ids, copy_spans).0
+    }
+
+    /// Decode `ids` with Plane-3 `copy_spans` and also return the exact UTF-8 byte range
+    /// `Option<(start_byte, end_byte)>` emitted by each token position in `ids` (`None` for
+    /// skipped control/PAD tokens or tokens after `[EOS]`/`[EOB]`).
+    pub fn decode_with_copy_spans_and_offsets(
+        &self,
+        ids: &[u16],
+        copy_spans: &[String],
+    ) -> (String, Vec<Option<(usize, usize)>>) {
         let mut bytes: Vec<u8> = Vec::with_capacity(ids.len() * 4);
-        for &id in ids {
+        let mut offsets: Vec<Option<(usize, usize)>> = vec![None; ids.len()];
+        for (idx, &id) in ids.iter().enumerate() {
             if id == BPE_EOS_ID || id == BPE_EOB_ID {
                 break;
             }
@@ -394,16 +406,24 @@ impl ByteBpeTokenizer {
                                 bytes.push(b' ');
                             }
                         }
+                        let start = bytes.len();
                         bytes.extend_from_slice(span.as_bytes());
+                        let end = bytes.len();
+                        offsets[idx] = Some((start, end));
                     }
                 }
                 continue;
             }
             if let Some(tok_bytes) = self.id_to_bytes.get(id as usize) {
+                let start = bytes.len();
                 bytes.extend_from_slice(tok_bytes);
+                let end = bytes.len();
+                if end > start {
+                    offsets[idx] = Some((start, end));
+                }
             }
         }
-        String::from_utf8_lossy(&bytes).into_owned()
+        (String::from_utf8_lossy(&bytes).into_owned(), offsets)
     }
 
     pub fn save_json(&self, path: &Path) -> Result<(), GroundingError> {
@@ -491,6 +511,12 @@ mod tests {
         assert!(ids.contains(&(BPE_COPY_BASE_ID + 2)));
         let decoded = tok.decode_with_copy_spans(&ids, &spans);
         assert_eq!(decoded, text);
+        let (decoded2, offsets) = tok.decode_with_copy_spans_and_offsets(&ids, &spans);
+        assert_eq!(decoded2, decoded);
+        assert_eq!(offsets.len(), ids.len());
+        let copy0_pos = ids.iter().position(|&id| id == BPE_COPY_BASE_ID).unwrap();
+        let (s, e) = offsets[copy0_pos].expect("copy0 offset");
+        assert_eq!(&decoded2[s..e], "Kaelen-Voss");
     }
 
     #[test]
