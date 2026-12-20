@@ -483,3 +483,25 @@
   - **Syntax Validity MACRO:** Step 0 `51.4%` → Arm A `53.8%` → **Arm B `99.0%` (`+47.6 pp`)**.
   - **Frozen Checkpoint SHA-256:** `code_vocoder_512d.bpk` and `code_vocoder_bpe.json` 100% identical (`0` frozen writes).
 - **Gate Verdict:** **PASS — Completed** (research-tier polyglot checkpoint saved under `data/checkpoints_research/code_vocoder_polyglot/` with `GFDL-1.2` attribution in `data/train/polyglot_code/ATTRIBUTION.md`; default permissive `data/checkpoints/code_vocoder_512d.bpk` untouched). `README.md` main leaderboard unchanged.
+
+### D-084 — M84: ESC-50-Safe FSD50K Audio Broadening (Step 0 Intersection Report & Pre-Registered Gate) *(2026-12-20)*
+- **Step 0 — Exact Freesound-ID Intersection Report (before any audio download or training):**
+  - Source: Zenodo record `4060432` (`FSD50K.metadata.zip` + `FSD50K.ground_truth.zip`, `R-181`).
+  - ESC-50 total rows: **`2,000`** (`data/train/esc50/meta/esc50.csv` + `data/eval/esc50/meta/esc50.csv`), unique `src_file` Freesound IDs: **`1,524`**.
+  - FSD50K `dev.csv` clips: **`40,966`** (`eval.csv`: `10,231`).
+  - **INTERSECTION `FSD50K-dev ∩ ESC-50 (all 2,000 src_file)`:** **`425` unique Freesound IDs** (`459` ESC-50 rows: Fold 1: `91`, Fold 2: `87`, Fold 3: `93`, Fold 4: `96`, **Fold 5 eval: `92` = 23.0% of Fold 5!**). Naive FSD50K ingestion would have severely contaminated ESC-50 Fold 5.
+  - **INTERSECTION `FSD50K-eval ∩ ESC-50`:** `152` unique Freesound IDs.
+  - **Excluded ID list:** all `1,524` ESC-50 `src_file` IDs written to `data/train/fsd50k/esc50_excluded_ids.txt` (`0` shared IDs permitted during training).
+  - **FSD50K-dev CC licence breakdown:**
+    - `CC BY 3.0`: `20,017`
+    - `CC0 1.0`: `14,959`
+    - `CC BY-NC 3.0`: `4,616`
+    - `Sampling+ 1.0`: `1,374`
+- **Frozen Checkpoint SHA-256 (Step 0):**
+  - `data/checkpoints/audio_encoder_512d.bpk`: `78d36da2347416e90f38cefe44c0fa71f19b21cc8550775dadfdcf5c7473e5ee`
+- **Pre-Registered Verification Gate (set before any training run):**
+  - `0` shared Freesound IDs used (enforced by hard filter against all `1,524` ESC-50 `src_file` IDs).
+  - Nameless concepts / no label mapping to ESC-50 category names (invariant 6).
+  - `0` regression on ESC-50 Fold 5 (`>= 64.5%` README baseline) and SpeechCmd test (`>= 96.4%` baseline).
+  - `0` writes to `data/checkpoints/audio_encoder_512d.bpk` unless explicitly promoted after clearing the gate.
+  - `eval --session data/sessions/live` `Composite 100.0 / 100.0`.

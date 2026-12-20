@@ -7,6 +7,7 @@ pub mod cifar100;
 pub mod conceptnet;
 pub mod curriculum;
 pub mod download;
+pub mod fsd50k;
 pub mod openwordnet_pt;
 pub mod robotics;
 pub mod wordnet;
@@ -18,6 +19,10 @@ use thiserror::Error;
 pub use atomic2020::{
     Atomic2020Edge, Atomic2020StreamStats, EvalLeakIndex, clean_atomic_text,
     normalize_for_dedup, stream_atomic2020_edges,
+};
+pub use fsd50k::{
+    Esc50SourceFilter, Fsd50kAuditReport, Fsd50kClipEntry, Fsd50kError, Fsd50kManifest,
+    is_permissive_license,
 };
 pub use cifar100::{Cifar100Dataset, Cifar100Split, align_cifar100_to_wordnet};
 pub use conceptnet::{

@@ -286,12 +286,12 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Depends on:** none (`M81` done). **Cost:** CPU only, zero `.bpk` writes.
 - **Literature to check in Step 0:** `arXiv:2610.05996` (*EpicWorldModel*: exploration-driven planning with latent world models).
 
-### Milestone 84 — ESC-50-Safe FSD50K Audio Broadening *(Planned — `DATA-3`)*
+### Milestone 84 — ESC-50-Safe FSD50K Audio Broadening *(Step 0 Audit & Safe Loader Done; 24 GB Audio Download + GPU Train Pending — `DATA-3`)*
 - **Why:** ESC-50 `64.5%` vs `~92%` baselines on only `1,600` train clips. FSD50K (`R-181`) is uploader-split and ESC-50 keeps same-source clips in one fold, so sibling risk is lower than feared, but exact Freesound-ID overlap is not ruled out.
-- **Step 0:** compute the Freesound-ID intersection of FSD50K dev with **all 2,000** ESC-50 clips (`src_file`); baseline `BcResNet` on Fold 5.
-- **Scope:** train on FSD50K dev **minus** ESC-50 source IDs; nameless concepts (invariant 6), no label mapping to ESC-50 names; `~24 GB` disk, per-clip CC licences tracked.
-- **Verification gate:** intersection report committed to the journal (`0` shared IDs used); Fold 5 and SpeechCmd test not regressed; improvement vs baseline recorded.
-- **Depends on:** none. **Cost:** ~24 GB disk; training time unmeasured (the `19m04` figure in the notes is unverified); `< 2 GiB`.
+- **Step 0 (`D-084`, completed):** exact intersection of FSD50K dev (`40,966` clips) with **all 2,000** ESC-50 clips (`1,524` unique `src_file` IDs) found **`425` shared Freesound IDs** (`459` ESC-50 rows, including **`92/400` Fold-5 eval clips = `23.0%`**!). FSD50K-eval shares `152` IDs. Licence breakdown: `CC BY 3.0` `20,017`, `CC0 1.0` `14,959`, `CC BY-NC 3.0` `4,616`, `Sampling+ 1.0` `1,374`. Added `scripts/download_fsd50k.sh` and `crates/neuroaxis-ingest/src/fsd50k.rs` (`Esc50SourceFilter`, `Fsd50kManifest::load_safe`, `Fsd50kAuditReport`, `is_permissive_license`; `2/2` unit tests PASS including real metadata check proving `0` shared IDs in kept `40,541` clips).
+- **Remaining:** run `scripts/download_fsd50k.sh --audio` (`~24 GB`) and `rocm-dev` GPU `BcResNet` broadening train on the `40,541` verified-safe clips; compare Fold 5 and SpeechCmd test vs frozen `audio_encoder_512d.bpk` (`78d36da2…`).
+- **Verification gate:** intersection report committed to the journal (`0` shared IDs used — PASS); Fold 5 and SpeechCmd test not regressed (pending GPU run); improvement vs baseline recorded.
+- **Depends on:** none. **Cost:** ~24 GB disk; training time unmeasured; `< 2 GiB`.
 
 ### Milestone 85 — Polyglot `CodeVocoder` Data + Language Conditioning *(Completed — Research-Tier Checkpoint, `D-083`)*
 - **Why:** The model has only seen procedural + local Rust/Python code (`code_vocoder_train.rs:186,255,301`); "any language" is an untested hypothesis, and the curse of multilinguality (`R-150`) is the capacity risk at `Compact19M`.
