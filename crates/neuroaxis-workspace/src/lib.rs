@@ -95,8 +95,10 @@ pub use deep_sleep::{
     SpeechDistillSample, role_prototype_vec,
 };
 pub use embodied::{
-    ActiveInferenceMotorController, AgentBody, EmbodiedGoal, EmbodiedObservation, MotorDecision,
-    MotorPrimitive, ObjectPattern, SensorimotorForwardModel, SimWorld2D, WorldConfig, WorldObject,
+    ActiveInferenceMotorController, AgentBody, EmbodiedGoal, EmbodiedObservation,
+    ExplorationPolicyMode, LearningProgressConfig, LearningProgressExplorer,
+    LearningProgressMetrics, MotorDecision, MotorPrimitive, ObjectPattern,
+    SensorimotorForwardModel, SimWorld2D, WorldConfig, WorldObject,
     WorldStepOutcome, extract_hemifield_embeddings,
 };
 pub use encoder_alignment::{

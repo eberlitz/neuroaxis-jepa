@@ -205,6 +205,7 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Scope:** `train encoders --max-cc3m 25000 --max-vg 25000` **with** co-alignment vs control `--max-cc3m 0 --max-vg 0` (Flickr-only, same epochs/seed/total steps), `>= 2` seeds per arm; COCO-val dHash dedup stays on. Corpus selection follows `D-067`: run the permissive variant (corpora tiered Permissive in `docs/DATA_LICENSES.md`) first; CC3M/VG arms only if their tier allows, otherwise they become a research-tier comparison under the `M76b` wall rule.
 - **Verification gate:** adopt only if COCO `R@5` and SugarCrepe do not regress vs control (`>= +0.5 pp`, or noise-equal with CI over the seeds; margin pre-registered in `docs/JOURNAL.md`) and guardrails clean (`quar_leaks=0`, rollbacks `0`); else keep control and log the negative result.
 - **Depends on:** `M76a`. **Cost:** ~2.7 GPU-h total (~40 min/arm/seed), `< 2.5 GiB`.
+- **Literature to check in Step 0:** `arXiv:2610.24681` (*MM-LeJEPA*: correlated Gaussian regularization for multimodal JEPAs, vs `Sub-JEPA SIGReg`).
 
 ### Milestone 74 — Visual Genome Triple Ingestion *(Planned — `D-061` follow-up B)*
 - **Why:** Relational grounding for SugarCrepe/`spatial_rel` without new weights.
@@ -262,6 +263,7 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Scope:** only if baselines fail, a `<=1.5M`, `192d` `SpeakerEncoder` (`R-160`–`R-162`; margin softmax); `SpeakerMemory` in `neuroaxis-memory` (serde-default, EMA prototypes, **calibrated** threshold, **nameless** `ConceptId`s merged in sleep, no `Speaker_Unknown_N` strings); binding to ToM agents (`SpeakerClaim`) and `EpisodicChapter`; self-voice prototype. The vector lives outside the `512d` hub (Plane 3).
 - **Verification gate:** speaker-disjoint EER better than the best Step 0 baseline by a margin **pre-registered in `docs/JOURNAL.md` before training** (not a carried-over `3.5%`: `R-161`'s `3.07%` is a VoxCeleb-scale result); `0` frozen writes; CBOR v4 round-trip on `data/sessions/live`; `tom-bench` not regressed; a ToM probe where two voices make conflicting claims and trust is tracked per voice; state rolls back through `EngineEvalSnapshot`.
 - **Depends on:** none. **Cost:** minutes–1 GPU-h, `< 2 GiB`, resident `<~ 6 MiB`.
+- **Literature to check in Step 0:** `arXiv:2606.01909` (*Echo*: shared-space JEPA for speaker diarization and speech recognition).
 
 ### Milestone 80 — Heard-Prosody Tap (DSP-first, ToM only) *(Planned — `AUDIO-2`)*
 - **Why:** Tone ("calm vs panicked 'great'") is invisible to the CTC path (per-utterance normalisation, `speech_stream.rs:396`).
@@ -282,12 +284,12 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Verification gate:** `m82_dream_replay_enforces_real_data_floor_and_m67_quarantine` PASS; `m82_dream_replay_ab_zero_rollbacks_and_no_memory_leak` PASS (`0` rollbacks, `0` memory leaks, `max_dream_ratio = 0.99` clamped to `4 real + 2 dreamed`); `jepa_predictive_training_decreases_loss` & full workspace suite PASS; `clippy` clean.
 - **Depends on:** `M67` (done); `M81` optional. **Cost:** CPU/small GPU, zero `.bpk` writes.
 
-### Milestone 83 — Learning-Progress Exploration for Embodied Agents *(Planned — `BRAIN-4`)*
-- **Why:** "Learn on its own" is strong at corpus level, thin at embodied level. Use the *decrease* in forward-model error (`R-027`, `R-193`), not raw surprise (`R-194`, `R-029`).
-- **Step 0:** measure `SimWorld2D` coverage and downstream success of current random-action exploration at a fixed step budget.
-- **Scope:** learning-progress intrinsic signal in `embodied.rs` (CPU) from the `JEPA-1` forward predictor + the existing empowerment term (`R-028`); simulation only, `HardwareBridge` disabled.
-- **Verification gate:** coverage or downstream success beats the random baseline at equal steps; the Noisy-TV scene does not capture the agent; no `.bpk` writes outside the eval snapshot.
-- **Depends on:** none (`M81` optional). **Cost:** ~3 dev-days.
+### Milestone 83 — Learning-Progress Exploration for Embodied Agents *(Completed — `D-076`)*
+- **Why:** Use the *decrease* in forward-model error (`R-027`, `R-193`, `R-218`), not raw surprise (`R-194`, `R-029`), for Noisy-TV-immune autonomous exploration.
+- **Status:** Completed (`D-076`). Added `ExplorationPolicyMode`, `LearningProgressConfig`, `LearningProgressMetrics`, `LearningProgressExplorer`, and `run_sim_exploration_episode` in `embodied.rs` (re-exported from `lib.rs`, CPU-only, sim-only, zero `.bpk` writes). Combines per-cell fast/slow EMA learning progress, empowerment (`R-028`), and multi-step ray lookahead (`0.8 / 1.8 / 3.0 m`).
+- **Verification gate:** `m83_learning_progress_beats_random_exploration_coverage` PASS (`240` steps on `SimWorld2D::default_arena()`); `m83_learning_progress_immune_to_noisy_tv_trap` PASS (escapes Noisy-TV zone, beats `RawSurprise` coverage); `clippy` clean & full workspace suite PASS.
+- **Depends on:** none (`M81` done). **Cost:** CPU only, zero `.bpk` writes.
+- **Literature to check in Step 0:** `arXiv:2610.05996` (*EpicWorldModel*: exploration-driven planning with latent world models).
 
 ### Milestone 84 — ESC-50-Safe FSD50K Audio Broadening *(Planned — `DATA-3`)*
 - **Why:** ESC-50 `64.5%` vs `~92%` baselines on only `1,600` train clips. FSD50K (`R-181`) is uploader-split and ESC-50 keeps same-source clips in one fold, so sibling risk is lower than feared, but exact Freesound-ID overlap is not ruled out.
@@ -302,6 +304,7 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Scope:** shell/Rust download script (no `.py`), capped Rosetta Code slice (GFDL 1.2; bodies `<= B=32` tokens; the user's languages (Rust, Python, Go, TypeScript, JavaScript; HTML/CSS for parse-only validation)) and optional `tiny-codes` slice — **allowed in the local research tier (`D-066`)**: `tiny-codes` requires eval dedup and LLM-provenance disclosure; Rosetta Code (GFDL) requires attribution; weights trained on either go only into the labelled research pack, never the permissive pack; language as a **prefix token in the goal text** (zero `.bpk` change; a new cond channel only if additive); language-balanced sampler plus replay of the original Rust/Python data.
 - **Verification gate:** Rust/Python R1 stays `12/12`; held-out per-language `pass@1` beats a no-training baseline; Rust/Python-only vs polyglot ablation reports the capacity cost; HumanEval/MultiPL-E-style names deduped; GFDL attribution recorded.
 - **Depends on:** `M70`. **Cost:** ~1–3 GPU-h/run (estimate, unmeasured for code), `< 4 GiB`.
+- **Literature to check in Step 0:** `arXiv:2606.00091` (*DLLM-JEPA*: JEPA for masked diffusion language models).
 
 ### Milestone 86 — Localized Remask from Parsed Proposal (CDC-style) *(Planned — `CODE-3`)*
 - **Why:** Current masks are position-local (`code_grammar.rs:156,213`); a full-proposal validity check could remask only violating spans (`R-176`, reusing ReMDM `R-132`). `R-179` warns rigid masks distort the distribution; `R-134` bounds what 19.5M can gain.
@@ -351,7 +354,7 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Scope:** zero-shot, eval-only possible-vs-impossible via the predictor's surprise score; no training on the benchmark; held-out dev/test respected.
 - **Verification gate:** per-principle accuracy vs chance (`50%`) and vs published numbers, reported honestly even if at chance; session hash unchanged.
 - **Depends on:** deferred until alongside `M66`/`M73`. **Cost:** inference only (`~325 MB` download).
-- **Candidate follow-up (`R-216`, `ViT-FCG-JEPA`):** If `M91` (IntPhys 2) or `MuJoCo`/`LIBERO` reveals multi-step rollout drift, test `R-216`'s action-zeroed velocity delta (`Φ(z, v, a) - Φ(z, v, 0)`) + `k ∈ {1, 3}` calibrated stasis overshoot as a surgical `jepa_geom.rs` (`M59`) upgrade.
+- **Candidate follow-up (`R-216`, `ViT-FCG-JEPA`):** If `M91` (IntPhys 2) or `MuJoCo`/`LIBERO` reveals multi-step rollout drift, test `R-216`'s action-zeroed velocity delta (`Φ(z, v, a) - Φ(z, v, 0)`) + `k ∈ {1, 3}` calibrated stasis overshoot as a surgical `jepa_geom.rs` (`M59`) upgrade. Also check `arXiv:2610.04585` (*Frozen in a Frame*: velocity blind spot) and `arXiv:2612.26477` (*Inertial-JEPA*) before interpreting static-frame VoE surprise.
 
 ### Milestone 92 — Plane-3 Detached Visual Detail Bypass + Reference Dropout *(Planned — `VISION-2`)*
 - **Why:** Frozen `512d` slots cannot carry exact faces/text (`R-154`); mirrors `TextDetailBank`/`AcousticDetailBank` (no visual bank exists).

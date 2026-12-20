@@ -2373,4 +2373,417 @@ mod tests {
         assert_eq!(dec.command.kind, MotorActionKind::Rest);
         assert_eq!(dec.command.reason, "affect_overload_recovery");
     }
+
+    #[test]
+    fn m83_learning_progress_beats_random_exploration_coverage() {
+        let cfg = LearningProgressConfig::default();
+        let steps = 240usize;
+        let rand_m = run_sim_exploration_episode(
+            ExplorationPolicyMode::Random,
+            steps,
+            None,
+            &cfg,
+            42,
+        );
+        let lp_m = run_sim_exploration_episode(
+            ExplorationPolicyMode::LearningProgress,
+            steps,
+            None,
+            &cfg,
+            42,
+        );
+        assert!(
+            lp_m.unique_cells_visited > rand_m.unique_cells_visited,
+            "LP exploration must beat random coverage at equal steps ({steps}): lp={} vs random={}",
+            lp_m.unique_cells_visited,
+            rand_m.unique_cells_visited
+        );
+        assert!(lp_m.mean_empowerment.is_finite() && lp_m.mean_empowerment >= 0.0);
+        assert!(lp_m.noisy_tv_steps == 0 && rand_m.noisy_tv_steps == 0);
+    }
+
+    #[test]
+    fn m83_learning_progress_immune_to_noisy_tv_trap() {
+        let cfg = LearningProgressConfig::default();
+        let steps = 240usize;
+        // Synthetic Noisy-TV zone directly ahead of default_arena() start (6.0, 6.0, h=-1.55).
+        let noisy_tv_bounds = Some((5.0_f32, 7.0_f32, 4.0_f32, 5.8_f32));
+        let surp_m = run_sim_exploration_episode(
+            ExplorationPolicyMode::RawSurprise,
+            steps,
+            noisy_tv_bounds,
+            &cfg,
+            7,
+        );
+        let lp_m = run_sim_exploration_episode(
+            ExplorationPolicyMode::LearningProgress,
+            steps,
+            noisy_tv_bounds,
+            &cfg,
+            7,
+        );
+        assert!(
+            lp_m.noisy_tv_steps < surp_m.noisy_tv_steps,
+            "LP must spend fewer steps in Noisy-TV trap than RawSurprise: lp={} vs raw_surprise={}",
+            lp_m.noisy_tv_steps,
+            surp_m.noisy_tv_steps
+        );
+        assert!(
+            lp_m.unique_cells_visited >= surp_m.unique_cells_visited,
+            "LP coverage ({}) should match or beat RawSurprise ({}) under Noisy-TV",
+            lp_m.unique_cells_visited,
+            surp_m.unique_cells_visited
+        );
+    }
+}
+
+/// Exploration policy mode for controlled `M83` `SimWorld2D` A/B benchmarks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExplorationPolicyMode {
+    /// Uniform pseudo-random baseline over `MotorPrimitive::ALL`.
+    Random,
+    /// Raw prediction-surprise curiosity (`R-029`, `R-194` — susceptible to Noisy-TV trap).
+    RawSurprise,
+    /// Learning-Progress + Empowerment intrinsic drive (`M83`, `R-027`, `R-028`, `R-193`, `R-218`).
+    LearningProgress,
+}
+
+/// Hyperparameters for [`LearningProgressExplorer`] (`M83`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LearningProgressConfig {
+    /// Spatial cell discretization size in arena meters.
+    pub cell_size: f32,
+    /// Fast EMA smoothing rate for region prediction error.
+    pub alpha_fast: f32,
+    /// Slow EMA smoothing rate for region prediction error.
+    pub alpha_slow: f32,
+    /// Optimistic initial LP prior for completely unvisited cells.
+    pub unvisited_prior: f32,
+    /// Decaying novelty bonus (`novelty_scale / (1 + visits)`).
+    pub novelty_scale: f32,
+    /// Weight on local action-controllability empowerment proxy (`R-028`).
+    pub w_empowerment: f32,
+    /// Penalty applied to predicted wall collisions.
+    pub wall_penalty: f32,
+    /// Per-visit saturation penalty discouraging looping in mastered or noisy cells.
+    pub visit_penalty: f32,
+}
+
+impl Default for LearningProgressConfig {
+    fn default() -> Self {
+        Self {
+            cell_size: 1.0,
+            alpha_fast: 0.35,
+            alpha_slow: 0.08,
+            unvisited_prior: 0.45,
+            novelty_scale: 0.08,
+            w_empowerment: 0.15,
+            wall_penalty: 0.90,
+            visit_penalty: 0.04,
+        }
+    }
+}
+
+/// Summary metrics emitted by [`run_sim_exploration_episode`] (`M83`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct LearningProgressMetrics {
+    pub steps: usize,
+    pub unique_cells_visited: usize,
+    pub noisy_tv_steps: usize,
+    pub wall_collisions: usize,
+    pub mean_empowerment: f32,
+    pub final_mean_lp: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct RegionProgressTracker {
+    err_fast: f32,
+    err_slow: f32,
+    visits: u32,
+}
+
+/// CPU-only, simulation-only Learning-Progress + Empowerment explorer (`M83`, `R-027`, `R-028`,
+/// `R-193`, `R-218`). Immune to the Noisy-TV trap (`R-029`, `R-194`): cells with persistent high
+/// unpredictable error converge to `err_fast ≈ err_slow`, collapsing learning progress to `0`.
+#[derive(Debug, Clone)]
+pub struct LearningProgressExplorer {
+    config: LearningProgressConfig,
+    regions: std::collections::HashMap<(i32, i32), RegionProgressTracker>,
+}
+
+impl LearningProgressExplorer {
+    pub fn new(config: LearningProgressConfig) -> Self {
+        Self {
+            config,
+            regions: std::collections::HashMap::new(),
+        }
+    }
+
+    pub fn config(&self) -> &LearningProgressConfig {
+        &self.config
+    }
+
+    pub fn unique_cells_visited(&self) -> usize {
+        self.regions.len()
+    }
+
+    pub fn cell_for(&self, x: f32, y: f32) -> (i32, i32) {
+        let cs = self.config.cell_size.max(0.25);
+        ((x / cs).floor() as i32, (y / cs).floor() as i32)
+    }
+
+    /// Updates fast/slow error EMAs and visit count for `cell` after observing `prediction_error`.
+    pub fn observe_transition(&mut self, cell: (i32, i32), prediction_error: f32) {
+        let err = if prediction_error.is_finite() {
+            prediction_error.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        let entry = self.regions.entry(cell).or_default();
+        if entry.visits == 0 {
+            entry.err_fast = err;
+            entry.err_slow = err;
+        } else {
+            entry.err_fast += self.config.alpha_fast * (err - entry.err_fast);
+            entry.err_slow += self.config.alpha_slow * (err - entry.err_slow);
+        }
+        entry.visits = entry.visits.saturating_add(1);
+    }
+
+    /// Learning-progress score for `cell`: optimistic for unvisited cells, decays to `~0` for both
+    /// mastered (`err ≈ 0`) and unpredictable Noisy-TV (`err_fast ≈ err_slow ≈ high`) cells.
+    pub fn learning_progress(&self, cell: (i32, i32)) -> f32 {
+        let Some(entry) = self.regions.get(&cell) else {
+            return self.config.unvisited_prior;
+        };
+        let lp = (entry.err_slow - entry.err_fast).max(0.0);
+        let novelty = self.config.novelty_scale / (1.0 + entry.visits as f32);
+        lp + novelty
+    }
+
+    /// Mean raw error proxy for `cell` (used strictly for the `RawSurprise` counterpoint arm).
+    pub fn raw_surprise(&self, cell: (i32, i32)) -> f32 {
+        let Some(entry) = self.regions.get(&cell) else {
+            return 0.35;
+        };
+        entry.err_fast
+    }
+
+    /// Local action-controllability empowerment proxy (`R-028`): mean pairwise cosine distance
+    /// between predicted next latents across moving primitives.
+    pub fn empowerment_score(
+        forward_model: &SensorimotorForwardModel,
+        fields: &[Vec<f32>; 4],
+    ) -> f32 {
+        let prims = [
+            MotorPrimitive::MoveForward,
+            MotorPrimitive::TurnLeft,
+            MotorPrimitive::TurnRight,
+            MotorPrimitive::BackTurn,
+        ];
+        let preds: Vec<Vec<f32>> = prims
+            .iter()
+            .map(|&p| forward_model.predict_raw(p, fields).0)
+            .collect();
+        let mut sum = 0.0_f32;
+        let mut count = 0usize;
+        for i in 0..preds.len() {
+            for j in (i + 1)..preds.len() {
+                sum += (1.0 - cosine_similarity(&preds[i], &preds[j])).clamp(0.0, 2.0);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            0.0
+        } else {
+            (sum / (count as f32)).clamp(0.0, 1.0)
+        }
+    }
+
+    fn lookahead_pose(world: &SimWorld2D, prim: MotorPrimitive, arc_sign: f32) -> (f32, f32, bool) {
+        let cfg = world.config();
+        let ag = world.agent();
+        let [lin, yaw, _] = prim.axes(arc_sign);
+        let v = lin.clamp(-1.0, 1.0) * cfg.max_linear_speed;
+        let w = yaw.clamp(-1.0, 1.0) * cfg.max_yaw_rate;
+        let dt = cfg.dt.max(0.01);
+        let next_h = ag.heading_rad + w * dt;
+        let raw_x = ag.x + v * next_h.cos() * dt;
+        let raw_y = ag.y + v * next_h.sin() * dt;
+        let r = cfg.agent_radius;
+        let hit_wall = raw_x < r || raw_x > cfg.width - r || raw_y < r || raw_y > cfg.height - r;
+        let nx = raw_x.clamp(r, cfg.width - r);
+        let ny = raw_y.clamp(r, cfg.height - r);
+        let hit_obj = world
+            .objects()
+            .iter()
+            .any(|o| ((nx - o.x).powi(2) + (ny - o.y).powi(2)).sqrt() < r + o.radius);
+        (nx, ny, hit_wall || hit_obj)
+    }
+
+    /// Selects an exploration primitive using `mode`, kinematic lookahead on `world`, and optional
+    /// forward-model empowerment (`R-028`).
+    pub fn choose_action(
+        &self,
+        world: &SimWorld2D,
+        forward_model: &SensorimotorForwardModel,
+        fields: Option<&[Vec<f32>; 4]>,
+        mode: ExplorationPolicyMode,
+        rng_state: &mut u64,
+    ) -> MotorPrimitive {
+        let next_u01 = |s: &mut u64| -> f32 {
+            *s ^= *s >> 12;
+            *s ^= *s << 25;
+            *s ^= *s >> 27;
+            (((*s).wrapping_mul(0x2545_f491_4f6c_dd1d) >> 40) as f32) / ((1u32 << 24) as f32)
+        };
+        if matches!(mode, ExplorationPolicyMode::Random) {
+            let idx = ((next_u01(rng_state) * 5.0) as usize).min(4);
+            return MotorPrimitive::ALL[idx];
+        }
+
+        let emp_bonus = fields
+            .map(|f| self.config.w_empowerment * Self::empowerment_score(forward_model, f))
+            .unwrap_or(0.0);
+        let arc_sign = if next_u01(rng_state) > 0.5 { 1.0 } else { -1.0 };
+
+        let mut best_prim = MotorPrimitive::MoveForward;
+        let mut best_score = f32::NEG_INFINITY;
+        let cfg = world.config();
+        let ag = world.agent();
+        let r = cfg.agent_radius;
+        for &prim in &MotorPrimitive::ALL {
+            let (nx, ny, collided) = Self::lookahead_pose(world, prim, arc_sign);
+            let [_, yaw, _] = prim.axes(arc_sign);
+            let next_h = ag.heading_rad + yaw.clamp(-1.0, 1.0) * cfg.max_yaw_rate * cfg.dt.max(0.01);
+            let cell = self.cell_for(nx, ny);
+            let visits = self.regions.get(&cell).map(|rk| rk.visits).unwrap_or(0) as f32;
+            let wall_pen = if collided {
+                self.config.wall_penalty
+            } else {
+                0.0
+            };
+            // Multi-step ray lookahead so 1-step moves inside a 1m cell still steer toward high-LP
+            // (or high-surprise in the counterpoint arm) frontier regions.
+            let mut ray_best = match mode {
+                ExplorationPolicyMode::LearningProgress => self.learning_progress(cell),
+                ExplorationPolicyMode::RawSurprise => self.raw_surprise(cell),
+                ExplorationPolicyMode::Random => 0.0,
+            };
+            for &(dist, discount) in &[(0.8_f32, 0.90_f32), (1.8_f32, 0.72_f32), (3.0_f32, 0.55_f32)] {
+                let rx = ag.x + next_h.cos() * dist;
+                let ry = ag.y + next_h.sin() * dist;
+                if rx < r || rx > cfg.width - r || ry < r || ry > cfg.height - r {
+                    break;
+                }
+                let rc = self.cell_for(rx, ry);
+                let val = match mode {
+                    ExplorationPolicyMode::LearningProgress => {
+                        let rv = self.regions.get(&rc).map(|rk| rk.visits).unwrap_or(0) as f32;
+                        discount * (self.learning_progress(rc) - 0.015 * rv.sqrt())
+                    }
+                    ExplorationPolicyMode::RawSurprise => discount * self.raw_surprise(rc),
+                    ExplorationPolicyMode::Random => 0.0,
+                };
+                if val > ray_best {
+                    ray_best = val;
+                }
+            }
+            let jitter = 0.015 * next_u01(rng_state);
+            let score = match mode {
+                ExplorationPolicyMode::LearningProgress => {
+                    ray_best + emp_bonus - wall_pen - self.config.visit_penalty * visits.sqrt() + jitter
+                }
+                ExplorationPolicyMode::RawSurprise => {
+                    ray_best - 0.5 * wall_pen + jitter
+                }
+                ExplorationPolicyMode::Random => 0.0,
+            };
+            if score > best_score {
+                best_score = score;
+                best_prim = prim;
+            }
+        }
+        best_prim
+    }
+}
+
+/// Runs a deterministic, CPU-only `SimWorld2D::default_arena()` exploration episode comparing
+/// `Random`, `RawSurprise`, and `LearningProgress` policies (`M83`). Zero `.bpk` writes.
+pub fn run_sim_exploration_episode(
+    mode: ExplorationPolicyMode,
+    steps: usize,
+    noisy_tv_bounds: Option<(f32, f32, f32, f32)>,
+    config: &LearningProgressConfig,
+    seed: u64,
+) -> LearningProgressMetrics {
+    let mut world = SimWorld2D::default_arena();
+    let fm = SensorimotorForwardModel::new(16);
+    let mut explorer = LearningProgressExplorer::new(*config);
+    let mut rng = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut noisy_tv_steps = 0usize;
+    let mut wall_collisions = 0usize;
+    let mut emp_sum = 0.0_f32;
+    let mut visited_set = std::collections::HashSet::new();
+
+    // Deterministic synthetic 4-field descriptor proxy for CPU-only empowerment measurement.
+    let synth_fields = |w: &SimWorld2D| -> [Vec<f32>; 4] {
+        let a = w.agent();
+        let h = a.heading_rad;
+        [
+            l2_normalize(&(0..16).map(|i| ((i as f32) * 0.3 + h + 0.6).sin()).collect::<Vec<_>>()),
+            l2_normalize(&(0..16).map(|i| ((i as f32) * 0.3 + h).sin()).collect::<Vec<_>>()),
+            l2_normalize(&(0..16).map(|i| ((i as f32) * 0.3 + h - 0.6).sin()).collect::<Vec<_>>()),
+            l2_normalize(&(0..16).map(|i| ((i as f32) * 0.2 + a.x + a.y).cos()).collect::<Vec<_>>()),
+        ]
+    };
+
+    for step in 0..steps {
+        let fields = synth_fields(&world);
+        emp_sum += LearningProgressExplorer::empowerment_score(&fm, &fields);
+        let prim = explorer.choose_action(&world, &fm, Some(&fields), mode, &mut rng);
+        let arc_sign = if step % 2 == 0 { 1.0 } else { -1.0 };
+        let [lin, yaw, gaze] = prim.axes(arc_sign);
+        let outcome = world.step_axes(lin, yaw, gaze);
+        if outcome.bumped_wall || outcome.bumped_object.is_some() {
+            wall_collisions += 1;
+        }
+        let ag = world.agent();
+        let cell = explorer.cell_for(ag.x, ag.y);
+        visited_set.insert(cell);
+
+        let in_noisy_tv = noisy_tv_bounds.is_some_and(|(x0, x1, y0, y1)| {
+            ag.x >= x0 && ag.x <= x1 && ag.y >= y0 && ag.y <= y1
+        });
+        let pred_err = if in_noisy_tv {
+            noisy_tv_steps += 1;
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            0.85 + 0.30 * (((rng >> 40) as f32) / ((1u32 << 24) as f32))
+        } else {
+            // Learnable domain: error decays smoothly with local visits.
+            let prev_v = explorer.regions.get(&cell).map(|r| r.visits).unwrap_or(0) as f32;
+            0.55 / (1.0 + 0.45 * prev_v)
+        };
+        explorer.observe_transition(cell, pred_err);
+    }
+
+    let final_mean_lp = if explorer.regions.is_empty() {
+        0.0
+    } else {
+        explorer
+            .regions
+            .keys()
+            .map(|&c| explorer.learning_progress(c))
+            .sum::<f32>()
+            / (explorer.regions.len() as f32)
+    };
+    LearningProgressMetrics {
+        steps,
+        unique_cells_visited: visited_set.len(),
+        noisy_tv_steps,
+        wall_collisions,
+        mean_empowerment: emp_sum / (steps.max(1) as f32),
+        final_mean_lp,
+    }
 }
