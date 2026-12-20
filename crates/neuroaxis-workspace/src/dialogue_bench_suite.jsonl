@@ -1,0 +1,60 @@
+{"id":"pt-typo-01","lang":"pt","category":"typo","turns":[{"text":"Oque é um cachorro?","no_mint":["oque"],"clarify":true}]}
+{"id":"pt-typo-02","lang":"pt","category":"typo","turns":[{"text":"O que é um cachoro?","no_mint":["cachoro"],"clarify":true}]}
+{"id":"pt-typo-03","lang":"pt","category":"typo","turns":[{"text":"O gato é um animl.","no_mint":["animl"],"clarify":true}]}
+{"id":"pt-deixis-01","lang":"pt","category":"deixis","turns":[{"text":"Eu gosto de gatos.","no_mint":["eu"]}]}
+{"id":"pt-deixis-02","lang":"pt","category":"deixis","turns":[{"text":"Você sabe o que é um gato?","no_mint":["você"]}]}
+{"id":"pt-coref-01","lang":"pt","category":"coref","turns":[{"text":"Eu tenho um gato.","no_mint":["eu"]},{"text":"Ele é preto.","no_mint":["ele"]}]}
+{"id":"pt-mirror-01","lang":"pt","category":"mirror","turns":[{"text":"Eu adoro o meu cachorro."}],"probes":[{"kind":"label","surface":"cachorro","expect":"cachorro"}]}
+{"id":"pt-mirror-02","lang":"pt","category":"mirror","turns":[{"text":"O meu cão é grande."}],"probes":[{"kind":"label","surface":"cão","expect":"cão"}]}
+{"id":"pt-lexcorr-01","lang":"pt","category":"lexical_correction","turns":[{"text":"O que é um cachorro?"},{"text":"cachorro, não cachorra"},{"text":"O gato é bonito."},{"text":"A baleia é grande."}],"probes":[{"kind":"label","surface":"cachorro","expect":"cachorro"}]}
+{"id":"pt-lexcorr-02","lang":"pt","category":"lexical_correction","turns":[{"text":"O que é um carro?"},{"text":"carro, não auto"},{"text":"O gato é bonito."},{"text":"A baleia é grande."}],"probes":[{"kind":"label","surface":"carro","expect":"carro"}]}
+{"id":"pt-factcorr-01","lang":"pt","category":"factual_correction","turns":[{"text":"O gato é um peixe."},{"text":"mamífero, não peixe"}],"probes":[{"kind":"relation","subject":"gato","target":"peixe","present":false},{"kind":"relation","subject":"gato","target":"mamífero","present":true}]}
+{"id":"pt-factcorr-02","lang":"pt","category":"factual_correction","turns":[{"text":"A baleia é um peixe."},{"text":"mamífero, não peixe"}],"probes":[{"kind":"relation","subject":"baleia","target":"peixe","present":false}]}
+{"id":"pt-unknown-01","lang":"pt","category":"unknown_word","turns":[{"text":"O que é um zorblat?","clarify":true}]}
+{"id":"pt-unknown-02","lang":"pt","category":"unknown_word","turns":[{"text":"Você conhece o blicket?","no_mint":["você"],"clarify":true}]}
+{"id":"pt-teach-01","lang":"pt","category":"teach_control","turns":[{"text":"Um zorblat é um animal.","clarify":false}],"probes":[{"kind":"relation","subject":"zorblat","target":"animal","present":true}]}
+{"id":"en-typo-01","lang":"en","category":"typo","turns":[{"text":"Whatis a dog?","no_mint":["whatis"],"clarify":true}]}
+{"id":"en-typo-02","lang":"en","category":"typo","turns":[{"text":"What is a dgo?","no_mint":["dgo"],"clarify":true}]}
+{"id":"en-typo-03","lang":"en","category":"typo","turns":[{"text":"The cat is an animall.","no_mint":["animall"],"clarify":true}]}
+{"id":"en-deixis-01","lang":"en","category":"deixis","turns":[{"text":"I like cats.","no_mint":["i"]}]}
+{"id":"en-deixis-02","lang":"en","category":"deixis","turns":[{"text":"Do you know what a cat is?","no_mint":["you"]}]}
+{"id":"en-coref-01","lang":"en","category":"coref","turns":[{"text":"I have a dog.","no_mint":["i"]},{"text":"It is black.","no_mint":["it"]}]}
+{"id":"en-mirror-01","lang":"en","category":"mirror","turns":[{"text":"My kid is happy."}],"probes":[{"kind":"label","surface":"kid","expect":"kid"}]}
+{"id":"en-mirror-02","lang":"en","category":"mirror","turns":[{"text":"The couch is soft."}],"probes":[{"kind":"label","surface":"couch","expect":"couch"}]}
+{"id":"en-lexcorr-01","lang":"en","category":"lexical_correction","turns":[{"text":"What is a kid?"},{"text":"kid, not child"},{"text":"The cat is nice."},{"text":"The whale is big."}],"probes":[{"kind":"label","surface":"kid","expect":"kid"}]}
+{"id":"en-lexcorr-02","lang":"en","category":"lexical_correction","turns":[{"text":"What is a couch?"},{"text":"couch, not sofa"},{"text":"The cat is nice."},{"text":"The whale is big."}],"probes":[{"kind":"label","surface":"couch","expect":"couch"}]}
+{"id":"en-factcorr-01","lang":"en","category":"factual_correction","turns":[{"text":"A cat is a fish."},{"text":"mammal, not fish"}],"probes":[{"kind":"relation","subject":"cat","target":"fish","present":false},{"kind":"relation","subject":"cat","target":"mammal","present":true}]}
+{"id":"en-factcorr-02","lang":"en","category":"factual_correction","turns":[{"text":"A whale is a fish."},{"text":"mammal, not fish"}],"probes":[{"kind":"relation","subject":"whale","target":"fish","present":false}]}
+{"id":"en-unknown-01","lang":"en","category":"unknown_word","turns":[{"text":"What is a zorblat?","clarify":true}]}
+{"id":"en-unknown-02","lang":"en","category":"unknown_word","turns":[{"text":"Do you know the blicket?","no_mint":["you"],"clarify":true}]}
+{"id":"en-teach-01","lang":"en","category":"teach_control","turns":[{"text":"A zorblat is an animal.","clarify":false}],"probes":[{"kind":"relation","subject":"zorblat","target":"animal","present":true}]}
+{"id":"es-typo-01","lang":"es","category":"typo","turns":[{"text":"Quees un perro?","no_mint":["quees"],"clarify":true}]}
+{"id":"es-typo-02","lang":"es","category":"typo","turns":[{"text":"Qué es un perrro?","no_mint":["perrro"],"clarify":true}]}
+{"id":"es-typo-03","lang":"es","category":"typo","turns":[{"text":"El gato es un animl.","no_mint":["animl"],"clarify":true}]}
+{"id":"es-deixis-01","lang":"es","category":"deixis","turns":[{"text":"Yo quiero un gato.","no_mint":["yo"]}]}
+{"id":"es-deixis-02","lang":"es","category":"deixis","turns":[{"text":"Tú sabes qué es un gato?","no_mint":["tú"]}]}
+{"id":"es-coref-01","lang":"es","category":"coref","turns":[{"text":"Yo tengo un perro.","no_mint":["yo"]},{"text":"Él es negro.","no_mint":["él"]}]}
+{"id":"es-mirror-01","lang":"es","category":"mirror","turns":[{"text":"Mi coche es rojo."}],"probes":[{"kind":"label","surface":"coche","expect":"coche"}]}
+{"id":"es-mirror-02","lang":"es","category":"mirror","turns":[{"text":"Mi perro es grande."}],"probes":[{"kind":"label","surface":"perro","expect":"perro"}]}
+{"id":"es-lexcorr-01","lang":"es","category":"lexical_correction","turns":[{"text":"Qué es un coche?"},{"text":"coche, no carro"},{"text":"El gato es bonito."},{"text":"La ballena es grande."}],"probes":[{"kind":"label","surface":"coche","expect":"coche"}]}
+{"id":"es-lexcorr-02","lang":"es","category":"lexical_correction","turns":[{"text":"Qué es un perro?"},{"text":"perro, no can"},{"text":"El gato es bonito."},{"text":"La ballena es grande."}],"probes":[{"kind":"label","surface":"perro","expect":"perro"}]}
+{"id":"es-factcorr-01","lang":"es","category":"factual_correction","turns":[{"text":"El gato es un pez."},{"text":"mamífero, no pez"}],"probes":[{"kind":"relation","subject":"gato","target":"pez","present":false},{"kind":"relation","subject":"gato","target":"mamífero","present":true}]}
+{"id":"es-factcorr-02","lang":"es","category":"factual_correction","turns":[{"text":"La ballena es un pez."},{"text":"mamífero, no pez"}],"probes":[{"kind":"relation","subject":"ballena","target":"pez","present":false}]}
+{"id":"es-unknown-01","lang":"es","category":"unknown_word","turns":[{"text":"Qué es un zorblat?","clarify":true}]}
+{"id":"es-unknown-02","lang":"es","category":"unknown_word","turns":[{"text":"Conoces el blicket?","clarify":true}]}
+{"id":"es-teach-01","lang":"es","category":"teach_control","turns":[{"text":"Un zorblat es un animal.","clarify":false}],"probes":[{"kind":"relation","subject":"zorblat","target":"animal","present":true}]}
+{"id":"de-typo-01","lang":"de","category":"typo","turns":[{"text":"Wasist ein Hund?","no_mint":["wasist"],"clarify":true}]}
+{"id":"de-typo-02","lang":"de","category":"typo","turns":[{"text":"Was ist ein Hnud?","no_mint":["hnud"],"clarify":true}]}
+{"id":"de-typo-03","lang":"de","category":"typo","turns":[{"text":"Die Katze ist ein Tierr.","no_mint":["tierr"],"clarify":true}]}
+{"id":"de-deixis-01","lang":"de","category":"deixis","turns":[{"text":"Ich mag Katzen.","no_mint":["ich"]}]}
+{"id":"de-deixis-02","lang":"de","category":"deixis","turns":[{"text":"Weißt du, was eine Katze ist?","no_mint":["du"]}]}
+{"id":"de-coref-01","lang":"de","category":"coref","turns":[{"text":"Ich habe einen Hund.","no_mint":["ich"]},{"text":"Er ist schwarz.","no_mint":["er"]}]}
+{"id":"de-mirror-01","lang":"de","category":"mirror","turns":[{"text":"Mein Auto ist rot."}],"probes":[{"kind":"label","surface":"auto","expect":"auto"}]}
+{"id":"de-mirror-02","lang":"de","category":"mirror","turns":[{"text":"Mein Hund ist groß."}],"probes":[{"kind":"label","surface":"hund","expect":"hund"}]}
+{"id":"de-lexcorr-01","lang":"de","category":"lexical_correction","turns":[{"text":"Was ist ein Auto?"},{"text":"Auto, nicht Wagen"},{"text":"Die Katze ist schön."},{"text":"Der Wal ist groß."}],"probes":[{"kind":"label","surface":"auto","expect":"auto"}]}
+{"id":"de-lexcorr-02","lang":"de","category":"lexical_correction","turns":[{"text":"Was ist ein Hund?"},{"text":"Hund, nicht Köter"},{"text":"Die Katze ist schön."},{"text":"Der Wal ist groß."}],"probes":[{"kind":"label","surface":"hund","expect":"hund"}]}
+{"id":"de-factcorr-01","lang":"de","category":"factual_correction","turns":[{"text":"Die Katze ist ein Fisch."},{"text":"Säugetier, nicht Fisch"}],"probes":[{"kind":"relation","subject":"katze","target":"fisch","present":false},{"kind":"relation","subject":"katze","target":"säugetier","present":true}]}
+{"id":"de-factcorr-02","lang":"de","category":"factual_correction","turns":[{"text":"Der Wal ist ein Fisch."},{"text":"Säugetier, nicht Fisch"}],"probes":[{"kind":"relation","subject":"wal","target":"fisch","present":false}]}
+{"id":"de-unknown-01","lang":"de","category":"unknown_word","turns":[{"text":"Was ist ein Zorblat?","clarify":true}]}
+{"id":"de-unknown-02","lang":"de","category":"unknown_word","turns":[{"text":"Kennst du das Blicket?","no_mint":["du"],"clarify":true}]}
+{"id":"de-teach-01","lang":"de","category":"teach_control","turns":[{"text":"Ein Zorblat ist ein Tier.","clarify":false}],"probes":[{"kind":"relation","subject":"zorblat","target":"tier","present":true}]}

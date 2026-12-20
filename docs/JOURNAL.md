@@ -652,3 +652,24 @@
   - **Suite J Sub-Benchmarks & In-Ontology Coverage:** `CSQA=27.4% -> 27.3% (-0.1 pp)`, `WinoG=51.8% -> 51.6% (-0.2 pp)`, `ARC-E=41.1% -> 40.9% (-0.2 pp)`, `MMLU-Pro=10.7% -> 10.6% (-0.1 pp)`, `Macro=34.3% -> 34.2% (-0.0% diff summary)`. In-ontology coverage rose by **`+230` items** (`PIQA 1,762 -> 1,794`, `WinoG 532 -> 601`, `ARC-C 1,148 -> 1,151`, `MMLU-Pro 10,775 -> 10,901`).
   - **Backup / SHA-256:** `memory.cbor` `3f7ab6322fcc47bf8120883fa723630fd565fa446312c9eb56aeafa9fe7e448f` (backup `memory.cbor.pre_m74.bak` `a088c231f3a889af46d1514121fa299c5e6abb2bb2d52acbee1e84415f0bfdca`); frozen `.bpk` hashes unchanged.
 - **Verdict:** **PASS — Completed (Kept).** All pre-registered gate criteria met (`Composite 100.0`, no suite regresses, `SugarCrepe` `60.88%` non-negative, `PIQA` `55.4%` `+0.1 pp`, `VRAM_idx` `+0.0%` << `+10%`, `0` frozen `.bpk` writes). Note: `SugarCrepe` stayed flat because its evaluator does not yet consult symbolic graph relations; `README.md` leaderboard unchanged (rounded figures match).
+
+### D-090 — M97: Dialogue State, Lexical Priming & Uncertainty-Gated Repair (`DIALOGUE-1`) — Step 0 Baseline & Pre-Registered Gate *(2026-12-20)*
+- **Harness:** `neuroaxis-cli bench dialogue [--session DIR] [--json OUT] [--compare BASE]` runs a hand-built held-out suite of `60` dialogues (`15` each `EN`/`PT`/`ES`/`DE`: `3` typo, `2` deixis, `1` coreference, `2` mirror, `2` lexical correction, `2` factual correction, `2` unknown word, `1` teach control). The suite is embedded in the crate (`crates/neuroaxis-workspace/src/dialogue_bench_suite.jsonl`) because `data/` is git-ignored. Each dialogue runs as `HumanDirect` utterances on a fresh `EngineEvalSnapshot` and is rolled back afterwards (`memory.cbor` SHA unchanged across the run).
+- **Metrics:** `spurious_concept_mint_rate` = share of `no_mint` surfaces (typos, pronouns) that are induced, newly lexically bound, or activate a pre-existing homograph concept (`eu` -> *európio*, `I` -> *iodine*, `you` -> a noun concept); `clarify_on_unknown%` = turns expecting a clarification that emit one; `over_clarify` = teach-control turns that clarify (must stay `0`); `lexical_mirror_rate` = `label_for` returns the partner's surface after the turn; `repair_accuracy` = lexical (`"X, não Y"` -> label) and factual (`"Y, não Z"` -> relation contracted/added) correction probes. A probe counts only when its surfaces resolve **before** the dialogue (teach controls excepted), so mirror/repair never score words the system only knows because it just minted them (`14` probes skipped, mostly `ES`/`DE` nouns absent from the live lexicon).
+- **Step 0 (live session, `81,680` concepts, Apple M1 Metal, `32.2s`):**
+  | Metric | Overall | EN | PT | ES | DE |
+  |---|---|---|---|---|---|
+  | `spurious_concept_mint_rate` | **`87.1%` (27/31)** | `75.0%` | `75.0%` | `100.0%` | `100.0%` |
+  | `clarify_on_unknown%` | **`0.0%` (0/20)** | `0/5` | `0/5` | `0/5` | `0/5` |
+  | `over_clarify` | `0.0%` (0/4) | `0/1` | `0/1` | `0/1` | `0/1` |
+  | `lexical_mirror_rate` | **`0.0%` (0/4)** | `0/2` (`kid`->`child`, `couch`->`sofa`) | `0/2` (`cachorro`/`cão`->`cachorra`) | n/a | n/a |
+  | `repair_accuracy` | **`20.0%` (2/10)** | `1/5` | `1/5` | n/a | n/a |
+  | `teach_control` | `50.0%` (2/4) | `1/1` | `1/1` | `0/1` | `0/1` |
+- **Readings:** every typo is either minted (`whatis`, `quees`, `wasist`, `animl`) or silently answered; no turn ever clarifies; `PT` `eu`/`você` and all `ES`/`DE` pronouns are minted; `EN` `I`/`you` activate homograph concepts; partner terms are never mirrored; and `"mamífero, não peixe"` never contracts `gato -> peixe` (the only repair passes are already-held `gato/cat -> mammal` controls). The `ES`/`DE` frame learner has no model (`frame_learner.json` holds `en`/`pt` only) and the live lexicon has almost no `ES`/`DE` nouns. External eval sets (`QuAC`/`CoQA`/`FaQuAD`/`MASSIVE`/`DailyDialog`) are deferred to `M98`, which consumes them.
+- **Pre-registered M97 gate (same suite, same session):**
+  - `spurious_concept_mint_rate = 0.0%` (all languages).
+  - `lexical_mirror_rate >= 95%`.
+  - `clarify_on_unknown% >= 80%` (`+80 pp`).
+  - `repair_accuracy >= 80%` (`+60 pp`).
+  - `EN`/`PT` `teach_control` stays `100%` and `EN`/`PT` `over_clarify` stays `0` (no over-gating of real teaching).
+  - `0` `.bpk` writes; `eval --session data/sessions/live` `Composite 100.0`; 4 invariant tests, workspace tests and `clippy -D warnings` PASS.

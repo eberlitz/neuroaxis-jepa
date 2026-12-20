@@ -125,6 +125,7 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
         "prosody" => bench::run_prosody_bench_cli(rest),
         "scientist" => bench::run_scientist_bench_cli(rest),
         "tom" => bench::run_tom_bench_cli(rest),
+        "dialogue" => bench::run_dialogue_bench_cli(rest),
         "episodic" => bench::run_episodic_mem_bench_cli(rest),
         "vision-bind" => bench::run_vision_bind_bench_cli(rest),
         "jepa-geom" => bench::run_jepa_geom_bench_cli(rest),
@@ -255,6 +256,7 @@ fn print_bench_usage() {
     println!("  prosody       M80 pure-DSP YIN/GeMAPS prosody tap, arousal ordering & affect isolation");
     println!("  scientist     M63 active causal EIG experimentation & procedural skill library");
     println!("  tom           M62 Theory of Mind, epistemic vigilance & SelfModel calibration");
+    println!("  dialogue      M97 dialogue state, lexical priming & repair suite (--session DIR, --json, --compare)");
     println!("  episodic      M61 hierarchical episodic compression & eviction-cliff recall");
     println!("  vision-bind   M60 active foveated vision, SR-RoPE & slot binding");
     println!("  jepa-geom     M59 causal-geometric world-model & StasisGate benchmark");

@@ -11,6 +11,7 @@ pub mod daemon;
 pub mod decoders;
 pub mod declarative_index;
 pub mod deep_sleep;
+pub mod dialogue_bench;
 pub mod discourse;
 pub mod embodied;
 pub mod encoder_alignment;
@@ -241,6 +242,10 @@ pub use daemon::{
     merge_shadow_summary_in_sleep, read_metrics_history, select_affective_study_job_index,
     shadow_read_text_shards, shadow_read_text_shards_with_grammar, spawn_async_inner_voice_worker,
     study_jobs_from_curriculum,
+};
+pub use dialogue_bench::{
+    DialogueBenchReport, DialogueMetrics, Tally, print_dialogue_bench_comparison,
+    print_dialogue_bench_report, run_dialogue_bench,
 };
 pub use discourse::{
     DiscourseMemory, DiscourseNormalized, TechnicalCue, TypedRelationInduction,
