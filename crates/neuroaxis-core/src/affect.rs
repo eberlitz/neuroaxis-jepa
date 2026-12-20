@@ -80,6 +80,9 @@ pub struct AffectSignals {
     pub is_idle: bool,
     pub is_sleep: bool,
     pub dt_secs: f32,
+    /// Normalized compute/resource pressure in `[0.0, 1.0]` (`M68`, `R-210`–`R-212`).
+    #[serde(default)]
+    pub resource_pressure: f32,
 }
 
 impl Default for AffectSignals {
@@ -94,8 +97,46 @@ impl Default for AffectSignals {
             is_idle: false,
             is_sleep: false,
             dt_secs: 1.0,
+            resource_pressure: 0.0,
         }
     }
+}
+
+/// Computes a normalized `[0.0, 1.0]` compute-interoception pressure signal from runtime telemetry
+/// (`M68`, `R-210`–`R-212`). High VRAM/RSS utilization alone dominates so near-OOM triggers
+/// recovery even when step latency and queue depth remain low.
+pub fn compute_resource_pressure(
+    step_latency_ms: f32,
+    vram_used_mib: f32,
+    vram_budget_mib: f32,
+    rss_mib: f32,
+    rss_budget_mib: f32,
+    pending_jobs: usize,
+) -> f32 {
+    let lat_ms = sanitize_finite(step_latency_ms, 0.0).max(0.0);
+    let vram_u = sanitize_finite(vram_used_mib, 0.0).max(0.0);
+    let vram_b = sanitize_finite(vram_budget_mib, 0.0).max(0.0);
+    let rss_u = sanitize_finite(rss_mib, 0.0).max(0.0);
+    let rss_b = sanitize_finite(rss_budget_mib, 0.0).max(0.0);
+
+    let lat_p = ((lat_ms - 50.0) / 450.0).clamp(0.0, 1.0);
+    let vram_p = if vram_b > 0.0 {
+        ((vram_u / vram_b) - 0.60) / 0.35
+    } else {
+        0.0
+    }
+    .clamp(0.0, 1.0);
+    let rss_p = if rss_b > 0.0 {
+        ((rss_u / rss_b) - 0.60) / 0.35
+    } else {
+        0.0
+    }
+    .clamp(0.0, 1.0);
+    let q_p = ((pending_jobs as f32) / 32.0).clamp(0.0, 1.0);
+    let mem_p = vram_p.max(rss_p);
+    (0.45 * mem_p + 0.35 * lat_p + 0.20 * q_p)
+        .max(mem_p * 0.95)
+        .clamp(0.0, 1.0)
 }
 
 /// Markovian internal homeostatic and habituation state tracked by [`AffectModule`].
@@ -125,6 +166,9 @@ pub struct AffectSnapshot {
     pub fatigue: f32,
     pub boredom: f32,
     pub valence: f32,
+    /// Echoed normalized compute-interoception pressure in `[0.0, 1.0]` (`M68`).
+    #[serde(default)]
+    pub resource_pressure: f32,
 }
 
 impl AffectSnapshot {
@@ -191,6 +235,7 @@ impl AffectModule {
         let hazard = sanitize_finite(signals.hazard_contact, 0.0).clamp(0.0, 1.0);
         let goal_prog = sanitize_finite(signals.goal_progress, 0.0).clamp(-1.0, 1.0);
         let emp = sanitize_finite(signals.empowerment_proxy, 0.5).clamp(0.0, 1.0);
+        let res_p = sanitize_finite(signals.resource_pressure, 0.0).clamp(0.0, 1.0);
 
         // 1. Learning Progress (Oudeyer et al. 2007): active reduction in prediction error.
         let learning_progress = if signals.is_idle || signals.is_sleep {
@@ -226,7 +271,12 @@ impl AffectModule {
         }
 
         // 3. Asymmetric arousal/joy-overload reservoir -> convex overload pain.
-        let stimulation_drive = raw_joy + 0.30 * (err - 1.0).max(0.0);
+        let res_drive = if signals.is_sleep {
+            0.0
+        } else {
+            0.65 * (res_p - 0.55).max(0.0)
+        };
+        let stimulation_drive = raw_joy + 0.30 * (err - 1.0).max(0.0) + res_drive;
         let excess = (stimulation_drive - cfg.comfort_setpoint).max(0.0);
         if signals.is_sleep {
             self.state.arousal_load *= (-dt / cfg.tau_arousal_recover_sleep.max(0.05)).exp();
@@ -253,7 +303,9 @@ impl AffectModule {
         if signals.is_sleep {
             self.state.fatigue *= (-dt / 3.0).exp();
         } else {
-            self.state.fatigue = (self.state.fatigue + dt / cfg.tau_fatigue.max(1.0)).min(1.0);
+            let fatigue_mult = 1.0 + 3.0 * res_p * res_p;
+            self.state.fatigue =
+                (self.state.fatigue + (dt / cfg.tau_fatigue.max(1.0)) * fatigue_mult).min(1.0);
         }
         let fat_ex = (self.state.fatigue - 0.75).max(0.0);
         let fatigue_pain = 0.8 * fat_ex * fat_ex;
@@ -288,6 +340,7 @@ impl AffectModule {
             fatigue: self.state.fatigue,
             boredom: self.state.boredom,
             valence,
+            resource_pressure: res_p,
         };
         self.last = snap;
         snap
@@ -500,5 +553,89 @@ mod tests {
                 && (sf.overload_pain - ss.overload_pain).abs() < 0.08,
             "expected tick-rate invariance: fast={sf:?} vs slow={ss:?}"
         );
+    }
+
+    #[test]
+    fn m68_resource_pressure_raises_fatigue_and_overload_without_starving_sleep() {
+        let mut affect = AffectModule::default();
+        let mut peak_fatigue = 0.0f32;
+        let mut peak_overload = 0.0f32;
+        for _ in 0..80 {
+            let snap = affect.step(AffectSignals {
+                resource_pressure: 0.95,
+                dt_secs: 1.0,
+                ..Default::default()
+            });
+            peak_fatigue = peak_fatigue.max(snap.fatigue);
+            peak_overload = peak_overload.max(snap.overload_pain);
+        }
+        assert!(
+            peak_fatigue > 0.82 || peak_overload > 0.25,
+            "sustained OOM pressure must cross study deferral threshold: fatigue={peak_fatigue:.3} overload={peak_overload:.3}"
+        );
+
+        // Sleep must still recover cleanly even while resource_pressure stays at 0.95.
+        let mut post_sleep = AffectSnapshot::default();
+        for _ in 0..15 {
+            post_sleep = affect.step(AffectSignals {
+                resource_pressure: 0.95,
+                is_sleep: true,
+                dt_secs: 1.0,
+                ..Default::default()
+            });
+        }
+        assert!(
+            post_sleep.fatigue < 0.15 && post_sleep.overload_pain < 0.05,
+            "sleep must restore homeostasis under persistent memory pressure: {post_sleep:?}"
+        );
+
+        // 5,000-epoch alternating awake/sleep soak: no permanent pain-loop starving System 2.
+        let mut soak = AffectModule::default();
+        let mut active_epochs = 0usize;
+        for tick in 0..5_000usize {
+            let is_sleep = tick % 25 >= 20;
+            let snap = soak.step(AffectSignals {
+                resource_pressure: 0.85,
+                is_sleep,
+                dt_secs: 1.0,
+                ..Default::default()
+            });
+            assert!(
+                snap.pain.is_finite()
+                    && snap.fatigue.is_finite()
+                    && snap.overload_pain.is_finite()
+                    && snap.valence.is_finite()
+            );
+            if !is_sleep && snap.overload_pain <= 0.25 && snap.fatigue <= 0.82 {
+                active_epochs += 1;
+            }
+        }
+        assert!(
+            active_epochs > 3_000,
+            "expected healthy active epochs in 5k soak, got {active_epochs}"
+        );
+    }
+
+    #[test]
+    fn m68_affect_signals_serde_default_backwards_compatible() {
+        let old_json = r#"{
+            "prediction_surprise": 0.2,
+            "epistemic_dispersion": 0.1,
+            "workspace_energy": 1.0,
+            "hazard_contact": 0.0,
+            "goal_progress": 0.0,
+            "empowerment_proxy": 0.5,
+            "is_idle": false,
+            "is_sleep": false,
+            "dt_secs": 1.0
+        }"#;
+        let parsed: AffectSignals =
+            serde_json::from_str(old_json).expect("deserialize legacy AffectSignals");
+        assert_eq!(parsed.resource_pressure, 0.0);
+
+        let p_low = compute_resource_pressure(10.0, 1000.0, 16_000.0, 2000.0, 16_000.0, 0);
+        let p_mid = compute_resource_pressure(250.0, 11_000.0, 16_000.0, 4000.0, 16_000.0, 16);
+        let p_high = compute_resource_pressure(500.0, 15_500.0, 16_000.0, 15_000.0, 16_000.0, 32);
+        assert!(p_low < p_mid && p_mid < p_high && p_high > 0.85, "{p_low} < {p_mid} < {p_high}");
     }
 }

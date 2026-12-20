@@ -292,6 +292,7 @@ pub enum RuntimeCommand {
     SetPaused(bool),
     SetTickHz(f32),
     SetHostFastPath(bool),
+    SetResourcePressure(f32),
     ResetStats {
         reply: mpsc::Sender<()>,
     },
@@ -351,6 +352,11 @@ impl RuntimeHandle {
     /// Toggles the zero-stall `B=1` host CPU fast-path on the live cognitive worker thread.
     pub fn set_host_fast_path(&self, enabled: bool) -> Result<(), WorkspaceError> {
         self.send_cmd(RuntimeCommand::SetHostFastPath(enabled))
+    }
+
+    /// Updates the smoothed compute-interoception resource pressure in `[0.0, 1.0]` (`M68`).
+    pub fn set_resource_pressure(&self, pressure: f32) -> Result<(), WorkspaceError> {
+        self.send_cmd(RuntimeCommand::SetResourcePressure(pressure))
     }
 
     /// Attaches an already-constructed [`OutputSubscriber`] to the live runtime broadcast.
@@ -1412,6 +1418,9 @@ impl RuntimeWorkerState {
             }
             RuntimeCommand::SetHostFastPath(enabled) => {
                 engine.set_host_fast_path(enabled);
+            }
+            RuntimeCommand::SetResourcePressure(pressure) => {
+                engine.set_resource_pressure(pressure);
             }
             RuntimeCommand::ResetStats { reply } => {
                 self.total_ticks = 0;

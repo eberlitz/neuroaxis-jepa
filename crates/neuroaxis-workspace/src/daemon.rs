@@ -948,6 +948,25 @@ fn sync_daemon_system1_and_nmis(
     shared: &Arc<Mutex<DaemonSharedState>>,
 ) -> Option<neuroaxis_core::AffectSnapshot> {
     let snap = handle.engine_snapshot().ok()?;
+    let mean_step_ms = handle
+        .stats()
+        .map(|s| s.mean_step_ms as f32)
+        .unwrap_or(0.0);
+    let rss_mib = read_process_rss_mib() as f32;
+    let pending_jobs = shared
+        .lock()
+        .map(|g| g.queue.pending.len())
+        .unwrap_or(0);
+    // Conservative local host budgets matching Strix Halo / typical workstation guardrails (`M68`).
+    let res_pressure = neuroaxis_core::compute_resource_pressure(
+        mean_step_ms,
+        snap.vram_mib as f32,
+        16_384.0,
+        rss_mib,
+        14_336.0,
+        pending_jobs,
+    );
+    let _ = handle.set_resource_pressure(res_pressure);
     let aff = snap.affect;
     let mut obs = S1Observation {
         affect_pain: aff.pain,
@@ -3763,5 +3782,62 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         assert!(summary.final_epoch >= 6);
         assert_eq!(summary.retention_rollbacks, 0);
+    }
+
+    #[test]
+    fn m68_synthetic_oom_pressure_defers_study_job() {
+        let mut pending = VecDeque::new();
+        pending.push_back(StudyJobSpec {
+            job_id: "job_heavy".to_string(),
+            kind: StudyJobKind::TextFile {
+                path: PathBuf::from("README.md"),
+                lang: LanguageTag::en(),
+            },
+            max_items: Some(4),
+        });
+        let lp = std::collections::HashMap::new();
+        let pain = std::collections::HashMap::new();
+
+        let mut affect = neuroaxis_core::AffectModule::default();
+        let mut snap = affect.step(neuroaxis_core::AffectSignals {
+            resource_pressure: 0.0,
+            dt_secs: 1.0,
+            ..Default::default()
+        });
+        assert_eq!(
+            select_affective_study_job_index(&pending, &lp, &pain, &snap),
+            Some(0)
+        );
+
+        let pressure = neuroaxis_core::compute_resource_pressure(
+            350.0, 15_500.0, 16_384.0, 13_800.0, 14_336.0, 24,
+        );
+        assert!(pressure > 0.85, "expected high OOM pressure, got {pressure}");
+        for _ in 0..80 {
+            snap = affect.step(neuroaxis_core::AffectSignals {
+                resource_pressure: pressure,
+                dt_secs: 1.0,
+                ..Default::default()
+            });
+        }
+        assert_eq!(
+            select_affective_study_job_index(&pending, &lp, &pain, &snap),
+            None,
+            "expected heavy study job deferral under sustained OOM pressure: {snap:?}"
+        );
+
+        for _ in 0..15 {
+            snap = affect.step(neuroaxis_core::AffectSignals {
+                resource_pressure: pressure,
+                is_sleep: true,
+                dt_secs: 1.0,
+                ..Default::default()
+            });
+        }
+        assert_eq!(
+            select_affective_study_job_index(&pending, &lp, &pain, &snap),
+            Some(0),
+            "expected study job resumption after recovery sleep: {snap:?}"
+        );
     }
 }

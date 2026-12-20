@@ -1,4 +1,4 @@
-# `neuroaxis` — Verified Paper Reference Registry (`R-001`–`R-204`)
+# `neuroaxis` — Verified Paper Reference Registry (`R-001`–`R-212`)
 
 > Extracted from [`docs/JOURNAL.md`](JOURNAL.md) to keep the active lab notebook lean. Counterpoint papers are explicitly tagged `[counterpoint]`.
 
@@ -215,3 +215,6 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 | R-207 | One Step Diffusion via Shortcut Models (Frans, Hafner, Levine & Abbeel) | ICLR 2025 (`arXiv:2410.12557`) | ✅ | Step-size `(t, d)` conditioning and self-consistency without JVPs; candidate few-step accelerator for pure-Rust `burn` (`M66`) |
 | R-208 | `[counterpoint]` Mean Flows for One-step Generative Modeling (Geng, Deng, Bai, Kolter & He) | NeurIPS 2025 Oral (`arXiv:2505.13447`) | ✅ | `[counterpoint]` SOTA 1-NFE average-velocity flow matching (FID 3.43 on ImageNet 256²), but requires forward-mode JVP during training (not natively exposed in `burn`); `M66` uses Rectified Flow + `x`-prediction (`R-157`) + logit-normal `t` (`R-206`) instead |
 | R-209 | PixelFlow: Pixel-Space Generative Models with Flow (Chen, Ge, Zhang, Sun & Luo) | arXiv:2504.07963 (2025) | ✅ | Validates end-to-end VAE-free pixel-space flow matching; supports direct `128×128` pixel-space `ImaginationRenderer` (`M66`) |
+| R-210 | Interoception as modeling, allostasis as control (Sennesh, Theriault, Brooks, van de Meent, Barrett & Quigley) | *Biological Psychology* 167, 108242 (`doi:10.1016/j.biopsycho.2021.108242`, 2022) | ✅ | Formalizes interoception as predictive internal-state modeling and allostasis as proactive resource regulation (`M68`) |
+| R-211 | Homeostatic reinforcement learning for integrating reward collection and physiological stability (Keramati & Gutkin) | *eLife* 3, e04811 (`doi:10.7554/eLife.04811`, 2014) | ✅ | Convex homeostatic drive minimization around viability setpoints (`M32`, `M68`) |
+| R-212 | Interoceptive Attention as Dynamic Homeostatic Prioritization in a Foraging Agent (Grimbly et al.) | arXiv:2608.04232 (2026) | ✅ | Fixed interoceptive-precision budget under competing internal channels; motivates low-overhead EMA resource telemetry (`M68`) |

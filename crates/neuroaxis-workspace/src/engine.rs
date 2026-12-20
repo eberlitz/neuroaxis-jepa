@@ -183,6 +183,7 @@ pub struct CognitiveEngine {
     pending_hazard_contact: f32,
     pending_goal_progress: f32,
     pending_empowerment: f32,
+    resource_pressure_ema: f32,
     acoustic_detail_bank: AcousticDetailBank,
     language_learner: LanguageSelfLearner,
     s2_demos: S2DemonstrationBuffer,
@@ -213,6 +214,24 @@ pub struct CognitiveEngine {
 }
 
 impl CognitiveEngine {
+    /// Feeds a normalized compute-interoception pressure sample in `[0.0, 1.0]` (`M68`).
+    pub fn set_resource_pressure(&mut self, pressure: f32) {
+        let clamped = if pressure.is_finite() {
+            pressure.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        const ALPHA: f32 = 0.25;
+        self.resource_pressure_ema =
+            (self.resource_pressure_ema + ALPHA * (clamped - self.resource_pressure_ema))
+                .clamp(0.0, 1.0);
+    }
+
+    /// Returns the smoothed compute-interoception resource pressure in `[0.0, 1.0]` (`M68`).
+    pub fn resource_pressure(&self) -> f32 {
+        self.resource_pressure_ema
+    }
+
     /// Creates a new cognitive engine on `device` (converted to inference mode without autodiff
     /// so continuous loops of thousands of epochs consume constant memory).
     pub fn new(
@@ -311,6 +330,7 @@ impl CognitiveEngine {
             pending_hazard_contact: 0.0,
             pending_goal_progress: 0.0,
             pending_empowerment: 0.5,
+            resource_pressure_ema: 0.0,
             acoustic_detail_bank: AcousticDetailBank::new(DEFAULT_ACOUSTIC_DETAIL_CAPACITY),
             language_learner: LanguageSelfLearner::default(),
             s2_demos: S2DemonstrationBuffer::new(256),
@@ -4101,6 +4121,7 @@ impl CognitiveEngine {
             is_idle,
             is_sleep: did_sleep,
             dt_secs: dt_secs.max(0.05),
+            resource_pressure: self.resource_pressure_ema,
         });
 
         // Record compact real System-2 demonstration on active non-inner-voice ticks so sleep

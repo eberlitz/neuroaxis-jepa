@@ -14,7 +14,10 @@ pub mod epistemic;
 pub mod jepa1;
 pub mod scientist;
 pub mod system1;
-pub use affect::{AffectConfig, AffectModule, AffectSignals, AffectSnapshot, AffectState};
+pub use affect::{
+    AffectConfig, AffectModule, AffectSignals, AffectSnapshot, AffectState,
+    compute_resource_pressure,
+};
 pub use epistemic::{
     AgentTrustProfile, BeliefScope, CalibrationMetrics, CapabilityEntry, KnowDoAbstain,
     MetacognitiveDecision, SelfModel, SubjectiveOpinion,

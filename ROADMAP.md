@@ -167,12 +167,11 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Verification gate:** `m67_imagination_provenance_quarantine_zero_leaks_1000_epochs` PASS (Step-0 leak proof + `0` concept/synapse/relation/episode leaks over 1,000 epochs w/ 50 imagined frames + serde default); 4 invariant tests PASS; `clippy` clean; `eval --compare` `Composite 100.0`, `0` regressions.
 - **Depends on:** none. **Cost:** CPU only, zero `.bpk` writes.
 
-### Milestone 68 — Compute Interoception (resource state as affect input) *(Planned)*
-- **Why:** `AffectSignals` (`affect.rs:73-83`) has no compute/resource input; real overload (VRAM, latency, queue) is invisible to `AffectModule`. Cheapest gap in the biological audit.
-- **Step 0:** Over a 1-hour live run log `step_latency_ms`, VRAM resident bytes, `RuntimeMemoryStats`, and `fatigue`/`overload_pain`; compute their correlation. If already ~1 via `workspace_energy`, stop.
-- **Scope:** optional `resource_pressure: f32` (`#[serde(default)]`) in `AffectSignals`, fed from VRAM/latency EMAs into existing `fatigue`/`overload_pain` time constants; the daemon defers heavy study jobs (`daemon.rs:209`). No new `.bpk`.
-- **Verification gate:** `0` regressions; synthetic OOM-pressure test (fatigue rises, a study job is deferred); `5k`-epoch soak with no pain-loop starving System 2; affect causal-isolation tests green.
-- **Depends on:** none. **Cost:** ~1 dev-day, no GPU.
+### Milestone 68 — Compute Interoception (resource state as affect input) *(Completed — `D-073`)*
+- **Why:** `AffectSignals` (`affect.rs:73-83`) had no compute/resource input; real overload (VRAM, latency, queue) was invisible to `AffectModule`. Grounded in `R-210` (Sennesh et al. 2022), `R-211` (Keramati & Gutkin 2014), and `R-212` (Grimbly et al. 2026).
+- **Status:** Completed (`D-073`). Added additive `#[serde(default)] resource_pressure: f32` to `AffectSignals`/`AffectSnapshot` and pure `compute_resource_pressure(...)` in `neuroaxis-core::affect`, feeding `stimulation_drive` and awake fatigue buildup while preserving unconditional sleep recovery (preventing persistent-footprint starvation loops). Wired `resource_pressure_ema` in `CognitiveEngine`, internal `RuntimeCommand::SetResourcePressure`, and live telemetry in `daemon.rs` (`sync_daemon_system1_and_nmis`), deferring heavy study jobs when `overload_pain > 0.25 || fatigue > 0.82`. No new `.bpk`, zero breaking IPC changes.
+- **Verification gate:** `0` regressions; `m68_resource_pressure_raises_fatigue_and_overload_without_starving_sleep` (`5,000`-epoch soak PASS, no pain-loop starvation), `m68_affect_signals_serde_default_backwards_compatible` PASS, `m68_synthetic_oom_pressure_defers_study_job` PASS; affect causal-isolation tests green; `clippy` clean.
+- **Depends on:** none. **Cost:** CPU only, zero `.bpk` writes.
 
 ### Milestone 69 — Developmental-Order Ablation *(Planned — measure only)*
 - **Why:** The literature disagrees on "starting small" (`R-195` vs `R-196`); measure instead of assuming.
