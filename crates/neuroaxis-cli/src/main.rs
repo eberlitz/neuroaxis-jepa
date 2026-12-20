@@ -226,6 +226,7 @@ fn print_train_usage() {
     println!("  rim            4 competitive RIM specialists");
     println!("  policy         Active Inference Actor-Critic policy head");
     println!("  encoders       {DEFAULT_CONCEPT_DIM}d Vision (Flickr30k) + Audio (ESC-50/SpeechCmd) + co-align (opt-in --max-cc3m N --max-vg N)");
+    println!("  fsd50k         M84 ESC-50-safe FSD50K SSL -> joint AudioEncoder{DEFAULT_CONCEPT_DIM} controlled A/B (saves under checkpoints_research/)");
     println!("  imagination    M66 detached Rectified-Flow ImaginationRenderer (--arm a|b)");
     println!("  vision-bind    M60 additive Foveated + MotionGatedCanvas + SlotAttention");
     println!("  robotics       M51 anchored V-JEPA + tactile + WorkspaceModel co-training");

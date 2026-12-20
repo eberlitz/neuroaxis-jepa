@@ -32,7 +32,7 @@ use crate::perceptual::{
     extract_audio_descriptor_from_waveform, extract_vision_descriptor_96, fft_radix2_power_slice,
     hz_to_mel, mel_to_hz, project_perceptual_base, read_wav_mono, resize_center_crop_rgb,
 };
-use crate::world_model::compute_correlated_sigreg_loss;
+use crate::world_model::{compute_correlated_sigreg_loss, compute_sigreg_loss};
 
 pub const VISION_INPUT_SIZE: usize = 128;
 pub const AUDIO_MEL_BANDS: usize = 40;
@@ -4380,8 +4380,12 @@ fn augment_mel_view(src: &[f32], rng: &mut u64) -> Vec<f32> {
     out
 }
 
-/// Self-supervised (view-invariance + `SIGReg`) audio broadening on ESC-50-safe FSD50K clips
-/// (`M84`). Keeps the encoder anchored near its existing `512d` manifold with a small LR.
+/// Self-supervised symmetric NT-Xent (SimCLR) + isotropic `SIGReg` audio broadening on
+/// ESC-50-safe FSD50K clips (`M84`, nameless, Invariant 6).
+///
+/// Uses cosine LR decay with a 1-epoch linear warmup (when `epochs > 2`), keeps gradients on
+/// both augmented views, and regularizes each view isotropically so positive pairs are never
+/// pushed toward `rho < 1`.
 pub fn pretrain_audio_encoder_fsd50k_ssl(
     model: NeuralAudioEncoder,
     mels: &[Vec<f32>],
@@ -4396,7 +4400,6 @@ pub fn pretrain_audio_encoder_fsd50k_ssl(
             "pretrain_audio_encoder_fsd50k_ssl requires >= 4 clips and epochs > 0".to_string(),
         ));
     }
-    let dim = model.dim();
     let train_device = device.clone().autodiff();
     let mut model = model.valid().to_device(&train_device).train();
     let mut opt = AdamWConfig::new()
@@ -4407,13 +4410,27 @@ pub fn pretrain_audio_encoder_fsd50k_ssl(
     let mut rng = 0x84f5_d50b_2026_1220u64;
     let bs = batch_size.clamp(8, mels.len());
     let steps_per_epoch = (mels.len() / bs).max(1);
-    let scale_target = (dim as f32).sqrt();
     let mut step_counter = 0u64;
+
+    let mut eye_data = vec![0.0f32; bs * bs];
+    for i in 0..bs {
+        eye_data[i * bs + i] = 1.0;
+    }
+    let eye = Tensor::<2>::from_data(TensorData::new(eye_data, [bs, bs]), &train_device);
+    let lr_min = lr * 0.05;
 
     for epoch in 0..epochs {
         let start = Instant::now();
+        let cur_lr = if epochs > 2 && epoch == 0 {
+            lr_min + (lr - lr_min) * 0.5
+        } else {
+            let decay_epochs = epochs.saturating_sub(if epochs > 2 { 1 } else { 0 }).max(1);
+            let decay_idx = if epochs > 2 { epoch - 1 } else { epoch };
+            let prog = (decay_idx as f64 / decay_epochs as f64).clamp(0.0, 1.0);
+            lr_min + 0.5 * (lr - lr_min) * (1.0 + (std::f64::consts::PI * prog).cos())
+        };
         shuffle_indices(&mut order, &mut rng);
-        let mut inv_acc = Tensor::<1>::zeros([1], &train_device);
+        let mut nce_acc = Tensor::<1>::zeros([1], &train_device);
         let mut sig_acc = Tensor::<1>::zeros([1], &train_device);
 
         for step in 0..steps_per_epoch {
@@ -4435,30 +4452,33 @@ pub fn pretrain_audio_encoder_fsd50k_ssl(
                 &train_device,
             );
             let (z_a, raw_a, _) = model.forward_all(a_t);
-            let (z_b, _raw_b, _) = model.forward_all(b_t);
-            let z_b_det = z_b.detach();
-            let loss_inv = (z_a * z_b_det.clone())
+            let (z_b, raw_b, _) = model.forward_all(b_t);
+            let logits_ab = z_a.matmul(z_b.transpose()) * 14.0;
+            let logits_ba = logits_ab.clone().transpose();
+            let loss_ab = (eye.clone() * activation::log_softmax(logits_ab, 1))
                 .sum_dim(1)
                 .mul_scalar(-1.0)
-                .add_scalar(1.0)
                 .mean();
-            let loss_sig = compute_correlated_sigreg_loss(
-                raw_a,
-                z_b_det.mul_scalar(scale_target),
-                0.20,
-                32,
-                8400u64.wrapping_add(step_counter.wrapping_mul(131)),
-            );
-            let total = loss_inv.clone() + loss_sig.clone() * 0.15;
-            inv_acc = inv_acc + loss_inv.detach();
+            let loss_ba = (eye.clone() * activation::log_softmax(logits_ba, 1))
+                .sum_dim(1)
+                .mul_scalar(-1.0)
+                .mean();
+            let loss_nce = (loss_ab + loss_ba) * 0.5;
+            let seed_a = 8400u64.wrapping_add(step_counter.wrapping_mul(131));
+            let seed_b = seed_a.wrapping_add(7_919);
+            let loss_sig = (compute_sigreg_loss(raw_a, 32, seed_a)
+                + compute_sigreg_loss(raw_b, 32, seed_b))
+                * 0.5;
+            let total = loss_nce.clone() + loss_sig.clone() * 0.10;
+            nce_acc = nce_acc + loss_nce.detach();
             sig_acc = sig_acc + loss_sig.detach();
             step_counter += 1;
             let grads = total.backward();
             let gp = GradientsParams::from_grads(grads, &model);
-            model = opt.step(lr, model, gp);
+            model = opt.step(cur_lr, model, gp);
         }
 
-        let packed = Tensor::cat(vec![inv_acc, sig_acc], 0)
+        let packed = Tensor::cat(vec![nce_acc, sig_acc], 0)
             .try_into_data()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
             .try_to_vec::<f32>()
@@ -5602,5 +5622,55 @@ mod tests {
         );
         assert!(!tr_spks.contains("testspk") && !va_spks.contains("testspk"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m84_fsd50k_ssl_decreases_loss_and_preserves_finite_outputs() {
+        let device = Device::default();
+        device.seed(84);
+        let init = NeuralAudioEncoder::new(64, &device);
+        let mut mels = Vec::with_capacity(16);
+        for c in 0..16 {
+            let mut mel = vec![0.0f32; AUDIO_MEL_BANDS * AUDIO_TIME_FRAMES];
+            let freq = 0.25 + (c as f32) * 0.17;
+            let band = (c * 2) % AUDIO_MEL_BANDS;
+            for m in 0..AUDIO_MEL_BANDS {
+                let b_w = (-(((m as f32) - (band as f32)).powi(2)) / 18.0).exp();
+                for t in 0..AUDIO_TIME_FRAMES {
+                    mel[m * AUDIO_TIME_FRAMES + t] =
+                        b_w * ((t as f32) * freq).sin() + 0.05 * ((m + c) as f32).cos();
+                }
+            }
+            mels.push(mel);
+        }
+
+        let mut losses = Vec::new();
+        let trained =
+            pretrain_audio_encoder_fsd50k_ssl(init, &mels, 3, 8, 2e-3, &device, |_, nce, sig, _| {
+                losses.push((nce, sig));
+            })
+            .expect("SSL pretrain succeeds");
+        assert_eq!(losses.len(), 3);
+        let first_nce = losses[0].0;
+        let last_nce = losses[2].0;
+        assert!(first_nce.is_finite() && last_nce.is_finite());
+        assert!(losses.iter().all(|(_, s)| s.is_finite()));
+        assert!(
+            last_nce < first_nce,
+            "expected NT-Xent loss to decrease: first={first_nce:.4}, last={last_nce:.4}"
+        );
+
+        let eval_t = Tensor::<4>::from_data(
+            TensorData::new(mels[0].clone(), [1, 1, AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES]),
+            &device.clone().without_autodiff(),
+        );
+        let out = trained
+            .forward(eval_t)
+            .try_into_data()
+            .expect("read forward")
+            .try_to_vec::<f32>()
+            .expect("vec f32");
+        assert_eq!(out.len(), 64);
+        assert!(out.iter().all(|v| v.is_finite()));
     }
 }

@@ -519,3 +519,27 @@
   | ESC-50 Fold-5 `Top-1` | `61.00%` (`n=100`) | `16.75%` (`n=400`, `Top-5 47.00%`, `cos 0.193`) | **`-44.25 pp`** |
   | SpeechCmd test `Top-1` | `91.14%` (`n=350`) | `3.71%` (`n=350`, `Top-5 19.43%`, `cos 0.142`) | **`-87.43 pp`** |
 - **Verdict:** **Completed — Negative Result (Rejected; Frozen Weights Kept).** Pure SSL view-invariance + `SIGReg` broadening without joint supervised ESC-50 + SpeechCmd replay in the loop catastrophically drifted the existing `512d` alignment. Frozen `data/checkpoints/audio_encoder_512d.bpk` (`78d36da2…`) is untouched; `README.md` leaderboard unchanged. Follow-up if revisiting: interleave SSL FSD50K pretraining **before** `train_audio_encoder_joint` or co-batch with supervised ESC-50 + SpeechCmd replay.
+
+#### M84 Validated Controlled A/B Result (Symmetric NT-Xent + Isotropic `SIGReg` → Joint Fine-Tune) *(2026-12-20)*
+- **Prior Run Invalidated (`f889429`):** The earlier unanchored SSL-only run (`16.75%` / `3.71%`) was confounded and invalidated because it omitted subsequent `train_audio_encoder_joint` fine-tuning, used a contradictory `compute_correlated_sigreg_loss(..., target_rho=0.20)` between two views of the same clip, took the first `8,192` partially class-ordered rows of `dev.csv` (mixing `train`+`val`), and compared `eval` (`n=100`, `proj=true`) against `evaluate_audio_subset` (`n=400`).
+- **Uploader-Sibling Disclosure:** The `243` Freesound uploaders behind the `425` exact overlapping ESC-50 `src_file` IDs authored `8,700` other clips in `FSD50K-dev` (`0` exact `src_file` overlap, `shared_in_kept = 0`).
+- **Fixes Verified Before Run:**
+  - Replaced SSL loss with symmetric NT-Xent (SimCLR, `tau=14.0`, grads on both views) + isotropic per-view `compute_sigreg_loss` (`weight=0.10`) and 1-epoch linear warmup + cosine LR decay (`crates/neuroaxis-workspace/src/neural_encoders.rs`).
+  - Added unit test `m84_fsd50k_ssl_decreases_loss_and_preserves_finite_outputs` (PASS).
+  - Restricted FSD50K strictly to `split == "train"` (`36,422` safe clips), deterministically shuffled (`SplitMix64`) before slicing `--max-clips 16384`.
+  - Updated `docs/DATA_LICENSES.md` with verified `FSD50K-dev` licence counts (`34,976` permissive before ESC-50 dedup).
+- **Controlled A/B (`AMD Radeon 8060S Vulkan`, `seed=108`, `ESC train=1200 / val=400 / Fold5=400`, `SpeechCmd train=8750 / val=700 / test=350`, `30` joint epochs, `bs=128`, `lr=2.5e-3 -> 1.0e-4`):**
+  - `ArmB-SSL` (`16,384` shuffled safe train clips, `6` ep, `bs=128`, `lr=1.0e-3`): `nce=0.4200 -> 0.0211`, `sig=0.0482 -> 0.0453` (`~73.4s/ep`).
+  - Early joint convergence accelerated strongly: `Ep 01: 14.7% vs 2.8%`, `Ep 05: 55.8% vs 19.0% (+36.8 pp)`, `Ep 10: 72.5% vs 67.3%`, `Ep 30: 77.7% vs 79.2%`.
+  | Model (Apples-to-Apples `evaluate_audio_subset`) | ESC-50 Fold-5 (`n=400`) Top-1 | Top-5 | cos | SpeechCmd (`n=350`) Top-1 | Top-5 | cos | Wall Time |
+  |---|---:|---:|---:|---:|---:|---:|---:|
+  | Frozen Step-0 (`audio_encoder_512d.bpk`, post-co-align) | `64.50%` | `85.50%` | `0.268` | `91.14%` | `98.86%` | `0.751` | — |
+  | Arm A (Control: joint from scratch) | `56.00%` | `82.00%` | `0.256` | `81.71%` | `93.14%` | `0.730` | `831.7s` |
+  | Arm B (M84: FSD50K-SSL `6 ep` → joint `30 ep`) | `55.75%` | `80.00%` | `0.262` | `80.86%` | `95.43%` | `0.718` | `1261.6s` |
+  | **Delta (`Arm B - Arm A`)** | **`-0.25 pp`** | **`-2.00 pp`** | `+0.006` | **`-0.86 pp`** | **`+2.29 pp`** | `-0.012` | `+429.9s` |
+- **Verification Gates:**
+  - `scargo clippy --offline --workspace --all-targets -- -D warnings` — **0 issues**.
+  - `scargo test --offline --workspace -- --test-threads=1` — **PASS (`TESTS_RC=0`)**.
+  - `eval --session data/sessions/live` — **`Composite Score: 100.0 / 100.0`** (`EVAL_RC=0`).
+  - Frozen `data/checkpoints/audio_encoder_512d.bpk` SHA-256 unchanged: `78d36da2347416e90f38cefe44c0fa71f19b21cc8550775dadfdcf5c7473e5ee`.
+- **Final Verdict:** **Completed — Validated Null/Flat Top-1 Result (Frozen Weights Kept).** Nameless FSD50K NT-Xent+`SIGReg` SSL pretraining accelerates early convergence (`+36.8 pp` at Epoch 5) and improves SpeechCmd `Top-5` (`+2.29 pp`), but yields no final Top-1 gain over the matched joint-from-scratch control (`-0.25 pp` ESC-50, `-0.86 pp` SpeechCmd). Both Stage-1-only arms trail the production post-co-alignment `audio_encoder_512d.bpk` checkpoint. Candidates saved under `data/checkpoints_research/audio_encoder_m84_arm_{a_control,b_fsd50k}_512d.bpk`; `README.md` leaderboard unchanged.

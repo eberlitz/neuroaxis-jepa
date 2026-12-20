@@ -3164,21 +3164,25 @@ pub fn run_train_speaker_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// M84: Self-supervised ESC-50-safe FSD50K audio broadening into a candidate checkpoint
-/// (`data/checkpoints_research/audio_encoder_m84_512d.bpk`). Never overwrites frozen weights.
+/// M84: Controlled A/B evaluating ESC-50-safe FSD50K SSL pretraining followed by
+/// `train_audio_encoder_joint` fine-tuning vs a matched joint-from-scratch control.
+/// Saves Arm A and Arm B strictly under `data/checkpoints_research/` (never overwrites frozen weights).
 pub fn run_train_fsd50k(args: &[String]) -> Result<(), String> {
     use neuroaxis_ingest::{Esc50SourceFilter, Fsd50kManifest};
     use neuroaxis_workspace::{
-        Esc50Dataset, NeuralAudioEncoder, SpeechCommandsDataset, evaluate_audio_subset,
-        load_fsd50k_mel_clips, pretrain_audio_encoder_fsd50k_ssl,
+        EncoderTrainConfig, Esc50Dataset, NeuralAudioEncoder, SpeechCommandsDataset,
+        evaluate_audio_subset, load_fsd50k_mel_clips, pretrain_audio_encoder_fsd50k_ssl,
+        train_audio_encoder_joint,
     };
 
-    let mut max_clips = 4096usize;
-    let mut epochs = 4usize;
-    let mut batch_size = 64usize;
-    let mut lr = 3e-4f64;
-    let mut out_path = PathBuf::from("data/checkpoints_research/audio_encoder_m84_512d.bpk");
+    let mut max_clips = 16_384usize;
+    let mut ssl_epochs = 6usize;
+    let mut audio_epochs = 30usize;
+    let mut ssl_batch_size = 128usize;
+    let mut ssl_lr = 1e-3f64;
+    let mut max_speech_per_class = 250usize;
     let mut permissive_only = false;
+    let mut skip_arm_a = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -3191,47 +3195,69 @@ pub fn run_train_fsd50k(args: &[String]) -> Result<(), String> {
                     .parse::<usize>()
                     .map_err(|e| format!("invalid --max-clips: {e}"))?;
             }
-            "--epochs" => {
+            "--ssl-epochs" => {
                 i += 1;
-                epochs = args
+                ssl_epochs = args
                     .get(i)
-                    .ok_or("missing value for --epochs")?
+                    .ok_or("missing value for --ssl-epochs")?
                     .parse::<usize>()
-                    .map_err(|e| format!("invalid --epochs: {e}"))?;
+                    .map_err(|e| format!("invalid --ssl-epochs: {e}"))?;
             }
-            "--batch-size" => {
+            "--audio-epochs" => {
                 i += 1;
-                batch_size = args
+                audio_epochs = args
                     .get(i)
-                    .ok_or("missing value for --batch-size")?
+                    .ok_or("missing value for --audio-epochs")?
                     .parse::<usize>()
-                    .map_err(|e| format!("invalid --batch-size: {e}"))?;
+                    .map_err(|e| format!("invalid --audio-epochs: {e}"))?;
             }
-            "--lr" => {
+            "--ssl-batch-size" => {
                 i += 1;
-                lr = args
+                ssl_batch_size = args
                     .get(i)
-                    .ok_or("missing value for --lr")?
+                    .ok_or("missing value for --ssl-batch-size")?
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --ssl-batch-size: {e}"))?;
+            }
+            "--ssl-lr" => {
+                i += 1;
+                ssl_lr = args
+                    .get(i)
+                    .ok_or("missing value for --ssl-lr")?
                     .parse::<f64>()
-                    .map_err(|e| format!("invalid --lr: {e}"))?;
+                    .map_err(|e| format!("invalid --ssl-lr: {e}"))?;
             }
-            "--out" => {
+            "--max-speech-per-class" => {
                 i += 1;
-                out_path = PathBuf::from(args.get(i).ok_or("missing value for --out")?);
+                max_speech_per_class = args
+                    .get(i)
+                    .ok_or("missing value for --max-speech-per-class")?
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --max-speech-per-class: {e}"))?;
             }
             "--permissive-only" => {
                 permissive_only = true;
+            }
+            "--skip-arm-a" => {
+                skip_arm_a = true;
             }
             other => return Err(format!("unknown flag for `train fsd50k`: {other}")),
         }
         i += 1;
     }
 
-    let esc_train_csv = PathBuf::from("data/train/esc50/meta/esc50.csv");
-    let esc_eval_csv = PathBuf::from("data/eval/esc50/meta/esc50.csv");
-    let fsd_dev_csv = PathBuf::from("data/train/fsd50k/FSD50K.ground_truth/dev.csv");
-    let fsd_info = PathBuf::from("data/train/fsd50k/FSD50K.metadata/dev_clips_info_FSD50K.json");
-    let fsd_audio_dir = PathBuf::from("data/train/fsd50k/FSD50K.dev_audio");
+    let data_root = default_data_root();
+    let datasets_dir = neuroaxis_ingest::resolve_train_dir(&data_root);
+    let eval_dir = data_root.join("eval");
+    let ckpt_dir = data_root.join("checkpoints");
+    let out_dir = data_root.join("checkpoints_research");
+    let _ = fs::create_dir_all(&out_dir);
+
+    let esc_train_csv = datasets_dir.join("esc50/meta/esc50.csv");
+    let esc_eval_csv = eval_dir.join("esc50/meta/esc50.csv");
+    let fsd_dev_csv = datasets_dir.join("fsd50k/FSD50K.ground_truth/dev.csv");
+    let fsd_info = datasets_dir.join("fsd50k/FSD50K.metadata/dev_clips_info_FSD50K.json");
+    let fsd_audio_dir = datasets_dir.join("fsd50k/FSD50K.dev_audio");
 
     let filter = Esc50SourceFilter::from_csv_paths(&[esc_train_csv, esc_eval_csv])
         .map_err(|e| format!("ESC-50 filter error: {e}"))?;
@@ -3250,121 +3276,313 @@ pub fn run_train_fsd50k(args: &[String]) -> Result<(), String> {
     if manifest.report.shared_ids_in_kept != 0 {
         return Err("ESC-50 leakage guard failed: shared_ids_in_kept != 0".to_string());
     }
+    let mut train_ids: Vec<String> = manifest
+        .entries
+        .iter()
+        .filter(|e| e.split == "train")
+        .map(|e| e.freesound_id.clone())
+        .collect();
+    // Deterministic Fisher-Yates shuffle (SplitMix64) so `--max-clips` is class-uniform
+    let mut rng = 0x84f5_d50b_2026_1220u64;
+    let mut next_rand = || {
+        rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    for idx in (1..train_ids.len()).rev() {
+        let j = (next_rand() as usize) % (idx + 1);
+        train_ids.swap(idx, j);
+    }
+
     println!(
-        "=== M84 FSD50K Safe Manifest ===\n  total_dev={} dropped_esc50={} kept={} excluded_ids={} shared_in_kept={} permissive_only={}",
+        "=== M84 FSD50K Safe Manifest ===\n  total_dev={} dropped_esc50={} kept={} safe_train={} excluded_ids={} shared_in_kept={} permissive_only={}",
         manifest.report.total_dev_clips,
         manifest.report.dropped_esc50_overlap,
         manifest.report.kept_clips,
+        train_ids.len(),
         manifest.report.excluded_esc50_ids,
         manifest.report.shared_ids_in_kept,
         permissive_only
     );
 
-    let ids: Vec<String> = manifest
-        .entries
-        .iter()
-        .map(|e| e.freesound_id.clone())
-        .collect();
     let t0 = std::time::Instant::now();
-    let mels = load_fsd50k_mel_clips(&fsd_audio_dir, &ids, max_clips)
+    let fsd_mels = load_fsd50k_mel_clips(&fsd_audio_dir, &train_ids, max_clips)
         .map_err(|e| format!("failed loading FSD50K wav clips: {e}"))?;
     println!(
-        "Loaded {} ESC-50-safe FSD50K log-mel clips in {:.2}s (max_clips={}).",
-        mels.len(),
+        "Loaded {} shuffled ESC-50-safe FSD50K train log-mel clips in {:.2}s (max_clips={}).",
+        fsd_mels.len(),
         t0.elapsed().as_secs_f64(),
         max_clips
     );
 
     let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
     print_hardware_report(&adapter_desc);
-    let device = gpu_device.clone().without_autodiff();
-    let base_ckpt = PathBuf::from(format!(
-        "data/checkpoints/audio_encoder_{DEFAULT_CONCEPT_DIM}d.bpk"
-    ));
-    let init = NeuralAudioEncoder::new(DEFAULT_CONCEPT_DIM, &device)
-        .load_checkpoint(&base_ckpt)
-        .map_err(|e| format!("load base audio encoder failed: {e}"))?;
+    let infer_device = gpu_device.clone().without_autodiff();
+    let train_device = gpu_device.clone().autodiff();
+
+    let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&grounding_ckpt)
+        .map_err(|e| format!("load grounding failed: {e}"))?;
+
+    // Load ESC-50 train/val (Folds 1..3 train / Fold 4 val) + SpeechCmd train/val
+    let esc = Esc50Dataset::load_train_val(&datasets_dir)
+        .map_err(|e| format!("ESC-50 train_val load failed: {e}"))?;
+    let esc_enc = encode_esc50_targets(&grounding_model, &esc, &infer_device)?;
+    let esc_num = esc.categories.len();
+    let sc = SpeechCommandsDataset::load_train_val(&datasets_dir, max_speech_per_class, 20)
+        .map_err(|e| format!("Speech Commands v2 train_val load failed: {e}"))?;
+    let sc_glosses: Vec<String> = sc
+        .categories
+        .iter()
+        .map(|w| format!("spoken word {w} speech voice audio command"))
+        .collect();
+    let sc_flat = encode_raw_glosses_matrix(&grounding_model, &sc_glosses, &infer_device)
+        .map_err(|e| format!("Speech Commands prompt encoding failed: {e}"))?;
+    let sc_class_embs: Vec<Vec<f32>> = sc_flat
+        .as_chunks::<DEFAULT_CONCEPT_DIM>()
+        .0
+        .iter()
+        .map(|row| row.to_vec())
+        .collect();
+
+    let mut all_audio_embs = esc_enc.class_embs.clone();
+    all_audio_embs.extend(sc_class_embs.iter().cloned());
+
+    let map_sc = |recs: &[neuroaxis_workspace::SpeechCommandRecord]| -> Vec<AudioClassSample> {
+        recs.iter()
+            .map(|r| AudioClassSample {
+                mel_40x64: r.mel_40x64.clone(),
+                raw_64: vec![0.0; 64],
+                class_idx: esc_num + r.target,
+            })
+            .collect()
+    };
+    let sc_train_samples = map_sc(&sc.train);
+    let sc_val_samples = map_sc(&sc.test);
+
+    // Load held-out eval sets once for apples-to-apples comparison across all 3 models
+    let esc_eval = Esc50Dataset::load_eval_only_dir(&eval_dir.join("esc50"))
+        .map_err(|e| format!("ESC-50 eval_only load failed: {e}"))?;
+    let esc_eval_enc = encode_esc50_targets(&grounding_model, &esc_eval, &infer_device)?;
+    let sc_eval =
+        SpeechCommandsDataset::load_eval_only_dir(&eval_dir.join("speech_commands_v2"), 10)
+            .map_err(|e| format!("SpeechCmd eval_only load failed: {e}"))?;
+    let sc_eval_samples: Vec<AudioClassSample> = sc_eval
+        .test
+        .iter()
+        .map(|r| AudioClassSample {
+            mel_40x64: r.mel_40x64.clone(),
+            raw_64: vec![0.0; 64],
+            class_idx: r.target,
+        })
+        .collect();
 
     println!(
-        "Starting M84 SSL broadening: epochs={epochs} batch_size={batch_size} lr={lr:.2e} out={}",
-        out_path.display()
+        "Splits ready: ESC train={}/val={} / Fold5-eval={} | SpeechCmd train={}/val={}/test={}",
+        esc_enc.train.len(),
+        esc_enc.test.len(),
+        esc_eval_enc.test.len(),
+        sc_train_samples.len(),
+        sc_val_samples.len(),
+        sc_eval_samples.len()
     );
-    let broadened = pretrain_audio_encoder_fsd50k_ssl(
-        init,
-        &mels,
-        epochs,
-        batch_size,
-        lr,
-        &device,
-        |ep, inv, sig, secs| {
-            println!("FSD50K-SSL Ep {ep:02}/{epochs:02} | inv={inv:.4} sig={sig:.4} | {secs:.2}s");
+
+    let eval_model = |label: &str, model: &NeuralAudioEncoder| -> Result<(f32, f32, f32, f32), String> {
+        let (e_t1, e_t5, e_cos) = evaluate_audio_subset(
+            model,
+            &esc_eval_enc.test,
+            &esc_eval_enc.class_embs,
+            0,
+            &infer_device,
+        )
+        .map_err(|e| format!("ESC-50 eval failed ({label}): {e}"))?;
+        let (s_t1, s_t5, s_cos) = evaluate_audio_subset(
+            model,
+            &sc_eval_samples,
+            &sc_class_embs,
+            0,
+            &infer_device,
+        )
+        .map_err(|e| format!("SpeechCmd eval failed ({label}): {e}"))?;
+        println!(
+            "[EVAL] {label}: ESC-50 Fold-5 (n={}) Top-1={:.2}% Top-5={:.2}% cos={:.3} | SpeechCmd (n={}) Top-1={:.2}% Top-5={:.2}% cos={:.3}",
+            esc_eval_enc.test.len(),
+            e_t1 * 100.0,
+            e_t5 * 100.0,
+            e_cos,
+            sc_eval_samples.len(),
+            s_t1 * 100.0,
+            s_t5 * 100.0,
+            s_cos
+        );
+        Ok((e_t1, e_t5, s_t1, s_t5))
+    };
+
+    // 0. Frozen Step-0 baseline (same evaluate_audio_subset path!)
+    let frozen_ckpt = ckpt_dir.join(ckpt_name("audio_encoder", DEFAULT_CONCEPT_DIM));
+    let frozen_model = NeuralAudioEncoder::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&frozen_ckpt)
+        .map_err(|e| format!("load frozen audio encoder failed: {e}"))?;
+    let frozen_res = eval_model("Frozen Step-0 Baseline", &frozen_model)?;
+    drop(frozen_model);
+
+    let aud_cfg = EncoderTrainConfig {
+        epochs: audio_epochs,
+        batch_size: 128,
+        max_lr: 2.5e-3,
+        min_lr: 1.0e-4,
+        temperature_inv: 32.0,
+        ..EncoderTrainConfig::default()
+    };
+
+    // Arm A: Control (joint training from scratch, same seed/cfg/splits)
+    let arm_a_res = if !skip_arm_a {
+        let t_a = std::time::Instant::now();
+        train_device.seed(108);
+        let init_a = NeuralAudioEncoder::new(DEFAULT_CONCEPT_DIM, &train_device);
+        println!(
+            "\n=== M84 Arm A (Control): Joint BC-ResNet from scratch ({audio_epochs} epochs) ==="
+        );
+        let (arm_a, _) = train_audio_encoder_joint(
+            init_a,
+            &esc_enc.train,
+            &sc_train_samples,
+            &esc_enc.test,
+            &sc_val_samples,
+            &all_audio_embs,
+            esc_num,
+            &aud_cfg,
+            &gpu_device,
+            |r| {
+                if r.epoch == 1 || r.epoch % 5 == 0 || r.epoch == audio_epochs {
+                    println!(
+                        "ArmA Ep {:02}/{:02} | loss={:.4} (ce={:.4}, pred={:.4}, sig={:.4}) | joint_val_Top1={:.1}% cos={:.3} | {:.2}s",
+                        r.epoch,
+                        audio_epochs,
+                        r.train_loss,
+                        r.train_contrastive,
+                        r.train_pred_align,
+                        r.train_sigreg,
+                        r.val_metric_top1 * 100.0,
+                        r.val_mean_pos_cos,
+                        r.elapsed_secs
+                    );
+                }
+            },
+        )
+        .map_err(|e| format!("Arm A joint training failed: {e}"))?;
+        let arm_a_path = out_dir.join(format!("audio_encoder_m84_arm_a_control_{DEFAULT_CONCEPT_DIM}d.bpk"));
+        arm_a
+            .save_checkpoint(&arm_a_path)
+            .map_err(|e| format!("save Arm A failed: {e}"))?;
+        println!("Saved Arm A ({:.1}s): {}", t_a.elapsed().as_secs_f64(), arm_a_path.display());
+        Some(eval_model("Arm A (Control: Joint from scratch)", &arm_a)?)
+    } else {
+        None
+    };
+
+    // Arm B: M84 FSD50K NT-Xent + isotropic SIGReg SSL -> Joint fine-tune (same seed/cfg/splits)
+    let t_b = std::time::Instant::now();
+    train_device.seed(108);
+    let init_b = NeuralAudioEncoder::new(DEFAULT_CONCEPT_DIM, &train_device);
+    println!(
+        "\n=== M84 Arm B: FSD50K NT-Xent+SIGReg SSL ({ssl_epochs} ep, bs={ssl_batch_size}, lr={ssl_lr:.2e}) -> Joint ({audio_epochs} ep) ==="
+    );
+    let ssl_pretrained = pretrain_audio_encoder_fsd50k_ssl(
+        init_b,
+        &fsd_mels,
+        ssl_epochs,
+        ssl_batch_size,
+        ssl_lr,
+        &gpu_device,
+        |ep, nce, sig, secs| {
+            println!("ArmB-SSL Ep {ep:02}/{ssl_epochs:02} | nce={nce:.4} sig={sig:.4} | {secs:.2}s");
         },
     )
-    .map_err(|e| format!("FSD50K SSL training failed: {e}"))?;
+    .map_err(|e| format!("Arm B SSL pretraining failed: {e}"))?;
+    let (arm_b, _) = train_audio_encoder_joint(
+        ssl_pretrained,
+        &esc_enc.train,
+        &sc_train_samples,
+        &esc_enc.test,
+        &sc_val_samples,
+        &all_audio_embs,
+        esc_num,
+        &aud_cfg,
+        &gpu_device,
+        |r| {
+            if r.epoch == 1 || r.epoch % 5 == 0 || r.epoch == audio_epochs {
+                println!(
+                    "ArmB-Joint Ep {:02}/{:02} | loss={:.4} (ce={:.4}, pred={:.4}, sig={:.4}) | joint_val_Top1={:.1}% cos={:.3} | {:.2}s",
+                    r.epoch,
+                    audio_epochs,
+                    r.train_loss,
+                    r.train_contrastive,
+                    r.train_pred_align,
+                    r.train_sigreg,
+                    r.val_metric_top1 * 100.0,
+                    r.val_mean_pos_cos,
+                    r.elapsed_secs
+                );
+            }
+        },
+    )
+    .map_err(|e| format!("Arm B joint fine-tuning failed: {e}"))?;
+    let arm_b_path = out_dir.join(format!("audio_encoder_m84_arm_b_fsd50k_{DEFAULT_CONCEPT_DIM}d.bpk"));
+    arm_b
+        .save_checkpoint(&arm_b_path)
+        .map_err(|e| format!("save Arm B failed: {e}"))?;
+    println!("Saved Arm B ({:.1}s): {}", t_b.elapsed().as_secs_f64(), arm_b_path.display());
+    let arm_b_res = eval_model("Arm B (M84: FSD50K-SSL -> Joint)", &arm_b)?;
 
-    if let Some(parent) = out_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    broadened
-        .save_checkpoint(&out_path)
-        .map_err(|e| format!("save candidate audio encoder failed: {e}"))?;
-    println!("Saved candidate checkpoint: {}", out_path.display());
-
-    // Quick Fold-5 ESC-50 + SpeechCmd comparison (strictly read-only eval)
-    let data_root = PathBuf::from("data");
-    let eval_dir = data_root.join("eval");
-    let grounding_ckpt = data_root.join(format!("checkpoints/grounding_{DEFAULT_CONCEPT_DIM}d.bpk"));
-    if grounding_ckpt.exists() {
-        let grounding = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &device)
-            .load_checkpoint(&grounding_ckpt)
-            .map_err(|e| format!("load grounding failed: {e}"))?;
-        let esc_eval = Esc50Dataset::load_eval_only_dir(&eval_dir.join("esc50"))
-            .map_err(|e| format!("ESC-50 eval load failed: {e}"))?;
-        let esc_enc = encode_esc50_targets(&grounding, &esc_eval, &device)?;
-        let (esc_t1, esc_t5, esc_cos) =
-            evaluate_audio_subset(&broadened, &esc_enc.test, &esc_enc.class_embs, 0, &device)
-                .map_err(|e| format!("ESC-50 eval failed: {e}"))?;
+    println!("\n=== M84 Controlled A/B Summary (Apples-to-Apples evaluate_audio_subset) ===");
+    println!(
+        "  Frozen Step-0 : ESC-50 Top-1={:.2}% Top-5={:.2}% | SpeechCmd Top-1={:.2}% Top-5={:.2}%",
+        frozen_res.0 * 100.0,
+        frozen_res.1 * 100.0,
+        frozen_res.2 * 100.0,
+        frozen_res.3 * 100.0
+    );
+    if let Some(a) = arm_a_res {
         println!(
-            "Candidate ESC-50 Fold-5 (n={}): Top-1={:.2}% Top-5={:.2}% cos={:.3}",
-            esc_enc.test.len(),
-            esc_t1 * 100.0,
-            esc_t5 * 100.0,
-            esc_cos
+            "  Arm A Control : ESC-50 Top-1={:.2}% Top-5={:.2}% | SpeechCmd Top-1={:.2}% Top-5={:.2}%",
+            a.0 * 100.0,
+            a.1 * 100.0,
+            a.2 * 100.0,
+            a.3 * 100.0
         );
-        if let Ok(sc) = SpeechCommandsDataset::load_eval_only_dir(&eval_dir.join("speech_commands_v2"), 10) {
-            let sc_glosses: Vec<String> = sc
-                .categories
-                .iter()
-                .map(|w| format!("spoken word {w} speech voice audio command"))
-                .collect();
-            let sc_flat = encode_raw_glosses_matrix(&grounding, &sc_glosses, &device)
-                .map_err(|e| format!("SpeechCmd gloss encode failed: {e}"))?;
-            let sc_embs: Vec<Vec<f32>> = sc_flat
-                .as_chunks::<DEFAULT_CONCEPT_DIM>()
-                .0
-                .iter()
-                .map(|row| row.to_vec())
-                .collect();
-            let sc_samples: Vec<AudioClassSample> = sc
-                .test
-                .iter()
-                .map(|r| AudioClassSample {
-                    mel_40x64: r.mel_40x64.clone(),
-                    raw_64: vec![0.0; 64],
-                    class_idx: r.target,
-                })
-                .collect();
-            let (sc_t1, sc_t5, sc_cos) =
-                evaluate_audio_subset(&broadened, &sc_samples, &sc_embs, 0, &device)
-                    .map_err(|e| format!("SpeechCmd eval failed: {e}"))?;
-            println!(
-                "Candidate SpeechCmd test (n={}): Top-1={:.2}% Top-5={:.2}% cos={:.3}",
-                sc_samples.len(),
-                sc_t1 * 100.0,
-                sc_t5 * 100.0,
-                sc_cos
-            );
-        }
+        println!(
+            "  Arm B M84     : ESC-50 Top-1={:.2}% Top-5={:.2}% | SpeechCmd Top-1={:.2}% Top-5={:.2}%",
+            arm_b_res.0 * 100.0,
+            arm_b_res.1 * 100.0,
+            arm_b_res.2 * 100.0,
+            arm_b_res.3 * 100.0
+        );
+        println!(
+            "  Delta (B - A) : ESC-50 Top-1={:+.2} pp Top-5={:+.2} pp | SpeechCmd Top-1={:+.2} pp Top-5={:+.2} pp",
+            (arm_b_res.0 - a.0) * 100.0,
+            (arm_b_res.1 - a.1) * 100.0,
+            (arm_b_res.2 - a.2) * 100.0,
+            (arm_b_res.3 - a.3) * 100.0
+        );
+    } else {
+        println!(
+            "  Arm B M84     : ESC-50 Top-1={:.2}% Top-5={:.2}% | SpeechCmd Top-1={:.2}% Top-5={:.2}%",
+            arm_b_res.0 * 100.0,
+            arm_b_res.1 * 100.0,
+            arm_b_res.2 * 100.0,
+            arm_b_res.3 * 100.0
+        );
     }
+    println!(
+        "  Delta (B - F) : ESC-50 Top-1={:+.2} pp Top-5={:+.2} pp | SpeechCmd Top-1={:+.2} pp Top-5={:+.2} pp",
+        (arm_b_res.0 - frozen_res.0) * 100.0,
+        (arm_b_res.1 - frozen_res.1) * 100.0,
+        (arm_b_res.2 - frozen_res.2) * 100.0,
+        (arm_b_res.3 - frozen_res.3) * 100.0
+    );
     Ok(())
 }
