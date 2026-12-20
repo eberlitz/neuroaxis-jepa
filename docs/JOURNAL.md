@@ -543,3 +543,32 @@
   - `eval --session data/sessions/live` — **`Composite Score: 100.0 / 100.0`** (`EVAL_RC=0`).
   - Frozen `data/checkpoints/audio_encoder_512d.bpk` SHA-256 unchanged: `78d36da2347416e90f38cefe44c0fa71f19b21cc8550775dadfdcf5c7473e5ee`.
 - **Final Verdict:** **Completed — Validated Null/Flat Top-1 Result (Frozen Weights Kept).** Nameless FSD50K NT-Xent+`SIGReg` SSL pretraining accelerates early convergence (`+36.8 pp` at Epoch 5) and improves SpeechCmd `Top-5` (`+2.29 pp`), but yields no final Top-1 gain over the matched joint-from-scratch control (`-0.25 pp` ESC-50, `-0.86 pp` SpeechCmd). Both Stage-1-only arms trail the production post-co-alignment `audio_encoder_512d.bpk` checkpoint. Candidates saved under `data/checkpoints_research/audio_encoder_m84_arm_{a_control,b_fsd50k}_512d.bpk`; `README.md` leaderboard unchanged.
+
+### D-085 — M91: IntPhys 2 Zero-Shot Surprise Probe (`DATA-5`, `R-182`) — Implementation & Pre-Registered Protocol *(2026-12-20)*
+- **Implementation:** `scripts/download_intphys2.sh` (HF `facebook/IntPhys2`, `CC BY-NC 4.0`, eval-only) writes only to `data/eval/intphys2/{Main,Debug}` (invariant 7: no trainer reads `data/eval/`). `neuroaxis-cli bench m91` decodes each MP4 with the host `ffmpeg` at `--fps` into `128×128` RGB → frozen `NeuralVisionEncoder` (`--vision-bind` arm: `VisionBind`-blended frames) → frozen `TemporalVisionEncoder::forward_clip` over every `4`-frame window (no action) → surprise `1 - cos(pred_next_z, z_{t+4})`. No session is opened, no weights are written; `vision_encoder_512d.bpk` + `temporal_vision_512d.bpk` bytes are compared before/after (bench fails if they differ).
+- **Scoring (matches the IntPhys/VoE relative protocol):** IntPhys 2 `Main` has `253` scenes × `{1,2}_{Possible,Impossible}`. Each matched pair `(scene, k)` scores `1` if `k_Impossible` is more surprising than `k_Possible`, `0.5` on a tie, else `0`. Reported overall and per principle (`immutability_texture`/`continuity_swap` folded as in the official notebook), difficulty and camera. Arms: `temporal_pred_{max,mean}` and the **copy-last control** `copy_last_{max,mean}` (`1 - cos(z_{t+3}, z_{t+4})`), which measures raw visual change with no predictor.
+- **Pre-registered before any run:**
+  - Headline arm: `temporal_pred_max`, `Main`, `--fps 15` (official V-JEPA eval `frame_step=4` at `60 fps`), no `VisionBind`. Other arms/fps are secondary diagnostics only.
+  - "Above chance" only if the 95% CI lower bound (normal approximation, `n = 506` pairs overall, `~±4.4 pp`) is `> 50%`; per-principle (`n = 120–146` pairs) rows are reported but not claimed individually unless their own CI excludes `50%`.
+  - Predictor skill is claimed only if `temporal_pred_max` beats `copy_last_max` overall by more than the combined CI; otherwise any above-chance result is attributed to raw visual change detection.
+  - Published references: chance `50%`, V-JEPA 2 `~57.5%`, humans `~92–96%` (`R-182`). Results are reported even at chance; no tuning on IntPhys 2 (no `HeldOut` split use: it has no labels).
+- **Caveats recorded in advance:** `TemporalVisionEncoder` was trained (`M51`) on action-conditioned robotics clips and is run here with no action; `128×128` input may blur small/distant occluders; static-frame VoE surprise has a known velocity blind spot (`arXiv:2610.04585`), so a null result does not by itself justify the `R-216` follow-up.
+- **Status:** implementation + unit tests (`m91_parses_metadata_and_folds_principles`, `m91_pairs_match_by_scene_and_index_with_ties_and_missing`) done.
+
+#### M91 Full Run — Null Result *(2026-12-20)*
+- **Setup:** `bench m91 --json data/eval/m91_main_fps15.json` (pre-registered headline config), Apple M1 (`wgpu` Metal), `1012/1012` videos scored, `0` failures, `1091.1s`. Videos are `512×512`, `60 fps`, `636` frames (`~10.6s`, not `12.0s` as noted in Step 0); the download is `~1.4 GB` (Main) + `39 MB` (Debug), not `~325 MB`.
+- **Results (paired accuracy, `± 95%` half-width):**
+  | Group | pairs | `temporal_pred_max` (headline) | `temporal_pred_mean` | `copy_last_max` (control) | `copy_last_mean` |
+  |---|---:|---:|---:|---:|---:|
+  | **ALL** | `506` | **`52.6% ± 4.4`** | `49.6%` | `52.6%` | `49.4%` |
+  | permanence | `120` | `55.8% ± 8.9` | `48.3%` | `57.5%` | `50.8%` |
+  | solidity | `146` | `54.1% ± 8.1` | `54.1%` | `51.4%` | `47.9%` |
+  | immutability | `120` | `50.8% ± 8.9` | `47.5%` | `47.5%` | `49.2%` |
+  | continuity | `120` | `49.2% ± 8.9` | `47.5%` | `54.2%` | `50.0%` |
+  | Easy / Medium / Hard | `52 / 200 / 168` | `55.8 / 52.5 / 51.2%` | — | `50.0 / 54.5 / 50.6%` | — |
+  | Fixed / Moving camera | `208 / 298` | `50.5 / 54.0%` | — | `52.9 / 52.3%` | — |
+- **Gate verdict (pre-registered rules):** CI lower bound `48.2% <= 50%` ⇒ **not above chance**; no principle's CI excludes `50%`; `temporal_pred_max` = `copy_last_max` (`52.6%` both) ⇒ **no predictor skill** beyond raw frame-to-frame change. Below V-JEPA 2 (`~57.5%`), consistent with the `R-182` finding that most models sit at chance.
+- **Hygiene:** SHA-256 of `vision_encoder_512d.bpk` (`d3939c3f…`), `temporal_vision_512d.bpk` (`58961051…`), `vision_bind_512d.bpk` (`7f42f3ea…`) identical before/after; no session opened; IntPhys 2 lives only in `data/eval/intphys2/` (git-ignored).
+- **Not run (secondary diagnostics, optional):** `--vision-bind`, other `--fps`, `Debug` split.
+- **Interpretation / follow-up:** the `M51` temporal predictor (`3.3 MiB`, trained on action-conditioned robotics clips, here with no action, `128×128`) carries no intuitive-physics signal beyond the copy-last control. This does not trigger the `R-216` rollout-drift follow-up (no drift was measured, only absence of signal). Re-run unchanged after `M73` if the vision encoder is promoted.
+- **Verdict:** **Completed — Null Result (reported honestly; no weights changed).**

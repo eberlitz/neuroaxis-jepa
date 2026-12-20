@@ -142,6 +142,7 @@ Perception benchmarks (COCO, ESC-50, SugarCrepe, frontier MCQ) are well below th
 | **Long-Term** | LongMemEval (`n=500` full) | **R@5 81.7%** (`KU 76%`, `TR 79%`, `ABS 57%`) | Llama-3.1-8B (`R@5 52.4%`) | ChatGPT-4o (`57.7%`) | GPT-4o+FactMem (`R@5 70.6%`) |
 | **Long-Term** | LoCoMo (`n=1,536` non-adv full, LLM-free `R@k`*) | **R@5 51.4%** (`R@1 29.5%`, `R@10 58.4%`, `Full@5 41.1%`) | Turn-level BM25/dense (eval-only) | — | ACL 2024 QA (LLM-judge only; not comparable) |
 | **Robotics** | Held-Out `LIBERO` + `lerobot_tactile` (`36` eval eps) | **`dt1 0.950 (best 0.954)` / `qm 90.4%` / `vid_ord 89.8%` / `tac 0.995`** (`Core v3`) | `core_anchor_cos = 0.9995` | `12.9M` Core v3 + `3.3 MiB` V-JEPA + `292 KiB` tactile | OpenVLA / $\pi_0$ |
+| **Intuitive Physics** | IntPhys 2 `Main` (`n=506` matched pairs, zero-shot VoE surprise) | **52.6% ± 4.4** (= copy-last control `52.6%`; at chance) | — | Most video models near chance (`R-182`) | V-JEPA 2 (`~57.5%`); humans `~92–96%` |
 | **Theory of Mind** | `tom-bench` (`ToMi`/`Ullman`/`ExploreToM`/Vigilance/`BToM`/`SelfModel`) | **100.0%** (`AUROC 0.872`, `ECE 0.058`) | SymbolicToM / SimToM (LLM-backed) | Frontier LLMs on ExploreToM (`5–9%`, `R-122`) | Human / DEL-Oracle (`100%`) |
 | **Active Science** | `scientist-bench` (Causal EIG / Skill Transfer / Minton Pruning) | **98.6%** (`disambig 95%`, `20.25×` node / `12.90×` match speedup) | ABCI / DreamCoder (`R-125`, `R-046`) | Observational-only (`50%`) | Exact SCM Oracle (`100%`) |
 | **Natural I/O** | `m64-bench` (`TextVocoder 60M` / `FastConformer-CTC` / `Matcha+Vocos` / `--cam`) | **73.1%** (`ppl 2.11`, `1-CER 76.4%`, `MCD 16.93 dB`, `revisit 100%`) | BD3-LM / FastConformer / Matcha-TTS + Vocos | Pre-M64 Baseline (`42.9%`: `19.5M`, Klatt `37.95 dB`) | AR LLM + Whisper + Cloud TTS |
@@ -281,7 +282,7 @@ scargo run --release -p neuroaxis-cli -- pack unpack neuroaxis-pack.tar.gz
 
 ## Data and third-party licenses
 
-No dataset is redistributed; everything is downloaded from upstream. Known terms: ConceptNet 5 (CC BY-SA 4.0), ESC-50 (CC BY-NC 3.0), Google Speech Commands (CC BY 4.0), Visual Genome (CC BY 4.0), MuJoCo (Apache-2.0), Flickr30k (non-commercial research terms). For every other corpus or benchmark used (WordNet, OpenWordNet-PT, SimpleWiki, TinyStories, CIFAR-100, COCO, CC3M, SciQ, OpenBookQA, PIQA, CommonsenseQA, WinoGrande, ARC, MMLU-Pro, LongMemEval, SugarCrepe, WiC, SimLex, bAbI) see the upstream terms. Model weights trained on non-commercial data inherit those restrictions. A per-dataset licence and checkpoint-lineage audit is in [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md).
+No dataset is redistributed; everything is downloaded from upstream. Known terms: ConceptNet 5 (CC BY-SA 4.0), ESC-50 (CC BY-NC 3.0), Google Speech Commands (CC BY 4.0), Visual Genome (CC BY 4.0), MuJoCo (Apache-2.0), Flickr30k (non-commercial research terms). For every other corpus or benchmark used (WordNet, OpenWordNet-PT, SimpleWiki, TinyStories, CIFAR-100, COCO, CC3M, SciQ, OpenBookQA, PIQA, CommonsenseQA, WinoGrande, ARC, MMLU-Pro, LongMemEval, IntPhys 2 (CC BY-NC 4.0, eval-only), SugarCrepe, WiC, SimLex, bAbI) see the upstream terms. Model weights trained on non-commercial data inherit those restrictions. A per-dataset licence and checkpoint-lineage audit is in [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md).
 
 ---
 

@@ -337,7 +337,7 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Verification gate:** merged agent retains both agents' skills with `0` regressions on the existing suites and `>=` the pre-registered fraction of the single-agent upper reference; a poisoned-peer test is rejected; `0` held-out eval material leaves any agent; frozen hashes unchanged; state snapshot/rollback intact.
 - **Depends on:** `M78` (transport), `M67` (provenance tagging pattern). **Cost:** ~2 weeks dev.
 
-### Milestone 91 — IntPhys 2 Surprise Probe *(Step 0 Completed — Feasible; full probe deferred to `M66`/`M73`)*
+### Milestone 91 — IntPhys 2 Surprise Probe *(Completed — Null Result: `52.6% ± 4.4`, equal to copy-last control — `D-085`)*
 - **Why:** Tests JEPA prediction-error surprise on a published benchmark (`R-182`; most models near chance, V-JEPA 2 `~57.5%`, humans `~92–96%`).
 - **Step 0 (Completed 2026-12-20 — Feasible):**
   - **Dataset & licence:** `facebook/IntPhys2` on Hugging Face (public, **ungated**), **`CC BY-NC 4.0`** (eval-only OK per `D-067`). `Main` split = `253` scenes / `1,012` MP4s (`~325 MB` total; `solidity=292`, `permanence=240`, `immutability=240`, `continuity=240`; `Easy=104`, `Medium=400`, `Hard=336`, `Unknown=172`), plus `Debug` (`60` videos, `~19 MB`).
@@ -345,7 +345,9 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
   - **Ingestion path (all present on host):** `ffmpeg`/`ffprobe` → subsample frames → `NeuralVisionEncoder` (`vision_encoder_512d.bpk`, `128×128`) or `VisionBindModule` (`vision_bind_512d.bpk`) → `TemporalVisionEncoder::forward_clip` (`temporal_vision_512d.bpk`, `4`-frame sliding windows → `pred_next_z` VoE surprise). Note: `128×128` may blur small/distant occluders; `VisionBind` + higher frame sampling should be compared when implementing.
 - **Scope:** zero-shot, eval-only possible-vs-impossible via the predictor's surprise score; no training on the benchmark; held-out dev/test respected.
 - **Verification gate:** per-principle accuracy vs chance (`50%`) and vs published numbers, reported honestly even if at chance; session hash unchanged.
-- **Depends on:** deferred until alongside `M66`/`M73`. **Cost:** inference only (`~325 MB` download).
+- **Implementation (`D-085`):** `scripts/download_intphys2.sh` → `data/eval/intphys2/`; `neuroaxis-cli bench m91 [--split Main|Debug] [--fps 15] [--max-scenes N] [--vision-bind] [--json PATH]` scores matched `k_Possible`/`k_Impossible` pairs by `TemporalVisionEncoder` `pred_next_z` surprise (max/mean) against a copy-last control; headline arm and CI rule pre-registered in `D-085`.
+- **Result (`D-085`):** `temporal_pred_max` `52.6% ± 4.4` (`n=506` pairs; CI lower bound `48.2% < 50%` ⇒ **at chance**), identical to the `copy_last_max` control (`52.6%`) ⇒ no predictor skill; best principle permanence `55.8% ± 8.9` (not significant). `1012/1012` videos, `0` failures, frozen checkpoint SHA-256 unchanged.
+- **Depends on:** `M66` (done); re-run after `M73` if the encoder is promoted. **Cost:** inference only (`~325 MB` download).
 - **Candidate follow-up (`R-216`, `ViT-FCG-JEPA`):** If `M91` (IntPhys 2) or `MuJoCo`/`LIBERO` reveals multi-step rollout drift, test `R-216`'s action-zeroed velocity delta (`Φ(z, v, a) - Φ(z, v, 0)`) + `k ∈ {1, 3}` calibrated stasis overshoot as a surgical `jepa_geom.rs` (`M59`) upgrade. Also check `arXiv:2610.04585` (*Frozen in a Frame*: velocity blind spot) and `arXiv:2612.26477` (*Inertial-JEPA*) before interpreting static-frame VoE surprise.
 
 ### Milestone 92 — Plane-3 Detached Visual Detail Bypass + Reference Dropout *(Planned — `VISION-2`)*

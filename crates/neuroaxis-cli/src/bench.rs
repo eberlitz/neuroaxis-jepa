@@ -4453,3 +4453,396 @@ pub(crate) fn run_m85_bench_cli(args: &[String]) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// One IntPhys 2 `metadata.csv` row needed for paired violation-of-expectation scoring (`M91`).
+#[derive(Debug, Clone, PartialEq)]
+struct IntPhys2Video {
+    scene: String,
+    file_name: String,
+    /// `condition` with the official sub-variants folded (`immutability_texture` → `immutability`).
+    principle: String,
+    /// Pair index from `type` (`1_Possible` ↔ `1_Impossible`).
+    pair: String,
+    impossible: bool,
+    difficulty: String,
+    camera: String,
+}
+
+fn parse_intphys2_metadata(text: &str) -> Result<Vec<IntPhys2Video>, String> {
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines
+        .next()
+        .ok_or("empty metadata.csv")?
+        .split(',')
+        .map(str::trim)
+        .collect();
+    let col = |name: &str| {
+        header
+            .iter()
+            .position(|h| *h == name)
+            .ok_or_else(|| format!("metadata.csv missing column '{name}'"))
+    };
+    let (c_scene, c_file, c_cond, c_type) =
+        (col("SceneIndex")?, col("file_name")?, col("condition")?, col("type")?);
+    let (c_diff, c_cam) = (col("Difficulty")?, col("Camera")?);
+    let mut out = Vec::new();
+    for (i, line) in lines.enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = line.split(',').map(str::trim).collect();
+        let get = |c: usize| {
+            f.get(c)
+                .copied()
+                .ok_or_else(|| format!("metadata.csv line {}: too few columns", i + 2))
+        };
+        let ty = get(c_type)?;
+        let (pair, kind) = ty
+            .split_once('_')
+            .ok_or_else(|| format!("metadata.csv line {}: bad type '{ty}'", i + 2))?;
+        let impossible = match kind {
+            "Impossible" => true,
+            "Possible" => false,
+            other => return Err(format!("metadata.csv line {}: bad type kind '{other}'", i + 2)),
+        };
+        let cond = get(c_cond)?;
+        out.push(IntPhys2Video {
+            scene: get(c_scene)?.to_string(),
+            file_name: get(c_file)?.to_string(),
+            principle: cond.split('_').next().unwrap_or(cond).to_string(),
+            pair: pair.to_string(),
+            impossible,
+            difficulty: get(c_diff)?.to_string(),
+            camera: get(c_cam)?.to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// Paired relative VoE score per matched `(scene, k)` pair: `1.0` when the `k_Impossible` clip is
+/// more surprising than `k_Possible`, `0.5` on ties, `0.0` otherwise. Pairs with a missing clip or
+/// score are skipped. Returns `(index of the possible clip, score)`.
+fn intphys2_pair_scores(videos: &[IntPhys2Video], surprise: &[Option<f32>]) -> Vec<(usize, f32)> {
+    let mut pairs: std::collections::BTreeMap<(&str, &str), [Option<usize>; 2]> =
+        std::collections::BTreeMap::new();
+    for (i, v) in videos.iter().enumerate() {
+        pairs.entry((&v.scene, &v.pair)).or_default()[usize::from(v.impossible)] = Some(i);
+    }
+    pairs
+        .values()
+        .filter_map(|&[p, q]| {
+            let (p, q) = (p?, q?);
+            let (sp, sq) = (surprise.get(p).copied().flatten()?, surprise.get(q).copied().flatten()?);
+            let score = if sq > sp { 1.0 } else if sq == sp { 0.5 } else { 0.0 };
+            Some((p, score))
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+struct VoeGroupAccuracy {
+    group: String,
+    pairs: usize,
+    accuracy_pct: f32,
+    /// 95% normal-approximation half-width (pre-registered "above chance" rule, `D-085`).
+    ci95_pct: f32,
+}
+
+/// Overall, per-principle, per-difficulty and per-camera paired accuracy (BTreeMap → stable order).
+fn intphys2_group_accuracy(videos: &[IntPhys2Video], scores: &[(usize, f32)]) -> Vec<VoeGroupAccuracy> {
+    let mut acc: std::collections::BTreeMap<String, (usize, f32)> = std::collections::BTreeMap::new();
+    for &(p, s) in scores {
+        let v = &videos[p];
+        for key in [
+            "ALL".to_string(),
+            format!("principle:{}", v.principle),
+            format!("difficulty:{}", v.difficulty),
+            format!("camera:{}", v.camera),
+        ] {
+            let e = acc.entry(key).or_default();
+            e.0 += 1;
+            e.1 += s;
+        }
+    }
+    acc.into_iter()
+        .map(|(group, (n, sum))| {
+            let p = sum / n.max(1) as f32;
+            VoeGroupAccuracy {
+                group,
+                pairs: n,
+                accuracy_pct: 100.0 * p,
+                ci95_pct: 100.0 * 1.96 * (p * (1.0 - p) / n.max(1) as f32).sqrt(),
+            }
+        })
+        .collect()
+}
+
+/// Decodes an MP4 into `VISION_INPUT_SIZE²` RGB frames at `fps` via the host `ffmpeg`.
+fn decode_video_frames(path: &Path, fps: usize) -> Result<Vec<neuroaxis_workspace::RgbImageFrame>, String> {
+    let sz = neuroaxis_workspace::VISION_INPUT_SIZE;
+    let out = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-vf", &format!("fps={fps},scale={sz}:{sz}"), "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])
+        .output()
+        .map_err(|e| format!("failed spawning ffmpeg (is it installed?): {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "ffmpeg failed on {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out
+        .stdout
+        .chunks_exact(sz * sz * 3)
+        .map(|c| neuroaxis_workspace::RgbImageFrame {
+            width: sz as u32,
+            height: sz as u32,
+            rgb: c.to_vec(),
+        })
+        .collect())
+}
+
+#[derive(Debug, serde::Serialize)]
+struct M91ArmReport {
+    arm: String,
+    groups: Vec<VoeGroupAccuracy>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct M91Report {
+    split: String,
+    fps: usize,
+    vision_bind: bool,
+    videos_scored: usize,
+    videos_failed: usize,
+    frozen_checkpoints_unchanged: bool,
+    arms: Vec<M91ArmReport>,
+}
+
+/// Milestone 91 (`DATA-5`, `R-182`): zero-shot IntPhys 2 violation-of-expectation probe.
+///
+/// Eval-only and read-only: frames are encoded by the frozen `NeuralVisionEncoder` (optionally
+/// `VisionBind`-blended), every 4-frame window goes through the frozen `TemporalVisionEncoder`
+/// (no action), and surprise is `1 - cos(pred_next_z, z_{t+4})`. A copy-last control
+/// (`1 - cos(z_{t+3}, z_{t+4})`) separates predictor skill from raw visual change. No session is
+/// opened and no weights are written; checkpoint bytes are compared before/after.
+pub(crate) fn run_m91_bench_cli(args: &[String]) -> Result<(), String> {
+    use neuroaxis_core::cosine_similarity;
+    use neuroaxis_workspace::{NeuralPerceptualEncoders, TemporalVisionEncoder, VIDEO_CLIP_FRAMES};
+
+    let split = parse_string_flag(args, "--split")?.unwrap_or_else(|| "Main".to_string());
+    let fps = parse_usize_flag(args, "--fps", 15)?.max(1);
+    let max_scenes = parse_usize_flag(args, "--max-scenes", usize::MAX)?;
+    let use_vision_bind = args.iter().any(|a| a == "--vision-bind");
+    let json_out = parse_optional_path_flag(args, "--json")?;
+
+    let data_root = default_data_root();
+    let split_dir = data_root.join("eval").join("intphys2").join(&split);
+    let meta_path = split_dir.join("metadata.csv");
+    let meta = fs::read_to_string(&meta_path).map_err(|e| {
+        format!("read {}: {e} (run scripts/download_intphys2.sh first)", meta_path.display())
+    })?;
+    let mut videos = parse_intphys2_metadata(&meta)?;
+    let mut kept_scenes: Vec<String> = Vec::new();
+    videos.retain(|v| {
+        if kept_scenes.contains(&v.scene) {
+            return true;
+        }
+        if kept_scenes.len() < max_scenes {
+            kept_scenes.push(v.scene.clone());
+            return true;
+        }
+        false
+    });
+
+    let dim = DEFAULT_CONCEPT_DIM;
+    let ckpt_dir = data_root.join("checkpoints");
+    let vis_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", dim));
+    let temp_ckpt = ckpt_dir.join(ckpt_name("temporal_vision", dim));
+    let read_ckpts = || -> Result<(Vec<u8>, Vec<u8>), String> {
+        Ok((
+            fs::read(&vis_ckpt).map_err(|e| format!("missing frozen '{}': {e}", vis_ckpt.display()))?,
+            fs::read(&temp_ckpt).map_err(|e| format!("missing frozen '{}': {e}", temp_ckpt.display()))?,
+        ))
+    };
+    let ckpt_bytes_before = read_ckpts()?;
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let encoders = NeuralPerceptualEncoders::load_from_checkpoint_dir(&ckpt_dir, dim, &gpu_device);
+    if !encoders.has_vision() {
+        return Err(format!("failed loading '{}'", vis_ckpt.display()));
+    }
+    if use_vision_bind && !encoders.has_vision_bind() {
+        return Err("--vision-bind requested but vision_bind checkpoint is missing".to_string());
+    }
+    let infer_device = encoders.device().clone();
+    let temporal = TemporalVisionEncoder::new(dim, &infer_device)
+        .load_checkpoint(&temp_ckpt)
+        .map_err(|e| format!("failed loading temporal_vision: {e}"))?
+        .valid()
+        .to_device(&infer_device);
+
+    // Per video: [learned_max, learned_mean, copy_last_max, copy_last_mean].
+    let mut surprise: Vec<[Option<f32>; 4]> = vec![[None; 4]; videos.len()];
+    let mut failed = 0usize;
+    let t0 = Instant::now();
+    for (vi, v) in videos.iter().enumerate() {
+        let frames = match decode_video_frames(&split_dir.join(&v.file_name), fps) {
+            Ok(f) if f.len() > VIDEO_CLIP_FRAMES => f,
+            Ok(f) => {
+                eprintln!("[m91] skip {}: only {} frames", v.file_name, f.len());
+                failed += 1;
+                continue;
+            }
+            Err(e) => {
+                eprintln!("[m91] skip {}: {e}", v.file_name);
+                failed += 1;
+                continue;
+            }
+        };
+        let zs: Vec<Vec<f32>> = if use_vision_bind {
+            frames
+                .iter()
+                .map(|f| encoders.encode_rgb_frame(f).map_err(|e| e.to_string())?.ok_or("vision encoder unavailable".to_string()))
+                .collect::<Result<_, _>>()?
+        } else {
+            let mut zs = Vec::with_capacity(frames.len());
+            for chunk in frames.chunks(64) {
+                zs.extend(
+                    encoders
+                        .encode_rgb_batch(chunk)
+                        .map_err(|e| e.to_string())?
+                        .ok_or("vision encoder unavailable")?,
+                );
+            }
+            zs
+        };
+
+        let n_win = zs.len() - VIDEO_CLIP_FRAMES;
+        let mut flat = Vec::with_capacity(n_win * VIDEO_CLIP_FRAMES * dim);
+        for w in 0..n_win {
+            for z in &zs[w..w + VIDEO_CLIP_FRAMES] {
+                flat.extend_from_slice(z);
+            }
+        }
+        let x = Tensor::<3>::from_data(TensorData::new(flat, [n_win, VIDEO_CLIP_FRAMES, dim]), &infer_device);
+        let (_, _, pred) = temporal.forward_clip(x, None);
+        let pred = pred
+            .try_into_data()
+            .map_err(|e| format!("read pred_next_z: {e}"))?
+            .try_to_vec::<f32>()
+            .map_err(|e| format!("vec pred_next_z: {e}"))?;
+        let learned: Vec<f32> = (0..n_win)
+            .map(|w| 1.0 - cosine_similarity(&pred[w * dim..(w + 1) * dim], &zs[w + VIDEO_CLIP_FRAMES]))
+            .collect();
+        let copy_last: Vec<f32> = (0..n_win)
+            .map(|w| 1.0 - cosine_similarity(&zs[w + VIDEO_CLIP_FRAMES - 1], &zs[w + VIDEO_CLIP_FRAMES]))
+            .collect();
+        let max = |s: &[f32]| s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mean = |s: &[f32]| s.iter().sum::<f32>() / s.len() as f32;
+        surprise[vi] = [
+            Some(max(&learned)),
+            Some(mean(&learned)),
+            Some(max(&copy_last)),
+            Some(mean(&copy_last)),
+        ]
+        .map(|s| s.filter(|x| x.is_finite()));
+        if (vi + 1) % 50 == 0 {
+            println!("[m91] {}/{} videos ({:.1}s)", vi + 1, videos.len(), t0.elapsed().as_secs_f32());
+        }
+    }
+
+    let frozen_checkpoints_unchanged = read_ckpts()? == ckpt_bytes_before;
+    let arm_names = ["temporal_pred_max", "temporal_pred_mean", "copy_last_max", "copy_last_mean"];
+    let arms: Vec<M91ArmReport> = arm_names
+        .iter()
+        .enumerate()
+        .map(|(a, name)| {
+            let s: Vec<Option<f32>> = surprise.iter().map(|row| row[a]).collect();
+            M91ArmReport {
+                arm: (*name).to_string(),
+                groups: intphys2_group_accuracy(&videos, &intphys2_pair_scores(&videos, &s)),
+            }
+        })
+        .collect();
+    let report = M91Report {
+        split,
+        fps,
+        vision_bind: use_vision_bind,
+        videos_scored: videos.len() - failed,
+        videos_failed: failed,
+        frozen_checkpoints_unchanged,
+        arms,
+    };
+
+    println!("=== M91 IntPhys 2 Surprise Probe (split={}, fps={}, vision_bind={}) ===", report.split, report.fps, report.vision_bind);
+    println!("Reference: chance 50.0% | V-JEPA 2 ~57.5% | humans ~92-96% (R-182)");
+    println!(
+        "Videos scored {} / failed {} | frozen checkpoints unchanged: {} | {:.1}s",
+        report.videos_scored,
+        report.videos_failed,
+        report.frozen_checkpoints_unchanged,
+        t0.elapsed().as_secs_f32()
+    );
+    for arm in &report.arms {
+        println!("\n[{}]", arm.arm);
+        for g in &arm.groups {
+            println!("  {:<26} pairs={:<4} acc={:>5.1}% ± {:.1}", g.group, g.pairs, g.accuracy_pct, g.ci95_pct);
+        }
+    }
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+        }
+        let body = serde_json::to_string_pretty(&report).map_err(|e| format!("serialize M91 report: {e}"))?;
+        fs::write(&out_path, body).map_err(|e| format!("write {}: {e}", out_path.display()))?;
+        println!("Wrote M91 benchmark JSON to {}", out_path.display());
+    }
+    if !report.frozen_checkpoints_unchanged {
+        return Err("frozen checkpoint bytes changed during M91 probe".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod m91_tests {
+    use super::*;
+
+    const META: &str = "SceneIndex,name,file_name,game_name,condition,env,type,occluder,Difficulty,Camera\n\
+0,a,Videos/a.mp4,G,solidity,E,1_Possible,None,Easy,Fixed\n\
+0,b,Videos/b.mp4,G,solidity,E,1_Impossible,None,Easy,Fixed\n\
+0,c,Videos/c.mp4,G,solidity,E,2_Impossible,None,Easy,Fixed\n\
+0,d,Videos/d.mp4,G,solidity,E,2_Possible,None,Easy,Fixed\n\
+1,e,Videos/e.mp4,G,immutability_texture,E,1_Possible,None,Hard,Moving\n\
+1,f,Videos/f.mp4,G,immutability_texture,E,1_Impossible,None,Hard,Moving\n";
+
+    #[test]
+    fn m91_parses_metadata_and_folds_principles() {
+        let v = parse_intphys2_metadata(META).expect("parse");
+        assert_eq!(v.len(), 6);
+        assert_eq!(v[1].pair, "1");
+        assert!(v[1].impossible && !v[0].impossible);
+        assert_eq!(v[4].principle, "immutability");
+        assert!(parse_intphys2_metadata("SceneIndex,file_name\n0,x").is_err());
+    }
+
+    #[test]
+    fn m91_pairs_match_by_scene_and_index_with_ties_and_missing() {
+        let v = parse_intphys2_metadata(META).expect("parse");
+        // scene0 pair1 correct, scene0 pair2 wrong, scene1 pair1 tie.
+        let s = [Some(0.1), Some(0.9), Some(0.2), Some(0.8), Some(0.5), Some(0.5)];
+        let scores = intphys2_pair_scores(&v, &s);
+        assert_eq!(scores, vec![(0, 1.0), (3, 0.0), (4, 0.5)]);
+        let groups = intphys2_group_accuracy(&v, &scores);
+        let get = |g: &str| groups.iter().find(|x| x.group == g).map(|x| (x.pairs, x.accuracy_pct));
+        assert_eq!(get("ALL"), Some((3, 50.0)));
+        assert_eq!(get("principle:solidity"), Some((2, 50.0)));
+        assert_eq!(get("camera:Moving"), Some((1, 50.0)));
+        // A missing score drops only its pair.
+        let s2 = [Some(0.1), None, Some(0.2), Some(0.8), Some(0.5), Some(0.5)];
+        assert_eq!(intphys2_pair_scores(&v, &s2).len(), 2);
+    }
+}
