@@ -51,7 +51,7 @@
 | `M86` | Localized remask from parsed proposal (CDC-style) | `CODE-3` | Code |
 | `M87` | Trained expressive prosody in `NeuralVoice` | `AUDIO-3` | Audio |
 | `M88` | Speaker-conditioned synthesis & consented imitation | `AUDIO-4` | Audio |
-| `M89` | LLM-delegation harness + Lemonade amplification benchmark | coordinator track | Bridges |
+| `M89` | *(optional — deferred to end)* LLM-delegation harness + Lemonade amplification benchmark | coordinator track | Bridges |
 | `M90` | *(optional — deferred to end)* Distributed online learning (filtered discovery sharing) | coordinator track | Deployment |
 | `M91` | IntPhys 2 surprise probe | `DATA-5` | Eval |
 | `M92` | Plane-3 visual detail bypass + reference dropout | `VISION-2` | Vision |
@@ -327,7 +327,7 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 
 ## Phase 16: Bridges, Distribution, Eval & Imagination Extensions (`M89`–`M96`)
 
-### Milestone 89 — LLM-Delegation Harness + Lemonade Small-LLM Amplification Benchmark *(Planned — decoupled)*
+### Milestone 89 — *(optional — deferred to end)* LLM-Delegation Harness + Lemonade Small-LLM Amplification Benchmark *(decoupled)*
 - **Why:** Measure whether `neuroaxis` can *know when it does not know* and hand a query to a small local LLM, without the core ever depending on one (invariant 2). `SelfModel` already provides calibrated uncertainty (`Type-2 AUROC 0.872`, `ECE 0.058`, M62 Probe 6).
 - **Step 0:** `LlmTalkerBridge` does not exist in code (only the `AgentBridge` output-channel enum, `neuroaxis-core/src/lib.rs:1046`); verify the Lemonade endpoint (`http://localhost:13305`) and its model list; record `neuroaxis` alone vs the small LLM alone on Suite J / frontier MCQ and `LongMemEval`.
 - **Scope:** a decoupled bridge (separate crate/feature, off by default, local endpoint only) routing a query when `SelfModel` confidence `<` a threshold **pre-registered after Step 0**; delegated answers are provenance-tagged, never written to memory without corroboration/quarantine; benchmark arms: `neuroaxis`, LLM, `neuroaxis`+LLM (delegated), always-LLM, random-routing control. No LLM output enters the cognitive loop, JEPA predictor, or specialists.
