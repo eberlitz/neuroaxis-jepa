@@ -652,3 +652,26 @@
   - **Suite J Sub-Benchmarks & In-Ontology Coverage:** `CSQA=27.4% -> 27.3% (-0.1 pp)`, `WinoG=51.8% -> 51.6% (-0.2 pp)`, `ARC-E=41.1% -> 40.9% (-0.2 pp)`, `MMLU-Pro=10.7% -> 10.6% (-0.1 pp)`, `Macro=34.3% -> 34.2% (-0.0% diff summary)`. In-ontology coverage rose by **`+230` items** (`PIQA 1,762 -> 1,794`, `WinoG 532 -> 601`, `ARC-C 1,148 -> 1,151`, `MMLU-Pro 10,775 -> 10,901`).
   - **Backup / SHA-256:** `memory.cbor` `3f7ab6322fcc47bf8120883fa723630fd565fa446312c9eb56aeafa9fe7e448f` (backup `memory.cbor.pre_m74.bak` `a088c231f3a889af46d1514121fa299c5e6abb2bb2d52acbee1e84415f0bfdca`); frozen `.bpk` hashes unchanged.
 - **Verdict:** **PASS — Completed (Kept).** All pre-registered gate criteria met (`Composite 100.0`, no suite regresses, `SugarCrepe` `60.88%` non-negative, `PIQA` `55.4%` `+0.1 pp`, `VRAM_idx` `+0.0%` << `+10%`, `0` frozen `.bpk` writes). Note: `SugarCrepe` stayed flat because its evaluator does not yet consult symbolic graph relations; `README.md` leaderboard unchanged (rounded figures match).
+
+### D-TBD — M77: Reactive System-1-Only CPU Mode — Step 0 Baseline & Pre-Registered Gate *(2026-12-20)*
+- **Harness:** `cargo run --release --offline -p neuroaxis-workspace --example m77_step0 -- 10` runs only the CPU reflex loops (no `CognitiveEngine`, no `burn` `Device`) at `50 Hz` on scripted observations: `JEPA-1` MOSAIC (`Jepa1Runtime`, `Jepa1Config::default()`, 3 experts, the `demo jepa1` recipe) and the compiled-skill `System1Runtime` (the daemon's 8-demo `autonomic_guard` recipe). RSS by `/usr/bin/time -l`; GPU use by `vmmap` (AGX/IOGPU driver mappings). Host: Apple M1 (4P+4E), macOS, `rustc 1.98.1` (`stable` on this host is `1.82` and cannot build edition-2024 deps: use `cargo +1.98.1`).
+- **Two S1 runtimes exist:** `System1Runtime` is a `16→32 tanh→[5+3]` compiled-skill MLP (~700 params); the `857K`-active-param nervous system and the recorded `0.36–0.56 ms/tick` belong to `Jepa1Runtime`. Both are pure-CPU (no `burn` outside `#[cfg(test)]`); both are read-only awake.
+- **Results (3 × 10 s runs):**
+  | Metric | Step 0 |
+  |---|---|
+  | `JEPA-1` mean / max tick | `0.82–0.91 ms` / `4.0–23.0 ms` (`active_params = 857,312`, `total = 1,285,968`) |
+  | `JEPA-1` same Mac, `demo jepa1` (with concurrent `JEPA-2` Q&A) | `0.69–0.87 ms` mean (2 runs, 25 ticks each) |
+  | Compiled-skill S1 mean / max latency | `2.0–2.7 µs` / `28–78 µs` |
+  | Max RSS / peak footprint (harness) | `12.6 MiB` / `8.0 MiB` |
+  | Max RSS, full `neuroaxis-cli --help` | `9.7 MiB` |
+  | Binary size: harness / full `neuroaxis-cli` | `14.2 MiB` / `151.3 MiB` |
+  | GPU device created | **No**: `Metal.framework` is linked (via `neuroaxis-workspace`'s `burn` dep) but `0` AGX/IOGPU driver mappings at runtime |
+  | Weights changed awake | No (both checksums unchanged) |
+  | NMIs from the scripted lateral drift | `0` (both runtimes): the script does not trip any NMI |
+- **Readings:** the M1 mean tick (`0.82–0.91 ms`) is above the recorded Strix Halo `0.36–0.56 ms`, but the in-repo `demo jepa1` gives the same range on this Mac, so the gap is the host (low-duty threads likely land on E-cores), not the reactive setup. No GPU device is created and RSS is ~13 MiB, so **no crate split is needed**: `reactive` can be a `neuroaxis-cli` subcommand. Gaps confirmed: neither `MosaicExpertBank` nor `S1SkillBank` is persisted in `data/sessions/live/` (both have `save_json`/`load_json`), and the NMI gate needs a calibrated pain/overload/surprise script (`demo jepa1` Act 3 is the reference).
+- **Pre-registered M77 gate (same host, same harness method):**
+  - `JEPA-1` mean tick `<= 1.0 ms` (the existing `neuroaxis-mujoco` test bound; Step 0 worst `0.91 ms`); compiled-skill mean `<= 5 µs`.
+  - Max RSS of `neuroaxis-cli reactive` `<= 32 MiB` (2.5× Step 0, to cover loading skill banks).
+  - `0` AGX/IOGPU mappings (macOS) / no `/dev/dri` render node opened (Linux) during a run.
+  - `>= 1` NMI on each of pain, overload and surprise scripted cases; `0` NMIs on the clean cruise script.
+  - `0` weight writes (bank checksums unchanged across the run).
