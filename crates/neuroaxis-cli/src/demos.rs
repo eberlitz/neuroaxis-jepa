@@ -2859,6 +2859,7 @@ pub(crate) fn run_vocoder_demo(args: &[String]) -> Result<(), String> {
 /// and Active Inference Compiler-Guided Inpainting (`rustc` + `python3`).
 pub(crate) fn run_code_synth_demo(args: &[String]) -> Result<(), String> {
     let mut data_root = default_data_root();
+    let mut ckpt_dir_override: Option<PathBuf> = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -2868,6 +2869,12 @@ pub(crate) fn run_code_synth_demo(args: &[String]) -> Result<(), String> {
                     data_root = PathBuf::from(v);
                 }
             }
+            "--ckpt-dir" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    ckpt_dir_override = Some(PathBuf::from(v));
+                }
+            }
             other => return Err(format!("unknown option for code-synth-demo: '{other}'")),
         }
         i += 1;
@@ -2875,6 +2882,7 @@ pub(crate) fn run_code_synth_demo(args: &[String]) -> Result<(), String> {
 
     let dim = DEFAULT_CONCEPT_DIM;
     let ckpt_dir = data_root.join("checkpoints");
+    let voc_ckpt_dir = ckpt_dir_override.as_deref().unwrap_or(&ckpt_dir);
     let infer_dev = Device::default().without_autodiff();
     println!("=== Milestone 58b: Whole-Body ExprBody CodeVocoder & Zero-Hint Auto-Localized Repair Demo ===");
 
@@ -2915,7 +2923,7 @@ pub(crate) fn run_code_synth_demo(args: &[String]) -> Result<(), String> {
 
     let mut pipe = neuroaxis_workspace::CodeVocoderPipeline::load_from_dir(
         neuroaxis_workspace::CodeVocoderPipelineConfig::default(),
-        &ckpt_dir,
+        voc_ckpt_dir,
         dim,
         infer_dev.clone(),
     )

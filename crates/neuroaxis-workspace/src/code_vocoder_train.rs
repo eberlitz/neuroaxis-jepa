@@ -14,7 +14,7 @@
 //!   best checkpoint.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use burn::grad_clipping::GradientClippingConfig;
@@ -24,10 +24,10 @@ use burn::tensor::{FloatDType, Int, TensorData, activation};
 use neuroaxis_core::{DEFAULT_CONCEPT_DIM, l2_normalize};
 use neuroaxis_grounding::{
     BPE_COPY_BASE_ID, BPE_DEFAULT_VOCAB_SIZE, BPE_EOS_ID, BPE_MASK_ID, BPE_MAX_COPY_SLOTS,
-    BPE_PAD_ID, ByteBpeTokenizer, CodeLang, ContextualTextConfig, ContextualTextEncoder,
-    TextVocoder, TextVocoderConfig, VOCODER_BLOCK_SIZE, VOCODER_COND_DIM, VOCODER_INTENT_CODE,
+    BPE_PAD_ID, ByteBpeTokenizer, ContextualTextConfig, ContextualTextEncoder, TextVocoder,
+    TextVocoderConfig, VOCODER_BLOCK_SIZE, VOCODER_COND_DIM, VOCODER_INTENT_CODE,
     VOCODER_LANG_CODE, VOCODER_MAX_COPY_SLOTS, VOCODER_MAX_SEQ_LEN, VOCODER_MAX_SLOTS,
-    VocoderOptimizerKind, build_vocoder_cond_vec, canonicalize_code_goal,
+    VocoderOptimizerKind, build_vocoder_cond_vec, canonicalize_code_goal_for_lang,
 };
 use neuroaxis_memory::AssociativeMemory;
 
@@ -50,6 +50,15 @@ pub struct CodeVocoderTrainConfig {
     pub seed: u64,
     pub warm_start: bool,
     pub optimizer: VocoderOptimizerKind,
+    /// Milestone 85: enable polyglot 7-language training + Rosetta Code (GFDL-1.2) slice.
+    pub polyglot: bool,
+    /// Optional output directory for `code_vocoder_{dim}d.bpk` & `code_vocoder_bpe.json`
+    /// (defaults to `ckpt_dir`; set for isolated Arm A/B or research-tier checkpoints).
+    pub out_dir: Option<PathBuf>,
+    /// Optional path to `data/train/polyglot_code/rosetta_code.jsonl`.
+    pub rosetta_path: Option<PathBuf>,
+    /// Number of procedural polyglot `ExprBody` samples per language when `polyglot = true`.
+    pub polyglot_samples_per_lang: usize,
 }
 
 impl Default for CodeVocoderTrainConfig {
@@ -64,6 +73,10 @@ impl Default for CodeVocoderTrainConfig {
             seed: 58,
             warm_start: false,
             optimizer: VocoderOptimizerKind::default(),
+            polyglot: false,
+            out_dir: None,
+            rosetta_path: None,
+            polyglot_samples_per_lang: 4_000,
         }
     }
 }
@@ -139,14 +152,14 @@ impl QuantizedSlots {
     }
 }
 
-struct RawCodeDoc {
-    lang: CodeLang,
-    goal: String,
-    code: String,
+pub struct RawCodeDoc {
+    pub lang_id: String,
+    pub goal: String,
+    pub code: String,
     /// Optional `(head, body, tail)` decomposition for exact `ExprBody` whole-body canvas training.
-    body_parts: Option<(String, String, String)>,
-    symbols: Vec<String>,
-    cond: [f32; VOCODER_COND_DIM],
+    pub body_parts: Option<(String, String, String)>,
+    pub symbols: Vec<String>,
+    pub cond: [f32; VOCODER_COND_DIM],
 }
 
 #[derive(Clone)]
@@ -162,7 +175,7 @@ struct CodeBlockSample {
 }
 
 #[inline]
-fn splitmix64_next(state: &mut u64) -> u64 {
+pub(crate) fn splitmix64_next(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -252,7 +265,7 @@ fn harvest_local_code_shards(workspace_root: &Path) -> Vec<RawCodeDoc> {
                         let code = block.join("\n");
                         if code.len() <= 360 {
                             out.push(RawCodeDoc {
-                                lang: CodeLang::Rust,
+                                lang_id: "rust".to_string(),
                                 goal: format!("Rust helper function: {trim}"),
                                 code,
                                 body_parts: None,
@@ -298,7 +311,7 @@ fn harvest_local_code_shards(workspace_root: &Path) -> Vec<RawCodeDoc> {
                         let code = block.join("\n");
                         if code.len() <= 360 {
                             out.push(RawCodeDoc {
-                                lang: CodeLang::Python,
+                                lang_id: "python".to_string(),
                                 goal: format!("Python helper function: {trim}"),
                                 code,
                                 body_parts: None,
@@ -877,7 +890,11 @@ fn build_procedural_code_docs(count: usize, seed: u64) -> Vec<RawCodeDoc> {
         let code = format!("{head}{body}{tail}");
         let goal = format!("{domain_ctx}{opener}{goal}");
         out.push(RawCodeDoc {
-            lang: if is_rust { CodeLang::Rust } else { CodeLang::Python },
+            lang_id: if is_rust {
+                "rust".to_string()
+            } else {
+                "python".to_string()
+            },
             goal,
             code,
             body_parts: Some((head, body, tail)),
@@ -1030,16 +1047,45 @@ pub fn train_code_vocoder(
         WorkspaceModel::new(&WorkspaceConfig::core_v3(cfg.dim), &infer_dev)
     };
 
-    // 2. Assemble leak-free Rust/Python training corpus.
+    // 2. Assemble leak-free training corpus (Rust/Python control OR M85 polyglot + replay).
+    let out_dir = cfg.out_dir.as_deref().unwrap_or(ckpt_dir);
+    let _ = fs::create_dir_all(out_dir);
     let mut docs = harvest_local_code_shards(workspace_root);
     let n_local = docs.len();
     docs.extend(build_procedural_code_docs(
         cfg.num_procedural_samples,
         cfg.seed,
     ));
+    if cfg.polyglot {
+        let dedup = crate::code_vocoder_polyglot::EvalDedupIndex::from_m85_eval();
+        let poly_docs = crate::code_vocoder_polyglot::build_polyglot_procedural_docs(
+            cfg.polyglot_samples_per_lang,
+            cfg.seed,
+            &dedup,
+        );
+        let n_poly = poly_docs.len();
+        docs.extend(poly_docs);
+        if let Some(ref rosetta_p) = cfg.rosetta_path {
+            let (rdocs, rstats) = crate::code_vocoder_polyglot::load_rosetta_code_docs(
+                rosetta_p,
+                None,
+                &dedup,
+            );
+            println!(
+                "[M85 Data] Rosetta Code (GFDL-1.2): loaded={} dropped_dedup={} dropped_len={} per_lang={:?}",
+                rstats.loaded, rstats.dropped_dedup, rstats.dropped_len, rstats.per_lang
+            );
+            docs.extend(rdocs);
+        }
+        println!(
+            "[M85 Data] polyglot enabled: {} procedural polyglot docs added ({} total docs)",
+            n_poly,
+            docs.len()
+        );
+    }
     if docs.len() < cfg.batch_size {
         return Err(WorkspaceError::Store(format!(
-            "insufficient M58b code training docs ({})",
+            "insufficient M58b/M85 code training docs ({})",
             docs.len()
         )));
     }
@@ -1047,8 +1093,8 @@ pub fn train_code_vocoder(
 
     // 3. Load existing BPE on `--warm-start` (preserving exact token IDs!) or train fresh BPE.
     let bpe_t0 = Instant::now();
-    let bpe_path = ckpt_dir.join("code_vocoder_bpe.json");
-    let ckpt_path = ckpt_dir.join(format!("code_vocoder_{}d.bpk", cfg.dim));
+    let bpe_path = out_dir.join("code_vocoder_bpe.json");
+    let ckpt_path = out_dir.join(format!("code_vocoder_{}d.bpk", cfg.dim));
     let can_warm_start = cfg.warm_start && bpe_path.is_file() && ckpt_path.is_file();
     let bpe = if can_warm_start {
         let loaded = ByteBpeTokenizer::load_json(&bpe_path)
@@ -1070,7 +1116,11 @@ pub fn train_code_vocoder(
                 bpe_texts.push(d.code.clone());
             }
         }
-        let grammar_seed = " + - * / % < <= > >= == != && || and or not abs min max i32 i64 usize f32 f64 bool int float str 0 1 2 3 10 0.0 1.0 true false True False -> : { } ( ) , . return if else def pub fn \n    ";
+        let grammar_seed = if cfg.polyglot {
+            " + - * / % < <= > >= == != === && || and or not abs min max i32 i64 usize f32 f64 bool int float str number boolean string 0 1 2 3 10 100 0.0 1.0 true false True False -> : ; ? { } ( ) , . \" return if else def pub fn func function export const let div span p section article header footer nav button li class id color background display padding margin width height gap position overflow flex grid block auto hidden relative absolute red blue white black px rem \n    "
+        } else {
+            " + - * / % < <= > >= == != && || and or not abs min max i32 i64 usize f32 f64 bool int float str 0 1 2 3 10 0.0 1.0 true false True False -> : { } ( ) , . return if else def pub fn \n    "
+        };
         for _ in 0..160 {
             bpe_texts.push(grammar_seed.to_string());
         }
@@ -1098,7 +1148,7 @@ pub fn train_code_vocoder(
     let lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
     let canon_goals: Vec<String> = docs
         .iter()
-        .map(|d| canonicalize_code_goal(d.lang, &d.goal, &d.symbols))
+        .map(|d| canonicalize_code_goal_for_lang(&d.lang_id, &d.goal, &d.symbols))
         .collect();
     let slot_items: Vec<(&str, Option<&[Vec<f32>]>)> =
         canon_goals.iter().map(|g| (g.as_str(), None)).collect();
@@ -1917,10 +1967,10 @@ mod tests {
         let mut py_has_lhs = false;
 
         for (i, d) in docs.iter().enumerate() {
-            let is_rust = d.lang == CodeLang::Rust;
+            let is_rust = d.lang_id == "rust";
             let fam = (i / 2) % 20;
             let bucket = fam * 2 + if is_rust { 0 } else { 1 };
-            let cg = canonicalize_code_goal(d.lang, &d.goal, &d.symbols);
+            let cg = canonicalize_code_goal_for_lang(&d.lang_id, &d.goal, &d.symbols);
             goals_by_fam_lang[bucket].insert(cg);
             if let Some(first_sym) = d.symbols.first() {
                 if is_rust {

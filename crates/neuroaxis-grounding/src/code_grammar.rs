@@ -128,7 +128,9 @@ pub fn is_valid_expr_body_surface_with_spec(spec: &CodeLangSpec, surface: &str) 
                 c,
                 '+' | '-' | '*' | '/' | '%' | '<' | '>' | '=' | '!' | '&' | '|' | '(' | ')' | '{'
                     | '}' | ',' | ':' | '.'
-            )
+            ) || (matches!(spec.id.as_str(), "typescript" | "javascript" | "go")
+                && matches!(c, ';' | '?'))
+                || (spec.parse_only && matches!(c, ';' | '"' | '#' | '\''))
         })
     {
         return true;
@@ -270,9 +272,16 @@ pub fn compile_ast_template_with_spec(
     let mut cursor = 0usize;
     while cursor < template_src.len() {
         let rest = &template_src[cursor..];
-        let next_hole = rest.find("/*HOLE:");
+        let next_c_hole = rest.find("/*HOLE:").map(|p| (p, 7usize, "*/", 2usize));
+        let next_html_hole = rest.find("<!--HOLE:").map(|p| (p, 9usize, "-->", 3usize));
+        let next_hole = match (next_c_hole, next_html_hole) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         match next_hole {
-            Some(rel_start) => {
+            Some((rel_start, open_len, close_tok, close_len)) => {
                 if rel_start > 0 {
                     let chunk = &rest[..rel_start];
                     let enc = bpe.encode_with_copy_spans(chunk, symbol_table);
@@ -282,9 +291,9 @@ pub fn compile_ast_template_with_spec(
                         seq_allowed.push(None);
                     }
                 }
-                let after_open = &rest[rel_start + 7..];
-                let Some(rel_end) = after_open.find("*/") else {
-                    return Err("unclosed /*HOLE:...*/ marker in template".to_string());
+                let after_open = &rest[rel_start + open_len..];
+                let Some(rel_end) = after_open.find(close_tok) else {
+                    return Err("unclosed /*HOLE:...*/ or <!--HOLE:...--> marker in template".to_string());
                 };
                 let tag = &after_open[..rel_end];
                 let (kind, hole_len) = parse_hole_marker(tag)
@@ -351,7 +360,7 @@ pub fn compile_ast_template_with_spec(
                     seq_is_hole.push(true);
                     seq_allowed.push(Some(allowed));
                 }
-                cursor += rel_start + 7 + rel_end + 2;
+                cursor += rel_start + open_len + rel_end + close_len;
             }
             None => {
                 let enc = bpe.encode_with_copy_spans(rest, symbol_table);
@@ -738,7 +747,14 @@ pub fn auto_mask_failing_line(
 ///   exact verbatim identifiers in `[COPY_0..7]`.
 /// - Prefixes the target language (`"Rust: "` or `"Python: "`) so language-specific syntax
 ///   (e.g. Rust `if ... { ... } else { ... }` vs Python `... if ... else ...`) is unambiguous.
-pub fn canonicalize_code_goal(lang: CodeLang, goal: &str, symbol_table: &[String]) -> String {
+///
+/// Language-agnostic α-canonicalization of a code goal string for any M70 `lang_id`.
+/// Maps `symbol_table[k] -> arg_k` and prefixes the canonical language tag if absent.
+pub fn canonicalize_code_goal_for_lang(
+    lang_id: &str,
+    goal: &str,
+    symbol_table: &[String],
+) -> String {
     let mut out = goal.to_string();
     let mut order: Vec<usize> = (0..symbol_table.len().min(BPE_MAX_COPY_SLOTS))
         .filter(|&k| !symbol_table[k].is_empty())
@@ -754,16 +770,40 @@ pub fn canonicalize_code_goal(lang: CodeLang, goal: &str, symbol_table: &[String
         let placeholder = format!("arg_{k}");
         out = out.replace(sym.as_str(), &placeholder);
     }
-    let prefix = match lang {
-        CodeLang::Rust => "Rust: ",
-        CodeLang::Python => "Python: ",
+    let normalized = lang_id.trim().to_ascii_lowercase();
+    let prefix = match normalized.as_str() {
+        "rust" | "rs" => "Rust: ".to_string(),
+        "python" | "py" => "Python: ".to_string(),
+        "go" | "golang" => "Go: ".to_string(),
+        "typescript" | "ts" => "TypeScript: ".to_string(),
+        "javascript" | "js" | "mjs" => "JavaScript: ".to_string(),
+        "html" | "htm" => "HTML: ".to_string(),
+        "css" => "CSS: ".to_string(),
+        "" => String::new(),
+        other => format!("{other}: "),
     };
+    if prefix.is_empty() {
+        return out;
+    }
     let lower = out.to_ascii_lowercase();
-    if lower.starts_with("rust:") || lower.starts_with("python:") {
+    let prefix_lower = prefix.trim_end().to_ascii_lowercase();
+    if lower.starts_with(&prefix_lower)
+        || lower.starts_with("rust:")
+        || lower.starts_with("python:")
+        || lower.starts_with("go:")
+        || lower.starts_with("typescript:")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("html:")
+        || lower.starts_with("css:")
+    {
         out
     } else {
         format!("{prefix}{out}")
     }
+}
+
+pub fn canonicalize_code_goal(lang: CodeLang, goal: &str, symbol_table: &[String]) -> String {
+    canonicalize_code_goal_for_lang(lang.id(), goal, symbol_table)
 }
 
 /// Pure-Rust formal syntax & structural validator for scoped Rust / Python functions:

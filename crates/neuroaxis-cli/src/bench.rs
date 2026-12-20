@@ -4207,3 +4207,249 @@ pub fn run_prosody_bench_cli(args: &[String]) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Milestone 85 (`CODE-2`): 210-task (30/lang × 7) held-out polyglot `CodeVocoder` benchmark.
+pub(crate) fn run_m85_bench_cli(args: &[String]) -> Result<(), String> {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let mut data_root = default_data_root();
+    let mut ckpt_dir_override: Option<PathBuf> = None;
+    let mut baseline = false;
+    let mut json_out: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data-root" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    data_root = PathBuf::from(v);
+                }
+            }
+            "--ckpt-dir" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    ckpt_dir_override = Some(PathBuf::from(v));
+                }
+            }
+            "--baseline" => baseline = true,
+            "--json" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    json_out = Some(PathBuf::from(v));
+                }
+            }
+            other => return Err(format!("unknown option for bench m85: '{other}'")),
+        }
+        i += 1;
+    }
+
+    let dim = DEFAULT_CONCEPT_DIM;
+    let ckpt_dir = data_root.join("checkpoints");
+    let voc_ckpt_dir = ckpt_dir_override.as_deref().unwrap_or(&ckpt_dir);
+    let infer_dev = Device::default().without_autodiff();
+    let tasks = neuroaxis_workspace::build_m85_heldout_eval_tasks();
+    let dedup = neuroaxis_workspace::EvalDedupIndex::from_m85_eval();
+    let go_available = std::process::Command::new("go")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    println!(
+        "=== Milestone 85 (CODE-2): Polyglot CodeVocoder Benchmark (n={}, 30/lang x 7, baseline={}, go_exec={}) ===",
+        tasks.len(),
+        baseline,
+        go_available
+    );
+    println!("  voc_ckpt_dir: {}", voc_ckpt_dir.display());
+    println!("  dedup_blocked_eval_tasks: {}", dedup.eval_task_count());
+
+    let session_dir = data_root.join("sessions").join("live");
+    let memory = if let Some((mem, _)) = load_live_session(&session_dir)
+        .map_err(|e| format!("failed loading live session '{}': {e}", session_dir.display()))?
+    {
+        mem
+    } else {
+        let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", dim));
+        let (mem, _) = load_or_hydrate_cached_memory(
+            &data_root.join("cache"),
+            &grounding_ckpt,
+            DEFAULT_INTERACTIVE_CONCEPTS,
+            &infer_dev,
+        )
+        .map_err(|e| format!("failed hydrating cached memory: {e}"))?;
+        mem
+    };
+
+    let ctx_path = ckpt_dir.join(ckpt_name("contextual_text", dim));
+    let ctx_enc = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &infer_dev)
+        .load_checkpoint(&ctx_path)
+        .map_err(|e| format!("failed loading ContextualTextEncoder: {e}"))?;
+    let ws_v3_path = ckpt_dir.join(format!("workspace_jepa_v3_{dim}d.bpk"));
+    let ws_model = if ws_v3_path.is_file() {
+        WorkspaceModel::new(&WorkspaceConfig::core_v3(dim), &infer_dev)
+            .load_checkpoint(&ws_v3_path)
+            .map_err(|e| format!("failed loading Core v3: {e}"))?
+    } else {
+        WorkspaceModel::new(&WorkspaceConfig::compact(dim), &infer_dev)
+    };
+
+    let cfg_path = PathBuf::from("config/code_langs.json");
+    let registry = if cfg_path.is_file() {
+        neuroaxis_grounding::CodeLangRegistry::from_json_file(&cfg_path)
+            .map_err(|e| format!("failed loading {}: {e}", cfg_path.display()))?
+    } else {
+        neuroaxis_grounding::CodeLangRegistry::bootstrap()
+    };
+    let ts_val: Arc<dyn neuroaxis_grounding::ProposalValidator> =
+        Arc::new(neuroaxis_treesitter::TreeSitterValidator::new());
+    let verifier = neuroaxis_workspace::SandboxedCodeVerifier::new_from_specs(registry.specs());
+
+    let mut pipe = neuroaxis_workspace::CodeVocoderPipeline::load_from_dir(
+        neuroaxis_workspace::CodeVocoderPipelineConfig::default(),
+        voc_ckpt_dir,
+        dim,
+        infer_dev,
+    )
+    .map_err(|e| format!("failed loading CodeVocoder from {}: {e}", voc_ckpt_dir.display()))?
+    .with_verifier(verifier)
+    .with_proposal_validator(Some(Arc::clone(&ts_val)));
+
+    let t0 = Instant::now();
+    #[derive(Default, serde::Serialize)]
+    struct LangAgg {
+        total: usize,
+        syntax_valid: usize,
+        pass_r1: usize,
+        pass_r3: usize,
+        ms_sum: f64,
+        mode: String,
+    }
+    let mut by_lang: BTreeMap<String, LangAgg> = BTreeMap::new();
+
+    for task in &tasks {
+        let entry = by_lang.entry(task.lang_id.clone()).or_default();
+        entry.total += 1;
+        if entry.mode.is_empty() {
+            entry.mode = match task.lang_id.as_str() {
+                "rust" | "python" | "typescript" | "javascript" => "exec".to_string(),
+                "go" => if go_available { "exec" } else { "ts+oracle" }.to_string(),
+                _ => "parse_only".to_string(),
+            };
+        }
+        let outcome = pipe.synthesize_and_repair_with_spec(
+            &task.name,
+            &task.lang_id,
+            &task.goal,
+            &task.template_src,
+            &task.symbol_table,
+            &task.test_harness,
+            &memory,
+            &ctx_enc,
+            &ws_model,
+        );
+        match outcome {
+            Ok(out) => {
+                entry.ms_sum += out.mean_block_ms as f64;
+                let ts_ok = ts_val
+                    .validate_proposal(&task.lang_id, &out.final_code)
+                    .map(|spans| spans.is_empty())
+                    .unwrap_or(false);
+                let syn_ok = out.syntax_valid && ts_ok;
+                if syn_ok {
+                    entry.syntax_valid += 1;
+                }
+                let passed = match task.lang_id.as_str() {
+                    "rust" | "python" | "typescript" | "javascript" => out.compiled_and_passed,
+                    "go" => {
+                        if go_available {
+                            out.compiled_and_passed
+                        } else {
+                            let norm_out: String = out
+                                .synthesized_hole
+                                .chars()
+                                .filter(|c| !c.is_whitespace())
+                                .collect();
+                            let norm_ref: String =
+                                task.ref_body.chars().filter(|c| !c.is_whitespace()).collect();
+                            syn_ok && norm_out == norm_ref
+                        }
+                    }
+                    _ => {
+                        let req_ok = task
+                            .required_substrings
+                            .iter()
+                            .all(|s| out.final_code.contains(s));
+                        syn_ok && req_ok
+                    }
+                };
+                if passed {
+                    entry.pass_r3 += 1;
+                    if out.round1_passed
+                        || matches!(task.lang_id.as_str(), "html" | "css")
+                        || (task.lang_id == "go" && !go_available)
+                    {
+                        entry.pass_r1 += 1;
+                    }
+                }
+            }
+            Err(_) => {
+                // Unsupported/unencodable template counts as failure (0/1).
+            }
+        }
+    }
+
+    println!("\n  {:<12} | {:<10} | {:>5} | {:>7} | {:>7} | {:>7} | {:>7}", "Lang", "Mode", "N", "Syntax", "Pass@1", "Pass@3", "ms/blk");
+    println!("  {}", "-".repeat(72));
+    let mut tot_n = 0usize;
+    let mut tot_syn = 0usize;
+    let mut tot_r1 = 0usize;
+    let mut tot_r3 = 0usize;
+    for lang in neuroaxis_workspace::M85_LANGUAGES {
+        if let Some(a) = by_lang.get(*lang) {
+            tot_n += a.total;
+            tot_syn += a.syntax_valid;
+            tot_r1 += a.pass_r1;
+            tot_r3 += a.pass_r3;
+            let mean_ms = if a.total > 0 {
+                a.ms_sum / (a.total as f64)
+            } else {
+                0.0
+            };
+            println!(
+                "  {:<12} | {:<10} | {:>5} | {:>6.1}% | {:>6.1}% | {:>6.1}% | {:>7.2}",
+                lang,
+                a.mode,
+                a.total,
+                100.0 * (a.syntax_valid as f64) / (a.total.max(1) as f64),
+                100.0 * (a.pass_r1 as f64) / (a.total.max(1) as f64),
+                100.0 * (a.pass_r3 as f64) / (a.total.max(1) as f64),
+                mean_ms
+            );
+        }
+    }
+    println!("  {}", "-".repeat(72));
+    println!(
+        "  {:<12} | {:<10} | {:>5} | {:>6.1}% | {:>6.1}% | {:>6.1}% | ({:.1}s)",
+        "MACRO",
+        "all",
+        tot_n,
+        100.0 * (tot_syn as f64) / (tot_n.max(1) as f64),
+        100.0 * (tot_r1 as f64) / (tot_n.max(1) as f64),
+        100.0 * (tot_r3 as f64) / (tot_n.max(1) as f64),
+        t0.elapsed().as_secs_f64()
+    );
+
+    if let Some(path) = json_out {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let payload = serde_json::to_string_pretty(&by_lang)
+            .map_err(|e| format!("serialize m85 report: {e}"))?;
+        fs::write(&path, payload).map_err(|e| format!("write {}: {e}", path.display()))?;
+        println!("Wrote m85 bench report to {}", path.display());
+    }
+    Ok(())
+}

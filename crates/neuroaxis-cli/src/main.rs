@@ -117,6 +117,7 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
         "l3" => bench::run_l3_immersion_bench_cli(rest),
         "m64" => bench::run_m64_bench_cli(rest),
         "m66" => bench::run_m66_bench_cli(rest),
+        "m85" => bench::run_m85_bench_cli(rest),
         "m86" => bench::run_m86_bench_cli(rest),
         "speaker" => bench::run_speaker_bench_cli(rest),
         "prosody" => bench::run_prosody_bench_cli(rest),
@@ -243,6 +244,7 @@ fn print_bench_usage() {
     println!("  l3            M65 6-probe unsupervised L3 immersion & legacy table retirement");
     println!("  m64           M64 4-probe natural interface (TextVocoder, SpeechStream, NeuralVoice, Cam)");
     println!("  m66           M66 detached ImaginationRenderer trivial-baseline & Arm A/B benchmark");
+    println!("  m85           M85 210-task (30/lang x 7) held-out polyglot CodeVocoder benchmark");
     println!("  m86           M86 CDC-style localized proposal-validation remask benchmark");
     println!("  speaker       M79 Step-0 speaker-disjoint EER, closed-set top-1 & diarization purity");
     println!("  prosody       M80 pure-DSP YIN/GeMAPS prosody tap, arousal ordering & affect isolation");

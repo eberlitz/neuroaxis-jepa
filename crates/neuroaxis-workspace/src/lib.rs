@@ -4,6 +4,7 @@
 pub mod audio_spatial;
 pub mod camera;
 pub mod code_vocoder_pipeline;
+pub mod code_vocoder_polyglot;
 pub mod code_vocoder_train;
 pub mod curriculum_pt;
 pub mod daemon;
@@ -313,6 +314,11 @@ pub use code_vocoder_pipeline::{
     CodeVocoderPipelineStats, PendingCodeTask, SandboxedCodeVerifier, SandboxedVerifyResult,
 };
 pub use neuroaxis_grounding::{CodeLangRegistry, CodeLangSpec, ToolchainSpec};
+pub use code_vocoder_polyglot::{
+    EvalDedupIndex, M85_LANGUAGES, PolyglotEvalTask, RosettaLoadStats,
+    build_m85_heldout_eval_tasks, build_polyglot_procedural_docs, is_humaneval_or_multiple_name,
+    load_rosetta_code_docs,
+};
 pub use code_vocoder_train::{
     CodeVocoderTrainConfig, CodeVocoderTrainReport, train_code_vocoder,
 };

@@ -27,7 +27,8 @@ use neuroaxis_grounding::{
     BPE_COPY_BASE_ID, BPE_MAX_COPY_SLOTS, ByteBpeTokenizer, CodeLang, CodeLangRegistry,
     CodeLangSpec, CompiledAstTemplate, ContextualTextEncoder, ProposalValidator, TextVocoder,
     TextVocoderConfig, VOCODER_INTENT_CODE, VOCODER_LANG_CODE, VOCODER_MAX_SLOTS,
-    VocoderDecodeConfig, auto_mask_failing_line, build_vocoder_cond_vec, canonicalize_code_goal,
+    VocoderDecodeConfig, auto_mask_failing_line, build_vocoder_cond_vec,
+    canonicalize_code_goal_for_lang,
     compile_ast_template, compile_ast_template_with_spec, default_proposal_validator,
     materialize_full_code, validate_scoped_syntax_with_spec,
 };
@@ -801,7 +802,7 @@ impl CodeVocoderPipeline {
 
         // Unified lossless `16 × 512d` conditioning slots over α-canonicalized goal
         // (100% parity with `code_vocoder_train.rs`; Plane-3 owns exact symbol bindings!).
-        let canon_goal = canonicalize_code_goal(lang, goal, symbol_table);
+        let canon_goal = canonicalize_code_goal_for_lang(&tmpl.lang_id, goal, symbol_table);
         let cur_slots = build_vocoder_slots_for_text(
             &canon_goal,
             None,

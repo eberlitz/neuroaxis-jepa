@@ -2445,6 +2445,41 @@ pub(crate) fn run_train_code_vocoder(args: &[String]) -> Result<(), String> {
                     cfg.optimizer = neuroaxis_grounding::VocoderOptimizerKind::parse_name(v)?;
                 }
             }
+            "--polyglot" => cfg.polyglot = true,
+            "--out-dir" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.out_dir = Some(PathBuf::from(v));
+                }
+            }
+            "--rosetta-path" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.rosetta_path = Some(PathBuf::from(v));
+                }
+            }
+            "--seed" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.seed = v.parse().map_err(|_| format!("invalid --seed '{v}'"))?;
+                }
+            }
+            "--num-procedural" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.num_procedural_samples = v
+                        .parse()
+                        .map_err(|_| format!("invalid --num-procedural '{v}'"))?;
+                }
+            }
+            "--polyglot-per-lang" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.polyglot_samples_per_lang = v
+                        .parse()
+                        .map_err(|_| format!("invalid --polyglot-per-lang '{v}'"))?;
+                }
+            }
             other => return Err(format!("unknown option for train-code-vocoder: '{other}'")),
         }
         i += 1;

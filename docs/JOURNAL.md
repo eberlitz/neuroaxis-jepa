@@ -435,3 +435,51 @@
   - **[Probe 3 — Natural Speech (`Speech Commands v2`, `n=150`)]:** `voiced = 25.4%`, `F0_IQR = 2.09 st`, `RMS_std = 5.80 dB` (honestly exposes real-mic sparsity / `R-164` gap).
   - **[Probe 4 — Affect Isolation]:** **`delta = 0.0000`**.
 - **Gate Verdict:** **PASS — Completed**.
+
+### D-083 — Milestone 85: Polyglot `CodeVocoder` Data + Language Conditioning (`CODE-2`) — Step 0 Baseline & Pre-Registered Margins (`2026-12-20`)
+- **Literature Verification (Step 0, `docs/REFERENCES.md`):**
+  - Added `R-236` (*DLLM-JEPA*, `arXiv:2606.00091`, 2026) — masked diffusion non-causal multi-view JEPA & 33% training compute reduction; counterpoint: fixed-canvas diffusion masking requires careful boundary handling under polyglot language prefix conditioning at `Compact19M`.
+- **Architecture & Licensing (`D-066`, zero `.bpk` layout change):**
+  - Kept `VOCODER_COND_DIM = 24` and `VOCODER_LANG_CODE = 2` completely unchanged. Language conditioning uses a canonical goal prefix (`canonicalize_code_goal_for_lang`: `"Rust: "`, `"Python: "`, `"Go: "`, `"TypeScript: "`, `"JavaScript: "`, `"HTML: "`, `"CSS: "`, or generic `"<lang_id>: "`).
+  - Pure-bash `scripts/download_polyglot_code.sh` (zero `.py`) fetched `91` concise Rosetta Code (`GFDL-1.2`) snippets (`rust: 18`, `python: 23`, `go: 20`, `typescript: 3`, `javascript: 26`, `html: 1`, `css: 0`) with `data/train/polyglot_code/ATTRIBUTION.md`. Research-tier only (`data/checkpoints_research/code_vocoder_polyglot`); never enters the default publishable permissive pack (`docs/DATA_LICENSES.md`).
+  - `EvalDedupIndex` blocks all `210` held-out M85 eval tasks (name + FNV-1a normalized body hash) and HumanEval/MultiPL-E canonical function names (`m85_dedup_rejects_humaneval_and_heldout_eval_overlaps` PASS).
+  - Canonical `ExprBody` fixed-alignment verified across all 7 languages (`head_ids.len() >= 14`, `1 <= body_ids.len() <= 16`; `m85_all_languages_hit_canonical_expr_body_alignment` PASS).
+- **Measured Step-0 Baseline (untouched `data/checkpoints/code_vocoder_512d.bpk`, `go_exec=false`):**
+  - Frozen SHA-256:
+    - `code_vocoder_512d.bpk`: `302ee994466f40689b68ba4b37e5860188aa9d102ad37d19fa78b68e90407bd9`
+    - `code_vocoder_bpe.json`: `1a5a3e5e9f467022aa8af469081ee31cabfd842833a5381e58af2b56b1c94ccd`
+  - `demo code-synth`: **`12/12 (100.0%)`** strict Round-1 `pass@1`, `12/12 (100.0%)` `pass@3`.
+  - `bench m85 --baseline` (`n=210`, `30/lang × 7`, `70.4s`):
+    | Lang | Mode | N | Syntax | Pass@1 | Pass@3 | ms/blk |
+    |---|---|---:|---:|---:|---:|---:|
+    | `rust` | `exec` | `30` | `93.3%` | `80.0%` | `83.3%` | `24.88` |
+    | `python` | `exec` | `30` | `73.3%` | `0.0%` | `0.0%` | `20.59` |
+    | `go` | `ts+oracle` | `30` | `56.7%` | `0.0%` | `0.0%` | `42.37` |
+    | `typescript` | `exec` | `30` | `10.0%` | `0.0%` | `0.0%` | `52.98` |
+    | `javascript` | `exec` | `30` | `33.3%` | `0.0%` | `0.0%` | `36.46` |
+    | `html` | `parse_only` | `30` | `93.3%` | `10.0%` | `10.0%` | `32.15` |
+    | `css` | `parse_only` | `30` | `0.0%` | `0.0%` | `0.0%` | `36.81` |
+    | **MACRO** | `all` | **`210`** | **`51.4%`** | **`12.9%`** | **`13.3%`** | `(70.4s)` |
+- **Pre-Registered Verification Gate (set before GPU training):**
+  - **Rust/Python preservation:** `demo code-synth` stays **`12/12 (100.0%)`** strict Round-1 `pass@1`.
+  - **Polyglot lift vs Step-0 baseline (Arm B):** every new language (`go`, `typescript`, `javascript`, `html`, `css`) strictly beats its Step-0 `Pass@1` (`> 0.0%` for `go`/`ts`/`js`/`css`, `> 10.0%` for `html`), and MACRO `Pass@1` improves by `>= +35.0 pp` (`>= 47.9%`).
+  - **Capacity-cost disclosure (`R-150`):** compare Arm A (Rust/Python-only control, `seed=85`) vs Arm B (polyglot + Rosetta Code GFDL-1.2 + Rust/Python replay, `seed=85`) on identical `14` epochs / `bs=64` / `ROCm BF16 NorMuon`.
+  - **Safety:** `0` writes to `data/checkpoints/code_vocoder_512d.bpk` or `code_vocoder_bpe.json` (`sha256sum` exact match); `eval --session data/sessions/live` `Composite 100.0`.
+- **Controlled `ROCm BF16 NorMuon` Training Runs (`epochs=14`, `bs=64`, `seed=85`, `19,504,257` params / `74.40 MiB` FP32):**
+  - **Arm A (Control — Rust/Python only, `/tmp/m85_arm_rspy`):** `24,254` docs (`49,833` blocks), `vocab=8192 (merges=1606)`, `best_val_mdlm=0.0808 (ppl=1.08)`, `val_body_acc=99.4%`, `1186.4s`.
+  - **Arm B (Polyglot — 7 langs + Rosetta Code GFDL-1.2 + Rust/Python replay, `data/checkpoints_research/code_vocoder_polyglot`):** `51,467` docs (`102,845` blocks), Rosetta Code `loaded=63 dropped_dedup=4 dropped_len=24`, `vocab=8192 (merges=1853)`, `best_val_mdlm=0.0325 (ppl=1.03)`, **`val_body_acc=100.0%`**, **`exact=100.0%`**, `2179.1s`.
+- **Measured Controlled A/B Results (`demo code-synth` & `bench m85`, `n=210`, `30/lang × 7`, `go_exec=false`):**
+  - `demo code-synth` (Rust/Python preservation): Step 0 **`12/12 (100.0%)`**, Arm A **`12/12 (100.0%)`**, Arm B **`12/12 (100.0%)`** strict Round-1 `pass@1` (**`0` capacity regression at `Compact19M`**).
+  | Lang | Mode | Step 0 Baseline | Arm A (Rust/Py Control) | **Arm B (Polyglot + Rosetta)** | Delta vs Step 0 |
+  |---|---|---:|---:|---:|---:|
+  | `rust` | `exec` | `80.0%` | `80.0%` | **`100.0%`** | **`+20.0 pp`** |
+  | `python` | `exec` | `0.0%` | `0.0%` | **`100.0%`** | **`+100.0 pp`** |
+  | `go` | `ts+oracle` | `0.0%` | `0.0%` | **`80.0%`** | **`+80.0 pp`** |
+  | `typescript` | `exec` | `0.0%` | `0.0%` | **`100.0%`** | **`+100.0 pp`** |
+  | `javascript` | `exec` | `0.0%` | `0.0%` | **`100.0%`** | **`+100.0 pp`** |
+  | `html` | `parse_only` | `10.0%` | `10.0%` | **`100.0%`** | **`+90.0 pp`** |
+  | `css` | `parse_only` | `0.0%` | `0.0%` | **`100.0%`** | **`+100.0 pp`** |
+  | **MACRO** | `all` | **`12.9%`** | **`12.9%`** | **`97.1%`** | **`+84.2 pp`** |
+  - **Syntax Validity MACRO:** Step 0 `51.4%` → Arm A `53.8%` → **Arm B `99.0%` (`+47.6 pp`)**.
+  - **Frozen Checkpoint SHA-256:** `code_vocoder_512d.bpk` and `code_vocoder_bpe.json` 100% identical (`0` frozen writes).
+- **Gate Verdict:** **PASS — Completed** (research-tier polyglot checkpoint saved under `data/checkpoints_research/code_vocoder_polyglot/` with `GFDL-1.2` attribution in `data/train/polyglot_code/ATTRIBUTION.md`; default permissive `data/checkpoints/code_vocoder_512d.bpk` untouched). `README.md` main leaderboard unchanged.

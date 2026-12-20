@@ -36,7 +36,7 @@ pub use code_grammar::{
     AstHoleKind, AutoLocalizedHole, CodeLang, CompiledAstTemplate,
     allowed_token_ids_for_expr_body, allowed_token_ids_for_expr_body_with_spec,
     allowed_token_ids_for_hole, allowed_token_ids_for_hole_with_spec, auto_mask_failing_line,
-    auto_mask_failing_line_with_spec, canonicalize_code_goal, compile_ast_template,
+    auto_mask_failing_line_with_spec, canonicalize_code_goal, canonicalize_code_goal_for_lang, compile_ast_template,
     compile_ast_template_with_spec, is_valid_expr_body_surface_with_spec,
     locate_failing_line_span, locate_failing_line_span_with_spec, materialize_full_code,
     validate_scoped_syntax, validate_scoped_syntax_with_spec,
