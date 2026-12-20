@@ -1546,6 +1546,50 @@ impl CognitiveEngine {
         res
     }
 
+    /// Extracts pure-DSP heard prosody (`M80`, `AUDIO-2`), normalizes it against the speaker's
+    /// Welford baseline when `speaker_id` is known, and stores it strictly in ToM
+    /// (`EpistemicWorldState::speaker_prosody`). **Never** writes to `AffectModule` (invariant 4).
+    pub fn observe_heard_prosody(
+        &mut self,
+        samples: &[f32],
+        sample_rate: u32,
+        speaker_id: Option<ConceptId>,
+    ) -> neuroaxis_memory::ProsodyObservation {
+        let raw = crate::prosody::extract_raw_prosody(samples, sample_rate);
+        let obs = match speaker_id {
+            Some(sid) => {
+                let baseline_snapshot = self
+                    .memory
+                    .speaker_memory()
+                    .get(sid)
+                    .map(|p| p.prosody_baseline.clone());
+                let scored = crate::prosody::score_prosody(&raw, baseline_snapshot.as_ref());
+                if raw.voiced_ratio >= 0.15 {
+                    if let Some(proto) = self
+                        .memory
+                        .speaker_memory_mut()
+                        .prototypes
+                        .iter_mut()
+                        .find(|p| p.concept_id == sid)
+                    {
+                        proto.prosody_baseline.update([
+                            raw.f0_mean_st,
+                            raw.f0_iqr_st,
+                            raw.rms_db,
+                            raw.speech_rate_hz,
+                        ]);
+                    }
+                }
+                self.memory
+                    .epistemic_state_mut()
+                    .observe_speaker_prosody(sid, scored, self.epoch);
+                scored
+            }
+            None => crate::prosody::score_prosody(&raw, None),
+        };
+        obs
+    }
+
     /// Attempts to answer an explicit Theory of Mind or metacognitive Self-Model query (`M62`).
     pub fn answer_tom_query(
         &self,

@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::speaker::ProsodyObservation;
 use neuroaxis_core::{
     AgentTrustProfile, BeliefScope, ConceptId, SemanticRelationKind, SubjectiveOpinion,
 };
@@ -61,6 +62,8 @@ pub struct EpistemicWorldSnapshot {
     pub trust_profiles: Vec<AgentTrustProfile>,
     #[serde(default)]
     pub speaker_claims: Vec<SpeakerClaimEntry>,
+    #[serde(default)]
+    pub speaker_prosody: Vec<(ConceptId, Vec<(u64, ProsodyObservation)>)>,
 }
 
 /// Multi-agent observability & belief-state tracker (`R-114` SymbolicToM + `R-118` DEL + `R-119`
@@ -75,6 +78,7 @@ pub struct EpistemicWorldState {
     world_truth: HashMap<(ConceptId, SemanticRelationKind), WorldTruthEntry>,
     trust_profiles: HashMap<ConceptId, AgentTrustProfile>,
     speaker_claims: HashMap<(ConceptId, SemanticRelationKind), Vec<SpeakerClaim>>,
+    speaker_prosody: HashMap<ConceptId, Vec<(u64, ProsodyObservation)>>,
 }
 
 impl EpistemicWorldState {
@@ -85,6 +89,7 @@ impl EpistemicWorldState {
             && self.world_truth.is_empty()
             && self.trust_profiles.is_empty()
             && self.speaker_claims.is_empty()
+            && self.speaker_prosody.is_empty()
     }
 
     /// Clears transient scene co-presence, world truth, and scoped beliefs while preserving
@@ -103,6 +108,7 @@ impl EpistemicWorldState {
     pub fn clear_all(&mut self) {
         self.clear_scene_state();
         self.trust_profiles.clear();
+        self.speaker_prosody.clear();
     }
 
     /// Serializes this epistemic state into a CBOR/JSON-safe snapshot.
@@ -124,6 +130,7 @@ impl EpistemicWorldState {
                 .iter()
                 .map(|(&(s, rel), claims)| (s, rel, claims.clone()))
                 .collect(),
+            speaker_prosody: self.speaker_prosody.clone().into_iter().collect(),
         }
     }
 
@@ -155,6 +162,7 @@ impl EpistemicWorldState {
         for (s, rel, claims) in snap.speaker_claims {
             st.speaker_claims.insert((s, rel), claims);
         }
+        st.speaker_prosody = snap.speaker_prosody.into_iter().collect();
         st
     }
 
@@ -723,6 +731,30 @@ impl EpistemicWorldState {
             .or_insert_with(|| AgentTrustProfile::new(agent, epoch))
     }
 
+    /// Records a heard-prosody observation for `speaker` (capped at the latest 16 entries, `M80`).
+    /// Strictly ToM-only — never routed into `AffectModule` (invariant 4).
+    pub fn observe_speaker_prosody(
+        &mut self,
+        speaker: ConceptId,
+        obs: ProsodyObservation,
+        epoch: u64,
+    ) {
+        self.known_agents.insert(speaker);
+        let hist = self.speaker_prosody.entry(speaker).or_default();
+        if hist.len() >= 16 {
+            hist.remove(0);
+        }
+        hist.push((epoch, obs));
+    }
+
+    /// Returns the most recent heard-prosody observation recorded for `speaker` (`M80`).
+    pub fn latest_speaker_prosody(&self, speaker: ConceptId) -> Option<&ProsodyObservation> {
+        self.speaker_prosody
+            .get(&speaker)
+            .and_then(|v| v.last())
+            .map(|(_, obs)| obs)
+    }
+
     /// Transfers all epistemic state (`known_agents`, `trust_profiles`, `speaker_claims`,
     /// `agent_locations`, and `scoped_beliefs`) from `from` to `to` when two nameless
     /// speaker `ConceptId`s unify during sleep (`M79`).
@@ -792,6 +824,15 @@ impl EpistemicWorldState {
                     }
                 })
                 .or_insert(entry);
+        }
+        if let Some(src_p) = self.speaker_prosody.remove(&from) {
+            let dst = self.speaker_prosody.entry(to).or_default();
+            dst.extend(src_p);
+            dst.sort_by_key(|(ep, _)| *ep);
+            if dst.len() > 16 {
+                let drop_n = dst.len() - 16;
+                dst.drain(0..drop_n);
+            }
         }
     }
 

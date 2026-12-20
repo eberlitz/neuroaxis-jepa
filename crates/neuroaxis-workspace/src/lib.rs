@@ -44,6 +44,7 @@ pub mod planner;
 pub mod plasticity;
 pub mod plausibility_train;
 pub mod policy;
+pub mod prosody;
 pub mod qa;
 pub mod reasoning;
 pub mod retention_gate;

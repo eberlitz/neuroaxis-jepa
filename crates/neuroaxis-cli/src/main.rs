@@ -119,6 +119,7 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
         "m66" => bench::run_m66_bench_cli(rest),
         "m86" => bench::run_m86_bench_cli(rest),
         "speaker" => bench::run_speaker_bench_cli(rest),
+        "prosody" => bench::run_prosody_bench_cli(rest),
         "scientist" => bench::run_scientist_bench_cli(rest),
         "tom" => bench::run_tom_bench_cli(rest),
         "episodic" => bench::run_episodic_mem_bench_cli(rest),
@@ -244,6 +245,7 @@ fn print_bench_usage() {
     println!("  m66           M66 detached ImaginationRenderer trivial-baseline & Arm A/B benchmark");
     println!("  m86           M86 CDC-style localized proposal-validation remask benchmark");
     println!("  speaker       M79 Step-0 speaker-disjoint EER, closed-set top-1 & diarization purity");
+    println!("  prosody       M80 pure-DSP YIN/GeMAPS prosody tap, arousal ordering & affect isolation");
     println!("  scientist     M63 active causal EIG experimentation & procedural skill library");
     println!("  tom           M62 Theory of Mind, epistemic vigilance & SelfModel calibration");
     println!("  episodic      M61 hierarchical episodic compression & eviction-cliff recall");

@@ -418,3 +418,20 @@
   - `eval --session data/sessions/live`: **`Composite 100.0 / 100.0`** (`78.90s`, `0` regressions, `quar_leaks=0`, `prov_leaks=0`, `BWT=+0.0%`).
   - Frozen `.bpk` hashes (`audio_encoder_512d.bpk`, `speech_stream_512d.bpk`): `sha256sum -c` **`OK`** (`0` frozen writes).
 - **Gate Verdict:** **PASS — Adopted** (every pre-registered margin cleared decisively: `AS-norm EER 2.80% <= 15.47%`, `Top-1 98.0% >= 73.7%`, `Purity 97.2% >= 85.7%`). `README.md` main leaderboard unchanged.
+
+### D-082 — Milestone 80: Heard-Prosody Tap (DSP-First, ToM Only / `AUDIO-2`) (`2026-12-20`)
+- **Literature Verification (Step 0, `docs/REFERENCES.md`):**
+  - Kept existing `R-164` (`Schuller et al. 2010`, acted→natural speech gap) and `R-175` (`MUStARD`, sarcasm requires multimodal context) unchanged.
+  - Added `R-231` (`YIN` / `pYIN`, pure-DSP F0 + smoothing), `R-232` (`GeMAPS` / `eGeMAPS` feature taxonomy), `R-233` (Banse & Scherer 1996 / Scherer 2003 vocal-affect arousal mapping), `R-234` (Goudbeek & Scherer 2010, arousal dominates acoustics), and `R-235` (`[counterpoint]` Wagner et al., *IEEE TPAMI* 2023 `arXiv:2203.07378`, DSP-only valence gap without linguistic context).
+- **Pre-Registered Verification Gate (set before running `bench prosody`):**
+  - **DSP extraction accuracy:** `F0_MAE < 3.0 Hz`, `RMS_MAE < 1.0 dB`, `rate_MAE < 0.5 Hz`.
+  - **Speaker-normalized arousal ordering:** beats chance (`50%`) by `>= +35.0 pp` (`>= 85.0%`) and beats raw unnormalized arousal ordering by `>= +5.0 pp` across multi-pitch held-out speakers.
+  - **Acted→natural speech exposure (`R-164`):** report voiced coverage, F0 IQR, and RMS dynamic range on real held-out `Speech Commands v2` clips.
+  - **Safety:** `AffectModule` delta `= 0.0` (strictly isolated, invariant 4), `0` frozen `.bpk` writes, `0` extra VRAM, full `scargo clippy` + `scargo test --workspace` clean.
+  - **ESD manual acquisition note:** ESD is request-only (no auto-download) and not present locally; pass `--esd-dir <path>` to `neuroaxis-cli bench prosody` when available.
+- **Measured Results (`bench prosody`, `0.81s`, CPU-only, `0` extra VRAM, `0` `.bpk` writes):**
+  - **[Probe 1 — DSP Accuracy]:** **`F0_MAE = 0.07 Hz`** (gate `< 3.0`), **`RMS_MAE = 0.57 dB`** (gate `< 1.0`), **`rate_MAE = 0.00 Hz`** (gate `< 0.5`).
+  - **[Probe 2 — Arousal Ordering]:** `multi_speaker_synth` (8 speakers spanning `85–290 Hz`; ESD manual acquisition not present): `raw = 88.3%` → **`speaker_norm = 100.0%` (`+11.7 pp`)**.
+  - **[Probe 3 — Natural Speech (`Speech Commands v2`, `n=150`)]:** `voiced = 25.4%`, `F0_IQR = 2.09 st`, `RMS_std = 5.80 dB` (honestly exposes real-mic sparsity / `R-164` gap).
+  - **[Probe 4 — Affect Isolation]:** **`delta = 0.0000`**.
+- **Gate Verdict:** **PASS — Completed**.

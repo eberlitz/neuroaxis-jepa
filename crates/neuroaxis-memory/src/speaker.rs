@@ -23,6 +23,95 @@ pub const MIN_AS_NORM_COHORT: usize = 8;
 /// Maximum number of impostor cohort embeddings retained in `SpeakerMemory`.
 pub const MAX_COHORT_SIZE: usize = 256;
 
+/// Heard acoustic prosody observation attributed to a speaker (`M80`, `AUDIO-2`).
+///
+/// Strictly **ToM / episodic only** — never routed into `AffectModule` (invariant 4).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct ProsodyObservation {
+    pub f0_mean_st: f32,
+    pub f0_iqr_st: f32,
+    pub rms_db: f32,
+    pub speech_rate_hz: f32,
+    pub spectral_alpha_ratio: f32,
+    pub voiced_ratio: f32,
+    /// Calibrated arousal estimate in `[-1.0, 1.0]` (`R-233`).
+    pub arousal: f32,
+    /// Low-confidence acoustic valence proxy in `[-0.45, 0.45]` (`R-234`, `R-235`).
+    pub valence_proxy: f32,
+    /// Epistemic confidence cap on DSP-only valence (`<= 0.35`, `R-235`).
+    pub valence_confidence: f32,
+}
+
+/// Per-speaker Welford running mean/variance baseline over `[f0_mean_st, f0_iqr_st, rms_db, speech_rate_hz]`
+/// used to strip anatomical pitch/loudness differences before arousal estimation (`M80`, `R-233`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SpeakerProsodyBaseline {
+    pub count: u32,
+    #[serde(default)]
+    pub mean: [f32; 4],
+    #[serde(default)]
+    pub m2: [f32; 4],
+}
+
+impl SpeakerProsodyBaseline {
+    /// Updates running Welford statistics with a single voiced observation.
+    pub fn update(&mut self, obs: [f32; 4]) {
+        if obs.iter().any(|v| !v.is_finite()) {
+            return;
+        }
+        self.count = self.count.saturating_add(1);
+        let n = self.count as f32;
+        for i in 0..4 {
+            let delta = obs[i] - self.mean[i];
+            self.mean[i] += delta / n;
+            let delta2 = obs[i] - self.mean[i];
+            self.m2[i] += delta * delta2;
+        }
+    }
+
+    /// Returns z-scores relative to this speaker's baseline when `count >= 2`,
+    /// otherwise relative to a neutral population prior.
+    pub fn z_scores(&self, obs: [f32; 4]) -> [f32; 4] {
+        const POP_MEAN: [f32; 4] = [6.0, 2.5, -20.0, 4.0];
+        const POP_STD: [f32; 4] = [5.0, 2.0, 6.0, 1.5];
+        const MIN_STD: [f32; 4] = [1.5, 1.0, 2.5, 0.6];
+
+        let mut z = [0.0f32; 4];
+        if self.count >= 2 {
+            let denom = (self.count - 1).max(1) as f32;
+            for i in 0..4 {
+                let sd = (self.m2[i] / denom).sqrt().max(MIN_STD[i]);
+                z[i] = ((obs[i] - self.mean[i]) / sd).clamp(-4.0, 4.0);
+            }
+        } else {
+            for i in 0..4 {
+                z[i] = ((obs[i] - POP_MEAN[i]) / POP_STD[i]).clamp(-4.0, 4.0);
+            }
+        }
+        z
+    }
+
+    /// Merges two Welford accumulators (Chan's parallel formula) during sleep unification.
+    pub fn merge(&mut self, other: &Self) {
+        if other.count == 0 {
+            return;
+        }
+        if self.count == 0 {
+            *self = other.clone();
+            return;
+        }
+        let na = self.count as f32;
+        let nb = other.count as f32;
+        let total = na + nb;
+        for i in 0..4 {
+            let delta = other.mean[i] - self.mean[i];
+            self.mean[i] = (self.mean[i] * na + other.mean[i] * nb) / total;
+            self.m2[i] = self.m2[i] + other.m2[i] + delta * delta * (na * nb / total);
+        }
+        self.count = self.count.saturating_add(other.count);
+    }
+}
+
 /// Persistent prototype for a single speaker (nameless until grounded via sleep/lexicon).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpeakerPrototype {
@@ -33,6 +122,8 @@ pub struct SpeakerPrototype {
     pub last_seen_epoch: u64,
     #[serde(default)]
     pub is_self_voice: bool,
+    #[serde(default)]
+    pub prosody_baseline: SpeakerProsodyBaseline,
 }
 
 /// Configuration for [`SpeakerMemory`].
@@ -258,6 +349,7 @@ impl SpeakerMemory {
             cumulative_voiced_secs: 0.0,
             last_seen_epoch: epoch,
             is_self_voice: true,
+            prosody_baseline: SpeakerProsodyBaseline::default(),
         });
     }
 
@@ -378,6 +470,7 @@ impl SpeakerMemory {
             cumulative_voiced_secs: clean_voiced,
             last_seen_epoch: epoch,
             is_self_voice: false,
+            prosody_baseline: SpeakerProsodyBaseline::default(),
         });
         SpeakerMatchResult::Minted {
             concept_id,
@@ -437,6 +530,7 @@ impl SpeakerMemory {
                         keep.utterance_count.saturating_add(absorbed.utterance_count);
                     keep.cumulative_voiced_secs += absorbed.cumulative_voiced_secs;
                     keep.last_seen_epoch = keep.last_seen_epoch.max(absorbed.last_seen_epoch);
+                    keep.prosody_baseline.merge(&absorbed.prosody_baseline);
                     merges.push((absorbed.concept_id, keep.concept_id));
                     // Restart scan from the same `i` since indices shifted.
                     if absorb_idx == i {
@@ -480,6 +574,7 @@ impl SpeakerMemory {
                 keep.cumulative_voiced_secs += absorbed.cumulative_voiced_secs;
                 keep.last_seen_epoch = keep.last_seen_epoch.max(absorbed.last_seen_epoch);
                 keep.is_self_voice = keep.is_self_voice || absorbed.is_self_voice;
+                keep.prosody_baseline.merge(&absorbed.prosody_baseline);
             }
             (Some(fp), None) => {
                 self.prototypes[fp].concept_id = to;
@@ -650,6 +745,7 @@ mod tests {
             cumulative_voiced_secs: 1.0,
             last_seen_epoch: 7,
             is_self_voice: false,
+            prosody_baseline: SpeakerProsodyBaseline::default(),
         });
         let merges = mem.speaker_memory_mut().consolidate_sleep_merges();
         assert_eq!(merges.len(), 1);

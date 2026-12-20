@@ -4139,3 +4139,71 @@ pub fn run_speaker_bench_cli(args: &[String]) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// `neuroaxis-cli bench prosody [--esd-dir <path>] [--json <path>]` (`M80`).
+pub fn run_prosody_bench_cli(args: &[String]) -> Result<(), String> {
+    let mut esd_dir: Option<PathBuf> = None;
+    let mut json_out: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--esd-dir" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    esd_dir = Some(PathBuf::from(p));
+                }
+            }
+            "--json" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    json_out = Some(PathBuf::from(p));
+                }
+            }
+            "--help" | "-h" => {
+                println!("USAGE: neuroaxis-cli bench prosody [--esd-dir <path>] [--json <path>]");
+                return Ok(());
+            }
+            other => return Err(format!("unknown flag for `bench prosody`: {other}")),
+        }
+        i += 1;
+    }
+
+    let eval_sc = PathBuf::from("data/eval/speech_commands_v2");
+    let report = neuroaxis_workspace::prosody::run_prosody_bench(esd_dir.as_deref(), &eval_sc)
+        .map_err(|e| format!("prosody bench failed: {e}"))?;
+
+    println!("=== M80 Heard-Prosody Tap Bench (DSP-only, ToM-only, 0 VRAM) ===");
+    println!(
+        "  [Probe 1 — DSP Accuracy]       F0_MAE={:.2} Hz | RMS_MAE={:.2} dB | rate_MAE={:.2} Hz",
+        report.f0_mae_hz, report.rms_mae_db, report.rate_mae_hz
+    );
+    println!(
+        "  [Probe 2 — Arousal Ordering]   source={} | raw={:.1}% | speaker_norm={:.1}% ({:+.1} pp)",
+        report.arousal_source,
+        report.arousal_pairwise_raw * 100.0,
+        report.arousal_pairwise_norm * 100.0,
+        (report.arousal_pairwise_norm - report.arousal_pairwise_raw) * 100.0
+    );
+    println!(
+        "  [Probe 3 — Natural Speech]     clips={} | voiced={:.1}% | F0_IQR={:.2} st | RMS_std={:.2} dB",
+        report.natural_clips,
+        report.natural_voiced_ratio * 100.0,
+        report.natural_f0_iqr_st,
+        report.natural_rms_db_std
+    );
+    println!(
+        "  [Probe 4 — Affect Isolation]   delta={:.4} | elapsed={:.2}s",
+        report.affect_isolation_delta, report.elapsed_secs
+    );
+
+    if let Some(path) = json_out {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let payload = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("serialize prosody report: {e}"))?;
+        fs::write(&path, payload).map_err(|e| format!("write {}: {e}", path.display()))?;
+        println!("Wrote prosody bench report to {}", path.display());
+    }
+    Ok(())
+}

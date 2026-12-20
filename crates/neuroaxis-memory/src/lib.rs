@@ -21,8 +21,9 @@ pub mod speaker;
 pub mod tom;
 pub use journal::*;
 pub use speaker::{
-    MAX_COHORT_SIZE, MIN_AS_NORM_COHORT, SPEAKER_EMBED_DIM, SpeakerMatchResult, SpeakerMemory,
-    SpeakerMemoryConfig, SpeakerPrototype, compute_eer,
+    MAX_COHORT_SIZE, MIN_AS_NORM_COHORT, ProsodyObservation, SPEAKER_EMBED_DIM,
+    SpeakerMatchResult, SpeakerMemory, SpeakerMemoryConfig, SpeakerProsodyBaseline,
+    SpeakerPrototype, compute_eer,
 };
 pub use tom::{AgentBeliefEntry, EpistemicWorldSnapshot, EpistemicWorldState, WorldTruthEntry};
 
@@ -69,6 +70,8 @@ pub struct EpisodicTrace {
     pub roles: EpisodeRoles,
     #[serde(default)]
     pub speaker_id: Option<ConceptId>,
+    #[serde(default)]
+    pub heard_prosody_valence: Option<f32>,
 }
 
 /// Durable autobiographical chapter compressed from a contiguous cluster of evicted
@@ -98,6 +101,8 @@ pub struct EpisodicChapter {
     pub cold_archive_len: u32,
     #[serde(default)]
     pub speaker_ids: Vec<ConceptId>,
+    #[serde(default)]
+    pub mean_heard_prosody_valence: Option<f32>,
 }
 
 /// Configuration for sleep-time autobiographical chapter compression and cold episodic archiving (`M61`).
@@ -1851,6 +1856,8 @@ impl AssociativeMemory {
         let mut speaker_set: HashSet<ConceptId> = HashSet::new();
         let mut surprise_sum = 0.0f32;
         let mut valence_sum = 0.0f32;
+        let mut heard_val_sum = 0.0f32;
+        let mut heard_val_n = 0usize;
 
         for ep in &cluster {
             if ep.context_vec.len() == self.dim {
@@ -1874,6 +1881,12 @@ impl AssociativeMemory {
             }
             if let Some(sp) = ep.speaker_id {
                 speaker_set.insert(self.canonical_id(sp));
+            }
+            if let Some(hv) = ep.heard_prosody_valence {
+                if hv.is_finite() {
+                    heard_val_sum += hv;
+                    heard_val_n += 1;
+                }
             }
             surprise_sum += ep.prediction_surprise;
             valence_sum += ep.affect_valence;
@@ -1925,6 +1938,8 @@ impl AssociativeMemory {
             cold_archive_offset,
             cold_archive_len,
             speaker_ids,
+            mean_heard_prosody_valence: (heard_val_n > 0)
+                .then_some(heard_val_sum / heard_val_n as f32),
         })
     }
 
@@ -3265,6 +3280,7 @@ impl AssociativeMemory {
             document_seq: self.document_seq,
             roles: EpisodeRoles::default(),
             speaker_id: None,
+            heard_prosody_valence: None,
         };
         if self.change_tracker.episodes_written.len() >= self.max_episodes {
             self.change_tracker.episodes_written.remove(0);
@@ -3511,6 +3527,7 @@ impl AssociativeMemory {
             document_seq: 0,
             roles: ch.roles_summary.last().cloned().unwrap_or_default(),
             speaker_id: ch.speaker_ids.first().copied(),
+            heard_prosody_valence: ch.mean_heard_prosody_valence,
         }]
     }
 
