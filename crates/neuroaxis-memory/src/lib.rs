@@ -17,8 +17,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 pub mod journal;
+pub mod speaker;
 pub mod tom;
 pub use journal::*;
+pub use speaker::{
+    MAX_COHORT_SIZE, MIN_AS_NORM_COHORT, SPEAKER_EMBED_DIM, SpeakerMatchResult, SpeakerMemory,
+    SpeakerMemoryConfig, SpeakerPrototype, compute_eer,
+};
 pub use tom::{AgentBeliefEntry, EpistemicWorldSnapshot, EpistemicWorldState, WorldTruthEntry};
 
 use neuroaxis_core::{
@@ -62,6 +67,8 @@ pub struct EpisodicTrace {
     pub document_seq: u64,
     #[serde(default)]
     pub roles: EpisodeRoles,
+    #[serde(default)]
+    pub speaker_id: Option<ConceptId>,
 }
 
 /// Durable autobiographical chapter compressed from a contiguous cluster of evicted
@@ -89,6 +96,8 @@ pub struct EpisodicChapter {
     pub cold_archive_offset: Option<u64>,
     #[serde(default)]
     pub cold_archive_len: u32,
+    #[serde(default)]
+    pub speaker_ids: Vec<ConceptId>,
 }
 
 /// Configuration for sleep-time autobiographical chapter compression and cold episodic archiving (`M61`).
@@ -825,6 +834,8 @@ struct AssociativeMemorySnapshot {
     procedural_skills: Option<ProceduralSkillLibrary>,
     #[serde(default)]
     learned_morphology_suffixes: Option<HashMap<LanguageTag, Vec<String>>>,
+    #[serde(default)]
+    speaker_memory: Option<SpeakerMemory>,
 }
 
 #[derive(Debug, Clone)]
@@ -1147,6 +1158,8 @@ pub struct AssociativeMemory {
     procedural_skills: ProceduralSkillLibrary,
     /// Data-driven per-language morphology suffixes registered by unsupervised immersion (`M65b`).
     learned_morphology_suffixes: HashMap<LanguageTag, Vec<String>>,
+    /// Detached Plane-3 speaker identity memory (`M79`, `AUDIO-1`).
+    speaker_memory: SpeakerMemory,
 }
 
 impl AssociativeMemory {
@@ -1200,6 +1213,7 @@ impl AssociativeMemory {
             epistemic_state: EpistemicWorldState::default(),
             procedural_skills: ProceduralSkillLibrary::default(),
             learned_morphology_suffixes: HashMap::new(),
+            speaker_memory: SpeakerMemory::default(),
         }
     }
 
@@ -1299,6 +1313,126 @@ impl AssociativeMemory {
     /// Returns a mutable reference to the multi-agent [`EpistemicWorldState`] (`M62`).
     pub fn epistemic_state_mut(&mut self) -> &mut EpistemicWorldState {
         &mut self.epistemic_state
+    }
+
+    /// Returns a read-only reference to the Plane-3 [`SpeakerMemory`] (`M79`).
+    pub fn speaker_memory(&self) -> &SpeakerMemory {
+        &self.speaker_memory
+    }
+
+    /// Returns a mutable reference to the Plane-3 [`SpeakerMemory`] (`M79`).
+    pub fn speaker_memory_mut(&mut self) -> &mut SpeakerMemory {
+        &mut self.speaker_memory
+    }
+
+    /// Identifies an existing speaker prototype or mints a **nameless** `ConceptId` with
+    /// zero lexical labels (`M79`, invariant 6).
+    pub fn identify_or_mint_speaker(
+        &mut self,
+        embedding: &[f32],
+        voiced_secs: f32,
+        epoch: u64,
+        active_tts_playback: bool,
+    ) -> SpeakerMatchResult {
+        let dim = self.dim;
+        let mut minted_id: Option<ConceptId> = None;
+        let res = {
+            // Check self-echo or match without borrowing `self` twice.
+            let u = l2_normalize(embedding);
+            if u.is_empty() || u.iter().any(|x| !x.is_finite()) {
+                return SpeakerMatchResult::AbstainedShortUtterance {
+                    voiced_secs: 0.0,
+                    best_candidate: None,
+                };
+            }
+            let preview = self.speaker_memory.identify_or_mint_with(
+                &u,
+                0.0,
+                epoch,
+                active_tts_playback,
+                || ConceptId(0),
+            );
+            match preview {
+                SpeakerMatchResult::AbstainedShortUtterance { .. } => {
+                    if voiced_secs < self.speaker_memory.config.min_voiced_secs_for_mint {
+                        self.speaker_memory.identify_or_mint_with(
+                            &u,
+                            voiced_secs,
+                            epoch,
+                            active_tts_playback,
+                            || ConceptId(0),
+                        )
+                    } else {
+                        let cid = self
+                            .insert_concept(
+                                SemanticCategory::LivingBeing,
+                                PartOfSpeech::Noun,
+                                None,
+                                vec![0.0; dim],
+                                None,
+                                epoch,
+                            )
+                            .unwrap_or(ConceptId(0));
+                        if cid.0 == 0 {
+                            return SpeakerMatchResult::AbstainedShortUtterance {
+                                voiced_secs,
+                                best_candidate: None,
+                            };
+                        }
+                        if let Some(node) = self.concepts.get_mut(&cid) {
+                            node.nameless = true;
+                        }
+                        minted_id = Some(cid);
+                        self.speaker_memory.identify_or_mint_with(
+                            &u,
+                            voiced_secs,
+                            epoch,
+                            active_tts_playback,
+                            || cid,
+                        )
+                    }
+                }
+                _ => self.speaker_memory.identify_or_mint_with(
+                    &u,
+                    voiced_secs,
+                    epoch,
+                    active_tts_playback,
+                    || ConceptId(0),
+                ),
+            }
+        };
+        if let Some(cid) = minted_id {
+            if matches!(res, SpeakerMatchResult::Minted { concept_id, .. } if concept_id == cid) {
+                self.epistemic_state.register_agent(cid);
+            }
+        }
+        res
+    }
+
+    /// Enrolls (or EMA-updates) `neuroaxis`'s own TTS self-voice prototype (`M79`, `R-230`).
+    pub fn enroll_self_voice(&mut self, embedding: &[f32], epoch: u64) -> ConceptId {
+        let self_id = match self.speaker_memory.self_voice_id {
+            Some(id) => id,
+            None => {
+                let cid = self
+                    .insert_concept(
+                        SemanticCategory::LivingBeing,
+                        PartOfSpeech::Noun,
+                        None,
+                        vec![0.0; self.dim],
+                        None,
+                        epoch,
+                    )
+                    .unwrap_or(ConceptId(0));
+                if let Some(node) = self.concepts.get_mut(&cid) {
+                    node.nameless = true;
+                }
+                cid
+            }
+        };
+        self.speaker_memory
+            .enroll_self_voice(self_id, embedding, epoch);
+        self_id
     }
 
     /// `SimToM` (`R-115`) perspective filter: returns recent episodic traces in which `agent`
@@ -1714,6 +1848,7 @@ impl AssociativeMemory {
         let mut all_concept_set: HashSet<ConceptId> = HashSet::new();
         let mut roles_summary: Vec<EpisodeRoles> = Vec::new();
         let mut mods_set: HashSet<ModalityId> = HashSet::new();
+        let mut speaker_set: HashSet<ConceptId> = HashSet::new();
         let mut surprise_sum = 0.0f32;
         let mut valence_sum = 0.0f32;
 
@@ -1737,6 +1872,9 @@ impl AssociativeMemory {
             for m in &ep.modalities {
                 mods_set.insert(m.clone());
             }
+            if let Some(sp) = ep.speaker_id {
+                speaker_set.insert(self.canonical_id(sp));
+            }
             surprise_sum += ep.prediction_surprise;
             valence_sum += ep.affect_valence;
         }
@@ -1751,6 +1889,8 @@ impl AssociativeMemory {
 
         let mut modalities: Vec<ModalityId> = mods_set.into_iter().collect();
         modalities.sort();
+        let mut speaker_ids: Vec<ConceptId> = speaker_set.into_iter().collect();
+        speaker_ids.sort_unstable();
 
         let episode_count = cluster.len();
         let denom = episode_count as f32;
@@ -1784,6 +1924,7 @@ impl AssociativeMemory {
             mean_valence,
             cold_archive_offset,
             cold_archive_len,
+            speaker_ids,
         })
     }
 
@@ -3123,6 +3264,7 @@ impl AssociativeMemory {
             affect_pain: clean_pain,
             document_seq: self.document_seq,
             roles: EpisodeRoles::default(),
+            speaker_id: None,
         };
         if self.change_tracker.episodes_written.len() >= self.max_episodes {
             self.change_tracker.episodes_written.remove(0);
@@ -3368,6 +3510,7 @@ impl AssociativeMemory {
             affect_pain: 0.0,
             document_seq: 0,
             roles: ch.roles_summary.last().cloned().unwrap_or_default(),
+            speaker_id: ch.speaker_ids.first().copied(),
         }]
     }
 
@@ -4439,6 +4582,12 @@ impl AssociativeMemory {
         self.reconcile_converged_senses_in_sleep(effective_epoch);
         self.align_cross_lingual_abstract_concepts_in_sleep(effective_epoch);
         let _ = self.compress_evicted_episodes_in_sleep();
+        let speaker_merges = self.speaker_memory.consolidate_sleep_merges();
+        for (absorbed, keep) in speaker_merges {
+            self.epistemic_state.remap_agent_id(absorbed, keep);
+            self.merged_into.insert(absorbed, keep);
+            self.change_tracker.dirty_merged.insert(absorbed);
+        }
         let materialized_categories = self.discover_emergent_categories(cfg, sleep_cycle);
         let unified_concepts = self.unify_concepts_in_sleep(cfg);
         let quarantine = self.sweep_quarantine_in_sleep(&cfg.quarantine, effective_epoch);
@@ -5037,6 +5186,8 @@ impl AssociativeMemory {
             }
 
             // 7. Record canonical merge alias, graduate from quarantine & remap identity_evidence.
+            self.speaker_memory.remap_concept_id(absorbed, keep);
+            self.epistemic_state.remap_agent_id(absorbed, keep);
             self.merged_into.insert(absorbed, keep);
             self.quarantine.remove(&absorbed);
             self.quarantine.remove(&keep);
@@ -6947,6 +7098,11 @@ impl AssociativeMemory {
             } else {
                 Some(self.learned_morphology_suffixes.clone())
             },
+            speaker_memory: if self.speaker_memory.is_empty() {
+                None
+            } else {
+                Some(self.speaker_memory.clone())
+            },
         };
 
         let tmp_path = path.with_extension("cbor.part");
@@ -7171,6 +7327,7 @@ impl AssociativeMemory {
                 .unwrap_or_default(),
             procedural_skills: snap.procedural_skills.unwrap_or_default(),
             learned_morphology_suffixes: snap.learned_morphology_suffixes.unwrap_or_default(),
+            speaker_memory: snap.speaker_memory.unwrap_or_default(),
         };
         mem.rebuild_relations_index();
         mem.rebuild_any_label_index();

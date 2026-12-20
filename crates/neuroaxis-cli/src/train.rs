@@ -3032,3 +3032,99 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+
+/// `neuroaxis-cli train speaker [--epochs N] [--batch-size N] [--lr F] [--max-clips N] [--out <path>]` (`M79`).
+pub fn run_train_speaker_cli(args: &[String]) -> Result<(), String> {
+    let mut cfg = neuroaxis_workspace::speaker_encoder::SpeakerTrainConfig::default();
+    let mut out_path = PathBuf::from(
+        neuroaxis_workspace::speaker_encoder::SPEAKER_ENCODER_CHECKPOINT_REL,
+    );
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--epochs" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.epochs = v.parse().map_err(|e| format!("invalid --epochs: {e}"))?;
+                }
+            }
+            "--batch-size" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.batch_size = v
+                        .parse()
+                        .map_err(|e| format!("invalid --batch-size: {e}"))?;
+                }
+            }
+            "--lr" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.lr = v.parse().map_err(|e| format!("invalid --lr: {e}"))?;
+                }
+            }
+            "--max-clips" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_clips_per_speaker = v
+                        .parse()
+                        .map_err(|e| format!("invalid --max-clips: {e}"))?;
+                }
+            }
+            "--max-speakers" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_speakers = v
+                        .parse()
+                        .map_err(|e| format!("invalid --max-speakers: {e}"))?;
+                }
+            }
+            "--seed" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.seed = v.parse().map_err(|e| format!("invalid --seed: {e}"))?;
+                }
+            }
+            "--out" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    out_path = PathBuf::from(v);
+                }
+            }
+            "--help" | "-h" => {
+                println!(
+                    "USAGE: neuroaxis-cli train speaker [--epochs N] [--batch-size N] [--lr F] [--max-clips N] [--max-speakers N] [--seed N] [--out <path>]"
+                );
+                return Ok(());
+            }
+            other => return Err(format!("unknown flag for `train speaker`: {other}")),
+        }
+        i += 1;
+    }
+
+    let train_sc = PathBuf::from("data/train/speech_commands_v2");
+    let device = Device::default();
+    let report = neuroaxis_workspace::speaker_encoder::train_speaker_encoder(
+        &train_sc,
+        &out_path,
+        &cfg,
+        &device,
+    )
+    .map_err(|e| format!("train speaker failed: {e}"))?;
+
+    println!(
+        "=== M79 SpeakerEncoder Training Complete ===\n\
+         params={} | train_spks={} ({} clips) val_spks={} ({} clips)\n\
+         best_val_EER={:.2}% (thr={:.3}) | final_loss={:.4} | elapsed={:.1}s | saved={}",
+        report.param_count,
+        report.train_speakers,
+        report.train_clips,
+        report.val_speakers,
+        report.val_clips,
+        report.best_val_eer * 100.0,
+        report.best_val_threshold,
+        report.final_loss,
+        report.elapsed_secs,
+        report.checkpoint_path
+    );
+    Ok(())
+}

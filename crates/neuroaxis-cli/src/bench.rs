@@ -4049,3 +4049,93 @@ pub(crate) fn run_m86_bench_cli(args: &[String]) -> Result<(), String> {
 
     Ok(())
 }
+
+/// `neuroaxis-cli bench speaker [--baseline] [--checkpoint <path>] [--json <path>]` (`M79`).
+pub fn run_speaker_bench_cli(args: &[String]) -> Result<(), String> {
+    let mut baseline_only = false;
+    let mut ckpt_override: Option<PathBuf> = None;
+    let mut json_out: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--baseline" => baseline_only = true,
+            "--checkpoint" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    ckpt_override = Some(PathBuf::from(p));
+                }
+            }
+            "--json" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    json_out = Some(PathBuf::from(p));
+                }
+            }
+            "--help" | "-h" => {
+                println!(
+                    "USAGE: neuroaxis-cli bench speaker [--baseline] [--checkpoint <path>] [--json <path>]"
+                );
+                return Ok(());
+            }
+            other => return Err(format!("unknown flag for `bench speaker`: {other}")),
+        }
+        i += 1;
+    }
+
+    let train_sc = PathBuf::from("data/train/speech_commands_v2");
+    let eval_sc = PathBuf::from("data/eval/speech_commands_v2");
+    let ckpt_dir = PathBuf::from("data/checkpoints");
+    let device = Device::default();
+
+    let report = neuroaxis_workspace::speaker_encoder::run_speaker_bench(
+        &train_sc,
+        &eval_sc,
+        &ckpt_dir,
+        ckpt_override.as_deref(),
+        baseline_only,
+        &device,
+    )
+    .map_err(|e| format!("speaker bench failed: {e}"))?;
+
+    println!(
+        "=== M79 Speaker Bench (speaker-disjoint Speech Commands v2) ===\n\
+         train_speakers={} eval_speakers={} overlap={} | pairs={} same / {} diff",
+        report.train_speakers,
+        report.eval_speakers,
+        report.speaker_overlap,
+        report.eval_pairs_same,
+        report.eval_pairs_diff
+    );
+    println!(
+        "  {:<28} | {:>4} | {:>7} | {:>9} | {:>7} | {:>6} | {:>6}",
+        "Extractor", "Dim", "EER", "AS-norm", "Top-1", "Purity", "Time"
+    );
+    println!("  {}", "-".repeat(86));
+    for r in &report.results {
+        let as_str = match r.as_norm_eer {
+            Some(v) => format!("{:6.2}%", v * 100.0),
+            None => "   n/a ".to_string(),
+        };
+        println!(
+            "  {:<28} | {:>4} | {:6.2}% | {:>9} | {:6.1}% | {:5.1}% | {:5.1}s",
+            r.name,
+            r.dim,
+            r.eer * 100.0,
+            as_str,
+            r.closed_set_top1 * 100.0,
+            r.diarization_purity * 100.0,
+            r.elapsed_secs
+        );
+    }
+
+    if let Some(path) = json_out {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let payload = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("serialize speaker report: {e}"))?;
+        fs::write(&path, payload).map_err(|e| format!("write {}: {e}", path.display()))?;
+        println!("Wrote speaker bench report to {}", path.display());
+    }
+    Ok(())
+}

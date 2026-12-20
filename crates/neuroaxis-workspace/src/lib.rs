@@ -55,6 +55,7 @@ pub mod scientist_bench;
 pub mod session;
 pub mod soak;
 pub mod specialists;
+pub mod speaker_encoder;
 pub mod speech_decoder;
 pub mod speech_stream;
 pub mod system1;

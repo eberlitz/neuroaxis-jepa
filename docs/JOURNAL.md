@@ -374,3 +374,47 @@
     | `unmasked_ts_remask` (`tree-sitter`) | **`6/12 (50.0%)`** | **`3/12 (25.0%)`** | `3/12` | `45 / 301` | `63.18 ms` | `+95.9%` |
   - **Honest Caveat (M85 Dependency):** `code_vocoder_512d.bpk` is the pre-M85 Rust/Python checkpoint (`Part B.2` 7-language unmasked probe stayed at `2/7` syntax-valid / `2/7` R1 because the 19.5M weights have not seen Go/TS/JS/HTML/CSS yet, corroborating `R-134`); full multilingual `pass@1` evaluation will re-run `bench m86` once `M85` polyglot weights land.
 - **Verification:** `scargo clippy --offline --workspace --all-targets -- -D warnings` clean; `scargo clippy --offline -p neuroaxis-treesitter -p neuroaxis-cli --features treesitter --all-targets -- -D warnings` clean; `scargo test --offline --workspace -- --test-threads=1` **`465/465 passed`** (`17` suites, `258.37s`); `scargo test --offline -p neuroaxis-treesitter --features treesitter -- --test-threads=1` **`2/2 passed`**; `0` frozen `.bpk` writes.
+
+### D-081 — Milestone 79: Speaker Identity Memory (`AUDIO-1`) — Step 0 Baseline & Pre-Registered Margins (`2026-12-20`)
+- **Literature Verification (Step 0, `docs/REFERENCES.md`):**
+  - Kept existing `R-160` (`ECAPA-TDNN`), `R-161` (`ECAPA-TDNNLite`), and `R-162` (`ArcFace / AAM-softmax`) unchanged.
+  - Added `R-225` (`[counterpoint]` *Echo*, `arXiv:2606.01909` — validates JEPA+ArcFace in `512d` but requires `25M` ViT + hits VQ ASR bottleneck; motivates keeping `Core v3` speaker-invariant and isolating speaker identity in `<= 1.5M` Plane 3), `R-226` (*ReDimNet* / *ReDimNet2*, `<= 1.5M` Pareto frontier), `R-227` (Coria et al. online centroid diarization), `R-228` (`AS-norm` cohort score normalization), `R-229` (`[counterpoint]` *VAM-ECAPA* short-utterance `<= 1s` degradation), and `R-230` (Houde & Nagarajan biological efference-copy / SIS + personalized AEC).
+- **Implementation:**
+  - `crates/neuroaxis-memory/src/speaker.rs`: detached Plane-3 `192d` `SpeakerMemory` (`SpeakerPrototype`, `SpeakerMemoryConfig`, `SpeakerMatchResult`, `AS-norm` when `cohort >= 8`, EMA centroids, minimum voiced-duration gating before minting/updating, nameless `ConceptId` minting with zero hardcoded `"Speaker_Unknown_N"` labels, self-voice efference-copy prototype + active-playback gating, sleep prototype merges, `compute_eer`).
+  - `crates/neuroaxis-memory/src/tom.rs`: added `EpistemicWorldState::register_agent` and `remap_agent_id`.
+  - `crates/neuroaxis-memory/src/lib.rs`: wired `speaker_memory`, `EpisodicTrace.speaker_id`, `EpisodicChapter.speaker_ids`, sleep merge consolidation, `unify_concepts_in_sleep` remapping, and `#[serde(default)]` CBOR v4 roundtrip.
+  - `crates/neuroaxis-workspace/src/speaker_encoder.rs`: `<= 1.5M` (`~0.46M` params) SE-ResNet + Attentive Statistics Pooling `SpeakerEncoder` (`40×64` log-mel → L2-normalized `192d`), training-only `AAM-Softmax` head (`s = 30.0`, `m = 0.25`), speaker-disjoint Speech Commands v2 loader, Step-0 baseline & evaluation harness (`run_speaker_bench`), and trainer (`train_speaker_encoder`).
+  - `crates/neuroaxis-workspace/src/engine.rs`: added `CognitiveEngine::observe_spoken_testimony` connecting `SpeakerMemory` → `EpistemicWorldState::observe_testimony` with self-voice echo exclusion and short-utterance abstention.
+  - `crates/neuroaxis-cli`: wired `bench speaker [--baseline] [--checkpoint <path>] [--json <path>]` and `train speaker`.
+- **Measured Step-0 Baseline (`bench speaker --baseline`, strictly read-only, speaker-disjoint Speech Commands v2):**
+  - Split audit: **`train_speakers = 2,112`**, **`eval_speakers = 250`**, **`overlap = 0`**, `1,500` same / `1,500` diff eval pairs.
+  | Extractor | Dim | EER | AS-norm EER | Closed-Set Top-1 (`n=50`) | Diarization Purity | Time |
+  |---|---:|---:|---:|---:|---:|---:|
+  | `log_mel_stats` (zero-training CPU) | `80` | `24.50%` | **`20.47%`** (`-4.03 pp`) | `58.7%` | `85.7%` | `0.0s` |
+  | `bc_resnet_512d (frozen)` | `512` | `45.63%` | n/a | `12.7%` | `47.2%` | `2.5s` |
+  | `speech_stream_512d (frozen)` | `512` | `44.60%` | n/a | `6.0%` | `63.0%` | `7.3s` |
+  - Both frozen Plane-1 audio towers are nearly speaker-invariant (`~45%` EER), and the best zero-training baseline (`log_mel_stats` + `AS-norm`) sits at `20.47%` EER / `58.7%` Top-1, justifying training the detached `<= 1.5M` Plane-3 `SpeakerEncoder`.
+- **Pre-Registered M79 Adoption Margins (set BEFORE any training run):**
+  - **Speaker-disjoint EER:** trained `speaker_encoder_192d.bpk` (`<= 1.5M` params) must beat the best Step-0 zero-training baseline (`20.47%` `AS-norm` EER) by **`>= 5.0 pp`** (i.e. `EER <= 15.47%`).
+  - **Closed-set Top-1 (`n=50` held-out speakers):** must improve over best Step-0 (`58.7%`) by **`>= +15.0 pp`** (i.e. `Top-1 >= 73.7%`).
+  - **Diarization Purity:** non-regressing vs Step-0 (`>= 85.7%`).
+  - **Architectural & Safety Gates:** `0` frozen `.bpk` hash changes (`audio_encoder_512d.bpk`, `speech_stream_512d.bpk`, etc.); CBOR v4 roundtrip on `data/sessions/live`; `tom-bench` not regressed; two-voice conflicting ToM trust + self-voice echo exclusion + `EngineEvalSnapshot` rollback PASS; `eval --session data/sessions/live` `Composite 100.0`.
+- **Host Verification (pre-training):**
+  - `scargo clippy --offline --workspace --all-targets -- -D warnings`: clean (`0` issues).
+  - Targeted unit tests: `neuroaxis-memory` `m79_` (`1/1` PASS, `0.00s`), `epistemic_world_state_roundtrips_through_memory_cbor_v4` (`1/1` PASS, `0.00s`), `neuroaxis-workspace` `m79_` (`2/2` PASS, `2.12s`), `tom_bench_m62` (`1/1` PASS, `0.02s`).
+- **Controlled `ROCm` Training & Architectural Fix A/B:**
+  - *Initial attempt (cone collapse):* `post-add SiLU(x + h * gate)` + final `emb_norm: LayerNorm` + cold-start `AAM-Softmax` (`m=0.25, s=30.0`, `lr=2e-3`, `max_clips=16`) suffered ArcFace cone collapse (`thr=0.999`, `loss` stuck at `13.97`, `best_val_EER=27.68%`, held-out `EER=29.57%` / `AS-norm 26.40%`, `Top-1=22.0%`, `Purity=68.0%`).
+  - *Fix (adopted):* switched `SpeakerSeResBlock::forward` to true identity residual skip (`x + h * gate`), added ECAPA-style Multi-scale Feature Aggregation (`f1 + f2 + f3`, `R-160`), removed `emb_norm` before L2-norm, clamped variance with `clamp_min(1.0e-5)`, and added `AAM-Softmax` margin/scale warmup (`ep 1–5: m=0.0, s=20.0` → `ep 6–12: ramp` → `ep 13–25: m=0.20, s=30.0`, `lr=1e-3`, `max_clips=24`, `R-162`).
+  - *Training outcome (`463,329` params, `1,808` train speakers / `39,757` clips, `174` val speakers / `1,038` clips, `233.0s`):* **`best_val_EER = 2.93%` (`thr = 0.272`, ep 14)**, `final_loss = 0.0033`, saved to `data/checkpoints/speaker_encoder_192d.bpk`.
+- **Measured Held-Out Results (`bench speaker`, speaker-disjoint Speech Commands v2, `overlap=0`, `1,500` same / `1,500` diff):**
+  | Extractor | Dim | EER | AS-norm EER | Closed-Set Top-1 (`n=50`) | Diarization Purity | Time |
+  |---|---:|---:|---:|---:|---:|---:|
+  | `log_mel_stats` (Step 0 CPU baseline) | `80` | `24.50%` | `20.47%` | `58.7%` | `85.7%` | `0.0s` |
+  | `bc_resnet_512d (frozen)` | `512` | `45.63%` | n/a | `12.7%` | `47.2%` | `1.1s` |
+  | `speech_stream_512d (frozen)` | `512` | `44.60%` | n/a | `6.0%` | `63.0%` | `3.6s` |
+  | **`speaker_encoder_192d (M79)`** | **`192`** | **`2.87%`** | **`2.80%`** (**`-17.67 pp`**) | **`98.0%`** (**`+39.3 pp`**) | **`97.2%`** (**`+11.5 pp`**) | **`0.4s`** |
+- **Safety & Regression Gates:**
+  - `bench tom`: **`100.0%`** (`Probe 1–5 = 100.0%`, `Type2_AUROC=0.872`, `ECE=0.058`).
+  - `eval --session data/sessions/live`: **`Composite 100.0 / 100.0`** (`78.90s`, `0` regressions, `quar_leaks=0`, `prov_leaks=0`, `BWT=+0.0%`).
+  - Frozen `.bpk` hashes (`audio_encoder_512d.bpk`, `speech_stream_512d.bpk`): `sha256sum -c` **`OK`** (`0` frozen writes).
+- **Gate Verdict:** **PASS — Adopted** (every pre-registered margin cleared decisively: `AS-norm EER 2.80% <= 15.47%`, `Top-1 98.0% >= 73.7%`, `Purity 97.2% >= 85.7%`). `README.md` main leaderboard unchanged.

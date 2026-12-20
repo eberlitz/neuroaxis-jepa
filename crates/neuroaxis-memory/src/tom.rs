@@ -711,11 +711,88 @@ impl EpistemicWorldState {
         self.trust_profiles.get(&agent)
     }
 
+    /// Registers an agent `ConceptId` in `known_agents` without assigning any string label (`M79`).
+    pub fn register_agent(&mut self, agent: ConceptId) {
+        self.known_agents.insert(agent);
+    }
+
     /// Returns a mutable handle to a speaker's [`AgentTrustProfile`] (creating a neutral prior if absent).
     pub fn trust_profile_mut(&mut self, agent: ConceptId, epoch: u64) -> &mut AgentTrustProfile {
         self.trust_profiles
             .entry(agent)
             .or_insert_with(|| AgentTrustProfile::new(agent, epoch))
+    }
+
+    /// Transfers all epistemic state (`known_agents`, `trust_profiles`, `speaker_claims`,
+    /// `agent_locations`, and `scoped_beliefs`) from `from` to `to` when two nameless
+    /// speaker `ConceptId`s unify during sleep (`M79`).
+    pub fn remap_agent_id(&mut self, from: ConceptId, to: ConceptId) {
+        if from == to {
+            return;
+        }
+        if self.known_agents.remove(&from) {
+            self.known_agents.insert(to);
+        }
+        if let Some(loc) = self.agent_locations.remove(&from) {
+            self.agent_locations.entry(to).or_insert(loc);
+        }
+        if let Some(src_prof) = self.trust_profiles.remove(&from) {
+            self.trust_profiles
+                .entry(to)
+                .and_modify(|dst| {
+                    dst.corroborated += src_prof.corroborated;
+                    dst.refuted += src_prof.refuted;
+                    dst.last_updated_epoch = dst.last_updated_epoch.max(src_prof.last_updated_epoch);
+                })
+                .or_insert_with(|| AgentTrustProfile {
+                    agent: to,
+                    corroborated: src_prof.corroborated,
+                    refuted: src_prof.refuted,
+                    last_updated_epoch: src_prof.last_updated_epoch,
+                });
+        }
+        for claims in self.speaker_claims.values_mut() {
+            for entry in claims.iter_mut() {
+                if entry.0 == from {
+                    entry.0 = to;
+                }
+            }
+            // Keep the most recent claim per speaker if both ids appeared for the same key.
+            let mut deduped: Vec<SpeakerClaim> = Vec::with_capacity(claims.len());
+            for c in claims.drain(..) {
+                if let Some(existing) = deduped.iter_mut().find(|e| e.0 == c.0) {
+                    if c.2 >= existing.2 {
+                        *existing = c;
+                    }
+                } else {
+                    deduped.push(c);
+                }
+            }
+            *claims = deduped;
+        }
+        let old_beliefs = std::mem::take(&mut self.scoped_beliefs);
+        for ((scope, subj, rel), mut entry) in old_beliefs {
+            let new_scope = match scope {
+                BeliefScope::Agent(a) if a == from => BeliefScope::Agent(to),
+                BeliefScope::NestedAgent { holder, about } => BeliefScope::NestedAgent {
+                    holder: if holder == from { to } else { holder },
+                    about: if about == from { to } else { about },
+                },
+                other => other,
+            };
+            entry.scope = new_scope;
+            if entry.source_agent == Some(from) {
+                entry.source_agent = Some(to);
+            }
+            self.scoped_beliefs
+                .entry((new_scope, subj, rel))
+                .and_modify(|existing| {
+                    if entry.observed_epoch >= existing.observed_epoch {
+                        *existing = entry.clone();
+                    }
+                })
+                .or_insert(entry);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

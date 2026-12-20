@@ -1506,6 +1506,46 @@ impl CognitiveEngine {
         crate::tom::ingest_epistemic_sentence(&mut self.memory, lang, text, self.epoch)
     }
 
+    /// Attributes spoken testimony to a Plane-3 voice prototype (minting a **nameless**
+    /// `ConceptId` if novel, rejecting self-voice echoes, and abstaining on sub-second clips)
+    /// and forwards accepted claims into `EpistemicWorldState::observe_testimony` (`M79`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_spoken_testimony(
+        &mut self,
+        speaker_embedding: &[f32],
+        voiced_secs: f32,
+        active_tts_playback: bool,
+        listener: Option<ConceptId>,
+        subject: ConceptId,
+        relation: SemanticRelationKind,
+        claimed_target: ConceptId,
+    ) -> neuroaxis_memory::SpeakerMatchResult {
+        let epoch = self.epoch;
+        let res = self.memory.identify_or_mint_speaker(
+            speaker_embedding,
+            voiced_secs,
+            epoch,
+            active_tts_playback,
+        );
+        match res {
+            neuroaxis_memory::SpeakerMatchResult::Matched { concept_id, .. }
+            | neuroaxis_memory::SpeakerMatchResult::Minted { concept_id, .. } => {
+                self.memory.epistemic_state_mut().observe_testimony(
+                    concept_id,
+                    listener,
+                    subject,
+                    relation,
+                    claimed_target,
+                    epoch,
+                    false,
+                );
+            }
+            neuroaxis_memory::SpeakerMatchResult::SelfVoiceEcho { .. }
+            | neuroaxis_memory::SpeakerMatchResult::AbstainedShortUtterance { .. } => {}
+        }
+        res
+    }
+
     /// Attempts to answer an explicit Theory of Mind or metacognitive Self-Model query (`M62`).
     pub fn answer_tom_query(
         &self,
