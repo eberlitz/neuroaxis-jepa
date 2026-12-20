@@ -2,9 +2,11 @@
 //! technical/diff hygiene, clause segmentation, rolling working-memory coreference,
 //! and table-driven EN/PT typed relation induction without an LLM or separate code brain.
 
+use std::collections::VecDeque;
+
 use neuroaxis_core::{
     CognitiveAction, ConceptId, EpisodeRoles, LanguageTag, PartOfSpeech, SemanticCategory,
-    normalize_token, singularize_en_lemma, tokenize_words,
+    SemanticRelationKind, normalize_token, singularize_en_lemma, tokenize_words,
 };
 use neuroaxis_memory::{AssociativeMemory, MemoryError, RelationLearnStatus, RelationSource};
 
@@ -298,7 +300,60 @@ pub fn segment_clauses(text: &str) -> Vec<String> {
     segment_clauses_with_grammar(text, &LanguageTag::en(), default_grammar_rule_store())
 }
 
-/// Rolling working-memory coreference state tracking salient referents across clauses.
+/// Number of conversational turns kept in [`DiscourseMemory`]'s dialogue ring (`M97`).
+pub const DIALOGUE_HISTORY_TURNS: usize = 6;
+
+/// Who produced a [`DialogueTurn`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogueSpeaker {
+    User,
+    System,
+}
+
+/// Coarse dialogue act of a turn (`M97`; the neural tagger in `M98` refines it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogueAct {
+    Query,
+    Assert,
+    LexicalCorrect,
+    FactualCorrect,
+    Clarify,
+}
+
+/// Referent of a 1st/2nd-person deictic token (`M97`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeicticReferent {
+    /// The current dialogue speaker (ToM speaker concept from `M79` when identified).
+    Speaker(Option<ConceptId>),
+    /// The system itself (`SelfModel`).
+    SelfModel,
+}
+
+/// A relational claim made during a turn, the target of later factual corrections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DialogueClaim {
+    pub subject: ConceptId,
+    pub relation: SemanticRelationKind,
+    pub target: ConceptId,
+}
+
+/// One conversational turn in the [`DiscourseMemory`] dialogue ring (`M97`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DialogueTurn {
+    pub speaker: DialogueSpeaker,
+    /// ToM speaker concept (`EpistemicWorldState`) for user turns, when identified.
+    pub speaker_id: Option<ConceptId>,
+    pub raw_text: String,
+    pub parsed_act: DialogueAct,
+    pub active_concepts: Vec<ConceptId>,
+    pub primed_surfaces: Vec<(ConceptId, String)>,
+    pub deixis: Vec<(String, DeicticReferent)>,
+    /// Relational claim made in this turn, if any.
+    pub claim: Option<DialogueClaim>,
+}
+
+/// Rolling working-memory coreference state tracking salient referents across clauses, plus a
+/// bounded multi-turn dialogue ring (`M97`).
 #[derive(Debug, Clone, Default)]
 pub struct DiscourseMemory {
     last_person: Option<(ConceptId, String)>,
@@ -307,6 +362,8 @@ pub struct DiscourseMemory {
     last_entity: Option<(ConceptId, String)>,
     last_entity_is_grounded_person: bool,
     last_plural_agents: Vec<(ConceptId, String)>,
+    turns: VecDeque<DialogueTurn>,
+    active_speaker: Option<ConceptId>,
 }
 
 impl DiscourseMemory {
@@ -317,6 +374,44 @@ impl DiscourseMemory {
         self.last_entity = None;
         self.last_entity_is_grounded_person = false;
         self.last_plural_agents.clear();
+        self.turns.clear();
+    }
+
+    /// Appends a turn, evicting the oldest beyond [`DIALOGUE_HISTORY_TURNS`].
+    pub fn push_turn(&mut self, turn: DialogueTurn) {
+        if self.turns.len() >= DIALOGUE_HISTORY_TURNS {
+            self.turns.pop_front();
+        }
+        self.turns.push_back(turn);
+    }
+
+    /// Dialogue turns, oldest first.
+    pub fn dialogue_turns(&self) -> impl Iterator<Item = &DialogueTurn> {
+        self.turns.iter()
+    }
+
+    /// Most recent relational claim in the dialogue ring (either party).
+    pub fn last_claim(&self) -> Option<DialogueClaim> {
+        self.turns.iter().rev().find_map(|t| t.claim)
+    }
+
+    /// Binds the current dialogue speaker to a ToM speaker concept (`M79`), or `None` for an
+    /// unidentified text user.
+    pub fn set_active_speaker(&mut self, speaker: Option<ConceptId>) {
+        self.active_speaker = speaker;
+    }
+
+    pub fn active_speaker(&self) -> Option<ConceptId> {
+        self.active_speaker
+    }
+
+    /// Resolves a deictic pronoun class to its dialogue referent.
+    pub fn deictic_referent(&self, class: PronounReferentClass) -> Option<DeicticReferent> {
+        match class {
+            PronounReferentClass::Speaker => Some(DeicticReferent::Speaker(self.active_speaker)),
+            PronounReferentClass::Addressee => Some(DeicticReferent::SelfModel),
+            _ => None,
+        }
     }
 
     /// Updates salient entity antecedents from the highest-weighted resolved concepts of a clause.
@@ -514,6 +609,8 @@ impl DiscourseMemory {
                 .or(self.last_person.as_ref())
                 .or(self.last_object.as_ref()),
             PronounReferentClass::PluralAgents => self.last_entity.as_ref(),
+            // Deixis binds to dialogue participants, never to a lexical antecedent.
+            PronounReferentClass::Speaker | PronounReferentClass::Addressee => None,
         }
     }
 

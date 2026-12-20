@@ -731,6 +731,9 @@ const MAX_SAVED_FRAMES: usize = 2048;
 /// Maximum number of distinct latent senses automatically split onto a single surface lexeme.
 pub const MAX_SENSES_PER_SURFACE: usize = 6;
 
+/// Strength below which a dialogue lexical prime stops overriding `label_for` (`M97`).
+pub const LEXICAL_PRIME_FLOOR: f32 = 0.25;
+
 mod f32_le_bytes {
     use serde::{Deserializer, Serializer, de};
 
@@ -1124,6 +1127,9 @@ pub struct AssociativeMemory {
     canonical_labels: HashMap<(ConceptId, LanguageTag), String>,
     /// Derived O(1) fallback label index (any bound language) for `label_for`; rebuilt on load.
     any_label_index: HashMap<ConceptId, String>,
+    /// Runtime-only decaying dialogue lexical primes `(id, lang) -> (partner surface, strength)`
+    /// (`M97`, `R-242`); never persisted, rolled back with eval snapshots.
+    lexical_primes: HashMap<(ConceptId, LanguageTag), (String, f32)>,
     exceptions: HashMap<(LanguageTag, String), String>,
     synapses: Vec<Vec<(ConceptId, f32)>>,
     episodes: VecDeque<EpisodicTrace>,
@@ -1188,6 +1194,7 @@ impl AssociativeMemory {
             reverse_lexicon: HashMap::new(),
             canonical_labels: HashMap::new(),
             any_label_index: HashMap::new(),
+            lexical_primes: HashMap::new(),
             exceptions: HashMap::new(),
             synapses: Vec::new(),
             episodes: VecDeque::new(),
@@ -3005,10 +3012,62 @@ impl AssociativeMemory {
             .map(String::as_str)
     }
 
-    /// Returns a human-readable label for `id` in `preferred_lang`, preferring canonical headwords,
-    /// falling back to `"en"`, `[modality:id]` for nameless concepts, other bound languages, or `id`.
+    /// Primes the dialogue partner's surface `surface` for `(id, lang)` (`M97`, `R-242`) so
+    /// `label_for` mirrors it over static canonical ties until the prime decays. Only surfaces
+    /// already bound to `id` in `lang` are accepted; returns `true` when primed.
+    pub fn prime_surface(&mut self, id: ConceptId, lang: &LanguageTag, surface: &str, strength: f32) -> bool {
+        let cid = self.canonical_id(id);
+        let normalized = normalize_token(surface);
+        let bound = self
+            .lexicon
+            .get(&(lang.clone(), normalized.clone()))
+            .is_some_and(|hits| hits.iter().any(|&(c, _)| self.canonical_id(c) == cid));
+        if !bound || !strength.is_finite() || strength <= 0.0 {
+            return false;
+        }
+        self.lexical_primes
+            .insert((cid, lang.clone()), (normalized, strength.min(1.0)));
+        true
+    }
+
+    /// Multiplies every dialogue lexical prime by `factor`, dropping primes below
+    /// [`LEXICAL_PRIME_FLOOR`].
+    pub fn decay_lexical_primes(&mut self, factor: f32) {
+        self.lexical_primes.retain(|_, (_, s)| {
+            *s *= factor;
+            *s >= LEXICAL_PRIME_FLOOR
+        });
+    }
+
+    /// Drops all dialogue lexical primes (e.g. at a conversation boundary).
+    pub fn clear_lexical_primes(&mut self) {
+        self.lexical_primes.clear();
+    }
+
+    /// Returns the active primed partner surface for `(id, lang)`, if any.
+    pub fn primed_surface(&self, id: ConceptId, lang: &LanguageTag) -> Option<&str> {
+        let cid = self.canonical_id(id);
+        self.lexical_primes
+            .get(&(cid, lang.clone()))
+            .filter(|(_, s)| *s >= LEXICAL_PRIME_FLOOR)
+            .map(|(w, _)| w.as_str())
+    }
+
+    /// Returns the primed partner surface for `(id, lang)` if active, else the registered
+    /// canonical label (`M97`).
+    pub fn preferred_label(&self, id: ConceptId, lang: &LanguageTag) -> Option<&str> {
+        self.primed_surface(id, lang)
+            .or_else(|| self.canonical_label(id, lang))
+    }
+
+    /// Returns a human-readable label for `id` in `preferred_lang`, preferring an active dialogue
+    /// prime, then canonical headwords, falling back to `"en"`, `[modality:id]` for nameless
+    /// concepts, other bound languages, or `id`.
     pub fn label_for(&self, id: ConceptId, preferred_lang: &LanguageTag) -> String {
         let cid = self.canonical_id(id);
+        if let Some(primed) = self.primed_surface(cid, preferred_lang) {
+            return primed.to_string();
+        }
         if let Some(canon) = self.canonical_labels.get(&(cid, preferred_lang.clone())) {
             return canon.clone();
         }
@@ -7311,6 +7370,7 @@ impl AssociativeMemory {
             reverse_lexicon,
             canonical_labels,
             any_label_index: HashMap::new(),
+            lexical_primes: HashMap::new(),
             exceptions,
             synapses: snap.synapses,
             episodes: snap.episodes.into_iter().collect(),
@@ -10619,6 +10679,24 @@ impl AssociativeMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lexical_primes_mirror_partner_surface_then_decay() {
+        let mut mem = seed_english_lexicon(64);
+        let en = LanguageTag::en();
+        let dog = mem.lookup_lexeme(&en, "dog").unwrap()[0].0;
+        mem.bind_lexeme_hebbian("pup", en.clone(), dog, 0.1);
+        let base = mem.label_for(dog, &en);
+        assert!(!mem.prime_surface(dog, &en, "beach", 1.0), "unbound surfaces are never primed");
+        assert!(mem.prime_surface(dog, &en, "pup", 1.0));
+        assert_eq!(mem.label_for(dog, &en), "pup");
+        assert_eq!(mem.preferred_label(dog, &en), Some("pup"));
+        mem.decay_lexical_primes(0.6);
+        assert_eq!(mem.label_for(dog, &en), "pup");
+        mem.decay_lexical_primes(0.3);
+        assert_eq!(mem.label_for(dog, &en), base);
+        assert_eq!(mem.primed_surface(dog, &en), None);
+    }
 
     #[test]
     fn associative_priming_recalls_related_concepts() {

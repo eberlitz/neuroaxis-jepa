@@ -267,6 +267,16 @@ fn print_telemetry(t: &EpochTelemetry) {
                     "           action=AskQuestion(target={target}, u={uncertainty:.2}, \"{question}\")"
                 );
             }
+            CognitiveAction::Clarify {
+                surface,
+                suggestion,
+                question,
+                uncertainty,
+            } => {
+                println!(
+                    "           action=Clarify(surface='{surface}', suggestion={suggestion:?}, u={uncertainty:.2}, \"{question}\")"
+                );
+            }
             CognitiveAction::PruneQuarantine {
                 expired_count,
                 promoted_count,

@@ -787,6 +787,14 @@ pub enum CognitiveAction {
         question: String,
         uncertainty: f32,
     },
+    /// Uncertainty-gated dialogue clarification about a span the system cannot ground (typo,
+    /// unknown word, unparsed language) instead of minting a concept for it (`M97`, `R-244`).
+    Clarify {
+        surface: String,
+        suggestion: Option<String>,
+        question: String,
+        uncertainty: f32,
+    },
     /// Periodic quarantine sweep pruning transient/noise concepts and promoting grounded ones.
     PruneQuarantine {
         expired_count: usize,

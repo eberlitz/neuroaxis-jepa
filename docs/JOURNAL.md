@@ -673,3 +673,16 @@
   - `repair_accuracy >= 80%` (`+60 pp`).
   - `EN`/`PT` `teach_control` stays `100%` and `EN`/`PT` `over_clarify` stays `0` (no over-gating of real teaching).
   - `0` `.bpk` writes; `eval --session data/sessions/live` `Composite 100.0`; 4 invariant tests, workspace tests and `clippy -D warnings` PASS.
+- **Outcome (same suite, same session, Apple M1 Metal, `36.7s`):**
+  | Metric | Step 0 | M97 | Gate |
+  |---|---|---|---|
+  | `spurious_concept_mint_rate` | `87.1%` (27/31) | **`0.0%` (0/31)** | `0.0%` ✅ |
+  | `clarify_on_unknown%` | `0.0%` (0/20) | **`100.0%` (20/20)** | `>= 80%` ✅ |
+  | `lexical_mirror_rate` | `0.0%` (0/4) | **`100.0%` (4/4)** | `>= 95%` ✅ |
+  | `repair_accuracy` | `20.0%` (2/10) | **`100.0%` (10/10)** | `>= 80%` ✅ |
+  | `EN`/`PT` `teach_control` / `over_clarify` | `2/2` / `0/2` | `2/2` / `0/2` | held ✅ |
+  | `ES`/`DE` `teach_control` / `over_clarify` | `0/2` / `0/2` | `0/2` / `2/2` | not gated |
+  - `eval --session data/sessions/live`: `Composite 100.0 / 100.0`, Suite A QA `100%`, `quar_leaks=0`, `prov_leaks=0`, Ripple-Revision `100%`, BWT `+0.0%`; `memory.cbor` SHA unchanged across bench and eval; `0` `.bpk` writes.
+  - **Mechanism:** `dialogue.rs` gate on `HumanDirect` utterances (before Q&A/induction): grammar-rule `Speaker`/`Addressee` deixis (new `PronounReferentClass` variants, `EN`/`PT` seeds merged into older sessions by deterministic rule id) is stripped from the analysis text; `"X, <neg> Y"` contrast clauses become lexical corrections (`set_canonical_label` + prime) or factual corrections of the latest `DialogueClaim` (AGM `contradict_relation` + relearn + ToM testimony when the speaker is known); typos (split / one edit over the utterance's own alphabet), unknown words in questions, languages without a frame model or relation pattern, and frame predictions below `1 - SelfModel.recheck_uncertainty_threshold` emit `CognitiveAction::Clarify` (known concepts stay active for coreference) instead of minting. `DiscourseMemory` keeps a `6`-turn `DialogueTurn` ring; `AssociativeMemory` keeps runtime-only lexical primes (`x0.6` per user turn, floor `0.25`) read by `label_for` and `preferred_label` (vocoder slots).
+  - **Honest limits:** `ES`/`DE` teach turns now clarify rather than silently learning nothing (no `ES`/`DE` "is a" pattern in the live grammar); the suite is small and hand-built; a reply to a `Clarify` is not yet bound to the clarified surface; colloquial/indirect corrections are left to `M98`.
+- **Verdict:** **PASS — Completed (Kept).**

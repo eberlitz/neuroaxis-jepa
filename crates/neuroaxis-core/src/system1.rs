@@ -54,8 +54,8 @@ impl S1Observation {
     /// Packs sanitized, bounded sensory + homeostatic signals into `[S1_OBS_DIM]`.
     pub fn to_feature_vec(self) -> [f32; S1_OBS_DIM] {
         let mut out = [0.0f32; S1_OBS_DIM];
-        for i in 0..10 {
-            out[i] = clean_clamp(self.sensor_channels[i], -1.0, 1.0);
+        for (o, &v) in out.iter_mut().zip(self.sensor_channels.iter()).take(10) {
+            *o = clean_clamp(v, -1.0, 1.0);
         }
         out[10] = clean_clamp(self.goal_heading_delta, -1.0, 1.0);
         out[11] = clean_clamp(self.goal_distance / 10.0, 0.0, 1.0);

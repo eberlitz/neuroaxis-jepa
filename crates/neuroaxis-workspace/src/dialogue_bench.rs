@@ -143,7 +143,10 @@ fn parse_suite() -> Result<Vec<DialogueCase>, WorkspaceError> {
 
 /// Returns `true` when `action` asks the dialogue partner for clarification.
 fn is_clarification(action: &CognitiveAction) -> bool {
-    matches!(action, CognitiveAction::AskQuestion { .. })
+    matches!(
+        action,
+        CognitiveAction::AskQuestion { .. } | CognitiveAction::Clarify { .. }
+    )
 }
 
 fn candidates(mem: &AssociativeMemory, lang: &LanguageTag, surface: &str) -> Vec<ConceptId> {
@@ -163,7 +166,9 @@ fn relation_held(mem: &AssociativeMemory, lang: &LanguageTag, subj: &str, tgt: &
 }
 
 /// Runs the embedded suite against `engine`, rolling back after every dialogue.
-pub fn run_dialogue_bench(engine: &mut CognitiveEngine) -> Result<DialogueBenchReport, WorkspaceError> {
+pub fn run_dialogue_bench(
+    engine: &mut CognitiveEngine,
+) -> Result<DialogueBenchReport, WorkspaceError> {
     let cases = parse_suite()?;
     let t0 = Instant::now();
     let mut report = DialogueBenchReport {
@@ -176,8 +181,12 @@ pub fn run_dialogue_bench(engine: &mut CognitiveEngine) -> Result<DialogueBenchR
             .probes
             .iter()
             .map(|p| match p {
-                Probe::Label { surface, .. } => !candidates(engine.memory(), &lang, surface).is_empty(),
-                Probe::Relation { subject, target, .. } => {
+                Probe::Label { surface, .. } => {
+                    !candidates(engine.memory(), &lang, surface).is_empty()
+                }
+                Probe::Relation {
+                    subject, target, ..
+                } => {
                     case.category == "teach_control"
                         || [subject, target]
                             .iter()
@@ -210,15 +219,18 @@ pub fn run_dialogue_bench(engine: &mut CognitiveEngine) -> Result<DialogueBenchR
                 let grew = candidates(engine.memory(), &lang, surf)
                     .iter()
                     .any(|c| !prev.contains(c));
-                let activated = tel
+                let hits: Vec<&str> = tel
                     .active_concepts
                     .iter()
-                    .any(|(c, _, _)| prev.contains(&engine.memory().canonical_id(*c)));
+                    .filter(|(c, _, _)| prev.contains(&engine.memory().canonical_id(*c)))
+                    .map(|(_, l, _)| l.as_str())
+                    .collect();
+                let activated = !hits.is_empty();
                 let spurious = induced || grew || activated;
                 m.spurious_mint.add(spurious);
                 if spurious {
                     report.failures.push(format!(
-                        "{}#{ti}: spurious mint/activation of '{surf}' (induced={induced}, grew={grew}, activated={activated})",
+                        "{}#{ti}: spurious mint/activation of '{surf}' (induced={induced}, grew={grew}, activated={hits:?})",
                         case.id
                     ));
                 }
@@ -340,12 +352,36 @@ pub fn print_dialogue_bench_report(report: &DialogueBenchReport) {
 /// Prints `cur - base` deltas for the headline metrics.
 pub fn print_dialogue_bench_comparison(base: &DialogueBenchReport, cur: &DialogueBenchReport) {
     let rows = [
-        ("spurious_concept_mint_rate", base.spurious_concept_mint_rate(), cur.spurious_concept_mint_rate()),
-        ("lexical_mirror_rate", base.lexical_mirror_rate(), cur.lexical_mirror_rate()),
-        ("clarify_on_unknown", base.clarify_on_unknown_pct(), cur.clarify_on_unknown_pct()),
-        ("over_clarify", base.overall.over_clarify.pct(), cur.overall.over_clarify.pct()),
-        ("repair_accuracy", base.repair_accuracy(), cur.repair_accuracy()),
-        ("teach_control", base.overall.teach_control.pct(), cur.overall.teach_control.pct()),
+        (
+            "spurious_concept_mint_rate",
+            base.spurious_concept_mint_rate(),
+            cur.spurious_concept_mint_rate(),
+        ),
+        (
+            "lexical_mirror_rate",
+            base.lexical_mirror_rate(),
+            cur.lexical_mirror_rate(),
+        ),
+        (
+            "clarify_on_unknown",
+            base.clarify_on_unknown_pct(),
+            cur.clarify_on_unknown_pct(),
+        ),
+        (
+            "over_clarify",
+            base.overall.over_clarify.pct(),
+            cur.overall.over_clarify.pct(),
+        ),
+        (
+            "repair_accuracy",
+            base.repair_accuracy(),
+            cur.repair_accuracy(),
+        ),
+        (
+            "teach_control",
+            base.overall.teach_control.pct(),
+            cur.overall.teach_control.pct(),
+        ),
     ];
     println!("=== bench dialogue A/B (base -> cur) ===");
     for (name, b, c) in rows {
@@ -362,7 +398,11 @@ mod tests {
         let cases = parse_suite().expect("suite parses");
         assert_eq!(cases.len(), 60);
         for lang in ["en", "pt", "es", "de"] {
-            assert_eq!(cases.iter().filter(|c| c.lang == lang).count(), 15, "{lang}");
+            assert_eq!(
+                cases.iter().filter(|c| c.lang == lang).count(),
+                15,
+                "{lang}"
+            );
         }
         let mut ids: Vec<&str> = cases.iter().map(|c| c.id.as_str()).collect();
         ids.sort_unstable();

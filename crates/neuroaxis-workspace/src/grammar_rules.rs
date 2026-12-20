@@ -110,6 +110,11 @@ pub enum PronounReferentClass {
     PersonOrEntity,
     /// Resolves to `last_plural_agents` when populated, else `last_entity` (e.g. EN `they`, PT `eles`).
     PluralAgents,
+    /// 1st-person deixis bound to the current dialogue speaker, never to a lexical concept
+    /// (e.g. EN `I`, PT `eu`; `M97`).
+    Speaker,
+    /// 2nd-person deixis bound to the system's own `SelfModel` (e.g. EN `you`, PT `você`; `M97`).
+    Addressee,
 }
 
 impl PronounReferentClass {
@@ -119,6 +124,8 @@ impl PronounReferentClass {
             "object" | "thing" | "entity_or_object" | "neuter" => Some(Self::EntityOrObject),
             "entity" | "person_or_entity" | "any" => Some(Self::PersonOrEntity),
             "plural" | "plural_agents" | "group" => Some(Self::PluralAgents),
+            "speaker" | "first_person" | "1st" => Some(Self::Speaker),
+            "addressee" | "second_person" | "2nd" => Some(Self::Addressee),
             _ => None,
         }
     }
@@ -661,6 +668,27 @@ impl GrammarRuleStore {
             (&pt, "isto", PronounReferentClass::EntityOrObject, false),
             (&pt, "eles", PronounReferentClass::PluralAgents, true),
             (&pt, "elas", PronounReferentClass::PluralAgents, true),
+            (&en, "i", PronounReferentClass::Speaker, false),
+            (&en, "me", PronounReferentClass::Speaker, false),
+            (&en, "my", PronounReferentClass::Speaker, false),
+            (&en, "mine", PronounReferentClass::Speaker, false),
+            (&en, "myself", PronounReferentClass::Speaker, false),
+            (&en, "you", PronounReferentClass::Addressee, false),
+            (&en, "your", PronounReferentClass::Addressee, false),
+            (&en, "yours", PronounReferentClass::Addressee, false),
+            (&en, "yourself", PronounReferentClass::Addressee, false),
+            (&pt, "eu", PronounReferentClass::Speaker, false),
+            (&pt, "me", PronounReferentClass::Speaker, false),
+            (&pt, "mim", PronounReferentClass::Speaker, false),
+            (&pt, "comigo", PronounReferentClass::Speaker, false),
+            (&pt, "meu", PronounReferentClass::Speaker, false),
+            (&pt, "minha", PronounReferentClass::Speaker, false),
+            (&pt, "você", PronounReferentClass::Addressee, false),
+            (&pt, "voce", PronounReferentClass::Addressee, false),
+            (&pt, "tu", PronounReferentClass::Addressee, false),
+            (&pt, "te", PronounReferentClass::Addressee, false),
+            (&pt, "ti", PronounReferentClass::Addressee, false),
+            (&pt, "contigo", PronounReferentClass::Addressee, false),
         ] {
             store.add_seeded_rule(
                 lang.clone(),
@@ -776,6 +804,22 @@ impl GrammarRuleStore {
                 "contradiction_updated",
                 "memória atualizada: removida relação '{subj} {rel} {tgt}'.",
             ),
+            (&en_tag, "clarify_typo", "did you mean '{fix}'? I don't know '{surf}'."),
+            (&pt_tag, "clarify_typo", "você quis dizer '{fix}'? não conheço '{surf}'."),
+            (&en_tag, "clarify_unknown", "I don't know '{surf}' yet. what is it?"),
+            (&pt_tag, "clarify_unknown", "ainda não conheço '{surf}'. o que é?"),
+            (&en_tag, "lexical_correction", "ok: '{preferred}', not '{rejected}'."),
+            (&pt_tag, "lexical_correction", "certo: '{preferred}', não '{rejected}'."),
+            (
+                &en_tag,
+                "factual_correction",
+                "updated memory: '{subj}' is '{new}', not '{old}'.",
+            ),
+            (
+                &pt_tag,
+                "factual_correction",
+                "memória atualizada: '{subj}' é '{new}', não '{old}'.",
+            ),
         ] {
             store.add_seeded_rule(
                 lang_tag.clone(),
@@ -787,6 +831,29 @@ impl GrammarRuleStore {
         }
 
         store
+    }
+
+    /// Adds seeded bootstrap rules missing from a loaded store (matched by deterministic rule id,
+    /// so learned, revised or retracted rules are never overwritten); returns how many were added.
+    pub fn merge_missing_seeded_defaults(&mut self) -> usize {
+        let have: HashSet<String> =
+            self.rules.iter().map(|r| r.id.clone()).collect();
+        let missing: Vec<DeclarativeGrammarRule> = Self::with_seeded_en_pt_defaults()
+            .rules
+            .into_iter()
+            .filter(|r| !have.contains(&r.id))
+            .collect();
+        let n = missing.len();
+        self.rules.extend(missing);
+        n
+    }
+
+    /// Returns the deictic referent class of `tok_lower` (`Speaker`/`Addressee`) if a pronoun
+    /// rule marks it as 1st/2nd-person deixis for `lang` (`M97`).
+    pub fn deictic_class(&self, lang: &LanguageTag, tok_lower: &str) -> Option<PronounReferentClass> {
+        self.lookup_pronoun(lang, tok_lower)
+            .map(|(c, _)| c)
+            .filter(|c| matches!(c, PronounReferentClass::Speaker | PronounReferentClass::Addressee))
     }
 
     fn add_seeded_rule(&mut self, lang: LanguageTag, kind: GrammarRuleKind) {
@@ -1686,6 +1753,20 @@ impl GrammarRuleStore {
         })
     }
 
+    /// Returns `true` if `tok_lower` occurs in any active question-schema cue for `lang` (or the
+    /// seeded EN/PT fallback), e.g. `what` in `["what", "is"]` (`M97`).
+    pub fn is_question_cue_token(&self, lang: &LanguageTag, tok_lower: &str) -> bool {
+        self.rules.iter().any(|r| {
+            !r.retracted
+                && (r.lang == *lang || r.lang.as_str() == "en" || r.lang.as_str() == "pt")
+                && matches!(
+                    &r.kind,
+                    GrammarRuleKind::QuestionSchemaRule { cue_tokens, .. }
+                        if cue_tokens.iter().any(|c| c == tok_lower)
+                )
+        })
+    }
+
     /// Returns `true` if `tok_lower` is an active pronoun or single-token question cue for `lang`.
     pub fn is_pronoun_or_interrogative(&self, lang: &LanguageTag, tok_lower: &str) -> bool {
         if self.lookup_pronoun(lang, tok_lower).is_some() {
@@ -2023,6 +2104,21 @@ mod tests {
         assert!(store.lookup_pronoun(&LanguageTag::en(), "he").is_some());
         assert!(store.rules_for_lang(&LanguageTag::new("de")).is_empty());
         assert!(store.rules_for_lang(&LanguageTag::new("es")).is_empty());
+    }
+
+    #[test]
+    fn merge_missing_seeded_defaults_adds_new_deixis_seeds_once() {
+        let pt = LanguageTag::pt();
+        let mut store = GrammarRuleStore::with_seeded_en_pt_defaults();
+        assert_eq!(store.deictic_class(&pt, "eu"), Some(PronounReferentClass::Speaker));
+        assert_eq!(store.deictic_class(&pt, "ele"), None);
+        store.rules.retain(|r| {
+            !matches!(&r.kind, GrammarRuleKind::PronounRule { surface, .. } if surface == "eu")
+        });
+        assert_eq!(store.deictic_class(&pt, "eu"), None);
+        assert_eq!(store.merge_missing_seeded_defaults(), 1);
+        assert_eq!(store.deictic_class(&pt, "eu"), Some(PronounReferentClass::Speaker));
+        assert_eq!(store.merge_missing_seeded_defaults(), 0);
     }
 
     #[test]

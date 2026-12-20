@@ -261,7 +261,9 @@ pub fn load_session_grammar_and_learner(
 ) -> Result<(bool, bool), WorkspaceError> {
     let paths = SessionPaths::in_dir(dir);
     let loaded_grammar = if paths.grammar_rules_path.is_file() {
-        let store = GrammarRuleStore::load_json(&paths.grammar_rules_path)?;
+        let mut store = GrammarRuleStore::load_json(&paths.grammar_rules_path)?;
+        // Seeds added after the session was saved (e.g. `M97` deixis) reach older sessions.
+        store.merge_missing_seeded_defaults();
         *engine.grammar_rules_mut() = store;
         true
     } else {

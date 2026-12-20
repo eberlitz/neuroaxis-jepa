@@ -11,6 +11,7 @@ pub mod daemon;
 pub mod decoders;
 pub mod declarative_index;
 pub mod deep_sleep;
+pub mod dialogue;
 pub mod dialogue_bench;
 pub mod discourse;
 pub mod embodied;
@@ -248,7 +249,8 @@ pub use dialogue_bench::{
     print_dialogue_bench_report, run_dialogue_bench,
 };
 pub use discourse::{
-    DiscourseMemory, DiscourseNormalized, TechnicalCue, TypedRelationInduction,
+    DIALOGUE_HISTORY_TURNS, DeicticReferent, DialogueAct, DialogueClaim, DialogueSpeaker,
+    DialogueTurn, DiscourseMemory, DiscourseNormalized, TechnicalCue, TypedRelationInduction,
     normalize_discourse_text, normalize_utterance_for_engine, segment_clauses,
     segment_clauses_with_grammar, try_induce_typed_relations,
 };

@@ -424,14 +424,14 @@ fn build_live_vocoder_inputs(
         if let Some(emb) = engine.memory().concept_embedding(canon) {
             let lbl = engine
                 .memory()
-                .canonical_label(canon, lang)
+                .preferred_label(canon, lang)
                 .unwrap_or_default();
             push_span_and_slot(lbl, emb, true);
             if idx == 0 {
                 for (_, tgt, _) in engine.memory().relations_for(canon).iter().take(3) {
                     let tcanon = engine.memory().canonical_id(*tgt);
                     if let (Some(tl), Some(te)) = (
-                        engine.memory().canonical_label(tcanon, lang),
+                        engine.memory().preferred_label(tcanon, lang),
                         engine.memory().concept_embedding(tcanon),
                     ) {
                         push_span_and_slot(tl, te, true);
@@ -443,7 +443,7 @@ fn build_live_vocoder_inputs(
     for &(rcid, _, _) in thought.telemetry.recalled_associations.iter().take(3) {
         let rcanon = engine.memory().canonical_id(rcid);
         if let (Some(rl), Some(re)) = (
-            engine.memory().canonical_label(rcanon, lang),
+            engine.memory().preferred_label(rcanon, lang),
             engine.memory().concept_embedding(rcanon),
         ) {
             push_span_and_slot(rl, re, true);

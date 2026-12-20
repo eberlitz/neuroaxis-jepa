@@ -23,7 +23,8 @@ use crate::deep_sleep::{
     SpeechDistillSample,
 };
 use crate::discourse::{
-    DiscourseMemory, normalize_discourse_text_with_grammar, segment_clauses_with_grammar,
+    DialogueAct, DialogueClaim, DialogueSpeaker, DialogueTurn, DiscourseMemory,
+    normalize_discourse_text_with_grammar, segment_clauses_with_grammar,
     try_contradict_typed_relation_with_grammar, try_induce_typed_relations_with_grammar,
 };
 use crate::encoder_alignment::{AlignedEncoderBridge, AnchorPair, semantic_drift_compensation};
@@ -1686,9 +1687,22 @@ impl CognitiveEngine {
         }
     }
 
-    /// Clears rolling coreference state when starting a new unrelated document or thread.
+    /// Clears rolling coreference state and dialogue lexical primes when starting a new
+    /// unrelated document or thread.
     pub fn clear_discourse_memory(&mut self) {
         self.discourse_memory.clear();
+        self.memory.clear_lexical_primes();
+    }
+
+    /// Read-only discourse/dialogue state (`M97` dialogue ring).
+    pub fn discourse_memory(&self) -> &DiscourseMemory {
+        &self.discourse_memory
+    }
+
+    /// Binds the current dialogue speaker to a ToM speaker concept (`M79`), or `None` for an
+    /// unidentified text user (`M97` deixis: `I`/`eu` -> speaker).
+    pub fn set_dialogue_speaker(&mut self, speaker: Option<ConceptId>) {
+        self.discourse_memory.set_active_speaker(speaker);
     }
 
     /// Clears transient context completely when switching between unattended `Corpus` curriculum
@@ -1698,6 +1712,7 @@ impl CognitiveEngine {
         self.memory.begin_new_document();
         self.working_activations.clear();
         self.discourse_memory.clear();
+        self.memory.clear_lexical_primes();
         self.plasticity.flush_document_boundary();
         self.cached_workspace_summary.fill(0.0);
         self.cached_context_state.fill(0.0);
@@ -2025,6 +2040,9 @@ impl CognitiveEngine {
         let mut visual_part: Option<Vec<f32>> = None;
         let mut qa_answer: Option<MemoryQaResult> = None;
         let mut negation_summary: Option<String> = None;
+        let mut dialogue_summary: Option<String> = None;
+        let mut dialogue_turn: Option<DialogueTurn> = None;
+        let mut system_claim: Option<DialogueClaim> = None;
         let mut latest_episode_roles: Option<neuroaxis_core::EpisodeRoles> = None;
         let mut reasoning_chain: Vec<(ConceptId, SemanticRelationKind, ConceptId)> = Vec::new();
         let mut epoch_modalities: Vec<ModalityId> = Vec::new();
@@ -2054,6 +2072,61 @@ impl CognitiveEngine {
                         lang,
                         &self.grammar_rules,
                     );
+                // M97 dialogue gate: deixis binding, lexical priming, contrast repair, clarification.
+                let is_dialogue_turn = source == RelationSource::HumanDirect;
+                let is_question = crate::dialogue::is_interrogative(&self.grammar_rules, lang, text);
+                let (analysis_text, deixis) = if is_dialogue_turn {
+                    crate::dialogue::strip_deixis(&self.grammar_rules, lang, &resolved_text)
+                } else {
+                    (resolved_text.clone(), Vec::new())
+                };
+                let contrast = if is_dialogue_turn && taught_grammar_msg.is_none() {
+                    crate::dialogue::parse_contrast(&self.grammar_rules, lang, text)
+                } else {
+                    None
+                };
+                if is_dialogue_turn {
+                    self.memory
+                        .decay_lexical_primes(crate::dialogue::LEXICAL_PRIME_DECAY);
+                    let mut turn = DialogueTurn {
+                        speaker: DialogueSpeaker::User,
+                        speaker_id: self.discourse_memory.active_speaker(),
+                        raw_text: text.clone(),
+                        parsed_act: if is_question {
+                            DialogueAct::Query
+                        } else {
+                            DialogueAct::Assert
+                        },
+                        active_concepts: Vec::new(),
+                        primed_surfaces: Vec::new(),
+                        deixis: deixis
+                            .iter()
+                            .filter_map(|(w, c)| {
+                                self.discourse_memory
+                                    .deictic_referent(*c)
+                                    .map(|r| (w.clone(), r))
+                            })
+                            .collect(),
+                        claim: None,
+                    };
+                    // Mirror the partner's surface forms (R-242); contrast repair primes itself.
+                    if contrast.is_none() {
+                        for tok in tokenize_words(&analysis_text) {
+                            if tok.chars().count() < 3 {
+                                continue;
+                            }
+                            let Some(&(cid, _)) = self.memory.resolve_lexeme(lang, &tok).first()
+                            else {
+                                continue;
+                            };
+                            if self.memory.prime_surface(cid, lang, &tok, 1.0) {
+                                turn.primed_surfaces
+                                    .push((self.memory.canonical_id(cid), tok));
+                            }
+                        }
+                    }
+                    dialogue_turn = Some(turn);
+                }
                 if taught_grammar_msg.is_none()
                     && self.grammar_rules.has_morphosyntactic_rules_for(lang)
                 {
@@ -2258,6 +2331,65 @@ impl CognitiveEngine {
                         target_concept: tom_ans.answer_concept,
                         grounded: matches!(tom_ans.decision.action, neuroaxis_core::KnowDoAbstain::Answer),
                     });
+                } else if let Some(rep) = contrast.as_ref().and_then(|c| {
+                    crate::dialogue::apply_contrast_repair(
+                        &mut self.memory,
+                        &self.grammar_rules,
+                        lang,
+                        c,
+                        self.discourse_memory.last_claim(),
+                        self.discourse_memory.active_speaker(),
+                        self.epoch,
+                    )
+                }) {
+                    self.vram_index.sync_modified_rows(&mut self.memory);
+                    direct_active.extend(rep.active.iter().copied());
+                    let vec_parts: Vec<(&[f32], f32)> = rep
+                        .active
+                        .iter()
+                        .filter_map(|&(c, w)| self.memory.concept_embedding(c).map(|e| (e, w)))
+                        .collect();
+                    syntactic_vec = blend_unit_vecs(&vec_parts, dim);
+                    unknown_ratio = 0.0;
+                    if let Some(t) = dialogue_turn.as_mut() {
+                        t.parsed_act = rep.act;
+                        t.claim = rep.claim;
+                    }
+                    dialogue_summary = Some(rep.summary);
+                } else if let Some(req) = is_dialogue_turn
+                    .then(|| {
+                        crate::dialogue::clarify_gate(
+                            &self.memory,
+                            &self.grammar_rules,
+                            &self.frame_learner,
+                            lang,
+                            &analysis_text,
+                            is_question,
+                            1.0 - self.self_model.recheck_uncertainty_threshold,
+                        )
+                    })
+                    .flatten()
+                {
+                    let question =
+                        crate::dialogue::compose_clarify_question(&self.grammar_rules, lang, &req);
+                    direct_active.extend(req.known.iter().copied());
+                    let vec_parts: Vec<(&[f32], f32)> = req
+                        .known
+                        .iter()
+                        .filter_map(|&(c, w)| self.memory.concept_embedding(c).map(|e| (e, w)))
+                        .collect();
+                    syntactic_vec = blend_unit_vecs(&vec_parts, dim);
+                    actions.push(CognitiveAction::Clarify {
+                        surface: req.surface,
+                        suggestion: req.suggestion,
+                        question: question.clone(),
+                        uncertainty: req.uncertainty,
+                    });
+                    unknown_ratio = 0.5;
+                    if let Some(t) = dialogue_turn.as_mut() {
+                        t.parsed_act = DialogueAct::Clarify;
+                    }
+                    dialogue_summary = Some(question);
                 } else if let Some(qa) = try_answer_memory_query_with_grammar(
                     &self.memory,
                     lang,
@@ -2278,6 +2410,11 @@ impl CognitiveEngine {
                         if let Some(target_cid) = qa.target_concept {
                             let trace = self.reason_multi_hop(target_cid, 4);
                             reasoning_chain = trace.reasoning_chain;
+                            system_claim = crate::dialogue::claim_from_answer(
+                                &self.memory,
+                                target_cid,
+                                &qa.active_concepts,
+                            );
                         }
                     }
                     qa_answer = Some(qa);
@@ -2302,7 +2439,7 @@ impl CognitiveEngine {
                     let analysis = SyntacticRelationalSpecialist::analyze_with_learner_and_source(
                         &mut self.memory,
                         lang,
-                        &resolved_text,
+                        &analysis_text,
                         &workspace_summary,
                         None,
                         Some(&mut self.frame_learner),
@@ -2315,6 +2452,9 @@ impl CognitiveEngine {
                         .any(|a| matches!(a, CognitiveAction::LearnRelation { .. }));
                     direct_active.extend(analysis.active_concepts);
                     actions.extend(analysis.actions);
+                    if let Some(t) = dialogue_turn.as_mut() {
+                        t.claim = crate::dialogue::claim_from_actions(&actions);
+                    }
                     syntactic_vec = analysis.syntactic_vec;
                     unknown_ratio = analysis.unknown_ratio;
                     if !analysis.episode_roles.is_empty() {
@@ -4076,15 +4216,17 @@ impl CognitiveEngine {
                     | CognitiveAction::InducePerceptualConcept { .. }
                     | CognitiveAction::UnifyConcepts { .. }
                     | CognitiveAction::AskQuestion { .. }
+                    | CognitiveAction::Clarify { .. }
             )
         });
         if (!active_concepts.is_empty() && (!is_idle || top_policy == PolicyActionKind::EmitConceptualResponse))
             || materialized_now
             || qa_answer.is_some()
             || negation_summary.is_some()
+            || dialogue_summary.is_some()
         {
-            let summary = if let Some(ref neg_sum) = negation_summary {
-                neg_sum.clone()
+            let summary = if let Some(s) = dialogue_summary.as_ref().or(negation_summary.as_ref()) {
+                s.clone()
             } else if let Some(ref dec) = self.speech_decoder {
                 decode_thought_to_speech_with_relations_and_grammar(
                     dec,
@@ -4121,6 +4263,33 @@ impl CognitiveEngine {
                 active_concepts: ids,
                 summary,
             });
+        }
+
+        // M97: record the exchange in the dialogue ring (user turn + system reply/claim).
+        if let Some(mut turn) = dialogue_turn.take() {
+            turn.active_concepts = direct_active.iter().map(|&(c, _)| c).take(8).collect();
+            let reply = actions.iter().rev().find_map(|a| match a {
+                CognitiveAction::EmitConceptualResponse { summary, .. } => Some(summary.clone()),
+                _ => None,
+            });
+            let clarified = turn.parsed_act == DialogueAct::Clarify;
+            self.discourse_memory.push_turn(turn);
+            if let Some(reply) = reply {
+                self.discourse_memory.push_turn(DialogueTurn {
+                    speaker: DialogueSpeaker::System,
+                    speaker_id: None,
+                    raw_text: reply,
+                    parsed_act: if clarified {
+                        DialogueAct::Clarify
+                    } else {
+                        DialogueAct::Assert
+                    },
+                    active_concepts: Vec::new(),
+                    primed_surfaces: Vec::new(),
+                    deixis: Vec::new(),
+                    claim: system_claim,
+                });
+            }
         }
 
         // Update temporal timestamps and subjective cognitive time density EMA.
@@ -4170,6 +4339,7 @@ impl CognitiveEngine {
                     a,
                     CognitiveAction::EmitConceptualResponse { .. }
                         | CognitiveAction::AskQuestion { .. }
+                        | CognitiveAction::Clarify { .. }
                 )
             });
         let mut router_gates = if let Some(ref router) = self.output_router {
@@ -4745,6 +4915,58 @@ mod tests {
             last_energy = t.workspace_energy;
         }
         assert!(last_energy.is_finite() && last_energy > 0.0);
+    }
+
+    #[test]
+    fn m97_dialogue_gate_binds_deixis_and_clarifies_instead_of_minting() {
+        let device = Device::flex();
+        let config = WorkspaceConfig::default();
+        let model = WorkspaceModel::new(&config, &device);
+        let mem = seed_english_lexicon(config.dim);
+        let mut engine = CognitiveEngine::new(model, mem, config, device);
+        let en = LanguageTag::en();
+        let mut utt = |t: &str| {
+            engine
+                .step(SensoryInput::Utterance {
+                    lang: en.clone(),
+                    text: t.to_string(),
+                })
+                .expect("utterance step")
+        };
+        let minted = |t: &EpochTelemetry, w: &str| {
+            t.actions.iter().any(
+                |a| matches!(a, CognitiveAction::InduceConcept { surface, .. } if surface == w),
+            )
+        };
+
+        let t = utt("you walked to the beach");
+        assert!(!minted(&t, "you"), "deixis must not be minted: {:?}", t.actions);
+
+        let t = utt("What is a zorblat?");
+        assert!(
+            t.actions.iter().any(
+                |a| matches!(a, CognitiveAction::Clarify { surface, .. } if surface == "zorblat")
+            ),
+            "unknown word in a question must clarify: {:?}",
+            t.actions
+        );
+        assert!(!minted(&t, "zorblat"));
+
+        let t = utt("the dgo walked to the beach");
+        assert!(
+            t.actions.iter().any(|a| matches!(
+                a,
+                CognitiveAction::Clarify { suggestion: Some(s), .. } if s == "dog"
+            )),
+            "typo must clarify with a suggestion: {:?}",
+            t.actions
+        );
+        assert!(!minted(&t, "dgo"));
+
+        let turns: Vec<_> = engine.discourse_memory().dialogue_turns().collect();
+        assert!(turns.len() <= crate::discourse::DIALOGUE_HISTORY_TURNS);
+        assert!(turns.iter().any(|t| t.parsed_act == DialogueAct::Clarify));
+        assert!(turns.iter().any(|t| t.deixis.iter().any(|(w, _)| w == "you")));
     }
 
     #[test]

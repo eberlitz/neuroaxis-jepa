@@ -10,7 +10,7 @@
 
 | Milestone | Title | Source ID | Machine Fit |
 |---|---|---|---|
-| `M97` | Dialogue state, lexical priming & uncertainty-gated repair | `DIALOGUE-1` | CPU-only *(M1 Pro ready)* |
+| `M97` | Dialogue state, lexical priming & uncertainty-gated repair *(done, `D-090`)* | `DIALOGUE-1` | CPU-only *(M1 Pro ready)* |
 | `M98` | Neural Wernicke: multi-turn dialogue-act & span tagger | `DIALOGUE-2` | Light GPU *(M1 Pro / ROCm)* |
 | `M99` | Retrieve-and-inpaint Broca (`BD3-LM` v2 + construction bank + language adapters) | `DIALOGUE-3` | Heavy GPU *(Strix Halo `rocm-dev`)* |
 | `M100` | Online conversational consolidation & multi-turn soak | `DIALOGUE-4` | CPU-only |
@@ -21,7 +21,7 @@
 flowchart TD
   M37["M37 AGM belief revision (done)"] --> M97
   M62["M62 ToM + SelfModel (done)"] --> M97
-  M97["M97 dialogue state + lexical priming + repair"] --> M98["M98 neural Wernicke (act + span tagger)"]
+  M97["M97 dialogue state + lexical priming + repair (done)"] --> M98["M98 neural Wernicke (act + span tagger)"]
   M98 --> M99["M99 retrieve-and-inpaint Broca (BD3-LM v2 + adapters)"]
   M64["M64 Desktop60M TextVocoder (done)"] --> M99
   M99 --> M100["M100 online dialogue consolidation + soak"]
@@ -30,7 +30,7 @@ flowchart TD
 
 ---
 
-## Milestone 97 — Dialogue State, Lexical Priming & Uncertainty-Gated Repair *(Planned — `DIALOGUE-1`)*
+## Milestone 97 — Dialogue State, Lexical Priming & Uncertainty-Gated Repair *(Completed — `DIALOGUE-1`, `D-090`)*
 - **Why:** Real PT chat sessions exposed three core dialogue bugs fixable without retraining: (1) `AssociativeMemory::label_for` / `canonical_label` (`crates/neuroaxis-memory/src/lib.rs:3001-3041`) and `build_live_vocoder_inputs` (`vocoder_pipeline.rs:423-444`) return a static canonical label (`cachorra`) with zero user-term mirroring (`R-242`); (2) `SyntacticFrameLearner::predict_unknown` (`frame_learner.rs:943-998`, called via `specialists.rs`) induces bare unknown words (`eu`, `perguntei`) as `(ProperNoun, Location)` at `best_prob >= 0.42`, and typos (`"Oque"`) fall into declarative `X é um Y` learning instead of uncertainty-gated clarification (`R-244`); (3) `DiscourseMemory` (`discourse.rs:303-592`) tracks 3rd-person narrative referents (`last_person`/`last_entity`), not multi-turn conversational history, 1st/2nd-person deixis (`eu`/`você`), or conversational corrections (`"X, não Y"`).
 - **Step 0 (`bench dialogue --baseline`, new CLI):** Create a held-out `60`-dialogue multilingual diagnostic suite (`EN`/`PT`/`ES`/`DE`, `data/eval/dialogue/`): typos (`"Oque é..."`), lexical corrections (`"cachorro, não cachorra"`), factual corrections, 1st/2nd/3rd-person pronouns, follow-ups, and unknown words. Record baseline `spurious_concept_mint_rate`, `lexical_mirror_rate`, `clarify_on_unknown%`, `repair_accuracy`, and `Composite 100.0`. Complement the hand-built suite with eval-only external sets under `data/eval/` (allowed regardless of licence, `D-067`): `QuAC` / `CoQA` follow-up questions (history), `FaQuAD` (`PT-BR` "O que é X?"), and the `MASSIVE` / `DailyDialog` `test` splits (dialogue acts, consumed by `M98`).
 - **Scope:**
@@ -40,6 +40,7 @@ flowchart TD
   - Gate `SyntacticFrameLearner::predict_unknown` (`frame_learner.rs`) and declarative induction behind `SelfModel` confidence (`R-244`): low-confidence/unknown spans emit `AskQuestion`/`Clarify` instead of minting `Location`; contrast clauses (`"X, não Y"`) route to lexical preference update (`set_canonical_label`) or `M37` AGM belief retraction.
 - **Verification gate:** `0%` spurious concept minting on typos/pronouns in `bench dialogue`; `lexical_mirror_rate >= 95%`; `clarify_on_unknown%` and `repair_accuracy` clear pre-registered `docs/JOURNAL.md` margins; `0` `.bpk` writes; `Composite 100.0`; `clippy` clean & workspace tests PASS.
 - **Depends on:** `M37`, `M62` *(done)*. **Cost:** CPU only, ~2–3 dev-days, zero `.bpk` writes.
+- **Outcome (`D-090`, `bench dialogue`, live session, `60` dialogues):** `spurious_concept_mint_rate 87.1% -> 0.0%`, `clarify_on_unknown 0.0% -> 100.0%`, `lexical_mirror_rate 0.0% -> 100.0%`, `repair_accuracy 20.0% -> 100.0%`; `EN`/`PT` teach controls held at `100%` with `0` over-clarification. Implemented as a `6`-turn `DialogueTurn` ring in `DiscourseMemory`, runtime-only decaying lexical primes in `AssociativeMemory::label_for`/`preferred_label` (also used by `build_live_vocoder_inputs`), `Speaker`/`Addressee` `PronounRule` deixis seeds (`EN`/`PT`; merged into older sessions on load), and a `dialogue.rs` gate (contrast repair -> `set_canonical_label` or AGM `contradict_relation` + relearn; `Clarify` action on typos, unknown words in questions, unparsable languages and sub-`SelfModel`-floor frame predictions). Honest limits: `ES`/`DE` teach controls now clarify instead of silently learning nothing (`0/1` at Step 0 too: the live grammar has no `ES`/`DE` "is a" pattern); the hand-built suite is small and the external `QuAC`/`CoQA`/`FaQuAD` sets were deferred to `M98`; a reply to a `Clarify` (`"é um animal"`) is not yet bound to the clarified surface.
 
 ## Milestone 98 — Neural Wernicke: Multi-Turn Dialogue-Act & Span Tagger *(Planned — `DIALOGUE-2`)*
 - **Why:** Hardcoded question prefixes (`Q_PREFIXES` in `vocoder_pipeline.rs:305-320`, the literal `"o que é "`/`"o que e "` matchers in `qa.rs:859-860,1128-1129`, and seeded `QuestionSchemaRule` cues in `grammar_rules.rs:1710`; all miss `"oque "`) and symbolic frame heuristics break on typos, colloquial phrasing, and indirect corrections. Neuroscience shows the language network uses hierarchical neural predictive coding (`R-238`, `R-239`, `R-240`), while pure symbolic unification hits scalability limits (`R-147`).
