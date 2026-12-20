@@ -11,8 +11,10 @@ use serde::{Deserialize, Serialize};
 use crate::bpe::{
     BPE_COPY_BASE_ID, BPE_MASK_ID, BPE_MAX_COPY_SLOTS, BPE_PAD_ID, ByteBpeTokenizer,
 };
+use crate::code_lang_spec::{CodeLangRegistry, CodeLangSpec, extract_diag_line};
 
-/// Target programming language for scoped AST-hole synthesis & inpainting.
+/// Thin bootstrap alias for Rust and Python (M70: prefer `CodeLangSpec` / `CodeLangRegistry`
+/// for arbitrary data-driven languages).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CodeLang {
     Rust,
@@ -24,6 +26,28 @@ impl CodeLang {
         match self {
             Self::Rust => "rust",
             Self::Python => "python",
+        }
+    }
+
+    pub const fn id(self) -> &'static str {
+        self.label()
+    }
+
+    /// Returns the bootstrap `CodeLangSpec` corresponding to this alias.
+    pub fn bootstrap_spec(self) -> CodeLangSpec {
+        match self {
+            Self::Rust => CodeLangRegistry::rust_bootstrap_spec(),
+            Self::Python => CodeLangRegistry::python_bootstrap_spec(),
+        }
+    }
+
+    /// Lossy mapping from a language ID string to the bootstrap enum (used only for
+    /// backwards-compatible struct fields alongside `lang_id: String`).
+    pub fn from_id_lossy(id: &str) -> Self {
+        if id.eq_ignore_ascii_case("python") || id.eq_ignore_ascii_case("py") {
+            Self::Python
+        } else {
+            Self::Rust
         }
     }
 }
@@ -52,6 +76,7 @@ pub enum AstHoleKind {
 #[derive(Debug, Clone)]
 pub struct CompiledAstTemplate {
     pub lang: CodeLang,
+    pub lang_id: String,
     pub locked_head: String,
     pub locked_tail: String,
     pub prefix_ids: Vec<u16>,
@@ -62,27 +87,29 @@ pub struct CompiledAstTemplate {
     pub symbol_table: Vec<String>,
 }
 
-/// Returns the canonical surface strings allowed for `kind` in `lang`.
-fn grammar_surface_candidates(lang: CodeLang, kind: AstHoleKind) -> &'static [&'static str] {
-    match (lang, kind) {
-        (_, AstHoleKind::BinaryOp) => &[" + ", " - ", " * ", "+", "-", "*"],
-        (_, AstHoleKind::CompareOp) => &[" < ", " <= ", " > ", " >= ", " == ", " != ", "<", "<=", ">", ">=", "==", "!="],
-        (CodeLang::Rust, AstHoleKind::TypeName) => &[
-            " i32", " i64", " usize", " f32", " f64", " bool", "i32", "i64", "usize", "f32", "f64",
-            "bool",
-        ],
-        (CodeLang::Python, AstHoleKind::TypeName) => &[" int", " float", " bool", " str", "int", "float", "bool", "str"],
-        (CodeLang::Rust, AstHoleKind::BoolOp) => &[" && ", " || ", "&&", "||", "&", "|"],
-        (CodeLang::Python, AstHoleKind::BoolOp) => &[" and", " or", "and", "or"],
-        (CodeLang::Rust, AstHoleKind::ExprAtom) => &["0", "1", "2", "0.0", "1.0", "true", "false"],
-        (CodeLang::Python, AstHoleKind::ExprAtom) => &["0", "1", "2", "0.0", "1.0", "True", "False"],
-        (_, AstHoleKind::SymbolOnly) | (_, AstHoleKind::ExprBody) => &[],
+/// Returns the canonical surface strings allowed for `kind` in `spec`.
+fn grammar_surface_candidates_with_spec(spec: &CodeLangSpec, kind: AstHoleKind) -> Vec<String> {
+    match kind {
+        AstHoleKind::BinaryOp => [" + ", " - ", " * ", "+", "-", "*"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        AstHoleKind::CompareOp => [
+            " < ", " <= ", " > ", " >= ", " == ", " != ", "<", "<=", ">", ">=", "==", "!=",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect(),
+        AstHoleKind::TypeName => spec.type_names.clone(),
+        AstHoleKind::BoolOp => spec.bool_ops.clone(),
+        AstHoleKind::ExprAtom => spec.expr_atoms.clone(),
+        AstHoleKind::SymbolOnly | AstHoleKind::ExprBody => Vec::new(),
     }
 }
 
 /// Returns `true` if `surface` is a strictly valid scoped expression token (operator, delimiter,
-/// small scalar literal, or language keyword — NEVER an arbitrary out-of-scope identifier!).
-fn is_valid_expr_body_surface(lang: CodeLang, surface: &str) -> bool {
+/// small scalar literal, or language keyword from `spec` — NEVER an arbitrary out-of-scope identifier!).
+pub fn is_valid_expr_body_surface_with_spec(spec: &CodeLangSpec, surface: &str) -> bool {
     if surface.is_empty() || surface.contains('\n') || surface.contains('\r') || surface.contains('\t') {
         return false;
     }
@@ -110,27 +137,14 @@ fn is_valid_expr_body_surface(lang: CodeLang, surface: &str) -> bool {
     if matches!(trimmed, "0" | "1" | "2" | "3" | "4" | "5" | "10" | "100" | "0.0" | "1.0") {
         return true;
     }
-    // 3. Language-specific scoped expression keywords ONLY (never arbitrary identifiers!).
-    match lang {
-        CodeLang::Rust => matches!(
-            trimmed,
-            "if" | "else" | "return" | "true" | "false" | "abs" | "min" | "max"
-        ),
-        CodeLang::Python => matches!(
-            trimmed,
-            "if" | "else" | "return" | "True" | "False" | "and" | "or" | "not" | "abs" | "min"
-                | "max"
-        ),
-    }
+    // 3. Language-specific scoped expression keywords ONLY (loaded from `spec`, never arbitrary identifiers!).
+    spec.expr_keywords.iter().any(|kw| kw == trimmed)
 }
 
-/// Builds the exact multi-token `ExprBody` grammar whitelist for `lang`:
-/// - `BPE_PAD_ID` (so variable-length expressions cleanly pad out inside a fixed `N`-token canvas),
-/// - Strictly Plane-3 in-scope identifiers `[COPY_0..n_symbols]` (0% hallucinated identifiers!),
-/// - Scoped expression keywords, operators, delimiters, and small scalar literals.
-pub fn allowed_token_ids_for_expr_body(
+/// Builds the exact multi-token `ExprBody` grammar whitelist for `spec`.
+pub fn allowed_token_ids_for_expr_body_with_spec(
     bpe: &ByteBpeTokenizer,
-    lang: CodeLang,
+    spec: &CodeLangSpec,
     n_symbols: usize,
 ) -> Vec<u16> {
     let mut ids: Vec<u16> = Vec::with_capacity(64);
@@ -141,8 +155,57 @@ pub fn allowed_token_ids_for_expr_body(
     }
     for tid in 16..bpe.vocab_size() {
         let s = bpe.decode(&[tid as u16]);
-        if is_valid_expr_body_surface(lang, &s) {
+        if is_valid_expr_body_surface_with_spec(spec, &s) {
             ids.push(tid as u16);
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Builds the exact multi-token `ExprBody` grammar whitelist for `lang`.
+pub fn allowed_token_ids_for_expr_body(
+    bpe: &ByteBpeTokenizer,
+    lang: CodeLang,
+    n_symbols: usize,
+) -> Vec<u16> {
+    allowed_token_ids_for_expr_body_with_spec(bpe, &lang.bootstrap_spec(), n_symbols)
+}
+
+/// Builds the exact set of single-token `ByteBpeTokenizer` IDs allowed at a hole of `kind`
+/// using `spec`.
+pub fn allowed_token_ids_for_hole_with_spec(
+    bpe: &ByteBpeTokenizer,
+    spec: &CodeLangSpec,
+    kind: AstHoleKind,
+    n_symbols: usize,
+) -> Vec<u16> {
+    let mut ids: Vec<u16> = Vec::new();
+    let n_sym = n_symbols.min(BPE_MAX_COPY_SLOTS);
+    if matches!(kind, AstHoleKind::ExprAtom | AstHoleKind::SymbolOnly) {
+        for slot in 0..n_sym {
+            ids.push(BPE_COPY_BASE_ID + (slot as u16));
+        }
+    }
+    let candidates = grammar_surface_candidates_with_spec(spec, kind);
+    for surface in &candidates {
+        let enc = bpe.encode(surface);
+        if enc.len() == 1 {
+            let tid = enc[0];
+            if !ids.contains(&tid) {
+                ids.push(tid);
+            }
+        }
+    }
+    // Guarantee non-empty fallback for byte-only tokenizers in unit tests (1-byte ASCII operators).
+    if ids.is_empty() {
+        for surface in &candidates {
+            let trimmed = surface.trim();
+            let enc = bpe.encode(trimmed);
+            if enc.len() == 1 && !ids.contains(&enc[0]) {
+                ids.push(enc[0]);
+            }
         }
     }
     ids.sort_unstable();
@@ -159,35 +222,7 @@ pub fn allowed_token_ids_for_hole(
     kind: AstHoleKind,
     n_symbols: usize,
 ) -> Vec<u16> {
-    let mut ids: Vec<u16> = Vec::new();
-    let n_sym = n_symbols.min(BPE_MAX_COPY_SLOTS);
-    if matches!(kind, AstHoleKind::ExprAtom | AstHoleKind::SymbolOnly) {
-        for slot in 0..n_sym {
-            ids.push(BPE_COPY_BASE_ID + (slot as u16));
-        }
-    }
-    for &surface in grammar_surface_candidates(lang, kind) {
-        let enc = bpe.encode(surface);
-        if enc.len() == 1 {
-            let tid = enc[0];
-            if !ids.contains(&tid) {
-                ids.push(tid);
-            }
-        }
-    }
-    // Guarantee non-empty fallback for byte-only tokenizers in unit tests (1-byte ASCII operators).
-    if ids.is_empty() {
-        for &surface in grammar_surface_candidates(lang, kind) {
-            let trimmed = surface.trim();
-            let enc = bpe.encode(trimmed);
-            if enc.len() == 1 && !ids.contains(&enc[0]) {
-                ids.push(enc[0]);
-            }
-        }
-    }
-    ids.sort_unstable();
-    ids.dedup();
-    ids
+    allowed_token_ids_for_hole_with_spec(bpe, &lang.bootstrap_spec(), kind, n_symbols)
 }
 
 fn parse_hole_marker(tag: &str) -> Option<(AstHoleKind, usize)> {
@@ -213,6 +248,17 @@ fn parse_hole_marker(tag: &str) -> Option<(AstHoleKind, usize)> {
 pub fn compile_ast_template(
     bpe: &ByteBpeTokenizer,
     lang: CodeLang,
+    template_src: &str,
+    symbol_table: &[String],
+    block_size: usize,
+) -> Result<CompiledAstTemplate, String> {
+    compile_ast_template_with_spec(bpe, &lang.bootstrap_spec(), template_src, symbol_table, block_size)
+}
+
+/// Spec-driven AST-hole template compiler (M70).
+pub fn compile_ast_template_with_spec(
+    bpe: &ByteBpeTokenizer,
+    spec: &CodeLangSpec,
     template_src: &str,
     symbol_table: &[String],
     block_size: usize,
@@ -244,7 +290,8 @@ pub fn compile_ast_template(
                 let (kind, hole_len) = parse_hole_marker(tag)
                     .ok_or_else(|| format!("unknown AST hole kind '{tag}'"))?;
                 if kind == AstHoleKind::ExprBody {
-                    let allowed = allowed_token_ids_for_expr_body(bpe, lang, symbol_table.len());
+                    let allowed =
+                        allowed_token_ids_for_expr_body_with_spec(bpe, spec, symbol_table.len());
                     if allowed.len() <= 1 {
                         return Err(format!(
                             "no scoped expression grammar tokens available for hole '{tag}'"
@@ -293,7 +340,8 @@ pub fn compile_ast_template(
                     seq_is_hole.push(true);
                     seq_allowed.push(Some(a1));
                 } else {
-                    let allowed = allowed_token_ids_for_hole(bpe, lang, kind, symbol_table.len());
+                    let allowed =
+                        allowed_token_ids_for_hole_with_spec(bpe, spec, kind, symbol_table.len());
                     if allowed.is_empty() {
                         return Err(format!(
                             "no single-token grammar candidates available in BPE for hole '{tag}'"
@@ -367,7 +415,8 @@ pub fn compile_ast_template(
             bpe.decode_with_copy_spans(&seq[tail_start + in_blk_tail..], symbol_table);
 
         return Ok(CompiledAstTemplate {
-            lang,
+            lang: CodeLang::from_id_lossy(&spec.id),
+            lang_id: spec.id.clone(),
             locked_head,
             locked_tail,
             prefix_ids,
@@ -416,7 +465,8 @@ pub fn compile_ast_template(
     }
 
     Ok(CompiledAstTemplate {
-        lang,
+        lang: CodeLang::from_id_lossy(&spec.id),
+        lang_id: spec.id.clone(),
         locked_head,
         locked_tail,
         prefix_ids,
@@ -439,34 +489,19 @@ pub fn materialize_full_code(
     format!("{}{}{}", tmpl.locked_head, mid, tmpl.locked_tail)
 }
 
-/// Parses real `rustc` (`--> file:LINE:COL`) or `python3` (`line N`) compiler/test diagnostics
-/// and returns the exact 0-based `(byte_start, byte_end)` span of the failing line in `code`.
-pub fn locate_failing_line_span(
+/// Parses compiler/test diagnostics using `spec.diag_regex_file_line_col` and returns
+/// the exact 0-based `(byte_start, byte_end)` span of the failing line in `code` (M70).
+pub fn locate_failing_line_span_with_spec(
     code: &str,
-    lang: CodeLang,
+    spec: &CodeLangSpec,
     compiler_stderr: &str,
 ) -> Option<(usize, usize)> {
-    let line_num: Option<usize> = match lang {
-        CodeLang::Rust => {
-            // Look for `--> path.rs:LINE:COL`
-            compiler_stderr.lines().find_map(|ln| {
-                let idx = ln.find(".rs:")?;
-                let rest = &ln[idx + 4..];
-                let num_str = rest.split(':').next()?;
-                num_str.trim().parse::<usize>().ok()
-            })
-        }
-        CodeLang::Python => {
-            // Look for `File "...", line N`
-            compiler_stderr.lines().rev().find_map(|ln| {
-                let idx = ln.find("line ")?;
-                let rest = &ln[idx + 5..];
-                let num_str: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-                num_str.parse::<usize>().ok()
-            })
-        }
-    };
-    let target_line = line_num?.saturating_sub(1);
+    let diag = extract_diag_line(
+        &spec.diag_regex_file_line_col,
+        compiler_stderr,
+        spec.diag_scan_reverse,
+    )?;
+    let target_line = diag.line.saturating_sub(1);
     let mut offset = 0usize;
     for (idx, line) in code.split_inclusive('\n').enumerate() {
         if idx == target_line {
@@ -475,6 +510,16 @@ pub fn locate_failing_line_span(
         offset += line.len();
     }
     None
+}
+
+/// Parses real `rustc` (`--> file:LINE:COL`) or `python3` (`line N`) compiler/test diagnostics
+/// and returns the exact 0-based `(byte_start, byte_end)` span of the failing line in `code`.
+pub fn locate_failing_line_span(
+    code: &str,
+    lang: CodeLang,
+    compiler_stderr: &str,
+) -> Option<(usize, usize)> {
+    locate_failing_line_span_with_spec(code, &lang.bootstrap_spec(), compiler_stderr)
 }
 
 /// Output of automatic compiler-diagnostic localization (`M58b`): locates the failing line in
@@ -489,21 +534,41 @@ pub struct AutoLocalizedHole {
     pub masked_source: String,
 }
 
-fn find_default_body_line(code: &str, lang: CodeLang) -> Option<(usize, usize, usize)> {
+fn find_default_body_line_with_spec(
+    code: &str,
+    spec: &CodeLangSpec,
+) -> Option<(usize, usize, usize)> {
     let mut offset = 0usize;
     let mut candidate: Option<(usize, usize, usize)> = None;
+    let open_delim = spec.block_delims.0.as_str();
+    let close_delim = spec.block_delims.1.as_str();
+    let comment = spec.line_comment.as_str();
     for (idx, line) in code.split_inclusive('\n').enumerate() {
         let trim = line.trim();
-        let is_body = match lang {
-            CodeLang::Rust => {
+        let is_body = if let Some(ref ret_pref) = spec.return_prefix {
+            if trim.starts_with(ret_pref.as_str()) {
+                true
+            } else if !close_delim.is_empty() {
                 !trim.is_empty()
-                    && !trim.starts_with("pub fn ")
-                    && !trim.starts_with("fn ")
-                    && trim != "}"
-                    && trim != "{"
-                    && !trim.starts_with("//")
+                    && !spec
+                        .fn_header_prefixes
+                        .iter()
+                        .any(|p| trim.starts_with(p.as_str()))
+                    && trim != open_delim
+                    && trim != close_delim
+                    && (comment.is_empty() || !trim.starts_with(comment))
+            } else {
+                false
             }
-            CodeLang::Python => trim.starts_with("return "),
+        } else {
+            !trim.is_empty()
+                && !spec
+                    .fn_header_prefixes
+                    .iter()
+                    .any(|p| trim.starts_with(p.as_str()))
+                && (open_delim.is_empty() || trim != open_delim)
+                && (close_delim.is_empty() || trim != close_delim)
+                && (comment.is_empty() || !trim.starts_with(comment))
         };
         if is_body {
             candidate = Some((idx + 1, offset, offset + line.len()));
@@ -511,6 +576,134 @@ fn find_default_body_line(code: &str, lang: CodeLang) -> Option<(usize, usize, u
         offset += line.len();
     }
     candidate
+}
+
+/// Automatically locates the failing line in `broken_code` using [`locate_failing_line_span_with_spec`]
+/// on `spec.diag_regex_file_line_col` and compiles a locked `BD3-LM` AST-hole template with ZERO
+/// pre-placed human markers (M70).
+pub fn auto_mask_failing_line_with_spec(
+    broken_code: &str,
+    spec: &CodeLangSpec,
+    compiler_stderr: &str,
+    symbol_table: &[String],
+    bpe: &ByteBpeTokenizer,
+    block_size: usize,
+    hole_tokens: usize,
+) -> Result<AutoLocalizedHole, String> {
+    let hole_n = hole_tokens.clamp(4, 24);
+    let located = locate_failing_line_span_with_spec(broken_code, spec, compiler_stderr);
+
+    // Compute 1-based line number + byte span of the failing line.
+    let (mut line_no, mut span) = if let Some((s, e)) = located {
+        let ln = broken_code[..s].bytes().filter(|&b| b == b'\n').count() + 1;
+        (ln, (s, e))
+    } else if let Some((ln, s, e)) = find_default_body_line_with_spec(broken_code, spec) {
+        (ln, (s, e))
+    } else {
+        return Err("could not locate failing line or function body in broken_code".to_string());
+    };
+
+    // Case 1: Return-type mismatch diagnostic (e.g. Rust `E0308` on `fn ... -> bool {`).
+    if let Some(ref mismatch_code) = spec.return_type_mismatch_code {
+        if !mismatch_code.is_empty() && compiler_stderr.contains(mismatch_code.as_str()) {
+            let mut off = 0usize;
+            for (idx, line) in broken_code.split_inclusive('\n').enumerate() {
+                if let (Some(arrow), Some(brace)) = (line.find("->"), line.find('{')) {
+                    if arrow + 2 < brace {
+                        let type_start = off + arrow + 2;
+                        let type_end = off + brace;
+                        let ty_slice = broken_code[type_start..type_end].trim();
+                        if !ty_slice.is_empty() {
+                            let replaced = broken_code[type_start..type_end].to_string();
+                            let masked_source = if bpe.encode(" i32").len() == 1 {
+                                format!(
+                                    "{}/*HOLE:type*/ {}",
+                                    &broken_code[..type_start],
+                                    &broken_code[type_end..]
+                                )
+                            } else {
+                                format!(
+                                    "{} /*HOLE:type*/ {}",
+                                    &broken_code[..type_start],
+                                    &broken_code[type_end..]
+                                )
+                            };
+                            let template = compile_ast_template_with_spec(
+                                bpe,
+                                spec,
+                                &masked_source,
+                                symbol_table,
+                                block_size,
+                            )?;
+                            return Ok(AutoLocalizedHole {
+                                template,
+                                failing_line: idx + 1,
+                                failing_span: (type_start, type_end),
+                                replaced_text: replaced,
+                                masked_source,
+                            });
+                        }
+                    }
+                }
+                off += line.len();
+            }
+        }
+    }
+
+    // If `locate_failing_line_span_with_spec` pointed at a header/brace line rather than a body line,
+    // refine to the function's body expression line.
+    let raw_line = &broken_code[span.0..span.1];
+    let trim_line = raw_line.trim();
+    let is_non_body = trim_line.is_empty()
+        || (!spec.block_delims.1.is_empty() && trim_line == spec.block_delims.1.as_str())
+        || spec
+            .fn_header_prefixes
+            .iter()
+            .any(|p| trim_line.starts_with(p.as_str()));
+    if is_non_body {
+        if let Some((ln, s, e)) = find_default_body_line_with_spec(broken_code, spec) {
+            line_no = ln;
+            span = (s, e);
+        }
+    }
+
+    let target_line = &broken_code[span.0..span.1];
+    let has_nl = target_line.ends_with('\n');
+    let line_no_nl = target_line.strip_suffix('\n').unwrap_or(target_line);
+    let indent_len = line_no_nl
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    let after_indent = &line_no_nl[indent_len..];
+
+    let expr_rel_start = if let Some(ref ret_pref) = spec.return_prefix {
+        if after_indent.starts_with(ret_pref.as_str()) {
+            indent_len + ret_pref.len()
+        } else {
+            indent_len
+        }
+    } else {
+        indent_len
+    };
+    let expr_start = span.0 + expr_rel_start;
+    let expr_end = span.0 + line_no_nl.len();
+    let replaced_text = broken_code[expr_start..expr_end].to_string();
+    let nl_suffix = if has_nl { "\n" } else { "" };
+    let masked_source = format!(
+        "{}/*HOLE:expr_body:{hole_n}*/{}{}",
+        &broken_code[..expr_start],
+        nl_suffix,
+        &broken_code[span.1..]
+    );
+    let template =
+        compile_ast_template_with_spec(bpe, spec, &masked_source, symbol_table, block_size)?;
+    Ok(AutoLocalizedHole {
+        template,
+        failing_line: line_no,
+        failing_span: (expr_start, expr_end),
+        replaced_text,
+        masked_source,
+    })
 }
 
 /// Automatically locates the failing line in `broken_code` using [`locate_failing_line_span`] on
@@ -526,112 +719,15 @@ pub fn auto_mask_failing_line(
     block_size: usize,
     hole_tokens: usize,
 ) -> Result<AutoLocalizedHole, String> {
-    let hole_n = hole_tokens.clamp(4, 24);
-    let located = locate_failing_line_span(broken_code, lang, compiler_stderr);
-
-    // Compute 1-based line number + byte span of the failing line.
-    let (mut line_no, mut span) = if let Some((s, e)) = located {
-        let ln = broken_code[..s].bytes().filter(|&b| b == b'\n').count() + 1;
-        (ln, (s, e))
-    } else if let Some((ln, s, e)) = find_default_body_line(broken_code, lang) {
-        (ln, (s, e))
-    } else {
-        return Err("could not locate failing line or function body in broken_code".to_string());
-    };
-
-    // Case 1: Rust `E0308` return-type mismatch (`fn ... -> bool {` with arithmetic body).
-    if lang == CodeLang::Rust && compiler_stderr.contains("E0308") {
-        let mut off = 0usize;
-        for (idx, line) in broken_code.split_inclusive('\n').enumerate() {
-            if let (Some(arrow), Some(brace)) = (line.find("->"), line.find('{')) {
-                if arrow + 2 < brace {
-                    let type_start = off + arrow + 2;
-                    let type_end = off + brace;
-                    let ty_slice = broken_code[type_start..type_end].trim();
-                    if !ty_slice.is_empty() {
-                        let replaced = broken_code[type_start..type_end].to_string();
-                        let masked_source = if bpe.encode(" i32").len() == 1 {
-                            format!(
-                                "{}/*HOLE:type*/ {}",
-                                &broken_code[..type_start],
-                                &broken_code[type_end..]
-                            )
-                        } else {
-                            format!(
-                                "{} /*HOLE:type*/ {}",
-                                &broken_code[..type_start],
-                                &broken_code[type_end..]
-                            )
-                        };
-                        let template = compile_ast_template(
-                            bpe,
-                            lang,
-                            &masked_source,
-                            symbol_table,
-                            block_size,
-                        )?;
-                        return Ok(AutoLocalizedHole {
-                            template,
-                            failing_line: idx + 1,
-                            failing_span: (type_start, type_end),
-                            replaced_text: replaced,
-                            masked_source,
-                        });
-                    }
-                }
-            }
-            off += line.len();
-        }
-    }
-
-    // If `locate_failing_line_span` pointed at a header/brace line rather than a body line,
-    // refine to the function's body expression line.
-    let raw_line = &broken_code[span.0..span.1];
-    let trim_line = raw_line.trim();
-    let is_non_body = trim_line.is_empty()
-        || trim_line == "}"
-        || trim_line.starts_with("pub fn ")
-        || trim_line.starts_with("fn ")
-        || trim_line.starts_with("def ");
-    if is_non_body {
-        if let Some((ln, s, e)) = find_default_body_line(broken_code, lang) {
-            line_no = ln;
-            span = (s, e);
-        }
-    }
-
-    let target_line = &broken_code[span.0..span.1];
-    let has_nl = target_line.ends_with('\n');
-    let line_no_nl = target_line.strip_suffix('\n').unwrap_or(target_line);
-    let indent_len = line_no_nl
-        .bytes()
-        .take_while(|&b| b == b' ' || b == b'\t')
-        .count();
-    let after_indent = &line_no_nl[indent_len..];
-
-    let expr_rel_start = if lang == CodeLang::Python && after_indent.starts_with("return ") {
-        indent_len + 7
-    } else {
-        indent_len
-    };
-    let expr_start = span.0 + expr_rel_start;
-    let expr_end = span.0 + line_no_nl.len();
-    let replaced_text = broken_code[expr_start..expr_end].to_string();
-    let nl_suffix = if has_nl { "\n" } else { "" };
-    let masked_source = format!(
-        "{}/*HOLE:expr_body:{hole_n}*/{}{}",
-        &broken_code[..expr_start],
-        nl_suffix,
-        &broken_code[span.1..]
-    );
-    let template = compile_ast_template(bpe, lang, &masked_source, symbol_table, block_size)?;
-    Ok(AutoLocalizedHole {
-        template,
-        failing_line: line_no,
-        failing_span: (expr_start, expr_end),
-        replaced_text,
-        masked_source,
-    })
+    auto_mask_failing_line_with_spec(
+        broken_code,
+        &lang.bootstrap_spec(),
+        compiler_stderr,
+        symbol_table,
+        bpe,
+        block_size,
+        hole_tokens,
+    )
 }
 
 /// α-canonicalizes a natural-language code specification before Plane-1 `ContextualTextEncoder`
@@ -673,53 +769,81 @@ pub fn canonicalize_code_goal(lang: CodeLang, goal: &str, symbol_table: &[String
 /// Pure-Rust formal syntax & structural validator for scoped Rust / Python functions:
 /// verifies balanced delimiters `()[]{}`, zero unexpanded `HOLE`/`[MASK]` artifacts, and valid
 /// function header (`fn ` / `def `).
-pub fn validate_scoped_syntax(code: &str, lang: CodeLang) -> Result<(), String> {
+/// Spec-driven scoped syntax validator (M70): checks non-empty, no unexpanded holes/masks,
+/// balanced delimiters (angle brackets for markup like HTML; parens/brackets/braces for code/CSS),
+/// and any `spec.required_structure_tokens`.
+pub fn validate_scoped_syntax_with_spec(code: &str, spec: &CodeLangSpec) -> Result<(), String> {
     if code.trim().is_empty() {
         return Err("empty_code".to_string());
     }
-    if code.contains("/*HOLE:") || code.contains("[MASK]") {
+    if code.contains("/*HOLE:") || code.contains("<!--HOLE:") || code.contains("[MASK]") {
         return Err("unexpanded_hole_or_mask".to_string());
     }
-    let mut stack: Vec<char> = Vec::new();
-    let mut in_str: Option<char> = None;
-    let mut prev_escape = false;
-    for ch in code.chars() {
-        if let Some(q) = in_str {
-            if prev_escape {
-                prev_escape = false;
-            } else if ch == '\\' {
-                prev_escape = true;
-            } else if ch == q {
-                in_str = None;
+    let is_angle_markup = spec.block_delims.0 == "<" && spec.block_delims.1 == ">";
+    if is_angle_markup {
+        let mut depth: i32 = 0;
+        let mut in_str: Option<char> = None;
+        for ch in code.chars() {
+            if let Some(q) = in_str {
+                if ch == q {
+                    in_str = None;
+                }
+                continue;
             }
-            continue;
+            match ch {
+                '"' | '\'' => in_str = Some(ch),
+                '<' => depth += 1,
+                '>' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return Err("unbalanced_angle_bracket".to_string());
+                    }
+                }
+                _ => {}
+            }
         }
-        match ch {
-            '"' | '\'' => in_str = Some(ch),
-            '(' | '[' | '{' => stack.push(ch),
-            ')' if stack.pop() != Some('(') => return Err("unbalanced_paren".to_string()),
-            ']' if stack.pop() != Some('[') => return Err("unbalanced_bracket".to_string()),
-            '}' if stack.pop() != Some('{') => return Err("unbalanced_brace".to_string()),
-            ')' | ']' | '}' => {}
-            _ => {}
+        if depth != 0 {
+            return Err("unclosed_angle_bracket".to_string());
+        }
+    } else {
+        let mut stack: Vec<char> = Vec::new();
+        let mut in_str: Option<char> = None;
+        let mut prev_escape = false;
+        for ch in code.chars() {
+            if let Some(q) = in_str {
+                if prev_escape {
+                    prev_escape = false;
+                } else if ch == '\\' {
+                    prev_escape = true;
+                } else if ch == q {
+                    in_str = None;
+                }
+                continue;
+            }
+            match ch {
+                '"' | '\'' => in_str = Some(ch),
+                '(' | '[' | '{' => stack.push(ch),
+                ')' if stack.pop() != Some('(') => return Err("unbalanced_paren".to_string()),
+                ']' if stack.pop() != Some('[') => return Err("unbalanced_bracket".to_string()),
+                '}' if stack.pop() != Some('{') => return Err("unbalanced_brace".to_string()),
+                ')' | ']' | '}' => {}
+                _ => {}
+            }
+        }
+        if !stack.is_empty() {
+            return Err("unclosed_delimiter".to_string());
         }
     }
-    if !stack.is_empty() {
-        return Err("unclosed_delimiter".to_string());
-    }
-    match lang {
-        CodeLang::Rust => {
-            if !code.contains("fn ") || !code.contains('{') || !code.contains('}') {
-                return Err("missing_rust_fn_structure".to_string());
-            }
-        }
-        CodeLang::Python => {
-            if !code.contains("def ") || !code.contains(':') {
-                return Err("missing_python_def_structure".to_string());
-            }
+    for req in &spec.required_structure_tokens {
+        if !req.is_empty() && !code.contains(req.as_str()) {
+            return Err(format!("missing_{}_structure_{}", spec.id, req.trim()));
         }
     }
     Ok(())
+}
+
+pub fn validate_scoped_syntax(code: &str, lang: CodeLang) -> Result<(), String> {
+    validate_scoped_syntax_with_spec(code, &lang.bootstrap_spec())
 }
 
 #[cfg(test)]
@@ -853,5 +977,57 @@ mod tests {
             rebuilt,
             "pub fn very_long_unseen_function_name(sensor_mv: i32, floor_mv: i32) -> i32 {\n    sensor_mv + floor_mv\n}"
         );
+    }
+
+    #[test]
+    fn m70_json_registry_loads_all_specs_and_typescript_auto_masks_without_rust_hardcoding() {
+        let json_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../config/code_langs.json");
+        let reg = CodeLangRegistry::from_json_file(&json_path)
+            .expect("load config/code_langs.json");
+        for id in ["rust", "python", "typescript", "javascript", "go", "html", "css"] {
+            assert!(reg.get(id).is_some(), "missing language spec '{id}'");
+        }
+        let ts_spec = reg.get("ts").expect("typescript alias lookup");
+        assert_eq!(ts_spec.id, "typescript");
+
+        let bpe = ByteBpeTokenizer::train_from_texts(
+            &[
+                "function add(a: number, b: number): number {\n  return a + b;\n}\n".to_string(),
+            ],
+            384,
+        );
+        let ts_broken = "function add(a: number, b: number): number {\n  return a - b;\n}\n";
+        let ts_stderr = "file:///tmp/neuroaxis_m70_test.ts:2\n  return a - b;\n";
+        let syms = vec!["a".to_string(), "b".to_string()];
+        let auto = auto_mask_failing_line_with_spec(
+            ts_broken, ts_spec, ts_stderr, &syms, &bpe, 32, 8,
+        )
+        .expect("auto-mask typescript failing line");
+        assert_eq!(auto.failing_line, 2);
+        assert_eq!(auto.replaced_text, "a - b;");
+        assert!(auto.masked_source.contains("return /*HOLE:expr_body:8*/"));
+        assert_eq!(auto.template.lang_id, "typescript");
+    }
+
+    #[test]
+    fn m70_parse_only_html_css_validation_detects_unbalanced_delimiters() {
+        let json_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../config/code_langs.json");
+        let reg = CodeLangRegistry::from_json_file(&json_path)
+            .expect("load config/code_langs.json");
+        let html = reg.get("html").expect("html spec");
+        assert!(html.parse_only);
+        assert!(html.compile_cmd.is_none() && html.run_cmd.is_none());
+        assert!(validate_scoped_syntax_with_spec("<div class=\"card\"><p>ok</p></div>", html).is_ok());
+        assert!(validate_scoped_syntax_with_spec("<div><p>unclosed", html).is_ok());
+        assert!(validate_scoped_syntax_with_spec("<div class=\"card\"><span>", html).is_ok());
+        assert!(validate_scoped_syntax_with_spec("<div class=\"card\" <p></div>", html).is_err());
+
+        let css = reg.get("css").expect("css spec");
+        assert!(css.parse_only);
+        assert!(css.compile_cmd.is_none() && css.run_cmd.is_none());
+        assert!(validate_scoped_syntax_with_spec(".card { color: #fff; padding: 8px; }", css).is_ok());
+        assert!(validate_scoped_syntax_with_spec(".card { color: #fff;", css).is_err());
     }
 }

@@ -283,3 +283,25 @@
   - Note: Under `simple-first`, slicing the first `2,000`/`1,500` sentences for VecMap/FrameLearner starves token volume (`-23%` to `-44%` VecMap alignments, `2–3x` fewer frame examples); the higher in-sample `frame_learner` `train_acc` reflects fitting fewer, shorter clauses rather than held-out generalization.
 - **Gate Verdict & Decision:** **No product default change.** `simple-first` fails the pre-stated `>= +3.0 pp` on `>= 2` languages gate (`-1.1 pp` overall vs `shuffled` mean; `-0.8 pp` vs `default`), corroborating `R-196` (Rohde & Plaut 1999) in our semantically grounded architecture. `SentenceOrder::Default` remains the default; `--order` / `--seed` flags are kept for reproducibility.
 - **Verification:** `m69_reorder_sentences_preserves_multiset_and_determinism` PASS; `clippy --offline --workspace --all-targets -- -D warnings` clean; full workspace test suite verified.
+
+### `D-078` — `M70` Data-Driven Code-Language Registry + `ToolchainSpec` Verifier (2026-12-20)
+- **Step 0 Baseline (recorded before code changes):**
+  - `neuroaxis-cli demo code-synth` (`code-synth-demo`): **ALL 3 ACTS PASS**, strict Round-1 `pass@1` = **`12/12 (100.0%)`**, `pass@3` = `12/12 (100.0%)`, Syntax Validity `12/12`, Hole-Only Copy Fidelity `12/12`, Surrounding Code Locked `12/12`, Extra Resident VRAM `+64.00 MiB`, InnerVoice Quarantine `true`.
+  - Pre-change unit tests: `code_grammar.rs` = **`3` tests** (`neuroaxis-grounding`), `code_vocoder_pipeline.rs` = **`2` tests** (`neuroaxis-workspace`).
+  - Host toolchains: `rustc`, `python3`, `node v26.12.0` (native TypeScript type-stripping; `tsc` and `go` not currently installed on host).
+- **Implementation (pure-Rust, zero new crates, zero `.bpk` writes, all existing tests unchanged):**
+  - **`crates/neuroaxis-grounding/src/code_lang_spec.rs`:** Added `ToolchainSpec { program, args }`, `CodeLangSpec { id, aliases, file_ext, line_comment, block_delims, hole_marker_style, compile_cmd, run_cmd, parse_only, diag_regex_file_line_col, diag_scan_reverse, test_harness_template, ... }`, `CodeLangRegistry` (`bootstrap()`, `from_specs`, `from_json_str`, `from_json_file`, `get`, `register`, `is_forbidden_shell_program`), and a zero-dependency bounded-backtracking pure-Rust regex matcher (`match_diag_regex` / `extract_diag_line`, `100,000`-step guard).
+  - **`crates/neuroaxis-grounding/src/code_grammar.rs`:** Kept `CodeLang` (`Rust`, `Python`) as a thin backwards-compatible bootstrap alias (`id()`, `bootstrap_spec()`, `from_id_lossy()`), added `lang_id: String` to `CompiledAstTemplate`, and refactored `locate_failing_line_span_with_spec`, `auto_mask_failing_line_with_spec`, `validate_scoped_syntax_with_spec`, `compile_ast_template_with_spec`, `allowed_token_ids_for_hole_with_spec`, and `allowed_token_ids_for_expr_body_with_spec` to read all language metadata and diagnostic regexes from `CodeLangSpec`.
+  - **`crates/neuroaxis-workspace/src/code_vocoder_pipeline.rs`:** Added `SandboxedCodeVerifier::new_from_specs` / `new_from_json_str` / `new_from_json_file` / `verify_with_spec` / `verify_lang_id`. Builds `CommandPolicy.allowlist` strictly from loaded specs (explicit per-toolchain opt-in; shell binaries `sh`/`bash`/`zsh`/etc. structurally blocked), executes parse-only specs (`html`/`css`) with zero subprocesses, and rejects unlisted toolchains via `SandboxedCommandExecutor`.
+  - **`config/code_langs.json`:** Canonical tracked JSON registry with `rust` and `python` bootstrap entries, pinned 3rd gate language **`typescript`** (`node` v26 native type-stripping, `D-068`), `javascript` (`node`), `go`, and parse/validate-only `html` and `css`.
+- **Verification Gate:**
+  - `demo code-synth`: **`12/12 (100.0%)`** strict Round-1 `pass@1`, ALL 3 ACTS PASS (unchanged).
+  - New M70 unit/integration tests (`+6` tests, all existing tests unchanged):
+    - `m70_diag_regex_parses_rust_python_typescript_javascript_go` PASS
+    - `m70_json_registry_loads_all_specs_and_typescript_auto_masks_without_rust_hardcoding` PASS
+    - `m70_parse_only_html_css_validation_detects_unbalanced_delimiters` PASS
+    - `m70_typescript_json_spec_roundtrip_verify_and_locate_failing_line_via_node` PASS (real `node v26.12.0` round-trip verify → locate failing line → auto-mask with zero Rust source changes)
+    - `m70_unlisted_toolchain_and_shells_rejected_by_allowlist` PASS
+    - `m70_javascript_and_parse_only_html_css_from_json_registry` PASS
+  - `scargo clippy --offline --workspace --all-targets -- -D warnings`: **0 warnings/errors**.
+  - `scargo test --offline --workspace -- --test-threads=1`: **`456/456` passed** (`15` suites, `257.35s`).

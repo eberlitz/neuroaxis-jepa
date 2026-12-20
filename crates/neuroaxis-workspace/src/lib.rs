@@ -310,6 +310,7 @@ pub use code_vocoder_pipeline::{
     CodeSynthesisOutcome, CodeVocoderPipeline, CodeVocoderPipelineConfig,
     CodeVocoderPipelineStats, PendingCodeTask, SandboxedCodeVerifier, SandboxedVerifyResult,
 };
+pub use neuroaxis_grounding::{CodeLangRegistry, CodeLangSpec, ToolchainSpec};
 pub use code_vocoder_train::{
     CodeVocoderTrainConfig, CodeVocoderTrainReport, train_code_vocoder,
 };

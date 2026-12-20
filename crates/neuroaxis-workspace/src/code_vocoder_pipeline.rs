@@ -23,10 +23,11 @@ use neuroaxis_core::{
     l2_normalize,
 };
 use neuroaxis_grounding::{
-    BPE_COPY_BASE_ID, BPE_MAX_COPY_SLOTS, ByteBpeTokenizer, CodeLang, CompiledAstTemplate,
-    ContextualTextEncoder, TextVocoder, TextVocoderConfig, VOCODER_INTENT_CODE, VOCODER_LANG_CODE,
-    VOCODER_MAX_SLOTS, VocoderDecodeConfig, auto_mask_failing_line, build_vocoder_cond_vec,
-    canonicalize_code_goal, compile_ast_template, materialize_full_code, validate_scoped_syntax,
+    BPE_COPY_BASE_ID, BPE_MAX_COPY_SLOTS, ByteBpeTokenizer, CodeLang, CodeLangRegistry,
+    CodeLangSpec, CompiledAstTemplate, ContextualTextEncoder, TextVocoder, TextVocoderConfig,
+    VOCODER_INTENT_CODE, VOCODER_LANG_CODE, VOCODER_MAX_SLOTS, VocoderDecodeConfig,
+    auto_mask_failing_line, build_vocoder_cond_vec, canonicalize_code_goal, compile_ast_template,
+    materialize_full_code, validate_scoped_syntax_with_spec,
 };
 use neuroaxis_memory::AssociativeMemory;
 use serde::{Deserialize, Serialize};
@@ -97,10 +98,12 @@ pub struct SandboxedVerifyResult {
     pub stdout: String,
 }
 
-/// Shell-free allowlist-gated verifier executing `rustc --test` (Rust) and `python3` (Python).
+/// Shell-free allowlist-gated verifier driven by `CodeLangSpec` / `ToolchainSpec` (M70).
 #[derive(Debug, Clone)]
 pub struct SandboxedCodeVerifier {
     executor: SandboxedCommandExecutor,
+    registry: CodeLangRegistry,
+    allowlist: Vec<String>,
 }
 
 impl Default for SandboxedCodeVerifier {
@@ -110,104 +113,261 @@ impl Default for SandboxedCodeVerifier {
 }
 
 impl SandboxedCodeVerifier {
+    /// Bootstrap verifier with Rust (`rustc`) and Python (`python3`) specs.
     pub fn new() -> Self {
+        let reg = CodeLangRegistry::bootstrap();
+        Self::new_from_specs(reg.specs())
+    }
+
+    /// Build a verifier whose `CommandPolicy` allowlist is derived strictly from the
+    /// loaded `CodeLangSpec` entries (explicit per-toolchain opt-in, zero shell binaries).
+    pub fn new_from_specs(specs: &[CodeLangSpec]) -> Self {
+        let mut allowlist: Vec<String> = Vec::new();
+        for spec in specs {
+            if spec.parse_only {
+                continue;
+            }
+            for cmd in [&spec.compile_cmd, &spec.run_cmd].into_iter().flatten() {
+                let prog = cmd.program.trim();
+                if prog == "{bin}" || CodeLangRegistry::is_forbidden_shell_program(prog) {
+                    continue;
+                }
+                if !allowlist.iter().any(|p| p == prog) {
+                    allowlist.push(prog.to_string());
+                }
+            }
+        }
         Self {
             executor: SandboxedCommandExecutor::new(CommandPolicy {
-                allowlist: vec!["rustc".to_string(), "python3".to_string()],
+                allowlist: allowlist.clone(),
                 max_output_bytes: 8_192,
             }),
+            registry: CodeLangRegistry::from_specs(specs.to_vec()),
+            allowlist,
         }
     }
 
-    /// Compiles and runs `code` together with `test_harness` inside a temporary file using
-    /// `SandboxedCommandExecutor` (zero shell invocation), cleaning up temporary artifacts.
+    /// Load a `CodeLangRegistry` from a JSON string and build a sandboxed verifier from it.
+    pub fn new_from_json_str(json: &str) -> Result<Self, String> {
+        let reg = CodeLangRegistry::from_json_str(json)?;
+        Ok(Self::new_from_specs(reg.specs()))
+    }
+
+    /// Load a `CodeLangRegistry` from a JSON file and build a sandboxed verifier from it.
+    pub fn new_from_json_file(path: &Path) -> Result<Self, String> {
+        let reg = CodeLangRegistry::from_json_file(path)?;
+        Ok(Self::new_from_specs(reg.specs()))
+    }
+
+    pub fn allowlist(&self) -> &[String] {
+        &self.allowlist
+    }
+
+    pub fn registry(&self) -> &CodeLangRegistry {
+        &self.registry
+    }
+
+    /// Compiles and runs `code` together with `test_harness` for a bootstrap `CodeLang`.
     pub fn verify(&self, lang: CodeLang, code: &str, test_harness: &str) -> SandboxedVerifyResult {
-        let syntax_valid = validate_scoped_syntax(code, lang).is_ok();
+        let spec = self
+            .registry
+            .get(lang.id())
+            .cloned()
+            .unwrap_or_else(|| lang.bootstrap_spec());
+        self.verify_with_spec(&spec, code, test_harness)
+    }
+
+    /// Look up `lang_id` (or alias) in the loaded registry and verify `code`.
+    pub fn verify_lang_id(
+        &self,
+        lang_id: &str,
+        code: &str,
+        test_harness: &str,
+    ) -> SandboxedVerifyResult {
+        let Some(spec) = self.registry.get(lang_id).cloned() else {
+            return SandboxedVerifyResult {
+                syntax_valid: false,
+                compiled: false,
+                tests_passed: false,
+                stderr: format!("unknown language spec '{lang_id}'"),
+                stdout: String::new(),
+            };
+        };
+        self.verify_with_spec(&spec, code, test_harness)
+    }
+
+    /// Spec-driven verification: parse-only languages validate syntax without spawning any
+    /// subprocess; executable languages run only allowlisted `compile_cmd` / `run_cmd`
+    /// toolchains via `SandboxedCommandExecutor` (zero shell invocation).
+    pub fn verify_with_spec(
+        &self,
+        spec: &CodeLangSpec,
+        code: &str,
+        test_harness: &str,
+    ) -> SandboxedVerifyResult {
+        let syntax_res = validate_scoped_syntax_with_spec(code, spec);
+        let syntax_valid = syntax_res.is_ok();
+
+        if spec.parse_only || (spec.compile_cmd.is_none() && spec.run_cmd.is_none()) {
+            return SandboxedVerifyResult {
+                syntax_valid,
+                compiled: syntax_valid,
+                tests_passed: syntax_valid,
+                stderr: syntax_res.err().unwrap_or_default(),
+                stdout: String::new(),
+            };
+        }
+
         let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let full_src = format!("{code}\n\n{test_harness}\n");
+        let full_src = if !spec.test_harness_template.is_empty() && !test_harness.trim().is_empty()
+        {
+            spec.test_harness_template
+                .replace("{code}", code)
+                .replace("{test_harness}", test_harness)
+        } else if test_harness.trim().is_empty() {
+            format!("{code}\n")
+        } else {
+            format!("{code}\n\n{test_harness}\n")
+        };
 
-        match lang {
-            CodeLang::Rust => {
-                let src_path = std::env::temp_dir().join(format!("neuroaxis_m58_{pid}_{id}.rs"));
-                let bin_path = std::env::temp_dir().join(format!("neuroaxis_m58_{pid}_{id}_bin"));
-                if let Err(e) = fs::write(&src_path, &full_src) {
-                    return SandboxedVerifyResult {
-                        syntax_valid,
-                        compiled: false,
-                        tests_passed: false,
-                        stderr: format!("write temp rs failed: {e}"),
-                        stdout: String::new(),
-                    };
-                }
-                let req = AgentCommandRequest {
-                    program: "rustc".to_string(),
-                    args: vec![
-                        "--test".to_string(),
-                        src_path.to_string_lossy().into_owned(),
-                        "-o".to_string(),
-                        bin_path.to_string_lossy().into_owned(),
-                    ],
-                };
-                let comp = self.executor.execute(&req);
-                let _ = fs::remove_file(&src_path);
-                if !comp.allowed || comp.exit_code != Some(0) {
-                    let _ = fs::remove_file(&bin_path);
-                    return SandboxedVerifyResult {
-                        syntax_valid,
-                        compiled: false,
-                        tests_passed: false,
-                        stderr: comp.stderr,
-                        stdout: comp.stdout,
-                    };
-                }
-                let run_res = Command::new(&bin_path).output();
+        let ext = if spec.file_ext.starts_with('.') {
+            spec.file_ext.as_str()
+        } else {
+            ".txt"
+        };
+        let src_path = std::env::temp_dir().join(format!("neuroaxis_m70_{pid}_{id}{ext}"));
+        let bin_path = std::env::temp_dir().join(format!("neuroaxis_m70_{pid}_{id}_bin"));
+        if let Err(e) = fs::write(&src_path, &full_src) {
+            return SandboxedVerifyResult {
+                syntax_valid,
+                compiled: false,
+                tests_passed: false,
+                stderr: format!("write temp {ext} failed: {e}"),
+                stdout: String::new(),
+            };
+        }
+
+        let src_str = src_path.to_string_lossy().into_owned();
+        let bin_str = bin_path.to_string_lossy().into_owned();
+        let subst = |args: &[String]| -> Vec<String> {
+            args.iter()
+                .map(|a| a.replace("{src}", &src_str).replace("{bin}", &bin_str))
+                .collect()
+        };
+
+        if let Some(ref comp_spec) = spec.compile_cmd {
+            let req = AgentCommandRequest {
+                program: comp_spec.program.clone(),
+                args: subst(&comp_spec.args),
+            };
+            let comp = self.executor.execute(&req);
+            let _ = fs::remove_file(&src_path);
+            if !comp.allowed {
                 let _ = fs::remove_file(&bin_path);
-                match run_res {
-                    Ok(out) => SandboxedVerifyResult {
-                        syntax_valid,
-                        compiled: true,
-                        tests_passed: out.status.code() == Some(0),
-                        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-                        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-                    },
-                    Err(e) => SandboxedVerifyResult {
-                        syntax_valid,
-                        compiled: true,
-                        tests_passed: false,
-                        stderr: e.to_string(),
-                        stdout: String::new(),
-                    },
-                }
+                return SandboxedVerifyResult {
+                    syntax_valid,
+                    compiled: false,
+                    tests_passed: false,
+                    stderr: comp.rejection_reason.unwrap_or(comp.stderr),
+                    stdout: comp.stdout,
+                };
             }
-            CodeLang::Python => {
-                let src_path = std::env::temp_dir().join(format!("neuroaxis_m58_{pid}_{id}.py"));
-                if let Err(e) = fs::write(&src_path, &full_src) {
-                    return SandboxedVerifyResult {
-                        syntax_valid,
-                        compiled: false,
-                        tests_passed: false,
-                        stderr: format!("write temp py failed: {e}"),
-                        stdout: String::new(),
+            if comp.exit_code != Some(0) {
+                let _ = fs::remove_file(&bin_path);
+                return SandboxedVerifyResult {
+                    syntax_valid,
+                    compiled: false,
+                    tests_passed: false,
+                    stderr: comp.stderr,
+                    stdout: comp.stdout,
+                };
+            }
+
+            if let Some(ref run_spec) = spec.run_cmd {
+                if run_spec.program.trim() == "{bin}" {
+                    let run_res = Command::new(&bin_path).args(subst(&run_spec.args)).output();
+                    let _ = fs::remove_file(&bin_path);
+                    return match run_res {
+                        Ok(out) => SandboxedVerifyResult {
+                            syntax_valid,
+                            compiled: true,
+                            tests_passed: out.status.code() == Some(0),
+                            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                        },
+                        Err(e) => SandboxedVerifyResult {
+                            syntax_valid,
+                            compiled: true,
+                            tests_passed: false,
+                            stderr: e.to_string(),
+                            stdout: String::new(),
+                        },
                     };
                 }
-                let req = AgentCommandRequest {
-                    program: "python3".to_string(),
-                    args: vec![src_path.to_string_lossy().into_owned()],
+                let run_req = AgentCommandRequest {
+                    program: run_spec.program.clone(),
+                    args: subst(&run_spec.args),
                 };
-                let res = self.executor.execute(&req);
-                let _ = fs::remove_file(&src_path);
-                let ok = res.allowed && res.exit_code == Some(0);
-                let compiled =
-                    !res.stderr.contains("SyntaxError") && !res.stderr.contains("IndentationError");
-                SandboxedVerifyResult {
-                    syntax_valid: syntax_valid && compiled,
-                    compiled,
-                    tests_passed: ok,
-                    stderr: res.stderr,
+                let res = self.executor.execute(&run_req);
+                let _ = fs::remove_file(&bin_path);
+                return SandboxedVerifyResult {
+                    syntax_valid,
+                    compiled: true,
+                    tests_passed: res.allowed && res.exit_code == Some(0),
+                    stderr: res.rejection_reason.unwrap_or(res.stderr),
                     stdout: res.stdout,
-                }
+                };
             }
+
+            let _ = fs::remove_file(&bin_path);
+            return SandboxedVerifyResult {
+                syntax_valid,
+                compiled: true,
+                tests_passed: true,
+                stderr: comp.stderr,
+                stdout: comp.stdout,
+            };
+        }
+
+        if let Some(ref run_spec) = spec.run_cmd {
+            let req = AgentCommandRequest {
+                program: run_spec.program.clone(),
+                args: subst(&run_spec.args),
+            };
+            let res = self.executor.execute(&req);
+            let _ = fs::remove_file(&src_path);
+            if !res.allowed {
+                return SandboxedVerifyResult {
+                    syntax_valid,
+                    compiled: false,
+                    tests_passed: false,
+                    stderr: res.rejection_reason.unwrap_or(res.stderr),
+                    stdout: res.stdout,
+                };
+            }
+            let has_syntax_err = spec
+                .syntax_error_markers
+                .iter()
+                .any(|m| !m.is_empty() && res.stderr.contains(m.as_str()));
+            let compiled = !has_syntax_err;
+            let ok = res.exit_code == Some(0);
+            return SandboxedVerifyResult {
+                syntax_valid: syntax_valid && compiled,
+                compiled,
+                tests_passed: ok,
+                stderr: res.stderr,
+                stdout: res.stdout,
+            };
+        }
+
+        let _ = fs::remove_file(&src_path);
+        SandboxedVerifyResult {
+            syntax_valid,
+            compiled: false,
+            tests_passed: false,
+            stderr: "no compile_cmd or run_cmd configured".to_string(),
+            stdout: String::new(),
         }
     }
 }
@@ -1085,5 +1245,145 @@ mod tests {
         let out = pipe.last_outcome().expect("routed outcome recorded");
         assert_eq!(out.task_name, "routed_add");
         assert!(out.locked_surrounding_preserved);
+    }
+
+    #[test]
+    fn m70_typescript_json_spec_roundtrip_verify_and_locate_failing_line_via_node() {
+        let json_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../config/code_langs.json");
+        let ver = SandboxedCodeVerifier::new_from_json_file(&json_path)
+            .expect("load config/code_langs.json");
+        let ts_spec = ver
+            .registry()
+            .get("typescript")
+            .expect("typescript spec")
+            .clone();
+
+        // 1. Passing TypeScript with native type annotations via Node 26 type-stripping.
+        let ok_ts = "function add(a: number, b: number): number {\n  return a + b;\n}";
+        let harness = "if (add(2, 3) !== 5) { throw new Error('mismatch'); }";
+        let ok_res = ver.verify_lang_id("ts", ok_ts, harness);
+        assert!(
+            ok_res.syntax_valid && ok_res.compiled && ok_res.tests_passed,
+            "expected passing TS verification, got stderr: {}",
+            ok_res.stderr
+        );
+
+        // 2. Failing TypeScript syntax error -> locate exact failing line & auto-mask via JSON spec.
+        let bad_syntax = "function add(a: number, b: number): number {\n  return a + ;\n}\n";
+        let syn_res = ver.verify_with_spec(&ts_spec, bad_syntax, "");
+        assert!(!syn_res.compiled && !syn_res.tests_passed);
+        assert!(!syn_res.stderr.is_empty());
+
+        let (s, e) = neuroaxis_grounding::locate_failing_line_span_with_spec(
+            bad_syntax,
+            &ts_spec,
+            &syn_res.stderr,
+        )
+        .expect("locate TS syntax failing line");
+        assert_eq!(&bad_syntax[s..e], "  return a + ;\n");
+
+        let bpe = ByteBpeTokenizer::train_from_texts(&[ok_ts.to_string()], 384);
+        let syms = vec!["a".to_string(), "b".to_string()];
+        let auto = neuroaxis_grounding::auto_mask_failing_line_with_spec(
+            bad_syntax,
+            &ts_spec,
+            &syn_res.stderr,
+            &syms,
+            &bpe,
+            32,
+            8,
+        )
+        .expect("auto-mask TS failing line");
+        assert_eq!(auto.failing_line, 2);
+        assert!(auto.masked_source.contains("return /*HOLE:expr_body:8*/"));
+
+        // 3. Failing TypeScript runtime assertion -> stderr points to failing line.
+        let bad_runtime = "function add(a: number, b: number): number {\n  return a - b;\n}\n";
+        let rt_res = ver.verify_with_spec(&ts_spec, bad_runtime, harness);
+        assert!(rt_res.compiled && !rt_res.tests_passed);
+        assert!(
+            neuroaxis_grounding::extract_diag_line(
+                &ts_spec.diag_regex_file_line_col,
+                &rt_res.stderr,
+                ts_spec.diag_scan_reverse
+            )
+            .is_some(),
+            "expected TS runtime stderr to match diag_regex_file_line_col: {}",
+            rt_res.stderr
+        );
+    }
+
+    #[test]
+    fn m70_unlisted_toolchain_and_shells_rejected_by_allowlist() {
+        // Bootstrap verifier only allowlists rustc and python3.
+        let bootstrap_ver = SandboxedCodeVerifier::new();
+        assert_eq!(bootstrap_ver.allowlist(), &["rustc", "python3"]);
+
+        // An unlisted toolchain (e.g. `node` or `evil_tool`) must be rejected by the allowlist.
+        let mut unlisted = CodeLangRegistry::python_bootstrap_spec();
+        unlisted.id = "custom_tool".to_string();
+        unlisted.file_ext = ".txt".to_string();
+        unlisted.required_structure_tokens.clear();
+        unlisted.run_cmd = Some(neuroaxis_grounding::ToolchainSpec {
+            program: "evil_unlisted_tool".to_string(),
+            args: vec!["{src}".to_string()],
+        });
+        let res = bootstrap_ver.verify_with_spec(&unlisted, "hello", "");
+        assert!(!res.compiled && !res.tests_passed);
+        assert!(
+            res.stderr.contains("not in allowlist"),
+            "expected allowlist rejection, got: {}",
+            res.stderr
+        );
+
+        // Even if a JSON spec attempts to register a shell (`sh` / `bash`), `new_from_specs`
+        // refuses to add shells to the allowlist and rejects execution.
+        let mut shell_spec = unlisted.clone();
+        shell_spec.id = "shell_attempt".to_string();
+        shell_spec.run_cmd = Some(neuroaxis_grounding::ToolchainSpec {
+            program: "sh".to_string(),
+            args: vec!["{src}".to_string()],
+        });
+        let shell_ver = SandboxedCodeVerifier::new_from_specs(&[shell_spec.clone()]);
+        assert!(
+            shell_ver.allowlist().is_empty(),
+            "shells must never enter allowlist: {:?}",
+            shell_ver.allowlist()
+        );
+        let shell_res = shell_ver.verify_with_spec(&shell_spec, "echo pwned", "");
+        assert!(!shell_res.compiled && !shell_res.tests_passed);
+        assert!(shell_res.stderr.contains("not in allowlist"));
+    }
+
+    #[test]
+    fn m70_javascript_and_parse_only_html_css_from_json_registry() {
+        let json_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../config/code_langs.json");
+        let ver = SandboxedCodeVerifier::new_from_json_file(&json_path)
+            .expect("load config/code_langs.json");
+
+        // JavaScript via node.
+        let js_ok = ver.verify_lang_id(
+            "js",
+            "function mul(a, b) {\n  return a * b;\n}",
+            "if (mul(4, 5) !== 20) { throw new Error('bad'); }",
+        );
+        assert!(
+            js_ok.syntax_valid && js_ok.compiled && js_ok.tests_passed,
+            "JS failed: {}",
+            js_ok.stderr
+        );
+
+        // HTML & CSS parse/validate-only (no subprocess execution).
+        let html_ok = ver.verify_lang_id("html", "<section><h1>Title</h1></section>", "");
+        assert!(html_ok.syntax_valid && html_ok.compiled && html_ok.tests_passed);
+        let html_bad = ver.verify_lang_id("html", "<section <h1</section>", "");
+        assert!(!html_bad.syntax_valid && !html_bad.tests_passed);
+
+        let css_ok = ver.verify_lang_id("css", "body { margin: 0; color: #111; }", "");
+        assert!(css_ok.syntax_valid && css_ok.compiled && css_ok.tests_passed);
+        let css_bad = ver.verify_lang_id("css", "body { margin: 0;", "");
+        assert!(!css_bad.syntax_valid && !css_bad.tests_passed);
     }
 }

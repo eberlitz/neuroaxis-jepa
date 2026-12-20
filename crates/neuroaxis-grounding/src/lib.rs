@@ -6,6 +6,7 @@
 
 pub mod bpe;
 pub mod code_grammar;
+pub mod code_lang_spec;
 pub mod conceptnet_hydrate;
 pub mod contextual_text;
 pub mod eval;
@@ -27,9 +28,15 @@ pub use bpe::{
 };
 pub use code_grammar::{
     AstHoleKind, AutoLocalizedHole, CodeLang, CompiledAstTemplate,
-    allowed_token_ids_for_expr_body, allowed_token_ids_for_hole, auto_mask_failing_line,
-    canonicalize_code_goal, compile_ast_template, locate_failing_line_span, materialize_full_code,
-    validate_scoped_syntax,
+    allowed_token_ids_for_expr_body, allowed_token_ids_for_expr_body_with_spec,
+    allowed_token_ids_for_hole, allowed_token_ids_for_hole_with_spec, auto_mask_failing_line,
+    auto_mask_failing_line_with_spec, canonicalize_code_goal, compile_ast_template,
+    compile_ast_template_with_spec, is_valid_expr_body_surface_with_spec,
+    locate_failing_line_span, locate_failing_line_span_with_spec, materialize_full_code,
+    validate_scoped_syntax, validate_scoped_syntax_with_spec,
+};
+pub use code_lang_spec::{
+    CodeLangRegistry, CodeLangSpec, DiagMatch, ToolchainSpec, extract_diag_line, match_diag_regex,
 };
 pub use conceptnet_hydrate::{
     ConceptNetHydrationConfig, ConceptNetHydrationReport, hydrate_conceptnet_and_collect_features,
