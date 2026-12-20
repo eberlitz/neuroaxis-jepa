@@ -184,6 +184,9 @@ pub struct CognitiveEngine {
     pending_goal_progress: f32,
     pending_empowerment: f32,
     resource_pressure_ema: f32,
+    /// M81 (`D-065`, `R-186`, `R-187`, `R-215`): opt-in (default OFF) one-way affect -> meta-param broadcast.
+    affect_meta_params_enabled: bool,
+    affect_meta: affect_meta::AffectMetaModulator,
     acoustic_detail_bank: AcousticDetailBank,
     language_learner: LanguageSelfLearner,
     s2_demos: S2DemonstrationBuffer,
@@ -230,6 +233,17 @@ impl CognitiveEngine {
     /// Returns the smoothed compute-interoception resource pressure in `[0.0, 1.0]` (`M68`).
     pub fn resource_pressure(&self) -> f32 {
         self.resource_pressure_ema
+    }
+
+    /// Toggles opt-in one-way affect -> meta-parameter modulation (`M81`, `D-065`; default `false`).
+    /// Policies, specialists, planners, and `AffectModule` itself can never read `MetaParams`.
+    pub fn set_affect_meta_params_enabled(&mut self, enabled: bool) {
+        self.affect_meta_params_enabled = enabled;
+    }
+
+    /// Returns whether opt-in `M81` affect meta-parameter modulation is enabled (default `false`).
+    pub fn affect_meta_params_enabled(&self) -> bool {
+        self.affect_meta_params_enabled
     }
 
     /// Creates a new cognitive engine on `device` (converted to inference mode without autodiff
@@ -331,6 +345,8 @@ impl CognitiveEngine {
             pending_goal_progress: 0.0,
             pending_empowerment: 0.5,
             resource_pressure_ema: 0.0,
+            affect_meta_params_enabled: false,
+            affect_meta: affect_meta::AffectMetaModulator::default(),
             acoustic_detail_bank: AcousticDetailBank::new(DEFAULT_ACOUSTIC_DETAIL_CAPACITY),
             language_learner: LanguageSelfLearner::default(),
             s2_demos: S2DemonstrationBuffer::new(256),
@@ -3078,9 +3094,20 @@ impl CognitiveEngine {
             // so buffered sparse-language cognates & determiners map onto existing grounded
             // concepts instead of waiting after provisional placeholder promotion.
             let _immersed_langs = self.consolidate_online_language_immersion(12);
+            let effective_sleep_cfg = if self.affect_meta_params_enabled {
+                let meta = self.affect_meta.current();
+                let mut cfg = self.sleep_config.clone();
+                cfg.max_replay_episodes =
+                    ((cfg.max_replay_episodes as f32) * meta.replay_count_scale())
+                        .round()
+                        .clamp(1.0, 256.0) as usize;
+                cfg
+            } else {
+                self.sleep_config.clone()
+            };
             let replay_indices = self
                 .memory
-                .select_sleep_replay_indices(self.sleep_config.max_replay_episodes);
+                .select_sleep_replay_indices(effective_sleep_cfg.max_replay_episodes);
             let mut replay_queries = Vec::with_capacity(replay_indices.len());
             let mut valid_indices = Vec::with_capacity(replay_indices.len());
             for idx in replay_indices {
@@ -3112,7 +3139,7 @@ impl CognitiveEngine {
 
             let next_cycle = self.sleep_cycles.saturating_add(1);
             let report = self.memory.consolidate_sleep_at_cycle_and_epoch(
-                &self.sleep_config,
+                &effective_sleep_cfg,
                 &pairs,
                 next_cycle,
                 self.epoch,
@@ -3231,13 +3258,23 @@ impl CognitiveEngine {
                     &self.device,
                 )?;
 
-                if let Some(neural_action) = self.plasticity.consolidate_sleep(
+                let base_jepa_lr = self.plasticity.jepa_lr();
+                if self.affect_meta_params_enabled {
+                    let meta = self.affect_meta.current();
+                    self.plasticity
+                        .set_jepa_lr(base_jepa_lr * (meta.plasticity_gain() as f64));
+                }
+                let neural_action_res = self.plasticity.consolidate_sleep(
                     &mut self.model,
                     &mut self.policy,
                     &self.config,
                     &self.memory,
                     &self.device,
-                )? {
+                );
+                if self.affect_meta_params_enabled {
+                    self.plasticity.set_jepa_lr(base_jepa_lr);
+                }
+                if let Some(neural_action) = neural_action_res? {
                     sleep_neural_actions.push(neural_action);
                 }
                 let perc_actions = self.plasticity.consolidate_perceptual_adapters(
@@ -4123,6 +4160,8 @@ impl CognitiveEngine {
             dt_secs: dt_secs.max(0.05),
             resource_pressure: self.resource_pressure_ema,
         });
+        // Strict one-way broadcast: AffectSnapshot -> private affect_meta (never read by policies/planners).
+        let _ = self.affect_meta.update(&affect_snap, prediction_surprise);
 
         // Record compact real System-2 demonstration on active non-inner-voice ticks so sleep
         // can compile/refine System 1 autonomic skills (`M33`/`M40`).
@@ -8248,5 +8287,212 @@ mod tests {
         let decoded: SensoryFrame =
             serde_json::from_value(legacy_frame_json).expect("legacy SensoryFrame deserializes");
         assert!(!decoded.is_imagination);
+    }
+
+    #[test]
+    fn m81_meta_params_bounds_directionality_and_policy_isolation() {
+        let mut mod_ctrl = affect_meta::AffectMetaModulator::default();
+        let base = mod_ctrl.current();
+        assert!((base.plasticity_gain() - 1.0).abs() < 1e-6);
+        assert!((base.replay_count_scale() - 1.0).abs() < 1e-6);
+        assert!((base.exploration_temperature() - 1.0).abs() < 1e-6);
+        assert_eq!(base.planner_horizon_delta(), 0);
+
+        // Boredom raises exploration temperature; high overload/fatigue lowers plasticity and raises replay.
+        let bored = mod_ctrl.update(
+            &neuroaxis_core::AffectSnapshot {
+                boredom: 0.9,
+                pain: 0.0,
+                ..Default::default()
+            },
+            0.1,
+        );
+        assert!(bored.exploration_temperature() > 1.2);
+        assert!((0.70..=1.40).contains(&bored.exploration_temperature()));
+
+        let overloaded = mod_ctrl.update(
+            &neuroaxis_core::AffectSnapshot {
+                overload_pain: 0.8,
+                fatigue: 0.9,
+                resource_pressure: 0.9,
+                pain: 1.0,
+                ..Default::default()
+            },
+            1.5,
+        );
+        assert!(overloaded.plasticity_gain() < 0.85);
+        assert!(overloaded.replay_count_scale() > 1.25);
+        assert_eq!(overloaded.planner_horizon_delta(), -1);
+        assert!((0.50..=1.50).contains(&overloaded.plasticity_gain()));
+        assert!((0.50..=1.50).contains(&overloaded.replay_count_scale()));
+        assert!((0.70..=1.40).contains(&overloaded.exploration_temperature()));
+
+        // Policy-isolation proof: identical wake steps with M81 OFF vs ON yield bit-identical
+        // policy action probabilities and AffectSnapshots.
+        let make_engine = |enabled: bool| {
+            let dev = Device::flex();
+            dev.seed(81);
+            let cfg = WorkspaceConfig {
+                num_slots: 4,
+                dim: 32,
+                ..Default::default()
+            };
+            let model = WorkspaceModel::new(&cfg, &dev);
+            let mem = neuroaxis_memory::seed_english_lexicon(cfg.dim);
+            let mut eng = CognitiveEngine::new(model, mem, cfg, dev);
+            eng.set_affect_meta_params_enabled(enabled);
+            eng
+        };
+        let mut eng_off = make_engine(false);
+        let mut eng_on = make_engine(true);
+        // Guarantee identical starting weights so any divergence could only come from M81.
+        eng_on.model = eng_off.model.clone();
+        eng_on.policy = eng_off.policy.clone();
+        eng_on.rim_pool = eng_off.rim_pool.clone();
+        eng_on.rim_states = eng_off.rim_states.clone();
+        eng_on.slots = eng_off.slots.clone();
+        assert!(!CognitiveEngine::new(
+            WorkspaceModel::new(&WorkspaceConfig { num_slots: 4, dim: 32, ..Default::default() }, &Device::flex()),
+            neuroaxis_memory::seed_english_lexicon(32),
+            WorkspaceConfig { num_slots: 4, dim: 32, ..Default::default() },
+            Device::flex(),
+        ).affect_meta_params_enabled(), "M81 must default OFF");
+
+        for text in ["the dog runs", "the bird flies", "the fish swims"] {
+            let t_off = eng_off
+                .step(SensoryInput::Utterance {
+                    lang: LanguageTag::en(),
+                    text: text.to_string(),
+                })
+                .expect("step off");
+            let t_on = eng_on
+                .step(SensoryInput::Utterance {
+                    lang: LanguageTag::en(),
+                    text: text.to_string(),
+                })
+                .expect("step on");
+            assert_eq!(t_off.affect, t_on.affect);
+            assert_eq!(t_off.policy_probs, t_on.policy_probs);
+        }
+    }
+
+    #[test]
+    fn m81_control_vs_modulated_sleep_ab_zero_rollbacks() {
+        let run = |enabled: bool| {
+            let dev = Device::flex();
+            dev.seed(81);
+            let cfg = WorkspaceConfig {
+                num_slots: 4,
+                dim: 32,
+                ..Default::default()
+            };
+            let model = WorkspaceModel::new(&cfg, &dev);
+            let mem = neuroaxis_memory::seed_english_lexicon(cfg.dim);
+            let mut eng = CognitiveEngine::new(model, mem, cfg, dev);
+            eng.set_affect_meta_params_enabled(enabled);
+            for i in 0..4 {
+                let _ = eng
+                    .step(SensoryInput::Utterance {
+                        lang: LanguageTag::en(),
+                        text: format!("the traveler saw river {i}"),
+                    })
+                    .expect("wake");
+            }
+            for _ in 0..6 {
+                let t = eng.step(SensoryInput::Idle).expect("sleep");
+                assert!(t.workspace_energy.is_finite());
+            }
+            eng.retention_rollbacks()
+        };
+        assert_eq!(run(false), 0);
+        assert_eq!(run(true), 0);
+    }
+}
+
+/// Private neuromodulatory meta-parameter broadcast module (`M81`, `D-065`, `R-186`, `R-187`, `R-215`).
+/// Compile-time private to `engine.rs` so policies, specialists, and planners can never read `MetaParams`.
+mod affect_meta {
+    use neuroaxis_core::AffectSnapshot;
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub(super) struct MetaParams {
+        plasticity_gain: f32,
+        replay_count_scale: f32,
+        exploration_temperature: f32,
+        planner_horizon_delta: i8,
+    }
+
+    impl Default for MetaParams {
+        fn default() -> Self {
+            Self {
+                plasticity_gain: 1.0,
+                replay_count_scale: 1.0,
+                exploration_temperature: 1.0,
+                planner_horizon_delta: 0,
+            }
+        }
+    }
+
+    impl MetaParams {
+        pub(super) fn plasticity_gain(self) -> f32 {
+            self.plasticity_gain
+        }
+        pub(super) fn replay_count_scale(self) -> f32 {
+            self.replay_count_scale
+        }
+        #[cfg(test)]
+        pub(super) fn exploration_temperature(self) -> f32 {
+            self.exploration_temperature
+        }
+        #[cfg(test)]
+        pub(super) fn planner_horizon_delta(self) -> i8 {
+            self.planner_horizon_delta
+        }
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub(super) struct AffectMetaModulator {
+        rolling_surprise_ema: f32,
+        last: MetaParams,
+    }
+
+    impl AffectMetaModulator {
+        pub(super) fn current(&self) -> MetaParams {
+            self.last
+        }
+
+        pub(super) fn update(&mut self, snap: &AffectSnapshot, prediction_surprise: f32) -> MetaParams {
+            let s = if prediction_surprise.is_finite() {
+                prediction_surprise.clamp(0.0, 5.0)
+            } else {
+                0.0
+            };
+            const ALPHA: f32 = 0.15;
+            self.rolling_surprise_ema = (self.rolling_surprise_ema + ALPHA * (s - self.rolling_surprise_ema)).clamp(0.0, 5.0);
+            let unexpected = (s - self.rolling_surprise_ema).clamp(0.0, 2.0);
+            let plasticity_gain = (1.0 + 0.35 * snap.learning_progress + 0.15 * unexpected
+                - 0.35 * snap.overload_pain
+                - 0.25 * snap.fatigue)
+                .clamp(0.50, 1.50);
+            let replay_count_scale = (1.0 + 0.45 * snap.fatigue + 0.20 * self.rolling_surprise_ema.min(1.0)
+                - 0.20 * snap.boredom)
+                .clamp(0.50, 1.50);
+            let exploration_temperature = (1.0 + 0.35 * snap.boredom - 0.30 * snap.pain).clamp(0.70, 1.40);
+            let planner_horizon_delta = if snap.overload_pain > 0.25 || snap.resource_pressure > 0.75 {
+                -1
+            } else if snap.pain < 0.10 && snap.empowerment > 0.60 && snap.fatigue < 0.50 {
+                1
+            } else {
+                0
+            };
+            let params = MetaParams {
+                plasticity_gain,
+                replay_count_scale,
+                exploration_temperature,
+                planner_horizon_delta,
+            };
+            self.last = params;
+            params
+        }
     }
 }

@@ -438,6 +438,16 @@ impl SleepPlasticityEngine {
         &self.config
     }
 
+    pub(crate) fn jepa_lr(&self) -> f64 {
+        self.config.jepa_lr
+    }
+
+    pub(crate) fn set_jepa_lr(&mut self, lr: f64) {
+        if lr.is_finite() && lr > 0.0 {
+            self.config.jepa_lr = lr;
+        }
+    }
+
     pub fn set_config(&mut self, cfg: SleepPlasticityConfig) {
         self.config = cfg;
     }

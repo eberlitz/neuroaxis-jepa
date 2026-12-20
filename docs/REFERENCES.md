@@ -1,4 +1,4 @@
-# `neuroaxis` — Verified Paper Reference Registry (`R-001`–`R-214`)
+# `neuroaxis` — Verified Paper Reference Registry (`R-001`–`R-216`)
 
 > Extracted from [`docs/JOURNAL.md`](JOURNAL.md) to keep the active lab notebook lean. Counterpoint papers are explicitly tagged `[counterpoint]`.
 
@@ -220,3 +220,5 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 | R-212 | Interoceptive Attention as Dynamic Homeostatic Prioritization in a Foraging Agent (Grimbly et al.) | arXiv:2608.04232 (2026) | ✅ | Fixed interoceptive-precision budget under competing internal channels; motivates low-overhead EMA resource telemetry (`M68`) |
 | R-213 | Latent Replay for Real-Time Continual Learning (Pellegrini, Graffieti, Lomonaco & Maltoni) | IROS 2020 (`arXiv:1912.01100`) | ✅ | Replaying compact latent activations instead of raw inputs for low-memory continual learning (`M82`) |
 | R-214 | Mastering Diverse Domains through World Models — DreamerV3 (Hafner, Pasukonis, Ba & Lillicrap) | *Nature* 2025 (`arXiv:2301.04104`) | ✅ | World-model latent imagination rollouts; contrasted with continuous `512d` `JEPA-2 Core v3` + epistemic-dispersion filtering and `R-075` `<= 50%` imagined floor (`M82`) |
+| R-215 | Uncertainty, neuromodulation, and attention (Yu & Dayan) | *Neuron* 46(4):681–692 (`doi:10.1016/j.neuron.2005.04.026`, 2005) | ✅ | Bayesian separation of expected uncertainty (ACh → learning/sensory gain) vs. unexpected uncertainty (NE → volatility/reset); counterpoint: inference-time gain and slow synaptic plasticity stay decoupled and bounded (`M81`) |
+| R-216 | ViT-FCG-JEPA: Unsupervised Causal-Geometric Amortization and Null-Sink Attention for Distractor-Invariant 3D ViT World Models (Rose-Innes) | Zenodo `10.5281/zenodo.25438233` (Dec 2026) | ✅ | Part 2 of `R-094`; deployed `NullSinkPatchAdapter` (1 learned null-sink KV token w/ `+2.5` bias + `(m_q, e_u, e_v)` centroid readout) and action-zeroed velocity delta + `k∈{1,3}` stasis overshoot as candidate lightweight upgrades (`M95`/`M91`). `[counterpoint]` Offline Stage-1 ZCA/RFF pipeline conflicts with online loop; Stage-1.2 object partition fails under moving-camera parallax (`DROID-100` `k=10 ΔXYZ R² = -0.373`); kurtosis weighting neutral on DINOv2 |

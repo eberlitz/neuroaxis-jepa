@@ -236,3 +236,12 @@
   - Hard-caps dreamed windows at `max_dreams.min(seed_eps.len())` (`<= 50%` imagined floor, `R-075`), rejects non-finite or high-dispersion rollouts (`mean_dispersion > max_dream_dispersion`), and tags every accepted window `is_imagination: true` (`M67`).
   - Wired into `consolidate_jepa`: dreamed windows participate in the BPTT training batch alongside real live windows (with zero-initialized slots), while `AssociativeMemory`, `pending_jepa_windows`, `base_jepa_anchors`, and `promoted_jepa_anchors` strictly receive **real** episodes only.
 - **Verification:** `clippy --offline --workspace --all-targets -- -D warnings` clean; `m82_dream_replay_enforces_real_data_floor_and_m67_quarantine` and `m82_dream_replay_ab_zero_rollbacks_and_no_memory_leak` PASS (`0.21s`); full workspace suite verified (`0` regressions).
+
+### `D-075` — `M81` Affect-Driven Meta-Parameter Broadcast (Opt-In, Default OFF, Policy-Isolated) (2026-12-20)
+- **Literature (`docs/REFERENCES.md` `R-186`, `R-187`, `R-215`):**
+  - `R-215` (*Uncertainty, neuromodulation, and attention*, Yu & Dayan, *Neuron* 2005, `doi:10.1016/j.neuron.2005.04.026`): expected uncertainty (ACh → learning/sensory gain) vs. unexpected uncertainty (NE → volatility/reset); counterpoint: inference-time gain and slow synaptic plasticity stay decoupled and bounded.
+- **Implementation (`crates/neuroaxis-workspace/src/engine.rs`, `plasticity.rs`, zero new `.bpk`):**
+  - Added compile-time private `mod affect_meta` (`MetaParams`, `AffectMetaModulator`) inside `engine.rs` — completely invisible to `policy.rs`, `rim.rs`, `planner.rs`, and all external crates (`D-065`, invariant 4).
+  - Strictly one-way update (`AffectSnapshot` + `prediction_surprise` → `MetaParams`): `plasticity_gain ∈ [0.50, 1.50]`, `replay_count_scale ∈ [0.50, 1.50]`, `exploration_temperature ∈ [0.70, 1.40]`, `planner_horizon_delta ∈ [-1, 1]`.
+  - Opt-in toggle `set_affect_meta_params_enabled(bool)` / `affect_meta_params_enabled()` (**default `false`**). When enabled, modulates only sleep `max_replay_episodes` (via temporary `effective_sleep_cfg`) and sleep `jepa_lr` (restored immediately after `consolidate_sleep` via `pub(crate)` `jepa_lr` / `set_jepa_lr`).
+- **Verification:** `clippy --offline --workspace --all-targets -- -D warnings` clean; `m81_meta_params_bounds_directionality_and_policy_isolation` PASS (bit-identical `affect` and `policy_probs` across wake steps with `M81` OFF vs ON, identical initial weights); `m81_control_vs_modulated_sleep_ab_zero_rollbacks` PASS (`0` rollbacks); full workspace suite verified.

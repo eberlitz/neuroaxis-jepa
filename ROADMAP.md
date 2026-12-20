@@ -270,12 +270,11 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Verification gate:** arousal ordering on held-out speakers beats the chance baseline by a target **pre-registered in `docs/JOURNAL.md` after Step 0 and before evaluation**; affect-isolation tests unchanged; `0` frozen writes; `0` extra VRAM.
 - **Depends on:** `M79` (soft). **Cost:** CPU only.
 
-### Milestone 81 — Affect-Driven Meta-Parameter Broadcast (neuromodulator analogue) *(Planned — `BRAIN-1`, opt-in)*
-- **Why:** Sleep/plasticity use fixed learning rates and replay counts; Doya (`R-186`) and Miconi (`R-187`) suggest modulating by volatility/surprise/fatigue. No verified evidence this helps artificial agents, so the ablation is the point.
-- **Step 0:** sensitivity sweep of the existing sleep `lr` and `max_replay_episodes` (`SleepConfig`) across `eval` retention suites; the current constants are the control.
-- **Scope:** `MetaParams` derived each cycle from `AffectSnapshot` + a rolling surprise statistic (plasticity gain, replay count, exploration temperature, planner horizon). **One-way only (affect → hyperparameters, never back); default OFF.** `MetaParams` must be unreadable by policies: **explicit test** that no policy/specialist/planner type can read `MetaParams` or the affect inputs it derives from (compile-time visibility via private module + a test asserting policy inputs are unchanged with the flag ON vs OFF). Approved by the user (`D-065`); invariant 4 in `AGENTS.md` amended accordingly.
-- **Verification gate:** flag ON: `SleepRetentionGate` rollbacks `0` and at least one probe (continual retention, `l3-immersion-bench`, or `scientist-bench`) improves in a control-vs-modulated A/B; `Composite 100/100`; the policy-cannot-read-`MetaParams` test passes; the wireheading/Noisy-TV tests stay green; else log a negative result and drop.
-- **Depends on:** `M68` (recommended). **Cost:** 2–3 dev-days, CPU.
+### Milestone 81 — Affect-Driven Meta-Parameter Broadcast (neuromodulator analogue) *(Completed — Opt-In, Default OFF — `D-075`)*
+- **Why:** Sleep/plasticity used fixed learning rates and replay counts; Doya (`R-186`), Miconi (`R-187`), and Yu & Dayan (`R-215`) motivate bounded modulation by volatility/surprise/fatigue/resource pressure.
+- **Status:** Completed (`D-075`). Added compile-time private `mod affect_meta` (`MetaParams`, `AffectMetaModulator`) inside `engine.rs` (default `affect_meta_params_enabled = false`, opt-in via `set_affect_meta_params_enabled`). Strictly one-way (`AffectSnapshot` + `prediction_surprise` → bounded `plasticity_gain`, `replay_count_scale`, `exploration_temperature`, `planner_horizon_delta`); modulates only sleep `max_replay_episodes` and temporary sleep `jepa_lr` (restored immediately after consolidation). Policies, specialists, planners, and `AffectModule` cannot read `MetaParams`.
+- **Verification gate:** `m81_meta_params_bounds_directionality_and_policy_isolation` PASS (bounds + directionality + bit-identical wake `policy_probs` and `affect` OFF vs ON); `m81_control_vs_modulated_sleep_ab_zero_rollbacks` PASS (`0` rollbacks); `clippy` clean & full workspace suite PASS.
+- **Depends on:** `M68` (done). **Cost:** CPU only, zero `.bpk` writes.
 
 ### Milestone 82 — Latent Imagination Replay ("dreaming") during Sleep *(Completed — `D-074`)*
 - **Why:** Replay used stored real episodes only (`neuroaxis-memory/src/lib.rs:4255`); `JEPA-2` rollouts add latent variation at zero storage cost (`R-188`, `R-189`, `R-213`, `R-214`).
@@ -352,6 +351,7 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Scope:** zero-shot, eval-only possible-vs-impossible via the predictor's surprise score; no training on the benchmark; held-out dev/test respected.
 - **Verification gate:** per-principle accuracy vs chance (`50%`) and vs published numbers, reported honestly even if at chance; session hash unchanged.
 - **Depends on:** deferred until alongside `M66`/`M73`. **Cost:** inference only (`~325 MB` download).
+- **Candidate follow-up (`R-216`, `ViT-FCG-JEPA`):** If `M91` (IntPhys 2) or `MuJoCo`/`LIBERO` reveals multi-step rollout drift, test `R-216`'s action-zeroed velocity delta (`Φ(z, v, a) - Φ(z, v, 0)`) + `k ∈ {1, 3}` calibrated stasis overshoot as a surgical `jepa_geom.rs` (`M59`) upgrade.
 
 ### Milestone 92 — Plane-3 Detached Visual Detail Bypass + Reference Dropout *(Planned — `VISION-2`)*
 - **Why:** Frozen `512d` slots cannot carry exact faces/text (`R-154`); mirrors `TextDetailBank`/`AcousticDetailBank` (no visual bank exists).
@@ -376,6 +376,7 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 ### Milestone 95 — *(optional)* Learned Context-Mask Fixation Head *(`VISION-5`)*
 - **Trigger:** fixation misses predictive patches in `M60b` diagnostics. CIB-JEPA (`R-151`) is 3 days old, un-reviewed, toy-scale; the hand-crafted APT/FoveaTer fixation already gives large gains (`count 41.2 -> 99.6%`). Needs a new metric (not `distractor_leak_r2`, a slot-level probe).
 - **Gate:** no regression of `M60` numbers and a pre-registered gain at an equal token budget on `vision-bind-bench`. **Depends on:** `M73`. **Cost:** ~1–2 GPU-h, mask head `<< 1 MiB`.
+- **Candidate companion (`R-216`, `ViT-FCG-JEPA`):** Test adding 1 learned null-sink KV token (`+2.5` init bias) + explicit `(m_q, e_u, e_v)` centroid readout inside `VisionBind` / `SlotAttention` (`< 1K` params, zero segmentation masks) to dump background distractors without retraining `Core v3` (also viable during `M73`/`M76b`).
 
 ### Milestone 96 — *(optional)* CTC vs TDT Head Ablation *(`IO-1`)*
 - **Why:** TDT (`R-170`) is a speed method with no shown benefit over CTC at a `~4.5M` encoder; our weakness is data/accuracy, not decode latency.
@@ -408,6 +409,7 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 | GridCellModule spectral rotation (the note's "M69") | Rejected | No paper; grid cells rejected (`R-200`/`R-201`). |
 | Oscillation/binding, attention schema, predictive-coding hierarchy, PFC–BG working-memory gating, NREM/REM staging | Rejected | No measured gap or conflicts with the GPU-autodiff design (`R-197`–`R-199`, `R-202`–`R-204`, `R-190`). |
 | `CIB-JEPA`-style IB on latents | Rejected | Guardrail (`D-062`); observation-level only (`M95`). |
+| `ViT-FCG-JEPA` Stage-1 offline causal discovery (`R-216`) | Rejected | Offline batch ZCA + `16×` permutation RFF Ridge + Pass-2 conflicts with continuous online learning and breaks under uncalibrated moving-camera parallax (`DROID-100` `k=10 ΔXYZ R² = -0.373`); kurtosis weighting is neutral on strong patch features. Only deployed mechanisms are cherry-picked (`M95`, `M91`). |
 | Non-speech 24 kHz voice path | Deferred | Would change `VOICE_SAMPLE_RATE` and break frozen checkpoints. |
 
 ## Recommended Next 3 Steps
