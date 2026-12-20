@@ -39,8 +39,8 @@
 | `M74` | Visual Genome triple ingestion | `VISION-0b`, `D-061` follow-up B (`P2`) | Vision |
 | `M75` | DOCCI compositional A/B | `DATA-2` | Data |
 | `M76a`/`M76b`/`M76c` | Licence audit, permissive retrains, starter pack | `D0` | Deployment |
-| `M77` | Reactive System-1-only CPU mode | Reactive (README *Planned*) | Deployment |
-| `M78` | S1↔S2 transport + split edge/PC demo | Split (README *Planned*) | Deployment |
+| `M77` | *(optional — deferred to end)* Reactive System-1-only CPU mode | Reactive (README *Planned*) | Deployment |
+| `M78` | *(optional — deferred to end)* S1↔S2 transport + split edge/PC demo | Split (README *Planned*) | Deployment |
 | `M79` | Speaker identity memory | `AUDIO-1` (+ efference-copy question) | Audio |
 | `M80` | Heard-prosody tap (DSP-first, ToM only) | `AUDIO-2` | Audio |
 | `M81` | Affect-driven meta-parameter broadcast | `BRAIN-1` | Brain |
@@ -52,7 +52,7 @@
 | `M87` | Trained expressive prosody in `NeuralVoice` | `AUDIO-3` | Audio |
 | `M88` | Speaker-conditioned synthesis & consented imitation | `AUDIO-4` | Audio |
 | `M89` | LLM-delegation harness + Lemonade amplification benchmark | coordinator track | Bridges |
-| `M90` | Distributed online learning (filtered discovery sharing) | coordinator track | Deployment |
+| `M90` | *(optional — deferred to end)* Distributed online learning (filtered discovery sharing) | coordinator track | Deployment |
 | `M91` | IntPhys 2 surprise probe | `DATA-5` | Eval |
 | `M92` | Plane-3 visual detail bypass + reference dropout | `VISION-2` | Vision |
 | `M93` | Non-speech sound imagination | `AUDIO-5` | Audio |
@@ -240,14 +240,14 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 
 ## Phase 15: Deployment Modes, Brain Mechanisms & Audio (`M77`–`M88`)
 
-### Milestone 77 — Reactive System-1-Only CPU Mode *(Planned — README "Reactive", currently *Planned*)*
+### Milestone 77 — *(optional — deferred to end)* Reactive System-1-Only CPU Mode *(README "Reactive", currently *Planned*)*
 - **Why:** Rabbit/mouse-level autonomous agents need only the fast reflex loop. System 1 is already structurally read-only (`system1.rs:54,816`).
 - **Step 0:** measure whether `System1Runtime` runs without creating a GPU device (binary size, RSS, per-tick latency vs the recorded `0.36–0.56 ms`, `857K` active `JEPA-1` params).
 - **Scope:** `neuroaxis-cli reactive` loading only the compiled S1 skills + a stub NMI sink (no S2, no `wgpu`; CPU `flex`); no online weight mutation.
 - **Verification gate:** runs with no GPU present; per-tick latency no worse than the Step 0 baseline; RSS under a budget pre-registered after Step 0; NMIs emitted to the sink on pain/overload/surprise tests; `0` weight writes; README status updated to *Available*.
 - **Depends on:** none (`M68` optional for resource-aware NMIs). **Cost:** CPU, ~2–3 dev-days.
 
-### Milestone 78 — S1↔S2 Transport + Split Edge/PC Demo *(Planned — README "Split / embedded")*
+### Milestone 78 — *(optional — deferred to end)* S1↔S2 Transport + Split Edge/PC Demo *(README "Split / embedded")*
 - **Why:** System 1 on a robot/phone, System 2 on a local PC over a bus.
 - **Step 0:** measure the current local IPC (Unix socket) round-trip and message sizes for NMIs, skill hand-off, and observation batches.
 - **Scope:** a transport trait with a network backend (length-prefixed CBOR, versioned, authenticated; additive schema) for NMI up-link and skill down-link; demo: `M77` reactive runtime on one process/host, S2 daemon on another, with a link-drop test (S1 stays safe, queues NMIs). No new C/FFI dependency without approval.
@@ -334,7 +334,7 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Verification gate:** reports amplification (accuracy vs cost/latency) per arm with CIs; routing beats random routing at equal delegation rate; `0` writes from delegated answers to concepts/memory; core builds and passes all gates with the feature disabled; eval hygiene (held-out items are never used to tune the threshold).
 - **Depends on:** `M62` `SelfModel` (done); `M76c` helpful. **Cost:** CPU + external server; no VRAM in `neuroaxis`.
 
-### Milestone 90 — Distributed Online Learning (shared filtered discoveries) *(Planned)*
+### Milestone 90 — *(optional — deferred to end)* Distributed Online Learning (shared filtered discoveries)
 - **Why:** Multiple agents/devices learn different things; sharing only *filtered discoveries* (nameless concepts, lexical bindings, grammar rules, schemas) via a coordinator and merging in sleep scales learning without sharing raw data or weights.
 - **Step 0:** with two agents on disjoint material (e.g., ES vs DE immersion, disjoint concept sets), measure the sequential single-agent result as the upper reference; define the discovery-record schema (CBOR, additive) and its provenance/trust fields.
 - **Scope:** agents emit filtered records (`>= K` corroborating grounded pairs, specificity ratio, entrenchment — the `R-149`/`R-148` gating pattern); coordinator dedups, assigns source trust (ToM source-trust machinery), and distributes; receivers place records in **quarantine** and merge during sleep under `SleepRetentionGate` (rollback on regression). Poisoned/low-trust peers are rejected.
