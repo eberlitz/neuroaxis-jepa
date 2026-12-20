@@ -803,8 +803,9 @@ impl S2ToS1Compiler {
 const LATENCY_BUCKET_NS: u128 = 100;
 const LATENCY_BUCKETS: usize = 10_001;
 
-/// Fixed 0.1 µs-bucket histogram of compiled-skill tick latency over 0–1 ms (last bucket = overflow),
-/// so tail quantiles survive single OS stalls that dominate a mean (`M77`).
+/// Fixed 0.1 µs-bucket histogram of compiled-skill tick latency over 0–1 ms, so tail quantiles
+/// survive single OS stalls that dominate a mean (`M77`). The last bucket is overflow: a quantile
+/// of `1000.1 µs` means `>= 1000.0 µs`.
 #[derive(Debug, Clone)]
 pub struct LatencyHistogram {
     buckets: Vec<u32>,
@@ -820,7 +821,7 @@ impl Default for LatencyHistogram {
 
 impl LatencyHistogram {
     pub fn record(&mut self, elapsed: Duration) {
-        let idx = ((elapsed.as_nanos() / LATENCY_BUCKET_NS) as usize).min(LATENCY_BUCKETS - 1);
+        let idx = (elapsed.as_nanos() / LATENCY_BUCKET_NS).min(LATENCY_BUCKETS as u128 - 1) as usize;
         if let Some(b) = self.buckets.get_mut(idx) {
             *b = b.saturating_add(1);
         }
@@ -829,6 +830,9 @@ impl LatencyHistogram {
     /// Upper edge in µs of the bucket holding quantile `q` (`None` when empty).
     pub fn quantile_us(&self, q: f64) -> Option<f64> {
         let total: u64 = self.buckets.iter().map(|&c| u64::from(c)).sum();
+        if !q.is_finite() || total == 0 {
+            return None;
+        }
         let rank = ((q.clamp(0.0, 1.0) * total as f64).ceil() as u64).max(1);
         let mut acc = 0u64;
         for (i, &c) in self.buckets.iter().enumerate() {
@@ -1011,14 +1015,9 @@ impl System1Handle {
             .and_then(|g| g.active().map(|s| s.weights_checksum()))
     }
 
-    /// Persists the live compiled-skill bank (what the `M77` reactive runtime loads).
-    pub fn save_bank_json(&self, path: &Path) -> Result<(), WorkspaceError> {
-        let bank = self
-            .bank
-            .read()
-            .map_err(|_| WorkspaceError::Store("System 1 skill bank lock poisoned".into()))?
-            .clone();
-        bank.save_json(path)
+    /// Copy of the live compiled-skill bank, for persisting what the `M77` reactive runtime loads.
+    pub fn bank_snapshot(&self) -> Option<S1SkillBank> {
+        self.bank.read().ok().map(|g| g.clone())
     }
 
     pub fn acknowledge_s2_takeover(&self) {
@@ -1062,6 +1061,12 @@ impl Drop for System1Handle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use burn::prelude::Device;
+    use neuroaxis_core::{LanguageTag, SensoryInput};
+    use neuroaxis_memory::seed_english_lexicon;
+
+    use crate::engine::CognitiveEngine;
+    use crate::model::{WorkspaceConfig, WorkspaceModel};
 
     #[test]
     fn latency_histogram_quantiles_ignore_a_single_stall() {
@@ -1073,14 +1078,9 @@ mod tests {
         h.record(Duration::from_millis(20));
         assert_eq!(h.quantile_us(0.5), Some(2.7));
         assert_eq!(h.quantile_us(0.99), Some(2.7));
-        assert!(h.quantile_us(1.0).is_some_and(|v| v > 1000.0));
+        assert_eq!(h.quantile_us(1.0), Some(1000.1), "overflow sentinel");
+        assert_eq!(h.quantile_us(f64::NAN), None);
     }
-    use burn::prelude::Device;
-    use neuroaxis_core::{LanguageTag, SensoryInput};
-    use neuroaxis_memory::seed_english_lexicon;
-
-    use crate::engine::CognitiveEngine;
-    use crate::model::{WorkspaceConfig, WorkspaceModel};
 
     fn make_corridor_demos(count: usize) -> Vec<S2Demonstration> {
         let mut demos = Vec::with_capacity(count);

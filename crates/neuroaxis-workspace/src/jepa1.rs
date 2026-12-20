@@ -1815,9 +1815,28 @@ impl Jepa1Runtime {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use neuroaxis_core::S1Observation;
+
+    /// One-expert `compact_test` bank, for persistence tests outside this module.
+    pub(crate) fn compact_test_bank() -> MosaicExpertBank {
+        let cfg = Jepa1Config::compact_test();
+        let obs = make_obs(0.45, 0.0, 0.30, 0.0, 0.0);
+        let next = make_obs(0.55, 0.0, 0.30, 0.0, 0.0);
+        let goal = encode_obs_to_latent(&next);
+        let mut bank = MosaicExpertBank::new(cfg);
+        bank.add_or_replace_expert(Jepa1SleepCompiler::default().compile_micro_expert(
+            Jepa1ExpertId::new("cruise"),
+            &cfg,
+            &[make_record(obs, next, goal, [0.75, 0.0, 0.0], "cruise")],
+            encode_obs_to_latent(&obs),
+            goal,
+            1,
+            42,
+        ));
+        bank
+    }
 
     fn make_obs(x: f32, y: f32, vx: f32, vy: f32, extra: f32) -> Jepa1Observation {
         let mut s1 = S1Observation::default();

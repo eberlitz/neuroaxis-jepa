@@ -91,9 +91,15 @@ fn sink(nmi: NmiSignal, counts: &mut BTreeMap<String, u64>) {
 
 /// Runs the reactive-only loop for `cfg.seconds` and reports latency, NMIs and weight invariance.
 pub fn run_reactive(cfg: &ReactiveConfig) -> Result<ReactiveReport, WorkspaceError> {
-    if !(cfg.seconds > 0.0 && cfg.tick_hz > 0.0) {
+    if !(cfg.seconds.is_finite() && cfg.seconds > 0.0) {
         return Err(WorkspaceError::InvalidConfig(
-            "reactive --seconds and --hz must be > 0".into(),
+            "reactive --seconds must be finite and > 0".into(),
+        ));
+    }
+    // Same band `System1Runtime::spawn` clamps to, so the driver never outpaces or starves S1.
+    if !(cfg.tick_hz.is_finite() && (10.0..=500.0).contains(&cfg.tick_hz)) {
+        return Err(WorkspaceError::InvalidConfig(
+            "reactive --hz must be within 10..=500".into(),
         ));
     }
     let skills_path = cfg.session_dir.join(S1_SKILLS_FILE);
@@ -119,7 +125,7 @@ pub fn run_reactive(cfg: &ReactiveConfig) -> Result<ReactiveReport, WorkspaceErr
     };
 
     let arb = ArbitratorConfig::default();
-    let s1 = System1Runtime::spawn(bank, SafetyConfig::default(), arb, cfg.tick_hz)?;
+    let mut s1 = System1Runtime::spawn(bank, SafetyConfig::default(), arb, cfg.tick_hz)?;
     let s1_checksum = s1.active_skill_checksum();
     let jepa1 = match jepa1_bank {
         Some(b) => Some((Jepa1Runtime::spawn(Arc::clone(&b), true)?, b.bank_weights_checksum())),
@@ -149,17 +155,19 @@ pub fn run_reactive(cfg: &ReactiveConfig) -> Result<ReactiveReport, WorkspaceErr
         }
         thread::sleep(period);
     }
-    // Let the last scripted observations be ticked before reading the sinks.
+    // Let the last scripted observations be ticked, then stop both workers before any final read.
     thread::sleep(period * 2);
+    s1.stop();
     while let Some(n) = s1.try_recv_nmi() {
         sink(n, &mut counts);
     }
 
-    let mut weights_unchanged = s1.active_skill_checksum() == s1_checksum;
+    let mut weights_unchanged =
+        s1_checksum.is_some() && s1.active_skill_checksum() == s1_checksum;
     let jepa1_tel = jepa1.map(|(j, checksum)| {
+        j.shutdown();
         j.drain_nmis().into_iter().for_each(|n| sink(n, &mut counts));
         let tel = j.telemetry();
-        j.shutdown();
         weights_unchanged &= tel.weights_checksum == checksum && tel.weights_immutable_awake;
         tel
     });
@@ -220,6 +228,41 @@ mod tests {
             assert!(r.weights_unchanged);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reactive_runs_a_saved_jepa1_bank_read_only() {
+        let dir = session_with_bootstrap_skill("jepa1");
+        crate::jepa1::tests::compact_test_bank()
+            .save_json(&dir.join(JEPA1_BANK_FILE))
+            .expect("save jepa1 bank");
+        let r = run(&dir, ReactiveScript::Clean);
+        let j = r.jepa1.as_ref().expect("jepa1 loaded from the session");
+        assert!(j.ticks > 0 && j.expert_count == 1);
+        assert!(r.weights_unchanged);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reactive_rejects_non_finite_or_out_of_band_rates() {
+        for (seconds, tick_hz) in [
+            (f32::INFINITY, 50.0),
+            (f32::NAN, 50.0),
+            (0.0, 50.0),
+            (1.0, 1e-25),
+            (1.0, 5.0),
+            (1.0, 501.0),
+            (1.0, f32::INFINITY),
+        ] {
+            let err = run_reactive(&ReactiveConfig {
+                session_dir: PathBuf::from("unused"),
+                seconds,
+                tick_hz,
+                script: ReactiveScript::Clean,
+            })
+            .expect_err("must be rejected before spawning anything");
+            assert!(matches!(err, WorkspaceError::InvalidConfig(_)), "{seconds}/{tick_hz}: {err}");
+        }
     }
 
     #[test]

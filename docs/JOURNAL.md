@@ -653,7 +653,7 @@
   - **Backup / SHA-256:** `memory.cbor` `3f7ab6322fcc47bf8120883fa723630fd565fa446312c9eb56aeafa9fe7e448f` (backup `memory.cbor.pre_m74.bak` `a088c231f3a889af46d1514121fa299c5e6abb2bb2d52acbee1e84415f0bfdca`); frozen `.bpk` hashes unchanged.
 - **Verdict:** **PASS — Completed (Kept).** All pre-registered gate criteria met (`Composite 100.0`, no suite regresses, `SugarCrepe` `60.88%` non-negative, `PIQA` `55.4%` `+0.1 pp`, `VRAM_idx` `+0.0%` << `+10%`, `0` frozen `.bpk` writes). Note: `SugarCrepe` stayed flat because its evaluator does not yet consult symbolic graph relations; `README.md` leaderboard unchanged (rounded figures match).
 
-### D-TBD — M77: Reactive System-1-Only CPU Mode — Step 0 Baseline & Pre-Registered Gate *(2026-12-20)*
+### D-089 — M77: Reactive System-1-Only CPU Mode — Step 0 Baseline & Pre-Registered Gate *(2026-12-20)*
 - **Harness:** `cargo run --release --offline -p neuroaxis-workspace --example m77_step0 -- 10` runs only the CPU reflex loops (no `CognitiveEngine`, no `burn` `Device`) at `50 Hz` on scripted observations: `JEPA-1` MOSAIC (`Jepa1Runtime`, `Jepa1Config::default()`, 3 experts, the `demo jepa1` recipe) and the compiled-skill `System1Runtime` (the daemon's 8-demo `autonomic_guard` recipe). RSS by `/usr/bin/time -l`; GPU use by `vmmap` (AGX/IOGPU driver mappings). Host: Apple M1 (4P+4E), macOS, `rustc 1.98.1` (`stable` on this host is `1.82` and cannot build edition-2024 deps: use `cargo +1.98.1`).
 - **Two S1 runtimes exist:** `System1Runtime` is a `16→32 tanh→[5+3]` compiled-skill MLP (~700 params); the `857K`-active-param nervous system and the recorded `0.36–0.56 ms/tick` belong to `Jepa1Runtime`. Both are pure-CPU (no `burn` outside `#[cfg(test)]`); both are read-only awake.
 - **Results (3 × 10 s runs):**
