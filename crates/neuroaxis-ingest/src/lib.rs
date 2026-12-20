@@ -2,6 +2,7 @@
 //! - Princeton WordNet 3.0 (`WNdb-3.0.tar.gz`)
 //! - CIFAR-100 Binary (`cifar-100-binary.tar.gz`)
 
+pub mod atomic2020;
 pub mod cifar100;
 pub mod conceptnet;
 pub mod curriculum;
@@ -14,6 +15,10 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+pub use atomic2020::{
+    Atomic2020Edge, Atomic2020StreamStats, EvalLeakIndex, clean_atomic_text,
+    normalize_for_dedup, stream_atomic2020_edges,
+};
 pub use cifar100::{Cifar100Dataset, Cifar100Split, align_cifar100_to_wordnet};
 pub use conceptnet::{
     ConceptNetEdge, ConceptNetNode, ConceptNetRel, ConceptNetStreamStats,

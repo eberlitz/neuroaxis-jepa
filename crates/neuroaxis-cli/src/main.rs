@@ -140,6 +140,7 @@ fn dispatch_memory(args: &[String]) -> Result<(), String> {
     let rest = &args[1..];
     match action {
         "specialize" => memory::run_specialize_lexicon(rest),
+        "ingest-atomic2020" => memory::run_ingest_atomic2020(rest),
         "shadow-read" => memory::run_shadow_read(rest),
         "refresh-prototypes" => memory::run_refresh_prototypes(rest),
         "swap-encoder" => memory::run_swap_encoder(rest),
@@ -220,7 +221,7 @@ fn print_train_usage() {
     println!("  vision-bind    M60 additive Foveated + MotionGatedCanvas + SlotAttention");
     println!("  robotics       M51 anchored V-JEPA + tactile + WorkspaceModel co-training");
     println!("  text-encoder   M41/M50 {DEFAULT_CONCEPT_DIM}d Plane-1 ContextualTextEncoder");
-    println!("  text-vocoder   M57/M64 non-AR BD3-LM TextVocoder (--bf16, --optim normuon)");
+    println!("  text-vocoder   M57/M64 non-AR BD3-LM TextVocoder (default: NorMuon + auto-BF16; override with --f32, --optim adamw|muon|normuon)");
     println!("  code-vocoder   M58 non-AR grammar-masked CodeVocoder");
     println!("  speech-stream  M64 FastConformer-CTC StreamingSpeechEncoder");
     println!("  neural-voice   M64 Matcha-TTS OT-CFM + Vocos NeuralVoice");
@@ -248,6 +249,7 @@ fn print_bench_usage() {
 fn print_memory_usage() {
     println!("USAGE: neuroaxis-cli memory <action> [flags...]");
     println!("  specialize          Hydrate WordNet !/&/$ + ConceptNet edges & run Attract-Repel VSP");
+    println!("  ingest-atomic2020   M71 ATOMIC2020 train-only event-causality hydration (--audit-only, --dry-run)");
     println!("  shadow-read         Offline parallel shard reading (--file PATH[:lang])");
     println!("  refresh-prototypes  Re-embed live vision/audio prototypes with current encoders");
     println!("  swap-encoder        Hot-swap external encoder via AlignedEncoderBridge + SDC");

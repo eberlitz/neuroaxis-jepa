@@ -43,6 +43,7 @@ pub struct PlausibilityTrainConfig {
     pub max_wiki: usize,
     pub max_stories: usize,
     pub max_wordnet: usize,
+    pub max_atomic2020: usize,
     pub lr: f64,
     pub seed: u64,
 }
@@ -57,6 +58,7 @@ impl Default for PlausibilityTrainConfig {
             max_wiki: 12_000,
             max_stories: 6_000,
             max_wordnet: 4_000,
+            max_atomic2020: 0,
             lr: 1.5e-3,
             seed: 53,
         }
@@ -73,6 +75,8 @@ pub struct PlausibilityTrainReport {
     pub wiki_triplets: usize,
     pub stories_triplets: usize,
     pub wordnet_triplets: usize,
+    pub atomic2020_triplets: usize,
+    pub atomic2020_eval_overlaps_dropped: usize,
     pub unique_texts_encoded: usize,
     pub final_loss: f32,
     pub val_2way_acc_before: f32,
@@ -525,18 +529,33 @@ pub fn train_plausibility_scorer(
     let wiki_triplets = collect_simplewiki_triplets(&wiki_path, cfg.max_wiki, cfg.seed);
     let stories_triplets = collect_tinystories_triplets(&stories_path, cfg.max_stories, cfg.seed);
     let wn_triplets = collect_wordnet_gloss_triplets(memory, cfg.max_wordnet, cfg.seed);
+    let atomic_path = datasets_root.join("atomic2020").join("train.tsv");
+    let eval_dir = datasets_root.parent().map(|p| p.join("eval"));
+    let (atomic_triplets, atomic_stats) = if cfg.max_atomic2020 > 0 && atomic_path.is_file() {
+        collect_atomic2020_triplets(&atomic_path, eval_dir.as_deref(), cfg.max_atomic2020, cfg.seed)
+    } else {
+        (Vec::new(), neuroaxis_ingest::Atomic2020StreamStats::default())
+    };
 
     let conceptnet_triplets = cn_triplets.len();
     let wiki_triplets_n = wiki_triplets.len();
     let stories_triplets_n = stories_triplets.len();
     let wordnet_triplets_n = wn_triplets.len();
+    let atomic2020_triplets = atomic_triplets.len();
+    let atomic2020_eval_overlaps_dropped = atomic_stats.skipped_eval_overlap;
 
-    let mut all_triplets =
-        Vec::with_capacity(conceptnet_triplets + wiki_triplets_n + stories_triplets_n + wordnet_triplets_n);
+    let mut all_triplets = Vec::with_capacity(
+        conceptnet_triplets
+            + wiki_triplets_n
+            + stories_triplets_n
+            + wordnet_triplets_n
+            + atomic2020_triplets,
+    );
     all_triplets.extend(cn_triplets);
     all_triplets.extend(wiki_triplets);
     all_triplets.extend(stories_triplets);
     all_triplets.extend(wn_triplets);
+    all_triplets.extend(atomic_triplets);
     if all_triplets.len() < 16 {
         return Err(WorkspaceError::InvalidConfig(
             "too few leak-free triplets collected for train-plausibility".to_string(),
@@ -673,6 +692,19 @@ pub fn train_plausibility_scorer(
     let (val_2way_acc_after, val_4way_acc_after) =
         eval_plausibility_val(&model, val_slice, &emb_bank, &infer_dev)?;
     let out_path = ckpt_dir.join(format!("plausibility_{dim}d.bpk"));
+    if out_path.is_file() {
+        if let Some(parent) = ckpt_dir.parent() {
+            let prev_dir = parent.join("checkpoints_prev");
+            if std::fs::create_dir_all(&prev_dir).is_ok() {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let bak = prev_dir.join(format!("{ts}_plausibility_{dim}d.bpk"));
+                let _ = std::fs::copy(&out_path, &bak);
+            }
+        }
+    }
     model
         .save_checkpoint(&out_path)
         .map_err(|e| WorkspaceError::Store(e.to_string()))?;
@@ -685,6 +717,8 @@ pub fn train_plausibility_scorer(
         wiki_triplets: wiki_triplets_n,
         stories_triplets: stories_triplets_n,
         wordnet_triplets: wordnet_triplets_n,
+        atomic2020_triplets,
+        atomic2020_eval_overlaps_dropped,
         unique_texts_encoded,
         final_loss,
         val_2way_acc_before,
@@ -693,4 +727,131 @@ pub fn train_plausibility_scorer(
         val_4way_acc_after,
         elapsed_secs: t0.elapsed().as_secs_f64(),
     })
+}
+
+fn verbalize_atomic2020(rel: &str, head: &str, tail: &str) -> Option<(String, String, u8)> {
+    let h = neuroaxis_ingest::clean_atomic_text(head);
+    let t = neuroaxis_ingest::clean_atomic_text(tail);
+    let h = h.trim();
+    let t = t.trim();
+    if h.len() < 3 || t.len() < 2 || h.eq_ignore_ascii_case(t) {
+        return None;
+    }
+    let (premise, group) = match rel.trim() {
+        "ObjectUse" => (format!("What is {h} used for?"), 0u8),
+        "AtLocation" => (format!("Where would you find {h}?"), 1u8),
+        "MadeUpOf" => (format!("What is {h} made of?"), 2u8),
+        "HasProperty" | "xAttr" => (format!("What property describes {h}?"), 3u8),
+        "CapableOf" => (format!("What is {h} capable of doing?"), 4u8),
+        "Causes" | "xEffect" | "oEffect" | "isAfter" => {
+            (format!("What happens as a result of {h}?"), 5u8)
+        }
+        "xNeed" | "isBefore" | "HasSubEvent" => (format!("What is needed before {h}?"), 6u8),
+        "xReason" | "xIntent" => (format!("Why would {h} happen?"), 7u8),
+        "xReact" | "oReact" | "xWant" | "oWant" | "Desires" => {
+            (format!("What does {h} make someone feel or want?"), 8u8)
+        }
+        _ => return None,
+    };
+    Some((premise, t.to_string(), group))
+}
+
+fn collect_atomic2020_triplets(
+    path: &Path,
+    eval_dir: Option<&Path>,
+    max_triplets: usize,
+    seed: u64,
+) -> (Vec<TextTriplet>, neuroaxis_ingest::Atomic2020StreamStats) {
+    if max_triplets == 0 || !path.is_file() {
+        return (Vec::new(), neuroaxis_ingest::Atomic2020StreamStats::default());
+    }
+    let dedup = eval_dir
+        .filter(|d| d.is_dir())
+        .and_then(|d| neuroaxis_ingest::EvalLeakIndex::from_eval_dir(d).ok());
+
+    let mut per_group: [Vec<(String, String)>; 9] = Default::default();
+    let cap_per_group = (max_triplets / 9).max(64) * 2;
+    let stats = neuroaxis_ingest::stream_atomic2020_edges(path, dedup.as_ref(), |edge| {
+        if let Some((premise, pos, grp)) = verbalize_atomic2020(&edge.relation, &edge.head, &edge.tail) {
+            let bucket = &mut per_group[grp as usize];
+            if bucket.len() < cap_per_group {
+                bucket.push((premise, pos));
+            }
+        }
+    })
+    .unwrap_or_default();
+
+    let mut out = Vec::with_capacity(max_triplets);
+    for (g_idx, bucket) in per_group.iter_mut().enumerate() {
+        if bucket.len() < 2 {
+            continue;
+        }
+        shuffle_deterministic(bucket, seed ^ ((g_idx as u64 + 1) * 0x9E37));
+        let n = bucket.len();
+        for i in 0..n {
+            if out.len() >= max_triplets {
+                break;
+            }
+            let (ref premise, ref pos) = bucket[i];
+            let mut neg_opt = None;
+            for offset in 1..=8.min(n - 1) {
+                let cand = &bucket[(i + offset) % n].1;
+                if !cand.eq_ignore_ascii_case(pos) {
+                    neg_opt = Some(cand.clone());
+                    break;
+                }
+            }
+            if let Some(neg) = neg_opt {
+                out.push(TextTriplet {
+                    premise: premise.clone(),
+                    pos_choice: pos.clone(),
+                    neg_choice: neg,
+                });
+            }
+        }
+    }
+    shuffle_deterministic(&mut out, seed ^ 0xA701);
+    out.truncate(max_triplets);
+    (out, stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn m71_collect_atomic2020_triplets_dedups_eval_and_builds_hard_negatives() {
+        let dir = std::env::temp_dir().join(format!("neuroaxis_m71_plaus_{}", std::process::id()));
+        let piqa_dir = dir.join("eval").join("piqa");
+        std::fs::create_dir_all(&piqa_dir).expect("mkdir piqa");
+        std::fs::write(
+            piqa_dir.join("valid.jsonl"),
+            r#"{"goal":"Remove soap scum from shower door.","sol1":"Rub hard with dryer sheets.","sol2":"Rub hard with bed sheets."}"#,
+        )
+        .expect("write piqa");
+
+        let tsv = dir.join("train.tsv");
+        {
+            let mut f = std::fs::File::create(&tsv).expect("create tsv");
+            writeln!(f, "head\trelation\ttail").expect("w");
+            writeln!(f, "hammer\tObjectUse\tdrive nails").expect("w");
+            writeln!(f, "wrench\tObjectUse\ttighten bolts").expect("w");
+            writeln!(f, "scissors\tObjectUse\tcut paper").expect("w");
+            writeln!(f, "PersonX drops glass\txEffect\tglass shatters").expect("w");
+            writeln!(f, "PersonX touches fire\txEffect\tgets burned").expect("w");
+            writeln!(f, "Remove soap scum from shower door\txNeed\tdryer sheets").expect("w");
+        }
+
+        let (triplets, stats) =
+            collect_atomic2020_triplets(&tsv, Some(&dir.join("eval")), 16, 42);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(stats.skipped_eval_overlap, 1);
+        assert!(triplets.len() >= 4, "expected >=4 triplets, got {}", triplets.len());
+        for tr in &triplets {
+            assert!(!tr.premise.to_ascii_lowercase().contains("soap scum"));
+            assert_ne!(tr.pos_choice, tr.neg_choice);
+        }
+    }
 }

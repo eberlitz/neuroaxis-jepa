@@ -803,3 +803,99 @@ pub(crate) fn run_refresh_prototypes(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn run_ingest_atomic2020(args: &[String]) -> Result<(), String> {
+    use neuroaxis_grounding::{Atomic2020HydrationConfig, hydrate_atomic2020};
+
+    let data_root = parse_string_flag(args, "--data-root")?
+        .map(PathBuf::from)
+        .unwrap_or_else(default_data_root);
+    let session_dir = parse_string_flag(args, "--session")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_root.join("sessions").join("live"));
+    let train_dir = neuroaxis_ingest::resolve_train_dir(&data_root);
+    let eval_dir = neuroaxis_ingest::resolve_eval_dir(&data_root);
+    let atomic_path = parse_string_flag(args, "--atomic")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| train_dir.join("atomic2020").join("train.tsv"));
+    let max_per_kind = parse_usize_flag(args, "--max-per-kind", 12)?;
+    let audit_only = args.iter().any(|a| a == "--audit-only");
+    let dry_run = audit_only || args.iter().any(|a| a == "--dry-run");
+
+    if !atomic_path.is_file() {
+        return Err(format!(
+            "missing ATOMIC2020 train split '{}'. Run `bash scripts/download_train_data.sh` first.",
+            atomic_path.display()
+        ));
+    }
+
+    let t0 = Instant::now();
+    let (mut mem, _) = neuroaxis_workspace::load_live_session(&session_dir)
+        .map_err(|e| format!("failed loading session '{}': {e}", session_dir.display()))?
+        .ok_or_else(|| format!("no live session found at '{}'", session_dir.display()))?;
+
+    let cfg = Atomic2020HydrationConfig {
+        max_relations_per_concept_kind: max_per_kind,
+        edge_weight: 0.72,
+        dry_run,
+    };
+    let rep = hydrate_atomic2020(&mut mem, &atomic_path, Some(&eval_dir), &cfg)
+        .map_err(|e| format!("ATOMIC2020 hydration failed: {e}"))?;
+
+    println!(
+        "=== Milestone 71: ATOMIC2020 Event-Causality {} ({:.2}s) ===",
+        if audit_only {
+            "Step-0 Audit (Read-Only)"
+        } else if dry_run {
+            "Dry-Run"
+        } else {
+            "Ingestion"
+        },
+        t0.elapsed().as_secs_f64()
+    );
+    println!(
+        "  Dedup Log:   eval_items_indexed={} | ngrams={} | skipped_eval_overlap={} (piqa={}, csqa={}, arc={}) | eval_items_ingested=0",
+        rep.eval_items_indexed,
+        rep.eval_ngrams_indexed,
+        rep.stream_stats.skipped_eval_overlap,
+        rep.stream_stats.piqa_overlaps,
+        rep.stream_stats.csqa_overlaps,
+        rep.stream_stats.arc_overlaps
+    );
+    println!(
+        "  Stream:      rows_seen={} | rows_emitted={} | skipped_none={} | skipped_empty={}",
+        rep.stream_stats.rows_seen,
+        rep.stream_stats.rows_emitted,
+        rep.stream_stats.skipped_none,
+        rep.stream_stats.skipped_empty
+    );
+    println!(
+        "  Relations:   edges_added={} | conceptnet_overlap_edges={} | skipped_unmapped={} | skipped_unresolved={} | skipped_degree_cap={}",
+        rep.edges_added,
+        rep.conceptnet_overlap_edges,
+        rep.skipped_unmapped_relation,
+        rep.skipped_unresolved_concepts,
+        rep.skipped_degree_cap
+    );
+    if !rep.edges_by_kind.is_empty() {
+        let breakdown: Vec<String> = rep
+            .edges_by_kind
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        println!("  By Kind:     {}", breakdown.join(", "));
+    }
+
+    if !dry_run {
+        let mem_cbor = session_dir.join("memory.cbor");
+        let bak_cbor = session_dir.join("memory.cbor.pre_m71.bak");
+        if mem_cbor.is_file() && !bak_cbor.is_file() {
+            let _ = std::fs::copy(&mem_cbor, &bak_cbor);
+            println!("  Backup:      {}", bak_cbor.display());
+        }
+        mem.save_cbor(&mem_cbor)
+            .map_err(|e| format!("failed saving updated memory '{}': {e}", mem_cbor.display()))?;
+        println!("  Saved:       {} ({} concepts)", mem_cbor.display(), mem.concept_count());
+    }
+    Ok(())
+}
+

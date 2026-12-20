@@ -16,11 +16,16 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DATA_ROOT="${REPO_ROOT}/data"
 MIGRATE_FROM_CACHE=0
 LANG_FILTER=""
+ATOMIC2020_ONLY=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --migrate-from-cache)
             MIGRATE_FROM_CACHE=1
+            shift
+            ;;
+        --atomic2020-only)
+            ATOMIC2020_ONLY=1
             shift
             ;;
         --data-root)
@@ -44,6 +49,51 @@ done
 
 CACHE_DS="${DATA_ROOT}/cache/datasets"
 TRAIN_DIR="${DATA_ROOT}/train"
+
+if [[ "${ATOMIC2020_ONLY}" -eq 1 ]]; then
+    ATOMIC_DIR="${TRAIN_DIR}/atomic2020"
+    ATOMIC_TRAIN="${ATOMIC_DIR}/train.tsv"
+    mkdir -p "${ATOMIC_DIR}"
+    if [[ -s "${ATOMIC_TRAIN}" ]]; then
+        echo "[train] atomic2020/train.tsv: already present"
+    else
+        tmp_pq="/tmp/atomic2020_train.parquet"
+        curl -fL "https://huggingface.co/datasets/Estwld/atomic2020-origin/resolve/main/data/train-00000-of-00001-1ca58cdaff3335a9.parquet" -o "${tmp_pq}.part" \
+            && mv "${tmp_pq}.part" "${tmp_pq}"
+        uvx --from pyarrow python - "${tmp_pq}" "${ATOMIC_TRAIN}" <<'PY'
+import sys
+from pathlib import Path
+import pyarrow.parquet as pq
+
+pq_path = Path(sys.argv[1])
+out_path = Path(sys.argv[2])
+table = pq.read_table(pq_path)
+cols = set(table.column_names)
+head_col = "event" if "event" in cols else "head"
+heads = table[head_col].to_pylist()
+rels = table["relation"].to_pylist()
+tails = table["tail"].to_pylist()
+tmp_out = out_path.with_suffix(".tsv.tmp")
+rows = 0
+with tmp_out.open("w", encoding="utf-8") as fout:
+    fout.write("head\trelation\ttail\n")
+    for h, r, t in zip(heads, rels, tails):
+        if h is None or r is None or t is None:
+            continue
+        hs = str(h).replace("\t", " ").replace("\n", " ").replace("\r", " ").strip()
+        rs = str(r).replace("\t", " ").replace("\n", " ").replace("\r", " ").strip()
+        ts = str(t).replace("\t", " ").replace("\n", " ").replace("\r", " ").strip()
+        if not hs or not rs or not ts:
+            continue
+        fout.write(f"{hs}\t{rs}\t{ts}\n")
+        rows += 1
+tmp_out.replace(out_path)
+print(f"[train] atomic2020/train.tsv: {rows} rows (validation/test excluded)")
+PY
+        rm -f "${tmp_pq}"
+    fi
+    exit 0
+fi
 
 if [[ "${MIGRATE_FROM_CACHE}" -eq 0 ]] && [[ ! -d "${CACHE_DS}" ]]; then
     echo "Cache datasets directory '${CACHE_DS}' not found; running scripts/download_datasets.sh..."
@@ -291,5 +341,50 @@ do
         echo "[train] visual_genome/${fname}: downloaded"
     fi
 done
+
+# 9. ATOMIC2020 (`R-180`, CC BY 4.0 — train.tsv ONLY, strictly excluding dev.tsv & test.tsv)
+if [[ -z "${LANG_FILTER}" || "${LANG_FILTER}" == "en" ]]; then
+    ATOMIC_DIR="${TRAIN_DIR}/atomic2020"
+    ATOMIC_TRAIN="${ATOMIC_DIR}/train.tsv"
+    mkdir -p "${ATOMIC_DIR}"
+    if [[ -s "${ATOMIC_TRAIN}" ]]; then
+        echo "[train] atomic2020/train.tsv: already present"
+    else
+        tmp_pq="/tmp/atomic2020_train.parquet"
+        curl -fL "https://huggingface.co/datasets/Estwld/atomic2020-origin/resolve/main/data/train-00000-of-00001-1ca58cdaff3335a9.parquet" -o "${tmp_pq}.part" \
+            && mv "${tmp_pq}.part" "${tmp_pq}"
+        uvx --from pyarrow python - "${tmp_pq}" "${ATOMIC_TRAIN}" <<'PY'
+import sys
+from pathlib import Path
+import pyarrow.parquet as pq
+
+pq_path = Path(sys.argv[1])
+out_path = Path(sys.argv[2])
+table = pq.read_table(pq_path)
+cols = set(table.column_names)
+head_col = "event" if "event" in cols else "head"
+heads = table[head_col].to_pylist()
+rels = table["relation"].to_pylist()
+tails = table["tail"].to_pylist()
+tmp_out = out_path.with_suffix(".tsv.tmp")
+rows = 0
+with tmp_out.open("w", encoding="utf-8") as fout:
+    fout.write("head\trelation\ttail\n")
+    for h, r, t in zip(heads, rels, tails):
+        if h is None or r is None or t is None:
+            continue
+        hs = str(h).replace("\t", " ").replace("\n", " ").replace("\r", " ").strip()
+        rs = str(r).replace("\t", " ").replace("\n", " ").replace("\r", " ").strip()
+        ts = str(t).replace("\t", " ").replace("\n", " ").replace("\r", " ").strip()
+        if not hs or not rs or not ts:
+            continue
+        fout.write(f"{hs}\t{rs}\t{ts}\n")
+        rows += 1
+tmp_out.replace(out_path)
+print(f"[train] atomic2020/train.tsv: {rows} rows (validation/test excluded)")
+PY
+        rm -f "${tmp_pq}"
+    fi
+fi
 
 echo "=== Training data ready at ${TRAIN_DIR} ==="

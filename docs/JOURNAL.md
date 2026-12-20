@@ -305,3 +305,42 @@
     - `m70_javascript_and_parse_only_html_css_from_json_registry` PASS
   - `scargo clippy --offline --workspace --all-targets -- -D warnings`: **0 warnings/errors**.
   - `scargo test --offline --workspace -- --test-threads=1`: **`456/456` passed** (`15` suites, `257.35s`).
+
+### `D-079` — `M71` ATOMIC2020 Event-Causality Ingestion: Implementation & Step-0 Pre-Registration (2026-12-20)
+- **Literature (`docs/REFERENCES.md` `R-180`, `R-219`–`R-222`):**
+  - `R-180` (Hwang et al., AAAI 2021, CC BY): `1.33M` ATOMIC2020 tuples across `23` relation types (social-interaction, physical-entity, event-centered) with stratified `train`/`dev`/`test` splits and ~172k ConceptNet overlap.
+  - `R-219` (CSKG, ESWC 2021): alternative unifying ATOMIC + ConceptNet + WordNet into normalized typed relations.
+  - Counterpoints `R-220` (Ma et al., AAAI 2021), `R-221` (PIQA, AAAI 2020), `R-222` (ARC, 2018): social-event KGs may give limited or null gains on physical commonsense (PIQA) or IR-filtered science (ARC-C) and can regress PIQA if noisy.
+- **Implementation (pure-Rust, zero new crates, train-split-only, strict eval-leak dedup):**
+  - `scripts/download_train_data.sh`: added section `# 9` downloading `atomic2020_data-feb2021.zip` and extracting **only** `train.tsv` into `data/train/atomic2020/train.tsv` (`dev.tsv`/`test.tsv` never extracted).
+  - `crates/neuroaxis-ingest/src/atomic2020.rs`: added `EvalLeakIndex` (exact normalized phrase + 5-gram token shingle index over `data/eval/{piqa,csqa,arc}`) and `stream_atomic2020_edges` dropping all `"none"`, empty, and eval-overlapping rows (`0` overlapping eval items emitted).
+  - `crates/neuroaxis-grounding/src/atomic2020_hydrate.rs`: added `map_atomic2020_relation` (load-time dataset-tag mapping to `SemanticRelationKind`, skipping inhibitory `NotDesires`/`HinderedBy`) and `hydrate_atomic2020` resolving concepts strictly through existing `AssociativeMemory` lexical bindings, counting ConceptNet overlap, and enforcing per-`(concept, kind)` degree caps.
+  - `crates/neuroaxis-workspace/src/plausibility_train.rs`: added `max_atomic2020` (`0` default opt-in), `collect_atomic2020_triplets` (with `EvalLeakIndex` dedup + same-group hard negatives), and automatic `data/checkpoints_prev/<unix_secs>_plausibility_512d.bpk` backup before save.
+  - `crates/neuroaxis-cli`: added `memory ingest-atomic2020 [--audit-only] [--dry-run]` (with automatic `memory.cbor.pre_m71.bak` backup) and `--max-atomic2020 <N>` on `train plausibility`.
+- **Pre-Registered M71 Adoption Margins (set before running Step-0 audit / training / eval):**
+  - Dedup log must show **`0` overlapping eval items** ingested into memory or `PlausibilityScorer`.
+  - **`0` upstream frozen `.bpk` hash changes** (only `plausibility_512d.bpk` refreshed, with automatic backup).
+  - **`Composite 100.0 / 100.0`**, `0` Idle/Sleep leaks, `0` quarantine leaks.
+  - **Suite J macro and PIQA must not regress** (`>= baseline`), and **PIQA or CSQA must improve by `>= +0.5 pp`** on full eval; otherwise revert `plausibility_512d.bpk` and `memory.cbor` from backup and log a clean null result (`R-220`–`R-222`).
+- **Measured Step-0 Audit (`memory ingest-atomic2020 --audit-only`, `2.73s`):**
+  - `data/train/atomic2020/train.tsv` (`Estwld/atomic2020-origin` train split only, `validation`/`test` excluded): `300,293` rows.
+  - **Dedup Log:** `eval_items_indexed = 6,607`, `ngrams = 127,987`, **`skipped_eval_overlap = 2,177`** (`piqa = 788`, `csqa = 922`, `arc = 467`), **`eval_items_ingested = 0`**.
+  - **ConceptNet Overlap & New Relations:** `conceptnet_overlap_edges = 1,211` against `658,926` live relations; `edges_added = 78,976` (`Associated=86, Causes=28716, DependsOn=16433, HasProperty=13215, LocatedIn=2926, PartOf=2091, UsedFor=15509`), `skipped_unmapped = 34,223`, `skipped_unresolved = 36,277`, `skipped_degree_cap = 82,068`.
+  - **`PlausibilityScorer` refresh (`train plausibility --max-atomic2020 12000`, `84.7s` on host Vulkan `wgpu`):** `42,000` triplets (`cn=14,000`, `wiki=12,000`, `wn=4,000`, `atomic=12,000`, `eval_dropped=2,177`), `val_2way 57.9% -> 68.4%`, `val_4way 33.5% -> 67.0%`, `final_loss = 2.9399`.
+- **Measured Controlled A/B (`eval --session data/sessions/live`, identical `n=250` Suite J slices):**
+  | Metric | Step 0 Baseline | Post-M71 (ATOMIC2020 + Plausibility) | Delta |
+  |---|---:|---:|---:|
+  | **Composite Score** | `100.0 / 100.0` (`69.61s`) | `100.0 / 100.0` (`70.11s`) | `0.0` |
+  | **Relations** | `658,926` | `737,902` | `+78,976` |
+  | **WiC dev (`n=638`)** | `57.21%` (multi `58.95%`) | `57.52%` (multi `59.29%`) | `+0.31 pp` |
+  | **PIQA (`n=250`)** | `52.8%` | `51.6%` | **`-1.2 pp`** |
+  | **CSQA (`n=250`)** | `27.6%` | `28.4%` | **`+0.8 pp`** |
+  | **WinoGrande (`n=250`)** | `50.4%` | `49.6%` | `-0.8 pp` |
+  | **ARC-E / ARC-C (`n=250`)** | `40.8% / 15.2%` | `40.0% / 14.4%` | `-0.8 / -0.8 pp` |
+  | **MMLU-Pro (`n=250`)** | `9.2%` | `7.6%` | `-1.6 pp` |
+  | **Suite J Macro** | `32.7%` (`15.05s`) | `31.9%` (`15.30s`) | **`-0.8 pp`** |
+  | **Guardrails** | `quar_leaks=0`, `BWT=+0%`, `VRAM_idx=45.87 MiB` | `quar_leaks=0`, `BWT=+0%`, `VRAM_idx=45.87 MiB` | Clean |
+- **Gate Verdict & Decision (Honest Negative/Null Result):**
+  - While CSQA improved (`+0.8 pp`) and WiC nudged up (`+0.31 pp`), **PIQA regressed (`-1.2 pp`) and Suite J Macro regressed (`-0.8 pp`)**, failing the pre-registered non-regression gate and directly corroborating counterpoints `R-220` (Ma et al. AAAI 2021), `R-221` (PIQA), and `R-222` (ARC-C).
+  - **Reverted** `data/sessions/live/memory.cbor` from `memory.cbor.pre_m71.bak` and `data/checkpoints/plausibility_512d.bpk` from `data/checkpoints_prev/1797759764_plausibility_512d.bpk` (`0` frozen hash changes, `README.md` leaderboard unchanged). Kept M71 ingestion/training tooling strictly **opt-in** (`max_atomic2020 = 0` default).
+- **Verification:** `scargo clippy --offline --workspace --all-targets -- -D warnings` clean (`0` warnings/errors); `scargo test --offline --workspace -- --test-threads=1` **`460/460` passed** (`15` suites, `252.78s`, incl. `+3` new M71 unit tests).

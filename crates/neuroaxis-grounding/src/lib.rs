@@ -4,6 +4,7 @@
 //! - Dual InfoNCE contrastive alignment over WordNet 3.0 + CIFAR-100
 //! - Hydration of `AssociativeMemory(256)` with real concepts, relations, and visual prototypes
 
+pub mod atomic2020_hydrate;
 pub mod bpe;
 pub mod code_grammar;
 pub mod code_lang_spec;
@@ -21,6 +22,10 @@ pub mod train;
 
 use thiserror::Error;
 
+pub use atomic2020_hydrate::{
+    Atomic2020HydrationConfig, Atomic2020HydrationReport, hydrate_atomic2020,
+    map_atomic2020_relation,
+};
 pub use bpe::{
     BPE_BOS_ID, BPE_BYTE_BASE_ID, BPE_COPY_BASE_ID, BPE_DEFAULT_VOCAB_SIZE, BPE_EOB_ID, BPE_EOS_ID,
     BPE_LANG_CODE_ID, BPE_LANG_EN_ID, BPE_LANG_PT_ID, BPE_MASK_ID, BPE_MAX_COPY_SLOTS,

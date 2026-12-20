@@ -2183,6 +2183,15 @@ pub(crate) fn run_train_plausibility(args: &[String]) -> Result<(), String> {
                     .parse::<usize>()
                     .map_err(|e| format!("invalid --epochs '{v}': {e}"))?;
             }
+            "--max-atomic2020" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --max-atomic2020".to_string())?;
+                cfg.max_atomic2020 = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --max-atomic2020 '{v}': {e}"))?;
+            }
             "--data-root" => {
                 i += 1;
                 let v = args
@@ -2232,6 +2241,8 @@ pub(crate) fn run_train_plausibility(args: &[String]) -> Result<(), String> {
         rep.wiki_triplets,
         rep.stories_triplets,
         rep.wordnet_triplets,
+        rep.atomic2020_triplets,
+        rep.atomic2020_eval_overlaps_dropped,
         rep.unique_texts_encoded
     );
     println!(
