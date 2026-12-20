@@ -7,7 +7,6 @@ license.workspace = true
 [features]
 default = []
 mujoco = ["neuroaxis-mujoco/mujoco"]
-treesitter = ["neuroaxis-treesitter/treesitter"]
 vulkan = ["burn/vulkan"]
 rocm = ["burn/rocm"]
 

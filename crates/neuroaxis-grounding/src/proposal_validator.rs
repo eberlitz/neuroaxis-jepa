@@ -6,6 +6,7 @@
 //! validation lives in the isolated `neuroaxis-treesitter` crate (`D-064`).
 
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -49,6 +50,24 @@ pub trait ProposalValidator: Send + Sync {
         lang_id: &str,
         code: &str,
     ) -> Result<Vec<InvalidSpan>, ProposalValidationError>;
+}
+
+static DEFAULT_PROPOSAL_VALIDATOR: OnceLock<Arc<dyn ProposalValidator>> = OnceLock::new();
+
+/// Register a process-wide default [`ProposalValidator`] (e.g. `FallbackProposalValidator`
+/// backed by `tree-sitter` from `neuroaxis-treesitter`) while keeping core crates 100% C/FFI-free.
+pub fn set_default_proposal_validator(validator: Arc<dyn ProposalValidator>) {
+    let _ = DEFAULT_PROPOSAL_VALIDATOR.set(validator);
+}
+
+/// Return the registered process-wide default [`ProposalValidator`], or fall back to
+/// pure-Rust [`DelimiterTreeValidator`] driven by `registry`.
+pub fn default_proposal_validator(registry: CodeLangRegistry) -> Arc<dyn ProposalValidator> {
+    if let Some(val) = DEFAULT_PROPOSAL_VALIDATOR.get() {
+        Arc::clone(val)
+    } else {
+        Arc::new(DelimiterTreeValidator::new(registry))
+    }
 }
 
 /// Pure-Rust default [`ProposalValidator`] driven by M70 [`CodeLangRegistry`] / [`CodeLangSpec`].

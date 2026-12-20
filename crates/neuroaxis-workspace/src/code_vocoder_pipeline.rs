@@ -25,10 +25,10 @@ use neuroaxis_core::{
 };
 use neuroaxis_grounding::{
     BPE_COPY_BASE_ID, BPE_MAX_COPY_SLOTS, ByteBpeTokenizer, CodeLang, CodeLangRegistry,
-    CodeLangSpec, CompiledAstTemplate, ContextualTextEncoder, DelimiterTreeValidator,
-    ProposalValidator, TextVocoder, TextVocoderConfig, VOCODER_INTENT_CODE, VOCODER_LANG_CODE,
-    VOCODER_MAX_SLOTS, VocoderDecodeConfig, auto_mask_failing_line, build_vocoder_cond_vec,
-    canonicalize_code_goal, compile_ast_template, compile_ast_template_with_spec,
+    CodeLangSpec, CompiledAstTemplate, ContextualTextEncoder, ProposalValidator, TextVocoder,
+    TextVocoderConfig, VOCODER_INTENT_CODE, VOCODER_LANG_CODE, VOCODER_MAX_SLOTS,
+    VocoderDecodeConfig, auto_mask_failing_line, build_vocoder_cond_vec, canonicalize_code_goal,
+    compile_ast_template, compile_ast_template_with_spec, default_proposal_validator,
     materialize_full_code, validate_scoped_syntax_with_spec,
 };
 use neuroaxis_memory::AssociativeMemory;
@@ -540,9 +540,7 @@ impl CodeVocoderPipeline {
     ) -> Self {
         let verifier = SandboxedCodeVerifier::new();
         let proposal_validator: Option<Arc<dyn ProposalValidator>> =
-            Some(Arc::new(DelimiterTreeValidator::new(
-                verifier.registry().clone(),
-            )));
+            Some(default_proposal_validator(verifier.registry().clone()));
         Self {
             config,
             vocoder,
@@ -557,9 +555,7 @@ impl CodeVocoderPipeline {
     }
 
     pub fn with_verifier(mut self, verifier: SandboxedCodeVerifier) -> Self {
-        self.proposal_validator = Some(Arc::new(DelimiterTreeValidator::new(
-            verifier.registry().clone(),
-        )));
+        self.proposal_validator = Some(default_proposal_validator(verifier.registry().clone()));
         self.verifier = verifier;
         self
     }

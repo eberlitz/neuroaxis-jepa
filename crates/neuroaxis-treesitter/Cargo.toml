@@ -3,29 +3,16 @@ name = "neuroaxis-treesitter"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Isolated optional tree-sitter AST ProposalValidator for neuroaxis (M86, D-064)"
-
-[features]
-default = []
-treesitter = [
-    "dep:tree-sitter",
-    "dep:tree-sitter-rust",
-    "dep:tree-sitter-python",
-    "dep:tree-sitter-go",
-    "dep:tree-sitter-typescript",
-    "dep:tree-sitter-javascript",
-    "dep:tree-sitter-html",
-    "dep:tree-sitter-css",
-]
+description = "Isolated tree-sitter AST ProposalValidator for neuroaxis (M86, D-064)"
 
 [dependencies]
 neuroaxis-grounding = { path = "../neuroaxis-grounding" }
 thiserror = { workspace = true }
-tree-sitter = { version = "0.25", optional = true }
-tree-sitter-rust = { version = "0.23", optional = true }
-tree-sitter-python = { version = "0.23", optional = true }
-tree-sitter-go = { version = "0.23", optional = true }
-tree-sitter-typescript = { version = "0.23", optional = true }
-tree-sitter-javascript = { version = "0.23", optional = true }
-tree-sitter-html = { version = "0.23", optional = true }
-tree-sitter-css = { version = "0.23", optional = true }
+tree-sitter = "0.25"
+tree-sitter-rust = "0.23"
+tree-sitter-python = "0.23"
+tree-sitter-go = "0.23"
+tree-sitter-typescript = "0.23"
+tree-sitter-javascript = "0.23"
+tree-sitter-html = "0.23"
+tree-sitter-css = "0.23"

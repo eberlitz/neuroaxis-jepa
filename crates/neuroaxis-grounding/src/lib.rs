@@ -78,7 +78,8 @@ pub use model::{ConceptualGroundingModel, DefinitionProjector, VisionBackbone};
 pub use plausibility::{PlausibilityConfig, PlausibilityScorer};
 pub use proposal_validator::{
     DelimiterTreeValidator, InvalidSpan, ProposalValidationError, ProposalValidator,
-    map_invalid_spans_to_hole_positions, merge_invalid_spans,
+    default_proposal_validator, map_invalid_spans_to_hole_positions, merge_invalid_spans,
+    set_default_proposal_validator,
 };
 pub use text_vocoder::{
     TextVocoder, TextVocoderConfig, TextVocoderProfile, VOCODER_BLOCK_SIZE, VOCODER_COND_DIM,

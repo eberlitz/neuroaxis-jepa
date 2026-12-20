@@ -14,6 +14,9 @@ use std::process::ExitCode;
 use neuroaxis_core::DEFAULT_CONCEPT_DIM;
 
 fn main() -> ExitCode {
+    neuroaxis_grounding::set_default_proposal_validator(std::sync::Arc::new(
+        neuroaxis_treesitter::FallbackProposalValidator::default(),
+    ));
     let args: Vec<String> = std::env::args().collect();
     let Some(cmd) = args.get(1).map(String::as_str) else {
         print_usage();

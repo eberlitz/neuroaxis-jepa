@@ -3551,11 +3551,7 @@ pub(crate) fn run_m86_bench_cli(args: &[String]) -> Result<(), String> {
     let dim = DEFAULT_CONCEPT_DIM;
     let ckpt_dir = data_root.join("checkpoints");
     let infer_dev = Device::default().without_autodiff();
-    let ts_enabled = neuroaxis_treesitter::is_treesitter_enabled();
-    println!(
-        "=== Milestone 86 (CODE-3): CDC-Style Localized Proposal Remask Benchmark (treesitter={}) ===",
-        ts_enabled
-    );
+    println!("=== Milestone 86 (CODE-3): CDC-Style Localized Proposal Remask Benchmark ===");
 
     // Load M70 multilingual registry from config/code_langs.json (fallback to bootstrap).
     let cfg_path = PathBuf::from("config/code_langs.json");
@@ -3590,14 +3586,12 @@ pub(crate) fn run_m86_bench_cli(args: &[String]) -> Result<(), String> {
     let delim_val: Arc<dyn neuroaxis_grounding::ProposalValidator> = Arc::new(
         neuroaxis_grounding::DelimiterTreeValidator::new(registry.clone()),
     );
-    let mut validators: Vec<(&str, Arc<dyn neuroaxis_grounding::ProposalValidator>)> =
-        vec![("delimiter_tree", Arc::clone(&delim_val))];
-    if ts_enabled {
-        validators.push((
-            "tree_sitter",
-            Arc::new(neuroaxis_treesitter::TreeSitterValidator::new()),
-        ));
-    }
+    let ts_val: Arc<dyn neuroaxis_grounding::ProposalValidator> =
+        Arc::new(neuroaxis_treesitter::TreeSitterValidator::new());
+    let validators: Vec<(&str, Arc<dyn neuroaxis_grounding::ProposalValidator>)> = vec![
+        ("delimiter_tree", Arc::clone(&delim_val)),
+        ("tree_sitter", Arc::clone(&ts_val)),
+    ];
 
     for (vname, val) in &validators {
         let mut fp = 0usize;
@@ -3826,18 +3820,14 @@ pub(crate) fn run_m86_bench_cli(args: &[String]) -> Result<(), String> {
         usize,
         Option<Arc<dyn neuroaxis_grounding::ProposalValidator>>,
     );
-    let mut arms: Vec<ArmSpec<'_>> = vec![
+    let arms: Vec<ArmSpec<'_>> = vec![
         ("masked_no_val", false, 0, None),
         ("unmasked_no_val", true, 0, None),
         ("unmasked_delim_remask", true, 2, Some(Arc::clone(&delim_val))),
         ("masked_delim_remask", false, 2, Some(Arc::clone(&delim_val))),
+        ("unmasked_ts_remask", true, 2, Some(Arc::clone(&ts_val))),
+        ("masked_ts_remask", false, 2, Some(Arc::clone(&ts_val))),
     ];
-    if ts_enabled {
-        let ts_val: Arc<dyn neuroaxis_grounding::ProposalValidator> =
-            Arc::new(neuroaxis_treesitter::TreeSitterValidator::new());
-        arms.push(("unmasked_ts_remask", true, 2, Some(Arc::clone(&ts_val))));
-        arms.push(("masked_ts_remask", false, 2, Some(ts_val)));
-    }
 
     let mut baseline_masked_ms = 0.0f32;
     let mut baseline_unmasked_ms = 0.0f32;
@@ -3991,18 +3981,11 @@ pub(crate) fn run_m86_bench_cli(args: &[String]) -> Result<(), String> {
         ),
     ];
 
-    let mut multi_arms: Vec<ArmSpec<'_>> = vec![
+    let multi_arms: Vec<ArmSpec<'_>> = vec![
         ("unmasked_no_val", true, 0, None),
         ("unmasked_delim_remask", true, 2, Some(Arc::clone(&delim_val))),
+        ("unmasked_ts_remask", true, 2, Some(Arc::clone(&ts_val))),
     ];
-    if ts_enabled {
-        multi_arms.push((
-            "unmasked_ts_remask",
-            true,
-            2,
-            Some(Arc::new(neuroaxis_treesitter::TreeSitterValidator::new())),
-        ));
-    }
 
     let mut base_multi_ms = 0.0f32;
     for (arm_name, disable_masks, remask_rounds, validator) in &multi_arms {

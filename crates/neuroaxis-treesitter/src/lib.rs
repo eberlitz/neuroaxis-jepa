@@ -1,24 +1,18 @@
-//! Isolated optional `tree-sitter` [`ProposalValidator`] for `neuroaxis` (`M86`, `D-064`).
+//! Isolated `tree-sitter` [`ProposalValidator`] for `neuroaxis` (`M86`, `D-064`).
 //!
 //! Core crates (`neuroaxis-core`, `neuroaxis-memory`, `neuroaxis-ingest`, `neuroaxis-grounding`,
-//! `neuroaxis-workspace`) stay 100% pure-Rust and C/FFI-free. When built with
-//! `--features treesitter`, [`TreeSitterValidator`] parses Rust, Python, Go, TypeScript,
-//! JavaScript, HTML, and CSS proposals into incremental ASTs and returns exact `ERROR`/`MISSING`
-//! UTF-8 byte spans for CDC-style (`R-176`) localized remasking.
+//! `neuroaxis-workspace`) stay 100% pure-Rust and C/FFI-free. [`TreeSitterValidator`] parses
+//! Rust, Python, Go, TypeScript, JavaScript, HTML, and CSS proposals into incremental ASTs and
+//! returns exact `ERROR`/`MISSING` UTF-8 byte spans for CDC-style (`R-176`) localized remasking.
 //!
-//! When built without `--features treesitter`, [`TreeSitterValidator`] returns a structured
-//! [`ProposalValidationError::ParserUnavailable`] without panicking, and
-//! [`FallbackProposalValidator`] transparently delegates to [`DelimiterTreeValidator`].
+//! [`FallbackProposalValidator`] uses [`TreeSitterValidator`] for all 7 compiled grammars and
+//! delegates to pure-Rust [`DelimiterTreeValidator`] for any custom user language added to
+//! `config/code_langs.json` without a compiled grammar.
 
 use neuroaxis_grounding::{
     CodeLangRegistry, DelimiterTreeValidator, InvalidSpan, ProposalValidationError,
     ProposalValidator,
 };
-
-/// Whether this binary was compiled with `--features treesitter`.
-pub fn is_treesitter_enabled() -> bool {
-    cfg!(feature = "treesitter")
-}
 
 /// AST-backed [`ProposalValidator`] using `tree-sitter` grammars for Rust, Python, Go,
 /// TypeScript, JavaScript, HTML, and CSS (`D-064`).
@@ -31,7 +25,6 @@ impl TreeSitterValidator {
     }
 }
 
-#[cfg(feature = "treesitter")]
 fn resolve_ts_language(lang_id: &str) -> Option<tree_sitter::Language> {
     let norm = lang_id.trim().to_ascii_lowercase();
     match norm.as_str() {
@@ -51,7 +44,6 @@ impl ProposalValidator for TreeSitterValidator {
         "tree_sitter"
     }
 
-    #[cfg(feature = "treesitter")]
     fn validate_proposal(
         &self,
         lang_id: &str,
@@ -144,24 +136,11 @@ impl ProposalValidator for TreeSitterValidator {
 
         Ok(neuroaxis_grounding::merge_invalid_spans(spans, len))
     }
-
-    #[cfg(not(feature = "treesitter"))]
-    fn validate_proposal(
-        &self,
-        lang_id: &str,
-        _code: &str,
-    ) -> Result<Vec<InvalidSpan>, ProposalValidationError> {
-        Err(ProposalValidationError::ParserUnavailable {
-            lang: lang_id.to_string(),
-            detail: "neuroaxis-treesitter built without --features treesitter".to_string(),
-        })
-    }
 }
 
-/// Composite validator that prefers [`TreeSitterValidator`] when compiled with
-/// `--features treesitter` and transparently falls back to pure-Rust [`DelimiterTreeValidator`]
-/// when `treesitter` is disabled or a custom language in `config/code_langs.json` has no
-/// compiled tree-sitter grammar.
+/// Composite validator that uses [`TreeSitterValidator`] for all 7 compiled grammars and
+/// delegates to pure-Rust [`DelimiterTreeValidator`] for any custom language in
+/// `config/code_langs.json` without a compiled tree-sitter grammar.
 #[derive(Debug, Clone)]
 pub struct FallbackProposalValidator {
     ts: TreeSitterValidator,
@@ -188,11 +167,7 @@ impl Default for FallbackProposalValidator {
 
 impl ProposalValidator for FallbackProposalValidator {
     fn name(&self) -> &'static str {
-        if is_treesitter_enabled() {
-            "tree_sitter_with_fallback"
-        } else {
-            "delimiter_tree"
-        }
+        "tree_sitter_with_fallback"
     }
 
     fn validate_proposal(
@@ -202,10 +177,9 @@ impl ProposalValidator for FallbackProposalValidator {
     ) -> Result<Vec<InvalidSpan>, ProposalValidationError> {
         match self.ts.validate_proposal(lang_id, code) {
             Ok(spans) => Ok(spans),
-            Err(
-                ProposalValidationError::ParserUnavailable { .. }
-                | ProposalValidationError::UnsupportedLanguage(_),
-            ) => self.fallback.validate_proposal(lang_id, code),
+            Err(ProposalValidationError::UnsupportedLanguage(_)) => {
+                self.fallback.validate_proposal(lang_id, code)
+            }
             Err(e) => Err(e),
         }
     }
@@ -216,7 +190,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn m86_treesitter_fallback_never_panics_in_default_or_enabled_mode() {
+    fn m86_treesitter_fallback_never_panics() {
         let fb = FallbackProposalValidator::default();
         let ok = fb
             .validate_proposal("rust", "pub fn f(x: i32) -> i32 { x + 1 }")
@@ -235,18 +209,6 @@ mod tests {
         ));
     }
 
-    #[cfg(not(feature = "treesitter"))]
-    #[test]
-    fn m86_treesitter_disabled_returns_structured_parser_unavailable() {
-        let ts = TreeSitterValidator::new();
-        let err = ts.validate_proposal("rust", "fn main() {}");
-        assert!(matches!(
-            err,
-            Err(ProposalValidationError::ParserUnavailable { .. })
-        ));
-    }
-
-    #[cfg(feature = "treesitter")]
     #[test]
     fn m86_treesitter_validates_all_seven_languages_with_localized_spans() {
         let ts = TreeSitterValidator::new();
