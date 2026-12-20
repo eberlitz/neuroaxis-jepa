@@ -151,6 +151,7 @@ fn dispatch_memory(args: &[String]) -> Result<(), String> {
     match action {
         "specialize" => memory::run_specialize_lexicon(rest),
         "ingest-atomic2020" => memory::run_ingest_atomic2020(rest),
+        "ingest-vg" => memory::run_ingest_vg(rest),
         "shadow-read" => memory::run_shadow_read(rest),
         "refresh-prototypes" => memory::run_refresh_prototypes(rest),
         "swap-encoder" => memory::run_swap_encoder(rest),
@@ -267,6 +268,7 @@ fn print_memory_usage() {
     println!("USAGE: neuroaxis-cli memory <action> [flags...]");
     println!("  specialize          Hydrate WordNet !/&/$ + ConceptNet edges & run Attract-Repel VSP");
     println!("  ingest-atomic2020   M71 ATOMIC2020 train-only event-causality hydration (--audit-only, --dry-run)");
+    println!("  ingest-vg           M74 Visual Genome bootstrapped triple+attribute hydration (--audit-only, --dry-run)");
     println!("  shadow-read         Offline parallel shard reading (--file PATH[:lang])");
     println!("  refresh-prototypes  Re-embed live vision/audio prototypes with current encoders");
     println!("  swap-encoder        Hot-swap external encoder via AlignedEncoderBridge + SDC");

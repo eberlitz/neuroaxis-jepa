@@ -71,7 +71,7 @@ pub fn map_atomic2020_relation(rel: &str) -> Option<SemanticRelationKind> {
 
 /// Build a lowercase surface-form -> canonical `ConceptId` lookup strictly from existing
 /// non-provisional lexical bindings in `memory` (zero hardcoded vocabulary).
-fn build_surface_lookup(memory: &AssociativeMemory) -> HashMap<String, ConceptId> {
+pub(crate) fn build_surface_lookup(memory: &AssociativeMemory) -> HashMap<String, ConceptId> {
     let en = LanguageTag::en();
     let mut map: HashMap<String, (ConceptId, f32)> = HashMap::new();
     for &raw_cid in memory.concept_order() {
@@ -105,7 +105,7 @@ fn build_surface_lookup(memory: &AssociativeMemory) -> HashMap<String, ConceptId
 /// 1. Exact cleaned phrase match,
 /// 2. Longest contiguous bigram present in `lexicon`,
 /// 3. Longest single content token (>= 3 chars, excluding generic placeholder tokens) present in `lexicon`.
-fn resolve_phrase_concept(
+pub(crate) fn resolve_phrase_concept(
     raw: &str,
     lexicon: &HashMap<String, ConceptId>,
 ) -> Option<ConceptId> {

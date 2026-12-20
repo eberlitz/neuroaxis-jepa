@@ -10,6 +10,7 @@ pub mod download;
 pub mod fsd50k;
 pub mod openwordnet_pt;
 pub mod robotics;
+pub mod visual_genome;
 pub mod wordnet;
 
 use std::path::{Path, PathBuf};
@@ -37,6 +38,10 @@ pub use curriculum::{
     read_wiki_jsonl_chunk,
 };
 pub use download::{DatasetPaths, ensure_datasets};
+pub use visual_genome::{
+    VgAttributePair, VgCocoExcludeSet, VgRelationTriple, VgStreamStats, build_vg_coco_exclusions,
+    load_coco_val_image_ids, stream_vg_attributes, stream_vg_relationships,
+};
 
 /// Resolves the physical training-split root (`<data_root>/train` if present, else legacy
 /// `<data_root>/cache/datasets`). Held-out eval splits belong under `eval/`.

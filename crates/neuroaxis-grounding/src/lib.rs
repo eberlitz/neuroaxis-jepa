@@ -20,12 +20,16 @@ pub mod plausibility;
 pub mod proposal_validator;
 pub mod text_vocoder;
 pub mod train;
+pub mod visual_genome_hydrate;
 
 use thiserror::Error;
 
 pub use atomic2020_hydrate::{
     Atomic2020HydrationConfig, Atomic2020HydrationReport, hydrate_atomic2020,
     map_atomic2020_relation,
+};
+pub use visual_genome_hydrate::{
+    VgHydrationConfig, VgHydrationReport, VgPredicateBinding, hydrate_visual_genome,
 };
 pub use bpe::{
     BPE_BOS_ID, BPE_BYTE_BASE_ID, BPE_COPY_BASE_ID, BPE_DEFAULT_VOCAB_SIZE, BPE_EOB_ID, BPE_EOS_ID,

@@ -209,12 +209,12 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Verification gate:** `clippy` clean; full workspace tests PASS (`+2` new `m73_` tests); `eval --session data/sessions/live` `Composite 100.0`.
 - **Depends on:** `M76a`. **Cost:** ~3.7 GPU-h total (6 runs across 3 arms × 2 seeds on `rocm-dev`).
 
-### Milestone 74 — Visual Genome Triple Ingestion *(Planned — `D-061` follow-up B)*
+### Milestone 74 — Visual Genome Triple Ingestion *(Completed — `D-088`)*
 - **Why:** Relational grounding for SugarCrepe/`spatial_rel` without new weights.
-- **Step 0:** baseline SugarCrepe/PIQA, `82,209` concepts, `VRAM_idx 45.87 MiB`.
-- **Scope:** ingest VG `(subject, predicate, object)` + attributes as typed relations under `StasisGate`/degree caps; predicates mapped by learned/bootstrapped binding (no hardcoded predicate vocabulary); dHash dedup vs COCO val.
-- **Verification gate:** no suite regresses; SugarCrepe/PIQA non-negative; growth bounded (`< +10%` `VRAM_idx`); `Composite 100.0`.
-- **Depends on:** `M73` (so the two effects are not confounded). **Cost:** CPU-mostly, `< 1` GPU-h.
+- **Status:** Completed (`D-088`). Added `--vg-triples-only` to `scripts/download_train_data.sh` (CC BY 4.0 `image_data.json`, `relationships.json`, `attributes.json`), streaming parser + `COCO val2017` `coco_id`/dHash exclusion + `EvalLeakIndex` dedup (`crates/neuroaxis-ingest/src/visual_genome.rs`), zero-hardcoded bootstrapped prototype hydration (`crates/neuroaxis-grounding/src/visual_genome_hydrate.rs`), and CLI `neuroaxis-cli memory ingest-vg [--audit-only] [--dry-run]`.
+- **Outcome (`13.60s` ingest → full A/B eval vs Step-0):** excluded `2,186` `COCO val2017` images (`raw VG images absent` for dHash) and `2,208` rel / `1,578` attr `EvalLeakIndex` overlaps; learned `10` relation-kind prototypes (`1,766 / 28,970` predicates bound; `attributes.json -> HasProperty cos=0.650`, `'on'/'in'/'on a'/'next to'/'sitting on' -> LocatedIn`). Added **`+32,568`** edges (`658,926 -> 691,494`), **`0` new concepts** (`81,680`), **`VRAM_idx 45.87 MiB (+0.0%)`**, `H=3_plan 1.125 -> 1.097 ms`, `+230` in-ontology Suite J items. `SugarCrepe 60.88% (+0.00 pp; evaluator does not query graph triples)`, `PIQA 55.3% -> 55.4% (+0.1 pp)`, `ARC-C 19.4% -> 19.6% (+0.2 pp)`, `Suite J Macro 34.3% -> 34.2%`, `Composite 100.0`, `quar_leaks=0`, `0` `.bpk` writes. `memory.cbor` kept (`memory.cbor.pre_m74.bak` retained).
+- **Verification gate:** `clippy` clean; full workspace tests PASS (`+2` new `m74_` tests); `eval --full` `Composite 100.0`.
+- **Depends on:** `M73` (done). **Cost:** CPU-only, `13.6s` ingest + `22m` full eval.
 
 ### Milestone 75 — DOCCI Compositional Vision A/B *(Planned)*
 - **Why:** SugarCrepe `61.2%` / COCO `R@10 11.7%` trail baselines; DOCCI (`R-158`) adds dense spatial/attribute captions with no COCO overlap. `M65c` is the null-result prior.

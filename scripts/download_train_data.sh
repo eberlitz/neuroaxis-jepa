@@ -17,6 +17,7 @@ DATA_ROOT="${REPO_ROOT}/data"
 MIGRATE_FROM_CACHE=0
 LANG_FILTER=""
 ATOMIC2020_ONLY=0
+VG_TRIPLES_ONLY=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -26,6 +27,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --atomic2020-only)
             ATOMIC2020_ONLY=1
+            shift
+            ;;
+        --vg-triples-only)
+            VG_TRIPLES_ONLY=1
             shift
             ;;
         --data-root)
@@ -49,6 +54,27 @@ done
 
 CACHE_DS="${DATA_ROOT}/cache/datasets"
 TRAIN_DIR="${DATA_ROOT}/train"
+
+if [[ "${VG_TRIPLES_ONLY}" -eq 1 ]]; then
+    VG_DIR="${TRAIN_DIR}/visual_genome"
+    mkdir -p "${VG_DIR}"
+    for base in image_data.json relationships.json attributes.json; do
+        json_path="${VG_DIR}/${base}"
+        zip_path="${VG_DIR}/${base}.zip"
+        if [[ -s "${json_path}" ]]; then
+            echo "[train] visual_genome/${base}: already present"
+            continue
+        fi
+        if [[ ! -s "${zip_path}" ]]; then
+            curl -fL "https://homes.cs.washington.edu/~ranjay/visualgenome/data/dataset/${base}.zip" -o "${zip_path}.part" \
+                && mv "${zip_path}.part" "${zip_path}"
+            echo "[train] visual_genome/${base}.zip: downloaded"
+        fi
+        unzip -o -q "${zip_path}" -d "${VG_DIR}"
+        echo "[train] visual_genome/${base}: extracted"
+    done
+    exit 0
+fi
 
 if [[ "${ATOMIC2020_ONLY}" -eq 1 ]]; then
     ATOMIC_DIR="${TRAIN_DIR}/atomic2020"

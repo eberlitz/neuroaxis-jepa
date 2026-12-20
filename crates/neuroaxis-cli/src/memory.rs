@@ -899,3 +899,185 @@ pub(crate) fn run_ingest_atomic2020(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// M74: Stream Visual Genome scene-graph triples and attributes into `AssociativeMemory`
+/// using bootstrapped prototype binding (zero hardcoded predicate vocabulary, zero new concepts).
+pub(crate) fn run_ingest_vg(args: &[String]) -> Result<(), String> {
+    use neuroaxis_grounding::{VgHydrationConfig, hydrate_visual_genome};
+    use neuroaxis_ingest::load_coco_val_image_ids;
+    use neuroaxis_workspace::{
+        RgbImageFrame, compute_coco_val_dhashes, compute_rgb_dhash,
+    };
+
+    let data_root = parse_string_flag(args, "--data-root")?
+        .map(PathBuf::from)
+        .unwrap_or_else(default_data_root);
+    let session_dir = parse_string_flag(args, "--session")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_root.join("sessions").join("live"));
+    let train_dir = neuroaxis_ingest::resolve_train_dir(&data_root);
+    let eval_dir = neuroaxis_ingest::resolve_eval_dir(&data_root);
+    let vg_dir = parse_string_flag(args, "--vg-dir")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| train_dir.join("visual_genome"));
+    let max_per_kind = parse_usize_flag(args, "--max-per-kind", 8)?;
+    let min_support = parse_usize_flag(args, "--min-support", 3)?;
+    let min_proto_cos = parse_f32_flag(args, "--min-proto-cos", 0.25)?;
+    let max_edges = parse_usize_flag(args, "--max-edges", 50_000)?;
+    let audit_only = args.iter().any(|a| a == "--audit-only");
+    let dry_run = audit_only || args.iter().any(|a| a == "--dry-run");
+
+    if !vg_dir.join("image_data.json").is_file() || !vg_dir.join("relationships.json").is_file() {
+        return Err(format!(
+            "missing Visual Genome JSON files in '{}'. Run `bash scripts/download_train_data.sh --vg-triples-only` first.",
+            vg_dir.display()
+        ));
+    }
+
+    let t0 = Instant::now();
+    let coco_val_dir = eval_dir.join("coco2017").join("val2017");
+    let coco_val_ids = load_coco_val_image_ids(&coco_val_dir);
+
+    // Optional 64-bit dHash exclusion whenever raw VG image folders are present on disk.
+    let mut dhash_excluded_vg_ids = std::collections::HashSet::new();
+    let mut raw_vg_images_checked = 0usize;
+    let vg_img_dirs = [vg_dir.join("VG_100K"), vg_dir.join("VG_100K_2")];
+    if vg_img_dirs.iter().any(|d| d.is_dir()) {
+        let coco_val_hashes = compute_coco_val_dhashes(&coco_val_dir);
+        for img_dir in &vg_img_dirs {
+            let Ok(rd) = std::fs::read_dir(img_dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(id) = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.parse::<u64>().ok())
+                else {
+                    continue;
+                };
+                raw_vg_images_checked += 1;
+                if let Ok(frame) = RgbImageFrame::from_file(&p) {
+                    if coco_val_hashes.contains(&compute_rgb_dhash(&frame)) {
+                        dhash_excluded_vg_ids.insert(id);
+                    }
+                }
+            }
+        }
+    }
+
+    let (mut mem, _) = neuroaxis_workspace::load_live_session(&session_dir)
+        .map_err(|e| format!("failed loading session '{}': {e}", session_dir.display()))?
+        .ok_or_else(|| format!("no live session found at '{}'", session_dir.display()))?;
+
+    let cfg = VgHydrationConfig {
+        max_relations_per_concept_kind: max_per_kind,
+        min_pair_support: min_support,
+        min_predicate_support: 10,
+        min_proto_cos,
+        max_total_edges: max_edges,
+        edge_weight: 0.68,
+        dry_run,
+    };
+    let rep = hydrate_visual_genome(
+        &mut mem,
+        &vg_dir,
+        &coco_val_ids,
+        &dhash_excluded_vg_ids,
+        Some(&eval_dir),
+        &cfg,
+    )
+    .map_err(|e| format!("Visual Genome hydration failed: {e}"))?;
+
+    println!(
+        "=== Milestone 74: Visual Genome Triple {} ({:.2}s) ===",
+        if audit_only {
+            "Step-0 Audit (Read-Only)"
+        } else if dry_run {
+            "Dry-Run"
+        } else {
+            "Ingestion"
+        },
+        t0.elapsed().as_secs_f64()
+    );
+    println!(
+        "  COCO Dedup:  coco_val_ids={} | coco_id_overlaps={} | dhash_overlaps={} ({})",
+        rep.coco_val_ids_count,
+        rep.coco_id_overlaps,
+        rep.dhash_overlaps,
+        if raw_vg_images_checked == 0 {
+            "raw VG images absent".to_string()
+        } else {
+            format!("checked {raw_vg_images_checked} raw VG images")
+        }
+    );
+    println!(
+        "  Eval Dedup:  eval_items_indexed={} | ngrams={} | rel_eval_overlap={} | attr_eval_overlap={}",
+        rep.eval_items_indexed,
+        rep.eval_ngrams_indexed,
+        rep.rel_stats.skipped_eval_overlap,
+        rep.attr_stats.skipped_eval_overlap
+    );
+    println!(
+        "  Stream:      rels_seen={} rels_emitted={} (excl_coco_img={}, excl_dhash_img={}) | attrs_seen={} attrs_emitted={}",
+        rep.rel_stats.relations_seen,
+        rep.rel_stats.relations_emitted,
+        rep.rel_stats.images_excluded_coco_id,
+        rep.rel_stats.images_excluded_dhash,
+        rep.attr_stats.attributes_seen,
+        rep.attr_stats.attributes_emitted
+    );
+    println!(
+        "  Prototypes:  kind_protos={} | unique_preds={} | preds_bound={} | attr_bound={:?} (cos={:.3})",
+        rep.prototypes_built,
+        rep.unique_predicates_seen,
+        rep.predicates_bound,
+        rep.attr_bound_kind,
+        rep.attr_bound_cos
+    );
+    if !rep.top_predicate_bindings.is_empty() {
+        let top: Vec<String> = rep
+            .top_predicate_bindings
+            .iter()
+            .map(|b| format!("'{}'->{:?}(cos={:.3}, n={})", b.predicate, b.kind, b.cosine, b.occurrences))
+            .collect();
+        println!("  Top Bind:    {}", top.join(", "));
+    }
+    println!(
+        "  Relations:   concepts={} -> {} | edges_added={} | overlap={} | skip_unres={} | skip_stasis_pred={} | skip_stasis_supp={} | skip_deg={} | skip_cap={}",
+        rep.concepts_before,
+        rep.concepts_after,
+        rep.edges_added,
+        rep.existing_overlap_edges,
+        rep.skipped_unresolved,
+        rep.skipped_stasis_predicate,
+        rep.skipped_stasis_support,
+        rep.skipped_degree_cap,
+        rep.skipped_total_cap
+    );
+    if !rep.edges_by_kind.is_empty() {
+        let breakdown: Vec<String> = rep
+            .edges_by_kind
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        println!("  By Kind:     {}", breakdown.join(", "));
+    }
+
+    if !dry_run {
+        let mem_cbor = session_dir.join("memory.cbor");
+        let bak_cbor = session_dir.join("memory.cbor.pre_m74.bak");
+        if mem_cbor.is_file() && !bak_cbor.is_file() {
+            let _ = std::fs::copy(&mem_cbor, &bak_cbor);
+            println!("  Backup:      {}", bak_cbor.display());
+        }
+        mem.save_cbor(&mem_cbor)
+            .map_err(|e| format!("failed saving updated memory '{}': {e}", mem_cbor.display()))?;
+        println!("  Saved:       {} ({} concepts)", mem_cbor.display(), mem.concept_count());
+    }
+    Ok(())
+}
+
