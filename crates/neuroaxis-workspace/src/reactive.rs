@@ -69,6 +69,9 @@ pub struct ReactiveConfig {
 pub struct ReactiveReport {
     pub observations_sent: u64,
     pub s1: S1TelemetrySnapshot,
+    /// Compiled-skill tick latency median / p99 in µs (0.1 µs buckets).
+    pub s1_p50_us: Option<f64>,
+    pub s1_p99_us: Option<f64>,
     /// `None` when the session has no non-empty `JEPA-1` bank.
     pub jepa1: Option<Jepa1TelemetrySnapshot>,
     /// NMIs received by the local sink, keyed by `NmiReason` name.
@@ -163,6 +166,8 @@ pub fn run_reactive(cfg: &ReactiveConfig) -> Result<ReactiveReport, WorkspaceErr
     Ok(ReactiveReport {
         observations_sent: ticks,
         s1: s1.telemetry(),
+        s1_p50_us: s1.latency_quantile_us(0.50),
+        s1_p99_us: s1.latency_quantile_us(0.99),
         jepa1: jepa1_tel,
         nmis_by_reason: counts,
         weights_unchanged,
@@ -200,6 +205,7 @@ mod tests {
         let clean = run(&dir, ReactiveScript::Clean);
         assert_eq!(clean.total_nmis(), 0, "clean cruise must not interrupt: {:?}", clean.nmis_by_reason);
         assert!(clean.s1.s1_ticks > 0 && clean.weights_unchanged && clean.jepa1.is_none());
+        assert!(clean.s1_p50_us.is_some() && clean.s1_p99_us >= clean.s1_p50_us);
         for (script, reason) in [
             (ReactiveScript::Pain, "PainSpike"),
             (ReactiveScript::Overload, "OverloadPain"),

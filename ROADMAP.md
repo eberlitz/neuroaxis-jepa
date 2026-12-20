@@ -245,7 +245,7 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 
 ## Phase 15: Deployment Modes, Brain Mechanisms & Audio (`M77`–`M88`)
 
-### Milestone 77 — *(optional)* Reactive System-1-Only CPU Mode *(Implemented — 5/6 gate criteria pass; compiled-skill mean-latency criterion failed on 2/6 runs, `D-TBD`)*
+### Milestone 77 — *(optional)* Reactive System-1-Only CPU Mode *(Implemented — 5/6 gate criteria pass; compiled-skill latency criterion failed (mean: 2/6 runs; median/p99 re-measure: 1/6 runs), `D-TBD`)*
 - **Why:** Rabbit/mouse-level autonomous agents need only the fast reflex loop. System 1 is already structurally read-only (`system1.rs:54,816`).
 - **Step 0:** measure whether `System1Runtime` runs without creating a GPU device (binary size, RSS, per-tick latency vs the recorded `0.36–0.56 ms`, `857K` active `JEPA-1` params).  **Done (`D-TBD`):** no GPU device, `12.6 MiB` RSS, `JEPA-1` `0.82–0.91 ms`/tick on Apple M1 (same as `demo jepa1` there); gate pre-registered in the journal.
 - **Scope:** `neuroaxis-cli reactive` loading only the compiled S1 skills + a stub NMI sink (no S2, no `wgpu`; CPU `flex`); no online weight mutation.

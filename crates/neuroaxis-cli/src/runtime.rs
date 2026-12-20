@@ -3239,9 +3239,11 @@ pub(crate) fn run_reactive(args: &[String]) -> Result<(), String> {
         r.weights_unchanged
     );
     println!(
-        "s1_skill skill={} ticks={} mean_latency_us={:.2} max_latency_us={} safety_interventions={}",
+        "s1_skill skill={} ticks={} p50_us={:.1} p99_us={:.1} mean_latency_us={:.2} max_latency_us={} safety_interventions={}",
         r.s1.active_skill.as_deref().unwrap_or("-"),
         r.s1.s1_ticks,
+        r.s1_p50_us.unwrap_or(f64::NAN),
+        r.s1_p99_us.unwrap_or(f64::NAN),
         r.s1.s1_mean_latency_us,
         r.s1.s1_max_latency_us,
         r.s1.safety_interventions

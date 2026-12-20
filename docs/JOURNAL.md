@@ -696,3 +696,17 @@
 - **Method:** `System1Runtime` records each tick's `infer` + safety-filter time into a fixed 0.1 µs-bucket histogram (0–1 ms, overflow bucket above); a quantile is the upper edge of its bucket. Same host (Apple M1), same release CLI path, same fixture session, `neuroaxis-cli reactive --seconds 100 --hz 50` (≥ 5,000 ticks per run), 6 runs: 3× `clean`, 1× each of `pain`, `overload`, `surprise`. No `vmmap` during timed runs; no thread pinning/QoS change.
 - **Gate (every run must pass):** compiled-skill **median ≤ 5 µs** (the original threshold, moved to the median) and **p99 ≤ 50 µs** (10× that; still 20× under the `JEPA-1` 1 ms budget and 400× under the 20 ms tick period). Max is reported, not gated. The other five M77 criteria are not re-run.
 - **Disclosure:** these thresholds were chosen after seeing the earlier 500-tick runs (means `2.6–2.9 µs` without stalls, max `23–116 µs` on clean runs), so this is not a blind pre-registration; results are reported whatever they are, and the runs are not repeated to obtain a pass.
+
+#### M77 Follow-up — Compiled-Skill Latency Re-Measure: Results *(2026-12-20)*
+- **Runs** (as pre-registered above; `reactive --seconds 100 --hz 50`, release CLI, Apple M1):
+  | Script | ticks | p50 | p99 | mean | max | NMIs | Verdict |
+  |---|---:|---:|---:|---:|---:|---|---|
+  | clean | 5,007 | `1.8 µs` | `14.8 µs` | `2.50 µs` | `2,324 µs` | 0 | PASS |
+  | clean | 4,975 | `1.9 µs` | `11.2 µs` | `2.10 µs` | `762 µs` | 0 | PASS |
+  | clean | 4,987 | `2.2 µs` | `17.9 µs` | `2.44 µs` | `154 µs` | 0 | PASS |
+  | pain | 4,990 | `2.7 µs` | `15.0 µs` | `2.79 µs` | `218 µs` | 993 `PainSpike` | PASS |
+  | overload | 5,012 | `2.2 µs` | `17.3 µs` | `2.61 µs` | `519 µs` | 1002 `OverloadPain` | PASS |
+  | surprise | 5,004 | **`6.8 µs`** | `45.0 µs` | `8.76 µs` | `1,832 µs` | 1001 `PredictionSurpriseSpike` | **FAIL (p50 > 5 µs)** |
+- **Verdict:** **FAIL, 5/6 runs** (every p99 ≤ 50 µs; the `surprise` run's median `6.8 µs` exceeds 5 µs). Not re-run, as pre-registered.
+- **Reading (unverified):** unlike the earlier failures, this is not a single stall: the `surprise` run's whole distribution sits ~3× higher (p50 `6.8` vs `1.8–2.7 µs`, mean `8.76` vs `2.1–2.8 µs`). The `surprise` script changes no code path in the timed span (same `infer` + safety filter; only `prediction_surprise` differs and is read by the arbitrator outside the span), so the likely cause is the OS running the unpinned thread on an efficiency core for that run. Not verified: per-run core placement was not recorded. Next step, if wanted: pre-register a run that records the core type / sets a macOS QoS class, which would be a design change (thread priority), not a measurement change.
+- **Net M77 status:** 5/6 gate criteria pass; the compiled-skill latency criterion failed under both the mean (2/6 runs) and the median/p99 (1/6 runs) formulations. Typical latency is `~2 µs` (p50) with p99 `11–18 µs` on 5/6 runs, vs the `20 ms` tick period.

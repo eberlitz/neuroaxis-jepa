@@ -800,6 +800,47 @@ impl S2ToS1Compiler {
     }
 }
 
+const LATENCY_BUCKET_NS: u128 = 100;
+const LATENCY_BUCKETS: usize = 10_001;
+
+/// Fixed 0.1 µs-bucket histogram of compiled-skill tick latency over 0–1 ms (last bucket = overflow),
+/// so tail quantiles survive single OS stalls that dominate a mean (`M77`).
+#[derive(Debug, Clone)]
+pub struct LatencyHistogram {
+    buckets: Vec<u32>,
+}
+
+impl Default for LatencyHistogram {
+    fn default() -> Self {
+        Self {
+            buckets: vec![0; LATENCY_BUCKETS],
+        }
+    }
+}
+
+impl LatencyHistogram {
+    pub fn record(&mut self, elapsed: Duration) {
+        let idx = ((elapsed.as_nanos() / LATENCY_BUCKET_NS) as usize).min(LATENCY_BUCKETS - 1);
+        if let Some(b) = self.buckets.get_mut(idx) {
+            *b = b.saturating_add(1);
+        }
+    }
+
+    /// Upper edge in µs of the bucket holding quantile `q` (`None` when empty).
+    pub fn quantile_us(&self, q: f64) -> Option<f64> {
+        let total: u64 = self.buckets.iter().map(|&c| u64::from(c)).sum();
+        let rank = ((q.clamp(0.0, 1.0) * total as f64).ceil() as u64).max(1);
+        let mut acc = 0u64;
+        for (i, &c) in self.buckets.iter().enumerate() {
+            acc += u64::from(c);
+            if acc >= rank {
+                return Some((i + 1) as f64 * LATENCY_BUCKET_NS as f64 / 1000.0);
+            }
+        }
+        None
+    }
+}
+
 /// Dedicated non-blocking autonomic System 1 thread handle (`"neuroaxis-system1-autonomic"`).
 pub struct System1Handle {
     bank: Arc<RwLock<S1SkillBank>>,
@@ -807,6 +848,7 @@ pub struct System1Handle {
     latest_action: Arc<Mutex<Option<S1ActionOutput>>>,
     arbitrator: Arc<Mutex<MetacognitiveArbitrator>>,
     telemetry: Arc<Mutex<S1TelemetrySnapshot>>,
+    latency_hist: Arc<Mutex<LatencyHistogram>>,
     nmi_rx: Mutex<Receiver<NmiSignal>>,
     stop_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -827,6 +869,7 @@ impl System1Runtime {
         let latest_action: Arc<Mutex<Option<S1ActionOutput>>> = Arc::new(Mutex::new(None));
         let arbitrator = Arc::new(Mutex::new(MetacognitiveArbitrator::new(arb_cfg)));
         let telemetry = Arc::new(Mutex::new(S1TelemetrySnapshot::default()));
+        let latency_hist = Arc::new(Mutex::new(LatencyHistogram::default()));
         let (nmi_tx, nmi_rx) = mpsc::sync_channel::<NmiSignal>(32);
         let stop_flag = Arc::new(AtomicBool::new(false));
 
@@ -836,6 +879,7 @@ impl System1Runtime {
         let act_c = Arc::clone(&latest_action);
         let arb_c = Arc::clone(&arbitrator);
         let tel_c = Arc::clone(&telemetry);
+        let hist_c = Arc::clone(&latency_hist);
         let stop_c = Arc::clone(&stop_flag);
 
         let worker = thread::Builder::new()
@@ -860,7 +904,11 @@ impl System1Runtime {
                         let raw_kind = primitive_idx_to_motor_kind(prim_idx);
                         let (kind, axes, safety_intervened, safety_reason) =
                             safety.filter(&obs, raw_kind, raw_axes);
-                        let latency_us = t0.elapsed().as_micros() as u64;
+                        let elapsed = t0.elapsed();
+                        let latency_us = elapsed.as_micros() as u64;
+                        if let Ok(mut h) = hist_c.lock() {
+                            h.record(elapsed);
+                        }
 
                         ticks = ticks.saturating_add(1);
                         lat_sum_us += latency_us as f64;
@@ -919,6 +967,7 @@ impl System1Runtime {
             latest_action,
             arbitrator,
             telemetry,
+            latency_hist,
             nmi_rx: Mutex::new(nmi_rx),
             stop_flag,
             worker: Some(worker),
@@ -984,6 +1033,11 @@ impl System1Handle {
         }
     }
 
+    /// Compiled-skill tick latency quantile in µs since spawn (`None` before the first tick).
+    pub fn latency_quantile_us(&self, q: f64) -> Option<f64> {
+        self.latency_hist.lock().ok().and_then(|h| h.quantile_us(q))
+    }
+
     pub fn telemetry(&self) -> S1TelemetrySnapshot {
         self.telemetry
             .lock()
@@ -1008,6 +1062,19 @@ impl Drop for System1Handle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latency_histogram_quantiles_ignore_a_single_stall() {
+        let mut h = LatencyHistogram::default();
+        assert_eq!(h.quantile_us(0.5), None);
+        for _ in 0..99 {
+            h.record(Duration::from_nanos(2_650));
+        }
+        h.record(Duration::from_millis(20));
+        assert_eq!(h.quantile_us(0.5), Some(2.7));
+        assert_eq!(h.quantile_us(0.99), Some(2.7));
+        assert!(h.quantile_us(1.0).is_some_and(|v| v > 1000.0));
+    }
     use burn::prelude::Device;
     use neuroaxis_core::{LanguageTag, SensoryInput};
     use neuroaxis_memory::seed_english_lexicon;
