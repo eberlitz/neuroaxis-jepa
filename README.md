@@ -207,39 +207,126 @@ Active work in [ROADMAP.md](ROADMAP.md) (`M66`–`M96`) follows six tracks:
 
 ## Quickstart
 
-**Requirements:** a Rust toolchain and a Vulkan (Linux) or Metal (macOS) GPU — no CUDA or ROCm required. It was developed on AMD Strix Halo (Radeon 8060S).
-- **Linux:** runs on **Vulkan** via `burn` + `wgpu`. The optional `scargo` alias wraps Cargo in `systemd-run` so builds keep desktop memory bounded.
-- **macOS (Apple Silicon):** runs on **Metal** automatically via `burn` + `wgpu`. Use plain `cargo` (no `scargo`/`systemd-run` or `--features rocm`); voice playback uses `afplay`; install `ffmpeg` (e.g. `brew install ffmpeg`) only if using `--mic` or `--cam`. (Windows remains untested.)
+No CUDA or ROCm required: `burn` + `wgpu` runs on **Vulkan** (Linux) or **Metal** (macOS). Developed on AMD Strix Halo (Radeon 8060S); also verified on Apple M1 (16 GB). Windows is untested.
 
-> **No data or weights are shipped.** `data/` (datasets, `.bpk` checkpoints, sessions) is git-ignored. `eval`, `chat`, `daemon` and `ui` need trained checkpoints and a session under `data/`. See [Bootstrapping from scratch](#bootstrapping-from-scratch). Step 1 below needs no data.
+> **No data or weights are shipped.** `data/` (datasets, `.bpk` checkpoints, sessions) is git-ignored. Steps 1–2 need no data. Steps 3–5 need trained checkpoints and a session under `data/`: see [Bootstrapping from scratch](#bootstrapping-from-scratch).
+
+Run every block from the repository root.
+
+### Linux
+
+**1. Install prerequisites** (Rust via rustup, `uv` for the data scripts). You also need a Vulkan driver (Mesa RADV/ANV or your vendor's); `vulkaninfo --summary` should list your GPU.
 
 ```bash
-# Optional helper for memory-capped Cargo builds/runs on Linux
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+. "$HOME/.cargo/env"
+rustup update stable
+curl -LsSf https://astral.sh/uv/install.sh | sh
+. "$HOME/.local/bin/env"
 alias scargo='systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo'
+```
 
-# 1. Verify tests & GPU compute
+`scargo` caps Cargo's memory so builds don't freeze the desktop. Redefine it in each new shell, or add the `alias` line to `~/.bashrc`.
+
+**2. Verify tests & GPU compute**
+
+```bash
 scargo test --workspace -- --test-threads=1
 scargo run --release -p neuroaxis-cli -- doctor
+```
 
-# 2. Download held-out eval data & run the leak-free comparative scorecard
+**3. Download held-out eval data & run the leak-free scorecard.** The first run also fetches the full dataset cache (COCO, Wikipedia, Flickr30k, …): many GB.
+
+```bash
 bash scripts/download_eval_data.sh
 scargo run --release -p neuroaxis-cli -- eval --session data/sessions/live
+```
 
-# 3. Interactive chat, daemon, zero-GPU web cockpit, or grouped CLI (`train` / `bench` / `memory` / `demo`)
+**4. Chat, daemon, web cockpit and inspector.** `--help` lists the grouped CLI (`train` / `bench` / `memory` / `demo`). The `ui` endpoint also serves OpenAI-compatible `POST /v1/chat/completions` and `POST /v1/embeddings`.
+
+```bash
 scargo run --release -p neuroaxis-cli -- --help
 scargo run --release -p neuroaxis-cli -- chat
+```
+
+Daemon, then (in two more terminals) the web cockpit at <http://127.0.0.1:7878> and the visual EEG inspector:
+
+```bash
 scargo run --release -p neuroaxis-cli -- daemon --curriculum --session data/sessions/live --socket data/sessions/live/neuroaxis.sock
+```
+
+```bash
 scargo run --release -p neuroaxis-cli -- ui --socket data/sessions/live/neuroaxis.sock --bind 127.0.0.1:7878
-# (the `ui` endpoint also serves OpenAI-compatible POST /v1/chat/completions and POST /v1/embeddings)
+```
 
-# 4. Visual EEG Inspector (standalone or attached to daemon)
+```bash
 scargo run --release -p neuroaxis-inspector -- --attach data/sessions/live/neuroaxis.sock
+```
 
-# 5. Optional 3D MuJoCo Physics-to-Language Playground
+**5. Optional: 3D MuJoCo physics-to-language playground** (x86_64 only)
+
+```bash
 bash scripts/download_mujoco.sh
-MUJOCO_DYNAMIC_LINK_DIR=$PWD/data/cache/mujoco/mujoco-3.17.0/lib \
-LD_LIBRARY_PATH=$PWD/data/cache/mujoco/mujoco-3.17.0/lib \
-  scargo run --release -p neuroaxis-mujoco --features mujoco -- playground-demo
+export MUJOCO_DYNAMIC_LINK_DIR="$PWD/data/cache/mujoco/mujoco-3.17.0/lib"
+export LD_LIBRARY_PATH="$MUJOCO_DYNAMIC_LINK_DIR:${LD_LIBRARY_PATH:-}"
+scargo run --release -p neuroaxis-mujoco --features mujoco -- playground-demo
+```
+
+### macOS (Apple Silicon)
+
+**1. Install prerequisites** (Xcode command-line tools, Rust via rustup, `uv` via [Homebrew](https://brew.sh)). If `xcode-select` opens an installer, let it finish before continuing; if it says the tools are already installed, ignore the message. Metal is selected automatically; voice playback uses `afplay`. Add `ffmpeg` to the `brew install` line only if you use `--mic` or `--cam`.
+
+```bash
+xcode-select --install
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+. "$HOME/.cargo/env"
+rustup update stable
+brew install uv
+```
+
+**2. Verify tests & GPU compute.** `TMPDIR=/tmp` keeps test socket paths under the macOS 104-byte limit. The first release build takes about 12 minutes on an M1.
+
+```bash
+TMPDIR=/tmp cargo test --workspace -- --test-threads=1
+cargo run --release -p neuroaxis-cli -- doctor
+```
+
+**3. Download held-out eval data & run the leak-free scorecard.** The first run also fetches the full dataset cache (COCO, Wikipedia, Flickr30k, …): many GB.
+
+```bash
+bash scripts/download_eval_data.sh
+cargo run --release -p neuroaxis-cli -- eval --session data/sessions/live
+```
+
+**4. Chat, daemon, web cockpit and inspector.** `--help` lists the grouped CLI (`train` / `bench` / `memory` / `demo`). The `ui` endpoint also serves OpenAI-compatible `POST /v1/chat/completions` and `POST /v1/embeddings`.
+
+```bash
+cargo run --release -p neuroaxis-cli -- --help
+cargo run --release -p neuroaxis-cli -- chat
+```
+
+Daemon, then (in two more terminals) the web cockpit at <http://127.0.0.1:7878> and the visual EEG inspector:
+
+```bash
+cargo run --release -p neuroaxis-cli -- daemon --curriculum --session data/sessions/live --socket data/sessions/live/neuroaxis.sock
+```
+
+```bash
+cargo run --release -p neuroaxis-cli -- ui --socket data/sessions/live/neuroaxis.sock --bind 127.0.0.1:7878
+```
+
+```bash
+cargo run --release -p neuroaxis-inspector -- --attach data/sessions/live/neuroaxis.sock
+```
+
+**5. Optional: 3D MuJoCo physics-to-language playground**
+
+```bash
+bash scripts/download_mujoco.sh
+export MUJOCO_DYNAMIC_LINK_DIR="$PWD/data/cache/mujoco/mujoco-3.17.0/mujoco.framework"
+export DYLD_FRAMEWORK_PATH="$PWD/data/cache/mujoco/mujoco-3.17.0:${DYLD_FRAMEWORK_PATH:-}"
+export DYLD_LIBRARY_PATH="$MUJOCO_DYNAMIC_LINK_DIR:${DYLD_LIBRARY_PATH:-}"
+cargo run --release -p neuroaxis-mujoco --features mujoco -- playground-demo
 ```
 
 ---
