@@ -225,3 +225,14 @@
   - `crates/neuroaxis-workspace/src/engine.rs` & `runtime.rs`: added `resource_pressure_ema: f32` (`alpha = 0.25`) with `set_resource_pressure` / `resource_pressure` and internal `RuntimeCommand::SetResourcePressure(f32)` (zero breaking IPC changes).
   - `crates/neuroaxis-workspace/src/daemon.rs`: `sync_daemon_system1_and_nmis` computes and feeds live `resource_pressure` from `mean_step_ms`, `vram_mib`, `read_process_rss_mib()`, and `pending_jobs`; existing `select_affective_study_job_index` pauses study jobs when `overload_pain > 0.25 || fatigue > 0.82`.
 - **Verification:** `clippy --offline --workspace --all-targets -- -D warnings` clean; new tests `m68_resource_pressure_raises_fatigue_and_overload_without_starving_sleep` (incl. `5,000`-epoch soak), `m68_affect_signals_serde_default_backwards_compatible`, and `m68_synthetic_oom_pressure_defers_study_job` PASS; all affect causal-isolation tests and full workspace suite verified.
+
+### `D-074` — `M82` Latent Imagination Replay ("Dreaming") during Sleep (2026-12-20)
+- **Literature (`docs/REFERENCES.md` `R-075`, `R-188`, `R-189`, `R-213`, `R-214`):**
+  - `R-213` (*Latent Replay*, Pellegrini et al., IROS 2020, `arXiv:1912.01100`): replays compact latent activations for low-memory continual learning.
+  - `R-214` (*DreamerV3*, Hafner et al., *Nature* 2025, `arXiv:2301.04104`): world-model latent imagination rollouts; contrasted with continuous `512d` `JEPA-2 Core v3` + epistemic-dispersion filtering and the `R-075` `<= 50%` imagined floor.
+- **Implementation (`crates/neuroaxis-workspace/src/plasticity.rs`, zero new `.bpk`, zero `WorldEpisode` churn):**
+  - Added additive `#[serde(default)]` fields on `SleepPlasticityConfig` (`dream_replay_enabled: true`, `max_dream_ratio: 0.35`, `max_dream_dispersion: 0.85`) and `NeuralPlasticityStats` (`dream_windows_accepted`, `dream_windows_rejected_dispersion`).
+  - Added `DreamReplayWindow { episode: WorldEpisode, is_imagination: bool, mean_dispersion: f32 }` and `synthesize_dream_jepa_windows(...)`, running strictly under `without_autodiff()` on the detached `teacher` `WorkspaceModel`.
+  - Hard-caps dreamed windows at `max_dreams.min(seed_eps.len())` (`<= 50%` imagined floor, `R-075`), rejects non-finite or high-dispersion rollouts (`mean_dispersion > max_dream_dispersion`), and tags every accepted window `is_imagination: true` (`M67`).
+  - Wired into `consolidate_jepa`: dreamed windows participate in the BPTT training batch alongside real live windows (with zero-initialized slots), while `AssociativeMemory`, `pending_jepa_windows`, `base_jepa_anchors`, and `promoted_jepa_anchors` strictly receive **real** episodes only.
+- **Verification:** `clippy --offline --workspace --all-targets -- -D warnings` clean; `m82_dream_replay_enforces_real_data_floor_and_m67_quarantine` and `m82_dream_replay_ab_zero_rollbacks_and_no_memory_leak` PASS (`0.21s`); full workspace suite verified (`0` regressions).

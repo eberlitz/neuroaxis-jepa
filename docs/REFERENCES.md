@@ -1,4 +1,4 @@
-# `neuroaxis` — Verified Paper Reference Registry (`R-001`–`R-212`)
+# `neuroaxis` — Verified Paper Reference Registry (`R-001`–`R-214`)
 
 > Extracted from [`docs/JOURNAL.md`](JOURNAL.md) to keep the active lab notebook lean. Counterpoint papers are explicitly tagged `[counterpoint]`.
 
@@ -218,3 +218,5 @@ Status: `✅` = verified peer-reviewed publication or verified arXiv preprint. C
 | R-210 | Interoception as modeling, allostasis as control (Sennesh, Theriault, Brooks, van de Meent, Barrett & Quigley) | *Biological Psychology* 167, 108242 (`doi:10.1016/j.biopsycho.2021.108242`, 2022) | ✅ | Formalizes interoception as predictive internal-state modeling and allostasis as proactive resource regulation (`M68`) |
 | R-211 | Homeostatic reinforcement learning for integrating reward collection and physiological stability (Keramati & Gutkin) | *eLife* 3, e04811 (`doi:10.7554/eLife.04811`, 2014) | ✅ | Convex homeostatic drive minimization around viability setpoints (`M32`, `M68`) |
 | R-212 | Interoceptive Attention as Dynamic Homeostatic Prioritization in a Foraging Agent (Grimbly et al.) | arXiv:2608.04232 (2026) | ✅ | Fixed interoceptive-precision budget under competing internal channels; motivates low-overhead EMA resource telemetry (`M68`) |
+| R-213 | Latent Replay for Real-Time Continual Learning (Pellegrini, Graffieti, Lomonaco & Maltoni) | IROS 2020 (`arXiv:1912.01100`) | ✅ | Replaying compact latent activations instead of raw inputs for low-memory continual learning (`M82`) |
+| R-214 | Mastering Diverse Domains through World Models — DreamerV3 (Hafner, Pasukonis, Ba & Lillicrap) | *Nature* 2025 (`arXiv:2301.04104`) | ✅ | World-model latent imagination rollouts; contrasted with continuous `512d` `JEPA-2 Core v3` + epistemic-dispersion filtering and `R-075` `<= 50%` imagined floor (`M82`) |

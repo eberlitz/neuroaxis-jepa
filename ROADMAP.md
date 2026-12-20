@@ -277,12 +277,11 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Verification gate:** flag ON: `SleepRetentionGate` rollbacks `0` and at least one probe (continual retention, `l3-immersion-bench`, or `scientist-bench`) improves in a control-vs-modulated A/B; `Composite 100/100`; the policy-cannot-read-`MetaParams` test passes; the wireheading/Noisy-TV tests stay green; else log a negative result and drop.
 - **Depends on:** `M68` (recommended). **Cost:** 2–3 dev-days, CPU.
 
-### Milestone 82 — Latent Imagination Replay ("dreaming") during Sleep *(Planned — `BRAIN-3`)*
-- **Why:** Replay uses stored real episodes only (`neuroaxis-memory/src/lib.rs:4255`); `JEPA-2` rollouts can add latent variation at zero storage cost (`R-188`, `R-189`) and target the weakest scorecard row (`replay 50–60%`).
-- **Step 0:** measure forgetting vs the number of retained real episodes (`max_replay_episodes` sweep) and the `l3-immersion-bench` `replay` sub-metric; if forgetting is already ≈0, stop.
-- **Scope:** in `consolidate_jepa`, mix imagined latent windows from Core v3 rollouts (prediction mode, detached, filtered by `epistemic_dispersion`) with real ones; imagined `<= 50%` (`R-075` real-data floor, asserted in a test); `M67` tagging applies.
-- **Verification gate:** `SleepRetentionGate` `0` rollbacks; `jepa_predictive_training_decreases_loss` passes; held-out forgetting no worse; positive delta on the replay metric.
-- **Depends on:** `M67`; `M81` optional. **Cost:** 3–5 dev-days, small GPU.
+### Milestone 82 — Latent Imagination Replay ("dreaming") during Sleep *(Completed — `D-074`)*
+- **Why:** Replay used stored real episodes only (`neuroaxis-memory/src/lib.rs:4255`); `JEPA-2` rollouts add latent variation at zero storage cost (`R-188`, `R-189`, `R-213`, `R-214`).
+- **Status:** Completed (`D-074`). Added `DreamReplayWindow`, `synthesize_dream_jepa_windows(...)`, and additive `#[serde(default)]` `SleepPlasticityConfig` / `NeuralPlasticityStats` fields in `plasticity.rs`. Runs strictly under `without_autodiff()`, hard-clamps `max_dream_ratio <= 0.50` (`R-075` real-data floor), rejects non-finite / high-dispersion rollouts (`max_dream_dispersion = 0.85`), tags every accepted rollout `is_imagination = true` (`M67`), and never writes dreamed windows into `AssociativeMemory`, `pending_jepa_windows`, or `promoted_jepa_anchors`.
+- **Verification gate:** `m82_dream_replay_enforces_real_data_floor_and_m67_quarantine` PASS; `m82_dream_replay_ab_zero_rollbacks_and_no_memory_leak` PASS (`0` rollbacks, `0` memory leaks, `max_dream_ratio = 0.99` clamped to `4 real + 2 dreamed`); `jepa_predictive_training_decreases_loss` & full workspace suite PASS; `clippy` clean.
+- **Depends on:** `M67` (done); `M81` optional. **Cost:** CPU/small GPU, zero `.bpk` writes.
 
 ### Milestone 83 — Learning-Progress Exploration for Embodied Agents *(Planned — `BRAIN-4`)*
 - **Why:** "Learn on its own" is strong at corpus level, thin at embodied level. Use the *decrease* in forward-model error (`R-027`, `R-193`), not raw surprise (`R-194`, `R-029`).

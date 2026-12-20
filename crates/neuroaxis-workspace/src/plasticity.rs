@@ -62,6 +62,15 @@ fn default_lambda_jepa_sigreg() -> f32 {
 fn default_lambda_jepa_temporal() -> f32 {
     0.15
 }
+fn default_dream_replay_enabled() -> bool {
+    true
+}
+fn default_max_dream_ratio() -> f32 {
+    0.35
+}
+fn default_max_dream_dispersion() -> f32 {
+    0.85
+}
 
 /// Hyperparameters controlling mixed-replay neural consolidation during offline sleep.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +110,15 @@ pub struct SleepPlasticityConfig {
     pub min_perceptual_anchor_retention: f32,
     #[serde(default = "default_max_perceptual_drift")]
     pub max_perceptual_drift: f32,
+    /// Enable detached latent imagination replay ("dreaming") during `consolidate_jepa` (`M82`).
+    #[serde(default = "default_dream_replay_enabled")]
+    pub dream_replay_enabled: bool,
+    /// Target ratio of imagined windows relative to real live windows (hard-clamped `<= 0.50` per `R-075`).
+    #[serde(default = "default_max_dream_ratio")]
+    pub max_dream_ratio: f32,
+    /// Maximum mean epistemic dispersion allowed for a dream rollout window to enter replay (`M82`).
+    #[serde(default = "default_max_dream_dispersion")]
+    pub max_dream_dispersion: f32,
 }
 
 impl Default for SleepPlasticityConfig {
@@ -132,6 +150,9 @@ impl Default for SleepPlasticityConfig {
             lambda_perceptual_contrast: default_lambda_perceptual_contrast(),
             min_perceptual_anchor_retention: default_min_perceptual_anchor_retention(),
             max_perceptual_drift: default_max_perceptual_drift(),
+            dream_replay_enabled: default_dream_replay_enabled(),
+            max_dream_ratio: default_max_dream_ratio(),
+            max_dream_dispersion: default_max_dream_dispersion(),
         }
     }
 }
@@ -170,6 +191,140 @@ pub struct NeuralPlasticityStats {
     pub pending_perceptual_samples: usize,
     #[serde(default)]
     pub last_perceptual_retention: Option<f32>,
+    #[serde(default)]
+    pub dream_windows_accepted: u64,
+    #[serde(default)]
+    pub dream_windows_rejected_dispersion: u64,
+}
+
+/// Detached latent imagination replay window tagged for `M67` quarantine (`M82`, `R-188`, `R-213`).
+#[derive(Debug, Clone)]
+pub struct DreamReplayWindow {
+    pub episode: WorldEpisode,
+    /// Always `true` for synthesized rollouts; never written to `AssociativeMemory` or anchors.
+    pub is_imagination: bool,
+    pub mean_dispersion: f32,
+}
+
+/// Synthesizes detached open-loop latent imagination windows from real seed episodes (`M82`,
+/// `R-075`, `R-188`, `R-213`, `R-214`). Runs strictly under `without_autodiff()`, hard-caps output
+/// at `max_dreams.min(seed_eps.len())` (`<= 50%` imagined ratio), filters out non-finite or
+/// high-dispersion rollouts, and tags every accepted window `is_imagination = true` (`M67`).
+pub fn synthesize_dream_jepa_windows(
+    teacher: &WorkspaceModel,
+    ws_cfg: &WorkspaceConfig,
+    seed_eps: &[WorldEpisode],
+    max_dreams: usize,
+    win_len: usize,
+    max_dispersion: f32,
+    device: &Device,
+) -> (Vec<DreamReplayWindow>, usize) {
+    let cap = max_dreams.min(seed_eps.len());
+    if cap == 0 || win_len < 2 {
+        return (Vec::new(), 0);
+    }
+    let infer_dev = device.clone().without_autodiff();
+    let d = ws_cfg.dim.max(1);
+    let k = ws_cfg.num_slots.max(1);
+    let mut accepted = Vec::with_capacity(cap);
+    let mut rejected = 0usize;
+
+    for seed in seed_eps.iter().take(cap) {
+        let Some(first_sen) = seed.sensory_vecs.first() else {
+            continue;
+        };
+        let Some(first_mem) = seed.memory_vecs.first() else {
+            continue;
+        };
+        if first_sen.len() != d || first_mem.len() != d {
+            continue;
+        }
+        let mut cur_sen = l2_normalize(first_sen);
+        let cur_mem = l2_normalize(first_mem);
+        let first_ctx = seed
+            .context_targets
+            .first()
+            .filter(|v| v.len() == d)
+            .cloned()
+            .unwrap_or_else(|| vec![0.0; d]);
+        let mut slots = Tensor::<3>::zeros([1, k, d], &infer_dev);
+        let mut sensory_vecs = Vec::with_capacity(win_len);
+        let mut memory_vecs = Vec::with_capacity(win_len);
+        let mut context_targets = Vec::with_capacity(win_len);
+        let mut next_active_mask = Vec::with_capacity(win_len.saturating_sub(1));
+        let mut disp_sum = 0.0_f32;
+        let mut ok = true;
+
+        sensory_vecs.push(cur_sen.clone());
+        memory_vecs.push(cur_mem.clone());
+        context_targets.push(first_ctx);
+
+        for _ in 0..(win_len - 1) {
+            let sen_t = Tensor::<2>::from_data(
+                burn::tensor::TensorData::new(cur_sen.clone(), [1, d]),
+                &infer_dev,
+            );
+            let mem_t = Tensor::<2>::from_data(
+                burn::tensor::TensorData::new(cur_mem.clone(), [1, d]),
+                &infer_dev,
+            );
+            let out = teacher.forward_step_batched(slots, sen_t, mem_t);
+            slots = out.next_slots;
+            let disp_v = out
+                .epistemic_dispersion
+                .try_into_data()
+                .ok()
+                .and_then(|dt| dt.try_to_vec::<f32>().ok())
+                .and_then(|v| v.first().copied())
+                .unwrap_or(f32::INFINITY);
+            let pred_v = out
+                .pred_next
+                .try_into_data()
+                .ok()
+                .and_then(|dt| dt.try_to_vec::<f32>().ok())
+                .unwrap_or_default();
+            let ctx_v = out
+                .context_state
+                .try_into_data()
+                .ok()
+                .and_then(|dt| dt.try_to_vec::<f32>().ok())
+                .unwrap_or_default();
+            if !disp_v.is_finite()
+                || pred_v.len() != d
+                || ctx_v.len() != d
+                || !pred_v.iter().all(|v| v.is_finite())
+                || !ctx_v.iter().all(|v| v.is_finite())
+            {
+                ok = false;
+                break;
+            }
+            disp_sum += disp_v.max(0.0);
+            cur_sen = l2_normalize(&pred_v);
+            sensory_vecs.push(cur_sen.clone());
+            memory_vecs.push(cur_mem.clone());
+            context_targets.push(l2_normalize(&ctx_v));
+            next_active_mask.push(true);
+        }
+
+        let mean_disp = disp_sum / ((win_len - 1).max(1) as f32);
+        if !ok || !mean_disp.is_finite() || mean_disp > max_dispersion {
+            rejected += 1;
+            continue;
+        }
+        accepted.push(DreamReplayWindow {
+            episode: WorldEpisode {
+                sensory_vecs,
+                sensory_entities: Vec::new(),
+                memory_vecs,
+                context_targets,
+                next_active_mask,
+                action_conds: Vec::new(),
+            },
+            is_imagination: true,
+            mean_dispersion: mean_disp,
+        });
+    }
+    (accepted, rejected)
 }
 
 #[derive(Debug, Clone)]
@@ -239,6 +394,8 @@ pub struct SleepPlasticityEngine {
     perceptual_updates: u64,
     perceptual_rollbacks: u64,
     last_perceptual_retention: Option<f32>,
+    dream_windows_accepted: u64,
+    dream_windows_rejected_dispersion: u64,
 }
 
 impl SleepPlasticityEngine {
@@ -272,6 +429,8 @@ impl SleepPlasticityEngine {
             perceptual_updates: 0,
             perceptual_rollbacks: 0,
             last_perceptual_retention: None,
+            dream_windows_accepted: 0,
+            dream_windows_rejected_dispersion: 0,
         }
     }
 
@@ -336,6 +495,8 @@ impl SleepPlasticityEngine {
             perceptual_rollbacks: self.perceptual_rollbacks,
             pending_perceptual_samples,
             last_perceptual_retention: self.last_perceptual_retention,
+            dream_windows_accepted: self.dream_windows_accepted,
+            dream_windows_rejected_dispersion: self.dream_windows_rejected_dispersion,
         }
     }
 
@@ -1753,6 +1914,39 @@ impl SleepPlasticityEngine {
         let train_device = device.clone().autodiff();
         let teacher = model.clone().valid().to_device(&infer_device);
 
+        // M82: synthesize detached latent imagination windows (<= 50% imagined floor, R-075;
+        // tagged is_imagination=true per M67; never pushed to memory or promoted anchors).
+        let dream_windows: Vec<DreamReplayWindow> = if self.config.dream_replay_enabled {
+            let max_ratio = self.config.max_dream_ratio.clamp(0.0, 0.50);
+            let max_dreams = ((live_eps.len() as f32) * max_ratio).floor() as usize;
+            let (accepted, rejected) = synthesize_dream_jepa_windows(
+                &teacher,
+                ws_cfg,
+                &live_eps,
+                max_dreams,
+                steps + 1,
+                self.config.max_dream_dispersion,
+                &infer_device,
+            );
+            self.dream_windows_accepted =
+                self.dream_windows_accepted.saturating_add(accepted.len() as u64);
+            self.dream_windows_rejected_dispersion = self
+                .dream_windows_rejected_dispersion
+                .saturating_add(rejected as u64);
+            accepted
+        } else {
+            Vec::new()
+        };
+        let mut train_live_eps: Vec<WorldEpisode> =
+            Vec::with_capacity(live_eps.len() + dream_windows.len());
+        train_live_eps.extend(live_eps.iter().cloned());
+        let dream_count = dream_windows.len();
+        for dw in dream_windows {
+            debug_assert!(dw.is_imagination);
+            train_live_eps.push(dw.episode);
+        }
+        let train_live_refs: Vec<&WorldEpisode> = train_live_eps.iter().collect();
+
         // Precompute non-autodiff teacher K-branch predictions, dispersion & context targets across anchors.
         let b_anc = anchor_refs.len();
         let mut teacher_branch_targets: Vec<Tensor<3>> = Vec::with_capacity(steps);
@@ -1833,7 +2027,7 @@ impl SleepPlasticityEngine {
             .with_grad_clipping(Some(GradientClippingConfig::Norm(0.5)))
             .init();
 
-        let b_live = live_refs.len();
+        let b_live = train_live_refs.len();
         let mut init_slots_flat = Vec::with_capacity(b_live * k * d);
         for (_, slot_opt) in &live_items {
             if let Some(s) = slot_opt.as_ref().filter(|v| v.len() == k * d) {
@@ -1841,6 +2035,9 @@ impl SleepPlasticityEngine {
             } else {
                 init_slots_flat.extend(std::iter::repeat_n(0.0f32, k * d));
             }
+        }
+        for _ in 0..dream_count {
+            init_slots_flat.extend(std::iter::repeat_n(0.0f32, k * d));
         }
         let live_init_slots = Tensor::<3>::from_data(
             burn::tensor::TensorData::new(init_slots_flat, [b_live, k, d]),
@@ -1900,7 +2097,7 @@ impl SleepPlasticityEngine {
             let live_slots = live_init_slots.clone();
             let (live_total, live_pred, _, _, _, _, _) = unroll_bptt_chunk(
                 &cand,
-                &live_refs,
+                &train_live_refs,
                 live_slots,
                 0,
                 steps,
@@ -3058,5 +3255,125 @@ mod tests {
         assert!(report.mean_anchor_drift <= 0.12, "drift={}", report.mean_anchor_drift);
         assert!(report.anchor_retention >= 0.95, "retention={}", report.anchor_retention);
         assert!(report.loss_after <= report.loss_before + 1e-4);
+    }
+
+    #[test]
+    fn m82_dream_replay_enforces_real_data_floor_and_m67_quarantine() {
+        let device = Device::flex();
+        let dim = 32usize;
+        let ws_cfg = WorkspaceConfig {
+            num_slots: 4,
+            dim,
+            ..Default::default()
+        };
+        let model = WorkspaceModel::new(&ws_cfg, &device);
+        let seeds: Vec<WorldEpisode> = (0..4)
+            .map(|i| WorldEpisode {
+                sensory_vecs: (0..5)
+                    .map(|t| deterministic_unit_vec(100 + i * 10 + t, dim))
+                    .collect(),
+                sensory_entities: Vec::new(),
+                memory_vecs: (0..5)
+                    .map(|t| deterministic_unit_vec(200 + i * 10 + t, dim))
+                    .collect(),
+                context_targets: (0..5)
+                    .map(|t| deterministic_unit_vec(300 + i * 10 + t, dim))
+                    .collect(),
+                next_active_mask: vec![true; 4],
+                action_conds: Vec::new(),
+            })
+            .collect();
+
+        // Requesting more dreams than real seeds must still be hard-capped to <= seed_eps.len() (R-075).
+        let (accepted, rejected) =
+            synthesize_dream_jepa_windows(&model, &ws_cfg, &seeds, 99, 5, 10.0, &device);
+        assert_eq!(rejected, 0);
+        assert!(
+            !accepted.is_empty() && accepted.len() <= seeds.len(),
+            "expected 1..={} dream windows, got {}",
+            seeds.len(),
+            accepted.len()
+        );
+        for dw in &accepted {
+            assert!(dw.is_imagination, "M67 violation: dream window must be tagged is_imagination");
+            assert_eq!(dw.episode.sensory_vecs.len(), 5);
+            assert!(dw.mean_dispersion.is_finite());
+        }
+
+        // Strict dispersion threshold (0.0) must reject uncertain rollouts.
+        let (acc_zero, rej_zero) =
+            synthesize_dream_jepa_windows(&model, &ws_cfg, &seeds, 4, 5, 0.0, &device);
+        assert!(acc_zero.is_empty() && rej_zero == 4, "acc={} rej={}", acc_zero.len(), rej_zero);
+    }
+
+    #[test]
+    fn m82_dream_replay_ab_zero_rollbacks_and_no_memory_leak() {
+        let device = Device::flex();
+        let dim = 32usize;
+        let ws_cfg = WorkspaceConfig {
+            num_slots: 4,
+            dim,
+            ..Default::default()
+        };
+        let make_ep = |seed: u64| WorldEpisode {
+            sensory_vecs: (0..6)
+                .map(|t| deterministic_unit_vec(seed + t, dim))
+                .collect(),
+            sensory_entities: Vec::new(),
+            memory_vecs: (0..6)
+                .map(|t| deterministic_unit_vec(seed + 100 + t, dim))
+                .collect(),
+            context_targets: (0..6)
+                .map(|t| deterministic_unit_vec(seed + 200 + t, dim))
+                .collect(),
+            next_active_mask: vec![true; 5],
+            action_conds: Vec::new(),
+        };
+
+        let mem_base = neuroaxis_memory::seed_english_lexicon(dim);
+        let init_eps_count = mem_base.episode_count();
+
+        let cfg_off = SleepPlasticityConfig {
+            dream_replay_enabled: false,
+            jepa_steps: 2,
+            ..Default::default()
+        };
+        let mut eng_off = SleepPlasticityEngine::new(dim, cfg_off);
+        let mut m_off = WorkspaceModel::new(&ws_cfg, &device);
+        for i in 0..4u64 {
+            eng_off.pending_jepa_windows.push_back((make_ep(i * 10), None, 0.9));
+        }
+        let res_off = eng_off
+            .consolidate_jepa(&mut m_off, &ws_cfg, &mem_base, &device)
+            .expect("consolidate off");
+        assert!(res_off.is_some());
+        assert_eq!(eng_off.stats().jepa_rollbacks, 0);
+        assert_eq!(eng_off.stats().dream_windows_accepted, 0);
+
+        let cfg_on = SleepPlasticityConfig {
+            dream_replay_enabled: true,
+            max_dream_ratio: 0.99, // must clamp to <= 0.50
+            max_dream_dispersion: 10.0,
+            jepa_steps: 2,
+            ..Default::default()
+        };
+        let mut eng_on = SleepPlasticityEngine::new(dim, cfg_on);
+        let mut m_on = WorkspaceModel::new(&ws_cfg, &device);
+        for i in 0..4u64 {
+            eng_on.pending_jepa_windows.push_back((make_ep(i * 10), None, 0.9));
+        }
+        let res_on = eng_on
+            .consolidate_jepa(&mut m_on, &ws_cfg, &mem_base, &device)
+            .expect("consolidate on");
+        let (batch_n, loss_b, loss_a) = res_on.expect("some on");
+        assert!(loss_b.is_finite() && loss_a.is_finite());
+        assert!(
+            batch_n == 6,
+            "expected 4 real + 2 dreamed (clamped 0.50), got {batch_n}"
+        );
+        assert_eq!(eng_on.stats().jepa_rollbacks, 0);
+        assert_eq!(eng_on.stats().dream_windows_accepted, 2);
+        assert_eq!(mem_base.episode_count(), init_eps_count);
+        assert!(eng_on.promoted_jepa_anchors.len() <= 2);
     }
 }
