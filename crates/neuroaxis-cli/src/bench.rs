@@ -3234,19 +3234,45 @@ pub(crate) fn run_m66_bench_cli(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("failed loading vision_encoder: {e}"))?;
     let vis_bytes_before = fs::read(&vis_ckpt).map_err(|e| format!("read vis ckpt: {e}"))?;
 
+    // ImageNet/CLIP normalization used by NeuralVisionEncoder (must match neural_encoders.rs).
+    const IMG_MEAN: [f32; 3] = [0.481, 0.458, 0.408];
+    const IMG_STD: [f32; 3] = [0.268, 0.261, 0.276];
+    let norm_01_to_enc = |chw_01: &[f32]| -> Vec<f32> {
+        let area = VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        let mut out = vec![0.0_f32; 3 * area];
+        for c in 0..3 {
+            let base = c * area;
+            for i in 0..area {
+                out[base + i] = (chw_01[base + i] - IMG_MEAN[c]) / IMG_STD[c];
+            }
+        }
+        out
+    };
+    let enc_to_01 = |chw_enc: &[f32]| -> Vec<f32> {
+        let area = VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        let mut out = vec![0.0_f32; 3 * area];
+        for c in 0..3 {
+            let base = c * area;
+            for i in 0..area {
+                out[base + i] = (chw_enc[base + i] * IMG_STD[c] + IMG_MEAN[c]).clamp(0.0, 1.0);
+            }
+        }
+        out
+    };
+
     // Helper: encode a slice of `[0, 1]` CHW frames through the frozen encoder, returning
     // `(z_512_rows, spatial_8x8_rows)`.
     type EncodedBank = (Vec<Vec<f32>>, Vec<Vec<f32>>);
-    let encode_frames = |chws: &[Vec<f32>]| -> Result<EncodedBank, String> {
-        let mut zs = Vec::with_capacity(chws.len());
-        let mut sps = Vec::with_capacity(chws.len());
+    let encode_frames = |chws_01: &[Vec<f32>]| -> Result<EncodedBank, String> {
+        let mut zs = Vec::with_capacity(chws_01.len());
+        let mut sps = Vec::with_capacity(chws_01.len());
         let sp_stride =
             IMAGINATION_SPATIAL_CHANNELS * IMAGINATION_SPATIAL_SIZE * IMAGINATION_SPATIAL_SIZE;
-        for chunk in chws.chunks(32) {
+        for chunk in chws_01.chunks(32) {
             let b = chunk.len();
             let mut flat = Vec::with_capacity(b * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE);
             for f in chunk {
-                flat.extend_from_slice(f);
+                flat.extend_from_slice(&norm_01_to_enc(f));
             }
             let x = burn::tensor::Tensor::<4>::from_data(
                 burn::tensor::TensorData::new(flat, [b, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE]),
@@ -3386,26 +3412,27 @@ pub(crate) fn run_m66_bench_cli(args: &[String]) -> Result<(), String> {
         Ok(reports)
     };
 
-    // Bank 1: held-out COCO val2017
+    // Bank 1: held-out COCO val2017 (`load_coco_dir` puts 1/5 of loaded images into `ds.test`).
     let coco_dir = neuroaxis_ingest::resolve_eval_coco_dir(&data_root);
-    let coco_chws: Vec<Vec<f32>> = CocoValDataset::load_coco_dir(&coco_dir, max_coco.max(100))
+    let coco_load_cap = max_coco.saturating_mul(5).max(500);
+    let coco_chws: Vec<Vec<f32>> = CocoValDataset::load_coco_dir(&coco_dir, coco_load_cap)
         .map(|ds| {
             ds.test
                 .into_iter()
                 .take(max_coco)
-                .map(|r| r.chw)
+                .map(|r| enc_to_01(&r.chw))
                 .collect()
         })
         .unwrap_or_default();
 
-    // Bank 2: deterministic SimWorld2D egocentric views resized/padded via rgb_frame_to_chw
+    // Bank 2: deterministic SimWorld2D egocentric views in `[0, 1]` CHW
     let mut world = SimWorld2D::detour_arena();
     let mut sim_chws = Vec::with_capacity(max_sim);
     for step in 0..max_sim {
         let angle = (step as f32) * (std::f32::consts::TAU / (max_sim.max(1) as f32));
         world.reset_pose(4.0 + 1.5 * angle.cos(), 4.0 + 1.5 * angle.sin(), angle);
         if let Ok(frame) = world.render_egocentric_rgb() {
-            sim_chws.push(rgb_frame_to_chw(&frame));
+            sim_chws.push(enc_to_01(&rgb_frame_to_chw(&frame)));
         }
     }
 

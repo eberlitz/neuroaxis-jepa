@@ -82,6 +82,7 @@ fn dispatch_train(args: &[String]) -> Result<(), String> {
         "rim" => train::run_train_rim(rest),
         "policy" => train::run_train_policy(rest),
         "encoders" => train::run_train_encoders(rest),
+        "imagination" => train::run_train_imagination(rest),
         "vision-bind" => train::run_train_vision_bind_cli(rest),
         "robotics" => train::run_train_robotics(rest),
         "text-encoder" => train::run_train_text_encoder(rest),
@@ -215,6 +216,7 @@ fn print_train_usage() {
     println!("  rim            4 competitive RIM specialists");
     println!("  policy         Active Inference Actor-Critic policy head");
     println!("  encoders       {DEFAULT_CONCEPT_DIM}d Vision (Flickr30k) + Audio (ESC-50/SpeechCmd) + co-align (opt-in --max-cc3m N --max-vg N)");
+    println!("  imagination    M66 detached Rectified-Flow ImaginationRenderer (--arm a|b)");
     println!("  vision-bind    M60 additive Foveated + MotionGatedCanvas + SlotAttention");
     println!("  robotics       M51 anchored V-JEPA + tactile + WorkspaceModel co-training");
     println!("  text-encoder   M41/M50 {DEFAULT_CONCEPT_DIM}d Plane-1 ContextualTextEncoder");
@@ -231,6 +233,7 @@ fn print_bench_usage() {
     println!("USAGE: neuroaxis-cli bench <target> [flags...]");
     println!("  l3            M65 6-probe unsupervised L3 immersion & legacy table retirement");
     println!("  m64           M64 4-probe natural interface (TextVocoder, SpeechStream, NeuralVoice, Cam)");
+    println!("  m66           M66 detached ImaginationRenderer trivial-baseline & Arm A/B benchmark");
     println!("  scientist     M63 active causal EIG experimentation & procedural skill library");
     println!("  tom           M62 Theory of Mind, epistemic vigilance & SelfModel calibration");
     println!("  episodic      M61 hierarchical episodic compression & eviction-cliff recall");

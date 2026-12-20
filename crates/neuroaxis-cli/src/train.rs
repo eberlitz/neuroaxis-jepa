@@ -2733,3 +2733,250 @@ pub(crate) fn run_train_neural_voice_cli(args: &[String]) -> Result<(), String> 
     Ok(())
 }
 
+/// Trains the detached `M66` Rectified-Flow `x`-prediction `ImaginationRenderer`
+/// (`--arm <a|b>`, `--epochs <N>`, `--max-flickr <N>`) against a strictly frozen
+/// `vision_encoder_512d.bpk` (`0` frozen `.bpk` writes, `0` COCO/`data/eval/` reads).
+pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
+    use std::io::Write;
+    use burn::optim::{AdamWConfig, GradientsParams};
+    use burn::tensor::{Tensor, TensorData};
+    use neuroaxis_workspace::{
+        Flickr30kDataset, ImaginationCondArm, ImaginationRenderer, SimWorld2D, rgb_frame_to_u8_hwc,
+    };
+
+    let mut arm = ImaginationCondArm::Plane1PlusSpatialTap;
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "--arm" {
+            let v = args
+                .get(i + 1)
+                .ok_or_else(|| "missing value after --arm (expected 'a' or 'b')".to_string())?;
+            arm = match v.to_ascii_lowercase().as_str() {
+                "a" | "plane1" => ImaginationCondArm::Plane1Only,
+                "b" | "spatial" => ImaginationCondArm::Plane1PlusSpatialTap,
+                other => {
+                    return Err(format!(
+                        "invalid --arm '{other}' (expected 'a' or 'b')"
+                    ));
+                }
+            };
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    let epochs = parse_usize_flag(args, "--epochs", 12)?;
+    let max_flickr = parse_usize_flag(args, "--max-flickr", 6_000)?;
+    let batch_size = 32usize;
+    let lr_max = 3e-4_f64;
+    let lr_min = 3e-5_f64;
+    let weight_decay = 1e-4_f32;
+    let sim_frames = 512usize;
+
+    let data_root = default_data_root();
+    let ckpt_dir = data_root.join("checkpoints");
+    let vis_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
+    if !vis_ckpt.is_file() {
+        return Err(format!(
+            "missing frozen vision checkpoint '{}'",
+            vis_ckpt.display()
+        ));
+    }
+    let out_ckpt = ckpt_dir.join(arm.checkpoint_filename(DEFAULT_CONCEPT_DIM));
+    let datasets_dir = neuroaxis_ingest::resolve_train_dir(&data_root);
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+
+    // 1. Load frozen vision encoder on non-autodiff device and snapshot bytes to guarantee 0 writes.
+    let infer_device = gpu_device.clone().without_autodiff();
+    let vis_enc = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&vis_ckpt)
+        .map_err(|e| format!("failed loading frozen vision_encoder: {e}"))?;
+    let vis_bytes_before = fs::read(&vis_ckpt).map_err(|e| format!("read vis ckpt: {e}"))?;
+
+    // 2. Load real training frames strictly from train splits (ZERO COCO / ZERO data/eval/).
+    println!(
+        "=== M66: Loading Flickr30k train (max={max_flickr}) + SimWorld2D::default_arena ({sim_frames}) ==="
+    );
+    let fl = Flickr30kDataset::load(&datasets_dir, max_flickr, 0, 0)
+        .map_err(|e| format!("Flickr30k train load failed: {e}"))?;
+    let mut frames_u8: Vec<Vec<u8>> = Vec::with_capacity(fl.train.len() + sim_frames);
+    let flickr_count = fl.train.len();
+    for rec in fl.train {
+        frames_u8.push(rec.rgb_u8);
+    }
+
+    let mut world = SimWorld2D::default_arena();
+    let mut sim_loaded = 0usize;
+    for step in 0..sim_frames {
+        let frac = (step as f32) / (sim_frames.max(1) as f32);
+        let angle = (step as f32) * 0.37;
+        let radius = 1.0 + 2.2 * frac;
+        let x = (4.0 + radius * angle.cos()).clamp(1.2, 6.8);
+        let y = (4.0 + radius * angle.sin()).clamp(1.2, 6.8);
+        world.reset_pose(x, y, angle * 1.7);
+        if let Ok(frame) = world.render_egocentric_rgb() {
+            frames_u8.push(rgb_frame_to_u8_hwc(&frame));
+            sim_loaded += 1;
+        }
+    }
+    let total_samples = frames_u8.len();
+    if total_samples < batch_size {
+        return Err(format!(
+            "too few training frames ({total_samples} < batch_size {batch_size})"
+        ));
+    }
+    println!(
+        "Loaded {total_samples} train frames ({flickr_count} Flickr30k train + {sim_loaded} SimWorld2D default_arena)."
+    );
+
+    // 3. Initialize detached ImaginationRenderer on autodiff device.
+    let train_device = gpu_device.clone().autodiff();
+    train_device.seed(66);
+    let mut model = ImaginationRenderer::new(DEFAULT_CONCEPT_DIM, arm, &train_device);
+    let params = model.num_params();
+    let mut optim = AdamWConfig::new()
+        .with_weight_decay(weight_decay)
+        .init();
+    println!(
+        "=== M66: Training {} ({params} params, {epochs} epochs, bs={batch_size}) -> {} ===",
+        arm.as_str(),
+        out_ckpt.display()
+    );
+
+    let area = VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+    let img_stride = 3 * area;
+    let use_spatial = matches!(arm, ImaginationCondArm::Plane1PlusSpatialTap);
+    let inv255 = 1.0_f32 / 255.0;
+
+    let mut enc_flat = Vec::with_capacity(batch_size * img_stride);
+    let mut tgt_flat = Vec::with_capacity(batch_size * img_stride);
+    let mut indices: Vec<usize> = (0..total_samples).collect();
+    let t_total = Instant::now();
+
+    for epoch in 0..epochs {
+        let t_ep = Instant::now();
+        // Deterministic Fisher-Yates shuffle per epoch.
+        let mut rng = 0x9e37_79b9_7f4a_7c15_u64 ^ ((epoch as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        for k in (1..indices.len()).rev() {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            let j = (rng.wrapping_mul(0x2545_f491_4f6c_dd1d) as usize) % (k + 1);
+            indices.swap(k, j);
+        }
+
+        let cos_frac = if epochs > 1 {
+            (epoch as f64) / ((epochs - 1) as f64)
+        } else {
+            1.0
+        };
+        let lr = lr_min + 0.5 * (lr_max - lr_min) * (1.0 + (std::f64::consts::PI * cos_frac).cos());
+
+        let mut loss_sum = 0.0_f64;
+        let mut loss_samples = 0usize;
+        let num_batches = indices.len() / batch_size;
+        let _ = std::io::stdout().flush();
+        for (bi, chunk) in indices.chunks_exact(batch_size).enumerate() {
+            enc_flat.clear();
+            enc_flat.resize(batch_size * img_stride, 0.0);
+            tgt_flat.clear();
+            tgt_flat.resize(batch_size * img_stride, 0.0);
+            const IMG_MEAN: [f32; 3] = [0.481, 0.458, 0.408];
+            const IMG_STD: [f32; 3] = [0.268, 0.261, 0.276];
+            for (slot, &idx) in chunk.iter().enumerate() {
+                let hwc = &frames_u8[idx];
+                let enc_dst = &mut enc_flat[slot * img_stride..(slot + 1) * img_stride];
+                let dst = &mut tgt_flat[slot * img_stride..(slot + 1) * img_stride];
+                if hwc.len() >= 3 * area {
+                    for p in 0..area {
+                        let base = p * 3;
+                        let r = hwc[base] as f32 * inv255;
+                        let g = hwc[base + 1] as f32 * inv255;
+                        let b = hwc[base + 2] as f32 * inv255;
+                        dst[p] = r;
+                        dst[area + p] = g;
+                        dst[2 * area + p] = b;
+                        enc_dst[p] = (r - IMG_MEAN[0]) / IMG_STD[0];
+                        enc_dst[area + p] = (g - IMG_MEAN[1]) / IMG_STD[1];
+                        enc_dst[2 * area + p] = (b - IMG_MEAN[2]) / IMG_STD[2];
+                    }
+                }
+            }
+
+            // Frozen vision encoder under without_autodiff() -> keep tensors on GPU via to_device().
+            let enc_in = Tensor::<4>::from_data(
+                TensorData::new(enc_flat.clone(), [batch_size, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE]),
+                &infer_device,
+            );
+            let (z_t, sp_t) = vis_enc.forward_with_spatial_map(enc_in);
+            let z_512 = z_t.to_device(&train_device);
+            let sp_opt = if use_spatial {
+                Some(sp_t.to_device(&train_device))
+            } else {
+                None
+            };
+
+            let x1_01 = Tensor::<4>::from_data(
+                TensorData::new(tgt_flat.clone(), [batch_size, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE]),
+                &train_device,
+            );
+            let seed = ((epoch as u64) << 32) ^ (bi as u64) ^ 0x66_00_66;
+            let loss = model.rectified_flow_loss(x1_01, z_512, sp_opt, seed);
+            let should_read_loss = bi % 25 == 0 || bi + 1 == num_batches;
+            if should_read_loss {
+                let lv = loss.clone().into_scalar::<f32>();
+                if !lv.is_finite() {
+                    return Err(format!(
+                        "non-finite rectified_flow_loss ({lv}) at epoch {} batch {bi}",
+                        epoch + 1
+                    ));
+                }
+                loss_sum += lv as f64;
+                loss_samples += 1;
+                if epoch == 0 && bi == 50 {
+                    println!(
+                        "  [ep 01] batch {bi}/{num_batches} | loss={lv:.5} | {:.1}s",
+                        t_ep.elapsed().as_secs_f64()
+                    );
+                    let _ = std::io::stdout().flush();
+                }
+            }
+
+            let grads = GradientsParams::from_grads(loss.backward(), &model);
+            model = optim.step(lr, model, grads);
+        }
+
+        let avg_loss = loss_sum / (loss_samples.max(1) as f64);
+        println!(
+            "Epoch {:02}/{:02} | loss={:.5} | lr={:.2e} | batches={num_batches} | {:.2}s",
+            epoch + 1,
+            epochs,
+            avg_loss,
+            lr,
+            t_ep.elapsed().as_secs_f64()
+        );
+        let _ = std::io::stdout().flush();
+    }
+
+    if let Some(parent) = out_ckpt.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+    }
+    model
+        .save_checkpoint(&out_ckpt)
+        .map_err(|e| format!("failed saving {}: {e}", out_ckpt.display()))?;
+
+    let vis_bytes_after = fs::read(&vis_ckpt).map_err(|e| format!("re-read vis ckpt: {e}"))?;
+    if vis_bytes_before != vis_bytes_after {
+        return Err("INVARIANT VIOLATION: frozen vision_encoder_512d.bpk changed!".to_string());
+    }
+    println!(
+        "Saved {} in {:.1}s | frozen vision_encoder_512d.bpk unchanged=true",
+        out_ckpt.display(),
+        t_total.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+

@@ -249,30 +249,26 @@ fn upsample2x_nearest(x: Tensor<4>) -> Tensor<4> {
         .reshape([b, c, h * 2, w * 2])
 }
 
-/// Sinusoidal timestep embedding `[B] -> [B, out_dim]`.
+/// Sinusoidal timestep embedding `[B] -> [B, out_dim]` computed purely on GPU (no host sync).
 fn sinusoidal_time_emb(t: &Tensor<1>, out_dim: usize, device: &Device) -> Tensor<2> {
+    let [b] = t.dims();
     let half = (out_dim / 2).max(1);
-    let ts: Vec<f32> = t
-        .clone()
-        .try_into_data()
-        .ok()
-        .and_then(|d| d.try_to_vec::<f32>().ok())
-        .unwrap_or_default();
-    let b = ts.len().max(1);
-    let mut flat = Vec::with_capacity(b * out_dim);
-    for &tv in &ts {
-        for i in 0..half {
-            let freq = (-(i as f32) * (10_000.0_f32.ln()) / (half.max(1) as f32)).exp();
-            let ang = tv * freq * 2.0 * PI;
-            flat.push(ang.sin());
-        }
-        for i in 0..(out_dim - half) {
-            let freq = (-(i as f32) * (10_000.0_f32.ln()) / (half.max(1) as f32)).exp();
-            let ang = tv * freq * 2.0 * PI;
-            flat.push(ang.cos());
-        }
+    let cos_dim = out_dim - half;
+    let freqs_sin: Vec<f32> = (0..half)
+        .map(|i| (-(i as f32) * (10_000.0_f32.ln()) / (half as f32)).exp() * 2.0 * PI)
+        .collect();
+    let f_sin = Tensor::<2>::from_data(TensorData::new(freqs_sin, [1, half]), device);
+    let ang_sin = t.clone().reshape([b, 1]) * f_sin;
+    if cos_dim == half {
+        Tensor::cat(vec![ang_sin.clone().sin(), ang_sin.cos()], 1)
+    } else {
+        let freqs_cos: Vec<f32> = (0..cos_dim)
+            .map(|i| (-(i as f32) * (10_000.0_f32.ln()) / (half as f32)).exp() * 2.0 * PI)
+            .collect();
+        let f_cos = Tensor::<2>::from_data(TensorData::new(freqs_cos, [1, cos_dim]), device);
+        let ang_cos = t.clone().reshape([b, 1]) * f_cos;
+        Tensor::cat(vec![ang_sin.sin(), ang_cos.cos()], 1)
     }
-    Tensor::<2>::from_data(TensorData::new(flat, [b, out_dim]), device)
 }
 
 /// Deterministic Box-Muller standard normal vector (for reproducible Euler flow sampling).
@@ -457,9 +453,10 @@ impl ImaginationRenderer {
         self.latent_dim
     }
 
-    /// Predicts clean image `x_1` (`[B, 3, H, W]` in `[-1, 1]` before clamp) from noisy `x_t`,
-    /// timestep `t in [0, 1]`, Plane-1 latent `z_512`, and optional Plane-2 `[B, 320, 8, 8]` tap (`R-157`).
-    pub fn predict_x1(
+    /// Predicts straight-line Rectified-Flow velocity `v = x_1 - eps` (`[B, 3, H, W]`) from
+    /// noisy `x_t = (1-t)*eps + t*x_1`, timestep `t in [0, 1]`, Plane-1 latent `z_512`, and
+    /// optional Plane-2 `[B, 320, 8, 8]` tap (`R-205`).
+    pub fn predict_velocity(
         &self,
         x_t: Tensor<4>,
         t: Tensor<1>,
@@ -492,25 +489,34 @@ impl ImaginationRenderer {
         self.head.forward(activation::silu(self.head_norm.forward(d1)))
     }
 
-    /// Computes Rectified-Flow `x`-prediction MSE loss on a clean batch `x1` in `[0, 1]` (`[B, 3, H, W]`).
+    /// Computes exact Rectified-Flow velocity-prediction MSE loss (`R-205`) on a clean batch `x1`
+    /// in `[0, 1]` (`[B, 3, H, W]`) with uniform `t in [0, 1]` (eliminates skip-connection shortcut
+    /// and `t = 0.0` out-of-distribution gap).
     pub fn rectified_flow_loss(
         &self,
         x1_01: Tensor<4>,
         z_512: Tensor<2>,
         spatial_8x8: Option<Tensor<4>>,
-        seed: u64,
+        _seed: u64,
     ) -> Tensor<1> {
         let device = x1_01.device();
         let [b, c, h, w] = x1_01.dims();
         let x1 = x1_01 * 2.0 - 1.0;
-        let eps_vec = deterministic_randn(b * c * h * w, seed);
-        let eps = Tensor::<4>::from_data(TensorData::new(eps_vec, [b, c, h, w]), &device);
-        let t_vec = sample_logit_normal_timesteps(b, seed.wrapping_add(17));
-        let t_1d = Tensor::<1>::from_data(TensorData::new(t_vec, [b]), &device);
+        let eps = Tensor::<4>::random(
+            [b, c, h, w],
+            burn::tensor::Distribution::Normal(0.0, 1.0),
+            &device,
+        );
+        let t_1d = Tensor::<1>::random(
+            [b],
+            burn::tensor::Distribution::Uniform(0.0, 1.0),
+            &device,
+        );
         let t_4d = t_1d.clone().reshape([b, 1, 1, 1]);
-        let x_t = eps * (t_4d.clone() * -1.0 + 1.0) + x1.clone() * t_4d;
-        let pred_x1 = self.predict_x1(x_t, t_1d, z_512, spatial_8x8);
-        let diff = pred_x1 - x1;
+        let x_t = eps.clone() * (t_4d.clone() * -1.0 + 1.0) + x1.clone() * t_4d;
+        let v_target = x1 - eps;
+        let v_pred = self.predict_velocity(x_t, t_1d, z_512, spatial_8x8);
+        let diff = v_pred - v_target;
         (diff.clone() * diff).mean()
     }
 
@@ -569,10 +575,8 @@ impl ImaginationRenderer {
         for s in 0..n_steps {
             let t_val = (s as f32) * dt;
             let t_1d = Tensor::<1>::from_data(TensorData::new(vec![t_val], [1]), &infer_dev);
-            let x1_hat = valid.predict_x1(x.clone(), t_1d, z_t.clone(), sp_t.clone());
-            let denom = (1.0 - t_val).max(1e-3);
-            let v = (x1_hat - x.clone()) * (1.0 / denom);
-            x = x + v * dt;
+            let v_hat = valid.predict_velocity(x.clone(), t_1d, z_t.clone(), sp_t.clone());
+            x = x + v_hat * dt;
         }
         let raw = x
             .try_into_data()
@@ -727,5 +731,60 @@ mod tests {
             model = optim.step(2e-3, model, grads);
         }
         assert!(last.is_finite() && last < first, "expected loss drop: {first:.4} -> {last:.4}");
+    }
+
+    #[test]
+    fn imagination_renderer_reconstructs_synthetic_target() {
+        let dev = Device::flex().autodiff();
+        dev.seed(123);
+        let dim = 32usize;
+        let sz = 32usize;
+        let area = sz * sz;
+        let mut target = vec![0.0_f32; 3 * area];
+        for y in 0..sz {
+            for x in 0..sz {
+                let idx = y * sz + x;
+                target[idx] = (x as f32) / ((sz - 1) as f32);
+                target[area + idx] = (y as f32) / ((sz - 1) as f32);
+                target[2 * area + idx] = 0.25;
+            }
+        }
+        let mut model = ImaginationRenderer::new(dim, ImaginationCondArm::Plane1Only, &dev);
+        let mut optim = AdamWConfig::new().init();
+        let b = 4usize;
+        let x1_batch: Vec<f32> = std::iter::repeat_n(target.iter().copied(), b)
+            .flatten()
+            .collect();
+        let z_vec = deterministic_unit_vec(19, dim);
+        let z_batch: Vec<f32> = std::iter::repeat_n(z_vec.iter().copied(), b)
+            .flatten()
+            .collect();
+        let x1 = Tensor::<4>::from_data(TensorData::new(x1_batch, [b, 3, sz, sz]), &dev);
+        let z = Tensor::<2>::from_data(TensorData::new(z_batch, [b, dim]), &dev);
+
+        let mut first_loss = 0.0_f32;
+        let mut last_loss = 0.0_f32;
+        for step in 0..50u64 {
+            let loss = model.rectified_flow_loss(x1.clone(), z.clone(), None, step);
+            let lv = loss.clone().into_scalar::<f32>();
+            if step == 0 {
+                first_loss = lv;
+            }
+            last_loss = lv;
+            let grads = GradientsParams::from_grads(loss.backward(), &model);
+            model = optim.step(1e-3, model, grads);
+        }
+        let recon = model
+            .sample_euler(&z_vec, None, sz, 8, 777, &dev)
+            .expect("euler sample");
+        assert!(recon.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        let psnr = compute_psnr_db(&recon, &target);
+        let rmin = recon.iter().copied().fold(f32::INFINITY, f32::min);
+        let rmax = recon.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let rmean = recon.iter().sum::<f32>() / (recon.len() as f32);
+        assert!(
+            psnr > 14.0,
+            "expected synthetic reconstruction PSNR > 14.0 dB, got {psnr:.2} dB (loss {first_loss:.4} -> {last_loss:.4}, recon min={rmin:.3} max={rmax:.3} mean={rmean:.3})"
+        );
     }
 }

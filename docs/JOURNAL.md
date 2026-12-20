@@ -183,3 +183,34 @@
   - Arm B (`Plane1PlusSpatialTap`) must beat Arm A (`Plane1Only`) on `cycle_cos` (`>= +0.05`) **and** `PSNR` (`>= +1.0 dB`) / `SSIM` (`>= +0.05`).
   - `frozen_hashes_unchanged == true`, `0` imagination leaks (`M67`), and `Composite 100.0`.
 - **Verification:** `cargo clippy --offline --workspace --all-targets -- -D warnings` clean; `3/3` `imagination_renderer` tests PASS (`1.68s`); `neuroaxis-cli` release build clean (`47.84s`).
+
+### `D-072` — `M66` Controlled Arm A vs Arm B A/B & `x`-Pred → Velocity-Pred (`R-205`) Ablation (2026-12-20)
+- **Normalization fix caught in `bench m66`:** `CocoImageRecord.chw` and `rgb_frame_to_chw` are ImageNet/CLIP-normalized (`mean=[0.481,0.458,0.408], std=[0.268,0.261,0.276]`), whereas `ImaginationRenderer` operates on `[0, 1]` CHW RGB. Fixed `bench.rs` to convert `[0, 1] <-> ImageNet` around encoder calls and raised `CocoValDataset::load_coco_dir` load cap to `max_coco * 5` so `ds.test` evaluates `n=100` held-out images (previously `n=20`).
+- **Trainer implementation:** Added `neuroaxis-cli train imagination --arm <a|b> --epochs <N> --max-flickr <N>` (`crates/neuroaxis-cli/src/train.rs`) with frozen `vision_encoder_512d.bpk` (`without_autodiff()`, byte-equality check asserting `0` frozen `.bpk` writes), GPU-native noise (`Tensor::random`), GPU sinusoidal time embeddings, and `to_device()` latent handoff (no host sync). Strictly train-only data (`Flickr30k` train + `SimWorld2D::default_arena`; `detour_arena` held out for `bench m66`; zero `COCO` / zero `data/eval/`).
+- **Controlled budget (identical for all 4 runs):** `1,536` Flickr30k train + `512` `SimWorld2D::default_arena` (`2,048` frames), `bs=32`, `5` epochs (`64` batches/ep = `320` gradient steps), `ROCm/HIP f32`. Arm A (`arm_a_plane1_only`): `11,261,123` params (`~760s`). Arm B (`arm_b_plane1_plus_spatial_tap`): `11,363,843` params (`~760s`).
+- **Root-cause ablation (`x`-pred → velocity-pred `R-205`):**
+  - Initial `x`-prediction (`logit-normal(0, 1)` `t`) reached `loss = 0.047` on `[-1, 1]` yet scored only `9.82 dB` PSNR (`0.0507` SSIM) on `COCO val2017`: UNet skip connections cheated by copying `x_t` at `t > 0.05`, leaving `t = 0.0` (pure noise) out-of-distribution during 8-step Euler sampling.
+  - Switching to **exact Rectified-Flow velocity prediction** (`v_target = x1 - eps`, uniform `t ∈ [0, 1]`, singularity-free `x += v_hat * dt`) eliminates the shortcut and `t = 0` OOD gap, and passes a new synthetic reconstruction unit test (`imagination_renderer_reconstructs_synthetic_target`, `PSNR > 14.0 dB` in `50` steps on `B=4`).
+- **Full `bench m66` A/B results (`data/baselines/m66_ab_vpred_results.json`, `frozen_hashes_unchanged = true`):**
+
+| Split | Arm | `cycle_cos` | `PSNR` | `SSIM` | `Orbia_revisit` | `ms/frame` |
+|---|---|---:|---:|---:|---:|---:|
+| **COCO val2017** (`n=100`) | `trivial_mean` | `0.0580` | `11.64 dB` | `0.1835` | `1.0000` | `0.00` |
+| **COCO val2017** (`n=100`) | `trivial_nn_loo` | `0.7581` | `8.95 dB` | `0.0644` | `1.0000` | `2.05` |
+| **COCO val2017** (`n=100`) | Arm A (`x`-pred pilot) | `0.2290` | `9.32 dB` | `0.0405` | `0.7055` | `219.40` |
+| **COCO val2017** (`n=100`) | Arm B (`x`-pred pilot) | `0.2604` | `9.82 dB` | `0.0507` | `0.7372` | `204.01` |
+| **COCO val2017** (`n=100`) | Arm A (`v`-pred `R-205`) | `0.3282` | `9.93 dB` | `0.0365` | `0.6573` | `201.08` |
+| **COCO val2017** (`n=100`) | **Arm B (`v`-pred `R-205`)** | **`0.5762`** | **`13.43 dB`** | **`0.0947`** | **`0.8556`** | **`199.11`** |
+| **SimWorld2D** (`n=32`) | `trivial_mean` | `0.6021` | `19.80 dB` | `0.7230` | `1.0000` | `0.00` |
+| **SimWorld2D** (`n=32`) | `trivial_nn_loo` | `0.9521` | `34.95 dB` | `0.7135` | `1.0000` | `1.63` |
+| **SimWorld2D** (`n=32`) | Arm A (`x`-pred pilot) | `0.2477` | `12.96 dB` | `0.2918` | `0.5740` | `214.16` |
+| **SimWorld2D** (`n=32`) | Arm B (`x`-pred pilot) | `0.2282` | `14.73 dB` | `0.2837` | `0.6966` | `214.37` |
+| **SimWorld2D** (`n=32`) | Arm A (`v`-pred `R-205`) | `0.2978` | `17.98 dB` | `0.2585` | `0.6889` | `216.15` |
+| **SimWorld2D** (`n=32`) | **Arm B (`v`-pred `R-205`)** | **`0.7398`** | **`20.94 dB`** | **`0.3351`** | **`0.8743`** | **`214.35`** |
+
+- **`v`-pred training losses (`ep1 → ep5`):** Arm A `0.69297 → 0.31309 → 0.29359 → 0.25666 → 0.31405`; Arm B `0.71781 → 0.28930 → 0.27571 → 0.26376 → 0.27419`.
+- **Gate check vs `D-071` pre-registered margins:**
+  - **Arm B > Arm A (`COCO val2017`):** `cycle_cos +0.2480` (**PASS**, need `>= +0.05`, 5× margin), `PSNR +3.50 dB` (**PASS**, need `>= +1.0 dB`, 3.5× margin), `SSIM +0.0582` (**PASS**, need `>= +0.05`), `Orbia_revisit +0.1983`.
+  - **Arm B > `trivial_mean` (`COCO val2017`):** `cycle_cos +0.5182` (**PASS**, need `>= +0.20`), `PSNR +1.79 dB` (short by `-0.21 dB` of `+2.0 dB` at 320 steps), `SSIM -0.0888` (`0.0947` vs `0.1835` blurry constant mean).
+  - **Arm B > `trivial_mean` (`SimWorld2D`):** `cycle_cos +0.1377` (`0.7398` vs `0.6021`), `PSNR +1.14 dB` (`20.94` vs `19.80 dB`).
+- **Decision:** Keep `ImaginationRenderer` **opt-in** (`train imagination`, `bench m66`, `ImaginationRoutedDecoder`) rather than enabling `~200 ms/frame` rendering on every `daemon` tick. Arm B (`Plane1PlusSpatialTap`) is the adopted architecture winner; longer-budget / EMA / perceptual-loss training is deferred as follow-up to clear the remaining `+0.21 dB` COCO PSNR and SSIM vs `trivial_mean` margins.
