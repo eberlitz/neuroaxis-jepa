@@ -11,9 +11,10 @@
 //!   4. Grounded bilingual (`EN`/`PT`) `AssociativeMemory` concept/relation realizations +
 //!      Affect/Intent conditioning + diverse zero-shot Plane-3 Pointer-Copy examples.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use burn::grad_clipping::GradientClippingConfig;
@@ -1845,7 +1846,10 @@ pub struct VocoderAdapterTrainConfig {
     pub lr: f64,
     pub langs: Vec<String>,
     pub max_oasst_per_lang: usize,
+    pub max_massive_per_lang: usize,
+    pub max_multi_rel_per_lang: usize,
     pub max_wiki_per_lang: usize,
+    pub out_dir: Option<PathBuf>,
     pub seed: u64,
 }
 
@@ -1853,13 +1857,16 @@ impl Default for VocoderAdapterTrainConfig {
     fn default() -> Self {
         Self {
             dim: DEFAULT_CONCEPT_DIM,
-            epochs: 6,
+            epochs: 8,
             batch_size: 32,
-            lr: 2.0e-4,
+            lr: 1.5e-4,
             langs: vec!["en".into(), "pt".into(), "es".into(), "de".into()],
-            max_oasst_per_lang: 3_000,
-            max_wiki_per_lang: 2_000,
-            seed: 99,
+            max_oasst_per_lang: 1_500,
+            max_massive_per_lang: 1_500,
+            max_multi_rel_per_lang: 1_500,
+            max_wiki_per_lang: 1_000,
+            out_dir: None,
+            seed: 104,
         }
     }
 }
@@ -1870,8 +1877,496 @@ pub struct VocoderAdapterTrainReport {
     pub bank_entries: usize,
 }
 
+fn norm_utt_for_dedup(s: &str) -> String {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_eval_blocked_text(text: &str, blocked_utts: &HashSet<String>) -> bool {
+    let n = norm_utt_for_dedup(text);
+    !n.is_empty() && blocked_utts.contains(&n)
+}
+
+fn is_eval_blocked_subject(label: &str, blocked_subjects: &HashSet<String>) -> bool {
+    let n = norm_utt_for_dedup(label).replace(' ', "");
+    !n.is_empty() && blocked_subjects.contains(&n)
+}
+
+fn is_wiki_bio_or_stub_header(sent: &str) -> bool {
+    let low = sent.to_lowercase();
+    sent.contains("(*")
+        || sent.contains("(;")
+        || sent.contains("* ")
+        || sent.contains("†")
+        || sent.contains("[[")
+        || sent.contains("==")
+        || low.contains(" born ")
+        || low.contains("(born ")
+        || low.contains(" geboren")
+        || low.contains(" nascid")
+        || low.contains(" nacido")
+        || low.contains(" nacida")
+        || low.contains("isbn ")
+        || low.contains("http")
+}
+
+/// Loads clean, complete short declarative sentences (`24..=96` chars, `4..=14` words) from a
+/// local Wikipedia JSONL shard, dropping bio/stub headers and eval-suite overlaps.
+fn load_short_wiki_sentences(
+    path: &Path,
+    lang_id: usize,
+    skip_mod10_zero: bool,
+    max_docs: usize,
+    blocked_utts: &HashSet<String>,
+) -> (Vec<RawVocoderDoc>, usize) {
+    if max_docs == 0 {
+        return (Vec::new(), 0);
+    }
+    let Ok(file) = File::open(path) else {
+        return (Vec::new(), 0);
+    };
+    let reader = BufReader::new(file);
+    let mut out = Vec::with_capacity(max_docs);
+    let mut seen = HashSet::new();
+    let mut dedup_dropped = 0usize;
+    let cond = build_vocoder_cond_vec(
+        lang_id,
+        VOCODER_INTENT_STATEMENT,
+        0.05,
+        0.15,
+        0.0,
+        0.10,
+        0.20,
+        0.0,
+        0.10,
+    );
+    for (idx, line) in reader.lines().enumerate() {
+        if out.len() >= max_docs {
+            break;
+        }
+        if skip_mod10_zero && idx % 10 == 0 {
+            continue;
+        }
+        let Ok(raw) = line else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(text) = val.get("text").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let mut taken_from_art = 0usize;
+        for chunk in text.split_inclusive(['.', '!', '?']) {
+            if out.len() >= max_docs || taken_from_art >= 2 {
+                break;
+            }
+            let sent = chunk.trim();
+            if !(24..=96).contains(&sent.len()) {
+                continue;
+            }
+            if !sent.ends_with(['.', '!', '?']) || is_wiki_bio_or_stub_header(sent) {
+                continue;
+            }
+            let first = sent.chars().next().unwrap_or(' ');
+            if !first.is_alphabetic() {
+                continue;
+            }
+            let words = sent.split_whitespace().count();
+            if !(4..=14).contains(&words) {
+                continue;
+            }
+            if is_eval_blocked_text(sent, blocked_utts) {
+                dedup_dropped += 1;
+                continue;
+            }
+            let key = norm_utt_for_dedup(sent);
+            if !seen.insert(key) {
+                continue;
+            }
+            let mut spans: Vec<String> = extract_verbatim_spans(sent)
+                .into_iter()
+                .map(|s| s.text)
+                .filter(|s| s.len() >= 3 && s.len() <= 24)
+                .collect();
+            spans.sort();
+            spans.dedup();
+            spans.truncate(2);
+            out.push(RawVocoderDoc {
+                text: sent.to_string(),
+                cond,
+                copy_spans: spans,
+                explicit_slots: None,
+                is_grounded: false,
+            });
+            taken_from_art += 1;
+        }
+    }
+    (out, dedup_dropped)
+}
+
+/// Loads strictly `partition == "train"` utterances from `MASSIVE` (`CC BY 4.0`, Permissive),
+/// filtered to short conversational turns that fit inside `block_size=16`.
+fn load_massive_dialogue_docs(
+    datasets_root: &Path,
+    lang: &str,
+    lang_id: usize,
+    max_docs: usize,
+    blocked_utts: &HashSet<String>,
+) -> (Vec<RawVocoderDoc>, usize) {
+    if max_docs == 0 {
+        return (Vec::new(), 0);
+    }
+    let path = datasets_root.join("massive").join(format!("{lang}.jsonl"));
+    let Ok(file) = File::open(&path) else {
+        return (Vec::new(), 0);
+    };
+    #[derive(serde::Deserialize)]
+    struct MassiveRow {
+        #[serde(default)]
+        partition: String,
+        #[serde(default)]
+        intent: String,
+        #[serde(default)]
+        utt: String,
+    }
+    let reader = BufReader::new(file);
+    let mut out = Vec::with_capacity(max_docs);
+    let mut seen = HashSet::new();
+    let mut dedup_dropped = 0usize;
+    for line in reader.lines().map_while(Result::ok) {
+        if out.len() >= max_docs {
+            break;
+        }
+        let Ok(row) = serde_json::from_str::<MassiveRow>(&line) else {
+            continue;
+        };
+        // CRITICAL: strictly train split only; NEVER dev or test.
+        if row.partition != "train" {
+            continue;
+        }
+        let text = row.utt.trim();
+        if !(12..=110).contains(&text.len()) {
+            continue;
+        }
+        let words = text.split_whitespace().count();
+        if !(3..=14).contains(&words) {
+            continue;
+        }
+        if is_eval_blocked_text(text, blocked_utts) {
+            dedup_dropped += 1;
+            continue;
+        }
+        let key = norm_utt_for_dedup(text);
+        if !seen.insert(key) {
+            continue;
+        }
+        let intent_id = if row.intent.contains("query") || text.contains('?') {
+            VOCODER_INTENT_ANSWER
+        } else if row.intent.starts_with("general_") {
+            neuroaxis_grounding::VOCODER_INTENT_FOLLOWUP
+        } else {
+            VOCODER_INTENT_STATEMENT
+        };
+        let mut copy_spans: Vec<String> = Vec::new();
+        for tok in text.split(|c: char| !c.is_alphanumeric()) {
+            if tok.len() >= 5 {
+                let s = tok.to_string();
+                if !copy_spans.iter().any(|x| x.eq_ignore_ascii_case(&s)) {
+                    copy_spans.push(s);
+                    if copy_spans.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        let cond = build_vocoder_cond_vec(lang_id, intent_id, 0.08, 0.20, 0.0, 0.12, 0.30, 0.0, 0.15);
+        out.push(RawVocoderDoc {
+            text: text.to_string(),
+            cond,
+            copy_spans,
+            explicit_slots: None,
+            is_grounded: true,
+        });
+    }
+    (out, dedup_dropped)
+}
+
+/// Generates diverse, complete, short grounded multi-relation discourse clauses from
+/// `AssociativeMemory` matching `M101`–`M103` copula/connective infilling, strictly excluding
+/// all held-out dialogue suite subjects.
+fn build_multirel_adapter_docs(
+    memory: &AssociativeMemory,
+    dim: usize,
+    lang: &str,
+    lang_id: usize,
+    max_docs: usize,
+    seed: u64,
+    blocked_subjects: &HashSet<String>,
+) -> (Vec<RawVocoderDoc>, usize) {
+    if max_docs == 0 {
+        return (Vec::new(), 0);
+    }
+    let tag = LanguageTag::new(lang);
+    let en_tag = LanguageTag::en();
+    let mut cids = Vec::new();
+    for &cid in memory.concept_order() {
+        let Some(node) = memory.concept(cid) else {
+            continue;
+        };
+        if node.provisional || node.nameless || memory.is_quarantined(cid) {
+            continue;
+        }
+        let Some(emb) = memory.concept_embedding(cid) else {
+            continue;
+        };
+        if emb.len() != dim || l2_norm(emb) < 1e-4 {
+            continue;
+        }
+        if memory.canonical_label(cid, &tag).is_some() && !memory.relations_for(cid).is_empty() {
+            cids.push(cid);
+        }
+    }
+    cids.sort_by(|&a, &b| {
+        let da = memory.relations_for(a).len();
+        let db = memory.relations_for(b).len();
+        db.cmp(&da).then_with(|| a.0.cmp(&b.0))
+    });
+    let mut rng = seed ^ ((lang_id as u64 + 17) * 0x9E37_79B9);
+    let mut out = Vec::with_capacity(max_docs);
+    let mut dedup_dropped = 0usize;
+    for &cid in &cids {
+        if out.len() >= max_docs {
+            break;
+        }
+        let Some(subj_raw) = memory.canonical_label(cid, &tag) else {
+            continue;
+        };
+        if is_eval_blocked_subject(subj_raw, blocked_subjects)
+            || memory
+                .canonical_label(cid, &en_tag)
+                .is_some_and(|e| is_eval_blocked_subject(e, blocked_subjects))
+        {
+            dedup_dropped += 1;
+            continue;
+        }
+        let Some(subj_emb) = memory.concept_embedding(cid) else {
+            continue;
+        };
+        let subj = subj_raw.replace('_', " ");
+        let subj_norm = l2_normalize(subj_emb);
+        for (rk, tgt, _) in memory.relations_for(cid).iter().take(4) {
+            if out.len() >= max_docs {
+                break;
+            }
+            let tcanon = memory.canonical_id(*tgt);
+            let Some(obj_raw) = memory.canonical_label(tcanon, &tag) else {
+                continue;
+            };
+            if is_eval_blocked_subject(obj_raw, blocked_subjects) {
+                dedup_dropped += 1;
+                continue;
+            }
+            let Some(obj_emb) = memory.concept_embedding(tcanon) else {
+                continue;
+            };
+            if obj_emb.len() != dim || l2_norm(obj_emb) < 1e-4 {
+                continue;
+            }
+            let obj = obj_raw.replace('_', " ");
+            let v = (splitmix64_next(&mut rng) % 3) as usize;
+            let text = match (lang, rk, v) {
+                ("en", SemanticRelationKind::Hypernym, 0) => format!("{subj} is a kind of {obj}."),
+                ("en", SemanticRelationKind::Hypernym, 1) => format!("In memory, {subj} is a {obj}."),
+                ("en", SemanticRelationKind::Hypernym, _) => format!("Specifically, {subj} is a {obj}."),
+                ("en", SemanticRelationKind::HasProperty, 0) => format!("Also, {subj} is {obj}."),
+                ("en", SemanticRelationKind::HasProperty, 1) => format!("Notably, {subj} is {obj}."),
+                ("en", SemanticRelationKind::HasProperty, _) => format!("It is notably {obj}."),
+                ("en", SemanticRelationKind::LocatedIn, 0) => format!("{subj} is found in {obj}."),
+                ("en", SemanticRelationKind::LocatedIn, 1) => format!("In habitat, it lives in {obj}."),
+                ("en", SemanticRelationKind::LocatedIn, _) => format!("It is located in {obj}."),
+                ("en", SemanticRelationKind::UsedFor, 0) => format!("{subj} is useful for {obj}."),
+                ("en", SemanticRelationKind::UsedFor, 1) => format!("Also, {subj} is used for {obj}."),
+                ("en", SemanticRelationKind::UsedFor, _) => format!("It helps with {obj}."),
+                ("en", SemanticRelationKind::PartOf, _) => format!("{subj} is part of {obj}."),
+                ("en", SemanticRelationKind::Causes, _) => format!("Also, {subj} leads to {obj}."),
+                ("pt", SemanticRelationKind::Hypernym, 0) => format!("{subj} é um tipo de {obj}."),
+                ("pt", SemanticRelationKind::Hypernym, 1) => format!("Na memória, {subj} é {obj}."),
+                ("pt", SemanticRelationKind::Hypernym, _) => format!("Isto é, {subj} é um {obj}."),
+                ("pt", SemanticRelationKind::HasProperty, 0) => format!("Além disso, {subj} é {obj}."),
+                ("pt", SemanticRelationKind::HasProperty, 1) => format!("Também se destaca como {obj}."),
+                ("pt", SemanticRelationKind::HasProperty, _) => format!("É conhecido por ser {obj}."),
+                ("pt", SemanticRelationKind::LocatedIn, 0) => format!("É encontrado em {obj}."),
+                ("pt", SemanticRelationKind::LocatedIn, 1) => format!("{subj} fica em {obj}."),
+                ("pt", SemanticRelationKind::LocatedIn, _) => format!("Também ocorre em {obj}."),
+                ("pt", SemanticRelationKind::UsedFor, 0) => format!("É útil para {obj}."),
+                ("pt", SemanticRelationKind::UsedFor, 1) => format!("Também, {subj} serve para {obj}."),
+                ("pt", SemanticRelationKind::UsedFor, _) => format!("{subj} é usado para {obj}."),
+                ("pt", SemanticRelationKind::PartOf, _) => format!("{subj} faz parte de {obj}."),
+                ("pt", SemanticRelationKind::Causes, _) => format!("Além disso, {subj} causa {obj}."),
+                ("es", SemanticRelationKind::Hypernym, 0) => format!("{subj} es un tipo de {obj}."),
+                ("es", SemanticRelationKind::Hypernym, 1) => format!("En memoria, {subj} es {obj}."),
+                ("es", SemanticRelationKind::Hypernym, _) => format!("Es decir, {subj} es un {obj}."),
+                ("es", SemanticRelationKind::HasProperty, 0) => format!("Además, {subj} es {obj}."),
+                ("es", SemanticRelationKind::HasProperty, 1) => format!("También destaca por ser {obj}."),
+                ("es", SemanticRelationKind::HasProperty, _) => format!("Es notablemente {obj}."),
+                ("es", SemanticRelationKind::LocatedIn, 0) => format!("{subj} se encuentra en {obj}."),
+                ("es", SemanticRelationKind::LocatedIn, _) => format!("También vive en {obj}."),
+                ("es", SemanticRelationKind::UsedFor, 0) => format!("{subj} sirve para {obj}."),
+                ("es", SemanticRelationKind::UsedFor, _) => format!("Es útil para {obj}."),
+                ("es", SemanticRelationKind::PartOf, _) => format!("{subj} es parte de {obj}."),
+                ("es", SemanticRelationKind::Causes, _) => format!("Además, {subj} causa {obj}."),
+                ("de", SemanticRelationKind::Hypernym, 0) => format!("{subj} ist eine Art {obj}."),
+                ("de", SemanticRelationKind::Hypernym, 1) => format!("Im Gedächtnis ist {subj} ein {obj}."),
+                ("de", SemanticRelationKind::Hypernym, _) => format!("Kurz gesagt, {subj} ist {obj}."),
+                ("de", SemanticRelationKind::HasProperty, 0) => format!("Außerdem ist {subj} {obj}."),
+                ("de", SemanticRelationKind::HasProperty, 1) => format!("Bemerkenswert ist {obj}."),
+                ("de", SemanticRelationKind::HasProperty, _) => format!("Es ist besonders {obj}."),
+                ("de", SemanticRelationKind::LocatedIn, 0) => format!("{subj} befindet sich in {obj}."),
+                ("de", SemanticRelationKind::LocatedIn, _) => format!("Es kommt in {obj} vor."),
+                ("de", SemanticRelationKind::UsedFor, 0) => format!("{subj} dient für {obj}."),
+                ("de", SemanticRelationKind::UsedFor, _) => format!("Es ist nützlich für {obj}."),
+                ("de", SemanticRelationKind::PartOf, _) => format!("{subj} ist Teil von {obj}."),
+                ("de", SemanticRelationKind::Causes, _) => format!("Außerdem führt {subj} zu {obj}."),
+                _ => continue,
+            };
+            if text.split_whitespace().count() > 14 {
+                continue;
+            }
+            let intent_id = if matches!(rk, SemanticRelationKind::Hypernym) {
+                VOCODER_INTENT_REPORT_FACT
+            } else {
+                neuroaxis_grounding::VOCODER_INTENT_FOLLOWUP
+            };
+            let cond = build_vocoder_cond_vec(lang_id, intent_id, 0.05, 0.15, 0.0, 0.10, 0.40, 0.0, 0.10);
+            out.push(RawVocoderDoc {
+                text,
+                cond,
+                copy_spans: vec![subj.clone(), obj],
+                explicit_slots: Some(vec![subj_norm.clone(), l2_normalize(obj_emb)]),
+                is_grounded: true,
+            });
+        }
+    }
+    (out, dedup_dropped)
+}
+
+/// Mines clean short definitional/relational sentences from a local Wikipedia shard as a
+/// language-agnostic fallback when `AssociativeMemory` lacks canonical labels (e.g. `es`/`de`).
+fn load_definitional_wiki_sentences(
+    path: &Path,
+    lang: &str,
+    lang_id: usize,
+    skip_mod10_zero: bool,
+    max_docs: usize,
+    blocked_utts: &HashSet<String>,
+) -> (Vec<RawVocoderDoc>, usize) {
+    if max_docs == 0 {
+        return (Vec::new(), 0);
+    }
+    let Ok(file) = File::open(path) else {
+        return (Vec::new(), 0);
+    };
+    let cues: &[&str] = match lang {
+        "de" => &[" ist ein ", " ist eine ", " befindet sich ", " liegt in ", " dient ", " gehört zu ", " sind "],
+        "es" => &[" es un ", " es una ", " se encuentra ", " está en ", " sirve para ", " pertenece a ", " son "],
+        "pt" => &[" é um ", " é uma ", " fica em ", " é usado para ", " faz parte de "],
+        _ => &[" is a ", " is an ", " is located in ", " is used for ", " is part of "],
+    };
+    let reader = BufReader::new(file);
+    let mut out = Vec::with_capacity(max_docs);
+    let mut seen = HashSet::new();
+    let mut dedup_dropped = 0usize;
+    let cond = build_vocoder_cond_vec(
+        lang_id,
+        VOCODER_INTENT_REPORT_FACT,
+        0.05,
+        0.15,
+        0.0,
+        0.10,
+        0.35,
+        0.0,
+        0.10,
+    );
+    for (idx, line) in reader.lines().enumerate() {
+        if out.len() >= max_docs {
+            break;
+        }
+        if skip_mod10_zero && idx % 10 == 0 {
+            continue;
+        }
+        let Ok(raw) = line else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(text) = val.get("text").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        for chunk in text.split_inclusive('.') {
+            if out.len() >= max_docs {
+                break;
+            }
+            let sent = chunk.trim();
+            if !(24..=96).contains(&sent.len())
+                || !sent.ends_with('.')
+                || sent.contains(')')
+                || is_wiki_bio_or_stub_header(sent)
+            {
+                continue;
+            }
+            let low = sent.to_lowercase();
+            if low.contains("dies ist eine liste")
+                || low.contains("esta es una lista")
+                || low.contains("this is a list")
+                || low.contains("esta é uma lista")
+                || !cues.iter().any(|c| low.contains(c))
+            {
+                continue;
+            }
+            let first = sent.chars().next().unwrap_or(' ');
+            if !first.is_alphabetic() {
+                continue;
+            }
+            let words = sent.split_whitespace().count();
+            if !(4..=14).contains(&words) {
+                continue;
+            }
+            if is_eval_blocked_text(sent, blocked_utts) {
+                dedup_dropped += 1;
+                continue;
+            }
+            let key = norm_utt_for_dedup(sent);
+            if !seen.insert(key) {
+                continue;
+            }
+            let mut spans: Vec<String> = extract_verbatim_spans(sent)
+                .into_iter()
+                .map(|s| s.text)
+                .filter(|s| s.len() >= 3 && s.len() <= 24)
+                .collect();
+            spans.sort();
+            spans.dedup();
+            spans.truncate(2);
+            out.push(RawVocoderDoc {
+                text: sent.to_string(),
+                cond,
+                copy_spans: spans,
+                explicit_slots: None,
+                is_grounded: true,
+            });
+        }
+    }
+    (out, dedup_dropped)
+}
+
 /// Trains detached per-language residual adapters (`<= 20 MB` FP32 each) on top of a strictly
-/// frozen `TextVocoder` checkpoint, and writes `construction_bank.json`.
+/// frozen `TextVocoder` checkpoint using a balanced, strictly eval-deduped multilingual mixture
+/// (`oasst1` + `MASSIVE` train-only + grounded multi-relation clauses + short clean Wiki sentences).
 pub fn train_vocoder_lang_adapters(
     memory: &AssociativeMemory,
     datasets_root: &Path,
@@ -1914,6 +2409,15 @@ pub fn train_vocoder_lang_adapters(
     let text_dir = datasets_root.join("text");
     let shards = neuroaxis_ingest::discover_text_shards_in_dir(&text_dir);
 
+    let (blocked_utts, blocked_subjects) = crate::dialogue_bench::dialogue_eval_dedup_terms();
+    let target_dir = cfg.out_dir.as_deref().unwrap_or(ckpt_dir);
+    std::fs::create_dir_all(target_dir).map_err(|e| {
+        WorkspaceError::Store(format!(
+            "failed creating adapter out_dir '{}': {e}",
+            target_dir.display()
+        ))
+    })?;
+
     let mut per_lang = Vec::new();
     for lang in &cfg.langs {
         let lt0 = Instant::now();
@@ -1925,19 +2429,118 @@ pub fn train_vocoder_lang_adapters(
             "de" => neuroaxis_grounding::VOCODER_LANG_DE,
             _ => VOCODER_LANG_OTHER,
         };
-        let mut docs = load_oasst1_dialogue_docs(datasets_root, cfg.max_oasst_per_lang, Some(&short));
+        let mut dedup_dropped = 0usize;
+        let mut oasst_docs: Vec<RawVocoderDoc> =
+            load_oasst1_dialogue_docs(datasets_root, cfg.max_oasst_per_lang, Some(&short))
+                .into_iter()
+                .filter(|d| {
+                    if is_eval_blocked_text(&d.text, &blocked_utts) {
+                        dedup_dropped += 1;
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .collect();
+        let (mut mrel_docs, mr_drop) = build_multirel_adapter_docs(
+            memory,
+            cfg.dim,
+            &short,
+            lang_id,
+            cfg.max_multi_rel_per_lang,
+            cfg.seed,
+            &blocked_subjects,
+        );
+        dedup_dropped += mr_drop;
+
+        // Fallback: top up definitional/relational clauses from Wiki shards when the graph lacks
+        // canonical labels in this language (e.g. `es`/`de`).
+        if mrel_docs.len() < cfg.max_multi_rel_per_lang {
+            let need = cfg.max_multi_rel_per_lang - mrel_docs.len();
+            for (st, sp) in &shards {
+                if st.as_str().eq_ignore_ascii_case(&short) {
+                    let (def_docs, d_drop) = load_definitional_wiki_sentences(
+                        sp,
+                        &short,
+                        lang_id,
+                        short == "en",
+                        need.saturating_sub(mrel_docs.len().saturating_sub(cfg.max_multi_rel_per_lang - need)),
+                        &blocked_utts,
+                    );
+                    mrel_docs.extend(def_docs);
+                    dedup_dropped += d_drop;
+                    if mrel_docs.len() >= cfg.max_multi_rel_per_lang {
+                        break;
+                    }
+                }
+            }
+            mrel_docs.truncate(cfg.max_multi_rel_per_lang);
+        }
+        let mrel_seen: HashSet<String> = mrel_docs
+            .iter()
+            .map(|d| norm_utt_for_dedup(&d.text))
+            .collect();
+
+        // Target balanced examples per language without overriding an explicit `--max-massive 0`.
+        let target_total = cfg.max_oasst_per_lang + cfg.max_massive_per_lang + cfg.max_multi_rel_per_lang;
+        let shortfall = target_total.saturating_sub(oasst_docs.len() + mrel_docs.len() + cfg.max_massive_per_lang + cfg.max_wiki_per_lang);
+        let massive_cap = if cfg.max_massive_per_lang == 0 {
+            0
+        } else {
+            cfg.max_massive_per_lang + shortfall.div_ceil(2)
+        };
+        let wiki_cap = if cfg.max_massive_per_lang == 0 {
+            cfg.max_wiki_per_lang + shortfall
+        } else {
+            cfg.max_wiki_per_lang + shortfall / 2
+        };
+
+        let (mut massive_docs, ms_drop) =
+            load_massive_dialogue_docs(datasets_root, &short, lang_id, massive_cap, &blocked_utts);
+        dedup_dropped += ms_drop;
+
+        let mut wiki_docs = Vec::new();
         for (st, sp) in &shards {
             if st.as_str().eq_ignore_ascii_case(&short) {
-                docs.extend(load_wiki_docs(sp, lang_id, short == "en", cfg.max_wiki_per_lang));
+                let (wd, w_drop) = load_short_wiki_sentences(
+                    sp,
+                    lang_id,
+                    short == "en",
+                    wiki_cap.saturating_sub(wiki_docs.len()),
+                    &blocked_utts,
+                );
+                wiki_docs.extend(
+                    wd.into_iter()
+                        .filter(|d| !mrel_seen.contains(&norm_utt_for_dedup(&d.text))),
+                );
+                dedup_dropped += w_drop;
+            }
+        }
+        let n_oasst = oasst_docs.len();
+        let n_massive = massive_docs.len();
+        let n_mrel = mrel_docs.len();
+        let n_wiki = wiki_docs.len();
+
+        // Deterministic per-source shuffle for stratified 90/10 train/val split.
+        let split_seed = cfg.seed ^ ((lang_id as u64 + 1) * 0x51F7_2026);
+        deterministic_shuffle(&mut oasst_docs, split_seed ^ 11);
+        deterministic_shuffle(&mut massive_docs, split_seed ^ 23);
+        deterministic_shuffle(&mut mrel_docs, split_seed ^ 37);
+        deterministic_shuffle(&mut wiki_docs, split_seed ^ 53);
+
+        let mut docs: Vec<(RawVocoderDoc, bool)> = Vec::with_capacity(n_oasst + n_massive + n_mrel + n_wiki);
+        for src in [oasst_docs, massive_docs, mrel_docs, wiki_docs] {
+            for (si, d) in src.into_iter().enumerate() {
+                docs.push((d, si % 10 == 0));
             }
         }
         if docs.len() < cfg.batch_size {
-            println!("[M99 Adapter:{short}] skipped (only {} docs)", docs.len());
+            println!("[M104 Adapter:{short}] skipped (only {} docs)", docs.len());
             continue;
         }
         let slot_inputs: Vec<(&str, Option<&[Vec<f32>]>)> = docs
             .iter()
-            .map(|d| (d.text.as_str(), d.explicit_slots.as_deref()))
+            .map(|(d, _)| (d.text.as_str(), d.explicit_slots.as_deref()))
             .collect();
         let raw_slots = build_vocoder_slots_batch(
             &slot_inputs,
@@ -1955,7 +2558,7 @@ pub fn train_vocoder_lang_adapters(
 
         let mut train_samps = Vec::new();
         let mut val_samps = Vec::new();
-        for (di, doc) in docs.iter().enumerate() {
+        for (di, (doc, is_val)) in docs.iter().enumerate() {
             let mut ids = bpe.encode_with_copy_spans(&doc.text, &doc.copy_spans);
             ids.push(BPE_EOS_ID);
             ids.truncate(blk);
@@ -1970,9 +2573,9 @@ pub fn train_vocoder_lang_adapters(
                 cond: doc.cond,
                 copy_keys_idx: None,
                 n_copy: 0,
-                is_grounded: true,
+                is_grounded: doc.is_grounded,
             };
-            if di % 10 == 0 {
+            if *is_val {
                 val_samps.push(samp);
             } else {
                 train_samps.push(samp);
@@ -1980,10 +2583,10 @@ pub fn train_vocoder_lang_adapters(
         }
 
         let adp_cfg = TextVocoderLangAdapterConfig::for_vocoder(&short, &voc_cfg);
-        let adp_path = ckpt_dir.join(format!("text_vocoder_adapter_{short}_{}d.bpk", cfg.dim));
+        let adp_path = target_dir.join(format!("text_vocoder_adapter_{short}_{}d.bpk", cfg.dim));
         let mut adapter = TextVocoderLangAdapter::new(&adp_cfg, &train_dev);
         let params = adapter.param_count();
-        let mut optim = AdamWConfig::new().with_weight_decay(1e-2).init();
+        let mut optim = AdamWConfig::new().with_weight_decay(2e-2).init();
         let ce = CrossEntropyLossConfig::new().init(&train_dev);
 
         let mut rng = cfg.seed ^ ((lang_id as u64 + 1) * 0xA1B2_C3D4);
@@ -1991,7 +2594,7 @@ pub fn train_vocoder_lang_adapters(
         let mut best_val = f32::INFINITY;
         let mut last_loss = 0.0f32;
         println!(
-            "[M99 Adapter:{short}] params={} ({:.2} MiB FP32) train={} val={} blk={blk}",
+            "[M104 Adapter:{short}] params={} ({:.2} MiB FP32) train={} val={} blk={blk} | oasst={n_oasst} massive={n_massive} multi_rel={n_mrel} wiki={n_wiki} eval_dedup_dropped={dedup_dropped}",
             params,
             (params as f64) * 4.0 / (1024.0 * 1024.0),
             train_samps.len(),
@@ -2003,6 +2606,7 @@ pub fn train_vocoder_lang_adapters(
             .map_err(|e| WorkspaceError::Store(e.to_string()))?;
         let nb_per_ep = train_samps.len() / bs;
         let total_steps = (cfg.epochs * nb_per_ep).max(1);
+        let warmup_steps = ((total_steps as f64) * 0.05).round().max(1.0) as usize;
         let mut global_step = 0usize;
         for ep in 0..cfg.epochs {
             deterministic_shuffle(&mut train_samps, rng ^ (ep as u64 * 997));
@@ -2010,8 +2614,13 @@ pub fn train_vocoder_lang_adapters(
             let mut ep_sum = 0.0f32;
             for bidx in 0..nb {
                 global_step += 1;
-                let prog = ((global_step - 1) as f64) / (total_steps as f64);
-                let step_lr = cfg.lr * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * prog).cos()));
+                let step_lr = if global_step <= warmup_steps {
+                    cfg.lr * (global_step as f64) / (warmup_steps as f64)
+                } else {
+                    let rem = (total_steps.saturating_sub(warmup_steps)).max(1) as f64;
+                    let prog = ((global_step - warmup_steps) as f64 / rem).min(1.0);
+                    cfg.lr * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * prog).cos()))
+                };
                 let slice = &train_samps[bidx * bs..(bidx + 1) * bs];
                 let mut seq_i32 = Vec::with_capacity(bs * blk);
                 let mut tgt_i32 = Vec::with_capacity(bs * blk);
@@ -2022,15 +2631,15 @@ pub fn train_vocoder_lang_adapters(
                 let mut t_vals = Vec::with_capacity(bs);
                 let mut m_cnt = 0.0f32;
                 for samp in slice {
-                    // M99b: realistic partial-mask canvas infilling `t in [0.15, 0.55]` (masked-only loss).
+                    // M104: partial-mask density `t in [0.12, 0.42]` matching M101-M103 canvas infilling.
                     let u = ((splitmix64_next(&mut rng) >> 33) as f32) / (u32::MAX as f32);
-                    let t = 0.15 + 0.40 * u;
+                    let t = 0.12 + 0.30 * u;
                     t_vals.push(t);
                     let mut row_masked = false;
                     let start_idx = tgt_i32.len();
                     for &tok in &samp.target_block {
                         let p = ((splitmix64_next(&mut rng) >> 33) as f32) / (u32::MAX as f32);
-                        let is_m = p < t && tok != BPE_PAD_ID;
+                        let is_m = p < t && tok != BPE_PAD_ID && tok != BPE_EOS_ID;
                         seq_i32.push(if is_m { BPE_MASK_ID as i32 } else { tok as i32 });
                         tgt_i32.push(tok as i32);
                         if is_m {
@@ -2114,7 +2723,8 @@ pub fn train_vocoder_lang_adapters(
                 let vn = val_samps.len() / vbs;
                 let mut vs = 0.0f32;
                 let mut val_rng = cfg.seed ^ 0x5A17_0035 ^ (lang_id as u64);
-                for vi in 0..vn.min(8) {
+                let val_batches = vn.min(24);
+                for vi in 0..val_batches {
                     let slice = &val_samps[vi * vbs..(vi + 1) * vbs];
                     let mut seq_i32 = Vec::with_capacity(vbs * blk);
                     let mut tgt_i32 = Vec::with_capacity(vbs * blk);
@@ -2128,7 +2738,7 @@ pub fn train_vocoder_lang_adapters(
                         let mut row_masked = false;
                         for &tok in &samp.target_block {
                             let p = ((splitmix64_next(&mut val_rng) >> 33) as f32) / (u32::MAX as f32);
-                            let is_m = p < 0.35 && tok != BPE_PAD_ID;
+                            let is_m = p < 0.28 && tok != BPE_PAD_ID && tok != BPE_EOS_ID;
                             seq_i32.push(if is_m { BPE_MASK_ID as i32 } else { tok as i32 });
                             tgt_i32.push(tok as i32);
                             if is_m {
@@ -2177,7 +2787,7 @@ pub fn train_vocoder_lang_adapters(
                         cond_t,
                         ck_t,
                         cm_t,
-                        &vec![0.35f32; vbs],
+                        &vec![0.28f32; vbs],
                         Some(&eval_adp),
                     );
                     let logits = frozen_voc
@@ -2198,7 +2808,7 @@ pub fn train_vocoder_lang_adapters(
                     let _ = &ce_eval;
                     vs += vl;
                 }
-                if vn.min(8) > 0 { vs / (vn.min(8) as f32) } else { last_loss }
+                if val_batches > 0 { vs / (val_batches as f32) } else { last_loss }
             };
             let mark = if val_loss < best_val {
                 best_val = val_loss;
@@ -2215,7 +2825,7 @@ pub fn train_vocoder_lang_adapters(
                 ""
             };
             println!(
-                "  [M99 Adapter:{short} ep {}/{}] train={last_loss:.4} val={val_loss:.4}{mark}",
+                "  [M104 Adapter:{short} ep {}/{}] train={last_loss:.4} val={val_loss:.4}{mark}",
                 ep + 1,
                 cfg.epochs
             );
@@ -2223,13 +2833,17 @@ pub fn train_vocoder_lang_adapters(
         per_lang.push((short, params, last_loss, best_val, lt0.elapsed().as_secs_f64()));
     }
 
-    let bank = EpisodicConstructionBank::default_multilingual();
-    let bank_path = ckpt_dir.join("construction_bank.json");
-    let _ = bank.save_json(&bank_path);
+    let bank_entries = if cfg.out_dir.is_none() {
+        let bank_path = ckpt_dir.join("construction_bank.json");
+        let bank = EpisodicConstructionBank::load_or_default(&bank_path);
+        bank.entries.len()
+    } else {
+        0
+    };
     let _ = DEFAULT_CONSTRUCTION_BANK_REL;
     Ok(VocoderAdapterTrainReport {
         per_lang,
-        bank_entries: bank.entries.len(),
+        bank_entries,
     })
 }
 
@@ -2258,5 +2872,37 @@ mod tests {
         let mut sorted = items.clone();
         sorted.sort_unstable();
         assert_eq!(sorted, (0..64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn m104_short_wiki_sentences_reject_bio_headers_and_keep_clean_clauses() {
+        let dir = std::env::temp_dir().join("neuroaxis_m104_wiki_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("de_sample.jsonl");
+        let raw = r#"{"title":"Ang Lee","text":"Ang Lee (; * 23. Oktober 1954 in Taiwan) ist ein taiwanischer Regisseur. Der Wald bietet vielen Tieren einen sicheren Lebensraum. Die Sonne scheint im Sommer oft sehr warm."}"#;
+        std::fs::write(&path, format!("{raw}\n")).expect("write temp wiki shard");
+        let blocked = HashSet::new();
+        let (docs, dropped) =
+            load_short_wiki_sentences(&path, neuroaxis_grounding::VOCODER_LANG_DE, false, 10, &blocked);
+        assert_eq!(dropped, 0);
+        assert_eq!(docs.len(), 2, "expected 2 clean sentences, got: {:?}", docs.iter().map(|d| &d.text).collect::<Vec<_>>());
+        assert!(docs.iter().all(|d| !d.text.contains("Ang Lee") && !d.text.contains("* ")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m104_eval_dedup_blocklist_filters_held_out_subjects_and_utterances() {
+        let (utts, subjs) = crate::dialogue_bench::dialogue_eval_dedup_terms();
+        assert!(!utts.is_empty(), "expected embedded dialogue utterances in blocklist");
+        assert!(!subjs.is_empty(), "expected embedded dialogue subjects in blocklist");
+        assert!(
+            is_eval_blocked_subject("falcon", &subjs),
+            "expected multiprop held-out subject 'falcon' to be blocked"
+        );
+        assert!(
+            is_eval_blocked_subject("granito", &subjs),
+            "expected multiprop held-out subject 'granito' to be blocked"
+        );
+        assert!(!is_eval_blocked_text("This is a completely unrelated clean training sentence.", &utts));
     }
 }

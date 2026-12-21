@@ -986,6 +986,12 @@ impl TextVocoderPipeline {
         Ok(pipe)
     }
 
+    pub fn set_adapters_dir(&mut self, dir: &Path) {
+        if let Some(cache) = self.adapter_cache.as_mut() {
+            cache.set_ckpt_dir(dir);
+        }
+    }
+
     pub fn active_adapter_ram_mb(&self) -> f32 {
         self.adapter_cache
             .as_ref()

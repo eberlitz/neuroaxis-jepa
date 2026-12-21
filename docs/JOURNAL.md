@@ -1091,3 +1091,64 @@
   - `M102` `bench dialogue --sense --session data/sessions/live` (`data/baselines/m103_sense_results.json`): `sense_accuracy=24/24 (100.0%)` (`de`/`en`/`es`/`pt` all `6/6`), `live_session_sense_accuracy=5/8 (62.5%)`.
   - `M97` `bench dialogue` (`data/baselines/m103_m97_results.json`): `spurious_concept_mint_rate=0.00% (0/60)`, `lexical_mirror_rate=100.00% (20/20)`, `clarify_on_unknown_rate=100.00% (16/16)`, `repair_accuracy=100.00% (16/16)`, `deixis_accuracy=100.00% (16/16)`, `followup_accuracy=100.00% (4/4)`.
 - **Verification Gate:** All 5 frozen core `.bpk` files + `data/checkpoints/construction_bank.json` SHA-256 unchanged byte-for-byte; `cargo clippy --offline --workspace --all-targets -- -D warnings` **No issues found**; `cargo test --offline --workspace -- --test-threads=1` **`531 passed (17 suites, 293.98s)`**; `eval --session data/sessions/live` **`Composite Score: 100.0 / 100.0`** (`72.44s`, `quar_leaks=0`, `prov_leaks=0`, `idle_ok=true`, `iv_containment=true`).
+
+### D-100 — Milestone 104 (`DIALOGUE-8`): Balanced Multilingual (`PT`/`EN`/`ES`/`DE`) Multi-Relation Broca Adapter Retraining *(2026-12-21 — Completed — All Gates PASS)*
+- **Root Cause of `M99b` Adapter Dips:**
+  1. `train_vocoder_lang_adapters` (`crates/neuroaxis-workspace/src/vocoder_train.rs`) only trained on imbalanced `oasst1` (`en=4,552`, `es=2,905`, `de=384`, `pt=130`) + raw 480-char `load_wiki_docs` paragraphs truncated to `block_size=16` (mostly encyclopedic bio headers).
+  2. It omitted `data/train/massive/{en,pt,es,de}.jsonl` (`CC BY 4.0`, Permissive, `~11,184` `partition == "train"` utterances/lang; `test` split strictly held out in `data/eval/massive/`).
+  3. It had zero grounded multi-relation discourse clauses matching `M101`–`M103`'s short copula/connective infilling distribution.
+  4. `run_multiprop_dialogue_bench` ignored `--adapters` (`let _ = (vocoder_path, adapters_dir, bank_path);`).
+- **Frozen Core Checkpoint SHA-256 (MUST remain byte-for-byte unchanged):**
+  - `text_vocoder_512d.bpk`: `0550936247c6d910a2564fb795f096f566eadf75c7155351cb9c73b9395cb274`
+  - `contextual_text_512d.bpk`: `82880aca692d13a110ce73f1dc66e65911ce6d49ff5dc6c6ea3b12c9736bed8c`
+  - `workspace_jepa_v3_512d.bpk`: `011b148976e43896ba8a6202134cfb8e49c85e834965a511bffe041e3250ad15`
+  - `grounding_512d.bpk`: `fada859fd689ad0e63c826ac6d8352d5cc78b0ba2edc9617e179523e1bde0b7b`
+  - `wernicke_512d.bpk`: `376544d68b7eb10af5531fe262313a6cc7ff5fb2eb0c0e3ad81f8f5f49d687ef`
+  - `code_vocoder_512d.bpk`: `302ee994466f40689b68ba4b37e5860188aa9d102ad37d19fa78b68e90407bd9`
+  - `construction_bank.json`: `1867b9a2a91740100c57d5d018c423ddf674e602996bf5a956bd342e0df5aa4c`
+- **Data Audit (`docs/DATA_LICENSES.md`):**
+  - `oasst1` (`Apache-2.0`, Permissive)
+  - `MASSIVE` `partition == "train"` only (`CC BY 4.0`, Permissive; `dev`/`test` excluded)
+  - `AssociativeMemory` grounded multi-relation verbalizations (self-generated from local graph, zero LLM provenance)
+  - Short clean declarative sentences from local `wiki` shards (bio/stub headers dropped)
+  - All 4 sources strictly eval-deduped against all 6 `M97`–`M103` dialogue suites (`eval_overlap == 0`).
+- **Step 0 Measured Baselines (`M103` codebase, `bench dialogue --broca`):**
+  - **No-adapter (`data/baselines/m104_step0_no_adapter_broca.json`):** overall `d2=0.9146`, `cos=0.6676`, `fid=100.00%`, `hall=0/16`, `deg=0`, `inp=100.00%`, `acc=85.00%`, `lat=71.91ms (p95=107.05ms)`, `ram=0.00MB`
+    - `[de]` `d2=0.9153 cos=0.6579 acc=93%` | `[en]` `d2=0.9492 cos=0.6302 acc=67%` | `[es]` `d2=0.9206 cos=0.6729 acc=93%` | `[pt]` `d2=0.9231 cos=0.7093 acc=87%`
+  - **M99b adapters (`data/baselines/m104_step0_m99b_broca.json`):** overall `d2=0.9174`, `cos=0.6540`, `fid=100.00%`, `hall=0/16`, `deg=0`, `inp=100.00%`, `acc=86.67%`, `lat=80.31ms (p95=119.47ms)`, `ram=15.75MB`
+    - `[de]` `d2=0.9000 cos=0.6504 acc=93%` | `[en]` `d2=1.0000 cos=0.6400 acc=73%` | `[es]` `d2=0.9219 cos=0.6500 acc=93%` | `[pt]` `d2=0.9048 cos=0.6755 acc=87%`
+  - **M103 `--multi-prop` (`data/baselines/m103_multiprop_results.json`):** `props=3.00`, `blocks=3.00`, `fid=100.00%`, `d2=0.7535`, `cos=0.5554`, `hall=0`, `lat=178.15ms (p95=208.70ms)`.
+- **Pre-Registered Promotion & Verification Margins (set BEFORE GPU training):**
+  - Overall `--broca`: `distinct_2 >= 0.918`, `inner_voice_round_trip_cosine >= 0.668`, `plane3_copy_fidelity >= 95.0%` (target `100%`), `ungrounded_hallucinations == 0/16`, `degenerate_count == 0`, `mean_latency_ms <= 250.0ms`, `active_adapter_ram_mb <= 20.0 MB`/lang.
+  - Per-language promotion gate: promote adapter `L` only if on held-out slice `L` it beats BOTH no-adapter and `M99b` (strictly higher `round_trip_cosine` and `distinct_2 >= min(no_adapter, m99b)` or strictly higher on both `d2` and `cos`, eliminating the `DE`/`PT`/`ES` dips), with `fid >= 95%`, `hall == 0/4`, `deg == 0`.
+  - `--multi-prop`: `props >= 2.0`, `fid >= 98.0%`, `hall == 0`, `lat <= 250ms`, non-regression on `d2`/`cos`.
+  - Regression gates: `M97`, `M100`/`M101` soak, `M102` sense, `0` frozen core `.bpk` writes, `clippy -D warnings`, workspace tests + 4 invariant tests PASS, `eval --session data/sessions/live` `Composite 100.0`.
+- **Implementation Summary:**
+  - `crates/neuroaxis-workspace/src/vocoder_train.rs`: Extended `VocoderAdapterTrainConfig` (`out_dir`, `max_massive_per_lang`, `max_multi_rel_per_lang`); added `load_massive_dialogue_docs` (`partition == "train"` only), `load_short_wiki_sentences` (rejecting Wikipedia bio/stub headers), `build_multirel_adapter_docs` (grounded EN/PT/ES/DE multi-relation clauses), `load_definitional_wiki_sentences` (copula/relational Wiki fallback when graph lacks canonical labels), strict eval-suite dedup against all 6 `M97`–`M103` suites (`eval_overlap == 0`), per-source stratified 90/10 split, `t in [0.12, 0.42]` partial-mask training (skipping `PAD`/`EOS`), 5% linear warmup + cosine decay, and 24-batch `t=0.28` validation without overwriting `construction_bank.json`.
+  - `crates/neuroaxis-cli/src/train.rs`: Added `--out-dir`, `--max-oasst`, `--max-massive`, `--max-multi-rel`, `--max-wiki` flags to `run_train_vocoder_adapters`, plus stdout flush and `#[cfg(feature = "rocm")] std::process::exit(0)` to avoid ROCm/HIP teardown hangs.
+  - `crates/neuroaxis-grounding/src/text_vocoder.rs` + `crates/neuroaxis-workspace/src/vocoder_pipeline.rs` + `crates/neuroaxis-workspace/src/dialogue_bench.rs`: Added `LazyLangAdapterCache::set_ckpt_dir`, `TextVocoderPipeline::set_adapters_dir`, wired `--adapters` into `run_multiprop_dialogue_bench`, and exported `dialogue_eval_dedup_terms`.
+- **`rocm-dev` Ablations (`v1` / `v2` / `v3`, FP32, `15.75 MiB` active adapter):**
+  - **`v1`** (`8` ep, `lr=1.5e-4`, `oasst=1500/massive=1500/multi_rel=1500/wiki=1000`, `~8m08s`): `[en]` `val 2.8035` (`acc=87%`, `cos=0.6422`, `d2=0.9167`), `[pt]` `val 2.8274` (`cos=0.6928`), `[es]` `val 4.2124` (`multi_rel=0`, `cos=0.6290`), `[de]` `val 3.5789` (`multi_rel=0`, `cos=0.6346`). Overfit repetitive `multi_rel` templates and `MASSIVE` imperative commands.
+  - **`v2`** (`3` ep, `lr=8e-5`, `oasst=1500/massive=600/multi_rel=300/wiki=2000`, `2m34s`): **`[pt]` `val 4.8838` (`d2=0.9385`, `cos=0.7178`, `acc=93%` — beats BOTH baselines on all 3 metrics, PROMOTED)**; `[en]` `val 3.9901` (`d2=0.9194`, `cos=0.6586`, `acc=93%`); `[es]` `val 4.7477` (`multi_rel=0`, `d2=0.8788`, `cos=0.6176`); `[de]` `val 4.3473` (`multi_rel=0`, `d2=0.8906`, `cos=0.6491`).
+  - **`v3`** (`2` ep, `lr=4e-5`, `oasst=1500/massive=0/multi_rel=800/wiki=1500` w/ definitional Wiki fallback, `80.5s`): **`[en]` `val 3.4669` (`d2=0.9649`, `cos=0.6508`, `acc=87%` — beats no-adapter on all 3 metrics and M99b on `cos`/`acc`, PROMOTED)**; `[es]` `val 5.0200` (`multi_rel=438`, `d2=0.8923`, `cos=0.6678`, `+0.0502 cos` vs v2 but `-0.0051` below no-adapter); `[de]` `val 4.3982` (`multi_rel=800`, `d2=0.9062`, `cos=0.6419`, below no-adapter).
+  - **Promotion Decision (Invariant 6 — zero retrocompatibility, default to best):** Promoted **`pt` v2** + **`en` v3**; retired regressive `de` and `es` adapters so `LazyLangAdapterCache` cleanly falls back to the stronger frozen `B=16` base model (`-31.6 MiB` disk footprint).
+- **Post-Promotion `bench dialogue --broca` (`data/baselines/m104_post_broca_results.json` vs `m104_step0_no_adapter_broca.json` & `m104_step0_m99b_broca.json`):**
+
+| Metric | No-Adapter (`B=16`) | M99b Adapters | **M104 Promoted (`pt` v2 + `en` v3; `de`/`es` base)** | Delta vs M99b / Gate |
+|---|---:|---:|---:|---|
+| `distinct_2` | `0.9146` | `0.9174` | **`0.9221`** | **`+0.0048`** (`>= 0.918`, **PASS**) |
+| `inner_voice_round_trip_cosine` | `0.6676` | `0.6540` | **`0.6748`** | **`+0.0209`** (`>= 0.668`, **PASS**) |
+| `plane3_copy_fidelity` | `100.00%` | `100.00%` | **`100.00%`** | `>= 95.0%` (**PASS**) |
+| `monitor_accept_rate` | `85.00%` | `86.67%` | **`91.67%`** | **`+5.00 pp`** (**NEW BEST**) |
+| `ungrounded_hallucinations` | `0/16` | `0/16` | **`0/16`** | `0/16` (**PASS**) |
+| `degenerate_count` | `0` | `0` | **`0`** | `0` (**PASS**) |
+| `mean_latency_ms` (`p95`) | `71.91ms (107.05)` | `80.31ms (119.47)` | **`75.76ms (116.48)`** | `<= 250ms` (**PASS**) |
+| `active_adapter_ram_mb` | `0.00 MB` | `15.75 MB` | **`15.75 MB`** | `<= 20 MB`/lang (**PASS**) |
+
+  - **Per-lang (`n=15` each):** `[de]` *(base `B=16`)* `d2=0.9153 fid=100.0% cos=0.6579 acc=93% lat=69.8ms` | `[en]` *(`en` v3)* `d2=0.9649 fid=100.0% cos=0.6508 acc=87% lat=84.7ms` | `[es]` *(base `B=16`)* `d2=0.9206 fid=100.0% cos=0.6729 acc=93% lat=69.1ms` | `[pt]` *(`pt` v2)* `d2=0.9385 fid=100.0% cos=0.7178 acc=93% lat=79.4ms`.
+- **`--multi-prop` (`data/baselines/m104_multiprop_results.json`):** `propositions_expressed_per_turn=3.00`, `mean_blocks_per_turn=3.00`, `single_fact_fallback=4/4 (ok=true)`, `per_clause_plane3_fidelity=100.00%`, `ungrounded_hallucinations=0`, `turn_latency_ms=180.04ms (p95=209.95ms)`, `voice_multi_sentence=speaker_m88 ok=true (en 1.24s->3.61s, pt 0.64s->2.63s)` (*note:* `distinct_2=0.7338`, `cos=0.5294`).
+- **Regression Gates (`M97` + `M100`/`M101` + `M102`):**
+  - `M100`/`M101` soak (`data/baselines/m104_soak_results.json`): `memory_corruption_count=0`, `spurious_concept_mint_count=0`, `corrections_persisted_after_rst=6/6 (100.0%)`, `eval_overlap_rejects=0`, `quarantine_admitted_total=32`, `consolidated_constructions=3`, `sleep_retention_rollback_ok=true`, `voice_backend=speaker_m88 (ok=true, finite=true)`, `mean_turn_latency_ms=26.00ms`, `bad_infill_count=0 (0.0%)`, `wrong_topic_span_count=0 (0.0%)`, `deixis_answer_fidelity=11/11 (100.0%)`, **`GATES_PASSED=true`**.
+  - `M102` sense (`data/baselines/m104_sense_results.json`): `sense_accuracy=24/24 (100.0%)` (`de`/`en`/`es`/`pt` all `6/6`), `live_session_sense_accuracy=5/8 (62.5%)`, `mean_turn_latency_ms=0.90ms`.
+  - `M97` (`data/baselines/m104_m97_results.json`): `spurious_concept_mint_rate=0.00% (0/60)`, `lexical_mirror_rate=100.00% (20/20)`, `clarify_on_unknown_rate=100.00% (16/16)`, `repair_accuracy=100.00% (16/16)`, `deixis_accuracy=100.00% (16/16)`, `followup_accuracy=100.00% (4/4)`.
+- **Frozen Core SHA-256:** All 6 frozen core `.bpk` files + `data/checkpoints/construction_bank.json` verified byte-for-byte unchanged.

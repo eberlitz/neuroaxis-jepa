@@ -3343,6 +3343,95 @@ fn split_rendered_clauses(text: &str) -> Vec<String> {
     out
 }
 
+pub(crate) fn dialogue_eval_dedup_terms() -> (
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+) {
+    let mut utterances = std::collections::HashSet::new();
+    let mut subjects = std::collections::HashSet::new();
+    let norm_utt = |s: &str| -> String {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let push_utt = |set: &mut std::collections::HashSet<String>, s: &str| {
+        let n = norm_utt(s);
+        if n.len() >= 6 {
+            set.insert(n);
+        }
+    };
+    let push_subj = |set: &mut std::collections::HashSet<String>, s: &str| {
+        let n = normalize_token(s);
+        if n.len() >= 3 {
+            set.insert(n);
+        }
+    };
+    for json_str in [
+        EMBEDDED_DIALOGUE_SUITE_JSON,
+        EMBEDDED_NOISY_SUITE_JSON,
+        EMBEDDED_BROCA_SUITE_JSON,
+        EMBEDDED_SOAK_SUITE_JSON,
+        EMBEDDED_SENSE_SUITE_JSON,
+        EMBEDDED_MULTIPROP_SUITE_JSON,
+    ] {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) else {
+            continue;
+        };
+        if let Some(arr) = val.get("dialogues").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(turns) = item.get("turns").and_then(|v| v.as_array()) {
+                    for t in turns {
+                        if let Some(txt) = t.get("text").and_then(|v| v.as_str()) {
+                            push_utt(&mut utterances, txt);
+                        }
+                        if let Some(txt) = t.get("user_text").and_then(|v| v.as_str()) {
+                            push_utt(&mut utterances, txt);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(arr) = val.get("cases").and_then(|v| v.as_array()) {
+            for item in arr {
+                for k in ["user_text", "draft_gist", "expected_reply", "turn_1", "turn_2"] {
+                    if let Some(txt) = item.get(k).and_then(|v| v.as_str()) {
+                        push_utt(&mut utterances, txt);
+                    }
+                }
+                for k in ["subject", "homograph", "expected_sense_label", "distractor_sense_label"] {
+                    if let Some(s) = item.get(k).and_then(|v| v.as_str()) {
+                        push_subj(&mut subjects, s);
+                    }
+                }
+                if let Some(spans) = item.get("copy_spans").and_then(|v| v.as_array()) {
+                    for sp in spans {
+                        if let Some(s) = sp.as_str() {
+                            push_subj(&mut subjects, s);
+                        }
+                    }
+                }
+                if let Some(facts) = item.get("facts").and_then(|v| v.as_array()) {
+                    for f in facts {
+                        if let Some(t) = f.get("target").and_then(|v| v.as_str()) {
+                            push_subj(&mut subjects, t);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(arr) = val.get("turns").and_then(|v| v.as_array()) {
+            for t in arr {
+                if let Some(txt) = t.get("text").and_then(|v| v.as_str()) {
+                    push_utt(&mut utterances, txt);
+                }
+            }
+        }
+    }
+    (utterances, subjects)
+}
+
 fn check_multiprop_suite_disjoint(
     suite: &MultiPropDialogueSuite,
     data_root: &Path,
@@ -3569,8 +3658,11 @@ pub fn run_multiprop_dialogue_bench(
         device.clone(),
     )
     .map_err(|e| format!("TextVocoderPipeline load: {e}"))?;
+    if let Some(dir) = adapters_dir {
+        pipeline.set_adapters_dir(dir);
+    }
     pipeline.warmup();
-    let _ = (vocoder_path, adapters_dir, bank_path);
+    let _ = (vocoder_path, bank_path);
 
     let voice = crate::neural_voice::NeuralVoiceSynthesizer::load_speaker_or_fallback(
         crate::voice_synth::VoiceProsodyConfig::default(),

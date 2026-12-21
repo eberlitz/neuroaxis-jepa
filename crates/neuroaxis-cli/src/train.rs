@@ -2603,6 +2603,40 @@ pub(crate) fn run_train_vocoder_adapters(args: &[String]) -> Result<(), String> 
                         .collect();
                 }
             }
+            "--out-dir" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.out_dir = Some(PathBuf::from(v));
+                }
+            }
+            "--max-oasst" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_oasst_per_lang =
+                        v.parse().map_err(|_| format!("invalid --max-oasst '{v}'"))?;
+                }
+            }
+            "--max-massive" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_massive_per_lang =
+                        v.parse().map_err(|_| format!("invalid --max-massive '{v}'"))?;
+                }
+            }
+            "--max-multi-rel" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_multi_rel_per_lang =
+                        v.parse().map_err(|_| format!("invalid --max-multi-rel '{v}'"))?;
+                }
+            }
+            "--max-wiki" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_wiki_per_lang =
+                        v.parse().map_err(|_| format!("invalid --max-wiki '{v}'"))?;
+                }
+            }
             "--data-root" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -2660,6 +2694,10 @@ pub(crate) fn run_train_vocoder_adapters(args: &[String]) -> Result<(), String> 
             (params as f64) * 4.0 / (1024.0 * 1024.0)
         );
     }
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    #[cfg(feature = "rocm")]
+    std::process::exit(0);
+    #[cfg(not(feature = "rocm"))]
     Ok(())
 }
 

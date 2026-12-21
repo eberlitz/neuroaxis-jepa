@@ -3154,6 +3154,11 @@ impl LazyLangAdapterCache {
         }
     }
 
+    pub fn set_ckpt_dir(&mut self, ckpt_dir: impl Into<std::path::PathBuf>) {
+        self.ckpt_dir = ckpt_dir.into();
+        self.active = None;
+    }
+
     pub fn ckpt_path_for(&self, lang: &str) -> std::path::PathBuf {
         let l = lang.trim().to_ascii_lowercase();
         let short = l.split(['-', '_']).next().unwrap_or("en");

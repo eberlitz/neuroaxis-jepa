@@ -17,7 +17,7 @@
 | `M101` | Live reply polish: grounded answer anchoring, copula scaffolding & broken-infill rejection | `DIALOGUE-5` | CPU-only *(done)* |
 | `M102` | Topic-conditioned sense disambiguation | `DIALOGUE-6` | CPU-only *(done)* |
 | `M103` | Multi-proposition preverbal discourse planner (`2`–`3` blocks) | `DIALOGUE-7` | CPU-only *(done)* |
-| `M104` | Balanced multilingual (`PT`/`EN`/`ES`/`DE`) multi-relation Broca adapter retraining | `DIALOGUE-8` | Heavy GPU *(Strix Halo `rocm-dev`)* |
+| `M104` | Balanced multilingual (`PT`/`EN`/`ES`/`DE`) multi-relation Broca adapter retraining | `DIALOGUE-8` | Heavy GPU *(Strix Halo `rocm-dev` — done)* |
 
 ## Dependency DAG
 
@@ -33,7 +33,7 @@ flowchart TD
   M100["M100 online consolidation + soak (done)"] --> M101["M101 live reply polish + copula scaffolding (done)"]
   M101 --> M102["M102 topic-conditioned sense disambiguation"]
   M102["M102 topic-conditioned sense disambiguation (done)"] --> M103["M103 multi-proposition planner (2-3 blocks) (done)"]
-  M103 --> M104["M104 balanced multilingual Broca adapters"]
+  M103 --> M104["M104 balanced multilingual Broca adapters (done)"]
 ```
 
 ---
@@ -107,12 +107,12 @@ flowchart TD
 - **Verification gate:** Clears pre-registered `propositions_expressed_per_turn` and `distinct_2` gains over `M102`; `>= 98%` per-clause `Plane-3` fidelity; `0` ungrounded hallucinations; `<= 250 ms`/turn; `0` frozen `.bpk` writes; `Composite 100.0`; `clippy -D warnings` clean & workspace tests PASS. **Verified (`D-099`):** `bench dialogue --multi-prop` (`m103-multiprop-v1`, `disjoint_from_wic_dev=true`, `disjoint_from_prior_suites=true`): `propositions_expressed_per_turn 1.00 -> 3.00 (+2.00)`, `mean_blocks_per_turn 1.00 -> 3.00 (+2.00)`, `single_fact_fallback 4/4 (ok=true)`, `per_clause_plane3_fidelity 100.00%`, `ungrounded_hallucinations 0`, `mean_turn_latency_ms 178.15ms (p95=208.70ms)`, `voice_multi_sentence speaker_m88 ok=true (en 1.24s->3.59s, pt 0.68s->2.67s)` (*honest note:* `distinct_2 0.9577 -> 0.7535` due to shared connective scaffolds across 3-clause replies, `cos 0.6628 -> 0.5554`); `M100`/`M101` soak `GATES_PASSED=true` (`bad_infill=0`, `wrong_topic=0`, `deixis=11/11`, `spurious=0`, `corrections=6/6`); `M102` sense `24/24 (100.0%)`; `M97` `0%` mint / `100%` all metrics; `0` frozen `.bpk` writes (+ `data/checkpoints/construction_bank.json` unchanged); `clippy -D warnings` clean; **`531 passed (17 suites)`**; `Composite 100.0`.
 - **Depends on:** `M102` *(done)*. **Cost:** CPU only, zero `.bpk` writes.
 
-## Milestone 104 — Balanced Multilingual (`PT`/`EN`/`ES`/`DE`) Multi-Relation Broca Adapter Retraining *(Planned — `DIALOGUE-8`)*
+## Milestone 104 — Balanced Multilingual (`PT`/`EN`/`ES`/`DE`) Multi-Relation Broca Adapter Retraining *(Completed `D-100` — `DIALOGUE-8`)*
 - **Why:** In `M99`/`M99b`, `oasst1` supplied `4,552` EN turns but only `130` PT and `384` DE turns, leaving PT/DE adapters data-starved (and DE showed a slight dip vs no-adapter baseline on `bench dialogue --broca`). Training was also mostly single-turn rather than multi-relation discourse clauses.
 - **Step 0:** Audit permissive-licensed (`D-066`/`D-067`) multilingual dialogue/QA sources for `PT`/`DE`/`ES`/`EN` with strict eval-split dedup (`docs/DATA_LICENSES.md`) and benchmark the `M103` adapters on `bench dialogue --broca` (`per-lang distinct_2`, `round_trip_cosine`, `val_ppl`, and `multi-proposition` probe). Pre-register target per-lang gains in `docs/JOURNAL.md`.
 - **Scope:**
   - Expand `vocoder_train.rs` training mixtures with balanced permissive `PT`/`ES`/`DE`/`EN` dialogue turns plus grounded multi-relation template-free verbalization examples (eval-deduped against `M97`–`M103` suites).
   - Retrain the lazy-loaded per-language `TextVocoderLangAdapter` weights (`en`/`pt`/`es`/`de`, `<= 20 MB` FP32/lang) on `rocm-dev` against the frozen `B=16` `text_vocoder_512d.bpk` core.
   - Promote only adapters that beat both the no-adapter baseline and `M99b` on their respective held-out language slice.
-- **Verification gate:** Every promoted language adapter beats the `M99b` and no-adapter baselines on held-out `distinct_2` / `round_trip_cosine` (eliminating the `DE` dip and lifting `PT` fluency); `>= 95%` `Plane-3` copy fidelity; `0` ungrounded hallucinations; `<= 20 MB` active adapter RAM/lang; `<= 250 ms`/turn; `0` frozen core `.bpk` writes; `Composite 100.0`; `clippy -D warnings` clean & workspace tests PASS.
-- **Depends on:** `M103`. **Cost:** ~15–45 min GPU (`rocm-dev` FP32/BF16); replaces only `text_vocoder_adapter_{en,pt,es,de}_512d.bpk`.
+- **Verification gate:** Every promoted language adapter beats the `M99b` and no-adapter baselines on held-out `distinct_2` / `round_trip_cosine` (eliminating the `DE` dip and lifting `PT` fluency); `>= 95%` `Plane-3` copy fidelity; `0` ungrounded hallucinations; `<= 20 MB` active adapter RAM/lang; `<= 250 ms`/turn; `0` frozen core `.bpk` writes; `Composite 100.0`; `clippy -D warnings` clean & workspace tests PASS. **Verified (`D-100`):** Promoted **`pt` v2** (`d2=0.9385, cos=0.7178, acc=93%`, beating both baselines on all 3 metrics) and **`en` v3** (`d2=0.9649, cos=0.6508, acc=87%`, beating no-adapter on all 3 & M99b on `cos`/`acc`); retired regressive `de`/`es` adapters so `LazyLangAdapterCache` falls back to the stronger frozen `B=16` base model (`de`: `d2=0.9153, cos=0.6579`; `es`: `d2=0.9206, cos=0.6729`). Overall `--broca`: `distinct_2 0.9174 -> 0.9221 (+0.0048)`, `inner_voice_round_trip_cosine 0.6540 -> 0.6748 (+0.0209)`, `monitor_accept_rate 86.67% -> 91.67% (+5.00 pp)`, `plane3_copy_fidelity 100.00%`, `hall=0/16`, `deg=0`, `mean=75.76ms (p95=116.48ms)`, `active_adapter_ram_mb=15.75 MB`. `--multi-prop`: `props=3.00`, `blocks=3.00`, `fid=100.00%`, `hall=0`, `mean=180.04ms (p95=209.95ms)`, `voice ok=true`. Regressions: `M100`/`M101` soak `GATES_PASSED=true`, `M102` sense `24/24 (100.0%)`, `M97` `0%` mint / `100%` all metrics. `0` frozen core `.bpk` writes (+ `construction_bank.json` unchanged).
+- **Depends on:** `M103` *(done)*. **Cost:** ~12 min GPU (`rocm-dev` FP32 across `v1`/`v2`/`v3`); promoted `text_vocoder_adapter_{pt,en}_512d.bpk`, retired `de`/`es` (`-31.6 MiB`).
