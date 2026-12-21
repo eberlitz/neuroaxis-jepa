@@ -3234,3 +3234,783 @@ mod m102_sense_tests {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// M103: Multi-Proposition Preverbal Discourse Planner Probe (`bench dialogue --multi-prop`)
+// ---------------------------------------------------------------------------
+
+const EMBEDDED_MULTIPROP_SUITE_JSON: &str = include_str!("dialogue_multiprop_suite.json");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiPropFact {
+    pub rel: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiPropDialogueCase {
+    pub id: String,
+    pub lang: String,
+    pub subject: String,
+    pub user_text: String,
+    #[serde(default)]
+    pub single_fact_control: bool,
+    pub facts: Vec<MultiPropFact>,
+    #[serde(default)]
+    pub forbidden_spans: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiPropDialogueSuite {
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    pub cases: Vec<MultiPropDialogueCase>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MultiPropLangStats {
+    pub multi_cases: usize,
+    pub propositions_expressed_sum: usize,
+    pub blocks_used_sum: usize,
+    pub single_fact_hits: usize,
+    pub single_fact_total: usize,
+    pub per_clause_fidelity_sum: f32,
+    pub clauses_total: usize,
+    pub round_trip_cos_sum: f32,
+    pub hallucinations: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiPropSample {
+    pub id: String,
+    pub lang: String,
+    pub single_fact_control: bool,
+    pub propositions_expressed: usize,
+    pub blocks_used: usize,
+    pub clause_fidelity: f32,
+    pub hallucinated: bool,
+    pub reply: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiPropDialogueBenchReport {
+    pub mode: String,
+    pub suite_version: String,
+    pub case_count: usize,
+    pub multi_fact_cases: usize,
+    pub single_fact_cases: usize,
+    pub propositions_expressed_per_turn: f32,
+    pub mean_blocks_per_turn: f32,
+    pub single_fact_fallback_hits: usize,
+    pub single_fact_fallback_total: usize,
+    pub single_fact_fallback_ok: bool,
+    pub per_clause_plane3_fidelity: f32,
+    pub distinct_2: f32,
+    pub inner_voice_round_trip_cosine: f32,
+    pub ungrounded_hallucinations: usize,
+    pub mean_turn_latency_ms: f32,
+    pub p95_turn_latency_ms: f32,
+    pub voice_backend: String,
+    pub voice_m87_m88_multi_sentence_ok: bool,
+    pub voice_en_single_dur_secs: f32,
+    pub voice_en_multi_dur_secs: f32,
+    pub voice_pt_single_dur_secs: f32,
+    pub voice_pt_multi_dur_secs: f32,
+    pub disjoint_from_wic_dev: bool,
+    pub disjoint_from_prior_suites: bool,
+    pub by_lang: BTreeMap<String, MultiPropLangStats>,
+    pub samples: Vec<MultiPropSample>,
+}
+
+fn split_rendered_clauses(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        cur.push(ch);
+        if matches!(ch, '.' | '!' | '?') {
+            let t = cur.trim();
+            if !t.is_empty() && t.chars().any(|c| c.is_alphanumeric()) {
+                out.push(t.to_string());
+            }
+            cur.clear();
+        }
+    }
+    let rem = cur.trim();
+    if !rem.is_empty() && rem.chars().any(|c| c.is_alphanumeric()) {
+        out.push(rem.to_string());
+    }
+    out
+}
+
+fn check_multiprop_suite_disjoint(
+    suite: &MultiPropDialogueSuite,
+    data_root: &Path,
+) -> (bool, bool, Vec<String>) {
+    let mut probe_lemmas: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for c in &suite.cases {
+        probe_lemmas.insert(normalize_token(&c.subject));
+        for f in &c.facts {
+            probe_lemmas.insert(normalize_token(&f.target));
+        }
+    }
+    probe_lemmas.retain(|s| !s.is_empty());
+
+    let mut overlaps = Vec::new();
+    let mut disj_wic = true;
+    let wic_path = data_root.join("eval").join("wic").join("dev.data.txt");
+    if let Ok(raw) = fs::read_to_string(&wic_path) {
+        for line in raw.lines() {
+            if let Some(lemma) = line.split('\t').next() {
+                let norm = normalize_token(lemma);
+                if probe_lemmas.contains(&norm) {
+                    disj_wic = false;
+                    overlaps.push(format!("wic:{norm}"));
+                }
+            }
+        }
+    }
+
+    let mut prior_tokens: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for json_str in [
+        EMBEDDED_DIALOGUE_SUITE_JSON,
+        EMBEDDED_NOISY_SUITE_JSON,
+        EMBEDDED_BROCA_SUITE_JSON,
+        EMBEDDED_SOAK_SUITE_JSON,
+        EMBEDDED_SENSE_SUITE_JSON,
+    ] {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) {
+            if let Some(arr) = val.get("dialogues").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(facts) = item.get("setup_facts").and_then(|v| v.as_array()) {
+                        for f in facts {
+                            if let Some(s) = f.get("subject").and_then(|v| v.as_str()) {
+                                prior_tokens.insert(normalize_token(s));
+                            }
+                            if let Some(o) = f.get("object").and_then(|v| v.as_str()) {
+                                prior_tokens.insert(normalize_token(o));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(arr) = val.get("cases").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(h) = item.get("homograph").and_then(|v| v.as_str()) {
+                        prior_tokens.insert(normalize_token(h));
+                    }
+                    if let Some(s) = item.get("expected_sense_label").and_then(|v| v.as_str()) {
+                        prior_tokens.insert(normalize_token(s));
+                    }
+                    if let Some(s) = item.get("distractor_sense_label").and_then(|v| v.as_str()) {
+                        prior_tokens.insert(normalize_token(s));
+                    }
+                }
+            }
+            if let Some(arr) = val.get("seed_facts").and_then(|v| v.as_array()) {
+                for f in arr {
+                    if let Some(s) = f.get("subject").and_then(|v| v.as_str()) {
+                        prior_tokens.insert(normalize_token(s));
+                    }
+                    if let Some(o) = f.get("object").and_then(|v| v.as_str()) {
+                        prior_tokens.insert(normalize_token(o));
+                    }
+                }
+            }
+        }
+    }
+    let mut disj_prior = true;
+    for tok in &probe_lemmas {
+        if prior_tokens.contains(tok) {
+            disj_prior = false;
+            overlaps.push(format!("prior:{tok}"));
+        }
+    }
+    (disj_wic, disj_prior, overlaps)
+}
+
+fn seed_multiprop_case_engine(
+    case: &MultiPropDialogueCase,
+    idx: usize,
+    ckpt_dir: &Path,
+    device: &Device,
+) -> Result<(CognitiveEngine, String), String> {
+    let dim = 512usize;
+    let lang = LanguageTag::new(&case.lang);
+    let base = (idx as u64 + 1).wrapping_mul(10_007);
+    let mut mem = AssociativeMemory::new(dim);
+
+    let subj_emb = deterministic_unit_vec(base, dim);
+    let subj_id = mem
+        .insert_concept(
+            SemanticCategory::PhysicalObject,
+            PartOfSpeech::Noun,
+            Some(format!("Subject {}", case.subject)),
+            subj_emb,
+            None,
+            0,
+        )
+        .map_err(|e| format!("insert_concept({}) failed: {e}", case.subject))?;
+    let subj_norm = normalize_token(&case.subject);
+    mem.bind_lexeme_hebbian(&subj_norm, lang.clone(), subj_id, 0.95);
+    mem.set_canonical_label(subj_id, lang.clone(), &subj_norm);
+
+    let mut gist_parts = vec![case.subject.clone()];
+    for (fidx, fact) in case.facts.iter().enumerate() {
+        let rel = parse_rel_kind(&fact.rel);
+        let obj_emb = deterministic_unit_vec(base.wrapping_add((fidx as u64 + 1) * 313), dim);
+        let obj_id = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                if rel == SemanticRelationKind::HasProperty {
+                    PartOfSpeech::Adjective
+                } else {
+                    PartOfSpeech::Noun
+                },
+                Some(format!("Target {}", fact.target)),
+                obj_emb,
+                None,
+                0,
+            )
+            .map_err(|e| format!("insert_concept({}) failed: {e}", fact.target))?;
+        let obj_norm = normalize_token(&fact.target);
+        mem.bind_lexeme_hebbian(&obj_norm, lang.clone(), obj_id, 0.95);
+        mem.set_canonical_label(obj_id, lang.clone(), &obj_norm);
+        mem.learn_relation_with_source_status(
+            subj_id,
+            rel,
+            obj_id,
+            0.92,
+            0,
+            RelationSource::HumanDirect,
+        );
+        gist_parts.push(fact.target.clone());
+    }
+
+    // Seed unrelated distractor concepts so hallucination checks test real memory leakage.
+    for (didx, fspan) in case.forbidden_spans.iter().enumerate() {
+        let d_emb = deterministic_unit_vec(base.wrapping_add((didx as u64 + 1) * 7_919), dim);
+        let did = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some(format!("Distractor {fspan}")),
+                d_emb,
+                None,
+                0,
+            )
+            .map_err(|e| format!("insert_concept({fspan}) failed: {e}"))?;
+        let d_norm = normalize_token(fspan);
+        mem.bind_lexeme_hebbian(&d_norm, lang.clone(), did, 0.90);
+        mem.set_canonical_label(did, lang.clone(), &d_norm);
+    }
+
+    let engine = crate::session::build_configured_engine_from_dir(
+        mem,
+        ckpt_dir,
+        None,
+        false,
+        device.clone(),
+    )
+    .map_err(|e| format!("multiprop engine init failed: {e}"))?;
+
+    Ok((engine, gist_parts.join(" ")))
+}
+
+fn has_internal_silence_pause(pcm: &[f32], min_pause_samples: usize) -> bool {
+    if pcm.len() < min_pause_samples * 3 {
+        return false;
+    }
+    let start = pcm.len() / 10;
+    let end = pcm.len() - start;
+    let mut run = 0usize;
+    for &s in &pcm[start..end] {
+        if s.abs() < 1e-4 {
+            run += 1;
+            if run >= min_pause_samples {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_multiprop_dialogue_bench(
+    baseline: bool,
+    vocoder_path: Option<&Path>,
+    adapters_dir: Option<&Path>,
+    bank_path: Option<&Path>,
+    suite_path: Option<&Path>,
+    data_root: &Path,
+) -> Result<MultiPropDialogueBenchReport, String> {
+    let raw = if let Some(p) = suite_path {
+        fs::read_to_string(p)
+            .map_err(|e| format!("failed to read multiprop suite {}: {e}", p.display()))?
+    } else {
+        EMBEDDED_MULTIPROP_SUITE_JSON.to_string()
+    };
+    let suite: MultiPropDialogueSuite =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid multiprop suite JSON: {e}"))?;
+    let (disj_wic, disj_prior, _overlaps) = check_multiprop_suite_disjoint(&suite, data_root);
+    let device = Device::flex();
+    let ckpt_dir = data_root.join("checkpoints");
+
+    let cfg = crate::vocoder_pipeline::TextVocoderPipelineConfig {
+        max_discourse_blocks: if baseline { 1 } else { 3 },
+        ..Default::default()
+    };
+    let mut pipeline = crate::vocoder_pipeline::TextVocoderPipeline::load_from_dir(
+        cfg,
+        &ckpt_dir,
+        512,
+        device.clone(),
+    )
+    .map_err(|e| format!("TextVocoderPipeline load: {e}"))?;
+    pipeline.warmup();
+    let _ = (vocoder_path, adapters_dir, bank_path);
+
+    let voice = crate::neural_voice::NeuralVoiceSynthesizer::load_speaker_or_fallback(
+        crate::voice_synth::VoiceProsodyConfig::default(),
+        &ckpt_dir,
+        device.clone(),
+    );
+    let voice_backend = voice.active_backend_label().to_string();
+
+    let mut multi_fact_cases = 0usize;
+    let mut single_fact_cases = 0usize;
+    let mut props_sum = 0usize;
+    let mut blocks_sum = 0usize;
+    let mut single_hits = 0usize;
+    let mut single_total = 0usize;
+    let mut clause_fid_sum = 0.0f32;
+    let mut clauses_total = 0usize;
+    let mut cos_sum = 0.0f32;
+    let mut cos_count = 0usize;
+    let mut hallucinations = 0usize;
+    let mut latencies_ms: Vec<f32> = Vec::with_capacity(suite.cases.len());
+    let mut all_replies: Vec<String> = Vec::with_capacity(suite.cases.len());
+    let mut by_lang: BTreeMap<String, MultiPropLangStats> = BTreeMap::new();
+    let mut samples: Vec<MultiPropSample> = Vec::with_capacity(suite.cases.len());
+
+    let mut first_multi_en = String::new();
+    let mut first_multi_pt = String::new();
+
+    for (idx, case) in suite.cases.iter().enumerate() {
+        let (mut engine, gist) = seed_multiprop_case_engine(case, idx, &ckpt_dir, &device)?;
+        let lang = LanguageTag::new(&case.lang);
+        let t0 = Instant::now();
+        let telemetry = engine
+            .step_with_source(
+                SensoryInput::Utterance {
+                    lang: lang.clone(),
+                    text: case.user_text.clone(),
+                },
+                RelationSource::HumanDirect,
+            )
+            .map_err(|e| format!("multiprop case {} engine step failed: {e}", case.id))?;
+        let ctx_state = engine.context_state().to_vec();
+        let thought = neuroaxis_core::ThoughtState {
+            epoch: telemetry.epoch,
+            elapsed_ms: 0,
+            step_latency_ms: 0.0,
+            preferred_lang: lang.clone(),
+            is_idle: false,
+            idle_streak: 0,
+            sleep_cycles: engine.sleep_cycles(),
+            context_state: ctx_state,
+            telemetry,
+            memory_stats: neuroaxis_core::RuntimeMemoryStats::default(),
+        };
+        let reply = pipeline
+            .synthesize_thought_with_engine(&thought, &engine)
+            .map(|o| o.text)
+            .unwrap_or_default();
+        let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        latencies_ms.push(elapsed_ms);
+
+        let reply_lc = reply.to_lowercase();
+        let clauses = split_rendered_clauses(&reply);
+        let blocks_used = clauses.len().max(if reply.trim().is_empty() { 0 } else { 1 });
+
+        let mut expressed = 0usize;
+        let mut expressed_targets: Vec<String> = Vec::new();
+        for f in &case.facts {
+            let t_lc = f.target.to_lowercase();
+            if reply_lc.contains(&t_lc) {
+                expressed += 1;
+                expressed_targets.push(t_lc);
+            }
+        }
+
+        // Per-clause Plane-3 fidelity: every emitted clause must contain its expected target
+        // (and subject when it mentions the subject rather than a pronoun).
+        let mut case_fid_sum = 0.0f32;
+        let mut case_clauses = 0usize;
+        if clauses.is_empty() {
+            case_clauses = 1;
+            case_fid_sum = 0.0;
+        } else {
+            for cl in &clauses {
+                let cl_lc = cl.to_lowercase();
+                let mut req_spans: Vec<String> = Vec::new();
+                for f in &case.facts {
+                    if cl_lc.contains(&f.target.to_lowercase()) {
+                        req_spans.push(f.target.clone());
+                    }
+                }
+                if req_spans.is_empty() {
+                    case_fid_sum += 0.0;
+                } else {
+                    case_fid_sum +=
+                        crate::inner_voice::LeveltSelfMonitor::plane3_fidelity(cl, &req_spans);
+                }
+                case_clauses += 1;
+            }
+        }
+        let case_mean_fid = case_fid_sum / (case_clauses as f32);
+        clause_fid_sum += case_fid_sum;
+        clauses_total += case_clauses;
+
+        let bad_forbidden = case
+            .forbidden_spans
+            .iter()
+            .any(|fs| reply_lc.contains(&fs.to_lowercase()));
+        let bad_degen = reply.trim().is_empty()
+            || clauses
+                .iter()
+                .any(|cl| crate::inner_voice::LeveltSelfMonitor::is_degenerate(cl));
+        let hallucinated = bad_forbidden || bad_degen;
+        if hallucinated {
+            hallucinations += 1;
+        }
+
+        let rt_cos = if let Some(enc) = engine.contextual_text_encoder() {
+            if let (Ok(rv), Ok(gv)) = (
+                enc.encode_sentences_with_lookup(std::slice::from_ref(&reply), |_| None, &device),
+                enc.encode_sentences_with_lookup(&[gist], |_| None, &device),
+            ) {
+                if let (Some(r), Some(g)) = (rv.first(), gv.first()) {
+                    let c = neuroaxis_core::cosine_similarity(r, g).clamp(-1.0, 1.0);
+                    cos_sum += c;
+                    cos_count += 1;
+                    c
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        let lst = by_lang.entry(case.lang.clone()).or_default();
+        lst.per_clause_fidelity_sum += case_fid_sum;
+        lst.clauses_total += case_clauses;
+        lst.round_trip_cos_sum += rt_cos;
+        if hallucinated {
+            lst.hallucinations += 1;
+        }
+
+        if case.single_fact_control {
+            single_fact_cases += 1;
+            single_total += 1;
+            lst.single_fact_total += 1;
+            if blocks_used == 1 && expressed == 1 && !hallucinated {
+                single_hits += 1;
+                lst.single_fact_hits += 1;
+            }
+        } else {
+            multi_fact_cases += 1;
+            props_sum += expressed;
+            blocks_sum += blocks_used;
+            lst.multi_cases += 1;
+            lst.propositions_expressed_sum += expressed;
+            lst.blocks_used_sum += blocks_used;
+            if case.lang == "en" && first_multi_en.is_empty() && blocks_used >= 2 {
+                first_multi_en = reply.clone();
+            }
+            if case.lang == "pt" && first_multi_pt.is_empty() && blocks_used >= 2 {
+                first_multi_pt = reply.clone();
+            }
+        }
+
+        all_replies.push(reply.clone());
+        samples.push(MultiPropSample {
+            id: case.id.clone(),
+            lang: case.lang.clone(),
+            single_fact_control: case.single_fact_control,
+            propositions_expressed: expressed,
+            blocks_used,
+            clause_fidelity: case_mean_fid,
+            hallucinated,
+            reply,
+        });
+    }
+
+    // Smoke-test M87/M88 voice multi-sentence synthesis & clause pause.
+    let en_multi_txt = if !first_multi_en.is_empty() {
+        first_multi_en
+    } else {
+        "Falcon is a raptor. Also, falcon is swift. It is found in cliff.".to_string()
+    };
+    let pt_multi_txt = if !first_multi_pt.is_empty() {
+        first_multi_pt
+    } else {
+        "Falcao é uma rapina. Além disso, falcao é veloz. É encontrado em penhasco.".to_string()
+    };
+    let en_single_txt = split_rendered_clauses(&en_multi_txt)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "Falcon is a raptor.".to_string());
+    let pt_single_txt = split_rendered_clauses(&pt_multi_txt)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "Falcao é uma rapina.".to_string());
+
+    let synth_req = |txt: &str, l: &str| crate::voice_synth::VoiceSynthesisRequest {
+        text: txt.to_string(),
+        lang: LanguageTag::new(l),
+        intent: crate::speech_decoder::DiscourseIntent::GroundedQaAnswer,
+        affect: neuroaxis_core::AffectSnapshot::default(),
+        detail_anchor: None,
+    };
+    let en_s = voice.synthesize(&synth_req(&en_single_txt, "en"));
+    let en_m = voice.synthesize(&synth_req(&en_multi_txt, "en"));
+    let pt_s = voice.synthesize(&synth_req(&pt_single_txt, "pt"));
+    let pt_m = voice.synthesize(&synth_req(&pt_multi_txt, "pt"));
+
+    let voice_finite = |sp: &crate::voice_synth::SynthesizedSpeech| {
+        !sp.pcm_f32.is_empty() && sp.pcm_f32.iter().all(|s| s.is_finite())
+    };
+    let voice_m87_m88_multi_sentence_ok = voice_finite(&en_s)
+        && voice_finite(&en_m)
+        && voice_finite(&pt_s)
+        && voice_finite(&pt_m)
+        && en_m.duration_secs > en_s.duration_secs
+        && pt_m.duration_secs > pt_s.duration_secs
+        && has_internal_silence_pause(&en_m.pcm_f32, 1600)
+        && has_internal_silence_pause(&pt_m.pcm_f32, 1600);
+
+    latencies_ms.sort_by(|a, b| a.total_cmp(b));
+    let mean_turn_latency_ms = if latencies_ms.is_empty() {
+        0.0
+    } else {
+        latencies_ms.iter().sum::<f32>() / latencies_ms.len() as f32
+    };
+    let p95_turn_latency_ms = if latencies_ms.is_empty() {
+        0.0
+    } else {
+        let p95_idx = ((latencies_ms.len() as f32 * 0.95).ceil() as usize)
+            .saturating_sub(1)
+            .min(latencies_ms.len() - 1);
+        latencies_ms[p95_idx]
+    };
+
+    let propositions_expressed_per_turn = if multi_fact_cases == 0 {
+        0.0
+    } else {
+        props_sum as f32 / multi_fact_cases as f32
+    };
+    let mean_blocks_per_turn = if multi_fact_cases == 0 {
+        0.0
+    } else {
+        blocks_sum as f32 / multi_fact_cases as f32
+    };
+    let per_clause_plane3_fidelity = if clauses_total == 0 {
+        0.0
+    } else {
+        clause_fid_sum / clauses_total as f32
+    };
+    let inner_voice_round_trip_cosine = if cos_count == 0 {
+        0.0
+    } else {
+        cos_sum / cos_count as f32
+    };
+    let distinct_2 = compute_distinct_2(&all_replies);
+    let single_fact_fallback_ok = single_total > 0 && single_hits == single_total;
+
+    Ok(MultiPropDialogueBenchReport {
+        mode: if baseline {
+            "m102_single_block_baseline".to_string()
+        } else {
+            "m103_multi_prop_planner".to_string()
+        },
+        suite_version: suite.version,
+        case_count: suite.cases.len(),
+        multi_fact_cases,
+        single_fact_cases,
+        propositions_expressed_per_turn,
+        mean_blocks_per_turn,
+        single_fact_fallback_hits: single_hits,
+        single_fact_fallback_total: single_total,
+        single_fact_fallback_ok,
+        per_clause_plane3_fidelity,
+        distinct_2,
+        inner_voice_round_trip_cosine,
+        ungrounded_hallucinations: hallucinations,
+        mean_turn_latency_ms,
+        p95_turn_latency_ms,
+        voice_backend,
+        voice_m87_m88_multi_sentence_ok,
+        voice_en_single_dur_secs: en_s.duration_secs,
+        voice_en_multi_dur_secs: en_m.duration_secs,
+        voice_pt_single_dur_secs: pt_s.duration_secs,
+        voice_pt_multi_dur_secs: pt_m.duration_secs,
+        disjoint_from_wic_dev: disj_wic,
+        disjoint_from_prior_suites: disj_prior,
+        by_lang,
+        samples,
+    })
+}
+
+pub fn print_multiprop_dialogue_bench_report(r: &MultiPropDialogueBenchReport) {
+    println!(
+        "=== M103 Multi-Proposition Dialogue Probe ({} / {}) ===",
+        r.suite_version, r.mode
+    );
+    println!(
+        "  propositions_expressed_per_turn: {:.2} ({} multi-fact cases)",
+        r.propositions_expressed_per_turn, r.multi_fact_cases
+    );
+    println!(
+        "  mean_blocks_per_turn:            {:.2}",
+        r.mean_blocks_per_turn
+    );
+    println!(
+        "  single_fact_fallback:            {}/{} (ok={})",
+        r.single_fact_fallback_hits, r.single_fact_fallback_total, r.single_fact_fallback_ok
+    );
+    println!(
+        "  per_clause_plane3_fidelity:      {:.2}%",
+        r.per_clause_plane3_fidelity * 100.0
+    );
+    println!("  distinct_2:                      {:.4}", r.distinct_2);
+    println!(
+        "  inner_voice_round_trip_cosine:   {:.4}",
+        r.inner_voice_round_trip_cosine
+    );
+    println!(
+        "  ungrounded_hallucinations:       {}",
+        r.ungrounded_hallucinations
+    );
+    println!(
+        "  turn_latency_ms:                 mean={:.2}ms | p95={:.2}ms",
+        r.mean_turn_latency_ms, r.p95_turn_latency_ms
+    );
+    println!(
+        "  voice_multi_sentence:            backend={} ok={} (en {:.2}s->{:.2}s, pt {:.2}s->{:.2}s)",
+        r.voice_backend,
+        r.voice_m87_m88_multi_sentence_ok,
+        r.voice_en_single_dur_secs,
+        r.voice_en_multi_dur_secs,
+        r.voice_pt_single_dur_secs,
+        r.voice_pt_multi_dur_secs
+    );
+    println!(
+        "  disjoint:                        wic_dev={} prior_suites={}",
+        r.disjoint_from_wic_dev, r.disjoint_from_prior_suites
+    );
+    for (lang, st) in &r.by_lang {
+        let props = if st.multi_cases == 0 {
+            0.0
+        } else {
+            st.propositions_expressed_sum as f32 / st.multi_cases as f32
+        };
+        let blks = if st.multi_cases == 0 {
+            0.0
+        } else {
+            st.blocks_used_sum as f32 / st.multi_cases as f32
+        };
+        let fid = if st.clauses_total == 0 {
+            0.0
+        } else {
+            st.per_clause_fidelity_sum / st.clauses_total as f32 * 100.0
+        };
+        println!(
+            "    [{lang}] props={props:.2} blocks={blks:.2} fid={fid:.1}% single={}/{} hall={}",
+            st.single_fact_hits, st.single_fact_total, st.hallucinations
+        );
+    }
+    println!("--- Sample Replies ---");
+    for s in r.samples.iter().take(12) {
+        println!(
+            "  [{} {} single={}] props={} blk={} fid={:.2} hall={} -> \"{}\"",
+            s.id,
+            s.lang,
+            s.single_fact_control,
+            s.propositions_expressed,
+            s.blocks_used,
+            s.clause_fidelity,
+            s.hallucinated,
+            s.reply
+        );
+    }
+}
+
+pub fn print_multiprop_dialogue_bench_comparison(
+    base: &MultiPropDialogueBenchReport,
+    cur: &MultiPropDialogueBenchReport,
+) {
+    println!("=== M103 Multi-Proposition Comparison ===");
+    println!(
+        "  propositions_expressed_per_turn: {:.2} -> {:.2} ({:+.2})",
+        base.propositions_expressed_per_turn,
+        cur.propositions_expressed_per_turn,
+        cur.propositions_expressed_per_turn - base.propositions_expressed_per_turn
+    );
+    println!(
+        "  mean_blocks_per_turn:            {:.2} -> {:.2} ({:+.2})",
+        base.mean_blocks_per_turn,
+        cur.mean_blocks_per_turn,
+        cur.mean_blocks_per_turn - base.mean_blocks_per_turn
+    );
+    println!(
+        "  distinct_2:                      {:.4} -> {:.4} ({:+.4})",
+        base.distinct_2,
+        cur.distinct_2,
+        cur.distinct_2 - base.distinct_2
+    );
+    println!(
+        "  inner_voice_round_trip_cosine:   {:.4} -> {:.4} ({:+.4})",
+        base.inner_voice_round_trip_cosine,
+        cur.inner_voice_round_trip_cosine,
+        cur.inner_voice_round_trip_cosine - base.inner_voice_round_trip_cosine
+    );
+    println!(
+        "  per_clause_plane3_fidelity:      {:.2}% -> {:.2}%",
+        base.per_clause_plane3_fidelity * 100.0,
+        cur.per_clause_plane3_fidelity * 100.0
+    );
+    println!(
+        "  ungrounded_hallucinations:       {} -> {}",
+        base.ungrounded_hallucinations, cur.ungrounded_hallucinations
+    );
+    println!(
+        "  mean_turn_latency_ms:            {:.2}ms -> {:.2}ms",
+        base.mean_turn_latency_ms, cur.mean_turn_latency_ms
+    );
+}
+
+#[cfg(test)]
+mod m103_multiprop_tests {
+    use super::*;
+
+    #[test]
+    fn m103_multiprop_suite_is_disjoint_from_wic_dev_and_prior_suites() {
+        let suite: MultiPropDialogueSuite =
+            serde_json::from_str(EMBEDDED_MULTIPROP_SUITE_JSON).expect("parse multiprop suite");
+        let data_root = Path::new("../../data");
+        let (disj_wic, disj_prior, overlaps) = check_multiprop_suite_disjoint(&suite, data_root);
+        assert!(disj_wic, "WiC dev overlap found: {overlaps:?}");
+        assert!(disj_prior, "prior dialogue suite overlap found: {overlaps:?}");
+        assert_eq!(suite.cases.len(), 24);
+        assert_eq!(
+            suite.cases.iter().filter(|c| c.single_fact_control).count(),
+            4
+        );
+    }
+}

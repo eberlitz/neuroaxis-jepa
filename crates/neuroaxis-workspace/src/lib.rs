@@ -14,6 +14,7 @@ pub mod declarative_index;
 pub mod deep_sleep;
 pub mod dialogue_bench;
 pub mod discourse;
+pub mod discourse_planner;
 pub mod embodied;
 pub mod encoder_alignment;
 pub mod engine;

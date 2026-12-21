@@ -301,6 +301,10 @@ where
     Ok(batch.into_iter().next().unwrap_or_default())
 }
 
+fn default_max_discourse_blocks() -> usize {
+    3
+}
+
 /// Runtime configuration for [`TextVocoderPipeline`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextVocoderPipelineConfig {
@@ -308,6 +312,8 @@ pub struct TextVocoderPipelineConfig {
     pub min_confidence: f32,
     pub decode: VocoderDecodeConfig,
     pub enable_broca_failover: bool,
+    #[serde(default = "default_max_discourse_blocks")]
+    pub max_discourse_blocks: usize,
 }
 
 impl Default for TextVocoderPipelineConfig {
@@ -317,6 +323,7 @@ impl Default for TextVocoderPipelineConfig {
             min_confidence: 0.15,
             decode: VocoderDecodeConfig::default(),
             enable_broca_failover: true,
+            max_discourse_blocks: default_max_discourse_blocks(),
         }
     }
 }
@@ -1217,6 +1224,250 @@ impl TextVocoderPipeline {
         let aff = &thought.telemetry.affect;
         let affect_b = AffectBucket::from_valence_pain_joy(aff.valence, aff.pain, aff.joy);
         let conf_b = ConfidenceBucket::from_confidence(1.0 - thought.telemetry.epistemic_dispersion);
+
+        // M103: Multi-proposition chained `B=16` block planning & per-clause Levelt monitoring.
+        // Falls through cleanly to the single-block M102 path when fewer than 2 distinct grounded
+        // propositions exist or when `max_discourse_blocks < 2`.
+        if self.config.max_discourse_blocks >= 2 {
+            if let Some(engine) = engine_opt {
+                let plan = crate::discourse_planner::plan_preverbal_propositions(
+                    engine,
+                    thought,
+                    act,
+                    raw_user_text,
+                    self.config.max_discourse_blocks,
+                );
+                if plan.propositions.len() >= 2 {
+                    let bank = bank_override.unwrap_or(&self.construction_bank);
+                    let lang_tag = &thought.preferred_lang;
+                    let lookup_fn = |w: &str| -> Option<&[f32]> {
+                        engine
+                            .memory()
+                            .resolve_lexeme(lang_tag, w)
+                            .first()
+                            .and_then(|&(c, _)| {
+                                engine
+                                    .memory()
+                                    .concept_embedding(engine.memory().canonical_id(c))
+                            })
+                    };
+                    let mut prefix_token_ids: Vec<u16> = Vec::new();
+                    let max_prefix = 256usize.saturating_sub(voc.block_size());
+                    let mut clauses_out: Vec<String> = Vec::with_capacity(plan.propositions.len());
+                    let mut all_copy_spans: Vec<String> = Vec::new();
+                    let mut total_copy_hits = 0usize;
+                    let mut cos_sum = 0.0f32;
+                    let mut fid_sum = 0.0f32;
+                    let mut recent_clause_ids = self.recent_construction_ids.clone();
+
+                    for (c_idx, prop) in plan.propositions.iter().enumerate() {
+                        let entries = bank.retrieve_for_clause_role_readonly(
+                            act,
+                            prop.role,
+                            prop.relation,
+                            affect_b,
+                            conf_b,
+                            lang_str,
+                            prop.copy_keys.get(1).map(Vec::as_slice),
+                            2,
+                            &recent_clause_ids,
+                        );
+                        if entries.is_empty() {
+                            continue;
+                        }
+                        let mut clause_drafts: Vec<(String, Vec<u16>, usize)> = Vec::new();
+                        let mut draft_texts: Vec<String> = Vec::new();
+                        let mut chosen_entry = &entries[0];
+                        for (k, entry) in entries.iter().take(2).enumerate() {
+                            let (tpl_ids, hole_mask) =
+                                EpisodicConstructionBank::compile_to_canvas(
+                                    entry,
+                                    bpe,
+                                    voc.block_size(),
+                                    prop.copy_spans.len(),
+                                );
+                            let candidate_text_and_ids = if hole_mask.iter().any(|&h| h) {
+                                let seed = thought
+                                    .epoch
+                                    .wrapping_mul(0x9E37_79B9)
+                                    ^ ((c_idx as u64 + 1) * 131 + k as u64 + 1);
+                                voc.inpaint_canvas_with_adapter(
+                                    bpe,
+                                    &prefix_token_ids,
+                                    &tpl_ids,
+                                    &hole_mask,
+                                    slots,
+                                    &cond,
+                                    &prop.copy_keys,
+                                    &prop.copy_spans,
+                                    4,
+                                    0.35 * (k as f32),
+                                    seed,
+                                    adp_ref,
+                                    &self.device,
+                                )
+                                .ok()
+                                .filter(|r| r.all_finite)
+                                .map(|r| {
+                                    (
+                                        clean_rendered_whitespace(&r.text),
+                                        r.token_ids,
+                                        r.copy_hits,
+                                    )
+                                })
+                            } else {
+                                Some((
+                                    clean_rendered_whitespace(
+                                        &EpisodicConstructionBank::realize_grounded_fallback(
+                                            entry,
+                                            &prop.copy_spans,
+                                        ),
+                                    ),
+                                    tpl_ids,
+                                    prop.copy_spans.len(),
+                                ))
+                            };
+                            if let Some((txt, tids, chits)) = candidate_text_and_ids {
+                                if !txt.is_empty() {
+                                    draft_texts.push(txt.clone());
+                                    clause_drafts.push((txt, tids, chits));
+                                }
+                            }
+                        }
+
+                        // Determine required Plane-3 spans for this clause based on skeleton slots.
+                        let req_spans: &[String] = if chosen_entry.template.contains("{SLOT_0}") {
+                            &prop.copy_spans
+                        } else if prop.copy_spans.len() > 1 {
+                            &prop.copy_spans[1..]
+                        } else {
+                            &prop.copy_spans
+                        };
+                        let encoded_clause_plan: Option<Vec<f32>> = ctx_enc.and_then(|enc| {
+                            let query = prop.copy_spans.join(" ");
+                            enc.encode_sentences_with_lookup(&[query], lookup_fn, &self.device)
+                                .ok()
+                                .and_then(|mut v| v.pop())
+                                .filter(|v| l2_norm(v) > 1e-6)
+                                .map(|v| l2_normalize(&v))
+                        });
+                        let monitor_plan = encoded_clause_plan
+                            .as_deref()
+                            .or_else(|| slots.first().map(Vec::as_slice))
+                            .or(preverbal_plan);
+
+                        let decision = self.self_monitor.select_best_draft_with_lookup(
+                            &draft_texts,
+                            req_spans,
+                            &[],
+                            monitor_plan,
+                            ctx_enc,
+                            lookup_fn,
+                            &self.device,
+                        );
+                        let (mut win_text, win_tids, win_hits, win_cos, win_fid) = match decision
+                            .winner
+                        {
+                            Some(w)
+                                if w.plane3_fidelity >= 1.0
+                                    && !LeveltSelfMonitor::is_degenerate(&w.text) =>
+                            {
+                                let (t, tids, hits) = clause_drafts
+                                    .get(w.index)
+                                    .cloned()
+                                    .unwrap_or_else(|| (w.text.clone(), Vec::new(), 0));
+                                chosen_entry = entries.get(w.index).unwrap_or(&entries[0]);
+                                (t, tids, hits, w.round_trip_cosine, w.plane3_fidelity)
+                            }
+                            _ => {
+                                let fb = clean_rendered_whitespace(
+                                    &EpisodicConstructionBank::realize_grounded_fallback(
+                                        &entries[0],
+                                        &prop.copy_spans,
+                                    ),
+                                );
+                                let fid = LeveltSelfMonitor::plane3_fidelity(&fb, req_spans);
+                                let fb_ids = bpe.encode(&fb);
+                                (fb, fb_ids, prop.copy_spans.len(), 0.55, fid)
+                            }
+                        };
+
+                        // Capitalize leading letter and ensure terminal punctuation so joining clauses
+                        // never triggers `has_broken_infill` interior-period-before-lowercase check.
+                        if let Some(first_alpha) = win_text.chars().position(|c| c.is_alphabetic()) {
+                            let chars = win_text.chars().collect::<Vec<_>>();
+                            let up = chars[first_alpha].to_uppercase().to_string();
+                            let prefix: String = chars[..first_alpha].iter().collect();
+                            let suffix: String = chars[first_alpha + 1..].iter().collect();
+                            win_text = format!("{prefix}{up}{suffix}");
+                        }
+                        win_text = win_text.trim().to_string();
+                        if !win_text.ends_with(['.', '!', '?']) {
+                            win_text.push('.');
+                        }
+
+                        total_copy_hits += win_hits;
+                        cos_sum += win_cos;
+                        fid_sum += win_fid;
+                        recent_clause_ids.push(chosen_entry.id.clone());
+                        if recent_clause_ids.len() > 8 {
+                            recent_clause_ids.remove(0);
+                        }
+                        for sp in &prop.copy_spans {
+                            if !all_copy_spans.contains(sp) {
+                                all_copy_spans.push(sp.clone());
+                            }
+                        }
+                        for tid in win_tids {
+                            if tid != neuroaxis_grounding::BPE_PAD_ID {
+                                prefix_token_ids.push(tid);
+                            }
+                        }
+                        if prefix_token_ids.len() > max_prefix {
+                            let excess = prefix_token_ids.len() - max_prefix;
+                            prefix_token_ids.drain(..excess);
+                        }
+                        clauses_out.push(win_text);
+                    }
+
+                    if !clauses_out.is_empty() {
+                        self.recent_construction_ids = recent_clause_ids;
+                        let n = clauses_out.len() as f32;
+                        let mean_cos = cos_sum / n;
+                        let mean_fid = fid_sum / n;
+                        let full_text = clauses_out.join(" ");
+                        self.stats.native_emissions = self.stats.native_emissions.saturating_add(1);
+                        self.stats.total_copy_hits = self
+                            .stats
+                            .total_copy_hits
+                            .saturating_add(total_copy_hits as u64);
+                        if !all_copy_spans.is_empty() && mean_fid >= 1.0 {
+                            self.record_verified_reply(VerifiedReplyMeta {
+                                epoch: thought.epoch,
+                                raw_user_text: raw_user_text.to_string(),
+                                rendered_reply: full_text.clone(),
+                                copy_spans: all_copy_spans,
+                                act,
+                                affect: affect_b,
+                                confidence: conf_b,
+                                lang: lang_str.to_string(),
+                                round_trip_cosine: mean_cos,
+                                plane3_fidelity: mean_fid,
+                            });
+                        }
+                        let out = TalkerOutput {
+                            epoch: thought.epoch,
+                            language: thought.preferred_lang.clone(),
+                            text: full_text,
+                            source: TalkerSource::NativeVocoder,
+                            latency_ms: t0.elapsed().as_secs_f32() * 1000.0,
+                            fallback_reason: None,
+                        };
+                        return self.record_output(out);
+                    }
+                }
+            }
+        }
 
         // Retrieve top-3 grounded construction skeletons & compile masked canvases (`M99`/`M100`).
         let entries = if !copy_spans.is_empty() {

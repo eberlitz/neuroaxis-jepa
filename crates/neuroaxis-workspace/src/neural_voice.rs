@@ -849,12 +849,111 @@ impl NeuralVoiceSynthesizer {
     pub fn klatt_config(&self) -> &VoiceProsodyConfig {
         self.klatt_fallback.config()
     }
+}
 
-    /// Synthesizes `16 kHz` finite PCM speech using `ExpressiveVoiceCfmModel` or `VoiceCfmModel`
-    /// + `Vocos iSTFT` when loaded, failing over silently to Klatt `M45` if unloaded or non-finite.
-    ///
-    /// Strictly silent on Sleep.
+/// Splits multi-sentence text into trimmed clause units on `.`, `!`, `?` boundaries (`M103`).
+pub fn split_voice_clauses(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        cur.push(ch);
+        if matches!(ch, '.' | '!' | '?') {
+            let t = cur.trim();
+            if !t.is_empty() && t.chars().any(|c| c.is_alphanumeric()) {
+                out.push(t.to_string());
+            }
+            cur.clear();
+        }
+    }
+    let rem = cur.trim();
+    if !rem.is_empty() && rem.chars().any(|c| c.is_alphanumeric()) {
+        out.push(rem.to_string());
+    }
+    out
+}
+
+fn apply_raised_cosine_edge_fades(pcm: &mut [f32], fade_len: usize) {
+    let n = fade_len.min(pcm.len() / 2);
+    if n == 0 {
+        return;
+    }
+    for i in 0..n {
+        let g = 0.5 * (1.0 - (PI * i as f32 / n as f32).cos());
+        pcm[i] *= g;
+        let tail = pcm.len() - 1 - i;
+        pcm[tail] *= g;
+    }
+}
+
+impl NeuralVoiceSynthesizer {
+    /// Synthesizes speech for `req`, automatically splitting multi-sentence replies into
+    /// prosodic clauses with smooth raised-cosine edge fades and clean inter-clause pauses (`M103`).
     pub fn synthesize(&self, req: &VoiceSynthesisRequest) -> SynthesizedSpeech {
+        if matches!(req.intent, DiscourseIntent::SleepConsolidation) || req.text.trim().is_empty() {
+            return SynthesizedSpeech::silent();
+        }
+        let clauses = split_voice_clauses(&req.text);
+        if clauses.len() <= 1 {
+            return self.synthesize_single_clause(req);
+        }
+
+        let mut merged_pcm: Vec<f32> = Vec::new();
+        let mut weighted_f0_sum = 0.0f32;
+        let mut total_dur = 0.0f32;
+        let mut last_term_f0 = 0.0f32;
+        let mut peak_abs = 0.0f32;
+        let mut rate_sum = 0.0f32;
+        let mut phoneme_total = 0usize;
+        let mut sample_rate = VOICE_SAMPLE_RATE;
+
+        for (idx, cl) in clauses.iter().enumerate() {
+            let mut cl_req = req.clone();
+            cl_req.text = cl.clone();
+            let mut sp = self.synthesize_single_clause(&cl_req);
+            if sp.pcm_f32.is_empty() || !sp.pcm_f32.iter().all(|s| s.is_finite()) {
+                continue;
+            }
+            sample_rate = sp.sample_rate;
+            apply_raised_cosine_edge_fades(&mut sp.pcm_f32, 128);
+            peak_abs = peak_abs.max(sp.peak_abs);
+            weighted_f0_sum += sp.mean_f0_hz * sp.duration_secs;
+            total_dur += sp.duration_secs;
+            last_term_f0 = sp.terminal_f0_hz;
+            rate_sum += sp.speaking_rate_scale;
+            phoneme_total += sp.phoneme_count;
+            merged_pcm.extend_from_slice(&sp.pcm_f32);
+            if idx + 1 < clauses.len() {
+                let pause_samples = if cl.trim_end().ends_with('?') {
+                    3200 // 200 ms @ 16 kHz
+                } else {
+                    2560 // 160 ms @ 16 kHz
+                };
+                merged_pcm.resize(merged_pcm.len() + pause_samples, 0.0);
+            }
+        }
+        if merged_pcm.is_empty() {
+            return self.synthesize_single_clause(req);
+        }
+        let duration_secs = merged_pcm.len() as f32 / sample_rate as f32;
+        let mean_f0_hz = if total_dur > 1e-4 {
+            weighted_f0_sum / total_dur
+        } else {
+            160.0
+        };
+        SynthesizedSpeech {
+            sample_rate,
+            pcm_f32: merged_pcm,
+            duration_secs,
+            mean_f0_hz,
+            terminal_f0_hz: last_term_f0,
+            speaking_rate_scale: rate_sum / clauses.len() as f32,
+            peak_abs,
+            formant_shift_ratio: 1.0,
+            phoneme_count: phoneme_total,
+        }
+    }
+
+    fn synthesize_single_clause(&self, req: &VoiceSynthesisRequest) -> SynthesizedSpeech {
         if matches!(req.intent, DiscourseIntent::SleepConsolidation) || req.text.trim().is_empty() {
             return SynthesizedSpeech::silent();
         }
@@ -3986,5 +4085,44 @@ mod m88_tests {
         let desc = extract_indep_log_mel_stats_80d(&sp.pcm_f32);
         assert_eq!(desc.len(), VOICE_MEL_BANDS * 2);
         assert!(desc.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn m103_multi_sentence_synthesis_inserts_clean_clause_pauses() {
+        let synth = NeuralVoiceSynthesizer::klatt_only(VoiceProsodyConfig::default());
+        let clauses = split_voice_clauses("Falcon is a raptor. It is swift. Found in cliff?");
+        assert_eq!(clauses.len(), 3);
+        let single = synth.synthesize(&VoiceSynthesisRequest {
+            text: "Falcon is a raptor.".to_string(),
+            lang: LanguageTag::en(),
+            intent: DiscourseIntent::GroundedQaAnswer,
+            affect: AffectSnapshot::default(),
+            detail_anchor: None,
+        });
+        let multi = synth.synthesize(&VoiceSynthesisRequest {
+            text: "Falcon is a raptor. Also, falcon is swift. It is found in cliff.".to_string(),
+            lang: LanguageTag::en(),
+            intent: DiscourseIntent::GroundedQaAnswer,
+            affect: AffectSnapshot::default(),
+            detail_anchor: None,
+        });
+        assert!(!multi.pcm_f32.is_empty());
+        assert!(multi.pcm_f32.iter().all(|s| s.is_finite()));
+        assert!(multi.duration_secs > single.duration_secs);
+        // Must contain at least one 160 ms (2560-sample) silent inter-clause pause.
+        let mut max_zero_run = 0usize;
+        let mut cur_run = 0usize;
+        for &s in &multi.pcm_f32 {
+            if s.abs() < 1e-6 {
+                cur_run += 1;
+                max_zero_run = max_zero_run.max(cur_run);
+            } else {
+                cur_run = 0;
+            }
+        }
+        assert!(
+            max_zero_run >= 2560,
+            "expected >= 2560 silent pause samples, got {max_zero_run}"
+        );
     }
 }

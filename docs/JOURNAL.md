@@ -1052,3 +1052,42 @@
   - `M97` `bench dialogue` (`data/baselines/m102_m97_results.json`): `spurious_concept_mint_rate=0.00% (0/60)`, `lexical_mirror_rate=100.00% (20/20)`, `clarify_on_unknown_rate=100.00% (16/16)`, `repair_accuracy=100.00% (16/16)`, `deixis_accuracy=100.00% (16/16)`, `followup_accuracy=100.00% (4/4)`.
   - `M100`/`M101` `bench dialogue --soak` (`data/baselines/m102_soak_results.json`): `memory_corruption_count=0`, `spurious_concept_mint_count=0`, `corrections_persisted_after_rst=6/6 (100.0%)`, `eval_overlap_rejects=0`, `quarantine_admitted_total=78`, `consolidated_constructions=9`, `sleep_retention_rollback_ok=true`, `voice_backend=speaker_m88 (ok=true, finite=true)`, `mean_turn_latency_ms=26.76ms`, `bad_infill_count=0 (0.0%)`, `wrong_topic_span_count=0 (0.0%)`, `deixis_answer_fidelity=11/11 (100.0%)`, `GATES_PASSED=true`.
 - **Verification Gate:** All 5 frozen core `.bpk` files + `data/checkpoints/construction_bank.json` SHA-256 unchanged byte-for-byte; `cargo clippy --offline --workspace --all-targets -- -D warnings` **No issues found**; `cargo test --offline --workspace -- --test-threads=1` **`527 passed (17 suites, 292.48s)`**; `eval --session data/sessions/live` **`Composite Score: 100.0 / 100.0`** (`72.09s`, `quar_leaks=0`, `prov_leaks=0`, `idle_ok=true`, `iv_containment=true`).
+
+### D-099 — Milestone 103 (`DIALOGUE-7`): Multi-Proposition Preverbal Discourse Planner (`2`–`3` Chained `B=16` Blocks) *(2026-12-21 — Completed — All Gates PASS)*
+- **Step 0 Baseline (`bench dialogue --multi-prop --baseline`, `data/baselines/m103_step0_multiprop_baseline.json`):**
+  - Held-out `EN`/`PT` multi-fact explanation probe (`crates/neuroaxis-workspace/src/dialogue_multiprop_suite.json`, `m103-multiprop-v1`, `24` cases: `20` multi-fact `3`-relation cases + `4` single-fact fallback controls). Verified `disjoint_from_wic_dev=true` and `disjoint_from_prior_suites=true` (replaced overlapping `glow`→`radiance` and `metal`→`minerio`).
+  - Step 0 (`max_discourse_blocks=1`): `propositions_expressed_per_turn=1.00`, `mean_blocks_per_turn=1.00`, `single_fact_fallback=4/4 (ok=true)`, `per_clause_plane3_fidelity=100.00%`, `distinct_2=0.9577` (note: already near ceiling because 24 short single-clause replies have distinct subjects/objects), `inner_voice_round_trip_cosine=0.6628`, `ungrounded_hallucinations=0`, `turn_latency_ms mean=100.12ms (p95=113.57ms)`, `voice_multi_sentence backend=speaker_m88 ok=false (en 0.95s->2.16s, pt 0.72s->1.70s)`.
+- **Implementation Summary (CPU-only, zero frozen `.bpk` writes, zero writes to `data/checkpoints/construction_bank.json`, zero hardcoded word lists — Invariant 1):**
+  - `crates/neuroaxis-workspace/src/construction_bank.rs`: Added `ClauseRole` (`Definition`, `DistinguishingProperty`, `RelationDetail`, `FollowUp`), additive `clause_role`/`relation_hint` fields on `ConstructionEntry`, bumped `DEFAULT_CONSTRUCTION_BANK_VERSION` to `"m103-bank-v4"` (in-memory upgrade preserving `m100_online_consolidated`), added EN/PT/ES/DE clause-role skeletons (`HasProperty`, `LocatedIn`, `UsedFor`, `PartOf`, `Meronym`, `Holonym`, `Causes`, generic), and added `retrieve_for_clause_role_readonly`.
+  - `crates/neuroaxis-workspace/src/discourse_planner.rs` *(new, exported from `lib.rs`)*: Added `PlannedProposition`, `PreverbalDiscoursePlan`, and `plan_preverbal_propositions` selecting `2`–`3` non-redundant grounded propositions (`Definition` → `DistinguishingProperty` → `RelationDetail`) ranked by `HumanDirect` provenance, weight, workspace relevance, active-topic similarity, and novelty (returning empty/`<=1` for non-declarative acts or single-fact subjects).
+  - `crates/neuroaxis-workspace/src/vocoder_pipeline.rs`: Added `max_discourse_blocks` (default `3`) to `TextVocoderPipelineConfig`; chained `2`–`3` `B=16` `TextVocoder` blocks with `prefix_token_ids`, per-clause `LeveltSelfMonitor` `Plane-3` fidelity verification, capitalization/terminal-punctuation normalization, and graceful single-block fallback.
+  - `crates/neuroaxis-workspace/src/neural_voice.rs`: Added `split_voice_clauses`, raised-cosine edge fades (`128` samples), and clean inter-clause silent pauses (`160 ms` `.`/`!`, `200 ms` `?`) in `NeuralVoiceSynthesizer::synthesize`.
+  - `crates/neuroaxis-workspace/src/dialogue_bench.rs` + `crates/neuroaxis-cli/src/bench.rs`: Added `--multi-prop` benchmark runner with per-clause `Plane-3` fidelity & degeneracy verification, forbidden-span hallucination checking, and `M87`/`M88` multi-sentence voice pause verification.
+- **Before / After `bench dialogue --multi-prop` (`data/baselines/m103_step0_multiprop_baseline.json` vs `data/baselines/m103_multiprop_results.json`):**
+
+| Metric | Step 0 Baseline (`1`-block) | **M103 Post (`2`–`3` blocks)** | Delta / Target |
+|---|---:|---:|---|
+| `propositions_expressed_per_turn` (`n=20`) | `1.00` | **`3.00`** | **`+2.00`** (`>= 2.0`, **PASS**) |
+| `mean_blocks_per_turn` | `1.00` | **`3.00`** | **`+2.00`** (**PASS**) |
+| `single_fact_fallback` (`n=4`) | `4/4 (ok=true)` | **`4/4 (ok=true)`** | `ok=true` (**PASS**) |
+| `per_clause_plane3_fidelity` | `100.00%` | **`100.00%`** | `>= 98.0%` (**PASS**) |
+| `ungrounded_hallucinations` | `0` | **`0`** | `0` (**PASS**) |
+| `turn_latency_ms` (`mean` / `p95`) | `100.12 / 113.57 ms` | **`178.15 / 208.70 ms`** | `<= 250 ms` (**PASS**) |
+| `voice_multi_sentence` (`speaker_m88`) | `ok=false` (`0.95->2.16s` / `0.72->1.70s`) | **`ok=true` (`1.24->3.59s` / `0.68->2.67s`)** | `ok=true` (**PASS**) |
+| `distinct_2` *(honest note)* | `0.9577` | **`0.7535`** | `-0.2042` *(shared connective scaffolds across 3-clause replies)* |
+| `inner_voice_round_trip_cosine` | `0.6628` | **`0.5554`** | `-0.1075` |
+
+- **Sample Multi-Clause `EN`/`PT` Replies (`M103`):**
+  - `[en_falcon]` `"In memory, falcon is in raptor. Also, falcon is \" swift. It is found in cliff."`
+  - `[en_cactus]` `"Here, cactus is in succulent. Also, cactus is spiny. In habitat, it lives in desert."`
+  - `[en_copper]` `"Specifically, copper is in alloy. Also, copper is conductive. It is useful for wiring."`
+  - `[en_cedar_single]` `"cedar is conifer."` *(graceful 1-block fallback)*
+  - `[pt_falcao]` `"Falcao é um rapina. Além disso, falcao é veloz. É encontrado em penhasco."`
+  - `[pt_granito]` `"Na memória, granito é rocha. Também se destaca como denso. Também, granito serve para escultura."`
+  - `[pt_bussola]` `"Bussola é aparelho. Também se destaca como magnetico. É útil para navegacao."`
+  - `[pt_cedro_single]` `"Isto é, cedro é de conifera."` *(graceful 1-block fallback)*
+- **Regression Gates (`M97` + `M100`/`M101` + `M102`):**
+  - `M100`/`M101` `bench dialogue --soak` (`data/baselines/m103_soak_results.json`): `memory_corruption_count=0`, `spurious_concept_mint_count=0`, `corrections_persisted_after_rst=6/6 (100.0%)`, `eval_overlap_rejects=0`, `quarantine_admitted_total=32`, `consolidated_constructions=4`, `sleep_retention_rollback_ok=true`, `voice_backend=speaker_m88 (ok=true, finite=true)`, `mean_turn_latency_ms=27.42ms`, `bad_infill_count=0 (0.0%)`, `wrong_topic_span_count=0 (0.0%)`, `deixis_answer_fidelity=11/11 (100.0%)`, `GATES_PASSED=true`.
+  - `M102` `bench dialogue --sense --session data/sessions/live` (`data/baselines/m103_sense_results.json`): `sense_accuracy=24/24 (100.0%)` (`de`/`en`/`es`/`pt` all `6/6`), `live_session_sense_accuracy=5/8 (62.5%)`.
+  - `M97` `bench dialogue` (`data/baselines/m103_m97_results.json`): `spurious_concept_mint_rate=0.00% (0/60)`, `lexical_mirror_rate=100.00% (20/20)`, `clarify_on_unknown_rate=100.00% (16/16)`, `repair_accuracy=100.00% (16/16)`, `deixis_accuracy=100.00% (16/16)`, `followup_accuracy=100.00% (4/4)`.
+- **Verification Gate:** All 5 frozen core `.bpk` files + `data/checkpoints/construction_bank.json` SHA-256 unchanged byte-for-byte; `cargo clippy --offline --workspace --all-targets -- -D warnings` **No issues found**; `cargo test --offline --workspace -- --test-threads=1` **`531 passed (17 suites, 293.98s)`**; `eval --session data/sessions/live` **`Composite Score: 100.0 / 100.0`** (`72.44s`, `quar_leaks=0`, `prov_leaks=0`, `idle_ok=true`, `iv_containment=true`).

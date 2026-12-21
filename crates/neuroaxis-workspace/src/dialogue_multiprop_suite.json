@@ -1,0 +1,290 @@
+{
+  "version": "m103-multiprop-v1",
+  "description": "Held-out EN/PT multi-fact dialogue explanation probe disjoint from WiC dev and M97-M102 suites (20 multi-fact 3-relation cases + 4 single-fact fallback controls).",
+  "cases": [
+    {
+      "id": "en_falcon",
+      "lang": "en",
+      "subject": "falcon",
+      "user_text": "What is a falcon?",
+      "facts": [
+        { "rel": "Hypernym", "target": "raptor" },
+        { "rel": "HasProperty", "target": "swift" },
+        { "rel": "LocatedIn", "target": "cliff" }
+      ],
+      "forbidden_spans": ["violin", "granite", "orchid"]
+    },
+    {
+      "id": "en_granite",
+      "lang": "en",
+      "subject": "granite",
+      "user_text": "What is granite?",
+      "facts": [
+        { "rel": "Hypernym", "target": "stone" },
+        { "rel": "HasProperty", "target": "dense" },
+        { "rel": "UsedFor", "target": "sculpture" }
+      ],
+      "forbidden_spans": ["salmon", "lantern", "cedar"]
+    },
+    {
+      "id": "en_cactus",
+      "lang": "en",
+      "subject": "cactus",
+      "user_text": "What is a cactus?",
+      "facts": [
+        { "rel": "Hypernym", "target": "succulent" },
+        { "rel": "HasProperty", "target": "spiny" },
+        { "rel": "LocatedIn", "target": "desert" }
+      ],
+      "forbidden_spans": ["copper", "glacier", "compass"]
+    },
+    {
+      "id": "en_salmon",
+      "lang": "en",
+      "subject": "salmon",
+      "user_text": "What is a salmon?",
+      "facts": [
+        { "rel": "Hypernym", "target": "trout" },
+        { "rel": "LocatedIn", "target": "river" },
+        { "rel": "HasProperty", "target": "migratory" }
+      ],
+      "forbidden_spans": ["marble", "orchid", "lantern"]
+    },
+    {
+      "id": "en_violin",
+      "lang": "en",
+      "subject": "violin",
+      "user_text": "What is a violin?",
+      "facts": [
+        { "rel": "Hypernym", "target": "instrument" },
+        { "rel": "UsedFor", "target": "melody" },
+        { "rel": "PartOf", "target": "orchestra" }
+      ],
+      "forbidden_spans": ["cactus", "otter", "glacier"]
+    },
+    {
+      "id": "en_glacier",
+      "lang": "en",
+      "subject": "glacier",
+      "user_text": "What is a glacier?",
+      "facts": [
+        { "rel": "Hypernym", "target": "icefield" },
+        { "rel": "HasProperty", "target": "frozen" },
+        { "rel": "LocatedIn", "target": "valley" }
+      ],
+      "forbidden_spans": ["falcon", "copper", "cedar"]
+    },
+    {
+      "id": "en_copper",
+      "lang": "en",
+      "subject": "copper",
+      "user_text": "What is copper?",
+      "facts": [
+        { "rel": "Hypernym", "target": "alloy" },
+        { "rel": "HasProperty", "target": "conductive" },
+        { "rel": "UsedFor", "target": "wiring" }
+      ],
+      "forbidden_spans": ["salmon", "orchid", "otter"]
+    },
+    {
+      "id": "en_orchid",
+      "lang": "en",
+      "subject": "orchid",
+      "user_text": "What is an orchid?",
+      "facts": [
+        { "rel": "Hypernym", "target": "blossom" },
+        { "rel": "HasProperty", "target": "fragrant" },
+        { "rel": "LocatedIn", "target": "greenhouse" }
+      ],
+      "forbidden_spans": ["granite", "lantern", "compass"]
+    },
+    {
+      "id": "en_lantern",
+      "lang": "en",
+      "subject": "lantern",
+      "user_text": "What is a lantern?",
+      "facts": [
+        { "rel": "Hypernym", "target": "lamp" },
+        { "rel": "UsedFor", "target": "illumination" },
+        { "rel": "Causes", "target": "radiance" }
+      ],
+      "forbidden_spans": ["cactus", "glacier", "falcon"]
+    },
+    {
+      "id": "en_compass",
+      "lang": "en",
+      "subject": "compass",
+      "user_text": "What is a compass?",
+      "facts": [
+        { "rel": "Hypernym", "target": "instrument" },
+        { "rel": "UsedFor", "target": "navigation" },
+        { "rel": "HasProperty", "target": "magnetic" }
+      ],
+      "forbidden_spans": ["cedar", "otter", "violin"]
+    },
+    {
+      "id": "en_cedar_single",
+      "lang": "en",
+      "subject": "cedar",
+      "user_text": "What is a cedar?",
+      "single_fact_control": true,
+      "facts": [
+        { "rel": "Hypernym", "target": "conifer" }
+      ],
+      "forbidden_spans": ["granite", "salmon", "lantern"]
+    },
+    {
+      "id": "en_otter_single",
+      "lang": "en",
+      "subject": "otter",
+      "user_text": "What is an otter?",
+      "single_fact_control": true,
+      "facts": [
+        { "rel": "Hypernym", "target": "weasel" }
+      ],
+      "forbidden_spans": ["copper", "compass", "orchid"]
+    },
+    {
+      "id": "pt_falcao",
+      "lang": "pt",
+      "subject": "falcao",
+      "user_text": "O que é falcao?",
+      "facts": [
+        { "rel": "Hypernym", "target": "rapina" },
+        { "rel": "HasProperty", "target": "veloz" },
+        { "rel": "LocatedIn", "target": "penhasco" }
+      ],
+      "forbidden_spans": ["violino", "granito", "orquidea"]
+    },
+    {
+      "id": "pt_granito",
+      "lang": "pt",
+      "subject": "granito",
+      "user_text": "O que é granito?",
+      "facts": [
+        { "rel": "Hypernym", "target": "rocha" },
+        { "rel": "HasProperty", "target": "denso" },
+        { "rel": "UsedFor", "target": "escultura" }
+      ],
+      "forbidden_spans": ["salmao", "lanterna", "cedro"]
+    },
+    {
+      "id": "pt_cacto",
+      "lang": "pt",
+      "subject": "cacto",
+      "user_text": "O que é cacto?",
+      "facts": [
+        { "rel": "Hypernym", "target": "suculenta" },
+        { "rel": "HasProperty", "target": "espinhoso" },
+        { "rel": "LocatedIn", "target": "deserto" }
+      ],
+      "forbidden_spans": ["cobre", "geleira", "bussola"]
+    },
+    {
+      "id": "pt_salmao",
+      "lang": "pt",
+      "subject": "salmao",
+      "user_text": "O que é salmao?",
+      "facts": [
+        { "rel": "Hypernym", "target": "truta" },
+        { "rel": "LocatedIn", "target": "riacho" },
+        { "rel": "HasProperty", "target": "migratorio" }
+      ],
+      "forbidden_spans": ["granito", "orquidea", "lanterna"]
+    },
+    {
+      "id": "pt_violino",
+      "lang": "pt",
+      "subject": "violino",
+      "user_text": "O que é violino?",
+      "facts": [
+        { "rel": "Hypernym", "target": "instrumento" },
+        { "rel": "UsedFor", "target": "melodia" },
+        { "rel": "PartOf", "target": "orquestra" }
+      ],
+      "forbidden_spans": ["cacto", "lontra", "geleira"]
+    },
+    {
+      "id": "pt_geleira",
+      "lang": "pt",
+      "subject": "geleira",
+      "user_text": "O que é geleira?",
+      "facts": [
+        { "rel": "Hypernym", "target": "nevado" },
+        { "rel": "HasProperty", "target": "congelado" },
+        { "rel": "LocatedIn", "target": "vale" }
+      ],
+      "forbidden_spans": ["falcao", "cobre", "cedro"]
+    },
+    {
+      "id": "pt_cobre",
+      "lang": "pt",
+      "subject": "cobre",
+      "user_text": "O que é cobre?",
+      "facts": [
+        { "rel": "Hypernym", "target": "minerio" },
+        { "rel": "HasProperty", "target": "condutor" },
+        { "rel": "UsedFor", "target": "fiacao" }
+      ],
+      "forbidden_spans": ["salmao", "orquidea", "lontra"]
+    },
+    {
+      "id": "pt_orquidea",
+      "lang": "pt",
+      "subject": "orquidea",
+      "user_text": "O que é orquidea?",
+      "facts": [
+        { "rel": "Hypernym", "target": "floracao" },
+        { "rel": "HasProperty", "target": "perfumada" },
+        { "rel": "LocatedIn", "target": "estufa" }
+      ],
+      "forbidden_spans": ["granito", "lanterna", "bussola"]
+    },
+    {
+      "id": "pt_lanterna",
+      "lang": "pt",
+      "subject": "lanterna",
+      "user_text": "O que é lanterna?",
+      "facts": [
+        { "rel": "Hypernym", "target": "lampada" },
+        { "rel": "UsedFor", "target": "iluminacao" },
+        { "rel": "Causes", "target": "brilho" }
+      ],
+      "forbidden_spans": ["cacto", "geleira", "falcao"]
+    },
+    {
+      "id": "pt_bussola",
+      "lang": "pt",
+      "subject": "bussola",
+      "user_text": "O que é bussola?",
+      "facts": [
+        { "rel": "Hypernym", "target": "aparelho" },
+        { "rel": "UsedFor", "target": "navegacao" },
+        { "rel": "HasProperty", "target": "magnetico" }
+      ],
+      "forbidden_spans": ["cedro", "lontra", "violino"]
+    },
+    {
+      "id": "pt_cedro_single",
+      "lang": "pt",
+      "subject": "cedro",
+      "user_text": "O que é cedro?",
+      "single_fact_control": true,
+      "facts": [
+        { "rel": "Hypernym", "target": "conifera" }
+      ],
+      "forbidden_spans": ["granito", "salmao", "lanterna"]
+    },
+    {
+      "id": "pt_lontra_single",
+      "lang": "pt",
+      "subject": "lontra",
+      "user_text": "O que é lontra?",
+      "single_fact_control": true,
+      "facts": [
+        { "rel": "Hypernym", "target": "mustelideo" }
+      ],
+      "forbidden_spans": ["cobre", "bussola", "orquidea"]
+    }
+  ]
+}

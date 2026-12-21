@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-use neuroaxis_core::cosine_similarity;
+use neuroaxis_core::{SemanticRelationKind, cosine_similarity};
 use neuroaxis_grounding::{BPE_COPY_BASE_ID, BPE_MASK_ID, BPE_PAD_ID, ByteBpeTokenizer};
 use serde::{Deserialize, Serialize};
 
@@ -18,9 +18,18 @@ use crate::discourse::DialogueAct;
 use crate::inner_voice::LeveltSelfMonitor;
 
 pub const DEFAULT_CONSTRUCTION_BANK_REL: &str = "data/checkpoints/construction_bank.json";
-pub const DEFAULT_CONSTRUCTION_BANK_VERSION: &str = "m101-bank-v3";
-pub const DEFAULT_CONSTRUCTION_SOURCE: &str = "m101_default";
+pub const DEFAULT_CONSTRUCTION_BANK_VERSION: &str = "m103-bank-v4";
+pub const DEFAULT_CONSTRUCTION_SOURCE: &str = "m103_default";
 pub const LEARNED_CONSTRUCTION_SOURCE: &str = "m100_online_consolidated";
+
+/// Discourse role of a clause inside a multi-proposition reply (`M103`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ClauseRole {
+    Definition,
+    DistinguishingProperty,
+    RelationDetail,
+    FollowUp,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AffectBucket {
@@ -73,6 +82,10 @@ pub struct ConstructionEntry {
     pub prototype_key: Option<Vec<f32>>,
     #[serde(default)]
     pub source: String,
+    #[serde(default)]
+    pub clause_role: Option<ClauseRole>,
+    #[serde(default)]
+    pub relation_hint: Option<SemanticRelationKind>,
 }
 
 /// Pre-registered `M100` (`D-096`) quarantine admission and sleep consolidation thresholds.
@@ -179,12 +192,13 @@ impl EpisodicConstructionBank {
     /// covering all 8 `DialogueAct`s with multiple distinct natural phrasings per act/language.
     pub fn default_multilingual() -> Self {
         let mut entries = Vec::new();
-        let mut push = |id: &str,
-                        act: DialogueAct,
-                        affect: AffectBucket,
-                        confidence: ConfidenceBucket,
-                        lang: &str,
-                        template: &str| {
+        let push_entry = |entries: &mut Vec<ConstructionEntry>,
+                          id: &str,
+                          act: DialogueAct,
+                          affect: AffectBucket,
+                          confidence: ConfidenceBucket,
+                          lang: &str,
+                          template: &str| {
             entries.push(ConstructionEntry {
                 id: id.to_string(),
                 act,
@@ -194,196 +208,310 @@ impl EpisodicConstructionBank {
                 template: template.to_string(),
                 prototype_key: None,
                 source: DEFAULT_CONSTRUCTION_SOURCE.to_string(),
+                clause_role: matches!(act, DialogueAct::Query | DialogueAct::Assert)
+                    .then_some(ClauseRole::Definition),
+                relation_hint: None,
             });
         };
+        let push_role_entry = |entries: &mut Vec<ConstructionEntry>,
+                               id: &str,
+                               act: DialogueAct,
+                               role: ClauseRole,
+                               rel_hint: Option<SemanticRelationKind>,
+                               lang: &str,
+                               template: &str| {
+            entries.push(ConstructionEntry {
+                id: id.to_string(),
+                act,
+                affect: AffectBucket::Neutral,
+                confidence: ConfidenceBucket::High,
+                lang: lang.to_string(),
+                template: template.to_string(),
+                prototype_key: None,
+                source: DEFAULT_CONSTRUCTION_SOURCE.to_string(),
+                clause_role: Some(role),
+                relation_hint: rel_hint,
+            });
+        };
+        macro_rules! push {
+            ($id:expr, $act:expr, $aff:expr, $conf:expr, $lang:expr, $tpl:expr) => {
+                push_entry(&mut entries, $id, $act, $aff, $conf, $lang, $tpl)
+            };
+        }
+        macro_rules! push_role {
+            ($id:expr, $act:expr, $role:expr, $rel:expr, $lang:expr, $tpl:expr) => {
+                push_role_entry(&mut entries, $id, $act, $role, $rel, $lang, $tpl)
+            };
+        }
 
         // ---- ENGLISH (en) ----
-        push("en_q_1", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "en",
+        push!("en_q_1", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "en",
             "{SLOT_0} is [MASK] {SLOT_1}.");
-        push("en_q_2", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "en",
+        push!("en_q_2", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "en",
             "In memory, {SLOT_0} is [MASK] {SLOT_1}.");
-        push("en_q_3", DialogueAct::Query, AffectBucket::Positive, ConfidenceBucket::High, "en",
+        push!("en_q_3", DialogueAct::Query, AffectBucket::Positive, ConfidenceBucket::High, "en",
             "I know {SLOT_0} is [MASK] {SLOT_1}.");
-        push("en_q_4", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::Medium, "en",
+        push!("en_q_4", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::Medium, "en",
             "Here, {SLOT_0} is [MASK] {SLOT_1}.");
-        push("en_q_5", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "en",
+        push!("en_q_5", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "en",
             "Specifically, {SLOT_0} is [MASK] {SLOT_1}.");
 
-        push("en_a_1", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "en",
+        push!("en_a_1", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "en",
             "Noted: {SLOT_0} is [MASK] {SLOT_1}.");
-        push("en_a_2", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "en",
+        push!("en_a_2", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "en",
             "I see {SLOT_0} is [MASK] {SLOT_1}.");
-        push("en_a_3", DialogueAct::Assert, AffectBucket::Positive, ConfidenceBucket::High, "en",
+        push!("en_a_3", DialogueAct::Assert, AffectBucket::Positive, ConfidenceBucket::High, "en",
             "Right, {SLOT_0} is [MASK] {SLOT_1}.");
 
-        push("en_t_1", DialogueAct::Teach, AffectBucket::Neutral, ConfidenceBucket::High, "en",
+        push!("en_t_1", DialogueAct::Teach, AffectBucket::Neutral, ConfidenceBucket::High, "en",
             "Learned: {SLOT_0} is [MASK] {SLOT_1}.");
-        push("en_t_2", DialogueAct::Teach, AffectBucket::Positive, ConfidenceBucket::High, "en",
+        push!("en_t_2", DialogueAct::Teach, AffectBucket::Positive, ConfidenceBucket::High, "en",
             "Thanks, saving {SLOT_0} as [MASK] {SLOT_1}.");
 
-        push("en_lc_1", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "en",
+        push!("en_lc_1", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "en",
             "Using {SLOT_0} for [MASK] {SLOT_1}.");
-        push("en_lc_2", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "en",
+        push!("en_lc_2", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "en",
             "Got it: {SLOT_0} is [MASK] {SLOT_1}.");
 
-        push("en_fc_1", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "en",
+        push!("en_fc_1", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "en",
             "Updated: {SLOT_0} is [MASK] {SLOT_1}.");
-        push("en_fc_2", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "en",
+        push!("en_fc_2", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "en",
             "Revised: {SLOT_0} is [MASK] {SLOT_1}.");
 
-        push("en_fu_1", DialogueAct::FollowUp, AffectBucket::Neutral, ConfidenceBucket::High, "en",
+        push!("en_fu_1", DialogueAct::FollowUp, AffectBucket::Neutral, ConfidenceBucket::High, "en",
             "Next, {SLOT_0} is [MASK] {SLOT_1}.");
-        push("en_fu_2", DialogueAct::FollowUp, AffectBucket::Positive, ConfidenceBucket::High, "en",
+        push!("en_fu_2", DialogueAct::FollowUp, AffectBucket::Positive, ConfidenceBucket::High, "en",
             "Also, {SLOT_0} is [MASK] {SLOT_1}.");
-        push("en_fu_3", DialogueAct::FollowUp, AffectBucket::Neutral, ConfidenceBucket::Medium, "en",
+        push!("en_fu_3", DialogueAct::FollowUp, AffectBucket::Neutral, ConfidenceBucket::Medium, "en",
             "From before, {SLOT_0} is [MASK] {SLOT_1}.");
 
-        push("en_cl_1", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "en",
+        push!("en_cl_1", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "en",
             "Unsure about {SLOT_0}; [MASK] [MASK]?");
-        push("en_cl_2", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "en",
+        push!("en_cl_2", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "en",
             "Need context on {SLOT_0}. [MASK]?");
 
-        push("en_ak_1", DialogueAct::Acknowledge, AffectBucket::Positive, ConfidenceBucket::High, "en",
+        push!("en_ak_1", DialogueAct::Acknowledge, AffectBucket::Positive, ConfidenceBucket::High, "en",
             "Confirmed: {SLOT_0} is [MASK] {SLOT_1}.");
-        push("en_ak_2", DialogueAct::Acknowledge, AffectBucket::Neutral, ConfidenceBucket::High, "en",
+        push!("en_ak_2", DialogueAct::Acknowledge, AffectBucket::Neutral, ConfidenceBucket::High, "en",
             "Saved: {SLOT_0} is [MASK] {SLOT_1}.");
 
         // ---- PORTUGUESE (pt) ----
-        push("pt_q_1", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
+        push!("pt_q_1", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
             "{SLOT_0} é [MASK] {SLOT_1}.");
-        push("pt_q_2", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
+        push!("pt_q_2", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
             "Na memória, {SLOT_0} é [MASK] {SLOT_1}.");
-        push("pt_q_3", DialogueAct::Query, AffectBucket::Positive, ConfidenceBucket::High, "pt",
+        push!("pt_q_3", DialogueAct::Query, AffectBucket::Positive, ConfidenceBucket::High, "pt",
             "Sei que {SLOT_0} é [MASK] {SLOT_1}.");
-        push("pt_q_4", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::Medium, "pt",
+        push!("pt_q_4", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::Medium, "pt",
             "Aqui, {SLOT_0} é [MASK] {SLOT_1}.");
-        push("pt_q_5", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
+        push!("pt_q_5", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
             "Isto é, {SLOT_0} é [MASK] {SLOT_1}.");
 
-        push("pt_a_1", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
+        push!("pt_a_1", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
             "Anotado: {SLOT_0} é [MASK] {SLOT_1}.");
-        push("pt_a_2", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
+        push!("pt_a_2", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
             "Vejo que {SLOT_0} é [MASK] {SLOT_1}.");
-        push("pt_a_3", DialogueAct::Assert, AffectBucket::Positive, ConfidenceBucket::High, "pt",
+        push!("pt_a_3", DialogueAct::Assert, AffectBucket::Positive, ConfidenceBucket::High, "pt",
             "Certo, {SLOT_0} é [MASK] {SLOT_1}.");
 
-        push("pt_t_1", DialogueAct::Teach, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
+        push!("pt_t_1", DialogueAct::Teach, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
             "Aprendido: {SLOT_0} é [MASK] {SLOT_1}.");
-        push("pt_t_2", DialogueAct::Teach, AffectBucket::Positive, ConfidenceBucket::High, "pt",
+        push!("pt_t_2", DialogueAct::Teach, AffectBucket::Positive, ConfidenceBucket::High, "pt",
             "Ok, salvo {SLOT_0} como [MASK] {SLOT_1}.");
 
-        push("pt_lc_1", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
+        push!("pt_lc_1", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
             "Usarei {SLOT_0} para [MASK] {SLOT_1}.");
-        push("pt_lc_2", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
+        push!("pt_lc_2", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
             "Certo: {SLOT_0} é [MASK] {SLOT_1}.");
 
-        push("pt_fc_1", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
+        push!("pt_fc_1", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
             "Atualizado: {SLOT_0} é [MASK] {SLOT_1}.");
-        push("pt_fc_2", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
+        push!("pt_fc_2", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
             "Corrigido: {SLOT_0} é [MASK] {SLOT_1}.");
 
-        push("pt_fu_1", DialogueAct::FollowUp, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
+        push!("pt_fu_1", DialogueAct::FollowUp, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
             "Seguindo, {SLOT_0} é [MASK] {SLOT_1}.");
-        push("pt_fu_2", DialogueAct::FollowUp, AffectBucket::Positive, ConfidenceBucket::High, "pt",
+        push!("pt_fu_2", DialogueAct::FollowUp, AffectBucket::Positive, ConfidenceBucket::High, "pt",
             "Além disso, {SLOT_0} é [MASK] {SLOT_1}.");
-        push("pt_fu_3", DialogueAct::FollowUp, AffectBucket::Neutral, ConfidenceBucket::Medium, "pt",
+        push!("pt_fu_3", DialogueAct::FollowUp, AffectBucket::Neutral, ConfidenceBucket::Medium, "pt",
             "Do turno anterior, {SLOT_0} é [MASK] {SLOT_1}.");
 
-        push("pt_cl_1", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "pt",
+        push!("pt_cl_1", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "pt",
             "Dúvida em {SLOT_0}; [MASK] [MASK]?");
-        push("pt_cl_2", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "pt",
+        push!("pt_cl_2", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "pt",
             "Falta contexto: {SLOT_0}. [MASK]?");
 
-        push("pt_ak_1", DialogueAct::Acknowledge, AffectBucket::Positive, ConfidenceBucket::High, "pt",
+        push!("pt_ak_1", DialogueAct::Acknowledge, AffectBucket::Positive, ConfidenceBucket::High, "pt",
             "Confirmado: {SLOT_0} é [MASK] {SLOT_1}.");
-        push("pt_ak_2", DialogueAct::Acknowledge, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
+        push!("pt_ak_2", DialogueAct::Acknowledge, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
             "Salvo: {SLOT_0} é [MASK] {SLOT_1}.");
 
         // ---- SPANISH (es) ----
-        push("es_q_1", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "es",
+        push!("es_q_1", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "es",
             "{SLOT_0} es [MASK] {SLOT_1}.");
-        push("es_q_2", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "es",
+        push!("es_q_2", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "es",
             "En memoria, {SLOT_0} es [MASK] {SLOT_1}.");
-        push("es_q_3", DialogueAct::Query, AffectBucket::Positive, ConfidenceBucket::High, "es",
+        push!("es_q_3", DialogueAct::Query, AffectBucket::Positive, ConfidenceBucket::High, "es",
             "Sé que {SLOT_0} es [MASK] {SLOT_1}.");
-        push("es_q_4", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::Medium, "es",
+        push!("es_q_4", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::Medium, "es",
             "Aquí, {SLOT_0} es [MASK] {SLOT_1}.");
 
-        push("es_a_1", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "es",
+        push!("es_a_1", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "es",
             "Anotado: {SLOT_0} es [MASK] {SLOT_1}.");
-        push("es_a_2", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "es",
+        push!("es_a_2", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "es",
             "Veo que {SLOT_0} es [MASK] {SLOT_1}.");
 
-        push("es_t_1", DialogueAct::Teach, AffectBucket::Neutral, ConfidenceBucket::High, "es",
+        push!("es_t_1", DialogueAct::Teach, AffectBucket::Neutral, ConfidenceBucket::High, "es",
             "Aprendido: {SLOT_0} es [MASK] {SLOT_1}.");
 
-        push("es_lc_1", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "es",
+        push!("es_lc_1", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "es",
             "Usaré {SLOT_0} para [MASK] {SLOT_1}.");
-        push("es_lc_2", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "es",
+        push!("es_lc_2", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "es",
             "Vale: {SLOT_0} es [MASK] {SLOT_1}.");
 
-        push("es_fc_1", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "es",
+        push!("es_fc_1", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "es",
             "Actualizado: {SLOT_0} es [MASK] {SLOT_1}.");
-        push("es_fc_2", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "es",
+        push!("es_fc_2", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "es",
             "Corregido: {SLOT_0} es [MASK] {SLOT_1}.");
 
-        push("es_fu_1", DialogueAct::FollowUp, AffectBucket::Neutral, ConfidenceBucket::High, "es",
+        push!("es_fu_1", DialogueAct::FollowUp, AffectBucket::Neutral, ConfidenceBucket::High, "es",
             "Siguiendo, {SLOT_0} es [MASK] {SLOT_1}.");
-        push("es_fu_2", DialogueAct::FollowUp, AffectBucket::Positive, ConfidenceBucket::High, "es",
+        push!("es_fu_2", DialogueAct::FollowUp, AffectBucket::Positive, ConfidenceBucket::High, "es",
             "Además, {SLOT_0} es [MASK] {SLOT_1}.");
 
-        push("es_cl_1", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "es",
+        push!("es_cl_1", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "es",
             "Duda sobre {SLOT_0}; [MASK] [MASK]?");
-        push("es_cl_2", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "es",
+        push!("es_cl_2", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "es",
             "Falta contexto: {SLOT_0}. [MASK]?");
 
-        push("es_ak_1", DialogueAct::Acknowledge, AffectBucket::Positive, ConfidenceBucket::High, "es",
+        push!("es_ak_1", DialogueAct::Acknowledge, AffectBucket::Positive, ConfidenceBucket::High, "es",
             "Confirmado: {SLOT_0} es [MASK] {SLOT_1}.");
-        push("es_ak_2", DialogueAct::Acknowledge, AffectBucket::Neutral, ConfidenceBucket::High, "es",
+        push!("es_ak_2", DialogueAct::Acknowledge, AffectBucket::Neutral, ConfidenceBucket::High, "es",
             "Guardado: {SLOT_0} es [MASK] {SLOT_1}.");
 
         // ---- GERMAN (de) ----
-        push("de_q_1", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "de",
+        push!("de_q_1", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "de",
             "{SLOT_0} ist [MASK] {SLOT_1}.");
-        push("de_q_2", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "de",
+        push!("de_q_2", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "de",
             "Im Gedächtnis ist {SLOT_0} [MASK] {SLOT_1}.");
-        push("de_q_3", DialogueAct::Query, AffectBucket::Positive, ConfidenceBucket::High, "de",
+        push!("de_q_3", DialogueAct::Query, AffectBucket::Positive, ConfidenceBucket::High, "de",
             "Ich weiß, {SLOT_0} ist [MASK] {SLOT_1}.");
-        push("de_q_4", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::Medium, "de",
+        push!("de_q_4", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::Medium, "de",
             "Hier ist {SLOT_0} [MASK] {SLOT_1}.");
 
-        push("de_a_1", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "de",
+        push!("de_a_1", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "de",
             "Vermerkt: {SLOT_0} ist [MASK] {SLOT_1}.");
-        push("de_a_2", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "de",
+        push!("de_a_2", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "de",
             "Notiert: {SLOT_0} ist [MASK] {SLOT_1}.");
 
-        push("de_t_1", DialogueAct::Teach, AffectBucket::Neutral, ConfidenceBucket::High, "de",
+        push!("de_t_1", DialogueAct::Teach, AffectBucket::Neutral, ConfidenceBucket::High, "de",
             "Gelernt: {SLOT_0} ist [MASK] {SLOT_1}.");
 
-        push("de_lc_1", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "de",
+        push!("de_lc_1", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "de",
             "Nutze {SLOT_0} für [MASK] {SLOT_1}.");
-        push("de_lc_2", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "de",
+        push!("de_lc_2", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "de",
             "Verstanden: {SLOT_0} ist [MASK] {SLOT_1}.");
 
-        push("de_fc_1", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "de",
+        push!("de_fc_1", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "de",
             "Aktualisiert: {SLOT_0} ist [MASK] {SLOT_1}.");
-        push("de_fc_2", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "de",
+        push!("de_fc_2", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "de",
             "Korrigiert: {SLOT_0} ist [MASK] {SLOT_1}.");
 
-        push("de_fu_1", DialogueAct::FollowUp, AffectBucket::Neutral, ConfidenceBucket::High, "de",
+        push!("de_fu_1", DialogueAct::FollowUp, AffectBucket::Neutral, ConfidenceBucket::High, "de",
             "Weiter: {SLOT_0} ist [MASK] {SLOT_1}.");
-        push("de_fu_2", DialogueAct::FollowUp, AffectBucket::Positive, ConfidenceBucket::High, "de",
+        push!("de_fu_2", DialogueAct::FollowUp, AffectBucket::Positive, ConfidenceBucket::High, "de",
             "Zudem ist {SLOT_0} [MASK] {SLOT_1}.");
 
-        push("de_cl_1", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "de",
+        push!("de_cl_1", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "de",
             "Unsicher bei {SLOT_0}; [MASK] [MASK]?");
-        push("de_cl_2", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "de",
+        push!("de_cl_2", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "de",
             "Mehr Kontext zu {SLOT_0}. [MASK]?");
 
-        push("de_ak_1", DialogueAct::Acknowledge, AffectBucket::Positive, ConfidenceBucket::High, "de",
+        push!("de_ak_1", DialogueAct::Acknowledge, AffectBucket::Positive, ConfidenceBucket::High, "de",
             "Bestätigt: {SLOT_0} ist [MASK] {SLOT_1}.");
-        push("de_ak_2", DialogueAct::Acknowledge, AffectBucket::Neutral, ConfidenceBucket::High, "de",
+        push!("de_ak_2", DialogueAct::Acknowledge, AffectBucket::Neutral, ConfidenceBucket::High, "de",
             "Gespeichert: {SLOT_0} ist [MASK] {SLOT_1}.");
+
+        // ---- M103 CLAUSE-ROLE SKELETONS (DistinguishingProperty / RelationDetail) ----
+        // English (en)
+        push_role!("en_prop_1", DialogueAct::Query, ClauseRole::DistinguishingProperty, Some(SemanticRelationKind::HasProperty), "en",
+            "Also, {SLOT_0} is [MASK] {SLOT_1}.");
+        push_role!("en_prop_2", DialogueAct::Query, ClauseRole::DistinguishingProperty, Some(SemanticRelationKind::HasProperty), "en",
+            "It is notably [MASK] {SLOT_1}.");
+        push_role!("en_prop_3", DialogueAct::Query, ClauseRole::DistinguishingProperty, None, "en",
+            "Notably, {SLOT_0} is [MASK] {SLOT_1}.");
+        push_role!("en_rel_loc_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::LocatedIn), "en",
+            "It is found in [MASK] {SLOT_1}.");
+        push_role!("en_rel_loc_2", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::LocatedIn), "en",
+            "In habitat, it lives in [MASK] {SLOT_1}.");
+        push_role!("en_rel_use_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::UsedFor), "en",
+            "Also, {SLOT_0} is used for [MASK] {SLOT_1}.");
+        push_role!("en_rel_use_2", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::UsedFor), "en",
+            "It is useful for [MASK] {SLOT_1}.");
+        push_role!("en_rel_part_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::PartOf), "en",
+            "It is part of [MASK] {SLOT_1}.");
+        push_role!("en_rel_mero_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::Meronym), "en",
+            "It includes [MASK] {SLOT_1}.");
+        push_role!("en_rel_holo_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::Holonym), "en",
+            "It belongs to [MASK] {SLOT_1}.");
+        push_role!("en_rel_cause_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::Causes), "en",
+            "Furthermore, it leads to [MASK] {SLOT_1}.");
+        push_role!("en_rel_gen_1", DialogueAct::Query, ClauseRole::RelationDetail, None, "en",
+            "Furthermore, {SLOT_0} relates to [MASK] {SLOT_1}.");
+
+        // Portuguese (pt)
+        push_role!("pt_prop_1", DialogueAct::Query, ClauseRole::DistinguishingProperty, Some(SemanticRelationKind::HasProperty), "pt",
+            "Além disso, {SLOT_0} é [MASK] {SLOT_1}.");
+        push_role!("pt_prop_2", DialogueAct::Query, ClauseRole::DistinguishingProperty, Some(SemanticRelationKind::HasProperty), "pt",
+            "Também se destaca como [MASK] {SLOT_1}.");
+        push_role!("pt_prop_3", DialogueAct::Query, ClauseRole::DistinguishingProperty, None, "pt",
+            "Em especial, {SLOT_0} é [MASK] {SLOT_1}.");
+        push_role!("pt_rel_loc_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::LocatedIn), "pt",
+            "É encontrado em [MASK] {SLOT_1}.");
+        push_role!("pt_rel_loc_2", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::LocatedIn), "pt",
+            "Costuma ficar em [MASK] {SLOT_1}.");
+        push_role!("pt_rel_use_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::UsedFor), "pt",
+            "Também, {SLOT_0} serve para [MASK] {SLOT_1}.");
+        push_role!("pt_rel_use_2", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::UsedFor), "pt",
+            "É útil para [MASK] {SLOT_1}.");
+        push_role!("pt_rel_part_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::PartOf), "pt",
+            "Faz parte de [MASK] {SLOT_1}.");
+        push_role!("pt_rel_mero_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::Meronym), "pt",
+            "Inclui [MASK] {SLOT_1}.");
+        push_role!("pt_rel_holo_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::Holonym), "pt",
+            "Pertence a [MASK] {SLOT_1}.");
+        push_role!("pt_rel_cause_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::Causes), "pt",
+            "Além disso, causa [MASK] {SLOT_1}.");
+        push_role!("pt_rel_gen_1", DialogueAct::Query, ClauseRole::RelationDetail, None, "pt",
+            "Além disso, {SLOT_0} se liga a [MASK] {SLOT_1}.");
+
+        // Spanish (es)
+        push_role!("es_prop_1", DialogueAct::Query, ClauseRole::DistinguishingProperty, Some(SemanticRelationKind::HasProperty), "es",
+            "Además, {SLOT_0} es [MASK] {SLOT_1}.");
+        push_role!("es_rel_loc_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::LocatedIn), "es",
+            "Se encuentra en [MASK] {SLOT_1}.");
+        push_role!("es_rel_use_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::UsedFor), "es",
+            "También sirve para [MASK] {SLOT_1}.");
+        push_role!("es_rel_part_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::PartOf), "es",
+            "Forma parte de [MASK] {SLOT_1}.");
+        push_role!("es_rel_cause_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::Causes), "es",
+            "Además, produce [MASK] {SLOT_1}.");
+        push_role!("es_rel_gen_1", DialogueAct::Query, ClauseRole::RelationDetail, None, "es",
+            "Además, {SLOT_0} se relaciona con [MASK] {SLOT_1}.");
+
+        // German (de)
+        push_role!("de_prop_1", DialogueAct::Query, ClauseRole::DistinguishingProperty, Some(SemanticRelationKind::HasProperty), "de",
+            "Außerdem ist {SLOT_0} [MASK] {SLOT_1}.");
+        push_role!("de_rel_loc_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::LocatedIn), "de",
+            "Es befindet sich in [MASK] {SLOT_1}.");
+        push_role!("de_rel_use_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::UsedFor), "de",
+            "Es wird für [MASK] {SLOT_1} genutzt.");
+        push_role!("de_rel_part_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::PartOf), "de",
+            "Es ist Teil von [MASK] {SLOT_1}.");
+        push_role!("de_rel_cause_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::Causes), "de",
+            "Außerdem führt es zu [MASK] {SLOT_1}.");
+        push_role!("de_rel_gen_1", DialogueAct::Query, ClauseRole::RelationDetail, None, "de",
+            "Außerdem hängt {SLOT_0} mit [MASK] {SLOT_1} zusammen.");
 
         Self {
             version: DEFAULT_CONSTRUCTION_BANK_VERSION.to_string(),
@@ -694,6 +822,8 @@ impl EpisodicConstructionBank {
                     template: q.template,
                     prototype_key: None,
                     source: LEARNED_CONSTRUCTION_SOURCE.to_string(),
+                    clause_role: None,
+                    relation_hint: None,
                 });
                 promoted += 1;
             } else {
@@ -767,6 +897,77 @@ impl EpisodicConstructionBank {
                     scored.push((act_match_score(act, e.act) * 3.0, idx));
                 }
             }
+        }
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        scored
+            .into_iter()
+            .take(k.max(1))
+            .map(|(_, idx)| self.entries[idx].clone())
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn retrieve_for_clause_role_readonly(
+        &self,
+        act: DialogueAct,
+        role: ClauseRole,
+        relation_hint: Option<SemanticRelationKind>,
+        affect: AffectBucket,
+        confidence: ConfidenceBucket,
+        lang: &str,
+        query_vec: Option<&[f32]>,
+        k: usize,
+        recent_ids: &[String],
+    ) -> Vec<ConstructionEntry> {
+        let short = normalize_lang(lang);
+        let mut scored: Vec<(f32, usize)> = Vec::new();
+        for (idx, e) in self.entries.iter().enumerate() {
+            if normalize_lang(&e.lang) != short {
+                continue;
+            }
+            let mut s = act_match_score(act, e.act) * 2.0;
+            let role_score = match (role, e.clause_role) {
+                (ClauseRole::Definition, Some(ClauseRole::Definition)) => 4.0,
+                (ClauseRole::Definition, None) => 3.2,
+                (r, Some(er)) if r == er => 4.0,
+                _ => -2.5,
+            };
+            s += role_score;
+            if let Some(rh) = relation_hint {
+                if e.relation_hint == Some(rh) {
+                    s += 3.0;
+                } else if e.relation_hint.is_none() && e.clause_role == Some(role) {
+                    s += 0.8;
+                } else if e.relation_hint.is_some() {
+                    s -= 1.5;
+                }
+            }
+            if e.affect == affect {
+                s += 0.4;
+            }
+            if e.confidence == confidence {
+                s += 0.4;
+            }
+            if let (Some(qv), Some(pk)) = (query_vec, e.prototype_key.as_deref()) {
+                if qv.len() == pk.len() && !qv.is_empty() {
+                    s += cosine_similarity(qv, pk).clamp(-1.0, 1.0) * 1.0;
+                }
+            }
+            if let Some(pos) = recent_ids.iter().rev().position(|id| id == &e.id) {
+                s -= 1.2 / ((pos + 1) as f32);
+            }
+            scored.push((s, idx));
+        }
+        if scored.is_empty() {
+            return self.retrieve_top_k_readonly(
+                act,
+                affect,
+                confidence,
+                lang,
+                query_vec,
+                k,
+                recent_ids,
+            );
         }
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
         scored
@@ -1058,6 +1259,8 @@ mod tests {
             template: "{SLOT_0} is [MASK] {SLOT_1}.".into(),
             prototype_key: None,
             source: "test".into(),
+            clause_role: None,
+            relation_hint: None,
         };
         let (ids, holes) = EpisodicConstructionBank::compile_to_canvas(&entry, &bpe, 16, 2);
         assert_eq!(ids.len(), 16);
@@ -1272,6 +1475,8 @@ mod tests {
             template: "Remember: {SLOT_0} is {SLOT_1}.".to_string(),
             prototype_key: None,
             source: LEARNED_CONSTRUCTION_SOURCE.to_string(),
+            clause_role: None,
+            relation_hint: None,
         });
         legacy.save_json(&tmp).expect("save legacy");
         let upgraded = EpisodicConstructionBank::load_or_default(&tmp);
@@ -1285,5 +1490,42 @@ mod tests {
             .entries
             .iter()
             .any(|e| e.id == "pt_q_2" && e.template.contains(" é ")));
+    }
+
+    #[test]
+    fn m103_clause_role_retrieval_and_upgrade_preserves_learned() {
+        let bank = EpisodicConstructionBank::default_multilingual();
+        let loc = bank.retrieve_for_clause_role_readonly(
+            DialogueAct::Query,
+            ClauseRole::RelationDetail,
+            Some(SemanticRelationKind::LocatedIn),
+            AffectBucket::Neutral,
+            ConfidenceBucket::High,
+            "en",
+            None,
+            2,
+            &[],
+        );
+        assert!(!loc.is_empty());
+        assert_eq!(loc[0].clause_role, Some(ClauseRole::RelationDetail));
+        assert_eq!(loc[0].relation_hint, Some(SemanticRelationKind::LocatedIn));
+
+        let prop_pt = bank.retrieve_for_clause_role_readonly(
+            DialogueAct::Query,
+            ClauseRole::DistinguishingProperty,
+            Some(SemanticRelationKind::HasProperty),
+            AffectBucket::Neutral,
+            ConfidenceBucket::High,
+            "pt",
+            None,
+            2,
+            &[],
+        );
+        assert!(!prop_pt.is_empty());
+        assert_eq!(
+            prop_pt[0].clause_role,
+            Some(ClauseRole::DistinguishingProperty)
+        );
+        assert!(prop_pt[0].template.contains(" é ") || prop_pt[0].template.contains("destaca"));
     }
 }

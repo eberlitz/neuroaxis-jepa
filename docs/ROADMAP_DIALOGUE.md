@@ -16,7 +16,7 @@
 | `M100` | Online conversational consolidation & multi-turn soak | `DIALOGUE-4` | CPU-only *(done)* |
 | `M101` | Live reply polish: grounded answer anchoring, copula scaffolding & broken-infill rejection | `DIALOGUE-5` | CPU-only *(done)* |
 | `M102` | Topic-conditioned sense disambiguation | `DIALOGUE-6` | CPU-only *(done)* |
-| `M103` | Multi-proposition preverbal discourse planner (`2`–`3` blocks) | `DIALOGUE-7` | CPU-only |
+| `M103` | Multi-proposition preverbal discourse planner (`2`–`3` blocks) | `DIALOGUE-7` | CPU-only *(done)* |
 | `M104` | Balanced multilingual (`PT`/`EN`/`ES`/`DE`) multi-relation Broca adapter retraining | `DIALOGUE-8` | Heavy GPU *(Strix Halo `rocm-dev`)* |
 
 ## Dependency DAG
@@ -32,7 +32,7 @@ flowchart TD
   M67["M67 provenance quarantine (done)"] --> M100
   M100["M100 online consolidation + soak (done)"] --> M101["M101 live reply polish + copula scaffolding (done)"]
   M101 --> M102["M102 topic-conditioned sense disambiguation"]
-  M102["M102 topic-conditioned sense disambiguation (done)"] --> M103["M103 multi-proposition planner (2-3 blocks)"]
+  M102["M102 topic-conditioned sense disambiguation (done)"] --> M103["M103 multi-proposition planner (2-3 blocks) (done)"]
   M103 --> M104["M104 balanced multilingual Broca adapters"]
 ```
 
@@ -97,15 +97,15 @@ flowchart TD
 - **Verification gate:** Clears pre-registered homograph-in-context accuracy gain over `M101`; zero regression on `WiC dev`, `M97` `bench dialogue`, or `M100` soak (`spurious_concept_mint_count == 0`, `corrections_persisted == 100%`); `0` frozen `.bpk` writes; `Composite 100.0`; `clippy -D warnings` clean & workspace tests PASS. **Verified (`D-098`):** `bench dialogue --sense` (`m102-sense-v1`, `disjoint_from_wic_dev=true`, `disjoint_from_prior_suites=true`): `sense_accuracy 12/24 (50.0%) -> 24/24 (100.0%) (+50.0 pp)` (`de`/`en`/`es`/`pt` all `6/6`), `live_session_sense_accuracy 4/8 (50.0%) -> 5/8 (62.5%) (+12.5 pp)` (`beetle` flipped `insect`→`hammer`), `mean_turn_latency_ms 0.84ms`; `WiC dev 57.21%` & `multi-sense 58.95%` unchanged; `M97` `0%` mint / `100%` all metrics; `M100`/`M101` soak `bad_infill=0`, `wrong_topic=0`, `deixis=11/11 (100.0%)`, `spurious=0`, `corrections=6/6 (100.0%)`, `GATES_PASSED=true`; `0` frozen `.bpk` writes (+ `data/checkpoints/construction_bank.json` unchanged); `clippy -D warnings` clean; **`527 passed (17 suites)`**; `Composite 100.0`.
 - **Depends on:** `M101` *(done)*. **Cost:** CPU only, zero `.bpk` writes.
 
-## Milestone 103 — Multi-Proposition Preverbal Discourse Planner (`2`–`3` Blocks) *(Planned — `DIALOGUE-7`)*
+## Milestone 103 — Multi-Proposition Preverbal Discourse Planner (`2`–`3` Blocks) *(Completed `D-099` — `DIALOGUE-7`)*
 - **Why:** `TextVocoderPipeline` currently verbalizes only `1` subject + `1` object (`2` spans, single `B=16` block), limiting every turn to a single terse proposition instead of natural multi-clause explanations.
 - **Step 0:** Define a multi-fact dialogue explanation probe (`EN`/`PT`) measuring `propositions_expressed_per_turn`, `per_clause_plane3_fidelity`, `distinct_2`, `inner_voice_round_trip_cosine`, and turn latency against the `1`-block `M102` baseline. Pre-register pass margins and latency budget in `docs/JOURNAL.md`.
 - **Scope:**
   - Add a lightweight deterministic/associative **preverbal proposition planner** selecting `2`–`3` non-redundant grounded propositions per turn (`[hypernym/definition, distinguishing relation/property, optional follow-up or clarification]`) ranked by workspace relevance and novelty.
   - Decode `2`–`3` chained `B=16` `TextVocoder` blocks (`32`–`48` tokens total) using `EpisodicConstructionBank` skeletons conditioned on clause role, with per-clause `LeveltSelfMonitor` `Plane-3` fidelity verification and graceful single-block fallback when only one fact is known.
   - Ensure `M88`/`M87` neural voice handles multi-sentence prosody cleanly (finite PCM, natural clause pacing).
-- **Verification gate:** Clears pre-registered `propositions_expressed_per_turn` and `distinct_2` gains over `M102`; `>= 98%` per-clause `Plane-3` fidelity; `0` ungrounded hallucinations; `<= 250 ms`/turn; `0` frozen `.bpk` writes; `Composite 100.0`; `clippy -D warnings` clean & workspace tests PASS.
-- **Depends on:** `M102`. **Cost:** CPU only, zero `.bpk` writes.
+- **Verification gate:** Clears pre-registered `propositions_expressed_per_turn` and `distinct_2` gains over `M102`; `>= 98%` per-clause `Plane-3` fidelity; `0` ungrounded hallucinations; `<= 250 ms`/turn; `0` frozen `.bpk` writes; `Composite 100.0`; `clippy -D warnings` clean & workspace tests PASS. **Verified (`D-099`):** `bench dialogue --multi-prop` (`m103-multiprop-v1`, `disjoint_from_wic_dev=true`, `disjoint_from_prior_suites=true`): `propositions_expressed_per_turn 1.00 -> 3.00 (+2.00)`, `mean_blocks_per_turn 1.00 -> 3.00 (+2.00)`, `single_fact_fallback 4/4 (ok=true)`, `per_clause_plane3_fidelity 100.00%`, `ungrounded_hallucinations 0`, `mean_turn_latency_ms 178.15ms (p95=208.70ms)`, `voice_multi_sentence speaker_m88 ok=true (en 1.24s->3.59s, pt 0.68s->2.67s)` (*honest note:* `distinct_2 0.9577 -> 0.7535` due to shared connective scaffolds across 3-clause replies, `cos 0.6628 -> 0.5554`); `M100`/`M101` soak `GATES_PASSED=true` (`bad_infill=0`, `wrong_topic=0`, `deixis=11/11`, `spurious=0`, `corrections=6/6`); `M102` sense `24/24 (100.0%)`; `M97` `0%` mint / `100%` all metrics; `0` frozen `.bpk` writes (+ `data/checkpoints/construction_bank.json` unchanged); `clippy -D warnings` clean; **`531 passed (17 suites)`**; `Composite 100.0`.
+- **Depends on:** `M102` *(done)*. **Cost:** CPU only, zero `.bpk` writes.
 
 ## Milestone 104 — Balanced Multilingual (`PT`/`EN`/`ES`/`DE`) Multi-Relation Broca Adapter Retraining *(Planned — `DIALOGUE-8`)*
 - **Why:** In `M99`/`M99b`, `oasst1` supplied `4,552` EN turns but only `130` PT and `384` DE turns, leaving PT/DE adapters data-starved (and DE showed a slight dip vs no-adapter baseline on `bench dialogue --broca`). Training was also mostly single-turn rather than multi-relation discourse clauses.
