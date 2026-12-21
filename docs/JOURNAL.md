@@ -843,3 +843,26 @@
 - **Per-lang Post-M97:** `[de]`, `[en]`, `[es]`, `[pt]` each `mint=0/15 mirror=5/5 clarify=4/4 repair=4/4 deixis=4/4 followup=1/1`.
 - **Adapted PR #5 Improvements:** `GrammarRuleStore::merge_missing_seeded_defaults()` wired into `load_session_grammar_and_learner` (extra EN/PT deixis seeds + localized `clarify_unknown`/`lexical_correction`/`factual_correction` `StatusPhraseRule` entries); 1st/2nd-person homograph guard (`eu` blocked from resolving to *európio* while keeping `PartOfSpeech::Pronoun`); version-tracked embedded suite `crates/neuroaxis-workspace/src/dialogue_bench_suite.json`; non-destructive `bench dialogue --session data/sessions/live` check (`loaded_grammar_merged=true`, `deixis_bound_user_speaker=true`, `homograph_europio_blocked=true`, `spurious_eu_mint_blocked=true`, `eval_snapshot_rollback=true (81680 -> 81680)`).
 - **Verification Gate:** `0` `.bpk` writes (`git status --short`), `cargo clippy --offline --workspace --all-targets -- -D warnings` **0 issues**, `cargo test --offline --workspace -- --test-threads=1` **502 passed (17 suites, 287.07s)**, `eval --session data/sessions/live` **`Composite Score: 100.0 / 100.0`** (`72.73s`, `quar_leaks=0`, `prov_leaks=0`, `idle_ok=true`, `iv_containment=true`).
+
+### D-094 — Milestone 98: Neural Wernicke Multi-Turn Dialogue-Act & Span Tagger (`DIALOGUE-2`) *(2026-12-21 — Completed — All Gates PASS)*
+- **Data (permissive + synthetic, `docs/DATA_LICENSES.md`, `D-066`):**
+  - **Amazon MASSIVE v1.0** (`CC BY 4.0`, `scripts/download_massive.sh`): strictly split with `overlap=0` (`en`: `13,520` train+dev / `2,974` test, `pt`: `13,161` / `2,974`, `es`: `13,248` / `2,974`, `de`: `13,352` / `2,974`).
+  - **Deterministic synthetic multi-turn perturbations** (`D-066`, no LLM provenance) for all 8 `DialogueAct`s & 6 non-`None` `WernickeSpanRole`s, strictly deduped against `dialogue_noisy_suite.json` & `data/eval/massive/` (`eval_overlap=0`).
+- **Architecture & Training (`rocm-dev` GPU, `EXIT=0`, `145.9s`):**
+  - Detached 2-layer pre-norm Transformer (`d_model=192`, `n_heads=4`, `d_ff=384`, char 2/3/4-gram hash embeddings + frozen `ContextualTextEncoder` `512d` vectors over `[current, prev1, prev2, prev3]`), `params = 1,624,848`, checkpoint `data/checkpoints/wernicke_512d.bpk` (**`6.20 MB`**, `< 10 MB`).
+  - Trained on `18,500` samples (`massive=7,200`, `synth=12,800`, `val=1,500`, `eval_overlap=0`), `24` epochs, `bs=64`, `lr=1e-3`, `loss 1.5603 -> 0.0003`, best epoch val `act_f1=99.00%`, `span_f1=99.55%`.
+- **Frozen Checkpoint Preservation:** `data/checkpoints/contextual_text_512d.bpk` SHA-256 unchanged (`82880aca692d13a110ce73f1dc66e65911ce6d49ff5dc6c6ea3b12c9736bed8c`).
+- **Measured `bench dialogue --noisy` Results (`data/baselines/m98_step0_noisy_baseline.json` vs `data/baselines/m98_post_noisy_results.json`, `n=80` EN/PT/ES/DE):**
+
+| Metric | Step 0 (`m97_symbolic_baseline`) | Post-M98 (`wernicke`) | Delta | Pre-Registered Gate |
+|---|---:|---:|---:|---|
+| `macro_act_f1` | `9.35%` | **`87.39%`** | **`+78.04 pp`** | `>= +20.0 pp` (**PASS**) |
+| `macro_span_f1` | `8.33%` | **`64.39%`** | **`+56.06 pp`** | `>= +20.0 pp` (**PASS**) |
+| `combined_macro_f1` | `8.84%` | **`75.89%`** | **`+67.05 pp`** | `>= +20.0 pp` (**PASS**) |
+| `act_accuracy` | `17.50%` | **`87.50%`** | `+70.00 pp` | — |
+| `calibration_ece` | `0.3750` | **`0.1018`** | `-0.2732` | — |
+| `MASSIVE test` (`n=200`) | `58.00%` | **`92.50%`** | `+34.50 pp` | — |
+| `mean_latency_ms` (`p95`) | `0.01ms` (`0.01ms`) | **`1.62ms` (`2.00ms`)** | — | `< 10.0 ms` (**PASS**) |
+
+- **Per-lang Post-M98 (`n=20` each):** `[de]` `89.46% / 66.78%`, `[en]` `75.42% / 58.12%`, `[es]` `95.00% / 59.52%`, `[pt]` `89.88% / 69.02%`.
+- **Verification Gate:** `wernicke_512d.bpk` `6.20 MB < 10 MB`, `0` frozen `.bpk` writes, `cargo clippy --offline --workspace --all-targets -- -D warnings` **0 issues**, `cargo test --offline --workspace -- --test-threads=1` **505 passed (17 suites, 288.31s)**, `eval --session data/sessions/live` **`Composite Score: 100.0 / 100.0`** (`70.92s`, `quar_leaks=0`, `prov_leaks=0`, `idle_ok=true`, `iv_containment=true`).

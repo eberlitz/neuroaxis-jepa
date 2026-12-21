@@ -73,6 +73,7 @@ pub mod vocoder_train;
 pub mod vram_memory;
 pub mod voice_synth;
 pub mod web_cockpit;
+pub mod wernicke;
 pub mod world_model;
 
 pub use audio_spatial::{
@@ -101,8 +102,14 @@ pub use deep_sleep::{
 };
 pub use dialogue_bench::{
     DEFAULT_DIALOGUE_SUITE_PATH, DialogueBenchConfig, DialogueBenchReport, DialogueLangStats,
-    print_dialogue_bench_comparison, print_dialogue_bench_report, run_dialogue_bench,
-    run_dialogue_live_session_check,
+    NoisyDialogueBenchReport, evaluate_noisy_dialogue_bench, print_dialogue_bench_comparison,
+    print_dialogue_bench_report, print_noisy_dialogue_bench_comparison,
+    print_noisy_dialogue_bench_report, run_dialogue_bench, run_dialogue_live_session_check,
+};
+pub use wernicke::{
+    WERNICKE_CHECKPOINT_REL, WERNICKE_META_REL, WernickeConfig, WernickeHead, WernickeMeta,
+    WernickePrediction, WernickeSpanRole, WernickeTrainConfig, WernickeTrainReport,
+    compute_macro_f1, load_wernicke_from_path, train_wernicke,
 };
 pub use embodied::{
     ActiveInferenceMotorController, AgentBody, EmbodiedGoal, EmbodiedObservation,

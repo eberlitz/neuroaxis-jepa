@@ -95,6 +95,7 @@ fn dispatch_train(args: &[String]) -> Result<(), String> {
         "code-vocoder" => train::run_train_code_vocoder(rest),
         "speech-stream" => train::run_train_speech_stream_cli(rest),
         "speaker" => train::run_train_speaker_cli(rest),
+        "wernicke" => train::run_train_wernicke_cli(rest),
         "neural-voice" => train::run_train_neural_voice_cli(rest),
         "router" => train::run_train_router(rest),
         "plausibility" => train::run_train_plausibility(rest),
@@ -243,6 +244,7 @@ fn print_train_usage() {
     println!("  code-vocoder   M58 non-AR grammar-masked CodeVocoder");
     println!("  speech-stream  M64 FastConformer-CTC StreamingSpeechEncoder");
     println!("  speaker        M79 <=1.5M Plane-3 SpeakerEncoder (192d, AAM-Softmax)");
+    println!("  wernicke       M98 detached Neural Wernicke multi-turn dialogue-act & span tagger (<10MB)");
     println!("  neural-voice   M64/M87/M88 Matcha-TTS OT-CFM + Vocos NeuralVoice (--expressive, --speaker, --speaker-dropout, --out-dir, --vocos-epochs, --max-librispeech, --max-speechcmd, --seed)");
     println!("  router         M22 sparse multi-decoder OutputRouter");
     println!("  plausibility   M53a ConceptNet/Wiki/TinyStories PlausibilityScorer");
@@ -251,7 +253,7 @@ fn print_train_usage() {
 
 fn print_bench_usage() {
     println!("USAGE: neuroaxis-cli bench <target> [flags...]");
-    println!("  dialogue      M97 60-dialogue EN/PT/ES/DE priming, deixis, repair & clarify bench [--baseline] [--suite PATH] [--session PATH] [--compare PATH] [--json PATH]");
+    println!("  dialogue      M97/M98 60-dialogue EN/PT/ES/DE bench [--noisy] [--wernicke PATH] [--baseline] [--suite PATH] [--session PATH] [--compare PATH] [--json PATH]");
     println!("  l3            M65 6-probe unsupervised L3 immersion & legacy table retirement");
     println!("  m64           M64 4-probe natural interface (TextVocoder, SpeechStream, NeuralVoice, Cam)");
     println!("  m66           M66 detached ImaginationRenderer trivial-baseline & Arm A/B benchmark");

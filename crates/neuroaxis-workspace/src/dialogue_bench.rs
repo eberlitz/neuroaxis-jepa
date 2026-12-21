@@ -639,6 +639,369 @@ pub fn run_dialogue_live_session_check(session_dir: &Path) -> Result<(), String>
     Ok(())
 }
 
+// =============================================================================
+// Milestone 98 (`DIALOGUE-2`): Noisy Multi-Turn Dialogue-Act & Span Benchmark
+// =============================================================================
+
+const EMBEDDED_NOISY_SUITE_JSON: &str = include_str!("dialogue_noisy_suite.json");
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NoisyDialogueSuite {
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    pub examples: Vec<NoisyDialogueExample>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NoisyDialogueExample {
+    pub id: String,
+    pub lang: String,
+    #[serde(default)]
+    pub prev_turns: Vec<String>,
+    pub user_text: String,
+    pub expected_act: String,
+    #[serde(default)]
+    pub expected_spans: Vec<[String; 2]>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoisyDialogueBenchReport {
+    pub mode: String,
+    pub suite_version: String,
+    pub example_count: usize,
+    pub macro_act_f1: f32,
+    pub macro_span_f1: f32,
+    pub combined_macro_f1: f32,
+    pub act_accuracy: f32,
+    pub calibration_ece: f32,
+    pub mean_latency_ms: f32,
+    pub p95_latency_ms: f32,
+    pub by_lang: BTreeMap<String, (f32, f32, usize)>,
+    #[serde(default)]
+    pub massive_test_acc: Option<f32>,
+    #[serde(default)]
+    pub massive_test_count: usize,
+}
+
+fn symbolic_m97_predict(
+    lang: &LanguageTag,
+    text: &str,
+    grammar: &crate::grammar_rules::GrammarRuleStore,
+) -> (crate::discourse::DialogueAct, Vec<String>, Vec<crate::wernicke::WernickeSpanRole>, f32) {
+    use crate::discourse::DialogueAct;
+    use crate::wernicke::{WernickeSpanRole, wernicke_tokenize};
+
+    let tokens = wernicke_tokenize(text);
+    let mut roles = vec![WernickeSpanRole::None; tokens.len()];
+    for (i, tok) in tokens.iter().enumerate() {
+        if grammar.lookup_pronoun(lang, tok).is_some() {
+            roles[i] = WernickeSpanRole::DeicticRef;
+        }
+    }
+    let has_comma_neg = if let Some((_, right)) = text.split_once(',') {
+        neuroaxis_core::tokenize_words(right)
+            .first()
+            .is_some_and(|w| grammar.is_negation_cue(lang, w))
+    } else {
+        false
+    };
+
+    let act = if has_comma_neg {
+        if grammar.match_relation_pattern(lang, &tokens, false).is_some() {
+            DialogueAct::FactualCorrect
+        } else {
+            DialogueAct::LexicalCorrect
+        }
+    } else if text.trim_end().ends_with('?') && grammar.is_question_cue(lang, &tokens) {
+        DialogueAct::Query
+    } else if grammar.match_relation_pattern(lang, &tokens, false).is_some() {
+        DialogueAct::Teach
+    } else if tokens
+        .first()
+        .is_some_and(|t| grammar.looks_like_question_cue_typo(lang, t))
+    {
+        DialogueAct::Clarify
+    } else {
+        DialogueAct::Assert
+    };
+    (act, tokens, roles, 0.55)
+}
+
+fn compute_ece_10(probs_correct: &[(f32, bool)]) -> f32 {
+    if probs_correct.is_empty() {
+        return 0.0;
+    }
+    let n = probs_correct.len() as f32;
+    let mut ece = 0.0f32;
+    for b in 0..10 {
+        let lo = b as f32 * 0.1;
+        let hi = if b == 9 { 1.01 } else { (b + 1) as f32 * 0.1 };
+        let mut cnt = 0usize;
+        let mut conf_sum = 0.0f32;
+        let mut acc_sum = 0.0f32;
+        for &(p, ok) in probs_correct {
+            if p >= lo && p < hi {
+                cnt += 1;
+                conf_sum += p;
+                if ok {
+                    acc_sum += 1.0;
+                }
+            }
+        }
+        if cnt > 0 {
+            ece += (cnt as f32 / n) * ((acc_sum / cnt as f32) - (conf_sum / cnt as f32)).abs();
+        }
+    }
+    ece
+}
+
+pub fn evaluate_noisy_dialogue_bench(
+    baseline: bool,
+    wernicke_path: Option<&Path>,
+    suite_path: Option<&Path>,
+) -> Result<NoisyDialogueBenchReport, String> {
+    use crate::wernicke::{
+        WERNICKE_CHECKPOINT_REL, WERNICKE_NUM_ACTS, WERNICKE_NUM_SPANS, WernickeSpanRole,
+        compute_macro_f1, dialogue_act_to_idx, fold_for_ngram, load_wernicke_from_path,
+        parse_dialogue_act_name,
+    };
+
+    let raw = if let Some(p) = suite_path {
+        fs::read_to_string(p).map_err(|e| format!("failed to read {}: {e}", p.display()))?
+    } else {
+        EMBEDDED_NOISY_SUITE_JSON.to_string()
+    };
+    let suite: NoisyDialogueSuite =
+        serde_json::from_str(&raw).map_err(|e| format!("failed to parse noisy suite: {e}"))?;
+
+    let device = Device::flex();
+    let w_path = wernicke_path.unwrap_or_else(|| Path::new(WERNICKE_CHECKPOINT_REL));
+    let wernicke_opt = if !baseline && w_path.is_file() {
+        Some(
+            load_wernicke_from_path(w_path, &device)
+                .map_err(|e| format!("failed to load Wernicke {}: {e}", w_path.display()))?,
+        )
+    } else {
+        None
+    };
+    let ctx_path = Path::new("data/checkpoints/contextual_text_512d.bpk");
+    let ctx_enc = if wernicke_opt.is_some() && ctx_path.is_file() {
+        let ec = neuroaxis_grounding::ContextualTextConfig::for_dim(512);
+        neuroaxis_grounding::ContextualTextEncoder::new(&ec, &device)
+            .load_checkpoint(ctx_path)
+            .ok()
+    } else {
+        None
+    };
+
+    let grammar = crate::grammar_rules::GrammarRuleStore::with_seeded_en_pt_defaults();
+    let mode = if wernicke_opt.is_some() {
+        "wernicke".to_string()
+    } else {
+        "m97_symbolic_baseline".to_string()
+    };
+
+    let mut act_pairs = Vec::with_capacity(suite.examples.len());
+    let mut span_pairs = Vec::new();
+    let mut conf_corr = Vec::with_capacity(suite.examples.len());
+    let mut latencies = Vec::with_capacity(suite.examples.len());
+    let mut by_lang_act: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut by_lang_span: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
+
+    for ex in &suite.examples {
+        let lang = LanguageTag::new(&ex.lang);
+        let expected_act = parse_dialogue_act_name(&ex.expected_act)
+            .ok_or_else(|| format!("invalid expected_act '{}' in {}", ex.expected_act, ex.id))?;
+        let t0 = Instant::now();
+        let (pred_act, tokens, pred_roles, conf) = if let Some(ref w) = wernicke_opt {
+            let p = w
+                .predict_turn(&lang, &ex.user_text, &ex.prev_turns, ctx_enc.as_ref(), &device)
+                .map_err(|e| format!("wernicke inference failed on {}: {e}", ex.id))?;
+            (p.act, p.tokens, p.span_roles, p.calibrated_confidence)
+        } else {
+            symbolic_m97_predict(&lang, &ex.user_text, &grammar)
+        };
+        latencies.push(t0.elapsed().as_secs_f32() * 1000.0);
+
+        let ta = dialogue_act_to_idx(expected_act);
+        let pa = dialogue_act_to_idx(pred_act);
+        act_pairs.push((ta, pa));
+        conf_corr.push((conf, ta == pa));
+        by_lang_act.entry(ex.lang.clone()).or_default().push((ta, pa));
+
+        for (ti, tok) in tokens.iter().enumerate() {
+            let tok_f = fold_for_ngram(tok);
+            let mut true_role = WernickeSpanRole::None;
+            for [sp_txt, sp_lbl] in &ex.expected_spans {
+                if fold_for_ngram(sp_txt) == tok_f && !tok_f.is_empty() {
+                    true_role = WernickeSpanRole::parse_label(sp_lbl).unwrap_or(WernickeSpanRole::None);
+                    break;
+                }
+            }
+            let pred_role = pred_roles.get(ti).copied().unwrap_or(WernickeSpanRole::None);
+            let pair = (true_role.to_idx(), pred_role.to_idx());
+            span_pairs.push(pair);
+            by_lang_span.entry(ex.lang.clone()).or_default().push(pair);
+        }
+    }
+
+    let macro_act_f1 = compute_macro_f1(&act_pairs, WERNICKE_NUM_ACTS, false) * 100.0;
+    let macro_span_f1 = compute_macro_f1(&span_pairs, WERNICKE_NUM_SPANS, true) * 100.0;
+    let combined_macro_f1 = 0.5 * (macro_act_f1 + macro_span_f1);
+    let act_acc = if act_pairs.is_empty() {
+        0.0
+    } else {
+        (act_pairs.iter().filter(|(t, p)| t == p).count() as f32 / act_pairs.len() as f32) * 100.0
+    };
+    let ece = compute_ece_10(&conf_corr);
+    let mean_latency_ms = if latencies.is_empty() {
+        0.0
+    } else {
+        latencies.iter().sum::<f32>() / latencies.len() as f32
+    };
+    latencies.sort_by(|a, b| a.total_cmp(b));
+    let p95_latency_ms = latencies
+        .get(((latencies.len() as f32 * 0.95) as usize).min(latencies.len().saturating_sub(1)))
+        .copied()
+        .unwrap_or(0.0);
+
+    let mut by_lang = BTreeMap::new();
+    for (l, ap) in &by_lang_act {
+        let sp = by_lang_span.get(l).map(Vec::as_slice).unwrap_or(&[]);
+        by_lang.insert(
+            l.clone(),
+            (
+                compute_macro_f1(ap, WERNICKE_NUM_ACTS, false) * 100.0,
+                compute_macro_f1(sp, WERNICKE_NUM_SPANS, true) * 100.0,
+                ap.len(),
+            ),
+        );
+    }
+
+    // Optional eval-only MASSIVE `test` split query/assert probe (50/lang = 200 total).
+    let mut m_total = 0usize;
+    let mut m_ok = 0usize;
+    for lc in ["en", "pt", "es", "de"] {
+        let p = format!("data/eval/massive/{lc}.jsonl");
+        if let Ok(raw_m) = fs::read_to_string(&p) {
+            let lang = LanguageTag::new(lc);
+            for line in raw_m.lines().take(50) {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                    continue;
+                };
+                let utt = v.get("utt").and_then(|x| x.as_str()).unwrap_or("");
+                let intent = v.get("intent").and_then(|x| x.as_str()).unwrap_or("");
+                let scenario = v.get("scenario").and_then(|x| x.as_str()).unwrap_or("");
+                if utt.is_empty() {
+                    continue;
+                }
+                let exp_query = intent.contains("query")
+                    || intent.contains("factoid")
+                    || intent.contains("definition")
+                    || intent.contains("qa_")
+                    || scenario == "qa"
+                    || scenario == "weather"
+                    || scenario == "datetime"
+                    || utt.ends_with('?');
+                let exp = if exp_query {
+                    crate::discourse::DialogueAct::Query
+                } else {
+                    crate::discourse::DialogueAct::Assert
+                };
+                let pred = if let Some(ref w) = wernicke_opt {
+                    w.predict_turn(&lang, utt, &[], ctx_enc.as_ref(), &device)
+                        .map(|r| r.act)
+                        .unwrap_or(crate::discourse::DialogueAct::Assert)
+                } else {
+                    symbolic_m97_predict(&lang, utt, &grammar).0
+                };
+                m_total += 1;
+                if pred == exp {
+                    m_ok += 1;
+                }
+            }
+        }
+    }
+    let massive_test_acc = (m_total > 0).then(|| (m_ok as f32 / m_total as f32) * 100.0);
+
+    Ok(NoisyDialogueBenchReport {
+        mode,
+        suite_version: suite.version,
+        example_count: suite.examples.len(),
+        macro_act_f1,
+        macro_span_f1,
+        combined_macro_f1,
+        act_accuracy: act_acc,
+        calibration_ece: ece,
+        mean_latency_ms,
+        p95_latency_ms,
+        by_lang,
+        massive_test_acc,
+        massive_test_count: m_total,
+    })
+}
+
+pub fn print_noisy_dialogue_bench_report(r: &NoisyDialogueBenchReport) {
+    println!(
+        "=== M98 Noisy Dialogue Bench ({}, suite={}, n={}) ===",
+        r.mode, r.suite_version, r.example_count
+    );
+    println!("  macro_act_f1:      {:6.2}%", r.macro_act_f1);
+    println!("  macro_span_f1:     {:6.2}%", r.macro_span_f1);
+    println!("  combined_macro_f1: {:6.2}%", r.combined_macro_f1);
+    println!("  act_accuracy:      {:6.2}%", r.act_accuracy);
+    println!("  calibration_ece:   {:6.4}", r.calibration_ece);
+    println!(
+        "  latency:           mean={:.2}ms | p95={:.2}ms",
+        r.mean_latency_ms, r.p95_latency_ms
+    );
+    for (lang, (af, sf, n)) in &r.by_lang {
+        println!("  [{lang}] (n={n}) act_f1={af:.2}% span_f1={sf:.2}%");
+    }
+    if let Some(macc) = r.massive_test_acc {
+        println!(
+            "  MASSIVE test (n={}): query/assert acc={macc:.2}%",
+            r.massive_test_count
+        );
+    }
+}
+
+pub fn print_noisy_dialogue_bench_comparison(
+    base: &NoisyDialogueBenchReport,
+    cur: &NoisyDialogueBenchReport,
+) {
+    println!("=== M98 Noisy Comparison ({} vs {}) ===", cur.mode, base.mode);
+    println!(
+        "  macro_act_f1:      {:6.2}% -> {:6.2}% ({:+.2} pp)",
+        base.macro_act_f1,
+        cur.macro_act_f1,
+        cur.macro_act_f1 - base.macro_act_f1
+    );
+    println!(
+        "  macro_span_f1:     {:6.2}% -> {:6.2}% ({:+.2} pp)",
+        base.macro_span_f1,
+        cur.macro_span_f1,
+        cur.macro_span_f1 - base.macro_span_f1
+    );
+    println!(
+        "  combined_macro_f1: {:6.2}% -> {:6.2}% ({:+.2} pp)",
+        base.combined_macro_f1,
+        cur.combined_macro_f1,
+        cur.combined_macro_f1 - base.combined_macro_f1
+    );
+    println!(
+        "  calibration_ece:   {:6.4}  -> {:6.4}  ({:+.4})",
+        base.calibration_ece,
+        cur.calibration_ece,
+        cur.calibration_ece - base.calibration_ece
+    );
+    println!(
+        "  mean_latency_ms:   {:6.2}ms -> {:6.2}ms",
+        base.mean_latency_ms, cur.mean_latency_ms
+    );
+}
+
 #[cfg(test)]
 mod m97_dialogue_bench_tests {
     use super::*;

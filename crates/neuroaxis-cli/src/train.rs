@@ -3464,6 +3464,107 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
 
 
 /// `neuroaxis-cli train speaker [--epochs N] [--batch-size N] [--lr F] [--max-clips N] [--out <path>]` (`M79`).
+pub fn run_train_wernicke_cli(args: &[String]) -> Result<(), String> {
+    let mut cfg = neuroaxis_workspace::WernickeTrainConfig::default();
+    let mut out_path = PathBuf::from(neuroaxis_workspace::WERNICKE_CHECKPOINT_REL);
+    let mut ctx_path = PathBuf::from("data/checkpoints/contextual_text_512d.bpk");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--epochs" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.epochs = v.parse().map_err(|e| format!("invalid --epochs: {e}"))?;
+                }
+            }
+            "--batch-size" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.batch_size = v
+                        .parse()
+                        .map_err(|e| format!("invalid --batch-size: {e}"))?;
+                }
+            }
+            "--lr" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.lr = v.parse().map_err(|e| format!("invalid --lr: {e}"))?;
+                }
+            }
+            "--max-massive" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_massive_per_lang = v
+                        .parse()
+                        .map_err(|e| format!("invalid --max-massive: {e}"))?;
+                }
+            }
+            "--synthetic" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.synthetic_per_lang = v
+                        .parse()
+                        .map_err(|e| format!("invalid --synthetic: {e}"))?;
+                }
+            }
+            "--seed" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.seed = v.parse().map_err(|e| format!("invalid --seed: {e}"))?;
+                }
+            }
+            "--ctx-ckpt" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    ctx_path = PathBuf::from(v);
+                }
+            }
+            "--out" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    out_path = PathBuf::from(v);
+                }
+            }
+            "--help" | "-h" => {
+                println!(
+                    "USAGE: neuroaxis-cli train wernicke [--epochs N] [--batch-size N] [--lr F] [--max-massive N] [--synthetic N] [--seed N] [--ctx-ckpt PATH] [--out PATH]"
+                );
+                return Ok(());
+            }
+            other => return Err(format!("unknown flag for `train wernicke`: {other}")),
+        }
+        i += 1;
+    }
+
+    let device = Device::default();
+    let report = neuroaxis_workspace::train_wernicke(
+        ctx_path.is_file().then_some(ctx_path.as_path()),
+        &out_path,
+        &cfg,
+        &device,
+    )
+    .map_err(|e| format!("train wernicke failed: {e}"))?;
+
+    println!(
+        "=== M98 Neural Wernicke Training Complete ===\n\
+         params={} | size={:.2} MB | train={} val={} (massive={}, synth={}, eval_overlap={})\n\
+         best_val_act_f1={:.2}% | best_val_span_f1={:.2}% | final_loss={:.4} | elapsed={:.1}s | saved={}",
+        report.param_count,
+        report.checkpoint_bytes as f64 / (1024.0 * 1024.0),
+        report.train_samples,
+        report.val_samples,
+        report.massive_train_count,
+        report.synthetic_train_count,
+        report.eval_overlap,
+        report.best_val_macro_act_f1 * 100.0,
+        report.best_val_macro_span_f1 * 100.0,
+        report.final_loss,
+        report.elapsed_secs,
+        report.checkpoint_path
+    );
+    Ok(())
+}
+
 pub fn run_train_speaker_cli(args: &[String]) -> Result<(), String> {
     let mut cfg = neuroaxis_workspace::speaker_encoder::SpeakerTrainConfig::default();
     let mut out_path = PathBuf::from(

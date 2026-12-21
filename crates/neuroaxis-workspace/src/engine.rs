@@ -162,6 +162,7 @@ pub struct CognitiveEngine {
     last_question_epoch: HashMap<ConceptId, u64>,
     discourse_memory: DiscourseMemory,
     dialogue_m97_enabled: bool,
+    wernicke: Option<crate::wernicke::WernickeHead>,
     preferred_lang: LanguageTag,
     corpus_study_mode: bool,
     last_stimulus_source: Option<RelationSource>,
@@ -323,6 +324,7 @@ impl CognitiveEngine {
             last_question_epoch: HashMap::new(),
             discourse_memory: DiscourseMemory::default(),
             dialogue_m97_enabled: true,
+            wernicke: None,
             preferred_lang: LanguageTag::en(),
             corpus_study_mode: false,
             last_stimulus_source: None,
@@ -1726,6 +1728,17 @@ impl CognitiveEngine {
         self.dialogue_m97_enabled = enabled;
     }
 
+    /// Mounts an optional detached Neural Wernicke multi-turn dialogue-act & span head (`M98`).
+    pub fn with_wernicke(mut self, wernicke: crate::wernicke::WernickeHead) -> Self {
+        self.wernicke = Some(wernicke);
+        self
+    }
+
+    /// Read-only access to the mounted Neural Wernicke head, if any (`M98`).
+    pub fn wernicke(&self) -> Option<&crate::wernicke::WernickeHead> {
+        self.wernicke.as_ref()
+    }
+
     /// Read-only access to the rolling multi-turn [`DiscourseMemory`] (`M97`).
     pub fn discourse_memory(&self) -> &DiscourseMemory {
         &self.discourse_memory
@@ -2221,6 +2234,31 @@ impl CognitiveEngine {
                 };
                 let mut m97_parsed_act = DialogueAct::Unknown;
                 let mut m97_claim: Option<(ConceptId, SemanticRelationKind, ConceptId)> = None;
+                if m97_active {
+                    if let Some(ref w) = self.wernicke {
+                        let prev_turns: Vec<String> = self
+                            .discourse_memory
+                            .recent_turns()
+                            .iter()
+                            .rev()
+                            .take(3)
+                            .map(|t| t.raw_text.clone())
+                            .collect();
+                        if let Ok(pred) = w.predict_turn(
+                            lang,
+                            text,
+                            &prev_turns,
+                            self.contextual_text.as_ref(),
+                            &self.device,
+                        ) {
+                            m97_parsed_act = pred.act;
+                            self.self_model.record_outcome(
+                                pred.calibrated_confidence,
+                                pred.calibrated_confidence >= 0.5,
+                            );
+                        }
+                    }
+                }
                 if taught_grammar_msg.is_none()
                     && self.grammar_rules.has_morphosyntactic_rules_for(lang)
                 {
