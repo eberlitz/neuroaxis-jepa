@@ -1282,6 +1282,141 @@ pub fn try_handle_contrast_repair(
     None
 }
 
+/// Applies a contrast correction extracted from Neural Wernicke span roles (`M98`, adapted from PR #6).
+///
+/// When `act == FactualCorrect` and `rejected_raw` is omitted (indirect correction), falls back
+/// to the target label of `discourse.last_system_claim()` so AGM retraction still runs cleanly.
+#[allow(clippy::too_many_arguments)]
+pub fn try_handle_contrast_repair_from_spans(
+    memory: &mut AssociativeMemory,
+    discourse: &DiscourseMemory,
+    lang: &LanguageTag,
+    act: DialogueAct,
+    preferred_raw: &str,
+    rejected_raw: Option<&str>,
+    epoch: u64,
+    grammar: &GrammarRuleStore,
+) -> Option<ContrastRepairResult> {
+    let is_factual = match act {
+        DialogueAct::LexicalCorrect => false,
+        DialogueAct::FactualCorrect => true,
+        _ => return None,
+    };
+    let pref_tokens = tokenize_words(preferred_raw);
+    let pref_slice = strip_leading_det(&pref_tokens, lang, grammar);
+    if pref_slice.is_empty() || pref_slice.len() > 3 {
+        return None;
+    }
+    let pref_norm = pref_slice.join(" ");
+
+    let fallback_rej = if is_factual && rejected_raw.is_none() {
+        discourse
+            .last_system_claim()
+            .and_then(|(_, _, tgt)| {
+                let lbl = memory.label_for(memory.canonical_id(tgt), lang);
+                (!lbl.is_empty()).then(|| lbl.to_string())
+            })
+    } else {
+        None
+    };
+    let rej_str = rejected_raw.or(fallback_rej.as_deref())?;
+    let rej_tokens = tokenize_words(rej_str);
+    let rej_slice = strip_leading_det(&rej_tokens, lang, grammar);
+    if rej_slice.is_empty() || rej_slice.len() > 3 {
+        return None;
+    }
+    let rej_norm = rej_slice.join(" ");
+    if pref_norm == rej_norm {
+        return None;
+    }
+
+    let pref_hit = resolve_existing_term_no_induce(memory, lang, pref_slice, grammar);
+    let rej_hit = resolve_existing_term_no_induce(memory, lang, rej_slice, grammar);
+
+    if is_factual {
+        if let (Some((subj_id, rel_kind, claim_tgt)), Some((pref_id, pref_surf))) =
+            (discourse.last_system_claim(), pref_hit)
+        {
+            let rej_id = rej_hit
+                .as_ref()
+                .map(|(id, _)| *id)
+                .unwrap_or_else(|| memory.canonical_id(claim_tgt));
+            if subj_id != pref_id && pref_id != rej_id {
+                let retracted = memory.contradict_relation(subj_id, Some(rel_kind), rej_id, epoch);
+                let _ = memory.learn_relation_with_source_status(
+                    subj_id,
+                    rel_kind,
+                    pref_id,
+                    0.55,
+                    epoch,
+                    RelationSource::HumanDirect,
+                );
+                memory.prime_lexeme(pref_id, lang.clone(), &pref_surf, 2.0);
+                let rej_surf = rej_hit.map(|(_, s)| s).unwrap_or(rej_norm);
+                let subj_surf = memory
+                    .preferred_label(subj_id, lang)
+                    .unwrap_or("")
+                    .to_string();
+                let pat = grammar
+                    .best_relation_pattern_for(lang, rel_kind, false)
+                    .unwrap_or_else(|| "is".to_string());
+                let summary = if let Some(tmpl) = grammar.status_phrase(lang, "factual_correction")
+                {
+                    tmpl.replace("{subj}", &subj_surf)
+                        .replace("{rel}", &pat)
+                        .replace("{preferred}", &pref_surf)
+                        .replace("{rejected}", &rej_surf)
+                } else {
+                    format!("{pref_surf} (not {rej_surf}).")
+                };
+                return Some(ContrastRepairResult {
+                    act: DialogueAct::FactualCorrect,
+                    active_concepts: vec![(subj_id, 1.0), (pref_id, 0.95)],
+                    summary,
+                    preferred_surface: Some(pref_surf),
+                    rejected_surface: Some(rej_surf),
+                    retracted_relation: retracted.then_some((subj_id, rel_kind, rej_id)),
+                    learned_relation: Some((subj_id, rel_kind, pref_id)),
+                });
+            }
+        }
+        return None;
+    }
+
+    if let Some((rej_id, rej_surf)) = rej_hit {
+        memory.bind_lexeme_hebbian(&pref_norm, lang.clone(), rej_id, 0.98);
+        memory.set_canonical_label(rej_id, lang.clone(), &pref_norm);
+        memory.prime_lexeme(rej_id, lang.clone(), &pref_norm, 2.5);
+        let summary = if let Some(tmpl) = grammar.status_phrase(lang, "lexical_correction") {
+            tmpl.replace("{preferred}", &pref_norm)
+                .replace("{rejected}", &rej_surf)
+        } else {
+            format!("{pref_norm} (not {rej_surf}).")
+        };
+        return Some(ContrastRepairResult {
+            act: DialogueAct::LexicalCorrect,
+            active_concepts: vec![(rej_id, 1.0)],
+            summary,
+            preferred_surface: Some(pref_norm),
+            rejected_surface: Some(rej_surf),
+            retracted_relation: None,
+            learned_relation: None,
+        });
+    } else if let Some((pref_id, pref_surf)) = pref_hit {
+        memory.prime_lexeme(pref_id, lang.clone(), &pref_surf, 2.0);
+        return Some(ContrastRepairResult {
+            act: DialogueAct::LexicalCorrect,
+            active_concepts: vec![(pref_id, 1.0)],
+            summary: format!("{pref_surf} (not {rej_norm})."),
+            preferred_surface: Some(pref_surf),
+            rejected_surface: Some(rej_norm),
+            retracted_relation: None,
+            learned_relation: None,
+        });
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

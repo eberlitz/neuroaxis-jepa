@@ -303,6 +303,27 @@ pub struct WernickePrediction {
     pub latency_ms: f32,
 }
 
+impl WernickePrediction {
+    /// Extracts the surface text of tokens tagged with `role` (adapted from PR #6, `M98`).
+    pub fn span_text(&self, role: WernickeSpanRole) -> Option<String> {
+        let joined = self
+            .tokens
+            .iter()
+            .zip(self.span_roles.iter())
+            .filter(|&(_, r)| *r == role)
+            .map(|(t, _)| t.trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let trimmed = joined.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+}
+
 #[derive(Module, Debug)]
 struct WernickeBlock {
     norm1: LayerNorm,

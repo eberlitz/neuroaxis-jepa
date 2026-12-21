@@ -336,6 +336,12 @@ pub fn build_configured_engine_from_dir(
                 engine = engine.with_contextual_text_encoder(ctx_enc);
             }
         }
+        let wernicke_p = ckpt_dir.join(format!("wernicke_{dim}d.bpk"));
+        if wernicke_p.is_file() {
+            if let Ok(w) = crate::wernicke::load_wernicke_from_path(&wernicke_p, &infer_device) {
+                engine = engine.with_wernicke(w);
+            }
+        }
         let stasis_p = ckpt_dir.join(format!("{STASIS_GATE_CKPT_BASENAME}_{dim}d.bpk"));
         if stasis_p.is_file() {
             if let Ok(sg) = StasisGateModule::new(dim, &infer_device).load_checkpoint(&stasis_p) {
