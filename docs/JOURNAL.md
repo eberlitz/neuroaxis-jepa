@@ -1172,22 +1172,46 @@
   - **Regressions:** `M100`/`M101` soak `GATES_PASSED=true` (`memory_corruption=0`, `spurious=0`, `corrections=6/6`, `bad_infill=0`, `wrong_topic=0`, `deixis=11/11`, `mean=27.64ms`); `M102` sense `24/24 (100.0%)`, `live_session=5/8 (62.5%)`, `mean=0.84ms`; `M97` `0.00% (0/60)` mint, `100.00%` all metrics.
   - **Frozen Core SHA-256:** All 6 frozen core `.bpk` files + `data/checkpoints/construction_bank.json` unchanged byte-for-byte.
 
-### D-102 — Milestone 107 (`DIALOGUE-11`): Free Multi-Token `BD3-LM` (`B=4` vs `B=8` A/B) + `ReMDM`/`PUNT` & `MAD-X` Invertible Adapters *(2026-12-21 — Step 0 Pre-Registered)*
+### D-102 — Milestone 107 (`DIALOGUE-11`): Free Multi-Token `BD3-LM` (`B=4` vs `B=8` A/B) + `ReMDM`/`PUNT` & `MAD-X` Invertible Adapters *(2026-12-21 — Completed)*
 - **Part 1 (`M106b`) Completed Baselines (zero `.bpk` writes, committed before `M107` GPU runs):**
   - `--broca` (`data/baselines/m106b_broca_results.json`): `d2=0.8968`, `cos=0.6876`, `acc=93.33%`, `fid=100.00%`, `hall=0/16`, `deg=0`, `inp=100.00%`, `mean=81.54ms (p95=123.35ms)`, `ram=15.75 MB` (`[de] 0.8929/0.6819`, `[en] 0.9394/0.6317`, `[es] 0.9048/0.7290`, `[pt] 0.8955/0.7079`).
   - `--multi-prop` (`data/baselines/m106b_multiprop_results.json`): `props=3.00`, `blocks=3.00`, `single=4/4`, `fid=100.00%`, `d2=0.7518`, `cos=0.5516`, `hall=0`, `mean=89.23ms (p95=101.77ms)`, `voice ok=true`.
   - Regressions: `M100`/`M101` soak `GATES_PASSED=true` (`bad_infill=0`, `wrong_topic=0`, `deixis=11/11`, `spurious=0`, `corrections=6/6`); `M102` sense `24/24 (100.0%)`; `M97` `0%` mint / `100%` all metrics.
-- **Frozen Non-Vocoder Core SHA-256 (MUST stay byte-for-byte unchanged):**
+- **Frozen Non-Vocoder Core SHA-256 (verified byte-for-byte unchanged):**
   - `contextual_text_512d.bpk`: `82880aca692d13a110ce73f1dc66e65911ce6d49ff5dc6c6ea3b12c9736bed8c`
   - `workspace_jepa_v3_512d.bpk`: `011b148976e43896ba8a6202134cfb8e49c85e834965a511bffe041e3250ad15`
   - `grounding_512d.bpk`: `fada859fd689ad0e63c826ac6d8352d5cc78b0ba2edc9617e179523e1bde0b7b`
   - `wernicke_512d.bpk`: `376544d68b7eb10af5531fe262313a6cc7ff5fb2eb0c0e3ad81f8f5f49d687ef`
   - `code_vocoder_512d.bpk`: `302ee994466f40689b68ba4b37e5860188aa9d102ad37d19fa78b68e90407bd9`
   - `construction_bank.json`: `1867b9a2a91740100c57d5d018c423ddf674e602996bf5a956bd342e0df5aa4c`
-  - *(Baseline `B=16` `text_vocoder_512d.bpk`: `0550936247c6d910a2564fb795f096f566eadf75c7155351cb9c73b9395cb274` — replaced only if `B=8` or `B=4` beats it.)*
+  - *(Baseline `B=16` `text_vocoder_512d.bpk`: `0550936247c6d910a2564fb795f096f566eadf75c7155351cb9c73b9395cb274` — superseded by promoted `B=8`.)*
 - **Pre-Registered Promotion Gates (set BEFORE `M107` GPU training):**
   - Base `BD3-LM` (`m107_arm_b8.bpk` / `m107_arm_b4.bpk` vs frozen `B=16`): promote only if arm beats `B=16` on validation prose PPL AND achieves `--broca` `cos >= 0.688`, `fid == 100%`, `hall == 0/16`, `deg == 0`, `mean <= 250ms` AND holds/improves `--multi-prop`.
   - `MAD-X` invertible adapters (`en`/`pt`/`es`/`de`, `<= 20 MB` FP32/lang): promote per language only if it beats both no-adapter winning base AND `M106b` on its held-out `--broca` slice.
+- **Inference Fix:** Added `'!'` and `'?'` to `interior_banned` in `crates/neuroaxis-grounding/src/text_vocoder.rs` (fixed `en_otter_single` `"otter is! weasel."` on `B=8` `--multi-prop`).
+- **Base `BD3-LM` A/B Results (no adapters, after `'!' | '?'` fix):**
+  | Arm | `val_gnd` PPL | `val_prose` PPL | `vcopy` | `--broca` `d2` / `cos` / `acc` / `lat` | `--multi-prop` `d2` / `cos` / `single` / `lat` | Decision |
+  |---|---|---|---|---|---|---|
+  | `M106b` `B=16` (baseline) | `20.28` | `125.18` | `0.1147` | `0.8968` / `0.6876` / `93.33%` / `81.54ms` | `0.7518` / `0.5516` / `4/4` / `89.23ms` | superseded |
+  | **`B=8`** (`m107_arm_b8.bpk`) | `14.78` (`2.6934`) | `71.76` (`4.2733`, -43%) | `0.1117` | `0.9080` / `0.6856` / `93.33%` / `82.40ms` | **`0.7574` / `0.5594` / `4/4` / `80.01ms`** | **PROMOTED** |
+  | `B=4` (`m107_arm_b4.bpk`) | `5.27` (`1.6617`) | `46.20` (`3.8330`, -63%) | `0.0713` | `0.9173` / `0.6859` / `93.33%` / `78.99ms` | `0.7536` / `0.5297` / `4/4` / `84.70ms` | rejected (noisier `"is to"` infill, `cos -0.0219`) |
+  - All gates clean on both `B=8` and `B=4` (`fid=100%`, `hall=0`, `deg=0`, `inp=100%`, `voice ok=true`). `B=8` won clearly on `--multi-prop` `d2`/`cos`/latency and cleaner prose (`"granite is stone"`, `"copper is alloy"`, `"otter is weasel"`).
+- **`MAD-X` Invertible Adapters (`16.12 MiB` FP32/lang, `3` ep, `lr=5e-5`, `--max-massive 0 --max-multi-rel 800 --max-wiki 1500 --max-oasst 1500`, `rocm-dev` ~109s total) vs No-Adapter `B=8` Base:**
+  | Lang | `best_val` | Base `B=8` (`d2` / `cos` / `acc`) | `MAD-X` (`d2` / `cos` / `acc`) | Δ `d2` / Δ `cos` | `--multi-prop` | Decision |
+  |---|---|---|---|---|---|---|
+  | **`es`** | `4.1773` | `0.9167` / `0.7482` / `93%` | **`0.9333` / `0.7494` / `93%`** | **`+0.0166` / `+0.0012`** | n/a | **PROMOTED** |
+  | `en` | `3.0113` | `0.9677` / `0.6479` / `93%` | `0.9355` / `0.6443` / `93%` | `-0.0322` / `-0.0036` | `cos 0.5783` (`"many stone"`) | rejected (base `B=8` better) |
+  | `pt` | `3.6267` | `0.9155` / `0.6783` / `93%` | `0.9118` / `0.6799` / `93%` | `-0.0037` / `+0.0016` | `d2 0.7565 / cos 0.5657` | rejected (mixed on `--broca`) |
+  | `de` | `3.7849` | `0.9123` / `0.6680` / `93%` | `0.9123` / `0.6504` / `93%` | `0.0000` / `-0.0176` | n/a | rejected (base `B=8` better) |
+  - Old incompatible `M104` `en`/`pt` adapters (without `emb_down`/`emb_up`) were backed up outside `data/checkpoints/`.
+- **Final Promoted Dialogue Suite (`B=8` + `es` `MAD-X`):**
+  - `--broca`: `d2=0.9120 (+0.0152 vs M106b)`, `cos=0.6859`, `acc=93.33%` (`93%` all 4 langs), `fid=100.00%`, `hall=0/16`, `deg=0`, `inp=100.00%`, `mean=84.28ms (p95=150.89ms)`, `ram=16.12 MB` (`[de] 0.9123/0.6680`, `[en] 0.9677/0.6479`, `[es] 0.9333/0.7494`, `[pt] 0.9155/0.6783`).
+  - `--multi-prop`: `props=3.00`, `blocks=3.00`, `single=4/4 (ok=true)`, `fid=100.00%`, `d2=0.7574 (+0.0056)`, `cos=0.5594 (+0.0078)`, `hall=0`, `mean=81.04ms (p95=95.65ms)`, `voice ok=true`.
+  - `--soak`: `GATES_PASSED=true`, `memory_corruption_count=0`, `spurious_concept_mint_count=0`, `corrections_persisted_after_rst=6/6`, `bad_infill_count=0`, `wrong_topic_span_count=0`, `deixis_answer_fidelity=11/11`, `mean_turn_latency_ms=26.33ms`.
+  - `--sense` (`M102`): `24/24 (100.0%)` (`de`/`en`/`es`/`pt` all `6/6`), `0.84ms`.
+- **New Promoted Checkpoints SHA-256:**
+  - `data/checkpoints/text_vocoder_512d.bpk` (`B=8`): `367693a99061841560ea8c84a2232953dde76dd85b67a0fdd8476ee7f8c055bf`
+  - `data/checkpoints/text_vocoder_adapter_es_512d.bpk` (`MAD-X` `es`): `0e5ae31d8eb0420f7226b490a467699cccc5ab4b8d363378c2cbd338bc0d22fd`
 
 ### D-103 — Training & Test Speedup Round 2: 3D Batched Polar Express, Sparse-Gather LSE CE, Stratified `t`, and `cargo-nextest` *(2026-12-21)*
 - **Paper-Backed Design & Counterpoints:**

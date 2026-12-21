@@ -3034,7 +3034,7 @@ impl TextVocoder {
                 }
                 if tr
                     .chars()
-                    .any(|c| matches!(c, '"' | ',' | '.' | ';' | ':' | '(' | ')'))
+                    .any(|c| matches!(c, '"' | ',' | '.' | ';' | ':' | '(' | ')' | '!' | '?'))
                 {
                     return true;
                 }
