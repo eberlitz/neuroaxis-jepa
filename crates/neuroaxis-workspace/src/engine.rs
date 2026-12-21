@@ -2513,7 +2513,13 @@ impl CognitiveEngine {
                             .first()
                             .map(|&(c, _)| self.memory.canonical_id(c))
                             .unwrap_or(ConceptId(0));
-                        let q_text = format!("Could you clarify what \"{span}\" means?");
+                        let q_text = if let Some(tmpl) =
+                            self.grammar_rules.status_phrase(lang, "clarify_unknown")
+                        {
+                            tmpl.replace("{surf}", span)
+                        } else {
+                            format!("Could you clarify what \"{span}\" means?")
+                        };
                         actions.push(CognitiveAction::AskQuestion {
                             target: target_cid,
                             question: q_text,

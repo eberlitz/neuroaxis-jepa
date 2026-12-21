@@ -775,9 +775,14 @@ impl GrammarRuleStore {
             (&en_tag, "i", PronounReferentClass::FirstPersonSpeaker, false),
             (&en_tag, "me", PronounReferentClass::FirstPersonSpeaker, false),
             (&en_tag, "my", PronounReferentClass::FirstPersonSpeaker, false),
+            (&en_tag, "mine", PronounReferentClass::FirstPersonSpeaker, false),
+            (&en_tag, "myself", PronounReferentClass::FirstPersonSpeaker, false),
             (&en_tag, "you", PronounReferentClass::SecondPersonSelf, false),
             (&en_tag, "your", PronounReferentClass::SecondPersonSelf, false),
+            (&en_tag, "yours", PronounReferentClass::SecondPersonSelf, false),
+            (&en_tag, "yourself", PronounReferentClass::SecondPersonSelf, false),
             (&pt_tag, "eu", PronounReferentClass::FirstPersonSpeaker, false),
+            (&pt_tag, "me", PronounReferentClass::FirstPersonSpeaker, false),
             (&pt_tag, "mim", PronounReferentClass::FirstPersonSpeaker, false),
             (&pt_tag, "comigo", PronounReferentClass::FirstPersonSpeaker, false),
             (&pt_tag, "meu", PronounReferentClass::FirstPersonSpeaker, false),
@@ -786,6 +791,8 @@ impl GrammarRuleStore {
             (&pt_tag, "voce", PronounReferentClass::SecondPersonSelf, false),
             (&pt_tag, "tu", PronounReferentClass::SecondPersonSelf, false),
             (&pt_tag, "te", PronounReferentClass::SecondPersonSelf, false),
+            (&pt_tag, "ti", PronounReferentClass::SecondPersonSelf, false),
+            (&pt_tag, "contigo", PronounReferentClass::SecondPersonSelf, false),
             (&pt_tag, "teu", PronounReferentClass::SecondPersonSelf, false),
             (&pt_tag, "sua", PronounReferentClass::SecondPersonSelf, false),
         ] {
@@ -835,6 +842,36 @@ impl GrammarRuleStore {
                 "contradiction_updated",
                 "memória atualizada: removida relação '{subj} {rel} {tgt}'.",
             ),
+            (
+                &en_tag,
+                "clarify_unknown",
+                "I don't know '{surf}' yet. What is it?",
+            ),
+            (
+                &pt_tag,
+                "clarify_unknown",
+                "ainda não conheço '{surf}'. o que é?",
+            ),
+            (
+                &en_tag,
+                "lexical_correction",
+                "ok: '{preferred}', not '{rejected}'.",
+            ),
+            (
+                &pt_tag,
+                "lexical_correction",
+                "certo: '{preferred}', não '{rejected}'.",
+            ),
+            (
+                &en_tag,
+                "factual_correction",
+                "updated: {subj} {rel} {preferred}, not {rejected}.",
+            ),
+            (
+                &pt_tag,
+                "factual_correction",
+                "atualizado: {subj} {rel} {preferred}, não {rejected}.",
+            ),
         ] {
             store.add_seeded_rule(
                 lang_tag.clone(),
@@ -846,6 +883,21 @@ impl GrammarRuleStore {
         }
 
         store
+    }
+
+    /// Merges any newly added EN/PT seeded default rules (e.g. `M97` deixis & localized status
+    /// phrases) into an older loaded [`GrammarRuleStore`] without duplicating existing IDs,
+    /// touching retracted/user-taught rules, or seeding L3 languages (`ES`/`DE`).
+    pub fn merge_missing_seeded_defaults(&mut self) -> usize {
+        let seeded = Self::with_seeded_en_pt_defaults();
+        let mut added = 0usize;
+        for rule in seeded.rules {
+            if !self.rules.iter().any(|existing| existing.id == rule.id) {
+                self.rules.push(rule);
+                added += 1;
+            }
+        }
+        added
     }
 
     /// Opt-in multilingual ES/DE dialogue rule pack (`M97`), kept separate from
@@ -2174,6 +2226,27 @@ fn edit_distance_le_one(a: &str, b: &str) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod m97_seed_merge_tests {
+    use super::*;
+
+    #[test]
+    fn m97_merge_missing_seeded_defaults_updates_older_store_without_l3() {
+        let mut old = GrammarRuleStore::new_empty();
+        let added = old.merge_missing_seeded_defaults();
+        assert!(added > 0);
+        assert_eq!(
+            old.lookup_pronoun(&LanguageTag::pt(), "eu"),
+            Some((PronounReferentClass::FirstPersonSpeaker, false))
+        );
+        assert!(old.status_phrase(&LanguageTag::pt(), "clarify_unknown").is_some());
+        assert!(old.rules_for_lang(&LanguageTag::new("de")).is_empty());
+        assert!(old.rules_for_lang(&LanguageTag::new("es")).is_empty());
+        // Idempotent on second call.
+        assert_eq!(old.merge_missing_seeded_defaults(), 0);
+    }
 }
 
 #[cfg(test)]

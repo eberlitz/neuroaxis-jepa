@@ -251,7 +251,7 @@ fn print_train_usage() {
 
 fn print_bench_usage() {
     println!("USAGE: neuroaxis-cli bench <target> [flags...]");
-    println!("  dialogue      M97 60-dialogue EN/PT/ES/DE priming, deixis, repair & clarify bench [--baseline] [--suite PATH] [--compare PATH] [--json PATH]");
+    println!("  dialogue      M97 60-dialogue EN/PT/ES/DE priming, deixis, repair & clarify bench [--baseline] [--suite PATH] [--session PATH] [--compare PATH] [--json PATH]");
     println!("  l3            M65 6-probe unsupervised L3 immersion & legacy table retirement");
     println!("  m64           M64 4-probe natural interface (TextVocoder, SpeechStream, NeuralVoice, Cam)");
     println!("  m66           M66 detached ImaginationRenderer trivial-baseline & Arm A/B benchmark");

@@ -102,6 +102,7 @@ pub use deep_sleep::{
 pub use dialogue_bench::{
     DEFAULT_DIALOGUE_SUITE_PATH, DialogueBenchConfig, DialogueBenchReport, DialogueLangStats,
     print_dialogue_bench_comparison, print_dialogue_bench_report, run_dialogue_bench,
+    run_dialogue_live_session_check,
 };
 pub use embodied::{
     ActiveInferenceMotorController, AgentBody, EmbodiedGoal, EmbodiedObservation,

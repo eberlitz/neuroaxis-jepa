@@ -1,0 +1,617 @@
+{
+  "version": "m97-v1",
+  "description": "Held-out 60-dialogue multilingual diagnostic suite (15 EN, 15 PT, 15 ES, 15 DE) for M97 native grounded dialogue evaluation.",
+  "dialogues": [
+    {
+      "id": "pt-typo-01",
+      "lang": "pt",
+      "category": "typo_interrogative",
+      "setup_facts": [["cachorro", "Hypernym", "canídeo"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "Oque é um cachorro?", "expect_no_spurious_mint": true, "forbidden_mints": ["oque", "e"], "expected_clarify": true }
+      ]
+    },
+    {
+      "id": "pt-typo-02",
+      "lang": "pt",
+      "category": "typo_interrogative",
+      "setup_facts": [["gato", "Hypernym", "felino"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "Oque e um gato?", "expect_no_spurious_mint": true, "forbidden_mints": ["oque", "e"], "expected_clarify": true }
+      ]
+    },
+    {
+      "id": "pt-typo-03",
+      "lang": "pt",
+      "category": "typo_interrogative",
+      "setup_facts": [["maçã", "Hypernym", "fruta"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "Oque é maçã?", "expect_no_spurious_mint": true, "forbidden_mints": ["oque"], "expected_clarify": true }
+      ]
+    },
+    {
+      "id": "pt-prime-01",
+      "lang": "pt",
+      "category": "lexical_priming",
+      "setup_facts": [["cachorra", "Hypernym", "canídeo"]],
+      "setup_synonyms": [["cachorra", "cachorro"]],
+      "turns": [
+        { "user_text": "Oque é um cachorro?", "expected_mirror_surface": "cachorro", "expect_no_spurious_mint": true, "forbidden_mints": ["oque"] }
+      ]
+    },
+    {
+      "id": "pt-prime-02",
+      "lang": "pt",
+      "category": "lexical_priming",
+      "setup_facts": [["gata", "Hypernym", "felino"]],
+      "setup_synonyms": [["gata", "gato"]],
+      "turns": [
+        { "user_text": "O gato dorme perto da casa.", "expected_mirror_surface": "gato", "expect_no_spurious_mint": false }
+      ]
+    },
+    {
+      "id": "pt-prime-03",
+      "lang": "pt",
+      "category": "lexical_priming",
+      "setup_facts": [["automóvel", "Hypernym", "veículo"]],
+      "setup_synonyms": [["automóvel", "carro"]],
+      "turns": [
+        { "user_text": "O carro anda rápido na estrada.", "expected_mirror_surface": "carro", "expect_no_spurious_mint": false }
+      ]
+    },
+    {
+      "id": "pt-lexcor-01",
+      "lang": "pt",
+      "category": "lexical_correction",
+      "setup_facts": [["cachorra", "Hypernym", "canídeo"]],
+      "setup_synonyms": [["cachorra", "cachorro"]],
+      "turns": [
+        { "user_text": "cachorro, não cachorra", "expected_mirror_surface": "cachorro", "expected_repair_preferred": "cachorro", "expected_repair_rejected": "cachorra", "expect_no_spurious_mint": true }
+      ]
+    },
+    {
+      "id": "pt-lexcor-02",
+      "lang": "pt",
+      "category": "lexical_correction",
+      "setup_facts": [["cão", "Hypernym", "canídeo"]],
+      "setup_synonyms": [["cão", "cachorro"]],
+      "turns": [
+        { "user_text": "cachorro, não cão", "expected_mirror_surface": "cachorro", "expected_repair_preferred": "cachorro", "expected_repair_rejected": "cão", "expect_no_spurious_mint": true }
+      ]
+    },
+    {
+      "id": "pt-factcor-01",
+      "lang": "pt",
+      "category": "factual_correction",
+      "setup_facts": [["gato", "Hypernym", "canídeo"], ["felino", "Hypernym", "mamífero"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "gato é felino, não canídeo", "expected_repair_preferred": "felino", "expected_repair_rejected": "canídeo", "expect_no_spurious_mint": true }
+      ]
+    },
+    {
+      "id": "pt-factcor-02",
+      "lang": "pt",
+      "category": "factual_correction",
+      "setup_facts": [["baleia", "Hypernym", "peixe"], ["mamífero", "Hypernym", "animal"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "baleia é mamífero, não peixe", "expected_repair_preferred": "mamífero", "expected_repair_rejected": "peixe", "expect_no_spurious_mint": true }
+      ]
+    },
+    {
+      "id": "pt-deixis-01",
+      "lang": "pt",
+      "category": "deixis_pronouns",
+      "setup_facts": [],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "eu perguntei", "expected_deixis_target": "speaker", "expect_no_spurious_mint": true, "forbidden_mints": ["eu", "perguntei"] }
+      ]
+    },
+    {
+      "id": "pt-deixis-02",
+      "lang": "pt",
+      "category": "deixis_pronouns",
+      "setup_facts": [["cachorro", "Hypernym", "canídeo"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "você conhece cachorro?", "expected_deixis_target": "self", "expect_no_spurious_mint": true, "forbidden_mints": ["você", "voce"] }
+      ]
+    },
+    {
+      "id": "pt-deixis-03",
+      "lang": "pt",
+      "category": "deixis_pronouns",
+      "setup_facts": [["gato", "Hypernym", "felino"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "O gato é um felino.", "expect_no_spurious_mint": true },
+        { "user_text": "Ele dorme.", "expected_deixis_target": "gato", "expect_no_spurious_mint": true, "forbidden_mints": ["ele"] }
+      ]
+    },
+    {
+      "id": "pt-unk-01",
+      "lang": "pt",
+      "category": "unknown_clarify_and_followup",
+      "setup_facts": [],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "zorbax", "expected_clarify": true, "expect_no_spurious_mint": true, "forbidden_mints": ["zorbax"] }
+      ]
+    },
+    {
+      "id": "pt-follow-01",
+      "lang": "pt",
+      "category": "unknown_clarify_and_followup",
+      "setup_facts": [["gato", "Hypernym", "felino"], ["felino", "Hypernym", "mamífero"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "O gato é um felino.", "expect_no_spurious_mint": true },
+        { "user_text": "E isso é um mamífero.", "expected_deixis_target": "felino", "expect_followup": true, "expect_no_spurious_mint": true }
+      ]
+    },
+
+    {
+      "id": "en-typo-01",
+      "lang": "en",
+      "category": "typo_interrogative",
+      "setup_facts": [["dog", "Hypernym", "canid"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "Whatis a dog?", "expect_no_spurious_mint": true, "forbidden_mints": ["whatis"], "expected_clarify": true }
+      ]
+    },
+    {
+      "id": "en-typo-02",
+      "lang": "en",
+      "category": "typo_interrogative",
+      "setup_facts": [["cat", "Hypernym", "feline"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "Whatis a cat?", "expect_no_spurious_mint": true, "forbidden_mints": ["whatis"], "expected_clarify": true }
+      ]
+    },
+    {
+      "id": "en-typo-03",
+      "lang": "en",
+      "category": "typo_interrogative",
+      "setup_facts": [["apple", "Hypernym", "fruit"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "Whatis apple?", "expect_no_spurious_mint": true, "forbidden_mints": ["whatis"], "expected_clarify": true }
+      ]
+    },
+    {
+      "id": "en-prime-01",
+      "lang": "en",
+      "category": "lexical_priming",
+      "setup_facts": [["hound", "Hypernym", "canid"]],
+      "setup_synonyms": [["hound", "dog"]],
+      "turns": [
+        { "user_text": "What is a dog?", "expected_mirror_surface": "dog", "expect_no_spurious_mint": true }
+      ]
+    },
+    {
+      "id": "en-prime-02",
+      "lang": "en",
+      "category": "lexical_priming",
+      "setup_facts": [["automobile", "Hypernym", "vehicle"]],
+      "setup_synonyms": [["automobile", "car"]],
+      "turns": [
+        { "user_text": "The car moves fast.", "expected_mirror_surface": "car", "expect_no_spurious_mint": false }
+      ]
+    },
+    {
+      "id": "en-prime-03",
+      "lang": "en",
+      "category": "lexical_priming",
+      "setup_facts": [["kitty", "Hypernym", "feline"]],
+      "setup_synonyms": [["kitty", "cat"]],
+      "turns": [
+        { "user_text": "The cat sits on the mat.", "expected_mirror_surface": "cat", "expect_no_spurious_mint": false }
+      ]
+    },
+    {
+      "id": "en-lexcor-01",
+      "lang": "en",
+      "category": "lexical_correction",
+      "setup_facts": [["hound", "Hypernym", "canid"]],
+      "setup_synonyms": [["hound", "dog"]],
+      "turns": [
+        { "user_text": "dog, not hound", "expected_mirror_surface": "dog", "expected_repair_preferred": "dog", "expected_repair_rejected": "hound", "expect_no_spurious_mint": true }
+      ]
+    },
+    {
+      "id": "en-lexcor-02",
+      "lang": "en",
+      "category": "lexical_correction",
+      "setup_facts": [["automobile", "Hypernym", "vehicle"]],
+      "setup_synonyms": [["automobile", "car"]],
+      "turns": [
+        { "user_text": "car, not automobile", "expected_mirror_surface": "car", "expected_repair_preferred": "car", "expected_repair_rejected": "automobile", "expect_no_spurious_mint": true }
+      ]
+    },
+    {
+      "id": "en-factcor-01",
+      "lang": "en",
+      "category": "factual_correction",
+      "setup_facts": [["cat", "Hypernym", "reptile"], ["mammal", "Hypernym", "animal"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "cat is mammal, not reptile", "expected_repair_preferred": "mammal", "expected_repair_rejected": "reptile", "expect_no_spurious_mint": true }
+      ]
+    },
+    {
+      "id": "en-factcor-02",
+      "lang": "en",
+      "category": "factual_correction",
+      "setup_facts": [["whale", "Hypernym", "fish"], ["mammal", "Hypernym", "animal"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "whale is mammal, not fish", "expected_repair_preferred": "mammal", "expected_repair_rejected": "fish", "expect_no_spurious_mint": true }
+      ]
+    },
+    {
+      "id": "en-deixis-01",
+      "lang": "en",
+      "category": "deixis_pronouns",
+      "setup_facts": [],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "I asked", "expected_deixis_target": "speaker", "expect_no_spurious_mint": true, "forbidden_mints": ["i", "asked"] }
+      ]
+    },
+    {
+      "id": "en-deixis-02",
+      "lang": "en",
+      "category": "deixis_pronouns",
+      "setup_facts": [["dog", "Hypernym", "canid"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "you know dog?", "expected_deixis_target": "self", "expect_no_spurious_mint": true, "forbidden_mints": ["you"] }
+      ]
+    },
+    {
+      "id": "en-deixis-03",
+      "lang": "en",
+      "category": "deixis_pronouns",
+      "setup_facts": [["cat", "Hypernym", "feline"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "The cat is a feline.", "expect_no_spurious_mint": true },
+        { "user_text": "It sleeps.", "expected_deixis_target": "cat", "expect_no_spurious_mint": true, "forbidden_mints": ["it"] }
+      ]
+    },
+    {
+      "id": "en-unk-01",
+      "lang": "en",
+      "category": "unknown_clarify_and_followup",
+      "setup_facts": [],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "blorgon", "expected_clarify": true, "expect_no_spurious_mint": true, "forbidden_mints": ["blorgon"] }
+      ]
+    },
+    {
+      "id": "en-follow-01",
+      "lang": "en",
+      "category": "unknown_clarify_and_followup",
+      "setup_facts": [["cat", "Hypernym", "feline"], ["feline", "Hypernym", "mammal"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "The cat is a feline.", "expect_no_spurious_mint": true },
+        { "user_text": "And it is a mammal.", "expected_deixis_target": "feline", "expect_followup": true, "expect_no_spurious_mint": true }
+      ]
+    },
+
+    {
+      "id": "es-typo-01",
+      "lang": "es",
+      "category": "typo_interrogative",
+      "setup_facts": [["perro", "Hypernym", "cánido"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "Quees un perro?", "expect_no_spurious_mint": true, "forbidden_mints": ["quees"], "expected_clarify": true }
+      ]
+    },
+    {
+      "id": "es-typo-02",
+      "lang": "es",
+      "category": "typo_interrogative",
+      "setup_facts": [["gato", "Hypernym", "felino"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "Quees un gato?", "expect_no_spurious_mint": true, "forbidden_mints": ["quees"], "expected_clarify": true }
+      ]
+    },
+    {
+      "id": "es-typo-03",
+      "lang": "es",
+      "category": "typo_interrogative",
+      "setup_facts": [["manzana", "Hypernym", "fruta"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "Quees manzana?", "expect_no_spurious_mint": true, "forbidden_mints": ["quees"], "expected_clarify": true }
+      ]
+    },
+    {
+      "id": "es-prime-01",
+      "lang": "es",
+      "category": "lexical_priming",
+      "setup_facts": [["can", "Hypernym", "cánido"]],
+      "setup_synonyms": [["can", "perro"]],
+      "turns": [
+        { "user_text": "Quees un perro?", "expected_mirror_surface": "perro", "expect_no_spurious_mint": true, "forbidden_mints": ["quees"] }
+      ]
+    },
+    {
+      "id": "es-prime-02",
+      "lang": "es",
+      "category": "lexical_priming",
+      "setup_facts": [["automóvil", "Hypernym", "vehículo"]],
+      "setup_synonyms": [["automóvil", "coche"]],
+      "turns": [
+        { "user_text": "El coche corre rápido.", "expected_mirror_surface": "coche", "expect_no_spurious_mint": false }
+      ]
+    },
+    {
+      "id": "es-prime-03",
+      "lang": "es",
+      "category": "lexical_priming",
+      "setup_facts": [["minino", "Hypernym", "felino"]],
+      "setup_synonyms": [["minino", "gato"]],
+      "turns": [
+        { "user_text": "El gato duerme.", "expected_mirror_surface": "gato", "expect_no_spurious_mint": false }
+      ]
+    },
+    {
+      "id": "es-lexcor-01",
+      "lang": "es",
+      "category": "lexical_correction",
+      "setup_facts": [["can", "Hypernym", "cánido"]],
+      "setup_synonyms": [["can", "perro"]],
+      "turns": [
+        { "user_text": "perro, no can", "expected_mirror_surface": "perro", "expected_repair_preferred": "perro", "expected_repair_rejected": "can", "expect_no_spurious_mint": true }
+      ]
+    },
+    {
+      "id": "es-lexcor-02",
+      "lang": "es",
+      "category": "lexical_correction",
+      "setup_facts": [["automóvil", "Hypernym", "vehículo"]],
+      "setup_synonyms": [["automóvil", "coche"]],
+      "turns": [
+        { "user_text": "coche, no automóvil", "expected_mirror_surface": "coche", "expected_repair_preferred": "coche", "expected_repair_rejected": "automóvil", "expect_no_spurious_mint": true }
+      ]
+    },
+    {
+      "id": "es-factcor-01",
+      "lang": "es",
+      "category": "factual_correction",
+      "setup_facts": [["gato", "Hypernym", "reptil"], ["felino", "Hypernym", "mamífero"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "gato es felino, no reptil", "expected_repair_preferred": "felino", "expected_repair_rejected": "reptil", "expect_no_spurious_mint": true }
+      ]
+    },
+    {
+      "id": "es-factcor-02",
+      "lang": "es",
+      "category": "factual_correction",
+      "setup_facts": [["ballena", "Hypernym", "pez"], ["mamífero", "Hypernym", "animal"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "ballena es mamífero, no pez", "expected_repair_preferred": "mamífero", "expected_repair_rejected": "pez", "expect_no_spurious_mint": true }
+      ]
+    },
+    {
+      "id": "es-deixis-01",
+      "lang": "es",
+      "category": "deixis_pronouns",
+      "setup_facts": [],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "yo pregunté", "expected_deixis_target": "speaker", "expect_no_spurious_mint": true, "forbidden_mints": ["yo", "pregunté"] }
+      ]
+    },
+    {
+      "id": "es-deixis-02",
+      "lang": "es",
+      "category": "deixis_pronouns",
+      "setup_facts": [["perro", "Hypernym", "cánido"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "tú conoces perro?", "expected_deixis_target": "self", "expect_no_spurious_mint": true, "forbidden_mints": ["tú", "tu"] }
+      ]
+    },
+    {
+      "id": "es-deixis-03",
+      "lang": "es",
+      "category": "deixis_pronouns",
+      "setup_facts": [["gato", "Hypernym", "felino"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "El gato es un felino.", "expect_no_spurious_mint": true },
+        { "user_text": "Él duerme.", "expected_deixis_target": "gato", "expect_no_spurious_mint": true, "forbidden_mints": ["él", "el"] }
+      ]
+    },
+    {
+      "id": "es-unk-01",
+      "lang": "es",
+      "category": "unknown_clarify_and_followup",
+      "setup_facts": [],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "quorvex", "expected_clarify": true, "expect_no_spurious_mint": true, "forbidden_mints": ["quorvex"] }
+      ]
+    },
+    {
+      "id": "es-follow-01",
+      "lang": "es",
+      "category": "unknown_clarify_and_followup",
+      "setup_facts": [["gato", "Hypernym", "felino"], ["felino", "Hypernym", "mamífero"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "El gato es un felino.", "expect_no_spurious_mint": true },
+        { "user_text": "Y eso es un mamífero.", "expected_deixis_target": "felino", "expect_followup": true, "expect_no_spurious_mint": true }
+      ]
+    },
+
+    {
+      "id": "de-typo-01",
+      "lang": "de",
+      "category": "typo_interrogative",
+      "setup_facts": [["hund", "Hypernym", "canide"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "Wasist ein Hund?", "expect_no_spurious_mint": true, "forbidden_mints": ["wasist"], "expected_clarify": true }
+      ]
+    },
+    {
+      "id": "de-typo-02",
+      "lang": "de",
+      "category": "typo_interrogative",
+      "setup_facts": [["katze", "Hypernym", "felide"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "Wasist eine Katze?", "expect_no_spurious_mint": true, "forbidden_mints": ["wasist"], "expected_clarify": true }
+      ]
+    },
+    {
+      "id": "de-typo-03",
+      "lang": "de",
+      "category": "typo_interrogative",
+      "setup_facts": [["apfel", "Hypernym", "obst"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "Wasist Apfel?", "expect_no_spurious_mint": true, "forbidden_mints": ["wasist"], "expected_clarify": true }
+      ]
+    },
+    {
+      "id": "de-prime-01",
+      "lang": "de",
+      "category": "lexical_priming",
+      "setup_facts": [["köter", "Hypernym", "canide"]],
+      "setup_synonyms": [["köter", "hund"]],
+      "turns": [
+        { "user_text": "Wasist ein Hund?", "expected_mirror_surface": "hund", "expect_no_spurious_mint": true, "forbidden_mints": ["wasist"] }
+      ]
+    },
+    {
+      "id": "de-prime-02",
+      "lang": "de",
+      "category": "lexical_priming",
+      "setup_facts": [["kraftwagen", "Hypernym", "fahrzeug"]],
+      "setup_synonyms": [["kraftwagen", "auto"]],
+      "turns": [
+        { "user_text": "Das Auto fährt schnell.", "expected_mirror_surface": "auto", "expect_no_spurious_mint": false }
+      ]
+    },
+    {
+      "id": "de-prime-03",
+      "lang": "de",
+      "category": "lexical_priming",
+      "setup_facts": [["samtpfote", "Hypernym", "felide"]],
+      "setup_synonyms": [["samtpfote", "katze"]],
+      "turns": [
+        { "user_text": "Die Katze schläft.", "expected_mirror_surface": "katze", "expect_no_spurious_mint": false }
+      ]
+    },
+    {
+      "id": "de-lexcor-01",
+      "lang": "de",
+      "category": "lexical_correction",
+      "setup_facts": [["köter", "Hypernym", "canide"]],
+      "setup_synonyms": [["köter", "hund"]],
+      "turns": [
+        { "user_text": "hund, nicht köter", "expected_mirror_surface": "hund", "expected_repair_preferred": "hund", "expected_repair_rejected": "köter", "expect_no_spurious_mint": true }
+      ]
+    },
+    {
+      "id": "de-lexcor-02",
+      "lang": "de",
+      "category": "lexical_correction",
+      "setup_facts": [["kraftwagen", "Hypernym", "fahrzeug"]],
+      "setup_synonyms": [["kraftwagen", "auto"]],
+      "turns": [
+        { "user_text": "auto, nicht kraftwagen", "expected_mirror_surface": "auto", "expected_repair_preferred": "auto", "expected_repair_rejected": "kraftwagen", "expect_no_spurious_mint": true }
+      ]
+    },
+    {
+      "id": "de-factcor-01",
+      "lang": "de",
+      "category": "factual_correction",
+      "setup_facts": [["katze", "Hypernym", "reptil"], ["felide", "Hypernym", "säugetier"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "katze ist felide, nicht reptil", "expected_repair_preferred": "felide", "expected_repair_rejected": "reptil", "expect_no_spurious_mint": true }
+      ]
+    },
+    {
+      "id": "de-factcor-02",
+      "lang": "de",
+      "category": "factual_correction",
+      "setup_facts": [["wal", "Hypernym", "fisch"], ["säugetier", "Hypernym", "tier"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "wal ist säugetier, nicht fisch", "expected_repair_preferred": "säugetier", "expected_repair_rejected": "fisch", "expect_no_spurious_mint": true }
+      ]
+    },
+    {
+      "id": "de-deixis-01",
+      "lang": "de",
+      "category": "deixis_pronouns",
+      "setup_facts": [],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "ich fragte", "expected_deixis_target": "speaker", "expect_no_spurious_mint": true, "forbidden_mints": ["ich", "fragte"] }
+      ]
+    },
+    {
+      "id": "de-deixis-02",
+      "lang": "de",
+      "category": "deixis_pronouns",
+      "setup_facts": [["hund", "Hypernym", "canide"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "du kennst hund?", "expected_deixis_target": "self", "expect_no_spurious_mint": true, "forbidden_mints": ["du"] }
+      ]
+    },
+    {
+      "id": "de-deixis-03",
+      "lang": "de",
+      "category": "deixis_pronouns",
+      "setup_facts": [["katze", "Hypernym", "felide"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "Die Katze ist ein Felide.", "expect_no_spurious_mint": true },
+        { "user_text": "Er schläft.", "expected_deixis_target": "katze", "expect_no_spurious_mint": true, "forbidden_mints": ["er"] }
+      ]
+    },
+    {
+      "id": "de-unk-01",
+      "lang": "de",
+      "category": "unknown_clarify_and_followup",
+      "setup_facts": [],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "zumpf", "expected_clarify": true, "expect_no_spurious_mint": true, "forbidden_mints": ["zumpf"] }
+      ]
+    },
+    {
+      "id": "de-follow-01",
+      "lang": "de",
+      "category": "unknown_clarify_and_followup",
+      "setup_facts": [["katze", "Hypernym", "felide"], ["felide", "Hypernym", "säugetier"]],
+      "setup_synonyms": [],
+      "turns": [
+        { "user_text": "Die Katze ist ein Felide.", "expect_no_spurious_mint": true },
+        { "user_text": "Und das ist ein Säugetier.", "expected_deixis_target": "felide", "expect_followup": true, "expect_no_spurious_mint": true }
+      ]
+    }
+  ]
+}

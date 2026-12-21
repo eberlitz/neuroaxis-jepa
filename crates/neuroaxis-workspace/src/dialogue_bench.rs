@@ -25,21 +25,14 @@ use serde::{Deserialize, Serialize};
 use crate::engine::CognitiveEngine;
 use crate::model::{WorkspaceConfig, WorkspaceModel};
 
-pub const DEFAULT_DIALOGUE_SUITE_PATH: &str = "data/eval/dialogue/diagnostic_60.json";
+pub const DEFAULT_DIALOGUE_SUITE_PATH: &str = "crates/neuroaxis-workspace/src/dialogue_bench_suite.json";
+const EMBEDDED_DIALOGUE_SUITE_JSON: &str = include_str!("dialogue_bench_suite.json");
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DialogueBenchConfig {
     pub baseline: bool,
-    pub suite_path: PathBuf,
-}
-
-impl Default for DialogueBenchConfig {
-    fn default() -> Self {
-        Self {
-            baseline: false,
-            suite_path: PathBuf::from(DEFAULT_DIALOGUE_SUITE_PATH),
-        }
-    }
+    pub suite_path: Option<PathBuf>,
+    pub session_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -205,14 +198,18 @@ fn detect_external_eval_sets(base: &Path) -> BTreeMap<String, usize> {
 
 pub fn run_dialogue_bench(cfg: &DialogueBenchConfig) -> Result<DialogueBenchReport, String> {
     let t0 = Instant::now();
-    let raw = fs::read_to_string(&cfg.suite_path)
-        .map_err(|e| format!("failed to read {}: {e}", cfg.suite_path.display()))?;
-    let suite: DialogueEvalSuite = serde_json::from_str(&raw)
-        .map_err(|e| format!("failed to parse {}: {e}", cfg.suite_path.display()))?;
+    let raw = if let Some(ref p) = cfg.suite_path {
+        fs::read_to_string(p).map_err(|e| format!("failed to read {}: {e}", p.display()))?
+    } else {
+        EMBEDDED_DIALOGUE_SUITE_JSON.to_string()
+    };
+    let suite: DialogueEvalSuite =
+        serde_json::from_str(&raw).map_err(|e| format!("failed to parse dialogue suite: {e}"))?;
 
     let ext_base = cfg
         .suite_path
-        .parent()
+        .as_deref()
+        .and_then(|p| p.parent())
         .unwrap_or_else(|| Path::new("data/eval/dialogue"));
     let external_eval_sets = detect_external_eval_sets(ext_base);
 
@@ -580,6 +577,68 @@ pub fn print_dialogue_bench_comparison(base: &DialogueBenchReport, cur: &Dialogu
     );
 }
 
+/// Runs a non-destructive live-session M97 verification (`--session <PATH>`): loads memory +
+/// grammar (calling `merge_missing_seeded_defaults`), snapshots with `snapshot_for_eval`, tests
+/// homograph protection (`eu` must not resolve to `európio` in PT), deixis binding, lexical
+/// priming, and contrast repair, then rolls back cleanly with zero disk writes.
+pub fn run_dialogue_live_session_check(session_dir: &Path) -> Result<(), String> {
+    let paths = crate::session::SessionPaths::in_dir(session_dir);
+    let mem = AssociativeMemory::load_cbor(&paths.memory_path)
+        .map_err(|e| format!("failed to load session memory {}: {e}", paths.memory_path.display()))?;
+    let device = Device::flex();
+    let ws_cfg = WorkspaceConfig::compact(mem.dim());
+    let ws_model = WorkspaceModel::new(&ws_cfg, &device);
+    let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg, device);
+    let (loaded_gram, _) = crate::session::load_session_grammar_and_learner(&mut engine, session_dir)
+        .map_err(|e| format!("failed to load session grammar: {e}"))?;
+    let snap = engine.snapshot_for_eval();
+    let concepts_before = engine.memory().concept_count();
+    let pt = LanguageTag::pt();
+
+    engine.ensure_dialogue_agents();
+    let tel = engine
+        .step_with_source(
+            SensoryInput::Utterance {
+                lang: pt.clone(),
+                text: "eu perguntei".to_string(),
+            },
+            RelationSource::HumanDirect,
+        )
+        .map_err(|e| format!("live session step failed: {e}"))?;
+    let has_speaker = tel
+        .active_concepts
+        .iter()
+        .any(|(_, lbl, _)| lbl == "user_speaker");
+    let has_europio = tel.active_concepts.iter().any(|(_, lbl, _)| {
+        let l = normalize_token(lbl);
+        l.contains("europio") || l.contains("európio") || l.contains("europium")
+    });
+    let minted_eu = tel.actions.iter().any(|a| match a {
+        CognitiveAction::InduceConcept { surface, .. } => normalize_token(surface) == "eu",
+        _ => false,
+    });
+
+    engine.restore_from_eval_snapshot(snap);
+    let concepts_after_rollback = engine.memory().concept_count();
+
+    println!(
+        "=== M97 Live Session Check ({}) ===",
+        session_dir.display()
+    );
+    println!("  loaded_grammar_merged:      {loaded_gram}");
+    println!("  deixis_bound_user_speaker:  {has_speaker}");
+    println!("  homograph_europio_blocked:  {}", !has_europio);
+    println!("  spurious_eu_mint_blocked:   {}", !minted_eu);
+    println!(
+        "  eval_snapshot_rollback:     {} ({concepts_before} -> {concepts_after_rollback})",
+        concepts_before == concepts_after_rollback
+    );
+    if !has_speaker || has_europio || minted_eu || concepts_before != concepts_after_rollback {
+        return Err("M97 live session check failed".to_string());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod m97_dialogue_bench_tests {
     use super::*;
@@ -587,11 +646,10 @@ mod m97_dialogue_bench_tests {
 
     #[test]
     fn m97_dialogue_bench_clears_all_gates_and_vocoder_mirrors_primed_surface() {
-        let suite_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../data/eval/dialogue/diagnostic_60.json");
         let cfg = DialogueBenchConfig {
             baseline: false,
-            suite_path,
+            suite_path: None,
+            session_dir: None,
         };
         let rep = run_dialogue_bench(&cfg).expect("dialogue bench runs");
         assert_eq!(rep.dialogue_count, 60);
@@ -649,6 +707,97 @@ mod m97_dialogue_bench_tests {
         assert!(
             copy_spans.iter().any(|s| s == "cachorro"),
             "expected vocoder copy_spans to mirror 'cachorro', got {copy_spans:?}"
+        );
+    }
+
+    #[test]
+    fn m97_homograph_guard_blocks_eu_europio_and_localizes_pt_phrases() {
+        let device = Device::flex();
+        let ws_cfg = WorkspaceConfig::default();
+        let mut mem = AssociativeMemory::new(ws_cfg.dim);
+        let pt = LanguageTag::pt();
+        let eu_emb = deterministic_unit_vec(stable_hash(b"m97:chem:europio"), ws_cfg.dim);
+        let europio = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("elemento químico európio".to_string()),
+                eu_emb,
+                None,
+                0,
+            )
+            .expect("insert");
+        mem.bind_lexeme_hebbian("eu", pt.clone(), europio, 1.0);
+        mem.bind_lexeme_hebbian("európio", pt.clone(), europio, 1.0);
+        mem.set_canonical_label(europio, pt.clone(), "európio");
+
+        let dog_emb = deterministic_unit_vec(stable_hash(b"m97:pt:dog"), ws_cfg.dim);
+        let dog = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("canídeo".to_string()),
+                dog_emb,
+                None,
+                0,
+            )
+            .expect("insert");
+        mem.bind_lexeme_hebbian("cachorra", pt.clone(), dog, 1.0);
+        mem.bind_lexeme_hebbian("cachorro", pt.clone(), dog, 0.9);
+        mem.set_canonical_label(dog, pt.clone(), "cachorra");
+
+        let model = WorkspaceModel::new(&ws_cfg, &device);
+        let mut engine = CognitiveEngine::new(model, mem, ws_cfg, device);
+        engine.ensure_dialogue_agents();
+        let before = engine.memory().concept_count();
+
+        let t_eu = engine
+            .step_with_source(
+                SensoryInput::Utterance {
+                    lang: pt.clone(),
+                    text: "eu perguntei".to_string(),
+                },
+                RelationSource::HumanDirect,
+            )
+            .expect("eu step");
+        assert_eq!(engine.memory().concept_count(), before);
+        assert!(t_eu.active_concepts.iter().any(|(_, l, _)| l == "user_speaker"));
+        assert!(!t_eu.active_concepts.iter().any(|(c, _, _)| *c == europio));
+
+        let t_unk = engine
+            .step_with_source(
+                SensoryInput::Utterance {
+                    lang: pt.clone(),
+                    text: "zorbax".to_string(),
+                },
+                RelationSource::HumanDirect,
+            )
+            .expect("unk step");
+        let q = t_unk.actions.iter().find_map(|a| match a {
+            CognitiveAction::AskQuestion { question, .. } => Some(question.as_str()),
+            _ => None,
+        });
+        assert!(
+            q.is_some_and(|s| s.contains("ainda não conheço")),
+            "expected localized PT clarify_unknown, got {q:?}"
+        );
+
+        let t_fix = engine
+            .step_with_source(
+                SensoryInput::Utterance {
+                    lang: pt,
+                    text: "cachorro, não cachorra".to_string(),
+                },
+                RelationSource::HumanDirect,
+            )
+            .expect("fix step");
+        let resp = t_fix.actions.iter().find_map(|a| match a {
+            CognitiveAction::EmitConceptualResponse { summary, .. } => Some(summary.as_str()),
+            _ => None,
+        });
+        assert!(
+            resp.is_some_and(|s| s.contains("certo: 'cachorro', não 'cachorra'")),
+            "expected localized PT lexical_correction, got {resp:?}"
         );
     }
 }

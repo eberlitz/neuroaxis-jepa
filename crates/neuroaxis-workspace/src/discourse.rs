@@ -1182,7 +1182,15 @@ pub fn try_handle_contrast_repair(
                     let pat = grammar
                         .best_relation_pattern_for(lang, rel_kind, false)
                         .unwrap_or_else(|| "is".to_string());
-                    let summary = format!("{subj_surf} {pat} {pref_surf} (not {rej_surf}).");
+                    let summary = if let Some(tmpl) = grammar.status_phrase(lang, "factual_correction")
+                    {
+                        tmpl.replace("{subj}", &subj_surf)
+                            .replace("{rel}", &pat)
+                            .replace("{preferred}", &pref_surf)
+                            .replace("{rejected}", &rej_surf)
+                    } else {
+                        format!("{subj_surf} {pat} {pref_surf} (not {rej_surf}).")
+                    };
                     return Some(ContrastRepairResult {
                         act: DialogueAct::FactualCorrect,
                         active_concepts: vec![(subj_id, 1.0), (pref_id, 0.95), (rej_id, 0.4)],
@@ -1216,7 +1224,12 @@ pub fn try_handle_contrast_repair(
             memory.bind_lexeme_hebbian(&pref_norm, lang.clone(), rej_id, 0.98);
             memory.set_canonical_label(rej_id, lang.clone(), &pref_norm);
             memory.prime_lexeme(rej_id, lang.clone(), &pref_norm, 2.5);
-            let summary = format!("{pref_norm} (not {rej_surf}).");
+            let summary = if let Some(tmpl) = grammar.status_phrase(lang, "lexical_correction") {
+                tmpl.replace("{preferred}", &pref_norm)
+                    .replace("{rejected}", &rej_surf)
+            } else {
+                format!("{pref_norm} (not {rej_surf}).")
+            };
             return Some(ContrastRepairResult {
                 act: DialogueAct::LexicalCorrect,
                 active_concepts: vec![(rej_id, 1.0)],

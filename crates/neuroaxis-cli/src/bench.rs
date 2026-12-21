@@ -5305,15 +5305,20 @@ pub(crate) fn run_dialogue_bench_cli(args: &[String]) -> Result<(), String> {
     let baseline = args.iter().any(|a| a == "--baseline");
     let json_out = parse_optional_path_flag(args, "--json")?;
     let compare_path = parse_optional_path_flag(args, "--compare")?;
-    let suite_path = parse_optional_path_flag(args, "--suite")?
-        .unwrap_or_else(|| PathBuf::from(neuroaxis_workspace::DEFAULT_DIALOGUE_SUITE_PATH));
+    let suite_path = parse_optional_path_flag(args, "--suite")?;
+    let session_dir = parse_optional_path_flag(args, "--session")?;
 
     let cfg = neuroaxis_workspace::DialogueBenchConfig {
         baseline,
         suite_path,
+        session_dir: session_dir.clone(),
     };
     let report = neuroaxis_workspace::run_dialogue_bench(&cfg)?;
     neuroaxis_workspace::print_dialogue_bench_report(&report);
+
+    if let Some(ref sdir) = session_dir {
+        neuroaxis_workspace::run_dialogue_live_session_check(sdir)?;
+    }
 
     if let Some(base_path) = compare_path {
         let raw = fs::read_to_string(&base_path)

@@ -1097,6 +1097,27 @@ impl SyntacticRelationalSpecialist {
         let mut resolved = Self::resolve_tokens_bidirectional(memory, lang, text);
         let n = resolved.tokens.len();
 
+        // M97: Homograph guard — 1st/2nd-person deictic pronouns (`eu`, `I`, `você`, `you`, ...)
+        // must never resolve to lexical homographs (e.g. PT `eu` -> `európio` in WordNet/OWN-PT),
+        // while keeping `PartOfSpeech::Pronoun` intact for Verb-clash polysemy detection (`eu banco`).
+        if let Some((_, grammar)) = dialogue_gate {
+            for i in 0..n {
+                if matches!(
+                    grammar.lookup_pronoun(lang, &resolved.tokens[i]),
+                    Some((
+                        crate::grammar_rules::PronounReferentClass::FirstPersonSpeaker
+                            | crate::grammar_rules::PronounReferentClass::SecondPersonSelf,
+                        _
+                    ))
+                ) {
+                    resolved.resolved_ids[i] = None;
+                    resolved.resolved_pos[i] = PartOfSpeech::Pronoun;
+                    resolved.resolved_cat[i] = SemanticCategory::Unknown;
+                    resolved.is_unknown[i] = false;
+                }
+            }
+        }
+
         let is_def_template = {
             let tokens = &resolved.tokens;
             let has_neg = tokens.iter().any(|t| {
