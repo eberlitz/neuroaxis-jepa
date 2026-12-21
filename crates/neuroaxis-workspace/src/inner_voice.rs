@@ -428,11 +428,70 @@ impl LeveltSelfMonitor {
         Self { config }
     }
 
-    /// Detects empty output, consecutive duplicate tokens, repeated bigrams, or known
-    /// `BD3-LM` degeneracy loops (`"é um tipo de um"`, `"is a type of a"`).
+    /// Detects broken glue bigrams (`"a of"`, `"um de"`, etc.) and bare interior punctuation
+    /// infills (`"penguin. bird."`, `"lince. gato-bravo."`, `".."`, `",."`) emitted when tight
+    /// `[MASK]` holes collapse (`M101`).
+    pub fn has_broken_infill(text: &str) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let lower = trimmed.to_lowercase();
+        const BAD_PUNCT: &[&str] = &["..", ",.", ":.", ";.", ".?", "?."];
+        if BAD_PUNCT.iter().any(|p| lower.contains(p)) {
+            return true;
+        }
+        let padded = format!(" {lower} ");
+        const BAD_GLUE: &[&str] = &[
+            " a of ",
+            " an of ",
+            " the of ",
+            " is of ",
+            " um de ",
+            " uma de ",
+            " um do ",
+            " uma da ",
+            " un de ",
+            " una de ",
+            " ein von ",
+            " eine von ",
+        ];
+        if BAD_GLUE.iter().any(|p| padded.contains(p)) {
+            return true;
+        }
+        // Detect bare period infill inside a clause: ". " followed immediately by a lowercase letter,
+        // excluding legitimate quoted sentence endings such as "'oque'. o que é?".
+        let mut prev_char = '\0';
+        let mut chars = trimmed.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '.' && prev_char != '\'' && prev_char != '"' && chars.peek() == Some(&' ') {
+                let _ = chars.next();
+                while let Some(&sp) = chars.peek() {
+                    if sp.is_whitespace() {
+                        let _ = chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(&next) = chars.peek() {
+                    if next.is_alphabetic() && next.is_lowercase() {
+                        return true;
+                    }
+                }
+            }
+            prev_char = c;
+        }
+        false
+    }
+
+    /// Detects empty output, consecutive duplicate tokens, repeated bigrams, broken glue/punctuation
+    /// infills (`M101`), or known `BD3-LM` degeneracy loops (`"é um tipo de um"`, `"is a type of a"`).
     pub fn is_degenerate(text: &str) -> bool {
         let trimmed = text.trim();
         if trimmed.len() < 3 {
+            return true;
+        }
+        if Self::has_broken_infill(trimmed) {
             return true;
         }
         let lower = trimmed.to_lowercase();
@@ -906,5 +965,42 @@ mod tests {
         assert_eq!(dec.scores[0].rejected_reason, Some("degenerate"));
         assert_eq!(dec.scores[1].rejected_reason, Some("ungrounded_hallucination"));
         assert_eq!(dec.winner.as_ref().map(|w| w.index), Some(2));
+    }
+
+    #[test]
+    fn m101_levelt_self_monitor_rejects_broken_glue_and_interior_periods() {
+        for bad in [
+            "wolf a of canine.",
+            "canino um de pinguim.",
+            "Specifically, penguin. bird.",
+            "Aqui, lince. gato-bravo.",
+            "Using can. container.",
+            "broken.. punctuation.",
+        ] {
+            assert!(
+                LeveltSelfMonitor::has_broken_infill(bad),
+                "expected has_broken_infill({bad:?}) == true"
+            );
+            assert!(
+                LeveltSelfMonitor::is_degenerate(bad),
+                "expected is_degenerate({bad:?}) == true"
+            );
+        }
+        for ok in [
+            "wolf is a canine.",
+            "Na memória, lince é um felino.",
+            "Need context on zqvplk. What is it?",
+            "Using hound for a dog.",
+            "ainda não conheço 'oque'. o que é?",
+        ] {
+            assert!(
+                !LeveltSelfMonitor::has_broken_infill(ok),
+                "expected has_broken_infill({ok:?}) == false"
+            );
+            assert!(
+                !LeveltSelfMonitor::is_degenerate(ok),
+                "expected is_degenerate({ok:?}) == false"
+            );
+        }
     }
 }

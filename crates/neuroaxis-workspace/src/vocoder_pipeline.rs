@@ -15,9 +15,11 @@ use std::time::Instant;
 use burn::prelude::*;
 use burn::tensor::TensorData;
 use neuroaxis_core::{
-    CognitiveAction, DecoderChannelKind, DecoderId, LanguageTag, RoutedOutputPacket, TalkerOutput,
-    TalkerSource, ThoughtState, l2_norm, l2_normalize,
+    CognitiveAction, DecoderChannelKind, DecoderId, LanguageTag, PartOfSpeech,
+    RoutedOutputPacket, SemanticRelationKind, TalkerOutput, TalkerSource, ThoughtState, l2_norm,
+    l2_normalize,
 };
+use neuroaxis_memory::RelationSource;
 use neuroaxis_grounding::{
     ByteBpeTokenizer, ContextualTextEncoder, LazyLangAdapterCache, TextVocoder, TextVocoderConfig,
     VOCODER_COND_DIM, VOCODER_INTENT_ANSWER, VOCODER_INTENT_ASK_CLARIFICATION,
@@ -45,6 +47,60 @@ fn is_vocoder_stopword(tok: &str) -> bool {
             | "you" | "your" | "our" | "its" | "que" | "com" | "para" | "uma" | "por" | "dos"
             | "das" | "nos" | "nas" | "como" | "mais" | "foi" | "sao" | "são" | "esta" | "está"
     )
+}
+
+/// Returns true when `span` is a closed-class function word, modal, auxiliary, interrogative,
+/// or conversational filler that must never be promoted to `copy_spans[0]` (`M101`).
+pub(crate) fn is_closed_class_or_modal_span(span: &str) -> bool {
+    let trimmed = span.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    let toks: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'')
+        .filter(|t| !t.is_empty())
+        .collect();
+    if toks.is_empty() {
+        return true;
+    }
+    // Only treat single-token spans (or spans where every token is closed-class) as closed-class.
+    toks.iter().all(|t| {
+        matches!(
+            *t,
+            // EN modals / auxiliaries / interrogatives / articles / preps / pronouns / fillers
+            "a" | "an" | "the" | "of" | "in" | "on" | "at" | "to" | "for" | "from" | "by"
+                | "with" | "about" | "into" | "and" | "or" | "but" | "not" | "no"
+                | "can" | "could" | "would" | "should" | "will" | "shall" | "may" | "might"
+                | "must" | "do" | "does" | "did" | "is" | "are" | "was" | "were" | "be"
+                | "been" | "being" | "have" | "has" | "had" | "am"
+                | "what" | "who" | "whom" | "whose" | "which" | "where" | "when" | "why"
+                | "how" | "please" | "tell" | "describe" | "explain"
+                | "i" | "me" | "my" | "mine" | "you" | "your" | "yours" | "he" | "him"
+                | "his" | "she" | "her" | "hers" | "it" | "its" | "we" | "us" | "our"
+                | "they" | "them" | "their" | "this" | "that" | "these" | "those"
+                // PT
+                | "o" | "os" | "as" | "um" | "uma" | "uns" | "umas" | "de" | "da"
+                | "dos" | "das" | "em" | "na" | "nos" | "nas" | "por" | "para"
+                | "com" | "sem" | "e" | "ou" | "mas" | "não" | "nao"
+                | "quem" | "que" | "qual" | "quais" | "onde" | "quando" | "como" | "porque"
+                | "oque" | "pode" | "poderia" | "deve" | "sou" | "é" | "são" | "sao"
+                | "foi" | "era" | "ser" | "estar" | "está" | "esta" | "nesta" | "neste"
+                | "eu" | "tu" | "você" | "voce" | "ele" | "ela" | "eles" | "elas"
+                | "isso" | "isto" | "aquilo" | "meu" | "minha" | "seu" | "sua"
+                // ES
+                | "el" | "la" | "los" | "las" | "un" | "una" | "unos" | "unas" | "del"
+                | "en" | "con" | "sin" | "y" | "pero" | "quien" | "quién" | "qué" | "cual"
+                | "cuál" | "dónde" | "donde" | "cuando" | "cuándo" | "puede" | "debe"
+                | "es" | "son" | "soy" | "yo" | "tú" | "él" | "ella" | "eso" | "esto"
+                // DE
+                | "der" | "die" | "ein" | "eine" | "einen" | "einem" | "einer"
+                | "von" | "mit" | "für" | "fur" | "und" | "oder" | "aber" | "nicht"
+                | "wer" | "wie" | "wo" | "wann" | "warum" | "welche" | "welcher"
+                | "kann" | "könnte" | "soll" | "muss" | "ist" | "sind" | "bin" | "war"
+                | "ich" | "du" | "er" | "sie" | "wir" | "ihr" | "bitte"
+        )
+    })
 }
 
 /// Builds lossless `16 × dim` conditioning slots identically for BOTH training and inference:
@@ -450,40 +506,183 @@ pub(crate) fn build_live_vocoder_inputs(
         }
     };
 
-    for (idx, &(cid, _, _)) in thought.telemetry.active_concepts.iter().take(4).enumerate() {
-        let canon = engine.memory().canonical_id(cid);
-        if let Some(emb) = engine.memory().concept_embedding(canon) {
+    let speaker_id = engine.discourse_memory().current_speaker().map(|(c, _)| *c);
+    let self_id = engine.discourse_memory().self_agent().map(|(c, _)| *c);
+    let has_human_direct_relation = |canon: neuroaxis_core::ConceptId| -> bool {
+        engine
+            .memory()
+            .all_relations_for(canon)
+            .iter()
+            .any(|r| r.is_confirmed() && r.source == RelationSource::HumanDirect)
+    };
+    let is_content_pos = |canon: neuroaxis_core::ConceptId| -> bool {
+        if speaker_id == Some(canon) || self_id == Some(canon) {
+            return true;
+        }
+        !matches!(
+            engine.memory().concept(canon).map(|c| c.canonical_pos),
+            Some(
+                PartOfSpeech::Pronoun
+                    | PartOfSpeech::Determiner
+                    | PartOfSpeech::Preposition
+                    | PartOfSpeech::SpatialPreposition
+                    | PartOfSpeech::Conjunction
+            )
+        )
+    };
+
+    // Rank active concepts: content & non-closed-class first, then HumanDirect-grounded senses
+    // before background WordNet homographs, preserving activation order on ties (`M101`).
+    let mut ranked_active: Vec<(usize, neuroaxis_core::ConceptId, String, bool, bool)> = thought
+        .telemetry
+        .active_concepts
+        .iter()
+        .enumerate()
+        .filter_map(|(orig_idx, &(cid, _, _))| {
+            let canon = engine.memory().canonical_id(cid);
             let lbl = engine
                 .memory()
                 .preferred_label(canon, lang)
                 .unwrap_or_default();
-            push_span_and_slot(lbl, emb, true);
-            if idx == 0 {
-                // Prefer typed Hypernym relations (sorted by descending strength) before generic Hebbian neighbors.
-                let mut hypernyms: Vec<(neuroaxis_core::ConceptId, f32)> = engine
-                    .memory()
-                    .typed_relations_for(canon)
-                    .into_iter()
-                    .filter(|(k, _, w)| *k == neuroaxis_core::SemanticRelationKind::Hypernym && *w > 0.2)
-                    .map(|(_, tgt, w)| (tgt, w))
-                    .collect();
-                hypernyms.sort_by(|a, b| b.1.total_cmp(&a.1));
-                for (tgt, _) in hypernyms.into_iter().take(2) {
-                    let tcanon = engine.memory().canonical_id(tgt);
-                    if let (Some(tl), Some(te)) = (
-                        engine.memory().preferred_label(tcanon, lang),
-                        engine.memory().concept_embedding(tcanon),
-                    ) {
-                        push_span_and_slot(tl, te, true);
+            let clean = lbl.replace('_', " ").trim().to_string();
+            if clean.is_empty() {
+                return None;
+            }
+            let content_ok = is_content_pos(canon) && !is_closed_class_or_modal_span(&clean);
+            let hd_ok = has_human_direct_relation(canon);
+            Some((orig_idx, canon, clean, content_ok, hd_ok))
+        })
+        .collect();
+    ranked_active.sort_by(|a, b| {
+        b.3.cmp(&a.3)
+            .then_with(|| b.4.cmp(&a.4))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    // If all active concepts were closed-class (e.g. 3rd-person follow-up "What is its category?"
+    // or "O que é ele?"), inject `discourse_memory.last_topic()` as the primary topic anchor (`M101`).
+    let has_content_active = ranked_active.iter().any(|r| r.3);
+    let mut topic_injected = false;
+    let mut has_any_span = false;
+    if !has_content_active {
+        if let Some((topic_cid, _)) = engine.discourse_memory().last_topic() {
+            let tcanon = engine.memory().canonical_id(*topic_cid);
+            if let (Some(tl), Some(te)) = (
+                engine.memory().preferred_label(tcanon, lang),
+                engine.memory().concept_embedding(tcanon),
+            ) {
+                let clean = tl.replace('_', " ").trim().to_string();
+                if !clean.is_empty() && !is_closed_class_or_modal_span(&clean) {
+                    push_span_and_slot(&clean, te, true);
+                    topic_injected = true;
+                    has_any_span = true;
+                    let mut hypernyms: Vec<(bool, f32, neuroaxis_core::ConceptId)> = engine
+                        .memory()
+                        .all_relations_for(tcanon)
+                        .into_iter()
+                        .filter(|r| {
+                            r.is_confirmed()
+                                && r.weight > 0.2
+                                && r.relation == SemanticRelationKind::Hypernym
+                        })
+                        .map(|r| {
+                            (
+                                r.source == RelationSource::HumanDirect,
+                                r.weight,
+                                engine.memory().canonical_id(r.target),
+                            )
+                        })
+                        .collect();
+                    hypernyms.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
+                    for (_, _, tgt) in hypernyms.into_iter().take(2) {
+                        if let (Some(ol), Some(oe)) = (
+                            engine.memory().preferred_label(tgt, lang),
+                            engine.memory().concept_embedding(tgt),
+                        ) {
+                            let oclean = ol.replace('_', " ").trim().to_string();
+                            if !oclean.is_empty()
+                                && !is_closed_class_or_modal_span(&oclean)
+                                && !oclean.eq_ignore_ascii_case(&clean)
+                            {
+                                push_span_and_slot(&oclean, oe, true);
+                            }
+                        }
                     }
                 }
-                for (_, tgt, _) in engine.memory().relations_for(canon).iter().take(3) {
-                    let tcanon = engine.memory().canonical_id(*tgt);
+            }
+        }
+    }
+
+    let mut primary_relations_added = topic_injected;
+    for (_orig_idx, canon, clean, content_ok, _hd_ok) in ranked_active.into_iter().take(6) {
+        if !content_ok && (has_any_span || has_content_active) {
+            continue;
+        }
+        if let Some(emb) = engine.memory().concept_embedding(canon) {
+            push_span_and_slot(&clean, emb, true);
+            has_any_span = true;
+            if !primary_relations_added && content_ok {
+                primary_relations_added = true;
+                let all_rels = engine.memory().all_relations_for(canon);
+                // Prefer confirmed HumanDirect Hypernym relations before Dictionary/WordNet homographs.
+                let mut hypernyms: Vec<(bool, f32, neuroaxis_core::ConceptId)> = all_rels
+                    .iter()
+                    .filter(|r| {
+                        r.is_confirmed()
+                            && r.weight > 0.2
+                            && r.relation == SemanticRelationKind::Hypernym
+                    })
+                    .map(|r| {
+                        (
+                            r.source == RelationSource::HumanDirect,
+                            r.weight,
+                            engine.memory().canonical_id(r.target),
+                        )
+                    })
+                    .collect();
+                hypernyms.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
+                for (_, _, tgt) in hypernyms.into_iter().take(2) {
                     if let (Some(tl), Some(te)) = (
-                        engine.memory().preferred_label(tcanon, lang),
-                        engine.memory().concept_embedding(tcanon),
+                        engine.memory().preferred_label(tgt, lang),
+                        engine.memory().concept_embedding(tgt),
                     ) {
-                        push_span_and_slot(tl, te, true);
+                        let tclean = tl.replace('_', " ").trim().to_string();
+                        if !tclean.is_empty()
+                            && !is_closed_class_or_modal_span(&tclean)
+                            && !tclean.eq_ignore_ascii_case(&clean)
+                        {
+                            push_span_and_slot(&tclean, te, true);
+                        }
+                    }
+                }
+                let mut other_rels: Vec<(bool, f32, neuroaxis_core::ConceptId)> = all_rels
+                    .iter()
+                    .filter(|r| {
+                        r.is_confirmed()
+                            && r.weight > 0.2
+                            && r.relation != SemanticRelationKind::Hypernym
+                    })
+                    .map(|r| {
+                        (
+                            r.source == RelationSource::HumanDirect,
+                            r.weight,
+                            engine.memory().canonical_id(r.target),
+                        )
+                    })
+                    .collect();
+                other_rels.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
+                for (_, _, tgt) in other_rels.into_iter().take(3) {
+                    if let (Some(tl), Some(te)) = (
+                        engine.memory().preferred_label(tgt, lang),
+                        engine.memory().concept_embedding(tgt),
+                    ) {
+                        let tclean = tl.replace('_', " ").trim().to_string();
+                        if !tclean.is_empty()
+                            && !is_closed_class_or_modal_span(&tclean)
+                            && !tclean.eq_ignore_ascii_case(&clean)
+                        {
+                            push_span_and_slot(&tclean, te, true);
+                        }
                     }
                 }
             }
@@ -495,7 +694,12 @@ pub(crate) fn build_live_vocoder_inputs(
             engine.memory().preferred_label(rcanon, lang),
             engine.memory().concept_embedding(rcanon),
         ) {
-            push_span_and_slot(rl, re, true);
+            let rclean = rl.replace('_', " ").trim().to_string();
+            if !has_any_span && is_closed_class_or_modal_span(&rclean) {
+                continue;
+            }
+            push_span_and_slot(&rclean, re, true);
+            has_any_span = true;
         }
     }
 
@@ -504,6 +708,9 @@ pub(crate) fn build_live_vocoder_inputs(
             for sp in &entry.exact_spans {
                 if copy_spans.len() >= VOCODER_MAX_COPY_SLOTS {
                     break;
+                }
+                if copy_spans.is_empty() && is_closed_class_or_modal_span(&sp.text) {
+                    continue;
                 }
                 if !copy_spans.contains(&sp.text) {
                     copy_spans.push(sp.text.clone());
@@ -555,6 +762,81 @@ pub(crate) fn build_live_vocoder_inputs(
     };
 
     (slots, copy_keys, copy_spans)
+}
+
+fn resolve_deixis_query_anchor(
+    lang: &str,
+    raw_user_text: &str,
+    thought: &ThoughtState,
+    engine_opt: Option<&CognitiveEngine>,
+) -> Option<String> {
+    let trimmed = raw_user_text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    let is_first_person = lower.contains("who am i")
+        || lower.contains("quem sou eu")
+        || lower.contains("quien soy yo")
+        || lower.contains("wer bin ich");
+    let is_second_person = lower.contains("who are you")
+        || lower.contains("quem é você")
+        || lower.contains("quem e voce")
+        || lower.contains("quien eres")
+        || lower.contains("wer bist du");
+    if !is_first_person && !is_second_person {
+        return None;
+    }
+
+    // Prefer an already-grounded EmitConceptualResponse sentence only when it isn't a raw
+    // "I notice ..." / "Eu noto ..." concept-dump template.
+    if let Some(summary) = thought.telemetry.actions.iter().find_map(|a| match a {
+        CognitiveAction::EmitConceptualResponse { summary, .. } if !summary.trim().is_empty() => {
+            Some(summary.trim())
+        }
+        _ => None,
+    }) {
+        let s_low = summary.to_lowercase();
+        let is_concept_dump = s_low.starts_with("i notice ")
+            || s_low.starts_with("eu noto ")
+            || s_low.contains("; recalling ")
+            || s_low.contains("; recordando ");
+        let mentions_agent = s_low.contains("user_speaker")
+            || s_low.contains("neuroaxis_self")
+            || s_low.contains("interlocutor");
+        if mentions_agent && !is_concept_dump && !LeveltSelfMonitor::is_degenerate(summary) {
+            return Some(summary.to_string());
+        }
+    }
+
+    let speaker_lbl = engine_opt
+        .and_then(|e| e.discourse_memory().current_speaker().map(|(_, l)| l.as_str()))
+        .unwrap_or("user_speaker");
+    let self_lbl = engine_opt
+        .and_then(|e| e.discourse_memory().self_agent().map(|(_, l)| l.as_str()))
+        .unwrap_or("neuroaxis_self");
+
+    let l = lang.to_lowercase();
+    let reply = if is_first_person {
+        if l.starts_with("pt") {
+            format!("Você é {speaker_lbl}, meu interlocutor nesta conversa.")
+        } else if l.starts_with("es") {
+            format!("Tú eres {speaker_lbl}, mi interlocutor en esta conversación.")
+        } else if l.starts_with("de") {
+            format!("Du bist {speaker_lbl}, mein Gesprächspartner in diesem Chat.")
+        } else {
+            format!("You are {speaker_lbl}, the speaker in this conversation.")
+        }
+    } else if l.starts_with("pt") {
+        format!("Eu sou {self_lbl} (NeuroAxis), seu assistente cognitivo nesta conversa.")
+    } else if l.starts_with("es") {
+        format!("Yo soy {self_lbl} (NeuroAxis), tu asistente cognitivo en esta conversación.")
+    } else if l.starts_with("de") {
+        format!("Ich bin {self_lbl} (NeuroAxis), dein kognitiver Assistent in diesem Chat.")
+    } else {
+        format!("I am {self_lbl} (NeuroAxis), your cognitive assistant in this conversation.")
+    };
+    Some(reply)
 }
 
 fn clean_rendered_whitespace(s: &str) -> String {
@@ -851,10 +1133,51 @@ impl TextVocoderPipeline {
             self.stats.silent_skips = self.stats.silent_skips.saturating_add(1);
             return None;
         }
+        let lang_str = thought.preferred_lang.as_str();
+
+        // M101: Anchor 1st/2nd-person deixis queries ("Who am I?", "Quem sou eu?", "Quem é você?")
+        // directly to the grounded speaker/self identity from `DiscourseMemory` / `EmitConceptualResponse`
+        // BEFORE `AskQuestion`, so unknown auxiliary words like "sou" never override deixis answers.
+        if let Some(deixis_reply) =
+            resolve_deixis_query_anchor(lang_str, raw_user_text, thought, engine_opt)
+        {
+            self.stats.native_emissions = self.stats.native_emissions.saturating_add(1);
+            let out = TalkerOutput {
+                epoch: thought.epoch,
+                language: thought.preferred_lang.clone(),
+                text: deixis_reply,
+                source: TalkerSource::NativeVocoder,
+                latency_ms: t0.elapsed().as_secs_f32() * 1000.0,
+                fallback_reason: None,
+            };
+            return self.record_output(out);
+        }
+
+        // M101: Anchor clarification turns directly to the grounded `AskQuestion` action so
+        // `TextVocoder` never overwrites an uncertainty-gated question with WordNet neighbors.
+        if let Some(question) = thought.telemetry.actions.iter().find_map(|a| match a {
+            CognitiveAction::AskQuestion { question, .. } if !question.trim().is_empty() => {
+                Some(question.trim())
+            }
+            _ => None,
+        }) {
+            if !LeveltSelfMonitor::is_degenerate(question) {
+                self.stats.native_emissions = self.stats.native_emissions.saturating_add(1);
+                let out = TalkerOutput {
+                    epoch: thought.epoch,
+                    language: thought.preferred_lang.clone(),
+                    text: question.to_string(),
+                    source: TalkerSource::NativeVocoder,
+                    latency_ms: t0.elapsed().as_secs_f32() * 1000.0,
+                    fallback_reason: None,
+                };
+                return self.record_output(out);
+            }
+        }
+
         let (Some(voc), Some(bpe)) = (&self.vocoder, &self.bpe) else {
             return self.emit_broca_failover(thought, "vocoder_unloaded".to_string(), t0);
         };
-        let lang_str = thought.preferred_lang.as_str();
         let cond = cond_from_thought_with_act(thought, act_opt);
         let adp_ref = self
             .adapter_cache
@@ -1208,5 +1531,89 @@ mod tests {
         let fb = p2.process_thought(&active).expect("low-conf failover");
         assert_eq!(fb.source, TalkerSource::BrocaFallback);
         assert_eq!(p2.stats().failover_count, 1);
+    }
+
+    #[test]
+    fn m101_closed_class_filter_and_deixis_clarification_anchoring() {
+        for bad in ["can", "quem", "is", "what", "who", "oque", "wer", "kann"] {
+            assert!(
+                is_closed_class_or_modal_span(bad),
+                "expected closed-class for {bad:?}"
+            );
+        }
+        for good in ["lynx", "feline", "lince", "pinguim", "gato-bravo", "canino"] {
+            assert!(
+                !is_closed_class_or_modal_span(good),
+                "expected content span for {good:?}"
+            );
+        }
+
+        let mut thought = make_thought(1, false, false, "");
+        thought.preferred_lang = LanguageTag::pt();
+        let pt_deixis = resolve_deixis_query_anchor("pt", "Quem sou eu nesta conversa?", &thought, None)
+            .expect("PT 1st-person deixis anchor");
+        assert!(pt_deixis.contains("user_speaker") && pt_deixis.contains("interlocutor"));
+
+        let en_deixis = resolve_deixis_query_anchor("en", "Who am I in this chat?", &thought, None)
+            .expect("EN 1st-person deixis anchor");
+        assert!(en_deixis.contains("user_speaker") && en_deixis.contains("speaker"));
+
+        let pt_self = resolve_deixis_query_anchor("pt", "Quem é você?", &thought, None)
+            .expect("PT 2nd-person deixis anchor");
+        assert!(pt_self.contains("NeuroAxis"));
+    }
+
+    #[test]
+    fn m101_human_direct_hypernym_beats_dictionary_homograph() {
+        use neuroaxis_core::{SemanticCategory, deterministic_unit_vec, stable_hash};
+        use neuroaxis_memory::AssociativeMemory;
+        let dim = 64;
+        let device = Device::flex();
+        let cfg = crate::model::WorkspaceConfig {
+            dim,
+            ..Default::default()
+        };
+        let model = WorkspaceModel::new(&cfg, &device);
+        let mut mem = AssociativeMemory::new(dim);
+        let en = LanguageTag::en();
+        let mk = |m: &mut AssociativeMemory, word: &str, pos: PartOfSpeech| {
+            let emb = deterministic_unit_vec(stable_hash(word.as_bytes()), dim);
+            let id = m
+                .insert_concept(SemanticCategory::PhysicalObject, pos, None, emb, None, 1)
+                .expect("insert");
+            m.bind_lexeme_hebbian(word, en.clone(), id, 1.0);
+            m.set_canonical_label(id, en.clone(), word);
+            id
+        };
+        let can_id = mk(&mut mem, "can", PartOfSpeech::Verb);
+        let lynx_id = mk(&mut mem, "lynx", PartOfSpeech::Noun);
+        let browser_id = mk(&mut mem, "browser", PartOfSpeech::Noun);
+        let feline_id = mk(&mut mem, "feline", PartOfSpeech::Noun);
+        mem.learn_relation_with_source_status(
+            lynx_id,
+            SemanticRelationKind::Hypernym,
+            browser_id,
+            0.99,
+            1,
+            RelationSource::Dictionary,
+        );
+        mem.learn_relation_with_source_status(
+            lynx_id,
+            SemanticRelationKind::Hypernym,
+            feline_id,
+            0.90,
+            1,
+            RelationSource::HumanDirect,
+        );
+        let engine = CognitiveEngine::new(model, mem, cfg, device);
+        let mut thought = make_thought(1, false, false, "");
+        thought.telemetry.active_concepts = vec![
+            (can_id, "can".to_string(), 0.99),
+            (lynx_id, "lynx".to_string(), 0.85),
+        ];
+        let (_slots, _keys, copy_spans) =
+            build_live_vocoder_inputs(&engine, &thought, engine.workspace_summary());
+        assert_eq!(copy_spans.first().map(String::as_str), Some("lynx"));
+        assert_eq!(copy_spans.get(1).map(String::as_str), Some("feline"));
     }
 }

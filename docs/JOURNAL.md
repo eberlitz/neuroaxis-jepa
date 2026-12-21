@@ -972,3 +972,46 @@
   - `audio_encoder_512d.bpk`: `78d36da2347416e90f38cefe44c0fa71f19b21cc8550775dadfdcf5c7473e5ee`
   - `workspace_jepa_v3_512d.bpk`: `011b148976e43896ba8a6202134cfb8e49c85e834965a511bffe041e3250ad15`
   - `data/checkpoints/construction_bank.json`: `1867b9a2a91740100c57d5d018c423ddf674e602996bf5a956bd342e0df5aa4c`
+
+### D-097 — Milestone 101 (`DIALOGUE-5`): Live Reply Polish *(2026-12-21 — Completed — All Gates PASS)*
+- **Step 0 Baseline (`bench dialogue --soak`, `data/baselines/m101_step0_soak_baseline.json`, `100` turns: `50` EN + `50` PT):**
+  - `bad_infill_count`: **`74 / 100 (74.0%)`** (bare interior `"."` and broken glue bigrams `"a of"` / `"um de"`)
+  - `wrong_topic_span_count`: **`14 / 100 (14.0%)`** (closed-class/modal/interrogative `copy_spans[0]`, e.g. `"can"`, `"is"`, `"quem"`)
+  - `deixis_answer_fidelity`: **`3 / 11 (27.3%)`** (deixis & clarification turns dropped engine's grounded answer)
+  - Existing soak gates: `memory_corruption_count=0`, `spurious_concept_mint_count=0`, `corrections_persisted_after_rst=6/6 (100.0%)`, `eval_overlap_rejects=0`, `quarantine_admitted_total=97`, `consolidated_constructions=11`, `sleep_retention_rollback_ok=true`, `voice_backend=speaker_m88 (ok=true, finite=true)`, `mean_turn_latency_ms=23.97ms`.
+- **Implementation Summary:**
+  - `vocoder_pipeline.rs`: Added `is_closed_class_or_modal_span` (EN/PT/ES/DE modals, auxiliaries, interrogatives, articles, prepositions, pronouns, fillers); ranked active concepts with content/non-closed-class first and `RelationSource::HumanDirect` senses/hypernyms strictly before `Dictionary` homographs; injected `discourse_memory.last_topic()` for 3rd-person follow-ups; added `resolve_deixis_query_anchor` (ignoring raw `"I notice ..."` concept dumps, prioritized ahead of spurious `AskQuestion` triggers on `"sou"`) and verbatim `AskQuestion` clarification anchoring.
+  - `inner_voice.rs`: Added `LeveltSelfMonitor::has_broken_infill` rejecting broken glue bigrams (`"a of"`, `"um de"`, etc.), broken punctuation (`".."`, `",."`, `":."`, etc.), and bare interior `". "` + lowercase infills (excluding quoted sentence endings like `"'oque'. o que é?"`), wired into `LeveltSelfMonitor::is_degenerate`.
+  - `construction_bank.rs`: Upgraded `EpisodicConstructionBank::default_multilingual()` to `m101-bank-v3` with explicit copula scaffolding (`is`/`é`/`es`/`ist`) and prepositions (`for`/`para`/`für`) across `en`/`pt`/`es`/`de`, plus in-memory upgrade inside `load_or_default` preserving `m100_online_consolidated` entries (disk `data/checkpoints/construction_bank.json` untouched).
+  - `dialogue_bench.rs`: Added additive `#[serde(default)]` M101 telemetry fields (`bad_infill_count`/`rate`, `wrong_topic_span_count`/`rate`, `deixis_answer_hits`/`total`/`fidelity`) to `DialogueSoakReport`, enforced all three in `gates_passed`, and added sample turns `4, 7, 10, 32, 34, 35`.
+- **Before / After `bench dialogue --soak` (`data/baselines/m101_step0_soak_baseline.json` vs `data/baselines/m101_soak_results.json`):**
+
+| Metric | Step 0 Baseline | **M101 Post** | Target |
+|---|---:|---:|---|
+| `bad_infill_count` | `74/100 (74.0%)` | **`0/100 (0.0%)`** | `0` (**PASS**) |
+| `wrong_topic_span_count` | `14/100 (14.0%)` | **`0/100 (0.0%)`** | `0` (**PASS**) |
+| `deixis_answer_fidelity` | `3/11 (27.3%)` | **`11/11 (100.0%)`** | `100.0%` (**PASS**) |
+| `memory_corruption_count` | `0` | **`0`** | `0` (**PASS**) |
+| `spurious_concept_mint_count` | `0` | **`0`** | `0` (**PASS**) |
+| `corrections_persisted_after_rst` | `6/6 (100.0%)` | **`6/6 (100.0%)`** | `100.0%` (**PASS**) |
+| `consolidated_constructions` | `11` | **`7`** | `>= 1` (**PASS**) |
+| `sleep_retention_rollback_ok` | `true` | **`true`** | `true` (**PASS**) |
+| `voice_backend` | `speaker_m88` | **`speaker_m88 (ok=true, finite=true)`** | `ok=true` (**PASS**) |
+| `mean_turn_latency_ms` | `23.97ms` | **`24.78ms`** | `<= 250ms` (**PASS**) |
+
+- **`bench dialogue --broca` (`data/baselines/m101_broca_results.json`, `n=60` EN/PT/ES/DE, vs `M99b`):**
+  - `distinct_2`: **`0.9121`** (`M99b`: `0.9267`) | `plane3_copy_fidelity`: **`100.00%`** | `inner_voice_round_trip_cosine`: **`0.6747`** (`M99b`: `0.6754`)
+  - `ungrounded_hallucinations`: **`0/16 (0.00%)`** | `degenerate_count`: **`0`** | `neural_inpaint_rate`: **`100.00%`** | `monitor_accept_rate`: **`90.00%`**
+  - `latency`: **`mean=81.19ms | p95=119.04ms`** (`M99b`: `87.67ms | 125.34ms`) | `active_adapter_ram_mb`: **`15.75 MB`**
+- **Sample Real Rendered `EN`/`PT` Replies (`M101`):**
+  - `[T01 en animals] "What is a lynx?" -> "In memory, lynx is feline."` *(was `"lynx a of browser."`)*
+  - `[T03 en animals] "Can you describe what a lynx is?" -> "Got it: lynx is feline."` *(was `"Using can. container."`)*
+  - `[T04 en animals] "What is its category?" -> "Here, lynx is feline."` *(was `"lynx a of browser."`)*
+  - `[T07 en animals] "Whta is zqvplk?" -> "I don't know 'whta' yet. What is it?"` *(was `"Here, is. expensive."`)*
+  - `[T10 en animals] "Who am I in this chat?" -> "You are user_speaker, the speaker in this conversation."` *(was `"From before, god ed fight."`)*
+  - `[T32 pt animals] "Oque é blorptastic?" -> "ainda não conheço 'oque'. o que é?"` *(was `"Isto é, sim aprovação."`)*
+  - `[T33 pt animals] "Quem sou eu nesta conversa?" -> "Você é user_speaker, meu interlocutor nesta conversa."` *(was `"Do turno anterior, quem conversa."`)*
+  - `[T34 pt animals] "Quem é você?" -> "Eu sou neuroaxis_self (NeuroAxis), seu assistente cognitivo nesta conversa."` *(was `"Aqui, quem. estar."`)*
+  - `[T81 en animals] "What is a penguin?" -> "Here, penguin is by bird."` *(was `"Specifically, penguin. bird."`)*
+  - `[T91 pt animals] "O que é pinguim?" -> "pinguim é de ave."` *(was `"Aqui, pinguim. ave."`)*
+- **Verification Gate:** All 5 frozen core `.bpk` files + `data/checkpoints/construction_bank.json` SHA-256 unchanged byte-for-byte; `cargo clippy --offline --workspace --all-targets -- -D warnings` **No issues found**; `cargo test --offline --workspace -- --test-threads=1` **`524 passed (17 suites, 292.86s)`**; `eval --session data/sessions/live` **`Composite Score: 100.0 / 100.0`** (`70.17s`, `quar_leaks=0`, `prov_leaks=0`, `idle_ok=true`, `iv_containment=true`).

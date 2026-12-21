@@ -1,4 +1,4 @@
-# `neuroaxis` Roadmap — Native Grounded Dialogue Track (`M97`–`M100`)
+# `neuroaxis` Roadmap — Native Grounded Dialogue Track (`M97`–`M104`)
 
 > **Token-Hygiene Companion to [`ROADMAP.md`](../ROADMAP.md):** Kept in its own file so `ROADMAP.md` stays lean. All contract rules from `ROADMAP.md` apply verbatim (`Step 0` pre-registered in `docs/JOURNAL.md`, `0` frozen `.bpk` writes unless promoted, eval-split isolation, `0` Idle/Sleep leaks, `eval --session data/sessions/live` `Composite 100.0`, 4 invariant tests, clippy `-D warnings`, no `unwrap`/`expect` in non-test code, additive `#[serde(default)]` schemas).
 >
@@ -13,7 +13,11 @@
 | `M97` | Dialogue state, lexical priming & uncertainty-gated repair | `DIALOGUE-1` | CPU-only *(M1 Pro ready)* |
 | `M98` | Neural Wernicke: multi-turn dialogue-act & span tagger | `DIALOGUE-2` | Light GPU *(M1 Pro / ROCm)* |
 | `M99` | Retrieve-and-inpaint Broca (`BD3-LM` v2 + construction bank + language adapters) | `DIALOGUE-3` | Heavy GPU *(Strix Halo `rocm-dev`)* |
-| `M100` | Online conversational consolidation & multi-turn soak | `DIALOGUE-4` | CPU-only |
+| `M100` | Online conversational consolidation & multi-turn soak | `DIALOGUE-4` | CPU-only *(done)* |
+| `M101` | Live reply polish: grounded answer anchoring, copula scaffolding & broken-infill rejection | `DIALOGUE-5` | CPU-only *(done)* |
+| `M102` | Topic-conditioned sense disambiguation | `DIALOGUE-6` | CPU-only |
+| `M103` | Multi-proposition preverbal discourse planner (`2`–`3` blocks) | `DIALOGUE-7` | CPU-only |
+| `M104` | Balanced multilingual (`PT`/`EN`/`ES`/`DE`) multi-relation Broca adapter retraining | `DIALOGUE-8` | Heavy GPU *(Strix Halo `rocm-dev`)* |
 
 ## Dependency DAG
 
@@ -26,6 +30,10 @@ flowchart TD
   M64["M64 Desktop60M TextVocoder (done)"] --> M99
   M99 --> M100["M100 online dialogue consolidation + soak"]
   M67["M67 provenance quarantine (done)"] --> M100
+  M100["M100 online consolidation + soak (done)"] --> M101["M101 live reply polish + copula scaffolding (done)"]
+  M101 --> M102["M102 topic-conditioned sense disambiguation"]
+  M102 --> M103["M103 multi-proposition planner (2-3 blocks)"]
+  M103 --> M104["M104 balanced multilingual Broca adapters"]
 ```
 
 ---
@@ -66,3 +74,45 @@ flowchart TD
 - **Scope:** Quarantine verified conversational turns (`M67`), consolidate high-utility phrasing skeletons into the Episodic Construction Bank during sleep under `SleepRetentionGate` (rollback on regression), and verify unified behavior across `chat`, `ui`, `mcp`, and voice (`M87`/`M88`).
 - **Verification gate:** `100`-turn live multi-topic `EN` + `PT` soak with `0` memory corruption, `0` spurious concept minting, persistent user corrections across restart, `0` frozen `.bpk` writes, `Composite 100.0`. **Verified (`D-096`):** `memory_corruption_count 0`, `spurious_concept_mint_count 0`, `corrections_persisted_after_rst 6/6 (100.0%)`, `eval_overlap_rejects 0`, `quarantine_admitted_total 96`, `consolidated_constructions 11`, `sleep_retention_rollback_ok true`, `voice_backend speaker_m88 (ok=true, finite=true)`, `mean_turn_latency_ms 24.60ms`, `0` frozen `.bpk` writes (+ `data/checkpoints/construction_bank.json` unchanged), `clippy -D warnings` clean, **`520 passed (17 suites)`**, `Composite 100.0`.
 - **Depends on:** `M99`, `M67` *(done)*. **Cost:** CPU only.
+
+---
+
+## Milestone 101 — Live Reply Polish: Grounded Answer Anchoring, Copula Scaffolding & Broken-Infill Rejection *(Completed `D-097` — `DIALOGUE-5`)*
+- **Why:** Real `M100` soak replies (`data/baselines/m100_soak_results.json`) surfaced three concrete CPU-fixable phrasing bugs: (1) closed-class/modal/interrogative tokens (`"can"`, `"quem"`) selected as `copy_spans[0]` (`"Can you describe what a lynx is?" -> "Using can. container."`); (2) deixis/clarification/QA turns ignoring the grounded answer already computed in `EmitConceptualResponse` / `AskQuestion` (`"Quem sou eu nesta conversa?" -> "Do turno anterior, quem conversa."`); and (3) tight `[MASK]` templates causing bare punctuation or broken glue bigrams (`"wolf a of canine."`, `"Specifically, penguin. bird."`).
+- **Step 0:** Snapshot the `M100` soak replies and measure `bad_infill_rate` (bare `"."` / `"a of"` / `"um de"`), `wrong_topic_span_rate` (closed-class or modal `copy_spans[0]`), and `deixis_answer_fidelity` on `bench dialogue --soak`. Pre-register target margins in `docs/JOURNAL.md`.
+- **Scope:**
+  - Filter closed-class, modal, and interrogative tokens out of `copy_spans[0]` in `build_live_vocoder_inputs` (`vocoder_pipeline.rs`), and prioritize `HumanDirect` / user-taught senses over background WordNet homographs when ranking candidate spans.
+  - Anchor deixis, clarification, and direct-QA turns directly to the grounded spans emitted in `EmitConceptualResponse` / `AskQuestion`.
+  - Add broken-infill rejection patterns (`"."` between subject/object, `"a of"`, `"um de"`) to `LeveltSelfMonitor` (`inner_voice.rs`).
+  - Upgrade `EpisodicConstructionBank` default templates (`construction_bank.rs`) with explicit copula scaffolding (`"{SLOT_0} is [MASK] {SLOT_1}."`, `"Na memória, {SLOT_0} é [MASK] {SLOT_1}."`, and matching `ES`/`DE` forms) so `BD3-LM` infilling never has to squeeze a full copula into 1–2 mask tokens.
+- **Verification gate:** `0` broken glue infills (`"."`, `"a of"`, `"um de"`) and `0` closed-class `copy_spans[0]` on `bench dialogue --soak`; deixis/clarification turns surface the engine's grounded answer; `M99b` `bench dialogue --broca` does not regress; `0` frozen `.bpk` writes; `Composite 100.0`; `clippy -D warnings` clean & workspace tests PASS. **Verified (`D-097`):** `bad_infill_count 74/100 (74.0%) -> 0/100 (0.0%)`, `wrong_topic_span_count 14/100 (14.0%) -> 0/100 (0.0%)`, `deixis_answer_fidelity 3/11 (27.3%) -> 11/11 (100.0%)`, `memory_corruption_count 0`, `spurious_concept_mint_count 0`, `corrections_persisted_after_rst 6/6 (100.0%)`, `consolidated_constructions 7`, `sleep_retention_rollback_ok true`, `voice_backend speaker_m88 (ok=true, finite=true)`, `mean_turn_latency_ms 24.78ms`, `broca` `d2=0.9121 fid=100.00% cos=0.6747 hall=0/16 deg=0 inp=100.00% acc=90.00% mean=81.19ms (p95=119.04ms)`, `0` frozen `.bpk` writes (+ `data/checkpoints/construction_bank.json` unchanged), `clippy -D warnings` clean, **`524 passed (17 suites)`**, `Composite 100.0`.
+- **Depends on:** `M100` *(done)*. **Cost:** CPU only, zero `.bpk` writes.
+
+## Milestone 102 — Topic-Conditioned Sense Disambiguation *(Planned — `DIALOGUE-6`)*
+- **Why:** Even with `HumanDirect` prioritization, polysemous nouns in `data/sessions/live` (`"lynx"` → *web browser* vs *feline*, `"bank"` → *river* vs *finance*) still fall back to global frequency/default sense order instead of the active conversation topic.
+- **Step 0:** Build a held-out multilingual homograph-in-context dialogue probe (disjoint from `WiC` dev and `M97`–`M100` suites) and record `M101` baseline `sense_accuracy`, plus current `WiC dev` (`57.21%`) and `multi-sense` (`58.95%`). Pre-register pass margins in `docs/JOURNAL.md`.
+- **Scope:**
+  - Maintain a decaying active-topic embedding in `DiscourseMemory` (`discourse.rs`) updated from grounded turn concepts and `ContextualTextEncoder` context.
+  - Bias `resolve_lexeme` candidate scoring in `AssociativeMemory` / `specialists.rs` / `vocoder_pipeline.rs` using cosine similarity between each sense's concept embedding + neighborhood and the active topic vector (keeping zero hardcoded word lists, Invariant 1).
+- **Verification gate:** Clears pre-registered homograph-in-context accuracy gain over `M101`; zero regression on `WiC dev`, `M97` `bench dialogue`, or `M100` soak (`spurious_concept_mint_count == 0`, `corrections_persisted == 100%`); `0` frozen `.bpk` writes; `Composite 100.0`; `clippy -D warnings` clean & workspace tests PASS.
+- **Depends on:** `M101`. **Cost:** CPU only, zero `.bpk` writes.
+
+## Milestone 103 — Multi-Proposition Preverbal Discourse Planner (`2`–`3` Blocks) *(Planned — `DIALOGUE-7`)*
+- **Why:** `TextVocoderPipeline` currently verbalizes only `1` subject + `1` object (`2` spans, single `B=16` block), limiting every turn to a single terse proposition instead of natural multi-clause explanations.
+- **Step 0:** Define a multi-fact dialogue explanation probe (`EN`/`PT`) measuring `propositions_expressed_per_turn`, `per_clause_plane3_fidelity`, `distinct_2`, `inner_voice_round_trip_cosine`, and turn latency against the `1`-block `M102` baseline. Pre-register pass margins and latency budget in `docs/JOURNAL.md`.
+- **Scope:**
+  - Add a lightweight deterministic/associative **preverbal proposition planner** selecting `2`–`3` non-redundant grounded propositions per turn (`[hypernym/definition, distinguishing relation/property, optional follow-up or clarification]`) ranked by workspace relevance and novelty.
+  - Decode `2`–`3` chained `B=16` `TextVocoder` blocks (`32`–`48` tokens total) using `EpisodicConstructionBank` skeletons conditioned on clause role, with per-clause `LeveltSelfMonitor` `Plane-3` fidelity verification and graceful single-block fallback when only one fact is known.
+  - Ensure `M88`/`M87` neural voice handles multi-sentence prosody cleanly (finite PCM, natural clause pacing).
+- **Verification gate:** Clears pre-registered `propositions_expressed_per_turn` and `distinct_2` gains over `M102`; `>= 98%` per-clause `Plane-3` fidelity; `0` ungrounded hallucinations; `<= 250 ms`/turn; `0` frozen `.bpk` writes; `Composite 100.0`; `clippy -D warnings` clean & workspace tests PASS.
+- **Depends on:** `M102`. **Cost:** CPU only, zero `.bpk` writes.
+
+## Milestone 104 — Balanced Multilingual (`PT`/`EN`/`ES`/`DE`) Multi-Relation Broca Adapter Retraining *(Planned — `DIALOGUE-8`)*
+- **Why:** In `M99`/`M99b`, `oasst1` supplied `4,552` EN turns but only `130` PT and `384` DE turns, leaving PT/DE adapters data-starved (and DE showed a slight dip vs no-adapter baseline on `bench dialogue --broca`). Training was also mostly single-turn rather than multi-relation discourse clauses.
+- **Step 0:** Audit permissive-licensed (`D-066`/`D-067`) multilingual dialogue/QA sources for `PT`/`DE`/`ES`/`EN` with strict eval-split dedup (`docs/DATA_LICENSES.md`) and benchmark the `M103` adapters on `bench dialogue --broca` (`per-lang distinct_2`, `round_trip_cosine`, `val_ppl`, and `multi-proposition` probe). Pre-register target per-lang gains in `docs/JOURNAL.md`.
+- **Scope:**
+  - Expand `vocoder_train.rs` training mixtures with balanced permissive `PT`/`ES`/`DE`/`EN` dialogue turns plus grounded multi-relation template-free verbalization examples (eval-deduped against `M97`–`M103` suites).
+  - Retrain the lazy-loaded per-language `TextVocoderLangAdapter` weights (`en`/`pt`/`es`/`de`, `<= 20 MB` FP32/lang) on `rocm-dev` against the frozen `B=16` `text_vocoder_512d.bpk` core.
+  - Promote only adapters that beat both the no-adapter baseline and `M99b` on their respective held-out language slice.
+- **Verification gate:** Every promoted language adapter beats the `M99b` and no-adapter baselines on held-out `distinct_2` / `round_trip_cosine` (eliminating the `DE` dip and lifting `PT` fluency); `>= 95%` `Plane-3` copy fidelity; `0` ungrounded hallucinations; `<= 20 MB` active adapter RAM/lang; `<= 250 ms`/turn; `0` frozen core `.bpk` writes; `Composite 100.0`; `clippy -D warnings` clean & workspace tests PASS.
+- **Depends on:** `M103`. **Cost:** ~15–45 min GPU (`rocm-dev` FP32/BF16); replaces only `text_vocoder_adapter_{en,pt,es,de}_512d.bpk`.

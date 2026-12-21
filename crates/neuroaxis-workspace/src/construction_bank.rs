@@ -18,6 +18,8 @@ use crate::discourse::DialogueAct;
 use crate::inner_voice::LeveltSelfMonitor;
 
 pub const DEFAULT_CONSTRUCTION_BANK_REL: &str = "data/checkpoints/construction_bank.json";
+pub const DEFAULT_CONSTRUCTION_BANK_VERSION: &str = "m101-bank-v3";
+pub const DEFAULT_CONSTRUCTION_SOURCE: &str = "m101_default";
 pub const LEARNED_CONSTRUCTION_SOURCE: &str = "m100_online_consolidated";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -191,50 +193,50 @@ impl EpisodicConstructionBank {
                 lang: lang.to_string(),
                 template: template.to_string(),
                 prototype_key: None,
-                source: "m99_default".to_string(),
+                source: DEFAULT_CONSTRUCTION_SOURCE.to_string(),
             });
         };
 
         // ---- ENGLISH (en) ----
         push("en_q_1", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "{SLOT_0} [MASK] [MASK] {SLOT_1}.");
+            "{SLOT_0} is [MASK] {SLOT_1}.");
         push("en_q_2", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "In memory, {SLOT_0} [MASK] {SLOT_1}.");
+            "In memory, {SLOT_0} is [MASK] {SLOT_1}.");
         push("en_q_3", DialogueAct::Query, AffectBucket::Positive, ConfidenceBucket::High, "en",
-            "I know {SLOT_0} [MASK] {SLOT_1}.");
+            "I know {SLOT_0} is [MASK] {SLOT_1}.");
         push("en_q_4", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::Medium, "en",
-            "Here, {SLOT_0} [MASK] {SLOT_1}.");
+            "Here, {SLOT_0} is [MASK] {SLOT_1}.");
         push("en_q_5", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "Specifically, {SLOT_0} [MASK] {SLOT_1}.");
+            "Specifically, {SLOT_0} is [MASK] {SLOT_1}.");
 
         push("en_a_1", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "Noted: {SLOT_0} [MASK] {SLOT_1}.");
+            "Noted: {SLOT_0} is [MASK] {SLOT_1}.");
         push("en_a_2", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "I see {SLOT_0} [MASK] {SLOT_1}.");
+            "I see {SLOT_0} is [MASK] {SLOT_1}.");
         push("en_a_3", DialogueAct::Assert, AffectBucket::Positive, ConfidenceBucket::High, "en",
-            "Right, {SLOT_0} [MASK] {SLOT_1}.");
+            "Right, {SLOT_0} is [MASK] {SLOT_1}.");
 
         push("en_t_1", DialogueAct::Teach, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "Learned: {SLOT_0} [MASK] {SLOT_1}.");
+            "Learned: {SLOT_0} is [MASK] {SLOT_1}.");
         push("en_t_2", DialogueAct::Teach, AffectBucket::Positive, ConfidenceBucket::High, "en",
-            "Thanks, saving {SLOT_0} [MASK] {SLOT_1}.");
+            "Thanks, saving {SLOT_0} as [MASK] {SLOT_1}.");
 
         push("en_lc_1", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "Using {SLOT_0} [MASK] {SLOT_1}.");
+            "Using {SLOT_0} for [MASK] {SLOT_1}.");
         push("en_lc_2", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "Got it: {SLOT_0} [MASK] {SLOT_1}.");
+            "Got it: {SLOT_0} is [MASK] {SLOT_1}.");
 
         push("en_fc_1", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "Updated: {SLOT_0} [MASK] {SLOT_1}.");
+            "Updated: {SLOT_0} is [MASK] {SLOT_1}.");
         push("en_fc_2", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "Revised: {SLOT_0} [MASK] {SLOT_1}.");
+            "Revised: {SLOT_0} is [MASK] {SLOT_1}.");
 
         push("en_fu_1", DialogueAct::FollowUp, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "Next, {SLOT_0} [MASK] {SLOT_1}.");
+            "Next, {SLOT_0} is [MASK] {SLOT_1}.");
         push("en_fu_2", DialogueAct::FollowUp, AffectBucket::Positive, ConfidenceBucket::High, "en",
-            "Also, {SLOT_0} [MASK] {SLOT_1}.");
+            "Also, {SLOT_0} is [MASK] {SLOT_1}.");
         push("en_fu_3", DialogueAct::FollowUp, AffectBucket::Neutral, ConfidenceBucket::Medium, "en",
-            "From before, {SLOT_0} [MASK] {SLOT_1}.");
+            "From before, {SLOT_0} is [MASK] {SLOT_1}.");
 
         push("en_cl_1", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "en",
             "Unsure about {SLOT_0}; [MASK] [MASK]?");
@@ -242,50 +244,50 @@ impl EpisodicConstructionBank {
             "Need context on {SLOT_0}. [MASK]?");
 
         push("en_ak_1", DialogueAct::Acknowledge, AffectBucket::Positive, ConfidenceBucket::High, "en",
-            "Confirmed: {SLOT_0} [MASK] {SLOT_1}.");
+            "Confirmed: {SLOT_0} is [MASK] {SLOT_1}.");
         push("en_ak_2", DialogueAct::Acknowledge, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "Saved {SLOT_0} [MASK] {SLOT_1}.");
+            "Saved: {SLOT_0} is [MASK] {SLOT_1}.");
 
         // ---- PORTUGUESE (pt) ----
         push("pt_q_1", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "{SLOT_0} [MASK] [MASK] {SLOT_1}.");
+            "{SLOT_0} é [MASK] {SLOT_1}.");
         push("pt_q_2", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "Na memória, {SLOT_0} [MASK] {SLOT_1}.");
+            "Na memória, {SLOT_0} é [MASK] {SLOT_1}.");
         push("pt_q_3", DialogueAct::Query, AffectBucket::Positive, ConfidenceBucket::High, "pt",
-            "Sei que {SLOT_0} [MASK] {SLOT_1}.");
+            "Sei que {SLOT_0} é [MASK] {SLOT_1}.");
         push("pt_q_4", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::Medium, "pt",
-            "Aqui, {SLOT_0} [MASK] {SLOT_1}.");
+            "Aqui, {SLOT_0} é [MASK] {SLOT_1}.");
         push("pt_q_5", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "Isto é, {SLOT_0} [MASK] {SLOT_1}.");
+            "Isto é, {SLOT_0} é [MASK] {SLOT_1}.");
 
         push("pt_a_1", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "Anotado: {SLOT_0} [MASK] {SLOT_1}.");
+            "Anotado: {SLOT_0} é [MASK] {SLOT_1}.");
         push("pt_a_2", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "Vejo {SLOT_0} [MASK] {SLOT_1}.");
+            "Vejo que {SLOT_0} é [MASK] {SLOT_1}.");
         push("pt_a_3", DialogueAct::Assert, AffectBucket::Positive, ConfidenceBucket::High, "pt",
-            "Certo, {SLOT_0} [MASK] {SLOT_1}.");
+            "Certo, {SLOT_0} é [MASK] {SLOT_1}.");
 
         push("pt_t_1", DialogueAct::Teach, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "Aprendido: {SLOT_0} [MASK] {SLOT_1}.");
+            "Aprendido: {SLOT_0} é [MASK] {SLOT_1}.");
         push("pt_t_2", DialogueAct::Teach, AffectBucket::Positive, ConfidenceBucket::High, "pt",
-            "Ok, salvo {SLOT_0} [MASK] {SLOT_1}.");
+            "Ok, salvo {SLOT_0} como [MASK] {SLOT_1}.");
 
         push("pt_lc_1", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "Usarei {SLOT_0} [MASK] {SLOT_1}.");
+            "Usarei {SLOT_0} para [MASK] {SLOT_1}.");
         push("pt_lc_2", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "Certo: {SLOT_0} [MASK] {SLOT_1}.");
+            "Certo: {SLOT_0} é [MASK] {SLOT_1}.");
 
         push("pt_fc_1", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "Atualizado: {SLOT_0} [MASK] {SLOT_1}.");
+            "Atualizado: {SLOT_0} é [MASK] {SLOT_1}.");
         push("pt_fc_2", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "Corrigido: {SLOT_0} [MASK] {SLOT_1}.");
+            "Corrigido: {SLOT_0} é [MASK] {SLOT_1}.");
 
         push("pt_fu_1", DialogueAct::FollowUp, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "Seguindo, {SLOT_0} [MASK] {SLOT_1}.");
+            "Seguindo, {SLOT_0} é [MASK] {SLOT_1}.");
         push("pt_fu_2", DialogueAct::FollowUp, AffectBucket::Positive, ConfidenceBucket::High, "pt",
-            "Além disso, {SLOT_0} [MASK] {SLOT_1}.");
+            "Além disso, {SLOT_0} é [MASK] {SLOT_1}.");
         push("pt_fu_3", DialogueAct::FollowUp, AffectBucket::Neutral, ConfidenceBucket::Medium, "pt",
-            "Do turno anterior, {SLOT_0} [MASK] {SLOT_1}.");
+            "Do turno anterior, {SLOT_0} é [MASK] {SLOT_1}.");
 
         push("pt_cl_1", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "pt",
             "Dúvida em {SLOT_0}; [MASK] [MASK]?");
@@ -293,42 +295,42 @@ impl EpisodicConstructionBank {
             "Falta contexto: {SLOT_0}. [MASK]?");
 
         push("pt_ak_1", DialogueAct::Acknowledge, AffectBucket::Positive, ConfidenceBucket::High, "pt",
-            "Confirmado: {SLOT_0} [MASK] {SLOT_1}.");
+            "Confirmado: {SLOT_0} é [MASK] {SLOT_1}.");
         push("pt_ak_2", DialogueAct::Acknowledge, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "Salvo {SLOT_0} [MASK] {SLOT_1}.");
+            "Salvo: {SLOT_0} é [MASK] {SLOT_1}.");
 
         // ---- SPANISH (es) ----
         push("es_q_1", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "es",
-            "{SLOT_0} [MASK] [MASK] {SLOT_1}.");
+            "{SLOT_0} es [MASK] {SLOT_1}.");
         push("es_q_2", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "es",
-            "En memoria, {SLOT_0} [MASK] {SLOT_1}.");
+            "En memoria, {SLOT_0} es [MASK] {SLOT_1}.");
         push("es_q_3", DialogueAct::Query, AffectBucket::Positive, ConfidenceBucket::High, "es",
-            "Sé que {SLOT_0} [MASK] {SLOT_1}.");
+            "Sé que {SLOT_0} es [MASK] {SLOT_1}.");
         push("es_q_4", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::Medium, "es",
-            "Aquí, {SLOT_0} [MASK] {SLOT_1}.");
+            "Aquí, {SLOT_0} es [MASK] {SLOT_1}.");
 
         push("es_a_1", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "es",
-            "Anotado: {SLOT_0} [MASK] {SLOT_1}.");
+            "Anotado: {SLOT_0} es [MASK] {SLOT_1}.");
         push("es_a_2", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "es",
-            "Veo {SLOT_0} [MASK] {SLOT_1}.");
+            "Veo que {SLOT_0} es [MASK] {SLOT_1}.");
 
         push("es_t_1", DialogueAct::Teach, AffectBucket::Neutral, ConfidenceBucket::High, "es",
-            "Aprendido: {SLOT_0} [MASK] {SLOT_1}.");
+            "Aprendido: {SLOT_0} es [MASK] {SLOT_1}.");
 
         push("es_lc_1", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "es",
-            "Usaré {SLOT_0} [MASK] {SLOT_1}.");
+            "Usaré {SLOT_0} para [MASK] {SLOT_1}.");
         push("es_lc_2", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "es",
-            "Vale: {SLOT_0} [MASK] {SLOT_1}.");
+            "Vale: {SLOT_0} es [MASK] {SLOT_1}.");
 
         push("es_fc_1", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "es",
-            "Actualizado: {SLOT_0} [MASK] {SLOT_1}.");
+            "Actualizado: {SLOT_0} es [MASK] {SLOT_1}.");
         push("es_fc_2", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "es",
-            "Corregido: {SLOT_0} [MASK] {SLOT_1}.");
+            "Corregido: {SLOT_0} es [MASK] {SLOT_1}.");
 
         push("es_fu_1", DialogueAct::FollowUp, AffectBucket::Neutral, ConfidenceBucket::High, "es",
-            "Siguiendo, {SLOT_0} [MASK] {SLOT_1}.");
+            "Siguiendo, {SLOT_0} es [MASK] {SLOT_1}.");
         push("es_fu_2", DialogueAct::FollowUp, AffectBucket::Positive, ConfidenceBucket::High, "es",
-            "Además, {SLOT_0} [MASK] {SLOT_1}.");
+            "Además, {SLOT_0} es [MASK] {SLOT_1}.");
 
         push("es_cl_1", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "es",
             "Duda sobre {SLOT_0}; [MASK] [MASK]?");
@@ -336,42 +338,42 @@ impl EpisodicConstructionBank {
             "Falta contexto: {SLOT_0}. [MASK]?");
 
         push("es_ak_1", DialogueAct::Acknowledge, AffectBucket::Positive, ConfidenceBucket::High, "es",
-            "Confirmado: {SLOT_0} [MASK] {SLOT_1}.");
+            "Confirmado: {SLOT_0} es [MASK] {SLOT_1}.");
         push("es_ak_2", DialogueAct::Acknowledge, AffectBucket::Neutral, ConfidenceBucket::High, "es",
-            "Guardado {SLOT_0} [MASK] {SLOT_1}.");
+            "Guardado: {SLOT_0} es [MASK] {SLOT_1}.");
 
         // ---- GERMAN (de) ----
         push("de_q_1", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "de",
-            "{SLOT_0} [MASK] [MASK] {SLOT_1}.");
+            "{SLOT_0} ist [MASK] {SLOT_1}.");
         push("de_q_2", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "de",
-            "Im Gedächtnis: {SLOT_0} [MASK] {SLOT_1}.");
+            "Im Gedächtnis ist {SLOT_0} [MASK] {SLOT_1}.");
         push("de_q_3", DialogueAct::Query, AffectBucket::Positive, ConfidenceBucket::High, "de",
-            "Ich weiß, {SLOT_0} [MASK] {SLOT_1}.");
+            "Ich weiß, {SLOT_0} ist [MASK] {SLOT_1}.");
         push("de_q_4", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::Medium, "de",
-            "Hier gilt: {SLOT_0} [MASK] {SLOT_1}.");
+            "Hier ist {SLOT_0} [MASK] {SLOT_1}.");
 
         push("de_a_1", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "de",
-            "Vermerkt: {SLOT_0} [MASK] {SLOT_1}.");
+            "Vermerkt: {SLOT_0} ist [MASK] {SLOT_1}.");
         push("de_a_2", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "de",
-            "Notiert: {SLOT_0} [MASK] {SLOT_1}.");
+            "Notiert: {SLOT_0} ist [MASK] {SLOT_1}.");
 
         push("de_t_1", DialogueAct::Teach, AffectBucket::Neutral, ConfidenceBucket::High, "de",
-            "Gelernt: {SLOT_0} [MASK] {SLOT_1}.");
+            "Gelernt: {SLOT_0} ist [MASK] {SLOT_1}.");
 
         push("de_lc_1", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "de",
-            "Nutze {SLOT_0} [MASK] {SLOT_1}.");
+            "Nutze {SLOT_0} für [MASK] {SLOT_1}.");
         push("de_lc_2", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "de",
-            "Verstanden: {SLOT_0} [MASK] {SLOT_1}.");
+            "Verstanden: {SLOT_0} ist [MASK] {SLOT_1}.");
 
         push("de_fc_1", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "de",
-            "Aktualisiert: {SLOT_0} [MASK] {SLOT_1}.");
+            "Aktualisiert: {SLOT_0} ist [MASK] {SLOT_1}.");
         push("de_fc_2", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "de",
-            "Korrigiert: {SLOT_0} [MASK] {SLOT_1}.");
+            "Korrigiert: {SLOT_0} ist [MASK] {SLOT_1}.");
 
         push("de_fu_1", DialogueAct::FollowUp, AffectBucket::Neutral, ConfidenceBucket::High, "de",
-            "Weiter: {SLOT_0} [MASK] {SLOT_1}.");
+            "Weiter: {SLOT_0} ist [MASK] {SLOT_1}.");
         push("de_fu_2", DialogueAct::FollowUp, AffectBucket::Positive, ConfidenceBucket::High, "de",
-            "Zudem {SLOT_0} [MASK] {SLOT_1}.");
+            "Zudem ist {SLOT_0} [MASK] {SLOT_1}.");
 
         push("de_cl_1", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "de",
             "Unsicher bei {SLOT_0}; [MASK] [MASK]?");
@@ -379,12 +381,12 @@ impl EpisodicConstructionBank {
             "Mehr Kontext zu {SLOT_0}. [MASK]?");
 
         push("de_ak_1", DialogueAct::Acknowledge, AffectBucket::Positive, ConfidenceBucket::High, "de",
-            "Bestätigt: {SLOT_0} [MASK] {SLOT_1}.");
+            "Bestätigt: {SLOT_0} ist [MASK] {SLOT_1}.");
         push("de_ak_2", DialogueAct::Acknowledge, AffectBucket::Neutral, ConfidenceBucket::High, "de",
-            "Gespeichert: {SLOT_0} [MASK] {SLOT_1}.");
+            "Gespeichert: {SLOT_0} ist [MASK] {SLOT_1}.");
 
         Self {
-            version: "m99b-bank-v2".to_string(),
+            version: DEFAULT_CONSTRUCTION_BANK_VERSION.to_string(),
             entries,
             quarantine: Vec::new(),
             recent_ids: Vec::new(),
@@ -999,6 +1001,21 @@ impl EpisodicConstructionBank {
         } else {
             Self::default_multilingual()
         };
+        // In-memory upgrade of legacy bank versions while keeping disk files untouched (`M101`).
+        if bank.version != DEFAULT_CONSTRUCTION_BANK_VERSION {
+            let learned: Vec<ConstructionEntry> = bank
+                .entries
+                .into_iter()
+                .filter(|e| e.source == LEARNED_CONSTRUCTION_SOURCE)
+                .collect();
+            let mut upgraded = Self::default_multilingual();
+            upgraded.entries.extend(learned);
+            upgraded.quarantine = bank.quarantine;
+            upgraded.recent_ids = bank.recent_ids;
+            upgraded.eval_exclusion_hashes = bank.eval_exclusion_hashes;
+            upgraded.eval_overlap_rejects = bank.eval_overlap_rejects;
+            bank = upgraded;
+        }
         bank.load_default_eval_exclusions();
         bank
     }
@@ -1209,5 +1226,64 @@ mod tests {
             .iter()
             .any(|e| e.source == LEARNED_CONSTRUCTION_SOURCE
                 && e.template == "Clearly {SLOT_0} is a {SLOT_1}."));
+    }
+
+    #[test]
+    fn m101_copula_scaffolding_and_legacy_upgrade_preserves_learned() {
+        let bank = EpisodicConstructionBank::default_multilingual();
+        assert_eq!(bank.version, DEFAULT_CONSTRUCTION_BANK_VERSION);
+        for lang in ["en", "pt", "es", "de"] {
+            let expected_copula = match lang {
+                "en" => " is ",
+                "pt" => " é ",
+                "es" => " es ",
+                _ => " ist ",
+            };
+            let q = bank
+                .entries
+                .iter()
+                .find(|e| e.lang == lang && e.act == DialogueAct::Query)
+                .expect("query entry");
+            assert!(
+                q.template.contains(expected_copula),
+                "expected copula {expected_copula:?} in {lang} template {:?}",
+                q.template
+            );
+        }
+
+        // Write a legacy v2 bank with one m100 learned entry and verify in-memory upgrade.
+        let tmp = std::env::temp_dir().join(format!(
+            "neuroaxis_m101_bank_upgrade_{}.json",
+            std::process::id()
+        ));
+        let mut legacy = EpisodicConstructionBank::default_multilingual();
+        legacy.version = "m99b-bank-v2".to_string();
+        legacy.entries.retain(|e| e.lang == "en");
+        for e in &mut legacy.entries {
+            e.source = "m99_default".to_string();
+            e.template = "{SLOT_0} [MASK] {SLOT_1}.".to_string();
+        }
+        legacy.entries.push(ConstructionEntry {
+            id: "learned_custom".to_string(),
+            act: DialogueAct::Query,
+            affect: AffectBucket::Neutral,
+            confidence: ConfidenceBucket::High,
+            lang: "en".to_string(),
+            template: "Remember: {SLOT_0} is {SLOT_1}.".to_string(),
+            prototype_key: None,
+            source: LEARNED_CONSTRUCTION_SOURCE.to_string(),
+        });
+        legacy.save_json(&tmp).expect("save legacy");
+        let upgraded = EpisodicConstructionBank::load_or_default(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(upgraded.version, DEFAULT_CONSTRUCTION_BANK_VERSION);
+        assert!(upgraded
+            .entries
+            .iter()
+            .any(|e| e.id == "learned_custom" && e.source == LEARNED_CONSTRUCTION_SOURCE));
+        assert!(upgraded
+            .entries
+            .iter()
+            .any(|e| e.id == "pt_q_2" && e.template.contains(" é ")));
     }
 }

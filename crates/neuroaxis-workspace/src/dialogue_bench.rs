@@ -2020,6 +2020,20 @@ pub struct DialogueSoakReport {
     pub voice_m87_m88_ok: bool,
     pub voice_sample_finite: bool,
     pub mean_turn_latency_ms: f32,
+    #[serde(default)]
+    pub bad_infill_count: usize,
+    #[serde(default)]
+    pub bad_infill_rate: f32,
+    #[serde(default)]
+    pub wrong_topic_span_count: usize,
+    #[serde(default)]
+    pub wrong_topic_span_rate: f32,
+    #[serde(default)]
+    pub deixis_answer_hits: usize,
+    #[serde(default)]
+    pub deixis_answer_total: usize,
+    #[serde(default)]
+    pub deixis_answer_fidelity: f32,
     pub sample_replies: Vec<SoakSampleReply>,
     pub gates_passed: bool,
 }
@@ -2179,8 +2193,14 @@ pub fn run_dialogue_soak_bench(
     let mut sleep_cycles_run = 0usize;
     let mut sleep_retention_rollback_verified = false;
     let mut total_latency_ms = 0.0f32;
+    let mut bad_infill_count = 0usize;
+    let mut wrong_topic_span_count = 0usize;
+    let mut deixis_answer_hits = 0usize;
+    let mut deixis_answer_total = 0usize;
     let mut sample_replies = Vec::new();
-    let sample_turn_ids = [1usize, 3, 6, 9, 26, 31, 33, 40, 55, 68, 79, 81, 82, 91, 92];
+    let sample_turn_ids = [
+        1usize, 3, 4, 6, 7, 9, 10, 26, 31, 32, 33, 34, 35, 40, 55, 68, 79, 81, 82, 91, 92,
+    ];
 
     let mut en_turns = 0usize;
     let mut pt_turns = 0usize;
@@ -2231,6 +2251,15 @@ pub fn run_dialogue_soak_bench(
             context_state: engine.context_state().to_vec(),
             memory_stats: neuroaxis_core::RuntimeMemoryStats::default(),
         };
+        let (_slots_diag, _keys_diag, copy_spans_diag) =
+            crate::vocoder_pipeline::build_live_vocoder_inputs(
+                &engine,
+                &thought,
+                engine.workspace_summary(),
+            );
+        let first_span_is_closed_class = copy_spans_diag
+            .first()
+            .is_some_and(|s| crate::vocoder_pipeline::is_closed_class_or_modal_span(s));
         let (reply_text, source_label) = match vocoder.synthesize_thought_with_engine(&thought, &engine) {
             Some(out) => {
                 if let Some(meta) = vocoder.take_last_verified_reply() {
@@ -2282,6 +2311,58 @@ pub fn run_dialogue_soak_bench(
                 (fallback, "Action".to_string())
             }
         };
+
+        let has_broken = crate::inner_voice::LeveltSelfMonitor::has_broken_infill(&reply_text);
+        if has_broken {
+            bad_infill_count += 1;
+        }
+        if source_label != "AskQuestion" && first_span_is_closed_class {
+            wrong_topic_span_count += 1;
+        }
+        let ask_question_opt = tel.actions.iter().find_map(|a| match a {
+            CognitiveAction::AskQuestion { target, question, .. } if !question.trim().is_empty() => {
+                Some((*target, question.as_str()))
+            }
+            _ => None,
+        });
+        let is_deixis_turn = matches!(turn.id, 4 | 10 | 33 | 34 | 35);
+        if ask_question_opt.is_some() || is_deixis_turn {
+            deixis_answer_total += 1;
+            let r_low = reply_text.to_lowercase();
+            let hit = if matches!(turn.id, 10 | 33) {
+                // 1st-person deixis query: must ground speaker identity/role, not echo "quem"/"who".
+                !has_broken
+                    && !first_span_is_closed_class
+                    && (r_low.contains("user_speaker")
+                        || r_low.contains("speaker")
+                        || r_low.contains("interlocutor")
+                        || r_low.contains("falante")
+                        || r_low.contains("usuário")
+                        || r_low.contains("usuario")
+                        || r_low.contains("you are")
+                        || r_low.contains("você é"))
+            } else if turn.id == 34 {
+                // 2nd-person deixis query: must ground self_agent identity.
+                !has_broken
+                    && !first_span_is_closed_class
+                    && (r_low.contains("neuroaxis")
+                        || r_low.contains("self")
+                        || r_low.contains("eu sou")
+                        || r_low.contains("i am"))
+            } else if let Some((target_cid, q_text)) = ask_question_opt {
+                let target_lbl = engine.memory().label_for(target_cid, &lang).to_lowercase();
+                let q_low = q_text.trim().to_lowercase();
+                !has_broken
+                    && (r_low.contains(&q_low)
+                        || (!target_lbl.is_empty() && r_low.contains(&target_lbl)))
+            } else {
+                // 3rd-person follow-up (turns 4, 35): must not use closed-class copy_spans[0] or break infill.
+                !has_broken && !first_span_is_closed_class && !reply_text.trim().is_empty()
+            };
+            if hit {
+                deixis_answer_hits += 1;
+            }
+        }
 
         if sample_turn_ids.contains(&turn.id) {
             sample_replies.push(SoakSampleReply {
@@ -2402,6 +2483,21 @@ pub fn run_dialogue_soak_bench(
     } else {
         total_latency_ms / suite.turns.len() as f32
     };
+    let bad_infill_rate = if suite.turns.is_empty() {
+        0.0
+    } else {
+        bad_infill_count as f32 / suite.turns.len() as f32
+    };
+    let wrong_topic_span_rate = if suite.turns.is_empty() {
+        0.0
+    } else {
+        wrong_topic_span_count as f32 / suite.turns.len() as f32
+    };
+    let deixis_answer_fidelity = if deixis_answer_total == 0 {
+        1.0
+    } else {
+        deixis_answer_hits as f32 / deixis_answer_total as f32
+    };
 
     let gates_passed = memory_corruption_count == 0
         && spurious_concept_mint_count == 0
@@ -2409,7 +2505,10 @@ pub fn run_dialogue_soak_bench(
         && eval_overlap_leaks == 0
         && consolidated_constructions >= 1
         && sleep_retention_rollback_verified
-        && voice_m87_m88_ok;
+        && voice_m87_m88_ok
+        && bad_infill_count == 0
+        && wrong_topic_span_count == 0
+        && deixis_answer_hits == deixis_answer_total;
 
     let _ = fs::remove_dir_all(&tmp_dir);
 
@@ -2432,6 +2531,13 @@ pub fn run_dialogue_soak_bench(
         voice_m87_m88_ok,
         voice_sample_finite,
         mean_turn_latency_ms,
+        bad_infill_count,
+        bad_infill_rate,
+        wrong_topic_span_count,
+        wrong_topic_span_rate,
+        deixis_answer_hits,
+        deixis_answer_total,
+        deixis_answer_fidelity,
         sample_replies,
         gates_passed,
     })
@@ -2458,6 +2564,22 @@ pub fn print_dialogue_soak_report(r: &DialogueSoakReport) {
         r.voice_backend, r.voice_m87_m88_ok, r.voice_sample_finite
     );
     println!("  mean_turn_latency_ms:             {:.2}ms", r.mean_turn_latency_ms);
+    println!(
+        "  bad_infill_count:                 {} ({:.1}%)",
+        r.bad_infill_count,
+        r.bad_infill_rate * 100.0
+    );
+    println!(
+        "  wrong_topic_span_count:           {} ({:.1}%)",
+        r.wrong_topic_span_count,
+        r.wrong_topic_span_rate * 100.0
+    );
+    println!(
+        "  deixis_answer_fidelity:           {}/{} ({:.1}%)",
+        r.deixis_answer_hits,
+        r.deixis_answer_total,
+        r.deixis_answer_fidelity * 100.0
+    );
     println!("  GATES_PASSED:                     {}", r.gates_passed);
     println!("--- Sample Rendered EN/PT Replies ---");
     for s in &r.sample_replies {
