@@ -15,12 +15,7 @@
 - **Host & GPU:** Immutable Linux (Bazzite / Fedora Kinoite, no `/opt/rocm`); `AMD Radeon 8060S (RADV STRIX_HALO)` via Vulkan + `burn` (`wgpu` backend; CPU tests use `flex`).
 - **Unified Memory Topology (CRITICAL):** **32 GiB VRAM** (+ 15.5 GiB GTT) and **30 GiB CPU RAM** (zram swap).
   - **Keep `[build] jobs = 4`** in `.cargo/config.toml`; **never** enable global `[profile.dev.package."*"] opt-level = 2` (only targeted hot CPU math crates in `Cargo.toml`, with `debug = 0` on deps).
-  - **Mandatory cgroup v2 Memory Wall:** Run every `cargo` build/test/binary inside a capped user scope, always pass `--offline` (no unapproved new deps), use `--test-threads=1` for tests, and **never run concurrent Cargo builds**:
-    ```bash
-    scargo() {
-      systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo "$@"
-    }
-    ```
+  - Always pass `--offline` (no unapproved new deps), use `cargo nextest run --offline --workspace` for fast parallel tests (falling back to `cargo test --offline --workspace` if needed), and **never run concurrent Cargo builds**.
   - Store heavy tensors/matrices in `burn` GPU VRAM rather than duplicating large `Vec<f32>` buffers on CPU heap.
 - **`rocm-dev` GPU Jobs & Orphan Cleanup (`PidMode: host`):** `distrobox enter rocm-dev` shares the host PID namespace, so cancelling an agent command can leave the inner `neuroaxis-cli` process alive hogging 100% GPU. Before launching any `rocm-dev` GPU training/eval job (and immediately after any cancelled/timed-out run), check and terminate any stray job from the host:
   ```bash
@@ -54,22 +49,18 @@
 ## Standard Verification Shortcuts
 
 ```bash
-scargo() {
-  systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo "$@"
-}
-
 # Required before finishing code changes
-scargo clippy --offline --workspace --all-targets -- -D warnings
-scargo test --offline --workspace -- --test-threads=1
+cargo clippy --offline --workspace --all-targets -- -D warnings
+cargo nextest run --offline --workspace
 
 # Full leak-free benchmark suite on the live mind (add --compare <baseline.json> for A/B deltas)
-scargo run --release --offline -p neuroaxis-cli -- eval --session data/sessions/live
+cargo run --release --offline -p neuroaxis-cli -- eval --session data/sessions/live
 
 # Common diagnostics & live entrypoints (see `neuroaxis-cli --help` for full list)
-scargo run --offline -p neuroaxis-cli -- doctor
-scargo run --release --offline -p neuroaxis-cli -- curriculum-demo --items-per-source 10
-scargo run --release --offline -p neuroaxis-cli -- ui          # zero-GPU web cockpit
-scargo run --release --offline -p neuroaxis-inspector -- --smoke-test
+cargo run --offline -p neuroaxis-cli -- doctor
+cargo run --release --offline -p neuroaxis-cli -- curriculum-demo --items-per-source 10
+cargo run --release --offline -p neuroaxis-cli -- ui          # zero-GPU web cockpit
+cargo run --release --offline -p neuroaxis-inspector -- --smoke-test
 ```
 
 Changes to the neural workspace or cognitive engine must continue passing the 4 end-to-end invariant tests in `cargo test`: `idle_stream_stability_1000_epochs`, `jepa_predictive_training_decreases_loss`, `zero_shot_location_induction_from_syntax`, and `cross_lingual_portuguese_binding`.
