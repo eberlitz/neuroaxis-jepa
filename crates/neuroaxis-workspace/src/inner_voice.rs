@@ -530,10 +530,35 @@ impl LeveltSelfMonitor {
         ctx_enc: Option<&neuroaxis_grounding::ContextualTextEncoder>,
         device: &burn::prelude::Device,
     ) -> LeveltMonitorDecision {
+        self.select_best_draft_with_lookup(
+            candidates,
+            copy_spans,
+            forbidden_terms,
+            preverbal_plan,
+            ctx_enc,
+            |_| None,
+            device,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_best_draft_with_lookup<'a, F>(
+        &self,
+        candidates: &[String],
+        copy_spans: &[String],
+        forbidden_terms: &[String],
+        preverbal_plan: Option<&[f32]>,
+        ctx_enc: Option<&neuroaxis_grounding::ContextualTextEncoder>,
+        lookup: F,
+        device: &burn::prelude::Device,
+    ) -> LeveltMonitorDecision
+    where
+        F: Fn(&str) -> Option<&'a [f32]>,
+    {
         // Batch-encode candidates once when ContextualTextEncoder is available.
         let encoded: Option<Vec<Vec<f32>>> = match (ctx_enc, preverbal_plan) {
             (Some(enc), Some(plan)) if !candidates.is_empty() && l2_norm(plan) > 1e-6 => enc
-                .encode_sentences_with_lookup(candidates, |_| None, device)
+                .encode_sentences_with_lookup(candidates, lookup, device)
                 .ok(),
             _ => None,
         };

@@ -6,7 +6,7 @@
 //! where `{SLOT_k}` tokens map to locked `Plane-3` copy tokens (`BPE_COPY_BASE_ID + k`) and
 //! `[MASK]` tokens mark open infilling holes for neural realization.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -15,8 +15,10 @@ use neuroaxis_grounding::{BPE_COPY_BASE_ID, BPE_MASK_ID, BPE_PAD_ID, ByteBpeToke
 use serde::{Deserialize, Serialize};
 
 use crate::discourse::DialogueAct;
+use crate::inner_voice::LeveltSelfMonitor;
 
 pub const DEFAULT_CONSTRUCTION_BANK_REL: &str = "data/checkpoints/construction_bank.json";
+pub const LEARNED_CONSTRUCTION_SOURCE: &str = "m100_online_consolidated";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AffectBucket {
@@ -71,12 +73,76 @@ pub struct ConstructionEntry {
     pub source: String,
 }
 
+/// Pre-registered `M100` (`D-096`) quarantine admission and sleep consolidation thresholds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationalConsolidationConfig {
+    pub min_corroboration_count: u32,
+    pub min_round_trip_cosine: f32,
+    pub min_plane3_fidelity: f32,
+    pub max_quarantine_entries: usize,
+    pub max_learned_constructions: usize,
+    pub quarantine_ttl_sleeps: u32,
+}
+
+impl Default for ConversationalConsolidationConfig {
+    fn default() -> Self {
+        Self {
+            min_corroboration_count: 2,
+            min_round_trip_cosine: 0.55,
+            min_plane3_fidelity: 1.0,
+            max_quarantine_entries: 128,
+            max_learned_constructions: 128,
+            quarantine_ttl_sleeps: 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuarantinedConstruction {
+    pub skeleton_key: String,
+    pub act: DialogueAct,
+    pub affect: AffectBucket,
+    pub confidence: ConfidenceBucket,
+    pub lang: String,
+    pub template: String,
+    pub corroborations: u32,
+    pub mean_round_trip_cosine: f32,
+    pub mean_fidelity: f32,
+    pub first_epoch: u64,
+    pub last_epoch: u64,
+    pub sleep_age: u32,
+    pub provenance: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuarantineAdmissionResult {
+    Admitted { corroborations: u32 },
+    RejectedProvenance,
+    RejectedEvalOverlap,
+    RejectedQuality(&'static str),
+    RejectedSkeleton,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConstructionConsolidationReport {
+    pub promoted: usize,
+    pub expired: usize,
+    pub remaining_quarantined: usize,
+    pub eval_overlap_rejected: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct EpisodicConstructionBank {
     pub version: String,
     pub entries: Vec<ConstructionEntry>,
+    #[serde(default)]
+    pub quarantine: Vec<QuarantinedConstruction>,
     #[serde(skip)]
     recent_ids: Vec<String>,
+    #[serde(skip)]
+    eval_exclusion_hashes: HashSet<u64>,
+    #[serde(skip)]
+    pub eval_overlap_rejects: usize,
 }
 
 fn normalize_lang(lang: &str) -> String {
@@ -320,8 +386,392 @@ impl EpisodicConstructionBank {
         Self {
             version: "m99b-bank-v2".to_string(),
             entries,
+            quarantine: Vec::new(),
             recent_ids: Vec::new(),
+            eval_exclusion_hashes: HashSet::new(),
+            eval_overlap_rejects: 0,
         }
+    }
+
+    pub fn normalize_for_overlap(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut prev_space = true;
+        for ch in s.chars().flat_map(|c| c.to_lowercase()) {
+            if ch.is_alphanumeric() {
+                out.push(ch);
+                prev_space = false;
+            } else if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        }
+        out.trim().to_string()
+    }
+
+    pub fn overlap_hash(s: &str) -> u64 {
+        let norm = Self::normalize_for_overlap(s);
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in norm.as_bytes() {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash
+    }
+
+    fn collect_json_strings(val: &serde_json::Value, out: &mut HashSet<u64>) {
+        match val {
+            serde_json::Value::String(s) => {
+                let norm = Self::normalize_for_overlap(s);
+                if norm.len() >= 10 {
+                    out.insert(Self::overlap_hash(&norm));
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for v in arr {
+                    Self::collect_json_strings(v, out);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for (k, v) in map {
+                    if matches!(
+                        k.as_str(),
+                        "text"
+                            | "user_text"
+                            | "utterance"
+                            | "query"
+                            | "expected"
+                            | "expected_reply"
+                            | "prompt"
+                            | "history"
+                            | "turns"
+                    ) || matches!(v, serde_json::Value::Array(_) | serde_json::Value::Object(_))
+                    {
+                        Self::collect_json_strings(v, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Loads normalized hashes of all embedded dialogue eval suites so online consolidation
+    /// can never admit or promote phrasing verbatim from held-out eval splits (`M67` / `D-096`).
+    pub fn load_default_eval_exclusions(&mut self) {
+        let mut hashes = HashSet::new();
+        for raw in [
+            include_str!("dialogue_bench_suite.json"),
+            include_str!("dialogue_noisy_suite.json"),
+            include_str!("dialogue_broca_suite.json"),
+        ] {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+                Self::collect_json_strings(&val, &mut hashes);
+            }
+        }
+        self.eval_exclusion_hashes = hashes;
+    }
+
+    pub fn eval_exclusion_count(&self) -> usize {
+        self.eval_exclusion_hashes.len()
+    }
+
+    pub fn has_eval_overlap(&self, text: &str) -> bool {
+        if self.eval_exclusion_hashes.is_empty() {
+            return false;
+        }
+        let norm = Self::normalize_for_overlap(text);
+        if norm.len() < 10 {
+            return false;
+        }
+        self.eval_exclusion_hashes
+            .contains(&Self::overlap_hash(&norm))
+    }
+
+    /// Case-insensitively replaces the first occurrence of `needle` with `replacement`.
+    fn replace_ci_once(haystack: &str, needle: &str, replacement: &str) -> Option<String> {
+        let n_trim = needle.trim();
+        if n_trim.is_empty() {
+            return None;
+        }
+        let h_lower = haystack.to_lowercase();
+        let n_lower = n_trim.to_lowercase();
+        let byte_pos = h_lower.find(&n_lower)?;
+        // Map lowercased char index safely back to original haystack char boundaries.
+        let char_start = h_lower[..byte_pos].chars().count();
+        let char_len = n_lower.chars().count();
+        let orig_start = haystack
+            .char_indices()
+            .nth(char_start)
+            .map(|(i, _)| i)?;
+        let orig_end = haystack
+            .char_indices()
+            .nth(char_start + char_len)
+            .map(|(i, _)| i)
+            .unwrap_or(haystack.len());
+        let mut out = String::with_capacity(haystack.len() + replacement.len());
+        out.push_str(&haystack[..orig_start]);
+        out.push_str(replacement);
+        out.push_str(&haystack[orig_end..]);
+        Some(out)
+    }
+
+    /// Extracts a reusable `{SLOT_0}`, `{SLOT_1}`, ... phrasing skeleton from a rendered reply
+    /// by substituting grounded `copy_spans` longest-first.
+    pub fn extract_skeleton(rendered_text: &str, copy_spans: &[String]) -> Option<String> {
+        let trimmed = rendered_text.trim();
+        if trimmed.len() < 6 || trimmed.len() > 160 || LeveltSelfMonitor::is_degenerate(trimmed) {
+            return None;
+        }
+        if copy_spans.is_empty() {
+            return None;
+        }
+        let mut indexed: Vec<(usize, &str)> = copy_spans
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i, s.trim()))
+            .filter(|(_, s)| !s.is_empty())
+            .collect();
+        // Longest-first replacement prevents shorter spans from corrupting longer ones.
+        indexed.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
+
+        let mut skel = trimmed.to_string();
+        let mut replaced_any = false;
+        for (idx, span) in indexed {
+            let ph = format!("{{SLOT_{idx}}}");
+            if let Some(next) = Self::replace_ci_once(&skel, span, &ph) {
+                skel = next;
+                replaced_any = true;
+            }
+        }
+        if !replaced_any || !skel.contains("{SLOT_0}") {
+            return None;
+        }
+        let cleaned = skel.split_whitespace().collect::<Vec<_>>().join(" ");
+        if cleaned.len() < 6 || cleaned.len() > 140 {
+            return None;
+        }
+        Some(cleaned)
+    }
+
+    /// Quarantines a verified external human conversational turn (`M67` / `D-096`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn quarantine_verified_turn(
+        &mut self,
+        cfg: &ConversationalConsolidationConfig,
+        is_external_human: bool,
+        epoch: u64,
+        lang: &str,
+        act: DialogueAct,
+        affect: AffectBucket,
+        confidence: ConfidenceBucket,
+        raw_user_text: &str,
+        rendered_reply: &str,
+        copy_spans: &[String],
+        round_trip_cosine: f32,
+        plane3_fidelity: f32,
+        provenance: &str,
+    ) -> QuarantineAdmissionResult {
+        if !is_external_human {
+            return QuarantineAdmissionResult::RejectedProvenance;
+        }
+        if self.eval_exclusion_hashes.is_empty() {
+            self.load_default_eval_exclusions();
+        }
+        if self.has_eval_overlap(raw_user_text) || self.has_eval_overlap(rendered_reply) {
+            self.eval_overlap_rejects = self.eval_overlap_rejects.saturating_add(1);
+            return QuarantineAdmissionResult::RejectedEvalOverlap;
+        }
+        if !plane3_fidelity.is_finite() || plane3_fidelity < cfg.min_plane3_fidelity {
+            return QuarantineAdmissionResult::RejectedQuality("plane3_fidelity");
+        }
+        if !round_trip_cosine.is_finite() || round_trip_cosine < cfg.min_round_trip_cosine {
+            return QuarantineAdmissionResult::RejectedQuality("round_trip_cosine");
+        }
+        let Some(template) = Self::extract_skeleton(rendered_reply, copy_spans) else {
+            return QuarantineAdmissionResult::RejectedSkeleton;
+        };
+        let short_lang = normalize_lang(lang);
+        let skeleton_key = format!("{short_lang}:{act:?}:{template}");
+
+        if let Some(existing) = self
+            .quarantine
+            .iter_mut()
+            .find(|q| q.skeleton_key == skeleton_key)
+        {
+            if epoch > existing.last_epoch {
+                let n = existing.corroborations as f32;
+                existing.mean_round_trip_cosine =
+                    (existing.mean_round_trip_cosine * n + round_trip_cosine) / (n + 1.0);
+                existing.mean_fidelity =
+                    (existing.mean_fidelity * n + plane3_fidelity) / (n + 1.0);
+                existing.corroborations = existing.corroborations.saturating_add(1);
+                existing.last_epoch = epoch;
+                existing.sleep_age = 0;
+            }
+            return QuarantineAdmissionResult::Admitted {
+                corroborations: existing.corroborations,
+            };
+        }
+
+        if self.quarantine.len() >= cfg.max_quarantine_entries {
+            // Evict the oldest, lowest-corroboration entry.
+            if let Some((evict_idx, _)) = self
+                .quarantine
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, q)| (q.corroborations, std::cmp::Reverse(q.sleep_age)))
+            {
+                self.quarantine.swap_remove(evict_idx);
+            }
+        }
+        self.quarantine.push(QuarantinedConstruction {
+            skeleton_key,
+            act,
+            affect,
+            confidence,
+            lang: short_lang,
+            template,
+            corroborations: 1,
+            mean_round_trip_cosine: round_trip_cosine,
+            mean_fidelity: plane3_fidelity,
+            first_epoch: epoch,
+            last_epoch: epoch,
+            sleep_age: 0,
+            provenance: provenance.to_string(),
+        });
+        QuarantineAdmissionResult::Admitted { corroborations: 1 }
+    }
+
+    /// Promotes corroborated quarantined skeletons into `self.entries` during sleep and expires
+    /// stale uncorroborated entries (`D-096`). Intended to run inside `SleepRetentionGate`.
+    pub fn consolidate_in_sleep(
+        &mut self,
+        cfg: &ConversationalConsolidationConfig,
+    ) -> ConstructionConsolidationReport {
+        let mut promoted = 0usize;
+        let mut expired = 0usize;
+        let mut eval_overlap_rejected = 0usize;
+        let mut keep = Vec::with_capacity(self.quarantine.len());
+
+        let old_q = std::mem::take(&mut self.quarantine);
+        for mut q in old_q {
+            if self.has_eval_overlap(&q.template) {
+                eval_overlap_rejected += 1;
+                self.eval_overlap_rejects = self.eval_overlap_rejects.saturating_add(1);
+                continue;
+            }
+            let already_exists = self.entries.iter().any(|e| {
+                normalize_lang(&e.lang) == q.lang
+                    && e.act == q.act
+                    && e.template == q.template
+            });
+            if already_exists {
+                continue;
+            }
+            if q.corroborations >= cfg.min_corroboration_count
+                && q.mean_round_trip_cosine >= cfg.min_round_trip_cosine
+                && q.mean_fidelity >= cfg.min_plane3_fidelity
+            {
+                let learned_count = self.learned_entry_count();
+                if learned_count >= cfg.max_learned_constructions {
+                    if let Some(rm_idx) = self
+                        .entries
+                        .iter()
+                        .position(|e| e.source == LEARNED_CONSTRUCTION_SOURCE)
+                    {
+                        self.entries.remove(rm_idx);
+                    }
+                }
+                let hash = Self::overlap_hash(&q.skeleton_key);
+                let id = format!("m100_{}_{:08x}", q.lang, hash as u32);
+                self.entries.push(ConstructionEntry {
+                    id,
+                    act: q.act,
+                    affect: q.affect,
+                    confidence: q.confidence,
+                    lang: q.lang,
+                    template: q.template,
+                    prototype_key: None,
+                    source: LEARNED_CONSTRUCTION_SOURCE.to_string(),
+                });
+                promoted += 1;
+            } else {
+                q.sleep_age = q.sleep_age.saturating_add(1);
+                if q.sleep_age >= cfg.quarantine_ttl_sleeps {
+                    expired += 1;
+                } else {
+                    keep.push(q);
+                }
+            }
+        }
+        self.quarantine = keep;
+        ConstructionConsolidationReport {
+            promoted,
+            expired,
+            remaining_quarantined: self.quarantine.len(),
+            eval_overlap_rejected,
+        }
+    }
+
+    pub fn learned_entry_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.source == LEARNED_CONSTRUCTION_SOURCE)
+            .count()
+    }
+
+    pub fn quarantine_len(&self) -> usize {
+        self.quarantine.len()
+    }
+
+    /// Read-only retrieval against an external `recent_ids` slice so `Decoder::on_routed`
+    /// can query `engine.construction_bank()` without mutating `CognitiveEngine`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn retrieve_top_k_readonly(
+        &self,
+        act: DialogueAct,
+        affect: AffectBucket,
+        confidence: ConfidenceBucket,
+        lang: &str,
+        query_vec: Option<&[f32]>,
+        k: usize,
+        recent_ids: &[String],
+    ) -> Vec<ConstructionEntry> {
+        let short = normalize_lang(lang);
+        let mut scored: Vec<(f32, usize)> = Vec::new();
+        for (idx, e) in self.entries.iter().enumerate() {
+            if normalize_lang(&e.lang) != short {
+                continue;
+            }
+            let mut s = act_match_score(act, e.act) * 3.0;
+            if e.affect == affect {
+                s += 0.6;
+            }
+            if e.confidence == confidence {
+                s += 0.6;
+            }
+            if let (Some(qv), Some(pk)) = (query_vec, e.prototype_key.as_deref()) {
+                if qv.len() == pk.len() && !qv.is_empty() {
+                    s += cosine_similarity(qv, pk).clamp(-1.0, 1.0) * 1.2;
+                }
+            }
+            if let Some(pos) = recent_ids.iter().rev().position(|id| id == &e.id) {
+                s -= 1.2 / ((pos + 1) as f32);
+            }
+            scored.push((s, idx));
+        }
+        if scored.is_empty() {
+            for (idx, e) in self.entries.iter().enumerate() {
+                if e.lang == "en" {
+                    scored.push((act_match_score(act, e.act) * 3.0, idx));
+                }
+            }
+        }
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        scored
+            .into_iter()
+            .take(k.max(1))
+            .map(|(_, idx)| self.entries[idx].clone())
+            .collect()
     }
 
     pub fn insert(&mut self, entry: ConstructionEntry) {
@@ -537,15 +987,20 @@ impl EpisodicConstructionBank {
     pub fn load_json(path: &Path) -> Result<Self, String> {
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("construction bank read {}: {e}", path.display()))?;
-        serde_json::from_str(&raw).map_err(|e| format!("construction bank parse: {e}"))
+        let mut bank: Self =
+            serde_json::from_str(&raw).map_err(|e| format!("construction bank parse: {e}"))?;
+        bank.load_default_eval_exclusions();
+        Ok(bank)
     }
 
     pub fn load_or_default(path: &Path) -> Self {
-        if path.is_file() {
+        let mut bank = if path.is_file() {
             Self::load_json(path).unwrap_or_else(|_| Self::default_multilingual())
         } else {
             Self::default_multilingual()
-        }
+        };
+        bank.load_default_eval_exclusions();
+        bank
     }
 }
 
@@ -608,5 +1063,151 @@ mod tests {
         let loaded = EpisodicConstructionBank::load_json(&tmp).expect("load bank");
         assert_eq!(loaded.entries.len(), bank.entries.len());
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn m100_quarantine_corroboration_eval_dedup_and_sleep_consolidation() {
+        let cfg = ConversationalConsolidationConfig::default();
+        let mut bank = EpisodicConstructionBank::default_multilingual();
+        bank.load_default_eval_exclusions();
+        assert!(bank.eval_exclusion_count() > 0);
+        let base_entries = bank.entries.len();
+
+        // Reject non-human provenance (M67).
+        assert_eq!(
+            bank.quarantine_verified_turn(
+                &cfg,
+                false,
+                1,
+                "en",
+                DialogueAct::Query,
+                AffectBucket::Neutral,
+                ConfidenceBucket::High,
+                "What is basalt?",
+                "Clearly basalt is a volcanic rock.",
+                &["basalt".into(), "volcanic rock".into()],
+                0.78,
+                1.0,
+                "inner_voice",
+            ),
+            QuarantineAdmissionResult::RejectedProvenance
+        );
+
+        // Reject low cosine & low fidelity.
+        assert_eq!(
+            bank.quarantine_verified_turn(
+                &cfg,
+                true,
+                2,
+                "en",
+                DialogueAct::Query,
+                AffectBucket::Neutral,
+                ConfidenceBucket::High,
+                "What is basalt?",
+                "Clearly basalt is a volcanic rock.",
+                &["basalt".into(), "volcanic rock".into()],
+                0.30,
+                1.0,
+                "human_chat",
+            ),
+            QuarantineAdmissionResult::RejectedQuality("round_trip_cosine")
+        );
+        assert_eq!(
+            bank.quarantine_verified_turn(
+                &cfg,
+                true,
+                3,
+                "en",
+                DialogueAct::Query,
+                AffectBucket::Neutral,
+                ConfidenceBucket::High,
+                "What is basalt?",
+                "Clearly basalt is a volcanic rock.",
+                &["basalt".into(), "volcanic rock".into()],
+                0.80,
+                0.5,
+                "human_chat",
+            ),
+            QuarantineAdmissionResult::RejectedQuality("plane3_fidelity")
+        );
+
+        // Reject verbatim overlap from embedded eval suite.
+        let suite: serde_json::Value =
+            serde_json::from_str(include_str!("dialogue_bench_suite.json")).expect("parse suite");
+        let eval_text = suite["dialogues"][0]["turns"][0]["user_text"]
+            .as_str()
+            .expect("eval suite user_text")
+            .to_string();
+        assert_eq!(
+            bank.quarantine_verified_turn(
+                &cfg,
+                true,
+                4,
+                "en",
+                DialogueAct::Query,
+                AffectBucket::Neutral,
+                ConfidenceBucket::High,
+                &eval_text,
+                "Clearly basalt is a volcanic rock.",
+                &["basalt".into(), "volcanic rock".into()],
+                0.80,
+                1.0,
+                "human_chat",
+            ),
+            QuarantineAdmissionResult::RejectedEvalOverlap
+        );
+
+        // Single corroboration stays in quarantine during sleep.
+        assert_eq!(
+            bank.quarantine_verified_turn(
+                &cfg,
+                true,
+                10,
+                "en",
+                DialogueAct::Query,
+                AffectBucket::Neutral,
+                ConfidenceBucket::High,
+                "Tell me about obsidian please.",
+                "Clearly obsidian is a glassy rock.",
+                &["obsidian".into(), "glassy rock".into()],
+                0.76,
+                1.0,
+                "human_chat",
+            ),
+            QuarantineAdmissionResult::Admitted { corroborations: 1 }
+        );
+        let rep1 = bank.consolidate_in_sleep(&cfg);
+        assert_eq!(rep1.promoted, 0);
+        assert_eq!(rep1.remaining_quarantined, 1);
+
+        // Second corroboration on a different epoch promotes on next sleep.
+        assert_eq!(
+            bank.quarantine_verified_turn(
+                &cfg,
+                true,
+                15,
+                "en",
+                DialogueAct::Query,
+                AffectBucket::Neutral,
+                ConfidenceBucket::High,
+                "Can you explain granite geology?",
+                "Clearly granite is a hard stone.",
+                &["granite".into(), "hard stone".into()],
+                0.81,
+                1.0,
+                "human_chat",
+            ),
+            QuarantineAdmissionResult::Admitted { corroborations: 2 }
+        );
+        let rep2 = bank.consolidate_in_sleep(&cfg);
+        assert_eq!(rep2.promoted, 1);
+        assert_eq!(rep2.remaining_quarantined, 0);
+        assert_eq!(bank.entries.len(), base_entries + 1);
+        assert_eq!(bank.learned_entry_count(), 1);
+        assert!(bank
+            .entries
+            .iter()
+            .any(|e| e.source == LEARNED_CONSTRUCTION_SOURCE
+                && e.template == "Clearly {SLOT_0} is a {SLOT_1}."));
     }
 }

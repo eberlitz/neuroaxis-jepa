@@ -31,6 +31,7 @@ pub struct SessionPaths {
     pub frame_learner_path: PathBuf,
     pub grammar_rules_path: PathBuf,
     pub language_learner_path: PathBuf,
+    pub construction_bank_path: PathBuf,
     pub workspace_jepa_path: PathBuf,
     pub workspace_jepa_v3_path: PathBuf,
     pub policy_path: PathBuf,
@@ -45,6 +46,7 @@ impl SessionPaths {
             frame_learner_path: dir.join("frame_learner.json"),
             grammar_rules_path: dir.join("grammar_rules.json"),
             language_learner_path: dir.join("language_learner.json"),
+            construction_bank_path: dir.join("construction_bank.json"),
             workspace_jepa_path: dir.join("workspace_jepa.bpk"),
             workspace_jepa_v3_path: dir.join("workspace_jepa_v3.bpk"),
             policy_path: dir.join("policy.bpk"),
@@ -112,6 +114,10 @@ pub fn save_live_session(
     engine
         .language_learner()
         .save_json(&paths.language_learner_path)?;
+    engine
+        .construction_bank()
+        .save_json(&paths.construction_bank_path)
+        .map_err(WorkspaceError::Store)?;
     engine.rim_pool().save_to_dir(dir)?;
     if engine.perceptual_adapter_updates() > 0 {
         engine.perceptual_adapters().save_to_dir(dir)?;
@@ -164,6 +170,16 @@ pub fn save_incremental_session(
             .save_json(&paths.language_learner_path)?;
         meta.last_language_pivots_count = pivots_count;
         meta_changed = true;
+    }
+    if delta_stats.compacted
+        || !paths.construction_bank_path.is_file()
+        || engine.construction_bank().learned_entry_count() > 0
+        || engine.construction_bank().quarantine_len() > 0
+    {
+        engine
+            .construction_bank()
+            .save_json(&paths.construction_bank_path)
+            .map_err(WorkspaceError::Store)?;
     }
 
     let neural_updates = engine.neural_plasticity_updates();
@@ -276,6 +292,13 @@ pub fn load_session_grammar_and_learner(
     } else {
         false
     };
+    if paths.construction_bank_path.is_file() {
+        if let Ok(bank) =
+            crate::construction_bank::EpisodicConstructionBank::load_json(&paths.construction_bank_path)
+        {
+            engine.set_construction_bank(bank);
+        }
+    }
     Ok((loaded_grammar, loaded_learner))
 }
 
@@ -381,6 +404,11 @@ pub fn build_configured_engine_from_dir(
         if let Ok(ll) = LanguageSelfLearner::load_json(&learner_p) {
             *engine.language_learner_mut() = ll;
         }
+    }
+    let bank_p = ckpt_dir.join("construction_bank.json");
+    if bank_p.is_file() {
+        let bank = crate::construction_bank::EpisodicConstructionBank::load_or_default(&bank_p);
+        engine.set_construction_bank(bank);
     }
 
     let ep = engine.epoch();

@@ -387,9 +387,11 @@ fn encode_chat_sense_frame(kind: &str, vals: &[f32], dim: usize) -> Result<neuro
 
 fn speak_chat_reply(
     voice_synth: Option<&NeuralVoiceSynthesizer>,
+    engine: &neuroaxis_workspace::CognitiveEngine,
     session_dir: &Path,
     thought: &neuroaxis_core::ThoughtState,
     spoken_text: &str,
+    play_audio: bool,
 ) {
     let Some(vs) = voice_synth else {
         return;
@@ -398,14 +400,37 @@ fn speak_chat_reply(
     if clean.is_empty() || thought.is_idle {
         return;
     }
-    let speech = vs.synthesize(&VoiceSynthesisRequest {
+    let recent_act = engine
+        .discourse_memory()
+        .recent_turns()
+        .back()
+        .map(|t| t.parsed_act);
+    let intent = neuroaxis_workspace::discourse_intent_from_thought(thought, recent_act);
+    let detail_anchor = engine
+        .acoustic_detail_bank()
+        .retrieve(engine.workspace_summary(), 1)
+        .into_iter()
+        .next()
+        .map(|(_, entry)| entry.clone());
+    let target_speaker_id = detail_anchor.as_ref().and_then(|d| d.concept_id);
+    let req = VoiceSynthesisRequest {
         text: clean.to_string(),
         lang: thought.preferred_lang.clone(),
-        intent: DiscourseIntent::GroundedQaAnswer,
+        intent,
         affect: thought.telemetry.affect,
-        detail_anchor: None,
-    });
-    if !speech.pcm_f32.is_empty() {
+        detail_anchor,
+    };
+    let speech = if matches!(req.intent, DiscourseIntent::ConsentedImitation) {
+        match vs.synthesize_with_consent_policy(&req, target_speaker_id, engine.memory().epistemic_state()) {
+            Ok(out) => out.speech,
+            Err(_) => return,
+        }
+    } else if play_audio {
+        vs.synthesize(&req)
+    } else {
+        return;
+    };
+    if play_audio && !speech.pcm_f32.is_empty() {
         let dir = session_dir.join("voice");
         let _ = fs::create_dir_all(&dir);
         let wav_path = dir.join(format!("neuroaxis_chat_e{}.wav", thought.epoch));
@@ -698,6 +723,7 @@ pub(crate) fn run_daemon(args: &[String]) -> Result<(), String> {
     let enable_system1 = !args.iter().any(|a| a == "--no-system1");
     let enable_mic = args.iter().any(|a| a == "--mic");
     let enable_voice = args.iter().any(|a| a == "--voice");
+    let disable_voice = args.iter().any(|a| a == "--no-voice");
     let disable_vocoder = args.iter().any(|a| a == "--no-vocoder");
     let disable_code_vocoder = args.iter().any(|a| a == "--no-code-vocoder");
     let disable_imagination = args.iter().any(|a| a == "--no-imagination");
@@ -808,6 +834,9 @@ pub(crate) fn run_daemon(args: &[String]) -> Result<(), String> {
     let enable_vocoder = !disable_vocoder && ckpt_dir.join(ckpt_name("text_vocoder", dim)).is_file();
     let enable_code_vocoder =
         !disable_code_vocoder && ckpt_dir.join(ckpt_name("code_vocoder", dim)).is_file();
+    let has_voice_ckpt = ckpt_dir.join("voice_speaker_cfm_16k.bpk").is_file()
+        || ckpt_dir.join("voice_expressive_cfm_16k.bpk").is_file()
+        || ckpt_dir.join("voice_cfm_16k.bpk").is_file();
     let mut cfg = DaemonConfig::for_paths(session_dir.clone(), socket_path.clone());
     cfg.tick_hz = tick_hz;
     cfg.study_block_items = block_items;
@@ -824,8 +853,8 @@ pub(crate) fn run_daemon(args: &[String]) -> Result<(), String> {
     cfg.use_host_fast_path = use_host_fast_path;
     cfg.enable_system1 = enable_system1;
     cfg.enable_mic = enable_mic;
-    cfg.enable_voice_output = enable_voice;
-    cfg.enable_voice_playback = enable_voice;
+    cfg.enable_voice_output = !disable_voice && (enable_voice || has_voice_ckpt);
+    cfg.enable_voice_playback = enable_voice && !disable_voice;
     cfg.enable_text_vocoder = enable_vocoder;
     cfg.enable_code_vocoder = enable_code_vocoder;
     cfg.execution_mode = exec_mode;
@@ -1011,6 +1040,7 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
     let explicit_vocoder = args.iter().any(|a| a == "--vocoder");
     let explicit_code_vocoder = args.iter().any(|a| a == "--code-vocoder");
     let enable_voice = args.iter().any(|a| a == "--voice");
+    let disable_voice = args.iter().any(|a| a == "--no-voice");
     let exec_mode = parse_execution_mode_flag(args, ExecutionMode::Deliberative)?;
     if let Some(socket_arg) = parse_string_flag(args, "--attach")? {
         return run_chat_attached(Path::new(&socket_arg), &lang_arg, talker_endpoint);
@@ -1103,11 +1133,14 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
     } else {
         None
     };
-    let voice_synth = if enable_voice {
+    let has_voice_ckpt = ckpt_dir.join("voice_speaker_cfm_16k.bpk").is_file()
+        || ckpt_dir.join("voice_expressive_cfm_16k.bpk").is_file()
+        || ckpt_dir.join("voice_cfm_16k.bpk").is_file();
+    let voice_synth = if !disable_voice && (enable_voice || has_voice_ckpt) {
         Some(NeuralVoiceSynthesizer::load_speaker_or_fallback(
             VoiceProsodyConfig {
-                enable_pw_play: true,
-                output_wav_dir: Some(session_dir.join("voice")),
+                enable_pw_play: enable_voice,
+                output_wav_dir: enable_voice.then(|| session_dir.join("voice")),
                 ..VoiceProsodyConfig::default()
             },
             &ckpt_dir,
@@ -1117,14 +1150,18 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
         None
     };
     println!(
-        "Active language: '{}' | Core={:?}({}s,{:?}) | Vocoders(text={}, code={}) | Voice={} | StasisGate={} | Plausibility={} | SpeechDecoder={} | Encoders(vision={}, audio={}, cam_bind={}, speech_stream={}) | Talker={} | Session dir: {}",
+        "Active language: '{}' | Core={:?}({}s,{:?}) | Wernicke={} | Bank={}({} learned, {} q) | Vocoders(text={}, code={}) | Voice={} | StasisGate={} | Plausibility={} | SpeechDecoder={} | Encoders(vision={}, audio={}, cam_bind={}, speech_stream={}) | Talker={} | Session dir: {}",
         engine.preferred_lang(),
         engine.workspace_config().profile,
         engine.workspace_config().num_slots,
         engine.execution_mode(),
+        engine.wernicke().is_some(),
+        engine.construction_bank().entries.len(),
+        engine.construction_bank().learned_entry_count(),
+        engine.construction_bank().quarantine_len(),
         native_vocoder.as_ref().is_some_and(|v| v.is_loaded()),
         native_code_vocoder.is_some(),
-        voice_synth.as_ref().map_or("off", |v| if v.is_neural_loaded() { "neural" } else { "klatt" }),
+        voice_synth.as_ref().map_or("off", NeuralVoiceSynthesizer::active_backend_label),
         engine.has_stasis_gate(),
         engine.plausibility_scorer().is_some(),
         engine.has_speech_decoder(),
@@ -1709,6 +1746,22 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
             };
             if let Some(ref mut voc) = native_vocoder {
                 if let Some(out) = voc.synthesize_thought_with_engine(&thought, &engine) {
+                    if let Some(meta) = voc.take_last_verified_reply() {
+                        let _ = engine.record_verified_dialogue_turn(
+                            true,
+                            meta.epoch,
+                            &meta.lang,
+                            meta.act,
+                            meta.affect,
+                            meta.confidence,
+                            &meta.raw_user_text,
+                            &meta.rendered_reply,
+                            &meta.copy_spans,
+                            meta.round_trip_cosine,
+                            meta.plane3_fidelity,
+                            "chat_human",
+                        );
+                    }
                     let fb = out
                         .fallback_reason
                         .as_deref()
@@ -1746,7 +1799,14 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
                 }
             }
             if let Some(ref reply_txt) = spoken_reply {
-                speak_chat_reply(voice_synth.as_ref(), &session_dir, &thought, reply_txt);
+                speak_chat_reply(
+                    voice_synth.as_ref(),
+                    &engine,
+                    &session_dir,
+                    &thought,
+                    reply_txt,
+                    enable_voice && !disable_voice,
+                );
             }
             if let Some(ref mut iv) = inner_voice_loop {
                 iv.output_mut().observe_external_stimulus();
@@ -1806,13 +1866,14 @@ fn run_chat_attached(
     });
 
     println!(
-        "Attached to `neuroaxis daemon` at {} | Core={:?}({}s,{:?}) | Vocoders(text={}, code={}) | Encoders(vision={}, audio={}, cam_bind={}, speech_stream={}) | session={} | epoch={} | concepts={} | sleep_cycles={} | pending_jobs={} | talker={} | rss={:.1}MiB | vram={:.2}MiB",
+        "Attached to `neuroaxis daemon` at {} | Core={:?}({}s,{:?}) | Vocoders(text={}, code={}) | Voice={} | Encoders(vision={}, audio={}, cam_bind={}, speech_stream={}) | session={} | epoch={} | concepts={} | sleep_cycles={} | pending_jobs={} | talker={} | rss={:.1}MiB | vram={:.2}MiB",
         socket_path.display(),
         status.engine.workspace_profile,
         status.engine.num_slots,
         status.engine.execution_mode,
         status.enable_text_vocoder,
         status.enable_code_vocoder || status.engine.has_code_vocoder,
+        if status.voice_backend.is_empty() { "off" } else { status.voice_backend.as_str() },
         perceptual_encoders.has_vision(),
         perceptual_encoders.has_audio(),
         perceptual_encoders.has_vision_bind(),

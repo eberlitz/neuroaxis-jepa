@@ -1916,4 +1916,554 @@ mod m97_dialogue_bench_tests {
         let floor = engine.dialogue_confidence_floor();
         assert!((0.45..=0.85).contains(&floor), "unexpected floor {floor}");
     }
+
+    #[test]
+    fn m100_soak_suite_has_zero_eval_overlap_and_100_turns() {
+        let suite: DialogueSoakSuite =
+            serde_json::from_str(EMBEDDED_SOAK_SUITE_JSON).expect("parse soak suite");
+        assert_eq!(suite.turns.len(), 100);
+        let en = suite.turns.iter().filter(|t| t.lang == "en").count();
+        let pt = suite.turns.iter().filter(|t| t.lang == "pt").count();
+        assert_eq!(en, 50);
+        assert_eq!(pt, 50);
+
+        let mut bank = crate::construction_bank::EpisodicConstructionBank::default_multilingual();
+        bank.load_default_eval_exclusions();
+        for t in &suite.turns {
+            assert!(
+                !bank.has_eval_overlap(&t.text),
+                "soak turn {} overlaps eval suite: {}",
+                t.id,
+                t.text
+            );
+        }
+    }
+}
+
+// =============================================================================
+// Milestone 100 (`DIALOGUE-4`, `D-096`) — 100-Turn Multi-Topic EN+PT Live Soak
+// =============================================================================
+
+const EMBEDDED_SOAK_SUITE_JSON: &str = include_str!("dialogue_soak_suite.json");
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DialogueSoakSuite {
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_restart_turn")]
+    pub restart_after_turn: usize,
+    #[serde(default)]
+    pub sleep_after_turns: Vec<usize>,
+    #[serde(default)]
+    pub setup_facts: Vec<[String; 4]>,
+    #[serde(default)]
+    pub setup_synonyms: Vec<[String; 3]>,
+    pub turns: Vec<DialogueSoakTurn>,
+}
+
+fn default_restart_turn() -> usize {
+    80
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DialogueSoakTurn {
+    pub id: usize,
+    pub lang: String,
+    pub topic: String,
+    pub text: String,
+    #[serde(default)]
+    pub forbidden_mints: Vec<String>,
+    #[serde(default)]
+    pub expect_lexical_preferred: Option<String>,
+    #[serde(default)]
+    pub expect_lexical_rejected: Option<String>,
+    #[serde(default)]
+    pub expect_factual_subject: Option<String>,
+    #[serde(default)]
+    pub expect_factual_object: Option<String>,
+    #[serde(default)]
+    pub expect_factual_retracted: Option<String>,
+    #[serde(default)]
+    pub verify_after_restart_factual: Option<[String; 3]>,
+    #[serde(default)]
+    pub verify_after_restart_lexical: Option<[String; 2]>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SoakSampleReply {
+    pub turn_id: usize,
+    pub lang: String,
+    pub topic: String,
+    pub user_text: String,
+    pub reply: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DialogueSoakReport {
+    pub suite_version: String,
+    pub total_turns: usize,
+    pub en_turns: usize,
+    pub pt_turns: usize,
+    pub memory_corruption_count: usize,
+    pub spurious_concept_mint_count: usize,
+    pub corrections_persisted_hits: usize,
+    pub corrections_persisted_total: usize,
+    pub corrections_persisted_rate: f32,
+    pub eval_overlap_leaks: usize,
+    pub quarantine_admitted_total: usize,
+    pub consolidated_constructions: usize,
+    pub sleep_cycles_run: usize,
+    pub sleep_retention_rollback_verified: bool,
+    pub voice_backend: String,
+    pub voice_m87_m88_ok: bool,
+    pub voice_sample_finite: bool,
+    pub mean_turn_latency_ms: f32,
+    pub sample_replies: Vec<SoakSampleReply>,
+    pub gates_passed: bool,
+}
+
+fn copy_session_dir_for_soak(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("soak tempdir mkdir {}: {e}", dst.display()))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("read session dir {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| format!("read dir entry: {e}"))?;
+        let p = entry.path();
+        if p.is_file() {
+            let target = dst.join(entry.file_name());
+            fs::copy(&p, &target)
+                .map_err(|e| format!("copy {} -> {}: {e}", p.display(), target.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn lookup_best_concept(m: &AssociativeMemory, lang: &LanguageTag, word: &str) -> Option<ConceptId> {
+    let norm = normalize_token(word);
+    m.lookup_lexeme(lang, &norm)
+        .and_then(|hits| hits.iter().max_by(|a, b| a.1.total_cmp(&b.1)))
+        .map(|(cid, _)| m.canonical_id(*cid))
+}
+
+fn seed_soak_facts(engine: &mut CognitiveEngine, suite: &DialogueSoakSuite) {
+    let dim = engine.memory().dim();
+    let epoch = engine.epoch();
+    let add_noun = |m: &mut AssociativeMemory, word: &str, lang: &LanguageTag| -> ConceptId {
+        let norm = normalize_token(word);
+        if let Some(cid) = lookup_best_concept(m, lang, &norm) {
+            return cid;
+        }
+        let emb = deterministic_unit_vec(stable_hash(format!("soak:{}:{}", lang.as_str(), norm).as_bytes()), dim);
+        let id = m
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some(format!("Soak concept {norm}")),
+                emb,
+                None,
+                epoch,
+            )
+            .unwrap_or(ConceptId(0));
+        m.bind_lexeme_hebbian(&norm, lang.clone(), id, 1.0);
+        m.set_canonical_label(id, lang.clone(), &norm);
+        id
+    };
+
+    for [lang_s, subj, _rel, obj] in &suite.setup_facts {
+        let lang = LanguageTag::new(lang_s);
+        let subj_id = add_noun(engine.memory_mut(), subj, &lang);
+        let obj_id = add_noun(engine.memory_mut(), obj, &lang);
+        engine.memory_mut().learn_relation_with_source_status(
+            subj_id,
+            SemanticRelationKind::Hypernym,
+            obj_id,
+            0.95,
+            epoch,
+            RelationSource::HumanDirect,
+        );
+    }
+    for [lang_s, preferred, alt] in &suite.setup_synonyms {
+        let lang = LanguageTag::new(lang_s);
+        let cid = add_noun(engine.memory_mut(), alt, &lang);
+        let pref_norm = normalize_token(preferred);
+        let alt_norm = normalize_token(alt);
+        engine.memory_mut().bind_lexeme_hebbian(&pref_norm, lang.clone(), cid, 0.95);
+        engine.memory_mut().set_canonical_label(cid, lang, &alt_norm);
+    }
+}
+
+fn has_live_concept_label(engine: &CognitiveEngine, label: &str, lang: &LanguageTag) -> bool {
+    let norm = normalize_token(label);
+    if norm.is_empty() {
+        return false;
+    }
+    if let Some(cid) = lookup_best_concept(engine.memory(), lang, &norm) {
+        return engine.memory().concept(cid).is_some();
+    }
+    engine
+        .memory()
+        .concept_order()
+        .iter()
+        .any(|&cid| normalize_token(&engine.memory().label_for(cid, lang)) == norm)
+}
+
+/// Runs the `M100` 100-turn multi-topic `EN` + `PT` live conversational soak on a temporary
+/// clone of `session_dir` (never mutating `data/sessions/live/` or `data/checkpoints/`).
+pub fn run_dialogue_soak_bench(
+    session_dir: &Path,
+    ckpt_dir: &Path,
+    suite_path: Option<&Path>,
+) -> Result<DialogueSoakReport, String> {
+    let raw_suite = match suite_path {
+        Some(p) => fs::read_to_string(p)
+            .map_err(|e| format!("failed reading soak suite {}: {e}", p.display()))?,
+        None => EMBEDDED_SOAK_SUITE_JSON.to_string(),
+    };
+    let suite: DialogueSoakSuite =
+        serde_json::from_str(&raw_suite).map_err(|e| format!("failed parsing soak suite: {e}"))?;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "neuroaxis_m100_soak_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    copy_session_dir_for_soak(session_dir, &tmp_dir)?;
+
+    let device = Device::flex();
+    let load_engine = |dir: &Path| -> Result<CognitiveEngine, String> {
+        let (mem, fl) = crate::session::load_live_session(dir)
+            .map_err(|e| format!("load_live_session: {e}"))?
+            .ok_or_else(|| format!("no session snapshot in {}", dir.display()))?;
+        let mut engine = crate::session::build_configured_engine_from_dir(
+            mem,
+            ckpt_dir,
+            Some(fl),
+            true,
+            device.clone(),
+        )
+        .map_err(|e| format!("build_configured_engine_from_dir: {e}"))?;
+        let _ = crate::session::load_session_grammar_and_learner(&mut engine, dir);
+        let _ = crate::session::load_session_neural_state_into_engine(&mut engine, dir);
+        Ok(engine)
+    };
+
+    let mut engine = load_engine(&tmp_dir)?;
+    seed_soak_facts(&mut engine, &suite);
+    let dim = engine.workspace_config().dim;
+
+    let mut vocoder = crate::vocoder_pipeline::TextVocoderPipeline::load_from_dir(
+        crate::vocoder_pipeline::TextVocoderPipelineConfig::default(),
+        ckpt_dir,
+        dim,
+        device.clone(),
+    )
+    .map_err(|e| format!("TextVocoderPipeline load: {e}"))?;
+    vocoder.warmup();
+
+    let voice = crate::neural_voice::NeuralVoiceSynthesizer::load_speaker_or_fallback(
+        crate::voice_synth::VoiceProsodyConfig::default(),
+        ckpt_dir,
+        device.clone(),
+    );
+    let voice_backend = voice.active_backend_label().to_string();
+
+    let mut memory_corruption_count = 0usize;
+    let mut spurious_concept_mint_count = 0usize;
+    let mut corrections_persisted_hits = 0usize;
+    let mut corrections_persisted_total = 0usize;
+    let mut quarantine_admitted_total = 0usize;
+    let mut quarantine_rejected_cos = 0usize;
+    let mut quarantine_rejected_fid = 0usize;
+    let mut quarantine_rejected_skel = 0usize;
+    let mut quarantine_rejected_eval = 0usize;
+    let mut sleep_cycles_run = 0usize;
+    let mut sleep_retention_rollback_verified = false;
+    let mut total_latency_ms = 0.0f32;
+    let mut sample_replies = Vec::new();
+    let sample_turn_ids = [1usize, 3, 6, 9, 26, 31, 33, 40, 55, 68, 79, 81, 82, 91, 92];
+
+    let mut en_turns = 0usize;
+    let mut pt_turns = 0usize;
+
+    for turn in &suite.turns {
+        let lang = LanguageTag::new(&turn.lang);
+        if turn.lang == "en" {
+            en_turns += 1;
+        } else if turn.lang == "pt" {
+            pt_turns += 1;
+        }
+        engine.set_preferred_lang(lang.clone());
+        let before_concepts = engine.memory().concept_count();
+        let before_forbidden: Vec<bool> = turn
+            .forbidden_mints
+            .iter()
+            .map(|w| has_live_concept_label(&engine, w, &lang))
+            .collect();
+
+        let t0 = Instant::now();
+        let tel = engine
+            .step(SensoryInput::Utterance {
+                lang: lang.clone(),
+                text: turn.text.clone(),
+            })
+            .map_err(|e| format!("soak turn {} failed: {e}", turn.id))?;
+        let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        total_latency_ms += elapsed_ms;
+
+        if engine.memory().concept_count() < before_concepts {
+            memory_corruption_count += 1;
+        }
+        for (w, existed_before) in turn.forbidden_mints.iter().zip(before_forbidden) {
+            if !existed_before && has_live_concept_label(&engine, w, &lang) {
+                spurious_concept_mint_count += 1;
+            }
+        }
+
+        let thought = neuroaxis_core::ThoughtState {
+            epoch: tel.epoch,
+            elapsed_ms: 0,
+            step_latency_ms: elapsed_ms as f64,
+            preferred_lang: lang.clone(),
+            is_idle: false,
+            idle_streak: 0,
+            sleep_cycles: engine.sleep_cycles(),
+            telemetry: tel.clone(),
+            context_state: engine.context_state().to_vec(),
+            memory_stats: neuroaxis_core::RuntimeMemoryStats::default(),
+        };
+        let (reply_text, source_label) = match vocoder.synthesize_thought_with_engine(&thought, &engine) {
+            Some(out) => {
+                if let Some(meta) = vocoder.take_last_verified_reply() {
+                    let res = engine.record_verified_dialogue_turn(
+                        true,
+                        meta.epoch,
+                        &meta.lang,
+                        meta.act,
+                        meta.affect,
+                        meta.confidence,
+                        &meta.raw_user_text,
+                        &meta.rendered_reply,
+                        &meta.copy_spans,
+                        meta.round_trip_cosine,
+                        meta.plane3_fidelity,
+                        "m100_soak_human",
+                    );
+                    match res {
+                        crate::construction_bank::QuarantineAdmissionResult::Admitted { .. } => {
+                            quarantine_admitted_total += 1;
+                        }
+                        crate::construction_bank::QuarantineAdmissionResult::RejectedQuality("round_trip_cosine") => {
+                            quarantine_rejected_cos += 1;
+                        }
+                        crate::construction_bank::QuarantineAdmissionResult::RejectedQuality(_) => {
+                            quarantine_rejected_fid += 1;
+                        }
+                        crate::construction_bank::QuarantineAdmissionResult::RejectedSkeleton => {
+                            quarantine_rejected_skel += 1;
+                        }
+                        crate::construction_bank::QuarantineAdmissionResult::RejectedEvalOverlap => {
+                            quarantine_rejected_eval += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                (out.text, format!("{:?}", out.source))
+            }
+            None => {
+                let fallback = tel
+                    .actions
+                    .iter()
+                    .find_map(|a| match a {
+                        CognitiveAction::EmitConceptualResponse { summary, .. } => Some(summary.clone()),
+                        CognitiveAction::AskQuestion { question, .. } => Some(question.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                (fallback, "Action".to_string())
+            }
+        };
+
+        if sample_turn_ids.contains(&turn.id) {
+            sample_replies.push(SoakSampleReply {
+                turn_id: turn.id,
+                lang: turn.lang.clone(),
+                topic: turn.topic.clone(),
+                user_text: turn.text.clone(),
+                reply: reply_text.clone(),
+                source: source_label,
+            });
+        }
+
+        // Verify post-restart persistence of lexical & factual corrections.
+        if let Some([subj, expected_obj, retracted_obj]) = &turn.verify_after_restart_factual {
+            corrections_persisted_total += 1;
+            let s_id = lookup_best_concept(engine.memory(), &lang, subj);
+            let e_id = lookup_best_concept(engine.memory(), &lang, expected_obj);
+            let r_id = lookup_best_concept(engine.memory(), &lang, retracted_obj);
+            let ok = match (s_id, e_id) {
+                (Some(sid), Some(eid)) => {
+                    let rels = engine.memory().typed_relations_for(sid);
+                    let has_new = rels
+                        .iter()
+                        .any(|(kind, tgt, w)| *kind == SemanticRelationKind::Hypernym && *tgt == eid && *w > 0.2);
+                    let no_old = r_id
+                        .map(|rid| {
+                            !rels
+                                .iter()
+                                .any(|(kind, tgt, w)| *kind == SemanticRelationKind::Hypernym && *tgt == rid && *w > 0.2)
+                        })
+                        .unwrap_or(true);
+                    has_new && no_old
+                }
+                _ => false,
+            };
+            if ok {
+                corrections_persisted_hits += 1;
+            }
+        }
+        if let Some([preferred, _rejected]) = &turn.verify_after_restart_lexical {
+            corrections_persisted_total += 1;
+            let ok = lookup_best_concept(engine.memory(), &lang, preferred)
+                .and_then(|cid| engine.memory().canonical_label(cid, &lang))
+                .is_some_and(|canon| normalize_token(canon) == normalize_token(preferred));
+            if ok {
+                corrections_persisted_hits += 1;
+            }
+        }
+
+        // Trigger scheduled sleep consolidation.
+        if suite.sleep_after_turns.contains(&turn.id) {
+            if turn.id == 50 {
+                // Verify SleepRetentionGate rollback once on synthetic drift.
+                engine.inject_synthetic_sleep_drift_once();
+                let ticks = engine.sleep_config().idle_trigger_streak;
+                for _ in 0..ticks {
+                    let _ = engine.step(SensoryInput::Idle);
+                }
+                if engine
+                    .last_retention_report()
+                    .is_some_and(|r| r.rolled_back)
+                {
+                    sleep_retention_rollback_verified = true;
+                }
+                sleep_cycles_run += 1;
+            }
+            let interval = engine.sleep_config().sleep_interval_ticks.max(1);
+            for _ in 0..interval {
+                let _ = engine.step(SensoryInput::Idle);
+            }
+            sleep_cycles_run += 1;
+        }
+
+        // Full save/reload restart at `suite.restart_after_turn`.
+        if turn.id == suite.restart_after_turn {
+            crate::session::save_live_session(&engine, &tmp_dir)
+                .map_err(|e| format!("soak save_live_session: {e}"))?;
+            engine = load_engine(&tmp_dir)?;
+        }
+    }
+
+    // Smoke-test M87/M88 voice on one EN and one PT rendered reply.
+    let mut voice_sample_finite = true;
+    for sample_lang in ["en", "pt"] {
+        let sample_txt = sample_replies
+            .iter()
+            .find(|s| s.lang == sample_lang && !s.reply.trim().is_empty())
+            .map(|s| s.reply.as_str())
+            .unwrap_or("Basalt is a volcanic rock.");
+        let speech = voice.synthesize(&crate::voice_synth::VoiceSynthesisRequest {
+            text: sample_txt.to_string(),
+            lang: LanguageTag::new(sample_lang),
+            intent: crate::speech_decoder::DiscourseIntent::GroundedQaAnswer,
+            affect: neuroaxis_core::AffectSnapshot::default(),
+            detail_anchor: None,
+        });
+        if speech.pcm_f32.is_empty() || !speech.pcm_f32.iter().all(|s| s.is_finite()) {
+            voice_sample_finite = false;
+        }
+    }
+    let voice_m87_m88_ok =
+        (voice_backend == "speaker_m88" || voice_backend == "expressive_m87") && voice_sample_finite;
+
+    if quarantine_admitted_total == 0 {
+        eprintln!(
+            "[soak-diag] quarantine rejects: cos={quarantine_rejected_cos} fid={quarantine_rejected_fid} skel={quarantine_rejected_skel} eval={quarantine_rejected_eval}"
+        );
+    }
+    let consolidated_constructions = engine.construction_bank().learned_entry_count();
+    let eval_overlap_leaks = engine.construction_bank().eval_overlap_rejects;
+    let corrections_persisted_rate = if corrections_persisted_total == 0 {
+        1.0
+    } else {
+        corrections_persisted_hits as f32 / corrections_persisted_total as f32
+    };
+    let mean_turn_latency_ms = if suite.turns.is_empty() {
+        0.0
+    } else {
+        total_latency_ms / suite.turns.len() as f32
+    };
+
+    let gates_passed = memory_corruption_count == 0
+        && spurious_concept_mint_count == 0
+        && corrections_persisted_hits == corrections_persisted_total
+        && eval_overlap_leaks == 0
+        && consolidated_constructions >= 1
+        && sleep_retention_rollback_verified
+        && voice_m87_m88_ok;
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    Ok(DialogueSoakReport {
+        suite_version: suite.version,
+        total_turns: suite.turns.len(),
+        en_turns,
+        pt_turns,
+        memory_corruption_count,
+        spurious_concept_mint_count,
+        corrections_persisted_hits,
+        corrections_persisted_total,
+        corrections_persisted_rate,
+        eval_overlap_leaks,
+        quarantine_admitted_total,
+        consolidated_constructions,
+        sleep_cycles_run,
+        sleep_retention_rollback_verified,
+        voice_backend,
+        voice_m87_m88_ok,
+        voice_sample_finite,
+        mean_turn_latency_ms,
+        sample_replies,
+        gates_passed,
+    })
+}
+
+pub fn print_dialogue_soak_report(r: &DialogueSoakReport) {
+    println!("=== M100 Dialogue Soak Report ({}) ===", r.suite_version);
+    println!("  Turns: {} (en={}, pt={})", r.total_turns, r.en_turns, r.pt_turns);
+    println!("  memory_corruption_count:          {}", r.memory_corruption_count);
+    println!("  spurious_concept_mint_count:      {}", r.spurious_concept_mint_count);
+    println!(
+        "  corrections_persisted_after_rst:  {}/{} ({:.1}%)",
+        r.corrections_persisted_hits,
+        r.corrections_persisted_total,
+        r.corrections_persisted_rate * 100.0
+    );
+    println!("  eval_overlap_rejects:             {}", r.eval_overlap_leaks);
+    println!("  quarantine_admitted_total:        {}", r.quarantine_admitted_total);
+    println!("  consolidated_constructions:       {}", r.consolidated_constructions);
+    println!("  sleep_cycles_run:                 {}", r.sleep_cycles_run);
+    println!("  sleep_retention_rollback_ok:      {}", r.sleep_retention_rollback_verified);
+    println!(
+        "  voice_backend:                    {} (ok={}, finite={})",
+        r.voice_backend, r.voice_m87_m88_ok, r.voice_sample_finite
+    );
+    println!("  mean_turn_latency_ms:             {:.2}ms", r.mean_turn_latency_ms);
+    println!("  GATES_PASSED:                     {}", r.gates_passed);
+    println!("--- Sample Rendered EN/PT Replies ---");
+    for s in &r.sample_replies {
+        println!(
+            "  [T{:02} {} {}] ({}) \"{}\" -> \"{}\"",
+            s.turn_id, s.lang, s.topic, s.source, s.user_text, s.reply
+        );
+    }
 }

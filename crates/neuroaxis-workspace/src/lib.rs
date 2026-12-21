@@ -398,7 +398,7 @@ pub use vision_bind::{
 pub use vram_memory::VramMemoryIndex;
 pub use voice_synth::{
     AudioSpeechDecoder, FormantVoiceSynthesizer, SynthesizedSpeech, VOICE_SAMPLE_RATE,
-    VoiceProsodyConfig, VoiceSynthesisRequest, play_wav_nonblocking,
+    VoiceProsodyConfig, VoiceSynthesisRequest, discourse_intent_from_thought, play_wav_nonblocking,
 };
 pub use web_cockpit::{
     AudioSpatialTelemetry, COCKPIT_HTML, CockpitGraphEdge, CockpitGraphNode, CockpitSnapshot,

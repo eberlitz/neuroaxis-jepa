@@ -271,6 +271,7 @@ pub enum RuntimeCommand {
     },
     AttachSubscriber(Box<dyn OutputSubscriber>),
     AttachCodeVocoder(Box<CodeVocoderPipeline>),
+    RecordVerifiedDialogueTurn(Box<crate::vocoder_pipeline::VerifiedReplyMeta>),
     SynthesizeCode {
         task_name: String,
         lang: CodeLang,
@@ -685,6 +686,14 @@ impl RuntimeHandle {
     /// Attaches an optional native `BD3-LM` [`CodeVocoderPipeline`] (`M58b`) onto the runtime.
     pub fn attach_code_vocoder(&self, pipe: CodeVocoderPipeline) -> Result<(), WorkspaceError> {
         self.send_cmd(RuntimeCommand::AttachCodeVocoder(Box::new(pipe)))
+    }
+
+    /// Forwards a verified live dialogue reply for `M100` quarantine (`D-096`).
+    pub fn record_verified_dialogue_turn(
+        &self,
+        meta: crate::vocoder_pipeline::VerifiedReplyMeta,
+    ) -> Result<(), WorkspaceError> {
+        self.send_cmd(RuntimeCommand::RecordVerifiedDialogueTurn(Box::new(meta)))
     }
 
     /// Runs scoped Rust/Python AST-hole synthesis & compiler-guided repair on the attached
@@ -1335,6 +1344,22 @@ impl RuntimeWorkerState {
             }
             RuntimeCommand::AttachCodeVocoder(pipe) => {
                 self.code_vocoder = Some(*pipe);
+            }
+            RuntimeCommand::RecordVerifiedDialogueTurn(meta) => {
+                let _ = engine.record_verified_dialogue_turn(
+                    true,
+                    meta.epoch,
+                    &meta.lang,
+                    meta.act,
+                    meta.affect,
+                    meta.confidence,
+                    &meta.raw_user_text,
+                    &meta.rendered_reply,
+                    &meta.copy_spans,
+                    meta.round_trip_cosine,
+                    meta.plane3_fidelity,
+                    "daemon_human_chat",
+                );
             }
             RuntimeCommand::SynthesizeCode {
                 task_name,

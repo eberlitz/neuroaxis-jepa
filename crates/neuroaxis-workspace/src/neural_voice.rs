@@ -804,6 +804,19 @@ impl NeuralVoiceSynthesizer {
         self.speaker_cfm.is_some() && self.vocos.is_some()
     }
 
+    /// Returns the active voice backend label (`speaker_m88`, `expressive_m87`, `neural_m64`, or `klatt`).
+    pub fn active_backend_label(&self) -> &'static str {
+        if self.is_speaker_loaded() {
+            "speaker_m88"
+        } else if self.is_expressive_loaded() {
+            "expressive_m87"
+        } else if self.is_neural_loaded() {
+            "neural_m64"
+        } else {
+            "klatt"
+        }
+    }
+
     /// Synthesizes speech with ToM consent enforcement for [`DiscourseIntent::ConsentedImitation`] (`M88`).
     /// Refuses imitation unless `tom` contains a recorded `granted == true` consent for `target_speaker_id`.
     pub fn synthesize_with_consent_policy(

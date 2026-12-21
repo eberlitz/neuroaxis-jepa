@@ -928,3 +928,47 @@
 
 - **Per-lang adapter A/B (`no adapter -> +adapter`):** `[en]` `d2 0.9020->0.9130, cos 0.6503->0.6635` (win); `[pt]` `d2 0.9623->0.9804, cos 0.6827->0.6831` (win); `[es]` `d2 0.9592->0.9592, cos 0.6844->0.6817` (tie); `[de]` `d2 0.9787->0.9556, cos 0.6927->0.6733` (slight dip; thin `oasst1` share).
 - **Verification:** `0` frozen core `.bpk` writes (all 5 SHA-256 unchanged), `clippy -D warnings` **0 issues**, `11/11` `neuroaxis-grounding text_vocoder` & `5/5` `neuroaxis-workspace` M99 tests PASS.
+
+### D-096 — Milestone 100 (`DIALOGUE-4`): Online Conversational Consolidation, M87/M88 Voice Integration & Multi-Turn Soak *(2026-12-21 — Completed — All Gates PASS)*
+- **Objective:** Close the native grounded dialogue track (`M97`–`M100`) by adding provenance-quarantined online conversational consolidation into `EpisodicConstructionBank` under `SleepRetentionGate` (strictly persisted per session at `<session_dir>/construction_bank.json`), integrating the completed `M87`/`M88` neural voice (`SpeakerVoiceCfmModel` → `ExpressiveVoiceCfmModel` → `M64` → Klatt) and full `M97`–`M100` dialogue stack into `daemon`, `chat`, `ui`, and `mcp` by default, and verifying everything with a `100`-turn multi-topic `EN` + `PT` live soak.
+- **Pre-Registered Quarantine Admission Thresholds (unchanged):**
+  - `min_corroboration_count = 2` (distinct epochs)
+  - `min_round_trip_cosine = 0.55` (`ContextualTextEncoder` round-trip cosine vs preverbal plan)
+  - `min_plane3_fidelity = 1.0` (100% grounded span preservation)
+  - `zero_eval_split_overlap = true` (FNV-1a normalized hash exclusion over `dialogue_bench_suite.json`, `dialogue_noisy_suite.json`, and `dialogue_broca_suite.json`, incl. `user_text`)
+  - `max_quarantine_entries = 128`, `max_learned_constructions = 128`, `quarantine_ttl_sleeps = 4`
+  - Strict `M67` provenance: external human turns only (`!is_idle`, not `inner_voice`, not dream/imagination)
+- **Implementation Highlights:**
+  - `construction_bank.rs`: `ConversationalConsolidationConfig`, `QuarantinedConstruction`, `QuarantineAdmissionResult`, `ConstructionConsolidationReport`, `load_default_eval_exclusions`, `has_eval_overlap`, `extract_skeleton`, `quarantine_verified_turn`, `consolidate_in_sleep`, and `retrieve_top_k_readonly`.
+  - `engine.rs` + `session.rs`: `CognitiveEngine` owns live `EpisodicConstructionBank`, runs `consolidate_in_sleep` inside `SleepRetentionGate` with atomic rollback on drift, and persists strictly to `<session_dir>/construction_bank.json` (zero writes to `data/checkpoints/construction_bank.json`).
+  - `specialists.rs`: In dialogue mode, interrogatives ending in `?` never mint unknown concepts into memory (pushes to `uncertain_spans` instead).
+  - `vocoder_pipeline.rs` + `inner_voice.rs`: `VerifiedReplyMeta`, hypernym-prioritized 2-span `Plane-3` inpainting (`focused_spans` <= 2 while keeping all 16 multi-turn + Core v3 `slots` intact), `clean_rendered_whitespace`, `select_best_draft_with_lookup` for apples-to-apples lexicon-lookup round-trip cosine, and `on_routed` delegating to `synthesize_thought_with_engine`.
+  - `neural_voice.rs` + `voice_synth.rs` + `runtime.rs` + `daemon.rs` + `ipc.rs` + `mcp.rs` + `cli/src/runtime.rs`: `TextVocoderPipeline` registered BEFORE `AudioSpeechDecoder` in daemon so `M88`/`M87` neural voice speaks the rendered `M99` Broca reply (`voice_backend` in `DaemonStatus`, Idle/Sleep strictly silent, `ConsentedImitation` consent-gated); `daemon` and `chat` auto-enable `speaker_m88`/`expressive_m87` voice (`--no-voice` opts out, `--voice` enables audible `pw-play`), forward verified replies to M100 quarantine, and report `Wernicke`/`Bank`/`Voice` in the banner; `mcp` `tool_chat` surfaces native `TextVocoder` output when no external talker is configured.
+- **Measured `bench dialogue --soak` Results (`data/baselines/m100_soak_results.json`, `100` turns: `50` EN + `50` PT, cloned `data/sessions/live`):**
+  - `memory_corruption_count`: **`0`** (**PASS**)
+  - `spurious_concept_mint_count`: **`0`** (fixed from `4` via interrogative mint guard; **PASS**)
+  - `corrections_persisted_after_rst`: **`6/6 (100.0%)`** across full `save_live_session`/`load_live_session` restart (**PASS**)
+  - `eval_overlap_rejects`: **`0`** (**PASS**)
+  - `quarantine_admitted_total`: **`96`** | `consolidated_constructions`: **`11`** (**PASS**)
+  - `sleep_cycles_run`: `5` | `sleep_retention_rollback_ok`: **`true`** (**PASS**)
+  - `voice_backend`: **`speaker_m88 (ok=true, finite=true)`** (**PASS**)
+  - `mean_turn_latency_ms`: **`24.60ms`** | **`GATES_PASSED: true`**
+- **Sample Real Rendered `EN`/`PT` Replies:**
+  - `[T06 en animals] "hound, not mutt" -> "Using hound dog."`
+  - `[T09 en animals] "What is a wolf?" -> "wolf a of canine."`
+  - `[T26 pt animals] "O que é lince?" -> "Aqui, lince. gato-bravo."`
+  - `[T40 pt geography] "O que é marmore?" -> "Isto é, marmore. pedra."`
+  - `[T55 en music] "sofa, not settee" -> "Using sofa seat."`
+  - `[T68 en computing] "penguin is a bird, not a fish" -> "Using penguin bird."`
+  - `[T79 pt computing] "pinguim é uma ave, não um peixe" -> "Certo: pinguim ave."`
+  - `[T81 en animals] "What is a penguin?" -> "Specifically, penguin. bird."`
+  - `[T82 en animals] "What is a hound?" -> "Specifically, hound. dog."`
+  - `[T91 pt animals] "O que é pinguim?" -> "Aqui, pinguim. ave."`
+- **Verification Gate:** All 5 frozen core `.bpk` files + `data/checkpoints/construction_bank.json` SHA-256 unchanged byte-for-byte; `cargo clippy --offline --workspace --all-targets -- -D warnings` **No issues found**; `cargo test --offline --workspace -- --test-threads=1` **`520 passed (17 suites, 293.69s)`**; `eval --session data/sessions/live` **`Composite Score: 100.0 / 100.0`** (`72.00s`, `quar_leaks=0`, `prov_leaks=0`, `idle_ok=true`, `iv_containment=true`).
+- **Baseline Frozen SHA-256 Hashes:**
+  - `grounding_512d.bpk`: `fada859fd689ad0e63c826ac6d8352d5cc78b0ba2edc9617e179523e1bde0b7b`
+  - `contextual_text_512d.bpk`: `82880aca692d13a110ce73f1dc66e65911ce6d49ff5dc6c6ea3b12c9736bed8c`
+  - `vision_encoder_512d.bpk`: `d3939c3f5c275bbaae8f8f37b317cb5b5379261129f1637376ff488b51367547`
+  - `audio_encoder_512d.bpk`: `78d36da2347416e90f38cefe44c0fa71f19b21cc8550775dadfdcf5c7473e5ee`
+  - `workspace_jepa_v3_512d.bpk`: `011b148976e43896ba8a6202134cfb8e49c85e834965a511bffe041e3250ad15`
+  - `data/checkpoints/construction_bank.json`: `1867b9a2a91740100c57d5d018c423ddf674e602996bf5a956bd342e0df5aa4c`

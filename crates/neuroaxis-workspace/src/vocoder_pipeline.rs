@@ -459,6 +459,24 @@ pub(crate) fn build_live_vocoder_inputs(
                 .unwrap_or_default();
             push_span_and_slot(lbl, emb, true);
             if idx == 0 {
+                // Prefer typed Hypernym relations (sorted by descending strength) before generic Hebbian neighbors.
+                let mut hypernyms: Vec<(neuroaxis_core::ConceptId, f32)> = engine
+                    .memory()
+                    .typed_relations_for(canon)
+                    .into_iter()
+                    .filter(|(k, _, w)| *k == neuroaxis_core::SemanticRelationKind::Hypernym && *w > 0.2)
+                    .map(|(_, tgt, w)| (tgt, w))
+                    .collect();
+                hypernyms.sort_by(|a, b| b.1.total_cmp(&a.1));
+                for (tgt, _) in hypernyms.into_iter().take(2) {
+                    let tcanon = engine.memory().canonical_id(tgt);
+                    if let (Some(tl), Some(te)) = (
+                        engine.memory().preferred_label(tcanon, lang),
+                        engine.memory().concept_embedding(tcanon),
+                    ) {
+                        push_span_and_slot(tl, te, true);
+                    }
+                }
                 for (_, tgt, _) in engine.memory().relations_for(canon).iter().take(3) {
                     let tcanon = engine.memory().canonical_id(*tgt);
                     if let (Some(tl), Some(te)) = (
@@ -539,6 +557,33 @@ pub(crate) fn build_live_vocoder_inputs(
     (slots, copy_keys, copy_spans)
 }
 
+fn clean_rendered_whitespace(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(" .", ".")
+        .replace(" ,", ",")
+        .replace(" ?", "?")
+        .replace(" !", "!")
+        .replace(" :", ":")
+        .replace(" ;", ";")
+}
+
+/// Metadata for a verified live dialogue reply eligible for `M100` quarantine (`D-096`).
+#[derive(Debug, Clone)]
+pub struct VerifiedReplyMeta {
+    pub epoch: u64,
+    pub raw_user_text: String,
+    pub rendered_reply: String,
+    pub copy_spans: Vec<String>,
+    pub act: DialogueAct,
+    pub affect: AffectBucket,
+    pub confidence: ConfidenceBucket,
+    pub lang: String,
+    pub round_trip_cosine: f32,
+    pub plane3_fidelity: f32,
+}
+
 /// Native Block-Masked-Diffusion `TextVocoder` output pipeline with strict `Idle`/`Sleep`
 /// silence, `M99` Episodic Construction Bank + lazy per-language adapters + Levelt covert
 /// self-monitor (`K = 3`), and automatic failover to native Broca v2 (`M57`/`M99`).
@@ -552,8 +597,11 @@ pub struct TextVocoderPipeline {
     device: Device,
     stats: TextVocoderPipelineStats,
     last_output: Option<TalkerOutput>,
+    last_verified_reply: Option<VerifiedReplyMeta>,
+    recent_construction_ids: Vec<String>,
     sink: Option<mpsc::Sender<TalkerOutput>>,
     latest_slot: Option<Arc<Mutex<Option<TalkerOutput>>>>,
+    latest_verified_slot: Option<Arc<Mutex<Option<VerifiedReplyMeta>>>>,
 }
 
 impl TextVocoderPipeline {
@@ -569,8 +617,11 @@ impl TextVocoderPipeline {
             device: device.without_autodiff(),
             stats: TextVocoderPipelineStats::default(),
             last_output: None,
+            last_verified_reply: None,
+            recent_construction_ids: Vec::new(),
             sink: None,
             latest_slot: None,
+            latest_verified_slot: None,
         }
     }
 
@@ -591,8 +642,11 @@ impl TextVocoderPipeline {
             device: device.without_autodiff(),
             stats: TextVocoderPipelineStats::default(),
             last_output: None,
+            last_verified_reply: None,
+            recent_construction_ids: Vec::new(),
             sink: None,
             latest_slot: None,
+            latest_verified_slot: None,
         }
     }
 
@@ -653,6 +707,26 @@ impl TextVocoderPipeline {
     pub fn with_latest_slot(mut self, slot: Arc<Mutex<Option<TalkerOutput>>>) -> Self {
         self.latest_slot = Some(slot);
         self
+    }
+
+    /// Attaches a shared slot forwarding verified live replies for `M100` quarantine (`D-096`).
+    pub fn with_verified_slot(mut self, slot: Arc<Mutex<Option<VerifiedReplyMeta>>>) -> Self {
+        self.latest_verified_slot = Some(slot);
+        self
+    }
+
+    /// Takes the most recent verified live reply metadata produced by this pipeline (`M100`).
+    pub fn take_last_verified_reply(&mut self) -> Option<VerifiedReplyMeta> {
+        self.last_verified_reply.take()
+    }
+
+    fn record_verified_reply(&mut self, meta: VerifiedReplyMeta) {
+        self.last_verified_reply = Some(meta.clone());
+        if let Some(ref slot) = self.latest_verified_slot {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(meta);
+            }
+        }
     }
 
     fn record_output(&mut self, out: TalkerOutput) -> Option<TalkerOutput> {
@@ -717,14 +791,25 @@ impl TextVocoderPipeline {
             self.stats.silent_skips = self.stats.silent_skips.saturating_add(1);
             return None;
         }
-        let act = engine
-            .discourse_memory()
-            .recent_turns()
-            .back()
-            .map(|t| t.parsed_act);
+        let last_turn = engine.discourse_memory().recent_turns().back();
+        let act = last_turn.map(|t| t.parsed_act);
+        let raw_user_text = last_turn
+            .map(|t| t.raw_text.as_str())
+            .unwrap_or(thought.telemetry.input_summary.as_str());
         let (slots, copy_keys, copy_spans) =
             build_live_vocoder_inputs(engine, thought, engine.workspace_summary());
-        self.synthesize_for_thought_with_act(thought, act, &slots, &copy_keys, &copy_spans)
+        self.synthesize_for_thought_with_context(
+            thought,
+            act,
+            raw_user_text,
+            Some(engine),
+            Some(engine.construction_bank()),
+            Some(engine.workspace_summary()),
+            engine.contextual_text_encoder(),
+            &slots,
+            &copy_keys,
+            &copy_spans,
+        )
     }
 
     fn emit_broca_failover(&mut self, thought: &ThoughtState, reason: String, t0: Instant) -> Option<TalkerOutput> {
@@ -747,20 +832,16 @@ impl TextVocoderPipeline {
         self.record_output(out)
     }
 
-    fn synthesize_for_thought(
-        &mut self,
-        thought: &ThoughtState,
-        slots: &[Vec<f32>],
-        copy_keys: &[Vec<f32>],
-        copy_spans: &[String],
-    ) -> Option<TalkerOutput> {
-        self.synthesize_for_thought_with_act(thought, None, slots, copy_keys, copy_spans)
-    }
-
-    fn synthesize_for_thought_with_act(
+    #[allow(clippy::too_many_arguments)]
+    fn synthesize_for_thought_with_context(
         &mut self,
         thought: &ThoughtState,
         act_opt: Option<DialogueAct>,
+        raw_user_text: &str,
+        engine_opt: Option<&CognitiveEngine>,
+        bank_override: Option<&EpisodicConstructionBank>,
+        preverbal_plan: Option<&[f32]>,
+        ctx_enc: Option<&neuroaxis_grounding::ContextualTextEncoder>,
         slots: &[Vec<f32>],
         copy_keys: &[Vec<f32>],
         copy_spans: &[String],
@@ -797,21 +878,59 @@ impl TextVocoderPipeline {
         let affect_b = AffectBucket::from_valence_pain_joy(aff.valence, aff.pain, aff.joy);
         let conf_b = ConfidenceBucket::from_confidence(1.0 - thought.telemetry.epistemic_dispersion);
 
-        // Retrieve top-3 grounded construction skeletons & compile masked canvases (`M99`).
+        // Retrieve top-3 grounded construction skeletons & compile masked canvases (`M99`/`M100`).
         let entries = if !copy_spans.is_empty() {
-            self.construction_bank.retrieve_top_k(
+            let bank = bank_override.unwrap_or(&self.construction_bank);
+            let out = bank.retrieve_top_k_readonly(
                 act,
                 affect_b,
                 conf_b,
                 lang_str,
                 slots.first().map(Vec::as_slice),
                 3,
-            )
+                &self.recent_construction_ids,
+            );
+            if let Some(first) = out.first() {
+                self.recent_construction_ids.push(first.id.clone());
+                if self.recent_construction_ids.len() > 8 {
+                    self.recent_construction_ids.remove(0);
+                }
+            }
+            out
         } else {
             Vec::new()
         };
 
         if !entries.is_empty() {
+            // Focus `Plane-3` inpainting on the top 2 grounded spans (`{SLOT_0}`, `{SLOT_1}`) while
+            // keeping all 16 multi-turn + Core v3 `slots` intact (`M99`/`M100`).
+            let focused_n = copy_spans.len().min(2);
+            let focused_spans = &copy_spans[..focused_n];
+            let focused_keys = &copy_keys[..copy_keys.len().min(focused_n)];
+            let lang_tag = &thought.preferred_lang;
+            let lookup_fn = |w: &str| -> Option<&[f32]> {
+                engine_opt.and_then(|eng| {
+                    eng.memory()
+                        .resolve_lexeme(lang_tag, w)
+                        .first()
+                        .and_then(|&(c, _)| {
+                            eng.memory().concept_embedding(eng.memory().canonical_id(c))
+                        })
+                })
+            };
+            let encoded_span_plan: Option<Vec<f32>> = ctx_enc.and_then(|enc| {
+                let query = focused_spans.join(" ");
+                enc.encode_sentences_with_lookup(&[query], lookup_fn, &self.device)
+                    .ok()
+                    .and_then(|mut v| v.pop())
+                    .filter(|v| l2_norm(v) > 1e-6)
+                    .map(|v| l2_normalize(&v))
+            });
+            let monitor_plan = encoded_span_plan
+                .as_deref()
+                .or_else(|| slots.first().map(Vec::as_slice))
+                .or(preverbal_plan);
+
             let mut drafts = Vec::with_capacity(entries.len());
             let mut total_copy_hits = 0usize;
             for (k, entry) in entries.iter().take(3).enumerate() {
@@ -819,7 +938,7 @@ impl TextVocoderPipeline {
                     entry,
                     bpe,
                     voc.block_size(),
-                    copy_spans.len(),
+                    focused_spans.len(),
                 );
                 if hole_mask.iter().any(|&h| h) {
                     let seed = thought.epoch.wrapping_mul(0x9E37_79B9) ^ (k as u64 + 1);
@@ -830,45 +949,68 @@ impl TextVocoderPipeline {
                         &hole_mask,
                         slots,
                         &cond,
-                        copy_keys,
-                        copy_spans,
+                        focused_keys,
+                        focused_spans,
                         6,
                         0.45 * (k as f32),
                         seed,
                         adp_ref,
                         &self.device,
                     ) {
-                        if res.all_finite && !res.text.trim().is_empty() {
+                        let cleaned = clean_rendered_whitespace(&res.text);
+                        if res.all_finite && !cleaned.is_empty() {
                             total_copy_hits += res.copy_hits;
-                            drafts.push(res.text.trim().to_string());
+                            drafts.push(cleaned);
                         }
                     }
                 } else {
-                    drafts.push(EpisodicConstructionBank::realize_grounded_fallback(
-                        entry,
-                        copy_spans,
+                    drafts.push(clean_rendered_whitespace(
+                        &EpisodicConstructionBank::realize_grounded_fallback(entry, focused_spans),
                     ));
                 }
             }
-            let decision = self.self_monitor.select_best_draft(
+            let decision = self.self_monitor.select_best_draft_with_lookup(
                 &drafts,
-                copy_spans,
+                focused_spans,
                 &[],
-                None,
-                None,
+                monitor_plan,
+                ctx_enc,
+                lookup_fn,
                 &self.device,
             );
-            let chosen = decision.winner.map(|w| w.text).or_else(|| {
-                entries
-                    .first()
-                    .map(|e| EpisodicConstructionBank::realize_grounded_fallback(e, copy_spans))
-            });
+            let (chosen, win_cos, win_fid) = match decision.winner {
+                Some(w) => (Some(w.text), w.round_trip_cosine, w.plane3_fidelity),
+                None => {
+                    let fb = entries
+                        .first()
+                        .map(|e| EpisodicConstructionBank::realize_grounded_fallback(e, focused_spans));
+                    let fid = fb
+                        .as_deref()
+                        .map(|t| LeveltSelfMonitor::plane3_fidelity(t, focused_spans))
+                        .unwrap_or(0.0);
+                    (fb, 0.5, fid)
+                }
+            };
             if let Some(text) = chosen {
                 self.stats.native_emissions = self.stats.native_emissions.saturating_add(1);
                 self.stats.total_copy_hits = self
                     .stats
                     .total_copy_hits
                     .saturating_add(total_copy_hits as u64);
+                if !focused_spans.is_empty() && win_fid >= 1.0 {
+                    self.record_verified_reply(VerifiedReplyMeta {
+                        epoch: thought.epoch,
+                        raw_user_text: raw_user_text.to_string(),
+                        rendered_reply: text.clone(),
+                        copy_spans: focused_spans.to_vec(),
+                        act,
+                        affect: affect_b,
+                        confidence: conf_b,
+                        lang: lang_str.to_string(),
+                        round_trip_cosine: win_cos,
+                        plane3_fidelity: win_fid,
+                    });
+                }
                 let out = TalkerOutput {
                     epoch: thought.epoch,
                     language: thought.preferred_lang.clone(),
@@ -937,7 +1079,18 @@ impl OutputPipeline for TextVocoderPipeline {
         if !thought.context_state.is_empty() && l2_norm(&thought.context_state) > 1e-6 {
             slots.push(l2_normalize(&thought.context_state));
         }
-        self.synthesize_for_thought(thought, &slots, &[], &[])
+        self.synthesize_for_thought_with_context(
+            thought,
+            None,
+            &thought.telemetry.input_summary,
+            None,
+            None,
+            None,
+            None,
+            &slots,
+            &[],
+            &[],
+        )
     }
 }
 
@@ -955,9 +1108,7 @@ impl RoutedDecoder for TextVocoderPipeline {
             self.stats.silent_skips = self.stats.silent_skips.saturating_add(1);
             return;
         }
-        let (slots, copy_keys, copy_spans) =
-            build_live_vocoder_inputs(engine, &packet.thought, &packet.workspace_summary);
-        let _ = self.synthesize_for_thought(&packet.thought, &slots, &copy_keys, &copy_spans);
+        let _ = self.synthesize_thought_with_engine(&packet.thought, engine);
     }
 }
 

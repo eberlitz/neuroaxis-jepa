@@ -28,6 +28,10 @@ use crate::discourse::{
     try_handle_contrast_repair, try_handle_contrast_repair_from_spans,
     try_induce_typed_relations_with_grammar,
 };
+use crate::construction_bank::{
+    AffectBucket, ConfidenceBucket, ConversationalConsolidationConfig, EpisodicConstructionBank,
+    QuarantineAdmissionResult,
+};
 use crate::encoder_alignment::{AlignedEncoderBridge, AnchorPair, semantic_drift_compensation};
 use crate::frame_learner::SyntacticFrameLearner;
 use crate::generator::generate_conceptual_response_with_grammar;
@@ -164,6 +168,8 @@ pub struct CognitiveEngine {
     discourse_memory: DiscourseMemory,
     dialogue_m97_enabled: bool,
     wernicke: Option<crate::wernicke::WernickeHead>,
+    construction_bank: EpisodicConstructionBank,
+    conversational_consolidation_config: ConversationalConsolidationConfig,
     preferred_lang: LanguageTag,
     corpus_study_mode: bool,
     last_stimulus_source: Option<RelationSource>,
@@ -326,6 +332,12 @@ impl CognitiveEngine {
             discourse_memory: DiscourseMemory::default(),
             dialogue_m97_enabled: true,
             wernicke: None,
+            construction_bank: {
+                let mut bank = EpisodicConstructionBank::default_multilingual();
+                bank.load_default_eval_exclusions();
+                bank
+            },
+            conversational_consolidation_config: ConversationalConsolidationConfig::default(),
             preferred_lang: LanguageTag::en(),
             corpus_study_mode: false,
             last_stimulus_source: None,
@@ -1995,6 +2007,61 @@ impl CognitiveEngine {
         self.retention_gate.set_config(cfg);
     }
 
+    /// Read-only access to the live session `EpisodicConstructionBank` (`M99`/`M100`).
+    pub fn construction_bank(&self) -> &EpisodicConstructionBank {
+        &self.construction_bank
+    }
+
+    /// Mutable access to the live session `EpisodicConstructionBank` (`M99`/`M100`).
+    pub fn construction_bank_mut(&mut self) -> &mut EpisodicConstructionBank {
+        &mut self.construction_bank
+    }
+
+    /// Installs a loaded `EpisodicConstructionBank`, always refreshing held-out eval exclusions.
+    pub fn set_construction_bank(&mut self, mut bank: EpisodicConstructionBank) {
+        bank.load_default_eval_exclusions();
+        self.construction_bank = bank;
+    }
+
+    /// Returns the active `M100` conversational consolidation thresholds.
+    pub fn conversational_consolidation_config(&self) -> &ConversationalConsolidationConfig {
+        &self.conversational_consolidation_config
+    }
+
+    /// Quarantines a verified external human conversational turn for later sleep consolidation (`M100`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_verified_dialogue_turn(
+        &mut self,
+        is_external_human: bool,
+        epoch: u64,
+        lang: &str,
+        act: DialogueAct,
+        affect: AffectBucket,
+        confidence: ConfidenceBucket,
+        raw_user_text: &str,
+        rendered_reply: &str,
+        copy_spans: &[String],
+        round_trip_cosine: f32,
+        plane3_fidelity: f32,
+        provenance: &str,
+    ) -> QuarantineAdmissionResult {
+        self.construction_bank.quarantine_verified_turn(
+            &self.conversational_consolidation_config,
+            is_external_human,
+            epoch,
+            lang,
+            act,
+            affect,
+            confidence,
+            raw_user_text,
+            rendered_reply,
+            copy_spans,
+            round_trip_cosine,
+            plane3_fidelity,
+            provenance,
+        )
+    }
+
     /// Enables or disables unattended corpus provenance (`RelationSource::Corpus`) for `step` /
     /// `step_paragraph` calls (interactive `HumanDirect` callers use `step_with_source`).
     pub fn set_corpus_study_mode(&mut self, enabled: bool) {
@@ -3648,6 +3715,7 @@ impl CognitiveEngine {
                 let prev_adapters = self.perceptual_adapters.clone();
                 let prev_rim_pool = self.rim_pool.clone();
                 let prev_rim_states = self.rim_states.clone();
+                let prev_construction_bank = self.construction_bank.clone();
                 let mut tracked_modalities = vec![
                     ModalityId::vision(),
                     ModalityId::audio(),
@@ -3703,6 +3771,9 @@ impl CognitiveEngine {
                     self.vram_index.sync_modified_rows(&mut self.memory);
                     sleep_neural_actions.extend(perc_actions);
                 }
+                let _bank_rep = self
+                    .construction_bank
+                    .consolidate_in_sleep(&self.conversational_consolidation_config);
 
                 if self.retention_gate.take_synthetic_drift_armed() {
                     self.policy.invert_precision_for_drift_test();
@@ -3724,6 +3795,7 @@ impl CognitiveEngine {
                     self.perceptual_adapters = prev_adapters;
                     self.rim_pool = prev_rim_pool;
                     self.rim_states = prev_rim_states;
+                    self.construction_bank = prev_construction_bank;
                     for (mod_id, protos) in prev_modality_protos {
                         for (cid, proto) in protos {
                             let _ = self.memory.update_perceptual_embedding(
@@ -8705,6 +8777,82 @@ mod tests {
         let decoded: SensoryFrame =
             serde_json::from_value(legacy_frame_json).expect("legacy SensoryFrame deserializes");
         assert!(!decoded.is_imagination);
+    }
+
+    #[test]
+    fn m100_sleep_retention_gate_rolls_back_construction_bank_on_drift() {
+        let device = Device::flex();
+        let cfg = WorkspaceConfig::compact(16);
+        let mem = AssociativeMemory::new(16);
+        let model = WorkspaceModel::new(&cfg, &device);
+        let mut engine = CognitiveEngine::new(model, mem, cfg, device);
+
+        let base_count = engine.construction_bank().entries.len();
+        assert_eq!(
+            engine.record_verified_dialogue_turn(
+                true,
+                1,
+                "en",
+                DialogueAct::Query,
+                AffectBucket::Neutral,
+                ConfidenceBucket::High,
+                "Describe quartz crystals.",
+                "Clearly quartz is a crystal.",
+                &["quartz".into(), "crystal".into()],
+                0.80,
+                1.0,
+                "human_chat",
+            ),
+            QuarantineAdmissionResult::Admitted { corroborations: 1 }
+        );
+        assert_eq!(
+            engine.record_verified_dialogue_turn(
+                true,
+                2,
+                "en",
+                DialogueAct::Query,
+                AffectBucket::Neutral,
+                ConfidenceBucket::High,
+                "Describe marble stone.",
+                "Clearly marble is a stone.",
+                &["marble".into(), "stone".into()],
+                0.82,
+                1.0,
+                "human_chat",
+            ),
+            QuarantineAdmissionResult::Admitted { corroborations: 2 }
+        );
+        assert_eq!(engine.construction_bank().quarantine_len(), 2 - 1);
+
+        // Arm synthetic drift so the retention gate fails and must roll back construction_bank too.
+        engine.inject_synthetic_sleep_drift_once();
+        let sleep_after = engine.sleep_config().idle_trigger_streak;
+        for _ in 0..sleep_after {
+            let _ = engine.step(SensoryInput::Idle).expect("idle sleep step");
+        }
+        let report = engine
+            .last_retention_report()
+            .expect("retention report recorded");
+        assert!(report.rolled_back, "expected retention gate rollback on drift");
+        assert_eq!(
+            engine.construction_bank().entries.len(),
+            base_count,
+            "construction_bank promotions must roll back on SleepRetentionGate failure"
+        );
+        assert_eq!(
+            engine.construction_bank().quarantine_len(),
+            1,
+            "quarantine state must also roll back atomically"
+        );
+
+        // Clean sleep without drift promotes the corroborated skeleton.
+        let interval = engine.sleep_config().sleep_interval_ticks.max(1);
+        for _ in 0..interval {
+            let _ = engine.step(SensoryInput::Idle).expect("clean idle sleep step");
+        }
+        assert_eq!(engine.construction_bank().entries.len(), base_count + 1);
+        assert_eq!(engine.construction_bank().learned_entry_count(), 1);
+        assert_eq!(engine.construction_bank().quarantine_len(), 0);
     }
 
     #[test]

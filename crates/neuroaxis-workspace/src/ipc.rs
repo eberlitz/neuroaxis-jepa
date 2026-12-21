@@ -592,15 +592,42 @@ fn handle_rpc_request(
         IpcRequest::Subscribe { .. } => IpcResponse::Error {
             message: "internal subscribe dispatch error".to_string(),
         },
-        IpcRequest::StepInput { input } => match handle.step_and_wait(input) {
-            Ok(t) => IpcResponse::Thought(Box::new(t)),
-            Err(e) => IpcResponse::Error {
-                message: e.to_string(),
-            },
-        },
+        IpcRequest::StepInput { input } => {
+            let is_human_utterance = matches!(input, SensoryInput::Utterance { .. });
+            match handle.step_and_wait(input) {
+                Ok(t) => {
+                    if is_human_utterance {
+                        let verified = shared
+                            .lock()
+                            .ok()
+                            .and_then(|s| s.latest_verified_slot.lock().ok().and_then(|mut g| g.take()));
+                        if let Some(meta) = verified {
+                            if meta.epoch == t.epoch {
+                                let _ = handle.record_verified_dialogue_turn(meta);
+                            }
+                        }
+                    }
+                    IpcResponse::Thought(Box::new(t))
+                }
+                Err(e) => IpcResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
         IpcRequest::StepParagraph { lang, text } => {
             match handle.step_paragraph_and_wait(lang, text) {
-                Ok(t) => IpcResponse::Thought(Box::new(t)),
+                Ok(t) => {
+                    let verified = shared
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.latest_verified_slot.lock().ok().and_then(|mut g| g.take()));
+                    if let Some(meta) = verified {
+                        if meta.epoch == t.epoch {
+                            let _ = handle.record_verified_dialogue_turn(meta);
+                        }
+                    }
+                    IpcResponse::Thought(Box::new(t))
+                }
                 Err(e) => IpcResponse::Error {
                     message: e.to_string(),
                 },

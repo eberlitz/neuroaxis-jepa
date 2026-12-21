@@ -5305,7 +5305,9 @@ pub(crate) fn run_dialogue_bench_cli(args: &[String]) -> Result<(), String> {
     let baseline = args.iter().any(|a| a == "--baseline");
     let noisy = args.iter().any(|a| a == "--noisy");
     let broca = args.iter().any(|a| a == "--broca");
-    let json_out = parse_optional_path_flag(args, "--json")?;
+    let soak = args.iter().any(|a| a == "--soak");
+    let json_out = parse_optional_path_flag(args, "--json")?
+        .or(parse_optional_path_flag(args, "--out")?);
     let compare_path = parse_optional_path_flag(args, "--compare")?;
     let suite_path = parse_optional_path_flag(args, "--suite")?;
     let session_dir = parse_optional_path_flag(args, "--session")?;
@@ -5313,6 +5315,32 @@ pub(crate) fn run_dialogue_bench_cli(args: &[String]) -> Result<(), String> {
     let vocoder_path = parse_optional_path_flag(args, "--vocoder")?;
     let adapters_dir = parse_optional_path_flag(args, "--adapters")?;
     let bank_path = parse_optional_path_flag(args, "--bank")?;
+
+    if soak {
+        let data_root = default_data_root();
+        let sdir = session_dir.unwrap_or_else(|| data_root.join("sessions").join("live"));
+        let ckpt_dir = data_root.join("checkpoints");
+        let report = neuroaxis_workspace::dialogue_bench::run_dialogue_soak_bench(
+            &sdir,
+            &ckpt_dir,
+            suite_path.as_deref(),
+        )?;
+        neuroaxis_workspace::dialogue_bench::print_dialogue_soak_report(&report);
+        if let Some(out_path) = json_out {
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+                }
+            }
+            let body = serde_json::to_string_pretty(&report)
+                .map_err(|e| format!("failed to serialize report: {e}"))?;
+            fs::write(&out_path, body)
+                .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+            println!("Wrote M100 dialogue soak JSON to {}", out_path.display());
+        }
+        return Ok(());
+    }
 
     if broca {
         let report = neuroaxis_workspace::dialogue_bench::evaluate_broca_dialogue_bench(

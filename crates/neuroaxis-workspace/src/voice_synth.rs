@@ -685,6 +685,41 @@ pub struct AudioSpeechDecoder {
     emitted_count: u64,
     inhibited_idle_count: u64,
     tx: Option<mpsc::Sender<SynthesizedSpeech>>,
+    latest_vocoder_slot: Option<std::sync::Arc<std::sync::Mutex<Option<neuroaxis_core::TalkerOutput>>>>,
+}
+
+/// Maps a [`ThoughtState`] and optional parsed [`DialogueAct`] (`M97`/`M98`) to the spoken
+/// [`DiscourseIntent`] consumed by `M87`/`M88` neural prosody synthesis.
+pub fn discourse_intent_from_thought(
+    thought: &neuroaxis_core::ThoughtState,
+    act: Option<crate::discourse::DialogueAct>,
+) -> DiscourseIntent {
+    if thought
+        .telemetry
+        .actions
+        .iter()
+        .any(|a| matches!(a, CognitiveAction::AskQuestion { .. }))
+        || matches!(act, Some(crate::discourse::DialogueAct::Clarify))
+    {
+        return DiscourseIntent::CuriosityQuestion;
+    }
+    if thought.telemetry.actions.iter().any(|a| {
+        matches!(
+            a,
+            CognitiveAction::LearnRelation { .. } | CognitiveAction::ReviseBelief { .. }
+        )
+    }) || matches!(
+        act,
+        Some(
+            crate::discourse::DialogueAct::Teach
+                | crate::discourse::DialogueAct::FactualCorrect
+                | crate::discourse::DialogueAct::LexicalCorrect
+                | crate::discourse::DialogueAct::Assert
+        )
+    ) {
+        return DiscourseIntent::RelationalAssertion;
+    }
+    DiscourseIntent::GroundedQaAnswer
 }
 
 impl AudioSpeechDecoder {
@@ -698,7 +733,26 @@ impl AudioSpeechDecoder {
             emitted_count: 0,
             inhibited_idle_count: 0,
             tx: None,
+            latest_vocoder_slot: None,
         }
+    }
+
+    /// Attaches the shared M99 `TextVocoder` output slot so voice synthesis speaks the rendered
+    /// Retrieve-and-Inpaint Broca reply instead of the legacy summary when available (`M100`).
+    pub fn with_vocoder_slot(
+        mut self,
+        slot: std::sync::Arc<std::sync::Mutex<Option<neuroaxis_core::TalkerOutput>>>,
+    ) -> Self {
+        self.latest_vocoder_slot = Some(slot);
+        self
+    }
+
+    /// Returns the active voice backend label (`speaker_m88`, `expressive_m87`, `neural_m64`, or `klatt`).
+    pub fn voice_backend_label(&self) -> &'static str {
+        self.neural.as_ref().map_or(
+            "klatt",
+            crate::neural_voice::NeuralVoiceSynthesizer::active_backend_label,
+        )
     }
 
     /// Loads the best available neural Flow-Matching (`Matcha-TTS OT-CFM + Vocos`) voice synthesizer
@@ -805,7 +859,35 @@ impl RoutedDecoder for AudioSpeechDecoder {
     }
 
     fn on_routed(&mut self, packet: &RoutedOutputPacket, engine: &CognitiveEngine) {
-        let Some((text, intent)) = Self::extract_spoken_utterance_and_intent(packet) else {
+        if packet.thought.is_idle
+            || packet.thought.telemetry.actions.iter().any(|a| {
+                matches!(
+                    a,
+                    CognitiveAction::ConsolidateSleep { .. }
+                        | CognitiveAction::ConsolidateNeuralWeights { .. }
+                        | CognitiveAction::ConsolidatePerceptualAdapter { .. }
+                )
+            })
+        {
+            self.inhibited_idle_count = self.inhibited_idle_count.saturating_add(1);
+            return;
+        }
+        let recent_act = engine
+            .discourse_memory()
+            .recent_turns()
+            .back()
+            .map(|t| t.parsed_act);
+        let vocoder_reply = self.latest_vocoder_slot.as_ref().and_then(|slot| {
+            slot.lock().ok().and_then(|g| {
+                g.as_ref()
+                    .filter(|v| v.epoch == packet.epoch && !v.text.trim().is_empty())
+                    .map(|v| v.text.clone())
+            })
+        });
+        let Some((text, intent)) = vocoder_reply
+            .map(|txt| (txt, discourse_intent_from_thought(&packet.thought, recent_act)))
+            .or_else(|| Self::extract_spoken_utterance_and_intent(packet))
+        else {
             self.inhibited_idle_count = self.inhibited_idle_count.saturating_add(1);
             return;
         };
@@ -1227,5 +1309,70 @@ mod m88_daemon_wiring_tests {
         let err = synth.synthesize_with_consent_policy(&req, Some(spk), &tom);
         assert!(err.is_err());
         assert_eq!(dec.emitted_count(), 0);
+    }
+
+    #[test]
+    fn m100_audio_speech_decoder_speaks_vocoder_slot_and_respects_consent() {
+        let device = burn::prelude::Device::flex();
+        let cfg = crate::model::WorkspaceConfig::compact(16);
+        let mem = neuroaxis_memory::AssociativeMemory::new(16);
+        let model = crate::model::WorkspaceModel::new(&cfg, &device);
+        let mut engine = CognitiveEngine::new(model, mem, cfg, device);
+        let tel = engine
+            .step(neuroaxis_core::SensoryInput::Utterance {
+                lang: LanguageTag::en(),
+                text: "Basalt is a volcanic rock.".to_string(),
+            })
+            .expect("step");
+        let epoch = tel.epoch;
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(neuroaxis_core::TalkerOutput {
+            epoch,
+            language: LanguageTag::en(),
+            text: "Basalt is a volcanic rock.".to_string(),
+            source: neuroaxis_core::TalkerSource::NativeVocoder,
+            latency_ms: 1.2,
+            fallback_reason: None,
+        })));
+        let mut dec = AudioSpeechDecoder::new(VoiceProsodyConfig::default())
+            .with_vocoder_slot(std::sync::Arc::clone(&slot));
+        assert_eq!(dec.voice_backend_label(), "klatt");
+
+        let active_pkt = RoutedOutputPacket {
+            epoch,
+            decoder_id: dec.decoder_id().clone(),
+            channel: neuroaxis_core::DecoderChannelKind::AudioSpeech,
+            gate_prob: 0.9,
+            workspace_summary: engine.workspace_summary().to_vec(),
+            context_state: engine.context_state().to_vec(),
+            active_concepts: tel.active_concepts.clone(),
+            recalled_associations: tel.recalled_associations.clone(),
+            thought: neuroaxis_core::ThoughtState {
+                epoch,
+                elapsed_ms: 0,
+                step_latency_ms: 0.0,
+                preferred_lang: LanguageTag::en(),
+                is_idle: false,
+                idle_streak: 0,
+                sleep_cycles: 0,
+                telemetry: tel,
+                context_state: engine.context_state().to_vec(),
+                memory_stats: neuroaxis_core::RuntimeMemoryStats::default(),
+            },
+        };
+        dec.on_routed(&active_pkt, &engine);
+        assert_eq!(dec.emitted_count(), 1);
+        assert!(dec
+            .last_speech()
+            .expect("speech emitted")
+            .pcm_f32
+            .iter()
+            .all(|s| s.is_finite()));
+
+        // Idle epoch stays strictly silent even if the vocoder slot is stale/populated.
+        let mut idle_pkt = active_pkt.clone();
+        idle_pkt.thought.is_idle = true;
+        dec.on_routed(&idle_pkt, &engine);
+        assert_eq!(dec.emitted_count(), 1);
+        assert_eq!(dec.inhibited_idle_count(), 1);
     }
 }

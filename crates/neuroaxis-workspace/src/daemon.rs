@@ -274,6 +274,8 @@ pub struct DaemonStatus {
     pub camera_telemetry: CameraTelemetrySnapshot,
     #[serde(default)]
     pub latest_vocoder_output: Option<neuroaxis_core::TalkerOutput>,
+    #[serde(default)]
+    pub voice_backend: String,
 }
 
 fn default_true() -> bool {
@@ -443,6 +445,8 @@ pub struct DaemonSharedState {
     pub camera_telemetry: CameraTelemetrySnapshot,
     pub latest_camera_png_b64: Option<String>,
     pub latest_vocoder_slot: Arc<Mutex<Option<neuroaxis_core::TalkerOutput>>>,
+    pub latest_verified_slot: Arc<Mutex<Option<crate::vocoder_pipeline::VerifiedReplyMeta>>>,
+    pub voice_backend: String,
 }
 
 fn unix_secs_now() -> u64 {
@@ -559,6 +563,7 @@ pub fn build_daemon_status(
             .lock()
             .ok()
             .and_then(|v| v.clone()),
+        voice_backend: guard.voice_backend.clone(),
     })
 }
 
@@ -1181,6 +1186,40 @@ impl NeuroaxisDaemon {
         reg.register(Box::new(AgentBridgeCommandDecoder::new(
             cfg.enable_agent_commands,
         )));
+        let concept_dim_pre = engine.workspace_config().dim.max(1);
+        let latest_vocoder_slot: Arc<Mutex<Option<neuroaxis_core::TalkerOutput>>> =
+            Arc::new(Mutex::new(None));
+        let latest_verified_slot: Arc<Mutex<Option<crate::vocoder_pipeline::VerifiedReplyMeta>>> =
+            Arc::new(Mutex::new(None));
+        let mut text_vocoder_loaded = false;
+        if cfg.enable_text_vocoder {
+            if let Some(dir) = cfg.checkpoint_dir.as_deref() {
+                match TextVocoderPipeline::load_from_dir(
+                    TextVocoderPipelineConfig::default(),
+                    dir,
+                    concept_dim_pre,
+                    engine_device.clone(),
+                ) {
+                    Ok(pipe) => {
+                        pipe.warmup();
+                        reg.register(Box::new(
+                            pipe.with_latest_slot(Arc::clone(&latest_vocoder_slot))
+                                .with_verified_slot(Arc::clone(&latest_verified_slot)),
+                        ));
+                        text_vocoder_loaded = true;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[daemon] --vocoder requested but TextVocoder load failed ({e}); continuing with Broca v2"
+                        );
+                    }
+                }
+            } else {
+                eprintln!("[daemon] --vocoder requested but checkpoint_dir is None; skipping");
+            }
+        }
+        // Register AudioSpeechDecoder AFTER TextVocoderPipeline so voice speaks the M99 Broca reply (`M100`).
+        let mut voice_backend = "off".to_string();
         if cfg.enable_voice_output {
             let voice_cfg = VoiceProsodyConfig {
                 enable_pw_play: cfg.enable_voice_playback,
@@ -1189,10 +1228,12 @@ impl NeuroaxisDaemon {
                     .then(|| cfg.session_dir.join("voice")),
                 ..VoiceProsodyConfig::default()
             };
-            let mut voice_dec = AudioSpeechDecoder::new(voice_cfg);
+            let mut voice_dec = AudioSpeechDecoder::new(voice_cfg)
+                .with_vocoder_slot(Arc::clone(&latest_vocoder_slot));
             if let Some(dir) = cfg.checkpoint_dir.as_deref() {
                 voice_dec = voice_dec.with_neural_checkpoints(dir, engine_device.clone());
             }
+            voice_backend = voice_dec.voice_backend_label().to_string();
             reg.register(Box::new(voice_dec));
         }
         if cfg.enable_imagination {
@@ -1233,35 +1274,6 @@ impl NeuroaxisDaemon {
                         reg.register(Box::new(dec));
                     }
                 }
-            }
-        }
-        let concept_dim_pre = engine.workspace_config().dim.max(1);
-        let latest_vocoder_slot: Arc<Mutex<Option<neuroaxis_core::TalkerOutput>>> =
-            Arc::new(Mutex::new(None));
-        let mut text_vocoder_loaded = false;
-        if cfg.enable_text_vocoder {
-            if let Some(dir) = cfg.checkpoint_dir.as_deref() {
-                match TextVocoderPipeline::load_from_dir(
-                    TextVocoderPipelineConfig::default(),
-                    dir,
-                    concept_dim_pre,
-                    engine_device.clone(),
-                ) {
-                    Ok(pipe) => {
-                        pipe.warmup();
-                        reg.register(Box::new(
-                            pipe.with_latest_slot(Arc::clone(&latest_vocoder_slot)),
-                        ));
-                        text_vocoder_loaded = true;
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "[daemon] --vocoder requested but TextVocoder load failed ({e}); continuing with Broca v2"
-                        );
-                    }
-                }
-            } else {
-                eprintln!("[daemon] --vocoder requested but checkpoint_dir is None; skipping");
             }
         }
         let ep = engine.epoch();
@@ -1357,6 +1369,8 @@ impl NeuroaxisDaemon {
             },
             latest_camera_png_b64: None,
             latest_vocoder_slot,
+            latest_verified_slot,
+            voice_backend,
         }));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let subscriber_count = Arc::new(AtomicUsize::new(0));

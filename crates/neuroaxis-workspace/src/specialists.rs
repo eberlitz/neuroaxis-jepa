@@ -1526,7 +1526,7 @@ impl SyntacticRelationalSpecialist {
                     continue;
                 }
             }
-            // M97: In dialogue mode, never mint pronouns, determiners, conjunctions, negation cues, copulas, or question-cue typos.
+            // M97/M100: In dialogue mode, never mint pronouns, determiners, conjunctions, negation cues, copulas, or question-cue typos.
             if let Some((_, grammar)) = dialogue_gate {
                 let tok = resolved.tokens[i].as_str();
                 if grammar.is_pronoun_or_interrogative(lang, tok)
@@ -1538,6 +1538,12 @@ impl SyntacticRelationalSpecialist {
                     || is_definitional_copula(tok)
                 {
                     if grammar.looks_like_question_cue_typo(lang, tok) {
+                        uncertain_spans.push((tok.to_string(), 0.78));
+                    }
+                    continue;
+                }
+                if text.trim_end().ends_with('?') {
+                    if !neuroaxis_memory::is_non_inducible_function_word(tok) {
                         uncertain_spans.push((tok.to_string(), 0.78));
                     }
                     continue;

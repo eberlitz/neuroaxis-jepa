@@ -791,6 +791,12 @@ impl NeuroaxisMcpProxy {
             .talker
             .as_mut()
             .and_then(|tb| tb.verbalize_thought(&thought))
+            .or_else(|| {
+                self.with_client(|c| c.latest_vocoder_output())
+                    .ok()
+                    .flatten()
+                    .filter(|v| v.epoch == thought.epoch && !v.text.trim().is_empty())
+            })
             .map(|out| {
                 json!({
                     "source": format!("{:?}", out.source),
