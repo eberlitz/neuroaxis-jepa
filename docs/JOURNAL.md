@@ -1487,3 +1487,15 @@
   5. `lora_bytes < 1,048,576` (`< 1.0 MiB`): **`463,872 B` (`453.00 KiB`)** — **PASS**.
   6. `0` frozen `.bpk` SHA-256 changes (`31/31 OK`); `M67` quarantine intact — **PASS**.
 - **Promotion & Hashes:** Promoted as default via `data/checkpoints/imagination_motion_lora_512d.bpk` (`463,872 B`, SHA-256 `a6b3f7876fb4121af50fcdbb0d1751d521b8ed8f2327f9789b789b3bd48b9982`). Auto-loaded in `daemon.rs` / `ImaginationRoutedDecoder` alongside `imagination_arm_c_ref_512d.bpk`. All **`31`** pre-existing frozen `.bpk` files verified byte-for-byte unchanged (`sha256sum -c /tmp/m94_frozen_hashes.sha256`: `31 OK`).
+
+### D-111 — Milestone 118 (`TEXT-1`): Multi-View Text Encoders (`64d` Sense Head + Byte-Trigram RRF) — Step 0 & Pre-Registered Gate *(2026-12-21)*
+- **Step 0 Baseline** (unmodified `main`, `eval --session <live clone> --full --skip-perceptual`, Apple M1 / Metal):
+  - `WiC dev (n=638) = 57.21%`, multi-sense `(n=592) = 58.95%`.
+  - `LoCoMo (n=1,536 non-adv): R@1 29.49%`, `R@5 51.43%`, `R@10 58.40%`, `Full@5 41.15%`.
+  - `LongMemEval (n=500): R@5 81.28%` (`81.7%` on the Strix Halo host), `Ans@5 80.0%`, balanced abstention `65.2%`.
+  - `bench dialogue --sense`: `24/24`, live slice `5/8`, `1.10 ms`/turn. `Composite 100.0`.
+- **Pre-Registered Margins (committed before any sense-head or RRF number was measured):**
+  - `WiC dev >= 58.2%` (`+1.0 pp`); `LoCoMo R@1 >= 31.5%` (`+2.0 pp`) and `R@5 >= 54.4%` (`+3.0 pp`); `LongMemEval R@5 >= 82.3%` (`+1.0 pp`).
+  - Sparse index `< 5 MiB` and `< 1 ms` CPU per query on the largest `LoCoMo` conversation.
+  - No regression: `bench dialogue --sense` `24/24` and live `>= 5/8`, `Composite 100.0`, `0` writes to frozen `.bpk` files.
+- **Design fixed in advance (no tuning on eval splits):** RRF `k = 60` and BM25 `k1 = 1.2`, `b = 0.75` at their published values; the three fused views are the existing dense hybrid ranking, `64d` MaxSim and byte-trigram BM25, equally weighted. The sense head is selected only on held-out WordNet synsets, and trains on clean glosses with example quotes removed because `WiC` is partly built from them.
