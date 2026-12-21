@@ -69,6 +69,7 @@
 | `M118` | Text multi-view encoders: `64d` ColBERT late-interaction sense head + sparse byte-trigram RRF | `TEXT-1` | Text / Memory |
 | `M119` | Multi-encoder fusion hygiene (`RMSNorm` + `α_k` gains, branch dropout, `z_shared`/`z_private`) | `BRAIN-8` | Brain / Multimodal |
 | `M120` | Compact vision dual-tower (Spatial `I-JEPA` + Semantic `SigLIP` loss) & opt-in `swap-encoder` plug-in | `VISION-6` | Vision |
+| `M121` | Synchronized tri-modal pre-training (Video + Sound + Text shards, 4-loss sync, modality dropout) | `DATA-6` | Multimodal / Data |
 
 Numbering is a dependency order **except** that `M66` (pre-existing number) depends on `M67`, and `M91`/`M92`/`M93` depend on `M66`; see the DAG.
 
@@ -124,6 +125,7 @@ flowchart TD
     M72["M72 LoCoMo harness"]
     M84["M84 FSD50K (ESC-50-safe)"]
     M91["M91 IntPhys 2 probe"]
+    M121["M121 tri-modal Video+Sound+Text sync pretraining"]
   end
   subgraph P["Deployment and bridges track"]
     M77["M77 Reactive S1-only"]
@@ -167,6 +169,12 @@ flowchart TD
   M76a --> M120
   M120 --> M119
   M120 -.-> M76b
+  M117 --> M121
+  M118 --> M121
+  M119 --> M121
+  M120 --> M121
+  M121 -.-> M91
+  M121 -.-> M76b
   M70 --> M85
   M70 --> M86
   M85 --> M86
@@ -448,7 +456,7 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Why:** `M67`'s `is_imagination = true` wall prevents imagined pixels/audio from masquerading as raw witnessed perception (blocking false memories & recursive model collapse, `R-075`), but human cognition *does* learn from quiet thought via **source monitoring (provenance)**: thoughts create revisable hypotheses, verified discoveries, better plans/skills, and awareness of knowledge gaps without overwriting sensory truth.
 - **Step 0:** Build a 4-channel thought-learning probe (multi-hop inference derivation, oracle-verified graduation via `M63`/`M70`/human confirmation, mental-rehearsal skill improvement, and `EpistemicGap` persistence) plus an adversarial false-memory probe confirming `0` raw sensory/episodic contamination; record baseline (`0%` learning from quarantined thought) and pre-register margins in `docs/JOURNAL.md`.
 - **Scope:**
-  1. **Derived Hypothesis Provenance (`RelationSource::ThoughtHypothesis`, additive `#[serde(default)]`):** Build on the existing lowest-trust `RelationSource::InnerVoice` (rank `0`, `neuroaxis-memory`, preserving `eval.rs` `iv_containment` + `M67`) so bounded `K <= 3` `JEPA-2` + inner-speech chains (`M109`/`M111`) and read-only sketches (`M113`) can stage tentative relations tagged `ThoughtHypothesis` (strictly lower confidence than `HumanDirect`/witnessed episodes, revisable via `M37` AGM, never written as raw witnessed `EpisodicTrace`).
+  1. **Derived Hypothesis Provenance (`RelationSource::ThoughtHypothesis`):** Build on the existing lowest-trust `RelationSource::InnerVoice` (rank `0`, `neuroaxis-memory`, preserving `eval.rs` `iv_containment` + `M67`) so bounded `K <= 3` `JEPA-2` + inner-speech chains (`M109`/`M111`) and read-only sketches (`M113`) can stage tentative relations tagged `ThoughtHypothesis` (strictly lower confidence than `HumanDirect`/witnessed episodes, revisable via `M37` AGM, never written as raw witnessed `EpisodicTrace`). No legacy serialization shims needed (Invariant 6).
   2. **Oracle-Verified Graduation (`ThoughtHypothesis -> Confirmed`):** Graduate thought-born hypotheses to confirmed knowledge only after explicit verification (`M63` Scientist causal check, `M70` sandboxed code verifier, logical consistency, or `HumanDirect` user confirmation).
   3. **Mental Rehearsal → Policy & Procedural Skills:** Allow imagined spatial/causal simulations to update planner heuristics and `M63` `ProceduralSkillLibrary` (pairing with `M82` latent sleep replay at `>= 50%` real-data floor + `SleepRetentionGate`, zero false sensory episodes).
   4. **Learning *What You Don't Know* (`GoalKind::EpistemicGap`):** Persist dead-ends/missing links discovered during silent thinking as `GoalKind::EpistemicGap` (`reasoning.rs`), steering attention, `M108`/`M109` curiosity questions, and `M63` active experiments.
@@ -459,7 +467,7 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Why:** `CodeVocoder` (`19.5M`, `97.1%` `Pass@1` on `bench m85`) is currently a single-hole expression/body filler trained mostly on procedural templates + `91` Rosetta Code snippets (`GFDL-1.2` research tier). Scaling to free multi-block generation on real permissive code mirrors `M110`'s prose upgrade while keeping codebase conventions and solved patterns in `AssociativeMemory` / `ProceduralSkillLibrary`.
 - **Step 0:** Snapshot `M85` `bench m85` (`97.1%`), `demo code-synth` (`12/12`), and add a held-out multi-function / from-scratch synthesis benchmark (strictly deduped against HumanEval/MultiPL-E & `bench m85`); pre-register pass margins in `docs/JOURNAL.md`.
 - **Scope:**
-  - Scale **`CodeVocoder` (kept as dedicated weights separate from `TextVocoder` to avoid capacity interference between prose and strict syntax)** to **`~60M–150M` free multi-block `BD3-LM`** (`B=8` + `ReMDM` `R-254` + `M86` `tree-sitter` localized remasking `R-176`/`R-223` + `p_uncond = 0.12` CFG `R-267`) trained on `(plan + context) → code`.
+  - Scale **`CodeVocoder` (kept as dedicated weights separate from `TextVocoder` to avoid capacity interference between prose and strict syntax)** to **`~60M` primary (scaling toward `120M` only if `60M` visibly underfits on permissive code)** free multi-block `BD3-LM` (`B=8` + `ReMDM` `R-254` + `M86` `tree-sitter` localized remasking `R-176`/`R-223` + `p_uncond = 0.12` CFG `R-267`) trained on `(plan + context) → code`.
   - **Keep AST/file edit-in-place canvases (`compile_ast_template_with_spec`) for non-linear refactoring/editing** (jumping back to add an `import`, parameter, or remask broken lines via `M86`), while *adding* free multi-block synthesis for writing new functions/files from scratch without requiring a pre-written single-hole template.
   - Train on **`~30M–100M` tokens of permissive (`MIT`/`Apache-2.0`/`BSD`) code** (`The Stack v2` permissive subset per `docs/DATA_LICENSES.md`, strict eval dedup, zero Rosetta Code `GFDL-1.2` in the permissive checkpoint).
   - Keep **Plane-3 copy pointers** for exact API/symbol/variable names across blocks.
@@ -484,7 +492,7 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
   - Keep existing **`FastConformer-CTC` / `BcResNet`** (`SpeechCmd 93.1%`) frozen as **Encoder A (Speech)**.
   - Add a dedicated compact **`BYOL-A` (`R-273`) or `HTS-AT-Tiny` (`R-274`)** (`~5–10M`) **Encoder B (Environmental)** trained on the verified **`~34.5k` clean permissive `FSD50K` dev clips** (`34,976` CC0/CC-BY clips in `dev.csv` minus `425` Freesound-ID overlaps with `ESC-50`; see `docs/DATA_LICENSES.md` & `D-084`).
   - Combine streams via a lightweight **VAD / spectral-entropy gate** so simultaneous speech + environmental events activate both streams without interference.
-- **Verification gate:** Zero regression on `SpeechCmd` (`>= 93.1%`); clears pre-registered `ESC-50 Fold 5` Top-1 lift over `64.5%` and simultaneous-event recall on the overlap probe; `0` Freesound-ID overlap with `ESC-50`; `0` frozen `.bpk` writes (`audio_encoder_512d.bpk` kept); `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
+- **Verification gate:** Zero regression on `SpeechCmd` (`>= 93.1%`); clears pre-registered `ESC-50 Fold 5` Top-1 lift over `64.5%` and simultaneous-event recall on the overlap probe; `0` Freesound-ID overlap with `ESC-50`; `0` frozen `.bpk` writes *during A/B* (promote and replace default cleanly once gate passes — no retrocompat shims, Invariant 6); `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
 - **Depends on:** `M84` *(done)*. **Cost:** ~1–3 GPU-h (`rocm-dev`), `+~5–10M` params.
 
 ### Milestone 118 — Multi-View Text Encoders: `64d` Late-Interaction Sense Head & Sparse Byte-Trigram RRF *(Planned — `TEXT-1`)*
@@ -493,7 +501,8 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Scope:**
   - **Encoder B (`64d` per-token late-interaction sense head, `R-275` ColBERT):** add a tiny `512 -> 64` projection (`< 2M` params) on top of frozen `ContextualTextEncoder` token states, trained on permissive WordNet + OpenWordNet-PT gloss/context pairs, scored with `MaxSim` and wired into `M102` sense disambiguation.
   - **Encoder C (sparse byte-trigram / `SPLADE-lite` + RRF fusion, `R-276`):** `< 5 MiB`, deterministic, sub-millisecond on CPU, zero tokenizer fragility on names/timestamps/PT morphology; fuse dense `512d` + `64d` `MaxSim` + sparse byte-trigram rankings via parameter-free **Reciprocal Rank Fusion (RRF)**.
-- **Verification gate:** Clears pre-registered gains on `WiC dev`, `LoCoMo R@1/R@5`, and `LongMemEval R@5` vs dense-only baseline; `< 5 MiB` sparse index, sub-ms CPU scoring; `0` frozen `contextual_text_512d.bpk` writes; `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
+  - **Text Plane-2 Upgrade (`text_focus`):** plug Encoder B (`64d` MaxSim) + Encoder C (sparse byte-trigram) directly into Text Plane 2 (`text_focus`), letting **`JEPA-2` / `SelfModel` uncertainty trigger top-down zoom** (*"unsure about detail → re-inspect"*) to bring Text Plane 2 up to Vision Plane 2 (`M60`) strength.
+- **Verification gate:** Clears pre-registered gains on `WiC dev`, `LoCoMo R@1/R@5`, and `LongMemEval R@5` vs dense-only baseline; `< 5 MiB` sparse index, sub-ms CPU scoring; `0` frozen `contextual_text_512d.bpk` writes *during A/B* (promote cleanly as default once gate passes — no legacy single-vector fallback shims, Invariant 6); `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
 - **Depends on:** `M72` *(done)*, `M102` *(done)*. **Cost:** CPU + Light GPU (`< 2M` params), `< 1h` training.
 
 ### Milestone 119 — Multi-Encoder Fusion Hygiene (`RMSNorm` + `α_k`, Branch Dropout & `z_shared`/`z_private`) *(Planned — `BRAIN-8`)*
@@ -503,7 +512,8 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
   - Apply **per-encoder `RMSNorm` + learnable scalar gain `α_k`** at the adapter boundary before hub fusion.
   - Apply **branch dropout (`p = 0.15–0.25`)** during adapter training so no single encoder dominates or collapses missing-modality inference.
   - Factorize **`z_shared`** (cross-modal alignment) from decorrelated **`z_private`** (spatial/phonetic/lexical detail), pairing cleanly with `SIGReg` and `M59` causal factorization.
-- **Verification gate:** Zero regression across `COCO`, `ESC-50`, `SpeechCmd`, `WiC`, and `LoCoMo`; clears pre-registered missing-modality robustness and `z_shared`/`z_private` decorrelation gains; `0` frozen core `.bpk` writes; `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
+  - **3-Plane Evolution & Parameter-Scaling Guardrails:** upgrade **Plane 1** to emit **multiple grounded `512d` slots** from dual-stream Vision/Audio/Text directly into `JEPA-2`'s `16` slots (instead of squashing an entire frame/clip/turn into 1 global vector); keep **Plane 3** strictly disciplined for **incompressible verbatim identity** (names, numbers, code symbols, speaker timbre, reference patches — never rigid prose templates); keep models compact (**Vision `10–20M`, Audio `2–8M`, Text `15–25M`, `JEPA-2` `13–25M`, `TextVocoder` `60M`**) and scale params **only** on visible underfitting (`README.md` shows `MobileCLIP-S0 ~11M`, `EfficientAT ~5M`, `BC-ResNet-8 0.3M` are data/signal-limited, not capacity-limited).
+- **Verification gate:** Zero regression across `COCO`, `ESC-50`, `SpeechCmd`, `WiC`, and `LoCoMo`; clears pre-registered missing-modality robustness and `z_shared`/`z_private` decorrelation gains; `0` frozen core `.bpk` writes *during A/B* (replace old single-vector fusion directly once gate passes — no retrocompat shims, Invariant 6); `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
 - **Depends on:** `M117`, `M118` *(pairs with `M59`)*. **Cost:** CPU + Light GPU (adapter-only training).
 
 ### Milestone 120 — Compact Vision Dual-Tower (Spatial `I-JEPA` + Semantic `SigLIP`) & Opt-In `swap-encoder` Plug-In *(Planned — `VISION-6`)*
@@ -512,8 +522,18 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Scope:**
   - **Arm A (Default Native From-Scratch Compact Dual-Tower, `~10–20M` total):** pair compact `Haar-ResSE` / `ConvNeXt-Pico` semantic tower trained with **`SigLIP` sigmoid pairwise loss** (`R-277`, `bs=64–256`) + a compact **`I-JEPA` spatial SSL tower** (`R-278`) trained on unlabeled `PD12M` (`CC0` images, zero synthetic-caption dependency) + `SimWorld2D`/`LIBERO`/`DMControl` frames; fuse with `M119` (`RMSNorm` + `α_k`, branch dropout, `z_shared`/`z_private`). Any use of `PD12M` Florence-2 captions (`MIT`) is explicitly tagged `Synthetic-distillable` with provenance disclosure (`docs/DATA_LICENSES.md`).
   - **Arm B (Opt-In Swappable Pretrained Sensor Plug-In via `swap-encoder`, Invariant 5):** strictly outside the core brain (aligned via closed-form `swap-encoder` without retraining `JEPA-2` core weights), allowing opt-in Apache-2.0 sensors (`DINOv2-S` + `SigLIP 2`) when users want `70%+` COCO / `80%+` SugarCrepe without multi-week GPU pretraining; never replaces the compact native from-scratch default.
-- **Verification gate:** Arm A stays within `~10–20M` params (`<= 80 MiB` FP32), beats Step-0 `SugarCrepe` (`> 61.2%`) and `COCO R@10` (`> 11.7%`) with `0` `COCO val2017`/dHash overlap and `0` audio regression (`ESC-50 >= 64.5%`, `SpeechCmd >= 93.1%`); Arm B (if wired) passes zero-retrain `swap-encoder` alignment with `0` frozen core `.bpk` writes; `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
+- **Verification gate:** Arm A stays within `~10–20M` params (`<= 80 MiB` FP32), beats Step-0 `SugarCrepe` (`> 61.2%`) and `COCO R@10` (`> 11.7%`) with `0` `COCO val2017`/dHash overlap and `0` audio regression (`ESC-50 >= 64.5%`, `SpeechCmd >= 93.1%`); Arm B (if wired) passes zero-retrain `swap-encoder` alignment; `0` frozen core `.bpk` writes *during A/B* (promote winner directly as default once gate passes — no legacy shims, Invariant 6); `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
 - **Depends on:** `M73` *(done)*, `M76a` *(done)*, `M119` *(fusion hygiene)*. **Cost:** ~2–6 GPU-h (`rocm-dev`) for Arm A; inference-only alignment for opt-in Arm B.
+
+### Milestone 121 — Synchronized Tri-Modal Pre-Training (Video + Sound + Text) *(Planned — `DATA-6`)*
+- **Why:** Static isolated datasets (`Flickr30k`, `ESC-50`, `Wikipedia`) throw away **time** and **cross-modal synchrony** and caused Stage-2 tug-of-war (`ESC-50 -4.5 pp` in `M73`/`M75`). Synchronized **Video + Sound + Text** teaches physics/object permanence (`IntPhys 2`, `SugarCrepe`), label-free audio–visual event grounding, and situated events/verbs/dialogue in one shared `512d` geometry simultaneously.
+- **Step 0:** Audit and pre-extract compact permissive tri-modal shards (`2–4 fps`, `128×128` or `224×224` + `16 kHz` 64-bin log-mel + timestamped text; `~15–25 GB` per `100` hours, zero on-the-fly 1080p decoding; `docs/DATA_LICENSES.md` verified); record frozen `M117`–`M120` baselines (`COCO`, `SugarCrepe`, `ESC-50`, `SpeechCmd`, `IntPhys 2`, `WiC`, `LoCoMo`); pre-register margins in `docs/JOURNAL.md`.
+- **Scope:**
+  - **Compact Shard Pipeline (Permissive only for default pack):** `Public Domain` / `Prelinger Archives`, `Wikimedia Commons` (`CC0`/`CC-BY`), `Blender Open Movies` (`CC-BY`), plus `MuJoCo`/`LIBERO`/`SimWorld2D` rollouts augmented with procedural/`CC0` foley audio (`HowTo100M`, `AudioSet`, `VGGSound`, and YouTube scrapes strictly excluded from the permissive pack).
+  - **4 Balanced Losses + Modality Dropout (preventing Text-shortcut collapse):** (1) `Vision(t) → Vision(t+dt)` masked `V-JEPA`/`Core v3` physics prediction without text; (2) `Vision(t) ↔ Audio(t)` `SigLIP` pairwise sync without text; (3) `Vision(t) ↔ Text(t)` and `Audio(t) ↔ Text(t)` `SigLIP` with **text modality dropout (`p = 0.3–0.5`)**; (4) `M117` dual-stream Speech vs Environmental audio split + `M119` fusion hygiene so speech doesn't drown out physical sounds.
+  - Keep encoders compact (**Vision `10–20M`, Audio `2–8M`, Text `15–25M`, `JEPA-2` `13–25M`**; zero `100M+` bloat).
+- **Verification gate:** Beats static-only Stage-2 baselines on `SugarCrepe` and `IntPhys 2` (`> 52.6%` chance) AND holds/lifts `COCO`, `ESC-50`, and `SpeechCmd` simultaneously (eliminating Stage-2 tug-of-war); `0` eval-split overlaps (`COCO val2017`, `ESC-50 Fold 5`, `IntPhys 2`, `SugarCrepe`); `0` non-permissive clips in permissive pack; `0` frozen `.bpk` writes *during A/B* (promote winner directly as default once gate passes — no retrocompat shims, Invariant 6); `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
+- **Depends on:** `M117`, `M118`, `M119`, `M120`. **Cost:** `~15–25 GB` local shards per `100h`, Heavy GPU (`rocm-dev` BF16).
 
 ---
 
