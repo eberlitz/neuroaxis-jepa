@@ -166,6 +166,7 @@ Instead of predicting surface subword tokens in a stateless request/response pas
 | `temporal_vision_512d.bpk` | `3.3 MiB` | `V-JEPA` multi-frame temporal video encoder (`M51`) |
 | `tactile_adapter_512d.bpk` | `292 KiB` | `ModalityId("tactile")` force-torque/touch encoder (`M51`) |
 | `workspace_jepa_v3_512d.bpk` | `49.3 MiB` | `JEPA-2 Core v3` (`12.91M`, `16` slots, recurrent depth `T∈[1..6]`, M59 factorized) |
+| `discourse_director_512d.bpk` | `13.6 MiB` | Detached pure-`512d` `JEPA-2` Discourse Director (`3.55M`, `{ThinkMore, SpeakClause, Yield}`, `M109`) |
 | `stasis_gate_512d.bpk` | `522 KiB` | Additive M59 `StasisGateModule` (U-barrier stasis calibration) |
 | `vision_bind_512d.bpk` | `3.4 MiB` | Additive M60/M60b `VisionBindModule` (`SR-RoPE` `Fovea` + `APT` + `FoveaTer` + `MotionGatedCanvas` + `M=8` Slots) |
 | `text_vocoder_512d.bpk` | `74.4 MiB` | Native `BD3-LM` `TextVocoder` (`19.50M` + `text_vocoder_bpe.json`) |

@@ -14,6 +14,7 @@ pub mod declarative_index;
 pub mod deep_sleep;
 pub mod dialogue_bench;
 pub mod discourse;
+pub mod discourse_director;
 pub mod discourse_planner;
 pub mod embodied;
 pub mod encoder_alignment;
@@ -112,6 +113,15 @@ pub use wernicke::{
     WERNICKE_CHECKPOINT_REL, WERNICKE_META_REL, WernickeConfig, WernickeHead, WernickeMeta,
     WernickePrediction, WernickeSpanRole, WernickeTrainConfig, WernickeTrainReport,
     compute_macro_f1, load_wernicke_from_path, train_wernicke,
+};
+pub use discourse_director::{
+    DISCOURSE_DIRECTOR_CHECKPOINT_REL, DISCOURSE_DIRECTOR_MAX_HORIZON,
+    DISCOURSE_DIRECTOR_META_REL, DirectorAction, DirectorBenchReport, DiscourseDirector,
+    DiscourseDirectorConfig, DiscourseDirectorMeta, DiscourseDirectorTrainConfig,
+    DiscourseDirectorTrainReport, DiscourseTrajectory, DiscourseTrajectoryStep,
+    evaluate_discourse_director_bench, load_discourse_director_from_path,
+    print_director_bench_comparison, print_director_bench_report,
+    run_anchored_discourse_rollout, train_discourse_director,
 };
 pub use embodied::{
     ActiveInferenceMotorController, AgentBody, EmbodiedGoal, EmbodiedObservation,

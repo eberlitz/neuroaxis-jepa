@@ -97,6 +97,7 @@ fn dispatch_train(args: &[String]) -> Result<(), String> {
         "speech-stream" => train::run_train_speech_stream_cli(rest),
         "speaker" => train::run_train_speaker_cli(rest),
         "wernicke" => train::run_train_wernicke_cli(rest),
+        "discourse-director" => train::run_train_discourse_director_cli(rest),
         "neural-voice" => train::run_train_neural_voice_cli(rest),
         "router" => train::run_train_router(rest),
         "plausibility" => train::run_train_plausibility(rest),
@@ -247,6 +248,7 @@ fn print_train_usage() {
     println!("  speech-stream  M64 FastConformer-CTC StreamingSpeechEncoder");
     println!("  speaker        M79 <=1.5M Plane-3 SpeakerEncoder (192d, AAM-Softmax)");
     println!("  wernicke       M98 detached Neural Wernicke multi-turn dialogue-act & span tagger (<10MB)");
+    println!("  discourse-director M109 JEPA-2 pure-512d latent Discourse Director (~3.5M)");
     println!("  neural-voice   M64/M87/M88 Matcha-TTS OT-CFM + Vocos NeuralVoice (--expressive, --speaker, --speaker-dropout, --out-dir, --vocos-epochs, --max-librispeech, --max-speechcmd, --seed)");
     println!("  router         M22 sparse multi-decoder OutputRouter");
     println!("  plausibility   M53a ConceptNet/Wiki/TinyStories PlausibilityScorer");

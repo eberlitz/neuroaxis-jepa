@@ -1290,3 +1290,33 @@
   - `M102` `--sense`: `24/24 (100.0%)`, `0.88ms`.
   - `M103` `--multi-prop`: `props=3.00`, `blocks=3.00`, `single=4/4`, `fid=100.00%`, `d2=0.7574`, `cos=0.5594`, `hall=0`, `mean=83.24ms`, `voice ok=true`.
 
+### D-105 — Milestone 109 (`DIALOGUE-13`): `JEPA-2` Conversational Discourse Director & Memory-Anchored Thought Trajectory *(2026-12-21 — Completed — All Gates PASS)*
+- **Step 0 Baseline (`bench dialogue --director --baseline`, `m109-director-bench-v1`, `data/baselines/m109_director_baseline.json`, zero frozen `.bpk` writes):**
+  - Held-out `oasst1` (`Apache-2.0`) val split (`85/15` hash split prior to upsampling): `trajectories=178`, `transitions=477`, `eval_overlap=0`.
+  - **Random baseline:** `cos=-0.0039` | `yield_F1=36.26%`
+  - **Copy-last baseline:** `cos=0.2715` | `yield_F1 (fixed k>=2)=60.20%`
+    - Per-language copy-last cosine: `de=0.2585`, `en=0.2957`, `es=0.2533`, `pt=0.2760`
+  - **Frozen `Core v3` open-loop baseline:** `cos=0.1095` | `drift=+0.0355` | `yield_F1=69.73%` | `steps=["0.116", "0.101", "0.103", "0.080"]`
+- **Pre-Registered Verification Margins (before training):**
+  - Held-out next-clause latent cosine beats random, copy-last, and unanchored open-loop `Core v3`: `director_cos >= max(0.2715, 0.1095) + 0.05 = 0.3215` overall, and positive gain across `EN`/`PT`/`ES`/`DE`.
+  - Held-out `Yield`/stop-horizon F1 beats fixed-horizon/random baselines: `>= 65.0%` (and `>= +15 pp` over random/fixed `copy_last_yield_f1`).
+  - Memory-anchored rollout drift over `k = 1..6` strictly lower than unanchored open-loop drift (`anchored_drift < unanchored_drift`).
+  - `0` background memory leaks (`M67` quarantine PASS), `0` eval overlap, `<= 4.5M` params (`~2–4M`), `0` frozen `.bpk` writes (verified via SHA-256), `Composite 100.0`.
+- **Implementation & Training (`0` frozen `.bpk` writes; all 30 existing checkpoint + bank SHA-256 hashes unchanged):**
+  - Created `crates/neuroaxis-workspace/src/discourse_director.rs` (`~3.55M` pure-`512d` `DiscourseDirector`, zero token vocabulary/logits per Invariant 2): slot cross-attention over frozen `Core v3` `16` slots, residual MLP, next-latent head predicting `l2_normalize(z_curr + 0.5 * delta)`, and 3-way `{ThinkMore, SpeakClause, Yield}` halting head (`R-269`, `R-270`).
+  - Added bounded (`K <= 6`) alternating Cortex ↔ Hippocampus rollout controller (`run_anchored_discourse_rollout`), re-anchoring fast slots to retrieved grounded `EventPragmaticFrame`s, and wired `CognitiveEngine::ruminate_discourse_background` (`is_imagination = true`, read-only public `AffectSnapshot`, `M67` zero-leak quarantine, `R-272`).
+  - Trained `data/checkpoints/discourse_director_512d.bpk` (`3,554,307` params, `13.56 MiB` FP32) on permissive `oasst1` (`train_traj=1124`, `val_traj=178`, `train_trans=9578`, `val_trans=477`, `eval_overlap=0`, `40.6s` on Radeon 8060S Vulkan GPU, best early-stop checkpoint at epoch 3).
+- **Phase B Verified Results (`bench dialogue --director --compare`, `data/baselines/m109_director_results.json`):**
+  - `next_clause_cos`: **`0.2715` (best base) → `0.4614` (`+0.1899`)** (`+0.3519` vs open-loop `Core v3` `0.1095`).
+    - `[de]` `0.2585 -> 0.4511 (+0.1926)` | `[en]` `0.2957 -> 0.4870 (+0.1912)` | `[es]` `0.2533 -> 0.4326 (+0.1793)` | `[pt]` `0.2760 -> 0.4832 (+0.2072)`.
+  - `yield_F1`: **`75.89%`** (`P=63.0%, R=95.5%`; `+15.69 pp` vs fixed `copy_last` `60.20%`, `+39.63 pp` vs random `36.26%`, `+6.16 pp` vs `Core v3` `69.73%`).
+  - `drift (k=1->tail)`: `unanchored=+0.0568` → **`anchored=+0.0504`** (`improved=true`).
+  - `per-step anchored cos`: `["0.463", "0.459", "0.469", "0.412"]`.
+  - `latency`: `1.53ms/step` | `bg_leaks`: **`0`** | `eval_overlap`: **`0`**.
+- **M97–M108 Regressions (all PASS, zero regression):**
+  - `M108` `--open-dialogue`: `move_appropriateness=100.00%`, `grounding_fidelity=89.29%`, `hallucination=0`, `spurious_mint=0`, `template_prefix=5.56%`.
+  - `M97` `bench dialogue`: `0.00%` mint (`0/60`), `100.00%` mirror/clarify/repair/deixis/followup.
+  - `M102` `--sense`: `24/24 (100.0%)`.
+  - `M100`/`M101` `--soak`: `GATES_PASSED=true`, `memory_corruption=0`, `spurious=0`, `corrections=6/6`, `bad_infill=0`, `wrong_topic=0`, `deixis=11/11`.
+
+

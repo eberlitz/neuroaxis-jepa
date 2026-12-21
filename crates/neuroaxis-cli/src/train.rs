@@ -3716,6 +3716,94 @@ pub fn run_train_wernicke_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+pub fn run_train_discourse_director_cli(args: &[String]) -> Result<(), String> {
+    let mut cfg = neuroaxis_workspace::DiscourseDirectorTrainConfig::default();
+    let mut out_path = PathBuf::from(neuroaxis_workspace::DISCOURSE_DIRECTOR_CHECKPOINT_REL);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--epochs" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.epochs = v.parse().map_err(|e| format!("invalid --epochs: {e}"))?;
+                }
+            }
+            "--batch-size" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.batch_size = v
+                        .parse()
+                        .map_err(|e| format!("invalid --batch-size: {e}"))?;
+                }
+            }
+            "--lr" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.lr = v.parse().map_err(|e| format!("invalid --lr: {e}"))?;
+                }
+            }
+            "--max-per-lang" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_per_lang = v
+                        .parse()
+                        .map_err(|e| format!("invalid --max-per-lang: {e}"))?;
+                }
+            }
+            "--seed" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.seed = v.parse().map_err(|e| format!("invalid --seed: {e}"))?;
+                }
+            }
+            "--out" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    out_path = PathBuf::from(v);
+                }
+            }
+            "--help" | "-h" => {
+                println!(
+                    "USAGE: neuroaxis-cli train discourse-director [--epochs N] [--batch-size N] [--lr F] [--max-per-lang N] [--seed N] [--out PATH]"
+                );
+                return Ok(());
+            }
+            other => return Err(format!("unknown flag for `train discourse-director`: {other}")),
+        }
+        i += 1;
+    }
+
+    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let data_root = default_data_root();
+    let report = neuroaxis_workspace::train_discourse_director(
+        &data_root,
+        &out_path,
+        &cfg,
+        &device,
+    )
+    .map_err(|e| format!("train discourse-director failed: {e}"))?;
+
+    println!(
+        "=== M109 JEPA-2 Discourse Director Training Complete ===\n\
+         params={} | size={:.2} MiB | train_traj={} val_traj={} train_trans={} val_trans={} eval_overlap={}\n\
+         best_val_cos={:.4} | best_val_yield_f1={:.2}% | final_loss={:.4} | elapsed={:.1}s | saved={}",
+        report.param_count,
+        report.checkpoint_bytes as f64 / (1024.0 * 1024.0),
+        report.train_samples,
+        report.val_samples,
+        report.train_transitions,
+        report.val_transitions,
+        report.eval_overlap,
+        report.best_val_cosine,
+        report.best_val_yield_f1 * 100.0,
+        report.final_loss,
+        report.elapsed_secs,
+        report.checkpoint_path
+    );
+    Ok(())
+}
+
 pub fn run_train_speaker_cli(args: &[String]) -> Result<(), String> {
     let mut cfg = neuroaxis_workspace::speaker_encoder::SpeakerTrainConfig::default();
     let mut out_path = PathBuf::from(

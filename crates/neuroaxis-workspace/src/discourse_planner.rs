@@ -498,6 +498,35 @@ pub struct EventPragmaticFrame {
 }
 
 impl EventPragmaticFrame {
+    pub fn empty(lang: &str) -> Self {
+        Self {
+            move_kind: CommunicativeMove::ExplainConcept,
+            lang: lang.to_string(),
+            stance: PragmaticStance::Neutral,
+            certainty: 0.5,
+            affect_valence: 0.0,
+            affect_arousal: 0.0,
+            predicate: None,
+            predicate_label: None,
+            negated: false,
+            tense: EventTense::Present,
+            event_epoch: None,
+            epistemic_gap_target: None,
+            nested: None,
+            primary_subject: None,
+            secondary_subject: None,
+            causal_source: None,
+            causal_target: None,
+            polarity: None,
+            shared_features: Vec::new(),
+            contrasting_features: Vec::new(),
+            episodic_items: Vec::new(),
+            grounded_answer: None,
+            copy_spans: Vec::new(),
+            propositions: Vec::new(),
+        }
+    }
+
     pub fn is_specialized_move(&self) -> bool {
         matches!(
             self.move_kind,

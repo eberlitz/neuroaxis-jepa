@@ -169,6 +169,7 @@ pub struct CognitiveEngine {
     discourse_memory: DiscourseMemory,
     dialogue_m97_enabled: bool,
     wernicke: Option<crate::wernicke::WernickeHead>,
+    discourse_director: Option<std::sync::Arc<crate::discourse_director::DiscourseDirector>>,
     construction_bank: EpisodicConstructionBank,
     conversational_consolidation_config: ConversationalConsolidationConfig,
     preferred_lang: LanguageTag,
@@ -515,6 +516,7 @@ impl CognitiveEngine {
             discourse_memory: DiscourseMemory::default(),
             dialogue_m97_enabled: true,
             wernicke: None,
+            discourse_director: None,
             construction_bank: {
                 let mut bank = EpisodicConstructionBank::default_multilingual();
                 bank.load_default_eval_exclusions();
@@ -1931,6 +1933,82 @@ impl CognitiveEngine {
     pub fn with_wernicke(mut self, wernicke: crate::wernicke::WernickeHead) -> Self {
         self.wernicke = Some(wernicke);
         self
+    }
+
+    pub fn with_discourse_director(
+        mut self,
+        director: crate::discourse_director::DiscourseDirector,
+    ) -> Self {
+        self.discourse_director = Some(std::sync::Arc::new(director));
+        self
+    }
+
+    pub fn discourse_director(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::discourse_director::DiscourseDirector>> {
+        self.discourse_director.as_ref()
+    }
+
+    /// Runs a bounded (`K <= 6`), **silent and quarantined** (`is_imagination = true`, `M67`)
+    /// background discourse rumination trajectory using `DiscourseDirector` (`M109`, `R-272`).
+    /// Never mutates `AssociativeMemory`, `AffectModule`, or emits external speech.
+    pub fn ruminate_discourse_background(
+        &mut self,
+        lang: &LanguageTag,
+        seed_text: &str,
+    ) -> Result<crate::discourse_director::DiscourseTrajectory, WorkspaceError> {
+        let director = self.discourse_director.clone().ok_or_else(|| {
+            WorkspaceError::Store("no DiscourseDirector loaded on CognitiveEngine".to_string())
+        })?;
+        let dim = director.dim();
+        let z_anchor = if let Some(ref enc) = self.contextual_text {
+            enc.encode_sentences(&[seed_text.to_string()], &self.device)
+                .ok()
+                .and_then(|v| v.into_iter().next())
+                .filter(|v| v.len() == dim)
+                .unwrap_or_else(|| {
+                    neuroaxis_core::deterministic_unit_vec(
+                        neuroaxis_core::stable_hash(format!("dmn:{seed_text}").as_bytes()),
+                        dim,
+                    )
+                })
+        } else {
+            neuroaxis_core::deterministic_unit_vec(
+                neuroaxis_core::stable_hash(format!("dmn:{seed_text}").as_bytes()),
+                dim,
+            )
+        };
+        let initial_slots = self.cached_slots_flat.clone();
+        let lang_str = lang.as_str().to_string();
+        let affect_snap = self.affect.last_snapshot();
+        let dev = self.device.clone();
+
+        // Read-only hippocampal lookup closure: zero mutation to memory or affect.
+        let mem = &self.memory;
+        let vram = &self.vram_index;
+        crate::discourse_director::run_anchored_discourse_rollout(
+            &director,
+            &initial_slots,
+            &z_anchor,
+            true,
+            &dev,
+            |_step, z_pred| {
+                let top = vram
+                    .search_semantic_topk(z_pred, 1, 0.1)
+                    .ok()?
+                    .into_iter()
+                    .next()?;
+                let (cid, _sim) = top;
+                let emb = mem.concept_embedding(cid)?.to_vec();
+                let label = mem.label_for(cid, lang);
+                let mut frame = crate::discourse_planner::EventPragmaticFrame::empty(&lang_str);
+                frame.affect_valence = affect_snap.valence;
+                frame.affect_arousal = affect_snap.arousal_load;
+                frame.primary_subject = Some(label.clone());
+                frame.copy_spans.push(label);
+                Some((frame, emb))
+            },
+        )
     }
 
     /// Read-only access to the mounted Neural Wernicke head, if any (`M98`).
