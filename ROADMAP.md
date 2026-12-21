@@ -70,6 +70,7 @@
 | `M119` | Multi-encoder fusion hygiene (`RMSNorm` + `α_k` gains, branch dropout, `z_shared`/`z_private`) | `BRAIN-8` | Brain / Multimodal |
 | `M120` | Compact vision dual-tower (Spatial `I-JEPA` + Semantic `SigLIP` loss) & opt-in `swap-encoder` plug-in | `VISION-6` | Vision |
 | `M121` | Synchronized tri-modal pre-training (Video + Sound + Text shards, 4-loss sync, modality dropout) | `DATA-6` | Multimodal / Data |
+| `M122` | Unified v1.0 clean reboot (end-to-end permissive from-scratch retrain & fresh seed mind) | `REBOOT` | Deployment / Full Stack |
 
 Numbering is a dependency order **except** that `M66` (pre-existing number) depends on `M67`, and `M91`/`M92`/`M93` depend on `M66`; see the DAG.
 
@@ -80,6 +81,7 @@ flowchart TD
   subgraph PP["Permissive pack track (primary)"]
     M76a["M76a licence and lineage audit"]
     M76b["M76b permissive-only retrains"]
+    M122["M122 v1.0 clean permissive from-scratch reboot"]
     M76c["M76c pack builder + manifest"]
   end
   subgraph V["Vision track"]
@@ -175,6 +177,11 @@ flowchart TD
   M120 --> M121
   M121 -.-> M91
   M121 -.-> M76b
+  M121 --> M122
+  M116 --> M122
+  M93 --> M122
+  M94 --> M122
+  M122 --> M76c
   M70 --> M85
   M70 --> M86
   M85 --> M86
@@ -534,6 +541,17 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
   - Keep encoders compact (**Vision `10–20M`, Audio `2–8M`, Text `15–25M`, `JEPA-2` `13–25M`**; zero `100M+` bloat).
 - **Verification gate:** Beats static-only Stage-2 baselines on `SugarCrepe` and `IntPhys 2` (`> 52.6%` chance) AND holds/lifts `COCO`, `ESC-50`, and `SpeechCmd` simultaneously (eliminating Stage-2 tug-of-war); `0` eval-split overlaps (`COCO val2017`, `ESC-50 Fold 5`, `IntPhys 2`, `SugarCrepe`); `0` non-permissive clips in permissive pack; `0` frozen `.bpk` writes *during A/B* (promote winner directly as default once gate passes — no retrocompat shims, Invariant 6); `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
 - **Depends on:** `M117`, `M118`, `M119`, `M120`. **Cost:** `~15–25 GB` local shards per `100h`, Heavy GPU (`rocm-dev` BF16).
+
+### Milestone 122 — Unified v1.0 Clean Reboot (End-to-End Permissive From-Scratch Retrain & Seed Mind) *(Planned — `REBOOT` — Deferred Until Architecture Track Complete)*
+- **Why:** Current checkpoints inherit legacy single-vector `grounding_512d.bpk` geometry (`WordNet + CIFAR-100`) and non-permissive/restricted sources (`CIFAR-100`, `Flickr30k`, `ESC-50`, `TinyStories`; see `docs/DATA_LICENSES.md`). Running **one single clean from-scratch reboot** *after* `M109`–`M121` and `M93`–`M94` are architecturally proven unifies Vision, Audio, Text, and `JEPA-2` in one hub geometry from Day 1 (eliminating Stage-2 tug-of-war) and yields a 100% publishable permissive checkpoint set for `M76c` (superseding piecemeal `M76b` retrains).
+- **Step 0:** Snapshot the full pre-reboot `eval --full` leaderboard (`Composite 100.0`, `COCO`, `SugarCrepe`, `ESC-50`, `SpeechCmd`, `WiC`, `LoCoMo`, `LongMemEval`, `bAbI`, `DMControl`, `IntPhys 2`, `--open-dialogue`, `bench m85`/code-open) and back up existing `data/checkpoints/` + `data/sessions/live/` outside the active directory; verify 100% permissive manifest in `docs/DATA_LICENSES.md` (`0` NC, copyleft, or synthetic-restricted sources; disclose any `Synthetic-distillable` captions per `D-066`).
+- **Scope (4-Stage Clean Dependency Order — zero legacy shims, Invariant 6):**
+  - **Stage 1 — Fresh Permissive Sensory Hub (`M117`–`M121`):** train `grounding_512d`, dual-stream Audio (`M117`), compact `I-JEPA + SigLIP` Vision (`M120`), multi-view Text (`64d` ColBERT + sparse RRF `M118`), and `M119` fusion hygiene together via synchronized tri-modal Video + Sound + Text (`M121`).
+  - **Stage 2 — Fresh Core Mind:** train `JEPA-2 Core v3` (`MuJoCo`/`LIBERO`/`SimWorld2D` + `M121` video physics), `M109` Discourse Director, `Wernicke` (`M98`), `StasisGate` (`M59`), `Policy`, and `OutputRouter` on the fresh `512d` hub.
+  - **Stage 3 — Fresh Detached Decoders:** train `M110` childhood-scale `TextVocoder`, `M115` permissive `CodeVocoder`, `M66`/`M92`/`M94` Vision/Video Imagination, and `M93` Sound Imagination against the fresh hub. **Reuse as-is** (already 100% Permissive): `M87`/`M88` `NeuralVoice` + `speaker_encoder_192d`.
+  - **Stage 4 — Fresh Permissive Seed Mind (`data/sessions/live`) & `M76c` Handoff:** hydrate a clean live session from permissive knowledge (`WordNet`, `OpenWordNet-PT`, `Wikidata CC0`, `Visual Genome CC BY 4.0`, `ATOMIC2020 CC BY 4.0`), run sleep consolidation & soak verification, and hand off directly to `M76c` starter-pack export.
+- **Verification gate:** Full `eval --full` (`Composite 100.0 / 100.0`, `0` regressions on memory/reasoning/ToM/Scientist/dialogue/code gates, matching or beating pre-reboot perceptual scores), `50k`-epoch soak (`0` NaN/Inf, `0` rollbacks), 100% permissive licence audit (`0` NC/copyleft/restricted weights), `clippy -D warnings`, `cargo nextest run --offline --workspace` + 4 invariant tests PASS, `README.md` leaderboard updated.
+- **Depends on:** `M121`, `M116`, `M93`, `M94`, `M111` *(replaces incremental `M76b`, feeds `M76c`)*. **Cost:** Full multi-stage `rocm-dev` BF16 reboot (~1–2 days total GPU compute; run **once** before v1.0 pack release).
 
 ---
 
