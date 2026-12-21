@@ -6,6 +6,7 @@ pub mod camera;
 pub mod code_vocoder_pipeline;
 pub mod code_vocoder_polyglot;
 pub mod code_vocoder_train;
+pub mod construction_bank;
 pub mod curriculum_pt;
 pub mod daemon;
 pub mod decoders;

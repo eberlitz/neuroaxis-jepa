@@ -40,6 +40,8 @@ pub const VOCODER_LANG_EN: usize = 0;
 pub const VOCODER_LANG_PT: usize = 1;
 pub const VOCODER_LANG_CODE: usize = 2;
 pub const VOCODER_LANG_OTHER: usize = 3;
+pub const VOCODER_LANG_ES: usize = 4;
+pub const VOCODER_LANG_DE: usize = 5;
 
 /// Discourse intent index constants for [`build_vocoder_cond_vec`].
 pub const VOCODER_INTENT_ANSWER: usize = 0;
@@ -51,6 +53,8 @@ pub const VOCODER_INTENT_REPORT_FACT: usize = 5;
 pub const VOCODER_INTENT_REFUSAL: usize = 6;
 pub const VOCODER_INTENT_CODE: usize = 7;
 pub const VOCODER_INTENT_NARRATIVE: usize = 8;
+pub const VOCODER_INTENT_REPAIR: usize = 9;
+pub const VOCODER_INTENT_FOLLOWUP: usize = 10;
 
 /// Builds the fixed `[VOCODER_COND_DIM]` conditioning vector from language, discourse intent,
 /// homeostatic Affect scalars, and epistemic dispersion.
@@ -67,12 +71,28 @@ pub fn build_vocoder_cond_vec(
     dispersion: f32,
 ) -> [f32; VOCODER_COND_DIM] {
     let mut out = [0.0f32; VOCODER_COND_DIM];
-    let l = lang_id.min(3);
-    out[l] = 1.0;
+    match lang_id {
+        VOCODER_LANG_EN | VOCODER_LANG_PT | VOCODER_LANG_CODE | VOCODER_LANG_OTHER => {
+            out[lang_id] = 1.0;
+        }
+        VOCODER_LANG_ES => {
+            out[VOCODER_LANG_OTHER] = 1.0;
+            out[22] = 1.0;
+        }
+        VOCODER_LANG_DE => {
+            out[VOCODER_LANG_OTHER] = 1.0;
+            out[23] = 1.0;
+        }
+        _ => out[VOCODER_LANG_OTHER] = 1.0,
+    }
     if intent_id <= 7 {
         out[4 + intent_id] = 1.0;
     } else if intent_id == VOCODER_INTENT_NARRATIVE {
         out[19] = 1.0;
+    } else if intent_id == VOCODER_INTENT_REPAIR {
+        out[20] = 1.0;
+    } else if intent_id == VOCODER_INTENT_FOLLOWUP {
+        out[21] = 1.0;
     } else {
         out[4 + 7] = 1.0;
     }
@@ -2542,6 +2562,645 @@ impl TextVocoder {
     pub fn load_checkpoint(self, path: &Path) -> Result<Self, GroundingError> {
         crate::load_module_checkpoint_cast(self, path).map_err(GroundingError::Store)
     }
+
+    /// Adapter-aware backbone forward pass (`M99` per-language residual adapters).
+    /// When `adapter` is `None`, matches [`Self::forward_block_backbone`] bit-for-bit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_block_backbone_with_adapter(
+        &self,
+        seq_ids: Tensor<2, Int>,
+        prefix_len: usize,
+        slots: Tensor<3>,
+        slot_mask: Tensor<2>,
+        cond: Tensor<2>,
+        copy_keys: Tensor<3>,
+        copy_mask: Tensor<2>,
+        noise_t_vals: &[f32],
+        adapter: Option<&TextVocoderLangAdapter>,
+    ) -> (Tensor<3>, Tensor<3>, Tensor<3>) {
+        let Some(adp) = adapter else {
+            return self.forward_block_backbone(
+                seq_ids,
+                prefix_len,
+                slots,
+                slot_mask,
+                cond,
+                copy_keys,
+                copy_mask,
+                noise_t_vals,
+            );
+        };
+        let [b, total_len] = seq_ids.dims();
+        let device = seq_ids.device();
+        let pos_idx: Vec<i32> = (0..total_len as i32).collect();
+        let pos_t = Tensor::<2, Int>::from_data(TensorData::new(pos_idx, [1, total_len]), &device);
+        let pos_e = self.pos_embed.forward(pos_t);
+        let mut blk_mask_v = vec![0.0f32; total_len];
+        for flag in blk_mask_v.iter_mut().skip(prefix_len) {
+            *flag = 1.0;
+        }
+        let blk_mask_t =
+            Tensor::<3>::from_data(TensorData::new(blk_mask_v, [1, total_len, 1]), &device);
+        let self_bias_4d = build_bd3_self_attn_bias(total_len, prefix_len, &device);
+        let (memory, c_mem, cp_mem, mem_bias_4d, copy_bias) =
+            self.prepare_memory(slots, slot_mask, cond, copy_keys, copy_mask);
+
+        let tok_e = self.token_embed.forward(seq_ids);
+        let t_sin = sinusoidal_time_embedding(noise_t_vals, 64);
+        let t_in = Tensor::<2>::from_data(TensorData::new(t_sin, [b, 64]), &device);
+        let t_emb = self
+            .time_fc2
+            .forward(activation::gelu(self.time_fc1.forward(t_in)))
+            .reshape([b, 1, self.d_model]);
+        let mut h = tok_e + pos_e + (t_emb + c_mem) * blk_mask_t;
+        for (li, layer) in self.layers.iter().enumerate() {
+            h = layer.forward(h, &self_bias_4d, &memory, &mem_bias_4d);
+            if let Some(la) = adp.layers.get(li) {
+                h = la.apply_residual(h);
+            }
+        }
+        let h_blk = self
+            .final_norm
+            .forward(h.slice([0..b, prefix_len..total_len, 0..self.d_model]));
+        let copy_gate_logits = self.copy_gate.forward(h_blk.clone());
+        let q_copy = self.copy_q.forward(h_blk.clone());
+        let scale = 1.0f32 / (self.d_model as f32).sqrt();
+        let copy_slot_logits = q_copy.matmul(cp_mem.swap_dims(1, 2)).mul_scalar(scale) + copy_bias;
+        (h_blk, copy_gate_logits, copy_slot_logits)
+    }
+
+    /// Adapter-aware LM head projection `[B, blk, d] -> [B, blk, vocab_size]`.
+    pub fn forward_lm_head_with_adapter(
+        &self,
+        h_blk: Tensor<3>,
+        adapter: Option<&TextVocoderLangAdapter>,
+    ) -> Tensor<3> {
+        let base = self.lm_head.forward(h_blk.clone());
+        if let Some(adp) = adapter {
+            base + adp.lm_residual_3d(h_blk)
+        } else {
+            base
+        }
+    }
+
+    /// Adapter-aware 2D LM head projection `[N_masked, d] -> [N_masked, vocab_size]`.
+    pub fn forward_lm_head_2d_with_adapter(
+        &self,
+        h_2d: Tensor<2>,
+        adapter: Option<&TextVocoderLangAdapter>,
+    ) -> Tensor<2> {
+        let base = self.lm_head.forward(h_2d.clone());
+        if let Some(adp) = adapter {
+            base + adp.lm_residual_2d(h_2d)
+        } else {
+            base
+        }
+    }
+
+    /// Adapter-aware full block forward pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_block_with_adapter(
+        &self,
+        seq_ids: Tensor<2, Int>,
+        prefix_len: usize,
+        slots: Tensor<3>,
+        slot_mask: Tensor<2>,
+        cond: Tensor<2>,
+        copy_keys: Tensor<3>,
+        copy_mask: Tensor<2>,
+        noise_t_vals: &[f32],
+        adapter: Option<&TextVocoderLangAdapter>,
+    ) -> (Tensor<3>, Tensor<3>, Tensor<3>) {
+        let (h_blk, cg, cs) = self.forward_block_backbone_with_adapter(
+            seq_ids,
+            prefix_len,
+            slots,
+            slot_mask,
+            cond,
+            copy_keys,
+            copy_mask,
+            noise_t_vals,
+            adapter,
+        );
+        let logits = self.forward_lm_head_with_adapter(h_blk, adapter);
+        (logits, cg, cs)
+    }
+
+    /// Adapter-aware block generation. When `adapter` is `None`, delegates directly to [`Self::generate_blocks`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_blocks_with_adapter(
+        &self,
+        bpe: &ByteBpeTokenizer,
+        slots: &[Vec<f32>],
+        cond: &[f32; VOCODER_COND_DIM],
+        copy_keys: &[Vec<f32>],
+        copy_spans: &[String],
+        cfg: &VocoderDecodeConfig,
+        adapter: Option<&TextVocoderLangAdapter>,
+        device: &Device,
+    ) -> Result<VocoderDecodeResult, GroundingError> {
+        let Some(adp) = adapter else {
+            return self.generate_blocks(bpe, slots, cond, copy_keys, copy_spans, cfg, device);
+        };
+        let blk = self.block_size;
+        let template = vec![BPE_MASK_ID; blk];
+        let hole_mask = vec![true; blk];
+        self.inpaint_canvas_with_adapter(
+            bpe,
+            &[],
+            &template,
+            &hole_mask,
+            slots,
+            cond,
+            copy_keys,
+            copy_spans,
+            cfg.denoise_steps.max(4),
+            0.0,
+            0xB0CA_0099,
+            Some(adp),
+            device,
+        )
+    }
+
+    /// `M99` Retrieve-and-Inpaint canvas decoder: locks every position where `hole_mask[p] == false`
+    /// (including `Plane-3` `BPE_COPY_BASE_ID + k` tokens) and iteratively unmasks `hole_mask[p] == true`
+    /// positions using bidirectional diffusion + optional per-language residual adapter.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inpaint_canvas_with_adapter(
+        &self,
+        bpe: &ByteBpeTokenizer,
+        prefix_ids: &[u16],
+        template_block: &[u16],
+        hole_mask: &[bool],
+        slots: &[Vec<f32>],
+        cond: &[f32; VOCODER_COND_DIM],
+        copy_keys: &[Vec<f32>],
+        copy_spans: &[String],
+        denoise_steps: usize,
+        temperature: f32,
+        seed: u64,
+        adapter: Option<&TextVocoderLangAdapter>,
+        device: &Device,
+    ) -> Result<VocoderDecodeResult, GroundingError> {
+        let t_total = Instant::now();
+        let infer_dev = device.clone().without_autodiff();
+        let k_slots = self.max_slots;
+        let c_slots = self.max_copy_slots;
+        let blk = template_block.len().min(self.block_size).max(1);
+        let pref_len = prefix_ids.len().min(self.max_seq_len.saturating_sub(blk));
+        let total_len = pref_len + blk;
+        let v_size = self.vocab_size;
+
+        let mut s_flat = vec![0.0f32; k_slots * self.slot_dim];
+        let mut s_mask = vec![0.0f32; k_slots];
+        for (i, sv) in slots.iter().take(k_slots).enumerate() {
+            if sv.len() == self.slot_dim {
+                s_flat[i * self.slot_dim..(i + 1) * self.slot_dim].copy_from_slice(sv);
+                s_mask[i] = 1.0;
+            }
+        }
+        if s_mask.iter().all(|&m| m == 0.0) {
+            s_mask[0] = 1.0;
+        }
+        let slots_t = Tensor::<3>::from_data(
+            TensorData::new(s_flat, [1, k_slots, self.slot_dim]),
+            &infer_dev,
+        );
+        let slot_mask_t = Tensor::<2>::from_data(TensorData::new(s_mask, [1, k_slots]), &infer_dev);
+        let cond_t = Tensor::<2>::from_data(
+            TensorData::new(cond.to_vec(), [1, VOCODER_COND_DIM]),
+            &infer_dev,
+        );
+
+        let n_copy = copy_spans.len().min(c_slots);
+        let mut ck_flat = vec![0.0f32; c_slots * self.slot_dim];
+        let mut ck_mask = vec![0.0f32; c_slots];
+        for (i, kv) in copy_keys.iter().take(n_copy).enumerate() {
+            if kv.len() == self.slot_dim {
+                ck_flat[i * self.slot_dim..(i + 1) * self.slot_dim].copy_from_slice(kv);
+                ck_mask[i] = 1.0;
+            }
+        }
+        let copy_keys_t = Tensor::<3>::from_data(
+            TensorData::new(ck_flat, [1, c_slots, self.slot_dim]),
+            &infer_dev,
+        );
+        let copy_mask_t = Tensor::<2>::from_data(TensorData::new(ck_mask, [1, c_slots]), &infer_dev);
+
+        let mut work = vec![BPE_PAD_ID; blk];
+        let mut is_masked = vec![false; blk];
+        for i in 0..blk {
+            let locked = !hole_mask.get(i).copied().unwrap_or(false);
+            if locked {
+                work[i] = template_block[i];
+                is_masked[i] = false;
+            } else {
+                work[i] = BPE_MASK_ID;
+                is_masked[i] = true;
+            }
+        }
+
+        let total_holes = is_masked.iter().filter(|&&m| m).count();
+        let steps = denoise_steps.max(1);
+        let mut rng = seed ^ 0x9E37_79B9_7F4A_7C15;
+        let next_f32 = |st: &mut u64| -> f32 {
+            *st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *st;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z = z ^ (z >> 31);
+            ((z >> 40) as f32) / ((1u32 << 24) as f32)
+        };
+
+        let mut all_finite = true;
+        let mut conf_sum = 0.0f32;
+        let mut conf_cnt = 0usize;
+        let mut steps_used = 0usize;
+
+        if total_holes > 0 {
+            let mut seq_buf = Vec::with_capacity(total_len);
+            for step in 0..steps {
+                let remaining: Vec<usize> = is_masked
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &m)| if m { Some(i) } else { None })
+                    .collect();
+                if remaining.is_empty() {
+                    break;
+                }
+                steps_used += 1;
+                let t_val = (1.0 - (step as f32) / (steps as f32)).clamp(0.05, 1.0);
+                seq_buf.clear();
+                seq_buf.extend(prefix_ids.iter().take(pref_len).map(|&x| x as i32));
+                seq_buf.extend(work.iter().map(|&x| x as i32));
+                let seq_t = Tensor::<2, Int>::from_data(
+                    TensorData::new(seq_buf.clone(), [1, total_len]),
+                    &infer_dev,
+                );
+                let (logits_t, _, _) = self.forward_block_with_adapter(
+                    seq_t,
+                    pref_len,
+                    slots_t.clone(),
+                    slot_mask_t.clone(),
+                    cond_t.clone(),
+                    copy_keys_t.clone(),
+                    copy_mask_t.clone(),
+                    &[t_val],
+                    adapter,
+                );
+                let logits = logits_t
+                    .to_data()
+                    .try_to_vec::<f32>()
+                    .map_err(|e| GroundingError::TensorRead(format!("{e:?}")))?;
+                if !logits.iter().all(|x| x.is_finite()) {
+                    all_finite = false;
+                    break;
+                }
+
+                // Rank remaining masked positions by top-1 confidence (or Gumbel-perturbed confidence).
+                let inv_temp = if temperature > 1e-3 {
+                    1.0 / temperature.clamp(0.05, 2.0)
+                } else {
+                    1.0
+                };
+                let mut candidates: Vec<(usize, u16, f32)> = Vec::with_capacity(remaining.len());
+                for &pos in &remaining {
+                    let row = &logits[pos * v_size..(pos + 1) * v_size];
+                    let mut best_id = BPE_EOS_ID;
+                    let mut best_score = f32::NEG_INFINITY;
+                    let mut max_raw = f32::NEG_INFINITY;
+                    for (tid, &lv) in row.iter().enumerate() {
+                        // Suppress PAD, MASK, BOS, and unused COPY tokens inside holes.
+                        if tid == BPE_PAD_ID as usize
+                            || tid == BPE_MASK_ID as usize
+                            || tid == BPE_BOS_ID as usize
+                            || (tid >= BPE_COPY_BASE_ID as usize
+                                && tid < (BPE_COPY_BASE_ID as usize + c_slots))
+                        {
+                            continue;
+                        }
+                        if lv > max_raw {
+                            max_raw = lv;
+                        }
+                        let s = if temperature > 1e-3 {
+                            let u = next_f32(&mut rng).clamp(1e-6, 1.0 - 1e-6);
+                            let g = -(-u.ln()).ln();
+                            lv * inv_temp + g * 0.65
+                        } else {
+                            lv
+                        };
+                        if s > best_score {
+                            best_score = s;
+                            best_id = tid as u16;
+                        }
+                    }
+                    let mut denom = 0.0f32;
+                    for (tid, &lv) in row.iter().enumerate() {
+                        if tid == BPE_PAD_ID as usize
+                            || tid == BPE_MASK_ID as usize
+                            || tid == BPE_BOS_ID as usize
+                        {
+                            continue;
+                        }
+                        denom += (lv - max_raw).exp();
+                    }
+                    let conf = if denom > 0.0 {
+                        ((row[best_id as usize] - max_raw).exp() / denom).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    candidates.push((pos, best_id, conf));
+                }
+                candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
+                let target_commit = if step + 1 >= steps {
+                    candidates.len()
+                } else {
+                    remaining.len().div_ceil(steps - step).max(1)
+                };
+                for &(pos, tid, conf) in candidates.iter().take(target_commit) {
+                    work[pos] = tid;
+                    is_masked[pos] = false;
+                    conf_sum += conf;
+                    conf_cnt += 1;
+                }
+            }
+        }
+
+        let mut copy_hits = 0usize;
+        for &tid in &work {
+            if tid >= BPE_COPY_BASE_ID && (tid - BPE_COPY_BASE_ID) < n_copy as u16 {
+                copy_hits += 1;
+            }
+        }
+        let text = bpe.decode_with_copy_spans(&work, copy_spans);
+        let mean_confidence = if conf_cnt > 0 {
+            conf_sum / (conf_cnt as f32)
+        } else {
+            1.0
+        };
+        let elapsed_ms = t_total.elapsed().as_secs_f32() * 1000.0;
+        Ok(VocoderDecodeResult {
+            token_ids: work,
+            text,
+            blocks_generated: 1,
+            total_denoise_steps: steps_used,
+            mean_block_ms: elapsed_ms,
+            total_ms: elapsed_ms,
+            copy_hits,
+            mean_confidence,
+            all_finite,
+            weakest_hole_idx: None,
+            remask_revisions: 0,
+            proposal_remask_rounds_used: 0,
+            proposal_remasked_tokens: 0,
+            proposal_valid: true,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M99: Per-Language Low-Rank Residual Adapters (`<= 20 MB` FP32 / lang)
+// ---------------------------------------------------------------------------
+
+/// Configuration for a lazy-loaded per-language residual adapter (`M99`, `R-150`, `R-246`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextVocoderLangAdapterConfig {
+    pub lang: String,
+    pub d_model: usize,
+    pub n_layers: usize,
+    pub vocab_size: usize,
+    pub rank: usize,
+    pub lm_rank: usize,
+}
+
+impl TextVocoderLangAdapterConfig {
+    /// Default `Desktop60M` adapter sizing (`rank=96`, `lm_rank=128` -> `~4.13M` params / `15.75 MiB` FP32).
+    pub fn for_vocoder(lang: &str, voc_cfg: &TextVocoderConfig) -> Self {
+        let rank = (voc_cfg.d_model / 5).clamp(16, 96);
+        let lm_rank = (voc_cfg.d_model / 4).clamp(16, 128);
+        Self {
+            lang: lang.trim().to_ascii_lowercase(),
+            d_model: voc_cfg.d_model,
+            n_layers: voc_cfg.n_layers,
+            vocab_size: voc_cfg.vocab_size,
+            rank,
+            lm_rank,
+        }
+    }
+
+    pub fn meta_path_for_ckpt(ckpt_path: &Path) -> std::path::PathBuf {
+        TextVocoderConfig::meta_path_for_ckpt(ckpt_path)
+    }
+
+    pub fn save_meta_for_ckpt(&self, ckpt_path: &Path) -> Result<(), GroundingError> {
+        let meta_path = Self::meta_path_for_ckpt(ckpt_path);
+        if let Some(parent) = meta_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| GroundingError::Store(format!("adapter meta mkdir failed: {e}")))?;
+            }
+        }
+        let json = serde_json::to_vec_pretty(self)
+            .map_err(|e| GroundingError::Store(format!("adapter meta serialize failed: {e}")))?;
+        let tmp = meta_path.with_extension("json.part");
+        std::fs::write(&tmp, json)
+            .map_err(|e| GroundingError::Store(format!("adapter meta write failed: {e}")))?;
+        std::fs::rename(&tmp, &meta_path)
+            .map_err(|e| GroundingError::Store(format!("adapter meta rename failed: {e}")))?;
+        Ok(())
+    }
+
+    pub fn load_or_default_for_ckpt(
+        ckpt_path: &Path,
+        lang: &str,
+        voc_cfg: &TextVocoderConfig,
+    ) -> Self {
+        let meta_path = Self::meta_path_for_ckpt(ckpt_path);
+        if meta_path.is_file() {
+            if let Ok(bytes) = std::fs::read(&meta_path) {
+                if let Ok(cfg) = serde_json::from_slice::<Self>(&bytes) {
+                    return cfg;
+                }
+            }
+        }
+        Self::for_vocoder(lang, voc_cfg)
+    }
+}
+
+/// Low-rank bottleneck residual block applied after each frozen `BlockDiffusionLayer`.
+#[derive(Module, Debug)]
+pub struct LangAdapterLayer {
+    attn_down: Linear,
+    attn_up: Linear,
+    ff_down: Linear,
+    ff_up: Linear,
+}
+
+impl LangAdapterLayer {
+    pub fn new(d_model: usize, rank: usize, device: &Device) -> Self {
+        let std = (2.0 / (d_model + rank) as f64).sqrt();
+        let down_init = Initializer::Normal { mean: 0.0, std };
+        let up_init = Initializer::Zeros;
+        Self {
+            attn_down: LinearConfig::new(d_model, rank)
+                .with_bias(false)
+                .with_initializer(down_init.clone())
+                .init(device),
+            attn_up: LinearConfig::new(rank, d_model)
+                .with_bias(false)
+                .with_initializer(up_init.clone())
+                .init(device),
+            ff_down: LinearConfig::new(d_model, rank)
+                .with_bias(false)
+                .with_initializer(down_init)
+                .init(device),
+            ff_up: LinearConfig::new(rank, d_model)
+                .with_bias(false)
+                .with_initializer(up_init)
+                .init(device),
+        }
+    }
+
+    pub fn apply_residual(&self, h: Tensor<3>) -> Tensor<3> {
+        let a = self.attn_up.forward(activation::gelu(self.attn_down.forward(h.clone())));
+        let x = h + a;
+        let f = self.ff_up.forward(activation::gelu(self.ff_down.forward(x.clone())));
+        x + f
+    }
+
+    pub fn param_count(&self) -> usize {
+        self.attn_down.weight.val().dims().iter().product::<usize>()
+            + self.attn_up.weight.val().dims().iter().product::<usize>()
+            + self.ff_down.weight.val().dims().iter().product::<usize>()
+            + self.ff_up.weight.val().dims().iter().product::<usize>()
+    }
+}
+
+/// Detached per-language adapter for `TextVocoder` (`~4.13M` params / `15.75 MiB` FP32 on `Desktop60M`).
+#[derive(Module, Debug)]
+pub struct TextVocoderLangAdapter {
+    pub layers: Vec<LangAdapterLayer>,
+    lm_down: Linear,
+    lm_up: Linear,
+}
+
+impl TextVocoderLangAdapter {
+    pub fn new(cfg: &TextVocoderLangAdapterConfig, device: &Device) -> Self {
+        let layers = (0..cfg.n_layers)
+            .map(|_| LangAdapterLayer::new(cfg.d_model, cfg.rank, device))
+            .collect();
+        let down_std = (2.0 / (cfg.d_model + cfg.lm_rank) as f64).sqrt();
+        Self {
+            layers,
+            lm_down: LinearConfig::new(cfg.d_model, cfg.lm_rank)
+                .with_bias(false)
+                .with_initializer(Initializer::Normal {
+                    mean: 0.0,
+                    std: down_std,
+                })
+                .init(device),
+            lm_up: LinearConfig::new(cfg.lm_rank, cfg.vocab_size)
+                .with_bias(false)
+                .with_initializer(Initializer::Zeros)
+                .init(device),
+        }
+    }
+
+    pub fn lm_residual_3d(&self, h: Tensor<3>) -> Tensor<3> {
+        self.lm_up.forward(activation::gelu(self.lm_down.forward(h)))
+    }
+
+    pub fn lm_residual_2d(&self, h: Tensor<2>) -> Tensor<2> {
+        self.lm_up.forward(activation::gelu(self.lm_down.forward(h)))
+    }
+
+    pub fn param_count(&self) -> usize {
+        let layer_p: usize = self.layers.iter().map(LangAdapterLayer::param_count).sum();
+        let lm_p = self.lm_down.weight.val().dims().iter().product::<usize>()
+            + self.lm_up.weight.val().dims().iter().product::<usize>();
+        layer_p + lm_p
+    }
+
+    pub fn ram_bytes_fp32(&self) -> usize {
+        self.param_count() * std::mem::size_of::<f32>()
+    }
+
+    pub fn save_checkpoint(&self, path: &Path) -> Result<(), GroundingError> {
+        crate::save_module_checkpoint_fp32(self, path).map_err(GroundingError::Store)
+    }
+
+    pub fn load_checkpoint(self, path: &Path) -> Result<Self, GroundingError> {
+        crate::load_module_checkpoint_cast(self, path).map_err(GroundingError::Store)
+    }
+}
+
+/// Lazy-loading cache holding **at most 1** active per-language adapter in memory (`<= 20 MB`).
+pub struct LazyLangAdapterCache {
+    ckpt_dir: std::path::PathBuf,
+    voc_cfg: TextVocoderConfig,
+    active: Option<(String, TextVocoderLangAdapter)>,
+}
+
+impl LazyLangAdapterCache {
+    pub fn new(ckpt_dir: impl Into<std::path::PathBuf>, voc_cfg: TextVocoderConfig) -> Self {
+        Self {
+            ckpt_dir: ckpt_dir.into(),
+            voc_cfg,
+            active: None,
+        }
+    }
+
+    pub fn ckpt_path_for(&self, lang: &str) -> std::path::PathBuf {
+        let l = lang.trim().to_ascii_lowercase();
+        let short = l.split(['-', '_']).next().unwrap_or("en");
+        self.ckpt_dir
+            .join(format!("text_vocoder_adapter_{short}_{}d.bpk", self.voc_cfg.slot_dim))
+    }
+
+    /// Returns the active adapter for `lang`, evicting any previously loaded language first.
+    pub fn get_or_load(&mut self, lang: &str, device: &Device) -> Option<&TextVocoderLangAdapter> {
+        let short = lang
+            .trim()
+            .to_ascii_lowercase()
+            .split(['-', '_'])
+            .next()
+            .unwrap_or("en")
+            .to_string();
+        if self.active.as_ref().map(|(l, _)| l.as_str()) == Some(short.as_str()) {
+            return self.active.as_ref().map(|(_, a)| a);
+        }
+        let path = self.ckpt_path_for(&short);
+        if !path.is_file() {
+            return None;
+        }
+        let adp_cfg = TextVocoderLangAdapterConfig::load_or_default_for_ckpt(&path, &short, &self.voc_cfg);
+        let infer_dev = device.clone().without_autodiff();
+        match TextVocoderLangAdapter::new(&adp_cfg, &infer_dev).load_checkpoint(&path) {
+            Ok(adp) => {
+                self.active = Some((short, adp));
+                self.active.as_ref().map(|(_, a)| a)
+            }
+            Err(_) => {
+                self.active = None;
+                None
+            }
+        }
+    }
+
+    pub fn active_lang(&self) -> Option<&str> {
+        self.active.as_ref().map(|(l, _)| l.as_str())
+    }
+
+    pub fn active_adapter_ram_mb(&self) -> f32 {
+        self.active
+            .as_ref()
+            .map(|(_, a)| (a.ram_bytes_fp32() as f32) / (1024.0 * 1024.0))
+            .unwrap_or(0.0)
+    }
+
+    pub fn unload(&mut self) {
+        self.active = None;
+    }
 }
 
 #[cfg(test)]
@@ -3250,5 +3909,70 @@ mod tests {
                 ProposalValidationError::ParseFailed { .. }
             ))
         ));
+    }
+
+    #[test]
+    fn m99_lang_adapter_zero_init_identity_ram_budget_and_inpainting() {
+        let device = Device::flex();
+        let desk_cfg = TextVocoderConfig::desktop_60m(512);
+        let adp_cfg = TextVocoderLangAdapterConfig::for_vocoder("es", &desk_cfg);
+        let adp_desk = TextVocoderLangAdapter::new(&adp_cfg, &device);
+        let ram_mb = (adp_desk.ram_bytes_fp32() as f64) / (1024.0 * 1024.0);
+        assert!(ram_mb <= 20.0, "adapter RAM {ram_mb:.2} MiB exceeded 20 MiB gate");
+
+        let tiny = TextVocoderConfig::tiny_for_test();
+        let voc = TextVocoder::new(&tiny, &device);
+        let t_adp_cfg = TextVocoderLangAdapterConfig::for_vocoder("de", &tiny);
+        let t_adp = TextVocoderLangAdapter::new(&t_adp_cfg, &device);
+        let seq = Tensor::<2, Int>::from_data(TensorData::new(vec![1i32; tiny.block_size], [1, tiny.block_size]), &device);
+        let slots = Tensor::<3>::zeros([1, tiny.max_slots, tiny.slot_dim], &device);
+        let smask = Tensor::<2>::ones([1, tiny.max_slots], &device);
+        let cond_es = build_vocoder_cond_vec(VOCODER_LANG_ES, VOCODER_INTENT_REPAIR, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let cond_de = build_vocoder_cond_vec(VOCODER_LANG_DE, VOCODER_INTENT_FOLLOWUP, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        assert_eq!(cond_es[22], 1.0);
+        assert_eq!(cond_es[20], 1.0);
+        assert_eq!(cond_de[23], 1.0);
+        assert_eq!(cond_de[21], 1.0);
+
+        let cond_t = Tensor::<2>::from_data(TensorData::new(cond_es.to_vec(), [1, VOCODER_COND_DIM]), &device);
+        let ck = Tensor::<3>::zeros([1, tiny.max_copy_slots, tiny.slot_dim], &device);
+        let cm = Tensor::<2>::zeros([1, tiny.max_copy_slots], &device);
+        let (l_base, _, _) = voc.forward_block(seq.clone(), 0, slots.clone(), smask.clone(), cond_t.clone(), ck.clone(), cm.clone(), &[0.5]);
+        let (l_adp, _, _) = voc.forward_block_with_adapter(seq, 0, slots, smask, cond_t, ck, cm, &[0.5], Some(&t_adp));
+        let v_base = l_base.to_data().try_to_vec::<f32>().expect("base");
+        let v_adp = l_adp.to_data().try_to_vec::<f32>().expect("adp");
+        let max_diff = v_base.iter().zip(v_adp.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "zero-init adapter should be identity, got max_diff={max_diff}");
+
+        let path = std::env::temp_dir().join("m99_adapter_roundtrip.bpk");
+        t_adp.save_checkpoint(&path).expect("save adapter");
+        let _loaded = TextVocoderLangAdapter::new(&t_adp_cfg, &device).load_checkpoint(&path).expect("load adapter");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(TextVocoderLangAdapterConfig::meta_path_for_ckpt(&path));
+
+        let bpe = ByteBpeTokenizer::train_from_texts(&["hello world".to_string()], tiny.vocab_size);
+        let mut tpl = vec![BPE_PAD_ID; tiny.block_size];
+        tpl[0] = BPE_COPY_BASE_ID;
+        tpl[1] = BPE_MASK_ID;
+        let mut holes = vec![false; tiny.block_size];
+        holes[1] = true;
+        let res = voc.inpaint_canvas_with_adapter(
+            &bpe,
+            &[],
+            &tpl,
+            &holes,
+            &[vec![0.0f32; tiny.slot_dim]],
+            &cond_es,
+            &[vec![0.0f32; tiny.slot_dim]],
+            &["dog".to_string()],
+            4,
+            0.0,
+            42,
+            Some(&t_adp),
+            &device,
+        ).expect("inpaint");
+        assert!(res.all_finite);
+        assert_eq!(res.token_ids[0], BPE_COPY_BASE_ID);
+        assert!(res.text.contains("dog"));
     }
 }

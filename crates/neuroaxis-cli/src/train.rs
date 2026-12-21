@@ -2479,6 +2479,18 @@ pub(crate) fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
                     cfg.max_dialogue_pairs = v.parse().map_err(|_| format!("invalid --max-dialogue '{v}'"))?;
                 }
             }
+            "--block-size" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.block_size = v.parse().map_err(|_| format!("invalid --block-size '{v}'"))?;
+                }
+            }
+            "--out-ckpt" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.out_ckpt = Some(PathBuf::from(v));
+                }
+            }
             "--data-root" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -2551,6 +2563,103 @@ pub(crate) fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
         rep.best_val_ppl,
         rep.elapsed_secs
     );
+    Ok(())
+}
+
+/// `M99`: Trains detached per-language tiny residual adapters (`en`/`pt`/`es`/`de`, `<= 20 MB`/lang)
+/// on top of a strictly frozen `TextVocoder` and saves `construction_bank.json`.
+pub(crate) fn run_train_vocoder_adapters(args: &[String]) -> Result<(), String> {
+    let mut cfg = neuroaxis_workspace::vocoder_train::VocoderAdapterTrainConfig::default();
+    let mut data_root = default_data_root();
+    let mut use_bf16 = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--epochs" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.epochs = v.parse().map_err(|_| format!("invalid --epochs '{v}'"))?;
+                }
+            }
+            "--batch-size" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.batch_size = v.parse().map_err(|_| format!("invalid --batch-size '{v}'"))?;
+                }
+            }
+            "--lr" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.lr = v.parse().map_err(|_| format!("invalid --lr '{v}'"))?;
+                }
+            }
+            "--langs" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.langs = v
+                        .split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+            }
+            "--data-root" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    data_root = PathBuf::from(v);
+                }
+            }
+            "--bf16" => use_bf16 = true,
+            other => return Err(format!("unknown option for train vocoder-adapters: '{other}'")),
+        }
+        i += 1;
+    }
+
+    let mut device = Device::default();
+    let dtype_label = configure_training_dtype(
+        &mut device,
+        if use_bf16 { Some(true) } else { None },
+        false,
+    )?;
+    let infer_device = device.clone().without_autodiff();
+    let ckpt_dir = data_root.join("checkpoints");
+    let datasets_root = neuroaxis_ingest::resolve_train_dir(&data_root);
+    let session_dir = data_root.join("sessions").join("live");
+    let memory = if let Some((mem, _)) = load_live_session(&session_dir)
+        .map_err(|e| format!("failed loading live session '{}': {e}", session_dir.display()))?
+    {
+        mem
+    } else {
+        let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", cfg.dim));
+        let (mem, _) = load_or_hydrate_cached_memory(
+            &data_root.join("cache"),
+            &grounding_ckpt,
+            DEFAULT_INTERACTIVE_CONCEPTS,
+            &infer_device,
+        )
+        .map_err(|e| format!("failed hydrating cached memory: {e}"))?;
+        mem
+    };
+
+    println!(
+        "=== M99: Training Per-Language Residual Adapters ({:?}, dtype={dtype_label}, epochs={}, bs={}, lr={:.1e}) on {:?} ===",
+        cfg.langs, cfg.epochs, cfg.batch_size, cfg.lr, device
+    );
+    let rep = neuroaxis_workspace::vocoder_train::train_vocoder_lang_adapters(
+        &memory,
+        &datasets_root,
+        &ckpt_dir,
+        &cfg,
+        &device,
+    )
+    .map_err(|e| format!("train vocoder-adapters failed: {e}"))?;
+    println!("\nSummary [M99 Adapters]: bank_entries={}", rep.bank_entries);
+    for (lang, params, tr, va, secs) in rep.per_lang {
+        println!(
+            "  [{lang}] params={params} ({:.2} MiB FP32) train={tr:.4} best_val={va:.4} ({secs:.1}s)",
+            (params as f64) * 4.0 / (1024.0 * 1024.0)
+        );
+    }
     Ok(())
 }
 

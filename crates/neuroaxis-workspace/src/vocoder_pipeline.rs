@@ -19,15 +19,21 @@ use neuroaxis_core::{
     TalkerSource, ThoughtState, l2_norm, l2_normalize,
 };
 use neuroaxis_grounding::{
-    ByteBpeTokenizer, ContextualTextEncoder, TextVocoder, TextVocoderConfig, VOCODER_COND_DIM,
-    VOCODER_INTENT_ANSWER, VOCODER_INTENT_ASK_CLARIFICATION, VOCODER_INTENT_EXPRESS_JOY,
-    VOCODER_INTENT_EXPRESS_PAIN, VOCODER_INTENT_REPORT_FACT, VOCODER_INTENT_STATEMENT,
-    VOCODER_LANG_EN, VOCODER_LANG_OTHER, VOCODER_LANG_PT, VOCODER_MAX_COPY_SLOTS,
+    ByteBpeTokenizer, ContextualTextEncoder, LazyLangAdapterCache, TextVocoder, TextVocoderConfig,
+    VOCODER_COND_DIM, VOCODER_INTENT_ANSWER, VOCODER_INTENT_ASK_CLARIFICATION,
+    VOCODER_INTENT_EXPRESS_JOY, VOCODER_INTENT_EXPRESS_PAIN, VOCODER_INTENT_FOLLOWUP,
+    VOCODER_INTENT_REPAIR, VOCODER_INTENT_REPORT_FACT, VOCODER_INTENT_STATEMENT, VOCODER_LANG_DE,
+    VOCODER_LANG_EN, VOCODER_LANG_ES, VOCODER_LANG_OTHER, VOCODER_LANG_PT, VOCODER_MAX_COPY_SLOTS,
     VOCODER_MAX_SLOTS, VocoderDecodeConfig, VocoderDecodeResult, build_vocoder_cond_vec,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::construction_bank::{
+    AffectBucket, ConfidenceBucket, DEFAULT_CONSTRUCTION_BANK_REL, EpisodicConstructionBank,
+};
+use crate::discourse::DialogueAct;
 use crate::engine::CognitiveEngine;
+use crate::inner_voice::LeveltSelfMonitor;
 use crate::model::{WorkspaceError, WorkspaceModel};
 use crate::output_pipeline::{OutputPipeline, RoutedDecoder};
 
@@ -278,10 +284,15 @@ fn is_idle_or_sleep(thought: &ThoughtState) -> bool {
 }
 
 fn lang_tag_to_vocoder_id(lang: &LanguageTag) -> usize {
-    if lang.as_str().eq_ignore_ascii_case("pt") {
+    let s = lang.as_str();
+    if s.eq_ignore_ascii_case("pt") || s.to_ascii_lowercase().starts_with("pt-") {
         VOCODER_LANG_PT
-    } else if lang.as_str().eq_ignore_ascii_case("en") {
+    } else if s.eq_ignore_ascii_case("en") || s.to_ascii_lowercase().starts_with("en-") {
         VOCODER_LANG_EN
+    } else if s.eq_ignore_ascii_case("es") || s.to_ascii_lowercase().starts_with("es-") {
+        VOCODER_LANG_ES
+    } else if s.eq_ignore_ascii_case("de") || s.to_ascii_lowercase().starts_with("de-") {
+        VOCODER_LANG_DE
     } else {
         VOCODER_LANG_OTHER
     }
@@ -319,28 +330,38 @@ fn thought_is_question_or_explanation(thought: &ThoughtState) -> bool {
     Q_PREFIXES.iter().any(|p| extracted.starts_with(p))
 }
 
-fn cond_from_thought(thought: &ThoughtState) -> [f32; VOCODER_COND_DIM] {
+pub(crate) fn cond_from_thought_with_act(
+    thought: &ThoughtState,
+    act: Option<DialogueAct>,
+) -> [f32; VOCODER_COND_DIM] {
     let lang_id = lang_tag_to_vocoder_id(&thought.preferred_lang);
     let aff = &thought.telemetry.affect;
-    let intent_id = if thought
-        .telemetry
-        .actions
-        .iter()
-        .any(|a| matches!(a, CognitiveAction::AskQuestion { .. }))
-    {
-        VOCODER_INTENT_ASK_CLARIFICATION
-    } else if aff.pain >= 0.45 {
-        VOCODER_INTENT_EXPRESS_PAIN
-    } else if aff.joy >= 0.45 && aff.valence > 0.25 {
-        VOCODER_INTENT_EXPRESS_JOY
-    } else if !thought.telemetry.active_concepts.is_empty()
-        && thought_is_question_or_explanation(thought)
-    {
-        VOCODER_INTENT_ANSWER
-    } else if !thought.telemetry.active_concepts.is_empty() {
-        VOCODER_INTENT_REPORT_FACT
-    } else {
-        VOCODER_INTENT_STATEMENT
+    let intent_id = match act {
+        Some(DialogueAct::LexicalCorrect | DialogueAct::FactualCorrect) => VOCODER_INTENT_REPAIR,
+        Some(DialogueAct::FollowUp) => VOCODER_INTENT_FOLLOWUP,
+        Some(DialogueAct::Clarify) => VOCODER_INTENT_ASK_CLARIFICATION,
+        _ => {
+            if thought
+                .telemetry
+                .actions
+                .iter()
+                .any(|a| matches!(a, CognitiveAction::AskQuestion { .. }))
+            {
+                VOCODER_INTENT_ASK_CLARIFICATION
+            } else if aff.pain >= 0.45 {
+                VOCODER_INTENT_EXPRESS_PAIN
+            } else if aff.joy >= 0.45 && aff.valence > 0.25 {
+                VOCODER_INTENT_EXPRESS_JOY
+            } else if !thought.telemetry.active_concepts.is_empty()
+                && thought_is_question_or_explanation(thought)
+            {
+                VOCODER_INTENT_ANSWER
+            } else if !thought.telemetry.active_concepts.is_empty() {
+                VOCODER_INTENT_REPORT_FACT
+            } else {
+                VOCODER_INTENT_STATEMENT
+            }
+        }
     };
     build_vocoder_cond_vec(
         lang_id,
@@ -372,13 +393,23 @@ pub(crate) fn build_live_vocoder_inputs(
         _ => None,
     });
 
-    // 1. Direct semantic anchors (draft gist + active concepts + primary relation targets + recalls)
-    //    matching the front slots TextVocoder was trained on (`slots 0..k`), followed by live Core v3
-    //    working-memory slots (`engine.cached_slots_flat()`).
+    // 1. Direct semantic anchors (draft gist + M99 multi-turn dialogue context [current + last 3 turns]
+    //    + active concepts + primary relation targets + recalls) matching the front slots TextVocoder
+    //    was trained on (`slots 0..k`), followed by live Core v3 working-memory slots (`engine.cached_slots_flat()`).
     let mut slots: Vec<Vec<f32>> = Vec::with_capacity(VOCODER_MAX_SLOTS);
     if let (Some(draft), Some(ctx_enc)) = (draft_opt, engine.contextual_text_encoder()) {
-        if let Ok(mut vecs) = ctx_enc.encode_sentences_with_lookup(
-            &[draft.to_string()],
+        let mut front_texts: Vec<String> = vec![draft.to_string()];
+        let user_utt = thought.telemetry.input_summary.trim();
+        if !user_utt.is_empty() {
+            front_texts.push(user_utt.to_string());
+        }
+        for turn in engine.discourse_memory().recent_turns().iter().rev().take(3) {
+            if !turn.raw_text.trim().is_empty() && slots.len() + front_texts.len() < 4 {
+                front_texts.push(turn.raw_text.trim().to_string());
+            }
+        }
+        if let Ok(vecs) = ctx_enc.encode_sentences_with_lookup(
+            &front_texts,
             |w| {
                 engine
                     .memory()
@@ -390,8 +421,8 @@ pub(crate) fn build_live_vocoder_inputs(
             },
             engine.device(),
         ) {
-            if let Some(dv) = vecs.pop() {
-                if dv.len() == dim && l2_norm(&dv) > 1e-6 {
+            for dv in vecs {
+                if dv.len() == dim && l2_norm(&dv) > 1e-6 && slots.len() < 4 {
                     slots.push(l2_normalize(&dv));
                 }
             }
@@ -509,11 +540,15 @@ pub(crate) fn build_live_vocoder_inputs(
 }
 
 /// Native Block-Masked-Diffusion `TextVocoder` output pipeline with strict `Idle`/`Sleep`
-/// silence and automatic failover to native Broca v2 (`M57`).
+/// silence, `M99` Episodic Construction Bank + lazy per-language adapters + Levelt covert
+/// self-monitor (`K = 3`), and automatic failover to native Broca v2 (`M57`/`M99`).
 pub struct TextVocoderPipeline {
     config: TextVocoderPipelineConfig,
     vocoder: Option<TextVocoder>,
     bpe: Option<ByteBpeTokenizer>,
+    adapter_cache: Option<LazyLangAdapterCache>,
+    construction_bank: EpisodicConstructionBank,
+    self_monitor: LeveltSelfMonitor,
     device: Device,
     stats: TextVocoderPipelineStats,
     last_output: Option<TalkerOutput>,
@@ -528,6 +563,9 @@ impl TextVocoderPipeline {
             config,
             vocoder: None,
             bpe: None,
+            adapter_cache: None,
+            construction_bank: EpisodicConstructionBank::default_multilingual(),
+            self_monitor: LeveltSelfMonitor::default(),
             device: device.without_autodiff(),
             stats: TextVocoderPipelineStats::default(),
             last_output: None,
@@ -547,6 +585,9 @@ impl TextVocoderPipeline {
             config,
             vocoder: Some(vocoder),
             bpe: Some(bpe),
+            adapter_cache: None,
+            construction_bank: EpisodicConstructionBank::default_multilingual(),
+            self_monitor: LeveltSelfMonitor::default(),
             device: device.without_autodiff(),
             stats: TextVocoderPipelineStats::default(),
             last_output: None,
@@ -555,8 +596,9 @@ impl TextVocoderPipeline {
         }
     }
 
-    /// Loads `text_vocoder_bpe.json` and `text_vocoder_{dim}d.bpk` (auto-detecting profile via
-    /// `text_vocoder_{dim}d.meta.json`, falling back to `Compact19M`) from `ckpt_dir`.
+    /// Loads `text_vocoder_bpe.json`, `text_vocoder_{dim}d.bpk` (auto-detecting profile via
+    /// `text_vocoder_{dim}d.meta.json`), optional `construction_bank.json`, and attaches a lazy
+    /// per-language adapter cache (`<= 20 MB`/lang active).
     pub fn load_from_dir(
         config: TextVocoderPipelineConfig,
         ckpt_dir: &Path,
@@ -572,7 +614,22 @@ impl TextVocoderPipeline {
         let vocoder = TextVocoder::new(&voc_cfg, &infer_dev)
             .load_checkpoint(&ckpt_path)
             .map_err(|e| WorkspaceError::Store(e.to_string()))?;
-        Ok(Self::new(config, vocoder, bpe, infer_dev))
+        let bank_path = ckpt_dir.join("construction_bank.json");
+        let construction_bank = if bank_path.is_file() {
+            EpisodicConstructionBank::load_or_default(&bank_path)
+        } else {
+            EpisodicConstructionBank::load_or_default(Path::new(DEFAULT_CONSTRUCTION_BANK_REL))
+        };
+        let mut pipe = Self::new(config, vocoder, bpe, infer_dev);
+        pipe.adapter_cache = Some(LazyLangAdapterCache::new(ckpt_dir, voc_cfg));
+        pipe.construction_bank = construction_bank;
+        Ok(pipe)
+    }
+
+    pub fn active_adapter_ram_mb(&self) -> f32 {
+        self.adapter_cache
+            .as_ref()
+            .map_or(0.0, LazyLangAdapterCache::active_adapter_ram_mb)
     }
 
     pub fn model_param_count(&self) -> usize {
@@ -649,7 +706,8 @@ impl TextVocoderPipeline {
     }
 
     /// Synthesizes a live reply for `thought` using the engine's active concept embeddings,
-    /// `context_state`, workspace summary, and Plane-3 `TextDetailBank` verbatim spans.
+    /// `context_state`, workspace summary, multi-turn discourse history, and Plane-3
+    /// `TextDetailBank` verbatim spans.
     pub fn synthesize_thought_with_engine(
         &mut self,
         thought: &ThoughtState,
@@ -659,9 +717,14 @@ impl TextVocoderPipeline {
             self.stats.silent_skips = self.stats.silent_skips.saturating_add(1);
             return None;
         }
+        let act = engine
+            .discourse_memory()
+            .recent_turns()
+            .back()
+            .map(|t| t.parsed_act);
         let (slots, copy_keys, copy_spans) =
             build_live_vocoder_inputs(engine, thought, engine.workspace_summary());
-        self.synthesize_for_thought(thought, &slots, &copy_keys, &copy_spans)
+        self.synthesize_for_thought_with_act(thought, act, &slots, &copy_keys, &copy_spans)
     }
 
     fn emit_broca_failover(&mut self, thought: &ThoughtState, reason: String, t0: Instant) -> Option<TalkerOutput> {
@@ -691,6 +754,17 @@ impl TextVocoderPipeline {
         copy_keys: &[Vec<f32>],
         copy_spans: &[String],
     ) -> Option<TalkerOutput> {
+        self.synthesize_for_thought_with_act(thought, None, slots, copy_keys, copy_spans)
+    }
+
+    fn synthesize_for_thought_with_act(
+        &mut self,
+        thought: &ThoughtState,
+        act_opt: Option<DialogueAct>,
+        slots: &[Vec<f32>],
+        copy_keys: &[Vec<f32>],
+        copy_spans: &[String],
+    ) -> Option<TalkerOutput> {
         let t0 = Instant::now();
         if is_idle_or_sleep(thought) {
             self.stats.silent_skips = self.stats.silent_skips.saturating_add(1);
@@ -699,20 +773,129 @@ impl TextVocoderPipeline {
         let (Some(voc), Some(bpe)) = (&self.vocoder, &self.bpe) else {
             return self.emit_broca_failover(thought, "vocoder_unloaded".to_string(), t0);
         };
-        let cond = cond_from_thought(thought);
-        match voc.generate_blocks(
+        let lang_str = thought.preferred_lang.as_str();
+        let cond = cond_from_thought_with_act(thought, act_opt);
+        let adp_ref = self
+            .adapter_cache
+            .as_mut()
+            .and_then(|c| c.get_or_load(lang_str, &self.device));
+        let act = act_opt.unwrap_or_else(|| {
+            if thought
+                .telemetry
+                .actions
+                .iter()
+                .any(|a| matches!(a, CognitiveAction::AskQuestion { .. }))
+            {
+                DialogueAct::Clarify
+            } else if thought_is_question_or_explanation(thought) {
+                DialogueAct::Query
+            } else {
+                DialogueAct::Assert
+            }
+        });
+        let aff = &thought.telemetry.affect;
+        let affect_b = AffectBucket::from_valence_pain_joy(aff.valence, aff.pain, aff.joy);
+        let conf_b = ConfidenceBucket::from_confidence(1.0 - thought.telemetry.epistemic_dispersion);
+
+        // Retrieve top-3 grounded construction skeletons & compile masked canvases (`M99`).
+        let entries = if !copy_spans.is_empty() {
+            self.construction_bank.retrieve_top_k(
+                act,
+                affect_b,
+                conf_b,
+                lang_str,
+                slots.first().map(Vec::as_slice),
+                3,
+            )
+        } else {
+            Vec::new()
+        };
+
+        if !entries.is_empty() {
+            let mut drafts = Vec::with_capacity(entries.len());
+            let mut total_copy_hits = 0usize;
+            for (k, entry) in entries.iter().take(3).enumerate() {
+                let (tpl_ids, hole_mask) = EpisodicConstructionBank::compile_to_canvas(
+                    entry,
+                    bpe,
+                    voc.block_size(),
+                    copy_spans.len(),
+                );
+                if hole_mask.iter().any(|&h| h) {
+                    let seed = thought.epoch.wrapping_mul(0x9E37_79B9) ^ (k as u64 + 1);
+                    if let Ok(res) = voc.inpaint_canvas_with_adapter(
+                        bpe,
+                        &[],
+                        &tpl_ids,
+                        &hole_mask,
+                        slots,
+                        &cond,
+                        copy_keys,
+                        copy_spans,
+                        6,
+                        0.45 * (k as f32),
+                        seed,
+                        adp_ref,
+                        &self.device,
+                    ) {
+                        if res.all_finite && !res.text.trim().is_empty() {
+                            total_copy_hits += res.copy_hits;
+                            drafts.push(res.text.trim().to_string());
+                        }
+                    }
+                } else {
+                    drafts.push(EpisodicConstructionBank::realize_grounded_fallback(
+                        entry,
+                        copy_spans,
+                    ));
+                }
+            }
+            let decision = self.self_monitor.select_best_draft(
+                &drafts,
+                copy_spans,
+                &[],
+                None,
+                None,
+                &self.device,
+            );
+            let chosen = decision.winner.map(|w| w.text).or_else(|| {
+                entries
+                    .first()
+                    .map(|e| EpisodicConstructionBank::realize_grounded_fallback(e, copy_spans))
+            });
+            if let Some(text) = chosen {
+                self.stats.native_emissions = self.stats.native_emissions.saturating_add(1);
+                self.stats.total_copy_hits = self
+                    .stats
+                    .total_copy_hits
+                    .saturating_add(total_copy_hits as u64);
+                let out = TalkerOutput {
+                    epoch: thought.epoch,
+                    language: thought.preferred_lang.clone(),
+                    text,
+                    source: TalkerSource::NativeVocoder,
+                    latency_ms: t0.elapsed().as_secs_f32() * 1000.0,
+                    fallback_reason: None,
+                };
+                return self.record_output(out);
+            }
+        }
+
+        match voc.generate_blocks_with_adapter(
             bpe,
             slots,
             &cond,
             copy_keys,
             copy_spans,
             &self.config.decode,
+            adp_ref,
             &self.device,
         ) {
             Ok(res)
                 if res.all_finite
                     && !res.text.trim().is_empty()
-                    && res.mean_confidence >= self.config.min_confidence =>
+                    && res.mean_confidence >= self.config.min_confidence
+                    && !LeveltSelfMonitor::is_degenerate(&res.text) =>
             {
                 self.stats.native_emissions = self.stats.native_emissions.saturating_add(1);
                 self.stats.total_copy_hits = self
@@ -732,7 +915,7 @@ impl TextVocoderPipeline {
             Ok(res) => self.emit_broca_failover(
                 thought,
                 format!(
-                    "low_confidence_or_empty(conf={:.3}, finite={})",
+                    "low_confidence_or_degenerate(conf={:.3}, finite={})",
                     res.mean_confidence, res.all_finite
                 ),
                 t0,

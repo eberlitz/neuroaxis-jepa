@@ -372,6 +372,226 @@ impl InnerVoiceLoop {
     }
 }
 
+// ---------------------------------------------------------------------------
+// M99: Levelt Covert Self-Monitor (`R-241`, `R-132`, `R-251`)
+// ---------------------------------------------------------------------------
+
+/// Configuration for the Levelt covert self-monitor that gates `K = 3` Broca drafts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeveltMonitorConfig {
+    /// Minimum fraction of `Plane-3` `copy_spans` that must appear verbatim in a draft.
+    pub min_plane3_fidelity: f32,
+    /// Minimum `InnerVoice` round-trip cosine (`cos(Enc(draft), preverbal_plan)`) when encoder is active.
+    pub min_round_trip_cosine: f32,
+    pub weight_fidelity: f32,
+    pub weight_cosine: f32,
+    pub weight_fluency: f32,
+}
+
+impl Default for LeveltMonitorConfig {
+    fn default() -> Self {
+        Self {
+            min_plane3_fidelity: 0.99,
+            min_round_trip_cosine: 0.15,
+            weight_fidelity: 0.55,
+            weight_cosine: 0.35,
+            weight_fluency: 0.10,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LeveltDraftScore {
+    pub index: usize,
+    pub text: String,
+    pub plane3_fidelity: f32,
+    pub round_trip_cosine: f32,
+    pub fluency: f32,
+    pub total_score: f32,
+    pub rejected_reason: Option<&'static str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LeveltMonitorDecision {
+    pub winner: Option<LeveltDraftScore>,
+    pub scores: Vec<LeveltDraftScore>,
+}
+
+/// Covert pre-emission monitor rejecting degenerate, ungrounded, or off-plan Broca drafts.
+#[derive(Debug, Clone, Default)]
+pub struct LeveltSelfMonitor {
+    pub config: LeveltMonitorConfig,
+}
+
+impl LeveltSelfMonitor {
+    pub fn new(config: LeveltMonitorConfig) -> Self {
+        Self { config }
+    }
+
+    /// Detects empty output, consecutive duplicate tokens, repeated bigrams, or known
+    /// `BD3-LM` degeneracy loops (`"é um tipo de um"`, `"is a type of a"`).
+    pub fn is_degenerate(text: &str) -> bool {
+        let trimmed = text.trim();
+        if trimmed.len() < 3 {
+            return true;
+        }
+        let lower = trimmed.to_lowercase();
+        const BAD_PATTERNS: &[&str] = &[
+            "é um tipo de um",
+            "is a type of a",
+            "es un tipo de un",
+            "ist eine art von eine",
+            "[mask]",
+            "{slot_",
+        ];
+        if BAD_PATTERNS.iter().any(|p| lower.contains(p)) {
+            return true;
+        }
+        let toks: Vec<&str> = lower
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if toks.is_empty() {
+            return true;
+        }
+        // Consecutive duplicate word check (allow rare punctuation-split names >= 2 chars only if not 3x).
+        for w in toks.windows(2) {
+            if w[0] == w[1] && w[0].len() >= 2 {
+                return true;
+            }
+        }
+        // Repeated bigram check across the reply.
+        if toks.len() >= 6 {
+            let mut seen = std::collections::HashSet::new();
+            for bg in toks.windows(2) {
+                let key = (bg[0], bg[1]);
+                if !seen.insert(key) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Fraction of required `Plane-3` `copy_spans` preserved verbatim (case-insensitive).
+    pub fn plane3_fidelity(text: &str, copy_spans: &[String]) -> f32 {
+        let req: Vec<&str> = copy_spans
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if req.is_empty() {
+            return 1.0;
+        }
+        let lower = text.to_lowercase();
+        let hits = req
+            .iter()
+            .filter(|sp| lower.contains(&sp.to_lowercase()))
+            .count();
+        (hits as f32) / (req.len() as f32)
+    }
+
+    /// Returns `true` if any `forbidden_terms` appear as a word/substring in `text`.
+    pub fn has_ungrounded_hallucination(text: &str, forbidden_terms: &[String]) -> bool {
+        if forbidden_terms.is_empty() {
+            return false;
+        }
+        let lower = text.to_lowercase();
+        forbidden_terms
+            .iter()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .any(|term| lower.contains(&term))
+    }
+
+    fn fluency_score(text: &str) -> f32 {
+        let toks: Vec<&str> = text.split_whitespace().collect();
+        if toks.is_empty() {
+            return 0.0;
+        }
+        let uniq: std::collections::HashSet<String> =
+            toks.iter().map(|t| t.to_lowercase()).collect();
+        let ttr = (uniq.len() as f32) / (toks.len() as f32);
+        let punct_bonus = if text.trim_end().ends_with(['.', '!', '?']) {
+            0.2
+        } else {
+            0.0
+        };
+        (0.8 * ttr + punct_bonus).clamp(0.0, 1.0)
+    }
+
+    /// Scores and selects the winning draft among `candidates`, rejecting degenerate or ungrounded drafts.
+    pub fn select_best_draft(
+        &self,
+        candidates: &[String],
+        copy_spans: &[String],
+        forbidden_terms: &[String],
+        preverbal_plan: Option<&[f32]>,
+        ctx_enc: Option<&neuroaxis_grounding::ContextualTextEncoder>,
+        device: &burn::prelude::Device,
+    ) -> LeveltMonitorDecision {
+        // Batch-encode candidates once when ContextualTextEncoder is available.
+        let encoded: Option<Vec<Vec<f32>>> = match (ctx_enc, preverbal_plan) {
+            (Some(enc), Some(plan)) if !candidates.is_empty() && l2_norm(plan) > 1e-6 => enc
+                .encode_sentences_with_lookup(candidates, |_| None, device)
+                .ok(),
+            _ => None,
+        };
+        let mut scores = Vec::with_capacity(candidates.len());
+        let mut best: Option<LeveltDraftScore> = None;
+        for (idx, text) in candidates.iter().enumerate() {
+            let fidelity = Self::plane3_fidelity(text, copy_spans);
+            let fluency = Self::fluency_score(text);
+            let cos = match (&encoded, preverbal_plan) {
+                (Some(vecs), Some(plan)) => vecs
+                    .get(idx)
+                    .map(|v| cosine_similarity(v, plan).clamp(-1.0, 1.0))
+                    .unwrap_or(0.0),
+                _ => 0.5,
+            };
+            let rejected_reason = if Self::is_degenerate(text) {
+                Some("degenerate")
+            } else if Self::has_ungrounded_hallucination(text, forbidden_terms) {
+                Some("ungrounded_hallucination")
+            } else if fidelity < self.config.min_plane3_fidelity {
+                Some("missing_plane3_span")
+            } else if ctx_enc.is_some()
+                && preverbal_plan.is_some()
+                && cos < self.config.min_round_trip_cosine
+            {
+                Some("low_round_trip_cosine")
+            } else {
+                None
+            };
+            let total_score = self.config.weight_fidelity * fidelity
+                + self.config.weight_cosine * cos.clamp(0.0, 1.0)
+                + self.config.weight_fluency * fluency;
+            let ds = LeveltDraftScore {
+                index: idx,
+                text: text.clone(),
+                plane3_fidelity: fidelity,
+                round_trip_cosine: cos,
+                fluency,
+                total_score,
+                rejected_reason,
+            };
+            if ds.rejected_reason.is_none()
+                && best
+                    .as_ref()
+                    .map(|b| ds.total_score > b.total_score)
+                    .unwrap_or(true)
+            {
+                best = Some(ds.clone());
+            }
+            scores.push(ds);
+        }
+        LeveltMonitorDecision {
+            winner: best,
+            scores,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,5 +860,26 @@ mod tests {
         assert_eq!(engine.memory().concept_count(), concepts_before);
         assert_eq!(engine.memory().relations().len(), rels_before);
         assert_eq!(engine.memory().total_synapse_count(), syn_before);
+    }
+
+    #[test]
+    fn levelt_self_monitor_rejects_degenerate_and_ungrounded_drafts() {
+        let mon = LeveltSelfMonitor::default();
+        assert!(LeveltSelfMonitor::is_degenerate("cachorra é um tipo de um canídeo"));
+        assert!(LeveltSelfMonitor::is_degenerate("word word repeated here"));
+        assert!(LeveltSelfMonitor::is_degenerate("this has [MASK] left"));
+        assert!(!LeveltSelfMonitor::is_degenerate("Obsidian is dark volcanic glass."));
+
+        let candidates = vec![
+            "obsidian is a type of a rock".to_string(),
+            "obsidian is volcanic glass near mars".to_string(),
+            "Obsidian is dark volcanic glass.".to_string(),
+        ];
+        let copy_spans = vec!["obsidian".to_string(), "volcanic glass".to_string()];
+        let forbidden = vec!["mars".to_string()];
+        let dec = mon.select_best_draft(&candidates, &copy_spans, &forbidden, None, None, &Device::flex());
+        assert_eq!(dec.scores[0].rejected_reason, Some("degenerate"));
+        assert_eq!(dec.scores[1].rejected_reason, Some("ungrounded_hallucination"));
+        assert_eq!(dec.winner.as_ref().map(|w| w.index), Some(2));
     }
 }

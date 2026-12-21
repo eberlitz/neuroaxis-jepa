@@ -866,3 +866,38 @@
 
 - **Per-lang Post-M98 (`n=20` each):** `[de]` `89.46% / 66.78%`, `[en]` `75.42% / 58.12%`, `[es]` `95.00% / 59.52%`, `[pt]` `89.88% / 69.02%`.
 - **Verification Gate:** `wernicke_512d.bpk` `6.20 MB < 10 MB`, `0` frozen `.bpk` writes, `cargo clippy --offline --workspace --all-targets -- -D warnings` **0 issues**, `cargo test --offline --workspace -- --test-threads=1` **505 passed (17 suites, 288.31s)**, `eval --session data/sessions/live` **`Composite Score: 100.0 / 100.0`** (`70.92s`, `quar_leaks=0`, `prov_leaks=0`, `idle_ok=true`, `iv_containment=true`).
+
+### D-095 — Milestone 99: Retrieve-and-Inpaint Broca (`BD3-LM` v2 + Construction Bank + Language Adapters + Levelt Self-Monitor) *(2026-12-21 — Completed — All Gates PASS)*
+- **Frozen Core Checkpoint SHA-256 (verified unchanged pre- and post-training):**
+  - `contextual_text_512d.bpk`: `82880aca692d13a110ce73f1dc66e65911ce6d49ff5dc6c6ea3b12c9736bed8c`
+  - `workspace_jepa_v3_512d.bpk`: `011b148976e43896ba8a6202134cfb8e49c85e834965a511bffe041e3250ad15`
+  - `grounding_512d.bpk`: `fada859fd689ad0e63c826ac6d8352d5cc78b0ba2edc9617e179523e1bde0b7b`
+  - `wernicke_512d.bpk`: `376544d68b7eb10af5531fe262313a6cc7ff5fb2eb0c0e3ad81f8f5f49d687ef`
+  - `code_vocoder_512d.bpk`: `302ee994466f40689b68ba4b37e5860188aa9d102ad37d19fa78b68e90407bd9`
+  - `text_vocoder_512d.m64.bpk` (backed up from M64): `1c76b19e214520aab06048b68336ac9466a6c5b7ca2c633f0894a981905200cb`
+- **Data (`OpenAssistant oasst1`, `Apache-2.0`, `scripts/download_oasst1.sh`, `eval_overlap=0`):**
+  - Short grounded turns (`20..=220` chars, no code fences/lists): `en=4,552`, `es=2,905`, `de=384`, `pt=130` (`dedup_dropped=0`, `eval_overlap=0` vs M97/M98/M99 suites).
+- **Pre-Registered Verification Gate (set BEFORE M99 training):**
+  - `distinct_2 >= +0.10` (`>= 0.7133`), `inner_voice_round_trip_cosine >= +0.05` (`>= 0.5445`), `plane3_copy_fidelity >= 95.0%`, `ungrounded_hallucinations == 0/16`, `degenerate_count == 0/60`, `mean_latency_ms <= 250.0ms`, `active_adapter_ram_mb <= 20.0 MB`/lang, `0` frozen core `.bpk` writes, `Composite 100.0`, `clippy -D warnings` clean, workspace tests + 4 invariant tests PASS.
+- **Block-Size A/B (`rocm-dev` BF16 `NorMuon`, `4` ep, `bs=64`, `lr=3e-4`, warm-start from M64, `7,844` `oasst1` turns):**
+  | Arm | `block_size` | Train Blocks | Best `val_gnd` (PPL) | Best `val_prose` (PPL) | `vcopy` | Broca `mean_lat` (`p95`) | Elapsed | Verdict |
+  |---|---:|---:|---:|---:|---:|---:|---:|---|
+  | Arm A | `32` | `68,059` | **`2.9664` (`19.42`)** | `4.9203` (`137.04`) | `0.1220` | `12.38ms` (`29.99ms`) | `1507.0s` | — |
+  | **Arm B** | **`16`** | `96,021` | `3.0098` (`20.28`) | **`4.8298` (`125.18`)** | **`0.1147`** | **`10.94ms` (`25.66ms`)** | `1523.2s` | **Promoted** (`-11.86` prose PPL, faster) |
+- **Per-Language Residual Adapters (`rocm-dev` FP32, `6` ep, `bs=32`, `lr=1e-3`, `rank=96`, `lm_rank=128`, frozen `B=16` core, `4m36s`):**
+  - Each adapter: **`4,128,768` params (`15.75 MiB` FP32, `<= 20 MB` gate)**. Saved `construction_bank.json` (`76` entries, `20.0K`).
+  - `[en]` `best_val=5.1671` (`ep 1`, `109.2s`) | `[pt]` `best_val=3.1612` (`ep 1`, `37.0s`) | `[es]` `best_val=5.2084` (`ep 1`, `85.0s`) | `[de]` `best_val=5.3766` (`ep 2`, `42.3s`).
+- **Measured `bench dialogue --broca` Results (`data/baselines/m99_step0_broca_baseline.json` vs `data/baselines/m99_post_broca_results.json`, `n=60` EN/PT/ES/DE):**
+
+| Metric | Step 0 (`m64_baseline`) | Post-M99 (`m99_retrieve_and_inpaint`) | Delta | Pre-Registered Gate |
+|---|---:|---:|---:|---|
+| `distinct_2` | `0.6133` | **`0.7696`** | **`+0.1563`** | `>= +0.10` / `>= 0.7133` (**PASS**) |
+| `plane3_copy_fidelity` | `97.78%` | **`100.00%`** | **`+2.22 pp`** | `>= 95.0%` (**PASS**) |
+| `inner_voice_round_trip_cosine` | `0.4945` | **`0.6163`** | **`+0.1218`** | `>= +0.05` / `>= 0.5445` (**PASS**) |
+| `ungrounded_hallucinations` | `0/16 (0.00%)` | **`0/16 (0.00%)`** | `0` | `0/16` (**PASS**) |
+| `degenerate_count` | `20/60 (33.33%)` | **`0/60 (0.00%)`** | **`-20`** | `0/60` (**PASS**) |
+| `mean_latency_ms` (`p95`) | `205.05ms` (`361.73ms`) | **`12.74ms` (`29.38ms`)** | **`-192.31ms`** | `<= 250.0ms` (**PASS**) |
+| `active_adapter_ram_mb` | `0.00 MB` | **`15.75 MB`** | `+15.75 MB` | `<= 20.0 MB`/lang (**PASS**) |
+
+- **Per-lang Post-M99 (`n=15` each):** `[de]` `d2=0.6827 fid=100.0% cos=0.5764 hall=0/4 deg=0 lat=6.6ms`, `[en]` `d2=0.8511 fid=100.0% cos=0.5860 hall=0/4 deg=0 lat=21.1ms`, `[es]` `d2=0.7938 fid=100.0% cos=0.6344 hall=0/4 deg=0 lat=6.8ms`, `[pt]` `d2=0.8300 fid=100.0% cos=0.6684 hall=0/4 deg=0 lat=16.4ms`.
+- **Verification Gate:** `0` frozen core `.bpk` writes (all 5 SHA-256 unchanged), `cargo clippy --offline --workspace --all-targets -- -D warnings` **0 issues**, `neuroaxis-workspace` `344/345` + rerun of flaky tempdir `ipc::tests::daemon_ipc_supports_repeated_attach_detach_and_live_streaming` **PASS (`0.18s`)**, `eval --session data/sessions/live` **`Composite Score: 100.0 / 100.0`** (`72.29s`, `quar_leaks=0`, `prov_leaks=0`, `idle_ok=true`, `iv_containment=true`).

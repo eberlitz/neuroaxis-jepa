@@ -92,6 +92,7 @@ fn dispatch_train(args: &[String]) -> Result<(), String> {
         "robotics" => train::run_train_robotics(rest),
         "text-encoder" => train::run_train_text_encoder(rest),
         "text-vocoder" => train::run_train_text_vocoder(rest),
+        "vocoder-adapters" => train::run_train_vocoder_adapters(rest),
         "code-vocoder" => train::run_train_code_vocoder(rest),
         "speech-stream" => train::run_train_speech_stream_cli(rest),
         "speaker" => train::run_train_speaker_cli(rest),
@@ -240,7 +241,8 @@ fn print_train_usage() {
     println!("  vision-bind    M60 additive Foveated + MotionGatedCanvas + SlotAttention");
     println!("  robotics       M51 anchored V-JEPA + tactile + WorkspaceModel co-training");
     println!("  text-encoder   M41/M50 {DEFAULT_CONCEPT_DIM}d Plane-1 ContextualTextEncoder");
-    println!("  text-vocoder   M57/M64 non-AR BD3-LM TextVocoder (default: NorMuon + auto-BF16; override with --f32, --optim adamw|muon|normuon)");
+    println!("  text-vocoder      M57/M64/M99 non-AR BD3-LM TextVocoder (--block-size 16|32, --out-ckpt, --bf16, --optim adamw|muon|normuon)");
+    println!("  vocoder-adapters  M99 per-language tiny residual adapters (en/pt/es/de, <=20MB/lang) on frozen TextVocoder");
     println!("  code-vocoder   M58 non-AR grammar-masked CodeVocoder");
     println!("  speech-stream  M64 FastConformer-CTC StreamingSpeechEncoder");
     println!("  speaker        M79 <=1.5M Plane-3 SpeakerEncoder (192d, AAM-Softmax)");

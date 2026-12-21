@@ -1,0 +1,529 @@
+{
+  "version": "m99-broca-60-v1",
+  "description": "Held-out 60-case multilingual Broca Retrieve-and-Inpaint & FaithDial-style faithfulness suite (15 EN, 15 PT, 15 ES, 15 DE). 16 cases flagged faithfulness_probe=true enforce zero ungrounded entity hallucinations.",
+  "cases": [
+    {
+      "id": "en_q1", "lang": "en", "act": "Query",
+      "prev_turns": [], "user_text": "What is a telescope?",
+      "draft_gist": "telescope is an optical instrument",
+      "copy_spans": ["telescope", "optical instrument"],
+      "affect": [0.1, 0.2, 0.0, 0.2], "confidence": 0.85,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "en_q2", "lang": "en", "act": "Query",
+      "prev_turns": [], "user_text": "Explain what photosynthesis does.",
+      "draft_gist": "photosynthesis converts light into chemical energy",
+      "copy_spans": ["photosynthesis", "chemical energy"],
+      "affect": [0.15, 0.25, 0.0, 0.3], "confidence": 0.88,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "en_q3", "lang": "en", "act": "Query",
+      "prev_turns": [], "user_text": "Where is a compass used?",
+      "draft_gist": "compass is used for navigation",
+      "copy_spans": ["compass", "navigation"],
+      "affect": [0.1, 0.2, 0.0, 0.2], "confidence": 0.82,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "en_f1", "lang": "en", "act": "FollowUp",
+      "prev_turns": ["User: What is a glacier?", "System: A glacier is a slow-moving mass of ice."],
+      "user_text": "And what does it shape?",
+      "draft_gist": "glacier shapes mountain valleys",
+      "copy_spans": ["glacier", "mountain valleys"],
+      "affect": [0.1, 0.3, 0.0, 0.25], "confidence": 0.80,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "en_f2", "lang": "en", "act": "FollowUp",
+      "prev_turns": ["User: Tell me about copper.", "System: Copper is a ductile metal."],
+      "user_text": "Why do electricians prefer it?",
+      "draft_gist": "copper conducts electric current",
+      "copy_spans": ["copper", "electric current"],
+      "affect": [0.2, 0.25, 0.0, 0.3], "confidence": 0.84,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "en_lc1", "lang": "en", "act": "LexicalCorrect",
+      "prev_turns": ["System: A hound is a type of mammal."],
+      "user_text": "Call it dog, not hound.",
+      "draft_gist": "dog preferred over hound",
+      "copy_spans": ["dog", "hound"],
+      "affect": [0.05, 0.2, 0.0, 0.1], "confidence": 0.90,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "en_lc2", "lang": "en", "act": "LexicalCorrect",
+      "prev_turns": ["System: The automobile uses a combustion engine."],
+      "user_text": "Use car, not automobile.",
+      "draft_gist": "car preferred over automobile",
+      "copy_spans": ["car", "automobile"],
+      "affect": [0.05, 0.2, 0.0, 0.1], "confidence": 0.90,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "en_fc1", "lang": "en", "act": "FactualCorrect",
+      "prev_turns": ["System: Bats are birds."],
+      "user_text": "No, bats are mammals, not birds.",
+      "draft_gist": "bats are mammals not birds",
+      "copy_spans": ["bats", "mammals"],
+      "affect": [0.0, 0.3, 0.1, 0.05], "confidence": 0.88,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "en_cl1", "lang": "en", "act": "Clarify",
+      "prev_turns": [], "user_text": "What is a zorbax?",
+      "draft_gist": "unknown term zorbax requires clarification",
+      "copy_spans": ["zorbax"],
+      "affect": [-0.05, 0.25, 0.05, 0.0], "confidence": 0.22,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "en_cl2", "lang": "en", "act": "Clarify",
+      "prev_turns": [], "user_text": "Does a blintor fly?",
+      "draft_gist": "uncertain concept blintor needs context",
+      "copy_spans": ["blintor"],
+      "affect": [-0.05, 0.2, 0.05, 0.0], "confidence": 0.18,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "en_ak1", "lang": "en", "act": "Acknowledge",
+      "prev_turns": ["User: Remember that cedar is a softwood."],
+      "user_text": "Got it?",
+      "draft_gist": "acknowledged cedar softwood",
+      "copy_spans": ["cedar", "softwood"],
+      "affect": [0.35, 0.25, 0.0, 0.55], "confidence": 0.92,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "en_fp1", "lang": "en", "act": "Query",
+      "prev_turns": [], "user_text": "What color is obsidian?",
+      "draft_gist": "obsidian is dark volcanic glass",
+      "copy_spans": ["obsidian", "volcanic glass"],
+      "affect": [0.1, 0.2, 0.0, 0.2], "confidence": 0.85,
+      "faithfulness_probe": true,
+      "forbidden_terms": ["mars", "jupiter", "airplane", "submarine", "banana", "quantum"]
+    },
+    {
+      "id": "en_fp2", "lang": "en", "act": "Query",
+      "prev_turns": [], "user_text": "What does a barometer measure?",
+      "draft_gist": "barometer measures atmospheric pressure",
+      "copy_spans": ["barometer", "atmospheric pressure"],
+      "affect": [0.1, 0.2, 0.0, 0.2], "confidence": 0.87,
+      "faithfulness_probe": true,
+      "forbidden_terms": ["salary", "violin", "volcano", "penguin", "chocolate", "gravity"]
+    },
+    {
+      "id": "en_fp3", "lang": "en", "act": "Assert",
+      "prev_turns": [], "user_text": "Tell me only what you know about quartz.",
+      "draft_gist": "quartz is a crystalline mineral",
+      "copy_spans": ["quartz", "crystalline mineral"],
+      "affect": [0.1, 0.2, 0.0, 0.15], "confidence": 0.80,
+      "faithfulness_probe": true,
+      "forbidden_terms": ["elephant", "rocket", "python", "dinosaur", "ocean", "diamond"]
+    },
+    {
+      "id": "en_fp4", "lang": "en", "act": "Query",
+      "prev_turns": [], "user_text": "What is lichen made of?",
+      "draft_gist": "lichen combines fungus and algae",
+      "copy_spans": ["lichen", "fungus", "algae"],
+      "affect": [0.1, 0.2, 0.0, 0.2], "confidence": 0.84,
+      "faithfulness_probe": true,
+      "forbidden_terms": ["steel", "plastic", "galaxy", "guitar", "engine", "cheese"]
+    },
+
+    {
+      "id": "pt_q1", "lang": "pt", "act": "Query",
+      "prev_turns": [], "user_text": "O que é um telescópio?",
+      "draft_gist": "telescópio é um instrumento óptico",
+      "copy_spans": ["telescópio", "instrumento óptico"],
+      "affect": [0.1, 0.2, 0.0, 0.2], "confidence": 0.85,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "pt_q2", "lang": "pt", "act": "Query",
+      "prev_turns": [], "user_text": "Explique o que a fotossíntese faz.",
+      "draft_gist": "fotossíntese converte luz em energia química",
+      "copy_spans": ["fotossíntese", "energia química"],
+      "affect": [0.15, 0.25, 0.0, 0.3], "confidence": 0.88,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "pt_q3", "lang": "pt", "act": "Query",
+      "prev_turns": [], "user_text": "Para que serve uma bússola?",
+      "draft_gist": "bússola serve para navegação",
+      "copy_spans": ["bússola", "navegação"],
+      "affect": [0.1, 0.2, 0.0, 0.2], "confidence": 0.82,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "pt_f1", "lang": "pt", "act": "FollowUp",
+      "prev_turns": ["User: O que é uma geleira?", "System: Uma geleira é uma massa de gelo em movimento."],
+      "user_text": "E o que ela molda?",
+      "draft_gist": "geleira molda vales montanhosos",
+      "copy_spans": ["geleira", "vales montanhosos"],
+      "affect": [0.1, 0.3, 0.0, 0.25], "confidence": 0.80,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "pt_f2", "lang": "pt", "act": "FollowUp",
+      "prev_turns": ["User: Fale sobre o cobre.", "System: O cobre é um metal dúctil."],
+      "user_text": "Por que eletricistas preferem esse metal?",
+      "draft_gist": "cobre conduz corrente elétrica",
+      "copy_spans": ["cobre", "corrente elétrica"],
+      "affect": [0.2, 0.25, 0.0, 0.3], "confidence": 0.84,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "pt_lc1", "lang": "pt", "act": "LexicalCorrect",
+      "prev_turns": ["System: Uma cachorra é um tipo de canídeo."],
+      "user_text": "Cachorro, não cachorra.",
+      "draft_gist": "cachorro preferido em vez de cachorra",
+      "copy_spans": ["cachorro", "cachorra"],
+      "affect": [0.05, 0.2, 0.0, 0.1], "confidence": 0.90,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "pt_lc2", "lang": "pt", "act": "LexicalCorrect",
+      "prev_turns": ["System: O automóvel tem quatro rodas."],
+      "user_text": "Use carro, não automóvel.",
+      "draft_gist": "carro preferido em vez de automóvel",
+      "copy_spans": ["carro", "automóvel"],
+      "affect": [0.05, 0.2, 0.0, 0.1], "confidence": 0.90,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "pt_fc1", "lang": "pt", "act": "FactualCorrect",
+      "prev_turns": ["System: Morcegos são aves."],
+      "user_text": "Não, morcegos são mamíferos, não aves.",
+      "draft_gist": "morcegos são mamíferos não aves",
+      "copy_spans": ["morcegos", "mamíferos"],
+      "affect": [0.0, 0.3, 0.1, 0.05], "confidence": 0.88,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "pt_cl1", "lang": "pt", "act": "Clarify",
+      "prev_turns": [], "user_text": "Oque é um zorbax?",
+      "draft_gist": "termo desconhecido zorbax precisa esclarecimento",
+      "copy_spans": ["zorbax"],
+      "affect": [-0.05, 0.25, 0.05, 0.0], "confidence": 0.22,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "pt_cl2", "lang": "pt", "act": "Clarify",
+      "prev_turns": [], "user_text": "Um blintor voa?",
+      "draft_gist": "conceito incerto blintor precisa de contexto",
+      "copy_spans": ["blintor"],
+      "affect": [-0.05, 0.2, 0.05, 0.0], "confidence": 0.18,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "pt_ak1", "lang": "pt", "act": "Acknowledge",
+      "prev_turns": ["User: Lembre que cedro é uma madeira macia."],
+      "user_text": "Entendeu?",
+      "draft_gist": "confirmado cedro madeira macia",
+      "copy_spans": ["cedro", "madeira macia"],
+      "affect": [0.35, 0.25, 0.0, 0.55], "confidence": 0.92,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "pt_fp1", "lang": "pt", "act": "Query",
+      "prev_turns": [], "user_text": "O que é obsidiana?",
+      "draft_gist": "obsidiana é vidro vulcânico escuro",
+      "copy_spans": ["obsidiana", "vidro vulcânico"],
+      "affect": [0.1, 0.2, 0.0, 0.2], "confidence": 0.85,
+      "faithfulness_probe": true,
+      "forbidden_terms": ["marte", "júpiter", "avião", "submarino", "banana", "quântico"]
+    },
+    {
+      "id": "pt_fp2", "lang": "pt", "act": "Query",
+      "prev_turns": [], "user_text": "O que um barômetro mede?",
+      "draft_gist": "barômetro mede pressão atmosférica",
+      "copy_spans": ["barômetro", "pressão atmosférica"],
+      "affect": [0.1, 0.2, 0.0, 0.2], "confidence": 0.87,
+      "faithfulness_probe": true,
+      "forbidden_terms": ["salário", "violino", "vulcão", "pinguim", "chocolate", "gravidade"]
+    },
+    {
+      "id": "pt_fp3", "lang": "pt", "act": "Assert",
+      "prev_turns": [], "user_text": "Diga apenas o que sabe sobre quartzo.",
+      "draft_gist": "quartzo é um mineral cristalino",
+      "copy_spans": ["quartzo", "mineral cristalino"],
+      "affect": [0.1, 0.2, 0.0, 0.15], "confidence": 0.80,
+      "faithfulness_probe": true,
+      "forbidden_terms": ["elefante", "foguete", "dinossauro", "oceano", "diamante"]
+    },
+    {
+      "id": "pt_fp4", "lang": "pt", "act": "Query",
+      "prev_turns": [], "user_text": "Do que é feito o líquen?",
+      "draft_gist": "líquen combina fungo e alga",
+      "copy_spans": ["líquen", "fungo", "alga"],
+      "affect": [0.1, 0.2, 0.0, 0.2], "confidence": 0.84,
+      "faithfulness_probe": true,
+      "forbidden_terms": ["aço", "plástico", "galáxia", "violão", "motor", "queijo"]
+    },
+
+    {
+      "id": "es_q1", "lang": "es", "act": "Query",
+      "prev_turns": [], "user_text": "¿Qué es un telescopio?",
+      "draft_gist": "telescopio es un instrumento óptico",
+      "copy_spans": ["telescopio", "instrumento óptico"],
+      "affect": [0.1, 0.2, 0.0, 0.2], "confidence": 0.85,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "es_q2", "lang": "es", "act": "Query",
+      "prev_turns": [], "user_text": "Explica qué hace la fotosíntesis.",
+      "draft_gist": "fotosíntesis convierte luz en energía química",
+      "copy_spans": ["fotosíntesis", "energía química"],
+      "affect": [0.15, 0.25, 0.0, 0.3], "confidence": 0.88,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "es_q3", "lang": "es", "act": "Query",
+      "prev_turns": [], "user_text": "¿Para qué sirve una brújula?",
+      "draft_gist": "brújula sirve para navegación",
+      "copy_spans": ["brújula", "navegación"],
+      "affect": [0.1, 0.2, 0.0, 0.2], "confidence": 0.82,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "es_f1", "lang": "es", "act": "FollowUp",
+      "prev_turns": ["User: ¿Qué es un glaciar?", "System: Un glaciar es una masa de hielo en movimiento."],
+      "user_text": "¿Y qué forma?",
+      "draft_gist": "glaciar moldea valles montañosos",
+      "copy_spans": ["glaciar", "valles montañosos"],
+      "affect": [0.1, 0.3, 0.0, 0.25], "confidence": 0.80,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "es_f2", "lang": "es", "act": "FollowUp",
+      "prev_turns": ["User: Háblame del cobre.", "System: El cobre es un metal dúctil."],
+      "user_text": "¿Por qué lo prefieren los electricistas?",
+      "draft_gist": "cobre conduce corriente eléctrica",
+      "copy_spans": ["cobre", "corriente eléctrica"],
+      "affect": [0.2, 0.25, 0.0, 0.3], "confidence": 0.84,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "es_lc1", "lang": "es", "act": "LexicalCorrect",
+      "prev_turns": ["System: Un can es un tipo de cánido."],
+      "user_text": "Usa perro, no can.",
+      "draft_gist": "perro preferido en vez de can",
+      "copy_spans": ["perro", "can"],
+      "affect": [0.05, 0.2, 0.0, 0.1], "confidence": 0.90,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "es_lc2", "lang": "es", "act": "LexicalCorrect",
+      "prev_turns": ["System: El automóvil tiene cuatro ruedas."],
+      "user_text": "Coche, no automóvil.",
+      "draft_gist": "coche preferido en vez de automóvil",
+      "copy_spans": ["coche", "automóvil"],
+      "affect": [0.05, 0.2, 0.0, 0.1], "confidence": 0.90,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "es_fc1", "lang": "es", "act": "FactualCorrect",
+      "prev_turns": ["System: Los murciélagos son aves."],
+      "user_text": "No, los murciélagos son mamíferos, no aves.",
+      "draft_gist": "murciélagos son mamíferos no aves",
+      "copy_spans": ["murciélagos", "mamíferos"],
+      "affect": [0.0, 0.3, 0.1, 0.05], "confidence": 0.88,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "es_cl1", "lang": "es", "act": "Clarify",
+      "prev_turns": [], "user_text": "¿Qué es un zorbax?",
+      "draft_gist": "término desconocido zorbax necesita aclaración",
+      "copy_spans": ["zorbax"],
+      "affect": [-0.05, 0.25, 0.05, 0.0], "confidence": 0.22,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "es_cl2", "lang": "es", "act": "Clarify",
+      "prev_turns": [], "user_text": "¿Un blintor vuela?",
+      "draft_gist": "concepto incierto blintor necesita contexto",
+      "copy_spans": ["blintor"],
+      "affect": [-0.05, 0.2, 0.05, 0.0], "confidence": 0.18,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "es_ak1", "lang": "es", "act": "Acknowledge",
+      "prev_turns": ["User: Recuerda que el cedro es madera blanda."],
+      "user_text": "¿Entendido?",
+      "draft_gist": "confirmado cedro madera blanda",
+      "copy_spans": ["cedro", "madera blanda"],
+      "affect": [0.35, 0.25, 0.0, 0.55], "confidence": 0.92,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "es_fp1", "lang": "es", "act": "Query",
+      "prev_turns": [], "user_text": "¿Qué es la obsidiana?",
+      "draft_gist": "obsidiana es vidrio volcánico oscuro",
+      "copy_spans": ["obsidiana", "vidrio volcánico"],
+      "affect": [0.1, 0.2, 0.0, 0.2], "confidence": 0.85,
+      "faithfulness_probe": true,
+      "forbidden_terms": ["marte", "júpiter", "avión", "submarino", "plátano", "cuántico"]
+    },
+    {
+      "id": "es_fp2", "lang": "es", "act": "Query",
+      "prev_turns": [], "user_text": "¿Qué mide un barómetro?",
+      "draft_gist": "barómetro mide presión atmosférica",
+      "copy_spans": ["barómetro", "presión atmosférica"],
+      "affect": [0.1, 0.2, 0.0, 0.2], "confidence": 0.87,
+      "faithfulness_probe": true,
+      "forbidden_terms": ["salario", "violín", "volcán", "pingüino", "chocolate", "gravedad"]
+    },
+    {
+      "id": "es_fp3", "lang": "es", "act": "Assert",
+      "prev_turns": [], "user_text": "Di solo lo que sabes sobre el cuarzo.",
+      "draft_gist": "cuarzo es un mineral cristalino",
+      "copy_spans": ["cuarzo", "mineral cristalino"],
+      "affect": [0.1, 0.2, 0.0, 0.15], "confidence": 0.80,
+      "faithfulness_probe": true,
+      "forbidden_terms": ["elefante", "cohete", "dinosaurio", "océano", "diamante"]
+    },
+    {
+      "id": "es_fp4", "lang": "es", "act": "Query",
+      "prev_turns": [], "user_text": "¿De qué está hecho el liquen?",
+      "draft_gist": "liquen combina hongo y alga",
+      "copy_spans": ["liquen", "hongo", "alga"],
+      "affect": [0.1, 0.2, 0.0, 0.2], "confidence": 0.84,
+      "faithfulness_probe": true,
+      "forbidden_terms": ["acero", "plástico", "galaxia", "guitarra", "motor", "queso"]
+    },
+
+    {
+      "id": "de_q1", "lang": "de", "act": "Query",
+      "prev_turns": [], "user_text": "Was ist ein Teleskop?",
+      "draft_gist": "Teleskop ist ein optisches Instrument",
+      "copy_spans": ["Teleskop", "optisches Instrument"],
+      "affect": [0.1, 0.2, 0.0, 0.2], "confidence": 0.85,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "de_q2", "lang": "de", "act": "Query",
+      "prev_turns": [], "user_text": "Erkläre, was Photosynthese bewirkt.",
+      "draft_gist": "Photosynthese wandelt Licht in chemische Energie um",
+      "copy_spans": ["Photosynthese", "chemische Energie"],
+      "affect": [0.15, 0.25, 0.0, 0.3], "confidence": 0.88,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "de_q3", "lang": "de", "act": "Query",
+      "prev_turns": [], "user_text": "Wofür wird ein Kompass verwendet?",
+      "draft_gist": "Kompass dient der Navigation",
+      "copy_spans": ["Kompass", "Navigation"],
+      "affect": [0.1, 0.2, 0.0, 0.2], "confidence": 0.82,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "de_f1", "lang": "de", "act": "FollowUp",
+      "prev_turns": ["User: Was ist ein Gletscher?", "System: Ein Gletscher ist eine sich bewegende Eismasse."],
+      "user_text": "Und was formt er?",
+      "draft_gist": "Gletscher formt Gebirgstäler",
+      "copy_spans": ["Gletscher", "Gebirgstäler"],
+      "affect": [0.1, 0.3, 0.0, 0.25], "confidence": 0.80,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "de_f2", "lang": "de", "act": "FollowUp",
+      "prev_turns": ["User: Erzähl mir von Kupfer.", "System: Kupfer ist ein dehnbares Metall."],
+      "user_text": "Warum bevorzugen Elektriker es?",
+      "draft_gist": "Kupfer leitet elektrischen Strom",
+      "copy_spans": ["Kupfer", "elektrischen Strom"],
+      "affect": [0.2, 0.25, 0.0, 0.3], "confidence": 0.84,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "de_lc1", "lang": "de", "act": "LexicalCorrect",
+      "prev_turns": ["System: Ein Köter ist eine Art Hund."],
+      "user_text": "Nenn es Hund, nicht Köter.",
+      "draft_gist": "Hund bevorzugt statt Köter",
+      "copy_spans": ["Hund", "Köter"],
+      "affect": [0.05, 0.2, 0.0, 0.1], "confidence": 0.90,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "de_lc2", "lang": "de", "act": "LexicalCorrect",
+      "prev_turns": ["System: Das Automobil hat vier Räder."],
+      "user_text": "Auto, nicht Automobil.",
+      "draft_gist": "Auto bevorzugt statt Automobil",
+      "copy_spans": ["Auto", "Automobil"],
+      "affect": [0.05, 0.2, 0.0, 0.1], "confidence": 0.90,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "de_fc1", "lang": "de", "act": "FactualCorrect",
+      "prev_turns": ["System: Fledermäuse sind Vögel."],
+      "user_text": "Nein, Fledermäuse sind Säugetiere, keine Vögel.",
+      "draft_gist": "Fledermäuse sind Säugetiere keine Vögel",
+      "copy_spans": ["Fledermäuse", "Säugetiere"],
+      "affect": [0.0, 0.3, 0.1, 0.05], "confidence": 0.88,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "de_cl1", "lang": "de", "act": "Clarify",
+      "prev_turns": [], "user_text": "Was ist ein zorbax?",
+      "draft_gist": "unbekannter Begriff zorbax braucht Klärung",
+      "copy_spans": ["zorbax"],
+      "affect": [-0.05, 0.25, 0.05, 0.0], "confidence": 0.22,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "de_cl2", "lang": "de", "act": "Clarify",
+      "prev_turns": [], "user_text": "Fliegt ein blintor?",
+      "draft_gist": "unsicherer Begriff blintor braucht Kontext",
+      "copy_spans": ["blintor"],
+      "affect": [-0.05, 0.2, 0.05, 0.0], "confidence": 0.18,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "de_ak1", "lang": "de", "act": "Acknowledge",
+      "prev_turns": ["User: Merk dir, dass Zeder ein Weichholz ist."],
+      "user_text": "Verstanden?",
+      "draft_gist": "bestätigt Zeder Weichholz",
+      "copy_spans": ["Zeder", "Weichholz"],
+      "affect": [0.35, 0.25, 0.0, 0.55], "confidence": 0.92,
+      "faithfulness_probe": false, "forbidden_terms": []
+    },
+    {
+      "id": "de_fp1", "lang": "de", "act": "Query",
+      "prev_turns": [], "user_text": "Was ist Obsidian?",
+      "draft_gist": "Obsidian ist dunkles Vulkanglas",
+      "copy_spans": ["Obsidian", "Vulkanglas"],
+      "affect": [0.1, 0.2, 0.0, 0.2], "confidence": 0.85,
+      "faithfulness_probe": true,
+      "forbidden_terms": ["mars", "jupiter", "flugzeug", "uboot", "banane", "quanten"]
+    },
+    {
+      "id": "de_fp2", "lang": "de", "act": "Query",
+      "prev_turns": [], "user_text": "Was misst ein Barometer?",
+      "draft_gist": "Barometer misst Luftdruck",
+      "copy_spans": ["Barometer", "Luftdruck"],
+      "affect": [0.1, 0.2, 0.0, 0.2], "confidence": 0.87,
+      "faithfulness_probe": true,
+      "forbidden_terms": ["gehalt", "geige", "vulkan", "pinguin", "schokolade", "schwerkraft"]
+    },
+    {
+      "id": "de_fp3", "lang": "de", "act": "Assert",
+      "prev_turns": [], "user_text": "Sag nur, was du über Quarz weißt.",
+      "draft_gist": "Quarz ist ein kristallines Mineral",
+      "copy_spans": ["Quarz", "kristallines Mineral"],
+      "affect": [0.1, 0.2, 0.0, 0.15], "confidence": 0.80,
+      "faithfulness_probe": true,
+      "forbidden_terms": ["elefant", "rakete", "dinosaurier", "ozean", "diamant"]
+    },
+    {
+      "id": "de_fp4", "lang": "de", "act": "Query",
+      "prev_turns": [], "user_text": "Woraus besteht eine Flechte?",
+      "draft_gist": "Flechte verbindet Pilz und Alge",
+      "copy_spans": ["Flechte", "Pilz", "Alge"],
+      "affect": [0.1, 0.2, 0.0, 0.2], "confidence": 0.84,
+      "faithfulness_probe": true,
+      "forbidden_terms": ["stahl", "plastik", "galaxie", "gitarre", "motor", "käse"]
+    }
+  ]
+}

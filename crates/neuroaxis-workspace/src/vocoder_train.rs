@@ -45,6 +45,8 @@ pub struct TextVocoderTrainConfig {
     pub dim: usize,
     pub profile: TextVocoderProfile,
     pub vocab_size: usize,
+    pub block_size: usize,
+    pub out_ckpt: Option<std::path::PathBuf>,
     pub epochs: usize,
     pub batch_size: usize,
     pub lr: f64,
@@ -53,6 +55,7 @@ pub struct TextVocoderTrainConfig {
     pub max_stories: usize,
     pub max_grounded_pairs: usize,
     pub max_dialogue_pairs: usize,
+    pub max_oasst_per_lang: usize,
     pub warm_start: bool,
     pub optimizer: VocoderOptimizerKind,
     pub seed: u64,
@@ -66,6 +69,8 @@ impl Default for TextVocoderTrainConfig {
             dim: DEFAULT_CONCEPT_DIM,
             profile,
             vocab_size: p_cfg.vocab_size,
+            block_size: 16,
+            out_ckpt: None,
             epochs: 10,
             batch_size: 64,
             lr: 6.0e-4,
@@ -74,6 +79,7 @@ impl Default for TextVocoderTrainConfig {
             max_stories: 2_000,
             max_grounded_pairs: 20_000,
             max_dialogue_pairs: 6_000,
+            max_oasst_per_lang: 4_500,
             warm_start: false,
             optimizer: VocoderOptimizerKind::default(),
             seed: 64,
@@ -157,7 +163,7 @@ struct RawVocoderDoc {
 
 struct VocoderBlockSample {
     prefix: Vec<u16>,
-    target_block: [u16; VOCODER_BLOCK_SIZE],
+    target_block: Vec<u16>,
     slots_idx: usize,
     cond: [f32; VOCODER_COND_DIM],
     copy_keys_idx: Option<usize>,
@@ -879,6 +885,86 @@ fn build_conversational_dialogue_docs(
     out
 }
 
+fn load_oasst1_dialogue_docs(
+    datasets_root: &Path,
+    max_per_lang: usize,
+    only_lang: Option<&str>,
+) -> Vec<RawVocoderDoc> {
+    use neuroaxis_grounding::{VOCODER_LANG_DE, VOCODER_LANG_ES};
+    let oasst_dir = datasets_root.join("oasst1");
+    if !oasst_dir.is_dir() || max_per_lang == 0 {
+        return Vec::new();
+    }
+    #[derive(serde::Deserialize)]
+    struct OasstRow {
+        #[serde(default)]
+        user_text: String,
+        #[serde(default)]
+        assistant_text: String,
+        #[serde(default)]
+        prev_turns: Vec<String>,
+    }
+    let mut out = Vec::new();
+    for (lang, lang_id) in [
+        ("en", VOCODER_LANG_EN),
+        ("pt", VOCODER_LANG_PT),
+        ("es", VOCODER_LANG_ES),
+        ("de", VOCODER_LANG_DE),
+    ] {
+        if let Some(target) = only_lang {
+            if !target.eq_ignore_ascii_case(lang) {
+                continue;
+            }
+        }
+        let path = oasst_dir.join(format!("{lang}.jsonl"));
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let reader = std::io::BufReader::new(file);
+        let mut taken = 0usize;
+        for line in reader.lines().map_while(Result::ok) {
+            if taken >= max_per_lang {
+                break;
+            }
+            let Ok(row) = serde_json::from_str::<OasstRow>(&line) else {
+                continue;
+            };
+            let text = row.assistant_text.trim();
+            if text.len() < 16 || text.len() > 220 {
+                continue;
+            }
+            // Extract up to 2 short content terms from the user prompt for Plane-3 grounding.
+            let mut copy_spans: Vec<String> = Vec::new();
+            for tok in row.user_text.split(|c: char| !c.is_alphanumeric()) {
+                let low = tok.to_lowercase();
+                if low.len() >= 5 && text.to_lowercase().contains(&low) && !copy_spans.contains(&low) {
+                    copy_spans.push(tok.to_string());
+                    if copy_spans.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+            let intent_id = if !row.prev_turns.is_empty() {
+                neuroaxis_grounding::VOCODER_INTENT_FOLLOWUP
+            } else if row.user_text.contains('?') {
+                VOCODER_INTENT_ANSWER
+            } else {
+                VOCODER_INTENT_STATEMENT
+            };
+            let cond = build_vocoder_cond_vec(lang_id, intent_id, 0.1, 0.25, 0.0, 0.15, 0.35, 0.0, 0.18);
+            out.push(RawVocoderDoc {
+                text: text.to_string(),
+                cond,
+                copy_spans,
+                explicit_slots: None,
+                is_grounded: true,
+            });
+            taken += 1;
+        }
+    }
+    out
+}
+
 /// Trains `ByteBpeTokenizer` (`text_vocoder_bpe.json`) and `TextVocoder` (`text_vocoder_512d.bpk`)
 /// additively on Vulkan/ROCm against 100% frozen `512d` encoders and `WorkspaceModel Core v3`.
 pub fn train_text_vocoder(
@@ -920,10 +1006,18 @@ pub fn train_text_vocoder(
         let (lang_id, skip_mod10_zero, limit) = match lang_tag.as_str() {
             "en" => (VOCODER_LANG_EN, true, cfg.max_wiki_en),
             "pt" => (VOCODER_LANG_PT, false, cfg.max_wiki_pt),
+            "es" => (neuroaxis_grounding::VOCODER_LANG_ES, false, cfg.max_wiki_pt),
+            "de" => (neuroaxis_grounding::VOCODER_LANG_DE, false, cfg.max_wiki_pt),
             _ => (VOCODER_LANG_OTHER, false, cfg.max_wiki_pt),
         };
         docs.extend(load_wiki_docs(&wiki_path, lang_id, skip_mod10_zero, limit));
     }
+    let oasst_docs = load_oasst1_dialogue_docs(datasets_root, cfg.max_oasst_per_lang, None);
+    println!(
+        "[M99 Data] loaded {} OpenAssistant oasst1 (Apache-2.0) short dialogue turns",
+        oasst_docs.len()
+    );
+    docs.extend(oasst_docs);
     docs.extend(load_tinystories_docs(&stories_path, cfg.max_stories));
     docs.extend(build_grounded_bilingual_and_copy_docs(
         memory,
@@ -934,7 +1028,7 @@ pub fn train_text_vocoder(
     docs.extend(build_conversational_dialogue_docs(
         memory,
         cfg.dim,
-        cfg.max_dialogue_pairs,
+        cfg.max_dialogue_pairs.min(2_000),
         cfg.seed ^ 0x6400,
     ));
     if docs.len() < cfg.batch_size {
@@ -947,7 +1041,11 @@ pub fn train_text_vocoder(
     // 3. Load existing or train pure-Rust invertible byte-level BPE tokenizer (`vocab_size = 8_192`).
     let bpe_t0 = Instant::now();
     let bpe_path = ckpt_dir.join("text_vocoder_bpe.json");
-    let ckpt_path = ckpt_dir.join(format!("text_vocoder_{}d.bpk", cfg.dim));
+    let ckpt_path = cfg
+        .out_ckpt
+        .clone()
+        .unwrap_or_else(|| ckpt_dir.join(format!("text_vocoder_{}d.bpk", cfg.dim)));
+    let warm_src = ckpt_dir.join(format!("text_vocoder_{}d.bpk", cfg.dim));
     let bpe = if cfg.warm_start && bpe_path.is_file() {
         let loaded = ByteBpeTokenizer::load_json(&bpe_path)
             .map_err(|e| WorkspaceError::Store(e.to_string()))?;
@@ -1032,8 +1130,10 @@ pub fn train_text_vocoder(
     // 5. Slice documents into strict 95% train / 5% held-out validation `BD3-LM` buckets.
     let mut voc_cfg = cfg.profile.config_for_dim(cfg.dim);
     voc_cfg.vocab_size = bpe.vocab_size();
-    let n_buckets = (voc_cfg.max_seq_len / VOCODER_BLOCK_SIZE).clamp(4, 6);
-    let train_max_seq_len = n_buckets * VOCODER_BLOCK_SIZE;
+    let blk = cfg.block_size.clamp(8, VOCODER_BLOCK_SIZE);
+    voc_cfg.block_size = blk;
+    let n_buckets = (voc_cfg.max_seq_len / blk).clamp(4, 6);
+    let train_max_seq_len = n_buckets * blk;
     let mut buckets: Vec<Vec<VocoderBlockSample>> = (0..n_buckets).map(|_| Vec::new()).collect();
     let mut val_buckets: Vec<Vec<VocoderBlockSample>> =
         (0..n_buckets).map(|_| Vec::new()).collect();
@@ -1043,13 +1143,13 @@ pub fn train_text_vocoder(
         let mut ids = bpe.encode_with_copy_spans(&doc.text, &doc.copy_spans);
         ids.push(BPE_EOS_ID);
         ids.truncate(train_max_seq_len);
-        let n_blocks = ids.len().div_ceil(VOCODER_BLOCK_SIZE).min(n_buckets);
+        let n_blocks = ids.len().div_ceil(blk).min(n_buckets);
         let target_buckets = if is_val { &mut val_buckets } else { &mut buckets };
         for (bi, bucket) in target_buckets.iter_mut().enumerate().take(n_blocks) {
-            let pref_len = bi * VOCODER_BLOCK_SIZE;
+            let pref_len = bi * blk;
             let prefix = ids[..pref_len].to_vec();
-            let mut target_block = [BPE_PAD_ID; VOCODER_BLOCK_SIZE];
-            let end = (pref_len + VOCODER_BLOCK_SIZE).min(ids.len());
+            let mut target_block = vec![BPE_PAD_ID; blk];
+            let end = (pref_len + blk).min(ids.len());
             let mut has_copy = false;
             for (k, &tok) in ids[pref_len..end].iter().enumerate() {
                 target_block[k] = tok;
@@ -1095,11 +1195,11 @@ pub fn train_text_vocoder(
 
     // 6. Initialize (or warm-start) `TextVocoder` and train with Rao-Blackwellized `BD3-LM` + masked-PAD.
     let mut vocoder = TextVocoder::new(&voc_cfg, &train_dev);
-    if cfg.warm_start && ckpt_path.is_file() {
-        match vocoder.clone().load_checkpoint(&ckpt_path) {
+    if cfg.warm_start && warm_src.is_file() {
+        match vocoder.clone().load_checkpoint(&warm_src) {
             Ok(loaded) => {
                 vocoder = loaded;
-                println!("[M64 Model] warm-started from {}", ckpt_path.display());
+                println!("[M64 Model] warm-started from {}", warm_src.display());
             }
             Err(e) => {
                 println!("[M64 Model] warm-start skipped ({e}); training from fresh init");
@@ -1144,7 +1244,7 @@ pub fn train_text_vocoder(
     let mut best_val_score = f32::INFINITY;
     let mut best_val_mdlm_loss = f32::INFINITY;
     let v_size = voc_cfg.vocab_size;
-    let blk = VOCODER_BLOCK_SIZE;
+    let blk = voc_cfg.block_size;
 
     for ep in 0..cfg.epochs {
         let ep_t0 = Instant::now();
@@ -1730,6 +1830,353 @@ pub fn train_text_vocoder(
         best_val_mdlm_loss,
         best_val_ppl,
         elapsed_secs: t0.elapsed().as_secs_f64(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// M99: Per-Language Tiny Residual Adapter Trainer (frozen core TextVocoder)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct VocoderAdapterTrainConfig {
+    pub dim: usize,
+    pub epochs: usize,
+    pub batch_size: usize,
+    pub lr: f64,
+    pub langs: Vec<String>,
+    pub max_oasst_per_lang: usize,
+    pub max_wiki_per_lang: usize,
+    pub seed: u64,
+}
+
+impl Default for VocoderAdapterTrainConfig {
+    fn default() -> Self {
+        Self {
+            dim: DEFAULT_CONCEPT_DIM,
+            epochs: 6,
+            batch_size: 32,
+            lr: 1.0e-3,
+            langs: vec!["en".into(), "pt".into(), "es".into(), "de".into()],
+            max_oasst_per_lang: 3_000,
+            max_wiki_per_lang: 2_000,
+            seed: 99,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VocoderAdapterTrainReport {
+    pub per_lang: Vec<(String, usize, f32, f32, f64)>, // (lang, params, final_loss, best_val_loss, secs)
+    pub bank_entries: usize,
+}
+
+/// Trains detached per-language residual adapters (`<= 20 MB` FP32 each) on top of a strictly
+/// frozen `TextVocoder` checkpoint, and writes `construction_bank.json`.
+pub fn train_vocoder_lang_adapters(
+    memory: &AssociativeMemory,
+    datasets_root: &Path,
+    ckpt_dir: &Path,
+    cfg: &VocoderAdapterTrainConfig,
+    device: &Device,
+) -> Result<VocoderAdapterTrainReport, WorkspaceError> {
+    use burn::nn::loss::CrossEntropyLossConfig;
+    use burn::optim::{AdamWConfig, GradientsParams};
+    use neuroaxis_grounding::{TextVocoderConfig, TextVocoderLangAdapter, TextVocoderLangAdapterConfig};
+    use crate::construction_bank::{DEFAULT_CONSTRUCTION_BANK_REL, EpisodicConstructionBank};
+
+    let train_dev = device.clone().autodiff();
+    let infer_dev = device.clone().without_autodiff();
+
+    let ctx_path = ckpt_dir.join(format!("contextual_text_{}d.bpk", cfg.dim));
+    let ctx_enc = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(cfg.dim), &infer_dev)
+        .load_checkpoint(&ctx_path)
+        .map_err(|e| WorkspaceError::Store(format!("failed loading frozen ContextualTextEncoder: {e}")))?;
+    let ws_v3_path = ckpt_dir.join(format!("workspace_jepa_v3_{}d.bpk", cfg.dim));
+    let ws_model = if ws_v3_path.is_file() {
+        WorkspaceModel::new(&WorkspaceConfig::core_v3(cfg.dim), &infer_dev)
+            .load_checkpoint(&ws_v3_path)?
+    } else {
+        WorkspaceModel::new(&WorkspaceConfig::core_v3(cfg.dim), &infer_dev)
+    };
+
+    let bpe_path = ckpt_dir.join("text_vocoder_bpe.json");
+    let voc_path = ckpt_dir.join(format!("text_vocoder_{}d.bpk", cfg.dim));
+    let bpe = ByteBpeTokenizer::load_json(&bpe_path)
+        .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+    let voc_cfg = TextVocoderConfig::load_or_default_for_ckpt(&voc_path, cfg.dim, bpe.vocab_size());
+    let frozen_voc = TextVocoder::new(&voc_cfg, &infer_dev)
+        .load_checkpoint(&voc_path)
+        .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+    let blk = voc_cfg.block_size;
+    let v_size = voc_cfg.vocab_size;
+    let word_lookup = build_word_embedding_lookup(memory);
+    let lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
+    let text_dir = datasets_root.join("text");
+    let shards = neuroaxis_ingest::discover_text_shards_in_dir(&text_dir);
+
+    let mut per_lang = Vec::new();
+    for lang in &cfg.langs {
+        let lt0 = Instant::now();
+        let short = lang.trim().to_ascii_lowercase();
+        let lang_id = match short.as_str() {
+            "en" => VOCODER_LANG_EN,
+            "pt" => VOCODER_LANG_PT,
+            "es" => neuroaxis_grounding::VOCODER_LANG_ES,
+            "de" => neuroaxis_grounding::VOCODER_LANG_DE,
+            _ => VOCODER_LANG_OTHER,
+        };
+        let mut docs = load_oasst1_dialogue_docs(datasets_root, cfg.max_oasst_per_lang, Some(&short));
+        for (st, sp) in &shards {
+            if st.as_str().eq_ignore_ascii_case(&short) {
+                docs.extend(load_wiki_docs(sp, lang_id, short == "en", cfg.max_wiki_per_lang));
+            }
+        }
+        if docs.len() < cfg.batch_size {
+            println!("[M99 Adapter:{short}] skipped (only {} docs)", docs.len());
+            continue;
+        }
+        let slot_inputs: Vec<(&str, Option<&[Vec<f32>]>)> = docs
+            .iter()
+            .map(|d| (d.text.as_str(), d.explicit_slots.as_deref()))
+            .collect();
+        let raw_slots = build_vocoder_slots_batch(
+            &slot_inputs,
+            &ctx_enc,
+            lookup_fn,
+            &ws_model,
+            cfg.dim,
+            &infer_dev,
+        )?;
+        let slot_bank: Vec<QuantizedSlots> = raw_slots
+            .iter()
+            .map(|r| QuantizedSlots::from_vecs(r, VOCODER_MAX_SLOTS, cfg.dim))
+            .collect();
+        drop(raw_slots);
+
+        let mut train_samps = Vec::new();
+        let mut val_samps = Vec::new();
+        for (di, doc) in docs.iter().enumerate() {
+            let mut ids = bpe.encode_with_copy_spans(&doc.text, &doc.copy_spans);
+            ids.push(BPE_EOS_ID);
+            ids.truncate(blk);
+            let mut tb = vec![BPE_PAD_ID; blk];
+            for (k, &t) in ids.iter().enumerate() {
+                tb[k] = t;
+            }
+            let samp = VocoderBlockSample {
+                prefix: Vec::new(),
+                target_block: tb,
+                slots_idx: di,
+                cond: doc.cond,
+                copy_keys_idx: None,
+                n_copy: 0,
+                is_grounded: true,
+            };
+            if di % 10 == 0 {
+                val_samps.push(samp);
+            } else {
+                train_samps.push(samp);
+            }
+        }
+
+        let adp_cfg = TextVocoderLangAdapterConfig::for_vocoder(&short, &voc_cfg);
+        let adp_path = ckpt_dir.join(format!("text_vocoder_adapter_{short}_{}d.bpk", cfg.dim));
+        let mut adapter = TextVocoderLangAdapter::new(&adp_cfg, &train_dev);
+        let params = adapter.param_count();
+        let mut optim = AdamWConfig::new().with_weight_decay(1e-2).init();
+        let ce = CrossEntropyLossConfig::new().init(&train_dev);
+
+        let mut rng = cfg.seed ^ ((lang_id as u64 + 1) * 0xA1B2_C3D4);
+        let bs = cfg.batch_size.min(train_samps.len()).max(4);
+        let mut best_val = f32::INFINITY;
+        let mut last_loss = 0.0f32;
+        println!(
+            "[M99 Adapter:{short}] params={} ({:.2} MiB FP32) train={} val={} blk={blk}",
+            params,
+            (params as f64) * 4.0 / (1024.0 * 1024.0),
+            train_samps.len(),
+            val_samps.len()
+        );
+
+        let voc_ad = TextVocoder::new(&voc_cfg, &train_dev)
+            .load_checkpoint(&voc_path)
+            .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        for ep in 0..cfg.epochs {
+            deterministic_shuffle(&mut train_samps, rng ^ (ep as u64 * 997));
+            let nb = train_samps.len() / bs;
+            let mut ep_sum = 0.0f32;
+            for bidx in 0..nb {
+                let slice = &train_samps[bidx * bs..(bidx + 1) * bs];
+                let mut seq_i32 = Vec::with_capacity(bs * blk);
+                let mut tgt_i32 = Vec::with_capacity(bs * blk);
+                let mut s_flat = Vec::with_capacity(bs * VOCODER_MAX_SLOTS * cfg.dim);
+                let mut s_mask = Vec::with_capacity(bs * VOCODER_MAX_SLOTS);
+                let mut c_flat = Vec::with_capacity(bs * VOCODER_COND_DIM);
+                let mut t_vals = Vec::with_capacity(bs);
+                for samp in slice {
+                    let u = ((splitmix64_next(&mut rng) >> 33) as f32) / (u32::MAX as f32);
+                    let t = if u < 0.15 { 1.0 } else { 0.15 + 0.85 * u };
+                    t_vals.push(t);
+                    for &tok in &samp.target_block {
+                        let p = ((splitmix64_next(&mut rng) >> 33) as f32) / (u32::MAX as f32);
+                        let is_m = t >= 0.99 || p < t;
+                        seq_i32.push(if is_m { BPE_MASK_ID as i32 } else { tok as i32 });
+                        tgt_i32.push(tok as i32);
+                    }
+                    slot_bank[samp.slots_idx].dequantize_into(
+                        VOCODER_MAX_SLOTS,
+                        cfg.dim,
+                        &mut s_flat,
+                        &mut s_mask,
+                    );
+                    c_flat.extend_from_slice(&samp.cond);
+                }
+                let seq_t = Tensor::<2, Int>::from_data(TensorData::new(seq_i32, [bs, blk]), &train_dev);
+                let tgt_t = Tensor::<1, Int>::from_data(TensorData::new(tgt_i32, [bs * blk]), &train_dev);
+                let slots_t = Tensor::<3>::from_data(
+                    TensorData::new(s_flat, [bs, VOCODER_MAX_SLOTS, cfg.dim]),
+                    &train_dev,
+                );
+                let smask_t = Tensor::<2>::from_data(
+                    TensorData::new(s_mask, [bs, VOCODER_MAX_SLOTS]),
+                    &train_dev,
+                );
+                let cond_t = Tensor::<2>::from_data(
+                    TensorData::new(c_flat, [bs, VOCODER_COND_DIM]),
+                    &train_dev,
+                );
+                let ck_t = Tensor::<3>::zeros([bs, VOCODER_MAX_COPY_SLOTS, cfg.dim], &train_dev);
+                let cm_t = Tensor::<2>::zeros([bs, VOCODER_MAX_COPY_SLOTS], &train_dev);
+
+                let (h_blk, _, _) = voc_ad.forward_block_backbone_with_adapter(
+                    seq_t,
+                    0,
+                    slots_t,
+                    smask_t,
+                    cond_t,
+                    ck_t,
+                    cm_t,
+                    &t_vals,
+                    Some(&adapter),
+                );
+                let logits = voc_ad
+                    .forward_lm_head_with_adapter(h_blk, Some(&adapter))
+                    .reshape([bs * blk, v_size]);
+                let loss = ce.forward(logits, tgt_t);
+                let lv = loss
+                    .clone()
+                    .into_data()
+                    .convert::<f32>()
+                    .try_to_vec::<f32>()
+                    .ok()
+                    .and_then(|v| v.first().copied())
+                    .unwrap_or(0.0);
+                if lv.is_finite() {
+                    ep_sum += lv;
+                    let grads = loss.backward();
+                    let gp = GradientsParams::from_grads(grads, &adapter);
+                    adapter = optim.step(cfg.lr, adapter, gp);
+                }
+            }
+            last_loss = if nb > 0 { ep_sum / (nb as f32) } else { 0.0 };
+            let val_loss = {
+                let eval_adp = adapter.valid().to_device(&infer_dev);
+                let ce_eval = CrossEntropyLossConfig::new().init(&infer_dev);
+                let vbs = bs.min(val_samps.len()).max(1);
+                let vn = val_samps.len() / vbs;
+                let mut vs = 0.0f32;
+                for vi in 0..vn.min(8) {
+                    let slice = &val_samps[vi * vbs..(vi + 1) * vbs];
+                    let mut seq_i32 = Vec::with_capacity(vbs * blk);
+                    let mut tgt_i32 = Vec::with_capacity(vbs * blk);
+                    let mut s_flat = Vec::with_capacity(vbs * VOCODER_MAX_SLOTS * cfg.dim);
+                    let mut s_mask = Vec::with_capacity(vbs * VOCODER_MAX_SLOTS);
+                    let mut c_flat = Vec::with_capacity(vbs * VOCODER_COND_DIM);
+                    for samp in slice {
+                        for &tok in &samp.target_block {
+                            seq_i32.push(BPE_MASK_ID as i32);
+                            tgt_i32.push(tok as i32);
+                        }
+                        slot_bank[samp.slots_idx].dequantize_into(
+                            VOCODER_MAX_SLOTS,
+                            cfg.dim,
+                            &mut s_flat,
+                            &mut s_mask,
+                        );
+                        c_flat.extend_from_slice(&samp.cond);
+                    }
+                    let seq_t = Tensor::<2, Int>::from_data(TensorData::new(seq_i32, [vbs, blk]), &infer_dev);
+                    let tgt_t = Tensor::<1, Int>::from_data(TensorData::new(tgt_i32, [vbs * blk]), &infer_dev);
+                    let slots_t = Tensor::<3>::from_data(
+                        TensorData::new(s_flat, [vbs, VOCODER_MAX_SLOTS, cfg.dim]),
+                        &infer_dev,
+                    );
+                    let smask_t = Tensor::<2>::from_data(
+                        TensorData::new(s_mask, [vbs, VOCODER_MAX_SLOTS]),
+                        &infer_dev,
+                    );
+                    let cond_t = Tensor::<2>::from_data(
+                        TensorData::new(c_flat, [vbs, VOCODER_COND_DIM]),
+                        &infer_dev,
+                    );
+                    let ck_t = Tensor::<3>::zeros([vbs, VOCODER_MAX_COPY_SLOTS, cfg.dim], &infer_dev);
+                    let cm_t = Tensor::<2>::zeros([vbs, VOCODER_MAX_COPY_SLOTS], &infer_dev);
+                    let (h_blk, _, _) = frozen_voc.forward_block_backbone_with_adapter(
+                        seq_t,
+                        0,
+                        slots_t,
+                        smask_t,
+                        cond_t,
+                        ck_t,
+                        cm_t,
+                        &vec![1.0f32; vbs],
+                        Some(&eval_adp),
+                    );
+                    let logits = frozen_voc
+                        .forward_lm_head_with_adapter(h_blk, Some(&eval_adp))
+                        .reshape([vbs * blk, v_size]);
+                    let vl = ce_eval
+                        .forward(logits, tgt_t)
+                        .into_data()
+                        .convert::<f32>()
+                        .try_to_vec::<f32>()
+                        .ok()
+                        .and_then(|v| v.first().copied())
+                        .unwrap_or(0.0);
+                    vs += vl;
+                }
+                if vn.min(8) > 0 { vs / (vn.min(8) as f32) } else { last_loss }
+            };
+            let mark = if val_loss < best_val {
+                best_val = val_loss;
+                adapter
+                    .valid()
+                    .to_device(&infer_dev)
+                    .save_checkpoint(&adp_path)
+                    .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+                adp_cfg
+                    .save_meta_for_ckpt(&adp_path)
+                    .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+                " *best*"
+            } else {
+                ""
+            };
+            println!(
+                "  [M99 Adapter:{short} ep {}/{}] train={last_loss:.4} val={val_loss:.4}{mark}",
+                ep + 1,
+                cfg.epochs
+            );
+        }
+        per_lang.push((short, params, last_loss, best_val, lt0.elapsed().as_secs_f64()));
+    }
+
+    let bank = EpisodicConstructionBank::default_multilingual();
+    let bank_path = ckpt_dir.join("construction_bank.json");
+    let _ = bank.save_json(&bank_path);
+    let _ = DEFAULT_CONSTRUCTION_BANK_REL;
+    Ok(VocoderAdapterTrainReport {
+        per_lang,
+        bank_entries: bank.entries.len(),
     })
 }
 

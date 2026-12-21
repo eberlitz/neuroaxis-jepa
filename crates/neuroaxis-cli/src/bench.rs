@@ -5304,11 +5304,48 @@ pub(crate) fn run_m88_bench_cli(args: &[String]) -> Result<(), String> {
 pub(crate) fn run_dialogue_bench_cli(args: &[String]) -> Result<(), String> {
     let baseline = args.iter().any(|a| a == "--baseline");
     let noisy = args.iter().any(|a| a == "--noisy");
+    let broca = args.iter().any(|a| a == "--broca");
     let json_out = parse_optional_path_flag(args, "--json")?;
     let compare_path = parse_optional_path_flag(args, "--compare")?;
     let suite_path = parse_optional_path_flag(args, "--suite")?;
     let session_dir = parse_optional_path_flag(args, "--session")?;
     let wernicke_path = parse_optional_path_flag(args, "--wernicke")?;
+    let vocoder_path = parse_optional_path_flag(args, "--vocoder")?;
+    let adapters_dir = parse_optional_path_flag(args, "--adapters")?;
+    let bank_path = parse_optional_path_flag(args, "--bank")?;
+
+    if broca {
+        let report = neuroaxis_workspace::dialogue_bench::evaluate_broca_dialogue_bench(
+            baseline,
+            vocoder_path.as_deref(),
+            adapters_dir.as_deref(),
+            bank_path.as_deref(),
+            suite_path.as_deref(),
+        )?;
+        neuroaxis_workspace::dialogue_bench::print_broca_dialogue_bench_report(&report);
+        if let Some(base_path) = compare_path {
+            let raw = fs::read_to_string(&base_path)
+                .map_err(|e| format!("failed to read baseline {}: {e}", base_path.display()))?;
+            let base: neuroaxis_workspace::dialogue_bench::BrocaDialogueBenchReport =
+                serde_json::from_str(&raw)
+                    .map_err(|e| format!("failed to parse baseline {}: {e}", base_path.display()))?;
+            neuroaxis_workspace::dialogue_bench::print_broca_dialogue_bench_comparison(&base, &report);
+        }
+        if let Some(out_path) = json_out {
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+                }
+            }
+            let body = serde_json::to_string_pretty(&report)
+                .map_err(|e| format!("failed to serialize report: {e}"))?;
+            fs::write(&out_path, body)
+                .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+            println!("Wrote M99 Broca dialogue benchmark JSON to {}", out_path.display());
+        }
+        return Ok(());
+    }
 
     if noisy {
         let report = neuroaxis_workspace::evaluate_noisy_dialogue_bench(

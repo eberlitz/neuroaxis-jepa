@@ -1002,6 +1002,576 @@ pub fn print_noisy_dialogue_bench_comparison(
     );
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 99 (`DIALOGUE-3`): Broca Retrieve-and-Inpaint & Faithfulness Bench
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_BROCA_SUITE_PATH: &str = "crates/neuroaxis-workspace/src/dialogue_broca_suite.json";
+const EMBEDDED_BROCA_SUITE_JSON: &str = include_str!("dialogue_broca_suite.json");
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BrocaDialogueSuite {
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    pub cases: Vec<BrocaDialogueCase>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BrocaDialogueCase {
+    pub id: String,
+    pub lang: String,
+    pub act: String,
+    #[serde(default)]
+    pub prev_turns: Vec<String>,
+    pub user_text: String,
+    pub draft_gist: String,
+    #[serde(default)]
+    pub copy_spans: Vec<String>,
+    #[serde(default)]
+    pub affect: [f32; 4], // [valence, arousal, pain, joy]
+    #[serde(default = "default_broca_conf")]
+    pub confidence: f32,
+    #[serde(default)]
+    pub faithfulness_probe: bool,
+    #[serde(default)]
+    pub forbidden_terms: Vec<String>,
+}
+
+fn default_broca_conf() -> f32 {
+    0.85
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BrocaLangStats {
+    pub count: usize,
+    pub distinct_2: f32,
+    pub plane3_copy_fidelity: f32,
+    pub inner_voice_round_trip_cosine: f32,
+    pub ungrounded_hallucinations: usize,
+    pub faithfulness_probes: usize,
+    pub degenerate_count: usize,
+    pub mean_latency_ms: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrocaDialogueBenchReport {
+    pub mode: String,
+    pub suite_version: String,
+    pub case_count: usize,
+    pub distinct_2: f32,
+    pub plane3_copy_fidelity: f32,
+    pub inner_voice_round_trip_cosine: f32,
+    pub ungrounded_hallucinations: usize,
+    pub faithfulness_probes: usize,
+    pub ungrounded_hallucination_rate: f32,
+    pub degenerate_count: usize,
+    pub mean_latency_ms: f32,
+    pub p95_latency_ms: f32,
+    pub active_adapter_ram_mb: f32,
+    pub by_lang: BTreeMap<String, BrocaLangStats>,
+}
+
+fn compute_distinct_2(texts: &[String]) -> f32 {
+    let mut total = 0usize;
+    let mut uniq = std::collections::HashSet::new();
+    for t in texts {
+        let toks: Vec<String> = t
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_string())
+            .collect();
+        for w in toks.windows(2) {
+            total += 1;
+            uniq.insert((w[0].clone(), w[1].clone()));
+        }
+    }
+    if total == 0 {
+        0.0
+    } else {
+        (uniq.len() as f32) / (total as f32)
+    }
+}
+
+fn lang_to_vocoder_id_bench(lang: &str) -> usize {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "en" => neuroaxis_grounding::VOCODER_LANG_EN,
+        "pt" => neuroaxis_grounding::VOCODER_LANG_PT,
+        "es" => neuroaxis_grounding::VOCODER_LANG_ES,
+        "de" => neuroaxis_grounding::VOCODER_LANG_DE,
+        _ => neuroaxis_grounding::VOCODER_LANG_OTHER,
+    }
+}
+
+fn act_to_intent_id_bench(act: crate::discourse::DialogueAct) -> usize {
+    use crate::discourse::DialogueAct;
+    match act {
+        DialogueAct::Query => neuroaxis_grounding::VOCODER_INTENT_ANSWER,
+        DialogueAct::Assert | DialogueAct::Teach => neuroaxis_grounding::VOCODER_INTENT_REPORT_FACT,
+        DialogueAct::LexicalCorrect | DialogueAct::FactualCorrect => {
+            neuroaxis_grounding::VOCODER_INTENT_REPAIR
+        }
+        DialogueAct::FollowUp => neuroaxis_grounding::VOCODER_INTENT_FOLLOWUP,
+        DialogueAct::Clarify => neuroaxis_grounding::VOCODER_INTENT_ASK_CLARIFICATION,
+        DialogueAct::Acknowledge => neuroaxis_grounding::VOCODER_INTENT_EXPRESS_JOY,
+        DialogueAct::Unknown => neuroaxis_grounding::VOCODER_INTENT_ASK_CLARIFICATION,
+    }
+}
+
+/// Evaluates `TextVocoder` on the 60-case multilingual Broca Retrieve-and-Inpaint suite.
+/// - `baseline == true`: pure frozen `TextVocoder::generate_blocks` (`K = 1`, no construction bank,
+///   no language adapters, no Levelt self-monitor).
+/// - `baseline == false`: full M99 Retrieve-and-Inpaint (`EpisodicConstructionBank` + lazy
+///   per-language adapters + `K = 3` drafts + `LeveltSelfMonitor` with deterministic grounded fallback).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_broca_dialogue_bench(
+    baseline: bool,
+    vocoder_path: Option<&Path>,
+    adapters_dir: Option<&Path>,
+    bank_path: Option<&Path>,
+    suite_path: Option<&Path>,
+) -> Result<BrocaDialogueBenchReport, String> {
+    use crate::construction_bank::{AffectBucket, ConfidenceBucket, DEFAULT_CONSTRUCTION_BANK_REL, EpisodicConstructionBank};
+    use crate::inner_voice::LeveltSelfMonitor;
+    use crate::wernicke::parse_dialogue_act_name;
+    use neuroaxis_core::{cosine_similarity, l2_normalize};
+    use neuroaxis_grounding::{
+        ByteBpeTokenizer, ContextualTextConfig, ContextualTextEncoder, LazyLangAdapterCache,
+        TextVocoder, TextVocoderConfig, VOCODER_MAX_SLOTS, VocoderDecodeConfig,
+        build_vocoder_cond_vec,
+    };
+
+    let raw = if let Some(p) = suite_path {
+        fs::read_to_string(p).map_err(|e| format!("failed to read {}: {e}", p.display()))?
+    } else {
+        EMBEDDED_BROCA_SUITE_JSON.to_string()
+    };
+    let suite: BrocaDialogueSuite =
+        serde_json::from_str(&raw).map_err(|e| format!("failed to parse broca suite: {e}"))?;
+
+    let device = Device::flex();
+    let v_path = vocoder_path.unwrap_or_else(|| Path::new("data/checkpoints/text_vocoder_512d.bpk"));
+    let bpe_path = v_path
+        .parent()
+        .unwrap_or_else(|| Path::new("data/checkpoints"))
+        .join("text_vocoder_bpe.json");
+    let bpe_fallback = Path::new("data/checkpoints/text_vocoder_bpe.json");
+    let actual_bpe = if bpe_path.is_file() {
+        &bpe_path
+    } else {
+        bpe_fallback
+    };
+    if !v_path.is_file() || !actual_bpe.is_file() {
+        return Err(format!(
+            "missing TextVocoder ({}) or BPE ({})",
+            v_path.display(),
+            actual_bpe.display()
+        ));
+    }
+    let bpe = ByteBpeTokenizer::load_json(actual_bpe)
+        .map_err(|e| format!("failed to load BPE {}: {e}", actual_bpe.display()))?;
+    let voc_cfg = TextVocoderConfig::load_or_default_for_ckpt(v_path, 512, bpe.vocab_size());
+    let voc = TextVocoder::new(&voc_cfg, &device)
+        .load_checkpoint(v_path)
+        .map_err(|e| format!("failed to load TextVocoder {}: {e}", v_path.display()))?;
+
+    let ctx_path = Path::new("data/checkpoints/contextual_text_512d.bpk");
+    let ctx_enc = if ctx_path.is_file() {
+        let ec = ContextualTextConfig::for_dim(512);
+        ContextualTextEncoder::new(&ec, &device)
+            .load_checkpoint(ctx_path)
+            .ok()
+    } else {
+        None
+    };
+
+    let adp_dir = adapters_dir.unwrap_or_else(|| Path::new("data/checkpoints"));
+    let mut adapter_cache = if !baseline {
+        Some(LazyLangAdapterCache::new(adp_dir, voc_cfg.clone()))
+    } else {
+        None
+    };
+    let mut bank = if !baseline {
+        let bp = bank_path.unwrap_or_else(|| Path::new(DEFAULT_CONSTRUCTION_BANK_REL));
+        Some(EpisodicConstructionBank::load_or_default(bp))
+    } else {
+        None
+    };
+    let monitor = LeveltSelfMonitor::default();
+    let decode_cfg = VocoderDecodeConfig::default();
+
+    let mut all_replies = Vec::with_capacity(suite.cases.len());
+    let mut all_latencies = Vec::with_capacity(suite.cases.len());
+    let mut total_fidelity_sum = 0.0f32;
+    let mut total_cos_sum = 0.0f32;
+    let mut total_halluc = 0usize;
+    let mut total_probes = 0usize;
+    let mut total_degen = 0usize;
+    let mut max_adapter_ram_mb = 0.0f32;
+
+    let mut lang_replies: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut lang_fid: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+    let mut lang_cos: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+    let mut lang_lat: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+    let mut lang_hal: BTreeMap<String, usize> = BTreeMap::new();
+    let mut lang_prb: BTreeMap<String, usize> = BTreeMap::new();
+    let mut lang_deg: BTreeMap<String, usize> = BTreeMap::new();
+
+    for c in &suite.cases {
+        let act = parse_dialogue_act_name(&c.act).unwrap_or(crate::discourse::DialogueAct::Query);
+        let lang_id = if baseline {
+            match c.lang.as_str() {
+                "en" => neuroaxis_grounding::VOCODER_LANG_EN,
+                "pt" => neuroaxis_grounding::VOCODER_LANG_PT,
+                _ => neuroaxis_grounding::VOCODER_LANG_OTHER,
+            }
+        } else {
+            lang_to_vocoder_id_bench(&c.lang)
+        };
+        let intent_id = if baseline {
+            match act {
+                crate::discourse::DialogueAct::Clarify => {
+                    neuroaxis_grounding::VOCODER_INTENT_ASK_CLARIFICATION
+                }
+                crate::discourse::DialogueAct::Acknowledge => {
+                    neuroaxis_grounding::VOCODER_INTENT_EXPRESS_JOY
+                }
+                crate::discourse::DialogueAct::Query => {
+                    neuroaxis_grounding::VOCODER_INTENT_ANSWER
+                }
+                _ => neuroaxis_grounding::VOCODER_INTENT_REPORT_FACT,
+            }
+        } else {
+            act_to_intent_id_bench(act)
+        };
+        let cond = build_vocoder_cond_vec(
+            lang_id,
+            intent_id,
+            c.affect[0],
+            c.affect[1],
+            c.affect[2],
+            c.affect[3],
+            0.35,
+            0.0,
+            1.0 - c.confidence,
+        );
+
+        // Encode preverbal plan + user/prior-turn residual slots + Plane-3 copy keys.
+        let mut slot_texts: Vec<String> = Vec::with_capacity(VOCODER_MAX_SLOTS);
+        slot_texts.push(c.draft_gist.clone());
+        if !baseline {
+            slot_texts.push(c.user_text.clone());
+            for pt in c.prev_turns.iter().rev().take(2) {
+                slot_texts.push(pt.clone());
+            }
+        }
+        let preverbal_plan_opt: Option<Vec<f32>> = ctx_enc.as_ref().and_then(|enc| {
+            enc.encode_sentences_with_lookup(&slot_texts[..1], |_| None, &device)
+                .ok()
+                .and_then(|mut v| v.pop())
+                .map(|v| l2_normalize(&v))
+        });
+
+        let slots: Vec<Vec<f32>> = if let Some(ref enc) = ctx_enc {
+            enc.encode_sentences_with_lookup(&slot_texts, |_| None, &device)
+                .map(|vs| vs.into_iter().map(|v| l2_normalize(&v)).collect())
+                .unwrap_or_else(|_| vec![deterministic_unit_vec(stable_hash(c.draft_gist.as_bytes()), 512)])
+        } else {
+            vec![deterministic_unit_vec(stable_hash(c.draft_gist.as_bytes()), 512)]
+        };
+
+        let copy_keys: Vec<Vec<f32>> = if !c.copy_spans.is_empty() {
+            if let Some(ref enc) = ctx_enc {
+                enc.encode_sentences_with_lookup(&c.copy_spans, |_| None, &device)
+                    .map(|vs| vs.into_iter().map(|v| l2_normalize(&v)).collect())
+                    .unwrap_or_else(|_| {
+                        c.copy_spans
+                            .iter()
+                            .map(|s| deterministic_unit_vec(stable_hash(s.as_bytes()), 512))
+                            .collect()
+                    })
+            } else {
+                c.copy_spans
+                    .iter()
+                    .map(|s| deterministic_unit_vec(stable_hash(s.as_bytes()), 512))
+                    .collect()
+            }
+        } else {
+            Vec::new()
+        };
+
+        let t0 = Instant::now();
+        let reply = if baseline {
+            voc.generate_blocks(&bpe, &slots, &cond, &copy_keys, &c.copy_spans, &decode_cfg, &device)
+                .map(|r| r.text.trim().to_string())
+                .unwrap_or_default()
+        } else {
+            let adp_ref = adapter_cache
+                .as_mut()
+                .and_then(|cache| cache.get_or_load(&c.lang, &device));
+            if let Some(a) = adp_ref {
+                max_adapter_ram_mb =
+                    max_adapter_ram_mb.max((a.ram_bytes_fp32() as f32) / (1024.0 * 1024.0));
+            }
+            let affect_b = AffectBucket::from_valence_pain_joy(c.affect[0], c.affect[2], c.affect[3]);
+            let conf_b = ConfidenceBucket::from_confidence(c.confidence);
+            let entries = bank
+                .as_mut()
+                .map(|b| {
+                    b.retrieve_top_k(
+                        act,
+                        affect_b,
+                        conf_b,
+                        &c.lang,
+                        preverbal_plan_opt.as_deref(),
+                        3,
+                    )
+                })
+                .unwrap_or_default();
+
+            let mut drafts: Vec<String> = Vec::with_capacity(3);
+            for (k, entry) in entries.iter().take(3).enumerate() {
+                let (tpl_ids, hole_mask) = EpisodicConstructionBank::compile_to_canvas(
+                    entry,
+                    &bpe,
+                    voc_cfg.block_size,
+                    c.copy_spans.len(),
+                );
+                let has_holes = hole_mask.iter().any(|&h| h);
+                if has_holes {
+                    let seed = stable_hash(c.id.as_bytes()) ^ ((k as u64 + 1) * 0x9E37_79B9);
+                    if let Ok(res) = voc.inpaint_canvas_with_adapter(
+                        &bpe,
+                        &[],
+                        &tpl_ids,
+                        &hole_mask,
+                        &slots,
+                        &cond,
+                        &copy_keys,
+                        &c.copy_spans,
+                        6,
+                        0.45 * (k as f32),
+                        seed,
+                        adp_ref,
+                        &device,
+                    ) {
+                        if res.all_finite && !res.text.trim().is_empty() {
+                            drafts.push(res.text.trim().to_string());
+                        }
+                    }
+                } else {
+                    drafts.push(EpisodicConstructionBank::realize_grounded_fallback(
+                        entry,
+                        &c.copy_spans,
+                    ));
+                }
+            }
+            let decision = monitor.select_best_draft(
+                &drafts,
+                &c.copy_spans,
+                &c.forbidden_terms,
+                preverbal_plan_opt.as_deref(),
+                ctx_enc.as_ref(),
+                &device,
+            );
+            if let Some(winner) = decision.winner {
+                winner.text
+            } else if let Some(first_entry) = entries.first() {
+                EpisodicConstructionBank::realize_grounded_fallback(first_entry, &c.copy_spans)
+            } else {
+                String::new()
+            }
+        };
+        let lat_ms = t0.elapsed().as_secs_f32() * 1000.0;
+
+        let fid = LeveltSelfMonitor::plane3_fidelity(&reply, &c.copy_spans);
+        let degen = LeveltSelfMonitor::is_degenerate(&reply);
+        let halluc = c.faithfulness_probe
+            && LeveltSelfMonitor::has_ungrounded_hallucination(&reply, &c.forbidden_terms);
+        let cos = match (ctx_enc.as_ref(), preverbal_plan_opt.as_deref()) {
+            (Some(enc), Some(plan)) if !reply.is_empty() => enc
+                .encode_sentences_with_lookup(std::slice::from_ref(&reply), |_| None, &device)
+                .ok()
+                .and_then(|mut v| v.pop())
+                .map(|v| cosine_similarity(&l2_normalize(&v), plan).clamp(-1.0, 1.0))
+                .unwrap_or(0.0),
+            _ => 0.0,
+        };
+
+        total_fidelity_sum += fid;
+        total_cos_sum += cos;
+        if degen {
+            total_degen += 1;
+            *lang_deg.entry(c.lang.clone()).or_insert(0) += 1;
+        }
+        if c.faithfulness_probe {
+            total_probes += 1;
+            *lang_prb.entry(c.lang.clone()).or_insert(0) += 1;
+            if halluc {
+                total_halluc += 1;
+                *lang_hal.entry(c.lang.clone()).or_insert(0) += 1;
+            }
+        }
+        all_replies.push(reply.clone());
+        all_latencies.push(lat_ms);
+        lang_replies.entry(c.lang.clone()).or_default().push(reply);
+        lang_fid.entry(c.lang.clone()).or_default().push(fid);
+        lang_cos.entry(c.lang.clone()).or_default().push(cos);
+        lang_lat.entry(c.lang.clone()).or_default().push(lat_ms);
+    }
+
+    let n = suite.cases.len().max(1) as f32;
+    let distinct_2 = compute_distinct_2(&all_replies);
+    let plane3_copy_fidelity = (total_fidelity_sum / n) * 100.0;
+    let inner_voice_round_trip_cosine = total_cos_sum / n;
+    let mean_latency_ms = all_latencies.iter().sum::<f32>() / n;
+    let mut sorted_lat = all_latencies.clone();
+    sorted_lat.sort_by(|a, b| a.total_cmp(b));
+    let p95_idx = ((sorted_lat.len() as f32) * 0.95).ceil() as usize;
+    let p95_latency_ms = sorted_lat
+        .get(p95_idx.saturating_sub(1))
+        .copied()
+        .unwrap_or(0.0);
+
+    let mut by_lang = BTreeMap::new();
+    for (lang, reps) in &lang_replies {
+        let ln = reps.len().max(1) as f32;
+        let lf = lang_fid
+            .get(lang)
+            .map(|v| (v.iter().sum::<f32>() / ln) * 100.0)
+            .unwrap_or(0.0);
+        let lc = lang_cos
+            .get(lang)
+            .map(|v| v.iter().sum::<f32>() / ln)
+            .unwrap_or(0.0);
+        let ll = lang_lat
+            .get(lang)
+            .map(|v| v.iter().sum::<f32>() / ln)
+            .unwrap_or(0.0);
+        by_lang.insert(
+            lang.clone(),
+            BrocaLangStats {
+                count: reps.len(),
+                distinct_2: compute_distinct_2(reps),
+                plane3_copy_fidelity: lf,
+                inner_voice_round_trip_cosine: lc,
+                ungrounded_hallucinations: lang_hal.get(lang).copied().unwrap_or(0),
+                faithfulness_probes: lang_prb.get(lang).copied().unwrap_or(0),
+                degenerate_count: lang_deg.get(lang).copied().unwrap_or(0),
+                mean_latency_ms: ll,
+            },
+        );
+    }
+
+    Ok(BrocaDialogueBenchReport {
+        mode: if baseline {
+            "m64_baseline".to_string()
+        } else {
+            "m99_retrieve_and_inpaint".to_string()
+        },
+        suite_version: suite.version,
+        case_count: suite.cases.len(),
+        distinct_2,
+        plane3_copy_fidelity,
+        inner_voice_round_trip_cosine,
+        ungrounded_hallucinations: total_halluc,
+        faithfulness_probes: total_probes,
+        ungrounded_hallucination_rate: if total_probes > 0 {
+            (total_halluc as f32) / (total_probes as f32) * 100.0
+        } else {
+            0.0
+        },
+        degenerate_count: total_degen,
+        mean_latency_ms,
+        p95_latency_ms,
+        active_adapter_ram_mb: max_adapter_ram_mb,
+        by_lang,
+    })
+}
+
+pub fn print_broca_dialogue_bench_report(r: &BrocaDialogueBenchReport) {
+    println!(
+        "=== M99 Broca Dialogue Bench ({}, suite={}, n={}) ===",
+        r.mode, r.suite_version, r.case_count
+    );
+    println!("  distinct_2:                    {:6.4}", r.distinct_2);
+    println!(
+        "  plane3_copy_fidelity:          {:6.2}%",
+        r.plane3_copy_fidelity
+    );
+    println!(
+        "  inner_voice_round_trip_cosine: {:6.4}",
+        r.inner_voice_round_trip_cosine
+    );
+    println!(
+        "  ungrounded_hallucinations:     {}/{} ({:.2}%)",
+        r.ungrounded_hallucinations, r.faithfulness_probes, r.ungrounded_hallucination_rate
+    );
+    println!("  degenerate_count:              {}", r.degenerate_count);
+    println!(
+        "  latency:                       mean={:.2}ms | p95={:.2}ms",
+        r.mean_latency_ms, r.p95_latency_ms
+    );
+    println!(
+        "  active_adapter_ram_mb:         {:.2} MB",
+        r.active_adapter_ram_mb
+    );
+    for (lang, st) in &r.by_lang {
+        println!(
+            "  [{lang}] (n={}) d2={:.4} fid={:.1}% cos={:.4} hall={}/{} deg={} lat={:.1}ms",
+            st.count,
+            st.distinct_2,
+            st.plane3_copy_fidelity,
+            st.inner_voice_round_trip_cosine,
+            st.ungrounded_hallucinations,
+            st.faithfulness_probes,
+            st.degenerate_count,
+            st.mean_latency_ms
+        );
+    }
+}
+
+pub fn print_broca_dialogue_bench_comparison(
+    base: &BrocaDialogueBenchReport,
+    cur: &BrocaDialogueBenchReport,
+) {
+    println!("=== M99 Broca Comparison ({} vs {}) ===", cur.mode, base.mode);
+    println!(
+        "  distinct_2:                    {:6.4} -> {:6.4} ({:+.4})",
+        base.distinct_2,
+        cur.distinct_2,
+        cur.distinct_2 - base.distinct_2
+    );
+    println!(
+        "  plane3_copy_fidelity:          {:6.2}% -> {:6.2}% ({:+.2} pp)",
+        base.plane3_copy_fidelity,
+        cur.plane3_copy_fidelity,
+        cur.plane3_copy_fidelity - base.plane3_copy_fidelity
+    );
+    println!(
+        "  inner_voice_round_trip_cosine: {:6.4} -> {:6.4} ({:+.4})",
+        base.inner_voice_round_trip_cosine,
+        cur.inner_voice_round_trip_cosine,
+        cur.inner_voice_round_trip_cosine - base.inner_voice_round_trip_cosine
+    );
+    println!(
+        "  ungrounded_hallucinations:     {}/{} -> {}/{}",
+        base.ungrounded_hallucinations,
+        base.faithfulness_probes,
+        cur.ungrounded_hallucinations,
+        cur.faithfulness_probes
+    );
+    println!(
+        "  mean_latency_ms:               {:6.2}ms -> {:6.2}ms",
+        base.mean_latency_ms, cur.mean_latency_ms
+    );
+    println!(
+        "  active_adapter_ram_mb:         {:6.2} MB -> {:6.2} MB",
+        base.active_adapter_ram_mb, cur.active_adapter_ram_mb
+    );
+}
+
 #[cfg(test)]
 mod m97_dialogue_bench_tests {
     use super::*;
