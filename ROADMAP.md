@@ -62,6 +62,7 @@
 | `M95` | *(optional)* Learned context-mask fixation head | `VISION-5` | Vision |
 | `M96` | *(optional)* CTC vs TDT head ablation | `IO-1` | Audio / I/O |
 | `M113` | Selective re-entrant Mind's Eye/Ear monitor & read-only mental sketchpad | `BRAIN-6` | Vision / Audio |
+| `M114` | Source-monitored learning from thought & imagination (hypotheses, graduation, skills, gaps) | `BRAIN-7` | Brain |
 
 Numbering is a dependency order **except** that `M66` (pre-existing number) depends on `M67`, and `M91`/`M92`/`M93` depend on `M66`; see the DAG.
 
@@ -91,6 +92,7 @@ flowchart TD
     M81["M81 affect meta-parameters"]
     M82["M82 latent imagination replay"]
     M83["M83 learning-progress exploration"]
+    M114["M114 source-monitored learning from thought"]
   end
   subgraph C["Code and I/O track"]
     M70["M70 CodeLang registry + ToolchainSpec"]
@@ -138,6 +140,9 @@ flowchart TD
   M68 --> M81
   M81 -.->|"optional ratio"| M82
   M67 --> M82
+  M67 --> M114
+  M82 --> M114
+  M113 --> M114
   M70 --> M85
   M70 --> M86
   M85 --> M86
@@ -414,6 +419,17 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
   - Add **selective, cooldown-bounded (`<= 1`/turn), uncertainty-gated mental sketching**: strictly tagged `is_imagination = true` (`M67`), allowing **read-only `memory.recall` only** — never mutating `AssociativeMemory`, `EpisodicMemory`, or `JEPA` weights, and never decoding/re-encoding inside multi-step `JEPA-2` latent rollouts (`z_0 → … → z_K`).
 - **Verification gate:** Pre-registered cycle-cosine lift and garbled-render rejection rate over single-sample baseline; `0` memory/weight leaks over a `1,000`-epoch sketching soak (`M67`); `0` per-step latent rollout decode overhead; `0` frozen `.bpk` writes; `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
 - **Depends on:** `M66` *(done)*, `M67` *(done)*, `M92` *(done)*, `M93`, `M94`. **Cost:** CPU + inference-only GPU, zero new `.bpk` weights.
+
+### Milestone 114 — Source-Monitored Learning from Thought & Imagination *(Planned — `BRAIN-7`)*
+- **Why:** `M67`'s `is_imagination = true` wall prevents imagined pixels/audio from masquerading as raw witnessed perception (blocking false memories & recursive model collapse, `R-075`), but human cognition *does* learn from quiet thought via **source monitoring (provenance)**: thoughts create revisable hypotheses, verified discoveries, better plans/skills, and awareness of knowledge gaps without overwriting sensory truth.
+- **Step 0:** Build a 4-channel thought-learning probe (multi-hop inference derivation, oracle-verified graduation via `M63`/`M70`/human confirmation, mental-rehearsal skill improvement, and `EpistemicGap` persistence) plus an adversarial false-memory probe confirming `0` raw sensory/episodic contamination; record baseline (`0%` learning from quarantined thought) and pre-register margins in `docs/JOURNAL.md`.
+- **Scope:**
+  1. **Derived Hypothesis Provenance (`RelationSource::ThoughtHypothesis`, additive `#[serde(default)]`):** Allow multi-step `JEPA-2` + inner-speech chains (`M109`/`M111`) and read-only sketches (`M113`) to write tentative relations tagged `ThoughtHypothesis` (strictly lower confidence than `HumanDirect`/witnessed episodes, revisable via `M37` AGM, never written as raw witnessed `EpisodicTrace`).
+  2. **Oracle-Verified Graduation (`ThoughtHypothesis -> Confirmed`):** Graduate thought-born hypotheses to confirmed knowledge only after explicit verification (`M63` Scientist causal check, `M70` sandboxed code verifier, logical consistency, or `HumanDirect` user confirmation).
+  3. **Mental Rehearsal → Policy & Procedural Skills:** Allow imagined spatial/causal simulations to update planner heuristics and `M63` `ProceduralSkillLibrary` (pairing with `M82` latent sleep replay at `>= 50%` real-data floor + `SleepRetentionGate`, zero false sensory episodes).
+  4. **Learning *What You Don't Know* (`GoalKind::EpistemicGap`):** Persist dead-ends/missing links discovered during silent thinking as `GoalKind::EpistemicGap` (`reasoning.rs`), steering attention, `M108`/`M109` curiosity questions, and `M63` active experiments.
+- **Verification gate:** All 4 thought-learning channels clear pre-registered Step-0 gains; unverified hypotheses retract cleanly under `M37` AGM; `0` imagined frames/thoughts ever enter raw witnessed `EpisodicTrace` (`M67` `1,000`-epoch quarantine & false-memory test PASS); `0` model collapse (`R-075`); `0` frozen `.bpk` writes; `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
+- **Depends on:** `M67` *(done)*, `M63` *(done)*, `M82`, `M113` *(pairs with `M109`/`M111`)*. **Cost:** CPU only, zero new `.bpk` weights.
 
 ---
 
