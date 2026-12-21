@@ -226,6 +226,9 @@ Every output modality shares the same upstream brain (`Perception → 512d Hub �
 - **Step 0:** Snapshot `M110` `--open-dialogue` metrics (`free_gen_turn_rate`, `template_prefix_repetition_rate`, `distinct_2`, `move_appropriateness_rate`, `hallucination_count`, clause latency).
 - **Scope:**
   - Close the **re-entrant clause-by-clause loop** (`R-241`, `R-272`): on each `SpeakClause` action from `M109`, generate `K=3` free multi-token `BD3-LM` (`B=8`) drafts using `ReMDM` remasking (`R-254`) + normalized early-horizon / dynamic low-confidence adaptive CFG (`R-267`, `R-268`) + soft `Plane-3` copy pointers.
+  - Reuse and upgrade the existing **`M24` `InnerVoiceOutputPipeline` / `InnerVoiceLoop`** (`inner_voice.rs`, keeping `cooldown_epochs`, `max_consecutive`, `echo_cosine_threshold` ring-buffer echo suppression, Idle/Sleep inhibition, and `eval.rs` `iv_containment`):
+    - Swap legacy `talker: LlmTalkerBridge` (`inner_voice.rs:130-138`) to native `TextVocoder` (`BD3-LM`) for 100% LLM-free inner speech.
+    - Relax the hard 1-step `is_inner_voice` wall (`inner_voice.rs:194-203`) to a bounded `K <= 3` deliberative chain guarded by echo suppression and `max_consecutive`.
   - Upgrade `LeveltSelfMonitor` with entity/polarity faithfulness and cross-clause repetition guards (`R-249`, `R-266`), then **re-ingest the emitted clause** into `Core v3`'s `16` slots as quarantined inner speech (`is_imagination = true`) to steer `thought_{k+1}` until `Yield`.
   - Demote `EpisodicConstructionBank` strictly to online `M106` unseeded L3 languages and grounding-safety failover; stream clauses to text and `M88` neural voice.
 - **Verification gate:** `free_gen_turn_rate >= 80%` on `EN`/`PT`/`ES`/`DE` in `bench dialogue --open-dialogue`, `template_prefix_repetition_rate <= 10%`, `hallucination_count == 0`, `move_appropriateness_rate >= 85%`, `<= 250 ms`/clause, zero regressions on `M97`–`M108`, `Composite 100.0`.
