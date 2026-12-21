@@ -61,6 +61,7 @@
 | `M94` | Motion-regime LoRA experts & multi-step video rollouts | `VISION-4` | Vision |
 | `M95` | *(optional)* Learned context-mask fixation head | `VISION-5` | Vision |
 | `M96` | *(optional)* CTC vs TDT head ablation | `IO-1` | Audio / I/O |
+| `M113` | Selective re-entrant Mind's Eye/Ear monitor & read-only mental sketchpad | `BRAIN-6` | Vision / Audio |
 
 Numbering is a dependency order **except** that `M66` (pre-existing number) depends on `M67`, and `M91`/`M92`/`M93` depend on `M66`; see the DAG.
 
@@ -82,6 +83,7 @@ flowchart TD
     M92["M92 Plane-3 detail bypass"]
     M94["M94 motion-regime LoRA & video rollouts"]
     M95["M95 fixation mask head (optional)"]
+    M113["M113 selective Mind's Eye/Ear monitor & sketchpad"]
   end
   subgraph B["Brain track"]
     M68["M68 compute interoception"]
@@ -129,6 +131,10 @@ flowchart TD
   M73 --> M95
   M66 --> M91
   M66 --> M93
+  M67 --> M113
+  M92 --> M113
+  M93 --> M113
+  M94 --> M113
   M68 --> M81
   M81 -.->|"optional ratio"| M82
   M67 --> M82
@@ -399,6 +405,15 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Step 0:** `m64-bench` Probe 2 baseline (`1-CER 76.4%`, `oov_span 61.7%`) on the held-out SpeechCmd split.
 - **Scope:** throw-away TDT head on the frozen encoder in a separate checkpoint; report RTF and memory.
 - **Gate:** `>= +3 pp` `1-CER` **and** no regression in `sem_cos`/`R@5`/RTF; else log a negative result. **Depends on:** none; do not start before `M70`/`M85`. **Cost:** ~1–2 GPU-h.
+
+### Milestone 113 — Selective Re-Entrant "Mind's Eye / Mind's Ear" Monitor & Read-Only Mental Sketchpad *(Planned — `BRAIN-6`)*
+- **Why:** Unlike tight inner speech (`M111`, discrete `~10` tokens at `~1–2 ms`), decoding and re-encoding continuous pixels/audio on every step (`~199 ms/frame`) causes photocopy-of-a-photocopy drift and violates JEPA's latent-space efficiency. Instead, selective, read-only visual/audio re-entry (visuospatial/acoustic sketchpad `R-272` + `LeveltSelfMonitor` `R-241`) provides (1) cycle-consistency output monitoring to reject garbled renders before emission and (2) occasional uncertainty-gated read-only `memory.recall` sketching.
+- **Step 0:** Measure single-sample low-cycle / garbled-render rate on held-out `COCO val`/`SimWorld2D` (`M66`/`M92`) and `ESC-50 Fold 5` (`M93`) plus read-only associative recall hit rate on ambiguous probes; pre-register thresholds and latency budget in `docs/JOURNAL.md`.
+- **Scope:**
+  - Add **`MultimodalSelfMonitor`** (visual/audio twin of `LeveltSelfMonitor`): re-encode rendered frames/clips through frozen `VisionEncoder`/`AudioEncoder` to check `cos(Enc(render(z)), z)`, selecting best-of-`K=2` or rejecting low-cycle/garbled renders before emission.
+  - Add **selective, cooldown-bounded (`<= 1`/turn), uncertainty-gated mental sketching**: strictly tagged `is_imagination = true` (`M67`), allowing **read-only `memory.recall` only** — never mutating `AssociativeMemory`, `EpisodicMemory`, or `JEPA` weights, and never decoding/re-encoding inside multi-step `JEPA-2` latent rollouts (`z_0 → … → z_K`).
+- **Verification gate:** Pre-registered cycle-cosine lift and garbled-render rejection rate over single-sample baseline; `0` memory/weight leaks over a `1,000`-epoch sketching soak (`M67`); `0` per-step latent rollout decode overhead; `0` frozen `.bpk` writes; `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
+- **Depends on:** `M66` *(done)*, `M67` *(done)*, `M92` *(done)*, `M93`, `M94`. **Cost:** CPU + inference-only GPU, zero new `.bpk` weights.
 
 ---
 
