@@ -58,7 +58,7 @@
 | `M91` | IntPhys 2 surprise probe | `DATA-5` | Eval |
 | `M92` | Plane-3 visual detail bypass + reference dropout | `VISION-2` | Vision |
 | `M93` | Non-speech sound imagination | `AUDIO-5` | Audio |
-| `M94` | *(optional)* Motion-regime LoRA experts | `VISION-4` | Vision |
+| `M94` | Motion-regime LoRA experts & multi-step video rollouts | `VISION-4` | Vision |
 | `M95` | *(optional)* Learned context-mask fixation head | `VISION-5` | Vision |
 | `M96` | *(optional)* CTC vs TDT head ablation | `IO-1` | Audio / I/O |
 
@@ -80,7 +80,7 @@ flowchart TD
     M67["M67 is_imagination quarantine"]
     M66["M66 Imagination Renderer (P1 + P2 arms)"]
     M92["M92 Plane-3 detail bypass"]
-    M94["M94 motion-regime LoRA (optional)"]
+    M94["M94 motion-regime LoRA & video rollouts"]
     M95["M95 fixation mask head (optional)"]
   end
   subgraph B["Brain track"]
@@ -375,14 +375,14 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Verification gate:** all pre-registered `D-090` gates PASS; `vision_encoder_512d.bpk` & `imagination_arm_b_512d.bpk` SHA-256 unchanged; `VisualDetailBank` RAM-only / TTL / M67 test PASS; `clippy`, full workspace tests (incl. 4 invariant tests), and `eval --session data/sessions/live` `Composite 100.0` PASS.
 - **Depends on:** `M66`, `M67` (done). **Cost:** ~44 GPU-min total (3 arms × `~14.6 min` `ROCm f32`), `+~10 MiB` VRAM.
 
-### Milestone 93 — Non-Speech Sound Imagination *(Planned — `AUDIO-5`, deferred)*
+### Milestone 93 — Non-Speech Sound Imagination *(Planned — `AUDIO-5`)*
 - **Why:** Imagine environmental audio from Core v3 latents (footsteps, alarms), the non-verbal audio twin of `M66` (decodes directly from `JEPA-2` slots with no text/phonemes in between).
 - **Step 0:** audio cycle-consistency baseline `cos(AudioEncoder(render(z)), z)`; train on ESC-50 Folds 1–4 only (Fold 5 eval-only).
 - **Scope:** reuse `M66`'s detached CFM framework/`DecoderRegistry`, conditioned directly on `16 × 512d` Core v3 slots + Plane-3 acoustic detail (zero text/phonemes); spectrogram → existing `Vocos`; `M67` `is_imagination = true` tagging. For multi-step `z_0 → … → z_K` sound sequences (e.g., footsteps approaching), add **prefix-mel / overlap-add conditioning** between step `k-1` and `k` so concatenated chunks have zero audible seams/clicks.
 - **Verification gate:** cycle-consistency over a trivial baseline (margin pre-registered); multi-step seam/continuity check (zero clicks across chunk boundaries); `0` eval-fold ingestion; `0` idle leaks.
 - **Depends on:** `M66`. **Cost:** ~2–6 GPU-h, resident VRAM measured and reported (no fixed cap; must fit local machines, `D-063`).
 
-### Milestone 94 — *(optional)* Motion-Regime LoRA Experts & Multi-Step Video Rollouts *(`VISION-4`)*
+### Milestone 94 — Motion-Regime LoRA Experts & Multi-Step Video Rollouts *(Planned — `VISION-4`)*
 - **Trigger:** only if `M66`/`M92` show motion/background artefacts or flicker on multi-step `SimWorld2D`/`LIBERO` `z_0 → … → z_K` rollouts. No LoRA code exists; slot→pixel-region routing is undefined (`R-152` is remote sensing with no action conditioning).
 - **Step 0:** artefact metric on dynamic vs static regions (mask from `M59` controllable/exogenous slot attention) plus frame-to-frame temporal flicker baseline across unconditioned `M66`/`M92` rollouts.
 - **Scope:** adapt single-frame `M66`/`M92` into temporally smooth multi-step `z_0 → … → z_K` video rollouts (sharing `JEPA-2`'s `512d` hub with a physical `dt` rollout head distinct from `M109`'s discourse Director): feed **`frame_{k-1}` as `M92` `ref_chw`** (or train on consecutive `(frame_{k-1}, z_k) → frame_k` pairs) + **correlated initial noise** across steps to eliminate flicker (since future imagined steps `z_1..z_K` have no live Plane-2 `[320, 8, 8]` spatial tap); train beyond the 320-step `M66`/`M92` pilot (noting text-to-image imagination quality is bounded by `512d` vision-text alignment from `M73`/`M76b`).
