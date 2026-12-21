@@ -693,3 +693,32 @@
   - However, **all three Stage-2 `--reuse-audio` re-alignment arms** regressed both `swap` (`63.16% -> 54.6–55.3%`, matching `M73`'s pattern) and `ESC-50 Fold-5` (`64.50% -> 59.75–61.00%`, `-3.50` to `-4.75 pp`), showing that continued Stage-2 co-alignment on the frozen Step-0 checkpoints trades away `swap` binding and audio alignment rather than monotonically improving compositionality.
 - **Frozen Checkpoints Verified Unchanged:** `grounding_512d.bpk` (`fada859f…`), `vision_encoder_512d.bpk` (`d3939c3f…`), `audio_encoder_512d.bpk` (`78d36da2…`). Candidate checkpoints retained under `data/checkpoints_research/m75_{arm0_flickr,arm_a_mixed,arm_b_sameds}_s42/`.
 - **Verdict:** **Completed — Negative / Mixed Result (Frozen Step-0 Weights Kept).** Neither Arm A nor Arm B cleared the pre-registered `D-089` gate on seed `42` (failed SugarCrepe non-regression `>= 60.58%` and ESC-50 non-regression `>= 62.50%`); seed `108` confirmation skipped per protocol. `README.md` leaderboard unchanged.
+
+### D-090 — Milestone 92: Plane-3 Detached Visual Detail Bypass + Reference Dropout (`VISION-2`) *(2026-12-20 — Completed, `m92_p50` Winner)*
+- **Literature (`docs/REFERENCES.md`):** grounded in `R-154` (*DINO-SAE*, `arXiv:2601.22904`, counterpoint showing frozen semantic latents alone lose high-frequency texture/identity) and `R-113` (*Orbia*, 3-axis input-preservation / revisit-persistence evaluation protocol).
+- **Step-0 Baseline (`M66` Arm B, `imagination_arm_b_512d.bpk`, `11,363,843` params, `D-072` / `data/baselines/m66_ab_vpred_results.json`):**
+  - `COCO val2017` (`n=100`): `cycle_cos=0.5762`, `PSNR=13.43 dB`, `SSIM=0.0947`, `Orbia_revisit=0.8556`, `ms/frame=199.11`, `ref_copy_rate=N/A (no ref)`.
+  - `SimWorld2D::detour_arena` (`n=32`): `cycle_cos=0.7398`, `PSNR=20.94 dB`, `SSIM=0.3351`, `Orbia_revisit=0.8743`, `ms/frame=214.35`.
+- **Architecture:** kept `ImaginationRenderer` struct layout unchanged (zero breakage to `imagination_arm_a_512d.bpk` / `imagination_arm_b_512d.bpk`); added `predict_velocity_with_detail_residuals` (`[r2_64, r3_32, r4_16, r5_8]` into `h2, h3, h4, mid`); wrapped in `RefGuidedImaginationRenderer { base, ref_encoder }` with detached `1,662,628`-param `VisualRefEncoder` (`13,026,471` total params) + Plane-1 semantic-agreement gate (`sigmoid` × `ref_mask`); added bounded, TTL, RAM-only `VisualDetailBank` (never in `AssociativeMemory`/Sleep, strictly rejects `is_imagination == true` per `M67`).
+- **Pre-Registered Sweep (`seed=66`, warm-started read-only from `imagination_arm_b_512d.bpk`, `1,536` Flickr30k train + `512` `SimWorld2D::default_arena`, `bs=32`, `5` ep = `320` steps, `lr_max=2e-4`, `lr_min=2e-5`, `ROCm/HIP f32`):**
+  - `m92_p00` (`p_drop=0.00, p_mismatch=0.00`): loss `0.20939 -> 0.11864` (`873.4s`).
+  - `m92_p30` (`p_drop=0.30, p_mismatch=0.15`): loss `0.22893 -> 0.17897` (`910.5s`; ROCm destructor hung post-save, file intact).
+  - `m92_p50` (`p_drop=0.50, p_mismatch=0.15`): loss `0.23123 -> 0.19649` (`873.5s`).
+- **Measured `bench m92` Results (`data/baselines/m92_sweep_results.json`, Vulkan RADV STRIX_HALO, `frozen_hashes_unchanged = true`):**
+
+| Split | Arm | `MATCH` (`cyc / PSNR / SSIM`) | `DROP` (`cyc / PSNR / SSIM`) | `MISMATCH` (`t_cyc / r_cyc / copy`) | Anti-Shortcut | `ms/frame` (`M/D`) |
+|---|---|---:|---:|---:|---:|---:|
+| **COCO val2017** (`n=100`) | `arm_b_step0` | `0.5864 / 13.34 / 0.0981` | `0.5864 / 13.34 / 0.0981` | `0.5864 / 0.0000 / 0.00` | `true` | `181.0 / 181.0` |
+| **COCO val2017** (`n=100`) | `m92_p00` (ctrl) | `0.9723 / 23.13 / 0.7435` | `0.0247 / 10.65 / 0.1243` | `0.2327 / 0.9599 / 1.00` | `false` | `165.3 / 161.8` |
+| **COCO val2017** (`n=100`) | `m92_p30` | `0.8872 / 19.27 / 0.5936` | `0.6723 / 14.05 / 0.1320` | `0.5762 / 0.4334 / 0.32` | `false` | `164.9 / 161.8` |
+| **COCO val2017** (`n=100`) | **`m92_p50` (winner)** | **`0.8305 / 17.52 / 0.4799`** | **`0.6992 / 14.19 / 0.1415`** | **`0.6289 / 0.3686 / 0.17`** | **`true`** | **`164.6 / 161.8`** |
+| **SimWorld2D** (`n=32`) | `arm_b_step0` | `0.7491 / 21.02 / 0.3431` | `0.7491 / 21.02 / 0.3431` | `0.7491 / 0.0000 / 0.00` | `true` | `185.6 / 185.6` |
+| **SimWorld2D** (`n=32`) | `m92_p00` (ctrl) | `0.9851 / 29.64 / 0.7240` | `0.2505 / 8.35 / 0.2811` | `0.6407 / 0.9697 / 1.00` | `false` | `164.5 / 161.8` |
+| **SimWorld2D** (`n=32`) | `m92_p30` | `0.9432 / 25.13 / 0.5928` | `0.8767 / 22.79 / 0.4831` | `0.7635 / 0.6590 / 0.31` | `false` | `164.6 / 161.5` |
+| **SimWorld2D** (`n=32`) | **`m92_p50` (winner)** | **`0.9370 / 25.13 / 0.5730`** | **`0.9013 / 23.43 / 0.5061`** | **`0.8383 / 0.6399 / 0.09`** | **`true`** | **`164.9 / 161.8`** |
+
+- **Gate Check (`m92_p50` vs Pre-Registered `D-090` Margins):**
+  1. **Input-preservation (matched ref, `COCO val2017`):** `PSNR 17.52 dB >= 15.43 dB` (**PASS**, `+4.18 dB` vs re-measured Arm B `13.34 dB`), `SSIM 0.4799 >= 0.1447` (**PASS**, `+0.3818` vs Arm B `0.0981`).
+  2. **Dropped-ref imagination (`ref = None`, `COCO val2017`):** `cycle_cos 0.6992 >= 0.5462` (**PASS**, `+0.1128` vs Arm B `0.5864`), `PSNR 14.19 dB >= 12.93 dB` (**PASS**, `+0.85 dB` vs Arm B `13.34 dB`), `SSIM 0.1415` (`+0.0434` vs Arm B).
+  3. **Anti-shortcut mismatched-ref probe (`COCO val2017`):** `t_cyc - r_cyc = 0.6289 - 0.3686 = +0.2603 > +0.10` (**PASS**), `ref_copy_rate = 0.17 <= 0.25` (**PASS**). Contrast `m92_p00`: `copy_rate = 1.00`, dropped `cycle_cos = 0.0247` (confirms necessity of reference dropout + mismatch regularization).
+  4. **Provenance & promotion:** `vision_encoder_512d.bpk` (`d3939c3f…`) and `imagination_arm_b_512d.bpk` (`934b352c…`) SHA-256 unchanged; `m92_p50` copied to opt-in `data/checkpoints/imagination_arm_c_ref_512d.bpk`; sweep checkpoints retained under `data/checkpoints_research/imagination_m92_{p00,p30,p50}_512d.bpk`. Only `+2.8 ms/frame` inference overhead when reference is supplied (`164.6 ms` vs `161.8 ms`). `README.md` leaderboard unchanged (opt-in subsystem).

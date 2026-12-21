@@ -143,10 +143,13 @@ pub use hardware_bridge::{
     sensor_packet_from_observation,
 };
 pub use imagination_renderer::{
-    DEFAULT_FLOW_STEPS, IMAGINATION_SPATIAL_CHANNELS, IMAGINATION_SPATIAL_SIZE,
+    DEFAULT_FLOW_STEPS, DEFAULT_VISUAL_DETAIL_CAPACITY, DEFAULT_VISUAL_DETAIL_MIN_NOVELTY_COS,
+    DEFAULT_VISUAL_DETAIL_TTL_EPOCHS, IMAGINATION_SPATIAL_CHANNELS, IMAGINATION_SPATIAL_SIZE,
     ImaginationCondArm, ImaginationRenderer, ImaginationRoutedDecoder, M66BenchArmReport,
-    M66BenchReport, TrivialMeanRenderer, TrivialNearestNeighborRenderer, compute_psnr_db,
-    compute_ssim, sample_logit_normal_timesteps,
+    M66BenchReport, M92BenchArmReport, M92BenchReport, RefGuidedImaginationRenderer,
+    TrivialMeanRenderer, TrivialNearestNeighborRenderer, VisualDetailBank, VisualDetailBankStats,
+    VisualDetailEntry, VisualRefEncoder, compute_psnr_db, compute_ssim,
+    sample_logit_normal_timesteps,
 };
 pub use inner_voice::{
     InnerVoiceConfig, InnerVoiceInputPipeline, InnerVoiceLoop, InnerVoiceOutputPipeline,

@@ -360,12 +360,15 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Depends on:** `M66` (done); re-run after `M73` if the encoder is promoted. **Cost:** inference only (`~325 MB` download).
 - **Candidate follow-up (`R-216`, `ViT-FCG-JEPA`):** If `M91` (IntPhys 2) or `MuJoCo`/`LIBERO` reveals multi-step rollout drift, test `R-216`'s action-zeroed velocity delta (`Φ(z, v, a) - Φ(z, v, 0)`) + `k ∈ {1, 3}` calibrated stasis overshoot as a surgical `jepa_geom.rs` (`M59`) upgrade. Also check `arXiv:2610.04585` (*Frozen in a Frame*: velocity blind spot) and `arXiv:2612.26477` (*Inertial-JEPA*) before interpreting static-frame VoE surprise.
 
-### Milestone 92 — Plane-3 Detached Visual Detail Bypass + Reference Dropout *(Planned — `VISION-2`)*
-- **Why:** Frozen `512d` slots cannot carry exact faces/text (`R-154`); mirrors `TextDetailBank`/`AcousticDetailBank` (no visual bank exists).
-- **Step 0:** from `M66`, measure the input-preservation axis (Orbia) and the reference-copy rate.
-- **Scope:** `~1–2M` conv reference encoder + `VisualDetailBank` (bounded, TTL, **never** in `AssociativeMemory`/Sleep; RAM-only default); reference dropout `p ∈ {0, 0.3, 0.5}` sweep; anti-shortcut probe: render with a **mismatched** reference and require the output to follow Plane-1 geometry/semantics; `M67` tagging.
-- **Verification gate:** input-preservation improves by **`>= +2.0 dB` PSNR and `>= +0.05` SSIM** over `M66` Arm B on reference-conditioned reconstruction (initial pre-registered margin; may be revised only in `docs/JOURNAL.md` before training); imagination quality (reference dropped) not worse than Arm B beyond noise; mismatched-reference probe passes; VRAM within budget.
-- **Depends on:** `M66`, `M67`; user decision on reference-frame storage. **Cost:** ~4–8 GPU-h, `+~10 MiB`.
+### Milestone 92 — Plane-3 Detached Visual Detail Bypass + Reference Dropout *(Completed — `m92_p50` Winner, Opt-In — `VISION-2`, `D-090`)*
+- **Why:** Frozen `512d` slots cannot carry exact faces/text (`R-154`); mirrors `TextDetailBank`/`AcousticDetailBank` (no visual bank existed).
+- **Status:** Completed (`D-090`). Kept `ImaginationRenderer` layout unchanged (`arm_a`/`arm_b` `.bpk` loadable), added `predict_velocity_with_detail_residuals`, detached `1,662,628`-param `VisualRefEncoder` + Plane-1 semantic-agreement gate (`RefGuidedImaginationRenderer`, `13,026,471` total params), bounded/TTL/RAM-only `VisualDetailBank` (never in `AssociativeMemory`/Sleep, strictly rejects `is_imagination == true` per `M67`), CLI `train imagination --arm ref --init-from-arm-b --ref-dropout --ref-mismatch --out`, and `bench m92`.
+- **Outcome (`ROCm/HIP f32` controlled sweep `p ∈ {0.0, 0.3, 0.5}`, `5` ep = `320` steps, `data/baselines/m92_sweep_results.json`):**
+  - `m92_p00` (`0.0/0.0` control): collapsed as expected (`DROP cyc 0.0247`, `MISMATCH copy_rate 1.00`, `pass=false`).
+  - `m92_p30` (`0.3/0.15`): `MATCH 19.27 dB / 0.5936`, `DROP 0.6723 / 14.05 dB`, `copy_rate 0.32` (`pass=false`).
+  - **`m92_p50` (`0.5/0.15`, winner, promoted to opt-in `data/checkpoints/imagination_arm_c_ref_512d.bpk`):** `COCO val2017` `MATCH` `PSNR 17.52 dB` (`+4.18 dB` vs Arm B `13.34 dB`), `SSIM 0.4799` (`+0.3818`), `cyc 0.8305`; `DROP` `cyc 0.6992` (`+0.1128`), `PSNR 14.19 dB` (`+0.85 dB`), `SSIM 0.1415`; `MISMATCH` `t_cyc 0.6289` vs `r_cyc 0.3686` (`+0.2603`), `copy_rate 0.17` (`pass=true`). `SimWorld2D` `MATCH 25.13 dB / 0.5730`, `DROP 23.43 dB / 0.5061`, `copy_rate 0.09` (`pass=true`). Only `+2.8 ms/frame` ref overhead (`164.6` vs `161.8 ms`).
+- **Verification gate:** all pre-registered `D-090` gates PASS; `vision_encoder_512d.bpk` & `imagination_arm_b_512d.bpk` SHA-256 unchanged; `VisualDetailBank` RAM-only / TTL / M67 test PASS; `clippy`, full workspace tests (incl. 4 invariant tests), and `eval --session data/sessions/live` `Composite 100.0` PASS.
+- **Depends on:** `M66`, `M67` (done). **Cost:** ~44 GPU-min total (3 arms × `~14.6 min` `ROCm f32`), `+~10 MiB` VRAM.
 
 ### Milestone 93 — Non-Speech Sound Imagination *(Planned — `AUDIO-5`, deferred)*
 - **Why:** Imagine environmental audio from Core v3 latents (footsteps, alarms), the audio twin of `M66`.

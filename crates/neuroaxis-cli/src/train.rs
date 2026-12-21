@@ -2978,25 +2978,37 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
     use burn::optim::{AdamWConfig, GradientsParams};
     use burn::tensor::{Tensor, TensorData};
     use neuroaxis_workspace::{
-        Flickr30kDataset, ImaginationCondArm, ImaginationRenderer, SimWorld2D, rgb_frame_to_u8_hwc,
+        Flickr30kDataset, ImaginationCondArm, ImaginationRenderer, RefGuidedImaginationRenderer,
+        SimWorld2D, rgb_frame_to_u8_hwc,
     };
 
     let mut arm = ImaginationCondArm::Plane1PlusSpatialTap;
+    let mut use_ref_guided = false;
     let mut i = 0usize;
     while i < args.len() {
         if args[i] == "--arm" {
             let v = args
                 .get(i + 1)
-                .ok_or_else(|| "missing value after --arm (expected 'a' or 'b')".to_string())?;
-            arm = match v.to_ascii_lowercase().as_str() {
-                "a" | "plane1" => ImaginationCondArm::Plane1Only,
-                "b" | "spatial" => ImaginationCondArm::Plane1PlusSpatialTap,
+                .ok_or_else(|| "missing value after --arm (expected 'a', 'b', or 'ref')".to_string())?;
+            match v.to_ascii_lowercase().as_str() {
+                "a" | "plane1" => {
+                    arm = ImaginationCondArm::Plane1Only;
+                    use_ref_guided = false;
+                }
+                "b" | "spatial" => {
+                    arm = ImaginationCondArm::Plane1PlusSpatialTap;
+                    use_ref_guided = false;
+                }
+                "ref" | "c" => {
+                    arm = ImaginationCondArm::Plane1PlusSpatialTap;
+                    use_ref_guided = true;
+                }
                 other => {
                     return Err(format!(
-                        "invalid --arm '{other}' (expected 'a' or 'b')"
+                        "invalid --arm '{other}' (expected 'a', 'b', or 'ref')"
                     ));
                 }
-            };
+            }
             i += 2;
         } else {
             i += 1;
@@ -3004,9 +3016,27 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
     }
     let epochs = parse_usize_flag(args, "--epochs", 12)?;
     let max_flickr = parse_usize_flag(args, "--max-flickr", 6_000)?;
+    let parse_prob_flag = |flag: &str, default: f32| -> Result<f32, String> {
+        match parse_string_flag(args, flag)? {
+            Some(raw) => {
+                let v = raw
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid {flag} value '{raw}' (expected float in [0.0, 1.0])"))?;
+                if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                    return Err(format!("{flag} must be a finite number in [0.0, 1.0], got {v}"));
+                }
+                Ok(v)
+            }
+            None => Ok(default),
+        }
+    };
+    let ref_dropout = parse_prob_flag("--ref-dropout", 0.3_f32)?;
+    let ref_mismatch = parse_prob_flag("--ref-mismatch", 0.15_f32)?;
+    let init_from_arm_b = args.iter().any(|a| a == "--init-from-arm-b");
+    let out_override = parse_optional_path_flag(args, "--out")?;
     let batch_size = 32usize;
-    let lr_max = 3e-4_f64;
-    let lr_min = 3e-5_f64;
+    let lr_max = if use_ref_guided { 2e-4_f64 } else { 3e-4_f64 };
+    let lr_min = if use_ref_guided { 2e-5_f64 } else { 3e-5_f64 };
     let weight_decay = 1e-4_f32;
     let sim_frames = 512usize;
 
@@ -3019,7 +3049,25 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
             vis_ckpt.display()
         ));
     }
-    let out_ckpt = ckpt_dir.join(arm.checkpoint_filename(DEFAULT_CONCEPT_DIM));
+    let arm_b_ckpt = ckpt_dir.join(ImaginationCondArm::Plane1PlusSpatialTap.checkpoint_filename(DEFAULT_CONCEPT_DIM));
+    let arm_b_bytes_before = if use_ref_guided && init_from_arm_b {
+        if !arm_b_ckpt.is_file() {
+            return Err(format!(
+                "missing Arm B checkpoint '{}' for --init-from-arm-b",
+                arm_b_ckpt.display()
+            ));
+        }
+        Some(fs::read(&arm_b_ckpt).map_err(|e| format!("read arm_b ckpt: {e}"))?)
+    } else {
+        None
+    };
+    let out_ckpt = out_override.unwrap_or_else(|| {
+        if use_ref_guided {
+            ckpt_dir.join(format!("imagination_arm_c_ref_{DEFAULT_CONCEPT_DIM}d.bpk"))
+        } else {
+            ckpt_dir.join(arm.checkpoint_filename(DEFAULT_CONCEPT_DIM))
+        }
+    });
     let datasets_dir = neuroaxis_ingest::resolve_train_dir(&data_root);
 
     let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
@@ -3068,23 +3116,51 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
         "Loaded {total_samples} train frames ({flickr_count} Flickr30k train + {sim_loaded} SimWorld2D default_arena)."
     );
 
-    // 3. Initialize detached ImaginationRenderer on autodiff device.
+    // 3. Initialize detached ImaginationRenderer (or M92 RefGuidedImaginationRenderer) on autodiff device.
     let train_device = gpu_device.clone().autodiff();
     train_device.seed(66);
-    let mut model = ImaginationRenderer::new(DEFAULT_CONCEPT_DIM, arm, &train_device);
-    let params = model.num_params();
-    let mut optim = AdamWConfig::new()
+    let mut model_base = if !use_ref_guided {
+        Some(ImaginationRenderer::new(DEFAULT_CONCEPT_DIM, arm, &train_device))
+    } else {
+        None
+    };
+    let mut model_ref = if use_ref_guided {
+        let base = if init_from_arm_b {
+            ImaginationRenderer::new(DEFAULT_CONCEPT_DIM, ImaginationCondArm::Plane1PlusSpatialTap, &train_device)
+                .load_checkpoint(&arm_b_ckpt)
+                .map_err(|e| format!("failed loading Arm B checkpoint '{}': {e}", arm_b_ckpt.display()))?
+        } else {
+            ImaginationRenderer::new(DEFAULT_CONCEPT_DIM, ImaginationCondArm::Plane1PlusSpatialTap, &train_device)
+        };
+        Some(RefGuidedImaginationRenderer::from_arm_b(base, &train_device))
+    } else {
+        None
+    };
+    let mut optim_base = AdamWConfig::new()
         .with_weight_decay(weight_decay)
         .init();
-    println!(
-        "=== M66: Training {} ({params} params, {epochs} epochs, bs={batch_size}) -> {} ===",
-        arm.as_str(),
-        out_ckpt.display()
-    );
+    let mut optim_ref = AdamWConfig::new()
+        .with_weight_decay(weight_decay)
+        .init();
+    if let Some(m) = &model_ref {
+        println!(
+            "=== M92: Training ref_guided (total={} params, ref_encoder={} params, init_arm_b={init_from_arm_b}, p_drop={ref_dropout:.2}, p_mismatch={ref_mismatch:.2}, {epochs} epochs, bs={batch_size}) -> {} ===",
+            m.num_params(),
+            m.ref_encoder_num_params(),
+            out_ckpt.display()
+        );
+    } else if let Some(m) = &model_base {
+        println!(
+            "=== M66: Training {} ({} params, {epochs} epochs, bs={batch_size}) -> {} ===",
+            arm.as_str(),
+            m.num_params(),
+            out_ckpt.display()
+        );
+    }
 
     let area = VISION_INPUT_SIZE * VISION_INPUT_SIZE;
     let img_stride = 3 * area;
-    let use_spatial = matches!(arm, ImaginationCondArm::Plane1PlusSpatialTap);
+    let use_spatial = matches!(arm, ImaginationCondArm::Plane1PlusSpatialTap) || use_ref_guided;
     let inv255 = 1.0_f32 / 255.0;
 
     let mut enc_flat = Vec::with_capacity(batch_size * img_stride);
@@ -3160,29 +3236,59 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
                 &train_device,
             );
             let seed = ((epoch as u64) << 32) ^ (bi as u64) ^ 0x66_00_66;
-            let loss = model.rectified_flow_loss(x1_01, z_512, sp_opt, seed);
             let should_read_loss = bi % 25 == 0 || bi + 1 == num_batches;
-            if should_read_loss {
-                let lv = loss.clone().into_scalar::<f32>();
-                if !lv.is_finite() {
-                    return Err(format!(
-                        "non-finite rectified_flow_loss ({lv}) at epoch {} batch {bi}",
-                        epoch + 1
-                    ));
+            if let Some(m) = model_ref.take() {
+                let loss = m.rectified_flow_loss_with_ref(
+                    x1_01,
+                    z_512,
+                    sp_opt,
+                    ref_dropout,
+                    ref_mismatch,
+                    seed,
+                );
+                if should_read_loss {
+                    let lv = loss.clone().into_scalar::<f32>();
+                    if !lv.is_finite() {
+                        return Err(format!(
+                            "non-finite rectified_flow_loss_with_ref ({lv}) at epoch {} batch {bi}",
+                            epoch + 1
+                        ));
+                    }
+                    loss_sum += lv as f64;
+                    loss_samples += 1;
+                    if epoch == 0 && bi == 50 {
+                        println!(
+                            "  [ep 01] batch {bi}/{num_batches} | loss={lv:.5} | {:.1}s",
+                            t_ep.elapsed().as_secs_f64()
+                        );
+                        let _ = std::io::stdout().flush();
+                    }
                 }
-                loss_sum += lv as f64;
-                loss_samples += 1;
-                if epoch == 0 && bi == 50 {
-                    println!(
-                        "  [ep 01] batch {bi}/{num_batches} | loss={lv:.5} | {:.1}s",
-                        t_ep.elapsed().as_secs_f64()
-                    );
-                    let _ = std::io::stdout().flush();
+                let grads = GradientsParams::from_grads(loss.backward(), &m);
+                model_ref = Some(optim_ref.step(lr, m, grads));
+            } else if let Some(m) = model_base.take() {
+                let loss = m.rectified_flow_loss(x1_01, z_512, sp_opt, seed);
+                if should_read_loss {
+                    let lv = loss.clone().into_scalar::<f32>();
+                    if !lv.is_finite() {
+                        return Err(format!(
+                            "non-finite rectified_flow_loss ({lv}) at epoch {} batch {bi}",
+                            epoch + 1
+                        ));
+                    }
+                    loss_sum += lv as f64;
+                    loss_samples += 1;
+                    if epoch == 0 && bi == 50 {
+                        println!(
+                            "  [ep 01] batch {bi}/{num_batches} | loss={lv:.5} | {:.1}s",
+                            t_ep.elapsed().as_secs_f64()
+                        );
+                        let _ = std::io::stdout().flush();
+                    }
                 }
+                let grads = GradientsParams::from_grads(loss.backward(), &m);
+                model_base = Some(optim_base.step(lr, m, grads));
             }
-
-            let grads = GradientsParams::from_grads(loss.backward(), &model);
-            model = optim.step(lr, model, grads);
         }
 
         let avg_loss = loss_sum / (loss_samples.max(1) as f64);
@@ -3201,13 +3307,23 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
     }
-    model
-        .save_checkpoint(&out_ckpt)
-        .map_err(|e| format!("failed saving {}: {e}", out_ckpt.display()))?;
+    if let Some(m) = &model_ref {
+        m.save_checkpoint(&out_ckpt)
+            .map_err(|e| format!("failed saving {}: {e}", out_ckpt.display()))?;
+    } else if let Some(m) = &model_base {
+        m.save_checkpoint(&out_ckpt)
+            .map_err(|e| format!("failed saving {}: {e}", out_ckpt.display()))?;
+    }
 
     let vis_bytes_after = fs::read(&vis_ckpt).map_err(|e| format!("re-read vis ckpt: {e}"))?;
     if vis_bytes_before != vis_bytes_after {
         return Err("INVARIANT VIOLATION: frozen vision_encoder_512d.bpk changed!".to_string());
+    }
+    if let Some(before) = arm_b_bytes_before {
+        let after = fs::read(&arm_b_ckpt).map_err(|e| format!("re-read arm_b ckpt: {e}"))?;
+        if before != after {
+            return Err("INVARIANT VIOLATION: frozen imagination_arm_b_512d.bpk changed!".to_string());
+        }
     }
     println!(
         "Saved {} in {:.1}s | frozen vision_encoder_512d.bpk unchanged=true",

@@ -121,6 +121,7 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
         "m85" => bench::run_m85_bench_cli(rest),
         "m86" => bench::run_m86_bench_cli(rest),
         "m91" => bench::run_m91_bench_cli(rest),
+        "m92" => bench::run_m92_bench_cli(rest),
         "speaker" => bench::run_speaker_bench_cli(rest),
         "prosody" => bench::run_prosody_bench_cli(rest),
         "scientist" => bench::run_scientist_bench_cli(rest),
@@ -229,7 +230,7 @@ fn print_train_usage() {
     println!("  policy         Active Inference Actor-Critic policy head");
     println!("  encoders       {DEFAULT_CONCEPT_DIM}d Vision (Flickr30k) + Audio (ESC-50/SpeechCmd) + co-align (opt-in --max-cc3m N --max-vg N)");
     println!("  fsd50k         M84 ESC-50-safe FSD50K SSL -> joint AudioEncoder{DEFAULT_CONCEPT_DIM} controlled A/B (saves under checkpoints_research/)");
-    println!("  imagination    M66 detached Rectified-Flow ImaginationRenderer (--arm a|b)");
+    println!("  imagination    M66/M92 detached Rectified-Flow ImaginationRenderer (--arm a|b|ref, --ref-dropout, --ref-mismatch, --init-from-arm-b, --out)");
     println!("  vision-bind    M60 additive Foveated + MotionGatedCanvas + SlotAttention");
     println!("  robotics       M51 anchored V-JEPA + tactile + WorkspaceModel co-training");
     println!("  text-encoder   M41/M50 {DEFAULT_CONCEPT_DIM}d Plane-1 ContextualTextEncoder");
@@ -251,6 +252,7 @@ fn print_bench_usage() {
     println!("  m85           M85 210-task (30/lang x 7) held-out polyglot CodeVocoder benchmark");
     println!("  m86           M86 CDC-style localized proposal-validation remask benchmark");
     println!("  m91           M91 zero-shot IntPhys 2 VoE surprise probe [--split Main|Debug] [--fps 15] [--max-scenes N] [--vision-bind] [--json PATH]");
+    println!("  m92           M92 Plane-3 VisualRefEncoder & reference dropout sweep [--ckpt LABEL=PATH ...] [--json PATH]");
     println!("  speaker       M79 Step-0 speaker-disjoint EER, closed-set top-1 & diarization purity");
     println!("  prosody       M80 pure-DSP YIN/GeMAPS prosody tap, arousal ordering & affect isolation");
     println!("  scientist     M63 active causal EIG experimentation & procedural skill library");
