@@ -1855,7 +1855,7 @@ impl Default for VocoderAdapterTrainConfig {
             dim: DEFAULT_CONCEPT_DIM,
             epochs: 6,
             batch_size: 32,
-            lr: 1.0e-3,
+            lr: 2.0e-4,
             langs: vec!["en".into(), "pt".into(), "es".into(), "de".into()],
             max_oasst_per_lang: 3_000,
             max_wiki_per_lang: 2_000,
@@ -2001,27 +2001,50 @@ pub fn train_vocoder_lang_adapters(
         let voc_ad = TextVocoder::new(&voc_cfg, &train_dev)
             .load_checkpoint(&voc_path)
             .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        let nb_per_ep = train_samps.len() / bs;
+        let total_steps = (cfg.epochs * nb_per_ep).max(1);
+        let mut global_step = 0usize;
         for ep in 0..cfg.epochs {
             deterministic_shuffle(&mut train_samps, rng ^ (ep as u64 * 997));
             let nb = train_samps.len() / bs;
             let mut ep_sum = 0.0f32;
             for bidx in 0..nb {
+                global_step += 1;
+                let prog = ((global_step - 1) as f64) / (total_steps as f64);
+                let step_lr = cfg.lr * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * prog).cos()));
                 let slice = &train_samps[bidx * bs..(bidx + 1) * bs];
                 let mut seq_i32 = Vec::with_capacity(bs * blk);
                 let mut tgt_i32 = Vec::with_capacity(bs * blk);
+                let mut mask_w = Vec::with_capacity(bs * blk);
                 let mut s_flat = Vec::with_capacity(bs * VOCODER_MAX_SLOTS * cfg.dim);
                 let mut s_mask = Vec::with_capacity(bs * VOCODER_MAX_SLOTS);
                 let mut c_flat = Vec::with_capacity(bs * VOCODER_COND_DIM);
                 let mut t_vals = Vec::with_capacity(bs);
+                let mut m_cnt = 0.0f32;
                 for samp in slice {
+                    // M99b: realistic partial-mask canvas infilling `t in [0.15, 0.55]` (masked-only loss).
                     let u = ((splitmix64_next(&mut rng) >> 33) as f32) / (u32::MAX as f32);
-                    let t = if u < 0.15 { 1.0 } else { 0.15 + 0.85 * u };
+                    let t = 0.15 + 0.40 * u;
                     t_vals.push(t);
+                    let mut row_masked = false;
+                    let start_idx = tgt_i32.len();
                     for &tok in &samp.target_block {
                         let p = ((splitmix64_next(&mut rng) >> 33) as f32) / (u32::MAX as f32);
-                        let is_m = t >= 0.99 || p < t;
+                        let is_m = p < t && tok != BPE_PAD_ID;
                         seq_i32.push(if is_m { BPE_MASK_ID as i32 } else { tok as i32 });
                         tgt_i32.push(tok as i32);
+                        if is_m {
+                            mask_w.push(1.0f32);
+                            m_cnt += 1.0;
+                            row_masked = true;
+                        } else {
+                            mask_w.push(0.0f32);
+                        }
+                    }
+                    if !row_masked {
+                        seq_i32[start_idx] = BPE_MASK_ID as i32;
+                        mask_w[start_idx] = 1.0;
+                        m_cnt += 1.0;
                     }
                     slot_bank[samp.slots_idx].dequantize_into(
                         VOCODER_MAX_SLOTS,
@@ -2033,6 +2056,7 @@ pub fn train_vocoder_lang_adapters(
                 }
                 let seq_t = Tensor::<2, Int>::from_data(TensorData::new(seq_i32, [bs, blk]), &train_dev);
                 let tgt_t = Tensor::<1, Int>::from_data(TensorData::new(tgt_i32, [bs * blk]), &train_dev);
+                let mw_t = Tensor::<1>::from_data(TensorData::new(mask_w, [bs * blk]), &train_dev);
                 let slots_t = Tensor::<3>::from_data(
                     TensorData::new(s_flat, [bs, VOCODER_MAX_SLOTS, cfg.dim]),
                     &train_dev,
@@ -2062,7 +2086,11 @@ pub fn train_vocoder_lang_adapters(
                 let logits = voc_ad
                     .forward_lm_head_with_adapter(h_blk, Some(&adapter))
                     .reshape([bs * blk, v_size]);
-                let loss = ce.forward(logits, tgt_t);
+                let log_p = burn::tensor::activation::log_softmax(logits, 1);
+                let tgt_2d = tgt_t.reshape([bs * blk, 1]);
+                let nll = log_p.gather(1, tgt_2d).squeeze_dim::<1>(1).neg();
+                let loss = (nll * mw_t).sum().div_scalar(m_cnt.max(1.0));
+                let _ = &ce;
                 let lv = loss
                     .clone()
                     .into_data()
@@ -2075,7 +2103,7 @@ pub fn train_vocoder_lang_adapters(
                     ep_sum += lv;
                     let grads = loss.backward();
                     let gp = GradientsParams::from_grads(grads, &adapter);
-                    adapter = optim.step(cfg.lr, adapter, gp);
+                    adapter = optim.step(step_lr, adapter, gp);
                 }
             }
             last_loss = if nb > 0 { ep_sum / (nb as f32) } else { 0.0 };
@@ -2085,17 +2113,36 @@ pub fn train_vocoder_lang_adapters(
                 let vbs = bs.min(val_samps.len()).max(1);
                 let vn = val_samps.len() / vbs;
                 let mut vs = 0.0f32;
+                let mut val_rng = cfg.seed ^ 0x5A17_0035 ^ (lang_id as u64);
                 for vi in 0..vn.min(8) {
                     let slice = &val_samps[vi * vbs..(vi + 1) * vbs];
                     let mut seq_i32 = Vec::with_capacity(vbs * blk);
                     let mut tgt_i32 = Vec::with_capacity(vbs * blk);
+                    let mut mask_w = Vec::with_capacity(vbs * blk);
                     let mut s_flat = Vec::with_capacity(vbs * VOCODER_MAX_SLOTS * cfg.dim);
                     let mut s_mask = Vec::with_capacity(vbs * VOCODER_MAX_SLOTS);
                     let mut c_flat = Vec::with_capacity(vbs * VOCODER_COND_DIM);
+                    let mut vm_cnt = 0.0f32;
                     for samp in slice {
+                        let start_idx = tgt_i32.len();
+                        let mut row_masked = false;
                         for &tok in &samp.target_block {
-                            seq_i32.push(BPE_MASK_ID as i32);
+                            let p = ((splitmix64_next(&mut val_rng) >> 33) as f32) / (u32::MAX as f32);
+                            let is_m = p < 0.35 && tok != BPE_PAD_ID;
+                            seq_i32.push(if is_m { BPE_MASK_ID as i32 } else { tok as i32 });
                             tgt_i32.push(tok as i32);
+                            if is_m {
+                                mask_w.push(1.0f32);
+                                vm_cnt += 1.0;
+                                row_masked = true;
+                            } else {
+                                mask_w.push(0.0f32);
+                            }
+                        }
+                        if !row_masked {
+                            seq_i32[start_idx] = BPE_MASK_ID as i32;
+                            mask_w[start_idx] = 1.0;
+                            vm_cnt += 1.0;
                         }
                         slot_bank[samp.slots_idx].dequantize_into(
                             VOCODER_MAX_SLOTS,
@@ -2107,6 +2154,7 @@ pub fn train_vocoder_lang_adapters(
                     }
                     let seq_t = Tensor::<2, Int>::from_data(TensorData::new(seq_i32, [vbs, blk]), &infer_dev);
                     let tgt_t = Tensor::<1, Int>::from_data(TensorData::new(tgt_i32, [vbs * blk]), &infer_dev);
+                    let vmw_t = Tensor::<1>::from_data(TensorData::new(mask_w, [vbs * blk]), &infer_dev);
                     let slots_t = Tensor::<3>::from_data(
                         TensorData::new(s_flat, [vbs, VOCODER_MAX_SLOTS, cfg.dim]),
                         &infer_dev,
@@ -2129,20 +2177,25 @@ pub fn train_vocoder_lang_adapters(
                         cond_t,
                         ck_t,
                         cm_t,
-                        &vec![1.0f32; vbs],
+                        &vec![0.35f32; vbs],
                         Some(&eval_adp),
                     );
                     let logits = frozen_voc
                         .forward_lm_head_with_adapter(h_blk, Some(&eval_adp))
                         .reshape([vbs * blk, v_size]);
-                    let vl = ce_eval
-                        .forward(logits, tgt_t)
+                    let log_p = burn::tensor::activation::log_softmax(logits, 1);
+                    let tgt_2d = tgt_t.reshape([vbs * blk, 1]);
+                    let nll = log_p.gather(1, tgt_2d).squeeze_dim::<1>(1).neg();
+                    let vl = (nll * vmw_t)
+                        .sum()
+                        .div_scalar(vm_cnt.max(1.0))
                         .into_data()
                         .convert::<f32>()
                         .try_to_vec::<f32>()
                         .ok()
                         .and_then(|v| v.first().copied())
                         .unwrap_or(0.0);
+                    let _ = &ce_eval;
                     vs += vl;
                 }
                 if vn.min(8) > 0 { vs / (vn.min(8) as f32) } else { last_loss }

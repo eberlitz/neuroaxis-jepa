@@ -131,194 +131,194 @@ impl EpisodicConstructionBank {
 
         // ---- ENGLISH (en) ----
         push("en_q_1", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "{SLOT_0} relates directly to {SLOT_1}.");
+            "{SLOT_0} [MASK] [MASK] {SLOT_1}.");
         push("en_q_2", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "In my grounded memory, {SLOT_0} involves {SLOT_1}.");
+            "In memory, {SLOT_0} [MASK] {SLOT_1}.");
         push("en_q_3", DialogueAct::Query, AffectBucket::Positive, ConfidenceBucket::High, "en",
-            "Here is what I know: {SLOT_0} connects with {SLOT_1}.");
+            "I know {SLOT_0} [MASK] {SLOT_1}.");
         push("en_q_4", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::Medium, "en",
-            "From current context, {SLOT_0} is associated with {SLOT_1}.");
+            "Here, {SLOT_0} [MASK] {SLOT_1}.");
         push("en_q_5", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "Specifically, {SLOT_0} links to {SLOT_1} [MASK].");
+            "Specifically, {SLOT_0} [MASK] {SLOT_1}.");
 
         push("en_a_1", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "Noted: {SLOT_0} matches {SLOT_1}.");
+            "Noted: {SLOT_0} [MASK] {SLOT_1}.");
         push("en_a_2", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "I see {SLOT_0} grounded with {SLOT_1}.");
+            "I see {SLOT_0} [MASK] {SLOT_1}.");
         push("en_a_3", DialogueAct::Assert, AffectBucket::Positive, ConfidenceBucket::High, "en",
-            "Right, {SLOT_0} fits clearly with {SLOT_1}.");
+            "Right, {SLOT_0} [MASK] {SLOT_1}.");
 
         push("en_t_1", DialogueAct::Teach, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "Learned: {SLOT_0} maps to {SLOT_1}.");
+            "Learned: {SLOT_0} [MASK] {SLOT_1}.");
         push("en_t_2", DialogueAct::Teach, AffectBucket::Positive, ConfidenceBucket::High, "en",
-            "Thanks, I will remember {SLOT_0} alongside {SLOT_1}.");
+            "Thanks, saving {SLOT_0} [MASK] {SLOT_1}.");
 
         push("en_lc_1", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "Understood, I will use {SLOT_0} instead of {SLOT_1}.");
+            "Using {SLOT_0} [MASK] {SLOT_1}.");
         push("en_lc_2", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "Switching my phrasing to {SLOT_0} rather than {SLOT_1}.");
+            "Got it: {SLOT_0} [MASK] {SLOT_1}.");
 
         push("en_fc_1", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "Updated: {SLOT_0} is actually {SLOT_1}.");
+            "Updated: {SLOT_0} [MASK] {SLOT_1}.");
         push("en_fc_2", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "Got it, revising my belief so {SLOT_0} aligns with {SLOT_1}.");
+            "Revised: {SLOT_0} [MASK] {SLOT_1}.");
 
         push("en_fu_1", DialogueAct::FollowUp, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "Continuing on {SLOT_0}, it also ties to {SLOT_1}.");
+            "Next, {SLOT_0} [MASK] {SLOT_1}.");
         push("en_fu_2", DialogueAct::FollowUp, AffectBucket::Positive, ConfidenceBucket::High, "en",
-            "Following that thread, {SLOT_0} connects to {SLOT_1}.");
+            "Also, {SLOT_0} [MASK] {SLOT_1}.");
         push("en_fu_3", DialogueAct::FollowUp, AffectBucket::Neutral, ConfidenceBucket::Medium, "en",
-            "Building on the previous turn, {SLOT_0} points to {SLOT_1}.");
+            "From before, {SLOT_0} [MASK] {SLOT_1}.");
 
         push("en_cl_1", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "en",
-            "I am not sure about {SLOT_0} yet. Could you clarify what it refers to?");
+            "Unsure about {SLOT_0}; [MASK] [MASK]?");
         push("en_cl_2", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "en",
-            "I do not have enough grounded context for {SLOT_0}. Can you tell me more?");
+            "Need context on {SLOT_0}. [MASK]?");
 
         push("en_ak_1", DialogueAct::Acknowledge, AffectBucket::Positive, ConfidenceBucket::High, "en",
-            "Confirmed: {SLOT_0} and {SLOT_1} are saved in context.");
+            "Confirmed: {SLOT_0} [MASK] {SLOT_1}.");
         push("en_ak_2", DialogueAct::Acknowledge, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "Acknowledged, keeping {SLOT_0} tied to {SLOT_1}.");
+            "Saved {SLOT_0} [MASK] {SLOT_1}.");
 
         // ---- PORTUGUESE (pt) ----
         push("pt_q_1", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "{SLOT_0} se relaciona diretamente com {SLOT_1}.");
+            "{SLOT_0} [MASK] [MASK] {SLOT_1}.");
         push("pt_q_2", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "Na minha memória aterrada, {SLOT_0} envolve {SLOT_1}.");
+            "Na memória, {SLOT_0} [MASK] {SLOT_1}.");
         push("pt_q_3", DialogueAct::Query, AffectBucket::Positive, ConfidenceBucket::High, "pt",
-            "Pelo que sei, {SLOT_0} conecta-se a {SLOT_1}.");
+            "Sei que {SLOT_0} [MASK] {SLOT_1}.");
         push("pt_q_4", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::Medium, "pt",
-            "No contexto atual, {SLOT_0} aparece ligado a {SLOT_1}.");
+            "Aqui, {SLOT_0} [MASK] {SLOT_1}.");
         push("pt_q_5", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "Mais precisamente, {SLOT_0} corresponde a {SLOT_1} [MASK].");
+            "Isto é, {SLOT_0} [MASK] {SLOT_1}.");
 
         push("pt_a_1", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "Anotado: {SLOT_0} corresponde a {SLOT_1}.");
+            "Anotado: {SLOT_0} [MASK] {SLOT_1}.");
         push("pt_a_2", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "Registro {SLOT_0} aterrado em {SLOT_1}.");
+            "Vejo {SLOT_0} [MASK] {SLOT_1}.");
         push("pt_a_3", DialogueAct::Assert, AffectBucket::Positive, ConfidenceBucket::High, "pt",
-            "Certo, {SLOT_0} se encaixa bem com {SLOT_1}.");
+            "Certo, {SLOT_0} [MASK] {SLOT_1}.");
 
         push("pt_t_1", DialogueAct::Teach, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "Aprendido: {SLOT_0} mapeia para {SLOT_1}.");
+            "Aprendido: {SLOT_0} [MASK] {SLOT_1}.");
         push("pt_t_2", DialogueAct::Teach, AffectBucket::Positive, ConfidenceBucket::High, "pt",
-            "Obrigado, vou lembrar de {SLOT_0} junto com {SLOT_1}.");
+            "Ok, salvo {SLOT_0} [MASK] {SLOT_1}.");
 
         push("pt_lc_1", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "Entendido, vou usar {SLOT_0} em vez de {SLOT_1}.");
+            "Usarei {SLOT_0} [MASK] {SLOT_1}.");
         push("pt_lc_2", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "Ajustando meu vocabulário para {SLOT_0}, não {SLOT_1}.");
+            "Certo: {SLOT_0} [MASK] {SLOT_1}.");
 
         push("pt_fc_1", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "Atualizado: {SLOT_0} é na verdade {SLOT_1}.");
+            "Atualizado: {SLOT_0} [MASK] {SLOT_1}.");
         push("pt_fc_2", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "Corrigindo minha crença: {SLOT_0} alinha-se com {SLOT_1}.");
+            "Corrigido: {SLOT_0} [MASK] {SLOT_1}.");
 
         push("pt_fu_1", DialogueAct::FollowUp, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "Continuando sobre {SLOT_0}, isso também envolve {SLOT_1}.");
+            "Seguindo, {SLOT_0} [MASK] {SLOT_1}.");
         push("pt_fu_2", DialogueAct::FollowUp, AffectBucket::Positive, ConfidenceBucket::High, "pt",
-            "Seguindo esse ponto, {SLOT_0} liga-se a {SLOT_1}.");
+            "Além disso, {SLOT_0} [MASK] {SLOT_1}.");
         push("pt_fu_3", DialogueAct::FollowUp, AffectBucket::Neutral, ConfidenceBucket::Medium, "pt",
-            "A partir do turno anterior, {SLOT_0} aponta para {SLOT_1}.");
+            "Do turno anterior, {SLOT_0} [MASK] {SLOT_1}.");
 
         push("pt_cl_1", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "pt",
-            "Ainda não tenho certeza sobre {SLOT_0}. Pode esclarecer a que se refere?");
+            "Dúvida em {SLOT_0}; [MASK] [MASK]?");
         push("pt_cl_2", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "pt",
-            "Falta contexto aterrado para {SLOT_0}. Pode explicar melhor?");
+            "Falta contexto: {SLOT_0}. [MASK]?");
 
         push("pt_ak_1", DialogueAct::Acknowledge, AffectBucket::Positive, ConfidenceBucket::High, "pt",
-            "Confirmado: {SLOT_0} e {SLOT_1} estão registrados no contexto.");
+            "Confirmado: {SLOT_0} [MASK] {SLOT_1}.");
         push("pt_ak_2", DialogueAct::Acknowledge, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "Combinado, mantendo {SLOT_0} vinculado a {SLOT_1}.");
+            "Salvo {SLOT_0} [MASK] {SLOT_1}.");
 
         // ---- SPANISH (es) ----
         push("es_q_1", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "es",
-            "{SLOT_0} se relaciona directamente con {SLOT_1}.");
+            "{SLOT_0} [MASK] [MASK] {SLOT_1}.");
         push("es_q_2", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "es",
-            "En mi memoria fundamentada, {SLOT_0} implica {SLOT_1}.");
+            "En memoria, {SLOT_0} [MASK] {SLOT_1}.");
         push("es_q_3", DialogueAct::Query, AffectBucket::Positive, ConfidenceBucket::High, "es",
-            "Según lo registrado, {SLOT_0} conecta con {SLOT_1}.");
+            "Sé que {SLOT_0} [MASK] {SLOT_1}.");
         push("es_q_4", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::Medium, "es",
-            "En este contexto, {SLOT_0} se asocia con {SLOT_1}.");
+            "Aquí, {SLOT_0} [MASK] {SLOT_1}.");
 
         push("es_a_1", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "es",
-            "Anotado: {SLOT_0} corresponde a {SLOT_1}.");
+            "Anotado: {SLOT_0} [MASK] {SLOT_1}.");
         push("es_a_2", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "es",
-            "Registro {SLOT_0} vinculado con {SLOT_1}.");
+            "Veo {SLOT_0} [MASK] {SLOT_1}.");
 
         push("es_t_1", DialogueAct::Teach, AffectBucket::Neutral, ConfidenceBucket::High, "es",
-            "Aprendido: {SLOT_0} se asocia con {SLOT_1}.");
+            "Aprendido: {SLOT_0} [MASK] {SLOT_1}.");
 
         push("es_lc_1", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "es",
-            "Entendido, usaré {SLOT_0} en lugar de {SLOT_1}.");
+            "Usaré {SLOT_0} [MASK] {SLOT_1}.");
         push("es_lc_2", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "es",
-            "Cambio mi término a {SLOT_0} y no {SLOT_1}.");
+            "Vale: {SLOT_0} [MASK] {SLOT_1}.");
 
         push("es_fc_1", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "es",
-            "Actualizado: {SLOT_0} es en realidad {SLOT_1}.");
+            "Actualizado: {SLOT_0} [MASK] {SLOT_1}.");
         push("es_fc_2", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "es",
-            "Corrigiendo el dato: {SLOT_0} corresponde a {SLOT_1}.");
+            "Corregido: {SLOT_0} [MASK] {SLOT_1}.");
 
         push("es_fu_1", DialogueAct::FollowUp, AffectBucket::Neutral, ConfidenceBucket::High, "es",
-            "Siguiendo con {SLOT_0}, también se relaciona con {SLOT_1}.");
+            "Siguiendo, {SLOT_0} [MASK] {SLOT_1}.");
         push("es_fu_2", DialogueAct::FollowUp, AffectBucket::Positive, ConfidenceBucket::High, "es",
-            "Continuando ese hilo, {SLOT_0} apunta a {SLOT_1}.");
+            "Además, {SLOT_0} [MASK] {SLOT_1}.");
 
         push("es_cl_1", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "es",
-            "No tengo suficiente contexto sobre {SLOT_0}. ¿Puedes aclararlo?");
+            "Duda sobre {SLOT_0}; [MASK] [MASK]?");
         push("es_cl_2", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "es",
-            "Aún no conozco bien {SLOT_0}. ¿Me das más detalles?");
+            "Falta contexto: {SLOT_0}. [MASK]?");
 
         push("es_ak_1", DialogueAct::Acknowledge, AffectBucket::Positive, ConfidenceBucket::High, "es",
-            "Confirmado: {SLOT_0} y {SLOT_1} quedan guardados.");
+            "Confirmado: {SLOT_0} [MASK] {SLOT_1}.");
         push("es_ak_2", DialogueAct::Acknowledge, AffectBucket::Neutral, ConfidenceBucket::High, "es",
-            "Entendido, mantengo {SLOT_0} ligado a {SLOT_1}.");
+            "Guardado {SLOT_0} [MASK] {SLOT_1}.");
 
         // ---- GERMAN (de) ----
         push("de_q_1", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "de",
-            "{SLOT_0} hängt direkt mit {SLOT_1} zusammen.");
+            "{SLOT_0} [MASK] [MASK] {SLOT_1}.");
         push("de_q_2", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::High, "de",
-            "In meinem verankerten Gedächtnis betrifft {SLOT_0} {SLOT_1}.");
+            "Im Gedächtnis: {SLOT_0} [MASK] {SLOT_1}.");
         push("de_q_3", DialogueAct::Query, AffectBucket::Positive, ConfidenceBucket::High, "de",
-            "Nach aktuellem Stand verbindet sich {SLOT_0} mit {SLOT_1}.");
+            "Ich weiß, {SLOT_0} [MASK] {SLOT_1}.");
         push("de_q_4", DialogueAct::Query, AffectBucket::Neutral, ConfidenceBucket::Medium, "de",
-            "In diesem Kontext gehört {SLOT_0} zu {SLOT_1}.");
+            "Hier gilt: {SLOT_0} [MASK] {SLOT_1}.");
 
         push("de_a_1", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "de",
-            "Vermerkt: {SLOT_0} entspricht {SLOT_1}.");
+            "Vermerkt: {SLOT_0} [MASK] {SLOT_1}.");
         push("de_a_2", DialogueAct::Assert, AffectBucket::Neutral, ConfidenceBucket::High, "de",
-            "Ich halte {SLOT_0} zusammen mit {SLOT_1} fest.");
+            "Notiert: {SLOT_0} [MASK] {SLOT_1}.");
 
         push("de_t_1", DialogueAct::Teach, AffectBucket::Neutral, ConfidenceBucket::High, "de",
-            "Gelernt: {SLOT_0} gehört zu {SLOT_1}.");
+            "Gelernt: {SLOT_0} [MASK] {SLOT_1}.");
 
         push("de_lc_1", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "de",
-            "Verstanden, ich verwende {SLOT_0} statt {SLOT_1}.");
+            "Nutze {SLOT_0} [MASK] {SLOT_1}.");
         push("de_lc_2", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "de",
-            "Ich wechsle meine Wortwahl zu {SLOT_0} statt {SLOT_1}.");
+            "Verstanden: {SLOT_0} [MASK] {SLOT_1}.");
 
         push("de_fc_1", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "de",
-            "Aktualisiert: {SLOT_0} ist tatsächlich {SLOT_1}.");
+            "Aktualisiert: {SLOT_0} [MASK] {SLOT_1}.");
         push("de_fc_2", DialogueAct::FactualCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "de",
-            "Korrigiert: {SLOT_0} steht nun mit {SLOT_1} im Einklang.");
+            "Korrigiert: {SLOT_0} [MASK] {SLOT_1}.");
 
         push("de_fu_1", DialogueAct::FollowUp, AffectBucket::Neutral, ConfidenceBucket::High, "de",
-            "Weiter zu {SLOT_0}: Es bezieht sich auch auf {SLOT_1}.");
+            "Weiter: {SLOT_0} [MASK] {SLOT_1}.");
         push("de_fu_2", DialogueAct::FollowUp, AffectBucket::Positive, ConfidenceBucket::High, "de",
-            "Anknüpfend daran verbindet sich {SLOT_0} mit {SLOT_1}.");
+            "Zudem {SLOT_0} [MASK] {SLOT_1}.");
 
         push("de_cl_1", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "de",
-            "Ich bin mir bei {SLOT_0} noch unsicher. Kannst du das näher erläutern?");
+            "Unsicher bei {SLOT_0}; [MASK] [MASK]?");
         push("de_cl_2", DialogueAct::Clarify, AffectBucket::Neutral, ConfidenceBucket::Low, "de",
-            "Mir fehlt Kontext zu {SLOT_0}. Was genau ist gemeint?");
+            "Mehr Kontext zu {SLOT_0}. [MASK]?");
 
         push("de_ak_1", DialogueAct::Acknowledge, AffectBucket::Positive, ConfidenceBucket::High, "de",
-            "Bestätigt: {SLOT_0} und {SLOT_1} sind im Kontext gespeichert.");
+            "Bestätigt: {SLOT_0} [MASK] {SLOT_1}.");
         push("de_ak_2", DialogueAct::Acknowledge, AffectBucket::Neutral, ConfidenceBucket::High, "de",
-            "Alles klar, {SLOT_0} bleibt mit {SLOT_1} verknüpft.");
+            "Gespeichert: {SLOT_0} [MASK] {SLOT_1}.");
 
         Self {
-            version: "m99-bank-v1".to_string(),
+            version: "m99b-bank-v2".to_string(),
             entries,
             recent_ids: Vec::new(),
         }

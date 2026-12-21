@@ -2866,14 +2866,18 @@ impl TextVocoder {
                 let mut candidates: Vec<(usize, u16, f32)> = Vec::with_capacity(remaining.len());
                 for &pos in &remaining {
                     let row = &logits[pos * v_size..(pos + 1) * v_size];
+                    let has_locked_after = (pos + 1..blk)
+                        .any(|j| !is_masked[j] && work[j] != BPE_PAD_ID);
                     let mut best_id = BPE_EOS_ID;
                     let mut best_score = f32::NEG_INFINITY;
                     let mut max_raw = f32::NEG_INFINITY;
                     for (tid, &lv) in row.iter().enumerate() {
-                        // Suppress PAD, MASK, BOS, and unused COPY tokens inside holes.
+                        // Suppress PAD, MASK, BOS, unused COPY tokens, and EOS/EOB inside non-trailing holes.
                         if tid == BPE_PAD_ID as usize
                             || tid == BPE_MASK_ID as usize
                             || tid == BPE_BOS_ID as usize
+                            || (has_locked_after
+                                && (tid == BPE_EOS_ID as usize || tid == BPE_EOB_ID as usize))
                             || (tid >= BPE_COPY_BASE_ID as usize
                                 && tid < (BPE_COPY_BASE_ID as usize + c_slots))
                         {

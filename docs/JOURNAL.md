@@ -901,3 +901,30 @@
 
 - **Per-lang Post-M99 (`n=15` each):** `[de]` `d2=0.6827 fid=100.0% cos=0.5764 hall=0/4 deg=0 lat=6.6ms`, `[en]` `d2=0.8511 fid=100.0% cos=0.5860 hall=0/4 deg=0 lat=21.1ms`, `[es]` `d2=0.7938 fid=100.0% cos=0.6344 hall=0/4 deg=0 lat=6.8ms`, `[pt]` `d2=0.8300 fid=100.0% cos=0.6684 hall=0/4 deg=0 lat=16.4ms`.
 - **Verification Gate:** `0` frozen core `.bpk` writes (all 5 SHA-256 unchanged), `cargo clippy --offline --workspace --all-targets -- -D warnings` **0 issues**, `neuroaxis-workspace` `344/345` + rerun of flaky tempdir `ipc::tests::daemon_ipc_supports_repeated_attach_detach_and_live_streaming` **PASS (`0.18s`)**, `eval --session data/sessions/live` **`Composite Score: 100.0 / 100.0`** (`72.29s`, `quar_leaks=0`, `prov_leaks=0`, `idle_ok=true`, `iv_containment=true`).
+
+### D-095b — `M99b` Honest Neural Inpainting & Adapter Polish (`DIALOGUE-3b`) *(2026-12-21 — Completed — All Gates PASS)*
+- **Why:** Post-`M99` audit flagged that only `2/76` default templates contained `[MASK]` holes (so ~97% took deterministic fallback) and adapters overfit after epoch 1–2 at `lr=1e-3`.
+- **Changes:**
+  - Added honest `neural_inpaint_rate` and `monitor_accept_rate` telemetry in `dialogue_bench.rs` (strictly counting neural-inpainted drafts accepted by `LeveltSelfMonitor`, never fallback drafts).
+  - Rewrote `EpisodicConstructionBank::default_multilingual()` (`m99b-bank-v2`, `76` entries) with concise real `[MASK]` infilling spans across all 8 `DialogueAct`s and 4 languages fitting cleanly inside `block_size=16`; suppressed `EOS`/`EOB` inside non-trailing masked holes in `TextVocoder::inpaint_canvas_with_adapter`.
+  - Tuned `train_vocoder_lang_adapters` (`lr=2e-4`, cosine decay, masked-only partial-mask infilling `t in [0.15, 0.55]`, deterministic `t=0.35` partial-mask validation) and retrained all 4 adapters on `rocm-dev` FP32 (`5m18s`):
+    - `[en]` `best_val=4.6913` (`ep 1`, vs `5.1671`, flat `4.7694` at ep 6)
+    - `[pt]` `best_val=2.7234` (`ep 3`, vs `3.1612`, flat `2.7426` at ep 6)
+    - `[es]` `best_val=4.5276` (`ep 6`, vs `5.2084`)
+    - `[de]` `best_val=4.5850` (`ep 4`, vs `5.3766`)
+- **Honest `bench dialogue --broca` Results (`n=60` EN/PT/ES/DE, `data/baselines/m99b_no_adapter_broca.json` vs `data/baselines/m99b_post_broca_results.json`):**
+
+| Metric | M64 Baseline | M99b (no adapters) | **M99b (+ adapters)** | Delta vs M64 |
+|---|---:|---:|---:|---:|
+| `neural_inpaint_rate` | — | `100.00%` | **`100.00%`** | — |
+| `monitor_accept_rate` | — | `93.33%` | **`93.33%`** | — |
+| `distinct_2` | `0.6133` | `0.9250` | **`0.9267`** | **`+0.3134`** (**PASS**) |
+| `plane3_copy_fidelity` | `97.78%` | `100.00%` | **`100.00%`** | **`+2.22 pp`** (**PASS**) |
+| `inner_voice_round_trip_cosine` | `0.4945` | `0.6775` | **`0.6754`** | **`+0.1809`** (**PASS**) |
+| `ungrounded_hallucinations` | `0/16` | `0/16` | **`0/16`** | `0` (**PASS**) |
+| `degenerate_count` | `20/60` | `0/60` | **`0/60`** | **`-20`** (**PASS**) |
+| `mean_latency_ms` (`p95`) | `205.05ms` (`361.73ms`) | `83.02ms` (`115.85ms`) | **`87.67ms` (`125.34ms`)** | **`-117.38ms`** (**PASS**) |
+| `active_adapter_ram_mb` | `0.00 MB` | `0.00 MB` | **`15.75 MB`** | `<= 20 MB` (**PASS**) |
+
+- **Per-lang adapter A/B (`no adapter -> +adapter`):** `[en]` `d2 0.9020->0.9130, cos 0.6503->0.6635` (win); `[pt]` `d2 0.9623->0.9804, cos 0.6827->0.6831` (win); `[es]` `d2 0.9592->0.9592, cos 0.6844->0.6817` (tie); `[de]` `d2 0.9787->0.9556, cos 0.6927->0.6733` (slight dip; thin `oasst1` share).
+- **Verification:** `0` frozen core `.bpk` writes (all 5 SHA-256 unchanged), `clippy -D warnings` **0 issues**, `11/11` `neuroaxis-grounding text_vocoder` & `5/5` `neuroaxis-workspace` M99 tests PASS.

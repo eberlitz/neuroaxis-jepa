@@ -1052,6 +1052,10 @@ pub struct BrocaLangStats {
     pub faithfulness_probes: usize,
     pub degenerate_count: usize,
     pub mean_latency_ms: f32,
+    #[serde(default)]
+    pub neural_inpaint_rate: f32,
+    #[serde(default)]
+    pub monitor_accept_rate: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1069,6 +1073,10 @@ pub struct BrocaDialogueBenchReport {
     pub mean_latency_ms: f32,
     pub p95_latency_ms: f32,
     pub active_adapter_ram_mb: f32,
+    #[serde(default)]
+    pub neural_inpaint_rate: f32,
+    #[serde(default)]
+    pub monitor_accept_rate: f32,
     pub by_lang: BTreeMap<String, BrocaLangStats>,
 }
 
@@ -1208,6 +1216,8 @@ pub fn evaluate_broca_dialogue_bench(
     let mut total_halluc = 0usize;
     let mut total_probes = 0usize;
     let mut total_degen = 0usize;
+    let mut total_neural_inpaint = 0usize;
+    let mut total_monitor_accept = 0usize;
     let mut max_adapter_ram_mb = 0.0f32;
 
     let mut lang_replies: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1217,6 +1227,8 @@ pub fn evaluate_broca_dialogue_bench(
     let mut lang_hal: BTreeMap<String, usize> = BTreeMap::new();
     let mut lang_prb: BTreeMap<String, usize> = BTreeMap::new();
     let mut lang_deg: BTreeMap<String, usize> = BTreeMap::new();
+    let mut lang_inp: BTreeMap<String, usize> = BTreeMap::new();
+    let mut lang_acc: BTreeMap<String, usize> = BTreeMap::new();
 
     for c in &suite.cases {
         let act = parse_dialogue_act_name(&c.act).unwrap_or(crate::discourse::DialogueAct::Query);
@@ -1302,10 +1314,18 @@ pub fn evaluate_broca_dialogue_bench(
         };
 
         let t0 = Instant::now();
+        let mut used_neural_inpaint = false;
+        let mut accepted_neural_draft = false;
         let reply = if baseline {
-            voc.generate_blocks(&bpe, &slots, &cond, &copy_keys, &c.copy_spans, &decode_cfg, &device)
+            used_neural_inpaint = true;
+            let r = voc
+                .generate_blocks(&bpe, &slots, &cond, &copy_keys, &c.copy_spans, &decode_cfg, &device)
                 .map(|r| r.text.trim().to_string())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            if !r.is_empty() {
+                accepted_neural_draft = true;
+            }
+            r
         } else {
             let adp_ref = adapter_cache
                 .as_mut()
@@ -1331,6 +1351,7 @@ pub fn evaluate_broca_dialogue_bench(
                 .unwrap_or_default();
 
             let mut drafts: Vec<String> = Vec::with_capacity(3);
+            let mut draft_is_neural: Vec<bool> = Vec::with_capacity(3);
             for (k, entry) in entries.iter().take(3).enumerate() {
                 let (tpl_ids, hole_mask) = EpisodicConstructionBank::compile_to_canvas(
                     entry,
@@ -1340,6 +1361,7 @@ pub fn evaluate_broca_dialogue_bench(
                 );
                 let has_holes = hole_mask.iter().any(|&h| h);
                 if has_holes {
+                    used_neural_inpaint = true;
                     let seed = stable_hash(c.id.as_bytes()) ^ ((k as u64 + 1) * 0x9E37_79B9);
                     if let Ok(res) = voc.inpaint_canvas_with_adapter(
                         &bpe,
@@ -1350,7 +1372,7 @@ pub fn evaluate_broca_dialogue_bench(
                         &cond,
                         &copy_keys,
                         &c.copy_spans,
-                        6,
+                        4,
                         0.45 * (k as f32),
                         seed,
                         adp_ref,
@@ -1358,6 +1380,7 @@ pub fn evaluate_broca_dialogue_bench(
                     ) {
                         if res.all_finite && !res.text.trim().is_empty() {
                             drafts.push(res.text.trim().to_string());
+                            draft_is_neural.push(true);
                         }
                     }
                 } else {
@@ -1365,6 +1388,7 @@ pub fn evaluate_broca_dialogue_bench(
                         entry,
                         &c.copy_spans,
                     ));
+                    draft_is_neural.push(false);
                 }
             }
             let decision = monitor.select_best_draft(
@@ -1376,6 +1400,7 @@ pub fn evaluate_broca_dialogue_bench(
                 &device,
             );
             if let Some(winner) = decision.winner {
+                accepted_neural_draft = draft_is_neural.get(winner.index).copied().unwrap_or(false);
                 winner.text
             } else if let Some(first_entry) = entries.first() {
                 EpisodicConstructionBank::realize_grounded_fallback(first_entry, &c.copy_spans)
@@ -1384,6 +1409,14 @@ pub fn evaluate_broca_dialogue_bench(
             }
         };
         let lat_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        if used_neural_inpaint {
+            total_neural_inpaint += 1;
+            *lang_inp.entry(c.lang.clone()).or_insert(0) += 1;
+        }
+        if accepted_neural_draft {
+            total_monitor_accept += 1;
+            *lang_acc.entry(c.lang.clone()).or_insert(0) += 1;
+        }
 
         let fid = LeveltSelfMonitor::plane3_fidelity(&reply, &c.copy_spans);
         let degen = LeveltSelfMonitor::is_degenerate(&reply);
@@ -1460,6 +1493,8 @@ pub fn evaluate_broca_dialogue_bench(
                 faithfulness_probes: lang_prb.get(lang).copied().unwrap_or(0),
                 degenerate_count: lang_deg.get(lang).copied().unwrap_or(0),
                 mean_latency_ms: ll,
+                neural_inpaint_rate: (lang_inp.get(lang).copied().unwrap_or(0) as f32) / ln * 100.0,
+                monitor_accept_rate: (lang_acc.get(lang).copied().unwrap_or(0) as f32) / ln * 100.0,
             },
         );
     }
@@ -1486,6 +1521,8 @@ pub fn evaluate_broca_dialogue_bench(
         mean_latency_ms,
         p95_latency_ms,
         active_adapter_ram_mb: max_adapter_ram_mb,
+        neural_inpaint_rate: (total_neural_inpaint as f32) / n * 100.0,
+        monitor_accept_rate: (total_monitor_accept as f32) / n * 100.0,
         by_lang,
     })
 }
@@ -1510,6 +1547,14 @@ pub fn print_broca_dialogue_bench_report(r: &BrocaDialogueBenchReport) {
     );
     println!("  degenerate_count:              {}", r.degenerate_count);
     println!(
+        "  neural_inpaint_rate:           {:6.2}%",
+        r.neural_inpaint_rate
+    );
+    println!(
+        "  monitor_accept_rate:           {:6.2}%",
+        r.monitor_accept_rate
+    );
+    println!(
         "  latency:                       mean={:.2}ms | p95={:.2}ms",
         r.mean_latency_ms, r.p95_latency_ms
     );
@@ -1519,7 +1564,7 @@ pub fn print_broca_dialogue_bench_report(r: &BrocaDialogueBenchReport) {
     );
     for (lang, st) in &r.by_lang {
         println!(
-            "  [{lang}] (n={}) d2={:.4} fid={:.1}% cos={:.4} hall={}/{} deg={} lat={:.1}ms",
+            "  [{lang}] (n={}) d2={:.4} fid={:.1}% cos={:.4} hall={}/{} deg={} inp={:.0}% acc={:.0}% lat={:.1}ms",
             st.count,
             st.distinct_2,
             st.plane3_copy_fidelity,
@@ -1527,6 +1572,8 @@ pub fn print_broca_dialogue_bench_report(r: &BrocaDialogueBenchReport) {
             st.ungrounded_hallucinations,
             st.faithfulness_probes,
             st.degenerate_count,
+            st.neural_inpaint_rate,
+            st.monitor_accept_rate,
             st.mean_latency_ms
         );
     }
@@ -1569,6 +1616,14 @@ pub fn print_broca_dialogue_bench_comparison(
     println!(
         "  active_adapter_ram_mb:         {:6.2} MB -> {:6.2} MB",
         base.active_adapter_ram_mb, cur.active_adapter_ram_mb
+    );
+    println!(
+        "  neural_inpaint_rate:           {:6.2}% -> {:6.2}%",
+        base.neural_inpaint_rate, cur.neural_inpaint_rate
+    );
+    println!(
+        "  monitor_accept_rate:           {:6.2}% -> {:6.2}%",
+        base.monitor_accept_rate, cur.monitor_accept_rate
     );
 }
 
