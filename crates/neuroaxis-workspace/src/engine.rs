@@ -2062,6 +2062,39 @@ impl CognitiveEngine {
         )
     }
 
+    /// Induces a **user-taught** bi-directional construction (`M106`, `R-147`/`R-262`) directly
+    /// into `self.construction_bank`'s quarantine so new languages can immediately generate and
+    /// comprehend without touching frozen `.bpk` weights.
+    pub fn teach_language_utterance(
+        &mut self,
+        lang: &LanguageTag,
+        text: &str,
+        subj_surface: &str,
+        obj_surface: &str,
+        relation: SemanticRelationKind,
+    ) -> QuarantineAdmissionResult {
+        use crate::construction_bank::ClauseRole;
+        let role = match relation {
+            SemanticRelationKind::Hypernym => ClauseRole::Definition,
+            SemanticRelationKind::HasProperty => ClauseRole::DistinguishingProperty,
+            _ => ClauseRole::RelationDetail,
+        };
+        let spans = vec![subj_surface.trim().to_string(), obj_surface.trim().to_string()];
+        self.construction_bank.quarantine_user_taught_construction(
+            &self.conversational_consolidation_config,
+            true,
+            self.epoch,
+            lang.as_str(),
+            DialogueAct::Teach,
+            AffectBucket::Neutral,
+            ConfidenceBucket::High,
+            text,
+            &spans,
+            Some(role),
+            Some(relation),
+        )
+    }
+
     /// Enables or disables unattended corpus provenance (`RelationSource::Corpus`) for `step` /
     /// `step_paragraph` calls (interactive `HumanDirect` callers use `step_with_source`).
     pub fn set_corpus_study_mode(&mut self, enabled: bool) {
@@ -2809,6 +2842,122 @@ impl CognitiveEngine {
                             } => Some((*subject, *relation, *target)),
                             _ => None,
                         });
+                    }
+                    // M106: Bi-directional comprehension via learned/quarantined user-taught constructions.
+                    // Strictly requires `obj_surf` to already resolve to a grounded concept so typos never
+                    // mint spurious concepts (`0%` mint invariant).
+                    if !is_inner_voice_tick
+                        && !self.corpus_study_mode
+                        && !text.trim_end().ends_with('?')
+                        && m97_claim.is_none()
+                        && !matches!(
+                            m97_parsed_act,
+                            DialogueAct::Clarify
+                                | DialogueAct::Query
+                                | DialogueAct::LexicalCorrect
+                                | DialogueAct::FactualCorrect
+                        )
+                    {
+                        if let Some((subj_surf, obj_surf, rel_opt)) =
+                            self.construction_bank.match_learned_construction(lang.as_str(), text)
+                        {
+                            let obj_hit = self
+                                .memory
+                                .resolve_lexeme(lang, &obj_surf)
+                                .first()
+                                .map(|&(c, _)| self.memory.canonical_id(c));
+                            if let Some(obj_cid) = obj_hit {
+                                let clean_subj = subj_surf.trim();
+                                let subj_blocked = clean_subj.is_empty()
+                                    || clean_subj.contains('?')
+                                    || self.grammar_rules.is_pronoun_or_interrogative(lang, clean_subj)
+                                    || self.grammar_rules.is_determiner(lang, clean_subj)
+                                    || self.grammar_rules.is_negation_cue(lang, clean_subj)
+                                    || self.grammar_rules.looks_like_question_cue_typo(lang, clean_subj)
+                                    || actions
+                                        .iter()
+                                        .any(|a| matches!(a, CognitiveAction::InduceConcept { .. }));
+                                if !subj_blocked {
+                                    let subj_cid_opt = if let Some(&(c, _)) =
+                                        self.memory.resolve_lexeme(lang, clean_subj).first()
+                                    {
+                                        Some(self.memory.canonical_id(c))
+                                    } else {
+                                        let seed_emb = self
+                                            .memory
+                                            .concept_embedding(obj_cid)
+                                            .map(|e| e.to_vec())
+                                            .unwrap_or_else(|| vec![0.0; self.memory.dim()]);
+                                        self.memory
+                                            .insert_concept(
+                                                neuroaxis_core::SemanticCategory::Unknown,
+                                                PartOfSpeech::Noun,
+                                                None,
+                                                seed_emb,
+                                                None,
+                                                self.epoch,
+                                            )
+                                            .ok()
+                                            .inspect(|&minted| {
+                                                self.memory.bind_lexeme_hebbian(
+                                                    clean_subj,
+                                                    lang.clone(),
+                                                    minted,
+                                                    1.0,
+                                                );
+                                                self.memory.set_canonical_label(
+                                                    minted,
+                                                    lang.clone(),
+                                                    clean_subj,
+                                                );
+                                            })
+                                    };
+                                    if let Some(subj_cid) = subj_cid_opt {
+                                        let rel = rel_opt.unwrap_or(SemanticRelationKind::Hypernym);
+                                        let revised = self.memory.learn_relation_with_source(
+                                            subj_cid,
+                                            rel,
+                                            obj_cid,
+                                            0.85,
+                                            self.epoch,
+                                            neuroaxis_memory::RelationSource::HumanDirect,
+                                        );
+                                        actions.push(CognitiveAction::LearnRelation {
+                                            subject: subj_cid,
+                                            subject_surface: clean_subj.to_string(),
+                                            relation: rel,
+                                            target: obj_cid,
+                                            target_surface: obj_surf.clone(),
+                                            revised_provisional: revised,
+                                        });
+                                        m97_claim = Some((subj_cid, rel, obj_cid));
+                                        m97_parsed_act = DialogueAct::Teach;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // M106: Live construction induction from grounded declarative external human turns.
+                    if !is_inner_voice_tick
+                        && !self.corpus_study_mode
+                        && !text.trim_end().ends_with('?')
+                    {
+                        if let Some((subj_cid, rel, obj_cid)) = m97_claim {
+                            let subj_lbl = self.memory.label_for(subj_cid, lang);
+                            let obj_lbl = self.memory.label_for(obj_cid, lang);
+                            let t_low = text.to_lowercase();
+                            let s_clean = subj_lbl.replace('_', " ");
+                            let o_clean = obj_lbl.replace('_', " ");
+                            if !s_clean.is_empty()
+                                && !o_clean.is_empty()
+                                && t_low.contains(&s_clean.to_lowercase())
+                                && t_low.contains(&o_clean.to_lowercase())
+                            {
+                                let _ = self.teach_language_utterance(
+                                    lang, text, &s_clean, &o_clean, rel,
+                                );
+                            }
+                        }
                     }
                     let turn_cids: Vec<ConceptId> = direct_active
                         .iter()

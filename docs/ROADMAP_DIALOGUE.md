@@ -18,6 +18,9 @@
 | `M102` | Topic-conditioned sense disambiguation | `DIALOGUE-6` | CPU-only *(done)* |
 | `M103` | Multi-proposition preverbal discourse planner (`2`–`3` blocks) | `DIALOGUE-7` | CPU-only *(done)* |
 | `M104` | Balanced multilingual (`PT`/`EN`/`ES`/`DE`) multi-relation Broca adapter retraining | `DIALOGUE-8` | Heavy GPU *(Strix Halo `rocm-dev` — done)* |
+| `M105` | Broca fluency fixes: true `t_val`, optional clause-role `[MASK]`, polarity & subword monitor | `DIALOGUE-9` | CPU-only *(done)* |
+| `M106` | Bi-directional online new-language construction teaching in live chat | `DIALOGUE-10` | CPU-only *(done)* |
+| `M107` | Free multi-token `BD3-LM` (`B=4/8`) + `ReMDM` Broca v3 + `MAD-X`/`FOCUS` transfer *(Planned)* | `DIALOGUE-11` | Heavy GPU *(Strix Halo `rocm-dev`)* |
 
 ## Dependency DAG
 
@@ -34,6 +37,9 @@ flowchart TD
   M101 --> M102["M102 topic-conditioned sense disambiguation"]
   M102["M102 topic-conditioned sense disambiguation (done)"] --> M103["M103 multi-proposition planner (2-3 blocks) (done)"]
   M103 --> M104["M104 balanced multilingual Broca adapters (done)"]
+  M104 --> M105["M105 Broca fluency fixes (t_val + optional MASK + monitor)"]
+  M105 --> M106["M106 bi-directional online new-language teaching"]
+  M106 --> M107["M107 free multi-token BD3-LM B=4/8 + ReMDM Broca v3 (planned)"]
 ```
 
 ---
@@ -116,3 +122,21 @@ flowchart TD
   - Promote only adapters that beat both the no-adapter baseline and `M99b` on their respective held-out language slice.
 - **Verification gate:** Every promoted language adapter beats the `M99b` and no-adapter baselines on held-out `distinct_2` / `round_trip_cosine` (eliminating the `DE` dip and lifting `PT` fluency); `>= 95%` `Plane-3` copy fidelity; `0` ungrounded hallucinations; `<= 20 MB` active adapter RAM/lang; `<= 250 ms`/turn; `0` frozen core `.bpk` writes; `Composite 100.0`; `clippy -D warnings` clean & workspace tests PASS. **Verified (`D-100`):** Promoted **`pt` v2** (`d2=0.9385, cos=0.7178, acc=93%`, beating both baselines on all 3 metrics) and **`en` v3** (`d2=0.9649, cos=0.6508, acc=87%`, beating no-adapter on all 3 & M99b on `cos`/`acc`); retired regressive `de`/`es` adapters so `LazyLangAdapterCache` falls back to the stronger frozen `B=16` base model (`de`: `d2=0.9153, cos=0.6579`; `es`: `d2=0.9206, cos=0.6729`). Overall `--broca`: `distinct_2 0.9174 -> 0.9221 (+0.0048)`, `inner_voice_round_trip_cosine 0.6540 -> 0.6748 (+0.0209)`, `monitor_accept_rate 86.67% -> 91.67% (+5.00 pp)`, `plane3_copy_fidelity 100.00%`, `hall=0/16`, `deg=0`, `mean=75.76ms (p95=116.48ms)`, `active_adapter_ram_mb=15.75 MB`. `--multi-prop`: `props=3.00`, `blocks=3.00`, `fid=100.00%`, `hall=0`, `mean=180.04ms (p95=209.95ms)`, `voice ok=true`. Regressions: `M100`/`M101` soak `GATES_PASSED=true`, `M102` sense `24/24 (100.0%)`, `M97` `0%` mint / `100%` all metrics. `0` frozen core `.bpk` writes (+ `construction_bank.json` unchanged).
 - **Depends on:** `M103` *(done)*. **Cost:** ~12 min GPU (`rocm-dev` FP32 across `v1`/`v2`/`v3`); promoted `text_vocoder_adapter_{pt,en}_512d.bpk`, retired `de`/`es` (`-31.6 MiB`).
+
+## Milestone 105 — Broca Fluency Fixes: True `t_val`, Optional Clause-Role `[MASK]` & Polarity/Subword Monitor *(Completed `D-101` — `DIALOGUE-9`)*
+- **Why:** Inspecting `M104` outputs revealed three concrete code bugs: (1) `TextVocoder::inpaint_canvas_with_adapter` (`text_vocoder.rs:2832`) passed `t_val = 1.0` (100% masked) on step 0 even when only `1/16` tokens were masked, mismatching the `t ∈ [0.12, 0.42]` training regime; (2) `M103` clause-role templates (`construction_bank.rs:435-515`) forced a mandatory non-`PAD` `[MASK]` token even when 0 tokens are grammatical (`"falcon is in raptor."`, `"copper is s conductive."`, `"Granite is not stone."`); and (3) `LeveltSelfMonitor` lacked polarity-inversion, copula-prep, stray-quote, and 1-char BPE fragment rejection (`R-257` counterpoint: LLM-free sequence scoring).
+- **Scope:** Pass true active mask ratio `remaining.len() / non_pad_len` as `t_val`; ban empty/punct/stray-1-char subwords inside non-trailing interior `[MASK]` holes; remove forced `[MASK]` from `M103` clause-role templates (`m105-bank-v5`, in-memory upgrade preserving `construction_bank.json` on disk); extend `LeveltSelfMonitor` with `has_unrequested_negation` and expanded `has_broken_infill`.
+- **Verification gate:** `0` polarity inversions, `0` stray 1-char subword fragments, and `0` broken copula-prep infills across `--multi-prop` & `--soak`; `--broca` `fid=100%`, `hall=0/16`, `deg=0`, `inp=100%`, `cos>=0.670`, `d2>=0.915`; `--multi-prop` `props=3.00`, `fid=100%`, `hall=0`, `lat<=250ms`, lifted `cos`/`d2` over `M104`; `0` frozen `.bpk` writes; `Composite 100.0`; `clippy -D warnings` clean & workspace tests PASS.
+- **Depends on:** `M104` *(done)*. **Cost:** CPU only, zero `.bpk` writes.
+
+## Milestone 106 — Bi-Directional Online New-Language Construction Teaching *(Completed `D-101` — `DIALOGUE-10`)*
+- **Why:** `M100` only consolidates constructions from *system-generated* replies, not *user-taught* phrases in a new language. Following `R-147` (FCG bi-directional constructions) and `R-262`/`R-263` (span/construction-level episodic retrieval instead of noisy token-level `kNN-LM`), teaching a new language in live chat should induce reusable slot-typed constructions immediately usable for both comprehension and production — with zero GPU retraining and zero catastrophic forgetting.
+- **Scope:** Add `USER_TAUGHT_CONSTRUCTION_SOURCE`, additive `clause_role`/`relation_hint` fields on `QuarantinedConstruction`, `quarantine_user_taught_construction`, immediate unseeded-language retrieval from quarantine before falling back to `"en"`, `match_learned_construction` (supporting both `{SLOT_0}...{SLOT_1}` and `{SLOT_1}...{SLOT_0}`, SVO and spaceless SOV), and `engine.rs` live induction + bi-directional comprehension (gated on grounded target concepts to preserve `0%` spurious concept minting).
+- **Verification gate:** Online teaching tests for `fr` (SVO) and `ja` (SOV spaceless) pass live induction, immediate retrieval without EN fallback, bi-directional comprehension of an unseen fact, sleep consolidation persistence, and `eval_overlap == 0`; zero regression on `M97` (`0%` mint), `M100`/`M101` soak (`GATES_PASSED=true`), `M102` sense (`24/24`); `0` frozen `.bpk` writes; `Composite 100.0`.
+- **Depends on:** `M105`. **Cost:** CPU only, zero `.bpk` writes.
+
+## Milestone 107 — Free Multi-Token `BD3-LM` (`B=4/8`) + `ReMDM` Broca v3 & `MAD-X`/`FOCUS` Transfer *(Planned — `DIALOGUE-11`)*
+- **Why:** `ReMDM` (`R-254`) and `PUNT` (`R-256`) only unlock real iterative refinement when generating free multi-token clauses (`6`–`16` tokens) rather than 1-word templates. Shrinking `BD3-LM` block size (`R-091`, `B=4` or `B=8`) directly improves generative PPL, and frozen-backbone `MAD-X` invertible adapters (`R-260`) / `FOCUS` (`R-261`) offer proven cross-lingual transfer for low-resource languages without an unproven `H-Net + Edit Flows` hybrid (`R-255`, `R-258`, `R-259`).
+- **Scope:** Retrain `TextVocoder` v3 (`B=4` vs `B=8` A/B) on clean multi-relation conversational prose, enable `ReMDM` remasking + `PUNT`-style confidence/dependency scheduling inside multi-token clause decoding, and evaluate `MAD-X` invertible embedding adapters for low-resource languages (`ES`/`DE` + user-taught languages).
+- **Verification gate:** Clears pre-registered `distinct_2`, `round_trip_cosine`, and human-readability gains over `M105`/`M106` with `<= 250 ms`/turn, `100%` `Plane-3` fidelity, and `0` ungrounded hallucinations.
+- **Depends on:** `M106`. **Cost:** Heavy GPU (`rocm-dev` BF16).

@@ -18,9 +18,10 @@ use crate::discourse::DialogueAct;
 use crate::inner_voice::LeveltSelfMonitor;
 
 pub const DEFAULT_CONSTRUCTION_BANK_REL: &str = "data/checkpoints/construction_bank.json";
-pub const DEFAULT_CONSTRUCTION_BANK_VERSION: &str = "m103-bank-v4";
-pub const DEFAULT_CONSTRUCTION_SOURCE: &str = "m103_default";
+pub const DEFAULT_CONSTRUCTION_BANK_VERSION: &str = "m105-bank-v5";
+pub const DEFAULT_CONSTRUCTION_SOURCE: &str = "m105_default";
 pub const LEARNED_CONSTRUCTION_SOURCE: &str = "m100_online_consolidated";
+pub const USER_TAUGHT_CONSTRUCTION_SOURCE: &str = "m106_user_taught";
 
 /// Discourse role of a clause inside a multi-proposition reply (`M103`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -127,6 +128,10 @@ pub struct QuarantinedConstruction {
     pub last_epoch: u64,
     pub sleep_age: u32,
     pub provenance: String,
+    #[serde(default)]
+    pub clause_role: Option<ClauseRole>,
+    #[serde(default)]
+    pub relation_hint: Option<SemanticRelationKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -432,86 +437,86 @@ impl EpisodicConstructionBank {
         push!("de_ak_2", DialogueAct::Acknowledge, AffectBucket::Neutral, ConfidenceBucket::High, "de",
             "Gespeichert: {SLOT_0} ist [MASK] {SLOT_1}.");
 
-        // ---- M103 CLAUSE-ROLE SKELETONS (DistinguishingProperty / RelationDetail) ----
+        // ---- M103/M105 CLAUSE-ROLE SKELETONS (clean, zero forced `[MASK]` before adj/objects) ----
         // English (en)
         push_role!("en_prop_1", DialogueAct::Query, ClauseRole::DistinguishingProperty, Some(SemanticRelationKind::HasProperty), "en",
-            "Also, {SLOT_0} is [MASK] {SLOT_1}.");
+            "Also, {SLOT_0} is {SLOT_1}.");
         push_role!("en_prop_2", DialogueAct::Query, ClauseRole::DistinguishingProperty, Some(SemanticRelationKind::HasProperty), "en",
-            "It is notably [MASK] {SLOT_1}.");
+            "It is notably {SLOT_1}.");
         push_role!("en_prop_3", DialogueAct::Query, ClauseRole::DistinguishingProperty, None, "en",
-            "Notably, {SLOT_0} is [MASK] {SLOT_1}.");
+            "Notably, {SLOT_0} is {SLOT_1}.");
         push_role!("en_rel_loc_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::LocatedIn), "en",
-            "It is found in [MASK] {SLOT_1}.");
+            "It is found in {SLOT_1}.");
         push_role!("en_rel_loc_2", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::LocatedIn), "en",
-            "In habitat, it lives in [MASK] {SLOT_1}.");
+            "In habitat, it lives in {SLOT_1}.");
         push_role!("en_rel_use_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::UsedFor), "en",
-            "Also, {SLOT_0} is used for [MASK] {SLOT_1}.");
+            "Also, {SLOT_0} is used for {SLOT_1}.");
         push_role!("en_rel_use_2", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::UsedFor), "en",
-            "It is useful for [MASK] {SLOT_1}.");
+            "It is useful for {SLOT_1}.");
         push_role!("en_rel_part_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::PartOf), "en",
-            "It is part of [MASK] {SLOT_1}.");
+            "It is part of {SLOT_1}.");
         push_role!("en_rel_mero_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::Meronym), "en",
-            "It includes [MASK] {SLOT_1}.");
+            "It includes {SLOT_1}.");
         push_role!("en_rel_holo_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::Holonym), "en",
-            "It belongs to [MASK] {SLOT_1}.");
+            "It belongs to {SLOT_1}.");
         push_role!("en_rel_cause_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::Causes), "en",
-            "Furthermore, it leads to [MASK] {SLOT_1}.");
+            "Furthermore, it leads to {SLOT_1}.");
         push_role!("en_rel_gen_1", DialogueAct::Query, ClauseRole::RelationDetail, None, "en",
-            "Furthermore, {SLOT_0} relates to [MASK] {SLOT_1}.");
+            "Furthermore, {SLOT_0} relates to {SLOT_1}.");
 
         // Portuguese (pt)
         push_role!("pt_prop_1", DialogueAct::Query, ClauseRole::DistinguishingProperty, Some(SemanticRelationKind::HasProperty), "pt",
-            "Além disso, {SLOT_0} é [MASK] {SLOT_1}.");
+            "Além disso, {SLOT_0} é {SLOT_1}.");
         push_role!("pt_prop_2", DialogueAct::Query, ClauseRole::DistinguishingProperty, Some(SemanticRelationKind::HasProperty), "pt",
-            "Também se destaca como [MASK] {SLOT_1}.");
+            "Também se destaca como {SLOT_1}.");
         push_role!("pt_prop_3", DialogueAct::Query, ClauseRole::DistinguishingProperty, None, "pt",
-            "Em especial, {SLOT_0} é [MASK] {SLOT_1}.");
+            "Em especial, {SLOT_0} é {SLOT_1}.");
         push_role!("pt_rel_loc_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::LocatedIn), "pt",
-            "É encontrado em [MASK] {SLOT_1}.");
+            "É encontrado em {SLOT_1}.");
         push_role!("pt_rel_loc_2", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::LocatedIn), "pt",
-            "Costuma ficar em [MASK] {SLOT_1}.");
+            "Costuma ficar em {SLOT_1}.");
         push_role!("pt_rel_use_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::UsedFor), "pt",
-            "Também, {SLOT_0} serve para [MASK] {SLOT_1}.");
+            "Também, {SLOT_0} serve para {SLOT_1}.");
         push_role!("pt_rel_use_2", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::UsedFor), "pt",
-            "É útil para [MASK] {SLOT_1}.");
+            "É útil para {SLOT_1}.");
         push_role!("pt_rel_part_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::PartOf), "pt",
-            "Faz parte de [MASK] {SLOT_1}.");
+            "Faz parte de {SLOT_1}.");
         push_role!("pt_rel_mero_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::Meronym), "pt",
-            "Inclui [MASK] {SLOT_1}.");
+            "Inclui {SLOT_1}.");
         push_role!("pt_rel_holo_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::Holonym), "pt",
-            "Pertence a [MASK] {SLOT_1}.");
+            "Pertence a {SLOT_1}.");
         push_role!("pt_rel_cause_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::Causes), "pt",
-            "Além disso, causa [MASK] {SLOT_1}.");
+            "Além disso, causa {SLOT_1}.");
         push_role!("pt_rel_gen_1", DialogueAct::Query, ClauseRole::RelationDetail, None, "pt",
-            "Além disso, {SLOT_0} se liga a [MASK] {SLOT_1}.");
+            "Além disso, {SLOT_0} se liga a {SLOT_1}.");
 
         // Spanish (es)
         push_role!("es_prop_1", DialogueAct::Query, ClauseRole::DistinguishingProperty, Some(SemanticRelationKind::HasProperty), "es",
-            "Además, {SLOT_0} es [MASK] {SLOT_1}.");
+            "Además, {SLOT_0} es {SLOT_1}.");
         push_role!("es_rel_loc_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::LocatedIn), "es",
-            "Se encuentra en [MASK] {SLOT_1}.");
+            "Se encuentra en {SLOT_1}.");
         push_role!("es_rel_use_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::UsedFor), "es",
-            "También sirve para [MASK] {SLOT_1}.");
+            "También sirve para {SLOT_1}.");
         push_role!("es_rel_part_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::PartOf), "es",
-            "Forma parte de [MASK] {SLOT_1}.");
+            "Forma parte de {SLOT_1}.");
         push_role!("es_rel_cause_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::Causes), "es",
-            "Además, produce [MASK] {SLOT_1}.");
+            "Además, produce {SLOT_1}.");
         push_role!("es_rel_gen_1", DialogueAct::Query, ClauseRole::RelationDetail, None, "es",
-            "Además, {SLOT_0} se relaciona con [MASK] {SLOT_1}.");
+            "Además, {SLOT_0} se relaciona con {SLOT_1}.");
 
         // German (de)
         push_role!("de_prop_1", DialogueAct::Query, ClauseRole::DistinguishingProperty, Some(SemanticRelationKind::HasProperty), "de",
-            "Außerdem ist {SLOT_0} [MASK] {SLOT_1}.");
+            "Außerdem ist {SLOT_0} {SLOT_1}.");
         push_role!("de_rel_loc_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::LocatedIn), "de",
-            "Es befindet sich in [MASK] {SLOT_1}.");
+            "Es befindet sich in {SLOT_1}.");
         push_role!("de_rel_use_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::UsedFor), "de",
-            "Es wird für [MASK] {SLOT_1} genutzt.");
+            "Es wird für {SLOT_1} genutzt.");
         push_role!("de_rel_part_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::PartOf), "de",
-            "Es ist Teil von [MASK] {SLOT_1}.");
+            "Es ist Teil von {SLOT_1}.");
         push_role!("de_rel_cause_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::Causes), "de",
-            "Außerdem führt es zu [MASK] {SLOT_1}.");
+            "Außerdem führt es zu {SLOT_1}.");
         push_role!("de_rel_gen_1", DialogueAct::Query, ClauseRole::RelationDetail, None, "de",
-            "Außerdem hängt {SLOT_0} mit [MASK] {SLOT_1} zusammen.");
+            "Außerdem hängt {SLOT_0} mit {SLOT_1} zusammen.");
 
         Self {
             version: DEFAULT_CONSTRUCTION_BANK_VERSION.to_string(),
@@ -767,8 +772,225 @@ impl EpisodicConstructionBank {
             last_epoch: epoch,
             sleep_age: 0,
             provenance: provenance.to_string(),
+            clause_role: None,
+            relation_hint: None,
         });
         QuarantineAdmissionResult::Admitted { corroborations: 1 }
+    }
+
+    /// Quarantines a **user-taught** bidirectional construction (`M106`, `R-147`/`R-262`) directly
+    /// from an external human utterance containing both grounded spans `{SLOT_0}` and `{SLOT_1}`.
+    /// Immediately retrievable for unseeded languages (before sleep promotion) without touching
+    /// any frozen `.bpk` weights.
+    #[allow(clippy::too_many_arguments)]
+    pub fn quarantine_user_taught_construction(
+        &mut self,
+        cfg: &ConversationalConsolidationConfig,
+        is_external_human: bool,
+        epoch: u64,
+        lang: &str,
+        act: DialogueAct,
+        affect: AffectBucket,
+        confidence: ConfidenceBucket,
+        raw_user_text: &str,
+        copy_spans: &[String],
+        clause_role: Option<ClauseRole>,
+        relation_hint: Option<SemanticRelationKind>,
+    ) -> QuarantineAdmissionResult {
+        if !is_external_human {
+            return QuarantineAdmissionResult::RejectedProvenance;
+        }
+        if self.eval_exclusion_hashes.is_empty() {
+            self.load_default_eval_exclusions();
+        }
+        if self.has_eval_overlap(raw_user_text) {
+            self.eval_overlap_rejects = self.eval_overlap_rejects.saturating_add(1);
+            return QuarantineAdmissionResult::RejectedEvalOverlap;
+        }
+        if copy_spans.len() < 2 {
+            return QuarantineAdmissionResult::RejectedSkeleton;
+        }
+        let Some(template) = Self::extract_skeleton(raw_user_text, &copy_spans[..2]) else {
+            return QuarantineAdmissionResult::RejectedSkeleton;
+        };
+        if template.len() > 120 || !template.contains("{SLOT_0}") || !template.contains("{SLOT_1}") {
+            return QuarantineAdmissionResult::RejectedSkeleton;
+        }
+        let short_lang = normalize_lang(lang);
+        let skeleton_key = format!("{short_lang}:user:{act:?}:{template}");
+        if let Some(existing) = self
+            .quarantine
+            .iter_mut()
+            .find(|q| q.skeleton_key == skeleton_key)
+        {
+            if epoch > existing.last_epoch {
+                existing.corroborations = existing.corroborations.saturating_add(1);
+                existing.last_epoch = epoch;
+                existing.sleep_age = 0;
+            }
+            if existing.clause_role.is_none() {
+                existing.clause_role = clause_role;
+            }
+            if existing.relation_hint.is_none() {
+                existing.relation_hint = relation_hint;
+            }
+            return QuarantineAdmissionResult::Admitted {
+                corroborations: existing.corroborations,
+            };
+        }
+        if self.quarantine.len() >= cfg.max_quarantine_entries {
+            if let Some((evict_idx, _)) = self
+                .quarantine
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, q)| (q.corroborations, std::cmp::Reverse(q.sleep_age)))
+            {
+                self.quarantine.swap_remove(evict_idx);
+            }
+        }
+        self.quarantine.push(QuarantinedConstruction {
+            skeleton_key,
+            act,
+            affect,
+            confidence,
+            lang: short_lang,
+            template,
+            corroborations: 1,
+            mean_round_trip_cosine: 1.0,
+            mean_fidelity: 1.0,
+            first_epoch: epoch,
+            last_epoch: epoch,
+            sleep_age: 0,
+            provenance: USER_TAUGHT_CONSTRUCTION_SOURCE.to_string(),
+            clause_role,
+            relation_hint,
+        });
+        QuarantineAdmissionResult::Admitted { corroborations: 1 }
+    }
+
+    /// Projects quarantined `M106` user-taught entries for an unseeded language so it can
+    /// immediately generate in that language before sleep consolidation completes.
+    fn quarantined_entries_for_unseeded_lang(&self, short: &str) -> Vec<ConstructionEntry> {
+        self.quarantine
+            .iter()
+            .filter(|q| {
+                q.provenance == USER_TAUGHT_CONSTRUCTION_SOURCE && normalize_lang(&q.lang) == short
+            })
+            .map(|q| {
+                let hash = Self::overlap_hash(&q.skeleton_key);
+                ConstructionEntry {
+                    id: format!("m106q_{short}_{:08x}", hash as u32),
+                    act: q.act,
+                    affect: q.affect,
+                    confidence: q.confidence,
+                    lang: q.lang.clone(),
+                    template: q.template.clone(),
+                    prototype_key: None,
+                    source: USER_TAUGHT_CONSTRUCTION_SOURCE.to_string(),
+                    clause_role: q.clause_role,
+                    relation_hint: q.relation_hint,
+                }
+            })
+            .collect()
+    }
+
+    /// Bi-directional FCG-style comprehension matcher (`M106`, `R-147`): matches an utterance
+    /// against learned or quarantined user-taught `{SLOT_0}`/`{SLOT_1}` constructions for `lang`
+    /// (works for SVO and spaceless SOV, handling either slot ordering).
+    pub fn match_learned_construction(
+        &self,
+        lang: &str,
+        utterance: &str,
+    ) -> Option<(String, String, Option<SemanticRelationKind>)> {
+        let short = normalize_lang(lang);
+        let utt = utterance.trim();
+        if utt.len() < 3 {
+            return None;
+        }
+        let utt_low = utt.to_lowercase();
+        let mut candidates: Vec<(&str, Option<SemanticRelationKind>)> = Vec::new();
+        for e in &self.entries {
+            if normalize_lang(&e.lang) == short
+                && (e.source == LEARNED_CONSTRUCTION_SOURCE
+                    || e.source == USER_TAUGHT_CONSTRUCTION_SOURCE)
+                && !e.template.contains("[MASK]")
+                && e.template.contains("{SLOT_0}")
+                && e.template.contains("{SLOT_1}")
+            {
+                candidates.push((e.template.as_str(), e.relation_hint));
+            }
+        }
+        for q in &self.quarantine {
+            if normalize_lang(&q.lang) == short
+                && q.provenance == USER_TAUGHT_CONSTRUCTION_SOURCE
+                && !q.template.contains("[MASK]")
+                && q.template.contains("{SLOT_0}")
+                && q.template.contains("{SLOT_1}")
+            {
+                candidates.push((q.template.as_str(), q.relation_hint));
+            }
+        }
+        // Prefer more specific (longer literal scaffold) templates first.
+        candidates.sort_by_key(|(tpl, _)| std::cmp::Reverse(tpl.len()));
+
+        for (tpl, rel_hint) in candidates {
+            let p0 = tpl.find("{SLOT_0}");
+            let p1 = tpl.find("{SLOT_1}");
+            let (Some(i0), Some(i1)) = (p0, p1) else {
+                continue;
+            };
+            let (first_pos, second_pos, swapped) = if i0 < i1 {
+                (i0, i1, false)
+            } else {
+                (i1, i0, true)
+            };
+            let prefix = tpl[..first_pos].to_lowercase();
+            let infix = tpl[first_pos + 8..second_pos].to_lowercase();
+            let suffix_raw = tpl[second_pos + 8..].to_lowercase();
+            if infix.is_empty() {
+                continue;
+            }
+            if !utt_low.starts_with(&prefix) {
+                continue;
+            }
+            let after_prefix_len = prefix.len();
+            let utt_end = if !suffix_raw.is_empty() && utt_low.ends_with(&suffix_raw) {
+                utt_low.len() - suffix_raw.len()
+            } else if suffix_raw == "." || suffix_raw == "!" || suffix_raw == "。" {
+                if let Some(stripped) = utt_low.strip_suffix(['.', '!', '。']) {
+                    stripped.len()
+                } else {
+                    utt_low.len()
+                }
+            } else if suffix_raw.is_empty() {
+                utt_low.len()
+            } else {
+                continue;
+            };
+            if after_prefix_len >= utt_end {
+                continue;
+            }
+            let mid_low = &utt_low[after_prefix_len..utt_end];
+            let Some(inf_pos) = mid_low.find(&infix) else {
+                continue;
+            };
+            let s_first_low = mid_low[..inf_pos].trim();
+            let s_second_low = mid_low[inf_pos + infix.len()..].trim();
+            if s_first_low.is_empty() || s_second_low.is_empty() {
+                continue;
+            }
+            // Reject unmatched multi-clause fragments on whitespace-delimited languages.
+            if infix.contains(' ') && (s_first_low.split_whitespace().count() > 3 || s_second_low.split_whitespace().count() > 3) {
+                continue;
+            }
+            let (slot0, slot1) = if swapped {
+                (s_second_low.to_string(), s_first_low.to_string())
+            } else {
+                (s_first_low.to_string(), s_second_low.to_string())
+            };
+            return Some((slot0, slot1, rel_hint));
+        }
+        None
     }
 
     /// Promotes corroborated quarantined skeletons into `self.entries` during sleep and expires
@@ -803,11 +1025,10 @@ impl EpisodicConstructionBank {
             {
                 let learned_count = self.learned_entry_count();
                 if learned_count >= cfg.max_learned_constructions {
-                    if let Some(rm_idx) = self
-                        .entries
-                        .iter()
-                        .position(|e| e.source == LEARNED_CONSTRUCTION_SOURCE)
-                    {
+                    if let Some(rm_idx) = self.entries.iter().position(|e| {
+                        e.source == LEARNED_CONSTRUCTION_SOURCE
+                            || e.source == USER_TAUGHT_CONSTRUCTION_SOURCE
+                    }) {
                         self.entries.remove(rm_idx);
                     }
                 }
@@ -821,9 +1042,13 @@ impl EpisodicConstructionBank {
                     lang: q.lang,
                     template: q.template,
                     prototype_key: None,
-                    source: LEARNED_CONSTRUCTION_SOURCE.to_string(),
-                    clause_role: None,
-                    relation_hint: None,
+                    source: if q.provenance == USER_TAUGHT_CONSTRUCTION_SOURCE {
+                        USER_TAUGHT_CONSTRUCTION_SOURCE.to_string()
+                    } else {
+                        LEARNED_CONSTRUCTION_SOURCE.to_string()
+                    },
+                    clause_role: q.clause_role,
+                    relation_hint: q.relation_hint,
                 });
                 promoted += 1;
             } else {
@@ -875,6 +1100,12 @@ impl EpisodicConstructionBank {
                 continue;
             }
             let mut s = act_match_score(act, e.act) * 3.0;
+            if matches!(
+                e.clause_role,
+                Some(ClauseRole::DistinguishingProperty | ClauseRole::RelationDetail)
+            ) {
+                s -= 1.5;
+            }
             if e.affect == affect {
                 s += 0.6;
             }
@@ -892,6 +1123,20 @@ impl EpisodicConstructionBank {
             scored.push((s, idx));
         }
         if scored.is_empty() {
+            let unseeded = self.quarantined_entries_for_unseeded_lang(&short);
+            if !unseeded.is_empty() {
+                let mut q_scored: Vec<(f32, usize)> = unseeded
+                    .iter()
+                    .enumerate()
+                    .map(|(qi, e)| (act_match_score(act, e.act) * 3.0, qi))
+                    .collect();
+                q_scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+                return q_scored
+                    .into_iter()
+                    .take(k.max(1))
+                    .map(|(_, qi)| unseeded[qi].clone())
+                    .collect();
+            }
             for (idx, e) in self.entries.iter().enumerate() {
                 if e.lang == "en" {
                     scored.push((act_match_score(act, e.act) * 3.0, idx));
@@ -1001,6 +1246,12 @@ impl EpisodicConstructionBank {
                 continue;
             }
             let mut s = act_match_score(act, e.act) * 3.0;
+            if matches!(
+                e.clause_role,
+                Some(ClauseRole::DistinguishingProperty | ClauseRole::RelationDetail)
+            ) {
+                s -= 1.5;
+            }
             if e.affect == affect {
                 s += 0.6;
             }
@@ -1018,6 +1269,20 @@ impl EpisodicConstructionBank {
             scored.push((s, idx));
         }
         if scored.is_empty() {
+            let unseeded = self.quarantined_entries_for_unseeded_lang(&short);
+            if !unseeded.is_empty() {
+                let mut q_scored: Vec<(f32, usize)> = unseeded
+                    .iter()
+                    .enumerate()
+                    .map(|(qi, e)| (act_match_score(act, e.act) * 3.0, qi))
+                    .collect();
+                q_scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+                return q_scored
+                    .into_iter()
+                    .take(k.max(1))
+                    .map(|(_, qi)| unseeded[qi].clone())
+                    .collect();
+            }
             // Fallback to English if an unseeded language is queried.
             for (idx, e) in self.entries.iter().enumerate() {
                 if e.lang == "en" {
@@ -1527,5 +1792,111 @@ mod tests {
             Some(ClauseRole::DistinguishingProperty)
         );
         assert!(prop_pt[0].template.contains(" é ") || prop_pt[0].template.contains("destaca"));
+    }
+
+    #[test]
+    fn m106_user_taught_constructions_support_svo_and_spaceless_sov_bidirectionally() {
+        let mut bank = EpisodicConstructionBank::default_multilingual();
+        let cfg = ConversationalConsolidationConfig::default();
+
+        // Teach French (SVO) construction online.
+        let r_fr1 = bank.quarantine_user_taught_construction(
+            &cfg,
+            true,
+            10,
+            "fr",
+            DialogueAct::Teach,
+            AffectBucket::Neutral,
+            ConfidenceBucket::High,
+            "Un chat est un félin.",
+            &["chat".to_string(), "félin".to_string()],
+            Some(ClauseRole::Definition),
+            Some(SemanticRelationKind::Hypernym),
+        );
+        assert_eq!(r_fr1, QuarantineAdmissionResult::Admitted { corroborations: 1 });
+
+        // Immediate retrieval for unseeded `fr` must return the user-taught FR construction, NOT EN fallback!
+        let fr_hits = bank.retrieve_top_k_readonly(
+            DialogueAct::Query,
+            AffectBucket::Neutral,
+            ConfidenceBucket::High,
+            "fr",
+            None,
+            1,
+            &[],
+        );
+        assert_eq!(fr_hits[0].lang, "fr");
+        assert_eq!(fr_hits[0].template, "Un {SLOT_0} est un {SLOT_1}.");
+
+        // Bi-directional comprehension of an unseen French fact.
+        let matched_fr = bank
+            .match_learned_construction("fr", "Un tigre est un félin.")
+            .expect("expected fr bidirectional match");
+        assert_eq!(matched_fr.0, "tigre");
+        assert_eq!(matched_fr.1, "félin");
+        assert_eq!(matched_fr.2, Some(SemanticRelationKind::Hypernym));
+
+        // Teach Japanese (SOV, spaceless) construction online.
+        let r_ja1 = bank.quarantine_user_taught_construction(
+            &cfg,
+            true,
+            11,
+            "ja",
+            DialogueAct::Teach,
+            AffectBucket::Neutral,
+            ConfidenceBucket::High,
+            "猫は動物です。",
+            &["猫".to_string(), "動物".to_string()],
+            Some(ClauseRole::Definition),
+            Some(SemanticRelationKind::Hypernym),
+        );
+        assert_eq!(r_ja1, QuarantineAdmissionResult::Admitted { corroborations: 1 });
+        let matched_ja = bank
+            .match_learned_construction("ja", "犬は動物です。")
+            .expect("expected ja bidirectional match");
+        assert_eq!(matched_ja.0, "犬");
+        assert_eq!(matched_ja.1, "動物");
+        assert_eq!(matched_ja.2, Some(SemanticRelationKind::Hypernym));
+
+        // Corroborate on a distinct epoch and verify sleep consolidation persists both.
+        let r_fr2 = bank.quarantine_user_taught_construction(
+            &cfg,
+            true,
+            12,
+            "fr",
+            DialogueAct::Teach,
+            AffectBucket::Neutral,
+            ConfidenceBucket::High,
+            "Un chat est un félin.",
+            &["chat".to_string(), "félin".to_string()],
+            Some(ClauseRole::Definition),
+            Some(SemanticRelationKind::Hypernym),
+        );
+        assert_eq!(r_fr2, QuarantineAdmissionResult::Admitted { corroborations: 2 });
+        let r_ja2 = bank.quarantine_user_taught_construction(
+            &cfg,
+            true,
+            13,
+            "ja",
+            DialogueAct::Teach,
+            AffectBucket::Neutral,
+            ConfidenceBucket::High,
+            "猫は動物です。",
+            &["猫".to_string(), "動物".to_string()],
+            Some(ClauseRole::Definition),
+            Some(SemanticRelationKind::Hypernym),
+        );
+        assert_eq!(r_ja2, QuarantineAdmissionResult::Admitted { corroborations: 2 });
+        let rep = bank.consolidate_in_sleep(&cfg);
+        assert_eq!(rep.promoted, 2);
+        assert_eq!(rep.eval_overlap_rejected, 0);
+        assert!(bank
+            .entries
+            .iter()
+            .any(|e| e.lang == "fr" && e.source == USER_TAUGHT_CONSTRUCTION_SOURCE));
+        assert!(bank
+            .entries
+            .iter()
+            .any(|e| e.lang == "ja" && e.source == USER_TAUGHT_CONSTRUCTION_SOURCE));
     }
 }

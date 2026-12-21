@@ -2817,7 +2817,34 @@ impl TextVocoder {
         let mut conf_cnt = 0usize;
         let mut steps_used = 0usize;
 
+        // M105: Precompute tokens disallowed inside non-trailing interior `[MASK]` holes
+        // (empty/whitespace, punctuation fragments, or stray 1-char alphabetic subwords).
+        let interior_banned: Vec<bool> = (0..v_size)
+            .map(|tid| {
+                let s = bpe.decode(&[tid as u16]);
+                let tr = s.trim();
+                if tr.is_empty() {
+                    return true;
+                }
+                if tr
+                    .chars()
+                    .any(|c| matches!(c, '"' | ',' | '.' | ';' | ':' | '(' | ')'))
+                {
+                    return true;
+                }
+                let mut chs = tr.chars();
+                if let (Some(c), None) = (chs.next(), chs.next()) {
+                    if c.is_alphabetic() {
+                        let lc = c.to_lowercase().next().unwrap_or(c);
+                        return !matches!(lc, 'a' | 'i' | 'o' | 'e' | 'é' | 'á' | 'à' | 'y' | 'u' | 'ó');
+                    }
+                }
+                false
+            })
+            .collect();
+
         if total_holes > 0 {
+            let non_pad_len = work.iter().filter(|&&tok| tok != BPE_PAD_ID).count().max(1);
             let mut seq_buf = Vec::with_capacity(total_len);
             for step in 0..steps {
                 let remaining: Vec<usize> = is_masked
@@ -2829,7 +2856,8 @@ impl TextVocoder {
                     break;
                 }
                 steps_used += 1;
-                let t_val = (1.0 - (step as f32) / (steps as f32)).clamp(0.05, 1.0);
+                // M105: Pass true active mask ratio matching `t in [0.12, 0.42]` partial-mask training.
+                let t_val = ((remaining.len() as f32) / (non_pad_len as f32)).clamp(0.05, 1.0);
                 seq_buf.clear();
                 seq_buf.extend(prefix_ids.iter().take(pref_len).map(|&x| x as i32));
                 seq_buf.extend(work.iter().map(|&x| x as i32));
@@ -2872,12 +2900,14 @@ impl TextVocoder {
                     let mut best_score = f32::NEG_INFINITY;
                     let mut max_raw = f32::NEG_INFINITY;
                     for (tid, &lv) in row.iter().enumerate() {
-                        // Suppress PAD, MASK, BOS, unused COPY tokens, and EOS/EOB inside non-trailing holes.
+                        // Suppress PAD, MASK, BOS, unused COPY tokens, and EOS/EOB/junk fragments inside non-trailing holes.
                         if tid == BPE_PAD_ID as usize
                             || tid == BPE_MASK_ID as usize
                             || tid == BPE_BOS_ID as usize
                             || (has_locked_after
-                                && (tid == BPE_EOS_ID as usize || tid == BPE_EOB_ID as usize))
+                                && (tid == BPE_EOS_ID as usize
+                                    || tid == BPE_EOB_ID as usize
+                                    || interior_banned[tid]))
                             || (tid >= BPE_COPY_BASE_ID as usize
                                 && tid < (BPE_COPY_BASE_ID as usize + c_slots))
                         {
@@ -2896,6 +2926,26 @@ impl TextVocoder {
                         if s > best_score {
                             best_score = s;
                             best_id = tid as u16;
+                        }
+                    }
+                    // Safe fallback if every token was masked out by interior_banned.
+                    if best_score == f32::NEG_INFINITY {
+                        for (tid, &lv) in row.iter().enumerate() {
+                            if tid == BPE_PAD_ID as usize
+                                || tid == BPE_MASK_ID as usize
+                                || tid == BPE_BOS_ID as usize
+                                || (tid >= BPE_COPY_BASE_ID as usize
+                                    && tid < (BPE_COPY_BASE_ID as usize + c_slots))
+                            {
+                                continue;
+                            }
+                            if lv > max_raw {
+                                max_raw = lv;
+                            }
+                            if lv > best_score {
+                                best_score = lv;
+                                best_id = tid as u16;
+                            }
                         }
                     }
                     let mut denom = 0.0f32;

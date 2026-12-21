@@ -447,10 +447,29 @@ impl LeveltSelfMonitor {
             " an of ",
             " the of ",
             " is of ",
+            " is, ",
+            " is in ",
+            " is for ",
+            " is with ",
+            " is about ",
+            " for of ",
+            " for are ",
+            " for can ",
+            " to in ",
+            " to is ",
+            " to not ",
+            " in for ",
             " um de ",
             " uma de ",
             " um do ",
             " uma da ",
+            " é, ",
+            " é de ",
+            " é em ",
+            " é do ",
+            " é da ",
+            " es, ",
+            " ist, ",
             " un de ",
             " una de ",
             " ein von ",
@@ -458,6 +477,22 @@ impl LeveltSelfMonitor {
         ];
         if BAD_GLUE.iter().any(|p| padded.contains(p)) {
             return true;
+        }
+        // Reject stray unmatched double quotes inside rendered replies.
+        if trimmed.chars().filter(|&c| c == '"').count() % 2 == 1 {
+            return true;
+        }
+        // Reject standalone 1-char alphabetic BPE fragments (e.g. "is s conductive", "is f magnetic").
+        for raw_tok in lower.split_whitespace() {
+            let tok = raw_tok.trim_matches(|c: char| !c.is_alphanumeric());
+            let mut chs = tok.chars();
+            if let (Some(c), None) = (chs.next(), chs.next()) {
+                if c.is_alphabetic()
+                    && !matches!(c, 'a' | 'i' | 'o' | 'e' | 'é' | 'á' | 'à' | 'y' | 'u' | 'ó')
+                {
+                    return true;
+                }
+            }
         }
         // Detect bare period infill inside a clause: ". " followed immediately by a lowercase letter,
         // excluding legitimate quoted sentence endings such as "'oque'. o que é?".
@@ -550,6 +585,30 @@ impl LeveltSelfMonitor {
         (hits as f32) / (req.len() as f32)
     }
 
+    /// Detects unrequested negation/polarity inversion (`"is not"`, `"não é"`, etc.) on positive
+    /// assertions where none of the grounded `copy_spans` contain negation words (`M105`).
+    pub fn has_unrequested_negation(text: &str, copy_spans: &[String]) -> bool {
+        let lower = format!(" {} ", text.trim().to_lowercase());
+        const NEG_MARKERS: &[&str] = &[
+            " is not ",
+            " isn't ",
+            " não é ",
+            " nao e ",
+            " no es ",
+            " ist nicht ",
+        ];
+        if !NEG_MARKERS.iter().any(|m| lower.contains(m)) {
+            return false;
+        }
+        const SPAN_NEG_WORDS: &[&str] = &["not", "não", "nao", "no", "nicht", "isn't"];
+        !copy_spans.iter().any(|sp| {
+            let sp_low = sp.to_lowercase();
+            sp_low
+                .split(|c: char| !c.is_alphanumeric() && c != '\'')
+                .any(|w| SPAN_NEG_WORDS.contains(&w))
+        })
+    }
+
     /// Returns `true` if any `forbidden_terms` appear as a word/substring in `text`.
     pub fn has_ungrounded_hallucination(text: &str, forbidden_terms: &[String]) -> bool {
         if forbidden_terms.is_empty() {
@@ -635,6 +694,8 @@ impl LeveltSelfMonitor {
             };
             let rejected_reason = if Self::is_degenerate(text) {
                 Some("degenerate")
+            } else if Self::has_unrequested_negation(text, copy_spans) {
+                Some("polarity_inversion")
             } else if Self::has_ungrounded_hallucination(text, forbidden_terms) {
                 Some("ungrounded_hallucination")
             } else if fidelity < self.config.min_plane3_fidelity {
@@ -1000,6 +1061,57 @@ mod tests {
             assert!(
                 !LeveltSelfMonitor::is_degenerate(ok),
                 "expected is_degenerate({ok:?}) == false"
+            );
+        }
+    }
+
+    #[test]
+    fn m105_monitor_rejects_polarity_inversion_stray_subwords_and_copula_preps() {
+        for bad in [
+            "In memory, falcon is in raptor.",
+            "Specifically, copper is in alloy.",
+            "Also, copper is s conductive.",
+            "Also, salmon is f migratory.",
+            "Orchid is, blossom.",
+            "Lince é de felino.",
+            "In memory, falcon is \" swift.",
+            "Granite is used for of sculpture.",
+        ] {
+            assert!(
+                LeveltSelfMonitor::has_broken_infill(bad),
+                "expected has_broken_infill({bad:?}) == true"
+            );
+            assert!(
+                LeveltSelfMonitor::is_degenerate(bad),
+                "expected is_degenerate({bad:?}) == true"
+            );
+        }
+        assert!(LeveltSelfMonitor::has_unrequested_negation(
+            "Granite is not stone.",
+            &["granite".to_string(), "stone".to_string()]
+        ));
+        assert!(LeveltSelfMonitor::has_unrequested_negation(
+            "Lince não é felino.",
+            &["lince".to_string(), "felino".to_string()]
+        ));
+        assert!(!LeveltSelfMonitor::has_unrequested_negation(
+            "Granite is not stone.",
+            &["granite".to_string(), "not stone".to_string()]
+        ));
+        assert!(!LeveltSelfMonitor::has_unrequested_negation(
+            "Granite is a stone.",
+            &["granite".to_string(), "stone".to_string()]
+        ));
+        for good in [
+            "In memory, falcon is a raptor.",
+            "Also, copper is conductive.",
+            "It is found in cliff.",
+            "Lince é um felino.",
+            "Also, wolf is a canine.",
+        ] {
+            assert!(
+                !LeveltSelfMonitor::is_degenerate(good),
+                "expected is_degenerate({good:?}) == false"
             );
         }
     }
