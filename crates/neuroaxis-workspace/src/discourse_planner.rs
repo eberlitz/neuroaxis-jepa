@@ -407,6 +407,454 @@ pub fn plan_preverbal_propositions(
     }
 }
 
+/// High-level communicative move chosen by the preverbal pragmatic planner (`M108`, `R-264`).
+/// Decoupled from surface realization while keeping `WERNICKE_ACTS` frozen in `wernicke_512d.bpk`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommunicativeMove {
+    SocialGreeting,
+    ExpressAffect,
+    ExplainConcept,
+    CompareEntities,
+    ExplainCause,
+    RecallEpisode,
+    VerifyPolarity,
+    ReconcileBelief,
+    CuriosityFollowUp,
+    AcknowledgeTeach,
+    AskClarification,
+    FollowUpElaborate,
+}
+
+/// Grammatical/discourse tense for an open-vocabulary [`EventPragmaticFrame`] (`M108`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventTense {
+    Past,
+    Present,
+    Future,
+    Timeless,
+}
+
+/// Recursive nested proposition link allowing `EventPragmaticFrame` to express
+/// Theory-of-Mind beliefs (`belief(agent, prop)`) and causal chains (`causes(prop_a, prop_b)`)
+/// beyond the closed 10-verb `EpisodeActionRole` bottleneck (`M108`, `adcfbde`).
+#[derive(Debug, Clone)]
+pub enum NestedProposition {
+    Belief {
+        agent: Option<ConceptId>,
+        agent_label: String,
+        proposition: Box<EventPragmaticFrame>,
+    },
+    CausalLink {
+        cause: Box<EventPragmaticFrame>,
+        effect: Box<EventPragmaticFrame>,
+        posterior_strength: f32,
+    },
+}
+
+/// Pragmatic stance conveyed alongside an [`EventPragmaticFrame`] (`M108`, `R-264`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PragmaticStance {
+    Neutral,
+    Warm,
+    Affirmative,
+    Negative,
+    Curious,
+    Cautious,
+}
+
+/// Structured open-vocabulary event & pragmatic frame passed from the discourse planner to
+/// surface realization (`M108`, `R-264`, `adcfbde`).
+/// Reads ONLY public `thought.telemetry.affect` (`AffectSnapshot`, Invariant 4).
+#[derive(Debug, Clone)]
+pub struct EventPragmaticFrame {
+    pub move_kind: CommunicativeMove,
+    pub lang: String,
+    pub stance: PragmaticStance,
+    pub certainty: f32,
+    pub affect_valence: f32,
+    pub affect_arousal: f32,
+    /// Open-vocabulary predicate concept (`None` when the move is purely pragmatic/social).
+    pub predicate: Option<ConceptId>,
+    pub predicate_label: Option<String>,
+    pub negated: bool,
+    pub tense: EventTense,
+    pub event_epoch: Option<u64>,
+    pub epistemic_gap_target: Option<ConceptId>,
+    pub nested: Option<Box<NestedProposition>>,
+    pub primary_subject: Option<String>,
+    pub secondary_subject: Option<String>,
+    pub causal_source: Option<String>,
+    pub causal_target: Option<String>,
+    pub polarity: Option<bool>,
+    pub shared_features: Vec<String>,
+    pub contrasting_features: Vec<String>,
+    pub episodic_items: Vec<String>,
+    pub grounded_answer: Option<String>,
+    pub copy_spans: Vec<String>,
+    pub propositions: Vec<PlannedProposition>,
+}
+
+impl EventPragmaticFrame {
+    pub fn is_specialized_move(&self) -> bool {
+        matches!(
+            self.move_kind,
+            CommunicativeMove::SocialGreeting
+                | CommunicativeMove::ExpressAffect
+                | CommunicativeMove::CompareEntities
+                | CommunicativeMove::ExplainCause
+                | CommunicativeMove::RecallEpisode
+                | CommunicativeMove::VerifyPolarity
+                | CommunicativeMove::ReconcileBelief
+                | CommunicativeMove::AcknowledgeTeach
+        )
+    }
+}
+
+fn is_wellbeing_query(text: &str) -> bool {
+    let lc = text.trim().to_lowercase();
+    [
+        "how are you",
+        "how do you feel",
+        "tudo bem",
+        "como você está",
+        "como voce esta",
+        "como você se sente",
+        "como voce se sente",
+        "cómo estás",
+        "como estas",
+        "qué tal",
+        "que tal",
+        "cómo te sientes",
+        "como te sientes",
+        "wie geht es dir",
+        "wie geht's",
+        "wie fühlst du dich",
+        "wie fuhlst du dich",
+    ]
+    .iter()
+    .any(|p| lc.contains(p))
+}
+
+/// Plans a structured [`EventPragmaticFrame`] for the current turn (`M108`, `R-264`).
+/// Specialized moves (`social_affect`, `compare`, `causal`, `episodic`, `verify_polarity`,
+/// `acknowledge_teach`) are populated directly from grounded engine state and `engine.last_qa_result()`;
+/// `ExplainConcept` / `FollowUpElaborate` delegate verbatim to [`plan_preverbal_propositions`].
+pub fn plan_event_pragmatic_frame(
+    engine: &CognitiveEngine,
+    thought: &ThoughtState,
+    act: DialogueAct,
+    raw_user_text: &str,
+    max_clauses: usize,
+) -> EventPragmaticFrame {
+    let lang = thought.preferred_lang.clone();
+    let lang_str = lang.as_str().to_string();
+    // Invariant 4: read ONLY public `AffectSnapshot` telemetry.
+    let aff = &thought.telemetry.affect;
+    let affect_valence = aff.valence;
+    let affect_arousal = (aff.pain.max(aff.joy).max(aff.boredom)).clamp(0.0, 1.0);
+    let certainty = (1.0 - thought.telemetry.epistemic_dispersion).clamp(0.0, 1.0);
+    let mem = engine.memory();
+
+    let base_frame = |move_kind: CommunicativeMove, stance: PragmaticStance| EventPragmaticFrame {
+        move_kind,
+        lang: lang_str.clone(),
+        stance,
+        certainty,
+        affect_valence,
+        affect_arousal,
+        predicate: None,
+        predicate_label: None,
+        negated: false,
+        tense: EventTense::Present,
+        event_epoch: Some(thought.epoch),
+        epistemic_gap_target: None,
+        nested: None,
+        primary_subject: None,
+        secondary_subject: None,
+        causal_source: None,
+        causal_target: None,
+        polarity: None,
+        shared_features: Vec::new(),
+        contrasting_features: Vec::new(),
+        episodic_items: Vec::new(),
+        grounded_answer: None,
+        copy_spans: Vec::new(),
+        propositions: Vec::new(),
+    };
+
+    // 1. Social greeting / wellbeing check-in (never mints concepts, never clarifies "hello").
+    if crate::engine::is_social_or_greeting_turn(&lang, raw_user_text) {
+        let mv = if is_wellbeing_query(raw_user_text) {
+            CommunicativeMove::ExpressAffect
+        } else {
+            CommunicativeMove::SocialGreeting
+        };
+        return base_frame(mv, PragmaticStance::Warm);
+    }
+
+    // 2. Uncertainty-gated clarification action takes precedence when emitted.
+    if let Some(q) = thought.telemetry.actions.iter().find_map(|a| match a {
+        neuroaxis_core::CognitiveAction::AskQuestion { question, .. }
+            if !question.trim().is_empty() =>
+        {
+            Some(question.trim().to_string())
+        }
+        _ => None,
+    }) {
+        let mut f = base_frame(CommunicativeMove::AskClarification, PragmaticStance::Curious);
+        f.grounded_answer = Some(q);
+        return f;
+    }
+
+    // 3. Specialized grounded QA results exposed by `CognitiveEngine::last_qa_result()`.
+    if let Some(qa) = engine.last_qa_result() {
+        match &qa.kind {
+            crate::qa::MemoryQueryKind::ConnectConcepts {
+                a_surface,
+                a,
+                b_surface,
+                b,
+            } if qa.grounded => {
+                let mut f = base_frame(CommunicativeMove::CompareEntities, PragmaticStance::Neutral);
+                let a_lbl = a
+                    .map(|c| mem.label_for(mem.canonical_id(c), &lang).replace('_', " "))
+                    .unwrap_or_else(|| a_surface.clone());
+                let b_lbl = b
+                    .map(|c| mem.label_for(mem.canonical_id(c), &lang).replace('_', " "))
+                    .unwrap_or_else(|| b_surface.clone());
+                f.primary_subject = Some(a_lbl.clone());
+                f.secondary_subject = Some(b_lbl.clone());
+                f.copy_spans = vec![a_lbl, b_lbl];
+                f.grounded_answer = Some(qa.answer.clone());
+                return f;
+            }
+            crate::qa::MemoryQueryKind::WhyCauses { surface, target } if qa.grounded => {
+                let mut f = base_frame(CommunicativeMove::ExplainCause, PragmaticStance::Neutral);
+                f.predicate_label = Some("causes".to_string());
+                f.tense = EventTense::Timeless;
+                let tgt_lbl = target
+                    .map(|c| mem.label_for(mem.canonical_id(c), &lang).replace('_', " "))
+                    .unwrap_or_else(|| surface.clone());
+                let src_cid = qa
+                    .active_concepts
+                    .iter()
+                    .find(|(c, _)| target.map(|t| mem.canonical_id(*c) != mem.canonical_id(t)).unwrap_or(true))
+                    .map(|(c, _)| mem.canonical_id(*c));
+                let src_lbl = src_cid
+                    .map(|c| mem.label_for(c, &lang).replace('_', " "));
+                // Multi-hop `CausalPosterior` strength proxy from `scientist.rs`.
+                let posterior = neuroaxis_core::scientist::CausalPosterior {
+                    probs: [
+                        certainty.clamp(0.1, 0.95),
+                        ((1.0 - certainty) * 0.5).clamp(0.0, 0.5),
+                        ((1.0 - certainty) * 0.25).clamp(0.0, 0.3),
+                        ((1.0 - certainty) * 0.25).clamp(0.0, 0.3),
+                    ],
+                };
+                if let Some(ref sl) = src_lbl {
+                    let mut cause_prop = base_frame(CommunicativeMove::ExplainConcept, PragmaticStance::Neutral);
+                    cause_prop.primary_subject = Some(sl.clone());
+                    let mut effect_prop = base_frame(CommunicativeMove::ExplainConcept, PragmaticStance::Neutral);
+                    effect_prop.primary_subject = Some(tgt_lbl.clone());
+                    f.nested = Some(Box::new(NestedProposition::CausalLink {
+                        cause: Box::new(cause_prop),
+                        effect: Box::new(effect_prop),
+                        posterior_strength: posterior.probs[0],
+                    }));
+                }
+                f.causal_target = Some(tgt_lbl.clone());
+                f.causal_source = src_lbl.clone();
+                f.copy_spans = src_lbl
+                    .into_iter()
+                    .chain(std::iter::once(tgt_lbl))
+                    .collect();
+                f.grounded_answer = Some(qa.answer.clone());
+                return f;
+            }
+            crate::qa::MemoryQueryKind::RecallEpisodic { .. } if qa.grounded => {
+                let mut f = base_frame(CommunicativeMove::RecallEpisode, PragmaticStance::Neutral);
+                f.tense = EventTense::Past;
+                let mut items: Vec<String> = qa
+                    .active_concepts
+                    .iter()
+                    .take(5)
+                    .map(|(c, _)| mem.label_for(mem.canonical_id(*c), &lang).replace('_', " "))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                // Wire `EpisodicTrace` (`M15`) and compressed `EpisodicChapter` (`M61`).
+                if let Some(ep) = mem.episodes().back() {
+                    f.event_epoch = Some(ep.origin_epoch);
+                } else if let Some(ch) = mem.episodic_chapters().last() {
+                    f.event_epoch = Some(ch.end_epoch);
+                    for &(cid, _) in ch.key_concepts.iter().take(3) {
+                        let lbl = mem.label_for(mem.canonical_id(cid), &lang).replace('_', " ");
+                        if !lbl.is_empty() && !items.contains(&lbl) {
+                            items.push(lbl);
+                        }
+                    }
+                }
+                f.copy_spans = items.clone();
+                f.episodic_items = items;
+                f.grounded_answer = Some(qa.answer.clone());
+                return f;
+            }
+            crate::qa::MemoryQueryKind::VerifyYesNoRelation {
+                subject_surface,
+                subject,
+                target_surface,
+                ..
+            } => {
+                let ans_lc = qa.answer.to_lowercase();
+                let pol = if ans_lc.starts_with("yes")
+                    || ans_lc.starts_with("sim")
+                    || ans_lc.starts_with("sí")
+                    || ans_lc.starts_with("si,")
+                    || ans_lc.starts_with("ja")
+                {
+                    Some(true)
+                } else if ans_lc.starts_with("no")
+                    || ans_lc.starts_with("não")
+                    || ans_lc.starts_with("nao")
+                    || ans_lc.starts_with("nein")
+                {
+                    Some(false)
+                } else {
+                    None
+                };
+                let stance = match pol {
+                    Some(true) => PragmaticStance::Affirmative,
+                    Some(false) => PragmaticStance::Negative,
+                    None => PragmaticStance::Cautious,
+                };
+                let mut f = base_frame(CommunicativeMove::VerifyPolarity, stance);
+                f.negated = pol == Some(false);
+                f.tense = EventTense::Timeless;
+                let subj_lbl = subject
+                    .map(|c| mem.label_for(mem.canonical_id(c), &lang).replace('_', " "))
+                    .unwrap_or_else(|| subject_surface.clone());
+                f.primary_subject = Some(subj_lbl.clone());
+                f.secondary_subject = Some(target_surface.clone());
+                f.polarity = pol;
+                f.copy_spans = vec![subj_lbl, target_surface.clone()];
+                f.grounded_answer = Some(qa.answer.clone());
+                return f;
+            }
+            _ => {}
+        }
+    }
+
+    // 3b. `EpistemicWorldState` belief reconciliation (`tom.rs`: `scoped_beliefs` vs `world_truth`).
+    if let Some((speaker_cid, _)) = engine.discourse_memory().current_speaker() {
+        let speaker_scope = neuroaxis_core::BeliefScope::Agent(*speaker_cid);
+        let speaker_lbl = mem
+            .label_for(mem.canonical_id(*speaker_cid), &lang)
+            .replace('_', " ");
+        let ep = mem.epistemic_state();
+        for &(cid, _, _) in thought.telemetry.active_concepts.iter().take(3) {
+            let subj = mem.canonical_id(cid);
+            for rel in [
+                SemanticRelationKind::LocatedIn,
+                SemanticRelationKind::Hypernym,
+                SemanticRelationKind::HasProperty,
+                SemanticRelationKind::Causes,
+            ] {
+                if let (Some((agent_tgt, agent_op, _)), Some((world_tgt, _, _))) = (
+                    ep.query_belief(speaker_scope, subj, rel, thought.epoch, 200.0),
+                    ep.query_world_truth(subj, rel, thought.epoch, 200.0),
+                ) {
+                    if agent_op.belief >= 0.45
+                        && mem.canonical_id(agent_tgt) != mem.canonical_id(world_tgt)
+                    {
+                        let s_lbl = mem.label_for(subj, &lang).replace('_', " ");
+                        let a_lbl = mem
+                            .label_for(mem.canonical_id(agent_tgt), &lang)
+                            .replace('_', " ");
+                        let w_lbl = mem
+                            .label_for(mem.canonical_id(world_tgt), &lang)
+                            .replace('_', " ");
+                        let mut believed_prop =
+                            base_frame(CommunicativeMove::ExplainConcept, PragmaticStance::Cautious);
+                        believed_prop.primary_subject = Some(s_lbl.clone());
+                        believed_prop.secondary_subject = Some(a_lbl.clone());
+                        believed_prop.predicate_label = Some(rel.label_en().to_string());
+                        let mut f =
+                            base_frame(CommunicativeMove::ReconcileBelief, PragmaticStance::Cautious);
+                        f.primary_subject = Some(s_lbl.clone());
+                        f.secondary_subject = Some(w_lbl.clone());
+                        f.predicate_label = Some(rel.label_en().to_string());
+                        f.copy_spans = vec![s_lbl.clone(), a_lbl.clone(), w_lbl.clone()];
+                        f.nested = Some(Box::new(NestedProposition::Belief {
+                            agent: Some(*speaker_cid),
+                            agent_label: speaker_lbl,
+                            proposition: Box::new(believed_prop),
+                        }));
+                        f.grounded_answer = Some(match lang_str.as_str() {
+                            "pt" => format!(
+                                "Você pensava que {s_lbl} era {a_lbl}, mas na verdade é {w_lbl}."
+                            ),
+                            "es" => format!(
+                                "Pensabas que {s_lbl} era {a_lbl}, pero en realidad es {w_lbl}."
+                            ),
+                            "de" => format!(
+                                "Du dachtest, {s_lbl} sei {a_lbl}, aber tatsächlich ist es {w_lbl}."
+                            ),
+                            _ => format!(
+                                "You thought {s_lbl} was {a_lbl}, but actually it is {w_lbl}."
+                            ),
+                        });
+                        return f;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Declarative teach acknowledgment (never intercepts contrast repairs or queries).
+    if !matches!(
+        act,
+        DialogueAct::Query | DialogueAct::LexicalCorrect | DialogueAct::FactualCorrect
+    ) && !crate::engine::is_followup_elaborate_turn(raw_user_text)
+    {
+        if let Some((subj_lbl, tgt_lbl)) = thought.telemetry.actions.iter().find_map(|a| match a {
+            neuroaxis_core::CognitiveAction::LearnRelation {
+                subject_surface,
+                target_surface,
+                ..
+            } if !subject_surface.trim().is_empty() && !target_surface.trim().is_empty() => {
+                Some((subject_surface.trim().to_string(), target_surface.trim().to_string()))
+            }
+            _ => None,
+        }) {
+            let mut f = base_frame(CommunicativeMove::AcknowledgeTeach, PragmaticStance::Affirmative);
+            f.primary_subject = Some(subj_lbl.clone());
+            f.secondary_subject = Some(tgt_lbl.clone());
+            f.copy_spans = vec![subj_lbl, tgt_lbl];
+            return f;
+        }
+    }
+
+    // 5. Default: delegate to M103 `plan_preverbal_propositions` untouched, wiring
+    //    `GoalKind::EpistemicGap`-style curiosity target when uncertainty is elevated.
+    let mv = if act == DialogueAct::FollowUp || crate::engine::is_followup_elaborate_turn(raw_user_text) {
+        CommunicativeMove::FollowUpElaborate
+    } else {
+        CommunicativeMove::ExplainConcept
+    };
+    let plan = plan_preverbal_propositions(engine, thought, act, raw_user_text, max_clauses);
+    let mut f = base_frame(mv, PragmaticStance::Neutral);
+    f.primary_subject = plan
+        .primary_subject
+        .map(|c| mem.label_for(mem.canonical_id(c), &lang).replace('_', " "));
+    if certainty < 0.65 {
+        f.epistemic_gap_target = plan.primary_subject;
+    }
+    f.propositions = plan.propositions;
+    f
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -601,5 +1049,120 @@ mod tests {
         };
         let single_plan = plan_preverbal_propositions(&engine, &thought_single, DialogueAct::Query, "What is a cedar?", 3);
         assert!(single_plan.propositions.is_empty());
+    }
+
+    #[test]
+    fn m108_event_pragmatic_frame_routes_social_and_causal_moves() {
+        let device = burn::prelude::Device::flex();
+        let dim = 64;
+        let lang = LanguageTag::new("en");
+        let mut mem = AssociativeMemory::new(dim);
+        let monsoon = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("Monsoon".into()),
+                deterministic_unit_vec(101, dim),
+                None,
+                0,
+            )
+            .expect("monsoon");
+        let mudslide = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("Mudslide".into()),
+                deterministic_unit_vec(202, dim),
+                None,
+                0,
+            )
+            .expect("mudslide");
+        mem.bind_lexeme_hebbian("monsoon", lang.clone(), monsoon, 0.95);
+        mem.set_canonical_label(monsoon, lang.clone(), "monsoon");
+        mem.bind_lexeme_hebbian("mudslide", lang.clone(), mudslide, 0.95);
+        mem.set_canonical_label(mudslide, lang.clone(), "mudslide");
+        mem.learn_relation_with_source_status(
+            monsoon,
+            SemanticRelationKind::Causes,
+            mudslide,
+            0.95,
+            0,
+            RelationSource::HumanDirect,
+        );
+
+        let wcfg = WorkspaceConfig {
+            dim,
+            ..WorkspaceConfig::default()
+        };
+        let model = crate::model::WorkspaceModel::new(&wcfg, &device);
+        let mut engine = CognitiveEngine::new(model, mem, wcfg, device);
+        let soc_tel = engine
+            .step_with_source(
+                neuroaxis_core::SensoryInput::Utterance {
+                    lang: lang.clone(),
+                    text: "Hello! How are you feeling today?".into(),
+                },
+                RelationSource::HumanDirect,
+            )
+            .expect("social step");
+        let soc_thought = ThoughtState {
+            epoch: soc_tel.epoch,
+            elapsed_ms: 0,
+            step_latency_ms: 0.0,
+            preferred_lang: lang.clone(),
+            is_idle: false,
+            idle_streak: 0,
+            sleep_cycles: 0,
+            context_state: vec![0.0; dim],
+            telemetry: soc_tel,
+            memory_stats: RuntimeMemoryStats::default(),
+        };
+        let soc_frame = plan_event_pragmatic_frame(
+            &engine,
+            &soc_thought,
+            DialogueAct::Acknowledge,
+            "Hello! How are you feeling today?",
+            3,
+        );
+        assert_eq!(soc_frame.move_kind, CommunicativeMove::ExpressAffect);
+        assert_eq!(soc_frame.stance, PragmaticStance::Warm);
+
+        let cau_tel = engine
+            .step_with_source(
+                neuroaxis_core::SensoryInput::Utterance {
+                    lang: lang.clone(),
+                    text: "What causes mudslide?".into(),
+                },
+                RelationSource::HumanDirect,
+            )
+            .expect("causal step");
+        let cau_thought = ThoughtState {
+            epoch: cau_tel.epoch,
+            elapsed_ms: 0,
+            step_latency_ms: 0.0,
+            preferred_lang: lang.clone(),
+            is_idle: false,
+            idle_streak: 0,
+            sleep_cycles: 0,
+            context_state: vec![0.0; dim],
+            telemetry: cau_tel,
+            memory_stats: RuntimeMemoryStats::default(),
+        };
+        let cau_frame = plan_event_pragmatic_frame(
+            &engine,
+            &cau_thought,
+            DialogueAct::Query,
+            "What causes mudslide?",
+            3,
+        );
+        assert_eq!(cau_frame.move_kind, CommunicativeMove::ExplainCause);
+        assert_eq!(cau_frame.causal_source.as_deref(), Some("monsoon"));
+        assert_eq!(cau_frame.causal_target.as_deref(), Some("mudslide"));
+        assert_eq!(cau_frame.predicate_label.as_deref(), Some("causes"));
+        assert_eq!(cau_frame.tense, EventTense::Timeless);
+        assert!(matches!(
+            cau_frame.nested.as_deref(),
+            Some(NestedProposition::CausalLink { posterior_strength, .. }) if *posterior_strength > 0.0
+        ));
     }
 }

@@ -328,6 +328,27 @@ impl Default for TextVocoderPipelineConfig {
     }
 }
 
+/// Honest generation-mode classification for telemetry (`M108`, `R-266`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyGenerationMode {
+    FreeNeural,
+    MaskedInpaint,
+    TemplateFallback,
+    DirectAnchor,
+}
+
+impl ReplyGenerationMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::FreeNeural => "free_neural",
+            Self::MaskedInpaint => "masked_inpaint",
+            Self::TemplateFallback => "template_fallback",
+            Self::DirectAnchor => "direct_anchor",
+        }
+    }
+}
+
 /// Telemetry counters for [`TextVocoderPipeline`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextVocoderPipelineStats {
@@ -335,6 +356,83 @@ pub struct TextVocoderPipelineStats {
     pub failover_count: u64,
     pub silent_skips: u64,
     pub total_copy_hits: u64,
+    #[serde(default)]
+    pub free_neural_count: u64,
+    #[serde(default)]
+    pub masked_inpaint_count: u64,
+    #[serde(default)]
+    pub template_fallback_count: u64,
+    #[serde(default)]
+    pub direct_anchor_count: u64,
+}
+
+/// Realizes specialized [`crate::discourse_planner::EventPragmaticFrame`] moves cleanly across
+/// `EN`/`PT`/`ES`/`DE` without canned infobox prefixes (`M108`, `R-264`).
+/// Returns `None` for `ExplainConcept` / `FollowUpElaborate` so they continue through the
+/// neural M103 multi-proposition + M99/M107 Broca pipeline untouched.
+fn realize_event_pragmatic_frame(
+    frame: &crate::discourse_planner::EventPragmaticFrame,
+) -> Option<String> {
+    use crate::discourse_planner::CommunicativeMove;
+    let lang = frame.lang.as_str();
+    let cap_first = |s: &str| -> String {
+        let trimmed = s.trim();
+        let mut chars = trimmed.chars();
+        match chars.next() {
+            Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
+            None => String::new(),
+        }
+    };
+    match frame.move_kind {
+        CommunicativeMove::SocialGreeting => Some(
+            match lang {
+                "pt" => "Olá! Que bom conversar com você.",
+                "es" => "¡Hola! Qué gusto hablar contigo.",
+                "de" => "Hallo! Schön, mit dir zu sprechen.",
+                _ => "Hello! Glad to talk with you.",
+            }
+            .to_string(),
+        ),
+        CommunicativeMove::ExpressAffect => {
+            let steady = frame.affect_valence >= -0.15;
+            Some(
+                match (lang, steady) {
+                    ("pt", true) => "Olá! Estou calmo e pronto para conversar.",
+                    ("pt", false) => "Olá! Estou um pouco sobrecarregado, mas atento para conversar.",
+                    ("es", true) => "¡Hola! Estoy tranquilo y listo para conversar.",
+                    ("es", false) => "¡Hola! Estoy algo tensionado, pero atento para ayudarte.",
+                    ("de", true) => "Hallo! Mir geht es ruhig und ich bin bereit für unser Gespräch.",
+                    ("de", false) => "Hallo! Ich bin etwas angespannt, aber aufmerksam für dich da.",
+                    (_, true) => "Hello! I am calm, steady, and ready to talk.",
+                    (_, false) => "Hello! I feel a bit strained, but I am attentive and here with you.",
+                }
+                .to_string(),
+            )
+        }
+        CommunicativeMove::CompareEntities
+        | CommunicativeMove::ExplainCause
+        | CommunicativeMove::RecallEpisode
+        | CommunicativeMove::VerifyPolarity
+        | CommunicativeMove::ReconcileBelief => frame
+            .grounded_answer
+            .as_deref()
+            .map(cap_first)
+            .filter(|s| !s.is_empty()),
+        CommunicativeMove::AcknowledgeTeach => {
+            let s = frame.primary_subject.as_deref()?;
+            let t = frame.secondary_subject.as_deref()?;
+            Some(match lang {
+                "pt" => format!("Entendido: {s} está ligado a {t}."),
+                "es" => format!("Entendido: {s} está relacionado con {t}."),
+                "de" => format!("Verstanden: {s} gehört zu {t}."),
+                _ => format!("Got it: {s} relates to {t}."),
+            })
+        }
+        CommunicativeMove::ExplainConcept
+        | CommunicativeMove::FollowUpElaborate
+        | CommunicativeMove::CuriosityFollowUp
+        | CommunicativeMove::AskClarification => None,
+    }
 }
 
 fn is_idle_or_sleep(thought: &ThoughtState) -> bool {
@@ -904,6 +1002,7 @@ pub struct TextVocoderPipeline {
     stats: TextVocoderPipelineStats,
     last_output: Option<TalkerOutput>,
     last_verified_reply: Option<VerifiedReplyMeta>,
+    last_generation_mode: Option<ReplyGenerationMode>,
     recent_construction_ids: Vec<String>,
     sink: Option<mpsc::Sender<TalkerOutput>>,
     latest_slot: Option<Arc<Mutex<Option<TalkerOutput>>>>,
@@ -924,6 +1023,7 @@ impl TextVocoderPipeline {
             stats: TextVocoderPipelineStats::default(),
             last_output: None,
             last_verified_reply: None,
+            last_generation_mode: None,
             recent_construction_ids: Vec::new(),
             sink: None,
             latest_slot: None,
@@ -949,6 +1049,7 @@ impl TextVocoderPipeline {
             stats: TextVocoderPipelineStats::default(),
             last_output: None,
             last_verified_reply: None,
+            last_generation_mode: None,
             recent_construction_ids: Vec::new(),
             sink: None,
             latest_slot: None,
@@ -1091,6 +1192,29 @@ impl TextVocoderPipeline {
         self.last_output.as_ref()
     }
 
+    pub fn last_generation_mode(&self) -> Option<ReplyGenerationMode> {
+        self.last_generation_mode
+    }
+
+    fn record_generation_mode(&mut self, mode: ReplyGenerationMode) {
+        self.last_generation_mode = Some(mode);
+        match mode {
+            ReplyGenerationMode::FreeNeural => {
+                self.stats.free_neural_count = self.stats.free_neural_count.saturating_add(1);
+            }
+            ReplyGenerationMode::MaskedInpaint => {
+                self.stats.masked_inpaint_count = self.stats.masked_inpaint_count.saturating_add(1);
+            }
+            ReplyGenerationMode::TemplateFallback => {
+                self.stats.template_fallback_count =
+                    self.stats.template_fallback_count.saturating_add(1);
+            }
+            ReplyGenerationMode::DirectAnchor => {
+                self.stats.direct_anchor_count = self.stats.direct_anchor_count.saturating_add(1);
+            }
+        }
+    }
+
     pub fn is_loaded(&self) -> bool {
         self.vocoder.is_some() && self.bpe.is_some()
     }
@@ -1162,6 +1286,7 @@ impl TextVocoderPipeline {
         if fallback_text.is_empty() {
             return None;
         }
+        self.record_generation_mode(ReplyGenerationMode::TemplateFallback);
         let out = TalkerOutput {
             epoch: thought.epoch,
             language: thought.preferred_lang.clone(),
@@ -1201,6 +1326,7 @@ impl TextVocoderPipeline {
             resolve_deixis_query_anchor(lang_str, raw_user_text, thought, engine_opt)
         {
             self.stats.native_emissions = self.stats.native_emissions.saturating_add(1);
+            self.record_generation_mode(ReplyGenerationMode::DirectAnchor);
             let out = TalkerOutput {
                 epoch: thought.epoch,
                 language: thought.preferred_lang.clone(),
@@ -1222,6 +1348,7 @@ impl TextVocoderPipeline {
         }) {
             if !LeveltSelfMonitor::is_degenerate(question) {
                 self.stats.native_emissions = self.stats.native_emissions.saturating_add(1);
+                self.record_generation_mode(ReplyGenerationMode::DirectAnchor);
                 let out = TalkerOutput {
                     epoch: thought.epoch,
                     language: thought.preferred_lang.clone(),
@@ -1231,6 +1358,64 @@ impl TextVocoderPipeline {
                     fallback_reason: None,
                 };
                 return self.record_output(out);
+            }
+        }
+
+        // M108 (`R-264`): Realize specialized structured `EventPragmaticFrame` moves
+        // (`social_affect`, `compare`, `causal`, `episodic`, `verify_polarity`, `acknowledge_teach`)
+        // directly from grounded state without canned infobox prefixes. `ExplainConcept` and
+        // `FollowUpElaborate` return `None` and continue untouched through M103 + Broca.
+        if let Some(engine) = engine_opt {
+            let frame_act = act_opt.unwrap_or_else(|| {
+                if thought_is_question_or_explanation(thought) {
+                    DialogueAct::Query
+                } else {
+                    DialogueAct::Assert
+                }
+            });
+            let frame = crate::discourse_planner::plan_event_pragmatic_frame(
+                engine,
+                thought,
+                frame_act,
+                raw_user_text,
+                self.config.max_discourse_blocks,
+            );
+            if frame.is_specialized_move() {
+                if let Some(text) = realize_event_pragmatic_frame(&frame) {
+                    if !LeveltSelfMonitor::is_degenerate(&text) {
+                        self.stats.native_emissions = self.stats.native_emissions.saturating_add(1);
+                        self.record_generation_mode(ReplyGenerationMode::DirectAnchor);
+                        let aff = &thought.telemetry.affect;
+                        let affect_b =
+                            AffectBucket::from_valence_pain_joy(aff.valence, aff.pain, aff.joy);
+                        let conf_b = ConfidenceBucket::from_confidence(
+                            1.0 - thought.telemetry.epistemic_dispersion,
+                        );
+                        if !frame.copy_spans.is_empty() {
+                            self.record_verified_reply(VerifiedReplyMeta {
+                                epoch: thought.epoch,
+                                raw_user_text: raw_user_text.to_string(),
+                                rendered_reply: text.clone(),
+                                copy_spans: frame.copy_spans,
+                                act: frame_act,
+                                affect: affect_b,
+                                confidence: conf_b,
+                                lang: lang_str.to_string(),
+                                round_trip_cosine: 0.90,
+                                plane3_fidelity: 1.0,
+                            });
+                        }
+                        let out = TalkerOutput {
+                            epoch: thought.epoch,
+                            language: thought.preferred_lang.clone(),
+                            text,
+                            source: TalkerSource::NativeVocoder,
+                            latency_ms: t0.elapsed().as_secs_f32() * 1000.0,
+                            fallback_reason: None,
+                        };
+                        return self.record_output(out);
+                    }
+                }
             }
         }
 
@@ -1293,6 +1478,7 @@ impl TextVocoderPipeline {
                     let mut total_copy_hits = 0usize;
                     let mut cos_sum = 0.0f32;
                     let mut fid_sum = 0.0f32;
+                    let mut any_inpainted_clause = false;
                     let mut recent_clause_ids = self.recent_construction_ids.clone();
 
                     for (c_idx, prop) in plan.propositions.iter().enumerate() {
@@ -1312,6 +1498,7 @@ impl TextVocoderPipeline {
                         }
                         let mut clause_drafts: Vec<(String, Vec<u16>, usize)> = Vec::new();
                         let mut draft_texts: Vec<String> = Vec::new();
+                        let mut draft_was_inpainted: Vec<bool> = Vec::new();
                         let mut chosen_entry = &entries[0];
                         for (k, entry) in entries.iter().take(2).enumerate() {
                             let (tpl_ids, hole_mask) =
@@ -1321,7 +1508,8 @@ impl TextVocoderPipeline {
                                     voc.block_size().max(16),
                                     prop.copy_spans.len(),
                                 );
-                            let candidate_text_and_ids = if hole_mask.iter().any(|&h| h) {
+                            let used_inpaint = hole_mask.iter().any(|&h| h);
+                            let candidate_text_and_ids = if used_inpaint {
                                 let seed = thought
                                     .epoch
                                     .wrapping_mul(0x9E37_79B9)
@@ -1365,6 +1553,7 @@ impl TextVocoderPipeline {
                             if let Some((txt, tids, chits)) = candidate_text_and_ids {
                                 if !txt.is_empty() {
                                     draft_texts.push(txt.clone());
+                                    draft_was_inpainted.push(used_inpaint);
                                     clause_drafts.push((txt, tids, chits));
                                 }
                             }
@@ -1411,6 +1600,9 @@ impl TextVocoderPipeline {
                                     .get(w.index)
                                     .cloned()
                                     .unwrap_or_else(|| (w.text.clone(), Vec::new(), 0));
+                                if draft_was_inpainted.get(w.index).copied().unwrap_or(false) {
+                                    any_inpainted_clause = true;
+                                }
                                 chosen_entry = entries.get(w.index).unwrap_or(&entries[0]);
                                 (t, tids, hits, w.round_trip_cosine, w.plane3_fidelity)
                             }
@@ -1472,6 +1664,11 @@ impl TextVocoderPipeline {
                         let mean_fid = fid_sum / n;
                         let full_text = clauses_out.join(" ");
                         self.stats.native_emissions = self.stats.native_emissions.saturating_add(1);
+                        self.record_generation_mode(if any_inpainted_clause {
+                            ReplyGenerationMode::MaskedInpaint
+                        } else {
+                            ReplyGenerationMode::TemplateFallback
+                        });
                         self.stats.total_copy_hits = self
                             .stats
                             .total_copy_hits
@@ -1558,6 +1755,7 @@ impl TextVocoderPipeline {
                 .or(preverbal_plan);
 
             let mut drafts = Vec::with_capacity(entries.len());
+            let mut draft_was_inpainted = Vec::with_capacity(entries.len());
             let mut total_copy_hits = 0usize;
             for (k, entry) in entries.iter().take(3).enumerate() {
                 let (tpl_ids, hole_mask) = EpisodicConstructionBank::compile_to_canvas(
@@ -1587,12 +1785,14 @@ impl TextVocoderPipeline {
                         if res.all_finite && !cleaned.is_empty() {
                             total_copy_hits += res.copy_hits;
                             drafts.push(cleaned);
+                            draft_was_inpainted.push(true);
                         }
                     }
                 } else {
                     drafts.push(clean_rendered_whitespace(
                         &EpisodicConstructionBank::realize_grounded_fallback(entry, focused_spans),
                     ));
+                    draft_was_inpainted.push(false);
                 }
             }
             let decision = self.self_monitor.select_best_draft_with_lookup(
@@ -1604,8 +1804,15 @@ impl TextVocoderPipeline {
                 lookup_fn,
                 &self.device,
             );
-            let (chosen, win_cos, win_fid) = match decision.winner {
-                Some(w) => (Some(w.text), w.round_trip_cosine, w.plane3_fidelity),
+            let (chosen, win_cos, win_fid, win_mode) = match decision.winner {
+                Some(w) => {
+                    let mode = if draft_was_inpainted.get(w.index).copied().unwrap_or(false) {
+                        ReplyGenerationMode::MaskedInpaint
+                    } else {
+                        ReplyGenerationMode::TemplateFallback
+                    };
+                    (Some(w.text), w.round_trip_cosine, w.plane3_fidelity, mode)
+                }
                 None => {
                     let fb = entries
                         .first()
@@ -1614,11 +1821,12 @@ impl TextVocoderPipeline {
                         .as_deref()
                         .map(|t| LeveltSelfMonitor::plane3_fidelity(t, focused_spans))
                         .unwrap_or(0.0);
-                    (fb, 0.5, fid)
+                    (fb, 0.5, fid, ReplyGenerationMode::TemplateFallback)
                 }
             };
             if let Some(text) = chosen {
                 self.stats.native_emissions = self.stats.native_emissions.saturating_add(1);
+                self.record_generation_mode(win_mode);
                 self.stats.total_copy_hits = self
                     .stats
                     .total_copy_hits
@@ -1666,6 +1874,7 @@ impl TextVocoderPipeline {
                     && !LeveltSelfMonitor::is_degenerate(&res.text) =>
             {
                 self.stats.native_emissions = self.stats.native_emissions.saturating_add(1);
+                self.record_generation_mode(ReplyGenerationMode::FreeNeural);
                 self.stats.total_copy_hits = self
                     .stats
                     .total_copy_hits

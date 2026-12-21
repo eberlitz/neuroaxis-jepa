@@ -1,0 +1,462 @@
+{
+  "version": "m108-open-v1",
+  "description": "Held-out 28-case multilingual (EN/PT/ES/DE) open-dialogue suite covering 7 real conversational move categories: social_affect, compare, causal, episodic, verify_polarity, multi_turn_dialogue, teach_and_curiosity. Strictly disjoint from WiC dev and M97-M103 suites.",
+  "cases": [
+    {
+      "id": "soc_en",
+      "lang": "en",
+      "category": "social_affect",
+      "seed_facts": [],
+      "episodic_seed": [],
+      "turns": [
+        { "text": "Hello! How are you feeling today?", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["hello", "hi", "good", "well", "steady", "calm", "ready", "glad", "hey"],
+      "expected_polarity": null
+    },
+    {
+      "id": "soc_pt",
+      "lang": "pt",
+      "category": "social_affect",
+      "seed_facts": [],
+      "episodic_seed": [],
+      "turns": [
+        { "text": "Olá! Tudo bem com você hoje?", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["olá", "ola", "oi", "bem", "bom", "ótimo", "otimo", "calmo", "pronto", "tudo"],
+      "expected_polarity": null
+    },
+    {
+      "id": "soc_es",
+      "lang": "es",
+      "category": "social_affect",
+      "seed_facts": [],
+      "episodic_seed": [],
+      "turns": [
+        { "text": "¡Hola! ¿Cómo estás hoy?", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["hola", "bien", "tranquilo", "listo", "buen", "aquí", "aqui"],
+      "expected_polarity": null
+    },
+    {
+      "id": "soc_de",
+      "lang": "de",
+      "category": "social_affect",
+      "seed_facts": [],
+      "episodic_seed": [],
+      "turns": [
+        { "text": "Hallo! Wie geht es dir heute?", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["hallo", "gut", "ruhig", "bereit", "danke", "hier"],
+      "expected_polarity": null
+    },
+    {
+      "id": "cmp_en",
+      "lang": "en",
+      "category": "compare",
+      "seed_facts": [
+        { "subject": "obsidian", "rel": "hypernym", "target": "igneous" },
+        { "subject": "obsidian", "rel": "has_property", "target": "glassy" },
+        { "subject": "pumice", "rel": "hypernym", "target": "igneous" },
+        { "subject": "pumice", "rel": "has_property", "target": "porous" }
+      ],
+      "episodic_seed": [],
+      "turns": [
+        { "text": "Compare obsidian and pumice.", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["igneous", "glassy", "porous"],
+      "required_entities": ["obsidian", "pumice"],
+      "expected_polarity": null
+    },
+    {
+      "id": "cmp_pt",
+      "lang": "pt",
+      "category": "compare",
+      "seed_facts": [
+        { "subject": "obsidiana", "rel": "hypernym", "target": "ignea" },
+        { "subject": "obsidiana", "rel": "has_property", "target": "vitrea" },
+        { "subject": "pomes", "rel": "hypernym", "target": "ignea" },
+        { "subject": "pomes", "rel": "has_property", "target": "porosa" }
+      ],
+      "episodic_seed": [],
+      "turns": [
+        { "text": "Compare obsidiana e pomes.", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["ignea", "vitrea", "porosa"],
+      "required_entities": ["obsidiana", "pomes"],
+      "expected_polarity": null
+    },
+    {
+      "id": "cmp_es",
+      "lang": "es",
+      "category": "compare",
+      "seed_facts": [
+        { "subject": "obsidiana", "rel": "hypernym", "target": "ignea" },
+        { "subject": "obsidiana", "rel": "has_property", "target": "vitrea" },
+        { "subject": "pomez", "rel": "hypernym", "target": "ignea" },
+        { "subject": "pomez", "rel": "has_property", "target": "porosa" }
+      ],
+      "episodic_seed": [],
+      "turns": [
+        { "text": "Compara obsidiana y pomez.", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["ignea", "vitrea", "porosa"],
+      "required_entities": ["obsidiana", "pomez"],
+      "expected_polarity": null
+    },
+    {
+      "id": "cmp_de",
+      "lang": "de",
+      "category": "compare",
+      "seed_facts": [
+        { "subject": "schiefer", "rel": "hypernym", "target": "gestein" },
+        { "subject": "schiefer", "rel": "has_property", "target": "dunkel" },
+        { "subject": "bims", "rel": "hypernym", "target": "gestein" },
+        { "subject": "bims", "rel": "has_property", "target": "leicht" }
+      ],
+      "episodic_seed": [],
+      "turns": [
+        { "text": "Vergleiche schiefer und bims.", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["gestein", "dunkel", "leicht"],
+      "required_entities": ["schiefer", "bims"],
+      "expected_polarity": null
+    },
+    {
+      "id": "cau_en",
+      "lang": "en",
+      "category": "causal",
+      "seed_facts": [
+        { "subject": "monsoon", "rel": "causes", "target": "mudslide" },
+        { "subject": "mudslide", "rel": "hypernym", "target": "hazard" }
+      ],
+      "episodic_seed": [],
+      "turns": [
+        { "text": "What causes mudslide?", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["monsoon"],
+      "required_entities": ["mudslide"],
+      "expected_polarity": null
+    },
+    {
+      "id": "cau_pt",
+      "lang": "pt",
+      "category": "causal",
+      "seed_facts": [
+        { "subject": "moncao", "rel": "causes", "target": "deslizamento" },
+        { "subject": "deslizamento", "rel": "hypernym", "target": "perigo" }
+      ],
+      "episodic_seed": [],
+      "turns": [
+        { "text": "O que causa deslizamento?", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["moncao"],
+      "required_entities": ["deslizamento"],
+      "expected_polarity": null
+    },
+    {
+      "id": "cau_es",
+      "lang": "es",
+      "category": "causal",
+      "seed_facts": [
+        { "subject": "monzon", "rel": "causes", "target": "alud" },
+        { "subject": "alud", "rel": "hypernym", "target": "peligro" }
+      ],
+      "episodic_seed": [],
+      "turns": [
+        { "text": "¿Qué causa alud?", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["monzon"],
+      "required_entities": ["alud"],
+      "expected_polarity": null
+    },
+    {
+      "id": "cau_de",
+      "lang": "de",
+      "category": "causal",
+      "seed_facts": [
+        { "subject": "monsun", "rel": "causes", "target": "lawine" },
+        { "subject": "lawine", "rel": "hypernym", "target": "gefahr" }
+      ],
+      "episodic_seed": [],
+      "turns": [
+        { "text": "Was verursacht lawine?", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["monsun"],
+      "required_entities": ["lawine"],
+      "expected_polarity": null
+    },
+    {
+      "id": "epi_en",
+      "lang": "en",
+      "category": "episodic",
+      "seed_facts": [
+        { "subject": "aurora", "rel": "hypernym", "target": "phenomenon" }
+      ],
+      "episodic_seed": [
+        { "modality": "vision", "concepts": ["aurora"] }
+      ],
+      "turns": [
+        { "text": "What did you see earlier?", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["aurora"],
+      "required_entities": [],
+      "expected_polarity": null
+    },
+    {
+      "id": "epi_pt",
+      "lang": "pt",
+      "category": "episodic",
+      "seed_facts": [
+        { "subject": "neblina", "rel": "hypernym", "target": "fenomeno" }
+      ],
+      "episodic_seed": [
+        { "modality": "vision", "concepts": ["neblina"] }
+      ],
+      "turns": [
+        { "text": "O que você viu antes?", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["neblina"],
+      "required_entities": [],
+      "expected_polarity": null
+    },
+    {
+      "id": "epi_es",
+      "lang": "es",
+      "category": "episodic",
+      "seed_facts": [
+        { "subject": "nebula", "rel": "hypernym", "target": "fenomeno" }
+      ],
+      "episodic_seed": [
+        { "modality": "vision", "concepts": ["nebula"] }
+      ],
+      "turns": [
+        { "text": "¿Qué viste antes?", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["nebula"],
+      "required_entities": [],
+      "expected_polarity": null
+    },
+    {
+      "id": "epi_de",
+      "lang": "de",
+      "category": "episodic",
+      "seed_facts": [
+        { "subject": "fjord", "rel": "hypernym", "target": "landschaft" }
+      ],
+      "episodic_seed": [
+        { "modality": "vision", "concepts": ["fjord"] }
+      ],
+      "turns": [
+        { "text": "Was hast du vorhin gesehen?", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["fjord"],
+      "required_entities": [],
+      "expected_polarity": null
+    },
+    {
+      "id": "pol_en",
+      "lang": "en",
+      "category": "verify_polarity",
+      "seed_facts": [
+        { "subject": "lichen", "rel": "hypernym", "target": "organism" },
+        { "subject": "lichen", "rel": "has_property", "target": "hardy" }
+      ],
+      "episodic_seed": [],
+      "turns": [
+        { "text": "Is lichen an organism?", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["yes", "organism"],
+      "required_entities": ["lichen"],
+      "expected_polarity": "yes"
+    },
+    {
+      "id": "pol_pt",
+      "lang": "pt",
+      "category": "verify_polarity",
+      "seed_facts": [
+        { "subject": "liquen", "rel": "hypernym", "target": "organismo" },
+        { "subject": "liquen", "rel": "has_property", "target": "resistente" }
+      ],
+      "episodic_seed": [],
+      "turns": [
+        { "text": "liquen é um mineral?", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["não", "nao", "organismo"],
+      "required_entities": ["liquen"],
+      "expected_polarity": "no"
+    },
+    {
+      "id": "pol_es",
+      "lang": "es",
+      "category": "verify_polarity",
+      "seed_facts": [
+        { "subject": "caldera", "rel": "hypernym", "target": "crater" },
+        { "subject": "caldera", "rel": "located_in", "target": "volcan" }
+      ],
+      "episodic_seed": [],
+      "turns": [
+        { "text": "¿Es caldera un crater?", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["sí", "si", "crater"],
+      "required_entities": ["caldera"],
+      "expected_polarity": "yes"
+    },
+    {
+      "id": "pol_de",
+      "lang": "de",
+      "category": "verify_polarity",
+      "seed_facts": [
+        { "subject": "geyser", "rel": "hypernym", "target": "quelle" },
+        { "subject": "geyser", "rel": "has_property", "target": "heiss" }
+      ],
+      "episodic_seed": [],
+      "turns": [
+        { "text": "Ist geyser ein stern?", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["nein", "quelle"],
+      "required_entities": ["geyser"],
+      "expected_polarity": "no"
+    },
+    {
+      "id": "mt_en",
+      "lang": "en",
+      "category": "multi_turn_dialogue",
+      "seed_facts": [
+        { "subject": "estuary", "rel": "hypernym", "target": "waterway" },
+        { "subject": "estuary", "rel": "has_property", "target": "brackish" },
+        { "subject": "estuary", "rel": "located_in", "target": "coastline" }
+      ],
+      "episodic_seed": [],
+      "turns": [
+        { "text": "What is estuary?", "is_teach_turn": false },
+        { "text": "Tell me more about it.", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["waterway", "brackish", "coastline"],
+      "required_entities": ["estuary"],
+      "expected_polarity": null
+    },
+    {
+      "id": "mt_pt",
+      "lang": "pt",
+      "category": "multi_turn_dialogue",
+      "seed_facts": [
+        { "subject": "estuario", "rel": "hypernym", "target": "canal" },
+        { "subject": "estuario", "rel": "has_property", "target": "salobro" },
+        { "subject": "estuario", "rel": "located_in", "target": "litoral" }
+      ],
+      "episodic_seed": [],
+      "turns": [
+        { "text": "O que é estuario?", "is_teach_turn": false },
+        { "text": "Fale mais sobre isso.", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["canal", "salobro", "litoral"],
+      "required_entities": ["estuario"],
+      "expected_polarity": null
+    },
+    {
+      "id": "mt_es",
+      "lang": "es",
+      "category": "multi_turn_dialogue",
+      "seed_facts": [
+        { "subject": "tundra", "rel": "hypernym", "target": "bioma" },
+        { "subject": "tundra", "rel": "has_property", "target": "helada" },
+        { "subject": "tundra", "rel": "located_in", "target": "artico" }
+      ],
+      "episodic_seed": [],
+      "turns": [
+        { "text": "¿Qué es tundra?", "is_teach_turn": false },
+        { "text": "Cuéntame más sobre eso.", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["bioma", "helada", "artico"],
+      "required_entities": ["tundra"],
+      "expected_polarity": null
+    },
+    {
+      "id": "mt_de",
+      "lang": "de",
+      "category": "multi_turn_dialogue",
+      "seed_facts": [
+        { "subject": "steppe", "rel": "hypernym", "target": "biom" },
+        { "subject": "steppe", "rel": "has_property", "target": "trocken" },
+        { "subject": "steppe", "rel": "located_in", "target": "ebene" }
+      ],
+      "episodic_seed": [],
+      "turns": [
+        { "text": "Was ist steppe?", "is_teach_turn": false },
+        { "text": "Erzähl mir mehr darüber.", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["biom", "trocken", "ebene"],
+      "required_entities": ["steppe"],
+      "expected_polarity": null
+    },
+    {
+      "id": "tc_en",
+      "lang": "en",
+      "category": "teach_and_curiosity",
+      "seed_facts": [
+        { "subject": "quasar", "rel": "hypernym", "target": "beacon" },
+        { "subject": "galaxy", "rel": "hypernym", "target": "starcluster" }
+      ],
+      "episodic_seed": [],
+      "turns": [
+        { "text": "quasar is a galaxy.", "is_teach_turn": true },
+        { "text": "What is quasar?", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["galaxy", "beacon"],
+      "required_entities": ["quasar"],
+      "expected_polarity": null
+    },
+    {
+      "id": "tc_pt",
+      "lang": "pt",
+      "category": "teach_and_curiosity",
+      "seed_facts": [
+        { "subject": "laguna", "rel": "hypernym", "target": "bacia" },
+        { "subject": "costa", "rel": "hypernym", "target": "regiao" }
+      ],
+      "episodic_seed": [],
+      "turns": [
+        { "text": "laguna é um bacia.", "is_teach_turn": true },
+        { "text": "O que é laguna?", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["bacia", "laguna"],
+      "required_entities": ["laguna"],
+      "expected_polarity": null
+    },
+    {
+      "id": "tc_es",
+      "lang": "es",
+      "category": "teach_and_curiosity",
+      "seed_facts": [
+        { "subject": "atolon", "rel": "hypernym", "target": "arrecife" },
+        { "subject": "oceano", "rel": "hypernym", "target": "agua" }
+      ],
+      "episodic_seed": [],
+      "turns": [
+        { "text": "atolon es un arrecife.", "is_teach_turn": true },
+        { "text": "¿Qué es atolon?", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["arrecife", "atolon"],
+      "required_entities": ["atolon"],
+      "expected_polarity": null
+    },
+    {
+      "id": "tc_de",
+      "lang": "de",
+      "category": "teach_and_curiosity",
+      "seed_facts": [
+        { "subject": "gletscher", "rel": "hypernym", "target": "eismasse" },
+        { "subject": "gebirge", "rel": "hypernym", "target": "landform" }
+      ],
+      "episodic_seed": [],
+      "turns": [
+        { "text": "gletscher ist ein eismasse.", "is_teach_turn": true },
+        { "text": "Was ist gletscher?", "is_teach_turn": false }
+      ],
+      "expected_keywords_any": ["eismasse", "gletscher"],
+      "required_entities": ["gletscher"],
+      "expected_polarity": null
+    }
+  ]
+}

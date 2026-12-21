@@ -162,12 +162,15 @@ pub struct MemoryQaResult {
     pub grounded: bool,
 }
 
-fn strip_leading_article(s: &str, is_pt: bool) -> &str {
+fn strip_leading_article_for_lang<'a>(s: &'a str, lang: &str) -> &'a str {
     let trimmed = s.trim();
-    let prefixes: &[&str] = if is_pt {
-        &["um ", "uma ", "uns ", "umas ", "o ", "a ", "os ", "as "]
-    } else {
-        &["a ", "an ", "the "]
+    let prefixes: &[&str] = match lang {
+        "pt" => &["um ", "uma ", "uns ", "umas ", "o ", "a ", "os ", "as "],
+        "es" => &["un ", "una ", "unos ", "unas ", "el ", "la ", "los ", "las "],
+        "de" => &[
+            "einem ", "einen ", "einer ", "ein ", "eine ", "der ", "die ", "das ", "den ", "dem ",
+        ],
+        _ => &["a ", "an ", "the "],
     };
     for &p in prefixes {
         if let Some(rest) = trimmed.strip_prefix(p) {
@@ -175,6 +178,10 @@ fn strip_leading_article(s: &str, is_pt: bool) -> &str {
         }
     }
     trimmed
+}
+
+fn strip_leading_article(s: &str, is_pt: bool) -> &str {
+    strip_leading_article_for_lang(s, if is_pt { "pt" } else { "en" })
 }
 
 fn resolve_all_query_targets_with_topic(
@@ -313,6 +320,7 @@ pub fn parse_memory_query(
     let cleaned = norm
         .normalized
         .trim()
+        .trim_start_matches(['¿', '¡', ' ', '\t'])
         .trim_end_matches(['?', '!', '.', ' ', '\t'])
         .trim()
         .to_lowercase();
@@ -739,6 +747,10 @@ pub fn parse_memory_query(
         "what do you see earlier",
         "o que você viu",
         "o que voce viu",
+        "qué viste",
+        "que viste",
+        "was hast du vorhin gesehen",
+        "was hast du gesehen",
     ] {
         if cleaned == prefix || cleaned.starts_with(&format!("{prefix} ")) {
             return Some((
@@ -756,6 +768,12 @@ pub fn parse_memory_query(
         "o que voce ouviu",
         "o que você escutou",
         "o que voce escutou",
+        "qué escuchaste",
+        "que escuchaste",
+        "qué oíste",
+        "que oiste",
+        "was hast du gehört",
+        "was hast du gehort",
     ] {
         if cleaned == prefix || cleaned.starts_with(&format!("{prefix} ")) {
             return Some((
@@ -780,6 +798,9 @@ pub fn parse_memory_query(
         "o que voce lembra",
         "do que você lembra",
         "do que voce lembra",
+        "qué recuerdas",
+        "que recuerdas",
+        "woran erinnerst du dich",
     ] {
         if cleaned == prefix || cleaned.starts_with(&format!("{prefix} ")) {
             return Some((
@@ -828,7 +849,13 @@ pub fn parse_memory_query(
         "why is ",
         "why ",
         "o que causa ",
+        "o que provoca ",
         "por que ",
+        "qué causa ",
+        "que causa ",
+        "por qué ",
+        "was verursacht ",
+        "warum ",
     ] {
         if let Some(rest) = cleaned.strip_prefix(prefix) {
             let trimmed = rest
@@ -837,7 +864,7 @@ pub fn parse_memory_query(
                 .trim_end_matches(" occur")
                 .trim_end_matches(" fail")
                 .trim();
-            let surf = strip_leading_article(trimmed, detect_pt).to_string();
+            let surf = strip_leading_article_for_lang(trimmed, query_lang.as_str()).to_string();
             if !surf.is_empty() {
                 let target = resolve_query_target(memory, &query_lang, &surf);
                 return Some((
@@ -1012,9 +1039,11 @@ pub fn parse_memory_query(
                 for sep in [" a ", " an "] {
                     if let Some((raw_subj, raw_tgt)) = rest.split_once(sep) {
                         let subject_surface =
-                            strip_leading_article(raw_subj.trim(), detect_pt).to_string();
+                            strip_leading_article_for_lang(raw_subj.trim(), query_lang.as_str())
+                                .to_string();
                         let target_surface =
-                            strip_leading_article(raw_tgt.trim(), detect_pt).to_string();
+                            strip_leading_article_for_lang(raw_tgt.trim(), query_lang.as_str())
+                                .to_string();
                         if !subject_surface.is_empty() && !target_surface.is_empty() {
                             let subject =
                                 resolve_query_target(memory, &query_lang, &subject_surface);
@@ -1031,6 +1060,79 @@ pub fn parse_memory_query(
                             ));
                         }
                     }
+                }
+            }
+        }
+    }
+    // Multilingual polar Yes/No relation checks (`PT`, `ES`, `DE`, `M108`).
+    for (prefix, seps) in [
+        ("es ", &[" un ", " una "][..]),
+        ("ist ", &[" ein ", " eine ", " einen ", " einem "][..]),
+        ("é ", &[" um ", " uma "][..]),
+        ("e ", &[" um ", " uma "][..]),
+    ] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            for &sep in seps {
+                if let Some((raw_subj, raw_tgt)) = rest.split_once(sep) {
+                    let subject_surface =
+                        strip_leading_article_for_lang(raw_subj.trim(), query_lang.as_str())
+                            .to_string();
+                    let target_surface =
+                        strip_leading_article_for_lang(raw_tgt.trim(), query_lang.as_str())
+                            .to_string();
+                    if !subject_surface.is_empty() && !target_surface.is_empty() {
+                        let subject = resolve_query_target(memory, &query_lang, &subject_surface);
+                        if subject.is_none() {
+                            continue;
+                        }
+                        let target = resolve_query_target(memory, &query_lang, &target_surface);
+                        return Some((
+                            MemoryQueryKind::VerifyYesNoRelation {
+                                subject_surface,
+                                subject,
+                                target_surface,
+                                target,
+                            },
+                            query_lang,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if text.trim().ends_with('?') {
+        for sep in [" é um ", " é uma ", " e um ", " e uma ", " es un ", " es una ", " ist ein ", " ist eine "] {
+            if let Some((raw_subj, raw_tgt)) = cleaned.split_once(sep) {
+                let raw_subj_t = raw_subj.trim();
+                if [
+                    "o que", "que", "qué", "quais", "quem", "onde", "como", "por que", "por qué",
+                    "what", "who", "where", "how", "why", "was", "wer", "wo", "wie", "warum",
+                ]
+                .iter()
+                .any(|qw| raw_subj_t == *qw || raw_subj_t.starts_with(&format!("{qw} ")))
+                {
+                    continue;
+                }
+                let subject_surface =
+                    strip_leading_article_for_lang(raw_subj_t, query_lang.as_str()).to_string();
+                let target_surface =
+                    strip_leading_article_for_lang(raw_tgt.trim(), query_lang.as_str())
+                        .to_string();
+                if !subject_surface.is_empty() && !target_surface.is_empty() {
+                    let subject = resolve_query_target(memory, &query_lang, &subject_surface);
+                    if subject.is_none() {
+                        continue;
+                    }
+                    let target = resolve_query_target(memory, &query_lang, &target_surface);
+                    return Some((
+                        MemoryQueryKind::VerifyYesNoRelation {
+                            subject_surface,
+                            subject,
+                            target_surface,
+                            target,
+                        },
+                        query_lang,
+                    ));
                 }
             }
         }
@@ -1097,8 +1199,21 @@ pub fn parse_memory_query(
         }
     }
 
-    // 3b. Abstract reasoning & analogical queries (`M37`, backed by `AbstractReasoner`).
+    // 3b. Abstract reasoning, comparison & analogical queries (`M37`/`M108`).
     for (prefix, sep, suffix_opt) in [
+        ("compare ", " and ", None),
+        ("difference between ", " and ", None),
+        ("how do ", " and ", Some(" compare")),
+        ("compare ", " e ", None),
+        ("diferença entre ", " e ", None),
+        ("diferenca entre ", " e ", None),
+        ("compara ", " y ", None),
+        ("diferencia entre ", " y ", None),
+        ("cómo se relacionan ", " y ", None),
+        ("como se relacionan ", " y ", None),
+        ("vergleiche ", " und ", None),
+        ("unterschied zwischen ", " und ", None),
+        ("wie unterscheiden sich ", " und ", None),
         ("how are ", " and ", Some(" connected")),
         ("how are ", " and ", Some(" related")),
         ("how is ", " related to ", None),
@@ -1113,8 +1228,12 @@ pub fn parse_memory_query(
             };
             if let Some(body) = trimmed_rest {
                 if let Some((raw_a, raw_b)) = body.split_once(sep) {
-                    let a_surface = strip_leading_article(raw_a.trim(), detect_pt).to_string();
-                    let b_surface = strip_leading_article(raw_b.trim(), detect_pt).to_string();
+                    let a_surface =
+                        strip_leading_article_for_lang(raw_a.trim(), query_lang.as_str())
+                            .to_string();
+                    let b_surface =
+                        strip_leading_article_for_lang(raw_b.trim(), query_lang.as_str())
+                            .to_string();
                     if !a_surface.is_empty() && !b_surface.is_empty() {
                         let a = resolve_query_target(memory, &query_lang, &a_surface);
                         let b = resolve_query_target(memory, &query_lang, &b_surface);
@@ -1181,11 +1300,24 @@ pub fn parse_memory_query(
         "o que são ",
         "o que sao ",
         "defina ",
+        "qué es ",
+        "que es ",
+        "qué son ",
+        "que son ",
+        "was ist ",
+        "was sind ",
     ] {
         if let Some(rest) = cleaned.strip_prefix(prefix) {
-            let surf = strip_leading_article(rest, detect_pt).to_string();
+            let surf = strip_leading_article_for_lang(rest, query_lang.as_str()).to_string();
             if !surf.is_empty() {
                 let target = resolve_query_target(memory, &query_lang, &surf);
+                let is_l3_def = matches!(
+                    prefix,
+                    "qué es " | "que es " | "qué son " | "que son " | "was ist " | "was sind "
+                );
+                if is_l3_def && target.is_none() {
+                    return None;
+                }
                 return Some((
                     MemoryQueryKind::DefineConcept {
                         surface: surf,
@@ -1644,11 +1776,17 @@ fn answer_recall_episodic(
         };
     }
 
+    let lang_code = lang.as_str();
+    let is_pt = lang_code == "pt";
+    let is_es = lang_code == "es";
+    let is_de = lang_code == "de";
     let formatted: Vec<String> = recalled_items
         .iter()
         .map(|(_, lbl, ep)| {
-            if is_pt {
+            if is_pt || is_es {
                 format!("{lbl} (época {ep})")
+            } else if is_de {
+                format!("{lbl} (Epoche {ep})")
             } else {
                 format!("{lbl} (epoch {ep})")
             }
@@ -1659,6 +1797,10 @@ fn answer_recall_episodic(
         Some("vision") => {
             if is_pt {
                 format!("vi recentemente: {}.", formatted.join(", "))
+            } else if is_es {
+                format!("antes vi: {}.", formatted.join(", "))
+            } else if is_de {
+                format!("vorhin habe ich gesehen: {}.", formatted.join(", "))
             } else {
                 format!("earlier I saw: {}.", formatted.join(", "))
             }
@@ -1666,6 +1808,10 @@ fn answer_recall_episodic(
         Some("audio") => {
             if is_pt {
                 format!("ouvi recentemente: {}.", formatted.join(", "))
+            } else if is_es {
+                format!("antes escuché: {}.", formatted.join(", "))
+            } else if is_de {
+                format!("vorhin habe ich gehört: {}.", formatted.join(", "))
             } else {
                 format!("earlier I heard: {}.", formatted.join(", "))
             }
@@ -1673,6 +1819,10 @@ fn answer_recall_episodic(
         _ => {
             if is_pt {
                 format!("lembro-me recentemente de: {}.", formatted.join(", "))
+            } else if is_es {
+                format!("recuerdo recientemente: {}.", formatted.join(", "))
+            } else if is_de {
+                format!("ich erinnere mich an: {}.", formatted.join(", "))
             } else {
                 format!("I remember experiencing: {}.", formatted.join(", "))
             }
@@ -1739,6 +1889,17 @@ fn answer_typed_chain_query(
     }
 
     if fragments.is_empty() && allow_incoming_causes {
+        let lang_code = lang.as_str();
+        let cause_verb = |rel: SemanticRelationKind| -> &'static str {
+            match (lang_code, rel) {
+                ("pt", _) => rel.label_pt(),
+                ("es", SemanticRelationKind::Causes) => "causa",
+                ("es", SemanticRelationKind::DependsOn) => "depende de",
+                ("de", SemanticRelationKind::Causes) => "verursacht",
+                ("de", SemanticRelationKind::DependsOn) => "hängt ab von",
+                _ => rel.label_en(),
+            }
+        };
         let incoming = memory.incoming_typed_relations_for(
             cid,
             &[SemanticRelationKind::Causes, SemanticRelationKind::DependsOn],
@@ -1746,7 +1907,7 @@ fn answer_typed_chain_query(
         if let Some(&(cause_cid, rel, _)) = incoming.first() {
             let cause_lbl = clean_label(&memory.label_for(cause_cid, lang));
             active_concepts.push((cause_cid, 0.90));
-            let pred = if is_pt { rel.label_pt() } else { rel.label_en() };
+            let pred = cause_verb(rel);
             fragments.push(format!("{cause_lbl} {pred} {subj_lbl}"));
             let upstream = memory.incoming_typed_relations_for(
                 cause_cid,
@@ -1755,7 +1916,7 @@ fn answer_typed_chain_query(
             if let Some(&(root_cid, root_rel, _)) = upstream.first() {
                 let root_lbl = clean_label(&memory.label_for(root_cid, lang));
                 active_concepts.push((root_cid, 0.78));
-                let rpred = if is_pt { root_rel.label_pt() } else { root_rel.label_en() };
+                let rpred = cause_verb(root_rel);
                 fragments.push(format!("{root_lbl} {rpred} {cause_lbl}"));
             }
         }
@@ -2662,6 +2823,100 @@ fn answer_connect_concepts(
     };
     let ca = memory.canonical_id(raw_a);
     let cb = memory.canonical_id(raw_b);
+    let lang_code = lang.as_str();
+    let collect_rels = |cid: ConceptId| -> Vec<(SemanticRelationKind, ConceptId, String)> {
+        let mut out = Vec::new();
+        for r in memory.all_relations_for(cid) {
+            if !r.is_confirmed() || memory.canonical_id(r.subject) != cid {
+                continue;
+            }
+            if !matches!(
+                r.relation,
+                SemanticRelationKind::Hypernym
+                    | SemanticRelationKind::HasProperty
+                    | SemanticRelationKind::LocatedIn
+                    | SemanticRelationKind::UsedFor
+                    | SemanticRelationKind::PartOf
+            ) {
+                continue;
+            }
+            let tid = memory.canonical_id(r.target);
+            if tid == cid {
+                continue;
+            }
+            let lbl = clean_label(&memory.label_for(tid, lang));
+            if !lbl.is_empty() && !out.iter().any(|(_, id, _)| *id == tid) {
+                out.push((r.relation, tid, lbl));
+            }
+        }
+        out
+    };
+    let rels_a = collect_rels(ca);
+    let rels_b = collect_rels(cb);
+    let mut shared: Vec<(ConceptId, String)> = Vec::new();
+    let mut only_a: Vec<(ConceptId, String)> = Vec::new();
+    let mut only_b: Vec<(ConceptId, String)> = Vec::new();
+    for (rel_a, tid_a, lbl_a) in &rels_a {
+        if rels_b.iter().any(|(rel_b, tid_b, _)| tid_b == tid_a && rel_b == rel_a) {
+            shared.push((*tid_a, lbl_a.clone()));
+        } else {
+            only_a.push((*tid_a, lbl_a.clone()));
+        }
+    }
+    for (rel_b, tid_b, lbl_b) in &rels_b {
+        if !rels_a.iter().any(|(rel_a, tid_a, _)| tid_a == tid_b && rel_a == rel_b) {
+            only_b.push((*tid_b, lbl_b.clone()));
+        }
+    }
+    if !shared.is_empty() || !only_a.is_empty() || !only_b.is_empty() {
+        let a_lbl = clean_label(&memory.label_for(ca, lang));
+        let b_lbl = clean_label(&memory.label_for(cb, lang));
+        let mut active = vec![(ca, 1.0), (cb, 0.95)];
+        for &(tid, _) in shared.iter().chain(only_a.iter()).chain(only_b.iter()).take(6) {
+            if !active.iter().any(|(c, _)| *c == tid) {
+                active.push((tid, 0.80));
+            }
+        }
+        let mut clauses = Vec::new();
+        if !shared.is_empty() {
+            let s_txt = shared.iter().take(2).map(|(_, l)| l.as_str()).collect::<Vec<_>>().join(", ");
+            clauses.push(match lang_code {
+                "pt" => format!("{a_lbl} e {b_lbl} compartilham {s_txt}"),
+                "es" => format!("{a_lbl} y {b_lbl} comparten {s_txt}"),
+                "de" => format!("{a_lbl} und {b_lbl} teilen {s_txt}"),
+                _ => format!("both {a_lbl} and {b_lbl} share {s_txt}"),
+            });
+        }
+        if !only_a.is_empty() || !only_b.is_empty() {
+            let a_txt = only_a.iter().take(2).map(|(_, l)| l.as_str()).collect::<Vec<_>>().join(", ");
+            let b_txt = only_b.iter().take(2).map(|(_, l)| l.as_str()).collect::<Vec<_>>().join(", ");
+            let diff = match (lang_code, a_txt.is_empty(), b_txt.is_empty()) {
+                ("pt", false, false) => format!("{a_lbl} é {a_txt}, enquanto {b_lbl} é {b_txt}"),
+                ("es", false, false) => format!("{a_lbl} es {a_txt}, mientras que {b_lbl} es {b_txt}"),
+                ("de", false, false) => format!("{a_lbl} ist {a_txt}, während {b_lbl} {b_txt} ist"),
+                (_, false, false) => format!("{a_lbl} is {a_txt}, while {b_lbl} is {b_txt}"),
+                ("pt", false, true) => format!("{a_lbl} é {a_txt}"),
+                ("es", false, true) => format!("{a_lbl} es {a_txt}"),
+                ("de", false, true) => format!("{a_lbl} ist {a_txt}"),
+                (_, false, true) => format!("{a_lbl} is {a_txt}"),
+                ("pt", true, false) => format!("{b_lbl} é {b_txt}"),
+                ("es", true, false) => format!("{b_lbl} es {b_txt}"),
+                ("de", true, false) => format!("{b_lbl} ist {b_txt}"),
+                (_, true, false) => format!("{b_lbl} is {b_txt}"),
+                _ => String::new(),
+            };
+            if !diff.is_empty() {
+                clauses.push(diff);
+            }
+        }
+        return MemoryQaResult {
+            kind,
+            answer: format!("{}.", clauses.join("; ")),
+            active_concepts: active,
+            target_concept: Some(ca),
+            grounded: true,
+        };
+    }
     let chain = crate::reasoning::AbstractReasoner::infer_transitive_path(memory, ca, cb, 4, lang)
         .or_else(|| {
             crate::reasoning::AbstractReasoner::infer_transitive_path(memory, cb, ca, 4, lang)
@@ -3274,48 +3529,70 @@ fn answer_verify_yes_no_relation(
     target_surface: &str,
     target: Option<ConceptId>,
 ) -> MemoryQaResult {
-    let is_pt = lang.as_str() == "pt";
+    let lang_code = lang.as_str();
+    let is_pt = lang_code == "pt";
     let kind = MemoryQueryKind::VerifyYesNoRelation {
         subject_surface: subject_surface.to_string(),
         subject,
         target_surface: target_surface.to_string(),
         target,
     };
-    let (Some(s_cid), Some(t_cid)) = (subject, target) else {
+    let Some(s_cid_raw) = subject else {
         return MemoryQaResult {
             kind,
-            answer: if is_pt {
-                format!("não tenho evidência se '{subject_surface}' é '{target_surface}'.")
-            } else {
-                format!("I do not have grounded evidence whether '{subject_surface}' is '{target_surface}'.")
+            answer: match lang_code {
+                "pt" => format!("não tenho evidência se '{subject_surface}' é '{target_surface}'."),
+                "es" => format!("no tengo evidencia de si '{subject_surface}' es '{target_surface}'."),
+                "de" => format!("ich habe keinen Beleg, ob '{subject_surface}' ein '{target_surface}' ist."),
+                _ => format!("I do not have grounded evidence whether '{subject_surface}' is '{target_surface}'."),
             },
             active_concepts: Vec::new(),
-            target_concept: subject,
+            target_concept: None,
             grounded: false,
         };
     };
+    let s_cid = memory.canonical_id(s_cid_raw);
     let s_lbl = clean_label(&memory.label_for(s_cid, lang));
-    let t_lbl = clean_label(&memory.label_for(t_cid, lang));
-    let verdict = AbstractReasoner::test_hypothesis(
-        memory,
-        s_cid,
-        SemanticRelationKind::Hypernym,
-        t_cid,
-        4,
-        lang,
-    );
-    if matches!(verdict, HypothesisVerdict::Supported { .. }) {
-        return MemoryQaResult {
-            kind,
-            answer: if is_pt {
-                format!("sim, {s_lbl} é um(a) {t_lbl}.")
-            } else {
-                format!("yes, {s_lbl} is a {t_lbl}.")
-            },
-            active_concepts: vec![(s_cid, 1.0), (t_cid, 0.90)],
-            target_concept: Some(s_cid),
-            grounded: true,
-        };
+    if let Some(t_cid_raw) = target {
+        let t_cid = memory.canonical_id(t_cid_raw);
+        let t_lbl = clean_label(&memory.label_for(t_cid, lang));
+        let direct_match = memory.all_relations_for(s_cid).into_iter().any(|r| {
+            r.is_confirmed()
+                && memory.canonical_id(r.subject) == s_cid
+                && memory.canonical_id(r.target) == t_cid
+                && r.weight >= 0.25
+                && matches!(
+                    r.relation,
+                    SemanticRelationKind::Hypernym
+                        | SemanticRelationKind::HasProperty
+                        | SemanticRelationKind::LocatedIn
+                        | SemanticRelationKind::UsedFor
+                        | SemanticRelationKind::PartOf
+                        | SemanticRelationKind::Causes
+                )
+        });
+        let verdict = AbstractReasoner::test_hypothesis(
+            memory,
+            s_cid,
+            SemanticRelationKind::Hypernym,
+            t_cid,
+            4,
+            lang,
+        );
+        if direct_match || matches!(verdict, HypothesisVerdict::Supported { .. }) {
+            return MemoryQaResult {
+                kind,
+                answer: match lang_code {
+                    "pt" => format!("sim, {s_lbl} é um(a) {t_lbl}."),
+                    "es" => format!("sí, {s_lbl} es un(a) {t_lbl}."),
+                    "de" => format!("ja, {s_lbl} ist ein {t_lbl}."),
+                    _ => format!("yes, {s_lbl} is a {t_lbl}."),
+                },
+                active_concepts: vec![(s_cid, 1.0), (t_cid, 0.90)],
+                target_concept: Some(s_cid),
+                grounded: true,
+            };
+        }
     }
     if let Some(other_hyp) = memory
         .all_relations_for(s_cid)
@@ -3330,16 +3607,20 @@ fn answer_verify_yes_no_relation(
         let o_lbl = clean_label(&memory.label_for(other_hyp, lang));
         return MemoryQaResult {
             kind,
-            answer: if is_pt {
-                format!("não, {s_lbl} é um(a) {o_lbl}.")
-            } else {
-                format!("no, {s_lbl} is a {o_lbl} (not {t_lbl}).")
+            answer: match lang_code {
+                "pt" => format!("não, {s_lbl} é um(a) {o_lbl} (não {target_surface})."),
+                "es" => format!("no, {s_lbl} es un(a) {o_lbl} (no {target_surface})."),
+                "de" => format!("nein, {s_lbl} ist ein {o_lbl} (nicht {target_surface})."),
+                _ => format!("no, {s_lbl} is a {o_lbl} (not {target_surface})."),
             },
             active_concepts: vec![(s_cid, 1.0), (other_hyp, 0.85)],
             target_concept: Some(s_cid),
             grounded: true,
         };
     }
+    let t_lbl = target
+        .map(|t| clean_label(&memory.label_for(memory.canonical_id(t), lang)))
+        .unwrap_or_else(|| target_surface.to_string());
     MemoryQaResult {
         kind,
         answer: if is_pt {

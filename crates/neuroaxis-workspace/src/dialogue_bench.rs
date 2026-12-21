@@ -125,13 +125,13 @@ pub struct DialogueBenchReport {
 }
 
 fn parse_rel_kind(s: &str) -> SemanticRelationKind {
-    match s {
-        "Hypernym" => SemanticRelationKind::Hypernym,
-        "PartOf" => SemanticRelationKind::PartOf,
-        "LocatedIn" => SemanticRelationKind::LocatedIn,
-        "Causes" => SemanticRelationKind::Causes,
-        "UsedFor" => SemanticRelationKind::UsedFor,
-        "HasProperty" => SemanticRelationKind::HasProperty,
+    match s.to_ascii_lowercase().replace('_', "").as_str() {
+        "hypernym" => SemanticRelationKind::Hypernym,
+        "partof" => SemanticRelationKind::PartOf,
+        "locatedin" => SemanticRelationKind::LocatedIn,
+        "causes" => SemanticRelationKind::Causes,
+        "usedfor" => SemanticRelationKind::UsedFor,
+        "hasproperty" => SemanticRelationKind::HasProperty,
         _ => SemanticRelationKind::Associated,
     }
 }
@@ -3375,6 +3375,7 @@ pub(crate) fn dialogue_eval_dedup_terms() -> (
         EMBEDDED_SOAK_SUITE_JSON,
         EMBEDDED_SENSE_SUITE_JSON,
         EMBEDDED_MULTIPROP_SUITE_JSON,
+        EMBEDDED_OPEN_DIALOGUE_SUITE_JSON,
     ] {
         let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) else {
             continue;
@@ -4115,5 +4116,768 @@ mod m103_multiprop_tests {
             suite.cases.iter().filter(|c| c.single_fact_control).count(),
             4
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M108: Honest Open-Dialogue Benchmark (`bench dialogue --open-dialogue`)
+// ---------------------------------------------------------------------------
+
+const EMBEDDED_OPEN_DIALOGUE_SUITE_JSON: &str = include_str!("dialogue_open_suite.json");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenDialogueSeedFact {
+    pub subject: String,
+    pub rel: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenDialogueEpisodicSeed {
+    pub modality: String,
+    pub concepts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenDialogueTurn {
+    pub text: String,
+    #[serde(default)]
+    pub is_teach_turn: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenDialogueCase {
+    pub id: String,
+    pub lang: String,
+    pub category: String,
+    #[serde(default)]
+    pub seed_facts: Vec<OpenDialogueSeedFact>,
+    #[serde(default)]
+    pub episodic_seed: Vec<OpenDialogueEpisodicSeed>,
+    pub turns: Vec<OpenDialogueTurn>,
+    #[serde(default)]
+    pub expected_keywords_any: Vec<String>,
+    #[serde(default)]
+    pub required_entities: Vec<String>,
+    #[serde(default)]
+    pub expected_polarity: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenDialogueSuite {
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    pub cases: Vec<OpenDialogueCase>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OpenDialogueCategoryStats {
+    pub total: usize,
+    pub move_appropriate: usize,
+    pub grounded_ok: usize,
+    pub hallucinations: usize,
+    pub spurious_mints: usize,
+    pub free_neural_turns: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OpenDialogueLangStats {
+    pub total: usize,
+    pub move_appropriate: usize,
+    pub grounded_ok: usize,
+    pub hallucinations: usize,
+    pub spurious_mints: usize,
+    pub free_neural_turns: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenDialogueSample {
+    pub id: String,
+    pub lang: String,
+    pub category: String,
+    pub turns_text: Vec<String>,
+    pub replies: Vec<String>,
+    pub modes: Vec<String>,
+    pub move_appropriate: bool,
+    pub grounded: bool,
+    pub hallucinated: bool,
+    pub spurious_mints: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenDialogueBenchReport {
+    pub mode: String,
+    pub suite_version: String,
+    pub case_count: usize,
+    pub turn_count: usize,
+    pub move_appropriateness_rate: f32,
+    pub grounding_fidelity: f32,
+    pub hallucination_count: usize,
+    pub spurious_concept_mint_count: usize,
+    pub free_gen_turn_rate: f32,
+    pub template_prefix_repetition_rate: f32,
+    pub mode_counts: BTreeMap<String, usize>,
+    pub mean_turn_latency_ms: f32,
+    pub p95_turn_latency_ms: f32,
+    pub disjoint_from_wic_dev: bool,
+    pub disjoint_from_prior_suites: bool,
+    pub by_category: BTreeMap<String, OpenDialogueCategoryStats>,
+    pub by_lang: BTreeMap<String, OpenDialogueLangStats>,
+    pub samples: Vec<OpenDialogueSample>,
+}
+
+fn check_open_dialogue_suite_disjoint(
+    suite: &OpenDialogueSuite,
+    data_root: &Path,
+) -> (bool, bool, Vec<String>) {
+    let mut probe_lemmas: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for c in &suite.cases {
+        for f in &c.seed_facts {
+            probe_lemmas.insert(normalize_token(&f.subject));
+            probe_lemmas.insert(normalize_token(&f.target));
+        }
+        for ep in &c.episodic_seed {
+            for concept in &ep.concepts {
+                probe_lemmas.insert(normalize_token(concept));
+            }
+        }
+    }
+    probe_lemmas.retain(|s| !s.is_empty());
+
+    let mut overlaps = Vec::new();
+    let mut disj_wic = true;
+    let wic_path = data_root.join("eval").join("wic").join("dev.data.txt");
+    if let Ok(raw) = fs::read_to_string(&wic_path) {
+        for line in raw.lines() {
+            if let Some(lemma) = line.split('\t').next() {
+                let norm = normalize_token(lemma);
+                if probe_lemmas.contains(&norm) {
+                    disj_wic = false;
+                    overlaps.push(format!("wic:{norm}"));
+                }
+            }
+        }
+    }
+
+    let mut prior_tokens: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for json_str in [
+        EMBEDDED_DIALOGUE_SUITE_JSON,
+        EMBEDDED_NOISY_SUITE_JSON,
+        EMBEDDED_BROCA_SUITE_JSON,
+        EMBEDDED_SOAK_SUITE_JSON,
+        EMBEDDED_SENSE_SUITE_JSON,
+        EMBEDDED_MULTIPROP_SUITE_JSON,
+    ] {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) {
+            if let Some(arr) = val.get("dialogues").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(facts) = item.get("setup_facts").and_then(|v| v.as_array()) {
+                        for f in facts {
+                            for k in ["subject", "object", "target"] {
+                                if let Some(s) = f.get(k).and_then(|v| v.as_str()) {
+                                    prior_tokens.insert(normalize_token(s));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(arr) = val.get("cases").and_then(|v| v.as_array()) {
+                for item in arr {
+                    for k in [
+                        "subject",
+                        "homograph",
+                        "expected_sense_label",
+                        "distractor_sense_label",
+                    ] {
+                        if let Some(s) = item.get(k).and_then(|v| v.as_str()) {
+                            prior_tokens.insert(normalize_token(s));
+                        }
+                    }
+                    if let Some(facts) = item.get("facts").and_then(|v| v.as_array()) {
+                        for f in facts {
+                            if let Some(t) = f.get("target").and_then(|v| v.as_str()) {
+                                prior_tokens.insert(normalize_token(t));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(arr) = val.get("seed_facts").and_then(|v| v.as_array()) {
+                for f in arr {
+                    for k in ["subject", "object", "target"] {
+                        if let Some(s) = f.get(k).and_then(|v| v.as_str()) {
+                            prior_tokens.insert(normalize_token(s));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut disj_prior = true;
+    for tok in &probe_lemmas {
+        if prior_tokens.contains(tok) {
+            disj_prior = false;
+            overlaps.push(format!("prior:{tok}"));
+        }
+    }
+    (disj_wic, disj_prior, overlaps)
+}
+
+fn ensure_open_concept(
+    mem: &mut AssociativeMemory,
+    ids: &mut BTreeMap<String, ConceptId>,
+    lang: &LanguageTag,
+    surface: &str,
+    pos: PartOfSpeech,
+    base: u64,
+    dim: usize,
+) -> Result<ConceptId, String> {
+    let norm = normalize_token(surface);
+    if let Some(&cid) = ids.get(&norm) {
+        return Ok(cid);
+    }
+    let idx = ids.len() as u64 + 1;
+    let emb = deterministic_unit_vec(base.wrapping_add(idx * 313), dim);
+    let cid = mem
+        .insert_concept(
+            SemanticCategory::PhysicalObject,
+            pos,
+            Some(format!("Open {surface}")),
+            emb,
+            None,
+            0,
+        )
+        .map_err(|e| format!("insert_concept({surface}) failed: {e}"))?;
+    mem.bind_lexeme_hebbian(&norm, lang.clone(), cid, 0.95);
+    mem.set_canonical_label(cid, lang.clone(), &norm);
+    ids.insert(norm, cid);
+    Ok(cid)
+}
+
+fn seed_open_dialogue_case_engine(
+    case: &OpenDialogueCase,
+    idx: usize,
+    ckpt_dir: &Path,
+    device: &Device,
+) -> Result<CognitiveEngine, String> {
+    let dim = 512usize;
+    let lang = LanguageTag::new(&case.lang);
+    let base = (idx as u64 + 1).wrapping_mul(21_107);
+    let mut mem = AssociativeMemory::new(dim);
+    let mut ids: BTreeMap<String, ConceptId> = BTreeMap::new();
+
+    for f in &case.seed_facts {
+        let rel = parse_rel_kind(&f.rel);
+        let subj_id = ensure_open_concept(
+            &mut mem,
+            &mut ids,
+            &lang,
+            &f.subject,
+            PartOfSpeech::Noun,
+            base,
+            dim,
+        )?;
+        let tgt_pos = if rel == SemanticRelationKind::HasProperty {
+            PartOfSpeech::Adjective
+        } else {
+            PartOfSpeech::Noun
+        };
+        let tgt_id = ensure_open_concept(&mut mem, &mut ids, &lang, &f.target, tgt_pos, base, dim)?;
+        mem.learn_relation_with_source_status(
+            subj_id,
+            rel,
+            tgt_id,
+            0.92,
+            0,
+            RelationSource::HumanDirect,
+        );
+    }
+
+    for ep in &case.episodic_seed {
+        let mut active = Vec::new();
+        for c_name in &ep.concepts {
+            let cid = ensure_open_concept(
+                &mut mem,
+                &mut ids,
+                &lang,
+                c_name,
+                PartOfSpeech::Noun,
+                base,
+                dim,
+            )?;
+            active.push((cid, 0.95f32));
+        }
+        let mod_id = match ep.modality.as_str() {
+            "audio" => neuroaxis_core::ModalityId::audio(),
+            _ => neuroaxis_core::ModalityId::vision(),
+        };
+        let state_vec = active
+            .first()
+            .and_then(|&(cid, _)| mem.concept_embedding(cid).map(|v| v.to_vec()))
+            .unwrap_or_else(|| deterministic_unit_vec(base + 999, dim));
+        mem.store_episodic_trace_with_modalities(
+            state_vec,
+            active,
+            0.1,
+            1,
+            vec![mod_id],
+        );
+    }
+
+    crate::session::build_configured_engine_from_dir(mem, ckpt_dir, None, false, device.clone())
+        .map_err(|e| format!("open-dialogue engine init failed: {e}"))
+}
+
+fn reply_has_polarity(reply_lc: &str, expected: &str, lang: &str) -> bool {
+    let toks: Vec<&str> = reply_lc
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    match (expected, lang) {
+        ("yes", "en") => toks.contains(&"yes"),
+        ("yes", "pt") => toks.contains(&"sim"),
+        ("yes", "es") => toks.contains(&"sí") || toks.contains(&"si"),
+        ("yes", "de") => toks.contains(&"ja"),
+        ("no", "en") => toks.contains(&"no") || toks.contains(&"not"),
+        ("no", "pt") => toks.contains(&"não") || toks.contains(&"nao"),
+        ("no", "es") => toks.contains(&"no"),
+        ("no", "de") => toks.contains(&"nein") || toks.contains(&"nicht"),
+        _ => false,
+    }
+}
+
+fn is_canned_infobox_prefix(reply_lc: &str) -> bool {
+    [
+        "in memory,",
+        "na memória,",
+        "na memoria,",
+        "en memoria,",
+        "im gedächtnis,",
+        "im gedachtnis,",
+        "specifically,",
+        "especificamente,",
+        "específicamente,",
+        "insbesondere,",
+        "in other words,",
+        "from the previous turn,",
+        "do turno anterior,",
+    ]
+    .iter()
+    .any(|p| reply_lc.trim_start().starts_with(p))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_open_dialogue_bench(
+    baseline: bool,
+    vocoder_path: Option<&Path>,
+    adapters_dir: Option<&Path>,
+    bank_path: Option<&Path>,
+    suite_path: Option<&Path>,
+    data_root: &Path,
+) -> Result<OpenDialogueBenchReport, String> {
+    let raw = if let Some(p) = suite_path {
+        fs::read_to_string(p)
+            .map_err(|e| format!("failed to read open-dialogue suite {}: {e}", p.display()))?
+    } else {
+        EMBEDDED_OPEN_DIALOGUE_SUITE_JSON.to_string()
+    };
+    let suite: OpenDialogueSuite =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid open-dialogue suite JSON: {e}"))?;
+    let (disj_wic, disj_prior, _overlaps) = check_open_dialogue_suite_disjoint(&suite, data_root);
+    let device = Device::flex();
+    let ckpt_dir = data_root.join("checkpoints");
+
+    let cfg = crate::vocoder_pipeline::TextVocoderPipelineConfig {
+        max_discourse_blocks: 3,
+        ..Default::default()
+    };
+    let mut pipeline = if let Some(vp) = vocoder_path {
+        crate::vocoder_pipeline::TextVocoderPipeline::load_from_paths(
+            cfg,
+            vp,
+            &ckpt_dir,
+            512,
+            device.clone(),
+        )
+        .map_err(|e| format!("TextVocoderPipeline load {}: {e}", vp.display()))?
+    } else {
+        crate::vocoder_pipeline::TextVocoderPipeline::load_from_dir(
+            cfg,
+            &ckpt_dir,
+            512,
+            device.clone(),
+        )
+        .map_err(|e| format!("TextVocoderPipeline load: {e}"))?
+    };
+    if let Some(dir) = adapters_dir {
+        pipeline.set_adapters_dir(dir);
+    }
+    pipeline.warmup();
+    let _ = bank_path;
+
+    let mut turn_count = 0usize;
+    let mut move_appropriate_total = 0usize;
+    let mut grounded_total = 0usize;
+    let mut hallucination_count = 0usize;
+    let mut spurious_concept_mint_count = 0usize;
+    let mut free_gen_turns = 0usize;
+    let mut mode_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut latencies_ms: Vec<f32> = Vec::new();
+    let mut reply_openings: BTreeMap<String, usize> = BTreeMap::new();
+    let mut all_final_replies_lc: Vec<String> = Vec::new();
+    let mut by_category: BTreeMap<String, OpenDialogueCategoryStats> = BTreeMap::new();
+    let mut by_lang: BTreeMap<String, OpenDialogueLangStats> = BTreeMap::new();
+    let mut samples: Vec<OpenDialogueSample> = Vec::with_capacity(suite.cases.len());
+
+    for (idx, case) in suite.cases.iter().enumerate() {
+        let mut engine = seed_open_dialogue_case_engine(case, idx, &ckpt_dir, &device)?;
+        let lang = LanguageTag::new(&case.lang);
+        let mut replies = Vec::with_capacity(case.turns.len());
+        let mut modes = Vec::with_capacity(case.turns.len());
+        let mut turns_text = Vec::with_capacity(case.turns.len());
+        let mut case_spurious = 0usize;
+
+        for turn in &case.turns {
+            let before_concepts = engine.memory().concept_count();
+            let t0 = Instant::now();
+            let telemetry = engine
+                .step_with_source(
+                    SensoryInput::Utterance {
+                        lang: lang.clone(),
+                        text: turn.text.clone(),
+                    },
+                    RelationSource::HumanDirect,
+                )
+                .map_err(|e| format!("open-dialogue case {} step failed: {e}", case.id))?;
+            let after_concepts = engine.memory().concept_count();
+            if !turn.is_teach_turn && after_concepts > before_concepts {
+                case_spurious += after_concepts - before_concepts;
+            }
+            let ctx_state = engine.context_state().to_vec();
+            let thought = neuroaxis_core::ThoughtState {
+                epoch: telemetry.epoch,
+                elapsed_ms: 0,
+                step_latency_ms: 0.0,
+                preferred_lang: lang.clone(),
+                is_idle: false,
+                idle_streak: 0,
+                sleep_cycles: engine.sleep_cycles(),
+                context_state: ctx_state,
+                telemetry,
+                memory_stats: neuroaxis_core::RuntimeMemoryStats::default(),
+            };
+            let reply = pipeline
+                .synthesize_thought_with_engine(&thought, &engine)
+                .map(|o| o.text)
+                .unwrap_or_default();
+            let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+            latencies_ms.push(elapsed_ms);
+
+            let mode_str = pipeline
+                .last_generation_mode()
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_else(|| "none".to_string());
+            *mode_counts.entry(mode_str.clone()).or_insert(0) += 1;
+            if mode_str == "free_neural" {
+                free_gen_turns += 1;
+            }
+            turn_count += 1;
+            let opening = reply
+                .to_lowercase()
+                .split_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !opening.is_empty() {
+                *reply_openings.entry(opening).or_insert(0) += 1;
+            }
+            all_final_replies_lc.push(reply.to_lowercase());
+            turns_text.push(turn.text.clone());
+            replies.push(reply);
+            modes.push(mode_str);
+        }
+
+        let final_reply = replies.last().cloned().unwrap_or_default();
+        let final_lc = final_reply.to_lowercase();
+        let kw_hit = case.expected_keywords_any.is_empty()
+            || case
+                .expected_keywords_any
+                .iter()
+                .any(|kw| final_lc.contains(&kw.to_lowercase()));
+        let ent_hit = case
+            .required_entities
+            .iter()
+            .all(|e| final_lc.contains(&e.to_lowercase()));
+        let pol_hit = match case.expected_polarity.as_deref() {
+            Some(p) => reply_has_polarity(&final_lc, p, &case.lang),
+            None => true,
+        };
+        let is_false_clarify = case.category == "social_affect"
+            && (final_lc.contains("could you clarify")
+                || final_lc.contains("poderia esclarecer")
+                || final_lc.contains("qué significa"));
+        let move_appropriate =
+            !final_reply.trim().is_empty() && !is_false_clarify && kw_hit && ent_hit && pol_hit;
+        let grounded = move_appropriate
+            && !crate::inner_voice::LeveltSelfMonitor::is_degenerate(&final_reply);
+        let hallucinated = match case.expected_polarity.as_deref() {
+            Some("yes") => reply_has_polarity(&final_lc, "no", &case.lang) && !pol_hit,
+            Some("no") => reply_has_polarity(&final_lc, "yes", &case.lang) && !pol_hit,
+            _ => false,
+        };
+        let last_was_free = modes.last().map(|m| m == "free_neural").unwrap_or(false);
+
+        if move_appropriate {
+            move_appropriate_total += 1;
+        }
+        if grounded {
+            grounded_total += 1;
+        }
+        if hallucinated {
+            hallucination_count += 1;
+        }
+        spurious_concept_mint_count += case_spurious;
+
+        let cat_st = by_category.entry(case.category.clone()).or_default();
+        cat_st.total += 1;
+        if move_appropriate {
+            cat_st.move_appropriate += 1;
+        }
+        if grounded {
+            cat_st.grounded_ok += 1;
+        }
+        if hallucinated {
+            cat_st.hallucinations += 1;
+        }
+        cat_st.spurious_mints += case_spurious;
+        if last_was_free {
+            cat_st.free_neural_turns += 1;
+        }
+
+        let lang_st = by_lang.entry(case.lang.clone()).or_default();
+        lang_st.total += 1;
+        if move_appropriate {
+            lang_st.move_appropriate += 1;
+        }
+        if grounded {
+            lang_st.grounded_ok += 1;
+        }
+        if hallucinated {
+            lang_st.hallucinations += 1;
+        }
+        lang_st.spurious_mints += case_spurious;
+        if last_was_free {
+            lang_st.free_neural_turns += 1;
+        }
+
+        samples.push(OpenDialogueSample {
+            id: case.id.clone(),
+            lang: case.lang.clone(),
+            category: case.category.clone(),
+            turns_text,
+            replies,
+            modes,
+            move_appropriate,
+            grounded,
+            hallucinated,
+            spurious_mints: case_spurious,
+        });
+    }
+
+    let n_cases = suite.cases.len().max(1) as f32;
+    let n_turns = turn_count.max(1) as f32;
+    let repeated_or_canned = all_final_replies_lc
+        .iter()
+        .filter(|r| {
+            if is_canned_infobox_prefix(r) {
+                return true;
+            }
+            let opening = r
+                .split_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ");
+            !opening.is_empty() && reply_openings.get(&opening).copied().unwrap_or(0) >= 3
+        })
+        .count();
+
+    latencies_ms.sort_by(|a, b| a.total_cmp(b));
+    let mean_turn_latency_ms = if latencies_ms.is_empty() {
+        0.0
+    } else {
+        latencies_ms.iter().sum::<f32>() / latencies_ms.len() as f32
+    };
+    let p95_turn_latency_ms = if latencies_ms.is_empty() {
+        0.0
+    } else {
+        let p95_idx = ((latencies_ms.len() as f32 * 0.95).ceil() as usize)
+            .saturating_sub(1)
+            .min(latencies_ms.len() - 1);
+        latencies_ms[p95_idx]
+    };
+
+    Ok(OpenDialogueBenchReport {
+        mode: if baseline {
+            "m107_open_baseline".to_string()
+        } else {
+            "m108_event_pragmatic_frames".to_string()
+        },
+        suite_version: suite.version,
+        case_count: suite.cases.len(),
+        turn_count,
+        move_appropriateness_rate: move_appropriate_total as f32 / n_cases,
+        grounding_fidelity: grounded_total as f32 / n_cases,
+        hallucination_count,
+        spurious_concept_mint_count,
+        free_gen_turn_rate: free_gen_turns as f32 / n_turns,
+        template_prefix_repetition_rate: repeated_or_canned as f32 / n_turns,
+        mode_counts,
+        mean_turn_latency_ms,
+        p95_turn_latency_ms,
+        disjoint_from_wic_dev: disj_wic,
+        disjoint_from_prior_suites: disj_prior,
+        by_category,
+        by_lang,
+        samples,
+    })
+}
+
+pub fn print_open_dialogue_bench_report(r: &OpenDialogueBenchReport) {
+    println!(
+        "=== M108 Open-Dialogue Benchmark ({} / {}) ===",
+        r.suite_version, r.mode
+    );
+    println!(
+        "  cases / turns:                   {} / {}",
+        r.case_count, r.turn_count
+    );
+    println!(
+        "  move_appropriateness_rate:       {:.2}%",
+        r.move_appropriateness_rate * 100.0
+    );
+    println!(
+        "  grounding_fidelity:              {:.2}%",
+        r.grounding_fidelity * 100.0
+    );
+    println!(
+        "  hallucination_count:             {}",
+        r.hallucination_count
+    );
+    println!(
+        "  spurious_concept_mint_count:     {}",
+        r.spurious_concept_mint_count
+    );
+    println!(
+        "  free_gen_turn_rate:              {:.2}%",
+        r.free_gen_turn_rate * 100.0
+    );
+    println!(
+        "  template_prefix_repetition_rate: {:.2}%",
+        r.template_prefix_repetition_rate * 100.0
+    );
+    println!("  mode_counts:                     {:?}", r.mode_counts);
+    println!(
+        "  turn_latency_ms:                 mean={:.2}ms | p95={:.2}ms",
+        r.mean_turn_latency_ms, r.p95_turn_latency_ms
+    );
+    println!(
+        "  disjoint:                        wic_dev={} prior_suites={}",
+        r.disjoint_from_wic_dev, r.disjoint_from_prior_suites
+    );
+    println!("--- By Category ---");
+    for (cat, st) in &r.by_category {
+        println!(
+            "    [{cat:20}] move={}/{} grounded={}/{} hall={} mint={}",
+            st.move_appropriate, st.total, st.grounded_ok, st.total, st.hallucinations, st.spurious_mints
+        );
+    }
+    println!("--- By Language ---");
+    for (lang, st) in &r.by_lang {
+        println!(
+            "    [{lang}] move={}/{} grounded={}/{} hall={} mint={}",
+            st.move_appropriate, st.total, st.grounded_ok, st.total, st.hallucinations, st.spurious_mints
+        );
+    }
+    println!("--- Transcripts ---");
+    for s in &r.samples {
+        let user_t = s.turns_text.last().map(String::as_str).unwrap_or("");
+        let reply_t = s.replies.last().map(String::as_str).unwrap_or("");
+        let mode_t = s.modes.last().map(String::as_str).unwrap_or("none");
+        println!(
+            "  [{} {} {} ok={} mint={} mode={}] U: \"{}\" -> A: \"{}\"",
+            s.id, s.lang, s.category, s.move_appropriate, s.spurious_mints, mode_t, user_t, reply_t
+        );
+    }
+}
+
+pub fn print_open_dialogue_bench_comparison(
+    base: &OpenDialogueBenchReport,
+    cur: &OpenDialogueBenchReport,
+) {
+    println!("=== M108 Open-Dialogue Comparison ===");
+    println!(
+        "  move_appropriateness_rate:       {:.2}% -> {:.2}% ({:+.2} pp)",
+        base.move_appropriateness_rate * 100.0,
+        cur.move_appropriateness_rate * 100.0,
+        (cur.move_appropriateness_rate - base.move_appropriateness_rate) * 100.0
+    );
+    println!(
+        "  grounding_fidelity:              {:.2}% -> {:.2}% ({:+.2} pp)",
+        base.grounding_fidelity * 100.0,
+        cur.grounding_fidelity * 100.0,
+        (cur.grounding_fidelity - base.grounding_fidelity) * 100.0
+    );
+    println!(
+        "  hallucination_count:             {} -> {}",
+        base.hallucination_count, cur.hallucination_count
+    );
+    println!(
+        "  spurious_concept_mint_count:     {} -> {}",
+        base.spurious_concept_mint_count, cur.spurious_concept_mint_count
+    );
+    println!(
+        "  free_gen_turn_rate:              {:.2}% -> {:.2}%",
+        base.free_gen_turn_rate * 100.0,
+        cur.free_gen_turn_rate * 100.0
+    );
+    println!(
+        "  template_prefix_repetition_rate: {:.2}% -> {:.2}% ({:+.2} pp)",
+        base.template_prefix_repetition_rate * 100.0,
+        cur.template_prefix_repetition_rate * 100.0,
+        (cur.template_prefix_repetition_rate - base.template_prefix_repetition_rate) * 100.0
+    );
+    println!(
+        "  mean_turn_latency_ms:            {:.2}ms -> {:.2}ms",
+        base.mean_turn_latency_ms, cur.mean_turn_latency_ms
+    );
+}
+
+#[cfg(test)]
+mod m108_open_dialogue_tests {
+    use super::*;
+
+    #[test]
+    fn m108_open_dialogue_suite_is_disjoint_and_balanced() {
+        let suite: OpenDialogueSuite =
+            serde_json::from_str(EMBEDDED_OPEN_DIALOGUE_SUITE_JSON).expect("parse open suite");
+        let data_root = Path::new("../../data");
+        let (disj_wic, disj_prior, overlaps) =
+            check_open_dialogue_suite_disjoint(&suite, data_root);
+        assert!(disj_wic, "WiC dev overlap found: {overlaps:?}");
+        assert!(disj_prior, "prior dialogue suite overlap found: {overlaps:?}");
+        assert_eq!(suite.cases.len(), 28);
+        let mut by_cat: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut by_lang: BTreeMap<&str, usize> = BTreeMap::new();
+        for c in &suite.cases {
+            *by_cat.entry(c.category.as_str()).or_insert(0) += 1;
+            *by_lang.entry(c.lang.as_str()).or_insert(0) += 1;
+        }
+        assert_eq!(by_cat.len(), 7);
+        assert!(by_cat.values().all(|&n| n == 4));
+        assert_eq!(by_lang.len(), 4);
+        assert!(by_lang.values().all(|&n| n == 7));
     }
 }

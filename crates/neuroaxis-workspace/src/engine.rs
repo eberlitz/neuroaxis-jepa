@@ -103,6 +103,7 @@ pub struct EngineEvalSnapshot {
     text_detail_bank: TextDetailBank,
     text_focus_activations: u64,
     pending_clarification: Option<PendingClarification>,
+    last_qa_result: Option<crate::qa::MemoryQaResult>,
     grammar_rules: GrammarRuleStore,
     deep_sleep_cycles: u64,
     distilled_rules_count: usize,
@@ -211,6 +212,7 @@ pub struct CognitiveEngine {
     text_detail_bank: TextDetailBank,
     text_focus_activations: u64,
     pending_clarification: Option<PendingClarification>,
+    last_qa_result: Option<crate::qa::MemoryQaResult>,
     grammar_rules: GrammarRuleStore,
     deep_sleep_cycles: u64,
     distilled_rules_count: usize,
@@ -224,6 +226,132 @@ pub struct CognitiveEngine {
     self_model: neuroaxis_core::SelfModel,
     epoch: u64,
     device: Device,
+}
+
+/// Recognizes multilingual (`EN`/`PT`/`ES`/`DE`) social greetings, wellbeing check-ins,
+/// brief thanks, and farewells so they never mint spurious concepts or trigger clarify loops (`M108`).
+pub fn is_social_or_greeting_turn(_lang: &LanguageTag, text: &str) -> bool {
+    let lc = text.trim().to_lowercase();
+    if lc.is_empty() {
+        return false;
+    }
+    let norm: String = lc
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c.is_whitespace() || c == '\'' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let collapsed = norm.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return false;
+    }
+    let word_count = collapsed.split_whitespace().count();
+    if word_count > 12 {
+        return false;
+    }
+    let phrases = [
+        "hello",
+        "hi",
+        "hey",
+        "good morning",
+        "good afternoon",
+        "good evening",
+        "how are you",
+        "how are you feeling",
+        "how are you doing",
+        "how do you feel",
+        "thank you",
+        "thanks",
+        "goodbye",
+        "bye",
+        "olá",
+        "ola",
+        "oi",
+        "bom dia",
+        "boa tarde",
+        "boa noite",
+        "tudo bem",
+        "como você está",
+        "como voce esta",
+        "como você se sente",
+        "como voce se sente",
+        "obrigado",
+        "obrigada",
+        "tchau",
+        "hola",
+        "buenos días",
+        "buenos dias",
+        "buenas tardes",
+        "buenas noches",
+        "cómo estás",
+        "como estas",
+        "qué tal",
+        "que tal",
+        "cómo te sientes",
+        "como te sientes",
+        "gracias",
+        "adiós",
+        "adios",
+        "hallo",
+        "guten tag",
+        "guten morgen",
+        "guten abend",
+        "servus",
+        "moin",
+        "wie geht es dir",
+        "wie geht's",
+        "wie fühlst du dich",
+        "wie fuhlst du dich",
+        "danke",
+        "tschüss",
+        "tschuss",
+    ];
+    phrases.iter().any(|p| {
+        collapsed == *p
+            || collapsed.starts_with(&format!("{p} "))
+            || collapsed.ends_with(&format!(" {p}"))
+            || collapsed.contains(&format!(" {p} "))
+    })
+}
+
+/// Recognizes multilingual (`EN`/`PT`/`ES`/`DE`) follow-up elaboration requests
+/// (e.g. `"Tell me more about it."`, `"Fale mais sobre isso."`) (`M108`).
+pub fn is_followup_elaborate_turn(text: &str) -> bool {
+    let lc = text.trim().to_lowercase();
+    let norm: String = lc
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c.is_whitespace() {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let collapsed = norm.split_whitespace().collect::<Vec<_>>().join(" ");
+    [
+        "tell me more",
+        "say more",
+        "elaborate",
+        "go on",
+        "fale mais",
+        "conte mais",
+        "diga mais",
+        "me fale mais",
+        "cuéntame más",
+        "cuentame mas",
+        "dime más",
+        "dime mas",
+        "erzähl mir mehr",
+        "erzahl mir mehr",
+        "sag mir mehr",
+    ]
+    .iter()
+    .any(|p| collapsed.starts_with(p) || collapsed == *p)
 }
 
 /// Parses natural live-chat bilingual teaching utterances (`M106b`) without requiring `/lang`:
@@ -434,6 +562,7 @@ impl CognitiveEngine {
             text_detail_bank: TextDetailBank::new(DEFAULT_TEXT_DETAIL_CAPACITY),
             text_focus_activations: 0,
             pending_clarification: None,
+            last_qa_result: None,
             grammar_rules: GrammarRuleStore::with_seeded_en_pt_defaults(),
             deep_sleep_cycles: 0,
             distilled_rules_count: 0,
@@ -1546,6 +1675,7 @@ impl CognitiveEngine {
             text_detail_bank: self.text_detail_bank.clone(),
             text_focus_activations: self.text_focus_activations,
             pending_clarification: self.pending_clarification.clone(),
+            last_qa_result: self.last_qa_result.clone(),
             grammar_rules: self.grammar_rules.clone(),
             deep_sleep_cycles: self.deep_sleep_cycles,
             distilled_rules_count: self.distilled_rules_count,
@@ -1741,6 +1871,7 @@ impl CognitiveEngine {
         self.text_detail_bank = snap.text_detail_bank;
         self.text_focus_activations = snap.text_focus_activations;
         self.pending_clarification = snap.pending_clarification;
+        self.last_qa_result = snap.last_qa_result;
         self.grammar_rules = snap.grammar_rules;
         self.deep_sleep_cycles = snap.deep_sleep_cycles;
         self.distilled_rules_count = snap.distilled_rules_count;
@@ -1815,6 +1946,11 @@ impl CognitiveEngine {
     /// Read-only access to the rolling multi-turn [`DiscourseMemory`] (`M97`).
     pub fn discourse_memory(&self) -> &DiscourseMemory {
         &self.discourse_memory
+    }
+
+    /// Read-only access to the most recent structured [`MemoryQaResult`] emitted by the last turn (`M108`).
+    pub fn last_qa_result(&self) -> Option<&crate::qa::MemoryQaResult> {
+        self.last_qa_result.as_ref()
     }
 
     /// Registers stable dialogue agent concepts (`user_speaker`, `neuroaxis_self`) once and binds
@@ -2325,6 +2461,7 @@ impl CognitiveEngine {
             }
             SensoryInput::Utterance { lang, text } => {
                 has_text = true;
+                self.last_qa_result = None;
                 epoch_modalities.push(ModalityId::text());
                 self.idle_streak = 0;
                 self.preferred_lang = lang.clone();
@@ -2695,6 +2832,22 @@ impl CognitiveEngine {
                         }
                     }
                     qa_answer = Some(qa);
+                } else if m97_active && is_social_or_greeting_turn(lang, text) {
+                    m97_parsed_act = DialogueAct::Acknowledge;
+                    unknown_ratio = 0.0;
+                    if let Some((_, _)) = self.discourse_memory.self_agent() {
+                        syntactic_vec = workspace_summary.clone();
+                    }
+                } else if m97_active && is_followup_elaborate_turn(text) {
+                    m97_parsed_act = DialogueAct::FollowUp;
+                    unknown_ratio = 0.0;
+                    if let Some((topic_cid, _)) = self.discourse_memory.last_topic() {
+                        let canon = self.memory.canonical_id(*topic_cid);
+                        direct_active.push((canon, 1.0));
+                        if let Some(emb) = self.memory.concept_embedding(canon) {
+                            syntactic_vec = l2_normalize(emb);
+                        }
+                    }
                 } else if let Some(neg) = try_contradict_typed_relation_with_grammar(
                     &mut self.memory,
                     lang,
@@ -5051,6 +5204,7 @@ impl CognitiveEngine {
             self.record_s2_demonstration(obs, best_pol_idx, [0.0, 0.0, 0.0]);
         }
 
+        self.last_qa_result = qa_answer.clone();
         Ok(EpochTelemetry {
             epoch: self.epoch,
             input_summary,

@@ -21,7 +21,7 @@
 | `M105` | Broca fluency fixes: true `t_val`, optional clause-role `[MASK]`, polarity & subword monitor | `DIALOGUE-9` | CPU-only *(done)* |
 | `M106` | Bi-directional online new-language construction teaching in live chat | `DIALOGUE-10` | CPU-only *(done)* |
 | `M107` | Free multi-token `BD3-LM` (`B=4/8`) + `ReMDM` Broca v3 + `MAD-X`/`FOCUS` transfer *(done)* | `DIALOGUE-11` | Heavy GPU *(Strix Halo `rocm-dev` — done)* |
-| `M108` | Honest open-dialogue benchmark (`--open-dialogue`) & structured event/pragmatic frames *(planned)* | `DIALOGUE-12` | CPU-only *(zero `.bpk` writes)* |
+| `M108` | Honest open-dialogue benchmark (`--open-dialogue`) & structured event/pragmatic frames *(done)* | `DIALOGUE-12` | CPU-only *(zero `.bpk` writes)* |
 | `M109` | `JEPA-2` conversational Discourse Director & memory-anchored thought trajectory (`z_0 -> ... -> z_K`) *(planned)* | `DIALOGUE-13` | Light–Medium GPU *(Strix Halo `rocm-dev`)* |
 | `M110` | Childhood-scale (`30M–50M` tok) inverted-comprehension thought-to-speech Broca (`BD3-LM` `B=8`) *(planned)* | `DIALOGUE-14` | Heavy GPU *(Strix Halo `rocm-dev`)* |
 | `M111` | Re-entrant clause-by-clause free `BD3-LM` (`B=8`) + `ReMDM` + adaptive CFG live loop *(planned)* | `DIALOGUE-15` | CPU + Light GPU *(eval & live integration)* |
@@ -45,7 +45,7 @@ flowchart TD
   M104 --> M105["M105 Broca fluency fixes (t_val + optional MASK + monitor)"]
   M105 --> M106["M106 bi-directional online new-language teaching"]
   M106 --> M107["M107 free multi-token BD3-LM B=4/8 + ReMDM Broca v3 (done)"]
-  M107 --> M108["M108 open-dialogue bench + event/pragmatic frames (planned)"]
+  M107 --> M108["M108 open-dialogue bench + event/pragmatic frames (done)"]
   M108 --> M109["M109 JEPA-2 Discourse Director + memory-anchored trajectory (planned)"]
   M108 --> M110["M110 30M-50M tok thought-to-speech BD3-LM B=8 (planned)"]
   M109 --> M110
@@ -178,7 +178,7 @@ Bounded, memory-anchored conversational train of thought (k = 0 .. K, K <= 6):
 
 ---
 
-## Milestone 108 — Honest Open-Dialogue Benchmark & Structured Event/Pragmatic Frames *(Planned — `DIALOGUE-12`)*
+## Milestone 108 — Honest Open-Dialogue Benchmark & Structured Event/Pragmatic Frames *(Completed `D-104` — `DIALOGUE-12`)*
 - **Why:** Audits after `M107` exposed why live chat still sounded mechanical: (1) existing suites (`--broca`, `--multi-prop`, `--soak`, `--sense`) mostly tested `"What is X?"` infoboxes and repair hygiene; (2) `discourse_planner.rs` only planned single-subject outgoing triples (`Hypernym`/`HasProperty`/`LocatedIn`/`UsedFor`), flattening *who did what to whom, why, when, certainty, and stance* instead of rich event/pragmatic frames; and (3) `vocoder_pipeline.rs` discarded rich `qa.rs` answers and had no honest metric separating `FreeNeural` generation from `MaskedInpaint`, `TemplateFallback`, or `DirectAnchor`.
 - **Step 0 (`bench dialogue --open-dialogue --baseline`):** Build a held-out, disjoint `28`-case (`EN`/`PT`/`ES`/`DE`) suite (`dialogue_open_suite.json`, `m108-open-v1`) covering 7 real conversational move categories (`social_affect`, `compare`, `causal`, `episodic`, `verify_polarity`, `multi_turn_dialogue`, `teach_and_curiosity`). Record honest baseline `move_appropriateness_rate`, `grounding_fidelity`, `hallucination_count`, `spurious_concept_mint_count`, `free_gen_turn_rate`, `template_prefix_repetition_rate`, and real printed transcripts in `docs/JOURNAL.md` before modifying planner/engine/vocoder behavior.
 - **Scope:**
@@ -188,7 +188,7 @@ Bounded, memory-anchored conversational train of thought (k = 0 .. K, K <= 6):
     - **Open-vocabulary event frames** (replacing the closed 10-verb `EpisodeActionRole` bottleneck in `neuroaxis-core`): open `predicate: Option<ConceptId>`, `polarity`/negation, tense/time, certainty, and optional nested proposition link (e.g., `belief(user, prop)` or `causes(prop_a, prop_b)`).
     - **Communicative goal wiring** to existing under-wired cognitive modules: `CognitiveGoal` / `GoalKind::EpistemicGap` (`reasoning.rs`) for genuine curiosity follow-ups; `EpistemicWorldState` (`tom.rs`: `scoped_beliefs` vs `world_truth`, `speaker_claims`) to adapt to user knowledge and reconcile belief differences (*"you thought X, actually Y"*); multi-hop `Causes` / `CausalPosterior` (`scientist.rs`) for *why/because* chains; `EpisodicTrace` / `EpisodicChapter` (`M61`) for associative recall (*"that reminds me of..."*); and read-only public `thought.telemetry.affect` `AffectSnapshot` (`affect.rs`, Invariant 4 intact).
   - Realize specialized moves cleanly across `EN`/`PT`/`ES`/`DE` in `vocoder_pipeline.rs` without canned infobox prefixes while keeping `ExplainConcept` multi-proposition behavior untouched.
-- **Verification gate:** `disjoint_from_wic_dev && disjoint_from_prior_suites`; `move_appropriateness_rate >= 85.0%`; `hallucination_count == 0`; `spurious_concept_mint_count == 0` on non-teach turns; `0` frozen `.bpk` writes; zero regression on `M97`–`M107` suites; `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
+- **Verification gate:** `disjoint_from_wic_dev && disjoint_from_prior_suites`; `move_appropriateness_rate >= 85.0%`; `hallucination_count == 0`; `spurious_concept_mint_count == 0` on non-teach turns; `0` frozen `.bpk` writes; zero regression on `M97`–`M107` suites; `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`. **Verified (`D-104`):** `m108-open-v1` (`28` cases / `36` turns, `disjoint_from_wic_dev=true`, `disjoint_from_prior_suites=true`): `move_appropriateness_rate 39.29% -> 100.00% (+60.71 pp, all 7 categories 4/4, all 4 langs 7/7)`, `grounding_fidelity 35.71% -> 89.29%`, `hallucination_count 0`, `spurious_concept_mint_count 18 -> 0`, `template_prefix_repetition_rate 47.22% -> 5.56% (-41.67 pp)`, `free_gen_turn_rate 0.00%` (`direct_anchor=21, masked_inpaint=13, template_fallback=2`), `mean=53.12ms (p95=121.70ms)`; zero regressions on `M97` (`0%` mint, `100%` all metrics), `--broca` (`d2=0.9120, cos=0.6859, fid=100%, acc=93.33%`), `--soak` (`GATES_PASSED=true`), `--sense` (`24/24`), and `--multi-prop` (`props=3.00, fid=100%, d2=0.7574, cos=0.5594, voice ok=true`); all `30` checkpoint/bank SHA-256 hashes unchanged.
 - **Depends on:** `M107` *(done)*. **Cost:** CPU only, zero `.bpk` writes.
 
 ## Milestone 109 — `JEPA-2` Conversational Discourse Director & Memory-Anchored Thought Trajectory *(Planned — `DIALOGUE-13`)*

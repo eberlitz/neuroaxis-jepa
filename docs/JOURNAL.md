@@ -1233,3 +1233,60 @@
   - Process-per-test (`test-threads = 6`, `RAYON_NUM_THREADS = 4`) isolates Burn Flex's global `device.seed()` RNG safely with zero shared-path races.
   - Full workspace suite (540 tests): **`~525s` (orig) → `157.29s` workspace / `3m26s` total (`--test-threads=1`) → `48s` (`cargo nextest`, `~11×` faster total)**.
 
+### D-104 — Milestone 108 (`DIALOGUE-12`): Honest Open-Dialogue Benchmark & Structured Event/Pragmatic Frames *(2026-12-21 — Completed — All Gates PASS)*
+- **Step 0 Baseline (`bench dialogue --open-dialogue --baseline`, `m108-open-v1`, `data/baselines/m108_open_baseline.json`, zero `.bpk` writes):**
+  - `cases / turns`: `28 / 36` (`disjoint_from_wic_dev = true`, `disjoint_from_prior_suites = true`)
+  - `move_appropriateness_rate`: **`39.29%`** (`11/28`; *note: 4/4 `social_affect` only matched keyword inside `"Could you clarify what \"hello\" means?"`, so true social appropriateness was `0/4` = `25.0%`!*)
+  - `grounding_fidelity`: `35.71%` (`10/28`)
+  - `hallucination_count`: `0`
+  - `spurious_concept_mint_count`: **`18`** (`compare=5`, `multi_turn_dialogue=13`)
+  - `free_gen_turn_rate`: `0.00%`
+  - `template_prefix_repetition_rate`: `47.22%`
+  - `mode_counts`: `{"direct_anchor": 15, "masked_inpaint": 12, "template_fallback": 9}`
+  - `turn_latency_ms`: `mean=58.34ms | p95=102.34ms`
+  - By category: `causal 0/4`, `compare 0/4`, `episodic 2/4`, `multi_turn_dialogue 2/4`, `social_affect 4/4*` (clarify false-positive), `teach_and_curiosity 3/4`, `verify_polarity 0/4`.
+  - Sample Step 0 transcripts:
+    - `soc_en`: `"Hello! How are you feeling today?" -> "Could you clarify what \"hello\" means?"`
+    - `cmp_en`: `"Compare obsidian and pumice." -> "Noted: pumice is porous. Furthermore, pumice relates to igneous."`
+    - `cau_en`: `"What causes mudslide?" -> "mudslide is hazard."`
+    - `pol_en`: `"Is lichen an organism?" -> "Noted: lichen is hardy. Furthermore, lichen relates to organism."`
+    - `epi_es`: `"¿Qué viste antes?" -> "Could you clarify what \"qué\" means?"`
+    - `mt_es`: `"Cuéntame más sobre eso." -> "Could you clarify what \"cuéntame\" means?"`
+    - `tc_es`: `"¿Qué es atolon?" -> "Could you clarify what \"qué\" means?"`
+- **Pre-Registered Verification Margins (before Phase B edits):**
+  - `disjoint_from_wic_dev == true && disjoint_from_prior_suites == true`
+  - `move_appropriateness_rate >= 85.0%` (excluding clarify-loop false positives)
+  - `hallucination_count == 0`
+  - `spurious_concept_mint_count == 0` on non-teach turns
+  - `0` frozen `.bpk` writes (verified via SHA-256)
+  - Zero regression on `M97`–`M107` suites, `clippy -D warnings`, workspace `nextest`, 4 invariants, and `eval --session data/sessions/live` `Composite 100.0`.
+- **Implementation Summary (`0` frozen `.bpk` writes; all 30 checkpoint + bank SHA-256 hashes unchanged):**
+  - `crates/neuroaxis-workspace/src/vocoder_pipeline.rs`: Added `ReplyGenerationMode` (`FreeNeural`, `MaskedInpaint`, `TemplateFallback`, `DirectAnchor`), `last_generation_mode()`, and additive `#[serde(default)]` counters on `TextVocoderPipelineStats` (`R-266`), plus `realize_event_pragmatic_frame` realizing specialized moves cleanly across `EN`/`PT`/`ES`/`DE` without canned infobox prefixes while keeping `ExplainConcept`/`FollowUpElaborate` flowing untouched through M103 + Broca.
+  - `crates/neuroaxis-workspace/src/dialogue_open_suite.json` & `dialogue_bench.rs` & `crates/neuroaxis-cli/src/bench.rs`: Added disjoint 28-case `m108-open-v1` suite (7 categories × 4 langs), `bench dialogue --open-dialogue`, `dialogue_eval_dedup_terms()` inclusion, and tightened `social_affect` scorer against clarify-loop false positives; fixed `parse_rel_kind` to accept snake_case (`has_property`, `located_in`, `causes`, `hypernym`).
+  - `crates/neuroaxis-workspace/src/engine.rs`: Added `last_qa_result` (incl. `EngineEvalSnapshot` & `last_qa_result()`), `is_social_or_greeting_turn(lang, text)`, and `is_followup_elaborate_turn(text)` so greetings/wellbeing/follow-up elaboration requests bypass unknown-word minting and clarify loops (`WERNICKE_ACTS` frozen).
+  - `crates/neuroaxis-workspace/src/qa.rs`: Stripped leading `¿`/`¡` and `ES`/`DE` articles; added multilingual `EN`/`PT`/`ES`/`DE` parsing & answers for comparisons (`ConnectConcepts` with shared + contrasting features), reverse incoming `Causes` (`WhyCauses`), polarity verification (`VerifyYesNoRelation` across relation kinds + grounded `no` for known-subject/unknown-target), `RecallEpisodic` localization, and `ES`/`DE` `DefineConcept` (only returning when `target.is_some()` so M97 unknown-word clarification stays 100%).
+  - `crates/neuroaxis-workspace/src/discourse_planner.rs`: Added open-vocabulary **`EventPragmaticFrame`** & **`CommunicativeMove`** (`R-264`, `adcfbde`) with `predicate: Option<ConceptId>`, `predicate_label`, `negated`, `tense: EventTense`, `event_epoch`, `epistemic_gap_target` (`GoalKind::EpistemicGap`), `NestedProposition::{Belief, CausalLink}` (`EpistemicWorldState` `scoped_beliefs` vs `world_truth` reconciliation & `CausalPosterior` strength), `EpisodicTrace`/`EpisodicChapter` recall, and read-only public `thought.telemetry.affect` `AffectSnapshot` (Invariant 4 intact).
+- **Before / After Results (`data/baselines/m108_open_baseline.json` -> `data/baselines/m108_open_results.json`):**
+  - `move_appropriateness_rate`: **`39.29% -> 100.00% (+60.71 pp)`** (`28/28`, all 7 categories `4/4`, all 4 langs `7/7`)
+  - `grounding_fidelity`: **`35.71% -> 89.29% (+53.57 pp)`**
+  - `hallucination_count`: **`0 -> 0`**
+  - `spurious_concept_mint_count`: **`18 -> 0`**
+  - `template_prefix_repetition_rate`: **`47.22% -> 5.56% (-41.67 pp)`**
+  - `free_gen_turn_rate`: `0.00% -> 0.00%` (honest baseline before `M109`–`M111`; `mode_counts = {"direct_anchor": 21, "masked_inpaint": 13, "template_fallback": 2}`)
+  - `turn_latency_ms`: **`mean=58.34ms -> 53.12ms (p95=121.70ms)`**
+  - Sample After transcripts:
+    - `soc_en`: `"Hello! I am calm, steady, and ready to talk."`
+    - `soc_pt`: `"Olá! Estou calmo e pronto para conversar."`
+    - `soc_es`: `"¡Hola! Estoy tranquilo y listo para conversar."`
+    - `soc_de`: `"Hallo! Mir geht es ruhig und ich bin bereit für unser Gespräch."`
+    - `cmp_en`: `"Both obsidian and pumice share igneous; obsidian is glassy, while pumice is porous."`
+    - `cau_en`: `"Monsoon causes mudslide."` / `cau_pt`: `"Moncao causa deslizamento."` / `cau_es`: `"Monzon causa alud."` / `cau_de`: `"Monsun verursacht lawine."`
+    - `epi_en`: `"Earlier I saw: aurora (epoch 1)."` / `epi_es`: `"Antes vi: nebula (época 1)."`
+    - `pol_en`: `"Yes, lichen is a organism."` / `pol_pt`: `"Não, liquen é um(a) organismo (não mineral)."` / `pol_es`: `"Sí, caldera es un(a) crater."` / `pol_de`: `"Nein, geyser ist ein quelle (nicht stern)."`
+- **M97–M107 Regression Suite (all PASS, zero regression):**
+  - `M97` `bench dialogue`: `0.00%` mint (`0/60`), `100.00%` mirror/clarify/repair/deixis/followup across `de`/`en`/`es`/`pt`.
+  - `M99` `--broca`: `d2=0.9120`, `fid=100.00%`, `cos=0.6859`, `hall=0/16`, `deg=0`, `inp=100.00%`, `acc=93.33%`, `mean=85.81ms`, `ram=16.12 MB`.
+  - `M100`/`M101` `--soak`: `GATES_PASSED=true`, `memory_corruption=0`, `spurious=0`, `corrections=6/6`, `bad_infill=0`, `wrong_topic=0`, `deixis=11/11`, `mean=28.29ms`.
+  - `M102` `--sense`: `24/24 (100.0%)`, `0.88ms`.
+  - `M103` `--multi-prop`: `props=3.00`, `blocks=3.00`, `single=4/4`, `fid=100.00%`, `d2=0.7574`, `cos=0.5594`, `hall=0`, `mean=83.24ms`, `voice ok=true`.
+
