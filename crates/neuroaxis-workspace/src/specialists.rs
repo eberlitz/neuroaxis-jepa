@@ -1085,6 +1085,35 @@ impl SyntacticRelationalSpecialist {
         text: &str,
         context_hint: &[f32],
         visual_cat_scores: Option<&[(SemanticCategory, f32); 4]>,
+        learner: Option<&mut SyntacticFrameLearner>,
+        epoch: u64,
+        source: RelationSource,
+        dialogue_gate: Option<(
+            &neuroaxis_core::SelfModel,
+            &crate::grammar_rules::GrammarRuleStore,
+        )>,
+    ) -> Result<UtteranceAnalysis, MemoryError> {
+        Self::analyze_with_learner_source_gate_and_topic(
+            memory,
+            lang,
+            text,
+            context_hint,
+            visual_cat_scores,
+            learner,
+            epoch,
+            source,
+            dialogue_gate,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn analyze_with_learner_source_gate_and_topic(
+        memory: &mut AssociativeMemory,
+        lang: &LanguageTag,
+        text: &str,
+        context_hint: &[f32],
+        visual_cat_scores: Option<&[(SemanticCategory, f32); 4]>,
         mut learner: Option<&mut SyntacticFrameLearner>,
         epoch: u64,
         source: RelationSource,
@@ -1092,6 +1121,7 @@ impl SyntacticRelationalSpecialist {
             &neuroaxis_core::SelfModel,
             &crate::grammar_rules::GrammarRuleStore,
         )>,
+        topic_neighbors: &[(ConceptId, f32)],
     ) -> Result<UtteranceAnalysis, MemoryError> {
         let dim = memory.dim();
         let mut resolved = Self::resolve_tokens_bidirectional(memory, lang, text);
@@ -1213,8 +1243,16 @@ impl SyntacticRelationalSpecialist {
                     ctx_parts.push((emb, 1.0));
                 }
             }
-            if context_hint.len() == dim && l2_norm(context_hint) > 1e-4 {
-                let w_hint = if ctx_parts.is_empty() { 1.0 } else { 0.15 };
+            let has_multi_sense = memory.all_senses_for(lang, cur_tok).len() >= 2;
+            let has_topic_hint = context_hint.len() == dim && l2_norm(context_hint) > 1e-4;
+            if has_topic_hint {
+                let w_hint = if ctx_parts.is_empty() {
+                    1.0
+                } else if has_multi_sense {
+                    0.55
+                } else {
+                    0.15
+                };
                 ctx_parts.push((context_hint, w_hint));
             }
             let local_ctx = if ctx_parts.is_empty() || dim == 0 {
@@ -1260,15 +1298,37 @@ impl SyntacticRelationalSpecialist {
                 None
             };
 
-            let ranked = memory.resolve_lexeme_in_context(
-                lang,
-                cur_tok,
-                pos_hint_i,
-                &local_ctx,
-                &other_neighbors,
-            );
+            let mut combined_neighbors = other_neighbors.clone();
+            if has_multi_sense && !topic_neighbors.is_empty() {
+                for &(tid, tw) in topic_neighbors {
+                    let tcanon = memory.canonical_id(tid);
+                    if !combined_neighbors
+                        .iter()
+                        .any(|(c, _)| memory.canonical_id(*c) == tcanon)
+                    {
+                        combined_neighbors.push((tcanon, (tw * 0.7).clamp(0.0, 1.0)));
+                    }
+                }
+            }
+            let ranked = if has_multi_sense && (has_topic_hint || !topic_neighbors.is_empty()) {
+                memory.resolve_lexeme_with_topic(
+                    lang,
+                    cur_tok,
+                    pos_hint_i,
+                    &local_ctx,
+                    &combined_neighbors,
+                )
+            } else {
+                memory.resolve_lexeme_in_context(
+                    lang,
+                    cur_tok,
+                    pos_hint_i,
+                    &local_ctx,
+                    &other_neighbors,
+                )
+            };
             let mut chosen = ranked.first().map(|&(cid, sc, _)| (cid, sc));
-            if !other_neighbors.is_empty() && memory.all_senses_for(lang, cur_tok).len() >= 2 {
+            if !other_neighbors.is_empty() && has_multi_sense {
                 let ctx_toks: Vec<String> = resolved
                     .tokens
                     .iter()
@@ -1289,7 +1349,12 @@ impl SyntacticRelationalSpecialist {
                         .get(1)
                         .map(|s| top.score - s.score)
                         .unwrap_or(0.0);
-                    if top.gloss_overlap >= 0.08 || (margin >= 0.12 && top.dense_sim >= 0.15) {
+                    let allow_gloss_override = if has_topic_hint || !topic_neighbors.is_empty() {
+                        top.gloss_overlap >= 0.08
+                    } else {
+                        top.gloss_overlap >= 0.08 || (margin >= 0.12 && top.dense_sim >= 0.15)
+                    };
+                    if allow_gloss_override {
                         chosen = Some((top.concept_id, (0.75 + top.score).clamp(0.5, 1.0)));
                     }
                 }

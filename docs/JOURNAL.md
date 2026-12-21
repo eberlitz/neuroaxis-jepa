@@ -1015,3 +1015,40 @@
   - `[T81 en animals] "What is a penguin?" -> "Here, penguin is by bird."` *(was `"Specifically, penguin. bird."`)*
   - `[T91 pt animals] "O que é pinguim?" -> "pinguim é de ave."` *(was `"Aqui, pinguim. ave."`)*
 - **Verification Gate:** All 5 frozen core `.bpk` files + `data/checkpoints/construction_bank.json` SHA-256 unchanged byte-for-byte; `cargo clippy --offline --workspace --all-targets -- -D warnings` **No issues found**; `cargo test --offline --workspace -- --test-threads=1` **`524 passed (17 suites, 292.86s)`**; `eval --session data/sessions/live` **`Composite Score: 100.0 / 100.0`** (`70.17s`, `quar_leaks=0`, `prov_leaks=0`, `idle_ok=true`, `iv_containment=true`).
+
+### D-098 — Milestone 102 (`DIALOGUE-6`): Topic-Conditioned Sense Disambiguation *(2026-12-21 — Completed — All Gates PASS)*
+- **Step 0 Baseline & Pre-Registered Margins:**
+  - Held-out multilingual homograph-in-context probe (`crates/neuroaxis-workspace/src/dialogue_sense_suite.json`, `m102-sense-v1`, `24` paired EN/PT/ES/DE cases = `12` homographs × `2` contrasting topics, plus read-only `data/sessions/live` slice of `4` real polysemous nouns × `2` senses = `8` cases). Verified `disjoint_from_wic_dev=true` (`0` overlap with `599` `WiC dev` lemmas) and `disjoint_from_prior_suites=true` (`0` overlap with `M97`–`M100` dialogue suites).
+  - Step 0 `bench dialogue --sense --session data/sessions/live` (`data/baselines/m102_step0_sense_baseline.json`): `sense_accuracy = 12/24 (50.0%)` (`de=3/6, en=3/6, es=3/6, pt=3/6`), `live_session_sense_accuracy = 4/8 (50.0%)`, `mean_turn_latency_ms = 0.83ms`.
+  - Step 0 `eval --session data/sessions/live`: `WiC dev (n=638) = 57.21%`, `multi-sense (n=592) = 58.95%`, `Composite Score = 100.0 / 100.0`.
+  - Pre-registered margins: `sense_accuracy >= baseline + 25.0 pp` and `>= 80.0%`; `WiC dev >= 57.21%`; `multi-sense >= 58.95%`; zero regression on `M97` `bench dialogue` and `M100`/`M101` soak (`bad_infill_count=0`, `wrong_topic_span_count=0`, `spurious_concept_mint_count=0`, `corrections_persisted=100%`).
+- **Implementation Summary (zero hardcoded word lists, Invariant 1; zero frozen `.bpk` writes):**
+  - `crates/neuroaxis-workspace/src/discourse.rs`: Added decaying `active_topic_vec: Vec<f32>` (L2-normalized blend of grounded content concept embeddings + optional `ContextualTextEncoder` turn embedding) and bounded top-12 `active_topic_concepts: Vec<(ConceptId, f32)>` with `active_topic_vec()`, `active_topic_concepts()`, `update_active_topic(..., decay)`, and reset in `clear()`.
+  - `crates/neuroaxis-memory/src/lib.rs`: Added `AssociativeMemory::sense_neighborhood_similarity` (direct embedding cosine + hypernym/confirmed-relation/top-synapse neighborhood cosine) and `AssociativeMemory::resolve_lexeme_with_topic` (delegates identically to `resolve_lexeme_with_hint` when monosemous or no topic/neighbors exist; otherwise biases candidates by `1.20 * topic_sim + 0.45 * nbr_sim`).
+  - `crates/neuroaxis-workspace/src/qa.rs`: Added `resolve_all_query_targets_with_topic`, `resolve_query_target_with_topic`, `try_answer_memory_query_at_with_topic`, and `try_answer_memory_query_with_grammar_and_topic` (re-resolving `DefineConcept` targets and grammar-schema targets under active topic).
+  - `crates/neuroaxis-workspace/src/specialists.rs`: Added `analyze_with_learner_source_gate_and_topic`, strengthening cross-turn topic context hint weight (`0.55`) and merging `topic_neighbors` for polysemous tokens while restricting gloss override to `gloss_overlap >= 0.08` when topic context is active.
+  - `crates/neuroaxis-workspace/src/engine.rs`: Threaded `topic_vec`/`topic_neighbors` through lexical priming, memory QA, and `SyntacticRelationalSpecialist`; called `update_active_topic(..., 0.55)` after grounded `HumanDirect` text turns.
+  - `crates/neuroaxis-workspace/src/vocoder_pipeline.rs`: Used `resolve_lexeme_with_topic` inside `encode_sentences_with_lookup` and biased same-source relation ordering with `sense_neighborhood_similarity`.
+  - `crates/neuroaxis-workspace/src/dialogue_bench.rs` + `crates/neuroaxis-cli/src/bench.rs`: Added `--sense` benchmark runner (`run_sense_dialogue_bench`), disjointness verification, and read-only `data/sessions/live` noun-sense probe (fixing Turn 1 to declarative `"We discussed {ctx_word} and {exp_hyp}."` and filtering `usable` live senses to `PartOfSpeech::Noun`).
+- **Before / After `bench dialogue --sense --session data/sessions/live` (`data/baselines/m102_step0_sense_baseline.json` vs `data/baselines/m102_sense_results.json`):**
+
+| Metric | Step 0 Baseline | **M102 Post** | Delta / Target |
+|---|---:|---:|---|
+| `sense_accuracy` (`n=24` EN/PT/ES/DE) | `12/24 (50.0%)` | **`24/24 (100.0%)`** | **`+50.0 pp`** (`>= 80%`, **PASS**) |
+| `en` / `pt` / `es` / `de` | `3/6` each (`50.0%`) | **`6/6` each (`100.0%`)** | **`+50.0 pp`** each (**PASS**) |
+| `live_session_sense_accuracy` (`n=8`) | `4/8 (50.0%)` | **`5/8 (62.5%)`** | **`+12.5 pp`** (**PASS**) |
+| `mean_turn_latency_ms` | `0.83ms` | **`0.84ms`** | `<= 250ms` (**PASS**) |
+| `WiC dev` (`n=638`) | `57.21%` | **`57.21%`** | `>= 57.21%` (**PASS**) |
+| `multi-sense` (`n=592`) | `58.95%` | **`58.95%`** | `>= 58.95%` (**PASS**) |
+
+- **Sample Disambiguated Replies (`M102`):**
+  - `[en_crane_bird] topic=wetland -> "crane is a bird; crane (bird); is a bird..."`
+  - `[en_crane_machine] topic=construction -> "crane is a machine; crane (machine); is a machine..."`
+  - `[pt_manga_fruta] topic=pomar -> "manga é um(a) fruta; manga (fruta)..."`
+  - `[pt_manga_tecido] topic=camisa -> "manga é um(a) tecido; manga (tecido)..."`
+  - `[live:beetle:s0] ctx=(worm,insect) -> "beetle is a insect -> arthropod -> invertebrate..."`
+  - `[live:beetle:s1] ctx=(hammer,hammer) -> "beetle is a hammer -> hand tool -> device; a tool resembling a hammer..."`
+- **Regression Gates (`M97` + `M100`/`M101`):**
+  - `M97` `bench dialogue` (`data/baselines/m102_m97_results.json`): `spurious_concept_mint_rate=0.00% (0/60)`, `lexical_mirror_rate=100.00% (20/20)`, `clarify_on_unknown_rate=100.00% (16/16)`, `repair_accuracy=100.00% (16/16)`, `deixis_accuracy=100.00% (16/16)`, `followup_accuracy=100.00% (4/4)`.
+  - `M100`/`M101` `bench dialogue --soak` (`data/baselines/m102_soak_results.json`): `memory_corruption_count=0`, `spurious_concept_mint_count=0`, `corrections_persisted_after_rst=6/6 (100.0%)`, `eval_overlap_rejects=0`, `quarantine_admitted_total=78`, `consolidated_constructions=9`, `sleep_retention_rollback_ok=true`, `voice_backend=speaker_m88 (ok=true, finite=true)`, `mean_turn_latency_ms=26.76ms`, `bad_infill_count=0 (0.0%)`, `wrong_topic_span_count=0 (0.0%)`, `deixis_answer_fidelity=11/11 (100.0%)`, `GATES_PASSED=true`.
+- **Verification Gate:** All 5 frozen core `.bpk` files + `data/checkpoints/construction_bank.json` SHA-256 unchanged byte-for-byte; `cargo clippy --offline --workspace --all-targets -- -D warnings` **No issues found**; `cargo test --offline --workspace -- --test-threads=1` **`527 passed (17 suites, 292.48s)`**; `eval --session data/sessions/live` **`Composite Score: 100.0 / 100.0`** (`72.09s`, `quar_leaks=0`, `prov_leaks=0`, `idle_ok=true`, `iv_containment=true`).

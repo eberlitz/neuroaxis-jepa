@@ -1,0 +1,342 @@
+{
+  "version": "m102-sense-v1",
+  "description": "Held-out multilingual (EN/PT/ES/DE) homograph-in-context dialogue probe, strictly disjoint from WiC dev and M97-M100 dialogue suites.",
+  "cases": [
+    {
+      "id": "en_crane_bird",
+      "lang": "en",
+      "homograph": "crane",
+      "topic_label": "wetland",
+      "expected_sense_label": "bird",
+      "distractor_sense_label": "machine",
+      "topic_words": ["wetland", "habitat", "migration", "feather"],
+      "distractor_words": ["construction", "steel", "lifting", "tower"],
+      "turns": [
+        "We observed wetland habitat migration with a feather.",
+        "What is a crane?"
+      ]
+    },
+    {
+      "id": "en_crane_machine",
+      "lang": "en",
+      "homograph": "crane",
+      "topic_label": "construction",
+      "expected_sense_label": "machine",
+      "distractor_sense_label": "bird",
+      "topic_words": ["construction", "steel", "lifting", "tower"],
+      "distractor_words": ["wetland", "habitat", "migration", "feather"],
+      "turns": [
+        "The construction tower handles steel lifting.",
+        "What is a crane?"
+      ]
+    },
+    {
+      "id": "en_mercury_planet",
+      "lang": "en",
+      "homograph": "mercury",
+      "topic_label": "astronomy",
+      "expected_sense_label": "planet",
+      "distractor_sense_label": "metal",
+      "topic_words": ["astronomy", "solar", "orbit", "telescope"],
+      "distractor_words": ["thermometer", "liquid", "chemistry", "alloy"],
+      "turns": [
+        "In astronomy a telescope tracks solar orbit.",
+        "What is mercury?"
+      ]
+    },
+    {
+      "id": "en_mercury_metal",
+      "lang": "en",
+      "homograph": "mercury",
+      "topic_label": "chemistry",
+      "expected_sense_label": "metal",
+      "distractor_sense_label": "planet",
+      "topic_words": ["thermometer", "liquid", "chemistry", "alloy"],
+      "distractor_words": ["astronomy", "solar", "orbit", "telescope"],
+      "turns": [
+        "In chemistry a thermometer measures liquid alloy.",
+        "What is mercury?"
+      ]
+    },
+    {
+      "id": "en_mole_animal",
+      "lang": "en",
+      "homograph": "mole",
+      "topic_label": "mammal",
+      "expected_sense_label": "animal",
+      "distractor_sense_label": "unit",
+      "topic_words": ["burrow", "soil", "mammal", "garden"],
+      "distractor_words": ["molecule", "avogadro", "molar", "laboratory"],
+      "turns": [
+        "A mammal digs a burrow in garden soil.",
+        "What is a mole?"
+      ]
+    },
+    {
+      "id": "en_mole_unit",
+      "lang": "en",
+      "homograph": "mole",
+      "topic_label": "molecule",
+      "expected_sense_label": "unit",
+      "distractor_sense_label": "animal",
+      "topic_words": ["molecule", "avogadro", "molar", "laboratory"],
+      "distractor_words": ["burrow", "soil", "mammal", "garden"],
+      "turns": [
+        "The laboratory computes molar molecule avogadro count.",
+        "What is a mole?"
+      ]
+    },
+    {
+      "id": "pt_manga_fruta",
+      "lang": "pt",
+      "homograph": "manga",
+      "topic_label": "pomar",
+      "expected_sense_label": "fruta",
+      "distractor_sense_label": "tecido",
+      "topic_words": ["pomar", "doce", "arvore", "colheita"],
+      "distractor_words": ["camisa", "roupa", "alfaiate", "costura"],
+      "turns": [
+        "No pomar colheita traz doce de arvore.",
+        "O que é manga?"
+      ]
+    },
+    {
+      "id": "pt_manga_tecido",
+      "lang": "pt",
+      "homograph": "manga",
+      "topic_label": "camisa",
+      "expected_sense_label": "tecido",
+      "distractor_sense_label": "fruta",
+      "topic_words": ["camisa", "roupa", "alfaiate", "costura"],
+      "distractor_words": ["pomar", "doce", "arvore", "colheita"],
+      "turns": [
+        "O alfaiate faz costura de camisa e roupa.",
+        "O que é manga?"
+      ]
+    },
+    {
+      "id": "pt_vela_pano",
+      "lang": "pt",
+      "homograph": "vela",
+      "topic_label": "barco",
+      "expected_sense_label": "pano",
+      "distractor_sense_label": "cera",
+      "topic_words": ["barco", "vento", "mar", "mastro"],
+      "distractor_words": ["fogo", "pavio", "luz", "chama"],
+      "turns": [
+        "No mar o vento empurra barco e mastro.",
+        "O que é vela?"
+      ]
+    },
+    {
+      "id": "pt_vela_cera",
+      "lang": "pt",
+      "homograph": "vela",
+      "topic_label": "fogo",
+      "expected_sense_label": "cera",
+      "distractor_sense_label": "pano",
+      "topic_words": ["fogo", "pavio", "luz", "chama"],
+      "distractor_words": ["barco", "vento", "mar", "mastro"],
+      "turns": [
+        "O pavio cria chama de fogo e luz.",
+        "O que é vela?"
+      ]
+    },
+    {
+      "id": "pt_banco_assento",
+      "lang": "pt",
+      "homograph": "banco",
+      "topic_label": "praca",
+      "expected_sense_label": "assento",
+      "distractor_sense_label": "financa",
+      "topic_words": ["praca", "madeira", "jardim", "descanso"],
+      "distractor_words": ["dinheiro", "conta", "credito", "juros"],
+      "turns": [
+        "No jardim da praca madeira traz descanso.",
+        "O que é banco?"
+      ]
+    },
+    {
+      "id": "pt_banco_financa",
+      "lang": "pt",
+      "homograph": "banco",
+      "topic_label": "dinheiro",
+      "expected_sense_label": "financa",
+      "distractor_sense_label": "assento",
+      "topic_words": ["dinheiro", "conta", "credito", "juros"],
+      "distractor_words": ["praca", "madeira", "jardim", "descanso"],
+      "turns": [
+        "A conta guarda dinheiro credito e juros.",
+        "O que é banco?"
+      ]
+    },
+    {
+      "id": "es_banco_asiento",
+      "lang": "es",
+      "homograph": "banco",
+      "topic_label": "parque",
+      "expected_sense_label": "asiento",
+      "distractor_sense_label": "finanza",
+      "topic_words": ["parque", "madera", "jardin", "descanso"],
+      "distractor_words": ["dinero", "cuenta", "credito", "interes"],
+      "turns": [
+        "En el jardin del parque madera da descanso.",
+        "¿Qué es banco?"
+      ]
+    },
+    {
+      "id": "es_banco_finanza",
+      "lang": "es",
+      "homograph": "banco",
+      "topic_label": "dinero",
+      "expected_sense_label": "finanza",
+      "distractor_sense_label": "asiento",
+      "topic_words": ["dinero", "cuenta", "credito", "interes"],
+      "distractor_words": ["parque", "madera", "jardin", "descanso"],
+      "turns": [
+        "La cuenta guarda dinero credito e interes.",
+        "¿Qué es banco?"
+      ]
+    },
+    {
+      "id": "es_vela_tela",
+      "lang": "es",
+      "homograph": "vela",
+      "topic_label": "barco",
+      "expected_sense_label": "tela",
+      "distractor_sense_label": "cera",
+      "topic_words": ["barco", "viento", "mar", "mastil"],
+      "distractor_words": ["fuego", "mecha", "luz", "llama"],
+      "turns": [
+        "En el mar viento mueve barco y mastil.",
+        "¿Qué es vela?"
+      ]
+    },
+    {
+      "id": "es_vela_cera",
+      "lang": "es",
+      "homograph": "vela",
+      "topic_label": "fuego",
+      "expected_sense_label": "cera",
+      "distractor_sense_label": "tela",
+      "topic_words": ["fuego", "mecha", "luz", "llama"],
+      "distractor_words": ["barco", "viento", "mar", "mastil"],
+      "turns": [
+        "La mecha enciende llama de fuego y luz.",
+        "¿Qué es vela?"
+      ]
+    },
+    {
+      "id": "es_planta_vegetal",
+      "lang": "es",
+      "homograph": "planta",
+      "topic_label": "jardin",
+      "expected_sense_label": "vegetal",
+      "distractor_sense_label": "fabrica",
+      "topic_words": ["jardin", "hoja", "raiz", "tierra"],
+      "distractor_words": ["maquina", "produccion", "industria", "acero"],
+      "turns": [
+        "En el jardin tierra nutre hoja y raiz.",
+        "¿Qué es planta?"
+      ]
+    },
+    {
+      "id": "es_planta_fabrica",
+      "lang": "es",
+      "homograph": "planta",
+      "topic_label": "industria",
+      "expected_sense_label": "fabrica",
+      "distractor_sense_label": "vegetal",
+      "topic_words": ["maquina", "produccion", "industria", "acero"],
+      "distractor_words": ["jardin", "hoja", "raiz", "tierra"],
+      "turns": [
+        "La industria usa maquina de acero para produccion.",
+        "¿Qué es planta?"
+      ]
+    },
+    {
+      "id": "de_schloss_gebaeude",
+      "lang": "de",
+      "homograph": "schloss",
+      "topic_label": "burg",
+      "expected_sense_label": "gebaeude",
+      "distractor_sense_label": "mechanik",
+      "topic_words": ["koenig", "turm", "burg", "palast"],
+      "distractor_words": ["tuer", "schluessel", "metall", "riegel"],
+      "turns": [
+        "Der koenig wohnt im turm der burg palast.",
+        "Was ist schloss?"
+      ]
+    },
+    {
+      "id": "de_schloss_mechanik",
+      "lang": "de",
+      "homograph": "schloss",
+      "topic_label": "tuer",
+      "expected_sense_label": "mechanik",
+      "distractor_sense_label": "gebaeude",
+      "topic_words": ["tuer", "schluessel", "metall", "riegel"],
+      "distractor_words": ["koenig", "turm", "burg", "palast"],
+      "turns": [
+        "Der schluessel oeffnet riegel aus metall an der tuer.",
+        "Was ist schloss?"
+      ]
+    },
+    {
+      "id": "de_ton_klang",
+      "lang": "de",
+      "homograph": "ton",
+      "topic_label": "musik",
+      "expected_sense_label": "klang",
+      "distractor_sense_label": "erde",
+      "topic_words": ["musik", "lied", "instrument", "melodie"],
+      "distractor_words": ["toepfer", "lehm", "gefaess", "keramik"],
+      "turns": [
+        "Ein instrument spielt melodie und lied in musik.",
+        "Was ist ton?"
+      ]
+    },
+    {
+      "id": "de_ton_erde",
+      "lang": "de",
+      "homograph": "ton",
+      "topic_label": "keramik",
+      "expected_sense_label": "erde",
+      "distractor_sense_label": "klang",
+      "topic_words": ["toepfer", "lehm", "gefaess", "keramik"],
+      "distractor_words": ["musik", "lied", "instrument", "melodie"],
+      "turns": [
+        "Der toepfer formt lehm zu keramik gefaess.",
+        "Was ist ton?"
+      ]
+    },
+    {
+      "id": "de_strauss_vogel",
+      "lang": "de",
+      "homograph": "strauss",
+      "topic_label": "savanne",
+      "expected_sense_label": "vogel",
+      "distractor_sense_label": "blume",
+      "topic_words": ["savanne", "feder", "tier", "nest"],
+      "distractor_words": ["garten", "rose", "vase", "duft"],
+      "turns": [
+        "In der savanne baut ein tier ein nest mit feder.",
+        "Was ist strauss?"
+      ]
+    },
+    {
+      "id": "de_strauss_blume",
+      "lang": "de",
+      "homograph": "strauss",
+      "topic_label": "garten",
+      "expected_sense_label": "blume",
+      "distractor_sense_label": "vogel",
+      "topic_words": ["garten", "rose", "vase", "duft"],
+      "distractor_words": ["savanne", "feder", "tier", "nest"],
+      "turns": [
+        "Eine rose aus dem garten hat duft in der vase.",
+        "Was ist strauss?"
+      ]
+    }
+  ]
+}

@@ -177,10 +177,12 @@ fn strip_leading_article(s: &str, is_pt: bool) -> &str {
     trimmed
 }
 
-fn resolve_all_query_targets(
+fn resolve_all_query_targets_with_topic(
     memory: &AssociativeMemory,
     lang: &LanguageTag,
     raw_target: &str,
+    topic_vec: &[f32],
+    topic_neighbors: &[(ConceptId, f32)],
 ) -> Vec<ConceptId> {
     let trimmed = raw_target.trim();
     if trimmed.is_empty() {
@@ -208,9 +210,18 @@ fn resolve_all_query_targets(
             variants.push(sing);
         }
     }
+    let has_topic = !topic_vec.is_empty() || !topic_neighbors.is_empty();
     let mut out: Vec<ConceptId> = Vec::new();
     let collect_hits = |hits: &[(ConceptId, f32)], out: &mut Vec<ConceptId>| {
         for &(cid, _) in hits {
+            let canon = memory.canonical_id(cid);
+            if memory.concept(canon).is_some() && !out.contains(&canon) {
+                out.push(canon);
+            }
+        }
+    };
+    let collect_topic_hits = |hits: &[(ConceptId, f32, f32)], out: &mut Vec<ConceptId>| {
+        for &(cid, _, _) in hits {
             let canon = memory.canonical_id(cid);
             if memory.concept(canon).is_some() && !out.contains(&canon) {
                 out.push(canon);
@@ -221,7 +232,14 @@ fn resolve_all_query_targets(
         if candidate.is_empty() {
             continue;
         }
-        collect_hits(&memory.resolve_lexeme(lang, candidate), &mut out);
+        if has_topic {
+            collect_topic_hits(
+                &memory.resolve_lexeme_with_topic(lang, candidate, None, topic_vec, topic_neighbors),
+                &mut out,
+            );
+        } else {
+            collect_hits(&memory.resolve_lexeme(lang, candidate), &mut out);
+        }
         if !out.is_empty() {
             return out;
         }
@@ -232,13 +250,46 @@ fn resolve_all_query_targets(
             if candidate.is_empty() {
                 continue;
             }
-            collect_hits(&memory.resolve_lexeme(&en, candidate), &mut out);
+            if has_topic {
+                collect_topic_hits(
+                    &memory.resolve_lexeme_with_topic(
+                        &en,
+                        candidate,
+                        None,
+                        topic_vec,
+                        topic_neighbors,
+                    ),
+                    &mut out,
+                );
+            } else {
+                collect_hits(&memory.resolve_lexeme(&en, candidate), &mut out);
+            }
             if !out.is_empty() {
                 return out;
             }
         }
     }
     out
+}
+
+fn resolve_all_query_targets(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    raw_target: &str,
+) -> Vec<ConceptId> {
+    resolve_all_query_targets_with_topic(memory, lang, raw_target, &[], &[])
+}
+
+fn resolve_query_target_with_topic(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    raw_target: &str,
+    topic_vec: &[f32],
+    topic_neighbors: &[(ConceptId, f32)],
+) -> Option<ConceptId> {
+    resolve_all_query_targets_with_topic(memory, lang, raw_target, topic_vec, topic_neighbors)
+        .into_iter()
+        .next()
 }
 
 fn resolve_query_target(
@@ -1967,10 +2018,34 @@ pub fn try_answer_memory_query_at(
     text: &str,
     now_unix_secs: u64,
 ) -> Option<MemoryQaResult> {
+    try_answer_memory_query_at_with_topic(memory, lang, text, now_unix_secs, &[], &[])
+}
+
+pub fn try_answer_memory_query_at_with_topic(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    text: &str,
+    now_unix_secs: u64,
+    topic_vec: &[f32],
+    topic_neighbors: &[(ConceptId, f32)],
+) -> Option<MemoryQaResult> {
     let (kind, query_lang) = parse_memory_query(memory, lang, text)?;
+    let has_topic = !topic_vec.is_empty() || !topic_neighbors.is_empty();
     let res = match &kind {
         MemoryQueryKind::DefineConcept { surface, target } => {
-            answer_define_concept(memory, &query_lang, surface, *target)
+            let resolved_target = if has_topic {
+                resolve_query_target_with_topic(
+                    memory,
+                    &query_lang,
+                    surface,
+                    topic_vec,
+                    topic_neighbors,
+                )
+                .or(*target)
+            } else {
+                *target
+            };
+            answer_define_concept(memory, &query_lang, surface, resolved_target)
         }
         MemoryQueryKind::ExamplesOfCategory { surface, target } => {
             answer_examples_of_category(memory, &query_lang, surface, *target)
@@ -2185,7 +2260,34 @@ pub fn try_answer_memory_query_with_grammar(
     now_unix_secs: u64,
     grammar: &GrammarRuleStore,
 ) -> Option<MemoryQaResult> {
-    if let Some(res) = try_answer_memory_query_at(memory, lang, text, now_unix_secs) {
+    try_answer_memory_query_with_grammar_and_topic(
+        memory,
+        lang,
+        text,
+        now_unix_secs,
+        grammar,
+        &[],
+        &[],
+    )
+}
+
+pub fn try_answer_memory_query_with_grammar_and_topic(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    text: &str,
+    now_unix_secs: u64,
+    grammar: &GrammarRuleStore,
+    topic_vec: &[f32],
+    topic_neighbors: &[(ConceptId, f32)],
+) -> Option<MemoryQaResult> {
+    if let Some(res) = try_answer_memory_query_at_with_topic(
+        memory,
+        lang,
+        text,
+        now_unix_secs,
+        topic_vec,
+        topic_neighbors,
+    ) {
         return Some(res);
     }
     let norm = normalize_discourse_text_with_grammar(text, lang, false, grammar);
@@ -2193,18 +2295,37 @@ pub fn try_answer_memory_query_with_grammar(
     let (prefix_len, intent) = grammar.match_question_schema(lang, &tokens)?;
     let target_slice = grammar.strip_leading_determiner(lang, &tokens[prefix_len..]);
     let head_tok = target_slice.last()?;
+    let has_topic = !topic_vec.is_empty() || !topic_neighbors.is_empty();
 
     // Resolve target concept in `lang` (exact lookup, then MDL morphology suffixes).
-    let mut target_cid = memory
-        .resolve_lexeme(lang, head_tok)
-        .first()
-        .map(|&(c, _)| memory.canonical_id(c));
+    let mut target_cid = if has_topic {
+        memory
+            .resolve_lexeme_with_topic(lang, head_tok, None, topic_vec, topic_neighbors)
+            .first()
+            .map(|&(c, _, _)| memory.canonical_id(c))
+    } else {
+        memory
+            .resolve_lexeme(lang, head_tok)
+            .first()
+            .map(|&(c, _)| memory.canonical_id(c))
+    };
     if target_cid.is_none() {
         for suf in grammar.morphology_suffixes_for(lang) {
             if let Some(stem) = head_tok.strip_suffix(suf) {
                 if stem.chars().count() >= 3 {
-                    if let Some(&(c, _)) = memory.resolve_lexeme(lang, stem).first() {
-                        target_cid = Some(memory.canonical_id(c));
+                    let hit = if has_topic {
+                        memory
+                            .resolve_lexeme_with_topic(lang, stem, None, topic_vec, topic_neighbors)
+                            .first()
+                            .map(|&(c, _, _)| memory.canonical_id(c))
+                    } else {
+                        memory
+                            .resolve_lexeme(lang, stem)
+                            .first()
+                            .map(|&(c, _)| memory.canonical_id(c))
+                    };
+                    if let Some(c) = hit {
+                        target_cid = Some(c);
                         break;
                     }
                 }

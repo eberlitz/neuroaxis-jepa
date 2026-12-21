@@ -2598,6 +2598,172 @@ impl AssociativeMemory {
             .collect()
     }
 
+    /// Computes cosine similarity between a normalized active-topic vector and a sense's
+    /// embedding plus its hypernym / confirmed-relation / top-synapse neighborhood (`M102`).
+    pub fn sense_neighborhood_similarity(&self, cid: ConceptId, norm_topic: &[f32]) -> f32 {
+        if self.dim == 0 || norm_topic.len() != self.dim || l2_norm(norm_topic) <= 1e-4 {
+            return 0.0;
+        }
+        let canon = self.canonical_id(cid);
+        let direct_sim = self
+            .concept_embedding(canon)
+            .map(|e| cosine_similarity(norm_topic, e))
+            .unwrap_or(0.0);
+
+        let mut nbr_ids: Vec<ConceptId> = Vec::new();
+        for &(hid, _) in &self.hypernym_chain(canon, 2) {
+            let hc = self.canonical_id(hid);
+            if hc != canon && !nbr_ids.contains(&hc) {
+                nbr_ids.push(hc);
+            }
+        }
+        for rel in self.all_relations_for(canon) {
+            if rel.is_confirmed() && rel.weight > 0.2 {
+                let tc = self.canonical_id(rel.target);
+                if tc != canon && !nbr_ids.contains(&tc) {
+                    nbr_ids.push(tc);
+                }
+            }
+        }
+        if nbr_ids.len() < 4 {
+            for (nid, _, _) in self.top_neighbors(canon, &LanguageTag::en(), 8) {
+                let nc = self.canonical_id(nid);
+                if nc != canon && !nbr_ids.contains(&nc) {
+                    nbr_ids.push(nc);
+                }
+            }
+        }
+
+        let mut sims: Vec<f32> = nbr_ids
+            .into_iter()
+            .filter_map(|nid| {
+                self.concept_embedding(nid)
+                    .map(|e| cosine_similarity(norm_topic, e))
+            })
+            .collect();
+        if sims.is_empty() {
+            return direct_sim.clamp(-1.0, 1.0);
+        }
+        sims.sort_by(|a, b| b.total_cmp(a));
+        let top1 = sims[0];
+        let k = sims.len().min(3);
+        let mean_top3 = sims[..k].iter().sum::<f32>() / k as f32;
+        let nbr_emb_sim = 0.5 * top1 + 0.5 * mean_top3;
+        (0.45 * direct_sim + 0.55 * nbr_emb_sim).clamp(-1.0, 1.0)
+    }
+
+    /// Topic-conditioned lexeme resolution (`M102`). When `surface` is monosemous or no active
+    /// topic/neighbors are supplied, delegates identically to [`Self::resolve_lexeme_with_hint`].
+    /// When `surface` is polysemous and topic context exists, biases candidate ranking by
+    /// cosine similarity between each sense's embedding + neighborhood and the active topic vector
+    /// plus direct/1-hop neighbor overlap (zero hardcoded word lists, Invariant 1).
+    pub fn resolve_lexeme_with_topic(
+        &self,
+        lang: &LanguageTag,
+        surface: &str,
+        pos_hint: Option<PartOfSpeech>,
+        topic_vec: &[f32],
+        active_neighbors: &[(ConceptId, f32)],
+    ) -> Vec<(ConceptId, f32, f32)> {
+        let norm = normalize_token(surface);
+        if norm.is_empty() {
+            return Vec::new();
+        }
+        let mut pool: Vec<(ConceptId, f32)> = Vec::new();
+        if let Some(hits) = self.lexicon.get(&(lang.clone(), norm.clone())) {
+            for &(cid, conf) in hits {
+                let canon = self.canonical_id(cid);
+                if !self.concepts.contains_key(&canon) {
+                    continue;
+                }
+                if let Some(ex) = pool.iter_mut().find(|(id, _)| *id == canon) {
+                    ex.1 = ex.1.max(conf);
+                } else {
+                    pool.push((canon, conf));
+                }
+            }
+        }
+        for (cid, conf) in self.collect_morphological_hits(lang, &norm) {
+            if let Some(ex) = pool.iter_mut().find(|(id, _)| *id == cid) {
+                ex.1 = ex.1.max(conf);
+            } else {
+                pool.push((cid, conf));
+            }
+        }
+        if pool.is_empty() {
+            return Vec::new();
+        }
+
+        let has_topic = self.dim > 0 && topic_vec.len() == self.dim && l2_norm(topic_vec) > 1e-4;
+        if pool.len() <= 1 || (!has_topic && active_neighbors.is_empty()) {
+            return self
+                .resolve_lexeme_with_hint(lang, surface, pos_hint)
+                .into_iter()
+                .map(|(cid, conf)| (cid, conf, 0.0))
+                .collect();
+        }
+
+        let norm_topic = has_topic.then(|| l2_normalize(topic_vec));
+
+        let mut scored: Vec<(ConceptId, f32, f32, f32)> = pool
+            .into_iter()
+            .map(|(cid, conf)| {
+                let topic_sim = norm_topic
+                    .as_ref()
+                    .map(|nt| self.sense_neighborhood_similarity(cid, nt))
+                    .unwrap_or(0.0);
+                let mut nbr_sim = 0.0f32;
+                if !active_neighbors.is_empty() {
+                    let direct_hyps: Vec<ConceptId> = self
+                        .hypernym_chain(cid, 2)
+                        .into_iter()
+                        .map(|(h, _)| self.canonical_id(h))
+                        .collect();
+                    let rel_targets: Vec<ConceptId> = self
+                        .all_relations_for(cid)
+                        .into_iter()
+                        .filter(|r| r.is_confirmed() && r.weight > 0.2)
+                        .map(|r| self.canonical_id(r.target))
+                        .collect();
+                    for &(raw_nid, act) in active_neighbors {
+                        let nid = self.canonical_id(raw_nid);
+                        if nid == cid {
+                            continue;
+                        }
+                        let a = act.clamp(0.0, 1.0);
+                        let syn = (self.synapse_weight(cid, nid) * a).clamp(0.0, 1.0);
+                        nbr_sim = nbr_sim.max(syn);
+                        if direct_hyps.contains(&nid) || rel_targets.contains(&nid) {
+                            nbr_sim = nbr_sim.max(0.85 * a);
+                        } else if !direct_hyps.is_empty() {
+                            let n_hyps = self.hypernym_chain(nid, 1);
+                            if n_hyps
+                                .iter()
+                                .any(|(nh, _)| direct_hyps.contains(&self.canonical_id(*nh)))
+                            {
+                                nbr_sim = nbr_sim.max(0.85 * a);
+                            }
+                        }
+                    }
+                }
+                let pos_bonus = pos_hint.map(|h| self.pos_match_bonus(cid, h)).unwrap_or(0.0);
+                let combined = conf + pos_bonus + 1.20 * topic_sim + 0.45 * nbr_sim;
+                (cid, combined, topic_sim, conf)
+            })
+            .collect();
+
+        scored.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| b.2.total_cmp(&a.2))
+                .then_with(|| b.3.total_cmp(&a.3))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        scored
+            .into_iter()
+            .map(|(cid, combined, tsim, _)| (cid, combined, tsim))
+            .collect()
+    }
+
     /// Returns all distinct canonical [`ConceptId`] senses bound to `surface` in `lang`
     /// (exact entries plus POS-compatible morphological lemma hits).
     pub fn all_senses_for(&self, lang: &LanguageTag, surface: &str) -> Vec<ConceptId> {
@@ -13561,5 +13727,89 @@ mod m97_priming_tests {
         assert_eq!(mem.label_for(cid, &pt), "cachorro");
         mem.clear_lexical_priming();
         assert_eq!(mem.label_for(cid, &pt), "cachorra");
+    }
+
+    #[test]
+    fn m102_resolve_lexeme_with_topic_disambiguates_homograph_by_neighborhood() {
+        let dim = 16;
+        let mut mem = AssociativeMemory::new(dim);
+        let en = LanguageTag::en();
+
+        let mut vec_a = vec![0.0f32; dim];
+        vec_a[0] = 1.0;
+        let mut vec_b = vec![0.0f32; dim];
+        vec_b[1] = 1.0;
+
+        let hyp_a = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("avian".into()),
+                vec_a.clone(),
+                None,
+                0,
+            )
+            .expect("insert hyp_a");
+        let hyp_b = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("machinery".into()),
+                vec_b.clone(),
+                None,
+                0,
+            )
+            .expect("insert hyp_b");
+
+        let sense_a = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("crane bird".into()),
+                vec_a.clone(),
+                None,
+                0,
+            )
+            .expect("insert sense_a");
+        let sense_b = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("crane hoist".into()),
+                vec_b.clone(),
+                None,
+                0,
+            )
+            .expect("insert sense_b");
+
+        mem.bind_lexeme_hebbian("crane", en.clone(), sense_a, 0.85);
+        mem.bind_lexeme_hebbian("crane", en.clone(), sense_b, 0.85);
+        mem.learn_relation_with_source_status(
+            sense_a,
+            SemanticRelationKind::Hypernym,
+            hyp_a,
+            0.9,
+            0,
+            RelationSource::Dictionary,
+        );
+        mem.learn_relation_with_source_status(
+            sense_b,
+            SemanticRelationKind::Hypernym,
+            hyp_b,
+            0.9,
+            0,
+            RelationSource::Dictionary,
+        );
+
+        let hits_a = mem.resolve_lexeme_with_topic(&en, "crane", None, &vec_a, &[]);
+        assert_eq!(hits_a[0].0, sense_a);
+        let hits_b = mem.resolve_lexeme_with_topic(&en, "crane", None, &vec_b, &[]);
+        assert_eq!(hits_b[0].0, sense_b);
+
+        // Cold-start (empty topic) falls back identically to resolve_lexeme_with_hint.
+        let cold = mem.resolve_lexeme_with_topic(&en, "crane", None, &[], &[]);
+        let plain = mem.resolve_lexeme_with_hint(&en, "crane", None);
+        assert_eq!(cold.len(), plain.len());
+        assert_eq!(cold[0].0, plain[0].0);
     }
 }

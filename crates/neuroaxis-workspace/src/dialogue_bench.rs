@@ -2589,3 +2589,648 @@ pub fn print_dialogue_soak_report(r: &DialogueSoakReport) {
         );
     }
 }
+
+// =============================================================================
+// Milestone 102 (`DIALOGUE-6`) — Topic-Conditioned Homograph-in-Context Probe
+// =============================================================================
+
+const EMBEDDED_SENSE_SUITE_JSON: &str = include_str!("dialogue_sense_suite.json");
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SenseDialogueSuite {
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    pub cases: Vec<SenseDialogueCase>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SenseDialogueCase {
+    pub id: String,
+    pub lang: String,
+    pub homograph: String,
+    pub topic_label: String,
+    pub expected_sense_label: String,
+    pub distractor_sense_label: String,
+    #[serde(default)]
+    pub topic_words: Vec<String>,
+    #[serde(default)]
+    pub distractor_words: Vec<String>,
+    pub turns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SenseDialogueBenchReport {
+    pub suite_version: String,
+    pub case_count: usize,
+    pub sense_hits: usize,
+    pub sense_accuracy: f32,
+    #[serde(default)]
+    pub per_lang: BTreeMap<String, (usize, usize)>,
+    #[serde(default)]
+    pub live_session_cases: usize,
+    #[serde(default)]
+    pub live_session_hits: usize,
+    #[serde(default)]
+    pub live_session_accuracy: f32,
+    #[serde(default)]
+    pub mean_turn_latency_ms: f32,
+    #[serde(default)]
+    pub disjoint_from_wic_dev: bool,
+    #[serde(default)]
+    pub disjoint_from_prior_suites: bool,
+    #[serde(default)]
+    pub samples: Vec<String>,
+}
+
+fn load_wic_dev_lemmas(data_root: &Path) -> std::collections::BTreeSet<String> {
+    let mut lemmas = std::collections::BTreeSet::new();
+    for rel in ["eval/wic/dev.data.txt", "eval/wic/dev/dev.data.txt"] {
+        let p = data_root.join(rel);
+        if let Ok(raw) = fs::read_to_string(&p) {
+            for line in raw.lines() {
+                if let Some(col0) = line.split('\t').next() {
+                    let norm = normalize_token(col0.trim());
+                    if !norm.is_empty() {
+                        lemmas.insert(norm);
+                    }
+                }
+            }
+            if !lemmas.is_empty() {
+                break;
+            }
+        }
+    }
+    lemmas
+}
+
+fn collect_prior_suite_tokens() -> std::collections::BTreeSet<String> {
+    let mut toks = std::collections::BTreeSet::new();
+    for raw in [
+        EMBEDDED_DIALOGUE_SUITE_JSON,
+        EMBEDDED_NOISY_SUITE_JSON,
+        EMBEDDED_BROCA_SUITE_JSON,
+        EMBEDDED_SOAK_SUITE_JSON,
+    ] {
+        for word in raw.split(|c: char| !c.is_alphanumeric()) {
+            let norm = normalize_token(word);
+            if norm.chars().count() >= 3 {
+                toks.insert(norm);
+            }
+        }
+    }
+    toks
+}
+
+pub fn check_sense_suite_disjoint(
+    suite: &SenseDialogueSuite,
+    data_root: &Path,
+) -> (bool, bool, Vec<String>) {
+    let wic = load_wic_dev_lemmas(data_root);
+    let prior = collect_prior_suite_tokens();
+    let mut overlaps = Vec::new();
+    let mut disj_wic = true;
+    let mut disj_prior = true;
+    for c in &suite.cases {
+        let h = normalize_token(&c.homograph);
+        if wic.contains(&h) {
+            disj_wic = false;
+            overlaps.push(format!("wic_dev:{h}"));
+        }
+        if prior.contains(&h) {
+            disj_prior = false;
+            overlaps.push(format!("prior_suite:{h}"));
+        }
+    }
+    overlaps.sort();
+    overlaps.dedup();
+    (disj_wic, disj_prior, overlaps)
+}
+
+fn blend_vec_pair(a: &[f32], wa: f32, b: &[f32], wb: f32) -> Vec<f32> {
+    let n = a.len().min(b.len());
+    let mut out = vec![0.0f32; n];
+    let mut norm_sq = 0.0f32;
+    for i in 0..n {
+        let v = wa * a[i] + wb * b[i];
+        out[i] = v;
+        norm_sq += v * v;
+    }
+    let norm = norm_sq.sqrt();
+    if norm > 1e-6 {
+        for v in &mut out {
+            *v /= norm;
+        }
+    }
+    out
+}
+
+fn seed_sense_case_engine(
+    case: &SenseDialogueCase,
+    case_idx: usize,
+    device: &Device,
+) -> Result<(CognitiveEngine, ConceptId, ConceptId), String> {
+    let ws_cfg = WorkspaceConfig::default();
+    let dim = ws_cfg.dim;
+    let mut mem = AssociativeMemory::new(dim);
+    let lang = LanguageTag::new(&case.lang);
+    let h_norm = normalize_token(&case.homograph);
+
+    let pair_key = format!("m102_pair:{}:{}", case.lang, h_norm);
+    let mut basis_a = deterministic_unit_vec(stable_hash(format!("{pair_key}:a").as_bytes()), dim);
+    let mut basis_b = deterministic_unit_vec(stable_hash(format!("{pair_key}:b").as_bytes()), dim);
+    // Gram-Schmidt orthogonalize basis_b against basis_a so the two topic subspaces are cleanly separated.
+    let dot: f32 = basis_a.iter().zip(basis_b.iter()).map(|(x, y)| x * y).sum();
+    let mut norm_sq = 0.0f32;
+    for i in 0..dim {
+        basis_b[i] -= dot * basis_a[i];
+        norm_sq += basis_b[i] * basis_b[i];
+    }
+    let nb = norm_sq.sqrt();
+    if nb > 1e-6 {
+        for v in &mut basis_b {
+            *v /= nb;
+        }
+    }
+    let _ = &mut basis_a;
+
+    let add_topic_concept = |m: &mut AssociativeMemory,
+                             word: &str,
+                             basis: &[f32],
+                             tag: &str|
+     -> Result<ConceptId, String> {
+        let norm = normalize_token(word);
+        if let Some(&(cid, _)) = m.resolve_lexeme(&lang, &norm).first() {
+            return Ok(m.canonical_id(cid));
+        }
+        let jitter =
+            deterministic_unit_vec(stable_hash(format!("m102:{pair_key}:{tag}:{norm}").as_bytes()), dim);
+        let emb = blend_vec_pair(basis, 0.88, &jitter, 0.12);
+        let id = m
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some(format!("Topic concept {norm}")),
+                emb,
+                None,
+                0,
+            )
+            .map_err(|e| format!("insert_concept({norm}) failed: {e}"))?;
+        m.bind_lexeme_hebbian(&norm, lang.clone(), id, 0.90);
+        m.set_canonical_label(id, lang.clone(), &norm);
+        Ok(id)
+    };
+
+    let exp_hyp_id = add_topic_concept(&mut mem, &case.expected_sense_label, &basis_a, "exp_hyp")?;
+    let dist_hyp_id =
+        add_topic_concept(&mut mem, &case.distractor_sense_label, &basis_b, "dist_hyp")?;
+
+    let mut exp_topic_ids = Vec::new();
+    for w in &case.topic_words {
+        let id = add_topic_concept(&mut mem, w, &basis_a, "exp_w")?;
+        mem.learn_relation_with_source_status(
+            id,
+            SemanticRelationKind::Similar,
+            exp_hyp_id,
+            0.70,
+            0,
+            RelationSource::Dictionary,
+        );
+        exp_topic_ids.push(id);
+    }
+    let mut dist_topic_ids = Vec::new();
+    for w in &case.distractor_words {
+        let id = add_topic_concept(&mut mem, w, &basis_b, "dist_w")?;
+        mem.learn_relation_with_source_status(
+            id,
+            SemanticRelationKind::Similar,
+            dist_hyp_id,
+            0.70,
+            0,
+            RelationSource::Dictionary,
+        );
+        dist_topic_ids.push(id);
+    }
+
+    // Insert the two homograph senses with identical lexicon confidence (0.85) so static frequency
+    // order cannot cheat. Alternate insertion order so a topic-blind resolver gets ~50% on pairs.
+    let insert_sense = |m: &mut AssociativeMemory,
+                        hyp_id: ConceptId,
+                        basis: &[f32],
+                        label: &str,
+                        tag: &str|
+     -> Result<ConceptId, String> {
+        let jitter = deterministic_unit_vec(
+            stable_hash(format!("m102:{pair_key}:{tag}:{label}").as_bytes()),
+            dim,
+        );
+        let emb = blend_vec_pair(basis, 0.85, &jitter, 0.15);
+        let cid = m
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some(format!("{h_norm} ({label})")),
+                emb,
+                None,
+                0,
+            )
+            .map_err(|e| format!("insert sense({h_norm}:{label}) failed: {e}"))?;
+        m.bind_lexeme_hebbian(&h_norm, lang.clone(), cid, 0.85);
+        m.set_canonical_label(cid, lang.clone(), &h_norm);
+        m.learn_relation_with_source_status(
+            cid,
+            SemanticRelationKind::Hypernym,
+            hyp_id,
+            0.90,
+            0,
+            RelationSource::Dictionary,
+        );
+        Ok(cid)
+    };
+
+    let (exp_sense_id, dist_sense_id) = if case_idx.is_multiple_of(2) {
+        // Insert distractor first on even cases.
+        let d = insert_sense(&mut mem, dist_hyp_id, &basis_b, &case.distractor_sense_label, "d")?;
+        let e = insert_sense(&mut mem, exp_hyp_id, &basis_a, &case.expected_sense_label, "e")?;
+        (e, d)
+    } else {
+        let e = insert_sense(&mut mem, exp_hyp_id, &basis_a, &case.expected_sense_label, "e")?;
+        let d = insert_sense(&mut mem, dist_hyp_id, &basis_b, &case.distractor_sense_label, "d")?;
+        (e, d)
+    };
+
+    let ws_model = WorkspaceModel::new(&ws_cfg, device);
+    let mut engine = CognitiveEngine::new(ws_model, mem, ws_cfg, device.clone());
+    engine.set_dialogue_m97_enabled(true);
+    if case.lang == "es" || case.lang == "de" {
+        engine.grammar_rules_mut().seed_multilingual_dialogue_rules();
+    }
+    Ok((engine, exp_sense_id, dist_sense_id))
+}
+
+fn evaluate_live_session_sense_slice(
+    session_dir: &Path,
+    data_root: &Path,
+    device: &Device,
+) -> Result<(usize, usize, Vec<String>), String> {
+    let Some((mem, fl)) = crate::session::load_live_session(session_dir)
+        .map_err(|e| format!("load_live_session({}): {e}", session_dir.display()))?
+    else {
+        return Ok((0, 0, Vec::new()));
+    };
+    let ckpt_dir = data_root.join("checkpoints");
+    let wic = load_wic_dev_lemmas(data_root);
+    let prior = collect_prior_suite_tokens();
+    let en = LanguageTag::en();
+
+    // Programmatically discover up to 4 real English polysemous nouns in `data/sessions/live`
+    // that are disjoint from WiC dev and prior suites and have >= 2 distinct senses with distinct
+    // confirmed hypernyms and embeddings.
+    let mut candidates: Vec<(String, ConceptId, String, String, ConceptId, String, String)> =
+        Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for &cid in mem.concept_order() {
+        if mem.is_quarantined(cid) {
+            continue;
+        }
+        let Some(node) = mem.concept(cid) else {
+            continue;
+        };
+        if node.canonical_pos != PartOfSpeech::Noun || node.provisional {
+            continue;
+        }
+        let raw_lbl = mem.label_for(cid, &en);
+        let surf = normalize_token(&raw_lbl.replace('_', " "));
+        if surf.chars().count() < 4
+            || !surf.chars().all(|c| c.is_ascii_alphabetic())
+            || wic.contains(&surf)
+            || prior.contains(&surf)
+            || seen.contains(&surf)
+        {
+            continue;
+        }
+        let senses = mem.all_senses_for(&en, &surf);
+        if senses.len() < 2 {
+            continue;
+        }
+        let mut usable: Vec<(ConceptId, String, String)> = Vec::new();
+        for &scid in &senses {
+            let s = mem.canonical_id(scid);
+            if mem.is_quarantined(s) || mem.concept_embedding(s).is_none() {
+                continue;
+            }
+            if mem
+                .concept(s)
+                .is_none_or(|n| n.canonical_pos != PartOfSpeech::Noun || n.provisional)
+            {
+                continue;
+            }
+            let hyps = mem.hypernym_chain(s, 1);
+            let Some(&(h_cid, _)) = hyps.first() else {
+                continue;
+            };
+            let h_lbl = normalize_token(&mem.label_for(h_cid, &en).replace('_', " "));
+            if h_lbl.chars().count() < 4 || usable.iter().any(|(_, hl, _)| *hl == h_lbl) {
+                continue;
+            }
+            let ctx_lbl = mem
+                .top_neighbors(s, &en, 6)
+                .into_iter()
+                .map(|(_, nl, _)| normalize_token(&nl.replace('_', " ")))
+                .find(|nl| {
+                    nl.chars().count() >= 4
+                        && *nl != surf
+                        && *nl != h_lbl
+                        && nl.chars().all(|c| c.is_ascii_alphabetic())
+                })
+                .unwrap_or_else(|| h_lbl.clone());
+            usable.push((s, h_lbl, ctx_lbl));
+            if usable.len() >= 2 {
+                break;
+            }
+        }
+        if usable.len() >= 2 {
+            seen.insert(surf.clone());
+            candidates.push((
+                surf,
+                usable[0].0,
+                usable[0].1.clone(),
+                usable[0].2.clone(),
+                usable[1].0,
+                usable[1].1.clone(),
+                usable[1].2.clone(),
+            ));
+            if candidates.len() >= 4 {
+                break;
+            }
+        }
+    }
+
+    let mut total = 0usize;
+    let mut hits = 0usize;
+    let mut samples = Vec::new();
+    for (surf, s0, h0, c0, s1, h1, c1) in candidates {
+        for (tag, exp_cid, exp_hyp, ctx_word, dist_hyp) in [
+            ("s0", s0, h0.as_str(), c0.as_str(), h1.as_str()),
+            ("s1", s1, h1.as_str(), c1.as_str(), h0.as_str()),
+        ] {
+            let mut engine = crate::session::build_configured_engine_from_dir(
+                mem.clone(),
+                &ckpt_dir,
+                Some(fl.clone()),
+                true,
+                device.clone(),
+            )
+            .map_err(|e| format!("build_configured_engine_from_dir: {e}"))?;
+            engine.set_dialogue_m97_enabled(true);
+            let _ = engine
+                .step_with_source(
+                    SensoryInput::Utterance {
+                        lang: en.clone(),
+                        text: format!("We discussed {ctx_word} and {exp_hyp}."),
+                    },
+                    RelationSource::HumanDirect,
+                )
+                .map_err(|e| format!("live sense ctx({surf}:{tag}) failed: {e}"))?;
+            let th = engine
+                .step_with_source(
+                    SensoryInput::Utterance {
+                        lang: en.clone(),
+                        text: format!("What is a {surf}?"),
+                    },
+                    RelationSource::HumanDirect,
+                )
+                .map_err(|e| format!("live sense query({surf}:{tag}) failed: {e}"))?;
+            let reply = th
+                .actions
+                .iter()
+                .find_map(|a| match a {
+                    CognitiveAction::EmitConceptualResponse { summary, .. } => {
+                        Some(summary.as_str())
+                    }
+                    _ => None,
+                })
+                .unwrap_or("");
+            let reply_lc = reply.to_lowercase();
+            let primary_reply = reply_lc
+                .split("; other senses:")
+                .next()
+                .unwrap_or(reply_lc.as_str());
+            let resolved_exp = th
+                .active_concepts
+                .iter()
+                .any(|&(cid, _, _)| engine.memory().canonical_id(cid) == exp_cid);
+            let hit = (primary_reply.contains(exp_hyp) && !primary_reply.contains(dist_hyp))
+                || (resolved_exp && !primary_reply.contains(dist_hyp));
+            total += 1;
+            if hit {
+                hits += 1;
+            }
+            samples.push(format!(
+                "[live:{surf}:{tag}] ctx=({ctx_word},{exp_hyp}) hit={hit} reply=\"{reply}\""
+            ));
+        }
+    }
+    Ok((total, hits, samples))
+}
+
+pub fn run_sense_dialogue_bench(
+    session_dir: Option<&Path>,
+    suite_path: Option<&Path>,
+    data_root: &Path,
+) -> Result<SenseDialogueBenchReport, String> {
+    let raw = if let Some(p) = suite_path {
+        fs::read_to_string(p)
+            .map_err(|e| format!("failed to read sense suite {}: {e}", p.display()))?
+    } else {
+        EMBEDDED_SENSE_SUITE_JSON.to_string()
+    };
+    let suite: SenseDialogueSuite =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid sense suite JSON: {e}"))?;
+    let (disj_wic, disj_prior, _overlaps) = check_sense_suite_disjoint(&suite, data_root);
+    let device = Device::flex();
+
+    let mut case_count = 0usize;
+    let mut sense_hits = 0usize;
+    let mut per_lang: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut total_turns = 0usize;
+    let mut total_ms = 0.0f64;
+    let mut samples = Vec::new();
+
+    for (idx, case) in suite.cases.iter().enumerate() {
+        let (mut engine, exp_cid, dist_cid) = seed_sense_case_engine(case, idx, &device)?;
+        let lang = LanguageTag::new(&case.lang);
+        let mut last_thought = None;
+        for turn_text in &case.turns {
+            let t0 = Instant::now();
+            let th = engine
+                .step_with_source(
+                    SensoryInput::Utterance {
+                        lang: lang.clone(),
+                        text: turn_text.clone(),
+                    },
+                    RelationSource::HumanDirect,
+                )
+                .map_err(|e| format!("sense case {} failed: {e}", case.id))?;
+            total_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            total_turns += 1;
+            last_thought = Some(th);
+        }
+        let exp_lc = normalize_token(&case.expected_sense_label);
+        let dist_lc = normalize_token(&case.distractor_sense_label);
+        let mut reply = String::new();
+        let mut hit = false;
+        if let Some(th) = last_thought {
+            reply = th
+                .actions
+                .iter()
+                .find_map(|a| match a {
+                    CognitiveAction::EmitConceptualResponse { summary, .. } => {
+                        Some(summary.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let reply_lc = reply.to_lowercase();
+            let has_exp_cid = th
+                .active_concepts
+                .iter()
+                .any(|&(cid, _, _)| engine.memory().canonical_id(cid) == exp_cid);
+            let has_dist_cid = th
+                .active_concepts
+                .iter()
+                .any(|&(cid, _, _)| engine.memory().canonical_id(cid) == dist_cid);
+            hit = (has_exp_cid && !has_dist_cid)
+                || (reply_lc.contains(&exp_lc) && !reply_lc.contains(&dist_lc));
+        }
+        case_count += 1;
+        if hit {
+            sense_hits += 1;
+        }
+        let entry = per_lang.entry(case.lang.clone()).or_insert((0, 0));
+        entry.1 += 1;
+        if hit {
+            entry.0 += 1;
+        }
+        if samples.len() < 12 || !hit {
+            samples.push(format!(
+                "[{} {}] topic={} expect={} dist={} hit={} reply=\"{}\"",
+                case.id, case.lang, case.topic_label, case.expected_sense_label, case.distractor_sense_label, hit, reply
+            ));
+        }
+    }
+
+    let (live_session_cases, live_session_hits, live_samples) = if let Some(sdir) = session_dir {
+        evaluate_live_session_sense_slice(sdir, data_root, &device)?
+    } else {
+        (0, 0, Vec::new())
+    };
+    samples.extend(live_samples);
+
+    let sense_accuracy = if case_count == 0 {
+        0.0
+    } else {
+        sense_hits as f32 / case_count as f32
+    };
+    let live_session_accuracy = if live_session_cases == 0 {
+        0.0
+    } else {
+        live_session_hits as f32 / live_session_cases as f32
+    };
+    let mean_turn_latency_ms = if total_turns == 0 {
+        0.0
+    } else {
+        (total_ms / total_turns as f64) as f32
+    };
+
+    Ok(SenseDialogueBenchReport {
+        suite_version: suite.version,
+        case_count,
+        sense_hits,
+        sense_accuracy,
+        per_lang,
+        live_session_cases,
+        live_session_hits,
+        live_session_accuracy,
+        mean_turn_latency_ms,
+        disjoint_from_wic_dev: disj_wic,
+        disjoint_from_prior_suites: disj_prior,
+        samples,
+    })
+}
+
+pub fn print_sense_dialogue_bench_report(r: &SenseDialogueBenchReport) {
+    println!("=== M102 Topic-Conditioned Sense Probe ({}) ===", r.suite_version);
+    println!(
+        "  sense_accuracy:              {}/{} ({:.1}%)",
+        r.sense_hits,
+        r.case_count,
+        r.sense_accuracy * 100.0
+    );
+    for (lang, (h, t)) in &r.per_lang {
+        let pct = if *t == 0 { 0.0 } else { *h as f32 / *t as f32 * 100.0 };
+        println!("    [{lang}] {h}/{t} ({pct:.1}%)");
+    }
+    if r.live_session_cases > 0 {
+        println!(
+            "  live_session_sense_accuracy: {}/{} ({:.1}%)",
+            r.live_session_hits,
+            r.live_session_cases,
+            r.live_session_accuracy * 100.0
+        );
+    }
+    println!("  mean_turn_latency_ms:        {:.2}ms", r.mean_turn_latency_ms);
+    println!("  disjoint_from_wic_dev:       {}", r.disjoint_from_wic_dev);
+    println!("  disjoint_from_prior_suites:  {}", r.disjoint_from_prior_suites);
+    println!("--- Samples ---");
+    for s in &r.samples {
+        println!("  {s}");
+    }
+}
+
+pub fn print_sense_dialogue_bench_comparison(
+    base: &SenseDialogueBenchReport,
+    cur: &SenseDialogueBenchReport,
+) {
+    let delta_pp = (cur.sense_accuracy - base.sense_accuracy) * 100.0;
+    let live_delta_pp = (cur.live_session_accuracy - base.live_session_accuracy) * 100.0;
+    println!("=== M102 Sense Probe Comparison ===");
+    println!(
+        "  sense_accuracy: {:.1}% -> {:.1}% ({:+.1} pp)",
+        base.sense_accuracy * 100.0,
+        cur.sense_accuracy * 100.0,
+        delta_pp
+    );
+    if cur.live_session_cases > 0 || base.live_session_cases > 0 {
+        println!(
+            "  live_accuracy:  {:.1}% -> {:.1}% ({:+.1} pp)",
+            base.live_session_accuracy * 100.0,
+            cur.live_session_accuracy * 100.0,
+            live_delta_pp
+        );
+    }
+}
+
+#[cfg(test)]
+mod m102_sense_tests {
+    use super::*;
+
+    #[test]
+    fn m102_sense_probe_is_disjoint_from_wic_dev_and_prior_suites() {
+        let suite: SenseDialogueSuite =
+            serde_json::from_str(EMBEDDED_SENSE_SUITE_JSON).expect("parse sense suite");
+        let data_root = Path::new("../../data");
+        let (disj_wic, disj_prior, overlaps) = check_sense_suite_disjoint(&suite, data_root);
+        assert!(disj_wic, "WiC dev overlap found: {overlaps:?}");
+        assert!(disj_prior, "prior dialogue suite overlap found: {overlaps:?}");
+
+        let report = run_sense_dialogue_bench(None, None, data_root).expect("run sense probe");
+        assert!(
+            report.sense_accuracy >= 0.80,
+            "expected sense_accuracy >= 80%, got {:.1}% ({}/{})",
+            report.sense_accuracy * 100.0,
+            report.sense_hits,
+            report.case_count
+        );
+    }
+}

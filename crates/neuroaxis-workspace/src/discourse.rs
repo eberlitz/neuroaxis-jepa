@@ -351,6 +351,10 @@ pub struct DiscourseMemory {
     last_system_claim: Option<(ConceptId, SemanticRelationKind, ConceptId)>,
     /// Active conversational topic for 3rd-person follow-up resolution (`ele`/`isso`/`it`).
     last_topic: Option<(ConceptId, String)>,
+    /// L2-normalized decaying active-topic embedding (`M102`).
+    active_topic_vec: Vec<f32>,
+    /// Bounded top-12 grounded content concepts with decaying weights (`M102`).
+    active_topic_concepts: Vec<(ConceptId, f32)>,
 }
 
 impl DiscourseMemory {
@@ -364,6 +368,144 @@ impl DiscourseMemory {
         self.turns.clear();
         self.last_system_claim = None;
         self.last_topic = None;
+        self.active_topic_vec.clear();
+        self.active_topic_concepts.clear();
+    }
+
+    pub fn active_topic_vec(&self) -> &[f32] {
+        &self.active_topic_vec
+    }
+
+    pub fn active_topic_concepts(&self) -> &[(ConceptId, f32)] {
+        &self.active_topic_concepts
+    }
+
+    /// Updates the decaying active-topic embedding and bounded concept list from grounded
+    /// content concepts and an optional contextual turn embedding (`M102`).
+    pub fn update_active_topic(
+        &mut self,
+        memory: &AssociativeMemory,
+        active: &[(ConceptId, f32)],
+        ctx_emb: Option<&[f32]>,
+        decay: f32,
+    ) {
+        let d = decay.clamp(0.1, 0.95);
+        for (_, w) in &mut self.active_topic_concepts {
+            *w *= d;
+        }
+        self.active_topic_concepts.retain(|(_, w)| *w >= 0.10);
+
+        let dim = memory.dim();
+        let speaker_id = self.current_speaker.as_ref().map(|(id, _)| *id);
+        let self_id = self.self_agent.as_ref().map(|(id, _)| *id);
+
+        let mut surviving: Vec<(ConceptId, f32)> = Vec::new();
+        for &(raw_cid, w) in active {
+            if w <= 0.05 {
+                continue;
+            }
+            let canon = memory.canonical_id(raw_cid);
+            if memory.is_quarantined(canon)
+                || speaker_id == Some(canon)
+                || self_id == Some(canon)
+            {
+                continue;
+            }
+            let Some(node) = memory.concept(canon) else {
+                continue;
+            };
+            if node.provisional
+                || matches!(
+                    node.canonical_pos,
+                    PartOfSpeech::Determiner
+                        | PartOfSpeech::Pronoun
+                        | PartOfSpeech::Conjunction
+                        | PartOfSpeech::Preposition
+                        | PartOfSpeech::SpatialPreposition
+                )
+            {
+                continue;
+            }
+            if let Some(ex) = surviving.iter_mut().find(|(id, _)| *id == canon) {
+                ex.1 = ex.1.max(w);
+            } else {
+                surviving.push((canon, w.clamp(0.0, 1.0)));
+            }
+        }
+        surviving.sort_by(|a, b| b.1.total_cmp(&a.1));
+        surviving.truncate(6);
+
+        let norm_vec = |v: &[f32]| -> Option<Vec<f32>> {
+            let nsq: f32 = v.iter().map(|x| x * x).sum();
+            let n = nsq.sqrt();
+            if n <= 1e-4 {
+                return None;
+            }
+            Some(v.iter().map(|x| x / n).collect())
+        };
+
+        let mut concept_blend = if dim > 0 { vec![0.0f32; dim] } else { Vec::new() };
+        let mut has_concept_vec = false;
+        if dim > 0 {
+            for &(cid, w) in &surviving {
+                if let Some(emb) = memory.concept_embedding(cid) {
+                    if emb.len() == dim {
+                        if let Some(unit) = norm_vec(emb) {
+                            for i in 0..dim {
+                                concept_blend[i] += w * unit[i];
+                            }
+                            has_concept_vec = true;
+                        }
+                    }
+                }
+            }
+        }
+        let concept_unit = if has_concept_vec {
+            norm_vec(&concept_blend)
+        } else {
+            None
+        };
+        let ctx_unit = ctx_emb
+            .filter(|v| dim > 0 && v.len() == dim)
+            .and_then(norm_vec);
+
+        let turn_vec = match (concept_unit, ctx_unit) {
+            (Some(cv), Some(xv)) => {
+                let mut b = vec![0.0f32; dim];
+                for i in 0..dim {
+                    b[i] = 0.65 * cv[i] + 0.35 * xv[i];
+                }
+                norm_vec(&b)
+            }
+            (Some(cv), None) => Some(cv),
+            (None, Some(xv)) => Some(xv),
+            (None, None) => None,
+        };
+
+        if let Some(tv) = turn_vec {
+            if self.active_topic_vec.len() == dim {
+                let mut merged = vec![0.0f32; dim];
+                for i in 0..dim {
+                    merged[i] = d * self.active_topic_vec[i] + (1.0 - d) * tv[i];
+                }
+                if let Some(u) = norm_vec(&merged) {
+                    self.active_topic_vec = u;
+                }
+            } else {
+                self.active_topic_vec = tv;
+            }
+        }
+
+        for (cid, w) in surviving {
+            if let Some(ex) = self.active_topic_concepts.iter_mut().find(|(id, _)| *id == cid) {
+                ex.1 = ex.1.max(w);
+            } else {
+                self.active_topic_concepts.push((cid, w));
+            }
+        }
+        self.active_topic_concepts
+            .sort_by(|a, b| b.1.total_cmp(&a.1));
+        self.active_topic_concepts.truncate(12);
     }
 
     pub fn set_current_speaker(&mut self, id: ConceptId, label: String) {
@@ -1802,5 +1944,56 @@ mod m97_discourse_tests {
         let rels = mem.relations_for(cat);
         assert!(rels.iter().any(|(_, t, _)| *t == feline));
         assert!(!rels.iter().any(|(_, t, _)| *t == canid));
+    }
+
+    #[test]
+    fn m102_discourse_active_topic_decays_and_resets() {
+        let dim = 16;
+        let mut mem = AssociativeMemory::new(dim);
+        let mut va = vec![0.0f32; dim];
+        va[0] = 1.0;
+        let mut vb = vec![0.0f32; dim];
+        vb[1] = 1.0;
+        let ca = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("topic a".into()),
+                va.clone(),
+                None,
+                0,
+            )
+            .expect("ca");
+        let cb = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("topic b".into()),
+                vb.clone(),
+                None,
+                0,
+            )
+            .expect("cb");
+
+        let mut dm = DiscourseMemory::default();
+        dm.update_active_topic(&mem, &[(ca, 1.0)], None, 0.55);
+        assert_eq!(dm.active_topic_vec().len(), dim);
+        assert!(dm.active_topic_vec()[0] > 0.99);
+        assert_eq!(dm.active_topic_concepts().first().map(|(c, _)| *c), Some(ca));
+
+        // Shift topic to `cb`: decays `ca` weight and pulls embedding toward `vb`.
+        dm.update_active_topic(&mem, &[(cb, 1.0)], None, 0.55);
+        assert!(dm.active_topic_vec()[1] > 0.50);
+        let ca_w = dm
+            .active_topic_concepts()
+            .iter()
+            .find(|(c, _)| *c == ca)
+            .map(|(_, w)| *w)
+            .unwrap_or(0.0);
+        assert!(ca_w < 0.60 && ca_w > 0.40);
+
+        dm.clear();
+        assert!(dm.active_topic_vec().is_empty());
+        assert!(dm.active_topic_concepts().is_empty());
     }
 }

@@ -453,6 +453,8 @@ pub(crate) fn build_live_vocoder_inputs(
     //    + active concepts + primary relation targets + recalls) matching the front slots TextVocoder
     //    was trained on (`slots 0..k`), followed by live Core v3 working-memory slots (`engine.cached_slots_flat()`).
     let mut slots: Vec<Vec<f32>> = Vec::with_capacity(VOCODER_MAX_SLOTS);
+    let topic_vec = engine.discourse_memory().active_topic_vec();
+    let topic_neighbors = engine.discourse_memory().active_topic_concepts();
     if let (Some(draft), Some(ctx_enc)) = (draft_opt, engine.contextual_text_encoder()) {
         let mut front_texts: Vec<String> = vec![draft.to_string()];
         let user_utt = thought.telemetry.input_summary.trim();
@@ -469,9 +471,9 @@ pub(crate) fn build_live_vocoder_inputs(
             |w| {
                 engine
                     .memory()
-                    .resolve_lexeme(lang, w)
+                    .resolve_lexeme_with_topic(lang, w, None, topic_vec, topic_neighbors)
                     .first()
-                    .and_then(|&(c, _)| {
+                    .and_then(|&(c, _, _)| {
                         engine.memory().concept_embedding(engine.memory().canonical_id(c))
                     })
             },
@@ -576,7 +578,7 @@ pub(crate) fn build_live_vocoder_inputs(
                     push_span_and_slot(&clean, te, true);
                     topic_injected = true;
                     has_any_span = true;
-                    let mut hypernyms: Vec<(bool, f32, neuroaxis_core::ConceptId)> = engine
+                    let mut hypernyms: Vec<(bool, f32, f32, neuroaxis_core::ConceptId)> = engine
                         .memory()
                         .all_relations_for(tcanon)
                         .into_iter()
@@ -586,15 +588,20 @@ pub(crate) fn build_live_vocoder_inputs(
                                 && r.relation == SemanticRelationKind::Hypernym
                         })
                         .map(|r| {
-                            (
-                                r.source == RelationSource::HumanDirect,
-                                r.weight,
-                                engine.memory().canonical_id(r.target),
-                            )
+                            let tgt = engine.memory().canonical_id(r.target);
+                            let tsim = if !topic_vec.is_empty() {
+                                engine.memory().sense_neighborhood_similarity(tgt, topic_vec)
+                            } else {
+                                0.0
+                            };
+                            (r.source == RelationSource::HumanDirect, tsim, r.weight, tgt)
                         })
                         .collect();
-                    hypernyms.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
-                    for (_, _, tgt) in hypernyms.into_iter().take(2) {
+                    hypernyms.sort_by(|a, b| {
+                        b.0.cmp(&a.0)
+                            .then_with(|| (b.2 + 0.5 * b.1).total_cmp(&(a.2 + 0.5 * a.1)))
+                    });
+                    for (_, _, _, tgt) in hypernyms.into_iter().take(2) {
                         if let (Some(ol), Some(oe)) = (
                             engine.memory().preferred_label(tgt, lang),
                             engine.memory().concept_embedding(tgt),
@@ -625,7 +632,7 @@ pub(crate) fn build_live_vocoder_inputs(
                 primary_relations_added = true;
                 let all_rels = engine.memory().all_relations_for(canon);
                 // Prefer confirmed HumanDirect Hypernym relations before Dictionary/WordNet homographs.
-                let mut hypernyms: Vec<(bool, f32, neuroaxis_core::ConceptId)> = all_rels
+                let mut hypernyms: Vec<(bool, f32, f32, neuroaxis_core::ConceptId)> = all_rels
                     .iter()
                     .filter(|r| {
                         r.is_confirmed()
@@ -633,15 +640,20 @@ pub(crate) fn build_live_vocoder_inputs(
                             && r.relation == SemanticRelationKind::Hypernym
                     })
                     .map(|r| {
-                        (
-                            r.source == RelationSource::HumanDirect,
-                            r.weight,
-                            engine.memory().canonical_id(r.target),
-                        )
+                        let tgt = engine.memory().canonical_id(r.target);
+                        let tsim = if !topic_vec.is_empty() {
+                            engine.memory().sense_neighborhood_similarity(tgt, topic_vec)
+                        } else {
+                            0.0
+                        };
+                        (r.source == RelationSource::HumanDirect, tsim, r.weight, tgt)
                     })
                     .collect();
-                hypernyms.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
-                for (_, _, tgt) in hypernyms.into_iter().take(2) {
+                hypernyms.sort_by(|a, b| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| (b.2 + 0.5 * b.1).total_cmp(&(a.2 + 0.5 * a.1)))
+                });
+                for (_, _, _, tgt) in hypernyms.into_iter().take(2) {
                     if let (Some(tl), Some(te)) = (
                         engine.memory().preferred_label(tgt, lang),
                         engine.memory().concept_embedding(tgt),
@@ -655,7 +667,7 @@ pub(crate) fn build_live_vocoder_inputs(
                         }
                     }
                 }
-                let mut other_rels: Vec<(bool, f32, neuroaxis_core::ConceptId)> = all_rels
+                let mut other_rels: Vec<(bool, f32, f32, neuroaxis_core::ConceptId)> = all_rels
                     .iter()
                     .filter(|r| {
                         r.is_confirmed()
@@ -663,15 +675,20 @@ pub(crate) fn build_live_vocoder_inputs(
                             && r.relation != SemanticRelationKind::Hypernym
                     })
                     .map(|r| {
-                        (
-                            r.source == RelationSource::HumanDirect,
-                            r.weight,
-                            engine.memory().canonical_id(r.target),
-                        )
+                        let tgt = engine.memory().canonical_id(r.target);
+                        let tsim = if !topic_vec.is_empty() {
+                            engine.memory().sense_neighborhood_similarity(tgt, topic_vec)
+                        } else {
+                            0.0
+                        };
+                        (r.source == RelationSource::HumanDirect, tsim, r.weight, tgt)
                     })
                     .collect();
-                other_rels.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
-                for (_, _, tgt) in other_rels.into_iter().take(3) {
+                other_rels.sort_by(|a, b| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| (b.2 + 0.5 * b.1).total_cmp(&(a.2 + 0.5 * a.1)))
+                });
+                for (_, _, _, tgt) in other_rels.into_iter().take(3) {
                     if let (Some(tl), Some(te)) = (
                         engine.memory().preferred_label(tgt, lang),
                         engine.memory().concept_embedding(tgt),

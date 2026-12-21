@@ -2275,6 +2275,9 @@ impl CognitiveEngine {
                         lang,
                         &self.grammar_rules,
                     );
+                let topic_vec: Vec<f32> = self.discourse_memory.active_topic_vec().to_vec();
+                let topic_neighbors: Vec<(ConceptId, f32)> =
+                    self.discourse_memory.active_topic_concepts().to_vec();
                 let mut turn_primed_surfaces: Vec<(ConceptId, LanguageTag, String)> = Vec::new();
                 if m97_active {
                     for tok in tokenize_words(&norm.normalized) {
@@ -2286,7 +2289,11 @@ impl CognitiveEngine {
                         {
                             continue;
                         }
-                        if let Some(&(cid, _)) = self.memory.resolve_lexeme(lang, &tok).first() {
+                        if let Some(&(cid, _, _)) = self
+                            .memory
+                            .resolve_lexeme_with_topic(lang, &tok, None, &topic_vec, &topic_neighbors)
+                            .first()
+                        {
                             let canon = self.memory.canonical_id(cid);
                             self.memory.prime_lexeme(canon, lang.clone(), &tok, 1.0);
                             turn_primed_surfaces.push((canon, lang.clone(), tok));
@@ -2573,13 +2580,17 @@ impl CognitiveEngine {
                         target_concept: tom_ans.answer_concept,
                         grounded: matches!(tom_ans.decision.action, neuroaxis_core::KnowDoAbstain::Answer),
                     });
-                } else if let Some(qa) = try_answer_memory_query_with_grammar(
-                    &self.memory,
-                    lang,
-                    &resolved_text,
-                    now_unix_secs,
-                    &self.grammar_rules,
-                ) {
+                } else if let Some(qa) =
+                    crate::qa::try_answer_memory_query_with_grammar_and_topic(
+                        &self.memory,
+                        lang,
+                        &resolved_text,
+                        now_unix_secs,
+                        &self.grammar_rules,
+                        &topic_vec,
+                        &topic_neighbors,
+                    )
+                {
                     direct_active.extend(qa.active_concepts.clone());
                     let mut vec_parts: Vec<(&[f32], f32)> = Vec::new();
                     for &(cid, w) in &qa.active_concepts {
@@ -2619,17 +2630,28 @@ impl CognitiveEngine {
                     } else {
                         None
                     };
-                    let analysis = SyntacticRelationalSpecialist::analyze_with_learner_source_and_gate(
-                        &mut self.memory,
-                        lang,
-                        &resolved_text,
-                        &workspace_summary,
-                        None,
-                        Some(&mut self.frame_learner),
-                        self.epoch,
-                        source,
-                        dialogue_gate,
-                    )?;
+                    let blended_ctx_hint = if topic_vec.len() == dim && l2_norm(&topic_vec) > 1e-4 {
+                        if workspace_summary.len() == dim && l2_norm(&workspace_summary) > 1e-4 {
+                            blend_unit_vecs(&[(&topic_vec, 0.75), (&workspace_summary, 0.25)], dim)
+                        } else {
+                            topic_vec.clone()
+                        }
+                    } else {
+                        workspace_summary.clone()
+                    };
+                    let analysis =
+                        SyntacticRelationalSpecialist::analyze_with_learner_source_gate_and_topic(
+                            &mut self.memory,
+                            lang,
+                            &resolved_text,
+                            &blended_ctx_hint,
+                            None,
+                            Some(&mut self.frame_learner),
+                            self.epoch,
+                            source,
+                            dialogue_gate,
+                            &topic_neighbors,
+                        )?;
                     let has_learn_rel = analysis
                         .actions
                         .iter()
@@ -4468,6 +4490,39 @@ impl CognitiveEngine {
                 latest_episode_roles.as_ref(),
                 &self.preferred_lang,
             );
+            if source == RelationSource::HumanDirect {
+                let topic_vec_snap = self.discourse_memory.active_topic_vec();
+                let topic_nbr_snap = self.discourse_memory.active_topic_concepts();
+                let ctx_emb = self.contextual_text.as_ref().and_then(|enc| {
+                    let lang = &self.preferred_lang;
+                    enc.encode_sentences_with_lookup(
+                        std::slice::from_ref(&input_summary),
+                        |w| {
+                            self.memory
+                                .resolve_lexeme_with_topic(
+                                    lang,
+                                    w,
+                                    None,
+                                    topic_vec_snap,
+                                    topic_nbr_snap,
+                                )
+                                .first()
+                                .and_then(|&(c, _, _)| {
+                                    self.memory.concept_embedding(self.memory.canonical_id(c))
+                                })
+                        },
+                        &self.device,
+                    )
+                    .ok()
+                    .and_then(|mut v| v.pop())
+                });
+                self.discourse_memory.update_active_topic(
+                    &self.memory,
+                    &direct_active,
+                    ctx_emb.as_deref(),
+                    0.55,
+                );
+            }
         }
 
         let materialized_now = actions.iter().any(|a| {
