@@ -144,10 +144,13 @@ pub use hardware_bridge::{
     sensor_packet_from_observation,
 };
 pub use imagination_renderer::{
-    DEFAULT_FLOW_STEPS, IMAGINATION_SPATIAL_CHANNELS, IMAGINATION_SPATIAL_SIZE,
+    DEFAULT_FLOW_STEPS, DEFAULT_VISUAL_DETAIL_CAPACITY, DEFAULT_VISUAL_DETAIL_MIN_NOVELTY_COS,
+    DEFAULT_VISUAL_DETAIL_TTL_EPOCHS, IMAGINATION_SPATIAL_CHANNELS, IMAGINATION_SPATIAL_SIZE,
     ImaginationCondArm, ImaginationRenderer, ImaginationRoutedDecoder, M66BenchArmReport,
-    M66BenchReport, TrivialMeanRenderer, TrivialNearestNeighborRenderer, compute_psnr_db,
-    compute_ssim, sample_logit_normal_timesteps,
+    M66BenchReport, M92BenchArmReport, M92BenchReport, RefGuidedImaginationRenderer,
+    TrivialMeanRenderer, TrivialNearestNeighborRenderer, VisualDetailBank, VisualDetailBankStats,
+    VisualDetailEntry, VisualRefEncoder, compute_psnr_db, compute_ssim,
+    sample_logit_normal_timesteps,
 };
 pub use inner_voice::{
     InnerVoiceConfig, InnerVoiceInputPipeline, InnerVoiceLoop, InnerVoiceOutputPipeline,
@@ -179,12 +182,13 @@ pub use model::{
 };
 pub use neural_encoders::{
     AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES, AudioClassSample, AudioEvalReport, Cc3mTarDataset, PermissiveVisionCorpus, PermissiveVisionDataset,
-    CoAlignConfig, CoAlignEpochReport, CoAlignReport, CocoImageRecord, CocoValDataset,
+    CoAlignBatching, CoAlignConfig, CoAlignEpochReport, CoAlignReport, CocoImageRecord, CocoValDataset,
     EncoderEpochReport, EncoderTrainConfig, Esc50ClipRecord, Esc50Dataset, Flickr30kDataset,
     FlickrImageRecord, NeuralAudioEncoder, NeuralPerceptualEncoders, NeuralVisionEncoder,
     SpeechCommandRecord, SpeechCommandsDataset, TEMPORAL_VISION_ACTION_DIM, TemporalVisionEncoder,
     VIDEO_CLIP_FRAMES, VISION_INPUT_SIZE, VisionEvalReport, VisionTextPair, VisionTextPairU8,
-    VisualGenomeDataset, coalign_multimodal_encoders, coalign_multimodal_encoders_m28,
+    VisualGenomeDataset, build_coalign_batch_schedule, coalign_multimodal_encoders,
+    coalign_multimodal_encoders_m28,
     compute_coco_val_dhashes, compute_rgb_dhash, evaluate_audio_encoder, evaluate_audio_subset,
     evaluate_vision_encoder, parse_flickr30k_csv_row, rgb_frame_to_chw, rgb_frame_to_chw_64,
     rgb_frame_to_u8_hwc, rgb_u8_hwc_to_chw, synthesize_negclip_caption, train_audio_encoder,
@@ -395,9 +399,17 @@ pub use camera::{
 };
 pub use m64_bench::{M64BenchReport, print_m64_bench_report, run_m64_bench};
 pub use neural_voice::{
-    NeuralVoiceSynthesizer, NeuralVoiceTrainConfig, NeuralVoiceTrainReport, VoiceCfmConfig,
-    VoiceCfmModel, VoiceVocosConfig, VoiceVocosModel, compute_voice_acoustic_metrics, istft_16khz,
-    stft_features_16khz, train_neural_voice,
+    ConsentedSynthesisOutcome, ExpressiveVoiceCfmModel, ExpressiveVoiceTrainConfig,
+    ExpressiveVoiceTrainReport, NeuralVoiceSynthesizer, NeuralVoiceTrainConfig,
+    NeuralVoiceTrainReport, SPEAKER_VOICE_EMBED_DIM, SpeakerVoiceCfmModel, SpeakerVoiceTrainConfig,
+    SpeakerVoiceTrainReport, VOICE_EXPRESSIVE_MAX_MEL_FRAMES, VoiceCfmConfig, VoiceCfmModel,
+    VoiceExpressiveBenchReport, VoiceImitationPolicyError, VoiceSpeakerBenchReport,
+    VoiceVocosConfig, VoiceVocosModel, apply_imitation_watermark,
+    compute_monotonic_char_durations, compute_voice_acoustic_metrics,
+    extract_frame_prosody_targets, extract_indep_log_mel_stats_80d, istft_16khz,
+    length_regulate_indices, print_voice_expressive_bench_report, print_voice_speaker_bench_report,
+    run_voice_expressive_bench, run_voice_speaker_bench, stft_features_16khz,
+    train_expressive_neural_voice, train_neural_voice, train_speaker_neural_voice,
 };
 pub use speech_stream::{
     M64_SPEECH_HOLDOUT_PHRASES, SpeechStreamTrainConfig, SpeechStreamTrainReport,

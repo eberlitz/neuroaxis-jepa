@@ -88,6 +88,8 @@ pub struct AcousticDetailEntry {
     pub fine_log_mel: Vec<f32>,
     /// Optional compact mono PCM snippet (`<= 4000` samples) for fine playback/inspection.
     pub pcm_snippet: Vec<f32>,
+    /// Optional pooled `192d` speaker embedding (`M79`/`M88`, reused via `detail_anchor` hook).
+    pub speaker_embedding: Option<Vec<f32>>,
     pub epoch: u64,
 }
 
@@ -838,6 +840,7 @@ impl AudioSpectrogramPipeline {
             azimuth_est: spatial_cue.azimuth_est,
             fine_log_mel,
             pcm_snippet: detail_source[..pcm_len].to_vec(),
+            speaker_embedding: None,
             epoch,
         };
         Ok(Audio3PlaneOutput {

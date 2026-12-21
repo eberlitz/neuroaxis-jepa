@@ -51,6 +51,7 @@ pub enum DiscourseIntent {
     SleepConsolidation,
     CrossLingualBinding,
     AssociativeReflection,
+    ConsentedImitation,
 }
 
 impl DiscourseIntent {
@@ -81,6 +82,8 @@ impl DiscourseIntent {
             Self::SleepConsolidation => 7,
             Self::CrossLingualBinding => 8,
             Self::AssociativeReflection => 9,
+            // Explicit policy-gated voice intent; maps to RelationalAssertion slot in frozen 10-way Broca head.
+            Self::ConsentedImitation => 5,
         }
     }
 
@@ -114,6 +117,7 @@ impl DiscourseIntent {
             Self::SleepConsolidation => "sleep_consolidation",
             Self::CrossLingualBinding => "cross_lingual_binding",
             Self::AssociativeReflection => "associative_reflection",
+            Self::ConsentedImitation => "consented_imitation",
         }
     }
 }
@@ -1951,6 +1955,15 @@ pub fn build_speech_training_dataset(
                     ..Default::default()
                 },
                 [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            ),
+            DiscourseIntent::ConsentedImitation => (
+                SpeechCueFeatures {
+                    has_verb: 1.0,
+                    has_object_or_loc: 1.0,
+                    is_portuguese: is_pt,
+                    ..Default::default()
+                },
+                [1.0, 0.0, 1.0, 0.0, 0.0, 0.0],
             ),
         };
 

@@ -2387,6 +2387,17 @@ pub fn evaluate_audio_encoder(
 }
 
 /// Hyperparameters for [`coalign_multimodal_encoders`] (`LeAVJEPA` `2610.06226` & `VL-JEPA` `2512.10942`).
+/// Batching strategy when Stage-2 co-alignment trains on a primary vision dataset (Flickr30k)
+/// plus an optional secondary dense-caption dataset (DOCCI `train` split).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CoAlignBatching {
+    /// Pool primary + secondary vision datasets into mixed minibatches.
+    Mixed,
+    /// Keep each minibatch 100% homogeneous (same-dataset in-batch negatives), interleaving batches randomly.
+    #[default]
+    SameDataset,
+}
+
 #[derive(Debug, Clone)]
 pub struct CoAlignConfig {
     pub epochs: usize,
@@ -2402,6 +2413,7 @@ pub struct CoAlignConfig {
     pub sigreg_slices: usize,
     pub max_anchor_drift: f32,
     pub seed: u64,
+    pub batching: CoAlignBatching,
 }
 
 impl Default for CoAlignConfig {
@@ -2420,6 +2432,7 @@ impl Default for CoAlignConfig {
             sigreg_slices: 32,
             max_anchor_drift: 0.08,
             seed: 42,
+            batching: CoAlignBatching::SameDataset,
         }
     }
 }
@@ -3262,6 +3275,90 @@ impl PermissiveVisionDataset {
             }
         }
         Ok(corpus)
+    }
+
+    /// Loads strictly DOCCI **train-split-only** records (`source == "docci"` and
+    /// `image.starts_with("images/docci/train_")`) from `permissive_vision/manifest.jsonl`,
+    /// deduplicating against `coco_val_hashes` by perceptual dHash.
+    /// Returns `(records, dhash_excluded_count)`.
+    pub fn load_docci_train(
+        dataset_root: &Path,
+        coco_val_hashes: &HashSet<u64>,
+    ) -> Result<(Vec<FlickrImageRecord>, usize), WorkspaceError> {
+        let dir = dataset_root.join("permissive_vision");
+        let manifest = dir.join("manifest.jsonl");
+        if !manifest.is_file() {
+            return Ok((Vec::new(), 0));
+        }
+        let raw = fs::read_to_string(&manifest).map_err(|e| {
+            WorkspaceError::Store(format!(
+                "failed reading permissive vision manifest '{}': {e}",
+                manifest.display()
+            ))
+        })?;
+        let mut meta: Vec<(String, PathBuf, Vec<String>)> = Vec::new();
+        for line in raw.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(row) = serde_json::from_str::<PermissiveManifestRow>(line) else {
+                continue;
+            };
+            if row.source != "docci" || !row.image.starts_with("images/docci/train_") {
+                continue;
+            }
+            let captions: Vec<String> = row
+                .captions
+                .into_iter()
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .collect();
+            let path = dir.join(&row.image);
+            if captions.is_empty() || !path.is_file() {
+                continue;
+            }
+            meta.push((format!("{}:{}", row.source, row.image), path, captions));
+        }
+        if meta.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let workers = 4usize.min(meta.len()).max(1);
+        let chunk_sz = meta.len().div_ceil(workers);
+        let (records, dhash_excluded) = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in meta.chunks(chunk_sz) {
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::with_capacity(chunk.len());
+                    let mut excluded = 0usize;
+                    for (filename, image_path, captions) in chunk {
+                        let Ok(frame) = RgbImageFrame::from_file(image_path) else {
+                            continue;
+                        };
+                        if coco_val_hashes.contains(&compute_rgb_dhash(&frame)) {
+                            excluded += 1;
+                            continue;
+                        }
+                        local.push(FlickrImageRecord {
+                            filename: filename.clone(),
+                            image_path: image_path.clone(),
+                            rgb_u8: rgb_frame_to_u8_hwc(&frame),
+                            captions: captions.clone(),
+                        });
+                    }
+                    (local, excluded)
+                }));
+            }
+            let mut out = Vec::with_capacity(meta.len());
+            let mut total_excluded = 0usize;
+            for h in handles {
+                if let Ok((local, exc)) = h.join() {
+                    out.extend(local);
+                    total_excluded += exc;
+                }
+            }
+            (out, total_excluded)
+        });
+        Ok((records, dhash_excluded))
     }
 }
 
@@ -4606,15 +4703,62 @@ pub fn synthesize_negclip_caption(
     }
 }
 
+/// Builds minibatch index vectors for Stage-2 co-alignment.
+/// Indices `0..primary_len` address `flickr_train`; indices
+/// `primary_len..(primary_len + secondary_len)` address `docci_train`.
+pub fn build_coalign_batch_schedule(
+    primary_len: usize,
+    secondary_len: usize,
+    batch_size: usize,
+    batching: CoAlignBatching,
+    rng: &mut u64,
+) -> Vec<Vec<usize>> {
+    let bs = batch_size.max(2);
+    if secondary_len == 0 || batching == CoAlignBatching::Mixed {
+        let mut order: Vec<usize> = (0..(primary_len + secondary_len)).collect();
+        shuffle_indices(&mut order, rng);
+        order
+            .chunks(bs)
+            .filter(|c| c.len() >= 2)
+            .map(|c| c.to_vec())
+            .collect()
+    } else {
+        let mut primary: Vec<usize> = (0..primary_len).collect();
+        let mut secondary: Vec<usize> = (primary_len..(primary_len + secondary_len)).collect();
+        shuffle_indices(&mut primary, rng);
+        shuffle_indices(&mut secondary, rng);
+        let mut batches: Vec<Vec<usize>> = Vec::new();
+        for chunk in primary.chunks(bs) {
+            if chunk.len() >= 2 {
+                batches.push(chunk.to_vec());
+            }
+        }
+        for chunk in secondary.chunks(bs) {
+            if chunk.len() >= 2 {
+                batches.push(chunk.to_vec());
+            }
+        }
+        if batches.len() > 1 {
+            for i in (1..batches.len()).rev() {
+                let j = (next_u64(rng) as usize) % (i + 1);
+                batches.swap(i, j);
+            }
+        }
+        batches
+    }
+}
+
 /// Stage 2 Joint Multimodal Co-Alignment with **NegCLIP** compositional hard negatives (`R-067`)
-/// trained strictly on **Flickr30k** (`train`) + **ESC-50** (Folds 1–4) + **Google Speech Commands v2**
-/// (`train`) + **WordNet anchors** — leaving **100% of COCO val2017 & SugarCrepe strictly unseen**.
+/// trained strictly on **Flickr30k** (`train`), optional **DOCCI** (`train`), **ESC-50** (Folds
+/// 1–4), **Google Speech Commands v2** (`train`), and **WordNet anchors** — leaving **100% of COCO
+/// val2017 & SugarCrepe strictly unseen**.
 #[allow(clippy::too_many_arguments)]
 pub fn coalign_multimodal_encoders_m28(
     definition: DefinitionProjector,
     vision: NeuralVisionEncoder,
     audio: NeuralAudioEncoder,
     flickr_train: &[FlickrImageRecord],
+    docci_train: &[FlickrImageRecord],
     esc_train: &[Esc50ClipRecord],
     speech_train: &[SpeechCommandRecord],
     all_audio_glosses: &[String],
@@ -4669,7 +4813,6 @@ pub fn coalign_multimodal_encoders_m28(
         .init();
     let ce = CrossEntropyLossConfig::new().init(&train_device);
 
-    let mut fl_order: Vec<usize> = (0..flickr_train.len()).collect();
     let mut esc_order: Vec<usize> = (0..esc_train.len()).collect();
     let mut sp_order: Vec<usize> = (0..speech_train.len()).collect();
     let mut anc_order: Vec<usize> = (0..anchor_glosses.len().min(anchor_targets.len())).collect();
@@ -4695,7 +4838,13 @@ pub fn coalign_multimodal_encoders_m28(
         let cur_enc_lr = cfg.enc_lr * (0.15 + 0.85 * cos_w);
         let cur_text_lr = cfg.text_lr * (0.15 + 0.85 * cos_w);
 
-        shuffle_indices(&mut fl_order, &mut rng);
+        let batches = build_coalign_batch_schedule(
+            flickr_train.len(),
+            docci_train.len(),
+            batch_sz,
+            cfg.batching,
+            &mut rng,
+        );
         shuffle_indices(&mut esc_order, &mut rng);
         shuffle_indices(&mut sp_order, &mut rng);
         shuffle_indices(&mut anc_order, &mut rng);
@@ -4707,7 +4856,7 @@ pub fn coalign_multimodal_encoders_m28(
         let mut sig_acc = Tensor::<1>::zeros([1], &train_device);
         let mut steps = 0usize;
 
-        for (step_idx, fl_chunk) in fl_order.chunks(batch_sz).enumerate() {
+        for (step_idx, fl_chunk) in batches.iter().enumerate() {
             if fl_chunk.len() < 2 {
                 continue;
             }
@@ -4715,7 +4864,11 @@ pub fn coalign_multimodal_encoders_m28(
             let mut img_flat = Vec::with_capacity(b_vis * img_stride);
             let mut pos_caps: Vec<String> = Vec::with_capacity(b_vis);
             for &idx in fl_chunk {
-                let rec = &flickr_train[idx];
+                let rec = if idx < flickr_train.len() {
+                    &flickr_train[idx]
+                } else {
+                    &docci_train[idx - flickr_train.len()]
+                };
                 rgb_u8_hwc_to_chw_into(&rec.rgb_u8, &mut img_flat);
                 let cap = if rec.captions.is_empty() {
                     "object scene".to_string()
@@ -5703,5 +5856,106 @@ mod tests {
             co_default.seed ^ 0xc0a1_2828_2026_512du64,
             co_custom.seed ^ 0xc0a1_2828_2026_512du64
         );
+    }
+
+    #[test]
+    fn m75_coalign_batch_schedule_enforces_same_dataset_vs_mixed_batches() {
+        let primary_len = 64;
+        let secondary_len = 64;
+        let batch_size = 16;
+
+        let mut rng_same = 75u64;
+        let same_batches = build_coalign_batch_schedule(
+            primary_len,
+            secondary_len,
+            batch_size,
+            CoAlignBatching::SameDataset,
+            &mut rng_same,
+        );
+        assert_eq!(same_batches.len(), 8);
+        let mut seen_primary = false;
+        let mut seen_secondary = false;
+        for b in &same_batches {
+            assert_eq!(b.len(), batch_size);
+            let all_primary = b.iter().all(|&i| i < primary_len);
+            let all_secondary = b.iter().all(|&i| i >= primary_len);
+            assert!(
+                all_primary || all_secondary,
+                "SameDataset batch mixed datasets: {b:?}"
+            );
+            seen_primary |= all_primary;
+            seen_secondary |= all_secondary;
+        }
+        assert!(seen_primary && seen_secondary);
+
+        let mut rng_mixed = 75u64;
+        let mixed_batches = build_coalign_batch_schedule(
+            primary_len,
+            secondary_len,
+            batch_size,
+            CoAlignBatching::Mixed,
+            &mut rng_mixed,
+        );
+        assert_eq!(mixed_batches.len(), 8);
+        let any_mixed = mixed_batches
+            .iter()
+            .any(|b| b.iter().any(|&i| i < primary_len) && b.iter().any(|&i| i >= primary_len));
+        assert!(any_mixed, "Mixed schedule produced no mixed batches");
+    }
+
+    #[test]
+    fn m75_docci_train_loader_enforces_train_only_and_coco_dhash_dedup() {
+        let tmp = std::env::temp_dir().join(format!(
+            "neuroaxis_m75_docci_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let docci_dir = tmp.join("permissive_vision/images/docci");
+        let pd_dir = tmp.join("permissive_vision/images/pd12m");
+        fs::create_dir_all(&docci_dir).expect("mkdir docci");
+        fs::create_dir_all(&pd_dir).expect("mkdir pd12m");
+
+        let make_img = |path: &Path, seed: u8| {
+            let img = image::RgbImage::from_fn(32, 32, |x, y| {
+                image::Rgb([
+                    ((x as u8).wrapping_mul(seed.wrapping_add(3))) ^ y as u8,
+                    (y as u8).wrapping_mul(seed.wrapping_add(7)),
+                    seed.wrapping_add((x ^ y) as u8),
+                ])
+            });
+            img.save(path).expect("save img");
+        };
+
+        let train_keep = docci_dir.join("train_00001.jpg");
+        let train_dup = docci_dir.join("train_00002.jpg");
+        let test_skip = docci_dir.join("test_00001.jpg");
+        let pd_skip = pd_dir.join("a.jpg");
+        make_img(&train_keep, 11);
+        make_img(&train_dup, 97);
+        make_img(&test_skip, 29);
+        make_img(&pd_skip, 53);
+
+        let dup_frame = RgbImageFrame::from_file(&train_dup).expect("load dup");
+        let mut coco_hashes = HashSet::new();
+        coco_hashes.insert(compute_rgb_dhash(&dup_frame));
+
+        let manifest = [
+            r#"{"image":"images/docci/train_00001.jpg","captions":["a red cup on a table"],"source":"docci"}"#,
+            r#"{"image":"images/docci/train_00002.jpg","captions":["duplicate coco image"],"source":"docci"}"#,
+            r#"{"image":"images/docci/test_00001.jpg","captions":["held out test split"],"source":"docci"}"#,
+            r#"{"image":"images/pd12m/a.jpg","captions":["non docci image"],"source":"pd12m"}"#,
+        ]
+        .join("\n");
+        fs::write(tmp.join("permissive_vision/manifest.jsonl"), manifest).expect("write manifest");
+
+        let (records, dhash_excluded) =
+            PermissiveVisionDataset::load_docci_train(&tmp, &coco_hashes).expect("load_docci_train");
+        let _ = fs::remove_dir_all(&tmp);
+
+        assert_eq!(dhash_excluded, 1);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].filename, "docci:images/docci/train_00001.jpg");
     }
 }

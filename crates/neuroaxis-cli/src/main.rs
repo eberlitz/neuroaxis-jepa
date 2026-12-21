@@ -121,9 +121,12 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
         "m66" => bench::run_m66_bench_cli(rest),
         "m85" => bench::run_m85_bench_cli(rest),
         "m86" => bench::run_m86_bench_cli(rest),
+        "m88" => bench::run_m88_bench_cli(rest),
         "m91" => bench::run_m91_bench_cli(rest),
+        "m92" => bench::run_m92_bench_cli(rest),
         "speaker" => bench::run_speaker_bench_cli(rest),
         "prosody" => bench::run_prosody_bench_cli(rest),
+        "voice-expressive" => bench::run_voice_expressive_bench_cli(rest),
         "scientist" => bench::run_scientist_bench_cli(rest),
         "tom" => bench::run_tom_bench_cli(rest),
         "episodic" => bench::run_episodic_mem_bench_cli(rest),
@@ -231,7 +234,7 @@ fn print_train_usage() {
     println!("  policy         Active Inference Actor-Critic policy head");
     println!("  encoders       {DEFAULT_CONCEPT_DIM}d Vision (Flickr30k) + Audio (ESC-50/SpeechCmd) + co-align (opt-in --max-cc3m N --max-vg N)");
     println!("  fsd50k         M84 ESC-50-safe FSD50K SSL -> joint AudioEncoder{DEFAULT_CONCEPT_DIM} controlled A/B (saves under checkpoints_research/)");
-    println!("  imagination    M66 detached Rectified-Flow ImaginationRenderer (--arm a|b)");
+    println!("  imagination    M66/M92 detached Rectified-Flow ImaginationRenderer (--arm a|b|ref, --ref-dropout, --ref-mismatch, --init-from-arm-b, --out)");
     println!("  vision-bind    M60 additive Foveated + MotionGatedCanvas + SlotAttention");
     println!("  robotics       M51 anchored V-JEPA + tactile + WorkspaceModel co-training");
     println!("  text-encoder   M41/M50 {DEFAULT_CONCEPT_DIM}d Plane-1 ContextualTextEncoder");
@@ -239,7 +242,7 @@ fn print_train_usage() {
     println!("  code-vocoder   M58 non-AR grammar-masked CodeVocoder");
     println!("  speech-stream  M64 FastConformer-CTC StreamingSpeechEncoder");
     println!("  speaker        M79 <=1.5M Plane-3 SpeakerEncoder (192d, AAM-Softmax)");
-    println!("  neural-voice   M64 Matcha-TTS OT-CFM + Vocos NeuralVoice");
+    println!("  neural-voice   M64/M87/M88 Matcha-TTS OT-CFM + Vocos NeuralVoice (--expressive, --speaker, --speaker-dropout, --out-dir, --vocos-epochs, --max-librispeech, --max-speechcmd, --seed)");
     println!("  router         M22 sparse multi-decoder OutputRouter");
     println!("  plausibility   M53a ConceptNet/Wiki/TinyStories PlausibilityScorer");
     println!("  language       M65b modular offline language pack (--lang <TAG>, zero .bpk writes)");
@@ -252,9 +255,12 @@ fn print_bench_usage() {
     println!("  m66           M66 detached ImaginationRenderer trivial-baseline & Arm A/B benchmark");
     println!("  m85           M85 210-task (30/lang x 7) held-out polyglot CodeVocoder benchmark");
     println!("  m86           M86 CDC-style localized proposal-validation remask benchmark");
+    println!("  m88           M88 speaker-conditioned SECS (indep+M79), persona stability & consent-gate bench [--baseline|--speaker] [--ckpt-dir PATH] [--json PATH]");
     println!("  m91           M91 zero-shot IntPhys 2 VoE surprise probe [--split Main|Debug] [--fps 15] [--max-scenes N] [--vision-bind] [--json PATH]");
+    println!("  m92           M92 Plane-3 VisualRefEncoder & reference dropout sweep [--ckpt LABEL=PATH ...] [--json PATH]");
     println!("  speaker       M79 Step-0 speaker-disjoint EER, closed-set top-1 & diarization purity");
     println!("  prosody       M80 pure-DSP YIN/GeMAPS prosody tap, arousal ordering & affect isolation");
+    println!("  voice-expressive M87 NeuralVoice affect controllability, MCD, CER & speaker-disjoint bench [--baseline|--expressive] [--ckpt-dir PATH] [--json PATH]");
     println!("  scientist     M63 active causal EIG experimentation & procedural skill library");
     println!("  tom           M62 Theory of Mind, epistemic vigilance & SelfModel calibration");
     println!("  episodic      M61 hierarchical episodic compression & eviction-cliff recall");

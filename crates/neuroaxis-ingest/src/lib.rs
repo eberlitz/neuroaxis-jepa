@@ -8,6 +8,7 @@ pub mod conceptnet;
 pub mod curriculum;
 pub mod download;
 pub mod fsd50k;
+pub mod librispeech;
 pub mod openwordnet_pt;
 pub mod robotics;
 pub mod visual_genome;
@@ -24,6 +25,10 @@ pub use atomic2020::{
 pub use fsd50k::{
     Esc50SourceFilter, Fsd50kAuditReport, Fsd50kClipEntry, Fsd50kError, Fsd50kManifest,
     is_permissive_license,
+};
+pub use librispeech::{
+    ReadSpeechClip, load_librispeech_wav_clips, resolve_librispeech_split_dir,
+    verify_speaker_disjoint,
 };
 pub use cifar100::{Cifar100Dataset, Cifar100Split, align_cifar100_to_wordnet};
 pub use conceptnet::{

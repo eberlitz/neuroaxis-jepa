@@ -3518,6 +3518,400 @@ pub(crate) fn run_m66_bench_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Milestone 92 (`VISION-2`): Plane-3 detached `VisualRefEncoder` + reference dropout sweep benchmark.
+pub(crate) fn run_m92_bench_cli(args: &[String]) -> Result<(), String> {
+    use neuroaxis_core::cosine_similarity;
+    use neuroaxis_workspace::{
+        CocoValDataset, DEFAULT_FLOW_STEPS, IMAGINATION_SPATIAL_CHANNELS,
+        IMAGINATION_SPATIAL_SIZE, ImaginationCondArm, ImaginationRenderer, M92BenchArmReport,
+        M92BenchReport, NeuralVisionEncoder, RefGuidedImaginationRenderer, SimWorld2D,
+        VISION_INPUT_SIZE, compute_psnr_db, compute_ssim, rgb_frame_to_chw,
+    };
+
+    let json_out = parse_optional_path_flag(args, "--json")?;
+    let max_coco = parse_usize_flag(args, "--max-coco", 100)?;
+    let max_sim = parse_usize_flag(args, "--max-sim", 32)?;
+
+    let mut ckpt_specs: Vec<(String, PathBuf)> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "--ckpt" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| "missing LABEL=PATH after --ckpt".to_string())?;
+            let (label, path) = val
+                .split_once('=')
+                .ok_or_else(|| format!("expected LABEL=PATH for --ckpt, got '{val}'"))?;
+            ckpt_specs.push((label.to_string(), PathBuf::from(path)));
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    let data_root = default_data_root();
+    let ckpt_dir = data_root.join("checkpoints");
+    let vis_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
+    let arm_b_ckpt = ckpt_dir.join(
+        ImaginationCondArm::Plane1PlusSpatialTap.checkpoint_filename(DEFAULT_CONCEPT_DIM),
+    );
+    if !vis_ckpt.is_file() {
+        return Err(format!("missing frozen vision checkpoint '{}'", vis_ckpt.display()));
+    }
+    if ckpt_specs.is_empty() {
+        let research_dir = data_root.join("checkpoints_research");
+        for (label, fname) in [
+            ("m92_p00", "imagination_m92_p00_512d.bpk"),
+            ("m92_p30", "imagination_m92_p30_512d.bpk"),
+            ("m92_p50", "imagination_m92_p50_512d.bpk"),
+        ] {
+            let p = research_dir.join(fname);
+            if p.is_file() {
+                ckpt_specs.push((label.to_string(), p));
+            }
+        }
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let infer_device = gpu_device.clone().without_autodiff();
+    let vis_enc = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&vis_ckpt)
+        .map_err(|e| format!("failed loading vision_encoder: {e}"))?;
+    let vis_bytes_before = fs::read(&vis_ckpt).map_err(|e| format!("read vis ckpt: {e}"))?;
+    let arm_b_bytes_before = if arm_b_ckpt.is_file() {
+        Some(fs::read(&arm_b_ckpt).map_err(|e| format!("read arm_b ckpt: {e}"))?)
+    } else {
+        None
+    };
+
+    const IMG_MEAN: [f32; 3] = [0.481, 0.458, 0.408];
+    const IMG_STD: [f32; 3] = [0.268, 0.261, 0.276];
+    let norm_01_to_enc = |chw_01: &[f32]| -> Vec<f32> {
+        let area = VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        let mut out = vec![0.0_f32; 3 * area];
+        for c in 0..3 {
+            let base = c * area;
+            for p in 0..area {
+                out[base + p] = (chw_01[base + p] - IMG_MEAN[c]) / IMG_STD[c];
+            }
+        }
+        out
+    };
+    let enc_to_01 = |chw_enc: &[f32]| -> Vec<f32> {
+        let area = VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        let mut out = vec![0.0_f32; 3 * area];
+        for c in 0..3 {
+            let base = c * area;
+            for p in 0..area {
+                out[base + p] = (chw_enc[base + p] * IMG_STD[c] + IMG_MEAN[c]).clamp(0.0, 1.0);
+            }
+        }
+        out
+    };
+
+    type EncodedBank = (Vec<Vec<f32>>, Vec<Vec<f32>>);
+    let encode_frames = |chws_01: &[Vec<f32>]| -> Result<EncodedBank, String> {
+        let mut zs = Vec::with_capacity(chws_01.len());
+        let mut sps = Vec::with_capacity(chws_01.len());
+        let sp_stride =
+            IMAGINATION_SPATIAL_CHANNELS * IMAGINATION_SPATIAL_SIZE * IMAGINATION_SPATIAL_SIZE;
+        for chunk in chws_01.chunks(32) {
+            let b = chunk.len();
+            let mut flat = Vec::with_capacity(b * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE);
+            for f in chunk {
+                flat.extend_from_slice(&norm_01_to_enc(f));
+            }
+            let x = burn::tensor::Tensor::<4>::from_data(
+                burn::tensor::TensorData::new(flat, [b, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE]),
+                &infer_device,
+            );
+            let (z_t, sp_t) = vis_enc.forward_with_spatial_map(x);
+            let z_vec = z_t
+                .try_into_data()
+                .map_err(|e| format!("read z: {e}"))?
+                .try_to_vec::<f32>()
+                .map_err(|e| format!("vec z: {e}"))?;
+            let sp_vec = sp_t
+                .try_into_data()
+                .map_err(|e| format!("read sp: {e}"))?
+                .try_to_vec::<f32>()
+                .map_err(|e| format!("vec sp: {e}"))?;
+            for row in z_vec.as_chunks::<DEFAULT_CONCEPT_DIM>().0 {
+                zs.push(row.to_vec());
+            }
+            for row in sp_vec.chunks_exact(sp_stride) {
+                sps.push(row.to_vec());
+            }
+        }
+        Ok((zs, sps))
+    };
+
+    // Bank 1: held-out COCO val2017 (`ds.test`, n=max_coco)
+    let coco_dir = neuroaxis_ingest::resolve_eval_coco_dir(&data_root);
+    let coco_load_cap = max_coco.saturating_mul(5).max(500);
+    let coco_chws: Vec<Vec<f32>> = CocoValDataset::load_coco_dir(&coco_dir, coco_load_cap)
+        .map(|ds| {
+            ds.test
+                .into_iter()
+                .take(max_coco)
+                .map(|r| enc_to_01(&r.chw))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Bank 2: held-out SimWorld2D::detour_arena (`n=max_sim`)
+    let mut world = SimWorld2D::detour_arena();
+    let mut sim_chws = Vec::with_capacity(max_sim);
+    for step in 0..max_sim {
+        let angle = (step as f32) * (std::f32::consts::TAU / (max_sim.max(1) as f32));
+        world.reset_pose(4.0 + 1.5 * angle.cos(), 4.0 + 1.5 * angle.sin(), angle);
+        if let Ok(frame) = world.render_egocentric_rgb() {
+            sim_chws.push(enc_to_01(&rgb_frame_to_chw(&frame)));
+        }
+    }
+
+    let eval_bank = |label: &str, chws: &[Vec<f32>]| -> Result<Vec<M92BenchArmReport>, String> {
+        if chws.is_empty() {
+            return Ok(Vec::new());
+        }
+        let n = chws.len();
+        let nf = n as f32;
+        let (zs, sps) = encode_frames(chws)?;
+        let mut reports = Vec::new();
+
+        // Step-0 baseline: frozen M66 Arm B (no reference encoder).
+        if arm_b_ckpt.is_file() {
+            let model = ImaginationRenderer::new(
+                DEFAULT_CONCEPT_DIM,
+                ImaginationCondArm::Plane1PlusSpatialTap,
+                &infer_device,
+            )
+            .load_checkpoint(&arm_b_ckpt)
+            .map_err(|e| format!("failed loading arm_b: {e}"))?;
+            let params = model.num_params();
+            let t0 = Instant::now();
+            let mut cyc = 0.0_f32;
+            let mut psnr = 0.0_f32;
+            let mut ssim = 0.0_f32;
+            let mut revisit = 0.0_f32;
+            for idx in 0..n {
+                let pred = model
+                    .sample_euler(&zs[idx], Some(&sps[idx]), VISION_INPUT_SIZE, DEFAULT_FLOW_STEPS, 42, &infer_device)
+                    .map_err(|e| format!("arm_b sample {label}: {e}"))?;
+                let (p_z, _) = encode_frames(std::slice::from_ref(&pred))?;
+                cyc += cosine_similarity(&p_z[0], &zs[idx]);
+                psnr += compute_psnr_db(&pred, &chws[idx]);
+                ssim += compute_ssim(&pred, &chws[idx], VISION_INPUT_SIZE, VISION_INPUT_SIZE);
+                if idx < 4 {
+                    let pred2 = model
+                        .sample_euler(&zs[idx], Some(&sps[idx]), VISION_INPUT_SIZE, DEFAULT_FLOW_STEPS, 99, &infer_device)
+                        .map_err(|e| format!("arm_b revisit {label}: {e}"))?;
+                    let (p2_z, _) = encode_frames(&[pred2])?;
+                    revisit += cosine_similarity(&p_z[0], &p2_z[0]);
+                }
+            }
+            let ms = t0.elapsed().as_secs_f32() * 1000.0 / nf;
+            reports.push(M92BenchArmReport {
+                arm_name: "arm_b_step0".to_string(),
+                samples: n,
+                matched_cycle_cos: cyc / nf,
+                matched_psnr_db: psnr / nf,
+                matched_ssim: ssim / nf,
+                matched_orbia_revisit_cos: revisit / (n.min(4) as f32),
+                dropped_cycle_cos: cyc / nf,
+                dropped_psnr_db: psnr / nf,
+                dropped_ssim: ssim / nf,
+                dropped_orbia_revisit_cos: revisit / (n.min(4) as f32),
+                mismatch_target_cycle_cos: cyc / nf,
+                mismatch_ref_cycle_cos: 0.0,
+                mismatch_target_psnr_db: psnr / nf,
+                mismatch_ref_psnr_db: 0.0,
+                ref_copy_rate: 0.0,
+                anti_shortcut_pass: true,
+                ms_per_frame_matched: ms,
+                ms_per_frame_dropped: ms,
+                param_count: params,
+                ref_encoder_params: 0,
+            });
+        }
+
+        // Evaluate each M92 ref-guided checkpoint.
+        for (arm_label, ckpt_path) in &ckpt_specs {
+            let model = RefGuidedImaginationRenderer::new(DEFAULT_CONCEPT_DIM, &infer_device)
+                .load_checkpoint(ckpt_path)
+                .map_err(|e| format!("failed loading {arm_label} from '{}': {e}", ckpt_path.display()))?;
+            let total_params = model.num_params();
+            let ref_params = model.ref_encoder_num_params();
+
+            let mut m_cyc = 0.0_f32;
+            let mut m_psnr = 0.0_f32;
+            let mut m_ssim = 0.0_f32;
+            let mut m_rev = 0.0_f32;
+            let mut d_cyc = 0.0_f32;
+            let mut d_psnr = 0.0_f32;
+            let mut d_ssim = 0.0_f32;
+            let mut d_rev = 0.0_f32;
+            let mut mm_t_cyc = 0.0_f32;
+            let mut mm_r_cyc = 0.0_f32;
+            let mut mm_t_psnr = 0.0_f32;
+            let mut mm_r_psnr = 0.0_f32;
+            let mut copy_hits = 0usize;
+            let mut t_matched_ms = 0.0_f32;
+            let mut t_dropped_ms = 0.0_f32;
+
+            for idx in 0..n {
+                let target = &chws[idx];
+                let mm_idx = (idx + n / 2) % n;
+                let mm_ref = &chws[mm_idx];
+
+                // 1) Matched ref (`ref = target`)
+                let tm0 = Instant::now();
+                let pred_m = model
+                    .sample_euler_with_ref(&zs[idx], Some(&sps[idx]), Some(target), VISION_INPUT_SIZE, DEFAULT_FLOW_STEPS, 42, &infer_device)
+                    .map_err(|e| format!("{arm_label} matched {label}: {e}"))?;
+                t_matched_ms += tm0.elapsed().as_secs_f32() * 1000.0;
+                let (pm_z, _) = encode_frames(std::slice::from_ref(&pred_m))?;
+                m_cyc += cosine_similarity(&pm_z[0], &zs[idx]);
+                m_psnr += compute_psnr_db(&pred_m, target);
+                m_ssim += compute_ssim(&pred_m, target, VISION_INPUT_SIZE, VISION_INPUT_SIZE);
+                if idx < 4 {
+                    let pred_m2 = model
+                        .sample_euler_with_ref(&zs[idx], Some(&sps[idx]), Some(target), VISION_INPUT_SIZE, DEFAULT_FLOW_STEPS, 99, &infer_device)
+                        .map_err(|e| format!("{arm_label} matched revisit {label}: {e}"))?;
+                    let (pm2_z, _) = encode_frames(&[pred_m2])?;
+                    m_rev += cosine_similarity(&pm_z[0], &pm2_z[0]);
+                }
+
+                // 2) Dropped ref (`ref = None`)
+                let td0 = Instant::now();
+                let pred_d = model
+                    .sample_euler_with_ref(&zs[idx], Some(&sps[idx]), None, VISION_INPUT_SIZE, DEFAULT_FLOW_STEPS, 42, &infer_device)
+                    .map_err(|e| format!("{arm_label} dropped {label}: {e}"))?;
+                t_dropped_ms += td0.elapsed().as_secs_f32() * 1000.0;
+                let (pd_z, _) = encode_frames(std::slice::from_ref(&pred_d))?;
+                d_cyc += cosine_similarity(&pd_z[0], &zs[idx]);
+                d_psnr += compute_psnr_db(&pred_d, target);
+                d_ssim += compute_ssim(&pred_d, target, VISION_INPUT_SIZE, VISION_INPUT_SIZE);
+                if idx < 4 {
+                    let pred_d2 = model
+                        .sample_euler_with_ref(&zs[idx], Some(&sps[idx]), None, VISION_INPUT_SIZE, DEFAULT_FLOW_STEPS, 99, &infer_device)
+                        .map_err(|e| format!("{arm_label} dropped revisit {label}: {e}"))?;
+                    let (pd2_z, _) = encode_frames(&[pred_d2])?;
+                    d_rev += cosine_similarity(&pd_z[0], &pd2_z[0]);
+                }
+
+                // 3) Mismatched ref (`ref = chws[(idx + n/2) % n]`)
+                let pred_mm = model
+                    .sample_euler_with_ref(&zs[idx], Some(&sps[idx]), Some(mm_ref), VISION_INPUT_SIZE, DEFAULT_FLOW_STEPS, 42, &infer_device)
+                    .map_err(|e| format!("{arm_label} mismatch {label}: {e}"))?;
+                let (pmm_z, _) = encode_frames(std::slice::from_ref(&pred_mm))?;
+                let t_cyc = cosine_similarity(&pmm_z[0], &zs[idx]);
+                let r_cyc = cosine_similarity(&pmm_z[0], &zs[mm_idx]);
+                let t_psnr = compute_psnr_db(&pred_mm, target);
+                let r_psnr = compute_psnr_db(&pred_mm, mm_ref);
+                mm_t_cyc += t_cyc;
+                mm_r_cyc += r_cyc;
+                mm_t_psnr += t_psnr;
+                mm_r_psnr += r_psnr;
+                if r_cyc > t_cyc {
+                    copy_hits += 1;
+                }
+            }
+
+            let mm_t_cyc_avg = mm_t_cyc / nf;
+            let mm_r_cyc_avg = mm_r_cyc / nf;
+            let ref_copy_rate = (copy_hits as f32) / nf;
+            let anti_shortcut_pass =
+                mm_t_cyc_avg > mm_r_cyc_avg + 0.10 && ref_copy_rate <= 0.25;
+
+            reports.push(M92BenchArmReport {
+                arm_name: arm_label.clone(),
+                samples: n,
+                matched_cycle_cos: m_cyc / nf,
+                matched_psnr_db: m_psnr / nf,
+                matched_ssim: m_ssim / nf,
+                matched_orbia_revisit_cos: m_rev / (n.min(4) as f32),
+                dropped_cycle_cos: d_cyc / nf,
+                dropped_psnr_db: d_psnr / nf,
+                dropped_ssim: d_ssim / nf,
+                dropped_orbia_revisit_cos: d_rev / (n.min(4) as f32),
+                mismatch_target_cycle_cos: mm_t_cyc_avg,
+                mismatch_ref_cycle_cos: mm_r_cyc_avg,
+                mismatch_target_psnr_db: mm_t_psnr / nf,
+                mismatch_ref_psnr_db: mm_r_psnr / nf,
+                ref_copy_rate,
+                anti_shortcut_pass,
+                ms_per_frame_matched: t_matched_ms / nf,
+                ms_per_frame_dropped: t_dropped_ms / nf,
+                param_count: total_params,
+                ref_encoder_params: ref_params,
+            });
+        }
+        Ok(reports)
+    };
+
+    let coco_val = eval_bank("coco_val", &coco_chws)?;
+    let simworld2d = eval_bank("simworld2d", &sim_chws)?;
+    let vis_bytes_after = fs::read(&vis_ckpt).map_err(|e| format!("re-read vis ckpt: {e}"))?;
+    let arm_b_unchanged = match arm_b_bytes_before {
+        Some(before) => fs::read(&arm_b_ckpt).map(|after| before == after).unwrap_or(false),
+        None => true,
+    };
+    let frozen_hashes_unchanged = vis_bytes_before == vis_bytes_after && arm_b_unchanged;
+
+    let report = M92BenchReport {
+        vision_encoder_note:
+            "vision_encoder_512d.bpk (D-061 baseline; COCO R@1=1.70%, R@10=11.70% full n=1000)"
+                .to_string(),
+        frozen_hashes_unchanged,
+        coco_val,
+        simworld2d,
+    };
+
+    println!("=== M92 Plane-3 VisualRefEncoder & Reference Dropout Benchmark ===");
+    println!("Frozen checkpoints unchanged (vision + arm_b): {}", report.frozen_hashes_unchanged);
+    for (title, rows) in [("COCO val2017", &report.coco_val), ("SimWorld2D", &report.simworld2d)] {
+        println!("\n[{title}]");
+        for r in rows {
+            println!(
+                "  {:<12} n={:<3} | MATCH(cyc={:.4} PSNR={:.2}dB SSIM={:.4}) | DROP(cyc={:.4} PSNR={:.2}dB SSIM={:.4}) | MM(t_cyc={:.4} r_cyc={:.4} copy={:.2} pass={}) | {:.1}/{:.1}ms | params={}(ref={})",
+                r.arm_name,
+                r.samples,
+                r.matched_cycle_cos,
+                r.matched_psnr_db,
+                r.matched_ssim,
+                r.dropped_cycle_cos,
+                r.dropped_psnr_db,
+                r.dropped_ssim,
+                r.mismatch_target_cycle_cos,
+                r.mismatch_ref_cycle_cos,
+                r.ref_copy_rate,
+                r.anti_shortcut_pass,
+                r.ms_per_frame_matched,
+                r.ms_per_frame_dropped,
+                r.param_count,
+                r.ref_encoder_params
+            );
+        }
+    }
+
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+            }
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed serializing M92 report: {e}"))?;
+        fs::write(&out_path, body)
+            .map_err(|e| format!("failed writing {}: {e}", out_path.display()))?;
+        println!("Wrote M92 benchmark JSON to {}", out_path.display());
+    }
+    Ok(())
+}
+
 
 /// Milestone 86 (`CODE-3`): CDC-style localized proposal-validation remasking benchmark.
 ///
@@ -4803,6 +5197,106 @@ pub(crate) fn run_m91_bench_cli(args: &[String]) -> Result<(), String> {
     }
     if !report.frozen_checkpoints_unchanged {
         return Err("frozen checkpoint bytes changed during M91 probe".to_string());
+    }
+    Ok(())
+}
+
+pub(crate) fn run_voice_expressive_bench_cli(args: &[String]) -> Result<(), String> {
+    let mut data_root = default_data_root();
+    let mut ckpt_dir: Option<PathBuf> = None;
+    let mut json_out: Option<PathBuf> = None;
+    let mut expressive = true;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--baseline" => expressive = false,
+            "--expressive" => expressive = true,
+            "--data-root" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    data_root = PathBuf::from(v);
+                }
+            }
+            "--ckpt-dir" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    ckpt_dir = Some(PathBuf::from(v));
+                }
+            }
+            "--json" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    json_out = Some(PathBuf::from(v));
+                }
+            }
+            other => return Err(format!("unknown option for bench voice-expressive: '{other}'")),
+        }
+        i += 1;
+    }
+    let ckpts = ckpt_dir.unwrap_or_else(|| data_root.join("checkpoints"));
+    let device = Device::default().without_autodiff();
+    let rep = neuroaxis_workspace::run_voice_expressive_bench(&data_root, &ckpts, expressive, &device)
+        .map_err(|e| format!("bench voice-expressive failed: {e}"))?;
+    neuroaxis_workspace::print_voice_expressive_bench_report(&rep);
+    if let Some(path) = json_out {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+        }
+        let body = serde_json::to_string_pretty(&rep)
+            .map_err(|e| format!("serialize M87 report: {e}"))?;
+        fs::write(&path, body).map_err(|e| format!("write {}: {e}", path.display()))?;
+        println!("Wrote M87 benchmark JSON to {}", path.display());
+    }
+    Ok(())
+}
+
+pub(crate) fn run_m88_bench_cli(args: &[String]) -> Result<(), String> {
+    let mut data_root = default_data_root();
+    let mut ckpt_dir: Option<PathBuf> = None;
+    let mut json_out: Option<PathBuf> = None;
+    let mut use_speaker = true;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--baseline" => use_speaker = false,
+            "--speaker" => use_speaker = true,
+            "--data-root" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    data_root = PathBuf::from(v);
+                }
+            }
+            "--ckpt-dir" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    ckpt_dir = Some(PathBuf::from(v));
+                }
+            }
+            "--json" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    json_out = Some(PathBuf::from(v));
+                }
+            }
+            other => return Err(format!("unknown option for bench m88: '{other}'")),
+        }
+        i += 1;
+    }
+    let ckpts = ckpt_dir.unwrap_or_else(|| data_root.join("checkpoints"));
+    let device = Device::default().without_autodiff();
+    let rep = neuroaxis_workspace::run_voice_speaker_bench(&data_root, &ckpts, use_speaker, &device)
+        .map_err(|e| format!("bench m88 failed: {e}"))?;
+    neuroaxis_workspace::print_voice_speaker_bench_report(&rep);
+    if let Some(path) = json_out {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+        }
+        let body = serde_json::to_string_pretty(&rep)
+            .map_err(|e| format!("serialize M88 report: {e}"))?;
+        fs::write(&path, body).map_err(|e| format!("write {}: {e}", path.display()))?;
+        println!("Wrote M88 benchmark JSON to {}", path.display());
     }
     Ok(())
 }

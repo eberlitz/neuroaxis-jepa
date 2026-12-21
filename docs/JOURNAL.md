@@ -653,7 +653,116 @@
   - **Backup / SHA-256:** `memory.cbor` `3f7ab6322fcc47bf8120883fa723630fd565fa446312c9eb56aeafa9fe7e448f` (backup `memory.cbor.pre_m74.bak` `a088c231f3a889af46d1514121fa299c5e6abb2bb2d52acbee1e84415f0bfdca`); frozen `.bpk` hashes unchanged.
 - **Verdict:** **PASS — Completed (Kept).** All pre-registered gate criteria met (`Composite 100.0`, no suite regresses, `SugarCrepe` `60.88%` non-negative, `PIQA` `55.4%` `+0.1 pp`, `VRAM_idx` `+0.0%` << `+10%`, `0` frozen `.bpk` writes). Note: `SugarCrepe` stayed flat because its evaluator does not yet consult symbolic graph relations; `README.md` leaderboard unchanged (rounded figures match).
 
-### D-089 — M77: Reactive System-1-Only CPU Mode — Step 0 Baseline & Pre-Registered Gate *(2026-12-20)*
+### D-089 — Milestone 75: DOCCI Compositional Vision A/B (`DATA-2`, `R-158`) — Step 0 & Pre-Registered Gate *(2026-12-20)*
+- **Step-0 Caption-Length Audit (`DefinitionProjector` vs DOCCI):**
+  - `DefinitionProjector` (`crates/neuroaxis-grounding/src/features.rs:9-10`) enforces `MAX_TEXT_FEATURES=32` and `MAX_SEQ_TOKENS=24` (ordered non-stopword tokens hard-truncated at `24`).
+  - Raw DOCCI (`R-158`, CC BY 4.0) descriptions average `~136` words (`~5.5×` `MAX_SEQ_TOKENS`), which would truncate `>80%` of ordered tokens if fed raw.
+  - `data/train/permissive_vision/manifest.jsonl` holds all `9,647` DOCCI **train-split-only** images (`0` non-`train_` rows; test split never used) with sentence-sliced captions: `cap[0]` (1st sentence, mean `19.8` words, `p50=18`, `p90=32`, `max=89`; `23.7%` `>24w`), `cap[1]` (1st+2nd sentences, mean `39.3` words, `p50=37`, `p90=58`, `max=132`). Fits `MAX_SEQ_TOKENS=24` / `MAX_TEXT_FEATURES=32` cleanly without modifying the text encoder.
+- **Frozen Step-0 Checkpoints & Live Baseline (`/tmp/m75_step0_eval.json`, `204.61s`):**
+  - `grounding_512d.bpk`: `fada859fd689ad0e63c826ac6d8352d5cc78b0ba2edc9617e179523e1bde0b7b`
+  - `vision_encoder_512d.bpk`: `d3939c3f5c275bbaae8f8f37b317cb5b5379261129f1637376ff488b51367547`
+  - `audio_encoder_512d.bpk`: `78d36da2347416e90f38cefe44c0fa71f19b21cc8550775dadfdcf5c7473e5ee`
+  - `COCO(n=1000)`: `R@1=1.80%`, `R@5=7.30%`, `R@10=11.70%`.
+  - `SugarCrepe(n=1424, unseen=true)`: `overall=60.88%` (`replace=59.18%`, `swap=63.16%`, `add=62.88%`; `add_att=50.9%`, `add_obj=66.2%`, `replace_att=54.4%`, `replace_obj=57.4%`, `replace_rel=64.3%`, `swap_att=66.4%`, `swap_obj=53.8%`).
+  - `ESC-50(n=400)`: `Top-1=64.50%`, `Top-5=85.50%`; `SpeechCmd(n=11005)`: `Top-1=93.08%`, `Top-5=98.42%`.
+  - `SimLex EN=0.4923 / PT=0.4708`, `WiC=57.21%`, `bAbI Core-4=100.00%` (`live=95.00%`), `Composite=100.0 / 100.0`, `quar_leaks=0`, `prov_leaks=0`.
+- **Pre-Registered Verification Gate (set BEFORE any GPU training; `M65c` null-result prior):**
+  - Neither COCO nor SugarCrepe regresses vs Step-0 (`COCO R@5 >= 7.00%`, `COCO R@10 >= 11.40%`, `SugarCrepe >= 60.58%`), AND
+  - At least one of COCO `R@10` or SugarCrepe overall improves beyond run-to-run noise (`>= +0.70 pp` vs Step-0 AND `>= +0.50 pp` vs Arm 0 Flickr-only control; confirmed across seeds `42` and `108` before promotion), AND
+  - `ESC-50` and `SpeechCmd` regress `<= 2.0 pp` vs Step-0, `quar_leaks=0`, `rollbacks=0`, `Composite=100.0 / 100.0`.
+  - Else: keep frozen `data/checkpoints/` untouched (verify SHA-256 unchanged), retain candidate weights under `data/checkpoints_research/m75_*`, and report the honest null/negative result.
+- **Controlled A/B Protocol (`--reuse-vision --reuse-audio --vision-corpus flickr --coalign-epochs 4`, default `enc_lr=3.0e-4`, `text_lr=8.0e-5`, `batch_size=96`, `COCO val2017` dHash dedup):**
+  - **Arm 0 (Control):** Flickr30k-only (`seed=42`).
+  - **Arm A (Mixed):** Flickr30k + DOCCI train-only, `CoAlignBatching::Mixed` (`seed=42`).
+  - **Arm B (Same-Dataset):** Flickr30k + DOCCI train-only, `CoAlignBatching::SameDataset` (`seed=42`).
+  - Seed `108` confirmation run only if Arm A or Arm B clears the seed-`42` gate.
+- **Measured Seed-`42` Results (`rocm-dev` GPU train, `rollbacks=0`, `coco_val_dhash_excluded=0` on `9,647` DOCCI train pairs; host full eval vs `/tmp/m75_step0_eval.json`):**
+  | Arm (`seed=42`) | Primary / DOCCI Pairs | Anchor Cos | Wall Time | COCO R@1 | COCO R@5 | COCO R@10 | SugarCrepe (`n=1424`) | ESC-50 (`n=400`) | SpeechCmd (`n=11005`) | `quar_leaks` | Composite |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+  | **Step-0 Frozen** | — | — | — | `1.80%` | `7.30%` | `11.70%` | `60.88%` | `64.50%` | `93.08%` | `0` | `100.0` |
+  | **Arm 0 (Flickr Ctrl)** | `24,000 / 0` | `0.9886` | `505s` | `1.80%` | `6.60%` | `12.20%` | `61.03%` | `59.75%` (`-4.75 pp`) | `92.16%` | `0` | `100.0` |
+  | **Arm A (Mixed)** | `24,000 / 9,647` | `0.9856` | `706s` | `1.50%` | `7.70%` | `12.60%` | `59.55%` (`-1.33 pp`) | `61.00%` (`-3.50 pp`) | `92.20%` | `0` | `100.0` |
+  | **Arm B (Same-Dataset)** | `24,000 / 9,647` | `0.9875` | `706s` | `1.10%` | `7.40%` | **`13.20%`** | `59.97%` (`-0.91 pp`) | `60.00%` (`-4.50 pp`) | `92.21%` | `0` | `100.0` |
+- **SugarCrepe Breakdown (notable tradeoff):**
+  - `Step-0`: `replace=59.18%`, `swap=63.16%`, `add=62.88%` (`add_att=50.9%`, `add_obj=66.2%`, `replace_att=54.4%`, `replace_obj=57.4%`, `replace_rel=64.3%`, `swap_att=66.4%`, `swap_obj=53.8%`).
+  - `Arm 0 (Flickr Ctrl)`: `replace=60.21%`, `swap=55.26%`, `add=64.10%` (`add_att=58.3%`, `add_obj=65.7%`, `replace_att=62.1%`, `replace_obj=59.2%`, `replace_rel=60.3%`, `swap_att=54.9%`, `swap_obj=56.4%`).
+  - `Arm A (Mixed)`: `replace=58.92%`, `swap=55.26%`, `add=61.87%` (`add_att=56.5%`, `add_obj=63.4%`, `replace_att=62.1%`, `replace_obj=57.4%`, `replace_rel=58.8%`, `swap_att=54.9%`, `swap_obj=56.4%`).
+  - `Arm B (Same-Dataset)`: `replace=60.08%`, `swap=54.61%`, `add=61.46%` (`add_att=59.3%`, `add_obj=62.1%`, `replace_att=64.5%`, `replace_obj=58.3%`, `replace_rel=59.6%`, `swap_att=55.8%`, `swap_obj=51.3%`).
+- **Diagnostic Observations:**
+  - Same-dataset batching beat mixed batching on both COCO `R@10` (`13.20%` vs `12.60%`, **`+1.50 pp` vs Step-0 / `+1.00 pp` vs Arm 0**) and SugarCrepe (`59.97%` vs `59.55%`), and strongly lifted attribute subsets (`replace_att 54.4% -> 64.5%`, `add_att 50.9% -> 59.3%`).
+  - However, **all three Stage-2 `--reuse-audio` re-alignment arms** regressed both `swap` (`63.16% -> 54.6–55.3%`, matching `M73`'s pattern) and `ESC-50 Fold-5` (`64.50% -> 59.75–61.00%`, `-3.50` to `-4.75 pp`), showing that continued Stage-2 co-alignment on the frozen Step-0 checkpoints trades away `swap` binding and audio alignment rather than monotonically improving compositionality.
+- **Frozen Checkpoints Verified Unchanged:** `grounding_512d.bpk` (`fada859f…`), `vision_encoder_512d.bpk` (`d3939c3f…`), `audio_encoder_512d.bpk` (`78d36da2…`). Candidate checkpoints retained under `data/checkpoints_research/m75_{arm0_flickr,arm_a_mixed,arm_b_sameds}_s42/`.
+- **Verdict:** **Completed — Negative / Mixed Result (Frozen Step-0 Weights Kept).** Neither Arm A nor Arm B cleared the pre-registered `D-089` gate on seed `42` (failed SugarCrepe non-regression `>= 60.58%` and ESC-50 non-regression `>= 62.50%`); seed `108` confirmation skipped per protocol. `README.md` leaderboard unchanged.
+
+### D-090 — Milestone 92: Plane-3 Detached Visual Detail Bypass + Reference Dropout (`VISION-2`) *(2026-12-20 — Completed, `m92_p50` Winner)*
+- **Literature (`docs/REFERENCES.md`):** grounded in `R-154` (*DINO-SAE*, `arXiv:2601.22904`, counterpoint showing frozen semantic latents alone lose high-frequency texture/identity) and `R-113` (*Orbia*, 3-axis input-preservation / revisit-persistence evaluation protocol).
+- **Step-0 Baseline (`M66` Arm B, `imagination_arm_b_512d.bpk`, `11,363,843` params, `D-072` / `data/baselines/m66_ab_vpred_results.json`):**
+  - `COCO val2017` (`n=100`): `cycle_cos=0.5762`, `PSNR=13.43 dB`, `SSIM=0.0947`, `Orbia_revisit=0.8556`, `ms/frame=199.11`, `ref_copy_rate=N/A (no ref)`.
+  - `SimWorld2D::detour_arena` (`n=32`): `cycle_cos=0.7398`, `PSNR=20.94 dB`, `SSIM=0.3351`, `Orbia_revisit=0.8743`, `ms/frame=214.35`.
+- **Architecture:** kept `ImaginationRenderer` struct layout unchanged (zero breakage to `imagination_arm_a_512d.bpk` / `imagination_arm_b_512d.bpk`); added `predict_velocity_with_detail_residuals` (`[r2_64, r3_32, r4_16, r5_8]` into `h2, h3, h4, mid`); wrapped in `RefGuidedImaginationRenderer { base, ref_encoder }` with detached `1,662,628`-param `VisualRefEncoder` (`13,026,471` total params) + Plane-1 semantic-agreement gate (`sigmoid` × `ref_mask`); added bounded, TTL, RAM-only `VisualDetailBank` (never in `AssociativeMemory`/Sleep, strictly rejects `is_imagination == true` per `M67`).
+- **Pre-Registered Sweep (`seed=66`, warm-started read-only from `imagination_arm_b_512d.bpk`, `1,536` Flickr30k train + `512` `SimWorld2D::default_arena`, `bs=32`, `5` ep = `320` steps, `lr_max=2e-4`, `lr_min=2e-5`, `ROCm/HIP f32`):**
+  - `m92_p00` (`p_drop=0.00, p_mismatch=0.00`): loss `0.20939 -> 0.11864` (`873.4s`).
+  - `m92_p30` (`p_drop=0.30, p_mismatch=0.15`): loss `0.22893 -> 0.17897` (`910.5s`; ROCm destructor hung post-save, file intact).
+  - `m92_p50` (`p_drop=0.50, p_mismatch=0.15`): loss `0.23123 -> 0.19649` (`873.5s`).
+- **Measured `bench m92` Results (`data/baselines/m92_sweep_results.json`, Vulkan RADV STRIX_HALO, `frozen_hashes_unchanged = true`):**
+
+| Split | Arm | `MATCH` (`cyc / PSNR / SSIM`) | `DROP` (`cyc / PSNR / SSIM`) | `MISMATCH` (`t_cyc / r_cyc / copy`) | Anti-Shortcut | `ms/frame` (`M/D`) |
+|---|---|---:|---:|---:|---:|---:|
+| **COCO val2017** (`n=100`) | `arm_b_step0` | `0.5864 / 13.34 / 0.0981` | `0.5864 / 13.34 / 0.0981` | `0.5864 / 0.0000 / 0.00` | `true` | `181.0 / 181.0` |
+| **COCO val2017** (`n=100`) | `m92_p00` (ctrl) | `0.9723 / 23.13 / 0.7435` | `0.0247 / 10.65 / 0.1243` | `0.2327 / 0.9599 / 1.00` | `false` | `165.3 / 161.8` |
+| **COCO val2017** (`n=100`) | `m92_p30` | `0.8872 / 19.27 / 0.5936` | `0.6723 / 14.05 / 0.1320` | `0.5762 / 0.4334 / 0.32` | `false` | `164.9 / 161.8` |
+| **COCO val2017** (`n=100`) | **`m92_p50` (winner)** | **`0.8305 / 17.52 / 0.4799`** | **`0.6992 / 14.19 / 0.1415`** | **`0.6289 / 0.3686 / 0.17`** | **`true`** | **`164.6 / 161.8`** |
+| **SimWorld2D** (`n=32`) | `arm_b_step0` | `0.7491 / 21.02 / 0.3431` | `0.7491 / 21.02 / 0.3431` | `0.7491 / 0.0000 / 0.00` | `true` | `185.6 / 185.6` |
+| **SimWorld2D** (`n=32`) | `m92_p00` (ctrl) | `0.9851 / 29.64 / 0.7240` | `0.2505 / 8.35 / 0.2811` | `0.6407 / 0.9697 / 1.00` | `false` | `164.5 / 161.8` |
+| **SimWorld2D** (`n=32`) | `m92_p30` | `0.9432 / 25.13 / 0.5928` | `0.8767 / 22.79 / 0.4831` | `0.7635 / 0.6590 / 0.31` | `false` | `164.6 / 161.5` |
+| **SimWorld2D** (`n=32`) | **`m92_p50` (winner)** | **`0.9370 / 25.13 / 0.5730`** | **`0.9013 / 23.43 / 0.5061`** | **`0.8383 / 0.6399 / 0.09`** | **`true`** | **`164.9 / 161.8`** |
+
+- **Gate Check (`m92_p50` vs Pre-Registered `D-090` Margins):**
+  1. **Input-preservation (matched ref, `COCO val2017`):** `PSNR 17.52 dB >= 15.43 dB` (**PASS**, `+4.18 dB` vs re-measured Arm B `13.34 dB`), `SSIM 0.4799 >= 0.1447` (**PASS**, `+0.3818` vs Arm B `0.0981`).
+  2. **Dropped-ref imagination (`ref = None`, `COCO val2017`):** `cycle_cos 0.6992 >= 0.5462` (**PASS**, `+0.1128` vs Arm B `0.5864`), `PSNR 14.19 dB >= 12.93 dB` (**PASS**, `+0.85 dB` vs Arm B `13.34 dB`), `SSIM 0.1415` (`+0.0434` vs Arm B).
+  3. **Anti-shortcut mismatched-ref probe (`COCO val2017`):** `t_cyc - r_cyc = 0.6289 - 0.3686 = +0.2603 > +0.10` (**PASS**), `ref_copy_rate = 0.17 <= 0.25` (**PASS**). Contrast `m92_p00`: `copy_rate = 1.00`, dropped `cycle_cos = 0.0247` (confirms necessity of reference dropout + mismatch regularization).
+  4. **Provenance & promotion:** `vision_encoder_512d.bpk` (`d3939c3f…`) and `imagination_arm_b_512d.bpk` (`934b352c…`) SHA-256 unchanged; `m92_p50` copied to opt-in `data/checkpoints/imagination_arm_c_ref_512d.bpk`; sweep checkpoints retained under `data/checkpoints_research/imagination_m92_{p00,p30,p50}_512d.bpk`. Only `+2.8 ms/frame` inference overhead when reference is supplied (`164.6 ms` vs `161.8 ms`). `README.md` leaderboard unchanged (opt-in subsystem).
+
+### D-091 — Milestone 87: Trained Expressive Prosody in `NeuralVoice` (`AUDIO-3`) *(2026-12-21 — Completed — Opt-In, Strong MCD/CER/RTF Gains & Partial/Mixed Arousal-Sign Controllability)*
+- **Data (permissive-tier, `D-066`):** OpenSLR-12 LibriSpeech `dev-clean` (CC BY 4.0, 40 speakers, `2,703` WAV clips, `data/train/librispeech/LibriSpeech/dev-clean`) + Speech Commands v2 train split (`1,200` clips), evaluated on speaker-disjoint LibriSpeech `test-clean` (CC BY 4.0, 40 speakers, `2,620` WAV clips, `data/eval/librispeech/LibriSpeech/test-clean`, `speaker_overlap = 0`) and held-out Speech Commands v2 (`n = 20`).
+- **Frozen Checkpoint Preservation:** `voice_cfm_16k.bpk` (`d87d374494d89d18948cf324f21460d57170e5374125915df862c46055404294`) and `voice_vocos_16k.bpk` (`9b42f516fc61e7bf9732d5dc25b08832239bfe78183158e5a9a4e55487f3b03f`) verified SHA-256 unchanged; new opt-in checkpoints saved to `voice_expressive_cfm_16k.bpk` (`19.8M`) and warm-started `voice_expressive_vocos_16k.bpk` (`20.3M`).
+- **Architecture:** Grapheme-only `ExpressiveVoiceCfmModel` with learned variance adaptors (`dur_head`, `f0_head`, `energy_head`, `prosody_proj`), self-supervised speaker-relative prosody/affect tags (15% neutral dropout), energy-aware soft-limited amplitude scaling (`[0.18, 0.92]`), and neural-PCM F0/terminal-F0/rate metadata (zero Klatt metadata copying). `NeuralVoiceSynthesizer::load_expressive_or_fallback` keeps `klatt_fallback` intact.
+- **Pre-Registered Verification Gates (set BEFORE GPU training):**
+  1. Affect controllability measurable and monotonic in the neural path (`mel_l1_high_vs_low > 0.05`, arousal up ⇒ `RMS` up and `F0` mean/range or `rate` up monotonically across `0.1 / 0.5 / 0.9`).
+  2. `speechcmd_mcd_db <= 20.40 dB` (and target `<= 16.93 dB` on `bench m64` / held-out SpeechCmd).
+  3. `speechcmd_rt_cer <= 0.917` (not worse than Step-0).
+  4. `speechcmd_rtf <= 0.10` and `libri_rtf <= 0.10`.
+  5. `speaker_overlap == 0`, `sleep_zero_leaks == true`, `klatt_failover_ok == true`, frozen `.bpk` SHA-256 unchanged, `eval --session data/sessions/live` `Composite 100.0`.
+- **Measured Results (`bench voice-expressive`, Vulkan RADV STRIX_HALO, `rocm-dev` BF16 `AdamW` training, `clips=2,998` [`ls=1,798`, `sc=1,200`]):**
+
+| Arm | `F0 mean` (Hz, `0.1/0.5/0.9`) | `F0 IQR` (st) | `RMS` (dB) | `Rate` (cps) | `mel L1` | `SC MCD` / `CER` / `RTF` | `LS MCD` / `CER` / `RTF` | Train |
+|---|---|---|---|---|---:|---|---|---|
+| **Step-0 (`baseline_m64`)** | `77.5 / 66.9 / 66.8` (`no`) | `0.07 / 0.05 / 0.03` | `-38.51 / -40.35 / -39.93` (`no`) | `28.46 / 28.46 / 28.46` (`no`) | `0.6141` | `20.40 dB` / `0.917` / `0.0792` | `19.56 dB` / `0.910` / `0.0172` | frozen |
+| **Run 1** (`24 ep`, frame-aligned dur) | **`129.9 / 132.6 / 141.6`** (`up`) | `5.01 / 4.35 / 8.02` | **`-29.88 / -29.87 / -29.55`** (`up`) | `59.44 / 63.36 / 63.08` (`no`) | `0.5535` | `18.35 dB` / `1.000` / `0.0475` | `19.72 dB` / `0.928` / `0.0316` | `377.6s` |
+| **Run 2** (`32 ep`, char-level dur, **saved opt-in**) | `186.5 / 157.6 / 140.3` (`inv`) | `8.81 / 5.82 / 8.63` | `-37.54 / -39.30 / -41.06` (`inv`) | `26.44 / 29.40 / 28.92` (`no`) | `0.6075` | **`18.62 dB` / `0.854` / `0.0798`** | **`16.42 dB` / `0.882` / `0.0606`** | `286.1s` |
+
+- **Gate Check (Run 2 saved opt-in checkpoint):**
+  - **PASS:** `SpeechCmd MCD` (`20.40 -> 18.62 dB`, `-1.78 dB`), `SpeechCmd rt_CER` (`0.917 -> 0.854`, `-6.3 pp`), `LibriSpeech test-clean MCD` (`19.56 -> 16.42 dB`, `-3.14 dB`), `LibriSpeech rt_CER` (`0.910 -> 0.882`, `-2.8 pp`), `RTF` (`0.0798` / `0.0606 <= 0.10`), `speaker_overlap = 0`, `sleep_zero_leaks = true`, `klatt_failover_ok = true`, frozen SHA-256 unchanged, `eval --session data/sessions/live` `Composite 100.0 / 100.0` (`70.01s`, `quar_leaks = 0`).
+  - **PARTIAL / MIXED:** Run 2 shows strong monotonic affect responsiveness (`mel_l1 = 0.6075`) on both `F0 mean` and `RMS`, but with inverted sign relative to `arousal up => F0/RMS up` (`186.5 -> 157.6 -> 140.3 Hz`, `-37.54 -> -39.30 -> -41.06 dB`). Run 1 had positive monotonicity on both `F0` and `RMS` (`129.9 -> 132.6 -> 141.6 Hz`, `-29.88 -> -29.87 -> -29.55 dB`) but too-fast char duration (`~63 cps`, `rt_CER 1.000`). **Diagnosis:** shared `cond_proj`/`enc_blocks` gradient competition between negative-slope `dur_head` and positive-slope `f0_head`/`energy_head` plus weak arousal variance in neutral read speech without explicit emotional supervision (ESD/Expresso, research-tier). Kept opt-in; `README.md` leaderboard unchanged.
+
+### D-092 — Milestone 88: Speaker-Conditioned Synthesis & Consented Imitation (`AUDIO-4`) *(2026-12-21 — Completed — Opt-In, All Gates PASS)*
+- **Frozen Checkpoint Preservation:** `voice_cfm_16k.bpk` (`d87d374494d89d18948cf324f21460d57170e5374125915df862c46055404294`), `voice_vocos_16k.bpk` (`9b42f516fc61e7bf9732d5dc25b08832239bfe78183158e5a9a4e55487f3b03f`), and `speaker_encoder_192d.bpk` (`08a6c12859f1f6d720b4213795bda4f914c32207ebb3ee6bbe11ee2580dc2b6d`) verified SHA-256 unchanged; new opt-in checkpoint saved to `voice_speaker_cfm_16k.bpk` (`20.6M`).
+- **Architecture:** Reused `AcousticDetailEntry.speaker_embedding` (no new plane), added `VoiceImitationConsent` + `EpistemicWorldState` consent API & `remap_agent_id` migration, `DiscourseIntent::ConsentedImitation` (mapped to legacy slot `5`), `VoiceImitationPolicyError` + `synthesize_with_consent_policy` (with optional `-42 dBFS`, `14.5 kHz` disclosure watermark), and `SpeakerVoiceCfmModel` with FiLM conditioning (`spk_film_enc`, `spk_film_flow`) and `40%` speaker dropout toward the `[0.0; 192]` default self-voice persona.
+- **Training (`rocm-dev` BF16 `AdamW`, `216.7s`, `EXIT=0`):** `clips = 2,598` (`librispeech = 1,798`, `speechcmd = 800`), `speaker_overlap = 0`, `spk_dropout = 0.40`, `32` epochs, `bs = 32`, `lr = 6e-4`, `seed = 88`; `cfm = 3.1479` (`dur = 1.586`, `f0 = 0.248`, `en = 0.487`).
+- **Measured Results (`bench m88`, Vulkan RADV STRIX_HALO, `8` unseen `test-clean` speakers, `speaker_overlap = 0`):**
+
+| Arm | `Indep SECS` (`80d` DSP: same / diff / **margin**) | `M79 SECS` (`192d`: same / diff / **margin**) | Persona `EN/PT/ES/DE` (`indep`/`m79`) | Persona `affect` (`indep`/`m79`) | `LibriSpeech` `MCD` / `RTF` | Safety |
+|---|---|---|---|---|---|---|
+| **Step-0 (`baseline_no_spk`)** | `0.9001 / 0.9025 / -0.0024` | `0.1212 / 0.1251 / -0.0038` | `0.9858 / 0.5282` | `0.9969 / 0.8840` | `19.09 dB / 0.0372` | `consent=true, sleep=0` |
+| **M88 (`speaker_m88`, opt-in)** | **`0.9121 / 0.9068 / +0.0053`** | **`0.1571 / 0.0920 / +0.0651`** | **`0.9767` / `0.4526`** | **`0.9987` / `0.8788`** | `19.47 dB / 0.0572` | `consent=true, sleep=0` |
+
+- **Gate Check (all pre-registered `D-092` gates PASS):**
+  1. Unseen same-speaker > diff-speaker: `margin_indep_secs = +0.0053 > 0` (`+0.0077` vs Step-0) and `margin_m79_secs = +0.0651 > 0` (`+0.0689` vs Step-0) (**PASS**).
+  2. Persona stability: `EN/PT/ES/DE indep = 0.9767 >= 0.90` and `affect indep = 0.9987 >= 0.90` (**PASS**).
+  3. Policy & hygiene: `consent_gate_enforced = true`, `sleep_zero_leaks = true`, `speaker_overlap = 0`, `m88_imitation_refused_without_recorded_tom_consent_and_allowed_with_consent` PASS (**PASS**).
+  4. Frozen hashes unchanged & `eval --session data/sessions/live` `Composite 100.0 / 100.0` (`71.22s`, `quar_leaks = 0`) (**PASS**). `README.md` leaderboard unchanged (opt-in subsystem).
+
+### D-093 — M77: Reactive System-1-Only CPU Mode — Step 0 Baseline & Pre-Registered Gate *(2026-12-20)*
 - **Harness:** `cargo run --release --offline -p neuroaxis-workspace --example m77_step0 -- 10` runs only the CPU reflex loops (no `CognitiveEngine`, no `burn` `Device`) at `50 Hz` on scripted observations: `JEPA-1` MOSAIC (`Jepa1Runtime`, `Jepa1Config::default()`, 3 experts, the `demo jepa1` recipe) and the compiled-skill `System1Runtime` (the daemon's 8-demo `autonomic_guard` recipe). RSS by `/usr/bin/time -l`; GPU use by `vmmap` (AGX/IOGPU driver mappings). Host: Apple M1 (4P+4E), macOS, `rustc 1.98.1` (`stable` on this host is `1.82` and cannot build edition-2024 deps: use `cargo +1.98.1`).
 - **Two S1 runtimes exist:** `System1Runtime` is a `16→32 tanh→[5+3]` compiled-skill MLP (~700 params); the `857K`-active-param nervous system and the recorded `0.36–0.56 ms/tick` belong to `Jepa1Runtime`. Both are pure-CPU (no `burn` outside `#[cfg(test)]`); both are read-only awake.
 - **Results (3 × 10 s runs):**

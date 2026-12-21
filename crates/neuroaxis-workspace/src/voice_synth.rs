@@ -701,10 +701,11 @@ impl AudioSpeechDecoder {
         }
     }
 
-    /// Opt-in neural Flow-Matching (`Matcha-TTS OT-CFM + Vocos`) voice synthesizer (`M64`),
-    /// seamlessly falling back to zero-VRAM Klatt `M45` if checkpoints are absent.
+    /// Loads the best available neural Flow-Matching (`Matcha-TTS OT-CFM + Vocos`) voice synthesizer
+    /// (`M88` speaker-conditioned → `M87` expressive → `M64` base), seamlessly falling back to
+    /// zero-VRAM Klatt `M45` if checkpoints are absent.
     pub fn with_neural_checkpoints(mut self, ckpt_dir: &Path, device: burn::prelude::Device) -> Self {
-        let loaded = crate::neural_voice::NeuralVoiceSynthesizer::load_or_fallback(
+        let loaded = crate::neural_voice::NeuralVoiceSynthesizer::load_speaker_or_fallback(
             self.synth.config().clone(),
             ckpt_dir,
             device,
@@ -816,6 +817,7 @@ impl RoutedDecoder for AudioSpeechDecoder {
             .next()
             .map(|(_, entry)| entry.clone());
 
+        let target_speaker_id = detail_anchor.as_ref().and_then(|d| d.concept_id);
         let req = VoiceSynthesisRequest {
             text,
             lang: engine.preferred_lang().clone(),
@@ -823,7 +825,23 @@ impl RoutedDecoder for AudioSpeechDecoder {
             affect: packet.thought.telemetry.affect,
             detail_anchor,
         };
-        let speech = if let Some(ref neural) = self.neural {
+        let speech = if matches!(req.intent, DiscourseIntent::ConsentedImitation) {
+            let synth_ref = self.neural.as_ref();
+            let tom = engine.memory().epistemic_state();
+            let outcome = if let Some(neural) = synth_ref {
+                neural.synthesize_with_consent_policy(&req, target_speaker_id, tom)
+            } else {
+                crate::neural_voice::NeuralVoiceSynthesizer::klatt_only(self.synth.config().clone())
+                    .synthesize_with_consent_policy(&req, target_speaker_id, tom)
+            };
+            match outcome {
+                Ok(out) => out.speech,
+                Err(_) => {
+                    self.inhibited_idle_count = self.inhibited_idle_count.saturating_add(1);
+                    return;
+                }
+            }
+        } else if let Some(ref neural) = self.neural {
             neural.synthesize(&req)
         } else {
             self.synth.synthesize(&req)
@@ -1013,6 +1031,7 @@ mod tests {
             azimuth_est: 0.0,
             fine_log_mel: mel,
             pcm_snippet: Vec::new(),
+            speaker_embedding: None,
             epoch: 1,
         };
 
@@ -1182,5 +1201,31 @@ mod tests {
         assert!(!out1.spatial_cue.is_stereo);
         let cos = cosine_similarity(&out1.semantic_frame.embedding, &out2.semantic_frame.embedding);
         assert!(cos.is_finite() && cos < 0.995, "distinct phrases should separate, cos={cos:.4}");
+    }
+}
+
+#[cfg(test)]
+mod m88_daemon_wiring_tests {
+    use super::*;
+    use neuroaxis_core::ConceptId;
+
+    #[test]
+    fn audio_speech_decoder_blocks_consented_imitation_without_tom_consent() {
+        let dec = AudioSpeechDecoder::new(VoiceProsodyConfig::default());
+        let tom = neuroaxis_memory::EpistemicWorldState::default();
+        let spk = ConceptId(88_888);
+        let req = VoiceSynthesisRequest {
+            text: "Should be blocked.".to_string(),
+            lang: LanguageTag::en(),
+            intent: DiscourseIntent::ConsentedImitation,
+            affect: AffectSnapshot::default(),
+            detail_anchor: None,
+        };
+        let synth = crate::neural_voice::NeuralVoiceSynthesizer::klatt_only(
+            dec.synth.config().clone(),
+        );
+        let err = synth.synthesize_with_consent_policy(&req, Some(spk), &tom);
+        assert!(err.is_err());
+        assert_eq!(dec.emitted_count(), 0);
     }
 }

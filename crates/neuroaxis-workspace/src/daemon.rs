@@ -352,6 +352,10 @@ pub struct DaemonConfig {
     pub enable_code_vocoder: bool,
     #[serde(default)]
     pub enable_camera: bool,
+    #[serde(default = "default_true")]
+    pub enable_imagination: bool,
+    #[serde(default)]
+    pub enable_affect_meta_params: bool,
     #[serde(default = "default_camera_device")]
     pub camera_device: String,
     #[serde(default = "default_camera_fps")]
@@ -394,6 +398,8 @@ impl DaemonConfig {
             enable_text_vocoder: false,
             enable_code_vocoder: false,
             enable_camera: false,
+            enable_imagination: true,
+            enable_affect_meta_params: false,
             camera_device: default_camera_device(),
             camera_fps: default_camera_fps(),
             activate_jepa1_immediately: false,
@@ -800,6 +806,7 @@ fn run_daemon_mic_loop(
     handle: RuntimeHandle,
     concept_dim: usize,
     neural_encoders: NeuralPerceptualEncoders,
+    checkpoint_dir: Option<PathBuf>,
     shared: Arc<Mutex<DaemonSharedState>>,
     shutdown_flag: Arc<AtomicBool>,
 ) {
@@ -811,6 +818,19 @@ fn run_daemon_mic_loop(
     let mut speech_session = neural_encoders
         .speech_streamer()
         .map(|_| StreamingSpeechSession::new(16_000));
+    let speaker_enc = checkpoint_dir.and_then(|dir| {
+        let path = dir.join("speaker_encoder_192d.bpk");
+        if !path.is_file() {
+            return None;
+        }
+        let infer_dev = neural_encoders.device().clone().without_autodiff();
+        crate::speaker_encoder::SpeakerEncoder::new(
+            &crate::speaker_encoder::SpeakerEncoderConfig::default(),
+            &infer_dev,
+        )
+        .load_checkpoint(&path)
+        .ok()
+    });
     while !shutdown_flag.load(Ordering::Relaxed) {
         if let Some(buf) = mic.recv_timeout(Duration::from_millis(120)) {
             if let (Some(sess), Some(streamer)) =
@@ -854,9 +874,27 @@ fn run_daemon_mic_loop(
                 } else {
                     None
                 };
-                if let Ok(out) =
+                if let Ok(mut out) =
                     audio_pipe.encode_3plane(&burst, focus_target.as_ref(), 0, concept_dim)
                 {
+                    if let Some(ref spk_enc) = speaker_enc {
+                        let mono = burst.to_mono();
+                        let voiced_secs = (mono.len() as f32 / burst.sample_rate.max(1) as f32)
+                            .max(0.05);
+                        let infer_dev = neural_encoders.device().clone().without_autodiff();
+                        if let Ok(emb) = spk_enc.encode_waveform(&mono, burst.sample_rate, &infer_dev)
+                        {
+                            if !emb.is_empty() {
+                                out.detail_entry.speaker_embedding = Some(emb.clone());
+                                let _ = handle.observe_spoken_audio(
+                                    emb,
+                                    mono,
+                                    burst.sample_rate,
+                                    voiced_secs,
+                                );
+                            }
+                        }
+                    }
                     let mut frames = vec![out.semantic_frame];
                     if let Some(sf) = out.spatial_cue.spatial_frame {
                         frames.push(sf);
@@ -879,12 +917,14 @@ fn run_daemon_mic_loop(
 }
 
 /// Live `--cam` V4L2/PipeWire camera ingestion loop (`M64`, `R-109` `MeRoPE`, `R-112` `WorldCrafter`).
+#[allow(clippy::too_many_arguments)]
 fn run_daemon_camera_loop(
     handle: RuntimeHandle,
     dim: usize,
     neural_encoders: NeuralPerceptualEncoders,
     device_path: String,
     fps: f32,
+    shared_visual_bank: Arc<Mutex<crate::imagination_renderer::VisualDetailBank>>,
     shared: Arc<Mutex<DaemonSharedState>>,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -951,6 +991,18 @@ fn run_daemon_camera_loop(
             }
         }
 
+        let cur_epoch = handle.engine_snapshot().map(|s| s.epoch).unwrap_or(0);
+        if let Some(ref chw) = raw_feat_opt {
+            if let Ok(mut bank) = shared_visual_bank.lock() {
+                bank.store(
+                    canonical_emb.clone(),
+                    chw.clone(),
+                    cur_epoch,
+                    false,
+                    format!("LiveCam({device_path})"),
+                );
+            }
+        }
         let frame_in = SensoryFrame {
             modality: ModalityId::vision(),
             embedding: canonical_emb,
@@ -963,7 +1015,6 @@ fn run_daemon_camera_loop(
         let _ = handle.send_input(SensoryInput::PerceptualFrame(frame_in));
 
         let elapsed = t_start.elapsed().as_secs_f32().max(0.1);
-        let cur_epoch = handle.engine_snapshot().map(|s| s.epoch).unwrap_or(0);
         if let Ok(mut g) = shared.lock() {
             g.camera_telemetry = CameraTelemetrySnapshot {
                 active: true,
@@ -1117,6 +1168,10 @@ impl NeuroaxisDaemon {
         ));
         engine.set_host_fast_path(cfg.use_host_fast_path);
         engine.set_execution_mode(cfg.execution_mode);
+        engine.set_affect_meta_params_enabled(cfg.enable_affect_meta_params);
+        let shared_visual_bank = Arc::new(Mutex::new(
+            crate::imagination_renderer::VisualDetailBank::default(),
+        ));
         let runtime_cfg = RuntimeConfig {
             tick_hz: cfg.tick_hz,
             start_paused: false,
@@ -1139,6 +1194,46 @@ impl NeuroaxisDaemon {
                 voice_dec = voice_dec.with_neural_checkpoints(dir, engine_device.clone());
             }
             reg.register(Box::new(voice_dec));
+        }
+        if cfg.enable_imagination {
+            if let Some(dir) = cfg.checkpoint_dir.as_deref() {
+                let arm_b_path = dir.join("imagination_arm_b_512d.bpk");
+                let arm_c_path = dir.join("imagination_arm_c_ref_512d.bpk");
+                if arm_b_path.is_file() {
+                    let infer_dev = engine_device.clone().without_autodiff();
+                    let dim_imag = engine.workspace_config().dim.max(1);
+                    let arm = crate::imagination_renderer::ImaginationCondArm::Plane1PlusSpatialTap;
+                    if let Ok(base_ren) = crate::imagination_renderer::ImaginationRenderer::new(
+                        dim_imag,
+                        arm,
+                        &infer_dev,
+                    )
+                    .load_checkpoint(&arm_b_path)
+                    {
+                        let mut dec = crate::imagination_renderer::ImaginationRoutedDecoder::new(
+                            "imagination_renderer_m66_m92",
+                            base_ren,
+                            infer_dev.clone(),
+                        )
+                        .with_shared_detail_bank(Arc::clone(&shared_visual_bank));
+                        if arm_c_path.is_file() {
+                            if let Ok(ref_ren) =
+                                crate::imagination_renderer::RefGuidedImaginationRenderer::new(
+                                    dim_imag,
+                                    &infer_dev,
+                                )
+                                .load_checkpoint(&arm_c_path)
+                            {
+                                dec = dec.with_ref_guidance(
+                                    ref_ren,
+                                    crate::imagination_renderer::VisualDetailBank::default(),
+                                );
+                            }
+                        }
+                        reg.register(Box::new(dec));
+                    }
+                }
+            }
         }
         let concept_dim_pre = engine.workspace_config().dim.max(1);
         let latest_vocoder_slot: Arc<Mutex<Option<neuroaxis_core::TalkerOutput>>> =
@@ -1269,11 +1364,21 @@ impl NeuroaxisDaemon {
         let mic_handle = if cfg.enable_mic {
             let mic_rt = handle.clone();
             let mic_enc = neural_encoders.clone();
+            let mic_ckpt = cfg.checkpoint_dir.clone();
             let mic_shared = Arc::clone(&shared);
             let mic_stop = Arc::clone(&shutdown_flag);
             std::thread::Builder::new()
                 .name("neuroaxis-daemon-mic".to_string())
-                .spawn(move || run_daemon_mic_loop(mic_rt, concept_dim, mic_enc, mic_shared, mic_stop))
+                .spawn(move || {
+                    run_daemon_mic_loop(
+                        mic_rt,
+                        concept_dim,
+                        mic_enc,
+                        mic_ckpt,
+                        mic_shared,
+                        mic_stop,
+                    )
+                })
                 .ok()
         } else {
             None
@@ -1283,13 +1388,23 @@ impl NeuroaxisDaemon {
             let cam_rt = handle.clone();
             let cam_enc = neural_encoders.clone();
             let cam_shared = Arc::clone(&shared);
+            let cam_bank = Arc::clone(&shared_visual_bank);
             let cam_stop = Arc::clone(&shutdown_flag);
             let cam_dev = cfg.camera_device.clone();
             let cam_fps = cfg.camera_fps;
             std::thread::Builder::new()
                 .name("neuroaxis-daemon-cam".to_string())
                 .spawn(move || {
-                    run_daemon_camera_loop(cam_rt, concept_dim, cam_enc, cam_dev, cam_fps, cam_shared, cam_stop)
+                    run_daemon_camera_loop(
+                        cam_rt,
+                        concept_dim,
+                        cam_enc,
+                        cam_dev,
+                        cam_fps,
+                        cam_bank,
+                        cam_shared,
+                        cam_stop,
+                    )
                 })
                 .ok()
         } else {
@@ -1926,6 +2041,7 @@ fn run_scheduler_loop(
                                     azimuth_est: 0.0,
                                     fine_log_mel,
                                     pcm_snippet,
+                                    speaker_embedding: None,
                                     epoch: 0,
                                 }
                             });
@@ -3932,5 +4048,20 @@ mod tests {
             Some(0),
             "expected study job resumption after recovery sleep: {snap:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod wiring_tests {
+    use super::*;
+
+    #[test]
+    fn daemon_config_enables_imagination_by_default_and_keeps_m81_opt_in() {
+        let cfg = DaemonConfig::for_paths(
+            PathBuf::from("/tmp/neuroaxis_wiring_sess"),
+            PathBuf::from("/tmp/neuroaxis_wiring.sock"),
+        );
+        assert!(cfg.enable_imagination);
+        assert!(!cfg.enable_affect_meta_params);
     }
 }

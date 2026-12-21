@@ -293,6 +293,12 @@ pub enum RuntimeCommand {
     SetTickHz(f32),
     SetHostFastPath(bool),
     SetResourcePressure(f32),
+    ObserveSpokenAudio {
+        speaker_embedding: Vec<f32>,
+        pcm: Vec<f32>,
+        sample_rate: u32,
+        voiced_secs: f32,
+    },
     ResetStats {
         reply: mpsc::Sender<()>,
     },
@@ -610,6 +616,24 @@ impl RuntimeHandle {
     pub fn record_acoustic_detail(&self, entry: AcousticDetailEntry) -> Result<(), WorkspaceError> {
         self.tx
             .send(RuntimeCommand::RecordAcousticDetail(entry))
+            .map_err(|_| stopped_err())
+    }
+
+    /// Identifies/mints a live speaker (`M79`) and updates heard-prosody ToM baseline (`M80`).
+    pub fn observe_spoken_audio(
+        &self,
+        speaker_embedding: Vec<f32>,
+        pcm: Vec<f32>,
+        sample_rate: u32,
+        voiced_secs: f32,
+    ) -> Result<(), WorkspaceError> {
+        self.tx
+            .send(RuntimeCommand::ObserveSpokenAudio {
+                speaker_embedding,
+                pcm,
+                sample_rate,
+                voiced_secs,
+            })
             .map_err(|_| stopped_err())
     }
 
@@ -1421,6 +1445,19 @@ impl RuntimeWorkerState {
             }
             RuntimeCommand::SetResourcePressure(pressure) => {
                 engine.set_resource_pressure(pressure);
+            }
+            RuntimeCommand::ObserveSpokenAudio {
+                speaker_embedding,
+                pcm,
+                sample_rate,
+                voiced_secs,
+            } => {
+                let _ = engine.observe_spoken_audio(
+                    &speaker_embedding,
+                    &pcm,
+                    sample_rate,
+                    voiced_secs,
+                );
             }
             RuntimeCommand::ResetStats { reply } => {
                 self.total_ticks = 0;

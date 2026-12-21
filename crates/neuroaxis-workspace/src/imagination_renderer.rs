@@ -93,6 +93,231 @@ pub struct M66BenchReport {
     pub simworld2d: Vec<M66BenchArmReport>,
 }
 
+/// Metrics for one renderer arm on one benchmark split (`M92` Plane-3 reference bypass sweep).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct M92BenchArmReport {
+    pub arm_name: String,
+    pub samples: usize,
+    // Matched reference (`ref = target`, input-preservation axis)
+    pub matched_cycle_cos: f32,
+    pub matched_psnr_db: f32,
+    pub matched_ssim: f32,
+    pub matched_orbia_revisit_cos: f32,
+    // Dropped reference (`ref = None`, pure Plane-1 + Plane-2 imagination axis)
+    pub dropped_cycle_cos: f32,
+    pub dropped_psnr_db: f32,
+    pub dropped_ssim: f32,
+    pub dropped_orbia_revisit_cos: f32,
+    // Mismatched reference (`ref = other`, anti-shortcut probe)
+    pub mismatch_target_cycle_cos: f32,
+    pub mismatch_ref_cycle_cos: f32,
+    pub mismatch_target_psnr_db: f32,
+    pub mismatch_ref_psnr_db: f32,
+    pub ref_copy_rate: f32,
+    pub anti_shortcut_pass: bool,
+    // Runtime & parameter footprint
+    pub ms_per_frame_matched: f32,
+    pub ms_per_frame_dropped: f32,
+    pub param_count: usize,
+    pub ref_encoder_params: usize,
+}
+
+/// Full `M92` benchmark report comparing Step-0 Arm B and reference-guided sweep arms.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct M92BenchReport {
+    pub vision_encoder_note: String,
+    pub frozen_hashes_unchanged: bool,
+    pub coco_val: Vec<M92BenchArmReport>,
+    pub simworld2d: Vec<M92BenchArmReport>,
+}
+
+// ---------------------------------------------------------------------------
+// M92: Plane-3 Detached Visual Detail Bank (RAM-only, bounded, TTL, M67-safe)
+// ---------------------------------------------------------------------------
+
+/// Default maximum frames held in [`VisualDetailBank`].
+pub const DEFAULT_VISUAL_DETAIL_CAPACITY: usize = 64;
+/// Default TTL (in epochs) for entries in [`VisualDetailBank`].
+pub const DEFAULT_VISUAL_DETAIL_TTL_EPOCHS: u64 = 256;
+/// Default cosine threshold above which a new entry is considered redundant.
+pub const DEFAULT_VISUAL_DETAIL_MIN_NOVELTY_COS: f32 = 0.985;
+
+/// One detached, RAM-only visual reference entry (`M92`).
+#[derive(Debug, Clone)]
+pub struct VisualDetailEntry {
+    pub semantic_key: Vec<f32>,
+    pub rgb_chw: Vec<f32>,
+    pub created_epoch: u64,
+    pub last_accessed_epoch: u64,
+    pub ttl_epochs: u64,
+    pub source_tag: String,
+}
+
+/// Telemetry-only summary statistics for [`VisualDetailBank`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VisualDetailBankStats {
+    pub len: usize,
+    pub capacity: usize,
+    pub stored_total: u64,
+    pub recalled_total: u64,
+    pub evictions: u64,
+    pub expired_pruned: u64,
+    pub rejected_redundant: u64,
+    pub rejected_imagination: u64,
+}
+
+/// Bounded, TTL'd, RAM-only Plane-3 visual reference bank (`M92`, mirrors `TextDetailBank` /
+/// `AcousticDetailBank`). Never persisted into `AssociativeMemory`, `memory.cbor`, or Sleep replay.
+/// Rejects `is_imagination == true` frames unconditionally per `M67`.
+#[derive(Debug, Clone)]
+pub struct VisualDetailBank {
+    capacity: usize,
+    default_ttl_epochs: u64,
+    min_novelty_cos: f32,
+    entries: Vec<VisualDetailEntry>,
+    stored_total: u64,
+    recalled_total: u64,
+    evictions: u64,
+    expired_pruned: u64,
+    rejected_redundant: u64,
+    rejected_imagination: u64,
+}
+
+impl VisualDetailBank {
+    pub fn new(capacity: usize, default_ttl_epochs: u64) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            default_ttl_epochs: default_ttl_epochs.max(1),
+            min_novelty_cos: DEFAULT_VISUAL_DETAIL_MIN_NOVELTY_COS,
+            entries: Vec::new(),
+            stored_total: 0,
+            recalled_total: 0,
+            evictions: 0,
+            expired_pruned: 0,
+            rejected_redundant: 0,
+            rejected_imagination: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn stats(&self) -> VisualDetailBankStats {
+        VisualDetailBankStats {
+            len: self.entries.len(),
+            capacity: self.capacity,
+            stored_total: self.stored_total,
+            recalled_total: self.recalled_total,
+            evictions: self.evictions,
+            expired_pruned: self.expired_pruned,
+            rejected_redundant: self.rejected_redundant,
+            rejected_imagination: self.rejected_imagination,
+        }
+    }
+
+    /// Removes entries whose age meets or exceeds `ttl_epochs`. Returns number removed.
+    pub fn prune_expired(&mut self, current_epoch: u64) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|e| current_epoch.saturating_sub(e.created_epoch) < e.ttl_epochs);
+        let removed = before.saturating_sub(self.entries.len());
+        self.expired_pruned += removed as u64;
+        removed
+    }
+
+    /// Stores a real perceptual frame reference. Returns `false` if rejected (imagined frame per
+    /// `M67`, empty payload, or redundant duplicate above `min_novelty_cos`).
+    pub fn store(
+        &mut self,
+        semantic_key: Vec<f32>,
+        rgb_chw: Vec<f32>,
+        epoch: u64,
+        is_imagination: bool,
+        source_tag: impl Into<String>,
+    ) -> bool {
+        if is_imagination {
+            self.rejected_imagination += 1;
+            return false;
+        }
+        if semantic_key.is_empty() || rgb_chw.is_empty() {
+            return false;
+        }
+        self.prune_expired(epoch);
+        let key_norm = l2_normalize(&semantic_key);
+        if self
+            .entries
+            .iter()
+            .any(|e| cosine_similarity(&e.semantic_key, &key_norm) > self.min_novelty_cos)
+        {
+            self.rejected_redundant += 1;
+            return false;
+        }
+        if self.entries.len() >= self.capacity {
+            if let Some((lru_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| (e.last_accessed_epoch, e.created_epoch))
+            {
+                self.entries.remove(lru_idx);
+                self.evictions += 1;
+            }
+        }
+        self.entries.push(VisualDetailEntry {
+            semantic_key: key_norm,
+            rgb_chw,
+            created_epoch: epoch,
+            last_accessed_epoch: epoch,
+            ttl_epochs: self.default_ttl_epochs,
+            source_tag: source_tag.into(),
+        });
+        self.stored_total += 1;
+        true
+    }
+
+    /// Recalls the best non-expired reference frame with cosine similarity `>= min_cos`.
+    pub fn recall_best(
+        &mut self,
+        query_key: &[f32],
+        current_epoch: u64,
+        min_cos: f32,
+    ) -> Option<(&[f32], f32)> {
+        self.prune_expired(current_epoch);
+        if query_key.is_empty() || self.entries.is_empty() {
+            return None;
+        }
+        let q = l2_normalize(query_key);
+        let mut best_idx = None;
+        let mut best_cos = min_cos;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let sim = cosine_similarity(&entry.semantic_key, &q);
+            if sim >= best_cos {
+                best_cos = sim;
+                best_idx = Some(idx);
+            }
+        }
+        let idx = best_idx?;
+        self.entries[idx].last_accessed_epoch = current_epoch;
+        self.recalled_total += 1;
+        Some((self.entries[idx].rgb_chw.as_slice(), best_cos))
+    }
+}
+
+impl Default for VisualDetailBank {
+    fn default() -> Self {
+        Self::new(DEFAULT_VISUAL_DETAIL_CAPACITY, DEFAULT_VISUAL_DETAIL_TTL_EPOCHS)
+    }
+}
+
 /// Computes PSNR (dB) between two `[0, 1]` CHW RGB images of equal length.
 pub fn compute_psnr_db(a_chw: &[f32], b_chw: &[f32]) -> f32 {
     let n = a_chw.len().min(b_chw.len());
@@ -463,18 +688,48 @@ impl ImaginationRenderer {
         z_512: Tensor<2>,
         spatial_8x8: Option<Tensor<4>>,
     ) -> Tensor<4> {
+        self.predict_velocity_with_detail_residuals(x_t, t, z_512, spatial_8x8, None)
+    }
+
+    /// Predicts Rectified-Flow velocity with optional detached Plane-3 multi-scale detail residuals
+    /// `[r2_64, r3_32, r4_16, r5_8]` injected additively into `(h2, h3, h4, mid)`.
+    pub fn predict_velocity_with_detail_residuals(
+        &self,
+        x_t: Tensor<4>,
+        t: Tensor<1>,
+        z_512: Tensor<2>,
+        spatial_8x8: Option<Tensor<4>>,
+        detail_residuals: Option<[Tensor<4>; 4]>,
+    ) -> Tensor<4> {
         let device = x_t.device();
         let t_emb = sinusoidal_time_emb(&t, self.cond_dim, &device);
         let cond_in = Tensor::cat(vec![z_512, t_emb], 1);
         let cond = self.cond_fc2.forward(activation::silu(self.cond_fc1.forward(cond_in)));
 
+        let (r2, r3, r4, r5) = match detail_residuals {
+            Some([a, b, c, d]) => (Some(a), Some(b), Some(c), Some(d)),
+            None => (None, None, None, None),
+        };
+
         let h1 = self.enc1.forward(self.stem.forward(x_t), cond.clone()); // 128
-        let h2 = self.enc2.forward(self.down1.forward(h1.clone()), cond.clone()); // 64
-        let h3 = self.enc3.forward(self.down2.forward(h2.clone()), cond.clone()); // 32
-        let h4 = self.enc4.forward(self.down3.forward(h3.clone()), cond.clone()); // 16
+        let mut h2 = self.enc2.forward(self.down1.forward(h1.clone()), cond.clone()); // 64
+        if let Some(res) = r2 {
+            h2 = h2 + res;
+        }
+        let mut h3 = self.enc3.forward(self.down2.forward(h2.clone()), cond.clone()); // 32
+        if let Some(res) = r3 {
+            h3 = h3 + res;
+        }
+        let mut h4 = self.enc4.forward(self.down3.forward(h3.clone()), cond.clone()); // 16
+        if let Some(res) = r4 {
+            h4 = h4 + res;
+        }
         let mut mid = self.down4.forward(h4.clone()); // 8
         if let (Some(proj), Some(sp)) = (&self.spatial_proj, spatial_8x8) {
             mid = mid + proj.forward(sp);
+        }
+        if let Some(res) = r5 {
+            mid = mid + res;
         }
         let mid = self.mid2.forward(self.mid1.forward(mid, cond.clone()), cond.clone());
 
@@ -598,12 +853,365 @@ impl ImaginationRenderer {
     }
 }
 
-/// [`RoutedDecoder`] wrapper exposing [`ImaginationRenderer`] through `DecoderRegistry`.
+// ---------------------------------------------------------------------------
+// M92: Detached Plane-3 Visual Reference Encoder & Guided Imagination Renderer
+// ---------------------------------------------------------------------------
+
+/// Detached `~1.66M`-parameter multi-scale convolutional reference encoder (`M92`).
+/// Extracts `[64x64, 32x32, 16x16, 8x8]` detail residuals gated by Plane-1 semantic agreement.
+#[derive(Module, Debug)]
+pub struct VisualRefEncoder {
+    stem: Conv2d,
+    stem_norm: GroupNorm,
+    down1: Conv2d,
+    norm1: GroupNorm,
+    conv1: Conv2d,
+    norm1b: GroupNorm,
+    down2: Conv2d,
+    norm2: GroupNorm,
+    conv2: Conv2d,
+    norm2b: GroupNorm,
+    down3: Conv2d,
+    norm3: GroupNorm,
+    conv3: Conv2d,
+    norm3b: GroupNorm,
+    down4: Conv2d,
+    norm4: GroupNorm,
+    proj2: Conv2d,
+    proj3: Conv2d,
+    proj4: Conv2d,
+    proj5: Conv2d,
+    gate_fc1: Linear,
+    gate_fc2: Linear,
+}
+
+impl VisualRefEncoder {
+    pub fn new(latent_dim: usize, device: &Device) -> Self {
+        Self {
+            stem: Conv2dConfig::new([3, 48], [3, 3])
+                .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
+                .init(device),
+            stem_norm: GroupNormConfig::new(8, 48).init(device),
+            down1: Conv2dConfig::new([48, 96], [3, 3])
+                .with_stride([2, 2])
+                .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
+                .init(device),
+            norm1: GroupNormConfig::new(8, 96).init(device),
+            conv1: Conv2dConfig::new([96, 96], [3, 3])
+                .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
+                .init(device),
+            norm1b: GroupNormConfig::new(8, 96).init(device),
+            down2: Conv2dConfig::new([96, 128], [3, 3])
+                .with_stride([2, 2])
+                .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
+                .init(device),
+            norm2: GroupNormConfig::new(8, 128).init(device),
+            conv2: Conv2dConfig::new([128, 128], [3, 3])
+                .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
+                .init(device),
+            norm2b: GroupNormConfig::new(8, 128).init(device),
+            down3: Conv2dConfig::new([128, 192], [3, 3])
+                .with_stride([2, 2])
+                .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
+                .init(device),
+            norm3: GroupNormConfig::new(8, 192).init(device),
+            conv3: Conv2dConfig::new([192, 192], [3, 3])
+                .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
+                .init(device),
+            norm3b: GroupNormConfig::new(8, 192).init(device),
+            down4: Conv2dConfig::new([192, 256], [3, 3])
+                .with_stride([2, 2])
+                .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
+                .init(device),
+            norm4: GroupNormConfig::new(8, 256).init(device),
+            proj2: Conv2dConfig::new([96, 128], [1, 1]).init(device),
+            proj3: Conv2dConfig::new([128, 192], [1, 1]).init(device),
+            proj4: Conv2dConfig::new([192, 320], [1, 1]).init(device),
+            proj5: Conv2dConfig::new([256, 320], [1, 1]).init(device),
+            gate_fc1: LinearConfig::new(latent_dim + 256, 128).init(device),
+            gate_fc2: LinearConfig::new(128, 4).init(device),
+        }
+    }
+
+    /// Encodes a reference image (`[-1, 1]`, `[B, 3, H, W]`) into 4 gated multi-scale residuals
+    /// `[r2_64, r3_32, r4_16, r5_8]` conditioned on Plane-1 `z_512` and binary `ref_mask [B, 1]`.
+    pub fn encode_gated(
+        &self,
+        ref_rgb: Tensor<4>,
+        z_512: &Tensor<2>,
+        ref_mask: Tensor<2>,
+    ) -> [Tensor<4>; 4] {
+        let [b, _, _, _] = ref_rgb.dims();
+        let f0 = activation::silu(self.stem_norm.forward(self.stem.forward(ref_rgb)));
+        let f2 = activation::silu(self.norm1.forward(self.down1.forward(f0)));
+        let f2 = activation::silu(self.norm1b.forward(self.conv1.forward(f2)));
+        let f3 = activation::silu(self.norm2.forward(self.down2.forward(f2.clone())));
+        let f3 = activation::silu(self.norm2b.forward(self.conv2.forward(f3)));
+        let f4 = activation::silu(self.norm3.forward(self.down3.forward(f3.clone())));
+        let f4 = activation::silu(self.norm3b.forward(self.conv3.forward(f4)));
+        let f5 = activation::silu(self.norm4.forward(self.down4.forward(f4.clone())));
+
+        let pooled = f5.clone().mean_dim(2).mean_dim(3).reshape([b, 256]);
+        let gate_in = Tensor::cat(vec![z_512.clone(), pooled], 1);
+        let gate_logits = self
+            .gate_fc2
+            .forward(activation::silu(self.gate_fc1.forward(gate_in)));
+        let gates = activation::sigmoid(gate_logits) * ref_mask; // [B, 4]
+
+        let g2 = gates.clone().slice([0..b, 0..1]).reshape([b, 1, 1, 1]);
+        let g3 = gates.clone().slice([0..b, 1..2]).reshape([b, 1, 1, 1]);
+        let g4 = gates.clone().slice([0..b, 2..3]).reshape([b, 1, 1, 1]);
+        let g5 = gates.slice([0..b, 3..4]).reshape([b, 1, 1, 1]);
+
+        [
+            self.proj2.forward(f2) * g2,
+            self.proj3.forward(f3) * g3,
+            self.proj4.forward(f4) * g4,
+            self.proj5.forward(f5) * g5,
+        ]
+    }
+}
+
+/// Separate checkpoint wrapper pairing an unmodified `M66` [`ImaginationRenderer`] (`base`) with
+/// a detached Plane-3 [`VisualRefEncoder`] (`M92`). Keeps existing `arm_a` / `arm_b` `.bpk` files
+/// 100% loadable via `BinFileRecorder`.
+#[derive(Module, Debug)]
+pub struct RefGuidedImaginationRenderer {
+    pub base: ImaginationRenderer,
+    pub ref_encoder: VisualRefEncoder,
+}
+
+impl RefGuidedImaginationRenderer {
+    pub fn new(latent_dim: usize, device: &Device) -> Self {
+        Self {
+            base: ImaginationRenderer::new(latent_dim, ImaginationCondArm::Plane1PlusSpatialTap, device),
+            ref_encoder: VisualRefEncoder::new(latent_dim, device),
+        }
+    }
+
+    /// Warm-starts from an existing frozen `M66` Arm B [`ImaginationRenderer`] without modifying it.
+    pub fn from_arm_b(base: ImaginationRenderer, device: &Device) -> Self {
+        let latent_dim = base.latent_dim();
+        Self {
+            base,
+            ref_encoder: VisualRefEncoder::new(latent_dim, device),
+        }
+    }
+
+    pub fn latent_dim(&self) -> usize {
+        self.base.latent_dim()
+    }
+
+    pub fn ref_encoder_num_params(&self) -> usize {
+        self.ref_encoder.num_params()
+    }
+
+    pub fn predict_velocity_with_ref(
+        &self,
+        x_t: Tensor<4>,
+        t: Tensor<1>,
+        z_512: Tensor<2>,
+        spatial_8x8: Option<Tensor<4>>,
+        ref_m11: Option<(Tensor<4>, Tensor<2>)>,
+    ) -> Tensor<4> {
+        let detail_res = ref_m11.map(|(ref_rgb, ref_mask)| {
+            self.ref_encoder.encode_gated(ref_rgb, &z_512, ref_mask)
+        });
+        self.base
+            .predict_velocity_with_detail_residuals(x_t, t, z_512, spatial_8x8, detail_res)
+    }
+
+    /// Rectified-Flow velocity training loss with per-sample reference dropout (`p_drop`) and
+    /// anti-shortcut mismatched reference substitution (`p_mismatch`).
+    pub fn rectified_flow_loss_with_ref(
+        &self,
+        x1_01: Tensor<4>,
+        z_512: Tensor<2>,
+        spatial_8x8: Option<Tensor<4>>,
+        p_drop: f32,
+        p_mismatch: f32,
+        seed: u64,
+    ) -> Tensor<1> {
+        let device = x1_01.device();
+        let [b, c, h, w] = x1_01.dims();
+        let x1 = x1_01 * 2.0 - 1.0;
+
+        let p_drop = p_drop.clamp(0.0, 1.0);
+        let p_mismatch = p_mismatch.clamp(0.0, 1.0 - p_drop);
+
+        let mut s = seed.wrapping_add(0x92_00_92_a5);
+        let mut next_u01 = || -> f32 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 40) as f32) / ((1u32 << 24) as f32)
+        };
+
+        let mut mask_vals = vec![1.0_f32; b];
+        let mut perm_indices: Vec<usize> = (0..b).collect();
+        for i in 0..b {
+            let u = next_u01();
+            if u < p_drop {
+                mask_vals[i] = 0.0;
+            } else if u < p_drop + p_mismatch && b > 1 {
+                mask_vals[i] = 1.0;
+                perm_indices[i] = (i + 1) % b;
+            } else {
+                mask_vals[i] = 1.0;
+            }
+        }
+
+        let mask_2d = Tensor::<2>::from_data(TensorData::new(mask_vals, [b, 1]), &device);
+        let mask_4d = mask_2d.clone().reshape([b, 1, 1, 1]);
+        let idx_t = Tensor::<1, burn::tensor::Int>::from_data(
+            TensorData::new(perm_indices.iter().map(|&v| v as i64).collect(), [b]),
+            &device,
+        );
+        let ref_rgb = x1.clone().select(0, idx_t) * mask_4d;
+
+        let eps = Tensor::<4>::random(
+            [b, c, h, w],
+            burn::tensor::Distribution::Normal(0.0, 1.0),
+            &device,
+        );
+        let t_1d = Tensor::<1>::random(
+            [b],
+            burn::tensor::Distribution::Uniform(0.0, 1.0),
+            &device,
+        );
+        let t_4d = t_1d.clone().reshape([b, 1, 1, 1]);
+        let x_t = eps.clone() * (t_4d.clone() * -1.0 + 1.0) + x1.clone() * t_4d;
+        let v_target = x1 - eps;
+        let v_pred = self.predict_velocity_with_ref(
+            x_t,
+            t_1d,
+            z_512,
+            spatial_8x8,
+            Some((ref_rgb, mask_2d)),
+        );
+        let diff = v_pred - v_target;
+        (diff.clone() * diff).mean()
+    }
+
+    /// Samples a `[0, 1]` CHW frame via straight-line Euler ODE steps. When `ref_01` is `None`,
+    /// completely skips [`VisualRefEncoder`] (`detail_residuals = None`). When `Some`, encodes the
+    /// reference image once before the Euler loop and reuses the gated residuals at every step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_euler_with_ref(
+        &self,
+        z_512: &[f32],
+        spatial_8x8: Option<&[f32]>,
+        ref_01: Option<&[f32]>,
+        size: usize,
+        steps: usize,
+        seed: u64,
+        device: &Device,
+    ) -> Result<Vec<f32>, WorkspaceError> {
+        let latent_dim = self.latent_dim();
+        if z_512.len() != latent_dim {
+            return Err(WorkspaceError::InvalidConfig(format!(
+                "expected {latent_dim}-dim latent, got {}",
+                z_512.len()
+            )));
+        }
+        let n_steps = steps.max(1);
+        let infer_dev = device.clone().without_autodiff();
+        let valid = self.clone().valid().to_device(&infer_dev);
+        let z_norm = l2_normalize(z_512);
+        let z_t = Tensor::<2>::from_data(TensorData::new(z_norm, [1, latent_dim]), &infer_dev);
+        let sp_t = match spatial_8x8 {
+            Some(sp) if valid.base.has_spatial_tap => {
+                let expected = IMAGINATION_SPATIAL_CHANNELS
+                    * IMAGINATION_SPATIAL_SIZE
+                    * IMAGINATION_SPATIAL_SIZE;
+                if sp.len() != expected {
+                    return Err(WorkspaceError::InvalidConfig(format!(
+                        "expected {expected} spatial tap floats, got {}",
+                        sp.len()
+                    )));
+                }
+                Some(Tensor::<4>::from_data(
+                    TensorData::new(
+                        sp.to_vec(),
+                        [
+                            1,
+                            IMAGINATION_SPATIAL_CHANNELS,
+                            IMAGINATION_SPATIAL_SIZE,
+                            IMAGINATION_SPATIAL_SIZE,
+                        ],
+                    ),
+                    &infer_dev,
+                ))
+            }
+            _ => None,
+        };
+
+        let detail_res = match ref_01 {
+            Some(r) => {
+                let expected = 3 * size * size;
+                if r.len() != expected {
+                    return Err(WorkspaceError::InvalidConfig(format!(
+                        "expected {expected} ref RGB floats, got {}",
+                        r.len()
+                    )));
+                }
+                let r_m11: Vec<f32> = r.iter().map(|&v| v.clamp(0.0, 1.0) * 2.0 - 1.0).collect();
+                let r_t = Tensor::<4>::from_data(
+                    TensorData::new(r_m11, [1, 3, size, size]),
+                    &infer_dev,
+                );
+                let mask = Tensor::<2>::from_data(TensorData::new(vec![1.0_f32], [1, 1]), &infer_dev);
+                Some(valid.ref_encoder.encode_gated(r_t, &z_t, mask))
+            }
+            None => None,
+        };
+
+        let init = deterministic_randn(3 * size * size, seed);
+        let mut x = Tensor::<4>::from_data(TensorData::new(init, [1, 3, size, size]), &infer_dev);
+        let dt = 1.0_f32 / (n_steps as f32);
+        for s in 0..n_steps {
+            let t_val = (s as f32) * dt;
+            let t_1d = Tensor::<1>::from_data(TensorData::new(vec![t_val], [1]), &infer_dev);
+            let res_clone = detail_res
+                .as_ref()
+                .map(|[a, b, c, d]| [a.clone(), b.clone(), c.clone(), d.clone()]);
+            let v_hat = valid.base.predict_velocity_with_detail_residuals(
+                x.clone(),
+                t_1d,
+                z_t.clone(),
+                sp_t.clone(),
+                res_clone,
+            );
+            x = x + v_hat * dt;
+        }
+        let raw = x
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        Ok(raw
+            .into_iter()
+            .map(|v| ((v + 1.0) * 0.5).clamp(0.0, 1.0))
+            .collect())
+    }
+
+    pub fn save_checkpoint(&self, path: &Path) -> Result<(), WorkspaceError> {
+        neuroaxis_grounding::save_module_checkpoint_fp32(self, path).map_err(WorkspaceError::Store)
+    }
+
+    pub fn load_checkpoint(self, path: &Path) -> Result<Self, WorkspaceError> {
+        neuroaxis_grounding::load_module_checkpoint_cast(self, path).map_err(WorkspaceError::Store)
+    }
+}
+
+/// [`RoutedDecoder`] wrapper exposing [`ImaginationRenderer`] (and optional M92 Plane-3
+/// [`RefGuidedImaginationRenderer`] + RAM-only [`VisualDetailBank`]) through `DecoderRegistry`.
 /// Every emitted [`SensoryFrame`] is explicitly tagged `is_imagination = true` (`M67`).
 pub struct ImaginationRoutedDecoder {
     id: DecoderId,
     channel: DecoderChannelKind,
     renderer: ImaginationRenderer,
+    ref_renderer: Option<RefGuidedImaginationRenderer>,
+    pub detail_bank: Option<VisualDetailBank>,
+    shared_detail_bank: Option<std::sync::Arc<std::sync::Mutex<VisualDetailBank>>>,
     device: Device,
     steps: usize,
     pub last_rendered_frame: Option<SensoryFrame>,
@@ -615,10 +1223,33 @@ impl ImaginationRoutedDecoder {
             id: DecoderId(id.into()),
             channel: DecoderChannelKind::Custom("vision_imagination".to_string()),
             renderer,
+            ref_renderer: None,
+            detail_bank: None,
+            shared_detail_bank: None,
             device,
             steps: DEFAULT_FLOW_STEPS,
             last_rendered_frame: None,
         }
+    }
+
+    /// Attaches an optional M92 [`RefGuidedImaginationRenderer`] and RAM-only [`VisualDetailBank`].
+    pub fn with_ref_guidance(
+        mut self,
+        ref_renderer: RefGuidedImaginationRenderer,
+        detail_bank: VisualDetailBank,
+    ) -> Self {
+        self.ref_renderer = Some(ref_renderer);
+        self.detail_bank = Some(detail_bank);
+        self
+    }
+
+    /// Shares a live RAM-only [`VisualDetailBank`] fed by non-imagined camera observations (`M92`).
+    pub fn with_shared_detail_bank(
+        mut self,
+        bank: std::sync::Arc<std::sync::Mutex<VisualDetailBank>>,
+    ) -> Self {
+        self.shared_detail_bank = Some(bank);
+        self
     }
 }
 
@@ -636,14 +1267,41 @@ impl RoutedDecoder for ImaginationRoutedDecoder {
         if z.len() != self.renderer.latent_dim() {
             return;
         }
-        if let Ok(chw) = self.renderer.sample_euler(
-            z,
-            None,
-            VISION_INPUT_SIZE,
-            self.steps,
-            packet.thought.epoch,
-            &self.device,
-        ) {
+        let rendered = if let Some(ref_ren) = &self.ref_renderer {
+            let shared_ref = self.shared_detail_bank.as_ref().and_then(|arc| {
+                arc.lock()
+                    .ok()
+                    .and_then(|mut bank| {
+                        bank.recall_best(z, packet.thought.epoch, 0.70)
+                            .map(|(chw, _)| chw.to_vec())
+                    })
+            });
+            let ref_chw = shared_ref.or_else(|| {
+                self.detail_bank
+                    .as_mut()
+                    .and_then(|bank| bank.recall_best(z, packet.thought.epoch, 0.70))
+                    .map(|(chw, _)| chw.to_vec())
+            });
+            ref_ren.sample_euler_with_ref(
+                z,
+                None,
+                ref_chw.as_deref(),
+                VISION_INPUT_SIZE,
+                self.steps,
+                packet.thought.epoch,
+                &self.device,
+            )
+        } else {
+            self.renderer.sample_euler(
+                z,
+                None,
+                VISION_INPUT_SIZE,
+                self.steps,
+                packet.thought.epoch,
+                &self.device,
+            )
+        };
+        if let Ok(chw) = rendered {
             self.last_rendered_frame = Some(
                 SensoryFrame {
                     modality: ModalityId::vision(),
@@ -786,5 +1444,111 @@ mod tests {
             psnr > 14.0,
             "expected synthetic reconstruction PSNR > 14.0 dB, got {psnr:.2} dB (loss {first_loss:.4} -> {last_loss:.4}, recon min={rmin:.3} max={rmax:.3} mean={rmean:.3})"
         );
+    }
+
+    #[test]
+    fn m92_visual_detail_bank_ttl_capacity_dedup_and_m67_quarantine() {
+        let mut bank = VisualDetailBank::new(2, 10);
+        let k1 = deterministic_unit_vec(1, 16);
+        let k2 = deterministic_unit_vec(2, 16);
+        let k3 = deterministic_unit_vec(3, 16);
+        let rgb = vec![0.5_f32; 3 * 4 * 4];
+
+        // M67 quarantine: imagined frames are strictly rejected.
+        assert!(!bank.store(k1.clone(), rgb.clone(), 0, true, "imagined"));
+        assert_eq!(bank.stats().rejected_imagination, 1);
+        assert!(bank.is_empty());
+
+        // Real frames accepted; duplicate rejected.
+        assert!(bank.store(k1.clone(), rgb.clone(), 1, false, "cam0"));
+        assert!(!bank.store(k1.clone(), rgb.clone(), 2, false, "cam0_dup"));
+        assert_eq!(bank.stats().rejected_redundant, 1);
+        assert_eq!(bank.len(), 1);
+
+        // LRU eviction when exceeding capacity=2.
+        assert!(bank.store(k2.clone(), rgb.clone(), 2, false, "cam1"));
+        assert!(bank.recall_best(&k1, 3, 0.9).is_some()); // touch k1 so k2 is LRU
+        assert!(bank.store(k3.clone(), rgb.clone(), 4, false, "cam2"));
+        assert_eq!(bank.len(), 2);
+        assert_eq!(bank.stats().evictions, 1);
+        assert!(bank.recall_best(&k2, 4, 0.9).is_none());
+        assert!(bank.recall_best(&k1, 4, 0.9).is_some());
+        assert!(bank.recall_best(&k3, 4, 0.9).is_some());
+
+        // TTL expiry removes stale entries.
+        assert_eq!(bank.prune_expired(12), 1); // k1 (created 1, age 11 >= 10)
+        assert_eq!(bank.len(), 1);
+        assert!(bank.recall_best(&k1, 12, 0.9).is_none());
+        assert!(bank.recall_best(&k3, 12, 0.9).is_some());
+    }
+
+    #[test]
+    fn m92_ref_guided_renderer_forward_sample_and_loss_decreases() {
+        let dev = Device::flex().autodiff();
+        dev.seed(92);
+        let dim = 32usize;
+        let mut model = RefGuidedImaginationRenderer::new(dim, &dev);
+        let ref_params = model.ref_encoder_num_params();
+        assert!(
+            ref_params > 1_000_000 && ref_params < 2_500_000,
+            "VisualRefEncoder params {ref_params} outside 1.0M-2.5M"
+        );
+
+        let mut optim = AdamWConfig::new().init();
+        let x1_vec = vec![0.7_f32; 2 * 3 * 32 * 32];
+        let x1 = Tensor::<4>::from_data(TensorData::new(x1_vec, [2, 3, 32, 32]), &dev);
+        let z_vec = [deterministic_unit_vec(11, dim), deterministic_unit_vec(22, dim)].concat();
+        let z = Tensor::<2>::from_data(TensorData::new(z_vec, [2, dim]), &dev);
+
+        let mut first = 0.0_f32;
+        let mut last = 0.0_f32;
+        for step in 0..6u64 {
+            let loss = model.rectified_flow_loss_with_ref(x1.clone(), z.clone(), None, 0.3, 0.15, 100 + step);
+            let lv = loss.clone().into_scalar::<f32>();
+            if step == 0 {
+                first = lv;
+            }
+            last = lv;
+            let grads = GradientsParams::from_grads(loss.backward(), &model);
+            model = optim.step(1e-3, model, grads);
+        }
+        assert!(last.is_finite() && last < first, "expected loss drop: {first:.4} -> {last:.4}");
+
+        let z0 = deterministic_unit_vec(11, dim);
+        let ref_img = vec![0.7_f32; 3 * 32 * 32];
+        let out_matched = model
+            .sample_euler_with_ref(&z0, None, Some(&ref_img), 32, 2, 7, &dev)
+            .expect("matched sample");
+        let out_dropped = model
+            .sample_euler_with_ref(&z0, None, None, 32, 2, 7, &dev)
+            .expect("dropped sample");
+        assert!(out_matched.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        assert!(out_dropped.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+    }
+
+    #[test]
+    fn m92_ref_guided_renderer_from_arm_b_preserves_dropped_output() {
+        let dev = Device::flex();
+        dev.seed(123);
+        let dim = 32usize;
+        let base = ImaginationRenderer::new(dim, ImaginationCondArm::Plane1PlusSpatialTap, &dev);
+        let z = deterministic_unit_vec(5, dim);
+        let sp = vec![0.05_f32; IMAGINATION_SPATIAL_CHANNELS * IMAGINATION_SPATIAL_SIZE * IMAGINATION_SPATIAL_SIZE];
+        let base_out = base
+            .sample_euler(&z, Some(&sp), VISION_INPUT_SIZE, 1, 13, &dev)
+            .expect("base sample");
+
+        let wrapped = RefGuidedImaginationRenderer::from_arm_b(base, &dev);
+        let drop_out = wrapped
+            .sample_euler_with_ref(&z, Some(&sp), None, VISION_INPUT_SIZE, 1, 13, &dev)
+            .expect("wrapped dropped sample");
+
+        assert_eq!(base_out.len(), drop_out.len());
+        let max_diff = base_out
+            .iter()
+            .zip(drop_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_diff < 1e-5, "expected identical dropped output, max_diff={max_diff}");
     }
 }

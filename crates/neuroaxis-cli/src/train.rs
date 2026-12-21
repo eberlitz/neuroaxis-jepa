@@ -1059,10 +1059,10 @@ fn encode_flickr_u8_pairs(
 
 pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
     use neuroaxis_workspace::{
-        Cc3mTarDataset, Flickr30kDataset, PermissiveVisionDataset, SpeechCommandsDataset,
-        VisualGenomeDataset,
-        coalign_multimodal_encoders_m28, compute_coco_val_dhashes, evaluate_audio_subset,
-        train_audio_encoder_joint, train_vision_encoder_u8,
+        Cc3mTarDataset, CoAlignBatching, Flickr30kDataset, PermissiveVisionDataset,
+        SpeechCommandsDataset, VisualGenomeDataset, coalign_multimodal_encoders_m28,
+        compute_coco_val_dhashes, evaluate_audio_subset, train_audio_encoder_joint,
+        train_vision_encoder_u8,
     };
 
     let vision_epochs = parse_usize_flag(args, "--vision-epochs", 16)?;
@@ -1075,6 +1075,31 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
     let audio_only = args.iter().any(|a| a == "--audio-only");
     let vision_only = args.iter().any(|a| a == "--vision-only");
     let reuse_audio = args.iter().any(|a| a == "--reuse-audio");
+    let reuse_vision = args.iter().any(|a| a == "--reuse-vision");
+    let use_docci = args.iter().any(|a| a == "--docci");
+    let docci_batching_raw = parse_string_flag(args, "--docci-batching")?
+        .unwrap_or_else(|| "same-dataset".to_string());
+    let docci_batching = match docci_batching_raw.as_str() {
+        "mixed" => CoAlignBatching::Mixed,
+        "same-dataset" => CoAlignBatching::SameDataset,
+        other => {
+            return Err(format!(
+                "invalid --docci-batching '{other}': expected mixed|same-dataset"
+            ));
+        }
+    };
+    let coalign_enc_lr_override = parse_string_flag(args, "--coalign-enc-lr")?
+        .map(|s| {
+            s.parse::<f64>()
+                .map_err(|e| format!("invalid float for --coalign-enc-lr: {e}"))
+        })
+        .transpose()?;
+    let coalign_text_lr_override = parse_string_flag(args, "--coalign-text-lr")?
+        .map(|s| {
+            s.parse::<f64>()
+                .map_err(|e| format!("invalid float for --coalign-text-lr: {e}"))
+        })
+        .transpose()?;
     let seed = parse_string_flag(args, "--seed")?
         .map(|s| {
             s.parse::<u64>()
@@ -1096,6 +1121,7 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
     let datasets_dir = neuroaxis_ingest::resolve_train_dir(&data_root);
     let ckpt_dir = data_root.join("checkpoints");
     let ground_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let vision_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
     let audio_ckpt = ckpt_dir.join(ckpt_name("audio_encoder", DEFAULT_CONCEPT_DIM));
     let save_dir = out_dir.clone().unwrap_or_else(|| ckpt_dir.clone());
     if out_dir.is_some() {
@@ -1123,6 +1149,7 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
     let train_device = gpu_device.clone().autodiff();
 
     // 1. Load Flickr30k (compact u8 RGB) — ZERO COCO images used in training!
+    let mut docci_train: Vec<neuroaxis_workspace::FlickrImageRecord> = Vec::new();
     let (flickr_opt, vis_trained_opt) = if !audio_only {
         println!(
             "=== M28: Loading Flickr30k ({VISION_INPUT_SIZE}x{VISION_INPUT_SIZE} compact u8, max_train={max_flickr}) ==="
@@ -1131,13 +1158,34 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
         let coco_val_dir = data_root.join("eval").join("coco2017").join("val2017");
         let coco_val_hashes = compute_coco_val_dhashes(&coco_val_dir);
 
+        if use_docci {
+            let (recs, excluded) =
+                PermissiveVisionDataset::load_docci_train(&datasets_dir, &coco_val_hashes)
+                    .map_err(|e| format!("DOCCI train load failed: {e}"))?;
+            if recs.is_empty() {
+                return Err(
+                    "--docci requested, but data/train/permissive_vision/ yielded 0 DOCCI train-split pairs"
+                        .to_string(),
+                );
+            }
+            println!(
+                "Loaded {} DOCCI train-split pairs (coco_val_dhash_excluded={excluded}).",
+                recs.len()
+            );
+            docci_train = recs;
+        }
+
         // Permissive-only corpus (`D-067`, `M76b`): when `--vision-corpus permissive` or
         // `--vision-corpus auto` with `data/train/permissive_vision/` present, it replaces the
         // non-commercial Flickr30k data. `--vision-corpus flickr` forces the Flickr30k control.
         let (flickr, stage1_recs, use_permissive) = if vision_corpus == "flickr" {
             let fl = Flickr30kDataset::load(&datasets_dir, max_flickr, 1014, 1000)
                 .map_err(|e| format!("Flickr30k load failed: {e}"))?;
-            let recs = fl.train.clone();
+            let recs = if reuse_vision {
+                Vec::new()
+            } else {
+                fl.train.clone()
+            };
             println!(
                 "Vision corpus mode=flickr (seed={seed}): {} train / {} val / {} test pairs.",
                 fl.train.len(),
@@ -1163,18 +1211,47 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
                 );
                 let mut stage2 = permissive.stage2.clone();
                 stage2.extend(permissive.stage1.iter().take(5000).cloned());
+                let recs = if reuse_vision {
+                    Vec::new()
+                } else {
+                    permissive.stage1
+                };
                 (
                     Flickr30kDataset { train: stage2, val: Vec::new(), test: Vec::new() },
-                    permissive.stage1,
+                    recs,
                     true,
                 )
             } else {
                 let fl = Flickr30kDataset::load(&datasets_dir, max_flickr, 1014, 1000)
                     .map_err(|e| format!("Flickr30k load failed: {e}"))?;
-                let recs = fl.train.clone();
+                let recs = if reuse_vision {
+                    Vec::new()
+                } else {
+                    fl.train.clone()
+                };
                 (fl, recs, false)
             }
         };
+
+        if reuse_vision {
+            if !vision_ckpt.is_file() {
+                return Err(format!(
+                    "--reuse-vision requested, but missing vision checkpoint '{}'",
+                    vision_ckpt.display()
+                ));
+            }
+            println!(
+                "Reusing frozen VisionEncoder{DEFAULT_CONCEPT_DIM}: {} (skipping Stage 1; loaded in {:.2}s, stage2_primary={}, docci={}).",
+                vision_ckpt.display(),
+                t_fl.elapsed().as_secs_f64(),
+                flickr.train.len(),
+                docci_train.len()
+            );
+            let vis_loaded = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &infer_device)
+                .load_checkpoint(&vision_ckpt)
+                .map_err(|e| format!("failed to load vision checkpoint: {e}"))?;
+            (Some(flickr), Some(vis_loaded))
+        } else {
         let mut flickr_train_pairs = encode_flickr_u8_pairs(&grounding_model, &stage1_recs, &infer_device)?;
         drop(stage1_recs);
         let mut flickr_val_pairs = if use_permissive {
@@ -1274,6 +1351,7 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
             return Ok(());
         }
         (Some(flickr), Some(vis_trained))
+        }
     } else {
         (None, None)
     };
@@ -1456,26 +1534,31 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
             }
         }
 
+        let enc_lr = coalign_enc_lr_override.unwrap_or(if reuse_vision { 3.0e-4 } else { 7.5e-4 });
+        let text_lr = coalign_text_lr_override.unwrap_or(if reuse_vision { 8.0e-5 } else { 2.0e-4 });
         let coalign_cfg = CoAlignConfig {
             epochs: coalign_epochs,
             batch_size: 96,
-            enc_lr: 7.5e-4,
-            text_lr: 2.0e-4,
+            enc_lr,
+            text_lr,
             temperature_inv: 18.0,
             lambda_anchor: 1.8,
             max_anchor_drift: 0.07,
             seed,
+            batching: docci_batching,
             ..CoAlignConfig::default()
         };
         println!(
-            "\n=== M28 Stage 2 NegCLIP Joint Co-Alignment ({coalign_epochs} epochs, {} WordNet+Audio anchors, ZERO COCO) ===",
-            anchor_glosses.len()
+            "\n=== M28 Stage 2 NegCLIP Joint Co-Alignment ({coalign_epochs} epochs, {} WordNet+Audio anchors, docci_pairs={}, batching={docci_batching_raw}, enc_lr={enc_lr:.2e}, text_lr={text_lr:.2e}, ZERO COCO) ===",
+            anchor_glosses.len(),
+            docci_train.len()
         );
         let (co_def, co_vis, co_aud, co_rep) = coalign_multimodal_encoders_m28(
             grounding_model.definition.clone(),
             vis_trained.clone(),
             aud_trained.clone(),
             &flickr.train,
+            &docci_train,
             &esc.train,
             &sc.train,
             &all_audio_glosses,
@@ -2819,34 +2902,97 @@ pub(crate) fn run_train_speech_stream_cli(args: &[String]) -> Result<(), String>
 
 pub(crate) fn run_train_neural_voice_cli(args: &[String]) -> Result<(), String> {
     let mut cfg = neuroaxis_workspace::NeuralVoiceTrainConfig::default();
+    let mut exp_cfg = neuroaxis_workspace::ExpressiveVoiceTrainConfig::default();
+    let mut spk_cfg = neuroaxis_workspace::SpeakerVoiceTrainConfig::default();
+    let mut expressive = false;
+    let mut speaker = false;
+    let mut out_dir: Option<PathBuf> = None;
     let mut data_root = default_data_root();
     let mut use_bf16 = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--expressive" => expressive = true,
+            "--speaker" => speaker = true,
+            "--speaker-dropout" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    spk_cfg.speaker_dropout = v.parse().map_err(|_| format!("invalid --speaker-dropout '{v}'"))?;
+                }
+            }
+            "--out-dir" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    out_dir = Some(PathBuf::from(v));
+                }
+            }
+            "--vocos-epochs" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    exp_cfg.vocos_epochs = v.parse().map_err(|_| format!("invalid --vocos-epochs '{v}'"))?;
+                }
+            }
+            "--max-librispeech" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let n: usize = v.parse().map_err(|_| format!("invalid --max-librispeech '{v}'"))?;
+                    exp_cfg.max_librispeech_clips = n;
+                    spk_cfg.max_librispeech_clips = n;
+                }
+            }
+            "--max-speechcmd" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let n: usize = v.parse().map_err(|_| format!("invalid --max-speechcmd '{v}'"))?;
+                    cfg.max_speechcmd_clips = n;
+                    exp_cfg.max_speechcmd_clips = n;
+                    spk_cfg.max_speechcmd_clips = n;
+                }
+            }
+            "--seed" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let s: u64 = v.parse().map_err(|_| format!("invalid --seed '{v}'"))?;
+                    cfg.seed = s;
+                    exp_cfg.seed = s;
+                    spk_cfg.seed = s;
+                }
+            }
             "--epochs" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
-                    cfg.epochs = v.parse().map_err(|_| format!("invalid --epochs '{v}'"))?;
+                    let e: usize = v.parse().map_err(|_| format!("invalid --epochs '{v}'"))?;
+                    cfg.epochs = e;
+                    exp_cfg.epochs = e;
+                    spk_cfg.epochs = e;
                 }
             }
             "--batch-size" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
-                    cfg.batch_size = v.parse().map_err(|_| format!("invalid --batch-size '{v}'"))?;
+                    let b: usize = v.parse().map_err(|_| format!("invalid --batch-size '{v}'"))?;
+                    cfg.batch_size = b;
+                    exp_cfg.batch_size = b;
+                    spk_cfg.batch_size = b;
                 }
             }
             "--lr" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
-                    cfg.lr = v.parse().map_err(|_| format!("invalid --lr '{v}'"))?;
+                    let lr: f64 = v.parse().map_err(|_| format!("invalid --lr '{v}'"))?;
+                    cfg.lr = lr;
+                    exp_cfg.lr = lr;
+                    spk_cfg.lr = lr;
                 }
             }
             "--bf16" => use_bf16 = true,
             "--optim" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
-                    cfg.optimizer = neuroaxis_grounding::VocoderOptimizerKind::parse_name(v)?;
+                    let opt = neuroaxis_grounding::VocoderOptimizerKind::parse_name(v)?;
+                    cfg.optimizer = opt;
+                    exp_cfg.optimizer = opt;
+                    spk_cfg.optimizer = opt;
                 }
             }
             "--data-root" => {
@@ -2866,6 +3012,72 @@ pub(crate) fn run_train_neural_voice_cli(args: &[String]) -> Result<(), String> 
         false,
     )?;
     let ckpt_dir = data_root.join("checkpoints");
+    if speaker {
+        let target_out = out_dir.unwrap_or_else(|| ckpt_dir.clone());
+        println!(
+            "=== M88: Training Speaker-Conditioned NeuralVoice (FiLM + dropout={:.2}, dtype={dtype_label}, optim={}, epochs={}, bs={}, lr={:.2e}) on {:?} ===",
+            spk_cfg.speaker_dropout,
+            spk_cfg.optimizer.as_str(),
+            spk_cfg.epochs,
+            spk_cfg.batch_size,
+            spk_cfg.lr,
+            device
+        );
+        let rep = neuroaxis_workspace::train_speaker_neural_voice(
+            &data_root,
+            &ckpt_dir,
+            &target_out,
+            &spk_cfg,
+            &device,
+        )
+        .map_err(|e| format!("train-neural-voice --speaker failed: {e}"))?;
+        println!(
+            "\nSummary [M88 SpeakerVoiceCFM]: clips={} (ls={} sc={}) overlap={} | cfm={:.4} dur={:.3} f0={:.3} en={:.3} ({:.1}s)",
+            rep.num_clips,
+            rep.librispeech_clips,
+            rep.speechcmd_clips,
+            rep.speaker_overlap,
+            rep.best_cfm_loss,
+            rep.best_dur_loss,
+            rep.best_f0_loss,
+            rep.best_energy_loss,
+            rep.elapsed_secs
+        );
+        return Ok(());
+    }
+    if expressive {
+        let target_out = out_dir.unwrap_or_else(|| ckpt_dir.clone());
+        println!(
+            "=== M87: Training Expressive NeuralVoice (LibriSpeech + SpeechCmd, dtype={dtype_label}, optim={}, vocos_ep={}, cfm_ep={}, bs={}, lr={:.2e}) on {:?} ===",
+            exp_cfg.optimizer.as_str(),
+            exp_cfg.vocos_epochs,
+            exp_cfg.epochs,
+            exp_cfg.batch_size,
+            exp_cfg.lr,
+            device
+        );
+        let rep = neuroaxis_workspace::train_expressive_neural_voice(
+            &data_root,
+            &ckpt_dir,
+            &target_out,
+            &exp_cfg,
+            &device,
+        )
+        .map_err(|e| format!("train-neural-voice --expressive failed: {e}"))?;
+        println!(
+            "\nSummary [M87 ExpressiveVoice]: clips={} (ls={} sc={}) | vocos={:.4} cfm={:.4} dur={:.3} f0={:.3} en={:.3} ({:.1}s)",
+            rep.num_clips,
+            rep.librispeech_clips,
+            rep.speechcmd_clips,
+            rep.best_vocos_loss,
+            rep.best_cfm_loss,
+            rep.best_dur_loss,
+            rep.best_f0_loss,
+            rep.best_energy_loss,
+            rep.elapsed_secs
+        );
+        return Ok(());
+    }
     let datasets_root = neuroaxis_ingest::resolve_train_dir(&data_root);
     println!(
         "=== M64: Training Neural Flow-Matching Voice (Matcha-TTS OT-CFM + Vocos, dtype={dtype_label}, optim={}, epochs={}) on {:?} ===",
@@ -2895,25 +3107,37 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
     use burn::optim::{AdamWConfig, GradientsParams};
     use burn::tensor::{Tensor, TensorData};
     use neuroaxis_workspace::{
-        Flickr30kDataset, ImaginationCondArm, ImaginationRenderer, SimWorld2D, rgb_frame_to_u8_hwc,
+        Flickr30kDataset, ImaginationCondArm, ImaginationRenderer, RefGuidedImaginationRenderer,
+        SimWorld2D, rgb_frame_to_u8_hwc,
     };
 
     let mut arm = ImaginationCondArm::Plane1PlusSpatialTap;
+    let mut use_ref_guided = false;
     let mut i = 0usize;
     while i < args.len() {
         if args[i] == "--arm" {
             let v = args
                 .get(i + 1)
-                .ok_or_else(|| "missing value after --arm (expected 'a' or 'b')".to_string())?;
-            arm = match v.to_ascii_lowercase().as_str() {
-                "a" | "plane1" => ImaginationCondArm::Plane1Only,
-                "b" | "spatial" => ImaginationCondArm::Plane1PlusSpatialTap,
+                .ok_or_else(|| "missing value after --arm (expected 'a', 'b', or 'ref')".to_string())?;
+            match v.to_ascii_lowercase().as_str() {
+                "a" | "plane1" => {
+                    arm = ImaginationCondArm::Plane1Only;
+                    use_ref_guided = false;
+                }
+                "b" | "spatial" => {
+                    arm = ImaginationCondArm::Plane1PlusSpatialTap;
+                    use_ref_guided = false;
+                }
+                "ref" | "c" => {
+                    arm = ImaginationCondArm::Plane1PlusSpatialTap;
+                    use_ref_guided = true;
+                }
                 other => {
                     return Err(format!(
-                        "invalid --arm '{other}' (expected 'a' or 'b')"
+                        "invalid --arm '{other}' (expected 'a', 'b', or 'ref')"
                     ));
                 }
-            };
+            }
             i += 2;
         } else {
             i += 1;
@@ -2921,9 +3145,27 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
     }
     let epochs = parse_usize_flag(args, "--epochs", 12)?;
     let max_flickr = parse_usize_flag(args, "--max-flickr", 6_000)?;
+    let parse_prob_flag = |flag: &str, default: f32| -> Result<f32, String> {
+        match parse_string_flag(args, flag)? {
+            Some(raw) => {
+                let v = raw
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid {flag} value '{raw}' (expected float in [0.0, 1.0])"))?;
+                if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                    return Err(format!("{flag} must be a finite number in [0.0, 1.0], got {v}"));
+                }
+                Ok(v)
+            }
+            None => Ok(default),
+        }
+    };
+    let ref_dropout = parse_prob_flag("--ref-dropout", 0.3_f32)?;
+    let ref_mismatch = parse_prob_flag("--ref-mismatch", 0.15_f32)?;
+    let init_from_arm_b = args.iter().any(|a| a == "--init-from-arm-b");
+    let out_override = parse_optional_path_flag(args, "--out")?;
     let batch_size = 32usize;
-    let lr_max = 3e-4_f64;
-    let lr_min = 3e-5_f64;
+    let lr_max = if use_ref_guided { 2e-4_f64 } else { 3e-4_f64 };
+    let lr_min = if use_ref_guided { 2e-5_f64 } else { 3e-5_f64 };
     let weight_decay = 1e-4_f32;
     let sim_frames = 512usize;
 
@@ -2936,7 +3178,25 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
             vis_ckpt.display()
         ));
     }
-    let out_ckpt = ckpt_dir.join(arm.checkpoint_filename(DEFAULT_CONCEPT_DIM));
+    let arm_b_ckpt = ckpt_dir.join(ImaginationCondArm::Plane1PlusSpatialTap.checkpoint_filename(DEFAULT_CONCEPT_DIM));
+    let arm_b_bytes_before = if use_ref_guided && init_from_arm_b {
+        if !arm_b_ckpt.is_file() {
+            return Err(format!(
+                "missing Arm B checkpoint '{}' for --init-from-arm-b",
+                arm_b_ckpt.display()
+            ));
+        }
+        Some(fs::read(&arm_b_ckpt).map_err(|e| format!("read arm_b ckpt: {e}"))?)
+    } else {
+        None
+    };
+    let out_ckpt = out_override.unwrap_or_else(|| {
+        if use_ref_guided {
+            ckpt_dir.join(format!("imagination_arm_c_ref_{DEFAULT_CONCEPT_DIM}d.bpk"))
+        } else {
+            ckpt_dir.join(arm.checkpoint_filename(DEFAULT_CONCEPT_DIM))
+        }
+    });
     let datasets_dir = neuroaxis_ingest::resolve_train_dir(&data_root);
 
     let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
@@ -2985,23 +3245,51 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
         "Loaded {total_samples} train frames ({flickr_count} Flickr30k train + {sim_loaded} SimWorld2D default_arena)."
     );
 
-    // 3. Initialize detached ImaginationRenderer on autodiff device.
+    // 3. Initialize detached ImaginationRenderer (or M92 RefGuidedImaginationRenderer) on autodiff device.
     let train_device = gpu_device.clone().autodiff();
     train_device.seed(66);
-    let mut model = ImaginationRenderer::new(DEFAULT_CONCEPT_DIM, arm, &train_device);
-    let params = model.num_params();
-    let mut optim = AdamWConfig::new()
+    let mut model_base = if !use_ref_guided {
+        Some(ImaginationRenderer::new(DEFAULT_CONCEPT_DIM, arm, &train_device))
+    } else {
+        None
+    };
+    let mut model_ref = if use_ref_guided {
+        let base = if init_from_arm_b {
+            ImaginationRenderer::new(DEFAULT_CONCEPT_DIM, ImaginationCondArm::Plane1PlusSpatialTap, &train_device)
+                .load_checkpoint(&arm_b_ckpt)
+                .map_err(|e| format!("failed loading Arm B checkpoint '{}': {e}", arm_b_ckpt.display()))?
+        } else {
+            ImaginationRenderer::new(DEFAULT_CONCEPT_DIM, ImaginationCondArm::Plane1PlusSpatialTap, &train_device)
+        };
+        Some(RefGuidedImaginationRenderer::from_arm_b(base, &train_device))
+    } else {
+        None
+    };
+    let mut optim_base = AdamWConfig::new()
         .with_weight_decay(weight_decay)
         .init();
-    println!(
-        "=== M66: Training {} ({params} params, {epochs} epochs, bs={batch_size}) -> {} ===",
-        arm.as_str(),
-        out_ckpt.display()
-    );
+    let mut optim_ref = AdamWConfig::new()
+        .with_weight_decay(weight_decay)
+        .init();
+    if let Some(m) = &model_ref {
+        println!(
+            "=== M92: Training ref_guided (total={} params, ref_encoder={} params, init_arm_b={init_from_arm_b}, p_drop={ref_dropout:.2}, p_mismatch={ref_mismatch:.2}, {epochs} epochs, bs={batch_size}) -> {} ===",
+            m.num_params(),
+            m.ref_encoder_num_params(),
+            out_ckpt.display()
+        );
+    } else if let Some(m) = &model_base {
+        println!(
+            "=== M66: Training {} ({} params, {epochs} epochs, bs={batch_size}) -> {} ===",
+            arm.as_str(),
+            m.num_params(),
+            out_ckpt.display()
+        );
+    }
 
     let area = VISION_INPUT_SIZE * VISION_INPUT_SIZE;
     let img_stride = 3 * area;
-    let use_spatial = matches!(arm, ImaginationCondArm::Plane1PlusSpatialTap);
+    let use_spatial = matches!(arm, ImaginationCondArm::Plane1PlusSpatialTap) || use_ref_guided;
     let inv255 = 1.0_f32 / 255.0;
 
     let mut enc_flat = Vec::with_capacity(batch_size * img_stride);
@@ -3077,29 +3365,59 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
                 &train_device,
             );
             let seed = ((epoch as u64) << 32) ^ (bi as u64) ^ 0x66_00_66;
-            let loss = model.rectified_flow_loss(x1_01, z_512, sp_opt, seed);
             let should_read_loss = bi % 25 == 0 || bi + 1 == num_batches;
-            if should_read_loss {
-                let lv = loss.clone().into_scalar::<f32>();
-                if !lv.is_finite() {
-                    return Err(format!(
-                        "non-finite rectified_flow_loss ({lv}) at epoch {} batch {bi}",
-                        epoch + 1
-                    ));
+            if let Some(m) = model_ref.take() {
+                let loss = m.rectified_flow_loss_with_ref(
+                    x1_01,
+                    z_512,
+                    sp_opt,
+                    ref_dropout,
+                    ref_mismatch,
+                    seed,
+                );
+                if should_read_loss {
+                    let lv = loss.clone().into_scalar::<f32>();
+                    if !lv.is_finite() {
+                        return Err(format!(
+                            "non-finite rectified_flow_loss_with_ref ({lv}) at epoch {} batch {bi}",
+                            epoch + 1
+                        ));
+                    }
+                    loss_sum += lv as f64;
+                    loss_samples += 1;
+                    if epoch == 0 && bi == 50 {
+                        println!(
+                            "  [ep 01] batch {bi}/{num_batches} | loss={lv:.5} | {:.1}s",
+                            t_ep.elapsed().as_secs_f64()
+                        );
+                        let _ = std::io::stdout().flush();
+                    }
                 }
-                loss_sum += lv as f64;
-                loss_samples += 1;
-                if epoch == 0 && bi == 50 {
-                    println!(
-                        "  [ep 01] batch {bi}/{num_batches} | loss={lv:.5} | {:.1}s",
-                        t_ep.elapsed().as_secs_f64()
-                    );
-                    let _ = std::io::stdout().flush();
+                let grads = GradientsParams::from_grads(loss.backward(), &m);
+                model_ref = Some(optim_ref.step(lr, m, grads));
+            } else if let Some(m) = model_base.take() {
+                let loss = m.rectified_flow_loss(x1_01, z_512, sp_opt, seed);
+                if should_read_loss {
+                    let lv = loss.clone().into_scalar::<f32>();
+                    if !lv.is_finite() {
+                        return Err(format!(
+                            "non-finite rectified_flow_loss ({lv}) at epoch {} batch {bi}",
+                            epoch + 1
+                        ));
+                    }
+                    loss_sum += lv as f64;
+                    loss_samples += 1;
+                    if epoch == 0 && bi == 50 {
+                        println!(
+                            "  [ep 01] batch {bi}/{num_batches} | loss={lv:.5} | {:.1}s",
+                            t_ep.elapsed().as_secs_f64()
+                        );
+                        let _ = std::io::stdout().flush();
+                    }
                 }
+                let grads = GradientsParams::from_grads(loss.backward(), &m);
+                model_base = Some(optim_base.step(lr, m, grads));
             }
-
-            let grads = GradientsParams::from_grads(loss.backward(), &model);
-            model = optim.step(lr, model, grads);
         }
 
         let avg_loss = loss_sum / (loss_samples.max(1) as f64);
@@ -3118,13 +3436,23 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
     }
-    model
-        .save_checkpoint(&out_ckpt)
-        .map_err(|e| format!("failed saving {}: {e}", out_ckpt.display()))?;
+    if let Some(m) = &model_ref {
+        m.save_checkpoint(&out_ckpt)
+            .map_err(|e| format!("failed saving {}: {e}", out_ckpt.display()))?;
+    } else if let Some(m) = &model_base {
+        m.save_checkpoint(&out_ckpt)
+            .map_err(|e| format!("failed saving {}: {e}", out_ckpt.display()))?;
+    }
 
     let vis_bytes_after = fs::read(&vis_ckpt).map_err(|e| format!("re-read vis ckpt: {e}"))?;
     if vis_bytes_before != vis_bytes_after {
         return Err("INVARIANT VIOLATION: frozen vision_encoder_512d.bpk changed!".to_string());
+    }
+    if let Some(before) = arm_b_bytes_before {
+        let after = fs::read(&arm_b_ckpt).map_err(|e| format!("re-read arm_b ckpt: {e}"))?;
+        if before != after {
+            return Err("INVARIANT VIOLATION: frozen imagination_arm_b_512d.bpk changed!".to_string());
+        }
     }
     println!(
         "Saved {} in {:.1}s | frozen vision_encoder_512d.bpk unchanged=true",

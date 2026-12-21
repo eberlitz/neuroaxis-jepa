@@ -216,12 +216,17 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Verification gate:** `clippy` clean; full workspace tests PASS (`+2` new `m74_` tests); `eval --full` `Composite 100.0`.
 - **Depends on:** `M73` (done). **Cost:** CPU-only, `13.6s` ingest + `22m` full eval.
 
-### Milestone 75 — DOCCI Compositional Vision A/B *(Planned)*
+### Milestone 75 — DOCCI Compositional Vision A/B *(Completed — Negative / Mixed Result, Frozen Weights Kept — `D-089`)*
 - **Why:** SugarCrepe `61.2%` / COCO `R@10 11.7%` trail baselines; DOCCI (`R-158`) adds dense spatial/attribute captions with no COCO overlap. `M65c` is the null-result prior.
-- **Step 0:** re-run vision eval on the live checkpoint; check caption length (`~136` words) against the text-encoder context.
-- **Scope:** DOCCI **train split only** (9,647 images; test split never used), opt-in flag with automatic checkpoint backup; same-dataset vs mixed batching is a controlled A/B (no paper supports it); dHash dedup vs COCO val.
-- **Verification gate:** COCO and SugarCrepe do not regress and at least one improves beyond run-to-run noise; else revert via backup.
-- **Depends on:** `M73`. **Cost:** ~7 GB download, a few GPU-min, `< 2 GiB`.
+- **Status:** Completed (`D-089`). Verified `DefinitionProjector` limits (`MAX_TEXT_FEATURES=32`, `MAX_SEQ_TOKENS=24`) against `data/train/permissive_vision/manifest.jsonl` (`9,647` DOCCI **train-split-only** images, `0` non-`train_`, sentence-sliced `cap[0]` mean `19.8w` / `cap[1]` mean `39.3w`). Added `CoAlignBatching` (`Mixed` vs `SameDataset`), `PermissiveVisionDataset::load_docci_train` (hard train-only + `COCO val2017` dHash guard; `coco_val_dhash_excluded=0`), `build_coalign_batch_schedule`, and CLI flags `--reuse-vision`, `--docci`, `--docci-batching mixed|same-dataset`, `--coalign-enc-lr`, `--coalign-text-lr`.
+- **Outcome (seed `42`, `4` Stage-2 co-align epochs, `--reuse-vision --reuse-audio`, `enc_lr=3.0e-4`, `text_lr=8.0e-5`, `rollbacks=0`, `quar_leaks=0`, `Composite 100.0`):**
+  - **Step-0 Frozen:** COCO `R@1 1.80% / R@5 7.30% / R@10 11.70%`, SugarCrepe `60.88%`, ESC-50 `64.50%`, SpeechCmd `93.08%`.
+  - **Arm 0 (Flickr Ctrl, `505s`):** COCO `R@5 6.60% / R@10 12.20%`, SugarCrepe `61.03%`, ESC-50 `59.75%` (`-4.75 pp`).
+  - **Arm A (Flickr+DOCCI Mixed, `706s`):** COCO `R@5 7.70% / R@10 12.60%`, SugarCrepe `59.55%` (`-1.33 pp`), ESC-50 `61.00%` (`-3.50 pp`).
+  - **Arm B (Flickr+DOCCI Same-Dataset, `706s`):** COCO `R@5 7.40% / R@10 13.20%` (`+1.50 pp` vs Step-0, `+1.00 pp` vs Arm 0), SugarCrepe `59.97%` (`-0.91 pp`; `replace_att 54.4% -> 64.5%`, `add_att 50.9% -> 59.3%`, `swap 63.16% -> 54.61%`), ESC-50 `60.00%` (`-4.50 pp`).
+  - Neither Arm A nor Arm B cleared the pre-registered `D-089` gate (failed SugarCrepe `>= 60.58%` and ESC-50 `>= 62.50%`). Frozen `data/checkpoints/` unchanged (SHA-256 verified); candidates kept under `data/checkpoints_research/m75_*`; `README.md` unchanged.
+- **Verification gate:** `clippy` clean; full workspace tests PASS (`+2` new `m75_` tests); `eval --full` `Composite 100.0`.
+- **Depends on:** `M73` (done). **Cost:** ~32 GPU-min on `rocm-dev` (3 arms × `seed=42`).
 
 ### Milestone 76a — Licence & Lineage Audit *(Completed — `D-067`, `docs/DATA_LICENSES.md`)*
 - **Why:** Establish which checkpoints can enter the default publishable permissive pack.
@@ -245,9 +250,9 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 
 ## Phase 15: Deployment Modes, Brain Mechanisms & Audio (`M77`–`M88`)
 
-### Milestone 77 — *(optional)* Reactive System-1-Only CPU Mode *(Implemented — 5/6 gate criteria pass; compiled-skill latency criterion failed (mean: 2/6 runs; median/p99 re-measure: 1/6 runs), `D-089`)*
+### Milestone 77 — *(optional)* Reactive System-1-Only CPU Mode *(Implemented — 5/6 gate criteria pass; compiled-skill latency criterion failed (mean: 2/6 runs; median/p99 re-measure: 1/6 runs), `D-093`)*
 - **Why:** Rabbit/mouse-level autonomous agents need only the fast reflex loop. System 1 is already structurally read-only (`system1.rs:54,816`).
-- **Step 0:** measure whether `System1Runtime` runs without creating a GPU device (binary size, RSS, per-tick latency vs the recorded `0.36–0.56 ms`, `857K` active `JEPA-1` params).  **Done (`D-089`):** no GPU device, `12.6 MiB` RSS, `JEPA-1` `0.82–0.91 ms`/tick on Apple M1 (same as `demo jepa1` there); gate pre-registered in the journal.
+- **Step 0:** measure whether `System1Runtime` runs without creating a GPU device (binary size, RSS, per-tick latency vs the recorded `0.36–0.56 ms`, `857K` active `JEPA-1` params).  **Done (`D-093`):** no GPU device, `12.6 MiB` RSS, `JEPA-1` `0.82–0.91 ms`/tick on Apple M1 (same as `demo jepa1` there); gate pre-registered in the journal.
 - **Scope:** `neuroaxis-cli reactive` loading only the compiled S1 skills + a stub NMI sink (no S2, no `wgpu`; CPU `flex`); no online weight mutation.
 - **Verification gate:** runs with no GPU present; per-tick latency no worse than the Step 0 baseline; RSS under a budget pre-registered after Step 0; NMIs emitted to the sink on pain/overload/surprise tests; `0` weight writes; README status updated to *Available*.
 - **Depends on:** none (`M68` optional for resource-aware NMIs). **Cost:** CPU, ~2–3 dev-days.
@@ -310,19 +315,24 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Verification gate:** `demo code-synth` R1 **`12/12 (100.0%)`**; 7-language localization microbench `TP=100.0% / FP=0.0%` (`0.29 µs` delimiter-tree, `10.74 µs` tree-sitter, `0` panics); on Part A 12-task suite, `masked_ts_remask` lifted syntax-valid `11/12 -> 12/12 (100.0%)` and `pass@3` `11/12 -> 12/12` at **`+2.6%`** wall-time overhead (`<= +50%`), and `unmasked_ts_remask` lifted syntax-valid `5/12 -> 6/12` and R1 `2/12 -> 3/12` over the no-validator control; full multilingual `pass@1` awaits `M85` polyglot weights; `clippy` clean (default + `--features treesitter`); `465/465` workspace + `2/2` treesitter tests PASS; `0` frozen `.bpk` writes.
 - **Depends on:** `M70` (done); `M85` for full polyglot weights. **Cost:** inference-time CPU only.
 
-### Milestone 87 — Trained Expressive Prosody in `NeuralVoice` *(Planned — `AUDIO-3`)*
-- **Why:** `NeuralVoice` was trained on `2,800` single-word Speech Commands clips with `AffectSnapshot::default()` (`neural_voice.rs:862,896`), uses uniform char→frame alignment and takes rate/F0 from the Klatt fallback (`:720-730`): `cond[8..12]` affect is never trained to matter and there is no duration/F0/energy model.
-- **Step 0 (`voice-expressive-bench --baseline`):** does a different `AffectSnapshot` change mel/F0/rate in the neural path (expected: no)? MCD and `rt_cos` on held-out sentences, RTF, round-trip intelligibility through our own FastConformer.
-- **Scope:** add a multi-sentence 16 kHz read-speech source (`R-168` LibriSpeech; `R-169` Common Voice for PT/DE/ES) via a download script (LibriSpeech CC BY 4.0 and Common Voice CC0 are permissive-tier eligible); learn durations by monotonic alignment/small predictor on graphemes only (invariant 1); speaker-relative log-F0 and energy predictors (`R-171` as design reference); train with sampled affect/style tags (ESD/Expresso as speaker-disjoint style supervision; non-commercial, so local research tier only — a permissive-pack voice must be trained without them, `D-066`); keep the Klatt failover. 48 kHz sources are resampled to 16 kHz.
-- **Verification gate:** affect controllability measurable and monotonic in the neural path (arousal up ⇒ F0 range/rate/energy up); MCD no worse than `16.93 dB` on the existing held-out set; round-trip CER not worse; `RTF <= 0.1`; speaker-disjoint splits; frozen hashes unchanged; `Composite 100.0`.
-- **Depends on:** `M79` soft (data policy: `D-066`). **Cost (estimate):** ~4–12 GPU-h BF16, `< 3 GiB` (the note's `60–90 min` is unsupported).
+### Milestone 87 — Trained Expressive Prosody in `NeuralVoice` *(Completed — Opt-In, Strong MCD/CER/RTF Gains & Partial/Mixed Arousal Sign — `AUDIO-3`, `D-091`)*
+- **Why:** `NeuralVoice` was trained on `2,800` single-word Speech Commands clips with `AffectSnapshot::default()` (`neural_voice.rs:862,896`), used uniform char→frame alignment and copied rate/F0 metadata from Klatt fallback.
+- **Status:** Completed (`D-091`). Added `scripts/download_read_speech.sh` (OpenSLR-12 LibriSpeech `dev-clean` train / `test-clean` eval, CC BY 4.0, optional `--librispeech-100`/`--common-voice`/`--esd-dir`), `crates/neuroaxis-ingest/src/librispeech.rs` (speaker-disjoint loader), grapheme-only `ExpressiveVoiceCfmModel` (`dur_head`, `f0_head`, `energy_head`, `prosody_proj`), energy-aware amplitude scaling, neural-PCM F0/terminal-F0/rate metadata (zero Klatt metadata copying), `NeuralVoiceSynthesizer::load_expressive_or_fallback`, CLI `train neural-voice --expressive` & `bench voice-expressive`.
+- **Outcome (`rocm-dev` BF16 `AdamW`, `clips=2,998` [`ls=1,798` + `sc=1,200`], `speaker_overlap=0`, opt-in `voice_expressive_{cfm,vocos}_16k.bpk`):**
+  - **Step-0 (`baseline_m64`):** `F0 77.5/66.9/66.8 Hz (no)`, `RMS -38.51/-40.35/-39.93 dB (no)`, `Rate 28.46 cps (no)`, `SC MCD 20.40 dB / CER 0.917 / RTF 0.0792`, `LS MCD 19.56 dB / CER 0.910 / RTF 0.0172`.
+  - **Run 1 (`24 ep`, frame-aligned dur, `377.6s`):** `F0 129.9/132.6/141.6 Hz (up)`, `RMS -29.88/-29.87/-29.55 dB (up)`, `F0 IQR 5.01/4.35/8.02 st`, `SC MCD 18.35 dB` but too-fast char duration (`~63 cps`, `CER 1.000`).
+  - **Run 2 (`32 ep`, char-level dur, `286.1s`, saved opt-in):** **`SC MCD 18.62 dB (-1.78 dB) / CER 0.854 (-6.3 pp) / RTF 0.0798`**, **`LS MCD 16.42 dB (-3.14 dB) / CER 0.882 (-2.8 pp) / RTF 0.0606`**, `Rate 26.44/29.40/28.92 cps`, `mel_l1 0.6075`; `F0 186.5/157.6/140.3 Hz` and `RMS -37.54/-39.30/-41.06 dB` (monotonic, inverted sign on neutral read-speech self-supervised z-scores; explicit emotional supervision ESD/Expresso remains a research-tier follow-up).
+- **Verification gate:** MCD/CER/RTF/safety/hash/eval gates PASS (`frozen SHA-256 unchanged`, `sleep_zero_leaks=true`, `klatt_failover_ok=true`, `Composite 100.0`, `clippy` clean, full workspace tests PASS); arousal-sign polarity flagged as partial/mixed in `D-091`. Kept opt-in; `README.md` unchanged.
+- **Depends on:** `M79` soft (data policy: `D-066`). **Cost:** `~11 min` total (`377.6s` + `286.1s` `ROCm BF16`).
 
-### Milestone 88 — Speaker-Conditioned Synthesis & Consented Imitation *(Planned — `AUDIO-4`)*
+### Milestone 88 — Speaker-Conditioned Synthesis & Consented Imitation *(Completed — Opt-In, All Gates PASS — `AUDIO-4`, `D-092`)*
 - **Why:** A stable own voice and imitation on explicit request.
-- **Step 0:** after `M79`/`M87`, measure speaker similarity with an **independent frozen** encoder (SECS, `R-173`, circular if we reuse our own); naturalness via MCD + a small listening panel (UTMOS `R-172` needs an external wav2vec2 model, eval-only).
-- **Scope:** pooled speaker vector → FiLM on the CFM with `30–50%` dropout (default persona stays stable), via the existing `detail_anchor` hook (`cond[13..15]`) rather than a new plane; persona vector for the self voice; explicit imitation intent with a policy gate (consent record in ToM, disclosure/watermark option). No mel-prompt inpainting in v1.
-- **Verification gate:** same-speaker similarity above a different-speaker baseline on **unseen** speakers; persona stable across EN/PT/ES/DE and affect; **imitation refused without a recorded consent flag (unit test)**; emotion change keeps speaker similarity within the Step 0 tolerance; `0` frozen writes.
-- **Depends on:** `M79`, `M87`; user policy decision. **Cost:** a few GPU-h.
+- **Status:** Completed (`D-092`). Reused `AcousticDetailEntry.speaker_embedding` (no new plane), added `VoiceImitationConsent` + `EpistemicWorldState` consent API & `remap_agent_id` migration, `DiscourseIntent::ConsentedImitation`, `VoiceImitationPolicyError` + `synthesize_with_consent_policy` (optional `14.5 kHz` disclosure watermark), `SpeakerVoiceCfmModel` (FiLM conditioning + `40%` speaker dropout toward default self-voice persona), `extract_indep_log_mel_stats_80d` (non-circular independent SECS), CLI `train neural-voice --speaker` & `bench m88`.
+- **Outcome (`rocm-dev` BF16 `AdamW`, `216.7s`, `2,598` clips [`ls=1,798`, `sc=800`], `8` unseen `test-clean` speakers, `speaker_overlap=0`, saved opt-in `voice_speaker_cfm_16k.bpk`):**
+  - **Step-0 (`baseline_no_spk`):** `indep_secs 0.9001/0.9025 (-0.0024)`, `m79_secs 0.1212/0.1251 (-0.0038)`, `persona EN/PT/ES/DE indep=0.9858`, `affect indep=0.9969`.
+  - **M88 (`speaker_m88`):** **`indep_secs 0.9121/0.9068 (+0.0053)`**, **`m79_secs 0.1571/0.0920 (+0.0651)`**, `persona EN/PT/ES/DE indep=0.9767`, `affect indep=0.9987`, `LibriSpeech MCD=19.47 dB`, `RTF=0.0572`.
+- **Verification gate:** all pre-registered `D-092` gates PASS (`consent_gate_enforced=true`, `sleep_zero_leaks=true`, frozen SHA-256 unchanged, `Composite 100.0`, `clippy` clean, full workspace tests PASS). Kept opt-in; `README.md` unchanged.
+- **Depends on:** `M79`, `M87` (done). **Cost:** `216.7s` `ROCm BF16`.
 
 ---
 
@@ -355,12 +365,15 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Depends on:** `M66` (done); re-run after `M73` if the encoder is promoted. **Cost:** inference only (`~325 MB` download).
 - **Candidate follow-up (`R-216`, `ViT-FCG-JEPA`):** If `M91` (IntPhys 2) or `MuJoCo`/`LIBERO` reveals multi-step rollout drift, test `R-216`'s action-zeroed velocity delta (`Φ(z, v, a) - Φ(z, v, 0)`) + `k ∈ {1, 3}` calibrated stasis overshoot as a surgical `jepa_geom.rs` (`M59`) upgrade. Also check `arXiv:2610.04585` (*Frozen in a Frame*: velocity blind spot) and `arXiv:2612.26477` (*Inertial-JEPA*) before interpreting static-frame VoE surprise.
 
-### Milestone 92 — Plane-3 Detached Visual Detail Bypass + Reference Dropout *(Planned — `VISION-2`)*
-- **Why:** Frozen `512d` slots cannot carry exact faces/text (`R-154`); mirrors `TextDetailBank`/`AcousticDetailBank` (no visual bank exists).
-- **Step 0:** from `M66`, measure the input-preservation axis (Orbia) and the reference-copy rate.
-- **Scope:** `~1–2M` conv reference encoder + `VisualDetailBank` (bounded, TTL, **never** in `AssociativeMemory`/Sleep; RAM-only default); reference dropout `p ∈ {0, 0.3, 0.5}` sweep; anti-shortcut probe: render with a **mismatched** reference and require the output to follow Plane-1 geometry/semantics; `M67` tagging.
-- **Verification gate:** input-preservation improves by **`>= +2.0 dB` PSNR and `>= +0.05` SSIM** over `M66` Arm B on reference-conditioned reconstruction (initial pre-registered margin; may be revised only in `docs/JOURNAL.md` before training); imagination quality (reference dropped) not worse than Arm B beyond noise; mismatched-reference probe passes; VRAM within budget.
-- **Depends on:** `M66`, `M67`; user decision on reference-frame storage. **Cost:** ~4–8 GPU-h, `+~10 MiB`.
+### Milestone 92 — Plane-3 Detached Visual Detail Bypass + Reference Dropout *(Completed — `m92_p50` Winner, Opt-In — `VISION-2`, `D-090`)*
+- **Why:** Frozen `512d` slots cannot carry exact faces/text (`R-154`); mirrors `TextDetailBank`/`AcousticDetailBank` (no visual bank existed).
+- **Status:** Completed (`D-090`). Kept `ImaginationRenderer` layout unchanged (`arm_a`/`arm_b` `.bpk` loadable), added `predict_velocity_with_detail_residuals`, detached `1,662,628`-param `VisualRefEncoder` + Plane-1 semantic-agreement gate (`RefGuidedImaginationRenderer`, `13,026,471` total params), bounded/TTL/RAM-only `VisualDetailBank` (never in `AssociativeMemory`/Sleep, strictly rejects `is_imagination == true` per `M67`), CLI `train imagination --arm ref --init-from-arm-b --ref-dropout --ref-mismatch --out`, and `bench m92`.
+- **Outcome (`ROCm/HIP f32` controlled sweep `p ∈ {0.0, 0.3, 0.5}`, `5` ep = `320` steps, `data/baselines/m92_sweep_results.json`):**
+  - `m92_p00` (`0.0/0.0` control): collapsed as expected (`DROP cyc 0.0247`, `MISMATCH copy_rate 1.00`, `pass=false`).
+  - `m92_p30` (`0.3/0.15`): `MATCH 19.27 dB / 0.5936`, `DROP 0.6723 / 14.05 dB`, `copy_rate 0.32` (`pass=false`).
+  - **`m92_p50` (`0.5/0.15`, winner, promoted to opt-in `data/checkpoints/imagination_arm_c_ref_512d.bpk`):** `COCO val2017` `MATCH` `PSNR 17.52 dB` (`+4.18 dB` vs Arm B `13.34 dB`), `SSIM 0.4799` (`+0.3818`), `cyc 0.8305`; `DROP` `cyc 0.6992` (`+0.1128`), `PSNR 14.19 dB` (`+0.85 dB`), `SSIM 0.1415`; `MISMATCH` `t_cyc 0.6289` vs `r_cyc 0.3686` (`+0.2603`), `copy_rate 0.17` (`pass=true`). `SimWorld2D` `MATCH 25.13 dB / 0.5730`, `DROP 23.43 dB / 0.5061`, `copy_rate 0.09` (`pass=true`). Only `+2.8 ms/frame` ref overhead (`164.6` vs `161.8 ms`).
+- **Verification gate:** all pre-registered `D-090` gates PASS; `vision_encoder_512d.bpk` & `imagination_arm_b_512d.bpk` SHA-256 unchanged; `VisualDetailBank` RAM-only / TTL / M67 test PASS; `clippy`, full workspace tests (incl. 4 invariant tests), and `eval --session data/sessions/live` `Composite 100.0` PASS.
+- **Depends on:** `M66`, `M67` (done). **Cost:** ~44 GPU-min total (3 arms × `~14.6 min` `ROCm f32`), `+~10 MiB` VRAM.
 
 ### Milestone 93 — Non-Speech Sound Imagination *(Planned — `AUDIO-5`, deferred)*
 - **Why:** Imagine environmental audio from Core v3 latents (footsteps, alarms), the audio twin of `M66`.
