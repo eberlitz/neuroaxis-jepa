@@ -5348,11 +5348,20 @@ pub(crate) fn run_dialogue_bench_cli(args: &[String]) -> Result<(), String> {
     }
 
     if noisy {
-        let report = neuroaxis_workspace::evaluate_noisy_dialogue_bench(
-            baseline,
-            wernicke_path.as_deref(),
-            suite_path.as_deref(),
-        )?;
+        let fused = args.iter().any(|a| a == "--fused");
+        let report = if fused {
+            neuroaxis_workspace::dialogue_bench::evaluate_noisy_dialogue_bench_fused(
+                wernicke_path.as_deref(),
+                suite_path.as_deref(),
+                0.58,
+            )?
+        } else {
+            neuroaxis_workspace::evaluate_noisy_dialogue_bench(
+                baseline,
+                wernicke_path.as_deref(),
+                suite_path.as_deref(),
+            )?
+        };
         neuroaxis_workspace::print_noisy_dialogue_bench_report(&report);
         if let Some(base_path) = compare_path {
             let raw = fs::read_to_string(&base_path)

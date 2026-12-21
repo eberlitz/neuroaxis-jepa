@@ -761,6 +761,25 @@ pub fn evaluate_noisy_dialogue_bench(
     wernicke_path: Option<&Path>,
     suite_path: Option<&Path>,
 ) -> Result<NoisyDialogueBenchReport, String> {
+    evaluate_noisy_dialogue_bench_inner(baseline, wernicke_path, suite_path, None)
+}
+
+/// Evaluates the exact runtime `fused` path (`M98`, adapted from PR #6): trusts Neural Wernicke
+/// when `calibrated_confidence >= confidence_floor`, otherwise falls back to `M97` symbolic cues.
+pub fn evaluate_noisy_dialogue_bench_fused(
+    wernicke_path: Option<&Path>,
+    suite_path: Option<&Path>,
+    confidence_floor: f32,
+) -> Result<NoisyDialogueBenchReport, String> {
+    evaluate_noisy_dialogue_bench_inner(false, wernicke_path, suite_path, Some(confidence_floor))
+}
+
+fn evaluate_noisy_dialogue_bench_inner(
+    baseline: bool,
+    wernicke_path: Option<&Path>,
+    suite_path: Option<&Path>,
+    fused_floor: Option<f32>,
+) -> Result<NoisyDialogueBenchReport, String> {
     use crate::wernicke::{
         WERNICKE_CHECKPOINT_REL, WERNICKE_NUM_ACTS, WERNICKE_NUM_SPANS, WernickeSpanRole,
         compute_macro_f1, dialogue_act_to_idx, fold_for_ngram, load_wernicke_from_path,
@@ -797,7 +816,11 @@ pub fn evaluate_noisy_dialogue_bench(
 
     let grammar = crate::grammar_rules::GrammarRuleStore::with_seeded_en_pt_defaults();
     let mode = if wernicke_opt.is_some() {
-        "wernicke".to_string()
+        if fused_floor.is_some() {
+            "wernicke_fused".to_string()
+        } else {
+            "wernicke".to_string()
+        }
     } else {
         "m97_symbolic_baseline".to_string()
     };
@@ -818,7 +841,15 @@ pub fn evaluate_noisy_dialogue_bench(
             let p = w
                 .predict_turn(&lang, &ex.user_text, &ex.prev_turns, ctx_enc.as_ref(), &device)
                 .map_err(|e| format!("wernicke inference failed on {}: {e}", ex.id))?;
-            (p.act, p.tokens, p.span_roles, p.calibrated_confidence)
+            if let Some(floor) = fused_floor {
+                if p.calibrated_confidence >= floor {
+                    (p.act, p.tokens, p.span_roles, p.calibrated_confidence)
+                } else {
+                    symbolic_m97_predict(&lang, &ex.user_text, &grammar)
+                }
+            } else {
+                (p.act, p.tokens, p.span_roles, p.calibrated_confidence)
+            }
         } else {
             symbolic_m97_predict(&lang, &ex.user_text, &grammar)
         };
@@ -1787,5 +1818,102 @@ mod m97_dialogue_bench_tests {
             resp.is_some_and(|s| s.contains("certo: 'cachorro', não 'cachorra'")),
             "expected localized PT lexical_correction, got {resp:?}"
         );
+    }
+
+    #[test]
+    fn pr6_adapted_wernicke_span_repair_and_confidence_floor() {
+        use crate::discourse::{DialogueAct, DialogueTurn, DiscourseMemory, try_handle_contrast_repair_from_spans};
+        use crate::grammar_rules::GrammarRuleStore;
+        use crate::wernicke::{WERNICKE_NUM_ACTS, WernickePrediction, WernickeSpanRole};
+
+        let pred = WernickePrediction {
+            act: DialogueAct::FactualCorrect,
+            act_probs: [0.0; WERNICKE_NUM_ACTS],
+            tokens: vec!["no".into(), "bats".into(), "are".into(), "warm".into(), "mammals".into()],
+            span_roles: vec![
+                WernickeSpanRole::None,
+                WernickeSpanRole::Subject,
+                WernickeSpanRole::None,
+                WernickeSpanRole::PreferredForm,
+                WernickeSpanRole::PreferredForm,
+            ],
+            calibrated_confidence: 0.91,
+            latency_ms: 1.0,
+        };
+        assert_eq!(
+            pred.span_text(WernickeSpanRole::PreferredForm).as_deref(),
+            Some("warm mammals")
+        );
+        assert_eq!(pred.span_text(WernickeSpanRole::RejectedForm), None);
+
+        let en = LanguageTag::en();
+        let dim = 64;
+        let mut mem = AssociativeMemory::new(dim);
+        let mk = |m: &mut AssociativeMemory, w: &str| {
+            let e = deterministic_unit_vec(stable_hash(w.as_bytes()), dim);
+            let id = m.insert_concept(SemanticCategory::PhysicalObject, PartOfSpeech::Noun, Some(w.into()), e, None, 0).expect("insert");
+            m.bind_lexeme_hebbian(w, en.clone(), id, 0.95);
+            id
+        };
+        let bat = mk(&mut mem, "bat");
+        let bird = mk(&mut mem, "bird");
+        let mammal = mk(&mut mem, "mammal");
+        let _ = mem.learn_relation_with_source_status(bat, SemanticRelationKind::Hypernym, bird, 0.8, 0, RelationSource::HumanDirect);
+
+        let mut disc = DiscourseMemory::default();
+        disc.record_turn(DialogueTurn {
+            epoch: 1,
+            speaker: None,
+            is_system: true,
+            lang: en.clone(),
+            raw_text: "bat is a bird".into(),
+            parsed_act: DialogueAct::Assert,
+            active_concepts: vec![bat, bird],
+            primed_surfaces: Vec::new(),
+            last_system_claim: Some((bat, SemanticRelationKind::Hypernym, bird)),
+        });
+
+        let grammar = GrammarRuleStore::with_seeded_en_pt_defaults();
+        let res = try_handle_contrast_repair_from_spans(
+            &mut mem,
+            &disc,
+            &en,
+            DialogueAct::FactualCorrect,
+            "mammal",
+            None,
+            2,
+            &grammar,
+        )
+        .expect("indirect factual repair via last_system_claim");
+        assert_eq!(res.act, DialogueAct::FactualCorrect);
+        assert_eq!(res.retracted_relation, Some((bat, SemanticRelationKind::Hypernym, bird)));
+        assert_eq!(res.learned_relation, Some((bat, SemanticRelationKind::Hypernym, mammal)));
+
+        // Lexical correction updates canonical label without minting a new concept.
+        let before = mem.concept_count();
+        let lex = try_handle_contrast_repair_from_spans(
+            &mut mem,
+            &disc,
+            &en,
+            DialogueAct::LexicalCorrect,
+            "flying fox",
+            Some("bat"),
+            3,
+            &grammar,
+        )
+        .expect("lexical repair from spans");
+        assert_eq!(lex.act, DialogueAct::LexicalCorrect);
+        assert_eq!(mem.concept_count(), before);
+        assert_eq!(mem.canonical_label(bat, &en), Some("flying fox"));
+
+        // SelfModel confidence floor stays in a safe read-only range.
+        let cfg = WorkspaceConfig {
+            dim,
+            ..WorkspaceConfig::default()
+        };
+        let dev = Device::flex();
+        let engine = CognitiveEngine::new(WorkspaceModel::new(&cfg, &dev), mem, cfg, dev);
+        let floor = engine.dialogue_confidence_floor();
+        assert!((0.45..=0.85).contains(&floor), "unexpected floor {floor}");
     }
 }

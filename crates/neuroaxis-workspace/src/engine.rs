@@ -25,7 +25,8 @@ use crate::deep_sleep::{
 use crate::discourse::{
     DialogueAct, DialogueTurn, DiscourseMemory, normalize_discourse_text_with_grammar,
     segment_clauses_with_grammar, try_contradict_typed_relation_with_grammar,
-    try_handle_contrast_repair, try_induce_typed_relations_with_grammar,
+    try_handle_contrast_repair, try_handle_contrast_repair_from_spans,
+    try_induce_typed_relations_with_grammar,
 };
 use crate::encoder_alignment::{AlignedEncoderBridge, AnchorPair, semantic_drift_compensation};
 use crate::frame_learner::SyntacticFrameLearner;
@@ -1739,6 +1740,11 @@ impl CognitiveEngine {
         self.wernicke.as_ref()
     }
 
+    /// `SelfModel` confidence floor for trusting Neural Wernicke parses (`M98`, adapted from PR #6).
+    pub fn dialogue_confidence_floor(&self) -> f32 {
+        (1.0 - self.self_model.recheck_uncertainty_threshold).clamp(0.45, 0.85)
+    }
+
     /// Read-only access to the rolling multi-turn [`DiscourseMemory`] (`M97`).
     pub fn discourse_memory(&self) -> &DiscourseMemory {
         &self.discourse_memory
@@ -2220,20 +2226,9 @@ impl CognitiveEngine {
                         }
                     }
                 }
-                let m97_repair = if m97_active && taught_grammar_msg.is_none() {
-                    try_handle_contrast_repair(
-                        &mut self.memory,
-                        &self.discourse_memory,
-                        lang,
-                        text,
-                        self.epoch,
-                        &self.grammar_rules,
-                    )
-                } else {
-                    None
-                };
                 let mut m97_parsed_act = DialogueAct::Unknown;
                 let mut m97_claim: Option<(ConceptId, SemanticRelationKind, ConceptId)> = None;
+                let mut wernicke_pred: Option<crate::wernicke::WernickePrediction> = None;
                 if m97_active {
                     if let Some(ref w) = self.wernicke {
                         let prev_turns: Vec<String> = self
@@ -2244,6 +2239,7 @@ impl CognitiveEngine {
                             .take(3)
                             .map(|t| t.raw_text.clone())
                             .collect();
+                        let floor = self.dialogue_confidence_floor();
                         if let Ok(pred) = w.predict_turn(
                             lang,
                             text,
@@ -2251,14 +2247,48 @@ impl CognitiveEngine {
                             self.contextual_text.as_ref(),
                             &self.device,
                         ) {
-                            m97_parsed_act = pred.act;
-                            self.self_model.record_outcome(
-                                pred.calibrated_confidence,
-                                pred.calibrated_confidence >= 0.5,
-                            );
+                            // Read-only SelfModel gating (adapted from PR #6; avoids circular
+                            // self-reinforcement of Wernicke's own confidence into SelfModel).
+                            if pred.calibrated_confidence >= floor {
+                                m97_parsed_act = pred.act;
+                                wernicke_pred = Some(pred);
+                            }
                         }
                     }
                 }
+                let m97_repair = if m97_active && taught_grammar_msg.is_none() {
+                    try_handle_contrast_repair(
+                        &mut self.memory,
+                        &self.discourse_memory,
+                        lang,
+                        text,
+                        self.epoch,
+                        &self.grammar_rules,
+                    )
+                    .or_else(|| {
+                        let pred = wernicke_pred.as_ref()?;
+                        if !matches!(
+                            pred.act,
+                            DialogueAct::LexicalCorrect | DialogueAct::FactualCorrect
+                        ) {
+                            return None;
+                        }
+                        let preferred = pred.span_text(crate::wernicke::WernickeSpanRole::PreferredForm)?;
+                        let rejected = pred.span_text(crate::wernicke::WernickeSpanRole::RejectedForm);
+                        try_handle_contrast_repair_from_spans(
+                            &mut self.memory,
+                            &self.discourse_memory,
+                            lang,
+                            pred.act,
+                            &preferred,
+                            rejected.as_deref(),
+                            self.epoch,
+                            &self.grammar_rules,
+                        )
+                    })
+                } else {
+                    None
+                };
                 if taught_grammar_msg.is_none()
                     && self.grammar_rules.has_morphosyntactic_rules_for(lang)
                 {
@@ -2544,7 +2574,11 @@ impl CognitiveEngine {
                     if !analysis.episode_roles.is_empty() {
                         latest_episode_roles = Some(analysis.episode_roles);
                     }
-                    if m97_active && !analysis.uncertain_spans.is_empty() && qa_answer.is_none() {
+                    if m97_active
+                        && !analysis.uncertain_spans.is_empty()
+                        && qa_answer.is_none()
+                        && m97_parsed_act != DialogueAct::Acknowledge
+                    {
                         m97_parsed_act = DialogueAct::Clarify;
                         let (span, unc) = &analysis.uncertain_spans[0];
                         let target_cid = direct_active
