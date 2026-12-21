@@ -40,7 +40,7 @@ pub struct RawProsodyFeatures {
     pub total_frames: usize,
 }
 
-fn hz_to_semitones(hz: f32) -> f32 {
+pub(crate) fn hz_to_semitones(hz: f32) -> f32 {
     if hz.is_finite() && hz > 1.0 {
         12.0 * (hz / F0_REF_HZ).log2()
     } else {
@@ -70,7 +70,7 @@ fn percentile_sorted(sorted: &[f32], q: f32) -> f32 {
 }
 
 /// Estimates fundamental frequency `F0` (Hz) for a single frame via YIN (`R-231`).
-fn yin_frame_f0(frame: &[f32], sample_rate: u32, tau_min: usize, tau_max: usize) -> Option<f32> {
+pub(crate) fn yin_frame_f0(frame: &[f32], sample_rate: u32, tau_min: usize, tau_max: usize) -> Option<f32> {
     let n = frame.len();
     let max_lag = tau_max.min(n / 2);
     if max_lag <= tau_min + 2 {

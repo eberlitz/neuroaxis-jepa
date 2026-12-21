@@ -124,6 +124,7 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
         "m92" => bench::run_m92_bench_cli(rest),
         "speaker" => bench::run_speaker_bench_cli(rest),
         "prosody" => bench::run_prosody_bench_cli(rest),
+        "voice-expressive" => bench::run_voice_expressive_bench_cli(rest),
         "scientist" => bench::run_scientist_bench_cli(rest),
         "tom" => bench::run_tom_bench_cli(rest),
         "episodic" => bench::run_episodic_mem_bench_cli(rest),
@@ -238,7 +239,7 @@ fn print_train_usage() {
     println!("  code-vocoder   M58 non-AR grammar-masked CodeVocoder");
     println!("  speech-stream  M64 FastConformer-CTC StreamingSpeechEncoder");
     println!("  speaker        M79 <=1.5M Plane-3 SpeakerEncoder (192d, AAM-Softmax)");
-    println!("  neural-voice   M64 Matcha-TTS OT-CFM + Vocos NeuralVoice");
+    println!("  neural-voice   M64/M87 Matcha-TTS OT-CFM + Vocos NeuralVoice (--expressive, --out-dir, --vocos-epochs, --max-librispeech, --max-speechcmd, --seed)");
     println!("  router         M22 sparse multi-decoder OutputRouter");
     println!("  plausibility   M53a ConceptNet/Wiki/TinyStories PlausibilityScorer");
     println!("  language       M65b modular offline language pack (--lang <TAG>, zero .bpk writes)");
@@ -255,6 +256,7 @@ fn print_bench_usage() {
     println!("  m92           M92 Plane-3 VisualRefEncoder & reference dropout sweep [--ckpt LABEL=PATH ...] [--json PATH]");
     println!("  speaker       M79 Step-0 speaker-disjoint EER, closed-set top-1 & diarization purity");
     println!("  prosody       M80 pure-DSP YIN/GeMAPS prosody tap, arousal ordering & affect isolation");
+    println!("  voice-expressive M87 NeuralVoice affect controllability, MCD, CER & speaker-disjoint bench [--baseline|--expressive] [--ckpt-dir PATH] [--json PATH]");
     println!("  scientist     M63 active causal EIG experimentation & procedural skill library");
     println!("  tom           M62 Theory of Mind, epistemic vigilance & SelfModel calibration");
     println!("  episodic      M61 hierarchical episodic compression & eviction-cliff recall");

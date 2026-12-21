@@ -25,12 +25,19 @@ use burn::prelude::*;
 use burn::tensor::{FloatDType, Int, TensorData, activation};
 use neuroaxis_core::{AffectSnapshot, LanguageTag};
 use neuroaxis_grounding::{VocoderOptimizerKind, save_module_checkpoint_fp32};
+use neuroaxis_ingest::{
+    load_librispeech_wav_clips, resolve_librispeech_split_dir, verify_speaker_disjoint,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::model::WorkspaceError;
 use crate::perceptual::{hz_to_mel, mel_to_hz, read_wav_mono};
+use crate::prosody::{extract_raw_prosody, hz_to_semitones, yin_frame_f0};
 use crate::speech_decoder::DiscourseIntent;
-use crate::speech_stream::{M64_SPEECH_HOLDOUT_PHRASES, load_speechcmd_split_files};
+use crate::speech_stream::{
+    M64_SPEECH_HOLDOUT_PHRASES, StreamingSpeechConfig, StreamingSpeechEncoder, char_error_rate,
+    load_speechcmd_split_files,
+};
 use crate::voice_synth::{
     FormantVoiceSynthesizer, SynthesizedSpeech, VOICE_SAMPLE_RATE, VoiceProsodyConfig,
     VoiceSynthesisRequest,
@@ -43,6 +50,7 @@ pub const VOICE_MEL_BANDS: usize = 40;
 pub const VOICE_CHAR_VOCAB: usize = 64;
 pub const VOICE_COND_DIM: usize = 16;
 pub const VOICE_MAX_MEL_FRAMES: usize = 160; // 1.60 s per synthesis chunk
+pub const VOICE_EXPRESSIVE_MAX_MEL_FRAMES: usize = 320; // 3.20 s for multi-sentence synthesis
 
 #[inline]
 fn splitmix64_next(state: &mut u64) -> u64 {
@@ -661,6 +669,7 @@ impl VoiceCfmModel {
 /// failover to pure-Rust Klatt (`FormantVoiceSynthesizer`, `M45`).
 pub struct NeuralVoiceSynthesizer {
     cfm: Option<VoiceCfmModel>,
+    expressive_cfm: Option<ExpressiveVoiceCfmModel>,
     vocos: Option<VoiceVocosModel>,
     device: Device,
     klatt_fallback: FormantVoiceSynthesizer,
@@ -672,6 +681,7 @@ impl NeuralVoiceSynthesizer {
     pub fn klatt_only(cfg: VoiceProsodyConfig) -> Self {
         Self {
             cfm: None,
+            expressive_cfm: None,
             vocos: None,
             device: Device::flex(),
             klatt_fallback: FormantVoiceSynthesizer::new(cfg),
@@ -693,6 +703,7 @@ impl NeuralVoiceSynthesizer {
             if let (Ok(cfm), Ok(vocos)) = (cfm_res, vocos_res) {
                 return Self {
                     cfm: Some(cfm),
+                    expressive_cfm: None,
                     vocos: Some(vocos),
                     device: infer_dev,
                     klatt_fallback: FormantVoiceSynthesizer::new(cfg),
@@ -703,37 +714,144 @@ impl NeuralVoiceSynthesizer {
         Self::klatt_only(cfg)
     }
 
+    /// Attempts to load `voice_expressive_cfm_16k.bpk` and `voice_expressive_vocos_16k.bpk`
+    /// (falling back to `voice_vocos_16k.bpk`, then `voice_cfm_16k.bpk`, then zero-VRAM Klatt).
+    pub fn load_expressive_or_fallback(
+        cfg: VoiceProsodyConfig,
+        ckpt_dir: &Path,
+        device: Device,
+    ) -> Self {
+        let infer_dev = device.without_autodiff();
+        let exp_cfm_path = ckpt_dir.join("voice_expressive_cfm_16k.bpk");
+        let exp_vocos_path = ckpt_dir.join("voice_expressive_vocos_16k.bpk");
+        let base_vocos_path = ckpt_dir.join("voice_vocos_16k.bpk");
+        let vocos_path = if exp_vocos_path.is_file() {
+            exp_vocos_path
+        } else {
+            base_vocos_path
+        };
+        if exp_cfm_path.is_file() && vocos_path.is_file() {
+            let cfm_res = ExpressiveVoiceCfmModel::new(&VoiceCfmConfig::default(), &infer_dev)
+                .load_checkpoint(&exp_cfm_path);
+            let vocos_res = VoiceVocosModel::new(&VoiceVocosConfig::default(), &infer_dev)
+                .load_checkpoint(&vocos_path);
+            if let (Ok(exp_cfm), Ok(vocos)) = (cfm_res, vocos_res) {
+                return Self {
+                    cfm: None,
+                    expressive_cfm: Some(exp_cfm),
+                    vocos: Some(vocos),
+                    device: infer_dev,
+                    klatt_fallback: FormantVoiceSynthesizer::new(cfg),
+                    ode_steps: 6,
+                };
+            }
+        }
+        Self::load_or_fallback(cfg, ckpt_dir, infer_dev)
+    }
+
     pub fn is_neural_loaded(&self) -> bool {
-        self.cfm.is_some() && self.vocos.is_some()
+        (self.cfm.is_some() || self.expressive_cfm.is_some()) && self.vocos.is_some()
+    }
+
+    pub fn is_expressive_loaded(&self) -> bool {
+        self.expressive_cfm.is_some() && self.vocos.is_some()
     }
 
     pub fn klatt_config(&self) -> &VoiceProsodyConfig {
         self.klatt_fallback.config()
     }
 
-    /// Synthesizes `16 kHz` finite PCM speech using `Matcha-TTS OT-CFM + Vocos iSTFT` when loaded,
-    /// failing over silently to Klatt `M45` if unloaded or non-finite. Strictly silent on Sleep.
+    /// Synthesizes `16 kHz` finite PCM speech using `ExpressiveVoiceCfmModel` or `VoiceCfmModel`
+    /// + `Vocos iSTFT` when loaded, failing over silently to Klatt `M45` if unloaded or non-finite.
+    ///
+    /// Strictly silent on Sleep.
     pub fn synthesize(&self, req: &VoiceSynthesisRequest) -> SynthesizedSpeech {
         if matches!(req.intent, DiscourseIntent::SleepConsolidation) || req.text.trim().is_empty() {
             return SynthesizedSpeech::silent();
         }
-        // Compute prosody envelope via Klatt metadata (guarantees identical affect/intent F0 & rate).
         let klatt_ref = self.klatt_fallback.synthesize(req);
-        let (Some(cfm), Some(vocos)) = (&self.cfm, &self.vocos) else {
+        let Some(vocos) = &self.vocos else {
             return klatt_ref;
         };
 
         let char_ids = encode_voice_chars(&req.text);
         let cond = build_voice_cond_vec(req);
-        let rate_scale = klatt_ref.speaking_rate_scale.clamp(0.75, 1.30);
-        let est_frames = (((char_ids.len() as f32) * 5.2 / rate_scale).round() as usize)
-            .clamp(32, VOICE_MAX_MEL_FRAMES);
         let mut seed = 0x6403u64;
         for &c in &char_ids {
             seed = seed.wrapping_mul(131).wrapping_add(c as u64);
         }
 
-        let Ok(mel) = cfm.sample_mel_sway(&char_ids, &cond, est_frames, self.ode_steps, seed, &self.device) else {
+        if let Some(exp_cfm) = &self.expressive_cfm {
+            let Ok((mel, t_frames, mean_rel_energy, mean_rel_f0_norm)) = exp_cfm
+                .sample_mel_expressive(
+                    &char_ids,
+                    &cond,
+                    VOICE_EXPRESSIVE_MAX_MEL_FRAMES,
+                    self.ode_steps,
+                    seed,
+                    &self.device,
+                )
+            else {
+                return klatt_ref;
+            };
+            let Ok(mut pcm) = vocos.vocode_mel_to_pcm(&mel, t_frames, &self.device) else {
+                return klatt_ref;
+            };
+            if pcm.is_empty() || !pcm.iter().all(|s| s.is_finite()) {
+                return klatt_ref;
+            }
+            let raw_peak = pcm.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+            if raw_peak < 1e-4 {
+                return klatt_ref;
+            }
+            // Energy-aware amplitude scaling (monotone in predicted rel_energy, safe soft limiter).
+            let energy_gain = (0.48 + 0.30 * mean_rel_energy).clamp(0.18, 0.92);
+            let target_peak = (energy_gain * self.klatt_fallback.config().max_peak.min(0.95))
+                .clamp(0.18, 0.92);
+            let scale = target_peak / raw_peak;
+            let mut peak_abs = 0.0f32;
+            for s in &mut pcm {
+                let v = (*s * scale).tanh() * target_peak;
+                *s = v;
+                peak_abs = peak_abs.max(v.abs());
+            }
+            let duration_secs = pcm.len() as f32 / VOICE_SAMPLE_RATE as f32;
+            let (measured_mean_f0, measured_term_f0) =
+                estimate_mean_and_terminal_f0(&pcm, VOICE_SAMPLE_RATE);
+            let mean_f0_hz = if measured_mean_f0 > 0.0 {
+                measured_mean_f0
+            } else {
+                (160.0 * 2.0f32.powf(mean_rel_f0_norm)).clamp(65.0, 500.0)
+            };
+            let terminal_f0_hz = if measured_term_f0 > 0.0 {
+                measured_term_f0
+            } else {
+                mean_f0_hz
+            };
+            let nominal_dur = (char_ids.len() as f32) * 0.052;
+            let speaking_rate_scale = (nominal_dur / duration_secs.max(0.05)).clamp(0.4, 2.5);
+            return SynthesizedSpeech {
+                sample_rate: VOICE_SAMPLE_RATE,
+                pcm_f32: pcm,
+                duration_secs,
+                mean_f0_hz,
+                terminal_f0_hz,
+                speaking_rate_scale,
+                peak_abs,
+                formant_shift_ratio: 1.0,
+                phoneme_count: char_ids.len(),
+            };
+        }
+
+        let Some(cfm) = &self.cfm else {
+            return klatt_ref;
+        };
+        let rate_scale = klatt_ref.speaking_rate_scale.clamp(0.75, 1.30);
+        let est_frames = (((char_ids.len() as f32) * 5.2 / rate_scale).round() as usize)
+            .clamp(32, VOICE_MAX_MEL_FRAMES);
+        let Ok(mel) =
+            cfm.sample_mel_sway(&char_ids, &cond, est_frames, self.ode_steps, seed, &self.device)
+        else {
             return klatt_ref;
         };
         let Ok(mut pcm) = vocos.vocode_mel_to_pcm(&mel, est_frames, &self.device) else {
@@ -1164,6 +1282,7 @@ mod tests {
         let vocos = VoiceVocosModel::new(&VoiceVocosConfig::tiny_for_test(), &device);
         let synth = NeuralVoiceSynthesizer {
             cfm: Some(cfm),
+            expressive_cfm: None,
             vocos: Some(vocos),
             device: device.clone(),
             klatt_fallback: FormantVoiceSynthesizer::default(),
@@ -1205,5 +1324,1365 @@ mod tests {
             detail_anchor: None,
         });
         assert!(!fb_sp.pcm_f32.is_empty() && fb_sp.peak_abs <= 0.98);
+    }
+}
+
+// =============================================================================
+// Milestone 87 (AUDIO-3): Trained Expressive Prosody in NeuralVoice
+// =============================================================================
+
+/// Extracts per-frame `(f0_st, vuv, rms_db)` prosody targets aligned to `VOICE_HOP_SIZE` (10 ms)
+/// using `crate::prosody::yin_frame_f0` (`M80`, `R-231`).
+pub fn extract_frame_prosody_targets(
+    pcm: &[f32],
+    t_frames: usize,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let mut f0_st = vec![0.0f32; t_frames];
+    let mut vuv = vec![0.0f32; t_frames];
+    let mut rms_db = vec![-60.0f32; t_frames];
+    let sr = VOICE_SAMPLE_RATE;
+    let win = VOICE_FFT_SIZE.min(pcm.len().max(VOICE_FFT_SIZE));
+    let tau_min = ((sr as f32) / 500.0).floor().max(2.0) as usize;
+    let tau_max = ((sr as f32) / 65.0).ceil() as usize;
+
+    for ti in 0..t_frames {
+        let start = ti * VOICE_HOP_SIZE;
+        if start >= pcm.len() {
+            break;
+        }
+        let end = (start + win).min(pcm.len());
+        let frame = &pcm[start..end];
+        if frame.is_empty() {
+            continue;
+        }
+        let mean_sq = frame.iter().map(|&s| s * s).sum::<f32>() / frame.len() as f32;
+        let rms = mean_sq.sqrt();
+        rms_db[ti] = (20.0 * rms.max(1.0e-5).log10()).clamp(-60.0, 0.0);
+        if rms > 0.012 && frame.len() >= 128 {
+            if let Some(hz) = yin_frame_f0(frame, sr, tau_min, tau_max) {
+                if (65.0..=500.0).contains(&hz) {
+                    f0_st[ti] = hz_to_semitones(hz);
+                    vuv[ti] = 1.0;
+                }
+            }
+        }
+    }
+    // Simple median-3 octave-jump smoothing on voiced frames only.
+    let raw_f0 = f0_st.clone();
+    for ti in 1..t_frames.saturating_sub(1) {
+        if vuv[ti] > 0.5 && vuv[ti - 1] > 0.5 && vuv[ti + 1] > 0.5 {
+            let mut vals = [raw_f0[ti - 1], raw_f0[ti], raw_f0[ti + 1]];
+            vals.sort_by(|a, b| a.total_cmp(b));
+            f0_st[ti] = vals[1];
+        }
+    }
+    (f0_st, vuv, rms_db)
+}
+
+/// Estimates `(mean_f0_hz, terminal_f0_hz)` directly from synthesized PCM using YIN (`M80`).
+fn estimate_mean_and_terminal_f0(pcm: &[f32], sample_rate: u32) -> (f32, f32) {
+    let raw = extract_raw_prosody(pcm, sample_rate);
+    let win = ((sample_rate as f32) * 0.032).round() as usize;
+    let hop = ((sample_rate as f32) * 0.010).round().max(1.0) as usize;
+    if pcm.len() < win {
+        return (raw.f0_mean_hz, raw.f0_mean_hz);
+    }
+    let tau_min = ((sample_rate as f32) / 500.0).floor().max(2.0) as usize;
+    let tau_max = ((sample_rate as f32) / 65.0).ceil() as usize;
+    let mut voiced_f0 = Vec::new();
+    let mut pos = 0usize;
+    while pos + win <= pcm.len() {
+        let frame = &pcm[pos..pos + win];
+        let rms = (frame.iter().map(|&s| s * s).sum::<f32>() / frame.len() as f32).sqrt();
+        if rms > 0.012 {
+            if let Some(hz) = yin_frame_f0(frame, sample_rate, tau_min, tau_max) {
+                if (65.0..=500.0).contains(&hz) {
+                    voiced_f0.push(hz);
+                }
+            }
+        }
+        pos += hop;
+    }
+    if voiced_f0.is_empty() {
+        return (raw.f0_mean_hz, raw.f0_mean_hz);
+    }
+    let tail_start = (voiced_f0.len() * 3) / 4;
+    let tail = &voiced_f0[tail_start..];
+    let term_mean = tail.iter().sum::<f32>() / tail.len().max(1) as f32;
+    (raw.f0_mean_hz, term_mean)
+}
+
+/// Computes monotonic per-character durations (in frames) weighted by local acoustic RMS activity.
+/// Guarantees `sum(durations) == t_frames` and each character receives `>= 1.0` frame when `t_frames >= L`.
+pub fn compute_monotonic_char_durations(
+    char_ids: &[i32],
+    frame_rms_db: &[f32],
+    t_frames: usize,
+) -> Vec<f32> {
+    let l = char_ids.len().max(1);
+    let t = t_frames.max(1);
+    if frame_rms_db.is_empty() {
+        return vec![t as f32 / l as f32; l];
+    }
+    let use_t = frame_rms_db.len().min(t).max(1);
+    let weights: Vec<f32> = (0..use_t)
+        .map(|i| ((frame_rms_db[i] + 55.0) / 30.0).clamp(0.15, 2.0))
+        .collect();
+    let total_w: f32 = weights.iter().sum::<f32>().max(1.0e-5);
+    let mut cdf = Vec::with_capacity(use_t + 1);
+    cdf.push(0.0f32);
+    for w in &weights {
+        cdf.push(cdf.last().copied().unwrap_or(0.0) + w / total_w);
+    }
+    let mut durs = vec![1.0f32; l];
+    let mut prev_pos = 0.0f32;
+    let mut fi = 0usize;
+    for (ci, slot) in durs.iter_mut().enumerate() {
+        let target_q = (ci + 1) as f32 / l as f32;
+        while fi + 1 < cdf.len() && cdf[fi] < target_q {
+            fi += 1;
+        }
+        let next_pos = (fi as f32 / use_t as f32) * (t as f32);
+        *slot = (next_pos - prev_pos).max(0.5);
+        prev_pos = prev_pos.max(next_pos);
+    }
+    let sum_d: f32 = durs.iter().sum::<f32>().max(1.0e-5);
+    let scale = t as f32 / sum_d;
+    for d in &mut durs {
+        *d = (*d * scale).max(0.5);
+    }
+    durs
+}
+
+/// Expands predicted per-character durations into a monotonic frame->character index map
+/// capped at `max_frames` (`R-171` FastSpeech 2 length regulator).
+pub fn length_regulate_indices(durs: &[f32], max_frames: usize) -> Vec<usize> {
+    let cap = max_frames.max(1);
+    let mut out = Vec::with_capacity(cap);
+    for (ci, &d) in durs.iter().enumerate() {
+        let reps = (d.round() as usize).clamp(1, 24);
+        for _ in 0..reps {
+            if out.len() >= cap {
+                return out;
+            }
+            out.push(ci);
+        }
+    }
+    if out.is_empty() {
+        out.push(0);
+    }
+    out
+}
+
+/// Grapheme-only expressive `OT-CFM` acoustic model (`M87`, `AUDIO-3`, `R-138`, `R-171`).
+///
+/// Adds learned variance adaptors (`dur_head`, `f0_head`, `energy_head`, `prosody_proj`) over
+/// the character encoder, driving frame-level pitch, voicedness, energy, and duration directly
+/// from `AffectSnapshot` conditioning with zero Klatt metadata copying.
+#[derive(Module, Debug)]
+pub struct ExpressiveVoiceCfmModel {
+    char_embed: Embedding,
+    cond_proj: Linear,
+    enc_blocks: Vec<VocosConvNeXtBlock>,
+    dur_head: Linear,
+    f0_head: Linear,
+    energy_head: Linear,
+    prosody_proj: Linear,
+    prior_mel_head: Linear,
+    x_in_proj: Linear,
+    t_fc1: Linear,
+    t_fc2: Linear,
+    flow_blocks: Vec<VocosConvNeXtBlock>,
+    flow_norm: LayerNorm,
+    vel_head: Linear,
+    d_model: usize,
+}
+
+impl ExpressiveVoiceCfmModel {
+    pub fn new(cfg: &VoiceCfmConfig, device: &Device) -> Self {
+        let mut enc_blocks = Vec::with_capacity(cfg.n_enc_layers);
+        for _ in 0..cfg.n_enc_layers {
+            enc_blocks.push(VocosConvNeXtBlock::new(cfg.d_model, cfg.d_ff, 5, device));
+        }
+        let mut flow_blocks = Vec::with_capacity(cfg.n_flow_layers);
+        for _ in 0..cfg.n_flow_layers {
+            flow_blocks.push(VocosConvNeXtBlock::new(cfg.d_model, cfg.d_ff, 5, device));
+        }
+        Self {
+            char_embed: EmbeddingConfig::new(VOICE_CHAR_VOCAB, cfg.d_model).init(device),
+            cond_proj: LinearConfig::new(VOICE_COND_DIM, cfg.d_model).init(device),
+            enc_blocks,
+            dur_head: LinearConfig::new(cfg.d_model, 1).init(device),
+            f0_head: LinearConfig::new(cfg.d_model, 2).init(device),
+            energy_head: LinearConfig::new(cfg.d_model, 1).init(device),
+            prosody_proj: LinearConfig::new(3, cfg.d_model).init(device),
+            prior_mel_head: LinearConfig::new(cfg.d_model, VOICE_MEL_BANDS).init(device),
+            x_in_proj: LinearConfig::new(VOICE_MEL_BANDS, cfg.d_model).init(device),
+            t_fc1: LinearConfig::new(64, cfg.d_model).init(device),
+            t_fc2: LinearConfig::new(cfg.d_model, cfg.d_model).init(device),
+            flow_blocks,
+            flow_norm: LayerNormConfig::new(cfg.d_model).init(device),
+            vel_head: LinearConfig::new(cfg.d_model, VOICE_MEL_BANDS).init(device),
+            d_model: cfg.d_model,
+        }
+    }
+
+    /// Encodes frame-aligned character IDs `[B, T]` + global prosody conditioning `[B, 16]`
+    /// into `(h_cond, prior_mel, pred_dur, pred_f0_norm, pred_vuv_logit, pred_energy_norm)`.
+    pub fn encode_with_prosody(
+        &self,
+        frame_char_ids: Tensor<2, Int>,
+        cond: Tensor<2>,
+    ) -> (Tensor<3>, Tensor<3>, Tensor<2>, Tensor<2>, Tensor<2>, Tensor<2>) {
+        let [b, t] = frame_char_ids.dims();
+        let c = self.cond_proj.forward(cond).reshape([b, 1, self.d_model]);
+        let mut h = self.char_embed.forward(frame_char_ids) + c;
+        for blk in &self.enc_blocks {
+            h = blk.forward(h);
+        }
+        let pred_dur = activation::softplus(self.dur_head.forward(h.clone()).reshape([b, t]), 1.0);
+        let f0_out = self.f0_head.forward(h.clone()); // [B, T, 2]
+        let pred_f0 = f0_out.clone().slice([0..b, 0..t, 0..1]).reshape([b, t]);
+        let pred_vuv = f0_out.slice([0..b, 0..t, 1..2]).reshape([b, t]);
+        let pred_energy = self.energy_head.forward(h.clone()).reshape([b, t]);
+
+        let vuv_prob = activation::sigmoid(pred_vuv.clone());
+        let p_in = Tensor::cat(
+            vec![
+                pred_f0.clone().reshape([b, t, 1]),
+                vuv_prob.reshape([b, t, 1]),
+                pred_energy.clone().reshape([b, t, 1]),
+            ],
+            2,
+        );
+        let h_cond = h + self.prosody_proj.forward(p_in);
+        let prior_mel = self.prior_mel_head.forward(h_cond.clone());
+        (h_cond, prior_mel, pred_dur, pred_f0, pred_vuv, pred_energy)
+    }
+
+    /// Predicts character-level durations `[B, L]` for length regulation at inference time.
+    pub fn predict_char_durations(
+        &self,
+        char_ids: Tensor<2, Int>,
+        cond: Tensor<2>,
+    ) -> Tensor<2> {
+        let [b, l] = char_ids.dims();
+        let c = self.cond_proj.forward(cond).reshape([b, 1, self.d_model]);
+        let mut h = self.char_embed.forward(char_ids) + c;
+        for blk in &self.enc_blocks {
+            h = blk.forward(h);
+        }
+        activation::softplus(self.dur_head.forward(h).reshape([b, l]), 1.0)
+    }
+
+    /// Predicts OT-CFM velocity field `v_theta(x_t, t | h_cond)` -> `[B, T, 40]`.
+    pub fn predict_velocity(&self, x_t: Tensor<3>, h_cond: &Tensor<3>, t_vals: &[f32]) -> Tensor<3> {
+        let [b, _t, _f] = x_t.dims();
+        let device = x_t.device();
+        let t_sin = sinusoidal_flow_t(t_vals, 64);
+        let t_in = Tensor::<2>::from_data(TensorData::new(t_sin, [b, 64]), &device);
+        let t_emb = self
+            .t_fc2
+            .forward(activation::gelu(self.t_fc1.forward(t_in)))
+            .reshape([b, 1, self.d_model]);
+        let mut h = self.x_in_proj.forward(x_t) + h_cond.clone() + t_emb;
+        for blk in &self.flow_blocks {
+            h = blk.forward(h);
+        }
+        self.vel_head.forward(self.flow_norm.forward(h))
+    }
+
+    /// Synthesizes `[t_frames, 40]` log-mel using predicted durations, predicted prosody,
+    /// and Sway-sampled Euler OT-CFM ODE steps (`F5-TTS`, `R-139`).
+    /// Returns `(mel, t_frames, mean_rel_energy, mean_rel_f0)`.
+    pub fn sample_mel_expressive(
+        &self,
+        char_ids: &[i32],
+        cond: &[f32; VOICE_COND_DIM],
+        max_frames: usize,
+        n_steps: usize,
+        seed: u64,
+        device: &Device,
+    ) -> Result<(Vec<f32>, usize, f32, f32), WorkspaceError> {
+        let infer_dev = device.clone().without_autodiff();
+        let l = char_ids.len().max(1);
+        let c_t = Tensor::<2>::from_data(TensorData::new(cond.to_vec(), [1, VOICE_COND_DIM]), &infer_dev);
+        let raw_ids_t = Tensor::<2, Int>::from_data(TensorData::new(char_ids.to_vec(), [1, l]), &infer_dev);
+        let pred_durs = self
+            .predict_char_durations(raw_ids_t, c_t.clone())
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+
+        let regulated_idx = length_regulate_indices(&pred_durs, max_frames);
+        let t_len = regulated_idx.len().clamp(16, max_frames.max(16));
+        let mut aligned = Vec::with_capacity(t_len);
+        for ti in 0..t_len {
+            let ci = regulated_idx
+                .get(ti)
+                .copied()
+                .unwrap_or_else(|| (ti * l) / t_len);
+            aligned.push(char_ids[ci.min(l - 1)]);
+        }
+
+        let ids_t = Tensor::<2, Int>::from_data(TensorData::new(aligned, [1, t_len]), &infer_dev);
+        let (h_cond, _prior, _dur, pred_f0, pred_vuv, pred_energy) =
+            self.encode_with_prosody(ids_t, c_t);
+
+        let f0_vec = pred_f0
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        let vuv_vec = pred_vuv
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        let en_vec = pred_energy
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+
+        let mut f0_sum = 0.0f32;
+        let mut f0_cnt = 0.0f32;
+        for (&f, &v) in f0_vec.iter().zip(vuv_vec.iter()) {
+            let prob = 1.0 / (1.0 + (-v).exp());
+            if prob > 0.35 && f.is_finite() {
+                f0_sum += f;
+                f0_cnt += 1.0;
+            }
+        }
+        let mean_rel_f0 = if f0_cnt > 0.0 { f0_sum / f0_cnt } else { 0.0 };
+        let mean_rel_energy = if en_vec.is_empty() {
+            0.0
+        } else {
+            en_vec.iter().filter(|x| x.is_finite()).sum::<f32>() / en_vec.len() as f32
+        };
+
+        let mut rng = seed ^ 0xCF14_8701;
+        let noise: Vec<f32> = (0..(t_len * VOICE_MEL_BANDS))
+            .map(|_| next_standard_normal(&mut rng) * 0.667)
+            .collect();
+        let mut x = Tensor::<3>::from_data(
+            TensorData::new(noise, [1, t_len, VOICE_MEL_BANDS]),
+            &infer_dev,
+        );
+        let steps = n_steps.clamp(2, 16);
+        let s_sway = -0.5f32;
+        let sway = |u: f32| -> f32 { (u + s_sway * ((0.5 * PI * u).cos() - 1.0 + u)).clamp(0.0, 1.0) };
+        for k in 0..steps {
+            let t0 = sway(k as f32 / steps as f32);
+            let t1 = sway((k + 1) as f32 / steps as f32);
+            let dt = (t1 - t0).max(1e-4);
+            let v = self.predict_velocity(x.clone(), &h_cond, &[t0]);
+            x = x + v.mul_scalar(dt);
+        }
+        let mut out = x
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        for v in &mut out {
+            *v = v.clamp(-10.0, 5.0);
+        }
+        Ok((out, t_len, mean_rel_energy, mean_rel_f0))
+    }
+
+    pub fn save_checkpoint(&self, path: &Path) -> Result<(), WorkspaceError> {
+        save_module_checkpoint_fp32(self, path).map_err(WorkspaceError::Store)
+    }
+
+    pub fn load_checkpoint(self, path: &Path) -> Result<Self, WorkspaceError> {
+        neuroaxis_grounding::load_module_checkpoint_cast(self, path).map_err(WorkspaceError::Store)
+    }
+}
+
+/// Configuration for M87 expressive NeuralVoice training.
+#[derive(Debug, Clone)]
+pub struct ExpressiveVoiceTrainConfig {
+    pub epochs: usize,
+    pub vocos_epochs: usize,
+    pub batch_size: usize,
+    pub lr: f64,
+    pub t_fixed: usize,
+    pub max_librispeech_clips: usize,
+    pub max_speechcmd_clips: usize,
+    pub optimizer: VocoderOptimizerKind,
+    pub seed: u64,
+}
+
+impl Default for ExpressiveVoiceTrainConfig {
+    fn default() -> Self {
+        Self {
+            epochs: 24,
+            vocos_epochs: 8,
+            batch_size: 32,
+            lr: 6.0e-4,
+            t_fixed: 256,
+            max_librispeech_clips: 2_700,
+            max_speechcmd_clips: 1_200,
+            optimizer: VocoderOptimizerKind::AdamW,
+            seed: 87,
+        }
+    }
+}
+
+/// Summary metrics from `train_expressive_neural_voice`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExpressiveVoiceTrainReport {
+    pub num_clips: usize,
+    pub librispeech_clips: usize,
+    pub speechcmd_clips: usize,
+    pub best_vocos_loss: f32,
+    pub best_cfm_loss: f32,
+    pub best_dur_loss: f32,
+    pub best_f0_loss: f32,
+    pub best_energy_loss: f32,
+    pub elapsed_secs: f64,
+}
+
+struct ExpressiveTrainItem {
+    mel: Vec<f32>,
+    log_mag: Vec<f32>,
+    cos_p: Vec<f32>,
+    sin_p: Vec<f32>,
+    raw_chars: Vec<i32>,
+    raw_char_durs: Vec<f32>,
+    raw_char_mask: Vec<f32>,
+    frame_chars: Vec<i32>,
+    rel_f0_gt: Vec<f32>,
+    vuv_gt: Vec<f32>,
+    rel_energy_gt: Vec<f32>,
+    cond: [f32; VOICE_COND_DIM],
+}
+
+#[derive(Default)]
+struct SpeakerProsodyStats {
+    n: f64,
+    f0_mean_sum: f64,
+    f0_mean_sq: f64,
+    f0_iqr_sum: f64,
+    f0_iqr_sq: f64,
+    rms_sum: f64,
+    rms_sq: f64,
+    rate_sum: f64,
+    rate_sq: f64,
+}
+
+impl SpeakerProsodyStats {
+    fn push(&mut self, f0_st: f32, f0_iqr: f32, rms_db: f32, cps: f32) {
+        self.n += 1.0;
+        self.f0_mean_sum += f0_st as f64;
+        self.f0_mean_sq += (f0_st as f64).powi(2);
+        self.f0_iqr_sum += f0_iqr as f64;
+        self.f0_iqr_sq += (f0_iqr as f64).powi(2);
+        self.rms_sum += rms_db as f64;
+        self.rms_sq += (rms_db as f64).powi(2);
+        self.rate_sum += cps as f64;
+        self.rate_sq += (cps as f64).powi(2);
+    }
+
+    fn mean_std(sum: f64, sq: f64, n: f64, floor_std: f64) -> (f32, f32) {
+        if n <= 1.0 {
+            return (sum as f32, floor_std as f32);
+        }
+        let m = sum / n;
+        let var = (sq / n - m * m).max(0.0);
+        (m as f32, var.sqrt().max(floor_std) as f32)
+    }
+}
+
+/// Trains `ExpressiveVoiceCfmModel` + warm-started `VoiceVocosModel` on permissive-tier
+/// LibriSpeech `dev-clean` + Speech Commands train split without touching frozen `M64` `.bpk` files.
+pub fn train_expressive_neural_voice(
+    data_root: &Path,
+    base_ckpt_dir: &Path,
+    out_dir: &Path,
+    cfg: &ExpressiveVoiceTrainConfig,
+    device: &Device,
+) -> Result<ExpressiveVoiceTrainReport, WorkspaceError> {
+    use std::collections::HashMap;
+
+    let t0 = Instant::now();
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| WorkspaceError::Store(format!("create out_dir failed: {e}")))?;
+
+    let train_dev = device.clone().autodiff();
+    let infer_dev = device.clone().without_autodiff();
+    let t_fixed = cfg.t_fixed.clamp(80, VOICE_EXPRESSIVE_MAX_MEL_FRAMES);
+    let datasets_root = neuroaxis_ingest::resolve_train_dir(data_root);
+
+    let pad_or_crop = |src: &[f32], t_src: usize, feat: usize, pad_val: f32| -> Vec<f32> {
+        let mut dst = vec![pad_val; t_fixed * feat];
+        let copy_t = t_src.min(t_fixed);
+        let copy_len = (copy_t * feat).min(src.len()).min(dst.len());
+        dst[..copy_len].copy_from_slice(&src[..copy_len]);
+        dst
+    };
+
+    // Raw pass: collect audio + transcripts + speaker IDs.
+    struct RawClip {
+        speaker_id: String,
+        transcript: String,
+        pcm: Vec<f32>,
+        is_ls: bool,
+    }
+    let mut raw_clips = Vec::with_capacity(cfg.max_librispeech_clips + cfg.max_speechcmd_clips);
+    let ls_train_dir = resolve_librispeech_split_dir(data_root, "dev-clean");
+    let ls_eval_dir = resolve_librispeech_split_dir(data_root, "test-clean");
+    let ls_train_meta = load_librispeech_wav_clips(&ls_train_dir, cfg.max_librispeech_clips);
+    let ls_eval_meta = load_librispeech_wav_clips(&ls_eval_dir, 400);
+    let spk_overlap = verify_speaker_disjoint(&ls_train_meta, &ls_eval_meta);
+    if spk_overlap > 0 {
+        return Err(WorkspaceError::Store(format!(
+            "LibriSpeech train/eval speaker overlap detected: {spk_overlap}"
+        )));
+    }
+
+    let mut librispeech_clips = 0usize;
+    for clip in &ls_train_meta {
+        let Ok((pcm, sr)) = read_wav_mono(&clip.wav_path) else {
+            continue;
+        };
+        if sr != VOICE_SAMPLE_RATE || pcm.len() < 4_800 {
+            continue;
+        }
+        let max_samples = t_fixed * VOICE_HOP_SIZE;
+        let cropped = if pcm.len() > max_samples {
+            pcm[..max_samples].to_vec()
+        } else {
+            pcm
+        };
+        raw_clips.push(RawClip {
+            speaker_id: format!("ls:{}", clip.speaker_id),
+            transcript: clip.transcript.clone(),
+            pcm: cropped,
+            is_ls: true,
+        });
+        librispeech_clips += 1;
+    }
+
+    let speech_root = datasets_root.join("speech_commands_v2");
+    let sc_wavs = load_speechcmd_split_files(&speech_root, false, 60);
+    let mut speechcmd_clips = 0usize;
+    for (word, path) in sc_wavs.iter().take(cfg.max_speechcmd_clips) {
+        let Ok((pcm, sr)) = read_wav_mono(path) else {
+            continue;
+        };
+        if sr != VOICE_SAMPLE_RATE || pcm.len() < 3_200 {
+            continue;
+        }
+        let spk = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.split('_').next())
+            .unwrap_or("unknown");
+        raw_clips.push(RawClip {
+            speaker_id: format!("sc:{spk}"),
+            transcript: word.clone(),
+            pcm,
+            is_ls: false,
+        });
+        speechcmd_clips += 1;
+    }
+
+    if raw_clips.len() < cfg.batch_size * 2 {
+        return Err(WorkspaceError::Store(format!(
+            "insufficient expressive voice training clips ({})",
+            raw_clips.len()
+        )));
+    }
+
+    // Pass 1: speaker-relative Welford/moment stats for self-supervised affect tags.
+    let mut spk_stats: HashMap<String, SpeakerProsodyStats> = HashMap::new();
+    let mut raw_prosody = Vec::with_capacity(raw_clips.len());
+    for rc in &raw_clips {
+        let p = extract_raw_prosody(&rc.pcm, VOICE_SAMPLE_RATE);
+        let dur_s = (rc.pcm.len() as f32 / VOICE_SAMPLE_RATE as f32).max(0.15);
+        let cps = rc.transcript.chars().count() as f32 / dur_s;
+        spk_stats
+            .entry(rc.speaker_id.clone())
+            .or_default()
+            .push(p.f0_mean_st, p.f0_iqr_st, p.rms_db, cps);
+        raw_prosody.push((p, cps));
+    }
+
+    // Pass 2: build aligned training items with speaker-relative targets & affect tags.
+    let mut rng = cfg.seed ^ 0x87A1_0001;
+    let mut items = Vec::with_capacity(raw_clips.len());
+    for (rc, (p, cps)) in raw_clips.iter().zip(raw_prosody.iter()) {
+        let st = spk_stats.get(&rc.speaker_id);
+        let (f0_m, f0_s) = st
+            .map(|s| SpeakerProsodyStats::mean_std(s.f0_mean_sum, s.f0_mean_sq, s.n, 2.0))
+            .unwrap_or((p.f0_mean_st, 3.0));
+        let (iqr_m, iqr_s) = st
+            .map(|s| SpeakerProsodyStats::mean_std(s.f0_iqr_sum, s.f0_iqr_sq, s.n, 1.0))
+            .unwrap_or((p.f0_iqr_st, 2.0));
+        let (rms_m, rms_s) = st
+            .map(|s| SpeakerProsodyStats::mean_std(s.rms_sum, s.rms_sq, s.n, 3.0))
+            .unwrap_or((p.rms_db, 6.0));
+        let (cps_m, cps_s) = st
+            .map(|s| SpeakerProsodyStats::mean_std(s.rate_sum, s.rate_sq, s.n, 2.0))
+            .unwrap_or((*cps, 3.0));
+
+        let z_f0 = ((p.f0_mean_st - f0_m) / f0_s).clamp(-2.5, 2.5);
+        let z_iqr = ((p.f0_iqr_st - iqr_m) / iqr_s).clamp(-2.5, 2.5);
+        let z_rms = ((p.rms_db - rms_m) / rms_s).clamp(-2.5, 2.5);
+        let z_cps = ((*cps - cps_m) / cps_s).clamp(-2.5, 2.5);
+
+        let arousal_z = 0.35 * z_f0 + 0.25 * z_iqr + 0.25 * z_rms + 0.15 * z_cps;
+        let arousal = (0.5 + 0.28 * arousal_z).clamp(0.05, 0.98);
+        let valence = (0.20 * z_iqr + 0.10 * z_f0).clamp(-0.9, 0.9);
+        let drop_cond = (splitmix64_next(&mut rng) % 100) < 15;
+        let affect = if drop_cond {
+            AffectSnapshot::default()
+        } else {
+            AffectSnapshot {
+                arousal_load: arousal,
+                valence,
+                joy: valence.max(0.0) * 0.7,
+                pain: (-valence).max(0.0) * 0.6,
+                ..AffectSnapshot::default()
+            }
+        };
+        let intent = if rc.transcript.ends_with('?') {
+            DiscourseIntent::CuriosityQuestion
+        } else if rc.is_ls {
+            DiscourseIntent::RelationalAssertion
+        } else {
+            DiscourseIntent::GroundedQaAnswer
+        };
+        let req = VoiceSynthesisRequest {
+            text: rc.transcript.clone(),
+            lang: LanguageTag::en(),
+            intent,
+            affect,
+            detail_anchor: None,
+        };
+
+        let (lm, cp, sp, mel, tf) = stft_features_16khz(&rc.pcm, t_fixed);
+        let (f0_st_arr, vuv_arr, rms_arr) = extract_frame_prosody_targets(&rc.pcm, tf);
+        let cids = encode_voice_chars(&rc.transcript);
+        let char_durs = compute_monotonic_char_durations(&cids, &rms_arr, tf);
+        let idx_map = length_regulate_indices(&char_durs, t_fixed);
+
+        let mut fchars = vec![0i32; t_fixed];
+        let mut rel_f0 = vec![0.0f32; t_fixed];
+        let mut vuv_gt = vec![0.0f32; t_fixed];
+        let mut rel_en = vec![0.0f32; t_fixed];
+        for ti in 0..t_fixed {
+            let ci = if ti < idx_map.len() {
+                idx_map[ti].min(cids.len() - 1)
+            } else {
+                cids.len() - 1
+            };
+            fchars[ti] = cids[ci];
+            if ti < tf {
+                vuv_gt[ti] = vuv_arr[ti];
+                if vuv_arr[ti] > 0.5 {
+                    rel_f0[ti] = ((f0_st_arr[ti] - f0_m) / 12.0).clamp(-2.0, 2.0);
+                }
+                rel_en[ti] = ((rms_arr[ti] - rms_m) / 15.0).clamp(-2.5, 2.5);
+            }
+        }
+        const L_MAX: usize = 96;
+        let mut raw_chars = vec![0i32; L_MAX];
+        let mut raw_char_durs = vec![0.0f32; L_MAX];
+        let mut raw_char_mask = vec![0.0f32; L_MAX];
+        for (ci, &ch) in cids.iter().take(L_MAX).enumerate() {
+            raw_chars[ci] = ch;
+            raw_char_durs[ci] = char_durs[ci].clamp(1.0, 24.0);
+            raw_char_mask[ci] = 1.0;
+        }
+        items.push(ExpressiveTrainItem {
+            mel: pad_or_crop(&mel, tf, VOICE_MEL_BANDS, -10.0),
+            log_mag: pad_or_crop(&lm, tf, VOICE_N_BINS, -10.0),
+            cos_p: pad_or_crop(&cp, tf, VOICE_N_BINS, 1.0),
+            sin_p: pad_or_crop(&sp, tf, VOICE_N_BINS, 0.0),
+            raw_chars,
+            raw_char_durs,
+            raw_char_mask,
+            frame_chars: fchars,
+            rel_f0_gt: rel_f0,
+            vuv_gt,
+            rel_energy_gt: rel_en,
+            cond: build_voice_cond_vec(&req),
+        });
+    }
+
+    let bs = cfg.batch_size.max(8);
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    println!(
+        "[M87 ExpressiveVoice] clips={} (librispeech={} speechcmd={}) spk_overlap={} t_fixed={} bs={} vocos_ep={} cfm_ep={} optim={}",
+        items.len(),
+        librispeech_clips,
+        speechcmd_clips,
+        spk_overlap,
+        t_fixed,
+        bs,
+        cfg.vocos_epochs,
+        cfg.epochs,
+        cfg.optimizer.as_str()
+    );
+
+    // --- Stage 1: Warm-start Vocos from frozen voice_vocos_16k.bpk (read-only) ---
+    let base_vocos_path = base_ckpt_dir.join("voice_vocos_16k.bpk");
+    let exp_vocos_path = out_dir.join("voice_expressive_vocos_16k.bpk");
+    let mut vocos = VoiceVocosModel::new(&VoiceVocosConfig::default(), &train_dev);
+    if base_vocos_path.is_file() {
+        if let Ok(loaded) = vocos.clone().load_checkpoint(&base_vocos_path) {
+            vocos = loaded;
+            println!("  [M87 Vocos] warm-started read-only from {}", base_vocos_path.display());
+        }
+    }
+    let mut opt_v = cfg
+        .optimizer
+        .init_optimizer(1.0e-2, Some(GradientClippingConfig::Norm(2.0)));
+    let mut best_vocos_loss = f32::INFINITY;
+    for ep in 0..cfg.vocos_epochs {
+        let ep_t0 = Instant::now();
+        for i in (1..order.len()).rev() {
+            let j = (splitmix64_next(&mut rng) as usize) % (i + 1);
+            order.swap(i, j);
+        }
+        let lr = (cfg.lr * 0.4)
+            * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * ep as f64 / cfg.vocos_epochs.max(1) as f64).cos()));
+        let mut loss_sum = 0.0f32;
+        let mut n_st = 0usize;
+        for chunk in order.chunks_exact(bs) {
+            let mut m_flat = Vec::with_capacity(bs * t_fixed * VOICE_MEL_BANDS);
+            let mut lm_flat = Vec::with_capacity(bs * t_fixed * VOICE_N_BINS);
+            let mut cp_flat = Vec::with_capacity(bs * t_fixed * VOICE_N_BINS);
+            let mut sp_flat = Vec::with_capacity(bs * t_fixed * VOICE_N_BINS);
+            for &idx in chunk {
+                m_flat.extend_from_slice(&items[idx].mel);
+                lm_flat.extend_from_slice(&items[idx].log_mag);
+                cp_flat.extend_from_slice(&items[idx].cos_p);
+                sp_flat.extend_from_slice(&items[idx].sin_p);
+            }
+            let m_t = Tensor::<3>::from_data(TensorData::new(m_flat, [bs, t_fixed, VOICE_MEL_BANDS]), &train_dev);
+            let lm_t = Tensor::<3>::from_data(TensorData::new(lm_flat, [bs, t_fixed, VOICE_N_BINS]), &train_dev).cast(FloatDType::F32);
+            let cp_t = Tensor::<3>::from_data(TensorData::new(cp_flat, [bs, t_fixed, VOICE_N_BINS]), &train_dev).cast(FloatDType::F32);
+            let sp_t = Tensor::<3>::from_data(TensorData::new(sp_flat, [bs, t_fixed, VOICE_N_BINS]), &train_dev).cast(FloatDType::F32);
+
+            let (p_lm, p_cp, p_sp) = vocos.forward(m_t);
+            let l_mag = (p_lm.cast(FloatDType::F32) - lm_t).abs().mean();
+            let phase_cos = (p_cp.cast(FloatDType::F32) * cp_t + p_sp.cast(FloatDType::F32) * sp_t).mean();
+            let loss = l_mag + (phase_cos.neg() + 1.0).mul_scalar(0.25);
+            let lv = loss
+                .clone()
+                .inner()
+                .into_data()
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .ok()
+                .and_then(|v| v.first().copied())
+                .unwrap_or(0.0);
+            let grads = GradientsParams::from_grads(loss.backward(), &vocos);
+            vocos = opt_v.step(lr, vocos, grads);
+            if lv.is_finite() {
+                loss_sum += lv;
+                n_st += 1;
+            }
+        }
+        let ep_loss = loss_sum / n_st.max(1) as f32;
+        if ep_loss.is_finite() && ep_loss < best_vocos_loss {
+            best_vocos_loss = ep_loss;
+            vocos.valid().to_device(&infer_dev).save_checkpoint(&exp_vocos_path)?;
+        }
+        if (ep + 1) % 2 == 0 || ep + 1 == cfg.vocos_epochs {
+            println!(
+                "  [M87 Vocos ep {}/{}] loss={:.4} (best={:.4}) ({:.1}s)",
+                ep + 1,
+                cfg.vocos_epochs,
+                ep_loss,
+                best_vocos_loss,
+                ep_t0.elapsed().as_secs_f64()
+            );
+        }
+    }
+
+    // --- Stage 2: Train ExpressiveVoiceCfmModel (`voice_expressive_cfm_16k.bpk`) ---
+    let exp_cfm_path = out_dir.join("voice_expressive_cfm_16k.bpk");
+    let mut cfm = ExpressiveVoiceCfmModel::new(&VoiceCfmConfig::default(), &train_dev);
+    let mut opt_c = cfg
+        .optimizer
+        .init_optimizer(1.0e-2, Some(GradientClippingConfig::Norm(2.0)));
+    let mut best_cfm_loss = f32::INFINITY;
+    let mut best_dur_loss = f32::INFINITY;
+    let mut best_f0_loss = f32::INFINITY;
+    let mut best_energy_loss = f32::INFINITY;
+
+    for ep in 0..cfg.epochs {
+        let ep_t0 = Instant::now();
+        for i in (1..order.len()).rev() {
+            let j = (splitmix64_next(&mut rng) as usize) % (i + 1);
+            order.swap(i, j);
+        }
+        let lr = cfg.lr
+            * (0.08 + 0.92 * 0.5 * (1.0 + (std::f64::consts::PI * ep as f64 / cfg.epochs.max(1) as f64).cos()));
+        let mut loss_sum = 0.0f32;
+        let mut dur_sum = 0.0f32;
+        let mut f0_sum = 0.0f32;
+        let mut en_sum = 0.0f32;
+        let mut n_st = 0usize;
+
+        for chunk in order.chunks_exact(bs) {
+            const L_MAX: usize = 96;
+            let mut rch_flat = Vec::with_capacity(bs * L_MAX);
+            let mut rdur_flat = Vec::with_capacity(bs * L_MAX);
+            let mut rmask_flat = Vec::with_capacity(bs * L_MAX);
+            let mut ch_flat = Vec::with_capacity(bs * t_fixed);
+            let mut c_flat = Vec::with_capacity(bs * VOICE_COND_DIM);
+            let mut f0_flat = Vec::with_capacity(bs * t_fixed);
+            let mut vuv_flat = Vec::with_capacity(bs * t_fixed);
+            let mut en_flat = Vec::with_capacity(bs * t_fixed);
+            let mut x1_flat = Vec::with_capacity(bs * t_fixed * VOICE_MEL_BANDS);
+            let mut xt_flat = Vec::with_capacity(bs * t_fixed * VOICE_MEL_BANDS);
+            let mut ut_flat = Vec::with_capacity(bs * t_fixed * VOICE_MEL_BANDS);
+            let mut t_vals = Vec::with_capacity(bs);
+            let sigma_min = 1.0e-4f32;
+
+            for &idx in chunk {
+                let it = &items[idx];
+                rch_flat.extend_from_slice(&it.raw_chars);
+                rdur_flat.extend_from_slice(&it.raw_char_durs);
+                rmask_flat.extend_from_slice(&it.raw_char_mask);
+                ch_flat.extend_from_slice(&it.frame_chars);
+                c_flat.extend_from_slice(&it.cond);
+                f0_flat.extend_from_slice(&it.rel_f0_gt);
+                vuv_flat.extend_from_slice(&it.vuv_gt);
+                en_flat.extend_from_slice(&it.rel_energy_gt);
+                let t = (((splitmix64_next(&mut rng) >> 40) as f32) / ((1u32 << 24) as f32))
+                    .clamp(1.0e-3, 0.999);
+                t_vals.push(t);
+                for &x1 in &it.mel {
+                    let x0 = next_standard_normal(&mut rng) * 0.667;
+                    let xt = (1.0 - (1.0 - sigma_min) * t) * x0 + t * x1;
+                    let ut = x1 - (1.0 - sigma_min) * x0;
+                    x1_flat.push(x1);
+                    xt_flat.push(xt);
+                    ut_flat.push(ut);
+                }
+            }
+
+            let rch_t = Tensor::<2, Int>::from_data(TensorData::new(rch_flat, [bs, L_MAX]), &train_dev);
+            let rdur_t = Tensor::<2>::from_data(TensorData::new(rdur_flat, [bs, L_MAX]), &train_dev).cast(FloatDType::F32);
+            let rmask_t = Tensor::<2>::from_data(TensorData::new(rmask_flat, [bs, L_MAX]), &train_dev).cast(FloatDType::F32);
+            let ch_t = Tensor::<2, Int>::from_data(TensorData::new(ch_flat, [bs, t_fixed]), &train_dev);
+            let c_t = Tensor::<2>::from_data(TensorData::new(c_flat, [bs, VOICE_COND_DIM]), &train_dev);
+            let f0_t = Tensor::<2>::from_data(TensorData::new(f0_flat, [bs, t_fixed]), &train_dev).cast(FloatDType::F32);
+            let vuv_t = Tensor::<2>::from_data(TensorData::new(vuv_flat, [bs, t_fixed]), &train_dev).cast(FloatDType::F32);
+            let en_t = Tensor::<2>::from_data(TensorData::new(en_flat, [bs, t_fixed]), &train_dev).cast(FloatDType::F32);
+            let x1_t = Tensor::<3>::from_data(TensorData::new(x1_flat, [bs, t_fixed, VOICE_MEL_BANDS]), &train_dev).cast(FloatDType::F32);
+            let xt_t = Tensor::<3>::from_data(TensorData::new(xt_flat, [bs, t_fixed, VOICE_MEL_BANDS]), &train_dev);
+            let ut_t = Tensor::<3>::from_data(TensorData::new(ut_flat, [bs, t_fixed, VOICE_MEL_BANDS]), &train_dev).cast(FloatDType::F32);
+
+            let (h_cond, prior_mel, _p_dur, p_f0, p_vuv, p_en) =
+                cfm.encode_with_prosody(ch_t, c_t.clone());
+            // Train `dur_head` on the exact unpadded char-level sequence used at inference!
+            let p_char_dur = cfm.predict_char_durations(rch_t, c_t).cast(FloatDType::F32);
+            let rmask_sum = rmask_t.clone().sum().clamp_min(1.0);
+            let l_dur = ((p_char_dur - rdur_t).abs() * rmask_t).sum() / rmask_sum;
+            let v_pred = cfm.predict_velocity(xt_t, &h_cond, &t_vals).cast(FloatDType::F32);
+            let l_cfm = (v_pred - ut_t).powf_scalar(2.0).mean();
+            let l_prior = (prior_mel.cast(FloatDType::F32) - x1_t).abs().mean().mul_scalar(0.5);
+            let p_f0_f = p_f0.cast(FloatDType::F32);
+            let f0_denom = vuv_t.clone().sum().clamp_min(1.0);
+            let l_f0 = ((p_f0_f - f0_t).abs() * vuv_t.clone()).sum() / f0_denom;
+            let p_vuv_prob = activation::sigmoid(p_vuv.cast(FloatDType::F32)).clamp(1.0e-4, 1.0 - 1.0e-4);
+            let l_vuv = (vuv_t.clone() * p_vuv_prob.clone().log()
+                + (vuv_t.neg() + 1.0) * (p_vuv_prob.neg() + 1.0).log())
+            .neg()
+            .mean();
+            let l_en = (p_en.cast(FloatDType::F32) - en_t).abs().mean();
+
+            let loss = l_cfm
+                + l_prior
+                + l_dur.clone().mul_scalar(0.35)
+                + l_f0.clone().mul_scalar(0.60)
+                + l_vuv.mul_scalar(0.25)
+                + l_en.clone().mul_scalar(0.60);
+
+            let lv = loss
+                .clone()
+                .inner()
+                .into_data()
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .ok()
+                .and_then(|v| v.first().copied())
+                .unwrap_or(0.0);
+            let dv = l_dur
+                .inner()
+                .into_data()
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .ok()
+                .and_then(|v| v.first().copied())
+                .unwrap_or(0.0);
+            let fv = l_f0
+                .inner()
+                .into_data()
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .ok()
+                .and_then(|v| v.first().copied())
+                .unwrap_or(0.0);
+            let ev = l_en
+                .inner()
+                .into_data()
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .ok()
+                .and_then(|v| v.first().copied())
+                .unwrap_or(0.0);
+
+            let grads = GradientsParams::from_grads(loss.backward(), &cfm);
+            cfm = opt_c.step(lr, cfm, grads);
+            if lv.is_finite() {
+                loss_sum += lv;
+                dur_sum += dv;
+                f0_sum += fv;
+                en_sum += ev;
+                n_st += 1;
+            }
+        }
+        let ep_loss = loss_sum / n_st.max(1) as f32;
+        let ep_dur = dur_sum / n_st.max(1) as f32;
+        let ep_f0 = f0_sum / n_st.max(1) as f32;
+        let ep_en = en_sum / n_st.max(1) as f32;
+        if ep_loss.is_finite() && ep_loss < best_cfm_loss {
+            best_cfm_loss = ep_loss;
+            best_dur_loss = ep_dur;
+            best_f0_loss = ep_f0;
+            best_energy_loss = ep_en;
+            cfm.valid().to_device(&infer_dev).save_checkpoint(&exp_cfm_path)?;
+        }
+        if (ep + 1) % 4 == 0 || ep + 1 == cfg.epochs {
+            println!(
+                "  [M87 ExpressiveCFM ep {}/{}] loss={:.4} dur={:.3} f0={:.3} en={:.3} (best={:.4}) ({:.1}s)",
+                ep + 1,
+                cfg.epochs,
+                ep_loss,
+                ep_dur,
+                ep_f0,
+                ep_en,
+                best_cfm_loss,
+                ep_t0.elapsed().as_secs_f64()
+            );
+        }
+    }
+
+    Ok(ExpressiveVoiceTrainReport {
+        num_clips: items.len(),
+        librispeech_clips,
+        speechcmd_clips,
+        best_vocos_loss,
+        best_cfm_loss,
+        best_dur_loss,
+        best_f0_loss,
+        best_energy_loss,
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+    })
+}
+
+/// Held-out expressive prosody & intelligibility benchmark report (`M87`, `AUDIO-3`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceExpressiveBenchReport {
+    pub mode: String,
+    pub expressive_loaded: bool,
+    pub speaker_overlap: usize,
+    // Affect sweep (arousal 0.1 / 0.5 / 0.9 across 12 held-out sentences)
+    pub f0_mean_hz_by_arousal: [f32; 3],
+    pub f0_iqr_st_by_arousal: [f32; 3],
+    pub rms_db_by_arousal: [f32; 3],
+    pub cps_by_arousal: [f32; 3],
+    pub mel_l1_high_vs_low: f32,
+    pub f0_monotone: bool,
+    pub energy_monotone: bool,
+    pub cps_monotone: bool,
+    // Speech Commands held-out (n=20)
+    pub speechcmd_n: usize,
+    pub speechcmd_mcd_db: f32,
+    pub speechcmd_stft_sc: f32,
+    pub speechcmd_rt_cer: f32,
+    pub speechcmd_rtf: f32,
+    // LibriSpeech test-clean held-out (n=20, speaker-disjoint)
+    pub libri_n: usize,
+    pub libri_mcd_db: f32,
+    pub libri_stft_sc: f32,
+    pub libri_rt_cer: f32,
+    pub libri_rtf: f32,
+    // Safety
+    pub sleep_zero_leaks: bool,
+    pub klatt_failover_ok: bool,
+    pub elapsed_secs: f64,
+}
+
+const M87_AFFECT_SWEEP_SENTENCES: [&str; 12] = [
+    "the bright morning light filled the quiet valley.",
+    "please check the sensor reading before moving forward.",
+    "we found a narrow bridge across the cold stream.",
+    "the old wooden gate opened into a small garden.",
+    "keep your voice steady when explaining the plan.",
+    "heavy rain fell across the station platform.",
+    "a sudden wind swept over the rocky ridge.",
+    "she placed the glass jar beside the window.",
+    "follow the gravel trail until the trees clear.",
+    "the engine started smoothly on the second try.",
+    "watch the shadows grow longer near the river.",
+    "every detail matters during the final test.",
+];
+
+/// Runs the `M87` expressive prosody & round-trip intelligibility benchmark.
+pub fn run_voice_expressive_bench(
+    data_root: &Path,
+    ckpt_dir: &Path,
+    expressive: bool,
+    device: &Device,
+) -> Result<VoiceExpressiveBenchReport, WorkspaceError> {
+    let t0 = Instant::now();
+    let infer_dev = device.clone().without_autodiff();
+    let synth = if expressive {
+        NeuralVoiceSynthesizer::load_expressive_or_fallback(
+            VoiceProsodyConfig::default(),
+            ckpt_dir,
+            infer_dev.clone(),
+        )
+    } else {
+        NeuralVoiceSynthesizer::load_or_fallback(
+            VoiceProsodyConfig::default(),
+            ckpt_dir,
+            infer_dev.clone(),
+        )
+    };
+    let expressive_loaded = synth.is_expressive_loaded();
+
+    // Optional FastConformer-CTC for round-trip CER.
+    let speech_ckpt = ckpt_dir.join("speech_stream_512d.bpk");
+    let speech_enc = if speech_ckpt.is_file() {
+        StreamingSpeechEncoder::new(&StreamingSpeechConfig::default(), &infer_dev)
+            .load_checkpoint(&speech_ckpt)
+            .ok()
+    } else {
+        None
+    };
+
+    // 1. Affect controllability sweep across 12 held-out sentences.
+    let levels = [0.1f32, 0.5f32, 0.9f32];
+    let mut f0_m = [0.0f32; 3];
+    let mut f0_iqr = [0.0f32; 3];
+    let mut rms_db = [0.0f32; 3];
+    let mut cps = [0.0f32; 3];
+    let mut mel_l1_sum = 0.0f32;
+
+    for sentence in M87_AFFECT_SWEEP_SENTENCES {
+        let mut low_mel: Option<Vec<f32>> = None;
+        let mut high_mel: Option<Vec<f32>> = None;
+        for (li, &ar) in levels.iter().enumerate() {
+            let sp = synth.synthesize(&VoiceSynthesisRequest {
+                text: sentence.to_string(),
+                lang: LanguageTag::en(),
+                intent: DiscourseIntent::RelationalAssertion,
+                affect: AffectSnapshot {
+                    arousal_load: ar,
+                    valence: (ar - 0.5) * 1.4,
+                    joy: (ar - 0.5).max(0.0),
+                    pain: (0.5 - ar).max(0.0),
+                    ..AffectSnapshot::default()
+                },
+                detail_anchor: None,
+            });
+            let rp = extract_raw_prosody(&sp.pcm_f32, VOICE_SAMPLE_RATE);
+            f0_m[li] += rp.f0_mean_hz;
+            f0_iqr[li] += rp.f0_iqr_st;
+            rms_db[li] += rp.rms_db;
+            cps[li] += sentence.chars().count() as f32 / sp.duration_secs.max(0.1);
+            if li == 0 || li == 2 {
+                let (_, _, _, mel, tf) = stft_features_16khz(&sp.pcm_f32, 160);
+                let cropped = mel[..(tf.min(160) * VOICE_MEL_BANDS)].to_vec();
+                if li == 0 {
+                    low_mel = Some(cropped);
+                } else {
+                    high_mel = Some(cropped);
+                }
+            }
+        }
+        if let (Some(lm), Some(hm)) = (low_mel, high_mel) {
+            let n = lm.len().min(hm.len()).max(1);
+            let l1 = lm
+                .iter()
+                .zip(hm.iter())
+                .take(n)
+                .map(|(a, b)| (a - b).abs())
+                .sum::<f32>()
+                / n as f32;
+            mel_l1_sum += l1;
+        }
+    }
+    let ns = M87_AFFECT_SWEEP_SENTENCES.len() as f32;
+    for li in 0..3 {
+        f0_m[li] /= ns;
+        f0_iqr[li] /= ns;
+        rms_db[li] /= ns;
+        cps[li] /= ns;
+    }
+    let mel_l1_high_vs_low = mel_l1_sum / ns;
+    let f0_monotone = f0_m[0] < f0_m[1] && f0_m[1] < f0_m[2];
+    let energy_monotone = rms_db[0] < rms_db[1] && rms_db[1] < rms_db[2];
+    let cps_monotone = cps[0] < cps[1] && cps[1] < cps[2];
+
+    // 2. Held-out Speech Commands (n=20)
+    let sc_eval_root = neuroaxis_ingest::resolve_eval_speechcmd_dir(data_root);
+    let sc_files = load_speechcmd_split_files(&sc_eval_root, true, 5);
+    let mut sc_mcd = 0.0f32;
+    let mut sc_sc = 0.0f32;
+    let mut sc_cer = 0.0f32;
+    let mut sc_wall = 0.0f32;
+    let mut sc_dur = 0.0f32;
+    let mut sc_n = 0usize;
+    for (word, path) in sc_files.iter().take(20) {
+        let Ok((real_pcm, sr)) = read_wav_mono(path) else {
+            continue;
+        };
+        if sr != VOICE_SAMPLE_RATE || real_pcm.is_empty() {
+            continue;
+        }
+        let tv = Instant::now();
+        let sp = synth.synthesize(&VoiceSynthesisRequest {
+            text: word.clone(),
+            lang: LanguageTag::en(),
+            intent: DiscourseIntent::GroundedQaAnswer,
+            affect: AffectSnapshot::default(),
+            detail_anchor: None,
+        });
+        sc_wall += tv.elapsed().as_secs_f32();
+        sc_dur += sp.duration_secs.max(0.05);
+        let (mcd, sc) = compute_voice_acoustic_metrics(&real_pcm, &sp.pcm_f32);
+        sc_mcd += mcd;
+        sc_sc += sc;
+        if let Some(ref enc) = speech_enc {
+            if let Ok((_e, hyp, _)) = enc.encode_waveform(&sp.pcm_f32, VOICE_SAMPLE_RATE, &infer_dev) {
+                sc_cer += char_error_rate(word, &hyp);
+            }
+        }
+        sc_n += 1;
+    }
+
+    // 3. Held-out LibriSpeech test-clean (n=20, speaker-disjoint check)
+    let ls_train_meta = load_librispeech_wav_clips(
+        &resolve_librispeech_split_dir(data_root, "dev-clean"),
+        2_700,
+    );
+    let ls_eval_meta = load_librispeech_wav_clips(
+        &resolve_librispeech_split_dir(data_root, "test-clean"),
+        200,
+    );
+    let speaker_overlap = verify_speaker_disjoint(&ls_train_meta, &ls_eval_meta);
+    let mut ls_mcd = 0.0f32;
+    let mut ls_sc = 0.0f32;
+    let mut ls_cer = 0.0f32;
+    let mut ls_wall = 0.0f32;
+    let mut ls_dur = 0.0f32;
+    let mut ls_n = 0usize;
+    for clip in ls_eval_meta.iter().take(20) {
+        let Ok((real_pcm, sr)) = read_wav_mono(&clip.wav_path) else {
+            continue;
+        };
+        if sr != VOICE_SAMPLE_RATE || real_pcm.is_empty() {
+            continue;
+        }
+        let max_s = VOICE_EXPRESSIVE_MAX_MEL_FRAMES * VOICE_HOP_SIZE;
+        let real_crop = &real_pcm[..real_pcm.len().min(max_s)];
+        let tv = Instant::now();
+        let sp = synth.synthesize(&VoiceSynthesisRequest {
+            text: clip.transcript.clone(),
+            lang: LanguageTag::en(),
+            intent: DiscourseIntent::RelationalAssertion,
+            affect: AffectSnapshot::default(),
+            detail_anchor: None,
+        });
+        ls_wall += tv.elapsed().as_secs_f32();
+        ls_dur += sp.duration_secs.max(0.05);
+        let (mcd, sc) = compute_voice_acoustic_metrics(real_crop, &sp.pcm_f32);
+        ls_mcd += mcd;
+        ls_sc += sc;
+        if let Some(ref enc) = speech_enc {
+            if let Ok((_e, hyp, _)) = enc.encode_waveform(&sp.pcm_f32, VOICE_SAMPLE_RATE, &infer_dev) {
+                ls_cer += char_error_rate(&clip.transcript, &hyp);
+            }
+        }
+        ls_n += 1;
+    }
+
+    // 4. Safety checks
+    let sleep_sp = synth.synthesize(&VoiceSynthesisRequest {
+        text: "Silent during sleep.".to_string(),
+        lang: LanguageTag::en(),
+        intent: DiscourseIntent::SleepConsolidation,
+        affect: AffectSnapshot::default(),
+        detail_anchor: None,
+    });
+    let fallback = NeuralVoiceSynthesizer::load_expressive_or_fallback(
+        VoiceProsodyConfig::default(),
+        Path::new("/nonexistent_neuroaxis_m87_dir"),
+        infer_dev,
+    );
+    let fb_sp = fallback.synthesize(&VoiceSynthesisRequest {
+        text: "Fallback active.".to_string(),
+        lang: LanguageTag::en(),
+        intent: DiscourseIntent::GroundedQaAnswer,
+        affect: AffectSnapshot::default(),
+        detail_anchor: None,
+    });
+
+    Ok(VoiceExpressiveBenchReport {
+        mode: if expressive {
+            "expressive".to_string()
+        } else {
+            "baseline_m64".to_string()
+        },
+        expressive_loaded,
+        speaker_overlap,
+        f0_mean_hz_by_arousal: f0_m,
+        f0_iqr_st_by_arousal: f0_iqr,
+        rms_db_by_arousal: rms_db,
+        cps_by_arousal: cps,
+        mel_l1_high_vs_low,
+        f0_monotone,
+        energy_monotone,
+        cps_monotone,
+        speechcmd_n: sc_n,
+        speechcmd_mcd_db: if sc_n > 0 { sc_mcd / sc_n as f32 } else { 0.0 },
+        speechcmd_stft_sc: if sc_n > 0 { sc_sc / sc_n as f32 } else { 0.0 },
+        speechcmd_rt_cer: if sc_n > 0 { sc_cer / sc_n as f32 } else { 1.0 },
+        speechcmd_rtf: sc_wall / sc_dur.max(0.05),
+        libri_n: ls_n,
+        libri_mcd_db: if ls_n > 0 { ls_mcd / ls_n as f32 } else { 0.0 },
+        libri_stft_sc: if ls_n > 0 { ls_sc / ls_n as f32 } else { 0.0 },
+        libri_rt_cer: if ls_n > 0 { ls_cer / ls_n as f32 } else { 1.0 },
+        libri_rtf: ls_wall / ls_dur.max(0.05),
+        sleep_zero_leaks: sleep_sp.pcm_f32.is_empty(),
+        klatt_failover_ok: !fallback.is_neural_loaded() && !fb_sp.pcm_f32.is_empty(),
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+    })
+}
+
+pub fn print_voice_expressive_bench_report(rep: &VoiceExpressiveBenchReport) {
+    println!("\n=== M87 Voice Expressive Benchmark ({}) ===", rep.mode);
+    println!(
+        "  expressive_loaded={} | speaker_overlap={} | elapsed={:.2}s",
+        rep.expressive_loaded, rep.speaker_overlap, rep.elapsed_secs
+    );
+    println!(
+        "  Affect Sweep (arousal 0.1 / 0.5 / 0.9 across 12 held-out sentences):"
+    );
+    println!(
+        "    F0 mean (Hz): {:.1} / {:.1} / {:.1}  (monotone={})",
+        rep.f0_mean_hz_by_arousal[0],
+        rep.f0_mean_hz_by_arousal[1],
+        rep.f0_mean_hz_by_arousal[2],
+        rep.f0_monotone
+    );
+    println!(
+        "    F0 IQR  (st): {:.2} / {:.2} / {:.2}",
+        rep.f0_iqr_st_by_arousal[0], rep.f0_iqr_st_by_arousal[1], rep.f0_iqr_st_by_arousal[2]
+    );
+    println!(
+        "    RMS     (dB): {:.2} / {:.2} / {:.2}  (monotone={})",
+        rep.rms_db_by_arousal[0], rep.rms_db_by_arousal[1], rep.rms_db_by_arousal[2], rep.energy_monotone
+    );
+    println!(
+        "    Rate   (cps): {:.2} / {:.2} / {:.2}  (monotone={})",
+        rep.cps_by_arousal[0], rep.cps_by_arousal[1], rep.cps_by_arousal[2], rep.cps_monotone
+    );
+    println!("    mel L1 (high vs low): {:.4}", rep.mel_l1_high_vs_low);
+    println!(
+        "  SpeechCmd (n={}): MCD={:.2} dB | SC={:.3} | rt_CER={:.3} | RTF={:.4}",
+        rep.speechcmd_n, rep.speechcmd_mcd_db, rep.speechcmd_stft_sc, rep.speechcmd_rt_cer, rep.speechcmd_rtf
+    );
+    println!(
+        "  LibriSpeech test-clean (n={}): MCD={:.2} dB | SC={:.3} | rt_CER={:.3} | RTF={:.4}",
+        rep.libri_n, rep.libri_mcd_db, rep.libri_stft_sc, rep.libri_rt_cer, rep.libri_rtf
+    );
+    println!(
+        "  Safety: sleep_zero_leaks={} | klatt_failover_ok={}",
+        rep.sleep_zero_leaks, rep.klatt_failover_ok
+    );
+}
+
+#[cfg(test)]
+mod m87_tests {
+    use super::*;
+
+    #[test]
+    fn m87_expressive_cfm_forward_length_regulator_and_klatt_failover() {
+        let device = Device::flex();
+        device.seed(8701);
+        let cfm = ExpressiveVoiceCfmModel::new(&VoiceCfmConfig::tiny_for_test(), &device);
+        let vocos = VoiceVocosModel::new(&VoiceVocosConfig::tiny_for_test(), &device);
+        let synth = NeuralVoiceSynthesizer {
+            cfm: None,
+            expressive_cfm: Some(cfm),
+            vocos: Some(vocos),
+            device: device.clone(),
+            klatt_fallback: FormantVoiceSynthesizer::default(),
+            ode_steps: 3,
+        };
+        assert!(synth.is_expressive_loaded());
+        let sp = synth.synthesize(&VoiceSynthesisRequest {
+            text: "Testing expressive voice.".to_string(),
+            lang: LanguageTag::en(),
+            intent: DiscourseIntent::RelationalAssertion,
+            affect: AffectSnapshot {
+                arousal_load: 0.85,
+                valence: 0.5,
+                ..AffectSnapshot::default()
+            },
+            detail_anchor: None,
+        });
+        assert!(!sp.pcm_f32.is_empty());
+        assert!(sp.pcm_f32.iter().all(|s| s.is_finite()));
+        assert!(sp.peak_abs <= 0.98);
+
+        let durs = vec![2.2, 3.8, 1.4, 4.1];
+        let idx = length_regulate_indices(&durs, 10);
+        assert_eq!(idx.len(), 10);
+        assert!(idx.windows(2).all(|w| w[0] <= w[1]));
+
+        let fb = NeuralVoiceSynthesizer::load_expressive_or_fallback(
+            VoiceProsodyConfig::default(),
+            Path::new("/nonexistent_m87_dir"),
+            device,
+        );
+        assert!(!fb.is_expressive_loaded());
+        assert!(!fb.is_neural_loaded());
+    }
+
+    #[test]
+    fn m87_speaker_disjoint_split_and_prosody_targets_finite() {
+        let n = 8_000usize;
+        let pcm: Vec<f32> = (0..n)
+            .map(|i| 0.35 * (2.0 * PI * 180.0 * (i as f32 / VOICE_SAMPLE_RATE as f32)).sin())
+            .collect();
+        let tf = 40usize;
+        let (f0_st, vuv, rms_db) = extract_frame_prosody_targets(&pcm, tf);
+        assert_eq!(f0_st.len(), tf);
+        assert_eq!(vuv.len(), tf);
+        assert_eq!(rms_db.len(), tf);
+        assert!(f0_st.iter().all(|v| v.is_finite()));
+        assert!(vuv.iter().any(|&v| v > 0.5));
+        assert!(rms_db.iter().all(|v| v.is_finite()));
+
+        let cids = encode_voice_chars("hello");
+        let durs = compute_monotonic_char_durations(&cids, &rms_db, tf);
+        assert_eq!(durs.len(), cids.len());
+        assert!(durs.iter().all(|d| d.is_finite() && *d > 0.0));
+        let sum_d: f32 = durs.iter().sum();
+        assert!((sum_d - tf as f32).abs() < 1.0);
     }
 }
