@@ -65,6 +65,9 @@
 | `M114` | Source-monitored learning from thought & imagination (hypotheses, graduation, skills, gaps) | `BRAIN-7` | Brain |
 | `M115` | Free multi-block `CodeVocoder` (`60M–150M`, `B=8` + `ReMDM` + `M86`) on permissive code scale | `CODE-4` | Code |
 | `M116` | Deliberative `JEPA-2` + `InnerVoice` code design, test-trace debugging & skill graduation | `CODE-5` | Code / Brain |
+| `M117` | Audio dual-stream split (Speech + Environmental `BYOL-A`/`HTS-AT-Tiny`) & VAD/entropy gate | `AUDIO-6` | Audio |
+| `M118` | Text multi-view encoders: `64d` ColBERT late-interaction sense head + sparse byte-trigram RRF | `TEXT-1` | Text / Memory |
+| `M119` | Multi-encoder fusion hygiene (`RMSNorm` + `α_k` gains, branch dropout, `z_shared`/`z_private`) | `BRAIN-8` | Brain / Multimodal |
 
 Numbering is a dependency order **except** that `M66` (pre-existing number) depends on `M67`, and `M91`/`M92`/`M93` depend on `M66`; see the DAG.
 
@@ -95,6 +98,8 @@ flowchart TD
     M82["M82 latent imagination replay"]
     M83["M83 learning-progress exploration"]
     M114["M114 source-monitored learning from thought"]
+    M118["M118 64d ColBERT sense + sparse RRF"]
+    M119["M119 fusion hygiene (RMSNorm, dropout, shared/private)"]
   end
   subgraph C["Code and I/O track"]
     M70["M70 CodeLang registry + ToolchainSpec"]
@@ -110,6 +115,7 @@ flowchart TD
     M87["M87 trained expressive prosody"]
     M88["M88 speaker-conditioned synthesis and imitation"]
     M93["M93 sound imagination"]
+    M117["M117 dual-stream audio + VAD/entropy gate"]
   end
   subgraph D["Data and eval track"]
     M71["M71 ATOMIC2020"]
@@ -151,6 +157,10 @@ flowchart TD
   M86 --> M115
   M115 --> M116
   M114 --> M116
+  M84 --> M117
+  M72 --> M118
+  M117 --> M119
+  M118 --> M119
   M70 --> M85
   M70 --> M86
   M85 --> M86
@@ -460,6 +470,35 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
   - **Objective skill graduation:** only solutions passing the real toolchain + unit tests graduate into reusable `M63` `ProceduralSkillLibrary` entries (`0` unverified code ever graduating).
 - **Verification gate:** Clears pre-registered `Pass@1` / `Pass@3` and debug-recovery gains over blind single-line remasking; `0` unverified solutions graduated into `ProceduralSkillLibrary`; measurable skill-transfer speedup on repeated problem families; `0` frozen core `.bpk` writes; `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
 - **Depends on:** `M114`, `M115` *(builds on `M58b`, `M63`, `M70`, `M86`, `M111`)*. **Cost:** CPU + Light GPU (inference & debugging soak).
+
+### Milestone 117 — Audio Dual-Stream Split (Speech + Environmental) & VAD/Spectral-Entropy Gate *(Planned — `AUDIO-6`)*
+- **Why:** `M84` (`D-084`) empirically proved that forcing one compact `BcResNet` to learn both `FSD50K` environmental audio and `SpeechCmd` hurts `SpeechCmd` (`91.1% -> 80.9%`) while staying flat on `ESC-50` (`55.75%` vs `56.00%`): phonetic speech (`10–20 ms` transients) and environmental texture fight for capacity inside one small tower.
+- **Step 0:** Snapshot frozen `audio_encoder_512d.bpk` (`ESC-50 Fold 5 64.5%`, `SpeechCmd 93.1%`) plus a synthetic overlapping speech+event probe (*"someone said 'stop' while glass broke"*); pre-register pass margins in `docs/JOURNAL.md`.
+- **Scope:**
+  - Keep existing **`FastConformer-CTC` / `BcResNet`** (`SpeechCmd 93.1%`) frozen as **Encoder A (Speech)**.
+  - Add a dedicated compact **`BYOL-A` (`R-273`) or `HTS-AT-Tiny` (`R-274`)** (`~5–10M`) **Encoder B (Environmental)** trained on the verified **`~34.5k` clean permissive `FSD50K` dev clips** (`34,976` CC0/CC-BY clips in `dev.csv` minus `425` Freesound-ID overlaps with `ESC-50`; see `docs/DATA_LICENSES.md` & `D-084`).
+  - Combine streams via a lightweight **VAD / spectral-entropy gate** so simultaneous speech + environmental events activate both streams without interference.
+- **Verification gate:** Zero regression on `SpeechCmd` (`>= 93.1%`); clears pre-registered `ESC-50 Fold 5` Top-1 lift over `64.5%` and simultaneous-event recall on the overlap probe; `0` Freesound-ID overlap with `ESC-50`; `0` frozen `.bpk` writes (`audio_encoder_512d.bpk` kept); `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
+- **Depends on:** `M84` *(done)*. **Cost:** ~1–3 GPU-h (`rocm-dev`), `+~5–10M` params.
+
+### Milestone 118 — Multi-View Text Encoders: `64d` Late-Interaction Sense Head & Sparse Byte-Trigram RRF *(Planned — `TEXT-1`)*
+- **Why:** Single-vector `512d` mean pooling blurs polysemy on `WiC` (`55.5%–57.2%`) and multi-fact `LoCoMo` turns (`R@1 29.5%`, `R@5 51.4%`), while subword tokenization is fragile on exact names, timestamps, and Portuguese morphology.
+- **Step 0:** Record baselines for `WiC dev` (`55.5%–57.2%`), `LoCoMo` (`R@1 29.5%`, `R@5 51.4%`, `Full@5 41.1%`), and `LongMemEval` (`R@5 81.7%`, `n=500`); pre-register margins & latency budgets in `docs/JOURNAL.md`.
+- **Scope:**
+  - **Encoder B (`64d` per-token late-interaction sense head, `R-275` ColBERT):** add a tiny `512 -> 64` projection (`< 2M` params) on top of frozen `ContextualTextEncoder` token states, trained on permissive WordNet + OpenWordNet-PT gloss/context pairs, scored with `MaxSim` and wired into `M102` sense disambiguation.
+  - **Encoder C (sparse byte-trigram / `SPLADE-lite` + RRF fusion, `R-276`):** `< 5 MiB`, deterministic, sub-millisecond on CPU, zero tokenizer fragility on names/timestamps/PT morphology; fuse dense `512d` + `64d` `MaxSim` + sparse byte-trigram rankings via parameter-free **Reciprocal Rank Fusion (RRF)**.
+- **Verification gate:** Clears pre-registered gains on `WiC dev`, `LoCoMo R@1/R@5`, and `LongMemEval R@5` vs dense-only baseline; `< 5 MiB` sparse index, sub-ms CPU scoring; `0` frozen `contextual_text_512d.bpk` writes; `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
+- **Depends on:** `M72` *(done)*, `M102` *(done)*. **Cost:** CPU + Light GPU (`< 2M` params), `< 1h` training.
+
+### Milestone 119 — Multi-Encoder Fusion Hygiene (`RMSNorm` + `α_k`, Branch Dropout & `z_shared`/`z_private`) *(Planned — `BRAIN-8`)*
+- **Why:** As multiple specialized audio (`M117`) and text (`M118`) streams feed the shared `512d` hub, mismatched encoder norms, single-stream dominance, and conflating cross-modal meaning with modality-private detail hurt robustness and alignment.
+- **Step 0:** Measure per-encoder embedding norm ratios, missing-modality degradation, and cross-modal retrieval baselines (`COCO`, `ESC-50`, `WiC`, `LoCoMo`) before adding fusion hygiene; pre-register margins in `docs/JOURNAL.md`.
+- **Scope:**
+  - Apply **per-encoder `RMSNorm` + learnable scalar gain `α_k`** at the adapter boundary before hub fusion.
+  - Apply **branch dropout (`p = 0.15–0.25`)** during adapter training so no single encoder dominates or collapses missing-modality inference.
+  - Factorize **`z_shared`** (cross-modal alignment) from decorrelated **`z_private`** (spatial/phonetic/lexical detail), pairing cleanly with `SIGReg` and `M59` causal factorization.
+- **Verification gate:** Zero regression across `COCO`, `ESC-50`, `SpeechCmd`, `WiC`, and `LoCoMo`; clears pre-registered missing-modality robustness and `z_shared`/`z_private` decorrelation gains; `0` frozen core `.bpk` writes; `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
+- **Depends on:** `M117`, `M118` *(pairs with `M59`)*. **Cost:** CPU + Light GPU (adapter-only training).
 
 ---
 
