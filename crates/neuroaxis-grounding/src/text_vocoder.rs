@@ -2839,7 +2839,12 @@ impl TextVocoder {
                         return !matches!(lc, 'a' | 'i' | 'o' | 'e' | 'é' | 'á' | 'à' | 'y' | 'u' | 'ó');
                     }
                 }
-                false
+                // M106b: Reject detached non-word suffix stubs inside non-trailing holes (e.g. "is ed feline").
+                let low = tr.to_lowercase();
+                matches!(
+                    low.as_str(),
+                    "ed" | "ing" | "ly" | "tion" | "ment" | "ness" | "ão" | "ção"
+                )
             })
             .collect();
 

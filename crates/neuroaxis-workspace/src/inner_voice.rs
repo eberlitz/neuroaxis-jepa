@@ -447,14 +447,18 @@ impl LeveltSelfMonitor {
             " an of ",
             " the of ",
             " is of ",
+            " is ed ",
             " is, ",
             " is in ",
             " is for ",
             " is with ",
             " is about ",
+            " for in ",
+            " for and ",
             " for of ",
             " for are ",
             " for can ",
+            " para em ",
             " to in ",
             " to is ",
             " to not ",
@@ -463,7 +467,6 @@ impl LeveltSelfMonitor {
             " uma de ",
             " um do ",
             " uma da ",
-            " é, ",
             " é de ",
             " é em ",
             " é do ",
@@ -476,6 +479,10 @@ impl LeveltSelfMonitor {
             " eine von ",
         ];
         if BAD_GLUE.iter().any(|p| padded.contains(p)) {
+            return true;
+        }
+        // Reject broken `"é,"` infill while allowing legitimate Portuguese discourse openers (`"isto é,"`).
+        if padded.contains(" é, ") && !padded.contains(" isto é, ") {
             return true;
         }
         // Reject stray unmatched double quotes inside rendered replies.

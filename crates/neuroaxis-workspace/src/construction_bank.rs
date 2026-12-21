@@ -274,7 +274,7 @@ impl EpisodicConstructionBank {
             "Thanks, saving {SLOT_0} as [MASK] {SLOT_1}.");
 
         push!("en_lc_1", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "en",
-            "Using {SLOT_0} for [MASK] {SLOT_1}.");
+            "Using {SLOT_0} as [MASK] {SLOT_1}.");
         push!("en_lc_2", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "en",
             "Got it: {SLOT_0} is [MASK] {SLOT_1}.");
 
@@ -325,7 +325,7 @@ impl EpisodicConstructionBank {
             "Ok, salvo {SLOT_0} como [MASK] {SLOT_1}.");
 
         push!("pt_lc_1", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
-            "Usarei {SLOT_0} para [MASK] {SLOT_1}.");
+            "Usarei {SLOT_0} como [MASK] {SLOT_1}.");
         push!("pt_lc_2", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "pt",
             "Certo: {SLOT_0} é [MASK] {SLOT_1}.");
 
@@ -370,7 +370,7 @@ impl EpisodicConstructionBank {
             "Aprendido: {SLOT_0} es [MASK] {SLOT_1}.");
 
         push!("es_lc_1", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "es",
-            "Usaré {SLOT_0} para [MASK] {SLOT_1}.");
+            "Usaré {SLOT_0} como [MASK] {SLOT_1}.");
         push!("es_lc_2", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "es",
             "Vale: {SLOT_0} es [MASK] {SLOT_1}.");
 
@@ -413,7 +413,7 @@ impl EpisodicConstructionBank {
             "Gelernt: {SLOT_0} ist [MASK] {SLOT_1}.");
 
         push!("de_lc_1", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "de",
-            "Nutze {SLOT_0} für [MASK] {SLOT_1}.");
+            "Nutze {SLOT_0} als [MASK] {SLOT_1}.");
         push!("de_lc_2", DialogueAct::LexicalCorrect, AffectBucket::Neutral, ConfidenceBucket::High, "de",
             "Verstanden: {SLOT_0} ist [MASK] {SLOT_1}.");
 
@@ -989,6 +989,47 @@ impl EpisodicConstructionBank {
                 (s_first_low.to_string(), s_second_low.to_string())
             };
             return Some((slot0, slot1, rel_hint));
+        }
+        None
+    }
+
+    /// Matches an utterance against learned/quarantined user-taught constructions in **any**
+    /// language (`M106b`), enabling automatic language detection in live chat without `/lang`.
+    /// Returns `(lang_code, slot0, slot1, relation_hint)`.
+    pub fn match_learned_construction_any_lang(
+        &self,
+        utterance: &str,
+    ) -> Option<(String, String, String, Option<SemanticRelationKind>)> {
+        let mut langs: Vec<String> = Vec::new();
+        for e in &self.entries {
+            if (e.source == LEARNED_CONSTRUCTION_SOURCE
+                || e.source == USER_TAUGHT_CONSTRUCTION_SOURCE)
+                && !e.template.contains("[MASK]")
+                && e.template.contains("{SLOT_0}")
+                && e.template.contains("{SLOT_1}")
+            {
+                let l = normalize_lang(&e.lang);
+                if !langs.contains(&l) {
+                    langs.push(l);
+                }
+            }
+        }
+        for q in &self.quarantine {
+            if q.provenance == USER_TAUGHT_CONSTRUCTION_SOURCE
+                && !q.template.contains("[MASK]")
+                && q.template.contains("{SLOT_0}")
+                && q.template.contains("{SLOT_1}")
+            {
+                let l = normalize_lang(&q.lang);
+                if !langs.contains(&l) {
+                    langs.push(l);
+                }
+            }
+        }
+        for l in langs {
+            if let Some((s0, s1, rel)) = self.match_learned_construction(&l, utterance) {
+                return Some((l, s0, s1, rel));
+            }
         }
         None
     }

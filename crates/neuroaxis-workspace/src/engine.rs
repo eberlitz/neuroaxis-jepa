@@ -226,6 +226,61 @@ pub struct CognitiveEngine {
     device: Device,
 }
 
+/// Parses natural live-chat bilingual teaching utterances (`M106b`) without requiring `/lang`:
+/// - `"In French, 'chat' means cat."` -> `("fr", "chat", "cat")`
+/// - `"Em francês, 'chat' significa gato."` -> `("fr", "chat", "gato")`
+fn parse_bilingual_translation_teach(text: &str) -> Option<(String, String, String)> {
+    let trimmed = text.trim().trim_end_matches(['.', '!', ';']);
+    let low = trimmed.to_lowercase();
+    let (after_prep, verb_markers): (&str, &[&str]) = if let Some(rest) = low.strip_prefix("in ") {
+        (rest, &[" means ", " translates to ", " = "])
+    } else {
+        let rest = low.strip_prefix("em ")?;
+        (rest, &[" significa ", " traduz para ", " = "])
+    };
+    let (lang_part, body) = if let Some(comma) = after_prep.find(',') {
+        (&after_prep[..comma], after_prep[comma + 1..].trim())
+    } else {
+        let sp = after_prep.find(char::is_whitespace)?;
+        (&after_prep[..sp], after_prep[sp + 1..].trim())
+    };
+    let lang_code = match lang_part.trim() {
+        "fr" | "french" | "francês" | "frances" => "fr",
+        "it" | "italian" | "italiano" => "it",
+        "ja" | "japanese" | "japonês" | "japones" => "ja",
+        "es" | "spanish" | "espanhol" => "es",
+        "de" | "german" | "alemão" | "alemao" => "de",
+        "nl" | "dutch" | "holandês" | "holandes" => "nl",
+        "ru" | "russian" | "russo" => "ru",
+        "zh" | "chinese" | "chinês" | "chines" => "zh",
+        "ko" | "korean" | "coreano" => "ko",
+        "ar" | "arabic" | "árabe" | "arabe" => "ar",
+        "pt" | "portuguese" | "português" | "portugues" => "pt",
+        "en" | "english" | "inglês" | "ingles" => "en",
+        _ => return None,
+    };
+    let strip_q = |s: &str| -> String {
+        s.trim()
+            .trim_matches(|c: char| matches!(c, '\'' | '"' | '“' | '”' | '‘' | '’' | '`'))
+            .trim()
+            .to_string()
+    };
+    for vm in verb_markers {
+        if let Some(pos) = body.find(vm) {
+            let foreign = strip_q(&body[..pos]);
+            let anchor = strip_q(&body[pos + vm.len()..]);
+            if !foreign.is_empty()
+                && !anchor.is_empty()
+                && !foreign.contains('?')
+                && !anchor.contains('?')
+            {
+                return Some((lang_code.to_string(), foreign, anchor));
+            }
+        }
+    }
+    None
+}
+
 impl CognitiveEngine {
     /// Feeds a normalized compute-interoception pressure sample in `[0.0, 1.0]` (`M68`).
     pub fn set_resource_pressure(&mut self, pressure: f32) {
@@ -2843,7 +2898,103 @@ impl CognitiveEngine {
                             _ => None,
                         });
                     }
-                    // M106: Bi-directional comprehension via learned/quarantined user-taught constructions.
+                    // M106b: Natural live-chat bilingual translation teaching (no `/lang` switch needed).
+                    // Supports single-sentence ("In French, 'chat' means cat.") and paired teaching
+                    // ("In French, 'chat' means cat. Un chat est un félin.").
+                    if !is_inner_voice_tick
+                        && !self.corpus_study_mode
+                        && !text.trim_end().ends_with('?')
+                    {
+                        let mut parts = text
+                            .split(['.', '!'])
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if let Some(first_clause) = parts.next() {
+                            if let Some((tgt_code, foreign_word, anchor_word)) =
+                                parse_bilingual_translation_teach(first_clause)
+                            {
+                                let en_tag = LanguageTag::en();
+                                let pt_tag = LanguageTag::pt();
+                                let anchor_cid = self
+                                    .memory
+                                    .resolve_lexeme(lang, &anchor_word)
+                                    .first()
+                                    .map(|&(c, _)| c)
+                                    .or_else(|| {
+                                        self.memory
+                                            .resolve_lexeme(&en_tag, &anchor_word)
+                                            .first()
+                                            .map(|&(c, _)| c)
+                                    })
+                                    .or_else(|| {
+                                        self.memory
+                                            .resolve_lexeme(&pt_tag, &anchor_word)
+                                            .first()
+                                            .map(|&(c, _)| c)
+                                    })
+                                    .map(|c| self.memory.canonical_id(c));
+                                if let Some(cid) = anchor_cid {
+                                    let tgt_lang = LanguageTag::new(&tgt_code);
+                                    self.memory.bind_lexeme_hebbian(
+                                        &foreign_word,
+                                        tgt_lang.clone(),
+                                        cid,
+                                        1.0,
+                                    );
+                                    self.memory.set_canonical_label(
+                                        cid,
+                                        tgt_lang.clone(),
+                                        &foreign_word,
+                                    );
+                                    m97_parsed_act = DialogueAct::Teach;
+                                    // If a second example sentence follows in the same turn, also
+                                    // induce a bi-directional construction under `tgt_lang` (`M106`).
+                                    if let Some(example_sent) = parts.next() {
+                                        let ex_low = example_sent.to_lowercase();
+                                        if let Some((_, obj_cid)) = self
+                                            .memory
+                                            .concept_order()
+                                            .iter()
+                                            .filter_map(|&c| {
+                                                let lbl = self.memory.canonical_label(c, &tgt_lang)?;
+                                                let clean = lbl.replace('_', " ").to_lowercase();
+                                                if clean != foreign_word.to_lowercase()
+                                                    && clean.chars().count() >= 2
+                                                    && ex_low.contains(&clean)
+                                                {
+                                                    Some((clean.len(), c))
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                            .max_by_key(|(len, _)| *len)
+                                        {
+                                            let obj_lbl = self
+                                                .memory
+                                                .label_for(obj_cid, &tgt_lang)
+                                                .replace('_', " ");
+                                            if ex_low.contains(&foreign_word.to_lowercase()) {
+                                                let _ = self.teach_language_utterance(
+                                                    &tgt_lang,
+                                                    &format!("{example_sent}."),
+                                                    &foreign_word,
+                                                    &obj_lbl,
+                                                    SemanticRelationKind::Hypernym,
+                                                );
+                                                m97_claim = Some((
+                                                    cid,
+                                                    SemanticRelationKind::Hypernym,
+                                                    obj_cid,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // M106 / M106b: Bi-directional comprehension via learned/quarantined user-taught
+                    // constructions (first in active `lang`, then auto-detecting across any taught lang).
                     // Strictly requires `obj_surf` to already resolve to a grounded concept so typos never
                     // mint spurious concepts (`0%` mint invariant).
                     if !is_inner_voice_tick
@@ -2852,86 +3003,106 @@ impl CognitiveEngine {
                         && m97_claim.is_none()
                         && !matches!(
                             m97_parsed_act,
-                            DialogueAct::Clarify
-                                | DialogueAct::Query
+                            DialogueAct::Query
                                 | DialogueAct::LexicalCorrect
                                 | DialogueAct::FactualCorrect
                         )
                     {
-                        if let Some((subj_surf, obj_surf, rel_opt)) =
-                            self.construction_bank.match_learned_construction(lang.as_str(), text)
-                        {
-                            let obj_hit = self
-                                .memory
-                                .resolve_lexeme(lang, &obj_surf)
-                                .first()
-                                .map(|&(c, _)| self.memory.canonical_id(c));
-                            if let Some(obj_cid) = obj_hit {
-                                let clean_subj = subj_surf.trim();
-                                let subj_blocked = clean_subj.is_empty()
-                                    || clean_subj.contains('?')
-                                    || self.grammar_rules.is_pronoun_or_interrogative(lang, clean_subj)
-                                    || self.grammar_rules.is_determiner(lang, clean_subj)
-                                    || self.grammar_rules.is_negation_cue(lang, clean_subj)
-                                    || self.grammar_rules.looks_like_question_cue_typo(lang, clean_subj)
-                                    || actions
-                                        .iter()
-                                        .any(|a| matches!(a, CognitiveAction::InduceConcept { .. }));
-                                if !subj_blocked {
-                                    let subj_cid_opt = if let Some(&(c, _)) =
-                                        self.memory.resolve_lexeme(lang, clean_subj).first()
-                                    {
-                                        Some(self.memory.canonical_id(c))
-                                    } else {
-                                        let seed_emb = self
-                                            .memory
-                                            .concept_embedding(obj_cid)
-                                            .map(|e| e.to_vec())
-                                            .unwrap_or_else(|| vec![0.0; self.memory.dim()]);
-                                        self.memory
-                                            .insert_concept(
-                                                neuroaxis_core::SemanticCategory::Unknown,
-                                                PartOfSpeech::Noun,
-                                                None,
-                                                seed_emb,
-                                                None,
+                        let matched = self
+                            .construction_bank
+                            .match_learned_construction(lang.as_str(), text)
+                            .map(|(s, o, r)| (lang.clone(), s, o, r))
+                            .or_else(|| {
+                                self.construction_bank
+                                    .match_learned_construction_any_lang(text)
+                                    .map(|(lc, s, o, r)| (LanguageTag::new(&lc), s, o, r))
+                            });
+                        if let Some((match_lang, subj_surf, obj_surf, rel_opt)) = matched {
+                            let is_auto_cross_lang = match_lang != *lang;
+                            if is_auto_cross_lang || m97_parsed_act != DialogueAct::Clarify {
+                                let obj_hit = self
+                                    .memory
+                                    .resolve_lexeme(&match_lang, &obj_surf)
+                                    .first()
+                                    .map(|&(c, _)| self.memory.canonical_id(c));
+                                if let Some(obj_cid) = obj_hit {
+                                    let clean_subj = subj_surf.trim();
+                                    let has_wrong_lang_induce = !is_auto_cross_lang
+                                        && actions
+                                            .iter()
+                                            .any(|a| matches!(a, CognitiveAction::InduceConcept { .. }));
+                                    let subj_blocked = clean_subj.is_empty()
+                                        || clean_subj.contains('?')
+                                        || self.grammar_rules.is_pronoun_or_interrogative(&match_lang, clean_subj)
+                                        || self.grammar_rules.is_determiner(&match_lang, clean_subj)
+                                        || self.grammar_rules.is_negation_cue(&match_lang, clean_subj)
+                                        || self.grammar_rules.looks_like_question_cue_typo(&match_lang, clean_subj)
+                                        || has_wrong_lang_induce;
+                                    if !subj_blocked {
+                                        if is_auto_cross_lang {
+                                            actions.retain(|a| {
+                                                !matches!(
+                                                    a,
+                                                    CognitiveAction::AskQuestion { .. }
+                                                        | CognitiveAction::InduceConcept { .. }
+                                                )
+                                            });
+                                        }
+                                        let subj_cid_opt = if let Some(&(c, _)) =
+                                            self.memory.resolve_lexeme(&match_lang, clean_subj).first()
+                                        {
+                                            Some(self.memory.canonical_id(c))
+                                        } else {
+                                            let seed_emb = self
+                                                .memory
+                                                .concept_embedding(obj_cid)
+                                                .map(|e| e.to_vec())
+                                                .unwrap_or_else(|| vec![0.0; self.memory.dim()]);
+                                            self.memory
+                                                .insert_concept(
+                                                    neuroaxis_core::SemanticCategory::Unknown,
+                                                    PartOfSpeech::Noun,
+                                                    None,
+                                                    seed_emb,
+                                                    None,
+                                                    self.epoch,
+                                                )
+                                                .ok()
+                                                .inspect(|&minted| {
+                                                    self.memory.bind_lexeme_hebbian(
+                                                        clean_subj,
+                                                        match_lang.clone(),
+                                                        minted,
+                                                        1.0,
+                                                    );
+                                                    self.memory.set_canonical_label(
+                                                        minted,
+                                                        match_lang.clone(),
+                                                        clean_subj,
+                                                    );
+                                                })
+                                        };
+                                        if let Some(subj_cid) = subj_cid_opt {
+                                            let rel = rel_opt.unwrap_or(SemanticRelationKind::Hypernym);
+                                            let revised = self.memory.learn_relation_with_source(
+                                                subj_cid,
+                                                rel,
+                                                obj_cid,
+                                                0.85,
                                                 self.epoch,
-                                            )
-                                            .ok()
-                                            .inspect(|&minted| {
-                                                self.memory.bind_lexeme_hebbian(
-                                                    clean_subj,
-                                                    lang.clone(),
-                                                    minted,
-                                                    1.0,
-                                                );
-                                                self.memory.set_canonical_label(
-                                                    minted,
-                                                    lang.clone(),
-                                                    clean_subj,
-                                                );
-                                            })
-                                    };
-                                    if let Some(subj_cid) = subj_cid_opt {
-                                        let rel = rel_opt.unwrap_or(SemanticRelationKind::Hypernym);
-                                        let revised = self.memory.learn_relation_with_source(
-                                            subj_cid,
-                                            rel,
-                                            obj_cid,
-                                            0.85,
-                                            self.epoch,
-                                            neuroaxis_memory::RelationSource::HumanDirect,
-                                        );
-                                        actions.push(CognitiveAction::LearnRelation {
-                                            subject: subj_cid,
-                                            subject_surface: clean_subj.to_string(),
-                                            relation: rel,
-                                            target: obj_cid,
-                                            target_surface: obj_surf.clone(),
-                                            revised_provisional: revised,
-                                        });
-                                        m97_claim = Some((subj_cid, rel, obj_cid));
-                                        m97_parsed_act = DialogueAct::Teach;
+                                                neuroaxis_memory::RelationSource::HumanDirect,
+                                            );
+                                            actions.push(CognitiveAction::LearnRelation {
+                                                subject: subj_cid,
+                                                subject_surface: clean_subj.to_string(),
+                                                relation: rel,
+                                                target: obj_cid,
+                                                target_surface: obj_surf.clone(),
+                                                revised_provisional: revised,
+                                            });
+                                            m97_claim = Some((subj_cid, rel, obj_cid));
+                                            m97_parsed_act = DialogueAct::Teach;
+                                        }
                                     }
                                 }
                             }
@@ -8759,6 +8930,99 @@ mod tests {
         assert!(
             kl_hits.iter().any(|&(c, _)| c == beach_cid),
             "expected live LanguageSelfLearner pivot to bind kl:'zorbak' -> beach, got {kl_hits:?}"
+        );
+    }
+
+    #[test]
+    fn m106b_live_chat_bilingual_teaching_and_auto_language_comprehension() {
+        let device = Device::flex();
+        let cfg = WorkspaceConfig {
+            dim: 32,
+            ..Default::default()
+        };
+        let model = WorkspaceModel::new(&cfg, &device);
+        let mem = neuroaxis_memory::seed_english_lexicon(cfg.dim);
+        let mut engine = CognitiveEngine::new(model, mem, cfg.clone(), device);
+        let en = LanguageTag::en();
+        let fr = LanguageTag::new("fr");
+        let dim = engine.memory().dim();
+        let cat_id = engine
+            .memory_mut()
+            .insert_concept(
+                SemanticCategory::LivingBeing,
+                PartOfSpeech::Noun,
+                None,
+                neuroaxis_core::deterministic_unit_vec(1061, dim),
+                None,
+                0,
+            )
+            .expect("insert cat");
+        engine
+            .memory_mut()
+            .bind_lexeme_hebbian("cat", en.clone(), cat_id, 1.0);
+        let feline_id = engine
+            .memory_mut()
+            .insert_concept(
+                SemanticCategory::LivingBeing,
+                PartOfSpeech::Noun,
+                None,
+                neuroaxis_core::deterministic_unit_vec(1062, dim),
+                None,
+                0,
+            )
+            .expect("insert feline");
+        engine
+            .memory_mut()
+            .bind_lexeme_hebbian("feline", en.clone(), feline_id, 1.0);
+
+        // 1. Teach French words directly inside EN-tagged chat (no `/lang` switch).
+        let _ = engine
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "In French, 'félin' means feline.".to_string(),
+            })
+            .expect("teach felin");
+        let _ = engine
+            .step(SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "In French, 'chat' means cat. Un chat est un félin.".to_string(),
+            })
+            .expect("teach chat + example");
+        assert!(
+            !engine.memory().resolve_lexeme(&fr, "chat").is_empty(),
+            "expected 'chat' bound under fr"
+        );
+        assert!(
+            !engine.memory().resolve_lexeme(&fr, "félin").is_empty(),
+            "expected 'félin' bound under fr"
+        );
+        assert!(
+            engine
+                .construction_bank()
+                .match_learned_construction("fr", "Un tigre est un félin.")
+                .is_some(),
+            "expected induced French construction in quarantine"
+        );
+
+        // 2. Send an unseen French sentence STILL tagged EN — must auto-detect `fr` & learn relation.
+        let t_auto = engine
+            .step(SensoryInput::Utterance {
+                lang: en,
+                text: "Un tigre est un félin.".to_string(),
+            })
+            .expect("auto fr comprehension");
+        assert!(
+            t_auto.actions.iter().any(|a| matches!(
+                a,
+                CognitiveAction::LearnRelation {
+                    subject_surface,
+                    relation: SemanticRelationKind::Hypernym,
+                    target,
+                    ..
+                } if subject_surface == "tigre" && *target == feline_id
+            )),
+            "expected auto-detected fr LearnRelation(tigre, Hypernym, feline), got {:?}",
+            t_auto.actions
         );
     }
 
