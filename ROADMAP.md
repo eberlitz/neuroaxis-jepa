@@ -63,6 +63,8 @@
 | `M96` | *(optional)* CTC vs TDT head ablation | `IO-1` | Audio / I/O |
 | `M113` | Selective re-entrant Mind's Eye/Ear monitor & read-only mental sketchpad | `BRAIN-6` | Vision / Audio |
 | `M114` | Source-monitored learning from thought & imagination (hypotheses, graduation, skills, gaps) | `BRAIN-7` | Brain |
+| `M115` | Free multi-block `CodeVocoder` (`60M–150M`, `B=8` + `ReMDM` + `M86`) on permissive code scale | `CODE-4` | Code |
+| `M116` | Deliberative `JEPA-2` + `InnerVoice` code design, test-trace debugging & skill graduation | `CODE-5` | Code / Brain |
 
 Numbering is a dependency order **except** that `M66` (pre-existing number) depends on `M67`, and `M91`/`M92`/`M93` depend on `M66`; see the DAG.
 
@@ -99,6 +101,8 @@ flowchart TD
     M85["M85 polyglot CodeVocoder data"]
     M86["M86 localized remask (CDC-style)"]
     M96["M96 CTC vs TDT (optional)"]
+    M115["M115 free multi-block CodeVocoder (60M-150M permissive)"]
+    M116["M116 JEPA-2 + InnerVoice code design & test-trace debug"]
   end
   subgraph A["Audio track"]
     M79["M79 speaker identity memory"]
@@ -143,6 +147,10 @@ flowchart TD
   M67 --> M114
   M82 --> M114
   M113 --> M114
+  M85 --> M115
+  M86 --> M115
+  M115 --> M116
+  M114 --> M116
   M70 --> M85
   M70 --> M86
   M85 --> M86
@@ -430,6 +438,26 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
   4. **Learning *What You Don't Know* (`GoalKind::EpistemicGap`):** Persist dead-ends/missing links discovered during silent thinking as `GoalKind::EpistemicGap` (`reasoning.rs`), steering attention, `M108`/`M109` curiosity questions, and `M63` active experiments.
 - **Verification gate:** All 4 thought-learning channels clear pre-registered Step-0 gains; unverified hypotheses retract cleanly under `M37` AGM; `0` imagined frames/thoughts ever enter raw witnessed `EpisodicTrace` (`M67` `1,000`-epoch quarantine & false-memory test PASS); `0` model collapse (`R-075`); `0` frozen `.bpk` writes; `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
 - **Depends on:** `M67` *(done)*, `M63` *(done)*, `M82`, `M113` *(pairs with `M109`/`M111`)*. **Cost:** CPU only, zero new `.bpk` weights.
+
+### Milestone 115 — Free Multi-Block `CodeVocoder` on Permissive Code Scale *(Planned — `CODE-4`)*
+- **Why:** `CodeVocoder` (`19.5M`, `97.1%` `Pass@1` on `bench m85`) is currently a single-hole expression/body filler trained mostly on procedural templates + `91` Rosetta Code snippets (`GFDL-1.2` research tier). Scaling to free multi-block generation on real permissive code mirrors `M110`'s prose upgrade while keeping codebase conventions and solved patterns in `AssociativeMemory` / `ProceduralSkillLibrary`.
+- **Step 0:** Snapshot `M85` `bench m85` (`97.1%`), `demo code-synth` (`12/12`), and add a held-out multi-function / from-scratch synthesis benchmark (strictly deduped against HumanEval/MultiPL-E & `bench m85`); pre-register pass margins in `docs/JOURNAL.md`.
+- **Scope:**
+  - Scale `CodeVocoder` to **`~60M–150M` free multi-block `BD3-LM`** (`B=8` + `ReMDM` `R-254` + `M86` `tree-sitter` localized remasking `R-176`/`R-223` + `p_uncond = 0.12` CFG `R-267`) retiring rigid single-hole template requirements (`compile_ast_template_with_spec`) for multi-function/file synthesis.
+  - Train on **`~30M–100M` tokens of permissive (`MIT`/`Apache-2.0`/`BSD`) code** (`The Stack v2` permissive subset per `docs/DATA_LICENSES.md`, strict eval dedup, zero Rosetta Code `GFDL-1.2` in the permissive checkpoint).
+  - Keep **Plane-3 copy pointers** for exact API/symbol/variable names across blocks.
+- **Verification gate:** Preserves `demo code-synth 12/12 (100.0%)` and `bench m85 >= 97.1%`; clears pre-registered from-scratch multi-block `Pass@1` gain over `M85` (`19.5M`); `0` eval leakage; `0` frozen non-code `.bpk` writes; `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
+- **Depends on:** `M85` *(done)*, `M86` *(done)*. **Cost:** Heavy GPU (`rocm-dev` BF16).
+
+### Milestone 116 — Deliberative `JEPA-2` + `InnerVoice` Code Design, Test-Trace Debugging & Objective Skill Graduation *(Planned — `CODE-5`)*
+- **Why:** Unlike prose or imagined media, code has an **objective external oracle** (`SandboxedCodeVerifier`: compiler + unit tests). Today failures blindly auto-mask one failing line; human coding runs a bounded design-and-diagnosis thought chain before editing.
+- **Step 0:** Build a held-out multi-step logic-bug / from-scratch coding probe where single-line auto-masking fails (`expected 12, got 8` semantic bugs); record baseline `Pass@1` / `Pass@3` and skill-transfer speedup; pre-register margins in `docs/JOURNAL.md`.
+- **Scope:**
+  - Wire a bounded **`JEPA-2` (`16` slots) + `InnerVoice` (`M111`) design trajectory** (`requirement → data structure & edge cases → helper outline → incremental multi-block emission via M115`).
+  - **Causal test-trace debugging loop:** feed failing `SandboxedCodeVerifier` compiler diagnostics and unit-test diffs back into `JEPA-2` + `InnerVoice` to stage a `ThoughtHypothesis` (`M114`) diagnosing *why* the logic failed before targeted multi-block re-generation + `M86` localized remask.
+  - **Objective skill graduation:** only solutions passing the real toolchain + unit tests graduate into reusable `M63` `ProceduralSkillLibrary` entries (`0` unverified code ever graduating).
+- **Verification gate:** Clears pre-registered `Pass@1` / `Pass@3` and debug-recovery gains over blind single-line remasking; `0` unverified solutions graduated into `ProceduralSkillLibrary`; measurable skill-transfer speedup on repeated problem families; `0` frozen core `.bpk` writes; `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
+- **Depends on:** `M114`, `M115` *(builds on `M58b`, `M63`, `M70`, `M86`, `M111`)*. **Cost:** CPU + Light GPU (inference & debugging soak).
 
 ---
 
