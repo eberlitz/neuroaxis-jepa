@@ -1013,6 +1013,7 @@ mod tests {
             azimuth_est: 0.0,
             fine_log_mel: mel,
             pcm_snippet: Vec::new(),
+            speaker_embedding: None,
             epoch: 1,
         };
 

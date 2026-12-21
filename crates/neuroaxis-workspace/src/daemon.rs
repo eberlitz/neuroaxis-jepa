@@ -1871,6 +1871,7 @@ fn run_scheduler_loop(
                                     azimuth_est: 0.0,
                                     fine_log_mel,
                                     pcm_snippet,
+                                    speaker_embedding: None,
                                     epoch: 0,
                                 }
                             });

@@ -2903,7 +2903,9 @@ pub(crate) fn run_train_speech_stream_cli(args: &[String]) -> Result<(), String>
 pub(crate) fn run_train_neural_voice_cli(args: &[String]) -> Result<(), String> {
     let mut cfg = neuroaxis_workspace::NeuralVoiceTrainConfig::default();
     let mut exp_cfg = neuroaxis_workspace::ExpressiveVoiceTrainConfig::default();
+    let mut spk_cfg = neuroaxis_workspace::SpeakerVoiceTrainConfig::default();
     let mut expressive = false;
+    let mut speaker = false;
     let mut out_dir: Option<PathBuf> = None;
     let mut data_root = default_data_root();
     let mut use_bf16 = false;
@@ -2911,6 +2913,13 @@ pub(crate) fn run_train_neural_voice_cli(args: &[String]) -> Result<(), String> 
     while i < args.len() {
         match args[i].as_str() {
             "--expressive" => expressive = true,
+            "--speaker" => speaker = true,
+            "--speaker-dropout" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    spk_cfg.speaker_dropout = v.parse().map_err(|_| format!("invalid --speaker-dropout '{v}'"))?;
+                }
+            }
             "--out-dir" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -2926,7 +2935,9 @@ pub(crate) fn run_train_neural_voice_cli(args: &[String]) -> Result<(), String> 
             "--max-librispeech" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
-                    exp_cfg.max_librispeech_clips = v.parse().map_err(|_| format!("invalid --max-librispeech '{v}'"))?;
+                    let n: usize = v.parse().map_err(|_| format!("invalid --max-librispeech '{v}'"))?;
+                    exp_cfg.max_librispeech_clips = n;
+                    spk_cfg.max_librispeech_clips = n;
                 }
             }
             "--max-speechcmd" => {
@@ -2935,6 +2946,7 @@ pub(crate) fn run_train_neural_voice_cli(args: &[String]) -> Result<(), String> 
                     let n: usize = v.parse().map_err(|_| format!("invalid --max-speechcmd '{v}'"))?;
                     cfg.max_speechcmd_clips = n;
                     exp_cfg.max_speechcmd_clips = n;
+                    spk_cfg.max_speechcmd_clips = n;
                 }
             }
             "--seed" => {
@@ -2943,6 +2955,7 @@ pub(crate) fn run_train_neural_voice_cli(args: &[String]) -> Result<(), String> 
                     let s: u64 = v.parse().map_err(|_| format!("invalid --seed '{v}'"))?;
                     cfg.seed = s;
                     exp_cfg.seed = s;
+                    spk_cfg.seed = s;
                 }
             }
             "--epochs" => {
@@ -2951,6 +2964,7 @@ pub(crate) fn run_train_neural_voice_cli(args: &[String]) -> Result<(), String> 
                     let e: usize = v.parse().map_err(|_| format!("invalid --epochs '{v}'"))?;
                     cfg.epochs = e;
                     exp_cfg.epochs = e;
+                    spk_cfg.epochs = e;
                 }
             }
             "--batch-size" => {
@@ -2959,6 +2973,7 @@ pub(crate) fn run_train_neural_voice_cli(args: &[String]) -> Result<(), String> 
                     let b: usize = v.parse().map_err(|_| format!("invalid --batch-size '{v}'"))?;
                     cfg.batch_size = b;
                     exp_cfg.batch_size = b;
+                    spk_cfg.batch_size = b;
                 }
             }
             "--lr" => {
@@ -2967,6 +2982,7 @@ pub(crate) fn run_train_neural_voice_cli(args: &[String]) -> Result<(), String> 
                     let lr: f64 = v.parse().map_err(|_| format!("invalid --lr '{v}'"))?;
                     cfg.lr = lr;
                     exp_cfg.lr = lr;
+                    spk_cfg.lr = lr;
                 }
             }
             "--bf16" => use_bf16 = true,
@@ -2976,6 +2992,7 @@ pub(crate) fn run_train_neural_voice_cli(args: &[String]) -> Result<(), String> 
                     let opt = neuroaxis_grounding::VocoderOptimizerKind::parse_name(v)?;
                     cfg.optimizer = opt;
                     exp_cfg.optimizer = opt;
+                    spk_cfg.optimizer = opt;
                 }
             }
             "--data-root" => {
@@ -2995,6 +3012,39 @@ pub(crate) fn run_train_neural_voice_cli(args: &[String]) -> Result<(), String> 
         false,
     )?;
     let ckpt_dir = data_root.join("checkpoints");
+    if speaker {
+        let target_out = out_dir.unwrap_or_else(|| ckpt_dir.clone());
+        println!(
+            "=== M88: Training Speaker-Conditioned NeuralVoice (FiLM + dropout={:.2}, dtype={dtype_label}, optim={}, epochs={}, bs={}, lr={:.2e}) on {:?} ===",
+            spk_cfg.speaker_dropout,
+            spk_cfg.optimizer.as_str(),
+            spk_cfg.epochs,
+            spk_cfg.batch_size,
+            spk_cfg.lr,
+            device
+        );
+        let rep = neuroaxis_workspace::train_speaker_neural_voice(
+            &data_root,
+            &ckpt_dir,
+            &target_out,
+            &spk_cfg,
+            &device,
+        )
+        .map_err(|e| format!("train-neural-voice --speaker failed: {e}"))?;
+        println!(
+            "\nSummary [M88 SpeakerVoiceCFM]: clips={} (ls={} sc={}) overlap={} | cfm={:.4} dur={:.3} f0={:.3} en={:.3} ({:.1}s)",
+            rep.num_clips,
+            rep.librispeech_clips,
+            rep.speechcmd_clips,
+            rep.speaker_overlap,
+            rep.best_cfm_loss,
+            rep.best_dur_loss,
+            rep.best_f0_loss,
+            rep.best_energy_loss,
+            rep.elapsed_secs
+        );
+        return Ok(());
+    }
     if expressive {
         let target_out = out_dir.unwrap_or_else(|| ckpt_dir.clone());
         println!(

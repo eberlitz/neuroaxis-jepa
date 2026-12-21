@@ -25,7 +25,10 @@ pub use speaker::{
     SpeakerMatchResult, SpeakerMemory, SpeakerMemoryConfig, SpeakerProsodyBaseline,
     SpeakerPrototype, compute_eer,
 };
-pub use tom::{AgentBeliefEntry, EpistemicWorldSnapshot, EpistemicWorldState, WorldTruthEntry};
+pub use tom::{
+    AgentBeliefEntry, EpistemicWorldSnapshot, EpistemicWorldState, VoiceImitationConsent,
+    WorldTruthEntry,
+};
 
 use neuroaxis_core::{
     CategoryId, ConceptId, ConceptNode, EmergentCategory, EpisodeRoles, LanguageTag, ModalityId,

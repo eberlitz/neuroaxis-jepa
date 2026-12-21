@@ -23,16 +23,18 @@ use burn::nn::{
 use burn::optim::GradientsParams;
 use burn::prelude::*;
 use burn::tensor::{FloatDType, Int, TensorData, activation};
-use neuroaxis_core::{AffectSnapshot, LanguageTag};
+use neuroaxis_core::{AffectSnapshot, ConceptId, LanguageTag, cosine_similarity};
 use neuroaxis_grounding::{VocoderOptimizerKind, save_module_checkpoint_fp32};
 use neuroaxis_ingest::{
     load_librispeech_wav_clips, resolve_librispeech_split_dir, verify_speaker_disjoint,
 };
+use neuroaxis_memory::EpistemicWorldState;
 use serde::{Deserialize, Serialize};
 
 use crate::model::WorkspaceError;
 use crate::perceptual::{hz_to_mel, mel_to_hz, read_wav_mono};
 use crate::prosody::{extract_raw_prosody, hz_to_semitones, yin_frame_f0};
+use crate::speaker_encoder::{SpeakerEncoder, SpeakerEncoderConfig};
 use crate::speech_decoder::DiscourseIntent;
 use crate::speech_stream::{
     M64_SPEECH_HOLDOUT_PHRASES, StreamingSpeechConfig, StreamingSpeechEncoder, char_error_rate,
@@ -670,6 +672,7 @@ impl VoiceCfmModel {
 pub struct NeuralVoiceSynthesizer {
     cfm: Option<VoiceCfmModel>,
     expressive_cfm: Option<ExpressiveVoiceCfmModel>,
+    speaker_cfm: Option<SpeakerVoiceCfmModel>,
     vocos: Option<VoiceVocosModel>,
     device: Device,
     klatt_fallback: FormantVoiceSynthesizer,
@@ -682,6 +685,7 @@ impl NeuralVoiceSynthesizer {
         Self {
             cfm: None,
             expressive_cfm: None,
+            speaker_cfm: None,
             vocos: None,
             device: Device::flex(),
             klatt_fallback: FormantVoiceSynthesizer::new(cfg),
@@ -704,6 +708,7 @@ impl NeuralVoiceSynthesizer {
                 return Self {
                     cfm: Some(cfm),
                     expressive_cfm: None,
+                    speaker_cfm: None,
                     vocos: Some(vocos),
                     device: infer_dev,
                     klatt_fallback: FormantVoiceSynthesizer::new(cfg),
@@ -739,6 +744,7 @@ impl NeuralVoiceSynthesizer {
                 return Self {
                     cfm: None,
                     expressive_cfm: Some(exp_cfm),
+                    speaker_cfm: None,
                     vocos: Some(vocos),
                     device: infer_dev,
                     klatt_fallback: FormantVoiceSynthesizer::new(cfg),
@@ -749,12 +755,82 @@ impl NeuralVoiceSynthesizer {
         Self::load_or_fallback(cfg, ckpt_dir, infer_dev)
     }
 
+    /// Attempts to load `voice_speaker_cfm_16k.bpk` and `voice_expressive_vocos_16k.bpk`
+    /// (falling back to `voice_vocos_16k.bpk`, then expressive, then base M64, then Klatt).
+    pub fn load_speaker_or_fallback(
+        cfg: VoiceProsodyConfig,
+        ckpt_dir: &Path,
+        device: Device,
+    ) -> Self {
+        let infer_dev = device.without_autodiff();
+        let spk_cfm_path = ckpt_dir.join("voice_speaker_cfm_16k.bpk");
+        let exp_vocos_path = ckpt_dir.join("voice_expressive_vocos_16k.bpk");
+        let base_vocos_path = ckpt_dir.join("voice_vocos_16k.bpk");
+        let vocos_path = if exp_vocos_path.is_file() {
+            exp_vocos_path
+        } else {
+            base_vocos_path
+        };
+        if spk_cfm_path.is_file() && vocos_path.is_file() {
+            let cfm_res = SpeakerVoiceCfmModel::new(&VoiceCfmConfig::default(), &infer_dev)
+                .load_checkpoint(&spk_cfm_path);
+            let vocos_res = VoiceVocosModel::new(&VoiceVocosConfig::default(), &infer_dev)
+                .load_checkpoint(&vocos_path);
+            if let (Ok(spk_cfm), Ok(vocos)) = (cfm_res, vocos_res) {
+                return Self {
+                    cfm: None,
+                    expressive_cfm: None,
+                    speaker_cfm: Some(spk_cfm),
+                    vocos: Some(vocos),
+                    device: infer_dev,
+                    klatt_fallback: FormantVoiceSynthesizer::new(cfg),
+                    ode_steps: 6,
+                };
+            }
+        }
+        Self::load_expressive_or_fallback(cfg, ckpt_dir, infer_dev)
+    }
+
     pub fn is_neural_loaded(&self) -> bool {
-        (self.cfm.is_some() || self.expressive_cfm.is_some()) && self.vocos.is_some()
+        (self.cfm.is_some() || self.expressive_cfm.is_some() || self.speaker_cfm.is_some())
+            && self.vocos.is_some()
     }
 
     pub fn is_expressive_loaded(&self) -> bool {
         self.expressive_cfm.is_some() && self.vocos.is_some()
+    }
+
+    pub fn is_speaker_loaded(&self) -> bool {
+        self.speaker_cfm.is_some() && self.vocos.is_some()
+    }
+
+    /// Synthesizes speech with ToM consent enforcement for [`DiscourseIntent::ConsentedImitation`] (`M88`).
+    /// Refuses imitation unless `tom` contains a recorded `granted == true` consent for `target_speaker_id`.
+    pub fn synthesize_with_consent_policy(
+        &self,
+        req: &VoiceSynthesisRequest,
+        target_speaker_id: Option<ConceptId>,
+        tom: &EpistemicWorldState,
+    ) -> Result<ConsentedSynthesisOutcome, VoiceImitationPolicyError> {
+        let mut disclosure_watermarked = false;
+        if matches!(req.intent, DiscourseIntent::ConsentedImitation) {
+            let sid = target_speaker_id.ok_or(VoiceImitationPolicyError::MissingSpeakerTarget)?;
+            let consent = tom
+                .voice_imitation_consent(sid)
+                .ok_or(VoiceImitationPolicyError::ConsentMissing(sid))?;
+            if !consent.granted {
+                return Err(VoiceImitationPolicyError::ConsentRevoked(sid));
+            }
+            disclosure_watermarked = consent.disclosure_required;
+        }
+        let mut speech = self.synthesize(req);
+        if disclosure_watermarked && !speech.pcm_f32.is_empty() {
+            apply_imitation_watermark(&mut speech.pcm_f32);
+        }
+        Ok(ConsentedSynthesisOutcome {
+            speech,
+            disclosure_watermarked,
+        })
     }
 
     pub fn klatt_config(&self) -> &VoiceProsodyConfig {
@@ -779,6 +855,77 @@ impl NeuralVoiceSynthesizer {
         let mut seed = 0x6403u64;
         for &c in &char_ids {
             seed = seed.wrapping_mul(131).wrapping_add(c as u64);
+        }
+
+        if let Some(spk_cfm) = &self.speaker_cfm {
+            let mut spk_vec = [0.0f32; SPEAKER_VOICE_EMBED_DIM];
+            if let Some(emb) = req
+                .detail_anchor
+                .as_ref()
+                .and_then(|d| d.speaker_embedding.as_deref())
+            {
+                let n = emb.len().min(SPEAKER_VOICE_EMBED_DIM);
+                spk_vec[..n].copy_from_slice(&emb[..n]);
+            }
+            let Ok((mel, t_frames, mean_rel_energy, mean_rel_f0_norm)) = spk_cfm
+                .sample_mel_speaker(
+                    &char_ids,
+                    &cond,
+                    &spk_vec,
+                    VOICE_EXPRESSIVE_MAX_MEL_FRAMES,
+                    self.ode_steps,
+                    seed,
+                    &self.device,
+                )
+            else {
+                return klatt_ref;
+            };
+            let Ok(mut pcm) = vocos.vocode_mel_to_pcm(&mel, t_frames, &self.device) else {
+                return klatt_ref;
+            };
+            if pcm.is_empty() || !pcm.iter().all(|s| s.is_finite()) {
+                return klatt_ref;
+            }
+            let raw_peak = pcm.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+            if raw_peak < 1e-4 {
+                return klatt_ref;
+            }
+            let energy_gain = (0.48 + 0.30 * mean_rel_energy).clamp(0.18, 0.92);
+            let target_peak = (energy_gain * self.klatt_fallback.config().max_peak.min(0.95))
+                .clamp(0.18, 0.92);
+            let scale = target_peak / raw_peak;
+            let mut peak_abs = 0.0f32;
+            for s in &mut pcm {
+                let v = (*s * scale).tanh() * target_peak;
+                *s = v;
+                peak_abs = peak_abs.max(v.abs());
+            }
+            let duration_secs = pcm.len() as f32 / VOICE_SAMPLE_RATE as f32;
+            let (measured_mean_f0, measured_term_f0) =
+                estimate_mean_and_terminal_f0(&pcm, VOICE_SAMPLE_RATE);
+            let mean_f0_hz = if measured_mean_f0 > 0.0 {
+                measured_mean_f0
+            } else {
+                (160.0 * 2.0f32.powf(mean_rel_f0_norm)).clamp(65.0, 500.0)
+            };
+            let terminal_f0_hz = if measured_term_f0 > 0.0 {
+                measured_term_f0
+            } else {
+                mean_f0_hz
+            };
+            let nominal_dur = (char_ids.len() as f32) * 0.052;
+            let speaking_rate_scale = (nominal_dur / duration_secs.max(0.05)).clamp(0.4, 2.5);
+            return SynthesizedSpeech {
+                sample_rate: VOICE_SAMPLE_RATE,
+                pcm_f32: pcm,
+                duration_secs,
+                mean_f0_hz,
+                terminal_f0_hz,
+                speaking_rate_scale,
+                peak_abs,
+                formant_shift_ratio: 1.0,
+                phoneme_count: char_ids.len(),
+            };
         }
 
         if let Some(exp_cfm) = &self.expressive_cfm {
@@ -1283,6 +1430,7 @@ mod tests {
         let synth = NeuralVoiceSynthesizer {
             cfm: Some(cfm),
             expressive_cfm: None,
+            speaker_cfm: None,
             vocos: Some(vocos),
             device: device.clone(),
             klatt_fallback: FormantVoiceSynthesizer::default(),
@@ -2628,6 +2776,7 @@ mod m87_tests {
         let synth = NeuralVoiceSynthesizer {
             cfm: None,
             expressive_cfm: Some(cfm),
+            speaker_cfm: None,
             vocos: Some(vocos),
             device: device.clone(),
             klatt_fallback: FormantVoiceSynthesizer::default(),
@@ -2684,5 +2833,1145 @@ mod m87_tests {
         assert!(durs.iter().all(|d| d.is_finite() && *d > 0.0));
         let sum_d: f32 = durs.iter().sum();
         assert!((sum_d - tf as f32).abs() < 1.0);
+    }
+}
+
+// =============================================================================
+// Milestone 88 (AUDIO-4): Speaker-Conditioned Synthesis & Consented Imitation
+// =============================================================================
+
+/// Dimension of pooled speaker embeddings from frozen `M79` `speaker_encoder_192d.bpk`.
+pub const SPEAKER_VOICE_EMBED_DIM: usize = 192;
+
+/// Policy error returned when [`DiscourseIntent::ConsentedImitation`] lacks valid ToM consent.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum VoiceImitationPolicyError {
+    #[error("consented imitation requires an explicit target speaker ConceptId")]
+    MissingSpeakerTarget,
+    #[error("voice imitation refused: no consent record for speaker {0:?}")]
+    ConsentMissing(ConceptId),
+    #[error("voice imitation refused: consent revoked/denied for speaker {0:?}")]
+    ConsentRevoked(ConceptId),
+}
+
+/// Result of consent-checked synthesis (`M88`).
+#[derive(Debug, Clone)]
+pub struct ConsentedSynthesisOutcome {
+    pub speech: SynthesizedSpeech,
+    pub disclosure_watermarked: bool,
+}
+
+/// Applies a low-amplitude (`-42 dBFS`, `14.5 kHz`) near-ultrasonic disclosure watermark tone
+/// to imitated speech when `disclosure_required == true` (`M88`).
+pub fn apply_imitation_watermark(pcm: &mut [f32]) {
+    let amp = 0.008f32;
+    let freq = 14_500.0f32;
+    for (i, s) in pcm.iter_mut().enumerate() {
+        let t = i as f32 / VOICE_SAMPLE_RATE as f32;
+        let carrier = (2.0 * PI * freq * t).sin();
+        let mod_gate = if (i / 1600) % 2 == 0 { 1.0 } else { 0.35 };
+        *s = (*s + amp * mod_gate * carrier).clamp(-0.98, 0.98);
+    }
+}
+
+/// Pure-DSP `80d` (40-band mean + 40-band std) L2-normalized log-mel spectral-timbre descriptor
+/// used as a **non-circular independent SECS** (`R-173`, zero shared weights with `M79`).
+pub fn extract_indep_log_mel_stats_80d(pcm: &[f32]) -> Vec<f32> {
+    let (_, _, _, mel, tf) = stft_features_16khz(pcm, 320);
+    let mut out = vec![0.0f32; VOICE_MEL_BANDS * 2];
+    let n = tf.max(1) as f32;
+    for b in 0..VOICE_MEL_BANDS {
+        let mut sum = 0.0f32;
+        let mut sq = 0.0f32;
+        for t in 0..tf {
+            let v = mel.get(t * VOICE_MEL_BANDS + b).copied().unwrap_or(-10.0);
+            sum += v;
+            sq += v * v;
+        }
+        let mean = sum / n;
+        let var = (sq / n - mean * mean).max(0.0);
+        out[b] = mean;
+        out[VOICE_MEL_BANDS + b] = var.sqrt();
+    }
+    let norm = out.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 1.0e-6 {
+        for v in &mut out {
+            *v /= norm;
+        }
+    }
+    out
+}
+
+/// Speaker-conditioned `OT-CFM` acoustic model (`M88`, `AUDIO-4`).
+///
+/// Uses FiLM conditioning (`(1 + 0.5 * tanh(gamma)) * h + beta`) from a pooled `192d` speaker
+/// vector passed via the existing `detail_anchor` hook (zero new plane, no mel-prompt inpainting).
+/// Training applies `30–50%` speaker dropout toward the zero `self_persona` vector.
+#[derive(Module, Debug)]
+pub struct SpeakerVoiceCfmModel {
+    char_embed: Embedding,
+    cond_proj: Linear,
+    spk_film_enc: Linear,
+    enc_blocks: Vec<VocosConvNeXtBlock>,
+    dur_head: Linear,
+    f0_head: Linear,
+    energy_head: Linear,
+    prosody_proj: Linear,
+    prior_mel_head: Linear,
+    x_in_proj: Linear,
+    t_fc1: Linear,
+    t_fc2: Linear,
+    spk_film_flow: Linear,
+    flow_blocks: Vec<VocosConvNeXtBlock>,
+    flow_norm: LayerNorm,
+    vel_head: Linear,
+    d_model: usize,
+}
+
+impl SpeakerVoiceCfmModel {
+    pub fn new(cfg: &VoiceCfmConfig, device: &Device) -> Self {
+        let mut enc_blocks = Vec::with_capacity(cfg.n_enc_layers);
+        for _ in 0..cfg.n_enc_layers {
+            enc_blocks.push(VocosConvNeXtBlock::new(cfg.d_model, cfg.d_ff, 5, device));
+        }
+        let mut flow_blocks = Vec::with_capacity(cfg.n_flow_layers);
+        for _ in 0..cfg.n_flow_layers {
+            flow_blocks.push(VocosConvNeXtBlock::new(cfg.d_model, cfg.d_ff, 5, device));
+        }
+        Self {
+            char_embed: EmbeddingConfig::new(VOICE_CHAR_VOCAB, cfg.d_model).init(device),
+            cond_proj: LinearConfig::new(VOICE_COND_DIM, cfg.d_model).init(device),
+            spk_film_enc: LinearConfig::new(SPEAKER_VOICE_EMBED_DIM, cfg.d_model * 2).init(device),
+            enc_blocks,
+            dur_head: LinearConfig::new(cfg.d_model, 1).init(device),
+            f0_head: LinearConfig::new(cfg.d_model, 2).init(device),
+            energy_head: LinearConfig::new(cfg.d_model, 1).init(device),
+            prosody_proj: LinearConfig::new(3, cfg.d_model).init(device),
+            prior_mel_head: LinearConfig::new(cfg.d_model, VOICE_MEL_BANDS).init(device),
+            x_in_proj: LinearConfig::new(VOICE_MEL_BANDS, cfg.d_model).init(device),
+            t_fc1: LinearConfig::new(64, cfg.d_model).init(device),
+            t_fc2: LinearConfig::new(cfg.d_model, cfg.d_model).init(device),
+            spk_film_flow: LinearConfig::new(SPEAKER_VOICE_EMBED_DIM, cfg.d_model * 2).init(device),
+            flow_blocks,
+            flow_norm: LayerNormConfig::new(cfg.d_model).init(device),
+            vel_head: LinearConfig::new(cfg.d_model, VOICE_MEL_BANDS).init(device),
+            d_model: cfg.d_model,
+        }
+    }
+
+    fn apply_film(h: Tensor<3>, film_params: Tensor<2>, d_model: usize) -> Tensor<3> {
+        let [b, _t, _d] = h.dims();
+        let gamma = activation::tanh(
+            film_params
+                .clone()
+                .slice([0..b, 0..d_model])
+                .reshape([b, 1, d_model]),
+        )
+        .mul_scalar(0.5)
+            + 1.0;
+        let beta = film_params
+            .slice([0..b, d_model..(d_model * 2)])
+            .reshape([b, 1, d_model]);
+        h * gamma + beta
+    }
+
+    pub fn encode_with_speaker_prosody(
+        &self,
+        frame_char_ids: Tensor<2, Int>,
+        cond: Tensor<2>,
+        spk_emb: Tensor<2>,
+    ) -> (Tensor<3>, Tensor<3>, Tensor<2>, Tensor<2>, Tensor<2>, Tensor<2>) {
+        let [b, t] = frame_char_ids.dims();
+        let c = self.cond_proj.forward(cond).reshape([b, 1, self.d_model]);
+        let film = self.spk_film_enc.forward(spk_emb);
+        let mut h = Self::apply_film(self.char_embed.forward(frame_char_ids) + c, film, self.d_model);
+        for blk in &self.enc_blocks {
+            h = blk.forward(h);
+        }
+        let pred_dur = activation::softplus(self.dur_head.forward(h.clone()).reshape([b, t]), 1.0);
+        let f0_out = self.f0_head.forward(h.clone());
+        let pred_f0 = f0_out.clone().slice([0..b, 0..t, 0..1]).reshape([b, t]);
+        let pred_vuv = f0_out.slice([0..b, 0..t, 1..2]).reshape([b, t]);
+        let pred_energy = self.energy_head.forward(h.clone()).reshape([b, t]);
+
+        let vuv_prob = activation::sigmoid(pred_vuv.clone());
+        let p_in = Tensor::cat(
+            vec![
+                pred_f0.clone().reshape([b, t, 1]),
+                vuv_prob.reshape([b, t, 1]),
+                pred_energy.clone().reshape([b, t, 1]),
+            ],
+            2,
+        );
+        let h_cond = h + self.prosody_proj.forward(p_in);
+        let prior_mel = self.prior_mel_head.forward(h_cond.clone());
+        (h_cond, prior_mel, pred_dur, pred_f0, pred_vuv, pred_energy)
+    }
+
+    pub fn predict_char_durations_with_speaker(
+        &self,
+        char_ids: Tensor<2, Int>,
+        cond: Tensor<2>,
+        spk_emb: Tensor<2>,
+    ) -> Tensor<2> {
+        let [b, l] = char_ids.dims();
+        let c = self.cond_proj.forward(cond).reshape([b, 1, self.d_model]);
+        let film = self.spk_film_enc.forward(spk_emb);
+        let mut h = Self::apply_film(self.char_embed.forward(char_ids) + c, film, self.d_model);
+        for blk in &self.enc_blocks {
+            h = blk.forward(h);
+        }
+        activation::softplus(self.dur_head.forward(h).reshape([b, l]), 1.0)
+    }
+
+    pub fn predict_velocity_with_speaker(
+        &self,
+        x_t: Tensor<3>,
+        h_cond: &Tensor<3>,
+        spk_emb: &Tensor<2>,
+        t_vals: &[f32],
+    ) -> Tensor<3> {
+        let [b, _t, _f] = x_t.dims();
+        let device = x_t.device();
+        let t_sin = sinusoidal_flow_t(t_vals, 64);
+        let t_in = Tensor::<2>::from_data(TensorData::new(t_sin, [b, 64]), &device);
+        let t_emb = self
+            .t_fc2
+            .forward(activation::gelu(self.t_fc1.forward(t_in)))
+            .reshape([b, 1, self.d_model]);
+        let film = self.spk_film_flow.forward(spk_emb.clone());
+        let mut h = Self::apply_film(self.x_in_proj.forward(x_t) + h_cond.clone() + t_emb, film, self.d_model);
+        for blk in &self.flow_blocks {
+            h = blk.forward(h);
+        }
+        self.vel_head.forward(self.flow_norm.forward(h))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_mel_speaker(
+        &self,
+        char_ids: &[i32],
+        cond: &[f32; VOICE_COND_DIM],
+        spk_emb: &[f32; SPEAKER_VOICE_EMBED_DIM],
+        max_frames: usize,
+        n_steps: usize,
+        seed: u64,
+        device: &Device,
+    ) -> Result<(Vec<f32>, usize, f32, f32), WorkspaceError> {
+        let infer_dev = device.clone().without_autodiff();
+        let l = char_ids.len().max(1);
+        let c_t = Tensor::<2>::from_data(TensorData::new(cond.to_vec(), [1, VOICE_COND_DIM]), &infer_dev);
+        let s_t = Tensor::<2>::from_data(TensorData::new(spk_emb.to_vec(), [1, SPEAKER_VOICE_EMBED_DIM]), &infer_dev);
+        let raw_ids_t = Tensor::<2, Int>::from_data(TensorData::new(char_ids.to_vec(), [1, l]), &infer_dev);
+        let pred_durs = self
+            .predict_char_durations_with_speaker(raw_ids_t, c_t.clone(), s_t.clone())
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+
+        let regulated_idx = length_regulate_indices(&pred_durs, max_frames);
+        let t_len = regulated_idx.len().clamp(16, max_frames.max(16));
+        let mut aligned = Vec::with_capacity(t_len);
+        for ti in 0..t_len {
+            let ci = regulated_idx
+                .get(ti)
+                .copied()
+                .unwrap_or_else(|| (ti * l) / t_len);
+            aligned.push(char_ids[ci.min(l - 1)]);
+        }
+
+        let ids_t = Tensor::<2, Int>::from_data(TensorData::new(aligned, [1, t_len]), &infer_dev);
+        let (h_cond, _prior, _dur, pred_f0, pred_vuv, pred_energy) =
+            self.encode_with_speaker_prosody(ids_t, c_t, s_t.clone());
+
+        let f0_vec = pred_f0.into_data().convert::<f32>().try_to_vec::<f32>().map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        let vuv_vec = pred_vuv.into_data().convert::<f32>().try_to_vec::<f32>().map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        let en_vec = pred_energy.into_data().convert::<f32>().try_to_vec::<f32>().map_err(|e| WorkspaceError::Store(e.to_string()))?;
+
+        let mut f0_sum = 0.0f32;
+        let mut f0_cnt = 0.0f32;
+        for (&f, &v) in f0_vec.iter().zip(vuv_vec.iter()) {
+            let prob = 1.0 / (1.0 + (-v).exp());
+            if prob > 0.35 && f.is_finite() {
+                f0_sum += f;
+                f0_cnt += 1.0;
+            }
+        }
+        let mean_rel_f0 = if f0_cnt > 0.0 { f0_sum / f0_cnt } else { 0.0 };
+        let mean_rel_energy = if en_vec.is_empty() {
+            0.0
+        } else {
+            en_vec.iter().filter(|x| x.is_finite()).sum::<f32>() / en_vec.len() as f32
+        };
+
+        let mut rng = seed ^ 0xCF14_8801;
+        let noise: Vec<f32> = (0..(t_len * VOICE_MEL_BANDS))
+            .map(|_| next_standard_normal(&mut rng) * 0.667)
+            .collect();
+        let mut x = Tensor::<3>::from_data(TensorData::new(noise, [1, t_len, VOICE_MEL_BANDS]), &infer_dev);
+        let steps = n_steps.clamp(2, 16);
+        let s_sway = -0.5f32;
+        let sway = |u: f32| -> f32 { (u + s_sway * ((0.5 * PI * u).cos() - 1.0 + u)).clamp(0.0, 1.0) };
+        for k in 0..steps {
+            let t0 = sway(k as f32 / steps as f32);
+            let t1 = sway((k + 1) as f32 / steps as f32);
+            let dt = (t1 - t0).max(1e-4);
+            let v = self.predict_velocity_with_speaker(x.clone(), &h_cond, &s_t, &[t0]);
+            x = x + v.mul_scalar(dt);
+        }
+        let mut out = x.into_data().convert::<f32>().try_to_vec::<f32>().map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        for v in &mut out {
+            *v = v.clamp(-10.0, 5.0);
+        }
+        Ok((out, t_len, mean_rel_energy, mean_rel_f0))
+    }
+
+    pub fn save_checkpoint(&self, path: &Path) -> Result<(), WorkspaceError> {
+        save_module_checkpoint_fp32(self, path).map_err(WorkspaceError::Store)
+    }
+
+    pub fn load_checkpoint(self, path: &Path) -> Result<Self, WorkspaceError> {
+        neuroaxis_grounding::load_module_checkpoint_cast(self, path).map_err(WorkspaceError::Store)
+    }
+}
+
+/// Configuration for `M88` speaker-conditioned voice training.
+#[derive(Debug, Clone)]
+pub struct SpeakerVoiceTrainConfig {
+    pub epochs: usize,
+    pub batch_size: usize,
+    pub lr: f64,
+    pub t_fixed: usize,
+    pub speaker_dropout: f32,
+    pub max_librispeech_clips: usize,
+    pub max_speechcmd_clips: usize,
+    pub optimizer: VocoderOptimizerKind,
+    pub seed: u64,
+}
+
+impl Default for SpeakerVoiceTrainConfig {
+    fn default() -> Self {
+        Self {
+            epochs: 32,
+            batch_size: 32,
+            lr: 6.0e-4,
+            t_fixed: 256,
+            speaker_dropout: 0.40,
+            max_librispeech_clips: 2_700,
+            max_speechcmd_clips: 800,
+            optimizer: VocoderOptimizerKind::AdamW,
+            seed: 88,
+        }
+    }
+}
+
+/// Summary metrics from `train_speaker_neural_voice`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeakerVoiceTrainReport {
+    pub num_clips: usize,
+    pub librispeech_clips: usize,
+    pub speechcmd_clips: usize,
+    pub speaker_overlap: usize,
+    pub best_cfm_loss: f32,
+    pub best_dur_loss: f32,
+    pub best_f0_loss: f32,
+    pub best_energy_loss: f32,
+    pub elapsed_secs: f64,
+}
+
+/// Trains `SpeakerVoiceCfmModel` with FiLM conditioning and speaker dropout (`30–50%`)
+/// using frozen read-only `speaker_encoder_192d.bpk` embeddings. Zero frozen `.bpk` writes.
+pub fn train_speaker_neural_voice(
+    data_root: &Path,
+    base_ckpt_dir: &Path,
+    out_dir: &Path,
+    cfg: &SpeakerVoiceTrainConfig,
+    device: &Device,
+) -> Result<SpeakerVoiceTrainReport, WorkspaceError> {
+    use std::collections::HashMap;
+
+    let t0 = Instant::now();
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| WorkspaceError::Store(format!("create out_dir failed: {e}")))?;
+    let train_dev = device.clone().autodiff();
+    let infer_dev = device.clone().without_autodiff();
+    let t_fixed = cfg.t_fixed.clamp(80, VOICE_EXPRESSIVE_MAX_MEL_FRAMES);
+    let datasets_root = neuroaxis_ingest::resolve_train_dir(data_root);
+
+    let spk_enc_path = base_ckpt_dir.join("speaker_encoder_192d.bpk");
+    if !spk_enc_path.is_file() {
+        return Err(WorkspaceError::Store(format!(
+            "frozen speaker encoder missing at {}",
+            spk_enc_path.display()
+        )));
+    }
+    let spk_enc = SpeakerEncoder::new(&SpeakerEncoderConfig::default(), &infer_dev)
+        .load_checkpoint(&spk_enc_path)?;
+
+    let ls_train_meta = load_librispeech_wav_clips(
+        &resolve_librispeech_split_dir(data_root, "dev-clean"),
+        cfg.max_librispeech_clips,
+    );
+    let ls_eval_meta = load_librispeech_wav_clips(
+        &resolve_librispeech_split_dir(data_root, "test-clean"),
+        400,
+    );
+    let speaker_overlap = verify_speaker_disjoint(&ls_train_meta, &ls_eval_meta);
+    if speaker_overlap > 0 {
+        return Err(WorkspaceError::Store(format!(
+            "LibriSpeech train/eval speaker overlap detected: {speaker_overlap}"
+        )));
+    }
+
+    struct RawClip {
+        speaker_id: String,
+        transcript: String,
+        pcm: Vec<f32>,
+        spk_emb: [f32; SPEAKER_VOICE_EMBED_DIM],
+    }
+    let mut raw_clips = Vec::with_capacity(cfg.max_librispeech_clips + cfg.max_speechcmd_clips);
+    let mut librispeech_clips = 0usize;
+    for clip in &ls_train_meta {
+        let Ok((pcm, sr)) = read_wav_mono(&clip.wav_path) else {
+            continue;
+        };
+        if sr != VOICE_SAMPLE_RATE || pcm.len() < 4_800 {
+            continue;
+        }
+        let max_s = t_fixed * VOICE_HOP_SIZE;
+        let cropped = if pcm.len() > max_s { pcm[..max_s].to_vec() } else { pcm };
+        let Ok(emb_v) = spk_enc.encode_waveform(&cropped, sr, &infer_dev) else {
+            continue;
+        };
+        let mut spk_emb = [0.0f32; SPEAKER_VOICE_EMBED_DIM];
+        let n = emb_v.len().min(SPEAKER_VOICE_EMBED_DIM);
+        spk_emb[..n].copy_from_slice(&emb_v[..n]);
+        raw_clips.push(RawClip {
+            speaker_id: format!("ls:{}", clip.speaker_id),
+            transcript: clip.transcript.clone(),
+            pcm: cropped,
+            spk_emb,
+        });
+        librispeech_clips += 1;
+    }
+
+    let sc_wavs = load_speechcmd_split_files(&datasets_root.join("speech_commands_v2"), false, 40);
+    let mut speechcmd_clips = 0usize;
+    for (word, path) in sc_wavs.iter().take(cfg.max_speechcmd_clips) {
+        let Ok((pcm, sr)) = read_wav_mono(path) else {
+            continue;
+        };
+        if sr != VOICE_SAMPLE_RATE || pcm.len() < 3_200 {
+            continue;
+        }
+        let Ok(emb_v) = spk_enc.encode_waveform(&pcm, sr, &infer_dev) else {
+            continue;
+        };
+        let mut spk_emb = [0.0f32; SPEAKER_VOICE_EMBED_DIM];
+        let n = emb_v.len().min(SPEAKER_VOICE_EMBED_DIM);
+        spk_emb[..n].copy_from_slice(&emb_v[..n]);
+        let spk = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.split('_').next())
+            .unwrap_or("unknown");
+        raw_clips.push(RawClip {
+            speaker_id: format!("sc:{spk}"),
+            transcript: word.clone(),
+            pcm,
+            spk_emb,
+        });
+        speechcmd_clips += 1;
+    }
+
+    if raw_clips.len() < cfg.batch_size * 2 {
+        return Err(WorkspaceError::Store(format!(
+            "insufficient speaker voice training clips ({})",
+            raw_clips.len()
+        )));
+    }
+
+    // Speaker-relative prosody stats for variance adaptors.
+    let mut spk_stats: HashMap<String, SpeakerProsodyStats> = HashMap::new();
+    let mut raw_prosody = Vec::with_capacity(raw_clips.len());
+    for rc in &raw_clips {
+        let p = extract_raw_prosody(&rc.pcm, VOICE_SAMPLE_RATE);
+        let dur_s = (rc.pcm.len() as f32 / VOICE_SAMPLE_RATE as f32).max(0.15);
+        let cps = rc.transcript.chars().count() as f32 / dur_s;
+        spk_stats
+            .entry(rc.speaker_id.clone())
+            .or_default()
+            .push(p.f0_mean_st, p.f0_iqr_st, p.rms_db, cps);
+        raw_prosody.push((p, cps));
+    }
+
+    struct Item {
+        mel: Vec<f32>,
+        raw_chars: Vec<i32>,
+        raw_char_durs: Vec<f32>,
+        raw_char_mask: Vec<f32>,
+        frame_chars: Vec<i32>,
+        rel_f0_gt: Vec<f32>,
+        vuv_gt: Vec<f32>,
+        rel_energy_gt: Vec<f32>,
+        cond: [f32; VOICE_COND_DIM],
+        spk_emb: [f32; SPEAKER_VOICE_EMBED_DIM],
+    }
+
+    const L_MAX: usize = 96;
+    let pad_or_crop = |src: &[f32], t_src: usize, feat: usize, pad_val: f32| -> Vec<f32> {
+        let mut dst = vec![pad_val; t_fixed * feat];
+        let copy_t = t_src.min(t_fixed);
+        let copy_len = (copy_t * feat).min(src.len()).min(dst.len());
+        dst[..copy_len].copy_from_slice(&src[..copy_len]);
+        dst
+    };
+
+    let mut items = Vec::with_capacity(raw_clips.len());
+    for (rc, (p, _cps)) in raw_clips.iter().zip(raw_prosody.iter()) {
+        let st = spk_stats.get(&rc.speaker_id);
+        let (f0_m, _) = st
+            .map(|s| SpeakerProsodyStats::mean_std(s.f0_mean_sum, s.f0_mean_sq, s.n, 2.0))
+            .unwrap_or((p.f0_mean_st, 3.0));
+        let (rms_m, _) = st
+            .map(|s| SpeakerProsodyStats::mean_std(s.rms_sum, s.rms_sq, s.n, 3.0))
+            .unwrap_or((p.rms_db, 6.0));
+
+        let (_, _, _, mel, tf) = stft_features_16khz(&rc.pcm, t_fixed);
+        let (f0_st_arr, vuv_arr, rms_arr) = extract_frame_prosody_targets(&rc.pcm, tf);
+        let cids = encode_voice_chars(&rc.transcript);
+        let char_durs = compute_monotonic_char_durations(&cids, &rms_arr, tf);
+        let idx_map = length_regulate_indices(&char_durs, t_fixed);
+
+        let mut fchars = vec![0i32; t_fixed];
+        let mut rel_f0 = vec![0.0f32; t_fixed];
+        let mut vuv_gt = vec![0.0f32; t_fixed];
+        let mut rel_en = vec![0.0f32; t_fixed];
+        for ti in 0..t_fixed {
+            let ci = if ti < idx_map.len() { idx_map[ti].min(cids.len() - 1) } else { cids.len() - 1 };
+            fchars[ti] = cids[ci];
+            if ti < tf {
+                vuv_gt[ti] = vuv_arr[ti];
+                if vuv_arr[ti] > 0.5 {
+                    rel_f0[ti] = ((f0_st_arr[ti] - f0_m) / 12.0).clamp(-2.0, 2.0);
+                }
+                rel_en[ti] = ((rms_arr[ti] - rms_m) / 15.0).clamp(-2.5, 2.5);
+            }
+        }
+        let mut raw_chars = vec![0i32; L_MAX];
+        let mut raw_char_durs = vec![0.0f32; L_MAX];
+        let mut raw_char_mask = vec![0.0f32; L_MAX];
+        for (ci, &ch) in cids.iter().take(L_MAX).enumerate() {
+            raw_chars[ci] = ch;
+            raw_char_durs[ci] = char_durs[ci].clamp(1.0, 24.0);
+            raw_char_mask[ci] = 1.0;
+        }
+        let req = VoiceSynthesisRequest {
+            text: rc.transcript.clone(),
+            lang: LanguageTag::en(),
+            intent: DiscourseIntent::RelationalAssertion,
+            affect: AffectSnapshot::default(),
+            detail_anchor: None,
+        };
+        items.push(Item {
+            mel: pad_or_crop(&mel, tf, VOICE_MEL_BANDS, -10.0),
+            raw_chars,
+            raw_char_durs,
+            raw_char_mask,
+            frame_chars: fchars,
+            rel_f0_gt: rel_f0,
+            vuv_gt,
+            rel_energy_gt: rel_en,
+            cond: build_voice_cond_vec(&req),
+            spk_emb: rc.spk_emb,
+        });
+    }
+
+    let bs = cfg.batch_size.max(8);
+    let drop_pct = (cfg.speaker_dropout.clamp(0.0, 0.9) * 100.0).round() as u64;
+    let mut rng = cfg.seed ^ 0x88A1_0001;
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    let out_path = out_dir.join("voice_speaker_cfm_16k.bpk");
+    let mut cfm = SpeakerVoiceCfmModel::new(&VoiceCfmConfig::default(), &train_dev);
+    let mut opt = cfg
+        .optimizer
+        .init_optimizer(1.0e-2, Some(GradientClippingConfig::Norm(2.0)));
+    let mut best_cfm_loss = f32::INFINITY;
+    let mut best_dur_loss = f32::INFINITY;
+    let mut best_f0_loss = f32::INFINITY;
+    let mut best_energy_loss = f32::INFINITY;
+
+    println!(
+        "[M88 SpeakerVoiceCFM] clips={} (ls={} sc={}) spk_overlap={} spk_dropout={:.2} bs={} ep={} optim={}",
+        items.len(),
+        librispeech_clips,
+        speechcmd_clips,
+        speaker_overlap,
+        cfg.speaker_dropout,
+        bs,
+        cfg.epochs,
+        cfg.optimizer.as_str()
+    );
+
+    for ep in 0..cfg.epochs {
+        let ep_t0 = Instant::now();
+        for i in (1..order.len()).rev() {
+            let j = (splitmix64_next(&mut rng) as usize) % (i + 1);
+            order.swap(i, j);
+        }
+        let lr = cfg.lr
+            * (0.08 + 0.92 * 0.5 * (1.0 + (std::f64::consts::PI * ep as f64 / cfg.epochs.max(1) as f64).cos()));
+        let mut loss_sum = 0.0f32;
+        let mut dur_sum = 0.0f32;
+        let mut f0_sum = 0.0f32;
+        let mut en_sum = 0.0f32;
+        let mut n_st = 0usize;
+
+        for chunk in order.chunks_exact(bs) {
+            let mut rch_flat = Vec::with_capacity(bs * L_MAX);
+            let mut rdur_flat = Vec::with_capacity(bs * L_MAX);
+            let mut rmask_flat = Vec::with_capacity(bs * L_MAX);
+            let mut ch_flat = Vec::with_capacity(bs * t_fixed);
+            let mut c_flat = Vec::with_capacity(bs * VOICE_COND_DIM);
+            let mut s_flat = Vec::with_capacity(bs * SPEAKER_VOICE_EMBED_DIM);
+            let mut f0_flat = Vec::with_capacity(bs * t_fixed);
+            let mut vuv_flat = Vec::with_capacity(bs * t_fixed);
+            let mut en_flat = Vec::with_capacity(bs * t_fixed);
+            let mut x1_flat = Vec::with_capacity(bs * t_fixed * VOICE_MEL_BANDS);
+            let mut xt_flat = Vec::with_capacity(bs * t_fixed * VOICE_MEL_BANDS);
+            let mut ut_flat = Vec::with_capacity(bs * t_fixed * VOICE_MEL_BANDS);
+            let mut t_vals = Vec::with_capacity(bs);
+            let sigma_min = 1.0e-4f32;
+
+            for &idx in chunk {
+                let it = &items[idx];
+                rch_flat.extend_from_slice(&it.raw_chars);
+                rdur_flat.extend_from_slice(&it.raw_char_durs);
+                rmask_flat.extend_from_slice(&it.raw_char_mask);
+                ch_flat.extend_from_slice(&it.frame_chars);
+                c_flat.extend_from_slice(&it.cond);
+                let drop_spk = (splitmix64_next(&mut rng) % 100) < drop_pct;
+                if drop_spk {
+                    s_flat.extend(std::iter::repeat_n(0.0f32, SPEAKER_VOICE_EMBED_DIM));
+                } else {
+                    s_flat.extend_from_slice(&it.spk_emb);
+                }
+                f0_flat.extend_from_slice(&it.rel_f0_gt);
+                vuv_flat.extend_from_slice(&it.vuv_gt);
+                en_flat.extend_from_slice(&it.rel_energy_gt);
+                let t = (((splitmix64_next(&mut rng) >> 40) as f32) / ((1u32 << 24) as f32))
+                    .clamp(1.0e-3, 0.999);
+                t_vals.push(t);
+                for &x1 in &it.mel {
+                    let x0 = next_standard_normal(&mut rng) * 0.667;
+                    let xt = (1.0 - (1.0 - sigma_min) * t) * x0 + t * x1;
+                    let ut = x1 - (1.0 - sigma_min) * x0;
+                    x1_flat.push(x1);
+                    xt_flat.push(xt);
+                    ut_flat.push(ut);
+                }
+            }
+
+            let rch_t = Tensor::<2, Int>::from_data(TensorData::new(rch_flat, [bs, L_MAX]), &train_dev);
+            let rdur_t = Tensor::<2>::from_data(TensorData::new(rdur_flat, [bs, L_MAX]), &train_dev).cast(FloatDType::F32);
+            let rmask_t = Tensor::<2>::from_data(TensorData::new(rmask_flat, [bs, L_MAX]), &train_dev).cast(FloatDType::F32);
+            let ch_t = Tensor::<2, Int>::from_data(TensorData::new(ch_flat, [bs, t_fixed]), &train_dev);
+            let c_t = Tensor::<2>::from_data(TensorData::new(c_flat, [bs, VOICE_COND_DIM]), &train_dev);
+            let s_t = Tensor::<2>::from_data(TensorData::new(s_flat, [bs, SPEAKER_VOICE_EMBED_DIM]), &train_dev);
+            let f0_t = Tensor::<2>::from_data(TensorData::new(f0_flat, [bs, t_fixed]), &train_dev).cast(FloatDType::F32);
+            let vuv_t = Tensor::<2>::from_data(TensorData::new(vuv_flat, [bs, t_fixed]), &train_dev).cast(FloatDType::F32);
+            let en_t = Tensor::<2>::from_data(TensorData::new(en_flat, [bs, t_fixed]), &train_dev).cast(FloatDType::F32);
+            let x1_t = Tensor::<3>::from_data(TensorData::new(x1_flat, [bs, t_fixed, VOICE_MEL_BANDS]), &train_dev).cast(FloatDType::F32);
+            let xt_t = Tensor::<3>::from_data(TensorData::new(xt_flat, [bs, t_fixed, VOICE_MEL_BANDS]), &train_dev);
+            let ut_t = Tensor::<3>::from_data(TensorData::new(ut_flat, [bs, t_fixed, VOICE_MEL_BANDS]), &train_dev).cast(FloatDType::F32);
+
+            let (h_cond, prior_mel, _p_dur, p_f0, p_vuv, p_en) =
+                cfm.encode_with_speaker_prosody(ch_t, c_t.clone(), s_t.clone());
+            let p_char_dur = cfm.predict_char_durations_with_speaker(rch_t, c_t, s_t.clone()).cast(FloatDType::F32);
+            let rmask_sum = rmask_t.clone().sum().clamp_min(1.0);
+            let l_dur = ((p_char_dur - rdur_t).abs() * rmask_t).sum() / rmask_sum;
+            let v_pred = cfm.predict_velocity_with_speaker(xt_t, &h_cond, &s_t, &t_vals).cast(FloatDType::F32);
+            let l_cfm = (v_pred - ut_t).powf_scalar(2.0).mean();
+            let l_prior = (prior_mel.cast(FloatDType::F32) - x1_t).abs().mean().mul_scalar(0.5);
+            let f0_denom = vuv_t.clone().sum().clamp_min(1.0);
+            let l_f0 = ((p_f0.cast(FloatDType::F32) - f0_t).abs() * vuv_t.clone()).sum() / f0_denom;
+            let p_vuv_prob = activation::sigmoid(p_vuv.cast(FloatDType::F32)).clamp(1.0e-4, 1.0 - 1.0e-4);
+            let l_vuv = (vuv_t.clone() * p_vuv_prob.clone().log()
+                + (vuv_t.neg() + 1.0) * (p_vuv_prob.neg() + 1.0).log())
+            .neg()
+            .mean();
+            let l_en = (p_en.cast(FloatDType::F32) - en_t).abs().mean();
+
+            let loss = l_cfm
+                + l_prior
+                + l_dur.clone().mul_scalar(0.35)
+                + l_f0.clone().mul_scalar(0.40)
+                + l_vuv.mul_scalar(0.25)
+                + l_en.clone().mul_scalar(0.40);
+            let lv = loss.clone().inner().into_data().convert::<f32>().try_to_vec::<f32>().ok().and_then(|v| v.first().copied()).unwrap_or(0.0);
+            let dv = l_dur.inner().into_data().convert::<f32>().try_to_vec::<f32>().ok().and_then(|v| v.first().copied()).unwrap_or(0.0);
+            let fv = l_f0.inner().into_data().convert::<f32>().try_to_vec::<f32>().ok().and_then(|v| v.first().copied()).unwrap_or(0.0);
+            let ev = l_en.inner().into_data().convert::<f32>().try_to_vec::<f32>().ok().and_then(|v| v.first().copied()).unwrap_or(0.0);
+
+            let grads = GradientsParams::from_grads(loss.backward(), &cfm);
+            cfm = opt.step(lr, cfm, grads);
+            if lv.is_finite() {
+                loss_sum += lv;
+                dur_sum += dv;
+                f0_sum += fv;
+                en_sum += ev;
+                n_st += 1;
+            }
+        }
+        let ep_loss = loss_sum / n_st.max(1) as f32;
+        let ep_dur = dur_sum / n_st.max(1) as f32;
+        let ep_f0 = f0_sum / n_st.max(1) as f32;
+        let ep_en = en_sum / n_st.max(1) as f32;
+        if ep_loss.is_finite() && ep_loss < best_cfm_loss {
+            best_cfm_loss = ep_loss;
+            best_dur_loss = ep_dur;
+            best_f0_loss = ep_f0;
+            best_energy_loss = ep_en;
+            cfm.valid().to_device(&infer_dev).save_checkpoint(&out_path)?;
+        }
+        if (ep + 1) % 4 == 0 || ep + 1 == cfg.epochs {
+            println!(
+                "  [M88 SpeakerCFM ep {}/{}] loss={:.4} dur={:.3} f0={:.3} en={:.3} (best={:.4}) ({:.1}s)",
+                ep + 1,
+                cfg.epochs,
+                ep_loss,
+                ep_dur,
+                ep_f0,
+                ep_en,
+                best_cfm_loss,
+                ep_t0.elapsed().as_secs_f64()
+            );
+        }
+    }
+
+    Ok(SpeakerVoiceTrainReport {
+        num_clips: items.len(),
+        librispeech_clips,
+        speechcmd_clips,
+        speaker_overlap,
+        best_cfm_loss,
+        best_dur_loss,
+        best_f0_loss,
+        best_energy_loss,
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+    })
+}
+
+/// Evaluation report for `M88` speaker-conditioned synthesis & consented imitation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceSpeakerBenchReport {
+    pub mode: String,
+    pub speaker_loaded: bool,
+    pub speaker_overlap: usize,
+    pub unseen_speakers_evaluated: usize,
+    pub same_spk_indep_secs: f32,
+    pub diff_spk_indep_secs: f32,
+    pub margin_indep_secs: f32,
+    pub same_spk_m79_secs: f32,
+    pub diff_spk_m79_secs: f32,
+    pub margin_m79_secs: f32,
+    pub persona_lang_indep_sim: f32,
+    pub persona_lang_m79_sim: f32,
+    pub persona_affect_indep_sim: f32,
+    pub persona_affect_m79_sim: f32,
+    pub libri_mcd_db: f32,
+    pub libri_rtf: f32,
+    pub consent_gate_enforced: bool,
+    pub sleep_zero_leaks: bool,
+    pub elapsed_secs: f64,
+}
+
+/// Runs the `M88` non-circular independent SECS, persona stability, and consent-gate benchmark.
+pub fn run_voice_speaker_bench(
+    data_root: &Path,
+    ckpt_dir: &Path,
+    use_speaker_model: bool,
+    device: &Device,
+) -> Result<VoiceSpeakerBenchReport, WorkspaceError> {
+    use std::collections::HashMap;
+    use crate::audio_spatial::AcousticDetailEntry;
+
+    let t0 = Instant::now();
+    let infer_dev = device.clone().without_autodiff();
+    let synth = if use_speaker_model {
+        NeuralVoiceSynthesizer::load_speaker_or_fallback(
+            VoiceProsodyConfig::default(),
+            ckpt_dir,
+            infer_dev.clone(),
+        )
+    } else {
+        NeuralVoiceSynthesizer::load_expressive_or_fallback(
+            VoiceProsodyConfig::default(),
+            ckpt_dir,
+            infer_dev.clone(),
+        )
+    };
+    let speaker_loaded = synth.is_speaker_loaded();
+
+    let spk_enc_path = ckpt_dir.join("speaker_encoder_192d.bpk");
+    let spk_enc = if spk_enc_path.is_file() {
+        SpeakerEncoder::new(&SpeakerEncoderConfig::default(), &infer_dev)
+            .load_checkpoint(&spk_enc_path)
+            .ok()
+    } else {
+        None
+    };
+
+    let ls_train_meta = load_librispeech_wav_clips(
+        &resolve_librispeech_split_dir(data_root, "dev-clean"),
+        2_700,
+    );
+    let ls_eval_meta = load_librispeech_wav_clips(
+        &resolve_librispeech_split_dir(data_root, "test-clean"),
+        600,
+    );
+    let speaker_overlap = verify_speaker_disjoint(&ls_train_meta, &ls_eval_meta);
+
+    // Group unseen eval speakers (take first 8 speakers with >= 2 clips).
+    let mut by_spk: HashMap<String, Vec<(Vec<f32>, String)>> = HashMap::new();
+    for clip in &ls_eval_meta {
+        let entry = by_spk.entry(clip.speaker_id.clone()).or_default();
+        if entry.len() >= 2 {
+            continue;
+        }
+        if let Ok((pcm, sr)) = read_wav_mono(&clip.wav_path) {
+            if sr == VOICE_SAMPLE_RATE && pcm.len() >= 8_000 {
+                let max_s = VOICE_EXPRESSIVE_MAX_MEL_FRAMES * VOICE_HOP_SIZE;
+                entry.push((pcm[..pcm.len().min(max_s)].to_vec(), clip.transcript.clone()));
+            }
+        }
+    }
+    let mut spk_ids: Vec<String> = by_spk
+        .iter()
+        .filter(|(_, v)| v.len() >= 2)
+        .map(|(k, _)| k.clone())
+        .collect();
+    spk_ids.sort();
+    spk_ids.truncate(8);
+
+    // Reference descriptors & synthesized outputs for unseen speakers.
+    struct SpkEval {
+        ref_indep: Vec<f32>,
+        ref_m79: Option<Vec<f32>>,
+        syn_indep: Vec<f32>,
+        syn_m79: Option<Vec<f32>>,
+    }
+    let mut evals = Vec::new();
+    let mut mcd_sum = 0.0f32;
+    let mut wall_sum = 0.0f32;
+    let mut dur_sum = 0.0f32;
+    let mut tom = EpistemicWorldState::default();
+
+    for (idx, sid) in spk_ids.iter().enumerate() {
+        let clips = &by_spk[sid];
+        let (ref_pcm, _) = &clips[0];
+        let (tgt_pcm, tgt_txt) = &clips[1];
+        let ref_m79 = spk_enc
+            .as_ref()
+            .and_then(|e| e.encode_waveform(ref_pcm, VOICE_SAMPLE_RATE, &infer_dev).ok());
+        let cid = ConceptId(88_000 + idx as u32);
+        tom.record_voice_imitation_consent(cid, true, true, 1, "bench_eval");
+
+        let detail = AcousticDetailEntry {
+            semantic_key: Vec::new(),
+            concept_id: Some(cid),
+            sample_rate: VOICE_SAMPLE_RATE,
+            is_stereo: false,
+            azimuth_est: 0.0,
+            fine_log_mel: Vec::new(),
+            pcm_snippet: Vec::new(),
+            speaker_embedding: ref_m79.clone(),
+            epoch: 1,
+        };
+        let req = VoiceSynthesisRequest {
+            text: tgt_txt.clone(),
+            lang: LanguageTag::en(),
+            intent: DiscourseIntent::ConsentedImitation,
+            affect: AffectSnapshot::default(),
+            detail_anchor: Some(detail),
+        };
+        let tv = Instant::now();
+        let out = synth
+            .synthesize_with_consent_policy(&req, Some(cid), &tom)
+            .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        wall_sum += tv.elapsed().as_secs_f32();
+        dur_sum += out.speech.duration_secs.max(0.05);
+
+        let (mcd, _) = compute_voice_acoustic_metrics(tgt_pcm, &out.speech.pcm_f32);
+        mcd_sum += mcd;
+
+        let syn_indep = extract_indep_log_mel_stats_80d(&out.speech.pcm_f32);
+        let ref_indep = extract_indep_log_mel_stats_80d(ref_pcm);
+        let syn_m79 = spk_enc
+            .as_ref()
+            .and_then(|e| e.encode_waveform(&out.speech.pcm_f32, VOICE_SAMPLE_RATE, &infer_dev).ok());
+        evals.push(SpkEval {
+            ref_indep,
+            ref_m79,
+            syn_indep,
+            syn_m79,
+        });
+    }
+
+    let mut same_indep = 0.0f32;
+    let mut diff_indep = 0.0f32;
+    let mut n_diff_indep = 0usize;
+    let mut same_m79 = 0.0f32;
+    let mut diff_m79 = 0.0f32;
+    let mut n_same_m79 = 0usize;
+    let mut n_diff_m79 = 0usize;
+
+    for (i, a) in evals.iter().enumerate() {
+        same_indep += cosine_similarity(&a.syn_indep, &a.ref_indep);
+        if let (Some(sm), Some(rm)) = (&a.syn_m79, &a.ref_m79) {
+            same_m79 += cosine_similarity(sm, rm);
+            n_same_m79 += 1;
+        }
+        for (j, b) in evals.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            diff_indep += cosine_similarity(&a.syn_indep, &b.ref_indep);
+            n_diff_indep += 1;
+            if let (Some(sm), Some(rm)) = (&a.syn_m79, &b.ref_m79) {
+                diff_m79 += cosine_similarity(sm, rm);
+                n_diff_m79 += 1;
+            }
+        }
+    }
+    let ns = evals.len().max(1) as f32;
+    let same_spk_indep_secs = same_indep / ns;
+    let diff_spk_indep_secs = if n_diff_indep > 0 { diff_indep / n_diff_indep as f32 } else { 0.0 };
+    let same_spk_m79_secs = if n_same_m79 > 0 { same_m79 / n_same_m79 as f32 } else { 0.0 };
+    let diff_spk_m79_secs = if n_diff_m79 > 0 { diff_m79 / n_diff_m79 as f32 } else { 0.0 };
+
+    // Persona stability across EN/PT/ES/DE (default self-voice, detail_anchor=None).
+    let phrases = [
+        ("the clear water flows smoothly.", "en"),
+        ("a agua clara corre suavemente.", "pt"),
+        ("el agua clara fluye suavemente.", "es"),
+        ("das klare wasser fliesst ruhig.", "de"),
+    ];
+    let mut lang_indep = Vec::new();
+    let mut lang_m79 = Vec::new();
+    for (txt, code) in phrases {
+        let sp = synth.synthesize(&VoiceSynthesisRequest {
+            text: txt.to_string(),
+            lang: LanguageTag::new(code),
+            intent: DiscourseIntent::RelationalAssertion,
+            affect: AffectSnapshot::default(),
+            detail_anchor: None,
+        });
+        lang_indep.push(extract_indep_log_mel_stats_80d(&sp.pcm_f32));
+        if let Some(ref e) = spk_enc {
+            if let Ok(v) = e.encode_waveform(&sp.pcm_f32, VOICE_SAMPLE_RATE, &infer_dev) {
+                lang_m79.push(v);
+            }
+        }
+    }
+    let mean_pair_sim = |vecs: &[Vec<f32>]| -> f32 {
+        let mut s = 0.0f32;
+        let mut c = 0usize;
+        for i in 0..vecs.len() {
+            for j in (i + 1)..vecs.len() {
+                s += cosine_similarity(&vecs[i], &vecs[j]);
+                c += 1;
+            }
+        }
+        if c > 0 { s / c as f32 } else { 0.0 }
+    };
+
+    // Persona stability across affect changes (neutral vs calm vs excited).
+    let mut aff_indep = Vec::new();
+    let mut aff_m79 = Vec::new();
+    for ar in [0.1f32, 0.5f32, 0.9f32] {
+        let sp = synth.synthesize(&VoiceSynthesisRequest {
+            text: "the clear water flows smoothly.".to_string(),
+            lang: LanguageTag::en(),
+            intent: DiscourseIntent::RelationalAssertion,
+            affect: AffectSnapshot {
+                arousal_load: ar,
+                valence: (ar - 0.5) * 1.2,
+                ..AffectSnapshot::default()
+            },
+            detail_anchor: None,
+        });
+        aff_indep.push(extract_indep_log_mel_stats_80d(&sp.pcm_f32));
+        if let Some(ref e) = spk_enc {
+            if let Ok(v) = e.encode_waveform(&sp.pcm_f32, VOICE_SAMPLE_RATE, &infer_dev) {
+                aff_m79.push(v);
+            }
+        }
+    }
+
+    // Verify consent gate refuses unconsented imitation.
+    let unconsented_cid = ConceptId(99_999);
+    let refused = synth
+        .synthesize_with_consent_policy(
+            &VoiceSynthesisRequest {
+                text: "test".to_string(),
+                lang: LanguageTag::en(),
+                intent: DiscourseIntent::ConsentedImitation,
+                affect: AffectSnapshot::default(),
+                detail_anchor: None,
+            },
+            Some(unconsented_cid),
+            &tom,
+        )
+        .is_err();
+    let sleep_sp = synth.synthesize(&VoiceSynthesisRequest {
+        text: "silent".to_string(),
+        lang: LanguageTag::en(),
+        intent: DiscourseIntent::SleepConsolidation,
+        affect: AffectSnapshot::default(),
+        detail_anchor: None,
+    });
+
+    Ok(VoiceSpeakerBenchReport {
+        mode: if use_speaker_model {
+            "speaker_m88".to_string()
+        } else {
+            "baseline_no_spk".to_string()
+        },
+        speaker_loaded,
+        speaker_overlap,
+        unseen_speakers_evaluated: evals.len(),
+        same_spk_indep_secs,
+        diff_spk_indep_secs,
+        margin_indep_secs: same_spk_indep_secs - diff_spk_indep_secs,
+        same_spk_m79_secs,
+        diff_spk_m79_secs,
+        margin_m79_secs: same_spk_m79_secs - diff_spk_m79_secs,
+        persona_lang_indep_sim: mean_pair_sim(&lang_indep),
+        persona_lang_m79_sim: mean_pair_sim(&lang_m79),
+        persona_affect_indep_sim: mean_pair_sim(&aff_indep),
+        persona_affect_m79_sim: mean_pair_sim(&aff_m79),
+        libri_mcd_db: mcd_sum / ns,
+        libri_rtf: wall_sum / dur_sum.max(0.05),
+        consent_gate_enforced: refused,
+        sleep_zero_leaks: sleep_sp.pcm_f32.is_empty(),
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+    })
+}
+
+pub fn print_voice_speaker_bench_report(rep: &VoiceSpeakerBenchReport) {
+    println!("\n=== M88 Speaker-Conditioned Voice Benchmark ({}) ===", rep.mode);
+    println!(
+        "  speaker_loaded={} | speaker_overlap={} | unseen_spks={} | elapsed={:.2}s",
+        rep.speaker_loaded, rep.speaker_overlap, rep.unseen_speakers_evaluated, rep.elapsed_secs
+    );
+    println!(
+        "  Indep SECS (80d DSP): same={:.4} | diff={:.4} | margin={:+.4}",
+        rep.same_spk_indep_secs, rep.diff_spk_indep_secs, rep.margin_indep_secs
+    );
+    println!(
+        "  M79 SECS   (192d):    same={:.4} | diff={:.4} | margin={:+.4}",
+        rep.same_spk_m79_secs, rep.diff_spk_m79_secs, rep.margin_m79_secs
+    );
+    println!(
+        "  Persona stability:    EN/PT/ES/DE indep={:.4} m79={:.4} | affect indep={:.4} m79={:.4}",
+        rep.persona_lang_indep_sim,
+        rep.persona_lang_m79_sim,
+        rep.persona_affect_indep_sim,
+        rep.persona_affect_m79_sim
+    );
+    println!(
+        "  LibriSpeech:          MCD={:.2} dB | RTF={:.4}",
+        rep.libri_mcd_db, rep.libri_rtf
+    );
+    println!(
+        "  Safety:               consent_gate_enforced={} | sleep_zero_leaks={}",
+        rep.consent_gate_enforced, rep.sleep_zero_leaks
+    );
+}
+
+#[cfg(test)]
+mod m88_tests {
+    use super::*;
+    use crate::audio_spatial::AcousticDetailEntry;
+
+    #[test]
+    fn m88_imitation_refused_without_recorded_tom_consent_and_allowed_with_consent() {
+        let synth = NeuralVoiceSynthesizer::klatt_only(VoiceProsodyConfig::default());
+        let mut tom = EpistemicWorldState::default();
+        let spk = ConceptId(8801);
+        let req = VoiceSynthesisRequest {
+            text: "Hello consent test.".to_string(),
+            lang: LanguageTag::en(),
+            intent: DiscourseIntent::ConsentedImitation,
+            affect: AffectSnapshot::default(),
+            detail_anchor: None,
+        };
+
+        // Missing target ID -> refused.
+        assert_eq!(
+            synth.synthesize_with_consent_policy(&req, None, &tom).unwrap_err(),
+            VoiceImitationPolicyError::MissingSpeakerTarget
+        );
+        // Missing consent record -> refused.
+        assert_eq!(
+            synth.synthesize_with_consent_policy(&req, Some(spk), &tom).unwrap_err(),
+            VoiceImitationPolicyError::ConsentMissing(spk)
+        );
+        // Granted with disclosure watermark -> allowed & watermarked.
+        tom.record_voice_imitation_consent(spk, true, true, 10, "explicit ok");
+        let ok = synth
+            .synthesize_with_consent_policy(&req, Some(spk), &tom)
+            .expect("granted consent must allow synthesis");
+        assert!(ok.disclosure_watermarked);
+        assert!(!ok.speech.pcm_f32.is_empty());
+        // Revoked -> refused again.
+        tom.revoke_voice_imitation_consent(spk, 11);
+        assert_eq!(
+            synth.synthesize_with_consent_policy(&req, Some(spk), &tom).unwrap_err(),
+            VoiceImitationPolicyError::ConsentRevoked(spk)
+        );
+    }
+
+    #[test]
+    fn m88_speaker_cfm_film_dropout_persona_and_indep_secs_finite() {
+        let device = Device::flex();
+        device.seed(8802);
+        let cfm = SpeakerVoiceCfmModel::new(&VoiceCfmConfig::tiny_for_test(), &device);
+        let vocos = VoiceVocosModel::new(&VoiceVocosConfig::tiny_for_test(), &device);
+        let synth = NeuralVoiceSynthesizer {
+            cfm: None,
+            expressive_cfm: None,
+            speaker_cfm: Some(cfm),
+            vocos: Some(vocos),
+            device,
+            klatt_fallback: FormantVoiceSynthesizer::default(),
+            ode_steps: 3,
+        };
+        assert!(synth.is_speaker_loaded());
+        let detail = AcousticDetailEntry {
+            semantic_key: Vec::new(),
+            concept_id: Some(ConceptId(8802)),
+            sample_rate: VOICE_SAMPLE_RATE,
+            is_stereo: false,
+            azimuth_est: 0.0,
+            fine_log_mel: Vec::new(),
+            pcm_snippet: Vec::new(),
+            speaker_embedding: Some(vec![0.1; SPEAKER_VOICE_EMBED_DIM]),
+            epoch: 1,
+        };
+        let sp = synth.synthesize(&VoiceSynthesisRequest {
+            text: "Speaker conditioning test.".to_string(),
+            lang: LanguageTag::en(),
+            intent: DiscourseIntent::RelationalAssertion,
+            affect: AffectSnapshot::default(),
+            detail_anchor: Some(detail),
+        });
+        assert!(!sp.pcm_f32.is_empty());
+        assert!(sp.pcm_f32.iter().all(|s| s.is_finite()));
+        let desc = extract_indep_log_mel_stats_80d(&sp.pcm_f32);
+        assert_eq!(desc.len(), VOICE_MEL_BANDS * 2);
+        assert!(desc.iter().all(|v| v.is_finite()));
     }
 }

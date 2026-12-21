@@ -744,3 +744,20 @@
 - **Gate Check (Run 2 saved opt-in checkpoint):**
   - **PASS:** `SpeechCmd MCD` (`20.40 -> 18.62 dB`, `-1.78 dB`), `SpeechCmd rt_CER` (`0.917 -> 0.854`, `-6.3 pp`), `LibriSpeech test-clean MCD` (`19.56 -> 16.42 dB`, `-3.14 dB`), `LibriSpeech rt_CER` (`0.910 -> 0.882`, `-2.8 pp`), `RTF` (`0.0798` / `0.0606 <= 0.10`), `speaker_overlap = 0`, `sleep_zero_leaks = true`, `klatt_failover_ok = true`, frozen SHA-256 unchanged, `eval --session data/sessions/live` `Composite 100.0 / 100.0` (`70.01s`, `quar_leaks = 0`).
   - **PARTIAL / MIXED:** Run 2 shows strong monotonic affect responsiveness (`mel_l1 = 0.6075`) on both `F0 mean` and `RMS`, but with inverted sign relative to `arousal up => F0/RMS up` (`186.5 -> 157.6 -> 140.3 Hz`, `-37.54 -> -39.30 -> -41.06 dB`). Run 1 had positive monotonicity on both `F0` and `RMS` (`129.9 -> 132.6 -> 141.6 Hz`, `-29.88 -> -29.87 -> -29.55 dB`) but too-fast char duration (`~63 cps`, `rt_CER 1.000`). **Diagnosis:** shared `cond_proj`/`enc_blocks` gradient competition between negative-slope `dur_head` and positive-slope `f0_head`/`energy_head` plus weak arousal variance in neutral read speech without explicit emotional supervision (ESD/Expresso, research-tier). Kept opt-in; `README.md` leaderboard unchanged.
+
+### D-092 — Milestone 88: Speaker-Conditioned Synthesis & Consented Imitation (`AUDIO-4`) *(2026-12-21 — Completed — Opt-In, All Gates PASS)*
+- **Frozen Checkpoint Preservation:** `voice_cfm_16k.bpk` (`d87d374494d89d18948cf324f21460d57170e5374125915df862c46055404294`), `voice_vocos_16k.bpk` (`9b42f516fc61e7bf9732d5dc25b08832239bfe78183158e5a9a4e55487f3b03f`), and `speaker_encoder_192d.bpk` (`08a6c12859f1f6d720b4213795bda4f914c32207ebb3ee6bbe11ee2580dc2b6d`) verified SHA-256 unchanged; new opt-in checkpoint saved to `voice_speaker_cfm_16k.bpk` (`20.6M`).
+- **Architecture:** Reused `AcousticDetailEntry.speaker_embedding` (no new plane), added `VoiceImitationConsent` + `EpistemicWorldState` consent API & `remap_agent_id` migration, `DiscourseIntent::ConsentedImitation` (mapped to legacy slot `5`), `VoiceImitationPolicyError` + `synthesize_with_consent_policy` (with optional `-42 dBFS`, `14.5 kHz` disclosure watermark), and `SpeakerVoiceCfmModel` with FiLM conditioning (`spk_film_enc`, `spk_film_flow`) and `40%` speaker dropout toward the `[0.0; 192]` default self-voice persona.
+- **Training (`rocm-dev` BF16 `AdamW`, `216.7s`, `EXIT=0`):** `clips = 2,598` (`librispeech = 1,798`, `speechcmd = 800`), `speaker_overlap = 0`, `spk_dropout = 0.40`, `32` epochs, `bs = 32`, `lr = 6e-4`, `seed = 88`; `cfm = 3.1479` (`dur = 1.586`, `f0 = 0.248`, `en = 0.487`).
+- **Measured Results (`bench m88`, Vulkan RADV STRIX_HALO, `8` unseen `test-clean` speakers, `speaker_overlap = 0`):**
+
+| Arm | `Indep SECS` (`80d` DSP: same / diff / **margin**) | `M79 SECS` (`192d`: same / diff / **margin**) | Persona `EN/PT/ES/DE` (`indep`/`m79`) | Persona `affect` (`indep`/`m79`) | `LibriSpeech` `MCD` / `RTF` | Safety |
+|---|---|---|---|---|---|---|
+| **Step-0 (`baseline_no_spk`)** | `0.9001 / 0.9025 / -0.0024` | `0.1212 / 0.1251 / -0.0038` | `0.9858 / 0.5282` | `0.9969 / 0.8840` | `19.09 dB / 0.0372` | `consent=true, sleep=0` |
+| **M88 (`speaker_m88`, opt-in)** | **`0.9121 / 0.9068 / +0.0053`** | **`0.1571 / 0.0920 / +0.0651`** | **`0.9767` / `0.4526`** | **`0.9987` / `0.8788`** | `19.47 dB / 0.0572` | `consent=true, sleep=0` |
+
+- **Gate Check (all pre-registered `D-092` gates PASS):**
+  1. Unseen same-speaker > diff-speaker: `margin_indep_secs = +0.0053 > 0` (`+0.0077` vs Step-0) and `margin_m79_secs = +0.0651 > 0` (`+0.0689` vs Step-0) (**PASS**).
+  2. Persona stability: `EN/PT/ES/DE indep = 0.9767 >= 0.90` and `affect indep = 0.9987 >= 0.90` (**PASS**).
+  3. Policy & hygiene: `consent_gate_enforced = true`, `sleep_zero_leaks = true`, `speaker_overlap = 0`, `m88_imitation_refused_without_recorded_tom_consent_and_allowed_with_consent` PASS (**PASS**).
+  4. Frozen hashes unchanged & `eval --session data/sessions/live` `Composite 100.0 / 100.0` (`71.22s`, `quar_leaks = 0`) (**PASS**). `README.md` leaderboard unchanged (opt-in subsystem).

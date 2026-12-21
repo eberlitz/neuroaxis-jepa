@@ -398,13 +398,17 @@ pub use camera::{
 };
 pub use m64_bench::{M64BenchReport, print_m64_bench_report, run_m64_bench};
 pub use neural_voice::{
-    ExpressiveVoiceCfmModel, ExpressiveVoiceTrainConfig, ExpressiveVoiceTrainReport,
-    NeuralVoiceSynthesizer, NeuralVoiceTrainConfig, NeuralVoiceTrainReport,
-    VOICE_EXPRESSIVE_MAX_MEL_FRAMES, VoiceCfmConfig, VoiceCfmModel, VoiceExpressiveBenchReport,
-    VoiceVocosConfig, VoiceVocosModel, compute_monotonic_char_durations,
-    compute_voice_acoustic_metrics, extract_frame_prosody_targets, istft_16khz,
-    length_regulate_indices, print_voice_expressive_bench_report, run_voice_expressive_bench,
-    stft_features_16khz, train_expressive_neural_voice, train_neural_voice,
+    ConsentedSynthesisOutcome, ExpressiveVoiceCfmModel, ExpressiveVoiceTrainConfig,
+    ExpressiveVoiceTrainReport, NeuralVoiceSynthesizer, NeuralVoiceTrainConfig,
+    NeuralVoiceTrainReport, SPEAKER_VOICE_EMBED_DIM, SpeakerVoiceCfmModel, SpeakerVoiceTrainConfig,
+    SpeakerVoiceTrainReport, VOICE_EXPRESSIVE_MAX_MEL_FRAMES, VoiceCfmConfig, VoiceCfmModel,
+    VoiceExpressiveBenchReport, VoiceImitationPolicyError, VoiceSpeakerBenchReport,
+    VoiceVocosConfig, VoiceVocosModel, apply_imitation_watermark,
+    compute_monotonic_char_durations, compute_voice_acoustic_metrics,
+    extract_frame_prosody_targets, extract_indep_log_mel_stats_80d, istft_16khz,
+    length_regulate_indices, print_voice_expressive_bench_report, print_voice_speaker_bench_report,
+    run_voice_expressive_bench, run_voice_speaker_bench, stft_features_16khz,
+    train_expressive_neural_voice, train_neural_voice, train_speaker_neural_voice,
 };
 pub use speech_stream::{
     M64_SPEECH_HOLDOUT_PHRASES, SpeechStreamTrainConfig, SpeechStreamTrainReport,

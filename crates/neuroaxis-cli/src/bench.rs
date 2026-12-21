@@ -5251,6 +5251,56 @@ pub(crate) fn run_voice_expressive_bench_cli(args: &[String]) -> Result<(), Stri
     Ok(())
 }
 
+pub(crate) fn run_m88_bench_cli(args: &[String]) -> Result<(), String> {
+    let mut data_root = default_data_root();
+    let mut ckpt_dir: Option<PathBuf> = None;
+    let mut json_out: Option<PathBuf> = None;
+    let mut use_speaker = true;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--baseline" => use_speaker = false,
+            "--speaker" => use_speaker = true,
+            "--data-root" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    data_root = PathBuf::from(v);
+                }
+            }
+            "--ckpt-dir" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    ckpt_dir = Some(PathBuf::from(v));
+                }
+            }
+            "--json" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    json_out = Some(PathBuf::from(v));
+                }
+            }
+            other => return Err(format!("unknown option for bench m88: '{other}'")),
+        }
+        i += 1;
+    }
+    let ckpts = ckpt_dir.unwrap_or_else(|| data_root.join("checkpoints"));
+    let device = Device::default().without_autodiff();
+    let rep = neuroaxis_workspace::run_voice_speaker_bench(&data_root, &ckpts, use_speaker, &device)
+        .map_err(|e| format!("bench m88 failed: {e}"))?;
+    neuroaxis_workspace::print_voice_speaker_bench_report(&rep);
+    if let Some(path) = json_out {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+        }
+        let body = serde_json::to_string_pretty(&rep)
+            .map_err(|e| format!("serialize M88 report: {e}"))?;
+        fs::write(&path, body).map_err(|e| format!("write {}: {e}", path.display()))?;
+        println!("Wrote M88 benchmark JSON to {}", path.display());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod m91_tests {
     use super::*;

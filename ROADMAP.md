@@ -325,12 +325,14 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Verification gate:** MCD/CER/RTF/safety/hash/eval gates PASS (`frozen SHA-256 unchanged`, `sleep_zero_leaks=true`, `klatt_failover_ok=true`, `Composite 100.0`, `clippy` clean, full workspace tests PASS); arousal-sign polarity flagged as partial/mixed in `D-091`. Kept opt-in; `README.md` unchanged.
 - **Depends on:** `M79` soft (data policy: `D-066`). **Cost:** `~11 min` total (`377.6s` + `286.1s` `ROCm BF16`).
 
-### Milestone 88 — Speaker-Conditioned Synthesis & Consented Imitation *(Planned — `AUDIO-4`)*
+### Milestone 88 — Speaker-Conditioned Synthesis & Consented Imitation *(Completed — Opt-In, All Gates PASS — `AUDIO-4`, `D-092`)*
 - **Why:** A stable own voice and imitation on explicit request.
-- **Step 0:** after `M79`/`M87`, measure speaker similarity with an **independent frozen** encoder (SECS, `R-173`, circular if we reuse our own); naturalness via MCD + a small listening panel (UTMOS `R-172` needs an external wav2vec2 model, eval-only).
-- **Scope:** pooled speaker vector → FiLM on the CFM with `30–50%` dropout (default persona stays stable), via the existing `detail_anchor` hook (`cond[13..15]`) rather than a new plane; persona vector for the self voice; explicit imitation intent with a policy gate (consent record in ToM, disclosure/watermark option). No mel-prompt inpainting in v1.
-- **Verification gate:** same-speaker similarity above a different-speaker baseline on **unseen** speakers; persona stable across EN/PT/ES/DE and affect; **imitation refused without a recorded consent flag (unit test)**; emotion change keeps speaker similarity within the Step 0 tolerance; `0` frozen writes.
-- **Depends on:** `M79`, `M87`; user policy decision. **Cost:** a few GPU-h.
+- **Status:** Completed (`D-092`). Reused `AcousticDetailEntry.speaker_embedding` (no new plane), added `VoiceImitationConsent` + `EpistemicWorldState` consent API & `remap_agent_id` migration, `DiscourseIntent::ConsentedImitation`, `VoiceImitationPolicyError` + `synthesize_with_consent_policy` (optional `14.5 kHz` disclosure watermark), `SpeakerVoiceCfmModel` (FiLM conditioning + `40%` speaker dropout toward default self-voice persona), `extract_indep_log_mel_stats_80d` (non-circular independent SECS), CLI `train neural-voice --speaker` & `bench m88`.
+- **Outcome (`rocm-dev` BF16 `AdamW`, `216.7s`, `2,598` clips [`ls=1,798`, `sc=800`], `8` unseen `test-clean` speakers, `speaker_overlap=0`, saved opt-in `voice_speaker_cfm_16k.bpk`):**
+  - **Step-0 (`baseline_no_spk`):** `indep_secs 0.9001/0.9025 (-0.0024)`, `m79_secs 0.1212/0.1251 (-0.0038)`, `persona EN/PT/ES/DE indep=0.9858`, `affect indep=0.9969`.
+  - **M88 (`speaker_m88`):** **`indep_secs 0.9121/0.9068 (+0.0053)`**, **`m79_secs 0.1571/0.0920 (+0.0651)`**, `persona EN/PT/ES/DE indep=0.9767`, `affect indep=0.9987`, `LibriSpeech MCD=19.47 dB`, `RTF=0.0572`.
+- **Verification gate:** all pre-registered `D-092` gates PASS (`consent_gate_enforced=true`, `sleep_zero_leaks=true`, frozen SHA-256 unchanged, `Composite 100.0`, `clippy` clean, full workspace tests PASS). Kept opt-in; `README.md` unchanged.
+- **Depends on:** `M79`, `M87` (done). **Cost:** `216.7s` `ROCm BF16`.
 
 ---
 

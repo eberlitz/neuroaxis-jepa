@@ -8101,6 +8101,7 @@ mod tests {
             azimuth_est: 0.0,
             fine_log_mel: vec![0.1; 24 * 16],
             pcm_snippet: vec![0.0; 128],
+            speaker_embedding: None,
             epoch: 1,
         });
         let mut anchors = Vec::new();

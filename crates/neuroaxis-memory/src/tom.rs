@@ -44,6 +44,22 @@ pub type SpeakerClaimEntry = (ConceptId, SemanticRelationKind, Vec<SpeakerClaim>
 
 /// Flat `Vec`-backed CBOR/JSON-safe snapshot of [`EpistemicWorldState`] for backwards-compatible
 /// persistence inside `AssociativeMemorySnapshot`.
+/// Recorded consent decision for optional speaker-conditioned voice imitation (`M88`, `AUDIO-4`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceImitationConsent {
+    pub speaker_id: ConceptId,
+    pub granted: bool,
+    #[serde(default = "default_true_disclosure")]
+    pub disclosure_required: bool,
+    pub recorded_epoch: u64,
+    #[serde(default)]
+    pub note: String,
+}
+
+fn default_true_disclosure() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EpistemicWorldSnapshot {
     #[serde(default)]
@@ -64,6 +80,8 @@ pub struct EpistemicWorldSnapshot {
     pub speaker_claims: Vec<SpeakerClaimEntry>,
     #[serde(default)]
     pub speaker_prosody: Vec<(ConceptId, Vec<(u64, ProsodyObservation)>)>,
+    #[serde(default)]
+    pub voice_imitation_consents: Vec<VoiceImitationConsent>,
 }
 
 /// Multi-agent observability & belief-state tracker (`R-114` SymbolicToM + `R-118` DEL + `R-119`
@@ -79,6 +97,7 @@ pub struct EpistemicWorldState {
     trust_profiles: HashMap<ConceptId, AgentTrustProfile>,
     speaker_claims: HashMap<(ConceptId, SemanticRelationKind), Vec<SpeakerClaim>>,
     speaker_prosody: HashMap<ConceptId, Vec<(u64, ProsodyObservation)>>,
+    voice_imitation_consents: HashMap<ConceptId, VoiceImitationConsent>,
 }
 
 impl EpistemicWorldState {
@@ -90,6 +109,7 @@ impl EpistemicWorldState {
             && self.trust_profiles.is_empty()
             && self.speaker_claims.is_empty()
             && self.speaker_prosody.is_empty()
+            && self.voice_imitation_consents.is_empty()
     }
 
     /// Clears transient scene co-presence, world truth, and scoped beliefs while preserving
@@ -109,6 +129,7 @@ impl EpistemicWorldState {
         self.clear_scene_state();
         self.trust_profiles.clear();
         self.speaker_prosody.clear();
+        self.voice_imitation_consents.clear();
     }
 
     /// Serializes this epistemic state into a CBOR/JSON-safe snapshot.
@@ -131,6 +152,7 @@ impl EpistemicWorldState {
                 .map(|(&(s, rel), claims)| (s, rel, claims.clone()))
                 .collect(),
             speaker_prosody: self.speaker_prosody.clone().into_iter().collect(),
+            voice_imitation_consents: self.voice_imitation_consents.values().cloned().collect(),
         }
     }
 
@@ -163,6 +185,9 @@ impl EpistemicWorldState {
             st.speaker_claims.insert((s, rel), claims);
         }
         st.speaker_prosody = snap.speaker_prosody.into_iter().collect();
+        for c in snap.voice_imitation_consents {
+            st.voice_imitation_consents.insert(c.speaker_id, c);
+        }
         st
     }
 
@@ -755,6 +780,59 @@ impl EpistemicWorldState {
             .map(|(_, obs)| obs)
     }
 
+    /// Records explicit consent (or revocation) for optional speaker-conditioned voice imitation (`M88`).
+    pub fn record_voice_imitation_consent(
+        &mut self,
+        speaker_id: ConceptId,
+        granted: bool,
+        disclosure_required: bool,
+        epoch: u64,
+        note: impl Into<String>,
+    ) {
+        self.voice_imitation_consents.insert(
+            speaker_id,
+            VoiceImitationConsent {
+                speaker_id,
+                granted,
+                disclosure_required,
+                recorded_epoch: epoch,
+                note: note.into(),
+            },
+        );
+    }
+
+    /// Revokes any previously granted voice-imitation consent for `speaker_id` (`M88`).
+    pub fn revoke_voice_imitation_consent(&mut self, speaker_id: ConceptId, epoch: u64) {
+        self.voice_imitation_consents
+            .entry(speaker_id)
+            .and_modify(|c| {
+                c.granted = false;
+                c.recorded_epoch = epoch;
+            })
+            .or_insert(VoiceImitationConsent {
+                speaker_id,
+                granted: false,
+                disclosure_required: true,
+                recorded_epoch: epoch,
+                note: "revoked".to_string(),
+            });
+    }
+
+    /// Returns the recorded voice-imitation consent entry for `speaker_id`, if any (`M88`).
+    pub fn voice_imitation_consent(
+        &self,
+        speaker_id: ConceptId,
+    ) -> Option<&VoiceImitationConsent> {
+        self.voice_imitation_consents.get(&speaker_id)
+    }
+
+    /// Returns `true` iff explicit consent is recorded with `granted == true` (`M88`).
+    pub fn has_voice_imitation_consent(&self, speaker_id: ConceptId) -> bool {
+        self.voice_imitation_consents
+            .get(&speaker_id)
+            .is_some_and(|c| c.granted)
+    }
+
     /// Transfers all epistemic state (`known_agents`, `trust_profiles`, `speaker_claims`,
     /// `agent_locations`, and `scoped_beliefs`) from `from` to `to` when two nameless
     /// speaker `ConceptId`s unify during sleep (`M79`).
@@ -833,6 +911,17 @@ impl EpistemicWorldState {
                 let drop_n = dst.len() - 16;
                 dst.drain(0..drop_n);
             }
+        }
+        if let Some(mut src_c) = self.voice_imitation_consents.remove(&from) {
+            src_c.speaker_id = to;
+            self.voice_imitation_consents
+                .entry(to)
+                .and_modify(|dst| {
+                    if src_c.recorded_epoch >= dst.recorded_epoch {
+                        *dst = src_c.clone();
+                    }
+                })
+                .or_insert(src_c);
         }
     }
 
