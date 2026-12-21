@@ -55,6 +55,7 @@ use crate::perceptual::{
     VisionFileOrFramePipeline, compute_audio_window_ranges, extract_audio_descriptor_from_waveform,
     extract_vision_descriptor_96, project_perceptual_base, read_wav_mono,
 };
+use crate::reactive::{JEPA1_BANK_FILE, S1_SKILLS_FILE};
 use crate::reasoning::{CognitiveGoal, S2GoalStack};
 use crate::runtime::{
     CognitiveRuntime, RuntimeConfig, RuntimeEngineSnapshot, RuntimeHandle, RuntimeLoopStats,
@@ -718,7 +719,8 @@ pub fn spawn_async_inner_voice_worker(
         })
 }
 
-fn spawn_default_daemon_system1() -> Result<System1Handle, WorkspaceError> {
+/// Bootstrap `autonomic_guard` skill used until System 2 graduates a real one during sleep.
+pub fn default_daemon_s1_bank() -> Result<S1SkillBank, WorkspaceError> {
     let mut demos = Vec::with_capacity(8);
     for i in 0..8 {
         let mut obs = S1Observation::default();
@@ -746,8 +748,52 @@ fn spawn_default_daemon_system1() -> Result<System1Handle, WorkspaceError> {
     if let Some(skill) = skill_opt {
         bank.insert_compiled(skill, true);
     }
+    Ok(bank)
+}
+
+/// The session's saved S1 skill bank, saving the bootstrap bank when none exists so the session
+/// always holds what S1 runs (`M77`). A corrupt or skill-less file is left untouched and the
+/// bootstrap skill is used for this run.
+fn load_or_bootstrap_s1_bank(session_dir: &Path) -> Result<S1SkillBank, WorkspaceError> {
+    let path = session_dir.join(S1_SKILLS_FILE);
+    if !path.exists() {
+        let bank = default_daemon_s1_bank()?;
+        if let Err(e) = bank.save_json(&path) {
+            eprintln!("[daemon] failed saving bootstrap System 1 skills: {e}");
+        }
+        return Ok(bank);
+    }
+    match S1SkillBank::load_json(&path) {
+        Ok(bank) if bank.active().is_some() => Ok(bank),
+        Ok(_) => {
+            eprintln!(
+                "[daemon] '{}' has no active skill; using the bootstrap System 1 skill for this run",
+                path.display()
+            );
+            default_daemon_s1_bank()
+        }
+        Err(e) => {
+            eprintln!("[daemon] {e}; using the bootstrap System 1 skill for this run");
+            default_daemon_s1_bank()
+        }
+    }
+}
+
+/// The session's `JEPA-1` MOSAIC bank when present and readable, else an empty default bank.
+fn load_session_jepa1_bank(session_dir: &Path) -> MosaicExpertBank {
+    let path = session_dir.join(JEPA1_BANK_FILE);
+    if path.exists() {
+        match MosaicExpertBank::load_json(&path) {
+            Ok(bank) => return bank,
+            Err(e) => eprintln!("[daemon] {e}; starting JEPA-1 with an empty bank"),
+        }
+    }
+    MosaicExpertBank::new(Jepa1Config::default())
+}
+
+fn spawn_daemon_system1(session_dir: &Path) -> Result<System1Handle, WorkspaceError> {
     let handle = System1Runtime::spawn(
-        bank,
+        load_or_bootstrap_s1_bank(session_dir)?,
         SafetyConfig::default(),
         ArbitratorConfig::default(),
         50.0,
@@ -1271,7 +1317,9 @@ impl NeuroaxisDaemon {
         let socket_path = cfg.socket_path.clone();
 
         let s1_handle = if cfg.enable_system1 {
-            spawn_default_daemon_system1().ok()
+            spawn_daemon_system1(&cfg.session_dir)
+                .map_err(|e| eprintln!("[daemon] System 1 disabled: {e}"))
+                .ok()
         } else {
             None
         };
@@ -1279,7 +1327,7 @@ impl NeuroaxisDaemon {
         // unless `activate_jepa1_immediately` is requested (e.g. extended live soak certification).
         let jepa1_handle = if cfg.enable_jepa1 {
             Jepa1Runtime::spawn(
-                Arc::new(MosaicExpertBank::new(Jepa1Config::default())),
+                Arc::new(load_session_jepa1_bank(&cfg.session_dir)),
                 cfg.activate_jepa1_immediately,
             )
             .ok()
@@ -1646,9 +1694,16 @@ fn sleep_checkpoint_and_verify(
         if let Ok(Some(compiled_skill)) =
             handle.compile_s1_skill_if_ready(SkillId::new("autonomic_guard"), 16, 0.90)
         {
-            if let Ok(g) = shared.lock() {
-                if let Some(ref s1) = g.s1_handle {
+            let graduated = shared.lock().ok().and_then(|g| {
+                g.s1_handle.as_ref().and_then(|s1| {
                     s1.install_compiled_skill(compiled_skill, true);
+                    s1.bank_snapshot()
+                })
+            });
+            // Written after the shared lock is released so its `sync_data` never blocks IPC readers.
+            if let Some(bank) = graduated {
+                if let Err(e) = bank.save_json(&cfg.session_dir.join(S1_SKILLS_FILE)) {
+                    eprintln!("[daemon] failed saving graduated System 1 skills: {e}");
                 }
             }
         }
@@ -3272,6 +3327,44 @@ mod tests {
     use burn::prelude::Device;
     use neuroaxis_memory::{SleepConfig, seed_english_lexicon};
     use std::f32::consts::TAU;
+
+    fn m77_session(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("neuroaxis_m77_daemon_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("session dir");
+        dir
+    }
+
+    #[test]
+    fn s1_skill_bank_bootstraps_reloads_and_leaves_bad_files_untouched() {
+        let dir = m77_session("s1");
+        let path = dir.join(S1_SKILLS_FILE);
+        let boot = load_or_bootstrap_s1_bank(&dir).expect("bootstrap");
+        assert!(path.exists(), "bootstrap bank must be saved");
+        let checksum = |b: &S1SkillBank| b.active().map(|s| s.weights_checksum());
+        assert!(checksum(&boot).is_some());
+        assert_eq!(checksum(&load_or_bootstrap_s1_bank(&dir).expect("reload")), checksum(&boot));
+
+        for bad in ["{not json", r#"{"active_skill":null,"skills":[]}"#] {
+            fs::write(&path, bad).expect("write bad bank");
+            let bank = load_or_bootstrap_s1_bank(&dir).expect("fallback");
+            assert!(bank.active().is_some(), "falls back to the bootstrap skill for {bad}");
+            assert_eq!(fs::read_to_string(&path).expect("read"), bad, "bad file left untouched");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_jepa1_bank_loads_when_present_else_empty() {
+        let dir = m77_session("jepa1");
+        assert_eq!(load_session_jepa1_bank(&dir).expert_count(), 0);
+        let bank = crate::jepa1::tests::compact_test_bank();
+        bank.save_json(&dir.join(JEPA1_BANK_FILE)).expect("save bank");
+        let loaded = load_session_jepa1_bank(&dir);
+        assert_eq!(loaded.expert_count(), 1);
+        assert_eq!(loaded.bank_weights_checksum(), bank.bank_weights_checksum());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn daemon_loads_neural_encoders_from_checkpoint_dir_and_ingests_media_jobs() {

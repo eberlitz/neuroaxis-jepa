@@ -3216,3 +3216,52 @@ pub(crate) fn run_soak_live(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+
+/// `M77`: System-1-only reflex loop on CPU (no System 2, no GPU device); NMIs go to a local sink.
+pub(crate) fn run_reactive(args: &[String]) -> Result<(), String> {
+    use neuroaxis_workspace::reactive::{ReactiveConfig, ReactiveScript, run_reactive};
+
+    let session_dir = parse_string_flag(args, "--session")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_data_root().join("sessions").join("live"));
+    let script = ReactiveScript::parse(
+        parse_string_flag(args, "--script")?.as_deref().unwrap_or("clean"),
+    )
+    .map_err(|e| e.to_string())?;
+    let cfg = ReactiveConfig {
+        session_dir,
+        seconds: parse_f32_flag(args, "--seconds", 10.0)?,
+        tick_hz: parse_f32_flag(args, "--hz", 50.0)?,
+        script,
+    };
+    let r = run_reactive(&cfg).map_err(|e| e.to_string())?;
+    println!(
+        "reactive session={} script={:?} observations={} weights_unchanged={}",
+        cfg.session_dir.display(),
+        cfg.script,
+        r.observations_sent,
+        r.weights_unchanged
+    );
+    println!(
+        "s1_skill skill={} ticks={} p50_us={:.1} p99_us={:.1} mean_latency_us={:.2} max_latency_us={} safety_interventions={}",
+        r.s1.active_skill.as_deref().unwrap_or("-"),
+        r.s1.s1_ticks,
+        r.s1_p50_us.unwrap_or(f64::NAN),
+        r.s1_p99_us.unwrap_or(f64::NAN),
+        r.s1.s1_mean_latency_us,
+        r.s1.s1_max_latency_us,
+        r.s1.safety_interventions
+    );
+    match &r.jepa1 {
+        Some(j) => println!(
+            "jepa1 ticks={} mean_tick_ms={:.4} max_tick_ms={:.4} active_params={} experts={}",
+            j.ticks, j.mean_tick_ms, j.max_tick_ms, j.active_params_per_tick, j.expert_count
+        ),
+        None => println!("jepa1 off (no non-empty jepa1_bank.json in session)"),
+    }
+    println!("nmis total={} by_reason={:?}", r.total_nmis(), r.nmis_by_reason);
+    if !r.weights_unchanged {
+        return Err("weights changed during a reactive run (read-only invariant broken)".into());
+    }
+    Ok(())
+}

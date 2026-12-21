@@ -47,6 +47,7 @@ pub mod plausibility_train;
 pub mod policy;
 pub mod prosody;
 pub mod qa;
+pub mod reactive;
 pub mod reasoning;
 pub mod retention_gate;
 pub mod rim;
