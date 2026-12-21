@@ -1211,6 +1211,7 @@ pub struct ImaginationRoutedDecoder {
     renderer: ImaginationRenderer,
     ref_renderer: Option<RefGuidedImaginationRenderer>,
     pub detail_bank: Option<VisualDetailBank>,
+    shared_detail_bank: Option<std::sync::Arc<std::sync::Mutex<VisualDetailBank>>>,
     device: Device,
     steps: usize,
     pub last_rendered_frame: Option<SensoryFrame>,
@@ -1224,6 +1225,7 @@ impl ImaginationRoutedDecoder {
             renderer,
             ref_renderer: None,
             detail_bank: None,
+            shared_detail_bank: None,
             device,
             steps: DEFAULT_FLOW_STEPS,
             last_rendered_frame: None,
@@ -1238,6 +1240,15 @@ impl ImaginationRoutedDecoder {
     ) -> Self {
         self.ref_renderer = Some(ref_renderer);
         self.detail_bank = Some(detail_bank);
+        self
+    }
+
+    /// Shares a live RAM-only [`VisualDetailBank`] fed by non-imagined camera observations (`M92`).
+    pub fn with_shared_detail_bank(
+        mut self,
+        bank: std::sync::Arc<std::sync::Mutex<VisualDetailBank>>,
+    ) -> Self {
+        self.shared_detail_bank = Some(bank);
         self
     }
 }
@@ -1257,15 +1268,24 @@ impl RoutedDecoder for ImaginationRoutedDecoder {
             return;
         }
         let rendered = if let Some(ref_ren) = &self.ref_renderer {
-            let ref_chw = self
-                .detail_bank
-                .as_mut()
-                .and_then(|bank| bank.recall_best(z, packet.thought.epoch, 0.70))
-                .map(|(chw, _)| chw);
+            let shared_ref = self.shared_detail_bank.as_ref().and_then(|arc| {
+                arc.lock()
+                    .ok()
+                    .and_then(|mut bank| {
+                        bank.recall_best(z, packet.thought.epoch, 0.70)
+                            .map(|(chw, _)| chw.to_vec())
+                    })
+            });
+            let ref_chw = shared_ref.or_else(|| {
+                self.detail_bank
+                    .as_mut()
+                    .and_then(|bank| bank.recall_best(z, packet.thought.epoch, 0.70))
+                    .map(|(chw, _)| chw.to_vec())
+            });
             ref_ren.sample_euler_with_ref(
                 z,
                 None,
-                ref_chw,
+                ref_chw.as_deref(),
                 VISION_INPUT_SIZE,
                 self.steps,
                 packet.thought.epoch,

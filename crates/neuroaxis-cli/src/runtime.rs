@@ -700,6 +700,8 @@ pub(crate) fn run_daemon(args: &[String]) -> Result<(), String> {
     let enable_voice = args.iter().any(|a| a == "--voice");
     let disable_vocoder = args.iter().any(|a| a == "--no-vocoder");
     let disable_code_vocoder = args.iter().any(|a| a == "--no-code-vocoder");
+    let disable_imagination = args.iter().any(|a| a == "--no-imagination");
+    let enable_affect_meta = args.iter().any(|a| a == "--affect-meta");
     let exec_mode = parse_execution_mode_flag(args, ExecutionMode::EmbodiedRealtime)?;
     let enable_camera = args.iter().any(|a| a == "--cam");
     let camera_device = {
@@ -812,6 +814,8 @@ pub(crate) fn run_daemon(args: &[String]) -> Result<(), String> {
     cfg.sleep_every_study_items = sleep_every;
     cfg.max_epochs = max_epochs;
     cfg.exit_when_queue_empty = exit_when_queue_empty;
+    cfg.enable_imagination = !disable_imagination;
+    cfg.enable_affect_meta_params = enable_affect_meta;
     cfg.checkpoint_dir = Some(ckpt_dir);
     cfg.interleave_jobs = !no_interleave;
     cfg.modality_dropout_prob = modality_dropout;
@@ -1100,7 +1104,7 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
         None
     };
     let voice_synth = if enable_voice {
-        Some(NeuralVoiceSynthesizer::load_or_fallback(
+        Some(NeuralVoiceSynthesizer::load_speaker_or_fallback(
             VoiceProsodyConfig {
                 enable_pw_play: true,
                 output_wav_dir: Some(session_dir.join("voice")),

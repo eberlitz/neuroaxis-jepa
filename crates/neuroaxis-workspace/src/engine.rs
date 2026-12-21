@@ -1590,6 +1590,31 @@ impl CognitiveEngine {
         obs
     }
 
+    /// Identifies/mints a live speaker (`M79`) and updates their speaker-relative heard-prosody
+    /// baseline strictly in ToM (`M80`), never mutating `AffectModule` (invariant 4).
+    pub fn observe_spoken_audio(
+        &mut self,
+        speaker_embedding: &[f32],
+        pcm: &[f32],
+        sample_rate: u32,
+        voiced_secs: f32,
+    ) -> (neuroaxis_memory::SpeakerMatchResult, neuroaxis_memory::ProsodyObservation) {
+        let match_res = self.memory.identify_or_mint_speaker(
+            speaker_embedding,
+            voiced_secs,
+            self.epoch,
+            false,
+        );
+        let sid = match match_res {
+            neuroaxis_memory::SpeakerMatchResult::Matched { concept_id, .. }
+            | neuroaxis_memory::SpeakerMatchResult::Minted { concept_id, .. } => Some(concept_id),
+            neuroaxis_memory::SpeakerMatchResult::SelfVoiceEcho { .. }
+            | neuroaxis_memory::SpeakerMatchResult::AbstainedShortUtterance { .. } => None,
+        };
+        let obs = self.observe_heard_prosody(pcm, sample_rate, sid);
+        (match_res, obs)
+    }
+
     /// Attempts to answer an explicit Theory of Mind or metacognitive Self-Model query (`M62`).
     pub fn answer_tom_query(
         &self,
