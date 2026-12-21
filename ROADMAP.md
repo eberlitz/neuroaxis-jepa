@@ -2,7 +2,7 @@
 
 > **Token-Hygiene Policy:** Completed Phases 0–11 (`M0`–`M61` + `M60b`) are archived verbatim in [`docs/archive/ROADMAP_PHASES_0_11.md`](docs/archive/ROADMAP_PHASES_0_11.md). Phases 12–13 (`M62`–`M65c`) are summarised below; their full probe tables live in [`docs/JOURNAL.md`](docs/JOURNAL.md) (`D-056`–`D-061`). Roll finished phases into `docs/archive/` so this file stays compact.
 >
-> **Companion Roadmaps:** Native Grounded Dialogue Track (`M97`–`M104`, 100% LLM-free) lives in [`docs/ROADMAP_DIALOGUE.md`](docs/ROADMAP_DIALOGUE.md).
+> **Companion Roadmaps:** Native Grounded Dialogue Track (`M97`–`M112`, 100% LLM-free) lives in [`docs/ROADMAP_DIALOGUE.md`](docs/ROADMAP_DIALOGUE.md).
 >
 > **Provenance of the M67+ plan:** `D-062` (2026-12-19) audited the notes in `docs/tmp/` and the five verified reviews in `docs/tmp/reviews/`. Placeholder IDs from those reviews (`AUDIO-n`, `VISION-n`, `CODE-n`, `IO-n`, `DATA-n`, `BRAIN-n`) are mapped to milestones in the table below. Milestone numbers in the raw notes (`M67`, `M69`, `M70`, `M71`) were **not authoritative** and are replaced.
 >

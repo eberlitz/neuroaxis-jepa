@@ -1,8 +1,8 @@
-# `neuroaxis` Roadmap — Native Grounded Dialogue Track (`M97`–`M104`)
+# `neuroaxis` Roadmap — Native Grounded Dialogue Track (`M97`–`M112`)
 
 > **Token-Hygiene Companion to [`ROADMAP.md`](../ROADMAP.md):** Kept in its own file so `ROADMAP.md` stays lean. All contract rules from `ROADMAP.md` apply verbatim (`Step 0` pre-registered in `docs/JOURNAL.md`, `0` frozen `.bpk` writes unless promoted, eval-split isolation, `0` Idle/Sleep leaks, `eval --session data/sessions/live` `Composite 100.0`, 4 invariant tests, clippy `-D warnings`, no `unwrap`/`expect` in non-test code, additive `#[serde(default)]` schemas).
 >
-> **Core Posture:** 100% LLM-free (Invariant 2) and small for end users. Pairs `neuroaxis`'s non-verbal cognitive core (`JEPA-2`, `AssociativeMemory`, `ToM`, `SelfModel`, `AGM`) with a small neural Wernicke comprehension head (`M98`) and a Retrieve-and-Inpaint `BD3-LM` Broca decoder (`M99`), grounded in [`docs/REFERENCES.md`](REFERENCES.md) (`R-091`, `R-132`, `R-147`, `R-150`, and `R-238`–`R-252`).
+> **Core Posture:** 100% LLM-free (Invariant 2) and small for end users. Pairs `neuroaxis`'s non-verbal cognitive core (`JEPA-2`, `AssociativeMemory`, `ToM`, `SelfModel`, `AGM`) with a small neural Wernicke comprehension head (`M98`), a pure-latent `JEPA-2` conversational Discourse Director (`M109`), and a childhood-scale thought-to-speech `BD3-LM` Broca formulator (`M110`–`M111`), grounded in [`docs/REFERENCES.md`](REFERENCES.md) (`R-091`, `R-132`, `R-147`, `R-150`, and `R-238`–`R-272`).
 
 ---
 
@@ -20,7 +20,12 @@
 | `M104` | Balanced multilingual (`PT`/`EN`/`ES`/`DE`) multi-relation Broca adapter retraining | `DIALOGUE-8` | Heavy GPU *(Strix Halo `rocm-dev` — done)* |
 | `M105` | Broca fluency fixes: true `t_val`, optional clause-role `[MASK]`, polarity & subword monitor | `DIALOGUE-9` | CPU-only *(done)* |
 | `M106` | Bi-directional online new-language construction teaching in live chat | `DIALOGUE-10` | CPU-only *(done)* |
-| `M107` | Free multi-token `BD3-LM` (`B=4/8`) + `ReMDM` Broca v3 + `MAD-X`/`FOCUS` transfer *(Planned)* | `DIALOGUE-11` | Heavy GPU *(Strix Halo `rocm-dev`)* |
+| `M107` | Free multi-token `BD3-LM` (`B=4/8`) + `ReMDM` Broca v3 + `MAD-X`/`FOCUS` transfer *(done)* | `DIALOGUE-11` | Heavy GPU *(Strix Halo `rocm-dev` — done)* |
+| `M108` | Honest open-dialogue benchmark (`--open-dialogue`) & structured event/pragmatic frames *(planned)* | `DIALOGUE-12` | CPU-only *(zero `.bpk` writes)* |
+| `M109` | `JEPA-2` conversational Discourse Director & memory-anchored thought trajectory (`z_0 -> ... -> z_K`) *(planned)* | `DIALOGUE-13` | Light–Medium GPU *(Strix Halo `rocm-dev`)* |
+| `M110` | Childhood-scale (`30M–50M` tok) inverted-comprehension thought-to-speech Broca (`BD3-LM` `B=8`) *(planned)* | `DIALOGUE-14` | Heavy GPU *(Strix Halo `rocm-dev`)* |
+| `M111` | Re-entrant clause-by-clause free `BD3-LM` (`B=8`) + `ReMDM` + adaptive CFG live loop *(planned)* | `DIALOGUE-15` | CPU + Light GPU *(eval & live integration)* |
+| `M112` | Interactive teaching & sleep style consolidation (online memory + sleep LoRA/`MAD-X` replay) *(planned)* | `DIALOGUE-16` | CPU + Light GPU *(sleep replay)* |
 
 ## Dependency DAG
 
@@ -39,7 +44,37 @@ flowchart TD
   M103 --> M104["M104 balanced multilingual Broca adapters (done)"]
   M104 --> M105["M105 Broca fluency fixes (t_val + optional MASK + monitor)"]
   M105 --> M106["M106 bi-directional online new-language teaching"]
-  M106 --> M107["M107 free multi-token BD3-LM B=4/8 + ReMDM Broca v3 (planned)"]
+  M106 --> M107["M107 free multi-token BD3-LM B=4/8 + ReMDM Broca v3 (done)"]
+  M107 --> M108["M108 open-dialogue bench + event/pragmatic frames (planned)"]
+  M108 --> M109["M109 JEPA-2 Discourse Director + memory-anchored trajectory (planned)"]
+  M108 --> M110["M110 30M-50M tok thought-to-speech BD3-LM B=8 (planned)"]
+  M109 --> M110
+  M109 --> M111["M111 re-entrant clause-by-clause free BD3-LM + ReMDM + CFG (planned)"]
+  M110 --> M111
+  M111 --> M112["M112 interactive teaching + sleep style consolidation (planned)"]
+  M100 -.-> M112
+  M67 -.-> M112
+```
+
+### Target Dialogue Loop (`M108`–`M112`)
+
+```text
+Endless background mind (silent by default via OutputRouter, quarantined is_imagination=true [M67]):
+  ... -> [JEPA-2 ruminate] -> [Affect / Curiosity / Perception] -> ...
+                                      | (user speaks or salient event)
+                                      v
+Bounded, memory-anchored conversational train of thought (k = 0 .. K, K <= 6):
+  +---> JEPA-2 (16 slots) + Discourse Director predict next thought direction: z_hat_k
+  |          |
+  |          v
+  |     Hippocampus (AssociativeMemory / Episodic / Causal / ToM / Affect)
+  |     grounds z_hat_k into an EventPragmaticFrame & re-anchors the 16 slots
+  |          |
+  |          +-- ThinkMore   -> silent hop (update 16 slots, do not emit) -------+
+  |          +-- SpeakClause -> Broca (BD3-LM B=8 + ReMDM + adaptive CFG) writes  |
+  |          |                  clause k -> LeveltSelfMonitor -> re-entrant inner |
+  |          |                  speech feeds clause k back into 16 slots ---------+
+  |          +-- Yield       -> stop talking, return to listening / background mind
 ```
 
 ---
@@ -140,3 +175,55 @@ flowchart TD
 - **Scope:** Retrain `TextVocoder` v3 (`B=4` vs `B=8` A/B) on clean multi-relation conversational prose, enable `ReMDM` remasking + `PUNT`-style confidence/dependency scheduling inside multi-token clause decoding, and evaluate `MAD-X` invertible embedding adapters for low-resource languages (`ES`/`DE` + user-taught languages).
 - **Verification gate:** Clears pre-registered `distinct_2`, `round_trip_cosine`, and human-readability gains over `M105`/`M106` with `<= 250 ms`/turn, `100%` `Plane-3` fidelity, and `0` ungrounded hallucinations. **Verified (`D-102`):** Promoted **`B=8`** `text_vocoder_512d.bpk` (`367693a9...`, prose PPL `125.18 -> 71.76`, -43%; grounded PPL `20.28 -> 14.78`) over `B=4` (lower masked PPL `46.20` but noisier `"is to"` infill and `--multi-prop` `cos 0.5297`), plus **`es` `MAD-X`** invertible adapter (`0e5ae31d...`, `16.12 MiB` FP32, `d2 0.9167 -> 0.9333`, `cos 0.7482 -> 0.7494`); rejected `en`/`pt`/`de` adapters in favor of stronger `B=8` base. Final suite: `--broca` `d2=0.9120 (+0.0152 vs M106b)`, `cos=0.6859`, `acc=93.33%`, `fid=100%`, `hall=0/16`, `deg=0`, `inp=100%`, `mean=84.28ms`; `--multi-prop` `props=3.00`, `blocks=3.00`, `single=4/4`, `fid=100%`, `d2=0.7574 (+0.0056)`, `cos=0.5594 (+0.0078)`, `hall=0`, `mean=81.04ms`, `voice ok=true`; `--soak` `GATES_PASSED=true`; `--sense` `24/24 (100.0%)`. All 6 frozen non-vocoder SHA-256 hashes unchanged.
 - **Depends on:** `M106`. **Cost:** Heavy GPU (`rocm-dev` BF16).
+
+---
+
+## Milestone 108 — Honest Open-Dialogue Benchmark & Structured Event/Pragmatic Frames *(Planned — `DIALOGUE-12`)*
+- **Why:** Audits after `M107` exposed why live chat still sounded mechanical: (1) existing suites (`--broca`, `--multi-prop`, `--soak`, `--sense`) mostly tested `"What is X?"` infoboxes and repair hygiene; (2) `discourse_planner.rs` only planned single-subject outgoing triples (`Hypernym`/`HasProperty`/`LocatedIn`/`UsedFor`), flattening *who did what to whom, why, when, certainty, and stance* instead of rich event/pragmatic frames; and (3) `vocoder_pipeline.rs` discarded rich `qa.rs` answers and had no honest metric separating `FreeNeural` generation from `MaskedInpaint`, `TemplateFallback`, or `DirectAnchor`.
+- **Step 0 (`bench dialogue --open-dialogue --baseline`):** Build a held-out, disjoint `28`-case (`EN`/`PT`/`ES`/`DE`) suite (`dialogue_open_suite.json`, `m108-open-v1`) covering 7 real conversational move categories (`social_affect`, `compare`, `causal`, `episodic`, `verify_polarity`, `multi_turn_dialogue`, `teach_and_curiosity`). Record honest baseline `move_appropriateness_rate`, `grounding_fidelity`, `hallucination_count`, `spurious_concept_mint_count`, `free_gen_turn_rate`, `template_prefix_repetition_rate`, and real printed transcripts in `docs/JOURNAL.md` before modifying planner/engine/vocoder behavior.
+- **Scope:**
+  - Add `ReplyGenerationMode` (`FreeNeural`, `MaskedInpaint`, `TemplateFallback`, `DirectAnchor`) telemetry on `TextVocoderPipeline` (`R-266`).
+  - Expose `CognitiveEngine::last_qa_result()`, add multilingual greeting/social-turn hygiene (zero spurious concept minting on greetings/wellbeing), and enrich `qa.rs` for comparisons, reverse incoming `Causes` lookup, multilingual polarity verification, and episodic recall.
+  - Introduce structured **`EventPragmaticFrame`** & **`CommunicativeMove`** representations (`R-264`) in `discourse_planner.rs` capturing event roles, causal/comparative/episodic links, certainty, and stance (reading only public `thought.telemetry.affect` `AffectSnapshot`, Invariant 4; keeping `WERNICKE_ACTS` frozen in `wernicke_512d.bpk`).
+  - Realize specialized moves cleanly across `EN`/`PT`/`ES`/`DE` in `vocoder_pipeline.rs` without canned infobox prefixes while keeping `ExplainConcept` multi-proposition behavior untouched.
+- **Verification gate:** `disjoint_from_wic_dev && disjoint_from_prior_suites`; `move_appropriateness_rate >= 85.0%`; `hallucination_count == 0`; `spurious_concept_mint_count == 0` on non-teach turns; `0` frozen `.bpk` writes; zero regression on `M97`–`M107` suites; `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
+- **Depends on:** `M107` *(done)*. **Cost:** CPU only, zero `.bpk` writes.
+
+## Milestone 109 — `JEPA-2` Conversational Discourse Director & Memory-Anchored Thought Trajectory *(Planned — `DIALOGUE-13`)*
+- **Why:** Human conversation runs as a **bounded, alternating Cortex ↔ Hippocampus trajectory** (`thought_0 -> thought_1 -> ... -> thought_K`), while background thought runs silently and quarantined in the Default Mode Network (`R-272`). Today `Core v3` (`16` slots, recurrent depth `T ∈ [1..6]`) was trained mainly on sensorimotor/perceptual continuity (`SimWorld2D`, `LIBERO`), not discourse thought transitions, and pure open-loop latent rollouts drift/collapse without memory re-anchoring (`R-269` counterpoint).
+- **Step 0:** Measure open-loop `Core v3` discourse next-clause prediction cosine (`cos(z_hat_{k+1}, z_{k+1})`), stop-horizon F1, and drift over `k = 1..6` steps on held-out multi-sentence human replies (`EN`/`PT`/`ES`/`DE`) against copy-last and random baselines. Pre-register pass margins in `docs/JOURNAL.md`.
+- **Scope:**
+  - Train a detached `~2–4M` pure-`512d` latent **Discourse Director** head over frozen `Core v3` `16` slots + memory anchor (zero next-token prediction in the cognitive core, Invariant 2). Encode real multi-sentence human replies `[S_0, S_1, S_2]` to prompt `U` into `z_U -> z_0 -> z_1 -> z_2 -> STOP` with the frozen text encoder and train `(z_k, slots) -> (z_hat_{k+1}, action ∈ {ThinkMore, SpeakClause, Yield})` (`R-269`, `R-270`).
+  - Wire a **bounded (`K <= 6`) alternating rollout controller** where Cortex (`JEPA-2` + Director) predicts focus direction `z_hat_k`, Hippocampus (`AssociativeMemory`/`Episodic`/`Causal`/`ToM`) retrieves concrete grounded `EventPragmaticFrame`s matching `z_hat_k` and **re-anchors the `16` slots** to prevent latent drift (`R-269` counterpoint).
+  - Preserve **two-regime discipline**: continuous `daemon` background rumination stays silent by default via `OutputRouter` and quarantined (`is_imagination = true`, `M67`).
+- **Verification gate:** Beats copy-last & unanchored open-loop baselines on held-out next-clause latent cosine and `Yield`/stop F1 across `k = 1..6`; `0` background memory leaks (`M67` quarantine PASS); `0` frozen `Core v3` `.bpk` writes; `Composite 100.0`.
+- **Depends on:** `M108`. **Cost:** Light–Medium GPU (`rocm-dev`).
+
+## Milestone 110 — Childhood-Scale (`30M–50M` Tok) Inverted-Comprehension Thought-to-Speech Broca (`BD3-LM` `B=8`) *(Planned — `DIALOGUE-14`)*
+- **Why:** Our `60M` `TextVocoder` has seen only ~`2–4M` tokens of real prose split across 4 languages (and only `130` PT `oasst1` turns) — far below the `10M–100M`-word childhood exposure needed for fluid syntax and discourse flow (`R-271` BabyLM). Simultaneously, `vocoder_train.rs` (`load_oasst1_dialogue_docs` + `build_vocoder_slots_batch`) ignores `user_text`/`prev_turns` and encodes the target `assistant_text` itself into input slots, training Broca as an **autoencoder** rather than a **thought-to-speech formulator**, while unfiltered `oasst1` spam pairs amplify hallucination (`R-265`).
+- **Step 0:** Audit permissive multilingual conversational/narrative corpora (`30M–50M` tokens balanced across `EN`/`PT`/`ES`/`DE`, `docs/DATA_LICENSES.md`) with strict 13-gram/exact eval dedup against `M97`–`M108`. Snapshot `M108` `--open-dialogue` baseline and held-out response-conditioned `val_ppl` of frozen `M107` `B=8`. Pre-register A/B margins in `docs/JOURNAL.md`.
+- **Scope:**
+  - Build **inverted-comprehension** training pairs: run comprehension over real human dialogues/narratives to extract compressed `(prev_clause_latents, user_turn, EventPragmaticFrame/Plane-3 spans, move/act, affect, Core v3(context))` conditioning slots and train `BD3-LM` (`B=8`) to **freely expand** that compact frame into target clause `S_k` — **zero target-text leak into input slots**.
+  - Strictly filter incoherent/off-topic `oasst1` pairs (`R-265`, e.g. question-as-answer, semantic disconnect) and keep all world knowledge/beliefs outside Broca (Invariant 2).
+  - Train at clause-level horizon (`1–3` blocks of `B=8`, `8–24` tokens) with conditioning dropout (`p_uncond = 0.12`) for normalized CFG (`R-267`). Optional `60M` vs `90–120M` capacity A/B if `60M` saturates.
+- **Verification gate:** Beats `M107` `B=8` on held-out response-conditioned `val_ppl` across all 4 languages (`EN`/`PT`/`ES`/`DE`), free-generation coherence, and `inner_voice_round_trip_cosine` on `--open-dialogue` with `0` eval leakage; `Composite 100.0`.
+- **Depends on:** `M108`, `M109`. **Cost:** Heavy GPU (`rocm-dev` BF16).
+
+## Milestone 111 — Re-Entrant Clause-by-Clause Free `BD3-LM` (`B=8`) + `ReMDM` + Adaptive CFG Live Loop *(Planned — `DIALOGUE-15`)*
+- **Why:** Even with a childhood-scale `BD3-LM` formulator and a `JEPA-2` thought trajectory, live chat stays trapped in rigid 0/1-mask skeletons and lacks Baddeley's phonological loop (`R-272`) — where speaking clause `k` feeds back into working memory to spark and verify clause `k+1`.
+- **Step 0:** Snapshot `M110` `--open-dialogue` metrics (`free_gen_turn_rate`, `template_prefix_repetition_rate`, `distinct_2`, `move_appropriateness_rate`, `hallucination_count`, clause latency).
+- **Scope:**
+  - Close the **re-entrant clause-by-clause loop** (`R-241`, `R-272`): on each `SpeakClause` action from `M109`, generate `K=3` free multi-token `BD3-LM` (`B=8`) drafts using `ReMDM` remasking (`R-254`) + normalized early-horizon / dynamic low-confidence adaptive CFG (`R-267`, `R-268`) + soft `Plane-3` copy pointers.
+  - Upgrade `LeveltSelfMonitor` with entity/polarity faithfulness and cross-clause repetition guards (`R-249`, `R-266`), then **re-ingest the emitted clause** into `Core v3`'s `16` slots as quarantined inner speech (`is_imagination = true`) to steer `thought_{k+1}` until `Yield`.
+  - Demote `EpisodicConstructionBank` strictly to online `M106` unseeded L3 languages and grounding-safety failover; stream clauses to text and `M88` neural voice.
+- **Verification gate:** `free_gen_turn_rate >= 80%` on `EN`/`PT`/`ES`/`DE` in `bench dialogue --open-dialogue`, `template_prefix_repetition_rate <= 10%`, `hallucination_count == 0`, `move_appropriateness_rate >= 85%`, `<= 250 ms`/clause, zero regressions on `M97`–`M108`, `Composite 100.0`.
+- **Depends on:** `M109`, `M110`. **Cost:** CPU + Light GPU (eval & live integration).
+
+## Milestone 112 — Interactive Teaching & Sleep Style Consolidation *(Planned — `DIALOGUE-16`)*
+- **Why:** Once Broca freely verbalizes thought trajectories, live conversation can teach `neuroaxis` like a human — separating instant episodic/factual acquisition from gradual sleep-time phrasing and turn-taking adaptation (`R-074`, `R-075`, `R-260`).
+- **Step 0:** Define a `200`-turn longitudinal `EN`+`PT` interactive teaching & style-recast soak script measuring factual retention, phrasing-preference drift, halting quality, and rollback safety.
+- **Scope:**
+  - **Online tier (instant, `0` weight updates):** new facts, beliefs, corrections, lexical preferences, and episodic memories write directly to `AssociativeMemory` / `EpisodicMemory` (extending `M97`/`M106`).
+  - **Sleep tier (gradual, gated):** replay quarantined verified multi-turn exchanges and user phrasing recasts (`>= 50%` grounded external anchor replay preventing recursive collapse `R-075`) into lightweight per-language LoRA/`MAD-X` adapters (`<= 20 MiB`/lang, `R-260`) + Discourse Director halting preferences under `SleepRetentionGate` rollback (`R-074`).
+- **Verification gate:** `200`-turn `EN`+`PT` soak with `0` memory corruption, `0` spurious mints, `100%` correction persistence across restart, measurable style/recast adaptation without perplexity regression (`SleepRetentionGate` rollback verified), `0` frozen core `.bpk` writes, `Composite 100.0`.
+- **Depends on:** `M111` *(builds on `M100`, `M67`)*. **Cost:** CPU + Light GPU (sleep replay).
