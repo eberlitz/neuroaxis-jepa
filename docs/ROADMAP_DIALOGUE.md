@@ -77,6 +77,15 @@ Bounded, memory-anchored conversational train of thought (k = 0 .. K, K <= 6):
   |          +-- Yield       -> stop talking, return to listening / background mind
 ```
 
+### Multimodal Trajectory Fan-Out (`JEPA-2` Shared Brain → Detached Iterative Decoders)
+
+Every output modality shares the same upstream brain (`Perception → 512d Hub → JEPA-2 Core v3 [16 × 512d slots] → OutputRouter`, silent on Idle/Sleep) and fans out into detached, modality-specific iterative decoders sharing the 3-plane split:
+
+- **Writing / Code (`M110`–`M111`):** Discrete Block-Diffusion (`BD3-LM`) + `TextDetailBank` (`Plane-3` `COPY_i`).
+- **Spoken Voice (`M64`/`M87`/`M88`):** 2-stage — Broca clauses/phonemes → Continuous Flow Matching (`Matcha-TTS`) → `Vocos` waveform + speaker timbre (`Plane-3`, consent-gated).
+- **Visual Video Rollouts (`M66`/`M92`/`M94`):** Direct from `16 × 512d` slots (no text in between) → Continuous Rectified Flow Matching (pixel UNet) + `VisualDetailBank` (`ref_chw`, tagged `is_imagination = true` `M67`).
+- **Non-Speech Sound Imagination (`M93`):** Direct from `16 × 512d` slots (no text/phonemes in between) → Continuous Flow Matching → Mel → reuses `Vocos` + `Plane-3` acoustic detail (`is_imagination = true` `M67`).
+
 ---
 
 ## Milestone 97 — Dialogue State, Lexical Priming & Uncertainty-Gated Repair *(Completed `D-093` — `DIALOGUE-1`)*
@@ -198,6 +207,7 @@ Bounded, memory-anchored conversational train of thought (k = 0 .. K, K <= 6):
   - Train a detached `~2–4M` pure-`512d` latent **Discourse Director** head over frozen `Core v3` `16` slots + memory anchor (zero next-token prediction in the cognitive core, Invariant 2). Encode real multi-sentence human replies `[S_0, S_1, S_2]` to prompt `U` into `z_U -> z_0 -> z_1 -> z_2 -> STOP` with the frozen text encoder and train `(z_k, slots) -> (z_hat_{k+1}, action ∈ {ThinkMore, SpeakClause, Yield})` (`R-269`, `R-270`).
   - Wire a **bounded (`K <= 6`) alternating rollout controller** where Cortex (`JEPA-2` + Director) predicts focus direction `z_hat_k`, Hippocampus (`AssociativeMemory`/`Episodic`/`Causal`/`ToM`) retrieves concrete grounded `EventPragmaticFrame`s matching `z_hat_k` and **re-anchors the `16` slots** to prevent latent drift (`R-269` counterpoint).
   - Preserve **two-regime discipline**: continuous `daemon` background rumination stays silent by default via `OutputRouter` and quarantined (`is_imagination = true`, `M67`).
+  - Keep **distinct trajectory/Director heads** over the shared `16 × 512d` `Core v3` slots: semantic **conversational discourse transitions** (`z_0 → … → z_K` for language/voice) and **physical/sensorimotor `dt` rollouts** (for imagined video `M66`/`M92`/`M94` and non-speech sound `M93`) share the same `512d` hub but follow different transition dynamics.
 - **Verification gate:** Beats copy-last & unanchored open-loop baselines on held-out next-clause latent cosine and `Yield`/stop F1 across `k = 1..6`; `0` background memory leaks (`M67` quarantine PASS); `0` frozen `Core v3` `.bpk` writes; `Composite 100.0`.
 - **Depends on:** `M108`. **Cost:** Light–Medium GPU (`rocm-dev`).
 
