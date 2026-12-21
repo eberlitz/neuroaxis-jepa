@@ -68,6 +68,7 @@
 | `M117` | Audio dual-stream split (Speech + Environmental `BYOL-A`/`HTS-AT-Tiny`) & VAD/entropy gate | `AUDIO-6` | Audio |
 | `M118` | Text multi-view encoders: `64d` ColBERT late-interaction sense head + sparse byte-trigram RRF | `TEXT-1` | Text / Memory |
 | `M119` | Multi-encoder fusion hygiene (`RMSNorm` + `α_k` gains, branch dropout, `z_shared`/`z_private`) | `BRAIN-8` | Brain / Multimodal |
+| `M120` | Compact vision dual-tower (Spatial `I-JEPA` + Semantic `SigLIP` loss) & opt-in `swap-encoder` plug-in | `VISION-6` | Vision |
 
 Numbering is a dependency order **except** that `M66` (pre-existing number) depends on `M67`, and `M91`/`M92`/`M93` depend on `M66`; see the DAG.
 
@@ -90,6 +91,7 @@ flowchart TD
     M94["M94 motion-regime LoRA & video rollouts"]
     M95["M95 fixation mask head (optional)"]
     M113["M113 selective Mind's Eye/Ear monitor & sketchpad"]
+    M120["M120 compact I-JEPA + SigLIP vision dual-tower"]
   end
   subgraph B["Brain track"]
     M68["M68 compute interoception"]
@@ -161,6 +163,10 @@ flowchart TD
   M72 --> M118
   M117 --> M119
   M118 --> M119
+  M73 --> M120
+  M76a --> M120
+  M120 --> M119
+  M120 -.-> M76b
   M70 --> M85
   M70 --> M86
   M85 --> M86
@@ -500,6 +506,15 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Verification gate:** Zero regression across `COCO`, `ESC-50`, `SpeechCmd`, `WiC`, and `LoCoMo`; clears pre-registered missing-modality robustness and `z_shared`/`z_private` decorrelation gains; `0` frozen core `.bpk` writes; `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
 - **Depends on:** `M117`, `M118` *(pairs with `M59`)*. **Cost:** CPU + Light GPU (adapter-only training).
 
+### Milestone 120 — Compact Vision Dual-Tower (Spatial `I-JEPA` + Semantic `SigLIP`) & Opt-In `swap-encoder` Plug-In *(Planned — `VISION-6`)*
+- **Why:** Pairing spatial SSL with pairwise `SigLIP` loss (`R-277`, superior to InfoNCE/NT-Xent at local Strix Halo `bs=64–256` and targeting `SugarCrepe 61.2%` swap failures) is high-ROI — *provided* we reject the `~108M` (`ViT-S/16 + ViT-B/16 ≈ 430 MiB`, `8×` the entire `54.3 MiB` encoder stack) trap that severely underfits from scratch on local subsets (validated by `M73` `D-087`, where local `PD12M+Open Images` dropped `COCO R@10` to `8.6%`).
+- **Step 0:** Snapshot frozen `vision_encoder_512d.bpk` (`COCO R@10 11.7%`, `SugarCrepe 61.2%`, `ESC-50 64.5%`, `SpeechCmd 93.1%`) and total encoder footprint (`54.3 MiB`); pre-register margins for Arm A (native compact dual-tower) and optional Arm B (`swap-encoder` plug-in) in `docs/JOURNAL.md`.
+- **Scope:**
+  - **Arm A (Default Native From-Scratch Compact Dual-Tower, `~10–20M` total):** pair compact `Haar-ResSE` / `ConvNeXt-Pico` semantic tower trained with **`SigLIP` sigmoid pairwise loss** (`R-277`, `bs=64–256`) + a compact **`I-JEPA` spatial SSL tower** (`R-278`) trained on unlabeled `PD12M` (`CC0` images, zero synthetic-caption dependency) + `SimWorld2D`/`LIBERO`/`DMControl` frames; fuse with `M119` (`RMSNorm` + `α_k`, branch dropout, `z_shared`/`z_private`). Any use of `PD12M` Florence-2 captions (`MIT`) is explicitly tagged `Synthetic-distillable` with provenance disclosure (`docs/DATA_LICENSES.md`).
+  - **Arm B (Opt-In Swappable Pretrained Sensor Plug-In via `swap-encoder`, Invariant 5):** strictly outside the core brain (aligned via closed-form `swap-encoder` without retraining `JEPA-2` core weights), allowing opt-in Apache-2.0 sensors (`DINOv2-S` + `SigLIP 2`) when users want `70%+` COCO / `80%+` SugarCrepe without multi-week GPU pretraining; never replaces the compact native from-scratch default.
+- **Verification gate:** Arm A stays within `~10–20M` params (`<= 80 MiB` FP32), beats Step-0 `SugarCrepe` (`> 61.2%`) and `COCO R@10` (`> 11.7%`) with `0` `COCO val2017`/dHash overlap and `0` audio regression (`ESC-50 >= 64.5%`, `SpeechCmd >= 93.1%`); Arm B (if wired) passes zero-retrain `swap-encoder` alignment with `0` frozen core `.bpk` writes; `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
+- **Depends on:** `M73` *(done)*, `M76a` *(done)*, `M119` *(fusion hygiene)*. **Cost:** ~2–6 GPU-h (`rocm-dev`) for Arm A; inference-only alignment for opt-in Arm B.
+
 ---
 
 ## Rejected / Deferred (with reasons)
@@ -527,6 +542,7 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 | `CIB-JEPA`-style IB on latents | Rejected | Guardrail (`D-062`); observation-level only (`M95`). |
 | `ViT-FCG-JEPA` Stage-1 offline causal discovery (`R-216`) | Rejected | Offline batch ZCA + `16×` permutation RFF Ridge + Pass-2 conflicts with continuous online learning and breaks under uncalibrated moving-camera parallax (`DROID-100` `k=10 ΔXYZ R² = -0.373`); kurtosis weighting is neutral on strong patch features. Only deployed mechanisms are cherry-picked (`M95`, `M91`). |
 | Non-speech 24 kHz voice path | Deferred | Would change `VOICE_SAMPLE_RATE` and break frozen checkpoints. |
+| `108M` `ViT-S/16 + ViT-B/16` from-scratch dual vision tower (`~430 MiB`) | Rejected | `~8×` entire `54.3 MiB` encoder stack; severely underfits on local `PD12M` subsets (`M73` `D-087`); replaced by compact `10–20M` `I-JEPA + SigLIP` (`M120`) or opt-in `swap-encoder` plug-in. |
 
 ## Recommended Next 3 Steps
 
