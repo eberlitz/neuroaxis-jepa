@@ -1,0 +1,6 @@
+[profile.default]
+# Process-per-test isolates Burn Flex's global `device.seed()` RNG safely while keeping
+# peak RSS well inside the 14G/18G cgroup memory wall on Strix Halo (30 GiB CPU RAM).
+test-threads = 6
+slow-timeout = { period = "60s", terminate-after = 4 }
+fail-fast = false

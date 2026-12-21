@@ -28,7 +28,7 @@ use neuroaxis_grounding::{
     TextVocoderConfig, VOCODER_BLOCK_SIZE, VOCODER_COND_DIM, VOCODER_INTENT_CODE,
     VOCODER_LANG_CODE, VOCODER_MAX_COPY_SLOTS, VOCODER_MAX_SEQ_LEN, VOCODER_MAX_SLOTS,
     VocoderBucketMasks, VocoderOptimizerKind, build_vocoder_cond_vec,
-    canonicalize_code_goal_for_lang,
+    canonicalize_code_goal_for_lang, sparse_cross_entropy_nll,
 };
 use neuroaxis_memory::AssociativeMemory;
 
@@ -1418,6 +1418,8 @@ pub fn train_code_vocoder(
             let mut total_masked_w = 0.0f32;
             let mut total_copy_pos = 0.0f32;
 
+            let u0_t = splitmix64_unit_f32(&mut rng);
+            let inv_bs = 1.0f32 / (bs.max(1) as f32);
             for (row, samp) in slice.iter().enumerate() {
                 let (t, rb_w) = if let Some((hs, he)) = samp.fixed_hole {
                     let hlen = he.saturating_sub(hs).max(1);
@@ -1426,7 +1428,7 @@ pub fn train_code_vocoder(
                     // iterative multi-step diffusion denoising sees realistic intermediate states!
                     (t_eff, 1.0f32)
                 } else {
-                    let u = splitmix64_unit_f32(&mut rng);
+                    let u = (u0_t + (row as f32) * inv_bs).fract();
                     let t_val = 0.08 + 0.92 * u;
                     (t_val, (1.0 / t_val.clamp(0.18, 1.0)).min(5.5))
                 };
@@ -1594,12 +1596,11 @@ pub fn train_code_vocoder(
                 );
                 let h_sel = h_blk.reshape([n_tok, d_model]).select(0, idx_t);
                 let v_sel = vocoder.forward_lm_head_2d(h_sel).cast(FloatDType::F32);
-                let log_probs = activation::log_softmax(v_sel, 1);
                 let tgt_t = Tensor::<2, Int>::from_data(
                     TensorData::new(masked_tgt, [padded_m, 1]),
                     &train_dev,
                 );
-                let nll = -log_probs.gather(1, tgt_t).reshape([padded_m]);
+                let nll = sparse_cross_entropy_nll(v_sel, tgt_t);
                 let mw_t =
                     Tensor::<1>::from_data(TensorData::new(masked_w, [padded_m]), &train_dev)
                         .cast(FloatDType::F32);
@@ -1609,10 +1610,9 @@ pub fn train_code_vocoder(
                     .forward_lm_head(h_blk)
                     .reshape([n_tok, v_size])
                     .cast(FloatDType::F32);
-                let log_probs = activation::log_softmax(v_flat, 1);
                 let tgt_t =
                     Tensor::<2, Int>::from_data(TensorData::new(tgt_i32, [n_tok, 1]), &train_dev);
-                let nll = -log_probs.gather(1, tgt_t).reshape([n_tok]);
+                let nll = sparse_cross_entropy_nll(v_flat, tgt_t);
                 let mw_t =
                     Tensor::<1>::from_data(TensorData::new(mask_w.clone(), [n_tok]), &train_dev)
                         .cast(FloatDType::F32);
@@ -1875,9 +1875,8 @@ fn evaluate_code_vocoder_val(
         let idx_t = Tensor::<1, Int>::from_data(TensorData::new(masked_idx, [n_m]), device);
         let h_sel = h_blk.reshape([b * blk, d_model]).select(0, idx_t);
         let v_sel = vocoder.forward_lm_head_2d(h_sel).cast(FloatDType::F32);
-        let lp = activation::log_softmax(v_sel.clone(), 1);
         let tgt_t = Tensor::<2, Int>::from_data(TensorData::new(masked_tgt.clone(), [n_m, 1]), device);
-        let nll_t = -lp.gather(1, tgt_t).reshape([n_m]);
+        let nll_t = sparse_cross_entropy_nll(v_sel.clone(), tgt_t);
         if let Ok(v) = nll_t
             .into_data()
             .convert::<f32>()

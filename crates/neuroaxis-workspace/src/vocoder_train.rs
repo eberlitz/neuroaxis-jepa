@@ -32,7 +32,7 @@ use neuroaxis_grounding::{
     VOCODER_INTENT_NARRATIVE, VOCODER_INTENT_REFUSAL, VOCODER_INTENT_REPORT_FACT,
     VOCODER_INTENT_STATEMENT, VOCODER_LANG_EN, VOCODER_LANG_OTHER, VOCODER_LANG_PT,
     VOCODER_MAX_COPY_SLOTS, VOCODER_MAX_SLOTS, VocoderBucketMasks, VocoderOptimizerKind,
-    build_vocoder_cond_vec,
+    build_vocoder_cond_vec, sparse_cross_entropy_nll,
 };
 use neuroaxis_memory::AssociativeMemory;
 
@@ -1320,11 +1320,12 @@ pub fn train_text_vocoder(
             let mut total_masked_w = 0.0f32;
             let mut total_copy_pos = 0.0f32;
 
+            let u0_t = ((splitmix64_next(&mut rng) >> 33) as f32) / (u32::MAX as f32);
+            let inv_bs = 1.0f32 / (bs.max(1) as f32);
             for (row, samp) in slice.iter().enumerate() {
-                // Sample diffusion noise level `t in [0.08, 1.0]`, with 15% full-block `t = 1.0`
-                // cold-start supervision matching inference step 0.
-                let r_t = splitmix64_next(&mut rng);
-                let u = ((r_t >> 33) as f32) / (u32::MAX as f32);
+                // Stratified low-discrepancy diffusion noise level `t in [0.08, 1.0]`, with 15%
+                // full-block `t = 1.0` cold-start supervision matching inference step 0.
+                let u = (u0_t + (row as f32) * inv_bs).fract();
                 let t = if u < 0.15 { 1.0 } else { 0.08 + 0.92 * u };
                 noise_t_vals.push(t);
                 // Rao-Blackwellized MDLM ELBO weight `1 / t` (clamped for low variance).
@@ -1460,12 +1461,11 @@ pub fn train_text_vocoder(
                 );
                 let h_sel = h_blk.reshape([n_tok, d_model]).select(0, idx_t);
                 let v_sel = vocoder.forward_lm_head_2d(h_sel).cast(FloatDType::F32);
-                let log_probs = activation::log_softmax(v_sel, 1);
                 let tgt_t = Tensor::<2, Int>::from_data(
                     TensorData::new(masked_tgt, [padded_m, 1]),
                     &train_dev,
                 );
-                let nll = -log_probs.gather(1, tgt_t).reshape([padded_m]);
+                let nll = sparse_cross_entropy_nll(v_sel, tgt_t);
                 let mw_t =
                     Tensor::<1>::from_data(TensorData::new(masked_w, [padded_m]), &train_dev)
                         .cast(FloatDType::F32);
@@ -1475,10 +1475,9 @@ pub fn train_text_vocoder(
                     .forward_lm_head(h_blk)
                     .reshape([n_tok, v_size])
                     .cast(FloatDType::F32);
-                let log_probs = activation::log_softmax(v_flat, 1);
                 let tgt_t =
                     Tensor::<2, Int>::from_data(TensorData::new(tgt_i32, [n_tok, 1]), &train_dev);
-                let nll = -log_probs.gather(1, tgt_t).reshape([n_tok]);
+                let nll = sparse_cross_entropy_nll(v_flat, tgt_t);
                 let mw_t =
                     Tensor::<1>::from_data(TensorData::new(mask_w.clone(), [n_tok]), &train_dev)
                         .cast(FloatDType::F32);
@@ -1730,12 +1729,11 @@ pub fn train_text_vocoder(
                 );
                 let h_sel = h_blk.reshape([n_tok, d_model]).select(0, idx_t);
                 let v_sel = eval_voc.forward_lm_head_2d(h_sel).cast(FloatDType::F32);
-                let log_probs = activation::log_softmax(v_sel, 1);
                 let tgt_t = Tensor::<2, Int>::from_data(
                     TensorData::new(vmasked_tgt, [vn_masked, 1]),
                     &infer_dev,
                 );
-                let nll = -log_probs.gather(1, tgt_t).reshape([vn_masked]);
+                let nll = sparse_cross_entropy_nll(v_sel, tgt_t);
                 if batch_gnd_w > 0.5 {
                     let gw_t = Tensor::<1>::from_data(
                         TensorData::new(vmasked_gnd_w, [vn_masked]),
@@ -2672,9 +2670,11 @@ pub fn train_vocoder_lang_adapters(
                 let mut c_flat = Vec::with_capacity(bs * VOCODER_COND_DIM);
                 let mut t_vals = Vec::with_capacity(bs);
                 let mut m_cnt = 0.0f32;
-                for samp in slice {
-                    // M104: partial-mask density `t in [0.12, 0.42]` matching M101-M103 canvas infilling.
-                    let u = ((splitmix64_next(&mut rng) >> 33) as f32) / (u32::MAX as f32);
+                let u0_t = ((splitmix64_next(&mut rng) >> 33) as f32) / (u32::MAX as f32);
+                let inv_bs = 1.0f32 / (bs.max(1) as f32);
+                for (row, samp) in slice.iter().enumerate() {
+                    // M104: stratified partial-mask density `t in [0.12, 0.42]` matching M101-M103 canvas infilling.
+                    let u = (u0_t + (row as f32) * inv_bs).fract();
                     let t = 0.12 + 0.30 * u;
                     t_vals.push(t);
                     let mut row_masked = false;
@@ -2752,11 +2752,10 @@ pub fn train_vocoder_lang_adapters(
                 let logits = voc_ad
                     .forward_lm_head_2d_with_adapter(h_sel, Some(&adapter))
                     .cast(FloatDType::F32);
-                let log_p = burn::tensor::activation::log_softmax(logits, 1);
                 let tgt_2d = Tensor::<2, Int>::from_data(TensorData::new(m_tgt, [padded_m, 1]), &train_dev);
                 let mw_t = Tensor::<1>::from_data(TensorData::new(m_w, [padded_m]), &train_dev)
                     .cast(FloatDType::F32);
-                let nll = log_p.gather(1, tgt_2d).reshape([padded_m]).neg();
+                let nll = sparse_cross_entropy_nll(logits, tgt_2d);
                 let loss = (nll * mw_t).sum().div_scalar(m_cnt.max(1.0));
                 ep_loss_acc = ep_loss_acc + loss.clone().detach();
                 let grads = loss.backward();
@@ -2863,11 +2862,10 @@ pub fn train_vocoder_lang_adapters(
                     let logits = frozen_voc
                         .forward_lm_head_2d_with_adapter(vh_sel, Some(&eval_adp))
                         .cast(FloatDType::F32);
-                    let log_p = burn::tensor::activation::log_softmax(logits, 1);
                     let tgt_2d = Tensor::<2, Int>::from_data(TensorData::new(vm_tgt, [padded_vm, 1]), &infer_dev);
                     let vmw_t = Tensor::<1>::from_data(TensorData::new(vm_w, [padded_vm]), &infer_dev)
                         .cast(FloatDType::F32);
-                    let nll = log_p.gather(1, tgt_2d).reshape([padded_vm]).neg();
+                    let nll = sparse_cross_entropy_nll(logits, tgt_2d);
                     vs_acc = vs_acc + (nll * vmw_t).sum().div_scalar(vm_cnt.max(1.0));
                 }
                 let vs = vs_acc

@@ -1750,12 +1750,22 @@ pub(crate) fn run_bench_backend(args: &[String]) -> Result<(), String> {
         other => return Err(format!("invalid --clip '{other}' (use norm|value|none)")),
     };
     let mut opt = match optim_str.as_str() {
-        "adamw" => neuroaxis_grounding::init_fp32_master_adamw(1.0e-2, clip_cfg),
-        "adamw-cwd" => neuroaxis_grounding::init_fp32_master_adamw_with_cwd(1.0e-2, true, clip_cfg),
-        "muon" => neuroaxis_grounding::init_hybrid_normuon(1.0e-2, false, false, clip_cfg),
-        "muon-cwd" => neuroaxis_grounding::init_hybrid_normuon(1.0e-2, false, true, clip_cfg),
-        "normuon" => neuroaxis_grounding::init_hybrid_normuon(1.0e-2, true, false, clip_cfg),
-        "normuon-cwd" => neuroaxis_grounding::init_hybrid_normuon(1.0e-2, true, true, clip_cfg),
+        "adamw" => neuroaxis_grounding::BatchedHybridOptimizer::new_adamw(1.0e-2, false, clip_cfg),
+        "adamw-cwd" => {
+            neuroaxis_grounding::BatchedHybridOptimizer::new_adamw(1.0e-2, true, clip_cfg)
+        }
+        "muon" => neuroaxis_grounding::BatchedHybridOptimizer::new_hybrid_normuon(
+            1.0e-2, false, false, clip_cfg,
+        ),
+        "muon-cwd" => neuroaxis_grounding::BatchedHybridOptimizer::new_hybrid_normuon(
+            1.0e-2, false, true, clip_cfg,
+        ),
+        "normuon" => neuroaxis_grounding::BatchedHybridOptimizer::new_hybrid_normuon(
+            1.0e-2, true, false, clip_cfg,
+        ),
+        "normuon-cwd" => neuroaxis_grounding::BatchedHybridOptimizer::new_hybrid_normuon(
+            1.0e-2, true, true, clip_cfg,
+        ),
         other => {
             return Err(format!(
                 "invalid --optim '{other}' (use adamw|adamw-cwd|muon|muon-cwd|normuon|normuon-cwd)"
@@ -1852,12 +1862,11 @@ pub(crate) fn run_bench_backend(args: &[String]) -> Result<(), String> {
             let v_logits = vocoder
                 .forward_lm_head_2d(h_sel)
                 .cast(burn::tensor::FloatDType::F32);
-            let log_probs = burn::tensor::activation::log_softmax(v_logits, 1);
             let tgt_t = burn::tensor::Tensor::<2, burn::tensor::Int>::from_data(
                 burn::tensor::TensorData::new(masked_tgt.clone(), [n_masked, 1]),
                 &train_dev,
             );
-            let nll = -log_probs.gather(1, tgt_t).reshape([n_masked]);
+            let nll = neuroaxis_grounding::sparse_cross_entropy_nll(v_logits, tgt_t);
             let mw_t = burn::tensor::Tensor::<1>::from_data(
                 burn::tensor::TensorData::new(masked_w.clone(), [n_masked]),
                 &train_dev,
@@ -1869,12 +1878,11 @@ pub(crate) fn run_bench_backend(args: &[String]) -> Result<(), String> {
                 .forward_lm_head(h_blk)
                 .reshape([n_tok, v_size])
                 .cast(burn::tensor::FloatDType::F32);
-            let log_probs = burn::tensor::activation::log_softmax(v_logits, 1);
             let tgt_t = burn::tensor::Tensor::<2, burn::tensor::Int>::from_data(
                 burn::tensor::TensorData::new(tgt_i32.clone(), [n_tok, 1]),
                 &train_dev,
             );
-            let nll = -log_probs.gather(1, tgt_t).reshape([n_tok]);
+            let nll = neuroaxis_grounding::sparse_cross_entropy_nll(v_logits, tgt_t);
             let mw_t = burn::tensor::Tensor::<1>::from_data(
                 burn::tensor::TensorData::new(mask_w.clone(), [n_tok]),
                 &train_dev,

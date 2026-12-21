@@ -1188,3 +1188,24 @@
 - **Pre-Registered Promotion Gates (set BEFORE `M107` GPU training):**
   - Base `BD3-LM` (`m107_arm_b8.bpk` / `m107_arm_b4.bpk` vs frozen `B=16`): promote only if arm beats `B=16` on validation prose PPL AND achieves `--broca` `cos >= 0.688`, `fid == 100%`, `hall == 0/16`, `deg == 0`, `mean <= 250ms` AND holds/improves `--multi-prop`.
   - `MAD-X` invertible adapters (`en`/`pt`/`es`/`de`, `<= 20 MB` FP32/lang): promote per language only if it beats both no-adapter winning base AND `M106b` on its held-out `--broca` slice.
+
+### D-103 — Training & Test Speedup Round 2: 3D Batched Polar Express, Sparse-Gather LSE CE, Stratified `t`, and `cargo-nextest` *(2026-12-21)*
+- **Paper-Backed Design & Counterpoints:**
+  - *Adopted (zero quality risk / mathematically exact):*
+    - Shape-bucketed 3D batched Polar Express: `Dion3` (`arXiv:2608.11612`), `Polar Express` (ICLR 2026 Oral, `arXiv:2505.16932`; kept full 5 iters because 2–3 iters degrade final val loss).
+    - Direct sparse-gather + LogSumExp cross-entropy (`sparse_cross_entropy_nll`): `Milakov & Gimelshein` (`arXiv:1805.02867`), `CCE` (ICLR 2025 Oral, `arXiv:2411.09009`), `Liger Kernel` (`arXiv:2410.10989`).
+  - *Adopted (variance reduction, zero extra FLOPs):*
+    - Stratified low-discrepancy `t` sampling `u_i = (u_0 + i / bs).fract()` in `BD3-LM` trainers: `MDLM` (NeurIPS 2024, `arXiv:2406.07524`), `VDM` (`arXiv:2107.00630` App. I.1), `BD3-LM` (ICLR 2025 Oral, `arXiv:2503.09573`).
+  - *Explicitly rejected / reverted from A/B:*
+    - Flat-buffer `Tensor::cat`/`slice` `AdamW` over all non-Muon tensors regressed `adamw --clip none` by **`+6.37 ms/step`** (`55.53 -> 61.90 ms/step`) on Burn `0.22.1` CubeCL (individual copy kernels instead of pointer-array `_foreach`); reverted non-Muon params to native per-tensor `Fp32MasterAdamW`.
+    - Dropping FP32 master weights / 8-bit states / stochastic rounding rejected per `arXiv:2010.06192`, `arXiv:2110.02861`, `arXiv:2610.36587`, `arXiv:2610.41073` (GPU is dispatch-bound at ~14% VRAM, not memory-bound).
+    - Batch-size LR scaling counterpoint logged: `Dang, Wen & Malladi` (`arXiv:2610.08975`) warns no universal LR scaling rule holds across scales/batch sizes.
+- **ROCm BF16 A/B (`TextVocoder 19.5M`, `seq=64`, `masked_only_lm=true`, `AMD Radeon 8060S`):**
+  - `normuon bs=64` unsynced: **`89.71 ms` (orig) → `73.34 ms` (R1) → `66.93 ms/step` (R2, `1.34×` faster total; `p95 145.77 -> 69.07 ms`, `loss=9.1671->4.4484`, `all_finite=true`, `vram=3.85GiB`)**.
+  - `adamw --clip none bs=64` unsynced: **`56.12 ms/step`** (parity with R1 `55.53 ms/step`, `loss=9.1671->4.9254`, `vram=3.88GiB`).
+  - `normuon bs=128` unsynced: **`130.66 ms` (R1) → `123.73 ms/step` (R2, `1,035 samples/s`, `vram=5.19GiB`)**.
+  - `sparse_cross_entropy_nll` vs `activation::log_softmax` (R2): `-1.1 ms/step` (`66.95 vs 68.05 ms/step`) and **`-0.71 GiB` VRAM** (`3.19 vs 3.90 GiB`) with `< 1e-5` forward/backward parity.
+- **Parallel Test Runner (`cargo-nextest 0.9.154` + `.config/nextest.toml`):**
+  - Process-per-test (`test-threads = 6`, `RAYON_NUM_THREADS = 4`) isolates Burn Flex's global `device.seed()` RNG safely with zero shared-path races.
+  - Full workspace suite (540 tests): **`~525s` (orig) → `157.29s` workspace / `3m26s` total (`--test-threads=1`) → `48s` (`cargo nextest`, `~11×` faster total)**.
+
