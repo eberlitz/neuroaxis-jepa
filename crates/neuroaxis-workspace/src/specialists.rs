@@ -41,6 +41,8 @@ pub struct UtteranceAnalysis {
     pub unknown_ratio: f32,
     pub predictions: Vec<InductionPrediction>,
     pub episode_roles: EpisodeRoles,
+    /// Unknown or low-confidence spans withheld from induction for clarification (`M97`).
+    pub uncertain_spans: Vec<(String, f32)>,
 }
 
 /// Result produced by [`SpatialVisualSpecialist`] on visual or multimodal input.
@@ -1059,9 +1061,37 @@ impl SyntacticRelationalSpecialist {
         text: &str,
         context_hint: &[f32],
         visual_cat_scores: Option<&[(SemanticCategory, f32); 4]>,
+        learner: Option<&mut SyntacticFrameLearner>,
+        epoch: u64,
+        source: RelationSource,
+    ) -> Result<UtteranceAnalysis, MemoryError> {
+        Self::analyze_with_learner_source_and_gate(
+            memory,
+            lang,
+            text,
+            context_hint,
+            visual_cat_scores,
+            learner,
+            epoch,
+            source,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn analyze_with_learner_source_and_gate(
+        memory: &mut AssociativeMemory,
+        lang: &LanguageTag,
+        text: &str,
+        context_hint: &[f32],
+        visual_cat_scores: Option<&[(SemanticCategory, f32); 4]>,
         mut learner: Option<&mut SyntacticFrameLearner>,
         epoch: u64,
         source: RelationSource,
+        dialogue_gate: Option<(
+            &neuroaxis_core::SelfModel,
+            &crate::grammar_rules::GrammarRuleStore,
+        )>,
     ) -> Result<UtteranceAnalysis, MemoryError> {
         let dim = memory.dim();
         let mut resolved = Self::resolve_tokens_bidirectional(memory, lang, text);
@@ -1334,7 +1364,9 @@ impl SyntacticRelationalSpecialist {
         }
 
         let mut actions: Vec<CognitiveAction> = fission_actions;
-        let def_handled_pair = if source == RelationSource::InnerVoice {
+        let def_handled_pair = if source == RelationSource::InnerVoice
+            || (dialogue_gate.is_some() && text.trim_end().ends_with('?'))
+        {
             None
         } else {
             try_learn_definitional_relation_with_source(
@@ -1462,6 +1494,7 @@ impl SyntacticRelationalSpecialist {
 
         // Pass 2: multi-category zero-shot concept induction (disabled for `InnerVoice` to prevent hallucination writes).
         let mut predictions: Vec<InductionPrediction> = Vec::new();
+        let mut uncertain_spans: Vec<(String, f32)> = Vec::new();
         if source != RelationSource::InnerVoice {
         for i in 0..n {
             if !resolved.is_unknown[i] {
@@ -1469,6 +1502,23 @@ impl SyntacticRelationalSpecialist {
             }
             if let Some((dx, dy)) = def_handled_pair {
                 if i == dx || i == dy {
+                    continue;
+                }
+            }
+            // M97: In dialogue mode, never mint pronouns, determiners, conjunctions, negation cues, copulas, or question-cue typos.
+            if let Some((_, grammar)) = dialogue_gate {
+                let tok = resolved.tokens[i].as_str();
+                if grammar.is_pronoun_or_interrogative(lang, tok)
+                    || grammar.is_determiner(lang, tok)
+                    || grammar.is_negation_cue(lang, tok)
+                    || grammar.looks_like_question_cue_typo(lang, tok)
+                    || grammar.is_single_token_relation_cue(lang, tok)
+                    || grammar.plural_conjunction(lang).is_some_and(|c| c == tok)
+                    || is_definitional_copula(tok)
+                {
+                    if grammar.looks_like_question_cue_typo(lang, tok) {
+                        uncertain_spans.push((tok.to_string(), 0.78));
+                    }
                     continue;
                 }
             }
@@ -1513,6 +1563,47 @@ impl SyntacticRelationalSpecialist {
                 !neuroaxis_memory::is_noise_like_surface(&p.surface)
                     && !neuroaxis_memory::is_non_inducible_function_word(&p.surface)
             }) {
+                // M97: Gate unanchored uncertain dialogue predictions behind `SelfModel` before minting,
+                // while preserving structurally anchored slots (`Det`, `SpatialPrep`, `MotionVerb`, `Prep`).
+                if let Some((self_model, _)) = dialogue_gate {
+                    let prev_is_anchor = i.checked_sub(1).is_some_and(|j| {
+                        !resolved.is_unknown[j]
+                            && matches!(
+                                resolved.resolved_pos[j],
+                                PartOfSpeech::Determiner
+                                    | PartOfSpeech::SpatialPreposition
+                                    | PartOfSpeech::MotionVerb
+                                    | PartOfSpeech::Preposition
+                            )
+                    });
+                    let next_is_anchor = (i + 1 < n)
+                        && !resolved.is_unknown[i + 1]
+                        && matches!(
+                            resolved.resolved_pos[i + 1],
+                            PartOfSpeech::Determiner | PartOfSpeech::SpatialPreposition
+                        );
+                    let has_structural_anchor =
+                        prev_is_anchor || next_is_anchor || visual_cat_scores.is_some();
+                    if !has_structural_anchor {
+                        if !learner_ready {
+                            if n <= 2 {
+                                uncertain_spans.push((pred.surface.clone(), 0.72));
+                            }
+                            continue;
+                        }
+                        let uncertainty = (1.0 - pred.confidence).clamp(0.10, 0.95);
+                        let decision = self_model.evaluate_decision_gate(
+                            pred.confidence,
+                            0.0,
+                            uncertainty,
+                            Some("text_io"),
+                        );
+                        if !matches!(decision.action, neuroaxis_core::KnowDoAbstain::Answer) {
+                            uncertain_spans.push((pred.surface.clone(), uncertainty));
+                            continue;
+                        }
+                    }
+                }
                 let pre_existing = memory
                     .lookup_lexeme(lang, &pred.surface)
                     .is_some_and(|h| !h.is_empty());
@@ -1556,6 +1647,36 @@ impl SyntacticRelationalSpecialist {
                     assigned_id,
                 });
                 predictions.push(pred);
+            } else if dialogue_gate.is_some()
+                && (n == 1
+                    || (n <= 3
+                        && !i.checked_sub(1).is_some_and(|j| {
+                            !resolved.is_unknown[j]
+                                && matches!(
+                                    resolved.resolved_pos[j],
+                                    PartOfSpeech::Determiner
+                                        | PartOfSpeech::SpatialPreposition
+                                        | PartOfSpeech::MotionVerb
+                                        | PartOfSpeech::Preposition
+                                )
+                        })
+                        && !((i + 1 < n)
+                            && !resolved.is_unknown[i + 1]
+                            && matches!(
+                                resolved.resolved_pos[i + 1],
+                                PartOfSpeech::Determiner | PartOfSpeech::SpatialPreposition
+                            ))))
+            {
+                // M97: Withhold isolated or short unanchored dialogue unknowns from provisional
+                // minting. Emit clarification only on isolated unknowns (`n == 1`) or utterances
+                // with no resolved content concepts.
+                let surface = &resolved.tokens[i];
+                if surface.chars().count() >= 2
+                    && !neuroaxis_memory::is_non_inducible_function_word(surface)
+                    && (n == 1 || active_concepts.is_empty())
+                {
+                    uncertain_spans.push((surface.clone(), 0.72));
+                }
             } else if n >= 2
                 && resolved.tokens[i].chars().count() >= 2
                 && !neuroaxis_memory::is_non_inducible_function_word(&resolved.tokens[i])
@@ -1613,6 +1734,7 @@ impl SyntacticRelationalSpecialist {
             unknown_ratio,
             predictions,
             episode_roles,
+            uncertain_spans,
         })
     }
 
@@ -2070,6 +2192,7 @@ pub fn run_multimodal_induction_step(
                 unknown_ratio: 0.0,
                 predictions: Vec::new(),
                 episode_roles: EpisodeRoles::default(),
+                uncertain_spans: Vec::new(),
             },
             None,
         )),

@@ -819,3 +819,26 @@
 - **Verdict:** **FAIL, 5/6 runs** (every p99 ≤ 50 µs; the `surprise` run's median `6.8 µs` exceeds 5 µs). Not re-run, as pre-registered.
 - **Reading (unverified):** unlike the earlier failures, this is not a single stall: the `surprise` run's whole distribution sits ~3× higher (p50 `6.8` vs `1.8–2.7 µs`, mean `8.76` vs `2.1–2.8 µs`). The `surprise` script changes no code path in the timed span (same `infer` + safety filter; only `prediction_surprise` differs and is read by the arbitrator outside the span), so the likely cause is the OS running the unpinned thread on an efficiency core for that run. Not verified: per-run core placement was not recorded. Next step, if wanted: pre-register a run that records the core type / sets a macOS QoS class, which would be a design change (thread priority), not a measurement change.
 - **Net M77 status:** 5/6 gate criteria pass; the compiled-skill latency criterion failed under both the mean (2/6 runs) and the median/p99 (1/6 runs) formulations. Typical latency is `~2 µs` (p50) with p99 `11–18 µs` on 5/6 runs, vs the `20 ms` tick period.
+
+### D-093 — Milestone 97: Dialogue State, Lexical Priming & Uncertainty-Gated Repair (`DIALOGUE-1`) *(2026-12-21 — Completed — All Gates PASS)*
+- **Suite:** Held-out `60`-dialogue multilingual diagnostic suite (`data/eval/dialogue/diagnostic_60.json`, `15` EN / `15` PT / `15` ES / `15` DE) covering `typo_interrogative`, `lexical_priming`, `lexical_correction`, `factual_correction`, `deixis_pronouns`, and `unknown_clarify_and_followup`.
+- **Architecture:**
+  - Ephemeral decaying per-dialogue lexical priming (`AssociativeMemory::{prime_lexeme, decay_lexical_priming, primed_label, preferred_label, clear_lexical_priming}`, `R-242`) checked first by `label_for` and `build_live_vocoder_inputs` (`copy_spans`).
+  - `6`-turn `DialogueTurn` ring buffer + `DialogueAct` enum in `DiscourseMemory`, wired to `EpistemicWorldState` (`M62` ToM) with lazy `user_speaker` / `neuroaxis_self` agent registration.
+  - Data-driven 1st/2nd-person deixis (`FirstPersonSpeaker`/`SecondPersonSelf`) in `GrammarRuleStore`: EN/PT rules in `with_seeded_en_pt_defaults()`, ES/DE rules isolated in opt-in `seed_multilingual_dialogue_rules()` so unseeded L3 languages stay empty (`M65`, Invariant 1). 1st/2nd-person surfaces are preserved inline in normalized text while `coref_binds` activates speaker/self concepts.
+  - `try_handle_contrast_repair` (`"X, não Y"` lexical preference + AGM `contradict_relation` factual correction), data-driven `looks_like_question_cue_typo` (`"oque"`, `"whatis"`, `"quees"`, `"wasist"`), and `SelfModel` + structural-anchor uncertainty gating in `SyntacticFrameLearner::predict_unknown` and `SyntacticRelationalSpecialist`.
+- **Pre-Registered Verification Gate (set BEFORE M97 implementation):**
+  - `spurious_concept_mint_rate == 0.00%`, `lexical_mirror_rate >= 95.00%`, `clarify_on_unknown_rate >= 90.00%`, `repair_accuracy >= 90.00%`, `deixis_accuracy >= 90.00%`, `followup_accuracy == 100.00%`, `0` frozen `.bpk` writes, `eval --session data/sessions/live` `Composite 100.0`, `clippy -D warnings` clean, workspace tests + 4 invariant tests PASS.
+- **Measured `bench dialogue` Results (`data/baselines/m97_step0_baseline.json` vs `data/baselines/m97_post_results.json`, `81ms`, CPU-only):**
+
+| Metric | Step 0 Baseline | Post-M97 | Delta | Pre-Registered Gate |
+|---|---:|---:|---:|---|
+| `spurious_concept_mint_rate` | `91.67%` (`55/60`) | **`0.00%` (`0/60`)** | `-91.67 pp` | `== 0.00%` (**PASS**) |
+| `lexical_mirror_rate` | `0.00%` (`0/20`) | **`100.00%` (`20/20`)** | `+100.00 pp` | `>= 95.00%` (**PASS**) |
+| `clarify_on_unknown_rate` | `0.00%` (`0/16`) | **`100.00%` (`16/16`)** | `+100.00 pp` | `>= 90.00%` (**PASS**) |
+| `repair_accuracy` | `0.00%` (`0/16`) | **`100.00%` (`16/16`)** | `+100.00 pp` | `>= 90.00%` (**PASS**) |
+| `deixis_accuracy` | `43.75%` (`7/16`) | **`100.00%` (`16/16`)** | `+56.25 pp` | `>= 90.00%` (**PASS**) |
+| `followup_accuracy` | `100.00%` (`4/4`) | **`100.00%` (`4/4`)** | `+0.00 pp` | `== 100.00%` (**PASS**) |
+
+- **Per-lang Post-M97:** `[de]`, `[en]`, `[es]`, `[pt]` each `mint=0/15 mirror=5/5 clarify=4/4 repair=4/4 deixis=4/4 followup=1/1`.
+- **Verification Gate:** `0` `.bpk` writes (`git status --short`), `cargo clippy --offline --workspace --all-targets -- -D warnings` **0 issues**, `cargo test --offline --workspace -- --test-threads=1` **500 passed (17 suites, 287.48s)**, `eval --session data/sessions/live` **`Composite Score: 100.0 / 100.0`** (`72.73s`, `quar_leaks=0`, `prov_leaks=0`, `idle_ok=true`, `iv_containment=true`).

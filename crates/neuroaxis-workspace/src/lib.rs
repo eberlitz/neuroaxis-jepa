@@ -11,6 +11,7 @@ pub mod daemon;
 pub mod decoders;
 pub mod declarative_index;
 pub mod deep_sleep;
+pub mod dialogue_bench;
 pub mod discourse;
 pub mod embodied;
 pub mod encoder_alignment;
@@ -97,6 +98,10 @@ pub use declarative_index::{DeclarativeMemoryIndex, ensure_conceptnet_commonsens
 pub use deep_sleep::{
     DeepSleepConfig, DeepSleepDistiller, DeepSleepReport, GroundedAnchorSample, RoleDistillExample,
     SpeechDistillSample, role_prototype_vec,
+};
+pub use dialogue_bench::{
+    DEFAULT_DIALOGUE_SUITE_PATH, DialogueBenchConfig, DialogueBenchReport, DialogueLangStats,
+    print_dialogue_bench_comparison, print_dialogue_bench_report, run_dialogue_bench,
 };
 pub use embodied::{
     ActiveInferenceMotorController, AgentBody, EmbodiedGoal, EmbodiedObservation,

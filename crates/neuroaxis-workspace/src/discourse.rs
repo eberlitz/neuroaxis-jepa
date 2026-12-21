@@ -2,9 +2,11 @@
 //! technical/diff hygiene, clause segmentation, rolling working-memory coreference,
 //! and table-driven EN/PT typed relation induction without an LLM or separate code brain.
 
+use std::collections::VecDeque;
+
 use neuroaxis_core::{
     CognitiveAction, ConceptId, EpisodeRoles, LanguageTag, PartOfSpeech, SemanticCategory,
-    normalize_token, singularize_en_lemma, tokenize_words,
+    SemanticRelationKind, normalize_token, singularize_en_lemma, tokenize_words,
 };
 use neuroaxis_memory::{AssociativeMemory, MemoryError, RelationLearnStatus, RelationSource};
 
@@ -298,7 +300,39 @@ pub fn segment_clauses(text: &str) -> Vec<String> {
     segment_clauses_with_grammar(text, &LanguageTag::en(), default_grammar_rule_store())
 }
 
-/// Rolling working-memory coreference state tracking salient referents across clauses.
+/// Maximum number of recent conversational turns retained in [`DiscourseMemory`] (`M97`).
+pub const DIALOGUE_HISTORY_CAPACITY: usize = 6;
+
+/// High-level communicative act tracked per dialogue turn (`M97`, consumed by `M98`/`M99`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+pub enum DialogueAct {
+    Query,
+    Assert,
+    Teach,
+    LexicalCorrect,
+    FactualCorrect,
+    FollowUp,
+    Clarify,
+    Acknowledge,
+    #[default]
+    Unknown,
+}
+
+/// One conversational turn inside the bounded `6`-turn ring buffer (`M97`).
+#[derive(Debug, Clone)]
+pub struct DialogueTurn {
+    pub epoch: u64,
+    pub speaker: Option<ConceptId>,
+    pub is_system: bool,
+    pub lang: LanguageTag,
+    pub raw_text: String,
+    pub parsed_act: DialogueAct,
+    pub active_concepts: Vec<ConceptId>,
+    pub primed_surfaces: Vec<(ConceptId, LanguageTag, String)>,
+    pub last_system_claim: Option<(ConceptId, SemanticRelationKind, ConceptId)>,
+}
+
+/// Rolling working-memory coreference & multi-turn dialogue state (`M18` + `M97`).
 #[derive(Debug, Clone, Default)]
 pub struct DiscourseMemory {
     last_person: Option<(ConceptId, String)>,
@@ -307,6 +341,16 @@ pub struct DiscourseMemory {
     last_entity: Option<(ConceptId, String)>,
     last_entity_is_grounded_person: bool,
     last_plural_agents: Vec<(ConceptId, String)>,
+    /// Bounded `6`-turn multi-turn conversational history (`M97`).
+    turns: VecDeque<DialogueTurn>,
+    /// Active 1st-person dialogue speaker (`eu`/`I`/`yo`/`ich`, `M97`).
+    current_speaker: Option<(ConceptId, String)>,
+    /// Active 2nd-person addressee (`SelfModel` agent: `você`/`you`/`tú`/`du`, `M97`).
+    self_agent: Option<(ConceptId, String)>,
+    /// Last structured relational claim emitted by the system (for `"não Y"` repairs).
+    last_system_claim: Option<(ConceptId, SemanticRelationKind, ConceptId)>,
+    /// Active conversational topic for 3rd-person follow-up resolution (`ele`/`isso`/`it`).
+    last_topic: Option<(ConceptId, String)>,
 }
 
 impl DiscourseMemory {
@@ -317,6 +361,67 @@ impl DiscourseMemory {
         self.last_entity = None;
         self.last_entity_is_grounded_person = false;
         self.last_plural_agents.clear();
+        self.turns.clear();
+        self.last_system_claim = None;
+        self.last_topic = None;
+    }
+
+    pub fn set_current_speaker(&mut self, id: ConceptId, label: String) {
+        self.current_speaker = Some((id, label));
+    }
+
+    pub fn current_speaker(&self) -> Option<&(ConceptId, String)> {
+        self.current_speaker.as_ref()
+    }
+
+    pub fn set_self_agent(&mut self, id: ConceptId, label: String) {
+        self.self_agent = Some((id, label));
+    }
+
+    pub fn self_agent(&self) -> Option<&(ConceptId, String)> {
+        self.self_agent.as_ref()
+    }
+
+    pub fn set_last_system_claim(
+        &mut self,
+        claim: Option<(ConceptId, SemanticRelationKind, ConceptId)>,
+    ) {
+        self.last_system_claim = claim;
+    }
+
+    pub fn last_system_claim(&self) -> Option<(ConceptId, SemanticRelationKind, ConceptId)> {
+        self.last_system_claim
+    }
+
+    pub fn set_last_topic(&mut self, id: ConceptId, label: String) {
+        self.last_topic = Some((id, label));
+    }
+
+    pub fn last_topic(&self) -> Option<&(ConceptId, String)> {
+        self.last_topic.as_ref()
+    }
+
+    /// Appends a turn into the bounded `6`-turn ring buffer (`M97`).
+    pub fn record_turn(&mut self, turn: DialogueTurn) {
+        if let Some(claim) = turn.last_system_claim {
+            self.last_system_claim = Some(claim);
+        }
+        if self.turns.len() >= DIALOGUE_HISTORY_CAPACITY {
+            self.turns.pop_front();
+        }
+        self.turns.push_back(turn);
+    }
+
+    pub fn recent_turns(&self) -> &VecDeque<DialogueTurn> {
+        &self.turns
+    }
+
+    pub fn last_user_turn(&self) -> Option<&DialogueTurn> {
+        self.turns.iter().rev().find(|t| !t.is_system)
+    }
+
+    pub fn last_system_turn(&self) -> Option<&DialogueTurn> {
+        self.turns.iter().rev().find(|t| t.is_system)
     }
 
     /// Updates salient entity antecedents from the highest-weighted resolved concepts of a clause.
@@ -514,6 +619,8 @@ impl DiscourseMemory {
                 .or(self.last_person.as_ref())
                 .or(self.last_object.as_ref()),
             PronounReferentClass::PluralAgents => self.last_entity.as_ref(),
+            PronounReferentClass::FirstPersonSpeaker => self.current_speaker.as_ref(),
+            PronounReferentClass::SecondPersonSelf => self.self_agent.as_ref(),
         }
     }
 
@@ -569,7 +676,18 @@ impl DiscourseMemory {
                     if let Some((cid, label)) = self.referent_for_class(class) {
                         if !label.is_empty() && *label != lower {
                             resolved.push((*cid, lower, label.clone()));
-                            out_tokens.push(format!("{lead}{label}{trail}"));
+                            // Keep 1st/2nd-person deictic surfaces intact in the sentence text so
+                            // QA patterns ("what did you see?") and Verb-clash heuristics ("eu banco")
+                            // continue to match while `coref_binds` activates speaker/self concepts.
+                            if matches!(
+                                class,
+                                PronounReferentClass::FirstPersonSpeaker
+                                    | PronounReferentClass::SecondPersonSelf
+                            ) {
+                                out_tokens.push(piece.to_string());
+                            } else {
+                                out_tokens.push(format!("{lead}{label}{trail}"));
+                            }
                             continue;
                         }
                     }
@@ -873,6 +991,9 @@ pub fn try_induce_typed_relations_with_grammar(
     if tokens.len() < 3
         || tokens.len() > 14
         || is_question_or_stop(&tokens, clause_text, lang, grammar)
+        || tokens
+            .first()
+            .is_some_and(|t| grammar.looks_like_question_cue_typo(lang, t))
         || contains_negation_cue(&tokens, lang, grammar)
     {
         return Ok(None);
@@ -985,6 +1106,167 @@ pub fn try_induce_typed_relations(
         epoch,
         RelationSource::HumanDirect,
     )
+}
+
+/// Result of a contrast-clause conversational repair (`"X, não Y"`, `"X is Z, not Y"`, `M97`).
+#[derive(Debug, Clone)]
+pub struct ContrastRepairResult {
+    pub act: DialogueAct,
+    pub active_concepts: Vec<(ConceptId, f32)>,
+    pub summary: String,
+    pub preferred_surface: Option<String>,
+    pub rejected_surface: Option<String>,
+    pub retracted_relation: Option<(ConceptId, SemanticRelationKind, ConceptId)>,
+    pub learned_relation: Option<(ConceptId, SemanticRelationKind, ConceptId)>,
+}
+
+/// Parses and executes contrast-clause conversational corrections (`M97`, `R-242`, `M37` AGM):
+/// - Lexical preference correction: `"cachorro, não cachorra"` / `"dog, not hound"` -> updates
+///   canonical label + primes preferred form with zero spurious concept minting.
+/// - Factual relation correction: `"gato é felino, não canídeo"` / `"cat is mammal, not reptile"`
+///   -> retracts the rejected relation via AGM and learns/confirms the preferred relation.
+pub fn try_handle_contrast_repair(
+    memory: &mut AssociativeMemory,
+    discourse: &DiscourseMemory,
+    lang: &LanguageTag,
+    text: &str,
+    epoch: u64,
+    grammar: &GrammarRuleStore,
+) -> Option<ContrastRepairResult> {
+    let trimmed = text.trim().trim_end_matches(['.', '!']);
+    // Split on comma/semicolon followed by a negation cue (data-driven via GrammarRuleStore).
+    let (left_raw, right_raw) = trimmed.split_once(',').or_else(|| trimmed.split_once(';'))?;
+    let left_tokens = tokenize_words(left_raw);
+    let right_tokens = tokenize_words(right_raw);
+    if left_tokens.is_empty() || right_tokens.len() < 2 {
+        return None;
+    }
+    let first_right = right_tokens.first()?;
+    if !grammar.is_negation_cue(lang, first_right) {
+        return None;
+    }
+    let rej_slice = strip_leading_det(&right_tokens[1..], lang, grammar);
+    if rej_slice.is_empty() || rej_slice.len() > 3 {
+        return None;
+    }
+    let rej_norm = rej_slice.join(" ");
+
+    // Case B: Factual relational correction (`"<subj> <rel> <pref>, <neg> <rej>"`).
+    if let Some((rel_start, rel_end, rel_kind)) =
+        grammar.match_relation_pattern(lang, &left_tokens, false)
+    {
+        let subj_slice = strip_leading_det(&left_tokens[..rel_start], lang, grammar);
+        let pref_slice = strip_leading_det(&left_tokens[rel_end..], lang, grammar);
+        if !subj_slice.is_empty()
+            && !pref_slice.is_empty()
+            && subj_slice.len() <= 3
+            && pref_slice.len() <= 3
+        {
+            if let (Some((subj_id, subj_surf)), Some((pref_id, pref_surf)), Some((rej_id, rej_surf))) = (
+                resolve_existing_term_no_induce(memory, lang, subj_slice, grammar),
+                resolve_existing_term_no_induce(memory, lang, pref_slice, grammar),
+                resolve_existing_term_no_induce(memory, lang, rej_slice, grammar),
+            ) {
+                if subj_id != pref_id && pref_id != rej_id {
+                    let retracted = memory.contradict_relation(subj_id, Some(rel_kind), rej_id, epoch);
+                    let _ = memory.learn_relation_with_source_status(
+                        subj_id,
+                        rel_kind,
+                        pref_id,
+                        0.55,
+                        epoch,
+                        RelationSource::HumanDirect,
+                    );
+                    memory.prime_lexeme(subj_id, lang.clone(), &subj_surf, 1.5);
+                    memory.prime_lexeme(pref_id, lang.clone(), &pref_surf, 2.0);
+                    let pat = grammar
+                        .best_relation_pattern_for(lang, rel_kind, false)
+                        .unwrap_or_else(|| "is".to_string());
+                    let summary = format!("{subj_surf} {pat} {pref_surf} (not {rej_surf}).");
+                    return Some(ContrastRepairResult {
+                        act: DialogueAct::FactualCorrect,
+                        active_concepts: vec![(subj_id, 1.0), (pref_id, 0.95), (rej_id, 0.4)],
+                        summary,
+                        preferred_surface: Some(pref_surf),
+                        rejected_surface: Some(rej_surf),
+                        retracted_relation: retracted.then_some((subj_id, rel_kind, rej_id)),
+                        learned_relation: Some((subj_id, rel_kind, pref_id)),
+                    });
+                }
+            }
+        }
+    }
+
+    // Case A: Lexical preference correction (`"<pref>, <neg> <rej>"`).
+    let pref_slice = strip_leading_det(&left_tokens, lang, grammar);
+    if pref_slice.is_empty() || pref_slice.len() > 3 {
+        return None;
+    }
+    let pref_norm = pref_slice.join(" ");
+    let rej_hit = resolve_existing_term_no_induce(memory, lang, rej_slice, grammar);
+    let pref_hit = resolve_existing_term_no_induce(memory, lang, pref_slice, grammar);
+
+    if let Some((rej_id, rej_surf)) = rej_hit {
+        let same_concept = pref_hit.as_ref().is_some_and(|(pid, _)| *pid == rej_id);
+        let matches_last_system_claim = discourse
+            .last_system_claim()
+            .is_some_and(|(_, _, tgt)| memory.canonical_id(tgt) == rej_id);
+        if same_concept || pref_hit.is_none() {
+            // Update lexical preference (synonym correction or new preferred form for the same concept).
+            memory.bind_lexeme_hebbian(&pref_norm, lang.clone(), rej_id, 0.98);
+            memory.set_canonical_label(rej_id, lang.clone(), &pref_norm);
+            memory.prime_lexeme(rej_id, lang.clone(), &pref_norm, 2.5);
+            let summary = format!("{pref_norm} (not {rej_surf}).");
+            return Some(ContrastRepairResult {
+                act: DialogueAct::LexicalCorrect,
+                active_concepts: vec![(rej_id, 1.0)],
+                summary,
+                preferred_surface: Some(pref_norm),
+                rejected_surface: Some(rej_surf),
+                retracted_relation: None,
+                learned_relation: None,
+            });
+        } else if matches_last_system_claim {
+            if let (Some((subj_id, rel_kind, _)), Some((pref_id, pref_surf))) =
+                (discourse.last_system_claim(), pref_hit)
+            {
+                let retracted = memory.contradict_relation(subj_id, Some(rel_kind), rej_id, epoch);
+                let _ = memory.learn_relation_with_source_status(
+                    subj_id,
+                    rel_kind,
+                    pref_id,
+                    0.55,
+                    epoch,
+                    RelationSource::HumanDirect,
+                );
+                memory.prime_lexeme(pref_id, lang.clone(), &pref_surf, 2.0);
+                let summary = format!("{pref_surf} (not {rej_surf}).");
+                return Some(ContrastRepairResult {
+                    act: DialogueAct::FactualCorrect,
+                    active_concepts: vec![(subj_id, 1.0), (pref_id, 0.95)],
+                    summary,
+                    preferred_surface: Some(pref_surf),
+                    rejected_surface: Some(rej_surf),
+                    retracted_relation: retracted.then_some((subj_id, rel_kind, rej_id)),
+                    learned_relation: Some((subj_id, rel_kind, pref_id)),
+                });
+            }
+        }
+    } else if let Some((pref_id, pref_surf)) = pref_hit {
+        // Rejected surface wasn't indexed yet, still prime preferred surface with zero minting.
+        memory.prime_lexeme(pref_id, lang.clone(), &pref_surf, 2.0);
+        return Some(ContrastRepairResult {
+            act: DialogueAct::LexicalCorrect,
+            active_concepts: vec![(pref_id, 1.0)],
+            summary: format!("{pref_surf} (not {rej_norm})."),
+            preferred_surface: Some(pref_surf),
+            rejected_surface: Some(rej_norm),
+            retracted_relation: None,
+            learned_relation: None,
+        });
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -1271,5 +1553,106 @@ mod tests {
             "expected 'it' to resolve to moving non-person agent 'thermal_probe', got: {rewritten}"
         );
         assert_eq!(binds.first().map(|b| b.0), Some(probe));
+    }
+}
+
+#[cfg(test)]
+mod m97_discourse_tests {
+    use super::*;
+    use neuroaxis_core::{deterministic_unit_vec, stable_hash};
+
+    #[test]
+    fn m97_ring_buffer_caps_at_six_and_deixis_binds_speaker_and_self() {
+        let mut dm = DiscourseMemory::default();
+        let en = LanguageTag::en();
+        let pt = LanguageTag::pt();
+        let speaker = ConceptId(901);
+        let self_id = ConceptId(902);
+        dm.set_current_speaker(speaker, "user_speaker".to_string());
+        dm.set_self_agent(self_id, "neuroaxis_self".to_string());
+
+        for i in 0..9 {
+            dm.record_turn(DialogueTurn {
+                epoch: i,
+                speaker: Some(speaker),
+                is_system: i % 2 == 1,
+                lang: en.clone(),
+                raw_text: format!("turn {i}"),
+                parsed_act: DialogueAct::Assert,
+                active_concepts: Vec::new(),
+                primed_surfaces: Vec::new(),
+                last_system_claim: None,
+            });
+        }
+        assert_eq!(dm.recent_turns().len(), DIALOGUE_HISTORY_CAPACITY);
+        assert_eq!(dm.recent_turns().front().map(|t| t.epoch), Some(3));
+        assert_eq!(dm.recent_turns().back().map(|t| t.epoch), Some(8));
+
+        let grammar = default_grammar_rule_store();
+        let (_out_pt, binds_pt) =
+            dm.resolve_pronouns_in_clause_with_grammar("eu e você", &pt, grammar);
+        assert!(binds_pt.iter().any(|(c, tok, _)| *c == speaker && tok == "eu"));
+        assert!(
+            binds_pt
+                .iter()
+                .any(|(c, tok, _)| *c == self_id && tok == "você")
+        );
+    }
+
+    #[test]
+    fn m97_contrast_repair_handles_lexical_and_factual_corrections() {
+        let mut mem = AssociativeMemory::new(16);
+        let dm = DiscourseMemory::default();
+        let grammar = default_grammar_rule_store();
+        let pt = LanguageTag::pt();
+
+        let add = |m: &mut AssociativeMemory, w: &str| {
+            let emb = deterministic_unit_vec(stable_hash(w.as_bytes()), 16);
+            let id = m
+                .insert_concept(
+                    SemanticCategory::PhysicalObject,
+                    PartOfSpeech::Noun,
+                    Some(w.to_string()),
+                    emb,
+                    None,
+                    0,
+                )
+                .expect("insert");
+            m.bind_lexeme_hebbian(w, pt.clone(), id, 1.0);
+            m.set_canonical_label(id, pt.clone(), w);
+            id
+        };
+        let dog = add(&mut mem, "cachorra");
+        mem.bind_lexeme_hebbian("cachorro", pt.clone(), dog, 0.9);
+        let lex = try_handle_contrast_repair(&mut mem, &dm, &pt, "cachorro, não cachorra", 1, grammar)
+            .expect("lexical repair");
+        assert_eq!(lex.act, DialogueAct::LexicalCorrect);
+        assert_eq!(mem.canonical_label(dog, &pt), Some("cachorro"));
+        assert_eq!(mem.label_for(dog, &pt), "cachorro");
+
+        let cat = add(&mut mem, "gato");
+        let canid = add(&mut mem, "canídeo");
+        let feline = add(&mut mem, "felino");
+        mem.learn_relation_with_source_status(
+            cat,
+            SemanticRelationKind::Hypernym,
+            canid,
+            0.85,
+            0,
+            RelationSource::HumanDirect,
+        );
+        let fact = try_handle_contrast_repair(
+            &mut mem,
+            &dm,
+            &pt,
+            "gato é felino, não canídeo",
+            2,
+            grammar,
+        )
+        .expect("factual repair");
+        assert_eq!(fact.act, DialogueAct::FactualCorrect);
+        let rels = mem.relations_for(cat);
+        assert!(rels.iter().any(|(_, t, _)| *t == feline));
+        assert!(!rels.iter().any(|(_, t, _)| *t == canid));
     }
 }

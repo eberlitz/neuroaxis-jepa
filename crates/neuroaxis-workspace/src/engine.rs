@@ -23,8 +23,9 @@ use crate::deep_sleep::{
     SpeechDistillSample,
 };
 use crate::discourse::{
-    DiscourseMemory, normalize_discourse_text_with_grammar, segment_clauses_with_grammar,
-    try_contradict_typed_relation_with_grammar, try_induce_typed_relations_with_grammar,
+    DialogueAct, DialogueTurn, DiscourseMemory, normalize_discourse_text_with_grammar,
+    segment_clauses_with_grammar, try_contradict_typed_relation_with_grammar,
+    try_handle_contrast_repair, try_induce_typed_relations_with_grammar,
 };
 use crate::encoder_alignment::{AlignedEncoderBridge, AnchorPair, semantic_drift_compensation};
 use crate::frame_learner::SyntacticFrameLearner;
@@ -160,6 +161,7 @@ pub struct CognitiveEngine {
     uncertain_encounters: HashMap<ConceptId, u32>,
     last_question_epoch: HashMap<ConceptId, u64>,
     discourse_memory: DiscourseMemory,
+    dialogue_m97_enabled: bool,
     preferred_lang: LanguageTag,
     corpus_study_mode: bool,
     last_stimulus_source: Option<RelationSource>,
@@ -320,6 +322,7 @@ impl CognitiveEngine {
             uncertain_encounters: HashMap::new(),
             last_question_epoch: HashMap::new(),
             discourse_memory: DiscourseMemory::default(),
+            dialogue_m97_enabled: true,
             preferred_lang: LanguageTag::en(),
             corpus_study_mode: false,
             last_stimulus_source: None,
@@ -1711,9 +1714,94 @@ impl CognitiveEngine {
         }
     }
 
-    /// Clears rolling coreference state when starting a new unrelated document or thread.
+    /// Clears rolling coreference state and ephemeral lexical priming when starting a new thread.
     pub fn clear_discourse_memory(&mut self) {
         self.discourse_memory.clear();
+        self.memory.clear_lexical_priming();
+    }
+
+    /// Enables or disables Milestone 97 dialogue state, lexical priming, deixis, contrast repair,
+    /// and uncertainty-gated clarification (used by `bench dialogue --baseline` for A/B deltas).
+    pub fn set_dialogue_m97_enabled(&mut self, enabled: bool) {
+        self.dialogue_m97_enabled = enabled;
+    }
+
+    /// Read-only access to the rolling multi-turn [`DiscourseMemory`] (`M97`).
+    pub fn discourse_memory(&self) -> &DiscourseMemory {
+        &self.discourse_memory
+    }
+
+    /// Registers stable dialogue agent concepts (`user_speaker`, `neuroaxis_self`) once and binds
+    /// them into both [`DiscourseMemory`] and [`EpistemicWorldState`] (`M62` ToM, `M97`).
+    pub fn ensure_dialogue_agents(&mut self) {
+        let dim = self.memory.dim().max(1);
+        let en = LanguageTag::en();
+        if self.discourse_memory.current_speaker().is_none() {
+            let cid = self
+                .memory
+                .resolve_lexeme(&en, "user_speaker")
+                .first()
+                .map(|&(c, _)| self.memory.canonical_id(c))
+                .or_else(|| {
+                    let emb = neuroaxis_core::deterministic_unit_vec(
+                        neuroaxis_core::stable_hash(b"m97:agent:user_speaker"),
+                        dim,
+                    );
+                    self.memory
+                        .insert_concept(
+                            neuroaxis_core::SemanticCategory::PhysicalObject,
+                            PartOfSpeech::ProperNoun,
+                            Some("Active conversational speaker (1st-person deixis)".to_string()),
+                            emb,
+                            None,
+                            self.epoch,
+                        )
+                        .ok()
+                        .inspect(|&id| {
+                            self.memory.bind_lexeme_hebbian("user_speaker", en.clone(), id, 1.0);
+                            self.memory.set_canonical_label(id, en.clone(), "user_speaker");
+                        })
+                });
+            if let Some(id) = cid {
+                self.memory.epistemic_state_mut().register_agent(id);
+                self.discourse_memory
+                    .set_current_speaker(id, "user_speaker".to_string());
+            }
+        }
+        if self.discourse_memory.self_agent().is_none() {
+            let cid = self
+                .memory
+                .resolve_lexeme(&en, "neuroaxis_self")
+                .first()
+                .map(|&(c, _)| self.memory.canonical_id(c))
+                .or_else(|| {
+                    let emb = neuroaxis_core::deterministic_unit_vec(
+                        neuroaxis_core::stable_hash(b"m97:agent:neuroaxis_self"),
+                        dim,
+                    );
+                    self.memory
+                        .insert_concept(
+                            neuroaxis_core::SemanticCategory::Abstract,
+                            PartOfSpeech::ProperNoun,
+                            Some("System self-model agent (2nd-person deixis)".to_string()),
+                            emb,
+                            None,
+                            self.epoch,
+                        )
+                        .ok()
+                        .inspect(|&id| {
+                            self.memory
+                                .bind_lexeme_hebbian("neuroaxis_self", en.clone(), id, 1.0);
+                            self.memory
+                                .set_canonical_label(id, en.clone(), "neuroaxis_self");
+                        })
+                });
+            if let Some(id) = cid {
+                self.memory.epistemic_state_mut().register_agent(id);
+                self.discourse_memory
+                    .set_self_agent(id, "neuroaxis_self".to_string());
+            }
+        }
     }
 
     /// Clears transient context completely when switching between unattended `Corpus` curriculum
@@ -1723,6 +1811,7 @@ impl CognitiveEngine {
         self.memory.begin_new_document();
         self.working_activations.clear();
         self.discourse_memory.clear();
+        self.memory.clear_lexical_priming();
         self.plasticity.flush_document_boundary();
         self.cached_workspace_summary.fill(0.0);
         self.cached_context_state.fill(0.0);
@@ -2072,6 +2161,27 @@ impl CognitiveEngine {
                         .try_teach_grammar_rule(lang, text, self.epoch);
                 let norm =
                     normalize_discourse_text_with_grammar(text, lang, false, &self.grammar_rules);
+                let m97_active = self.dialogue_m97_enabled
+                    && source == RelationSource::HumanDirect
+                    && !self.is_sparse_language_for_immersion(lang);
+                if m97_active {
+                    self.memory.decay_lexical_priming(0.85);
+                    let needs_deixis_agents = (self.discourse_memory.current_speaker().is_none()
+                        || self.discourse_memory.self_agent().is_none())
+                        && tokenize_words(&norm.normalized).iter().any(|t| {
+                            matches!(
+                                self.grammar_rules.lookup_pronoun(lang, t),
+                                Some((
+                                    crate::grammar_rules::PronounReferentClass::FirstPersonSpeaker
+                                        | crate::grammar_rules::PronounReferentClass::SecondPersonSelf,
+                                    _
+                                ))
+                            )
+                        });
+                    if needs_deixis_agents {
+                        self.ensure_dialogue_agents();
+                    }
+                }
                 let (resolved_text, coref_binds) = self
                     .discourse_memory
                     .resolve_pronouns_in_clause_with_grammar(
@@ -2079,6 +2189,38 @@ impl CognitiveEngine {
                         lang,
                         &self.grammar_rules,
                     );
+                let mut turn_primed_surfaces: Vec<(ConceptId, LanguageTag, String)> = Vec::new();
+                if m97_active {
+                    for tok in tokenize_words(&norm.normalized) {
+                        if tok.chars().count() < 2
+                            || self.grammar_rules.is_pronoun_or_interrogative(lang, &tok)
+                            || self.grammar_rules.is_determiner(lang, &tok)
+                            || self.grammar_rules.is_negation_cue(lang, &tok)
+                            || self.grammar_rules.looks_like_question_cue_typo(lang, &tok)
+                        {
+                            continue;
+                        }
+                        if let Some(&(cid, _)) = self.memory.resolve_lexeme(lang, &tok).first() {
+                            let canon = self.memory.canonical_id(cid);
+                            self.memory.prime_lexeme(canon, lang.clone(), &tok, 1.0);
+                            turn_primed_surfaces.push((canon, lang.clone(), tok));
+                        }
+                    }
+                }
+                let m97_repair = if m97_active && taught_grammar_msg.is_none() {
+                    try_handle_contrast_repair(
+                        &mut self.memory,
+                        &self.discourse_memory,
+                        lang,
+                        text,
+                        self.epoch,
+                        &self.grammar_rules,
+                    )
+                } else {
+                    None
+                };
+                let mut m97_parsed_act = DialogueAct::Unknown;
+                let mut m97_claim: Option<(ConceptId, SemanticRelationKind, ConceptId)> = None;
                 if taught_grammar_msg.is_none()
                     && self.grammar_rules.has_morphosyntactic_rules_for(lang)
                 {
@@ -2227,19 +2369,32 @@ impl CognitiveEngine {
                 } else {
                     None
                 };
-                if let Some(gram_msg) = taught_grammar_msg {
+                if let Some(ref gram_msg) = taught_grammar_msg {
                     unknown_ratio = 0.0;
                     qa_answer = Some(MemoryQaResult {
                         kind: crate::qa::MemoryQueryKind::RecallEpisodic {
                             modality_filter: Some(ModalityId::text()),
                         },
-                        answer: gram_msg,
+                        answer: gram_msg.clone(),
                         active_concepts: Vec::new(),
                         target_concept: None,
                         grounded: true,
                     });
                 } else if clarification_handled {
                     // Handled above via multi-turn clarification.
+                } else if let Some(repair) = m97_repair {
+                    m97_parsed_act = repair.act;
+                    m97_claim = repair.learned_relation;
+                    direct_active.extend(repair.active_concepts.clone());
+                    let mut vec_parts: Vec<(&[f32], f32)> = Vec::new();
+                    for &(cid, w) in &repair.active_concepts {
+                        if let Some(emb) = self.memory.concept_embedding(cid) {
+                            vec_parts.push((emb, w));
+                        }
+                    }
+                    syntactic_vec = blend_unit_vecs(&vec_parts, dim);
+                    unknown_ratio = 0.0;
+                    negation_summary = Some(repair.summary);
                 } else if let Some(vqa) = verbatim_qa {
                     direct_active.extend(vqa.active_concepts.clone());
                     let mut vec_parts: Vec<(&[f32], f32)> = Vec::new();
@@ -2324,7 +2479,12 @@ impl CognitiveEngine {
                     unknown_ratio = 0.0;
                     negation_summary = Some(neg.summary);
                 } else {
-                    let analysis = SyntacticRelationalSpecialist::analyze_with_learner_and_source(
+                    let dialogue_gate = if m97_active {
+                        Some((&self.self_model, &self.grammar_rules))
+                    } else {
+                        None
+                    };
+                    let analysis = SyntacticRelationalSpecialist::analyze_with_learner_source_and_gate(
                         &mut self.memory,
                         lang,
                         &resolved_text,
@@ -2333,6 +2493,7 @@ impl CognitiveEngine {
                         Some(&mut self.frame_learner),
                         self.epoch,
                         source,
+                        dialogue_gate,
                     )?;
                     let has_learn_rel = analysis
                         .actions
@@ -2344,6 +2505,20 @@ impl CognitiveEngine {
                     unknown_ratio = analysis.unknown_ratio;
                     if !analysis.episode_roles.is_empty() {
                         latest_episode_roles = Some(analysis.episode_roles);
+                    }
+                    if m97_active && !analysis.uncertain_spans.is_empty() && qa_answer.is_none() {
+                        m97_parsed_act = DialogueAct::Clarify;
+                        let (span, unc) = &analysis.uncertain_spans[0];
+                        let target_cid = direct_active
+                            .first()
+                            .map(|&(c, _)| self.memory.canonical_id(c))
+                            .unwrap_or(ConceptId(0));
+                        let q_text = format!("Could you clarify what \"{span}\" means?");
+                        actions.push(CognitiveAction::AskQuestion {
+                            target: target_cid,
+                            question: q_text,
+                            uncertainty: *unc,
+                        });
                     }
 
                     for (cid, _, _) in coref_binds {
@@ -2443,6 +2618,61 @@ impl CognitiveEngine {
                             &resolved_text,
                             self.epoch,
                         );
+                    }
+                }
+                if m97_active {
+                    if m97_parsed_act == DialogueAct::Unknown {
+                        m97_parsed_act = if taught_grammar_msg.is_some() {
+                            DialogueAct::Teach
+                        } else if qa_answer.is_some() || text.trim_end().ends_with('?') {
+                            DialogueAct::Query
+                        } else if negation_summary.is_some() {
+                            DialogueAct::FactualCorrect
+                        } else {
+                            DialogueAct::Assert
+                        };
+                    }
+                    if m97_claim.is_none() {
+                        m97_claim = actions.iter().find_map(|a| match a {
+                            CognitiveAction::LearnRelation {
+                                subject,
+                                relation,
+                                target,
+                                ..
+                            } => Some((*subject, *relation, *target)),
+                            _ => None,
+                        });
+                    }
+                    let turn_cids: Vec<ConceptId> = direct_active
+                        .iter()
+                        .take(6)
+                        .map(|&(c, _)| self.memory.canonical_id(c))
+                        .collect();
+                    let speaker_id = self.discourse_memory.current_speaker().map(|(id, _)| *id);
+                    self.discourse_memory.record_turn(DialogueTurn {
+                        epoch: self.epoch,
+                        speaker: speaker_id,
+                        is_system: false,
+                        lang: lang.clone(),
+                        raw_text: text.clone(),
+                        parsed_act: m97_parsed_act,
+                        active_concepts: turn_cids,
+                        primed_surfaces: turn_primed_surfaces,
+                        last_system_claim: m97_claim,
+                    });
+                    if let Some(&(cid, _)) = direct_active.iter().find(|&&(c, _)| {
+                        let canon = self.memory.canonical_id(c);
+                        self.discourse_memory
+                            .current_speaker()
+                            .is_none_or(|(s, _)| *s != canon)
+                            && self
+                                .discourse_memory
+                                .self_agent()
+                                .is_none_or(|(s, _)| *s != canon)
+                    }) {
+                        let canon = self.memory.canonical_id(cid);
+                        let lbl = self.memory.label_for(canon, lang);
+                        self.discourse_memory.set_last_topic(canon, lbl);
                     }
                 }
             }

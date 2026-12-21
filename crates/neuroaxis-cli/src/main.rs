@@ -116,6 +116,7 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
     };
     let rest = &args[1..];
     match target {
+        "dialogue" => bench::run_dialogue_bench_cli(rest),
         "l3" => bench::run_l3_immersion_bench_cli(rest),
         "m64" => bench::run_m64_bench_cli(rest),
         "m66" => bench::run_m66_bench_cli(rest),
@@ -250,6 +251,7 @@ fn print_train_usage() {
 
 fn print_bench_usage() {
     println!("USAGE: neuroaxis-cli bench <target> [flags...]");
+    println!("  dialogue      M97 60-dialogue EN/PT/ES/DE priming, deixis, repair & clarify bench [--baseline] [--suite PATH] [--compare PATH] [--json PATH]");
     println!("  l3            M65 6-probe unsupervised L3 immersion & legacy table retirement");
     println!("  m64           M64 4-probe natural interface (TextVocoder, SpeechStream, NeuralVoice, Cam)");
     println!("  m66           M66 detached ImaginationRenderer trivial-baseline & Arm A/B benchmark");

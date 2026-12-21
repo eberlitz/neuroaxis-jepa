@@ -967,19 +967,46 @@ impl SyntacticFrameLearner {
             prev1_is_copula && at_clause_end && !det_noun_slot && !next_is_noun && !next1_is_det;
 
         let mut best_cat = TARGET_CATEGORIES.get(best_idx).copied()?;
+        let max_ent = (probs.len().max(2) as f32).ln();
+        let h_norm = -probs
+            .iter()
+            .map(|&p| {
+                let q = p.max(1e-9);
+                q * q.ln()
+            })
+            .sum::<f32>()
+            / max_ent;
+        // Epistemic humility guard (`M97`, `R-244`): never induce bare unknown words (`eu`,
+        // `perguntei`, `oque`) as `(ProperNoun, Location)` without a spatial/motion/nominal
+        // structural anchor or overwhelming calibrated confidence.
+        let prev1_is_spatial_or_motion = idx
+            .checked_sub(1)
+            .map(|j| {
+                !is_unknown[j]
+                    && matches!(
+                        resolved_pos[j],
+                        PartOfSpeech::SpatialPreposition
+                            | PartOfSpeech::MotionVerb
+                            | PartOfSpeech::Determiner
+                    )
+            })
+            .unwrap_or(false);
+        let has_location_anchor = prev1_is_spatial_or_motion
+            || prev_det_anchor
+            || a1_idx.is_some_and(|j| {
+                !is_unknown[j] && resolved_pos[j] == PartOfSpeech::SpatialPreposition
+            })
+            || has_strong_visual;
+        if best_cat == SemanticCategory::Location
+            && !has_location_anchor
+            && (best_prob < 0.78 || margin < 0.35 || h_norm > 0.65)
+        {
+            return None;
+        }
         if is_bare_copula_pred && !has_strong_visual {
             if best_cat == SemanticCategory::Action && !has_copular_participle_morphology(surface) {
                 return None;
             }
-            let max_ent = (probs.len().max(2) as f32).ln();
-            let h_norm = -probs
-                .iter()
-                .map(|&p| {
-                    let q = p.max(1e-9);
-                    q * q.ln()
-                })
-                .sum::<f32>()
-                / max_ent;
             if best_prob < 0.62 || margin < 0.25 || h_norm > 0.68 {
                 return None;
             }

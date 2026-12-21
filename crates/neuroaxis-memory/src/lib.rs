@@ -1125,6 +1125,9 @@ pub struct AssociativeMemory {
     lexicon: HashMap<(LanguageTag, String), Vec<(ConceptId, f32)>>,
     reverse_lexicon: HashMap<(ConceptId, LanguageTag), Vec<(String, f32)>>,
     canonical_labels: HashMap<(ConceptId, LanguageTag), String>,
+    /// Ephemeral decaying per-dialogue lexical priming (`M97`, `R-242`): partner terms outrank
+    /// static canonical labels during active dialogue without mutating persisted state.
+    lexical_priming: HashMap<(ConceptId, LanguageTag), Vec<(String, f32)>>,
     /// Derived O(1) fallback label index (any bound language) for `label_for`; rebuilt on load.
     any_label_index: HashMap<ConceptId, String>,
     exceptions: HashMap<(LanguageTag, String), String>,
@@ -1190,6 +1193,7 @@ impl AssociativeMemory {
             lexicon: HashMap::new(),
             reverse_lexicon: HashMap::new(),
             canonical_labels: HashMap::new(),
+            lexical_priming: HashMap::new(),
             any_label_index: HashMap::new(),
             exceptions: HashMap::new(),
             synapses: Vec::new(),
@@ -3010,8 +3014,65 @@ impl AssociativeMemory {
 
     /// Returns a human-readable label for `id` in `preferred_lang`, preferring canonical headwords,
     /// falling back to `"en"`, `[modality:id]` for nameless concepts, other bound languages, or `id`.
+    /// Boosts an ephemeral per-dialogue lexical priming weight for `(id, lang, surface)` (`M97`, `R-242`).
+    pub fn prime_lexeme(&mut self, id: ConceptId, lang: LanguageTag, surface: &str, boost: f32) {
+        let cid = self.canonical_id(id);
+        let norm = normalize_token(surface);
+        if norm.is_empty() || !self.concepts.contains_key(&cid) || !boost.is_finite() || boost <= 0.0 {
+            return;
+        }
+        let entries = self.lexical_priming.entry((cid, lang)).or_default();
+        if let Some((_, w)) = entries.iter_mut().find(|(s, _)| s == &norm) {
+            *w = (*w + boost).min(2.5);
+        } else {
+            entries.push((norm, boost.min(2.5)));
+        }
+        entries.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        entries.truncate(4);
+    }
+
+    /// Decays all ephemeral per-dialogue lexical priming weights by `factor` and prunes weak entries.
+    pub fn decay_lexical_priming(&mut self, factor: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            self.lexical_priming.clear();
+            return;
+        }
+        let f = factor.clamp(0.0, 1.0);
+        self.lexical_priming.retain(|_, entries| {
+            for (_, w) in entries.iter_mut() {
+                *w *= f;
+            }
+            entries.retain(|(_, w)| *w >= 0.15);
+            !entries.is_empty()
+        });
+    }
+
+    /// Returns the highest-weighted primed surface for `(id, lang)` if above the mirror threshold.
+    pub fn primed_label(&self, id: ConceptId, lang: &LanguageTag) -> Option<&str> {
+        let cid = self.canonical_id(id);
+        self.lexical_priming
+            .get(&(cid, lang.clone()))
+            .and_then(|v| v.first())
+            .filter(|(_, w)| *w >= 0.20)
+            .map(|(s, _)| s.as_str())
+    }
+
+    /// Returns the active primed surface if present, else the persisted canonical label (`M97`).
+    pub fn preferred_label(&self, id: ConceptId, lang: &LanguageTag) -> Option<&str> {
+        self.primed_label(id, lang)
+            .or_else(|| self.canonical_label(id, lang))
+    }
+
+    /// Clears all ephemeral per-dialogue lexical priming weights (e.g. on dialogue boundary reset).
+    pub fn clear_lexical_priming(&mut self) {
+        self.lexical_priming.clear();
+    }
+
     pub fn label_for(&self, id: ConceptId, preferred_lang: &LanguageTag) -> String {
         let cid = self.canonical_id(id);
+        if let Some(primed) = self.primed_label(cid, preferred_lang) {
+            return primed.to_string();
+        }
         if let Some(canon) = self.canonical_labels.get(&(cid, preferred_lang.clone())) {
             return canon.clone();
         }
@@ -7313,6 +7374,7 @@ impl AssociativeMemory {
             lexicon,
             reverse_lexicon,
             canonical_labels,
+            lexical_priming: HashMap::new(),
             any_label_index: HashMap::new(),
             exceptions,
             synapses: snap.synapses,
@@ -13455,5 +13517,49 @@ mod tests {
             .expect("cold-reloaded memory must hydrate evicted episode from disk");
         assert_eq!(found_reloaded.origin_epoch, 50);
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod m97_priming_tests {
+    use super::*;
+
+    #[test]
+    fn lexical_priming_overrides_canonical_and_decays() {
+        let mut mem = AssociativeMemory::new(16);
+        let pt = LanguageTag::pt();
+        let emb = deterministic_unit_vec(stable_hash(b"m97:dog"), 16);
+        let cid = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("canid".to_string()),
+                emb,
+                None,
+                0,
+            )
+            .expect("insert");
+        mem.bind_lexeme_hebbian("cachorra", pt.clone(), cid, 1.0);
+        mem.bind_lexeme_hebbian("cachorro", pt.clone(), cid, 0.9);
+        mem.set_canonical_label(cid, pt.clone(), "cachorra");
+        assert_eq!(mem.label_for(cid, &pt), "cachorra");
+
+        mem.prime_lexeme(cid, pt.clone(), "cachorro", 1.0);
+        assert_eq!(mem.primed_label(cid, &pt), Some("cachorro"));
+        assert_eq!(mem.preferred_label(cid, &pt), Some("cachorro"));
+        assert_eq!(mem.label_for(cid, &pt), "cachorro");
+
+        // Decay until below threshold (0.20) falls back to canonical label.
+        for _ in 0..12 {
+            mem.decay_lexical_priming(0.85);
+        }
+        assert_eq!(mem.primed_label(cid, &pt), None);
+        assert_eq!(mem.label_for(cid, &pt), "cachorra");
+
+        // Clear immediately resets priming.
+        mem.prime_lexeme(cid, pt.clone(), "cachorro", 2.0);
+        assert_eq!(mem.label_for(cid, &pt), "cachorro");
+        mem.clear_lexical_priming();
+        assert_eq!(mem.label_for(cid, &pt), "cachorra");
     }
 }

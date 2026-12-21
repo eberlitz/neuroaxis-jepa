@@ -110,6 +110,10 @@ pub enum PronounReferentClass {
     PersonOrEntity,
     /// Resolves to `last_plural_agents` when populated, else `last_entity` (e.g. EN `they`, PT `eles`).
     PluralAgents,
+    /// First-person deictic pronoun bound to the active dialogue speaker (`I`, `eu`, `yo`, `ich`, `M97`).
+    FirstPersonSpeaker,
+    /// Second-person deictic pronoun bound to `SelfModel` (`you`, `você`, `tú`, `du`, `M97`).
+    SecondPersonSelf,
 }
 
 impl PronounReferentClass {
@@ -119,6 +123,8 @@ impl PronounReferentClass {
             "object" | "thing" | "entity_or_object" | "neuter" => Some(Self::EntityOrObject),
             "entity" | "person_or_entity" | "any" => Some(Self::PersonOrEntity),
             "plural" | "plural_agents" | "group" => Some(Self::PluralAgents),
+            "speaker" | "first_person" | "first_person_speaker" => Some(Self::FirstPersonSpeaker),
+            "self" | "second_person" | "second_person_self" => Some(Self::SecondPersonSelf),
             _ => None,
         }
     }
@@ -763,6 +769,59 @@ impl GrammarRuleStore {
                 post_nominal: true,
             },
         );
+        // M97: Data-driven 1st/2nd-person EN/PT deixis rules (ES/DE live in
+        // `seed_multilingual_dialogue_rules()` so `with_seeded_en_pt_defaults()` remains strictly EN+PT).
+        for &(lang, surf, class, plural) in &[
+            (&en_tag, "i", PronounReferentClass::FirstPersonSpeaker, false),
+            (&en_tag, "me", PronounReferentClass::FirstPersonSpeaker, false),
+            (&en_tag, "my", PronounReferentClass::FirstPersonSpeaker, false),
+            (&en_tag, "you", PronounReferentClass::SecondPersonSelf, false),
+            (&en_tag, "your", PronounReferentClass::SecondPersonSelf, false),
+            (&pt_tag, "eu", PronounReferentClass::FirstPersonSpeaker, false),
+            (&pt_tag, "mim", PronounReferentClass::FirstPersonSpeaker, false),
+            (&pt_tag, "comigo", PronounReferentClass::FirstPersonSpeaker, false),
+            (&pt_tag, "meu", PronounReferentClass::FirstPersonSpeaker, false),
+            (&pt_tag, "minha", PronounReferentClass::FirstPersonSpeaker, false),
+            (&pt_tag, "você", PronounReferentClass::SecondPersonSelf, false),
+            (&pt_tag, "voce", PronounReferentClass::SecondPersonSelf, false),
+            (&pt_tag, "tu", PronounReferentClass::SecondPersonSelf, false),
+            (&pt_tag, "te", PronounReferentClass::SecondPersonSelf, false),
+            (&pt_tag, "teu", PronounReferentClass::SecondPersonSelf, false),
+            (&pt_tag, "sua", PronounReferentClass::SecondPersonSelf, false),
+        ] {
+            store.add_seeded_rule(
+                lang.clone(),
+                GrammarRuleKind::PronounRule {
+                    surface: surf.to_string(),
+                    referent_class: class,
+                    plural,
+                },
+            );
+        }
+        store.add_seeded_rule(
+            pt_tag.clone(),
+            GrammarRuleKind::QuestionSchemaRule {
+                cue_tokens: vec!["o".to_string(), "que".to_string()],
+                intent: "query".to_string(),
+            },
+        );
+        for &(lang, pat, kind, neg) in &[
+            (&pt_tag, "é um", SemanticRelationKind::Hypernym, false),
+            (&pt_tag, "é uma", SemanticRelationKind::Hypernym, false),
+            (&pt_tag, "é", SemanticRelationKind::Hypernym, false),
+            (&en_tag, "is a", SemanticRelationKind::Hypernym, false),
+            (&en_tag, "is an", SemanticRelationKind::Hypernym, false),
+            (&en_tag, "is", SemanticRelationKind::Hypernym, false),
+        ] {
+            store.add_seeded_rule(
+                lang.clone(),
+                GrammarRuleKind::RelationPatternRule {
+                    pattern_tokens: pat.split_whitespace().map(String::from).collect(),
+                    relation: kind,
+                    negated: neg,
+                },
+            );
+        }
         for (lang_tag, key, template) in [
             (&en_tag, "recalling", "; recalling {words}"),
             (&pt_tag, "recalling", "; lembrando {words}"),
@@ -787,6 +846,133 @@ impl GrammarRuleStore {
         }
 
         store
+    }
+
+    /// Opt-in multilingual ES/DE dialogue rule pack (`M97`), kept separate from
+    /// [`Self::with_seeded_en_pt_defaults`] so unseeded L3 languages remain empty by default.
+    pub fn seed_multilingual_dialogue_rules(&mut self) {
+        let es_tag = LanguageTag::new("es");
+        let de_tag = LanguageTag::new("de");
+        for &(lang, surf, class, plural) in &[
+            (&es_tag, "yo", PronounReferentClass::FirstPersonSpeaker, false),
+            (&es_tag, "mi", PronounReferentClass::FirstPersonSpeaker, false),
+            (&es_tag, "conmigo", PronounReferentClass::FirstPersonSpeaker, false),
+            (&es_tag, "tú", PronounReferentClass::SecondPersonSelf, false),
+            (&es_tag, "tu", PronounReferentClass::SecondPersonSelf, false),
+            (&es_tag, "usted", PronounReferentClass::SecondPersonSelf, false),
+            (&es_tag, "te", PronounReferentClass::SecondPersonSelf, false),
+            (&es_tag, "él", PronounReferentClass::PersonOrEntity, false),
+            (&es_tag, "ella", PronounReferentClass::PersonOrEntity, false),
+            (&es_tag, "eso", PronounReferentClass::EntityOrObject, false),
+            (&es_tag, "esto", PronounReferentClass::EntityOrObject, false),
+            (&es_tag, "ellos", PronounReferentClass::PluralAgents, true),
+            (&es_tag, "ellas", PronounReferentClass::PluralAgents, true),
+            (&de_tag, "ich", PronounReferentClass::FirstPersonSpeaker, false),
+            (&de_tag, "mir", PronounReferentClass::FirstPersonSpeaker, false),
+            (&de_tag, "mich", PronounReferentClass::FirstPersonSpeaker, false),
+            (&de_tag, "mein", PronounReferentClass::FirstPersonSpeaker, false),
+            (&de_tag, "du", PronounReferentClass::SecondPersonSelf, false),
+            (&de_tag, "dir", PronounReferentClass::SecondPersonSelf, false),
+            (&de_tag, "dich", PronounReferentClass::SecondPersonSelf, false),
+            (&de_tag, "dein", PronounReferentClass::SecondPersonSelf, false),
+            (&de_tag, "er", PronounReferentClass::PersonOrEntity, false),
+            (&de_tag, "sie", PronounReferentClass::PersonOrEntity, false),
+            (&de_tag, "es", PronounReferentClass::EntityOrObject, false),
+            (&de_tag, "das", PronounReferentClass::EntityOrObject, false),
+            (&de_tag, "dies", PronounReferentClass::EntityOrObject, false),
+        ] {
+            self.add_seeded_rule(
+                lang.clone(),
+                GrammarRuleKind::PronounRule {
+                    surface: surf.to_string(),
+                    referent_class: class,
+                    plural,
+                },
+            );
+        }
+        for det in ["el", "la", "un", "una", "los", "las"] {
+            self.add_seeded_rule(
+                es_tag.clone(),
+                GrammarRuleKind::DeterminerRule {
+                    surface: det.to_string(),
+                },
+            );
+        }
+        for det in ["der", "die", "das", "ein", "eine"] {
+            self.add_seeded_rule(
+                de_tag.clone(),
+                GrammarRuleKind::DeterminerRule {
+                    surface: det.to_string(),
+                },
+            );
+        }
+        for neg in ["no", "nunca", "ni"] {
+            self.add_seeded_rule(
+                es_tag.clone(),
+                GrammarRuleKind::NegationCueRule {
+                    surface: neg.to_string(),
+                },
+            );
+        }
+        for neg in ["nicht", "nein", "nie", "kein"] {
+            self.add_seeded_rule(
+                de_tag.clone(),
+                GrammarRuleKind::NegationCueRule {
+                    surface: neg.to_string(),
+                },
+            );
+        }
+        for &(lang, cues, intent) in &[
+            (&es_tag, &["qué", "es"][..], "define"),
+            (&es_tag, &["que", "es"][..], "define"),
+            (&es_tag, &["qué"][..], "query"),
+            (&es_tag, &["que"][..], "query"),
+            (&es_tag, &["quién"][..], "query"),
+            (&es_tag, &["quien"][..], "query"),
+            (&es_tag, &["dónde"][..], "locate"),
+            (&es_tag, &["donde"][..], "locate"),
+            (&de_tag, &["was", "ist"][..], "define"),
+            (&de_tag, &["was"][..], "query"),
+            (&de_tag, &["wer"][..], "query"),
+            (&de_tag, &["wo"][..], "locate"),
+        ] {
+            self.add_seeded_rule(
+                lang.clone(),
+                GrammarRuleKind::QuestionSchemaRule {
+                    cue_tokens: cues.iter().map(|s| s.to_string()).collect(),
+                    intent: intent.to_string(),
+                },
+            );
+        }
+        for &(lang, pat, kind, neg) in &[
+            (&es_tag, "es un tipo de", SemanticRelationKind::Hypernym, false),
+            (&es_tag, "es un", SemanticRelationKind::Hypernym, false),
+            (&es_tag, "es una", SemanticRelationKind::Hypernym, false),
+            (&es_tag, "es", SemanticRelationKind::Hypernym, false),
+            (&es_tag, "no es", SemanticRelationKind::Hypernym, true),
+            (&de_tag, "ist eine art", SemanticRelationKind::Hypernym, false),
+            (&de_tag, "ist ein", SemanticRelationKind::Hypernym, false),
+            (&de_tag, "ist eine", SemanticRelationKind::Hypernym, false),
+            (&de_tag, "ist", SemanticRelationKind::Hypernym, false),
+            (&de_tag, "ist nicht", SemanticRelationKind::Hypernym, true),
+        ] {
+            self.add_seeded_rule(
+                lang.clone(),
+                GrammarRuleKind::RelationPatternRule {
+                    pattern_tokens: pat.split_whitespace().map(String::from).collect(),
+                    relation: kind,
+                    negated: neg,
+                },
+            );
+        }
+        for (lang_tag, conj) in [(&es_tag, "y"), (&de_tag, "und")] {
+            self.add_seeded_rule(
+                lang_tag.clone(),
+                GrammarRuleKind::ConjunctionRule {
+                    surface: conj.to_string(),
+                },
+            );
+        }
     }
 
     fn add_seeded_rule(&mut self, lang: LanguageTag, kind: GrammarRuleKind) {
@@ -1686,9 +1872,26 @@ impl GrammarRuleStore {
         })
     }
 
+    /// Returns `true` if `tok_lower` is a single-token relational cue (e.g. `"is"`, `"é"`, `"es"`, `"ist"`).
+    pub fn is_single_token_relation_cue(&self, lang: &LanguageTag, tok_lower: &str) -> bool {
+        self.rules.iter().any(|r| {
+            if r.retracted || r.lang != *lang {
+                return false;
+            }
+            matches!(
+                &r.kind,
+                GrammarRuleKind::RelationPatternRule { pattern_tokens, .. }
+                    if pattern_tokens.len() == 1 && pattern_tokens[0] == tok_lower
+            )
+        })
+    }
+
     /// Returns `true` if `tok_lower` is an active pronoun or single-token question cue for `lang`.
     pub fn is_pronoun_or_interrogative(&self, lang: &LanguageTag, tok_lower: &str) -> bool {
         if self.lookup_pronoun(lang, tok_lower).is_some() {
+            return true;
+        }
+        if self.looks_like_question_cue_typo(lang, tok_lower) {
             return true;
         }
         self.rules.iter().any(|r| {
@@ -1702,6 +1905,41 @@ impl GrammarRuleStore {
                     GrammarRuleKind::QuestionSchemaRule { cue_tokens, .. }
                         if cue_tokens.len() == 1 && cue_tokens[0] == tok_lower
                 )
+        })
+    }
+
+    /// Data-driven detection of dropped-space or single-edit typos of multi-word question cues
+    /// (e.g. `"oque"` from `"o que"`, `"whatis"` from `"what is"`, `"quees"` from `"que es"`,
+    /// `"wasist"` from `"was ist"`, `M97`).
+    pub fn looks_like_question_cue_typo(&self, lang: &LanguageTag, tok_lower: &str) -> bool {
+        let tok = neuroaxis_core::normalize_token(tok_lower);
+        let tok_len = tok.chars().count();
+        if tok_len < 4 {
+            return false;
+        }
+        self.rules.iter().any(|r| {
+            if r.retracted {
+                return false;
+            }
+            let lang_ok = r.lang == *lang || r.lang.as_str() == "en" || r.lang.as_str() == "pt";
+            if !lang_ok {
+                return false;
+            }
+            match &r.kind {
+                GrammarRuleKind::QuestionSchemaRule { cue_tokens, .. } if cue_tokens.len() >= 2 => {
+                    let joined: String = cue_tokens
+                        .iter()
+                        .map(|t| neuroaxis_core::normalize_token(t))
+                        .collect();
+                    let j_len = joined.chars().count();
+                    if j_len < 4 {
+                        return false;
+                    }
+                    tok == joined
+                        || (tok_len >= 5 && j_len >= 5 && edit_distance_le_one(&tok, &joined))
+                }
+                _ => false,
+            }
         })
     }
 
@@ -1908,6 +2146,34 @@ fn parse_relation_kind_label(s: &str) -> Option<SemanticRelationKind> {
         "antonym" => Some(SemanticRelationKind::Antonym),
         _ => None,
     }
+}
+
+/// Returns `true` if `a` and `b` are within Levenshtein edit distance `<= 1` (ASCII/Unicode char-safe).
+fn edit_distance_le_one(a: &str, b: &str) -> bool {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let (al, bl) = (ac.len(), bc.len());
+    if al.abs_diff(bl) > 1 {
+        return false;
+    }
+    if al == bl {
+        return ac.iter().zip(bc.iter()).filter(|(x, y)| x != y).count() <= 1;
+    }
+    let (short, long) = if al < bl { (&ac, &bc) } else { (&bc, &ac) };
+    let (mut i, mut j, mut edits) = (0usize, 0usize, 0usize);
+    while i < short.len() && j < long.len() {
+        if short[i] == long[j] {
+            i += 1;
+            j += 1;
+        } else {
+            edits += 1;
+            if edits > 1 {
+                return false;
+            }
+            j += 1;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
