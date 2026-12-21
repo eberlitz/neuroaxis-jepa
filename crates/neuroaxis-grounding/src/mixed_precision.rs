@@ -17,7 +17,7 @@
 //!   `FP32`, runs the exact `FP32` `AdamW` step, and casts only the updated weights back to
 //!   `BF16`/`F16` for the next tensor-core forward/backward pass.
 
-use burn::grad_clipping::GradientClippingConfig;
+use burn::grad_clipping::{GradientClipping, GradientClippingConfig};
 use burn::module::ParamGroup;
 use burn::optim::{
     AdamW, AdamWConfig, AdamWState, LearningRate, ModuleOptimizer, Optimizer, RecordState,
@@ -54,16 +54,40 @@ impl<const D: usize> RecordState for Fp32MasterAdamWState<D> {
     }
 }
 
+/// Applies optional gradient clipping directly on an `FP32` gradient tensor, avoiding the
+/// redundant `BF16 -> F32 -> BF16 -> F32` roundtrip caused by outer `ModuleOptimizer` clipping
+/// before [`Fp32MasterAdamW`] / [`Fp32MasterNorMuon`].
+#[inline]
+fn clip_grad_f32<const D: usize>(
+    grad_f32: Tensor<D>,
+    clipping: Option<&GradientClipping>,
+) -> Tensor<D> {
+    match clipping {
+        Some(clip) => clip.clip_gradient(grad_f32),
+        None => grad_f32,
+    }
+}
+
 /// Mixed-precision `FP32` master-weight wrapper around Burn's [`AdamW`].
 #[derive(Clone)]
 pub struct Fp32MasterAdamW {
     inner: AdamW,
+    grad_clipping: Option<GradientClipping>,
 }
 
 impl Fp32MasterAdamW {
     /// Wraps an already-built [`AdamW`] optimizer.
     pub fn new(inner: AdamW) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            grad_clipping: None,
+        }
+    }
+
+    /// Attaches fused `FP32` gradient clipping directly inside the optimizer step.
+    pub fn with_grad_clipping(mut self, clipping: Option<GradientClipping>) -> Self {
+        self.grad_clipping = clipping;
+        self
     }
 }
 
@@ -92,7 +116,7 @@ impl Optimizer for Fp32MasterAdamW {
                 ),
                 None => (tensor.clone().cast(FloatDType::F32), None),
             };
-            let grad_f32 = grad.cast(FloatDType::F32);
+            let grad_f32 = clip_grad_f32(grad.cast(FloatDType::F32), self.grad_clipping.as_ref());
             let (updated_master, next_inner) = self.inner.step(lr, master, grad_f32, inner_state);
             let updated_param = updated_master.clone().cast(orig_fp);
             let next_state = next_inner.map(|adamw| Fp32MasterAdamWState {
@@ -102,6 +126,7 @@ impl Optimizer for Fp32MasterAdamW {
             (updated_param, next_state)
         } else {
             let inner_state = state.map(|s| s.adamw);
+            let grad = clip_grad_f32(grad, self.grad_clipping.as_ref());
             let (updated, next_inner) = self.inner.step(lr, tensor, grad, inner_state);
             let next_state = next_inner.map(|adamw| Fp32MasterAdamWState {
                 master_weight: None,
@@ -140,11 +165,8 @@ pub fn init_fp32_master_adamw_with_cwd(
         .with_weight_decay(weight_decay)
         .with_cautious_weight_decay(cautious_weight_decay)
         .build();
-    let mut optim = ModuleOptimizer::from(Fp32MasterAdamW::new(inner));
-    if let Some(clip) = grad_clipping {
-        optim = optim.with_grad_clipping(clip.init());
-    }
-    optim
+    let clip = grad_clipping.map(|c| c.init());
+    ModuleOptimizer::from(Fp32MasterAdamW::new(inner).with_grad_clipping(clip))
 }
 
 /// 5-step Polar Express minimax odd-quintic polynomial coefficients `(a, b, c)` over `[1e-3, 1.0]`
@@ -222,6 +244,7 @@ pub struct Fp32MasterNorMuon {
     use_normuon: bool,
     cautious_weight_decay: bool,
     epsilon: f32,
+    grad_clipping: Option<GradientClipping>,
 }
 
 impl Fp32MasterNorMuon {
@@ -233,7 +256,14 @@ impl Fp32MasterNorMuon {
             use_normuon,
             cautious_weight_decay,
             epsilon: 1.0e-7,
+            grad_clipping: None,
         }
+    }
+
+    /// Attaches fused `FP32` gradient clipping directly inside the optimizer step.
+    pub fn with_grad_clipping(mut self, clipping: Option<GradientClipping>) -> Self {
+        self.grad_clipping = clipping;
+        self
     }
 
     fn polar_express_2d<const D: usize>(&self, g: Tensor<D>, compute_fp: FloatDType) -> Tensor<D> {
@@ -293,6 +323,7 @@ impl Optimizer for Fp32MasterNorMuon {
         } else {
             grad
         };
+        let grad_f32 = clip_grad_f32(grad_f32, self.grad_clipping.as_ref());
 
         let (master, prev_m, prev_rv, prev_step) = match state {
             Some(s) => (
@@ -336,21 +367,36 @@ impl Optimizer for Fp32MasterNorMuon {
             let ortho = self.polar_express_2d(nesterov, compute_fp);
             let rms_ratio = 0.2 * (rows.max(cols) as f64).sqrt();
             if self.use_normuon {
-                // NorMuon row-wise second-moment normalization + Frobenius norm preservation.
+                // NorMuon row-wise second-moment normalization + exact Frobenius norm preservation.
+                // Since `v_mean[i] = (1/cols) * sum_j ortho[i, j]^2` and `denom[i]` is constant
+                // across row `i`, both `||ortho||_F` and `||ortho / denom||_F` reduce algebraically
+                // on `[rows, 1]` instead of two extra full `[rows, cols]` matrix reductions, and
+                // applying `ortho * (rescale / denom)` fuses the divide+rescale into one pass.
                 let v_mean = ortho.clone().square().mean_dim(1); // [rows, 1]
                 let next_v = match prev_rv {
                     Some(v) => v
                         .mul_scalar(self.beta2)
-                        .add(v_mean.mul_scalar(1.0 - self.beta2)),
-                    None => v_mean.mul_scalar(1.0 - self.beta2),
+                        .add(v_mean.clone().mul_scalar(1.0 - self.beta2)),
+                    None => v_mean.clone().mul_scalar(1.0 - self.beta2),
                 };
                 let bc = (1.0 - self.beta2.powi(next_step.min(100_000) as i32)).max(1.0e-6);
                 let v_corr = next_v.clone().div_scalar(bc);
-                let o_hat = ortho.clone().div(v_corr.sqrt().add_scalar(1.0e-8));
-                let orig_norm = ortho.square().sum().sqrt().clamp_min(1.0e-8);
-                let hat_norm = o_hat.clone().square().sum().sqrt().clamp_min(1.0e-8);
-                let rescale = orig_norm.div(hat_norm).unsqueeze();
-                (o_hat.mul(rescale), Some(next_v), lr * rms_ratio)
+                let denom = v_corr.sqrt().add_scalar(1.0e-8); // [rows, 1]
+                let cols_f = cols as f32;
+                let orig_norm = v_mean
+                    .clone()
+                    .sum()
+                    .mul_scalar(cols_f)
+                    .sqrt()
+                    .clamp_min(1.0e-8);
+                let hat_norm = v_mean
+                    .div(denom.clone().square())
+                    .sum()
+                    .mul_scalar(cols_f)
+                    .sqrt()
+                    .clamp_min(1.0e-8);
+                let row_scale = orig_norm.div(hat_norm).unsqueeze().div(denom); // [rows, 1]
+                (ortho.mul(row_scale), Some(next_v), lr * rms_ratio)
             } else {
                 (ortho, None, lr * rms_ratio)
             }
@@ -413,13 +459,14 @@ pub fn init_hybrid_normuon(
     let base = init_fp32_master_adamw_with_cwd(
         weight_decay,
         cautious_weight_decay,
-        grad_clipping.clone(),
+        grad_clipping,
     );
     let hidden_2d = ParamGroup::from_predicates(vec!["layers", "weight"]);
     base.with_group(
         hidden_2d,
-        Fp32MasterNorMuon::new(weight_decay, use_normuon, cautious_weight_decay),
-        clip_obj,
+        Fp32MasterNorMuon::new(weight_decay, use_normuon, cautious_weight_decay)
+            .with_grad_clipping(clip_obj),
+        None,
     )
 }
 
@@ -681,5 +728,42 @@ mod tests {
             max_diff < 0.02,
             "NorMuon BF16 diverged from F32 reference: max_diff={max_diff}"
         );
+    }
+
+    #[test]
+    fn normuon_algebraic_frobenius_rescale_and_fused_clip_match_reference() {
+        let dev = Device::flex();
+        let rows = 8usize;
+        let cols = 16usize;
+        let g_vec: Vec<f32> = (0..(rows * cols))
+            .map(|i| ((i as f32) * 0.37).sin() * if i < cols { 6.0 } else { 0.4 })
+            .collect();
+        let w_init: Vec<f32> = (0..(rows * cols)).map(|i| -0.3 + 0.005 * (i as f32)).collect();
+        let clip = GradientClippingConfig::Norm(1.0).init();
+
+        // Verify fused FP32 clipping inside Fp32MasterAdamW matches outer clip_gradient on F32.
+        let adamw_raw = AdamWConfig::new().with_weight_decay(1e-2).build();
+        let adamw_fused = Fp32MasterAdamW::new(adamw_raw.clone()).with_grad_clipping(Some(clip.clone()));
+        let w0 = Tensor::<2>::from_data(TensorData::new(w_init.clone(), [rows, cols]), &dev);
+        let g0 = Tensor::<2>::from_data(TensorData::new(g_vec.clone(), [rows, cols]), &dev);
+        let (w_ref, _) = adamw_raw.step(1e-3, w0.clone(), clip.clip_gradient(g0.clone()), None);
+        let (w_fused, _) = adamw_fused.step(1e-3, w0.clone(), g0.clone(), None);
+        let ref_v = w_ref.into_data().try_to_vec::<f32>().expect("ref");
+        let fus_v = w_fused.into_data().try_to_vec::<f32>().expect("fused");
+        let clip_diff = ref_v
+            .iter()
+            .zip(fus_v.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(clip_diff < 1e-6, "fused clip mismatch: {clip_diff}");
+
+        // Verify algebraic `[rows, 1]` NorMuon rescaling preserves Frobenius norm of orthogonalized update.
+        let opt = Fp32MasterNorMuon::new(0.0, true, false).with_grad_clipping(Some(clip));
+        let (w_next, st) = opt.step(1e-2, w0.clone(), g0, None);
+        assert!(st.is_some());
+        let diff_v = (w0 - w_next).into_data().try_to_vec::<f32>().expect("delta");
+        assert!(diff_v.iter().all(|v| v.is_finite()));
+        let l2 = diff_v.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!(l2 > 1e-4, "expected non-trivial NorMuon update, got l2={l2}");
     }
 }

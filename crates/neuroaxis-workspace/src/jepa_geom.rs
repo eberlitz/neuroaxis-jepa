@@ -2207,8 +2207,8 @@ pub fn train_m59_causal_geometric(
         let lr_sg = 1.5e-3 * (1.0 - 0.5 * (ep as f64) / (cfg.epochs.max(1) as f64));
         let mut clut_cursor = 0usize;
         let mut anc_cursor = 0usize;
-        let mut ep_loss = 0.0f32;
-        let mut ep_sg = 0.0f32;
+        let mut ep_loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(burn::tensor::FloatDType::F32);
+        let mut ep_sg_acc = Tensor::<1>::zeros([1], &train_dev).cast(burn::tensor::FloatDType::F32);
         let mut steps = 0usize;
 
         for start in (0..transitions.len()).step_by(bs) {
@@ -2434,22 +2434,8 @@ pub fn train_m59_causal_geometric(
                 + l_anc_pred.mul_scalar(3.0)
                 + l_anc_prog.mul_scalar(2.5);
 
-            let ws_val = ws_total
-                .clone()
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .ok()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(0.0);
-            let sg_val = l_stasis
-                .clone()
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .ok()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(0.0);
+            ep_loss_acc = ep_loss_acc + ws_total.clone().detach();
+            ep_sg_acc = ep_sg_acc + l_stasis.clone().detach();
 
             let g_ws = GradientsParams::from_grads(ws_total.backward(), &ws_model);
             ws_model = opt_ws.step(lr_ws, ws_model, g_ws);
@@ -2457,10 +2443,15 @@ pub fn train_m59_causal_geometric(
             let g_sg = GradientsParams::from_grads(l_stasis.backward(), &stasis_gate);
             stasis_gate = opt_sg.step(lr_sg, stasis_gate, g_sg);
 
-            ep_loss += ws_val;
-            ep_sg += sg_val;
             steps += 1;
         }
+        let packed = Tensor::cat(vec![ep_loss_acc, ep_sg_acc], 0)
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .unwrap_or_default();
+        let ep_loss = packed.first().copied().unwrap_or(0.0);
+        let ep_sg = packed.get(1).copied().unwrap_or(0.0);
         final_loss = if steps > 0 { ep_loss / steps as f32 } else { 0.0 };
         final_stasis_loss = if steps > 0 { ep_sg / steps as f32 } else { 0.0 };
         println!(

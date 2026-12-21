@@ -3962,6 +3962,7 @@ mod tests {
             session_label: "unit_test".to_string(),
             include_perceptual: false,
             include_external: false,
+            include_frontier: false,
             plan_steps: 20,
             ..EvalConfig::default()
         };
@@ -4113,6 +4114,7 @@ mod tests {
             session_label: "rollback_unit".to_string(),
             include_perceptual: false,
             include_external: false,
+            include_frontier: false,
             plan_steps: 10,
             ..EvalConfig::default()
         };
@@ -4211,6 +4213,7 @@ mod tests {
             include_perceptual: false,
             include_external: false,
             include_extended: true,
+            include_frontier: false,
             plan_steps: 10,
             ..EvalConfig::default()
         };
@@ -4252,6 +4255,7 @@ mod tests {
             include_perceptual: false,
             include_external: false,
             include_extended: true,
+            include_frontier: false,
             plan_steps: 10,
             ..EvalConfig::default()
         };

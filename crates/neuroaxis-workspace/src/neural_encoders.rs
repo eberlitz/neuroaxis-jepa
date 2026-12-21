@@ -5783,7 +5783,7 @@ mod tests {
 
     #[test]
     fn m84_fsd50k_ssl_decreases_loss_and_preserves_finite_outputs() {
-        let device = Device::default();
+        let device = Device::flex();
         device.seed(84);
         let init = NeuralAudioEncoder::new(64, &device);
         let mut mels = Vec::with_capacity(16);

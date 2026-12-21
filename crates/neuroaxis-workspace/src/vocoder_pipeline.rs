@@ -956,6 +956,35 @@ impl TextVocoderPipeline {
         }
     }
 
+    /// Loads an explicit `TextVocoder` checkpoint (with sibling BPE, optional bank & adapters dir)
+    /// for staged A/B benchmarking (`M107`).
+    pub fn load_from_paths(
+        config: TextVocoderPipelineConfig,
+        vocoder_ckpt: &Path,
+        ckpt_dir: &Path,
+        dim: usize,
+        device: Device,
+    ) -> Result<Self, WorkspaceError> {
+        let infer_dev = device.without_autodiff();
+        let bpe_path = ckpt_dir.join("text_vocoder_bpe.json");
+        let bpe = ByteBpeTokenizer::load_json(&bpe_path)
+            .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        let voc_cfg = TextVocoderConfig::load_or_default_for_ckpt(vocoder_ckpt, dim, bpe.vocab_size());
+        let vocoder = TextVocoder::new(&voc_cfg, &infer_dev)
+            .load_checkpoint(vocoder_ckpt)
+            .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        let bank_path = ckpt_dir.join("construction_bank.json");
+        let construction_bank = if bank_path.is_file() {
+            EpisodicConstructionBank::load_or_default(&bank_path)
+        } else {
+            EpisodicConstructionBank::load_or_default(Path::new(DEFAULT_CONSTRUCTION_BANK_REL))
+        };
+        let mut pipe = Self::new(config, vocoder, bpe, infer_dev);
+        pipe.adapter_cache = Some(LazyLangAdapterCache::new(ckpt_dir, voc_cfg));
+        pipe.construction_bank = construction_bank;
+        Ok(pipe)
+    }
+
     /// Loads `text_vocoder_bpe.json`, `text_vocoder_{dim}d.bpk` (auto-detecting profile via
     /// `text_vocoder_{dim}d.meta.json`), optional `construction_bank.json`, and attaches a lazy
     /// per-language adapter cache (`<= 20 MB`/lang active).
@@ -1289,7 +1318,7 @@ impl TextVocoderPipeline {
                                 EpisodicConstructionBank::compile_to_canvas(
                                     entry,
                                     bpe,
-                                    voc.block_size(),
+                                    voc.block_size().max(16),
                                     prop.copy_spans.len(),
                                 );
                             let candidate_text_and_ids = if hole_mask.iter().any(|&h| h) {
@@ -1534,7 +1563,7 @@ impl TextVocoderPipeline {
                 let (tpl_ids, hole_mask) = EpisodicConstructionBank::compile_to_canvas(
                     entry,
                     bpe,
-                    voc.block_size(),
+                    voc.block_size().max(16),
                     focused_spans.len(),
                 );
                 if hole_mask.iter().any(|&h| h) {

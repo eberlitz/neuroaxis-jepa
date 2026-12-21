@@ -2934,7 +2934,7 @@ pub fn train_m60_vision_bind(
         let cur_lr = cfg.lr * (0.15 + 0.85 * 0.5 * (1.0 + (std::f64::consts::PI * prog).cos()));
 
         // Stage A: Slot Attention + Compositional Cross-Scorer + Anchor Guard
-        let mut s_loss_sum = 0.0f32;
+        let mut s_loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(burn::tensor::FloatDType::F32);
         let mut s_steps = 0usize;
         for start in (0..order_slot.len()).step_by(bs) {
             let end = (start + bs).min(order_slot.len());
@@ -3022,23 +3022,22 @@ pub fn train_m60_vision_bind(
             let l_anc = ((out.pooled_anchor * zr_t).sum_dim(1).mean() * -1.0) + 1.0;
 
             let total = l_pair + l_cnt.mul_scalar(0.60) + l_anc.mul_scalar(6.50);
-            let lv = total
-                .clone()
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .ok()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(0.0);
+            s_loss_acc = s_loss_acc + total.clone().detach();
             let grads = GradientsParams::from_grads(total.backward(), &model.binder);
             model.binder = opt_binder.step(cur_lr, model.binder, grads);
-            s_loss_sum += lv;
             s_steps += 1;
         }
+        let s_loss_sum = s_loss_acc
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .ok()
+            .and_then(|v| v.first().copied())
+            .unwrap_or(0.0);
         final_slot_loss = s_loss_sum / s_steps.max(1) as f32;
 
         // Stage B: Foveated Patch Encoder (384x384 Small-Object Classification + Off-Target Entropy Calibration)
-        let mut f_loss_sum = 0.0f32;
+        let mut f_loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(burn::tensor::FloatDType::F32);
         let mut f_steps = 0usize;
         for start in (0..order_fovea.len()).step_by(bs) {
             let end = (start + bs).min(order_fovea.len());
@@ -3086,23 +3085,22 @@ pub fn train_m60_vision_bind(
             let l_uni = (lp.mean_dim(1).reshape([cn]).neg() * nm.clone()).sum()
                 / nm.sum().clamp_min(1.0);
             let loss = l_pos + l_uni.mul_scalar(0.50);
-            let lv = loss
-                .clone()
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .ok()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(0.0);
+            f_loss_acc = f_loss_acc + loss.clone().detach();
             let grads = GradientsParams::from_grads(loss.backward(), &model);
             model = opt_fc.step(cur_lr, model, grads);
-            f_loss_sum += lv;
             f_steps += 1;
         }
+        let f_loss_sum = f_loss_acc
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .ok()
+            .and_then(|v| v.first().copied())
+            .unwrap_or(0.0);
         final_fovea_loss = f_loss_sum / f_steps.max(1) as f32;
 
         // Stage C: Motion-Gated Persistent Canvas (6-Frame Dynamic Lag + Static Retention)
-        let mut c_loss_sum = 0.0f32;
+        let mut c_loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(burn::tensor::FloatDType::F32);
         let mut c_steps = 0usize;
         let cbs = 16usize.min(n_clips);
         for start in (0..order_clip.len()).step_by(cbs) {
@@ -3141,19 +3139,18 @@ pub fn train_m60_vision_bind(
             }
             let tgt = Tensor::<2>::from_data(TensorData::new(tf, [cn, 4]), &train_dev);
             let loss = (pred - tgt).square().mean();
-            let lv = loss
-                .clone()
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .ok()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(0.0);
+            c_loss_acc = c_loss_acc + loss.clone().detach();
             let grads = GradientsParams::from_grads(loss.backward(), &model);
             model = opt_fc.step(cur_lr, model, grads);
-            c_loss_sum += lv;
             c_steps += 1;
         }
+        let c_loss_sum = c_loss_acc
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .ok()
+            .and_then(|v| v.first().copied())
+            .unwrap_or(0.0);
         final_canvas_loss = c_loss_sum / c_steps.max(1) as f32;
 
         println!(

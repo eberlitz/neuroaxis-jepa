@@ -93,8 +93,8 @@ pub use text_vocoder::{
     VOCODER_INTENT_NARRATIVE, VOCODER_INTENT_REFUSAL, VOCODER_INTENT_REPAIR,
     VOCODER_INTENT_REPORT_FACT, VOCODER_INTENT_STATEMENT, VOCODER_LANG_CODE, VOCODER_LANG_DE,
     VOCODER_LANG_EN, VOCODER_LANG_ES, VOCODER_LANG_OTHER, VOCODER_LANG_PT, VOCODER_MAX_COPY_SLOTS,
-    VOCODER_MAX_PREFIX_BLOCKS, VOCODER_MAX_SEQ_LEN, VOCODER_MAX_SLOTS, VocoderDecodeConfig,
-    VocoderDecodeResult, build_vocoder_cond_vec,
+    VOCODER_MAX_PREFIX_BLOCKS, VOCODER_MAX_SEQ_LEN, VOCODER_MAX_SLOTS, VocoderBucketMasks,
+    VocoderDecodeConfig, VocoderDecodeResult, build_vocoder_cond_vec,
 };
 pub use train::{GroundingEpochReport, GroundingTrainConfig, train_grounding};
 

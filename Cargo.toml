@@ -30,6 +30,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 egui = { version = "0.37.0", default-features = false, features = ["default_fonts"] }
 eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "wayland", "wgpu", "x11"] }
 
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 debug = 0
 

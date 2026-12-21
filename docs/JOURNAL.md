@@ -1171,3 +1171,20 @@
   - **`bench dialogue --multi-prop` (`data/baselines/m105_multiprop_results.json`):** `props=3.00`, `blocks=3.00`, `single_fact_fallback=4/4`, `per_clause_plane3_fidelity=100.00%`, `distinct_2 0.7338 -> 0.7546 (+0.0208)`, `cos 0.5294 -> 0.5503 (+0.0209)`, `hall=0`, **`mean_turn_latency_ms 180.04ms -> 84.72ms (p95=102.15ms, -53%!)`**, `voice ok=true`. Clean sample replies: `"Falcon is raptor. Also, falcon is swift. It is found in cliff."`, `"In memory, granite is stone. Also, granite is dense. Also, granite is used for sculpture."`, `"Copper is alloy. Also, copper is conductive. Also, copper is used for wiring."`.
   - **Regressions:** `M100`/`M101` soak `GATES_PASSED=true` (`memory_corruption=0`, `spurious=0`, `corrections=6/6`, `bad_infill=0`, `wrong_topic=0`, `deixis=11/11`, `mean=27.64ms`); `M102` sense `24/24 (100.0%)`, `live_session=5/8 (62.5%)`, `mean=0.84ms`; `M97` `0.00% (0/60)` mint, `100.00%` all metrics.
   - **Frozen Core SHA-256:** All 6 frozen core `.bpk` files + `data/checkpoints/construction_bank.json` unchanged byte-for-byte.
+
+### D-102 — Milestone 107 (`DIALOGUE-11`): Free Multi-Token `BD3-LM` (`B=4` vs `B=8` A/B) + `ReMDM`/`PUNT` & `MAD-X` Invertible Adapters *(2026-12-21 — Step 0 Pre-Registered)*
+- **Part 1 (`M106b`) Completed Baselines (zero `.bpk` writes, committed before `M107` GPU runs):**
+  - `--broca` (`data/baselines/m106b_broca_results.json`): `d2=0.8968`, `cos=0.6876`, `acc=93.33%`, `fid=100.00%`, `hall=0/16`, `deg=0`, `inp=100.00%`, `mean=81.54ms (p95=123.35ms)`, `ram=15.75 MB` (`[de] 0.8929/0.6819`, `[en] 0.9394/0.6317`, `[es] 0.9048/0.7290`, `[pt] 0.8955/0.7079`).
+  - `--multi-prop` (`data/baselines/m106b_multiprop_results.json`): `props=3.00`, `blocks=3.00`, `single=4/4`, `fid=100.00%`, `d2=0.7518`, `cos=0.5516`, `hall=0`, `mean=89.23ms (p95=101.77ms)`, `voice ok=true`.
+  - Regressions: `M100`/`M101` soak `GATES_PASSED=true` (`bad_infill=0`, `wrong_topic=0`, `deixis=11/11`, `spurious=0`, `corrections=6/6`); `M102` sense `24/24 (100.0%)`; `M97` `0%` mint / `100%` all metrics.
+- **Frozen Non-Vocoder Core SHA-256 (MUST stay byte-for-byte unchanged):**
+  - `contextual_text_512d.bpk`: `82880aca692d13a110ce73f1dc66e65911ce6d49ff5dc6c6ea3b12c9736bed8c`
+  - `workspace_jepa_v3_512d.bpk`: `011b148976e43896ba8a6202134cfb8e49c85e834965a511bffe041e3250ad15`
+  - `grounding_512d.bpk`: `fada859fd689ad0e63c826ac6d8352d5cc78b0ba2edc9617e179523e1bde0b7b`
+  - `wernicke_512d.bpk`: `376544d68b7eb10af5531fe262313a6cc7ff5fb2eb0c0e3ad81f8f5f49d687ef`
+  - `code_vocoder_512d.bpk`: `302ee994466f40689b68ba4b37e5860188aa9d102ad37d19fa78b68e90407bd9`
+  - `construction_bank.json`: `1867b9a2a91740100c57d5d018c423ddf674e602996bf5a956bd342e0df5aa4c`
+  - *(Baseline `B=16` `text_vocoder_512d.bpk`: `0550936247c6d910a2564fb795f096f566eadf75c7155351cb9c73b9395cb274` — replaced only if `B=8` or `B=4` beats it.)*
+- **Pre-Registered Promotion Gates (set BEFORE `M107` GPU training):**
+  - Base `BD3-LM` (`m107_arm_b8.bpk` / `m107_arm_b4.bpk` vs frozen `B=16`): promote only if arm beats `B=16` on validation prose PPL AND achieves `--broca` `cos >= 0.688`, `fid == 100%`, `hall == 0/16`, `deg == 0`, `mean <= 250ms` AND holds/improves `--multi-prop`.
+  - `MAD-X` invertible adapters (`en`/`pt`/`es`/`de`, `<= 20 MB` FP32/lang): promote per language only if it beats both no-adapter winning base AND `M106b` on its held-out `--broca` slice.

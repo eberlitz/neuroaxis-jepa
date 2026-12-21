@@ -31,7 +31,8 @@ use neuroaxis_grounding::{
     VOCODER_INTENT_ASK_CLARIFICATION, VOCODER_INTENT_EXPRESS_JOY, VOCODER_INTENT_EXPRESS_PAIN,
     VOCODER_INTENT_NARRATIVE, VOCODER_INTENT_REFUSAL, VOCODER_INTENT_REPORT_FACT,
     VOCODER_INTENT_STATEMENT, VOCODER_LANG_EN, VOCODER_LANG_OTHER, VOCODER_LANG_PT,
-    VOCODER_MAX_COPY_SLOTS, VOCODER_MAX_SLOTS, VocoderOptimizerKind, build_vocoder_cond_vec,
+    VOCODER_MAX_COPY_SLOTS, VOCODER_MAX_SLOTS, VocoderBucketMasks, VocoderOptimizerKind,
+    build_vocoder_cond_vec,
 };
 use neuroaxis_memory::AssociativeMemory;
 
@@ -1026,6 +1027,19 @@ pub fn train_text_vocoder(
         cfg.max_grounded_pairs,
         cfg.seed,
     ));
+    let (blocked_utts, blocked_subjects) = crate::dialogue_bench::dialogue_eval_dedup_terms();
+    for (lang, lang_id, cap) in [("en", VOCODER_LANG_EN, 1_500usize), ("pt", VOCODER_LANG_PT, 1_500usize)] {
+        let (mr, _) = build_multirel_adapter_docs(memory, cfg.dim, lang, lang_id, cap, cfg.seed, &blocked_subjects);
+        docs.extend(mr);
+    }
+    for (lang, lang_id, shard_name) in [
+        ("es", neuroaxis_grounding::VOCODER_LANG_ES, "eswiki_es.jsonl"),
+        ("de", neuroaxis_grounding::VOCODER_LANG_DE, "dewiki_de.jsonl"),
+    ] {
+        let sp = text_dir.join(shard_name);
+        let (dd, _) = load_definitional_wiki_sentences(&sp, lang, lang_id, false, 800, &blocked_utts);
+        docs.extend(dd);
+    }
     docs.extend(build_conversational_dialogue_docs(
         memory,
         cfg.dim,
@@ -1131,9 +1145,9 @@ pub fn train_text_vocoder(
     // 5. Slice documents into strict 95% train / 5% held-out validation `BD3-LM` buckets.
     let mut voc_cfg = cfg.profile.config_for_dim(cfg.dim);
     voc_cfg.vocab_size = bpe.vocab_size();
-    let blk = cfg.block_size.clamp(8, VOCODER_BLOCK_SIZE);
+    let blk = cfg.block_size.clamp(4, VOCODER_BLOCK_SIZE);
     voc_cfg.block_size = blk;
-    let n_buckets = (voc_cfg.max_seq_len / blk).clamp(4, 6);
+    let n_buckets = (voc_cfg.max_seq_len / blk).clamp(4, 12);
     let train_max_seq_len = n_buckets * blk;
     let mut buckets: Vec<Vec<VocoderBlockSample>> = (0..n_buckets).map(|_| Vec::new()).collect();
     let mut val_buckets: Vec<Vec<VocoderBlockSample>> =
@@ -1246,6 +1260,9 @@ pub fn train_text_vocoder(
     let mut best_val_mdlm_loss = f32::INFINITY;
     let v_size = voc_cfg.vocab_size;
     let blk = voc_cfg.block_size;
+    let bucket_masks: Vec<VocoderBucketMasks> = (0..n_buckets)
+        .map(|bi| VocoderBucketMasks::new(bi * blk + blk, bi * blk, &train_dev))
+        .collect();
 
     for ep in 0..cfg.epochs {
         let ep_t0 = Instant::now();
@@ -1266,6 +1283,10 @@ pub fn train_text_vocoder(
         let mut loss_sum = 0.0f32;
         let mut mdlm_sum = 0.0f32;
         let mut copy_sum = 0.0f32;
+        let mut loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+        let mut mdlm_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+        let mut copy_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+        let mut acc_steps = 0usize;
         let mut step_cnt = 0usize;
 
         for &(bi, off) in &schedule {
@@ -1400,9 +1421,9 @@ pub fn train_text_vocoder(
                 &train_dev,
             );
 
-            let (h_blk, cg_logits, cs_logits) = vocoder.forward_block_backbone(
+            let (h_blk, cg_logits, cs_logits) = vocoder.forward_block_backbone_cached(
                 seq_t,
-                pref_len,
+                &bucket_masks[bi],
                 slots_t,
                 smask_t,
                 cond_t,
@@ -1413,6 +1434,8 @@ pub fn train_text_vocoder(
 
             // 1. Rao-Blackwellized masked-token cross-entropy (`l_mdlm`), restricting the expensive
             //    `[n_tok, d_model] -> [n_tok, vocab_size]` projection strictly to masked positions.
+            //    Zero-weight padding up to a multiple of 64 keeps exact identical loss & gradients
+            //    while guaranteeing aligned rocWMMA tensor-core tile sizes & CubeCL autotune hits.
             let n_tok = bs * blk;
             let mut masked_idx: Vec<i32> = Vec::with_capacity(n_tok);
             let mut masked_tgt: Vec<i32> = Vec::with_capacity(n_tok);
@@ -1427,20 +1450,24 @@ pub fn train_text_vocoder(
             let n_masked = masked_idx.len();
             let l_mdlm = if n_masked > 0 {
                 let d_model = voc_cfg.d_model;
+                let padded_m = (n_masked.div_ceil(64) * 64).max(64);
+                masked_idx.resize(padded_m, 0);
+                masked_tgt.resize(padded_m, 0);
+                masked_w.resize(padded_m, 0.0);
                 let idx_t = Tensor::<1, Int>::from_data(
-                    TensorData::new(masked_idx, [n_masked]),
+                    TensorData::new(masked_idx, [padded_m]),
                     &train_dev,
                 );
                 let h_sel = h_blk.reshape([n_tok, d_model]).select(0, idx_t);
                 let v_sel = vocoder.forward_lm_head_2d(h_sel).cast(FloatDType::F32);
                 let log_probs = activation::log_softmax(v_sel, 1);
                 let tgt_t = Tensor::<2, Int>::from_data(
-                    TensorData::new(masked_tgt, [n_masked, 1]),
+                    TensorData::new(masked_tgt, [padded_m, 1]),
                     &train_dev,
                 );
-                let nll = -log_probs.gather(1, tgt_t).reshape([n_masked]);
+                let nll = -log_probs.gather(1, tgt_t).reshape([padded_m]);
                 let mw_t =
-                    Tensor::<1>::from_data(TensorData::new(masked_w, [n_masked]), &train_dev)
+                    Tensor::<1>::from_data(TensorData::new(masked_w, [padded_m]), &train_dev)
                         .cast(FloatDType::F32);
                 (nll * mw_t).sum().div_scalar(total_masked_w.max(1.0))
             } else {
@@ -1498,47 +1525,58 @@ pub fn train_text_vocoder(
             };
 
             let total_loss = l_mdlm.clone() + l_copy.clone();
-
-            let l_val = total_loss
-                .clone()
-                .detach()
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .ok()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(f32::NAN);
-            let m_val = l_mdlm
-                .detach()
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .ok()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(0.0);
-            let c_val = l_copy
-                .detach()
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .ok()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(0.0);
-            if !l_val.is_finite() {
-                return Err(WorkspaceError::Store(format!(
-                    "non-finite loss ({l_val}) in M57 TextVocoder epoch {} step {}",
-                    ep + 1,
-                    step_cnt + 1
-                )));
-            }
-            loss_sum += l_val;
-            mdlm_sum += m_val;
-            copy_sum += c_val;
+            loss_acc = loss_acc + total_loss.clone().detach();
+            mdlm_acc = mdlm_acc + l_mdlm.detach();
+            copy_acc = copy_acc + l_copy.detach();
+            acc_steps += 1;
             step_cnt += 1;
 
             let mut grads = total_loss.backward();
             let gp = GradientsParams::from_module(&mut grads, &vocoder);
             vocoder = opt.step(lr, vocoder, gp);
+
+            // Periodic packed GPU→CPU readback (every 64 steps) preserves fast NaN detection
+            // while eliminating 192× synchronous GPU queue flushes before `.backward()`.
+            if acc_steps >= 64 {
+                let packed = Tensor::cat(vec![loss_acc, mdlm_acc, copy_acc], 0)
+                    .into_data()
+                    .convert::<f32>()
+                    .try_to_vec::<f32>()
+                    .unwrap_or_default();
+                let l_chunk = packed.first().copied().unwrap_or(f32::NAN);
+                if !l_chunk.is_finite() {
+                    return Err(WorkspaceError::Store(format!(
+                        "non-finite loss ({l_chunk}) in M57 TextVocoder epoch {} step {}",
+                        ep + 1,
+                        step_cnt
+                    )));
+                }
+                loss_sum += l_chunk;
+                mdlm_sum += packed.get(1).copied().unwrap_or(0.0);
+                copy_sum += packed.get(2).copied().unwrap_or(0.0);
+                loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+                mdlm_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+                copy_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+                acc_steps = 0;
+            }
+        }
+        if acc_steps > 0 {
+            let packed = Tensor::cat(vec![loss_acc, mdlm_acc, copy_acc], 0)
+                .into_data()
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .unwrap_or_default();
+            let l_chunk = packed.first().copied().unwrap_or(f32::NAN);
+            if !l_chunk.is_finite() {
+                return Err(WorkspaceError::Store(format!(
+                    "non-finite loss ({l_chunk}) in M57 TextVocoder epoch {} step {}",
+                    ep + 1,
+                    step_cnt
+                )));
+            }
+            loss_sum += l_chunk;
+            mdlm_sum += packed.get(1).copied().unwrap_or(0.0);
+            copy_sum += packed.get(2).copied().unwrap_or(0.0);
         }
 
         let denom = step_cnt.max(1) as f32;
@@ -2403,7 +2441,7 @@ pub fn train_vocoder_lang_adapters(
         .load_checkpoint(&voc_path)
         .map_err(|e| WorkspaceError::Store(e.to_string()))?;
     let blk = voc_cfg.block_size;
-    let v_size = voc_cfg.vocab_size;
+    let _ = voc_cfg.vocab_size;
     let word_lookup = build_word_embedding_lookup(memory);
     let lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
     let text_dir = datasets_root.join("text");
@@ -2604,6 +2642,9 @@ pub fn train_vocoder_lang_adapters(
         let voc_ad = TextVocoder::new(&voc_cfg, &train_dev)
             .load_checkpoint(&voc_path)
             .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        let adp_train_masks = VocoderBucketMasks::new(blk, 0, &train_dev);
+        let adp_eval_masks = VocoderBucketMasks::new(blk, 0, &infer_dev);
+        let d_model = voc_cfg.d_model;
         let nb_per_ep = train_samps.len() / bs;
         let total_steps = (cfg.epochs * nb_per_ep).max(1);
         let warmup_steps = ((total_steps as f64) * 0.05).round().max(1.0) as usize;
@@ -2611,7 +2652,8 @@ pub fn train_vocoder_lang_adapters(
         for ep in 0..cfg.epochs {
             deterministic_shuffle(&mut train_samps, rng ^ (ep as u64 * 997));
             let nb = train_samps.len() / bs;
-            let mut ep_sum = 0.0f32;
+            let mut ep_loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+            let _ = &ce;
             for bidx in 0..nb {
                 global_step += 1;
                 let step_lr = if global_step <= warmup_steps {
@@ -2664,8 +2706,6 @@ pub fn train_vocoder_lang_adapters(
                     c_flat.extend_from_slice(&samp.cond);
                 }
                 let seq_t = Tensor::<2, Int>::from_data(TensorData::new(seq_i32, [bs, blk]), &train_dev);
-                let tgt_t = Tensor::<1, Int>::from_data(TensorData::new(tgt_i32, [bs * blk]), &train_dev);
-                let mw_t = Tensor::<1>::from_data(TensorData::new(mask_w, [bs * blk]), &train_dev);
                 let slots_t = Tensor::<3>::from_data(
                     TensorData::new(s_flat, [bs, VOCODER_MAX_SLOTS, cfg.dim]),
                     &train_dev,
@@ -2681,9 +2721,9 @@ pub fn train_vocoder_lang_adapters(
                 let ck_t = Tensor::<3>::zeros([bs, VOCODER_MAX_COPY_SLOTS, cfg.dim], &train_dev);
                 let cm_t = Tensor::<2>::zeros([bs, VOCODER_MAX_COPY_SLOTS], &train_dev);
 
-                let (h_blk, _, _) = voc_ad.forward_block_backbone_with_adapter(
+                let (h_blk, _, _) = voc_ad.forward_block_backbone_with_adapter_cached(
                     seq_t,
-                    0,
+                    &adp_train_masks,
                     slots_t,
                     smask_t,
                     cond_t,
@@ -2692,36 +2732,51 @@ pub fn train_vocoder_lang_adapters(
                     &t_vals,
                     Some(&adapter),
                 );
-                let logits = voc_ad
-                    .forward_lm_head_with_adapter(h_blk, Some(&adapter))
-                    .reshape([bs * blk, v_size]);
-                let log_p = burn::tensor::activation::log_softmax(logits, 1);
-                let tgt_2d = tgt_t.reshape([bs * blk, 1]);
-                let nll = log_p.gather(1, tgt_2d).squeeze_dim::<1>(1).neg();
-                let loss = (nll * mw_t).sum().div_scalar(m_cnt.max(1.0));
-                let _ = &ce;
-                let lv = loss
-                    .clone()
-                    .into_data()
-                    .convert::<f32>()
-                    .try_to_vec::<f32>()
-                    .ok()
-                    .and_then(|v| v.first().copied())
-                    .unwrap_or(0.0);
-                if lv.is_finite() {
-                    ep_sum += lv;
-                    let grads = loss.backward();
-                    let gp = GradientsParams::from_grads(grads, &adapter);
-                    adapter = optim.step(step_lr, adapter, gp);
+                let n_tok = bs * blk;
+                let mut m_idx = Vec::with_capacity(n_tok);
+                let mut m_tgt = Vec::with_capacity(n_tok);
+                let mut m_w = Vec::with_capacity(n_tok);
+                for (i_tok, &w) in mask_w.iter().enumerate() {
+                    if w > 0.0 {
+                        m_idx.push(i_tok as i32);
+                        m_tgt.push(tgt_i32[i_tok]);
+                        m_w.push(w);
+                    }
                 }
+                let padded_m = (m_idx.len().div_ceil(64) * 64).max(64);
+                m_idx.resize(padded_m, 0);
+                m_tgt.resize(padded_m, 0);
+                m_w.resize(padded_m, 0.0);
+                let idx_t = Tensor::<1, Int>::from_data(TensorData::new(m_idx, [padded_m]), &train_dev);
+                let h_sel = h_blk.reshape([n_tok, d_model]).select(0, idx_t);
+                let logits = voc_ad
+                    .forward_lm_head_2d_with_adapter(h_sel, Some(&adapter))
+                    .cast(FloatDType::F32);
+                let log_p = burn::tensor::activation::log_softmax(logits, 1);
+                let tgt_2d = Tensor::<2, Int>::from_data(TensorData::new(m_tgt, [padded_m, 1]), &train_dev);
+                let mw_t = Tensor::<1>::from_data(TensorData::new(m_w, [padded_m]), &train_dev)
+                    .cast(FloatDType::F32);
+                let nll = log_p.gather(1, tgt_2d).reshape([padded_m]).neg();
+                let loss = (nll * mw_t).sum().div_scalar(m_cnt.max(1.0));
+                ep_loss_acc = ep_loss_acc + loss.clone().detach();
+                let grads = loss.backward();
+                let gp = GradientsParams::from_grads(grads, &adapter);
+                adapter = optim.step(step_lr, adapter, gp);
             }
+            let ep_sum = ep_loss_acc
+                .into_data()
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .ok()
+                .and_then(|v| v.first().copied())
+                .unwrap_or(0.0);
             last_loss = if nb > 0 { ep_sum / (nb as f32) } else { 0.0 };
             let val_loss = {
                 let eval_adp = adapter.valid().to_device(&infer_dev);
-                let ce_eval = CrossEntropyLossConfig::new().init(&infer_dev);
+                let _ = CrossEntropyLossConfig::new().init(&infer_dev);
                 let vbs = bs.min(val_samps.len()).max(1);
                 let vn = val_samps.len() / vbs;
-                let mut vs = 0.0f32;
+                let mut vs_acc = Tensor::<1>::zeros([1], &infer_dev).cast(FloatDType::F32);
                 let mut val_rng = cfg.seed ^ 0x5A17_0035 ^ (lang_id as u64);
                 let val_batches = vn.min(24);
                 for vi in 0..val_batches {
@@ -2763,8 +2818,6 @@ pub fn train_vocoder_lang_adapters(
                         c_flat.extend_from_slice(&samp.cond);
                     }
                     let seq_t = Tensor::<2, Int>::from_data(TensorData::new(seq_i32, [vbs, blk]), &infer_dev);
-                    let tgt_t = Tensor::<1, Int>::from_data(TensorData::new(tgt_i32, [vbs * blk]), &infer_dev);
-                    let vmw_t = Tensor::<1>::from_data(TensorData::new(mask_w, [vbs * blk]), &infer_dev);
                     let slots_t = Tensor::<3>::from_data(
                         TensorData::new(s_flat, [vbs, VOCODER_MAX_SLOTS, cfg.dim]),
                         &infer_dev,
@@ -2779,9 +2832,9 @@ pub fn train_vocoder_lang_adapters(
                     );
                     let ck_t = Tensor::<3>::zeros([vbs, VOCODER_MAX_COPY_SLOTS, cfg.dim], &infer_dev);
                     let cm_t = Tensor::<2>::zeros([vbs, VOCODER_MAX_COPY_SLOTS], &infer_dev);
-                    let (h_blk, _, _) = frozen_voc.forward_block_backbone_with_adapter(
+                    let (h_blk, _, _) = frozen_voc.forward_block_backbone_with_adapter_cached(
                         seq_t,
-                        0,
+                        &adp_eval_masks,
                         slots_t,
                         smask_t,
                         cond_t,
@@ -2790,24 +2843,40 @@ pub fn train_vocoder_lang_adapters(
                         &vec![0.28f32; vbs],
                         Some(&eval_adp),
                     );
+                    let vn_tok = vbs * blk;
+                    let mut vm_idx = Vec::with_capacity(vn_tok);
+                    let mut vm_tgt = Vec::with_capacity(vn_tok);
+                    let mut vm_w = Vec::with_capacity(vn_tok);
+                    for (i_tok, &w) in mask_w.iter().enumerate() {
+                        if w > 0.0 {
+                            vm_idx.push(i_tok as i32);
+                            vm_tgt.push(tgt_i32[i_tok]);
+                            vm_w.push(w);
+                        }
+                    }
+                    let padded_vm = (vm_idx.len().div_ceil(64) * 64).max(64);
+                    vm_idx.resize(padded_vm, 0);
+                    vm_tgt.resize(padded_vm, 0);
+                    vm_w.resize(padded_vm, 0.0);
+                    let vidx_t = Tensor::<1, Int>::from_data(TensorData::new(vm_idx, [padded_vm]), &infer_dev);
+                    let vh_sel = h_blk.reshape([vn_tok, d_model]).select(0, vidx_t);
                     let logits = frozen_voc
-                        .forward_lm_head_with_adapter(h_blk, Some(&eval_adp))
-                        .reshape([vbs * blk, v_size]);
+                        .forward_lm_head_2d_with_adapter(vh_sel, Some(&eval_adp))
+                        .cast(FloatDType::F32);
                     let log_p = burn::tensor::activation::log_softmax(logits, 1);
-                    let tgt_2d = tgt_t.reshape([vbs * blk, 1]);
-                    let nll = log_p.gather(1, tgt_2d).squeeze_dim::<1>(1).neg();
-                    let vl = (nll * vmw_t)
-                        .sum()
-                        .div_scalar(vm_cnt.max(1.0))
-                        .into_data()
-                        .convert::<f32>()
-                        .try_to_vec::<f32>()
-                        .ok()
-                        .and_then(|v| v.first().copied())
-                        .unwrap_or(0.0);
-                    let _ = &ce_eval;
-                    vs += vl;
+                    let tgt_2d = Tensor::<2, Int>::from_data(TensorData::new(vm_tgt, [padded_vm, 1]), &infer_dev);
+                    let vmw_t = Tensor::<1>::from_data(TensorData::new(vm_w, [padded_vm]), &infer_dev)
+                        .cast(FloatDType::F32);
+                    let nll = log_p.gather(1, tgt_2d).reshape([padded_vm]).neg();
+                    vs_acc = vs_acc + (nll * vmw_t).sum().div_scalar(vm_cnt.max(1.0));
                 }
+                let vs = vs_acc
+                    .into_data()
+                    .convert::<f32>()
+                    .try_to_vec::<f32>()
+                    .ok()
+                    .and_then(|v| v.first().copied())
+                    .unwrap_or(0.0);
                 if val_batches > 0 { vs / (val_batches as f32) } else { last_loss }
             };
             let mark = if val_loss < best_val {

@@ -1387,7 +1387,7 @@ pub fn evaluate_broca_dialogue_bench(
                 let (tpl_ids, hole_mask) = EpisodicConstructionBank::compile_to_canvas(
                     entry,
                     &bpe,
-                    voc_cfg.block_size,
+                    voc_cfg.block_size.max(16),
                     c.copy_spans.len(),
                 );
                 let has_holes = hole_mask.iter().any(|&h| h);
@@ -3651,18 +3651,29 @@ pub fn run_multiprop_dialogue_bench(
         max_discourse_blocks: if baseline { 1 } else { 3 },
         ..Default::default()
     };
-    let mut pipeline = crate::vocoder_pipeline::TextVocoderPipeline::load_from_dir(
-        cfg,
-        &ckpt_dir,
-        512,
-        device.clone(),
-    )
-    .map_err(|e| format!("TextVocoderPipeline load: {e}"))?;
+    let mut pipeline = if let Some(vp) = vocoder_path {
+        crate::vocoder_pipeline::TextVocoderPipeline::load_from_paths(
+            cfg,
+            vp,
+            &ckpt_dir,
+            512,
+            device.clone(),
+        )
+        .map_err(|e| format!("TextVocoderPipeline load {}: {e}", vp.display()))?
+    } else {
+        crate::vocoder_pipeline::TextVocoderPipeline::load_from_dir(
+            cfg,
+            &ckpt_dir,
+            512,
+            device.clone(),
+        )
+        .map_err(|e| format!("TextVocoderPipeline load: {e}"))?
+    };
     if let Some(dir) = adapters_dir {
         pipeline.set_adapters_dir(dir);
     }
     pipeline.warmup();
-    let _ = (vocoder_path, bank_path);
+    let _ = bank_path;
 
     let voice = crate::neural_voice::NeuralVoiceSynthesizer::load_speaker_or_fallback(
         crate::voice_synth::VoiceProsodyConfig::default(),

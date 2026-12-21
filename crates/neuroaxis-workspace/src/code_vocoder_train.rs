@@ -27,7 +27,8 @@ use neuroaxis_grounding::{
     BPE_PAD_ID, ByteBpeTokenizer, ContextualTextConfig, ContextualTextEncoder, TextVocoder,
     TextVocoderConfig, VOCODER_BLOCK_SIZE, VOCODER_COND_DIM, VOCODER_INTENT_CODE,
     VOCODER_LANG_CODE, VOCODER_MAX_COPY_SLOTS, VOCODER_MAX_SEQ_LEN, VOCODER_MAX_SLOTS,
-    VocoderOptimizerKind, build_vocoder_cond_vec, canonicalize_code_goal_for_lang,
+    VocoderBucketMasks, VocoderOptimizerKind, build_vocoder_cond_vec,
+    canonicalize_code_goal_for_lang,
 };
 use neuroaxis_memory::AssociativeMemory;
 
@@ -1356,6 +1357,8 @@ pub fn train_code_vocoder(
     let mut best_val_copy = 0.0f32;
     let v_size = voc_cfg.vocab_size;
     let blk = VOCODER_BLOCK_SIZE;
+    let mut bucket_masks_cache: std::collections::HashMap<(usize, usize), VocoderBucketMasks> =
+        std::collections::HashMap::new();
 
     for ep in 0..cfg.epochs {
         let ep_t0 = Instant::now();
@@ -1378,6 +1381,10 @@ pub fn train_code_vocoder(
         let mut loss_sum = 0.0f32;
         let mut mdlm_sum = 0.0f32;
         let mut copy_sum = 0.0f32;
+        let mut loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+        let mut mdlm_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+        let mut copy_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+        let mut acc_steps = 0usize;
         let mut step_cnt = 0usize;
 
         for &(bi, off) in &schedule {
@@ -1549,9 +1556,12 @@ pub fn train_code_vocoder(
                 &train_dev,
             );
 
-            let (h_blk, cg_logits, cs_logits) = vocoder.forward_block_backbone(
+            let masks = bucket_masks_cache
+                .entry((total_len, pref_len))
+                .or_insert_with(|| VocoderBucketMasks::new(total_len, pref_len, &train_dev));
+            let (h_blk, cg_logits, cs_logits) = vocoder.forward_block_backbone_cached(
                 seq_t,
-                pref_len,
+                masks,
                 slots_t,
                 smask_t,
                 cond_t,
@@ -1574,20 +1584,24 @@ pub fn train_code_vocoder(
             let n_masked = masked_idx.len();
             let l_mdlm = if n_masked > 0 {
                 let d_model = voc_cfg.d_model;
+                let padded_m = (n_masked.div_ceil(64) * 64).max(64);
+                masked_idx.resize(padded_m, 0);
+                masked_tgt.resize(padded_m, 0);
+                masked_w.resize(padded_m, 0.0);
                 let idx_t = Tensor::<1, Int>::from_data(
-                    TensorData::new(masked_idx, [n_masked]),
+                    TensorData::new(masked_idx, [padded_m]),
                     &train_dev,
                 );
                 let h_sel = h_blk.reshape([n_tok, d_model]).select(0, idx_t);
                 let v_sel = vocoder.forward_lm_head_2d(h_sel).cast(FloatDType::F32);
                 let log_probs = activation::log_softmax(v_sel, 1);
                 let tgt_t = Tensor::<2, Int>::from_data(
-                    TensorData::new(masked_tgt, [n_masked, 1]),
+                    TensorData::new(masked_tgt, [padded_m, 1]),
                     &train_dev,
                 );
-                let nll = -log_probs.gather(1, tgt_t).reshape([n_masked]);
+                let nll = -log_probs.gather(1, tgt_t).reshape([padded_m]);
                 let mw_t =
-                    Tensor::<1>::from_data(TensorData::new(masked_w, [n_masked]), &train_dev)
+                    Tensor::<1>::from_data(TensorData::new(masked_w, [padded_m]), &train_dev)
                         .cast(FloatDType::F32);
                 (nll * mw_t).sum().div_scalar(total_masked_w.max(1.0))
             } else {
@@ -1640,46 +1654,56 @@ pub fn train_code_vocoder(
             };
 
             let total_loss = l_mdlm.clone() + l_copy.clone();
-            let l_val = total_loss
-                .clone()
-                .detach()
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .ok()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(f32::NAN);
-            let m_val = l_mdlm
-                .detach()
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .ok()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(0.0);
-            let c_val = l_copy
-                .detach()
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .ok()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(0.0);
-            if !l_val.is_finite() {
-                return Err(WorkspaceError::Store(format!(
-                    "non-finite loss ({l_val}) in M58b CodeVocoder epoch {} step {}",
-                    ep + 1,
-                    step_cnt + 1
-                )));
-            }
-            loss_sum += l_val;
-            mdlm_sum += m_val;
-            copy_sum += c_val;
+            loss_acc = loss_acc + total_loss.clone().detach();
+            mdlm_acc = mdlm_acc + l_mdlm.detach();
+            copy_acc = copy_acc + l_copy.detach();
+            acc_steps += 1;
             step_cnt += 1;
 
             let mut grads = total_loss.backward();
             let gp = GradientsParams::from_module(&mut grads, &vocoder);
             vocoder = opt.step(lr, vocoder, gp);
+
+            if acc_steps >= 64 {
+                let packed = Tensor::cat(vec![loss_acc, mdlm_acc, copy_acc], 0)
+                    .into_data()
+                    .convert::<f32>()
+                    .try_to_vec::<f32>()
+                    .unwrap_or_default();
+                let l_chunk = packed.first().copied().unwrap_or(f32::NAN);
+                if !l_chunk.is_finite() {
+                    return Err(WorkspaceError::Store(format!(
+                        "non-finite loss ({l_chunk}) in M58b CodeVocoder epoch {} step {}",
+                        ep + 1,
+                        step_cnt
+                    )));
+                }
+                loss_sum += l_chunk;
+                mdlm_sum += packed.get(1).copied().unwrap_or(0.0);
+                copy_sum += packed.get(2).copied().unwrap_or(0.0);
+                loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+                mdlm_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+                copy_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+                acc_steps = 0;
+            }
+        }
+        if acc_steps > 0 {
+            let packed = Tensor::cat(vec![loss_acc, mdlm_acc, copy_acc], 0)
+                .into_data()
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .unwrap_or_default();
+            let l_chunk = packed.first().copied().unwrap_or(f32::NAN);
+            if !l_chunk.is_finite() {
+                return Err(WorkspaceError::Store(format!(
+                    "non-finite loss ({l_chunk}) in M58b CodeVocoder epoch {} step {}",
+                    ep + 1,
+                    step_cnt
+                )));
+            }
+            loss_sum += l_chunk;
+            mdlm_sum += packed.get(1).copied().unwrap_or(0.0);
+            copy_sum += packed.get(2).copied().unwrap_or(0.0);
         }
 
         // Strict held-out validation pass (ExprBody 1-shot token & exact-match accuracy + MDLM loss).

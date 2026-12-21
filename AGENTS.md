@@ -22,6 +22,13 @@
     }
     ```
   - Store heavy tensors/matrices in `burn` GPU VRAM rather than duplicating large `Vec<f32>` buffers on CPU heap.
+- **`rocm-dev` GPU Jobs & Orphan Cleanup (`PidMode: host`):** `distrobox enter rocm-dev` shares the host PID namespace, so cancelling an agent command can leave the inner `neuroaxis-cli` process alive hogging 100% GPU. Before launching any `rocm-dev` GPU training/eval job (and immediately after any cancelled/timed-out run), check and terminate any stray job from the host:
+  ```bash
+  pgrep -af 'neuroaxis-cli.*(train|eval|bench)' || true
+  pkill -TERM -f 'neuroaxis-cli.*(train|eval|bench)' 2>/dev/null || true
+  # if still alive after 2s: pkill -KILL -f 'neuroaxis-cli.*(train|eval|bench)' 2>/dev/null || true
+  ```
+  Wrap long `rocm-dev` jobs with `timeout --signal=TERM --kill-after=15 <max_secs>`, redirect verbose epoch/step logs to `/tmp/<job>.log` (echoing only the final summary / `tail -n 30` to keep context compact), and run with a generous `NotificationTimeoutSeconds` (e.g. `1800`–`3600`) and zero polling so the agent wakes once on completion.
 
 ## Workspace Boundaries
 

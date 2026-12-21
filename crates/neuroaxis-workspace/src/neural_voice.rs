@@ -1329,7 +1329,7 @@ pub fn train_neural_voice(
             order.swap(i, j);
         }
         let lr = cfg.lr * (0.08 + 0.92 * 0.5 * (1.0 + (std::f64::consts::PI * ep as f64 / cfg.epochs.max(1) as f64).cos()));
-        let mut loss_sum = 0.0f32;
+        let mut loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
         let mut n_st = 0usize;
         for chunk in order.chunks_exact(bs) {
             let mut m_flat = Vec::with_capacity(bs * T_FIXED * VOICE_MEL_BANDS);
@@ -1356,20 +1356,18 @@ pub fn train_neural_voice(
             let phase_cos = (p_cp * cp_t + p_sp * sp_t).mean();
             let l_phase = (phase_cos.neg() + 1.0).mul_scalar(0.25);
             let loss = l_mag + l_phase;
-            let lv = loss
-                .clone()
-                .inner()
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .ok()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(0.0);
+            loss_acc = loss_acc + loss.clone().detach();
             let grads = GradientsParams::from_grads(loss.backward(), &vocos);
             vocos = opt_v.step(lr, vocos, grads);
-            loss_sum += lv;
             n_st += 1;
         }
+        let loss_sum = loss_acc
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .ok()
+            .and_then(|v| v.first().copied())
+            .unwrap_or(0.0);
         let ep_loss = loss_sum / n_st.max(1) as f32;
         if ep_loss < best_vocos_loss {
             best_vocos_loss = ep_loss;
@@ -1402,7 +1400,7 @@ pub fn train_neural_voice(
             order.swap(i, j);
         }
         let lr = cfg.lr * (0.08 + 0.92 * 0.5 * (1.0 + (std::f64::consts::PI * ep as f64 / cfg.epochs.max(1) as f64).cos()));
-        let mut loss_sum = 0.0f32;
+        let mut loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
         let mut n_st = 0usize;
         for chunk in order.chunks_exact(bs) {
             let mut ch_flat = Vec::with_capacity(bs * T_FIXED);
@@ -1442,20 +1440,18 @@ pub fn train_neural_voice(
             let l_cfm = (v_pred - ut_t).powf_scalar(2.0).mean();
             let l_prior = (prior_mel.cast(FloatDType::F32) - x1_t).abs().mean().mul_scalar(0.5);
             let loss = l_cfm + l_prior;
-            let lv = loss
-                .clone()
-                .inner()
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .ok()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(0.0);
+            loss_acc = loss_acc + loss.clone().detach();
             let grads = GradientsParams::from_grads(loss.backward(), &cfm);
             cfm = opt_c.step(lr, cfm, grads);
-            loss_sum += lv;
             n_st += 1;
         }
+        let loss_sum = loss_acc
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .ok()
+            .and_then(|v| v.first().copied())
+            .unwrap_or(0.0);
         let ep_loss = loss_sum / n_st.max(1) as f32;
         if ep_loss < best_cfm_loss {
             best_cfm_loss = ep_loss;
@@ -2310,7 +2306,7 @@ pub fn train_expressive_neural_voice(
         }
         let lr = (cfg.lr * 0.4)
             * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * ep as f64 / cfg.vocos_epochs.max(1) as f64).cos()));
-        let mut loss_sum = 0.0f32;
+        let mut loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
         let mut n_st = 0usize;
         for chunk in order.chunks_exact(bs) {
             let mut m_flat = Vec::with_capacity(bs * t_fixed * VOICE_MEL_BANDS);
@@ -2332,22 +2328,18 @@ pub fn train_expressive_neural_voice(
             let l_mag = (p_lm.cast(FloatDType::F32) - lm_t).abs().mean();
             let phase_cos = (p_cp.cast(FloatDType::F32) * cp_t + p_sp.cast(FloatDType::F32) * sp_t).mean();
             let loss = l_mag + (phase_cos.neg() + 1.0).mul_scalar(0.25);
-            let lv = loss
-                .clone()
-                .inner()
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .ok()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(0.0);
+            loss_acc = loss_acc + loss.clone().detach();
             let grads = GradientsParams::from_grads(loss.backward(), &vocos);
             vocos = opt_v.step(lr, vocos, grads);
-            if lv.is_finite() {
-                loss_sum += lv;
-                n_st += 1;
-            }
+            n_st += 1;
         }
+        let loss_sum = loss_acc
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .ok()
+            .and_then(|v| v.first().copied())
+            .unwrap_or(f32::NAN);
         let ep_loss = loss_sum / n_st.max(1) as f32;
         if ep_loss.is_finite() && ep_loss < best_vocos_loss {
             best_vocos_loss = ep_loss;
@@ -2384,10 +2376,10 @@ pub fn train_expressive_neural_voice(
         }
         let lr = cfg.lr
             * (0.08 + 0.92 * 0.5 * (1.0 + (std::f64::consts::PI * ep as f64 / cfg.epochs.max(1) as f64).cos()));
-        let mut loss_sum = 0.0f32;
-        let mut dur_sum = 0.0f32;
-        let mut f0_sum = 0.0f32;
-        let mut en_sum = 0.0f32;
+        let mut loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+        let mut dur_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+        let mut f0_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+        let mut en_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
         let mut n_st = 0usize;
 
         for chunk in order.chunks_exact(bs) {
@@ -2467,50 +2459,24 @@ pub fn train_expressive_neural_voice(
                 + l_vuv.mul_scalar(0.25)
                 + l_en.clone().mul_scalar(0.60);
 
-            let lv = loss
-                .clone()
-                .inner()
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .ok()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(0.0);
-            let dv = l_dur
-                .inner()
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .ok()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(0.0);
-            let fv = l_f0
-                .inner()
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .ok()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(0.0);
-            let ev = l_en
-                .inner()
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .ok()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(0.0);
+            loss_acc = loss_acc + loss.clone().detach();
+            dur_acc = dur_acc + l_dur.detach();
+            f0_acc = f0_acc + l_f0.detach();
+            en_acc = en_acc + l_en.detach();
+            n_st += 1;
 
             let grads = GradientsParams::from_grads(loss.backward(), &cfm);
             cfm = opt_c.step(lr, cfm, grads);
-            if lv.is_finite() {
-                loss_sum += lv;
-                dur_sum += dv;
-                f0_sum += fv;
-                en_sum += ev;
-                n_st += 1;
-            }
         }
+        let packed = Tensor::cat(vec![loss_acc, dur_acc, f0_acc, en_acc], 0)
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .unwrap_or_default();
+        let loss_sum = packed.first().copied().unwrap_or(f32::NAN);
+        let dur_sum = packed.get(1).copied().unwrap_or(0.0);
+        let f0_sum = packed.get(2).copied().unwrap_or(0.0);
+        let en_sum = packed.get(3).copied().unwrap_or(0.0);
         let ep_loss = loss_sum / n_st.max(1) as f32;
         let ep_dur = dur_sum / n_st.max(1) as f32;
         let ep_f0 = f0_sum / n_st.max(1) as f32;
@@ -3534,10 +3500,10 @@ pub fn train_speaker_neural_voice(
         }
         let lr = cfg.lr
             * (0.08 + 0.92 * 0.5 * (1.0 + (std::f64::consts::PI * ep as f64 / cfg.epochs.max(1) as f64).cos()));
-        let mut loss_sum = 0.0f32;
-        let mut dur_sum = 0.0f32;
-        let mut f0_sum = 0.0f32;
-        let mut en_sum = 0.0f32;
+        let mut loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+        let mut dur_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+        let mut f0_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+        let mut en_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
         let mut n_st = 0usize;
 
         for chunk in order.chunks_exact(bs) {
@@ -3621,21 +3587,24 @@ pub fn train_speaker_neural_voice(
                 + l_f0.clone().mul_scalar(0.40)
                 + l_vuv.mul_scalar(0.25)
                 + l_en.clone().mul_scalar(0.40);
-            let lv = loss.clone().inner().into_data().convert::<f32>().try_to_vec::<f32>().ok().and_then(|v| v.first().copied()).unwrap_or(0.0);
-            let dv = l_dur.inner().into_data().convert::<f32>().try_to_vec::<f32>().ok().and_then(|v| v.first().copied()).unwrap_or(0.0);
-            let fv = l_f0.inner().into_data().convert::<f32>().try_to_vec::<f32>().ok().and_then(|v| v.first().copied()).unwrap_or(0.0);
-            let ev = l_en.inner().into_data().convert::<f32>().try_to_vec::<f32>().ok().and_then(|v| v.first().copied()).unwrap_or(0.0);
+            loss_acc = loss_acc + loss.clone().detach();
+            dur_acc = dur_acc + l_dur.detach();
+            f0_acc = f0_acc + l_f0.detach();
+            en_acc = en_acc + l_en.detach();
+            n_st += 1;
 
             let grads = GradientsParams::from_grads(loss.backward(), &cfm);
             cfm = opt.step(lr, cfm, grads);
-            if lv.is_finite() {
-                loss_sum += lv;
-                dur_sum += dv;
-                f0_sum += fv;
-                en_sum += ev;
-                n_st += 1;
-            }
         }
+        let packed = Tensor::cat(vec![loss_acc, dur_acc, f0_acc, en_acc], 0)
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .unwrap_or_default();
+        let loss_sum = packed.first().copied().unwrap_or(f32::NAN);
+        let dur_sum = packed.get(1).copied().unwrap_or(0.0);
+        let f0_sum = packed.get(2).copied().unwrap_or(0.0);
+        let en_sum = packed.get(3).copied().unwrap_or(0.0);
         let ep_loss = loss_sum / n_st.max(1) as f32;
         let ep_dur = dur_sum / n_st.max(1) as f32;
         let ep_f0 = f0_sum / n_st.max(1) as f32;

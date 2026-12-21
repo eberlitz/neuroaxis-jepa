@@ -550,7 +550,7 @@ mod tests {
 
     #[test]
     fn m80_heard_prosody_never_mutates_affect_module() {
-        let dev = Device::default();
+        let dev = Device::flex();
         let wcfg = crate::model::WorkspaceConfig::compact(32);
         let model = crate::model::WorkspaceModel::new(&wcfg, &dev);
         let mut engine = CognitiveEngine::new(

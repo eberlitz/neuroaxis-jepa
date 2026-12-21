@@ -30,8 +30,8 @@ use neuroaxis_core::{
     tokenize_words,
 };
 use neuroaxis_grounding::{
-    CTX_MAX_SEQ_LEN, CTX_SEQ_WITH_CLS, ContextualTextConfig, ContextualTextEncoder,
-    build_contextual_text_batch,
+    CTX_MAX_SEQ_LEN, ContextualTextConfig, ContextualTextEncoder,
+    build_contextual_text_batch_trimmed,
 };
 use neuroaxis_memory::AssociativeMemory;
 
@@ -396,12 +396,13 @@ impl DeepSleepDistiller {
         }
         let role_protos_t = Tensor::<2>::from_data(TensorData::new(proto_flat, [5, dim]), &train_dev);
 
-        // Pre-build grounded replay batch tensors.
+        // Pre-build grounded replay batch tensors (trimmed to real max length so short clauses
+        // avoid quadratic 128x128 padding attention with 100% identical outputs).
         let anc_items: Vec<(Vec<String>, Option<usize>)> = grounded_anchors
             .iter()
             .map(|a| (a.tokens.clone(), None))
             .collect();
-        let anc_batch = build_contextual_text_batch(&anc_items, &train_dev);
+        let anc_batch = build_contextual_text_batch_trimmed(&anc_items, &train_dev);
         let pre_anc_flat: Vec<f32> = pre_anchor_embs.iter().flatten().copied().collect();
         let pre_anc_t = Tensor::<2>::from_data(
             TensorData::new(pre_anc_flat, [grounded_anchors.len(), dim]),
@@ -420,43 +421,76 @@ impl DeepSleepDistiller {
             .map(|e| (e.tokens.clone(), Some(e.target_pos)))
             .collect();
         let role_batch_unmasked_opt = (!role_items_unmasked.is_empty())
-            .then(|| build_contextual_text_batch(&role_items_unmasked, &train_dev));
+            .then(|| build_contextual_text_batch_trimmed(&role_items_unmasked, &train_dev));
         let role_batch_masked_opt = (!role_items_masked.is_empty())
-            .then(|| build_contextual_text_batch(&role_items_masked, &train_dev));
-        let mut role_gmask = vec![0.0f32; filtered_roles.len() * CTX_SEQ_WITH_CLS];
-        let mut role_labels = Vec::with_capacity(filtered_roles.len());
-        let mut role_tgt_flat = Vec::with_capacity(filtered_roles.len() * dim);
-        for (i, e) in filtered_roles.iter().enumerate() {
-            let pos = e.target_pos.min(CTX_MAX_SEQ_LEN - 1) + 1;
-            role_gmask[i * CTX_SEQ_WITH_CLS + pos] = 1.0;
-            let ridx = e.role.core_index().unwrap_or(0);
-            role_labels.push(ridx as i32);
-            role_tgt_flat.extend_from_slice(&role_prototype_vec(e.role, dim));
-        }
+            .then(|| build_contextual_text_batch_trimmed(&role_items_masked, &train_dev));
+        let role_tensors_opt =
+            if let (Some(rb_u), Some(rb_m)) = (&role_batch_unmasked_opt, &role_batch_masked_opt) {
+                let b = filtered_roles.len();
+                let seq_u = rb_u.word_ids.dims()[1];
+                let seq_m = rb_m.word_ids.dims()[1];
+                let mut gmask_u = vec![0.0f32; b * seq_u];
+                let mut gmask_m = vec![0.0f32; b * seq_m];
+                let mut role_labels = Vec::with_capacity(b);
+                let mut role_tgt_flat = Vec::with_capacity(b * dim);
+                for (i, e) in filtered_roles.iter().enumerate() {
+                    let pos = e.target_pos.min(CTX_MAX_SEQ_LEN - 1) + 1;
+                    if pos < seq_u {
+                        gmask_u[i * seq_u + pos] = 1.0;
+                    }
+                    if pos < seq_m {
+                        gmask_m[i * seq_m + pos] = 1.0;
+                    }
+                    let ridx = e.role.core_index().unwrap_or(0);
+                    role_labels.push(ridx as i32);
+                    role_tgt_flat.extend_from_slice(&role_prototype_vec(e.role, dim));
+                }
+                let gm_u = Tensor::<3>::from_data(TensorData::new(gmask_u, [b, seq_u, 1]), &train_dev);
+                let gm_m = Tensor::<3>::from_data(TensorData::new(gmask_m, [b, seq_m, 1]), &train_dev);
+                let lbl_t = Tensor::<1, Int>::from_data(TensorData::new(role_labels, [b]), &train_dev);
+                let tgt_t = Tensor::<2>::from_data(TensorData::new(role_tgt_flat, [b, dim]), &train_dev);
+                Some((b, gm_u, gm_m, lbl_t, tgt_t))
+            } else {
+                None
+            };
 
         let rev_tasks: Vec<_> = ready_rev_idxs
             .iter()
             .map(|&i| store.belief_revisions()[i].clone())
             .collect();
+        let rev_tensors_opt = if !rev_tasks.is_empty() {
+            let br = rev_tasks.len();
+            let rev_items: Vec<(Vec<String>, Option<usize>)> = rev_tasks
+                .iter()
+                .map(|t| (tokenize_words(&t.subject_text), None))
+                .collect();
+            let rev_batch = build_contextual_text_batch_trimmed(&rev_items, &train_dev);
+            let mut pos_f = Vec::with_capacity(br * dim);
+            let mut neg_f = Vec::with_capacity(br * dim);
+            for t in &rev_tasks {
+                pos_f.extend_from_slice(&l2_normalize(&t.revised_target_vec));
+                neg_f.extend_from_slice(&l2_normalize(&t.retracted_target_vec));
+            }
+            let pos_t = Tensor::<2>::from_data(TensorData::new(pos_f, [br, dim]), &train_dev);
+            let neg_t = Tensor::<2>::from_data(TensorData::new(neg_f, [br, dim]), &train_dev);
+            Some((rev_batch, pos_t, neg_t))
+        } else {
+            None
+        };
 
         for _ in 0..cfg.epochs.max(1) {
             let mut total_loss = Tensor::<1>::zeros([1], &train_dev);
 
             // (a) Role distillation on `tok_proj` at noun positions (masked + unmasked so
             // self-attention generalizes to unseen nouns purely via case markers & prepositions!).
-            if let (Some(rb_u), Some(rb_m)) = (&role_batch_unmasked_opt, &role_batch_masked_opt) {
-                let b = filtered_roles.len();
-                let gm = Tensor::<3>::from_data(
-                    TensorData::new(role_gmask.clone(), [b, CTX_SEQ_WITH_CLS, 1]),
-                    &train_dev,
-                );
-                let lbl_t =
-                    Tensor::<1, Int>::from_data(TensorData::new(role_labels.clone(), [b]), &train_dev);
-                let tgt_t =
-                    Tensor::<2>::from_data(TensorData::new(role_tgt_flat.clone(), [b, dim]), &train_dev);
-
+            if let (Some(rb_u), Some(rb_m), Some((b, gm_u, gm_m, lbl_t, tgt_t))) = (
+                &role_batch_unmasked_opt,
+                &role_batch_masked_opt,
+                &role_tensors_opt,
+            ) {
+                let b = *b;
                 let (_, _, tok_m, _) = train_enc.forward_full(rb_m);
-                let vec_m = (tok_m * gm.clone()).sum_dim(1).reshape([b, dim]);
+                let vec_m = (tok_m * gm_m.clone()).sum_dim(1).reshape([b, dim]);
                 let logits_m = vec_m
                     .clone()
                     .matmul(role_protos_t.clone().transpose())
@@ -466,37 +500,23 @@ impl DeepSleepDistiller {
                         .mul_scalar(0.60);
 
                 let (_, _, tok_u, _) = train_enc.forward_full(rb_u);
-                let vec_u = (tok_u * gm).sum_dim(1).reshape([b, dim]);
+                let vec_u = (tok_u * gm_u.clone()).sum_dim(1).reshape([b, dim]);
                 let logits_u = vec_u
                     .clone()
                     .matmul(role_protos_t.clone().transpose())
                     .mul_scalar(10.0);
-                let l_u = ce.forward(logits_u, lbl_t)
-                    + (Tensor::<1>::ones([1], &train_dev) - (vec_u * tgt_t).sum_dim(1).mean())
+                let l_u = ce.forward(logits_u, lbl_t.clone())
+                    + (Tensor::<1>::ones([1], &train_dev) - (vec_u * tgt_t.clone()).sum_dim(1).mean())
                         .mul_scalar(0.60);
 
                 total_loss = total_loss + l_m.mul_scalar(1.20) + l_u.mul_scalar(0.80);
             }
 
             // (b) Belief-revision unlearning on `sent_proj`: pull toward revised, repel retracted!
-            if !rev_tasks.is_empty() {
-                let br = rev_tasks.len();
-                let rev_items: Vec<(Vec<String>, Option<usize>)> = rev_tasks
-                    .iter()
-                    .map(|t| (tokenize_words(&t.subject_text), None))
-                    .collect();
-                let rev_batch = build_contextual_text_batch(&rev_items, &train_dev);
-                let (sent_u, _, _, _) = train_enc.forward_full(&rev_batch);
-                let mut pos_f = Vec::with_capacity(br * dim);
-                let mut neg_f = Vec::with_capacity(br * dim);
-                for t in &rev_tasks {
-                    pos_f.extend_from_slice(&l2_normalize(&t.revised_target_vec));
-                    neg_f.extend_from_slice(&l2_normalize(&t.retracted_target_vec));
-                }
-                let pos_t = Tensor::<2>::from_data(TensorData::new(pos_f, [br, dim]), &train_dev);
-                let neg_t = Tensor::<2>::from_data(TensorData::new(neg_f, [br, dim]), &train_dev);
-                let sim_pos = (sent_u.clone() * pos_t).sum_dim(1);
-                let sim_neg = (sent_u * neg_t).sum_dim(1);
+            if let Some((rev_batch, pos_t, neg_t)) = &rev_tensors_opt {
+                let (sent_u, _, _, _) = train_enc.forward_full(rev_batch);
+                let sim_pos = (sent_u.clone() * pos_t.clone()).sum_dim(1);
+                let sim_neg = (sent_u * neg_t.clone()).sum_dim(1);
                 let l_rev_pull = Tensor::<1>::ones([1], &train_dev) - sim_pos.clone().mean();
                 let l_rev_repel = activation::relu((sim_neg - sim_pos).add_scalar(0.35)).mean();
                 total_loss = total_loss + l_rev_pull.mul_scalar(1.5) + l_rev_repel.mul_scalar(2.0);

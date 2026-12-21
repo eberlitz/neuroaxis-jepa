@@ -1050,7 +1050,7 @@ pub fn train_streaming_speech_encoder(
             order.swap(i, j);
         }
         let mut ctc_sum = 0.0f32;
-        let mut sem_sum = 0.0f32;
+        let mut sem_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
         let mut n_steps = 0usize;
 
         for chunk in order.chunks_exact(bs) {
@@ -1105,24 +1105,53 @@ pub fn train_streaming_speech_encoder(
                 .try_to_vec::<f32>()
                 .map_err(|e| WorkspaceError::Store(e.to_string()))?;
             let mut grad_flat = vec![0.0f32; bs * t_sub * v_size];
-            let mut batch_ctc = 0.0f32;
-            let mut valid_ctc = 0usize;
-            for (bi, &idx) in chunk.iter().enumerate() {
-                let s = &train_samples[idx];
-                let seq_t_sub = (s.t_frames / 4).min(t_sub);
-                let seq_logits = &logits_cpu[bi * t_sub * v_size..bi * t_sub * v_size + seq_t_sub * v_size];
-                let (loss_i, g_i) =
-                    ctc_loss_and_grad_single(seq_logits, seq_t_sub, v_size, &s.target_chars);
-                if loss_i.is_finite() && loss_i > 0.0 {
-                    let denom = (s.target_chars.len().max(1) as f32) * (bs as f32);
-                    batch_ctc += loss_i / (s.target_chars.len().max(1) as f32);
-                    valid_ctc += 1;
-                    let dst = &mut grad_flat[bi * t_sub * v_size..bi * t_sub * v_size + seq_t_sub * v_size];
-                    for (d, &g) in dst.iter_mut().zip(g_i.iter()) {
-                        *d = g / denom;
+            let stride = t_sub * v_size;
+            let n_workers = bs.clamp(1, 8);
+            let items_per_worker = bs.div_ceil(n_workers);
+            let mut worker_stats: Vec<(f32, usize)> = vec![(0.0f32, 0usize); n_workers];
+            std::thread::scope(|scope| {
+                let mut rem_grad = grad_flat.as_mut_slice();
+                let mut handles = Vec::with_capacity(n_workers);
+                for (wi, stat_slot) in worker_stats.iter_mut().enumerate() {
+                    let start_bi = wi * items_per_worker;
+                    if start_bi >= bs {
+                        break;
                     }
+                    let end_bi = (start_bi + items_per_worker).min(bs);
+                    let count = end_bi - start_bi;
+                    let (dst_chunk, rest) = rem_grad.split_at_mut(count * stride);
+                    rem_grad = rest;
+                    let logits_ref = &logits_cpu[start_bi * stride..end_bi * stride];
+                    let chunk_slice = &chunk[start_bi..end_bi];
+                    let samples_ref = &train_samples;
+                    handles.push(scope.spawn(move || {
+                        let mut local_ctc = 0.0f32;
+                        let mut local_valid = 0usize;
+                        for (li, &idx) in chunk_slice.iter().enumerate() {
+                            let s = &samples_ref[idx];
+                            let seq_t_sub = (s.t_frames / 4).min(t_sub);
+                            let seq_logits = &logits_ref[li * stride..li * stride + seq_t_sub * v_size];
+                            let (loss_i, g_i) =
+                                ctc_loss_and_grad_single(seq_logits, seq_t_sub, v_size, &s.target_chars);
+                            if loss_i.is_finite() && loss_i > 0.0 {
+                                let denom = (s.target_chars.len().max(1) as f32) * (bs as f32);
+                                local_ctc += loss_i / (s.target_chars.len().max(1) as f32);
+                                local_valid += 1;
+                                let dst = &mut dst_chunk[li * stride..li * stride + seq_t_sub * v_size];
+                                for (d, &g) in dst.iter_mut().zip(g_i.iter()) {
+                                    *d = g / denom;
+                                }
+                            }
+                        }
+                        *stat_slot = (local_ctc, local_valid);
+                    }));
                 }
-            }
+                for h in handles {
+                    let _ = h.join();
+                }
+            });
+            let batch_ctc: f32 = worker_stats.iter().map(|(c, _)| *c).sum();
+            let valid_ctc: usize = worker_stats.iter().map(|(_, v)| *v).sum();
             let grad_t = Tensor::<3>::from_data(
                 TensorData::new(grad_flat, [bs, t_sub, v_size]),
                 &train_dev,
@@ -1145,15 +1174,7 @@ pub fn train_streaming_speech_encoder(
             let l_nce = -log_sm.gather(1, idx_t).mean();
             let l_sem = l_cos + l_nce.mul_scalar(0.6);
 
-            let sem_val = l_sem
-                .clone()
-                .inner()
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .ok()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(0.0);
+            sem_acc = sem_acc + l_sem.clone().detach();
 
             let total_loss = l_ctc_surrogate + l_sem;
             let grads = GradientsParams::from_grads(total_loss.backward(), &model);
@@ -1164,9 +1185,15 @@ pub fn train_streaming_speech_encoder(
             } else {
                 0.0
             };
-            sem_sum += sem_val;
             n_steps += 1;
         }
+        let sem_sum = sem_acc
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .ok()
+            .and_then(|v| v.first().copied())
+            .unwrap_or(0.0);
 
         final_ctc_loss = ctc_sum / n_steps.max(1) as f32;
         final_sem_loss = sem_sum / n_steps.max(1) as f32;

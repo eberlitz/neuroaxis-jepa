@@ -1073,7 +1073,7 @@ mod tests {
 
     #[test]
     fn m79_speaker_encoder_forward_param_budget_and_bpk_roundtrip() {
-        let dev = Device::default();
+        let dev = Device::flex();
         let cfg = SpeakerEncoderConfig::default();
         let enc = SpeakerEncoder::new(&cfg, &dev);
         let n_params = enc.param_count();
@@ -1116,7 +1116,7 @@ mod tests {
 
     #[test]
     fn m79_two_voice_conflicting_tom_trust_and_eval_snapshot_rollback() {
-        let dev = Device::default();
+        let dev = Device::flex();
         let wcfg = crate::model::WorkspaceConfig::compact(32);
         let model = crate::model::WorkspaceModel::new(&wcfg, &dev);
         let mut engine =

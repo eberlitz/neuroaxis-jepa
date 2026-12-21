@@ -2563,6 +2563,10 @@ pub(crate) fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
         rep.best_val_ppl,
         rep.elapsed_secs
     );
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    #[cfg(feature = "rocm")]
+    std::process::exit(0);
+    #[cfg(not(feature = "rocm"))]
     Ok(())
 }
 

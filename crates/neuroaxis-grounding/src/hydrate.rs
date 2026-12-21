@@ -1374,7 +1374,7 @@ mod multisense_tests {
             .expect("parse wn");
         let own_pt = OpenWordNetPt::from_tab_str("00002000-n\tlemma\tconselho\n");
 
-        let device = Device::default();
+        let device = Device::flex();
         let model = ConceptualGroundingModel::new(64, &device);
         let mut mem = AssociativeMemory::new(64);
         let en = LanguageTag::en();

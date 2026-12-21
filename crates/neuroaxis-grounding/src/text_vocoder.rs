@@ -685,6 +685,39 @@ fn sinusoidal_time_embedding(t_vals: &[f32], dim: usize) -> Vec<f32> {
     out
 }
 
+/// Pre-uploaded static `(pos_t, blk_mask_t, self_bias_4d)` tensors for a single
+/// `(total_len, prefix_len)` `BD3-LM` training bucket so trainers upload them once per bucket
+/// instead of re-allocating and copying 3 host→GPU tensors on every minibatch.
+#[derive(Clone, Debug)]
+pub struct VocoderBucketMasks {
+    pub total_len: usize,
+    pub prefix_len: usize,
+    pub pos_t: Tensor<2, Int>,
+    pub blk_mask_t: Tensor<3>,
+    pub self_bias_4d: Tensor<4>,
+}
+
+impl VocoderBucketMasks {
+    pub fn new(total_len: usize, prefix_len: usize, device: &Device) -> Self {
+        let pos_idx: Vec<i32> = (0..total_len as i32).collect();
+        let pos_t = Tensor::<2, Int>::from_data(TensorData::new(pos_idx, [1, total_len]), device);
+        let mut blk_mask_v = vec![0.0f32; total_len];
+        for flag in blk_mask_v.iter_mut().skip(prefix_len) {
+            *flag = 1.0;
+        }
+        let blk_mask_t =
+            Tensor::<3>::from_data(TensorData::new(blk_mask_v, [1, total_len, 1]), device);
+        let self_bias_4d = build_bd3_self_attn_bias(total_len, prefix_len, device);
+        Self {
+            total_len,
+            prefix_len,
+            pos_t,
+            blk_mask_t,
+            self_bias_4d,
+        }
+    }
+}
+
 /// Builds the `[1, 1, L, L]` `BD3-LM` attention bias:
 /// - Prefix tokens (`0..prefix_len`) attend causally within `0..prefix_len` ONLY (never seeing
 ///   the noisy active block).
@@ -810,10 +843,10 @@ impl TextVocoder {
         let ones_cond = Tensor::<2>::ones([b, 1], &device);
         let full_mem_mask = Tensor::cat(vec![slot_mask, ones_cond, copy_mask.clone()], 1);
         let m_len = full_mem_mask.dims()[1];
-        let mem_bias_4d = (Tensor::<2>::ones([b, m_len], &device) - full_mem_mask)
+        let mem_bias_4d = (full_mem_mask.neg() + 1.0)
             .mul_scalar(-1.0e4)
             .reshape([b, 1, 1, m_len]);
-        let copy_bias = (Tensor::<2>::ones([b, self.max_copy_slots], &device) - copy_mask)
+        let copy_bias = (copy_mask.neg() + 1.0)
             .mul_scalar(-1.0e4)
             .reshape([b, 1, self.max_copy_slots]);
         (memory, c_mem, cp_mem, mem_bias_4d, copy_bias)
@@ -1004,6 +1037,39 @@ impl TextVocoder {
         (h_blk, copy_gate_logits, copy_slot_logits)
     }
 
+    /// Pre-uploaded static `(pos_t, blk_mask_t, self_bias_4d)` variant of
+    /// [`Self::forward_block_backbone`], avoiding 3 host→GPU `from_data` transfers on every
+    /// training step for fixed `(total_len, prefix_len)` buckets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_block_backbone_cached(
+        &self,
+        seq_ids: Tensor<2, Int>,
+        masks: &VocoderBucketMasks,
+        slots: Tensor<3>,
+        slot_mask: Tensor<2>,
+        cond: Tensor<2>,
+        copy_keys: Tensor<3>,
+        copy_mask: Tensor<2>,
+        noise_t_vals: &[f32],
+    ) -> (Tensor<3>, Tensor<3>, Tensor<3>) {
+        let pos_e = self.pos_embed.forward(masks.pos_t.clone());
+        let (memory, c_mem, cp_mem, mem_bias_4d, copy_bias) =
+            self.prepare_memory(slots, slot_mask, cond, copy_keys, copy_mask);
+        self.forward_block_backbone_prepared(
+            seq_ids,
+            masks.prefix_len,
+            &pos_e,
+            &masks.blk_mask_t,
+            &masks.self_bias_4d,
+            &memory,
+            &c_mem,
+            &cp_mem,
+            &mem_bias_4d,
+            &copy_bias,
+            noise_t_vals,
+        )
+    }
+
     /// Runs the 6-layer `BD3-LM` backbone and copy heads, returning `(h_blk [B, blk, d], copy_gate, copy_slot)`.
     /// Callers can apply [`Self::forward_lm_head`] or [`Self::forward_lm_head_2d`] on only masked positions.
     #[allow(clippy::too_many_arguments)]
@@ -1020,29 +1086,15 @@ impl TextVocoder {
     ) -> (Tensor<3>, Tensor<3>, Tensor<3>) {
         let total_len = seq_ids.dims()[1];
         let device = seq_ids.device();
-        let pos_idx: Vec<i32> = (0..total_len as i32).collect();
-        let pos_t = Tensor::<2, Int>::from_data(TensorData::new(pos_idx, [1, total_len]), &device);
-        let pos_e = self.pos_embed.forward(pos_t);
-        let mut blk_mask_v = vec![0.0f32; total_len];
-        for flag in blk_mask_v.iter_mut().skip(prefix_len) {
-            *flag = 1.0;
-        }
-        let blk_mask_t =
-            Tensor::<3>::from_data(TensorData::new(blk_mask_v, [1, total_len, 1]), &device);
-        let self_bias_4d = build_bd3_self_attn_bias(total_len, prefix_len, &device);
-        let (memory, c_mem, cp_mem, mem_bias_4d, copy_bias) =
-            self.prepare_memory(slots, slot_mask, cond, copy_keys, copy_mask);
-        self.forward_block_backbone_prepared(
+        let masks = VocoderBucketMasks::new(total_len, prefix_len, &device);
+        self.forward_block_backbone_cached(
             seq_ids,
-            prefix_len,
-            &pos_e,
-            &blk_mask_t,
-            &self_bias_4d,
-            &memory,
-            &c_mem,
-            &cp_mem,
-            &mem_bias_4d,
-            &copy_bias,
+            &masks,
+            slots,
+            slot_mask,
+            cond,
+            copy_keys,
+            copy_mask,
             noise_t_vals,
         )
     }
@@ -2563,6 +2615,65 @@ impl TextVocoder {
         crate::load_module_checkpoint_cast(self, path).map_err(GroundingError::Store)
     }
 
+    /// Pre-uploaded bucket-mask variant of [`Self::forward_block_backbone_with_adapter`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_block_backbone_with_adapter_cached(
+        &self,
+        seq_ids: Tensor<2, Int>,
+        masks: &VocoderBucketMasks,
+        slots: Tensor<3>,
+        slot_mask: Tensor<2>,
+        cond: Tensor<2>,
+        copy_keys: Tensor<3>,
+        copy_mask: Tensor<2>,
+        noise_t_vals: &[f32],
+        adapter: Option<&TextVocoderLangAdapter>,
+    ) -> (Tensor<3>, Tensor<3>, Tensor<3>) {
+        let Some(adp) = adapter else {
+            return self.forward_block_backbone_cached(
+                seq_ids,
+                masks,
+                slots,
+                slot_mask,
+                cond,
+                copy_keys,
+                copy_mask,
+                noise_t_vals,
+            );
+        };
+        let [b, total_len] = seq_ids.dims();
+        let device = seq_ids.device();
+        let pos_e = self.pos_embed.forward(masks.pos_t.clone());
+        let (memory, c_mem, cp_mem, mem_bias_4d, copy_bias) =
+            self.prepare_memory(slots, slot_mask, cond, copy_keys, copy_mask);
+
+        let tok_e = self.token_embed.forward(seq_ids);
+        let mut h = tok_e + pos_e;
+        // M107 / R-260 (MAD-X): Invertible input-embedding residual adapter (zero-init identity).
+        h = h.clone() + adp.emb_residual(h);
+        let t_sin = sinusoidal_time_embedding(noise_t_vals, 64);
+        let t_in = Tensor::<2>::from_data(TensorData::new(t_sin, [b, 64]), &device);
+        let t_emb = self
+            .time_fc2
+            .forward(activation::gelu(self.time_fc1.forward(t_in)))
+            .reshape([b, 1, self.d_model]);
+        h = h + (t_emb + c_mem) * masks.blk_mask_t.clone();
+        for (li, layer) in self.layers.iter().enumerate() {
+            h = layer.forward(h, &masks.self_bias_4d, &memory, &mem_bias_4d);
+            if let Some(la) = adp.layers.get(li) {
+                h = la.apply_residual(h);
+            }
+        }
+        let h_blk = self
+            .final_norm
+            .forward(h.slice([0..b, masks.prefix_len..total_len, 0..self.d_model]));
+        let copy_gate_logits = self.copy_gate.forward(h_blk.clone());
+        let q_copy = self.copy_q.forward(h_blk.clone());
+        let scale = 1.0f32 / (self.d_model as f32).sqrt();
+        let copy_slot_logits = q_copy.matmul(cp_mem.swap_dims(1, 2)).mul_scalar(scale) + copy_bias;
+        (h_blk, copy_gate_logits, copy_slot_logits)
+    }
+
     /// Adapter-aware backbone forward pass (`M99` per-language residual adapters).
     /// When `adapter` is `None`, matches [`Self::forward_block_backbone`] bit-for-bit.
     #[allow(clippy::too_many_arguments)]
@@ -2578,55 +2689,20 @@ impl TextVocoder {
         noise_t_vals: &[f32],
         adapter: Option<&TextVocoderLangAdapter>,
     ) -> (Tensor<3>, Tensor<3>, Tensor<3>) {
-        let Some(adp) = adapter else {
-            return self.forward_block_backbone(
-                seq_ids,
-                prefix_len,
-                slots,
-                slot_mask,
-                cond,
-                copy_keys,
-                copy_mask,
-                noise_t_vals,
-            );
-        };
-        let [b, total_len] = seq_ids.dims();
+        let total_len = seq_ids.dims()[1];
         let device = seq_ids.device();
-        let pos_idx: Vec<i32> = (0..total_len as i32).collect();
-        let pos_t = Tensor::<2, Int>::from_data(TensorData::new(pos_idx, [1, total_len]), &device);
-        let pos_e = self.pos_embed.forward(pos_t);
-        let mut blk_mask_v = vec![0.0f32; total_len];
-        for flag in blk_mask_v.iter_mut().skip(prefix_len) {
-            *flag = 1.0;
-        }
-        let blk_mask_t =
-            Tensor::<3>::from_data(TensorData::new(blk_mask_v, [1, total_len, 1]), &device);
-        let self_bias_4d = build_bd3_self_attn_bias(total_len, prefix_len, &device);
-        let (memory, c_mem, cp_mem, mem_bias_4d, copy_bias) =
-            self.prepare_memory(slots, slot_mask, cond, copy_keys, copy_mask);
-
-        let tok_e = self.token_embed.forward(seq_ids);
-        let t_sin = sinusoidal_time_embedding(noise_t_vals, 64);
-        let t_in = Tensor::<2>::from_data(TensorData::new(t_sin, [b, 64]), &device);
-        let t_emb = self
-            .time_fc2
-            .forward(activation::gelu(self.time_fc1.forward(t_in)))
-            .reshape([b, 1, self.d_model]);
-        let mut h = tok_e + pos_e + (t_emb + c_mem) * blk_mask_t;
-        for (li, layer) in self.layers.iter().enumerate() {
-            h = layer.forward(h, &self_bias_4d, &memory, &mem_bias_4d);
-            if let Some(la) = adp.layers.get(li) {
-                h = la.apply_residual(h);
-            }
-        }
-        let h_blk = self
-            .final_norm
-            .forward(h.slice([0..b, prefix_len..total_len, 0..self.d_model]));
-        let copy_gate_logits = self.copy_gate.forward(h_blk.clone());
-        let q_copy = self.copy_q.forward(h_blk.clone());
-        let scale = 1.0f32 / (self.d_model as f32).sqrt();
-        let copy_slot_logits = q_copy.matmul(cp_mem.swap_dims(1, 2)).mul_scalar(scale) + copy_bias;
-        (h_blk, copy_gate_logits, copy_slot_logits)
+        let masks = VocoderBucketMasks::new(total_len, prefix_len, &device);
+        self.forward_block_backbone_with_adapter_cached(
+            seq_ids,
+            &masks,
+            slots,
+            slot_mask,
+            cond,
+            copy_keys,
+            copy_mask,
+            noise_t_vals,
+            adapter,
+        )
     }
 
     /// Adapter-aware LM head projection `[B, blk, d] -> [B, blk, vocab_size]`.
@@ -2686,7 +2762,8 @@ impl TextVocoder {
         (logits, cg, cs)
     }
 
-    /// Adapter-aware block generation. When `adapter` is `None`, delegates directly to [`Self::generate_blocks`].
+    /// Adapter-aware multi-block generation (`M107`: `ReMDM` + `PUNT`). When `adapter` is `None`,
+    /// delegates directly to [`Self::generate_blocks`].
     #[allow(clippy::too_many_arguments)]
     pub fn generate_blocks_with_adapter(
         &self,
@@ -2702,29 +2779,83 @@ impl TextVocoder {
         let Some(adp) = adapter else {
             return self.generate_blocks(bpe, slots, cond, copy_keys, copy_spans, cfg, device);
         };
+        let t0 = Instant::now();
         let blk = self.block_size;
-        let template = vec![BPE_MASK_ID; blk];
-        let hole_mask = vec![true; blk];
-        self.inpaint_canvas_with_adapter(
-            bpe,
-            &[],
-            &template,
-            &hole_mask,
-            slots,
-            cond,
-            copy_keys,
-            copy_spans,
-            cfg.denoise_steps.max(4),
-            0.0,
-            0xB0CA_0099,
-            Some(adp),
-            device,
-        )
+        let max_blocks = cfg.max_blocks.max(1);
+        let min_blocks = cfg.min_blocks.min(max_blocks);
+        let max_pref = self.max_seq_len.saturating_sub(blk);
+        let mut all_tokens: Vec<u16> = Vec::with_capacity(blk * max_blocks);
+        let mut total_steps = 0usize;
+        let mut total_copy_hits = 0usize;
+        let mut conf_sum = 0.0f32;
+        let mut blocks_done = 0usize;
+        let mut remask_revisions = 0usize;
+        let mut all_finite = true;
+        for bi in 0..max_blocks {
+            let pref_start = all_tokens.len().saturating_sub(max_pref);
+            let template = vec![BPE_MASK_ID; blk];
+            let hole_mask = vec![true; blk];
+            let res = self.inpaint_canvas_with_adapter(
+                bpe,
+                &all_tokens[pref_start..],
+                &template,
+                &hole_mask,
+                slots,
+                cond,
+                copy_keys,
+                copy_spans,
+                cfg.denoise_steps.max(4),
+                0.0,
+                0xB0CA_0099 ^ (bi as u64 * 131),
+                Some(adp),
+                device,
+            )?;
+            all_finite &= res.all_finite;
+            total_steps += res.total_denoise_steps;
+            total_copy_hits += res.copy_hits;
+            conf_sum += res.mean_confidence;
+            remask_revisions += res.remask_revisions;
+            blocks_done += 1;
+            let hit_stop = res
+                .token_ids
+                .iter()
+                .any(|&t| t == BPE_EOS_ID || t == BPE_EOB_ID);
+            for &t in &res.token_ids {
+                if t == BPE_EOS_ID || t == BPE_EOB_ID {
+                    break;
+                }
+                if t != BPE_PAD_ID {
+                    all_tokens.push(t);
+                }
+            }
+            if hit_stop && blocks_done >= min_blocks {
+                break;
+            }
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let text = bpe.decode_with_copy_spans(&all_tokens, copy_spans);
+        Ok(VocoderDecodeResult {
+            token_ids: all_tokens,
+            text,
+            blocks_generated: blocks_done,
+            total_denoise_steps: total_steps,
+            mean_block_ms: elapsed_ms / (blocks_done.max(1) as f32),
+            total_ms: elapsed_ms,
+            copy_hits: total_copy_hits,
+            mean_confidence: conf_sum / (blocks_done.max(1) as f32),
+            all_finite,
+            weakest_hole_idx: None,
+            remask_revisions,
+            proposal_remask_rounds_used: 0,
+            proposal_remasked_tokens: 0,
+            proposal_valid: true,
+        })
     }
 
-    /// `M99` Retrieve-and-Inpaint canvas decoder: locks every position where `hole_mask[p] == false`
+    /// `M99`/`M107` Retrieve-and-Inpaint canvas decoder: locks every position where `hole_mask[p] == false`
     /// (including `Plane-3` `BPE_COPY_BASE_ID + k` tokens) and iteratively unmasks `hole_mask[p] == true`
-    /// positions using bidirectional diffusion + optional per-language residual adapter.
+    /// positions using chunked block-causal `BD3-LM` (supports `B=4`/`B=8` templates longer than
+    /// `self.block_size`), `PUNT`-style non-adjacent margin commit, and `ReMDM` remasking refinement.
     #[allow(clippy::too_many_arguments)]
     pub fn inpaint_canvas_with_adapter(
         &self,
@@ -2742,6 +2873,78 @@ impl TextVocoder {
         adapter: Option<&TextVocoderLangAdapter>,
         device: &Device,
     ) -> Result<VocoderDecodeResult, GroundingError> {
+        // M107: Chunked block-causal delegation when template exceeds `self.block_size` (e.g. B=4 / B=8).
+        if template_block.len() > self.block_size {
+            let t_chunk_all = Instant::now();
+            let blk = self.block_size.max(1);
+            let max_pref = self.max_seq_len.saturating_sub(blk);
+            let mut running_pref: Vec<u16> = prefix_ids.to_vec();
+            let mut merged_ids: Vec<u16> = Vec::with_capacity(template_block.len());
+            let mut total_steps = 0usize;
+            let mut total_copy_hits = 0usize;
+            let mut conf_sum = 0.0f32;
+            let mut chunks = 0usize;
+            let mut total_remask = 0usize;
+            let mut all_finite = true;
+            let mut off = 0usize;
+            while off < template_block.len() {
+                let end = (off + blk).min(template_block.len());
+                let slice_tpl = &template_block[off..end];
+                let slice_hole = if off < hole_mask.len() {
+                    &hole_mask[off..end.min(hole_mask.len())]
+                } else {
+                    &[]
+                };
+                if slice_tpl.iter().all(|&t| t == BPE_PAD_ID)
+                    && slice_hole.iter().all(|&h| !h)
+                {
+                    break;
+                }
+                let p_start = running_pref.len().saturating_sub(max_pref);
+                let res = self.inpaint_canvas_with_adapter(
+                    bpe,
+                    &running_pref[p_start..],
+                    slice_tpl,
+                    slice_hole,
+                    slots,
+                    cond,
+                    copy_keys,
+                    copy_spans,
+                    denoise_steps,
+                    temperature,
+                    seed ^ ((chunks as u64 + 1) * 0x9E37),
+                    adapter,
+                    device,
+                )?;
+                all_finite &= res.all_finite;
+                total_steps += res.total_denoise_steps;
+                total_copy_hits += res.copy_hits;
+                conf_sum += res.mean_confidence;
+                total_remask += res.remask_revisions;
+                chunks += 1;
+                merged_ids.extend_from_slice(&res.token_ids);
+                running_pref.extend(res.token_ids.iter().copied().filter(|&t| t != BPE_PAD_ID));
+                off = end;
+            }
+            let elapsed_ms = t_chunk_all.elapsed().as_secs_f32() * 1000.0;
+            let text = bpe.decode_with_copy_spans(&merged_ids, copy_spans);
+            return Ok(VocoderDecodeResult {
+                token_ids: merged_ids,
+                text,
+                blocks_generated: chunks.max(1),
+                total_denoise_steps: total_steps,
+                mean_block_ms: elapsed_ms / (chunks.max(1) as f32),
+                total_ms: elapsed_ms,
+                copy_hits: total_copy_hits,
+                mean_confidence: conf_sum / (chunks.max(1) as f32),
+                all_finite,
+                weakest_hole_idx: None,
+                remask_revisions: total_remask,
+                proposal_remask_rounds_used: 0,
+                proposal_remasked_tokens: 0,
+                proposal_valid: true,
+            });
+        }
         let t_total = Instant::now();
         let infer_dev = device.clone().without_autodiff();
         let k_slots = self.max_slots;
@@ -2816,6 +3019,9 @@ impl TextVocoder {
         let mut conf_sum = 0.0f32;
         let mut conf_cnt = 0usize;
         let mut steps_used = 0usize;
+        let mut remask_revisions = 0usize;
+        let mut hole_conf = vec![1.0f32; blk];
+        let orig_hole = is_masked.clone();
 
         // M105: Precompute tokens disallowed inside non-trailing interior `[MASK]` holes
         // (empty/whitespace, punctuation fragments, or stray 1-char alphabetic subwords).
@@ -2976,11 +3182,103 @@ impl TextVocoder {
                 } else {
                     remaining.len().div_ceil(steps - step).max(1)
                 };
-                for &(pos, tid, conf) in candidates.iter().take(target_commit) {
+                // M107 / R-256 (PUNT): on multi-hole blocks, avoid unmasking immediately adjacent
+                // holes in the same parallel step when non-adjacent candidates are available.
+                let mut committed_this_step: Vec<usize> = Vec::with_capacity(target_commit);
+                if total_holes >= 2 && target_commit < candidates.len() {
+                    for &(pos, tid, conf) in &candidates {
+                        if committed_this_step.len() >= target_commit {
+                            break;
+                        }
+                        if committed_this_step.iter().any(|&p| p.abs_diff(pos) == 1) {
+                            continue;
+                        }
+                        work[pos] = tid;
+                        is_masked[pos] = false;
+                        hole_conf[pos] = conf;
+                        conf_sum += conf;
+                        conf_cnt += 1;
+                        committed_this_step.push(pos);
+                    }
+                }
+                for &(pos, tid, conf) in &candidates {
+                    if committed_this_step.len() >= target_commit {
+                        break;
+                    }
+                    if committed_this_step.contains(&pos) {
+                        continue;
+                    }
                     work[pos] = tid;
                     is_masked[pos] = false;
+                    hole_conf[pos] = conf;
                     conf_sum += conf;
                     conf_cnt += 1;
+                    committed_this_step.push(pos);
+                }
+            }
+            // M107 / R-254 (ReMDM): On multi-hole blocks, remask & refine the single weakest
+            // committed hole when its confidence falls below 0.55.
+            if total_holes >= 2 && all_finite {
+                if let Some((weak_pos, &weak_c)) = orig_hole
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &was_h)| was_h)
+                    .map(|(p, _)| (p, &hole_conf[p]))
+                    .min_by(|a, b| a.1.total_cmp(b.1))
+                {
+                    if weak_c < 0.55 {
+                        work[weak_pos] = BPE_MASK_ID;
+                        let non_pad_len = work.iter().filter(|&&tok| tok != BPE_PAD_ID).count().max(1);
+                        let t_val = (1.0f32 / (non_pad_len as f32)).clamp(0.05, 1.0);
+                        seq_buf.clear();
+                        seq_buf.extend(prefix_ids.iter().take(pref_len).map(|&x| x as i32));
+                        seq_buf.extend(work.iter().map(|&x| x as i32));
+                        let seq_t = Tensor::<2, Int>::from_data(
+                            TensorData::new(seq_buf.clone(), [1, total_len]),
+                            &infer_dev,
+                        );
+                        let (logits_t, _, _) = self.forward_block_with_adapter(
+                            seq_t,
+                            pref_len,
+                            slots_t.clone(),
+                            slot_mask_t.clone(),
+                            cond_t.clone(),
+                            copy_keys_t.clone(),
+                            copy_mask_t.clone(),
+                            &[t_val],
+                            adapter,
+                        );
+                        if let Ok(logits) = logits_t.to_data().try_to_vec::<f32>() {
+                            let row = &logits[weak_pos * v_size..(weak_pos + 1) * v_size];
+                            let has_locked_after = (weak_pos + 1..blk)
+                                .any(|j| work[j] != BPE_PAD_ID && work[j] != BPE_MASK_ID);
+                            let mut best_id = BPE_EOS_ID;
+                            let mut best_lv = f32::NEG_INFINITY;
+                            for (tid, &lv) in row.iter().enumerate() {
+                                if !lv.is_finite()
+                                    || tid == BPE_PAD_ID as usize
+                                    || tid == BPE_MASK_ID as usize
+                                    || tid == BPE_BOS_ID as usize
+                                    || (has_locked_after
+                                        && (tid == BPE_EOS_ID as usize
+                                            || tid == BPE_EOB_ID as usize
+                                            || interior_banned[tid]))
+                                    || (tid >= BPE_COPY_BASE_ID as usize
+                                        && tid < (BPE_COPY_BASE_ID as usize + c_slots))
+                                {
+                                    continue;
+                                }
+                                if lv > best_lv {
+                                    best_lv = lv;
+                                    best_id = tid as u16;
+                                }
+                            }
+                            if best_lv.is_finite() {
+                                work[weak_pos] = best_id;
+                                remask_revisions = 1;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3009,7 +3307,7 @@ impl TextVocoder {
             mean_confidence,
             all_finite,
             weakest_hole_idx: None,
-            remask_revisions: 0,
+            remask_revisions,
             proposal_remask_rounds_used: 0,
             proposal_remasked_tokens: 0,
             proposal_valid: true,
@@ -3135,10 +3433,13 @@ impl LangAdapterLayer {
     }
 }
 
-/// Detached per-language adapter for `TextVocoder` (`~4.13M` params / `15.75 MiB` FP32 on `Desktop60M`).
+/// Detached per-language adapter for `TextVocoder` (`M99` + `M107` `MAD-X` invertible input
+/// embedding residual; `~4.23M` params / `16.13 MiB` FP32 on `Desktop60M`, `<= 20 MiB`).
 #[derive(Module, Debug)]
 pub struct TextVocoderLangAdapter {
     pub layers: Vec<LangAdapterLayer>,
+    emb_down: Linear,
+    emb_up: Linear,
     lm_down: Linear,
     lm_up: Linear,
 }
@@ -3148,9 +3449,21 @@ impl TextVocoderLangAdapter {
         let layers = (0..cfg.n_layers)
             .map(|_| LangAdapterLayer::new(cfg.d_model, cfg.rank, device))
             .collect();
+        let emb_std = (2.0 / (cfg.d_model + cfg.rank) as f64).sqrt();
         let down_std = (2.0 / (cfg.d_model + cfg.lm_rank) as f64).sqrt();
         Self {
             layers,
+            emb_down: LinearConfig::new(cfg.d_model, cfg.rank)
+                .with_bias(false)
+                .with_initializer(Initializer::Normal {
+                    mean: 0.0,
+                    std: emb_std,
+                })
+                .init(device),
+            emb_up: LinearConfig::new(cfg.rank, cfg.d_model)
+                .with_bias(false)
+                .with_initializer(Initializer::Zeros)
+                .init(device),
             lm_down: LinearConfig::new(cfg.d_model, cfg.lm_rank)
                 .with_bias(false)
                 .with_initializer(Initializer::Normal {
@@ -3165,6 +3478,10 @@ impl TextVocoderLangAdapter {
         }
     }
 
+    pub fn emb_residual(&self, h: Tensor<3>) -> Tensor<3> {
+        self.emb_up.forward(activation::gelu(self.emb_down.forward(h)))
+    }
+
     pub fn lm_residual_3d(&self, h: Tensor<3>) -> Tensor<3> {
         self.lm_up.forward(activation::gelu(self.lm_down.forward(h)))
     }
@@ -3175,9 +3492,11 @@ impl TextVocoderLangAdapter {
 
     pub fn param_count(&self) -> usize {
         let layer_p: usize = self.layers.iter().map(LangAdapterLayer::param_count).sum();
+        let emb_p = self.emb_down.weight.val().dims().iter().product::<usize>()
+            + self.emb_up.weight.val().dims().iter().product::<usize>();
         let lm_p = self.lm_down.weight.val().dims().iter().product::<usize>()
             + self.lm_up.weight.val().dims().iter().product::<usize>();
-        layer_p + lm_p
+        layer_p + emb_p + lm_p
     }
 
     pub fn ram_bytes_fp32(&self) -> usize {
@@ -3876,7 +4195,7 @@ mod tests {
             }
         }
 
-        let device = Device::default().without_autodiff();
+        let device = Device::flex();
         let bpe = ByteBpeTokenizer::byte_only();
         let cfg = TextVocoderConfig {
             slot_dim: 16,
