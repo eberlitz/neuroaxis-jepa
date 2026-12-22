@@ -344,7 +344,7 @@ where
             if *mpos == Some(i) {
                 continue;
             }
-            let low = tok.trim().to_ascii_lowercase();
+            let low = tok.trim().to_lowercase();
             if low.is_empty() {
                 continue;
             }
@@ -406,7 +406,7 @@ where
             if *mpos == Some(i) {
                 continue;
             }
-            let low = tok.trim().to_ascii_lowercase();
+            let low = tok.trim().to_lowercase();
             if low.is_empty() {
                 continue;
             }
@@ -1530,5 +1530,28 @@ mod tests {
             "expected tail token position 76 to reflect local swap past token 32 (got cos={tail_cos})"
         );
         let _ = fs::remove_file(&ckpt);
+    }
+
+    #[test]
+    fn contextual_batch_lowercases_unicode_tokens_for_lex_lookup() {
+        let device = Device::flex();
+        let dim = 16usize;
+        let v = vec![0.25f32; dim];
+        let items = vec![(vec!["Árvore".to_string(), "alta".to_string()], None)];
+        let batch = build_contextual_text_batch_trimmed_with_lex(
+            &items,
+            dim,
+            |w| (w == "árvore").then_some(v.as_slice()),
+            &device,
+        );
+        let lex = batch
+            .lex_vecs
+            .expect("lex_vecs")
+            .into_data()
+            .try_to_vec::<f32>()
+            .expect("read lex");
+        // Row 0, position 0 is [CLS]; position 1 is "Árvore".
+        assert!((lex[dim] - 0.25).abs() < 1e-6);
+        assert_eq!(lex[2 * dim], 0.0);
     }
 }

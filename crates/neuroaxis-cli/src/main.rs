@@ -260,7 +260,7 @@ fn print_train_usage() {
     println!("  neural-voice   M64/M87/M88 Matcha-TTS OT-CFM + Vocos NeuralVoice (--expressive, --speaker, --speaker-dropout, --out-dir, --vocos-epochs, --max-librispeech, --max-speechcmd, --seed)");
     println!("  router         M22 sparse multi-decoder OutputRouter");
     println!("  plausibility   M53a ConceptNet/Wiki/TinyStories PlausibilityScorer");
-    println!("  sense-head     M118 64d late-interaction text SenseHead on WordNet glosses, opt-in (--epochs, --en-only, --data-root, --out-dir)");
+    println!("  sense-head     M118 64d late-interaction text SenseHead on WordNet glosses, opt-in (--epochs, --include-pt, --data-root, --out-dir)");
     println!("  language       M65b modular offline language pack (--lang <TAG>, zero .bpk writes)");
 }
 

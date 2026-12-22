@@ -247,8 +247,20 @@ pub fn build_clean_sense_profile(
     cid: ConceptId,
     exclude_surface: Option<&str>,
 ) -> String {
+    build_clean_sense_profile_for_lang(memory, cid, &LanguageTag::en(), exclude_surface)
+}
+
+/// Language-aware clean sense profile (`M118`): prefers `lang` synonyms and relational neighbor
+/// labels (falling back to English only when `lang` has none), and NEVER includes `; "..."`
+/// example quotes so `WiC` stays leak-free.
+pub fn build_clean_sense_profile_for_lang(
+    memory: &AssociativeMemory,
+    cid: ConceptId,
+    lang: &LanguageTag,
+    exclude_surface: Option<&str>,
+) -> String {
     let en = LanguageTag::en();
-    let excl = exclude_surface.map(|s| s.trim().to_ascii_lowercase());
+    let excl = exclude_surface.map(|s| s.trim().to_lowercase());
     let mut parts: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
@@ -263,13 +275,19 @@ pub fn build_clean_sense_profile(
         }
     }
 
-    // Up to 4 alternate synonym lemmas.
+    // Up to 4 alternate synonym lemmas (prefer target `lang`, fall back to EN if none).
+    let lang_lex = memory.lexemes_for_concept(cid, lang);
+    let lex_iter = if lang_lex.is_empty() && lang != &en {
+        memory.lexemes_for_concept(cid, &en)
+    } else {
+        lang_lex
+    };
     let mut syn_added = 0usize;
-    for (lem, _) in memory.lexemes_for_concept(cid, &en) {
+    for (lem, _) in lex_iter {
         if syn_added >= 4 {
             break;
         }
-        let clean_lem = lem.replace('_', " ").trim().to_ascii_lowercase();
+        let clean_lem = lem.replace('_', " ").trim().to_lowercase();
         if clean_lem.len() < 3 || excl.as_deref() == Some(clean_lem.as_str()) {
             continue;
         }
@@ -303,8 +321,11 @@ pub fn build_clean_sense_profile(
         if tcanon == cid || memory.is_quarantined(tcanon) {
             continue;
         }
-        if let Some(lbl) = memory.canonical_label(tcanon, &en) {
-            let clean_lbl = lbl.replace('_', " ").trim().to_ascii_lowercase();
+        if let Some(lbl) = memory
+            .canonical_label(tcanon, lang)
+            .or_else(|| (lang != &en).then(|| memory.canonical_label(tcanon, &en)).flatten())
+        {
+            let clean_lbl = lbl.replace('_', " ").trim().to_lowercase();
             if clean_lbl.len() >= 3
                 && excl.as_deref() != Some(clean_lbl.as_str())
                 && seen.insert(clean_lbl.clone())
@@ -1114,7 +1135,7 @@ pub fn score_wic_pair_components(
             let contexts = [(raw_toks1.to_vec(), idx1), (raw_toks2.to_vec(), idx2)];
             let zoomed = zoom.filter(|_| p1.len() == cands.len()).and_then(|z| {
                 let lookup = |w: &str| word_lookup.get(w).map(Vec::as_slice);
-                z.score_senses(memory, target, &contexts, &cands, lookup).ok()
+                z.score_senses(memory, &en, target, &contexts, &cands, lookup).ok()
             });
             for (p, sims) in [&mut p1, &mut p2].into_iter().zip(zoomed.iter().flatten()) {
                 let logits: Vec<f32> = sims.iter().map(|s| SENSE_LOGIT_SCALE * s).collect();

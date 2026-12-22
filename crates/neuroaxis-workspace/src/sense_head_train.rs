@@ -5,7 +5,7 @@
 //! same word as hard negative. The encoder stays frozen. WordNet example quotes are never used,
 //! because `WiC` is partly built from them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
@@ -17,7 +17,7 @@ use neuroaxis_core::{LanguageTag, cosine_similarity, stable_hash};
 use neuroaxis_grounding::features::tokenize_ordered_words;
 use neuroaxis_grounding::{
     ContextualTextConfig, ContextualTextEncoder, SENSE_LOGIT_SCALE, SenseHead,
-    build_contextual_text_batch_trimmed_with_lex, maxsim_matrix,
+    build_contextual_text_batch_trimmed_with_lex, lookup_with_morph, maxsim_matrix,
 };
 use neuroaxis_ingest::{OpenWordNetPt, SynsetKey, WordNetCorpus, WordNetSynset};
 use neuroaxis_memory::AssociativeMemory;
@@ -38,7 +38,8 @@ pub struct SenseHeadTrainConfig {
     pub batch_size: usize,
     pub lr: f64,
     pub seed: u64,
-    /// Include OpenWordNet-PT lemmas (disable via `--en-only` to omit the `CC BY-SA` OMW snapshot).
+    /// Include OpenWordNet-PT lemmas (opt-in via `--include-pt`; current `omwn/omw-data` snapshot
+    /// is `CC BY-SA 3.0`, whereas default EN-only WordNet 3.0 is permissive).
     pub include_pt: bool,
 }
 
@@ -50,7 +51,7 @@ impl Default for SenseHeadTrainConfig {
             batch_size: 64,
             lr: 1e-3,
             seed: 118,
-            include_pt: true,
+            include_pt: false,
         }
     }
 }
@@ -69,10 +70,13 @@ pub struct SenseHeadTrainReport {
     pub elapsed_secs: f64,
 }
 
-/// Two views of one synset, plus the same relational view of a sibling sense when one exists.
+/// Two views of one synset, plus the same relational view of a sibling sense (within the same
+/// train/val split) and an optional Portuguese relational view (trained in separate batches so
+/// identical glosses never collide as in-batch false negatives).
 struct SensePair {
     gloss: Vec<String>,
     relational: Vec<String>,
+    pt_relational: Option<Vec<String>>,
     sibling: Option<Vec<String>>,
 }
 
@@ -107,7 +111,11 @@ fn relational_view<'a>(
 }
 
 /// Collects `(train, validation, n_portuguese)` pairs from the raw files, not from a session, whose
-/// graph also carries share-alike ConceptNet edges. Every tenth synset (by key hash) is held out.
+/// graph also carries share-alike ConceptNet edges.
+///
+/// Splits train vs. validation by **primary lemma hash** (so all senses of a polysemous word stay
+/// on the same side of the split — zero cross-split sibling leakage), and stores PT views on
+/// `pt_relational` rather than duplicating `gloss` rows.
 fn collect_pairs(
     wn: &WordNetCorpus,
     own_pt: Option<&OpenWordNetPt>,
@@ -123,6 +131,21 @@ fn collect_pairs(
     keys.sort_unstable_by_key(|k| (k.pos_code, k.offset));
     deterministic_shuffle(&mut keys, seed);
 
+    // Pre-assign held-out synsets by primary lemma hash so sibling senses never straddle splits.
+    let val_keys: HashSet<SynsetKey> = keys
+        .iter()
+        .copied()
+        .filter(|key| {
+            wn.synsets
+                .get(key)
+                .and_then(|s| s.lemmas.first())
+                .is_some_and(|lemma| {
+                    let headword = lemma.replace('_', " ").to_lowercase();
+                    stable_hash(headword.as_bytes()).is_multiple_of(10)
+                })
+        })
+        .collect();
+
     let (mut train, mut val, mut n_pt) = (Vec::new(), Vec::new(), 0);
     for key in keys {
         let Some(synset) = wn.synsets.get(&key) else {
@@ -132,44 +155,46 @@ fn collect_pairs(
         let Some(lemma) = synset.lemmas.first() else {
             continue;
         };
-        let headword = lemma.replace('_', " ");
+        let headword = lemma.replace('_', " ").to_lowercase();
         let relational = relational_view(synset, en_lemmas, &headword);
         let gloss_tokens = clip(gloss);
         if gloss.contains('"') || gloss_tokens.len() < 3 || relational.is_empty() {
             continue;
         }
+        let is_val = val_keys.contains(&key);
         let sibling = wn
             .lemma_index
             .get(lemma)
             .into_iter()
             .flatten()
-            .filter(|k| **k != key)
+            .filter(|k| **k != key && val_keys.contains(k) == is_val)
             .filter_map(|k| wn.synsets.get(k))
             .map(|s| relational_view(s, en_lemmas, &headword))
             .find(|view| !view.is_empty());
-        let pair = SensePair {
-            gloss: gloss_tokens,
-            relational,
-            sibling,
-        };
-        if stable_hash(key.to_string().as_bytes()).is_multiple_of(10) {
-            if val.len() < MAX_VAL_PAIRS {
-                val.push(pair);
-            }
-            continue;
-        }
-        if own_pt.is_some() {
+        let pt_relational = if !is_val && own_pt.is_some() {
             let pt = relational_view(synset, pt_lemmas, "");
             if !pt.is_empty() {
                 n_pt += 1;
-                train.push(SensePair {
-                    gloss: pair.gloss.clone(),
-                    relational: pt,
-                    sibling: None,
-                });
+                Some(pt)
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        let pair = SensePair {
+            gloss: gloss_tokens,
+            relational,
+            pt_relational,
+            sibling,
+        };
+        if is_val {
+            if val.len() < MAX_VAL_PAIRS {
+                val.push(pair);
+            }
+        } else {
+            train.push(pair);
         }
-        train.push(pair);
     }
     (train, val, n_pt)
 }
@@ -191,6 +216,56 @@ impl FrozenText {
         let [n, len] = batch.mask.dims();
         let (_, _, tokens, _) = self.encoder.forward_full(&batch);
         (tokens.slice([0..n, 1..len, 0..dim]), batch.mask.slice([0..n, 1..len]))
+    }
+
+    /// Runs full-context encoding like [`Self::tokens`], then masks out ungrounded tokens (same
+    /// content-token rule as `SenseHead::encode_content_tokens`) so MaxSim training matches zoom.
+    fn content_tokens(&self, views: &[&Vec<String>]) -> (Tensor<3>, Tensor<2>) {
+        let items: Vec<_> = views.iter().map(|v| ((*v).clone(), None)).collect();
+        let dim = self.encoder.dim();
+        let lookup = |w: &str| self.words.get(w).map(Vec::as_slice);
+        let batch = build_contextual_text_batch_trimmed_with_lex(&items, dim, lookup, &self.device);
+        let [n, len] = batch.mask.dims();
+        let seq = len.saturating_sub(1);
+        let (_, _, tokens, _) = self.encoder.forward_full(&batch);
+
+        let mut flat_mask = vec![0.0f32; n * seq];
+        for (row, toks) in views.iter().enumerate() {
+            let limit = toks.len().min(seq);
+            let mut any = false;
+            for (i, tok) in toks.iter().take(limit).enumerate() {
+                let clean = tok
+                    .trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_lowercase();
+                if !clean.is_empty() && lookup_with_morph(&clean, &lookup).is_some() {
+                    flat_mask[row * seq + i] = 1.0;
+                    any = true;
+                }
+            }
+            if !any {
+                for (i, tok) in toks.iter().take(limit).enumerate() {
+                    if tok
+                        .trim_matches(|c: char| !c.is_alphanumeric())
+                        .chars()
+                        .count()
+                        >= 3
+                    {
+                        flat_mask[row * seq + i] = 1.0;
+                        any = true;
+                    }
+                }
+            }
+            if !any {
+                for (i, tok) in toks.iter().take(limit).enumerate() {
+                    if !tok.trim().is_empty() {
+                        flat_mask[row * seq + i] = 1.0;
+                    }
+                }
+            }
+        }
+        let content_mask =
+            Tensor::<2>::from_data(TensorData::new(flat_mask, [n, seq]), &self.device);
+        (tokens.slice([0..n, 1..len, 0..dim]), content_mask)
     }
 
     fn sentences(&self, views: &[&Vec<String>]) -> Result<Vec<Vec<f32>>, WorkspaceError> {
@@ -248,7 +323,7 @@ fn validate(
     let mut scores = Vec::with_capacity(n);
     for chunk in val.chunks(64) {
         let glosses: Vec<&Vec<String>> = chunk.iter().map(|p| &p.gloss).collect();
-        let (q, q_mask) = frozen.tokens(&glosses);
+        let (q, q_mask) = frozen.content_tokens(&glosses);
         let flat = maxsim_matrix(project(q), q_mask, d.clone(), d_mask.clone())
             .try_into_data()
             .map_err(|e| WorkspaceError::Store(e.to_string()))?
@@ -325,11 +400,25 @@ pub fn train_sense_head(
     let ce = CrossEntropyLossConfig::new().init(&train_dev);
     let mut mean_loss = 0.0;
     let mut val_sense_head = SenseVal::default();
+    let mut pt_indices: Vec<usize> = train
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| p.pt_relational.as_ref().map(|_| i))
+        .collect();
+    let total_batches = (train.len() / cfg.batch_size) + (pt_indices.len() / cfg.batch_size);
+
     for epoch in 0..cfg.epochs {
         deterministic_shuffle(&mut train, cfg.seed.wrapping_add(epoch as u64 + 1));
+        pt_indices = train
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.pt_relational.as_ref().map(|_| i))
+            .collect();
+        deterministic_shuffle(&mut pt_indices, cfg.seed.wrapping_add(epoch as u64 + 101));
         let frac = epoch as f64 / cfg.epochs as f64;
         let lr = cfg.lr * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * frac).cos()));
         mean_loss = 0.0;
+        let denom = total_batches.max(1) as f32;
         for batch in train.chunks_exact(cfg.batch_size) {
             let glosses: Vec<&Vec<String>> = batch.iter().map(|p| &p.gloss).collect();
             // Positives on the diagonal, then every sibling sense available as a hard negative.
@@ -338,7 +427,7 @@ pub fn train_sense_head(
                 .map(|p| &p.relational)
                 .chain(batch.iter().filter_map(|p| p.sibling.as_ref()))
                 .collect();
-            let (q, q_mask) = frozen.tokens(&glosses);
+            let (q, q_mask) = frozen.content_tokens(&glosses);
             let (d, d_mask) = frozen.tokens(&docs);
             let logits = maxsim_matrix(
                 head.forward(Tensor::from_inner(q)),
@@ -350,7 +439,34 @@ pub fn train_sense_head(
             let labels: Vec<i32> = (0..batch.len() as i32).collect();
             let labels = Tensor::<1, Int>::from_data(TensorData::new(labels, [batch.len()]), &train_dev);
             let loss = ce.forward(logits, labels);
-            mean_loss += loss.clone().into_scalar::<f32>() / (train.len() / cfg.batch_size) as f32;
+            mean_loss += loss.clone().into_scalar::<f32>() / denom;
+            let grads = GradientsParams::from_grads(loss.backward(), &head);
+            head = optim.step(lr, head, grads);
+        }
+        // Separate PT mini-batches so no gloss ever appears twice in the same batch.
+        for idx_batch in pt_indices.chunks_exact(cfg.batch_size) {
+            let glosses: Vec<&Vec<String>> = idx_batch.iter().map(|&i| &train[i].gloss).collect();
+            let docs: Vec<&Vec<String>> = idx_batch
+                .iter()
+                .filter_map(|&i| train[i].pt_relational.as_ref())
+                .collect();
+            if docs.len() != idx_batch.len() {
+                continue;
+            }
+            let (q, q_mask) = frozen.content_tokens(&glosses);
+            let (d, d_mask) = frozen.tokens(&docs);
+            let logits = maxsim_matrix(
+                head.forward(Tensor::from_inner(q)),
+                Tensor::from_inner(q_mask),
+                head.forward(Tensor::from_inner(d)),
+                Tensor::from_inner(d_mask),
+            )
+            .mul_scalar(SENSE_LOGIT_SCALE);
+            let labels: Vec<i32> = (0..idx_batch.len() as i32).collect();
+            let labels =
+                Tensor::<1, Int>::from_data(TensorData::new(labels, [idx_batch.len()]), &train_dev);
+            let loss = ce.forward(logits, labels);
+            mean_loss += loss.clone().into_scalar::<f32>() / denom;
             let grads = GradientsParams::from_grads(loss.backward(), &head);
             head = optim.step(lr, head, grads);
         }
@@ -403,8 +519,22 @@ mod tests {
         assert_eq!(finance[0].sibling.as_deref(), Some(&["slope".to_string()][..]));
         assert!(finance[0].gloss.contains(&"deposits".to_string()));
         assert!(train.iter().chain(&val).all(|p| !p.gloss.iter().any(|w| w == "cashed" || w == "sat")));
-        // Portuguese views exist only for training synsets.
-        let held_out = val.iter().any(|p| p.relational[0] == "depository");
-        assert_eq!(find("banco").len(), usize::from(!held_out));
+        // All senses of "bank" land on the same side of the lemma-grouped split.
+        let fin_in_val = val.iter().any(|p| p.relational[0] == "depository");
+        let geo_in_val = val.iter().any(|p| p.relational[0] == "slope");
+        assert_eq!(fin_in_val, geo_in_val, "sibling senses must share the same split");
+        // Zero duplicate glosses inside `train`; PT view lives on `pt_relational`.
+        let unique_glosses: HashSet<&Vec<String>> = train.iter().map(|p| &p.gloss).collect();
+        assert_eq!(unique_glosses.len(), train.len());
+        if !fin_in_val {
+            assert!(
+                finance[0]
+                    .pt_relational
+                    .as_deref()
+                    .is_some_and(|v| v.first().map(String::as_str) == Some("banco") && v.len() == 2),
+                "expected PT relational view starting with 'banco', got {:?}",
+                finance[0].pt_relational
+            );
+        }
     }
 }

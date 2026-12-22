@@ -2414,7 +2414,7 @@ pub(crate) fn run_train_sense_head(args: &[String]) -> Result<(), String> {
 
     let mut cfg = SenseHeadTrainConfig::default();
     cfg.epochs = parse_usize_flag(args, "--epochs", cfg.epochs)?;
-    cfg.include_pt = !args.iter().any(|a| a == "--en-only");
+    cfg.include_pt = args.iter().any(|a| a == "--include-pt");
     let data_root = parse_string_flag(args, "--data-root")?
         .map_or_else(default_data_root, PathBuf::from);
     let session_dir = data_root.join("sessions").join("live");
@@ -2433,7 +2433,7 @@ pub(crate) fn run_train_sense_head(args: &[String]) -> Result<(), String> {
     let own_pt = if cfg.include_pt {
         let pt_tab = data_root.join("cache/datasets/wordnet_pt/wn-data-por.tab");
         Some(OpenWordNetPt::load(&pt_tab).map_err(|e| {
-            format!("failed loading '{}' (run scripts/download_datasets.sh or pass --en-only): {e}", pt_tab.display())
+            format!("failed loading '{}' (run scripts/download_datasets.sh or omit --include-pt): {e}", pt_tab.display())
         })?)
     } else {
         None

@@ -1095,6 +1095,22 @@ fn encode_texts_sense<'t>(
         .ok()
 }
 
+/// Encodes queries into grounded content-token `64d` matrices for MaxSim (`M118`), keeping full
+/// encoder context while preventing stopwords/filler tokens from diluting content matching.
+fn encode_queries_sense<'t>(
+    texts: impl IntoIterator<Item = &'t str>,
+    contextual_text: Option<&(ContextualTextEncoder, ContextualTextMeta)>,
+    sense_head: Option<&SenseHead>,
+    word_lookup: Option<&HashMap<String, Vec<f32>>>,
+    device: &Device,
+) -> Option<Vec<Vec<f32>>> {
+    let (ctx_enc, _) = contextual_text?;
+    let items: Vec<_> = texts.into_iter().map(|t| (tokenize_ordered_words(t), None)).collect();
+    sense_head?
+        .encode_content_tokens(ctx_enc, &items, |w| word_lookup?.get(w).map(Vec::as_slice), device)
+        .ok()
+}
+
 /// Encodes a slice of texts in batches of 256 via `ContextualTextEncoder` (when loaded).
 fn encode_texts_contextual(
     texts: &[String],
@@ -2229,12 +2245,13 @@ pub fn evaluate_longmemeval(
         let dense_vecs = encode_texts_contextual(&enc_texts, contextual_text, word_lookup, device)
             .or_else(|| encode_texts_grounding(&enc_texts, grounding, device, dim));
 
-        // Normalize timestamps across shortlisted candidates for temporal tie-breaking
-        let min_ts = shortlist
+        // Normalize timestamps strictly over the word shortlist (`..lex_len`) so abstention stays
+        // invariant to any appended trigram candidates (`M118`).
+        let min_ts = shortlist[..lex_len]
             .iter()
             .map(|&(ti, _)| turns[ti].ts_hours)
             .fold(f64::INFINITY, f64::min);
-        let max_ts = shortlist
+        let max_ts = shortlist[..lex_len]
             .iter()
             .map(|&(ti, _)| turns[ti].ts_hours)
             .fold(f64::NEG_INFINITY, f64::max);
@@ -2261,7 +2278,7 @@ pub fn evaluate_longmemeval(
                 0.0
             };
 
-            let ts_norm = ((turns[ti].ts_hours - min_ts) / ts_span) as f32;
+            let ts_norm = (((turns[ti].ts_hours - min_ts) / ts_span) as f32).clamp(0.0, 1.0);
             let temporal_bias = match temporal_pref {
                 TemporalPreference::Earliest => (1.0 - ts_norm) * 0.06,
                 TemporalPreference::Latest => ts_norm * 0.08,
@@ -2278,12 +2295,24 @@ pub fn evaluate_longmemeval(
         if let Some(scores) = &trigram_scores {
             views.push(shortlist.iter().map(|&(ti, _)| scores[ti]).collect());
         }
-        let texts = std::iter::once(item.question.as_str())
-            .chain(shortlist.iter().map(|&(ti, _)| turns[ti].text));
-        if let Some(toks) =
-            encode_texts_sense(texts, contextual_text, sense_head, word_lookup, device)
-        {
-            views.push(toks[1..].iter().map(|t| maxsim(&toks[0], t)).collect());
+        let active_sense = sense_head.filter(|_| text_multiview);
+        if let (Some(q_toks), Some(d_toks)) = (
+            encode_queries_sense(
+                std::iter::once(item.question.as_str()),
+                contextual_text,
+                active_sense,
+                word_lookup,
+                device,
+            ),
+            encode_texts_sense(
+                shortlist.iter().map(|&(ti, _)| turns[ti].text),
+                contextual_text,
+                active_sense,
+                word_lookup,
+                device,
+            ),
+        ) {
+            views.push(d_toks.iter().map(|t| maxsim(&q_toks[0], t)).collect());
         }
         let top5: Vec<usize> =
             rrf_rank(&views).into_iter().take(5).map(|pos| shortlist[pos].0).collect();
@@ -2672,11 +2701,21 @@ pub fn evaluate_locomo(
         let trigrams = text_multiview
             .then(|| ByteTrigramIndex::build(conv.turns.iter().map(|t| t.full_text.as_str())));
         sparse_bytes = sparse_bytes.max(trigrams.as_ref().map_or(0, ByteTrigramIndex::size_bytes));
-        let sense = |texts: Vec<&str>| {
-            encode_texts_sense(texts, contextual_text, sense_head, word_lookup, device)
-        };
-        let turn_toks = sense(conv.turns.iter().map(|t| t.full_text.as_str()).collect());
-        let q_toks = sense(q_indices.iter().map(|&qi| conv.qas[qi].question.as_str()).collect());
+        let active_sense = sense_head.filter(|_| text_multiview);
+        let turn_toks = encode_texts_sense(
+            conv.turns.iter().map(|t| t.full_text.as_str()),
+            contextual_text,
+            active_sense,
+            word_lookup,
+            device,
+        );
+        let q_toks = encode_queries_sense(
+            q_indices.iter().map(|&qi| conv.qas[qi].question.as_str()),
+            contextual_text,
+            active_sense,
+            word_lookup,
+            device,
+        );
 
         let turn_concepts: Vec<HashSet<ConceptId>> = conv
             .turns
@@ -3048,6 +3087,11 @@ mod tests {
         let lme = evaluate_longmemeval(&mem, None, None, true, None, None, &tmp, &device, 64, 10)
             .expect("lme eval multiview");
         assert_eq!(lme.recall_at_5, 1.0);
+        assert_eq!(lme.abstention_acc, lme_default.abstention_acc);
+        assert_eq!(
+            lme.balanced_abstention_acc,
+            lme_default.balanced_abstention_acc
+        );
         assert_eq!(lme.abstention_acc, Some(1.0));
         assert_eq!(lme.balanced_abstention_acc, Some(1.0));
 

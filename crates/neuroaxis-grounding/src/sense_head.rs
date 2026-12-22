@@ -9,6 +9,7 @@ use burn::prelude::*;
 use crate::GroundingError;
 use crate::contextual_text::{
     CTX_MAX_SEQ_LEN, ContextualTextEncoder, build_contextual_text_batch_trimmed_with_lex,
+    lookup_with_morph,
 };
 
 /// Per-token width of the late-interaction space.
@@ -74,6 +75,76 @@ impl SenseHead {
         Ok(out)
     }
 
+    /// Like [`Self::encode_tokens`], but runs the full sequence through the encoder so syntax and
+    /// `[MASK]` context stay intact, then retains only non-masked tokens grounded by `lookup`
+    /// (falling back to non-masked tokens with `>= 3` chars, then all non-empty tokens).
+    pub fn encode_content_tokens<'a, F>(
+        &self,
+        encoder: &ContextualTextEncoder,
+        items: &[(Vec<String>, Option<usize>)],
+        lookup: F,
+        device: &Device,
+    ) -> Result<Vec<Vec<f32>>, GroundingError>
+    where
+        F: Fn(&str) -> Option<&'a [f32]>,
+    {
+        let infer_dev = device.clone().without_autodiff();
+        let mut out = Vec::with_capacity(items.len());
+        for chunk in items.chunks(128) {
+            let batch = build_contextual_text_batch_trimmed_with_lex(
+                chunk,
+                encoder.dim(),
+                &lookup,
+                &infer_dev,
+            );
+            let stride = batch.word_ids.dims()[1] * SENSE_DIM;
+            let (_, _, tok_unit, _) = encoder.forward_full(&batch);
+            let flat = self
+                .forward(tok_unit)
+                .try_into_data()
+                .map_err(|e| GroundingError::TensorRead(e.to_string()))?
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
+            for (row, (toks, mpos)) in flat.chunks_exact(stride).zip(chunk) {
+                let n = toks.len().min(CTX_MAX_SEQ_LEN);
+                let mut selected: Vec<usize> = (0..n)
+                    .filter(|&i| *mpos != Some(i))
+                    .filter(|&i| {
+                        let clean = toks[i]
+                            .trim_matches(|c: char| !c.is_alphanumeric())
+                            .to_lowercase();
+                        !clean.is_empty() && lookup_with_morph(&clean, &lookup).is_some()
+                    })
+                    .collect();
+                if selected.is_empty() {
+                    selected = (0..n)
+                        .filter(|&i| *mpos != Some(i))
+                        .filter(|&i| {
+                            toks[i]
+                                .trim_matches(|c: char| !c.is_alphanumeric())
+                                .chars()
+                                .count()
+                                >= 3
+                        })
+                        .collect();
+                }
+                if selected.is_empty() {
+                    selected = (0..n)
+                        .filter(|&i| *mpos != Some(i) && !toks[i].trim().is_empty())
+                        .collect();
+                }
+                let mut vec_out = Vec::with_capacity(selected.len() * SENSE_DIM);
+                for i in selected {
+                    let off = (i + 1) * SENSE_DIM;
+                    vec_out.extend_from_slice(&row[off..off + SENSE_DIM]);
+                }
+                out.push(vec_out);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn save_checkpoint(&self, path: &Path) -> Result<(), GroundingError> {
         crate::save_module_checkpoint_fp32(self, path).map_err(GroundingError::Store)
     }
@@ -111,11 +182,18 @@ pub fn maxsim_matrix(
         .reshape([b * lq, dim])
         .matmul(d.reshape([n * ld, dim]).transpose())
         .reshape([b * lq, n, ld]);
-    let pad = (d_mask.ones_like() - d_mask).mul_scalar(-1.0e4).reshape([1, n, ld]);
+    let pad = (d_mask.clone().ones_like() - d_mask.clone())
+        .mul_scalar(-1.0e4)
+        .reshape([1, n, ld]);
     let best = (sims + pad).max_dim(2).reshape([b, lq, n]);
     let q_len = q_mask.clone().sum_dim(1).clamp_min(1.0);
     let summed = (best * q_mask.reshape([b, lq, 1])).sum_dim(1).reshape([b, n]);
-    summed / q_len
+    let doc_nonempty = d_mask
+        .sum_dim(1)
+        .greater_elem(0.0)
+        .float()
+        .reshape([1, n]);
+    (summed / q_len) * doc_nonempty
 }
 
 #[cfg(test)]
@@ -172,5 +250,43 @@ mod tests {
         .expect("read");
         assert!((got[0] - maxsim(&q, &docs[..2 * SENSE_DIM])).abs() < 1e-6);
         assert!((got[1] - maxsim(&q, &docs[2 * SENSE_DIM..3 * SENSE_DIM])).abs() < 1e-6);
+
+        // An all-zero document mask row must yield 0.0 (matching scalar `maxsim`), not ~-1e4.
+        let got_empty = maxsim_matrix(
+            t(q, [1, 2, SENSE_DIM]),
+            m(vec![1.0, 1.0], [1, 2]),
+            t(docs, [2, 2, SENSE_DIM]),
+            m(vec![0.0, 0.0, 1.0, 0.0], [2, 2]),
+        )
+        .into_data()
+        .try_to_vec::<f32>()
+        .expect("read empty");
+        assert_eq!(got_empty[0], 0.0);
+        assert!((got_empty[1] - got[1]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn encode_content_tokens_keeps_grounded_non_masked_tokens() {
+        let dev = Device::flex();
+        dev.seed(118);
+        let enc = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(64), &dev);
+        let head = SenseHead::new(64, &dev);
+        let v = vec![0.1f32; 64];
+        let items = vec![
+            (words("the river bank flooded"), Some(2)),
+            (words("zz qq"), None),
+        ];
+        let toks = head
+            .encode_content_tokens(
+                &enc,
+                &items,
+                |w| matches!(w, "river" | "bank" | "flooded").then_some(v.as_slice()),
+                &dev,
+            )
+            .expect("encode content");
+        // "the" is ungrounded and "bank" (idx 2) is masked -> only "river" and "flooded" remain.
+        assert_eq!(toks[0].len(), 2 * SENSE_DIM);
+        // No grounded or >=3-char token -> falls back to all non-empty tokens.
+        assert_eq!(toks[1].len(), 2 * SENSE_DIM);
     }
 }

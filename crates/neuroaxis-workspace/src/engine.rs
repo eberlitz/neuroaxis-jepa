@@ -795,12 +795,12 @@ impl CognitiveEngine {
     }
 
     /// Whether the [`neuroaxis_core::SelfModel`] gate would re-check a read, given the previous
-    /// tick's `JEPA-2` dispersion and the share of unknown words.
-    fn text_read_is_uncertain(&self, unknown_ratio: f32) -> bool {
+    /// tick's `JEPA-2` dispersion (triggers at `disp >= 0.60`).
+    fn text_read_is_uncertain(&self) -> bool {
         let gate = self.self_model.evaluate_decision_gate(
             1.0,
             self.last_epistemic_dispersion,
-            unknown_ratio,
+            0.0,
             None,
         );
         gate.action != neuroaxis_core::KnowDoAbstain::Answer
@@ -2903,8 +2903,22 @@ impl CognitiveEngine {
                                     device: &self.device,
                                 };
                                 let lookup = |w: &str| {
-                                    let (cid, _) = *self.memory.resolve_lexeme(lang, w).first()?;
-                                    self.memory.concept_embedding(self.memory.canonical_id(cid))
+                                    if w.chars().count() < 3 {
+                                        return None;
+                                    }
+                                    let cid = self
+                                        .memory
+                                        .resolve_lexeme(lang, w)
+                                        .into_iter()
+                                        .map(|(c, _)| self.memory.canonical_id(c))
+                                        .find(|&c| {
+                                            !self.memory.is_quarantined(c)
+                                                && self
+                                                    .memory
+                                                    .concept(c)
+                                                    .is_some_and(|n| !n.provisional)
+                                        })?;
+                                    self.memory.concept_embedding(cid)
                                 };
                                 zoom.score_texts(query, texts, lookup).ok()
                             });
@@ -2914,7 +2928,7 @@ impl CognitiveEngine {
                                 &q_key,
                                 &q_cids,
                                 wanted_kind,
-                                self.text_read_is_uncertain(0.0),
+                                self.text_read_is_uncertain(),
                                 zoom,
                             )
                             .map(|(span, src_raw)| MemoryQaResult {
@@ -3225,7 +3239,7 @@ impl CognitiveEngine {
                                 blend_unit_vecs(&[(&syntactic_vec, 0.75), (gist.as_slice(), 0.25)], dim);
                         }
                     }
-                    let high_dispersion = self.text_read_is_uncertain(0.0);
+                    let high_dispersion = self.text_read_is_uncertain();
                     if let Some(focus) =
                         maybe_run_text_focus(text, high_dispersion, unknown_ratio, zoomed_polysemy)
                     {
