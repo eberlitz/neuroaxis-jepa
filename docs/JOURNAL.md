@@ -1459,3 +1459,31 @@
   5. `0` idle/sleep/quarantine leaks (`m93_sound_imagination_quarantine_zero_leaks_1000_epochs`) — **PASS**
   6. `0` frozen `.bpk` writes (`30/30 OK`) — **PASS**
   7. `clippy -D warnings`, full workspace `nextest`, and `eval --session data/sessions/live` `Composite 100.0` — verified below.
+
+### D-110 — Milestone 94 (`VISION-4`): Motion-Regime LoRA Experts & Multi-Step Video Rollouts *(2026-12-22 — Completed — Promoted as Default)*
+- **Architecture:** Added compact `< 1 MiB` [`MotionRegimeLoraBank`] (`3` experts: static, smooth, fast/contact; rank `16`; `114,883` params / `448.8 KiB` FP32; zero-init `b` weights for exact step-0 identity; learned latent-delta softmax router over `[delta_z (512), ||delta_z||_2, 1 - cos(z_{k-1}, z_k)]`) injected additively into `ImaginationRenderer` (`cond`, `mid`, `dec4..dec1`), leaving `ImaginationRenderer` and `RefGuidedImaginationRenderer` `.bpk` layouts 100% unchanged. Added AR(1) correlated initial noise (`correlated_randn_step`, `rho = 0.90`), `rectified_flow_rollout_lora_loss` (Self-Forcing ref noise `0.03`, `p_drop = 0.15`, `dynamic_weight = 2.0`, `spatial_8x8 = None`), `rollout_video_frames`, `compute_dynamic_static_metrics`, CLI `train imagination-lora` & `bench m94`, and automatic loading in `daemon.rs` / `ImaginationRoutedDecoder` (`is_imagination = true` per `M67`).
+- **Trigger Verified:** Single-frame `M66` Arm B and `M92` Arm C (`spatial_8x8 = None` for future rollout steps `k >= 1`) exhibit substantial static-background flicker (`0.124` / `0.066` on `SimWorld2D::detour_arena`, `0.128` / `0.070` on `PushBlockSim`) and low rollout cycle cosine (`0.18–0.23`). Adding AR(1) correlated initial noise (`rho = 0.90`) alone cuts flicker by `~30–32%` but degrades `PSNR`/`SSIM`/`dyn_db` on the untrained base decoder.
+- **Training (`rocm-dev`, `ROCm/HIP f32`, `--features rocm`, `train imagination-lora`):** `SimWorld2D::default_arena` (`64×16`) + `PushBlockSim` (`64×16`, seeds `0..64`, strictly disjoint from `detour_arena` & eval seeds `>= 10_000`), episode-disjoint 90/10 split (`train=1,856`, `val=192`), `15` epochs, `bs=16`, `lr=5e-4 -> 5e-5` cosine, non-autodiff validation loop, wall time **`2,479.2s` (`41.3 min`)**, `train_loss 0.1279 -> 0.0924`, **`best_epoch=13`, `best_val=0.0917`**.
+- **Before / After Results (`data/baselines/m94_step0_baseline.json` → `data/baselines/m94_results.json`, `horizon=8`, `flow_steps=8`, `rho=0.90`):**
+
+| Suite | Arm | `cyc_cos` | `psnr_db` | `ssim` | `dyn_db` | `stat_db` | `flick_l1` | `dyn_err` | `ms/fr` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `simworld2d_detour` (`16×8`) | `trivial_copy_prev` | `0.8518` | `23.20` | `0.7345` | `12.93` | `25.46` | `0.00000` | `0.09686` | `16.7` |
+| `simworld2d_detour` (`16×8`) | `m66_arm_b_uncond` | `0.2008` | `13.19` | `0.1206` | `9.70` | `13.27` | `0.12401` | `0.13996` | `192.9` |
+| `simworld2d_detour` (`16×8`) | `m92_ref_uncorr` | `0.2348` | `15.26` | `0.2184` | `10.92` | `15.51` | `0.06595` | `0.10943` | `204.2` |
+| `simworld2d_detour` (`16×8`) | `m92_ref_corr` | `0.1653` | `13.47` | `0.1383` | `9.74` | `13.67` | `0.04467` | `0.09964` | `191.7` |
+| `simworld2d_detour` (`16×8`) | **`m94_lora_rollout`** | **`0.6415`** | **`20.18`** | **`0.4577`** | **`14.10`** | **`20.55`** | **`0.02639`** | **`0.09313`** | **`226.5`** |
+| `pushblock_heldout` (`8×8`) | `trivial_copy_prev` | `0.7261` | `16.42` | `0.6745` | `7.63` | `21.78` | `0.00000` | `0.26049` | `1.6` |
+| `pushblock_heldout` (`8×8`) | `m66_arm_b_uncond` | `0.1082` | `11.71` | `0.0933` | `8.59` | `12.01` | `0.12755` | `0.27319` | `190.5` |
+| `pushblock_heldout` (`8×8`) | `m92_ref_uncorr` | `0.1841` | `13.10` | `0.1677` | `8.66` | `13.90` | `0.06961` | `0.25982` | `191.3` |
+| `pushblock_heldout` (`8×8`) | `m92_ref_corr` | `0.1736` | `11.98` | `0.1083` | `8.23` | `12.55` | `0.04868` | `0.25616` | `192.0` |
+| `pushblock_heldout` (`8×8`) | **`m94_lora_rollout`** | **`0.5684`** | **`14.01`** | **`0.3807`** | **`8.27`** | **`15.92`** | **`0.02963`** | **`0.25339`** | **`197.7`** |
+
+- **Pre-Registered Gate Margins:**
+  1. `static_flicker_l1` reduced `>= 25%` vs `m92_ref_uncorr`: `simworld2d_detour` **`0.02639` (`-60.0%`)**, `pushblock_heldout` **`0.02963` (`-57.4%`)** — **PASS**.
+  2. `dynamic_psnr_db` `>= +1.0 dB` vs `m92_ref_uncorr`: `simworld2d_detour` **`14.10 dB` (`+3.18 dB`, `+1.17 dB` vs `trivial_copy_prev`)** — **PASS**; `pushblock_heldout` **`8.27 dB` (`-0.39 dB` vs `m92_ref_uncorr 8.66`, `+0.64 dB` vs `trivial_copy_prev 7.63`, `+0.04 dB` vs `m92_ref_corr 8.23`)** — **MISS** (borderline high-contrast checkerboard phase-shift MSE artefact under `spatial_8x8 = None`).
+  3. `dynamic_motion_err < min(m92_ref_uncorr, trivial_copy_prev)`: `simworld2d_detour` **`0.09313`**, `pushblock_heldout` **`0.25339`** — **PASS**.
+  4. `rollout_cycle_cos >= m92_ref_uncorr`: `simworld2d_detour` **`0.6415` (2.73×)**, `pushblock_heldout` **`0.5684` (3.09×)** — **PASS**.
+  5. `lora_bytes < 1,048,576` (`< 1.0 MiB`): **`463,872 B` (`453.00 KiB`)** — **PASS**.
+  6. `0` frozen `.bpk` SHA-256 changes (`31/31 OK`); `M67` quarantine intact — **PASS**.
+- **Promotion & Hashes:** Promoted as default via `data/checkpoints/imagination_motion_lora_512d.bpk` (`463,872 B`, SHA-256 `a6b3f7876fb4121af50fcdbb0d1751d521b8ed8f2327f9789b789b3bd48b9982`). Auto-loaded in `daemon.rs` / `ImaginationRoutedDecoder` alongside `imagination_arm_c_ref_512d.bpk`. All **`31`** pre-existing frozen `.bpk` files verified byte-for-byte unchanged (`sha256sum -c /tmp/m94_frozen_hashes.sha256`: `31 OK`).

@@ -17,7 +17,7 @@ use std::f32::consts::PI;
 use std::path::Path;
 
 use burn::nn::{
-    GroupNorm, GroupNormConfig, Linear, LinearConfig, PaddingConfig2d,
+    GroupNorm, GroupNormConfig, Initializer, Linear, LinearConfig, PaddingConfig2d,
     conv::{Conv2d, Conv2dConfig},
 };
 use burn::prelude::*;
@@ -39,6 +39,19 @@ pub const IMAGINATION_SPATIAL_CHANNELS: usize = 320;
 pub const IMAGINATION_SPATIAL_SIZE: usize = 8;
 /// Default number of straight-line Rectified-Flow Euler ODE steps (`R-205`).
 pub const DEFAULT_FLOW_STEPS: usize = 8;
+
+/// Number of motion-regime LoRA experts (`M94`: static, smooth motion, fast/contact motion).
+pub const MOTION_LORA_EXPERTS: usize = 3;
+/// Low-rank bottleneck dimension for each motion-regime LoRA adapter (`M94`).
+pub const MOTION_LORA_RANK: usize = 16;
+/// Hard serialized checkpoint budget for `MotionRegimeLoraBank` (`1 MiB`).
+pub const MOTION_LORA_MAX_BYTES: usize = 1_048_576;
+/// Default AR(1) correlation factor for rollout initial noise (`M94`).
+pub const DEFAULT_ROLLOUT_NOISE_RHO: f32 = 0.90;
+/// Pixel L1 motion threshold separating dynamic vs static regions (`M94`).
+pub const DYNAMIC_MASK_THRESHOLD: f32 = 0.04;
+/// Default checkpoint basename for the motion-regime LoRA bank (`M94`).
+pub const MOTION_LORA_CKPT_BASENAME: &str = "imagination_motion_lora";
 
 /// Conditioning arm for `M66` controlled A/B comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +142,132 @@ pub struct M92BenchReport {
     pub frozen_hashes_unchanged: bool,
     pub coco_val: Vec<M92BenchArmReport>,
     pub simworld2d: Vec<M92BenchArmReport>,
+}
+
+/// Dynamic-vs-static region metrics for a single rollout transition (`M94`).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct DynamicStaticMetrics {
+    pub dynamic_psnr_db: f32,
+    pub static_psnr_db: f32,
+    pub static_flicker_l1: f32,
+    pub dynamic_motion_err: f32,
+    pub dynamic_pixel_frac: f32,
+}
+
+/// Computes dynamic-vs-static region fidelity, static background flicker, and motion error
+/// between consecutive ground-truth and predicted `[0, 1]` CHW RGB frames (`M94`).
+pub fn compute_dynamic_static_metrics(
+    prev_gt: &[f32],
+    curr_gt: &[f32],
+    prev_pred: &[f32],
+    curr_pred: &[f32],
+    threshold: f32,
+) -> DynamicStaticMetrics {
+    let n = prev_gt
+        .len()
+        .min(curr_gt.len())
+        .min(prev_pred.len())
+        .min(curr_pred.len());
+    let area = n / 3;
+    if area == 0 {
+        return DynamicStaticMetrics::default();
+    }
+    let mut dyn_sq = 0.0_f64;
+    let mut dyn_cnt = 0usize;
+    let mut dyn_motion_err = 0.0_f64;
+    let mut stat_sq = 0.0_f64;
+    let mut stat_cnt = 0usize;
+    let mut stat_flicker = 0.0_f64;
+    let mut dyn_pixels = 0usize;
+
+    for p in 0..area {
+        let mut gt_delta_l1 = 0.0_f32;
+        for c in 0..3 {
+            let idx = c * area + p;
+            gt_delta_l1 += (curr_gt[idx].clamp(0.0, 1.0) - prev_gt[idx].clamp(0.0, 1.0)).abs();
+        }
+        gt_delta_l1 /= 3.0;
+        let is_dyn = gt_delta_l1 > threshold;
+        if is_dyn {
+            dyn_pixels += 1;
+        }
+        for c in 0..3 {
+            let idx = c * area + p;
+            let pg = prev_gt[idx].clamp(0.0, 1.0) as f64;
+            let cg = curr_gt[idx].clamp(0.0, 1.0) as f64;
+            let pp = prev_pred[idx].clamp(0.0, 1.0) as f64;
+            let cp = curr_pred[idx].clamp(0.0, 1.0) as f64;
+            let err = cp - cg;
+            if is_dyn {
+                dyn_sq += err * err;
+                dyn_motion_err += ((cp - pp) - (cg - pg)).abs();
+                dyn_cnt += 1;
+            } else {
+                stat_sq += err * err;
+                stat_flicker += (cp - pp).abs();
+                stat_cnt += 1;
+            }
+        }
+    }
+
+    let mse_to_psnr = |sq: f64, cnt: usize| -> f32 {
+        if cnt == 0 {
+            return 0.0;
+        }
+        let mse = sq / (cnt as f64);
+        if mse <= 1e-10 {
+            99.0
+        } else {
+            (-10.0 * mse.log10()) as f32
+        }
+    };
+
+    DynamicStaticMetrics {
+        dynamic_psnr_db: mse_to_psnr(dyn_sq, dyn_cnt),
+        static_psnr_db: mse_to_psnr(stat_sq, stat_cnt),
+        static_flicker_l1: if stat_cnt > 0 {
+            (stat_flicker / (stat_cnt as f64)) as f32
+        } else {
+            0.0
+        },
+        dynamic_motion_err: if dyn_cnt > 0 {
+            (dyn_motion_err / (dyn_cnt as f64)) as f32
+        } else {
+            0.0
+        },
+        dynamic_pixel_frac: (dyn_pixels as f32) / (area as f32),
+    }
+}
+
+/// Metrics for one rollout arm on one held-out benchmark suite (`M94`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct M94BenchArmReport {
+    pub arm_name: String,
+    pub episodes: usize,
+    pub transitions: usize,
+    pub rollout_cycle_cos: f32,
+    pub rollout_psnr_db: f32,
+    pub rollout_ssim: f32,
+    pub dynamic_psnr_db: f32,
+    pub static_psnr_db: f32,
+    pub static_flicker_l1: f32,
+    pub dynamic_motion_err: f32,
+    pub ms_per_frame: f32,
+    pub lora_bytes: usize,
+    pub stasis_regime_flicker_l1: f32,
+    pub dynamic_regime_flicker_l1: f32,
+}
+
+/// Full `M94` benchmark report comparing rollout baselines and motion-regime LoRA.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct M94BenchReport {
+    pub vision_encoder_note: String,
+    pub frozen_hashes_unchanged: bool,
+    pub noise_rho: f32,
+    pub rollout_horizon: usize,
+    pub lora_bytes: usize,
+    pub simworld2d_detour: Vec<M94BenchArmReport>,
+    pub pushblock_heldout: Vec<M94BenchArmReport>,
 }
 
 // ---------------------------------------------------------------------------
@@ -526,6 +665,210 @@ pub fn sample_logit_normal_timesteps(b: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
+/// AR(1) correlated Gaussian noise step for temporally smooth video rollouts (`M94`).
+/// Preserves zero mean and unit variance: `eps_t = rho * eps_{t-1} + sqrt(1 - rho^2) * eta_t`.
+pub fn correlated_randn_step(prev_eps: &[f32], rho: f32, seed: u64) -> Vec<f32> {
+    let r = rho.clamp(0.0, 1.0);
+    let s = (1.0 - r * r).max(0.0).sqrt();
+    let eta = deterministic_randn(prev_eps.len(), seed);
+    prev_eps
+        .iter()
+        .zip(eta.iter())
+        .map(|(&p, &e)| r * p + s * e)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// M94: Motion-Regime LoRA Experts (< 1 MiB, zero-init identity, gated router)
+// ---------------------------------------------------------------------------
+
+/// Low-rank Linear LoRA residual (`x -> b(a(x))`, `b` initialized to exact zeros).
+#[derive(Module, Debug)]
+struct LinearLora {
+    a: Linear,
+    b: Linear,
+}
+
+impl LinearLora {
+    fn new(dim: usize, rank: usize, device: &Device) -> Self {
+        Self {
+            a: LinearConfig::new(dim, rank).with_bias(false).init(device),
+            b: LinearConfig::new(rank, dim)
+                .with_bias(false)
+                .with_initializer(Initializer::Zeros)
+                .init(device),
+        }
+    }
+
+    fn forward(&self, x: Tensor<2>) -> Tensor<2> {
+        self.b.forward(self.a.forward(x))
+    }
+}
+
+/// Low-rank `1x1` Conv2d LoRA residual (`x -> b(a(x))`, `b` initialized to exact zeros).
+#[derive(Module, Debug)]
+struct Conv1x1Lora {
+    a: Conv2d,
+    b: Conv2d,
+}
+
+impl Conv1x1Lora {
+    fn new(ch: usize, rank: usize, device: &Device) -> Self {
+        Self {
+            a: Conv2dConfig::new([ch, rank], [1, 1])
+                .with_bias(false)
+                .init(device),
+            b: Conv2dConfig::new([rank, ch], [1, 1])
+                .with_bias(false)
+                .with_initializer(Initializer::Zeros)
+                .init(device),
+        }
+    }
+
+    fn forward(&self, x: Tensor<4>) -> Tensor<4> {
+        self.b.forward(self.a.forward(x))
+    }
+}
+
+/// One motion-regime LoRA expert spanning conditioning + bottleneck + decoder scales (`M94`).
+#[derive(Module, Debug)]
+struct MotionLoraExpert {
+    cond_lora: LinearLora,
+    mid_lora: Conv1x1Lora,
+    dec4_lora: Conv1x1Lora,
+    dec3_lora: Conv1x1Lora,
+    dec2_lora: Conv1x1Lora,
+    dec1_lora: Conv1x1Lora,
+}
+
+impl MotionLoraExpert {
+    fn new(cond_dim: usize, rank: usize, device: &Device) -> Self {
+        Self {
+            cond_lora: LinearLora::new(cond_dim, rank, device),
+            mid_lora: Conv1x1Lora::new(320, rank, device),
+            dec4_lora: Conv1x1Lora::new(192, rank, device),
+            dec3_lora: Conv1x1Lora::new(128, rank, device),
+            dec2_lora: Conv1x1Lora::new(64, rank, device),
+            dec1_lora: Conv1x1Lora::new(64, rank, device),
+        }
+    }
+}
+
+/// Bank of `MOTION_LORA_EXPERTS = 3` low-rank motion-regime experts (`static`, `smooth`, `fast`)
+/// with a learned latent-delta softmax router (`M94`). Serialized size is `~0.46 MiB << 1 MiB`.
+#[derive(Module, Debug)]
+pub struct MotionRegimeLoraBank {
+    router_fc1: Linear,
+    router_fc2: Linear,
+    experts: Vec<MotionLoraExpert>,
+    latent_dim: usize,
+    rank: usize,
+}
+
+impl MotionRegimeLoraBank {
+    pub fn new(latent_dim: usize, device: &Device) -> Self {
+        let cond_dim = 256usize;
+        let experts = (0..MOTION_LORA_EXPERTS)
+            .map(|_| MotionLoraExpert::new(cond_dim, MOTION_LORA_RANK, device))
+            .collect();
+        Self {
+            router_fc1: LinearConfig::new(latent_dim + 2, 32).init(device),
+            router_fc2: LinearConfig::new(32, MOTION_LORA_EXPERTS).init(device),
+            experts,
+            latent_dim,
+            rank: MOTION_LORA_RANK,
+        }
+    }
+
+    pub fn latent_dim(&self) -> usize {
+        self.latent_dim
+    }
+
+    pub fn rank(&self) -> usize {
+        self.rank
+    }
+
+    pub fn num_experts(&self) -> usize {
+        self.experts.len()
+    }
+
+    /// Computes soft routing weights `[B, 3]` from `(z_prev, z_curr)` latent motion delta features:
+    /// `[delta_z (512), ||delta_z||_2, 1 - cos(z_prev, z_curr)]`.
+    pub fn route_weights(&self, z_prev: &Tensor<2>, z_curr: &Tensor<2>) -> Tensor<2> {
+        let delta = z_curr.clone() - z_prev.clone();
+        let norm = (delta.clone() * delta.clone())
+            .sum_dim(1)
+            .clamp_min(1e-8)
+            .sqrt();
+        let dot = (z_prev.clone() * z_curr.clone()).sum_dim(1);
+        let one_minus_cos = dot * -1.0 + 1.0;
+        let feat = Tensor::cat(vec![delta, norm, one_minus_cos], 1);
+        let h = activation::silu(self.router_fc1.forward(feat));
+        activation::softmax(self.router_fc2.forward(h), 1)
+    }
+
+    fn apply_2d<F>(&self, x: Tensor<2>, weights: &Tensor<2>, f: F) -> Tensor<2>
+    where
+        F: Fn(&MotionLoraExpert, Tensor<2>) -> Tensor<2>,
+    {
+        let [b, _] = weights.dims();
+        let mut out = x.clone();
+        for (i, exp) in self.experts.iter().enumerate() {
+            let w = weights.clone().slice([0..b, i..(i + 1)]);
+            out = out + f(exp, x.clone()) * w;
+        }
+        out
+    }
+
+    fn apply_4d<F>(&self, x: Tensor<4>, weights: &Tensor<2>, f: F) -> Tensor<4>
+    where
+        F: Fn(&MotionLoraExpert, Tensor<4>) -> Tensor<4>,
+    {
+        let [b, _] = weights.dims();
+        let mut out = x.clone();
+        for (i, exp) in self.experts.iter().enumerate() {
+            let w = weights
+                .clone()
+                .slice([0..b, i..(i + 1)])
+                .reshape([b, 1, 1, 1]);
+            out = out + f(exp, x.clone()) * w;
+        }
+        out
+    }
+
+    pub fn apply_cond(&self, x: Tensor<2>, weights: &Tensor<2>) -> Tensor<2> {
+        self.apply_2d(x, weights, |e, t| e.cond_lora.forward(t))
+    }
+
+    pub fn apply_mid(&self, x: Tensor<4>, weights: &Tensor<2>) -> Tensor<4> {
+        self.apply_4d(x, weights, |e, t| e.mid_lora.forward(t))
+    }
+
+    pub fn apply_dec4(&self, x: Tensor<4>, weights: &Tensor<2>) -> Tensor<4> {
+        self.apply_4d(x, weights, |e, t| e.dec4_lora.forward(t))
+    }
+
+    pub fn apply_dec3(&self, x: Tensor<4>, weights: &Tensor<2>) -> Tensor<4> {
+        self.apply_4d(x, weights, |e, t| e.dec3_lora.forward(t))
+    }
+
+    pub fn apply_dec2(&self, x: Tensor<4>, weights: &Tensor<2>) -> Tensor<4> {
+        self.apply_4d(x, weights, |e, t| e.dec2_lora.forward(t))
+    }
+
+    pub fn apply_dec1(&self, x: Tensor<4>, weights: &Tensor<2>) -> Tensor<4> {
+        self.apply_4d(x, weights, |e, t| e.dec1_lora.forward(t))
+    }
+
+    pub fn save_checkpoint(&self, path: &Path) -> Result<(), WorkspaceError> {
+        neuroaxis_grounding::save_module_checkpoint_fp32(self, path).map_err(WorkspaceError::Store)
+    }
+
+    pub fn load_checkpoint(self, path: &Path) -> Result<Self, WorkspaceError> {
+        neuroaxis_grounding::load_module_checkpoint_cast(self, path).map_err(WorkspaceError::Store)
+    }
+}
+
 /// FiLM-conditioned residual block (`GroupNorm -> SiLU -> Conv -> FiLM -> GroupNorm -> SiLU -> Conv`).
 #[derive(Module, Debug)]
 struct FilmResBlock {
@@ -701,10 +1044,34 @@ impl ImaginationRenderer {
         spatial_8x8: Option<Tensor<4>>,
         detail_residuals: Option<[Tensor<4>; 4]>,
     ) -> Tensor<4> {
+        self.predict_velocity_with_detail_and_lora(
+            x_t,
+            t,
+            z_512,
+            spatial_8x8,
+            detail_residuals,
+            None,
+        )
+    }
+
+    /// Predicts Rectified-Flow velocity with optional detached Plane-3 multi-scale detail residuals
+    /// and optional `M94` motion-regime LoRA expert bank residuals.
+    pub fn predict_velocity_with_detail_and_lora(
+        &self,
+        x_t: Tensor<4>,
+        t: Tensor<1>,
+        z_512: Tensor<2>,
+        spatial_8x8: Option<Tensor<4>>,
+        detail_residuals: Option<[Tensor<4>; 4]>,
+        lora: Option<(&MotionRegimeLoraBank, &Tensor<2>)>,
+    ) -> Tensor<4> {
         let device = x_t.device();
         let t_emb = sinusoidal_time_emb(&t, self.cond_dim, &device);
         let cond_in = Tensor::cat(vec![z_512, t_emb], 1);
-        let cond = self.cond_fc2.forward(activation::silu(self.cond_fc1.forward(cond_in)));
+        let mut cond = self.cond_fc2.forward(activation::silu(self.cond_fc1.forward(cond_in)));
+        if let Some((bank, w)) = lora {
+            cond = bank.apply_cond(cond, w);
+        }
 
         let (r2, r3, r4, r5) = match detail_residuals {
             Some([a, b, c, d]) => (Some(a), Some(b), Some(c), Some(d)),
@@ -731,16 +1098,31 @@ impl ImaginationRenderer {
         if let Some(res) = r5 {
             mid = mid + res;
         }
-        let mid = self.mid2.forward(self.mid1.forward(mid, cond.clone()), cond.clone());
+        let mut mid = self.mid2.forward(self.mid1.forward(mid, cond.clone()), cond.clone());
+        if let Some((bank, w)) = lora {
+            mid = bank.apply_mid(mid, w);
+        }
 
         let u4 = Tensor::cat(vec![upsample2x_nearest(mid), h4], 1);
-        let d4 = self.dec4.forward(u4, cond.clone());
+        let mut d4 = self.dec4.forward(u4, cond.clone());
+        if let Some((bank, w)) = lora {
+            d4 = bank.apply_dec4(d4, w);
+        }
         let u3 = Tensor::cat(vec![upsample2x_nearest(d4), h3], 1);
-        let d3 = self.dec3.forward(u3, cond.clone());
+        let mut d3 = self.dec3.forward(u3, cond.clone());
+        if let Some((bank, w)) = lora {
+            d3 = bank.apply_dec3(d3, w);
+        }
         let u2 = Tensor::cat(vec![upsample2x_nearest(d3), h2], 1);
-        let d2 = self.dec2.forward(u2, cond.clone());
+        let mut d2 = self.dec2.forward(u2, cond.clone());
+        if let Some((bank, w)) = lora {
+            d2 = bank.apply_dec2(d2, w);
+        }
         let u1 = Tensor::cat(vec![upsample2x_nearest(d2), h1], 1);
-        let d1 = self.dec1.forward(u1, cond);
+        let mut d1 = self.dec1.forward(u1, cond);
+        if let Some((bank, w)) = lora {
+            d1 = bank.apply_dec1(d1, w);
+        }
         self.head.forward(activation::silu(self.head_norm.forward(d1)))
     }
 
@@ -1105,6 +1487,118 @@ impl RefGuidedImaginationRenderer {
         seed: u64,
         device: &Device,
     ) -> Result<Vec<f32>, WorkspaceError> {
+        self.sample_euler_with_ref_and_lora(
+            None,
+            z_512,
+            spatial_8x8,
+            ref_01,
+            None,
+            None,
+            size,
+            steps,
+            seed,
+            device,
+        )
+    }
+
+    /// Rectified-Flow rollout LoRA training loss (`M94`) on consecutive `(prev_01, next_01)` pairs
+    /// conditioned on `prev_01` as the `M92` reference frame with Self-Forcing noise (`R-107`),
+    /// occasional reference dropout (`p_drop`), dynamic-region loss weighting (`dynamic_weight`),
+    /// and `spatial_8x8 = None` (matching future imagined rollout steps without live Plane-2 tap).
+    ///
+    /// **Caller must pass only `GradientsParams::from_grads(grads, &lora)` to the optimizer so
+    /// `self` (`RefGuidedImaginationRenderer`) weights remain frozen.**
+    #[allow(clippy::too_many_arguments)]
+    pub fn rectified_flow_rollout_lora_loss(
+        &self,
+        prev_01: Tensor<4>,
+        next_01: Tensor<4>,
+        z_prev: Tensor<2>,
+        z_next: Tensor<2>,
+        lora: &MotionRegimeLoraBank,
+        p_drop: f32,
+        ref_noise_std: f32,
+        dynamic_weight: f32,
+        seed: u64,
+    ) -> Tensor<1> {
+        let device = next_01.device();
+        let [b, c, h, w] = next_01.dims();
+
+        // Dynamic pixel weighting from ground-truth frame difference.
+        let diff_mean = (next_01.clone() - prev_01.clone()).abs().mean_dim(1); // [B, 1, H, W]
+        let dyn_mask = diff_mean.greater_elem(DYNAMIC_MASK_THRESHOLD).float();
+        let extra = (dynamic_weight - 1.0).max(0.0);
+        let weight_map = dyn_mask * extra + 1.0;
+
+        let x1 = next_01 * 2.0 - 1.0;
+        let mut prev_m11 = prev_01 * 2.0 - 1.0;
+        if ref_noise_std > 0.0 {
+            let ref_eps = Tensor::<4>::random(
+                [b, c, h, w],
+                burn::tensor::Distribution::Normal(0.0, ref_noise_std as f64),
+                &device,
+            );
+            prev_m11 = (prev_m11 + ref_eps).clamp(-1.0, 1.0);
+        }
+
+        let p_drop = p_drop.clamp(0.0, 1.0);
+        let mut s = seed.wrapping_add(0x94_00_94_b3);
+        let mut next_u01 = || -> f32 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 40) as f32) / ((1u32 << 24) as f32)
+        };
+        let mask_vals: Vec<f32> = (0..b)
+            .map(|_| if next_u01() < p_drop { 0.0 } else { 1.0 })
+            .collect();
+        let mask_2d = Tensor::<2>::from_data(TensorData::new(mask_vals, [b, 1]), &device);
+        let mask_4d = mask_2d.clone().reshape([b, 1, 1, 1]);
+        let ref_rgb = prev_m11 * mask_4d;
+
+        let detail_res = self.ref_encoder.encode_gated(ref_rgb, &z_next, mask_2d);
+        let weights = lora.route_weights(&z_prev, &z_next);
+
+        let eps = Tensor::<4>::random(
+            [b, c, h, w],
+            burn::tensor::Distribution::Normal(0.0, 1.0),
+            &device,
+        );
+        let t_1d = Tensor::<1>::random(
+            [b],
+            burn::tensor::Distribution::Uniform(0.0, 1.0),
+            &device,
+        );
+        let t_4d = t_1d.clone().reshape([b, 1, 1, 1]);
+        let x_t = eps.clone() * (t_4d.clone() * -1.0 + 1.0) + x1.clone() * t_4d;
+        let v_target = x1 - eps;
+        let v_pred = self.base.predict_velocity_with_detail_and_lora(
+            x_t,
+            t_1d,
+            z_next,
+            None,
+            Some(detail_res),
+            Some((lora, &weights)),
+        );
+        let err = v_pred - v_target;
+        (err.clone() * err * weight_map).mean()
+    }
+
+    /// Samples a `[0, 1]` CHW frame via straight-line Euler ODE steps with optional `M92`
+    /// reference guidance, optional `M94` [`MotionRegimeLoraBank`], and optional caller-supplied
+    /// initial noise tensor (for AR(1) correlated video rollouts).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_euler_with_ref_and_lora(
+        &self,
+        z_prev: Option<&[f32]>,
+        z_512: &[f32],
+        spatial_8x8: Option<&[f32]>,
+        ref_01: Option<&[f32]>,
+        lora: Option<&MotionRegimeLoraBank>,
+        init_noise: Option<&[f32]>,
+        size: usize,
+        steps: usize,
+        seed: u64,
+        device: &Device,
+    ) -> Result<Vec<f32>, WorkspaceError> {
         let latent_dim = self.latent_dim();
         if z_512.len() != latent_dim {
             return Err(WorkspaceError::InvalidConfig(format!(
@@ -1116,7 +1610,7 @@ impl RefGuidedImaginationRenderer {
         let infer_dev = device.clone().without_autodiff();
         let valid = self.clone().valid().to_device(&infer_dev);
         let z_norm = l2_normalize(z_512);
-        let z_t = Tensor::<2>::from_data(TensorData::new(z_norm, [1, latent_dim]), &infer_dev);
+        let z_t = Tensor::<2>::from_data(TensorData::new(z_norm.clone(), [1, latent_dim]), &infer_dev);
         let sp_t = match spatial_8x8 {
             Some(sp) if valid.base.has_spatial_tap => {
                 let expected = IMAGINATION_SPATIAL_CHANNELS
@@ -1164,7 +1658,27 @@ impl RefGuidedImaginationRenderer {
             None => None,
         };
 
-        let init = deterministic_randn(3 * size * size, seed);
+        let lora_valid = lora.map(|bank| {
+            let b_val = bank.clone().valid().to_device(&infer_dev);
+            let zp_norm = z_prev.map(l2_normalize).unwrap_or_else(|| z_norm.clone());
+            let zp_t = Tensor::<2>::from_data(TensorData::new(zp_norm, [1, latent_dim]), &infer_dev);
+            let w = b_val.route_weights(&zp_t, &z_t);
+            (b_val, w)
+        });
+
+        let expected_px = 3 * size * size;
+        let init = match init_noise {
+            Some(buf) => {
+                if buf.len() != expected_px {
+                    return Err(WorkspaceError::InvalidConfig(format!(
+                        "expected {expected_px} init noise floats, got {}",
+                        buf.len()
+                    )));
+                }
+                buf.to_vec()
+            }
+            None => deterministic_randn(expected_px, seed),
+        };
         let mut x = Tensor::<4>::from_data(TensorData::new(init, [1, 3, size, size]), &infer_dev);
         let dt = 1.0_f32 / (n_steps as f32);
         for s in 0..n_steps {
@@ -1173,12 +1687,14 @@ impl RefGuidedImaginationRenderer {
             let res_clone = detail_res
                 .as_ref()
                 .map(|[a, b, c, d]| [a.clone(), b.clone(), c.clone(), d.clone()]);
-            let v_hat = valid.base.predict_velocity_with_detail_residuals(
+            let lora_ref = lora_valid.as_ref().map(|(b_val, w)| (b_val, w));
+            let v_hat = valid.base.predict_velocity_with_detail_and_lora(
                 x.clone(),
                 t_1d,
                 z_t.clone(),
                 sp_t.clone(),
                 res_clone,
+                lora_ref,
             );
             x = x + v_hat * dt;
         }
@@ -1191,6 +1707,64 @@ impl RefGuidedImaginationRenderer {
             .into_iter()
             .map(|v| ((v + 1.0) * 0.5).clamp(0.0, 1.0))
             .collect())
+    }
+
+    /// Generates a temporally smooth multi-step video rollout `z_0 -> ... -> z_K` (`M94`)
+    /// by feeding `frame_{k-1}` as the `M92` reference input and propagating AR(1) correlated
+    /// initial noise across steps (`spatial_8x8 = None` for future imagined frames `k >= 1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rollout_video_frames(
+        &self,
+        z_seq: &[Vec<f32>],
+        initial_frame_01: Option<&[f32]>,
+        initial_spatial_8x8: Option<&[f32]>,
+        lora: Option<&MotionRegimeLoraBank>,
+        rho: f32,
+        size: usize,
+        steps: usize,
+        seed: u64,
+        device: &Device,
+    ) -> Result<Vec<Vec<f32>>, WorkspaceError> {
+        if z_seq.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut frames = Vec::with_capacity(z_seq.len());
+        let mut eps = deterministic_randn(3 * size * size, seed);
+
+        let frame0 = match initial_frame_01 {
+            Some(f0) => f0.to_vec(),
+            None => self.sample_euler_with_ref_and_lora(
+                None,
+                &z_seq[0],
+                initial_spatial_8x8,
+                None,
+                None,
+                Some(&eps),
+                size,
+                steps,
+                seed,
+                device,
+            )?,
+        };
+        frames.push(frame0);
+
+        for k in 1..z_seq.len() {
+            eps = correlated_randn_step(&eps, rho, seed.wrapping_add(k as u64));
+            let fk = self.sample_euler_with_ref_and_lora(
+                Some(&z_seq[k - 1]),
+                &z_seq[k],
+                None,
+                Some(&frames[k - 1]),
+                lora,
+                Some(&eps),
+                size,
+                steps,
+                seed.wrapping_add(k as u64),
+                device,
+            )?;
+            frames.push(fk);
+        }
+        Ok(frames)
     }
 
     pub fn save_checkpoint(&self, path: &Path) -> Result<(), WorkspaceError> {
@@ -1210,10 +1784,14 @@ pub struct ImaginationRoutedDecoder {
     channel: DecoderChannelKind,
     renderer: ImaginationRenderer,
     ref_renderer: Option<RefGuidedImaginationRenderer>,
+    motion_lora: Option<MotionRegimeLoraBank>,
     pub detail_bank: Option<VisualDetailBank>,
     shared_detail_bank: Option<std::sync::Arc<std::sync::Mutex<VisualDetailBank>>>,
     device: Device,
     steps: usize,
+    noise_rho: f32,
+    prev_z: Option<Vec<f32>>,
+    prev_eps: Option<Vec<f32>>,
     pub last_rendered_frame: Option<SensoryFrame>,
 }
 
@@ -1224,10 +1802,14 @@ impl ImaginationRoutedDecoder {
             channel: DecoderChannelKind::Custom("vision_imagination".to_string()),
             renderer,
             ref_renderer: None,
+            motion_lora: None,
             detail_bank: None,
             shared_detail_bank: None,
             device,
             steps: DEFAULT_FLOW_STEPS,
+            noise_rho: DEFAULT_ROLLOUT_NOISE_RHO,
+            prev_z: None,
+            prev_eps: None,
             last_rendered_frame: None,
         }
     }
@@ -1240,6 +1822,12 @@ impl ImaginationRoutedDecoder {
     ) -> Self {
         self.ref_renderer = Some(ref_renderer);
         self.detail_bank = Some(detail_bank);
+        self
+    }
+
+    /// Attaches an optional M94 [`MotionRegimeLoraBank`] for temporally smooth video rollouts.
+    pub fn with_motion_lora(mut self, lora: MotionRegimeLoraBank) -> Self {
+        self.motion_lora = Some(lora);
         self
     }
 
@@ -1267,6 +1855,7 @@ impl RoutedDecoder for ImaginationRoutedDecoder {
         if z.len() != self.renderer.latent_dim() {
             return;
         }
+        let expected_px = 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
         let rendered = if let Some(ref_ren) = &self.ref_renderer {
             let shared_ref = self.shared_detail_bank.as_ref().and_then(|arc| {
                 arc.lock()
@@ -1276,21 +1865,56 @@ impl RoutedDecoder for ImaginationRoutedDecoder {
                             .map(|(chw, _)| chw.to_vec())
                     })
             });
-            let ref_chw = shared_ref.or_else(|| {
+            let detail_ref_chw = shared_ref.or_else(|| {
                 self.detail_bank
                     .as_mut()
                     .and_then(|bank| bank.recall_best(z, packet.thought.epoch, 0.70))
                     .map(|(chw, _)| chw.to_vec())
             });
-            ref_ren.sample_euler_with_ref(
-                z,
-                None,
-                ref_chw.as_deref(),
-                VISION_INPUT_SIZE,
-                self.steps,
-                packet.thought.epoch,
-                &self.device,
-            )
+            if let (Some(lora), Some(prev_z), Some(prev_frame)) = (
+                self.motion_lora.as_ref(),
+                self.prev_z.as_deref(),
+                self.last_rendered_frame
+                    .as_ref()
+                    .and_then(|f| f.raw_features.as_deref()),
+            ) {
+                let eps = match self.prev_eps.as_deref() {
+                    Some(p) if p.len() == expected_px => {
+                        correlated_randn_step(p, self.noise_rho, packet.thought.epoch)
+                    }
+                    _ => deterministic_randn(expected_px, packet.thought.epoch),
+                };
+                let res = ref_ren.sample_euler_with_ref_and_lora(
+                    Some(prev_z),
+                    z,
+                    None,
+                    Some(prev_frame),
+                    Some(lora),
+                    Some(&eps),
+                    VISION_INPUT_SIZE,
+                    self.steps,
+                    packet.thought.epoch,
+                    &self.device,
+                );
+                self.prev_eps = Some(eps);
+                res
+            } else {
+                let eps = deterministic_randn(expected_px, packet.thought.epoch);
+                let res = ref_ren.sample_euler_with_ref_and_lora(
+                    None,
+                    z,
+                    None,
+                    detail_ref_chw.as_deref(),
+                    self.motion_lora.as_ref(),
+                    Some(&eps),
+                    VISION_INPUT_SIZE,
+                    self.steps,
+                    packet.thought.epoch,
+                    &self.device,
+                );
+                self.prev_eps = Some(eps);
+                res
+            }
         } else {
             self.renderer.sample_euler(
                 z,
@@ -1302,6 +1926,7 @@ impl RoutedDecoder for ImaginationRoutedDecoder {
             )
         };
         if let Ok(chw) = rendered {
+            self.prev_z = Some(l2_normalize(z));
             self.last_rendered_frame = Some(
                 SensoryFrame {
                     modality: ModalityId::vision(),
@@ -1550,5 +2175,202 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
         assert!(max_diff < 1e-5, "expected identical dropped output, max_diff={max_diff}");
+    }
+
+    #[test]
+    fn m94_motion_lora_zero_init_identity_and_under_1mib() {
+        let dev = Device::flex();
+        dev.seed(94);
+        let dim = 512usize;
+        let lora = MotionRegimeLoraBank::new(dim, &dev);
+        assert_eq!(lora.num_experts(), MOTION_LORA_EXPERTS);
+        assert_eq!(lora.rank(), MOTION_LORA_RANK);
+        assert!(
+            lora.num_params() < 262_144,
+            "LoRA params {} exceeded 262144 ceiling",
+            lora.num_params()
+        );
+
+        let tmp = std::env::temp_dir().join(format!("m94_lora_size_{}.bpk", std::process::id()));
+        lora.save_checkpoint(&tmp).expect("save lora");
+        let bytes = std::fs::metadata(&tmp).expect("lora metadata").len() as usize;
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            bytes < MOTION_LORA_MAX_BYTES,
+            "serialized LoRA size {bytes} exceeded 1 MiB"
+        );
+
+        let base = RefGuidedImaginationRenderer::new(dim, &dev);
+        let z0 = deterministic_unit_vec(11, dim);
+        let z1 = deterministic_unit_vec(22, dim);
+        let ref_img = vec![0.4_f32; 3 * 32 * 32];
+        let out_base = base
+            .sample_euler_with_ref(&z1, None, Some(&ref_img), 32, 2, 7, &dev)
+            .expect("base sample");
+        let out_lora = base
+            .sample_euler_with_ref_and_lora(
+                Some(&z0),
+                &z1,
+                None,
+                Some(&ref_img),
+                Some(&lora),
+                None,
+                32,
+                2,
+                7,
+                &dev,
+            )
+            .expect("lora sample");
+        let max_diff = out_base
+            .iter()
+            .zip(out_lora.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-5,
+            "zero-init LoRA should match base within 1e-5, got {max_diff}"
+        );
+    }
+
+    #[test]
+    fn m94_correlated_noise_preserves_variance_and_correlation() {
+        let n = 16_384usize;
+        let rho = 0.90_f32;
+        let e0 = deterministic_randn(n, 101);
+        let e1 = correlated_randn_step(&e0, rho, 102);
+
+        let mean = e1.iter().sum::<f32>() / (n as f32);
+        let var = e1.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / (n as f32);
+        let std = var.sqrt();
+        let cov = e0
+            .iter()
+            .zip(e1.iter())
+            .map(|(a, b)| a * b)
+            .sum::<f32>()
+            / (n as f32);
+        assert!(mean.abs() < 0.05, "mean drifted: {mean}");
+        assert!((std - 1.0).abs() < 0.05, "std drifted: {std}");
+        assert!(
+            (cov - rho).abs() < 0.05,
+            "empirical corr {cov} far from rho {rho}"
+        );
+    }
+
+    #[test]
+    fn m94_rollout_lora_loss_decreases_and_base_weights_frozen() {
+        let dev = Device::flex().autodiff();
+        dev.seed(940);
+        let dim = 32usize;
+        let sz = 32usize;
+        let base = RefGuidedImaginationRenderer::new(dim, &dev);
+        let base_snap_before = base
+            .base
+            .cond_fc1
+            .weight
+            .val()
+            .try_into_data()
+            .expect("read base weight before")
+            .try_to_vec::<f32>()
+            .expect("vec before");
+
+        let mut lora = MotionRegimeLoraBank::new(dim, &dev);
+        let mut optim = AdamWConfig::new().init();
+        let prev = Tensor::<4>::from_data(TensorData::new(vec![0.2_f32; 2 * 3 * sz * sz], [2, 3, sz, sz]), &dev);
+        let next = Tensor::<4>::from_data(TensorData::new(vec![0.8_f32; 2 * 3 * sz * sz], [2, 3, sz, sz]), &dev);
+        let z_prev = Tensor::<2>::from_data(
+            TensorData::new([deterministic_unit_vec(1, dim), deterministic_unit_vec(2, dim)].concat(), [2, dim]),
+            &dev,
+        );
+        let z_next = Tensor::<2>::from_data(
+            TensorData::new([deterministic_unit_vec(3, dim), deterministic_unit_vec(4, dim)].concat(), [2, dim]),
+            &dev,
+        );
+
+        let mut first = 0.0_f32;
+        let mut last = 0.0_f32;
+        for step in 0..4u64 {
+            let loss = base.rectified_flow_rollout_lora_loss(
+                prev.clone(),
+                next.clone(),
+                z_prev.clone(),
+                z_next.clone(),
+                &lora,
+                0.0,
+                0.01,
+                2.0,
+                500 + step,
+            );
+            let lv = loss.clone().into_scalar::<f32>();
+            if step == 0 {
+                first = lv;
+            }
+            last = lv;
+            let grads = GradientsParams::from_grads(loss.backward(), &lora);
+            lora = optim.step(5e-3, lora, grads);
+        }
+        assert!(
+            last.is_finite() && last < first,
+            "expected LoRA loss drop: {first:.4} -> {last:.4}"
+        );
+
+        let base_snap_after = base
+            .base
+            .cond_fc1
+            .weight
+            .val()
+            .try_into_data()
+            .expect("read base weight after")
+            .try_to_vec::<f32>()
+            .expect("vec after");
+        assert_eq!(base_snap_before, base_snap_after, "base weights must stay frozen");
+    }
+
+    #[test]
+    fn m94_dynamic_static_metrics_distinguish_copy_vs_flicker() {
+        let area = 16usize;
+        let mut prev_gt = vec![0.2_f32; 3 * area];
+        let mut curr_gt = vec![0.2_f32; 3 * area];
+        // Make first 4 pixels move strongly.
+        for c in 0..3 {
+            for p in 0..4 {
+                curr_gt[c * area + p] = 0.9;
+            }
+        }
+        let copy_metrics = compute_dynamic_static_metrics(
+            &prev_gt,
+            &curr_gt,
+            &prev_gt,
+            &prev_gt,
+            DYNAMIC_MASK_THRESHOLD,
+        );
+        assert_eq!(copy_metrics.static_flicker_l1, 0.0);
+        assert!(copy_metrics.dynamic_motion_err > 0.5);
+        assert!((copy_metrics.dynamic_pixel_frac - 0.25).abs() < 1e-4);
+
+        // True motion matches ground truth exactly.
+        let true_metrics = compute_dynamic_static_metrics(
+            &prev_gt,
+            &curr_gt,
+            &prev_gt,
+            &curr_gt,
+            DYNAMIC_MASK_THRESHOLD,
+        );
+        assert_eq!(true_metrics.static_flicker_l1, 0.0);
+        assert_eq!(true_metrics.dynamic_motion_err, 0.0);
+        assert!(true_metrics.dynamic_psnr_db >= 90.0);
+
+        // Flickering background increases static_flicker_l1.
+        prev_gt[area - 1] = 0.2;
+        let mut flick = curr_gt.clone();
+        flick[area - 1] = 0.8;
+        let flick_metrics = compute_dynamic_static_metrics(
+            &prev_gt,
+            &curr_gt,
+            &prev_gt,
+            &flick,
+            DYNAMIC_MASK_THRESHOLD,
+        );
+        assert!(flick_metrics.static_flicker_l1 > 0.0);
+        assert_eq!(flick_metrics.dynamic_motion_err, 0.0);
     }
 }

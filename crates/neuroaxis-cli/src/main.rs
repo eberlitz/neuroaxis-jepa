@@ -88,6 +88,7 @@ fn dispatch_train(args: &[String]) -> Result<(), String> {
         "encoders" => train::run_train_encoders(rest),
         "fsd50k" => train::run_train_fsd50k(rest),
         "imagination" => train::run_train_imagination(rest),
+        "imagination-lora" => train::run_train_imagination_lora(rest),
         "sound-imagination" => train::run_train_sound_imagination(rest),
         "vision-bind" => train::run_train_vision_bind_cli(rest),
         "robotics" => train::run_train_robotics(rest),
@@ -130,6 +131,7 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
         "m91" => bench::run_m91_bench_cli(rest),
         "m92" => bench::run_m92_bench_cli(rest),
         "m93" => bench::run_m93_bench_cli(rest),
+        "m94" => bench::run_m94_bench_cli(rest),
         "speaker" => bench::run_speaker_bench_cli(rest),
         "prosody" => bench::run_prosody_bench_cli(rest),
         "voice-expressive" => bench::run_voice_expressive_bench_cli(rest),
@@ -241,6 +243,7 @@ fn print_train_usage() {
     println!("  encoders       {DEFAULT_CONCEPT_DIM}d Vision (Flickr30k) + Audio (ESC-50/SpeechCmd) + co-align (opt-in --max-cc3m N --max-vg N)");
     println!("  fsd50k         M84 ESC-50-safe FSD50K SSL -> joint AudioEncoder{DEFAULT_CONCEPT_DIM} controlled A/B (saves under checkpoints_research/)");
     println!("  imagination    M66/M92 detached Rectified-Flow ImaginationRenderer (--arm a|b|ref, --ref-dropout, --ref-mismatch, --init-from-arm-b, --out)");
+    println!("  imagination-lora M94 <1 MiB motion-regime LoRA expert bank on frozen M92 renderer (--epochs, --lr, --sim-episodes, --push-episodes, --horizon, --out)");
     println!("  sound-imagination M93 detached Rectified-Flow SoundImaginationRenderer (--epochs, --batch-size, --lr, --seed, --bf16, --out)");
     println!("  vision-bind    M60 additive Foveated + MotionGatedCanvas + SlotAttention");
     println!("  robotics       M51 anchored V-JEPA + tactile + WorkspaceModel co-training");
@@ -270,6 +273,7 @@ fn print_bench_usage() {
     println!("  m91           M91 zero-shot IntPhys 2 VoE surprise probe [--split Main|Debug] [--fps 15] [--max-scenes N] [--vision-bind] [--json PATH]");
     println!("  m92           M92 Plane-3 VisualRefEncoder & reference dropout sweep [--ckpt LABEL=PATH ...] [--json PATH]");
     println!("  m93           M93 non-speech sound imagination Step-0 & Fold-5 bench [--baseline] [--ckpt PATH] [--vocos PATH] [--steps N] [--cfg-scale F] [--max-eval N] [--json PATH]");
+    println!("  m94           M94 motion-regime LoRA & multi-step video rollout bench [--step0-only] [--lora PATH] [--rho F] [--steps N] [--sim-episodes N] [--push-episodes N] [--json PATH]");
     println!("  speaker       M79 Step-0 speaker-disjoint EER, closed-set top-1 & diarization purity");
     println!("  prosody       M80 pure-DSP YIN/GeMAPS prosody tap, arousal ordering & affect isolation");
     println!("  voice-expressive M87 NeuralVoice affect controllability, MCD, CER & speaker-disjoint bench [--baseline|--expressive] [--ckpt-dir PATH] [--json PATH]");

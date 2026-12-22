@@ -171,13 +171,16 @@ pub use hardware_bridge::{
     sensor_packet_from_observation,
 };
 pub use imagination_renderer::{
-    DEFAULT_FLOW_STEPS, DEFAULT_VISUAL_DETAIL_CAPACITY, DEFAULT_VISUAL_DETAIL_MIN_NOVELTY_COS,
-    DEFAULT_VISUAL_DETAIL_TTL_EPOCHS, IMAGINATION_SPATIAL_CHANNELS, IMAGINATION_SPATIAL_SIZE,
-    ImaginationCondArm, ImaginationRenderer, ImaginationRoutedDecoder, M66BenchArmReport,
-    M66BenchReport, M92BenchArmReport, M92BenchReport, RefGuidedImaginationRenderer,
-    TrivialMeanRenderer, TrivialNearestNeighborRenderer, VisualDetailBank, VisualDetailBankStats,
-    VisualDetailEntry, VisualRefEncoder, compute_psnr_db, compute_ssim,
-    sample_logit_normal_timesteps,
+    DEFAULT_FLOW_STEPS, DEFAULT_ROLLOUT_NOISE_RHO, DEFAULT_VISUAL_DETAIL_CAPACITY,
+    DEFAULT_VISUAL_DETAIL_MIN_NOVELTY_COS, DEFAULT_VISUAL_DETAIL_TTL_EPOCHS,
+    DYNAMIC_MASK_THRESHOLD, DynamicStaticMetrics, IMAGINATION_SPATIAL_CHANNELS,
+    IMAGINATION_SPATIAL_SIZE, ImaginationCondArm, ImaginationRenderer, ImaginationRoutedDecoder,
+    M66BenchArmReport, M66BenchReport, M92BenchArmReport, M92BenchReport, M94BenchArmReport,
+    M94BenchReport, MOTION_LORA_CKPT_BASENAME, MOTION_LORA_EXPERTS, MOTION_LORA_MAX_BYTES,
+    MOTION_LORA_RANK, MotionRegimeLoraBank, RefGuidedImaginationRenderer, TrivialMeanRenderer,
+    TrivialNearestNeighborRenderer, VisualDetailBank, VisualDetailBankStats, VisualDetailEntry,
+    VisualRefEncoder, compute_dynamic_static_metrics, compute_psnr_db, compute_ssim,
+    correlated_randn_step, sample_logit_normal_timesteps,
 };
 pub use inner_voice::{
     InnerVoiceConfig, InnerVoiceInputPipeline, InnerVoiceLoop, InnerVoiceOutputPipeline,

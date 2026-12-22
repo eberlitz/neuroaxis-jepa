@@ -3920,6 +3920,419 @@ pub(crate) fn run_m92_bench_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Milestone 94 (`VISION-4`): Motion-regime LoRA & multi-step video rollout benchmark.
+///
+/// Evaluates strictly held-out rollout episodes on:
+/// - `SimWorld2D::detour_arena` (disjoint from `default_arena` training)
+/// - `PushBlockSim` (seeds `10_000..10_000 + push_episodes`, disjoint from train seeds `0..N`)
+pub(crate) fn run_m94_bench_cli(args: &[String]) -> Result<(), String> {
+    use burn::tensor::{Tensor, TensorData};
+    use neuroaxis_core::cosine_similarity;
+    use neuroaxis_workspace::{
+        DEFAULT_FLOW_STEPS, DEFAULT_ROLLOUT_NOISE_RHO, DYNAMIC_MASK_THRESHOLD,
+        ImaginationCondArm, ImaginationRenderer, M94BenchArmReport, M94BenchReport,
+        MOTION_LORA_CKPT_BASENAME, MOTION_LORA_MAX_BYTES, MotionRegimeLoraBank,
+        NeuralVisionEncoder, PushBlockSim, RefGuidedImaginationRenderer,
+        STASIS_GATE_CKPT_BASENAME, SimWorld2D, VISION_INPUT_SIZE,
+        compute_dynamic_static_metrics, compute_psnr_db, compute_ssim, rgb_frame_to_chw,
+    };
+
+    let step0_only = args.iter().any(|a| a == "--step0-only");
+    let lora_opt = parse_optional_path_flag(args, "--lora")?;
+    let rho = parse_f32_flag(args, "--rho", DEFAULT_ROLLOUT_NOISE_RHO)?;
+    let horizon = parse_usize_flag(args, "--steps", 8)?;
+    let flow_steps = parse_usize_flag(args, "--flow-steps", DEFAULT_FLOW_STEPS)?;
+    let sim_episodes = parse_usize_flag(args, "--sim-episodes", 16)?;
+    let push_episodes = parse_usize_flag(args, "--push-episodes", 8)?;
+    let json_out = parse_optional_path_flag(args, "--json")?;
+
+    let data_root = default_data_root();
+    let ckpt_dir = data_root.join("checkpoints");
+    let vis_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
+    let arm_b_ckpt = ckpt_dir.join(
+        ImaginationCondArm::Plane1PlusSpatialTap.checkpoint_filename(DEFAULT_CONCEPT_DIM),
+    );
+    let arm_c_ckpt = ckpt_dir.join(format!("imagination_arm_c_ref_{DEFAULT_CONCEPT_DIM}d.bpk"));
+    let stasis_ckpt = ckpt_dir.join(format!("{STASIS_GATE_CKPT_BASENAME}_{DEFAULT_CONCEPT_DIM}d.bpk"));
+    let lora_path = lora_opt.unwrap_or_else(|| {
+        ckpt_dir.join(format!("{MOTION_LORA_CKPT_BASENAME}_{DEFAULT_CONCEPT_DIM}d.bpk"))
+    });
+
+    if !vis_ckpt.is_file() || !arm_b_ckpt.is_file() || !arm_c_ckpt.is_file() {
+        return Err("missing required frozen checkpoints (vision_encoder / arm_b / arm_c)".to_string());
+    }
+    let vis_before = fs::read(&vis_ckpt).map_err(|e| format!("read vis ckpt: {e}"))?;
+    let arm_b_before = fs::read(&arm_b_ckpt).map_err(|e| format!("read arm_b ckpt: {e}"))?;
+    let arm_c_before = fs::read(&arm_c_ckpt).map_err(|e| format!("read arm_c ckpt: {e}"))?;
+    let stasis_before = if stasis_ckpt.is_file() {
+        Some(fs::read(&stasis_ckpt).map_err(|e| format!("read stasis ckpt: {e}"))?)
+    } else {
+        None
+    };
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let infer_device = gpu_device.clone().without_autodiff();
+
+    let vis_enc = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&vis_ckpt)
+        .map_err(|e| format!("load vision_encoder: {e}"))?;
+    let arm_b = ImaginationRenderer::new(
+        DEFAULT_CONCEPT_DIM,
+        ImaginationCondArm::Plane1PlusSpatialTap,
+        &infer_device,
+    )
+    .load_checkpoint(&arm_b_ckpt)
+    .map_err(|e| format!("load arm_b: {e}"))?;
+    let arm_c = RefGuidedImaginationRenderer::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&arm_c_ckpt)
+        .map_err(|e| format!("load arm_c: {e}"))?;
+
+    let (lora_bank, lora_bytes) = if !step0_only && lora_path.is_file() {
+        let bytes = fs::metadata(&lora_path)
+            .map_err(|e| format!("lora metadata: {e}"))?
+            .len() as usize;
+        let bank = MotionRegimeLoraBank::new(DEFAULT_CONCEPT_DIM, &infer_device)
+            .load_checkpoint(&lora_path)
+            .map_err(|e| format!("load lora '{}': {e}", lora_path.display()))?;
+        (Some(bank), bytes)
+    } else {
+        (None, 0usize)
+    };
+
+    const IMG_MEAN: [f32; 3] = [0.481, 0.458, 0.408];
+    const IMG_STD: [f32; 3] = [0.268, 0.261, 0.276];
+    let enc_to_01 = |chw_enc: &[f32]| -> Vec<f32> {
+        let area = VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        let mut out = vec![0.0_f32; 3 * area];
+        for c in 0..3 {
+            let base = c * area;
+            for p in 0..area {
+                out[base + p] = (chw_enc[base + p] * IMG_STD[c] + IMG_MEAN[c]).clamp(0.0, 1.0);
+            }
+        }
+        out
+    };
+    let norm_01_to_enc = |chw_01: &[f32]| -> Vec<f32> {
+        let area = VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        let mut out = vec![0.0_f32; 3 * area];
+        for c in 0..3 {
+            let base = c * area;
+            for p in 0..area {
+                out[base + p] = (chw_01[base + p] - IMG_MEAN[c]) / IMG_STD[c];
+            }
+        }
+        out
+    };
+    let encode_frames = |chws_01: &[Vec<f32>]| -> Result<Vec<Vec<f32>>, String> {
+        let mut zs = Vec::with_capacity(chws_01.len());
+        for chunk in chws_01.chunks(32) {
+            let b = chunk.len();
+            let mut flat = Vec::with_capacity(b * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE);
+            for f in chunk {
+                flat.extend_from_slice(&norm_01_to_enc(f));
+            }
+            let x = Tensor::<4>::from_data(
+                TensorData::new(flat, [b, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE]),
+                &infer_device,
+            );
+            let z_t = vis_enc.forward(x);
+            let z_vec = z_t
+                .try_into_data()
+                .map_err(|e| format!("read z: {e}"))?
+                .try_to_vec::<f32>()
+                .map_err(|e| format!("vec z: {e}"))?;
+            for row in z_vec.as_chunks::<DEFAULT_CONCEPT_DIM>().0 {
+                zs.push(row.to_vec());
+            }
+        }
+        Ok(zs)
+    };
+
+    struct RolloutEpisode {
+        gt_frames: Vec<Vec<f32>>,
+        gt_zs: Vec<Vec<f32>>,
+        is_stasis: Vec<bool>,
+    }
+
+    let is_stasis_transition = |_z_prev: &[f32], _z_curr: &[f32], f_prev: &[f32], f_curr: &[f32]| -> bool {
+        let mean_l1: f32 = f_prev
+            .iter()
+            .zip(f_curr.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / (f_prev.len().max(1) as f32);
+        mean_l1 < 0.015
+    };
+
+    let eval_action = |ep: usize, step: usize| -> (f32, f32) {
+        let m = (ep + step) % 5;
+        if m == 0 {
+            (0.0, 0.0) // pause / stasis
+        } else if m == 2 {
+            (0.6, 0.4 * if ep.is_multiple_of(2) { 1.0 } else { -1.0 }) // turn + move
+        } else {
+            (0.9, 0.08 * ((step as f32 * 0.9).cos())) // forward motion
+        }
+    };
+
+    // Held-out Suite 1: SimWorld2D::detour_arena
+    let mut sim_eps: Vec<RolloutEpisode> = Vec::with_capacity(sim_episodes);
+    for ep in 0..sim_episodes {
+        let mut world = SimWorld2D::detour_arena();
+        let angle = (ep as f32) * (std::f32::consts::TAU / (sim_episodes.max(1) as f32));
+        world.reset_pose(4.0 + 1.4 * angle.cos(), 4.0 + 1.4 * angle.sin(), angle);
+        let mut frames = Vec::with_capacity(horizon + 1);
+        if let Ok(f0) = world.render_egocentric_rgb() {
+            frames.push(enc_to_01(&rgb_frame_to_chw(&f0)));
+        }
+        for s in 0..horizon {
+            let (fwd, yaw) = eval_action(ep, s);
+            let _ = world.step_axes(fwd, yaw, 0.0);
+            if let Ok(fk) = world.render_egocentric_rgb() {
+                frames.push(enc_to_01(&rgb_frame_to_chw(&fk)));
+            }
+        }
+        if frames.len() >= 2 {
+            let zs = encode_frames(&frames)?;
+            let is_stasis = (1..frames.len())
+                .map(|k| is_stasis_transition(&zs[k - 1], &zs[k], &frames[k - 1], &frames[k]))
+                .collect();
+            sim_eps.push(RolloutEpisode {
+                gt_frames: frames,
+                gt_zs: zs,
+                is_stasis,
+            });
+        }
+    }
+
+    // Held-out Suite 2: PushBlockSim (seeds >= 10_000, strictly disjoint from training seeds 0..N)
+    let mut push_eps: Vec<RolloutEpisode> = Vec::with_capacity(push_episodes);
+    for ep in 0..push_episodes {
+        let mut sim = PushBlockSim::new(10_000 + ep as u64);
+        let mut frames = Vec::with_capacity(horizon + 1);
+        frames.push(enc_to_01(&rgb_frame_to_chw(&sim.render_rgb(VISION_INPUT_SIZE as u32))));
+        for s in 0..horizon {
+            let (fwd, yaw) = eval_action(ep + 50, s);
+            let _ = sim.step(fwd, yaw);
+            frames.push(enc_to_01(&rgb_frame_to_chw(&sim.render_rgb(VISION_INPUT_SIZE as u32))));
+        }
+        if frames.len() >= 2 {
+            let zs = encode_frames(&frames)?;
+            let is_stasis = (1..frames.len())
+                .map(|k| is_stasis_transition(&zs[k - 1], &zs[k], &frames[k - 1], &frames[k]))
+                .collect();
+            push_eps.push(RolloutEpisode {
+                gt_frames: frames,
+                gt_zs: zs,
+                is_stasis,
+            });
+        }
+    }
+
+    let eval_suite = |suite_name: &str, eps: &[RolloutEpisode]| -> Result<Vec<M94BenchArmReport>, String> {
+        let mut arm_names = vec![
+            "trivial_copy_prev",
+            "m66_arm_b_uncond",
+            "m92_ref_uncorr",
+            "m92_ref_corr",
+        ];
+        if lora_bank.is_some() {
+            arm_names.push("m94_lora_rollout");
+        }
+        let mut reports = Vec::with_capacity(arm_names.len());
+        println!("\n=== M94 Suite: {suite_name} (episodes={}, horizon={horizon}) ===", eps.len());
+        println!(
+            "{:<18} {:>7} {:>8} {:>7} {:>8} {:>8} {:>9} {:>9} {:>7}",
+            "arm", "cyc_cos", "psnr_db", "ssim", "dyn_db", "stat_db", "flick_l1", "dyn_err", "ms/fr"
+        );
+        for &arm_name in &arm_names {
+            let t0 = Instant::now();
+            let mut n_trans = 0usize;
+            let mut sum_cyc = 0.0_f64;
+            let mut sum_psnr = 0.0_f64;
+            let mut sum_ssim = 0.0_f64;
+            let mut sum_dyn_psnr = 0.0_f64;
+            let mut sum_stat_psnr = 0.0_f64;
+            let mut sum_flick = 0.0_f64;
+            let mut sum_dyn_err = 0.0_f64;
+            let mut stasis_flick = 0.0_f64;
+            let mut stasis_cnt = 0usize;
+            let mut dyn_reg_flick = 0.0_f64;
+            let mut dyn_reg_cnt = 0usize;
+
+            for (ei, ep) in eps.iter().enumerate() {
+                let seed = 42_000 + (ei as u64) * 31;
+                let preds: Vec<Vec<f32>> = match arm_name {
+                    "trivial_copy_prev" => vec![ep.gt_frames[0].clone(); ep.gt_frames.len()],
+                    "m66_arm_b_uncond" => {
+                        let mut out = vec![ep.gt_frames[0].clone()];
+                        for (k, z_k) in ep.gt_zs.iter().enumerate().skip(1).take(ep.gt_frames.len().saturating_sub(1)) {
+                            let fk = arm_b
+                                .sample_euler(
+                                    z_k,
+                                    None,
+                                    VISION_INPUT_SIZE,
+                                    flow_steps,
+                                    seed + k as u64,
+                                    &infer_device,
+                                )
+                                .map_err(|e| format!("arm_b sample: {e}"))?;
+                            out.push(fk);
+                        }
+                        out
+                    }
+                    "m92_ref_uncorr" => arm_c
+                        .rollout_video_frames(
+                            &ep.gt_zs,
+                            Some(&ep.gt_frames[0]),
+                            None,
+                            None,
+                            0.0,
+                            VISION_INPUT_SIZE,
+                            flow_steps,
+                            seed,
+                            &infer_device,
+                        )
+                        .map_err(|e| format!("m92_ref_uncorr rollout: {e}"))?,
+                    "m92_ref_corr" => arm_c
+                        .rollout_video_frames(
+                            &ep.gt_zs,
+                            Some(&ep.gt_frames[0]),
+                            None,
+                            None,
+                            rho,
+                            VISION_INPUT_SIZE,
+                            flow_steps,
+                            seed,
+                            &infer_device,
+                        )
+                        .map_err(|e| format!("m92_ref_corr rollout: {e}"))?,
+                    "m94_lora_rollout" => arm_c
+                        .rollout_video_frames(
+                            &ep.gt_zs,
+                            Some(&ep.gt_frames[0]),
+                            None,
+                            lora_bank.as_ref(),
+                            rho,
+                            VISION_INPUT_SIZE,
+                            flow_steps,
+                            seed,
+                            &infer_device,
+                        )
+                        .map_err(|e| format!("m94_lora_rollout rollout: {e}"))?,
+                    _ => unreachable!(),
+                };
+                let pred_zs = encode_frames(&preds[1..])?;
+                for k in 1..ep.gt_frames.len() {
+                    let cyc = cosine_similarity(&pred_zs[k - 1], &ep.gt_zs[k]);
+                    let psnr = compute_psnr_db(&preds[k], &ep.gt_frames[k]);
+                    let ssim = compute_ssim(&preds[k], &ep.gt_frames[k], VISION_INPUT_SIZE, VISION_INPUT_SIZE);
+                    let ds = compute_dynamic_static_metrics(
+                        &ep.gt_frames[k - 1],
+                        &ep.gt_frames[k],
+                        &preds[k - 1],
+                        &preds[k],
+                        DYNAMIC_MASK_THRESHOLD,
+                    );
+                    sum_cyc += cyc as f64;
+                    sum_psnr += psnr as f64;
+                    sum_ssim += ssim as f64;
+                    sum_dyn_psnr += ds.dynamic_psnr_db as f64;
+                    sum_stat_psnr += ds.static_psnr_db as f64;
+                    sum_flick += ds.static_flicker_l1 as f64;
+                    sum_dyn_err += ds.dynamic_motion_err as f64;
+                    if ep.is_stasis[k - 1] {
+                        stasis_flick += ds.static_flicker_l1 as f64;
+                        stasis_cnt += 1;
+                    } else {
+                        dyn_reg_flick += ds.static_flicker_l1 as f64;
+                        dyn_reg_cnt += 1;
+                    }
+                    n_trans += 1;
+                }
+            }
+            let nf = n_trans.max(1) as f64;
+            let ms_per_frame = (t0.elapsed().as_secs_f64() * 1000.0 / nf) as f32;
+            let rep = M94BenchArmReport {
+                arm_name: arm_name.to_string(),
+                episodes: eps.len(),
+                transitions: n_trans,
+                rollout_cycle_cos: (sum_cyc / nf) as f32,
+                rollout_psnr_db: (sum_psnr / nf) as f32,
+                rollout_ssim: (sum_ssim / nf) as f32,
+                dynamic_psnr_db: (sum_dyn_psnr / nf) as f32,
+                static_psnr_db: (sum_stat_psnr / nf) as f32,
+                static_flicker_l1: (sum_flick / nf) as f32,
+                dynamic_motion_err: (sum_dyn_err / nf) as f32,
+                ms_per_frame,
+                lora_bytes: if arm_name == "m94_lora_rollout" { lora_bytes } else { 0 },
+                stasis_regime_flicker_l1: if stasis_cnt > 0 { (stasis_flick / stasis_cnt as f64) as f32 } else { 0.0 },
+                dynamic_regime_flicker_l1: if dyn_reg_cnt > 0 { (dyn_reg_flick / dyn_reg_cnt as f64) as f32 } else { 0.0 },
+            };
+            println!(
+                "{:<18} {:>7.4} {:>8.2} {:>7.4} {:>8.2} {:>8.2} {:>9.5} {:>9.5} {:>7.1}",
+                rep.arm_name,
+                rep.rollout_cycle_cos,
+                rep.rollout_psnr_db,
+                rep.rollout_ssim,
+                rep.dynamic_psnr_db,
+                rep.static_psnr_db,
+                rep.static_flicker_l1,
+                rep.dynamic_motion_err,
+                rep.ms_per_frame,
+            );
+            reports.push(rep);
+        }
+        Ok(reports)
+    };
+
+    let sim_reports = eval_suite("simworld2d_detour", &sim_eps)?;
+    let push_reports = eval_suite("pushblock_heldout", &push_eps)?;
+
+    let vis_after = fs::read(&vis_ckpt).map_err(|e| format!("re-read vis ckpt: {e}"))?;
+    let arm_b_after = fs::read(&arm_b_ckpt).map_err(|e| format!("re-read arm_b ckpt: {e}"))?;
+    let arm_c_after = fs::read(&arm_c_ckpt).map_err(|e| format!("re-read arm_c ckpt: {e}"))?;
+    let stasis_after = if stasis_ckpt.is_file() {
+        Some(fs::read(&stasis_ckpt).map_err(|e| format!("re-read stasis ckpt: {e}"))?)
+    } else {
+        None
+    };
+    let frozen_ok = vis_before == vis_after
+        && arm_b_before == arm_b_after
+        && arm_c_before == arm_c_after
+        && stasis_before == stasis_after;
+    println!(
+        "\nfrozen_hashes_unchanged={frozen_ok} | lora_bytes={lora_bytes} (< 1 MiB = {})",
+        lora_bytes < MOTION_LORA_MAX_BYTES
+    );
+
+    let report = M94BenchReport {
+        vision_encoder_note: "frozen vision_encoder_512d.bpk (no spatial tap for k>=1)".to_string(),
+        frozen_hashes_unchanged: frozen_ok,
+        noise_rho: rho,
+        rollout_horizon: horizon,
+        lora_bytes,
+        simworld2d_detour: sim_reports,
+        pushblock_heldout: push_reports,
+    };
+
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+            }
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed serializing M94 report: {e}"))?;
+        fs::write(&out_path, body)
+            .map_err(|e| format!("failed writing {}: {e}", out_path.display()))?;
+        println!("Wrote M94 benchmark JSON to {}", out_path.display());
+    }
+    Ok(())
+}
+
 /// Milestone 93 (`AUDIO-5`): Non-speech sound imagination Step-0 & Fold-5 benchmark.
 ///
 /// Always strictly isolates ESC-50 Fold 5 (`data/eval/esc50`) for evaluation only; `data/train/esc50`

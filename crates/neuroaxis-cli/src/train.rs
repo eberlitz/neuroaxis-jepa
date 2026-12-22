@@ -4105,6 +4105,344 @@ pub fn run_train_sound_imagination(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Milestone 94 (`VISION-4`): Trains a compact `< 1 MiB` [`MotionRegimeLoraBank`] on consecutive
+/// `(frame_{k-1}, z_k) -> frame_k` transitions from `SimWorld2D::default_arena` and `PushBlockSim`
+/// (seeds `0..push_episodes`, strictly disjoint from `detour_arena` and eval seeds `>= 10_000`).
+///
+/// Both `vision_encoder_512d.bpk` and `imagination_arm_c_ref_512d.bpk` remain strictly frozen.
+pub(crate) fn run_train_imagination_lora(args: &[String]) -> Result<(), String> {
+    use std::io::Write;
+    use burn::optim::{AdamWConfig, GradientsParams};
+    use burn::tensor::{Tensor, TensorData};
+    use neuroaxis_workspace::{
+        MOTION_LORA_CKPT_BASENAME, MOTION_LORA_MAX_BYTES, MotionRegimeLoraBank,
+        NeuralVisionEncoder, PushBlockSim, RefGuidedImaginationRenderer, SimWorld2D,
+        VISION_INPUT_SIZE, rgb_frame_to_chw,
+    };
+
+    let epochs = parse_usize_flag(args, "--epochs", 15)?;
+    let sim_episodes = parse_usize_flag(args, "--sim-episodes", 64)?;
+    let push_episodes = parse_usize_flag(args, "--push-episodes", 64)?;
+    let horizon = parse_usize_flag(args, "--horizon", 16)?;
+    let batch_size = parse_usize_flag(args, "--batch-size", 16)?;
+    let lr_max = parse_f32_flag(args, "--lr", 5e-4)? as f64;
+    let lr_min = (lr_max * 0.1).max(1e-6);
+    let p_drop = parse_f32_flag(args, "--p-drop", 0.15)?;
+    let ref_noise = parse_f32_flag(args, "--ref-noise", 0.03)?;
+    let dynamic_weight = parse_f32_flag(args, "--dynamic-weight", 2.0)?;
+    let out_override = parse_optional_path_flag(args, "--out")?;
+
+    let data_root = default_data_root();
+    let ckpt_dir = data_root.join("checkpoints");
+    let vis_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
+    let arm_c_ckpt = ckpt_dir.join(format!("imagination_arm_c_ref_{DEFAULT_CONCEPT_DIM}d.bpk"));
+    let out_ckpt = out_override.unwrap_or_else(|| {
+        ckpt_dir.join(format!("{MOTION_LORA_CKPT_BASENAME}_{DEFAULT_CONCEPT_DIM}d.bpk"))
+    });
+    if !vis_ckpt.is_file() {
+        return Err(format!("missing frozen vision checkpoint '{}'", vis_ckpt.display()));
+    }
+    if !arm_c_ckpt.is_file() {
+        return Err(format!("missing frozen Arm C checkpoint '{}'", arm_c_ckpt.display()));
+    }
+
+    let vis_bytes_before = fs::read(&vis_ckpt).map_err(|e| format!("read vis ckpt: {e}"))?;
+    let arm_c_bytes_before = fs::read(&arm_c_ckpt).map_err(|e| format!("read arm_c ckpt: {e}"))?;
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let infer_device = gpu_device.clone().without_autodiff();
+    let train_device = gpu_device.clone().autodiff();
+
+    let vis_enc = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&vis_ckpt)
+        .map_err(|e| format!("load vision_encoder: {e}"))?;
+
+    const IMG_MEAN: [f32; 3] = [0.481, 0.458, 0.408];
+    const IMG_STD: [f32; 3] = [0.268, 0.261, 0.276];
+    let enc_to_01 = |chw_enc: &[f32]| -> Vec<f32> {
+        let area = VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        let mut out = vec![0.0_f32; 3 * area];
+        for c in 0..3 {
+            let base = c * area;
+            for p in 0..area {
+                out[base + p] = (chw_enc[base + p] * IMG_STD[c] + IMG_MEAN[c]).clamp(0.0, 1.0);
+            }
+        }
+        out
+    };
+    let norm_01_to_enc = |chw_01: &[f32]| -> Vec<f32> {
+        let area = VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        let mut out = vec![0.0_f32; 3 * area];
+        for c in 0..3 {
+            let base = c * area;
+            for p in 0..area {
+                out[base + p] = (chw_01[base + p] - IMG_MEAN[c]) / IMG_STD[c];
+            }
+        }
+        out
+    };
+    let encode_frames = |chws_01: &[Vec<f32>]| -> Result<Vec<Vec<f32>>, String> {
+        let mut zs = Vec::with_capacity(chws_01.len());
+        for chunk in chws_01.chunks(32) {
+            let b = chunk.len();
+            let mut flat = Vec::with_capacity(b * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE);
+            for f in chunk {
+                flat.extend_from_slice(&norm_01_to_enc(f));
+            }
+            let x = Tensor::<4>::from_data(
+                TensorData::new(flat, [b, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE]),
+                &infer_device,
+            );
+            let z_t = vis_enc.forward(x);
+            let z_vec = z_t
+                .try_into_data()
+                .map_err(|e| format!("read z: {e}"))?
+                .try_to_vec::<f32>()
+                .map_err(|e| format!("vec z: {e}"))?;
+            for row in z_vec.as_chunks::<DEFAULT_CONCEPT_DIM>().0 {
+                zs.push(row.to_vec());
+            }
+        }
+        Ok(zs)
+    };
+
+    // Scripted action schedule mixing pauses (static), smooth turns, and forward motion.
+    let scripted_action = |ep: usize, step: usize| -> (f32, f32) {
+        let phase = (ep * 5 + step) % 10;
+        if phase == 0 || phase == 5 {
+            (0.0, 0.0)
+        } else if phase.is_multiple_of(3) {
+            (0.55, 0.45 * if ep.is_multiple_of(2) { 1.0 } else { -1.0 })
+        } else {
+            (0.85, 0.12 * ((step as f32 * 0.7 + ep as f32).sin()))
+        }
+    };
+
+    println!(
+        "=== M94: Generating train-only episodes: SimWorld2D::default_arena ({sim_episodes}x{horizon}) + PushBlockSim ({push_episodes}x{horizon}, seeds 0..{push_episodes}) ==="
+    );
+    // Keep episodes grouped for strict episode-level 90/10 train/val split.
+    struct EpData {
+        frames_01: Vec<Vec<f32>>,
+        zs: Vec<Vec<f32>>,
+    }
+    let mut all_eps: Vec<EpData> = Vec::with_capacity(sim_episodes + push_episodes);
+    for ep in 0..sim_episodes {
+        let mut world = SimWorld2D::default_arena();
+        let angle = (ep as f32) * (std::f32::consts::TAU / (sim_episodes.max(1) as f32));
+        world.reset_pose(
+            5.0 + 1.8 * angle.cos(),
+            5.0 + 1.8 * angle.sin(),
+            angle + 0.5,
+        );
+        let mut frames = Vec::with_capacity(horizon + 1);
+        if let Ok(f0) = world.render_egocentric_rgb() {
+            frames.push(enc_to_01(&rgb_frame_to_chw(&f0)));
+        }
+        for s in 0..horizon {
+            let (fwd, yaw) = scripted_action(ep, s);
+            let _ = world.step_axes(fwd, yaw, 0.0);
+            if let Ok(fk) = world.render_egocentric_rgb() {
+                frames.push(enc_to_01(&rgb_frame_to_chw(&fk)));
+            }
+        }
+        if frames.len() >= 2 {
+            let zs = encode_frames(&frames)?;
+            all_eps.push(EpData {
+                frames_01: frames,
+                zs,
+            });
+        }
+    }
+    for ep in 0..push_episodes {
+        // Strictly seed < 10_000 (eval uses 10_000..10_000+N).
+        let mut sim = PushBlockSim::new(ep as u64);
+        let mut frames = Vec::with_capacity(horizon + 1);
+        frames.push(enc_to_01(&rgb_frame_to_chw(&sim.render_rgb(VISION_INPUT_SIZE as u32))));
+        for s in 0..horizon {
+            let (fwd, yaw) = scripted_action(ep + 1000, s);
+            let _ = sim.step(fwd, yaw);
+            frames.push(enc_to_01(&rgb_frame_to_chw(&sim.render_rgb(VISION_INPUT_SIZE as u32))));
+        }
+        if frames.len() >= 2 {
+            let zs = encode_frames(&frames)?;
+            all_eps.push(EpData {
+                frames_01: frames,
+                zs,
+            });
+        }
+    }
+
+    let mut train_pairs: Vec<(usize, usize)> = Vec::new();
+    let mut val_pairs: Vec<(usize, usize)> = Vec::new();
+    for (ei, ep) in all_eps.iter().enumerate() {
+        let is_val = ei % 10 == 9;
+        for t in 0..(ep.frames_01.len() - 1) {
+            if is_val {
+                val_pairs.push((ei, t));
+            } else {
+                train_pairs.push((ei, t));
+            }
+        }
+    }
+    println!(
+        "Transitions: train={} | val={} (episode-disjoint 90/10 split)",
+        train_pairs.len(),
+        val_pairs.len()
+    );
+
+    // Keep base on autodiff device so grads flow through frozen UNet back to early LoRA adapters,
+    // while passing ONLY `GradientsParams::from_grads(grads, &lora)` to the optimizer.
+    let base_ref = RefGuidedImaginationRenderer::new(DEFAULT_CONCEPT_DIM, &train_device)
+        .load_checkpoint(&arm_c_ckpt)
+        .map_err(|e| format!("load arm_c ckpt: {e}"))?;
+    let base_ref_valid = base_ref.clone().valid().to_device(&infer_device);
+    let mut lora = MotionRegimeLoraBank::new(DEFAULT_CONCEPT_DIM, &train_device);
+    println!(
+        "MotionRegimeLoraBank: {} experts, {} params ({:.1} KiB FP32)",
+        lora.num_experts(),
+        lora.num_params(),
+        (lora.num_params() * 4) as f32 / 1024.0
+    );
+
+    let mut optim = AdamWConfig::new().with_weight_decay(1e-4_f32).init();
+    let steps_per_epoch = train_pairs.len().div_ceil(batch_size).max(1);
+    let total_steps = (epochs * steps_per_epoch).max(1);
+    let mut global_step = 0usize;
+    let mut best_val = f32::INFINITY;
+    let mut best_epoch = 0usize;
+    let mut order: Vec<usize> = (0..train_pairs.len()).collect();
+    let t_total = Instant::now();
+
+    let build_batch = |pairs: &[(usize, usize)], dev: &Device| -> (Tensor<4>, Tensor<4>, Tensor<2>, Tensor<2>) {
+        let b = pairs.len();
+        let px = 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        let mut prev_flat = Vec::with_capacity(b * px);
+        let mut next_flat = Vec::with_capacity(b * px);
+        let mut zp_flat = Vec::with_capacity(b * DEFAULT_CONCEPT_DIM);
+        let mut zn_flat = Vec::with_capacity(b * DEFAULT_CONCEPT_DIM);
+        for &(ei, t) in pairs {
+            prev_flat.extend_from_slice(&all_eps[ei].frames_01[t]);
+            next_flat.extend_from_slice(&all_eps[ei].frames_01[t + 1]);
+            zp_flat.extend_from_slice(&all_eps[ei].zs[t]);
+            zn_flat.extend_from_slice(&all_eps[ei].zs[t + 1]);
+        }
+        (
+            Tensor::<4>::from_data(TensorData::new(prev_flat, [b, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE]), dev),
+            Tensor::<4>::from_data(TensorData::new(next_flat, [b, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE]), dev),
+            Tensor::<2>::from_data(TensorData::new(zp_flat, [b, DEFAULT_CONCEPT_DIM]), dev),
+            Tensor::<2>::from_data(TensorData::new(zn_flat, [b, DEFAULT_CONCEPT_DIM]), dev),
+        )
+    };
+
+    for ep in 0..epochs {
+        let t_ep = Instant::now();
+        // Deterministic Fisher-Yates shuffle.
+        let mut s = 0x9494_0000_u64.wrapping_add(ep as u64 * 131);
+        for i in (1..order.len()).rev() {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let j = ((s >> 32) as usize) % (i + 1);
+            order.swap(i, j);
+        }
+
+        let mut train_sum = 0.0_f64;
+        let mut train_cnt = 0usize;
+        for chunk in order.chunks(batch_size) {
+            let batch_pairs: Vec<(usize, usize)> = chunk.iter().map(|&idx| train_pairs[idx]).collect();
+            let (prev_t, next_t, zp_t, zn_t) = build_batch(&batch_pairs, &train_device);
+            let progress = (global_step as f64) / (total_steps as f64);
+            let cur_lr = lr_min + 0.5 * (lr_max - lr_min) * (1.0 + (std::f64::consts::PI * progress).cos());
+            let loss = base_ref.rectified_flow_rollout_lora_loss(
+                prev_t,
+                next_t,
+                zp_t,
+                zn_t,
+                &lora,
+                p_drop,
+                ref_noise,
+                dynamic_weight,
+                global_step as u64,
+            );
+            let lv = loss.clone().into_scalar::<f32>();
+            if lv.is_finite() {
+                train_sum += lv as f64;
+                train_cnt += 1;
+            }
+            let grads = GradientsParams::from_grads(loss.backward(), &lora);
+            lora = optim.step(cur_lr, lora, grads);
+            global_step += 1;
+        }
+        let train_mean = if train_cnt > 0 { (train_sum / train_cnt as f64) as f32 } else { 0.0 };
+
+        // Validation loss (deterministic, non-autodiff, no ref dropout or noise).
+        let lora_valid = lora.clone().valid().to_device(&infer_device);
+        let mut val_sum = 0.0_f64;
+        let mut val_cnt = 0usize;
+        for (vi, chunk) in val_pairs.chunks(batch_size).enumerate() {
+            let (prev_t, next_t, zp_t, zn_t) = build_batch(chunk, &infer_device);
+            let loss = base_ref_valid.rectified_flow_rollout_lora_loss(
+                prev_t,
+                next_t,
+                zp_t,
+                zn_t,
+                &lora_valid,
+                0.0,
+                0.0,
+                dynamic_weight,
+                900_000 + vi as u64,
+            );
+            let lv = loss.into_scalar::<f32>();
+            if lv.is_finite() {
+                val_sum += lv as f64;
+                val_cnt += 1;
+            }
+        }
+        let val_mean = if val_cnt > 0 { (val_sum / val_cnt as f64) as f32 } else { train_mean };
+        let mut saved_tag = "";
+        if val_mean < best_val {
+            best_val = val_mean;
+            best_epoch = ep + 1;
+            lora.save_checkpoint(&out_ckpt)
+                .map_err(|e| format!("save lora ckpt: {e}"))?;
+            saved_tag = " *saved*";
+        }
+        let cur_lr = lr_min
+            + 0.5 * (lr_max - lr_min) * (1.0 + (std::f64::consts::PI * (global_step as f64 / total_steps as f64)).cos());
+        println!(
+            "Epoch {:2}/{:2} | lr={cur_lr:.2e} | train_loss={train_mean:.4} | val_loss={val_mean:.4} | {:.1}s{saved_tag}",
+            ep + 1,
+            epochs,
+            t_ep.elapsed().as_secs_f64()
+        );
+        let _ = std::io::stdout().flush();
+    }
+
+    let out_bytes = fs::metadata(&out_ckpt)
+        .map_err(|e| format!("lora metadata: {e}"))?
+        .len() as usize;
+    if out_bytes >= MOTION_LORA_MAX_BYTES {
+        return Err(format!(
+            "M94 GATE VIOLATION: LoRA size {out_bytes} bytes >= 1 MiB ({MOTION_LORA_MAX_BYTES})"
+        ));
+    }
+
+    let vis_bytes_after = fs::read(&vis_ckpt).map_err(|e| format!("re-read vis ckpt: {e}"))?;
+    let arm_c_bytes_after = fs::read(&arm_c_ckpt).map_err(|e| format!("re-read arm_c ckpt: {e}"))?;
+    if vis_bytes_before != vis_bytes_after || arm_c_bytes_before != arm_c_bytes_after {
+        return Err("INVARIANT VIOLATION: frozen vision_encoder or arm_c checkpoint changed!".to_string());
+    }
+
+    println!(
+        "Saved {} ({} bytes = {:.2} KiB < 1 MiB, best_epoch={best_epoch}, best_val={best_val:.4}) in {:.1}s | frozen_hashes_unchanged=true",
+        out_ckpt.display(),
+        out_bytes,
+        (out_bytes as f32) / 1024.0,
+        t_total.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
 
 /// `neuroaxis-cli train speaker [--epochs N] [--batch-size N] [--lr F] [--max-clips N] [--out <path>]` (`M79`).
 pub fn run_train_wernicke_cli(args: &[String]) -> Result<(), String> {

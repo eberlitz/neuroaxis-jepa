@@ -1273,6 +1273,22 @@ impl NeuroaxisDaemon {
                                     ref_ren,
                                     crate::imagination_renderer::VisualDetailBank::default(),
                                 );
+                                let lora_path = dir.join(format!(
+                                    "{}_{}d.bpk",
+                                    crate::imagination_renderer::MOTION_LORA_CKPT_BASENAME,
+                                    dim_imag
+                                ));
+                                if lora_path.is_file() {
+                                    if let Ok(lora) =
+                                        crate::imagination_renderer::MotionRegimeLoraBank::new(
+                                            dim_imag,
+                                            &infer_dev,
+                                        )
+                                        .load_checkpoint(&lora_path)
+                                    {
+                                        dec = dec.with_motion_lora(lora);
+                                    }
+                                }
                             }
                         }
                         reg.register(Box::new(dec));
