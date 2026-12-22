@@ -816,8 +816,8 @@ impl SleepPlasticityEngine {
             let mut cand = teacher_mod.clone().valid().to_device(&train_device).train();
             let mut optimizer = AdamWConfig::new()
                 .with_weight_decay(1e-4)
-                .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-                .init();
+                .init()
+                .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
 
             let n_steps = self.config.perceptual_steps.max(1);
             let mut loss_before = 0.0f32;
@@ -1261,8 +1261,8 @@ impl SleepPlasticityEngine {
         let mut cand = teacher_mod.clone().valid().to_device(&train_device).train();
         let mut optimizer = AdamWConfig::new()
             .with_weight_decay(1e-4)
-            .with_grad_clipping(Some(GradientClippingConfig::Norm(0.75)))
-            .init();
+            .init()
+            .with_grad_clipping(GradientClippingConfig::Norm(0.75).init());
 
         let steps = max_steps.clamp(3, 6);
         let micro_lr = (self.config.perceptual_lr * 0.5).min(0.004);
@@ -2034,8 +2034,8 @@ impl SleepPlasticityEngine {
         let mut cand = model.clone().valid().to_device(&train_device).train();
         let mut optimizer = AdamWConfig::new()
             .with_weight_decay(1e-4)
-            .with_grad_clipping(Some(GradientClippingConfig::Norm(0.5)))
-            .init();
+            .init()
+            .with_grad_clipping(GradientClippingConfig::Norm(0.5).init());
 
         let b_live = train_live_refs.len();
         let mut init_slots_flat = Vec::with_capacity(b_live * k * d);
@@ -2359,8 +2359,8 @@ impl SleepPlasticityEngine {
         let mut cand = policy.clone().valid().to_device(&train_device).train();
         let mut optimizer = AdamWConfig::new()
             .with_weight_decay(1e-4)
-            .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-            .init();
+            .init()
+            .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
 
         let mut loss_before = 0.0f32;
         let mut best_strict: Option<(ActiveInferencePolicy, f32, f32)> = None;

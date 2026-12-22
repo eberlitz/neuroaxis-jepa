@@ -1220,8 +1220,8 @@ pub fn train_contextual_text_encoder(
     let mut text_enc = ContextualTextEncoder::new(&ctx_cfg, &train_dev);
     let mut opt_text = AdamWConfig::new()
         .with_weight_decay(1e-4)
-        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-        .init();
+        .init()
+        .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
     let ce = CrossEntropyLossConfig::new().init(&train_dev);
     let tau = 14.0f32;
 
@@ -1530,8 +1530,8 @@ pub fn train_contextual_text_encoder(
     }
     let mut opt_vis = AdamWConfig::new()
         .with_weight_decay(1e-4)
-        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-        .init();
+        .init()
+        .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
 
     // Load frozen `DefinitionProjector` (`grounding_{dim}d.bpk`) for M28 visual object-grounding anchor.
     let ground_path = ckpt_dir.join(format!("grounding_{}d.bpk", cfg.dim));
@@ -2741,8 +2741,8 @@ pub fn train_contextual_text_long_context(
 
     let mut opt = AdamWConfig::new()
         .with_weight_decay(1.0e-4)
-        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-        .init();
+        .init()
+        .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
     let ce = CrossEntropyLossConfig::new().init(&train_dev);
     let tau = 14.0f32;
     let bs = cfg.batch_size.max(8);

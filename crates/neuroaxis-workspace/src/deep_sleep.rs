@@ -386,8 +386,8 @@ impl DeepSleepDistiller {
             .load_record(enc.into_record());
         let mut opt_enc = AdamWConfig::new()
             .with_weight_decay(1e-4)
-            .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-            .init();
+            .init()
+            .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
         let ce = CrossEntropyLossConfig::new().init(&train_dev);
 
         let mut proto_flat = Vec::with_capacity(5 * dim);
@@ -545,8 +545,8 @@ impl DeepSleepDistiller {
             .load_record(dec.into_record());
         let mut opt_dec = AdamWConfig::new()
             .with_weight_decay(1e-4)
-            .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-            .init();
+            .init()
+            .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
 
         if !speech_distill_samples.is_empty() {
             // Mix distilled samples with at least as many grounded base replay samples (`>= 50%`).

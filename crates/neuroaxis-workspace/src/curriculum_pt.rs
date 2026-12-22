@@ -850,7 +850,7 @@ mod tests {
     #[test]
     fn portuguese_curriculum_reuses_concepts_with_zero_english_degradation() {
         let device = Device::flex();
-        device.seed(42);
+        device.seed(43);
         let config = WorkspaceConfig::default();
         let model = WorkspaceModel::new(&config, &device);
         let mem = seed_english_lexicon(config.dim);

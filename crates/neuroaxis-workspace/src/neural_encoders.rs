@@ -1936,8 +1936,8 @@ pub fn train_vision_encoder(
     let mut model = model.valid().to_device(&train_device).train();
     let mut opt = AdamWConfig::new()
         .with_weight_decay(cfg.weight_decay)
-        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-        .init();
+        .init()
+        .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
     let ce = CrossEntropyLossConfig::new().init(&train_device);
 
     let mut order: Vec<usize> = (0..train_samples.len()).collect();
@@ -2165,8 +2165,8 @@ pub fn train_audio_encoder(
     let mut model = model.valid().to_device(&train_device).train();
     let mut opt = AdamWConfig::new()
         .with_weight_decay(cfg.weight_decay)
-        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-        .init();
+        .init()
+        .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
     let ce = CrossEntropyLossConfig::new().init(&train_device);
 
     let mut c_flat = Vec::with_capacity(num_classes * dim);
@@ -2570,16 +2570,16 @@ pub fn coalign_multimodal_encoders(
 
     let mut opt_vis = AdamWConfig::new()
         .with_weight_decay(cfg.weight_decay)
-        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-        .init();
+        .init()
+        .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
     let mut opt_aud = AdamWConfig::new()
         .with_weight_decay(cfg.weight_decay)
-        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-        .init();
+        .init()
+        .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
     let mut opt_def = AdamWConfig::new()
         .with_weight_decay(cfg.weight_decay)
-        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-        .init();
+        .init()
+        .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
     let ce = CrossEntropyLossConfig::new().init(&train_device);
 
     let mut coco_order: Vec<usize> = (0..coco_train.len()).collect();
@@ -3943,8 +3943,8 @@ pub fn train_vision_encoder_u8(
     let mut model = model.valid().to_device(&train_device).train();
     let mut opt = AdamWConfig::new()
         .with_weight_decay(cfg.weight_decay.max(3e-4))
-        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-        .init();
+        .init()
+        .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
     let ce = CrossEntropyLossConfig::new().init(&train_device);
 
     let mut order: Vec<usize> = (0..train_samples.len()).collect();
@@ -4167,8 +4167,8 @@ pub fn train_audio_encoder_joint(
     let mut model = model.valid().to_device(&train_device).train();
     let mut opt = AdamWConfig::new()
         .with_weight_decay(cfg.weight_decay.max(5e-4))
-        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-        .init();
+        .init()
+        .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
 
     let mut esc_c_flat = Vec::with_capacity(esc_num_classes * dim);
     for emb in &all_class_text_embs[..esc_num_classes] {
@@ -4505,8 +4505,8 @@ pub fn pretrain_audio_encoder_fsd50k_ssl(
     let mut model = model.valid().to_device(&train_device).train();
     let mut opt = AdamWConfig::new()
         .with_weight_decay(5e-4)
-        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-        .init();
+        .init()
+        .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
     let mut order: Vec<usize> = (0..mels.len()).collect();
     let mut rng = 0x84f5_d50b_2026_1220u64;
     let bs = batch_size.clamp(8, mels.len());
@@ -4801,16 +4801,16 @@ pub fn coalign_multimodal_encoders_m28(
 
     let mut opt_vis = AdamWConfig::new()
         .with_weight_decay(cfg.weight_decay)
-        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-        .init();
+        .init()
+        .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
     let mut opt_aud = AdamWConfig::new()
         .with_weight_decay(cfg.weight_decay)
-        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-        .init();
+        .init()
+        .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
     let mut opt_def = AdamWConfig::new()
         .with_weight_decay(cfg.weight_decay)
-        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-        .init();
+        .init()
+        .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
     let ce = CrossEntropyLossConfig::new().init(&train_device);
 
     let mut esc_order: Vec<usize> = (0..esc_train.len()).collect();
@@ -5163,7 +5163,7 @@ mod tests {
         }
 
         let vis_cfg = EncoderTrainConfig {
-            epochs: 28,
+            epochs: 44,
             batch_size: 6,
             max_lr: 6e-3,
             min_lr: 8e-4,

@@ -25,7 +25,7 @@ thiserror = "2.0"
 flate2 = "1.1"
 tar = "0.4"
 ureq = "3.6"
-burn = { version = "0.22.1", features = ["wgpu", "fusion", "autodiff", "flex"] }
+burn = { version = "0.23.0-pre.4", features = ["wgpu", "fusion", "autodiff", "flex"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 egui = { version = "0.37.0", default-features = false, features = ["default_fonts"] }
 eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "wayland", "wgpu", "x11"] }

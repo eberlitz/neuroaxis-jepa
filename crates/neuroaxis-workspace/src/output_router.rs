@@ -698,8 +698,8 @@ pub fn train_output_router(
 ) -> Result<(OutputRouterModule, Vec<RouterEpochReport>), WorkspaceError> {
     let mut optim = AdamWConfig::new()
         .with_weight_decay(cfg.weight_decay)
-        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-        .init();
+        .init()
+        .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
 
     let d = module.dim;
     let bs = cfg.batch_size.max(1);

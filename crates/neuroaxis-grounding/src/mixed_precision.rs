@@ -765,6 +765,7 @@ impl BatchedHybridOptimizer {
                 let coef = (*max_norm / norms.add_scalar(f32::MIN_POSITIVE)).clamp_max(1.0);
                 grad_f32.mul(coef)
             }
+            Some(other) => other.clip_gradient(grad_f32),
         }
     }
 
