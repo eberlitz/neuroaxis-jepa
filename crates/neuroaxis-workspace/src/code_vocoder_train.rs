@@ -248,6 +248,7 @@ fn finalize_code_batch_masks(mask_w: &[f32], tgt_i32: &[i32]) -> CodeBatchMasks 
     }
 }
 
+#[derive(Clone)]
 pub struct RawCodeDoc {
     pub lang_id: String,
     pub goal: String,
@@ -1016,17 +1017,19 @@ fn build_expr_body_sample(
     let body_ids = bpe.encode_with_copy_spans(body, &doc.symbols);
     let tail_ids = bpe.encode_with_copy_spans(tail, &doc.symbols);
 
-    if head_ids.len() < 14 || body_ids.is_empty() || body_ids.len() > EXPR_BODY_CANVAS_LEN {
+    if head_ids.is_empty() || body_ids.is_empty() || body_ids.len() > EXPR_BODY_CANVAS_LEN {
         return None;
     }
 
-    let blk_head_start = head_ids.len() - 14;
+    let keep = head_ids.len().min(14);
+    let blk_head_start = head_ids.len() - keep;
+    let pad_in_blk = 14 - keep;
     let pref_src = &head_ids[blk_head_start.saturating_sub(16)..blk_head_start];
     let mut prefix = vec![BPE_PAD_ID; 16 - pref_src.len()];
     prefix.extend_from_slice(pref_src);
 
     let mut target_block = [BPE_PAD_ID; VOCODER_BLOCK_SIZE];
-    target_block[..14].copy_from_slice(&head_ids[blk_head_start..]);
+    target_block[pad_in_blk..14].copy_from_slice(&head_ids[blk_head_start..]);
     for (k, &tok) in body_ids.iter().enumerate() {
         target_block[14 + k] = tok;
     }
@@ -2046,7 +2049,7 @@ struct FlexCodeSample {
 /// `ExprBody` AST canvas replay trainer on strictly permissive code (`zero GFDL-1.2`).
 fn train_code_vocoder_permissive_streaming(
     memory: &AssociativeMemory,
-    workspace_root: &Path,
+    _workspace_root: &Path,
     ckpt_dir: &Path,
     perm_dir: &Path,
     cfg: &CodeVocoderTrainConfig,
@@ -2076,21 +2079,26 @@ fn train_code_vocoder_permissive_streaming(
     let ckpt_path = out_dir.join(format!("code_vocoder_{}d.bpk", cfg.dim));
     let can_warm_start = cfg.warm_start && bpe_path.is_file() && ckpt_path.is_file();
 
-    // 1. Prepare permissive replay pool (`ExprBody` 32-tok canvases + diverse free multi-block docs).
-    let mut replay_expr_docs = harvest_local_code_shards(workspace_root);
-    replay_expr_docs.extend(build_procedural_code_docs(
-        cfg.num_procedural_samples.min(10_000),
-        cfg.seed,
-    ));
-    replay_expr_docs.extend(crate::code_vocoder_polyglot::build_polyglot_procedural_docs(
-        cfg.polyglot_samples_per_lang.min(2_000),
-        cfg.seed,
+    // 1. Prepare balanced permissive replay pool (`ExprBody` 32-tok canvases + 12-family free multi-block docs).
+    let mut replay_expr_docs = build_procedural_code_docs(6_000, cfg.seed);
+    let poly_expr = crate::code_vocoder_polyglot::build_polyglot_procedural_docs(
+        3_000,
+        cfg.seed ^ 0x115A_0007,
         &dedup,
-    ));
+    );
+    // Add 2 extra copies of Go `ExprBody` docs so Go `ExprBody` isn't drowned out by Go's 12k Stack docs.
+    let go_expr_extra: Vec<RawCodeDoc> = poly_expr
+        .iter()
+        .filter(|d| d.lang_id == "go")
+        .cloned()
+        .collect();
+    replay_expr_docs.extend(poly_expr);
+    replay_expr_docs.extend(go_expr_extra.clone());
+    replay_expr_docs.extend(go_expr_extra);
     deterministic_shuffle(&mut replay_expr_docs, cfg.seed ^ 0x115E_0001);
 
     let free_poly_docs = crate::code_vocoder_polyglot::build_polyglot_free_multiblock_docs(
-        500,
+        2_000,
         cfg.seed ^ 0x115F_0002,
         &dedup,
     );
@@ -2284,7 +2292,7 @@ fn train_code_vocoder_permissive_streaming(
 
     let bs = cfg.batch_size.max(8);
     let per_lang_cap = (cfg.chunk_docs / crate::code_vocoder_polyglot::M85_LANGUAGES.len()).max(200);
-    let max_chunks = 20usize;
+    let max_chunks = if can_warm_start { 5usize } else { 16usize };
     let mut total_tokens_seen = 0usize;
     let mut total_blocks = 0usize;
     let mut copy_annotated_blocks = 0usize;
@@ -2466,8 +2474,15 @@ fn train_code_vocoder_permissive_streaming(
         let mut buckets: std::collections::BTreeMap<(usize, usize), Vec<(u8, FlexCodeSample)>> =
             std::collections::BTreeMap::new();
 
-        // A. Streamed permissive real code blocks (B = free_blk).
+        // A. Streamed permissive real complete-function blocks (B = free_blk).
+        //    Cap real Stack blocks so each chunk stays balanced: ~40% real Stack, ~35% diverse
+        //    multi-block procedural, ~25% equal-per-language 32-tok `ExprBody` + return-type replay.
+        let mut stack_blocks_added = 0usize;
+        let max_stack_blocks = (chunk_docs.len() * 4).max(bs * 16);
         for (di, doc) in chunk_docs.iter().enumerate() {
+            if stack_blocks_added >= max_stack_blocks {
+                break;
+            }
             let mut ids = bpe.encode_with_copy_spans(&doc.code, &doc.symbols);
             ids.push(BPE_EOS_ID);
             ids.truncate(voc_cfg.max_seq_len);
@@ -2491,13 +2506,18 @@ fn train_code_vocoder_permissive_streaming(
                         copy_keys_idx: ch_cidx[di],
                     },
                 ));
+                stack_blocks_added += 1;
             }
         }
 
-        // B. Diverse permissive multi-block procedural docs (B = free_blk).
-        let poly_take = (chunk_docs.len() / 5).min(free_poly_docs.len());
-        let poly_off = (chunk_idx * poly_take) % free_poly_docs.len().max(1);
-        for k in 0..poly_take {
+        // B. Diverse 12-family permissive multi-block procedural docs (B = free_blk, ~35% of blocks).
+        let poly_target_blocks = (stack_blocks_added * 7) / 8;
+        let mut poly_blocks_added = 0usize;
+        let poly_off = (chunk_idx * 997) % free_poly_docs.len().max(1);
+        for k in 0..free_poly_docs.len() {
+            if poly_blocks_added >= poly_target_blocks {
+                break;
+            }
             let di = (poly_off + k) % free_poly_docs.len();
             let doc = &free_poly_docs[di];
             let mut ids = bpe.encode_with_copy_spans(&doc.code, &doc.symbols);
@@ -2520,13 +2540,22 @@ fn train_code_vocoder_permissive_streaming(
                         copy_keys_idx: poly_cidx[di],
                     },
                 ));
+                poly_blocks_added += 1;
             }
         }
 
-        // C. 32-token `ExprBody` + Rust return-type AST canvas replay (`demo code-synth` + `bench m85`).
-        let expr_take = (chunk_docs.len() / 2).min(replay_expr_docs.len());
-        let expr_off = (chunk_idx * expr_take) % replay_expr_docs.len().max(1);
-        for k in 0..expr_take {
+        // C. Balanced 32-token `ExprBody` + Rust return-type AST canvas replay (~25%, or ~35% on warm-start polish).
+        let expr_target_blocks = if can_warm_start {
+            ((stack_blocks_added + poly_blocks_added) / 2).max(bs * 16)
+        } else {
+            ((stack_blocks_added + poly_blocks_added) / 3).max(bs * 16)
+        };
+        let mut expr_blocks_added = 0usize;
+        let expr_off = (chunk_idx * 1733) % replay_expr_docs.len().max(1);
+        for k in 0..replay_expr_docs.len() {
+            if expr_blocks_added >= expr_target_blocks {
+                break;
+            }
             let di = (expr_off + k) % replay_expr_docs.len();
             let doc = &replay_expr_docs[di];
             if let Some((_, s)) = build_expr_body_sample(&bpe, doc, di, expr_cidx[di]) {
@@ -2542,6 +2571,7 @@ fn train_code_vocoder_permissive_streaming(
                         copy_keys_idx: s.copy_keys_idx,
                     },
                 ));
+                expr_blocks_added += 1;
             }
             if di.is_multiple_of(3) && doc.code.starts_with("pub fn ") {
                 if let Some((_, s)) = build_rust_return_type_sample(&bpe, doc, di, expr_cidx[di]) {
@@ -2556,6 +2586,7 @@ fn train_code_vocoder_permissive_streaming(
                             copy_keys_idx: s.copy_keys_idx,
                         },
                     ));
+                    expr_blocks_added += 1;
                 }
             }
         }

@@ -321,10 +321,15 @@ impl ByteBpeTokenizer {
             .collect();
         order.sort_by(|&a, &b| copy_spans[b].len().cmp(&copy_spans[a].len()).then_with(|| a.cmp(&b)));
 
+        let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let text_bytes = text.as_bytes();
         let mut matches: Vec<(usize, usize, usize)> = Vec::new(); // (start, end, slot_idx)
         let mut occupied = vec![false; text.len()];
         for slot_idx in order {
             let needle = &copy_spans[slot_idx];
+            let n_bytes = needle.as_bytes();
+            let starts_ident = n_bytes.first().is_some_and(|&b| is_ident_byte(b));
+            let ends_ident = n_bytes.last().is_some_and(|&b| is_ident_byte(b));
             let mut search_from = 0usize;
             while search_from < text.len() {
                 let Some(rel) = text[search_from..].find(needle.as_str()) else {
@@ -332,13 +337,17 @@ impl ByteBpeTokenizer {
                 };
                 let s = search_from + rel;
                 let e = s + needle.len();
-                if !occupied[s..e].iter().any(|&x| x) {
+                let left_ok = !starts_ident || s == 0 || !is_ident_byte(text_bytes[s - 1]);
+                let right_ok = !ends_ident || e == text_bytes.len() || !is_ident_byte(text_bytes[e]);
+                if left_ok && right_ok && !occupied[s..e].iter().any(|&x| x) {
                     for flag in &mut occupied[s..e] {
                         *flag = true;
                     }
                     matches.push((s, e, slot_idx));
+                    search_from = e.max(s + 1);
+                } else {
+                    search_from = s + 1;
                 }
-                search_from = e.max(s + 1);
             }
         }
         if matches.is_empty() {
@@ -535,5 +544,19 @@ mod tests {
         let ids = tok.encode(sample);
         assert_eq!(tok.decode(&ids), sample);
         assert!(ids.len() < sample.len(), "BPE should compress repeated EN/PT prose");
+    }
+
+    #[test]
+    fn m115_copy_spans_respect_identifier_boundaries() {
+        let tok = ByteBpeTokenizer::train_from_texts(
+            &["package main\nfunc f(p int) int { return p }\n".repeat(10)],
+            512,
+        );
+        let src = "package main\nfunc f(p int) int { return p }";
+        let syms = vec!["p".to_string()];
+        let ids = tok.encode_with_copy_spans(src, &syms);
+        let copy_hits = ids.iter().filter(|&&id| id == BPE_COPY_BASE_ID).count();
+        assert_eq!(copy_hits, 2, "must replace only standalone `p` params, never `package`: {ids:?}");
+        assert_eq!(tok.decode_with_copy_spans(&ids, &syms), src);
     }
 }

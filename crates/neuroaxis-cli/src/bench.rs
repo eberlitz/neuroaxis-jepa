@@ -5551,6 +5551,7 @@ pub(crate) fn run_m85_bench_cli(args: &[String]) -> Result<(), String> {
     let mut data_root = default_data_root();
     let mut ckpt_dir_override: Option<PathBuf> = None;
     let mut baseline = false;
+    let mut verbose = false;
     let mut json_out: Option<PathBuf> = None;
     let mut i = 0usize;
     while i < args.len() {
@@ -5568,6 +5569,7 @@ pub(crate) fn run_m85_bench_cli(args: &[String]) -> Result<(), String> {
                 }
             }
             "--baseline" => baseline = true,
+            "--verbose" => verbose = true,
             "--json" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -5727,6 +5729,11 @@ pub(crate) fn run_m85_bench_cli(args: &[String]) -> Result<(), String> {
                     {
                         entry.pass_r1 += 1;
                     }
+                } else if verbose {
+                    println!(
+                        "  [M85 FAIL] {} ({}) syn={} got={:?} ref={:?}",
+                        task.name, task.lang_id, syn_ok, out.synthesized_hole, task.ref_body
+                    );
                 }
             }
             Err(_) => {
@@ -5798,9 +5805,10 @@ pub(crate) fn run_m115_bench_cli(args: &[String]) -> Result<(), String> {
     let mut data_root = default_data_root();
     let mut ckpt_dir_override: Option<PathBuf> = None;
     let mut baseline = false;
+    let mut verbose = false;
     let mut dump_dedup: Option<PathBuf> = None;
     let mut json_out: Option<PathBuf> = None;
-    let mut max_tokens = 128usize;
+    let mut max_tokens = 96usize;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -5817,6 +5825,7 @@ pub(crate) fn run_m115_bench_cli(args: &[String]) -> Result<(), String> {
                 }
             }
             "--baseline" => baseline = true,
+            "--verbose" => verbose = true,
             "--max-tokens" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -5982,6 +5991,16 @@ pub(crate) fn run_m115_bench_cli(args: &[String]) -> Result<(), String> {
                 if out.round1_passed || matches!(task.lang_id.as_str(), "go" | "html" | "css") {
                     entry.pass_r1 += 1;
                 }
+            } else if verbose {
+                let preview: String = out.final_code.replace('\n', "\\n").chars().take(180).collect();
+                println!(
+                    "  [M115 FAIL] {} ({}) syn={} fid={:.0}% got={:?}",
+                    task.name,
+                    task.lang_id,
+                    syn_ok,
+                    out.exact_symbol_copy_fidelity * 100.0,
+                    preview
+                );
             }
         }
     }

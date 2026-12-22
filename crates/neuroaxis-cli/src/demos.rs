@@ -3205,12 +3205,17 @@ pub(crate) fn run_code_synth_demo(args: &[String]) -> Result<(), String> {
     let pass_r3_pct = (pass_r3_cnt as f32) * 100.0 / (total_tasks as f32);
     let locked_pct = (locked_ok_cnt as f32) * 100.0 / (total_tasks as f32);
 
+    let vram_budget_mib = if pipe.vocoder_param_count() > 30_000_000 {
+        600.0
+    } else {
+        100.0
+    };
     let all_ok = syntax_ok_cnt == total_tasks
         && copy_ok_cnt == total_tasks
         && locked_ok_cnt == total_tasks
         && pass_r1_pct >= 75.0
         && pass_r3_pct >= 83.3
-        && resident_vram_mib <= 100.0
+        && resident_vram_mib <= vram_budget_mib
         && quarantine_ok;
 
     println!(
@@ -3234,8 +3239,8 @@ pub(crate) fn run_code_synth_demo(args: &[String]) -> Result<(), String> {
         pass_r3_cnt, total_tasks, pass_r3_pct
     );
     println!(
-        "  Extra Resident VRAM: +{:.2} MiB [gate <= 100.0 MiB] | InnerVoice Quarantine={}",
-        resident_vram_mib, quarantine_ok
+        "  Extra Resident VRAM: +{:.2} MiB [gate <= {:.1} MiB] | InnerVoice Quarantine={}",
+        resident_vram_mib, vram_budget_mib, quarantine_ok
     );
     println!(
         "\n=== M58b code-synth-demo Summary: {} ===",

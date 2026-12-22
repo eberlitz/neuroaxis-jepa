@@ -103,6 +103,8 @@ pub struct SandboxedVerifyResult {
     pub syntax_valid: bool,
     pub compiled: bool,
     pub tests_passed: bool,
+    #[serde(default)]
+    pub toolchain_unavailable: bool,
     pub stderr: String,
     pub stdout: String,
 }
@@ -198,6 +200,7 @@ impl SandboxedCodeVerifier {
                 syntax_valid: false,
                 compiled: false,
                 tests_passed: false,
+                toolchain_unavailable: false,
                 stderr: format!("unknown language spec '{lang_id}'"),
                 stdout: String::new(),
             };
@@ -222,6 +225,7 @@ impl SandboxedCodeVerifier {
                 syntax_valid,
                 compiled: syntax_valid,
                 tests_passed: syntax_valid,
+                toolchain_unavailable: false,
                 stderr: syntax_res.err().unwrap_or_default(),
                 stdout: String::new(),
             };
@@ -252,6 +256,7 @@ impl SandboxedCodeVerifier {
                 syntax_valid,
                 compiled: false,
                 tests_passed: false,
+                toolchain_unavailable: false,
                 stderr: format!("write temp {ext} failed: {e}"),
                 stdout: String::new(),
             };
@@ -278,6 +283,7 @@ impl SandboxedCodeVerifier {
                     syntax_valid,
                     compiled: false,
                     tests_passed: false,
+                    toolchain_unavailable: false,
                     stderr: comp.rejection_reason.unwrap_or(comp.stderr),
                     stdout: comp.stdout,
                 };
@@ -288,6 +294,7 @@ impl SandboxedCodeVerifier {
                     syntax_valid,
                     compiled: false,
                     tests_passed: false,
+                    toolchain_unavailable: comp.exit_code.is_none(),
                     stderr: comp.stderr,
                     stdout: comp.stdout,
                 };
@@ -302,6 +309,7 @@ impl SandboxedCodeVerifier {
                             syntax_valid,
                             compiled: true,
                             tests_passed: out.status.code() == Some(0),
+                            toolchain_unavailable: false,
                             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
                             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
                         },
@@ -309,6 +317,7 @@ impl SandboxedCodeVerifier {
                             syntax_valid,
                             compiled: true,
                             tests_passed: false,
+                            toolchain_unavailable: true,
                             stderr: e.to_string(),
                             stdout: String::new(),
                         },
@@ -324,6 +333,7 @@ impl SandboxedCodeVerifier {
                     syntax_valid,
                     compiled: true,
                     tests_passed: res.allowed && res.exit_code == Some(0),
+                    toolchain_unavailable: res.allowed && res.exit_code.is_none(),
                     stderr: res.rejection_reason.unwrap_or(res.stderr),
                     stdout: res.stdout,
                 };
@@ -334,6 +344,7 @@ impl SandboxedCodeVerifier {
                 syntax_valid,
                 compiled: true,
                 tests_passed: true,
+                toolchain_unavailable: false,
                 stderr: comp.stderr,
                 stdout: comp.stdout,
             };
@@ -351,6 +362,7 @@ impl SandboxedCodeVerifier {
                     syntax_valid,
                     compiled: false,
                     tests_passed: false,
+                    toolchain_unavailable: false,
                     stderr: res.rejection_reason.unwrap_or(res.stderr),
                     stdout: res.stdout,
                 };
@@ -365,6 +377,7 @@ impl SandboxedCodeVerifier {
                 syntax_valid: syntax_valid && compiled,
                 compiled,
                 tests_passed: ok,
+                toolchain_unavailable: res.exit_code.is_none(),
                 stderr: res.stderr,
                 stdout: res.stdout,
             };
@@ -375,6 +388,7 @@ impl SandboxedCodeVerifier {
             syntax_valid,
             compiled: false,
             tests_passed: false,
+            toolchain_unavailable: false,
             stderr: "no compile_cmd or run_cmd configured".to_string(),
             stdout: String::new(),
         }
@@ -605,6 +619,10 @@ impl CodeVocoderPipeline {
 
     pub fn verifier(&self) -> &SandboxedCodeVerifier {
         &self.verifier
+    }
+
+    pub fn vocoder_param_count(&self) -> usize {
+        self.vocoder.param_count()
     }
 
     /// Queues a code synthesis task to be executed when `OutputRouterModule` routes a non-idle
@@ -897,10 +915,12 @@ impl CodeVocoderPipeline {
             free_cfg.min_blocks = 1.min(target_blocks);
             free_cfg.denoise_steps = free_cfg.denoise_steps.max(8);
             free_cfg.remask_passes = free_cfg.remask_passes.max(2);
-            free_cfg.remask_conf_threshold = 0.55;
+            free_cfg.remask_conf_threshold = 0.45;
             free_cfg.remask_allow_unemitted_copy = true;
+            free_cfg.allow_copy_reuse = true;
+            free_cfg.repetition_penalty = 1.0;
             free_cfg.cfg_scale = if use_cfg {
-                if round == 0 { 1.5 } else { 1.25 }
+                if round == 0 { 0.75 } else { 0.50 }
             } else {
                 0.0
             };
@@ -925,15 +945,19 @@ impl CodeVocoderPipeline {
                 .map_err(|e| WorkspaceError::Store(e.to_string()))?;
             total_ms += res.total_ms;
             total_blocks += res.blocks_generated.max(1);
-            let mut candidate = res.text.trim().to_string();
+            let mut candidate = trim_trailing_after_balanced_close(&spec.id, res.text.trim());
             let mut copy_cnt = res.copy_hits;
 
             // M86 localized proposal remasking pass on tree-sitter invalid spans.
+            // Uses unconstrained vocab (`None`) + `ProposalValidator` (NEVER arithmetic-only
+            // `ExprBody` masks) and accepts a repair ONLY if it is valid or strictly reduces
+            // the number of `tree-sitter` error spans.
             let mut proposal_ok = true;
             if let Some(val) = self.proposal_validator.as_deref() {
                 if let Ok(spans) = val.validate_proposal(&spec.id, &candidate) {
                     if !spans.is_empty() {
                         proposal_ok = false;
+                        let orig_err_cnt = spans.len();
                         let byte_pos = spans[0].start_byte.min(candidate.len());
                         let span_line = candidate.as_bytes()[..byte_pos]
                             .iter()
@@ -950,6 +974,7 @@ impl CodeVocoderPipeline {
                             ast_blk,
                             16,
                         ) {
+                            let empty_allowed = vec![None; auto.template.allowed_per_pos.len()];
                             let mut repair_cfg = free_cfg.clone();
                             repair_cfg.cfg_scale = 0.0;
                             repair_cfg.temperature = 0.0;
@@ -959,7 +984,7 @@ impl CodeVocoderPipeline {
                                 &auto.template.prefix_ids,
                                 &auto.template.template_block,
                                 &auto.template.hole_mask,
-                                &auto.template.allowed_per_pos,
+                                &empty_allowed,
                                 &[],
                                 &[],
                                 &cur_slots,
@@ -976,13 +1001,21 @@ impl CodeVocoderPipeline {
                                 total_ms += rep.total_ms;
                                 total_proposal_remask_rounds += rep.proposal_remask_rounds_used;
                                 total_proposal_remasked_tokens += rep.proposal_remasked_tokens;
-                                copy_cnt = copy_cnt.max(rep.copy_hits);
-                                let repaired =
-                                    materialize_full_code(&self.bpe, &auto.template, &rep.token_ids);
-                                if !repaired.trim().is_empty() {
-                                    candidate = repaired.trim().to_string();
+                                let repaired = trim_trailing_after_balanced_close(
+                                    &spec.id,
+                                    materialize_full_code(&self.bpe, &auto.template, &rep.token_ids).trim(),
+                                );
+                                if !repaired.is_empty() {
+                                    let new_err_cnt = val
+                                        .validate_proposal(&spec.id, &repaired)
+                                        .map(|s| s.len())
+                                        .unwrap_or(usize::MAX);
+                                    if rep.proposal_valid || new_err_cnt < orig_err_cnt {
+                                        candidate = repaired;
+                                        copy_cnt = copy_cnt.max(rep.copy_hits);
+                                        proposal_ok = rep.proposal_valid || new_err_cnt == 0;
+                                    }
                                 }
-                                proposal_ok = rep.proposal_valid;
                             }
                         }
                     }
@@ -1008,6 +1041,7 @@ impl CodeVocoderPipeline {
                         ast_blk,
                         16,
                     ) {
+                        let empty_allowed = vec![None; auto.template.allowed_per_pos.len()];
                         let mut repair_cfg = free_cfg.clone();
                         repair_cfg.cfg_scale = 0.0;
                         repair_cfg.temperature = 0.0;
@@ -1016,7 +1050,7 @@ impl CodeVocoderPipeline {
                             &auto.template.prefix_ids,
                             &auto.template.template_block,
                             &auto.template.hole_mask,
-                            &auto.template.allowed_per_pos,
+                            &empty_allowed,
                             &[],
                             &[],
                             &cur_slots,
@@ -1030,15 +1064,17 @@ impl CodeVocoderPipeline {
                             self.proposal_validator.as_deref(),
                             &self.device,
                         ) {
-                            let repaired =
-                                materialize_full_code(&self.bpe, &auto.template, &rep.token_ids);
+                            let repaired = trim_trailing_after_balanced_close(
+                                &spec.id,
+                                materialize_full_code(&self.bpe, &auto.template, &rep.token_ids).trim(),
+                            );
                             let ver2 =
                                 self.verifier.verify_with_spec(&spec, &repaired, test_harness);
                             total_ms += rep.total_ms;
                             total_proposal_remask_rounds += rep.proposal_remask_rounds_used;
                             total_proposal_remasked_tokens += rep.proposal_remasked_tokens;
                             if ver2.tests_passed || (!ver.syntax_valid && ver2.syntax_valid) {
-                                candidate = repaired.trim().to_string();
+                                candidate = repaired;
                                 ver = ver2;
                                 copy_cnt = copy_cnt.max(rep.copy_hits);
                                 proposal_ok = ver.syntax_valid;
@@ -1076,6 +1112,12 @@ impl CodeVocoderPipeline {
                     round1_passed = true;
                 }
                 self.stats.syntheses_passed = self.stats.syntheses_passed.saturating_add(1);
+                break;
+            }
+
+            if ver.syntax_valid && ver.toolchain_unavailable {
+                // Host lacks this language's toolchain binary (parse/oracle fallback):
+                // keep the syntax-valid Round-1 proposal instead of banning it and forcing garbage retries.
                 break;
             }
             self.stats.total_repair_rounds = self.stats.total_repair_rounds.saturating_add(1);
@@ -1293,6 +1335,12 @@ impl CodeVocoderPipeline {
                 break;
             }
 
+            if ver.syntax_valid && ver.toolchain_unavailable {
+                // Host lacks this language's toolchain binary (parse/oracle fallback):
+                // keep the syntax-valid Round-1 proposal instead of banning it and forcing garbage retries.
+                break;
+            }
+
             // Record failed hole assignment & route compiler diagnostic surprise back into JEPA-2.
             let failed_tuple: Vec<u16> = tmpl
                 .hole_positions
@@ -1364,6 +1412,61 @@ impl CodeVocoderPipeline {
         self.last_outcome = Some(outcome.clone());
         Ok(outcome)
     }
+}
+
+/// Conservatively trims trailing unbalanced garbage appended after the last balanced top-level
+/// closing `}` on brace languages (`M115`). Never truncates valid multi-function helper+caller code.
+fn trim_trailing_after_balanced_close(lang_id: &str, code: &str) -> String {
+    if !matches!(lang_id, "rust" | "go" | "typescript" | "javascript" | "css") {
+        return code.to_string();
+    }
+    let bytes = code.as_bytes();
+    let mut depth = 0isize;
+    let mut started = false;
+    let mut in_str: Option<u8> = None;
+    let mut last_top_close: Option<usize> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_str {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_str = None;
+            }
+        } else {
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            match b {
+                b'"' | b'\'' | b'`' => in_str = Some(b),
+                b'{' => {
+                    depth += 1;
+                    started = true;
+                }
+                b'}' if started && depth > 0 => {
+                    depth -= 1;
+                    if depth == 0 {
+                        last_top_close = Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if let Some(end_idx) = last_top_close {
+        let tail = code[end_idx + 1..].trim();
+        if !tail.is_empty() && depth != 0 {
+            return code[..=end_idx].trim_end().to_string();
+        }
+    }
+    code.to_string()
 }
 
 impl RoutedDecoder for CodeVocoderPipeline {
@@ -1513,6 +1616,12 @@ impl RoutedDecoder for CodeVocoderPipeline {
                     round1_passed = true;
                 }
                 self.stats.syntheses_passed = self.stats.syntheses_passed.saturating_add(1);
+                break;
+            }
+
+            if ver.syntax_valid && ver.toolchain_unavailable {
+                // Host lacks this language's toolchain binary (parse/oracle fallback):
+                // keep the syntax-valid Round-1 proposal instead of banning it and forcing garbage retries.
                 break;
             }
             let failed_tuple: Vec<u16> = tmpl
@@ -1891,5 +2000,44 @@ mod tests {
             .expect("32-tok canvas inpaint on B=8 model");
         assert!(inp_res.all_finite);
         assert!(inp_res.token_ids.len() <= 32);
+    }
+
+    #[test]
+    fn m115_missing_toolchain_sets_unavailable_without_banning() {
+        let spec = CodeLangSpec {
+            id: "fakego".to_string(),
+            aliases: vec![],
+            file_ext: ".go".to_string(),
+            line_comment: "//".to_string(),
+            block_delims: ("{".to_string(), "}".to_string()),
+            hole_marker_style: "/*HOLE:{kind}*/".to_string(),
+            compile_cmd: None,
+            run_cmd: Some(neuroaxis_grounding::ToolchainSpec {
+                program: "definitely_nonexistent_neuroaxis_toolchain_bin".to_string(),
+                args: vec!["{src}".to_string()],
+            }),
+            parse_only: false,
+            diag_regex_file_line_col: String::new(),
+            diag_scan_reverse: false,
+            test_harness_template: String::new(),
+            syntax_error_markers: vec![],
+            expr_keywords: vec![],
+            type_names: vec![],
+            bool_ops: vec![],
+            expr_atoms: vec![],
+            fn_header_prefixes: vec![],
+            return_prefix: None,
+            required_structure_tokens: vec!["func ".to_string(), "{".to_string(), "}".to_string()],
+            return_type_mismatch_code: None,
+        };
+        let verifier = SandboxedCodeVerifier::new_from_specs(&[spec]);
+        let res = verifier.verify_lang_id(
+            "fakego",
+            "package main\nfunc add(a int, b int) int {\n    return a + b\n}\n",
+            "",
+        );
+        assert!(res.syntax_valid);
+        assert!(!res.tests_passed);
+        assert!(res.toolchain_unavailable);
     }
 }

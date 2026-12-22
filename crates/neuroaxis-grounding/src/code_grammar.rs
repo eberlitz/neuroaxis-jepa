@@ -393,10 +393,12 @@ pub fn compile_ast_template_with_spec(
     // (`abs_pos 46..48`) regardless of unseen function-name length (`1..100` tokens)!
     let is_canonical_expr_body = last_hole - first_hole + 1 == 16
         && block_size == 32
-        && first_hole >= 14
+        && first_hole >= 1
         && seq_is_hole[first_hole..=last_hole].iter().all(|&h| h);
     if is_canonical_expr_body {
-        let blk_head_start = first_hole - 14;
+        let keep = first_hole.min(14);
+        let blk_head_start = first_hole - keep;
+        let pad_in_blk = 14 - keep;
         let locked_head = bpe.decode_with_copy_spans(&seq[..blk_head_start], symbol_table);
         let pref_src = &seq[blk_head_start.saturating_sub(16)..blk_head_start];
         let mut prefix_ids = vec![BPE_PAD_ID; 16 - pref_src.len()];
@@ -407,7 +409,7 @@ pub fn compile_ast_template_with_spec(
         let mut allowed_per_pos = vec![None; block_size];
         let mut hole_positions = Vec::with_capacity(16);
 
-        template_block[..14].copy_from_slice(&seq[blk_head_start..(blk_head_start + 14)]);
+        template_block[pad_in_blk..14].copy_from_slice(&seq[blk_head_start..first_hole]);
         for i in 0..16 {
             let dst = 14 + i;
             let src = first_hole + i;
@@ -750,6 +752,38 @@ pub fn auto_mask_failing_line(
 ///
 /// Language-agnostic α-canonicalization of a code goal string for any M70 `lang_id`.
 /// Maps `symbol_table[k] -> arg_k` and prefixes the canonical language tag if absent.
+/// Replaces whole identifier occurrences of `needle` with `replacement` (`M115`), avoiding
+/// substring corruption like `"fn"` -> `"farg_1"` or `"summing"` -> `"summiarg_1g"`.
+fn replace_identifier_boundary(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return haystack.to_string();
+    }
+    let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let h_bytes = haystack.as_bytes();
+    let n_bytes = needle.as_bytes();
+    let mut out = String::with_capacity(haystack.len());
+    let mut i = 0usize;
+    while i + n_bytes.len() <= h_bytes.len() {
+        if &h_bytes[i..i + n_bytes.len()] == n_bytes {
+            let prev_ok = i == 0 || !is_ident_byte(h_bytes[i - 1]);
+            let next_pos = i + n_bytes.len();
+            let next_ok = next_pos == h_bytes.len() || !is_ident_byte(h_bytes[next_pos]);
+            if prev_ok && next_ok {
+                out.push_str(replacement);
+                i = next_pos;
+                continue;
+            }
+        }
+        let ch = haystack[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8().max(1);
+    }
+    if i < haystack.len() {
+        out.push_str(&haystack[i..]);
+    }
+    out
+}
+
 pub fn canonicalize_code_goal_for_lang(
     lang_id: &str,
     goal: &str,
@@ -768,7 +802,7 @@ pub fn canonicalize_code_goal_for_lang(
     for k in order {
         let sym = &symbol_table[k];
         let placeholder = format!("arg_{k}");
-        out = out.replace(sym.as_str(), &placeholder);
+        out = replace_identifier_boundary(&out, sym.as_str(), &placeholder);
     }
     let normalized = lang_id.trim().to_ascii_lowercase();
     let prefix = match normalized.as_str() {
@@ -1069,5 +1103,64 @@ mod tests {
         assert!(css.compile_cmd.is_none() && css.run_cmd.is_none());
         assert!(validate_scoped_syntax_with_spec(".card { color: #fff; padding: 8px; }", css).is_ok());
         assert!(validate_scoped_syntax_with_spec(".card { color: #fff;", css).is_err());
+    }
+
+    #[test]
+    fn m115_canonicalize_code_goal_respects_identifier_boundaries() {
+        let syms = vec![
+            "sum_upto".to_string(),
+            "n".to_string(),
+            "a".to_string(),
+            "lo".to_string(),
+        ];
+        let out = canonicalize_code_goal_for_lang(
+            "rust",
+            "write rust fn sum_upto(n: i32, a: i32, lo: i32) summing integers and clamping low",
+            &syms,
+        );
+        assert!(out.starts_with("Rust: "), "missing lang prefix: {out}");
+        assert!(out.contains("fn arg_0(arg_1: i32, arg_2: i32, arg_3: i32)"), "got: {out}");
+        assert!(out.contains("summing integers and clamping low"), "English words corrupted: {out}");
+    }
+
+    #[test]
+    fn m115_canonical_expr_body_supports_short_heads_under_14_tokens() {
+        let json_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../config/code_langs.json");
+        let reg = CodeLangRegistry::from_json_file(&json_path)
+            .expect("load config/code_langs.json");
+        let go = reg.get("go").expect("go spec");
+        // Train a tiny BPE that merges common Go header chunks so head_ids.len() < 14.
+        let corpus = vec![
+            "func f(a, b int) int {\n    return a + b\n}\n".to_string();
+            20
+        ];
+        let bpe = ByteBpeTokenizer::train_from_texts(&corpus, 512);
+        let head = "func f(a, b int) int {\n    ";
+        let syms = vec!["a".to_string(), "b".to_string()];
+        let head_ids = bpe.encode_with_copy_spans(head, &syms);
+        assert!(
+            head_ids.len() < 14,
+            "expected short Go header (<14 toks), got {}",
+            head_ids.len()
+        );
+        let src = format!("{head}/*HOLE:expr_body:16*/\n}}\n");
+        let tmpl = compile_ast_template_with_spec(&bpe, go, &src, &syms, 32)
+            .expect("compile short Go ExprBody template");
+        assert_eq!(tmpl.hole_positions, (14..30).collect::<Vec<_>>());
+        assert_eq!(tmpl.prefix_ids.len(), 16);
+        assert!(tmpl.prefix_ids.iter().all(|&id| id == BPE_PAD_ID));
+        let pad_in_blk = 14 - head_ids.len();
+        assert!(tmpl.template_block[..pad_in_blk].iter().all(|&id| id == BPE_PAD_ID));
+        assert_eq!(&tmpl.template_block[pad_in_blk..14], head_ids.as_slice());
+
+        let mut filled = tmpl.template_block.clone();
+        let body = "return a + b";
+        let body_ids = bpe.encode_with_copy_spans(body, &syms);
+        for (i, &tok) in body_ids.iter().enumerate() {
+            filled[14 + i] = tok;
+        }
+        let reassembled = materialize_full_code(&bpe, &tmpl, &filled);
+        assert_eq!(reassembled, format!("{head}{body}\n}}\n"));
     }
 }

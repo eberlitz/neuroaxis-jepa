@@ -857,7 +857,7 @@ pub fn build_polyglot_free_multiblock_docs(
         let phi = params_hi[(next_u64(&mut rng) as usize) % params_hi.len()];
         let acc = acc_names[(next_u64(&mut rng) as usize) % acc_names.len()];
         let hv = helper_verbs[(next_u64(&mut rng) as usize) % helper_verbs.len()];
-        let kind = (next_u64(&mut rng) as usize) % 5;
+        let kind = (next_u64(&mut rng) as usize) % 12;
         let suffix = (next_u64(&mut rng) as usize) % 97;
 
         let mut push_if_clean = |lang: &str, goal: String, code: String, syms: Vec<String>| {
@@ -873,7 +873,7 @@ pub fn build_polyglot_free_multiblock_docs(
             }
         };
 
-        // --- Rust (diverse multi-line & helper+caller families, disjoint from bench m115) ---
+        // --- Rust (12 diverse multi-line & helper+caller families, disjoint from bench m115) ---
         {
             let fn_name = format!("{noun}_rs_{suffix}");
             let h_name = format!("{hv}_rs_{suffix}");
@@ -898,16 +898,51 @@ pub fn build_polyglot_free_multiblock_docs(
                     format!("pub fn {fn_name}({pa}: i32, {plo}: i32, {phi}: i32) -> i32 {{\n    let mut m = {pa};\n    if {plo} < m {{\n        m = {plo};\n    }}\n    if {phi} < m {{\n        m = {phi};\n    }}\n    m\n}}"),
                     vec![fn_name, pa.to_string(), plo.to_string(), phi.to_string()],
                 ),
-                _ => (
+                4 => (
                     format!("write rust helper {h_name}(v: i32) -> i32 and {fn_name}({pa}: i32, {pb}: i32) -> i32"),
                     format!("fn {h_name}(v: i32) -> i32 {{\n    v - 1\n}}\n\npub fn {fn_name}({pa}: i32, {pb}: i32) -> i32 {{\n    {h_name}({pa}) - {pb}\n}}"),
                     vec![h_name, fn_name, pa.to_string(), pb.to_string()],
+                ),
+                5 => (
+                    format!("write rust fn {fn_name}({pa}: i32, {plo}: i32, {phi}: i32) -> i32 restricting {pa} between {plo} and {phi}"),
+                    format!("pub fn {fn_name}({pa}: i32, {plo}: i32, {phi}: i32) -> i32 {{\n    if {pa} < {plo} {{\n        {plo}\n    }} else if {pa} > {phi} {{\n        {phi}\n    }} else {{\n        {pa}\n    }}\n}}"),
+                    vec![fn_name, pa.to_string(), plo.to_string(), phi.to_string()],
+                ),
+                6 => (
+                    format!("write rust fn {fn_name}({pa}: i32) -> i32 accumulating integers from 1 to {pa} with a while loop"),
+                    format!("pub fn {fn_name}({pa}: i32) -> i32 {{\n    let mut {acc} = 0;\n    let mut i = 1;\n    while i <= {pa} {{\n        {acc} += i;\n        i += 1;\n    }}\n    {acc}\n}}"),
+                    vec![fn_name, pa.to_string(), acc.to_string()],
+                ),
+                7 => (
+                    format!("write rust helper {h_name}(x: i32) -> i32 returning square and {fn_name}({pa}: i32, {pb}: i32) -> i32"),
+                    format!("fn {h_name}(x: i32) -> i32 {{\n    x * x\n}}\n\npub fn {fn_name}({pa}: i32, {pb}: i32) -> i32 {{\n    {h_name}({pa} - {pb})\n}}"),
+                    vec![h_name, fn_name, pa.to_string(), pb.to_string()],
+                ),
+                8 => (
+                    format!("write rust fn {fn_name}({pa}: i32, {pb}: i32) -> i32 returning magnitude of difference"),
+                    format!("pub fn {fn_name}({pa}: i32, {pb}: i32) -> i32 {{\n    let d = {pa} - {pb};\n    if d < 0 {{\n        -d\n    }} else {{\n        d\n    }}\n}}"),
+                    vec![fn_name, pa.to_string(), pb.to_string()],
+                ),
+                9 => (
+                    format!("write rust helper {h_name}(v: i32) -> i32 doubling input and {fn_name}({pa}: i32, {pb}: i32) -> i32"),
+                    format!("fn {h_name}(v: i32) -> i32 {{\n    v * 2\n}}\n\npub fn {fn_name}({pa}: i32, {pb}: i32) -> i32 {{\n    {h_name}({pa}) + {pb}\n}}"),
+                    vec![h_name, fn_name, pa.to_string(), pb.to_string()],
+                ),
+                10 => (
+                    format!("write rust fn {fn_name}({pa}: i32, {pb}: i32) -> i32 returning maximum of two values"),
+                    format!("pub fn {fn_name}({pa}: i32, {pb}: i32) -> i32 {{\n    if {pa} >= {pb} {{\n        {pa}\n    }} else {{\n        {pb}\n    }}\n}}"),
+                    vec![fn_name, pa.to_string(), pb.to_string()],
+                ),
+                _ => (
+                    format!("write rust fn {fn_name}({pa}: i32) -> i32 checking whether {pa} is even"),
+                    format!("pub fn {fn_name}({pa}: i32) -> bool {{\n    {pa} % 2 == 0\n}}"),
+                    vec![fn_name, pa.to_string()],
                 ),
             };
             push_if_clean("rust", goal, code, syms);
         }
 
-        // --- Python (diverse multi-line & helper+caller families, disjoint from bench m115) ---
+        // --- Python (12 diverse multi-line & helper+caller families, disjoint from bench m115) ---
         {
             let fn_name = format!("{noun}_py_{suffix}");
             let h_name = format!("{hv}_py_{suffix}");
@@ -932,16 +967,51 @@ pub fn build_polyglot_free_multiblock_docs(
                     format!("def {fn_name}({pa}):\n    {acc} = 1\n    for v in {pa}:\n        {acc} *= v\n    return {acc}"),
                     vec![fn_name, pa.to_string(), acc.to_string()],
                 ),
-                _ => (
+                4 => (
                     format!("write python def {fn_name}({pa}, {plo}, {phi}) returning maximum of three values"),
                     format!("def {fn_name}({pa}, {plo}, {phi}):\n    best = {pa}\n    if {plo} > best:\n        best = {plo}\n    if {phi} > best:\n        best = {phi}\n    return best"),
                     vec![fn_name, pa.to_string(), plo.to_string(), phi.to_string()],
+                ),
+                5 => (
+                    format!("write python def {fn_name}({pa}, {plo}, {phi}) bounding {pa} inside [{plo}, {phi}]"),
+                    format!("def {fn_name}({pa}, {plo}, {phi}):\n    if {pa} < {plo}:\n        return {plo}\n    if {pa} > {phi}:\n        return {phi}\n    return {pa}"),
+                    vec![fn_name, pa.to_string(), plo.to_string(), phi.to_string()],
+                ),
+                6 => (
+                    format!("write python def {fn_name}({pa}) counting values above zero"),
+                    format!("def {fn_name}({pa}):\n    {acc} = 0\n    for x in {pa}:\n        if x > 0:\n            {acc} += 1\n    return {acc}"),
+                    vec![fn_name, pa.to_string(), acc.to_string()],
+                ),
+                7 => (
+                    format!("write python helper {h_name}(n) doubling n and {fn_name}({pa}, {pb})"),
+                    format!("def {h_name}(n):\n    return n * 2\n\ndef {fn_name}({pa}, {pb}):\n    return {h_name}({pa}) + {pb}"),
+                    vec![h_name, fn_name, pa.to_string(), pb.to_string()],
+                ),
+                8 => (
+                    format!("write python def {fn_name}({pa}) totaling all even integers"),
+                    format!("def {fn_name}({pa}):\n    {acc} = 0\n    for v in {pa}:\n        if v % 2 == 0:\n            {acc} += v\n    return {acc}"),
+                    vec![fn_name, pa.to_string(), acc.to_string()],
+                ),
+                9 => (
+                    format!("write python def {fn_name}({pa}, {pb}) returning non-negative gap"),
+                    format!("def {fn_name}({pa}, {pb}):\n    diff = {pa} - {pb}\n    if diff < 0:\n        return -diff\n    return diff"),
+                    vec![fn_name, pa.to_string(), pb.to_string()],
+                ),
+                10 => (
+                    format!("write python def {fn_name}({pa}) totaling all odd integers"),
+                    format!("def {fn_name}({pa}):\n    {acc} = 0\n    for v in {pa}:\n        if v % 2 != 0:\n            {acc} += v\n    return {acc}"),
+                    vec![fn_name, pa.to_string(), acc.to_string()],
+                ),
+                _ => (
+                    format!("write python def {fn_name}({pa}, {pb}) returning smaller of two numbers"),
+                    format!("def {fn_name}({pa}, {pb}):\n    if {pa} <= {pb}:\n        return {pa}\n    return {pb}"),
+                    vec![fn_name, pa.to_string(), pb.to_string()],
                 ),
             };
             push_if_clean("python", goal, code, syms);
         }
 
-        // --- TypeScript (diverse multi-line & helper+caller families) ---
+        // --- TypeScript (12 diverse multi-line & helper+caller families) ---
         {
             let fn_name = format!("{noun}Ts{suffix}");
             let h_name = format!("{hv}Ts{suffix}");
@@ -966,16 +1036,51 @@ pub fn build_polyglot_free_multiblock_docs(
                     format!("export function {fn_name}({pa}: number, {plo}: number, {phi}: number): number {{\n  return Math.min({pa}, Math.min({plo}, {phi}));\n}}"),
                     vec![fn_name, pa.to_string(), plo.to_string(), phi.to_string()],
                 ),
-                _ => (
+                4 => (
                     format!("write typescript helper {h_name}(n: number): number and {fn_name}({pa}: number, {pb}: number): number"),
                     format!("function {h_name}(n: number): number {{\n  return n - 1;\n}}\n\nexport function {fn_name}({pa}: number, {pb}: number): number {{\n  return {h_name}({pa}) + {pb};\n}}"),
                     vec![h_name, fn_name, pa.to_string(), pb.to_string()],
+                ),
+                5 => (
+                    format!("write typescript function {fn_name}({pa}: number, {plo}: number, {phi}: number): number limiting {pa} to [{plo}, {phi}]"),
+                    format!("export function {fn_name}({pa}: number, {plo}: number, {phi}: number): number {{\n  if ({pa} < {plo}) return {plo};\n  if ({pa} > {phi}) return {phi};\n  return {pa};\n}}"),
+                    vec![fn_name, pa.to_string(), plo.to_string(), phi.to_string()],
+                ),
+                6 => (
+                    format!("write typescript function {fn_name}({pa}: number): number adding integers 1 to {pa}"),
+                    format!("export function {fn_name}({pa}: number): number {{\n  let {acc} = 0;\n  for (let i = 1; i <= {pa}; i++) {{\n    {acc} += i;\n  }}\n  return {acc};\n}}"),
+                    vec![fn_name, pa.to_string(), acc.to_string()],
+                ),
+                7 => (
+                    format!("write typescript helper {h_name}(x: number): number squaring x and {fn_name}({pa}: number, {pb}: number): number"),
+                    format!("function {h_name}(x: number): number {{\n  return x * x;\n}}\n\nexport function {fn_name}({pa}: number, {pb}: number): number {{\n  return {h_name}({pa} - {pb});\n}}"),
+                    vec![h_name, fn_name, pa.to_string(), pb.to_string()],
+                ),
+                8 => (
+                    format!("write typescript function {fn_name}({pa}: number, {pb}: number): number returning magnitude of difference"),
+                    format!("export function {fn_name}({pa}: number, {pb}: number): number {{\n  const d = {pa} - {pb};\n  return d < 0 ? -d : d;\n}}"),
+                    vec![fn_name, pa.to_string(), pb.to_string()],
+                ),
+                9 => (
+                    format!("write typescript helper {h_name}(n: number): number doubling n and {fn_name}({pa}: number, {pb}: number): number"),
+                    format!("function {h_name}(n: number): number {{\n  return n * 2;\n}}\n\nexport function {fn_name}({pa}: number, {pb}: number): number {{\n  return {h_name}({pa}) + {pb};\n}}"),
+                    vec![h_name, fn_name, pa.to_string(), pb.to_string()],
+                ),
+                10 => (
+                    format!("write typescript function {fn_name}({pa}: number, {pb}: number): number returning larger number"),
+                    format!("export function {fn_name}({pa}: number, {pb}: number): number {{\n  return {pa} >= {pb} ? {pa} : {pb};\n}}"),
+                    vec![fn_name, pa.to_string(), pb.to_string()],
+                ),
+                _ => (
+                    format!("write typescript function {fn_name}({pa}: number): boolean checking evenness"),
+                    format!("export function {fn_name}({pa}: number): boolean {{\n  return {pa} % 2 === 0;\n}}"),
+                    vec![fn_name, pa.to_string()],
                 ),
             };
             push_if_clean("typescript", goal, code, syms);
         }
 
-        // --- JavaScript (diverse multi-line & helper+caller families) ---
+        // --- JavaScript (12 diverse multi-line & helper+caller families) ---
         {
             let fn_name = format!("{noun}Js{suffix}");
             let h_name = format!("{hv}Js{suffix}");
@@ -1000,16 +1105,51 @@ pub fn build_polyglot_free_multiblock_docs(
                     format!("function {fn_name}({pa}) {{\n  let {acc} = 1;\n  for (const n of {pa}) {{\n    {acc} *= n;\n  }}\n  return {acc};\n}}"),
                     vec![fn_name, pa.to_string(), acc.to_string()],
                 ),
-                _ => (
+                4 => (
                     format!("write javascript function {fn_name}({pa}, {pb}) returning smaller value"),
                     format!("function {fn_name}({pa}, {pb}) {{\n  if ({pa} <= {pb}) {{\n    return {pa};\n  }}\n  return {pb};\n}}"),
+                    vec![fn_name, pa.to_string(), pb.to_string()],
+                ),
+                5 => (
+                    format!("write javascript function {fn_name}({pa}, {plo}, {phi}) bounding {pa} into [{plo}, {phi}]"),
+                    format!("function {fn_name}({pa}, {plo}, {phi}) {{\n  if ({pa} < {plo}) return {plo};\n  if ({pa} > {phi}) return {phi};\n  return {pa};\n}}"),
+                    vec![fn_name, pa.to_string(), plo.to_string(), phi.to_string()],
+                ),
+                6 => (
+                    format!("write javascript function {fn_name}({pa}, {pb}) tallying items above {pb}"),
+                    format!("function {fn_name}({pa}, {pb}) {{\n  let count = 0;\n  for (const item of {pa}) {{\n    if (item > {pb}) count += 1;\n  }}\n  return count;\n}}"),
+                    vec![fn_name, pa.to_string(), pb.to_string()],
+                ),
+                7 => (
+                    format!("write javascript helper {h_name}(v) squaring v and {fn_name}({pa}, {pb})"),
+                    format!("function {h_name}(v) {{\n  return v * v;\n}}\n\nfunction {fn_name}({pa}, {pb}) {{\n  return {h_name}({pa} - {pb});\n}}"),
+                    vec![h_name, fn_name, pa.to_string(), pb.to_string()],
+                ),
+                8 => (
+                    format!("write javascript function {fn_name}({pa}) totaling odd values"),
+                    format!("function {fn_name}({pa}) {{\n  let {acc} = 0;\n  for (const n of {pa}) {{\n    if (n % 2 !== 0) {acc} += n;\n  }}\n  return {acc};\n}}"),
+                    vec![fn_name, pa.to_string(), acc.to_string()],
+                ),
+                9 => (
+                    format!("write javascript function {fn_name}({pa}, {pb}) returning larger value"),
+                    format!("function {fn_name}({pa}, {pb}) {{\n  if ({pa} >= {pb}) {{\n    return {pa};\n  }}\n  return {pb};\n}}"),
+                    vec![fn_name, pa.to_string(), pb.to_string()],
+                ),
+                10 => (
+                    format!("write javascript function {fn_name}({pa}) totaling even values"),
+                    format!("function {fn_name}({pa}) {{\n  let {acc} = 0;\n  for (const n of {pa}) {{\n    if (n % 2 === 0) {acc} += n;\n  }}\n  return {acc};\n}}"),
+                    vec![fn_name, pa.to_string(), acc.to_string()],
+                ),
+                _ => (
+                    format!("write javascript function {fn_name}({pa}, {pb}) returning absolute gap"),
+                    format!("function {fn_name}({pa}, {pb}) {{\n  const d = {pa} - {pb};\n  return d < 0 ? -d : d;\n}}"),
                     vec![fn_name, pa.to_string(), pb.to_string()],
                 ),
             };
             push_if_clean("javascript", goal, code, syms);
         }
 
-        // --- Go (diverse multi-line & helper+caller families) ---
+        // --- Go (12 diverse multi-line & helper+caller families) ---
         {
             let fn_name = format!("{noun}Go{suffix}");
             let h_name = format!("{hv}Go{suffix}");
@@ -1034,16 +1174,51 @@ pub fn build_polyglot_free_multiblock_docs(
                     format!("package main\n\nfunc {fn_name}({pa} int, {pb} int) int {{\n\tif {pa} < {pb} {{\n\t\treturn {pa}\n\t}}\n\treturn {pb}\n}}"),
                     vec![fn_name, pa.to_string(), pb.to_string()],
                 ),
-                _ => (
-                    format!("write go func {fn_name}({pa} int, {pb} int) int returning {pa} + {pb}*3"),
-                    format!("package main\n\nfunc {fn_name}({pa} int, {pb} int) int {{\n\ttrip := {pb} * 3\n\treturn {pa} + trip\n}}"),
+                4 => (
+                    format!("write go func {fn_name}({pa} int, {pb} int) int returning {pa} + ({pb} + 1)"),
+                    format!("package main\n\nfunc {fn_name}({pa} int, {pb} int) int {{\n\tstep := {pb} + 1\n\treturn {pa} + step\n}}"),
                     vec![fn_name, pa.to_string(), pb.to_string()],
+                ),
+                5 => (
+                    format!("write go func {fn_name}({pa} int, {plo} int, {phi} int) int bounding {pa} into [{plo}, {phi}]"),
+                    format!("package main\n\nfunc {fn_name}({pa} int, {plo} int, {phi} int) int {{\n\tif {pa} < {plo} {{\n\t\treturn {plo}\n\t}}\n\tif {pa} > {phi} {{\n\t\treturn {phi}\n\t}}\n\treturn {pa}\n}}"),
+                    vec![fn_name, pa.to_string(), plo.to_string(), phi.to_string()],
+                ),
+                6 => (
+                    format!("write go func {fn_name}({pa} int) int totaling integers 1 to {pa}"),
+                    format!("package main\n\nfunc {fn_name}({pa} int) int {{\n\t{acc} := 0\n\tfor i := 1; i <= {pa}; i++ {{\n\t\t{acc} += i\n\t}}\n\treturn {acc}\n}}"),
+                    vec![fn_name, pa.to_string(), acc.to_string()],
+                ),
+                7 => (
+                    format!("write go helper {h_name}(x int) int squaring x and {fn_name}({pa} int, {pb} int) int"),
+                    format!("package main\n\nfunc {h_name}(x int) int {{\n\treturn x * x\n}}\n\nfunc {fn_name}({pa} int, {pb} int) int {{\n\treturn {h_name}({pa} - {pb})\n}}"),
+                    vec![h_name, fn_name, pa.to_string(), pb.to_string()],
+                ),
+                8 => (
+                    format!("write go func {fn_name}({pa} int) int returning absolute magnitude"),
+                    format!("package main\n\nfunc {fn_name}({pa} int) int {{\n\tif {pa} < 0 {{\n\t\treturn -{pa}\n\t}}\n\treturn {pa}\n}}"),
+                    vec![fn_name, pa.to_string()],
+                ),
+                9 => (
+                    format!("write go func {fn_name}({pa} int, {pb} int) int doubling {pa} and adding {pb}"),
+                    format!("package main\n\nfunc {fn_name}({pa} int, {pb} int) int {{\n\tscaled := {pa} * 2\n\treturn scaled + {pb}\n}}"),
+                    vec![fn_name, pa.to_string(), pb.to_string()],
+                ),
+                10 => (
+                    format!("write go func {fn_name}({pa} int, {pb} int) int returning maximum"),
+                    format!("package main\n\nfunc {fn_name}({pa} int, {pb} int) int {{\n\tif {pa} >= {pb} {{\n\t\treturn {pa}\n\t}}\n\treturn {pb}\n}}"),
+                    vec![fn_name, pa.to_string(), pb.to_string()],
+                ),
+                _ => (
+                    format!("write go func {fn_name}({pa} int) bool checking evenness"),
+                    format!("package main\n\nfunc {fn_name}({pa} int) bool {{\n\treturn {pa}%2 == 0\n}}"),
+                    vec![fn_name, pa.to_string()],
                 ),
             };
             push_if_clean("go", goal, code, syms);
         }
 
-        // --- HTML (varied containers: div, main, aside, form, figure) ---
+        // --- HTML (12 diverse semantic containers) ---
         {
             let cls = format!("{noun}_box_{suffix}");
             let (goal, code, syms) = match kind {
@@ -1067,16 +1242,51 @@ pub fn build_polyglot_free_multiblock_docs(
                     format!("<form id=\"{cls}\">\n  <input type=\"text\" />\n  <button type=\"submit\">Send</button>\n</form>"),
                     vec![cls],
                 ),
-                _ => (
+                4 => (
                     format!("write html figure with class {cls} containing figcaption"),
                     format!("<figure class=\"{cls}\">\n  <figcaption>Caption</figcaption>\n</figure>"),
+                    vec![cls],
+                ),
+                5 => (
+                    format!("write html section with class {cls} having h2 title and p body"),
+                    format!("<section class=\"{cls}\">\n  <h2>Info</h2>\n  <p>Content</p>\n</section>"),
+                    vec![cls],
+                ),
+                6 => (
+                    format!("write html nav with class {cls} having ul list of two links"),
+                    format!("<nav class=\"{cls}\">\n  <ul>\n    <li><a href=\"#one\">One</a></li>\n    <li><a href=\"#two\">Two</a></li>\n  </ul>\n</nav>"),
+                    vec![cls],
+                ),
+                7 => (
+                    format!("write html header with class {cls} having h1 heading and button"),
+                    format!("<header class=\"{cls}\">\n  <h1>Panel</h1>\n  <button type=\"button\">Go</button>\n</header>"),
+                    vec![cls],
+                ),
+                8 => (
+                    format!("write html article with id {cls} having h3 heading and span tag"),
+                    format!("<article id=\"{cls}\">\n  <h3>Item</h3>\n  <span>Ok</span>\n</article>"),
+                    vec![cls],
+                ),
+                9 => (
+                    format!("write html footer with class {cls} having small label"),
+                    format!("<footer class=\"{cls}\">\n  <small>Footer</small>\n</footer>"),
+                    vec![cls],
+                ),
+                10 => (
+                    format!("write html section with id {cls} containing button and span"),
+                    format!("<section id=\"{cls}\">\n  <button type=\"button\">Run</button>\n  <span>Idle</span>\n</section>"),
+                    vec![cls],
+                ),
+                _ => (
+                    format!("write html div with id {cls} containing h2 and link"),
+                    format!("<div id=\"{cls}\">\n  <h2>Title</h2>\n  <a href=\"#top\">Top</a>\n</div>"),
                     vec![cls],
                 ),
             };
             push_if_clean("html", goal, code, syms);
         }
 
-        // --- CSS (varied properties: border, opacity, align-items, justify-content) ---
+        // --- CSS (12 diverse layout, color, spacing, border rules) ---
         {
             let cls = format!("{noun}_css_{suffix}");
             let (goal, code, syms) = match kind {
@@ -1100,9 +1310,44 @@ pub fn build_polyglot_free_multiblock_docs(
                     format!(".{cls} {{\n  box-sizing: border-box;\n  max-width: 640px;\n  cursor: pointer;\n}}"),
                     vec![cls],
                 ),
-                _ => (
+                4 => (
                     format!("write css rule for .{cls} with font-weight bold, letter-spacing, and border-bottom"),
                     format!(".{cls} {{\n  font-weight: bold;\n  letter-spacing: 0.02em;\n  border-bottom: 1px solid #222;\n}}"),
+                    vec![cls],
+                ),
+                5 => (
+                    format!("write css rule for .{cls} using flex column layout, padding, and gap"),
+                    format!(".{cls} {{\n  display: flex;\n  flex-direction: column;\n  padding: 12px;\n  gap: 6px;\n}}"),
+                    vec![cls],
+                ),
+                6 => (
+                    format!("write css rule for .{cls} setting color, background, and padding"),
+                    format!(".{cls} {{\n  color: #ffffff;\n  background: #2563eb;\n  padding: 8px 16px;\n}}"),
+                    vec![cls],
+                ),
+                7 => (
+                    format!("write css rule for .{cls} using grid layout, width, and gap"),
+                    format!(".{cls} {{\n  display: grid;\n  width: 100%;\n  gap: 10px;\n}}"),
+                    vec![cls],
+                ),
+                8 => (
+                    format!("write css rule for .{cls} setting inline-block display, padding, and margin"),
+                    format!(".{cls} {{\n  display: inline-block;\n  padding: 4px 8px;\n  margin: 2px;\n}}"),
+                    vec![cls],
+                ),
+                9 => (
+                    format!("write css rule for .{cls} using flex display, position relative, and overflow hidden"),
+                    format!(".{cls} {{\n  display: flex;\n  position: relative;\n  overflow: hidden;\n}}"),
+                    vec![cls],
+                ),
+                10 => (
+                    format!("write css rule for .{cls} with margin auto, width, and padding"),
+                    format!(".{cls} {{\n  margin: auto;\n  width: 80%;\n  padding: 16px;\n}}"),
+                    vec![cls],
+                ),
+                _ => (
+                    format!("write css rule for .{cls} with display block, color, and border"),
+                    format!(".{cls} {{\n  display: block;\n  color: #111111;\n  border: 1px solid #ddd;\n}}"),
                     vec![cls],
                 ),
             };

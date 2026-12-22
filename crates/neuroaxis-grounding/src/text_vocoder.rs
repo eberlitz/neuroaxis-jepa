@@ -24,8 +24,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::GroundingError;
 use crate::bpe::{
-    BPE_BOS_ID, BPE_COPY_BASE_ID, BPE_DEFAULT_VOCAB_SIZE, BPE_EOB_ID, BPE_EOS_ID, BPE_MASK_ID,
-    BPE_MAX_COPY_SLOTS, BPE_PAD_ID, ByteBpeTokenizer,
+    BPE_BOS_ID, BPE_BYTE_BASE_ID, BPE_COPY_BASE_ID, BPE_DEFAULT_VOCAB_SIZE, BPE_EOB_ID,
+    BPE_EOS_ID, BPE_MASK_ID, BPE_MAX_COPY_SLOTS, BPE_PAD_ID, ByteBpeTokenizer,
 };
 
 pub const VOCODER_BLOCK_SIZE: usize = 32;
@@ -374,6 +374,10 @@ pub struct VocoderDecodeConfig {
     /// M111 (`R-254`): When `true`, `ReMDM` remasking allows unemitted active `Plane-3` `[COPY_k]` tokens.
     #[serde(default)]
     pub remask_allow_unemitted_copy: bool,
+    /// M115 (`CODE-4`): When `true`, already-emitted `Plane-3` `[COPY_k]` tokens are NOT penalized
+    /// (essential for code where declared variable names like `val`, `lo`, `hi` repeat across lines).
+    #[serde(default)]
+    pub allow_copy_reuse: bool,
 }
 
 impl Default for VocoderDecodeConfig {
@@ -396,6 +400,7 @@ impl Default for VocoderDecodeConfig {
             sample_seed: 0,
             prefix_tokens: Vec::new(),
             remask_allow_unemitted_copy: false,
+            allow_copy_reuse: false,
         }
     }
 }
@@ -1480,18 +1485,27 @@ impl TextVocoder {
             for slot in &mut base_bias[5..=7] {
                 *slot = -1.0e4;
             }
-            // M111: Ban orphan non-ASCII raw byte tokens (128..256) in BPE mode so free generation
-            // never emits standalone invalid UTF-8 bytes (`\u{FFFD}`).
-            if v_size > 300 {
-                for slot in &mut base_bias[128..256] {
+            // M111: Ban orphan non-ASCII raw byte tokens (0x80..=0xFF = IDs 144..272, NOT 128..256!)
+            // so free generation never emits standalone invalid UTF-8 bytes (`\u{FFFD}`) while
+            // keeping ASCII `'p'..'z'`, `'{'`, `'|'`, and `'}'` (`141`) completely legal.
+            let non_ascii_start = (BPE_BYTE_BASE_ID as usize) + 128;
+            let non_ascii_end = ((BPE_BYTE_BASE_ID as usize) + 256).min(v_size);
+            if v_size > 300 && non_ascii_start < non_ascii_end {
+                for slot in &mut base_bias[non_ascii_start..non_ascii_end] {
                     *slot = -1.0e4;
                 }
             }
-            let copy_repeat_penalty = if max_blocks == 1 { -14.0f32 } else { -4.0f32 };
+            let copy_repeat_penalty = if cfg.allow_copy_reuse {
+                0.0f32
+            } else if max_blocks == 1 {
+                -14.0f32
+            } else {
+                -4.0f32
+            };
             for (slot, &active_f) in cm_vec.iter().enumerate() {
                 if active_f < 0.5 {
                     base_bias[BPE_COPY_BASE_ID as usize + slot] = -1.0e4;
-                } else if used_copy_slots[slot] {
+                } else if !cfg.allow_copy_reuse && used_copy_slots[slot] {
                     base_bias[BPE_COPY_BASE_ID as usize + slot] = copy_repeat_penalty;
                 }
             }
@@ -1589,9 +1603,11 @@ impl TextVocoder {
                     } else {
                         copy_repeat_penalty
                     };
-                    for (slot, &used) in used_copy_slots.iter().enumerate() {
-                        if used {
-                            step_bias[BPE_COPY_BASE_ID as usize + slot] = dyn_copy_pen;
+                    if !cfg.allow_copy_reuse {
+                        for (slot, &used) in used_copy_slots.iter().enumerate() {
+                            if used {
+                                step_bias[BPE_COPY_BASE_ID as usize + slot] = dyn_copy_pen;
+                            }
                         }
                     }
                     for (p, &tok) in active.iter().enumerate() {
@@ -1600,7 +1616,9 @@ impl TextVocoder {
                             if tid >= BPE_COPY_BASE_ID as usize
                                 && tid < (BPE_COPY_BASE_ID as usize + c_slots)
                             {
-                                step_bias[tid] = dyn_copy_pen;
+                                if !cfg.allow_copy_reuse {
+                                    step_bias[tid] = dyn_copy_pen;
+                                }
                             } else if cfg.repetition_penalty > 1.0
                                 && tid >= 16
                                 && tid < v_size
@@ -1805,24 +1823,45 @@ impl TextVocoder {
                     let mut chosen = tid1;
                     let mut chosen_p = p1;
 
-                    // Guard 1: Prevent duplicate Plane-3 [COPY_k] within the same sentence/clause.
-                    if let Some(cslot) = is_copy_tok(chosen) {
-                        if copy_used_in_clause(pos, cslot, &active, &is_masked, &step_used_copy) {
-                            if steps_left <= 1 {
-                                chosen = tid2;
-                                chosen_p = p2;
-                            } else {
-                                continue;
+                    // Guard 1: Prevent duplicate Plane-3 [COPY_k] within the same sentence/clause
+                    // (disabled when `allow_copy_reuse = true` so code variables can repeat freely).
+                    if !cfg.allow_copy_reuse {
+                        if let Some(cslot) = is_copy_tok(chosen) {
+                            if copy_used_in_clause(pos, cslot, &active, &is_masked, &step_used_copy) {
+                                if steps_left <= 1 {
+                                    chosen = tid2;
+                                    chosen_p = p2;
+                                } else {
+                                    continue;
+                                }
                             }
                         }
                     }
                     // Guard 2: Prevent adjacent identical token OR normalized-word stutter.
-                    if has_adj_word_dup(pos, chosen, &active, &is_masked) {
+                    // When `allow_copy_reuse = true`, only suppress non-copy alphanumeric word
+                    // stutters (`else else`, `returnreturn`, `pub pub`), leaving braces/spaces/
+                    // newlines and `[COPY_k]` variable reuse unrestricted.
+                    let check_dup = if cfg.allow_copy_reuse {
+                        is_copy_tok(chosen).is_none() && {
+                            let w = tok_word(chosen);
+                            w.len() >= 2 && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        }
+                    } else {
+                        true
+                    };
+                    if check_dup && has_adj_word_dup(pos, chosen, &active, &is_masked) {
                         if steps_left <= 1 {
                             if !has_adj_word_dup(pos, tid2, &active, &is_masked)
-                                && is_copy_tok(tid2).is_none_or(|cs| {
-                                    !copy_used_in_clause(pos, cs, &active, &is_masked, &step_used_copy)
-                                })
+                                && (cfg.allow_copy_reuse
+                                    || is_copy_tok(tid2).is_none_or(|cs| {
+                                        !copy_used_in_clause(
+                                            pos,
+                                            cs,
+                                            &active,
+                                            &is_masked,
+                                            &step_used_copy,
+                                        )
+                                    }))
                             {
                                 chosen = tid2;
                                 chosen_p = p2;
@@ -1992,7 +2031,7 @@ impl TextVocoder {
                     r_bias[BPE_EOB_ID as usize] = -1.0e4;
                     if cfg.remask_allow_unemitted_copy && has_copy {
                         for (s, &active_f) in cm_vec.iter().enumerate() {
-                            if active_f < 0.5 || used_copy_slots[s] {
+                            if active_f < 0.5 || (!cfg.allow_copy_reuse && used_copy_slots[s]) {
                                 r_bias[BPE_COPY_BASE_ID as usize + s] = -1.0e4;
                             }
                         }
