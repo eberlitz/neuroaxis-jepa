@@ -4881,3 +4881,763 @@ mod m108_open_dialogue_tests {
         assert!(by_lang.values().all(|&n| n == 7));
     }
 }
+
+// =============================================================================
+// M110 — Childhood-Scale Thought-to-Speech Benchmark (`--thought-to-speech`)
+// =============================================================================
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct ChildhoodClauseEvalRow {
+    #[serde(default)]
+    lang: String,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    user_text: String,
+    #[serde(default)]
+    prev_clause: String,
+    #[serde(default)]
+    target_clause: String,
+    #[serde(default)]
+    frame_terms: Vec<String>,
+    #[serde(default)]
+    copy_spans: Vec<String>,
+    #[serde(default)]
+    intent_id: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TtsLangEvalStats {
+    pub val_clauses: usize,
+    pub val_mdlm_loss: f32,
+    pub val_ppl: f32,
+    pub val_dialogue_clauses: usize,
+    pub val_dialogue_ppl: f32,
+    pub val_frame_clauses: usize,
+    pub val_frame_ppl: f32,
+    pub free_gen_cases: usize,
+    pub free_gen_coherent: usize,
+    pub free_gen_round_trip_cos_sum: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TtsFreeGenSample {
+    pub id: String,
+    pub lang: String,
+    pub category: String,
+    pub prompt: String,
+    pub free_reply: String,
+    pub coherent: bool,
+    pub round_trip_cos: f32,
+    pub blocks: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThoughtToSpeechBenchReport {
+    pub mode: String,
+    pub vocoder_path: String,
+    pub corpus_dir: String,
+    pub val_clauses_total: usize,
+    pub val_mdlm_loss: f32,
+    pub val_ppl: f32,
+    pub val_dialogue_ppl: f32,
+    pub val_frame_ppl: f32,
+    pub free_gen_cases: usize,
+    pub free_gen_coherence_rate: f32,
+    pub free_gen_distinct_2: f32,
+    pub free_gen_round_trip_cosine: f32,
+    pub free_gen_mean_latency_ms: f32,
+    pub zero_target_leak: bool,
+    pub by_lang: BTreeMap<String, TtsLangEvalStats>,
+    pub samples: Vec<TtsFreeGenSample>,
+}
+
+fn tts_lang_id(lang: &str) -> usize {
+    match lang {
+        "en" => neuroaxis_grounding::VOCODER_LANG_EN,
+        "pt" => neuroaxis_grounding::VOCODER_LANG_PT,
+        "es" => neuroaxis_grounding::VOCODER_LANG_ES,
+        "de" => neuroaxis_grounding::VOCODER_LANG_DE,
+        _ => neuroaxis_grounding::VOCODER_LANG_OTHER,
+    }
+}
+
+fn tts_eval_splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn build_zero_leak_eval_slots(
+    rows: &[ChildhoodClauseEvalRow],
+    use_frame_terms: bool,
+    ctx_enc: &neuroaxis_grounding::ContextualTextEncoder,
+    ws_model: &crate::model::WorkspaceModel,
+    dim: usize,
+    device: &Device,
+) -> Result<Vec<Vec<Vec<f32>>>, String> {
+    use neuroaxis_core::l2_normalize;
+    use neuroaxis_grounding::VOCODER_MAX_SLOTS;
+
+    let infer_dev = device.clone().without_autodiff();
+    let empty_lookup = |_w: &str| None::<&[f32]>;
+    // Collect unique strings from context fields ONLY (NEVER target_clause!).
+    let mut query_texts: Vec<String> = Vec::new();
+    let mut row_ranges: Vec<(usize, usize)> = Vec::with_capacity(rows.len());
+    for r in rows {
+        let start = query_texts.len();
+        if !r.user_text.trim().is_empty() {
+            query_texts.push(r.user_text.trim().to_string());
+        }
+        if !r.prev_clause.trim().is_empty() {
+            query_texts.push(r.prev_clause.trim().to_string());
+        }
+        if use_frame_terms {
+            for t in r.frame_terms.iter().take(3) {
+                if !t.trim().is_empty() {
+                    query_texts.push(t.trim().to_string());
+                }
+            }
+        }
+        row_ranges.push((start, query_texts.len()));
+    }
+    let encoded = if query_texts.is_empty() {
+        Vec::new()
+    } else {
+        ctx_enc
+            .encode_sentences_with_lookup(&query_texts, empty_lookup, &infer_dev)
+            .map_err(|e| format!("ctx_enc eval encode failed: {e}"))?
+    };
+    let mut explicit_lists: Vec<Vec<Vec<f32>>> = Vec::with_capacity(rows.len());
+    for (start, end) in row_ranges {
+        let mut anchors: Vec<Vec<f32>> = Vec::with_capacity(8);
+        for v in encoded[start..end].iter().take(8) {
+            if v.len() == dim && neuroaxis_core::l2_norm(v) > 1e-6 {
+                anchors.push(l2_normalize(v));
+            }
+        }
+        if anchors.is_empty() {
+            anchors.push(vec![0.0f32; dim]);
+        }
+        explicit_lists.push(anchors);
+    }
+    let items: Vec<(&str, Option<&[Vec<f32>]>)> = explicit_lists
+        .iter()
+        .map(|v| ("", Some(v.as_slice())))
+        .collect();
+    let slots = crate::vocoder_pipeline::build_vocoder_slots_batch(
+        &items,
+        ctx_enc,
+        empty_lookup,
+        ws_model,
+        dim,
+        &infer_dev,
+    )
+    .map_err(|e| format!("build_vocoder_slots_batch failed: {e}"))?;
+    Ok(slots
+        .into_iter()
+        .map(|mut s| {
+            s.truncate(VOCODER_MAX_SLOTS);
+            s
+        })
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_vocoder_mdlm_loss_for_rows(
+    voc: &neuroaxis_grounding::TextVocoder,
+    bpe: &neuroaxis_grounding::ByteBpeTokenizer,
+    rows: &[ChildhoodClauseEvalRow],
+    slots: &[Vec<Vec<f32>>],
+    ctx_enc: &neuroaxis_grounding::ContextualTextEncoder,
+    dim: usize,
+    device: &Device,
+    seed: u64,
+) -> Result<(f32, f32), String> {
+    use burn::tensor::{FloatDType, Int, Tensor, TensorData};
+    use neuroaxis_grounding::{
+        BPE_EOS_ID, BPE_MASK_ID, BPE_PAD_ID, VOCODER_COND_DIM, VOCODER_MAX_COPY_SLOTS,
+        VOCODER_MAX_SLOTS, build_vocoder_cond_vec, sparse_cross_entropy_nll,
+    };
+
+    if rows.is_empty() {
+        return Ok((0.0, 0.0));
+    }
+    let blk = voc.block_size();
+    let max_blocks = 3usize;
+    let max_seq = blk * max_blocks;
+    let infer_dev = device.clone().without_autodiff();
+    let empty_lookup = |_w: &str| None::<&[f32]>;
+    let mut rng = seed;
+    let mut loss_sum = 0.0f32;
+    let mut w_sum = 0.0f32;
+
+    // Group by block index (0..3) and evaluate in batches of 32.
+    type BlockEvalItem = (usize, Vec<u16>, Vec<u16>);
+    let mut by_bi: Vec<Vec<BlockEvalItem>> = (0..max_blocks).map(|_| Vec::new()).collect();
+    for (ri, r) in rows.iter().enumerate() {
+        let mut ids = bpe.encode(&r.target_clause);
+        ids.push(BPE_EOS_ID);
+        ids.truncate(max_seq);
+        let n_b = ids.len().div_ceil(blk).min(max_blocks);
+        for (bi, bucket) in by_bi.iter_mut().enumerate().take(n_b) {
+            let pref_len = bi * blk;
+            let prefix = ids[..pref_len].to_vec();
+            let mut tgt = vec![BPE_PAD_ID; blk];
+            let end = (pref_len + blk).min(ids.len());
+            tgt[..end - pref_len].copy_from_slice(&ids[pref_len..end]);
+            bucket.push((ri, prefix, tgt));
+        }
+    }
+
+    for (bi, items) in by_bi.iter().enumerate() {
+        let pref_len = bi * blk;
+        let total_len = pref_len + blk;
+        for chunk in items.chunks(32) {
+            let bs = chunk.len();
+            let mut seq_i32 = Vec::with_capacity(bs * total_len);
+            let mut tgt_i32 = Vec::with_capacity(bs * blk);
+            let mut mask_w = vec![0.0f32; bs * blk];
+            let mut noise_t = Vec::with_capacity(bs);
+            let mut s_flat = Vec::with_capacity(bs * VOCODER_MAX_SLOTS * dim);
+            let mut s_mask = Vec::with_capacity(bs * VOCODER_MAX_SLOTS);
+            let mut c_flat = Vec::with_capacity(bs * VOCODER_COND_DIM);
+            let mut ck_flat = Vec::with_capacity(bs * VOCODER_MAX_COPY_SLOTS * dim);
+            let mut ck_mask = Vec::with_capacity(bs * VOCODER_MAX_COPY_SLOTS);
+
+            let mut copy_span_texts: Vec<String> = Vec::new();
+            let mut copy_owners: Vec<(usize, usize)> = Vec::new();
+            for (bi_row, (ri, prefix, tgt)) in chunk.iter().enumerate() {
+                let r = &rows[*ri];
+                let u = ((tts_eval_splitmix64(&mut rng) >> 33) as f32) / (u32::MAX as f32);
+                let t = 0.15 + 0.85 * u;
+                noise_t.push(t);
+                for &pid in prefix {
+                    seq_i32.push(pid as i32);
+                }
+                let mut valid_pos = Vec::new();
+                for (p, &tk) in tgt.iter().enumerate() {
+                    if tk != BPE_PAD_ID {
+                        valid_pos.push(p);
+                    }
+                }
+                let force_p = if valid_pos.is_empty() {
+                    0
+                } else {
+                    valid_pos[(tts_eval_splitmix64(&mut rng) as usize) % valid_pos.len()]
+                };
+                for (p, &tk) in tgt.iter().enumerate() {
+                    tgt_i32.push(tk as i32);
+                    let pd = ((tts_eval_splitmix64(&mut rng) >> 33) as f32) / (u32::MAX as f32);
+                    if pd < t || p == force_p {
+                        seq_i32.push(BPE_MASK_ID as i32);
+                        if tk != BPE_PAD_ID {
+                            mask_w[bi_row * blk + p] = 1.0;
+                        }
+                    } else {
+                        seq_i32.push(tk as i32);
+                    }
+                }
+                let sv = &slots[*ri];
+                let n_act = sv.len().min(VOCODER_MAX_SLOTS);
+                for si in 0..VOCODER_MAX_SLOTS {
+                    if let Some(vec_s) = sv.get(si).filter(|v| si < n_act && v.len() == dim) {
+                        s_flat.extend_from_slice(vec_s);
+                        s_mask.push(1.0);
+                    } else {
+                        s_flat.extend(std::iter::repeat_n(0.0f32, dim));
+                        s_mask.push(0.0);
+                    }
+                }
+                let cond = build_vocoder_cond_vec(
+                    tts_lang_id(&r.lang),
+                    r.intent_id,
+                    0.1,
+                    0.25,
+                    0.0,
+                    0.15,
+                    0.35,
+                    0.0,
+                    0.18,
+                );
+                c_flat.extend_from_slice(&cond);
+                let cs_cnt = r.copy_spans.len().min(VOCODER_MAX_COPY_SLOTS);
+                if cs_cnt > 0 {
+                    copy_owners.push((bi_row, cs_cnt));
+                    for sp in r.copy_spans.iter().take(cs_cnt) {
+                        copy_span_texts.push(sp.clone());
+                    }
+                }
+                ck_flat.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_COPY_SLOTS * dim));
+                ck_mask.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_COPY_SLOTS));
+            }
+            if !copy_span_texts.is_empty() {
+                if let Ok(cvecs) = ctx_enc.encode_sentences_with_lookup(
+                    &copy_span_texts,
+                    empty_lookup,
+                    &infer_dev,
+                ) {
+                    let mut cur = 0usize;
+                    for (bi_row, cs_cnt) in copy_owners {
+                        for k in 0..cs_cnt {
+                            if let Some(cv) = cvecs.get(cur + k) {
+                                if cv.len() == dim {
+                                    let norm_cv = neuroaxis_core::l2_normalize(cv);
+                                    let base =
+                                        (bi_row * VOCODER_MAX_COPY_SLOTS + k) * dim;
+                                    ck_flat[base..base + dim].copy_from_slice(&norm_cv);
+                                    ck_mask[bi_row * VOCODER_MAX_COPY_SLOTS + k] = 1.0;
+                                }
+                            }
+                        }
+                        cur += cs_cnt;
+                    }
+                }
+            }
+            let n_tok = bs * blk;
+            let mut m_idx = Vec::with_capacity(n_tok);
+            let mut m_tgt = Vec::with_capacity(n_tok);
+            for (idx, &w) in mask_w.iter().enumerate() {
+                if w > 0.0 {
+                    m_idx.push(idx as i32);
+                    m_tgt.push(tgt_i32[idx]);
+                }
+            }
+            if m_idx.is_empty() {
+                continue;
+            }
+            let seq_t = Tensor::<2, Int>::from_data(TensorData::new(seq_i32, [bs, total_len]), &infer_dev);
+            let slots_t = Tensor::<3>::from_data(TensorData::new(s_flat, [bs, VOCODER_MAX_SLOTS, dim]), &infer_dev);
+            let smask_t = Tensor::<2>::from_data(TensorData::new(s_mask, [bs, VOCODER_MAX_SLOTS]), &infer_dev);
+            let cond_t = Tensor::<2>::from_data(TensorData::new(c_flat, [bs, VOCODER_COND_DIM]), &infer_dev);
+            let ck_t = Tensor::<3>::from_data(TensorData::new(ck_flat, [bs, VOCODER_MAX_COPY_SLOTS, dim]), &infer_dev);
+            let cmask_t = Tensor::<2>::from_data(TensorData::new(ck_mask, [bs, VOCODER_MAX_COPY_SLOTS]), &infer_dev);
+            let (h_blk, _, _) = voc.forward_block_backbone(
+                seq_t, pref_len, slots_t, smask_t, cond_t, ck_t, cmask_t, &noise_t,
+            );
+            let vn = m_idx.len();
+            let d_model = voc.d_model();
+            let idx_t = Tensor::<1, Int>::from_data(TensorData::new(m_idx, [vn]), &infer_dev);
+            let h_sel = h_blk.reshape([n_tok, d_model]).select(0, idx_t);
+            let v_sel = voc.forward_lm_head_2d(h_sel).cast(FloatDType::F32);
+            let tgt_t = Tensor::<2, Int>::from_data(TensorData::new(m_tgt, [vn, 1]), &infer_dev);
+            let nll = sparse_cross_entropy_nll(v_sel, tgt_t);
+            let batch_loss = nll
+                .sum()
+                .into_data()
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .ok()
+                .and_then(|v| v.first().copied())
+                .unwrap_or(0.0);
+            if batch_loss.is_finite() {
+                loss_sum += batch_loss;
+                w_sum += vn as f32;
+            }
+        }
+    }
+    Ok((loss_sum, w_sum))
+}
+
+pub fn evaluate_thought_to_speech_bench(
+    data_root: &Path,
+    vocoder_path: Option<&Path>,
+    _adapters_dir: Option<&Path>,
+    device: &Device,
+) -> Result<ThoughtToSpeechBenchReport, String> {
+    use neuroaxis_core::l2_normalize;
+    use neuroaxis_grounding::{
+        ByteBpeTokenizer, ContextualTextConfig, ContextualTextEncoder, TextVocoder,
+        TextVocoderConfig, VOCODER_INTENT_ANSWER, VocoderDecodeConfig, build_vocoder_cond_vec,
+    };
+
+    let dim = 512usize;
+    let infer_dev = device.clone().without_autodiff();
+    let ckpt_dir = data_root.join("checkpoints");
+    let voc_path = vocoder_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ckpt_dir.join("text_vocoder_512d.bpk"));
+    let bpe_path = ckpt_dir.join("text_vocoder_bpe.json");
+    let ctx_path = ckpt_dir.join("contextual_text_512d.bpk");
+    let ws_path = ckpt_dir.join("workspace_jepa_v3_512d.bpk");
+    let corpus_dir = data_root.join("train").join("childhood_m110");
+
+    let bpe = ByteBpeTokenizer::load_json(&bpe_path)
+        .map_err(|e| format!("failed loading BPE {}: {e}", bpe_path.display()))?;
+    let voc_cfg =
+        TextVocoderConfig::load_or_default_for_ckpt(&voc_path, dim, bpe.vocab_size());
+    let voc = TextVocoder::new(&voc_cfg, &infer_dev)
+        .load_checkpoint(&voc_path)
+        .map_err(|e| format!("failed loading TextVocoder {}: {e}", voc_path.display()))?;
+    let ctx_enc = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &infer_dev)
+        .load_checkpoint(&ctx_path)
+        .map_err(|e| format!("failed loading ContextualTextEncoder: {e}"))?;
+    let ws_model = crate::model::WorkspaceModel::new(
+        &crate::model::WorkspaceConfig::core_v3(dim),
+        &infer_dev,
+    )
+    .load_checkpoint(&ws_path)
+    .map_err(|e| format!("failed loading WorkspaceModel Core v3: {e}"))?;
+
+    // --- Part A: Held-out zero-target-leak response-conditioned val_ppl ---
+    let mut by_lang: BTreeMap<String, TtsLangEvalStats> = BTreeMap::new();
+    let mut tot_loss = 0.0f32;
+    let mut tot_w = 0.0f32;
+    let mut tot_dlg_loss = 0.0f32;
+    let mut tot_dlg_w = 0.0f32;
+    let mut tot_frm_loss = 0.0f32;
+    let mut tot_frm_w = 0.0f32;
+    let mut val_clauses_total = 0usize;
+
+    for (li, lang) in ["en", "pt", "es", "de"].iter().enumerate() {
+        let val_path = corpus_dir.join(format!("val_{lang}.jsonl"));
+        if !val_path.is_file() {
+            continue;
+        }
+        let raw = fs::read_to_string(&val_path)
+            .map_err(|e| format!("failed reading {}: {e}", val_path.display()))?;
+        let mut rows: Vec<ChildhoodClauseEvalRow> = Vec::new();
+        for line in raw.lines().take(250) {
+            if let Ok(mut r) = serde_json::from_str::<ChildhoodClauseEvalRow>(line) {
+                if !r.target_clause.trim().is_empty() {
+                    if r.lang.is_empty() {
+                        r.lang = (*lang).to_string();
+                    }
+                    rows.push(r);
+                }
+            }
+        }
+        if rows.is_empty() {
+            continue;
+        }
+        let resp_slots =
+            build_zero_leak_eval_slots(&rows, false, &ctx_enc, &ws_model, dim, &infer_dev)?;
+        let (ls, ws) = eval_vocoder_mdlm_loss_for_rows(
+            &voc,
+            &bpe,
+            &rows,
+            &resp_slots,
+            &ctx_enc,
+            dim,
+            &infer_dev,
+            0x1100_0001 ^ (li as u64 * 997),
+        )?;
+        let mdlm = if ws > 0.0 { ls / ws } else { 0.0 };
+        let ppl = mdlm.min(12.0).exp();
+
+        let dlg_idx: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.source == "oasst1" || r.source == "oasst2")
+            .map(|(i, _)| i)
+            .collect();
+        let dlg_rows: Vec<ChildhoodClauseEvalRow> = dlg_idx.iter().map(|&i| rows[i].clone()).collect();
+        let dlg_slots: Vec<Vec<Vec<f32>>> = dlg_idx.iter().map(|&i| resp_slots[i].clone()).collect();
+        let (dls, dws) = eval_vocoder_mdlm_loss_for_rows(
+            &voc,
+            &bpe,
+            &dlg_rows,
+            &dlg_slots,
+            &ctx_enc,
+            dim,
+            &infer_dev,
+            0x1100_D1A6 ^ (li as u64 * 997),
+        )?;
+        let dlg_ppl = if dws > 0.0 { (dls / dws).min(12.0).exp() } else { 0.0 };
+
+        let frm_slots =
+            build_zero_leak_eval_slots(&rows, true, &ctx_enc, &ws_model, dim, &infer_dev)?;
+        let (fls, fws) = eval_vocoder_mdlm_loss_for_rows(
+            &voc,
+            &bpe,
+            &rows,
+            &frm_slots,
+            &ctx_enc,
+            dim,
+            &infer_dev,
+            0x1100_F4A3 ^ (li as u64 * 997),
+        )?;
+        let frm_ppl = if fws > 0.0 { (fls / fws).min(12.0).exp() } else { 0.0 };
+
+        val_clauses_total += rows.len();
+        tot_loss += ls;
+        tot_w += ws;
+        tot_dlg_loss += dls;
+        tot_dlg_w += dws;
+        tot_frm_loss += fls;
+        tot_frm_w += fws;
+
+        let st = by_lang.entry((*lang).to_string()).or_default();
+        st.val_clauses = rows.len();
+        st.val_mdlm_loss = mdlm;
+        st.val_ppl = ppl;
+        st.val_dialogue_clauses = dlg_rows.len();
+        st.val_dialogue_ppl = dlg_ppl;
+        st.val_frame_clauses = rows.len();
+        st.val_frame_ppl = frm_ppl;
+    }
+
+    // --- Part B: Free multi-token BD3-LM B=8 generation on m108-open-v1 (28 cases) ---
+    let suite: OpenDialogueSuite = serde_json::from_str(EMBEDDED_OPEN_DIALOGUE_SUITE_JSON)
+        .map_err(|e| format!("invalid open-dialogue suite JSON: {e}"))?;
+    let decode_cfg = VocoderDecodeConfig {
+        max_blocks: 3,
+        min_blocks: 1,
+        denoise_steps: 8,
+        ..Default::default()
+    };
+    let empty_lookup = |_w: &str| None::<&[f32]>;
+    let mut free_replies: Vec<String> = Vec::with_capacity(suite.cases.len());
+    let mut free_samples: Vec<TtsFreeGenSample> = Vec::with_capacity(suite.cases.len());
+    let mut coherent_total = 0usize;
+    let mut cos_sum = 0.0f32;
+    let mut lat_sum = 0.0f32;
+
+    for (ci, case) in suite.cases.iter().enumerate() {
+        let prompt = case.turns.last().map(|t| t.text.clone()).unwrap_or_default();
+        let prev = if case.turns.len() >= 2 {
+            case.turns[case.turns.len() - 2].text.clone()
+        } else {
+            String::new()
+        };
+        let mut query_texts = vec![prompt.clone()];
+        if !prev.is_empty() {
+            query_texts.push(prev);
+        }
+        let qvecs = ctx_enc
+            .encode_sentences_with_lookup(&query_texts, empty_lookup, &infer_dev)
+            .map_err(|e| format!("encode open prompt failed: {e}"))?;
+        let prompt_vec = qvecs
+            .first()
+            .map(|v| l2_normalize(v))
+            .unwrap_or_else(|| vec![0.0f32; dim]);
+        let anchors: Vec<Vec<f32>> = qvecs
+            .into_iter()
+            .filter(|v| v.len() == dim && neuroaxis_core::l2_norm(v) > 1e-6)
+            .map(|v| l2_normalize(&v))
+            .collect();
+        let slot_items = [("", Some(anchors.as_slice()))];
+        let slots = crate::vocoder_pipeline::build_vocoder_slots_batch(
+            &slot_items,
+            &ctx_enc,
+            empty_lookup,
+            &ws_model,
+            dim,
+            &infer_dev,
+        )
+        .map_err(|e| format!("open slots failed: {e}"))?;
+        let cond = build_vocoder_cond_vec(
+            tts_lang_id(&case.lang),
+            VOCODER_INTENT_ANSWER,
+            0.1,
+            0.25,
+            0.0,
+            0.15,
+            0.35,
+            0.0,
+            0.18,
+        );
+        let t0 = Instant::now();
+        let res = voc
+            .generate_blocks(&bpe, &slots[0], &cond, &[], &[], &decode_cfg, &infer_dev)
+            .map_err(|e| format!("free generate_blocks failed on case {}: {e}", case.id))?;
+        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        lat_sum += ms;
+
+        let reply = res.text.trim().to_string();
+        let word_cnt = reply.split_whitespace().count();
+        let coherent = res.all_finite
+            && !reply.is_empty()
+            && word_cnt >= 3
+            && !crate::inner_voice::LeveltSelfMonitor::is_degenerate(&reply)
+            && !crate::inner_voice::LeveltSelfMonitor::has_broken_infill(&reply);
+        let rt_cos = if reply.is_empty() {
+            0.0
+        } else {
+            ctx_enc
+                .encode_sentences_with_lookup(std::slice::from_ref(&reply), empty_lookup, &infer_dev)
+                .ok()
+                .and_then(|v| v.into_iter().next())
+                .map(|rv| {
+                    let rn = l2_normalize(&rv);
+                    prompt_vec.iter().zip(rn.iter()).map(|(a, b)| a * b).sum::<f32>()
+                })
+                .unwrap_or(0.0)
+        };
+        if coherent {
+            coherent_total += 1;
+        }
+        cos_sum += rt_cos;
+        let st = by_lang.entry(case.lang.clone()).or_default();
+        st.free_gen_cases += 1;
+        if coherent {
+            st.free_gen_coherent += 1;
+        }
+        st.free_gen_round_trip_cos_sum += rt_cos;
+        free_replies.push(reply.clone());
+        free_samples.push(TtsFreeGenSample {
+            id: case.id.clone(),
+            lang: case.lang.clone(),
+            category: case.category.clone(),
+            prompt,
+            free_reply: reply,
+            coherent,
+            round_trip_cos: rt_cos,
+            blocks: res.blocks_generated,
+        });
+        let _ = ci;
+    }
+
+    // distinct-2 across free-generated replies
+    let mut bigrams: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut total_bigrams = 0usize;
+    for r in &free_replies {
+        let ws: Vec<String> = r.to_lowercase().split_whitespace().map(str::to_string).collect();
+        for w in ws.windows(2) {
+            bigrams.insert((w[0].clone(), w[1].clone()));
+            total_bigrams += 1;
+        }
+    }
+    let free_gen_distinct_2 = if total_bigrams == 0 {
+        0.0
+    } else {
+        bigrams.len() as f32 / total_bigrams as f32
+    };
+    let n_open = suite.cases.len().max(1) as f32;
+    let val_mdlm_loss = if tot_w > 0.0 { tot_loss / tot_w } else { 0.0 };
+    let val_ppl = val_mdlm_loss.min(12.0).exp();
+    let val_dialogue_ppl = if tot_dlg_w > 0.0 {
+        (tot_dlg_loss / tot_dlg_w).min(12.0).exp()
+    } else {
+        0.0
+    };
+    let val_frame_ppl = if tot_frm_w > 0.0 {
+        (tot_frm_loss / tot_frm_w).min(12.0).exp()
+    } else {
+        0.0
+    };
+
+    Ok(ThoughtToSpeechBenchReport {
+        mode: "m110_thought_to_speech".to_string(),
+        vocoder_path: voc_path.display().to_string(),
+        corpus_dir: corpus_dir.display().to_string(),
+        val_clauses_total,
+        val_mdlm_loss,
+        val_ppl,
+        val_dialogue_ppl,
+        val_frame_ppl,
+        free_gen_cases: suite.cases.len(),
+        free_gen_coherence_rate: coherent_total as f32 / n_open,
+        free_gen_distinct_2,
+        free_gen_round_trip_cosine: cos_sum / n_open,
+        free_gen_mean_latency_ms: lat_sum / n_open,
+        zero_target_leak: true,
+        by_lang,
+        samples: free_samples,
+    })
+}
+
+pub fn print_thought_to_speech_bench_report(r: &ThoughtToSpeechBenchReport) {
+    println!("=== M110 Thought-to-Speech Benchmark ({}) ===", r.mode);
+    println!("  vocoder:                    {}", r.vocoder_path);
+    println!("  zero_target_leak:           {}", r.zero_target_leak);
+    println!(
+        "  val_response_ppl (all):     {:.2} (mdlm={:.4}, clauses={})",
+        r.val_ppl, r.val_mdlm_loss, r.val_clauses_total
+    );
+    println!("  val_dialogue_ppl (oasst):   {:.2}", r.val_dialogue_ppl);
+    println!("  val_frame_ppl (w/ terms):   {:.2}", r.val_frame_ppl);
+    println!(
+        "  free_gen_coherence_rate:    {:.2}% ({}/{})",
+        r.free_gen_coherence_rate * 100.0,
+        (r.free_gen_coherence_rate * r.free_gen_cases as f32).round() as usize,
+        r.free_gen_cases
+    );
+    println!("  free_gen_distinct_2:        {:.4}", r.free_gen_distinct_2);
+    println!("  free_gen_round_trip_cos:    {:.4}", r.free_gen_round_trip_cosine);
+    println!("  free_gen_mean_latency_ms:   {:.2}ms", r.free_gen_mean_latency_ms);
+    println!("--- By Language ---");
+    for (lang, st) in &r.by_lang {
+        let fg_cos = if st.free_gen_cases > 0 {
+            st.free_gen_round_trip_cos_sum / st.free_gen_cases as f32
+        } else {
+            0.0
+        };
+        println!(
+            "    [{lang}] val_ppl={:.2} (dlg={:.2}, frm={:.2}, n={}) | free_coh={}/{} free_cos={:.4}",
+            st.val_ppl,
+            st.val_dialogue_ppl,
+            st.val_frame_ppl,
+            st.val_clauses,
+            st.free_gen_coherent,
+            st.free_gen_cases,
+            fg_cos
+        );
+    }
+    println!("--- Sample Free-Generated Transcripts ---");
+    for lang in ["en", "pt", "es", "de"] {
+        for s in r.samples.iter().filter(|x| x.lang == lang).take(2) {
+            println!(
+                "  [{} {} ok={} cos={:.3} b={}] U: \"{}\" -> F: \"{}\"",
+                s.id, s.lang, s.coherent, s.round_trip_cos, s.blocks, s.prompt, s.free_reply
+            );
+        }
+    }
+}
+
+pub fn print_thought_to_speech_bench_comparison(
+    base: &ThoughtToSpeechBenchReport,
+    cur: &ThoughtToSpeechBenchReport,
+) {
+    let rel_ppl = if base.val_ppl > 1e-6 {
+        (cur.val_ppl - base.val_ppl) / base.val_ppl * 100.0
+    } else {
+        0.0
+    };
+    println!("=== M110 Thought-to-Speech Comparison ===");
+    println!(
+        "  val_response_ppl (all):     {:.2} -> {:.2} ({:+.1}%)",
+        base.val_ppl, cur.val_ppl, rel_ppl
+    );
+    println!(
+        "  val_dialogue_ppl (oasst):   {:.2} -> {:.2}",
+        base.val_dialogue_ppl, cur.val_dialogue_ppl
+    );
+    println!(
+        "  val_frame_ppl (w/ terms):   {:.2} -> {:.2}",
+        base.val_frame_ppl, cur.val_frame_ppl
+    );
+    println!(
+        "  free_gen_coherence_rate:    {:.2}% -> {:.2}% ({:+.2} pp)",
+        base.free_gen_coherence_rate * 100.0,
+        cur.free_gen_coherence_rate * 100.0,
+        (cur.free_gen_coherence_rate - base.free_gen_coherence_rate) * 100.0
+    );
+    println!(
+        "  free_gen_distinct_2:        {:.4} -> {:.4} ({:+.4})",
+        base.free_gen_distinct_2,
+        cur.free_gen_distinct_2,
+        cur.free_gen_distinct_2 - base.free_gen_distinct_2
+    );
+    println!(
+        "  free_gen_round_trip_cos:    {:.4} -> {:.4} ({:+.4})",
+        base.free_gen_round_trip_cosine,
+        cur.free_gen_round_trip_cosine,
+        cur.free_gen_round_trip_cosine - base.free_gen_round_trip_cosine
+    );
+    for lang in ["en", "pt", "es", "de"] {
+        if let (Some(b), Some(c)) = (base.by_lang.get(lang), cur.by_lang.get(lang)) {
+            let lrel = if b.val_ppl > 1e-6 {
+                (c.val_ppl - b.val_ppl) / b.val_ppl * 100.0
+            } else {
+                0.0
+            };
+            println!(
+                "    [{lang}] val_ppl: {:.2} -> {:.2} ({:+.1}%) | dlg: {:.2} -> {:.2} | frm: {:.2} -> {:.2}",
+                b.val_ppl, c.val_ppl, lrel, b.val_dialogue_ppl, c.val_dialogue_ppl, b.val_frame_ppl, c.val_frame_ppl
+            );
+        }
+    }
+}

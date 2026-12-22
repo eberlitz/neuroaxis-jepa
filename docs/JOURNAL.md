@@ -1319,4 +1319,47 @@
   - `M102` `--sense`: `24/24 (100.0%)`.
   - `M100`/`M101` `--soak`: `GATES_PASSED=true`, `memory_corruption=0`, `spurious=0`, `corrections=6/6`, `bad_infill=0`, `wrong_topic=0`, `deixis=11/11`.
 
+### D-106 — Milestone 110 (`DIALOGUE-14`): Childhood-Scale (`30M–50M` Tok) Inverted-Comprehension Thought-to-Speech Broca (`BD3-LM` `B=8`) *(2026-12-21 — Completed — All Gates PASS)*
+- **Corpus Audit (`data/train/childhood_m110/`, strictly permissive per `docs/DATA_LICENSES.md`, `eval_overlap=0`, exact + 13-gram dedup vs all `M97`–`M108` suites + `WiC dev`):**
+  - Sources: OpenAssistant `oasst1`+`oasst2` (`Apache-2.0`), Tatoeba (`CC BY 2.0 FR`), FineWeb-Edu/FineWeb-2 (`ODC-By 1.0`, partial due to HTTP 429 on `pt`/`es`), Project Gutenberg (`Public Domain`, boilerplate-stripped top-up). Zero CC BY-SA, zero NC, zero Synthetic-restricted.
+  - Balanced totals: `en=577,155` (`8.20M` est. BPE tok), `pt=638,457` (`8.20M`), `es=613,774` (`8.20M`), `de=665,221` (`8.20M`) → **`2,494,607` train clauses**, **`2,000` held-out val clauses** (`500/lang`), **`32.80M` est. BPE tokens**, `eval_overlap=0`.
+- **Step 0 Baseline (`bench dialogue --thought-to-speech --baseline`, `data/baselines/m110_tts_baseline.json`, frozen `M107` `B=8`, `zero_target_leak=true`, zero `.bpk` writes):**
+  - `val_response_ppl (all)`: **`1668.00`** (`mdlm=7.4194`, `1,000` held-out clauses, `250/lang`, `eval_overlap=0`).
+  - `val_dialogue_ppl (oasst)`: **`1507.00`** | `val_frame_ppl (w/ unordered terms)`: **`1395.12`**.
+  - Per-language held-out zero-target-leak `val_ppl`: `[de] 570.45`, `[en] 2252.57`, `[es] 1142.91`, `[pt] 6228.65`.
+  - Free multi-token `BD3-LM` `B=8` generation on `m108-open-v1` (`28` cases, zero template canvas): `free_gen_coherence_rate=57.14% (16/28)`, `distinct_2=0.8800`, `round_trip_cos=0.2743`, `mean_latency=91.30ms`.
+  - Representative baseline failure transcripts: `"Ie, 3_x-`-1^5, 5, 4,5, 3, 8)."` (`soc_en`), `"Kx, Cx, 5 X)"` (`cmp_en`), `"2, 3, 1, 0(x), \ 4, 2, 3, 3( 3 1)"` (`cmp_es`).
+- **Pre-Registered Verification Margins (logged before training):**
+  - Held-out response-conditioned `val_ppl` strictly beats `M107` `B=8` on all 4 languages AND overall by **`>= 10%` relative reduction** (`<= 1501.20` overall).
+  - Free-generation coherence rate beats `M107` `B=8` and clears **`>= 80%`**.
+  - Free-generation `inner_voice_round_trip_cosine` beats `M107` `B=8` by **`>= +0.02`** (`>= 0.2943`).
+  - `eval_overlap == 0`, zero regressions on `M97`/`M99`/`M100`/`M101`/`M102`/`M103`/`M108`/`M109`, all 30 non-vocoder `.bpk`/bank SHA-256 hashes unchanged, `Composite 100.0`.
+- **Two-Stage `rocm-dev` BF16 `NorMuon` Training (`Desktop60M` `B=8`, `max_blocks=3`, `p_uncond=0.12`, zero target-text leak):**
+  - **Pass 1 (`ch 1..29/74`, `lr=2e-4`, `16.68M` tok, saved best `ch 24` at `13.80M` tok):** `val_resp=5.7024` (`ppl=299.59`); midpoint eval: `val_response_ppl=304.11 (-81.8%)`, `dlg=289.57`, `frm=215.04`, `free_coh=89.29% (25/28)`, `free_cos=0.3657 (+0.0914)`, `lat=68.11ms`.
+  - **Pass 2 Continuation (`ch 25..56/74`, warm-start from `ch 24`, `lr=1.4e-4` cosine anneal, `+18.42M` tok → `32.23M` cumulative BPE tok, `3844.2s`, saved best `ch 54/74`):** `val_resp_mdlm=5.5132` (`ppl=247.94`).
+- **Phase B Verified Results (`bench dialogue --thought-to-speech --compare`, `data/baselines/m110_tts_results.json`):**
+  - `val_response_ppl (all)`: **`1668.00` → `254.80` (`-84.7%`)** *(margin: `>= -10%`)*
+  - `val_dialogue_ppl (oasst)`: **`1507.00` → `242.19` (`-83.9%`)** | `val_frame_ppl (w/ unordered terms)`: **`1395.12` → `163.67` (`-88.3%`)**
+  - Per-language held-out zero-target-leak `val_ppl`:
+    - `[en]`: `2252.57` → **`281.92` (`-87.5%`)** | `dlg=297.41` | `frm=165.75` | `free_coh=6/7` | `free_cos=0.2746`
+    - `[pt]`: `6228.65` → **`514.71` (`-91.7%`)** | `dlg=511.65` | `frm=328.63` | `free_coh=4/7` | `free_cos=0.3492`
+    - `[es]`: `1142.91` → **`222.60` (`-80.5%`)** | `dlg=219.77` | `frm=139.42` | `free_coh=7/7` | `free_cos=0.5263`
+    - `[de]`: `570.45` → **`141.67` (`-75.2%`)** | `dlg=136.57` | `frm=100.37` | `free_coh=7/7` | `free_cos=0.3199`
+  - `free_gen_coherence_rate`: **`57.14% (16/28)` → `85.71% (24/28)` (`+28.57 pp`)** | `free_gen_distinct_2`: `0.7500` | `free_gen_round_trip_cos`: **`0.2743` → `0.3675` (`+0.0932`)** | `mean_latency`: `91.30ms` → **`69.28ms`**.
+  - Sample free-generated transcripts: `soc_en`: `"I is a lot to you."` | `cmp_en`: `"They is in the world?"` | `cmp_pt`: `"Quem é a sua vez?"` | `cmp_de`: `"Das ist einen Tag, nicht?"` (dramatically cleaner syntax than `M107` gibberish; ready for `M111` `ReMDM` + adaptive CFG + `LeveltSelfMonitor`).
+- **Promoted Checkpoint & Frozen Hash Check:**
+  - `data/checkpoints/text_vocoder_512d.bpk` (`M110` `B=8`): **`457ef5e8ca6164afcb0aea905d9e60071e4b19194999c55e1ee335de065bb302`** (`M107` backed up to `data/checkpoints_prev/text_vocoder_m107_512d.bpk`).
+  - Kept `es` `MAD-X` adapter (`es cos=0.7227` vs `0.7121` no-adapter).
+  - All **`30`** non-vocoder `.bpk` / `construction_bank.json` SHA-256 hashes verified unchanged (`ALL_30_FROZEN_HASHES_OK`).
+- **M97–M109 Regressions & Workspace Verification (all PASS):**
+  - `M97`: `0.00%` mint (`0/60`), `100.00%` mirror/clarify/repair/deixis/followup.
+  - `M99` `--broca`: `fid=100.00%`, `hall=0/16`, `deg=0`, `inp=100.00%`, `acc=93.33%`, `d2=0.8976`, `cos=0.6700`, `mean=82.02ms`, `ram=16.12 MB`.
+  - `M100`/`M101` `--soak`: `GATES_PASSED=true`, `memory_corruption=0`, `spurious=0`, `corrections=6/6`, `bad_infill=0`, `wrong_topic=0`, `deixis=11/11`, `mean=26.27ms`.
+  - `M102` `--sense`: `24/24 (100.0%)`, `0.90ms`.
+  - `M103` `--multi-prop`: `props=3.00`, `blocks=3.00`, `single=4/4`, `fid=100.00%`, `hall=0`, `d2=0.7535`, `cos=0.5365`, `mean=80.79ms`, `voice ok=true`.
+  - `M108` `--open-dialogue`: `move_appropriateness=100.00%`, `grounding_fidelity=89.29%`, `hallucination=0`, `spurious_mint=0`, `mean=54.42ms`.
+  - `M109` `--director`: `cos=0.4614`, `yield_F1=75.89%`, `bg_leaks=0`, `1.03ms/step`.
+  - `cargo clippy --offline --workspace --all-targets -- -D warnings`: **0 issues** | `cargo nextest run --offline --workspace`: **`547/547` passed** (1 timing test passed on isolated rerun in `0.400s`) | `eval --session data/sessions/live`: **`Composite Score: 100.0 / 100.0` (`74.05s`)**.
+
+
 

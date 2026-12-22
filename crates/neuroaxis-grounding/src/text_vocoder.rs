@@ -780,6 +780,10 @@ impl TextVocoder {
         self.vocab_size
     }
 
+    pub fn d_model(&self) -> usize {
+        self.d_model
+    }
+
     pub fn block_size(&self) -> usize {
         self.block_size
     }

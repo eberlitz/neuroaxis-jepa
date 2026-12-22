@@ -2504,6 +2504,65 @@ pub(crate) fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
                     cfg.optimizer = neuroaxis_grounding::VocoderOptimizerKind::parse_name(v)?;
                 }
             }
+            "--childhood-corpus" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.childhood_corpus_dir = Some(PathBuf::from(v));
+                }
+            }
+            "--max-tokens-per-lang" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_tokens_per_lang = v
+                        .parse()
+                        .map_err(|_| format!("invalid --max-tokens-per-lang '{v}'"))?;
+                }
+            }
+            "--p-uncond" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.p_uncond = v.parse().map_err(|_| format!("invalid --p-uncond '{v}'"))?;
+                }
+            }
+            "--chunk-clauses" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.chunk_clauses = v
+                        .parse()
+                        .map_err(|_| format!("invalid --chunk-clauses '{v}'"))?;
+                }
+            }
+            "--max-blocks" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_blocks = v
+                        .parse()
+                        .map_err(|_| format!("invalid --max-blocks '{v}'"))?;
+                }
+            }
+            "--warm-start-ckpt" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.warm_start_ckpt = Some(PathBuf::from(v));
+                }
+            }
+            "--start-chunk" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.start_chunk = v
+                        .parse()
+                        .map_err(|_| format!("invalid --start-chunk '{v}'"))?;
+                }
+            }
+            "--max-chunks" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_chunks = Some(
+                        v.parse()
+                            .map_err(|_| format!("invalid --max-chunks '{v}'"))?,
+                    );
+                }
+            }
             other => return Err(format!("unknown option for train-text-vocoder: '{other}'")),
         }
         i += 1;
